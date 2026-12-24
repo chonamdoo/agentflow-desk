@@ -25,21 +25,19 @@ pub(crate) const ANTHROPIC_MESSAGES_APPROVED: bool = false;
 pub(crate) const OPENAI_RESPONSES_APPROVED: bool = false;
 pub(crate) const GOOGLE_GENERATE_CONTENT_APPROVED: bool = false;
 
+const fn approved_for_production(runtime: DirectApiRuntime) -> bool {
+    match runtime {
+        DirectApiRuntime::AnthropicMessages => ANTHROPIC_MESSAGES_APPROVED,
+        DirectApiRuntime::OpenaiResponses => OPENAI_RESPONSES_APPROVED,
+        DirectApiRuntime::GoogleGenerateContent => GOOGLE_GENERATE_CONTENT_APPROVED,
+    }
+}
+
 fn production_approved_runtimes() -> HashSet<DirectApiRuntime> {
-    [
-        (
-            DirectApiRuntime::AnthropicMessages,
-            ANTHROPIC_MESSAGES_APPROVED,
-        ),
-        (DirectApiRuntime::OpenaiResponses, OPENAI_RESPONSES_APPROVED),
-        (
-            DirectApiRuntime::GoogleGenerateContent,
-            GOOGLE_GENERATE_CONTENT_APPROVED,
-        ),
-    ]
-    .into_iter()
-    .filter_map(|(runtime, approved)| approved.then_some(runtime))
-    .collect()
+    DirectApiRuntime::ALL
+        .into_iter()
+        .filter(|runtime| approved_for_production(*runtime))
+        .collect()
 }
 
 pub struct DirectApiRuntimeState {

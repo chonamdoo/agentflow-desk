@@ -12,7 +12,7 @@ import {
   Notice,
   Overview,
   PlannedWorkflow,
-  ProjectStatus,
+  ProjectStatusResponse,
   ProposedSwarmBatches,
   RemoveSessionWorktreeRequest,
   RemoveSessionWorktreeResponse,
@@ -350,7 +350,7 @@ export function httpOrchestrationApi(http: Fetcher): OrchestrationApi {
         StartFreshRoleResponse.parse(v),
       ),
     projectStatus: (id) =>
-      get(`/orchestration/projects/${enc(id)}/status`, (v) => ProjectStatus.parse(v)),
+      get(`/orchestration/projects/${enc(id)}/status`, (v) => ProjectStatusResponse.parse(v)),
     overview: () => get("/orchestration/overview", (v) => Overview.parse(v)),
     notices: (q = {}) => get(`/orchestration/notices${qs(q)}`, (v) => Notice.array().parse(v)),
   };

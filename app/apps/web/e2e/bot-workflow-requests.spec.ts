@@ -1,6 +1,7 @@
 import { chmodSync, existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, type Page, test } from "@playwright/test";
+import { type ProxiedServer, startProxiedServer } from "./support/proxied-server";
 import { type E2eServer, startE2eServer } from "./support/server";
 
 const WINDOW_MS = 1_500;
@@ -123,21 +124,14 @@ test("the settings panel loads workflows once per opening and once per change", 
 
 test("a failed workflow load is not retried until the panel opens again", async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
-  const server = await startE2eServer({ useAfStub: true });
+  const server = await startProxiedServer({ useAfStub: true });
   try {
     const { ids, loadsDuring, loadsWhile } = await openPage(page, server, ["workflow-failed"]);
-    const cdp = await page.context().newCDPSession(page);
     let refused = 0;
-    cdp.on("Fetch.requestPaused", ({ requestId }) => {
+    const allowLoads = server.onPageRequest(/^\/api\/.*workflows/, () => {
       refused += 1;
-      void cdp.send("Fetch.fulfillRequest", {
-        requestId,
-        responseCode: 503,
-        responseHeaders: [{ name: "content-type", value: "application/json" }],
-        body: Buffer.from('{"error":{"code":"synthetic"}}').toString("base64"),
-      });
+      return { status: 503, json: { error: { code: "synthetic" } } };
     });
-    await cdp.send("Fetch.enable", { patterns: [{ urlPattern: `${server.url}/api/*workflows*` }] });
     const toggle = page.getByTestId("toggle-inspector-btn");
     expect(await loadsDuring(() => toggle.click())).toEqual(once(ids[0]));
     expect(
@@ -148,7 +142,7 @@ test("a failed workflow load is not retried until the panel opens again", async 
     const alert = section.getByRole("alert");
     await section.locator("summary").click();
     await expect(alert).toHaveText(LOAD_FAILED);
-    await cdp.send("Fetch.disable");
+    allowLoads();
     await toggle.click();
     await expect(page.getByTestId("inspector-disclosure-workflows")).toHaveCount(0);
     expect(await loadsDuring(() => toggle.click())).toEqual(once(ids[0]));
@@ -166,9 +160,21 @@ const readyCheck = {
   outputKey: "ready",
 };
 
+function holdSaves(server: ProxiedServer, botId: string | undefined) {
+  const held: (() => void)[] = [];
+  server.onPageRequest(new RegExp(`^/api/bots/${botId}/workflows/`), async ({ method }) => {
+    if (method !== "PATCH") return undefined;
+    const resumed = Promise.withResolvers<void>();
+    held.push(resumed.resolve);
+    await resumed.promise;
+    return undefined;
+  });
+  return held;
+}
+
 test("a save that finishes after switching bots leaves the other bot alone", async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
-  const server = await startE2eServer({ useAfStub: true });
+  const server = await startProxiedServer({ useAfStub: true });
   try {
     const { api, headers, ids, loadsDuring, loadsWhile } = await openPage(page, server, [
       "workflow-saving",
@@ -186,15 +192,7 @@ test("a save that finishes after switching bots leaves the other bot alone", asy
       });
       expect(created.status()).toBe(201);
     }
-    const cdp = await page.context().newCDPSession(page);
-    const held: string[] = [];
-    cdp.on("Fetch.requestPaused", ({ requestId, request }) => {
-      if (request.method === "PATCH") held.push(requestId);
-      else void cdp.send("Fetch.continueRequest", { requestId });
-    });
-    await cdp.send("Fetch.enable", {
-      patterns: [{ urlPattern: `${server.url}/api/bots/${saving}/workflows/*` }],
-    });
+    const held = holdSaves(server, saving);
     const toggle = page.getByTestId("toggle-inspector-btn");
     const panel = page.getByTestId("inspector-disclosure-workflows");
     const editor = page.getByTestId("workflow-editor-panel");
@@ -214,7 +212,7 @@ test("a save that finishes after switching bots leaves the other bot alone", asy
     await expect(editor).toHaveCount(0);
     expect(
       await loadsWhile(async () => {
-        await cdp.send("Fetch.continueRequest", { requestId: held[0] ?? "" });
+        held[0]?.();
         await expect
           .poll(async () => {
             const response = await page.request.get(`${api}/bots/${saving}/workflows`, { headers });
@@ -236,7 +234,7 @@ test("a save that finishes after leaving and coming back reaches the open panel"
   page,
 }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
-  const server = await startE2eServer({ useAfStub: true });
+  const server = await startProxiedServer({ useAfStub: true });
   try {
     const { api, headers, ids, loadsDuring } = await openPage(page, server, [
       "workflow-back",
@@ -248,15 +246,7 @@ test("a save that finishes after leaving and coming back reaches the open panel"
       data: { name: "Saved flow", steps: [readyCheck] },
     });
     expect(created.status()).toBe(201);
-    const cdp = await page.context().newCDPSession(page);
-    const held: string[] = [];
-    cdp.on("Fetch.requestPaused", ({ requestId, request }) => {
-      if (request.method === "PATCH") held.push(requestId);
-      else void cdp.send("Fetch.continueRequest", { requestId });
-    });
-    await cdp.send("Fetch.enable", {
-      patterns: [{ urlPattern: `${server.url}/api/bots/${saving}/workflows/*` }],
-    });
+    const held = holdSaves(server, saving);
     const toggle = page.getByTestId("toggle-inspector-btn");
     const panel = page.getByTestId("inspector-disclosure-workflows");
     const go = async (botId: string | undefined) => {
@@ -274,9 +264,7 @@ test("a save that finishes after leaving and coming back reaches the open panel"
     expect(await loadsDuring(() => go(other))).toEqual(once(other));
     expect(await loadsDuring(() => go(saving))).toEqual(once(saving));
     await expect(panel).toContainText("Saved flow");
-    expect(
-      await loadsDuring(() => cdp.send("Fetch.continueRequest", { requestId: held[0] ?? "" })),
-    ).toEqual(once(saving));
+    expect(await loadsDuring(async () => held[0]?.())).toEqual(once(saving));
     await expect(panel).toContainText("Saved late");
     await expect(panel).not.toContainText("Saved flow");
     await panel.screenshot(evidence("workflow-saved-after-return.png"));
@@ -289,7 +277,7 @@ test("run status reaches its end on screen without polling or reopening", async 
   test.setTimeout(90_000);
   await page.setViewportSize({ width: 1440, height: 900 });
   let release = "";
-  const server = await startE2eServer({
+  const server = await startProxiedServer({
     useAfStub: true,
     env: (base, env) => {
       release = join(base, "release-provider");
@@ -360,11 +348,7 @@ test("run status reaches its end on screen without polling or reopening", async 
     ).toEqual(perRun);
     expect(await loadsWhile(() => page.waitForTimeout(5_000))).toEqual([]);
 
-    const cdp = await page.context().newCDPSession(page);
-    cdp.on("Fetch.requestPaused", ({ requestId }) => {
-      void cdp.send("Fetch.fulfillRequest", { requestId, responseCode: 503, body: "" });
-    });
-    await cdp.send("Fetch.enable", { patterns: [{ urlPattern: `${server.url}/api/*workflows*` }] });
+    server.onPageRequest(/^\/api\/.*workflows/, () => ({ status: 503, body: "" }));
     expect(
       await loadsDuring(async () => {
         await send(routineRun, {});

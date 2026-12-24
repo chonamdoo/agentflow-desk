@@ -260,6 +260,11 @@ if ! run_masked codesign --verify --deep --strict --verbose=2 "$APP_PATH_NORM"; 
   exit 1
 fi
 
+if [ -n "$(find "$APP_PATH_NORM" \( -iname '*.py' -o -iname '*.pyc' \))" ]; then
+  printf 'Error: Python files are not allowed inside the app bundle (ADR-0019): %s\n' "$APP_PATH" >&2
+  exit 1
+fi
+
 FILE_LIST="$TMP_DIR/files.txt"
 find "$APP_PATH_NORM" -type f | sort > "$FILE_LIST"
 

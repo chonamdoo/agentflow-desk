@@ -1,4 +1,5 @@
 import type {
+  AgentConfigCliDiff,
   AgentConfigDeleteResponse,
   AgentConfigDiff,
   AgentConfigFileContent,
@@ -58,7 +59,7 @@ import type {
   Notice,
   Overview,
   PlannedWorkflow,
-  ProjectStatus,
+  ProjectStatusResponse,
   ProposedSwarmBatches,
   RoleMessageResponse,
   SecretsStatus,
@@ -166,6 +167,7 @@ export interface AgentConfigApi {
   listSkills(projectId: string | null): Promise<AgentSkillListResponse>;
   /** What a session's provider loads from its working directory. */
   loaded(sessionId: string): Promise<LoadedAgentConfig>;
+  cliDiff(): Promise<AgentConfigCliDiff>;
   syncCli(req?: AgentConfigSyncCliRequest): Promise<AgentConfigSyncCliResponse>;
 }
 
@@ -417,7 +419,7 @@ export interface OrchestrationApi {
     projectId: string | null,
     sessionId: string,
   ): Promise<StartFreshRoleResponse>;
-  projectStatus(projectId: string): Promise<ProjectStatus>;
+  projectStatus(projectId: string): Promise<ProjectStatusResponse>;
   overview(): Promise<Overview>;
   notices(query?: {
     projectId?: string;

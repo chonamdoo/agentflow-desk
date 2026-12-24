@@ -10,10 +10,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::contract_parity_gate;
 use crate::settings_effect_gate::{
-    CargoTargetKind, GateOptions, check_repo_with_options as check_g3_repo, check_shrink_only_for,
-    parse_pending_list_with_prefix, parse_prefixed_g_id, read_safe_repo_file, run_cargo_test,
+    CargoTargetKind, GateOptions, cargo_test_result,
+    check_repo_with_test_binaries as check_g3_repo, check_shrink_only_for,
+    parse_pending_list_with_prefix, parse_prefixed_g_id, read_safe_repo_file, run_cargo_tests,
     rust_test_path_matches_target, strip_rust_cfg_test, validate_safe_repo_file,
 };
+use crate::test_binaries::TestBinaries;
 
 pub const AUDIT_MANIFEST_PATH: &str = "tools/g5-release-audit.json";
 pub const PENDING_PATH: &str = "tools/g5-release-pending.txt";
@@ -48,10 +50,10 @@ pub struct ReleaseAuditReport {
 }
 
 impl ReleaseAuditReport {
-    fn failed(release_mode: bool, errors: Vec<String>) -> Self {
+    fn failed(errors: Vec<String>) -> Self {
         Self {
             ok: false,
-            release_mode,
+            release_mode: false,
             g1_pending_count: None,
             g2_ok: false,
             g2_pending_count: 0,
@@ -65,6 +67,25 @@ impl ReleaseAuditReport {
             base_pending_count: None,
             errors,
         }
+    }
+
+    pub fn release_verdict(&self) -> Self {
+        let mut report = self.clone();
+        if !report.release_mode {
+            report.release_mode = true;
+            if report.total_ungated_non_works > 0 {
+                report.errors.push(format!(
+                    "release blocked: {} ungated non-WORKS item(s) remain (g1={}, g2={}, g3={}, g5={})",
+                    report.total_ungated_non_works,
+                    report.g1_pending_count.unwrap_or(0),
+                    report.g2_pending_count,
+                    report.g3_pending_count,
+                    report.g5_pending_count
+                ));
+                report.ok = false;
+            }
+        }
+        report
     }
 }
 
@@ -205,16 +226,34 @@ pub fn check_repo(
 }
 
 pub fn check_repo_with_options(repo_root: &Path, options: &AuditOptions) -> ReleaseAuditReport {
+    check_repo_with_test_binaries(repo_root, options, None)
+}
+
+pub fn check_repo_with_test_binaries(
+    repo_root: &Path,
+    options: &AuditOptions,
+    test_binaries: Option<&TestBinaries>,
+) -> ReleaseAuditReport {
+    let report = audit_repo(repo_root, options, test_binaries);
+    if options.release_mode {
+        report.release_verdict()
+    } else {
+        report
+    }
+}
+
+fn audit_repo(
+    repo_root: &Path,
+    options: &AuditOptions,
+    test_binaries: Option<&TestBinaries>,
+) -> ReleaseAuditReport {
     let canon_root = match fs::canonicalize(repo_root) {
         Ok(p) => p,
         Err(err) => {
-            return ReleaseAuditReport::failed(
-                options.release_mode,
-                vec![format!(
-                    "invalid repo root `{}`: {err}",
-                    repo_root.display()
-                )],
-            );
+            return ReleaseAuditReport::failed(vec![format!(
+                "invalid repo root `{}`: {err}",
+                repo_root.display()
+            )]);
         }
     };
     let mut errors = Vec::new();
@@ -222,14 +261,14 @@ pub fn check_repo_with_options(repo_root: &Path, options: &AuditOptions) -> Rele
         Ok((_, raw)) => raw,
         Err(err) => {
             errors.push(format!("{AUDIT_MANIFEST_PATH}: {err}"));
-            return ReleaseAuditReport::failed(options.release_mode, errors);
+            return ReleaseAuditReport::failed(errors);
         }
     };
     let manifest: ReleaseAuditManifest = match serde_json::from_str(&manifest_raw) {
         Ok(m) => m,
         Err(err) => {
             errors.push(format!("parse {AUDIT_MANIFEST_PATH} failed: {err}"));
-            return ReleaseAuditReport::failed(options.release_mode, errors);
+            return ReleaseAuditReport::failed(errors);
         }
     };
     if manifest.schema_version != 1 {
@@ -265,15 +304,20 @@ pub fn check_repo_with_options(repo_root: &Path, options: &AuditOptions) -> Rele
         base_ref: options.base_ref.clone(),
         vitest_bin: options.vitest_bin.clone(),
     };
-    let g3 = check_g3_repo(&canon_root, &g3_opts);
+    let g3 = check_g3_repo(&canon_root, &g3_opts, test_binaries);
     if !g3.ok {
         for err in &g3.errors {
             errors.push(format!("g3 failed: {err}"));
         }
     }
 
-    let (g4_ok, executed_journey_tests) =
-        run_journey_subset(&canon_root, repo_root, &manifest.journey_tests, &mut errors);
+    let (g4_ok, executed_journey_tests) = run_journey_subset(
+        &canon_root,
+        repo_root,
+        &manifest.journey_tests,
+        test_binaries,
+        &mut errors,
+    );
 
     let (cap_gated_count, manifest_pending) = verify_non_works_items(
         &canon_root,
@@ -313,19 +357,10 @@ pub fn check_repo_with_options(repo_root: &Path, options: &AuditOptions) -> Rele
     let g5_pending_count = pending_file_map.len();
     let total_ungated_non_works =
         g1_pending_count.unwrap_or(0) + g2.pending_count + g3.pending_count + g5_pending_count;
-    if options.release_mode && total_ungated_non_works > 0 {
-        errors.push(format!(
-            "release blocked: {total_ungated_non_works} ungated non-WORKS item(s) remain (g1={}, g2={}, g3={}, g5={})",
-            g1_pending_count.unwrap_or(0),
-            g2.pending_count,
-            g3.pending_count,
-            g5_pending_count
-        ));
-    }
 
     ReleaseAuditReport {
         ok: errors.is_empty(),
-        release_mode: options.release_mode,
+        release_mode: false,
         g1_pending_count,
         g2_ok: g2.ok,
         g2_pending_count: g2.pending_count,
@@ -389,6 +424,7 @@ fn run_journey_subset(
     canon_root: &Path,
     repo_root: &Path,
     tests: &[JourneyTestEntry],
+    test_binaries: Option<&TestBinaries>,
     errors: &mut Vec<String>,
 ) -> (bool, usize) {
     if tests.is_empty() {
@@ -398,6 +434,7 @@ fn run_journey_subset(
         return (false, 0);
     }
     let mut executed = BTreeSet::new();
+    let mut planned = Vec::new();
     let initial_err_count = errors.len();
     for entry in tests {
         if entry.package.is_empty()
@@ -410,45 +447,49 @@ fn run_journey_subset(
             || entry.test_id.starts_with('-')
             || entry.test_id.chars().any(|c| c == '\n' || c == '\r')
         {
-            errors.push(format!(
+            planned.push(Err(format!(
                 "{AUDIT_MANIFEST_PATH}: invalid journey test coordinates (`{}` / `{}`)",
                 entry.target_name, entry.test_id
-            ));
+            )));
             continue;
         }
         let (canon_rel, _) = match validate_safe_repo_file(canon_root, repo_root, &entry.test_path)
         {
             Ok(v) => v,
             Err(e) => {
-                errors.push(format!("{AUDIT_MANIFEST_PATH}: journey testPath: {e}"));
+                planned.push(Err(format!("{AUDIT_MANIFEST_PATH}: journey testPath: {e}")));
                 continue;
             }
         };
         if !rust_test_path_matches_target(&canon_rel, &entry.target_name) {
-            errors.push(format!(
+            planned.push(Err(format!(
                 "{AUDIT_MANIFEST_PATH}: journey testPath `{canon_rel}` does not match target `{}`",
                 entry.target_name
-            ));
+            )));
             continue;
         }
-        let key = (
+        let case = (
             entry.package.clone(),
-            entry.target_name.clone(),
+            CargoTargetKind::Test,
+            Some(entry.target_name.clone()),
             entry.test_id.clone(),
         );
-        if executed.insert(key)
-            && let Err(msg) = run_cargo_test(
-                canon_root,
-                &entry.package,
-                CargoTargetKind::Test,
-                Some(&entry.target_name),
-                &entry.test_id,
-            )
-        {
-            errors.push(format!(
-                "journey `{}` (`{}`) failed: {msg}",
-                entry.target_name, entry.test_id
-            ));
+        if executed.insert(case.clone()) {
+            planned.push(Ok((entry, case)));
+        }
+    }
+    let results = run_cargo_tests(canon_root, &executed, test_binaries);
+    for item in planned {
+        match item {
+            Err(message) => errors.push(message),
+            Ok((entry, case)) => {
+                if let Err(msg) = cargo_test_result(&results, &case) {
+                    errors.push(format!(
+                        "journey `{}` (`{}`) failed: {msg}",
+                        entry.target_name, entry.test_id
+                    ));
+                }
+            }
         }
     }
     (errors.len() == initial_err_count, executed.len())

@@ -1,5 +1,5 @@
 use super::*;
-use crate::providers::StreamDialect;
+use crate::providers::{StreamDialect, VisualDecisionSupport};
 use crate::visual_choice::parse_choice;
 use std::io::Write;
 
@@ -32,20 +32,31 @@ impl Drop for DecisionFormat {
 }
 
 pub(crate) fn supported_subscription(model: &ChatTurnModel) -> bool {
-    if model.provider == crate::providers::SupportedProvider::Agy.id() {
-        return model.subscription_only && model.model == "gemini-4-neon";
-    }
     model.subscription_only
-        && matches!(
-            SupportedProvider::from_id(&model.provider),
-            Ok(SupportedProvider::Codex | SupportedProvider::Claude)
-        )
+        && SupportedProvider::from_id(&model.provider)
+            .is_ok_and(|provider| provider.supports_visual_decision(&model.model))
 }
 
 impl DecisionFormat {
     fn new(provider: &str, dir: &Path) -> Result<Self, CliTurnError> {
-        match SupportedProvider::from_id(provider).map_err(|_| unsupported())? {
-            SupportedProvider::Codex => {
+        let provider = SupportedProvider::from_id(provider).map_err(|_| unsupported())?;
+        Self::for_output(
+            provider.descriptor().models.visual_decision,
+            provider.stream_dialect(),
+            dir,
+        )
+    }
+
+    fn for_output(
+        support: VisualDecisionSupport,
+        dialect: Option<StreamDialect>,
+        dir: &Path,
+    ) -> Result<Self, CliTurnError> {
+        if support == VisualDecisionSupport::Unsupported {
+            return Err(unsupported());
+        }
+        match dialect {
+            Some(StreamDialect::CodexJsonl) => {
                 let path = dir.join(format!("choice-{}.json", uuid::Uuid::new_v4()));
                 let error = |_| {
                     CliTurnError::new("decision_schema_failed", "선택 형식을 준비할 수 없습니다.")
@@ -55,8 +66,8 @@ impl DecisionFormat {
                 file.write_all(SCHEMA.as_bytes()).map_err(error)?;
                 Ok(format)
             }
-            SupportedProvider::Claude => Ok(Self::ValidatedText),
-            SupportedProvider::Agy => Err(unsupported()),
+            Some(StreamDialect::ClaudeStreamJson) => Ok(Self::ValidatedText),
+            None => Err(unsupported()),
         }
     }
 
@@ -136,7 +147,8 @@ pub(super) async fn run(
     }
     cli.write_mode = BotWriteMode::ReadOnly;
     cli.bound_memory = BoundDirectMemory::Forbidden;
-    let boxing = selection.provider == crate::providers::SupportedProvider::Agy.id();
+    let boxing =
+        crate::providers::feature_flags::chooses_screen_action_by_move_calls(&selection.provider);
     cli.decision = Some(if boxing {
         DecisionFormat::Boxing
     } else {
@@ -212,9 +224,12 @@ mod tests {
     fn transport(dialect: StreamDialect) -> TurnTransport {
         TurnTransport::OneShotCli {
             spawn: ProcessSpec {
+                input: None,
                 args: vec!["exec".into(), "--json".into()],
                 env: BTreeMap::new(),
                 env_remove: Vec::new(),
+                login_guard: Default::default(),
+                settings_at: None,
             },
             dialect,
             startup_timeout: StartupTimeout::Standard,
@@ -254,6 +269,28 @@ mod tests {
                 .configure(&mut transport(StreamDialect::CodexJsonl))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn a_provider_without_visual_decision_is_refused_for_every_output_format() {
+        let dir = std::env::temp_dir();
+        for dialect in [StreamDialect::CodexJsonl, StreamDialect::ClaudeStreamJson] {
+            for support in [
+                VisualDecisionSupport::EveryModel,
+                VisualDecisionSupport::ListedModels,
+            ] {
+                assert!(DecisionFormat::for_output(support, Some(dialect), &dir).is_ok());
+            }
+            assert!(
+                DecisionFormat::for_output(VisualDecisionSupport::Unsupported, Some(dialect), &dir)
+                    .is_err()
+            );
+        }
+        for provider in SupportedProvider::ALL {
+            if provider.descriptor().models.visual_decision == VisualDecisionSupport::Unsupported {
+                assert!(DecisionFormat::new(provider.id(), &dir).is_err());
+            }
+        }
     }
 
     #[test]

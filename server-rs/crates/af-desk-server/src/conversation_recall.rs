@@ -6,6 +6,7 @@ use af_desk_db::conversation_recall::{
     ResolvedOneShotQuote, canonicalize_quote_refs, check_client_message_idempotency,
     parse_and_validate_quote_refs,
 };
+use af_desk_db::material_refs::MATERIAL_REF_KEY;
 use af_desk_db::{DbError, DeskDb, SessionRecord};
 use bytes::Bytes;
 use http::StatusCode;
@@ -177,11 +178,12 @@ pub async fn handle_owner_transcript_search(
     }
     let res = run_db(ctx.db, move |db| {
         let aliases = crate::features::read_api::registry::Registry::aliases(db)?;
-        let mut project_id = req.project_id;
-        if let Some(id) = project_id.as_mut() {
-            aliases.storage_id(id);
-        }
-        if let Some(pid) = project_id.as_deref()
+        let requested_project = req.project_id;
+        let stored_project = requested_project.clone().map(|mut id| {
+            aliases.storage_id(&mut id);
+            id
+        });
+        if let Some(pid) = requested_project.as_deref()
             && !scope.allows(Some(pid), &aliases)
         {
             return Err(DbError::Forbidden {
@@ -202,19 +204,26 @@ pub async fn handle_owner_transcript_search(
             });
         }
         let search_scope = OwnerTranscriptSearchScope {
-            project_id: project_id.as_deref(),
+            project_id: stored_project.as_deref().filter(|_| !scope.is_restricted()),
             session_id: req.session_id.as_deref(),
             role: req.role.as_deref(),
             exclude_archived: req.exclude_archived,
         };
-        let mut resp = db.search_owner_transcripts(
+        let mut resp = db.search_owner_transcripts_scoped(
             req.query_text.trim(),
             search_scope,
             req.limit,
             req.cursor,
+            |project_id| {
+                !scope.is_restricted()
+                    || (scope.allows(project_id, &aliases)
+                        && scope.allows_requested(
+                            requested_project.as_deref(),
+                            project_id,
+                            &aliases,
+                        ))
+            },
         )?;
-        resp.hits
-            .retain(|hit| scope.allows(hit.project_id.as_deref(), &aliases));
         for hit in &mut resp.hits {
             if let Some(id) = hit.project_id.as_mut() {
                 aliases.public_id(id);
@@ -281,7 +290,7 @@ pub async fn handle_list_recall_audit(ctx: &Batch1Context<'_>) -> Response<Full<
     };
     let actor = ctx.actor.to_string();
     let res = run_db(ctx.db, move |db| {
-        db.list_recall_audit(limit)
+        db.list_recall_audit_in_projects(scope.owned_in(db)?.as_deref(), limit)
             .map(|rows| crate::approved_recall::visible_recall_audit_rows(db, &actor, &scope, rows))
     })
     .await;
@@ -508,6 +517,9 @@ fn idempotency_check_payload(canonical_refs: &[QuoteRef], body: &Value) -> Value
     let mut payload = json!({ "quoteRefs": canonical_refs });
     if let Some(excludes) = body.get("excludeMemoryIds") {
         payload["excludeMemoryIds"] = excludes.clone();
+    }
+    if let Some(material) = body.get(MATERIAL_REF_KEY) {
+        payload[MATERIAL_REF_KEY] = material.clone();
     }
     payload
 }
@@ -847,7 +859,7 @@ pub async fn maybe_reject_room_quote_promotion(
     ))
 }
 
-fn escape_xml_text(raw: &str) -> String {
+pub(crate) fn escape_xml_text(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for ch in raw.chars() {
         match ch {
@@ -860,7 +872,7 @@ fn escape_xml_text(raw: &str) -> String {
     out
 }
 
-fn escape_xml_attr(raw: &str) -> String {
+pub(crate) fn escape_xml_attr(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for ch in raw.chars() {
         match ch {
@@ -1409,6 +1421,7 @@ mod tests {
                 proj_a.id.clone(),
             ])),
             subagent_control: None,
+            work_tasks: None,
         };
         let scoped_search = handle_owner_transcript_search(
             &scoped_ctx,
@@ -1758,6 +1771,7 @@ mod tests {
             capability_probe: crate::capability::ProbeCtx::default().with_settings(&settings),
             recall_scope: Ok(RecallProjectScope::Projects(vec![proj_a.id.clone()])),
             subagent_control: None,
+            work_tasks: None,
         };
 
         let missing_src = handle_get_item_source(&sess_b.id, "nonexistent-item", &scoped_ctx).await;
@@ -2022,6 +2036,7 @@ mod tests {
             capability_probe: crate::capability::ProbeCtx::default().with_settings(&settings),
             recall_scope: Ok(RecallProjectScope::Unrestricted),
             subagent_control: None,
+            work_tasks: None,
         };
 
         for query_project_id in [af_public_id, proj.id.as_str()] {

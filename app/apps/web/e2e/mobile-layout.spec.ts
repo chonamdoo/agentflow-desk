@@ -99,7 +99,7 @@ for (const size of SIZES) {
     const { context, page } = await openContext(browser, size);
     try {
       const screens: [string, string][] = [
-        ["orchestrator", "/"],
+        ["orchestrator", "/home"],
         ["session", `/sessions/${sessionId}`],
         ["inbox", "/inbox"],
         ["project home", `/projects/${project}`],
@@ -124,9 +124,10 @@ for (const size of SIZES) {
       }
       const drawer = page.getByTestId("mobile-nav");
       await expect(drawer).toBeVisible();
-      await drawer.getByRole("link", { name: /^(Home|홈)$/ }).click();
+      await expect(drawer.getByRole("link", { name: /^(Home|홈)$/ })).toHaveCount(0);
+      await drawer.getByTestId("sidebar-schedules").click();
       await expect(drawer).toBeHidden();
-      await expect(page).toHaveURL(/\/$/);
+      await expect(page).toHaveURL(/\/schedules$/);
 
       await page.goto(`${env("CODEDEN_E2E_URL")}/sessions/${sessionId}`);
       await page.getByRole("button", { name: /^(Toggle right panel|오른쪽 패널 토글)$/ }).click();
