@@ -75,15 +75,14 @@ pub(crate) fn earliest_reset_iso<'a>(resets: impl IntoIterator<Item = &'a str>) 
     best.map(|(_, raw)| raw.to_owned())
 }
 
+type WindowMetaAndGenerations = (
+    HashMap<(String, String, String), WindowScopeMeta>,
+    HashMap<String, (String, i64)>,
+);
+
 pub(crate) fn load_active_window_meta_and_generations(
     db: &DeskDb,
-) -> Result<
-    (
-        HashMap<(String, String, String), WindowScopeMeta>,
-        HashMap<String, (String, i64)>,
-    ),
-    af_desk_db::DbError,
-> {
+) -> Result<WindowMetaAndGenerations, af_desk_db::DbError> {
     let mut meta = HashMap::new();
     let mut generations = HashMap::new();
     db.with_conn(|conn| {

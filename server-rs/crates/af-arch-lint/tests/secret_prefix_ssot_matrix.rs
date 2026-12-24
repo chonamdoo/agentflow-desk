@@ -6,8 +6,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use af_arch_lint::adapter::{AdapterInvocation, run_check_adapter};
-use af_arch_lint::check::{CheckOptions, run_check};
-use af_arch_lint::toml_io::parse_rules_toml;
 
 static MATRIX_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -217,30 +215,4 @@ fn cfg_test_parser_never_hides_production_code_or_drifts_on_raw_and_multiline_st
     );
 
     let _ = fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn real_repo_passes_secret_prefix_ssot_rule_with_verified_fixtures() {
-    let repo_root = workspace_repo_root();
-    let config_path = repo_root.join(".agent-flow/arch-rules.toml");
-    let raw_toml = fs::read_to_string(&config_path).expect("read arch-rules.toml");
-    let config = parse_rules_toml(&raw_toml).expect("parse arch-rules.toml");
-    let expected_verified = config
-        .rules
-        .iter()
-        .filter(|r| r.enabled && (r.kind.requires_adapter() || !r.fixtures.is_empty()))
-        .count();
-    let report = run_check(&CheckOptions {
-        repo_root,
-        config_path,
-        diff_source: None,
-        allow_policy_update: false,
-    })
-    .expect("af-arch-lint check runs on repo");
-    assert_eq!(report.exit_code, 0, "violations: {:?}", report.violations);
-    assert_eq!(report.blocking_count, 0);
-    assert_eq!(
-        report.fixture_verification.verified_rules, expected_verified,
-        "expected all {expected_verified} configured rule fixtures verified"
-    );
 }

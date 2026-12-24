@@ -33,6 +33,7 @@ pub mod file_evidence;
 pub mod genui;
 pub mod health_studio;
 pub mod inbox;
+pub mod incident_approvals;
 pub mod inline_genui;
 mod live_game;
 pub mod liveness;
@@ -271,10 +272,10 @@ pub use ops_studios::{
     FactoryAdmitRequest, FactoryAutonomyMode, FactoryDigestRecord, FactoryItemRecord,
     FactoryLessonRecord, FactoryLoopRecord, FactoryProjectState, FactoryScorecard,
     FactoryScorecardStageDuration, FactoryStartThrottle, FactoryThrottleReason,
-    FactoryWorkerStatus, GitCommitRequest, GitCommitResponse, GitPushRequest, GitPushResponse,
-    GithubConnectionStatus, GithubIssueRecord, GithubIssuesResponse, GithubPrRecord,
-    GithubPrsResponse, GithubSyncStatusRecord, IncidentActionResponse, IncidentRecordEntry,
-    IncidentsStoreResponse, MergeGithubPrResponse, ProjectAutomationSettings,
+    FactoryWorkerRefusal, FactoryWorkerStatus, GitCommitRequest, GitCommitResponse, GitPushRequest,
+    GitPushResponse, GithubConnectionStatus, GithubIssueRecord, GithubIssuesResponse,
+    GithubPrRecord, GithubPrsResponse, GithubSyncStatusRecord, IncidentActionResponse,
+    IncidentRecordEntry, IncidentsStoreResponse, MergeGithubPrResponse, ProjectAutomationSettings,
     ProjectVisionResponse, RunAutomationOutcome, ScorecardParticipantRow, StartThinkSessionRequest,
     StudioDeliverableRecord, StudioRecipeRecord, StudioRecord, UpdateAutomationRequest,
     UpsertGithubIssueRequest,
