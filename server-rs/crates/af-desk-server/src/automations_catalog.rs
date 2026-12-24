@@ -389,7 +389,7 @@ fn scheduled_work_key(auto: &AutomationRecord) -> String {
     format!("automation:{fallback_slug}")
 }
 
-pub(crate) fn list_upcoming_runs(
+pub fn list_upcoming_runs(
     db: &DeskDb,
     data_dir: &Path,
     project_id_filter: Option<&str>,
@@ -405,7 +405,7 @@ pub(crate) fn list_upcoming_runs(
     upcoming_for_automations(db, &automations, project_id_filter, aliases, scope, limit)
 }
 
-pub(crate) fn upcoming_for_automations(
+pub fn upcoming_for_automations(
     db: &DeskDb,
     automations: &[AutomationRecord],
     project_id_filter: Option<&str>,

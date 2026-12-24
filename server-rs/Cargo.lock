@@ -65,6 +65,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "af-desk-bots"
+version = "0.1.0"
+dependencies = [
+ "af-desk-db",
+ "af-desk-factory",
+ "af-protocol",
+ "af-redact",
+ "af-skill-bundle",
+ "bytes",
+ "chrono",
+ "chrono-tz",
+ "http",
+ "http-body-util",
+ "hyper",
+ "libc",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "url",
+ "uuid",
+]
+
+[[package]]
 name = "af-desk-core"
 version = "0.1.0"
 dependencies = [
@@ -182,8 +206,8 @@ version = "0.1.0"
 dependencies = [
  "af-adr-lint",
  "af-arch-lint",
+ "af-desk-bots",
  "af-desk-db",
- "af-desk-factory",
  "af-factory-core",
  "af-journey-runner",
  "af-policy",

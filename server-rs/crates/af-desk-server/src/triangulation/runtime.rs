@@ -488,7 +488,7 @@ fn candidate_project_id(card: &Value) -> Option<String> {
     found
 }
 
-pub(crate) fn genui_block_project_id(block: &Value) -> Option<String> {
+pub fn genui_block_project_id(block: &Value) -> Option<String> {
     [
         "/projectId",
         "/content/projectId",
@@ -614,8 +614,8 @@ async fn plan_and_run(
 type HttpErr = Box<Response<Full<Bytes>>>;
 
 pub struct TriangulationContext<'a> {
-    pub(crate) request: RouteRequest<'a>,
-    pub(crate) env: &'a Arc<ExecEnvState>,
+    pub request: RouteRequest<'a>,
+    pub env: &'a Arc<ExecEnvState>,
 }
 
 fn he(ctx: &RouteRequest<'_>, st: S, code: &str, msg: &str) -> HttpErr {

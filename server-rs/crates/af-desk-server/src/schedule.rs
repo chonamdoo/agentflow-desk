@@ -2636,7 +2636,7 @@ pub fn run_scheduler_tick_sync(
     Ok(started)
 }
 
-pub(crate) struct RoutineRunRequestOptions {
+pub struct RoutineRunRequestOptions {
     pub dry_run: bool,
     pub prompt_override: Option<String>,
     pub tz_offset_minutes: i32,
@@ -2656,7 +2656,7 @@ fn parse_optional_bool_field(
     }
 }
 
-pub(crate) fn parse_routine_run_request(
+pub fn parse_routine_run_request(
     body: &Value,
 ) -> Result<RoutineRunRequestOptions, (&'static str, String)> {
     let Some(obj) = body.as_object() else {
@@ -3280,7 +3280,7 @@ pub fn evaluate_bot_routine_dry_run_at(
     }))
 }
 
-pub(crate) async fn preview_bot_routine_dry_run(
+pub async fn preview_bot_routine_dry_run(
     db: &Arc<DeskDb>,
     bot_id: String,
     routine_id: String,
@@ -3301,7 +3301,7 @@ pub(crate) async fn preview_bot_routine_dry_run(
     .await
 }
 
-pub(crate) async fn dispatch_bot_routine_run(
+pub async fn dispatch_bot_routine_run(
     runtime: BotChatRuntime,
     bot_id: String,
     routine_id: String,
@@ -3327,7 +3327,7 @@ pub(crate) async fn dispatch_bot_routine_run(
     .await
 }
 
-pub(crate) async fn dispatch_bot_routine_run_inner(
+pub async fn dispatch_bot_routine_run_inner(
     runtime: BotChatRuntime,
     bot_id: String,
     routine_id: String,

@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-pub(crate) mod sharing;
+pub mod sharing;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -232,7 +232,7 @@ pub(crate) fn parse_and_validate_guards(guards: &Value) -> Result<AutomationGuar
     })
 }
 
-pub(crate) fn validate_guards_spec(guards: &Value) -> Result<(), String> {
+pub fn validate_guards_spec(guards: &Value) -> Result<(), String> {
     parse_and_validate_guards(guards).map(|_| ())
 }
 
@@ -707,7 +707,7 @@ fn build_project_state_value(
     })
 }
 
-pub(crate) fn automation_to_contract(auto: &AutomationRecord) -> Value {
+pub fn automation_to_contract(auto: &AutomationRecord) -> Value {
     let source = match auto.source.as_str() {
         "builtin" | "global_file" | "project_file" | "database" => auto.source.as_str(),
         _ => "database",
@@ -817,7 +817,7 @@ pub fn automation_to_list_item(
     Ok(context.list_item(auto, last_run, None))
 }
 
-pub(crate) fn automation_matches_project(auto: &AutomationRecord, project_id: &str) -> bool {
+pub fn automation_matches_project(auto: &AutomationRecord, project_id: &str) -> bool {
     if let Some(target_pid) = target_project_id(&auto.target) {
         return target_pid == project_id;
     }
@@ -836,7 +836,7 @@ pub(crate) fn automation_matches_project(auto: &AutomationRecord, project_id: &s
         .is_some_and(|o| o.is_empty() || jstr(&auto.target, "type") == Some("all_projects"))
 }
 
-pub(crate) fn build_automation_list_items(
+pub fn build_automation_list_items(
     db: &DeskDb,
     data_dir: Option<&Path>,
     list: &[AutomationRecord],
@@ -3514,7 +3514,7 @@ fn string_id_array(val: Option<&Value>) -> Vec<Value> {
         .collect()
 }
 
-pub(crate) fn sanitize_automation_event_payload(event_type: &str, payload: &Value) -> Value {
+pub fn sanitize_automation_event_payload(event_type: &str, payload: &Value) -> Value {
     if event_type == "session.pr_feedback" {
         return json!({
             "sessionId": payload.get("sessionId").cloned().unwrap_or(Value::Null),
@@ -3604,7 +3604,7 @@ pub async fn dispatch_automation_event(
 
 pub use crate::automation_scope::runs_in_every_project;
 
-pub(crate) fn automation_run_project(
+pub fn automation_run_project(
     db: &DeskDb,
     scope: &RecallProjectScope,
     automation_id: &str,
@@ -3636,7 +3636,7 @@ fn event_automations(
     Ok((automations, default_project))
 }
 
-pub(crate) async fn dispatch_automation_event_with_outcome(
+pub async fn dispatch_automation_event_with_outcome(
     runtime: &AutomationRuntime,
     event_type: &str,
     project_id: Option<&str>,

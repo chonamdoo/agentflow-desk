@@ -162,7 +162,7 @@ pub fn cancel_active_room_run(state: &BotRuntimeState, room_id: &str) -> bool {
     false
 }
 
-pub(crate) fn halt_active_room_run(
+pub fn halt_active_room_run(
     db: &DeskDb,
     state: &BotRuntimeState,
     room_id: &str,
@@ -182,7 +182,7 @@ pub fn spawn_room_run(runtime: RoomRunnerRuntime, req: RoomRunRequest) {
     spawn_room_run_with_queue(runtime, req, None);
 }
 
-pub(crate) fn spawn_room_run_with_queue(
+pub fn spawn_room_run_with_queue(
     runtime: RoomRunnerRuntime,
     req: RoomRunRequest,
     queue_seq: Option<i64>,
@@ -419,7 +419,7 @@ enum RoomControlAction {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ParsedRoomResponse {
+pub struct ParsedRoomResponse {
     content: String,
     handoff_summary: Option<String>,
     handoff_to: Option<String>,
@@ -1168,7 +1168,7 @@ fn format_room_transcript_entry(
     Some(format!("[{speaker}]: {neutralized}"))
 }
 
-pub(crate) fn format_shared_room_transcript_with_summary(
+pub fn format_shared_room_transcript_with_summary(
     messages: &[Value],
     bots_by_id: &HashMap<String, Value>,
     exclude_message_id: Option<&str>,
@@ -1690,7 +1690,7 @@ pub fn write_room_queue_launch_receipt(
     af_desk_db::write::write_json_atomic(&path, &val)
 }
 
-pub(crate) fn read_room_queue_launch_receipt(
+pub fn read_room_queue_launch_receipt(
     data_dir: &Path,
     room_id: &str,
     request_id: &str,
@@ -1917,7 +1917,7 @@ fn effective_room_turn(
     }
 }
 
-pub(crate) struct RoomOpening<'a> {
+pub struct RoomOpening<'a> {
     pub reply: &'a RoomReplyTarget,
     pub explicit: Option<&'a str>,
     pub content: &'a str,
@@ -1925,7 +1925,7 @@ pub(crate) struct RoomOpening<'a> {
     pub grant: af_protocol::policy::ElevationGrant,
 }
 
-pub(crate) fn room_opening_rejection(
+pub fn room_opening_rejection(
     db: &DeskDb,
     room: &Value,
     room_id: Option<&str>,
@@ -5251,7 +5251,7 @@ async fn commit_room_bot_turn_with_recovery(
     None
 }
 
-pub(crate) fn parse_persisted_reply_target(val: Option<&Value>) -> RoomReplyTarget {
+pub fn parse_persisted_reply_target(val: Option<&Value>) -> RoomReplyTarget {
     let Some(obj) = val.and_then(Value::as_object) else {
         return RoomReplyTarget::Auto;
     };
@@ -5336,7 +5336,7 @@ fn room_grounding_scope(
     )
 }
 
-pub(crate) async fn parse_and_ground_room_response(
+pub async fn parse_and_ground_room_response(
     scope: &crate::decision_grounding::RoomGroundingScope,
     provider: &str,
     raw_text: &str,

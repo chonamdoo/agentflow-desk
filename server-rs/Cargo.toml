@@ -19,6 +19,7 @@ members = [
     "crates/af-desk-providers",
     "crates/af-desk-sessions",
     "crates/af-desk-factory",
+    "crates/af-desk-bots",
     "crates/af-desk-db",
     "crates/af-desk-server",
     "crates/af-desk-tools",
@@ -53,6 +54,10 @@ strip = "symbols"
 panic = "unwind"
 
 [profile.release.package.af-desk-server]
+opt-level = "z"
+strip = "symbols"
+
+[profile.release.package.af-desk-bots]
 opt-level = "z"
 strip = "symbols"
 

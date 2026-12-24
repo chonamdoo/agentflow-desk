@@ -224,14 +224,14 @@ pub struct MaterialDetailResponse {
     pub content: Option<String>,
 }
 
-pub(crate) trait MaterialGuardHost: crate::mobile_project_guard::DeviceTokens {
+pub trait MaterialGuardHost: crate::mobile_project_guard::DeviceTokens {
     fn is_material_ref_guard_test_disabled(&self) -> bool;
 }
 
 #[derive(Clone, Copy)]
 pub struct MaterialGuardContext<'a> {
     pub db: &'a Arc<DeskDb>,
-    pub(crate) b2: &'a dyn MaterialGuardHost,
+    pub b2: &'a dyn MaterialGuardHost,
     pub data_dir: &'a Path,
     pub actor: &'a str,
     pub bearer_token: Option<&'a str>,
