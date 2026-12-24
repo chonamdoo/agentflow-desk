@@ -678,6 +678,8 @@ fn reapply_staged_history_purges(
                        SELECT 1 FROM items WHERE ?1 = 'session' AND session_id = ?2
                        UNION ALL
                        SELECT 1 FROM turns WHERE ?1 = 'session' AND session_id = ?2
+                       UNION ALL
+                       SELECT 1 FROM item_search WHERE ?1 = 'session' AND session_id = ?2
                    )",
                 params![rec.kind, rec.owner_id],
             )?;

@@ -7,9 +7,8 @@ use crate::read::get_session_on_conn;
 use crate::storage_maintenance::MAINTENANCE_BATCH_ROWS;
 use crate::write::{append_event_on_conn, now_millis, with_write_tx};
 
-const SESSION_OWNED_TABLES: [&str; 12] = [
+const SESSION_OWNED_TABLES: [&str; 11] = [
     "events",
-    "item_search",
     "queued_messages",
     "notices",
     "session_tool_approvals",
@@ -210,6 +209,14 @@ pub(crate) fn purge_session_batch_on_conn(
     cap: usize,
     now_ms: i64,
 ) -> Result<(usize, bool), DbError> {
+    let indexed = conn.execute(
+        "DELETE FROM item_search
+         WHERE rowid IN (SELECT rowid FROM item_search WHERE session_id = ?1 LIMIT ?2)",
+        params![session_id, cap as i64],
+    )?;
+    if indexed > 0 {
+        return Ok((indexed, false));
+    }
     let deleted = conn.execute(
         "DELETE FROM items
          WHERE rowid IN (SELECT rowid FROM items WHERE session_id = ?1 LIMIT ?2)",
@@ -288,5 +295,62 @@ mod tests {
                 .expect("pending")
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn accepted_delete_leaves_the_search_index_to_bounded_background_batches() {
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open desk db");
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO sessions
+                     (id, role, started_by, purpose, work_key, scope, provider, autonomy, status,
+                      cwd, created_at, updated_at)
+                 VALUES ('s-long', 'worker', 'user', 'purpose', 'key', 'write',
+                         'never-seen-provider', 'standard', 'idle', '/tmp',
+                         '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+                 INSERT INTO threads (session_id, id, created_at)
+                 VALUES ('s-long', 'main', '2026-01-01T00:00:00Z');
+                 INSERT INTO turns (session_id, id, thread_id, status, started_at)
+                 VALUES ('s-long', 'turn-1', 'main', 'completed', '2026-01-01T00:00:00Z');
+                 WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 120)
+                 INSERT INTO items
+                     (session_id, id, thread_id, turn_id, position, kind, status, data,
+                      created_at, updated_at)
+                 SELECT 's-long', 'item-' || i, 'main', 'turn-1', i, 'message', 'completed',
+                        '{}', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z' FROM n;
+                 INSERT INTO item_search (session_id, item_id, text)
+                 SELECT session_id, id, 'BODY' FROM items WHERE session_id = 's-long';",
+            )?;
+            Ok(())
+        })
+        .expect("seed long conversation");
+        db.delete_session("s-long").expect("delete conversation");
+
+        let remaining = |table: &str| -> i64 {
+            db.with_conn(|conn| {
+                Ok(conn.query_row(
+                    &format!("SELECT COUNT(*) FROM {table} WHERE session_id = 's-long'"),
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
+            .expect("count rows")
+        };
+        assert_eq!(remaining("item_search"), 120);
+        let mut left = remaining("item_search") + remaining("items");
+        for _ in 0..20 {
+            let (_, finished) = db
+                .try_run_session_purge_batch("s-long", 50)
+                .expect("purge batch")
+                .expect("database free");
+            let now = remaining("item_search") + remaining("items");
+            assert!(left - now <= 50, "{left} -> {now}");
+            left = now;
+            if finished {
+                break;
+            }
+        }
+        assert_eq!(left, 0);
+        assert!(db.pending_session_purges().expect("pending").is_empty());
     }
 }

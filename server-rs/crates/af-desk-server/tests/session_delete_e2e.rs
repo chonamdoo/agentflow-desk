@@ -175,7 +175,6 @@ fn assert_content_hidden(root: &Path, id: &str) {
         1
     );
     for sql in [
-        format!("SELECT COUNT(*) FROM item_search WHERE session_id = '{id}'"),
         format!("SELECT COUNT(*) FROM blob_pin WHERE owner_id = '{id}'"),
         format!(
             "SELECT COUNT(*) FROM approved_recall_memories
@@ -210,7 +209,7 @@ fn finish_purge(root: &Path) {
 }
 
 fn assert_content_purged(root: &Path, id: &str) {
-    for table in ["items", "turns", "threads", "events"] {
+    for table in ["items", "item_search", "turns", "threads", "events"] {
         assert_eq!(
             count(
                 root,
@@ -246,8 +245,16 @@ async fn deleted_conversation_stays_deleted_after_restart_and_backup_restore() {
     .await;
     assert_eq!(status, StatusCode::CREATED, "{backup}");
 
+    assert_eq!(
+        search_hits(server.port(), "q=BODY-s-gone").await,
+        owned(&[("s-gone", "item-1")])
+    );
     let (status, deleted) = http(server.port(), Method::DELETE, "/api/sessions/s-gone", None).await;
     assert_eq!(status, StatusCode::OK, "{deleted}");
+    assert_eq!(
+        search_hits(server.port(), "q=BODY-s-gone").await,
+        owned(&[])
+    );
     assert_eq!(deleted["ok"], true);
     assert_eq!(deleted["purgeQueued"], true);
     assert!(!attachment_dir(&root, "s-gone").exists());
