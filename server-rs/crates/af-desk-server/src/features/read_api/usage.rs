@@ -451,7 +451,10 @@ impl ScopedUsageProjects {
         scope: &RecallProjectScope,
         requested: Option<&str>,
     ) -> Result<Self, DbError> {
-        let aliases = if requested.is_none() && !scope.is_restricted() {
+        let names_a_project = requested
+            .map(str::trim)
+            .is_some_and(|id| !id.is_empty() && id != "unassigned");
+        let aliases = if !names_a_project && !scope.is_restricted() {
             Registry::aliases(db).unwrap_or_default()
         } else {
             Registry::aliases(db)?
