@@ -952,7 +952,7 @@ for shell_bin in "${shells[@]}"; do
     "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-server --features test-support --lib -- worktree_retirement --list" \
     "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-server --features test-support --lib -- worktree_removal --list" \
     "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-server --features test-support --lib -- retire_by_identity --list" \
-    "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-server --features test-support --test session_delete_e2e --lib -- every_registered_provider_declares_guardable_dirs_and_credential_env_vars --list" \
+    "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-server --features test-support --lib -- every_registered_provider_declares_guardable_dirs_and_credential_env_vars --list" \
     "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-server --features test-support --lib -- every_provider_settings_dir_is_protected_and_lookalikes_stay_allowed --list" \
     "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-server --features test-support --lib -- every_provider_settings_dir_is_hidden_and_lookalikes_stay_visible --list" \
     "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-server --features test-support --lib -- skill_probe_child_keeps_plain_env_and_drops_every_provider_credential --list" \
