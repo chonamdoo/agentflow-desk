@@ -273,6 +273,7 @@ impl ProviderAdapter for CodexAdapter {
             history_hide: true,
             hooks: false,
             skill_switches: true,
+            cli_memory: crate::providers::CliMemory::NeverSaves,
         },
         skills: super::SkillSpec {
             project_dir: Some(".agents/skills"),

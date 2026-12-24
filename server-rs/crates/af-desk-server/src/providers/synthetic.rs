@@ -118,6 +118,7 @@ impl ProviderAdapter for SyntheticAdapter {
             history_hide: false,
             hooks: false,
             skill_switches: false,
+            cli_memory: crate::providers::CliMemory::NeverSaves,
         },
         skills: SkillSpec {
             project_dir: None,
