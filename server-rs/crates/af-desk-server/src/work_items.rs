@@ -60,9 +60,9 @@ pub fn is_mcp_work_items_tool(tool: &str) -> bool {
     SESSION_WORK_ITEMS_MCP_TOOLS.contains(&tool)
 }
 
-pub(crate) type ReportServerGuard = Box<dyn std::any::Any + Send + Sync>;
+pub type ReportServerGuard = Box<dyn std::any::Any + Send + Sync>;
 
-pub(crate) type ReportServerFuture = std::pin::Pin<
+pub type ReportServerFuture = std::pin::Pin<
     Box<dyn std::future::Future<Output = Option<(String, ReportServerGuard)>> + Send>,
 >;
 
@@ -116,7 +116,7 @@ fn random_session_mcp_token() -> std::io::Result<String> {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SessionMcpScope {
+pub enum SessionMcpScope {
     WorkItems,
     Report,
     WorkItemsAndReport,
@@ -135,7 +135,7 @@ impl SessionMcpScope {
         }
     }
 
-    pub(crate) fn from_role(role: &str) -> Option<Self> {
+    pub fn from_role(role: &str) -> Option<Self> {
         [Self::WorkItems, Self::Report, Self::WorkItemsAndReport]
             .into_iter()
             .find(|scope| role.eq_ignore_ascii_case(scope.role()))
@@ -149,7 +149,7 @@ impl SessionMcpScope {
         }
     }
 
-    pub(crate) fn tools(self) -> Vec<&'static str> {
+    pub fn tools(self) -> Vec<&'static str> {
         let mut names = if self == Self::Report {
             Vec::new()
         } else {

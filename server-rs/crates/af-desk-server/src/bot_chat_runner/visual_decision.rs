@@ -37,7 +37,7 @@ pub fn supported_subscription(model: &ChatTurnModel) -> bool {
 }
 
 #[cfg(not(any(test, feature = "test-support")))]
-pub(crate) fn supported_subscription(model: &ChatTurnModel) -> bool {
+pub fn supported_subscription(model: &ChatTurnModel) -> bool {
     supported_subscription_inner(model)
 }
 

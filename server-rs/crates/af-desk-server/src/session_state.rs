@@ -20,7 +20,7 @@ pub enum AccountTurnReserveError {
     LogoutInProgress,
 }
 
-pub(crate) trait ReportServerStarter: Send + Sync {
+pub trait ReportServerStarter: Send + Sync {
     fn start_report_server(
         self: Arc<Self>,
         db: Arc<DeskDb>,
@@ -39,9 +39,9 @@ pub struct SessionRuntimeState {
     #[cfg(any(test, feature = "test-support"))]
     pub session_auto_retry_delays: Mutex<Option<Vec<Duration>>>,
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) test_utility_executor:
-        Mutex<Option<Arc<dyn crate::utility_model::UtilityModelExecutor>>>,
-    pub(crate) report_mcp_host: Option<Arc<dyn ReportServerStarter>>,
+    pub test_utility_executor: Mutex<Option<Arc<dyn crate::utility_model::UtilityModelExecutor>>>,
+    pub report_mcp_host: Option<Arc<dyn ReportServerStarter>>,
+    pub pm_turn_starter: std::sync::OnceLock<crate::session_runner::PmTurnStarter>,
     pub local_mcp_endpoint: Mutex<Option<String>>,
     pub tool_approvals: Arc<crate::tool_approvals::ToolApprovalBroker>,
     pub subagent_control: Arc<crate::subagent_control::SubagentControlCoordinator>,
@@ -68,6 +68,7 @@ impl SessionRuntimeState {
             #[cfg(any(test, feature = "test-support"))]
             test_utility_executor: Mutex::default(),
             report_mcp_host: None,
+            pm_turn_starter: Default::default(),
             local_mcp_endpoint: Mutex::default(),
             tool_approvals: Arc::default(),
             subagent_control: Arc::default(),

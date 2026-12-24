@@ -153,7 +153,7 @@ dependencies = [
  "af-adr-lint",
  "af-arch-lint",
  "af-desk-db",
- "af-desk-providers",
+ "af-desk-sessions",
  "af-factory-core",
  "af-journey-runner",
  "af-policy",
@@ -188,6 +188,37 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-tungstenite",
+ "url",
+ "uuid",
+]
+
+[[package]]
+name = "af-desk-sessions"
+version = "0.1.0"
+dependencies = [
+ "af-desk-db",
+ "af-desk-providers",
+ "af-factory-core",
+ "af-journey-runner",
+ "af-policy",
+ "af-protocol",
+ "af-redact",
+ "af-skill-bundle",
+ "af-vault",
+ "bytes",
+ "chrono",
+ "futures-util",
+ "getrandom 0.4.3",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "serde",
+ "serde_json",
+ "sha2",
+ "subtle",
+ "thiserror",
+ "tokio",
  "url",
  "uuid",
 ]

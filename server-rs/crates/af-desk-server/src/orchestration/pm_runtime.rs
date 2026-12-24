@@ -50,7 +50,7 @@ use crate::features::af_cli::grade_d_model_preset::is_class_b_off;
 use crate::http_primitives::run_db;
 use crate::providers::{PmSwarmMcpAttachment, SupportedProvider};
 use crate::readonly_brief_mcp::BoxBackendFuture;
-use crate::session_runner::{PmTurnHandle, SessionTurnHost};
+use crate::session_runner::PmTurnHandle;
 use crate::session_state::SessionRuntimeState;
 use crate::swarm_scope_core::{
     CandidateSliceScope, DEFAULT_STERILE_GIT_TIMEOUT, resolve_head_oid_with_timeout,
@@ -2767,22 +2767,19 @@ impl PmTurnHandle for PmTurnMcp {
     }
 }
 
-impl SessionTurnHost for Arc<SessionRuntimeState> {
-    fn home_counter_line(&self) -> Option<String> {
-        crate::orchestration::fleet_runtime::home_counter_line(self.orchestration())
-    }
-
-    async fn start_pm_turn(
-        &self,
-        db: &Arc<DeskDb>,
-        realtime: &Arc<Batch4State>,
-        data_dir: &Path,
-        spec: PmTurnSpec<'_>,
-    ) -> Option<Box<dyn PmTurnHandle>> {
-        start_pm_turn_mcp(db, self, realtime, data_dir, spec)
+pub fn start_boxed_pm_turn<'a>(
+    state: &'a Arc<SessionRuntimeState>,
+    db: &'a Arc<DeskDb>,
+    realtime: &'a Arc<Batch4State>,
+    data_dir: &'a Path,
+    spec: PmTurnSpec<'a>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<Box<dyn PmTurnHandle>>> + Send + 'a>>
+{
+    Box::pin(async move {
+        start_pm_turn_mcp(db, state, realtime, data_dir, spec)
             .await
             .map(|turn| Box::new(turn) as Box<dyn PmTurnHandle>)
-    }
+    })
 }
 
 pub async fn start_pm_turn_mcp(

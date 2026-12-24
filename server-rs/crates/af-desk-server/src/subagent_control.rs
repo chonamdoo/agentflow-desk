@@ -16,7 +16,7 @@ use uuid::Uuid;
 use crate::approved_recall::RecallProjectScope;
 use crate::features::read_api::registry::Registry;
 use crate::providers::SupportedProvider;
-pub(crate) use crate::turn_control_wire::{
+pub use crate::turn_control_wire::{
     ClaudeControlChannelReceiver, ClaudeStopTaskCommand, StopTaskWireOutcome,
 };
 #[cfg(test)]
@@ -27,14 +27,14 @@ pub(crate) use crate::turn_control_wire::{
 pub(crate) const CONNECTION_ID_HEADER: &str = "x-af-connection-id";
 
 tokio::task_local! {
-    pub(crate) static REQUEST_CONNECTION_ID: Option<String>;
+    pub static REQUEST_CONNECTION_ID: Option<String>;
 }
 
-pub(crate) fn current_request_connection_id() -> Option<String> {
+pub fn current_request_connection_id() -> Option<String> {
     REQUEST_CONNECTION_ID.try_with(Clone::clone).ok().flatten()
 }
 
-pub(crate) fn extract_connection_id_header(headers: &http::HeaderMap) -> Option<String> {
+pub fn extract_connection_id_header(headers: &http::HeaderMap) -> Option<String> {
     let mut values = headers.get_all(CONNECTION_ID_HEADER).iter();
     let first = values.next()?;
     if values.next().is_some() {
@@ -54,7 +54,7 @@ const MAX_EVER_ISSUED_TARGETS: usize = 4096;
 const STOP_CMD_CHANNEL_CAPACITY: usize = 32;
 
 #[derive(Clone)]
-pub(crate) struct ClaudeControlChannelSender {
+pub struct ClaudeControlChannelSender {
     cmd_tx: mpsc::Sender<ClaudeStopTaskCommand>,
     stdin_alive: Arc<AtomicBool>,
 }
@@ -84,7 +84,7 @@ impl ClaudeControlChannelSender {
         self.stdin_alive.store(false, Ordering::Release);
     }
 
-    pub(crate) fn dispatch(
+    pub fn dispatch(
         &self,
         request_id: String,
         task_id: String,
@@ -127,16 +127,16 @@ struct ActiveWsConn {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct SubagentTargetBinding {
-    pub(crate) project_id: Option<String>,
-    pub(crate) session_id: String,
-    pub(crate) parent_thread_id: String,
-    pub(crate) turn_id: String,
-    pub(crate) item_id: String,
-    pub(crate) child_thread_id: String,
-    pub(crate) provider: String,
-    pub(crate) task_id: String,
-    pub(crate) execution_gen: u64,
+pub struct SubagentTargetBinding {
+    pub project_id: Option<String>,
+    pub session_id: String,
+    pub parent_thread_id: String,
+    pub turn_id: String,
+    pub item_id: String,
+    pub child_thread_id: String,
+    pub provider: String,
+    pub task_id: String,
+    pub execution_gen: u64,
 }
 
 #[derive(Clone)]
@@ -155,21 +155,21 @@ struct LiveSubagentHandle {
     handle_active: bool,
 }
 
-pub(crate) struct ActiveGenerationMeta {
-    pub(crate) turn_id: String,
-    pub(crate) task_id: String,
-    pub(crate) execution_gen: u64,
+pub struct ActiveGenerationMeta {
+    pub turn_id: String,
+    pub task_id: String,
+    pub execution_gen: u64,
 }
 
-pub(crate) struct ReservedStopDispatch {
-    pub(crate) request_id: String,
-    pub(crate) task_id: String,
-    pub(crate) channel: ClaudeControlChannelSender,
-    pub(crate) outcome_tx: watch::Sender<Option<SubagentStopState>>,
-    pub(crate) outcome_rx: watch::Receiver<Option<SubagentStopState>>,
+pub struct ReservedStopDispatch {
+    pub request_id: String,
+    pub task_id: String,
+    pub channel: ClaudeControlChannelSender,
+    pub outcome_tx: watch::Sender<Option<SubagentStopState>>,
+    pub outcome_rx: watch::Receiver<Option<SubagentStopState>>,
 }
 
-pub(crate) enum ReserveStopOutcome {
+pub enum ReserveStopOutcome {
     Reserved(ReservedStopDispatch),
     Stale,
     NotFound,
@@ -178,22 +178,22 @@ pub(crate) enum ReserveStopOutcome {
     DatabaseError,
 }
 
-pub(crate) struct ReserveStopInput<'a> {
-    pub(crate) db: &'a DeskDb,
-    pub(crate) principal: &'a PrincipalKey,
-    pub(crate) caller_connection_id: Option<&'a str>,
-    pub(crate) control_id: &'a str,
-    pub(crate) binding: &'a SubagentTargetBinding,
+pub struct ReserveStopInput<'a> {
+    pub db: &'a DeskDb,
+    pub principal: &'a PrincipalKey,
+    pub caller_connection_id: Option<&'a str>,
+    pub control_id: &'a str,
+    pub binding: &'a SubagentTargetBinding,
 }
 
-pub(crate) struct WinningGrantCheck<'a> {
-    pub(crate) session_id: &'a str,
-    pub(crate) item_id: &'a str,
-    pub(crate) control_id: &'a str,
-    pub(crate) principal: &'a PrincipalKey,
-    pub(crate) caller_connection_id: Option<&'a str>,
-    pub(crate) expected: &'a SubagentTargetBinding,
-    pub(crate) expected_sha256: &'a str,
+pub struct WinningGrantCheck<'a> {
+    pub session_id: &'a str,
+    pub item_id: &'a str,
+    pub control_id: &'a str,
+    pub principal: &'a PrincipalKey,
+    pub caller_connection_id: Option<&'a str>,
+    pub expected: &'a SubagentTargetBinding,
+    pub expected_sha256: &'a str,
 }
 
 pub(crate) fn control_id_sha256(control_id: &str) -> String {
@@ -355,14 +355,14 @@ impl WsSubagentControl {
         }
     }
 
-    pub(crate) fn connection_id(&self) -> &str {
+    pub fn connection_id(&self) -> &str {
         self.registration.connection_id()
     }
 }
 
 #[derive(Clone)]
 pub struct HttpSubagentControl {
-    pub(crate) coordinator: Arc<SubagentControlCoordinator>,
+    pub coordinator: Arc<SubagentControlCoordinator>,
     pub(crate) principal: Option<PrincipalKey>,
     pub(crate) connection_id: String,
     pub(crate) writable: bool,
@@ -387,13 +387,13 @@ impl HttpSubagentControl {
     }
 }
 
-pub(crate) struct HttpEnrichContext<'a> {
-    pub(crate) db: &'a DeskDb,
-    pub(crate) data_dir: &'a Path,
-    pub(crate) session: &'a SessionRecord,
-    pub(crate) raw_project_id: Option<&'a str>,
-    pub(crate) aliases: &'a Registry,
-    pub(crate) threads: &'a [ThreadRecord],
+pub struct HttpEnrichContext<'a> {
+    pub db: &'a DeskDb,
+    pub data_dir: &'a Path,
+    pub session: &'a SessionRecord,
+    pub raw_project_id: Option<&'a str>,
+    pub aliases: &'a Registry,
+    pub threads: &'a [ThreadRecord],
 }
 
 impl SubagentControlCoordinator {
@@ -507,7 +507,7 @@ impl SubagentControlCoordinator {
         guard.turn_version_supported.insert(key, supported);
     }
 
-    pub(crate) fn is_turn_version_supported(&self, session_id: &str, turn_id: &str) -> bool {
+    pub fn is_turn_version_supported(&self, session_id: &str, turn_id: &str) -> bool {
         let guard = self
             .inner
             .lock()
@@ -578,7 +578,7 @@ impl SubagentControlCoordinator {
         true
     }
 
-    pub(crate) fn current_generation_meta(
+    pub fn current_generation_meta(
         &self,
         session_id: &str,
         item_id: &str,
@@ -651,11 +651,7 @@ impl SubagentControlCoordinator {
         }
     }
 
-    pub(crate) fn child_lock(
-        &self,
-        session_id: &str,
-        item_id: &str,
-    ) -> Arc<tokio::sync::Mutex<()>> {
+    pub fn child_lock(&self, session_id: &str, item_id: &str) -> Arc<tokio::sync::Mutex<()>> {
         let mut guard = self
             .inner
             .lock()
@@ -758,7 +754,7 @@ impl SubagentControlCoordinator {
         Some(control_id)
     }
 
-    pub(crate) fn matches_winning_grant(&self, check: WinningGrantCheck<'_>) -> bool {
+    pub fn matches_winning_grant(&self, check: WinningGrantCheck<'_>) -> bool {
         let guard = self
             .inner
             .lock()
@@ -789,7 +785,7 @@ impl SubagentControlCoordinator {
             && control_id_sha256(check.control_id) == check.expected_sha256
     }
 
-    pub(crate) fn in_flight_receiver(
+    pub fn in_flight_receiver(
         &self,
         session_id: &str,
         item_id: &str,
@@ -804,10 +800,7 @@ impl SubagentControlCoordinator {
             .cloned()
     }
 
-    pub(crate) fn reserve_and_persist_stop(
-        &self,
-        input: ReserveStopInput<'_>,
-    ) -> ReserveStopOutcome {
+    pub fn reserve_and_persist_stop(&self, input: ReserveStopInput<'_>) -> ReserveStopOutcome {
         let mut guard = self
             .inner
             .lock()
@@ -892,7 +885,7 @@ impl SubagentControlCoordinator {
         })
     }
 
-    pub(crate) fn clear_in_flight_watcher(&self, session_id: &str, item_id: &str) {
+    pub fn clear_in_flight_watcher(&self, session_id: &str, item_id: &str) {
         let mut guard = self
             .inner
             .lock()
@@ -902,7 +895,7 @@ impl SubagentControlCoordinator {
             .remove(&(session_id.to_string(), item_id.to_string()));
     }
 
-    pub(crate) fn enrich_items_for_http(
+    pub fn enrich_items_for_http(
         &self,
         ctx: &HttpEnrichContext<'_>,
         items: &mut [ItemRecord],
@@ -1010,7 +1003,7 @@ impl SubagentControlCoordinator {
         attached_any
     }
 
-    pub(crate) fn enrich_ws_events(
+    pub fn enrich_ws_events(
         db: &DeskDb,
         data_dir: Option<&Path>,
         aliases: &Registry,

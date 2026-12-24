@@ -15,11 +15,10 @@ use super::fair_limits::{
     AttachDecision, GateDenyReason, ProjectCapacitySnapshot, QueuedAdmission, StartPermit,
 };
 #[cfg(test)]
-use super::fleet_projector::{FleetProjectorConfig, HoldMode};
+use super::fleet_projector::{FleetProjectorConfig, HoldMode, TriagePageRequest};
 use super::fleet_projector::{
-    FleetTriagePage, HOME_COUNTER_MAX_BYTES, LiveRunRef, ProjectBoardSnapshot,
-    ProjectExceptionItem, ProjectFetchError, ProjectSnapshotFetcher, SharedFleetProjector,
-    TriageCategory, TriageCursorError, TriagePageRequest, truncate_utf8_with_ellipsis,
+    LiveRunRef, ProjectBoardSnapshot, ProjectExceptionItem, ProjectFetchError,
+    ProjectSnapshotFetcher, SharedFleetProjector, TriageCategory, truncate_utf8_with_ellipsis,
 };
 use super::role_wake::{
     RoleTarget, RoleWakePort, WakeProvenance, WakeRequest as RoleWakeRequest, wake_role,
@@ -35,7 +34,8 @@ use crate::factory::ports::{BoardRunDesired, BoardSnapshot};
 use crate::features::af_cli::cli::{AfCallKind, AfInvokeOptions, invoke_af_with_options};
 use crate::http_primitives::run_db;
 pub use crate::session_extensions::{
-    OrchestrationRuntime, apply_estop_observation, sync_global_hold_with_estop,
+    OrchestrationRuntime, apply_estop_observation, home_counter_line, home_triage_page,
+    sync_global_hold_with_estop, triage_label,
 };
 
 const FLEET_POLL_TICK: Duration = Duration::from_secs(1);
@@ -131,39 +131,6 @@ pub fn select_next_pm_admission(
         AdmissionDecision::Admitted(slice) => Ok(slice),
         AdmissionDecision::Denied(reason) => Err(reason),
     }
-}
-
-/// Returns one exception-first fleet triage page bounded to the projector byte and row budgets.
-pub fn home_triage_page(
-    rt: &OrchestrationRuntime,
-    request: &TriagePageRequest,
-) -> Result<FleetTriagePage, TriageCursorError> {
-    rt.fleet.with_projector(|p| p.triage_page(request))
-}
-
-/// Returns the constant-size fleet counter line for the Home `[Turn Context]` naming the most severe triage row, or `None` when no project is tracked.
-pub fn home_counter_line(rt: &OrchestrationRuntime) -> Option<String> {
-    let counter = rt
-        .fleet
-        .with_projector(|p| (!p.projects().is_empty()).then(|| p.format_home_counter_line()))?;
-    let request = TriagePageRequest {
-        max_rows: 1,
-        ..TriagePageRequest::default()
-    };
-    let top = home_triage_page(rt, &request)
-        .ok()
-        .and_then(|page| page.rows.into_iter().next());
-    Some(match top {
-        Some(row) => truncate_utf8_with_ellipsis(
-            &format!(
-                "{counter} top={}:{}",
-                triage_label(row.category),
-                row.project_id
-            ),
-            HOME_COUNTER_MAX_BYTES,
-        ),
-        None => counter,
-    })
 }
 
 fn board_argv(project_id: &str) -> Vec<String> {
@@ -357,17 +324,6 @@ async fn sync_registered_projects(db: &Arc<DeskDb>, fleet: &SharedFleetProjector
             projector.register_project(project.id.clone(), now);
         }
     });
-}
-
-fn triage_label(category: TriageCategory) -> &'static str {
-    match category {
-        TriageCategory::Conflict => "conflict",
-        TriageCategory::Blocked => "blocked",
-        TriageCategory::NeedsYou => "needs_you",
-        TriageCategory::ReadyToMerge => "ready_to_merge",
-        TriageCategory::Stale => "stale",
-        TriageCategory::LockStuck => "lock_stuck",
-    }
 }
 
 fn notice_category(category: TriageCategory) -> Option<&'static str> {

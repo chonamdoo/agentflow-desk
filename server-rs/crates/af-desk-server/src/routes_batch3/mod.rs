@@ -110,6 +110,9 @@ impl Default for Batch3State {
 
 impl Batch3State {
     pub(crate) fn assemble(session: Arc<SessionRuntimeState>) -> Self {
+        session
+            .pm_turn_starter
+            .get_or_init(|| crate::orchestration::pm_runtime::start_boxed_pm_turn);
         Self {
             env: Arc::clone(&session.env),
             bot: Arc::clone(&session.bot),

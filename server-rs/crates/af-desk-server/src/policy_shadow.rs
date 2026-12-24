@@ -792,7 +792,7 @@ fn effective_parent_session_id_of(
     }
 }
 
-pub(crate) fn raises_read_only_chat(session: &SessionRecord, requested: Option<&str>) -> bool {
+pub fn raises_read_only_chat(session: &SessionRecord, requested: Option<&str>) -> bool {
     af_desk_db::models::is_read_only_chat(session.forked_from.as_ref())
         && AutonomyLevel::from_str_lossy(af_desk_db::normalize_autonomy_level(requested))
             .is_some_and(|level| level > AutonomyLevel::ReadOnly)
@@ -1398,13 +1398,13 @@ fn login_name_key(path: &Path) -> String {
     }
 }
 
-pub(crate) struct LoginGuard {
-    pub(crate) resolved_dirs: Vec<String>,
+pub struct LoginGuard {
+    pub resolved_dirs: Vec<String>,
     login_store_names: Vec<String>,
 }
 
 impl LoginGuard {
-    pub(crate) fn for_home(data_dir: &Path, home: Option<&str>) -> Self {
+    pub fn for_home(data_dir: &Path, home: Option<&str>) -> Self {
         let env_vars = registered_provider_home_env_vars();
         let owned: Vec<(String, bool)> = env_vars
             .iter()
@@ -1510,7 +1510,7 @@ impl LoginGuard {
         }
     }
 
-    pub(crate) fn blocks_by_name(&self, path: &Path) -> bool {
+    pub fn blocks_by_name(&self, path: &Path) -> bool {
         let target = login_name_key(path);
         self.login_store_names
             .iter()
@@ -1599,7 +1599,7 @@ pub fn is_protected_path_for_policy(target: &Path, data_dir: &Path, home: Option
 
 const FORBIDDEN_READ_CONFIG_DIR_SEGMENTS: &[&str] = &[".git", ".agent-flow", ".ssh", ".aws"];
 
-pub(crate) fn is_forbidden_config_relative_path(rel: &Path) -> bool {
+pub fn is_forbidden_config_relative_path(rel: &Path) -> bool {
     for comp in rel.components() {
         if let std::path::Component::Normal(seg) = comp {
             let lower = seg.to_string_lossy().to_lowercase();
@@ -1611,7 +1611,7 @@ pub(crate) fn is_forbidden_config_relative_path(rel: &Path) -> bool {
     is_forbidden_config_filename(&rel.to_string_lossy())
 }
 
-pub(crate) fn is_forbidden_config_filename(path: &str) -> bool {
+pub fn is_forbidden_config_filename(path: &str) -> bool {
     let norm = normalize_slash_path(path);
     let name = fold_path_case(norm.rsplit('/').next().unwrap_or_default());
     af_protocol::policy::is_forbidden_config_filename(&norm)
@@ -2386,7 +2386,7 @@ pub fn enforce_provider_policy_with_stop(
     }
 }
 
-pub(crate) fn provider_policy_input(
+pub fn provider_policy_input(
     settings: &Value,
     params: ProviderPolicyStopParams<'_>,
     target: fn(ModelResolutionInput) -> PolicyModelTarget,
@@ -2500,7 +2500,7 @@ pub fn provider_contract_input_on_db(
     provider_contract_input_for_accounts_on_db(db, requested_provider, &[requested_account], false)
 }
 
-pub(crate) fn session_target_model_not_allowed(
+pub fn session_target_model_not_allowed(
     settings: &Value,
     provider: &str,
     model: Option<&str>,

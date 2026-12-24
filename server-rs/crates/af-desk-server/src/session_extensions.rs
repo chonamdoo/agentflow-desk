@@ -5,7 +5,9 @@ use af_desk_db::DeskDb;
 
 use crate::fair_limits::{FairLimitsConfig, SharedFairScheduler};
 use crate::fleet_projector::{
-    FleetProjector, FleetProjectorConfig, HoldMode, SharedFleetProjector,
+    FleetProjector, FleetProjectorConfig, FleetTriagePage, HOME_COUNTER_MAX_BYTES, HoldMode,
+    SharedFleetProjector, TriageCategory, TriageCursorError, TriagePageRequest,
+    truncate_utf8_with_ellipsis,
 };
 use crate::http_primitives::run_db;
 use crate::wake_coalesce::{SharedWakeCoalescer, WakeCoalesceConfig};
@@ -94,5 +96,49 @@ pub fn apply_estop_observation(projector: &mut FleetProjector, active: bool, est
     let generation = gate.last_generation().saturating_add(1);
     if let Err(err) = projector.activate_global_hold(generation, HoldMode::Pause { estop_epoch }) {
         eprintln!("E-STOP global hold activation failed: {err}");
+    }
+}
+
+/// Returns one exception-first fleet triage page bounded to the projector byte and row budgets.
+pub fn home_triage_page(
+    rt: &OrchestrationRuntime,
+    request: &TriagePageRequest,
+) -> Result<FleetTriagePage, TriageCursorError> {
+    rt.fleet.with_projector(|p| p.triage_page(request))
+}
+
+/// Returns the constant-size fleet counter line for the Home `[Turn Context]` naming the most severe triage row, or `None` when no project is tracked.
+pub fn home_counter_line(rt: &OrchestrationRuntime) -> Option<String> {
+    let counter = rt
+        .fleet
+        .with_projector(|p| (!p.projects().is_empty()).then(|| p.format_home_counter_line()))?;
+    let request = TriagePageRequest {
+        max_rows: 1,
+        ..TriagePageRequest::default()
+    };
+    let top = home_triage_page(rt, &request)
+        .ok()
+        .and_then(|page| page.rows.into_iter().next());
+    Some(match top {
+        Some(row) => truncate_utf8_with_ellipsis(
+            &format!(
+                "{counter} top={}:{}",
+                triage_label(row.category),
+                row.project_id
+            ),
+            HOME_COUNTER_MAX_BYTES,
+        ),
+        None => counter,
+    })
+}
+
+pub fn triage_label(category: TriageCategory) -> &'static str {
+    match category {
+        TriageCategory::Conflict => "conflict",
+        TriageCategory::Blocked => "blocked",
+        TriageCategory::NeedsYou => "needs_you",
+        TriageCategory::ReadyToMerge => "ready_to_merge",
+        TriageCategory::Stale => "stale",
+        TriageCategory::LockStuck => "lock_stuck",
     }
 }

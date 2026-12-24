@@ -83,7 +83,7 @@ fn review_timestamp_ms(submitted_at: Option<&str>) -> Option<i64> {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct PrReviewFeedback {
+pub struct PrReviewFeedback {
     #[serde(default)]
     pub id: Option<String>,
     pub author: Option<String>,
@@ -102,7 +102,7 @@ fn default_changes_requested_state() -> String {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct PrInlineComment {
+pub struct PrInlineComment {
     #[serde(default)]
     pub id: Option<String>,
     pub author: Option<String>,
@@ -117,7 +117,7 @@ pub(crate) struct PrInlineComment {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct PrIssueComment {
+pub struct PrIssueComment {
     #[serde(default)]
     pub id: Option<String>,
     pub author: Option<String>,
@@ -129,7 +129,7 @@ pub(crate) struct PrIssueComment {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct PrFeedbackSnapshot {
+pub struct PrFeedbackSnapshot {
     pub head_sha: String,
     pub state: String,
     pub url: String,
@@ -146,7 +146,7 @@ pub(crate) struct PrFeedbackSnapshot {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum PrFeedbackFetchError {
+pub enum PrFeedbackFetchError {
     RateLimited {
         retry_after_secs: u64,
         message: String,
@@ -156,15 +156,15 @@ pub(crate) enum PrFeedbackFetchError {
     Permanent(String),
 }
 
-pub(crate) type PrFeedbackFuture<'a> =
+pub type PrFeedbackFuture<'a> =
     Pin<Box<dyn Future<Output = Result<PrFeedbackSnapshot, PrFeedbackFetchError>> + Send + 'a>>;
 
-pub(crate) trait PrFeedbackSource: Send + Sync {
+pub trait PrFeedbackSource: Send + Sync {
     fn fetch_pr_feedback<'a>(&'a self, repo: &'a RepoRef, pr_number: u64) -> PrFeedbackFuture<'a>;
 }
 
 #[derive(Debug, Clone, Default)]
-pub(crate) struct GhPrFeedbackSource {
+pub struct GhPrFeedbackSource {
     gh: GhCli,
 }
 
@@ -203,7 +203,7 @@ pub fn parse_retry_after_secs(message: &str) -> u64 {
     DEFAULT_RATE_LIMIT_RETRY_AFTER_SECS
 }
 
-pub(crate) fn map_gh_error(err: PortError) -> PrFeedbackFetchError {
+pub fn map_gh_error(err: PortError) -> PrFeedbackFetchError {
     match err {
         PortError::NotFound(msg) => PrFeedbackFetchError::NotFound(msg),
         PortError::TimedOut(msg) | PortError::Io(msg) => PrFeedbackFetchError::Transient(msg),
@@ -482,14 +482,14 @@ struct PrBackoffEntry {
 type PrLockMap = HashMap<(String, i64), Arc<tokio::sync::Mutex<()>>>;
 
 #[derive(Debug, Default)]
-pub(crate) struct PrFeedbackPollerState {
+pub struct PrFeedbackPollerState {
     backoff: HashMap<(String, i64), PrBackoffEntry>,
     project_last_reconcile_ms: HashMap<String, i64>,
     rate_limited_until_ms: i64,
     pr_locks: Mutex<PrLockMap>,
 }
 
-pub(crate) fn global_pr_feedback_poller_state() -> &'static Arc<Mutex<PrFeedbackPollerState>> {
+pub fn global_pr_feedback_poller_state() -> &'static Arc<Mutex<PrFeedbackPollerState>> {
     static STATE: std::sync::OnceLock<Arc<Mutex<PrFeedbackPollerState>>> =
         std::sync::OnceLock::new();
     STATE.get_or_init(|| Arc::new(Mutex::new(PrFeedbackPollerState::default())))
@@ -509,19 +509,19 @@ impl PrFeedbackPollerState {
         )
     }
 
-    pub(crate) fn is_globally_rate_limited(&self, now_ms: i64) -> bool {
+    pub fn is_globally_rate_limited(&self, now_ms: i64) -> bool {
         now_ms < self.rate_limited_until_ms
     }
 
-    pub(crate) fn merge_global_rate_limit(&mut self, until_ms: i64) {
+    pub fn merge_global_rate_limit(&mut self, until_ms: i64) {
         self.rate_limited_until_ms = self.rate_limited_until_ms.max(until_ms);
     }
 
-    pub(crate) fn global_rate_limited_until_ms(&self) -> i64 {
+    pub fn global_rate_limited_until_ms(&self) -> i64 {
         self.rate_limited_until_ms
     }
 
-    pub(crate) fn try_begin_project_reconcile(&mut self, repo: &str, now_ms: i64) -> bool {
+    pub fn try_begin_project_reconcile(&mut self, repo: &str, now_ms: i64) -> bool {
         if self.is_globally_rate_limited(now_ms) {
             return false;
         }
@@ -535,7 +535,7 @@ impl PrFeedbackPollerState {
         true
     }
 
-    pub(crate) fn is_due(&self, repo: &str, pr_number: i64, now_ms: i64) -> bool {
+    pub fn is_due(&self, repo: &str, pr_number: i64, now_ms: i64) -> bool {
         if self.is_globally_rate_limited(now_ms) {
             return false;
         }
@@ -544,11 +544,11 @@ impl PrFeedbackPollerState {
             .is_none_or(|e| now_ms >= e.next_allowed_ms)
     }
 
-    pub(crate) fn record_success(&mut self, repo: &str, pr_number: i64) {
+    pub fn record_success(&mut self, repo: &str, pr_number: i64) {
         self.backoff.remove(&(repo.to_ascii_lowercase(), pr_number));
     }
 
-    pub(crate) fn record_rate_limit(
+    pub fn record_rate_limit(
         &mut self,
         repo: &str,
         pr_number: i64,
@@ -564,7 +564,7 @@ impl PrFeedbackPollerState {
         self.rate_limited_until_ms = self.rate_limited_until_ms.max(until_ms);
     }
 
-    pub(crate) fn record_transient_failure(&mut self, repo: &str, pr_number: i64, now_ms: i64) {
+    pub fn record_transient_failure(&mut self, repo: &str, pr_number: i64, now_ms: i64) {
         let key = (repo.to_ascii_lowercase(), pr_number);
         let entry = self.backoff.entry(key).or_default();
         let exp = entry.consecutive_failures.min(8);
@@ -591,7 +591,7 @@ fn shared_pr_delivery_lock(repo: &str, pr_number: i64) -> Arc<tokio::sync::Mutex
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct ClassifiedPrFeedback {
+pub struct ClassifiedPrFeedback {
     pub category: SessionPrFeedbackCategory,
     pub title: String,
     pub body: String,
@@ -612,7 +612,7 @@ fn review_fingerprint_key(rev: &PrReviewFeedback) -> String {
     digest_hex(&raw)
 }
 
-pub(crate) fn latest_trusted_changes_requested(
+pub fn latest_trusted_changes_requested(
     review_decision: Option<&str>,
     reviews: &[PrReviewFeedback],
 ) -> Vec<PrReviewFeedback> {
@@ -666,7 +666,7 @@ pub(crate) fn latest_trusted_changes_requested(
         .collect()
 }
 
-pub(crate) fn classify_pr_feedback(
+pub fn classify_pr_feedback(
     repository: &str,
     pr_number: i64,
     snapshot: &PrFeedbackSnapshot,
@@ -868,7 +868,7 @@ pub(crate) fn classify_pr_feedback(
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct PrFeedbackPollReport {
+pub struct PrFeedbackPollReport {
     pub disabled: bool,
     pub fetched_prs: usize,
     pub created: usize,
@@ -956,7 +956,7 @@ async fn read_verified_worktree_state(
     })
 }
 
-pub(crate) async fn discover_verified_project_pr_owners(
+pub async fn discover_verified_project_pr_owners(
     db: &Arc<DeskDb>,
     project_id: &str,
     repo: &RepoRef,
@@ -1043,7 +1043,7 @@ pub(crate) async fn discover_verified_project_pr_owners(
     Ok(matched)
 }
 
-pub(crate) fn bind_verified_pr_from_project_record(
+pub fn bind_verified_pr_from_project_record(
     db: &DeskDb,
     session_id: &str,
     project_id: &str,
@@ -1074,7 +1074,7 @@ pub(crate) fn bind_verified_pr_from_project_record(
     Ok(true)
 }
 
-pub(crate) fn bind_verified_synced_project_prs(
+pub fn bind_verified_synced_project_prs(
     db: &DeskDb,
     project_id: &str,
     fresh_prs: &[Value],
@@ -1717,7 +1717,7 @@ pub(crate) async fn poll_session_pr_feedback_once(
     .await
 }
 
-pub(crate) async fn poll_session_pr_feedback_once_with_executor(
+pub async fn poll_session_pr_feedback_once_with_executor(
     runtime: &impl PrFeedbackRuntime,
     source: &dyn PrFeedbackSource,
     poller_state: &mut PrFeedbackPollerState,
@@ -2028,7 +2028,7 @@ fn pr_feedback_poll_interval(raw: Option<&str>) -> Duration {
     )
 }
 
-pub(crate) fn spawn_session_pr_feedback_poller(
+pub fn spawn_session_pr_feedback_poller(
     runtime: impl PrFeedbackRuntime + 'static,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {

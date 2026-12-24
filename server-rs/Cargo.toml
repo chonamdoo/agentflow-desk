@@ -17,6 +17,7 @@ members = [
     "crates/af-skills-sync",
     "crates/af-desk-core",
     "crates/af-desk-providers",
+    "crates/af-desk-sessions",
     "crates/af-desk-db",
     "crates/af-desk-server",
     "crates/af-desk-tools",
@@ -51,6 +52,10 @@ strip = "symbols"
 panic = "unwind"
 
 [profile.release.package.af-desk-server]
+opt-level = "z"
+strip = "symbols"
+
+[profile.release.package.af-desk-sessions]
 opt-level = "z"
 strip = "symbols"
 

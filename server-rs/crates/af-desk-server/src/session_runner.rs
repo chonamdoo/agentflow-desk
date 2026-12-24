@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::Hash;
 use std::path::{Component, Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -243,9 +244,18 @@ pub struct SpawnTurnParams {
     pub turn_wake: Option<crate::turn_wake::TurnWake>,
 }
 
-pub(crate) trait PmTurnHandle: Send + Sync {
+pub trait PmTurnHandle: Send + Sync {
     fn pm_swarm_attachment(&self) -> crate::providers::PmSwarmMcpAttachment;
 }
+
+pub type PmTurnStarter =
+    for<'a> fn(
+        &'a Arc<SessionRuntimeState>,
+        &'a Arc<DeskDb>,
+        &'a Arc<Batch4State>,
+        &'a Path,
+        crate::role_turn_types::PmTurnSpec<'a>,
+    ) -> Pin<Box<dyn Future<Output = Option<Box<dyn PmTurnHandle>>> + Send + 'a>>;
 
 pub(crate) trait SessionTurnHost {
     fn home_counter_line(&self) -> Option<String>;
@@ -256,6 +266,23 @@ pub(crate) trait SessionTurnHost {
         data_dir: &Path,
         spec: crate::role_turn_types::PmTurnSpec<'_>,
     ) -> impl Future<Output = Option<Box<dyn PmTurnHandle>>> + Send;
+}
+
+impl SessionTurnHost for Arc<SessionRuntimeState> {
+    fn home_counter_line(&self) -> Option<String> {
+        crate::session_extensions::home_counter_line(self.orchestration())
+    }
+
+    async fn start_pm_turn(
+        &self,
+        db: &Arc<DeskDb>,
+        realtime: &Arc<Batch4State>,
+        data_dir: &Path,
+        spec: crate::role_turn_types::PmTurnSpec<'_>,
+    ) -> Option<Box<dyn PmTurnHandle>> {
+        let start = self.pm_turn_starter.get()?;
+        start(self, db, realtime, data_dir, spec).await
+    }
 }
 
 /// Probes an installed provider CLI binary in enriched `PATH` directories without reading `AFDESK_TEST_PROVIDER_BIN`.
@@ -511,7 +538,7 @@ fn parse_session_mode_and_lens_from_record(
     Ok((mode, lens))
 }
 
-pub(crate) fn is_everyday_session_record(session: &SessionRecord) -> bool {
+pub fn is_everyday_session_record(session: &SessionRecord) -> bool {
     parse_session_mode_and_lens_from_record(session)
         .ok()
         .is_some_and(|(mode, _)| mode.is_some_and(SessionModeKind::is_everyday))
@@ -1742,7 +1769,7 @@ pub fn resolve_workflow_step_invocation(
     (resolved, invocation)
 }
 
-pub(crate) fn merge_activity_events(target: &mut Vec<Value>, incoming: &[Value]) {
+pub fn merge_activity_events(target: &mut Vec<Value>, incoming: &[Value]) {
     for item in incoming {
         let Some(name) = item
             .get("name")
@@ -1836,7 +1863,7 @@ where
     Err(DbError::Poisoned)
 }
 
-pub(crate) async fn drain_next_queued_turn(
+pub async fn drain_next_queued_turn(
     db: &Arc<DeskDb>,
     state: &Arc<SessionRuntimeState>,
     realtime: &Arc<Batch4State>,
@@ -1991,7 +2018,7 @@ pub fn cancel_non_af_active_turns_on_estop(
     (cancelled_ids, done_waiters)
 }
 
-pub(crate) fn cancel_timeout_duration() -> Duration {
+pub fn cancel_timeout_duration() -> Duration {
     let millis = std::env::var("AFDESK_CANCEL_TIMEOUT_MS")
         .ok()
         .and_then(|raw| raw.trim().parse::<u64>().ok())
@@ -2118,7 +2145,7 @@ pub(crate) async fn resolve_session_account_isolation(
 }
 
 #[cfg(any(test, feature = "test-support"))]
-pub(crate) async fn resolve_session_account_isolation_for_state(
+pub async fn resolve_session_account_isolation_for_state(
     state: &crate::runtime_state::ExecEnvState,
     db: &Arc<DeskDb>,
     data_dir: &Path,
@@ -2363,7 +2390,7 @@ async fn resolve_session_account_isolation_with_agy_home(
     Ok((env, env_remove, resolved_id, auth_generation))
 }
 
-pub(crate) async fn resolve_agy_env_for_session(
+pub async fn resolve_agy_env_for_session(
     state: &crate::runtime_state::ExecEnvState,
     db: &Arc<DeskDb>,
     data_dir: &Path,
@@ -2455,7 +2482,7 @@ async fn at_real_project_folder(
     }
 }
 
-pub(crate) async fn resolve_effective_session_cwd(
+pub async fn resolve_effective_session_cwd(
     db: &Arc<DeskDb>,
     data_dir: &Path,
     session: &SessionRecord,
@@ -2594,7 +2621,7 @@ async fn resolve_recorded_session_cwd(
     ))
 }
 
-pub(crate) async fn resolve_session_read_workspace_dir(
+pub async fn resolve_session_read_workspace_dir(
     db: &Arc<DeskDb>,
     data_dir: &Path,
     session: &SessionRecord,
@@ -2841,7 +2868,7 @@ async fn resolve_session_project_metadata(
     }
 }
 
-pub(crate) fn resolve_raw_session_autonomy_on_db(
+pub fn resolve_raw_session_autonomy_on_db(
     db: &DeskDb,
     settings: &Value,
     session: &SessionRecord,
@@ -2862,7 +2889,7 @@ pub(crate) fn resolve_raw_session_autonomy_on_db(
     )
 }
 
-pub(crate) fn effective_session_autonomy_on_db(
+pub fn effective_session_autonomy_on_db(
     db: &DeskDb,
     data_dir: &Path,
     session: &SessionRecord,
@@ -5306,23 +5333,23 @@ async fn route_session_bot_mention(
 }
 
 #[derive(Clone)]
-pub(crate) struct UsagePersistenceTarget {
-    pub(crate) session_id: String,
-    pub(crate) turn_id: String,
-    pub(crate) thread_id: String,
-    pub(crate) project_id: Option<String>,
-    pub(crate) provider: String,
-    pub(crate) account_id: Option<String>,
-    pub(crate) auth_generation: Option<i64>,
-    pub(crate) model: Option<String>,
-    pub(crate) role: String,
-    pub(crate) source: String,
-    pub(crate) automation_id: Option<String>,
-    pub(crate) initiator_kind: UsageInitiatorKind,
-    pub(crate) codex_thread_id: Option<String>,
-    pub(crate) codex_is_resumed: bool,
-    pub(crate) prefix_sha256: Option<String>,
-    pub(crate) started_at: Option<i64>,
+pub struct UsagePersistenceTarget {
+    pub session_id: String,
+    pub turn_id: String,
+    pub thread_id: String,
+    pub project_id: Option<String>,
+    pub provider: String,
+    pub account_id: Option<String>,
+    pub auth_generation: Option<i64>,
+    pub model: Option<String>,
+    pub role: String,
+    pub source: String,
+    pub automation_id: Option<String>,
+    pub initiator_kind: UsageInitiatorKind,
+    pub codex_thread_id: Option<String>,
+    pub codex_is_resumed: bool,
+    pub prefix_sha256: Option<String>,
+    pub started_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -5482,7 +5509,7 @@ fn resolve_session_cost_and_next_state_on_conn(
     }
 }
 
-pub(crate) async fn persist_usage_snapshot(
+pub async fn persist_usage_snapshot(
     db: &Arc<DeskDb>,
     target: UsagePersistenceTarget,
     snapshot: Option<&CliUsageSnapshot>,

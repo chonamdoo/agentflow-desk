@@ -31,11 +31,11 @@ use crate::routes_wave0::json_error_opts;
 
 pub use crate::recall_scope::read_scope;
 
-pub(crate) async fn with_request_scope<F: Future>(scope: RecallProjectScope, work: F) -> F::Output {
+pub async fn with_request_scope<F: Future>(scope: RecallProjectScope, work: F) -> F::Output {
     REQUEST_SCOPE.scope(scope, work).await
 }
 
-pub(crate) fn mobile_session_scope(
+pub fn mobile_session_scope(
     actor: &str,
     bearer: Option<&str>,
     verify: impl Fn(&str) -> Option<VerifiedMobileSession>,
@@ -46,15 +46,15 @@ pub(crate) fn mobile_session_scope(
     recall_scope_for_bearer(actor, bearer, verify)
 }
 
-pub(crate) fn actor_read_scope(actor: &str) -> RecallProjectScope {
+pub fn actor_read_scope(actor: &str) -> RecallProjectScope {
     read_scope(&mobile_session_scope(actor, None, |_| None))
 }
 
-pub(crate) trait DeviceTokens: Sync {
+pub trait DeviceTokens: Sync {
     fn verify_cds_token(&self, token: &str) -> Option<VerifiedMobileSession>;
 }
 
-pub(crate) struct GuardedRequest<'a> {
+pub struct GuardedRequest<'a> {
     pub parts: &'a Parts,
     pub path: &'a str,
     pub body: &'a Bytes,
@@ -81,14 +81,14 @@ impl GuardedRequest<'_> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Authorized {
+pub struct Authorized {
     pub scope: RecallProjectScope,
     pub strip_foreign_items: bool,
     missing: Option<Refusal>,
 }
 
 impl Authorized {
-    pub(crate) fn missing_answer(
+    pub fn missing_answer(
         &self,
         csp_host: Option<&str>,
         skip_csp: bool,
@@ -116,7 +116,7 @@ fn pass(
     })
 }
 
-pub(crate) fn is_project_scoped(parts: &Parts, actor: &str, b2: &dyn DeviceTokens) -> bool {
+pub fn is_project_scoped(parts: &Parts, actor: &str, b2: &dyn DeviceTokens) -> bool {
     let presented = crate::auth::presented_bearer(parts);
     mobile_session_scope(actor, presented.as_deref(), |token| {
         b2.verify_cds_token(token)
@@ -124,9 +124,7 @@ pub(crate) fn is_project_scoped(parts: &Parts, actor: &str, b2: &dyn DeviceToken
     .is_ok_and(|scope| scope.is_restricted())
 }
 
-pub(crate) async fn authorize(
-    req: GuardedRequest<'_>,
-) -> Result<Authorized, Box<Response<Full<Bytes>>>> {
+pub async fn authorize(req: GuardedRequest<'_>) -> Result<Authorized, Box<Response<Full<Bytes>>>> {
     let presented = crate::auth::presented_bearer(req.parts);
     let scope = mobile_session_scope(req.actor, presented.as_deref(), |token| {
         req.b2.verify_cds_token(token)
@@ -312,7 +310,7 @@ fn is_orchestrator_path(path: &str) -> bool {
         .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
-pub(crate) async fn strip_foreign_items(
+pub async fn strip_foreign_items(
     db: Option<&Arc<DeskDb>>,
     scope: RecallProjectScope,
     response: Response<BoxBody>,

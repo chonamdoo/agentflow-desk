@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::bot_chat_runner::resolve_account_runtime_env;
+pub use crate::bot_chat_runner::resolve_account_runtime_env;
 use crate::event_hub::{Batch4State, sync_db_events_and_notify};
 use crate::providers::contract::{
     ContractFeature, ProviderContractAction, ProviderContractRejection,
@@ -33,7 +33,7 @@ const DEFAULT_MAX_OUTPUT_CHARS: usize = 512;
 const MAX_MODEL_ID_CHARS: usize = 160;
 const MAX_DEDUP_KEYS: usize = 4_096;
 
-pub(crate) fn digest_hex(input: &str) -> String {
+pub fn digest_hex(input: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(input.as_bytes());
     let digest = hasher.finalize();
@@ -49,7 +49,7 @@ pub(crate) fn global_handoff_dedup() -> &'static UtilityDedupCache {
     DEDUP.get_or_init(UtilityDedupCache::default)
 }
 
-pub(crate) fn global_notice_dedup() -> &'static UtilityDedupCache {
+pub fn global_notice_dedup() -> &'static UtilityDedupCache {
     static DEDUP: std::sync::OnceLock<UtilityDedupCache> = std::sync::OnceLock::new();
     DEDUP.get_or_init(UtilityDedupCache::default)
 }
@@ -324,9 +324,7 @@ fn is_utility_provider_off(provider: &str) -> bool {
     matches!(provider, "none" | "off" | "disabled")
 }
 
-pub(crate) fn ensure_utility_provider_capable(
-    provider: &str,
-) -> Result<(), ProviderContractRejection> {
+pub fn ensure_utility_provider_capable(provider: &str) -> Result<(), ProviderContractRejection> {
     if provider == "auto" || is_utility_provider_off(provider) {
         return Ok(());
     }
@@ -431,7 +429,7 @@ pub(crate) fn resolve_utility_route(
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct UtilityModelRequest {
+pub struct UtilityModelRequest {
     pub job: UtilityJob,
     pub prompt: String,
     pub allow_tools: bool,
@@ -440,15 +438,15 @@ pub(crate) struct UtilityModelRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum UtilityModelError {
+pub enum UtilityModelError {
     Timeout,
     Failed(String),
 }
 
-pub(crate) type UtilityModelFuture<'a> =
+pub type UtilityModelFuture<'a> =
     Pin<Box<dyn Future<Output = Result<String, UtilityModelError>> + Send + 'a>>;
 
-pub(crate) trait UtilityModelExecutor: Send + Sync {
+pub trait UtilityModelExecutor: Send + Sync {
     fn execute<'a>(
         &'a self,
         provider: &'a str,
@@ -473,7 +471,7 @@ impl HostUtilityModelExecutor {
     }
 }
 
-pub(crate) fn make_utility_executor(
+pub fn make_utility_executor(
     db: Arc<DeskDb>,
     state: Arc<SessionRuntimeState>,
     data_dir: PathBuf,
@@ -643,7 +641,7 @@ impl UtilityModelExecutor for HostUtilityModelExecutor {
 }
 
 #[derive(Default)]
-pub(crate) struct UtilityDedupCache {
+pub struct UtilityDedupCache {
     inner: Mutex<(HashSet<String>, VecDeque<String>)>,
 }
 
@@ -1025,7 +1023,7 @@ pub(crate) fn spawn_post_turn_utility_jobs(
     });
 }
 
-pub(crate) fn normalize_legacy_utility_followups(items: &mut [Value]) {
+pub fn normalize_legacy_utility_followups(items: &mut [Value]) {
     for item in items {
         let Some(obj) = item.as_object_mut() else {
             continue;
@@ -1148,7 +1146,7 @@ pub(crate) fn persist_followups_item(
     })
 }
 
-pub(crate) async fn resolve_notice_summary_with_executor(
+pub async fn resolve_notice_summary_with_executor(
     settings: &Value,
     notice_id: &str,
     raw_text: &str,
@@ -1180,7 +1178,7 @@ pub(crate) async fn resolve_notice_summary_with_executor(
     res.text.and_then(|s| sanitize_utility_output(&s, 200))
 }
 
-pub(crate) async fn resolve_handoff_summary_with_executor(
+pub async fn resolve_handoff_summary_with_executor(
     settings: &Value,
     dedup_key: &str,
     source_text: &str,

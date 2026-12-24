@@ -96,8 +96,8 @@ const MAX_INCOMPLETE_ITEMS_LIMIT: usize = 20;
 const MAX_PROJECT_ID_LEN: usize = 128;
 const JSONRPC_PARSE_ERROR: i64 = -32700;
 const JSONRPC_INVALID_REQUEST: i64 = -32600;
-pub(crate) const JSONRPC_METHOD_NOT_FOUND: i64 = -32601;
-pub(crate) const JSONRPC_INVALID_PARAMS: i64 = -32602;
+pub const JSONRPC_METHOD_NOT_FOUND: i64 = -32601;
+pub const JSONRPC_INVALID_PARAMS: i64 = -32602;
 
 /// Structured error attached to a failing project brief source envelope.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1148,7 +1148,7 @@ pub async fn maybe_start_readonly_brief_mcp_for_role_session(
     .await
 }
 
-pub(crate) fn random_bearer_token() -> std::io::Result<String> {
+pub fn random_bearer_token() -> std::io::Result<String> {
     let mut bytes = [0u8; 32];
     getrandom::fill(&mut bytes)?;
     let mut token = String::with_capacity(bytes.len() * 2);
@@ -1186,7 +1186,7 @@ pub(crate) fn rpc_error(id: Value, code: i64, message: &str) -> Value {
     json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
 }
 
-pub(crate) async fn respond_jsonrpc<D, Fut>(body: &[u8], dispatch: D) -> McpResponse
+pub async fn respond_jsonrpc<D, Fut>(body: &[u8], dispatch: D) -> McpResponse
 where
     D: FnOnce(String, Value) -> Fut,
     Fut: Future<Output = Result<Value, (i64, String)>>,

@@ -64,7 +64,7 @@ pub mod turn_order;
 #[cfg(any(test, feature = "test-support"))]
 pub mod visual_decision;
 #[cfg(not(any(test, feature = "test-support")))]
-pub(crate) mod visual_decision;
+pub mod visual_decision;
 
 use self::turn_order::{
     TurnEnqueueMeta, TurnOrderRegistry, TurnTicket, shared_turn_order_registry,
@@ -105,7 +105,7 @@ const PASS1_PENDING: &str = "1단계 심화 프롬프트 재작성 중…";
 const SINGLE_PASS_PENDING: &str = "생각 중…";
 const ESTOP_POLL_INTERVAL: Duration = Duration::from_millis(200);
 
-pub(crate) fn localize_answer_language(prompt: String, data_dir: &Path) -> String {
+pub fn localize_answer_language(prompt: String, data_dir: &Path) -> String {
     if af_desk_db::read_ui_locale(&af_desk_db::read_settings_json(data_dir)) != "en" {
         return prompt;
     }
@@ -547,14 +547,14 @@ pub fn extract_rewritten_prompt(pass1_output: &str) -> String {
         .to_owned()
 }
 
-pub(crate) fn strip_rewritten_prompt_tags(text: &str) -> String {
+pub fn strip_rewritten_prompt_tags(text: &str) -> String {
     text.replace("<rewritten_prompt>", "")
         .replace("</rewritten_prompt>", "")
         .trim()
         .to_owned()
 }
 
-pub(crate) fn is_deep_drill_bot(bot: &Value) -> bool {
+pub fn is_deep_drill_bot(bot: &Value) -> bool {
     if let Some(override_flag) = bot["deepDrillOverride"].as_bool() {
         return override_flag;
     }
@@ -569,7 +569,7 @@ pub(crate) fn is_deep_drill_bot(bot: &Value) -> bool {
 
 pub use crate::bot_shared::resolve_mentioned_bot;
 use crate::bot_shared::{MentionMode, bot_mentions, mention_task};
-pub(crate) use crate::bot_shared::{
+pub use crate::bot_shared::{
     is_mention_prefix_boundary, mentions_estopped_bot, strip_mention_boundary,
     strip_prefix_case_insensitive,
 };
@@ -608,7 +608,7 @@ pub fn direct_api_owner_only_error() -> DbError {
 
 pub use crate::bot_shared::direct_api_selection_gate;
 use crate::bot_shared::gated_bot_provider;
-pub(crate) use crate::bot_shared::{
+pub use crate::bot_shared::{
     direct_api_selection_gate_with_probe, direct_api_unavailable_db_error,
 };
 
@@ -684,7 +684,7 @@ pub fn gate_bot_turn(
     }
 }
 
-pub(crate) fn precheck_cwd_kind(
+pub fn precheck_cwd_kind(
     db: &DeskDb,
     bot_id: &str,
     context: BotTurnContext,
@@ -775,7 +775,7 @@ fn bot_provider_rejection_for_bot(
     Ok(gate_bot_turn(db.data_dir(), bot, Some(&provider_id), context, cwd_kind).rejection)
 }
 
-pub(crate) fn bot_turn_provider_rejection_with_probe(
+pub fn bot_turn_provider_rejection_with_probe(
     db: &DeskDb,
     bot_id: &str,
     provider_override: Option<&str>,
@@ -830,7 +830,7 @@ fn body_is_non_owner_direct_origin(body: &Value) -> bool {
         .any(|key| body.get(key).is_some_and(|v| !v.is_null()))
 }
 
-pub(crate) fn bot_direct_message_provider_rejection_with_probe(
+pub fn bot_direct_message_provider_rejection_with_probe(
     db: &DeskDb,
     bot_id: &str,
     provider_override: Option<&str>,
@@ -965,13 +965,13 @@ pub struct BotChatTurn {
     pub(crate) file_sink: FileEvidenceSink,
     pub(crate) pinned_skill: Option<(String, String)>,
     pub(crate) pinned_skills: Vec<(String, String)>,
-    pub(crate) elevation_grant: af_protocol::policy::ElevationGrant,
-    pub(crate) initiator_kind: UsageInitiatorKind,
+    pub elevation_grant: af_protocol::policy::ElevationGrant,
+    pub initiator_kind: UsageInitiatorKind,
     direct_cwd: Option<PathBuf>,
     memory_boundary: MemoryInjectionBoundary,
     delegation: Option<DirectDelegation>,
     bot: Value,
-    pub(crate) conversation_id: String,
+    pub conversation_id: String,
     message_id: String,
     user_seq: i64,
     assistant_seq: i64,
@@ -1048,7 +1048,7 @@ impl BotChatTurn {
     }
 }
 
-pub(crate) fn prepare_bot_chat_turn(
+pub fn prepare_bot_chat_turn(
     db: &DeskDb,
     bot_id: &str,
     body: &Value,
@@ -1067,7 +1067,7 @@ pub fn prepare_bot_chat_turn_with_registry(
     prepare_chat_turn(db, bot_id, body, origin, registry, None, Default::default())
 }
 
-pub(crate) fn apply_direct_turn_options(
+pub fn apply_direct_turn_options(
     turn: Option<&mut BotChatTurn>,
     model_selection: Option<af_desk_db::write_sessions::ChatTurnModel>,
     effort_override: Option<String>,
@@ -1084,7 +1084,7 @@ pub(crate) fn apply_direct_turn_options(
     }
 }
 
-pub(crate) fn apply_workflow_turn_options(
+pub fn apply_workflow_turn_options(
     turn: Option<&mut BotChatTurn>,
     pinned_skills: Vec<(String, String)>,
 ) {
@@ -1101,7 +1101,7 @@ pub(crate) fn apply_workflow_turn_options(
     }
 }
 
-pub(crate) fn prepare_direct_chat_turn(
+pub fn prepare_direct_chat_turn(
     db: &DeskDb,
     bot_id: &str,
     body: &Value,
@@ -2434,10 +2434,9 @@ pub fn build_bot_pass_invocation(
 
 #[cfg(test)]
 use crate::bot_shared::is_supported_isolated_provider;
-pub(crate) use crate::bot_shared::{
-    resolve_account_runtime_env, resolve_account_runtime_env_with_generation,
-    resolve_vault_secret_str,
-};
+pub use crate::bot_shared::resolve_account_runtime_env;
+pub use crate::bot_shared::resolve_account_runtime_env_with_generation;
+pub(crate) use crate::bot_shared::resolve_vault_secret_str;
 
 struct BotCliSpec<'a> {
     bot: &'a Value,
@@ -3768,7 +3767,7 @@ fn sanitize_progress_display_name(raw: Option<&str>) -> String {
         .unwrap_or_else(|| "Bot".to_string())
 }
 
-pub(crate) fn bot_progress_label(display_name: &str, phase: &str) -> String {
+pub fn bot_progress_label(display_name: &str, phase: &str) -> String {
     match phase {
         "pass1" => format!("{display_name} · 1단계: 4항목 분석 및 프롬프트 심화 중…"),
         "pass2" => format!("{display_name} · 2단계: 재작성된 프롬프트 자동 실행 중…"),
@@ -3827,7 +3826,7 @@ pub fn build_bot_identity_prompt(display_name: &str, role: &str) -> String {
     )
 }
 
-pub(crate) fn build_deep_drill_pass1_role_prompt(
+pub fn build_deep_drill_pass1_role_prompt(
     identity: &str,
     custom_instructions: Option<&str>,
 ) -> String {
@@ -3840,7 +3839,7 @@ pub(crate) fn build_deep_drill_pass1_role_prompt(
     }
 }
 
-pub(crate) fn format_bot_tone_section(tone: &af_desk_db::BotToneFile) -> String {
+pub fn format_bot_tone_section(tone: &af_desk_db::BotToneFile) -> String {
     format!("[Bot Tone ({})]\n{}", tone.file_name, tone.content)
 }
 
@@ -4424,7 +4423,7 @@ fn is_bot_cli_provider(provider: &str) -> bool {
 
 pub(crate) use crate::bot_shared::read_vault_secret_keys;
 
-pub(crate) fn normalize_valid_effort(raw: Option<&str>) -> Option<String> {
+pub fn normalize_valid_effort(raw: Option<&str>) -> Option<String> {
     let norm = raw?.trim().to_ascii_lowercase();
     matches!(
         norm.as_str(),
@@ -4433,10 +4432,7 @@ pub(crate) fn normalize_valid_effort(raw: Option<&str>) -> Option<String> {
     .then_some(norm)
 }
 
-pub(crate) fn resolve_account_default_effort(
-    db: &DeskDb,
-    account_id: Option<&str>,
-) -> Option<String> {
+pub fn resolve_account_default_effort(db: &DeskDb, account_id: Option<&str>) -> Option<String> {
     let aid = account_id.map(str::trim).filter(|s| !s.is_empty())?;
     let acct = match db.get_provider_account(aid) {
         Ok(acct) => acct,
@@ -6685,7 +6681,7 @@ fn build_binding_hash_for_cli(
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum BotTurnOutcome {
+pub enum BotTurnOutcome {
     Completed(String),
     Deferred { reason: PowerGateDeferReason },
 }
@@ -8141,7 +8137,7 @@ pub(crate) async fn execute_bot_turn_with_semaphore(
     result
 }
 
-pub(crate) async fn execute_bot_turn_with_gate(
+pub async fn execute_bot_turn_with_gate(
     runtime: &BotChatRuntime,
     turn: &BotChatTurn,
     cancel: Option<&mut oneshot::Receiver<()>>,
@@ -8173,7 +8169,7 @@ pub(crate) async fn execute_bot_turn(
 
 static NEXT_BOT_TURN_CANCEL_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-pub(crate) struct BotConversationTurnGuard {
+pub struct BotConversationTurnGuard {
     state: Arc<BotRuntimeState>,
     conversation_id: String,
     token_id: u64,
@@ -8195,7 +8191,7 @@ impl Drop for BotConversationTurnGuard {
     }
 }
 
-pub(crate) fn register_active_bot_turn(
+pub fn register_active_bot_turn(
     state: &Arc<BotRuntimeState>,
     conversation_id: String,
 ) -> (BotConversationTurnGuard, oneshot::Receiver<()>) {
@@ -8220,7 +8216,7 @@ pub(crate) fn register_active_bot_turn(
     )
 }
 
-pub(crate) fn cancel_active_bot_conversation_turns(state: &BotRuntimeState, conversation_id: &str) {
+pub fn cancel_active_bot_conversation_turns(state: &BotRuntimeState, conversation_id: &str) {
     let senders = {
         let mut map = state
             .active_bot_turns
@@ -8248,7 +8244,7 @@ pub(crate) fn cancel_all_active_bot_turns(state: &BotRuntimeState) {
     }
 }
 
-pub(crate) fn spawn_bot_chat_turn(runtime: BotChatRuntime, turn: BotChatTurn) {
+pub fn spawn_bot_chat_turn(runtime: BotChatRuntime, turn: BotChatTurn) {
     let semaphore = shared_bot_turn_semaphore();
     let (_guard, mut cancel_rx) =
         register_active_bot_turn(&runtime.state, turn.conversation_id.clone());

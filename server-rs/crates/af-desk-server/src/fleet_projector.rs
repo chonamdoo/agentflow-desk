@@ -220,7 +220,7 @@ impl GlobalHoldGate {
     }
 
     /// Records `hold.drained` for `project_id` only when `generation` matches the active hold and the project is healthy.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn mark_project_drained(
         &mut self,
         generation: u64,
@@ -668,7 +668,7 @@ impl Drop for InFlightGuard {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Debug, Clone, Copy, Default)]
 struct ProjectorGuards {
     stuck_blocks_all: bool,
@@ -681,9 +681,9 @@ pub struct FleetProjector {
     config: FleetProjectorConfig,
     projects: BTreeMap<String, ProjectedProjectState>,
     hold_gate: GlobalHoldGate,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     watch_stream_errors: u64,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     guards: ProjectorGuards,
 }
 
@@ -694,9 +694,9 @@ impl FleetProjector {
             config,
             projects: BTreeMap::new(),
             hold_gate: GlobalHoldGate::default(),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             watch_stream_errors: 0,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             guards: ProjectorGuards::default(),
         }
     }
@@ -712,7 +712,7 @@ impl FleetProjector {
     }
 
     /// Returns an authoritative map of registered project IDs to their current sync health.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn authoritative_project_health(&self) -> BTreeMap<String, ProjectSyncHealth> {
         self.projects
             .iter()
@@ -730,7 +730,7 @@ impl FleetProjector {
     }
 
     /// Records `hold.drained` for a registered project using its authoritative projector health (`G5`).
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn mark_project_drained(
         &mut self,
         generation: u64,
@@ -746,7 +746,7 @@ impl FleetProjector {
     }
 
     /// Clears the active Class A global hold only after all registered projects are healthy and drained (`G5`).
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn clear_global_hold(&mut self, generation: u64) -> Result<(), HoldGateError> {
         let authoritative = self.authoritative_project_health();
         self.hold_gate.clear(generation, &authoritative)
@@ -797,7 +797,7 @@ impl FleetProjector {
     }
 
     /// Applies a global `--watch` event strictly as a per-project refresh hint without mutating snapshot truth.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn apply_watch_hint(&mut self, hint: WatchRefreshHint) -> bool {
         let Some(entry) = self.projects.get_mut(&hint.project_id) else {
             return false;
@@ -810,13 +810,13 @@ impl FleetProjector {
     }
 
     /// Records a global watch stream disconnection/error without interrupting per-project baseline polling.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn record_watch_stream_error(&mut self) {
         self.watch_stream_errors = self.watch_stream_errors.saturating_add(1);
     }
 
     /// Returns the cumulative count of recorded global watch stream errors.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn watch_stream_errors(&self) -> u64 {
         self.watch_stream_errors
     }
@@ -831,7 +831,7 @@ impl FleetProjector {
     }
 
     /// Claims all currently due projects by marking them `in_flight` so async polling can proceed without holding a lock.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn claim_due_projects(&mut self, now: Instant) -> Vec<String> {
         self.claim_due_projects_with_hints(now)
             .into_iter()
@@ -950,7 +950,7 @@ impl FleetProjector {
 
         let due: Vec<String> = claimed.iter().map(|(pid, _)| pid.clone()).collect();
 
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         if self.guards.stuck_blocks_all {
             return self.poll_sequential_blocking_for_test(fetcher, due).await;
         }
@@ -990,7 +990,7 @@ impl FleetProjector {
         report
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     async fn poll_sequential_blocking_for_test<F>(
         &mut self,
         fetcher: &F,
@@ -1078,7 +1078,7 @@ impl FleetProjector {
     }
 
     /// Collects all current exception rows ordered by `conflict/blocked > needs_you > ready_to_merge > stale/lock_stuck`.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn collect_triage_rows(&self, request: &TriagePageRequest) -> Vec<TriageRow> {
         self.collect_keyed_triage_rows(request)
             .into_iter()
@@ -1229,11 +1229,11 @@ impl FleetProjector {
     }
 
     fn ignore_byte_budget(&self) -> bool {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         {
             self.guards.ignore_byte_budget
         }
-        #[cfg(not(test))]
+        #[cfg(not(any(test, feature = "test-support")))]
         {
             false
         }

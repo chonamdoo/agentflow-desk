@@ -15,7 +15,7 @@ use crate::providers::{
 };
 use crate::workspace_isolation::{BotCwdKind, classify_executed_cwd};
 
-pub(crate) const ROOM_RESPONSE_GUIDANCE: &str = "Answer in Korean unless the user asks otherwise. Refer to AgentFlow only as AgentFlow. Recommend only AgentFlow's own capabilities (bots, group rooms, workflows, and sessions). Whenever the question involves market trends, competitors, pricing, user reviews, recent news, GitHub issues/PRs, or verifiable external facts and WebSearch/WebFetch tools are available, run WebSearch and WebFetch first and ground every claim in live figures, dates, and source URLs rather than answering from memory; explicitly mark any unverified item. Do not modify files, spawn sub-agents, or request Desktop GUI permissions. Avoid empty filler acknowledgements; contribute concrete evidence, findings, or the single most useful next action from your role.";
+pub const ROOM_RESPONSE_GUIDANCE: &str = "Answer in Korean unless the user asks otherwise. Refer to AgentFlow only as AgentFlow. Recommend only AgentFlow's own capabilities (bots, group rooms, workflows, and sessions). Whenever the question involves market trends, competitors, pricing, user reviews, recent news, GitHub issues/PRs, or verifiable external facts and WebSearch/WebFetch tools are available, run WebSearch and WebFetch first and ground every claim in live figures, dates, and source URLs rather than answering from memory; explicitly mark any unverified item. Do not modify files, spawn sub-agents, or request Desktop GUI permissions. Avoid empty filler acknowledgements; contribute concrete evidence, findings, or the single most useful next action from your role.";
 
 /// Resolves the structural `ToolProfile` for a bot definition (never escalates to `WriteWorker`).
 pub fn tool_profile_for_bot(bot: &Value) -> ToolProfile {
@@ -140,7 +140,7 @@ pub fn resolve_mentioned_bot<'a>(prompt: &str, bots: &'a [Value]) -> Option<(&'a
     match_bot_mention(prompt, bots, "active")
 }
 
-pub(crate) fn mentions_estopped_bot(prompt: &str, bots: &[Value]) -> bool {
+pub fn mentions_estopped_bot(prompt: &str, bots: &[Value]) -> bool {
     match_bot_mention(prompt, bots, "estopped").is_some()
 }
 
@@ -175,11 +175,11 @@ const KOREAN_PARTICLES: &[&str] = &[
     "랑",
 ];
 
-pub(crate) fn is_mention_prefix_boundary(ch: char) -> bool {
+pub fn is_mention_prefix_boundary(ch: char) -> bool {
     ch.is_whitespace() || matches!(ch, '(' | '[' | '"' | '\'' | '“' | '‘' | '「' | '『')
 }
 
-pub(crate) fn strip_mention_boundary(after: &str) -> Option<&str> {
+pub fn strip_mention_boundary(after: &str) -> Option<&str> {
     if after.chars().next().is_none_or(mention_boundary) {
         return Some(after);
     }
@@ -238,10 +238,7 @@ fn mask_mention_non_text_ranges(prompt: &str) -> Vec<bool> {
     masked
 }
 
-pub(crate) fn strip_prefix_case_insensitive<'a>(
-    haystack: &'a str,
-    needle: &str,
-) -> Option<&'a str> {
+pub fn strip_prefix_case_insensitive<'a>(haystack: &'a str, needle: &str) -> Option<&'a str> {
     let mut h_chars = haystack.char_indices();
     let mut n_chars = needle.chars();
     let mut last_end = 0usize;
@@ -432,7 +429,7 @@ pub fn direct_api_selection_gate(
     )
 }
 
-pub(crate) fn direct_api_selection_gate_with_probe(
+pub fn direct_api_selection_gate_with_probe(
     db: &DeskDb,
     bot_id: &str,
     disabled: Option<&[String]>,
@@ -499,7 +496,7 @@ pub(crate) fn direct_api_selection_gate_with_probe(
     })
 }
 
-pub(crate) fn direct_api_unavailable_db_error(
+pub fn direct_api_unavailable_db_error(
     capability: af_protocol::capabilities::CapabilityId,
     reason: af_protocol::capabilities::CapabilityUnavailableReason,
 ) -> DbError {
@@ -769,12 +766,12 @@ pub(crate) fn is_supported_isolated_provider(norm_provider: &str) -> bool {
         || LegacySubagentHarness::from_id(norm_provider).is_some()
 }
 
-pub(crate) struct ResolvedAccountRuntimeEnv {
-    pub(crate) env: ProviderAccountRuntimeEnv,
-    pub(crate) auth_generation: Option<i64>,
+pub struct ResolvedAccountRuntimeEnv {
+    pub env: ProviderAccountRuntimeEnv,
+    pub auth_generation: Option<i64>,
 }
 
-pub(crate) async fn resolve_account_runtime_env(
+pub async fn resolve_account_runtime_env(
     db: &Arc<DeskDb>,
     data_dir: &Path,
     provider: &str,
@@ -794,7 +791,7 @@ pub(crate) async fn resolve_account_runtime_env(
     .map(|resolved| resolved.env)
 }
 
-pub(crate) async fn resolve_account_runtime_env_with_generation(
+pub async fn resolve_account_runtime_env_with_generation(
     db: &Arc<DeskDb>,
     data_dir: &Path,
     provider: &str,

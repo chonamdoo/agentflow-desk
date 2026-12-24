@@ -13,7 +13,7 @@ pub use crate::git_checkpoint::{
 pub use crate::isolated_git::{git_resolve_commit, run_isolated_git};
 use crate::session_runner::is_everyday_session_record;
 
-pub(crate) fn is_af_run_session(session: &SessionRecord) -> bool {
+pub fn is_af_run_session(session: &SessionRecord) -> bool {
     session.is_af_bound()
 }
 
