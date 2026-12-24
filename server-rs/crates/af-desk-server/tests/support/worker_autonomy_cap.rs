@@ -369,7 +369,7 @@ async fn queued_under_full(tag: &str) -> (CapFixture, Vec<(SupportedProvider, St
     init_git_repo_with_fixed_commit(&fx.af.state);
     let repo = fx.af.state.clone();
     let project = register_project(&fx, &repo).await;
-    let mut cap = CapFixture { fx, repo, project };
+    let cap = CapFixture { fx, repo, project };
     cap.set_project_autonomy("full").await;
     cap.fx.af.knob("turns_to_done", "1000");
     cap.fx.af.knob("max_live_runs", "2");
