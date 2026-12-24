@@ -814,7 +814,7 @@ const MAX_GIT_STATUS_STDOUT_BYTES: usize = 2 * 1024 * 1024;
 const GIT_STATUS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 fn is_sensitive_untracked_git_status_path(rel_path: &str) -> bool {
-    if af_protocol::policy::is_forbidden_config_filename(rel_path)
+    if crate::policy_shadow::is_forbidden_config_filename(rel_path)
         || af_policy::is_protected_write_target(rel_path, &[])
     {
         return true;
@@ -823,14 +823,13 @@ fn is_sensitive_untracked_git_status_path(rel_path: &str) -> bool {
         if seg.is_empty() {
             continue;
         }
-        if af_protocol::policy::is_forbidden_config_filename(seg) {
+        if crate::policy_shadow::is_forbidden_config_filename(seg) {
             return true;
         }
         let lower = seg.to_ascii_lowercase();
-        if matches!(
-            lower.as_str(),
-            ".ssh" | ".gnupg" | ".aws" | ".git" | ".agent-flow" | ".claude" | ".codex" | ".gemini"
-        ) {
+        if matches!(lower.as_str(), ".ssh" | ".gnupg" | ".aws")
+            || crate::swarm_scope_core::PROTECTED_ROOT_DIRS.contains(&lower.as_str())
+        {
             return true;
         }
     }
@@ -2461,6 +2460,37 @@ async fn handle_harness_qa_evidence(
         }
     }
     None
+}
+
+#[cfg(test)]
+mod sensitive_untracked_path_tests {
+    use super::is_sensitive_untracked_git_status_path;
+    use crate::providers::registered_descriptors;
+
+    #[test]
+    fn every_provider_settings_dir_is_hidden_and_lookalikes_stay_visible() {
+        for descriptor in registered_descriptors() {
+            for name in descriptor.credential_file_names() {
+                assert!(is_sensitive_untracked_git_status_path(name), "{name}");
+                assert!(!is_sensitive_untracked_git_status_path(&format!(
+                    "src/{name}.md"
+                )));
+            }
+            for dir in descriptor.settings_dirs() {
+                for hidden in [
+                    format!("{dir}/notes.md"),
+                    format!("sub/{}/notes.md", dir.to_ascii_uppercase()),
+                ] {
+                    assert!(is_sensitive_untracked_git_status_path(&hidden), "{hidden}");
+                }
+                let visible = format!("src/{}/notes.md", dir.trim_start_matches('.'));
+                assert!(
+                    !is_sensitive_untracked_git_status_path(&visible),
+                    "{visible}"
+                );
+            }
+        }
+    }
 }
 
 #[cfg(test)]

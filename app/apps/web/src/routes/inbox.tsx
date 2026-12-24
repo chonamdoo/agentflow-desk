@@ -6,7 +6,7 @@ import type {
 } from "@codeden/contracts";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useRouter } from "@tanstack/react-router";
-import { AlertTriangle, ArrowDown, ArrowLeft, Inbox } from "lucide-react";
+import { AlertTriangle, ArrowDown, ArrowLeft, ShieldCheck } from "lucide-react";
 import type * as React from "react";
 import { useEffect, useRef, useState } from "react";
 import { EmptyState, SectionLabel } from "@/components/common/bits";
@@ -574,7 +574,7 @@ export function InboxPage({ focusItemId }: { focusItemId?: string }) {
     <>
       {!empty && (
         <PageHeader
-          icon={<Inbox />}
+          icon={<ShieldCheck />}
           title={t("inbox.title")}
           meta={meta}
           actions={<DismissView items={viewItems} alsoStaying={viewConflicts} />}

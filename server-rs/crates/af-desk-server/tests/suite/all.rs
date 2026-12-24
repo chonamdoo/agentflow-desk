@@ -175,6 +175,8 @@ mod fork_started_by_contract_e2e;
 mod g1_wiring_gate;
 #[path = "../gap_closure_integration.rs"]
 mod gap_closure_integration;
+#[path = "../git_status_provider_dirs_e2e.rs"]
+mod git_status_provider_dirs_e2e;
 #[path = "../github_cli_g34_g35_e2e.rs"]
 mod github_cli_g34_g35_e2e;
 #[path = "../history_paging.rs"]
@@ -289,6 +291,8 @@ mod policy_reject_and_protected_path_e2e;
 mod policy_shadow_e2e;
 #[path = "../policy_stop_enforce_e2e.rs"]
 mod policy_stop_enforce_e2e;
+#[path = "../pr_merge_permissions_e2e.rs"]
+mod pr_merge_permissions_e2e;
 #[path = "../proc_profiles_hardening.rs"]
 mod proc_profiles_hardening;
 #[path = "../progress_heartbeats_e2e.rs"]

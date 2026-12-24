@@ -50,6 +50,7 @@ use crate::room_runner::{
 };
 use crate::routes_batch1::{db_error_response, parse_query_map, resolve_contained_path, run_db};
 use crate::routes_batch3::Batch3Context;
+use crate::routes_batch3::bot_local_import;
 use crate::routes_batch3::qa_summary_turn::{gate_unbound_proposed_action, parse_proposed_action};
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 
@@ -4610,6 +4611,39 @@ fn parse_health_summary_days(raw: Option<&str>) -> Result<u32, String> {
     Ok(parsed)
 }
 
+fn exec_host_option(row: &Value) -> Value {
+    let local = row["kind"] == "local";
+    let state = match row["state"].as_str() {
+        Some("ready") if !local => "server_required",
+        Some(state) => state,
+        None => "unreachable",
+    };
+    json!({
+        "hostId": row["hostId"],
+        "kind": row["kind"],
+        "label": row["label"],
+        "address": row["address"],
+        "state": state,
+        "selectable": local && state == "ready"
+    })
+}
+
+fn create_option_hosts(rows: &[Value]) -> Vec<Value> {
+    let mut hosts: Vec<Value> = rows.iter().map(exec_host_option).collect();
+    if !hosts.iter().any(|host| host["hostId"] == "local") {
+        let local = json!({
+            "hostId": "local",
+            "kind": "local",
+            "label": "로컬 Mac (macOS)",
+            "address": "127.0.0.1",
+            "state": "ready",
+            "selectable": true
+        });
+        hosts.insert(0, local);
+    }
+    hosts
+}
+
 pub async fn handle(
     method: &Method,
     path: &str,
@@ -4790,12 +4824,22 @@ pub async fn handle(
             ));
         }
         (&Method::GET, "/create-options") => {
-            return Some(json_response_opts(
-                StatusCode::OK,
-                &json!({ "kinds": ["primary", "specialist", "ephemeral"], "autonomyLevels": [0, 1, 2, 3] }),
-                ctx.csp_host,
-                ctx.skip_csp,
-            ));
+            let res = run_db(ctx.db, |db| db.list_exec_hosts()).await;
+            let data_dir = ctx.db.data_dir().unwrap_or(ctx.data_dir);
+            return Some(match res {
+                Ok(rows) => json_response_opts(
+                    StatusCode::OK,
+                    &json!({
+                        "kinds": ["primary", "specialist", "ephemeral"],
+                        "autonomyLevels": [0, 1, 2, 3],
+                        "hosts": create_option_hosts(&rows),
+                        "importCandidates": bot_local_import::candidates(data_dir)
+                    }),
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ),
+                Err(err) => db_error_response(err, &b1),
+            });
         }
         (&Method::GET, "/hosts") => {
             let res = run_db(ctx.db, |db| db.list_exec_hosts()).await;
@@ -4826,7 +4870,11 @@ pub async fn handle(
             };
             let res = run_db(ctx.db, move |db| db.upsert_exec_host(&body)).await;
             return Some(match res {
-                Ok(v) => json_response_opts(StatusCode::CREATED, &v, ctx.csp_host, ctx.skip_csp),
+                Ok(mut v) => {
+                    let host = exec_host_option(&v);
+                    v["host"] = host;
+                    json_response_opts(StatusCode::CREATED, &v, ctx.csp_host, ctx.skip_csp)
+                }
                 Err(err) => db_error_response(err, &b1),
             });
         }
@@ -8288,7 +8336,7 @@ fn load_bot_memory_pack_prior_units(
         data_dir,
         project_dir.as_deref(),
         project_id,
-        false,
+        &crate::agent_instructions::RepoInstructionFiles::Omitted,
         include_response_style,
     );
     let mut deduper = af_desk_db::memory_scope::StructuredMemoryDeduper::new(shared.prior_units());
