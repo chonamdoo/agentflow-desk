@@ -14,6 +14,7 @@ pub mod connectors_runtime;
 pub mod derived_sessions;
 pub mod mobile_crypto;
 pub mod mobile_parity;
+mod mobile_push_events;
 pub(crate) mod personal_management;
 pub(crate) mod personal_oauth;
 pub(crate) mod qa_evidence_contract;
