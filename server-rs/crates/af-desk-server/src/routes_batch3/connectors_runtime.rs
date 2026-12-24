@@ -6,12 +6,14 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
+use af_desk_db::outbound_send_outcomes::{FailedOutboundSend, OutboundSendKey};
+use af_desk_db::telegram_receive::TelegramReceiveStep;
 use af_desk_db::write::{new_uuid, now_millis, sha256_lower_hex};
 use af_desk_db::{
-    ClaimOutboundSendInput, ConnectorRuntimePatch, ConnectorRuntimeRecord,
+    CONNECTOR_PLAIN_FIELDS, ClaimOutboundSendInput, ConnectorRuntimePatch, ConnectorRuntimeRecord,
     CreateOutboundSendApprovalInput, DbError, DeskDb, OutboundSendPreviewData, WorkRequest,
     WorkSendOutcome, compute_outbound_send_payload_sha256, default_transport_mode_for_kind,
-    is_valid_connector_id, millis_to_iso_utc,
+    is_secret_key_name, is_valid_connector_id, millis_to_iso_utc,
 };
 use bytes::Bytes;
 use http::StatusCode;
@@ -24,16 +26,26 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use url::Url;
 
+use crate::event_hub::sync_db_events_and_notify;
 use crate::routes_batch1::{db_error_response, run_db};
 use crate::routes_batch2::automations_github_qa::validate_ssrf_remote_image_url;
-use crate::routes_batch3::{Batch3Context, Batch3State};
+use crate::routes_batch3::channels_ops::{IncomingChannelText, hand_over_channel_text};
+use crate::routes_batch3::outbound_delivery::GATE_CLOSED;
+use crate::routes_batch3::{Batch3Context, Batch3State, messenger_rejection, outbound_delivery};
 use crate::routes_wave0::json_response_opts;
+use crate::send_execute;
 use crate::vault::{
-    PersistenceMode, ServerVault, VaultWarning, Zeroizing, scrub_child_command_env,
+    ForgottenSecret, PersistenceMode, SecretUndo, ServerVault, VaultError, VaultWarning, Zeroizing,
+    scrub_child_command_env,
 };
+use crate::workflow_runtime::channel_text::ChannelHandoff;
+use crate::workflow_runtime::telegram_receive;
 
 const CONNECTOR_HTTP_TIMEOUT_SECS: u64 = 15;
 const MAX_CONNECTOR_HTTP_BODY_BYTES: usize = 2 * 1024 * 1024;
+const TELEGRAM_UPDATES_PER_SYNC: usize = 40;
+const WAITING_NOTICE: &str = "봇이 받지 못해 기다리는 글이 있어요";
+const TELEGRAM_KEEPS_UPDATES_MS: i64 = 24 * 60 * 60_000;
 const OAUTH_SESSION_TTL_MS: i64 = 10 * 60_000;
 const MAX_PENDING_OAUTH_SESSIONS: usize = 64;
 
@@ -75,11 +87,14 @@ pub struct PendingOAuthSession {
     pub expires_at_ms: i64,
 }
 
+pub(crate) const WEBHOOK_SIGNING_NAMES: [&str; 3] = ["webhookSecret", "signingSecret", "appSecret"];
+
 pub struct StoredSecretsMeta {
     pub vault_ref: String,
     pub fingerprint: String,
     pub configured_keys: Vec<String>,
     pub warning: Option<VaultWarning>,
+    pub undo: SecretUndo,
 }
 
 pub(crate) struct ConnectorHttpResponse {
@@ -94,11 +109,11 @@ pub(crate) struct ConnectorHttpFailure {
     pub(crate) message: String,
 }
 
-struct HttpRequestSpec {
-    method: &'static str,
-    url: String,
-    headers: Vec<(String, String)>,
-    body: Option<String>,
+pub(super) struct HttpRequestSpec {
+    pub(super) method: &'static str,
+    pub(super) url: String,
+    pub(super) headers: Vec<(String, String)>,
+    pub(super) body: Option<String>,
 }
 
 pub fn with_no_store(mut resp: Response<Full<Bytes>>) -> Response<Full<Bytes>> {
@@ -158,12 +173,16 @@ pub fn resolve_vault(ctx: &impl ConnectorEgress) -> Arc<ServerVault> {
 }
 
 pub fn parse_persistence_mode(body: &Value) -> Result<PersistenceMode, String> {
+    Ok(requested_persistence_mode(body)?.unwrap_or(PersistenceMode::MemoryOnly))
+}
+
+pub(crate) fn requested_persistence_mode(body: &Value) -> Result<Option<PersistenceMode>, String> {
     if let Some(mode_val) = body.get("persistenceMode")
         && !mode_val.is_null()
     {
         return match mode_val.as_str().map(str::trim) {
-            Some("memory_only") => Ok(PersistenceMode::MemoryOnly),
-            Some("remember") => Ok(PersistenceMode::Remember),
+            Some("memory_only") => Ok(Some(PersistenceMode::MemoryOnly)),
+            Some("remember") => Ok(Some(PersistenceMode::Remember)),
             _ => Err("persistenceMode must be 'memory_only' or 'remember'".to_string()),
         };
     }
@@ -171,12 +190,92 @@ pub fn parse_persistence_mode(body: &Value) -> Result<PersistenceMode, String> {
         && !remember_val.is_null()
     {
         return match remember_val.as_bool() {
-            Some(true) => Ok(PersistenceMode::Remember),
-            Some(false) => Ok(PersistenceMode::MemoryOnly),
+            Some(true) => Ok(Some(PersistenceMode::Remember)),
+            Some(false) => Ok(Some(PersistenceMode::MemoryOnly)),
             None => Err("rememberSecrets must be a boolean".to_string()),
         };
     }
-    Ok(PersistenceMode::MemoryOnly)
+    Ok(None)
+}
+
+pub(crate) fn connector_is_remembered(vault: &ServerVault, connector_id: &str) -> bool {
+    connector_vault_key(connector_id).is_ok_and(|key| vault.is_persisted(&key))
+}
+
+fn is_blank_secret(value: &Value) -> bool {
+    value.as_str().is_some_and(|text| text.trim().is_empty())
+}
+
+pub(crate) fn drop_values_sent_outside_secrets(
+    saved: &mut Map<String, Value>,
+    body: &Value,
+) -> bool {
+    let sent_in = |fields: Option<&Value>, name: &str| {
+        fields
+            .and_then(|fields| fields.get(name))
+            .is_some_and(|value| !value.is_null() && !is_blank_secret(value))
+    };
+    let before = saved.len();
+    saved.retain(|name, _| {
+        let replaced = (CONNECTOR_PLAIN_FIELDS.contains(&name.as_str())
+            && sent_in(Some(body), name))
+            || (!is_secret_key_name(name) && sent_in(body.get("config"), name));
+        !replaced
+    });
+    saved.len() != before
+}
+
+pub(crate) fn merge_connector_secrets(saved: &Map<String, Value>, sent: &Value) -> Value {
+    let Some(sent) = sent.as_object() else {
+        return sent.clone();
+    };
+    let mut sent: Map<String, Value> = sent
+        .iter()
+        .filter(|(_, value)| !is_blank_secret(value))
+        .map(|(name, value)| (name.trim().to_string(), value.clone()))
+        .collect();
+    if sent.is_empty() {
+        return Value::Object(sent);
+    }
+    if saved.contains_key("webhookSecret")
+        && !sent.contains_key("webhookSecret")
+        && let Some(token) = sent.get("webhookSecretToken").cloned()
+    {
+        sent.insert("webhookSecret".to_string(), token);
+    }
+    let mut merged = saved.clone();
+    if WEBHOOK_SIGNING_NAMES
+        .iter()
+        .any(|name| sent.get(*name).is_some_and(|value| !value.is_null()))
+    {
+        merged.retain(|name, _| {
+            name != "webhookSecretToken" && !WEBHOOK_SIGNING_NAMES.contains(&name.as_str())
+        });
+    }
+    for (name, value) in sent {
+        if value.is_null() {
+            merged.remove(&name);
+        } else {
+            merged.insert(name, value);
+        }
+    }
+    Value::Object(merged)
+}
+
+pub(crate) fn vault_write_failed(
+    err: &crate::vault::VaultError,
+) -> (StatusCode, &'static str, String) {
+    let message = match err {
+        VaultError::ProtectedStorageUnavailable(cause) | VaultError::IoFailure(cause) => format!(
+            "비밀 값 파일을 바꾸지 못해 저장하지 않았어요. 열쇠 보관함 잠금과 파일 권한을 확인하고 다시 저장해 주세요. 열쇠를 잃었다면 vault.enc.json을 옮기고 앱을 다시 켠 뒤 비밀 값을 다시 입력해 주세요. 까닭: {cause}"
+        ),
+        _ => err.to_string(),
+    };
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "vault_write_failed",
+        af_redact::redact_sensitive_text(&message),
+    )
 }
 
 pub fn store_connector_secrets(
@@ -184,6 +283,60 @@ pub fn store_connector_secrets(
     connector_id: &str,
     secrets: &Value,
     mode: PersistenceMode,
+) -> Result<StoredSecretsMeta, (StatusCode, &'static str, String)> {
+    write_connector_secrets(connector_id, secrets, |key, text| {
+        vault
+            .set_secret_with_undo(key, text, mode)
+            .map(|(outcome, undo)| (outcome.warning, undo))
+    })
+}
+
+pub(crate) fn resave_connector_secrets(
+    vault: &ServerVault,
+    connector_id: &str,
+    secrets: &Value,
+    mode: PersistenceMode,
+) -> Result<StoredSecretsMeta, (StatusCode, &'static str, String)> {
+    write_connector_secrets(connector_id, secrets, |key, text| {
+        match (vault.is_persisted(key), mode) {
+            (true, PersistenceMode::Remember) => {
+                vault.update_persisted(key, text).map(|undo| (None, undo))
+            }
+            (true, PersistenceMode::MemoryOnly) => {
+                vault.replace_in_memory(key, text).map(|undo| (None, undo))
+            }
+            (false, _) => vault
+                .set_secret_with_undo(key, text, mode)
+                .map(|(outcome, undo)| (outcome.warning, undo)),
+        }
+    })
+}
+
+pub(crate) fn forget_remembered_secrets(
+    vault: &ServerVault,
+    connector_id: &str,
+) -> Result<Option<ForgottenSecret>, (StatusCode, &'static str, String)> {
+    let Ok(key) = connector_vault_key(connector_id) else {
+        return Ok(None);
+    };
+    vault
+        .forget_persisted(&key)
+        .map_err(|err| vault_write_failed(&err))
+}
+
+pub(crate) fn restore_remembered_secrets(vault: &ServerVault, forgotten: Option<ForgottenSecret>) {
+    if let Some(forgotten) = forgotten {
+        let _ = vault.restore_persisted(forgotten);
+    }
+}
+
+fn write_connector_secrets(
+    connector_id: &str,
+    secrets: &Value,
+    write: impl FnOnce(
+        &str,
+        &str,
+    ) -> Result<(Option<VaultWarning>, SecretUndo), crate::vault::VaultError>,
 ) -> Result<StoredSecretsMeta, (StatusCode, &'static str, String)> {
     let Some(obj) = secrets.as_object() else {
         return Err((
@@ -232,20 +385,13 @@ pub fn store_connector_secrets(
     })?;
     let digest = sha256_lower_hex(serialized.as_bytes());
     let fingerprint = digest[..12].to_string();
-    let outcome = vault
-        .set_secret(&vault_key, &serialized, mode)
-        .map_err(|err| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "vault_write_failed",
-                af_redact::redact_sensitive_text(&err.to_string()),
-            )
-        })?;
+    let (warning, undo) = write(&vault_key, &serialized).map_err(|err| vault_write_failed(&err))?;
     Ok(StoredSecretsMeta {
         vault_ref: format!("vault:{vault_key}"),
         fingerprint,
         configured_keys: keys.into_iter().collect(),
-        warning: outcome.warning,
+        warning,
+        undo,
     })
 }
 
@@ -271,6 +417,18 @@ pub fn delete_connector_secrets_checked(
     let vault_key = connector_vault_key(connector_id)
         .map_err(|_| crate::vault::VaultError::DecryptionFailed)?;
     vault.delete_secret(&vault_key)
+}
+
+pub(crate) fn require_rememberable(
+    vault: &ServerVault,
+    mode: PersistenceMode,
+) -> Result<(), String> {
+    if mode != PersistenceMode::Remember {
+        return Ok(());
+    }
+    vault
+        .check_remember_available()
+        .map_err(|err| af_redact::redact_sensitive_text(&err.to_string()))
 }
 
 pub fn hydrate_connector_status(vault: &ServerVault, rec: &ConnectorRuntimeRecord) -> Value {
@@ -317,11 +475,17 @@ pub async fn build_connector_gate_state(
     }))
 }
 
+async fn closed_connector_gate(
+    ctx: &Batch3Context<'_>,
+) -> Result<Option<(&'static str, &'static str)>, DbError> {
+    let host_mode = || ctx.host_state.current_mode();
+    connector_gate_block(ctx.db, &host_mode).await
+}
+
 pub async fn require_connector_gate_open(
     ctx: &Batch3Context<'_>,
 ) -> Result<(), Response<Full<Bytes>>> {
-    let host_mode = || ctx.host_state.current_mode();
-    match connector_gate_block(ctx.db, &host_mode).await {
+    match closed_connector_gate(ctx).await {
         Ok(None) => Ok(()),
         Ok(Some((code, message))) => Err(ctx.err(StatusCode::CONFLICT, code, message)),
         Err(err) => Err(db_error_response(err, &ctx.as_batch1())),
@@ -881,21 +1045,6 @@ fn extract_probe_account_label(kind: &str, body: &Value) -> Option<String> {
         .map(str::to_string)
 }
 
-fn provider_probe_ok(kind: &str, status: u16, body: &Value) -> Result<(), String> {
-    if !(200..300).contains(&status) {
-        return Err(format!("Upstream returned HTTP {status}"));
-    }
-    if matches!(kind, "slack" | "telegram") && body.get("ok") == Some(&Value::Bool(false)) {
-        let reason = body
-            .get("error")
-            .or_else(|| body.get("description"))
-            .and_then(Value::as_str)
-            .unwrap_or("upstream_rejected");
-        return Err(format!("{kind} API rejected credentials: {reason}"));
-    }
-    Ok(())
-}
-
 fn build_probe_spec(
     rec: &ConnectorRuntimeRecord,
     secrets: &Map<String, Value>,
@@ -1188,7 +1337,7 @@ pub async fn handle_connector_test(
     {
         Ok(resp) => {
             let parsed_body: Value = serde_json::from_slice(&resp.body).unwrap_or(Value::Null);
-            match provider_probe_ok(&rec.kind, resp.status, &parsed_body) {
+            match messenger_rejection::check(&rec.kind, resp.status, &parsed_body, &secrets) {
                 Ok(()) => {
                     let acct =
                         extract_probe_account_label(&rec.kind, &parsed_body).or(existing_account);
@@ -1211,8 +1360,8 @@ pub async fn handle_connector_test(
                         ctx.skip_csp,
                     )
                 }
-                Err(raw_err) => {
-                    let redacted = af_redact::redact_sensitive_text(&raw_err);
+                Err(rejection) => {
+                    let redacted = af_redact::redact_sensitive_text(&rejection.message);
                     let cid_err = rec.id.clone();
                     let patch = ConnectorRuntimePatch {
                         state: Some("error".to_string()),
@@ -1446,6 +1595,13 @@ pub async fn handle_connector_oauth_start(
         Ok(m) => m,
         Err(msg) => return ctx.err(StatusCode::BAD_REQUEST, "invalid_persistence_mode", &msg),
     };
+    if let Err(msg) = require_rememberable(&resolve_vault(ctx), persistence_mode) {
+        return ctx.err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "vault_write_failed",
+            &msg,
+        );
+    }
 
     let (env_cid, env_csec) = env_oauth_client_pair(kind);
     let client_id = body
@@ -1721,6 +1877,24 @@ pub async fn handle_connector_oauth_complete(
         None
     };
 
+    let requested_mode = persistence_override.or_else(|| {
+        ctx.state
+            .oauth_sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&state_token)
+            .map(|pending| pending.persistence_mode)
+    });
+    if let Some(mode) = requested_mode
+        && let Err(msg) = require_rememberable(&resolve_vault(ctx), mode)
+    {
+        return ctx.err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "vault_write_failed",
+            &msg,
+        );
+    }
+
     let session = {
         let mut guard = ctx
             .state
@@ -1884,7 +2058,7 @@ pub async fn handle_connector_oauth_complete(
     {
         Ok(r) => r,
         Err(err) => {
-            delete_connector_secrets(&vault, connector_id);
+            vault.undo_write(stored.undo);
             return db_error_response(err, &b1);
         }
     };
@@ -1905,9 +2079,54 @@ pub async fn handle_connector_oauth_complete(
     ))
 }
 
+fn telegram_account(secrets: &Map<String, Value>) -> Option<String> {
+    let token = secret_str(secrets, "botToken")?;
+    Some(match token.split_once(':') {
+        Some((id, _)) if !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()) => id.to_string(),
+        _ => sha256_lower_hex(token.as_bytes())[..12].to_string(),
+    })
+}
+
+pub(crate) fn messenger_account(
+    vault: &ServerVault,
+    rec: &ConnectorRuntimeRecord,
+) -> Option<String> {
+    if rec.kind != "telegram" {
+        return None;
+    }
+    telegram_account(&load_connector_secrets(vault, &rec.id)?)
+}
+
+fn telegram_offset(rec: &ConnectorRuntimeRecord, account: Option<&str>) -> Option<i64> {
+    let saved_account = rec.cursor.get("account").and_then(Value::as_str);
+    if saved_account.is_some() && saved_account != account {
+        return None;
+    }
+    let last_update_at = rec.cursor.get("lastUpdateAt").and_then(Value::as_i64);
+    if last_update_at.is_some_and(|at| now_millis() - at > TELEGRAM_KEEPS_UPDATES_MS) {
+        return None;
+    }
+    rec.cursor
+        .get("offset")
+        .and_then(Value::as_i64)
+        .filter(|offset| *offset > 0)
+}
+
+fn telegram_updates_url(
+    rec: &ConnectorRuntimeRecord,
+    secrets: &Map<String, Value>,
+    query: &str,
+) -> Result<String, String> {
+    let base = nonsecret_base_url(rec).unwrap_or_else(|| default_api_base(&rec.kind).to_string());
+    let token = secret_str(secrets, "botToken")
+        .ok_or_else(|| "Missing Telegram botToken in vault".to_string())?;
+    Ok(format!("{base}/bot{token}/getUpdates?{query}"))
+}
+
 fn build_sync_spec(
     rec: &ConnectorRuntimeRecord,
     secrets: &Map<String, Value>,
+    telegram_query: &str,
 ) -> Result<(String, Vec<(String, String)>), String> {
     let base = nonsecret_base_url(rec).unwrap_or_else(|| default_api_base(&rec.kind).to_string());
     match rec.kind.as_str() {
@@ -1939,21 +2158,10 @@ fn build_sync_spec(
                 vec![("Authorization".to_string(), format!("Bearer {token}"))],
             ))
         }
-        "telegram" => {
-            let token = secret_str(secrets, "botToken")
-                .ok_or_else(|| "Missing Telegram botToken in vault".to_string())?;
-            let offset = rec
-                .cursor
-                .get("offset")
-                .and_then(Value::as_i64)
-                .unwrap_or(0);
-            let url = if offset > 0 {
-                format!("{base}/bot{token}/getUpdates?limit=20&offset={offset}")
-            } else {
-                format!("{base}/bot{token}/getUpdates?limit=20")
-            };
-            Ok((url, Vec::new()))
-        }
+        "telegram" => Ok((
+            telegram_updates_url(rec, secrets, telegram_query)?,
+            Vec::new(),
+        )),
         "discord" => {
             let token = secret_str(secrets, "botToken")
                 .ok_or_else(|| "Missing Discord botToken in vault".to_string())?;
@@ -2005,17 +2213,135 @@ fn build_sync_spec(
     }
 }
 
+fn allowlist_entries<'a>(allowlist: &'a Value, key: &str) -> Vec<&'a str> {
+    allowlist
+        .get(key)
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+struct TelegramHandover {
+    next_offset: Option<i64>,
+    queued: u64,
+    duplicates: u64,
+    skipped: u64,
+    not_saved: Option<&'static str>,
+    waiting: Option<Value>,
+    saw_new: bool,
+}
+
+fn json_id(value: Option<&Value>) -> Option<String> {
+    match value? {
+        Value::Number(n) => Some(n.to_string()),
+        Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+        _ => None,
+    }
+}
+
+async fn hand_over_telegram_update(
+    ctx: &Batch3Context<'_>,
+    rec: &ConnectorRuntimeRecord,
+    update: &Value,
+) -> Result<ChannelHandoff, DbError> {
+    let message = &update["message"];
+    let (Some(text), Some(sender_id), Some(channel_id)) = (
+        message["text"].as_str(),
+        json_id(message.pointer("/from/id")),
+        json_id(message.pointer("/chat/id")),
+    ) else {
+        return Ok(ChannelHandoff::NotRun("not_a_message"));
+    };
+    let Some(sender) = run_db(ctx.db, move |db| {
+        db.find_active_channel_pairing("telegram", &sender_id)
+    })
+    .await?
+    else {
+        return Ok(ChannelHandoff::NotRun("sender_not_paired"));
+    };
+    let message_id = json_id(message.get("message_id"));
+    let incoming = IncomingChannelText {
+        provider: "telegram",
+        connector_id: Some(&rec.id),
+        channel_id: &channel_id,
+        message_id: message_id.as_deref(),
+        sender_name: message.pointer("/from/username").and_then(Value::as_str),
+        text,
+    };
+    hand_over_channel_text(ctx, incoming, sender).await
+}
+
+async fn hand_over_telegram_updates(
+    ctx: &Batch3Context<'_>,
+    rec: &ConnectorRuntimeRecord,
+    body: &Value,
+    offset: Option<i64>,
+    skip_before_ms: Option<i64>,
+) -> TelegramHandover {
+    let mut updates: Vec<(i64, &Value)> = body["result"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|update| Some((update["update_id"].as_i64()?, update)))
+        .filter(|(id, _)| offset.is_none_or(|from| *id >= from))
+        .collect();
+    updates.sort_by_key(|(id, _)| *id);
+    let mut done = TelegramHandover {
+        next_offset: offset,
+        queued: 0,
+        duplicates: 0,
+        skipped: 0,
+        not_saved: None,
+        waiting: None,
+        saw_new: false,
+    };
+    for (update_id, update) in updates {
+        let sent_at = update.pointer("/message/date").and_then(Value::as_i64);
+        let is_old = skip_before_ms
+            .zip(sent_at)
+            .is_some_and(|(start, sent)| sent < start / 1_000);
+        if is_old {
+            done.skipped += 1;
+            if done.waiting.is_none() {
+                done.next_offset = Some(update_id + 1);
+            }
+            continue;
+        }
+        done.saw_new |= sent_at.is_some();
+        match hand_over_telegram_update(ctx, rec, update).await {
+            Ok(handoff) if !handoff.is_settled() => {
+                done.waiting
+                    .get_or_insert_with(|| handoff.to_json()["reason"].clone());
+                if matches!(handoff, ChannelHandoff::RateLimited(_)) {
+                    break;
+                }
+            }
+            Ok(ChannelHandoff::Queued(_)) => done.queued += 1,
+            Ok(ChannelHandoff::Duplicate) => done.duplicates += 1,
+            Ok(ChannelHandoff::NotSaved(reason)) => {
+                done.skipped += 1;
+                done.not_saved = Some(reason);
+            }
+            Ok(_) => done.skipped += 1,
+            Err(_) => {
+                done.waiting.get_or_insert_with(|| json!("delivery_failed"));
+            }
+        }
+        if done.waiting.is_none() {
+            done.next_offset = Some(update_id + 1);
+        }
+    }
+    done
+}
+
 fn evaluate_sync_items(kind: &str, body: &Value, allowlist: &Value) -> (u64, u64, Value) {
-    let allowed_senders: Vec<&str> = allowlist
-        .get("allowlistedSenders")
-        .and_then(Value::as_array)
-        .map(|arr| arr.iter().filter_map(Value::as_str).collect())
-        .unwrap_or_default();
-    let allowed_channels: Vec<&str> = allowlist
-        .get("allowlistedChannels")
-        .and_then(Value::as_array)
-        .map(|arr| arr.iter().filter_map(Value::as_str).collect())
-        .unwrap_or_default();
+    let allowed_senders = allowlist_entries(allowlist, "allowlistedSenders");
+    let allowed_channels = allowlist_entries(allowlist, "allowlistedChannels");
 
     let items: &[Value] = match kind {
         "gmail" => body
@@ -2065,14 +2391,17 @@ fn evaluate_sync_items(kind: &str, body: &Value, allowlist: &Value) -> (u64, u64
             .or_else(|| item.get("id"))
             .and_then(Value::as_str);
 
-        let sender_ok = allowed_senders.is_empty()
-            || sender.is_none()
-            || sender.is_some_and(|s| allowed_senders.contains(&s));
-        let channel_ok = allowed_channels.is_empty()
-            || channel.is_none()
-            || channel.is_some_and(|c| allowed_channels.contains(&c));
+        let sender_id = json_id(item.pointer("/message/from/id"));
+        let chat_id = json_id(item.pointer("/message/chat/id"));
+        let admits = |allowed: &[&str], found: [Option<&str>; 2]| {
+            allowed.is_empty()
+                || found.iter().all(Option::is_none)
+                || found.iter().flatten().any(|id| allowed.contains(id))
+        };
 
-        if sender_ok && channel_ok {
+        if admits(&allowed_senders, [sender, sender_id.as_deref()])
+            && admits(&allowed_channels, [channel, chat_id.as_deref()])
+        {
             fetched += 1;
         } else {
             rejected += 1;
@@ -2101,13 +2430,59 @@ fn evaluate_sync_items(kind: &str, body: &Value, allowlist: &Value) -> (u64, u64
     (fetched, rejected, Value::Object(next_cursor))
 }
 
+async fn record_sync_failure(
+    ctx: &Batch3Context<'_>,
+    rec: &ConnectorRuntimeRecord,
+    message: &str,
+    automatic: bool,
+) {
+    if automatic && rec.state == "error" && rec.last_error.as_deref() == Some(message) {
+        return;
+    }
+    record_connector_error(ctx, &rec.id, true, message, "connector.sync_failed").await;
+}
+
+fn in_telegram_time(
+    at_ms: i64,
+    asked_ms: i64,
+    answered_ms: i64,
+    headers: &HashMap<String, String>,
+) -> i64 {
+    let Some(telegram_ms) = headers
+        .get("date")
+        .and_then(|raw| chrono::DateTime::parse_from_rfc2822(raw).ok())
+        .map(|at| at.timestamp_millis())
+    else {
+        return at_ms;
+    };
+    let ahead_at_least = telegram_ms - answered_ms;
+    let ahead_at_most = telegram_ms + 999 - asked_ms;
+    if ahead_at_least <= 0 && ahead_at_most >= 0 {
+        at_ms
+    } else {
+        at_ms + ahead_at_least
+    }
+}
+
 pub async fn handle_connector_sync(
     connector_id: &str,
     ctx: &Batch3Context<'_>,
 ) -> Response<Full<Bytes>> {
+    sync_connector(connector_id, ctx, false).await
+}
+
+pub(crate) async fn sync_connector(
+    connector_id: &str,
+    ctx: &Batch3Context<'_>,
+    automatic: bool,
+) -> Response<Full<Bytes>> {
     if let Err(resp) = require_connector_gate_open(ctx).await {
         return resp;
     }
+    let receive_lock = ctx
+        .state
+        .card_commit_lock("connector_receive", connector_id);
+    let _receive_guard = receive_lock.lock().await;
     let b1 = ctx.as_batch1();
     let cid = connector_id.to_string();
     let rec = match run_db(ctx.db, move |db| db.get_connector_runtime_record(&cid)).await {
@@ -2121,6 +2496,35 @@ pub async fn handle_connector_sync(
         }
         Err(err) => return db_error_response(err, &b1),
     };
+
+    if automatic && !rec.receives_on_its_own() {
+        return json_response_opts(
+            StatusCode::OK,
+            &json!({ "ok": true }),
+            ctx.csp_host,
+            ctx.skip_csp,
+        );
+    }
+    if rec.kind == "telegram" && rec.state == "paused" {
+        return json_response_opts(
+            StatusCode::OK,
+            &json!({
+                "ok": true,
+                "fetchedCount": 0,
+                "rejectedCount": 0,
+                "cursor": rec.cursor,
+                "delivery": {
+                    "queued": 0,
+                    "duplicates": 0,
+                    "skipped": 0,
+                    "notSaved": null,
+                    "waiting": "connector_paused",
+                },
+            }),
+            ctx.csp_host,
+            ctx.skip_csp,
+        );
+    }
 
     let vault = resolve_vault(ctx);
     let Some(secrets) = load_connector_secrets(&vault, &rec.id) else {
@@ -2211,6 +2615,7 @@ pub async fn handle_connector_sync(
                 "lastUid": sync.last_uid,
             })),
             event_kind: Some("connector.synced"),
+            keep_paused: true,
             ..Default::default()
         };
         let _ = run_db(ctx.db, move |db| {
@@ -2233,76 +2638,160 @@ pub async fn handle_connector_sync(
         );
     }
 
-    let (url, headers) = match build_sync_spec(&rec, &secrets) {
+    let account = (rec.kind == "telegram")
+        .then(|| telegram_account(&secrets))
+        .flatten();
+    let receive_step = match account.clone() {
+        Some(account) if telegram_receive::is_on(ctx.state) => {
+            let connector_id = rec.id.clone();
+            match run_db(ctx.db, move |db| {
+                db.begin_telegram_receive(&connector_id, &account, now_millis())
+            })
+            .await
+            {
+                Ok(step) => step,
+                Err(err) => return db_error_response(err, &b1),
+            }
+        }
+        _ => None,
+    };
+    if automatic && receive_step.is_none() {
+        return json_response_opts(
+            StatusCode::OK,
+            &json!({ "ok": true }),
+            ctx.csp_host,
+            ctx.skip_csp,
+        );
+    }
+    let offset = telegram_offset(&rec, account.as_deref());
+    let telegram_query = match offset {
+        Some(offset) => format!("limit={TELEGRAM_UPDATES_PER_SYNC}&offset={offset}"),
+        None => format!("limit={TELEGRAM_UPDATES_PER_SYNC}"),
+    };
+
+    let (url, headers) = match build_sync_spec(&rec, &secrets, &telegram_query) {
         Ok(s) => s,
         Err(msg) => {
             return ctx.err(StatusCode::CONFLICT, "connector_credentials_missing", &msg);
         }
     };
 
+    let asked_ms = now_millis();
     let resp = match safe_connector_http_request("GET", &url, &headers, None, ctx).await {
         Ok(r) => r,
         Err(fail) => {
             let redacted = af_redact::redact_sensitive_text(&fail.message);
-            let cid_err = rec.id.clone();
-            let patch = ConnectorRuntimePatch {
-                state: Some("error".to_string()),
-                last_error: Some(Some(redacted.clone())),
-                event_kind: Some("connector.sync_failed"),
-                ..Default::default()
-            };
-            let _ = run_db(ctx.db, move |db| {
-                db.update_connector_runtime(&cid_err, &patch)
-            })
-            .await;
+            record_sync_failure(ctx, &rec, &redacted, automatic).await;
             return ctx.err(fail.status, fail.code, &redacted);
         }
     };
+    let answered_ms = now_millis();
     let parsed_body: Value = serde_json::from_slice(&resp.body).unwrap_or(Value::Null);
-    if let Err(err_msg) = provider_probe_ok(&rec.kind, resp.status, &parsed_body) {
-        let redacted = af_redact::redact_sensitive_text(&err_msg);
-        let cid_err = rec.id.clone();
-        let patch = ConnectorRuntimePatch {
-            state: Some("error".to_string()),
-            last_error: Some(Some(redacted.clone())),
-            event_kind: Some("connector.sync_failed"),
-            ..Default::default()
-        };
-        let _ = run_db(ctx.db, move |db| {
-            db.update_connector_runtime(&cid_err, &patch)
-        })
-        .await;
+    if let Err(rejection) =
+        messenger_rejection::check(&rec.kind, resp.status, &parsed_body, &secrets)
+    {
+        let redacted = af_redact::redact_sensitive_text(&rejection.message);
+        record_sync_failure(ctx, &rec, &redacted, automatic).await;
         return ctx.err(StatusCode::BAD_GATEWAY, "sync_failed", &redacted);
     }
 
-    let (fetched_count, rejected_count, next_cursor) =
+    let (fetched_count, rejected_count, mut next_cursor) =
         evaluate_sync_items(&rec.kind, &parsed_body, &rec.allowlist);
+    let mut delivery = None;
+    let mut notice = None;
+    let starting_at = match receive_step {
+        Some(TelegramReceiveStep::Starting { at_ms }) => Some(at_ms),
+        _ => None,
+    };
+    let page_len = parsed_body["result"].as_array().map_or(0, Vec::len);
+    let mut start_is_over = false;
+    let mut worth_saving = !automatic || rec.state != "connected";
+    if rec.kind == "telegram" {
+        let skip_before_ms =
+            starting_at.map(|at_ms| in_telegram_time(at_ms, asked_ms, answered_ms, &resp.headers));
+        let handed =
+            hand_over_telegram_updates(ctx, &rec, &parsed_body, offset, skip_before_ms).await;
+        start_is_over = handed.saw_new || page_len < TELEGRAM_UPDATES_PER_SYNC;
+        let saved_offset = rec.cursor.get("offset").and_then(Value::as_i64);
+        worth_saving |= handed.queued > 0 || handed.next_offset != saved_offset;
+        if let Some(cursor) = next_cursor.as_object_mut() {
+            cursor.insert("account".to_string(), json!(account));
+            cursor.insert(
+                "lastUpdateAt".to_string(),
+                if page_len > 0 {
+                    json!(now_millis())
+                } else {
+                    rec.cursor["lastUpdateAt"].clone()
+                },
+            );
+            cursor.remove("offset");
+            if let Some(offset) = handed.next_offset {
+                cursor.insert("offset".to_string(), json!(offset));
+            }
+        }
+        notice = handed
+            .waiting
+            .as_ref()
+            .and_then(Value::as_str)
+            .map(|reason| format!("{WAITING_NOTICE} ({reason})"))
+            .or_else(|| {
+                handed.not_saved.map(|reason| {
+                    format!("저장할 수 없는 글이 있어 봇에게 넘기지 않았어요 ({reason})")
+                })
+            });
+        delivery = Some(json!({
+            "queued": handed.queued,
+            "duplicates": handed.duplicates,
+            "skipped": handed.skipped,
+            "notSaved": handed.not_saved,
+            "waiting": handed.waiting,
+        }));
+    }
+    let saw_texts = !automatic || page_len > 0;
+    let told_to_wait = rec
+        .last_error
+        .as_deref()
+        .is_some_and(|told| told.starts_with(WAITING_NOTICE));
+    let worth_reporting = saw_texts || told_to_wait || rec.state != "connected";
+    let worth_saving = worth_saving || (worth_reporting && notice != rec.last_error);
     let now_iso = millis_to_iso_utc(now_millis());
     let cid_ok = rec.id.clone();
     let patch = ConnectorRuntimePatch {
         state: Some("connected".to_string()),
-        last_error: Some(None),
-        last_inbound_at: Some(now_iso),
+        last_error: worth_reporting.then_some(notice),
+        last_inbound_at: saw_texts.then_some(now_iso),
         cursor_json: Some(next_cursor.clone()),
         event_kind: Some("connector.synced"),
+        keep_paused: true,
         ..Default::default()
     };
-    let _ = run_db(ctx.db, move |db| {
-        db.update_connector_runtime(&cid_ok, &patch)
+    let stored = run_db(ctx.db, move |db| {
+        if worth_saving {
+            db.update_connector_runtime(&cid_ok, &patch)?;
+        }
+        if let Some(at_ms) = starting_at.filter(|_| start_is_over) {
+            db.finish_telegram_receive_start(&cid_ok, at_ms)?;
+        }
+        Ok(())
     })
     .await;
+    if automatic && let Err(err) = stored {
+        return db_error_response(err, &b1);
+    }
+    if starting_at.is_some() && !start_is_over {
+        ctx.state.telegram_receive_notify.notify_one();
+    }
 
-    json_response_opts(
-        StatusCode::OK,
-        &json!({
-            "ok": true,
-            "fetchedCount": fetched_count,
-            "rejectedCount": rejected_count,
-            "cursor": next_cursor,
-        }),
-        ctx.csp_host,
-        ctx.skip_csp,
-    )
+    let mut synced = json!({
+        "ok": true,
+        "fetchedCount": fetched_count,
+        "rejectedCount": rejected_count,
+        "cursor": next_cursor,
+    });
+    if let Some(delivery) = delivery {
+        synced["delivery"] = delivery;
+    }
+    json_response_opts(StatusCode::OK, &synced, ctx.csp_host, ctx.skip_csp)
 }
 
 fn parse_preview_input(
@@ -2656,8 +3145,24 @@ fn build_outbound_send_spec(
         ),
         "threads" => (
             format!("{base}/v1.0/me/threads"),
-            json_bearer("accessToken", "Threads")?,
-            json!({ "media_type": "TEXT", "text": preview.body_preview }).to_string(),
+            vec![
+                (
+                    "Authorization".to_string(),
+                    format!(
+                        "Bearer {}",
+                        secret_str(secrets, "accessToken")
+                            .ok_or_else(|| "Missing Threads accessToken in vault".to_string())?
+                    ),
+                ),
+                (
+                    "Content-Type".to_string(),
+                    "application/x-www-form-urlencoded".to_string(),
+                ),
+            ],
+            url::form_urlencoded::Serializer::new(String::new())
+                .append_pair("media_type", "TEXT")
+                .append_pair("text", &preview.body_preview)
+                .finish(),
         ),
         "linkedin" => {
             let payload = json!({
@@ -2803,6 +3308,16 @@ pub async fn handle_connector_send_execute(
     let exec_lock = ctx.state.card_commit_lock("outbound_send", &approval_id);
     let _exec_guard = exec_lock.lock().await;
 
+    let send_key = OutboundSendKey {
+        approval_id: approval_id.clone(),
+        connector_id: connector_id.to_string(),
+        bot_id: bot_id.clone(),
+        run_id: run_id.clone(),
+    };
+    if let Some(resp) = send_execute::already_closed_response(ctx, send_key).await {
+        return resp;
+    }
+
     let cid = connector_id.to_string();
     let rec = match run_db(ctx.db, move |db| db.get_connector_runtime_record(&cid)).await {
         Ok(Some(r)) => r,
@@ -2841,34 +3356,119 @@ pub async fn handle_connector_send_execute(
         );
     }
 
-    let claim = OutboundClaim {
+    let vault = resolve_vault(ctx);
+    let Some(secrets) = load_connector_secrets(&vault, &rec.id) else {
+        return ctx.err(
+            StatusCode::CONFLICT,
+            "connector_credentials_missing",
+            "Connector credentials are not loaded in vault",
+        );
+    };
+
+    let spec = match build_outbound_send_spec(&rec, &secrets, &preview) {
+        Ok(spec) => spec,
+        Err(msg) => {
+            return ctx.err(StatusCode::BAD_REQUEST, "outbound_send_unsupported", &msg);
+        }
+    };
+
+    let effect_id = format!("eff_{}", new_uuid());
+    let computed_sha = compute_outbound_send_payload_sha256(&preview);
+    let claim_input = ClaimOutboundSendInput {
         approval_id: approval_id.clone(),
+        connector_id: rec.id.clone(),
         bot_id,
         run_id,
         policy_epoch,
         estop_epoch: None,
+        payload_sha256: computed_sha,
+        effect_id: effect_id.clone(),
     };
-    let host_mode = || ctx.host_state.current_mode();
-    match deliver_outbound_send(ctx.db, ctx, &host_mode, &rec, &preview, claim).await {
-        Ok(sent) => json_response_opts(
-            StatusCode::OK,
-            &json!({
-                "ok": true,
-                "approvalId": approval_id,
-                "connectorId": rec.id,
-                "effectId": sent.effect_id,
-                "deliveredAt": sent.delivered_at,
-                "externalMessageId": sent.external_message_id,
-                "payloadSha256": sent.payload_sha256,
-            }),
-            ctx.csp_host,
-            ctx.skip_csp,
-        ),
-        Err(failure) => match failure.cause {
-            OutboundFailureCause::Db(err) => db_error_response(err, &b1),
-            OutboundFailureCause::Http(fail) => ctx.err(fail.status, fail.code, &fail.message),
-        },
+    let claimed_sha = match run_db(ctx.db, move |db| {
+        db.claim_outbound_send_approval(&claim_input)
+    })
+    .await
+    {
+        Ok(sha) => sha,
+        Err(err) => return db_error_response(err, &b1),
+    };
+    let request_again = body.get("requestAgainOnFailure") == Some(&Value::Bool(true));
+    let failed = |reason_code: &str, reason: &str, nothing_was_sent: bool| FailedOutboundSend {
+        approval_id: approval_id.clone(),
+        connector_id: rec.id.clone(),
+        reason_code: reason_code.to_string(),
+        reason: reason.to_string(),
+        nothing_was_sent,
+        request_again: request_again && reason_code != GATE_CLOSED,
+    };
+
+    match closed_connector_gate(ctx).await {
+        Ok(None) => {}
+        Ok(Some((code, message))) => {
+            let delivery =
+                send_execute::record_failure(ctx, failed(GATE_CLOSED, message, true)).await;
+            return send_execute::failure_response(
+                ctx,
+                StatusCode::CONFLICT,
+                code,
+                message,
+                &delivery,
+            );
+        }
+        Err(err) => {
+            send_execute::record_failure(ctx, failed(GATE_CLOSED, GATE_CLOSED, true)).await;
+            return db_error_response(err, &b1);
+        }
     }
+
+    let parsed_body = match outbound_delivery::deliver(&rec, &spec, &secrets, ctx).await {
+        Ok(answer) => answer,
+        Err(failure) => {
+            let redacted = af_redact::redact_sensitive_text(&failure.message);
+            let delivery = send_execute::record_failure(
+                ctx,
+                failed(&failure.reason_code, &redacted, failure.nothing_was_sent),
+            )
+            .await;
+            return send_execute::failure_response(
+                ctx,
+                failure.status,
+                failure.code,
+                &redacted,
+                &delivery,
+            );
+        }
+    };
+
+    let delivered_at = millis_to_iso_utc(now_millis());
+    let ext_id = extract_external_message_id(&parsed_body);
+    let aid_mark = approval_id.clone();
+    let cid_mark = rec.id.clone();
+    let eff_mark = effect_id.clone();
+    let del_mark = delivered_at.clone();
+    if let Err(err) = run_db(ctx.db, move |db| {
+        db.finalize_outbound_send_success(&aid_mark, &cid_mark, &eff_mark, &del_mark)
+    })
+    .await
+    {
+        return db_error_response(err, &b1);
+    }
+    sync_db_events_and_notify(ctx.db, ctx.realtime).await;
+
+    json_response_opts(
+        StatusCode::OK,
+        &json!({
+            "ok": true,
+            "approvalId": approval_id,
+            "connectorId": rec.id,
+            "effectId": effect_id,
+            "deliveredAt": delivered_at,
+            "externalMessageId": ext_id,
+            "payloadSha256": claimed_sha,
+        }),
+        ctx.csp_host,
+        ctx.skip_csp,
+    )
 }
 
 struct OutboundClaim {
@@ -2936,18 +3536,6 @@ impl OutboundFailure {
     }
 }
 
-const EGRESS_NOT_STARTED: [&str; 5] = [
-    "invalid_header_value",
-    "ssrf_blocked",
-    "egress_check_failed",
-    "invalid_url",
-    "upstream_resolve_failed",
-];
-
-fn refused_by_provider(status: u16) -> bool {
-    status < 500 && status != 408
-}
-
 async fn connector_gate_block(
     db: &Arc<DeskDb>,
     host_mode: &(dyn Fn() -> crate::config::HostMode + Sync),
@@ -2964,16 +3552,8 @@ async fn connector_gate_block(
     )))
 }
 
-async fn void_outbound_send(db: &Arc<DeskDb>, approval_id: &str, connector_id: &str, reason: &str) {
-    let (approval_id, connector_id, reason) = (
-        approval_id.to_string(),
-        connector_id.to_string(),
-        reason.to_string(),
-    );
-    let _ = run_db(db, move |db| {
-        db.void_failed_outbound_send(&approval_id, &connector_id, &reason)
-    })
-    .await;
+async fn void_outbound_send(db: &Arc<DeskDb>, failed: FailedOutboundSend) {
+    let _ = run_db(db, move |db| db.fail_outbound_send(&failed)).await;
 }
 
 async fn deliver_outbound_send(
@@ -3014,11 +3594,19 @@ async fn deliver_outbound_send(
     let payload_sha256 = run_db(db, move |db| db.claim_outbound_send_approval(&claim_input))
         .await
         .map_err(|err| OutboundFailure::db(OutboundOutcome::NotSent, err))?;
+    let failed = |reason_code: &str, reason: &str, nothing_was_sent: bool| FailedOutboundSend {
+        approval_id: approval_id.clone(),
+        connector_id: rec.id.clone(),
+        reason_code: reason_code.to_string(),
+        reason: reason.to_string(),
+        nothing_was_sent,
+        request_again: false,
+    };
 
     match connector_gate_block(db, host_mode).await {
         Ok(None) => {}
         blocked => {
-            void_outbound_send(db, &approval_id, &rec.id, "gate_closed_before_dispatch").await;
+            void_outbound_send(db, failed(GATE_CLOSED, GATE_CLOSED, true)).await;
             return Err(match blocked {
                 Err(err) => OutboundFailure::db(OutboundOutcome::NotSent, err),
                 Ok(gate) => {
@@ -3029,47 +3617,27 @@ async fn deliver_outbound_send(
         }
     }
 
-    let resp = match safe_connector_http_request(
-        spec.method,
-        &spec.url,
-        &spec.headers,
-        spec.body.as_deref(),
-        egress,
-    )
-    .await
-    {
-        Ok(resp) => resp,
-        Err(fail) => {
-            let message = af_redact::redact_sensitive_text(&fail.message);
-            void_outbound_send(db, &approval_id, &rec.id, &message).await;
-            let outcome = if EGRESS_NOT_STARTED.contains(&fail.code) {
-                OutboundOutcome::NotSent
-            } else {
-                OutboundOutcome::Uncertain
-            };
-            return Err(OutboundFailure {
-                outcome,
-                cause: OutboundFailureCause::Http(ConnectorHttpFailure { message, ..fail }),
-            });
-        }
-    };
-    let parsed_body: Value = serde_json::from_slice(&resp.body).unwrap_or(Value::Null);
-    if let Err(message) = provider_probe_ok(&rec.kind, resp.status, &parsed_body) {
-        let message = af_redact::redact_sensitive_text(&message);
-        void_outbound_send(db, &approval_id, &rec.id, &message).await;
-        return Err(OutboundFailure {
-            outcome: if refused_by_provider(resp.status) {
-                OutboundOutcome::NotSent
-            } else {
-                OutboundOutcome::Uncertain
-            },
-            cause: OutboundFailureCause::Http(ConnectorHttpFailure {
-                status: StatusCode::BAD_GATEWAY,
-                code: "delivery_failed",
-                message,
-            }),
-        });
-    }
+    let parsed_body =
+        match outbound_delivery::request_once(&rec.kind, &spec, &secrets, egress).await {
+            Ok(body) => body,
+            Err(failure) => {
+                let message = af_redact::redact_sensitive_text(&failure.message);
+                let unsent = failure.nothing_was_sent;
+                void_outbound_send(db, failed(&failure.reason_code, &message, unsent)).await;
+                return Err(OutboundFailure {
+                    outcome: if unsent {
+                        OutboundOutcome::NotSent
+                    } else {
+                        OutboundOutcome::Uncertain
+                    },
+                    cause: OutboundFailureCause::Http(ConnectorHttpFailure {
+                        status: failure.status,
+                        code: failure.code,
+                        message,
+                    }),
+                });
+            }
+        };
 
     let delivered_at = millis_to_iso_utc(now_millis());
     let marks = (

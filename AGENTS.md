@@ -12,7 +12,7 @@
    - `CONTRACTS.md`와 어긋나면 멈추고 묻는다. 주석·린트 억제·스킵·비밀 파일·TS 이중 코어·경쟁 제품명 금지는 아래 기계 강제 린트가 차단한다.
 4. **멈추고 묻는 조건 (`IMPLEMENTER-GUIDE §5`)**: 하려던 것, 막는 것(명령·출력), 선택지와 각각의 영향을 함께 적는다.
 5. **중단 절차 변경**: 코드보다 먼저 `design/model/src/bin/abort_model.rs`를 고치고 `cargo run --release --manifest-path design/model/Cargo.toml --bin abort_model`로 반례 0건을 확인한다.
-6. **리뷰 수렴 상한 (`REVIEW.md`, `MAX_REVIEW_ROUNDS = 3`)**: 모든 리뷰 루프는 최대 3라운드(초기 1 + 재리뷰 2)로 제한하며, 3라운드 미수렴 시 패치를 멈추고 **step back and reconsider the approach**로 사람에게 에스컬레이션한다.
+6. **리뷰 수렴 상한 (`REVIEW.md`, `MAX_REVIEW_ROUNDS = 3`)**: 모든 리뷰 루프는 최대 3라운드(초기 1 + 재리뷰 2)로 제한하며(예외는 `REVIEW.md` §11 하나), 3라운드 미수렴 시 패치를 멈추고 **step back and reconsider the approach**로 사람에게 에스컬레이션한다.
 7. **삭제 전제 하네스 (`ADR-0002 §2.3`)**: 영구 코어(Class A)와 삭제 가능 보완(Class B)을 분리해 단일 경계로 격리하고 Unship 조건을 ADR에 남긴다.
 8. **추론 금지 · 대안 비교**: 확인한 `파일:라인`·커밋·실측 출력만 사실로 쓰고 미확인 항목은 `[미확인]`으로 분리하며, 대안은 영향 범위·장단점·근거와 함께 비교한다.
 9. **듀얼 병렬 리뷰 & 정리**: 코드나 계약이 바뀌는 모든 PR은 로컬 `claude` CLI(`--model opus --effort high`)와 병렬 리뷰(`REVIEW.md` §3, 최대 3라운드)를 수행한다. 검증 후 임시 서버·에뮬레이터·`/tmp/af-*`·빌드 캐시를 정리하고 회귀 점검은 [`docs/qa/regression-scenarios.md`](docs/qa/regression-scenarios.md)를 확인한다.
