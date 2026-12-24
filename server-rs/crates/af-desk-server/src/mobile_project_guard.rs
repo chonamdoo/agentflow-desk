@@ -170,11 +170,11 @@ pub(crate) async fn authorize(
                 .to_string(),
         }));
     }
+    if handler_refuses_every_restricted_phone(&req) {
+        return pass(scope, false);
+    }
     let mut authorized = authorize_resource(&req, scope, policy, is_read).await?;
-    if !is_read
-        && !handler_refuses_every_restricted_phone(&req)
-        && let Some(missing) = refuse_foreign_write(&req, &authorized.scope).await?
-    {
+    if !is_read && let Some(missing) = refuse_foreign_write(&req, &authorized.scope).await? {
         authorized.missing = Some(missing);
     }
     Ok(authorized)

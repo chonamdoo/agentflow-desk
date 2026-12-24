@@ -3781,6 +3781,39 @@ async fn only_an_unrestricted_connection_can_make_a_new_project() {
     fx.stop().await;
 }
 
+#[tokio::test]
+async fn a_project_named_like_the_clone_path_does_not_change_the_refusal() {
+    let fx = start_scope_fixture("clone-word").await;
+    let db = Arc::clone(fx.state.db.as_ref().expect("db"));
+    let body = json!({
+        "url": format!("file://{}", fx.root.join("clone-source").display()),
+        "parentDir": fx.root.join("clones").to_string_lossy(),
+    });
+    for named_project_exists in [false, true] {
+        if named_project_exists {
+            let dir = fx.root.join("work-clone");
+            fs::create_dir_all(&dir).expect("mkdir clone project");
+            db.create_project(
+                &json!({"id": "clone", "name": "Clone Hidden", "path": dir.to_string_lossy()}),
+            )
+            .expect("create project");
+        }
+        for (token, scope, projects) in restricted_phones() {
+            let context = format!("{scope} {projects:?} exists={named_project_exists}");
+            let (status, answer, raw) =
+                send_json(fx.port, token, "POST", "/api/projects/clone", Some(&body)).await;
+            let code = if scope == "mobile:standard" {
+                "project_add_restricted"
+            } else {
+                "forbidden"
+            };
+            assert_eq!(status, StatusCode::FORBIDDEN, "{context}: {raw}");
+            assert_eq!(answer["error"]["code"], code, "{context}: {raw}");
+        }
+    }
+    fx.stop().await;
+}
+
 const SEED_NOW: &str = "2026-12-22T00:00:00Z";
 const FLOOD: usize = 600;
 
