@@ -795,18 +795,8 @@ describe("Direct ?tab=github route entry and read-only issue/PR navigation (G1)"
         }
         if (path === `/api/orchestration/projects/${PROJ_A}/status`) {
           return Response.json({
-            project: {
-              id: PROJ_A,
-              name: githubProjectBase.name,
-              kind: "github",
-              mode: "assisted",
-            },
-            running: [],
-            queued: [],
-            scheduled: [],
-            inbox: { open: 0, items: [] },
-            recent: [],
-            factory: null,
+            project: githubProjectBase,
+            sessions: [],
           });
         }
         if (path === "/api/orchestration/notices") return Response.json([]);
@@ -1046,18 +1036,8 @@ describe("Direct ?tab=github route entry and read-only issue/PR navigation (G1)"
         }
         if (path === `/api/orchestration/projects/${PROJ_A}/status`) {
           return Response.json({
-            project: {
-              id: PROJ_A,
-              name: githubProjectBase.name,
-              kind: "github",
-              mode: "assisted",
-            },
-            running: [],
-            queued: [],
-            scheduled: [],
-            inbox: { open: 0, items: [] },
-            recent: [],
-            factory: null,
+            project: githubProjectBase,
+            sessions: [],
           });
         }
         if (path === "/api/orchestration/notices") return Response.json([]);

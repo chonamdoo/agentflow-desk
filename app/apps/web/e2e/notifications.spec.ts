@@ -8,11 +8,11 @@ import {
   type Request,
   type Response,
   test,
-  type WebSocketRoute,
 } from "@playwright/test";
 import {
   type LoopbackProxy,
   type LoopbackProxyOptions,
+  type ServerMessageContext,
   startLoopbackProxy,
 } from "./support/loopback-proxy";
 import { type E2eServer, makeTempRepo, startE2eServer } from "./support/server";
@@ -398,6 +398,8 @@ function trackPendingApprovalFetches(page: Page) {
   };
 }
 
+type IsolatedRun = Parameters<typeof withIsolatedServer<void>>[2];
+
 async function withIsolatedServer<T>(
   page: Page,
   request: APIRequestContext,
@@ -408,7 +410,7 @@ async function withIsolatedServer<T>(
     proxy: LoopbackProxy | null;
   }) => Promise<T>,
   opts?: {
-    proxyOptions?: Pick<LoopbackProxyOptions, "onRequest" | "onUpgrade">;
+    proxyOptions?: Pick<LoopbackProxyOptions, "onRequest" | "onUpgrade" | "onServerMessage">;
   },
 ): Promise<T> {
   let markerDir = "";
@@ -975,29 +977,24 @@ test("replaying an exact duplicate approval frame keeps a single cue", async ({
   request,
 }) => {
   test.setTimeout(90_000);
-  await withIsolatedServer(page, request, async ({ server, projectId, markerDir }) => {
+  let serverHelloCount = 0;
+  const captured: { entry: ServerMessageContext | null } = { entry: null };
+  const runWithFrames = (run: IsolatedRun) =>
+    withIsolatedServer(page, request, run, {
+      proxyOptions: {
+        onServerMessage: (message) => {
+          if (parseWsFrame(message.text)?.type === "hello") serverHelloCount += 1;
+          if (!captured.entry && hasRequestedApproval(message.text)) captured.entry = message;
+          return undefined;
+        },
+      },
+    });
+  await runWithFrames(async ({ server, projectId, markerDir, proxy }) => {
     const sessionIds: string[] = [];
     const pendingFetches = trackPendingApprovalFetches(page);
-    let serverHelloCount = 0;
-    const captured: { entry: { socket: WebSocketRoute; message: string | Buffer } | null } = {
-      entry: null,
-    };
-
-    await page.routeWebSocket(/\/ws(\?|$)/, (socket) => {
-      const serverSocket = socket.connectToServer();
-      serverSocket.onMessage((message) => {
-        if (parseWsFrame(message)?.type === "hello") {
-          serverHelloCount += 1;
-        }
-        if (!captured.entry && hasRequestedApproval(message)) {
-          captured.entry = { socket, message };
-        }
-        socket.send(message);
-      });
-    });
 
     try {
-      await openInbox(page, server);
+      await openInbox(page, server, proxy?.url);
       await expect.poll(() => serverHelloCount, { timeout: 15_000 }).toBeGreaterThan(0);
       await expect
         .poll(() => pendingFetches.responses() > 0 && pendingFetches.inFlight() === 0, {
@@ -1025,7 +1022,7 @@ test("replaying an exact duplicate approval frame keeps a single cue", async ({
       const original = captured.entry;
       expect(original).not.toBeNull();
       if (!original) throw new Error("missing captured approval frame");
-      expect(hasRequestedApproval(original.message, toolApproval.approvalId)).toBe(true);
+      expect(hasRequestedApproval(original.text, toolApproval.approvalId)).toBe(true);
       await expect
         .poll(
           () =>
@@ -1049,7 +1046,7 @@ test("replaying an exact duplicate approval frame keeps a single cue", async ({
       await expect.poll(() => chimeNotes(page)).toBe(2);
 
       const responsesBeforeFirstReplay = pendingFetches.responses();
-      original.socket.send(original.message);
+      original.send(original.text);
       await expect
         .poll(
           () =>
@@ -1074,7 +1071,7 @@ test("replaying an exact duplicate approval frame keeps a single cue", async ({
       await expect(toast).toHaveCount(0);
 
       const responsesBeforeSecondReplay = pendingFetches.responses();
-      original.socket.send(original.message);
+      original.send(original.text);
       await expect
         .poll(
           () =>
@@ -1115,20 +1112,29 @@ test("hidden tab return reconciles missed approval frames before and after 10s s
 }) => {
   test.setTimeout(120_000);
   await withRealVisibilityBrowser(async ({ browser, page, hide, reveal }) => {
-    await withIsolatedServer(page, request, async ({ server, projectId, markerDir }) => {
+    let serverHelloCount = 0;
+    let suppressApprovalWs = false;
+    const isToolApprovalWsFrame = (raw: string | Buffer) => {
+      const frame = parseWsFrame(raw);
+      if (frame?.type !== "events" || !Array.isArray(frame.events)) return false;
+      return frame.events.some(
+        (event) =>
+          typeof event?.type === "string" && event.type.startsWith("session.tool_approval."),
+      );
+    };
+
+    const runWithFrames = (run: IsolatedRun) =>
+      withIsolatedServer(page, request, run, {
+        proxyOptions: {
+          onServerMessage: ({ text }) => {
+            if (parseWsFrame(text)?.type === "hello") serverHelloCount += 1;
+            return suppressApprovalWs && isToolApprovalWsFrame(text) ? "drop" : undefined;
+          },
+        },
+      });
+    await runWithFrames(async ({ server, projectId, markerDir, proxy }) => {
       const sessionIds: string[] = [];
       const pendingFetches = trackPendingApprovalFetches(page);
-      let serverHelloCount = 0;
-      let suppressApprovalWs = false;
-
-      const isToolApprovalWsFrame = (raw: string | Buffer) => {
-        const frame = parseWsFrame(raw);
-        if (frame?.type !== "events" || !Array.isArray(frame.events)) return false;
-        return frame.events.some(
-          (event) =>
-            typeof event?.type === "string" && event.type.startsWith("session.tool_approval."),
-        );
-      };
 
       const readHiddenAttentionState = () =>
         page.evaluate(() => {
@@ -1173,21 +1179,8 @@ test("hidden tab return reconciles missed approval frames before and after 10s s
         };
       };
 
-      await page.routeWebSocket(/\/ws(\?|$)/, (socket) => {
-        const serverSocket = socket.connectToServer();
-        serverSocket.onMessage((message) => {
-          if (parseWsFrame(message)?.type === "hello") {
-            serverHelloCount += 1;
-          }
-          if (suppressApprovalWs && isToolApprovalWsFrame(message)) {
-            return;
-          }
-          socket.send(message);
-        });
-      });
-
       try {
-        await openInbox(page, server);
+        await openInbox(page, server, proxy?.url);
         await expect.poll(() => serverHelloCount, { timeout: 15_000 }).toBeGreaterThan(0);
         await expect
           .poll(() => pendingFetches.responses() > 0 && pendingFetches.inFlight() === 0, {
@@ -1405,7 +1398,6 @@ test("hidden tab return reconciles missed approval frames before and after 10s s
       } finally {
         suppressApprovalWs = false;
         pendingFetches.stop();
-        await page.unrouteAll({ behavior: "ignoreErrors" }).catch(() => undefined);
         for (const id of sessionIds) {
           await api(request, server, "POST", `/sessions/${encodeURIComponent(id)}/stop`, {}).catch(
             () => undefined,

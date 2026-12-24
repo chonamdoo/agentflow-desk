@@ -3,7 +3,6 @@ import {
   AgentConfigDiff,
   AgentConfigFile,
   AgentConfigLocator,
-  AgentConfigProvider,
   AgentConfigScope,
 } from "./agent-config";
 import { Id } from "./common";
@@ -33,7 +32,7 @@ export type SkillVisibility = z.infer<typeof SkillVisibility>;
 
 /** A skill folder (its `SKILL.md`) and whether its provider's native setting switches it off. */
 export const AgentSkill = z.object({
-  provider: AgentConfigProvider,
+  provider: z.string().min(1),
   scope: AgentConfigScope,
   name: z.string(),
   description: z.string().optional(),
@@ -63,7 +62,7 @@ export type AgentSkillListResponse = z.infer<typeof AgentSkillListResponse>;
  * absent). A skill that isn't in that list is refused with 404 `skill_not_found`.
  */
 export const SkillSwitchRequest = AgentConfigLocator.extend({
-  provider: AgentConfigProvider,
+  provider: z.string().min(1),
   enabled: z.boolean(),
   listProjectId: Id.optional(),
 });

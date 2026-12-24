@@ -4,7 +4,7 @@ use std::fs;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use af_desk_db::DeskDb;
 use af_desk_db::rusqlite::params;
@@ -103,10 +103,36 @@ impl Harness {
         self.server.shutdown().await;
     }
 
+    async fn shutdown_and_release_db(self) {
+        let db_path = self.data_dir.join("agentflow.db");
+        self.server.shutdown().await;
+        wait_for_db_release(&db_path).await;
+    }
+
     async fn shutdown_and_cleanup(self) {
         let root = self.root.clone();
         self.server.shutdown().await;
         let _ = fs::remove_dir_all(root);
+    }
+}
+
+async fn wait_for_db_release(db_path: &std::path::Path) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let probe = af_desk_db::rusqlite::Connection::open(db_path).expect("open release probe");
+        probe.busy_timeout(Duration::ZERO).expect("probe timeout");
+        let Err(err) =
+            probe.execute_batch("PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE; COMMIT;")
+        else {
+            return;
+        };
+        drop(probe);
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "server still holds {} after shutdown: {err}",
+            db_path.display()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }
 
@@ -565,7 +591,7 @@ async fn backup_restore_persists_lists_validates_and_sanitizes_per_contract() {
     let root = h2.root.clone();
     let data_dir = h2.data_dir.clone();
     let lock_home = root.join("home");
-    h2.shutdown().await;
+    h2.shutdown_and_release_db().await;
 
     let mut restore_opts = OfflineBackupRestoreOptions::new(
         data_dir.clone(),
@@ -1033,7 +1059,7 @@ async fn c38_seed_backup(label: &str) -> (PathBuf, PathBuf, String, String, Path
         );
     }
     let data_dir = h.data_dir.clone();
-    h.shutdown().await;
+    h.shutdown_and_release_db().await;
     (
         root,
         data_dir.join("backups").join(file_name),
@@ -1108,7 +1134,7 @@ async fn c38_offline_restore_does_not_revive_revoked_accounts_keys_or_mcp_tokens
     }
     let (st, bots) = req_json(h.port(), "GET", "/api/bots", None).await;
     assert_eq!(st, StatusCode::OK, "{bots}");
-    h.shutdown().await;
+    h.shutdown_and_release_db().await;
 
     let mut replay = OfflineBackupRestoreOptions::new(data_dir.clone(), backup_path);
     replay.lock_home = Some(lock_home);
@@ -1213,7 +1239,7 @@ async fn c38_failed_offline_restore_preserves_live_data_and_reports_failure() {
     );
     let (st, bots) = req_json(h.port(), "GET", "/api/bots", None).await;
     assert_eq!(st, StatusCode::OK, "{bots}");
-    h.shutdown().await;
+    h.shutdown_and_release_db().await;
     let before_moved = c38_credential_state(&data_dir);
 
     let moved_root = temp_root("c38-moved-home");
