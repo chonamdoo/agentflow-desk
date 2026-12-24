@@ -22,7 +22,10 @@ use tokio::process::Command;
 use tokio::sync::{broadcast, watch};
 use uuid::Uuid;
 
+use crate::approved_recall::RecallProjectScope;
 use crate::event_hub::Batch4State;
+use crate::features::read_api::registry::Registry;
+use crate::mobile_project_scope::bot_in_scope;
 use crate::oncall_repro::is_owner_approval_actor;
 use crate::routes_batch1::{db_error_response, run_db};
 use crate::routes_batch2::Batch2State;
@@ -791,6 +794,43 @@ async fn phones_for_approval(
         .collect()
 }
 
+async fn phones_allowed_for_bot(
+    db: &Arc<DeskDb>,
+    b2: &Batch2State,
+    phones: HashSet<String>,
+    bot_id: Option<&str>,
+) -> HashSet<String> {
+    let mut allowed = HashSet::new();
+    let mut limited = Vec::new();
+    for id in phones {
+        let Some(phone) = b2.verified_mobile_session_by_id(&id) else {
+            continue;
+        };
+        let scope = RecallProjectScope::from_allowed(Some(phone.allowed_project_ids));
+        if scope.is_restricted() {
+            limited.push((id, scope));
+        } else {
+            allowed.insert(id);
+        }
+    }
+    let Some(bot_id) = bot_id.filter(|_| !limited.is_empty()).map(str::to_string) else {
+        return allowed;
+    };
+    let in_project = run_db(db, move |conn_db| {
+        let aliases = Registry::aliases(conn_db)?;
+        let mut ids = Vec::new();
+        for (id, scope) in limited {
+            if bot_in_scope(conn_db, &aliases, &scope, &bot_id)? {
+                ids.push(id);
+            }
+        }
+        Ok(ids)
+    })
+    .await;
+    allowed.extend(in_project.unwrap_or_default());
+    allowed
+}
+
 pub fn spawn_push_dispatcher(
     db: Arc<DeskDb>,
     b2: Arc<Batch2State>,
@@ -826,7 +866,9 @@ pub fn spawn_push_dispatcher(
                             {
                                 let cfg = parity.push_config();
                                 if cfg.is_any_configured() {
-                                    let live = phones_for_approval(&db, &b2, approval_id).await;
+                                    let phones = phones_for_approval(&db, &b2, approval_id).await;
+                                    let bot_id = event.bot_id.as_deref();
+                                    let live = phones_allowed_for_bot(&db, &b2, phones, bot_id).await;
                                     let action_class = event
                                         .payload
                                         .get("actionClass")
