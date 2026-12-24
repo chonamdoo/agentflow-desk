@@ -55,6 +55,7 @@ import type {
   McpServerWriteResponse,
   MergePrRequest,
   MergePrResponse,
+  PlannedWorkflow,
   ProjectStatusResponse,
   RoleMessageResponse,
   SecretsStatus,
@@ -290,6 +291,7 @@ export type SwarmBatchSliceStatus =
 
 export interface SwarmBatchSliceDetail {
   ref: string;
+  composition?: PlannedWorkflow | null;
   sliceId: string;
   attemptCount: number;
   state: string;
@@ -373,11 +375,13 @@ export interface OrchestrationApi {
     projectId: string,
     opts?: { state?: SwarmBatchListFilter; limit?: number },
   ): Promise<SwarmBatchListResponse>;
+  inspectBatch(projectId: string, batchId: string): Promise<SwarmBatchDetail>;
   decideBatch(
     projectId: string,
     batchId: string,
     planSha: string,
     decision: "approve" | "reject",
+    shown?: { readonly compositionsShown: true },
   ): Promise<SwarmBatchDecision>;
   retryBatch(
     projectId: string,

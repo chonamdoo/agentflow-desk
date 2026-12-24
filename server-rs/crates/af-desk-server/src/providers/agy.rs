@@ -166,6 +166,7 @@ impl ProviderAdapter for AgyAdapter {
             af_coding_delegation: false,
             text_only_one_shot: false,
             supports_isolated_bot_resume: true,
+            supports_session_continuation: true,
             read_only: crate::providers::ReadOnlySupport::Locked(
                 crate::providers::ReadOnlyLockSpec {
                     capability: af_protocol::capabilities::CapabilityId::ProvidersAgyReadOnly,
@@ -285,7 +286,8 @@ impl TurnLauncher for AgyAdapter {
                 .flatten(),
             session_work_items_mcp: (matches!(request.isolation, IsolationScope::Session)
                 && request.session_work_items_mcp.as_ref().is_some_and(|wi| {
-                    wi.is_report_only() || request.permission.allows_session_work_items_mcp()
+                    wi.allowed_when_read_only()
+                        || request.permission.allows_session_work_items_mcp()
                 }))
             .then(|| request.session_work_items_mcp.clone().map(Box::new))
             .flatten(),

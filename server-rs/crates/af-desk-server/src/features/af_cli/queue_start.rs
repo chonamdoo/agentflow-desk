@@ -2,8 +2,8 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
-use af_desk_db::DeskDb;
 use af_desk_db::pm_swarm::{PmSwarmSlice, SliceState};
+use af_desk_db::{COMPOSITION_CHANGED, DeskDb};
 use serde_json::Value;
 use tokio::sync::{Notify, watch};
 
@@ -13,7 +13,7 @@ use crate::config::HostMode;
 use crate::factory::af_port::classify_start_result;
 use crate::factory::ports::StartOutcome as FactoryStartOutcome;
 use crate::orchestration::fleet_runtime::OrchestrationRuntime;
-use crate::orchestration::pm_runtime::admit_queued_slice;
+use crate::orchestration::pm_runtime::{admit_queued_slice, confirm_queued_slice_workflow};
 use crate::policy_shadow::{
     AfStartPolicyParams, enforce_af_start_policy, extract_explicit_flag_value,
 };
@@ -274,6 +274,21 @@ impl QueueRound {
         .unwrap_or(StartPermission::Blocked)
     }
 
+    async fn keeps_planned_workflow(&self, db: &Arc<DeskDb>, slice: &PmSwarmSlice) -> bool {
+        let Err(error) = confirm_queued_slice_workflow(db, &self.home_dir, slice).await else {
+            return true;
+        };
+        if error.code == COMPOSITION_CHANGED {
+            let (db, slice_id) = (Arc::clone(db), slice.slice_id.clone());
+            let refused =
+                tokio::task::spawn_blocking(move || db.refuse_pm_slice_start(&slice_id)).await;
+            if let Ok(Err(err)) = refused {
+                eprintln!("af_queue: a PM slice with a changed workflow was not closed: {err}");
+            }
+        }
+        false
+    }
+
     async fn record_run(&self, slice_id: String, run_id: String) {
         let Some(db) = self.db.clone() else {
             return;
@@ -318,6 +333,9 @@ impl QueueRound {
                     let (Some(rt), Some(db)) = (&self.orchestration, &self.db) else {
                         continue;
                     };
+                    if !self.keeps_planned_workflow(db, &slice).await {
+                        continue;
+                    }
                     let Some(slot) = admit_queued_slice(rt, db, &self.home_dir, &slice).await
                     else {
                         continue;
