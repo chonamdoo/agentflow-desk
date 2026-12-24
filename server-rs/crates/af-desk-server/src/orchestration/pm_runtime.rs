@@ -50,8 +50,8 @@ use crate::features::af_cli::grade_d_model_preset::is_class_b_off;
 use crate::providers::{PmSwarmMcpAttachment, SupportedProvider};
 use crate::readonly_brief_mcp::BoxBackendFuture;
 use crate::routes_batch1::run_db;
-use crate::routes_batch3::Batch3State;
 use crate::session_runner::{PmTurnHandle, SessionTurnHost};
+use crate::session_state::SessionRuntimeState;
 use crate::swarm_scope_core::{
     CandidateSliceScope, DEFAULT_STERILE_GIT_TIMEOUT, resolve_head_oid_with_timeout,
 };
@@ -674,7 +674,7 @@ pub(super) fn diff_summary_lines(
 /// Host-side effects behind the `afdesk_pm` tools for one PM role turn.
 pub struct DeskPmBackend {
     db: Arc<DeskDb>,
-    state: Arc<Batch3State>,
+    state: Arc<SessionRuntimeState>,
     realtime: Arc<Batch4State>,
     data_dir: PathBuf,
     project_id: String,
@@ -736,7 +736,7 @@ fn prepare_batch_dispatch<'a>(
 impl DeskPmBackend {
     pub fn new(
         db: Arc<DeskDb>,
-        state: Arc<Batch3State>,
+        state: Arc<SessionRuntimeState>,
         realtime: Arc<Batch4State>,
         data_dir: PathBuf,
         project_id: String,
@@ -2767,7 +2767,7 @@ impl PmTurnHandle for PmTurnMcp {
     }
 }
 
-impl SessionTurnHost for Arc<Batch3State> {
+impl SessionTurnHost for Arc<SessionRuntimeState> {
     fn home_counter_line(&self) -> Option<String> {
         crate::orchestration::fleet_runtime::home_counter_line(self.orchestration())
     }
@@ -2787,7 +2787,7 @@ impl SessionTurnHost for Arc<Batch3State> {
 
 pub async fn start_pm_turn_mcp(
     db: &Arc<DeskDb>,
-    state: &Arc<Batch3State>,
+    state: &Arc<SessionRuntimeState>,
     realtime: &Arc<Batch4State>,
     data_dir: &Path,
     spec: PmTurnSpec<'_>,
@@ -3592,7 +3592,7 @@ mod tests {
         use super::super::role_wake::{WakeOrigin, WakeProvenance, authorize_role_wake};
 
         let (db, session, project_id) = pm_turn_fixture();
-        let state = Arc::new(Batch3State::default());
+        let state = Arc::new(crate::routes_batch3::Batch3State::default());
         let realtime = Arc::new(Batch4State::default());
         let data_dir = std::env::temp_dir();
         let start = |wake: Option<TurnWake>| {
@@ -3604,7 +3604,7 @@ mod tests {
             async move {
                 start_pm_turn_mcp(
                     &db,
-                    &state,
+                    &state.session,
                     &realtime,
                     &data_dir,
                     PmTurnSpec {

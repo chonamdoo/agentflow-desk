@@ -452,7 +452,12 @@ pub async fn handle_bot_genui_route(
         && *method == Method::POST
     {
         return Some(
-            crate::triangulation::handle_bot_genui_triangulate(&bot_id, block_id, ctx).await,
+            crate::triangulation::handle_bot_genui_triangulate(
+                &bot_id,
+                block_id,
+                &ctx.as_triangulation(),
+            )
+            .await,
         );
     }
 
@@ -629,7 +634,7 @@ pub async fn handle_genui_approval_outcome(
         spawn_bot_chat_turn(
             BotChatRuntime {
                 db: ctx.db.clone(),
-                state: ctx.state.clone(),
+                state: ctx.state.bot.clone(),
                 realtime: ctx.realtime.clone(),
                 data_dir: ctx.data_dir.to_path_buf(),
             },
@@ -781,7 +786,7 @@ impl HostTextOnlyModelExecutor {
 
         let cwd = ensure_bot_workspace_dir(&self.data_dir, &self.bot_id)
             .map_err(|_| "model_unreachable")?;
-        let cli = ProviderCli::resolve(&self.state, provider, &self.data_dir, &cwd)
+        let cli = ProviderCli::resolve(&self.state.env, provider, &self.data_dir, &cwd)
             .map_err(|_| "capability_unavailable")?;
 
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -1078,7 +1083,7 @@ pub async fn handle_pinned_release_skill_turn(
                 spawn_bot_chat_turn(
                     BotChatRuntime {
                         db: ctx.db.clone(),
-                        state: ctx.state.clone(),
+                        state: ctx.state.bot.clone(),
                         realtime: ctx.realtime.clone(),
                         data_dir: ctx.data_dir.to_path_buf(),
                     },

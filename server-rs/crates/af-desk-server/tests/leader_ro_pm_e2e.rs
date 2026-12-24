@@ -602,7 +602,7 @@ sys.exit(1)
     let realtime = Arc::new(Batch4State::default());
     spawn_session_turn(SpawnTurnParams {
         db: db.clone(),
-        state: runner_state,
+        state: Arc::clone(&runner_state.session),
         realtime,
         data_dir: h.data_dir.clone(),
         session: legacy_pm.clone(),

@@ -142,7 +142,6 @@ pub(crate) type HomeRelayFuture<'a> =
     Pin<Box<dyn Future<Output = Result<WakeOutcome, (String, String)>> + Send + 'a>>;
 
 pub(crate) trait HomeWakePort: Send + Sync {
-    fn db(&self) -> &Arc<DeskDb>;
     fn orchestration(&self) -> &OrchestrationRuntime;
     fn session_lock(&self, session_id: &str) -> Arc<tokio::sync::Mutex<()>>;
     fn relay_to_pm<'a>(

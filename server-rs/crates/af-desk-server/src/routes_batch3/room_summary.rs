@@ -289,7 +289,7 @@ async fn handle_summarize_new_chain(
         }
     }
 
-    if !stop_active && has_blocking_active_room_run(ctx.db, ctx.state, room_id).await {
+    if !stop_active && has_blocking_active_room_run(ctx.db, &ctx.state.bot, room_id).await {
         return ctx.err(
             StatusCode::CONFLICT,
             "room_turn_running",
@@ -297,7 +297,7 @@ async fn handle_summarize_new_chain(
         );
     }
     if stop_active {
-        cancel_active_room_run(ctx.state, room_id);
+        cancel_active_room_run(&ctx.state.bot, room_id);
     }
 
     let rid = room_id.to_string();

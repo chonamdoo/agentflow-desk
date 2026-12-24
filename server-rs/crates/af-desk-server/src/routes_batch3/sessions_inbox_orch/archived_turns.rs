@@ -48,7 +48,7 @@ where
             }
         };
         for session_id in &started.2 {
-            cancel_active_turn(&state, session_id);
+            cancel_active_turn(&state.session, session_id);
             state.clear_queued_turn_wakes(session_id);
         }
         drop(leases);

@@ -71,13 +71,10 @@ pub struct Batch3State {
     pub bot_routines: Mutex<BTreeMap<String, Value>>,
     pub bot_backups: Mutex<Vec<Value>>,
     pub studios_loaded: AtomicBool,
-    pub queued_turn_wakes:
-        Mutex<HashMap<String, HashMap<String, crate::orchestration::role_wake::TurnWake>>>,
     pub card_commit_locks: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
     #[cfg(any(test, feature = "test-support"))]
     pub workspace_write_lease_timeout: Mutex<Option<Duration>>,
     pub model_discovery: Mutex<Option<Arc<crate::model_discovery::ModelDiscoveryCache>>>,
-    pub af_attach: Mutex<Option<Arc<crate::features::af_cli::attach::AfAttachSupervisor>>>,
     pub factory_supervisor: Mutex<Option<Arc<crate::factory::loop_task::FactorySupervisor>>>,
     pub oauth_sessions:
         Mutex<HashMap<String, crate::routes_batch3::connectors_runtime::PendingOAuthSession>>,
@@ -91,7 +88,6 @@ pub struct Batch3State {
     pub disk_guard: Arc<crate::disk_guard::DiskGuard>,
     pub voice_state: Arc<crate::routes_batch3::voice::VoiceEngineState>,
     pub mobile_parity: Arc<crate::routes_batch3::mobile_parity::MobileParityState>,
-    pub orchestration: crate::orchestration::fleet_runtime::OrchestrationRuntime,
     pub auth_checks: Arc<crate::account_auth_runtime::AuthCheckCoordinator>,
     pub usage_cache: Arc<crate::account_auth_runtime::UsageQueryCache>,
     pub page_expiry_anchors: Mutex<HashMap<String, (i64, i64, std::time::Instant)>>,
@@ -130,12 +126,10 @@ impl Batch3State {
             bot_routines: Default::default(),
             bot_backups: Default::default(),
             studios_loaded: Default::default(),
-            queued_turn_wakes: Default::default(),
             card_commit_locks: Default::default(),
             #[cfg(any(test, feature = "test-support"))]
             workspace_write_lease_timeout: Default::default(),
             model_discovery: Default::default(),
-            af_attach: Default::default(),
             factory_supervisor: Default::default(),
             oauth_sessions: Default::default(),
             ticket_hmac_key: Default::default(),
@@ -148,7 +142,6 @@ impl Batch3State {
             disk_guard: Default::default(),
             voice_state: Default::default(),
             mobile_parity: Default::default(),
-            orchestration: Default::default(),
             auth_checks: Default::default(),
             usage_cache: Default::default(),
             page_expiry_anchors: Default::default(),
@@ -162,7 +155,7 @@ impl Batch3State {
 
     /// Returns the process-wide orchestration runtime (fair scheduler, wake coalescer, fleet projector).
     pub fn orchestration(&self) -> &crate::orchestration::fleet_runtime::OrchestrationRuntime {
-        &self.orchestration
+        self.session.orchestration()
     }
 
     /// Returns the per-session async mutex used to serialize turn state transitions and CLI spawn/cancel.
@@ -300,12 +293,8 @@ impl Batch3State {
         turn_id: String,
         wake: crate::orchestration::role_wake::TurnWake,
     ) {
-        self.queued_turn_wakes
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .entry(session_id.to_string())
-            .or_default()
-            .insert(turn_id, wake);
+        self.session
+            .park_queued_turn_wake(session_id, turn_id, wake)
     }
 
     /// Removes and returns the wake parked for queued turn `turn_id` of `session_id`.
@@ -314,16 +303,7 @@ impl Batch3State {
         session_id: &str,
         turn_id: &str,
     ) -> Option<crate::orchestration::role_wake::TurnWake> {
-        let mut guard = self
-            .queued_turn_wakes
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let parked = guard.get_mut(session_id)?;
-        let wake = parked.remove(turn_id);
-        if parked.is_empty() {
-            guard.remove(session_id);
-        }
-        wake
+        self.session.take_queued_turn_wake(session_id, turn_id)
     }
 
     /// Atomically parks `wake` under `own_turn_id` and returns the wake parked for `picked_turn_id` when a queue pick-up runs a different turn; returns `wake` unchanged when both are the same turn.
@@ -334,42 +314,18 @@ impl Batch3State {
         wake: Option<crate::orchestration::role_wake::TurnWake>,
         picked_turn_id: &str,
     ) -> Option<crate::orchestration::role_wake::TurnWake> {
-        if own_turn_id == picked_turn_id {
-            return wake;
-        }
-        let mut guard = self
-            .queued_turn_wakes
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(wake) = wake {
-            guard
-                .entry(session_id.to_string())
-                .or_default()
-                .insert(own_turn_id, wake);
-        }
-        let parked = guard.get_mut(session_id)?;
-        let taken = parked.remove(picked_turn_id);
-        if parked.is_empty() {
-            guard.remove(session_id);
-        }
-        taken
+        self.session
+            .exchange_queued_turn_wake(session_id, own_turn_id, wake, picked_turn_id)
     }
 
     /// Drops every wake parked for `session_id`, used when its queued turns are interrupted, stopped, halted, or archived.
     pub fn clear_queued_turn_wakes(&self, session_id: &str) {
-        self.queued_turn_wakes
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(session_id);
+        self.session.clear_queued_turn_wakes(session_id)
     }
 
     /// Returns how many wakes are parked for `session_id`.
     pub fn parked_turn_wake_count(&self, session_id: &str) -> usize {
-        self.queued_turn_wakes
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .get(session_id)
-            .map_or(0, HashMap::len)
+        self.session.parked_turn_wake_count(session_id)
     }
 
     /// Returns the per-room async mutex used to serialize multi-bot chain execution and cancellation.
@@ -470,15 +426,11 @@ impl Batch3State {
         &self,
         attach: Option<Arc<crate::features::af_cli::attach::AfAttachSupervisor>>,
     ) {
-        if let Ok(mut guard) = self.af_attach.lock() {
-            *guard = attach;
-        }
+        self.session.set_af_attach(attach)
     }
 
     pub fn notify_af_start(&self, cwd: Option<&Path>, host_id: Option<&str>) {
-        if let Some(attach) = self.af_attach.lock().ok().and_then(|guard| guard.clone()) {
-            attach.notify_start(cwd, host_id);
-        }
+        self.session.notify_af_start(cwd, host_id)
     }
 
     pub fn set_factory_supervisor(
@@ -629,6 +581,30 @@ impl Batch3State {
     }
 }
 
+impl crate::factory::FactoryHost for Batch3State {
+    fn factory_supervisor(&self) -> Option<Arc<crate::factory::loop_task::FactorySupervisor>> {
+        Batch3State::factory_supervisor(self)
+    }
+
+    fn card_commit_lock(&self, room_id: &str, card_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        Batch3State::card_commit_lock(self, room_id, card_id)
+    }
+}
+
+pub(crate) fn recall_scope_for_request(
+    ctx: &Batch3Context<'_>,
+) -> crate::approved_recall::RecallScope {
+    crate::approved_recall::recall_scope_for_bearer(ctx.actor, ctx.bearer_token, |tok| {
+        ctx.b2.verify_cds_token(tok)
+    })
+}
+
+pub(crate) fn request_read_scope(
+    ctx: &Batch3Context<'_>,
+) -> crate::approved_recall::RecallProjectScope {
+    crate::mobile_project_guard::read_scope(&recall_scope_for_request(ctx))
+}
+
 pub struct Batch3Context<'a> {
     pub model_discovery: &'a crate::model_discovery::ModelDiscoveryCache,
     pub db: &'a Arc<DeskDb>,
@@ -650,6 +626,20 @@ pub struct Batch3Context<'a> {
 }
 
 impl<'a> Batch3Context<'a> {
+    pub(crate) fn route_request(&self) -> crate::http_primitives::RouteRequest<'a> {
+        crate::http_primitives::RouteRequest {
+            db: self.db,
+            realtime: self.realtime,
+            data_dir: self.data_dir,
+            host_state: self.host_state,
+            actor: self.actor,
+            body: self.body,
+            raw_query: self.raw_query,
+            csp_host: self.csp_host,
+            skip_csp: self.skip_csp,
+        }
+    }
+
     pub fn as_batch2(&self) -> Batch2Context<'a> {
         Batch2Context {
             db: self.db,
@@ -683,10 +673,17 @@ impl<'a> Batch3Context<'a> {
         self.as_batch2().as_batch1()
     }
 
+    pub fn as_triangulation(&self) -> crate::triangulation::TriangulationContext<'_> {
+        crate::triangulation::TriangulationContext {
+            request: self.route_request(),
+            env: &self.state.env,
+        }
+    }
+
     pub(crate) fn as_material_guard(&self) -> crate::project_materials::MaterialGuardContext<'_> {
         crate::project_materials::MaterialGuardContext {
             db: self.db,
-            b2: self.b2,
+            b2: self.b2.as_ref(),
             data_dir: self.data_dir,
             actor: self.actor,
             bearer_token: self.bearer_token,
@@ -1250,7 +1247,13 @@ pub async fn try_handle_batch3_with_headers(
     }
 
     if trimmed == "/recall/memories" || trimmed.starts_with("/recall/memories/") {
-        return crate::approved_recall::handle_recall_memories(method, trimmed, ctx).await;
+        return crate::approved_recall::handle_recall_memories(
+            method,
+            trimmed,
+            &ctx.route_request(),
+            &|| recall_scope_for_request(ctx),
+        )
+        .await;
     }
     if crate::routes_personal_assist::is_personal_assist_path(trimmed) {
         if let Some(response) = crate::personal_access::handle(method, trimmed, ctx) {
@@ -1259,15 +1262,25 @@ pub async fn try_handle_batch3_with_headers(
         return crate::routes_personal_assist::handle_batch3(method, trimmed, ctx).await;
     }
     if trimmed == "/schedules/calendar" {
-        return crate::schedule::handle_calendar_route(method, ctx).await;
+        return crate::schedule::handle_calendar_route(method, &ctx.route_request(), &|| {
+            request_read_scope(ctx)
+        })
+        .await;
     }
     if trimmed == "/schedules/parse" {
-        return crate::schedule::handle_parse_schedule_route(method, ctx).await;
+        return crate::schedule::handle_parse_schedule_route(method, &ctx.route_request()).await;
     }
     if (trimmed == "/tool-approvals"
         || trimmed.starts_with("/tool-approvals/")
         || (trimmed.starts_with("/sessions/") && trimmed.contains("/tool-approvals")))
-        && let Some(resp) = crate::tool_approvals::handle_route(method, trimmed, ctx).await
+        && let Some(resp) = crate::tool_approvals::handle_route(
+            method,
+            trimmed,
+            &ctx.route_request(),
+            &ctx.state.session.tool_approvals,
+            &|| request_read_scope(ctx),
+        )
+        .await
     {
         return Some(resp);
     }

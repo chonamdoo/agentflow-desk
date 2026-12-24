@@ -58,7 +58,8 @@ use crate::providers::{
 };
 use crate::routes_batch1::run_db;
 use crate::routes_batch2::providers_secrets::select_active_account_for_provider;
-use crate::routes_batch3::{ActiveTurnHandle, Batch3State};
+use crate::runtime_state::ActiveTurnHandle;
+use crate::session_state::SessionRuntimeState;
 use crate::turn_files::FileEvidence;
 
 #[cfg(test)]
@@ -233,7 +234,7 @@ impl CliInvocation {
 /// Parameters required to execute a session turn asynchronously via a provider CLI.
 pub struct SpawnTurnParams {
     pub db: Arc<DeskDb>,
-    pub state: Arc<Batch3State>,
+    pub state: Arc<SessionRuntimeState>,
     pub realtime: Arc<Batch4State>,
     pub data_dir: PathBuf,
     pub session: SessionRecord,
@@ -1842,7 +1843,7 @@ where
 
 pub(crate) async fn drain_next_queued_turn(
     db: &Arc<DeskDb>,
-    state: &Arc<Batch3State>,
+    state: &Arc<SessionRuntimeState>,
     realtime: &Arc<Batch4State>,
     data_dir: &Path,
     session_id: &str,
@@ -1933,11 +1934,10 @@ pub(crate) async fn drain_next_queued_turn(
 }
 
 /// Cancels and removes any active turn handle registered for `session_id`.
-pub fn cancel_active_turn(state: &Batch3State, session_id: &str) -> bool {
+pub fn cancel_active_turn(state: &SessionRuntimeState, session_id: &str) -> bool {
     state.bump_session_limit_retry_epoch(session_id);
     let handle = {
         let mut guard = state
-            .session
             .active_turns
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -1952,7 +1952,7 @@ pub fn cancel_active_turn(state: &Batch3State, session_id: &str) -> bool {
 }
 
 pub fn cancel_non_af_active_turns_on_estop(
-    state: &Batch3State,
+    state: &SessionRuntimeState,
 ) -> (Vec<String>, Vec<(String, oneshot::Receiver<()>)>) {
     let mut cancelled_ids = Vec::new();
     let mut af_bound_ids = std::collections::HashSet::new();
@@ -1960,7 +1960,6 @@ pub fn cancel_non_af_active_turns_on_estop(
     let mut done_waiters = Vec::new();
     {
         let mut guard = state
-            .session
             .active_turns
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -2060,7 +2059,7 @@ pub(crate) fn emit_turn_progress(
 }
 
 struct ActiveTurnSlotGuard {
-    state: Arc<Batch3State>,
+    state: Arc<SessionRuntimeState>,
     session_id: String,
     turn_id: String,
 }
@@ -2077,9 +2076,8 @@ impl Drop for ActiveTurnSlotGuard {
     }
 }
 
-fn release_active_turn_slot(state: &Batch3State, session_id: &str, turn_id: &str) {
+fn release_active_turn_slot(state: &SessionRuntimeState, session_id: &str, turn_id: &str) {
     let mut guard = state
-        .session
         .active_turns
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -2094,7 +2092,7 @@ fn release_active_turn_slot(state: &Batch3State, session_id: &str, turn_id: &str
 }
 
 fn finish_active_turn_handle(
-    state: &Batch3State,
+    state: &SessionRuntimeState,
     session_id: &str,
     turn_id: &str,
     cancel_rx: &mut oneshot::Receiver<()>,
@@ -2126,7 +2124,7 @@ pub(crate) async fn resolve_session_account_isolation(
 
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) async fn resolve_session_account_isolation_for_state(
-    state: &Batch3State,
+    state: &crate::runtime_state::ExecEnvState,
     db: &Arc<DeskDb>,
     data_dir: &Path,
     provider: &str,
@@ -2142,7 +2140,7 @@ pub(crate) async fn resolve_session_account_isolation_for_state(
 }
 
 pub(crate) async fn resolve_session_account_isolation_for_state_with_generation(
-    state: &Batch3State,
+    state: &crate::runtime_state::ExecEnvState,
     db: &Arc<DeskDb>,
     data_dir: &Path,
     provider: &str,
@@ -2171,11 +2169,10 @@ pub(crate) async fn resolve_session_account_isolation_for_state_with_generation(
 
 #[cfg(any(test, feature = "test-support"))]
 fn claude_preflight_probe_env(
-    state: &Batch3State,
+    state: &crate::runtime_state::ExecEnvState,
     data_dir: &Path,
 ) -> crate::setup_status::SetupProbeEnv {
     if let Some(exec_env) = state
-        .env
         .test_provider_exec_env
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -2192,7 +2189,7 @@ fn claude_preflight_probe_env(
 
 #[cfg(not(any(test, feature = "test-support")))]
 fn claude_preflight_probe_env(
-    _state: &Batch3State,
+    _state: &SessionRuntimeState,
     data_dir: &Path,
 ) -> crate::setup_status::SetupProbeEnv {
     crate::setup_status::SetupProbeEnv::for_production(data_dir)
@@ -2372,7 +2369,7 @@ async fn resolve_session_account_isolation_with_agy_home(
 }
 
 pub(crate) async fn resolve_agy_env_for_session(
-    state: &Batch3State,
+    state: &crate::runtime_state::ExecEnvState,
     db: &Arc<DeskDb>,
     data_dir: &Path,
     account_id: Option<&str>,
@@ -4241,7 +4238,7 @@ async fn resolve_session_resume_decision(
 
 async fn resolve_handoff_context_for_session(
     db: &Arc<DeskDb>,
-    state: &Arc<Batch3State>,
+    state: &Arc<SessionRuntimeState>,
     data_dir: &Path,
     session: &SessionRecord,
     turn_id: &str,
@@ -4336,7 +4333,7 @@ async fn load_session_handoff_context(
 
 async fn load_session_handoff_context_with_floor_and_runtime(
     db: &Arc<DeskDb>,
-    runtime: Option<(&Arc<Batch3State>, &Path)>,
+    runtime: Option<(&Arc<SessionRuntimeState>, &Path)>,
     session_id: &str,
     turn_id: &str,
     structured_reseed: bool,
@@ -5222,6 +5219,7 @@ async fn run_session_bot_handoff(
 
 async fn route_session_bot_mention(
     runtime: &BotChatRuntime,
+    state: &Arc<SessionRuntimeState>,
     turn: &SessionTurn<'_>,
     provenance: crate::policy_shadow::TurnProvenance,
     cancel: &mut oneshot::Receiver<()>,
@@ -5254,9 +5252,9 @@ async fn route_session_bot_mention(
         }
         Err(_) => crate::session_genui::SessionGenuiBlocks::default(),
     };
-    let session_lock = runtime.state.session_lock(&turn.session.id);
+    let session_lock = state.session_lock(&turn.session.id);
     let _session_guard = session_lock.lock().await;
-    if finish_active_turn_handle(&runtime.state, &turn.session.id, turn.turn_id, cancel) {
+    if finish_active_turn_handle(state, &turn.session.id, turn.turn_id, cancel) {
         return true;
     }
     match result {
@@ -5277,7 +5275,7 @@ async fn route_session_bot_mention(
                 crate::utility_model::spawn_post_turn_utility_jobs(
                     crate::utility_model::PostTurnRuntime {
                         db: Arc::clone(&runtime.db),
-                        state: Arc::clone(&runtime.state),
+                        state: Arc::clone(state),
                         realtime: Arc::clone(&runtime.realtime),
                         data_dir: runtime.data_dir.clone(),
                     },
@@ -5308,7 +5306,7 @@ async fn route_session_bot_mention(
     }
     drain_next_queued_turn(
         &runtime.db,
-        &runtime.state,
+        state,
         &runtime.realtime,
         &runtime.data_dir,
         &turn.session.id,
@@ -5864,7 +5862,7 @@ async fn emit_session_usage_updated(
 
 struct SessionTurnShadowArgs<'a> {
     db: &'a Arc<DeskDb>,
-    state: &'a Arc<Batch3State>,
+    state: &'a Arc<SessionRuntimeState>,
     data_dir: &'a Path,
     site: &'static str,
     session: &'a SessionRecord,
@@ -5954,7 +5952,7 @@ fn spawn_session_turn_shadow(args: SessionTurnShadowArgs<'_>) {
 
 struct GatedSessionAttemptCtx<'a> {
     db: &'a Arc<DeskDb>,
-    state: &'a Batch3State,
+    state: &'a SessionRuntimeState,
     realtime: &'a Arc<Batch4State>,
     data_dir: &'a Path,
     session_id: &'a str,
@@ -6130,7 +6128,7 @@ async fn run_gated_session_turn_attempt(
     };
     let (live_subagent_control, subagent_control_rx, _turn_control_cleanup) =
         build_live_subagent_control(
-            &ctx.state.session.subagent_control,
+            &ctx.state.subagent_control,
             cli,
             transport,
             ctx.session_id,
@@ -7384,7 +7382,6 @@ pub fn spawn_session_turn_with_provenance(
         {
             let active_guard = params
                 .state
-                .session
                 .active_turns
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -7472,7 +7469,6 @@ pub fn spawn_session_turn_with_provenance(
     {
         let mut guard = params
             .state
-            .session
             .active_turns
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -7507,7 +7503,6 @@ pub fn spawn_session_turn_with_provenance(
         {
             let mut guard = params
                 .state
-                .session
                 .active_turns
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -7622,12 +7617,13 @@ pub fn spawn_session_turn_with_provenance(
 
         let bot_runtime = BotChatRuntime {
             db: db.clone(),
-            state: state.clone(),
+            state: state.bot.clone(),
             realtime: realtime.clone(),
             data_dir: data_dir.clone(),
         };
         if Box::pin(route_session_bot_mention(
             &bot_runtime,
+            &state,
             &turn,
             provenance,
             &mut cancel_rx,
@@ -7876,8 +7872,12 @@ pub fn spawn_session_turn_with_provenance(
             Path::new(&preferred_cwd),
         )
         .await;
-        let cli = match ProviderCli::resolve(&state, provider, &data_dir, Path::new(&preferred_cwd))
-        {
+        let cli = match ProviderCli::resolve(
+            &state.env,
+            provider,
+            &data_dir,
+            Path::new(&preferred_cwd),
+        ) {
             Ok(cli) => cli,
             Err(error) => {
                 let session_lock = state.session_lock(&session.id);
@@ -7901,7 +7901,7 @@ pub fn spawn_session_turn_with_provenance(
 
         let (account_env, account_env_remove, mut resolved_account_id, mut turn_auth_generation) =
             match resolve_session_account_isolation_for_state_with_generation(
-                &state,
+                &state.env,
                 &db,
                 &data_dir,
                 provider.id(),
@@ -8183,7 +8183,7 @@ pub fn spawn_session_turn_with_provenance(
                 if let Some(acc) = maybe_acc
                     && acc.get("authMode").and_then(Value::as_str) != Some("api_key")
                 {
-                    let probe_env = claude_preflight_probe_env(&state, &data_dir);
+                    let probe_env = claude_preflight_probe_env(&state.env, &data_dir);
                     let preflight_res = tokio::select! {
                         _ = &mut cancel_rx => {
                             release_active_turn_slot(&state, &session.id, &turn_id);
@@ -8579,7 +8579,7 @@ pub fn spawn_session_turn_with_provenance(
         let cancel_timeout = cancel_timeout_duration();
         let tool_approval_ctx =
             tool_approval_live.then(|| crate::tool_approvals::TurnToolApprovalContext {
-                broker: Arc::clone(&state.session.tool_approvals),
+                broker: Arc::clone(&state.tool_approvals),
                 db: Arc::clone(&db),
                 realtime: Arc::clone(&realtime),
                 session_id: session.id.clone(),
@@ -9992,10 +9992,11 @@ pub fn spawn_session_turn_with_provenance(
     });
 }
 
-fn resolve_session_auto_retry_delays_override(state: &Batch3State) -> Option<Vec<Duration>> {
+fn resolve_session_auto_retry_delays_override(
+    state: &SessionRuntimeState,
+) -> Option<Vec<Duration>> {
     #[cfg(any(test, feature = "test-support"))]
     if let Some(delays) = state
-        .session
         .session_auto_retry_delays
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -10007,7 +10008,7 @@ fn resolve_session_auto_retry_delays_override(state: &Batch3State) -> Option<Vec
     None
 }
 
-fn resolve_session_auto_retry_delays(state: &Batch3State) -> Vec<Duration> {
+fn resolve_session_auto_retry_delays(state: &SessionRuntimeState) -> Vec<Duration> {
     resolve_session_auto_retry_delays_override(state).unwrap_or_else(|| {
         vec![
             Duration::from_secs(20),
@@ -10062,7 +10063,7 @@ struct UsageLimitRetry<'a> {
 
 async fn maybe_schedule_usage_limit_auto_retry(
     db: &Arc<DeskDb>,
-    state: &Arc<Batch3State>,
+    state: &Arc<SessionRuntimeState>,
     realtime: &Arc<Batch4State>,
     data_dir: &Path,
     session_id: &str,
@@ -10120,7 +10121,6 @@ async fn maybe_schedule_usage_limit_auto_retry(
     );
     let (sid_c, failed_tid_c) = (session_id.to_string(), failed_turn_id.to_string());
     let mut shutdown_rx = state
-        .session
         .shutdown_rx
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -10151,7 +10151,6 @@ async fn maybe_schedule_usage_limit_auto_retry(
         let _guard = session_lock.lock().await;
         if state_c.current_session_limit_retry_epoch(&sid_c) != epoch
             || state_c
-                .session
                 .active_turns
                 .lock()
                 .is_ok_and(|g| g.contains_key(&sid_c))
@@ -10426,7 +10425,7 @@ impl TurnPublicProjectIdSlot {
 #[derive(Clone, Copy)]
 struct SessionFailoverContext<'a> {
     db: &'a Arc<DeskDb>,
-    state: &'a Arc<Batch3State>,
+    state: &'a Arc<SessionRuntimeState>,
     realtime: &'a Arc<Batch4State>,
     data_dir: &'a Path,
     provider: SupportedProvider,
@@ -10584,7 +10583,7 @@ async fn execute_session_failover_attempt(
 ) -> FailoverAttemptOutcome {
     let (account_env, account_env_remove, next_resolved_id, next_auth_generation) =
         match resolve_session_account_isolation_for_state_with_generation(
-            ctx.state,
+            &ctx.state.env,
             ctx.db,
             ctx.data_dir,
             ctx.provider.id(),
@@ -10937,7 +10936,7 @@ async fn execute_session_failover_attempt(
         };
         let fo_tool_approval =
             fo_tool_approval_live.then(|| crate::tool_approvals::TurnToolApprovalContext {
-                broker: Arc::clone(&ctx.state.session.tool_approvals),
+                broker: Arc::clone(&ctx.state.tool_approvals),
                 db: Arc::clone(ctx.db),
                 realtime: Arc::clone(ctx.realtime),
                 session_id: attempt_session.id.clone(),
@@ -10951,7 +10950,7 @@ async fn execute_session_failover_attempt(
         let initial_todos = load_latest_session_todos(ctx.db, &attempt_session.id).await;
         let (fo_subagent_control, fo_subagent_control_rx, _fo_turn_control_cleanup) =
             build_live_subagent_control(
-                &ctx.state.session.subagent_control,
+                &ctx.state.subagent_control,
                 &fut_cli,
                 &fut_transport,
                 &attempt_session.id,
@@ -15159,7 +15158,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
 
         super::spawn_session_turn(super::SpawnTurnParams {
             db: std::sync::Arc::clone(&db),
-            state: std::sync::Arc::clone(&state),
+            state: std::sync::Arc::clone(&state.session),
             realtime: std::sync::Arc::clone(&realtime),
             data_dir: dir.clone(),
             session: sess.clone(),
@@ -15344,7 +15343,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
 
         super::spawn_session_turn(super::SpawnTurnParams {
             db: std::sync::Arc::clone(&db),
-            state: std::sync::Arc::clone(&state),
+            state: std::sync::Arc::clone(&state.session),
             realtime: std::sync::Arc::clone(&realtime),
             data_dir: dir.clone(),
             session: unattended_sess.clone(),
@@ -15461,7 +15460,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
 
         super::spawn_session_turn(super::SpawnTurnParams {
             db: std::sync::Arc::clone(&db),
-            state: std::sync::Arc::clone(&state),
+            state: std::sync::Arc::clone(&state.session),
             realtime: std::sync::Arc::clone(&realtime),
             data_dir: dir.clone(),
             session: sess.clone(),
@@ -15487,7 +15486,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             .parse()
             .expect("parse pid");
 
-        super::cancel_active_turn(&state, &sess.id);
+        super::cancel_active_turn(&state.session, &sess.id);
         assert!(
             !state
                 .session
@@ -16658,7 +16657,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                 .expect("append turn");
             super::spawn_session_turn(super::SpawnTurnParams {
                 db: std::sync::Arc::clone(&db),
-                state: std::sync::Arc::clone(&state),
+                state: std::sync::Arc::clone(&state.session),
                 realtime: std::sync::Arc::clone(&realtime),
                 data_dir: dir.clone(),
                 session: current,
@@ -16718,7 +16717,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             .expect("append turn 3");
         super::spawn_session_turn(super::SpawnTurnParams {
             db: std::sync::Arc::clone(&db),
-            state: std::sync::Arc::clone(&state),
+            state: std::sync::Arc::clone(&state.session),
             realtime: std::sync::Arc::clone(&realtime),
             data_dir: dir.clone(),
             session: current,
@@ -16852,7 +16851,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             let turn_id = turn_val["turnId"].as_str().expect("trid").to_string();
             super::spawn_session_turn(super::SpawnTurnParams {
                 db: std::sync::Arc::clone(&self.db),
-                state: std::sync::Arc::clone(&self.state),
+                state: std::sync::Arc::clone(&self.state.session),
                 realtime: std::sync::Arc::clone(&self.realtime),
                 data_dir: self.dir.clone(),
                 session: current,
@@ -17453,11 +17452,16 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         let next_tid = next_turn["turnId"].as_str().expect("turnId");
         let _ = prior_turn_id;
 
-        let state = super::Arc::new(super::Batch3State::default());
+        let state = super::Arc::new(crate::routes_batch3::Batch3State::default());
         *state.session.test_utility_executor.lock().expect("lock") =
             Some(super::Arc::new(FixedExec("UTILITY_RESEED_SUMMARY_OK")));
         let (ctx_enabled, _) = super::resolve_handoff_context_for_session(
-            &db, &state, &data_dir, &sess, next_tid, true,
+            &db,
+            &state.session,
+            &data_dir,
+            &sess,
+            next_tid,
+            true,
         )
         .await
         .expect("reseed enabled");
@@ -17480,7 +17484,12 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         )
         .expect("write disabled settings");
         let (ctx_disabled, _) = super::resolve_handoff_context_for_session(
-            &db, &state, &data_dir, &sess, next_tid, true,
+            &db,
+            &state.session,
+            &data_dir,
+            &sess,
+            next_tid,
+            true,
         )
         .await
         .expect("reseed disabled");
@@ -17499,7 +17508,12 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         )
         .expect("write auto settings");
         let (ctx_auto, _) = super::resolve_handoff_context_for_session(
-            &db, &state, &data_dir, &sess, next_tid, true,
+            &db,
+            &state.session,
+            &data_dir,
+            &sess,
+            next_tid,
+            true,
         )
         .await
         .expect("reseed auto");
@@ -17981,7 +17995,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         let result = super::run_session_account_failover(
             super::SessionFailoverContext {
                 db: &db,
-                state: &state,
+                state: &state.session,
                 realtime: &realtime,
                 data_dir: &dir,
                 provider: crate::providers::SupportedProvider::Claude,
@@ -18816,7 +18830,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
 
         super::spawn_session_turn(super::SpawnTurnParams {
             db: std::sync::Arc::clone(&db),
-            state: std::sync::Arc::clone(&state),
+            state: std::sync::Arc::clone(&state.session),
             realtime: std::sync::Arc::clone(&realtime),
             data_dir: dir.clone(),
             session: sess.clone(),
@@ -18879,7 +18893,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
 
         super::spawn_session_turn(super::SpawnTurnParams {
             db: std::sync::Arc::clone(&db),
-            state: std::sync::Arc::clone(&state),
+            state: std::sync::Arc::clone(&state.session),
             realtime: std::sync::Arc::clone(&realtime),
             data_dir: dir.clone(),
             session: corrupt_loaded.clone(),
@@ -19040,7 +19054,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         let result = super::run_session_account_failover(
             super::SessionFailoverContext {
                 db: &db,
-                state: &state,
+                state: &state.session,
                 realtime: &realtime,
                 data_dir: &dir,
                 provider: crate::providers::SupportedProvider::Claude,
@@ -19221,7 +19235,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
 
         super::spawn_session_turn(super::SpawnTurnParams {
             db: std::sync::Arc::clone(&db),
-            state: std::sync::Arc::clone(&state),
+            state: std::sync::Arc::clone(&state.session),
             realtime: std::sync::Arc::clone(&realtime),
             data_dir: dir.clone(),
             session: loaded,
@@ -19309,7 +19323,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         let s2_t2_id = s2_t2["turnId"].as_str().unwrap().to_string();
         super::spawn_session_turn(super::SpawnTurnParams {
             db: std::sync::Arc::clone(&db),
-            state: std::sync::Arc::clone(&state),
+            state: std::sync::Arc::clone(&state.session),
             realtime: std::sync::Arc::clone(&realtime),
             data_dir: dir.clone(),
             session: s2_loaded,
@@ -20191,7 +20205,7 @@ sys.stdout.flush()
 
         let fo_ctx = super::SessionFailoverContext {
             db: &db,
-            state: &state,
+            state: &state.session,
             realtime: &realtime,
             data_dir: &dir,
             provider: crate::providers::SupportedProvider::Claude,

@@ -24,8 +24,8 @@ use crate::features::browser_core::sanitizer::{
     sanitize_untrusted_web_body, wrap_untrusted_web_content,
 };
 use crate::github_gh::GhCli;
-use crate::routes_batch3::Batch3State;
 use crate::routes_batch3::derived_sessions::{git_resolve_commit, git_top_level, run_isolated_git};
+use crate::session_state::SessionRuntimeState;
 use crate::utility_model::{
     UtilityModelExecutor, digest_hex, global_notice_dedup, make_utility_executor,
     resolve_notice_summary_with_executor,
@@ -1129,7 +1129,7 @@ fn can_run_post_turn_pr_reconcile(
 
 pub(crate) fn spawn_post_turn_pr_ownership_reconcile(
     db: Arc<DeskDb>,
-    state: Arc<Batch3State>,
+    state: Arc<SessionRuntimeState>,
     data_dir: PathBuf,
     session_id: String,
     project_id: Option<String>,
@@ -1601,7 +1601,7 @@ type ObservedPrFeedback = BTreeMap<(String, i64), Option<ActivePrFeedback>>;
 
 pub(crate) trait PrFeedbackRuntime: Send + Sync {
     fn db(&self) -> &Arc<DeskDb>;
-    fn state(&self) -> &Arc<Batch3State>;
+    fn state(&self) -> &Arc<SessionRuntimeState>;
     fn realtime(&self) -> &Arc<Batch4State>;
     fn data_dir(&self) -> &Path;
     fn dispatch_event_deferred(
@@ -2222,7 +2222,7 @@ mod tests {
             .expect("create session");
         let runtime = AutomationRuntime {
             db,
-            state: Arc::new(Batch3State::default()),
+            state: Arc::clone(&crate::routes_batch3::Batch3State::default().session),
             realtime: Arc::new(Batch4State::default()),
             data_dir,
         };
@@ -3260,7 +3260,10 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    fn install_fake_claude_cli(root: &Path, state: &Batch3State) -> PathBuf {
+    fn install_fake_claude_cli(
+        root: &Path,
+        state: &crate::session_state::SessionRuntimeState,
+    ) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
         let bin_dir = root.join("bin");
         let home_dir = root.join("home");

@@ -26,7 +26,7 @@ use sha2::{Digest, Sha256};
 use crate::features::af_cli::context::AfHttpContext;
 use crate::policy_shadow::{LoginGuard, is_forbidden_config_filename};
 use crate::routes_batch1::{db_error_response, run_db};
-use crate::routes_batch2::{Batch2State, SCOPE_MOBILE_READONLY, SCOPE_QA_NODE};
+use crate::routes_batch2::{SCOPE_MOBILE_READONLY, SCOPE_QA_NODE};
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 
 pub const DEFAULT_MATERIALS_LIMIT: usize = 20;
@@ -223,10 +223,14 @@ pub struct MaterialDetailResponse {
     pub content: Option<String>,
 }
 
+pub(crate) trait MaterialGuardHost: crate::mobile_project_guard::DeviceTokens {
+    fn is_material_ref_guard_test_disabled(&self) -> bool;
+}
+
 #[derive(Clone, Copy)]
 pub struct MaterialGuardContext<'a> {
     pub db: &'a Arc<DeskDb>,
-    pub b2: &'a Batch2State,
+    pub(crate) b2: &'a dyn MaterialGuardHost,
     pub data_dir: &'a Path,
     pub actor: &'a str,
     pub bearer_token: Option<&'a str>,

@@ -48,10 +48,32 @@ use crate::factory::vision::{
     read_project_vision, resolve_project_effective_limits, write_project_vision_conditional,
 };
 use crate::features::read_api::registry::Registry;
+use crate::http_primitives::RouteRequest;
 use crate::publish_credential::strip_publish_credential_env;
-use crate::routes_batch1::{db_error_response, parse_query_map, run_db};
-use crate::routes_batch3::Batch3Context;
+use crate::routes_batch1::{parse_query_map, run_db};
 use crate::routes_wave0::json_response_opts;
+
+pub trait FactoryHost: Send + Sync {
+    fn factory_supervisor(&self) -> Option<std::sync::Arc<FactorySupervisor>>;
+    fn card_commit_lock(
+        &self,
+        room_id: &str,
+        card_id: &str,
+    ) -> std::sync::Arc<tokio::sync::Mutex<()>>;
+}
+
+pub struct FactoryRouteContext<'a> {
+    pub request: RouteRequest<'a>,
+    pub state: &'a dyn FactoryHost,
+}
+
+impl<'a> std::ops::Deref for FactoryRouteContext<'a> {
+    type Target = RouteRequest<'a>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.request
+    }
+}
 
 struct GlobalFactoryFlags {
     enabled: bool,
@@ -101,7 +123,7 @@ fn extract_vision_text(body: &Value) -> Option<&str> {
 
 fn vision_error_response(
     err: vision::VisionError,
-    ctx: &Batch3Context<'_>,
+    ctx: &FactoryRouteContext<'_>,
 ) -> Response<Full<Bytes>> {
     let (status, code) = err.http_status_and_code();
     ctx.err(status, code, &err.to_string())
@@ -109,7 +131,7 @@ fn vision_error_response(
 
 fn vision_policy_error_response(
     err: VisionPolicyError,
-    ctx: &Batch3Context<'_>,
+    ctx: &FactoryRouteContext<'_>,
 ) -> Response<Full<Bytes>> {
     let (status, code) = err.http_status_and_code();
     ctx.err(status, code, &err.to_string())
@@ -142,7 +164,7 @@ fn resolve_effective_limits(
 
 fn limit_validation_error_response(
     err: LimitValidationError,
-    ctx: &Batch3Context<'_>,
+    ctx: &FactoryRouteContext<'_>,
 ) -> Response<Full<Bytes>> {
     let (status, message) = match err {
         LimitValidationError::DailyBudgetRequired => (
@@ -169,7 +191,7 @@ fn public_id(aliases: &Registry, value: &mut Value, pointer: &str) {
 
 fn project_response(
     aliases: &Registry,
-    ctx: &Batch3Context<'_>,
+    ctx: &FactoryRouteContext<'_>,
     status: StatusCode,
     mut value: Value,
 ) -> Response<Full<Bytes>> {
@@ -186,7 +208,7 @@ fn project_response(
 pub async fn handle(
     method: &Method,
     path: &str,
-    ctx: &Batch3Context<'_>,
+    ctx: &FactoryRouteContext<'_>,
 ) -> Option<Response<Full<Bytes>>> {
     handle_with_headers(method, path, None, ctx).await
 }
@@ -195,9 +217,8 @@ pub async fn handle_with_headers(
     method: &Method,
     path: &str,
     headers: Option<&HeaderMap>,
-    ctx: &Batch3Context<'_>,
+    ctx: &FactoryRouteContext<'_>,
 ) -> Option<Response<Full<Bytes>>> {
-    let b1 = ctx.as_batch1();
     let q = parse_query_map(ctx.raw_query);
 
     if path == "/factory/kill-switch" && *method == Method::GET {
@@ -205,7 +226,7 @@ pub async fn handle_with_headers(
         return Some(
             match run_db(ctx.db, move |db| db.global_factory_state(&dir)).await {
                 Ok(state) => json_response_opts(StatusCode::OK, &state, ctx.csp_host, ctx.skip_csp),
-                Err(err) => db_error_response(err, &b1),
+                Err(err) => ctx.db_error(err),
             },
         );
     }
@@ -222,7 +243,7 @@ pub async fn handle_with_headers(
     }
     let aliases = match run_db(ctx.db, Registry::aliases).await {
         Ok(aliases) => aliases,
-        Err(err) => return Some(db_error_response(err, &b1)),
+        Err(err) => return Some(ctx.db_error(err)),
     };
     let aliases = &aliases;
     let mut project_id = pid.to_string();
@@ -263,7 +284,7 @@ pub async fn handle_with_headers(
                     }
                     project_response(aliases, ctx, StatusCode::OK, v)
                 }
-                Err(err) => db_error_response(err, &b1),
+                Err(err) => ctx.db_error(err),
             })
         }
         (&Method::PUT, "autonomy") => {
@@ -312,7 +333,7 @@ pub async fn handle_with_headers(
                     public_id(aliases, &mut v, "/digest/projectId");
                     project_response(aliases, ctx, StatusCode::CREATED, v)
                 }
-                Err(err) => db_error_response(err, &b1),
+                Err(err) => ctx.db_error(err),
             })
         }
         _ => {
@@ -331,7 +352,7 @@ pub async fn handle_with_headers(
                         ctx.csp_host,
                         ctx.skip_csp,
                     ),
-                    Err(err) => db_error_response(err, &b1),
+                    Err(err) => ctx.db_error(err),
                 });
             }
             if let Some(item_rest) = tail.strip_prefix("factory/items/") {
@@ -343,7 +364,7 @@ pub async fn handle_with_headers(
                         run_db(ctx.db, move |db| db.get_factory_item(&project_id, &item_id)).await;
                     return Some(match res {
                         Ok(v) => project_response(aliases, ctx, StatusCode::OK, v),
-                        Err(err) => db_error_response(err, &b1),
+                        Err(err) => ctx.db_error(err),
                     });
                 }
                 if *method == Method::POST {
@@ -356,8 +377,7 @@ pub async fn handle_with_headers(
     }
 }
 
-async fn handle_global_kill_switch_post(ctx: &Batch3Context<'_>) -> Response<Full<Bytes>> {
-    let b1 = ctx.as_batch1();
+async fn handle_global_kill_switch_post(ctx: &FactoryRouteContext<'_>) -> Response<Full<Bytes>> {
     let body = match ctx.parse_json_or_empty() {
         Ok(v) => v,
         Err(r) => return *r,
@@ -419,16 +439,15 @@ async fn handle_global_kill_switch_post(ctx: &Batch3Context<'_>) -> Response<Ful
             }
             json_response_opts(StatusCode::OK, &state, ctx.csp_host, ctx.skip_csp)
         }
-        Err(err) => db_error_response(err, &b1),
+        Err(err) => ctx.db_error(err),
     }
 }
 
 async fn handle_project_autonomy_put(
     project_id: String,
     aliases: &Registry,
-    ctx: &Batch3Context<'_>,
+    ctx: &FactoryRouteContext<'_>,
 ) -> Response<Full<Bytes>> {
-    let b1 = ctx.as_batch1();
     let body = match ctx.parse_json_or_empty() {
         Ok(v) => v,
         Err(r) => return *r,
@@ -493,7 +512,7 @@ async fn handle_project_autonomy_put(
     if requires_autonomous_gate {
         let flags = match read_global_factory_flags(ctx.data_dir) {
             Ok(flags) => flags,
-            Err(err) => return db_error_response(err, &b1),
+            Err(err) => return ctx.db_error(err),
         };
         if !flags.enabled {
             return ctx.err(
@@ -507,7 +526,7 @@ async fn handle_project_autonomy_put(
     let pid_lookup = project_id.clone();
     let project = match run_db(ctx.db, move |db| db.get_project(&pid_lookup)).await {
         Ok(proj) => proj,
-        Err(err) => return db_error_response(err, &b1),
+        Err(err) => return ctx.db_error(err),
     };
 
     let vision_protected_paths = if requires_autonomous_gate {
@@ -580,16 +599,15 @@ async fn handle_project_autonomy_put(
             }
             project_response(aliases, ctx, StatusCode::OK, v)
         }
-        Err(err) => db_error_response(err, &b1),
+        Err(err) => ctx.db_error(err),
     }
 }
 
 async fn handle_project_kill_switch_post(
     project_id: String,
     aliases: &Registry,
-    ctx: &Batch3Context<'_>,
+    ctx: &FactoryRouteContext<'_>,
 ) -> Response<Full<Bytes>> {
-    let b1 = ctx.as_batch1();
     let body = match ctx.parse_json_or_empty() {
         Ok(v) => v,
         Err(r) => return *r,
@@ -620,16 +638,15 @@ async fn handle_project_kill_switch_post(
             }
             project_response(aliases, ctx, StatusCode::OK, v)
         }
-        Err(err) => db_error_response(err, &b1),
+        Err(err) => ctx.db_error(err),
     }
 }
 
 async fn handle_project_resume(
     project_id: String,
     aliases: &Registry,
-    ctx: &Batch3Context<'_>,
+    ctx: &FactoryRouteContext<'_>,
 ) -> Response<Full<Bytes>> {
-    let b1 = ctx.as_batch1();
     let host_mode = ctx.host_state.current_mode();
     let stop_check = run_db(ctx.db, move |db| {
         Ok(crate::policy_shadow::enforce_stop_policy(
@@ -642,7 +659,7 @@ async fn handle_project_resume(
     }
     let flags = match read_global_factory_flags(ctx.data_dir) {
         Ok(flags) => flags,
-        Err(err) => return db_error_response(err, &b1),
+        Err(err) => return ctx.db_error(err),
     };
     if !flags.enabled {
         return ctx.err(
@@ -674,7 +691,7 @@ async fn handle_project_resume(
             }
             project_response(aliases, ctx, StatusCode::OK, v)
         }
-        Err(err) => db_error_response(err, &b1),
+        Err(err) => ctx.db_error(err),
     }
 }
 
@@ -682,9 +699,8 @@ async fn handle_project_tick_or_scout(
     project_id: String,
     action: &'static str,
     aliases: &Registry,
-    ctx: &Batch3Context<'_>,
+    ctx: &FactoryRouteContext<'_>,
 ) -> Response<Full<Bytes>> {
-    let b1 = ctx.as_batch1();
     let host_mode = ctx.host_state.current_mode();
     let stop_check = run_db(ctx.db, move |db| {
         Ok(crate::policy_shadow::enforce_stop_policy(
@@ -697,7 +713,7 @@ async fn handle_project_tick_or_scout(
     }
     let flags = match read_global_factory_flags(ctx.data_dir) {
         Ok(flags) => flags,
-        Err(err) => return db_error_response(err, &b1),
+        Err(err) => return ctx.db_error(err),
     };
     if !flags.enabled {
         return ctx.err(
@@ -720,7 +736,7 @@ async fn handle_project_tick_or_scout(
     .await
     {
         Ok(proj) => proj,
-        Err(err) => return db_error_response(err, &b1),
+        Err(err) => return ctx.db_error(err),
     };
     if let Some(sup) = ctx.state.factory_supervisor() {
         let report = match sup
@@ -784,7 +800,7 @@ async fn handle_project_tick_or_scout(
         .await;
         return match res {
             Ok(v) => project_response(aliases, ctx, StatusCode::OK, v),
-            Err(err) => db_error_response(err, &b1),
+            Err(err) => ctx.db_error(err),
         };
     }
     let res = run_db(ctx.db, move |db| {
@@ -793,16 +809,15 @@ async fn handle_project_tick_or_scout(
     .await;
     match res {
         Ok(v) => project_response(aliases, ctx, StatusCode::OK, v),
-        Err(err) => db_error_response(err, &b1),
+        Err(err) => ctx.db_error(err),
     }
 }
 
 async fn handle_project_admit(
     project_id: String,
     aliases: &Registry,
-    ctx: &Batch3Context<'_>,
+    ctx: &FactoryRouteContext<'_>,
 ) -> Response<Full<Bytes>> {
-    let b1 = ctx.as_batch1();
     let host_mode = ctx.host_state.current_mode();
     let stop_check = run_db(ctx.db, move |db| {
         Ok(crate::policy_shadow::enforce_stop_policy(
@@ -815,7 +830,7 @@ async fn handle_project_admit(
     }
     let flags = match read_global_factory_flags(ctx.data_dir) {
         Ok(flags) => flags,
-        Err(err) => return db_error_response(err, &b1),
+        Err(err) => return ctx.db_error(err),
     };
     if !flags.enabled {
         return ctx.err(
@@ -845,7 +860,7 @@ async fn handle_project_admit(
     let pid_check = project_id.clone();
     let project = match run_db(ctx.db, move |db| db.get_project(&pid_check)).await {
         Ok(proj) => proj,
-        Err(err) => return db_error_response(err, &b1),
+        Err(err) => return ctx.db_error(err),
     };
     if project.kill_switch {
         return ctx.err(
@@ -969,7 +984,7 @@ async fn handle_project_admit(
     .await
     {
         Ok(row) => row,
-        Err(err) => return db_error_response(err, &b1),
+        Err(err) => return ctx.db_error(err),
     };
     let actor = if ctx.actor.trim().is_empty() {
         "human".to_string()
@@ -1029,7 +1044,7 @@ async fn handle_project_admit(
                 }
                 project_response(aliases, ctx, StatusCode::OK, v)
             }
-            Err(err) => db_error_response(err, &b1),
+            Err(err) => ctx.db_error(err),
         };
     }
 
@@ -1101,7 +1116,7 @@ async fn handle_project_admit(
             }
             project_response(aliases, ctx, StatusCode::CREATED, v)
         }
-        Err(err) => db_error_response(err, &b1),
+        Err(err) => ctx.db_error(err),
     }
 }
 
@@ -1156,14 +1171,13 @@ fn extract_expected_vision_rev(
 async fn handle_vision_get(
     mut project_id: String,
     aliases: &Registry,
-    ctx: &Batch3Context<'_>,
+    ctx: &FactoryRouteContext<'_>,
 ) -> Response<Full<Bytes>> {
-    let b1 = ctx.as_batch1();
     let pid_lookup = project_id.clone();
     aliases.public_id(&mut project_id);
     let project = match run_db(ctx.db, move |db| db.get_project(&pid_lookup)).await {
         Ok(proj) => proj,
-        Err(err) => return db_error_response(err, &b1),
+        Err(err) => return ctx.db_error(err),
     };
     let project_path = PathBuf::from(&project.path);
     let configured_vision_path = project.vision_path.clone();
@@ -1201,9 +1215,8 @@ async fn handle_vision_put(
     mut project_id: String,
     aliases: &Registry,
     headers: Option<&HeaderMap>,
-    ctx: &Batch3Context<'_>,
+    ctx: &FactoryRouteContext<'_>,
 ) -> Response<Full<Bytes>> {
-    let b1 = ctx.as_batch1();
     let body = match ctx.parse_json_or_empty() {
         Ok(v) => v,
         Err(r) => return *r,
@@ -1238,7 +1251,7 @@ async fn handle_vision_put(
     let pid_lookup = project_id.clone();
     let project = match run_db(ctx.db, move |db| db.get_project(&pid_lookup)).await {
         Ok(proj) => proj,
-        Err(err) => return db_error_response(err, &b1),
+        Err(err) => return ctx.db_error(err),
     };
     if content.trim().is_empty()
         && loop_task::parse_autonomy_mode(&project.autonomy_mode).is_autonomous_factory()
@@ -1302,7 +1315,7 @@ async fn handle_vision_put(
         })
         .await
         {
-            return db_error_response(err, &b1);
+            return ctx.db_error(err);
         }
     }
     aliases.public_id(&mut project_id);
@@ -1377,7 +1390,7 @@ fn map_retry_rejected_to_db_error(item_id: &str, rejected: Rejected) -> DbError 
 }
 
 fn spot_check_issue_lock(
-    ctx: &Batch3Context<'_>,
+    ctx: &FactoryRouteContext<'_>,
     project_id: &str,
     item_id: &str,
 ) -> std::sync::Arc<tokio::sync::Mutex<()>> {
@@ -1402,9 +1415,8 @@ async fn handle_factory_item_action(
     item_id: String,
     action: &str,
     aliases: &Registry,
-    ctx: &Batch3Context<'_>,
+    ctx: &FactoryRouteContext<'_>,
 ) -> Option<Response<Full<Bytes>>> {
-    let b1 = ctx.as_batch1();
     match action {
         "retry" => {
             let body = match ctx.parse_json_or_empty() {
@@ -1505,7 +1517,7 @@ async fn handle_factory_item_action(
                     }
                     project_response(aliases, ctx, StatusCode::OK, v)
                 }
-                Err(err) => db_error_response(err, &b1),
+                Err(err) => ctx.db_error(err),
             })
         }
         "dismiss" => {
@@ -1545,7 +1557,7 @@ async fn handle_factory_item_action(
                     }
                     project_response(aliases, ctx, StatusCode::OK, v)
                 }
-                Err(err) => db_error_response(err, &b1),
+                Err(err) => ctx.db_error(err),
             })
         }
         "spec" => {
@@ -1656,7 +1668,7 @@ async fn handle_factory_item_action(
                     }
                     project_response(aliases, ctx, StatusCode::OK, v)
                 }
-                Err(err) => db_error_response(err, &b1),
+                Err(err) => ctx.db_error(err),
             })
         }
         "spot-check" => {
@@ -1682,7 +1694,7 @@ async fn handle_factory_item_action(
                         let iid = item_id.clone();
                         let check = run_db(ctx.db, move |db| db.get_factory_item(&pid, &iid)).await;
                         return Some(match check {
-                            Err(err) => db_error_response(err, &b1),
+                            Err(err) => ctx.db_error(err),
                             Ok(_) => ctx.err(
                                 StatusCode::CONFLICT,
                                 "spot_check_not_pending",
@@ -1710,7 +1722,7 @@ async fn handle_factory_item_action(
                         Some((repo, label))
                     }
                     Ok(None) => None,
-                    Err(err) => return Some(db_error_response(err, &b1)),
+                    Err(err) => return Some(ctx.db_error(err)),
                 }
             } else {
                 None
@@ -1794,7 +1806,7 @@ async fn handle_factory_item_action(
                 Ok(SpotCheckSubmitOutcome::Recorded(item)) => {
                     follow_ups::spot_check_response(&item, None, aliases, ctx)
                 }
-                Err(err) => db_error_response(err, &b1),
+                Err(err) => ctx.db_error(err),
             })
         }
         "follow-ups/file" => {
@@ -2097,9 +2109,8 @@ async fn handle_project_scorecard_get(
     project_id: String,
     days: i64,
     aliases: &Registry,
-    ctx: &Batch3Context<'_>,
+    ctx: &FactoryRouteContext<'_>,
 ) -> Response<Full<Bytes>> {
-    let b1 = ctx.as_batch1();
     let pid_lookup = project_id.clone();
     let lookup = match run_db(ctx.db, move |db| {
         let project = match db.get_project(&pid_lookup) {
@@ -2113,7 +2124,7 @@ async fn handle_project_scorecard_get(
     .await
     {
         Ok(res) => res,
-        Err(err) => return db_error_response(err, &b1),
+        Err(err) => return ctx.db_error(err),
     };
     let (project, merge_targets) = lookup;
     let revert_scan = match project {
@@ -2136,7 +2147,7 @@ async fn handle_project_scorecard_get(
     .await;
     match res {
         Ok(v) => project_response(aliases, ctx, StatusCode::OK, v),
-        Err(err) => db_error_response(err, &b1),
+        Err(err) => ctx.db_error(err),
     }
 }
 

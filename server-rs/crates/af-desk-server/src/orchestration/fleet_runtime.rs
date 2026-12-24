@@ -521,7 +521,7 @@ where
     delivered
 }
 
-impl crate::policy_shadow::GlobalHoldSync for crate::routes_batch3::Batch3State {
+impl crate::policy_shadow::GlobalHoldSync for crate::session_state::SessionRuntimeState {
     async fn sync_global_hold(&self, db: &Arc<DeskDb>) {
         sync_global_hold_with_estop(db, &self.orchestration().fleet).await;
     }

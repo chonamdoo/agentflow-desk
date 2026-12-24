@@ -12,7 +12,7 @@ use http_body_util::Full;
 use hyper::Response;
 use serde_json::{Value, json};
 
-use crate::approved_recall::{RecallProjectScope, recall_scope_for_request};
+use crate::approved_recall::RecallProjectScope;
 use crate::artifact_security::{safe_inline_content_type, with_sandboxed_artifact_headers};
 use crate::routes_batch1::{db_error_response, parse_query_map, run_db};
 use crate::routes_batch3::Batch3Context;
@@ -21,6 +21,7 @@ use crate::routes_batch3::qa_evidence_contract::{
     parse_qa_evidence_list_query, parse_qa_evidence_submission, qa_evidence_list_response,
     qa_evidence_record_from_submission, read_stored_qa_evidence, wire_name,
 };
+use crate::routes_batch3::recall_scope_for_request;
 use crate::routes_wave0::json_response_opts;
 
 pub async fn handle(
@@ -47,7 +48,11 @@ pub async fn handle_with_headers(
         return handle_harness_qa_evidence(method, path, ctx).await;
     }
     if path.starts_with("/factory") || path.starts_with("/projects/") {
-        return crate::factory::handle_with_headers(method, path, headers, ctx).await;
+        let factory = crate::factory::FactoryRouteContext {
+            request: ctx.route_request(),
+            state: ctx.state.as_ref(),
+        };
+        return crate::factory::handle_with_headers(method, path, headers, &factory).await;
     }
     None
 }
@@ -2166,7 +2171,7 @@ async fn handle_harness_qa_evidence(
     let q = parse_query_map(ctx.raw_query);
 
     if path == "/harness-progress" && *method == Method::GET {
-        let scope = crate::mobile_project_guard::request_read_scope(ctx);
+        let scope = crate::routes_batch3::request_read_scope(ctx);
         let project_filter = q.get("projectId").filter(|s| !s.is_empty()).cloned();
         let provider_filter = q.get("provider").filter(|s| !s.is_empty()).cloned();
         let res = run_db(ctx.db, move |db| {
@@ -2212,7 +2217,7 @@ async fn handle_harness_qa_evidence(
             return Some(ctx.err(StatusCode::BAD_REQUEST, "invalid_request", "Invalid runId"));
         }
         let rid = run_id.to_string();
-        let scope = crate::mobile_project_guard::request_read_scope(ctx);
+        let scope = crate::routes_batch3::request_read_scope(ctx);
         let res = run_db(ctx.db, move |db| {
             let mut found = vec![db.get_harness_progress(&rid, scope.allowed_in(db)?.as_deref())?];
             crate::mobile_project_scope::retain_rows_in_scope(db, &scope, &mut found)?;

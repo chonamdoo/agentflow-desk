@@ -55,7 +55,7 @@ async fn handle_list_all_approvals(ctx: &Batch3Context<'_>) -> Response<Full<Byt
     let q = parse_query_map(ctx.raw_query);
     let bot_filter = q.get("botId").filter(|s| !s.is_empty()).cloned();
     let status_filter = q.get("status").filter(|s| !s.is_empty()).cloned();
-    let scope = crate::mobile_project_guard::request_read_scope(ctx);
+    let scope = crate::routes_batch3::request_read_scope(ctx);
     let res = run_db(ctx.db, move |db| {
         db.list_bot_approval_cards(
             bot_filter.as_deref(),
@@ -432,7 +432,7 @@ async fn handle_session_runtime_respond(
             );
         }
     }
-    let scope = crate::mobile_project_guard::request_read_scope(ctx);
+    let scope = crate::routes_batch3::request_read_scope(ctx);
     let b1 = ctx.as_batch1();
     let req_id = body
         .get("requestId")

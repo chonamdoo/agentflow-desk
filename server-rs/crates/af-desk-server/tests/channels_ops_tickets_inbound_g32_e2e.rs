@@ -5541,7 +5541,7 @@ async fn webhook_real_runner_isolates_conversation_from_owner_default() {
     let runner = af_desk_server::workflow_runtime::RealBotWebhookWakeRunner::new(
         af_desk_server::bot_chat_runner::BotChatRuntime {
             db: Arc::clone(&db),
-            state: b3,
+            state: Arc::clone(&b3.bot),
             realtime: b4,
             data_dir: h.data_dir.clone(),
         },

@@ -47,7 +47,7 @@ use crate::providers::{
     ProviderError, StartupTimeout, StreamDialect, SupportedProvider, TurnExecutionEvidence,
     TurnExecutionEvidenceSink, TurnTransport,
 };
-use crate::routes_batch3::Batch3State;
+use crate::runtime_state::ExecEnvState;
 use crate::session_runner::{
     CliProgressSignal, CliTurnError, CliUsageSnapshot, FileEvidenceSink, MAX_CLI_STDERR_BYTES,
     MAX_CLI_STDOUT_BYTES, MIN_PROGRESS_HEARTBEAT_INTERVAL, ParsedCliOutput, ProviderCliOutput,
@@ -259,9 +259,8 @@ pub struct TestProviderExecEnv {
 }
 
 #[cfg(any(test, feature = "test-support"))]
-pub(crate) fn test_provider_home_dir(state: &Batch3State) -> Option<PathBuf> {
+pub(crate) fn test_provider_home_dir(state: &ExecEnvState) -> Option<PathBuf> {
     state
-        .env
         .test_provider_exec_env
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -270,7 +269,7 @@ pub(crate) fn test_provider_home_dir(state: &Batch3State) -> Option<PathBuf> {
 }
 
 #[cfg(not(any(test, feature = "test-support")))]
-pub(crate) fn test_provider_home_dir(_state: &Batch3State) -> Option<PathBuf> {
+pub(crate) fn test_provider_home_dir(_state: &ExecEnvState) -> Option<PathBuf> {
     None
 }
 
@@ -290,7 +289,7 @@ pub(crate) fn resolve_agy_home_and_env_with_isolated_home(
 }
 
 pub(crate) fn resolve_provider_agy_home_and_env(
-    state: &Batch3State,
+    state: &ExecEnvState,
     data_dir: &Path,
 ) -> (PathBuf, Option<String>) {
     let isolated_home = test_provider_home_dir(state);
@@ -311,7 +310,7 @@ pub struct ProviderCli {
 
 impl ProviderCli {
     pub(crate) fn resolve(
-        state: &Batch3State,
+        state: &ExecEnvState,
         provider: SupportedProvider,
         data_dir: &Path,
         cwd: &Path,
@@ -321,7 +320,7 @@ impl ProviderCli {
     }
 
     pub(crate) fn resolve_named(
-        state: &Batch3State,
+        state: &ExecEnvState,
         provider_label: &str,
         bin_name: &str,
         data_dir: &Path,
@@ -329,7 +328,6 @@ impl ProviderCli {
     ) -> Result<Self, CliTurnError> {
         #[cfg(any(test, feature = "test-support"))]
         let test_exec_env = state
-            .env
             .test_provider_exec_env
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -1603,13 +1601,12 @@ fn resolve_in_exclusive_dir(dir: &Path, bin_name: &str) -> Option<PathBuf> {
 }
 
 pub(crate) fn resolve_test_or_system_binary(
-    state: &Batch3State,
+    state: &ExecEnvState,
     bin_name: &str,
     home_dir: &Path,
     env_path: Option<&str>,
 ) -> Option<PathBuf> {
     if let Some(path) = state
-        .env
         .test_provider_bin
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -1619,7 +1616,6 @@ pub(crate) fn resolve_test_or_system_binary(
     }
     #[cfg(any(test, feature = "test-support"))]
     if let Some(exec_env) = state
-        .env
         .test_provider_exec_env
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -3948,7 +3944,7 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":10,"output_tok
             std::fs::set_permissions(&non_exec, std::fs::Permissions::from_mode(0o644))
                 .expect("chmod");
         }
-        let state = Batch3State::default();
+        let state = crate::routes_batch3::Batch3State::default();
         *state.env.test_provider_exec_env.lock().expect("lock") = Some(TestProviderExecEnv {
             bin_dir: dir.clone(),
             home_dir: dir.clone(),
@@ -3957,16 +3953,17 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":10,"output_tok
         });
         let probe_path = format!("{}:/bin:/usr/bin", other_dir.display());
         assert_eq!(
-            resolve_test_or_system_binary(&state, "claude", &dir, Some(&probe_path)),
+            resolve_test_or_system_binary(&state.env, "claude", &dir, Some(&probe_path)),
             Some(stub)
         );
         for missing in ["codex", "sh", "agy"] {
             assert_eq!(
-                resolve_test_or_system_binary(&state, missing, &dir, Some(&probe_path)),
+                resolve_test_or_system_binary(&state.env, missing, &dir, Some(&probe_path)),
                 None
             );
         }
-        let (resolved_home, env_agy_home) = resolve_provider_agy_home_and_env(&state, &other_dir);
+        let (resolved_home, env_agy_home) =
+            resolve_provider_agy_home_and_env(&state.env, &other_dir);
         assert_eq!(resolved_home, dir);
         assert_eq!(env_agy_home, None);
         let _ = std::fs::remove_dir_all(&dir);
@@ -4123,8 +4120,8 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":10,"output_tok
 
         let (_, direct_env_agy) = resolve_agy_home_and_env_with_isolated_home(None, &data_dir);
         assert_eq!(direct_env_agy, None);
-        let state = Batch3State::default();
-        let (_, provider_env_agy) = resolve_provider_agy_home_and_env(&state, &data_dir);
+        let state = crate::routes_batch3::Batch3State::default();
+        let (_, provider_env_agy) = resolve_provider_agy_home_and_env(&state.env, &data_dir);
         assert_eq!(provider_env_agy, None);
 
         let path_str = decoy_path.display().to_string();

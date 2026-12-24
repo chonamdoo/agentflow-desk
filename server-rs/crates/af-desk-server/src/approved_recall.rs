@@ -23,10 +23,10 @@ use crate::conversation_recall::{
     RecallError, actor_can_quote_recall, map_db_error_to_recall, map_db_error_to_recall_code,
 };
 use crate::features::read_api::registry::Registry;
+use crate::http_primitives::RouteRequest;
 use crate::recall_scope::recall_error;
 use crate::routes_batch1::run_db;
 use crate::routes_batch2::{SCOPE_MOBILE_READONLY, SCOPE_QA_NODE};
-use crate::routes_batch3::Batch3Context;
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 
 const DIRECT_OWNER_BLOCKING_KEYS: &[&str] = &[
@@ -860,18 +860,8 @@ pub fn visible_recall_audit_rows(
         .collect()
 }
 
-fn request_scope(ctx: &Batch3Context<'_>) -> Result<RecallProjectScope, RecallError> {
-    scope_from_bearer(ctx.actor, ctx.bearer_token, |tok| {
-        ctx.b2.verify_cds_token(tok)
-    })
-}
-
-pub fn recall_scope_for_request(ctx: &Batch3Context<'_>) -> RecallScope {
-    request_scope(ctx)
-}
-
 fn respond(
-    ctx: &Batch3Context<'_>,
+    ctx: &RouteRequest<'_>,
     res: Result<Result<(StatusCode, Value), RecallError>, DbError>,
 ) -> Response<Full<Bytes>> {
     match res {
@@ -886,7 +876,8 @@ fn respond(
 pub async fn handle_recall_memories(
     method: &Method,
     trimmed_path: &str,
-    ctx: &Batch3Context<'_>,
+    ctx: &RouteRequest<'_>,
+    request_scope: &(dyn Fn() -> Result<RecallProjectScope, RecallError> + Sync),
 ) -> Option<Response<Full<Bytes>>> {
     let rest = if trimmed_path == "/recall/memories" {
         ""
@@ -904,7 +895,7 @@ pub async fn handle_recall_memories(
     if let Err(err) = ensure_actor(ctx.actor) {
         return Some(err.into_response(ctx.csp_host, ctx.skip_csp));
     }
-    let scope = match request_scope(ctx) {
+    let scope = match request_scope() {
         Ok(scope) => scope,
         Err(err) => return Some(err.into_response(ctx.csp_host, ctx.skip_csp)),
     };
@@ -1592,7 +1583,7 @@ mod tests {
             .expect("delays") = Some(vec![std::time::Duration::from_millis(10)]);
         crate::session_runner::spawn_session_turn(crate::session_runner::SpawnTurnParams {
             db: std::sync::Arc::clone(&db),
-            state,
+            state: std::sync::Arc::clone(&state.session),
             realtime: std::sync::Arc::new(crate::event_hub::Batch4State::default()),
             data_dir: dir.clone(),
             session: db.get_session(&session.id).expect("load"),
@@ -1731,7 +1722,7 @@ mod tests {
         };
         crate::session_runner::spawn_session_turn(crate::session_runner::SpawnTurnParams {
             db: std::sync::Arc::clone(db),
-            state: std::sync::Arc::clone(state),
+            state: std::sync::Arc::clone(&state.session),
             realtime: std::sync::Arc::new(crate::event_hub::Batch4State::default()),
             data_dir: dir.to_path_buf(),
             session: db.get_session(session_id).expect("load"),

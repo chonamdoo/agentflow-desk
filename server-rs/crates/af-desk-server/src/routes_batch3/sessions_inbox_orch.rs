@@ -42,7 +42,7 @@ use crate::orchestration::role_wake::{
     authorize_session_turn_with_host_mode, relay_to_existing_pm, wake_role,
 };
 use crate::routes_batch1::{db_error_response, parse_query_map, run_db};
-use crate::routes_batch3::{Batch3Context, Batch3State};
+use crate::routes_batch3::Batch3Context;
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 use crate::session_runner::{SpawnTurnParams, cancel_active_turn};
 use crate::worktree_identity::{WorktreeIdentity, WorktreeProbe};
@@ -596,7 +596,7 @@ async fn dispatch_granted_role_turn(
     body: Value,
     origin: TurnOrigin,
 ) -> Result<Value, SessionTurnDispatchError> {
-    let recall_scope = crate::approved_recall::recall_scope_for_request(ctx)
+    let recall_scope = crate::routes_batch3::recall_scope_for_request(ctx)
         .map_err(SessionTurnDispatchError::Recall)?;
     let mut val = dispatch_session_turn_action_inner(
         ctx,
@@ -707,7 +707,7 @@ async fn dispatch_session_turn_action_inner(
 
 struct TurnDispatchEnv<'a> {
     db: &'a Arc<DeskDb>,
-    state: &'a Arc<Batch3State>,
+    state: &'a Arc<crate::session_state::SessionRuntimeState>,
     realtime: &'a Arc<Batch4State>,
     data_dir: &'a Path,
     actor: &'a str,
@@ -721,7 +721,7 @@ impl<'a> TurnDispatchEnv<'a> {
     ) -> Self {
         Self {
             db: ctx.db,
-            state: ctx.state,
+            state: &ctx.state.session,
             realtime: ctx.realtime,
             data_dir: ctx.data_dir,
             actor: ctx.actor,
@@ -757,7 +757,7 @@ fn apply_start_meta_policy_fields(
 
 pub(crate) async fn deliver_user_message_to_session(
     db: &Arc<DeskDb>,
-    state: &Arc<Batch3State>,
+    state: &Arc<crate::session_state::SessionRuntimeState>,
     realtime: &Arc<Batch4State>,
     data_dir: &Path,
     session_id: &str,
@@ -1509,16 +1509,12 @@ fn wake_turn_origin(provenance: WakeProvenance) -> TurnOrigin {
 
 pub(crate) struct EnvRoleWakePort {
     pub db: Arc<DeskDb>,
-    pub state: Arc<Batch3State>,
+    pub state: Arc<crate::session_state::SessionRuntimeState>,
     pub realtime: Arc<Batch4State>,
     pub data_dir: PathBuf,
 }
 
 impl HomeWakePort for EnvRoleWakePort {
-    fn db(&self) -> &Arc<DeskDb> {
-        &self.db
-    }
-
     fn orchestration(&self) -> &crate::orchestration::fleet_runtime::OrchestrationRuntime {
         self.state.orchestration()
     }
@@ -1542,7 +1538,7 @@ impl HomeWakePort for EnvRoleWakePort {
     }
 }
 
-impl SessionInboxHost for Arc<Batch3State> {
+impl SessionInboxHost for Arc<crate::session_state::SessionRuntimeState> {
     fn home_wake_port(
         &self,
         db: &Arc<DeskDb>,
@@ -2056,7 +2052,7 @@ pub async fn handle(
                 }
                 let backend = crate::orchestration::pm_runtime::DeskPmBackend::new(
                     Arc::clone(ctx.db),
-                    Arc::clone(ctx.state),
+                    Arc::clone(&ctx.state.session),
                     Arc::clone(ctx.realtime),
                     ctx.data_dir.to_owned(),
                     id,
@@ -2152,7 +2148,7 @@ pub async fn handle(
         }
         let backend = crate::orchestration::pm_runtime::DeskPmBackend::new(
             Arc::clone(ctx.db),
-            Arc::clone(ctx.state),
+            Arc::clone(&ctx.state.session),
             Arc::clone(ctx.realtime),
             ctx.data_dir.to_owned(),
             id,
@@ -2204,7 +2200,7 @@ pub async fn handle(
         }
         let backend = crate::orchestration::pm_runtime::DeskPmBackend::new(
             Arc::clone(ctx.db),
-            Arc::clone(ctx.state),
+            Arc::clone(&ctx.state.session),
             Arc::clone(ctx.realtime),
             ctx.data_dir.to_owned(),
             id,
@@ -2261,7 +2257,7 @@ pub async fn handle(
         }
         let backend = crate::orchestration::pm_runtime::DeskPmBackend::new(
             Arc::clone(ctx.db),
-            Arc::clone(ctx.state),
+            Arc::clone(&ctx.state.session),
             Arc::clone(ctx.realtime),
             ctx.data_dir.to_owned(),
             id,
@@ -2336,7 +2332,7 @@ pub async fn handle(
         }
         let backend = crate::orchestration::pm_runtime::DeskPmBackend::new(
             Arc::clone(ctx.db),
-            Arc::clone(ctx.state),
+            Arc::clone(&ctx.state.session),
             Arc::clone(ctx.realtime),
             ctx.data_dir.to_owned(),
             id,
@@ -2378,7 +2374,7 @@ pub async fn handle(
         .and_then(|tail| tail.strip_suffix("/resolve"))
         .filter(|id| !id.is_empty() && !id.contains('/'));
     if (path == "/sessions" || resolution_id.is_some()) && *method == Method::POST {
-        let create_recall_scope = match crate::approved_recall::recall_scope_for_request(ctx) {
+        let create_recall_scope = match crate::routes_batch3::recall_scope_for_request(ctx) {
             Ok(scope) => scope,
             Err(err) => return Some(err.into_response(ctx.csp_host, ctx.skip_csp)),
         };
@@ -3032,7 +3028,7 @@ pub async fn handle(
                         crate::session_runner::spawn_session_turn_with_provenance(
                             SpawnTurnParams {
                                 db: Arc::clone(ctx.db),
-                                state: Arc::clone(ctx.state),
+                                state: Arc::clone(&ctx.state.session),
                                 realtime: Arc::clone(ctx.realtime),
                                 data_dir: ctx.data_dir.to_path_buf(),
                                 session: session.clone(),
@@ -3383,9 +3379,13 @@ pub async fn handle(
         }
 
         if let Some(action) = sub {
-            if let Some(resp) =
-                crate::work_items::handle_session_work_items_route(method, sid.clone(), action, ctx)
-                    .await
+            if let Some(resp) = crate::work_items::handle_session_work_items_route(
+                method,
+                sid.clone(),
+                action,
+                &ctx.route_request(),
+            )
+            .await
             {
                 return Some(resp);
             }
@@ -3560,7 +3560,7 @@ pub async fn handle(
                             crate::session_runner::spawn_session_turn_with_provenance(
                                 SpawnTurnParams {
                                     db: Arc::clone(ctx.db),
-                                    state: Arc::clone(ctx.state),
+                                    state: Arc::clone(&ctx.state.session),
                                     realtime: Arc::clone(ctx.realtime),
                                     data_dir: ctx.data_dir.to_path_buf(),
                                     session,
@@ -3599,7 +3599,7 @@ pub async fn handle(
                 "messages" | "steer" | "interrupt" | "compact" | "respond" | "stop"
             ) && *method == Method::POST
             {
-                let recall_scope = match crate::approved_recall::recall_scope_for_request(ctx) {
+                let recall_scope = match crate::routes_batch3::recall_scope_for_request(ctx) {
                     Ok(scope) => scope,
                     Err(err) => return Some(err.into_response(ctx.csp_host, ctx.skip_csp)),
                 };
@@ -3780,7 +3780,7 @@ pub async fn handle(
                 };
                 let terminal_was_open = if archive {
                     let had_open = ctx.realtime.pty_sessions.has_live_terminal(&sid);
-                    cancel_active_turn(ctx.state, &sid);
+                    cancel_active_turn(&ctx.state.session, &sid);
                     ctx.state.clear_queued_turn_wakes(&sid);
                     ctx.realtime.pty_sessions.kill_for_session(&sid).await;
                     had_open
@@ -3902,7 +3902,7 @@ pub async fn handle(
     }
 
     if let Some(rest) = path.strip_prefix("/inbox/") {
-        let scope = crate::mobile_project_guard::request_read_scope(ctx);
+        let scope = crate::routes_batch3::request_read_scope(ctx);
         if (rest == "dismiss" || rest == "restore") && *method == Method::POST {
             let body = match ctx.parse_json() {
                 Ok(v) => v,
@@ -4662,7 +4662,7 @@ async fn handle_session_side_chat(ctx: &Batch3Context<'_>, sid: String) -> Respo
                     crate::session_runner::spawn_session_turn_with_provenance(
                         SpawnTurnParams {
                             db: Arc::clone(ctx.db),
-                            state: Arc::clone(ctx.state),
+                            state: Arc::clone(&ctx.state.session),
                             realtime: Arc::clone(ctx.realtime),
                             data_dir: ctx.data_dir.to_path_buf(),
                             session: side_session.clone(),
@@ -4702,7 +4702,7 @@ async fn handle_queue(
     qrest: &str,
     ctx: &Batch3Context<'_>,
 ) -> Option<Response<Full<Bytes>>> {
-    let queue_recall_scope = match crate::approved_recall::recall_scope_for_request(ctx) {
+    let queue_recall_scope = match crate::routes_batch3::recall_scope_for_request(ctx) {
         Ok(scope) => scope,
         Err(err) => return Some(err.into_response(ctx.csp_host, ctx.skip_csp)),
     };
@@ -5212,7 +5212,7 @@ async fn handle_orchestration(
         }
     }
     if sub == "/overview" && *method == Method::GET {
-        let scope = crate::mobile_project_guard::request_read_scope(ctx);
+        let scope = crate::routes_batch3::request_read_scope(ctx);
         let actor = ctx.actor.to_owned();
         let res = run_db(ctx.db, move |db| {
             let (orch, mut pms) = db.role_session_refs()?;
@@ -5246,7 +5246,7 @@ async fn handle_orchestration(
         });
     }
     if sub == "/roles" && *method == Method::GET {
-        let scope = crate::mobile_project_guard::request_read_scope(ctx);
+        let scope = crate::routes_batch3::request_read_scope(ctx);
         let res = run_db(ctx.db, move |db| {
             let (orch, mut pms) = db.role_session_refs()?;
             let registry = Registry::aliases(db)?;
@@ -5263,7 +5263,7 @@ async fn handle_orchestration(
         });
     }
     if sub == "/notices" && *method == Method::GET {
-        let scope = crate::mobile_project_guard::request_read_scope(ctx);
+        let scope = crate::routes_batch3::request_read_scope(ctx);
         let q = parse_query_map(ctx.raw_query);
         let pid = q.get("projectId").cloned();
         let res = run_db(ctx.db, move |db| {
@@ -6074,7 +6074,7 @@ mod tests {
         *state.env.test_provider_bin.lock().expect("lock") = Some(cli);
         let port = EnvRoleWakePort {
             db: Arc::clone(&db),
-            state,
+            state: Arc::clone(&state.session),
             realtime: Arc::new(crate::event_hub::Batch4State::default()),
             data_dir: dir.clone(),
         };
@@ -6195,15 +6195,22 @@ mod tests {
         let realtime = Arc::new(crate::event_hub::Batch4State::default());
 
         let host_sid = seed_decision_card_session(&db, &dir);
-        super::deliver_user_message_to_session(&db, &state, &realtime, &dir, &host_sid, "Alpha")
-            .await
-            .expect("host delivery");
+        super::deliver_user_message_to_session(
+            &db,
+            &state.session,
+            &realtime,
+            &dir,
+            &host_sid,
+            "Alpha",
+        )
+        .await
+        .expect("host delivery");
         assert_eq!(selected_cards(&db), 0, "host text is not a selection");
 
         let owner_sid = seed_decision_card_session(&db, &dir);
         let env = super::TurnDispatchEnv {
             db: &db,
-            state: &state,
+            state: &state.session,
             realtime: &realtime,
             data_dir: &dir,
             actor: "owner",

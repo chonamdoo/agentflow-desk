@@ -1766,7 +1766,7 @@ fn browser_ops_missing_dependency_response(ctx: &Batch3Context<'_>) -> Response<
 pub(crate) fn room_runner_runtime(ctx: &Batch3Context<'_>) -> RoomRunnerRuntime {
     RoomRunnerRuntime {
         db: Arc::clone(ctx.db),
-        state: Arc::clone(ctx.state),
+        state: Arc::clone(&ctx.state.bot),
         realtime: Arc::clone(ctx.realtime),
         data_dir: ctx.data_dir.to_path_buf(),
     }
@@ -2659,9 +2659,8 @@ async fn room_delivery_action(
                 None
             };
             use af_desk_db::rooms::sender::{HeldAction, HeldActionRequest};
-            let current = || {
-                sender.owner && current_room_owner(&runtime.state.bot, &room_id, &sender.principal)
-            };
+            let current =
+                || sender.owner && current_room_owner(&runtime.state, &room_id, &sender.principal);
             if !current() {
                 if resume {
                     return Err(delivery_changed());
@@ -2684,7 +2683,7 @@ async fn room_delivery_action(
                         token: proof,
                     },
                     |bytes| crate::routes_batch3::channels_ops::hmac_sha256_lower_hex(&key, bytes),
-                    |actor| permitted && current_room_owner(&runtime.state.bot, &room_id, actor),
+                    |actor| permitted && current_room_owner(&runtime.state, &room_id, actor),
                     || has_active_room_run(&runtime.state, &room_id),
                 )
             };
@@ -2739,7 +2738,7 @@ async fn room_delivery_action(
                 HeldAction::Reserved => return Ok(json!({"status":"reserved"})),
                 HeldAction::Blocked => return Ok(json!({"status":"unknown"})),
             }
-            let authorized = |actor: &str| current_room_owner(&runtime.state.bot, &room_id, actor);
+            let authorized = |actor: &str| current_room_owner(&runtime.state, &room_id, actor);
             let state = db.room_delivery(&room_id, &sender.principal, &id, authorized)?;
             let candidate = match state {
                 RoomDelivery::Candidate(c) => c,
@@ -2879,7 +2878,7 @@ async fn handle_rooms_route(
                 let include_archived = q
                     .get("includeArchived")
                     .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-                let scope = crate::mobile_project_guard::request_read_scope(ctx);
+                let scope = crate::routes_batch3::request_read_scope(ctx);
                 let res = run_db(ctx.db, move |db| {
                     let mut rooms =
                         db.list_p4_rooms_filtered(bot_filter.as_deref(), include_archived)?;
@@ -3089,7 +3088,7 @@ async fn handle_rooms_route(
                 })
             }
             Method::DELETE => {
-                cancel_active_room_run(ctx.state, &rid);
+                cancel_active_room_run(&ctx.state.bot, &rid);
                 let rid_db = rid.clone();
                 let res = run_db(ctx.db, move |db| {
                     db.get_p4_room(&rid_db)?;
@@ -3163,9 +3162,14 @@ async fn handle_rooms_route(
         }
         return match card_action {
             "commit" => Some(handle_room_card_commit(rid, card_id, ctx).await),
-            "triangulate" => {
-                Some(crate::triangulation::handle_room_card_triangulate(rid, card_id, ctx).await)
-            }
+            "triangulate" => Some(
+                crate::triangulation::handle_room_card_triangulate(
+                    rid,
+                    card_id,
+                    &ctx.as_triangulation(),
+                )
+                .await,
+            ),
             _ => None,
         };
     }
@@ -3406,8 +3410,7 @@ async fn handle_rooms_route(
                 }
                 let flags =
                     crate::policy_shadow::room_turn_grant_flags(&rid_for_db, room_msg_grant);
-                let current =
-                    |actor: &str| current_room_owner(&runtime.state.bot, &rid_for_db, actor);
+                let current = |actor: &str| current_room_owner(&runtime.state, &rid_for_db, actor);
                 let v = if pending.has_uploads() {
                     db.send_verified_room_request(
                         &rid_for_db,
@@ -3624,7 +3627,7 @@ async fn handle_rooms_route(
         "halt" | "stop" => {
             let state = Arc::clone(ctx.state);
             let res = run_db(ctx.db, move |db| {
-                halt_active_room_run(db, &state, &room_id, &body)
+                halt_active_room_run(db, &state.bot, &room_id, &body)
             })
             .await;
             Some(match res {
@@ -3637,7 +3640,7 @@ async fn handle_rooms_route(
         }
         "delegate-af" => Some(handle_room_delegate_af(&room_id, &body, ctx).await),
         "archive" => {
-            cancel_active_room_run(ctx.state, &room_id);
+            cancel_active_room_run(&ctx.state.bot, &room_id);
             let res = run_db(ctx.db, move |db| {
                 let archived = db.archive_p4_room(&room_id, &body)?;
                 crate::policy_shadow::clear_room_turn_grants_db(db, &room_id);
@@ -4642,7 +4645,7 @@ pub async fn handle(
                 .get("includeArchived")
                 .or_else(|| q.get("include_archived"))
                 .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-            let scope = crate::mobile_project_guard::request_read_scope(ctx);
+            let scope = crate::routes_batch3::request_read_scope(ctx);
             let res = run_db(ctx.db, move |db| {
                 let mut bots = db.list_bots_with_archived(include_archived)?;
                 crate::mobile_project_scope::retain_rows_in_scope(db, &scope, &mut bots)?;
@@ -4704,7 +4707,7 @@ pub async fn handle(
                     return Some(ctx.err(StatusCode::BAD_REQUEST, "invalid_window_days", &msg));
                 }
             };
-            let scope = crate::mobile_project_guard::request_read_scope(ctx);
+            let scope = crate::routes_batch3::request_read_scope(ctx);
             let res = run_db(ctx.db, move |db| {
                 if !scope.is_restricted() {
                     return db.bot_skill_health_summary(days);
@@ -4736,7 +4739,7 @@ pub async fn handle(
             return Some(handle_post_hill_climb_runs(ctx).await);
         }
         (&Method::GET, "/status") => {
-            let scope = crate::mobile_project_guard::request_read_scope(ctx);
+            let scope = crate::routes_batch3::request_read_scope(ctx);
             let res = run_db(ctx.db, move |db| {
                 let mut bots = db.list_bots()?;
                 crate::mobile_project_scope::retain_rows_in_scope(db, &scope, &mut bots)?;
@@ -4768,8 +4771,12 @@ pub async fn handle(
                 ));
             }
             let res = if enabled {
-                crate::policy_shadow::activate_estop_and_sweep(ctx.db, ctx.state, ctx.realtime)
-                    .await
+                crate::policy_shadow::activate_estop_and_sweep(
+                    ctx.db,
+                    &ctx.state.session,
+                    ctx.realtime,
+                )
+                .await
             } else {
                 let r = run_db(ctx.db, move |db| db.set_estop(false)).await;
                 if r.is_ok() {
@@ -4852,7 +4859,7 @@ pub async fn handle(
             });
         }
         (&Method::GET, "/board") => {
-            let scope = crate::mobile_project_guard::request_read_scope(ctx);
+            let scope = crate::routes_batch3::request_read_scope(ctx);
             let res = run_db(ctx.db, move |db| {
                 let mut bots = db.list_bots()?;
                 crate::mobile_project_scope::retain_rows_in_scope(db, &scope, &mut bots)?;
@@ -4868,7 +4875,7 @@ pub async fn handle(
             });
         }
         (&Method::GET, "/library") => {
-            let scope = crate::mobile_project_guard::request_read_scope(ctx);
+            let scope = crate::routes_batch3::request_read_scope(ctx);
             let res = run_db(ctx.db, move |db| {
                 let mut bots = db.list_bots()?;
                 crate::mobile_project_scope::retain_rows_in_scope(db, &scope, &mut bots)?;
@@ -4915,7 +4922,7 @@ pub async fn handle(
         (&Method::GET, "/workflows") => {
             let bot_filter = q.get("botId").filter(|s| !s.is_empty()).cloned();
             let status_filter = q.get("status").filter(|s| !s.is_empty()).cloned();
-            let scope = crate::mobile_project_guard::request_read_scope(ctx);
+            let scope = crate::routes_batch3::request_read_scope(ctx);
             let res = run_db(ctx.db, move |db| {
                 let rows = db.list_workflow_runs_in_projects(
                     bot_filter.as_deref(),
@@ -4947,7 +4954,7 @@ pub async fn handle(
         }
         (&Method::GET, "/watches") => {
             let bot_filter = q.get("botId").filter(|s| !s.is_empty()).cloned();
-            let scope = crate::mobile_project_guard::request_read_scope(ctx);
+            let scope = crate::routes_batch3::request_read_scope(ctx);
             let res = run_db(ctx.db, move |db| {
                 let rows = db.list_bot_watch_cursors_in_projects(
                     bot_filter.as_deref(),
@@ -5229,7 +5236,7 @@ pub async fn handle(
             && *method == Method::GET
         {
             let rid = run_id.to_string();
-            let scope = crate::mobile_project_guard::request_read_scope(ctx);
+            let scope = crate::routes_batch3::request_read_scope(ctx);
             let res = run_db(ctx.db, move |db| {
                 if !crate::mobile_project_scope::owner_bot_in_scope(
                     db,
@@ -5300,7 +5307,7 @@ pub async fn handle(
         && *method == Method::GET
     {
         let bid = blob_id.to_string();
-        let scope = crate::mobile_project_guard::request_read_scope(ctx);
+        let scope = crate::routes_batch3::request_read_scope(ctx);
         let res = run_db(ctx.db, move |db| {
             let blob = db.get_tool_output_blob(&bid)?;
             if scope.is_restricted() {
@@ -5729,7 +5736,7 @@ async fn handle_bot_subroute(
                 "Bot conversation not found",
             ));
         }
-        crate::bot_chat_runner::cancel_active_bot_conversation_turns(ctx.state, conv_id);
+        crate::bot_chat_runner::cancel_active_bot_conversation_turns(&ctx.state.bot, conv_id);
         return Some(json_response_opts(
             StatusCode::OK,
             &json!({ "ok": true, "botId": bot_id, "conversationId": conv_id }),
@@ -5751,7 +5758,10 @@ async fn handle_bot_subroute(
         })
         .await;
         if res.is_ok() {
-            crate::bot_chat_runner::cancel_active_bot_conversation_turns(ctx.state, &cid_cancel);
+            crate::bot_chat_runner::cancel_active_bot_conversation_turns(
+                &ctx.state.bot,
+                &cid_cancel,
+            );
             sync_db_events_and_notify(ctx.db, ctx.realtime).await;
         }
         return Some(match res {
@@ -6300,7 +6310,7 @@ async fn handle_bot_subroute(
                     spawn_bot_chat_turn(
                         BotChatRuntime {
                             db: ctx.db.clone(),
-                            state: ctx.state.clone(),
+                            state: ctx.state.bot.clone(),
                             realtime: ctx.realtime.clone(),
                             data_dir: ctx.data_dir.to_path_buf(),
                         },
@@ -7253,7 +7263,7 @@ async fn handle_bot_subroute(
     {
         let cid = call_id.to_string();
         let bid = bot_id.clone();
-        let scope = crate::mobile_project_guard::request_read_scope(ctx);
+        let scope = crate::routes_batch3::request_read_scope(ctx);
         let res = run_db(ctx.db, move |db| {
             let _ = db.get_bot(&bid)?;
             if !crate::mobile_project_scope::owner_bot_in_scope(
@@ -7284,7 +7294,7 @@ async fn handle_bot_subroute(
     {
         let rid = run_id.to_string();
         let bid = bot_id.clone();
-        let scope = crate::mobile_project_guard::request_read_scope(ctx);
+        let scope = crate::routes_batch3::request_read_scope(ctx);
         let res = run_db(ctx.db, move |db| {
             let _ = db.get_bot(&bid)?;
             if !crate::mobile_project_scope::owner_bot_in_scope(
@@ -7810,7 +7820,7 @@ async fn handle_bot_subroute(
             }
             let runtime = BotChatRuntime {
                 db: Arc::clone(ctx.db),
-                state: Arc::clone(ctx.state),
+                state: Arc::clone(&ctx.state.bot),
                 realtime: Arc::clone(ctx.realtime),
                 data_dir: ctx.data_dir.to_path_buf(),
             };

@@ -22,14 +22,15 @@ use serde_json::{Value, json};
 
 use crate::event_hub::sync_db_events_and_notify;
 use crate::features::realtime::mcp_endpoint::McpCaller;
+use crate::http_primitives::RouteRequest;
 use crate::mcp_contract::ToolAnnotations;
 use crate::prompt_compaction::LiveOpenItemRef;
 use crate::providers::{SessionWorkItemsMcpAttachment, SkillTransport, SupportedProvider};
 use crate::readonly_brief_mcp::TempMcpConfigFile;
-use crate::routes_batch1::{db_error_response, run_db};
-use crate::routes_batch3::{Batch3Context, Batch3State};
+use crate::routes_batch1::run_db;
 use crate::routes_wave0::json_response_opts;
 use crate::session_runner::CliUsageSnapshot;
+use crate::session_state::SessionRuntimeState;
 
 /// Environment variable disabling Class B work-item auto-reinjection while keeping Class A API/DB/UI active.
 pub const CLASS_B_OFF_ENV: &str = "AFDESK_B_OFF";
@@ -72,13 +73,9 @@ pub fn is_mcp_work_items_tool(tool: &str) -> bool {
 
 pub(crate) type ReportServerGuard = Box<dyn std::any::Any + Send + Sync>;
 
-pub(crate) trait ReportServerHost {
-    fn start_report_server(
-        &self,
-        db: Arc<DeskDb>,
-        token: &str,
-    ) -> impl Future<Output = Option<(String, ReportServerGuard)>> + Send;
-}
+pub(crate) type ReportServerFuture = std::pin::Pin<
+    Box<dyn std::future::Future<Output = Option<(String, ReportServerGuard)>> + Send>,
+>;
 
 /// Active per-turn session-scoped work-items MCP credentials and optional Claude config file guard.
 pub struct ActiveSessionWorkItemsMcp {
@@ -180,7 +177,7 @@ impl SessionMcpScope {
 pub(crate) async fn maybe_prepare_session_work_items_mcp(
     db: &Arc<DeskDb>,
     data_dir: &Path,
-    state: &Arc<Batch3State>,
+    state: &Arc<SessionRuntimeState>,
     session_id: &str,
     project_id: Option<&str>,
     provider: SupportedProvider,
@@ -193,7 +190,10 @@ pub(crate) async fn maybe_prepare_session_work_items_mcp(
     let token = random_session_mcp_token().ok()?;
     let (url, server_name, report_server) = match scope {
         SessionMcpScope::Report => {
-            let (url, server) = state.start_report_server(Arc::clone(db), &token).await?;
+            let host = Arc::clone(state.report_mcp_host.as_ref()?);
+            let (url, server) = host
+                .start_report_server(Arc::clone(db), token.clone())
+                .await?;
             (url, "afdesk_harness", Some(server))
         }
         SessionMcpScope::WorkItems | SessionMcpScope::WorkItemsAndReport => {
@@ -1122,9 +1122,8 @@ pub async fn handle_session_work_items_route(
     method: &Method,
     sid: String,
     action: &str,
-    ctx: &Batch3Context<'_>,
+    ctx: &RouteRequest<'_>,
 ) -> Option<Response<Full<Bytes>>> {
-    let b1 = ctx.as_batch1();
     if action == "work-items" {
         if *method == Method::GET {
             let sid_read = sid.clone();
@@ -1141,7 +1140,7 @@ pub async fn handle_session_work_items_route(
                     ctx.csp_host,
                     ctx.skip_csp,
                 ),
-                Err(err) => db_error_response(err, &b1),
+                Err(err) => ctx.db_error(err),
             });
         }
         if *method == Method::POST {
@@ -1151,11 +1150,11 @@ pub async fn handle_session_work_items_route(
             };
             let batch_idempotency_key = match parse_batch_idempotency_key(&body) {
                 Ok(k) => k,
-                Err(err) => return Some(db_error_response(err, &b1)),
+                Err(err) => return Some(ctx.db_error(err)),
             };
             let payload = match parse_upsert_work_items_payload(&body) {
                 Ok(parsed) => parsed,
-                Err(err) => return Some(db_error_response(err, &b1)),
+                Err(err) => return Some(ctx.db_error(err)),
             };
             match payload {
                 UpsertWorkItemsPayload::Single(input) => {
@@ -1193,7 +1192,7 @@ pub async fn handle_session_work_items_route(
                                 ctx.skip_csp,
                             )
                         }
-                        Err(err) => db_error_response(err, &b1),
+                        Err(err) => ctx.db_error(err),
                     });
                 }
                 UpsertWorkItemsPayload::Batch(inputs) => {
@@ -1243,7 +1242,7 @@ pub async fn handle_session_work_items_route(
                                 ctx.skip_csp,
                             )
                         }
-                        Err(err) => db_error_response(err, &b1),
+                        Err(err) => ctx.db_error(err),
                     });
                 }
             }
@@ -1269,7 +1268,7 @@ pub async fn handle_session_work_items_route(
                 ctx.csp_host,
                 ctx.skip_csp,
             ),
-            Err(err) => db_error_response(err, &b1),
+            Err(err) => ctx.db_error(err),
         });
     }
 
@@ -1302,7 +1301,7 @@ pub async fn handle_session_work_items_route(
                 ctx.csp_host,
                 ctx.skip_csp,
             ),
-            Err(err) => db_error_response(err, &b1),
+            Err(err) => ctx.db_error(err),
         });
     }
 
@@ -1317,7 +1316,7 @@ pub async fn handle_session_work_items_route(
         };
         let input = match parse_transition_work_item_input(&body) {
             Ok(inp) => inp,
-            Err(err) => return Some(db_error_response(err, &b1)),
+            Err(err) => return Some(ctx.db_error(err)),
         };
         let sid_write = sid.clone();
         let iid = crate::auth::try_decode_uri_component(raw_item_id);
@@ -1347,7 +1346,7 @@ pub async fn handle_session_work_items_route(
                 ctx.csp_host,
                 ctx.skip_csp,
             ),
-            Err(err) => db_error_response(err, &b1),
+            Err(err) => ctx.db_error(err),
         });
     }
 
@@ -2412,11 +2411,11 @@ mod tests {
             )
             .expect("create session");
 
-        let state = std::sync::Arc::new(super::Batch3State::default());
+        let state = std::sync::Arc::new(crate::routes_batch3::Batch3State::default());
         let none_when_no_listener = super::maybe_prepare_session_work_items_mcp(
             &db,
             &dir,
-            &state,
+            &state.session,
             &sess.id,
             None,
             SupportedProvider::Claude,
@@ -2437,7 +2436,7 @@ mod tests {
         let claude_active = super::maybe_prepare_session_work_items_mcp(
             &db,
             &dir,
-            &state,
+            &state.session,
             &sess.id,
             None,
             SupportedProvider::Claude,
@@ -2561,7 +2560,7 @@ mod tests {
         let codex_active = super::maybe_prepare_session_work_items_mcp(
             &db,
             &dir,
-            &state,
+            &state.session,
             &sess.id,
             None,
             SupportedProvider::Codex,
@@ -2627,7 +2626,7 @@ mod tests {
         let agy_active = super::maybe_prepare_session_work_items_mcp(
             &db,
             &dir,
-            &state,
+            &state.session,
             &sess.id,
             None,
             SupportedProvider::Agy,

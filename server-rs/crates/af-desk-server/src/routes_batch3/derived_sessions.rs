@@ -1163,7 +1163,7 @@ async fn run_handoff_or_review(
             );
             let exec = crate::utility_model::make_utility_executor(
                 Arc::clone(ctx.db),
-                Arc::clone(ctx.state),
+                Arc::clone(&ctx.state.session),
                 ctx.data_dir.to_path_buf(),
             );
             crate::utility_model::resolve_handoff_summary_with_executor(
@@ -1396,7 +1396,7 @@ async fn run_handoff_or_review(
         crate::session_runner::spawn_session_turn_with_provenance(
             SpawnTurnParams {
                 db: Arc::clone(ctx.db),
-                state: Arc::clone(ctx.state),
+                state: Arc::clone(&ctx.state.session),
                 realtime: Arc::clone(ctx.realtime),
                 data_dir: ctx.data_dir.to_path_buf(),
                 session: created.clone(),

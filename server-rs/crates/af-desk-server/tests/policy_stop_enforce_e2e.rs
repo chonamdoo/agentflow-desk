@@ -517,7 +517,8 @@ async fn estop_sweep_interrupts_running_desk_turns_and_leaves_af_bound_sessions_
         .as_ref()
         .expect("server")
         .batch3_state()
-        .session.active_turns
+        .session
+        .active_turns
         .lock()
         .expect("active_turns lock")
         .get(&af_sess.id)
@@ -568,7 +569,8 @@ async fn estop_sweep_interrupts_running_desk_turns_and_leaves_af_bound_sessions_
         .as_ref()
         .expect("server")
         .batch3_state()
-        .session.active_turns
+        .session
+        .active_turns
         .lock()
         .expect("lock")
         .contains_key(&af_sess.id);
@@ -736,7 +738,7 @@ async fn d1_d2_owner_decisions_delegate_boot_hold_disabled_automation_and_dry_ru
     let srv_state = fx.srv.as_ref().expect("server").state();
     let rt = AutomationRuntime {
         db: Arc::clone(srv_state.db.as_ref().expect("db")),
-        state: Arc::clone(&srv_state.batch3_state),
+        state: Arc::clone(&srv_state.batch3_state.session),
         realtime: Arc::clone(&srv_state.batch4_state),
         data_dir: srv_state.data_dir.clone().expect("data_dir"),
     };
@@ -2269,7 +2271,8 @@ mod c19_estop_hold_resume {
         db.set_estop(false).expect("estop off");
         srv.state
             .batch3_state
-            .session.tool_approvals
+            .session
+            .tool_approvals
             .notify_decided(&created.approval_id);
 
         let verdict = req_task.await.expect("join request_approval");
@@ -2841,10 +2844,13 @@ mod c19_estop_hold_resume {
         })
         .expect("install cleanup failure trigger");
 
-        let sweep_err =
-            activate_estop_and_sweep(&db, &srv.state.batch3_state, &srv.state.batch4_state)
-                .await
-                .expect_err("post-commit cleanup failure must still surface Err");
+        let sweep_err = activate_estop_and_sweep(
+            &db,
+            &srv.state.batch3_state.session,
+            &srv.state.batch4_state,
+        )
+        .await
+        .expect_err("post-commit cleanup failure must still surface Err");
         assert!(format!("{sweep_err}").contains("injected_post_commit_cleanup_failure"));
 
         let (estop_after, _, epoch_after) = db.get_estop_state().expect("estop after");

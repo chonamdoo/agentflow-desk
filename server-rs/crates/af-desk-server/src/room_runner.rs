@@ -40,7 +40,7 @@ use crate::providers::{
     ProfileDirEnv, SupportedProvider, TurnInstructions, TurnRequest,
 };
 use crate::routes_batch1::run_db;
-use crate::routes_batch3::{ActiveRoomRunHandle, Batch3State};
+use crate::runtime_state::{ActiveRoomRunHandle, BotRuntimeState};
 use crate::session_runner::{
     CliProgressSignal, CliTurnError, CliUsageSnapshot, FileEvidenceSink, ToolProfile,
     UsagePersistenceTarget, UsageSnapshotSink, compute_static_prefix_sha256,
@@ -59,7 +59,7 @@ const MAX_EXECUTION_HOPS: usize = PIPELINE_MAX_HOPS as usize;
 #[derive(Clone)]
 pub struct RoomRunnerRuntime {
     pub db: Arc<DeskDb>,
-    pub state: Arc<Batch3State>,
+    pub state: Arc<BotRuntimeState>,
     pub realtime: Arc<Batch4State>,
     pub data_dir: PathBuf,
 }
@@ -88,7 +88,7 @@ pub struct RoomRunRequest {
 }
 
 struct ActiveRoomRunGuard {
-    state: Arc<Batch3State>,
+    state: Arc<BotRuntimeState>,
     room_id: String,
     run_id: String,
     _activity_tx: tokio::sync::watch::Sender<u64>,
@@ -98,7 +98,6 @@ impl Drop for ActiveRoomRunGuard {
     fn drop(&mut self) {
         let mut guard = self
             .state
-            .bot
             .active_room_runs
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -112,9 +111,8 @@ impl Drop for ActiveRoomRunGuard {
 }
 
 /// Returns true if a background multi-bot execution task is currently active for `room_id`.
-pub fn has_active_room_run(state: &Batch3State, room_id: &str) -> bool {
+pub fn has_active_room_run(state: &BotRuntimeState, room_id: &str) -> bool {
     state
-        .bot
         .active_room_runs
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -124,13 +122,12 @@ pub fn has_active_room_run(state: &Batch3State, room_id: &str) -> bool {
 /// Returns true if `room_id` has an active room turn running, awaiting any post-`COMPLETED` runner teardown.
 pub async fn has_blocking_active_room_run(
     db: &Arc<DeskDb>,
-    state: &Batch3State,
+    state: &BotRuntimeState,
     room_id: &str,
 ) -> bool {
     loop {
         let mut rx = {
             let guard = state
-                .bot
                 .active_room_runs
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -153,9 +150,8 @@ pub async fn has_blocking_active_room_run(
 }
 
 /// Cancels any currently running multi-bot execution task for `room_id`.
-pub fn cancel_active_room_run(state: &Batch3State, room_id: &str) -> bool {
+pub fn cancel_active_room_run(state: &BotRuntimeState, room_id: &str) -> bool {
     let mut guard = state
-        .bot
         .active_room_runs
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -168,7 +164,7 @@ pub fn cancel_active_room_run(state: &Batch3State, room_id: &str) -> bool {
 
 pub(crate) fn halt_active_room_run(
     db: &DeskDb,
-    state: &Batch3State,
+    state: &BotRuntimeState,
     room_id: &str,
     body: &Value,
 ) -> Result<Value, af_desk_db::DbError> {
@@ -197,7 +193,6 @@ pub(crate) fn spawn_room_run_with_queue(
     {
         let mut guard = runtime
             .state
-            .bot
             .active_room_runs
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -1846,9 +1841,13 @@ async fn resolve_room_account_env(
     let auth_generation = resolved.auth_generation;
     let mut env = resolved.env.env;
     if provider.descriptor().account_env.profile_dir == ProfileDirEnv::AgyHome {
-        for (k, v) in
-            resolve_agy_env_for_session(&runtime.state, &runtime.db, &runtime.data_dir, account_id)
-                .await
+        for (k, v) in resolve_agy_env_for_session(
+            &runtime.state.env,
+            &runtime.db,
+            &runtime.data_dir,
+            account_id,
+        )
+        .await
         {
             env.entry(k).or_insert(v);
         }
@@ -2541,9 +2540,7 @@ async fn run_room_cli_pass(
                                     || tool_profile_for_bot(bot) == tool_profile)
                         },
                         |principal| {
-                            crate::routes_batch3::bots_platform::current_room_owner(
-                                &state.bot, &room_id, principal,
-                            )
+                            crate::runtime_state::current_room_owner(&state, &room_id, principal)
                         },
                     )
                 })
@@ -3022,7 +3019,8 @@ async fn execute_single_room_bot_cli(
         }
     };
     let room_cwd_kind = crate::workspace_isolation::classify_executed_cwd(&room_cwd);
-    let cli = match ProviderCli::resolve(&runtime.state, provider, &runtime.data_dir, &room_cwd) {
+    let cli = match ProviderCli::resolve(&runtime.state.env, provider, &runtime.data_dir, &room_cwd)
+    {
         Ok(cli) => cli,
         Err(err) => {
             return TurnExecutionResult::Failed(BotTurnFailure::new(
@@ -3800,7 +3798,7 @@ async fn run_room_deep_drill_entry_pass1(
         };
     };
     let room_cwd_kind = crate::workspace_isolation::classify_executed_cwd(&room_cwd);
-    let Ok(cli) = ProviderCli::resolve(&runtime.state, provider, &runtime.data_dir, &room_cwd)
+    let Ok(cli) = ProviderCli::resolve(&runtime.state.env, provider, &runtime.data_dir, &room_cwd)
     else {
         return DeepDrillEntryOutcome::Completed {
             rewritten_prompt: None,
@@ -4859,7 +4857,7 @@ async fn execute_room_chain(
                     crate::triangulation::spawn_auto_room_card_triangulation(
                         crate::triangulation::AutoRoomTriangulationRequest {
                             db: Arc::clone(&runtime.db),
-                            state: Arc::clone(&runtime.state),
+                            state: Arc::clone(&runtime.state.env),
                             realtime: Arc::clone(&runtime.realtime),
                             data_dir: runtime.data_dir.clone(),
                             room_id: req.room_id.clone(),
@@ -5036,8 +5034,8 @@ async fn execute_room_chain(
                         let state = Arc::clone(&runtime.state);
                         if let Ok(Some((queued_item, reopened))) = run_db(&runtime.db, move |db| {
                             db.pop_verified_room_queue(&rid_queue, |principal| {
-                                crate::routes_batch3::bots_platform::current_room_owner(
-                                    &state.bot, &rid_queue, principal,
+                                crate::runtime_state::current_room_owner(
+                                    &state, &rid_queue, principal,
                                 )
                             })
                         })
@@ -5757,7 +5755,7 @@ mod tests {
             .to_string();
         let runtime = RoomRunnerRuntime {
             db: Arc::clone(&db),
-            state: Arc::new(Batch3State::default()),
+            state: Arc::clone(&crate::routes_batch3::Batch3State::default().bot),
             realtime: Arc::new(Batch4State::default()),
             data_dir: dir.clone(),
         };
@@ -5956,7 +5954,7 @@ mod tests {
         let db = Arc::new(DeskDb::open_in_memory(Some(&migrations)).expect("db"));
         let runtime = RoomRunnerRuntime {
             db,
-            state: Arc::new(Batch3State::default()),
+            state: Arc::clone(&crate::routes_batch3::Batch3State::default().bot),
             realtime: Arc::new(Batch4State::default()),
             data_dir: dir.clone(),
         };
@@ -6147,7 +6145,7 @@ mod tests {
 
         let runtime = RoomRunnerRuntime {
             db,
-            state: Arc::new(Batch3State::default()),
+            state: Arc::clone(&crate::routes_batch3::Batch3State::default().bot),
             realtime: Arc::new(Batch4State::default()),
             data_dir: dir.clone(),
         };
@@ -7526,7 +7524,7 @@ mod tests {
         let db = DeskDb::open_in_memory(Some(&migrations)).unwrap();
         db.create_or_upsert_p4_room(&json!({"roomId":"room"}))
             .unwrap();
-        let state = Batch3State::default();
+        let state = crate::routes_batch3::Batch3State::default();
         let (_activity, activity_rx) = tokio::sync::watch::channel(0u64);
         let (cancel_tx, mut cancelled) = oneshot::channel();
         state.bot.active_room_runs.lock().unwrap().insert(
@@ -7537,7 +7535,7 @@ mod tests {
                 activity_rx,
             },
         );
-        let rejected = halt_active_room_run(&db, &state, "room", &json!({"turnSeq":-1}));
+        let rejected = halt_active_room_run(&db, &state.bot, "room", &json!({"turnSeq":-1}));
         assert!(matches!(
             rejected,
             Err(af_desk_db::DbError::Conflict {
@@ -7549,10 +7547,10 @@ mod tests {
             cancelled.try_recv(),
             Err(oneshot::error::TryRecvError::Empty)
         ));
-        let halted = halt_active_room_run(&db, &state, "room", &json!({})).unwrap();
+        let halted = halt_active_room_run(&db, &state.bot, "room", &json!({})).unwrap();
         assert_eq!(halted["state"], "HALTED_LOOP");
         assert_eq!(cancelled.try_recv(), Ok(()));
-        assert!(!has_active_room_run(&state, "room"));
+        assert!(!has_active_room_run(&state.bot, "room"));
     }
 
     #[tokio::test]
@@ -7577,8 +7575,8 @@ mod tests {
         }))
         .expect("create room");
 
-        let state = Arc::new(Batch3State::default());
-        assert!(!has_blocking_active_room_run(&db, &state, "room-race-1").await);
+        let state = Arc::new(crate::routes_batch3::Batch3State::default());
+        assert!(!has_blocking_active_room_run(&db, &state.bot, "room-race-1").await);
 
         let (tx1, rx1) = tokio::sync::watch::channel(0u64);
         let (cancel_tx1, _cancel_rx1) = oneshot::channel();
@@ -7598,7 +7596,7 @@ mod tests {
             &json!({ "senderRole": "user", "content": "Run turn" }),
         )
         .expect("open turn");
-        assert!(has_blocking_active_room_run(&db, &state, "room-race-1").await);
+        assert!(has_blocking_active_room_run(&db, &state.bot, "room-race-1").await);
 
         db.commit_p4_room_bot_turn(&af_desk_db::rooms::RoomBotTurnCommit {
             room_id: "room-race-1".to_string(),
@@ -7622,12 +7620,12 @@ mod tests {
         let db2 = Arc::clone(&db);
         let state2 = Arc::clone(&state);
         let handle = tokio::spawn(async move {
-            has_blocking_active_room_run(&db2, &state2, "room-race-1").await
+            has_blocking_active_room_run(&db2, &state2.bot, "room-race-1").await
         });
         tokio::task::yield_now().await;
         {
             let guard = ActiveRoomRunGuard {
-                state: Arc::clone(&state),
+                state: Arc::clone(&state.bot),
                 room_id: "room-race-1".to_string(),
                 run_id: "r-active".to_string(),
                 _activity_tx: tx1,
@@ -8037,7 +8035,7 @@ mod tests {
 
         let runtime = RoomRunnerRuntime {
             db: Arc::clone(&db),
-            state: Arc::new(Batch3State::default()),
+            state: Arc::clone(&crate::routes_batch3::Batch3State::default().bot),
             realtime: Arc::new(Batch4State::default()),
             data_dir: dir.clone(),
         };

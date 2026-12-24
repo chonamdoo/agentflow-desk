@@ -1660,7 +1660,7 @@ async fn handle_automations(
             let pid = storage_filter(&aliases, pid.map(str::to_owned));
             let runtime = crate::automation_engine::AutomationRuntime {
                 db: Arc::clone(ctx.db),
-                state: Arc::clone(&server_state.batch3_state),
+                state: Arc::clone(&server_state.batch3_state.session),
                 realtime: Arc::clone(&server_state.batch4_state),
                 data_dir: ctx.data_dir.to_path_buf(),
             };
@@ -1855,7 +1855,7 @@ async fn handle_automations(
             let rt = ctx.server_state.as_ref().map(|server_state| {
                 crate::automation_engine::AutomationRuntime {
                     db: Arc::clone(ctx.db),
-                    state: Arc::clone(&server_state.batch3_state),
+                    state: Arc::clone(&server_state.batch3_state.session),
                     realtime: Arc::clone(&server_state.batch4_state),
                     data_dir: ctx.data_dir.to_path_buf(),
                 }
@@ -2184,7 +2184,7 @@ async fn handle_automations(
                 if let Some(ref server_state) = ctx.server_state {
                     let runtime = crate::automation_engine::AutomationRuntime {
                         db: Arc::clone(ctx.db),
-                        state: Arc::clone(&server_state.batch3_state),
+                        state: Arc::clone(&server_state.batch3_state.session),
                         realtime: Arc::clone(&server_state.batch4_state),
                         data_dir: ctx.data_dir.to_path_buf(),
                     };

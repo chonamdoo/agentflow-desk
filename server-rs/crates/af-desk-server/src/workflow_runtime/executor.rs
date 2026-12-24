@@ -842,7 +842,7 @@ pub fn spawn_workflow_runtime(
     let make_real_runner = || {
         Arc::new(RealBotWorkflowStepRunner::new(BotChatRuntime {
             db: Arc::clone(&db),
-            state: Arc::clone(&state),
+            state: Arc::clone(&state.bot),
             realtime: Arc::clone(&realtime),
             data_dir: data_dir.clone(),
         })) as Arc<dyn WorkflowStepRunner>

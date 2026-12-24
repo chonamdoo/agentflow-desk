@@ -26,14 +26,15 @@ use crate::{
     agy_routing::{RoutingCall, RoutingToolset},
     decision_evidence::{CardEvidence, CardTriangulation, OptionClaims},
     event_hub::{Batch4State, sync_db_events_and_notify},
+    http_primitives::RouteRequest,
     providers::{
         AccountRuntimeEnv, BotRouting, IsolationScope, ProfileDirEnv, ResolvedPermission,
         SupportedProvider, TurnInstructions, TurnRequest, TurnTransport,
         drivers::{ProviderCli, TurnHandles, run_turn},
     },
-    routes_batch1::{db_error_response, run_db},
-    routes_batch3::{Batch3Context, Batch3State},
+    routes_batch1::run_db,
     routes_wave0::json_response_opts,
+    runtime_state::ExecEnvState,
     session_runner::{ToolProfile, TurnPermissionPolicy},
     workspace_isolation::{ensure_scratch_session_workspace_dir, sibling_workspace_root},
 };
@@ -43,7 +44,7 @@ const GENUI_SLOTS: [&str; 4] = ["/content/payload", "/content", "/payload", ""];
 
 pub struct AutoRoomTriangulationRequest {
     pub db: Arc<DeskDb>,
-    pub state: Arc<Batch3State>,
+    pub state: Arc<ExecEnvState>,
     pub realtime: Arc<Batch4State>,
     pub data_dir: PathBuf,
     pub room_id: String,
@@ -97,14 +98,14 @@ pub fn build_second_vote_transport(
 
 pub struct HostSecondVoteRunner {
     pub db: Arc<DeskDb>,
-    pub state: Arc<Batch3State>,
+    pub state: Arc<ExecEnvState>,
     pub data_dir: PathBuf,
     pub cwd: PathBuf,
     pub timeout: Duration,
 }
 
 impl HostSecondVoteRunner {
-    pub fn new(db: Arc<DeskDb>, state: Arc<Batch3State>, data_dir: PathBuf, cwd: PathBuf) -> Self {
+    pub fn new(db: Arc<DeskDb>, state: Arc<ExecEnvState>, data_dir: PathBuf, cwd: PathBuf) -> Self {
         Self {
             db,
             state,
@@ -229,7 +230,6 @@ impl SecondVoteRunner for HostSecondVoteRunner {
             };
             let _provider_turn_guard = self
                 .state
-                .env
                 .provider_update
                 .try_acquire_turn_guard(checker.provider)
                 .map_err(|_| {
@@ -567,7 +567,7 @@ async fn load_card_ctx(
 
 async fn plan_and_run(
     db: &Arc<DeskDb>,
-    state: &Arc<Batch3State>,
+    state: &Arc<ExecEnvState>,
     data_dir: &Path,
     input: &TriangulationCardInput,
     quota: &HostQuota,
@@ -613,11 +613,16 @@ async fn plan_and_run(
 
 type HttpErr = Box<Response<Full<Bytes>>>;
 
-fn he(ctx: &Batch3Context<'_>, st: S, code: &str, msg: &str) -> HttpErr {
+pub struct TriangulationContext<'a> {
+    pub(crate) request: RouteRequest<'a>,
+    pub(crate) env: &'a Arc<ExecEnvState>,
+}
+
+fn he(ctx: &RouteRequest<'_>, st: S, code: &str, msg: &str) -> HttpErr {
     Box::new(ctx.err(st, code, msg))
 }
 
-fn check_access(ctx: &Batch3Context<'_>) -> Result<(), HttpErr> {
+fn check_access(ctx: &RouteRequest<'_>) -> Result<(), HttpErr> {
     if !is_triangulation_owner_actor(ctx.actor) {
         let code = "subscription_owner_only_required";
         return Err(he(ctx, S::FORBIDDEN, code, "Owner required"));
@@ -630,7 +635,8 @@ fn check_access(ctx: &Batch3Context<'_>) -> Result<(), HttpErr> {
 }
 
 async fn run_manual(
-    ctx: &Batch3Context<'_>,
+    ctx: &RouteRequest<'_>,
+    env: &Arc<ExecEnvState>,
     input: &TriangulationCardInput,
     quota: &HostQuota,
 ) -> Result<CardTriangulation, HttpErr> {
@@ -638,7 +644,7 @@ async fn run_manual(
         let code = "no_proposer_recommendation";
         return Err(he(ctx, S::BAD_REQUEST, code, "No recommendation"));
     }
-    plan_and_run(ctx.db, ctx.state, ctx.data_dir, input, quota, true)
+    plan_and_run(ctx.db, env, ctx.data_dir, input, quota, true)
         .await
         .ok_or_else(|| he(ctx, S::CONFLICT, "triangulation_unavailable", "Unavailable"))
 }
@@ -687,7 +693,7 @@ pub fn spawn_auto_room_card_triangulation(req: AutoRoomTriangulationRequest) {
 fn check_room_card_pending(
     room: &Value,
     card: &Value,
-    ctx: &Batch3Context<'_>,
+    ctx: &RouteRequest<'_>,
 ) -> Result<(), HttpErr> {
     if room["state"].as_str() == Some("ARCHIVED") {
         return Err(he(ctx, S::CONFLICT, "room_archived", "Archived"));
@@ -706,15 +712,15 @@ fn check_room_card_pending(
 pub async fn handle_room_card_triangulate(
     room_id: &str,
     card_id: &str,
-    ctx: &Batch3Context<'_>,
+    context: &TriangulationContext<'_>,
 ) -> Response<Full<Bytes>> {
+    let TriangulationContext { request: ctx, env } = context;
     if let Err(resp) = check_access(ctx) {
         return *resp;
     }
-    let b1 = ctx.as_batch1();
     let ld = match load_card_ctx(ctx.db, room_id, card_id, None).await {
         Ok(v) => v,
-        Err(err) => return db_error_response(err, &b1),
+        Err(err) => return ctx.db_error(err),
     };
     if let Err(resp) = check_room_card_pending(&ld.room, &ld.card, ctx) {
         return *resp;
@@ -722,7 +728,7 @@ pub async fn handle_room_card_triangulate(
     let Some(input) = extract_room_card_input(&ld.card, ld.proposer, ld.repo_root) else {
         return ctx.err(S::BAD_REQUEST, "invalid_card_options", "Invalid options");
     };
-    let tri = match run_manual(ctx, &input, &ld.quota).await {
+    let tri = match run_manual(ctx, env, &input, &ld.quota).await {
         Ok(t) => t,
         Err(resp) => return *resp,
     };
@@ -754,7 +760,7 @@ pub async fn handle_room_card_triangulate(
                 .and_then(|(r, c)| check_room_card_pending(&r, &c, ctx).err().map(|b| *b))
                 .unwrap_or_else(|| ctx.err(S::CONFLICT, "card_already_settled", "Card not pending"))
         }
-        Err(err) => db_error_response(err, &b1),
+        Err(err) => ctx.db_error(err),
     }
 }
 
@@ -786,12 +792,12 @@ fn build_genui_ws_content(merged: &Value) -> Value {
 pub async fn handle_bot_genui_triangulate(
     bot_id: &str,
     block_id: &str,
-    ctx: &Batch3Context<'_>,
+    context: &TriangulationContext<'_>,
 ) -> Response<Full<Bytes>> {
+    let TriangulationContext { request: ctx, env } = context;
     if let Err(resp) = check_access(ctx) {
         return *resp;
     }
-    let b1 = ctx.as_batch1();
     let bid_load = bot_id.to_string();
     let blk_load = block_id.to_string();
     let snapshot = match run_db(ctx.db, move |d| {
@@ -812,7 +818,7 @@ pub async fn handle_bot_genui_triangulate(
     .await
     {
         Ok(v) => v,
-        Err(err) => return db_error_response(err, &b1),
+        Err(err) => return ctx.db_error(err),
     };
     let bid_db = bot_id.to_string();
     let pid = genui_block_project_id(&snapshot);
@@ -833,12 +839,12 @@ pub async fn handle_bot_genui_triangulate(
     .await;
     let (quota, repo_root, proposer) = match loaded {
         Ok(v) => v,
-        Err(err) => return db_error_response(err, &b1),
+        Err(err) => return ctx.db_error(err),
     };
     let Some(input) = extract_genui_block_input(&snapshot, proposer, repo_root) else {
         return ctx.err(S::BAD_REQUEST, "invalid_genui_block", "No decision options");
     };
-    let tri = match run_manual(ctx, &input, &quota).await {
+    let tri = match run_manual(ctx, env, &input, &quota).await {
         Ok(t) => t,
         Err(resp) => return *resp,
     };
@@ -853,7 +859,7 @@ pub async fn handle_bot_genui_triangulate(
     .await
     {
         Ok(v) => v,
-        Err(err) => return db_error_response(err, &b1),
+        Err(err) => return ctx.db_error(err),
     };
     let ws_c = build_genui_ws_content(&merged);
     let ws_p = json!({ "blockId": block_id, "botId": bot_id, "runId": merged["runId"], "status": merged["status"].as_str().unwrap_or("open"), "content": ws_c, "updatedAt": chrono::Utc::now().to_rfc3339() });
@@ -979,13 +985,18 @@ mod tests {
         std::fs::create_dir_all(&data_dir).expect("mkdir");
         let mig = af_desk_db::test_support::migrations_dir();
         let db = Arc::new(DeskDb::open_in_memory(Some(&mig)).expect("db"));
-        let state = Arc::new(Batch3State::default());
+        let state = Arc::new(crate::routes_batch3::Batch3State::default());
         let iso = ensure_scratch_session_workspace_dir(&data_dir, "triangulation").expect("iso");
         assert!(iso.is_dir() && !iso.starts_with(std::fs::canonicalize(&data_dir).expect("c")));
         let c = pj(r#"{"prompt":"Q","optionsJson":"[{\"optionId\":\"a\",\"label\":\"A\"}]"}"#);
         let inp = extract_room_card_input(&c, None, None).expect("c");
         let san = sanitize_second_vote_input(&inp, "same_provider");
-        let runner = HostSecondVoteRunner::new(db, state, data_dir.clone(), data_dir.clone());
+        let runner = HostSecondVoteRunner::new(
+            db,
+            Arc::clone(&state.env),
+            data_dir.clone(),
+            data_dir.clone(),
+        );
         let res = runner.request_vote(&cand(P::Claude), &san).await;
         assert_eq!(res.unwrap_err(), "isolated_cwd_required");
         let _ = std::fs::remove_dir_all(sibling_workspace_root(&data_dir));

@@ -200,7 +200,7 @@ fn visible_channel_tickets(
 pub async fn handle_channel_ingress_or_status(ctx: &Batch3Context<'_>) -> Response<Full<Bytes>> {
     let b1 = ctx.as_batch1();
     let vault = resolve_vault(ctx);
-    let scope = crate::mobile_project_guard::request_read_scope(ctx);
+    let scope = crate::routes_batch3::request_read_scope(ctx);
     let res = run_db(ctx.db, move |db| {
         let connectors = visible_connectors(db, &scope)?;
         let pairings = visible_channel_pairings(db, &scope)?;
@@ -239,7 +239,7 @@ pub async fn handle_channel_tickets(
     let b1 = ctx.as_batch1();
     if sub == "/tickets" || sub == "/tickets/" {
         if *method == Method::GET {
-            let scope = crate::mobile_project_guard::request_read_scope(ctx);
+            let scope = crate::routes_batch3::request_read_scope(ctx);
             let res = run_db(ctx.db, move |db| visible_channel_tickets(db, &scope)).await;
             return Some(match res {
                 Ok(tickets) => json_response_opts(

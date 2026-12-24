@@ -12,8 +12,7 @@ use http_body_util::{BodyExt, Full};
 use serde_json::{Value, json};
 
 use crate::approved_recall::{
-    RecallProjectScope, RecallScope, recall_scope_for_bearer, recall_scope_for_request,
-    recall_scope_unverified,
+    RecallProjectScope, RecallScope, recall_scope_for_bearer, recall_scope_unverified,
 };
 use crate::auth::try_decode_uri_component;
 use crate::features::read_api::registry::Registry;
@@ -27,18 +26,13 @@ use crate::mobile_project_writes::{
 };
 use crate::recall_scope::REQUEST_SCOPE;
 use crate::routes_batch1::{parse_query_map, run_db};
-use crate::routes_batch2::{Batch2State, VerifiedMobileSession};
-use crate::routes_batch3::Batch3Context;
+use crate::routes_batch2::VerifiedMobileSession;
 use crate::routes_wave0::json_error_opts;
 
 pub(crate) use crate::recall_scope::read_scope;
 
 pub(crate) async fn with_request_scope<F: Future>(scope: RecallProjectScope, work: F) -> F::Output {
     REQUEST_SCOPE.scope(scope, work).await
-}
-
-pub(crate) fn request_read_scope(ctx: &Batch3Context<'_>) -> RecallProjectScope {
-    read_scope(&recall_scope_for_request(ctx))
 }
 
 pub(crate) fn mobile_session_scope(
@@ -56,6 +50,10 @@ pub(crate) fn actor_read_scope(actor: &str) -> RecallProjectScope {
     read_scope(&mobile_session_scope(actor, None, |_| None))
 }
 
+pub(crate) trait DeviceTokens: Sync {
+    fn verify_cds_token(&self, token: &str) -> Option<VerifiedMobileSession>;
+}
+
 pub(crate) struct GuardedRequest<'a> {
     pub parts: &'a Parts,
     pub path: &'a str,
@@ -63,7 +61,7 @@ pub(crate) struct GuardedRequest<'a> {
     pub actor: &'a str,
     pub handler_bearer: Option<&'a str>,
     pub db: Option<&'a Arc<DeskDb>>,
-    pub b2: &'a Batch2State,
+    pub b2: &'a dyn DeviceTokens,
     pub data_dir: Option<&'a Path>,
     pub starts_held: bool,
     pub csp_host: Option<&'a str>,
@@ -118,7 +116,7 @@ fn pass(
     })
 }
 
-pub(crate) fn is_project_scoped(parts: &Parts, actor: &str, b2: &Batch2State) -> bool {
+pub(crate) fn is_project_scoped(parts: &Parts, actor: &str, b2: &dyn DeviceTokens) -> bool {
     let presented = crate::auth::presented_bearer(parts);
     mobile_session_scope(actor, presented.as_deref(), |token| {
         b2.verify_cds_token(token)

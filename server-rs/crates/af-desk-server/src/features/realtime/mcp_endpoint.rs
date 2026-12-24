@@ -1570,7 +1570,7 @@ async fn handle_tool_call(
             Ok(Some(flag)) => {
                 mutated = true;
                 let res = if flag {
-                    crate::policy_shadow::activate_estop_and_sweep(ctx.db, ctx.batch3, ctx.realtime)
+                    crate::policy_shadow::activate_estop_and_sweep(ctx.db, &ctx.batch3.session, ctx.realtime)
                         .await
                 } else {
                     let r = run_db(ctx.db, move |db| db.set_estop(false)).await;

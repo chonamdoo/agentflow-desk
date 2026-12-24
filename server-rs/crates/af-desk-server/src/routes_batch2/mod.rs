@@ -193,6 +193,18 @@ impl Drop for AccountLogoutInProgressGuard {
     }
 }
 
+impl crate::mobile_project_guard::DeviceTokens for Batch2State {
+    fn verify_cds_token(&self, token: &str) -> Option<VerifiedMobileSession> {
+        Batch2State::verify_cds_token(self, token)
+    }
+}
+
+impl crate::project_materials::MaterialGuardHost for Batch2State {
+    fn is_material_ref_guard_test_disabled(&self) -> bool {
+        Batch2State::is_material_ref_guard_test_disabled(self)
+    }
+}
+
 impl crate::runtime_state::RoomDeviceRoster for Batch2State {
     fn has_room_mobile_sender(&self, valid: &dyn Fn(&str) -> bool) -> bool {
         self.has_mobile_sender(valid)

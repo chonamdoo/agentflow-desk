@@ -23,11 +23,12 @@ use crate::bot_chat_runner::{
 };
 use crate::event_hub::{Batch4State, sync_db_events_and_notify};
 use crate::factory::github_gh::GhCli;
+use crate::http_primitives::RouteRequest;
 use crate::lsp_manager::LspManager;
 use crate::power_gate::{BeforeDeliveryGate, PowerGate};
-use crate::routes_batch1::{db_error_response, parse_query_map, run_db};
-use crate::routes_batch3::{Batch3Context, Batch3State};
+use crate::routes_batch1::{parse_query_map, run_db};
 use crate::routes_wave0::{json_error_opts, json_response_opts};
+use crate::runtime_state::BotRuntimeState;
 use crate::worktree_identity::WorktreeIdentity;
 use crate::worktree_retirement::{
     SessionCleanupIntent, SessionWorktreeCleanup, WorktreeRetirement,
@@ -1500,7 +1501,8 @@ pub(crate) fn build_schedule_calendar(
 /// Handles `GET /api/schedules/calendar` behind the standard API authentication gate.
 pub async fn handle_calendar_route(
     method: &Method,
-    ctx: &Batch3Context<'_>,
+    ctx: &RouteRequest<'_>,
+    read_scope: &(dyn Fn() -> crate::approved_recall::RecallProjectScope + Sync),
 ) -> Option<Response<Full<Bytes>>> {
     if *method != Method::GET {
         return None;
@@ -1548,12 +1550,11 @@ pub async fn handle_calendar_route(
         upcoming_limit,
         now_ms,
     };
-    let scope = crate::mobile_project_guard::request_read_scope(ctx);
-    let b1 = ctx.as_batch1();
+    let scope = read_scope();
     let res = run_db(ctx.db, move |db| build_schedule_calendar(db, query, &scope)).await;
     Some(match res {
         Ok(payload) => json_response_opts(StatusCode::OK, &payload, ctx.csp_host, ctx.skip_csp),
-        Err(err) => db_error_response(err, &b1),
+        Err(err) => ctx.db_error(err),
     })
 }
 
@@ -2055,7 +2056,7 @@ fn derive_title_and_prompt(original: &str, cleaned: &str) -> (String, String) {
 /// Handles `POST /api/schedules/parse` to convert a natural-language schedule sentence into routine fields.
 pub async fn handle_parse_schedule_route(
     method: &Method,
-    ctx: &Batch3Context<'_>,
+    ctx: &RouteRequest<'_>,
 ) -> Option<Response<Full<Bytes>>> {
     if *method != Method::POST {
         return None;
@@ -3735,14 +3736,13 @@ async fn wait_for_queued_routine_promotion(
 }
 
 struct ActiveRoutineRunGuard {
-    state: Arc<crate::routes_batch3::Batch3State>,
+    state: Arc<BotRuntimeState>,
     run_id: String,
 }
 
 impl ActiveRoutineRunGuard {
-    fn try_register(state: &Arc<crate::routes_batch3::Batch3State>, run_id: &str) -> Option<Self> {
+    fn try_register(state: &Arc<BotRuntimeState>, run_id: &str) -> Option<Self> {
         let inserted = state
-            .bot
             .active_routine_run_ids
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -3757,7 +3757,6 @@ impl ActiveRoutineRunGuard {
 impl Drop for ActiveRoutineRunGuard {
     fn drop(&mut self) {
         self.state
-            .bot
             .active_routine_run_ids
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -3950,7 +3949,6 @@ pub async fn run_routine_scheduler_tick(
     }
     let live_ids: std::collections::HashSet<String> = runtime
         .state
-        .bot
         .active_routine_run_ids
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -4404,7 +4402,7 @@ impl WorktreeCleanupTimer {
 
 pub fn spawn_routine_scheduler(
     db: Arc<DeskDb>,
-    state: Arc<Batch3State>,
+    state: Arc<BotRuntimeState>,
     realtime: Arc<Batch4State>,
     data_dir: PathBuf,
     power_gate: Arc<PowerGate>,
@@ -4489,12 +4487,12 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        ActiveRoutineRunGuard, Batch3State, Batch4State, BotChatRuntime, ParsedCron,
-        ScheduleCalendarQuery, WORKTREE_CLEANUP_INTERVAL_MS, WorktreeCleanupTimer,
-        build_schedule_calendar, dispatch_bot_routine_run, expand_routine_occurrences,
-        format_schedule_summary, parse_natural_language_schedule, resolve_timezone_offset,
-        select_due_slots,
+        ActiveRoutineRunGuard, Batch4State, BotChatRuntime, ParsedCron, ScheduleCalendarQuery,
+        WORKTREE_CLEANUP_INTERVAL_MS, WorktreeCleanupTimer, build_schedule_calendar,
+        dispatch_bot_routine_run, expand_routine_occurrences, format_schedule_summary,
+        parse_natural_language_schedule, resolve_timezone_offset, select_due_slots,
     };
+    use crate::routes_batch3::Batch3State;
 
     #[tokio::test]
     async fn worktree_retirement_sweep_waits_for_the_running_one_and_starts_after_it() {
@@ -4876,7 +4874,7 @@ mod tests {
 
         let runtime = BotChatRuntime {
             db: Arc::clone(&db),
-            state: Arc::clone(&state),
+            state: Arc::clone(&state.bot),
             realtime: Arc::clone(&realtime),
             data_dir: dir.clone(),
         };
@@ -5024,7 +5022,7 @@ mod tests {
 
         let runtime = BotChatRuntime {
             db: Arc::clone(&db),
-            state: Arc::clone(&state),
+            state: Arc::clone(&state.bot),
             realtime: Arc::clone(&realtime),
             data_dir: dir.clone(),
         };
@@ -5228,7 +5226,7 @@ mod tests {
 
         let runtime = BotChatRuntime {
             db: Arc::clone(&db),
-            state: Arc::clone(&state),
+            state: Arc::clone(&state.bot),
             realtime: Arc::clone(&realtime),
             data_dir: dir.clone(),
         };
@@ -5679,7 +5677,7 @@ mod tests {
 
         let tick_runtime = BotChatRuntime {
             db: Arc::clone(&db),
-            state: Arc::clone(&state),
+            state: Arc::clone(&state.bot),
             realtime: Arc::clone(&realtime),
             data_dir: dir.clone(),
         };
@@ -5750,7 +5748,7 @@ mod tests {
         fake.bump_epoch();
         let runtime = BotChatRuntime {
             db: Arc::clone(&db),
-            state: Arc::clone(&state),
+            state: Arc::clone(&state.bot),
             realtime: Arc::clone(&realtime),
             data_dir: dir.clone(),
         };
@@ -6108,12 +6106,13 @@ mod tests {
         db.patch_bot_routine(&bot_id, "rt-pause-cancel", &json!({ "paused": true }))
             .expect("pause routine");
 
-        let guard1 = ActiveRoutineRunGuard::try_register(&state, &r2_id).expect("register guard1");
+        let guard1 =
+            ActiveRoutineRunGuard::try_register(&state.bot, &r2_id).expect("register guard1");
         execute_dispatched_routine_run(
             DispatchedRoutineRun {
                 runtime: BotChatRuntime {
                     db: Arc::clone(&db),
-                    state: Arc::clone(&state),
+                    state: Arc::clone(&state.bot),
                     realtime: Arc::clone(&realtime),
                     data_dir: dir.clone(),
                 },
@@ -6158,12 +6157,13 @@ mod tests {
         assert_eq!(fake.stats().active_holds, 1);
         db.archive_bot(&bot_id).expect("archive bot");
 
-        let guard2 = ActiveRoutineRunGuard::try_register(&state, &r3_id).expect("register guard2");
+        let guard2 =
+            ActiveRoutineRunGuard::try_register(&state.bot, &r3_id).expect("register guard2");
         let wait_fut = execute_dispatched_routine_run(
             DispatchedRoutineRun {
                 runtime: BotChatRuntime {
                     db: Arc::clone(&db),
-                    state: Arc::clone(&state),
+                    state: Arc::clone(&state.bot),
                     realtime: Arc::clone(&realtime),
                     data_dir: dir.clone(),
                 },
@@ -6437,7 +6437,7 @@ mod tests {
         let (_tx, rx) = watch::channel(false);
         let runtime = BotChatRuntime {
             db: Arc::clone(&db),
-            state: Arc::clone(&state),
+            state: Arc::clone(&state.bot),
             realtime: Arc::clone(&realtime),
             data_dir: dir.clone(),
         };

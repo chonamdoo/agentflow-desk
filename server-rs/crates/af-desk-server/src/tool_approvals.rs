@@ -21,10 +21,10 @@ use tokio::sync::{oneshot, watch};
 
 use crate::auth::try_decode_uri_component;
 use crate::event_hub::{Batch4State, sync_db_events_and_notify};
+use crate::http_primitives::RouteRequest;
 use crate::http_primitives::db_error_response_opts;
 use crate::providers::SupportedProvider;
 use crate::routes_batch1::{parse_query_map, run_db};
-use crate::routes_batch3::Batch3Context;
 use crate::routes_wave0::json_response_opts;
 pub use crate::turn_control_wire::{
     CLAUDE_ASK_USER_QUESTION_TOOL, CLAUDE_SUPERVISED_ASK_TOOLS, ClaudeCanUseToolRequest,
@@ -1525,10 +1525,12 @@ fn list_approvals(
 pub async fn handle_route(
     method: &Method,
     trimmed: &str,
-    ctx: &Batch3Context<'_>,
+    ctx: &RouteRequest<'_>,
+    broker: &Arc<ToolApprovalBroker>,
+    read_scope: &(dyn Fn() -> crate::approved_recall::RecallProjectScope + Sync),
 ) -> Option<Response<Full<Bytes>>> {
     if *method == Method::GET && trimmed == "/tool-approvals" {
-        let scope = crate::mobile_project_guard::request_read_scope(ctx);
+        let scope = read_scope();
         let q = parse_query_map(ctx.raw_query);
         let session_filter = q
             .get("sessionId")
@@ -1543,7 +1545,7 @@ pub async fn handle_route(
             .filter(|s| !s.is_empty())
             .map(ToString::to_string)
             .or_else(|| Some(TOOL_APPROVAL_STATUS_PENDING.to_string()));
-        let broker = Arc::clone(&ctx.state.session.tool_approvals);
+        let broker = Arc::clone(broker);
         let res = run_db(ctx.db, move |d| {
             list_approvals(
                 d,
@@ -1577,7 +1579,7 @@ pub async fn handle_route(
                 "Invalid approval id",
             ));
         }
-        return Some(handle_decision(None, &approval_id, ctx).await);
+        return Some(handle_decision(None, &approval_id, ctx, broker).await);
     }
 
     if let Some(rest) = trimmed.strip_prefix("/sessions/") {
@@ -1600,7 +1602,7 @@ pub async fn handle_route(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(ToString::to_string);
-            let broker = Arc::clone(&ctx.state.session.tool_approvals);
+            let broker = Arc::clone(broker);
             let res = run_db(ctx.db, move |d| {
                 list_approvals(
                     d,
@@ -1636,7 +1638,7 @@ pub async fn handle_route(
                     "Invalid session or approval id",
                 ));
             }
-            return Some(handle_decision(Some(&session_id), &approval_id, ctx).await);
+            return Some(handle_decision(Some(&session_id), &approval_id, ctx, broker).await);
         }
     }
 
@@ -1646,7 +1648,8 @@ pub async fn handle_route(
 async fn handle_decision(
     expected_session_id: Option<&str>,
     approval_id: &str,
-    ctx: &Batch3Context<'_>,
+    ctx: &RouteRequest<'_>,
+    broker: &Arc<ToolApprovalBroker>,
 ) -> Response<Full<Bytes>> {
     if !is_desktop_owner_actor(ctx.actor) && !is_mobile_standard_actor(ctx.actor) {
         return ctx.err(
@@ -1770,10 +1773,7 @@ async fn handle_decision(
     };
 
     sync_db_events_and_notify(ctx.db, ctx.realtime).await;
-    ctx.state
-        .session
-        .tool_approvals
-        .notify_decided(&decided.approval_id);
+    broker.notify_decided(&decided.approval_id);
     json_response_opts(
         StatusCode::OK,
         &json!({ "approval": decided }),
