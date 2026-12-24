@@ -30,11 +30,11 @@ use crate::oncall_repro::is_owner_approval_actor;
 use crate::routes_batch1::{db_error_response, run_db};
 use crate::routes_batch2::Batch2State;
 use crate::routes_batch2::network_mobile_config::{read_network_json, sanitize_network_response};
-use crate::routes_batch3::Batch3Context;
 use crate::routes_batch3::channels_ops::{BotTicketOp, handle_bot_ticket_route};
 use crate::routes_batch3::mobile_crypto::{
     is_valid_p256_spki_b64, sign_jwt_es256, sign_jwt_rs256, verify_p256_der_signature,
 };
+use crate::routes_batch3::{Batch3Context, skill_script_approvals};
 use crate::routes_wave0::json_response_opts;
 
 pub mod crypto {
@@ -866,7 +866,18 @@ pub fn spawn_push_dispatcher(
                             {
                                 let cfg = parity.push_config();
                                 if cfg.is_any_configured() {
-                                    let phones = phones_for_approval(&db, &b2, approval_id).await;
+                                    let in_scope = skill_script_approvals::phones_in_scope(
+                                        &db,
+                                        &b2,
+                                        approval_id,
+                                    )
+                                    .await;
+                                    let phones: HashSet<String> =
+                                        phones_for_approval(&db, &b2, approval_id)
+                                            .await
+                                            .intersection(&in_scope)
+                                            .cloned()
+                                            .collect();
                                     let bot_id = event.bot_id.as_deref();
                                     let live = phones_allowed_for_bot(&db, &b2, phones, bot_id).await;
                                     let action_class = event
