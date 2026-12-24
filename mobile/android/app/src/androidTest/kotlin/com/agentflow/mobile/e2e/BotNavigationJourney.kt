@@ -15,13 +15,24 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 
 internal fun ComposeTestRule.openBotsFromDrawer() {
-    val home = hasText("홈") and isSelectable()
+    val home = hasText("대화") and isSelectable()
     waitUntil(timeoutMillis = 20_000L) { onAllNodes(home).fetchSemanticsNodes().isNotEmpty() }
     onNode(home).assertIsDisplayed().performClick()
     waitUntil(timeoutMillis = 10_000L) { onAllNodesWithTag("home-drawer-button").fetchSemanticsNodes().isNotEmpty() }
     onNodeWithTag("home-drawer-button").assertIsDisplayed().performClick()
     waitUntil(timeoutMillis = 10_000L) { onAllNodesWithTag("home-drawer-heading").fetchSemanticsNodes().isNotEmpty() }
     openDrawerBots()
+}
+
+internal fun ComposeTestRule.openNewChat(project: String) {
+    waitUntil(timeoutMillis = 20_000L) { onAllNodesWithTag("home-drawer-button").fetchSemanticsNodes().isNotEmpty() }
+    onNodeWithTag("home-drawer-button").assertIsDisplayed().performClick()
+    waitUntil(timeoutMillis = 10_000L) { onAllNodesWithTag("home-drawer-heading").fetchSemanticsNodes().isNotEmpty() }
+    val drawer = hasTestTag("mobile-menu-sheet")
+    onNode(hasText("추가 작업") and hasAnyAncestor(drawer)).performScrollTo().performClick()
+    waitForIdle()
+    onNode(hasText("$project · 담당 PM") and hasAnyAncestor(drawer)).performScrollTo().performClick()
+    waitUntil(timeoutMillis = 10_000L) { onAllNodesWithTag("home-idle-scroll").fetchSemanticsNodes().isNotEmpty() }
 }
 
 internal fun ComposeTestRule.openBotsFromProjectMenu() {

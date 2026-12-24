@@ -46,7 +46,7 @@ internal fun buildTopLevelTabSpecs(pendingConfirmCount: Int): List<TabSpec> =
         TabSpec(
             label = tab.labelKo,
             icon = when (tab) {
-                TopLevelTab.HOME -> DsIcons.TabHome
+                TopLevelTab.CHAT -> DsIcons.TabThreads
                 TopLevelTab.APPROVALS -> DsIcons.TabApprovals
                 TopLevelTab.PROJECTS -> DsIcons.TabProjects
             },
@@ -82,7 +82,7 @@ private fun ShellScaffold(
 ) {
     val tokens = AgentFlowTokens.colors
     val shellColors = remember(tokens) { tokens.mobileShell() }
-    val contentColors = if (state.tab == TopLevelTab.HOME) shellColors else tokens
+    val contentColors = if (state.tab == TopLevelTab.CHAT) shellColors else tokens
     Scaffold(
         modifier = Modifier.fillMaxSize().background(contentColors.bg).onPreviewKeyEvent { event ->
             if (event.type != KeyEventType.KeyDown || event.isAltPressed || event.isShiftPressed) return@onPreviewKeyEvent false
@@ -127,7 +127,7 @@ internal fun ShellNavigation(
     val tablet = minOf(configuration.smallestScreenWidthDp, configuration.screenWidthDp).dp >= AgentFlowDockMetrics.tabletMinWidth
     if (!state.showsTabs(tablet, splitProjects)) return
     val base = buildTopLevelTabSpecs(state.pendingConfirmCount)
-    val current = state.selectedTab?.ordinal ?: base.size
+    val current = state.tab?.ordinal ?: base.size
     AgentFlowTabBar(
         tabs = if (tablet) base + TabSpec("봇", DsIcons.TabBots) else base,
         selectedIndex = current,

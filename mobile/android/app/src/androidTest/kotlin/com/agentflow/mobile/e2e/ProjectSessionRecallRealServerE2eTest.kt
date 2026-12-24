@@ -334,11 +334,11 @@ class ProjectSessionRecallRealServerE2eTest {
         scrollToButton("완료").performTouchInput { click() }
 
         waitForText("연결됨")
-        scrollToButton("홈으로").performTouchInput { click() }
+        scrollToButton("대화로 가기").performTouchInput { click() }
     }
 
     private fun openProjectSession(projectName: String, sessionTitle: String) {
-        waitForText("홈")
+        waitForText("대화")
         val tab = SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Tab)
         composeRule.onNode(tab and hasText("프로젝트")).assertIsDisplayed().assertIsEnabled().performClick()
 

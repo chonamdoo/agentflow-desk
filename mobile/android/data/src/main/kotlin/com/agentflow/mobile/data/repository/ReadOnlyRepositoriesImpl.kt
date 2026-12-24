@@ -41,6 +41,7 @@ import com.agentflow.mobile.core.network.dto.DiffRequestDto
 import com.agentflow.mobile.core.network.dto.EmptyJsonBodyDto
 import com.agentflow.mobile.core.network.dto.HomeProjectRequestDto
 import com.agentflow.mobile.core.network.dto.HomeProjectRequestResponseDto
+import com.agentflow.mobile.core.network.dto.OpenProjectPmRequestDto
 import com.agentflow.mobile.core.network.dto.SendMessageInputDto
 import com.agentflow.mobile.core.network.dto.SendMessageRequestDto
 import com.agentflow.mobile.core.network.dto.SendMessageResponseDto
@@ -53,6 +54,7 @@ import com.agentflow.mobile.domain.repository.HomeInstructionReceipt
 import com.agentflow.mobile.domain.repository.HostConnectionRepository
 import com.agentflow.mobile.domain.repository.HostNotConnectedException
 import com.agentflow.mobile.domain.repository.IncidentRepository
+import com.agentflow.mobile.domain.repository.NewChatAccount
 import com.agentflow.mobile.domain.repository.NotificationReadStore
 import com.agentflow.mobile.domain.repository.ProjectSessionRepository
 import com.agentflow.mobile.domain.repository.QuickInstructionRepository
@@ -444,6 +446,36 @@ class QuickInstructionRepositoryImpl @Inject constructor(
         )
     }
 
+    override suspend fun startProjectChat(
+        projectId: String,
+        text: String,
+        attachments: List<com.agentflow.mobile.core.model.ChatAttachmentDraft>,
+        account: NewChatAccount?,
+        onCreated: () -> Unit,
+    ): Result<String> = runSuspendCatching {
+        requireWritableHost(hostRepository)
+        require(text.isNotBlank() || attachments.isNotEmpty()) { "메시지를 입력하세요" }
+        val computer = registry.snapshot()
+        val response = api.openProjectPm(projectId, OpenProjectPmRequestDto(account?.provider, account?.accountId), computer)
+        if (response.code() == 401) throw UnauthorizedSessionException()
+        val session = response.body()?.session
+        if (!response.isSuccessful || session == null) {
+            val err = parseApiError(response.errorBody()?.string())
+            throw IllegalStateException(
+                err?.message?.takeIf { it.isNotBlank() }
+                    ?: "프로젝트 대화를 열지 못했습니다 (HTTP ${response.code()})",
+            )
+        }
+        check(session.projectId == projectId && session.role == "pm") {
+            "열린 대화가 고른 프로젝트와 다릅니다. 새로고침한 뒤 다시 보내 주세요."
+        }
+        if ((response.body()?.seq ?: 0L) > 0L) onCreated()
+        dispatchSessionTurn(hostRepository, text, null, attachments, checkHost = false) { request ->
+            api.sendSessionMessage(session.id, request, computer)
+        }
+        session.id
+    }
+
     override suspend fun sendHomeProjectRequest(
         input: HomeProjectRequestInput,
     ): Result<HomeProjectRequestResult> = runSuspendCatching {
@@ -830,9 +862,10 @@ private suspend fun dispatchSessionTurn(
     excludeMemoryIds: List<String> = emptyList(),
     clientMessageId: String? = null,
     classifyRecallSend: Boolean = false,
+    checkHost: Boolean = true,
     call: suspend (SendMessageRequestDto) -> retrofit2.Response<SendMessageResponseDto>,
 ): SendMessageResponseDto {
-    requireWritableHost(hostRepository)
+    if (checkHost) requireWritableHost(hostRepository)
     val trimmed = text.trim()
     require(trimmed.isNotEmpty() || attachments.isNotEmpty()) { "메시지를 입력하세요" }
     val uploadAttachments = attachments

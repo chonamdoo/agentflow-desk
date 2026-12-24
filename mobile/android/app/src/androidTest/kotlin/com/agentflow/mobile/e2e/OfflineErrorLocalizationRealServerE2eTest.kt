@@ -61,7 +61,7 @@ class OfflineErrorLocalizationRealServerE2eTest {
             completeInitialPairing()
             logSafeScreen("after_pairing_home")
 
-            assertTrue("Bottom tabs must appear after pairing", waitForNode("홈", 20_000L) && waitForNode("프로젝트", 20_000L))
+            assertTrue("Bottom tabs must appear after pairing", waitForNode("대화", 20_000L) && waitForNode("프로젝트", 20_000L))
 
             composeRule.openBotsFromDrawer()
             composeRule.waitForIdle()
@@ -319,8 +319,8 @@ class OfflineErrorLocalizationRealServerE2eTest {
 
         waitForText("연결됨", timeoutMs = 15_000L)
         logSafeScreen("step5_connected")
-        waitForScrollableText("홈으로", timeoutMs = 15_000L)
-        scrollToAndClick("홈으로")
+        waitForScrollableText("대화로 가기", timeoutMs = 15_000L)
+        scrollToAndClick("대화로 가기")
         logSafeScreen("after_home_cta")
     }
 

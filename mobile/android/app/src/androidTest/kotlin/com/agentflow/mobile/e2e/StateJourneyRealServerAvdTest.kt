@@ -307,7 +307,7 @@ class StateJourneyRealServerAvdTest {
 
             assertTrue(
                 "All 3 bottom tabs must appear after pairing",
-                waitForNode("홈", 20_000L) &&
+                waitForNode("대화", 20_000L) &&
                     waitForNode("확인", 20_000L) &&
                     waitForNode("프로젝트", 20_000L),
             )
@@ -315,7 +315,7 @@ class StateJourneyRealServerAvdTest {
             assertNoPairingPromptVisible()
 
             val screen = composeRule.onRoot().fetchSemanticsNode().boundsInRoot
-            val bottomTabs = listOf("홈", "확인", "프로젝트").map { label ->
+            val bottomTabs = listOf("대화", "확인", "프로젝트").map { label ->
                 composeRule.onNode(isSelectable() and hasText(label)).assertIsDisplayed().fetchSemanticsNode().boundsInRoot
             }
             assertTrue(
@@ -407,7 +407,7 @@ class StateJourneyRealServerAvdTest {
 
             finishAllMainActivities()
             launchMainActivity(Intent(context, MainActivity::class.java))
-            assertTrue("Cold restoration must preserve paired tabs without pairing re-entry", waitForNode("홈", 20_000L))
+            assertTrue("Cold restoration must preserve paired tabs without pairing re-entry", waitForNode("대화", 20_000L))
             assertNoPairingPromptVisible()
             composeRule.openBotsFromDrawer()
             assertTrue(
@@ -539,7 +539,7 @@ class StateJourneyRealServerAvdTest {
             )
             Espresso.pressBack()
             composeRule.waitForIdle()
-            clickTab("홈")
+            clickTab("대화")
             clickTab("확인")
             assertTrue(
                 "Confirm tab must remove resolved approval 'docs.race893' and converge with real server after C17 race",
@@ -678,7 +678,7 @@ class StateJourneyRealServerAvdTest {
 
             finishAllMainActivities()
             launchMainActivity(Intent(context, MainActivity::class.java))
-            assertTrue("Relaunched app must render shell", waitForNode("홈", 20_000L))
+            assertTrue("Relaunched app must render shell", waitForNode("대화", 20_000L))
             composeRule.openBotsFromDrawer()
             val revokedUiVisible = waitForCondition(20_000L) {
                 hasAnyNodeWithText("다시 연결이 필요합니다") ||
@@ -1761,8 +1761,8 @@ class StateJourneyRealServerAvdTest {
             }
         }
         waitForText("연결됨", 15_000L)
-        waitForScrollableText("홈으로", 15_000L)
-        scrollToAndClick("홈으로")
+        waitForScrollableText("대화로 가기", 15_000L)
+        scrollToAndClick("대화로 가기")
     }
 
     private fun clickTab(label: String) {

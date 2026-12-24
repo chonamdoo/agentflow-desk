@@ -352,6 +352,7 @@ data class StopSubagentResponseDto(
 @Serializable
 data class OrchestratorSessionResponseDto(
     val session: SessionDto? = null,
+    @Serializable(with = CreatedSeqSerializer::class)
     val seq: Long = 0L,
 )
 
@@ -935,6 +936,12 @@ data class SendMessageResponseDto(
     val sessionId: String? = null,
     val plannedMemoryIds: List<String>? = null,
     val duplicate: Boolean? = null,
+)
+
+@Serializable
+data class OpenProjectPmRequestDto(
+    val provider: String? = null,
+    val accountId: String? = null,
 )
 
 @Serializable

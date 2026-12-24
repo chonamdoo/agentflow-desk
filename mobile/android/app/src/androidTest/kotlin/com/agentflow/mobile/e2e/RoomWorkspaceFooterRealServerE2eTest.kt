@@ -63,7 +63,7 @@ class RoomWorkspaceFooterRealServerE2eTest {
             completeInitialPairing()
             logSafeScreen("after_pairing_home")
 
-            waitForText("홈", timeoutMs = 20_000L)
+            waitForText("대화", timeoutMs = 20_000L)
             composeRule.openBotsFromDrawer()
             composeRule.waitForIdle()
 
@@ -305,7 +305,7 @@ class RoomWorkspaceFooterRealServerE2eTest {
 
         waitForText("연결됨", timeoutMs = 25_000L)
         logSafeScreen("step4_connected")
-        val finishButton = waitForAnyScrollableText(listOf("홈으로", "닫기"), timeoutMs = 15_000L)
+        val finishButton = waitForAnyScrollableText(listOf("대화로 가기", "닫기"), timeoutMs = 15_000L)
         scrollToAndClick(finishButton)
         logSafeScreen("after_step4_finish")
     }

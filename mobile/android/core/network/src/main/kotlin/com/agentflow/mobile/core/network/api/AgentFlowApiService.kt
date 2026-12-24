@@ -12,6 +12,7 @@ import com.agentflow.mobile.core.network.dto.BotGenUiBlocksResponseDto
 import com.agentflow.mobile.core.network.dto.GenUiSubmitRequestDto
 import com.agentflow.mobile.core.network.dto.GenUiSubmitResponseDto
 import com.agentflow.mobile.core.network.dto.MobileDevicesResponseDto
+import com.agentflow.mobile.core.network.dto.OpenProjectPmRequestDto
 import com.agentflow.mobile.core.network.dto.OrchestratorSessionResponseDto
 import com.agentflow.mobile.core.network.dto.PushTokenRemovedDto
 import com.agentflow.mobile.core.network.dto.PushTokenRequestDto
@@ -123,6 +124,7 @@ import okhttp3.RequestBody
 import okhttp3.ResponseBody
 import okio.BufferedSink
 import retrofit2.Response
+import com.agentflow.mobile.core.network.interceptor.ActiveHostEndpoint
 import com.agentflow.mobile.core.network.interceptor.HostBinding
 import retrofit2.http.Tag
 import retrofit2.http.Body
@@ -342,6 +344,7 @@ interface AgentFlowApiService {
     suspend fun sendSessionMessage(
         @Path("id") sessionId: String,
         @Body request: SendMessageRequestDto,
+        @Tag computer: ActiveHostEndpoint? = null,
     ): Response<SendMessageResponseDto>
 
     @POST("/api/sessions/{id}/interrupt")
@@ -358,6 +361,13 @@ interface AgentFlowApiService {
 
     @GET("/api/orchestration/orchestrator")
     suspend fun getOrchestratorSession(): Response<OrchestratorSessionResponseDto>
+
+    @POST("/api/orchestration/projects/{id}/pm")
+    suspend fun openProjectPm(
+        @Path("id") projectId: String,
+        @Body request: OpenProjectPmRequestDto,
+        @Tag computer: ActiveHostEndpoint? = null,
+    ): Response<OrchestratorSessionResponseDto>
 
     @POST("/api/orchestration/orchestrator/messages")
     suspend fun sendOrchestratorMessage(
