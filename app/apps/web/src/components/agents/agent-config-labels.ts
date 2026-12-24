@@ -15,7 +15,7 @@ export const SCOPE_LABELS: Record<AgentConfigScope, string> = {
 export const PROVIDER_LABELS: Record<AgentConfigProvider, string> = {
   claude: "Claude Code",
   codex: "Codex",
-  agy: "AGY",
+  agy: "Antigravity",
 };
 
 export function providerName(

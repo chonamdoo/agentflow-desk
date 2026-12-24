@@ -62,7 +62,7 @@ try {
   const added = ids.filter(id => !base.has(id));
   const setup = added.filter(id => id.startsWith("setup-"));
   const flows = added.filter(id => !id.startsWith("setup-"));
-  assert.equal(base.size, 348);
+  assert.equal(base.size, 357);
   assert.equal(new Set(ids).size, ids.length);
   assert.deepEqual(new Set(ids), new Set([...base, ...added]));
   assert.deepEqual(new Set(setup), new Set(Object.keys(setupStates).map(s => "setup-" + s)));
@@ -134,11 +134,11 @@ try {
   }));
   assert.deepEqual(errors, []);
   const total = key => counts.reduce((sum, part) => sum + part[key], 0);
-  assert.equal(total("base"), 2120);
+  assert.equal(total("base"), 2184);
   assert.equal(total("setup"), 78);
   assert.equal(total("flow"), 24);
   const count = total("base") + total("setup") + total("flow");
-  assert.equal(count, 2222);
+  assert.equal(count, 2286);
   console.log(count, "light and dark gallery routes passed");
 } finally {
   await browser.close();

@@ -1068,7 +1068,7 @@ impl LiveProgressParser {
 pub(crate) fn parse_persisted_todo_entries(item: &Value) -> Vec<NormalizedTodoEntry> {
     item.get("todos")
         .and_then(Value::as_array)
-        .map(|arr| parse_todo_entries(arr))
+        .map(parse_todo_entries)
         .unwrap_or_default()
 }
 
@@ -1144,7 +1144,7 @@ fn resolve_codex_collab_status(
     None
 }
 
-fn value_to_id(val: &Value) -> Option<String> {
+pub(super) fn value_to_id(val: &Value) -> Option<String> {
     match val {
         Value::String(s) => sanitize_id(s),
         Value::Number(n) => sanitize_id(&n.to_string()),
@@ -1190,9 +1190,11 @@ fn normalize_todo_status(raw: &str) -> NormalizedTodoStatus {
     }
 }
 
-fn parse_todo_entries(arr: &[Value]) -> Vec<NormalizedTodoEntry> {
+pub(super) fn parse_todo_entries<'a>(
+    entries: impl IntoIterator<Item = &'a Value>,
+) -> Vec<NormalizedTodoEntry> {
     let mut todos = Vec::new();
-    for entry in arr.iter().take(MAX_TODO_ENTRIES) {
+    for entry in entries.into_iter().take(MAX_TODO_ENTRIES) {
         let Some(text) = first_display_text(
             entry,
             &["text", "step", "content", "title", "subject"],
@@ -1220,7 +1222,7 @@ fn parse_todo_entries(arr: &[Value]) -> Vec<NormalizedTodoEntry> {
     todos
 }
 
-fn parse_item_status_for_event(
+pub(super) fn parse_item_status_for_event(
     event_type: &str,
     explicit_status: Option<&str>,
 ) -> NormalizedItemStatus {
