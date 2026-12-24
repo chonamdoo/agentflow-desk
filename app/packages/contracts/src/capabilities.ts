@@ -30,6 +30,7 @@ export const CapabilityId = z.enum([
   "github.pr_merge",
   "factory.set_type",
   "factory.follow_ups",
+  "factory.regression_watch",
   "images.remote_fetch",
   "images.connection_test",
   "app.self_update",
@@ -88,6 +89,7 @@ export const CapabilityId = z.enum([
   "personal_assist.reply_style",
   "providers.multi_account_login",
   "skills.sync",
+  "sessions.completion_checks",
 ]);
 export type CapabilityId = z.infer<typeof CapabilityId>;
 

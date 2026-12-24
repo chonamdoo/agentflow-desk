@@ -789,17 +789,14 @@ fn effective_parent_session_id_of(
     }
 }
 
-pub(crate) fn is_read_only_chat(forked_from: Option<&Value>) -> bool {
-    matches!(
-        forked_from
-            .and_then(|origin| origin.get("kind"))
-            .and_then(Value::as_str),
-        Some("review" | "side_chat")
-    )
+pub(crate) fn raises_read_only_chat(session: &SessionRecord, requested: Option<&str>) -> bool {
+    af_desk_db::models::is_read_only_chat(session.forked_from.as_ref())
+        && AutonomyLevel::from_str_lossy(af_desk_db::normalize_autonomy_level(requested))
+            .is_some_and(|level| level > AutonomyLevel::ReadOnly)
 }
 
 fn session_shape_cap(role: &str, plan_mode: bool, forked_from: Option<&Value>) -> AutonomyLevel {
-    if is_read_only_chat(forked_from)
+    if af_desk_db::models::is_read_only_chat(forked_from)
         || plan_mode
         || crate::session_runner::tool_profile_for_session_role(role)
             != crate::session_runner::ToolProfile::WriteWorker
@@ -970,7 +967,7 @@ pub fn build_fork_session_autonomy_input(
         actor_grant,
         parent_for_cap,
     );
-    if body.get("autonomy").and_then(Value::as_str).is_none() {
+    if af_desk_db::settings::requested_autonomy(body).is_none() {
         let (source_eff, _) = evaluate_session_autonomy_on_db(db, settings, source, None, None);
         input.requested = source_eff;
     }
@@ -1056,9 +1053,22 @@ pub fn build_session_autonomy_input(
         &session.provider,
         model_for_bb.as_deref(),
     );
+    let requested =
+        AutonomyLevel::from_str_lossy(Some(requested_raw)).unwrap_or(AutonomyLevel::WorkspaceAuto);
+    let requested = match db.running_auto_turn_origin_autonomy(&session.id) {
+        Ok(None) => requested,
+        Ok(Some(origin)) => {
+            let cap = crate::completion_checks::parse_autonomy_level_fail_closed(&origin);
+            if cap.rank() < requested.rank() {
+                cap
+            } else {
+                requested
+            }
+        }
+        Err(_) => AutonomyLevel::ReadOnly,
+    };
     AutonomyInput {
-        requested: AutonomyLevel::from_str_lossy(Some(requested_raw))
-            .unwrap_or(AutonomyLevel::WorkspaceAuto),
+        requested,
         owner_cap: read_owner_cap_level(settings),
         unattended_cap: read_unattended_cap_level(settings),
         shape_cap,
@@ -2921,6 +2931,7 @@ pub async fn activate_estop_and_sweep(
         state.tool_approvals.notify_decided(aid);
     }
     state.notify_estop_sweep();
+    crate::completion_checks::abort_running_checks_if_stopped(db, state).await;
     let (cancelled_session_ids, done_waiters) =
         crate::session_runner::cancel_non_af_active_turns_on_estop(state);
     crate::bot_chat_runner::cancel_all_active_bot_turns(state);
@@ -3763,6 +3774,143 @@ mod tests {
                     expected,
                     "{provider} {origin}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn only_a_review_or_side_chat_set_above_read_only_counts_as_a_raise() {
+        let (_dir, db) = temp_db();
+        let levels = ["read_only", "supervised", "auto", "full"];
+        let providers = crate::providers::SupportedProvider::ALL
+            .iter()
+            .map(|provider| provider.id())
+            .chain(["acme-local"]);
+        for provider in providers {
+            for kind in ["review", "side_chat", "fork", "handoff"] {
+                for saved in levels {
+                    let chat = create_stored_session(
+                        &db,
+                        &json!({
+                            "provider": provider,
+                            "role": "agent",
+                            "cwd": "/tmp",
+                            "autonomy": saved,
+                            "forkedFrom": { "sessionId": "source", "kind": kind },
+                        }),
+                    );
+                    assert_eq!(chat.provider, provider);
+                    assert_eq!(chat.autonomy, saved);
+                    for requested in levels {
+                        assert_eq!(
+                            raises_read_only_chat(&chat, Some(requested)),
+                            matches!(kind, "review" | "side_chat") && requested != "read_only",
+                            "{provider} {kind} {saved} to {requested}"
+                        );
+                    }
+                    assert!(!raises_read_only_chat(&chat, None));
+                    assert!(!raises_read_only_chat(&chat, Some("not-a-level")));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_fork_checks_and_stores_the_same_permission() {
+        let (_dir, db) = temp_db();
+        let settings = json!({});
+        let providers = crate::providers::SupportedProvider::ALL
+            .iter()
+            .map(|provider| provider.id())
+            .chain(["acme-local"]);
+        let actors = [
+            ElevationGrant::Owner,
+            ElevationGrant::MobileStandard,
+            ElevationGrant::BotOrSessionToken,
+        ];
+        let mut different = Vec::new();
+        for provider in providers {
+            for saved in ["read_only", "supervised", "auto", "full"] {
+                let (source, _) = db
+                    .create_session(
+                        &json!({
+                            "provider": provider,
+                            "role": "agent",
+                            "cwd": "/tmp",
+                            "autonomy": saved,
+                            "startMeta": { "autonomyExplicit": true },
+                        }),
+                        af_desk_db::UsageInitiatorKind::Unknown,
+                    )
+                    .expect("create source");
+                for body in [
+                    json!({}),
+                    json!({ "autonomy": "supervised" }),
+                    json!({ "autonomy": "not-a-level" }),
+                    json!({ "autonomy": "workspace_auto" }),
+                ] {
+                    let (fork, _) = db
+                        .fork_session(&source.id, &body, af_desk_db::UsageInitiatorKind::Unknown)
+                        .expect("fork");
+                    let stored = AutonomyLevel::from_str_lossy(Some(&fork.autonomy));
+                    for actor in actors {
+                        let (input, _) = build_fork_session_autonomy_input(
+                            &db, &settings, &source, &body, &body, "agent", actor,
+                        );
+                        if stored != Some(input.requested) {
+                            different.push(format!(
+                                "{provider} {saved} {body} {actor:?}: {:?} -> {stored:?}",
+                                input.requested
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(different.is_empty(), "{different:#?}");
+    }
+
+    #[test]
+    fn only_the_owner_widens_who_approved_a_permission() {
+        let (_dir, db) = temp_db();
+        let settings = json!({});
+        let providers = crate::providers::SupportedProvider::ALL
+            .iter()
+            .map(|provider| provider.id())
+            .chain(["acme-local"]);
+        for provider in providers {
+            for stored in ["absent", "mobile_standard", "bot_or_session_token"] {
+                let (chat, _) = db
+                    .create_session(
+                        &json!({
+                            "provider": provider,
+                            "role": "agent",
+                            "cwd": "/tmp",
+                            "autonomy": "full",
+                            "startMeta": { "autonomyExplicit": true, "elevationGrant": stored },
+                        }),
+                        af_desk_db::UsageInitiatorKind::Unknown,
+                    )
+                    .expect("create chat");
+                for actor in [
+                    ElevationGrant::Absent,
+                    ElevationGrant::RequestBody,
+                    ElevationGrant::MobileStandard,
+                    ElevationGrant::BotOrSessionToken,
+                    ElevationGrant::Owner,
+                ] {
+                    let (input, grant) = build_session_patch_autonomy_input(
+                        &db, &settings, &chat, "full", None, actor,
+                    );
+                    let is_owner = actor == ElevationGrant::Owner;
+                    let label = format!("{provider} {stored} {actor:?}");
+                    assert_eq!(grant == ElevationGrant::Owner, is_owner, "{label}");
+                    assert_eq!(
+                        effective_autonomy(&input).0 == AutonomyLevel::Full,
+                        is_owner,
+                        "{label}"
+                    );
+                }
             }
         }
     }

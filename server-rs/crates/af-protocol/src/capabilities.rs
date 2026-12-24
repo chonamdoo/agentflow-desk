@@ -52,6 +52,7 @@ define_capability_ids!(
     GithubPrMerge => "github.pr_merge",
     FactorySetType => "factory.set_type",
     FactoryFollowUps => "factory.follow_ups",
+    FactoryRegressionWatch => "factory.regression_watch",
     ImagesRemoteFetch => "images.remote_fetch",
     ImagesConnectionTest => "images.connection_test",
     AppSelfUpdate => "app.self_update",
@@ -110,6 +111,7 @@ define_capability_ids!(
     PersonalAssistReplyStyle => "personal_assist.reply_style",
     ProvidersMultiAccountLogin => "providers.multi_account_login",
     SkillsSync => "skills.sync",
+    SessionsCompletionChecks => "sessions.completion_checks",
 );
 
 impl CapabilityId {

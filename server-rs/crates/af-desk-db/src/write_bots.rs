@@ -2958,6 +2958,7 @@ impl DeskDb {
                 )?;
                 let mut expired_tool_approval_ids = Vec::new();
                 if enabled {
+                    crate::limit_resume::stop_limit_resumes_on_estop_on_conn(tx)?;
                     tx.execute(
                         "UPDATE bots SET state = 'estopped', updated_at = ?1 WHERE state = 'active'",
                         [now],
@@ -2979,6 +2980,7 @@ impl DeskDb {
                         "UPDATE outbound_send_approvals SET status = 'rejected' WHERE status = 'pending'",
                         [],
                     )?;
+                    crate::completion_checks::record_stop_for_estop_on_conn(tx, &now_rfc)?;
                     crate::personal_connections::actions::revoke_pending_personal_actions_on_estop_on_tx(
                         tx, now,
                     )?;

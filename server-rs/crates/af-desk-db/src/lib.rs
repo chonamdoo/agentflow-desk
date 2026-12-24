@@ -18,8 +18,11 @@ pub mod bot_skills_tone;
 pub mod bot_templates;
 pub mod bot_turn_context;
 pub mod bot_workflows;
+pub mod budget_alerts;
+pub mod budget_periods;
 pub mod channel_pairings;
 pub mod channel_tickets;
+pub mod completion_checks;
 pub mod connectors;
 pub mod conversation_quotes;
 pub mod conversation_recall;
@@ -31,6 +34,7 @@ pub mod doctor_probe;
 pub mod factory;
 pub mod factory_duration;
 pub mod history_paging;
+pub mod limit_resume;
 pub mod lsp_install_intents;
 pub mod memory_restore_review;
 pub mod memory_scope;
@@ -48,6 +52,7 @@ pub mod personal_oauth;
 pub mod personal_safety;
 pub mod personal_web_sessions;
 pub mod pm_swarm;
+pub mod post_merge_watch;
 pub mod project_brief_read;
 pub mod project_config;
 pub mod projection;
@@ -138,6 +143,20 @@ pub use channel_tickets::{
     AnswerNeedsYouRunInput, BotActionTicketRecord, ChannelActionTicketRecord,
     CreateChannelTicketInput, DEFAULT_BOT_TICKET_TTL_MS, DEFAULT_CHANNEL_TICKET_TTL_MS,
     IssueBotActionTicketInput,
+};
+pub use completion_checks::{
+    AutoTurnEnd, AutoTurnGate, BootReconcileReport, COMPLETION_CHECK_ITEM_KIND,
+    COMPLETION_CHECK_MAX_RETURNS, COMPLETION_CHECK_TURN_KIND, COMPLETION_CHECK_USAGE_ORIGIN,
+    CompletionCheckChainRecord, CompletionCheckClose, CompletionCheckFailureSummary,
+    CompletionCheckLastResult, CompletionCheckPendingMeta, CompletionCheckSetting,
+    CreateCompletionCheckChainInput, DETAIL_AUTO_RETRY_OFF, DETAIL_CHECK_GROUP_UNVERIFIED,
+    DETAIL_ESTOP_ACTIVE, DETAIL_QUEUED_TURN_MISSING, DETAIL_UNATTENDED_WRITE_UNAVAILABLE,
+    EnqueueRetryTurnInput, EnqueueRetryTurnOutcome, InterruptedCompletionCheck,
+    QueuedAutoTurnRecovery, SessionRetryChoice, StoredCheckProcessIdentity,
+    TryStartAutoTurnOutcome, TryStartCheckOutcome, build_completion_check_item_json,
+    can_session_run_checks, check_command_str, check_effective_timeout_sec, compute_commands_hash,
+    read_project_completion_checks_setting, session_retry_choice,
+    validate_completion_checks_setting,
 };
 pub use connectors::{
     CONNECTOR_PLAIN_FIELDS, CONNECTOR_STATES, CONNECTOR_TRANSPORT_MODES, ClaimOutboundSendInput,

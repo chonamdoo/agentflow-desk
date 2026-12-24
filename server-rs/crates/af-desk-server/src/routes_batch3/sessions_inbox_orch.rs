@@ -840,9 +840,6 @@ async fn dispatch_session_turn_action_locked(
     let is_control = matches!(action.as_str(), "interrupt" | "stop" | "compact");
     let interrupts_queued = action_interrupts_queued_turns(&action, &body);
 
-    if is_control {
-        env.state.bump_session_limit_retry_epoch(&sid);
-    }
     let stopped_a_turn = is_control && cancel_active_turn(env.state, &sid);
     if is_control && interrupts_queued {
         env.state.clear_queued_turn_wakes(&sid);
@@ -1232,10 +1229,6 @@ async fn dispatch_session_turn_action_locked(
     {
         env.state.rollback_active_account_turn_reservation(res);
     }
-    if !is_control {
-        env.state.bump_session_limit_retry_epoch(&sid);
-    }
-
     if val.get("duplicate").and_then(Value::as_bool) != Some(true) {
         if interrupts_queued {
             env.state.clear_queued_turn_wakes(&sid);
@@ -1302,6 +1295,7 @@ async fn dispatch_session_turn_action_locked(
             )
             .await;
         }
+        crate::completion_checks::abort_running_checks_if_stopped(env.db, env.state).await;
     }
     if let Some((session, thread_id, turn_id, prompt, attachments, turn_wake)) = spawn_info {
         crate::session_runner::spawn_session_turn_with_provenance(
@@ -2091,6 +2085,11 @@ pub async fn handle(
             model: String,
             #[serde(default, deserialize_with = "sent")]
             effort: Option<Option<String>>,
+            #[serde(
+                default,
+                deserialize_with = "crate::orchestration::pm_workflow::sent_choice"
+            )]
+            composition: Option<Option<String>>,
         }
         #[derive(serde::Deserialize)]
         #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -2112,6 +2111,14 @@ pub async fn handle(
             .filter(|slice| slice.effort.is_none())
             .map(|slice| slice.slice_ref.trim().to_string())
             .collect();
+        let chosen_workflows = body
+            .slices
+            .iter()
+            .filter_map(|slice| {
+                let chosen = slice.composition.clone()?;
+                Some((slice.slice_ref.trim().to_string(), chosen))
+            })
+            .collect();
         let slices: Vec<crate::orchestration::pm_mcp::PmPlanSlice> = body
             .slices
             .into_iter()
@@ -2123,6 +2130,7 @@ pub async fn handle(
                 provider: slice.provider,
                 model: slice.model,
                 effort: slice.effort.flatten(),
+                composition: None,
             })
             .collect();
         let mut id = project.to_string();
@@ -2147,6 +2155,7 @@ pub async fn handle(
                     body.base_oid,
                     slices,
                     effort_not_sent,
+                    chosen_workflows,
                 )
                 .await
         })
@@ -2162,9 +2171,12 @@ pub async fn handle(
             Err(err) => ctx.err(
                 match err.code.as_str() {
                     "plan_not_found" => StatusCode::NOT_FOUND,
-                    "invalid_request" | "invalid_params" | "unsupported_af_coding_provider" => {
-                        StatusCode::BAD_REQUEST
-                    }
+                    "invalid_request"
+                    | "invalid_params"
+                    | "unsupported_af_coding_provider"
+                    | "composition_not_found"
+                    | "composition_invalid"
+                    | "composition_needs_managed" => StatusCode::BAD_REQUEST,
                     "estop_active" | "protected_path" => StatusCode::FORBIDDEN,
                     "af_board_unavailable"
                     | "boot_hold_active"
@@ -2317,6 +2329,8 @@ pub async fn handle(
         #[serde(rename_all = "camelCase", deny_unknown_fields)]
         struct BatchDecision {
             plan_sha: String,
+            #[serde(default)]
+            compositions_shown: bool,
         }
         let Ok(body) = serde_json::from_slice::<BatchDecision>(ctx.body) else {
             return Some(ctx.err(
@@ -2339,17 +2353,18 @@ pub async fn handle(
             None,
         );
         let batch_id = batch.to_string();
-        let decision =
-            tokio::spawn(
-                async move { backend.decide_batch(batch_id, body.plan_sha, approve).await },
-            )
-            .await
-            .unwrap_or_else(|_| {
-                Err(crate::orchestration::pm_mcp::PmToolError::new(
-                    "db_error",
-                    "Batch decision task failed",
-                ))
-            });
+        let decision = tokio::spawn(async move {
+            backend
+                .decide_batch(batch_id, body.plan_sha, approve, body.compositions_shown)
+                .await
+        })
+        .await
+        .unwrap_or_else(|_| {
+            Err(crate::orchestration::pm_mcp::PmToolError::new(
+                "db_error",
+                "Batch decision task failed",
+            ))
+        });
         return Some(match decision {
             Ok(result) => json_response_opts(StatusCode::OK, &result, ctx.csp_host, ctx.skip_csp),
             Err(err) => ctx.err(
@@ -2888,18 +2903,29 @@ pub async fn handle(
             .ok()
             .map(|()| ctx.actor.to_owned());
         let headroom_data_dir = ctx.data_dir.to_path_buf();
+        let checks_enabled = crate::completion_checks::is_feature_enabled(ctx.state);
         let created_res = run_db(ctx.db, move |db| {
             if let Some(applied) = &applied_headroom {
                 applied.verify_on_db(db, &headroom_data_dir, chrono::Utc::now())?;
             }
-            db.create_checked_session(
+            let start = db.create_checked_session(
                 &resolved,
                 create_initiator,
                 &original_start,
                 owner.as_deref(),
                 create_force.as_ref(),
                 has_initial_turn,
-            )
+            )?;
+            let CheckedStart::Created(session, seq) = start else {
+                return Ok(start);
+            };
+            let shown = crate::completion_checks::show_approved_commands_on_db(
+                db,
+                checks_enabled,
+                &headroom_data_dir,
+                *session,
+            );
+            Ok(CheckedStart::Created(Box::new(shown), seq))
         })
         .await;
         let (mut session, mut seq) = match created_res {
@@ -3215,10 +3241,23 @@ pub async fn handle(
             let disabled = read_disabled_providers(ctx.data_dir);
             let data_dir_patch = ctx.data_dir.to_path_buf();
             let patch_actor_grant = crate::policy_shadow::elevation_grant_for_actor(ctx.actor);
+            let checks_enabled = crate::completion_checks::is_feature_enabled(ctx.state);
             let res = run_db(ctx.db, move |db| {
                 let current = db.get_session(&sid)?;
                 current.validate_wire_role()?;
                 let mut patch_body = body;
+                af_desk_db::settings::canonicalize_requested_autonomy(&mut patch_body);
+                if crate::policy_shadow::raises_read_only_chat(
+                    &current,
+                    patch_body.get("autonomy").and_then(Value::as_str),
+                ) {
+                    return Err(DbError::Conflict {
+                        code: "session_read_only",
+                        message:
+                            "Review and side chats are read-only. To edit files, fork the chat and raise the permission there."
+                                .to_string(),
+                    });
+                }
                 let enable_blackbox = patch_body.get("blackbox").and_then(Value::as_bool)
                     == Some(true)
                     || crate::policy_shadow::is_blackbox_start_meta(
@@ -3348,6 +3387,12 @@ pub async fn handle(
                         _ => Ok(()),
                     },
                 )?;
+                session = crate::completion_checks::show_approved_commands_on_db(
+                    db,
+                    checks_enabled,
+                    &data_dir_patch,
+                    session,
+                );
                 registry.session(&mut session);
                 Ok(session)
             })
@@ -3646,6 +3691,8 @@ pub async fn handle(
                         body.get("startMeta").or_else(|| body.get("start_meta")),
                     );
                 crate::policy_shadow::strip_client_policy_start_meta(&mut body);
+                af_desk_db::settings::canonicalize_requested_autonomy(&mut body);
+                let checks_enabled = crate::completion_checks::is_feature_enabled(ctx.state);
                 let res = run_db(ctx.db, move |db| {
                     let source = db.get_session(&sid)?;
                     source.validate_wire_role()?;
@@ -3708,11 +3755,17 @@ pub async fn handle(
                         return Err(agy_ro_conflict_err());
                     }
                     let registry = session_registry(db, &source)?;
-                    let (mut session, seq) = db.fork_session(
+                    let (session, seq) = db.fork_session(
                         &sid,
                         &resolved,
                         af_desk_db::UsageInitiatorKind::from_grant(fork_actor_grant),
                     )?;
+                    let mut session = crate::completion_checks::show_approved_commands_on_db(
+                        db,
+                        checks_enabled,
+                        &data_dir,
+                        session,
+                    );
                     registry.session(&mut session);
                     Ok((session, seq))
                 })
@@ -3777,12 +3830,20 @@ pub async fn handle(
                     false
                 };
                 let sid_c = sid.clone();
+                let data_dir_archive = ctx.data_dir.to_path_buf();
+                let checks_enabled = crate::completion_checks::is_feature_enabled(ctx.state);
                 let res = run_db(ctx.db, move |db| {
                     let had_open_turn = archive && db.has_active_session_turn(&sid_c)?;
                     if archive {
                         crate::policy_shadow::clear_queued_turn_provenance_db(db, &sid_c);
                     }
                     let (session, seq) = db.set_session_archived(&sid_c, archive)?;
+                    let session = crate::completion_checks::show_approved_commands_on_db(
+                        db,
+                        checks_enabled,
+                        &data_dir_archive,
+                        session,
+                    );
                     let approved_repo = session
                         .project_id
                         .as_deref()
@@ -3825,6 +3886,10 @@ pub async fn handle(
                         return Some(db_error_response(err, &b1));
                     }
                 };
+                if archive {
+                    crate::completion_checks::abort_running_checks_if_stopped(ctx.db, ctx.state)
+                        .await;
+                }
                 let worktree_result = match worktree {
                     ArchivedWorktree::None => WorktreeRemovalOutcome::none(),
                     ArchivedWorktree::Skipped { reason, message } => {

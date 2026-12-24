@@ -72,6 +72,7 @@ impl FeatureSupport {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct AfCliCapabilitySummary {
+    pub(crate) gc_run: FeatureSupport,
     pub(crate) stage_models: FeatureSupport,
     pub(crate) parallel_review: FeatureSupport,
     pub(crate) effort_max: FeatureSupport,
@@ -84,6 +85,7 @@ pub enum Verb {
     Post,
     GetPost,
     GetPatch,
+    GetPut,
     Any,
 }
 
@@ -98,6 +100,9 @@ impl Verb {
             }
             Verb::GetPatch => {
                 *method == Method::GET || *method == Method::HEAD || *method == Method::PATCH
+            }
+            Verb::GetPut => {
+                *method == Method::GET || *method == Method::HEAD || *method == Method::PUT
             }
         }
     }
@@ -154,6 +159,7 @@ pub struct ProbeCtx<'a> {
     personal_device_query: Option<State>,
     cli_auto_update: Option<State>,
     af_cli_capabilities: Option<AfCliCapabilitySummary>,
+    completion_checks_override: Option<State>,
     direct_api: Option<DirectApiCapabilityProbe>,
 }
 
@@ -172,6 +178,7 @@ impl<'a> ProbeCtx<'a> {
             personal_device_query: None,
             cli_auto_update: None,
             af_cli_capabilities: None,
+            completion_checks_override: None,
             direct_api: None,
         }
     }
@@ -281,6 +288,17 @@ impl<'a> ProbeCtx<'a> {
         self.af_cli_capabilities
     }
 
+    pub(crate) fn with_completion_checks_state(self, state: State) -> Self {
+        Self {
+            completion_checks_override: Some(state),
+            ..self
+        }
+    }
+
+    pub(crate) fn completion_checks_override(&self) -> Option<State> {
+        self.completion_checks_override
+    }
+
     pub(crate) fn data_dir_path(&self) -> Option<&'a std::path::Path> {
         self.data_dir
     }
@@ -305,10 +323,6 @@ fn available(_: &ProbeCtx<'_>) -> State {
 
 fn disabled(_: &ProbeCtx<'_>) -> State {
     State::Unavailable(Reason::Disabled)
-}
-
-fn missing_dependency(_: &ProbeCtx<'_>) -> State {
-    State::Unavailable(Reason::MissingDependency)
 }
 
 fn live_browser_available(probe: &ProbeCtx<'_>) -> State {

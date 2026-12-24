@@ -3,8 +3,7 @@ use crate::providers::agy_sandbox_profile::{AgyPmSandboxSupport, AgyPmSandboxUns
 
 use super::{
     Capability, ProbeCtx, Reason, Row, State, Verb, automations_power_gate, available, disabled,
-    missing_dependency, oncall_repro, qa_headless_browser, qa_ios_simulator_input,
-    qa_mobile_tooling, route,
+    oncall_repro, qa_headless_browser, qa_ios_simulator_input, qa_mobile_tooling, route,
 };
 
 pub fn agy_pm_sandbox_capability_state_for(support: AgyPmSandboxSupport) -> State {
@@ -236,6 +235,27 @@ fn lsp_bridge_state(probe: &ProbeCtx<'_>) -> State {
     lsp_bridge_state_for_turn(probe.data_dir, probe.settings, runtime_disabled)
 }
 
+const REGRESSION_WATCH_BUILT: State = State::Unavailable(Reason::Disabled);
+
+pub(crate) fn regression_watch_state_for(built: State, class_b_off: bool) -> State {
+    if class_b_off {
+        State::Unavailable(Reason::Disabled)
+    } else {
+        built
+    }
+}
+
+pub(crate) fn regression_watch_state() -> State {
+    regression_watch_state_for(
+        REGRESSION_WATCH_BUILT,
+        crate::mcp_schema_compat::is_class_b_off(),
+    )
+}
+
+fn factory_regression_watch(_probe: &ProbeCtx<'_>) -> State {
+    regression_watch_state()
+}
+
 pub(crate) const AF_INCIDENT_PUBLISH_STATE: State = State::Unavailable(Reason::Disabled);
 
 fn af_incident_publish_state(_probe: &ProbeCtx<'_>) -> State {
@@ -266,6 +286,11 @@ pub(super) const ROWS: &[Row] = &[
             ),
         ],
         state: available,
+    },
+    Row {
+        capability: Capability::FactoryRegressionWatch,
+        routes: &[],
+        state: factory_regression_watch,
     },
     Row {
         capability: Capability::ImagesRemoteFetch,
@@ -408,7 +433,7 @@ pub(super) const ROWS: &[Row] = &[
     Row {
         capability: Capability::AfGcRun,
         routes: &[route(Verb::Post, "/api/af/gc")],
-        state: missing_dependency,
+        state: af_gc_run_state,
     },
     Row {
         capability: Capability::AfIncidentPublish,
@@ -588,6 +613,13 @@ fn providers_multi_account_login_state(probe: &ProbeCtx<'_>) -> State {
 
 fn providers_cli_auto_update_state(probe: &ProbeCtx<'_>) -> State {
     probe.cli_auto_update_state()
+}
+
+fn af_gc_run_state(probe: &ProbeCtx<'_>) -> State {
+    match probe.af_cli_capabilities() {
+        Some(caps) if caps.gc_run.to_capability_state() == State::Available => State::Available,
+        _ => State::Unavailable(Reason::MissingDependency),
+    }
 }
 
 fn af_stage_models_state(probe: &ProbeCtx<'_>) -> State {

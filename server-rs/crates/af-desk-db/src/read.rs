@@ -2,12 +2,13 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::Path;
 
 use af_redact::redact_sensitive_text_untruncated;
-use chrono::{DateTime, Datelike, Duration, FixedOffset, NaiveDate, NaiveDateTime, TimeZone, Utc};
+use chrono::{DateTime, Duration, FixedOffset, NaiveDate, NaiveDateTime, TimeZone, Utc};
 use rusqlite::{
     Connection, OptionalExtension, Row, params, params_from_iter, types::Value as SqlValue,
 };
 use serde_json::{Value, json};
 
+use crate::budget_periods::BudgetPeriods;
 use crate::migrate::{DbError, DeskDb};
 #[cfg(any(test, feature = "test-support"))]
 use crate::models::EventRecord;
@@ -214,7 +215,7 @@ pub(crate) fn row_to_session(row: &Row<'_>) -> rusqlite::Result<SessionRecord> {
         effort: row.get(13)?,
         autonomy: row.get(14)?,
         plan_mode: row.get::<_, i64>(15)? != 0,
-        checks: parse_json_opt(row.get(16)?),
+        checks: crate::completion_checks::read_session_checks(row.get(16)?),
         status: row.get(17)?,
         cwd: row.get(18)?,
         worktree_path: row.get(19)?,
@@ -1124,12 +1125,10 @@ impl DeskDb {
                 args.push(SqlValue::Text(sid.to_string()));
                 clauses.push(format!("session_id = ?{}", args.len()));
             }
-            push_allowed_projects_clause(
-                &mut clauses,
-                &mut args,
-                |_| row_or_session_project("inbox_items"),
-                allowed_project_ids,
-            );
+            if let Some(allowed) = allowed_projects_param(allowed_project_ids) {
+                args.push(SqlValue::Text(allowed));
+                clauses.push(inbox_in_allowed_projects(args.len()));
+            }
             let where_sql = if clauses.is_empty() {
                 String::new()
             } else {
@@ -1169,7 +1168,7 @@ impl DeskDb {
                         COALESCE(SUM(CASE WHEN status = 'open' AND notify = 'needs_you' THEN 1 ELSE 0 END), 0),
                         COUNT(*)
                      FROM inbox_items WHERE {}",
-                    row_or_session_in_allowed_projects("inbox_items", 1)
+                    inbox_in_allowed_projects(1)
                 ),
                 [allowed_projects_param(allowed_project_ids)],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
@@ -1466,12 +1465,13 @@ impl DeskDb {
     }
 
     pub fn activity_summary(&self) -> Result<ActivitySummary, DbError> {
-        self.activity_summary_scoped(|_| true)
+        self.activity_summary_scoped(|_| true, |_| true)
     }
 
     pub fn activity_summary_scoped(
         &self,
         mut project_visible: impl FnMut(Option<&str>) -> bool,
+        mut budget_alert_visible: impl FnMut(Option<&str>) -> bool,
     ) -> Result<ActivitySummary, DbError> {
         self.with_conn(|conn| {
             let mut starting = 0i64;
@@ -1498,13 +1498,20 @@ impl DeskDb {
             }
             let mut inbox = 0i64;
             let mut inbox_stmt = conn.prepare(&format!(
-                "SELECT {} FROM inbox_items WHERE status = 'open'",
+                "SELECT {}, {BUDGET_ALERT_SQL} FROM inbox_items WHERE status = 'open'",
                 row_or_session_project("inbox_items")
             ))?;
-            let inbox_rows = inbox_stmt.query_map([], |r| r.get::<_, Option<String>>(0))?;
+            let inbox_rows = inbox_stmt.query_map([], |r| {
+                Ok((r.get::<_, Option<String>>(0)?, r.get::<_, bool>(1)?))
+            })?;
             for row in inbox_rows {
-                let project_id = row?;
-                if project_visible(project_id.as_deref()) {
+                let (project_id, budget_alert) = row?;
+                let visible = if budget_alert {
+                    budget_alert_visible(project_id.as_deref())
+                } else {
+                    project_visible(project_id.as_deref())
+                };
+                if visible {
                     inbox += 1;
                 }
             }
@@ -3270,12 +3277,16 @@ impl DeskDb {
                     },
                 }
             };
+            let completion_checks = crate::completion_checks::session_check_usage_on_conn(
+                conn, session_id, &range, &overrides,
+            )?;
             Ok(UsageSessionSummary {
                 session_id: session_id.to_string(),
                 totals,
                 turns,
                 latest_turn_context_tokens,
                 context_usage: Some(context_usage),
+                completion_checks,
             })
         })
     }
@@ -3473,8 +3484,20 @@ impl DeskDb {
         &self,
         data_dir: Option<&Path>,
         tz_offset_minutes: i32,
+        storage_ids: &HashMap<String, String>,
     ) -> Result<UsageBudgetsResponse, DbError> {
-        let offset = parse_tz_offset(tz_offset_minutes)?;
+        let periods = BudgetPeriods::at(&parse_tz_offset(tz_offset_minutes)?, Utc::now())?;
+        self.usage_budgets_in(data_dir, &periods, storage_ids)
+    }
+
+    /// Budgets with what they spent in `periods`. `storage_ids` maps a registered project id to the
+    /// id its usage is stored under.
+    pub fn usage_budgets_in(
+        &self,
+        data_dir: Option<&Path>,
+        periods: &BudgetPeriods,
+        storage_ids: &HashMap<String, String>,
+    ) -> Result<UsageBudgetsResponse, DbError> {
         let settings = data_dir
             .map(read_usage_settings_json)
             .unwrap_or_else(|| json!({ "budgets": [] }));
@@ -3489,16 +3512,12 @@ impl DeskDb {
             });
         }
 
-        let today_local = Utc::now().with_timezone(&offset).date_naive();
-        let tomorrow_local = today_local + Duration::days(1);
-        let month_start_local = NaiveDate::from_ymd_opt(today_local.year(), today_local.month(), 1)
-            .unwrap_or(today_local);
-        let daily_start_str = today_local.format("%Y-%m-%d").to_string();
-        let monthly_start_str = month_start_local.format("%Y-%m-%d").to_string();
+        let daily_start_str = periods.day.format("%Y-%m-%d").to_string();
+        let monthly_start_str = periods.month.format("%Y-%m-%d").to_string();
 
-        let daily_start_utc = local_midnight_utc(today_local, offset)?;
-        let monthly_start_utc = local_midnight_utc(month_start_local, offset)?;
-        let tomorrow_start_utc = local_midnight_utc(tomorrow_local, offset)?;
+        let daily_start_utc = periods.day_start;
+        let monthly_start_utc = periods.month_start;
+        let tomorrow_start_utc = periods.next_day_start;
         let prefilter_from = (monthly_start_utc - Duration::days(1))
             .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
         let prefilter_to = (tomorrow_start_utc + Duration::days(1))
@@ -3599,7 +3618,7 @@ impl DeskDb {
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .map(ToString::to_string);
+                    .map(|id| storage_ids.get(id).map_or(id, String::as_str).to_string());
                 let limit_usd = budget_obj
                     .get("limitUsd")
                     .and_then(Value::as_f64)
@@ -4684,7 +4703,7 @@ struct SessionReportMetadata {
     pr: Option<Value>,
 }
 
-fn empty_totals() -> TokenCountsSummary {
+pub(crate) fn empty_totals() -> TokenCountsSummary {
     TokenCountsSummary {
         input_tokens: 0,
         output_tokens: 0,
@@ -4719,15 +4738,15 @@ fn additive_reasoning_tokens(provider: &str, reasoning_tokens: i64) -> i64 {
     }
 }
 
-struct UsageSample<'a> {
-    provider: &'a str,
-    inp: i64,
-    outp: i64,
-    cr: i64,
-    cw: i64,
-    reas: i64,
-    cost: Option<f64>,
-    cost_source: &'static str,
+pub(crate) struct UsageSample<'a> {
+    pub(crate) provider: &'a str,
+    pub(crate) inp: i64,
+    pub(crate) outp: i64,
+    pub(crate) cr: i64,
+    pub(crate) cw: i64,
+    pub(crate) reas: i64,
+    pub(crate) cost: Option<f64>,
+    pub(crate) cost_source: &'static str,
 }
 
 fn sample_total_tokens(sample: &UsageSample<'_>) -> i64 {
@@ -4738,7 +4757,7 @@ fn sample_total_tokens(sample: &UsageSample<'_>) -> i64 {
         + additive_reasoning_tokens(sample.provider, sample.reas)
 }
 
-fn add_usage(target: &mut TokenCountsSummary, sample: &UsageSample<'_>) {
+pub(crate) fn add_usage(target: &mut TokenCountsSummary, sample: &UsageSample<'_>) {
     target.input_tokens += sample.inp;
     target.output_tokens += sample.outp;
     target.cache_read_tokens += sample.cr;
@@ -4775,7 +4794,7 @@ fn round_usd(value: f64) -> f64 {
     }
 }
 
-fn finalize_summary(totals: &mut TokenCountsSummary, session_count: usize) {
+pub(crate) fn finalize_summary(totals: &mut TokenCountsSummary, session_count: usize) {
     totals.cost_usd = round_usd(totals.cost_usd);
     totals.estimated_cost_usd = round_usd(totals.estimated_cost_usd);
     let has_estimated = totals.cost_status == "estimated" || totals.estimated_cost_usd > 0.0;
@@ -5408,18 +5427,18 @@ fn load_automation_names(conn: &Connection) -> Result<HashMap<String, String>, D
     Ok(out)
 }
 
-struct UsageDateRange {
+pub(crate) struct UsageDateRange {
     start_utc: Option<DateTime<Utc>>,
     end_utc: Option<(DateTime<Utc>, bool)>,
     offset: FixedOffset,
 }
 
 impl UsageDateRange {
-    fn has_bounds(&self) -> bool {
+    pub(crate) fn has_bounds(&self) -> bool {
         self.start_utc.is_some() || self.end_utc.is_some()
     }
 
-    fn contains(&self, dt_utc: DateTime<Utc>) -> bool {
+    pub(crate) fn contains(&self, dt_utc: DateTime<Utc>) -> bool {
         if let Some(start) = self.start_utc
             && dt_utc < start
         {
@@ -5591,6 +5610,16 @@ fn row_or_session_project(table: &str) -> String {
 
 pub(crate) fn row_or_session_in_allowed_projects(table: &str, param: usize) -> String {
     in_allowed_projects(&row_or_session_project(table), param)
+}
+
+const BUDGET_ALERT_SQL: &str = "inbox_items.id LIKE 'budget:%'";
+
+pub(crate) fn inbox_in_allowed_projects(param: usize) -> String {
+    format!(
+        "{} AND (?{param} IS NULL OR NOT ({BUDGET_ALERT_SQL}) \
+         OR COALESCE(TRIM(inbox_items.project_id), '') != '')",
+        row_or_session_in_allowed_projects("inbox_items", param)
+    )
 }
 
 pub(crate) fn bot_in_allowed_projects(bot_expr: &str, param: usize) -> String {
@@ -6464,7 +6493,7 @@ mod tests {
     use std::fs;
     use std::path::PathBuf;
 
-    use chrono::Duration;
+    use chrono::{Datelike, Duration};
 
     use super::*;
     use crate::write_usage::{RecordRateLimitWindowInput, RecordTurnUsageInput};
@@ -6677,7 +6706,9 @@ mod tests {
         )
         .expect("write settings");
 
-        let resp = db.usage_budgets_with_tz(Some(&dir), 0).expect("budgets");
+        let resp = db
+            .usage_budgets_with_tz(Some(&dir), 0, &HashMap::new())
+            .expect("budgets");
         assert_eq!(resp.budgets.len(), 4);
         assert_eq!(resp.budgets[0]["periodStart"], today);
         assert_eq!(resp.budgets[0]["spentUsd"], 2.5);

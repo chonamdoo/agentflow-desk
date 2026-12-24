@@ -5803,6 +5803,9 @@ async fn tick_attach_running(attach: &Arc<AfAttachSupervisor>, run: &String) {
     );
 }
 
+#[path = "support/worker_autonomy_cap.rs"]
+mod worker_autonomy_cap;
+
 impl AttachFixture {
     async fn start_card(&self, card: &str, provider: &str) {
         self.start_card_with(card, provider, json!({})).await;

@@ -52,6 +52,7 @@ use crate::factory::ports::SystemClock;
 use crate::features::af_cli::attach::{AfAttachConfig, AfAttachSupervisor};
 use crate::features::af_cli::attach_inbox::{AfAttachRead, spawn_af_inbox_broadcaster};
 use crate::features::af_cli::cli_capabilities::AfCliCapabilityProbe;
+use crate::features::af_cli::periodic_reconcile::PeriodicReconcile;
 use crate::features::af_cli::pr_observer::{PrObserver, spawn_pr_observer};
 use crate::features::af_cli::projector::{
     AfProjector, refresh_projection_once_for_publish_startup,
@@ -279,7 +280,19 @@ impl ServerState {
         .await?;
         state.init_af_attach(Some(AfAttachConfig::default()));
         state.init_factory_supervisor(None);
+        state.spawn_periodic_reconcile();
         Ok(state)
+    }
+
+    fn spawn_periodic_reconcile(&self) {
+        let Some(dir) = self.data_dir.as_ref() else {
+            return;
+        };
+        if self.config.headless_host || self.config.legacy_upstream.is_some() {
+            return;
+        }
+        PeriodicReconcile::new(dir.clone(), self.publish_credential.clone())
+            .spawn(self.shutdown_tx.subscribe());
     }
 
     #[cfg(feature = "skills-sync")]
@@ -864,6 +877,19 @@ impl ServerState {
                     Some(shutdown_tx.subscribe()),
                 );
             }
+            if let Some(dir) = &data_dir {
+                let env = crate::completion_checks::CheckEnv {
+                    db: Arc::clone(notify_db),
+                    state: Arc::clone(&batch3_state),
+                    realtime: Arc::clone(&batch4_state),
+                    data_dir: dir.clone(),
+                };
+                if config.host_mode == HostMode::Normal {
+                    crate::completion_checks::reconcile_on_boot(&env).await;
+                } else {
+                    crate::completion_checks::spawn_boot_reconcile_when_normal(env);
+                }
+            }
         }
         if config.legacy_upstream.is_none()
             && let Some(dir) = &data_dir
@@ -1020,6 +1046,20 @@ impl ServerState {
                     batch3_state.orchestration(),
                     crate::routes_batch3::sessions_inbox_orch::EnvRoleWakePort {
                         db: Arc::clone(fleet_db),
+                        state: Arc::clone(&batch3_state),
+                        realtime: Arc::clone(&batch4_state),
+                        data_dir: dir.clone(),
+                    },
+                    shutdown_tx.subscribe(),
+                );
+            }
+            if startup_plan.allows(StartupStep::SpawnLimitResumeLoop)
+                && let Some(resume_db) = &db
+            {
+                executed_startup_steps.push(StartupStep::SpawnLimitResumeLoop);
+                crate::limit_resume::spawn_limit_resume_loop(
+                    crate::automation_engine::AutomationRuntime {
+                        db: Arc::clone(resume_db),
                         state: Arc::clone(&batch3_state),
                         realtime: Arc::clone(&batch4_state),
                         data_dir: dir.clone(),
@@ -1578,6 +1618,11 @@ impl RunningServer {
     }
 
     #[cfg(any(test, feature = "test-support"))]
+    pub fn notify_limit_resume_loop(&self) {
+        self.state.batch3_state.limit_resume_notify.notify_one();
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
     pub fn notify_webhook_wake_worker(&self) {
         self.state.batch3_state.webhook_wake_notify.notify_one();
     }
@@ -1685,6 +1730,14 @@ impl RunningServer {
             .test_provider_exec_env
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = env;
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_test_completion_checks_enabled(&self, enabled: bool) {
+        self.state
+            .batch3_state
+            .completion_checks
+            .set_capability_enabled(enabled);
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -2431,6 +2484,7 @@ where
         join_set.abort_all();
         while join_set.join_next().await.is_some() {}
     }
+    state.batch3_state.completion_checks.shutdown().await;
     if let Some(factory) = &state.factory_supervisor {
         factory.shutdown().await;
     }
@@ -4236,6 +4290,13 @@ fn capability_probe(state: &ServerState) -> ProbeCtx<'_> {
         .with_personal_reply_style(state.personal_reply_style_state())
         .with_cli_auto_update(state.provider_update.cli_auto_update_capability_state())
         .with_af_cli_capabilities(state.af_cli_probe.cached_summary())
+        .with_completion_checks_state(
+            if state.batch3_state.completion_checks.is_capability_enabled() {
+                crate::capability::State::Available
+            } else {
+                crate::capability::State::Unavailable(crate::capability::Reason::Disabled)
+            },
+        )
         .with_direct_api(state.direct_api.probe_snapshot(
             state.db.as_deref(),
             state.data_dir.as_deref(),
@@ -4379,6 +4440,14 @@ async fn dispatch_in_request_scope(
 
     if !proxy_only
         && state.db.is_some()
+        && parts.method == Method::POST
+        && decoded_path == "/api/af/gc"
+    {
+        state.af_cli_probe.refresh().await;
+    }
+
+    if !proxy_only
+        && state.db.is_some()
         && let Some(resp) = capability::gate(
             &parts.method,
             &decoded_path,
@@ -4387,9 +4456,13 @@ async fn dispatch_in_request_scope(
             skip_csp,
         )
     {
-        let resp = if capability::match_route(&parts.method, &decoded_path)
-            .is_some_and(|row| row.capability == capability::Capability::PersonalDeviceQuery)
-        {
+        let resp = if capability::match_route(&parts.method, &decoded_path).is_some_and(|row| {
+            matches!(
+                row.capability,
+                capability::Capability::PersonalDeviceQuery
+                    | capability::Capability::SessionsCompletionChecks
+            )
+        }) {
             crate::routes_batch3::connectors_runtime::with_no_store(resp)
         } else {
             resp

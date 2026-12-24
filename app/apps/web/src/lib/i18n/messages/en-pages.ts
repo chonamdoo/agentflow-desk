@@ -143,6 +143,19 @@ export const enPages = {
   "role.swarmMissingTask":
     "This older plan has no task description. Reject it and request a new plan.",
   "role.swarmReview": "Review proposed workers",
+  "role.swarmWorkflow": "Workflow: {label}",
+  "role.swarmWorkflowReport": "Ends with a report",
+  "role.swarmWorkflowPr": "Ends with a PR",
+  "role.swarmWorkflowChanged":
+    "The workflow was changed or removed after this plan was made, so nothing was started. Ask the PM for a new plan.",
+  "role.swarmWorkflowNotShown":
+    "This app did not show the workflow in this plan, so it was not approved. Reload or update the app, then approve again.",
+  "role.swarmWorkflowNotFound":
+    "The workflow in this plan could not be found. Ask the PM for a new plan.",
+  "role.swarmWorkflowInvalid":
+    "The workflow in this plan cannot be used right now. Check the details, then ask the PM for a new plan.",
+  "role.swarmWorkflowNeedsManaged":
+    "This workflow can only start as a managed run. Ask the PM for a new plan with another workflow.",
   "role.swarmApprove": "Approve and start",
   "role.swarmReject": "Reject",
   "role.swarmLoadError": "Could not load proposed workers",
@@ -677,6 +690,9 @@ export const enPages = {
   "project.holdStopped": "Stop requested and automation locked.",
   "project.holdFailed": "Could not change the automation lock.",
   "project.mergeUnconfirmed": "Could not confirm whether it was merged",
+  "project.gcCacheNote": "The build cache is removed too.",
+  "project.gcUnsupported":
+    "This AgentFlow cannot clean up the worktree of one run, so nothing was removed. Update AgentFlow and the project kit to a version that supports afdesk/11, then try again.",
   "project.newSession": "New task",
   "project.settingsBtn": "Settings",
   "project.schedules": "Schedules",

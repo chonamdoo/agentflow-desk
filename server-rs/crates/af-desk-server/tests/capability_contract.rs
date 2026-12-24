@@ -49,6 +49,7 @@ const EXPECTED_IDS: &[&str] = &[
     "github.pr_merge",
     "factory.set_type",
     "factory.follow_ups",
+    "factory.regression_watch",
     "images.remote_fetch",
     "images.connection_test",
     "app.self_update",
@@ -92,6 +93,7 @@ const EXPECTED_IDS: &[&str] = &[
     "sessions.starter_issues",
     "projects.materials",
     "sessions.material_ref_guard",
+    "sessions.completion_checks",
     "bots.result_checklists",
     "lsp.manager",
     "lsp.bridge",
@@ -582,6 +584,7 @@ fn methods_for(verb: Verb) -> &'static [&'static str] {
         Verb::Post => &["POST"],
         Verb::GetPost => &["GET", "HEAD", "POST"],
         Verb::GetPatch => &["GET", "HEAD", "PATCH"],
+        Verb::GetPut => &["GET", "HEAD", "PUT"],
         Verb::Any => &["GET", "HEAD", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"],
     }
 }
