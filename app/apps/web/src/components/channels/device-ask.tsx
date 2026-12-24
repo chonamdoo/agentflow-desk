@@ -8,7 +8,7 @@ import {
   type DeviceQueryResponse,
   type UiLanguage,
 } from "@codeden/contracts";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { skipToken, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { type ReactNode, useCallback, useId, useRef, useState } from "react";
 import { NETWORK_KEY } from "@/components/settings/network-password";
@@ -28,7 +28,6 @@ import { type MessageKey, useI18n } from "@/lib/i18n";
 import { busyLabel, deviceCalendarScope } from "./device-ask-time";
 import { loadBots, loadConversationId } from "./personal-api";
 
-const CAPABILITY = "personal_assist.device_query";
 const SNAPSHOT_KEY = ["snapshot"] as const;
 
 type Target = { deviceId: string; botId: string; conversationId: string };
@@ -71,7 +70,7 @@ const errorCode = (error: unknown) => (error instanceof ApiRequestError ? error.
 
 const askingRefused = (error: unknown) =>
   errorCode(error) === "capability_unavailable" &&
-  (error as ApiRequestError).capability === CAPABILITY;
+  (error as ApiRequestError).capability === "personal_assist.device_query";
 
 const memoryUnknown = (error: unknown) =>
   askingRefused(error) && (error as ApiRequestError).capabilityReason === "missing_dependency";
@@ -136,7 +135,7 @@ export function DeviceAsk() {
     retry: false,
   });
 
-  const capability = capabilityState(capabilities, CAPABILITY);
+  const capability = capabilityState(capabilities, "personal_assist.device_query");
   if (!local || (capability.state === "unavailable" && capability.reason === "not_built"))
     return null;
   const failed = bots.isError || conversation.isError;
@@ -251,22 +250,23 @@ function Questions({ target }: { target: Target }) {
   const client = useClient();
   const queryClient = useQueryClient();
   const { t } = useI18n();
-  const open = isCapabilityAvailable(useCapabilities(), CAPABILITY);
+  const open = isCapabilityAvailable(useCapabilities(), "personal_assist.device_query");
   const key = ["personal-connections", "device-ask", "ready", target] as const;
   const ready = useQuery({
     queryKey: key,
-    queryFn: async ({ signal }): Promise<DeviceDiscoveryResponse | null> => {
-      try {
-        return await client.network.discoverDeviceQueries(target, signal);
-      } catch (error) {
-        const code = errorCode(error);
-        if (!NOT_ALLOWED_CODES.has(code)) throw error;
-        if (code === "capability_unavailable")
-          void queryClient.invalidateQueries({ queryKey: SNAPSHOT_KEY });
-        return null;
-      }
-    },
-    enabled: open,
+    queryFn: open
+      ? async ({ signal }) => {
+          try {
+            return await client.network.discoverDeviceQueries(target, signal);
+          } catch (error) {
+            const code = errorCode(error);
+            if (!NOT_ALLOWED_CODES.has(code)) throw error;
+            if (code === "capability_unavailable")
+              void queryClient.invalidateQueries({ queryKey: SNAPSHOT_KEY });
+            return null;
+          }
+        }
+      : skipToken,
     refetchInterval: 5_000,
     gcTime: 0,
     retry: false,
@@ -326,6 +326,7 @@ function Question({
 }) {
   const client = useClient();
   const { lang, t } = useI18n();
+  const open = isCapabilityAvailable(useCapabilities(), "personal_assist.device_query");
   const [waiting, setWaiting] = useState(false);
   const [answer, setAnswer] = useState<DeviceQueryResponse | null>(null);
   const [failure, setFailure] = useState<MessageKey | null>(null);
@@ -405,7 +406,7 @@ function Question({
               {t("channels.deviceAsk.cancel")}
             </Button>
           )}
-          {available && !waiting && (
+          {open && available && !waiting && (
             <Button
               type="button"
               size="sm"

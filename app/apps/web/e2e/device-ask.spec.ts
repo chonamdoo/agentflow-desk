@@ -90,6 +90,14 @@ const presence = (token: string, supportedKinds: string[]) =>
     token,
   );
 
+async function deviceQueryFlag() {
+  const snapshot = await api<{ capabilities: { items: Record<string, { state: string }> } }>(
+    "GET",
+    "/snapshot",
+  );
+  return snapshot.capabilities.items["personal_assist.device_query"]?.state;
+}
+
 async function openAsk(page: Page) {
   await page.goto(`${server.url}/channels`);
   await page.getByTestId("channels-tab-connectors").click();
@@ -140,6 +148,7 @@ test("asks a paired phone once and sends an answer to the bot only when its butt
   const contact = page.getByTestId("device-ask-contact_selected");
   await expect(contact.getByRole("button", { name: "켜기" })).toBeVisible();
   await expect(ask.getByRole("button", { name: "물어보기" })).toHaveCount(0);
+  expect(await deviceQueryFlag()).toBe("unavailable");
   expect(asked).toEqual([]);
   await calendar.getByRole("button", { name: "켜기" }).click();
   await expect(page.getByTestId("device-ask-prepare")).toBeVisible();
@@ -150,6 +159,9 @@ test("asks a paired phone once and sends an answer to the bot only when its butt
   await presence(sessionToken, ["contact_selected"]);
   await expect(calendar).toContainText("휴대폰 권한 필요", { timeout: 10_000 });
   await presence(sessionToken, ["calendar_busy", "contact_selected"]);
+  await expect(calendar.getByRole("button", { name: "물어보기" })).toBeVisible({ timeout: 10_000 });
+  expect(await deviceQueryFlag()).toBe("available");
+  expect(asked).toContain("/api/personal-connections/device/discovery");
   await calendar.getByRole("button", { name: "물어보기" }).click({ timeout: 10_000 });
   await expect(calendar).toContainText("휴대폰에서 확인 중");
   const { requests } = await pendingOnPhone(sessionToken);
@@ -230,6 +242,12 @@ test("asks a paired phone once and sends an answer to the bot only when its butt
   await expect(contact.getByRole("button", { name: "켜기" })).toBeVisible();
   await expect(page.getByTestId("device-ask-prepare")).toHaveCount(0);
   await expect(ask.getByRole("button", { name: "물어보기" })).toHaveCount(0);
+  expect(await deviceQueryFlag()).toBe("unavailable");
+  await expect(
+    page.waitForRequest(/\/api\/personal-connections\/device\/(discovery|query)$/, {
+      timeout: 7_000,
+    }),
+  ).rejects.toThrow();
 
   const { bot: unknown } = await api<{ bot: { botId: string } }>("POST", "/bots", {
     displayName: "기억 모름",
