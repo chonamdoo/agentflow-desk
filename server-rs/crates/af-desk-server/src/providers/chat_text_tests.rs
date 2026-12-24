@@ -26,6 +26,10 @@ const TEXTS: &[&str] = &[
     "--",
     "-",
     "\"quoted\" 'single' $HOME `cmd` \\n \\",
+    "/help",
+    "/review 123 main",
+    "/plan\n첫 줄\n둘째 줄\n",
+    "  /status  \n",
 ];
 
 const ANSWERING_CLI: &str = r#"#!/bin/sh
@@ -429,56 +433,165 @@ async fn chat_text_arrives_while_the_launch_step_is_still_running() {
 
 #[tokio::test]
 async fn early_exit_reports_the_same_error_for_long_text() {
-    let script = "#!/bin/sh\nprintf '%s\\n' 'stopped early' >&2\nexit 3\n";
+    let unread = "#!/bin/sh\nprintf '%s\\n' 'stopped early' >&2\nexit 3\n";
+    let partly_read =
+        "#!/bin/sh\nhead -c 8 >/dev/null\nprintf '%s\\n' 'stopped early' >&2\nexit 3\n";
     for provider in SupportedProvider::ALL {
-        let workspace = Workspace::new();
-        let cli = workspace.cli(script);
-        let mut errors = Vec::new();
-        for text in [REFERENCE.to_string(), long_text()] {
-            let Some(transport) = one_shot(&workspace, provider, &text) else {
-                continue;
-            };
-            let outcome = run_turn(&cli, &transport, handles(None), |_| {}).await;
-            let Err(error) = outcome else {
-                panic!("turn fails");
-            };
-            errors.push((error.code, error.message));
+        for script in [unread, partly_read] {
+            let workspace = Workspace::new();
+            let cli = workspace.cli(script);
+            let mut errors = Vec::new();
+            for text in [REFERENCE.to_string(), long_text()] {
+                let Some(transport) = one_shot(&workspace, provider, &text) else {
+                    continue;
+                };
+                let outcome = run_turn(&cli, &transport, handles(None), |_| {}).await;
+                let Err(error) = outcome else {
+                    panic!("turn fails");
+                };
+                errors.push((error.code, error.message));
+            }
+            assert!(
+                errors.windows(2).all(|pair| pair[0] == pair[1]),
+                "{}: {errors:?}",
+                provider.id()
+            );
         }
-        assert!(
-            errors.windows(2).all(|pair| pair[0] == pair[1]),
-            "{}: {errors:?}",
-            provider.id()
-        );
     }
 }
 
 #[tokio::test]
-async fn cancel_ends_a_turn_whose_input_is_never_read() {
-    let script = "#!/bin/sh\n: > \"$(dirname \"$0\")/ready\"\nexec sleep 60\n";
+async fn cancel_ends_a_turn_that_stops_reading_its_input() {
+    let unread = "#!/bin/sh\n: > \"$(dirname \"$0\")/ready\"\nexec sleep 60\n";
+    let partly_read =
+        "#!/bin/sh\nhead -c 8 >/dev/null\n: > \"$(dirname \"$0\")/ready\"\nexec sleep 60\n";
+    for provider in SupportedProvider::ALL {
+        for script in [unread, partly_read] {
+            let workspace = Workspace::new();
+            let Some(transport) = one_shot(&workspace, provider, &long_text()) else {
+                continue;
+            };
+            let cli = workspace.cli(script);
+            let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+            let ready = workspace.dir.join("ready");
+            let canceller = tokio::spawn(async move {
+                while !ready.exists() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                let _ = cancel_tx.send(());
+            });
+            let outcome = tokio::time::timeout(
+                Duration::from_secs(30),
+                run_turn(&cli, &transport, handles(Some(cancel_rx)), |_| {}),
+            )
+            .await
+            .expect("cancel returns");
+            let Err(error) = outcome else {
+                panic!("cancelled");
+            };
+            canceller.abort();
+            assert_eq!(error.code, "turn_cancelled", "{}", provider.id());
+        }
+    }
+}
+
+#[test]
+fn inactivity_limit_ends_a_turn_that_stops_reading_its_input() {
+    const CHILD: &str = "AF_CHAT_TEXT_INACTIVITY_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let (_, module) = module_path!().split_once("::").expect("module");
+        let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .arg(format!(
+                "{module}::inactivity_limit_ends_a_turn_that_stops_reading_its_input"
+            ))
+            .args(["--exact", "--test-threads=1"])
+            .env(CHILD, "1")
+            .env("AFDESK_INACTIVITY_TIMEOUT_SECS", "2")
+            .output()
+            .expect("child test");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime")
+        .block_on(async {
+            let script = "#!/bin/sh\nhead -c 8 >/dev/null\nexec sleep 60\n";
+            for provider in SupportedProvider::ALL {
+                let workspace = Workspace::new();
+                let Some(transport) = one_shot(&workspace, provider, &long_text()) else {
+                    continue;
+                };
+                let cli = workspace.cli(script);
+                let outcome = tokio::time::timeout(
+                    Duration::from_secs(30),
+                    run_turn(&cli, &transport, handles(None), |_| {}),
+                )
+                .await
+                .expect("limit applies");
+                let Err(error) = outcome else {
+                    panic!("times out");
+                };
+                assert_eq!(error.code, "turn_timeout", "{}", provider.id());
+            }
+        });
+}
+
+#[tokio::test]
+async fn no_input_writer_outlives_the_turn() {
+    let script = r#"#!/bin/sh
+here=$(dirname "$0")
+exec 3<&0
+/usr/bin/perl -e '
+use POSIX qw(setsid);
+setsid();
+alarm 30;
+open(my $held, ">", "$ARGV[0]/held") or die;
+close $held;
+select(undef, undef, undef, 0.05) until -e "$ARGV[0]/go";
+my $total = 0;
+while (my $read = sysread(STDIN, my $buffer, 65536)) { $total += $read }
+open(my $out, ">", "$ARGV[0]/count.tmp") or die;
+print $out $total;
+close $out;
+rename("$ARGV[0]/count.tmp", "$ARGV[0]/count");
+' "$here" <&3 >/dev/null 2>&1 &
+while [ ! -e "$here/held" ]; do sleep 0.05; done
+exit 3
+"#;
+    let text = long_text();
     for provider in SupportedProvider::ALL {
         let workspace = Workspace::new();
-        let Some(transport) = one_shot(&workspace, provider, &long_text()) else {
+        let Some(transport) = one_shot(&workspace, provider, &text) else {
             continue;
         };
         let cli = workspace.cli(script);
-        let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
-        let ready = workspace.dir.join("ready");
-        let canceller = tokio::spawn(async move {
-            while !ready.exists() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-            let _ = cancel_tx.send(());
-        });
         let outcome = tokio::time::timeout(
             Duration::from_secs(30),
-            run_turn(&cli, &transport, handles(Some(cancel_rx)), |_| {}),
+            run_turn(&cli, &transport, handles(None), |_| {}),
         )
         .await
-        .expect("cancel returns");
-        let Err(error) = outcome else {
-            panic!("cancelled");
-        };
-        canceller.abort();
-        assert_eq!(error.code, "turn_cancelled", "{}", provider.id());
+        .expect("turn returns");
+        assert!(outcome.is_err(), "{}", provider.id());
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        std::fs::write(workspace.dir.join("go"), "").expect("go");
+        let count = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Ok(count) = std::fs::read_to_string(workspace.dir.join("count")) {
+                    break count;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("holder reports");
+        let read: usize = count.trim().parse().expect("count");
+        assert!(read < text.len(), "{}: {read}", provider.id());
     }
 }
