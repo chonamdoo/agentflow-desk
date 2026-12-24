@@ -33,7 +33,7 @@ const CONVERSATIONS: [(&str, &str); 3] = [
     ("agy", "gemini-4-neon"),
 ];
 
-static CASES: [(&str, fn()); 11] = [
+static CASES: [(&str, fn()); 12] = [
     (
         "closing_the_last_window_keeps_running_conversations",
         closing_the_last_window_keeps_running_conversations,
@@ -53,6 +53,10 @@ static CASES: [(&str, fn()); 11] = [
     (
         "a_reopened_app_takes_over_the_server_left_behind",
         a_reopened_app_takes_over_the_server_left_behind,
+    ),
+    (
+        "a_data_folder_behind_a_link_is_handled_the_same",
+        a_data_folder_behind_a_link_is_handled_the_same,
     ),
     (
         "reconnecting_keeps_the_server_and_its_work",
@@ -230,6 +234,12 @@ impl World {
 
     fn home(&self) -> PathBuf {
         self.path("desk")
+    }
+
+    fn link_home(&self) {
+        let real = self.path("desk-real");
+        fs::rename(self.home(), &real).expect("move the data folder");
+        std::os::unix::fs::symlink(&real, self.home()).expect("link the data folder");
     }
 
     fn release_work(&self) {
@@ -930,6 +940,40 @@ fn a_reopened_app_takes_over_the_server_left_behind() {
         !is_alive(server.pid),
         "the taken over server outlived the app"
     );
+}
+
+fn a_data_folder_behind_a_link_is_handled_the_same() {
+    let mut world = World::new("linked-home");
+    world.link_home();
+    world.allow_conversations();
+    world.open_app();
+    let server = world.server();
+    let project_id = world.add_project(&server);
+    let provider = CONVERSATIONS[0].0;
+    let session_id = world.start_conversation(&server, &project_id, CONVERSATIONS[0]);
+    let worker = world.wait_for_worker(provider);
+    world.close_last_window();
+    server.assert_stays("a conversation is running");
+
+    world.open_app();
+
+    assert_eq!(world.server().pid, server.pid, "the same server is reused");
+    world.assert_single_server(server.pid);
+    assert!(is_alive(worker), "reopening stopped the conversation");
+    world.release_work();
+    wait_until("the conversation to finish", TURN_LIMIT, || {
+        server.turn_statuses(&session_id) == ["completed"]
+    });
+    world.quit_app();
+    assert!(
+        !is_alive(server.pid),
+        "the taken over server outlived the app"
+    );
+
+    world.open_app();
+    let next = world.server();
+    world.close_last_window();
+    next.assert_stops_by_itself();
 }
 
 fn a_force_quit_app_leaves_work_for_the_next_app() {

@@ -92,7 +92,13 @@ pub(crate) fn keep_or_replace(
 ) -> Option<ManagedDeskServer> {
     let held_pid = held.as_ref().map(ManagedDeskServer::pid);
     if held_pid.is_none() || held_pid != found_pid {
-        return std::mem::replace(held, found);
+        let mut replaced = std::mem::replace(held, found);
+        if let (Some(next), Some(old)) = (held.as_mut(), replaced.as_mut())
+            && next.home_dir == old.home_dir
+        {
+            next.owner_lock = next.owner_lock.take().or(old.owner_lock.take());
+        }
+        return replaced;
     }
     if let (Some(current), Some(mut again)) = (held.as_mut(), found) {
         current.owner_lock = current.owner_lock.take().or(again.owner_lock.take());
@@ -310,6 +316,9 @@ mod tests {
     use super::*;
     use serde_json::{Value, json};
 
+    #[cfg(unix)]
+    use crate::server_host::record_desktop_backend;
+
     fn snapshot(sessions: Value, af: Value) -> Snapshot {
         serde_json::from_value(json!({
             "seq": 1,
@@ -428,6 +437,60 @@ mod tests {
         let replaced = keep_or_replace(&mut held, None, None);
         assert_eq!(replaced.as_ref().map(ManagedDeskServer::pid), second);
         assert!(held.is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replacing_a_held_server_hands_over_ownership() {
+        let home = std::env::temp_dir().join(format!("af-leftover-hand-{}", std::process::id()));
+        let mut old = live_server();
+        old.owner_lock = claim_ownership(&home);
+        let mut held = Some(old);
+        let next = live_server();
+        let next_pid = Some(next.pid());
+
+        drop(keep_or_replace(&mut held, Some(next), next_pid));
+
+        assert!(claim_ownership(&home).is_none(), "ownership was dropped");
+        drop(held);
+        assert!(claim_ownership(&home).is_some(), "ownership was kept");
+        fs::remove_dir_all(&home).expect("remove test home");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_server_started_through_links_is_still_recognised() {
+        let root = std::env::temp_dir().join(format!("af-leftover-link-{}", std::process::id()));
+        let real = root.join("real home");
+        fs::create_dir_all(&real).expect("create the data folder");
+        let home = root.join("linked home");
+        std::os::unix::fs::symlink(&real, &home).expect("link the data folder");
+        let program = root.join("server.sh");
+        fs::write(&program, "read -r _\n").expect("write the stand-in server");
+        let entry = root.join("linked server.sh");
+        std::os::unix::fs::symlink(&program, &entry).expect("link the server");
+        let mut child = Command::new("/bin/sh")
+            .arg(&entry)
+            .arg("--home")
+            .arg(&home)
+            .args(["--port", "0"])
+            .stdin(Stdio::piped())
+            .spawn()
+            .expect("start the stand-in server");
+
+        let record = record_desktop_backend(&home, child.id(), 0, &entry)
+            .expect("record the stand-in server")
+            .expect("inspect the stand-in server");
+
+        assert!(is_running(&record));
+        for spelling in [&home, &real] {
+            assert!(recorded_server(spelling).is_some(), "{spelling:?}");
+        }
+
+        child.kill().expect("stop the stand-in server");
+        child.wait().expect("reap the stand-in server");
+        assert!(!is_running(&record));
+        fs::remove_dir_all(&root).expect("remove test root");
     }
 
     #[test]

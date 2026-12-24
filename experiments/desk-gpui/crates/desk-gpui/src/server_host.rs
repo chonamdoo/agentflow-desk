@@ -2219,7 +2219,8 @@ pub fn verify_backend_identity(
     let entry_matches = has_command_fragment(&live.command_line, &record.entry.to_string_lossy())
         || fs::canonicalize(&record.entry).ok().is_some_and(|canon| {
             has_command_fragment(&live.command_line, &canon.to_string_lossy())
-        });
+        })
+        || has_linked_entry(&live.command_line, &record.entry);
     if !entry_matches {
         return false;
     }
@@ -2246,7 +2247,31 @@ fn has_home_arg(command_line: &str, record_home: &Path, expected_home: &Path) ->
     candidates.into_iter().any(|home| {
         has_command_fragment(command_line, &format!("--home {home}"))
             || has_command_fragment(command_line, &format!("--home={home}"))
+    }) || has_linked_home(command_line, record_home)
+}
+
+fn has_linked_home(command_line: &str, record_home: &Path) -> bool {
+    let command = normalize_ws(command_line);
+    command.match_indices(" --home").any(|(start, flag)| {
+        let rest = &command[start + flag.len()..];
+        rest.strip_prefix(' ')
+            .or_else(|| rest.strip_prefix('='))
+            .map(|value| value.split_once(" --").map_or(value, |(value, _)| value))
+            .is_some_and(|value| paths_equivalent(Path::new(value), record_home))
     })
+}
+
+fn has_linked_entry(command_line: &str, entry: &Path) -> bool {
+    let Ok(target) = fs::canonicalize(entry) else {
+        return false;
+    };
+    let command = normalize_ws(command_line);
+    let program = command
+        .split_once(" --")
+        .map_or(command.as_str(), |(program, _)| program);
+    std::iter::once(0)
+        .chain(program.match_indices(' ').map(|(space, _)| space + 1))
+        .any(|start| fs::canonicalize(&program[start..]).is_ok_and(|path| path == target))
 }
 
 fn has_command_fragment(command_line: &str, fragment: &str) -> bool {
