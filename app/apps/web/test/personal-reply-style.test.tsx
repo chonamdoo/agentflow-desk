@@ -1,4 +1,8 @@
-import { type NetworkStatus, PersonalStyleText } from "@codeden/contracts";
+import {
+  type NetworkStatus,
+  type PersonalAssistContext,
+  PersonalStyleText,
+} from "@codeden/contracts";
 import { act, fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { PersonalReplyStyleSettings } from "@/components/settings/personal-reply-style";
@@ -14,6 +18,17 @@ import { snapshotKey } from "@/lib/queries";
 import { useConnectionStore } from "@/stores/connection";
 import { useLocaleStore } from "@/stores/locale";
 import { renderWithClient } from "./utils";
+
+vi.mock("@/lib/api/personal-suggestions", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/api/personal-suggestions")>()),
+  fetchPersonalPreferencesForOwner: async ({ accountId }: PersonalAssistContext) => ({
+    accountId,
+    feature: "reply_style",
+    optedOut: false,
+    snoozedUntilMs: null,
+    dismissedAtMs: null,
+  }),
+}));
 
 const context = { accountId: "mine", deviceId: "browser" };
 const saved = { accountId: "mine", exampleId: "saved-1", text: "Thanks!", createdAtMs: 45 };

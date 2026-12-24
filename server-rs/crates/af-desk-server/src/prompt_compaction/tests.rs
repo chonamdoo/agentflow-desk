@@ -43,7 +43,7 @@ fn claude_launch_args(
     prompt: &str,
     instructions: &TurnInstructions,
     handoff_context: Option<&str>,
-) -> Vec<String> {
+) -> (Vec<String>, String) {
     let env = AccountRuntimeEnv::default();
     let transport = ClaudeAdapter.launch(&TurnRequest {
         prompt,
@@ -66,7 +66,7 @@ fn claude_launch_args(
         cwd: None,
     });
     match transport {
-        TurnTransport::OneShotCli { spawn, .. } => spawn.args,
+        TurnTransport::OneShotCli { spawn, .. } => (spawn.args, spawn.input.unwrap_or_default()),
         other => panic!("expected OneShotCli for Claude, got {other:?}"),
     }
 }
@@ -1041,7 +1041,7 @@ fn incremental_watermarked_compaction_preserves_static_claude_system_prefix_acro
     let instructions = TurnInstructions::empty().with_section(static_role);
     let prefix_sha = compute_static_prefix_sha256(static_role);
 
-    let args_before = claude_launch_args("Initial turn prompt", &instructions, None);
+    let (args_before, _) = claude_launch_args("Initial turn prompt", &instructions, None);
     let sys_before = cli_flag_value(&args_before, "--append-system-prompt").expect("sys_before");
 
     let cp_wave1 = compact_bot_conversation_checkpoint_structured(
@@ -1069,9 +1069,9 @@ fn incremental_watermarked_compaction_preserves_static_claude_system_prefix_acro
         render_bot_checkpoint_handoff_prefix(&db, "bot-p2-wave", "conv-wave", 45, Some(&cp_wave1))
             .expect("render wave 1")
             .expect("handoff wave 1");
-    let args_wave1 = claude_launch_args("Turn 45 prompt", &instructions, Some(&handoff_wave1));
+    let (args_wave1, user_wave1) =
+        claude_launch_args("Turn 45 prompt", &instructions, Some(&handoff_wave1));
     let sys_wave1 = cli_flag_value(&args_wave1, "--append-system-prompt").expect("sys_wave1");
-    let user_wave1 = cli_flag_value(&args_wave1, "-p").expect("user_wave1");
     assert_eq!(sys_before.as_bytes(), sys_wave1.as_bytes());
     assert!(user_wave1.contains(STRUCTURED_CHECKPOINT_FORMAT_VERSION));
 
@@ -1108,7 +1108,7 @@ fn incremental_watermarked_compaction_preserves_static_claude_system_prefix_acro
         render_bot_checkpoint_handoff_prefix(&db, "bot-p2-wave", "conv-wave", 61, Some(&cp_wave2))
             .expect("render wave 2")
             .expect("handoff wave 2");
-    let args_wave2 = claude_launch_args("Turn 61 prompt", &instructions, Some(&handoff_wave2));
+    let (args_wave2, _) = claude_launch_args("Turn 61 prompt", &instructions, Some(&handoff_wave2));
     let sys_wave2 = cli_flag_value(&args_wave2, "--append-system-prompt").expect("sys_wave2");
     assert_eq!(sys_before.as_bytes(), sys_wave2.as_bytes());
 }
