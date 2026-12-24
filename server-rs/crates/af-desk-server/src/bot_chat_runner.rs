@@ -24,6 +24,7 @@ use serde_json::{Value, json};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 use tokio::task::JoinSet;
 
+use crate::agent_instructions::RepoInstructionFiles;
 use crate::agy_routing::{RoutingCall, RoutingToolset};
 use crate::event_hub::{Batch4State, sync_db_events_and_notify};
 use crate::power_gate::{BeforeDeliveryGate, PowerGateDeferReason};
@@ -34,6 +35,7 @@ use crate::providers::drivers::{
     non_empty_trimmed, parse_json_objects_rev, parse_json_values_fwd, parse_single_json_payload,
     resolve_account_env_for_spec, run_turn_with_evidence,
 };
+use crate::providers::login_dirs::LoginDirGuard;
 use crate::providers::{
     AccountRuntimeEnv as ProviderAccountRuntimeEnv, BotRouting, BotTurnContext, BotWriteMode,
     EffectiveInstructions, IsolationScope, ProcessSpec, ProfileDirEnv, ProviderError,
@@ -299,6 +301,7 @@ fn legacy_readonly_subagent_invocation(
         args,
         env: BTreeMap::new(),
         env_remove: Vec::new(),
+        login_guard: LoginDirGuard::Unguarded,
     }
 }
 
@@ -3456,6 +3459,7 @@ impl BotCliTurn {
             .filter(|s| !s.is_empty());
         let shared_instructions = resolve_bot_shared_instructions(
             &runtime.data_dir,
+            &spec.provider,
             spec.cwd,
             spec.is_bound_project,
             bot_project_id,
@@ -5333,7 +5337,7 @@ fn is_bot_cli_provider(provider: &str) -> bool {
 }
 
 pub(crate) fn read_vault_secret_keys(data_dir: &Path) -> BTreeMap<String, Value> {
-    let file = data_dir.join("secrets.json");
+    let file = data_dir.join(crate::provider_secrets_store::SECRETS_FILE_NAME);
     let Ok(raw) = std::fs::read_to_string(file) else {
         return BTreeMap::new();
     };
@@ -6330,6 +6334,7 @@ fn is_outside_project_read_dir(cwd: &Path, read_dir: &Path) -> bool {
 
 fn resolve_bot_shared_instructions(
     data_dir: &Path,
+    provider: &str,
     cwd: &Path,
     is_bound_project: bool,
     project_id: Option<&str>,
@@ -6340,12 +6345,16 @@ fn resolve_bot_shared_instructions(
         return EffectiveInstructions::load_for_bot(data_dir, None, false, include_response_style);
     }
     let effective_project_dir = project_read_dir.unwrap_or(cwd);
-    let outside_checkout = is_outside_project_read_dir(cwd, effective_project_dir);
+    let repo_instruction_files = if is_outside_project_read_dir(cwd, effective_project_dir) {
+        RepoInstructionFiles::OutsideCheckout
+    } else {
+        crate::root_instruction_fallback::for_bot(provider, effective_project_dir)
+    };
     EffectiveInstructions::load_for_bot_project(
         data_dir,
         Some(effective_project_dir),
         project_id,
-        outside_checkout,
+        &repo_instruction_files,
         include_response_style,
     )
 }
@@ -6953,6 +6962,7 @@ async fn run_single_subagent_task(
     let (cwd, is_bound_project) = turn_cwd(runtime, turn)?;
     let shared_instructions = resolve_bot_shared_instructions(
         &runtime.data_dir,
+        &task_call.slot.harness,
         &cwd,
         is_bound_project,
         turn.bot["projectId"].as_str(),
@@ -12365,6 +12375,57 @@ done
     }
 
     #[test]
+    fn bot_gets_one_root_file_only_when_its_cli_cannot_read_it_inside_the_project() {
+        let root = std::env::temp_dir().join(format!("bot-root-file-{}", uuid::Uuid::new_v4()));
+        let data_dir = root.join("data");
+        let project = root.join("project");
+        let outside = root.join("outside");
+        for dir in [&data_dir, &project, &outside] {
+            fs::create_dir_all(dir).expect("dir");
+        }
+        fs::write(
+            data_dir.join("settings.json"),
+            r#"{"responseStyle":{"preset":"none","customText":""}}"#,
+        )
+        .expect("settings");
+        fs::write(data_dir.join("INSTRUCTIONS.md"), "Global rule.\n").expect("global");
+        fs::write(project.join("AGENTS.md"), "Agents rule.\n").expect("agents");
+        let load = |provider: &str, cwd: &Path, bound: bool, read_dir: Option<&Path>| {
+            resolve_bot_shared_instructions(&data_dir, provider, cwd, bound, None, read_dir, true)
+                .as_deref()
+                .map(ToOwned::to_owned)
+        };
+        let base = "[Global Instructions]\nGlobal rule.";
+        let with_agents = format!("{base}\n\n[Project AGENTS.md]\nAgents rule.");
+
+        assert_eq!(
+            load("claude", &project, true, None).as_deref(),
+            Some(with_agents.as_str())
+        );
+        for provider in ["codex", "agy"] {
+            assert_eq!(
+                load(provider, &project, true, None).as_deref(),
+                Some(base),
+                "{provider}"
+            );
+        }
+        for provider in ["claude", "codex", "agy"] {
+            assert_eq!(
+                load(provider, &project, false, None).as_deref(),
+                Some(base),
+                "{provider} unbound"
+            );
+            assert_eq!(
+                load(provider, &outside, true, Some(&project)).as_deref(),
+                Some(with_agents.as_str()),
+                "{provider} outside the project"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn direct_bot_turn_resolves_bound_and_default_project_cwd() {
         let root =
             std::env::temp_dir().join(format!("af-bot-cwd-test-{}", af_desk_db::write::new_uuid()));
@@ -12576,6 +12637,26 @@ while [ "$i" -lt 1100 ]; do
 done
 "#;
 
+    #[test]
+    fn the_unregistered_subagent_still_runs_without_a_wrapper() {
+        for profile in [
+            ToolProfile::NoTools,
+            ToolProfile::ReadOnlyExplorer,
+            ToolProfile::WriteWorker,
+        ] {
+            let spawn = legacy_readonly_subagent_invocation(
+                LegacySubagentHarness::Cursor,
+                "check",
+                None,
+                None,
+                None,
+                None,
+                profile,
+            );
+            assert_eq!(spawn.login_guard, LoginDirGuard::Unguarded, "{profile:?}");
+        }
+    }
+
     async fn run_fake_cursor(body: &str) -> Result<ProviderCliOutput, CliTurnError> {
         let dir = std::env::temp_dir().join(format!("af-cursor-terminal-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).expect("temp dir");
@@ -12595,6 +12676,7 @@ done
             args: Vec::new(),
             env: BTreeMap::new(),
             env_remove: Vec::new(),
+            login_guard: Default::default(),
         };
         let output = run_legacy_readonly_subagent_one_shot(
             &cli,

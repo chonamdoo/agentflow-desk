@@ -182,6 +182,7 @@ STAGE10_SERVER_ISOLATED_E2E_TARGETS=(
   "channels_connectors_p3_e2e"
   "channels_ops_tickets_inbound_g32_e2e"
   "claude_session_isolation"
+  "login_dirs_read_deny_e2e"
   "codebase_gardener_bot_e2e"
   "codeden_678_685_http"
   "codeden_679_provider_disable"
@@ -472,6 +473,7 @@ build_ci_test_args() {
     SERVER_TEST_ARGS+=(--test "$target")
   done
   SERVER_LIB_TEST_ARGS=(--lib -- "${SERVER_LIB_TEST_FILTERS[@]}")
+  FOURTH_PROVIDER_TEST_ARGS=(--features synthetic-provider --test fourth_provider_e2e)
   STAGE10_JOURNEY_RUNNER_E2E_ARGS=()
   for target in "${STAGE10_JOURNEY_RUNNER_E2E_TARGETS[@]}"; do
     STAGE10_JOURNEY_RUNNER_E2E_ARGS+=(--test "$target")
@@ -494,6 +496,7 @@ build_ci_test_args() {
   ci_test_run "$SERVER_MANIFEST_REL" "$ADR_LINT_PKG"
   ci_test_run "$SERVER_MANIFEST_REL" "$DESK_SERVER_PKG" "${SERVER_TEST_ARGS[@]}"
   ci_test_run "$SERVER_MANIFEST_REL" "$DESK_SERVER_PKG" "${SERVER_LIB_TEST_ARGS[@]}"
+  ci_test_run "$SERVER_MANIFEST_REL" "$DESK_SERVER_PKG" "${FOURTH_PROVIDER_TEST_ARGS[@]}"
   ci_test_run "$SERVER_MANIFEST_REL" "$DESK_SERVER_PKG" --test "$PINNED_AF_TEST_TARGET"
   for spec in "${STAGE10_CARGO_TEST_SPECS[@]}"; do
     IFS='|' read -r pkg extra_flags <<< "$spec"
@@ -688,6 +691,7 @@ run_stage_8() {
   done
   desk_server_test "${SERVER_TEST_ARGS[@]}"
   desk_server_test "${SERVER_LIB_TEST_ARGS[@]}"
+  desk_server_test "${FOURTH_PROVIDER_TEST_ARGS[@]}"
 }
 
 run_stage_9() {

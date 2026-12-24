@@ -20,6 +20,8 @@ use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
 
+mod root_instruction_fallback;
+
 const TEST_TOKEN: &str = "c48-project-hooks-compaction-token-0123456789";
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -110,6 +112,16 @@ async fn spawn_isolated_server(
     fake_provider_bin: Option<&Path>,
     current_dir: Option<&Path>,
 ) -> ChildServer {
+    spawn_isolated_server_with_env(root, home_dir, fake_provider_bin, current_dir, &[]).await
+}
+
+async fn spawn_isolated_server_with_env(
+    root: &Path,
+    home_dir: &Path,
+    fake_provider_bin: Option<&Path>,
+    current_dir: Option<&Path>,
+    extra_env: &[(&str, &str)],
+) -> ChildServer {
     let lock_home = root.join("lock");
     let data_dir = root.join("data");
     fs::create_dir_all(&lock_home).expect("lock dir");
@@ -150,6 +162,7 @@ async fn spawn_isolated_server(
     if let Some(dir) = current_dir {
         cmd.current_dir(dir);
     }
+    cmd.envs(extra_env.iter().copied());
 
     let mut child = cmd.spawn().expect("spawn af-desk-server");
     let stdout = child.stdout.take().expect("stdout pipe");
@@ -1344,10 +1357,14 @@ async fn compaction_model_change_cancel_and_resume_preserve_instructions_permiss
                 )
                 .await;
                 assert_eq!(st_ev, StatusCode::OK);
-                if snap_ev["items"]
-                    .to_string()
-                    .contains("src/interrupted_work.rs")
-                {
+                let evidence_saved = snap_ev["items"].as_array().is_some_and(|items| {
+                    items.iter().any(|entry| {
+                        entry["item"]["fileEvidence"]
+                            .to_string()
+                            .contains("src/interrupted_work.rs")
+                    })
+                });
+                if evidence_saved {
                     break;
                 }
                 assert!(
@@ -1438,11 +1455,7 @@ async fn compaction_model_change_cancel_and_resume_preserve_instructions_permiss
                 assert!(!turn6.contains("--dangerously-skip-permissions"), "{turn6}");
             }
             "codex" => {
-                assert!(
-                    turn6.contains("--sandbox\nread-only")
-                        || turn6.contains("sandbox_mode=\"read-only\""),
-                    "{turn6}"
-                );
+                assert!(turn6.contains("sandbox_mode=\"read-only\""), "{turn6}");
                 assert!(
                     !turn6.contains("--dangerously-bypass-approvals-and-sandbox"),
                     "{turn6}"
@@ -1564,7 +1577,7 @@ async fn codex_session_not_found_reseed_preserves_project_and_global_instruction
         "codex session_not_found reseed must preserve work items and completion evidence: {reseed_call}"
     );
     assert!(
-        reseed_call.contains("--sandbox\nread-only"),
+        reseed_call.contains("-c\nsandbox_mode=\"read-only\""),
         "codex reseed must preserve read-only permission scope: {reseed_call}"
     );
 

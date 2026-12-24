@@ -1359,7 +1359,7 @@ impl WriteTargetsInput {
     }
 }
 
-fn registered_provider_home_env_vars() -> Vec<(&'static str, bool)> {
+pub(crate) fn registered_provider_home_env_vars() -> Vec<(&'static str, bool)> {
     let mut env_vars = Vec::new();
     for descriptor in crate::providers::registered_descriptors() {
         let entry = (
@@ -1380,7 +1380,7 @@ fn is_macos_private_path(folded: &str) -> bool {
             .any(|root| path_equals_or_under_folded(folded, root))
 }
 
-fn login_name_key(path: &Path) -> String {
+pub(crate) fn login_name_key(path: &Path) -> String {
     let name = normalize_lexical_path(path);
     let folded = usual_path_spelling(Path::new(&name)).map_or_else(
         || fold_path_case(&name),
@@ -1427,6 +1427,12 @@ impl LoginGuard {
         for dir in
             collect_protected_login_dirs_with_env(Some(data_dir), None, provider_home_env_values)
         {
+            if !resolved_dirs.contains(&dir) {
+                resolved_dirs.push(dir);
+            }
+        }
+        for root in crate::providers::login_dirs::LoginDirs::for_data_dir(data_dir).roots() {
+            let dir = normalize_slash_path(&root.to_string_lossy());
             if !resolved_dirs.contains(&dir) {
                 resolved_dirs.push(dir);
             }
@@ -3690,6 +3696,25 @@ mod tests {
         );
     }
 
+    fn create_stored_session(db: &DeskDb, body: &Value) -> SessionRecord {
+        let provider = body["provider"].as_str().expect("provider");
+        let mut input = body.clone();
+        if crate::providers::SupportedProvider::from_id(provider).is_err() {
+            input["provider"] = json!("claude");
+        }
+        let (session, _) = db
+            .create_session(&input, af_desk_db::UsageInitiatorKind::Unknown)
+            .expect("create session");
+        db.with_conn(|conn| {
+            Ok(conn.execute(
+                "UPDATE sessions SET provider = ?2 WHERE id = ?1",
+                af_desk_db::rusqlite::params![session.id, provider],
+            )?)
+        })
+        .expect("store provider");
+        db.get_session(&session.id).expect("read session")
+    }
+
     #[test]
     fn a_new_chat_is_judged_by_the_origin_it_will_be_saved_with() {
         let (_dir, db) = temp_db();
@@ -3731,9 +3756,8 @@ mod tests {
                     expected,
                     "{provider} {origin}"
                 );
-                let (saved, _) = db
-                    .create_session(&body, af_desk_db::UsageInitiatorKind::Unknown)
-                    .expect("create session");
+                let saved = create_stored_session(&db, &body);
+                assert_eq!(saved.provider, provider);
                 assert_eq!(
                     evaluate_session_autonomy_on_db(&db, &settings, &saved, None, None).0,
                     expected,
@@ -3748,7 +3772,8 @@ mod tests {
         let (_dir, db) = temp_db();
         let settings = json!({});
         let open = |provider: &str, forked_from: Value, parent: Option<&str>| {
-            db.create_session(
+            create_stored_session(
+                &db,
                 &json!({
                     "provider": provider,
                     "role": "agent",
@@ -3757,10 +3782,7 @@ mod tests {
                     "parentSessionId": parent,
                     "forkedFrom": forked_from,
                 }),
-                af_desk_db::UsageInitiatorKind::Unknown,
             )
-            .expect("create session")
-            .0
         };
         let level = |session: &SessionRecord, grant: Option<ElevationGrant>| {
             let provenance = grant.map(|grant| TurnProvenance {

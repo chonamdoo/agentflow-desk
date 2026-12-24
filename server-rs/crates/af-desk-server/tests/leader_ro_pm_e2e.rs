@@ -471,7 +471,11 @@ print(json.dumps({"type": "item.completed", "item": {"type": "agent_message", "t
         .iter()
         .filter_map(|v| v.as_str().map(ToString::to_string))
         .collect();
-    assert!(argv1.windows(2).any(|w| w == ["--sandbox", "read-only"]));
+    assert!(
+        argv1
+            .windows(2)
+            .any(|w| w == ["-c", "sandbox_mode=\"read-only\""])
+    );
     assert!(
         argv1
             .windows(2)
@@ -817,7 +821,11 @@ else:
         .iter()
         .filter_map(|v| v.as_str().map(ToString::to_string))
         .collect();
-    assert!(argv2.windows(2).any(|w| w == ["--sandbox", "read-only"]));
+    assert!(
+        argv2
+            .windows(2)
+            .any(|w| w == ["-c", "sandbox_mode=\"read-only\""])
+    );
     assert!(
         argv2
             .windows(2)
@@ -989,7 +997,11 @@ else:
         .iter()
         .filter_map(|v| v.as_str().map(ToString::to_string))
         .collect();
-    assert!(argv2.windows(2).any(|w| w == ["--sandbox", "read-only"]));
+    assert!(
+        argv2
+            .windows(2)
+            .any(|w| w == ["-c", "sandbox_mode=\"read-only\""])
+    );
     assert!(
         argv2
             .windows(2)

@@ -75,6 +75,7 @@ pub mod subagent_stop;
 pub mod telegram_receive;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
+mod tool_call_items;
 pub mod tool_schema;
 pub mod types;
 pub mod validation;

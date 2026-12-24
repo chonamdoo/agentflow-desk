@@ -219,6 +219,19 @@ pub fn canonical_agy_account_scope_key(profile_kind: AgyProfileKind, account_id:
     }
 }
 
+pub(crate) fn acp_account_scope_key(
+    provider_id: &str,
+    profile_kind: AgyProfileKind,
+    account_id: &str,
+) -> String {
+    let key = canonical_agy_account_scope_key(profile_kind, account_id);
+    if key == AGY_HOST_SHARED_CACHE_KEY {
+        format!("host:{provider_id}")
+    } else {
+        key
+    }
+}
+
 impl AgyAcpSessionTracker {
     fn evict_if_over_capacity(state: &mut AgyAcpTrackerState) {
         while state.sessions.len() >= MAX_TRACKED_ACP_SESSIONS {
