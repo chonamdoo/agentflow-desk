@@ -16,6 +16,21 @@ pub(super) fn field(kind: ExternalConnectorKind) -> Option<(&'static str, &'stat
     }
 }
 
+pub(super) fn next_field(kind: ExternalConnectorKind, from: WizardField) -> WizardField {
+    match from {
+        WizardField::Label => WizardField::Account,
+        WizardField::Account => WizardField::PrimarySecret,
+        WizardField::PrimarySecret if kind == ExternalConnectorKind::Telegram => {
+            WizardField::SigningSecret
+        }
+        WizardField::PrimarySecret => WizardField::SecondarySecret,
+        WizardField::SecondarySecret if field(kind).is_some() => WizardField::SigningSecret,
+        WizardField::SecondarySecret | WizardField::SigningSecret => WizardField::AllowlistSenders,
+        WizardField::AllowlistSenders => WizardField::OAuthCode,
+        WizardField::OAuthCode => WizardField::Label,
+    }
+}
+
 fn names(kind: ExternalConnectorKind) -> &'static [&'static str] {
     match kind {
         ExternalConnectorKind::Slack => &["signingSecret"],
@@ -104,6 +119,22 @@ mod tests {
         assert_eq!(
             saved(ExternalConnectorKind::Telegram, ""),
             json!({ "botToken": "bot" })
+        );
+    }
+
+    #[test]
+    fn tab_from_the_token_reaches_only_a_field_that_is_shown() {
+        assert_eq!(
+            next_field(ExternalConnectorKind::Telegram, WizardField::PrimarySecret),
+            WizardField::SigningSecret
+        );
+        assert_eq!(
+            next_field(ExternalConnectorKind::Slack, WizardField::PrimarySecret),
+            WizardField::SecondarySecret
+        );
+        assert_eq!(
+            next_field(ExternalConnectorKind::Slack, WizardField::SecondarySecret),
+            WizardField::SigningSecret
         );
     }
 

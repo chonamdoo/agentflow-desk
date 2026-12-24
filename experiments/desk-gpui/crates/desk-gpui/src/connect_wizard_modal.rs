@@ -700,19 +700,8 @@ impl ConnectWizardModal {
             return;
         }
         if key == "tab" {
-            self.state.active_field = match self.state.active_field {
-                WizardField::Label => WizardField::Account,
-                WizardField::Account => WizardField::PrimarySecret,
-                WizardField::PrimarySecret => WizardField::SecondarySecret,
-                WizardField::SecondarySecret if signing::field(self.state.kind).is_some() => {
-                    WizardField::SigningSecret
-                }
-                WizardField::SecondarySecret | WizardField::SigningSecret => {
-                    WizardField::AllowlistSenders
-                }
-                WizardField::AllowlistSenders => WizardField::OAuthCode,
-                WizardField::OAuthCode => WizardField::Label,
-            };
+            self.state.active_field =
+                signing::next_field(self.state.kind, self.state.active_field);
             CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
             cx.notify();
             return;
