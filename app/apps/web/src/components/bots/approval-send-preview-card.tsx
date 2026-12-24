@@ -1,5 +1,7 @@
 import type { OutboundSendPreview } from "@codeden/contracts";
 import { Send } from "lucide-react";
+import type { OutboundSendProblem } from "@/components/bots/outbound-send";
+import type { useI18n } from "@/lib/i18n";
 
 export interface ApprovalSendPreviewCardProps {
   readonly preview: OutboundSendPreview;
@@ -17,6 +19,23 @@ const KIND_LABELS: Readonly<Record<OutboundSendPreview["kind"], string>> = {
   threads: "Threads",
   linkedin: "LinkedIn",
 };
+
+export function sendChannelName(preview: OutboundSendPreview): string {
+  return Object.hasOwn(KIND_LABELS, preview.kind) ? KIND_LABELS[preview.kind] : preview.kind;
+}
+
+export function sendFailureText(
+  t: ReturnType<typeof useI18n>["t"],
+  preview: OutboundSendPreview | undefined,
+  failure: { readonly error: string; readonly problem?: OutboundSendProblem },
+): string {
+  return preview && failure.problem
+    ? t(`bots.send.${failure.problem}`, {
+        channel: sendChannelName(preview),
+        reason: failure.error,
+      })
+    : failure.error;
+}
 
 export function ApprovalSendPreviewCard({ preview, cardId }: ApprovalSendPreviewCardProps) {
   return (
@@ -38,7 +57,7 @@ export function ApprovalSendPreviewCard({ preview, cardId }: ApprovalSendPreview
           className="font-mono break-all text-foreground"
           data-testid={`send-preview-target-${cardId}`}
         >
-          [{KIND_LABELS[preview.kind]}] {preview.recipientsOrTarget.join(", ")}
+          [{sendChannelName(preview)}] {preview.recipientsOrTarget.join(", ")}
         </dd>
         <dt className="font-semibold text-muted-foreground">계정</dt>
         <dd className="font-mono break-all text-foreground">{preview.accountLabel}</dd>
