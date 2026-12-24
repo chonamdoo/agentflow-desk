@@ -82,6 +82,7 @@ public final class AppRouter {
     public var linkNavigationEpoch: UInt64 = 0
     public var pendingDeepLinkURI: String?
     public private(set) var pendingAppLink: AppLink?
+    public private(set) var appLinkRequests = 0
     public var linkNotice: String?
 
     public init() {}
@@ -267,6 +268,7 @@ public final class AppRouter {
     func receive(_ link: AppLink) {
         linkNotice = nil
         pendingAppLink = link
+        appLinkRequests += 1
     }
 
     func openPendingAppLink(connection: ConnectionState, bots: [BotSummary], projects: [ProjectSummary]) {
