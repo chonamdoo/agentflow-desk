@@ -3,6 +3,8 @@
 
 use std::fs;
 
+use af_desk_db::UsageInitiatorKind;
+use af_desk_db::write_sessions::TurnOrigin;
 use af_desk_server::features::af_cli::attach_plan::exec_args_has_non_interactive_permission;
 use af_desk_server::features::af_cli::cli::WorkerAutonomyPreset;
 use af_desk_server::providers::SupportedProvider;
@@ -66,6 +68,59 @@ async fn a_removed_fourth_provider_stays_refused_after_a_restart() {
         Err((StatusCode::CONFLICT, json!("model_not_allowed")))
     );
 
+    let _ = fs::remove_dir_all(&install.root);
+}
+
+#[tokio::test]
+async fn a_fourth_provider_chat_cut_by_a_restart_is_resumed_with_the_check_first_notice() {
+    let install = Install::existing_before_the_provider_was_registered(NEW, "cut");
+    install.boot().await.shutdown().await;
+    let db = install.open_db();
+    let (session, _) = db
+        .create_session(
+            &json!({"provider": NEW.id(), "cwd": install.root.join("repo").display().to_string()}),
+            UsageInitiatorKind::Unknown,
+        )
+        .expect("create session");
+    db.append_session_turn_message(
+        &session.id,
+        "messages",
+        &json!({"text": "send the report"}),
+        TurnOrigin::Owner,
+    )
+    .expect("turn left running");
+    drop(db);
+
+    let srv = install.boot().await;
+    let (_, resumable) = call(
+        srv.port(),
+        Method::GET,
+        "/api/sessions/resumable",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(resumable["sessions"][0]["id"], session.id, "{resumable}");
+    let (status, body) = call(
+        srv.port(),
+        Method::POST,
+        &format!("/api/sessions/{}/resume-recovery", session.id),
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !(install.root.join("argv").exists()
+        && install.turn_args().iter().any(|arg| {
+            arg.contains("The server stopped before the previous turn finished.")
+                && arg.contains("Last request:\nsend the report")
+        }))
+    {
+        assert!(tokio::time::Instant::now() < deadline, "no resumed turn");
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+
+    srv.shutdown().await;
     let _ = fs::remove_dir_all(&install.root);
 }
 

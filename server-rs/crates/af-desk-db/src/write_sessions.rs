@@ -1529,14 +1529,17 @@ pub(crate) fn finalize_aborted_subagents_on_conn(
     Ok(())
 }
 
+const SERVER_RESTARTED_ERROR: &str =
+    r#"{"code":"server_restarted","message":"The server stopped before this turn finished."}"#;
+
 /// Transitions orphaned `'running'`/`'starting'` turns to `'interrupted'` and active sessions to `'idle'` on startup.
 pub fn repair_orphaned_running_turns_on_conn(conn: &Connection) -> Result<usize, DbError> {
     let tx = conn.unchecked_transaction()?;
     let now = now_iso();
     let turns_changed = tx.execute(
-        "UPDATE turns SET status = 'interrupted', completed_at = COALESCE(completed_at, ?1) \
-         WHERE status IN ('running', 'starting')",
-        [&now],
+        "UPDATE turns SET status = 'interrupted', completed_at = COALESCE(completed_at, ?1), \
+         error = COALESCE(error, ?2) WHERE status IN ('running', 'starting')",
+        [now.as_str(), SERVER_RESTARTED_ERROR],
     )?;
     let sessions_changed = tx.execute(
         "UPDATE sessions SET \
@@ -9024,7 +9027,7 @@ mod tests {
                 })
             ));
         }
-        let resumable = db.list_resumable_sessions(None).unwrap();
+        let resumable = db.list_resumable_sessions(None, true).unwrap();
         assert!(
             resumable
                 .iter()

@@ -68,6 +68,14 @@ impl Drop for ChildServer {
 }
 
 async fn spawn_server_subprocess(root: &Path, fake_provider_bin: &Path) -> ChildServer {
+    spawn_server_subprocess_with_env(root, fake_provider_bin, &[]).await
+}
+
+async fn spawn_server_subprocess_with_env(
+    root: &Path,
+    fake_provider_bin: &Path,
+    envs: &[(&str, &Path)],
+) -> ChildServer {
     use std::io::{BufRead, BufReader};
 
     let lock_home = root.join("lock");
@@ -83,6 +91,7 @@ async fn spawn_server_subprocess(root: &Path, fake_provider_bin: &Path) -> Child
     let mut child = af_desk_server::git_env::command_std_without_git_env(bin)
         .env("AFDESK_TEST_PROVIDER_BIN", fake_provider_bin)
         .env("AFDESK_MIGRATIONS_DIR", migrations_dir())
+        .envs(envs.iter().copied())
         .args([
             "--host",
             "127.0.0.1",
@@ -3454,4 +3463,280 @@ done
 
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);
+}
+
+const RESTART_NOTICE: &str = "The server stopped before the previous turn finished.";
+const CUT_REQUEST: &str = "3210 메일을 보내 줘";
+
+#[derive(Debug, Clone, Copy)]
+enum ServerEnd {
+    Killed,
+    Terminated,
+}
+
+const RESTART_CASES: [(ServerEnd, bool); 2] =
+    [(ServerEnd::Killed, false), (ServerEnd::Terminated, true)];
+
+struct CutChat {
+    root: PathBuf,
+    server: ChildServer,
+    sid: String,
+    cut_input: String,
+    class_b_off: bool,
+}
+
+impl CutChat {
+    async fn boot(root: &Path, class_b_off: bool) -> ChildServer {
+        let home = root.join("home");
+        let mut envs = vec![
+            ("HOME", home.as_path()),
+            ("PATH", Path::new("/usr/bin:/bin")),
+        ];
+        if class_b_off {
+            envs.push(("AFDESK_B_OFF", Path::new("1")));
+        }
+        spawn_server_subprocess_with_env(root, &root.join("fake-claude"), &envs).await
+    }
+
+    async fn start(after_a_finished_turn: bool, class_b_off: bool) -> Self {
+        let root = unique_temp_dir("restart-cut");
+        let repo_dir = root.join("repo");
+        for dir in ["repo", "calls", "home"] {
+            fs::create_dir_all(root.join(dir)).expect("case dir");
+        }
+        write_executable(
+            &root.join("fake-claude"),
+            &format!(
+                r#"#!/bin/sh
+root="{root}"
+n=1
+while [ -e "$root/calls/$n" ]; do n=$((n+1)); done
+case " $* " in
+  *" --input-format "*) IFS= read -r line; printf '%s\n' "$line" > "$root/calls/$n" ;;
+  *) /bin/cat > "$root/calls/$n" ;;
+esac
+if [ -e "$root/hang" ] && /usr/bin/grep -qF -f "$root/hang" "$root/calls/$n"; then
+  /bin/rm "$root/hang"
+  printf '%s\n' '{{"type":"system","subtype":"init","session_id":"claude-sess-3210"}}'
+  printf '%s %s\n' "$$" "$n" > "$root/hung"
+  exec /bin/sleep 120
+fi
+printf '%s\n' '{{"type":"result","result":"ok","session_id":"claude-sess-3210"}}'
+"#,
+                root = root.display()
+            ),
+        );
+        let server = Self::boot(&root, class_b_off).await;
+        let (st, project) = http_req(
+            server.port,
+            Method::POST,
+            "/api/projects",
+            Some(json!({ "name": "Restart", "path": repo_dir.display().to_string() })),
+        )
+        .await
+        .expect("create project");
+        assert_eq!(st, StatusCode::CREATED);
+        let first_request = if after_a_finished_turn {
+            "3210 준비해 줘"
+        } else {
+            fs::write(root.join("hang"), CUT_REQUEST).expect("hang marker");
+            CUT_REQUEST
+        };
+        let (st, created) = http_req(
+            server.port,
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "projectId": project["project"]["id"],
+                "provider": "claude",
+                "input": { "text": first_request },
+                "cwd": repo_dir.display().to_string()
+            })),
+        )
+        .await
+        .expect("create session");
+        assert_eq!(st, StatusCode::CREATED);
+        let mut chat = Self {
+            sid: created["sessionId"].as_str().expect("sid").to_string(),
+            root,
+            server,
+            cut_input: String::new(),
+            class_b_off,
+        };
+        if after_a_finished_turn {
+            wait_for_session_idle(chat.server.port, &chat.sid, 1).await;
+            fs::write(chat.root.join("hang"), CUT_REQUEST).expect("hang marker");
+            chat.send(CUT_REQUEST).await;
+        }
+        chat.cut_input = chat.hung_call().await.1;
+        chat
+    }
+
+    async fn post(&self, action: &str, body: Value) -> Value {
+        let (st, reply) = http_req(
+            self.server.port,
+            Method::POST,
+            &format!("/api/sessions/{}/{action}", self.sid),
+            Some(body),
+        )
+        .await
+        .expect("session action");
+        assert_eq!(st, StatusCode::OK, "{reply}");
+        reply
+    }
+
+    async fn send(&self, text: &str) -> Value {
+        self.post("messages", json!({ "input": { "text": text } }))
+            .await
+    }
+
+    async fn hung_call(&self) -> (String, String) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Ok(raw) = fs::read_to_string(self.root.join("hung"))
+                && let Some((pid, call)) = raw.trim_end_matches('\n').split_once(' ')
+                && raw.ends_with('\n')
+            {
+                let input = fs::read_to_string(self.root.join("calls").join(call))
+                    .expect("hung call input");
+                return (pid.to_string(), input);
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "fake provider never reached the unfinished step"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    async fn restart(&mut self, end: ServerEnd) {
+        let (provider_pid, _) = self.hung_call().await;
+        match end {
+            ServerEnd::Killed => self.server.child.kill().expect("kill own server"),
+            ServerEnd::Terminated => {
+                let status = Command::new("kill")
+                    .args(["-TERM", &self.server.child.id().to_string()])
+                    .status()
+                    .expect("terminate own server");
+                assert!(status.success());
+            }
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        while self.server.child.try_wait().expect("server exit").is_none() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "server did not exit after {end:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let _ = Command::new("kill")
+            .args(["-9", &provider_pid])
+            .stderr(Stdio::null())
+            .status();
+        fs::remove_file(self.root.join("hung")).expect("forget the old call");
+        self.server = Self::boot(&self.root, self.class_b_off).await;
+    }
+
+    async fn listed(&self) -> usize {
+        let (st, resumable) = http_req(
+            self.server.port,
+            Method::GET,
+            "/api/sessions/resumable",
+            None,
+        )
+        .await
+        .expect("resumable");
+        assert_eq!(st, StatusCode::OK);
+        resumable["sessions"]
+            .as_array()
+            .expect("resumable sessions")
+            .iter()
+            .filter(|row| row["id"] == self.sid.as_str())
+            .count()
+    }
+
+    fn calls(&self) -> usize {
+        (1..)
+            .take_while(|n| self.root.join("calls").join(n.to_string()).exists())
+            .count()
+    }
+
+    async fn resume(&self, finished_turns: usize) -> String {
+        let next = self.calls() + 1;
+        self.post("resume-recovery", json!({})).await;
+        wait_for_session_idle(self.server.port, &self.sid, finished_turns).await;
+        fs::read_to_string(self.root.join("calls").join(next.to_string())).expect("resume input")
+    }
+
+    fn finish(self) {
+        drop(self.server);
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+#[tokio::test]
+async fn server_restart_lists_the_cut_chat_once() {
+    for (end, after_a_finished_turn) in RESTART_CASES {
+        let mut chat = CutChat::start(after_a_finished_turn, false).await;
+        chat.restart(end).await;
+
+        assert_eq!(chat.listed().await, 1, "{end:?}");
+        chat.resume(2 + usize::from(after_a_finished_turn)).await;
+        assert_eq!(chat.listed().await, 0, "{end:?}");
+        chat.finish();
+    }
+}
+
+#[tokio::test]
+async fn resume_after_server_restart_does_not_send_the_bare_request_again() {
+    for (end, after_a_finished_turn) in RESTART_CASES {
+        let mut chat = CutChat::start(after_a_finished_turn, false).await;
+        chat.restart(end).await;
+        let resumed = chat.resume(2 + usize::from(after_a_finished_turn)).await;
+
+        assert_ne!(resumed, chat.cut_input, "{end:?}");
+        assert_eq!(resumed.matches(RESTART_NOTICE).count(), 1, "{resumed}");
+        assert!(resumed.contains("Last request:"), "{resumed}");
+        assert_eq!(resumed.matches(CUT_REQUEST).count(), 1, "{resumed}");
+        chat.finish();
+    }
+}
+
+#[tokio::test]
+async fn a_chat_cut_twice_carries_the_notice_once() {
+    let mut chat = CutChat::start(false, false).await;
+    chat.restart(ServerEnd::Killed).await;
+    fs::write(chat.root.join("hang"), RESTART_NOTICE).expect("hang marker");
+    chat.post("resume-recovery", json!({})).await;
+    chat.restart(ServerEnd::Killed).await;
+    let resumed = chat.resume(3).await;
+
+    assert_eq!(resumed.matches(RESTART_NOTICE).count(), 1, "{resumed}");
+    assert_eq!(resumed.matches(CUT_REQUEST).count(), 1, "{resumed}");
+    chat.finish();
+}
+
+#[tokio::test]
+async fn resume_after_server_restart_sends_the_waiting_message_first() {
+    let waiting = "3210 기다리던 말";
+    let mut chat = CutChat::start(false, false).await;
+    let queued = chat.send(waiting).await;
+    assert_eq!(queued["status"], "queued", "{queued}");
+    chat.restart(ServerEnd::Killed).await;
+    let resumed = chat.resume(2).await;
+
+    assert!(resumed.contains(waiting), "{resumed}");
+    assert!(!resumed.contains(RESTART_NOTICE), "{resumed}");
+    chat.finish();
+}
+
+#[tokio::test]
+async fn with_class_b_off_a_restart_leaves_the_chat_as_before() {
+    let mut chat = CutChat::start(false, true).await;
+    chat.restart(ServerEnd::Killed).await;
+
+    assert_eq!(chat.listed().await, 0);
+    let resumed = chat.resume(2).await;
+    assert_eq!(resumed, chat.cut_input);
+    chat.finish();
 }
