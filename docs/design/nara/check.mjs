@@ -70,6 +70,21 @@ const screens = async ([device, light]) => {
     }
     SIT.forEach((x, n) => { HD.sxgo(n); S.dev = d; S.light = l; draw(); inspect(x.t); });
     for (const job in J) J[job].mo.forEach((_, n) => { start(); S.job = job; S.mo = n; draw(); inspect(`${job}.${n}`); });
+    start(); S.sheet = "model"; draw(); inspect("모델 고르기");
+    const choices = root => [...root.querySelectorAll('[role=radio],[role=checkbox]')].filter(e => e.dataset.a.startsWith("ck:"));
+    const pick = where => {
+      for (let n = 0; n < choices(document.querySelector(".f")).length; n += 1) {
+        const before = choices(document.querySelector(".f"))[n];
+        const [role, was] = [before.getAttribute("role"), before.getAttribute("aria-checked")];
+        before.click();
+        const after = choices(document.querySelector(".f"))[n]?.getAttribute("aria-checked");
+        if (after !== (role === "radio" ? "true" : String(was !== "true"))) bad.push(`${where} 고르기가 바뀌지 않음 ${before.textContent}`);
+      }
+    };
+    for (const id of Object.keys(X)) { start(); HD.view(id); draw(); pick(id); }
+    SIT.forEach((x, n) => { HD.sxgo(n); S.dev = d; draw(); pick(x.t); });
+    start(); HD.halt(1); HD.halt(1);
+    if (!S.halt) bad.push("모두 멈추기를 두 번 누르면 다시 켜짐");
     start(); S.tab = "gal"; draw();
     const parts = document.querySelectorAll(".pc").length;
     for (let state = 0; state < 9; state += 1) {

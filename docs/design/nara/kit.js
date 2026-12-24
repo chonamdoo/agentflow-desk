@@ -22,7 +22,7 @@ const CP=t=>TX(t,'caption')
 const EG=(L,b)=>sh('input','예시 글',L.map(t=>lk('eg:'+esq(t),t)).join('')+(b||''),'eg')
 const pc=()=>ph()?sh('note','보기만',`${i('pc',16)}컴퓨터에서 바꿀 수 있어요. 여기서는 볼 수만 있어요.`,'pcn','p'):''
 const HR=(ic,t,b,L)=>ic?sh('head','얼굴 머리',`${ic}<div><b>${t}</b><p>${b}</p></div>`,'bd'):sh('head','큰 머리',`<h2>${t}</h2>${b?`<p>${b}</p>`:''}${(L||[]).join('')}`,'wel')
-const CK=(t,L,many)=>sh('pick',many?'여러 개 고르기':'하나 고르기',`${t?`<legend>${t}</legend>`:''}${L.map(([on,a,l,s,ic])=>`<button role="${many?'checkbox':'radio'}" aria-checked="${!!on}" data-a="${a}"><i class="${many?'sq':''}">${on?i('ok',16):''}</i>${ic||''}<span>${l}${s?`<small>${s}</small>`:''}</span></button>`).join('')}`,'a-c','fieldset')
+const CK=(t,L,many)=>{if(L.some(x=>x[1].startsWith('zv:'))){const k='ck/'+t+L.map(x=>x[2]).join('/'),v=val(k,L.flatMap((x,n)=>x[0]?[n]:[]));L=L.map((x,n)=>[v.includes(n),'ck:'+reg({k,n,many,v}),...x.slice(2)])}return sh('pick',many?'여러 개 고르기':'하나 고르기',`${t?`<legend>${t}</legend>`:''}${L.map(([on,a,l,s,ic])=>`<button role="${many?'checkbox':'radio'}" aria-checked="${!!on}" data-a="${a}"><i class="${many?'sq':''}">${on?i('ok',16):''}</i>${ic||''}<span>${l}${s?`<small>${s}</small>`:''}</span></button>`).join('')}`,'a-c','fieldset')}
 const FI=(l,x)=>sh('form','적는 칸',`<span>${l}</span>${x}`,'a-f','label')
 const fld=(l,p,k,big)=>FI(l,big?`<textarea data-z="${k||l}" placeholder="${p}">${val(k||l,'')}</textarea>`:`<input data-z="${k||l}" placeholder="${p}" value="${esq(val(k||l,''))}">`)
 const seg=(k,L)=>{const c=val(k,L[0]);return sh('pick','나눠 보기',L.map(x=>`<button data-a="zv:${k}:${x}" aria-pressed="${c==x}">${x}</button>`).join(''),'sgm')}
