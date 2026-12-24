@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -25,6 +26,8 @@ use af_desk_server::factory::ports::{
     PrSnapshot, PrState, PublishOutcome, RepoRef, RunId, StartOutcome, StartRequest,
 };
 use af_desk_server::factory::revert_port::RevertPort;
+use af_desk_server::providers::SupportedProvider;
+use af_desk_server::providers::drivers::TestProviderExecEnv;
 use af_desk_server::routes_wave0::HostRuntimeState;
 use af_desk_server::server::{
     RunningServer, spawn_server, spawn_server_with_factory_ports,
@@ -5660,5 +5663,124 @@ async fn start_throttle_reports_unverified_cost_only_and_clears_otherwise() {
     assert_eq!(env.pass().await.builds_started, 1);
     assert_eq!(env.starts().len(), 1);
     assert_eq!(factory_status(&env).await["startThrottle"], Value::Null);
+    env.finish().await;
+}
+
+async fn held_notice_body(env: &BuildEnv, num: u64) -> String {
+    let sha = format!("{num:040}");
+    seed_gates_item(env, num, &sha);
+    let path = format!("secrets/{}api.key", "segment/".repeat(30));
+    env.af
+        .set_diff(&env.pid, "main", &sha, Ok(single_file_patch(&path)));
+    let pass = env.pass().await;
+    assert_eq!(pass.inbox_raised, 1);
+    let item_id = format!("item-{num}");
+    let body = get_inbox(env, "open")
+        .await
+        .into_iter()
+        .find(|item| item["itemId"] == item_id.as_str())
+        .and_then(|item| item["body"].as_str().map(ToString::to_string))
+        .expect("held notice body");
+    assert!(body.contains(&path), "{body}");
+    body
+}
+
+async fn save_notice_settings(env: &BuildEnv, enabled: bool) {
+    let (st, saved) = http_req(
+        env.srv.port(),
+        &env.token,
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({
+            "providers": { "allowlist": [{ "provider": "claude", "model": "haiku-4.5" }] },
+            "utilityModel": {
+                "provider": "claude",
+                "model": "haiku-4.5",
+                "jobs": { "noticeSummaries": enabled }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{saved}");
+}
+
+#[tokio::test]
+async fn factory_notice_summary_runs_the_utility_cli_and_falls_back() {
+    let env = BuildEnv::new_with_db_inbox("notice-cli", json!({ "dailyBudgetUsd": 20.0 })).await;
+    let (st, _) = put_vision(
+        &env,
+        "# Goals\n- Notice summaries\n\n# Protected Paths\n- secrets/**\n",
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let bin_dir = env.root.join("bin");
+    let home_dir = env.root.join("cli-home");
+    fs::create_dir_all(&bin_dir).expect("bin dir");
+    fs::create_dir_all(&home_dir).expect("cli home");
+    let root = env.root.display();
+    let cli = bin_dir.join(SupportedProvider::Claude.descriptor().binary_name);
+    fs::write(
+        &cli,
+        format!(
+            r#"#!/bin/sh
+afm=; case " $* " in *" exec "*" - ") afm=exec ;; " -p "*) afm=p; if [ "$#" -gt 1 ]; then case "$2" in --*) ;; *) afm= ;; esac; fi; for afa in "$@"; do case "$afa" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n "$afm" ]; then afi=$(/bin/cat); if [ -z "$afi" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ "$afm" = p ]; then shift; set -- -p "$afi" "$@"; else afn=$#; for afa in "$@"; do shift; afn=$((afn - 1)); [ "$afn" -eq 0 ] || set -- "$@" "$afa"; done; set -- "$@" "$afi"; fi; fi
+case "$*" in
+  *"utility job 'noticeSummaries'"*)
+    echo noticeSummaries >> "{root}/utility.log"
+    [ ! -f "{root}/utility-fails" ] || exit 1
+    printf '%s\n' '{{"type":"result","result":"NOTICE_SUMMARY","session_id":"utility-1","usage":{{"input_tokens":5,"output_tokens":5}}}}'
+    ;;
+  *) exit 1 ;;
+esac
+"#
+        ),
+    )
+    .expect("write utility cli");
+    fs::set_permissions(&cli, fs::Permissions::from_mode(0o755)).expect("chmod utility cli");
+    env.srv
+        .set_test_provider_exec_env(Some(TestProviderExecEnv {
+            bin_dir: bin_dir.clone(),
+            home_dir: home_dir.clone(),
+            child_env: BTreeMap::from([
+                ("PATH".to_string(), bin_dir.display().to_string()),
+                ("HOME".to_string(), home_dir.display().to_string()),
+            ]),
+            stripped_env_prefixes: vec!["ANTHROPIC_".to_string(), "CLAUDE_".to_string()],
+        }));
+    let calls = || {
+        fs::read_to_string(env.root.join("utility.log"))
+            .unwrap_or_default()
+            .lines()
+            .count()
+    };
+
+    save_notice_settings(&env, false).await;
+    let off = held_notice_body(&env, 951).await;
+    assert!(off.starts_with("보호 경로: "), "{off}");
+    assert_eq!(calls(), 0);
+
+    let settings_path = env.root.join("data").join("settings.json");
+    save_notice_settings(&env, true).await;
+    let raw = fs::read(&settings_path).expect("read settings");
+    let mut settings: Value = serde_json::from_slice(&raw).expect("parse settings");
+    settings["utilityModel"]["provider"] = json!("future-cli");
+    settings["providers"]["allowlist"] = Value::Null;
+    fs::write(&settings_path, settings.to_string()).expect("write settings");
+    let unknown = held_notice_body(&env, 952).await;
+    assert!(unknown.starts_with("보호 경로: "), "{unknown}");
+    assert_eq!(calls(), 0);
+
+    save_notice_settings(&env, true).await;
+    fs::write(env.root.join("utility-fails"), "").expect("make the utility cli fail");
+    let failed = held_notice_body(&env, 953).await;
+    assert!(failed.starts_with("보호 경로: "), "{failed}");
+    assert_eq!(calls(), 1);
+
+    fs::remove_file(env.root.join("utility-fails")).expect("let the utility cli work");
+    let on = held_notice_body(&env, 954).await;
+    assert!(on.starts_with("NOTICE_SUMMARY\n\n보호 경로: "), "{on}");
+    assert_eq!(calls(), 2);
+
     env.finish().await;
 }

@@ -1,5 +1,7 @@
 import type { OutboundSendPreview } from "@codeden/contracts";
 import { Send } from "lucide-react";
+import type { OutboundSendProblem } from "@/components/bots/outbound-send";
+import type { useI18n } from "@/lib/i18n";
 
 export interface ApprovalSendPreviewCardProps {
   readonly preview: OutboundSendPreview;
@@ -20,6 +22,19 @@ const KIND_LABELS: Readonly<Record<OutboundSendPreview["kind"], string>> = {
 
 export function sendChannelName(preview: OutboundSendPreview): string {
   return Object.hasOwn(KIND_LABELS, preview.kind) ? KIND_LABELS[preview.kind] : preview.kind;
+}
+
+export function sendFailureText(
+  t: ReturnType<typeof useI18n>["t"],
+  preview: OutboundSendPreview | undefined,
+  failure: { readonly error: string; readonly problem?: OutboundSendProblem },
+): string {
+  return preview && failure.problem
+    ? t(`bots.send.${failure.problem}`, {
+        channel: sendChannelName(preview),
+        reason: failure.error,
+      })
+    : failure.error;
 }
 
 export function ApprovalSendPreviewCard({ preview, cardId }: ApprovalSendPreviewCardProps) {

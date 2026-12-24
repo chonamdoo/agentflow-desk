@@ -6,7 +6,7 @@ use af_factory_core::{
     next as next_factory_item_state, shas_match,
 };
 use af_protocol::factory::{SpotCheckVerdict, pending_spot_check_sample};
-use chrono::{DateTime, SecondsFormat, Utc};
+use chrono::{DateTime, Local, SecondsFormat, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
@@ -909,6 +909,93 @@ pub(crate) fn parse_existing_loop_object(raw: Option<String>) -> Value {
     raw.and_then(|s| serde_json::from_str::<Value>(&s).ok())
         .filter(Value::is_object)
         .unwrap_or_else(|| json!({}))
+}
+
+const DIGEST_TITLES_PER_GROUP: usize = 10;
+
+fn factory_digest_notice_body(digest: &Value) -> String {
+    let groups = [
+        ("완료", "shipped"),
+        ("거절", "rejected"),
+        ("대기", "waiting"),
+    ]
+    .map(|(label, key)| {
+        (
+            label,
+            digest[key]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default(),
+        )
+    });
+    let mut lines = vec![
+        groups
+            .map(|(label, entries)| format!("{label} {}건", entries.len()))
+            .join(" · "),
+    ];
+    for (label, entries) in groups {
+        lines.extend(
+            entries
+                .iter()
+                .rev()
+                .take(DIGEST_TITLES_PER_GROUP)
+                .filter_map(|entry| entry["title"].as_str())
+                .map(|title| format!("- {label}: {}", title.replace(['\r', '\n'], " "))),
+        );
+        let hidden = entries.len().saturating_sub(DIGEST_TITLES_PER_GROUP);
+        if hidden > 0 {
+            lines.push(format!("- {label}: 외 {hidden}건"));
+        }
+    }
+    lines.join("\n")
+}
+
+fn raise_factory_digest_notice_on_conn(
+    tx: &Connection,
+    project_id: &str,
+    day: &str,
+    digest: &Value,
+    at: &str,
+) -> Result<(), DbError> {
+    let id = format!("inbox:factory-digest:{project_id}:{day}");
+    let existed: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM inbox_items WHERE id = ?1)",
+        [&id],
+        |r| r.get(0),
+    )?;
+    let changed = tx.execute(
+        "INSERT INTO inbox_items ( \
+            id, kind, status, priority, notify, title, body, project_id, attempts, created_at, updated_at \
+         ) VALUES (?1, 'message', 'open', 'low', 'factory', ?2, ?3, ?4, 1, ?5, ?5) \
+         ON CONFLICT(id) DO UPDATE SET \
+            status = 'open', body = excluded.body, resolution = NULL, resolved_at = NULL, \
+            attempts = CASE WHEN inbox_items.status = 'open' \
+                THEN inbox_items.attempts ELSE inbox_items.attempts + 1 END, \
+            updated_at = excluded.updated_at \
+         WHERE inbox_items.body IS NOT excluded.body",
+        params![
+            id,
+            format!("공장 하루 요약 ({day})"),
+            factory_digest_notice_body(digest),
+            project_id,
+            at
+        ],
+    )?;
+    if changed == 0 {
+        return Ok(());
+    }
+    let item = get_inbox_item_on_conn(tx, &id)?;
+    if existed {
+        append_event_on_conn(
+            tx,
+            None,
+            "inbox.updated",
+            &json!({ "id": id, "status": "open", "item": item }),
+        )?;
+    } else {
+        append_event_on_conn(tx, None, "inbox.created", &json!({ "item": item }))?;
+    }
+    Ok(())
 }
 
 impl DeskDb {
@@ -2598,15 +2685,17 @@ impl DeskDb {
         let day = body
             .get("day")
             .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-            .map(ToString::to_string)
-            .unwrap_or_else(|| now.get(..10).unwrap_or(&now).to_string());
+            .and_then(|s| chrono::NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d").ok())
+            .unwrap_or_else(|| Local::now().date_naive())
+            .format("%Y-%m-%d")
+            .to_string();
         let body_clone = body.clone();
 
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
                 let mut stmt = tx.prepare(
-                    "SELECT id, stage, work_key, item FROM factory_items WHERE project_id = ?1",
+                    "SELECT id, stage, work_key, item FROM factory_items WHERE project_id = ?1 \
+                     ORDER BY created_at, id",
                 )?;
                 let rows = stmt
                     .query_map([&pid], |r| {
@@ -2660,7 +2749,7 @@ impl DeskDb {
                 if let (Some(dst), Some(src)) = (digest_val.as_object_mut(), body_clone.as_object())
                 {
                     for (k, v) in src {
-                        if k != "id" && k != "projectId" {
+                        if k != "id" && k != "projectId" && k != "day" {
                             dst.insert(k.clone(), v.clone());
                         }
                     }
@@ -2677,6 +2766,7 @@ impl DeskDb {
                     "factory.digest.created",
                     &json!({ "projectId": pid, "digestId": id, "day": day }),
                 )?;
+                raise_factory_digest_notice_on_conn(tx, &pid, &day, &digest_val, &now)?;
                 Ok(json!({
                     "id": id,
                     "projectId": pid,

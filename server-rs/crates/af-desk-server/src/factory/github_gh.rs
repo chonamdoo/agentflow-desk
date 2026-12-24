@@ -35,6 +35,8 @@ const ISSUE_JSON_FIELDS: &str = "number,title,body,author,labels,state,createdAt
 const PR_JSON_FIELDS: &str =
     "number,url,state,headRefOid,baseRefName,baseRefOid,mergeCommit,mergeable,statusCheckRollup";
 const RUN_JSON_FIELDS: &str = "databaseId,attempt,status,conclusion,headSha";
+const PR_HEAD_JSON_FIELDS: &str = "number,state,headRefName,headRefOid";
+const PR_HEAD_LIST_LIMIT: usize = 1000;
 
 #[derive(Debug, Clone)]
 pub struct GhCli {
@@ -44,6 +46,34 @@ pub struct GhCli {
     system_dirs: Vec<PathBuf>,
     timeout: Duration,
     issue_page_limit: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PullRequestHead {
+    pub(crate) number: u64,
+    pub(crate) is_open: bool,
+    pub(crate) branch: String,
+    pub(crate) commit: String,
+}
+
+impl PullRequestHead {
+    fn parse(item: &Value) -> Result<Self, PortError> {
+        let incomplete =
+            || PortError::ParseError("gh pr list returned an incomplete pull request".into());
+        let state = str_field(item, "state", None).ok_or_else(incomplete)?;
+        Ok(Self {
+            number: item["number"].as_u64().ok_or_else(incomplete)?,
+            is_open: !["merged", "closed"]
+                .iter()
+                .any(|ended| state.eq_ignore_ascii_case(ended)),
+            branch: str_field(item, "headRefName", None)
+                .ok_or_else(incomplete)?
+                .to_string(),
+            commit: str_field(item, "headRefOid", None)
+                .ok_or_else(incomplete)?
+                .to_string(),
+        })
+    }
 }
 
 impl Default for GhCli {
@@ -402,6 +432,10 @@ impl GhCli {
         self
     }
 
+    pub(crate) fn timeout(&self) -> Duration {
+        self.timeout
+    }
+
     pub fn resolve_binary(&self) -> Result<PathBuf, PortError> {
         let test_bin_env = match &self.test_bin_env_override {
             Some(val) => val.clone(),
@@ -582,6 +616,34 @@ impl GhCli {
         .await
     }
 
+    pub(crate) async fn pull_request_heads(
+        &self,
+        repo: &RepoRef,
+        branch: Option<&str>,
+    ) -> Result<Vec<PullRequestHead>, PortError> {
+        repo.validate()?;
+        let (slug, limit) = (repo.slug(), PR_HEAD_LIST_LIMIT.to_string());
+        let mut args = vec!["pr", "list", "--repo", &slug, "--limit", &limit];
+        args.extend(["--json", PR_HEAD_JSON_FIELDS]);
+        let head = branch
+            .map(|name| validate_safe_cli_value(name, "branch"))
+            .transpose()?;
+        match &head {
+            Some(name) => args.extend(["--state", "all", "--head", name]),
+            None => args.extend(["--state", "open"]),
+        }
+        let raw = self.run_gh_json(&args, "gh pr list").await?;
+        let listed = raw.as_array().ok_or_else(|| {
+            PortError::ParseError("gh pr list output was not a JSON array".into())
+        })?;
+        if listed.len() >= PR_HEAD_LIST_LIMIT {
+            return Err(PortError::ParseError(format!(
+                "gh pr list returned {PR_HEAD_LIST_LIMIT} or more pull requests"
+            )));
+        }
+        listed.iter().map(PullRequestHead::parse).collect()
+    }
+
     pub async fn view_pr_details(&self, repo: &RepoRef, number: u64) -> Result<Value, PortError> {
         let (num_s, slug) = (number.to_string(), repo.slug());
         let f = "number,title,state,isDraft,url,author,headRefName,baseRefName,headRefOid,headRepository,headRepositoryOwner,statusCheckRollup,reviewDecision,reviews,mergeable,mergeStateStatus,commits,body,additions,deletions,changedFiles,files,createdAt,updatedAt,mergedAt,closedAt";
@@ -630,6 +692,29 @@ impl GhCli {
             }
         }
         Ok(pr)
+    }
+
+    pub async fn view_pr_diff(&self, repo: &RepoRef, number: u64) -> Result<Value, PortError> {
+        let pull = format!("repos/{}/pulls/{number}", repo.slug());
+        let head = self.run_gh_json(&["api", &pull], "gh pr rest").await?;
+        let mut files: Vec<Value> = Vec::new();
+        for page in 1..=PR_FILE_PAGE_LIMIT {
+            let path = format!("{pull}/files?per_page=100&page={page}");
+            let raw = self.run_gh_json(&["api", &path], "gh pr files").await?;
+            let rows = raw
+                .as_array()
+                .ok_or_else(|| PortError::ParseError("gh pr files is not a list".into()))?;
+            files.extend(rows.iter().filter_map(pr_diff_file));
+            if rows.len() < 100 {
+                break;
+            }
+        }
+        let changed = head["changed_files"].as_u64().unwrap_or(files.len() as u64);
+        Ok(serde_json::json!({
+            "headSha": head["head"]["sha"].as_str(),
+            "changedFiles": changed,
+            "files": files
+        }))
     }
 
     pub(crate) async fn view_pr_author_association(
@@ -890,6 +975,44 @@ impl GhCli {
             Err(err) => Err(err),
         }
     }
+}
+
+const PR_FILE_PAGE_LIMIT: usize = 30;
+
+fn pr_diff_file(row: &Value) -> Option<Value> {
+    let path = row["filename"].as_str()?;
+    let previous = row["previous_filename"].as_str();
+    let status = row["status"].as_str().unwrap_or("modified");
+    let old = previous.unwrap_or(path);
+    let old_header = if status == "added" {
+        "/dev/null".to_string()
+    } else {
+        format!("a/{old}")
+    };
+    let new_header = if status == "removed" {
+        "/dev/null".to_string()
+    } else {
+        format!("b/{path}")
+    };
+    let mode = match status {
+        "added" => "new file mode 100644\n",
+        "removed" => "deleted file mode 100644\n",
+        _ => "",
+    };
+    let patch = row["patch"].as_str().map(|hunks| {
+        format!("diff --git a/{old} b/{path}\n{mode}--- {old_header}\n+++ {new_header}\n{hunks}\n")
+    });
+    let mut file = serde_json::json!({
+        "path": path,
+        "status": status,
+        "additions": row["additions"].as_u64().unwrap_or(0),
+        "deletions": row["deletions"].as_u64().unwrap_or(0),
+        "patch": patch
+    });
+    if let Some(previous) = previous {
+        file["previousPath"] = Value::String(previous.to_string());
+    }
+    Some(file)
 }
 
 pub fn resolve_gh_binary_with_env(

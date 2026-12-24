@@ -804,7 +804,7 @@ mod fakes {
     use std::collections::{BTreeMap, VecDeque};
     use std::sync::Mutex;
 
-    use af_factory_core::{AbortCause, CiSnapshot, InboxKind, LocalDay, Timestamp};
+    use af_factory_core::{AbortCause, InboxKind, LocalDay, Timestamp, WorkflowRun};
     use chrono::{DateTime, FixedOffset, NaiveDate, Utc};
 
     use super::{
