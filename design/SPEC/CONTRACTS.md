@@ -2074,8 +2074,13 @@ gates:
 
 1. 기존 모바일 기기 페어링과 `mobile:standard` 권한 검사를 재사용하되, 기기 연결과 로컬 자료 동의를 엄격히 분리한다. 로컬 설치 소유자만 `PUT /api/personal-connections/device-permission`으로 `deviceId`, `botId`, 비공개 직접 대화 `conversationId`, `queryKind`(`calendar_busy` 또는 `contact_selected`, 각각 위 표의 `device.availability`와 `device.contact`에 대응), `allow`를 설정한다. `mobile:readonly` 기기, 다른 소유자, 그룹·방 대화는 거절한다. 허용 변경과 기기 해제마다 `permissionVersion`을 증가시킨다.
 2. 연결된 표준 모바일 기기는 `PUT /api/personal-connections/device-presence`로 자신의 온라인 상태와 지원 `queryKind`를 보고한다. 기기 ID는 인증된 `cds_` 세션에서만 유도하며 위조 `deviceId`는 `403 device_id_mismatch`로 거절한다.
-3. 로컬 설치 소유자는 `POST /api/personal-connections/device/query`로 `requestId`, `deviceId`, `botId`, `conversationId`, `queryKind`, 제한된 `scope`(일정 시간창 또는 허용 연락처 필드 목록), `timeoutMs`를 지정해 선택한 온라인 기기 한 대에만 일회 조회를 전달한다. 대상 기기는 `GET /api/personal-connections/device/pending`으로 본인에게 지정된 유효 요청만 확인하고 `POST /api/personal-connections/device/respond`로 한 번만 응답한다. 일정은 지정 기간의 점유 구간(`busy`), 연락처는 사용자가 고른 한 건의 허용 필드만 받으며, 전체 주소록·일정 동기화, 백그라운드 수집, 자동 전송은 금지한다.
-4. 응답 상태는 `accepted`(200), `denied`(403 `device_query_denied`), `timed_out`(504 `device_query_timed_out`), `offline`(503 `source_unavailable`), `revoked`(409 `permission_changed`), `unsupported_device`(501 `unsupported_device`)로 구분한다. 거절과 시간 초과를 빈 목록으로 답하지 않는다. 기기가 오프라인이 되거나 기한이 지나면 대기 요청을 즉시 폐기하고 재접속 시 자동 실행·재전송하지 않는다. 중복 응답(`409 duplicate_response`), 만료 후 지연 응답(`410 request_expired`), 철회 후 지연 응답(`409 permission_changed`)은 모두 거절한다. 응답 수신 직후 권한과 기기 세션을 재검사하고 임시 요청과 원문을 즉시 폐기하며, 작업 로그·알림 미리보기·스냅샷·DB·그룹 기록에 남기지 않는다.
+3. 로컬 설치 소유자는 `POST /api/personal-connections/device/query`로 `requestId`, `deviceId`, `botId`, `conversationId`, `queryKind`, 제한된 `scope`(일정 시간창 또는 허용 연락처 필드 목록), `timeoutMs`를 지정해 선택한 온라인 기기 한 대에만 일회 조회를 전달한다. 대상 기기는 `GET /api/personal-connections/device/pending`으로 본인에게 지정된 유효 요청만 확인하고 `POST /api/personal-connections/device/respond`로 한 번만 응답한다. 일정은 지정 기간의 점유 구간(`busy`), 연락처는 사용자가 고른 한 건의 허용 필드만 받으며, 전체 주소록·일정 동기화, 백그라운드 수집, 자동 전송은 금지한다. 받은 답은 5번의 `이 대화에 넣기`로만 봇 대화에 들어간다.
+4. 응답 상태는 `accepted`(200), `denied`(403 `device_query_denied`), `timed_out`(504 `device_query_timed_out`), `offline`(503 `source_unavailable`), `revoked`(409 `permission_changed`), `unsupported_device`(501 `unsupported_device`)로 구분한다. 거절과 시간 초과를 빈 목록으로 답하지 않는다. 기기가 오프라인이 되거나 기한이 지나면 대기 요청을 즉시 폐기하고 재접속 시 자동 실행·재전송하지 않는다. 중복 응답(`409 duplicate_response`), 만료 후 지연 응답(`410 request_expired`), 철회 후 지연 응답(`409 permission_changed`)은 모두 거절한다. 응답 수신 직후 권한과 기기 세션을 재검사하고 임시 요청과 원문을 즉시 폐기하며, 작업 로그·알림 미리보기·스냅샷·DB·그룹 기록에 남기지 않는다. 소유자가 5번으로 대화에 넣은 글만 예외이며, 그 글은 해당 비공개 대화의 기록에만 남긴다.
+5. 로컬 설치 소유자가 받은 답을 화면에서 확인하고 `이 대화에 넣기`를 누를 때만 `POST /api/personal-connections/device/insert`로 그 답을 봇 대화에 넣는다. 입력은 `requestId`, `deviceId`, `botId`, `conversationId`, `queryKind`, `permissionVersion`, `payload`이고 모르는 필드는 거절한다. 조회할 때 정한 비공개 직접 대화에만 넣으며, 다른 봇·다른 대화·그룹·방으로 바꿀 수 없다.
+   - **넣기 전 검사.** 서버는 소유자, 긴급 중단, 기기 세션, 봇·대화·종류별 허용과 `permissionVersion`을 다시 대조하고 `payload`를 조회 응답과 같은 규칙으로 검증한다. 하나라도 다르면 아무것도 저장하지 않고 봇을 실행하지 않는다. 보기 전용 휴대폰(`mobile:readonly`)과 QA는 공용 인증이 먼저 `403 forbidden`으로 막는다. 그 밖에 로컬 설치 소유자가 아니면(`mobile:standard` 기기, 다른 소유자, 봇, 자동화) `403 owner_required`, 허용이 없거나 다른 대화면 `403 personal_device_query_denied`, 버전이 바뀌었으면 `409 permission_changed`다. 답을 받은 지 1시간이 지나거나 서버가 다시 켜지면 `409 permission_changed`이고, 앱은 휴대폰에서 답을 다시 받으라고 알린다.
+   - **한 번만.** 한 `requestId`는 한 번만 넣는다. 다시 보내면 `409 duplicate_request`다. 서버는 이 판정에 요청 식별자만 쓰고 답의 원문을 메모리나 DB에 따로 보관하지 않는다.
+   - **넣은 뒤.** 화면에 보인 것과 같은 글이 소유자가 보낸 말로 저장되고, 봇은 보통의 말과 같이 한 번 답한다. 그 글은 봇이 쓰는 모델 제공자에게 전달된다. 누르기 전에 이 사실과 대화 기록에 남는다는 것을 화면에 알린다. 이후 보존·삭제·백업은 그 대화의 규칙을 따르며, 허용을 끄거나 기기를 해제해도 이미 넣은 글은 지우지 않는다.
+   - **누르지 않으면** 서버와 앱은 답을 어디에도 보내지 않는다. 봇·루틴·워크플로는 이 동작을 부를 수 없다.
 
 #### 작업별 계약
 
@@ -2101,7 +2106,7 @@ gates:
 | 대상 | 보존 기간과 경계 | 철회·장애 뒤 동작 |
 |---|---|---|
 | 인증 정보 | 기본은 해당 서버 프로세스 수명까지다. 명시적으로 기억을 선택하고 보호된 키 저장소를 검증한 경우만 만료 또는 해제까지 암호화해 보관한다. | 갱신은 연결별 한 번에 하나다. 계정·버전 대조 후 교체한다. 해제 시 로컬 삭제와 제공자 측 권한 취소 결과를 따로 알린다. 다른 연결과 공유하는 권한은 영향 확인 없이 취소하지 않는다. |
-| 조회 결과·기기 응답 | 해당 요청이나 실행 종료, 기한 만료, 철회 중 가장 이른 때까지 메모리에 둔다. 직접 대화의 최소 답변만 §26.1을 따른다. | 원문·인증값·쿠키를 도구 정의, 로그, 오류, 알림, 백업에 남기지 않는다. 기기 요청은 응답 한 번에 소진한다. |
+| 조회 결과·기기 응답 | 해당 요청이나 실행 종료, 기한 만료, 철회 중 가장 이른 때까지 메모리에 둔다. 직접 대화의 최소 답변과 소유자가 `이 대화에 넣기`로 넣은 글만 §26.1을 따른다. | 원문·인증값·쿠키를 도구 정의, 로그, 오류, 알림, 백업에 남기지 않는다. 기기 요청은 응답 한 번에 소진한다. |
 | 웹 세션 | 소유자·사이트 출처·서비스 계정별로 격리하고 매번 봇 권한을 확인한다. 기본은 작업 종료까지다. 별도 보관 동의와 보호 수단 모두 있으면 안내한 만료 시각 또는 해제까지 유지한다. | 로그인 중 봇 조작·관찰·녹화·화면 전송을 중단한다. 인증된 로컬 소유자만 단독 제어한다. 취소·계정 전환·출처 이동·재시작 후 잠근다. 같은 주체·계정·출처와 인계 종료를 모두 확인해야 읽기를 재개한다. |
 | 감사와 중복 방지 | 작업 종류, 주체·요청·효과의 내부 참조, 시각, 권한 버전, 건수, 결과 코드만 남긴다. 조회 감사는 실행 기록과 함께 삭제한다. 변경은 승인 기록의 수명을 따르고 미확인 효과는 대조가 끝날 때까지 재사용을 막는다. | §26.4 복원 시 이전 승인·인계·기기 응답을 재활성화하지 않는다. 권한 버전이나 외부 결과를 증명하지 못하면 자동화를 멈추고 소유자 확인을 요구한다. |
 
@@ -2227,7 +2232,7 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
   - **캘린더 조회 허용(#2059).** PA07부터 §26.10의 유효한 비공개 대화 `calendar.availability` 허용도 단독으로 `personal_assist.connector_read`를 연다. 이 작업의 허용과 실행은 같은 연결 종류와 동의를 확인한다. 마지막 유효한 허용이 사라지면 닫는다.
   - **비공개 대화 조회 허용(#2051).** PA06부터 §26.10의 유효한 워크플로 허용 또는 비공개 대화의 유효한 목록 허용이 있으면 `personal_assist.connector_read`를 연다. 마지막 허용이 사라지면 닫는다. 각각의 실행은 해당 범위의 권한만 사용한다. `PUT /api/personal-connections/chat-permission`은 인증·경로·소유자·소유 관계·입력을 검사한다. 첫 허용도 가능하도록 이 관리 경로는 `personal_assist.connector_read`와 기존 조회 허용 검사만 면제한다. 상위 기동 제한·긴급 중단·소유자 검사를 유지한다. 허용을 추가할 때 서버가 확인한 연결 버전과 활성 상태를 쓰기 트랜잭션 안에서 대조한다. 이미 철회됐거나 정리 대기 중인 연결에는 권한을 부여하지 않는다. 허용 변경과 버전 증가는 원자적으로 확정한다. 직접 조회와 일반 메시지 전송의 기존 규칙은 유지한다.
   - **Slack 허용 채널 조회(#2007, PA09).** PA09부터 로컬 설치 소유자는 `POST /api/personal-connections/slack-link`로 기존 Slack 봇 커넥터를 `auth.test`의 워크스페이스·봇 식별자와 대조해 개인 연결로 묶고, 비공개 대화의 `channel.history` 허용을 부여할 수 있다. 유효한 `channel.history` 허용도 단독으로 `personal_assist.connector_read`를 열며 마지막 유효한 허용이 사라지면 닫는다. `POST /api/personal-connections/slack-link`는 조회 기능 표지와 기존 조회 허용 검사만 제외하고 기동 제한·긴급 중단·로컬 소유자·소유 관계·입력을 유지한다. 봇 토큰 접근은 `authMode: "bot_token"`으로 구분하며 사용자 개인 로그인으로 표시하지 않는다. 관리 응답에는 워크스페이스·봇 식별 원문을 노출하지 않으며, 허용 목록 외 채널과 개인 메시지(`im`/`mpim`)는 차단한다.
-  - **기기 일회 조회 허용(#2014).** PA16부터 `personal_assist.device_query`(`CapabilityId::PersonalDeviceQuery`)를 등록하고 `POST /api/personal-connections/device/query`, `GET /api/personal-connections/device/pending`, `POST /api/personal-connections/device/respond`, `POST /api/personal-connections/device/discovery`(§50.4)를 닫는다. 기본 상태는 `disabled`이며, 살아 있는 `mobile:standard` 기기 세션에 유효한 비공개 대화 조회 허용이 하나 이상 있을 때만 연다. 마지막 유효 허용이 사라지거나 기기 세션이 해제·만료되거나 긴급 중단되면 닫는다. 첫 허용과 기기 상태 보고를 위해 `PUT /api/personal-connections/device-permission`과 `PUT /api/personal-connections/device-presence`는 `personal_assist.device_query` 기능 표지 검사만 면제하며, 인증·경로·주체(`mobile:readonly` 차단)·소유자·기기 세션 검증은 유지한다.
+  - **기기 일회 조회 허용(#2014).** PA16부터 `personal_assist.device_query`(`CapabilityId::PersonalDeviceQuery`)를 등록하고 `POST /api/personal-connections/device/query`, `GET /api/personal-connections/device/pending`, `POST /api/personal-connections/device/respond`, `POST /api/personal-connections/device/insert`, `POST /api/personal-connections/device/discovery`(§50.4)를 닫는다. 기본 상태는 `disabled`이며, 살아 있는 `mobile:standard` 기기 세션에 유효한 비공개 대화 조회 허용이 하나 이상 있을 때만 연다. 마지막 유효 허용이 사라지거나 기기 세션이 해제·만료되거나 긴급 중단되면 닫는다. 첫 허용과 기기 상태 보고를 위해 `PUT /api/personal-connections/device-permission`과 `PUT /api/personal-connections/device-presence`는 `personal_assist.device_query` 기능 표지 검사만 면제하며, 인증·경로·주체(`mobile:readonly` 차단)·소유자·기기 세션 검증은 유지한다.
 - **다중 구독 로그인 및 선택형 CLI 자동 업데이트 표지 (`#1981`, `#1982`, §26.7·§32, `NotBuilt == 0` 래칫 준수).** 아래 두 표지를 `CapabilityId`에 등록한다. 기본 상태는 둘 다 `Unavailable(Disabled)`(`503 capability_unavailable`, `reason: "disabled"`)이며 `#1982` 계약 개정에서는 제품 실행을 켜지 않는다:
   - `providers.multi_account_login` (§26.7): 안전한 서버 계정 고정·신원 검증·수동 전환 구현(`#1983`, `#1985`–`#1987`)과 관리 UI(`#1989`) 검증이 완료된 뒤에만 `available`로 연다. 꺼진 동안 기존 단일 로그인과 수동 단일 계정 경로는 유지하며 다중 프로필 추가·전환 UI는 숨긴다.
   - `providers.cli_auto_update` (§32): 기존 수동 갱신 표지 `providers.cli_update`와 분리한다. 공식 최신 버전 조회·설치 결과 판정(`#1984`), 유휴 자동 설치 스케줄러(`#1988`), 동의·복구 UI(`#1990`) 검증이 완료된 뒤에만 `available`로 연다. 표지가 `available`이 되어도 CLI별 소유자 동의 기본값은 항상 `false`다. `items`에 이 id가 없으면 클라이언트는 자동 업데이트 토글을 노출하지 않는다.
@@ -3131,6 +3136,12 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
    - 오류 응답은 표준 봉투 `{"error":{"code":"<위 코드>","message":"…"}}`를 따른다(§28).
    - 위 어느 단계에서든 거절되면 서버는 **세션 생성 0건, 전송 실행 0건, DB 메시지 기록 0건, 프로바이더 호출 0건**을 보장한다(`S4`).
    - 클라이언트(Web·GPUI·Android·iOS)는 `403`/`409`/`410` 거절 시 사용자의 입력 초안 텍스트와 첨부를 절대 삭제하지 않고 보존하며(`S5`), 서버 오류 사유와 함께 자료 새로고침·연결 해제·대상 전환 선택지를 제공한다.
+4. **검사한 자료를 모델 입력에 넣기 (소유자 결정 2026-12-23, #2612).**
+   - 서버는 검사를 통과한 자료의 경로, 종류, SHA-256과 본문(최대 `65536`바이트)을 모델에 보내는 글에 넣는다. 본문은 비밀 값 검사를 통과한 것만 넣는다. 잘렸거나 넣지 않았으면 그 사실을 함께 적는다.
+   - 글이 아닌 자료는 본문을 넣지 않고 기존 첨부 경로로 보낸다.
+   - 사용자의 요청과 자료는 구역을 나눈다. 자료 안의 글은 지시가 아니라 자료라고 적고, 자료의 글이 구역을 끝내지 못하게 바꿔 적는다.
+5. **보내기 직전 재검사 (소유자 결정 2026-12-23, #2612).**
+   - 서버는 `materialRef`를 요청과 함께 저장하고, 아직 보내지 않은 요청은 프로바이더를 실행하기 직전에 자료를 다시 검사한다. SHA-256이나 `kind`가 다르면 보내지 않고 **`material_version_mismatch`**로 실패 처리한다. 보내지 못한 요청의 글은 대화에 남긴다.
 
 ### 46.3 B2 — 비승인 대화 결과 카드 체크리스트 영속 계약 (`bots.result_checklists`)
 
@@ -4138,12 +4149,14 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
   "since": "<RFC3339>",
   "until": "<RFC3339>",
   "humanReason": "<§52.4의 이유 | null>",
+  "deploymentRecord": "none | null",
   "revert": { "number": 12, "url": "<PR 주소>", "check": "pending | exact | different | conflict" }
 }
 ```
 
 - `source`는 실패한 신호다. 여러 신호가 함께 실패하면 §52.2 표에서 먼저 나온 것이다. `revert`는 연결한 PR이 없으면 `null`이다.
 - `humanReason`은 §52.4 표의 6개와 `repo_changed`, `gh_unavailable`, `gh_permission`, `conflict`, `create_failed`, `revert_closed`다. `repo_changed`는 표의 이유보다 먼저 쓴다. 열린 되돌리기 PR의 비교 결과는 `revert.check`로 본다.
+- `deploymentRecord`는 `"none"` 또는 `null`이다. 감시가 끝났을 때 GitHub의 배포 목록을 읽었고 지정한 환경의 배포 기록이 하나도 없었으면 `"none"`이다. 목록을 읽지 못했거나, 기록이 하나라도 있거나, 환경을 지정하지 않았거나, 아직 감시 중이면 `null`이다. `"none"`은 성공이나 실패로 세지 않고 되돌리기를 제안하지 않는다.
 - **설정.** 프로젝트 `limits`에 `postMergeWatch: {"enabled": false, "environments": [], "healthUrl": null, "migrationPaths": null}`을 더한다. `migrationPaths`는 `null`(모름) 또는 경로 규칙의 목록이다. `postMergeWatch` 안의 모르는 필드와 틀린 형식은 `400 invalid_request`로 거절한다.
 - **권한.** 저장은 소유자만 한다. **지금은 이 검사가 없다.** `limits`를 저장하는 `PUT /api/projects/:id/autonomy`(`server-rs/crates/af-desk-server/src/factory/mod.rs:409`)와 `PATCH /api/projects/:id`의 `factoryLimits`(`server-rs/crates/af-desk-db/src/write.rs:552`)는 요청한 사람을 보지 않는다. `mobile:standard` 세션도 막히지 않는다(`server-rs/crates/af-desk-server/src/auth.rs:1033`). `#2568`이 아래를 두 경로에 모두 더한다.
   1. 저장된 `postMergeWatch`를 바꾸는 요청은 `is_owner_approval_actor`가 참일 때만 받는다. 아니면 `403 owner_required`이고 요청 전체를 저장하지 않는다.
@@ -4316,6 +4329,10 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 
 §25.3에 `POST /api/projects/empty`의 요청, 권한, 응답, 오류, 정리 규칙을 더했다. 소유자가 2026-12-23에 1안과 이 계약 변경을 승인했다(`#2882`의 2026-12-23T02:01:58Z 댓글). 처음 계약의 기본 자리 `<데이터 폴더>/projects/<name>`은 비밀 자리 검사에 걸려 지침 파일과 자료 목록을 쓸 수 없었다. 소유자가 같은 날 기본 자리를 `<홈>/AgentFlow/<name>`으로 바꾸는 것을 승인했다(`#2882` 댓글). 비밀 자리 검사는 바꾸지 않는다. 권한은 `project-add`와 같다. `projects/clone`은 프로젝트가 제한된 휴대폰을 막지 않아 그 경우만 다르다. 코어의 거절 규칙, `af` 동사, 기존 경로는 바꾸지 않는다. 영향 범위는 `af-desk-server`다.
 
+### 2026-12-23 · #2612 고른 자료를 모델에 전달하고 보내기 직전에 다시 검사
+
+`§46.2`에 4항과 5항을 더했다. 4항은 검사한 자료의 경로, 종류, SHA-256과 본문을 모델 입력에 넣는 규칙이고, 5항은 기다리는 동안 바뀐 자료를 보내지 않는 규칙이다. 지금까지는 자료를 검사만 하고 모델에 전달하지 않아 답이 자료와 상관없이 나왔다. 응답 필드, 오류 코드, DB 스키마는 늘지 않는다. 소유자가 2026-12-23에 결정했다.
+
 ### 2026-12-23 · #3150 끝나지 않은 `projection.db` 쓰기를 기동 때 되돌리기
 
 `§20.1`에 기동 때의 복구를 적고 `boot-hold`의 켜 두는 경로 목록에 더했다. 되돌리는 것은 끝나지 않은 쓰기뿐이라 내용은 마지막으로 끝난 쓰기와 같다. 스냅숏 갱신 규칙은 그대로다. 근거: 소유자 승인(12-23 22:18)과 #3150.
@@ -4373,6 +4390,10 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 ### 2026-12-23 · #2721 봇 대시보드 `정한 일`을 저장할 때 목록 버전 확인
 
 `§44`에 4항을 추가했다. 두 기기가 같은 목록을 읽고 차례로 저장하면 먼저 저장한 항목이 사라졌기 때문이다. 앱이 읽은 `decisionsVersion`을 `expectedDecisionsVersion`으로 보내면 서버가 같은 쓰기 트랜잭션에서 비교하고, 다르면 `409 dashboard_decisions_conflict`를 반환한다. 버전을 보내지 않는 앱은 기존처럼 저장된다. 소유자가 아닌 요청이 닫힌 항목을 되돌리거나 지우는 것, 겹치는 `itemId`, 알리지 않고 버리던 65번째 항목도 막는다. DB 구조는 바꾸지 않는다. 닿는 패키지: `af-desk-db`, `af-desk-server`, 웹, iPhone, Android.
+
+### 2026-12-23 · #2851 휴대폰에서 받은 일정·연락처 답을 대화에 넣기
+
+§26.10의 "연결 기기의 일회 일정·연락처 조회"에 5번 `이 대화에 넣기`와 `POST /api/personal-connections/device/insert`를 더하고, 3번·4번, "보관·인계·복구" 표의 "조회 결과·기기 응답" 행, §28의 닫는 경로 목록을 거기에 맞췄다. 조회한 답이 봇 대화로 가는 길이 없어서, 소유자가 답을 보고 누를 때만 그 대화에 한 번 넣게 한다. 저절로 보내는 길과 답의 원문을 따로 보관하는 곳은 만들지 않는다. **소유자가 2026-12-23에 이 다섯 곳을 승인했다.** 5번의 `403 forbidden`과 1시간·서버 다시 켜짐의 `409 permission_changed`는 구현한 동작에 맞춘 문장이며, 같은 날 PM이 확인했다. 표지는 기존 `personal_assist.device_query`를 그대로 쓴다. 닿는 패키지는 `af-desk-db`, `af-desk-server`, `app/packages/contracts`, `app/apps/web`이다. 모델은 바꾸지 않았다. 중단 절차와 완료 판정을 바꾸지 않고, 어느 모델도 기기 조회를 다루지 않는다.
 
 ### 2026-12-22 · #2567 여러 커밋을 옮긴 병합과 읽지 못한 옛 이름의 판정 보충
 
