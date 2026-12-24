@@ -91,6 +91,17 @@ final class SurfaceMapperTests: XCTestCase {
         XCTAssertFalse(try map("approval").isError)
     }
 
+    func testFactoryWorkerRefusalTitleIsShownForAProviderTheAppHasNeverSeen() throws {
+        let title = "데모: 등록되지 않은 프로바이더예요: provider-from-the-future. 다른 프로바이더를 골라 주세요."
+        let dto = try decode(
+            InboxItemDTO.self,
+            #"{"id":"factory:p1:worker:provider-from-the-future:unknown_provider","kind":"message","status":"open","title":"\#(title)","body":"공장이 새 작업을 시작하지 않아요.","projectId":"p1","createdAt":1000}"#
+        )
+        let item = SurfaceMapper.notification(dto)
+        XCTAssertEqual(item.title, title)
+        XCTAssertFalse(item.isError)
+    }
+
     func testAttachStalledDecodesToNeedsYouToneAndLabelAndUnknownFallsBackSafely() throws {
         let dto = try decode(
             InboxItemDTO.self,

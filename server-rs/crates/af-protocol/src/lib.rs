@@ -14,7 +14,7 @@ pub mod provider_cli_update;
 pub mod review_outcomes;
 pub mod review_policy;
 pub mod review_verdict;
-pub use af_policy::{policy_scalars, providers, swarm_scalars};
+pub use af_policy::{image_engines, policy_scalars, providers, swarm_scalars};
 pub mod settings;
 pub mod usage;
 
@@ -54,7 +54,7 @@ pub use capabilities::{
     CapabilityUnavailableError, CapabilityUnavailableErrorBody, CapabilityUnavailableReason,
 };
 pub use delegation::{AF_DELEGATION_REQUEST_ID_NAMESPACE, af_delegation_request_id};
-pub use factory::{FactoryStartThrottle, FactoryThrottleReason};
+pub use factory::{FactoryStartThrottle, FactoryThrottleReason, FactoryWorkerRefusal};
 pub use feature_discovery::{
     DEVICE_DISCOVERY_SCHEMA, DeviceDiscoveryRequest, DeviceDiscoveryResponse, DeviceQueryKind,
     FEATURE_STATUS_SCHEMA, FeatureSettingReason, FeatureSettingSource, FeatureSettingStatus,
