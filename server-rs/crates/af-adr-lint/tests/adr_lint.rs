@@ -1563,14 +1563,19 @@ fn b1_check_adr_ci_stage7_runs_rust_repo_guards_and_fails_closed() {
 
     let sandbox = TempDir::new("ci-stage7");
     sandbox.write("tools/check-adr-ci.sh", &script_body);
+    let mut tracked_py = String::new();
     for rel in script_body
         .lines()
         .skip_while(|line| *line != "STAGE10_DEV_PYTHON_FILES=(")
         .skip(1)
         .take_while(|line| *line != ")")
     {
-        sandbox.write(rel.trim().trim_matches('"'), "");
+        let rel = rel.trim().trim_matches('"');
+        sandbox.write(rel, "");
+        tracked_py.push_str(rel);
+        tracked_py.push('\n');
     }
+    sandbox.write("tracked-py.txt", &tracked_py);
     sandbox.write(
         "tools/lint-diff.sh",
         "#!/bin/sh\nif [ \"${MOCK_FAIL_REPO_GUARDS:-0}\" = \"1\" ]; then\n  for a in \"$@\"; do\n    if [ \"$a\" = \"--check-repo-guards\" ]; then\n      echo \"mock repo guards failure\" >&2\n      exit 1\n    fi\n  done\nfi\nexit 0\n",
@@ -1597,7 +1602,7 @@ fn b1_check_adr_ci_stage7_runs_rust_repo_guards_and_fails_closed() {
     sandbox.write("bin/rustfmt", "#!/bin/sh\nexit 0\n");
     sandbox.write(
         "bin/git",
-        "#!/bin/sh\nfor a in \"$@\"; do\n  if [ \"$a\" = \"merge-base\" ]; then echo deadbeef; exit 0; fi\n  if [ \"$a\" = \"diff\" ]; then exit 0; fi\ndone\nexit 0\n",
+        "#!/bin/sh\nfor a in \"$@\"; do\n  if [ \"$a\" = \"merge-base\" ]; then echo deadbeef; exit 0; fi\n  if [ \"$a\" = \"diff\" ]; then exit 0; fi\n  if [ \"$a\" = \"*.py\" ]; then cat \"$(dirname \"$0\")/../tracked-py.txt\"; exit 0; fi\ndone\nexit 0\n",
     );
 
     #[cfg(unix)]
