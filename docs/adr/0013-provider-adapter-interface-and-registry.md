@@ -57,7 +57,7 @@ scope: agentflow-desk (server-rs/crates/af-desk-server, experiments/desk-gpui)
 | 등록부 필드 | 뜻 |
 | --- | --- |
 | `id`, `aliases`, `display_name` | 정규 ID, 별칭, 표시명 |
-| `bot_binding_harness` | `provider_bindings`에 저장하는 봇 연결 이름. `None`이면 봇 연결 저장을 `400 unsupported_harness`로 거절한다. DB 제약 `provider_bindings_harness_chk`가 이름을 고정하므로, 새 이름은 그 제약을 고치는 마이그레이션이 먼저다 |
+| `bot_binding_harness` | `provider_bindings`에 저장하는 봇 연결 이름. 새 프로바이더는 `id`와 같은 값을 쓴다. 클라이언트가 스냅샷의 `id`를 그대로 보내기 때문이다. DB 제약 `provider_bindings_harness_chk`는 이름의 모양만 검사하므로 새 이름에 마이그레이션이 필요하지 않다 |
 | `allowlist_enrollment` | `PredatesSeedRecord`는 채움 기록이 생기기 전부터 있던 프로바이더다. 새 프로바이더는 `FillOnce`를 쓴다(`CONTRACTS.md` §30.4) |
 | `managed_local_cli` | 서버가 설치 상태와 갱신을 관리하는 로컬 CLI인지. 참이면 소유자의 자동 갱신 동의(`providers.cliAutoUpdate`)를 저장할 수 있다. 실제 자동 실행은 따로 `cli_update.opt_in_auto_update`가 막는다 |
 | `stores_account_failover` | 예비 계정 설정을 저장하는 고정 필드가 있는지. 거짓이면 저장 요청을 거절한다 |
