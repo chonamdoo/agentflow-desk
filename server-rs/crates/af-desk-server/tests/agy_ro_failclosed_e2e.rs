@@ -156,6 +156,7 @@ fn write_escape_trap(path: &Path, marker: &Path) {
 fn write_fake_acp_cli(path: &Path, root: &Path) {
     let script = format!(
         r#"#!/bin/sh
+afm=; case " $* " in *" exec "*" - ") afm=exec ;; " -p "*) afm=p; if [ "$#" -gt 1 ]; then case "$2" in --*) ;; *) afm= ;; esac; fi; for afa in "$@"; do case "$afa" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n "$afm" ]; then afi=$(/bin/cat); if [ -z "$afi" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ "$afm" = p ]; then shift; set -- -p "$afi" "$@"; else afn=$#; for afa in "$@"; do shift; afn=$((afn - 1)); [ "$afn" -eq 0 ] || set -- "$@" "$afa"; done; set -- "$@" "$afi"; fi; fi
 set -eu
 ROOT='{}'
 COUNT_FILE="$ROOT/count"
@@ -225,12 +226,16 @@ async fn snapshot_reports_agy_read_only_unavailable_and_runner_capability_false(
         .find(|p| p["id"] == "agy")
         .expect("agy descriptor");
     assert_eq!(agy["capabilities"]["readOnly"], false);
+    assert_eq!(agy["capabilities"]["planMode"], false);
+    assert_eq!(agy["capabilities"]["compact"], true);
     for ro_provider in ["claude", "codex"] {
         let p = providers
             .iter()
             .find(|p| p["id"] == ro_provider)
             .expect("provider descriptor");
         assert_eq!(p["capabilities"]["readOnly"], true, "{ro_provider}: {p}");
+        assert_eq!(p["capabilities"]["planMode"], false, "{ro_provider}: {p}");
+        assert_eq!(p["capabilities"]["compact"], true, "{ro_provider}: {p}");
     }
     fx.finish().await;
 }

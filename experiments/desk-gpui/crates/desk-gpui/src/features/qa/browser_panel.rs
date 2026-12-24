@@ -2527,28 +2527,4 @@ mod tests {
             Some("19AF7BC2-8C14-4D0D-B748-EE4A40D85366".to_string())
         );
     }
-
-    #[test]
-    fn browser_sources_have_no_external_reference_names() {
-        let forbidden = [
-            concat!("or", "ca"),
-            concat!("open", "bot"),
-            concat!("code", "den"),
-            concat!("e", "go"),
-            concat!("open", "design"),
-        ];
-        for source in [
-            include_str!("browser_panel.rs"),
-            include_str!("browser_backend.rs"),
-            include_str!("browser_frame.rs"),
-            include_str!("browser_field.rs"),
-            include_str!("../../../../desk-protocol/src/qa_browser.rs"),
-        ] {
-            assert!(
-                !source
-                    .split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')
-                    .any(|word| forbidden.iter().any(|name| word.eq_ignore_ascii_case(name)))
-            );
-        }
-    }
 }

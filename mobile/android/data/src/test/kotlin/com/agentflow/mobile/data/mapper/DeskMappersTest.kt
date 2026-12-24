@@ -12,7 +12,6 @@ import com.agentflow.mobile.core.model.BotSummary
 import com.agentflow.mobile.core.model.CardState
 import com.agentflow.mobile.core.model.StatusTone
 import com.agentflow.mobile.core.model.WaitingKind
-import com.agentflow.mobile.core.network.dto.AfActionDto
 import com.agentflow.mobile.core.network.dto.AfCardDto
 import com.agentflow.mobile.core.network.dto.AfProjectStateDto
 import com.agentflow.mobile.core.network.dto.AfRunDto
@@ -111,7 +110,7 @@ class DeskMappersTest {
                     AfRunDto(
                         run = "run_142",
                         cardState = "READY_TO_MERGE",
-                        actions = listOf(AfActionDto(op = "approve")),
+                        actions = listOf(Json.parseToJsonElement("""{"op":"approve","argv":["continue","--run","run_142"]}""")),
                         waiting = AfWaitingDto(kind = "ci"),
                     ),
                     AfRunDto(
@@ -573,6 +572,20 @@ class DeskMappersTest {
         assertTrue(snapshot.windows[0].label.contains("개인"))
         assertTrue(snapshot.windows[1].label.contains("acct-work"))
         assertEquals("주간 창", snapshot.windows[2].label)
+    }
+
+    @Test
+    fun factoryWorkerRefusalTitleIsShownForAProviderTheAppHasNeverSeen() {
+        val title = "데모: 등록되지 않은 프로바이더예요: provider-from-the-future. 다른 프로바이더를 골라 주세요."
+        val dto = Json { ignoreUnknownKeys = true }.decodeFromString(
+            InboxItemDto.serializer(),
+            """{"id":"factory:p1:worker:provider-from-the-future:unknown_provider","kind":"message","status":"open","title":"$title","body":"공장이 새 작업을 시작하지 않아요.","projectId":"p1","createdAt":"2026-12-22T00:00:00Z"}""",
+        )
+        val entry = DeskMappers.mapNotification(dto)
+        assertEquals(title, entry.title)
+        assertTrue(entry.isOpen)
+        assertFalse(entry.isError)
+        assertTrue(entry.kindTag.isNotBlank())
     }
 
     @Test

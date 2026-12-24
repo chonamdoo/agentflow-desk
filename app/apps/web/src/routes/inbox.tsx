@@ -6,7 +6,7 @@ import type {
 } from "@codeden/contracts";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useRouter } from "@tanstack/react-router";
-import { AlertTriangle, ArrowDown, ArrowLeft, Inbox } from "lucide-react";
+import { AlertTriangle, ArrowDown, ArrowLeft, ShieldCheck } from "lucide-react";
 import type * as React from "react";
 import { useEffect, useRef, useState } from "react";
 import { EmptyState, SectionLabel } from "@/components/common/bits";
@@ -16,6 +16,7 @@ import {
   dedupeApprovalInboxItems,
   resolveSafeApprovalTarget,
 } from "@/components/inbox/approval-review-detail";
+import { type DecisionFailures, InboxBotApprovals } from "@/components/inbox/bot-approvals";
 import { DismissView, useBulkDismiss } from "@/components/inbox/bulk-dismiss";
 import { InboxEmptyState } from "@/components/inbox/inbox-empty-state";
 import {
@@ -23,8 +24,10 @@ import {
   INBOX_KIND_SPEC,
   InboxEntry,
   inboxEntryId,
+  inboxKindMeta,
 } from "@/components/inbox/inbox-entry";
 import { ConflictCard } from "@/components/project/conflict-card";
+import { LIVE_BOTS, useBotApprovals } from "@/components/shell/sidebar/sidebar-bots";
 import { AuthoritySummary } from "@/components/ui/authority";
 import { Badge } from "@/components/ui/badge";
 import { BotCharacter } from "@/components/ui/bot-character";
@@ -232,12 +235,12 @@ function InboxInspector({
 }) {
   const project = useProject(item?.projectId);
   const { lang, t } = useI18n();
-  const kindCounts = new Map<InboxItemKind, number>();
+  const kindCounts = new Map<InboxItem["kind"], number>();
   for (const entry of openItems) {
     kindCounts.set(entry.kind, (kindCounts.get(entry.kind) ?? 0) + 1);
   }
 
-  const spec = item ? INBOX_KIND_SPEC[item.kind] : null;
+  const spec = item ? inboxKindMeta(item.kind) : null;
   const isAf = item ? isAfInboxItem(item) : false;
   const afPayload = item
     ? (item.resolution as unknown as { af?: Record<string, unknown> })?.af
@@ -250,7 +253,7 @@ function InboxInspector({
           {
             key: "kind",
             label: t("inbox.kvKind"),
-            value: <span className="mono">{spec.label}</span>,
+            value: spec.known ? <span className="mono">{spec.label}</span> : t("inbox.badgeNotice"),
           },
           {
             key: "source",
@@ -265,8 +268,12 @@ function InboxInspector({
           { key: "status", label: t("inbox.kvStatus"), value: item.status },
           { key: "priority", label: t("inbox.kvPriority"), value: item.priority },
           { key: "created", label: t("inbox.kvOpened"), value: ago(item.createdAt, lang) },
-          { key: "opens", label: t("inbox.kvOpensOn"), value: spec.opensOn },
-          { key: "resolves", label: t("inbox.kvResolvesVia"), value: spec.resolvesVia },
+          ...(spec.known
+            ? [
+                { key: "opens", label: t("inbox.kvOpensOn"), value: spec.opensOn },
+                { key: "resolves", label: t("inbox.kvResolvesVia"), value: spec.resolvesVia },
+              ]
+            : []),
           ...(op
             ? [
                 {
@@ -358,9 +365,11 @@ function InboxInspector({
               ground="s1"
             />
             <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
-              <Badge tone={spec.tone} icon={spec.icon}>
-                {spec.label}
-              </Badge>
+              {spec.known && (
+                <Badge tone={spec.tone} icon={spec.icon}>
+                  {spec.label}
+                </Badge>
+              )}
               <span
                 className="badge plain"
                 style={{ "--tone": "var(--idle)" } as React.CSSProperties}
@@ -446,8 +455,15 @@ export function InboxPage({ focusItemId }: { focusItemId?: string }) {
     refetchOnWindowFocus: true,
   });
   const pendingToolApprovals = approvalsQuery.data ?? [];
-  const approvalsFailed = listQueryFailed(approvalsQuery);
-  const approvalsLoading = !isMockMode && approvalsQuery.isPending && !approvalsFailed;
+  const botApprovalsQuery = useBotApprovals();
+  const botCards = botApprovalsQuery.data ?? [];
+  const [decisionFailures, setDecisionFailures] = useState<DecisionFailures>({});
+  const toolApprovalsFailed = listQueryFailed(approvalsQuery);
+  const botApprovalsFailed = listQueryFailed(botApprovalsQuery);
+  const approvalsFailed = toolApprovalsFailed || botApprovalsFailed;
+  const approvalsLoading =
+    (!isMockMode && approvalsQuery.isPending && !toolApprovalsFailed) ||
+    (LIVE_BOTS && botApprovalsQuery.isPending && !botApprovalsFailed);
   const sessionProjectById = new Map(sessions.map((s) => [s.id, s.projectId]));
   const items = dedupeApprovalInboxItems([
     ...(snapshot?.inbox ?? NO_ITEMS),
@@ -462,7 +478,7 @@ export function InboxPage({ focusItemId }: { focusItemId?: string }) {
   const conflicts = useQuery({ queryKey: ["conflicts"], queryFn: () => client.listConflicts() });
   const conflictList = conflicts.data ?? [];
   const groups = groupInbox(items, filter);
-  const counts = inboxCounts(items, conflictList.length);
+  const counts = inboxCounts(items, conflictList.length + botCards.length);
   const resolved = recentInboxItems(items, filter);
   const countKnown = (f: InboxFilter) =>
     loaded &&
@@ -470,7 +486,10 @@ export function InboxPage({ focusItemId }: { focusItemId?: string }) {
   const conflictsShown = conflictFilters.has(filter);
   const showConflicts = conflictsShown && conflictList.length > 0;
   const showApprovalsError = conflictsShown && approvalsFailed;
-  const nothingListed = groups.length === 0 && !showConflicts;
+  const showBotApprovals =
+    conflictsShown &&
+    (botCards.length > 0 || Object.values(decisionFailures).some((failure) => !failure.cardOnly));
+  const nothingListed = groups.length === 0 && !showConflicts && !showBotApprovals;
   const body =
     !loaded || (nothingListed && conflictsShown && (conflicts.isPending || approvalsLoading))
       ? "loading"
@@ -522,10 +541,19 @@ export function InboxPage({ focusItemId }: { focusItemId?: string }) {
     return () => cancelAnimationFrame(frame);
   }, [focusItemId, focusRendered]);
 
-  const viewConflicts =
-    body === "list" && showConflicts
+  const alsoStaying = [
+    ...(showBotApprovals
+      ? botCards.map((c) => ({ id: c.cardId, title: `${c.botName}: ${c.descriptor.tool}` }))
+      : []),
+    ...(body === "list" && showConflicts
       ? conflictList.map((c) => ({ id: c.id, title: `Already running: ${c.request.purpose}` }))
-      : [];
+      : []),
+  ];
+
+  const retryApprovals = () => {
+    if (toolApprovalsFailed) void approvalsQuery.refetch();
+    if (botApprovalsFailed) void botApprovalsQuery.refetch();
+  };
 
   const handleOpenDetail = (itemId: string) => {
     lastSelectTriggerRef.current =
@@ -567,10 +595,10 @@ export function InboxPage({ focusItemId }: { focusItemId?: string }) {
     <>
       {!empty && (
         <PageHeader
-          icon={<Inbox />}
+          icon={<ShieldCheck />}
           title={t("inbox.title")}
           meta={meta}
-          actions={<DismissView items={viewItems} alsoStaying={viewConflicts} />}
+          actions={<DismissView items={viewItems} alsoStaying={alsoStaying} />}
         />
       )}
       <div className="min-h-0 flex-1 overflow-y-auto scroll-pb-14 scroll-thin">
@@ -633,8 +661,11 @@ export function InboxPage({ focusItemId }: { focusItemId?: string }) {
                   title={t("inbox.approvalsError")}
                   hint={t("inbox.approvalsErrorHint")}
                   retryLabel={t("inbox.retryApprovals")}
-                  retrying={approvalsQuery.isFetching}
-                  onRetry={() => void approvalsQuery.refetch()}
+                  retrying={
+                    (toolApprovalsFailed && approvalsQuery.isFetching) ||
+                    (botApprovalsFailed && botApprovalsQuery.isFetching)
+                  }
+                  onRetry={retryApprovals}
                 />
               )}
               {body === "list" && (
@@ -667,6 +698,13 @@ export function InboxPage({ focusItemId }: { focusItemId?: string }) {
                 <InboxEmptyState filter={filter} sessions={sessions} />
               ) : (
                 <div className="space-y-9">
+                  {showBotApprovals && (
+                    <InboxBotApprovals
+                      cards={botCards}
+                      failures={decisionFailures}
+                      onFailures={setDecisionFailures}
+                    />
+                  )}
                   {showConflicts && (
                     <section>
                       <SectionLabel className="mb-3">

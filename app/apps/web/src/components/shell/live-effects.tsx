@@ -27,6 +27,11 @@ import { getThemeRuntimeMeta, hydrateThemeFromServer, type ThemePreference } fro
 import { SIDEBAR_BOTS_QUERY_KEY } from "./sidebar/sidebar-bots";
 import { useAttention } from "./use-attention";
 
+const ROOM_TURN_EVENTS = new Set<string>([
+  "room.updated",
+  "room.completed",
+  "room.chain_completed",
+]);
 const blockingVerb: Partial<Record<InboxItem["kind"], string>> = {
   approval: "Approval needed",
   question: "Question from an agent",
@@ -83,14 +88,7 @@ export function LiveEffects() {
     };
     const offBot = onBotEvent(refreshBots);
     const offLive = onLiveEvent((env) => {
-      if (
-        isBotEnvelope(env) ||
-        env.type === "room.updated" ||
-        env.type === "room.completed" ||
-        env.type === "room.chain_completed"
-      ) {
-        refreshBots();
-      }
+      if (isBotEnvelope(env) || ROOM_TURN_EVENTS.has(env.type)) refreshBots();
       if (
         isAgentEnvelope(env) &&
         env.payload.type === "turn.failed" &&

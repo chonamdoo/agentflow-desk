@@ -196,6 +196,23 @@ test("limits saved in the settings change what the factory lets through", async 
     await save({ "Largest change (lines)": "40", "Most files changed": "1" });
     checking(74, twoFiles);
     await expect.poll(() => item(74)).toEqual(["held", "too_large"]);
+
+    const savedLimits = async () => {
+      const res = await page.request.get(`${server.url}/api/snapshot`, { headers });
+      const { projects } = (await res.json()) as {
+        projects: { id: string; factoryLimits: Record<string, unknown> }[];
+      };
+      return projects.find((row) => row.id === project.id)?.factoryLimits ?? {};
+    };
+    const unshown = { intakeBatchLimit: 7, ciGraceSeconds: 900, mainCiWatchSeconds: 3600 };
+    const written = await page.request.put(`${api}/autonomy`, {
+      headers,
+      data: { mode: "software_factory", limits: { ...(await savedLimits()), ...unshown } },
+    });
+    expect(written.ok(), await written.text()).toBe(true);
+    expect(await savedLimits()).toMatchObject(unshown);
+    await save({ "PRs open at most": "3" });
+    expect(await savedLimits()).toMatchObject({ ...unshown, maxOpenPrs: 3 });
   } finally {
     await server.stop();
   }

@@ -1,3 +1,6 @@
+#[path = "support/automation_edit_journey.rs"]
+mod automation_edit_journey;
+
 use crate::{factory_incidents_pane, ui_components};
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
@@ -9,7 +12,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use desk_protocol::{
     AfStartRefusalDiagnostic, AfStartRunOutcome, AfStartRunRequest, DeskClient, DeskConfig,
-    HostMode, StartSessionOutcome, StartSessionRequest,
+    HostMode, ProjectSettingsPatch, StartSessionOutcome, StartSessionRequest,
 };
 use gpui::{
     AnyWindowHandle, App, AppContext, Application, Bounds, Keystroke, WindowBounds, WindowOptions,
@@ -52,6 +55,8 @@ impl Drop for ChildGuard {
         self.shutdown();
     }
 }
+
+const UNSEEN_PROVIDER: &str = "provider-from-the-future";
 
 fn write_synthetic_af_cli(
     bin_dir: &Path,
@@ -216,6 +221,10 @@ fn start_isolated_desk_server(
         .env("AFDESK_TEST_DISCOVERY_BIN_CODEX", root.join("absent"))
         .env("AFDESK_TEST_DISCOVERY_BIN_AGY", root.join("absent"))
         .env("HOME", fake_host_home)
+        .env("PATH", incident_values::path_with_fake_gh(root))
+        .env("AFDESK_TEST_GH_BIN", incident_values::fake_gh())
+        .env_remove("GH_TOKEN")
+        .env_remove("GITHUB_TOKEN")
         .env_remove("AGY_HOME")
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
@@ -411,11 +420,50 @@ async fn prepare_factory_throttle(client: &DeskClient, data_dir: &Path) {
         "{state:?}"
     );
     assert!(state.start_throttle.is_none());
+    assert!(state.worker_refusal.is_none());
+    queue_factory_item(data_dir, pid);
+    client
+        .patch_project_settings(
+            pid,
+            &ProjectSettingsPatch {
+                default_provider: Some(Some(UNSEEN_PROVIDER.into())),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("choose a provider the server does not know");
     write_cost(None, 1);
     client
         .trigger_factory_control(pid, "factory/tick", None)
         .await
         .expect("unknown cost pass");
+}
+
+fn queue_factory_item(data_dir: &Path, project_id: &str) {
+    let item = json!({
+        "id": "item-refused",
+        "issue": {
+            "repo": "acme/demo", "number": 7, "title": "Waiting work",
+            "author": "owner", "labels": [], "created_at": 1_764_892_800
+        },
+        "work_type": "bug",
+        "trust": "trusted",
+        "last_request_id": "req-refused",
+        "data": { "stage": "queued", "request_id": "req-refused" }
+    });
+    let sql = format!(
+        "INSERT INTO factory_items (id, project_id, stage, work_key, item, created_at, updated_at) \
+         VALUES ('item-refused', '{project_id}', 'queued', 'issue:acme/demo#7', '{item}', \
+         '2026-12-22T00:00:00Z', '2026-12-22T00:00:00Z');"
+    );
+    let status = Command::new("sqlite3")
+        .arg("-cmd")
+        .arg(".timeout 5000")
+        .arg(data_dir.join("agentflow.db"))
+        .arg(sql)
+        .status()
+        .expect("run sqlite3");
+    assert!(status.success(), "seed queued factory item: {status}");
 }
 
 async fn create_project_chat(client: &DeskClient, title: String) -> String {
@@ -877,11 +925,17 @@ async fn verify_wave3_2373_live_server(client: &DeskClient) {
         .expect("list_project_materials");
     assert_eq!(materials.project_id, "proj-nav-1");
 
-    let actions = client
-        .list_personal_actions()
-        .await
-        .expect("list_personal_actions");
-    assert!(actions.is_empty());
+    let actions_err = client.list_personal_actions().await.unwrap_err();
+    assert!(
+        matches!(
+            &actions_err,
+            desk_protocol::DeskError::HttpStatus { status: 503, message }
+                if message.contains("capability_unavailable")
+                    && message.contains("personal_assist.action")
+                    && message.contains("disabled")
+        ),
+        "expected personal_assist.action to be refused before a connection exists, got {actions_err:?}"
+    );
 
     let dash_err = client
         .get_bot_dashboard("missing-bot-2373")
@@ -920,6 +974,9 @@ async fn verify_wave3_2373_live_server(client: &DeskClient) {
     );
 }
 
+#[path = "support/incident_values.rs"]
+mod incident_values;
+
 async fn verify_factory_readouts(
     cx: &mut gpui::AsyncApp,
     runtime: Arc<tokio::runtime::Runtime>,
@@ -927,6 +984,11 @@ async fn verify_factory_readouts(
     bounds: Bounds<gpui::Pixels>,
 ) {
     let labels = ui_components::ChildLayoutProbe::default();
+    let connected = client.clone();
+    let server = incident_values::Server {
+        client,
+        runtime: Arc::clone(&runtime),
+    };
     let factory_win = cx
         .open_window(
             WindowOptions {
@@ -943,7 +1005,7 @@ async fn verify_factory_readouts(
                         factory_incidents_pane::FactoryIncidentsPane::new(cx, runtime, stop);
                     pane.layout_probe = Some(labels.clone());
                     pane.set_context(
-                        Some(client),
+                        Some(connected),
                         Some("proj-nav-1".into()),
                         None,
                         Some("software_factory"),
@@ -971,6 +1033,9 @@ async fn verify_factory_readouts(
                 Some(12.5)
             );
             assert_eq!(pane.spend_today_usd(), None);
+            let refusal = state.worker_refusal.as_ref().expect("worker refused");
+            assert_eq!(refusal.code, "unknown_provider");
+            assert_eq!(refusal.provider.as_deref(), Some(UNSEEN_PROVIDER));
         })
         .expect("check decoded throttle and stale spend");
     labels.borrow_mut().clear();
@@ -981,6 +1046,7 @@ async fn verify_factory_readouts(
     for expected in [
         "fi-start-throttle:비용을 확인하지 못해 새 실행 시작을 멈춤 (cost_unknown) usd_missing",
         "fi-spend-today-readout:오늘 사용 · 비용 미확인",
+        "fi-worker-refusal:새 작업을 시작하지 않아요. 등록되지 않은 프로바이더예요: provider-from-the-future. 다른 프로바이더를 골라 주세요.",
     ] {
         assert!(
             labels.borrow().iter().any(|(text, bounds)| text == expected
@@ -990,6 +1056,7 @@ async fn verify_factory_readouts(
             labels.borrow()
         );
     }
+    incident_values::verify(cx, factory_win, &server).await;
 }
 
 pub fn run() {
@@ -1412,8 +1479,9 @@ pub fn run() {
                         pane.session_id.as_ref() == Some(&oldest_archive) && pane.controls_ready()
                     }).unwrap()
                 }).await;
-                verify_wave2_2368_live_server(&client, &oldest_archive).await;
-                verify_wave3_2373_live_server(&client).await;
+                runtime.block_on(verify_wave2_2368_live_server(&client, &oldest_archive));
+                automation_edit_journey::verify(cx, &app_entity, any_win, &client, &runtime).await;
+                runtime.block_on(verify_wave3_2373_live_server(&client));
                 verify_factory_readouts(cx, runtime, client, bounds).await;
                 backend.shutdown();
                 if let Ok(mut guard) = server_guard_exit.lock() {

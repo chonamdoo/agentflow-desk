@@ -9,6 +9,7 @@ import { useNavigate } from "@tanstack/react-router";
 import { toast } from "sonner";
 import { supportsReadOnly } from "@/components/thread/autonomy";
 import { useClient } from "@/lib/api";
+import { isReadOnlyChat, isReadOnlyRefusal, shownAutonomy } from "@/lib/fork-origin";
 import { t } from "@/lib/i18n";
 import { sessionRecordKey, snapshotKey, useEnabledProviders } from "@/lib/queries";
 import { NOT_A_REPO_ACTION_REASON, useHandoffBlocked } from "@/lib/session-actions";
@@ -19,7 +20,7 @@ import { PickerFooterAction } from "./model-picker/footer";
 import { roleSwitchHint } from "./model-picker/logic";
 import { ModelPicker } from "./model-picker/model-picker";
 import { AutonomyPicker, PlanToggle } from "./pickers";
-import { applySession, confirmAccount } from "./session-account";
+import { applySession, switchAccount } from "./session-account";
 
 function changeSummary(patch: UpdateSessionRequest): string {
   if (patch.planMode !== undefined)
@@ -80,6 +81,7 @@ export function SessionOptions({
   const setHandoff = useUiStore((s) => s.setHandoff);
   const handoffBlocked = useHandoffBlocked(session);
   const role = session.role;
+  const autonomy = shownAutonomy(session);
   const roleChat = role === "orchestrator" || role === "pm";
   const scope = { id: `session-options-${session.id}` };
   const account = useMutation({
@@ -87,39 +89,7 @@ export function SessionOptions({
     mutationKey: ["session-account", session.id],
     networkMode: "always",
     retry: false,
-    mutationFn: async (id: string) => {
-      const sessionId = session.id;
-      const outcome = await client.setSessionAccount(sessionId, id).then(
-        (updated) => ({ ok: true as const, updated }),
-        (error: unknown) => ({ ok: false as const, error }),
-      );
-      if (outcome.ok) {
-        if (outcome.updated.id === sessionId) {
-          applySession(queryClient, outcome.updated);
-          await confirmAccount(client, queryClient, sessionId);
-        } else {
-          queryClient.setQueryData<Snapshot>(snapshotKey, (s) =>
-            s
-              ? {
-                  ...s,
-                  sessions: s.sessions.some((entry) => entry.id === outcome.updated.id)
-                    ? s.sessions.map((entry) =>
-                        entry.id === outcome.updated.id ? outcome.updated : entry,
-                      )
-                    : [outcome.updated, ...s.sessions],
-                }
-              : s,
-          );
-          queryClient.setQueryData<Session | null>(
-            sessionRecordKey(outcome.updated.id),
-            outcome.updated,
-          );
-        }
-        return outcome.updated;
-      }
-      await confirmAccount(client, queryClient, sessionId);
-      throw outcome.error;
-    },
+    mutationFn: (id: string) => switchAccount(client, queryClient, session.id, id),
     onSuccess: (updated, id) => {
       if (updated.id !== session.id) {
         toast.success("새 계정으로 대화를 열었습니다. 기존 대화와 초안은 원래 계정에 보존됩니다.");
@@ -149,7 +119,10 @@ export function SessionOptions({
         description: appliesFrom(patch, running, liveAutonomy),
       });
     },
-    onError: (e) => toast.error("Couldn't change the session", { description: e.message }),
+    onError: (e) =>
+      toast.error("Couldn't change the session", {
+        description: isReadOnlyRefusal(e) ? t("composer.readOnlyChat") : e.message,
+      }),
   });
   const save = (patch: UpdateSessionRequest) => update.mutate(patch);
 
@@ -158,10 +131,11 @@ export function SessionOptions({
       {session.role === "agent" && (
         <div className="message-settings">
           <AutonomyPicker
-            value={session.autonomy}
+            value={autonomy}
             readOnlySupported={supportsReadOnly(providerInfo)}
-            onChange={(autonomy) => {
-              if (autonomy !== session.autonomy) save({ autonomy });
+            lockedReason={isReadOnlyChat(session) ? t("composer.readOnlyChat") : undefined}
+            onChange={(next) => {
+              if (next !== autonomy) save({ autonomy: next });
             }}
           />
           {providerInfo && (
@@ -175,17 +149,15 @@ export function SessionOptions({
               onChange={(planMode) => save({ planMode })}
             />
           )}
-          {session.checks &&
-            session.checks.commands.length > 0 &&
-            session.autonomy !== "read_only" && (
-              <ChecksToggle
-                checks={session.checks.commands}
-                value={session.checks}
-                onChange={(next) =>
-                  save({ untilChecksPass: next.untilPass, checkRounds: next.maxRounds })
-                }
-              />
-            )}
+          {session.checks && session.checks.commands.length > 0 && autonomy !== "read_only" && (
+            <ChecksToggle
+              checks={session.checks.commands}
+              value={session.checks}
+              onChange={(next) =>
+                save({ untilChecksPass: next.untilPass, checkRounds: next.maxRounds })
+              }
+            />
+          )}
         </div>
       )}
       <ModelPicker
