@@ -135,7 +135,15 @@ async function world(
               ...template,
               id: providerId,
               displayName: "Local LLM",
-              capabilities: { ...template.capabilities, readOnly: true },
+              capabilities: {
+                ...Object.fromEntries(
+                  Object.entries(template.capabilities).map(([key, value]) => [
+                    key,
+                    typeof value === "boolean" ? false : value,
+                  ]),
+                ),
+                readOnly: true,
+              } as typeof template.capabilities,
             },
           ],
         },
@@ -693,6 +701,114 @@ describe.each(SCREENS)("a side chat beside %s", (name, path) => {
     });
     await waitFor(() => expect(panel()).toBeNull());
     expect(useLayoutStore.getState().shellSessionId).toBeNull();
+  });
+});
+
+describe("moving inside the app to a factory view whose status is already loaded", () => {
+  const factoryView = `/projects/${PROJECT}/factory/view`;
+
+  it("keeps /btw beside the factory view", async () => {
+    const { client, startSideChat, answer } = await started();
+    const { router } = renderApp(client, factoryView);
+    await screen.findByRole("combobox", { name: "메시지" });
+    await act(async () => {
+      router.history.push(`/projects/${PROJECT}`);
+    });
+    await waitFor(() => expect(useLayoutStore.getState().shellSessionId).toBe(PM));
+    await act(async () => {
+      router.history.push(factoryView);
+    });
+    await askBtw();
+    await waitFor(() => expect(startSideChat).toHaveBeenCalled());
+    act(() => answer());
+    expect(await screen.findByTestId("side-chat-panel")).toBeTruthy();
+    expect(router.state.location.pathname).toBe(factoryView);
+  });
+});
+
+const ASK_ASIDE = "하던 일은 두고 잠깐 물어보기";
+
+const featureOff = (s: Snapshot): Snapshot => ({
+  ...s,
+  capabilities: {
+    schema: s.capabilities?.schema ?? 1,
+    items: {
+      ...s.capabilities?.items,
+      "sessions.side_chat": { state: "unavailable", reason: "disabled" },
+    },
+  },
+});
+const cannotOnlyRead = (s: Snapshot): Snapshot => ({
+  ...s,
+  runner: {
+    ...s.runner,
+    providers: s.runner.providers.map((p) =>
+      p.id === PROVIDER ? { ...p, capabilities: { ...p.capabilities, readOnly: false } } : p,
+    ),
+  },
+});
+const archivedProject = (s: Snapshot): Snapshot => ({
+  ...s,
+  projects: s.projects.filter((p) => p.id !== PROJECT),
+});
+
+const MISSING_PROJECT: Record<string, string> = {
+  [`/projects/${PROJECT}`]: "프로젝트를 찾을 수 없습니다",
+  [`/projects/${PROJECT}/factory/view`]: "Project not found",
+};
+
+async function startedWith(edit: (s: Snapshot) => Snapshot) {
+  const made = await started();
+  const client: CodeDenClient = {
+    ...made.client,
+    getSnapshot: async () => edit(await made.client.getSnapshot()),
+  };
+  return { ...made, client };
+}
+
+describe.each(SCREENS)("what keeps a side chat closed beside %s", (_name, path) => {
+  beforeEach(() => {
+    vi.spyOn(Element.prototype, "clientHeight", "get").mockReturnValue(800);
+    vi.spyOn(Element.prototype, "clientWidth", "get").mockReturnValue(800);
+  });
+
+  it("does not offer or start it when the server turns the feature off", async () => {
+    const { client, startSideChat } = await startedWith(featureOff);
+    renderApp(client, path);
+    await openAnswerMenu();
+    await screen.findByRole("menu");
+    expect(screen.queryByRole("menuitem", { name: ASK_ASIDE })).toBeNull();
+    fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
+    await askBtw();
+    await waitFor(() => expect(toast.error).toHaveBeenCalled());
+    expect(startSideChat).not.toHaveBeenCalled();
+    expect(panel()).toBeNull();
+  });
+
+  it("says why and does not start it for an AI that cannot only read", async () => {
+    const { client, startSideChat } = await startedWith(cannotOnlyRead);
+    renderApp(client, path);
+    await openAnswerMenu();
+    const entry = await screen.findByRole("menuitem", { name: new RegExp(ASK_ASIDE) });
+    expect(entry.getAttribute("aria-disabled")).toBe("true");
+    fireEvent.click(entry);
+    fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
+    await askBtw();
+    await waitFor(() =>
+      expect(toast.error).toHaveBeenCalledWith("이 AI는 읽기만 하는 대화를 열 수 없어요."),
+    );
+    expect(startSideChat).not.toHaveBeenCalled();
+    expect(panel()).toBeNull();
+  });
+
+  it("has no way to ask in an archived project", async () => {
+    const { client, startSideChat } = await startedWith(archivedProject);
+    renderApp(client, path);
+    expect(await screen.findByText(MISSING_PROJECT[path] as string)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "답변 더 보기" })).toBeNull();
+    expect(screen.queryByRole("combobox", { name: "메시지" })).toBeNull();
+    expect(startSideChat).not.toHaveBeenCalled();
+    expect(panel()).toBeNull();
   });
 });
 

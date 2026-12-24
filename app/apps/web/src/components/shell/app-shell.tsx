@@ -1,7 +1,7 @@
 import type { DesktopRemoteDisconnect, Snapshot } from "@codeden/contracts";
 import { Link, Outlet, useNavigate, useParams, useRouterState } from "@tanstack/react-router";
 import { PanelRight } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { AfHoldBanner, AfUnregisteredScopesBanner } from "@/components/af/af-hold-banner";
 import { useNow } from "@/components/factory-view/hooks";
 import { usePmWorkspace, useRoleSession } from "@/components/orchestration/role-chat";
@@ -152,7 +152,6 @@ function Workspace({ remoteDisconnect }: { remoteDisconnect: DesktopRemoteDiscon
     layout.rememberConversation((last) =>
       visitedConversation({ pathname, tab, project: routeProject, session: routeSession, last }),
     );
-    return () => layout.setShellSessionId(null);
   }, [
     sideChatParentId,
     pathname,
@@ -163,6 +162,13 @@ function Workspace({ remoteDisconnect }: { remoteDisconnect: DesktopRemoteDiscon
     layout.setShellSessionId,
     layout.rememberConversation,
   ]);
+  const releaseShell = useCallback(
+    (node: HTMLDivElement | null) => {
+      if (!node) return;
+      return () => layout.setShellSessionId(null);
+    },
+    [layout.setShellSessionId],
+  );
   useRightPanelAutoOpen(sessionId, hasWorkbench);
   useGlobalShortcuts();
   const inlineSidebar = !viewport.drawerNav && !isSettingsRoute;
@@ -185,6 +191,7 @@ function Workspace({ remoteDisconnect }: { remoteDisconnect: DesktopRemoteDiscon
 
   return (
     <div
+      ref={releaseShell}
       data-e810-shell="true"
       data-shell-chrome={effectiveBottomChrome}
       data-settings-shell={isSettingsRoute ? "true" : undefined}

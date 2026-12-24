@@ -336,6 +336,15 @@ test("an answer can be quoted or asked about on the side while the chat stays as
       .toMatchObject({ attached: true });
     const factoryView = `/projects/${project.id}/factory/view`;
     await askAsideFrom(factoryView);
+    await page.goto(`${server.url}/projects/${project.id}?tab=work`);
+    await page.getByTestId("open-factory-view").first().click();
+    await expect(page).toHaveURL(`${server.url}${factoryView}`);
+    await expect(answered.first()).toBeVisible();
+    const movedTurns = await turnCount(pm.id);
+    const movedAsk = page.getByRole("combobox", { name: "메시지" });
+    await movedAsk.fill("/btw 옮겨 와서도 남은 일은?");
+    await movedAsk.press("Enter");
+    await stayedBeside(factoryView, movedTurns);
     await page.setViewportSize({ width: 390, height: 844 });
     await page.goto(`${server.url}${factoryView}`);
     await page.getByTestId("factory-view-chat-open").click();
