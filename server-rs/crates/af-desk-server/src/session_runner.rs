@@ -80,7 +80,7 @@ mod known_secrets;
 mod live_tool_calls;
 
 use known_secrets::KnownSecrets;
-use live_tool_calls::LiveToolCalls;
+use live_tool_calls::{LiveToolCalls, queued_tool_calls};
 
 const DEFAULT_TURN_TIMEOUT_SECS: u64 = 3600;
 const DEFAULT_INACTIVITY_TIMEOUT_SECS: u64 = 600;
@@ -8691,12 +8691,23 @@ fn spawn_live_progress_consumer(
             live_control,
         );
         let mut report = LiveProgressDrainReport::default();
+        let mut held = None;
         loop {
-            let next = match projector.tool_calls.next_output_at() {
-                Some(at) => tokio::time::timeout_at(at, rx.recv()).await,
-                None => Ok(rx.recv().await),
+            let next = match held.take() {
+                Some(event) => Ok(Some(event)),
+                None => match projector.tool_calls.next_output_at() {
+                    Some(at) => tokio::time::timeout_at(at, rx.recv()).await,
+                    None => Ok(rx.recv().await),
+                },
             };
             match next {
+                Ok(Some(NormalizedProgressEvent::ToolCall(call))) => {
+                    let (calls, other) = queued_tool_calls(*call, &mut rx);
+                    held = other;
+                    let signals = calls.len();
+                    projector.apply_tool_calls(&db, calls, &mut report).await;
+                    handled_by_task.fetch_add(signals, Ordering::Relaxed);
+                }
                 Ok(Some(event)) => {
                     projector.apply(&db, &realtime, event, &mut report).await;
                     handled_by_task.fetch_add(1, Ordering::Relaxed);
@@ -8706,8 +8717,9 @@ fn spawn_live_progress_consumer(
                     projector.send_waiting_tool_output(&db, &mut report).await;
                 }
             }
+            let more_are_queued = held.is_some() || !rx.is_empty();
             projector
-                .announce_tool_calls(&db, &realtime, !rx.is_empty())
+                .announce_tool_calls(&db, &realtime, more_are_queued)
                 .await;
         }
         projector.send_waiting_tool_output(&db, &mut report).await;

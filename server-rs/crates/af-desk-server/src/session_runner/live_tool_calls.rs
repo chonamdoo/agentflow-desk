@@ -10,10 +10,11 @@ use af_desk_db::write_sessions::sync_item_search_by_id_on_conn;
 use af_desk_db::{DbError, DeskDb};
 use af_redact::{RedactedText, is_sensitive_key, redacted_marker, sha256_hex};
 use serde_json::{Map, Value, json};
+use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::time::Instant;
 
 use crate::event_hub::{Batch4State, sync_db_events_and_notify};
-use crate::providers::live_progress::NormalizedItemStatus;
+use crate::providers::live_progress::{NormalizedItemStatus, NormalizedProgressEvent};
 use crate::providers::tool_calls::{FileChange, NormalizedToolCall, ToolAction};
 use crate::routes_batch1::run_db;
 
@@ -51,6 +52,42 @@ struct ToolCallRow {
     closed: bool,
 }
 
+struct QueuedToolCall {
+    call: NormalizedToolCall,
+    thread_id: String,
+    known_item_id: Option<String>,
+    duration_ms: Option<u64>,
+}
+
+impl ToolCallRow {
+    fn holds_back(&self, call: &NormalizedToolCall) -> bool {
+        self.sent
+            .as_deref()
+            .is_some_and(|sent| call.only_adds_output_to(sent))
+            && self.sent_at.elapsed() < RUNNING_OUTPUT_INTERVAL
+    }
+}
+
+pub(super) fn queued_tool_calls(
+    first: NormalizedToolCall,
+    queue: &mut UnboundedReceiver<NormalizedProgressEvent>,
+) -> (Vec<NormalizedToolCall>, Option<NormalizedProgressEvent>) {
+    let output_bytes = |call: &NormalizedToolCall| call.output.as_ref().map_or(0, String::len);
+    let mut bytes = output_bytes(&first);
+    let mut calls = vec![first];
+    while calls.len() < MAX_ROWS_PER_NOTICE && bytes < REDACTION_WINDOW_BYTES {
+        match queue.try_recv() {
+            Ok(NormalizedProgressEvent::ToolCall(call)) => {
+                bytes += output_bytes(&call);
+                calls.push(*call);
+            }
+            Ok(other) => return (calls, Some(other)),
+            Err(_) => break,
+        }
+    }
+    (calls, None)
+}
+
 impl LiveToolCalls {
     pub(super) fn new(cwd: PathBuf, known_secrets: KnownSecrets) -> Self {
         Self {
@@ -69,6 +106,13 @@ impl LiveToolCalls {
             .map(|row| row.sent_at + RUNNING_OUTPUT_INTERVAL)
             .min()
     }
+
+    fn writes_now(&self, call: &NormalizedToolCall) -> bool {
+        !self.turn_closed
+            && self.rows.get(&call.call_id).is_none_or(|row| {
+                !row.closed && row.sent.as_deref() != Some(call) && !row.holds_back(call)
+            })
+    }
 }
 
 impl LiveTurnProgressProjector {
@@ -86,17 +130,38 @@ impl LiveTurnProgressProjector {
             if row.closed || row.sent.as_ref() == Some(&call) {
                 return;
             }
-            if row
-                .sent
-                .as_ref()
-                .is_some_and(|sent| call.only_adds_output_to(sent))
-                && row.sent_at.elapsed() < RUNNING_OUTPUT_INTERVAL
-            {
+            if row.holds_back(&call) {
                 row.waiting = Some(call);
                 return;
             }
         }
-        self.write_tool_call(db, call, report).await;
+        self.write_tool_calls(db, vec![*call], report).await;
+    }
+
+    pub(super) async fn apply_tool_calls(
+        &mut self,
+        db: &Arc<DeskDb>,
+        calls: Vec<NormalizedToolCall>,
+        report: &mut LiveProgressDrainReport,
+    ) {
+        let mut together: Vec<NormalizedToolCall> = Vec::new();
+        for call in calls {
+            let earlier = together
+                .iter()
+                .rfind(|earlier| earlier.call_id == call.call_id);
+            let joins = match earlier {
+                Some(earlier) => !earlier.status.is_terminal() && call.status.is_terminal(),
+                None => self.tool_calls.writes_now(&call),
+            };
+            if joins {
+                together.push(call);
+                continue;
+            }
+            self.write_tool_calls(db, std::mem::take(&mut together), report)
+                .await;
+            self.apply_tool_call(db, Box::new(call), report).await;
+        }
+        self.write_tool_calls(db, together, report).await;
     }
 
     pub(super) async fn send_waiting_tool_output(
@@ -111,86 +176,119 @@ impl LiveTurnProgressProjector {
             .filter_map(|row| row.waiting.take())
             .collect();
         for call in waiting {
-            self.write_tool_call(db, call, report).await;
+            self.write_tool_calls(db, vec![*call], report).await;
         }
     }
 
-    async fn write_tool_call(
+    async fn write_tool_calls(
         &mut self,
         db: &Arc<DeskDb>,
-        mut call: Box<NormalizedToolCall>,
+        calls: Vec<NormalizedToolCall>,
         report: &mut LiveProgressDrainReport,
     ) {
+        let one_by_one = self.write_together(db, calls, report).await;
+        for call in one_by_one {
+            self.write_together(db, vec![call], report).await;
+        }
+    }
+
+    async fn write_together(
+        &mut self,
+        db: &Arc<DeskDb>,
+        calls: Vec<NormalizedToolCall>,
+        report: &mut LiveProgressDrainReport,
+    ) -> Vec<NormalizedToolCall> {
+        if calls.is_empty() {
+            return calls;
+        }
         let began = Instant::now();
-        let ended = call.status.is_terminal();
-        let call_id = call.call_id.clone();
-        let known = self.tool_calls.rows.get(&call_id);
-        let known_item_id = known.map(|row| row.item_id.clone());
-        let thread_id = known.map_or_else(
-            || self.started_parent_thread_id(call.parent_child_id.as_deref()),
-            |row| row.thread_id.clone(),
-        );
-        if ended && call.duration_ms.is_none() {
-            call.duration_ms = known
-                .map(|row| row.started_at.elapsed().as_millis())
-                .and_then(|millis| u64::try_from(millis).ok());
+        let mut writes: Vec<QueuedToolCall> = Vec::with_capacity(calls.len());
+        for call in calls {
+            let row = self.tool_calls.rows.get(&call.call_id);
+            let earlier = writes
+                .iter()
+                .rfind(|earlier| earlier.call.call_id == call.call_id);
+            let thread_id = row
+                .map(|row| row.thread_id.clone())
+                .or_else(|| earlier.map(|earlier| earlier.thread_id.clone()))
+                .unwrap_or_else(|| self.started_parent_thread_id(call.parent_child_id.as_deref()));
+            let duration_ms = row
+                .map(|row| row.started_at)
+                .or_else(|| earlier.map(|_| began))
+                .filter(|_| call.status.is_terminal() && call.duration_ms.is_none())
+                .and_then(|started| u64::try_from(started.elapsed().as_millis()).ok());
+            writes.push(QueuedToolCall {
+                known_item_id: row.map(|row| row.item_id.clone()),
+                thread_id,
+                duration_ms,
+                call,
+            });
         }
         let cwd = self.tool_calls.cwd.clone();
         let known_secrets = Arc::clone(&self.tool_calls.known_secrets);
         let session_id = self.session_id.clone();
         let turn_id = self.turn_id.clone();
-        let row_thread_id = thread_id.clone();
+        let signals = writes.len();
         let written = run_db(db, move |d| {
-            let item = tool_call_item(&call, &cwd, &known_secrets);
-            let (outcome, item_id) = persist_tool_call_on_db(
-                d,
-                &ToolCallWrite {
-                    session_id: &session_id,
-                    thread_id: &row_thread_id,
-                    turn_id: &turn_id,
-                    call_id: &call.call_id,
-                    known_item_id: known_item_id.as_deref(),
-                    status: call.status,
-                },
-                item,
-            )?;
-            Ok((outcome, item_id, call))
+            let items = writes
+                .iter()
+                .map(|queued| {
+                    let mut item = tool_call_item(&queued.call, &cwd, &known_secrets);
+                    if let Some(duration_ms) = queued.duration_ms {
+                        item.insert("durationMs".to_string(), json!(duration_ms));
+                    }
+                    item
+                })
+                .collect();
+            let saved = persist_tool_calls_on_db(d, &session_id, &turn_id, &writes, items);
+            Ok((writes, saved))
         })
         .await;
-        let (outcome, item_id, call) = match written {
-            Ok(written) => written,
-            Err(err) => {
-                report.db_error_count = report.db_error_count.saturating_add(1);
+        let (writes, saved) = match written {
+            Ok((writes, Ok(saved))) => (writes, saved),
+            Ok((writes, Err(_))) if signals > 1 => {
+                return writes.into_iter().map(|queued| queued.call).collect();
+            }
+            Ok((_, Err(err))) | Err(err) => {
+                report.db_error_count = report.db_error_count.saturating_add(signals);
                 report.last_db_error = Some(err.to_string());
-                return;
+                return Vec::new();
             }
         };
-        if outcome == LivePersistOutcome::TurnClosed {
-            self.tool_calls.turn_closed = true;
-            report.turn_closed_dropped_count = report.turn_closed_dropped_count.saturating_add(1);
-            return;
+        for (queued, (outcome, item_id)) in writes.into_iter().zip(saved) {
+            if outcome == LivePersistOutcome::TurnClosed {
+                self.tool_calls.turn_closed = true;
+                report.turn_closed_dropped_count =
+                    report.turn_closed_dropped_count.saturating_add(1);
+                continue;
+            }
+            let QueuedToolCall {
+                call, thread_id, ..
+            } = queued;
+            let ended = call.status.is_terminal();
+            let row = self
+                .tool_calls
+                .rows
+                .entry(call.call_id.clone())
+                .or_insert_with(|| ToolCallRow {
+                    item_id,
+                    thread_id,
+                    started_at: began,
+                    sent_at: began,
+                    sent: None,
+                    waiting: None,
+                    closed: false,
+                });
+            row.closed = ended || outcome == LivePersistOutcome::SkippedImmutable;
+            row.sent = (!row.closed).then(|| Box::new(call));
+            row.waiting = None;
+            if outcome == LivePersistOutcome::Persisted {
+                row.sent_at = Instant::now();
+                report.persisted_count = report.persisted_count.saturating_add(1);
+                self.tool_calls.rows_to_announce += 1;
+            }
         }
-        let row = self
-            .tool_calls
-            .rows
-            .entry(call_id)
-            .or_insert_with(|| ToolCallRow {
-                item_id,
-                thread_id,
-                started_at: began,
-                sent_at: began,
-                sent: None,
-                waiting: None,
-                closed: false,
-            });
-        row.closed = ended || outcome == LivePersistOutcome::SkippedImmutable;
-        row.sent = (!row.closed).then_some(call);
-        row.waiting = None;
-        if outcome == LivePersistOutcome::Persisted {
-            row.sent_at = Instant::now();
-            report.persisted_count = report.persisted_count.saturating_add(1);
-            self.tool_calls.rows_to_announce += 1;
-        }
+        Vec::new()
     }
 
     pub(super) async fn announce_tool_calls(
@@ -218,7 +316,22 @@ fn redact_text(known: &KnownSecrets, raw: &str) -> String {
     shown_despite_open_brackets(raw).unwrap_or(redacted)
 }
 
-fn redact_value(known: &KnownSecrets, key: &str, value: &Value) -> Value {
+fn redact_once<'a>(
+    known: &KnownSecrets,
+    seen: &mut HashMap<&'a str, String>,
+    raw: &'a str,
+) -> String {
+    seen.entry(raw)
+        .or_insert_with(|| redact_text(known, raw))
+        .clone()
+}
+
+fn redact_value<'a>(
+    known: &KnownSecrets,
+    seen: &mut HashMap<&'a str, String>,
+    key: &str,
+    value: &'a Value,
+) -> Value {
     let named_secret = is_sensitive_key(key);
     match value {
         Value::Null | Value::Bool(_) => value.clone(),
@@ -226,7 +339,7 @@ fn redact_value(known: &KnownSecrets, key: &str, value: &Value) -> Value {
         Value::Number(_) | Value::Array(_) | Value::Object(_) if named_secret => {
             Value::String(redacted_marker(&value.to_string()))
         }
-        Value::String(text) => Value::String(redact_text(known, text)),
+        Value::String(text) => Value::String(redact_once(known, seen, text)),
         Value::Number(number) => match known.hide(&number.to_string()) {
             Cow::Borrowed(_) => value.clone(),
             Cow::Owned(hidden) => Value::String(hidden),
@@ -234,17 +347,26 @@ fn redact_value(known: &KnownSecrets, key: &str, value: &Value) -> Value {
         Value::Array(items) => Value::Array(
             items
                 .iter()
-                .map(|item| redact_value(known, "", item))
+                .map(|item| redact_value(known, seen, "", item))
                 .collect(),
         ),
-        Value::Object(fields) => Value::Object(redact_fields(known, fields)),
+        Value::Object(fields) => Value::Object(redact_fields(known, seen, fields)),
     }
 }
 
-fn redact_fields(known: &KnownSecrets, fields: &Map<String, Value>) -> Map<String, Value> {
+fn redact_fields<'a>(
+    known: &KnownSecrets,
+    seen: &mut HashMap<&'a str, String>,
+    fields: &'a Map<String, Value>,
+) -> Map<String, Value> {
     fields
         .iter()
-        .map(|(key, value)| (redact_text(known, key), redact_value(known, key, value)))
+        .map(|(key, value)| {
+            (
+                redact_once(known, seen, key),
+                redact_value(known, seen, key, value),
+            )
+        })
         .collect()
 }
 
@@ -267,7 +389,8 @@ fn tool_call_item(
         }
     });
     let window = shown_output.map(|output| redaction_window(output, running));
-    let mut item = redact_fields(known, &raw_fields(call, cwd, window));
+    let raw = raw_fields(call, cwd, window);
+    let mut item = redact_fields(known, &mut HashMap::new(), &raw);
 
     let title = shorten(text_of(&item, "title"), TITLE_CHARS);
     item.insert("title".to_string(), Value::String(title));
@@ -521,95 +644,129 @@ fn unused_item_id(conn: &Connection, write: &ToolCallWrite<'_>) -> Result<String
     }
 }
 
-fn persist_tool_call_on_db(
+fn persist_tool_calls_on_db(
     db: &DeskDb,
-    write: &ToolCallWrite<'_>,
-    mut item: Map<String, Value>,
-) -> Result<(LivePersistOutcome, String), DbError> {
-    let now = chrono::Utc::now().to_rfc3339();
+    session_id: &str,
+    turn_id: &str,
+    calls: &[QueuedToolCall],
+    items: Vec<Map<String, Value>>,
+) -> Result<Vec<(LivePersistOutcome, String)>, DbError> {
     db.with_conn(|conn| {
         let tx = conn.unchecked_transaction()?;
         let turn_status: Option<String> = tx
             .query_row(
                 "SELECT status FROM turns WHERE session_id = ?1 AND id = ?2 LIMIT 1",
-                params![write.session_id, write.turn_id],
+                params![session_id, turn_id],
                 |row| row.get(0),
             )
             .optional()?;
         if !matches!(turn_status.as_deref(), Some("running" | "starting")) {
-            return Ok((LivePersistOutcome::TurnClosed, String::new()));
+            let closed = calls
+                .iter()
+                .map(|_| (LivePersistOutcome::TurnClosed, String::new()))
+                .collect();
+            return Ok(closed);
         }
-        let item_id = match write.known_item_id {
-            Some(known) => known.to_string(),
-            None => unused_item_id(&tx, write)?,
-        };
-        item.insert("id".to_string(), Value::String(item_id.clone()));
-        let item = Value::Object(item);
-        let data = serde_json::to_string(&item)?;
-        let status = write.status.as_str();
-        let existing: Option<(String, String)> = tx
-            .query_row(
-                "SELECT status, data FROM items WHERE session_id = ?1 AND id = ?2 LIMIT 1",
-                params![write.session_id, item_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?;
-        let existed = existing.is_some();
-        if let Some((existing_status, existing_data)) = existing {
-            if is_terminal_item_status_str(&existing_status) {
-                return Ok((LivePersistOutcome::SkippedImmutable, item_id));
-            }
-            if existing_data == data {
-                return Ok((LivePersistOutcome::SkippedDuplicate, item_id));
-            }
-            tx.execute(
-                "UPDATE items SET status = ?3, data = ?4, updated_at = ?5 \
-                 WHERE session_id = ?1 AND id = ?2",
-                params![write.session_id, item_id, status, data, now],
-            )?;
-        } else {
-            tx.execute(
-                "INSERT OR IGNORE INTO threads (session_id, id, created_at) VALUES (?1, ?2, ?3)",
-                params![write.session_id, write.thread_id, now],
-            )?;
-            tx.execute(
-                "INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at) \
-                 SELECT ?1, ?2, ?3, ?4, COALESCE(MAX(position), 0) + 1, 'tool_call', ?5, ?6, ?7, ?7 \
-                 FROM items WHERE session_id = ?1",
-                params![
-                    write.session_id,
-                    item_id,
-                    write.thread_id,
-                    write.turn_id,
-                    status,
-                    data,
-                    now
-                ],
-            )?;
+        let mut saved: Vec<(LivePersistOutcome, String)> = Vec::with_capacity(calls.len());
+        for (queued, item) in calls.iter().zip(items) {
+            let known_item_id = queued.known_item_id.as_deref().or_else(|| {
+                calls
+                    .iter()
+                    .zip(&saved)
+                    .rfind(|(earlier, _)| earlier.call.call_id == queued.call.call_id)
+                    .map(|(_, (_, item_id))| item_id.as_str())
+            });
+            let write = ToolCallWrite {
+                session_id,
+                thread_id: &queued.thread_id,
+                turn_id,
+                call_id: &queued.call.call_id,
+                known_item_id,
+                status: queued.call.status,
+            };
+            let written = persist_tool_call_row(&tx, &write, item)?;
+            saved.push(written);
         }
-        sync_item_search_by_id_on_conn(&tx, write.session_id, &item_id)?;
-        let phase = if write.status.is_terminal() {
-            "item.completed"
-        } else if existed {
-            "item.updated"
-        } else {
-            "item.started"
-        };
-        append_event_on_conn(
-            &tx,
-            Some(write.session_id),
-            &format!("agent.{phase}"),
-            &json!({
-                "type": phase,
-                "sessionId": write.session_id,
-                "threadId": write.thread_id,
-                "turnId": write.turn_id,
-                "item": item,
-            }),
-        )?;
         tx.commit()?;
-        Ok((LivePersistOutcome::Persisted, item_id))
+        Ok(saved)
     })
+}
+
+fn persist_tool_call_row(
+    tx: &Connection,
+    write: &ToolCallWrite<'_>,
+    mut item: Map<String, Value>,
+) -> Result<(LivePersistOutcome, String), DbError> {
+    let now = chrono::Utc::now().to_rfc3339();
+    let item_id = match write.known_item_id {
+        Some(known) => known.to_string(),
+        None => unused_item_id(tx, write)?,
+    };
+    item.insert("id".to_string(), Value::String(item_id.clone()));
+    let item = Value::Object(item);
+    let data = serde_json::to_string(&item)?;
+    let status = write.status.as_str();
+    let existing: Option<(String, String)> = tx
+        .query_row(
+            "SELECT status, data FROM items WHERE session_id = ?1 AND id = ?2 LIMIT 1",
+            params![write.session_id, item_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let existed = existing.is_some();
+    if let Some((existing_status, existing_data)) = existing {
+        if is_terminal_item_status_str(&existing_status) {
+            return Ok((LivePersistOutcome::SkippedImmutable, item_id));
+        }
+        if existing_data == data {
+            return Ok((LivePersistOutcome::SkippedDuplicate, item_id));
+        }
+        tx.execute(
+            "UPDATE items SET status = ?3, data = ?4, updated_at = ?5 \
+             WHERE session_id = ?1 AND id = ?2",
+            params![write.session_id, item_id, status, data, now],
+        )?;
+    } else {
+        tx.execute(
+            "INSERT OR IGNORE INTO threads (session_id, id, created_at) VALUES (?1, ?2, ?3)",
+            params![write.session_id, write.thread_id, now],
+        )?;
+        tx.execute(
+            "INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at) \
+             SELECT ?1, ?2, ?3, ?4, COALESCE(MAX(position), 0) + 1, 'tool_call', ?5, ?6, ?7, ?7 \
+             FROM items WHERE session_id = ?1",
+            params![
+                write.session_id,
+                item_id,
+                write.thread_id,
+                write.turn_id,
+                status,
+                data,
+                now
+            ],
+        )?;
+    }
+    sync_item_search_by_id_on_conn(tx, write.session_id, &item_id)?;
+    let phase = if write.status.is_terminal() {
+        "item.completed"
+    } else if existed {
+        "item.updated"
+    } else {
+        "item.started"
+    };
+    append_event_on_conn(
+        tx,
+        Some(write.session_id),
+        &format!("agent.{phase}"),
+        &json!({
+            "type": phase,
+            "sessionId": write.session_id,
+            "threadId": write.thread_id,
+            "turnId": write.turn_id,
+            "item": item,
+        }),
+    )?;
+    Ok((LivePersistOutcome::Persisted, item_id))
 }
 
 #[cfg(test)]
@@ -1315,6 +1472,83 @@ mod tests {
                 (fixture.thread_id.clone(), json!("Read b.rs")),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn a_start_and_end_saved_together_make_one_row_with_both_events() {
+        let fixture = Fixture::new("together");
+        let mut start = call(ToolAction::Other);
+        start.status = NormalizedItemStatus::InProgress;
+        let end = call(ToolAction::Other);
+        let mut projector = fixture.projector();
+        let mut report = LiveProgressDrainReport::default();
+        projector
+            .apply_tool_calls(&fixture.db, vec![start, end], &mut report)
+            .await;
+        assert_eq!(
+            (report.persisted_count, report.db_error_count),
+            (2, 0),
+            "{report:?}"
+        );
+        let rows = fixture.rows();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].1["status"], "completed");
+        assert!(rows[0].1["durationMs"].is_u64(), "{rows:?}");
+        let events: Vec<String> = fixture
+            .db
+            .with_conn(|conn| {
+                let mut statement = conn.prepare(
+                    "SELECT type FROM events WHERE session_id = ?1 \
+                     AND payload LIKE '%\"kind\":\"tool_call\"%' ORDER BY seq",
+                )?;
+                let types = statement
+                    .query_map(params![fixture.session_id], |row| row.get(0))?
+                    .collect::<Result<Vec<String>, _>>()?;
+                Ok(types)
+            })
+            .expect("events");
+        assert_eq!(events, ["agent.item.started", "agent.item.completed"]);
+    }
+
+    #[tokio::test]
+    async fn every_queued_call_is_counted_after_the_turn_closed() {
+        let fixture = Fixture::new("closed-together");
+        let running = |id: &str| {
+            let mut call = call(ToolAction::Other);
+            call.call_id = id.to_string();
+            call.status = NormalizedItemStatus::InProgress;
+            call
+        };
+        let mut projector = fixture.projector();
+        let mut report = LiveProgressDrainReport::default();
+        projector
+            .apply_tool_calls(&fixture.db, vec![running("a")], &mut report)
+            .await;
+        fixture
+            .db
+            .complete_session_turn(
+                &fixture.session_id,
+                &fixture.thread_id,
+                &fixture.turn_id,
+                "done",
+                None,
+                None,
+            )
+            .expect("complete turn");
+        let queued = vec![running("b"), running("a"), running("c")];
+        projector
+            .apply_tool_calls(&fixture.db, queued, &mut report)
+            .await;
+        assert_eq!(
+            (
+                report.persisted_count,
+                report.turn_closed_dropped_count,
+                report.db_error_count
+            ),
+            (1, 3, 0),
+            "{report:?}"
+        );
+        assert_eq!(fixture.rows().len(), 1);
     }
 
     #[tokio::test]
