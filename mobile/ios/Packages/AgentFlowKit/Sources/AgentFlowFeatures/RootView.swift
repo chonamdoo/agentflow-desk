@@ -631,8 +631,8 @@ public struct RootView: View {
             stores.notificationTaps.attach { router.handleNotificationTap($0) }
             stores.refreshAll()
         }
-        .onChange(of: router.pendingAppLink, initial: true) { _, link in
-            if link?.deviceId != nil, stores.connection.state.devicesError != nil {
+        .onChange(of: router.appLinkRequests, initial: true) { _, _ in
+            if router.pendingAppLink?.deviceId != nil, stores.connection.state.devicesError != nil {
                 stores.connection.send(.loadDevices)
             }
             openPendingAppLink()
@@ -1234,7 +1234,10 @@ public struct RootView: View {
         case .incidents:
             IncidentsView(store: stores.incidents).onAppear { stores.incidents.send(.load) }
         case .halt:
-            GlobalHaltView(state: stores.halt.state) { stores.halt.send($0) }
+            GlobalHaltView(
+                state: stores.halt.state,
+                hasNoComputer: stores.connection.state.hasLoadedProfiles && stores.connection.state.activeProfile == nil
+            ) { stores.halt.send($0) }
                 .onAppear {
                     stores.halt.send(.cancelRelease)
                     stores.halt.send(.refresh)

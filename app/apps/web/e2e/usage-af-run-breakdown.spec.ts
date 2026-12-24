@@ -153,7 +153,7 @@ test.describe("real af-desk-server per-run and per-task token usage E2E", () => 
     const runRows = page.getByTestId("af-run-usage-row");
     await expect(runRows).toHaveCount(3);
     const liveRow = runRows.filter({ hasText: "run-e2e-live" });
-    await expect(liveRow).toContainText("live");
+    await expect(liveRow.getByText("Running", { exact: true })).toBeVisible();
     await expect(liveRow).not.toContainText("DONE");
     const unpricedRunRow = runRows.filter({ hasText: "run-e2e-unpriced" });
     await expect(unpricedRunRow).toContainText("Completed");

@@ -47,8 +47,7 @@ describe("WF-3 Web Workflow & Schedule UI", () => {
             routineId: "rt-1",
             name: "기존 점검",
             triggerKind: "cron",
-            precheckStatus: "paused",
-            lastTickResult: "paused",
+            paused: true,
             cron: "0 9 * * *",
           },
         ]}
@@ -298,8 +297,7 @@ describe("WF-3 Web Workflow & Schedule UI", () => {
             routineId: "rt-1",
             name: "일간 점검",
             triggerKind: "cron",
-            precheckStatus: "paused",
-            lastTickResult: "paused",
+            paused: true,
             cron: "0 9 * * *",
           },
         ]}
@@ -368,16 +366,14 @@ describe("WF-3 Web Workflow & Schedule UI", () => {
             routineId: "rt-1",
             name: "첫 번째 루틴",
             triggerKind: "cron",
-            precheckStatus: "paused",
-            lastTickResult: "paused",
+            paused: true,
             cron: "0 9 * * *",
           },
           {
             routineId: "rt-2",
             name: "두 번째 루틴",
             triggerKind: "cron",
-            precheckStatus: "paused",
-            lastTickResult: "paused",
+            paused: true,
             cron: "bad",
           },
         ]}

@@ -1046,12 +1046,20 @@ public final class AppStores {
                     } catch {
                         notifyIfUnauthorized(error)
                         if case DomainError.serverRefused(let code, _) = error {
+                            if code == "card_already_settled" || code == "http_409" {
+                                dispatch(.ownerCardAlreadySettled(cardId: cardId, roomId: roomId))
+                                return
+                            }
                             if code == "card_expired" || code == "http_410" {
                                 dispatch(.ownerCardCommitSettledRemotely(cardId: cardId, status: .expired, message: "만료된 카드입니다.", roomId: roomId))
                                 return
                             }
                         }
                         if case DomainError.networkFailure(let message) = error {
+                            if message == "HTTP 409" {
+                                dispatch(.ownerCardAlreadySettled(cardId: cardId, roomId: roomId))
+                                return
+                            }
                             if message == "HTTP 410" {
                                 dispatch(.ownerCardCommitSettledRemotely(cardId: cardId, status: .expired, message: "만료된 카드입니다.", roomId: roomId))
                                 return

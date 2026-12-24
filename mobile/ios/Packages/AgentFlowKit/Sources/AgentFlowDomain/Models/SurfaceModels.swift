@@ -1075,7 +1075,11 @@ public struct RoomOwnerCard: Identifiable, Sendable, Equatable, Hashable, Codabl
     }
 
     public var displayReasonKo: String? {
-        UserFacingCopy.roomHaltReasonLabelKo(reason)
+        if kind == .haltedLoop || kind == .haltedBudget {
+            return UserFacingCopy.roomHaltReasonLabelKo(reason)
+        }
+        let written = reason.trimmingCharacters(in: .whitespacesAndNewlines)
+        return written.isEmpty ? nil : written
     }
 
     public func isActionable(at now: Date) -> Bool {
