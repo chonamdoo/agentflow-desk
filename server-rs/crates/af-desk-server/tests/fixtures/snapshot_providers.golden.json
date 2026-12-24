@@ -37,11 +37,24 @@
         "concurrentMultiAccount": false,
         "perAccountUsageSource": false,
         "latestVersionCheck": false,
-        "optInAutoUpdate": false
+        "optInAutoUpdate": false,
+        "interactiveQuestion": true,
+        "subagentStop": true,
+        "historyHide": false,
+        "hooks": true,
+        "skillSwitches": true,
+        "visualDecision": "every_model"
       },
       "cliSyncSupported": true,
       "cliSyncPath": ".claude/CLAUDE.md",
-      "configRoot": "claude"
+      "configRoot": "claude",
+      "limitScope": "account_and_model",
+      "usageMode": "per_turn_delta",
+      "usageTokens": {
+        "inputIncludesCacheWrites": false,
+        "reasoningOutsideOutput": false
+      },
+      "minUsageIntervalSecs": 60
     },
     {
       "id": "codex",
@@ -69,11 +82,24 @@
         "concurrentMultiAccount": false,
         "perAccountUsageSource": false,
         "latestVersionCheck": false,
-        "optInAutoUpdate": false
+        "optInAutoUpdate": false,
+        "interactiveQuestion": false,
+        "subagentStop": false,
+        "historyHide": true,
+        "hooks": false,
+        "skillSwitches": true,
+        "visualDecision": "every_model"
       },
       "cliSyncSupported": true,
       "cliSyncPath": ".codex/AGENTS.md",
-      "configRoot": "codex"
+      "configRoot": "codex",
+      "limitScope": "account",
+      "usageMode": "cumulative_thread",
+      "usageTokens": {
+        "inputIncludesCacheWrites": true,
+        "reasoningOutsideOutput": false
+      },
+      "minUsageIntervalSecs": 60
     },
     {
       "id": "agy",
@@ -92,7 +118,7 @@
         "autoFallback": false,
         "afCodingDelegation": false,
         "readOnly": false,
-        "liveTodoStream": false,
+        "liveTodoStream": true,
         "liveSubagentStream": false,
         "officialLogin": false,
         "identityVerification": false,
@@ -101,11 +127,24 @@
         "concurrentMultiAccount": false,
         "perAccountUsageSource": false,
         "latestVersionCheck": false,
-        "optInAutoUpdate": false
+        "optInAutoUpdate": false,
+        "interactiveQuestion": false,
+        "subagentStop": false,
+        "historyHide": false,
+        "hooks": false,
+        "skillSwitches": false,
+        "visualDecision": "listed_models"
       },
       "cliSyncSupported": true,
       "cliSyncPath": ".gemini/GEMINI.md",
-      "configRoot": null
+      "configRoot": null,
+      "limitScope": "account",
+      "usageMode": "deduplicated_acp_session",
+      "usageTokens": {
+        "inputIncludesCacheWrites": false,
+        "reasoningOutsideOutput": true
+      },
+      "minUsageIntervalSecs": 300
     }
   ]
 }

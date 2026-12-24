@@ -46,6 +46,11 @@ use common::sandbox_env::{
     validate_loopback_url,
 };
 
+#[path = "combo_e2e_matrix/retry_keeps_sender.rs"]
+mod retry_keeps_sender;
+#[path = "combo_e2e_matrix/send_waiting_message_now.rs"]
+mod send_waiting_message_now;
+
 async fn run_session_turn(
     harness: &SandboxHarness,
     provider: SupportedProvider,
@@ -63,6 +68,9 @@ async fn run_session_turn(
         .wait_for_session_terminal(created["sessionId"].as_str().expect("sid"))
         .await
 }
+
+#[path = "combo_e2e_matrix/live_todo_list.rs"]
+mod live_todo_list;
 
 fn assert_domain_coverage<const K: usize>(
     domain: &str,
@@ -568,6 +576,9 @@ async fn assert_pid_reaped(pid: u32, label: &str) {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
+
+#[path = "combo_e2e_matrix/empty_project.rs"]
+mod empty_project;
 
 struct ChildSandbox {
     root: PathBuf,
