@@ -15,15 +15,18 @@ use af_desk_server::agy_account::{
     AgyIsolationStatus, AgyProfileKind, AgyReconnectReason, AgyUsageProvenance,
     AgyVerificationState, agy_supports_concurrent_multi_account, agy_supports_individual_logout,
     agy_supports_multi_account, assess_agy_account_profile, canonical_agy_account_scope_key,
-    compute_agy_profile_fingerprint, evaluate_acp_reconnect, global_agy_acp_session_tracker,
-    isolated_acp_home, reject_agy_individual_logout,
+    compute_agy_profile_fingerprint, evaluate_acp_reconnect, isolated_acp_home,
+    reject_agy_individual_logout,
 };
 use af_desk_server::agy_acp::{
     AGY_ACP_ARGS, AcpTurnPlan, AgyAcpErrorCategory, classify_acp_error_category,
     classify_acp_error_code, extract_acp_non_secret_identity,
     run_agy_pm_turn_with_default_sandbox_and_host,
 };
-use af_desk_server::providers::agy::{AgyUsageProvenanceRequest, probe_agy_usage_with_provenance};
+use af_desk_server::providers::SupportedProvider;
+use af_desk_server::providers::agy::{
+    AgyUsageProvenanceRequest, global_agy_acp_session_tracker, probe_agy_usage_with_provenance,
+};
 use af_desk_server::providers::agy_sandbox_profile::{
     AgyPmSandboxHostContext, AgyPmSandboxSupport,
 };
@@ -96,6 +99,7 @@ fn minimal_acp_plan(
     profile: ToolProfile,
 ) -> AcpTurnPlan {
     AcpTurnPlan {
+        provider: SupportedProvider::Agy,
         prompt: prompt.to_string(),
         fallback_prompt: None,
         resume_session_id: None,
@@ -642,7 +646,7 @@ fn acp_error_classification_separates_auth_expiry_model_restriction_and_permissi
         "unsupported model: gemini-restricted",
         "model not available for this account",
         "model_not_found: unknown model id",
-        "AGY 세션이 플레이스홀더 모델(MODEL_PLACEHOLDER_1)에 연결되어 작업을 계속할 수 없습니다.",
+        "Antigravity 세션이 플레이스홀더 모델(MODEL_PLACEHOLDER_1)에 연결되어 작업을 계속할 수 없습니다.",
     ] {
         assert_eq!(
             classify_acp_error_code(raw),
@@ -660,8 +664,8 @@ fn acp_error_classification_separates_auth_expiry_model_restriction_and_permissi
         "403 Forbidden: workspace write blocked",
         "PERMISSION_DENIED: tool execution denied by policy",
         "permission mode not supported",
-        "AGY 읽기 전용 격리를 위한 plan 모드를 에이전트가 지원하지 않습니다",
-        "AGY 권한 모드를 더 강한 모드로 대체할 수 없습니다 (현재 모드: auto)",
+        "Antigravity 읽기 전용 격리를 위한 plan 모드를 에이전트가 지원하지 않습니다",
+        "Antigravity 권한 모드를 더 강한 모드로 대체할 수 없습니다 (현재 모드: auto)",
     ] {
         assert_eq!(
             classify_acp_error_code(raw),
@@ -1060,6 +1064,100 @@ for line in sys.stdin:
 }
 
 #[tokio::test]
+async fn login_failure_of_one_acp_provider_leaves_the_other_providers_resumable() {
+    let root = unique_temp_dir("provider-keys");
+    let ws_dir = root.0.join("ws");
+    fs::create_dir_all(&ws_dir).unwrap();
+    let signed_out = root.0.join("signed-out");
+    let opened = root.0.join("opened");
+    let fake_acp = root.0.join("bin/acp-cli");
+    write_executable(
+        &fake_acp,
+        &format!(
+            r#"#!/usr/bin/env python3
+import json, os, sys
+for line in sys.stdin:
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        resp = {{"jsonrpc":"2.0","id":mid,"result":{{"protocolVersion":1,"agentCapabilities":{{"loadSession":True,"sessionCapabilities":{{"resume":{{}}}}}}}}}}
+    elif method in ("session/new", "session/resume") and os.path.exists("{signed_out}"):
+        resp = {{"jsonrpc":"2.0","id":mid,"error":{{"code":-32000,"message":"Authentication required"}}}}
+    elif method in ("session/new", "session/resume"):
+        sid = (msg.get("params") or {{}}).get("sessionId", "fresh-1")
+        with open("{opened}", "w") as f:
+            f.write(method)
+        resp = {{"jsonrpc":"2.0","id":mid,"result":{{"sessionId":sid}}}}
+    elif method == "session/prompt":
+        resp = {{"jsonrpc":"2.0","id":mid,"result":{{"stopReason":"end_turn"}}}}
+        notif = {{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":sid,"update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"turn-ok"}}}}}}}}
+        sys.stdout.write(json.dumps(notif) + "\n")
+    else:
+        resp = {{"jsonrpc":"2.0","id":mid,"result":{{}}}}
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#,
+            signed_out = signed_out.display(),
+            opened = opened.display(),
+        ),
+    );
+    let turn = async |provider: SupportedProvider, resume: Option<&str>| {
+        let mut plan = minimal_acp_plan(
+            "hello",
+            TurnPermissionPolicy::WorkspaceAutoEdit,
+            ToolProfile::WriteWorker,
+        );
+        plan.provider = provider;
+        plan.resume_session_id = resume.map(ToString::to_string);
+        let mut command = TokioCommand::new(&fake_acp);
+        command
+            .args(AGY_ACP_ARGS)
+            .env("AGY_HOME", root.0.join("home"));
+        run_agy_pm_turn_with_default_sandbox_and_host(
+            command,
+            &plan,
+            &ws_dir,
+            None,
+            false,
+            AgyPmSandboxSupport::Supported,
+        )
+        .await
+        .map(|output| output.text)
+        .map_err(|err| err.code)
+    };
+    let failing = SupportedProvider::Codex;
+    let others: Vec<SupportedProvider> = SupportedProvider::ALL
+        .into_iter()
+        .filter(|provider| ![failing, SupportedProvider::Agy].contains(provider))
+        .collect();
+    assert!(!others.is_empty());
+
+    fs::write(&signed_out, "").unwrap();
+    assert_eq!(turn(failing, None).await, Err("auth_required".to_string()));
+    fs::remove_file(&signed_out).unwrap();
+
+    for provider in others {
+        let resume = format!("old-{}", provider.id());
+        assert_eq!(
+            turn(provider, Some(&resume)).await,
+            Ok("turn-ok".to_string())
+        );
+        assert_eq!(
+            fs::read_to_string(&opened).unwrap(),
+            "session/resume",
+            "{}",
+            provider.id()
+        );
+    }
+    assert_eq!(
+        turn(failing, Some("old-failing")).await,
+        Ok("turn-ok".to_string())
+    );
+    assert_eq!(fs::read_to_string(&opened).unwrap(), "session/new");
+}
+
+#[tokio::test]
 async fn real_server_agy_accounts_preserve_isolation_across_restart_and_disconnect() {
     let root = unique_temp_dir("real-server");
     let data_dir = root.0.join("data");
@@ -1191,4 +1289,571 @@ async fn real_server_agy_accounts_preserve_isolation_across_restart_and_disconne
     assert!(state_a.join("installation_id").is_file());
 
     server2.shutdown();
+}
+
+struct LoginFixture {
+    root: TempDirGuard,
+    data_dir: PathBuf,
+    bin_dir: PathBuf,
+    fake_home: PathBuf,
+    project_dir: PathBuf,
+}
+
+impl LoginFixture {
+    fn new(label: &str) -> Self {
+        let root = unique_temp_dir(label);
+        let fixture = Self {
+            data_dir: root.0.join("data"),
+            bin_dir: root.0.join("bin"),
+            fake_home: root.0.join("home"),
+            project_dir: root.0.join("project"),
+            root,
+        };
+        for dir in [
+            &fixture.data_dir,
+            &fixture.bin_dir,
+            &fixture.fake_home,
+            &fixture.project_dir,
+        ] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        fixture.set_logged_in(true);
+        fixture.set_identity(None);
+        write_executable(
+            &fixture.bin_dir.join("agy"),
+            &LOGIN_FAKE_AGY.replace("__DIR__", &fixture.root.0.display().to_string()),
+        );
+        fixture
+    }
+
+    fn set_logged_in(&self, logged_in: bool) {
+        self.set_login_state(if logged_in { "in" } else { "out" });
+    }
+
+    fn set_login_state(&self, state: &str) {
+        fs::write(self.root.0.join("login"), format!("{state}\n")).unwrap();
+    }
+
+    fn set_identity(&self, subject: Option<&str>) {
+        let meta = subject.map_or_else(
+            || json!({}),
+            |subject| {
+                json!({ "antigravity": { "account": {
+                    "subject": subject,
+                    "organization": "org-one"
+                } } })
+            },
+        );
+        fs::write(self.root.0.join("meta"), format!("{meta}\n")).unwrap();
+    }
+
+    fn start(&self) -> (u16, ChildGuard) {
+        spawn_isolated_server(&self.root.0, &self.data_dir, &self.bin_dir, &self.fake_home)
+    }
+
+    fn take_session_calls(&self) -> Vec<String> {
+        let log = self.root.0.join("calls");
+        let calls = fs::read_to_string(&log)
+            .unwrap_or_default()
+            .lines()
+            .map(ToString::to_string)
+            .collect();
+        fs::write(&log, "").unwrap();
+        calls
+    }
+
+    async fn create_project(&self, port: u16) -> String {
+        let (status, body) = http_req(
+            port,
+            Method::POST,
+            "/api/projects",
+            Some(json!({ "name": "login", "path": self.project_dir.display().to_string() })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        body["project"]["id"].as_str().unwrap().to_string()
+    }
+
+    async fn open_chat(&self, port: u16, project_id: &str) -> String {
+        let (status, body) = http_req(
+            port,
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "projectId": project_id,
+                "provider": "agy",
+                "role": "agent",
+                "text": "first question",
+                "cwd": self.project_dir.display().to_string()
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let id = body["sessionId"].as_str().unwrap().to_string();
+        wait_for_last_turn(port, &id, 1).await;
+        id
+    }
+}
+
+const LOGIN_FAKE_AGY: &str = r#"#!/bin/sh
+DIR='__DIR__'
+[ "$1" = "acp" ] || exit 0
+read -r login < "$DIR/login"
+read -r meta < "$DIR/meta"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | /usr/bin/sed -n 's/^{"jsonrpc":"2.0","id":\([0-9]*\),.*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"_meta":%s,"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"resume":{},"close":{}}}}}\n' "$id" "$meta" ;;
+    *'"method":"session/new"'*|*'"method":"session/resume"'*|*'"method":"session/load"'*)
+      if [ "$login" = "out" ]; then
+        printf '%s\n' "auth-failed" >> "$DIR/calls"
+        printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"Authentication required"}}\n' "$id"
+        continue
+      fi
+      if [ "$login" = "broken" ]; then
+        printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"internal failure"}}\n' "$id"
+        continue
+      fi
+      case "$line" in
+        *'"method":"session/new"'*)
+          count=0
+          [ -f "$DIR/count" ] && read -r count < "$DIR/count"
+          count=$((count + 1))
+          printf '%s\n' "$count" > "$DIR/count"
+          sid="conv-$count"
+          printf 'new %s\n' "$sid" >> "$DIR/calls" ;;
+        *)
+          sid=$(printf '%s' "$line" | /usr/bin/sed -n 's/.*"sessionId":"\([^"]*\)".*/\1/p')
+          printf 'resume %s\n' "$sid" >> "$DIR/calls" ;;
+      esac
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"%s"}}\n' "$id" "$sid" ;;
+    *'"method":"session/prompt"'*)
+      case "$line" in
+        *'[Previous Conversation Handoff]'*) printf 'handoff\n' >> "$DIR/calls" ;;
+      esac
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"answer"}}}}\n' "$sid"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id" ;;
+    *'"method":"session/close"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      exit 0 ;;
+    *)
+      [ -n "$id" ] && printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id" ;;
+  esac
+done
+"#;
+
+async fn wait_for_last_turn(port: u16, session_id: &str, turns: usize) -> Value {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let (status, snapshot) = http_req(
+            port,
+            Method::GET,
+            &format!("/api/sessions/{session_id}/snapshot"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{snapshot}");
+        let settled = snapshot["turns"].as_array().is_some_and(|all| {
+            all.len() == turns
+                && all.iter().all(|turn| {
+                    !matches!(
+                        turn["status"].as_str(),
+                        Some("running" | "starting" | "queued")
+                    )
+                })
+        });
+        if settled && !matches!(snapshot["session"]["status"].as_str(), Some("running")) {
+            return snapshot;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "turn {turns} did not settle: {snapshot}"
+        );
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+}
+
+async fn send_chat(port: u16, session_id: &str, text: &str, turns: usize) -> Value {
+    let (status, body) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{session_id}/messages"),
+        Some(json!({ "text": text })),
+    )
+    .await;
+    assert!(status.is_success(), "{status} {body}");
+    wait_for_last_turn(port, session_id, turns).await
+}
+
+#[tokio::test]
+async fn real_server_login_failure_never_resumes_a_chat_without_a_confirmed_identity() {
+    for (before, after) in [(None, None), (Some("acct-alpha"), Some("acct-beta"))] {
+        let fixture = LoginFixture::new("login");
+        fixture.set_identity(before);
+        let (port, mut server) = fixture.start();
+        let project = fixture.create_project(port).await;
+        let failing = fixture.open_chat(port, &project).await;
+        let waiting = fixture.open_chat(port, &project).await;
+        let control = fixture.open_chat(port, &project).await;
+        server.shutdown();
+
+        let (port, mut server) = fixture.start();
+        fixture.take_session_calls();
+        send_chat(port, &control, "before login failure", 2).await;
+        assert_eq!(fixture.take_session_calls(), ["resume conv-3"]);
+
+        fixture.set_logged_in(false);
+        let snapshot = send_chat(port, &failing, "logged out", 2).await;
+        assert_eq!(snapshot["turns"][1]["status"], "failed");
+        assert_eq!(snapshot["turns"][1]["error"]["code"], "auth_required");
+        fixture.set_logged_in(true);
+        fixture.set_identity(after);
+        fixture.take_session_calls();
+
+        for (chat, turns, fresh) in [(&failing, 3, "conv-4"), (&waiting, 2, "conv-5")] {
+            send_chat(port, chat, "after login", turns).await;
+            assert_eq!(
+                fixture.take_session_calls(),
+                [format!("new {fresh}"), "handoff".to_string()]
+            );
+            send_chat(port, chat, "next question", turns + 1).await;
+            assert_eq!(fixture.take_session_calls(), [format!("resume {fresh}")]);
+        }
+
+        let tracked = send_chat(port, &control, "after login", 3).await;
+        if before.is_some() {
+            assert_eq!(tracked["turns"][2]["status"], "failed");
+            assert_eq!(
+                tracked["turns"][2]["error"]["code"],
+                "account_identity_unverified"
+            );
+            assert_eq!(fixture.take_session_calls(), ["new conv-6"]);
+            let retried = send_chat(port, &control, "same chat again", 4).await;
+            assert_ne!(retried["turns"][3]["status"], "failed", "{retried}");
+            assert_eq!(fixture.take_session_calls(), ["new conv-7"]);
+            send_chat(port, &control, "next question", 5).await;
+            assert_eq!(fixture.take_session_calls(), ["resume conv-7"]);
+            fixture.set_logged_in(false);
+            send_chat(port, &control, "logged out again", 6).await;
+            fixture.set_logged_in(true);
+            fixture.take_session_calls();
+            let renewed = send_chat(port, &control, "after second login", 7).await;
+            assert_ne!(renewed["turns"][6]["status"], "failed", "{renewed}");
+            assert_eq!(fixture.take_session_calls(), ["new conv-8"]);
+        } else {
+            assert_eq!(fixture.take_session_calls(), ["new conv-6", "handoff"]);
+        }
+        server.shutdown();
+    }
+}
+
+#[tokio::test]
+async fn real_server_keeps_a_blocked_chat_blocked_after_a_quoted_message() {
+    let fixture = LoginFixture::new("quote");
+    fixture.set_identity(Some("acct-alpha"));
+    let (port, mut server) = fixture.start();
+    let (status, body) = http_req(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({ "sessions": { "conversationQuote": true } })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let project = fixture.create_project(port).await;
+    let source = fixture.open_chat(port, &project).await;
+    let chat = fixture.open_chat(port, &project).await;
+    fixture.set_logged_in(false);
+    send_chat(port, &chat, "logged out", 2).await;
+    fixture.set_logged_in(true);
+    fixture.set_identity(Some("acct-beta"));
+    let blocked = send_chat(port, &chat, "after login", 3).await;
+    assert_eq!(
+        blocked["turns"][2]["error"]["code"],
+        "account_identity_unverified"
+    );
+
+    let (_, snapshot) = http_req(
+        port,
+        Method::GET,
+        &format!("/api/sessions/{source}/snapshot"),
+        None,
+    )
+    .await;
+    let item = snapshot["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .map(|row| &row["item"])
+        .find(|item| item["kind"] == "user_message")
+        .and_then(|item| item["id"].as_str())
+        .expect("quoted item");
+    let (status, quoted) = http_req(
+        port,
+        Method::GET,
+        &format!("/api/sessions/{source}/items/{item}/source"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{quoted}");
+    let (status, body) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{chat}/messages"),
+        Some(json!({ "text": "with a quote", "quoteRefs": [{
+            "sessionId": source,
+            "itemId": item,
+            "contentRevision": quoted["contentRevision"],
+            "contentSha256": quoted["contentSha256"]
+        }] })),
+    )
+    .await;
+    assert!(status.is_success(), "{status} {body}");
+    wait_for_last_turn(port, &chat, 4).await;
+    let next = send_chat(port, &chat, "after the quote", 5).await;
+    assert_eq!(next["turns"][4]["status"], "completed", "{next}");
+
+    fixture.set_logged_in(false);
+    send_chat(port, &chat, "logged out again", 6).await;
+    fixture.set_logged_in(true);
+    fixture.take_session_calls();
+    let renewed = send_chat(port, &chat, "after second login", 7).await;
+    assert_eq!(renewed["turns"][6]["status"], "completed", "{renewed}");
+    let calls = fixture.take_session_calls();
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert!(calls[0].starts_with("new conv-"), "{calls:?}");
+    server.shutdown();
+}
+
+#[test]
+fn blocked_conversations_outlive_the_tracking_limit() {
+    let tracker = AgyAcpSessionTracker::default();
+    let binding = AgyAcpConnectionBinding {
+        account_id: "agy:host".to_string(),
+        auth_generation: 1,
+        profile_fingerprint: "host".to_string(),
+        identity: None,
+    };
+    tracker.record_connected("blocked", binding.clone(), Some("conv-0".to_string()));
+    tracker.block_history("blocked");
+    for index in 0..1100 {
+        tracker.record_connected(&format!("chat-{index}"), binding.clone(), None);
+    }
+    assert!(tracker.is_history_blocked("blocked"));
+    assert!(tracker.tracked_binding("chat-0").is_none());
+    assert!(tracker.tracked_binding("chat-1099").is_some());
+}
+
+async fn send_bot_message(port: u16, text: &str, answers: usize) -> Value {
+    let (status, body) = http_req(
+        port,
+        Method::POST,
+        "/api/bots/login-bot/messages",
+        Some(json!({ "content": text, "clientMessageId": format!("login-bot-{answers}") })),
+    )
+    .await;
+    assert!(status.is_success(), "{status} {body}");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let (status, thread) =
+            http_req(port, Method::GET, "/api/bots/login-bot/messages", None).await;
+        assert_eq!(status, StatusCode::OK, "{thread}");
+        let settled: Vec<&Value> = thread["messages"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|message| {
+                message["role"] == "assistant"
+                    && matches!(message["phase"].as_str(), Some("done" | "failed"))
+            })
+            .collect();
+        if settled.len() == answers {
+            return settled[answers - 1].clone();
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "bot answer {answers} did not settle: {thread}"
+        );
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+}
+
+#[test]
+fn chat_finished_under_an_older_login_still_awaits_an_identity_check() {
+    let records = AgyProvenanceUsageCache::default();
+    let tracker = records.acp_sessions();
+    let binding = |auth_generation| AgyAcpConnectionBinding {
+        account_id: AGY_HOST_SHARED_CACHE_KEY.to_string(),
+        auth_generation,
+        profile_fingerprint: "profile".to_string(),
+        identity: Some(AgyAccountIdentity {
+            subject: "acct-alpha".to_string(),
+            organization: None,
+            source: AgyIdentitySource::AcpSession,
+        }),
+    };
+    let current = records.bump_generation(AGY_HOST_SHARED_CACHE_KEY);
+    tracker.record_connected("chat", binding(current - 1), Some("conv".to_string()));
+    assert!(tracker.awaits_identity_check("chat", &binding(current)));
+
+    tracker.record_connected("chat", binding(current), Some("conv".to_string()));
+    assert!(!tracker.awaits_identity_check("chat", &binding(current)));
+
+    tracker.block_history("chat");
+    tracker.record_connected("chat", binding(current), Some("conv".to_string()));
+    assert!(tracker.is_history_blocked("chat"));
+}
+
+#[tokio::test]
+async fn real_server_checks_identity_again_after_an_interrupted_attempt() {
+    for (after, same_identity) in [("acct-beta", false), ("acct-alpha", true)] {
+        let fixture = LoginFixture::new("login-interrupted");
+        fixture.set_identity(Some("acct-alpha"));
+        let (port, mut server) = fixture.start();
+        let project = fixture.create_project(port).await;
+        let chat = fixture.open_chat(port, &project).await;
+        fixture.set_logged_in(false);
+        let expired = send_chat(port, &chat, "logged out", 2).await;
+        assert_eq!(expired["turns"][1]["error"]["code"], "auth_required");
+        fixture.set_identity(Some(after));
+        fixture.set_login_state("broken");
+        let broken = send_chat(port, &chat, "interrupted", 3).await;
+        assert_eq!(broken["turns"][2]["status"], "failed");
+        fixture.set_logged_in(true);
+        fixture.take_session_calls();
+
+        let checked = send_chat(port, &chat, "after login", 4).await;
+        if same_identity {
+            assert_ne!(checked["turns"][3]["status"], "failed", "{checked}");
+            assert_eq!(fixture.take_session_calls(), ["new conv-2", "handoff"]);
+        } else {
+            assert_eq!(
+                checked["turns"][3]["error"]["code"],
+                "account_identity_unverified"
+            );
+            assert_eq!(fixture.take_session_calls(), ["new conv-2"]);
+            send_chat(port, &chat, "same chat again", 5).await;
+            assert_eq!(fixture.take_session_calls(), ["new conv-3"]);
+        }
+        server.shutdown();
+    }
+}
+
+#[tokio::test]
+async fn real_server_login_failure_restarts_a_bot_chat_with_its_history() {
+    for (before, after, continues) in [
+        (None, None, true),
+        (Some("acct-alpha"), Some("acct-alpha"), true),
+        (Some("acct-alpha"), Some("acct-beta"), false),
+    ] {
+        let fixture = LoginFixture::new("login-bot");
+        fixture.set_identity(before);
+        let (port, mut server) = fixture.start();
+        let (status, body) = http_req(
+            port,
+            Method::POST,
+            "/api/bots",
+            Some(json!({
+                "botId": "login-bot",
+                "slug": "login-bot",
+                "displayName": "Login Bot",
+                "role": "assistant",
+                "instructionsMd": "answer briefly",
+                "executionMode": "single_pass",
+                "writeMode": "workspace_write",
+                "agentHarness": "agy"
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let answer = send_bot_message(port, "first question", 1).await;
+        assert_eq!(answer["phase"], "done", "{answer}");
+        assert_eq!(fixture.take_session_calls(), ["new conv-1"]);
+
+        let project = fixture.create_project(port).await;
+        let failing = fixture.open_chat(port, &project).await;
+        fixture.set_logged_in(false);
+        send_chat(port, &failing, "logged out", 2).await;
+        fixture.set_logged_in(true);
+        fixture.set_identity(after);
+        fixture.take_session_calls();
+
+        let answer = send_bot_message(port, "after login", 2).await;
+        let calls = fixture.take_session_calls();
+        if continues {
+            assert_eq!(answer["phase"], "done", "{answer}");
+            assert_eq!(calls, ["new conv-3", "new conv-4", "handoff"]);
+            send_bot_message(port, "next question", 3).await;
+            assert_eq!(fixture.take_session_calls(), ["resume conv-4"]);
+        } else {
+            assert_eq!(answer["phase"], "failed", "{answer}");
+            assert_eq!(calls, ["new conv-3"]);
+        }
+        server.shutdown();
+    }
+}
+
+#[tokio::test]
+async fn expired_login_seen_by_usage_probe_blocks_resume_in_the_same_auth_records() {
+    let root = unique_temp_dir("usage-expired");
+    let data_dir = root.0.join("data");
+    let home_dir = root.0.join("home");
+    let bin_dir = root.0.join("bin");
+    for dir in [&data_dir, &home_dir, &bin_dir] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    write_executable(
+        &bin_dir.join("agy"),
+        "#!/bin/sh\n\
+if [ \"$1\" = \"--version\" ]; then\n\
+  echo 'agy 1.6.1'\n\
+  exit 0\n\
+fi\n\
+echo 'Error: Please sign in to view account usage.' >&2\n\
+exit 1\n",
+    );
+    let bin_path = bin_dir.display().to_string();
+    let binding = AgyAcpConnectionBinding {
+        account_id: AGY_HOST_SHARED_CACHE_KEY.to_string(),
+        auth_generation: 0,
+        profile_fingerprint: "fp-host".to_string(),
+        identity: None,
+    };
+    let expired = AgyProvenanceUsageCache::default();
+    let other = AgyProvenanceUsageCache::default();
+    for records in [&expired, &other] {
+        assert!(records.acp_sessions().record_connected(
+            "chat-1",
+            binding.clone(),
+            Some("conv-1".to_string())
+        ));
+    }
+    let report = probe_agy_usage_with_provenance(
+        &expired,
+        &AgyUsageProvenanceRequest {
+            data_dir: &data_dir,
+            home: &home_dir,
+            env_path: Some(&bin_path),
+            account: None,
+            auth_generation: 0,
+            options: AgyUsageProbeOptions::production(),
+            cache_policy: AgyProvenanceCachePolicy::production(),
+        },
+    )
+    .await;
+    assert_eq!(report.failure_kind, Some(AgyUsageFailureKind::AuthExpired));
+    assert_eq!(expired.current_generation(AGY_HOST_SHARED_CACHE_KEY), 1);
+    for chat in ["chat-1", "chat-not-seen-yet"] {
+        assert!(
+            expired
+                .acp_sessions()
+                .is_session_invalidated(chat, AGY_HOST_SHARED_CACHE_KEY)
+        );
+        assert!(
+            !other
+                .acp_sessions()
+                .is_session_invalidated(chat, AGY_HOST_SHARED_CACHE_KEY)
+        );
+    }
 }

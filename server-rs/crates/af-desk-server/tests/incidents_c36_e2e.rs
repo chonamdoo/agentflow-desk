@@ -659,3 +659,289 @@ async fn af_incident_publish_unavailable_and_501_contract_hold_over_real_http() 
 
     srv.stop().await;
 }
+
+async fn report_draft(srv: &IncidentServer, title: &str) -> String {
+    let (st, reported) = srv
+        .send(
+            Method::POST,
+            "/api/af/incidents/report",
+            Some(OWNER_TOKEN),
+            Some(&json!({ "title": title, "summary": title })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "report failed: {reported}");
+    reported["id"].as_str().expect("draft id").to_string()
+}
+
+async fn act(srv: &IncidentServer, action: &str, body: &Value) -> (StatusCode, Value) {
+    srv.send(
+        Method::POST,
+        &format!("/api/af/incidents/{action}"),
+        Some(OWNER_TOKEN),
+        Some(body),
+    )
+    .await
+}
+
+async fn draft_of(srv: &IncidentServer, id: &str) -> (StatusCode, Value) {
+    srv.send(
+        Method::GET,
+        &format!("/api/af/incidents/drafts/{id}"),
+        Some(OWNER_TOKEN),
+        None,
+    )
+    .await
+}
+
+fn stored_files(srv: &IncidentServer) -> Vec<Option<String>> {
+    ["af-incidents.json", "af-incidents-tracking.json"]
+        .iter()
+        .map(|name| fs::read_to_string(srv.root.join("data").join(name)).ok())
+        .collect()
+}
+
+#[tokio::test]
+async fn incident_actions_without_their_values_store_nothing_over_real_http() {
+    let srv = IncidentServer::start("required-values").await;
+    let first = report_draft(&srv, "First incident").await;
+    let second = report_draft(&srv, "Second incident").await;
+    let before = stored_files(&srv);
+
+    let refused = [
+        ("link", json!({ "draftId": first, "target": "o/r#12" })),
+        (
+            "link",
+            json!({ "draftId": first, "issueRef": "  ", "prUrl": "" }),
+        ),
+        ("merge", json!({ "draftId": first, "target": second })),
+        ("reassign", json!({ "draftId": first })),
+        ("reassign", json!({ "draftId": first, "target": "core" })),
+        ("reassign", json!({ "draftId": first, "ownerRepo": "kim" })),
+        ("reassign", json!({ "draftId": first, "owner_repo": "kim" })),
+        ("tracking", json!({ "draftId": first, "summary": "only" })),
+        ("tracking", json!({ "draftId": first, "assigned": "kim" })),
+        ("tracking", json!({ "draftId": first, "assignedBy": "kim" })),
+        (
+            "tracking",
+            json!({ "draftId": first, "issueReference": {} }),
+        ),
+        (
+            "tracking",
+            json!({ "draftId": first, "reproduction": { "platform": " " } }),
+        ),
+        ("merge", json!({ "draftId": first, "sourceId": first })),
+        ("merge", json!({ "draftId": first, "mergedWith": first })),
+    ];
+    for (action, body) in refused {
+        let (st, answer) = act(&srv, action, &body).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{action} {body}: {answer}");
+        assert_eq!(
+            answer["error"]["code"], "invalid_request",
+            "{action}: {answer}"
+        );
+        assert_eq!(stored_files(&srv), before, "{action} {body} stored");
+    }
+
+    let absent = [
+        ("merge", json!({ "draftId": "nope-1", "sourceId": second })),
+        ("merge", json!({ "draftId": first, "sourceId": "nope-1" })),
+        ("approve", json!({ "draftId": "nope-1" })),
+        ("publish", json!({ "draftId": "nope-1" })),
+    ];
+    for (action, body) in absent {
+        let (st, answer) = act(&srv, action, &body).await;
+        assert_eq!(st, StatusCode::NOT_FOUND, "{action} {body}: {answer}");
+        assert_eq!(
+            answer["error"]["code"], "draft_not_found",
+            "{action}: {answer}"
+        );
+        assert_eq!(stored_files(&srv), before, "{action} {body} stored");
+    }
+
+    let standard = srv.pair_session("mobile:standard", "StandardPhone").await;
+    let (st, forbidden) = srv
+        .send(
+            Method::POST,
+            "/api/af/incidents/tracking",
+            Some(&standard),
+            Some(&json!({ "draftId": first, "pullRequest": null })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{forbidden}");
+    assert_eq!(forbidden["error"]["code"], "owner_approval_required");
+    assert_eq!(stored_files(&srv), before);
+
+    srv.stop().await;
+}
+
+#[tokio::test]
+async fn incident_actions_with_current_and_legacy_names_persist_over_real_http() {
+    let srv = IncidentServer::start("stored-values").await;
+    let first = report_draft(&srv, "First incident").await;
+    let pr_url = "https://github.com/o/r/pull/7";
+
+    let linked = [
+        (json!({ "issueRef": "o/r#12" }), "/linked_issue", "o/r#12"),
+        (
+            json!({ "linkedIssue": "o/r#13" }),
+            "/linked_issue",
+            "o/r#13",
+        ),
+        (
+            json!({ "linked_issue": "o/r#14" }),
+            "/linked_issue",
+            "o/r#14",
+        ),
+        (
+            json!({ "prUrl": pr_url }),
+            "/tracking/pullRequest/url",
+            pr_url,
+        ),
+        (
+            json!({ "pullRequestUrl": "https://github.com/o/r/pull/8" }),
+            "/tracking/pullRequest/url",
+            "https://github.com/o/r/pull/8",
+        ),
+    ];
+    for (mut body, pointer, expected) in linked {
+        body["draftId"] = json!(first);
+        let (st, answer) = act(&srv, "link", &body).await;
+        assert_eq!(st, StatusCode::OK, "link {body}: {answer}");
+        let (_, read) = draft_of(&srv, &first).await;
+        assert_eq!(
+            read.pointer(pointer),
+            Some(&json!(expected)),
+            "{body}: {read}"
+        );
+    }
+
+    for (name, owner) in [
+        ("ownerRepo", "core"),
+        ("owner_repo", "both"),
+        ("ownerRepo", "desk"),
+    ] {
+        let mut body = json!({ "draftId": first });
+        body[name] = json!(owner);
+        let (st, answer) = act(&srv, "reassign", &body).await;
+        assert_eq!(st, StatusCode::OK, "reassign {body}: {answer}");
+        let (_, read) = draft_of(&srv, &first).await;
+        assert_eq!(read["owner_repo"], owner, "{name}: {read}");
+    }
+
+    for name in ["sourceId", "source_id", "mergedWith"] {
+        let source = report_draft(&srv, name).await;
+        let mut body = json!({ "targetId": first });
+        body[name] = json!(source);
+        let (st, answer) = act(&srv, "merge", &body).await;
+        assert_eq!(st, StatusCode::OK, "{name}: {answer}");
+        let (st, gone) = draft_of(&srv, &source).await;
+        assert_eq!(st, StatusCode::NOT_FOUND, "{name}: {gone}");
+        let (_, read) = draft_of(&srv, &first).await;
+        assert!(
+            read["aliases"]
+                .as_array()
+                .expect("aliases")
+                .contains(&json!(source)),
+            "{read}"
+        );
+    }
+
+    srv.stop().await;
+}
+
+#[tokio::test]
+async fn incident_tracking_accepts_null_and_false_as_clearing_over_real_http() {
+    let srv = IncidentServer::start("clearing-values").await;
+    let id = report_draft(&srv, "Clearing incident").await;
+
+    let accepted = [
+        json!({ "assigned": true }),
+        json!({ "assigned": false }),
+        json!({ "coreTrack": null }),
+        json!({ "deskTrack": null }),
+        json!({ "independentReview": { "reviewer": null } }),
+        json!({ "reproduction": { "condition": "" } }),
+        json!({ "fixVerification": { "sameTestPassed": false } }),
+        json!({ "independentReview": { "reviewedSha": null } }),
+        json!({ "coreTrack": { "issueRef": null } }),
+        json!({ "issueClosure": { "closed": false } }),
+        json!({ "rollout": { "deployed": false } }),
+        json!({ "reproKey": "c36:flat-repro-key" }),
+    ];
+    for mut body in accepted {
+        body["draftId"] = json!(id);
+        let (st, answer) = act(&srv, "tracking", &body).await;
+        assert_eq!(st, StatusCode::OK, "tracking {body}: {answer}");
+    }
+    let (_, read) = draft_of(&srv, &id).await;
+    assert_eq!(read["tracking"]["assigned"], false, "{read}");
+
+    srv.stop().await;
+}
+
+#[tokio::test]
+async fn incident_tracking_with_nothing_it_can_store_is_refused_over_real_http() {
+    let srv = IncidentServer::start("unstored-values").await;
+    let id = report_draft(&srv, "Unstored incident").await;
+    let before = stored_files(&srv);
+
+    let unstored = [
+        json!({ "pullRequest": { "prUrl": "https://github.com/o/r/pull/1" } }),
+        json!({ "pullRequest": { "approvalPolicyRef": "chonamdoo/agentflow-core#153" } }),
+        json!({ "issueReference": { "target": "o/r#12" } }),
+        json!({ "reproKey": 123 }),
+        json!({ "fixVerification": { "sameTestPassed": "true" } }),
+        json!({ "rollout": { "deployed": "yes" } }),
+        json!({ "reproduction": { "reproExecuted": false } }),
+        json!({ "independentReview": { "reviewer": 7 } }),
+        json!({ "coreTrack": {} }),
+        json!({ "coreTrack": { "target": "o/r#1" } }),
+        json!({ "deskTrack": { "pullRequest": { "prUrl": "o/r#1" } } }),
+    ];
+    for mut body in unstored {
+        body["draftId"] = json!(id);
+        let (st, answer) = act(&srv, "tracking", &body).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "tracking {body}: {answer}");
+        assert_eq!(answer["error"]["code"], "invalid_request", "{answer}");
+        assert_eq!(stored_files(&srv), before, "tracking {body} stored");
+    }
+
+    srv.stop().await;
+}
+
+#[tokio::test]
+async fn incident_publish_refuses_an_approval_made_before_the_draft_changed() {
+    let srv = IncidentServer::start("stale-approval").await;
+    let id = report_draft(&srv, "Stale approval").await;
+    let repo = "chonamdoo/agentflow-desk";
+    let (st, config) = act(
+        &srv,
+        "publish-config",
+        &json!({ "draftId": id, "targetRepo": repo, "writerId": "desk-local-writer", "enable": true }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{config}");
+    let (st, approved) = act(
+        &srv,
+        "approve",
+        &json!({ "draftId": id, "targetRepo": repo, "action": "create" }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{approved}");
+    let (st, linked) = act(&srv, "link", &json!({ "draftId": id, "issueRef": "o/r#9" })).await;
+    assert_eq!(st, StatusCode::OK, "{linked}");
+
+    let (st, refused) = act(
+        &srv,
+        "publish",
+        &json!({ "draftId": id, "targetRepo": repo, "approvalId": approved["approvalId"] }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(
+        refused["error"]["code"], "approval_stale_body_changed",
+        "{refused}"
+    );
+
+    srv.stop().await;
+}

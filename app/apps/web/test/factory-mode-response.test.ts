@@ -76,6 +76,18 @@ describe("project mode acknowledgement", () => {
     });
   });
 
+  it("returns the limits no field shows as the server sent them", async () => {
+    const unshown = { intakeBatchLimit: 0, ciGraceSeconds: 900, mainCiWatchSeconds: 3600 };
+    const send = vi.fn(async (_url: string, _init?: RequestInit) =>
+      Response.json({ ...saved, factoryLimits: unshown }),
+    );
+    vi.stubGlobal("fetch", send);
+    const { limits } = await api.setMode("p1", { mode: "manual" });
+    expect(limits).toMatchObject(unshown);
+    await api.setMode("p1", { mode: "manual", limits });
+    expect(JSON.parse(String(send.mock.calls[1]?.[1]?.body)).limits).toMatchObject(unshown);
+  });
+
   it("preserves the normalized response and nested limits", async () => {
     const response = {
       projectId: "p1",
@@ -232,6 +244,30 @@ describe("a work item as the server sends it", () => {
         ),
     );
     await expect(api.item("p1", "item-1")).resolves.toMatchObject({ item: whole });
+
+    const decided = {
+      state: "approved",
+      requestedAt: at,
+      decidedAt: at,
+      by: "desktop_owner:local-human",
+      feedback: null,
+      rounds: 0,
+      sentAt: null,
+    };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(
+        Response.json({
+          id: "item-1",
+          projectId: "p1",
+          stage: "queued",
+          item: { ...whole, stage: "queued", specApproval: decided },
+        }),
+      ),
+    );
+    await expect(api.item("p1", "item-1")).resolves.toMatchObject({
+      item: { ...whole, stage: "backlog", specApproval: { ...decided, by: "user" } },
+    });
   });
 
   it("rejects an answer without an item", async () => {

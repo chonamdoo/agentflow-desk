@@ -751,7 +751,7 @@ function PmGitHubStarterIssues({
                       {item.title}
                     </p>
                     <p className="text-3xs text-[var(--fg3)]">
-                      {copy.issueDetailLastCheckedLabel} {ago(checkedAt)}
+                      {copy.issueDetailLastCheckedLabel} {ago(checkedAt, lang)}
                     </p>
                   </div>
                   <div className="flex flex-wrap items-center gap-[var(--s2u)]">
