@@ -740,7 +740,7 @@ test.describe("C23 web board against real af-desk-server with external af-stub e
                 key: "card:c23-pr-open-live",
                 origin: "card:c23-pr-open-live",
                 title: "PR_OPEN while desired=live",
-                provider: "claude",
+                provider: "local-llm",
                 host: "0190a1b2-c3d4-7e5f-8a9b-0000000000aa",
                 request_id: "req-c23-3",
                 run: "run-c23-pr-open",
@@ -796,7 +796,41 @@ test.describe("C23 web board against real af-desk-server with external af-stub e
     await expect(prOpenCard).toHaveAttribute("data-run-done", "true");
     await expect(prOpenCard.getByTestId("af-card-state")).toHaveText("PR_OPEN");
     await expect(prOpenCard.getByTestId("af-card-pr-link")).toBeVisible();
-    await expect(prOpenCard.getByTestId("af-action-merge")).toBeVisible();
+    const mergeButton = prOpenCard.getByTestId("af-action-merge");
+    await expect(mergeButton).toBeVisible();
+    await expect(prOpenCard).toContainText("local-llm");
+
+    const mergeCalls = () =>
+      readExternalAfStubWriteCalls(server).filter((call) => call.argv[0] === "merge");
+    const movedSha = "89abcdef0123456789abcdef0123456789abcdef";
+    for (const [index, [github, code, reason]] of (
+      [
+        [{ head: movedSha, confirmed: false }, 2, "sha_mismatch"],
+        [{ head: prSha, confirmed: false }, 4, "병합됐는지 확인하지 못했어요"],
+      ] as const
+    ).entries()) {
+      writeFileSync(join(server.afStateDir, "github-pr.json"), JSON.stringify(github));
+      const [mergeResponse] = await Promise.all([
+        page.waitForResponse((res) => res.url().endsWith("/api/af/merge")),
+        mergeButton.click(),
+      ]);
+      expect(mergeResponse.request().postDataJSON()).toEqual({
+        project: afProjectId,
+        run: "run-c23-pr-open",
+        expect: prSha,
+      });
+      expect(mergeResponse.status(), await mergeResponse.text()).toBe(200);
+      expect((await mergeResponse.json()).code).toBe(code);
+      await expect(page.getByText(new RegExp(reason))).toBeVisible();
+      await expect(page.getByText("머지를 요청했습니다.")).toHaveCount(0);
+      expect(mergeCalls()).toHaveLength(index + 1);
+      expect(mergeCalls().at(-1)).toMatchObject({
+        argv: ["merge", "--run", "run-c23-pr-open", "--expect", prSha],
+        code,
+        human: true,
+      });
+      await expect(mergeButton).toBeEnabled();
+    }
 
     await prOpenCard.getByTestId("af-card-select-run-run-c23-pr-open").click();
     const [initialNodesRes] = await Promise.all([

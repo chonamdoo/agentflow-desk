@@ -428,6 +428,7 @@ const EVENT_WRITERS: [(&str, usize); 5] = [
 
 const DYNAMIC_EVENT_SITES: &[(&str, &str)] = &[
     ("af-desk-db/src/bot_browser_db.rs", "event_type"),
+    ("af-desk-db/src/bot_capability_switches.rs", "event"),
     ("af-desk-db/src/bot_workflows.rs", "ev_n"),
     ("af-desk-db/src/channel_tickets.rs", "event_type"),
     ("af-desk-db/src/connectors.rs", "event_kind"),
@@ -504,6 +505,9 @@ const NAMES_THAT_ARE_NOT_EVENTS: &[&str] = &[
     "policy.review_rounds_max",
     "project.read",
     "provider.token",
+    "providers.allowlist",
+    "providers.default",
+    "providers.disabled",
     "providers.fallbacks",
     "providers.projects",
     "qa.read",
@@ -2707,6 +2711,67 @@ async fn scoped_phone_client_reads_never_return_foreign_data_or_reveal_existence
             raw.contains("artifact-loose-alpha"),
             "{scope} {projects:?}: {raw}"
         );
+    }
+
+    let own_scope = r#"{"projectId":"proj-alpha"}"#;
+    let stored = [
+        ("fs.read", own_scope),
+        (
+            "notes.read",
+            r#"{"projectIds":["proj-alpha"],"rules":[{"projectId":"proj-bravosecret"},{"projectId":"proj-alpha"}]}"#,
+        ),
+        (
+            "project.read",
+            r#"{"projectIds":["proj-alpha","proj-bravosecret"]}"#,
+        ),
+        ("qa.read", r#"{"projectId":"proj-bravosecret"}"#),
+        ("session.read", r#"{"projectId":"proj-bravosecret""#),
+    ];
+    let db = Arc::clone(fx.state.db.as_ref().expect("db"));
+    db.with_conn(|conn| {
+        conn.execute_batch("PRAGMA ignore_check_constraints = ON")?;
+        for (capability, scope_json) in stored {
+            conn.execute(
+                "INSERT INTO bot_capabilities (bot_id, capability, scope_json) VALUES ('bot-alpha', ?1, ?2)",
+                [capability, scope_json],
+            )?;
+        }
+        conn.execute_batch("PRAGMA ignore_check_constraints = OFF")?;
+        Ok(())
+    })
+    .expect("seed bot capabilities");
+    for (token, scope, projects) in restricted_phones() {
+        let context = format!("{scope} {projects:?}");
+        let (status, detail, raw) = fx.get(token, "/api/bots/bot-alpha").await;
+        assert_eq!(status, StatusCode::OK, "{context}: {raw}");
+        fx.assert_no_foreign_data(&context, &raw);
+        let shown = detail["capabilities"].as_array().expect("capabilities");
+        let names: Vec<_> = shown.iter().map(|row| row["capability"].clone()).collect();
+        assert_eq!(names, ["fs.read", "notes.read"], "{context}: {raw}");
+        assert_eq!(shown[0]["scopeJson"], own_scope, "{context}: {raw}");
+        let notes: Value = serde_json::from_str(shown[1]["scopeJson"].as_str().expect("scopeJson"))
+            .expect("parse scopeJson");
+        assert_eq!(
+            notes,
+            json!({"projectIds": ["proj-alpha"], "rules": [{"projectId": "proj-alpha"}]}),
+            "{context}: {raw}"
+        );
+        let (status, listed, raw) = fx.get(token, "/api/bots/bot-alpha/capabilities").await;
+        assert_eq!(status, StatusCode::OK, "{context}: {raw}");
+        fx.assert_no_foreign_data(&context, &raw);
+        assert_eq!(
+            listed["capabilities"][1]["scope"], notes,
+            "{context}: {raw}"
+        );
+    }
+    let unchanged: Vec<Value> = stored
+        .iter()
+        .map(|(capability, scope_json)| json!({"capability": capability, "scopeJson": scope_json}))
+        .collect();
+    for token in [TEST_TOKEN, UNRESTRICTED_PHONE] {
+        let (status, detail, raw) = fx.get(token, "/api/bots/bot-alpha").await;
+        assert_eq!(status, StatusCode::OK, "{token}: {raw}");
+        assert_eq!(detail["capabilities"], json!(unchanged), "{token}: {raw}");
     }
     fx.stop().await;
 }
