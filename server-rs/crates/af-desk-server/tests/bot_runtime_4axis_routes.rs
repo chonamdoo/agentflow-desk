@@ -15,7 +15,7 @@ use af_desk_server::routes_batch2::af_cli::{
     AfCallKind, AfInvokeOptions, default_af_timeout, invoke_af_with_env, invoke_af_with_options,
     resolve_af_executable, resolve_af_executable_with_env,
 };
-use af_desk_server::server::spawn_server;
+use af_desk_server::server::{RunningServer, spawn_server};
 use http_body_util::{BodyExt, Full};
 use hyper::{Method, Request, StatusCode};
 use hyper_util::rt::TokioIo;
@@ -1407,6 +1407,585 @@ printf '%s\n' '{"result":"Fixture bot reply"}'
             .readonly()
     );
 
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&temp);
+}
+
+const SCRIPT_TOKEN: &str = "4axis-script-token-0123456789abcdef";
+
+struct ScriptRig {
+    port: u16,
+    skill_dir: PathBuf,
+    text_skill_dir: PathBuf,
+}
+
+impl ScriptRig {
+    async fn start(temp: &Path) -> (RunningServer, Self) {
+        let lock_home = temp.join("lock");
+        let data_dir = temp.join("data");
+        let skill_dir = data_dir.join("skill-sources/script-skill");
+        fs::create_dir_all(&lock_home).expect("lock home");
+        fs::create_dir_all(skill_dir.join("scripts")).expect("skill dir");
+        fs::write(
+            skill_dir.join("SKILL.md"),
+            "# Script Skill\n\nRuns helper.\n",
+        )
+        .expect("SKILL.md");
+        fs::write(skill_dir.join("scripts/run.sh"), "echo 1\n").expect("run.sh");
+        let text_skill_dir = data_dir.join("skill-sources/text-skill");
+        fs::create_dir_all(&text_skill_dir).expect("text skill dir");
+        fs::write(
+            text_skill_dir.join("SKILL.md"),
+            "# Text Skill\n\nWords only.\n",
+        )
+        .expect("text SKILL.md");
+
+        let config = Config {
+            port: 0,
+            host: "127.0.0.1".to_string(),
+            token: SCRIPT_TOKEN.to_string(),
+            allowed_origins: Vec::new(),
+            legacy_upstream: None,
+            shadow_log: None,
+            lock_home,
+            data_dir: Some(data_dir),
+            web_dir: None,
+            migrations_dir: Some(migrations_dir()),
+            version: "0.2.0-test".to_string(),
+            instance_id: "4axis-script".to_string(),
+            attach_port: None,
+            headless_host: false,
+            host_mode: HostMode::Normal,
+            resume_cmd: None,
+        };
+        let srv = spawn_server(config, None).await.expect("spawn server");
+        let rig = Self {
+            port: srv.port(),
+            skill_dir,
+            text_skill_dir,
+        };
+        (srv, rig)
+    }
+
+    async fn bind(&self, binding: &str, harness: &str, auth_mode: &str) {
+        self.ok(
+            Method::PUT,
+            &format!("/api/bots/provider-bindings/{binding}"),
+            json!({ "harness": harness, "model": "test-model", "authMode": auth_mode }),
+            StatusCode::OK,
+        )
+        .await;
+    }
+
+    async fn ok(&self, method: Method, path: &str, body: Value, expected: StatusCode) -> Value {
+        let (st, payload) = http_req(self.port, SCRIPT_TOKEN, method, path, Some(body)).await;
+        assert_eq!(st, expected, "{path}: {payload}");
+        payload
+    }
+
+    async fn project(&self, repo: &Path) -> String {
+        fs::create_dir_all(repo.join(".git")).expect("create repo");
+        let created = self
+            .ok(
+                Method::POST,
+                "/api/projects",
+                json!({ "path": repo.to_string_lossy() }),
+                StatusCode::CREATED,
+            )
+            .await;
+        created["project"]["id"]
+            .as_str()
+            .expect("project id")
+            .to_string()
+    }
+
+    async fn bot(&self, bot: &str, binding: &str, project_id: Option<&str>) {
+        self.bot_answering(bot, binding, project_id, json!({}))
+            .await;
+    }
+
+    async fn bot_answering(
+        &self,
+        bot: &str,
+        binding: &str,
+        project_id: Option<&str>,
+        answering: Value,
+    ) {
+        let mut request = json!({
+            "botId": bot, "slug": bot, "displayName": bot, "kind": "specialist",
+            "role": "ops", "bindingId": binding, "projectId": project_id
+        });
+        request
+            .as_object_mut()
+            .expect("bot request")
+            .extend(answering.as_object().expect("answering fields").clone());
+        self.ok(Method::POST, "/api/bots", request, StatusCode::CREATED)
+            .await;
+        self.pin(bot, "sk-script", &self.skill_dir).await;
+        self.pin(bot, "sk-text", &self.text_skill_dir).await;
+    }
+
+    async fn pin(&self, bot: &str, skill_id: &str, skill_dir: &Path) {
+        let (tree_sha256, files) = compute_skill_tree_sha256(skill_dir).expect("tree sha");
+        self.ok(
+            Method::POST,
+            &format!("/api/bots/{bot}/skills"),
+            json!({
+                "skillId": skill_id,
+                "gitCommit": "0123456789abcdef0123456789abcdef01234567",
+                "treeSha256": tree_sha256,
+                "name": "Script Skill",
+                "description": "Runs helper",
+                "manifest": files,
+                "instructionsBytes": 32,
+                "origin": "owner"
+            }),
+            StatusCode::CREATED,
+        )
+        .await;
+    }
+
+    async fn phone(&self, scope: &str, project_ids: Option<&[&str]>) -> String {
+        let mut request = json!({ "scope": scope, "allowLoopback": true });
+        if let Some(project_ids) = project_ids {
+            request["projectIds"] = json!(project_ids);
+        }
+        let issued = self
+            .ok(
+                Method::POST,
+                "/api/network/mobile-pair",
+                request,
+                StatusCode::OK,
+            )
+            .await;
+        let (st, exchanged) = http_req(
+            self.port,
+            "",
+            Method::POST,
+            "/api/auth/pair/exchange",
+            Some(json!({ "code": issued["code"], "deviceName": "test phone", "scope": scope })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{exchanged}");
+        exchanged["sessionToken"]
+            .as_str()
+            .expect("session token")
+            .to_string()
+    }
+
+    async fn activate(&self, token: &str, bot: &str) -> (StatusCode, Value) {
+        self.activate_skill(token, bot, "sk-script", &self.skill_dir)
+            .await
+    }
+
+    async fn activate_skill(
+        &self,
+        token: &str,
+        bot: &str,
+        skill_id: &str,
+        skill_dir: &Path,
+    ) -> (StatusCode, Value) {
+        let run = self
+            .ok(
+                Method::POST,
+                &format!("/api/bots/{bot}/runs"),
+                json!({ "domain": "custom" }),
+                StatusCode::CREATED,
+            )
+            .await;
+        http_req(
+            self.port,
+            token,
+            Method::POST,
+            &format!("/api/bots/{bot}/skills/activate"),
+            Some(json!({
+                "runId": run["runId"],
+                "skillId": skill_id,
+                "skillDir": skill_dir.to_string_lossy()
+            })),
+        )
+        .await
+    }
+
+    async fn asked(&self, token: &str, bot: &str) -> Value {
+        let (st, body) = self.activate(token, bot).await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{bot}: {body}");
+        assert_eq!(
+            body["error"]["code"], "script_execution_not_approved",
+            "{bot}: {body}"
+        );
+        assert_eq!(body["approval"]["status"], "pending", "{bot}: {body}");
+        body["approval"].clone()
+    }
+
+    async fn listed_bots(&self, token: &str, path: &str) -> Vec<String> {
+        let (st, body) = http_req(self.port, token, Method::GET, path, None).await;
+        assert_eq!(st, StatusCode::OK, "{path}: {body}");
+        let mut bots: Vec<String> = body["approvals"]
+            .as_array()
+            .expect("approvals")
+            .iter()
+            .filter_map(|approval| approval["botId"].as_str().map(ToString::to_string))
+            .collect();
+        bots.sort();
+        bots
+    }
+
+    async fn assert_refused(&self, token: &str, path: &str, body: Value, code: &str) {
+        let (st, refused) = http_req(self.port, token, Method::POST, path, Some(body)).await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{path}: {refused}");
+        assert_eq!(refused["error"]["code"], code, "{path}: {refused}");
+    }
+}
+
+fn ticket_request(approval: &Value, action: &str) -> Value {
+    json!({
+        "approvalId": approval["approvalId"],
+        "action": action,
+        "payloadSha256": approval["payloadSha256"],
+        "policyEpoch": approval["policyEpoch"],
+        "channel": "mobile"
+    })
+}
+
+#[tokio::test]
+async fn skill_script_approvals_follow_the_projects_of_the_phone() {
+    let temp = unique_temp_dir("script-phone");
+    let (srv, rig) = ScriptRig::start(&temp).await;
+    for (binding, harness, auth_mode) in [
+        ("bind-allowed", "claude-code", "host_cli_login"),
+        ("bind-other", "codex", "host_cli_login"),
+        ("bind-free", "agy", "host_cli_login"),
+    ] {
+        rig.bind(binding, harness, auth_mode).await;
+    }
+    let allowed_project = rig.project(&temp.join("repo-allowed")).await;
+    let other_project = rig.project(&temp.join("repo-other")).await;
+    rig.bot("bot-allowed", "bind-allowed", Some(&allowed_project))
+        .await;
+    rig.bot("bot-other", "bind-other", Some(&other_project))
+        .await;
+    rig.bot_answering(
+        "bot-free",
+        "bind-free",
+        None,
+        json!({ "agentHarness": "agy", "writeMode": "workspace_write" }),
+    )
+    .await;
+
+    let standard = rig.phone("mobile:standard", None).await;
+    let limited = rig
+        .phone("mobile:standard", Some(&[allowed_project.as_str()]))
+        .await;
+    let readonly = rig.phone("mobile:readonly", None).await;
+
+    let for_allowed = rig.asked(SCRIPT_TOKEN, "bot-allowed").await;
+    let for_other = rig.asked(SCRIPT_TOKEN, "bot-other").await;
+    let for_free = rig.asked(&standard, "bot-free").await;
+    assert_eq!(
+        for_allowed["skillScript"]["files"][0]["relPath"],
+        "scripts/run.sh"
+    );
+    assert_eq!(
+        rig.asked(&limited, "bot-allowed").await["approvalId"],
+        for_allowed["approvalId"]
+    );
+
+    let everyone = ["bot-allowed", "bot-free", "bot-other"];
+    for path in ["/api/bots/approvals", "/api/bots/board"] {
+        assert_eq!(rig.listed_bots(SCRIPT_TOKEN, path).await, everyone);
+        assert_eq!(rig.listed_bots(&standard, path).await, everyone);
+        assert_eq!(rig.listed_bots(&limited, path).await, ["bot-allowed"]);
+    }
+    let (st, hidden) = http_req(
+        rig.port,
+        &limited,
+        Method::GET,
+        "/api/bots/bot-other/approvals",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "{hidden}");
+    assert_eq!(hidden["error"]["code"], "bot_not_found", "{hidden}");
+    assert!(
+        rig.listed_bots(&limited, "/api/bots/bot-free/approvals")
+            .await
+            .is_empty()
+    );
+
+    for (bot, approval, status, by_bot, by_approval, text_status, text_code) in [
+        (
+            "bot-other",
+            &for_other,
+            StatusCode::NOT_FOUND,
+            "bot_not_found",
+            "approval_not_found",
+            StatusCode::NOT_FOUND,
+            Some("bot_not_found"),
+        ),
+        (
+            "bot-free",
+            &for_free,
+            StatusCode::FORBIDDEN,
+            "project_forbidden",
+            "project_forbidden",
+            StatusCode::OK,
+            None,
+        ),
+    ] {
+        let (st, refused) = rig.activate(&limited, bot).await;
+        assert_eq!(st, status, "{refused}");
+        assert_eq!(refused["error"]["code"], by_bot, "{refused}");
+        let (st, text) = rig
+            .activate_skill(&limited, bot, "sk-text", &rig.text_skill_dir)
+            .await;
+        assert_eq!(st, text_status, "a skill without scripts: {text}");
+        assert_eq!(text["error"]["code"].as_str(), text_code, "{text}");
+        let id = approval["approvalId"].as_str().expect("approvalId");
+        let on_bot = |route: &str| format!("/api/bots/{bot}/approvals/{id}/{route}");
+        for (path, body, code) in [
+            (on_bot("approve"), json!({}), by_bot),
+            (on_bot("execute"), json!({}), by_bot),
+            (on_bot("deny"), json!({}), by_bot),
+            (
+                format!("/api/bots/approvals/{id}/deny"),
+                json!({}),
+                by_approval,
+            ),
+            (
+                "/api/bots/tickets/issue".to_string(),
+                ticket_request(approval, "approve"),
+                by_approval,
+            ),
+        ] {
+            let (st, refused) = http_req(rig.port, &limited, Method::POST, &path, Some(body)).await;
+            assert_eq!(st, status, "{path}: {refused}");
+            assert_eq!(refused["error"]["code"], code, "{path}: {refused}");
+        }
+    }
+    let allowed_id = for_allowed["approvalId"].as_str().expect("approvalId");
+    let other_id = for_other["approvalId"].as_str().expect("approvalId");
+    for route in ["approve", "execute"] {
+        let path = format!("/api/bots/bot-allowed/approvals/{allowed_id}/{route}");
+        rig.assert_refused(&readonly, &path, json!({}), "forbidden")
+            .await;
+    }
+    for (bot, approval) in [
+        ("bot-allowed", &for_allowed),
+        ("bot-other", &for_other),
+        ("bot-free", &for_free),
+    ] {
+        assert_eq!(
+            rig.asked(SCRIPT_TOKEN, bot).await["approvalId"],
+            approval["approvalId"],
+            "a refused phone leaves the request waiting"
+        );
+    }
+
+    let ticket = rig
+        .ok(
+            Method::POST,
+            "/api/bots/tickets/issue",
+            ticket_request(&for_free, "approve"),
+            StatusCode::CREATED,
+        )
+        .await["ticket"]
+        .clone();
+    rig.assert_refused(
+        &limited,
+        "/api/bots/tickets/dispatch",
+        json!({ "kind": "ticket", "ticket": ticket.clone() }),
+        "project_forbidden",
+    )
+    .await;
+    let dispatched = rig
+        .ok(
+            Method::POST,
+            "/api/bots/tickets/dispatch",
+            json!({ "kind": "ticket", "ticket": ticket }),
+            StatusCode::OK,
+        )
+        .await;
+    assert_eq!(dispatched["status"], "approved", "{dispatched}");
+    for (token, path) in [
+        (
+            &limited,
+            format!("/api/bots/bot-allowed/approvals/{allowed_id}/approve"),
+        ),
+        (
+            &standard,
+            format!("/api/bots/bot-other/approvals/{other_id}/execute"),
+        ),
+    ] {
+        let (st, approved) = http_req(rig.port, token, Method::POST, &path, Some(json!({}))).await;
+        assert_eq!(st, StatusCode::OK, "{path}: {approved}");
+        assert_eq!(approved["status"], "approved", "{path}: {approved}");
+    }
+
+    for (bot, approval) in [
+        ("bot-allowed", &for_allowed),
+        ("bot-other", &for_other),
+        ("bot-free", &for_free),
+    ] {
+        for _ in 0..2 {
+            let (st, activated) = rig.activate(SCRIPT_TOKEN, bot).await;
+            assert_eq!(st, StatusCode::OK, "{bot}: {activated}");
+            assert_eq!(activated["scriptApprovalId"], approval["approvalId"]);
+        }
+    }
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&temp);
+}
+
+#[tokio::test]
+async fn skill_script_approvals_are_the_same_for_every_provider() {
+    let temp = unique_temp_dir("script-providers");
+    let (srv, rig) = ScriptRig::start(&temp).await;
+    let providers = [
+        (
+            "claude",
+            "claude-code",
+            "host_cli_login",
+            json!({ "agentHarness": "claude" }),
+        ),
+        (
+            "codex",
+            "codex",
+            "host_cli_login",
+            json!({ "agentHarness": "codex" }),
+        ),
+        (
+            "agy",
+            "agy",
+            "host_cli_login",
+            json!({ "agentHarness": "agy", "writeMode": "workspace_write" }),
+        ),
+        ("local", "ollama", "none", json!({ "model": "test-model" })),
+        ("unseen", "ollama", "none", json!({ "model": "test-model" })),
+    ];
+    for &(bot, harness, auth_mode, ref answering) in &providers {
+        let binding = format!("bind-{bot}");
+        rig.bind(&binding, harness, auth_mode).await;
+        rig.bot_answering(bot, &binding, None, answering.clone())
+            .await;
+    }
+    af_desk_db::DeskDb::open(&temp.join("data/agentflow.db"), None)
+        .expect("open db")
+        .with_conn(|conn| {
+            conn.execute_batch("PRAGMA ignore_check_constraints = ON;")?;
+            let renamed = conn.execute(
+                "UPDATE provider_bindings SET harness = 'unseen-provider' \
+                 WHERE binding_id = 'bind-unseen'",
+                [],
+            )?;
+            assert_eq!(renamed, 1);
+            Ok(())
+        })
+        .expect("set unseen provider");
+
+    for &(bot, ..) in &providers {
+        let first = rig.asked(SCRIPT_TOKEN, bot).await;
+        let id = first["approvalId"].as_str().expect("approvalId");
+        assert_eq!(
+            rig.asked(SCRIPT_TOKEN, bot).await["approvalId"],
+            id,
+            "{bot}"
+        );
+        rig.ok(
+            Method::POST,
+            &format!("/api/bots/{bot}/approvals/{id}/deny"),
+            json!({}),
+            StatusCode::OK,
+        )
+        .await;
+        let again = rig.asked(SCRIPT_TOKEN, bot).await;
+        let id = again["approvalId"].as_str().expect("approvalId");
+        assert_ne!(again["approvalId"], first["approvalId"], "{bot}");
+        rig.ok(
+            Method::POST,
+            &format!("/api/bots/{bot}/approvals/{id}/approve"),
+            json!({}),
+            StatusCode::OK,
+        )
+        .await;
+        for _ in 0..2 {
+            let (st, activated) = rig.activate(SCRIPT_TOKEN, bot).await;
+            assert_eq!(st, StatusCode::OK, "{bot}: {activated}");
+            assert_eq!(activated["scriptApprovalId"], id, "{bot}");
+        }
+    }
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&temp);
+}
+
+#[tokio::test]
+async fn denying_a_script_leaves_the_run_waiting_for_its_other_approval() {
+    let temp = unique_temp_dir("script-deny");
+    let (srv, rig) = ScriptRig::start(&temp).await;
+    let db = af_desk_db::DeskDb::open(&temp.join("data/agentflow.db"), None).expect("open db");
+    rig.bind("bind-deny", "codex", "host_cli_login").await;
+    for route in ["deny", "ticket"] {
+        let bot = format!("bot-{route}");
+        rig.bot(&bot, "bind-deny", None).await;
+        let asked = rig.asked(SCRIPT_TOKEN, &bot).await;
+        let run_id = asked["runId"].as_str().expect("runId").to_string();
+        db.with_conn(|conn| {
+            let waiting = conn.execute(
+                "UPDATE bot_runs SET state = 'WAITING_APPROVAL' WHERE run_id = ?1",
+                [&run_id],
+            )?;
+            assert_eq!(waiting, 1);
+            Ok(())
+        })
+        .expect("the run waits for another approval");
+        if route == "ticket" {
+            let ticket = rig
+                .ok(
+                    Method::POST,
+                    "/api/bots/tickets/issue",
+                    ticket_request(&asked, "deny"),
+                    StatusCode::CREATED,
+                )
+                .await["ticket"]
+                .clone();
+            let dispatched = rig
+                .ok(
+                    Method::POST,
+                    "/api/bots/tickets/dispatch",
+                    json!({ "kind": "ticket", "ticket": ticket }),
+                    StatusCode::OK,
+                )
+                .await;
+            assert_eq!(dispatched["status"], "denied", "{dispatched}");
+        } else {
+            let id = asked["approvalId"].as_str().expect("approvalId");
+            rig.ok(
+                Method::POST,
+                &format!("/api/bots/{bot}/approvals/{id}/deny"),
+                json!({}),
+                StatusCode::OK,
+            )
+            .await;
+        }
+        let (run, approval): (String, String) = db
+            .with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT r.state, a.status FROM bot_runs r \
+                     JOIN bot_approvals a ON a.run_id = r.run_id WHERE r.run_id = ?1",
+                    [&run_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?)
+            })
+            .expect("run and approval");
+        assert_eq!(
+            (run.as_str(), approval.as_str()),
+            ("WAITING_APPROVAL", "denied"),
+            "{route}"
+        );
+    }
+    drop(db);
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&temp);
 }
