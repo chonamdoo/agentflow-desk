@@ -80,6 +80,7 @@ pub mod routes_batch4;
 pub mod routes_personal_assist;
 pub mod routes_wave0;
 pub mod schedule;
+mod schedule_text;
 pub mod self_improvement;
 pub mod server;
 pub mod server_deployment;
