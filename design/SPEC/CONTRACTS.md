@@ -1697,6 +1697,7 @@ gates:
 
 - **단일 Drizzle 스키마와 트랜잭션(`F-04`, `ADR-0005` `DC1`).** 비코딩 봇 도메인의 영속 테이블(P4 코어·런타임·지속 대화·룸·메모리·위임·트리거·티켓)은 SQL 마이그레이션(`server-rs/crates/af-desk-db/migrations/`, 적용기 `af-desk-db/src/migrate.rs`)으로 통합 관리하며, 운영 DB에 Drizzle 밖의 `CREATE TABLE IF NOT EXISTS` 자동 생성이나 다중 `DatabaseSync` 핸들 중첩 `BEGIN IMMEDIATE`를 두지 않는다(단일 핸들 + `SAVEPOINT` 지원 코디네이터). 지속 대화 식별자·메시지·재전송 방지 키·원본 작업 참조는 이 단일 스키마에 보존하고 기존 세션 기록은 참조로 재사용하되, 코딩 상태·승인 답·완료의 사본을 두지 않는다.
 - **온라인 백업 및 민감 상태 제외(`F-26`).** `<home>/agentflow.db`(레거시 계약 명칭 `desk.db` 및 레거시 `codeden.db` 읽기·백업 복원 호환 유지) 백업은 실행 중 파일 복사가 아닌 SQLite 온라인 일관 스냅샷(`VACUUM INTO`)으로 생성하며, 기본값(`!includeVault`)에서는 `vault/`와 Chromium 쿠키·세션·`*-wal`/`*-shm` 파일을 명시적으로 제외하고 암호문구 최소 길이(`>= 12` Unicode 코드포인트)를 강제한다.
+- **기억한 비밀 값을 디스크에서 지우지 못할 때(`#2878`).** 전에 디스크에 기억한 비밀 값을 메모리에만 두도록 바꾸거나 연결의 종류를 바꾸는 저장은, 디스크의 옛 값을 지울 수 없으면 아무것도 바꾸지 않고 `500 vault_write_failed`로 거절하며, 이유와 다시 저장하는 방법을 응답에 적는다.
 - **복원 시 `<home>/agentflow.db` 원자적 정화 및 교체(`M-05`, `C-1`).** Desk 서버는 **살아 있는 동안 내내** `<home>/desk.server.lock`의 상호배제 잠금(커널 `flock`/`LockFileEx` 또는 PID 검증 배타 잠금)을 보유한다. 복원은 같은 `<home>/desk.server.lock` 배타 잠금을 획득해 **열린 서버 프로세스·DB 연결이 0임을 증명한 상태**에서만 수행하며, 스테이징 디렉터리는 원자적 `rename()`을 위해 `<home>/agentflow.db`와 **동일 파일시스템**에 둔다. 기존 운영 `<home>/agentflow.db`(또는 레거시 `codeden.db`)가 있으면 먼저 `PRAGMA wal_checkpoint(TRUNCATE)`로 WAL(특히 WAL에만 있을 수 있는 `estop=1`)을 본 파일에 플러시한 뒤 `live_epoch = MAX(bots.policy_epoch)`, `live_estop`, `live_estop_epoch`를 읽고 닫는다(빈 `<home>`이면 `0`). 이어 스테이징 `agentflow.db`(레거시 아카이브의 `codeden.db`/`desk.db` 엔트리 매핑 수용)를 열어 단일 `BEGIN IMMEDIATE` 트랜잭션 안에서 다음 다섯 항목을 모두 커밋하고 `PRAGMA wal_checkpoint(TRUNCATE)` → 닫기 → 읽기 전용 재열람 검증 → 닫기 및 스테이징 측 임시 `-wal`/`-shm` 제거에 성공한 뒤에만 기존 운영 `agentflow.db-wal`/`agentflow.db-shm`을 제거하고 `rename()` + 부모 디렉터리 `fsync`로 교체한 뒤 잠금을 해제한다(하나라도 실패하면 fail-closed 거부, 운영 경로 무변경):
   1. `desk_flags.estop = MAX(COALESCE(live_estop, 0), COALESCE(backup_estop, 0))` 및 `estop_epoch = MAX(COALESCE(live_estop_epoch, 0), COALESCE(backup_estop_epoch, 0)) + 1`로 비상정지 fail-closed 상태를 보존한다.
   2. 모든 봇의 `policy_epoch`를 `MAX(COALESCE(policy_epoch, 0), COALESCE(live_epoch, 0)) + 1`로 상향한다.
@@ -4310,6 +4311,10 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 ### 2026-12-22 · #2587 (#2586) 프로바이더 설명자 필드와 새 프로바이더의 한 번 채움
 
 클라이언트와 서버가 프로바이더 이름으로 차이를 판단하던 문제를 막는다. §28.1에 스냅샷의 새 필드 이름과 뜻을 정했다. 기존 필드와 `capabilities.schema`(`1`)는 바꾸지 않는다. §30.4에 새로 등록된 프로바이더를 허용 목록에 한 번만 넣는 규칙을 추가했다. 이전 규칙은 `providers.allowlist`가 이미 있는 설치에 새 프로바이더를 넣지 않아, 새 프로바이더가 `409 model_not_allowed`에 갇혔다. 적용 대상은 `af-policy`(등록부), `af-desk-db`(`settings.rs`, `write.rs`), `af-desk-server`(`providers/`, `model_discovery.rs`)다. 이 필드를 쓰도록 소비처를 바꾸는 일은 `#2586`의 다른 패키지가 맡는다.
+
+### 2026-12-23 · #2878 디스크의 옛 비밀 값을 지우지 못하는 저장 거절
+
+`§26.4`에 기억한 비밀 값을 메모리에만 두도록 바꾸거나 연결의 종류를 바꾸는 저장이 디스크의 옛 값을 지우지 못하면 거절하는 규칙을 더했다. 저장됐다고 답한 뒤 옛 값이 디스크에 남으면 서버를 다시 켤 때 되살아난다.
 
 ### 2026-12-22 · #2567 여러 커밋을 옮긴 병합과 읽지 못한 옛 이름의 판정 보충
 

@@ -8,10 +8,13 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use af_desk_db::DeskDb;
+use af_desk_db::{DeskDb, EXTERNAL_CONNECTOR_KINDS};
 use af_desk_server::config::{Config, HostMode};
+use af_desk_server::routes_batch3::channels_ops::hmac_sha256_lower_hex;
 use af_desk_server::server::{RunningServer, spawn_server_with_isolated_discovery};
-use af_desk_server::vault::{InMemoryKeyStore, MapEnvLookup, ServerVault, VAULT_FILE_NAME};
+use af_desk_server::vault::{
+    InMemoryKeyStore, KeyStoreError, MapEnvLookup, ServerVault, VAULT_FILE_NAME,
+};
 use chrono::DateTime;
 use futures_util::StreamExt;
 use http_body_util::{BodyExt, Full};
@@ -2528,4 +2531,607 @@ async fn outbound_send_request_announces_its_approval_once_without_the_message()
 
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);
+}
+
+async fn signed_webhook(port: u16, kind: &str, secret: &str) -> (StatusCode, Value) {
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let body = format!(r#"{{"event":"ping","id":"resave-{kind}-{seq}"}}"#);
+    let sent_at = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_secs()
+        .to_string();
+    let signature =
+        hmac_sha256_lower_hex(secret.as_bytes(), format!("{sent_at}.{body}").as_bytes());
+    let stream = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect");
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .expect("handshake");
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri(format!("/api/webhooks/{kind}"))
+        .header("host", format!("127.0.0.1:{port}"))
+        .header(AUTHORIZATION, format!("Bearer {TOKEN}"))
+        .header(CONTENT_TYPE, "application/json")
+        .header("x-agentflow-timestamp", sent_at)
+        .header("x-agentflow-signature", format!("sha256={signature}"))
+        .body(Full::new(bytes::Bytes::from(body)))
+        .expect("build webhook");
+    let resp = sender.send_request(req).await.expect("send webhook");
+    let status = resp.status();
+    let raw = resp
+        .into_body()
+        .collect()
+        .await
+        .expect("read webhook body")
+        .to_bytes();
+    (status, serde_json::from_slice(&raw).unwrap_or(Value::Null))
+}
+
+async fn save_channel(port: u16, kind: &str, body: Value) -> Value {
+    let (st, _, saved) = http_req(
+        port,
+        Method::PUT,
+        &format!("/api/channels/connectors/{kind}"),
+        Some(body),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{kind}: {saved}");
+    saved
+}
+
+fn saved_secrets(vault: &ServerVault, connector_id: &str) -> Value {
+    vault
+        .get_secret(&format!("connector.{connector_id}"))
+        .map_or(Value::Null, |raw| {
+            serde_json::from_str(&raw).expect("secrets JSON")
+        })
+}
+
+fn assert_not_on_disk(dir: &Path, secrets: &[&str]) {
+    for entry in fs::read_dir(dir).expect("read data dir") {
+        let path = entry.expect("dir entry").path();
+        if path.is_dir() {
+            assert_not_on_disk(&path, secrets);
+            continue;
+        }
+        let raw = fs::read(&path).unwrap_or_default();
+        for secret in secrets {
+            assert!(
+                !raw.windows(secret.len())
+                    .any(|part| part == secret.as_bytes()),
+                "{secret} is readable in {}",
+                path.display()
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn resaving_a_messenger_keeps_the_signing_secret_that_was_not_sent() {
+    let root = temp_root("resave-signing");
+    let (srv, vault, data_dir) = spawn_test_server(&root, Arc::new(InMemoryKeyStore::new())).await;
+    let port = srv.port();
+    for (kind, token_name, signing_name) in [
+        ("slack", "botToken", "signingSecret"),
+        ("telegram", "botToken", "webhookSecretToken"),
+        ("discord", "botToken", "webhookSecret"),
+        ("whatsapp", "accessToken", "appSecret"),
+    ] {
+        let first = format!("plain-{kind}-signing-one");
+        let second = format!("plain-{kind}-signing-two");
+        let token = format!("plain-{kind}-token-one");
+        let next_token = format!("plain-{kind}-token-two");
+        let created = save_channel(
+            port,
+            kind,
+            json!({ "mode": "webhook", (token_name): token, (signing_name): first }),
+        )
+        .await;
+        assert_eq!(
+            created["connector"]["timestampHeader"],
+            "x-agentflow-timestamp"
+        );
+        let id = created["connector"]["id"].as_str().expect("id").to_string();
+
+        let resaved = save_channel(
+            port,
+            kind,
+            json!({ "connectorId": id, (token_name): next_token, (signing_name): "  " }),
+        )
+        .await;
+        assert_eq!(saved_secrets(&vault, &id)[token_name], json!(next_token));
+        assert_eq!(saved_secrets(&vault, &id)[signing_name], json!(first));
+        let (st, answer) = signed_webhook(port, kind, &first).await;
+        assert_eq!(st, StatusCode::OK, "{kind}: {answer}");
+        let (st, answer) = signed_webhook(port, kind, &second).await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED, "{kind}: {answer}");
+
+        let changed = save_channel(
+            port,
+            kind,
+            json!({ "connectorId": id, (signing_name): second }),
+        )
+        .await;
+        assert_eq!(saved_secrets(&vault, &id)[token_name], json!(next_token));
+        let (st, answer) = signed_webhook(port, kind, &second).await;
+        assert_eq!(st, StatusCode::OK, "{kind}: {answer}");
+        let (st, answer) = signed_webhook(port, kind, &first).await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED, "{kind}: {answer}");
+
+        let removed = save_channel(
+            port,
+            kind,
+            json!({ "connectorId": id, (signing_name): null }),
+        )
+        .await;
+        assert_eq!(
+            saved_secrets(&vault, &id),
+            json!({ (token_name): next_token })
+        );
+        assert_eq!(
+            removed["connector"]["configuredSecretKeys"],
+            json!([token_name])
+        );
+        let (st, answer) = signed_webhook(port, kind, &second).await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{kind}: {answer}");
+        assert_eq!(answer["error"]["code"], "webhook_not_configured");
+
+        let (st, _, listed) = http_req(port, Method::GET, "/api/channels/connectors", None).await;
+        assert_eq!(st, StatusCode::OK, "{listed}");
+        let secrets = [&first, &second, &token, &next_token].map(String::as_str);
+        for answer in [&created, &resaved, &changed, &removed, &listed] {
+            let text = answer.to_string();
+            assert!(
+                secrets.iter().all(|secret| !text.contains(secret)),
+                "{kind}"
+            );
+        }
+        assert_not_on_disk(&data_dir, &secrets);
+    }
+    let (st, _, ingress) = http_req(port, Method::GET, "/api/webhooks/status", None).await;
+    assert_eq!(st, StatusCode::OK, "{ingress}");
+    assert_eq!(
+        ingress["webhookIngress"]["timestampHeader"],
+        "x-agentflow-timestamp"
+    );
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn a_new_signing_secret_wins_over_one_saved_under_another_name() {
+    let root = temp_root("resave-names");
+    let (srv, vault, _) = spawn_test_server(&root, Arc::new(InMemoryKeyStore::new())).await;
+    let port = srv.port();
+    let old = "plain-older-name-secret";
+    let new = "plain-newer-name-secret";
+    save_channel(
+        port,
+        "slack",
+        json!({ "mode": "webhook", "botToken": "xoxb-names", "webhookSecret": old }),
+    )
+    .await;
+    save_channel(port, "slack", json!({ "signingSecret": new })).await;
+    let (st, answer) = signed_webhook(port, "slack", new).await;
+    assert_eq!(st, StatusCode::OK, "{answer}");
+    let (st, answer) = signed_webhook(port, "slack", old).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED, "{answer}");
+
+    save_channel(port, "slack", json!({ "webhookSecret": old })).await;
+    let (st, answer) = signed_webhook(port, "slack", new).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED, "{answer}");
+    save_channel(port, "slack", json!({ "webhookSecret": null })).await;
+    for replaced in [old, new] {
+        let (st, answer) = signed_webhook(port, "slack", replaced).await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{answer}");
+        assert_eq!(answer["error"]["code"], "webhook_not_configured");
+    }
+
+    for body in [
+        json!({ "mode": "webhook", "botToken": "111:names", "webhookSecretToken": old }),
+        json!({ "webhookSecret": new }),
+    ] {
+        save_channel(port, "telegram", body).await;
+    }
+    assert_eq!(
+        saved_secrets(&vault, "telegram"),
+        json!({ "botToken": "111:names", "webhookSecret": new })
+    );
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn saved_secrets_stay_with_their_own_connector_for_every_kind() {
+    let root = temp_root("resave-kinds");
+    let (srv, vault, _) = spawn_test_server(&root, Arc::new(InMemoryKeyStore::new())).await;
+    let port = srv.port();
+    let save = |body: Value| async move {
+        let (st, _, saved) = http_req(port, Method::POST, "/api/connectors", Some(body)).await;
+        assert_eq!(st, StatusCode::CREATED, "{saved}");
+    };
+    for kind in EXTERNAL_CONNECTOR_KINDS {
+        let id = format!("{kind}-own");
+        let other = format!("{kind}-other");
+        save(json!({ "id": id, "kind": kind, "secrets": { "first": "own-1", "notSeenBefore": "own-2" } }))
+            .await;
+        save(json!({ "id": other, "kind": kind, "secrets": { "first": "other-1" } })).await;
+        save(json!({ "id": id, "kind": kind, "secrets": { "first": "own-3" } })).await;
+        assert_eq!(
+            saved_secrets(&vault, &id),
+            json!({ "first": "own-3", "notSeenBefore": "own-2" })
+        );
+        assert_eq!(saved_secrets(&vault, &other), json!({ "first": "other-1" }));
+
+        let next_kind = if kind == "slack" { "discord" } else { "slack" };
+        save(json!({ "id": id, "kind": next_kind, "secrets": { "first": "own-4" } })).await;
+        assert_eq!(saved_secrets(&vault, &id), json!({ "first": "own-4" }));
+
+        save(json!({ "id": id, "label": "renamed" })).await;
+        assert_eq!(saved_secrets(&vault, &id), json!({ "first": "own-4" }));
+        save(json!({ "id": id, "kind": kind })).await;
+        assert_eq!(saved_secrets(&vault, &id), Value::Null);
+        save(json!({ "id": id, "kind": kind, "secrets": { "notSeenBefore": "own-5" } })).await;
+        assert_eq!(
+            saved_secrets(&vault, &id),
+            json!({ "notSeenBefore": "own-5" })
+        );
+    }
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn a_plain_setting_sent_outside_the_secrets_replaces_the_one_saved_inside() {
+    let root = temp_root("resave-plain");
+    let (srv, vault, data_dir) = spawn_test_server(&root, Arc::new(InMemoryKeyStore::new())).await;
+    let port = srv.port();
+    let db = DeskDb::open(&data_dir.join("agentflow.db"), None).expect("open db");
+    for (kind, name) in [
+        ("whatsapp", "phoneNumberId"),
+        ("imap_smtp", "username"),
+        ("imap_smtp", "imapHost"),
+    ] {
+        let id = format!("{kind}-{name}");
+        for (second, value) in [
+            (
+                json!({ (name): "new-1", "secrets": { "password": "p2" } }),
+                "new-1",
+            ),
+            (json!({ (name): "new-2" }), "new-2"),
+            (json!({ "config": { (name): "new-3" } }), "new-3"),
+        ] {
+            for mut body in [
+                json!({ "secrets": { (name): "old", "password": "p1", "keep": "k" } }),
+                second,
+            ] {
+                body["id"] = json!(id);
+                body["kind"] = json!(kind);
+                let (st, _, saved) =
+                    http_req(port, Method::POST, "/api/connectors", Some(body)).await;
+                assert_eq!(st, StatusCode::CREATED, "{saved}");
+            }
+            let secrets = saved_secrets(&vault, &id);
+            assert_eq!(secrets.get(name), None, "{kind} {name}");
+            assert_eq!(secrets["keep"], "k", "{kind} {name}");
+            let config: String = db
+                .with_conn(|conn| {
+                    conn.query_row(
+                        "SELECT config_json_nonsecret FROM external_connectors WHERE id = ?1",
+                        [&id],
+                        |row| row.get(0),
+                    )
+                    .map_err(Into::into)
+                })
+                .expect("config");
+            let config: Value = serde_json::from_str(&config).expect("config JSON");
+            assert_eq!(config[name], value, "{kind} {name}");
+            assert_eq!(config["configuredSecretKeys"], json!(["keep", "password"]));
+        }
+    }
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn resaving_without_a_storage_choice_keeps_the_choice_made_before() {
+    let root = temp_root("resave-storage");
+    let ks = Arc::new(InMemoryKeyStore::new());
+    let (srv, vault, data_dir) = spawn_test_server(&root, Arc::clone(&ks)).await;
+    let port = srv.port();
+    let secrets = ["plain-token-one", "plain-token-two", "plain-signing-one"];
+
+    save_channel(
+        port,
+        "slack",
+        json!({ "mode": "webhook", "botToken": secrets[0], "signingSecret": secrets[2] }),
+    )
+    .await;
+    save_channel(port, "slack", json!({ "botToken": secrets[1] })).await;
+    assert!(!data_dir.join(VAULT_FILE_NAME).exists());
+
+    save_channel(
+        port,
+        "slack",
+        json!({ "botToken": secrets[0], "persistenceMode": "remember" }),
+    )
+    .await;
+    save_channel(port, "slack", json!({ "botToken": secrets[1] })).await;
+    assert_not_on_disk(&data_dir, &secrets);
+
+    ks.set_read_failure(Some(KeyStoreError::Unavailable("locked".to_string())));
+    let on_disk = fs::read(data_dir.join(VAULT_FILE_NAME)).expect("vault file");
+    for refused in [
+        json!({ "botToken": secrets[0] }),
+        json!({ "botToken": secrets[0], "persistenceMode": "remember" }),
+    ] {
+        let (st, _, answer) = http_req(
+            port,
+            Method::PUT,
+            "/api/channels/connectors/slack",
+            Some(refused),
+        )
+        .await;
+        assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR, "{answer}");
+        assert_eq!(answer["error"]["code"], "vault_write_failed");
+        assert!(
+            secrets
+                .iter()
+                .all(|secret| !answer.to_string().contains(secret))
+        );
+        assert_eq!(saved_secrets(&vault, "slack")["botToken"], secrets[1]);
+    }
+    assert_eq!(
+        fs::read(data_dir.join(VAULT_FILE_NAME)).expect("vault file"),
+        on_disk
+    );
+    for rejected in [
+        json!({ "persistenceMode": "memory_only", "transportMode": "bogus" }),
+        json!({ "botToken": secrets[0], "persistenceMode": "memory_only", "transportMode": "bogus" }),
+    ] {
+        let (st, _, answer) = http_req(
+            port,
+            Method::PUT,
+            "/api/channels/connectors/slack",
+            Some(rejected),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{answer}");
+        assert_eq!(answer["error"]["code"], "invalid_transport_mode");
+        assert_eq!(saved_secrets(&vault, "slack")["botToken"], secrets[1]);
+        assert_eq!(
+            fs::read(data_dir.join(VAULT_FILE_NAME)).expect("vault file"),
+            on_disk
+        );
+    }
+    assert_not_on_disk(&data_dir, &secrets);
+    ks.set_read_failure(None);
+    srv.shutdown().await;
+
+    let (srv, vault, _) = spawn_test_server(&root, Arc::clone(&ks)).await;
+    assert_eq!(
+        saved_secrets(&vault, "slack"),
+        json!({ "botToken": secrets[1], "signingSecret": secrets[2] })
+    );
+    let (st, answer) = signed_webhook(srv.port(), "slack", secrets[2]).await;
+    assert_eq!(st, StatusCode::OK, "{answer}");
+    save_channel(
+        srv.port(),
+        "slack",
+        json!({ "botToken": secrets[0], "persistenceMode": "memory_only" }),
+    )
+    .await;
+    assert_eq!(
+        saved_secrets(&vault, "slack"),
+        json!({ "botToken": secrets[0], "signingSecret": secrets[2] })
+    );
+    assert!(!data_dir.join(VAULT_FILE_NAME).exists());
+
+    save_channel(
+        srv.port(),
+        "slack",
+        json!({ "botToken": secrets[0], "persistenceMode": "remember" }),
+    )
+    .await;
+    assert!(data_dir.join(VAULT_FILE_NAME).exists());
+    save_channel(
+        srv.port(),
+        "slack",
+        json!({ "persistenceMode": "memory_only" }),
+    )
+    .await;
+    assert!(!data_dir.join(VAULT_FILE_NAME).exists());
+    assert_eq!(saved_secrets(&vault, "slack")["signingSecret"], secrets[2]);
+    srv.shutdown().await;
+
+    let (srv, vault, _) = spawn_test_server(&root, ks).await;
+    assert_eq!(saved_secrets(&vault, "slack"), Value::Null);
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn a_save_that_cannot_remove_the_remembered_value_changes_nothing() {
+    let root = temp_root("forget-refused");
+    let ks = Arc::new(InMemoryKeyStore::new());
+    let (srv, vault, data_dir) = spawn_test_server(&root, Arc::clone(&ks)).await;
+    let db = DeskDb::open(&data_dir.join("agentflow.db"), None).expect("open db");
+    let row = |id: &str| -> (String, String, Option<String>, i64) {
+        db.with_conn(|conn| {
+            conn.query_row(
+                "SELECT kind, config_json_nonsecret, vault_ref, updated_at \
+                 FROM external_connectors WHERE id = ?1",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .map_err(Into::into)
+        })
+        .expect("connector row")
+    };
+    let file = || fs::read(data_dir.join(VAULT_FILE_NAME)).expect("vault file");
+    let remember = |id: &str, token: &str| {
+        json!({
+            "id": id,
+            "kind": "slack",
+            "secrets": { "botToken": token },
+            "persistenceMode": "remember",
+        })
+    };
+    let post = |port: u16, body: Value| async move {
+        let (st, _, answer) = http_req(port, Method::POST, "/api/connectors", Some(body)).await;
+        (st, answer)
+    };
+    let kept = json!({ "botToken": "kept-token-one" });
+    let port = srv.port();
+    for body in [
+        remember("first", "kept-token-one"),
+        remember("second", "kept-token-two"),
+    ] {
+        let (st, answer) = post(port, body).await;
+        assert_eq!(st, StatusCode::CREATED, "{answer}");
+    }
+    let removals = [
+        json!({ "id": "first", "persistenceMode": "memory_only" }),
+        json!({ "id": "first", "persistenceMode": "memory_only", "secrets": { "botToken": "new-token" } }),
+        json!({ "id": "first", "kind": "discord" }),
+        json!({ "id": "first", "kind": "discord", "secrets": { "botToken": "new-token" } }),
+    ];
+    let (before_file, before_row) = (file(), row("first"));
+
+    ks.set_read_failure(Some(KeyStoreError::Unavailable("locked".to_string())));
+    let replacing = json!({
+        "id": "first",
+        "kind": "discord",
+        "secrets": { "botToken": "new-token" },
+        "persistenceMode": "remember",
+    });
+    for body in removals.iter().cloned().chain([replacing]) {
+        let (st, answer) = post(port, body.clone()).await;
+        assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR, "{body} {answer}");
+        assert_eq!(answer["error"]["code"], "vault_write_failed", "{body}");
+        let message = answer["error"]["message"].as_str().expect("message");
+        assert!(message.contains("다시 저장해 주세요"), "{message}");
+        assert!(message.contains("열쇠"), "{message}");
+        assert!(!answer.to_string().contains("token"), "{answer}");
+        assert_eq!(saved_secrets(&vault, "first"), kept, "{body}");
+        assert_eq!(file(), before_file, "{body}");
+        assert_eq!(row("first"), before_row, "{body}");
+    }
+    for body in [
+        json!({ "id": "never", "kind": "slack", "secrets": { "botToken": "memory-token" } }),
+        json!({ "id": "never", "persistenceMode": "memory_only" }),
+        json!({ "id": "never", "kind": "discord" }),
+    ] {
+        let (st, answer) = post(port, body).await;
+        assert_eq!(st, StatusCode::CREATED, "{answer}");
+    }
+    assert_eq!(file(), before_file);
+    ks.set_read_failure(None);
+    srv.shutdown().await;
+
+    let (srv, vault, _) = spawn_test_server(&root, Arc::clone(&ks)).await;
+    let port = srv.port();
+    assert_eq!(saved_secrets(&vault, "first"), kept);
+    assert_eq!(file(), before_file);
+    assert_eq!(row("first"), before_row);
+
+    db.with_conn(|conn| {
+        conn.execute_batch(
+            "CREATE TRIGGER fail_conn_save BEFORE UPDATE ON external_connectors \
+             BEGIN SELECT RAISE(ABORT, 'injected_save_failure'); END;",
+        )?;
+        Ok(())
+    })
+    .expect("install save fail trigger");
+    for body in &removals {
+        let (st, answer) = post(port, body.clone()).await;
+        assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR, "{body} {answer}");
+        assert_ne!(answer["error"]["code"], "vault_write_failed", "{body}");
+        assert_eq!(saved_secrets(&vault, "first"), kept, "{body}");
+        assert_eq!(row("first"), before_row, "{body}");
+        assert_remembered_on_disk(&ks, &data_dir, "first", &kept);
+        assert_remembered_on_disk(
+            &ks,
+            &data_dir,
+            "second",
+            &json!({ "botToken": "kept-token-two" }),
+        );
+    }
+    db.with_conn(|conn| {
+        conn.execute_batch("DROP TRIGGER fail_conn_save;")?;
+        Ok(())
+    })
+    .expect("drop save fail trigger");
+
+    let (st, answer) = post(port, removals[0].clone()).await;
+    assert_eq!(st, StatusCode::CREATED, "{answer}");
+    srv.shutdown().await;
+    let (srv, vault, _) = spawn_test_server(&root, Arc::clone(&ks)).await;
+    let port = srv.port();
+    assert_eq!(saved_secrets(&vault, "first"), Value::Null);
+    assert_eq!(
+        saved_secrets(&vault, "second"),
+        json!({ "botToken": "kept-token-two" })
+    );
+
+    for body in [
+        json!({ "id": "second", "persistenceMode": "memory_only" }),
+        remember("first", "kept-token-one"),
+    ] {
+        let (st, answer) = post(port, body).await;
+        assert_eq!(st, StatusCode::CREATED, "{answer}");
+    }
+    let only = file();
+    ks.set_read_failure(Some(KeyStoreError::Unavailable("locked".to_string())));
+    db.with_conn(|conn| {
+        conn.execute_batch(
+            "CREATE TRIGGER fail_conn_save BEFORE UPDATE ON external_connectors \
+             BEGIN SELECT RAISE(ABORT, 'injected_save_failure'); END;",
+        )?;
+        Ok(())
+    })
+    .expect("install save fail trigger");
+    for body in &removals {
+        let (st, answer) = post(port, body.clone()).await;
+        assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR, "{body} {answer}");
+        assert_eq!(saved_secrets(&vault, "first"), kept, "{body}");
+        assert_eq!(file(), only, "{body}");
+    }
+    db.with_conn(|conn| {
+        conn.execute_batch("DROP TRIGGER fail_conn_save;")?;
+        Ok(())
+    })
+    .expect("drop save fail trigger");
+    ks.set_read_failure(None);
+    let (st, answer) = post(port, removals[2].clone()).await;
+    assert_eq!(st, StatusCode::CREATED, "{answer}");
+    assert_eq!(saved_secrets(&vault, "first"), Value::Null);
+    srv.shutdown().await;
+
+    let (srv, vault, _) = spawn_test_server(&root, ks).await;
+    assert_eq!(saved_secrets(&vault, "first"), Value::Null);
+    assert!(!data_dir.join(VAULT_FILE_NAME).exists());
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn assert_remembered_on_disk(
+    ks: &Arc<InMemoryKeyStore>,
+    data_dir: &Path,
+    id: &str,
+    expected: &Value,
+) {
+    let reopened = ServerVault::with_backends(
+        Some(data_dir.to_path_buf()),
+        ks.clone(),
+        Arc::new(MapEnvLookup::empty()),
+    );
+    reopened.load_persisted().expect("load vault file");
+    assert_eq!(&saved_secrets(&reopened, id), expected, "{id} on disk");
 }
