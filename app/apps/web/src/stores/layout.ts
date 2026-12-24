@@ -95,6 +95,7 @@ interface LayoutState {
    */
   childThread: { sessionId: string; threadId: string; focusItemId?: string } | null;
   sideChat: { parentSessionId: string; sessionId: string } | null;
+  sideChatOnScreen: boolean;
   expandedProjects: Record<string, boolean>;
   activeRightSessionId: string | null;
   shellSessionId: string | null;
@@ -127,6 +128,7 @@ export const useLayoutStore = create<LayoutState>()(
       rightTab: "diff",
       childThread: null,
       sideChat: null,
+      sideChatOnScreen: false,
       expandedProjects: { "p-storefront": true, "p-billing": true },
       activeRightSessionId: null,
       shellSessionId: null,
@@ -209,6 +211,7 @@ export const useLayoutStore = create<LayoutState>()(
       partialize: ({
         childThread: _c,
         sideChat: _sc,
+        sideChatOnScreen: _so,
         rightSheetOpen: _s,
         activeRightSessionId: _ar,
         shellSessionId: _ss,
