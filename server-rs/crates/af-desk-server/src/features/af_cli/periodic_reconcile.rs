@@ -16,7 +16,7 @@ const RECONCILE_ARGV: [&str; 4] = ["reconcile", "--all", "--timeout", "5"];
 const EXIT_NOTHING_LEFT: i32 = 0;
 const EXIT_WORK_REMAINS: i32 = 4;
 
-pub(crate) struct PeriodicReconcile {
+pub struct PeriodicReconcile {
     data_dir: PathBuf,
     publish_credential: Option<Arc<PublishCredentialHandle>>,
     interval: Duration,
@@ -36,7 +36,7 @@ impl PeriodicReconcile {
         }
     }
 
-    pub(crate) fn spawn(self, shutdown_rx: watch::Receiver<bool>) -> JoinHandle<()> {
+    pub fn spawn(self, shutdown_rx: watch::Receiver<bool>) -> JoinHandle<()> {
         tokio::spawn(self.run(shutdown_rx))
     }
 

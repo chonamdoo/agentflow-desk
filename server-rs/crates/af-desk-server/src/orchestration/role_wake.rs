@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use crate::event_hub::Batch4State;
 use crate::http_primitives::run_db;
 use crate::orchestration::fleet_runtime::OrchestrationRuntime;
+use crate::session_state::SessionRuntimeState;
 
 pub const MAX_TURNS_PER_USER_MESSAGE: i64 = 3;
 pub const ESTOP_ACTIVE_CODE: &str = "estop_active";
@@ -35,7 +36,7 @@ fn current_estop_epoch(db: &DeskDb, host_mode: crate::config::HostMode) -> Resul
     Ok(epoch)
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub fn authorize_role_wake(
     db: &DeskDb,
     target: RoleTarget,
@@ -138,10 +139,10 @@ pub fn authorize_session_turn_with_host_mode(
     }))
 }
 
-pub(crate) type HomeRelayFuture<'a> =
+pub type HomeRelayFuture<'a> =
     Pin<Box<dyn Future<Output = Result<WakeOutcome, (String, String)>> + Send + 'a>>;
 
-pub(crate) trait HomeWakePort: Send + Sync {
+pub trait HomeWakePort: Send + Sync {
     fn orchestration(&self) -> &OrchestrationRuntime;
     fn session_lock(&self, session_id: &str) -> Arc<tokio::sync::Mutex<()>>;
     fn relay_to_pm<'a>(
@@ -153,21 +154,26 @@ pub(crate) trait HomeWakePort: Send + Sync {
     ) -> HomeRelayFuture<'a>;
 }
 
-pub(crate) trait SessionInboxHost {
+pub type InboxDeliveryFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<Value, (String, String)>> + Send + 'a>>;
+
+pub trait SessionInboxHost: Send + Sync {
     fn home_wake_port(
         &self,
+        state: &Arc<SessionRuntimeState>,
         db: &Arc<DeskDb>,
         realtime: &Arc<Batch4State>,
         data_dir: &Path,
     ) -> Box<dyn HomeWakePort>;
-    fn deliver_user_message(
-        &self,
-        db: &Arc<DeskDb>,
-        realtime: &Arc<Batch4State>,
-        data_dir: &Path,
-        session_id: &str,
-        message: &str,
-    ) -> impl Future<Output = Result<Value, (String, String)>> + Send;
+    fn deliver_user_message<'a>(
+        &'a self,
+        state: &'a Arc<SessionRuntimeState>,
+        db: &'a Arc<DeskDb>,
+        realtime: &'a Arc<Batch4State>,
+        data_dir: &'a Path,
+        session_id: &'a str,
+        message: &'a str,
+    ) -> InboxDeliveryFuture<'a>;
 }
 
 pub trait RoleWakePort {
@@ -243,7 +249,7 @@ pub async fn wake_role<P: RoleWakePort + Sync>(
     deliver_granted_role(port, db, session_id, grant, body).await
 }
 
-pub(crate) async fn relay_to_existing_pm<P: RoleWakePort + Sync>(
+pub async fn relay_to_existing_pm<P: RoleWakePort + Sync>(
     port: &P,
     db: &Arc<DeskDb>,
     parent: &TurnWake,

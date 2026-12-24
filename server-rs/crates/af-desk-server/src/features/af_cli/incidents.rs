@@ -1234,8 +1234,8 @@ fn read_json_object_file_strict(
     }
 }
 
-#[cfg(test)]
-pub(crate) fn read_incidents_store(data_dir: &Path) -> Value {
+#[cfg(any(test, feature = "test-support"))]
+pub fn read_incidents_store(data_dir: &Path) -> Value {
     load_incidents_store_strict(data_dir).unwrap_or_else(|_| empty_incidents_store())
 }
 
@@ -2961,8 +2961,8 @@ fn evaluate_reopen_decision(
     Ok((decision, provenance, proposal))
 }
 
-#[cfg(test)]
-pub(crate) fn execute_incident_action(
+#[cfg(any(test, feature = "test-support"))]
+pub fn execute_incident_action(
     data_dir: &Path,
     actor: &str,
     host_mode: HostMode,

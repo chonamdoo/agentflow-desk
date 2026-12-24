@@ -82,7 +82,7 @@ fn phone_access(actor: &str, method: &Method, route: &str) -> Option<PhoneAccess
     }
 }
 
-pub(crate) async fn refuse_phone_outside_project(
+pub async fn refuse_phone_outside_project(
     project: &str,
     ctx: &AfHttpContext<'_>,
 ) -> Option<Response<Full<Bytes>>> {
@@ -99,7 +99,7 @@ pub(crate) async fn refuse_phone_outside_project(
         .map(|refusal| *refusal)
 }
 
-pub(crate) async fn refuse(
+pub async fn refuse(
     method: &Method,
     path: &str,
     ctx: &AfHttpContext<'_>,
@@ -114,7 +114,7 @@ pub(crate) async fn refuse(
         .map(|refusal| *refusal)
 }
 
-pub(crate) async fn refuse_new_project(ctx: &AfHttpContext<'_>) -> Option<Response<Full<Bytes>>> {
+pub async fn refuse_new_project(ctx: &AfHttpContext<'_>) -> Option<Response<Full<Bytes>>> {
     check_phone(PhoneAccess::AddProject, "project-add", &Value::Null, ctx)
         .await
         .err()
@@ -278,7 +278,7 @@ async fn require_allowed(
     }
 }
 
-pub(crate) fn project_forbidden(ctx: &AfHttpContext<'_>) -> Refusal {
+pub fn project_forbidden(ctx: &AfHttpContext<'_>) -> Refusal {
     error(
         StatusCode::FORBIDDEN,
         "project_forbidden",

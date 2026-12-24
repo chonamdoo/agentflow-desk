@@ -266,7 +266,7 @@ impl Drop for RefreshGuard {
     }
 }
 
-pub(crate) struct AfCliCapabilityProbe {
+pub struct AfCliCapabilityProbe {
     data_dir: Option<PathBuf>,
     publish_isolation: bool,
     runner: Arc<dyn AfProbeRunner>,
@@ -311,7 +311,7 @@ impl AfCliCapabilityProbe {
         }
     }
 
-    pub(crate) fn with_publish_isolation(mut self, active: bool) -> Self {
+    pub fn with_publish_isolation(mut self, active: bool) -> Self {
         self.publish_isolation = active;
         self
     }
@@ -352,7 +352,7 @@ impl AfCliCapabilityProbe {
         Some(entry.caps.clone())
     }
 
-    pub(crate) fn cached_summary(self: &Arc<Self>) -> Option<AfCliCapabilitySummary> {
+    pub fn cached_summary(self: &Arc<Self>) -> Option<AfCliCapabilitySummary> {
         let summary = self.cached_capabilities().map(|caps| caps.summary());
         if summary.is_none() {
             self.spawn_refresh();
@@ -360,7 +360,7 @@ impl AfCliCapabilityProbe {
         summary
     }
 
-    pub(crate) fn spawn_refresh(self: &Arc<Self>) {
+    pub fn spawn_refresh(self: &Arc<Self>) {
         let Some(data_dir) = self.data_dir.clone() else {
             return;
         };

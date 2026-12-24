@@ -1930,7 +1930,7 @@ fn hold_mode_flag(body: &Value) -> Option<&'static str> {
     }
 }
 
-pub(crate) fn parse_project_add_registration(stdout: &str) -> Option<Value> {
+pub fn parse_project_add_registration(stdout: &str) -> Option<Value> {
     let val = serde_json::from_str::<Value>(stdout.trim()).ok()?;
     let proj = val.get("project")?;
     let id = proj.get("id").and_then(Value::as_str)?.trim();
@@ -3707,7 +3707,7 @@ fn non_empty_trimmed_opt(raw: &str) -> Option<String> {
     }
 }
 
-pub(crate) fn project_add_invoke_error_payload(
+pub fn project_add_invoke_error_payload(
     err: &AfInvokeError,
     data_dir: &Path,
 ) -> (StatusCode, Value) {
@@ -3773,7 +3773,7 @@ fn extract_project_add_prefixed_refusal(stderr: &str, code: &str) -> Option<Opti
     })
 }
 
-pub(crate) fn classify_project_add_refusal(
+pub fn classify_project_add_refusal(
     out: &AfInvokeResult,
 ) -> Option<(StatusCode, &'static str, String, Value)> {
     if out.timed_out {

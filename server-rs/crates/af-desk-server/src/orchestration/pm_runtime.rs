@@ -679,6 +679,7 @@ pub struct DeskPmBackend {
     data_dir: PathBuf,
     project_id: String,
     session_id: Option<String>,
+    inbox: &'static dyn SessionInboxHost,
 }
 
 fn validated_dispatch_task<'a>(
@@ -741,8 +742,10 @@ impl DeskPmBackend {
         data_dir: PathBuf,
         project_id: String,
         session_id: impl Into<Option<String>>,
+        inbox: &'static dyn SessionInboxHost,
     ) -> Self {
         Self {
+            inbox,
             db,
             state,
             realtime,
@@ -2348,8 +2351,9 @@ impl DeskPmBackend {
                         "a PM turn cannot message its own session",
                     ));
                 }
-                self.state
+                self.inbox
                     .deliver_user_message(
+                        &self.state,
                         &self.db,
                         &self.realtime,
                         &self.data_dir,
@@ -2767,27 +2771,13 @@ impl PmTurnHandle for PmTurnMcp {
     }
 }
 
-pub fn start_boxed_pm_turn<'a>(
-    state: &'a Arc<SessionRuntimeState>,
-    db: &'a Arc<DeskDb>,
-    realtime: &'a Arc<Batch4State>,
-    data_dir: &'a Path,
-    spec: PmTurnSpec<'a>,
-) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<Box<dyn PmTurnHandle>>> + Send + 'a>>
-{
-    Box::pin(async move {
-        start_pm_turn_mcp(db, state, realtime, data_dir, spec)
-            .await
-            .map(|turn| Box::new(turn) as Box<dyn PmTurnHandle>)
-    })
-}
-
 pub async fn start_pm_turn_mcp(
     db: &Arc<DeskDb>,
     state: &Arc<SessionRuntimeState>,
     realtime: &Arc<Batch4State>,
     data_dir: &Path,
     spec: PmTurnSpec<'_>,
+    inbox: &'static dyn SessionInboxHost,
 ) -> Option<PmTurnMcp> {
     let PmTurnSpec {
         session,
@@ -2817,6 +2807,7 @@ pub async fn start_pm_turn_mcp(
         data_dir.to_path_buf(),
         project_id.clone(),
         session.id.clone(),
+        inbox,
     ));
     let turn = PmMcpTurn {
         grant,
@@ -2830,8 +2821,11 @@ pub async fn start_pm_turn_mcp(
     let handle = match target {
         RoleTarget::Pm(_) => start_pm_mcp_server(turn).await,
         RoleTarget::Orchestrator => {
-            super::pm_mcp::start_home_mcp_server(turn, state.home_wake_port(db, realtime, data_dir))
-                .await
+            super::pm_mcp::start_home_mcp_server(
+                turn,
+                inbox.home_wake_port(state, db, realtime, data_dir),
+            )
+            .await
         }
     }
     .ok()?;
@@ -3584,6 +3578,32 @@ mod tests {
         serde_json::from_slice(&raw).expect("json")
     }
 
+    struct UnusedInbox;
+
+    impl SessionInboxHost for UnusedInbox {
+        fn home_wake_port(
+            &self,
+            _state: &Arc<SessionRuntimeState>,
+            _db: &Arc<DeskDb>,
+            _realtime: &Arc<Batch4State>,
+            _data_dir: &Path,
+        ) -> Box<dyn crate::orchestration::role_wake::HomeWakePort> {
+            unreachable!("a PM turn does not open the home wake port")
+        }
+
+        fn deliver_user_message<'a>(
+            &'a self,
+            _state: &'a Arc<SessionRuntimeState>,
+            _db: &'a Arc<DeskDb>,
+            _realtime: &'a Arc<Batch4State>,
+            _data_dir: &'a Path,
+            _session_id: &'a str,
+            _message: &'a str,
+        ) -> crate::orchestration::role_wake::InboxDeliveryFuture<'a> {
+            unreachable!("this test does not deliver messages")
+        }
+    }
+
     #[tokio::test]
     async fn pm_turn_serves_only_the_grant_delivered_with_the_turn() {
         use super::super::role_wake::{WakeOrigin, WakeProvenance, authorize_role_wake};
@@ -3614,6 +3634,7 @@ mod tests {
                         provider: SupportedProvider::Codex,
                         read_budget: SharedReadBudget::default_turn(),
                     },
+                    &UnusedInbox,
                 )
                 .await
             }

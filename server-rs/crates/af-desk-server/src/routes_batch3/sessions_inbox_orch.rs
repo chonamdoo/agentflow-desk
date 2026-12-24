@@ -1539,31 +1539,64 @@ impl HomeWakePort for EnvRoleWakePort {
     }
 }
 
-impl SessionInboxHost for Arc<crate::session_state::SessionRuntimeState> {
+pub(crate) struct RouteSessionInbox;
+
+impl SessionInboxHost for RouteSessionInbox {
     fn home_wake_port(
         &self,
+        state: &Arc<crate::session_state::SessionRuntimeState>,
         db: &Arc<DeskDb>,
         realtime: &Arc<Batch4State>,
         data_dir: &Path,
     ) -> Box<dyn HomeWakePort> {
         Box::new(EnvRoleWakePort {
             db: Arc::clone(db),
-            state: Arc::clone(self),
+            state: Arc::clone(state),
             realtime: Arc::clone(realtime),
             data_dir: data_dir.to_owned(),
         })
     }
 
-    async fn deliver_user_message(
-        &self,
-        db: &Arc<DeskDb>,
-        realtime: &Arc<Batch4State>,
-        data_dir: &Path,
-        session_id: &str,
-        message: &str,
-    ) -> Result<Value, (String, String)> {
-        deliver_user_message_to_session(db, self, realtime, data_dir, session_id, message).await
+    fn deliver_user_message<'a>(
+        &'a self,
+        state: &'a Arc<crate::session_state::SessionRuntimeState>,
+        db: &'a Arc<DeskDb>,
+        realtime: &'a Arc<Batch4State>,
+        data_dir: &'a Path,
+        session_id: &'a str,
+        message: &'a str,
+    ) -> crate::orchestration::role_wake::InboxDeliveryFuture<'a> {
+        Box::pin(deliver_user_message_to_session(
+            db, state, realtime, data_dir, session_id, message,
+        ))
     }
+}
+
+pub fn start_boxed_pm_turn<'a>(
+    state: &'a Arc<crate::session_state::SessionRuntimeState>,
+    db: &'a Arc<DeskDb>,
+    realtime: &'a Arc<Batch4State>,
+    data_dir: &'a Path,
+    spec: crate::role_turn_types::PmTurnSpec<'a>,
+) -> std::pin::Pin<
+    Box<
+        dyn std::future::Future<Output = Option<Box<dyn crate::session_runner::PmTurnHandle>>>
+            + Send
+            + 'a,
+    >,
+> {
+    Box::pin(async move {
+        crate::orchestration::pm_runtime::start_pm_turn_mcp(
+            db,
+            state,
+            realtime,
+            data_dir,
+            spec,
+            &RouteSessionInbox,
+        )
+        .await
+        .map(|turn| Box::new(turn) as Box<dyn crate::session_runner::PmTurnHandle>)
+    })
 }
 
 impl RoleWakePort for EnvRoleWakePort {
@@ -2058,6 +2091,7 @@ pub async fn handle(
                     ctx.data_dir.to_owned(),
                     id,
                     None,
+                    &RouteSessionInbox,
                 );
                 let state_filter = (filter != "all").then(|| filter.to_string());
                 let listed = tokio::spawn(async move {
@@ -2154,6 +2188,7 @@ pub async fn handle(
             ctx.data_dir.to_owned(),
             id,
             None,
+            &RouteSessionInbox,
         );
         let batch_id = batch.to_string();
         let outcome = tokio::spawn(async move {
@@ -2206,6 +2241,7 @@ pub async fn handle(
             ctx.data_dir.to_owned(),
             id,
             None,
+            &RouteSessionInbox,
         );
         let batch_id = batch.to_string();
         let detail = tokio::spawn(async move { backend.inspect_batch(batch_id).await })
@@ -2263,6 +2299,7 @@ pub async fn handle(
             ctx.data_dir.to_owned(),
             id,
             None,
+            &RouteSessionInbox,
         );
         let batch_id = batch.to_string();
         let outcome = tokio::spawn(async move {
@@ -2338,6 +2375,7 @@ pub async fn handle(
             ctx.data_dir.to_owned(),
             id,
             None,
+            &RouteSessionInbox,
         );
         let batch_id = batch.to_string();
         let decision =

@@ -551,7 +551,7 @@ impl FactorySupervisor {
             .unwrap_or_else(|p| p.into_inner()) = attach;
     }
 
-    pub(crate) fn set_utility_executor(
+    pub fn set_utility_executor(
         &self,
         exec: Option<Arc<dyn crate::utility_model::UtilityModelExecutor>>,
     ) {

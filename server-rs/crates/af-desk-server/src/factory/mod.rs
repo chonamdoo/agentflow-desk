@@ -135,7 +135,7 @@ fn vision_policy_error_response(
     ctx.err(status, code, &err.to_string())
 }
 
-pub(crate) fn limits_writer(actor: &str, supervisor: Option<&FactorySupervisor>) -> LimitsWriter {
+pub fn limits_writer(actor: &str, supervisor: Option<&FactorySupervisor>) -> LimitsWriter {
     let watch_unavailable = match supervisor {
         Some(supervisor) => supervisor.post_merge_watch_unavailable(),
         None => match loop_task::post_merge_watch::capability_state() {

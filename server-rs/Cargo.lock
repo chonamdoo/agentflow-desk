@@ -117,6 +117,36 @@ dependencies = [
 ]
 
 [[package]]
+name = "af-desk-factory"
+version = "0.1.0"
+dependencies = [
+ "af-adr-lint",
+ "af-desk-db",
+ "af-desk-sessions",
+ "af-factory-core",
+ "af-policy",
+ "af-protocol",
+ "af-redact",
+ "af-review-gate",
+ "af-skill-bundle",
+ "af-tamper-verdict",
+ "bytes",
+ "chrono",
+ "futures-util",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "libc",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "af-desk-providers"
 version = "0.1.0"
 dependencies = [
@@ -153,7 +183,7 @@ dependencies = [
  "af-adr-lint",
  "af-arch-lint",
  "af-desk-db",
- "af-desk-sessions",
+ "af-desk-factory",
  "af-factory-core",
  "af-journey-runner",
  "af-policy",

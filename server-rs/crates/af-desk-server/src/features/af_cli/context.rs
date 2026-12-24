@@ -49,7 +49,7 @@ pub struct AfHttpContext<'a> {
     pub attach_view: Option<Arc<dyn AttachViewSource>>,
     pub af_attach: Option<Arc<AfAttachSupervisor>>,
     pub af_projector: Option<Arc<AfProjector>>,
-    pub(crate) af_cli_probe: Option<Arc<AfCliCapabilityProbe>>,
+    pub af_cli_probe: Option<Arc<AfCliCapabilityProbe>>,
     pub publish_credential: Option<Arc<PublishCredentialHandle>>,
     pub csp_host: Option<&'a str>,
     pub skip_csp: bool,
