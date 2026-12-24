@@ -433,11 +433,7 @@ async fn an_emergency_stop_refuses_send_now_and_keeps_the_message() {
     harness.shutdown().await;
 }
 
-#[tokio::test]
-async fn a_phone_deletes_and_sends_what_a_person_sent_in_a_project_it_may_use() {
-    let harness = SandboxHarness::start("phone-queue").await;
-    let db = open_db(&harness);
-    let sid = start_held(&harness, SupportedProvider::ALL[0]).await;
+async fn two_projects(harness: &SandboxHarness) -> Vec<String> {
     let mut projects = Vec::new();
     for name in ["mine", "other"] {
         let dir = harness.root.join(name);
@@ -452,6 +448,73 @@ async fn a_phone_deletes_and_sends_what_a_person_sent_in_a_project_it_may_use() 
         assert!(status.is_success(), "{made}");
         projects.push(made["project"]["id"].as_str().expect("id").to_string());
     }
+    projects
+}
+
+#[tokio::test]
+async fn a_project_limited_phone_is_told_owner_required_only_for_a_chat_it_can_read() {
+    let harness = SandboxHarness::start("phone-projectless").await;
+    let db = open_db(&harness);
+    let sid = start_held(&harness, SupportedProvider::ALL[0]).await;
+    let projects = two_projects(&harness).await;
+    let limited = phone(&harness, "mobile:standard", &[&projects[0]]).await;
+    let chosen = waiting_path(&harness, &sid, "three").await;
+    let before = waiting(&harness, &sid).await;
+    let session = format!("/api/sessions/{sid}");
+    let readable = (StatusCode::FORBIDDEN, "owner_required");
+    let unseen = (StatusCode::NOT_FOUND, "session_not_found");
+    for (role, af_run, project, (denied, code)) in [
+        ("orchestrator", None, None, readable),
+        ("worker", Some("run-1"), None, readable),
+        ("worker", None, None, readable),
+        ("orchestrator", None, Some(&projects[1]), unseen),
+        ("worker", Some("run-1"), Some(&projects[1]), unseen),
+        ("worker", None, Some(&projects[1]), unseen),
+    ] {
+        let kind = format!("{role} {af_run:?} {project:?}");
+        db.with_conn(|conn| {
+            let changed = conn.execute(
+                "UPDATE sessions SET role = ?2, af_run = ?3, project_id = ?4 WHERE id = ?1",
+                (&sid, role, af_run, project),
+            )?;
+            assert_eq!(changed, 1);
+            Ok(())
+        })
+        .expect("session kind");
+        let (status, read) = call_as(&harness, &limited, Method::GET, &session, json!({})).await;
+        assert_eq!(
+            status == StatusCode::OK,
+            denied == StatusCode::FORBIDDEN,
+            "{kind}: {read}"
+        );
+        for (method, path) in [
+            (Method::PATCH, chosen.clone()),
+            (Method::DELETE, chosen.clone()),
+            (Method::POST, format!("{chosen}/send-now")),
+        ] {
+            for (path, (denied, code)) in [
+                (path.replace(&sid, MISSING_SESSION), unseen),
+                (path, (denied, code)),
+            ] {
+                let body = json!({ "text": "changed" });
+                let (status, refused) =
+                    call_as(&harness, &limited, method.clone(), &path, body).await;
+                assert_eq!(status, denied, "{kind} {method} {path}: {refused}");
+                assert_eq!(refused["error"]["code"], code, "{kind} {method} {path}");
+            }
+        }
+        assert_eq!(waiting(&harness, &sid).await, before, "{kind}");
+    }
+    assert_eq!(calls(&harness), 1);
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_phone_deletes_and_sends_what_a_person_sent_in_a_project_it_may_use() {
+    let harness = SandboxHarness::start("phone-queue").await;
+    let db = open_db(&harness);
+    let sid = start_held(&harness, SupportedProvider::ALL[0]).await;
+    let projects = two_projects(&harness).await;
     db.with_conn(|conn| {
         conn.execute(
             "UPDATE sessions SET project_id = ?1 WHERE id = ?2",

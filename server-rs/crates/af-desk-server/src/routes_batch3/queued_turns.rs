@@ -123,14 +123,16 @@ async fn refuse_unless_owner_or_phone(
             scope,
             crate::approved_recall::RecallProjectScope::Projects(_)
         );
+        let owners_only = restricted && session.project_id.is_none();
         let allowed = match session.project_id {
             Some(project) => scope.project_filter(db)?(&project),
-            None => !restricted,
+            None => scope.allows_projectless(),
         };
         let from_a_person = crate::policy_shadow::waiting_message_sender_db(db, &sid, &turn_id)
             .is_some_and(|sender| sender.attended);
         let waits = db.is_session_turn_queued(&sid, &turn_id)?;
-        Ok((allowed, conversation && (from_a_person || !waits)))
+        let may_change = conversation && !owners_only && (from_a_person || !waits);
+        Ok((allowed, may_change))
     })
     .await;
     match checked {
