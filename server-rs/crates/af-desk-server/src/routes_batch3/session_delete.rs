@@ -9,6 +9,7 @@ use serde_json::json;
 use crate::agent_instructions::session_skill_receipts_path;
 use crate::chat_attachments::session_attachments_dir_if_exists;
 use crate::event_hub::sync_db_events_and_notify;
+use crate::orchestration::pm_work_view::{DeleteHold, WorkSnapshot};
 use crate::routes_batch1::{db_error_response, run_db};
 use crate::routes_batch3::Batch3Context;
 use crate::routes_wave0::json_response_opts;
@@ -37,7 +38,7 @@ pub(super) async fn handle_delete_session(
         return db_error_response(
             DbError::Conflict {
                 code: "session_busy",
-                message: "Stop the running turn first".to_string(),
+                message: "답하는 중이에요. 멈춘 뒤 지울 수 있어요".to_string(),
             },
             &b1,
         );
@@ -46,16 +47,34 @@ pub(super) async fn handle_delete_session(
         return db_error_response(
             DbError::Conflict {
                 code: "session_has_open_terminal",
-                message: "Close the terminal of this conversation first".to_string(),
+                message: "이 대화의 터미널이 열려 있어요. 닫은 뒤 지울 수 있어요".to_string(),
             },
             &b1,
         );
     }
-    if let Some(reply) = super::work_tasks::refuse_delete_with_open_work(&session_id, ctx).await {
-        return reply;
-    }
+    let runs = match super::work_tasks::run_facts_for_delete(&session_id, ctx).await {
+        Ok(runs) => runs,
+        Err(err) => return db_error_response(err, &b1),
+    };
     let id = session_id.clone();
-    match run_db(ctx.db, move |db| db.delete_session(&id)).await {
+    let deleted = run_db(ctx.db, move |db| {
+        db.delete_session(&id, move |work| {
+            let hold = WorkSnapshot::for_delete(work.tasks, runs, work.estop, work.estop_epoch)
+                .delete_hold(work.own_task.as_deref())?;
+            Some(match hold {
+                DeleteHold::Answer => (
+                    "session_has_open_work",
+                    "끝나지 않은 작업이 있어 지울 수 없어요. 결과를 승인해 끝내면 지울 수 있어요. 지금은 보관할 수 있어요.",
+                ),
+                DeleteHold::Run => (
+                    "session_has_running_work",
+                    "실행 중인 작업이 있어 지울 수 없어요. 작업을 멈추거나 끝낸 뒤 지울 수 있어요.",
+                ),
+            })
+        })
+    })
+    .await;
+    match deleted {
         Ok(deleted) => {
             ctx.state.clear_queued_turn_wakes(&session_id);
             remove_deleted_session_files(ctx.data_dir, &session_id);
