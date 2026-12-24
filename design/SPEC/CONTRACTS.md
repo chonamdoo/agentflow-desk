@@ -1179,6 +1179,9 @@ PM과 Orchestrator의 턴을 시작시키는 호스트 함수는 **하나**다(`
   - **작업 흐름 고르기 (#2874, 2026-12-23).** `start_session`은 `composition`을 선택으로 받는다. 값은 `GET /api/af/compositions`가 주는 `selector`이고, 내장 흐름과 사용자가 만든 흐름을 똑같이 다룬다. 값이 없으면 지금과 같은 인자로 시작한다.
     - 호스트는 슬라이스를 만들기 전에 그 프로젝트의 목록과 같은 검사로 확인한다. 없으면 `composition_not_found`, 쓸 수 없으면 `composition_invalid`, 관리형 시작에서만 되는 흐름이면 `composition_needs_managed`이고 쓰기 0, 시작 0이다.
     - 고를 수 있는 목록은 `get_project_status`에 `filter: "workflow"`를 주어 읽는다. 도구 수 5개는 그대로다. 다른 조회의 결과는 바뀌지 않는다.
+    - `plan_slices`가 받은 흐름은 `{selector, label, disposition, sha256}`으로 계획 본문에 저장하고 `plan_sha`에 포함한다. 승인 카드는 이 값을 표시한다. 승인할 때와 시작 직전에 파일의 `sha256`이 다르면 `composition_changed`이고 시작 0이다.
+    - 흐름이 든 계획은 승인 요청에 `compositionsShown: true`가 없으면 `composition_not_shown`이고 승인되지 않는다. 앱은 승인 카드에 그 계획의 흐름을 보여 줄 때만 이 값을 보낸다. 흐름이 없는 계획의 승인 요청은 전과 같다.
+    - 흐름은 조각마다 고른다. 고르지 않은 조각은 계획 본문에 `composition`이 없고 `plan_sha`가 전과 같다. 승인이 `409 composition_changed`면 계획은 승인되지 않고 남는다. 수정(`PATCH`)에서 `composition`을 보내지 않은 조각은 지금 값을 그대로 두고, `null`은 값을 지우고, `selector`는 지금 파일 내용으로 다시 묶는다. 다시 시도도 시작하기 전에 같은 `sha256`을 확인한다.
   - **정직한 4-힌트 `annotations`:** 읽기 2종(`get_project_status`, `read_worker_digest`)은 `readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false`, 쓰기 3종(`start_session`, `message_session`, `plan_slices`)은 `readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false`를 선언한다.
   - **단일 봉투 및 이중 응답:** 모든 도구 응답은 `{schema, ok, error, data}` 단일 봉투를 사용하며 `structuredContent`와 `content[0].text`를 함께 반환한다.
   - **Class A 호스트 브리지 7대 가드:** (1) `127.0.0.1` 루프백 전용 + 턴별 Bearer 토큰 상수 시간 대조·`Host` 검증·`Origin` 거절, (2) `accept()` 동시 연결 세마포어 상한 `>= 32` 및 요청 본문·읽기 기한 제한, (3) `provenance == user`와 `user_turn_id` 결속(단계 ③ `K=1` 단일 슬라이스 즉시 슬롯; 비사용자 턴 및 `message_pm` 연쇄 시작 차단), (4) 단계 ④(`K >= 2`) `plan_slices` 보호 경로·`frozen[]`·`ACTIVE` 임대 교집합 차단 및 사람 승인 CAS(`plan_sha`) 선행, (5) `start_attempted=1` 선영속 + `estop_epoch` 재확인 및 취소된 카드/origin 재기동·메시지(`409`) 차단, (6) `af` 호출은 §7.1 단일 호출기(`cli.rs`)만 경유하며 카드 고정 `(provider, model, effort)` 임의 대체 금지, (7) 출력 `af-redact` 마스킹 후 바이트 상한 `<= 4,096 B` 강제(`read_worker_digest`는 `[에이전트 보고(미검증)]` 표식 포함).
@@ -4375,6 +4378,10 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 ### 2026-12-23 · #2738 로그인 실패 뒤 새 대화로 보내는 이전 내용
 
 `§26.7`의 "동시 실행·외부 변경 차단"에 로그인 실패 뒤의 규칙을 더했다. 로그인이 한 번 실패하면 서버는 기존 대화를 재개하지 않는데, 이때 이전 내용까지 빠져 같은 계정으로 다시 로그인한 사용자도 맥락을 잃었다. 비교할 신원 값이 없으면 다른 계정으로 로그인했어도 이전 내용이 간다. 프로바이더가 신원 값을 주지 않는 경우는 소유자가 2026-12-23에 승인했고([기록](https://github.com/chonamdoo/agentflow-desk/issues/2738#issuecomment-7976440293)), 서버를 다시 켜서 기록이 없는 경우는 PM이 2026-12-23에 확인했다. 구현은 `#2886`이다. 계정 전환, 인용, 자동 압축, 봇의 일반적인 다음 말이 이전 내용을 보내는 동작은 이 결정에 들어가지 않는다. `retryPrompt`·`lastPrompt` 금지도 그대로다.
+
+### 2026-12-23 · #2874 PM의 병렬 계획에 작업 흐름을 담는 계약
+
+`§18.4`의 `plan_slices`에 조각마다 고르는 `composition`을 더했다. 근거는 PM 승인(2026-12-23)이다: PM이 작업 흐름을 고르고, 사용자가 만든 흐름도 포함한다. 고른 흐름은 파일의 `sha256`과 함께 계획 본문과 `plan_sha`에 들어가고, 웹과 Mac의 승인 카드가 그 이름을 보인다. 승인할 때와 각 작업을 시작하기 직전에 `sha256`을 다시 확인하고, 다르면 `composition_changed`로 시작하지 않는다. 흐름을 보여 주지 못하는 옛 앱은 흐름이 든 계획을 승인할 수 없다(소유자 승인, 2026-12-23): 승인 요청에 `compositionsShown: true`가 없으면 `composition_not_shown`이다. 흐름을 고르지 않은 계획의 본문, `plan_sha`, 승인 요청과 `af`로 가는 인자는 전과 같다. 도구 수, 권한, `af` 동사와 판은 바뀌지 않는다. 영향 범위는 `af-desk-server`, 웹과 Mac 앱이다.
 
 ### 2026-12-23 · #2874 PM이 작업을 시작할 때 작업 흐름을 고르는 계약
 

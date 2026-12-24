@@ -1,0 +1,79 @@
+[
+  {
+    "name": "team pin",
+    "exitCode": 2,
+    "stdout": "{\"refused\":\"composition_conflicts_team_pin\",\"message\":\"the team pins core-stage1@1 (.agent-flow/team.yaml composition) and the team pin wins; --composition asked for bugfix@1 (start without --composition, or with --composition core-stage1@1) — nothing was written\",\"team_pin\":{\"label\":\"core-stage1@1\",\"routable\":true}}\n",
+    "stderr": "af: start: the team pins core-stage1@1 (.agent-flow/team.yaml composition) and the team pin wins; --composition asked for bugfix@1 (start without --composition, or with --composition core-stage1@1) — nothing was written\n",
+    "shows": "이 프로젝트는 팀이 core-stage1@1 흐름을 쓰도록 정해 두었습니다. 그 흐름을 고르거나 .agent-flow/team.yaml의 composition을 바꿔 주세요."
+  },
+  {
+    "name": "team pin to a file",
+    "exitCode": 2,
+    "stdout": "{\"refused\":\"composition_conflicts_team_pin\",\"message\":\"the team pins the graph at .agent-flow/compositions/team.yaml (.agent-flow/team.yaml composition) and the team pin wins; --composition asked for bugfix@1 (af start does not run a path-pinned team graph yet: change or remove `composition` in .agent-flow/team.yaml to start a kit graph) — nothing was written\",\"team_pin\":{\"label\":\"the graph at .agent-flow/compositions/team.yaml\",\"routable\":false}}\n",
+    "stderr": "af: start: the team pins the graph at .agent-flow/compositions/team.yaml (.agent-flow/team.yaml composition) and the team pin wins; --composition asked for bugfix@1 (af start does not run a path-pinned team graph yet: change or remove `composition` in .agent-flow/team.yaml to start a kit graph) — nothing was written\n",
+    "shows": "팀이 정해 둔 흐름 파일은 아직 실행할 수 없습니다. .agent-flow/team.yaml의 composition을 바꾸거나 지워 주세요."
+  },
+  {
+    "name": "team pin with withheld details",
+    "exitCode": 2,
+    "stdout": "{\"refused\":\"composition_conflicts_team_pin\",\"message\":\"the team pin conflicts with the requested flow; a value in the report is secret-shaped, so its details are withheld — nothing was written\\nfix the secret-shaped value in the repository or declaration and start again\"}\n",
+    "stderr": "af: start: the team pin conflicts with the requested flow; a value in the report is secret-shaped, so its details are withheld — nothing was written\nfix the secret-shaped value in the repository or declaration and start again\n",
+    "shows": "이 프로젝트는 팀이 쓸 흐름을 정해 두었습니다. .agent-flow/team.yaml의 composition을 확인해 주세요."
+  },
+  {
+    "name": "managed only",
+    "exitCode": 2,
+    "stdout": "{\"refused\":\"managed_required\",\"message\":\"parallel@1 runs its branches as managed workers only: start it with --managed — nothing was written\"}\n",
+    "stderr": "af: start: parallel@1 runs its branches as managed workers only: start it with --managed — nothing was written\n",
+    "shows": "이 작업 흐름은 관리 모드로만 시작할 수 있습니다. 관리 모드를 쓸 수 없으면 다른 흐름을 골라 주세요."
+  },
+  {
+    "name": "unknown workflow",
+    "exitCode": 2,
+    "stdout": "{\"refused\":\"unknown_composition\",\"message\":\"no composition \\\"gone\\\"\",\"available\":[\"bugfix\",\"core-stage1\"]}\n",
+    "stderr": "af: start: no composition \"gone\"\n",
+    "shows": "고른 작업 흐름을 찾지 못했습니다. 작업 흐름을 다시 골라 주세요."
+  },
+  {
+    "name": "uncommitted changes",
+    "exitCode": 2,
+    "stdout": "{\"refused\":\"dirty_leader\",\"message\":\"the leader has uncommitted changes (src/a.rs); commit or stash them, or pass --allow-dirty\"}\n",
+    "stderr": "af: start: the leader has uncommitted changes (src/a.rs); commit or stash them, or pass --allow-dirty\n",
+    "shows": "프로젝트에 커밋하지 않은 변경이 있어 시작하지 않았습니다. 커밋한 뒤 다시 시작해 주세요."
+  },
+  {
+    "name": "no branch",
+    "exitCode": 2,
+    "stdout": "{\"refused\":\"detached_head\",\"message\":\"the checkout has a detached HEAD; check out a branch first\"}\n",
+    "stderr": "af: start: the checkout has a detached HEAD; check out a branch first\n",
+    "shows": "프로젝트가 브랜치를 쓰고 있지 않습니다. 브랜치로 바꾼 뒤 다시 시작해 주세요."
+  },
+  {
+    "name": "on hold",
+    "exitCode": 2,
+    "stdout": "{\"refused\":\"on_hold\",\"message\":\"the repository is on hold\"}\n",
+    "stderr": "af: on_hold: the repository is on hold\n",
+    "shows": "작업이 멈춰 있어 새로 시작할 수 없습니다. 멈춤을 푼 뒤 다시 시작해 주세요."
+  },
+  {
+    "name": "at capacity",
+    "exitCode": 2,
+    "stdout": "{\"refused\":\"at_capacity\",\"message\":\"project is at live run capacity (3/3)\"}\n",
+    "stderr": "af: at_capacity: project is at live run capacity (3/3)\n",
+    "shows": "동시에 실행할 수 있는 작업 수를 모두 쓰고 있습니다. 실행 중인 작업이 끝난 뒤 다시 시작해 주세요."
+  },
+  {
+    "name": "a reason the app does not know",
+    "exitCode": 2,
+    "stdout": "{\"refused\":\"missing_base\",\"message\":\"the declared base \\\"release\\\" does not exist\"}\n",
+    "stderr": "af: start: the declared base \"release\" does not exist\n",
+    "shows": null
+  },
+  {
+    "name": "no report at all",
+    "exitCode": 78,
+    "stdout": "",
+    "stderr": "af: some_other_failure: relay offline\n",
+    "shows": null
+  }
+]

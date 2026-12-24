@@ -41,6 +41,7 @@ import {
   type TaskDetailTrigger,
   useAfTaskNavStore,
 } from "./af-task-navigation";
+import { explainStartRefusal } from "./af-workflow-codec";
 import { AfWorkflowDialog } from "./af-workflow-dialog";
 
 export { CardStateGlyph, cardStateBadgeClass } from "./af-card-row";
@@ -598,19 +599,20 @@ export function AfCardList({
         }
         return result.code === 0;
       } catch (err) {
+        const reason = err instanceof Error ? err.message : String(err);
+        const startReason =
+          op === "start" && err instanceof ApiRequestError ? explainStartRefusal(err.stdout) : null;
         const description =
           op === "gc" && err instanceof ApiRequestError && err.code === "capability_unavailable"
             ? t("project.gcUnsupported")
-            : err instanceof Error
-              ? err.message
-              : String(err);
+            : (startReason ?? reason);
         if (err instanceof ApiRequestError && err.status === 403) {
           setReadOnlyDenied(true);
         }
         if (op === "start") {
           if (err instanceof ApiRequestError) {
             setStartRefusal({
-              message: description,
+              message: reason,
               status: err.status,
               code: err.code,
               exitCode: err.exitCode,
@@ -619,7 +621,7 @@ export function AfCardList({
               diagnostic: err.diagnostic,
             });
           } else {
-            setStartRefusal({ message: description });
+            setStartRefusal({ message: reason });
           }
         }
         if (op === "merge" && err instanceof ApiRequestError && err.timedOut) {
