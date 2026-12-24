@@ -90,13 +90,18 @@ impl Rig {
     }
 
     async fn add_phone(&self, platform: &str, token: &str, projects: &[&str]) {
+        self.link("mobile:standard", platform, token, projects)
+            .await;
+    }
+
+    async fn link(&self, scope: &str, platform: &str, token: &str, projects: &[&str]) {
         let pair = self
             .call(
                 Method::POST,
                 "/api/network/mobile-pair",
                 json!({
                     "allowLoopback": true,
-                    "scope": "mobile:standard",
+                    "scope": scope,
                     "projectIds": projects
                 }),
             )
@@ -108,6 +113,7 @@ impl Rig {
                 json!({
                     "code": pair["code"],
                     "env": pair["environmentId"],
+                    "scope": scope,
                     "deviceId": token,
                     "deviceName": token,
                     "platform": "ios"
@@ -250,6 +256,13 @@ impl Rig {
         self.publish().await;
     }
 
+    async fn tell(&self, sid: &str, event: &str, payload: Value) {
+        self.db
+            .append_event(Some(sid), event, &payload)
+            .expect("event");
+        self.publish().await;
+    }
+
     async fn publish(&self) {
         self.call(
             Method::PATCH,
@@ -380,6 +393,8 @@ async fn only_phones_allowed_in_the_project_hear_about_it() {
     rig.add_phone("apns", "apns-this-project", &[&rig.project])
         .await;
     rig.add_phone("apns", "apns-other-project", &[&other]).await;
+    rig.link("qa:node", "apns", "apns-test-machine", &[&rig.project])
+        .await;
     let phones = |heard: Vec<Heard>| -> BTreeSet<String> {
         heard.into_iter().map(|heard| heard.phone).collect()
     };
@@ -403,6 +418,96 @@ async fn only_phones_allowed_in_the_project_hear_about_it() {
         phones(rig.everything_heard(1).await),
         BTreeSet::from(["apns-every-project".to_string()])
     );
+    rig.harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn the_newest_link_of_a_phone_decides_what_it_hears() {
+    let rig = Rig::start("push-linked-again").await;
+    let (other, _) =
+        crate::setup_git_project_with_autonomy(&rig.harness, "다른 프로젝트", "repo-other", "auto")
+            .await;
+    for (token, links) in [
+        ("apns-now-limited", [None, Some(&other)]),
+        ("apns-now-free", [Some(&other), None]),
+    ] {
+        for limit in links {
+            let projects: Vec<&str> = limit.into_iter().map(String::as_str).collect();
+            rig.add_phone("apns", token, &projects).await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+    let sid = rig.say(SupportedProvider::ALL[0], FakeCliMode::Ok).await;
+    assert_eq!(
+        rig.everything_heard(1).await,
+        vec![heard(
+            "apns-now-free",
+            &format!("{PROJECT}: 대화가 끝났어요"),
+            &sid
+        )]
+    );
+    rig.harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_unknown_provider_sounds_the_same_and_a_server_error_is_a_failure() {
+    let rig = Rig::start("push-unknown-provider").await;
+    let sid = rig.say(SupportedProvider::ALL[0], FakeCliMode::Ok).await;
+    let renamed = rig
+        .db
+        .with_conn(|conn| {
+            conn.execute(
+                "UPDATE sessions SET provider = 'unseen-provider' WHERE id = ?1",
+                [&sid],
+            )
+            .map_err(af_desk_db::DbError::from)
+        })
+        .expect("rename the provider");
+    assert_eq!(renamed, 1);
+    rig.add_phone("apns", "apns-phone", &[]).await;
+    for (event, payload, text) in [
+        (
+            "agent.turn.completed",
+            json!({ "turnId": "turn-done" }),
+            Some("대화가 끝났어요"),
+        ),
+        (
+            "agent.turn.failed",
+            json!({ "turnId": "turn-failed" }),
+            Some("대화가 실패했어요"),
+        ),
+        (
+            "session.tool_approval.requested",
+            json!({ "approvalId": "approval-unseen" }),
+            Some("승인을 기다려요"),
+        ),
+        (
+            "agent.turn.completed",
+            json!({ "turnId": "turn-stopped", "interrupted": true }),
+            None,
+        ),
+        (
+            "agent.turn.completed",
+            json!({ "turnId": "turn-paused", "interrupted": true, "reason": "estop_active" }),
+            None,
+        ),
+        (
+            "agent.turn.completed",
+            json!({ "turnId": "turn-broken", "interrupted": true, "reason": "internal_error" }),
+            Some("대화가 실패했어요"),
+        ),
+    ] {
+        rig.tell(&sid, event, payload.clone()).await;
+        let expected: Vec<Heard> = text
+            .map(|text| heard("apns-phone", &format!("{PROJECT}: {text}"), &sid))
+            .into_iter()
+            .collect();
+        assert_eq!(
+            rig.everything_heard(expected.len()).await,
+            expected,
+            "{event} {payload}"
+        );
+    }
     rig.harness.shutdown().await;
 }
 

@@ -121,7 +121,7 @@ fn property_p01_policy_matrix() {
                 {
                     return Err(format!("stop or rejection advanced: {decision:?}"));
                 }
-            } else if requested == "disallowed" || (!ready && !switch) {
+            } else if requested == "disallowed" || !ready {
                 let reason = if requested == "disallowed" {
                     PolicyDenyReason::ModelNotAllowed
                 } else {
@@ -149,8 +149,8 @@ fn property_p01_policy_matrix() {
                     } if autonomy == expected
                         && resolved.provider == "codex"
                         && resolved.model == requested
-                        && resolved.account == if ready { "account" } else { "backup" }
-                        && resolved.used_backup != ready => {}
+                        && resolved.account == "account"
+                        && !resolved.used_backup => {}
                     _ => {
                         return Err(format!(
                             "expected {expected:?} and the requested model, got {decision:?}"

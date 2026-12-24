@@ -82,6 +82,18 @@ test("real-server Settings Network classifies platform:null mobile and desktop:a
     const setupRes = await fetchJson(server.url, "POST", "/setup/complete", {}, server.token);
     expect(setupRes.status).toBeLessThan(300);
 
+    const netInit = await fetchJson<{
+      enabled: boolean;
+      hasPassword?: boolean;
+      listening: string;
+      remote: boolean;
+    }>(server.url, "GET", "/network", undefined, server.token);
+    expect(netInit.status).toBe(200);
+    expect(netInit.json.enabled).toBe(false);
+    expect(netInit.json.hasPassword).toBe(false);
+    expect(netInit.json.listening).toBe("loopback");
+    expect(netInit.json.remote).toBe(false);
+
     const langRes = await fetchJson(
       server.url,
       "PATCH",

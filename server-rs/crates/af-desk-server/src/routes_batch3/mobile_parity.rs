@@ -940,6 +940,7 @@ fn resolve_push_target_device_id(
 
 async fn handle_get_mobile_devices(ctx: &Batch3Context<'_>) -> Response<Full<Bytes>> {
     let caller_id = verified_mobile_session_id(ctx);
+    let is_scoped = crate::mobile_project_guard::request_read_scope(ctx).is_restricted();
     let mut net = sanitize_network_response(read_network_json(ctx.data_dir, ctx.port));
     if let Some(arr) = net.get_mut("devices").and_then(Value::as_array_mut) {
         for dev in arr {
@@ -948,6 +949,9 @@ async fn handle_get_mobile_devices(ctx: &Batch3Context<'_>) -> Response<Full<Byt
                     .as_deref()
                     .is_some_and(|cid| obj.get("id").and_then(Value::as_str) == Some(cid));
                 obj.insert("is_current".to_string(), json!(is_curr));
+                if is_scoped && !is_curr {
+                    obj.remove("projectIds");
+                }
             }
         }
     }

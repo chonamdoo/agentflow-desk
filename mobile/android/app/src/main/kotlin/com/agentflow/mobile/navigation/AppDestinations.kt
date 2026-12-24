@@ -119,13 +119,6 @@ sealed interface AppDestination : NavKey {
     @Immutable
     @Serializable
     data object HostModeDetail : AppDestination
-
-    @Immutable
-    @Serializable
-    data class StopHandoff(
-        val runId: String,
-        val exitCode: Int? = null,
-    ) : AppDestination
 }
 
 @Serializable

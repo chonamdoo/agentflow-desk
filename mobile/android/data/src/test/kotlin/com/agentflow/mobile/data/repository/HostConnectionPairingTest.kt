@@ -56,6 +56,9 @@ class HostConnectionPairingTest {
             if (token == null) tokens.remove(profileId) else tokens[profileId] = token
         }
         override suspend fun readToken(profileId: String): String? = tokens[profileId]
+        override suspend fun forgetUnlistedTokens() {
+            tokens.keys.retainAll(profiles.value.map { it.id }.toSet())
+        }
     }
 
     private class FakeVpn : VpnTransportMonitor {
