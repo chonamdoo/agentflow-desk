@@ -15,7 +15,6 @@ use super::{
 };
 use crate::config::{Config, HostMode};
 use crate::features::read_api::system_fs::is_forbidden_config_relative_path;
-#[cfg(target_os = "macos")]
 use crate::providers::ReadOnlySupport;
 use crate::providers::tests::LOCAL_DESCRIPTOR;
 use crate::providers::{ProviderDescriptor, SupportedProvider, registered_descriptors};
@@ -340,6 +339,37 @@ async fn probe_spelled_folders(port: u16, home: &Path, root: &Path) {
     }
 }
 
+async fn probe_lost_project_folder(port: u16, root: &Path) {
+    let lost = root.join("lost-loop");
+    std::os::unix::fs::symlink(&lost, &lost).expect("self link");
+    let (status, project) = call(
+        port,
+        Method::POST,
+        "/api/projects",
+        Some(json!({ "id": "lost", "name": "lost", "path": lost.join("app") })),
+    )
+    .await;
+    assert!(status.is_success(), "{project}");
+    let project: Value = serde_json::from_str(&project).expect("project json");
+    let (status, written) = call(
+        port,
+        Method::PUT,
+        "/api/agent-config/file",
+        Some(json!({
+            "root": "agentflow",
+            "projectId": project["project"]["id"],
+            "path": "INSTRUCTIONS.md",
+            "content": "lost"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{written}");
+    assert!(
+        written.contains("forbidden_file") && written.contains("실제 위치를 확인할 수 없어요"),
+        "{written}"
+    );
+}
+
 async fn spawn_guarded_server(root: &Path) -> RunningServer {
     spawn_server(
         Config {
@@ -402,6 +432,7 @@ async fn probe_running_server(root: &Path) {
     #[cfg(target_os = "macos")]
     probe_hidden_folder(port, &repo).await;
     probe_lost_settings_folder(port, &home).await;
+    probe_lost_project_folder(port, root).await;
     server.shutdown().await;
 }
 

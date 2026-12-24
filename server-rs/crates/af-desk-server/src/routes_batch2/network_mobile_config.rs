@@ -1485,6 +1485,7 @@ async fn resolve_agentflow_config_target(
         ));
     }
     let resolved_proj = resolve_optional_project_dir(project_id, ctx).await?;
+    let is_project_folder = resolved_proj.is_some();
     let (base_dir, target) = if let Some((_, proj_dir)) = resolved_proj {
         if usual_path_spelling(&proj_dir).is_none() {
             return Err(json_error_opts(
@@ -1650,7 +1651,7 @@ async fn resolve_agentflow_config_target(
         return Err(json_error_opts(
             StatusCode::FORBIDDEN,
             "forbidden_file",
-            forbidden_msg,
+            forbidden_config_message(&base_dir, is_project_folder, forbidden_msg),
             ctx.csp_host,
             ctx.skip_csp,
         ));
