@@ -1,30 +1,24 @@
 import { expect, test } from "@playwright/test";
-import { startE2eServer } from "./support/server";
+import { LOST_CONNECTION, startProxiedServer } from "./support/proxied-server";
+
+test.use({
+  launchOptions: { args: ["--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1"] },
+});
 
 test("Slack channel search opens existing management without installing or modifying a connector", async ({
   page,
 }, info) => {
-  const server = await startE2eServer({ pinPath: true });
+  const server = await startProxiedServer({ pinPath: true });
   try {
     const headers = { authorization: `Bearer ${server.token}` };
     expect(
       (await page.request.post(`${server.url}/api/setup/complete`, { headers, data: {} })).ok(),
     ).toBe(true);
     const writes: string[] = [];
-    await page.route("**/*", (route) => {
-      const request = route.request();
-      const url = new URL(request.url());
-      if (url.origin !== server.url && ["https:", "http:"].includes(url.protocol))
-        return route.abort();
-      if (
-        url.pathname.startsWith("/api/") &&
-        request.method() !== "GET" &&
-        /connectors|channels|mcp|marketplace/.test(url.pathname)
-      ) {
-        writes.push(`${request.method()} ${url.pathname}`);
-        return route.abort();
-      }
-      return route.continue();
+    server.onPageRequest(/^\/api\/.*(connectors|channels|mcp|marketplace)/, (ctx) => {
+      if (ctx.method === "GET") return undefined;
+      writes.push(`${ctx.method} ${ctx.pathname}`);
+      return LOST_CONNECTION;
     });
     await page.goto(server.launchUrl);
     for (const [theme, width, height] of [
@@ -77,9 +71,10 @@ test("Slack channel search opens existing management without installing or modif
         })
       ).ok(),
     ).toBe(true);
-    await page.route("**/api/mcp-marketplace/catalog", (r) =>
-      r.fulfill({ status: 503, json: { error: "Unavailable" } }),
-    );
+    server.onPageRequest("/api/mcp-marketplace/catalog", () => ({
+      status: 503,
+      json: { error: "Unavailable" },
+    }));
     await page.goto(`${server.url}/agents?tab=mcp`);
     await page.getByTestId("mcp-marketplace-search").fill("Slack");
     await expect(page.getByTestId("mcp-marketplace-catalog-error")).toBeVisible();

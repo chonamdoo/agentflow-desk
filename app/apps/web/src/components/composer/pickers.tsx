@@ -174,7 +174,9 @@ export function AutonomyPicker({
             >
               <o.icon className={cn("mt-0.5 size-4", o.tone)} />
               <span className="min-w-0 flex-1">
-                <span className="block text-[13px]">{t(`composer.level.${level}`)}</span>
+                <span className="block text-[length:var(--t-ui)]">
+                  {t(`composer.level.${level}`)}
+                </span>
                 <span className="block text-2xs text-muted-foreground">
                   {unavailable ? t("composer.noReadOnly") : t(`composer.levelHint.${level}`)}
                 </span>
