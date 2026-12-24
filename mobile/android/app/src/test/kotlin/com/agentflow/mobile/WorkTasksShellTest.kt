@@ -5,6 +5,8 @@ import android.app.NotificationManager
 import android.content.Intent
 import android.net.Uri
 import android.webkit.WebResourceRequest
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.test.SemanticsNodeInteraction
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
@@ -21,6 +23,7 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTextInput
 import androidx.test.core.app.ActivityScenario
 import com.agentflow.mobile.core.model.HostProfile
@@ -94,7 +97,7 @@ class WorkTasksShellTest {
     @Volatile private var stopRefused = false
     @Volatile private var archiveBoard = false
     @Volatile private var allFinished = false
-    @Volatile private var socket: WebSocket? = null
+    private val sockets = CopyOnWriteArrayList<WebSocket>()
 
     private val store by lazy {
         EncryptedHostProfileStore(RuntimeEnvironment.getApplication(), KeystoreTokenCipher(), NetworkModule.provideJson())
@@ -182,7 +185,7 @@ class WorkTasksShellTest {
                 if (request.getHeader("Upgrade").equals("websocket", ignoreCase = true)) {
                     return MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
                         override fun onOpen(webSocket: WebSocket, response: Response) {
-                            socket = webSocket
+                            sockets += webSocket
                         }
                     })
                 }
@@ -300,6 +303,8 @@ class WorkTasksShellTest {
         Security.removeProvider(SoftwareAndroidKeyStore.name)
     }
 
+    private fun broadcast(event: String) = sockets.forEach { it.send(event) }
+
     private fun launch() {
         scenario = ActivityScenario.launch(MainActivity::class.java)
         awaitText("봄 모집 준비")
@@ -315,6 +320,10 @@ class WorkTasksShellTest {
         composeRule.onNodeWithTag("work-tasks-strip").performClick()
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("work-tasks-sheet").assertIsDisplayed()
+    }
+
+    private fun SemanticsNodeInteraction.pressInSheet() {
+        assertIsDisplayed().assertIsEnabled().performSemanticsAction(SemanticsActions.OnClick)
     }
 
     @Test
@@ -351,9 +360,9 @@ class WorkTasksShellTest {
     fun losingPermissionHidesTheTasksThatWereShown() {
         launch()
         awaitText("확인 필요 2 · 작업 5개")
-        composeRule.waitUntil(10_000) { socket != null }
+        composeRule.waitUntil(10_000) { sockets.isNotEmpty() }
         tasksStatus = 403
-        socket!!.send("""{"type":"work_tasks","action":"updated","projectId":"p","sessionId":"s-pm","revision":"0000000000000009","at":"2026-12-23T00:00:00Z"}""")
+        broadcast("""{"type":"work_tasks","action":"updated","projectId":"p","sessionId":"s-pm","revision":"0000000000000009","at":"2026-12-23T00:00:00Z"}""")
         awaitText("이 프로젝트의 작업을 볼 권한이 없어요")
         composeRule.onNodeWithTag("work-tasks-strip").assertDoesNotExist()
     }
@@ -386,9 +395,9 @@ class WorkTasksShellTest {
     fun aRereadThatFailsKeepsTheListAndOffersToLoadAgain() {
         launch()
         awaitText("확인 필요 2 · 작업 5개")
-        composeRule.waitUntil(10_000) { socket != null }
+        composeRule.waitUntil(10_000) { sockets.isNotEmpty() }
         dropTasks = true
-        socket!!.send("""{"type":"work_tasks","action":"updated","projectId":"p","sessionId":"s-pm","revision":"0000000000000009","at":"2026-12-23T00:00:00Z"}""")
+        broadcast("""{"type":"work_tasks","action":"updated","projectId":"p","sessionId":"s-pm","revision":"0000000000000009","at":"2026-12-23T00:00:00Z"}""")
         awaitText("연결이 끊겼습니다. 다시 불러오세요.")
         composeRule.onNodeWithTag("work-tasks-strip").assertExists()
         dropTasks = false
@@ -403,11 +412,11 @@ class WorkTasksShellTest {
     fun aFailedRereadOfAnEmptyListIsNotShownAsNothing() {
         noTasks = true
         launch()
-        composeRule.waitUntil(10_000) { socket != null && "GET /api/sessions/s-pm/work-tasks" in requests }
+        composeRule.waitUntil(10_000) { sockets.isNotEmpty() && "GET /api/sessions/s-pm/work-tasks" in requests }
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("work-tasks-strip").assertDoesNotExist()
         dropTasks = true
-        socket!!.send("""{"type":"work_tasks","action":"updated","projectId":"p","sessionId":"s-pm","revision":"0000000000000009","at":"2026-12-23T00:00:00Z"}""")
+        broadcast("""{"type":"work_tasks","action":"updated","projectId":"p","sessionId":"s-pm","revision":"0000000000000009","at":"2026-12-23T00:00:00Z"}""")
         awaitText("작업을 불러오지 못했어요")
         composeRule.onNodeWithTag("work-tasks-retry").assertExists()
     }
@@ -417,7 +426,7 @@ class WorkTasksShellTest {
         launch()
         openList("확인 필요 2 · 작업 5개")
         composeRule.onNodeWithText("모집 문구 작업이 끝나면 시작").performScrollTo().assertIsDisplayed()
-        composeRule.onNodeWithTag("work-task-t-copy").performScrollTo().performClick()
+        composeRule.onNodeWithTag("work-task-t-copy").performScrollTo().pressInSheet()
         awaitText("PM 대화로 돌아가기")
         awaitText("회원이 읽을 글이에요.")
         composeRule.onNodeWithTag("assigned-work-task").assertIsDisplayed()
@@ -444,7 +453,7 @@ class WorkTasksShellTest {
         posterFormat = "pdf"
         launch()
         openList("확인 필요 2")
-        composeRule.onNodeWithTag("work-task-t-poster").performScrollTo().performClick()
+        composeRule.onNodeWithTag("work-task-t-poster").performScrollTo().pressInSheet()
         awaitText("내용을 보고 정해야 해요. 휴대폰에서는 이 요청에 답할 수 없어요.")
         composeRule.onNodeWithText("두 가지를 만들었어요.").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithText("따뜻한 색").performScrollTo().assertIsDisplayed()
@@ -458,7 +467,7 @@ class WorkTasksShellTest {
     fun aResultIsShownAndChosenOnce() {
         launch()
         openList("확인 필요 2")
-        composeRule.onNodeWithTag("work-task-t-poster").performScrollTo().performClick()
+        composeRule.onNodeWithTag("work-task-t-poster").performScrollTo().pressInSheet()
         awaitText("차분한 시안 설명")
         composeRule.onNodeWithTag("work-task-accept").performScrollTo().assertIsNotEnabled()
         composeRule.onNodeWithTag("work-document-raw").performScrollTo().performClick()
@@ -479,7 +488,7 @@ class WorkTasksShellTest {
         sendOpen = true
         launch()
         openList("확인 필요 2")
-        composeRule.onNodeWithTag("work-task-t-poster").performScrollTo().performClick()
+        composeRule.onNodeWithTag("work-task-t-poster").performScrollTo().pressInSheet()
         awaitText("보내기 전에 확인")
         listOf("책방 메일", recipients.joinToString("\n"), "봄 모집 안내", "첫 줄\n마지막 줄").forEach {
             composeRule.onNodeWithText(it).performScrollTo().assertIsDisplayed()
@@ -497,7 +506,7 @@ class WorkTasksShellTest {
         composeRule.onNodeWithText("승인할 계획").assertExists()
         composeRule.onNode(hasText("Mac에서", substring = true) and hasAnyAncestor(hasTestTag("work-plan"))).assertDoesNotExist()
         awaitText("결과를 승인하면 완료 · 모집 문구 뒤에 시작")
-        composeRule.onNodeWithTag("work-plan-copy").performScrollTo().performClick()
+        composeRule.onNodeWithTag("work-plan-copy").performScrollTo().pressInSheet()
         composeRule.onNodeWithText("모집 문구 세 가지를 써 주세요").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithText("승인").assertDoesNotExist()
     }
@@ -539,17 +548,17 @@ class WorkTasksShellTest {
     fun resumingAPausedTaskAndAServerUpdateRefreshTheList() {
         launch()
         openList("확인 필요 2")
-        composeRule.onNodeWithTag("work-task-resume-t-dev").performScrollTo().performClick()
+        composeRule.onNodeWithTag("work-task-resume-t-dev").performScrollTo().pressInSheet()
         composeRule.waitUntil(10_000) {
             composeRule.waitForIdle()
             composeRule.onAllNodesWithTag("work-task-resume-t-dev").fetchSemanticsNodes().isEmpty()
         }
         assertEquals(1, requests.count { it == "POST /api/sessions/s-pm/work-tasks/t-dev/resume" })
-        composeRule.waitUntil(10_000) { socket != null }
+        composeRule.waitUntil(10_000) { sockets.isNotEmpty() }
         val loads = requests.count { it == "GET /api/sessions/s-pm/work-tasks" }
         question = false
         revision = "0000000000000002"
-        socket!!.send("""{"type":"work_tasks","action":"updated","projectId":"p","sessionId":"s-pm","revision":"$revision","at":"2026-12-23T00:00:00Z"}""")
+        broadcast("""{"type":"work_tasks","action":"updated","projectId":"p","sessionId":"s-pm","revision":"$revision","at":"2026-12-23T00:00:00Z"}""")
         awaitText("확인 필요 1 · 작업 5개")
         assertTrue(requests.count { it == "GET /api/sessions/s-pm/work-tasks" } > loads)
     }
@@ -560,7 +569,7 @@ class WorkTasksShellTest {
         launch()
         openList("확인 필요 2")
         val loads = requests.count { it == "GET /api/sessions/s-pm/work-tasks" }
-        composeRule.onNodeWithTag("work-task-resume-t-dev").performScrollTo().performClick()
+        composeRule.onNodeWithTag("work-task-resume-t-dev").performScrollTo().pressInSheet()
         composeRule.waitUntil(10_000) {
             composeRule.waitForIdle()
             composeRule.onAllNodesWithTag("work-task-resume-t-dev").fetchSemanticsNodes().isEmpty()
@@ -621,7 +630,7 @@ class WorkTasksShellTest {
         composeRule.onNodeWithTag("work-tasks-retry").assertExists()
         composeRule.onNodeWithTag("archive-tasks-stop").assertExists()
         assertEquals(emptyList<String>(), bodies.toList())
-        composeRule.onNodeWithTag("archive-tasks-keep").performScrollTo().performClick()
+        composeRule.onNodeWithTag("archive-tasks-keep").performScrollTo().pressInSheet()
         awaitText("끝나지 않은 작업이 있었다면 계속해요.")
         assertEquals(listOf("{}"), bodies.toList())
     }
@@ -635,7 +644,7 @@ class WorkTasksShellTest {
         composeRule.onNodeWithText("작업 목록을 읽지 못했어요").assertExists()
         composeRule.onNodeWithTag("archive-tasks-keep").assertIsEnabled()
         dropTasks = false
-        composeRule.onNodeWithTag("work-tasks-retry").performScrollTo().performClick()
+        composeRule.onNodeWithTag("work-tasks-retry").performScrollTo().pressInSheet()
         awaitText("끝나지 않은 작업이 2개 있어요")
         composeRule.onNodeWithTag("work-tasks-failed").assertDoesNotExist()
         assertEquals(emptyList<String>(), bodies.toList())
@@ -660,7 +669,7 @@ class WorkTasksShellTest {
         tasksStatus = 200
         archiveBoard = true
         allFinished = true
-        composeRule.onNodeWithTag("work-tasks-retry").performScrollTo().performClick()
+        composeRule.onNodeWithTag("work-tasks-retry").performScrollTo().pressInSheet()
         awaitText("대화를 보관하면")
         composeRule.onNodeWithTag("archive-tasks").assertDoesNotExist()
         assertEquals(emptyList<String>(), bodies.toList())
@@ -679,10 +688,10 @@ class WorkTasksShellTest {
         allFinished = true
         val held = CountDownLatch(1)
         holdTasks = held
-        composeRule.onNodeWithTag("work-tasks-retry").performScrollTo().performClick()
+        composeRule.onNodeWithTag("work-tasks-retry").performScrollTo().pressInSheet()
         composeRule.waitUntil(10_000) { requests.count { it == "GET /api/sessions/s-pm/work-tasks" } == 2 }
         composeRule.onNodeWithTag("work-tasks-retry").assertIsNotEnabled()
-        composeRule.onNodeWithTag("archive-tasks-cancel").performScrollTo().assertIsEnabled().assertTextContains("취소").performClick()
+        composeRule.onNodeWithTag("archive-tasks-cancel").performScrollTo().assertIsEnabled().assertTextContains("취소").pressInSheet()
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("archive-tasks").assertDoesNotExist()
         held.countDown()
@@ -699,7 +708,7 @@ class WorkTasksShellTest {
         stopFails = false
         confirmArchive()
         awaitText("작업 목록을 읽지 못했어요")
-        composeRule.onNodeWithTag("archive-tasks-stop").performScrollTo().performClick()
+        composeRule.onNodeWithTag("archive-tasks-stop").performScrollTo().pressInSheet()
         awaitText("끝나지 않은 작업이 있었다면 멈췄어요.")
         composeRule.onNodeWithText("작업을 모두 멈췄어요", substring = true).assertDoesNotExist()
     }
@@ -708,11 +717,11 @@ class WorkTasksShellTest {
     fun tasksThatCannotBeReadAfterAFailedStopAreNotShownAsNone() {
         askToArchive()
         dropTasks = true
-        composeRule.onNodeWithTag("archive-tasks-stop").performScrollTo().performClick()
+        composeRule.onNodeWithTag("archive-tasks-stop").performScrollTo().pressInSheet()
         awaitText("작업 1개를 멈추지 못했어요")
         awaitText("연결이 끊겼습니다. 다시 불러오세요.")
         dropTasks = false
-        composeRule.onNodeWithTag("work-tasks-retry").performScrollTo().performClick()
+        composeRule.onNodeWithTag("work-tasks-retry").performScrollTo().pressInSheet()
         composeRule.waitUntil(10_000) {
             composeRule.waitForIdle()
             composeRule.onAllNodesWithTag("archive-task-t-poster").fetchSemanticsNodes().isNotEmpty()
@@ -746,15 +755,15 @@ class WorkTasksShellTest {
         askToArchive()
         composeRule.onNodeWithTag("archive-task-t-copy").assertTextContains("두 번째 문구 쓰는 중")
         composeRule.onNodeWithTag("archive-task-t-copy").assertTextContains("진행 중")
-        composeRule.onNodeWithTag("archive-tasks-stop").performScrollTo().performClick()
+        composeRule.onNodeWithTag("archive-tasks-stop").performScrollTo().pressInSheet()
         awaitText("작업 1개를 멈추지 못했어요")
         composeRule.onNodeWithText("시작됐는지 확인하지 못한 작업이에요. 그래서 대화를 아직 보관하지 않았어요.").assertIsDisplayed()
         composeRule.onNodeWithTag("archive-task-t-copy").assertDoesNotExist()
         composeRule.onNodeWithTag("archive-tasks-stop").assertDoesNotExist()
         assertEquals(listOf("""{"workTasks":"stop"}"""), bodies.toList())
-        composeRule.onNodeWithTag("archive-tasks-keep").assertTextContains("이 작업은 두고 보관하기").performScrollTo().performClick()
+        composeRule.onNodeWithTag("archive-tasks-keep").assertTextContains("이 작업은 두고 보관하기").performScrollTo().pressInSheet()
         awaitText("확인하지 못한 작업 1개는 그대로 뒀어요.")
-        composeRule.onNodeWithTag("archive-tasks-open").performScrollTo().performClick()
+        composeRule.onNodeWithTag("archive-tasks-open").performScrollTo().pressInSheet()
         awaitText("보관됨")
         assertEquals(listOf("""{"workTasks":"stop"}""", "{}"), bodies.toList())
     }
@@ -781,7 +790,7 @@ class WorkTasksShellTest {
     fun openTasksCanAllBeStoppedBeforeArchiving() {
         stopFails = false
         askToArchive()
-        composeRule.onNodeWithTag("archive-tasks-stop").performScrollTo().performClick()
+        composeRule.onNodeWithTag("archive-tasks-stop").performScrollTo().pressInSheet()
         awaitText("작업 2개를 모두 멈췄어요. 바뀐 파일은 남아 있어요.")
         assertEquals(listOf("""{"workTasks":"stop"}"""), bodies.toList())
     }
@@ -789,7 +798,7 @@ class WorkTasksShellTest {
     @Test
     fun cancellingLeavesTheConversationAndItsTasksAlone() {
         askToArchive()
-        composeRule.onNodeWithTag("archive-tasks-cancel").performScrollTo().performClick()
+        composeRule.onNodeWithTag("archive-tasks-cancel").performScrollTo().pressInSheet()
         composeRule.onNodeWithTag("archive-tasks").assertDoesNotExist()
         assertEquals(emptyList<String>(), bodies.toList())
         assertFalse(archived)
