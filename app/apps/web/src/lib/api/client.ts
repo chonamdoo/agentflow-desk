@@ -270,8 +270,8 @@ export interface CodeDenClient extends AfCompositionsApi {
   interrupt(sessionId: string): Promise<void>;
   stopSubagent(sessionId: string, body: StopSubagentRequest): Promise<StopSubagentResponse>;
   /**
-   * "Compact now": the provider compacts the conversation as a turn of its own
-   * (`ProviderCapabilities.compact`). Rejects with 409 while a turn runs or messages wait.
+   * "Compact now": the next turn starts from a handoff of the conversation. A running turn is
+   * interrupted and the waiting messages then go out in order. Rejects with 409 when archived.
    */
   compactSession(sessionId: string): Promise<CompactSessionResponse>;
   respond(sessionId: string, requestId: string, response: RuntimeResponse): Promise<void>;

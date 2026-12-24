@@ -9,6 +9,7 @@ import { renderWithClient } from "./utils";
 
 const owner = { accountId: "mine", deviceId: "browser" };
 const requestId = "reply-1";
+const evaluatePath = "/personal-assist/suggestions/evaluate";
 const input = "Confirm Thursday at 2";
 const draft = "목요일 오후 2시에 뵙겠습니다";
 const styledDraft = "좋아요, 목요일 오후 2시에 뵐게요!";
@@ -50,6 +51,20 @@ function setup({
     if (path.endsWith("/personal-assist/drafts")) return server.create();
     if (path.endsWith(`/personal-assist/drafts/${requestId}/apply-style`))
       return Response.json({ requestId, styledDraft });
+    if (path.includes("/personal-assist/preferences?")) {
+      const accountId = new URL(path, "http://localhost").searchParams.get("accountId");
+      return Response.json({
+        preferences: {
+          accountId,
+          feature: "reply_style",
+          optedOut: false,
+          snoozedUntilMs: null,
+          dismissedAtMs: null,
+        },
+      });
+    }
+    if (path.endsWith(evaluatePath))
+      return Response.json({ decision: "none", reason: "insufficient_signals" });
     throw new Error("Unexpected request");
   });
   const client = createMockClient();
@@ -66,9 +81,12 @@ function setup({
     },
   });
   const view = renderWithClient(<ResponseStyleSettingsSection />, client);
-  const posts = () => request.mock.calls.filter(([, options]) => options?.method === "POST");
+  const isEvaluation = (url: unknown) => String(url).endsWith(evaluatePath);
+  const posts = () =>
+    request.mock.calls.filter(([url, options]) => options?.method === "POST" && !isEvaluation(url));
+  const evaluations = () => request.mock.calls.filter(([url]) => isEvaluation(url));
   const bodies = () => posts().map(([, options]) => JSON.parse(String(options?.body)));
-  return { ...view, server, request, posts, bodies };
+  return { ...view, server, request, posts, bodies, evaluations };
 }
 
 const requestField = () => screen.queryByRole("textbox", { name: "Describe the reply you need" });
@@ -101,7 +119,7 @@ it("offers nothing when the server refuses this connection", async () => {
 });
 
 it("creates only on request, then applies a style and undoes it", async () => {
-  const { posts, bodies } = setup();
+  const { posts, bodies, evaluations } = setup();
   const field = await compose();
   fireEvent.keyDown(field, { key: "Enter" });
   expect(posts()).toHaveLength(0);
@@ -116,6 +134,8 @@ it("creates only on request, then applies a style and undoes it", async () => {
     input,
   });
   expect(posts()[0]?.[1]).toMatchObject({ credentials: "include", cache: "no-store" });
+  await waitFor(() => expect(evaluations()).toHaveLength(1));
+  expect(JSON.parse(String(evaluations()[0]?.[1]?.body))).toEqual({ ...owner, requestId });
   fireEvent.click(screen.getByRole("button", { name: "Apply once" }));
   const undo = await screen.findByRole("button", { name: "Undo" });
   expect(editor).toHaveProperty("value", styledDraft);

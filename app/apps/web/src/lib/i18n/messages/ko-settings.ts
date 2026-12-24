@@ -30,8 +30,8 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.cap.recommended": "추천",
   "settings.risky.label": "위험한 작업",
   "settings.risky.help":
-    "작업 폴더 밖에 쓰기, 강제 푸시, 브랜치 삭제, 전역 설치, 목록에 없는 네트워크 주소와 비밀 정보 접근은 자동에서도 항상 확인함으로 보내요.",
-  "settings.risky.value": "항상 묻기",
+    "승인 후 실행만 먼저 물어요. 묻는 기능이 없는 프로바이더는 묻는 대신 파일을 고치지 않아요. 자동과 전체 허용은 강제 푸시나 브랜치 삭제도 묻지 않아요.",
+  "settings.risky.value": "승인 후 실행에서만 물어요",
   "settings.cap.openTitle": "열려 있는 대화",
   "settings.cap.differs": "대화 {count}개의 권한이 상한과 달라요",
   "settings.cap.namesMore": "{names} 외 {count}개",
@@ -580,25 +580,44 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.voice.elevenKeyHelp":
     "ElevenLabs 음성 및 음성 입력용 선택 항목입니다. OS 키체인에 저장됩니다.",
   "settings.network.title": "네트워크 접근",
-  "settings.network.desc":
-    "같은 Wi-Fi의 스마트폰·태블릿이나 Tailscale 같은 개인 VPN으로 어디서나 AgentFlow를 열 수 있습니다. 기본값은 꺼짐입니다.",
+  "settings.network.desc": "휴대폰과 다른 기기에서 AgentFlow를 여는 방법이에요.",
   "settings.network.allow": "네트워크 접근 허용",
-  "settings.network.allowRemoteHelp": "AgentFlow가 실행 중인 컴퓨터에서 변경하세요.",
-  "settings.network.allowOnHelp":
-    "네트워크의 기기에서 비밀번호로 로그인한 뒤 AgentFlow를 열 수 있습니다.",
-  "settings.network.allowOffHelp": "AgentFlow가 이 컴퓨터(127.0.0.1)에서만 응답합니다.",
-  "settings.network.allowNeedPassword": "먼저 아래에서 비밀번호를 설정하세요.",
+  "settings.network.allowOffHelp": "비밀번호 접속은 꺼 두었어요. 휴대폰은 Tailscale로 연결하세요.",
   "settings.network.password": "비밀번호",
-  "settings.network.passwordSetHelp": "{ago} 설정됨. 스마트폰·태블릿은 한 번만 로그인하면 됩니다.",
+  "settings.network.passwordSetHelp": "저장된 비밀번호가 있지만 지금은 쓰이지 않아요.",
   "settings.network.passwordUnsetHelp":
-    "스마트폰·태블릿은 한 번만 로그인하면 됩니다. AgentFlow는 해시된 사본만 저장합니다.",
+    "비밀번호 접속은 꺼 두었어요. 휴대폰은 Tailscale로 연결하세요.",
+  "settings.network.pw.title": "네트워크 접근 비밀번호",
+  "settings.network.pw.new": "새 비밀번호",
+  "settings.network.pw.choose": "비밀번호를 정하세요",
+  "settings.network.pw.change": "바꾸기",
+  "settings.network.pw.set": "비밀번호 설정",
+  "settings.network.pw.generate": "자동 만들기",
+  "settings.network.pw.yours": "새 비밀번호(한 번만 보여 줍니다)",
+  "settings.network.pw.copy": "복사",
+  "settings.network.pw.copied": "복사됨",
+  "settings.network.pw.copiedToast": "비밀번호를 복사했습니다",
+  "settings.network.pw.saveNow":
+    "지금 비밀번호 관리자에 저장하세요. AgentFlow는 해시된 사본만 저장하므로 다시 보여 줄 수 없습니다.",
+  "settings.network.pw.saved": "저장했어요",
+  "settings.network.pw.setToast": "비밀번호를 설정했습니다",
+  "settings.network.pw.changedToast": "비밀번호를 바꿨고 모든 기기를 로그아웃했습니다",
+  "settings.network.pw.failed": "비밀번호를 저장하지 못했습니다",
+  "settings.network.pw.signsOut": "바꾸면 모든 스마트폰과 태블릿이 로그아웃됩니다.",
+  "settings.network.pw.rule":
+    "{min}자 이상으로 정하세요. 짧은 문장이나 아무 단어 몇 개를 이으면 좋습니다. 아주 흔한 비밀번호, 반복되는 글자, abcdef… 나 12345… 같은 단순한 순서는 쓸 수 없습니다.",
+  "settings.network.pw.tooShort": "{min}자 이상이어야 합니다(지금 {count}자).",
+  "settings.network.pw.tooLong": "{max}자 이하여야 합니다.",
+  "settings.network.pw.repeats": "같은 글자 몇 개가 반복됩니다. 아무 단어 몇 개를 이어 보세요.",
+  "settings.network.pw.sequence": "단순한 순서입니다. 아무 단어 몇 개를 이어 보세요.",
+  "settings.network.pw.common":
+    "아주 흔한 비밀번호와 너무 비슷합니다. 아무 단어 몇 개를 이어 보세요.",
   "settings.network.addresses": "접속 주소",
-  "settings.network.addressesOnDesc":
-    "스마트폰 카메라로 QR 코드를 스캔하거나 브라우저에 주소를 입력하세요.",
-  "settings.network.addressesOffDesc": "네트워크 접근을 켜면 AgentFlow가 응답할 주소입니다.",
-  "settings.network.notOnNetwork": "이 컴퓨터는 현재 네트워크에 연결되어 있지 않습니다.",
+  "settings.network.addressesOnDesc": "휴대폰에서 Tailscale 주소를 열거나 QR 코드를 스캔하세요.",
+  "settings.network.addressesOffDesc":
+    "지금은 이 컴퓨터에서만 열 수 있어요. 휴대폰은 Tailscale로 연결하세요.",
   "settings.network.vpnTip":
-    "외부에서는 개인 VPN(Tailscale, WireGuard)을 사용하세요. 주소가 자동으로 표시됩니다. 일반 HTTP 주소에서는 모바일 알림과 마이크가 제한됩니다. 팁: 스마트폰에서 AgentFlow를 열고 '홈 화면에 추가'를 사용하세요.",
+    "Tailscale이 켜져 있으면 Tailscale 주소가 여기에 자동으로 표시돼요. 팁: 휴대폰에서 AgentFlow를 열고 '홈 화면에 추가'를 사용하세요.",
   "settings.network.signedInDevices": "로그인된 기기",
   "settings.network.signedInDevicesDesc":
     "각 기기는 로그아웃하기 전까지 90일간 로그인 상태를 유지합니다.",

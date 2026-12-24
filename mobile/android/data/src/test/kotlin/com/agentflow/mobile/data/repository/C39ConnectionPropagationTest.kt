@@ -339,6 +339,9 @@ class C39ConnectionPropagationTest {
                 override suspend fun readProfiles(): List<HostProfile> = storedProfiles.value
                 override suspend fun saveProfiles(profiles: List<HostProfile>) { storedProfiles.value = profiles }
                 override suspend fun readToken(profileId: String): String? = tokens[profileId]
+                override suspend fun forgetUnlistedTokens() {
+                    tokens.keys.retainAll(storedProfiles.value.map { it.id }.toSet())
+                }
                 override suspend fun saveToken(profileId: String, token: String?) {
                     if (token == null) tokens.remove(profileId) else tokens[profileId] = token
                 }
@@ -601,6 +604,9 @@ class C39ConnectionPropagationTest {
                 override suspend fun readProfiles(): List<HostProfile> = storedProfiles.value
                 override suspend fun saveProfiles(profiles: List<HostProfile>) { storedProfiles.value = profiles }
                 override suspend fun readToken(profileId: String): String? = tokens[profileId]
+                override suspend fun forgetUnlistedTokens() {
+                    tokens.keys.retainAll(storedProfiles.value.map { it.id }.toSet())
+                }
                 override suspend fun saveToken(profileId: String, token: String?) {
                     if (token == null) tokens.remove(profileId) else tokens[profileId] = token
                 }
@@ -717,6 +723,9 @@ class C39ConnectionPropagationTest {
                     override suspend fun readProfiles(): List<HostProfile> = storedProfiles.value
                     override suspend fun saveProfiles(profiles: List<HostProfile>) { storedProfiles.value = profiles }
                     override suspend fun readToken(profileId: String): String? = tokens[profileId]
+                    override suspend fun forgetUnlistedTokens() {
+                        tokens.keys.retainAll(storedProfiles.value.map { it.id }.toSet())
+                    }
                     override suspend fun saveToken(profileId: String, token: String?) {
                         if (token == null) tokens.remove(profileId) else tokens[profileId] = token
                     }

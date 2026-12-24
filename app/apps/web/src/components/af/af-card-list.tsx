@@ -866,7 +866,7 @@ export function AfCardList({
             ) : cards.length > 0 ? (
               <div
                 data-testid="af-cards-search-empty"
-                className="flex flex-col items-center gap-2.5 px-4 py-10 text-center text-xs text-[var(--fg3)]"
+                className="flex flex-col items-center gap-2.5 px-4 py-[calc(var(--s7u)+var(--s2u))] text-center text-xs text-[var(--fg3)]"
               >
                 <Search className="size-4 text-[var(--fg4)]" aria-hidden="true" />
                 <p className="font-medium text-[var(--fg)]">일치하는 작업이 없습니다</p>

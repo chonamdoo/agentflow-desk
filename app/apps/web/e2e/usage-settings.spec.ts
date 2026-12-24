@@ -1,5 +1,5 @@
 import { expect, type Locator, test } from "@playwright/test";
-import { startE2eServer } from "./support/server";
+import { startProxiedServer } from "./support/proxied-server";
 
 function disclosurePanel(button: Locator) {
   return button.locator("xpath=following-sibling::div[1]");
@@ -83,7 +83,7 @@ test("settings expand remaining limits by service and account without changing r
   page,
 }, info) => {
   test.setTimeout(90000);
-  const server = await startE2eServer({ useAfStub: true });
+  const server = await startProxiedServer({ useAfStub: true });
   const headers = { authorization: `Bearer ${server.token}` };
   try {
     const api = async (method: string, path: string, data: unknown) => {
@@ -129,11 +129,11 @@ test("settings expand remaining limits by service and account without changing r
     let expired = false;
     let failure = false;
     let calls = 0;
-    await page.route("**/api/usage/limits", (r) => {
+    server.onPageRequest("/api/usage/limits", () => {
       calls++;
       return failure
-        ? r.fulfill({ status: 503, json: { error: "offline" } })
-        : r.fulfill({ json: readings(expired) });
+        ? { status: 503, json: { error: "offline" } }
+        : { status: 200, json: readings(expired) };
     });
     for (const theme of ["light", "dark"]) {
       await api("PATCH", "settings", { appearance: { theme, language: "ko" } });
