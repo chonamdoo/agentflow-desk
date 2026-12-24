@@ -3,6 +3,7 @@ use http::{Method, StatusCode};
 use http_body_util::Full;
 use hyper::Response;
 
+use crate::approved_recall::recall_scope_unverified;
 use crate::computer_use::ComputerRouteError;
 use crate::computer_use::protocol::{
     ComputerActionRequest, ComputerTakeoverRequest, OpenPermissionsRequest, PermissionResetScope,
@@ -17,7 +18,8 @@ pub async fn try_handle_computer_http(
     ctx: &Batch4HttpContext<'_>,
 ) -> Option<Response<Full<Bytes>>> {
     if decoded_path == "/api/computer/status" && *method == Method::GET {
-        return Some(match ctx.computer_use.status(ctx.db).await {
+        let scope = crate::mobile_project_guard::read_scope(&recall_scope_unverified());
+        return Some(match ctx.computer_use.status(ctx.db, scope).await {
             Ok(resp) => json_response_opts(StatusCode::OK, &resp, ctx.csp_host, ctx.skip_csp),
             Err(err) => route_error_response(err, ctx),
         });

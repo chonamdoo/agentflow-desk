@@ -4,11 +4,9 @@ import {
   Activity,
   AlertCircle,
   ArrowRightLeft,
-  Bot,
   Cpu,
   FolderPlus,
   GitFork,
-  Inbox,
   Keyboard,
   Languages,
   Layers,
@@ -21,6 +19,7 @@ import {
   Rocket,
   ScanSearch,
   Settings,
+  ShieldCheck,
   SlidersHorizontal,
   Square,
   TextSearch,
@@ -280,13 +279,7 @@ export function CommandPalette() {
           )}
           <CommandGroup heading={t("palette.groupGoTo")}>
             <Row
-              icon={<Bot className="text-[var(--ember,var(--primary))]" />}
-              label={t("nav.orchestrator")}
-              keys="orchestrator"
-              onSelect={run(() => navigate({ to: "/" }))}
-            />
-            <Row
-              icon={<Inbox />}
+              icon={<ShieldCheck />}
               label={t("nav.inbox")}
               keys="inbox"
               onSelect={run(() => navigate({ to: "/inbox" }))}

@@ -18,6 +18,9 @@ use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
 
+#[path = "support/pm_workflow_start.rs"]
+mod workflow_start;
+
 const TEST_TOKEN: &str = "pm-swarm-mcp-e2e-token-0123456789abcdef";
 const TIMEOUT: Duration = Duration::from_secs(25);
 const PM_TOOLS: [&str; 5] = [
@@ -202,6 +205,17 @@ if "afdesk_pm" in servers:
             pm.append(["first", {}])
         else:
             pm.append(["start_queued", pm_tool("start_session", start_args("req-queued-1"))])
+    elif scenario == "calls":
+        for label, tool, args in json.load(open(os.path.join(log, "calls.json"))):
+            pm.append([label, pm_tool(tool, args)])
+    elif scenario == "handoff":
+        with open(os.path.join(log, "handoff.tmp"), "w") as f:
+            json.dump(servers["afdesk_pm"], f)
+        os.replace(os.path.join(log, "handoff.tmp"), os.path.join(log, "handoff.json"))
+        deadline = time.time() + 20
+        while not os.path.exists(os.path.join(log, "go")) and time.time() < deadline:
+            time.sleep(0.05)
+        pm.append(["handoff", {}])
     elif scenario == "budget":
         for i in range(7):
             pm.append(["status_%d" % i, pm_tool("get_project_status", {})])

@@ -24,12 +24,6 @@ pub const FORBIDDEN_CONFIG_FILENAMES: &[&str] = &[
 pub const FORBIDDEN_CONFIG_EXTENSIONS: &[&str] =
     &[".pem", ".key", ".p12", ".pfx", ".keystore", ".jks"];
 
-pub const STANDARD_PROVIDER_HOME_ENV_VARS: &[(&str, bool)] = &[
-    ("CLAUDE_CONFIG_DIR", true),
-    ("CODEX_HOME", true),
-    ("AGY_HOME", false),
-];
-
 pub const HOME_CONFIG_ALLOWED_PREFIXES: &[&str] = &[
     ".claude/",
     ".codex/",
@@ -225,28 +219,6 @@ pub fn collect_protected_login_dirs_with_env(
         push_unique_dir(&mut dirs, resolve_path_for_policy(&dd.join("vault")));
     }
     dirs
-}
-
-pub fn collect_protected_login_dirs_from_env(
-    data_dir: Option<&Path>,
-    home: Option<&str>,
-    env_vars: &[(&str, bool)],
-) -> Vec<String> {
-    let owned: Vec<(String, bool)> = env_vars
-        .iter()
-        .filter_map(|(key, probe_fs)| {
-            std::env::var(key)
-                .ok()
-                .map(|val| val.trim().to_string())
-                .filter(|val| !val.is_empty())
-                .map(|val| (val, *probe_fs))
-        })
-        .collect();
-    let refs: Vec<(&str, bool)> = owned
-        .iter()
-        .map(|(val, probe_fs)| (val.as_str(), *probe_fs))
-        .collect();
-    collect_protected_login_dirs_with_env(data_dir, home, &refs)
 }
 
 pub fn is_forbidden_config_filename(path: &str) -> bool {

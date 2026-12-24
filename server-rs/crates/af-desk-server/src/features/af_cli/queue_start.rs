@@ -416,13 +416,24 @@ impl QueueRound {
             let replaced = match self.lower_permission(project, start, attended).await {
                 Lowering::Unneeded => None,
                 Lowering::Replaced(replaced) => Some(replaced),
-                Lowering::Skip => continue,
-                Lowering::NoSlot => return,
+                not_started => {
+                    if let Some((slot, _)) = &slice {
+                        slot.close_call();
+                    }
+                    if matches!(not_started, Lowering::NoSlot) {
+                        return;
+                    }
+                    continue;
+                }
             };
             if let (Some((slot, _)), Some(replaced)) = (&slice, &replaced) {
                 slot.link(&replaced.request_id);
             }
-            match self.call(project, replaced.as_ref().unwrap_or(start)).await {
+            let outcome = self.call(project, replaced.as_ref().unwrap_or(start)).await;
+            if let Some((slot, _)) = &slice {
+                slot.close_call();
+            }
+            match outcome {
                 StartOutcome::Started(run_id) => {
                     if let Some((slot, slice_id)) = slice {
                         slot.settle(run_id.as_deref());
