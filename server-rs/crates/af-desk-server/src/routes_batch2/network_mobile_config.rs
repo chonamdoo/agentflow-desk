@@ -2838,10 +2838,31 @@ async fn handle_mcp_marketplace(
             Ok(v) => v,
             Err(r) => return Some(*r),
         };
+        let allowed_hosts = match af_desk_db::read_mcp_remote_registry_hosts(ctx.data_dir) {
+            Ok(hosts) => hosts,
+            Err(err) => {
+                let message = match err {
+                    af_desk_db::DbError::InvalidInput { .. } => {
+                        "The saved allowed host list (mcp.remoteRegistryHosts) could not be read, so no remote catalog was fetched. Save the list again in settings."
+                    }
+                    _ => {
+                        "The settings file (settings.json) could not be read, so the allowed host list (mcp.remoteRegistryHosts) is unknown and no remote catalog was fetched. Repair the settings file, then try again."
+                    }
+                };
+                return Some(json_error_opts(
+                    StatusCode::CONFLICT,
+                    "remote_registry_hosts_unreadable",
+                    message,
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ));
+            }
+        };
         return Some(
             match crate::mcp_marketplace_runtime::refresh_remote_catalog(
                 &ctx.state.mcp_remote_catalog,
                 &body,
+                &allowed_hosts,
             )
             .await
             {
