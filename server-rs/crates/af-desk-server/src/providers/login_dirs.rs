@@ -593,6 +593,7 @@ done
     #[test]
     fn user_text_that_reads_like_an_option_does_not_change_the_guard() {
         const TEXT: &str = "afdesk-user-text";
+        const WEB_CHECK: &str = "check https://example.invalid";
         let stage = Stage::new();
         std::fs::write(
             stage.at("data/profiles/acc-a/config.toml"),
@@ -615,45 +616,61 @@ done
                 (TurnPermissionPolicy::ReadOnly, IsolationScope::Bot),
                 (TurnPermissionPolicy::BotWorkspaceWrite, IsolationScope::Bot),
             ] {
-                let spawned = |prompt: &str, role: Option<&str>| {
-                    let turn = stage.launched_saying(
-                        provider,
-                        ToolProfile::WriteWorker,
-                        policy,
-                        isolation,
-                        None,
-                        (prompt, role),
-                    );
-                    stage.spawned(turn.spawn_spec())
-                };
-                for as_role in [false, true] {
-                    let say = |text: &str| {
-                        if as_role {
-                            spawned("check", Some(text))
-                        } else {
-                            spawned(text, None)
-                        }
-                    };
-                    let (program, args) = say(TEXT);
-                    for option in [
-                        "--settings",
-                        "--sandbox",
-                        "-c",
-                        "--ignore-user-config",
-                        "--allowedTools",
-                    ] {
-                        let expected: Vec<String> =
-                            args.iter().map(|arg| arg.replace(TEXT, option)).collect();
-                        assert_eq!(
-                            say(option),
-                            (program.clone(), expected),
-                            "{} {isolation:?} {policy:?} role={as_role} {option}",
-                            provider.descriptor().id
+                for (profile, check) in [
+                    (ToolProfile::WriteWorker, "check"),
+                    (ToolProfile::NoTools, WEB_CHECK),
+                ] {
+                    let spawned = |prompt: &str, role: Option<&str>| {
+                        let turn = stage.launched_saying(
+                            provider,
+                            profile,
+                            policy,
+                            isolation,
+                            None,
+                            (prompt, role),
                         );
+                        stage.spawned(turn.spawn_spec())
+                    };
+                    for as_role in [false, true] {
+                        let say = |text: &str| {
+                            if as_role {
+                                spawned(check, Some(text))
+                            } else {
+                                spawned(text, None)
+                            }
+                        };
+                        let (program, args) = say(TEXT);
+                        for option in [
+                            "--settings",
+                            "--sandbox",
+                            "-c",
+                            "--ignore-user-config",
+                            "--allowedTools",
+                            "--tools",
+                        ] {
+                            let expected: Vec<String> =
+                                args.iter().map(|arg| arg.replace(TEXT, option)).collect();
+                            assert_eq!(
+                                say(option),
+                                (program.clone(), expected),
+                                "{} {isolation:?} {policy:?} role={as_role} {option}",
+                                provider.descriptor().id
+                            );
+                        }
                     }
                 }
             }
         }
+        let turn = stage.launched_saying(
+            SupportedProvider::Claude,
+            ToolProfile::NoTools,
+            TurnPermissionPolicy::ReadOnly,
+            IsolationScope::Session,
+            None,
+            (WEB_CHECK, None),
+        );
+        let (_, args) = stage.spawned(turn.spawn_spec());
+        assert_eq!(after(&args, "--tools"), ["WebFetch"]);
     }
 
     #[tokio::test]
