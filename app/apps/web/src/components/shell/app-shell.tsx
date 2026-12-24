@@ -160,23 +160,6 @@ function Workspace({ remoteDisconnect }: { remoteDisconnect: DesktopRemoteDiscon
   });
   const routeProject = useProject(params.projectId);
   const routeSession = params.sessionId ? currentSession : undefined;
-  useEffect(() => {
-    layout.setActiveRightSessionId(sessionId ?? null);
-    layout.setShellSessionId(sessionId ?? null);
-    layout.rememberConversation((last) =>
-      visitedConversation({ pathname, tab, project: routeProject, session: routeSession, last }),
-    );
-    return () => layout.setShellSessionId(null);
-  }, [
-    sessionId,
-    pathname,
-    tab,
-    routeProject,
-    routeSession,
-    layout.setActiveRightSessionId,
-    layout.setShellSessionId,
-    layout.rememberConversation,
-  ]);
   const work = useWorkBoard(currentSession);
   useRightPanelAutoOpen(sessionId, hasWorkbench);
   useGlobalShortcuts();
@@ -197,19 +180,38 @@ function Workspace({ remoteDisconnect }: { remoteDisconnect: DesktopRemoteDiscon
   const workOwnerId = work.ownerId;
   const workStarted = hasStartedTasks(work.board);
   const answerCount = work.board?.pm.answerCount;
-  const { setRightPanelContext } = layout;
+  const { setRightPanelContext, setShellSessionId, rememberConversation } = layout;
   useEffect(() => {
     setRightPanelContext({
       sessionId: sessionId ?? null,
       mode: panelMode,
       work: workOwnerId ? { ownerId: workOwnerId, autoOpen: workStarted } : null,
     });
-    if (!workOwnerId || answerCount === undefined) return;
-    const { seen, markSeen } = useWorkSeenStore.getState();
-    if (sessionId === workOwnerId || seen[workOwnerId] === undefined) {
-      markSeen(workOwnerId, answerCount);
+    setShellSessionId(sessionId ?? null);
+    rememberConversation((last) =>
+      visitedConversation({ pathname, tab, project: routeProject, session: routeSession, last }),
+    );
+    if (workOwnerId && answerCount !== undefined) {
+      const { seen, markSeen } = useWorkSeenStore.getState();
+      if (sessionId === workOwnerId || seen[workOwnerId] === undefined) {
+        markSeen(workOwnerId, answerCount);
+      }
     }
-  }, [sessionId, panelMode, workOwnerId, workStarted, answerCount, setRightPanelContext]);
+    return () => setShellSessionId(null);
+  }, [
+    sessionId,
+    pathname,
+    tab,
+    routeProject,
+    routeSession,
+    panelMode,
+    workOwnerId,
+    workStarted,
+    answerCount,
+    setRightPanelContext,
+    setShellSessionId,
+    rememberConversation,
+  ]);
   const panel = sessionId && (hasWorkbench || hasSideChat || workOwnerId) ? sessionId : null;
   const isDisconnected = Boolean(remoteDisconnect);
 
