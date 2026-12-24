@@ -382,9 +382,14 @@ async fn wait_for_checkpoint_count(
     }
 }
 
-async fn start_restore_session(harness: &DerivedHarness) -> String {
+async fn start_restore_session(harness: &DerivedHarness, seed: &[(&str, &str)]) -> String {
     harness.install_provider(SupportedProvider::Codex);
     init_git_repo(&harness.repo_dir);
+    for (file, content) in seed {
+        let target = harness.repo_dir.join(file);
+        fs::create_dir_all(target.parent().expect("parent")).expect("seed parent");
+        fs::write(target, content).expect("seed");
+    }
     let (st, proj) = harness
         .call(
             Method::POST,
@@ -420,7 +425,7 @@ async fn start_restore_session(harness: &DerivedHarness) -> String {
 #[tokio::test]
 async fn restoring_one_renamed_file_brings_back_the_old_name() {
     let harness = DerivedHarness::start("restore-rename").await;
-    let sid = start_restore_session(&harness).await;
+    let sid = start_restore_session(&harness, &[]).await;
     let repo = &harness.repo_dir;
     fs::create_dir(repo.join("moved")).expect("create moved");
     run_git_sync(repo, &["mv", "src/lib.rs", "moved/lib.rs"]);
@@ -462,55 +467,129 @@ async fn restoring_one_renamed_file_brings_back_the_old_name() {
     assert_eq!(diff["files"][0]["change"], "rename", "{diff}");
 }
 
-#[tokio::test]
-async fn restoring_a_renamed_file_never_overwrites_a_file_at_its_old_name() {
-    let harness = DerivedHarness::start("restore-rename-taken").await;
-    let sid = start_restore_session(&harness).await;
-    let repo = &harness.repo_dir;
-    fs::rename(repo.join("src/lib.rs"), repo.join("moved.rs")).expect("rename");
-    for ignored in [false, true] {
-        if ignored {
-            fs::write(repo.join(".git/info/exclude"), "src/lib.rs\n").expect("exclude");
-        }
-        fs::write(repo.join("src/lib.rs"), "user work\n").expect("write at old name");
-        let (st, refused) = harness
-            .call(
-                Method::POST,
-                &format!("/api/sessions/{sid}/restore"),
-                Some(json!({ "index": 0, "paths": ["moved.rs"] })),
-            )
-            .await;
-        assert_eq!(st, StatusCode::CONFLICT, "ignored={ignored} {refused}");
-        assert_eq!(refused["error"]["code"], "restore_failed");
-        assert_eq!(
-            fs::read_to_string(repo.join("src/lib.rs")).expect("read old name"),
-            "user work\n"
-        );
-        assert!(repo.join("moved.rs").exists(), "ignored={ignored}");
-    }
-}
+type Files<'a> = &'a [(&'a str, Option<&'a str>)];
 
 #[tokio::test]
-async fn restoring_a_new_copy_of_an_edited_file_deletes_only_the_copy() {
-    let harness = DerivedHarness::start("restore-copy").await;
-    let sid = start_restore_session(&harness).await;
-    let repo = &harness.repo_dir;
+async fn restoring_a_new_file_never_overwrites_and_never_refuses() {
+    let old = "pub fn v() -> i32 { 1 }\n";
     let edited = "pub fn v() -> i32 { 1 }\npub fn w() {}\n";
-    fs::copy(repo.join("src/lib.rs"), repo.join("copy.rs")).expect("copy");
-    fs::write(repo.join("src/lib.rs"), edited).expect("edit original");
-    let (st, restored) = harness
-        .call(
-            Method::POST,
-            &format!("/api/sessions/{sid}/restore"),
-            Some(json!({ "index": 0, "paths": ["copy.rs"] })),
-        )
-        .await;
-    assert_eq!(st, StatusCode::OK, "{restored}");
-    assert!(!repo.join("copy.rs").exists(), "{restored}");
-    assert_eq!(
-        fs::read_to_string(repo.join("src/lib.rs")).expect("read original"),
-        edited
-    );
+    let grown = "pub fn v() -> i32 { 1 }\npub fn grown_one() {}\npub fn grown_two() {}\npub fn grown_three() {}\n";
+    let lines: Vec<String> = (0..10)
+        .map(|i| format!("pub fn part_{i}() {{}}\n"))
+        .collect();
+    let (whole, kept, moved_out) = (lines.concat(), lines[..3].concat(), lines[3..].concat());
+    let twin = "pub fn init() {}\n";
+    let work = "user work\n";
+    let harness = DerivedHarness::start("restore-new-file").await;
+    let sid = start_restore_session(
+        &harness,
+        &[("big.rs", &whole), ("a/mod.rs", twin), ("b/mod.rs", twin)],
+    )
+    .await;
+    let repo = &harness.repo_dir;
+    let rows: [(&str, Files, &str, Files); 8] = [
+        (
+            "renamed",
+            &[("src/lib.rs", None), ("moved/lib.rs", Some(edited))],
+            "moved/lib.rs",
+            &[("src/lib.rs", Some(old)), ("moved/lib.rs", None)],
+        ),
+        (
+            "new file at the old name",
+            &[("moved.rs", Some(old)), ("src/lib.rs", Some(work))],
+            "moved.rs",
+            &[("src/lib.rs", Some(work)), ("moved.rs", None)],
+        ),
+        (
+            "ignored file at the old name",
+            &[
+                ("moved.rs", Some(old)),
+                ("src/lib.rs", Some(work)),
+                (".git/info/exclude", Some("src/lib.rs\n")),
+            ],
+            "moved.rs",
+            &[("src/lib.rs", Some(work)), ("moved.rs", None)],
+        ),
+        (
+            "file where the old folder was",
+            &[
+                ("src/lib.rs", None),
+                ("moved.rs", Some(old)),
+                ("src", Some(work)),
+            ],
+            "moved.rs",
+            &[("src", Some(work)), ("moved.rs", None)],
+        ),
+        (
+            "copied, original edited",
+            &[("copy.rs", Some(old)), ("src/lib.rs", Some(edited))],
+            "copy.rs",
+            &[("src/lib.rs", Some(edited)), ("copy.rs", None)],
+        ),
+        (
+            "copied, original grown",
+            &[("copy.rs", Some(old)), ("src/lib.rs", Some(grown))],
+            "copy.rs",
+            &[("src/lib.rs", Some(grown)), ("copy.rs", None)],
+        ),
+        (
+            "most of a file split out",
+            &[("part.rs", Some(&moved_out)), ("big.rs", Some(&kept))],
+            "part.rs",
+            &[("big.rs", Some(&kept)), ("part.rs", None)],
+        ),
+        (
+            "renamed beside a rewritten twin",
+            &[
+                ("a/mod.rs", Some(work)),
+                ("b/mod.rs", None),
+                ("c/mod.rs", Some(twin)),
+            ],
+            "c/mod.rs",
+            &[
+                ("a/mod.rs", Some(work)),
+                ("b/mod.rs", Some(twin)),
+                ("c/mod.rs", None),
+            ],
+        ),
+    ];
+    let url = format!("/api/sessions/{sid}/restore");
+    let mut wrong = Vec::new();
+    for (name, changes, path, expected) in rows {
+        for (file, content) in changes {
+            let target = repo.join(file);
+            let parent = target.parent().expect("parent");
+            if let Some(content) = content {
+                fs::create_dir_all(parent).expect("create parent");
+                fs::write(&target, content).expect("write");
+            } else {
+                fs::remove_file(&target).expect("remove");
+                let _ = fs::remove_dir(parent);
+            }
+        }
+        let (st, body) = harness
+            .call(
+                Method::POST,
+                &url,
+                Some(json!({ "index": 0, "paths": [path] })),
+            )
+            .await;
+        if st != StatusCode::OK {
+            wrong.push(format!("{name}: {st} {body}"));
+        }
+        for (file, content) in expected {
+            let found = fs::read_to_string(repo.join(file)).ok();
+            if found.as_deref() != *content {
+                wrong.push(format!("{name}: {file} is {found:?}"));
+            }
+        }
+        fs::write(repo.join(".git/info/exclude"), "").expect("clear exclude");
+        let (st, body) = harness
+            .call(Method::POST, &url, Some(json!({ "index": 0 })))
+            .await;
+        assert_eq!(st, StatusCode::OK, "reset after {name}: {body}");
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 #[tokio::test]
