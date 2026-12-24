@@ -16,9 +16,7 @@ case " $* " in
 esac
 `;
 
-test("side and review chats cannot pick a higher permission, other chats can", async ({
-  page,
-}, info) => {
+test("a side chat cannot pick a higher permission, other chats can", async ({ page }, info) => {
   test.setTimeout(90_000);
   page.setDefaultTimeout(15_000);
   const server = await startE2eServer({

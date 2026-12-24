@@ -437,6 +437,8 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "composer.permissions": "권한",
   "composer.sessionPermissions": "이 대화의 권한",
   "composer.readOnlyChat": "읽기 전용 대화라 권한을 올릴 수 없어요.",
+  "composer.readOnlyChatHandoff":
+    "{name}에서는 읽기 전용 대화를 이어 갈 수 없어요. 다른 AI를 골라 주세요.",
   "composer.level.read_only": "읽기 전용",
   "composer.level.supervised": "승인 후 실행",
   "composer.level.auto": "자동",

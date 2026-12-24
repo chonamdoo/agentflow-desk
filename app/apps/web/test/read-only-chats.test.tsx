@@ -1,11 +1,13 @@
-import type { ForkOrigin, Session } from "@codeden/contracts";
+import type { ForkOrigin, ProviderInfo, Session } from "@codeden/contracts";
 import { cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { SessionOptions } from "@/components/composer/session-options";
+import { handoffTargetProblem } from "@/components/thread/handoff-dialog";
 import { DetailsPanel } from "@/components/workbench/details-panel";
 import { ApiRequestError } from "@/lib/api/http";
 import { createMockClient } from "@/lib/api/mock";
 import { makeSession } from "@/lib/api/mock/fixtures/helpers";
+import { providers } from "@/lib/api/mock/fixtures/world";
 import { sessionsKeepingLevel } from "@/lib/project-permissions";
 import { snapshotKey } from "@/lib/queries";
 import { renderWithClient } from "./utils";
@@ -94,6 +96,24 @@ describe("other chats keep their permission picker", () => {
     expect(item("Full").getAttribute("aria-disabled")).toBeNull();
     fireEvent.click(item("Full"));
     await waitFor(() => expect(updateSession).toHaveBeenCalledWith("s-chat", { autonomy: "full" }));
+  });
+});
+
+describe.each(["side_chat", "review"] as const)("handing off a %s chat", (kind) => {
+  const native = providers.find((p) => p.id === "claude") as ProviderInfo;
+  const plain = {
+    ...native,
+    displayName: "Plain",
+    capabilities: { ...native.capabilities, readOnly: false },
+  };
+
+  it.each(["full", "read_only"] as const)("saved as %s, asks for another agent", (autonomy) => {
+    const chat = agent({ autonomy, forkedFrom: from(kind) });
+
+    expect(handoffTargetProblem(chat, plain)).toBe(
+      "Plain can't continue a read-only chat. Pick another agent.",
+    );
+    expect(handoffTargetProblem(chat, native)).toBeNull();
   });
 });
 

@@ -442,6 +442,7 @@ export const enPages = {
   "composer.permissions": "Permissions",
   "composer.sessionPermissions": "Permissions for this session",
   "composer.readOnlyChat": "This chat is read-only, so its permissions can't be raised.",
+  "composer.readOnlyChatHandoff": "{name} can't continue a read-only chat. Pick another agent.",
   "composer.level.read_only": "Read-only",
   "composer.level.supervised": "Supervised",
   "composer.level.auto": "Auto",
