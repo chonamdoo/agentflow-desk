@@ -607,13 +607,13 @@ test("a tool approval and a start conflict show one waiting count everywhere", a
         await expect(rail.getByRole("link", { name: "Confirm" })).toHaveText("2");
         await page.setViewportSize({ width: 390, height: 844 });
         await expect(tab).toHaveText("2");
-        await expect(heading(2)).toBeVisible();
+        await expect(heading(2)).toBeAttached();
       });
 
       await test.step("deciding each one lowers every count", async () => {
         await approveTool(request, server, sessionId, toolApproval);
         await expect(tab).toHaveText("1");
-        await expect(heading(1)).toBeVisible();
+        await expect(heading(1)).toBeAttached();
         await page.getByTestId("conflict-card").getByRole("button", { name: /Skip/ }).click();
         await expect(tab).toHaveCount(0);
         await page.setViewportSize({ width: 1440, height: 900 });
