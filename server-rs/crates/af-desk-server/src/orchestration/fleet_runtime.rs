@@ -45,6 +45,7 @@ pub struct OrchestrationRuntime {
     pub coalescer: SharedWakeCoalescer,
     /// Class A fleet projector that also owns the global hold gate.
     pub fleet: SharedFleetProjector,
+    pub work_slot_gate: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl OrchestrationRuntime {
@@ -58,6 +59,7 @@ impl OrchestrationRuntime {
             fair: SharedFairScheduler::new(fair),
             coalescer: SharedWakeCoalescer::new(coalesce),
             fleet: SharedFleetProjector::new(fleet),
+            work_slot_gate: Arc::default(),
         }
     }
 

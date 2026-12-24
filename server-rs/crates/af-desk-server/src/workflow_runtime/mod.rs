@@ -1,7 +1,5 @@
-pub(crate) mod channel_text;
 pub mod executor;
 pub mod skills;
-pub(crate) mod telegram_receive;
 pub mod triggers;
 pub mod types;
 pub mod webhook_wake;

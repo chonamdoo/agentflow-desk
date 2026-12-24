@@ -1964,7 +1964,7 @@ fn build_reconcile_argv(body: &Value) -> Result<Option<ScreenAfOpTarget>, Screen
     Ok(Some((out, needs_project)))
 }
 
-pub(super) fn non_empty_body_str<'a>(body: &'a Value, keys: &[&str]) -> Option<&'a str> {
+pub(crate) fn non_empty_body_str<'a>(body: &'a Value, keys: &[&str]) -> Option<&'a str> {
     for key in keys {
         if let Some(s) = body
             .get(*key)
@@ -4412,6 +4412,7 @@ pub struct AfSupervisedSpawn<'a> {
     pub stdout: Stdio,
     pub stderr: Stdio,
     pub publish_credential: Option<&'a PublishCredentialHandle>,
+    pub project_ci_env: bool,
 }
 
 #[derive(Debug)]
@@ -4455,6 +4456,9 @@ pub async fn spawn_af_supervised(
     strip_publish_credential_env_with_isolation(&mut cmd, isolation_active);
     if let Some(ref root) = state_root {
         cmd.env("AGENT_FLOW_STATE_ROOT", root);
+    }
+    if spawn.project_ci_env && std::env::var_os("CI").is_none() {
+        cmd.env("CI", "true");
     }
     let mut child = cmd.spawn().map_err(|err| AfInvokeError {
         code: "af_invoke_failed",

@@ -1109,6 +1109,7 @@ impl DeskDb {
                     } else {
                         map.remove("factoryEnabledAt");
                         map.remove("worker");
+                        map.remove("workerRefusal");
                     }
                 }
                 let loop_state = if current_project.kill_switch {

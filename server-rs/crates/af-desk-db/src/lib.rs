@@ -35,6 +35,7 @@ pub mod factory_duration;
 pub mod history_paging;
 pub mod limit_resume;
 pub mod lsp_install_intents;
+pub mod material_refs;
 pub mod memory_restore_review;
 pub mod memory_scope;
 pub mod migrate;
@@ -76,9 +77,9 @@ pub mod skill_release;
 pub mod starter_issues;
 pub mod storage_maintenance;
 pub mod subagent_stop;
-pub mod telegram_receive;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
+mod tool_call_items;
 pub mod tool_schema;
 pub mod types;
 pub mod validation;
@@ -179,6 +180,13 @@ pub use multi_account::{
     AccountImpactCapabilities, AccountImpactPreservedRecords, AccountImpactProject,
     AccountImpactScheduledJob, AccountImpactSummary, MAX_ACCOUNT_DISPLAY_ALIAS_CHARS,
     default_account_display_label,
+};
+pub use pm_swarm::work::{
+    NewPmWorkTask, NewWorkRequest, PAUSED_BY_INTERRUPT, PAUSED_BY_RESTART, PAUSED_BY_USER,
+    PmAnswerSummary, PmWorkPlanInput, PmWorkTask, START_FAILED, WORK_REQUEST_PREFIX,
+    WORK_SESSION_PURPOSE, WorkCompletion, WorkMessage, WorkOption, WorkOwnerMessage, WorkRequest,
+    WorkRequestPhase, WorkRequestType, WorkSendChannel, WorkSendOutcome, WorkSessionNotes,
+    WorkTurn,
 };
 pub use pm_swarm::{
     BindingStatus, ConsumedHomeBinding, HomeTargetBinding, NewHomeTargetBinding, NewPmSwarmSlice,

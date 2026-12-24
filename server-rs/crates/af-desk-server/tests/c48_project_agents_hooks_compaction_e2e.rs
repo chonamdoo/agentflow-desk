@@ -1359,10 +1359,14 @@ async fn compaction_model_change_cancel_and_resume_preserve_instructions_permiss
                 )
                 .await;
                 assert_eq!(st_ev, StatusCode::OK);
-                if snap_ev["items"]
-                    .to_string()
-                    .contains("src/interrupted_work.rs")
-                {
+                let evidence_saved = snap_ev["items"].as_array().is_some_and(|items| {
+                    items.iter().any(|entry| {
+                        entry["item"]["fileEvidence"]
+                            .to_string()
+                            .contains("src/interrupted_work.rs")
+                    })
+                });
+                if evidence_saved {
                     break;
                 }
                 assert!(
@@ -1453,11 +1457,7 @@ async fn compaction_model_change_cancel_and_resume_preserve_instructions_permiss
                 assert!(!turn6.contains("--dangerously-skip-permissions"), "{turn6}");
             }
             "codex" => {
-                assert!(
-                    turn6.contains("--sandbox\nread-only")
-                        || turn6.contains("sandbox_mode=\"read-only\""),
-                    "{turn6}"
-                );
+                assert!(turn6.contains("sandbox_mode=\"read-only\""), "{turn6}");
                 assert!(
                     !turn6.contains("--dangerously-bypass-approvals-and-sandbox"),
                     "{turn6}"
@@ -1579,7 +1579,7 @@ async fn codex_session_not_found_reseed_preserves_project_and_global_instruction
         "codex session_not_found reseed must preserve work items and completion evidence: {reseed_call}"
     );
     assert!(
-        reseed_call.contains("--sandbox\nread-only"),
+        reseed_call.contains("-c\nsandbox_mode=\"read-only\""),
         "codex reseed must preserve read-only permission scope: {reseed_call}"
     );
 
