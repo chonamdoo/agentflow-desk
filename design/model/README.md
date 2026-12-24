@@ -593,7 +593,7 @@ cargo test --manifest-path design/model/Cargo.toml --bin check_model_drift
 | `policy_model` | `P10` | 없음 | 사람이 따르는 절차라 제품 코드가 없다. |
 | `policy_model` | `P11`·`P13`의 직접 API 부분, `P14`–`P16`, `P18`, `P20`, `P21` | 꺼짐 | `evaluate_pre_binding`·`verify_turn_pin`·`evaluate_selection_conflict`는 `DirectApiCallExecutor`만 부르고, 이 실행기는 제품 호출처가 없다(`#2421` 미병합). 지금은 `direct_api_selection_gate`가 봇의 직접 API 선택을 거절한다(#2597). |
 | `policy_model` | `P22` 연결 저장 | 꺼짐 | `owner_authorization`·`validate_owner_actor`·`upsert_verified_direct_api_binding`은 시험만 부른다. 제품의 저장 경로 `upsert_provider_binding_as`는 직접 API 연결을 `unsupported_harness`로 모두 거절한다(#2597). |
-| `worktree_retirement_model` | `T1` 열린 PR 제외 | 없음 | `has_open_pull_request`는 `sessions.pr`을 읽지만 이 열을 쓰는 제품 코드가 없다(시험만 쓴다). 열린 PR이 있는 작업 폴더도 보관하고 기한이 지나면 자동 정리 대상이 된다. 변이 `ttl_drop_pr`과 같다(#2596). |
+| `worktree_retirement_model` | `T1` 열린 PR 제외 | 일부 | 보관과 자동 정리는 지우기 직전에 `ensure_published`로 GitHub에 열린 PR을 묻는다. 열려 있거나 확인하지 못하면 폴더를 남긴다. 포크에서 연 PR은 원래 저장소가 리모트나 연결된 PR 기록에 없으면 보지 못한다. 이때도 커밋은 포크에 푸시된 상태다(#2596). |
 | `direct_api_call_model` | 호출 전체 | 꺼짐 | `#2421` 미병합이라 `DirectApiCallExecutor`의 제품 호출처가 없다. |
 | `completion_check_model` | 전체 | 없음 | `#2526` 미병합이라 구현 전이다. |
 | `server_release_model` | 전체 | 없음 | `#2576` 미병합이라 구현 전이다. |

@@ -295,7 +295,7 @@ for (const role of ["PM", "HOME"]) {
       const project = await setup();
       const held = `${role}HOLD`;
       const next = `${role}NEXT`;
-      await page.goto(url + (role === "PM" ? `/projects/${project}/pm` : "/"));
+      await page.goto(url + (role === "PM" ? `/projects/${project}/pm` : "/home"));
       const { sessionId } = await send(page, held);
       await expect.poll(hits, { timeout: 10_000 }).toEqual([held]);
       expect((await send(page, next)).sessionId).toBe(sessionId);
