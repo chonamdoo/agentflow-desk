@@ -111,7 +111,24 @@ describe("Factory spendToday scalar alignment (G-23)", () => {
       },
       items: [],
       held: [],
-      digests: [],
+      digests: [
+        {
+          id: "digest-1",
+          day: "2026-12-07",
+          digest: {
+            id: "digest-1",
+            projectId: storefront.id,
+            day: "2026-12-07",
+            shipped: [{ itemId: "item-1", title: "Search" }],
+            rejected: [],
+            waiting: [{ itemId: "item-2", title: "Filters", stage: "building" }],
+            totalItems: 2,
+            text: "Factory digest (2026-12-07): 1 shipped, 0 rejected, 1 waiting",
+            createdAt: "2026-12-07T09:00:00Z",
+          },
+          createdAt: "2026-12-07T09:00:00Z",
+        },
+      ],
       lessons: [],
       worker: { attached: true, reason: "" },
     };
@@ -144,6 +161,11 @@ describe("Factory spendToday scalar alignment (G-23)", () => {
     expect(status.spendToday).toBe(12.5);
     expect(status.limits.dailyBudget.usd).toBe(25);
     expect(status.loopState).toBe("idle");
+    expect(status.lastDigest).toMatchObject({
+      day: "2026-12-07",
+      shipped: [{ itemId: "item-1", title: "Search" }],
+      waiting: [{ itemId: "item-2", title: "Filters" }],
+    });
 
     const nullSpend = {
       ...attachedWithoutInlineLimits,

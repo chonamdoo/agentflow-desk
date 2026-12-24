@@ -1,5 +1,5 @@
 import { Link } from "@tanstack/react-router";
-import { Activity, CheckCircle2, Cpu, Home, PanelLeftOpen, Search } from "lucide-react";
+import { Activity, Cpu, PanelLeftOpen, Search, ShieldCheck } from "lucide-react";
 import { Fragment, type ReactNode } from "react";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useI18n } from "@/lib/i18n";
@@ -48,7 +48,6 @@ export function SidebarRail({ onExpand }: { onExpand?: () => void } = {}) {
   const toggleLayout = useLayoutStore((s) => s.toggleSidebar);
   const toggleSidebar = onExpand ?? toggleLayout;
   const openPalette = useUiStore((s) => s.setPaletteOpen);
-  const homeActive = useIsActive("/");
   const inboxActive = useIsActive("/inbox");
   const botsActive = useIsActive("/bots", false);
   const healthStudioActive = useIsActive("/health-studio", false);
@@ -80,14 +79,9 @@ export function SidebarRail({ onExpand }: { onExpand?: () => void } = {}) {
             <Search className="size-4" />
           </button>
         </RailItem>
-        <RailItem label={t("nav.home")} active={homeActive}>
-          <Link to="/" aria-label={t("nav.home")}>
-            <Home className="size-4" />
-          </Link>
-        </RailItem>
         <RailItem label={t("nav.railInbox", { count: inboxCount })} active={inboxActive}>
           <Link to="/inbox" aria-label={t("nav.inbox")}>
-            <CheckCircle2 className="size-4" />
+            <ShieldCheck className="size-4" />
             {inboxCount > 0 && (
               <span className="absolute top-1 right-1 flex h-3.5 min-w-3.5 items-center justify-center rounded-full bg-status-waiting px-1 text-[9px] font-bold text-black/80">
                 {inboxCount}

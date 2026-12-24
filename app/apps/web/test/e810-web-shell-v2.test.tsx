@@ -134,15 +134,12 @@ describe("shell route titles and bottom navigation", () => {
   });
 
   it("maps top-level tab routes to showMobileBottomNav=true with exact mobileTab", () => {
-    expect(resolveShellRoute("/")).toMatchObject({
-      showMobileBottomNav: true,
-      mobileTab: "home",
-    });
     expect(resolveShellRoute("/inbox")).toMatchObject({
       showMobileBottomNav: true,
       mobileTab: "inbox",
     });
     for (const projectPath of [
+      "/",
       "/projects/p-1",
       "/projects/p-1/new",
       "/projects/p-1/pm",
@@ -179,6 +176,7 @@ describe("shell route titles and bottom navigation", () => {
 
   it("maps auxiliary routes to showMobileBottomNav=true with mobileTab=null", () => {
     for (const auxPath of [
+      "/home",
       "/search",
       "/think",
       "/health-studio",
@@ -324,7 +322,8 @@ describe("AppShell single chrome owner & zero-remount viewport transitions", () 
         expect(hasFooter).toBe(false);
         expect(hasBottomNav).toBe(true);
         expect(screen.queryByTestId("ambient-bar")).toBeNull();
-        expect(screen.getByTestId("mobile-tab-home").getAttribute("aria-current")).toBe("page");
+        expect(screen.queryByTestId("mobile-tab-home")).toBeNull();
+        expect(screen.getByTestId("mobile-tab-projects").getAttribute("aria-current")).toBe("page");
         expect(screen.queryByTestId("mobile-tab-settings")).toBeNull();
       } else {
         expect(hasFooter).toBe(true);
@@ -337,7 +336,7 @@ describe("AppShell single chrome owner & zero-remount viewport transitions", () 
     expect(textarea.getAttribute("data-composing")).toBe("false");
   });
 
-  it("renders 0 bottom tabs on phone conversation/session/update routes and 3 unselected tabs on search", async () => {
+  it("renders 0 bottom tabs on phone conversation/session/update routes and 2 unselected tabs on search", async () => {
     createMatchMediaController(360);
     const session = makeSession({
       id: "s-route-title",
@@ -415,9 +414,9 @@ describe("AppShell single chrome owner & zero-remount viewport transitions", () 
       await router.navigate({ to: "/search" });
     });
     const pill = await screen.findByTestId("mobile-bottom-nav-pill");
-    expect(pill.children.length).toBe(3);
+    expect(pill.children.length).toBe(2);
     expect(screen.queryByTestId("mobile-tab-bots")).toBeNull();
-    for (const id of ["mobile-tab-home", "mobile-tab-inbox", "mobile-tab-projects"]) {
+    for (const id of ["mobile-tab-inbox", "mobile-tab-projects"]) {
       expect(screen.getByTestId(id).getAttribute("aria-current")).toBeNull();
       expect(screen.getByTestId(id).getAttribute("data-active")).toBe("false");
     }

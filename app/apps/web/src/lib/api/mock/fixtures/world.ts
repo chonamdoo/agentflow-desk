@@ -537,5 +537,7 @@ export const settings = (() => {
   s.voice.readAloud.enabled = true;
   s.voice.readAloud.onlyWhenUnfocused = true;
   s.notifications.browser = true;
+  s.compaction.idleCompactEnabled = false;
+  s.compaction.idleCompactMinUsedPercent = 50;
   return s;
 })();
