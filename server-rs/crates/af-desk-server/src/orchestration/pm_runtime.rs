@@ -4747,8 +4747,12 @@ mod tests {
                 .expect("running turn");
             let session = db.get_session(session_id).expect("session");
             let accounts = db.list_provider_accounts().expect("accounts");
-            let account = crate::session_runner::next_turn_account(&session, &accounts)
-                .expect("next account");
+            let login_in_use = db
+                .session_login_in_use(session_id, &session.provider)
+                .expect("login in use");
+            let account =
+                crate::session_runner::next_turn_account(&session, &accounts, login_in_use)
+                    .expect("next account");
             let resume_at = chrono::Utc::now() - chrono::TimeDelta::minutes(minutes_ago);
             db.fail_session_turn_with_params(FailSessionTurnParams {
                 session_id,
