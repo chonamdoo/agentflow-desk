@@ -1718,7 +1718,8 @@ async fn handle_tool_call(
         "qa_mobile_boot" => execute_qa_mobile_boot(&args, caller, ctx).await,
         _ => {
             if let McpCaller::ScopedToken { session_id, .. } = caller
-                && caller.session_tool_scope() == Some(crate::work_items::SessionMcpScope::WorkTask)
+                && caller.session_tool_scope()
+                    == Some(crate::work_items::SessionMcpScope::WorkTask)
                 && crate::orchestration::pm_work_tools::WORK_TASK_TOOLS.contains(&tool)
             {
                 mutated = true;
