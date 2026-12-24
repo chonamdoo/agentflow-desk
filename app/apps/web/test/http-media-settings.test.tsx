@@ -72,6 +72,7 @@ describe("HTTP Endpoint Allowed Hosts settings", () => {
 
     const hostChip = await within(section).findByTestId("http-endpoint-host-api.venice.ai");
     expect(hostChip.textContent).toContain("api.venice.ai");
+    await waitFor(() => expect(addBtn).toHaveProperty("disabled", false));
 
     fireEvent.change(input, { target: { value: "api.venice.ai" } });
     fireEvent.click(addBtn);

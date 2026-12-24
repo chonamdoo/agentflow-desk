@@ -3,6 +3,7 @@ pub mod follow_ups;
 pub mod github_gh;
 pub mod loop_task;
 pub mod ports;
+pub mod revert_port;
 mod signed_readiness;
 pub mod vision;
 #[cfg(test)]
@@ -2630,7 +2631,8 @@ mod tests {
     async fn merge_scan_accepts_landed_commit_and_rejects_stored_pr_head_for_every_merge_method() {
         let root = unique_temp_dir("merge-methods");
         let committer = [("GIT_COMMITTER_NAME", "Merge Button")];
-        let methods: [(&str, &[&[&str]], &[&str]); 3] = [
+        type MergeMethodCase<'a> = (&'a str, &'a [&'a [&'a str]], &'a [&'a str]);
+        let methods: [MergeMethodCase; 3] = [
             (
                 "squash",
                 &[

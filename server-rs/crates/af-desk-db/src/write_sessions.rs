@@ -21,11 +21,14 @@ use crate::read::{
 use crate::role_sessions::open_role_session_ids_newest_first;
 use crate::settings::{is_known_provider_id, is_registered_provider_id, normalize_provider_id};
 use crate::worktree_claims::{
-    CreatedWorktree, ensure_paths_not_retiring, ensure_session_worktree_available_on_conn,
-    record_worktree_identity_on_conn, worktree_was_replaced_on_conn,
+    CreatedWorktree, SessionWorktreeBinding, ensure_paths_not_retiring,
+    ensure_session_worktree_available_on_conn, record_worktree_identity_on_conn,
+    worktree_was_replaced_on_conn,
 };
 use crate::write::{append_event_on_conn, new_uuid, now_iso, with_write_tx};
 use crate::write_usage::UsageInitiatorKind;
+
+type StaleWorktreeRow = (String, Option<String>, String, String, Option<String>);
 
 const MAX_RECORDED_PROVIDER_TURN_IDS: usize = 256;
 
@@ -2353,10 +2356,12 @@ fn create_session_on_conn_with_git_refs(
     ensure_paths_not_retiring(&[workspace, &cwd])?;
     let (worktree_origin, _recorded_fp) = record_worktree_identity_on_conn(
         tx,
-        &id,
-        project_id.as_deref(),
-        requested_worktree.as_deref(),
-        workspace,
+        &SessionWorktreeBinding {
+            session_id: &id,
+            project_id: project_id.as_deref(),
+            requested_worktree: requested_worktree.as_deref(),
+            path: workspace,
+        },
         forked_from.as_deref(),
         &now,
         created,
@@ -3047,7 +3052,7 @@ impl DeskDb {
             let mut last_updated: Option<String> = None;
             let mut last_id: Option<String> = None;
             while candidates.len() < PAGE_SIZE {
-                let page: Vec<(String, Option<String>, String, String, Option<String>)> = stmt
+                let page: Vec<StaleWorktreeRow> = stmt
                     .query_map(
                         params![cutoff_iso, last_updated.as_deref(), last_id.as_deref()],
                         |r| {
@@ -5518,7 +5523,7 @@ impl DeskDb {
         let update_sql = format!(
             "UPDATE inbox_items SET status = ?2, resolution = COALESCE(?3, resolution), \
              resolved_at = ?4, updated_at = ?5 WHERE id = ?1 AND (?6 IS NULL OR status = ?6) AND {}",
-            crate::read::row_or_session_in_allowed_projects("inbox_items", 7)
+            crate::read::inbox_in_allowed_projects(7)
         );
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
@@ -5566,7 +5571,7 @@ impl DeskDb {
                     &format!(
                         "UPDATE inbox_items SET status = 'open', attempts = attempts + 1, \
                          resolved_at = NULL, updated_at = ?2 WHERE id = ?1 AND {}",
-                        crate::read::row_or_session_in_allowed_projects("inbox_items", 3)
+                        crate::read::inbox_in_allowed_projects(3)
                     ),
                     params![iid, now, allowed],
                 )?;

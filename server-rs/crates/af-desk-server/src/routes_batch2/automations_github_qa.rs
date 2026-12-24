@@ -665,7 +665,8 @@ pub async fn handle(
             ));
         }
         let scope = crate::mobile_project_guard::read_scope(&b1.recall_scope);
-        let aliases = match run_db(ctx.db, Registry::aliases).await {
+        let writer = scope.clone();
+        let aliases = match run_db(ctx.db, move |db| writer.aliases_in(db)).await {
             Ok(aliases) => aliases,
             Err(err) => return Some(db_error_response(err, &b1)),
         };
@@ -688,6 +689,7 @@ pub async fn handle(
                 ctx.skip_csp,
             ));
         }
+        crate::budget_alerts::check(ctx.db).await;
         let data_dir = ctx.data_dir.to_path_buf();
         let res = run_db(ctx.db, move |db| Ok(db.usage_settings(Some(&data_dir)))).await;
         return Some(match res {

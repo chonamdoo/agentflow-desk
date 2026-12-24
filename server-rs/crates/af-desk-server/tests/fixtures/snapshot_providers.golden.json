@@ -118,7 +118,7 @@
         "autoFallback": false,
         "afCodingDelegation": false,
         "readOnly": false,
-        "liveTodoStream": false,
+        "liveTodoStream": true,
         "liveSubagentStream": false,
         "officialLogin": false,
         "identityVerification": false,
