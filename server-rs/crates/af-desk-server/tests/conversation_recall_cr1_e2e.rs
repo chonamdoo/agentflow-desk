@@ -304,7 +304,7 @@ fn build_recording_fake_claude(
         None => String::new(),
     };
     let script = format!(
-        "#!/bin/sh\n\
+        "#!/bin/sh\nafm=; case \" $* \" in *\" exec \"*\" - \") afm=exec ;; \" -p \"*) afm=p; if [ \"$#\" -gt 1 ]; then case \"$2\" in --*) ;; *) afm= ;; esac; fi; for afa in \"$@\"; do case \"$afa\" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n \"$afm\" ]; then afi=$(/bin/cat); if [ -z \"$afi\" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ \"$afm\" = p ]; then shift; set -- -p \"$afi\" \"$@\"; else afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$afi\"; fi; fi\n\
          set -eu\n\
          echo call >> \"{}\"\n\
          n=$(wc -l < \"{}\" | tr -d ' ')\n\
@@ -838,6 +838,7 @@ async fn settings_api_toggles_conversation_quote_and_approved_recall_end_to_end(
     wait_for_session_idle_with_turns(port, &sid_a, 3).await;
     assert_eq!(provider_call_count(&count_file), 3);
     let prompt3 = fs::read_to_string(prompts_dir.join("prompt-3.txt")).expect("prompt-3");
+    assert!(prompt3.contains("plain follow up"), "{prompt3}");
     assert!(!prompt3.contains(sentinel), "{prompt3}");
 
     let (st, saved_off, _) = http_req(
@@ -1013,6 +1014,7 @@ async fn settings_api_toggles_conversation_quote_and_approved_recall_end_to_end(
     wait_for_session_idle_with_turns(port, &sid_c, 1).await;
     assert_eq!(provider_call_count(&count_file), 6);
     let prompt6 = fs::read_to_string(prompts_dir.join("prompt-6.txt")).expect("prompt-6");
+    assert!(prompt6.contains("first turn after revoke"), "{prompt6}");
     assert!(!prompt6.contains(sentinel), "{prompt6}");
 
     let (st, recall_off, _) = http_req(
@@ -1210,6 +1212,10 @@ async fn cr1_beyond_200_page2_subthread_archived_compact_restart_and_one_shot_is
             .expect("arch turn");
         let arch_iid = arch_turn["itemId"].as_str().expect("arch id").to_string();
         db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE turns SET status = 'completed', completed_at = '2026-12-02T00:02:00Z' WHERE session_id = ?1",
+                params![src_sid],
+            )?;
             conn.execute(
                 "UPDATE sessions SET archived_at = '2026-12-03T00:00:00Z' WHERE id = ?1",
                 params![arch_sid],
@@ -1411,6 +1417,10 @@ async fn cr1_beyond_200_page2_subthread_archived_compact_restart_and_one_shot_is
     assert_eq!(provider_call_count(&count_file), 2);
 
     let prompt2 = fs::read_to_string(prompts_dir.join("prompt-2.txt")).expect("prompt 2");
+    assert!(
+        prompt2.contains("Second unrelated turn without quote."),
+        "{prompt2}"
+    );
     assert!(!prompt2.contains("--resume"));
     assert!(!prompt2.contains("fake-resume-cr1"));
     assert!(!prompt2.contains(old_text));
@@ -2508,7 +2518,7 @@ async fn cr1_r3_resume_isolation_retry_failover_and_minor_edge_cases() {
 
     let db_path = data_dir.join("agentflow.db");
     let script = format!(
-        "#!/bin/sh\n\
+        "#!/bin/sh\nafm=; case \" $* \" in *\" exec \"*\" - \") afm=exec ;; \" -p \"*) afm=p; if [ \"$#\" -gt 1 ]; then case \"$2\" in --*) ;; *) afm= ;; esac; fi; for afa in \"$@\"; do case \"$afa\" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n \"$afm\" ]; then afi=$(/bin/cat); if [ -z \"$afi\" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ \"$afm\" = p ]; then shift; set -- -p \"$afi\" \"$@\"; else afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$afi\"; fi; fi\n\
          set -eu\n\
          echo call >> \"{count}\"\n\
          n=$(wc -l < \"{count}\" | tr -d ' ')\n\
@@ -2999,7 +3009,7 @@ async fn cr1_redesign_unified_reseed_handoff_claude_codex_and_fail_closed() {
     fs::create_dir_all(&prompts_dir).expect("prompts dir");
 
     let script = format!(
-        "#!/bin/sh\n\
+        "#!/bin/sh\nafm=; case \" $* \" in *\" exec \"*\" - \") afm=exec ;; \" -p \"*) afm=p; if [ \"$#\" -gt 1 ]; then case \"$2\" in --*) ;; *) afm= ;; esac; fi; for afa in \"$@\"; do case \"$afa\" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n \"$afm\" ]; then afi=$(/bin/cat); if [ -z \"$afi\" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ \"$afm\" = p ]; then shift; set -- -p \"$afi\" \"$@\"; else afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$afi\"; fi; fi\n\
          set -eu\n\
          echo call >> \"{count}\"\n\
          n=$(wc -l < \"{count}\" | tr -d ' ')\n\
@@ -4087,6 +4097,7 @@ async fn cr1_issue_1004_paired_mobile_quote_reaches_claude_once_per_call() {
         &cli_path,
         &format!(
             r#"#!/bin/sh
+afm=; case " $* " in *" exec "*" - ") afm=exec ;; " -p "*) afm=p; if [ "$#" -gt 1 ]; then case "$2" in --*) ;; *) afm= ;; esac; fi; for afa in "$@"; do case "$afa" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n "$afm" ]; then afi=$(/bin/cat); if [ -z "$afi" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ "$afm" = p ]; then shift; set -- -p "$afi" "$@"; else afn=$#; for afa in "$@"; do shift; afn=$((afn - 1)); [ "$afn" -eq 0 ] || set -- "$@" "$afa"; done; set -- "$@" "$afi"; fi; fi
 set -eu
 echo call >> "{count}"
 n=0
@@ -4454,6 +4465,50 @@ async fn cr1_r2_live_af_projector_preserves_registered_alias_mapping_across_star
     assert_eq!(st, StatusCode::NOT_FOUND, "{denied_non_wire}");
     assert_eq!(denied_non_wire["error"]["code"], "source_item_not_found");
 
+    server.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+async fn recall_state(port: u16) -> Value {
+    let (st, snapshot, _) = http_req(port, Method::GET, "/api/snapshot", None).await;
+    assert_eq!(st, StatusCode::OK);
+    snapshot["capabilities"]["items"]["sessions.approved_recall"].clone()
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn recall_that_is_already_on_stays_on_and_can_always_be_turned_off() {
+    let root = temp_dir("recall-already-on");
+    fs::create_dir_all(root.join("data")).expect("data dir");
+    let settings_path = root.join("data").join("settings.json");
+    fs::write(
+        &settings_path,
+        json!({ "sessions": { "approvedRecall": true } }).to_string(),
+    )
+    .expect("write settings");
+    let (cli_path, _, _) = build_recording_fake_claude(&root, None);
+    let server = spawn_test_server(&root, Some(cli_path)).await;
+    let port = server.port();
+    let available = json!({ "state": "available" });
+
+    assert_eq!(recall_state(port).await, available);
+    let (st, listed, raw) = http_req(port, Method::GET, "/api/recall/memories", None).await;
+    assert_eq!(st, StatusCode::OK, "{listed}");
+    assert_eq!(raw, r#"{"items":[],"nextSession":null}"#);
+
+    for enabled in [true, false, true] {
+        let (st, saved, _) = http_req(
+            port,
+            Method::PATCH,
+            "/api/settings",
+            Some(json!({ "sessions": { "approvedRecall": enabled } })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{saved}");
+        assert_eq!(saved["sessions"]["approvedRecall"], json!(enabled));
+        assert_eq!(recall_state(port).await == available, enabled);
+    }
     server.shutdown().await;
     let _ = fs::remove_dir_all(&root);
 }

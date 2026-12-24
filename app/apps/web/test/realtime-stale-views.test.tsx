@@ -677,6 +677,25 @@ describe("mutation invalidations and config file delete cleanup", () => {
       archivedSessionId: undefined,
     });
 
+    const beforeCount = baseSnap.archivedSessionCounts["p-storefront"] ?? 0;
+    const before: Snapshot = {
+      ...baseSnap,
+      sessions: [pmSession],
+      roleSessions: { orchestrator: null, pms: { "p-storefront": pmSession.id } },
+    };
+    const after: Snapshot = {
+      ...before,
+      sessions: [{ ...pmSession, archivedAt: pmSession.updatedAt }, freshPm],
+      roleSessions: { orchestrator: null, pms: { "p-storefront": freshPm.id } },
+      archivedSessionCounts: { ...before.archivedSessionCounts, "p-storefront": beforeCount + 1 },
+    };
+    const checked = Promise.withResolvers<void>();
+    vi.spyOn(client, "getSnapshot").mockImplementation(async () => {
+      if (!startFreshSpy.mock.calls.length) return before;
+      await checked.promise;
+      return after;
+    });
+
     let openDialog: (() => void) | undefined;
     const { queryClient } = renderAtPath(
       <StartFreshProbe
@@ -689,12 +708,7 @@ describe("mutation invalidations and config file delete cleanup", () => {
       `/sessions/${pmSession.id}`,
     );
 
-    const beforeCount = baseSnap.archivedSessionCounts["p-storefront"] ?? 0;
-    queryClient.setQueryData<Snapshot>(snapshotKey, {
-      ...baseSnap,
-      sessions: [pmSession],
-      roleSessions: { orchestrator: null, pms: { "p-storefront": pmSession.id } },
-    });
+    queryClient.setQueryData<Snapshot>(snapshotKey, before);
 
     await screen.findByText("ready");
     const invalidateSpy = vi.spyOn(queryClient, "invalidateQueries");
@@ -713,6 +727,11 @@ describe("mutation invalidations and config file delete cleanup", () => {
     expect(updated?.sessions.find((s) => s.id === pmSession.id)?.archivedAt).toBeTruthy();
     expect(updated?.archivedSessionCounts["p-storefront"]).toBe(beforeCount + 1);
     expect(updated?.sessions.some((s) => s.id === freshPm.id)).toBe(true);
+    checked.resolve();
+    await waitFor(() => expect(queryClient.isFetching({ queryKey: snapshotKey })).toBe(0));
+    expect(queryClient.getQueryData<Snapshot>(snapshotKey)?.roleSessions).toEqual(
+      after.roleSessions,
+    );
   });
 
   it("invalidates agent-config-mcp when ConnectorCatalog upserts an MCP server", async () => {

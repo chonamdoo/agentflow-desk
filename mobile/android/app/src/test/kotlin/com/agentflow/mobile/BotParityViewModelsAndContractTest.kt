@@ -35,6 +35,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runCurrent
@@ -149,11 +150,14 @@ class BotParityViewModelsAndContractTest {
             override suspend fun completeWorkflowHandoff(runId: String, handoffId: String, approved: Boolean, reason: String?): Result<WorkflowRunSummary> =
                 Result.success(detail.workflows[0].copy(status = WorkflowRunStatus.RUNNING, completedSteps = 2, pendingHandoff = null))
         }
+        val resolvedWalls = mutableListOf<Pair<String, String?>>()
         val browser = object : BotBrowserRepository {
             override suspend fun loadScreenshot(botId: String, artifactId: String): Result<ByteArray> =
                 Result.success(byteArrayOf(1, 2, 3))
-            override suspend fun resolveWall(botId: String, action: String, runId: String?): Result<Unit> =
-                Result.success(Unit)
+            override suspend fun resolveWall(botId: String, action: String, runId: String?): Result<Unit> {
+                resolvedWalls += action to runId
+                return Result.success(Unit)
+            }
         }
         val streamRepo = object : BotStreamRepository {
             override fun observeBotStream(botId: String, runId: String?): Flow<AgUiStreamSignal> =
@@ -200,6 +204,14 @@ class BotParityViewModelsAndContractTest {
         vm.resolveBrowserWall("bot-1", "finish", "run-1", "wall-key-1")
         runCurrent()
         assertTrue("wall-key-1" in vm.state.value.dismissedWallKeys)
+        vm.resolveBrowserWall("bot-1", "abort", "run-2", "wall-key-2")
+        runCurrent()
+        assertTrue("wall-key-2" in vm.state.value.dismissedWallKeys)
+        val said = mutableListOf<String>()
+        backgroundScope.launch { vm.messages.collect { said += it } }
+        runCurrent()
+        assertEquals(listOf("브라우저 작업을 마무리했습니다", "브라우저 작업을 그만뒀어요"), said.takeLast(2))
+        assertEquals(listOf("finish" to "run-1", "abort" to "run-2"), resolvedWalls)
     }
 
     @Test
@@ -227,6 +239,7 @@ class BotParityViewModelsAndContractTest {
         val copySamples = listOf(
             BotBrowserWallAlert.HEADLINE_KO,
             BotBrowserWallAlert.FINISH_LABEL_KO,
+            BotBrowserWallAlert.ABORT_LABEL_KO,
             BotBrowserWallAlert.LATER_LABEL_KO,
             "데스크톱에서 설치할 수 있습니다",
             "스케줄 추가·수정은 데스크톱에서만",

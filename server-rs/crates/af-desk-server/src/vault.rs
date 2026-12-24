@@ -1,14 +1,13 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 pub use af_vault::keystore::{
     EnvLookup, InMemoryKeyStore, KeySource, KeyStoreBackendKind, KeyStoreError,
     KeystoreProbeStatus, MapEnvLookup, MasterKeyStore, ProcessEnvLookup, UnavailableKeyStore,
 };
 pub use af_vault::vault::{
-    PersistenceMode, SecretStorageState, SecretVault, SecretWriteOutcome, VaultEntryMeta,
-    VaultLoadReport, VaultWarning, VaultWarningCode,
+    ForgottenSecret, PersistenceMode, SecretStorageState, SecretUndo, SecretVault,
+    SecretWriteOutcome, VaultEntryMeta, VaultLoadReport, VaultWarning, VaultWarningCode,
 };
 pub use af_vault::{
     AFDESK_VAULT_KEY_ENV, VAULT_FILE_NAME, VAULT_KEYCHAIN_ACCOUNT, VAULT_KEYCHAIN_SERVICE,
@@ -18,7 +17,6 @@ pub use af_vault::{
 /// Server-scoped secret vault defaulting to memory-only with opt-in AEAD encrypted persistence.
 pub struct ServerVault {
     inner: SecretVault,
-    load_failed: AtomicBool,
 }
 
 impl ServerVault {
@@ -35,10 +33,7 @@ impl ServerVault {
         } else {
             SecretVault::new_production(data_dir)
         };
-        Self {
-            inner,
-            load_failed: AtomicBool::new(false),
-        }
+        Self { inner }
     }
 
     /// Creates a server vault with explicit injectable keystore and env lookup backends.
@@ -50,7 +45,6 @@ impl ServerVault {
     ) -> Self {
         Self {
             inner: SecretVault::new_with_backends(data_dir, keystore, env),
-            load_failed: AtomicBool::new(false),
         }
     }
 
@@ -61,13 +55,19 @@ impl ServerVault {
 
     /// Loads previously persisted encrypted secrets if the vault file exists.
     pub fn load_persisted(&self) -> Result<VaultLoadReport, VaultError> {
-        let result = self.inner.load_persisted();
-        self.load_failed.store(result.is_err(), Ordering::Release);
-        result
+        self.inner.load_persisted()
     }
 
     pub(crate) fn personal_cleanup_available(&self) -> bool {
-        !self.load_failed.load(Ordering::Acquire)
+        self.check_vault_file().is_ok()
+    }
+
+    pub(crate) fn check_vault_file(&self) -> Result<(), VaultError> {
+        self.inner.check_vault_file()
+    }
+
+    pub(crate) fn check_remember_available(&self) -> Result<(), VaultError> {
+        self.inner.check_remember_available()
     }
 
     /// Stores a secret in memory and persists encrypted only when `mode == PersistenceMode::Remember`.
@@ -78,6 +78,50 @@ impl ServerVault {
         mode: PersistenceMode,
     ) -> Result<SecretWriteOutcome, VaultError> {
         self.inner.set_secret(key, value, mode)
+    }
+
+    pub(crate) fn is_persisted(&self, key: &str) -> bool {
+        self.inner.is_persisted(key)
+    }
+
+    pub(crate) fn update_persisted(
+        &self,
+        key: &str,
+        value: &str,
+    ) -> Result<SecretUndo, VaultError> {
+        self.inner.update_persisted(key, value)
+    }
+
+    pub(crate) fn replace_in_memory(
+        &self,
+        key: &str,
+        value: &str,
+    ) -> Result<SecretUndo, VaultError> {
+        self.inner.replace_in_memory(key, value)
+    }
+
+    pub(crate) fn forget_persisted(
+        &self,
+        key: &str,
+    ) -> Result<Option<ForgottenSecret>, VaultError> {
+        self.inner.forget_persisted(key)
+    }
+
+    pub(crate) fn restore_persisted(&self, forgotten: ForgottenSecret) -> Result<(), VaultError> {
+        self.inner.restore_persisted(forgotten)
+    }
+
+    pub(crate) fn set_secret_with_undo(
+        &self,
+        key: &str,
+        value: &str,
+        mode: PersistenceMode,
+    ) -> Result<(SecretWriteOutcome, SecretUndo), VaultError> {
+        self.inner.set_secret_with_undo(key, value, mode)
+    }
+
+    pub(crate) fn undo_write(&self, undo: SecretUndo) {
+        self.inner.undo_write(undo);
     }
 
     pub(crate) fn store_personal_grant(
