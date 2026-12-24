@@ -5846,7 +5846,7 @@ mod tests {
         }
 
         std::fs::remove_file(&active).expect("simulate crash right after rotation rename");
-        super::AF_CALLS_LOG_STATE
+        crate::af_exec::AF_CALLS_LOG_STATE
             .get()
             .expect("audit cache initialized")
             .lock()
@@ -5901,7 +5901,7 @@ mod tests {
         );
         assert_eq!(
             super::default_af_timeout(super::AfCallKind::Read, &ok.0),
-            super::AF_READ_TIMEOUT
+            crate::af_exec::AF_READ_TIMEOUT
         );
 
         for bad in [

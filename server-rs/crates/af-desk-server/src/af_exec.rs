@@ -18,18 +18,19 @@ use crate::publish_credential::{
     PublishCredentialHandle, strip_publish_credential_env_with_isolation,
 };
 
-const AF_READ_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const AF_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const AF_WRITE_TIMEOUT: Duration = Duration::from_secs(60);
 const AF_LONG_WRITE_TIMEOUT: Duration = Duration::from_secs(600);
 const AF_KILL_GRACE: Duration = Duration::from_secs(2);
 const AF_CALLS_LOG_MAX_BYTES: u64 = 10 * 1024 * 1024;
 
-struct AfAuditLogState {
+pub(crate) struct AfAuditLogState {
     last_seq: u64,
     last_len: u64,
 }
 
-static AF_CALLS_LOG_STATE: OnceLock<Mutex<HashMap<PathBuf, AfAuditLogState>>> = OnceLock::new();
+pub(crate) static AF_CALLS_LOG_STATE: OnceLock<Mutex<HashMap<PathBuf, AfAuditLogState>>> =
+    OnceLock::new();
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AfCallKind {
