@@ -31,6 +31,9 @@ use crate::features::af_cli::cli::{
     AfCallKind, AfInvokeOptions, AfSupervisedSpawn, desk_host_id, invoke_af_with_options,
     resolve_locked_provider_executable_for_cwd, scope_exec_argv, spawn_af_supervised,
 };
+use crate::features::af_cli::conflict_inbox::{ConflictInbox, spawn_conflict_watch};
+use crate::features::af_cli::queue_start::{QueueRound, QueueStarter};
+use crate::orchestration::fleet_runtime::OrchestrationRuntime;
 use crate::providers::{
     AccountRuntimeEnv, IsolationScope, ResolvedPermission, SupportedProvider, TurnInstructions,
     TurnRequest, TurnTransport,
@@ -230,11 +233,13 @@ struct AttachInner {
     no_scope_runs: BTreeMap<String, String>,
     self_refusals: BTreeMap<String, String>,
     run_self_refusals: BTreeMap<String, String>,
+    run_skips: BTreeMap<String, AttachSkipReason>,
     run_states: BTreeMap<String, RunAttachRecord>,
     board_cards: BTreeMap<String, BoardCardRef>,
     pending_wake_cwd: Option<PathBuf>,
     pending_wake_host_id: Option<String>,
     loop_handle: Option<JoinHandle<()>>,
+    conflict_watch_handle: Option<JoinHandle<()>>,
 }
 
 struct StderrTailBuffer {
@@ -375,15 +380,25 @@ pub fn build_headless_worker_argv_with_policy(
         cwd: Some(worktree),
     };
     let transport = provider.try_launch(&request).map_err(|_| "unsupported")?;
-    let mut provider_args = match transport {
-        TurnTransport::OneShotCli { spawn, .. } => spawn.args,
+    let spawn = match transport {
+        TurnTransport::OneShotCli { spawn, .. } => spawn,
         TurnTransport::AcpSession { .. } => return Err("unsupported"),
     };
+    let (mut provider_args, input) = (spawn.args, spawn.input);
     match provider {
         SupportedProvider::Claude => {
+            let text_pos = provider_args
+                .iter()
+                .position(|arg| arg == "-p")
+                .map_or(0, |index| index + 1);
+            provider_args.splice(text_pos..text_pos, input);
             provider_args.extend(exec_args.iter().cloned());
         }
         SupportedProvider::Codex => {
+            if let Some(text) = input {
+                provider_args.pop();
+                provider_args.push(text);
+            }
             let exec_pos = provider_args
                 .iter()
                 .position(|arg| arg == "exec")
@@ -391,6 +406,8 @@ pub fn build_headless_worker_argv_with_policy(
             provider_args.splice(exec_pos..exec_pos, exec_args.iter().cloned());
         }
         SupportedProvider::Agy => return Err("unsupported"),
+        #[cfg(feature = "synthetic-provider")]
+        _ => return Err("unsupported"),
     }
     let mut full = Vec::with_capacity(1 + provider_args.len());
     full.push(provider_bin.display().to_string());
@@ -861,8 +878,11 @@ pub struct AfAttachSupervisor {
     config: AfAttachConfig,
     limits: Mutex<AttachLimits>,
     changes: watch::Sender<u64>,
+    conflicts: Arc<ConflictInbox>,
     wake: Arc<Notify>,
     tick_lock: tokio::sync::Mutex<()>,
+    queue: QueueStarter,
+    orchestration: Option<OrchestrationRuntime>,
     shutting_down: AtomicBool,
     term_signals_sent: AtomicU64,
     inner: Mutex<AttachInner>,
@@ -885,6 +905,7 @@ impl AfAttachSupervisor {
             shutdown_rx,
             config,
             None,
+            None,
         )
     }
 
@@ -895,6 +916,7 @@ impl AfAttachSupervisor {
         shutdown_rx: watch::Receiver<bool>,
         config: AfAttachConfig,
         db: Option<Arc<DeskDb>>,
+        orchestration: Option<OrchestrationRuntime>,
     ) -> Arc<Self> {
         if host_mode.current_mode() == HostMode::Normal {
             cleanup_stale_status_files(&home_dir);
@@ -911,9 +933,12 @@ impl AfAttachSupervisor {
             local_stop_tx,
             config,
             limits,
+            conflicts: Arc::new(ConflictInbox::new(changes.clone())),
             changes,
             wake: Arc::new(Notify::new()),
             tick_lock: tokio::sync::Mutex::new(()),
+            queue: QueueStarter::default(),
+            orchestration,
             shutting_down: AtomicBool::new(false),
             term_signals_sent: AtomicU64::new(0),
             inner: Mutex::new(AttachInner::default()),
@@ -1001,7 +1026,7 @@ impl AfAttachSupervisor {
         self.config.clock.now_ms()
     }
 
-    fn is_class_b_off(&self) -> bool {
+    pub fn is_class_b_off(&self) -> bool {
         self.config
             .class_b_off_override
             .unwrap_or_else(class_b_is_off)
@@ -1246,7 +1271,18 @@ impl AfAttachSupervisor {
         out
     }
 
+    pub fn conflicts(&self) -> &ConflictInbox {
+        &self.conflicts
+    }
+
     pub fn spawn_loop(self: &Arc<Self>) {
+        let conflict_watch = spawn_conflict_watch(
+            Arc::clone(&self.conflicts),
+            self.home_dir.clone(),
+            self.host_mode.clone(),
+            self.shutdown_rx.clone(),
+            self.local_stop_tx.subscribe(),
+        );
         let supervisor = Arc::clone(self);
         let mut shutdown_rx = self.shutdown_rx.clone();
         let mut local_stop_rx = self.local_stop_tx.subscribe();
@@ -1281,6 +1317,7 @@ impl AfAttachSupervisor {
         });
         if let Ok(mut guard) = self.inner.lock() {
             guard.loop_handle = Some(handle);
+            guard.conflict_watch_handle = Some(conflict_watch);
         }
     }
 
@@ -1335,6 +1372,11 @@ impl AfAttachSupervisor {
 
     pub fn attach_report(&self) -> AttachReport {
         self.attach_report_at(self.now_ms())
+    }
+
+    pub fn skipped_run_code(&self, run: &str) -> Option<&'static str> {
+        let guard = self.inner.lock().ok()?;
+        guard.run_skips.get(run).map(|reason| reason.as_str())
     }
 
     pub fn attach_report_at(&self, now_ms: u64) -> AttachReport {
@@ -1483,6 +1525,17 @@ impl AfAttachSupervisor {
         let Ok(board) = parse_all_board_snapshot(&board_out.stdout) else {
             return AttachTickReport::default();
         };
+        self.queue.spawn_round(QueueRound {
+            all_board: board_out.stdout,
+            host_id: host_id.clone(),
+            home_dir: self.home_dir.clone(),
+            db: self.db.clone(),
+            orchestration: self.orchestration.clone(),
+            host_mode: self.host_mode.clone(),
+            publish_credential: self.publish_credential.clone(),
+            stops: [self.shutdown_rx.clone(), self.local_stop_tx.subscribe()],
+            wake: Arc::clone(&self.wake),
+        });
 
         let present_runs = collect_board_runs(&board);
         let existing_worktrees = collect_existing_worktrees(&board);
@@ -1506,6 +1559,7 @@ impl AfAttachSupervisor {
                 .retain(|run, _| present_runs.contains(run));
             guard.self_refusals.clear();
             guard.run_self_refusals.clear();
+            guard.run_skips.clear();
             guard.board_cards = board_cards;
             self.reconcile_run_states(&mut guard, &board_meta, &host_id, now_ms, b_off);
             let stalled_runs = guard
@@ -1566,6 +1620,15 @@ impl AfAttachSupervisor {
                                 .run_self_refusals
                                 .insert(run_id, reason.as_str().to_string());
                         }
+                    } else if matches!(
+                        reason,
+                        AttachSkipReason::MissingWorktree
+                            | AttachSkipReason::OtherHost
+                            | AttachSkipReason::NoHost
+                    ) && let Some(run_id) = run
+                        && let Ok(mut guard) = self.inner.lock()
+                    {
+                        guard.run_skips.insert(run_id, reason);
                     }
                     report.skipped.push((key, reason.as_str().to_string()));
                 }
@@ -1952,16 +2015,17 @@ impl AfAttachSupervisor {
             watchers.push(entry.watcher);
         }
 
-        let loop_handle = self
+        let (loop_handle, conflict_watch_handle) = self
             .inner
             .lock()
-            .ok()
-            .and_then(|mut guard| guard.loop_handle.take());
-        if let Some(handle) = loop_handle {
+            .map(|mut guard| (guard.loop_handle.take(), guard.conflict_watch_handle.take()))
+            .unwrap_or_default();
+        for handle in [loop_handle, conflict_watch_handle].into_iter().flatten() {
             let _ = tokio::time::timeout_at(deadline, handle).await;
         }
 
         let _tick_drain = tokio::time::timeout_at(deadline, self.tick_lock.lock()).await;
+        let _ = tokio::time::timeout_at(deadline, self.queue.wait_until_idle()).await;
 
         for mut entry in self.drain_live_children() {
             if let Some(tx) = entry.term_tx.take() {
@@ -2072,6 +2136,43 @@ mod tests {
         );
     }
 
+    #[test]
+    fn headless_worker_receives_the_first_input() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!("af-attach-input-{}", new_uuid()));
+        std::fs::create_dir_all(&root).expect("root");
+        let script = root.join("provider-cli");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nhere=$(dirname \"$0\")\nfor item in \"$@\"; do printf '%s\\0' \"$item\" >> \"$here/seen\"; done\ncat >> \"$here/seen\"\n",
+        )
+        .expect("script");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+
+        for provider in SupportedProvider::ALL.iter().copied() {
+            if !provider.descriptor().capabilities.af_coding_delegation {
+                continue;
+            }
+            let _ = std::fs::remove_file(root.join("seen"));
+            let argv = build_headless_worker_argv(&script, provider, &[], &root).expect("argv");
+            let status = std::process::Command::new(&argv[0])
+                .args(&argv[1..])
+                .stdin(std::process::Stdio::null())
+                .status()
+                .expect("run");
+            assert!(status.success(), "{}", provider.id());
+            let seen = std::fs::read_to_string(root.join("seen")).expect("seen");
+            assert!(
+                seen.split('\0')
+                    .any(|item| item.ends_with(ATTACH_FIRST_INPUT)),
+                "{}",
+                provider.id()
+            );
+        }
+        std::fs::remove_dir_all(&root).ok();
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn watcher_fast_exit_does_not_leak_live_children_on_multi_thread_race() {
         use std::os::unix::fs::PermissionsExt;
@@ -2173,6 +2274,78 @@ mod tests {
         assert!(supervisor.attach_status().active_runs.is_empty());
 
         supervisor.shutdown().await;
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn shutdown_waits_for_the_queued_start_that_is_being_called() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!("af-attach-queue-{}", new_uuid()));
+        let home = root.join("home");
+        fs::create_dir_all(&home).expect("create home");
+        let af_bin = root.join("af");
+        let host = "0190a1b2-c3d4-7e5f-8a9b-00000000f00d";
+        let board = serde_json::json!({
+            "schema": "af-board/1",
+            "projects": [{ "id": "p", "path": root, "board": {
+                "runs": [],
+                "cards": [],
+                "requests": [{
+                    "request_id": "q",
+                    "origin": "card:q",
+                    "host": host,
+                    "start_args": ["task"],
+                    "state": "queued",
+                }],
+            }}],
+            "global": {},
+        });
+        fs::write(root.join("board.json"), board.to_string()).expect("write board");
+        fs::write(
+            &af_bin,
+            format!(
+                "#!/bin/sh\n\
+                 case \"$1\" in\n\
+                   host) echo {host} ;;\n\
+                   status) cat '{root}/board.json' ;;\n\
+                   start) : > '{root}/called'; sleep 1; : > '{root}/ended'; echo '{{\"run\":\"r\"}}' ;;\n\
+                   *) exit 1 ;;\n\
+                 esac\n",
+                root = root.display(),
+            ),
+        )
+        .expect("write fake af");
+        fs::set_permissions(&af_bin, fs::Permissions::from_mode(0o755)).expect("chmod fake af");
+        fs::write(
+            home.join("tools.lock.json"),
+            serde_json::json!({ "schema": 1, "af": { "path": af_bin }, "providers": {} })
+                .to_string(),
+        )
+        .expect("write tools.lock.json");
+
+        let (_tx, rx) = watch::channel(false);
+        let mode_state = crate::routes_wave0::HostRuntimeState::new(HostMode::Normal);
+        let supervisor = AfAttachSupervisor::new(
+            home,
+            mode_state.mode_handle(),
+            None,
+            rx,
+            AfAttachConfig {
+                shutdown_wait_timeout: Duration::from_secs(30),
+                ..AfAttachConfig::default()
+            },
+        );
+        supervisor.tick_once().await;
+        for _ in 0..200 {
+            if root.join("called").exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(root.join("called").exists());
+        supervisor.shutdown().await;
+        assert!(root.join("ended").exists());
         let _ = fs::remove_dir_all(&root);
     }
 

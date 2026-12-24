@@ -1,5 +1,4 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import type { ReactNode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { type BotCardItem, type CardTicketDispatch, safeAfHref } from "@/components/bots/bot-cards";
 import {
@@ -9,8 +8,7 @@ import {
 } from "@/components/bots/bot-character";
 import { type BotRosterItem, BotWorkspace } from "@/components/bots/bot-workspace";
 import { normalizeRoomSummary } from "@/components/bots/bots-api";
-import { ClientProvider } from "@/lib/api";
-import { createMockClient } from "@/lib/api/mock";
+import { ClientWrapper } from "./utils";
 
 afterEach(() => {
   cleanup();
@@ -78,8 +76,7 @@ const SAMPLE_BOTS: BotRosterItem[] = [
         routineId: "rt-1",
         name: "아침 브리핑",
         triggerKind: "cron",
-        precheckStatus: "quiet",
-        lastTickResult: "unchanged_hash",
+        paused: false,
       },
     ],
     deliverables: [
@@ -216,12 +213,6 @@ const SAMPLE_CARDS: BotCardItem[] = [
   },
 ];
 
-function withClientWrapper(children: ReactNode) {
-  return <ClientProvider client={createMockClient()}>{children}</ClientProvider>;
-}
-
-const clientWrapper = ({ children }: { children: ReactNode }) => withClientWrapper(children);
-
 describe("P4-7 BotWorkspace & BotCardView", () => {
   it("renders conversational BotWorkspace with zero nested aside, separates Desk ActionDescriptor summary from bot prose, renders af items link-only, keeps right settings drawer closed by default, and exercises settings tabs & live computer", () => {
     const dispatched: CardTicketDispatch[] = [];
@@ -246,7 +237,7 @@ describe("P4-7 BotWorkspace & BotCardView", () => {
         onAutonomyChange={autonomySpy}
         onSubscribeComputerFrames={subscribeSpy}
       />,
-      { wrapper: clientWrapper },
+      { wrapper: ClientWrapper },
     );
 
     expect(container.querySelectorAll("aside")).toHaveLength(0);
@@ -354,9 +345,9 @@ describe("P4-7 BotWorkspace & BotCardView", () => {
     ) as HTMLDetailsElement;
     expect(routinesDisclosure.open).toBe(false);
     fireEvent.click(routinesDisclosure.querySelector("summary") as HTMLElement);
-    expect(within(reopenedInspector).getByTestId("inspector-panel-routines").textContent).toContain(
-      "unchanged_hash",
-    );
+    const routinesPanel = within(reopenedInspector).getByTestId("inspector-panel-routines");
+    expect(routinesPanel.textContent).toContain("아침 브리핑");
+    expect(routinesPanel.textContent).toContain("활성");
 
     const libraryDisclosure = within(reopenedInspector).getByTestId(
       "inspector-disclosure-library",
@@ -378,7 +369,7 @@ describe("P4-7 BotWorkspace & BotCardView", () => {
     expect(autonomySpy).toHaveBeenCalledWith("bot-chief", 1);
 
     fireEvent.click(within(reopenedInspector).getByRole("tab", { name: "기록" }));
-    expect(screen.getByTestId("inspector-panel-history").textContent).toContain("unchanged_hash");
+    expect(screen.getByTestId("inspector-panel-history").textContent).toContain("아침 브리핑활성");
 
     fireEvent.click(screen.getByTestId("toggle-inspector-btn"));
     expect(screen.queryByTestId("bot-inspector")).toBeNull();
@@ -417,7 +408,7 @@ describe("P4-7 BotWorkspace & BotCardView", () => {
         afProjects={[]}
         onDispatchTicket={() => {}}
       />,
-      { wrapper: clientWrapper },
+      { wrapper: ClientWrapper },
     );
 
     const card = screen.getByTestId("bot-card-card-stealth-delegation");
@@ -501,7 +492,7 @@ describe("P4-7 BotWorkspace & BotCardView", () => {
         afProjects={[]}
         onDispatchTicket={() => {}}
       />,
-      { wrapper: clientWrapper },
+      { wrapper: ClientWrapper },
     );
 
     const roomView = screen.getByTestId("room-thread-view");
@@ -557,7 +548,7 @@ describe("P4-7 BotWorkspace & BotCardView", () => {
         onDispatchTicket={() => {}}
         onToggleBotState={onToggleBotState}
       />,
-      { wrapper: clientWrapper },
+      { wrapper: ClientWrapper },
     );
 
     const workingCard = screen.getByTestId("bot-chat-working-card");
@@ -643,7 +634,7 @@ describe("P4-7 BotWorkspace & BotCardView", () => {
           추천 봇 목록
         </section>
       </div>,
-      { wrapper: clientWrapper },
+      { wrapper: ClientWrapper },
     );
 
     const scrollParent = screen.getByTestId("bots-scroll-parent");

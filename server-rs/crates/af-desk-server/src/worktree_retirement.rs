@@ -21,9 +21,12 @@ use tokio::sync::OwnedMutexGuard;
 use tokio::task::{JoinError, JoinHandle};
 
 use crate::event_hub::{Batch4State, sync_db_events_and_notify};
+use crate::factory::github_gh::GhCli;
 use crate::lsp_manager::{LspManager, WorktreeRetirementFence};
 use crate::routes_batch1::run_db;
 use crate::worktree_identity::{DirectoryId, PathBinding, WorktreeIdentity, WorktreeProbe};
+
+mod published_work;
 
 const GIT_COMMAND_LIMIT: Duration = Duration::from_secs(60);
 const GIT_KILL_LIMIT: Duration = Duration::from_secs(5);
@@ -189,6 +192,32 @@ pub struct SessionWorktreeCleanupResult {
     pub session: Option<SessionRecord>,
 }
 
+impl SessionWorktreeCleanupResult {
+    pub fn unfinished_log_line(&self, session_id: &str) -> Option<String> {
+        let WorktreeRemovalOutcome {
+            status,
+            reason,
+            message,
+            ..
+        } = &self.outcome;
+        if self.outcome.is_removed() {
+            return self.session.is_none().then(|| {
+                format!(
+                    "worktree cleanup: session {session_id} still points at a worktree that was removed"
+                )
+            });
+        }
+        let reason = reason.unwrap_or(*status);
+        let detail = message
+            .as_deref()
+            .map(|message| format!(": {message}"))
+            .unwrap_or_default();
+        Some(format!(
+            "worktree cleanup: session {session_id} was not cleaned up ({reason}){detail}"
+        ))
+    }
+}
+
 fn outcome_from_claim_error(err: DbError) -> WorktreeRemovalOutcome {
     match err {
         DbError::Conflict {
@@ -280,11 +309,19 @@ impl SessionWorktreeCleanup {
         self,
         session_lease: Option<OwnedMutexGuard<()>>,
     ) -> JoinHandle<SessionWorktreeCleanupResult> {
+        self.begin_with_github(session_lease, GhCli::new())
+    }
+
+    pub fn begin_with_github(
+        self,
+        session_lease: Option<OwnedMutexGuard<()>>,
+        github: GhCli,
+    ) -> JoinHandle<SessionWorktreeCleanupResult> {
         let work = tokio::spawn(async move {
             let _session_lease = session_lease;
             let db = Arc::clone(&self.db);
             let realtime = self.realtime.clone();
-            let result = self.run().await;
+            let result = self.run(&github).await;
             if let Some(realtime) = realtime {
                 sync_db_events_and_notify(&db, &realtime).await;
             }
@@ -293,7 +330,7 @@ impl SessionWorktreeCleanup {
         tokio::spawn(wait_for_detached(work))
     }
 
-    async fn run(self) -> SessionWorktreeCleanupResult {
+    async fn run(self, github: &GhCli) -> SessionWorktreeCleanupResult {
         let is_manual = matches!(self.intent, SessionCleanupIntent::Manual { .. });
         if !is_manual {
             let sid_origin = self.session_id.clone();
@@ -504,7 +541,15 @@ impl SessionWorktreeCleanup {
         };
         let _fence = self.retirement.fence();
         let claim = Arc::new(claim);
-        let outcome = remove_claimed_worktree(&self.db, &claim, self.retirement.verify())
+        let verification = self.retirement.verify();
+        let checked = async {
+            let verified = verification.await?;
+            if !is_manual {
+                published_work::ensure_published(&self.db, &claim, original.path(), github).await?;
+            }
+            Ok::<_, WorktreeRemovalOutcome>(verified)
+        };
+        let outcome = remove_claimed_worktree(&self.db, &claim, checked)
             .await
             .unwrap_or_else(|kept| kept);
         match record_cleanup(
@@ -2432,7 +2477,7 @@ async fn git_stdout(dir: &Path, args: &[&str]) -> io::Result<Option<Vec<u8>>> {
     stdout_unless_running(run_git(cmd, GIT_COMMAND_LIMIT).await)
 }
 
-async fn resolve_git_path(dir: &Path, flag: &str) -> io::Result<Option<PathBuf>> {
+pub(crate) async fn resolve_git_path(dir: &Path, flag: &str) -> io::Result<Option<PathBuf>> {
     let Some(stdout) = git_stdout(dir, &["rev-parse", flag]).await? else {
         return Ok(None);
     };
@@ -3621,6 +3666,53 @@ mod tests {
         let session = db.get_session(&session_id).expect("session");
         assert_eq!(session.updated_at, past_cutoff);
         assert!(session.worktree_removed_at.is_none());
+    }
+
+    #[test]
+    fn worktree_retirement_log_line_names_the_session_and_why_it_was_kept() {
+        for (outcome, expected) in [
+            (
+                WorktreeRemovalOutcome::kept_with_reason("open_handles", "Files are still open"),
+                "worktree cleanup: session s-1 was not cleaned up (open_handles): Files are still open",
+            ),
+            (
+                WorktreeRemovalOutcome::failed("disk error"),
+                "worktree cleanup: session s-1 was not cleaned up (failed): disk error",
+            ),
+            (
+                WorktreeRemovalOutcome::none_with_reason("missing"),
+                "worktree cleanup: session s-1 was not cleaned up (missing)",
+            ),
+            (
+                WorktreeRemovalOutcome::none_with_reason("already_removed"),
+                "worktree cleanup: session s-1 was not cleaned up (already_removed)",
+            ),
+            (
+                WorktreeRemovalOutcome::none(),
+                "worktree cleanup: session s-1 was not cleaned up (none)",
+            ),
+            (
+                WorktreeRemovalOutcome::new("removed", None, None),
+                "worktree cleanup: session s-1 still points at a worktree that was removed",
+            ),
+        ] {
+            let result = SessionWorktreeCleanupResult {
+                outcome,
+                session: None,
+            };
+            assert_eq!(result.unfinished_log_line("s-1").as_deref(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn worktree_retirement_log_line_is_silent_after_a_recorded_removal() {
+        let fixture = Fixture::new();
+        let (_, db, session_id) = fixture.session_cleanup();
+        let result = SessionWorktreeCleanupResult {
+            outcome: WorktreeRemovalOutcome::new("removed", None, None),
+            session: Some(db.get_session(&session_id).expect("session")),
+        };
+        assert_eq!(result.unfinished_log_line(&session_id), None);
     }
 
     #[tokio::test]
