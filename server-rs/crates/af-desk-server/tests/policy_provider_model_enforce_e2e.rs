@@ -660,6 +660,12 @@ async fn p3_p4_p5_enforces_disabled_allowlist_default_model_no_fallback_and_owne
     fx.shutdown().await;
 }
 
+fn login_dir_of(invocation: &str) -> &str {
+    invocation
+        .split_once(" args=")
+        .map_or(invocation, |(dir, _)| dir)
+}
+
 const FAILOVER_FAKE_SCRIPT: &str = r#"#!/bin/sh
 printf 'dir=%s args=%s\n' "${CLAUDE_CONFIG_DIR:-default}" "$(printf '%s ' "$@" | tr '\n' ' ')" >> "__LOG__"
 case "${CLAUDE_CONFIG_DIR:-}" in
@@ -755,9 +761,9 @@ async fn m8_session_backup_account_failover_enforces_allowlist_without_polluting
     let invs_unlisted = fx.invocation_lines();
     assert_eq!(invs_unlisted.len(), 1, "{invs_unlisted:?}");
     assert!(
-        !invs_unlisted
+        invs_unlisted
             .iter()
-            .any(|l| l.contains("acc-m8-backup-unlisted")),
+            .all(|l| login_dir_of(l).ends_with("/profiles/acc-m8-primary")),
         "{invs_unlisted:?}"
     );
 
@@ -811,12 +817,9 @@ async fn m8_session_backup_account_failover_enforces_allowlist_without_polluting
     );
     let invs_before = fx.invocation_lines();
     assert!(
-        !invs_before
+        invs_before
             .iter()
-            .any(|l| l.contains("acc-m8-backup-listed"))
-            && !invs_before
-                .iter()
-                .any(|l| l.contains("acc-m8-backup-unlisted")),
+            .all(|l| login_dir_of(l).ends_with("/profiles/acc-m8-primary")),
         "{invs_before:?}"
     );
     let (sw_st, sw_body) = fx

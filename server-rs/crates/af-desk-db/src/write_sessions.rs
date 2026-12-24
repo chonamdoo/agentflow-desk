@@ -16,6 +16,7 @@ use crate::read::{
 };
 use crate::role_sessions::open_role_session_ids_newest_first;
 use crate::settings::{is_known_provider_id, is_registered_provider_id, normalize_provider_id};
+use crate::tool_call_items::cancel_open_tool_calls_on_conn;
 use crate::worktree_claims::{
     CreatedWorktree, SessionWorktreeBinding, ensure_paths_not_retiring,
     ensure_session_worktree_available_on_conn, record_worktree_identity_on_conn,
@@ -398,7 +399,7 @@ fn upsert_item_search_on_conn(
     upsert_item_search_text_on_conn(conn, session_id, item_id, &text)
 }
 
-fn sync_item_search_by_id_on_conn(
+pub fn sync_item_search_by_id_on_conn(
     conn: &Connection,
     session_id: &str,
     item_id: &str,
@@ -1511,7 +1512,7 @@ pub(crate) fn finalize_aborted_subagents_on_conn(
             }),
         )?;
     }
-    Ok(())
+    cancel_open_tool_calls_on_conn(conn, session_id, now)
 }
 
 /// Transitions orphaned `'running'`/`'starting'` turns to `'interrupted'` and active sessions to `'idle'` on startup.
@@ -4331,6 +4332,7 @@ impl DeskDb {
                      WHERE session_id = ?1 AND id = ?2",
                     params![sid, trid, now],
                 )?;
+                cancel_open_tool_calls_on_conn(tx, Some(&sid), &now)?;
                 clear_home_bound_turn_flag_on_tx(tx, &sid, &trid)?;
                 tx.execute(
                     "UPDATE sessions SET \
