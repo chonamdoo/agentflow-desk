@@ -359,7 +359,11 @@ async fn a04_production_execute_bot_turn_waits_for_queue_before_acquiring_semaph
     .expect("create bot");
 
     let state = Arc::new(Batch3State::default());
-    *state.test_provider_bin.lock().expect("lock provider bin") = Some(fake_cli);
+    *state
+        .env
+        .test_provider_bin
+        .lock()
+        .expect("lock provider bin") = Some(fake_cli);
     let runtime = BotChatRuntime {
         db: Arc::clone(&db),
         state,
@@ -668,7 +672,11 @@ async fn a04_concurrent_prepare_bot_chat_turn_commits_and_executes_in_strict_use
     .expect("create bot");
 
     let state = Arc::new(Batch3State::default());
-    *state.test_provider_bin.lock().expect("lock provider bin") = Some(fake_cli);
+    *state
+        .env
+        .test_provider_bin
+        .lock()
+        .expect("lock provider bin") = Some(fake_cli);
     let runtime = BotChatRuntime {
         db: Arc::clone(&db),
         state,

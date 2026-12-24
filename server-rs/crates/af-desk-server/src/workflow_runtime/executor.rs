@@ -890,7 +890,7 @@ pub fn spawn_workflow_runtime(
         runner,
         format!("wf-exec-{}", new_uuid()),
     ));
-    let notify = Arc::clone(&state.workflow_notify);
+    let notify = Arc::clone(&state.bot.workflow_notify);
     let mut event_rx = realtime.subscribe();
     let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_WORKFLOW_STEPS));
     let in_flight: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));

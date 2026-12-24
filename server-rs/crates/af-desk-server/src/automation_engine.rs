@@ -96,6 +96,7 @@ fn lock_admission<'a>(
     state: &'a Batch3State,
 ) -> Result<(std::sync::MutexGuard<'a, ()>, Option<std::fs::File>), DbError> {
     let guard = state
+        .session
         .automation_admission
         .lock()
         .map_err(|_| DbError::Poisoned)?;
@@ -1684,7 +1685,7 @@ pub async fn execute_manual_automation_run(
             let wait_host_mode = runtime.state.current_host_mode();
             let wait_db = Arc::clone(&runtime.db);
             let wait_data_dir_for_db = wait_data_dir.clone();
-            let wait_provider_update = Arc::clone(&runtime.state.provider_update);
+            let wait_provider_update = Arc::clone(&runtime.state.env.provider_update);
             let wait_state = Arc::clone(&runtime.state);
             let wait_res = run_db_err(&runtime.db, move |db| {
                 let auto = db.get_automation(&aid)?;
@@ -2025,7 +2026,7 @@ async fn execute_automation_run_inner(
     let promote_run_id = opts.promote_run_id.map(ToString::to_string);
     let override_now_ms = opts.now_ms;
     let actor_grant = opts.actor_grant;
-    let provider_update_exec = Arc::clone(&runtime.state.provider_update);
+    let provider_update_exec = Arc::clone(&runtime.state.env.provider_update);
     let state = Arc::clone(&runtime.state);
     let prepared = tokio::task::spawn_blocking(move || {
         let auto = db.get_automation(&aid)?;

@@ -1584,9 +1584,12 @@ mod tests {
         );
 
         let state = std::sync::Arc::new(crate::routes_batch3::Batch3State::default());
-        *state.test_provider_bin.lock().expect("bin") = Some(cli);
-        *state.session_auto_retry_delays.lock().expect("delays") =
-            Some(vec![std::time::Duration::from_millis(10)]);
+        *state.env.test_provider_bin.lock().expect("bin") = Some(cli);
+        *state
+            .session
+            .session_auto_retry_delays
+            .lock()
+            .expect("delays") = Some(vec![std::time::Duration::from_millis(10)]);
         crate::session_runner::spawn_session_turn(crate::session_runner::SpawnTurnParams {
             db: std::sync::Arc::clone(&db),
             state,
@@ -1820,7 +1823,7 @@ mod tests {
             .expect("approve")
             .memory;
         let state = std::sync::Arc::new(crate::routes_batch3::Batch3State::default());
-        *state.test_provider_bin.lock().expect("bin") = Some(cli);
+        *state.env.test_provider_bin.lock().expect("bin") = Some(cli);
 
         let warm = new_session();
         run_owner_turn_to_idle(&db, &state, &dir, &warm, "warm the cache", false).await;

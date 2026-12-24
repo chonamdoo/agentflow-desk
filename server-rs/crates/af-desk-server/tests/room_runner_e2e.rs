@@ -6815,6 +6815,7 @@ async fn wait_for_room_runner_exit(fixture: &Fixture, room: &str) {
         while fixture
             .server
             .batch3_state()
+            .bot
             .active_room_runs
             .lock()
             .unwrap()

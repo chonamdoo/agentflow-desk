@@ -59,6 +59,7 @@ fn hold_test_turns(root: &Path, state: &ServerState) -> fs::File {
     gate.lock().expect("hold until server shutdown");
     *state
         .batch3_state
+        .env
         .test_provider_bin
         .lock()
         .expect("provider") = Some(cli);
@@ -843,7 +844,12 @@ async fn g05_g59_manual_overlap_conflict_and_cancel_stops_session_turn_regressio
     let turn1_id = turn_val["turnId"].as_str().expect("turn1_id").to_string();
     let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
     {
-        let mut guard = state.batch3_state.active_turns.lock().expect("lock");
+        let mut guard = state
+            .batch3_state
+            .session
+            .active_turns
+            .lock()
+            .expect("lock");
         guard.insert(
             sess1.id.clone(),
             ActiveTurnHandle {
@@ -981,8 +987,8 @@ async fn manual_and_two_scheduler_ticks_admit_one_session_and_replay_no_slot() {
         realtime: Arc::clone(&state.batch4_state),
         data_dir: runtime.data_dir.clone(),
     };
-    *independent.state.test_provider_bin.lock().unwrap() =
-        runtime.state.test_provider_bin.lock().unwrap().clone();
+    *independent.state.env.test_provider_bin.lock().unwrap() =
+        runtime.state.env.test_provider_bin.lock().unwrap().clone();
     let path = format!("/api/automations/{}/run", auto.id);
     let input = json!({ "projectId": pid });
     let ((status, reply), mut runs, other) = tokio::join!(
@@ -1043,8 +1049,18 @@ async fn manual_and_two_scheduler_ticks_admit_one_session_and_replay_no_slot() {
         realtime: Arc::clone(&state.batch4_state),
         data_dir: runtime.data_dir,
     };
-    *runtime.state.test_provider_bin.lock().expect("provider") =
-        independent.state.test_provider_bin.lock().unwrap().clone();
+    *runtime
+        .state
+        .env
+        .test_provider_bin
+        .lock()
+        .expect("provider") = independent
+        .state
+        .env
+        .test_provider_bin
+        .lock()
+        .unwrap()
+        .clone();
     let mut restarted = AutomationSchedulerState::new(base);
     let replay =
         run_automation_scheduler_tick(&runtime, &gate, &mut restarted, base + 60_000).await;

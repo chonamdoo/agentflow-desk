@@ -141,6 +141,7 @@ async fn refuse_other_senders(
 
 fn delivery_has(ctx: &Batch3Context<'_>, sid: &str, turn_id: &str) -> bool {
     ctx.state
+        .session
         .active_turns
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -174,7 +175,7 @@ pub(super) async fn send_now(
     let data_dir = ctx.data_dir.to_path_buf();
     let host_mode = ctx.host_state.current_mode();
     let clicked_by = TurnProvenance::for_actor(ctx.actor);
-    let provider_update = Arc::clone(&ctx.state.provider_update);
+    let provider_update = Arc::clone(&ctx.state.env.provider_update);
     let taken = run_db(ctx.db, move |db| {
         let session = db.get_session(&sid_db)?;
         let input = db.queued_owner_input(&sid_db, &tid_db)?;

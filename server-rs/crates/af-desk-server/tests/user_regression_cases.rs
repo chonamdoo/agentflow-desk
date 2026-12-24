@@ -2266,7 +2266,7 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"r
     );
     let db = Arc::new(DeskDb::open_in_memory(Some(&migrations_dir())).unwrap());
     let state = Arc::new(Batch3State::default());
-    *state.test_provider_bin.lock().unwrap() = Some(fake_cli);
+    *state.env.test_provider_bin.lock().unwrap() = Some(fake_cli);
     let realtime = Arc::new(Batch4State::default());
     let (session, _) = db
         .create_session(

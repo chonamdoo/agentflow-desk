@@ -609,7 +609,7 @@ async fn read_settled_stop_state(
 pub(crate) async fn handle(parent: &str, ctx: &Batch3Context<'_>) -> Response<Full<Bytes>> {
     let creds = CallerCredentials {
         b2: Arc::clone(ctx.b2),
-        attach: ctx.state.room_attach.get().cloned(),
+        attach: ctx.state.bot.room_attach.get().cloned(),
         ingress_mode: ctx.ingress_mode.clone(),
         actor: ctx.actor.to_string(),
         bearer_token: ctx.bearer_token.map(ToString::to_string),
@@ -639,7 +639,7 @@ pub(crate) async fn handle(parent: &str, ctx: &Batch3Context<'_>) -> Response<Fu
 
     let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
     let db = Arc::clone(ctx.db);
-    let coordinator = Arc::clone(&ctx.state.subagent_control);
+    let coordinator = Arc::clone(&ctx.state.session.subagent_control);
     let owned_parent = parent.to_owned();
     let owned_item_id = intake.binding.item_id;
     let owned_body = ctx.body.to_vec();

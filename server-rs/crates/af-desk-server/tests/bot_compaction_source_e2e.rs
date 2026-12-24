@@ -604,6 +604,7 @@ async fn bot_provider_compact_boundary_dedup_multi_conversation_routine_and_hist
     };
     *routine_runtime
         .state
+        .env
         .test_provider_bin
         .lock()
         .expect("lock test provider bin") = Some(fx.root.join("fake-provider.sh"));

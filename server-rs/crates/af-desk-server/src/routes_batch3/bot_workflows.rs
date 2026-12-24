@@ -241,8 +241,8 @@ pub async fn handle_bot_workflows_subroute(
         let bid_stop = bid.clone();
         let data_dir_stop = ctx.data_dir.to_path_buf();
         let actor_grant_stop = crate::policy_shadow::elevation_grant_for_actor(ctx.actor);
-        let provider_update_stop = std::sync::Arc::clone(&ctx.state.provider_update);
-        let direct_api_stop = std::sync::Arc::clone(&ctx.state.direct_api);
+        let provider_update_stop = std::sync::Arc::clone(&ctx.state.env.provider_update);
+        let direct_api_stop = std::sync::Arc::clone(&ctx.state.bot.direct_api);
         let stop_check = run_db(ctx.db, move |db| {
             let bot_paused = crate::policy_shadow::is_bot_scope_paused(db, &bid_stop);
             let probe_data = direct_api_stop.probe_snapshot(
@@ -423,7 +423,7 @@ pub async fn handle_bot_workflows_subroute(
         })
         .await;
         if r.is_ok() {
-            ctx.state.workflow_notify.notify_one();
+            ctx.state.bot.workflow_notify.notify_one();
         }
         return Some(reply(ctx, StatusCode::CREATED, true, r).await);
     }
@@ -571,7 +571,7 @@ pub async fn handle_workflow_handoff_complete(
     let rid_stop = rid.clone();
     let data_dir_adv = ctx.data_dir.to_path_buf();
     let actor_grant_adv = crate::policy_shadow::elevation_grant_for_actor(ctx.actor);
-    let provider_update_adv = std::sync::Arc::clone(&ctx.state.provider_update);
+    let provider_update_adv = std::sync::Arc::clone(&ctx.state.env.provider_update);
     let stop_check = run_db(ctx.db, move |db| {
         let bot_id = db.get_workflow_run_bot_id(&rid_stop).ok().flatten();
         let settings_adv = af_desk_db::read_settings_json(&data_dir_adv);
@@ -728,7 +728,7 @@ pub async fn handle_workflow_handoff_complete(
                 })
                 .await;
                 if res.is_ok() {
-                    ctx.state.workflow_notify.notify_one();
+                    ctx.state.bot.workflow_notify.notify_one();
                 }
                 return reply(ctx, StatusCode::OK, true, res).await;
             }

@@ -174,6 +174,7 @@ impl ProviderPolicyFx {
                     .await
                     .expect("session lock did not release after terminal turn");
                     state
+                        .session
                         .active_turns
                         .lock()
                         .expect("active_turns lock")

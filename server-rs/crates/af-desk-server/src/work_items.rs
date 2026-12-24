@@ -187,7 +187,7 @@ pub(crate) async fn maybe_prepare_session_work_items_mcp(
             let server = ReportMcpServer::start(
                 Arc::clone(db),
                 Arc::clone(state),
-                Arc::clone(state.report_mcp_host.as_ref()?),
+                Arc::clone(state.session.report_mcp_host.as_ref()?),
                 &token,
             )
             .await

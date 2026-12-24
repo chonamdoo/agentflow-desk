@@ -598,7 +598,7 @@ sys.exit(1)
         )
         .expect("append turn");
     let runner_state = Arc::new(Batch3State::default());
-    *runner_state.test_provider_bin.lock().expect("lock") = Some(h.root.join("fake-agy.py"));
+    *runner_state.env.test_provider_bin.lock().expect("lock") = Some(h.root.join("fake-agy.py"));
     let realtime = Arc::new(Batch4State::default());
     spawn_session_turn(SpawnTurnParams {
         db: db.clone(),

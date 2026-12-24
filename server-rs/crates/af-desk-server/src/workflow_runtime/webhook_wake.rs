@@ -498,7 +498,7 @@ pub fn spawn_webhook_wake_worker(
         runner,
         format!("wh-wake-{}", new_uuid()),
     ));
-    let notify = Arc::clone(&state.webhook_wake_notify);
+    let notify = Arc::clone(&state.bot.webhook_wake_notify);
     let sem = Arc::new(tokio::sync::Semaphore::new(4));
     let spawn_one_by_one = |worker: &Arc<WebhookWakeWorker>, sem: &Arc<tokio::sync::Semaphore>| {
         let w = Arc::clone(worker);

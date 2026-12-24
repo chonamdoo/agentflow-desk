@@ -2634,7 +2634,7 @@ impl BotCliTurn {
         let explicit_subscription = has_explicit_selection && model_override.subscription_only;
         let policy_data_dir = runtime.data_dir.clone();
         let policy_host_mode = runtime.state.current_host_mode();
-        let policy_provider_update = Arc::clone(&runtime.state.provider_update);
+        let policy_provider_update = Arc::clone(&runtime.state.env.provider_update);
         let (provider, model, account_id, effort, instructions, bot_tone_section, skill_events) =
             run_db(&runtime.db, move |db| {
                 db.ensure_bot_exec_host_local_ready(&bot_id_for_db)?;
@@ -3426,6 +3426,7 @@ impl BotCliTurn {
         let _provider_turn_guard = match cancel_ctx
             .runtime
             .state
+            .env
             .provider_update
             .try_acquire_turn_guard_for_id(&self.provider)
         {
@@ -6747,7 +6748,7 @@ async fn resolve_bot_execution_target(
     turn: &BotChatTurn,
 ) -> Result<BotExecutionTarget, CliTurnError> {
     let bot_id = turn.bot_id().to_owned();
-    let direct_api = Arc::clone(&runtime.state.direct_api);
+    let direct_api = Arc::clone(&runtime.state.bot.direct_api);
     let data_dir = runtime.data_dir.clone();
     let is_direct_origin = matches!(turn.origin, BotChatOrigin::Direct);
     let is_owner = turn.elevation_grant == af_protocol::policy::ElevationGrant::Owner
@@ -6998,14 +6999,15 @@ async fn run_direct_api_turn(
     }
     let executor = runtime
         .state
+        .bot
         .direct_api
         .build_executor(
             Arc::clone(&runtime.db),
             runtime.data_dir.clone(),
             runtime.state.current_host_mode(),
-            runtime.state.direct_api.keystore(),
-            runtime.state.direct_api.account_lock(),
-            Arc::clone(&runtime.state.direct_api),
+            runtime.state.bot.direct_api.keystore(),
+            runtime.state.bot.direct_api.account_lock(),
+            Arc::clone(&runtime.state.bot.direct_api),
         )
         .map_err(|err| CliTurnError::new(err.code(), err.message()))?;
 
@@ -8190,6 +8192,7 @@ impl Drop for BotConversationTurnGuard {
     fn drop(&mut self) {
         let mut map = self
             .state
+            .bot
             .active_bot_turns
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -8210,6 +8213,7 @@ pub(crate) fn register_active_bot_turn(
     let (cancel_tx, cancel_rx) = oneshot::channel();
     {
         let mut map = state
+            .bot
             .active_bot_turns
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -8230,6 +8234,7 @@ pub(crate) fn register_active_bot_turn(
 pub(crate) fn cancel_active_bot_conversation_turns(state: &Batch3State, conversation_id: &str) {
     let senders = {
         let mut map = state
+            .bot
             .active_bot_turns
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -8243,6 +8248,7 @@ pub(crate) fn cancel_active_bot_conversation_turns(state: &Batch3State, conversa
 pub(crate) fn cancel_all_active_bot_turns(state: &Batch3State) {
     let senders: Vec<oneshot::Sender<()>> = {
         let mut map = state
+            .bot
             .active_bot_turns
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -9002,7 +9008,7 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
         )
         .expect("write cli");
         fs::set_permissions(&cli, fs::Permissions::from_mode(0o755)).expect("chmod cli");
-        *state.test_provider_bin.lock().expect("lock") = Some(cli);
+        *state.env.test_provider_bin.lock().expect("lock") = Some(cli);
 
         let semaphore = Arc::new(Semaphore::new(2));
         let mut handles = Vec::new();
@@ -9108,7 +9114,7 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
         )
         .expect("write cli");
         fs::set_permissions(&cli, fs::Permissions::from_mode(0o755)).expect("chmod cli");
-        *state.test_provider_bin.lock().expect("lock") = Some(cli);
+        *state.env.test_provider_bin.lock().expect("lock") = Some(cli);
 
         db.create_bot(&json!({
             "botId": "host-id",
@@ -10914,7 +10920,7 @@ done
         )
         .expect("write mock");
         fs::set_permissions(&cli, fs::Permissions::from_mode(0o755)).expect("chmod mock");
-        *state.test_provider_bin.lock().expect("lock") = Some(cli);
+        *state.env.test_provider_bin.lock().expect("lock") = Some(cli);
 
         let runtime = BotChatRuntime {
             db: Arc::clone(&db),
@@ -11028,7 +11034,7 @@ done
         )
         .expect("write probe");
         fs::set_permissions(&cli, fs::Permissions::from_mode(0o755)).expect("chmod probe");
-        *state.test_provider_bin.lock().expect("lock") = Some(cli);
+        *state.env.test_provider_bin.lock().expect("lock") = Some(cli);
         let runtime = BotChatRuntime {
             db: Arc::clone(&db),
             state: Arc::clone(&state),
@@ -11132,7 +11138,7 @@ done
         let cli = dir.join("claude-probe");
         fs::write(&cli, "#!/bin/sh\nexit 1\n").expect("write probe");
         fs::set_permissions(&cli, fs::Permissions::from_mode(0o755)).expect("chmod probe");
-        *state.test_provider_bin.lock().expect("lock") = Some(cli);
+        *state.env.test_provider_bin.lock().expect("lock") = Some(cli);
         let runtime = BotChatRuntime {
             db: Arc::clone(&db),
             state,
@@ -11198,7 +11204,7 @@ done
         )
         .expect("write probe");
         fs::set_permissions(&cli, fs::Permissions::from_mode(0o755)).expect("chmod probe");
-        *state.test_provider_bin.lock().expect("lock") = Some(cli);
+        *state.env.test_provider_bin.lock().expect("lock") = Some(cli);
 
         db.create_bot(&json!({
             "botId": "bot-agy-precancel",
@@ -11292,7 +11298,7 @@ done
             "pre-cancelled semaphore turn must never spawn ACP process"
         );
 
-        *state.test_provider_bin.lock().expect("lock") =
+        *state.env.test_provider_bin.lock().expect("lock") =
             Some(dir.join("definitely-missing-agy-binary"));
         let missing_cli = BotCliTurn::resolve(&runtime, &turn, None)
             .await
@@ -12045,7 +12051,7 @@ printf '%s\n' '{{"type":"assistant","text":"early"}}'
         )
         .expect("write cli");
         fs::set_permissions(&cli, fs::Permissions::from_mode(0o755)).expect("chmod cli");
-        *state.test_provider_bin.lock().expect("lock") = Some(cli);
+        *state.env.test_provider_bin.lock().expect("lock") = Some(cli);
 
         db.create_bot(&json!({
             "botId": "bot-pg-queue",
@@ -12292,7 +12298,7 @@ printf '%s\n' '{{"type":"assistant","text":"early"}}'
         )
         .expect("write cli");
         fs::set_permissions(&cli, fs::Permissions::from_mode(0o755)).expect("chmod cli");
-        *state.test_provider_bin.lock().expect("lock") = Some(cli);
+        *state.env.test_provider_bin.lock().expect("lock") = Some(cli);
 
         db.create_bot(&json!({
             "botId": "bot-q-cancel",
@@ -12743,10 +12749,11 @@ printf '%s\n' '{{"type":"assistant","text":"early"}}'
             .expect("set budget");
 
         let state = Arc::new(Batch3State::default());
-        state.direct_api.mark_boot_reconciled(true);
-        state.direct_api.refresh_schema_ready(&db);
-        state.direct_api.set_test_vault_accessible(Some(true));
+        state.bot.direct_api.mark_boot_reconciled(true);
+        state.bot.direct_api.refresh_schema_ready(&db);
+        state.bot.direct_api.set_test_vault_accessible(Some(true));
         state
+            .bot
             .direct_api
             .set_test_runtime_enabled(crate::direct_api::DirectApiRuntime::OpenaiResponses, true);
         let catalog: crate::direct_api::StaticDirectApiPricingCatalog = [(
@@ -12763,8 +12770,9 @@ printf '%s\n' '{{"type":"assistant","text":"early"}}'
         )]
         .into_iter()
         .collect();
-        state.direct_api.set_test_pricing(Arc::new(catalog));
+        state.bot.direct_api.set_test_pricing(Arc::new(catalog));
         state
+            .bot
             .direct_api
             .set_test_key_provider(Some(Arc::new(TestStaticDirectApiKey(
                 "sk-unit-test-only".to_string(),
@@ -12800,16 +12808,17 @@ printf '%s\n' '{{"type":"assistant","text":"early"}}'
             Duration::from_secs(5),
         )
         .expect("transport");
-        state.direct_api.set_test_transport(Arc::new(transport));
+        state.bot.direct_api.set_test_transport(Arc::new(transport));
         let executor = state
+            .bot
             .direct_api
             .build_executor(
                 Arc::clone(&db),
                 data_dir,
                 af_protocol::host_mode::HostMode::Normal,
-                state.direct_api.keystore(),
-                state.direct_api.account_lock(),
-                Arc::clone(&state.direct_api),
+                state.bot.direct_api.keystore(),
+                state.bot.direct_api.account_lock(),
+                Arc::clone(&state.bot.direct_api),
             )
             .expect("build executor");
         let req = crate::direct_api::DirectApiRequest {
@@ -12924,16 +12933,17 @@ printf '%s\n' '{{"type":"assistant","text":"early"}}'
             Duration::from_secs(10),
         )
         .expect("transport");
-        state.direct_api.set_test_transport(Arc::new(transport));
+        state.bot.direct_api.set_test_transport(Arc::new(transport));
         let executor = state
+            .bot
             .direct_api
             .build_executor(
                 Arc::clone(&db),
                 data_dir,
                 af_protocol::host_mode::HostMode::Normal,
-                state.direct_api.keystore(),
-                state.direct_api.account_lock(),
-                Arc::clone(&state.direct_api),
+                state.bot.direct_api.keystore(),
+                state.bot.direct_api.account_lock(),
+                Arc::clone(&state.bot.direct_api),
             )
             .expect("build executor");
         let call_ctx = crate::direct_api::DirectApiCallContext {
@@ -13091,7 +13101,7 @@ printf '%s\n' '{{"type":"assistant","text":"early"}}'
         )
         .expect("write cli");
         std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).expect("chmod cli");
-        *state.test_provider_bin.lock().expect("lock") = Some(cli);
+        *state.env.test_provider_bin.lock().expect("lock") = Some(cli);
 
         db.create_bot(&json!({
             "botId": "bot-installed-cli",

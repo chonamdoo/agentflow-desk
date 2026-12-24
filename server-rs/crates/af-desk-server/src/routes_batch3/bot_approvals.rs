@@ -478,6 +478,7 @@ async fn handle_session_runtime_respond(
         .is_ok_and(|v| v.get("idempotentReplay").and_then(Value::as_bool) != Some(true))
     {
         ctx.state
+            .session
             .tool_approvals
             .notify_question_settled(&sid_notify, &req_id_notify);
         sync_db_events_and_notify(ctx.db, ctx.realtime).await;

@@ -1832,7 +1832,7 @@ async fn check_bot_agy_read_only(
 ) -> Result<(), Response<Full<Bytes>>> {
     let bid = bot_id.to_string();
     let prov = provider_override.map(ToString::to_string);
-    let direct_api = Arc::clone(&ctx.state.direct_api);
+    let direct_api = Arc::clone(&ctx.state.bot.direct_api);
     let data_dir = ctx.data_dir.to_path_buf();
     let is_owner = crate::oncall_repro::is_owner_approval_actor(ctx.actor);
     match run_db(ctx.db, move |db| {
@@ -2403,7 +2403,7 @@ pub(super) fn room_sender(ctx: &Batch3Context<'_>, room: &str) -> Option<RoomSen
     let binding = serde_json::to_vec(&("room-send-v1", ctx.actor, session, room)).ok()?;
     let principal = af_desk_db::write::sha256_lower_hex(&binding);
     let owner = crate::triangulation::is_triangulation_owner_actor(ctx.actor);
-    if owner && !current_room_owner(ctx.state, room, &principal) {
+    if owner && !current_room_owner(&ctx.state.bot, room, &principal) {
         return None;
     }
     Some(RoomSender {
@@ -2416,32 +2416,7 @@ pub(super) fn room_sender(ctx: &Batch3Context<'_>, room: &str) -> Option<RoomSen
     })
 }
 
-pub(crate) fn current_room_owner(
-    state: &crate::routes_batch3::Batch3State,
-    room: &str,
-    principal: &str,
-) -> bool {
-    let matches = |actor: &str, session: Option<&str>| {
-        serde_json::to_vec(&("room-send-v1", actor, session, room))
-            .is_ok_and(|b| af_desk_db::write::sha256_lower_hex(&b) == principal)
-    };
-    matches("desktop_owner:local-human", None)
-        || state
-            .room_devices
-            .upgrade()
-            .is_some_and(|b2| b2.has_mobile_sender(|id| matches("mobile:standard", Some(id))))
-        || state
-            .room_attach
-            .get()
-            .and_then(|weak| weak.upgrade())
-            .is_some_and(|manager| {
-                manager.list_active_device_records(None).iter().any(|d| {
-                    d["id"]
-                        .as_str()
-                        .is_some_and(|id| matches(&format!("ssh_attach:{id}"), None))
-                })
-            })
-}
+pub(crate) use crate::runtime_state::current_room_owner;
 
 impl RoomSender {
     fn normalize(
@@ -2543,7 +2518,9 @@ impl RoomSender {
             flags,
             key.as_ref(),
             None,
-            (&source, &|actor| current_room_owner(state, room, actor)),
+            (&source, &|actor| {
+                current_room_owner(&state.bot, room, actor)
+            }),
         )?;
         let sent = self.expose(db, room, sent)?;
         Ok(json!({
@@ -2682,8 +2659,9 @@ async fn room_delivery_action(
                 None
             };
             use af_desk_db::rooms::sender::{HeldAction, HeldActionRequest};
-            let current =
-                || sender.owner && current_room_owner(&runtime.state, &room_id, &sender.principal);
+            let current = || {
+                sender.owner && current_room_owner(&runtime.state.bot, &room_id, &sender.principal)
+            };
             if !current() {
                 if resume {
                     return Err(delivery_changed());
@@ -2706,7 +2684,7 @@ async fn room_delivery_action(
                         token: proof,
                     },
                     |bytes| crate::routes_batch3::channels_ops::hmac_sha256_lower_hex(&key, bytes),
-                    |actor| permitted && current_room_owner(&runtime.state, &room_id, actor),
+                    |actor| permitted && current_room_owner(&runtime.state.bot, &room_id, actor),
                     || has_active_room_run(&runtime.state, &room_id),
                 )
             };
@@ -2761,7 +2739,7 @@ async fn room_delivery_action(
                 HeldAction::Reserved => return Ok(json!({"status":"reserved"})),
                 HeldAction::Blocked => return Ok(json!({"status":"unknown"})),
             }
-            let authorized = |actor: &str| current_room_owner(&runtime.state, &room_id, actor);
+            let authorized = |actor: &str| current_room_owner(&runtime.state.bot, &room_id, actor);
             let state = db.room_delivery(&room_id, &sender.principal, &id, authorized)?;
             let candidate = match state {
                 RoomDelivery::Candidate(c) => c,
@@ -3428,7 +3406,8 @@ async fn handle_rooms_route(
                 }
                 let flags =
                     crate::policy_shadow::room_turn_grant_flags(&rid_for_db, room_msg_grant);
-                let current = |actor: &str| current_room_owner(&runtime.state, &rid_for_db, actor);
+                let current =
+                    |actor: &str| current_room_owner(&runtime.state.bot, &rid_for_db, actor);
                 let v = if pending.has_uploads() {
                     db.send_verified_room_request(
                         &rid_for_db,
@@ -5158,7 +5137,7 @@ pub async fn handle(
                     ctx.skip_csp,
                 ));
             }
-            let direct_api = Arc::clone(&ctx.state.direct_api);
+            let direct_api = Arc::clone(&ctx.state.bot.direct_api);
             let data_dir = ctx.data_dir.to_path_buf();
             let raw_cap = raw.to_string();
             let cap_unavail = run_db(ctx.db, move |db| {
@@ -5184,7 +5163,7 @@ pub async fn handle(
             }
             let bid = binding_id.to_string();
             let actor = ctx.actor.trim().to_string();
-            let direct_api = Arc::clone(&ctx.state.direct_api);
+            let direct_api = Arc::clone(&ctx.state.bot.direct_api);
             let data_dir = ctx.data_dir.to_path_buf();
             let res = run_db(ctx.db, move |db| {
                 use af_desk_db::direct_api_binding::DirectApiBindingStore;
@@ -6149,7 +6128,7 @@ async fn handle_bot_subroute(
             let bid_check = bot_id.clone();
             let sel_prov_check = selection.as_ref().map(|s| s.provider.clone());
             let body_check = body.clone();
-            let direct_api = Arc::clone(&ctx.state.direct_api);
+            let direct_api = Arc::clone(&ctx.state.bot.direct_api);
             let data_dir_check = ctx.data_dir.to_path_buf();
             let is_owner = crate::oncall_repro::is_owner_approval_actor(ctx.actor);
             match run_db(ctx.db, move |db| {
@@ -6186,7 +6165,7 @@ async fn handle_bot_subroute(
                     || body.get("input").and_then(|v| v.get("effort")).is_some())
             {
                 let bid_lookup = bot_id.clone();
-                let direct_api_effort = Arc::clone(&ctx.state.direct_api);
+                let direct_api_effort = Arc::clone(&ctx.state.bot.direct_api);
                 let data_dir_effort = ctx.data_dir.to_path_buf();
                 let resolved_pair = match run_db(ctx.db, move |db| {
                     let probe_data = direct_api_effort.probe_snapshot(
@@ -7733,7 +7712,7 @@ async fn handle_bot_subroute(
                 Err(r) => return Some(*r),
             };
             let bid = bot_id.clone();
-            let direct_api = Arc::clone(&ctx.state.direct_api);
+            let direct_api = Arc::clone(&ctx.state.bot.direct_api);
             let data_dir = ctx.data_dir.to_path_buf();
             let is_owner = crate::oncall_repro::is_owner_approval_actor(ctx.actor);
             let res = run_db(ctx.db, move |db| {
