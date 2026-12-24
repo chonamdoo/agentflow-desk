@@ -167,11 +167,32 @@ def extract_quoted_after(text: str, prefix: str, allow_ws_q: bool, suffix: str, 
     return out
 
 
+def component_test_id_props(text: str) -> set:
+    tag_re = re.compile(r"<([A-Za-z][A-Za-z0-9_.]*)")
+    found = set()
+    for m in re.finditer(r'(?<![A-Za-z0-9_:-])testId="([A-Za-z0-9_.:-]+)"', text):
+        tags = tag_re.findall(text, 0, m.start())
+        if tags and tags[-1].rsplit(".", 1)[-1][:1].isupper():
+            found.add(m.group(1))
+    return found
+
+
+def template_testids(text: str) -> set:
+    found = set()
+    for m in re.finditer(r"data-testid=\{\s*`([^`]*)`\s*\}", text):
+        pattern = re.sub(r"\$\{(?:[^{}]|\{[^{}]*\})*\}", "*", m.group(1))
+        if re.fullmatch(r"[A-Za-z0-9_.:-]+(\*[A-Za-z0-9_.:-]*)+", pattern):
+            found.add(pattern)
+    return found
+
+
 def collect_web_testids(root: Path) -> set:
     found = set()
     for p in walk_ext(root / "app/apps/web/src", "tsx"):
         txt = p.read_text(encoding="utf-8", errors="replace")
         found.update(extract_quoted_after(txt, "data-testid=", False, "", False, SELECTOR_CH))
+        found.update(component_test_id_props(txt))
+        found.update(template_testids(txt))
     return found
 
 

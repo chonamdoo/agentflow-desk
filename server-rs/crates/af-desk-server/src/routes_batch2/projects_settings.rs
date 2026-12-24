@@ -12,6 +12,7 @@ use http_body_util::Full;
 use hyper::Response;
 use serde_json::{Value, json};
 
+use crate::features::af_cli::access;
 use crate::features::read_api::registry::Registry;
 use crate::providers::SupportedProvider;
 use crate::routes_batch1::{db_error_response, resolve_contained_path, run_db};
@@ -26,6 +27,9 @@ pub async fn handle(
     let b1 = ctx.as_batch1();
 
     if path == "/projects" && *method == Method::POST {
+        if let Some(refusal) = access::refuse_new_project(ctx).await {
+            return Some(refusal);
+        }
         let body = match parse_json_body(ctx.body, ctx) {
             Ok(v) => v,
             Err(r) => return Some(*r),
@@ -125,6 +129,9 @@ pub async fn handle(
     }
 
     if path == "/projects/clone" && *method == Method::POST {
+        if let Some(refusal) = access::refuse_new_project(ctx).await {
+            return Some(refusal);
+        }
         let body = match parse_json_body(ctx.body, ctx) {
             Ok(v) => v,
             Err(r) => return Some(*r),
@@ -341,6 +348,23 @@ pub async fn handle(
                     if let Some(resp) = validate_project_bool_fields(&body, ctx) {
                         return Some(resp);
                     }
+                    if let Some(reason) =
+                        crate::factory::refused_health_address(body.get("factoryLimits"))
+                    {
+                        return Some(json_error_opts(
+                            StatusCode::BAD_REQUEST,
+                            "invalid_request",
+                            &reason,
+                            ctx.csp_host,
+                            ctx.skip_csp,
+                        ));
+                    }
+                    let limits_writer = crate::factory::limits_writer(
+                        ctx.actor,
+                        ctx.server_state
+                            .as_ref()
+                            .and_then(|state| state.factory_supervisor.as_deref()),
+                    );
                     let audit_default_accounts = body.get("defaultAccounts").cloned();
                     let audit_actor = if crate::oncall_repro::is_owner_approval_actor(ctx.actor) {
                         "owner"
@@ -348,7 +372,7 @@ pub async fn handle(
                         "non_owner"
                     };
                     let res = run_db(ctx.db, move |db| {
-                        let proj = db.update_project(&id, &body)?;
+                        let proj = db.update_project_as(&id, &body, limits_writer)?;
                         if let Some(Value::Object(ref map)) = audit_default_accounts {
                             for (provider, acc) in map {
                                 let _ = db.record_account_audit(af_desk_db::AccountAuditInput {
@@ -534,6 +558,11 @@ pub async fn handle(
             }
             Some(_) => true,
         };
+        let modifies_owner_registry_hosts = match body.get("mcp") {
+            None => false,
+            Some(Value::Object(mcp)) => mcp.contains_key("remoteRegistryHosts"),
+            Some(_) => true,
+        };
         let modifies_owner_mobile_policy = body.get("mobile").is_some();
         let modifies_owner_autonomy_policy = body.get("autonomy").is_some()
             || match body.get("projects") {
@@ -544,6 +573,7 @@ pub async fn handle(
                 Some(_) => true,
             };
         if (modifies_owner_provider_policy
+            || modifies_owner_registry_hosts
             || modifies_owner_mobile_policy
             || modifies_owner_autonomy_policy)
             && !crate::oncall_repro::is_owner_approval_actor(ctx.actor)
@@ -591,25 +621,35 @@ pub async fn handle(
         let lsp_patch = body.get("lsp").cloned();
         let scope = crate::mobile_project_guard::read_scope(&b1.recall_scope);
         let write_scope = scope.clone();
+        let saves_usage = body.get("usage").is_some();
+        let saves_budgets = body.pointer("/usage/budgets").is_some();
         let res = run_db(ctx.db, move |db| {
             let mut body = body;
             let aliases = write_scope.aliases_in(db)?;
+            let _held = saves_budgets.then(crate::budget_store::one_save_at_a_time);
             crate::mobile_project_scope::check_settings_projects(&aliases, &write_scope, &body)?;
             if let Some(usage) = body.get_mut("usage") {
                 crate::mobile_project_scope::keep_hidden_budgets(
                     &aliases,
                     &write_scope,
-                    &af_desk_db::read_settings_json(&data_dir_for_write)["usage"],
+                    &af_desk_db::settings::read_usage_settings_json(&data_dir_for_write),
                     usage,
                 );
             }
-            crate::personal_access::change_owner_settings(
+            let settings = crate::personal_access::change_owner_settings(
                 db,
                 &personal_state,
                 &data_dir_for_write,
                 &body,
                 writer,
-            )
+            )?;
+            if saves_budgets {
+                crate::budget_store::follow_settings_budgets(
+                    &data_dir_for_write,
+                    &settings["usage"]["budgets"],
+                )?;
+            }
+            Ok(settings)
         })
         .await;
         return Some(match res {
@@ -634,6 +674,9 @@ pub async fn handle(
                         &scope,
                         &mut settings,
                     );
+                }
+                if saves_usage {
+                    crate::budget_alerts::check(ctx.db).await;
                 }
                 json_response_opts(StatusCode::OK, &settings, ctx.csp_host, ctx.skip_csp)
             }
@@ -853,7 +896,11 @@ async fn write_config_file(body: &Value, ctx: &Batch2Context<'_>) -> Response<Fu
         return json_error_opts(
             StatusCode::FORBIDDEN,
             "forbidden_file",
-            "Writing protected or credential files is not allowed",
+            super::network_mobile_config::forbidden_config_message(
+                &base_dir,
+                root_kind == "project",
+                "Writing protected or credential files is not allowed",
+            ),
             ctx.csp_host,
             ctx.skip_csp,
         );
@@ -1015,7 +1062,7 @@ fn resolve_git_clone_target(raw: &str) -> Result<String, &'static str> {
     Err("Clone url must be https://, http://, ssh://, file://, git@host:path, or owner/repo")
 }
 
-fn parse_optional_clone_path<'a>(
+pub(super) fn parse_optional_clone_path<'a>(
     body: &'a Value,
     key: &str,
 ) -> Result<Option<&'a str>, &'static str> {
