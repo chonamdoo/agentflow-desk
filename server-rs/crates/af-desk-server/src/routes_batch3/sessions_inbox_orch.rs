@@ -530,7 +530,7 @@ fn session_turn_error_response(
 pub(super) fn agy_ro_conflict_err() -> DbError {
     DbError::Conflict {
         code: crate::providers::CAPABILITY_UNAVAILABLE_CODE,
-        message: crate::providers::AGY_READ_ONLY_UNAVAILABLE_MESSAGE.to_string(),
+        message: crate::providers::agy_read_only_unavailable_message(),
     }
 }
 
@@ -816,7 +816,7 @@ pub(crate) fn dispatch_error_pair(err: SessionTurnDispatchError) -> (String, Str
         SessionTurnDispatchError::Attachment(att) => (att.code.to_string(), att.message),
         SessionTurnDispatchError::CapabilityUnavailable => (
             crate::providers::CAPABILITY_UNAVAILABLE_CODE.to_string(),
-            crate::providers::AGY_READ_ONLY_UNAVAILABLE_MESSAGE.to_string(),
+            crate::providers::agy_read_only_unavailable_message(),
         ),
         SessionTurnDispatchError::Recall(recall_err) => {
             (recall_err.code.to_string(), recall_err.message)
@@ -3160,6 +3160,7 @@ pub async fn handle(
                 let current = db.get_session(&sid)?;
                 current.validate_wire_role()?;
                 let mut patch_body = body;
+                af_desk_db::settings::canonicalize_requested_autonomy(&mut patch_body);
                 if crate::policy_shadow::raises_read_only_chat(
                     &current,
                     patch_body.get("autonomy").and_then(Value::as_str),
@@ -3598,6 +3599,7 @@ pub async fn handle(
                         body.get("startMeta").or_else(|| body.get("start_meta")),
                     );
                 crate::policy_shadow::strip_client_policy_start_meta(&mut body);
+                af_desk_db::settings::canonicalize_requested_autonomy(&mut body);
                 let res = run_db(ctx.db, move |db| {
                     let source = db.get_session(&sid)?;
                     source.validate_wire_role()?;
