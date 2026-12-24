@@ -56,11 +56,24 @@ for wrapper in "$SHIM_GIT" "$DIRECT_GIT"; do
   printf '#!/bin/sh\nexec "%s" "$@"\n' "$REAL_GIT" > "$wrapper"
   chmod +x "$wrapper"
 done
-for line in GIT_SHIM=/usr/bin/git XCRUN_BIN=/usr/bin/xcrun; do
+cat > "$DIRECT_GIT" <<SH
+#!/bin/sh
+if [ "\${1:-}" = --exec-path ] && [ -n "\${FAKE_DIR:-}" ]; then
+  echo "\$0" >> "\$FAKE_DIR/exec-path"
+  case "\${FAKE_EXEC_PATH:-}:\$0" in
+    by-location:*) dirname "\$0"; exit 0 ;;
+    link-fails:*/git-bin/git) "$REAL_GIT" --exec-path; exit 1 ;;
+    real-fails:*/direct/git) "$REAL_GIT" --exec-path; exit 1 ;;
+  esac
+fi
+exec "$REAL_GIT" "\$@"
+SH
+for line in GIT_SHIM=/usr/bin/git XCRUN_BIN=/usr/bin/xcrun VOLUMES_DIR=/Volumes; do
   [ "$(grep -cx "$line" "$RUNNER")" = 1 ] || { echo "FAIL: runner does not set $line" >&2; exit 1; }
 done
 sed -e "s|^GIT_SHIM=/usr/bin/git\$|GIT_SHIM=$SHIM_GIT|" \
   -e "s|^XCRUN_BIN=/usr/bin/xcrun\$|XCRUN_BIN=$FAKE_BIN/xcrun|" \
+  -e "s|^VOLUMES_DIR=/Volumes\$|VOLUMES_DIR=$TMP_DIR/volumes|" \
   "$RUNNER" > "$FAKE_REPO/tools/server-tests.sh"
 git init -q "$FAKE_REPO"
 git -C "$FAKE_REPO" config core.excludesFile /dev/null
@@ -228,6 +241,7 @@ case "$command" in
         echo "nextest run $group $args" >> "$FAKE_DIR/calls"
         echo "$group $(command -v git) -> $(readlink "$(command -v git)" || true)" >> "$FAKE_DIR/git"
         case ":$PATH:" in */git-bin:*) echo "path-has-git-bin" >> "$FAKE_DIR/git" ;; esac
+        ! compgen -G "$FAKE_ROOT/scratch/af-server-tests.*/git-bin" > /dev/null || echo "git-bin-exists" >> "$FAKE_DIR/git"
         echo "$group mode=$(ls -ld "${TMPDIR:-/}" | cut -c1-10)" >> "$FAKE_DIR/mode"
         echo "$group TMPDIR=${TMPDIR:-} DB=${AFDESK_TEST_DB_TEMPLATE_DIR:-}" >> "$FAKE_DIR/env"
         lists="" files=()
@@ -354,6 +368,15 @@ case "$1 $2" in
     echo "${FAKE_ATTACH_OUTPUT:-/dev/disk9   }"
     ;;
   "detach /dev/disk"*)
+    if [ -n "${FAKE_DETACH_WAIT_FILE:-}" ]; then
+      : > "$FAKE_DIR/detaching"
+      waited=0
+      while [ ! -f "$FAKE_DETACH_WAIT_FILE" ]; do
+        [ "$waited" -lt 200 ] || exit 1
+        sleep 0.05
+        waited=$((waited + 1))
+      done
+    fi
     [ -z "${FAKE_DETACH_FAIL:-}" ] || exit 1
     echo "detach-disk" >> "$FAKE_DIR/timeline"
     [ -f "$FAKE_DIR/mounts" ] || exit 0
@@ -376,7 +399,7 @@ case "$1" in
   eraseDisk)
     [ "$2 $4" = "APFS /dev/disk9" ] || exit 2
     [ -z "${FAKE_ERASE_FAIL:-}" ] || exit 1
-    [ -n "${FAKE_NO_VOLUME:-}" ] || echo "/dev/disk11s1 on /Volumes/$3 (apfs, local)" >> "$FAKE_DIR/mounts"
+    [ -n "${FAKE_NO_VOLUME:-}" ] || echo "/dev/disk11s1 on $FAKE_ROOT/volumes/$3 (apfs, local)" >> "$FAKE_DIR/mounts"
     ;;
   unmount)
     [ "$2" = /dev/disk11s1 ] || exit 2
@@ -450,8 +473,8 @@ server_layout() {
 
 reset_fixtures() {
   server_layout
-  rm -rf "$FAKE_DIR" "$TMP_DIR/scratch"
-  mkdir -p "$TMP_DIR/scratch"
+  rm -rf "$FAKE_DIR" "$TMP_DIR/scratch" "$TMP_DIR/volumes"
+  mkdir -p "$TMP_DIR/scratch" "$TMP_DIR/volumes"
   mkdir -p "$FAKE_DIR"
   : > "$CALLS"
   : > "$RAN"
@@ -763,14 +786,23 @@ nothing_left() {
 }
 
 errors_closed() {
-  local rc=0 job
+  local rc=0 job waited=0
   reset_fixtures
   rm -f "$TMP_DIR/pipe"
   mkfifo "$TMP_DIR/pipe"
-  "${RUNNER_ENV[@]}" FAKE_UNAME=Darwin FAKE_WAIT_FILE="$FAKE_DIR/closed" "$@" \
+  "${RUNNER_ENV[@]}" FAKE_UNAME=Darwin FAKE_DETACH_WAIT_FILE="$FAKE_DIR/closed" "$@" \
     perl -e '$SIG{PIPE} = "DEFAULT"; exec @ARGV' "${run[@]}" run > "$OUT" 2> "$TMP_DIR/pipe" &
   job=$!
-  : < "$TMP_DIR/pipe"
+  exec 8< "$TMP_DIR/pipe"
+  while [ ! -f "$FAKE_DIR/detaching" ]; do
+    if [ "$waited" -ge 200 ]; then
+      kill -KILL "$job" 2>/dev/null || true
+      fail "the run did not reach the detach"
+    fi
+    sleep 0.05
+    waited=$((waited + 1))
+  done
+  exec 8<&-
   : > "$FAKE_DIR/closed"
   wait "$job" || rc=$?
   [ "$rc" = 0 ] || fail "exit code with a closed error output: $rc"
@@ -1456,6 +1488,18 @@ af-desk-tools::settings_effect_gate effect_test' ] || fail "nested group: $(ran_
   disks_are ""
   test_env_is "$scratch_tmp" "$disk_db"
 
+  CASE="limit 0 still detaches the disk a dead run left"
+  reset_fixtures
+  true &
+  dead=$!
+  wait "$dead"
+  mkdir "$scratch_tmp/afm-$dead"
+  echo "/dev/disk26s1 on $scratch_tmp/afm-$dead (apfs)" > "$FAKE_DIR/mounts"
+  run_ok FAKE_UNAME=Darwin SERVER_TESTS_MEMORY_DISK_GB=0 "${run[@]}" run
+  disks_are "hdiutil detach /dev/disk26s1 -force"
+  test_env_is "$scratch_tmp" "$disk_db"
+  no_memory_disk_left
+
   for value in -1 1.5 all; do
     CASE="memory disk limit is rejected: '$value'"
     reset_fixtures
@@ -1510,7 +1554,7 @@ af-desk-tools::settings_effect_gate effect_test' ] || fail "nested group: $(ran_
     "$scratch_tmp/afm-$kept" "$scratch_tmp/afm-$$" "$scratch_tmp/afm-mine"
   : > "$scratch_tmp/afm-$kept/file"
   printf '%s\n' "/dev/disk21s1 on $scratch_tmp/afm-$dead (apfs)" \
-    "/dev/disk22s1 on /Volumes/afm-$halfway (apfs)" \
+    "/dev/disk22s1 on $TMP_DIR/volumes/afm-$halfway (apfs)" \
     "/dev/disk23s1 on $scratch_tmp/afm-$$ (apfs)" \
     "/dev/disk24s1 on $scratch_tmp/afm-mine (apfs)" > "$FAKE_DIR/mounts"
   ln -s "$scratch_tmp" "$TMP_DIR/scratch-link"
@@ -1523,6 +1567,46 @@ af-desk-tools::settings_effect_gate effect_test' ] || fail "nested group: $(ran_
     || fail "folder of a dead run is left"
   [ -f "$scratch_tmp/afm-$kept/file" ] && [ -d "$scratch_tmp/afm-$$" ] && [ -d "$scratch_tmp/afm-mine" ] \
     || fail "another folder was removed"
+
+  CASE="a volume whose name only starts the same is not detached"
+  reset_fixtures
+  true &
+  dead=$!
+  wait "$dead"
+  mkdir "$scratch_tmp/afm-$dead"
+  printf '%s\n' "/dev/disk27s1 on $TMP_DIR/volumes/afm-$dead 1 (apfs)" \
+    "/dev/disk28s1 on $TMP_DIR/volumes/afm-$dead backup (apfs)" \
+    "/dev/disk29s1 on $TMP_DIR/volumes/afm-$dead (old) (apfs)" > "$FAKE_DIR/mounts"
+  run_ok FAKE_UNAME=Darwin SERVER_TESTS_MEMORY_DISK_GB=4 "${run[@]}" run
+  disks_are ""
+  [ "$(grep -c . "$FAKE_DIR/mounts")" = 3 ] || fail "mounts changed"
+
+  CASE="a folder whose name only ends in a dead process id is left alone"
+  reset_fixtures
+  true &
+  dead=$!
+  wait "$dead"
+  mkdir "$scratch_tmp/afm-foo-$dead"
+  echo "/dev/disk30s1 on $scratch_tmp/afm-foo-$dead (apfs)" > "$FAKE_DIR/mounts"
+  run_ok FAKE_UNAME=Darwin SERVER_TESTS_MEMORY_DISK_GB=4 "${run[@]}" run
+  disks_are ""
+  [ -d "$scratch_tmp/afm-foo-$dead" ] || fail "another folder was removed"
+
+  for taken in folder mount; do
+    CASE="no disk is made when the volume name is taken: $taken"
+    reset_fixtures
+    run_ok FAKE_UNAME=Darwin TAKEN="$taken" bash -c '
+      if [ "$TAKEN" = folder ]; then
+        mkdir "$FAKE_ROOT/volumes/afm-$$"
+      else
+        echo "/dev/disk31s1 on $FAKE_ROOT/volumes/afm-$$ (apfs)" > "$FAKE_DIR/mounts"
+      fi
+      exec "$@"' _ "${run[@]}" run
+    disks_are ""
+    has "$OUT" "메모리 디스크를 만들지 못해"
+    test_env_is "$scratch_tmp" "$disk_db"
+    [ -z "$(find_left)" ] || fail "mount folder left behind: $(find_left)"
+  done
 
   CASE="a disk left under the same process id is detached first"
   reset_fixtures
@@ -1580,6 +1664,17 @@ af-desk-tools::settings_effect_gate effect_test' ] || fail "nested group: $(ran_
   reset_fixtures
   run_ok PATH="$TMP_DIR/shim:$FAKE_BIN:$PATH" "${run[@]}" run
   git_is "$TMP_DIR/scratch/af-server-tests\.[^/]+/git-bin/git -> $DIRECT_GIT"
+  grep -qE '/git-bin/git$' "$FAKE_DIR/exec-path" && grep -qxF -- "$DIRECT_GIT" "$FAKE_DIR/exec-path" \
+    || fail "exec path of the link and of git were not both asked: $(cat "$FAKE_DIR/exec-path")"
+
+  for differs in by-location link-fails real-fails; do
+    CASE="the link is not used when its exec path cannot be matched: $differs"
+    reset_fixtures
+    run_ok PATH="$TMP_DIR/shim:$FAKE_BIN:$PATH" FAKE_EXEC_PATH="$differs" "${run[@]}" run
+    git_is "$SHIM_GIT -> "
+    lacks "$FAKE_DIR/git" "path-has-git-bin"
+    lacks "$FAKE_DIR/git" "git-bin-exists"
+  done
 
   CASE="another git on PATH is kept"
   reset_fixtures

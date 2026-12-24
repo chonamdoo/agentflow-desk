@@ -17,6 +17,7 @@ MEMORY_DISK_NAME="afm"
 MEMORY_DISK_MIN_GB=5
 MEMORY_DISK_MAX_GB=6
 MEMORY_DISK_DEVICE_PATTERN='^/dev/disk[0-9]+$'
+VOLUMES_DIR=/Volumes
 MEMORY_VOLUME_PATTERN='^/dev/disk[0-9]+s[0-9]+$'
 GIT_SHIM=/usr/bin/git
 XCRUN_BIN=/usr/bin/xcrun
@@ -118,25 +119,30 @@ drop_memory_disk() {
 }
 
 mounted_device() {
-  mount | awk -v point=" on $1 " 'index($0, point) && !found { print $1; found = 1 }'
+  mount | awk -v want="$1" '
+    { point = $0; sub(/^[^ ]+ on /, "", point); sub(/ \([^()]*\)$/, "", point) }
+    point == want && !found { print $1; found = 1 }
+  '
 }
 
 drop_left_memory_disks() {
   local base="$1" point pid physical device
   for point in "$base/$MEMORY_DISK_NAME"-*; do
-    pid="${point##*-}"
+    pid="${point#"$base/$MEMORY_DISK_NAME-"}"
     [ -d "$point" ] && [ ! -L "$point" ] && [[ "$pid" =~ $COUNT_PATTERN ]] || continue
     [ "$pid" = "$$" ] || ! ps -p "$pid" > /dev/null 2>&1 || continue
     physical="$(cd "$point" && pwd -P)" || continue
     device="$(mounted_device "$physical")" || continue
-    [ -n "$device" ] || device="$(mounted_device "/Volumes/$MEMORY_DISK_NAME-$pid")" || continue
+    [ -n "$device" ] || device="$(mounted_device "$VOLUMES_DIR/$MEMORY_DISK_NAME-$pid")" || continue
     [ -z "$device" ] || hdiutil detach "$device" -force > /dev/null 2>&1 || continue
     rmdir "$point" 2>/dev/null || true
   done
 }
 
 mount_memory_disk() {
-  local size="$1" name="$2" point="$3" volume
+  local size="$1" name="$2" point="$3" volume taken
+  [ ! -e "$VOLUMES_DIR/$name" ] || return 1
+  taken="$(mounted_device "$VOLUMES_DIR/$name")" && [ -z "$taken" ] || return 1
   MEMORY_DISK="$(hdiutil attach -nomount "ram://$((size * 2097152))" 2>/dev/null | awk 'NR == 1 { print $1 }')" \
     || return 1
   if ! [[ "$MEMORY_DISK" =~ $MEMORY_DISK_DEVICE_PATTERN ]]; then
@@ -144,7 +150,7 @@ mount_memory_disk() {
     return 1
   fi
   diskutil eraseDisk APFS "$name" "$MEMORY_DISK" > /dev/null 2>&1 || return 1
-  volume="$(mounted_device "/Volumes/$name")" || return 1
+  volume="$(mounted_device "$VOLUMES_DIR/$name")" || return 1
   [[ "$volume" =~ $MEMORY_VOLUME_PATTERN ]] || return 1
   diskutil unmount "$volume" > /dev/null 2>&1 || return 1
   diskutil mount nobrowse -mountPoint "$point" "$volume" > /dev/null 2>&1 || return 1
@@ -155,11 +161,13 @@ mount_memory_disk() {
 use_memory_disk() {
   local limit="${SERVER_TESTS_MEMORY_DISK_GB:-$MEMORY_DISK_MAX_GB}" base="${TMPDIR:-/tmp}" bytes size name point
   TEST_TMP_DIR=""
-  if [ "$(uname -s)" = Darwin ] && [ "$limit" != 0 ]; then
-    [[ "$limit" =~ $COUNT_PATTERN ]] \
+  if [ "$(uname -s)" = Darwin ]; then
+    [ "$limit" = 0 ] || [[ "$limit" =~ $COUNT_PATTERN ]] \
       || die "SERVER_TESTS_MEMORY_DISK_GB 는 0 이상의 정수여야 합니다: '$limit'"
     base="${base%/}"
     drop_left_memory_disks "$base"
+  fi
+  if [ "$(uname -s)" = Darwin ] && [ "$limit" != 0 ]; then
     bytes="$(sysctl -n hw.memsize 2>/dev/null)" || bytes=0
     size=$((bytes / 1073741824 / 4))
     [ "$size" -le "$limit" ] || size="$limit"
@@ -181,13 +189,19 @@ use_memory_disk() {
 }
 
 use_direct_git() {
-  local real
+  local real linked direct
   [ "$(command -v git)" = "$GIT_SHIM" ] && [ -x "$XCRUN_BIN" ] || return 0
   real="$("$XCRUN_BIN" -f git 2>/dev/null)" || return 0
   [ "$real" != "$GIT_SHIM" ] && [ -x "$real" ] || return 0
   mkdir -m 700 "$WORK_DIR/git-bin"
   ln -s "$real" "$WORK_DIR/git-bin/git"
-  export PATH="$WORK_DIR/git-bin:$PATH"
+  if linked="$("$WORK_DIR/git-bin/git" --exec-path 2>/dev/null)" \
+    && direct="$("$real" --exec-path 2>/dev/null)" \
+    && [ "$linked" = "$direct" ]; then
+    export PATH="$WORK_DIR/git-bin:$PATH"
+  else
+    rm -rf "$WORK_DIR/git-bin"
+  fi
 }
 
 MEMORY_DISK=""
