@@ -1500,6 +1500,7 @@ async fn run_handoff_or_review(
     let base_branch_for_db = base_branch.clone();
     let source_branch_for_sync = should_sync_source_branch.then(|| source_branch.clone());
     let data_dir_derived = ctx.data_dir.to_path_buf();
+    let checks_enabled = crate::completion_checks::is_feature_enabled(ctx.state);
     let source_id_for_cap = source.id.clone();
     let provider_update_derived = std::sync::Arc::clone(&ctx.state.provider_update);
     let commit_result = run_db(ctx.db, move |db| {
@@ -1636,6 +1637,12 @@ async fn run_handoff_or_review(
                 derived_initiator,
             )?
         };
+        let created = crate::completion_checks::show_approved_commands_on_db(
+            db,
+            checks_enabled,
+            &data_dir_derived,
+            created,
+        );
         let turn_info = db.append_session_turn_message(
             &created.id,
             "messages",

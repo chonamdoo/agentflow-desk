@@ -798,6 +798,10 @@ async fn handle_triage_route(
     ctx: &Batch2Context<'_>,
 ) -> Option<Response<Full<Bytes>>> {
     let b1 = ctx.as_batch1();
+    let checks_enabled = ctx
+        .server_state
+        .as_ref()
+        .is_some_and(|srv| crate::completion_checks::is_feature_enabled(&srv.batch3_state));
     if path == "/automations/triage/report" && *method == Method::POST {
         let body = match parse_json_body(ctx.body, ctx) {
             Ok(v) => v,
@@ -888,13 +892,19 @@ async fn handle_triage_route(
             } else {
                 body
             };
-            let result = db.report_triage_ready(
+            let mut result = db.report_triage_ready(
                 &project_id,
                 issue_number,
                 &title,
                 &resolved_body,
                 report_initiator,
             )?;
+            crate::completion_checks::show_approved_commands_on_triage_start(
+                db,
+                checks_enabled,
+                &data_dir,
+                &mut result.0,
+            );
             Ok(public_triage_result(&aliases, result))
         })
         .await;
@@ -962,10 +972,14 @@ async fn handle_triage_route(
                         message: crate::providers::agy_read_only_unavailable_message(),
                     });
                 }
-                Ok(public_triage_result(
-                    &aliases,
-                    db.accept_triage_inbox_item(&id, &resolved, accept_initiator)?,
-                ))
+                let mut result = db.accept_triage_inbox_item(&id, &resolved, accept_initiator)?;
+                crate::completion_checks::show_approved_commands_on_triage_start(
+                    db,
+                    checks_enabled,
+                    &data_dir,
+                    &mut result.0,
+                );
+                Ok(public_triage_result(&aliases, result))
             })
             .await;
             return Some(match res {
