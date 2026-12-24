@@ -97,6 +97,7 @@ interface LayoutState {
   sideChat: { parentSessionId: string; sessionId: string } | null;
   expandedProjects: Record<string, boolean>;
   activeRightSessionId: string | null;
+  shellSessionId: string | null;
   dismissedRightForSession: Record<string, boolean>;
   lastConversation: LastConversation | null;
   rememberConversation: (next: (last: LastConversation | null) => LastConversation | null) => void;
@@ -104,6 +105,7 @@ interface LayoutState {
   toggleSidebar: () => void;
   setRightWidth: (w: number | null) => void;
   setActiveRightSessionId: (sessionId: string | null) => void;
+  setShellSessionId: (sessionId: string | null) => void;
   toggleRight: (open?: boolean, sessionId?: string) => void;
   autoOpenRightForSession: (sessionId: string) => void;
   openRightTab: (tab: RightTab) => void;
@@ -127,6 +129,7 @@ export const useLayoutStore = create<LayoutState>()(
       sideChat: null,
       expandedProjects: { "p-storefront": true, "p-billing": true },
       activeRightSessionId: null,
+      shellSessionId: null,
       dismissedRightForSession: {},
       lastConversation: null,
       rememberConversation: (next) =>
@@ -147,6 +150,7 @@ export const useLayoutStore = create<LayoutState>()(
           if (s.activeRightSessionId === null) return { activeRightSessionId: sessionId };
           return { activeRightSessionId: sessionId, rightSheetOpen: false };
         }),
+      setShellSessionId: (shellSessionId) => set({ shellSessionId }),
       toggleRight: (open, sessionId) =>
         set((s) => {
           const next = open ?? !s.rightOpen;
@@ -207,6 +211,7 @@ export const useLayoutStore = create<LayoutState>()(
         sideChat: _sc,
         rightSheetOpen: _s,
         activeRightSessionId: _ar,
+        shellSessionId: _ss,
         ...rest
       }) => rest,
       merge: (persistedState, currentState) => {

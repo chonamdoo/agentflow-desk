@@ -138,9 +138,11 @@ function Workspace({ remoteDisconnect }: { remoteDisconnect: DesktopRemoteDiscon
   const routeSession = params.sessionId ? currentSession : undefined;
   useEffect(() => {
     layout.setActiveRightSessionId(sessionId ?? null);
+    layout.setShellSessionId(sessionId ?? null);
     layout.rememberConversation((last) =>
       visitedConversation({ pathname, tab, project: routeProject, session: routeSession, last }),
     );
+    return () => layout.setShellSessionId(null);
   }, [
     sessionId,
     pathname,
@@ -148,6 +150,7 @@ function Workspace({ remoteDisconnect }: { remoteDisconnect: DesktopRemoteDiscon
     routeProject,
     routeSession,
     layout.setActiveRightSessionId,
+    layout.setShellSessionId,
     layout.rememberConversation,
   ]);
   useRightPanelAutoOpen(sessionId, hasWorkbench);

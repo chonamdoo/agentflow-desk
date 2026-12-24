@@ -546,18 +546,13 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.desktop.nativeBrowserHelp":
     "세션 브라우저를 패널의 네이티브 뷰로 표시합니다(네이티브 스크롤, 텍스트 선택, DevTools). 끄면 스트리밍 뷰를 사용하며 새로 여는 브라우저부터 적용됩니다.",
   "settings.network.title": "네트워크 접근",
-  "settings.network.desc":
-    "같은 Wi-Fi의 스마트폰·태블릿이나 Tailscale 같은 개인 VPN으로 어디서나 AgentFlow를 열 수 있습니다. 기본값은 꺼짐입니다.",
+  "settings.network.desc": "휴대폰과 다른 기기에서 AgentFlow를 여는 방법이에요.",
   "settings.network.allow": "네트워크 접근 허용",
-  "settings.network.allowRemoteHelp": "AgentFlow가 실행 중인 컴퓨터에서 변경하세요.",
-  "settings.network.allowOnHelp":
-    "네트워크의 기기에서 비밀번호로 로그인한 뒤 AgentFlow를 열 수 있습니다.",
-  "settings.network.allowOffHelp": "AgentFlow가 이 컴퓨터(127.0.0.1)에서만 응답합니다.",
-  "settings.network.allowNeedPassword": "먼저 아래에서 비밀번호를 설정하세요.",
+  "settings.network.allowOffHelp": "비밀번호 접속은 꺼 두었어요. 휴대폰은 Tailscale로 연결하세요.",
   "settings.network.password": "비밀번호",
-  "settings.network.passwordSetHelp": "{ago} 설정됨. 스마트폰·태블릿은 한 번만 로그인하면 됩니다.",
+  "settings.network.passwordSetHelp": "저장된 비밀번호가 있지만 지금은 쓰이지 않아요.",
   "settings.network.passwordUnsetHelp":
-    "스마트폰·태블릿은 한 번만 로그인하면 됩니다. AgentFlow는 해시된 사본만 저장합니다.",
+    "비밀번호 접속은 꺼 두었어요. 휴대폰은 Tailscale로 연결하세요.",
   "settings.network.pw.title": "네트워크 접근 비밀번호",
   "settings.network.pw.new": "새 비밀번호",
   "settings.network.pw.choose": "비밀번호를 정하세요",
@@ -584,12 +579,11 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.network.pw.common":
     "아주 흔한 비밀번호와 너무 비슷합니다. 아무 단어 몇 개를 이어 보세요.",
   "settings.network.addresses": "접속 주소",
-  "settings.network.addressesOnDesc":
-    "스마트폰 카메라로 QR 코드를 스캔하거나 브라우저에 주소를 입력하세요.",
-  "settings.network.addressesOffDesc": "네트워크 접근을 켜면 AgentFlow가 응답할 주소입니다.",
-  "settings.network.notOnNetwork": "이 컴퓨터는 현재 네트워크에 연결되어 있지 않습니다.",
+  "settings.network.addressesOnDesc": "휴대폰에서 Tailscale 주소를 열거나 QR 코드를 스캔하세요.",
+  "settings.network.addressesOffDesc":
+    "지금은 이 컴퓨터에서만 열 수 있어요. 휴대폰은 Tailscale로 연결하세요.",
   "settings.network.vpnTip":
-    "외부에서는 개인 VPN(Tailscale, WireGuard)을 사용하세요. 주소가 자동으로 표시됩니다. 일반 HTTP 주소에서는 모바일 알림과 마이크가 제한됩니다. 팁: 스마트폰에서 AgentFlow를 열고 '홈 화면에 추가'를 사용하세요.",
+    "Tailscale이 켜져 있으면 Tailscale 주소가 여기에 자동으로 표시돼요. 팁: 휴대폰에서 AgentFlow를 열고 '홈 화면에 추가'를 사용하세요.",
   "settings.network.signedInDevices": "로그인된 기기",
   "settings.network.signedInDevicesDesc":
     "각 기기는 로그아웃하기 전까지 90일간 로그인 상태를 유지합니다.",
