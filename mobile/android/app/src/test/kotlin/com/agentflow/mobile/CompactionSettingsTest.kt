@@ -10,15 +10,14 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.test.SemanticsNodeInteraction
 import androidx.compose.ui.test.assertHasNoClickAction
-import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsOff
 import androidx.compose.ui.test.assertIsOn
 import androidx.compose.ui.test.assertTextContains
-import androidx.compose.ui.test.assertWidthIsAtLeast
 import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
@@ -139,6 +138,10 @@ class CompactionSettingsTest {
         compose.onAllNodesWithText(text, substring = true).fetchSemanticsNodes().isNotEmpty()
     }
 
+    private fun SemanticsNodeInteraction.pressInSheet() {
+        assertIsDisplayed().assertIsEnabled().performSemanticsAction(SemanticsActions.OnClick)
+    }
+
     @Test
     fun turningIdleCompactionOnShowsItsLevelAndSavesOnlyTheChangedField() {
         open()
@@ -147,14 +150,17 @@ class CompactionSettingsTest {
             compose.onNodeWithText(it, substring = true).performScrollTo().assertIsDisplayed()
         }
         compose.onAllNodesWithTag("compaction-idle-percent").fetchSemanticsNodes().let { assertTrue(it.isEmpty()) }
-        compose.onNodeWithTag("compaction-idle-switch").assertHeightIsAtLeast(44.dp).assertWidthIsAtLeast(44.dp).assertIsOff().performClick()
+        val minimum = with(compose.density) { 44.dp.toPx() }
+        val touch = compose.onNodeWithTag("compaction-idle-switch").fetchSemanticsNode().touchBoundsInRoot
+        assertTrue("$touch", touch.width >= minimum && touch.height >= minimum)
+        compose.onNodeWithTag("compaction-idle-switch").assertIsOff().performClick()
         awaitText("50% 이상. 이보다 적게 찬 대화는 그대로 둬요.")
         compose.onNodeWithTag("compaction-idle-switch").assertIsOn()
         compose.onNodeWithTag("compaction-idle-percent").performScrollTo().performClick()
         compose.onNodeWithTag("compaction-percent-input").performScrollTo().performTextInput("39")
         compose.onNodeWithText("저장").assertIsNotEnabled()
-        compose.onNodeWithText("75%").performScrollTo().performClick()
-        compose.onNodeWithText("저장").performClick()
+        compose.onNodeWithText("75%").performScrollTo().pressInSheet()
+        compose.onNodeWithText("저장").performScrollTo().pressInSheet()
         awaitText("75% 이상.")
         assertEquals(
             listOf("""{"compaction":{"idleCompactEnabled":true}}""", """{"compaction":{"idleCompactMinUsedPercent":75}}"""),
@@ -168,12 +174,12 @@ class CompactionSettingsTest {
         awaitText("모델에 맡겨요.")
         compose.onNodeWithTag("compaction-auto").performClick()
         compose.onNodeWithTag("compaction-percent-input").performScrollTo().performTextInput("63")
-        compose.onNodeWithText("저장").performClick()
+        compose.onNodeWithText("저장").performScrollTo().pressInSheet()
         awaitText("63%가 차면")
         compose.onNodeWithTag("compaction-auto").performClick()
         compose.onNodeWithTag("compaction-percent-input").performScrollTo().assertTextContains("63")
-        compose.onNodeWithText("모델에 맡기기").performScrollTo().performClick()
-        compose.onNodeWithText("저장").performClick()
+        compose.onNodeWithText("모델에 맡기기").performScrollTo().pressInSheet()
+        compose.onNodeWithText("저장").performScrollTo().pressInSheet()
         awaitText("모델에 맡겨요.")
         assertEquals(
             listOf("""{"compaction":{"autoCompactThresholdPercent":63}}""", """{"compaction":{"autoCompactThresholdPercent":null}}"""),
@@ -306,7 +312,7 @@ class CompactionSettingsTest {
         assertTrue(patches.isEmpty())
 
         compose.runOnIdle { canWrite = true }
-        compose.onNodeWithText("저장").performClick()
+        compose.onNodeWithText("저장").performScrollTo().pressInSheet()
         awaitText("63%가 차면")
         assertEquals(listOf("""{"compaction":{"autoCompactThresholdPercent":63}}"""), patches.toList())
     }
