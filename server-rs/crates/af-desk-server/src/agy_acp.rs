@@ -8601,7 +8601,6 @@ done
                 tool_approval: None,
                 live_progress: None,
                 sandbox_host: None,
-                live_progress: None,
                 clear_inherited_env: false,
                 auth_records,
             },
