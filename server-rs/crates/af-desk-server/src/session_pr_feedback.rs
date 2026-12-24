@@ -1653,6 +1653,7 @@ async fn flush_pending_pr_feedback_dispatches(
                 "session.pr_feedback",
                 row.project_id.as_deref(),
                 &payload,
+                &crate::approved_recall::RecallProjectScope::Unrestricted,
             )
             .await;
             if deferred {
@@ -2072,7 +2073,6 @@ pub(crate) fn spawn_session_pr_feedback_poller(
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::process::Command;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -2151,7 +2151,7 @@ mod tests {
     fn init_git_repo(dir: &Path, origin_url: &str, branch: &str) -> String {
         fs::create_dir_all(dir).expect("mkdir repo");
         let run = |args: &[&str]| {
-            let out = Command::new("git")
+            let out = crate::git_env::git_std_command()
                 .current_dir(dir)
                 .args(args)
                 .env("GIT_CONFIG_GLOBAL", "/dev/null")

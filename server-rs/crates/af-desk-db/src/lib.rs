@@ -54,6 +54,7 @@ pub mod qa_oncall_repro;
 pub mod qa_summary_read;
 pub mod read;
 pub mod read_bots;
+mod role_sessions;
 pub mod room_summary;
 pub mod rooms;
 pub mod self_improvement;
@@ -182,7 +183,7 @@ pub use projection::{
 };
 pub use projection_writer::{ProjectionApplyReport, ProjectionWriter};
 pub use read::DEFAULT_USAGE_PRICES_AS_OF;
-pub use read_bots::WorkflowDelegationProgress;
+pub use read_bots::{BotOwned, WorkflowDelegationProgress};
 pub use rusqlite;
 pub use session_tool_approvals::{
     ConsumeSessionToolApprovalInput, CreateSessionToolApprovalInput,
