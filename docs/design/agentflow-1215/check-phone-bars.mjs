@@ -5,7 +5,7 @@ import { createRequire } from "node:module";
 const require = createRequire(new URL("../../../app/apps/web/package.json", import.meta.url));
 const { chromium } = require("@playwright/test");
 const browser = await chromium.launch({ headless: true });
-const screens = ["d-start", "d-plan", "d-draft", "g-moved", "g-phone", "base-inbox1", "base-prefs", "base-menu", "approve-normal"];
+const screens = ["d-start", "d-plan", "d-draft", "g-moved", "g-phone", "base-inbox1", "base-prefs", "base-menu", "approve-normal", "d-relink", "base-relink"];
 const jobs = ["iOS", "Android"].flatMap(device => screens.flatMap(id => ["light", "dark"].map(mode => [device, id, mode])));
 const total = jobs.length;
 const wrong = [];
@@ -53,6 +53,40 @@ async function popups(page, name) {
   }
 }
 
+const notice = {
+  iOS: { "d-relink": "연결이 만료됐어요. 다시 연결을 누르면 쓰던 글이 지워져요. 먼저 복사해 두세요.", "base-relink": "연결이 만료됐어요. 다시 연결을 누르면 쓰던 글이 지워져요. 먼저 복사해 두세요." },
+  Android: { "d-relink": "연결이 만료됐어요. 쓰던 글은 지워졌어요. 다시 연결한 뒤 써 주세요.", "base-relink": "연결이 만료됐어요. 다시 연결해 주세요." },
+};
+
+async function relink(page, device, id, name) {
+  const frame = page.frameLocator("#viewport iframe").first().frameLocator("#product");
+  const line = frame.locator(".af-relink");
+  await line.waitFor();
+  assert.equal(await line.count(), 1, `${name} one notice`);
+  assert.equal(await line.locator("p").innerText(), notice[device][id], name);
+  const box = await line.locator("button").evaluate(el => [el.offsetWidth, el.offsetHeight]);
+  assert.ok(Math.min(...box) >= (device === "iOS" ? 44 : 48), `${name} button ${box}`);
+  assert.equal(await frame.locator("header button.device").getAttribute("aria-label"), "연결 만료, 다시 연결", name);
+  if (device === "Android" && id === "d-relink") {
+    assert.equal(await frame.locator(".composer").isVisible(), false, `${name} no input until reconnect`);
+    assert.equal(await frame.locator(".afw-say").first().isVisible(), false, `${name} cleared chat`);
+    return;
+  }
+  const blocked = id === "d-relink" ? frame.locator(".composer .send") : frame.locator(".afw-actions .afw-btn").filter({ hasText: /승인|거절/ });
+  assert.ok(await blocked.count(), `${name} actions`);
+  for (const button of await blocked.all()) assert.equal(await button.isDisabled(), true, `${name} blocked action`);
+  if (id !== "d-relink") return;
+  const field = frame.locator(".composer textarea");
+  await field.fill("복사할 글");
+  assert.equal(await field.inputValue(), "복사할 글", name);
+  assert.equal(await blocked.isDisabled(), true, `${name} still blocked after typing`);
+  for (const key of ["Control+Enter", "Meta+Enter"]) {
+    await field.press(key);
+    assert.equal(await field.inputValue(), "복사할 글", `${name} ${key} keeps the draft`);
+    assert.equal(await frame.locator("#root").getByText("복사할 글", { exact: true }).count(), 0, `${name} ${key} sends nothing`);
+  }
+}
+
 try {
   await Promise.all([0, 1, 2].map(async () => {
     const page = await browser.newPage({ offline: true, viewport: { width: 1100, height: 1100 }, reducedMotion: "reduce" });
@@ -61,11 +95,12 @@ try {
       await preview(page, device, mode, id, false);
       await match(page, [device, id, mode].join(" "));
       if (id === "approve-normal") await popups(page, [device, id, mode].join(" "));
+      if (id.endsWith("-relink")) await relink(page, device, id, [device, id, mode].join(" "));
     }
     await page.close();
   }));
   assert.deepEqual(wrong, []);
-  console.log(total, "phone bars match the page and approval popups close in light and dark");
+  console.log(total, "phone bars match the page, approval popups close, and an expired link blocks sending in light and dark");
 } finally {
   await browser.close();
 }

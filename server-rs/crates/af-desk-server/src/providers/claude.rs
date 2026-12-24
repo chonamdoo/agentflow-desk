@@ -1083,6 +1083,14 @@ impl ProviderAdapter for ClaudeAdapter {
             channel: InstructionChannel::SystemPromptEveryTurn,
             handoff_on_resume: false,
             reports_compaction: true,
+            session_self_read_root_files: &[
+                "CLAUDE.md",
+                ".claude/CLAUDE.md",
+                "CLAUDE.local.md",
+                "AGENTS.md",
+                ".claude/AGENTS.md",
+            ],
+            bot_self_read_root_files: &[],
         },
         models: ModelPolicy {
             refresh: ModelRefreshPolicy::BackgroundStale,
