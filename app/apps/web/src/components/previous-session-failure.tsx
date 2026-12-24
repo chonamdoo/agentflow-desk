@@ -86,16 +86,15 @@ export function PreviousSessionFailure({
     snapshot.session.updatedAt === latestAgentSession.updatedAt
       ? latestFailedStarterTurn(snapshot.turns, latestRootThreadId)
       : undefined;
+  const sessionId = latestAgentSession?.id;
+  const updatedAt = latestAgentSession?.updatedAt;
+  const key = useMemo(
+    () =>
+      JSON.stringify([hostInstanceId, accountScope, draftEpoch, project.id, sessionId, updatedAt]),
+    [hostInstanceId, accountScope, draftEpoch, project.id, sessionId, updatedAt],
+  );
   if (!latestAgentSession || (!directlyFailed && !turn)) return null;
   const session = latestAgentSession;
-  const key = JSON.stringify([
-    hostInstanceId,
-    accountScope,
-    draftEpoch,
-    project.id,
-    session.id,
-    session.updatedAt,
-  ]);
   if (key === hidden) return null;
   const copy = getStarterCopy(lang);
   const error = turn?.error ?? session.startError;

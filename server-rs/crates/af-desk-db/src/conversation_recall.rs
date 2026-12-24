@@ -6,6 +6,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::migrate::{DbError, DeskDb};
+use crate::read::{allowed_projects_param, in_allowed_projects, session_in_allowed_projects};
 use crate::validation::{SearchQueryMatcher, build_utf8_safe_snippet, clamp_page_limit};
 use crate::write::{new_uuid, now_iso, with_write_tx};
 
@@ -535,6 +536,17 @@ impl DeskDb {
         limit: usize,
         cursor: Option<i64>,
     ) -> Result<OwnerTranscriptSearchResponse, DbError> {
+        self.search_owner_transcripts_scoped(query, scope, limit, cursor, |_| true)
+    }
+
+    pub fn search_owner_transcripts_scoped(
+        &self,
+        query: &str,
+        scope: OwnerTranscriptSearchScope<'_>,
+        limit: usize,
+        cursor: Option<i64>,
+        mut project_visible: impl FnMut(Option<&str>) -> bool,
+    ) -> Result<OwnerTranscriptSearchResponse, DbError> {
         let q = query.trim().to_string();
         let clamped = clamp_page_limit(limit);
         let matcher = SearchQueryMatcher::new(&q);
@@ -609,6 +621,9 @@ impl DeskDb {
             })?;
             for row in rows {
                 let (rowid, sid, iid, tid, kind, project_id, text, created_at) = row?;
+                if !project_visible(project_id.as_deref()) {
+                    continue;
+                }
                 if !matcher.matches(&text) {
                     continue;
                 }
@@ -752,6 +767,14 @@ impl DeskDb {
     }
 
     pub fn list_recall_audit(&self, limit: usize) -> Result<Vec<RecallAuditEntry>, DbError> {
+        self.list_recall_audit_in_projects(None, limit)
+    }
+
+    pub fn list_recall_audit_in_projects(
+        &self,
+        allowed_project_ids: Option<&[String]>,
+        limit: usize,
+    ) -> Result<Vec<RecallAuditEntry>, DbError> {
         let clamped = clamp_page_limit(limit);
         self.with_conn(|conn| {
             let table_exists: bool = conn.query_row(
@@ -762,13 +785,24 @@ impl DeskDb {
             if !table_exists {
                 return Ok(Vec::new());
             }
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare(&format!(
                 "SELECT audit_id, actor, action, source_session_id, source_item_id, memory_id, \
                         target_session_id, client_message_id, at, decision, reason_code \
                  FROM conversation_recall_audit \
+                 WHERE (source_session_id IS NULL OR {}) \
+                   AND (target_session_id IS NULL OR {}) \
+                   AND (memory_id IS NULL OR {}) \
                  ORDER BY rowid DESC LIMIT ?1",
-            )?;
-            let rows = stmt.query_map(params![clamped as i64], |r| {
+                session_in_allowed_projects("source_session_id", 2),
+                session_in_allowed_projects("target_session_id", 2),
+                in_allowed_projects(
+                    "(SELECT project_id FROM approved_recall_memories \
+                      WHERE memory_id = conversation_recall_audit.memory_id)",
+                    2
+                )
+            ))?;
+            let allowed = allowed_projects_param(allowed_project_ids);
+            let rows = stmt.query_map(params![clamped as i64, allowed], |r| {
                 Ok(RecallAuditEntry {
                     audit_id: r.get(0)?,
                     actor: r.get(1)?,
