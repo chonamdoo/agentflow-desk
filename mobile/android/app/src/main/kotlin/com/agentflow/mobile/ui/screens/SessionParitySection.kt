@@ -11,6 +11,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -28,11 +29,14 @@ import com.agentflow.mobile.core.designsystem.components.SectionLabel
 import com.agentflow.mobile.core.designsystem.components.StatusPill
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
+import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.ParityPermissionPolicy
 import com.agentflow.mobile.core.model.SessionToolApproval
 import com.agentflow.mobile.core.model.StatusTone
 import com.agentflow.mobile.core.model.ToolApprovalRiskLevel
 import com.agentflow.mobile.viewmodel.SessionParityUiState
+import com.agentflow.mobile.viewmodel.SessionParityViewModel
+import kotlinx.coroutines.flow.Flow
 
 @Composable
 fun SessionCompactAction(
@@ -78,6 +82,31 @@ fun SessionCompactAction(
     }
 }
 
+internal fun toolApprovalBlockedReason(
+    approval: SessionToolApproval,
+    scope: String,
+    offline: Boolean,
+    nowMs: Long,
+): String = when {
+    offline -> "연결이 끊겨 지금은 답할 수 없어요. 다시 연결되면 답할 수 있어요."
+    !ParityPermissionPolicy.isWritable(scope) -> "이 기기는 보기만 할 수 있어요. 답하려면 승인·검토 권한으로 다시 연결해 주세요."
+    ParityPermissionPolicy.isExpired(approval.expiresAt, nowMs) -> "답할 시간이 지났어요."
+    else -> "현재 위험 등급(${approval.riskLevel.wire}) 또는 정책에 따라 모바일 승인이 차단됩니다."
+}
+
+@Composable
+internal fun FollowSessionToolApprovals(
+    host: HostProfile?,
+    sessionId: String,
+    changes: Flow<String>,
+    viewModel: SessionParityViewModel,
+) {
+    LaunchedEffect(host, sessionId) {
+        viewModel.bind(host, sessionId)
+        changes.collect { if (it == sessionId) viewModel.refreshToolApprovals() }
+    }
+}
+
 @Composable
 fun SessionToolApprovalsSection(
     state: SessionParityUiState,
@@ -86,6 +115,7 @@ fun SessionToolApprovalsSection(
     onRefresh: () -> Unit,
     onDecide: (SessionToolApproval, String) -> Unit,
     modifier: Modifier = Modifier,
+    offline: Boolean = false,
 ) {
     val tokens = AgentFlowTokens.colors
     var pendingDecision by remember { mutableStateOf<Pair<SessionToolApproval, String>?>(null) }
@@ -102,7 +132,7 @@ fun SessionToolApprovalsSection(
                 Text(if (state.loadingApprovals) "불러오는 중" else "새로고침")
             }
         }
-        state.noticeMessage?.let { msg ->
+        state.approvalNotice?.let { msg ->
             NoticeBox("처리 결과", msg, emphasized = false)
         }
         state.approvalsError?.let { err ->
@@ -114,8 +144,8 @@ fun SessionToolApprovalsSection(
         }
         state.toolApprovals.forEach { approval ->
             val busy = approval.approvalId in state.busyApprovalIds
-            val canApprove = ParityPermissionPolicy.canApproveTool(scope, approval, nowMs)
-            val canDeny = ParityPermissionPolicy.canDenyTool(scope, approval, nowMs)
+            val canApprove = !offline && ParityPermissionPolicy.canApproveTool(scope, approval, nowMs)
+            val canDeny = !offline && ParityPermissionPolicy.canDenyTool(scope, approval, nowMs)
             val tone = when (approval.riskLevel) {
                 ToolApprovalRiskLevel.LOW -> StatusTone.DONE
                 ToolApprovalRiskLevel.MEDIUM -> StatusTone.NEEDS
@@ -142,7 +172,7 @@ fun SessionToolApprovalsSection(
                 )
                 if (!canApprove) {
                     Text(
-                        "현재 위험 등급(${approval.riskLevel.wire}) 또는 정책에 따라 모바일 승인이 차단됩니다.",
+                        toolApprovalBlockedReason(approval, scope, offline, nowMs),
                         style = MaterialTheme.typography.bodySmall,
                         color = tokens.fg3,
                     )
@@ -162,7 +192,7 @@ fun SessionToolApprovalsSection(
             }
         }
     }
-    pendingDecision?.let { (approval, decision) ->
+    pendingDecision?.takeIf { (asked, _) -> state.toolApprovals.any { it.approvalId == asked.approvalId } }?.let { (approval, decision) ->
         val isApprove = decision == "approve"
         val inputText = approval.toolInput?.toString()?.takeIf { it.isNotBlank() } ?: "입력 없음"
         AlertDialog(

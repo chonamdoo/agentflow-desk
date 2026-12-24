@@ -127,6 +127,7 @@ import com.agentflow.mobile.ui.screens.ChatWithoutProjects
 import com.agentflow.mobile.ui.screens.FloatingConnectionStatusPill
 import com.agentflow.mobile.ui.screens.HomeStatusPillAction
 import com.agentflow.mobile.ui.screens.ProjectSwitchSheet
+import com.agentflow.mobile.ui.screens.FollowSessionToolApprovals
 import com.agentflow.mobile.ui.screens.SessionCompactAction
 import com.agentflow.mobile.ui.screens.SessionToolApprovalsSection
 import com.agentflow.mobile.viewmodel.PersonalAssistantViewModel
@@ -968,9 +969,12 @@ fun AgentFlowAppShell(
                     }
                     var drawer by remember { mutableStateOf<ProjectDrawer?>(null) }
                     drawer?.let { shellDrawer(it, { selectTab(TopLevelTab.PROJECTS) }) { drawer = null } }
-                    LaunchedEffect(homeState.activeHost, key.sessionId) {
-                        sessionParityViewModel.bind(homeState.activeHost, key.sessionId)
-                    }
+                    FollowSessionToolApprovals(
+                        homeState.activeHost,
+                        key.sessionId,
+                        projectSessionViewModel.toolApprovalChanges,
+                        sessionParityViewModel,
+                    )
                     DisposableEffect(lifecycle, key.sessionId) {
                         val observer = LifecycleEventObserver { _, event ->
                             when (event) {
@@ -1049,6 +1053,7 @@ fun AgentFlowAppShell(
                                             projectSessionViewModel.refresh()
                                         }
                                     },
+                                    offline = sessionOffline,
                                 )
                             },
                             toolApprovalsSlot = if (sessionParityState.sessionId == key.sessionId) {

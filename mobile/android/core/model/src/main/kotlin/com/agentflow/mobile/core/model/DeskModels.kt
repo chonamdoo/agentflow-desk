@@ -914,6 +914,7 @@ data class ProjectSessionMessage(
     val genuiBlocks: ImmutableList<GenUiGateResult> = persistentListOf(),
     val renderedFenceIndices: ImmutableList<Int> = persistentListOf(),
     val userQuestion: SessionUserQuestion? = null,
+    val work: ImmutableList<SessionWorkRow> = persistentListOf(),
 ) {
     val displayContent: String
         get() = InlineA2UiFences.strip(content, renderedFenceIndices)
@@ -1053,6 +1054,7 @@ data class ProjectSessionDetail(
     val messages: ImmutableList<ProjectSessionMessage> = persistentListOf(),
     val hasResolvedCardState: Boolean = false,
     val subagents: ImmutableList<SubagentItem> = persistentListOf(),
+    val reportedTodo: ReportedTodoList? = null,
 )
 
 @Immutable

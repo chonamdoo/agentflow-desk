@@ -56,6 +56,7 @@ import com.agentflow.mobile.core.model.SessionQuestionOption
 import com.agentflow.mobile.core.model.SessionUserQuestion
 import com.agentflow.mobile.core.model.SubagentControlPolicy
 import com.agentflow.mobile.core.model.SubagentItem
+import com.agentflow.mobile.core.model.ReportedTodoJsonParser
 import com.agentflow.mobile.core.model.SubagentJsonParser
 import com.agentflow.mobile.core.model.RegisteredProject
 import com.agentflow.mobile.core.model.QaArtifact
@@ -1062,16 +1063,9 @@ object DeskMappers {
                 ),
             )
         val seenIds = mutableSetOf<String>()
-        val messages = sortedItems
-            .mapIndexedNotNull { index, item ->
-                mapSessionItem(item)?.let { mapped ->
-                    val uniqueId = if (seenIds.add(mapped.messageId)) {
-                        mapped.messageId
-                    } else {
-                        "${mapped.messageId}#$index"
-                    }
-                    if (uniqueId == mapped.messageId) mapped else mapped.copy(messageId = uniqueId)
-                }
+        val messages = SessionWorkMapper.weave(sortedItems, ::mapSessionItem)
+            .mapIndexed { index, mapped ->
+                if (seenIds.add(mapped.messageId)) mapped else mapped.copy(messageId = "${mapped.messageId}#$index")
             }
             .toImmutableList()
         val threadsById = dto.threads
@@ -1101,10 +1095,16 @@ object DeskMappers {
         val validatedSubagents = SubagentControlPolicy
             .validateControls(session.sessionId, subagentsById.values.toList())
             .toImmutableList()
+        val reportedTodo = sortedItems.asReversed().firstNotNullOfOrNull { entry ->
+            (entry.item as? JsonObject)
+                ?.takeIf { entry.sessionId.isBlank() || entry.sessionId == session.sessionId }
+                ?.let(ReportedTodoJsonParser::parse)
+        }
         return ProjectSessionDetail(
             session = session,
             messages = messages,
             subagents = validatedSubagents,
+            reportedTodo = reportedTodo,
         )
     }
 

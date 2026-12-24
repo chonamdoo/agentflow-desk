@@ -21,6 +21,7 @@ import com.agentflow.mobile.core.model.ProjectSessionMessage
 import com.agentflow.mobile.core.model.ProjectSessionSummary
 import com.agentflow.mobile.core.model.QuoteRef
 import com.agentflow.mobile.core.model.RecallMemory
+import com.agentflow.mobile.core.model.ReportedTodoList
 import com.agentflow.mobile.core.model.SessionWorkItem
 import com.agentflow.mobile.core.model.SessionWorkItemConflictException
 import com.agentflow.mobile.core.model.SessionWorkItemHistoryEntry
@@ -67,11 +68,15 @@ import kotlinx.collections.immutable.toImmutableSet
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.isActive
@@ -171,6 +176,7 @@ data class ProjectSessionUiState(
     val starter: ProjectSessionStarterUiState = ProjectSessionStarterUiState(),
     val recall: ProjectSessionRecallUiState = ProjectSessionRecallUiState(),
     val subagents: SubagentUiState = SubagentUiState(),
+    val reportedTodo: ReportedTodoList? = null,
     val historyEpoch: Int = 0,
 ) {
     val canSubmitChoice: Boolean
@@ -229,6 +235,12 @@ class ProjectSessionViewModel internal constructor(
     private val mutableState = MutableStateFlow(ProjectSessionUiState())
     val state: StateFlow<ProjectSessionUiState> = mutableState.asStateFlow()
 
+    private val mutableToolApprovalChanges = MutableSharedFlow<String>(
+        extraBufferCapacity = 1,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST,
+    )
+    val toolApprovalChanges: SharedFlow<String> = mutableToolApprovalChanges.asSharedFlow()
+
     private val effectChannel = Channel<String>(Channel.BUFFERED)
     val messages: Flow<String> = effectChannel.receiveAsFlow()
 
@@ -286,6 +298,7 @@ class ProjectSessionViewModel internal constructor(
     private val subagentStopJobs = mutableMapOf<String, Job>()
     private var subagentStopEpoch: Long = 0L
     private var hasSeenRealtimeDisconnect: Boolean = false
+    private var reportedTodoRevision: Long = 0L
 
     val subagentActions: ProjectSessionSubagentActions = ProjectSessionSubagentActions(
         onStopSubagent = ::stopSubagent,
@@ -672,6 +685,12 @@ class ProjectSessionViewModel internal constructor(
                             }
                         }
                     }
+                    is DeskRealtimeEvent.ReportedTodoUpdated -> {
+                        if (event.sessionId == sessionId) {
+                            reportedTodoRevision += 1L
+                            mutableState.value = mutableState.value.copy(reportedTodo = event.todoList)
+                        }
+                    }
                     is DeskRealtimeEvent.Disconnected, is DeskRealtimeEvent.PersonalAccessRevoked -> {
                         if (!hasSeenRealtimeDisconnect) freshEpoch += 1
                         hasSeenRealtimeDisconnect = true
@@ -745,7 +764,11 @@ class ProjectSessionViewModel internal constructor(
                             }
                         }
                     }
+                    is DeskRealtimeEvent.SessionToolApprovalsChanged -> {
+                        if (event.sessionId == sessionId) mutableToolApprovalChanges.tryEmit(sessionId)
+                    }
                     is DeskRealtimeEvent.Reconnected -> {
+                        mutableToolApprovalChanges.tryEmit(sessionId)
                         val isRealReconnect = event.reason != "ws_connected" || hasSeenRealtimeDisconnect
                         if (isRealReconnect) {
                             hasSeenRealtimeDisconnect = false
@@ -2955,6 +2978,7 @@ class ProjectSessionViewModel internal constructor(
     ): LoadOutcome {
         val requestGeneration = ++loadGeneration
         val capturedSubagentEpoch = subagentStopEpoch
+        val capturedTodoRevision = reportedTodoRevision
         val result = repository.loadSession(sessionId)
         if (requestGeneration != loadGeneration ||
             mutableState.value.sessionId != sessionId ||
@@ -2967,6 +2991,7 @@ class ProjectSessionViewModel internal constructor(
             applyLoadedDetail(
                 detail = detail,
                 stripSubagentControls = capturedSubagentEpoch != subagentStopEpoch,
+                keepLiveTodo = capturedTodoRevision != reportedTodoRevision,
             )
             outcome = LoadOutcome.APPLIED
         }.onFailure { error ->
@@ -3007,6 +3032,7 @@ class ProjectSessionViewModel internal constructor(
     private fun applyLoadedDetail(
         detail: ProjectSessionDetail,
         stripSubagentControls: Boolean = false,
+        keepLiveTodo: Boolean = false,
     ) {
         val current = mutableState.value
         val resolvedTitle = detail.session.title.ifBlank {
@@ -3082,6 +3108,7 @@ class ProjectSessionViewModel internal constructor(
             starter = nextStarter,
             recall = nextRecall,
             subagents = nextSubagents,
+            reportedTodo = if (keepLiveTodo) current.reportedTodo else detail.reportedTodo,
         )
         if (!shouldClearStarters) {
             val projectId = mergedSession.projectId.trim()
