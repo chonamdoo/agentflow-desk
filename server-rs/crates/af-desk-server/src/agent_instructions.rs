@@ -26,7 +26,10 @@ use std::io::Read as _;
 use thiserror::Error;
 use uuid::Uuid;
 
-use crate::providers::SupportedProvider;
+use crate::providers::feature_flags::{
+    capabilities_of, project_skill_dirs, reads_project_skill_dir,
+};
+use crate::providers::{SkillOverrideStore, SupportedProvider};
 
 /// Canonical filename for unified AgentFlow agent instructions.
 pub const AGENTFLOW_INSTRUCTIONS_FILENAME: &str = "INSTRUCTIONS.md";
@@ -116,7 +119,7 @@ pub fn load_active_response_style(data_dir: &Path) -> (ResponseStyleSettingsData
     (style, prompt)
 }
 
-const MAX_INSTRUCTIONS_BYTES: u64 = 2 * 1024 * 1024;
+pub(crate) const MAX_INSTRUCTIONS_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_DIFF_DP_CELLS: usize = 4_000_000;
 const DIFF_CONTEXT_LINES: usize = 3;
 
@@ -1478,7 +1481,10 @@ fn read_regular_utf8_guarded_outcome(
     }
 }
 
-fn read_regular_utf8_guarded(path: &Path, guard_parent: Option<&Path>) -> Option<String> {
+pub(crate) fn read_regular_utf8_guarded(
+    path: &Path,
+    guard_parent: Option<&Path>,
+) -> Option<String> {
     match read_regular_utf8_guarded_outcome(path, guard_parent) {
         GuardedReadOutcome::Present(text) => Some(text),
         GuardedReadOutcome::NotFound | GuardedReadOutcome::Rejected => None,
@@ -1572,6 +1578,30 @@ pub fn load_active_token_saver(
     (level, resolve_token_saver_prompt(level))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepoInstructionFile {
+    pub name: &'static str,
+    pub source: af_desk_db::memory_scope::MemorySourceKind,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RepoInstructionFiles {
+    Omitted,
+    OutsideCheckout,
+    Single(RepoInstructionFile),
+}
+
+impl RepoInstructionFiles {
+    pub const fn outside_checkout(outside: bool) -> Self {
+        if outside {
+            Self::OutsideCheckout
+        } else {
+            Self::Omitted
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LoadedEffectiveInstructions {
     pub rendered: Option<String>,
@@ -1594,7 +1624,7 @@ pub fn load_effective_instructions_with_options(
         project_dir,
         None,
         no_comment_policy,
-        false,
+        &RepoInstructionFiles::Omitted,
         true,
         None,
     )
@@ -1612,7 +1642,7 @@ pub fn load_effective_instructions_outside_checkout(
         project_dir,
         None,
         no_comment_policy,
-        true,
+        &RepoInstructionFiles::OutsideCheckout,
         true,
         None,
     )
@@ -1623,7 +1653,7 @@ pub fn load_effective_instructions_structured_for_bot(
     data_dir: &Path,
     project_dir: Option<&Path>,
     project_id: Option<&str>,
-    outside_checkout: bool,
+    repo_instruction_files: &RepoInstructionFiles,
     include_response_style: bool,
 ) -> LoadedEffectiveInstructions {
     load_effective_instructions_structured_inner(
@@ -1631,7 +1661,7 @@ pub fn load_effective_instructions_structured_for_bot(
         project_dir,
         project_id,
         false,
-        outside_checkout,
+        repo_instruction_files,
         include_response_style,
         None,
     )
@@ -1651,7 +1681,7 @@ pub fn load_effective_instructions_for_session(
         project_dir,
         project_id,
         no_comment_policy,
-        outside_checkout,
+        &RepoInstructionFiles::outside_checkout(outside_checkout),
         true,
         Some((role, project_id)),
     )
@@ -1670,7 +1700,7 @@ pub fn load_effective_instructions_structured_with_options(
         project_dir,
         project_id,
         no_comment_policy,
-        outside_checkout,
+        &RepoInstructionFiles::outside_checkout(outside_checkout),
         true,
         None,
     )
@@ -1680,7 +1710,7 @@ pub fn load_effective_instructions_structured_for_session(
     data_dir: &Path,
     project_dir: Option<&Path>,
     no_comment_policy: bool,
-    outside_checkout: bool,
+    repo_instruction_files: &RepoInstructionFiles,
     role: &str,
     project_id: Option<&str>,
 ) -> LoadedEffectiveInstructions {
@@ -1689,7 +1719,7 @@ pub fn load_effective_instructions_structured_for_session(
         project_dir,
         project_id,
         no_comment_policy,
-        outside_checkout,
+        repo_instruction_files,
         true,
         Some((role, project_id)),
     )
@@ -1699,14 +1729,14 @@ pub fn load_core_instructions_for_session(
     data_dir: &Path,
     project_dir: Option<&Path>,
     no_comment_policy: bool,
-    outside_checkout: bool,
+    repo_instruction_files: &RepoInstructionFiles,
 ) -> Option<String> {
     load_effective_instructions_structured_inner(
         data_dir,
         project_dir,
         None,
         no_comment_policy,
-        outside_checkout,
+        repo_instruction_files,
         false,
         None,
     )
@@ -1718,7 +1748,7 @@ fn load_effective_instructions_structured_inner(
     project_dir: Option<&Path>,
     project_scope_id: Option<&str>,
     no_comment_policy: bool,
-    include_repo_instruction_files: bool,
+    repo_instruction_files: &RepoInstructionFiles,
     include_response_style: bool,
     token_saver_scope: Option<(&str, Option<&str>)>,
 ) -> LoadedEffectiveInstructions {
@@ -1786,7 +1816,10 @@ fn load_effective_instructions_structured_inner(
         {
             sections.push(format!("[Project Instructions]\n{clean}"));
         }
-        if include_repo_instruction_files {
+        if matches!(
+            repo_instruction_files,
+            RepoInstructionFiles::OutsideCheckout
+        ) {
             let agents_text =
                 read_regular_utf8_guarded(&proj_dir.join("AGENTS.md"), Some(proj_dir)).and_then(
                     |raw| {
@@ -1819,6 +1852,15 @@ fn load_effective_instructions_structured_inner(
                     sections.push(format!("[Project CLAUDE.md]\n{clean}"));
                 }
             }
+        } else if let RepoInstructionFiles::Single(file) = repo_instruction_files
+            && let Some(clean) = deduper.dedup_instruction_document(
+                &file.text,
+                file.source.clone(),
+                MemorySubject::Project(scope_label.clone()),
+                Some(scope_label),
+            )
+        {
+            sections.push(format!("[Project {}]\n{clean}", file.name));
         }
     }
     if no_comment_policy && project_dir.is_some() {
@@ -2951,23 +2993,11 @@ fn discover_native_skill_file_entries(
         );
     }
     if let Some(proj_dir) = project_dir {
-        let proj_claude_skills = proj_dir.join(".claude").join("skills");
-        let proj_agents_skills = proj_dir.join(".agents").join("skills");
-        for (dir, provider, rel_prefix) in [
-            (
-                proj_claude_skills.as_path(),
-                SupportedProvider::Claude.id(),
-                ".claude/skills",
-            ),
-            (
-                proj_agents_skills.as_path(),
-                SupportedProvider::Codex.id(),
-                ".agents/skills",
-            ),
-        ] {
+        for (rel_prefix, provider) in project_skill_dirs() {
+            let dir = proj_dir.join(rel_prefix);
             collect_native_skill_files(
                 NativeScanSpec {
-                    dir,
+                    dir: &dir,
                     root: "project",
                     provider,
                     scope: "project",
@@ -3489,6 +3519,70 @@ fn read_codex_skill_override(
     }
 }
 
+fn read_skill_switch(
+    provider: &str,
+    home: &Path,
+    project_dir: Option<&Path>,
+    name: &str,
+    abs_path: &str,
+) -> (bool, Option<&'static str>, Option<String>) {
+    let store = SupportedProvider::from_id(provider)
+        .ok()
+        .and_then(|resolved| resolved.descriptor().skills.override_store);
+    match store {
+        Some(SkillOverrideStore::SettingsJson) => {
+            read_claude_skill_override(home, project_dir, name)
+        }
+        Some(SkillOverrideStore::ConfigToml) => {
+            let (enabled, set_in) = read_codex_skill_override(home, name, abs_path);
+            (enabled, None, set_in)
+        }
+        None => (true, None, None),
+    }
+}
+
+fn as_seen_by_session_provider(
+    mut skill: Value,
+    session_provider: &str,
+    home: &Path,
+    project_dir: Option<&Path>,
+) -> Option<Value> {
+    if skill.get("provider").and_then(Value::as_str) == Some(session_provider) {
+        return Some(skill);
+    }
+    let file = skill.get("file")?;
+    if file.get("root").and_then(Value::as_str) != Some("project") {
+        return None;
+    }
+    let (skill_dir, _) = file.get("path")?.as_str()?.rsplit_once("/SKILL.md")?;
+    let (folder, _) = skill_dir.rsplit_once('/')?;
+    if !reads_project_skill_dir(session_provider, folder) {
+        return None;
+    }
+    let abs_path = file
+        .get("absolutePath")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let name = skill
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let (enabled, visibility, set_in) =
+        read_skill_switch(session_provider, home, project_dir, name, abs_path);
+    let object = skill.as_object_mut()?;
+    object.insert("provider".to_string(), json!(session_provider));
+    if let Some(file) = object.get_mut("file").and_then(Value::as_object_mut) {
+        file.insert("provider".to_string(), json!(session_provider));
+    }
+    object.insert("enabled".to_string(), json!(enabled));
+    object.insert("setIn".to_string(), json!(set_in));
+    match visibility {
+        Some(value) => object.insert("visibility".to_string(), json!(value)),
+        None => object.remove("visibility"),
+    };
+    Some(skill)
+}
+
 /// Discovers native provider skills and evaluates `skillOverrides` / Codex `[[skills.config]]` state.
 pub fn discover_agent_skills_with_overrides(
     home: &Path,
@@ -3518,14 +3612,8 @@ pub fn discover_agent_skills_with_overrides(
             .get("absolutePath")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        let (enabled, visibility, set_in) = match SupportedProvider::from_id(provider) {
-            Ok(SupportedProvider::Claude) => read_claude_skill_override(home, project_dir, name),
-            Ok(SupportedProvider::Codex) => {
-                let (en, si) = read_codex_skill_override(home, name, abs_path);
-                (en, None, si)
-            }
-            _ => (true, None, None),
-        };
+        let (enabled, visibility, set_in) =
+            read_skill_switch(provider, home, project_dir, name, abs_path);
         let mut obj = serde_json::Map::new();
         obj.insert("provider".to_string(), Value::String(provider.to_string()));
         obj.insert("scope".to_string(), Value::String(scope.to_string()));
@@ -3740,14 +3828,10 @@ fn discover_loaded_mcp_entries(
                 .filter(|(name, _)| !entry_user_names.contains(*name))
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect();
-            if !remaining.is_empty() {
-                let fallback_provider = match SupportedProvider::from_id(norm_provider) {
-                    Ok(p) => p.id(),
-                    Err(_) => SupportedProvider::Claude.id(),
-                };
+            if !remaining.is_empty() && !norm_provider.is_empty() {
                 push_mcp_map_entries(
                     &remaining,
-                    fallback_provider,
+                    norm_provider,
                     "user",
                     &file_str,
                     None,
@@ -3913,10 +3997,10 @@ pub fn discover_loaded_session_config_with_context(
 
     let skills: Vec<Value> = discover_agent_skills_with_overrides(home, project_dir, clean_pid)
         .into_iter()
-        .filter(|item| item.get("provider").and_then(Value::as_str) == Some(norm_provider.as_str()))
+        .filter_map(|item| as_seen_by_session_provider(item, &norm_provider, home, project_dir))
         .collect();
 
-    let hooks = if SupportedProvider::from_id(&norm_provider) == Ok(SupportedProvider::Claude) {
+    let hooks = if capabilities_of(&norm_provider).is_some_and(|capabilities| capabilities.hooks) {
         discover_hooks_with_sources(home, hooks_project_dir, project_dir, clean_pid)
     } else {
         Value::Null
@@ -4194,6 +4278,43 @@ mod tests {
             load_effective_instructions_outside_checkout(&data_dir, Some(&project_dir), false)
                 .expect("symlink ignored");
         assert!(!no_sym.contains("SYMLINK_SECRET"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn outside_checkout_text_is_unchanged_by_the_root_file_fallback() {
+        let root = temp_dir("outside-golden");
+        let data_dir = root.join("data");
+        let project_dir = root.join("project");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(project_dir.join(".agent-flow")).unwrap();
+        fs::write(
+            data_dir.join("settings.json"),
+            r#"{"responseStyle":{"preset":"none","customText":""}}"#,
+        )
+        .unwrap();
+        fs::write(data_dir.join("INSTRUCTIONS.md"), "Global rule.\n").unwrap();
+        fs::write(project_instructions_path(&project_dir), "AF rule.\n").unwrap();
+        let load = || {
+            load_effective_instructions_outside_checkout(&data_dir, Some(&project_dir), false)
+                .unwrap()
+        };
+        let base = "[Global Instructions]\nGlobal rule.\n\n[Project Instructions]\nAF rule.";
+        fs::write(project_dir.join("GEMINI.md"), "Gemini rule.\n").unwrap();
+        assert_eq!(load(), base);
+        fs::write(project_dir.join("CLAUDE.md"), "Claude rule.\n").unwrap();
+        assert_eq!(
+            load(),
+            format!("{base}\n\n[Project CLAUDE.md]\nClaude rule.")
+        );
+        fs::write(project_dir.join("AGENTS.md"), "Agents rule.\n").unwrap();
+        assert_eq!(
+            load(),
+            format!(
+                "{base}\n\n[Project AGENTS.md]\nAgents rule.\n\n[Project CLAUDE.md]\nClaude rule."
+            )
+        );
 
         let _ = fs::remove_dir_all(&root);
     }
@@ -5002,5 +5123,69 @@ mod tests {
         assert_eq!(fs::read_to_string(&project_path).unwrap(), project_raw);
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_shared_project_skill_folder_is_listed_for_every_provider_that_reads_it() {
+        let root = std::env::temp_dir().join(format!("af-shared-skills-{}", uuid::Uuid::new_v4()));
+        let (data_dir, home, project) = (root.join("data"), root.join("home"), root.join("repo"));
+        for folder in [".agents/skills/shared-one", ".claude/skills/claude-one"] {
+            let dir = project.join(folder);
+            fs::create_dir_all(&dir).unwrap();
+            let name = dir.file_name().unwrap().to_string_lossy().into_owned();
+            fs::write(
+                dir.join("SKILL.md"),
+                format!("---\nname: {name}\ndescription: shared\n---\nbody\n"),
+            )
+            .unwrap();
+        }
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(&home).unwrap();
+        let listed = |provider: &str| {
+            let snapshot = discover_loaded_session_config(
+                &data_dir,
+                &home,
+                Some(&project),
+                "s-shared",
+                provider,
+                json!([]),
+            );
+            let mut names: Vec<(String, String, String)> = snapshot["skills"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|skill| {
+                    (
+                        skill["name"].as_str().unwrap().to_string(),
+                        skill["provider"].as_str().unwrap().to_string(),
+                        skill["file"]["provider"].as_str().unwrap().to_string(),
+                    )
+                })
+                .collect();
+            names.sort();
+            names
+        };
+        let expected = |provider: SupportedProvider| {
+            let name = match provider.descriptor().skills.project_dir {
+                Some(".claude/skills") => "claude-one",
+                Some(".agents/skills") => "shared-one",
+                _ => return Vec::new(),
+            };
+            let id = provider.id().to_string();
+            vec![(name.to_string(), id.clone(), id)]
+        };
+        for provider in SupportedProvider::ALL {
+            assert_eq!(
+                listed(provider.id()),
+                expected(provider),
+                "{}",
+                provider.id()
+            );
+            for alias in provider.descriptor().aliases {
+                assert_eq!(listed(alias), expected(provider), "{alias}");
+            }
+        }
+        assert!(listed("newcli").is_empty());
+        fs::remove_dir_all(&root).unwrap();
     }
 }

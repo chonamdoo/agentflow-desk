@@ -8,12 +8,9 @@ import type {
 
 type BotTemplateCategory = (typeof BOT_TEMPLATE_CATEGORIES)[number]["id"];
 
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { type ReactNode, StrictMode, useState } from "react";
+import { StrictMode, useState } from "react";
 import { describe, expect, it, vi } from "vitest";
-import { ClientProvider } from "@/lib/api";
-import { createMockClient } from "@/lib/api/mock";
 import { dispatchBotEvent } from "@/lib/realtime";
 import {
   applyWorkBoardStreamMessage,
@@ -30,27 +27,10 @@ import { approveAndCommitPackInstall } from "../src/components/bots/bots-api";
 import { RoutineEditor } from "../src/components/bots/routine-editor";
 import { WorkBoardPanel } from "../src/components/bots/work-board-panel";
 import { BotsPage } from "../src/routes/bots";
+import { ClientWrapper } from "./utils";
 
 const PROHIBITED_PRIMARY_UI_RE =
   /\b(?:L0|L1|L2|L3|Class\s+B|(?:Input)?Arbiter|SOUL\s+SHA-256|native_recipe_v2|Inert)\b/;
-
-function ClientWrapper({ children }: { children: ReactNode }) {
-  const [client] = useState(() => createMockClient());
-  const [queryClient] = useState(
-    () =>
-      new QueryClient({
-        defaultOptions: {
-          queries: { retry: false },
-          mutations: { retry: false },
-        },
-      }),
-  );
-  return (
-    <ClientProvider client={client}>
-      <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
-    </ClientProvider>
-  );
-}
 
 function StrictBoardProbe() {
   const [proj, setProj] = useState(() =>
@@ -136,8 +116,7 @@ function makeBot(overrides?: Partial<BotRosterItem>): BotRosterItem {
         routineId: "bot-ui-1:daily-pr-check",
         name: "아침 PR 요약",
         triggerKind: "cron",
-        precheckStatus: "paused",
-        lastTickResult: "paused",
+        paused: true,
       },
     ],
     deliverables: [],
@@ -771,8 +750,7 @@ describe("P5 Working Bots 2.0 UI, O8 Isolation, Hot Projection & Safe Modal Flow
               routineId: "bot-ui-1:r1",
               name: "주간 리뷰",
               triggerKind: "cron",
-              precheckStatus: "paused",
-              lastTickResult: "paused",
+              paused: true,
               scheduleMode: "weekly",
               daysOfWeek: ["mon"],
             },
