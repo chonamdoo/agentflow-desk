@@ -22,6 +22,9 @@ export const enPages = {
   "bots.pauseScope":
     "Only {name} will pause. Other bots and schedule settings will stay unchanged.",
   "bots.pauseAction": "Pause",
+  "bots.stoppedRun":
+    "This run stopped during a computer move or a backup restore. To continue, ask the bot again.",
+  "bots.cancelStoppedRun": "Cancel run",
   "bots.group.settings": "Group settings",
   "bots.group.about": "Choose who is in {name} and how they talk.",
   "bots.group.members": "Members {count}",
