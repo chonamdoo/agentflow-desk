@@ -12,7 +12,9 @@ use chrono::{DateTime, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::agy_account::{AGY_MIN_USAGE_FETCH_INTERVAL_SECS, is_legacy_agy_alias};
+use crate::agy_account::{
+    AGY_MIN_USAGE_FETCH_INTERVAL_SECS, AgyAcpSessionTracker, is_legacy_agy_alias,
+};
 use crate::providers::ProviderDescriptor;
 use crate::providers::drivers::{json_f64, non_empty_trimmed};
 use crate::session_runner::CliRateLimitWindow;
@@ -1290,9 +1292,14 @@ const MAX_KEY_LOCKS_BEFORE_PRUNE: usize = 64;
 pub struct AgyProvenanceUsageCache {
     inner: Mutex<AgyProvenanceCacheInner>,
     key_locks: Mutex<HashMap<AgyUsageProvenanceCacheKey, Arc<tokio::sync::Mutex<()>>>>,
+    acp_sessions: AgyAcpSessionTracker,
 }
 
 impl AgyProvenanceUsageCache {
+    pub fn acp_sessions(&self) -> &AgyAcpSessionTracker {
+        &self.acp_sessions
+    }
+
     pub fn lock_for_key(&self, key: &AgyUsageProvenanceCacheKey) -> Arc<tokio::sync::Mutex<()>> {
         let mut guard = self
             .key_locks
@@ -1412,6 +1419,8 @@ impl AgyProvenanceUsageCache {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         locks_guard.retain(|k, lock| k.account_id != account_id || Arc::strong_count(lock) > 1);
+        drop(locks_guard);
+        self.acp_sessions.invalidate_account(account_id);
         next
     }
 
