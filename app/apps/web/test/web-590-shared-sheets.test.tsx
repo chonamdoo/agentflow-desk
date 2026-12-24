@@ -1,7 +1,59 @@
-import { cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import {
+  createMemoryHistory,
+  createRootRoute,
+  createRoute,
+  createRouter,
+  RouterProvider,
+} from "@tanstack/react-router";
+import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import type { BotRosterItem } from "@/components/bots/bot-workspace";
 import { BotsPage } from "@/routes/bots";
+import { useConnectionStore } from "@/stores/connection";
 import { renderWithClient } from "./utils";
+
+const TWO_BOTS: BotRosterItem[] = [
+  {
+    botId: "bot-alpha",
+    name: "알파 봇",
+    role: "planner",
+    isPrimary: true,
+    status: "idle",
+    autonomyLevel: 1,
+    soulSha256: "a".repeat(64),
+    modelLabel: "gpt-5",
+    harnessLabel: "default",
+    ephemeralSessions: [],
+    computerState: "idle",
+    memoryNotes: [],
+    guards: [],
+    capabilities: [],
+    routines: [],
+    deliverables: [],
+    vaultCredentialRefs: [],
+    usageSummary: { tokens24h: 0, costUsd24h: 0 },
+  },
+  {
+    botId: "bot-beta",
+    name: "베타 봇",
+    role: "reviewer",
+    isPrimary: false,
+    status: "idle",
+    autonomyLevel: 1,
+    soulSha256: "b".repeat(64),
+    modelLabel: "gpt-5",
+    harnessLabel: "default",
+    ephemeralSessions: [],
+    computerState: "idle",
+    memoryNotes: [],
+    guards: [],
+    capabilities: [],
+    routines: [],
+    deliverables: [],
+    vaultCredentialRefs: [],
+    usageSummary: { tokens24h: 0, costUsd24h: 0 },
+  },
+];
 
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -171,5 +223,78 @@ describe("Shared 590px ActionSheetDialog migration & scrim separation", () => {
       mode: "pipeline",
       autoRun: false,
     });
+  });
+
+  it("keeps the intended room URL after create resolves (device changed)", async () => {
+    const prior = useConnectionStore.getState();
+    const scope = {
+      origin: "http://localhost",
+      hostEnvironmentId: "host",
+      accountScope: null,
+      deviceId: "one",
+    };
+    useConnectionStore.setState({ draftScope: scope });
+    const result = Promise.withResolvers<Response>();
+    const room = {
+      roomId: "new-room",
+      name: "새 점검 방",
+      memberBotIds: ["bot-alpha", "bot-beta"],
+    };
+    const other = { ...room, roomId: "other", name: "다른 방" };
+    let posts = 0;
+    let created = false;
+    let refreshed = 0;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.endsWith("/api/bots/rooms")) {
+        if (init?.method === "POST") {
+          posts++;
+          return result.promise;
+        }
+        if (created) refreshed++;
+        return jsonResponse({ rooms: created ? [other, room] : [other] });
+      }
+      if (url.endsWith("/rooms/new-room")) return jsonResponse({ room });
+      if (url.endsWith("/rooms/other")) return jsonResponse({ room: other });
+      return jsonResponse({});
+    });
+    const mount = (href: string) => {
+      const root = createRootRoute();
+      const bots = createRoute({
+        getParentRoute: () => root,
+        path: "/bots",
+        validateSearch: (input) => ({
+          room: typeof input.room === "string" ? input.room : undefined,
+        }),
+        component: () => <BotsPage initialBots={TWO_BOTS} routeRoomId={bots.useSearch().room} />,
+      });
+      const history = createMemoryHistory({ initialEntries: [href] });
+      const router = createRouter({ routeTree: root.addChildren([bots]), history });
+      renderWithClient(<RouterProvider router={router} />);
+      return { history };
+    };
+    try {
+      const { history } = mount("/bots");
+      fireEvent.click(await screen.findByTestId("open-create-room-btn"));
+      fireEvent.change(await screen.findByTestId("room-create-name-input"), {
+        target: { value: room.name },
+      });
+      fireEvent.click(screen.getByTestId("room-create-submit-btn"));
+      await waitFor(() => expect(posts).toBe(1));
+      act(() => {
+        useConnectionStore.setState({ draftScope: { ...scope, deviceId: "two" } });
+      });
+      await waitFor(() => expect(screen.queryByTestId("room-create-modal")).toBeNull());
+      expect(screen.queryByTestId("room-create-submit-btn")).toBeNull();
+      await act(async () => {
+        created = true;
+        result.resolve(jsonResponse({ ok: true, room }));
+      });
+      expect(history.location.href).toBe("/bots");
+      expect(refreshed).toBe(0);
+      expect(screen.queryByRole("heading", { name: room.name })).toBeNull();
+    } finally {
+      useConnectionStore.setState(prior);
+    }
   });
 });
