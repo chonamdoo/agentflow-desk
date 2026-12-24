@@ -2712,3 +2712,57 @@ async fn unarmed_enabled_policy_block_retries_cleanup_and_records_unrequested_sa
     assert_eq!(card_state(&db, &card_id).0, "invalidated");
     assert_eq!(draft_body_count(&db), 0);
 }
+
+#[tokio::test]
+async fn clearing_budgets_on_the_web_reports_the_reply_style_as_it_is() {
+    let root = TempRoot::new();
+    let server = start_released(&root.0, manifest_json("d1", 1, json!([]), json!([]))).await;
+    let port = server.local_addr.port();
+    let db = root.db();
+    let last_update = || {
+        let payload: String = db
+            .with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT payload FROM events WHERE type = 'settings.updated'
+                     ORDER BY seq DESC LIMIT 1",
+                    [],
+                    |row| row.get(0),
+                )?)
+            })
+            .expect("settings.updated");
+        serde_json::from_str::<Value>(&payload).expect("payload json")
+    };
+    for enabled in [true, false] {
+        for (method, path, body) in [
+            (
+                Method::PATCH,
+                "/api/settings",
+                json!({"personalAssist": {"replyStyleEnabled": enabled}}),
+            ),
+            (
+                Method::PATCH,
+                "/api/settings",
+                json!({"usage": {"budgets": [{
+                    "id": "mobile-daily-alert",
+                    "projectId": null,
+                    "period": "daily",
+                    "limitUsd": 10.0,
+                    "warnAtPercent": 80,
+                    "enabled": true
+                }]}}),
+            ),
+            (Method::PUT, "/api/usage/settings", json!({"budgets": []})),
+        ] {
+            let (status, resp) = request(port, method, path, &body).await;
+            assert_eq!(status, StatusCode::OK, "{path} {body}: {resp}");
+        }
+        let update = last_update();
+        let settings = &update["settings"];
+        assert_eq!(
+            settings["personalAssist"]["replyStyleEnabled"], enabled,
+            "{settings}"
+        );
+        assert_eq!(settings["usage"]["budgets"], json!([]), "{settings}");
+    }
+    server.shutdown().await;
+}
