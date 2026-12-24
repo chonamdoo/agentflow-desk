@@ -35,20 +35,18 @@ const SESSION_BACKGROUND_TABLES: [&str; 5] = [
     "approved_recall_injections",
 ];
 
-const SESSION_FLAG_NAMES: [&str; 8] = [
+const SESSION_FLAG_NAMES: [&str; 7] = [
     "session_resume_account",
     "session_resume_anchor",
     "session_account_reseed",
     "session_compact_counts",
     "session_material_started",
-    "session_worktree_identity",
     "last_turn_prov",
     "work_items_compact_pending",
 ];
 
-const SESSION_SCOPED_FLAG_NAMES: [&str; 5] = [
+const SESSION_SCOPED_FLAG_NAMES: [&str; 4] = [
     "session_login",
-    "codex_cum",
     "home_bound_turn",
     "queued_turn_prov",
     "turn_sender",
@@ -359,6 +357,7 @@ pub(crate) fn purge_session_batch_on_conn(
     delete_session_rows(conn, session_id, &SESSION_BACKGROUND_TABLES)?;
     delete_session_rows(conn, session_id, &SESSION_OWNED_TABLES)?;
     delete_session_flags(conn, session_id)?;
+    delete_scoped_session_flag(conn, "codex_cum", session_id)?;
     conn.execute(
         "UPDATE history_purge SET done = 1, finished_ms = ?1
          WHERE kind = 'session' AND owner_id = ?2",
@@ -396,14 +395,7 @@ fn delete_session_flags(conn: &Connection, session_id: &str) -> Result<(), DbErr
         )?;
     }
     for name in SESSION_SCOPED_FLAG_NAMES {
-        conn.execute(
-            "DELETE FROM desk_flags
-             WHERE key >= ?1 AND key < ?2 AND instr(substr(key, length(?1) + 1), ':') = 0",
-            [
-                format!("{name}:{session_id}:"),
-                format!("{name}:{session_id};"),
-            ],
-        )?;
+        delete_scoped_session_flag(conn, name, session_id)?;
     }
     conn.execute(
         "DELETE FROM desk_flags WHERE key IN (
@@ -415,11 +407,28 @@ fn delete_session_flags(conn: &Connection, session_id: &str) -> Result<(), DbErr
     Ok(())
 }
 
+fn delete_scoped_session_flag(
+    conn: &Connection,
+    name: &str,
+    session_id: &str,
+) -> Result<(), DbError> {
+    conn.execute(
+        "DELETE FROM desk_flags
+         WHERE key >= ?1 AND key < ?2 AND instr(substr(key, length(?1) + 1), ':') = 0",
+        [
+            format!("{name}:{session_id}:"),
+            format!("{name}:{session_id};"),
+        ],
+    )?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::{hide_deleted_session_on_conn, purge_session_batch_on_conn};
     use crate::migrate::{DbError, DeskDb};
     use crate::test_support::migrations_dir;
+    use crate::write_usage::{CodexCumulativeContext, RecordTurnUsageInput};
 
     #[test]
     fn worktree_sweep_leaves_deleted_conversations_alone() {
@@ -655,18 +664,18 @@ mod tests {
             "session_account_reseed:s-gone",
             "session_compact_counts:s-gone",
             "session_material_started:s-gone",
-            "session_worktree_identity:s-gone",
             "last_turn_prov:s-gone",
             "work_items_compact_pending:s-gone",
             "session_login:s-gone:never-seen-provider",
-            "codex_cum:s-gone:thread-1",
             "home_bound_turn:s-gone:turn-1",
             "queued_turn_prov:s-gone:turn-1",
             "turn_sender:s-gone:turn-1",
             "completion_check_meta:chain-gone",
         ];
+        let until_purge = ["codex_cum:s-gone:thread-1"];
         let kept = [
             "estop",
+            "session_worktree_identity:s-gone",
             "session_resume_account:s-gone2",
             "session_login:s-gone2:never-seen-provider",
             "session_login:s-gone:kept:never-seen-provider",
@@ -697,6 +706,7 @@ mod tests {
             .expect("read flag")
         };
         write(&gone);
+        write(&until_purge);
         write(&kept);
 
         db.with_conn(|conn| hide_deleted_session_on_conn(conn, "s-gone", 1_767_225_600_000))
@@ -705,19 +715,57 @@ mod tests {
         for key in gone {
             assert!(!present(key), "{key} outlived the delete");
         }
-        for key in kept {
-            assert!(present(key), "{key} was taken with another conversation");
+        for key in until_purge.into_iter().chain(kept) {
+            assert!(present(key), "{key} did not survive the delete");
         }
 
         write(&gone);
         db.with_conn(|conn| purge_session_batch_on_conn(conn, "s-gone", 10, 1))
             .expect("finish the background purge");
 
-        for key in gone {
+        for key in gone.into_iter().chain(until_purge) {
             assert!(!present(key), "{key} outlived the purge");
         }
         for key in kept {
             assert!(present(key), "{key} was taken by the purge");
         }
+    }
+
+    #[test]
+    fn turn_stopped_before_the_delete_is_not_counted_twice() {
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open desk db");
+        let record = |turn_id: &str, input_tokens, output_tokens, ts: &str, is_resumed| {
+            db.record_turn_usage_and_limits(
+                Some(RecordTurnUsageInput {
+                    session_id: "s-gone".to_string(),
+                    turn_id: turn_id.to_string(),
+                    thread_id: "main".to_string(),
+                    provider: "never-seen-provider".to_string(),
+                    model: "model".to_string(),
+                    role: "agent".to_string(),
+                    source: "user".to_string(),
+                    input_tokens,
+                    output_tokens,
+                    ts: Some(ts.to_string()),
+                    ..Default::default()
+                }),
+                Some(CodexCumulativeContext {
+                    codex_thread_id: "thread-1".to_string(),
+                    is_resumed,
+                    is_cumulative: true,
+                }),
+                Vec::new(),
+            )
+            .expect("record usage");
+        };
+        record("t-1", 100, 20, "2026-01-01T00:00:00Z", false);
+        record("t-2", 160, 45, "2026-01-01T00:01:00Z", true);
+
+        db.with_conn(|conn| hide_deleted_session_on_conn(conn, "s-gone", 1_767_225_600_000))
+            .expect("delete conversation");
+        record("t-3", 200, 60, "2026-01-01T00:02:00Z", true);
+
+        let totals = db.usage_session("s-gone").expect("usage").totals;
+        assert_eq!((totals.input_tokens, totals.output_tokens), (200, 60));
     }
 }
