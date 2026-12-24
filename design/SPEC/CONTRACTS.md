@@ -3491,6 +3491,44 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 - `GET /api/usage/sessions/bot:{botId}?conversationId={convId}`는 사용량 원장과 압축 횟수를 모두 해당 `(botId, convId)`로 한정하고 `scope: "conversation"`, `conversationId: convId`를 반환한다. 다른 봇이 소유한 `conversationId`는 `404 conversation_not_found`로 거절한다.
 - `conversationId`를 생략한 `GET /api/usage/sessions/bot:{botId}`는 기존 봇 총 사용량 집계를 유지하되, `contextUsage.compaction`은 해당 봇의 최근 비보관 대화(없으면 기본 `conv-{botId}`)에 범위 지정해 `scope: "conversation"`과 `conversationId`를 함께 반환한다.
 
+### 48.4 쉬는 대화 미리 압축
+
+> **승인됨(2026-12-23).** 소유자가 2026-12-22에 기능 도입을 결정했고 2026-12-23에 이 절의 문구를 승인했다. 조건은 다음과 같다. 기본은 꺼짐이다. 1시간 캐시를 기록한 Claude 세션에서만 실행한다. 절약 효과는 아직 재지 않았다. `ADR-0022` `R1-C`의 재개 조건 ②와 ④가 채워지지 않은 채로 예외 승인했다. 근거와 남은 위험은 [`ADR-0022` §6](../../docs/adr/0022-context-compaction-multisession-and-efficiency-gates.md)에 있다.
+
+**설정.** `GET`·`PATCH /api/settings`의 `compaction`에 두 필드를 둔다. 기존 `compaction.autoCompactThresholdPercent`는 바뀌지 않는다.
+
+| 필드 | 값 | 기본 | 잘못된 값 |
+|---|---|---|---|
+| `idleCompactEnabled` | 불리언 또는 `null`(기본으로 되돌림) | `false` | `400 invalid_compaction_threshold` |
+| `idleCompactMinUsedPercent` | 정수 40–90 또는 `null`(기본으로 되돌림) | `50` | `400 invalid_compaction_threshold` |
+
+파일에 저장된 값이 잘못되어 있으면 꺼짐으로 읽는다. `AFDESK_B_OFF=1`이면 저장값과 무관하게 실행하지 않는다.
+
+**실행 조건.** 다음 메시지의 턴을 시작할 때 한 번 판정한다. 아래를 모두 만족하면 §48.1의 Desk 재시드를 실행한다.
+
+1. 이어 갈 프로바이더 세션이 있고, 계정 변경·사용량 임계값·오염된 직전 턴으로 이미 재시드하지 않는다.
+2. 직전 턴이 `completed`이고, 그 턴의 `last_context_tokens`가 `창 * 비율 / 100` 이상이다.
+3. 그 턴의 원장이 1시간 캐시 쓰기를 기록했고(`cache_write_1h_tokens > 0`), 마지막 활동 뒤 3,600,000ms 이상 지났다.
+4. 실행 중인 턴·자식 세션, 열린 승인·질문, 유효한 도구 승인이 없다.
+5. `af` 결속 세션, 제공자 위임 세션, 봇 대화가 아니다.
+
+점유량, 창 크기, 캐시 수명, 시각 중 하나라도 모르면 실행하지 않는다.
+
+**응답.** 켜져 있을 때만 일반 세션의 `contextUsage.compaction`에 `idle`을 더한다. 꺼져 있거나 `AFDESK_B_OFF=1`이거나 봇 대화이면 필드 자체가 없다. §48.1의 `owner`·`source`는 바뀌지 않는다.
+
+| 필드 | 뜻 |
+|---|---|
+| `owner` / `source` | `user` / `user_idle_setting` |
+| `minUsedPercent` / `minUsedTokens` | 적용 비율 / 창 기준 계산 토큰(창을 모르면 `null`) |
+| `cacheLifetimeMs` | 직전 턴이 기록한 캐시 수명(모르면 `null`) |
+| `wouldTrigger` | 지금 메시지를 보내면 실행하는지. 사용량이나 수명을 모르면 `null` |
+| `blockedReason` | 실행하지 않는 이유: `threshold_applies`, `no_resume_session`, `account_changed`, `af_bound`, `provider_delegated`, `turn_active`, `child_session_active`, `approval_pending`, `prior_turn_unsettled`, `usage_unknown`, `below_min_usage`, `cache_lifetime_unknown`, `cache_alive`. 실행하면 `null` |
+| `idleCompactCount` | 이 이유로 실행한 횟수. `deskCompactCount`에 포함된 수이며 따로 더하지 않는다 |
+
+`account_changed`: 대화에 쓸 계정이 바뀌어 다음 메시지에서 계정 변경 재시드를 먼저 한다. 유휴 압축으로 실행하거나 세지 않는다. 실제 턴과 같은 판정을 쓰고, 실제 턴이 계정 변경으로 재시드할 때만 이 값을 낸다. 이때 `no_resume_session`을 뺀 다른 이유보다 먼저다.
+
+한 번 실행하면 `deskCompactCount`와 `idleCompactCount`를 각각 1 늘린다. 재시드로 줄어든 토큰을 제공자 압축으로 다시 세지 않는다. 사용량 임계값도 넘었으면 임계값 압축으로만 센다.
+
 ---
 
 ## 49. 일반 Desk 세션의 워크트리 생성 출처와 삭제 권한 (#2323, #2324)
@@ -4683,6 +4721,10 @@ PM 병렬 계획의 수정·승인·거절·다시 시도를 데스크톱 소유
 ### 2026-12-23 · #2631 PM 작업 세션과 승인한 계획의 시작 근거
 
 `§54`를 추가했다. PM이 나눈 작업마다 세션을 하나 열고, 검사 명령이 없는 작업은 사람만 완료로 만든다. 소유자가 승인한 `plan_sha`와 `estop_epoch`가 맞는 시작은 사람이 시작한 것으로 본다. 약관 확인을 마쳐도 무인 시작이 막힌 프로바이더는 승인한 작업까지 `owner_start_required`로 거절되기 때문이다. `AF_HUMAN_SURFACE`를 붙이지 않고 근거를 따로 넘긴다. 표지를 붙이면 병합과 승인까지 되는 사람 주체가 자식 프로세스로 넘어갈 수 있다. 닿는 절은 `§7.1`, `§18.4`, `§20.3`, `§28`, `§50.1`, `§53.3`, `§53.4`, `§53.8`, `§53.9`다. `§16.7`과 `§30.5`는 바꾸지 않았다. 저장소에 파일을 쓰는 작업 세션, 승인한 작업의 자동 이어 가기, 프로바이더 제한(`#2630`)은 이 변경에 없다. `§54.8`에 `request.content`와 `result`의 모양, 네 클라이언트가 함께 읽는 견본을 적었다. 1라운드 리뷰(PR `#2747`)를 반영해 `§54.6`에 커넥터 종류마다 받는 값과 보내지 못한 승인의 무효를, `§54.7`에 새로 시작·멈추지 못한 작업·막힌 휴대폰의 규칙을 적었다. 2라운드를 반영해 `§54.6`에 `gmail` 제목 필수와 발송 직전 정지 확인을, `§54.7`에 새 보드로 판정, 작업 세션 보관과 프로젝트 제거의 규칙, `keep` 뒤의 요청, `409` 본문의 `parentSessionId`와 `parentArchived`를 적었다. 3라운드를 반영해 `§54.4`에 `run_blocked`와 `cancelled`를, `§54.5`에 같은 답의 재전송을, `§54.7`에 `af resume`과 보드 읽기 전의 거절을 적었다(소유자 승인 2026-12-23). 그 뒤 소유자 지시로 `§54.7`에서 남은 작업 때문에 보관과 제거를 거절하던 `409 work_tasks_active`와 `keep`을 뺐다. 예전처럼 바로 진행하고, `stop`을 보낸 때만 `409 work_tasks_not_stopped`가 있다. 표지는 기본 꺼짐이라 제품 동작은 바뀌지 않는다. 모델은 `pm_work_tasks_model`(작업 세션 594,448상태·2,805,002전이·변이 33/33, 시작 근거 1,408상태·3,138전이·변이 9/9, 반례 0)이다. 닿는 패키지는 `af-desk-db`, `af-desk-server`, `af-protocol`, `app/packages/contracts`, `app/apps/web`, `experiments/desk-gpui`, `mobile/android`, `mobile/ios`, 코어(`#2606`)다.
+
+### 2026-12-23 · 쉬는 대화 미리 압축 계약 (`ADR-0022` §6)
+
+`§48.4`를 더했다. 오래 쉰 긴 세션에 다음 메시지가 오면 식은 캐시를 다시 쓰지 않고 Desk가 재시드한다. 설정 두 개와 `contextUsage.compaction.idle` 응답을 정했다. 기본은 꺼짐이고, 1시간 캐시를 기록한 Claude 세션에서만 실행한다. 절약 효과는 아직 재지 않았다. 소유자는 2026-12-22에 도입을 결정했고 2026-12-23에 문구를 승인했다. `ADR-0022` `R1-C`의 재개 조건 ②와 ④가 채워지지 않은 채로 예외 승인했다. 서버만 구현했고 Mac·웹·모바일 화면은 없다. 영향 범위는 `af-protocol`, `af-desk-db`, `af-desk-server`, `app/packages/contracts`다.
 
 ### 2026-12-22 · #2567 여러 커밋을 옮긴 병합과 읽지 못한 옛 이름의 판정 보충
 

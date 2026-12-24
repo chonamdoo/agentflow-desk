@@ -164,7 +164,7 @@ fn non_empty_trimmed(raw: Option<&str>) -> Option<String> {
         .map(ToString::to_string)
 }
 
-fn normalize_ledger_provider(raw: &str) -> String {
+pub(crate) fn normalize_ledger_provider(raw: &str) -> String {
     let lower = raw.trim().to_ascii_lowercase();
     let normalized = normalize_provider_id(&lower);
     if normalized.is_empty() {
@@ -183,7 +183,7 @@ fn normalize_reported_cost(reported: Option<f64>, total_tokens: i64) -> Option<f
     }
 }
 
-fn parse_rfc3339_millis(raw: &str) -> Option<i64> {
+pub(crate) fn parse_rfc3339_millis(raw: &str) -> Option<i64> {
     DateTime::parse_from_rfc3339(raw.trim())
         .ok()
         .map(|dt| dt.timestamp_millis())
