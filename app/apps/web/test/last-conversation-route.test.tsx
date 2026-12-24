@@ -110,9 +110,16 @@ describe("opening the app", () => {
     await waitFor(() => expect(router.state.location.pathname).toBe(`/projects/${first.id}`));
   });
 
-  it("shows home when /home is typed", async () => {
-    const { router } = await open("/home");
-    expect(await screen.findByTestId("home-d-guide")).toBeTruthy();
+  it.each([
+    [
+      "with its conversation",
+      false,
+      () => screen.findByText("Morning! What's going on across my projects?"),
+    ],
+    ["before the first conversation", true, () => screen.findByTestId("home-d-guide")],
+  ])("shows home %s when /home is typed", async (_, withoutSessions, homeContent) => {
+    const { router } = await open("/home", { withoutSessions });
+    expect(await homeContent()).toBeTruthy();
     expect(router.state.location.pathname).toBe("/home");
   });
 
