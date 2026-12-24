@@ -378,6 +378,72 @@ async fn conversation_with_unfinished_work_is_not_deleted() {
     let _ = fs::remove_dir_all(root);
 }
 
+async fn delete_conversation(port: u16, id: &str) -> (StatusCode, Value) {
+    http(port, Method::DELETE, &format!("/api/sessions/{id}"), None).await
+}
+
+fn rows_not_deleted(root: &Path, id: &str) -> i64 {
+    count(
+        root,
+        &format!("SELECT COUNT(*) FROM sessions WHERE id = '{id}' AND deleted_at IS NULL"),
+    )
+}
+
+#[tokio::test]
+async fn conversation_with_open_work_tasks_is_not_deleted() {
+    let root = temp_root("work-tasks");
+    let server = start(&root).await;
+    seed_conversation(&root, "s-pm");
+    seed_conversation(&root, "s-task");
+    database(&root)
+        .execute_batch(
+            "UPDATE sessions SET role = 'pm', project_id = 'p-work' WHERE id = 's-pm';
+             UPDATE sessions SET parent_session_id = 's-pm', project_id = 'p-work'
+                 WHERE id = 's-task';
+             INSERT INTO pm_swarm_notes
+                 (note_id, project_id, kind, body_json, plan_id, plan_sha, approved_at,
+                  consumed_at, created_at, updated_at)
+                 VALUES ('note-1', 'p-work', 'plan', '{}', 'plan-1', 'sha',
+                         '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z',
+                         '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');
+             INSERT INTO pm_swarm_slices
+                 (slice_id, project_id, mode, state, provenance, declared_owned_paths_json,
+                  plan_id, plan_sha, authorized_estop_epoch, request_id, pinned_provider,
+                  pinned_model, executor, completion_kind, parent_session_id, session_id,
+                  stopped_at, stop_reason, created_at, updated_at)
+                 VALUES
+                 ('task-1', 'p-work', 'single', 'approved', 'user', '[]', 'plan-1', 'sha', 999,
+                  'plan-1:a', 'claude', 'm', 'desk_session', 'human_approval', 's-pm', NULL,
+                  NULL, NULL, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'),
+                 ('task-2', 'p-work', 'single', 'approved', 'user', '[]', 'plan-1', 'sha', 999,
+                  'plan-1:b', 'claude', 'm', 'desk_session', 'human_approval', 's-pm', 's-task',
+                  '2026-12-01T00:00:00Z', 'user', '2026-12-01T00:00:00Z',
+                  '2026-12-01T00:00:00Z');",
+        )
+        .expect("seed work tasks");
+    for id in ["s-pm", "s-task"] {
+        let (status, body) = delete_conversation(server.port(), id).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{id}: {body}");
+        assert_eq!(body["error"]["code"], "session_has_open_work", "{body}");
+        assert_eq!(rows_not_deleted(&root, id), 1, "{id}");
+    }
+
+    database(&root)
+        .execute_batch("UPDATE pm_swarm_slices SET state = 'withdrawn';")
+        .expect("withdraw work tasks");
+
+    let (status, body) = delete_conversation(server.port(), "s-pm").await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "session_has_children", "{body}");
+    for id in ["s-task", "s-pm"] {
+        let (status, body) = delete_conversation(server.port(), id).await;
+        assert_eq!(status, StatusCode::OK, "{id}: {body}");
+        assert_eq!(rows_not_deleted(&root, id), 0, "{id}");
+    }
+    server.shutdown().await;
+    let _ = fs::remove_dir_all(root);
+}
+
 struct SwitchedOffServer {
     child: Child,
     port: u16,

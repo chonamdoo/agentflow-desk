@@ -51,6 +51,9 @@ pub(super) async fn handle_delete_session(
             &b1,
         );
     }
+    if let Some(reply) = super::work_tasks::refuse_delete_with_open_work(&session_id, ctx).await {
+        return reply;
+    }
     let id = session_id.clone();
     match run_db(ctx.db, move |db| db.delete_session(&id)).await {
         Ok(deleted) => {
