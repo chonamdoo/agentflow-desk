@@ -399,6 +399,7 @@ impl ServerState {
             self.shutdown_tx.subscribe(),
             attach_cfg,
             self.db.clone(),
+            Some(self.batch3_state.orchestration().clone()),
         );
         supervisor.spawn_loop();
         if let Some(db) = self.db.clone() {
@@ -458,6 +459,13 @@ impl ServerState {
                         &db_path,
                         config.migrations_dir.as_deref(),
                     )?;
+                }
+                if matches!(config.host_mode, HostMode::Normal | HostMode::BootHold)
+                    && config.legacy_upstream.is_none()
+                    && let Err(err) =
+                        af_desk_db::ProjectionWriter::for_data_dir(dir).recover_interrupted_write()
+                {
+                    eprintln!("Projection database recovery warning: {err}");
                 }
                 if config.host_mode == HostMode::Normal
                     && config.legacy_upstream.is_none()
@@ -2086,6 +2094,27 @@ pub async fn spawn_server_with_isolated_discovery(
         SpawnServerExtras {
             isolated_discovery: Some((home, bin_dir, disable_live_discovery)),
             af_attach_config: Some(AfAttachConfig::default()),
+            disable_af_projector: true,
+            ..SpawnServerExtras::default()
+        },
+    )
+    .await
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub async fn spawn_isolated_server_with_attach_config(
+    config: Config,
+    home: PathBuf,
+    bin_dir: PathBuf,
+    af_attach_config: AfAttachConfig,
+) -> Result<RunningServer, Box<dyn std::error::Error + Send + Sync>> {
+    spawn_server_inner(
+        config,
+        None,
+        default_trust_anchors(),
+        SpawnServerExtras {
+            isolated_discovery: Some((home, bin_dir, true)),
+            af_attach_config: Some(af_attach_config),
             disable_af_projector: true,
             ..SpawnServerExtras::default()
         },

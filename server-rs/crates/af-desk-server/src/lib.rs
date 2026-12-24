@@ -79,6 +79,7 @@ pub mod routes_wave0;
 pub mod schedule;
 pub mod self_improvement;
 pub mod server;
+pub mod server_deployment;
 pub mod session_genui;
 pub mod session_pr_feedback;
 pub mod session_runner;
