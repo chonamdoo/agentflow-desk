@@ -14,6 +14,40 @@ export const enSettings = {
   "settings.desc.general": "Theme, language, and conversation behavior",
   "settings.desc.providers": "Default models, connected accounts, and CLI updates",
   "settings.desc.autonomy": "Execution permissions, approvals, and project boundaries",
+  "settings.cap.title": "What agents can do alone",
+  "settings.cap.desc":
+    "Sessions, automations and bots cannot go above this limit. A change applies from the next answer.",
+  "settings.cap.coding":
+    "This limit does not apply to coding tasks yet. They follow the project's permissions.",
+  "settings.cap.project":
+    "The limit is {level}. Sessions stay within it. Coding tasks do not yet: they follow this project's permissions.",
+  "settings.cap.lowerOnly":
+    "You can still pick a higher level. It is lowered to this limit when it runs.",
+  "settings.cap.fullWarning": "It can also delete things or do hard-to-undo work without asking.",
+  "settings.cap.noAsk": "A provider that cannot ask does not edit files instead.",
+  "settings.cap.noReadOnly": "A provider that cannot enforce read-only does not start an answer.",
+  "settings.cap.defaultTitle": "Default permissions for new sessions",
+  "settings.cap.defaultDesc":
+    "New sessions start with this. You can change it per project, session and automation.",
+  "settings.cap.recommended": "recommended",
+  "settings.risky.label": "Risky actions",
+  "settings.risky.help":
+    "Only Supervised asks first. A provider that cannot ask does not edit files instead. Auto and Full do not ask, even for force pushes or deleting branches.",
+  "settings.risky.value": "Asks only in Supervised",
+  "settings.cap.openTitle": "Open sessions",
+  "settings.cap.differs": "Open sessions that differ from the limit: {count}",
+  "settings.cap.namesMore": "{names} and {count} more",
+  "settings.cap.above":
+    "Saved above the limit: {count}. They stay within the limit now and return to their saved level if you raise it.",
+  "settings.cap.changeAll": "Change all",
+  "settings.cap.cancel": "Cancel",
+  "settings.cap.confirm": "All {count} will change to {level}",
+  "settings.cap.confirmRaises": "Permissions go up for {count} of them.",
+  "settings.cap.confirmChange": "Change all {count}",
+  "settings.cap.changed": "Changed to {level}: {count}",
+  "settings.cap.changedAnswering": "Still answering: {count}. They change from the next answer.",
+  "settings.cap.nextAnswer": "Applies from the next answer.",
+  "settings.cap.failed": "Could not change: {count}",
   "settings.desc.codeReview": "Parallel review policy, reviewer slots, and backup order",
   "settings.desc.github": "GitHub repository and pull request integration",
   "settings.desc.voice": "Voice input, dictation language, and local transcription",
@@ -134,7 +168,33 @@ export const enSettings = {
     'When checks fail, a trusted reviewer requests changes or a merge conflict appears on a pull request from a session you started, adds an inbox item and triggers automations set to "A session\'s pull request needs a fix". Once per commit, up to three times per pull request. The session itself gets no message.',
   "settings.general.autoRetry": "Retry after passing failures",
   "settings.general.autoRetryHelp":
-    "When a turn fails because the API was overloaded or the connection dropped, continue after 20 s, 90 s and 5 min; after a usage limit, continue once it resets. Applies to every agent session.",
+    "When a turn fails because the API was overloaded or the connection dropped, continue after 20 s, 90 s and 5 min; after a usage limit, continue once it resets, on the account the conversation uses at that time, as long as AgentFlow keeps running. Conversations that already stopped, or whose reset time is unknown, are not resumed. Applies to every agent session.",
+  "settings.compaction.threshold": "Auto-compact threshold",
+  "settings.compaction.thresholdHelp":
+    "Compacts automatically when the context reaches {percent}%.",
+  "settings.compaction.thresholdDelegated":
+    "Currently follows each provider's default compaction threshold.",
+  "settings.compaction.thresholdInput": "Global auto-compact threshold (%)",
+  "settings.compaction.apply": "Apply",
+  "settings.compaction.reset": "Reset",
+  "settings.compaction.idle": "Compact idle conversations early",
+  "settings.compaction.idleHelp":
+    "When you return to a long conversation after more than an hour, only a summary and the recent messages are sent instead of everything. The AI may need to read files again. Currently applies only to Claude conversations that used a one-hour cache.",
+  "settings.compaction.idleMin": "Conversations to compact",
+  "settings.compaction.idleMinHelp": "Conversations less full than this stay as they are.",
+  "settings.compaction.idleMinInput": "Minimum usage of conversations to compact (40–90%)",
+  "settings.skills.title": "Skills",
+  "settings.skills.desc": "Choose what is added to a chat by itself. Applies from the next answer.",
+  "settings.skills.autoLoad": "Add matching skills automatically",
+  "settings.skills.autoLoadHelp":
+    "Picks skills that fit your request. When off, only skills you call yourself are used.",
+  "settings.skills.pinnedNote": "Skills pinned to a bot are used regardless of this setting.",
+  "settings.workflow.minApprovals": "Required approvals",
+  "settings.workflow.minApprovalsCount": "{count} reviewers",
+  "settings.workflow.minApprovalsHelp":
+    "This many different reviewers must approve before moving on. A project set to a single reviewer needs one.",
+  "settings.workflow.minApprovalsMany":
+    "You need reviewers from {count} different providers. Several models from one provider count as one. With fewer, the review step stops.",
   "settings.general.backgroundTitle": "Background work",
   "settings.general.automations": "Automations",
   "settings.general.automationsHelp":
@@ -427,8 +487,12 @@ export const enSettings = {
   "settings.voice.browserUnavailableBefore": "Speech recognition isn't available here.",
   "settings.voice.browserUnavailableAction": "Use Local (Whisper)",
   "settings.voice.browserUnavailableAfter": ", which runs on this machine, or a cloud engine.",
+  "settings.voice.browserUnavailableSetup":
+    "Pick a cloud engine. Local (Whisper) needs setup first; select it to see how.",
   "settings.voice.localHelp":
     "Runs Whisper on this machine through the AgentFlow server; audio never leaves it.",
+  "settings.voice.localSetup":
+    "Not ready yet. Install whisper-cli, give its path and SHA-256 in two environment variables, then restart AgentFlow. The README section on local dictation has the names and steps.",
   "settings.voice.cloudHelp":
     "Transcribes each phrase through the AgentFlow server as you pause, so text appears while you speak.",
   "settings.voice.addKeyHelp": "Add the {provider} key below to use this engine.",
@@ -502,6 +566,32 @@ export const enSettings = {
   "settings.network.passwordSetHelp": "Set {ago}. Phones and tablets sign in with it once.",
   "settings.network.passwordUnsetHelp":
     "Phones and tablets sign in with it once. AgentFlow stores only a scrambled copy.",
+  "settings.network.pw.title": "Network access password",
+  "settings.network.pw.new": "New password",
+  "settings.network.pw.choose": "Choose a password",
+  "settings.network.pw.change": "Change",
+  "settings.network.pw.set": "Set password",
+  "settings.network.pw.generate": "Generate",
+  "settings.network.pw.yours": "Your new password (shown once)",
+  "settings.network.pw.copy": "Copy",
+  "settings.network.pw.copied": "Copied",
+  "settings.network.pw.copiedToast": "Password copied",
+  "settings.network.pw.saveNow":
+    "Save it in your password manager now: AgentFlow keeps only a scrambled copy and can't show it again.",
+  "settings.network.pw.saved": "I've saved it",
+  "settings.network.pw.setToast": "Password set",
+  "settings.network.pw.changedToast": "Password changed, every device signed out",
+  "settings.network.pw.failed": "Password not saved",
+  "settings.network.pw.signsOut": "Changing it signs out every phone and tablet.",
+  "settings.network.pw.rule":
+    "Use at least {min} characters. A short sentence or a few random words works well. Very common passwords, repeated characters and simple sequences such as abcdef… or 12345… are refused.",
+  "settings.network.pw.tooShort": "Use at least {min} characters (this one has {count}).",
+  "settings.network.pw.tooLong": "Use at most {max} characters.",
+  "settings.network.pw.repeats":
+    "That repeats the same few characters. Try a few random words instead.",
+  "settings.network.pw.sequence": "That is a simple sequence. Try a few random words instead.",
+  "settings.network.pw.common":
+    "That is too close to a very common password. Try a few random words instead.",
   "settings.network.addresses": "Addresses",
   "settings.network.addressesOnDesc":
     "Scan a code with your phone's camera, or type the address into its browser.",
@@ -572,6 +662,32 @@ export const enSettings = {
   "settings.network.tsPairedDevices": "Paired mobile devices ({count})",
   "settings.network.tsNoPairedDevices": "No mobile devices paired.",
   "settings.network.tsDeviceMeta": "Tailscale · seen {seen} · paired {paired}",
+  "settings.qaNodes.title": "Device test computers",
+  "settings.qaNodes.desc":
+    "These computers run phone app tests for you. A disconnected computer gets no new tests. To use it again, make a new connect command.",
+  "settings.qaNodes.commandHelp":
+    "Makes a command to run on the computer that will do the testing. That computer needs the qa-node and app-qa programs first. It works once, for 5 minutes.",
+  "settings.qaNodes.projects": "Projects to test",
+  "settings.qaNodes.projectsHelp":
+    "It only gets tests for the projects you pick. To add one later, disconnect it and make a new command.",
+  "settings.qaNodes.projectsRequired": "Pick at least one project to make the command.",
+  "settings.qaNodes.projectsNone": "There are no projects yet. Add a project first.",
+  "settings.qaNodes.othersAbove":
+    "Only the devices shown above are connected. The button below signs all of them out.",
+  "settings.qaNodes.makeCommand": "Make a connect command",
+  "settings.qaNodes.commandToast": "Connect command made (valid for 5 minutes)",
+  "settings.qaNodes.commandError": "Could not make the connect command",
+  "settings.qaNodes.commandHeading": "Run this on the test computer and leave it running",
+  "settings.qaNodes.commandExpired": "This connect command no longer works.",
+  "settings.qaNodes.copyCommand": "Copy command",
+  "settings.qaNodes.commandCopied": "Connect command copied",
+  "settings.qaNodes.count": "Connected computers: {count}",
+  "settings.qaNodes.seen": "last connected {seen}",
+  "settings.qaNodes.disconnect": "Disconnect",
+  "settings.qaNodes.disconnectNamed": "Disconnect {name}",
+  "settings.qaNodes.done": "Disconnected {name}.",
+  "settings.qaNodes.error": "Not disconnected",
+  "settings.qaNodes.stillConnected": "The computer is still connected. Try again.",
   "settings.network.tsRevoke": "Revoke",
   "settings.network.tsOnToast": "Tailscale mobile pairing is on",
   "settings.network.tsOffToast": "Tailscale mobile pairing is off",
