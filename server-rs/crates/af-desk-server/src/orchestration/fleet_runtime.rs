@@ -144,7 +144,7 @@ pub fn reserve_pm_start(
     match decision {
         AttachDecision::Allowed => (
             AdmissionVerdict::Allowed,
-            reserved.then(|| rt.fair.start_permit(&request.request_id)),
+            reserved.then(|| rt.fair.start_permit(project_id, &request.request_id)),
         ),
         AttachDecision::Denied(reason) => (AdmissionVerdict::Denied(reason), None),
     }

@@ -358,7 +358,7 @@ function AuthenticationCard({ sessionId, item, retryTurnId }: ErrorCardProps) {
         {active && !scopedLogin && !noLogin && (tool || verified) && !retry.isSuccess && (
           <Button
             type="button"
-            className="h-auto min-h-10 rounded-[11px] px-4 py-2.5 text-sm leading-[1.6] font-[650] tracking-normal pointer-coarse:min-h-11"
+            className="h-auto min-h-10 rounded-[var(--r-button)] px-4 py-2.5 text-sm leading-[1.6] font-[650] tracking-normal pointer-coarse:min-h-11"
             disabled={offline || loginCommand.isPending || retry.isPending}
             onClick={verified ? resend : signIn}
           >

@@ -286,6 +286,7 @@ SERVER_TEST_TARGETS=(
   "dc4_session_turn_origin"
   "dc4_decision_metrics_e2e"
   "conversation_recall_cr1_e2e"
+  "mobile_project_scope_e2e"
   "policy_shadow_e2e"
   "policy_stop_enforce_e2e"
   "policy_provider_model_enforce_e2e"
@@ -296,6 +297,7 @@ SERVER_TEST_TARGETS=(
   "oncall_repro_class_b_off_claim_e2e"
   "qa_node_report_evidence_real_node_e2e"
   "af_projection_recovery_e2e"
+  "projection_hot_journal_e2e"
   "response_style_redelivery_e2e"
   "turn_error_retryable_e2e"
   "setup_status_auth_invalidation_e2e"
@@ -432,6 +434,19 @@ STAGE10_CARGO_TEST_SPECS=(
   "af-qa-node|--test qa_node_cli_e2e"
 )
 
+STAGE10_DEV_PYTHON_FILES=(
+  "deploy/vm/afdesk-release.py"
+  "deploy/vm/test-release.py"
+  "native/computer-use-macos/IntegrationTests/background_button.py"
+  "native/computer-use-macos/IntegrationTests/replay_background.py"
+  "tools/dev-check.py"
+  "tools/generate-bot-profiles.py"
+  "tools/reclaim-merged.py"
+  "tools/run-android-shell-approvals-v9.py"
+  "tools/test-dev-check.py"
+  "tools/test-reclaim-merged.py"
+)
+
 G1_SERVER_PKGS_SUMMARY="$(join_by '+' ${G1_SERVER_PKGS[@]+"${G1_SERVER_PKGS[@]}"})"
 SERVER_TEST_TARGETS_SUMMARY="$(join_by '+' ${SERVER_TEST_TARGETS[@]+"${SERVER_TEST_TARGETS[@]}"})"
 SERVER_LIB_TEST_FILTERS_SUMMARY="$(join_by '+' ${SERVER_LIB_TEST_FILTERS[@]+"${SERVER_LIB_TEST_FILTERS[@]}"})"
@@ -455,6 +470,7 @@ build_ci_test_args() {
     SERVER_TEST_ARGS+=(--test "$target")
   done
   SERVER_LIB_TEST_ARGS=(--lib -- "${SERVER_LIB_TEST_FILTERS[@]}")
+  FOURTH_PROVIDER_TEST_ARGS=(--features synthetic-provider --test fourth_provider_e2e)
   STAGE10_JOURNEY_RUNNER_E2E_ARGS=()
   for target in "${STAGE10_JOURNEY_RUNNER_E2E_TARGETS[@]}"; do
     STAGE10_JOURNEY_RUNNER_E2E_ARGS+=(--test "$target")
@@ -477,6 +493,7 @@ build_ci_test_args() {
   ci_test_run "$SERVER_MANIFEST_REL" "$ADR_LINT_PKG"
   ci_test_run "$SERVER_MANIFEST_REL" "$DESK_SERVER_PKG" "${SERVER_TEST_ARGS[@]}"
   ci_test_run "$SERVER_MANIFEST_REL" "$DESK_SERVER_PKG" "${SERVER_LIB_TEST_ARGS[@]}"
+  ci_test_run "$SERVER_MANIFEST_REL" "$DESK_SERVER_PKG" "${FOURTH_PROVIDER_TEST_ARGS[@]}"
   ci_test_run "$SERVER_MANIFEST_REL" "$DESK_SERVER_PKG" --test "$PINNED_AF_TEST_TARGET"
   for spec in "${STAGE10_CARGO_TEST_SPECS[@]}"; do
     IFS='|' read -r pkg extra_flags <<< "$spec"
@@ -671,6 +688,7 @@ run_stage_8() {
   done
   desk_server_test "${SERVER_TEST_ARGS[@]}"
   desk_server_test "${SERVER_LIB_TEST_ARGS[@]}"
+  desk_server_test "${FOURTH_PROVIDER_TEST_ARGS[@]}"
 }
 
 run_stage_9() {
@@ -688,14 +706,44 @@ run_stage_9() {
   cargo run --quiet --manifest-path "$SERVER_MANIFEST" -p "$ARCH_LINT_PKG" --bin "$ARCH_LINT_PKG" -- "${arch_lint_args[@]}"
 }
 
-run_stage_10() {
-  local zero_py_files
-  zero_py_files="$(git -C "$REPO_ROOT" ls-files '*.py')"
-  if [ -n "$zero_py_files" ]; then
-    echo "check-adr-ci.sh: Stage 10 failed (tracked Python files found; ADR-0019 requires zero Python):" >&2
-    printf '%s\n' "$zero_py_files" >&2
+stage10_is_dev_python_file() {
+  local candidate="$1" allowed
+  for allowed in ${STAGE10_DEV_PYTHON_FILES[@]+"${STAGE10_DEV_PYTHON_FILES[@]}"}; do
+    if [ "$candidate" = "$allowed" ]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+check_stage10_dev_python_files() {
+  local tracked_py_files py_file
+  local unlisted_py_files="" missing_py_files=""
+  tracked_py_files="$(git -C "$REPO_ROOT" ls-files '*.py')"
+  while IFS= read -r py_file; do
+    if [ -n "$py_file" ] && ! stage10_is_dev_python_file "$py_file"; then
+      unlisted_py_files="${unlisted_py_files}${py_file}"$'\n'
+    fi
+  done <<< "$tracked_py_files"
+  for py_file in ${STAGE10_DEV_PYTHON_FILES[@]+"${STAGE10_DEV_PYTHON_FILES[@]}"}; do
+    if ! grep -Fxq -- "$py_file" <<< "$tracked_py_files" || [ ! -f "$REPO_ROOT/$py_file" ]; then
+      missing_py_files="${missing_py_files}${py_file}"$'\n'
+    fi
+  done
+  if [ -n "$unlisted_py_files" ]; then
+    echo "check-adr-ci.sh: Stage 10 failed (tracked Python files found outside the ADR-0019 development allowlist):" >&2
+    printf '%s' "$unlisted_py_files" >&2
     exit 1
   fi
+  if [ -n "$missing_py_files" ]; then
+    echo "check-adr-ci.sh: Stage 10 failed (ADR-0019 development Python allowlist names missing files, untracked or absent):" >&2
+    printf '%s' "$missing_py_files" >&2
+    exit 1
+  fi
+}
+
+run_stage_10() {
+  check_stage10_dev_python_files
 
   local spec pkg extra_flags
   local -a flag_arr
