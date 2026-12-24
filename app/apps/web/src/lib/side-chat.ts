@@ -37,7 +37,7 @@ const OPENED_EMPTY_PURPOSE = "Side chat: ";
 const openedEmpty = (chat: Session) => chat.purpose.startsWith(OPENED_EMPTY_PURPOSE);
 const changedSinceOpened = (chat: Session) => chat.updatedAt !== chat.createdAt;
 
-export function wasAsked(chat: Session) {
+function wasAsked(chat: Session) {
   if (!openedEmpty(chat)) return true;
   const turns = loadedTurns(chat.id);
   return turns === undefined ? changedSinceOpened(chat) : turns > 0;
@@ -112,6 +112,7 @@ export function useSideChatClosedNote() {
     toast(t("sideChat.closed"), {
       description: t("sideChat.closedKept"),
       action: { label: t("sideChat.reopen"), onClick: () => open(parentId, chat.id) },
+      className: "pointer-events-auto",
     });
   };
 }

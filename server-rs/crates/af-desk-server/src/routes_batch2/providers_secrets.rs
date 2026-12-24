@@ -4529,7 +4529,7 @@ fn normalize_account_provider_kind(raw: &str) -> &str {
     }
 }
 
-fn account_matches_enabled_provider(account: &Value, norm_provider: &str) -> bool {
+pub(crate) fn account_matches_enabled_provider(account: &Value, norm_provider: &str) -> bool {
     account.get("enabled").and_then(Value::as_bool) == Some(true)
         && account
             .get("providerKind")
@@ -5113,6 +5113,9 @@ async fn handle_provider_account_logout(
                 continue;
             }
             if s.status.eq_ignore_ascii_case("running") || db.has_active_session_turn(&s.id)? {
+                if db.active_turns_carry_own_login(&s.id)? {
+                    continue;
+                }
                 return Ok(Some("turn_running"));
             }
             account_session_ids.push(s.id.clone());
@@ -5487,7 +5490,11 @@ fn remove_secret_entry(ctx: &Batch2Context<'_>, key: &str) -> Result<(), ()> {
 
 fn write_secrets_map(data_dir: &Path, map: &BTreeMap<String, String>) -> Result<(), ()> {
     let encoded = serde_json::to_vec_pretty(map).map_err(|_| ())?;
-    write_private_json_file(data_dir, "secrets.json", &encoded)
+    write_private_json_file(
+        data_dir,
+        crate::provider_secrets_store::SECRETS_FILE_NAME,
+        &encoded,
+    )
 }
 
 fn write_private_json_file(data_dir: &Path, file_name: &str, encoded: &[u8]) -> Result<(), ()> {

@@ -2,7 +2,6 @@ import {
   type FactoryLimits,
   type FactoryTuning,
   MAX_FACTORY_FIX_ATTEMPTS,
-  MAX_REVIEW_ROUNDS,
   type MergePolicy,
   NO_SIZE_LIMIT,
 } from "@codeden/contracts";
@@ -348,7 +347,7 @@ export function LimitsEditor({
             <Field
               label="Revise rounds"
               htmlFor={`${id}-fixes`}
-              hint={`How many times the builder may revise a pull request after the reviewer asks for changes or a merge check fails (up to ${MAX_FACTORY_FIX_ATTEMPTS}, capping total reviews at ${MAX_REVIEW_ROUNDS} rounds). After that the item stops so you can step back and reconsider the approach before retrying.`}
+              hint="The factory doesn't send a pull request back to its builder to revise it, even when a reviewer asks for changes, so this number has no effect now. When CI or a merge check fails, the item stops and waits for you."
             >
               <NumberField
                 id={`${id}-fixes`}

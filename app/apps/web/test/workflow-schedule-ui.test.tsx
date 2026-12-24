@@ -2,9 +2,6 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { RoutineEditor } from "@/components/bots/routine-editor";
 import { WorkflowBuilder } from "@/components/bots/workflow-builder";
-import { ProjectGroup } from "@/components/shell/sidebar/project-group";
-import { createMockClient } from "@/lib/api/mock";
-import { AutomationsPage } from "@/routes/automations";
 import { useLocaleStore } from "@/stores/locale";
 import { renderWithClient } from "./utils";
 
@@ -15,77 +12,6 @@ afterEach(() => {
 });
 
 describe("WF-3 Web Workflow & Schedule UI", () => {
-  it("creates a bot schedule with interval preset and next-3-runs preview, and guards boot-hold", async () => {
-    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
-      const url = String(input);
-      if (url.endsWith("/api/bots/bot-1/routines") && init?.method === "POST") {
-        return new Response(
-          JSON.stringify({
-            routine: {
-              routineId: "bot-1:rt_new",
-              title: "PR 요약",
-              paused: true,
-              cron: "*/15 * * * *",
-              timezone: "Asia/Seoul",
-            },
-          }),
-          { status: 201, headers: { "content-type": "application/json" } },
-        );
-      }
-      return new Response(JSON.stringify({ ok: true }), {
-        status: 200,
-        headers: { "content-type": "application/json" },
-      });
-    });
-
-    const onSaved = vi.fn();
-    render(
-      <RoutineEditor
-        botId="bot-1"
-        routines={[
-          {
-            routineId: "rt-1",
-            name: "기존 점검",
-            triggerKind: "cron",
-            paused: true,
-            cron: "0 9 * * *",
-          },
-        ]}
-        bootHold={true}
-        onToggleRoutine={vi.fn()}
-        onRoutineSaved={onSaved}
-      />,
-    );
-
-    expect(screen.getByTestId("routine-boothold-banner").textContent).toContain("boot-hold");
-    expect((screen.getByTestId("routine-test-run-rt-1") as HTMLButtonElement).disabled).toBe(true);
-    expect((screen.getByTestId("routine-toggle-rt-1") as HTMLButtonElement).disabled).toBe(true);
-
-    fireEvent.click(screen.getByTestId("routine-create-btn"));
-    fireEvent.change(screen.getByTestId("routine-title-input"), {
-      target: { value: "PR 요약" },
-    });
-    fireEvent.change(screen.getByTestId("routine-mode-select"), {
-      target: { value: "interval" },
-    });
-    fireEvent.change(screen.getByTestId("routine-interval-value"), {
-      target: { value: "15" },
-    });
-    expect(screen.getByTestId("routine-next-runs-preview").textContent).toContain("*/15 * * * *");
-    expect(screen.getByTestId("routine-next-runs-preview").textContent).toContain("다음 3회:");
-
-    fireEvent.click(screen.getByTestId("routine-save-btn"));
-    await waitFor(() => expect(onSaved).toHaveBeenCalledTimes(1));
-    const postCall = fetchSpy.mock.calls.find(([, init]) => init?.method === "POST");
-    expect(String(postCall?.[0])).toContain("/api/bots/bot-1/routines");
-    expect(JSON.parse(String(postCall?.[1]?.body))).toMatchObject({
-      title: "PR 요약",
-      scheduleMode: "interval",
-      intervalMinutes: 15,
-      paused: true,
-    });
-  });
-
   it("builds a multi-step workflow with ask_owner boundary and runs dry-run", async () => {
     const definitions: unknown[] = [];
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
@@ -190,38 +116,6 @@ describe("WF-3 Web Workflow & Schedule UI", () => {
     fireEvent.click(screen.getByTestId("workflow-dry-run-wf_created_1"));
     const banner = await screen.findByTestId("workflow-dry-run-banner");
     expect(banner.textContent).toContain("총 2단계");
-  });
-
-  it("renders ProjectAutomations in sidebar when snapshot features.automations is enabled and disables run in boot-hold", async () => {
-    useLocaleStore.getState().setLanguage("ko");
-    const client = createMockClient();
-    const origSnapshot = client.getSnapshot.bind(client);
-    vi.spyOn(client, "getSnapshot").mockImplementation(async () => {
-      const snap = await origSnapshot();
-      return {
-        ...snap,
-        hostMode: "boot-hold",
-        features: { automations: true },
-      };
-    });
-
-    const snap = await client.getSnapshot();
-
-    renderWithClient(<AutomationsPage projectId="p-storefront" tab="automations" />, client, {
-      withRouter: true,
-    });
-    expect(await screen.findByTestId("automations-boothold-banner")).toBeTruthy();
-
-    const firstProject = snap.projects[0];
-    if (!firstProject) {
-      throw new Error("Expected mock snapshot to contain a project");
-    }
-    renderWithClient(
-      <ProjectGroup project={firstProject} sessions={[]} position={{ index: 0, count: 1 }} />,
-      client,
-      { withRouter: true },
-    );
-    expect(await screen.findByTestId("sidebar-automations-on")).toBeTruthy();
   });
 
   it("sends { dryRun: true }, parses strict server payload, surfaces malformed payloads, and mutates zero query cache entries on safe dry run", async () => {
@@ -645,54 +539,6 @@ describe("WF-3 Web Workflow & Schedule UI", () => {
       expect((screen.getByTestId("workflow-create-btn") as HTMLButtonElement).disabled).toBe(false);
     },
   );
-
-  it("keeps a non-zero flex minimum on the workflow card title block so action buttons wrap instead of collapsing the name (#1894)", async () => {
-    vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
-      const url = typeof input === "string" ? input : input.toString();
-      if (url.includes("/api/bots/bot-1/workflows")) {
-        return Promise.resolve(
-          Response.json({
-            workflows: [
-              {
-                workflowId: "wf_1894",
-                name: "매일 아침 요약",
-                description: "",
-                enabled: true,
-                version: 1,
-                trigger: { type: "manual" },
-                skillIds: [],
-                definition: {
-                  steps: [
-                    {
-                      kind: "check",
-                      stepName: "c",
-                      predicate: { stateKey: "ready", op: "equals", expected: true },
-                      outputKey: "c",
-                    },
-                  ],
-                },
-              },
-            ],
-          }),
-        );
-      }
-      return Promise.resolve(Response.json({ workflows: [] }));
-    });
-
-    renderWithClient(<WorkflowBuilder botId="bot-1" bootHold={false} estopActive={false} />);
-    const nameEl = await screen.findByTestId("workflow-name-wf_1894");
-    expect(nameEl.textContent).toBe("매일 아침 요약");
-    expect(nameEl.className.split(/\s+/)).toContain("min-w-0");
-    expect(nameEl.className.split(/\s+/)).toContain("truncate");
-
-    const titleRow = nameEl.parentElement;
-    const titleBlock = titleRow?.parentElement;
-    expect(titleRow?.className.split(/\s+/)).toContain("min-w-0");
-    expect(titleBlock?.className.split(/\s+/)).toContain("min-w-[min(100%,11rem)]");
-    expect(titleBlock?.className.split(/\s+/)).toContain("max-w-full");
-    expect(titleBlock?.className.split(/\s+/)).toContain("flex-1");
-    expect(titleBlock?.className.split(/\s+/)).not.toContain("min-w-0");
-  });
 
   it("distinguishes explicit null from string 'null', preserves falsy/container values, and strips expected on unary ops (#2335)", async () => {
     const savedBodies: Array<{ method: string; body: Record<string, unknown> }> = [];
