@@ -1496,6 +1496,7 @@ impl DeskPmBackend {
         expected_plan_sha: String,
         base_oid_override: Option<String>,
         mut slices: Vec<PmPlanSlice>,
+        effort_not_sent: BTreeSet<String>,
     ) -> Result<serde_json::Value, PmToolError> {
         if slices.len() < 2 || slices.len() > 16 {
             return Err(PmToolError::new(
@@ -1503,12 +1504,18 @@ impl DeskPmBackend {
                 "A revised batch requires 2..=16 slices",
             ));
         }
+        let lookup = plan_id.clone();
+        let existing = run_db(&self.db, move |db| db.get_pm_plan(&lookup))
+            .await
+            .map_err(db_error)?
+            .filter(|plan| plan.project_id == self.project_id)
+            .ok_or_else(|| PmToolError::new("plan_not_found", "PM plan not found"))?;
         let work_parent = self.work_plan_parent(&plan_id).await?;
         if work_parent.is_some() {
             if !self.work_tasks_enabled() {
                 return Err(work_tasks_disabled());
             }
-            self.keep_work_fields(&plan_id, &mut slices).await?;
+            Self::keep_work_fields(&existing.body_json, &mut slices)?;
         }
         let mut seen_refs = BTreeSet::new();
         for slice in &mut slices {
@@ -1605,12 +1612,6 @@ impl DeskPmBackend {
         }
         check_dependencies(&slices)?;
         let needs_scope = slices.iter().any(|slice| slice.work.uses_checks());
-        let lookup = plan_id.clone();
-        let existing = run_db(&self.db, move |db| db.get_pm_plan(&lookup))
-            .await
-            .map_err(db_error)?
-            .filter(|plan| plan.project_id == self.project_id)
-            .ok_or_else(|| PmToolError::new("plan_not_found", "PM plan not found"))?;
         if existing.consumed_at.is_some() {
             return Err(PmToolError::new(
                 "plan_already_consumed",
@@ -1622,6 +1623,19 @@ impl DeskPmBackend {
         }
         let existing_body: StoredPlanBody = serde_json::from_str(&existing.body_json)
             .map_err(|_| PmToolError::new("invalid_plan", "Stored plan is invalid"))?;
+        for slice in &mut slices {
+            if effort_not_sent.contains(&slice.slice_ref) {
+                slice.effort = existing_body
+                    .slices
+                    .iter()
+                    .find(|stored| {
+                        stored.slice_ref == slice.slice_ref
+                            && stored.provider == slice.provider
+                            && stored.model == slice.model
+                    })
+                    .and_then(|stored| stored.effort.clone());
+            }
+        }
         let base_oid = match base_oid_override {
             Some(raw) => {
                 let trimmed = raw.trim().to_string();
@@ -1804,19 +1818,9 @@ impl DeskPmBackend {
         }))
     }
 
-    async fn keep_work_fields(
-        &self,
-        plan_id: &str,
-        slices: &mut [PmPlanSlice],
-    ) -> Result<(), PmToolError> {
-        let id = plan_id.to_string();
-        let stored: Option<StoredPlanBody> = run_db(&self.db, move |db| db.get_pm_plan(&id))
-            .await
-            .map_err(db_error)?
-            .and_then(|plan| serde_json::from_str(&plan.body_json).ok());
-        let Some(stored) = stored else {
-            return Err(PmToolError::new("invalid_plan", "Stored plan is invalid"));
-        };
+    fn keep_work_fields(body_json: &str, slices: &mut [PmPlanSlice]) -> Result<(), PmToolError> {
+        let stored: StoredPlanBody = serde_json::from_str(body_json)
+            .map_err(|_| PmToolError::new("invalid_plan", "Stored plan is invalid"))?;
         for slice in slices {
             slice.work = stored
                 .slices

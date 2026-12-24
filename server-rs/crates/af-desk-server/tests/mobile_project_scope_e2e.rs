@@ -3293,7 +3293,6 @@ async fn scoped_phone_swarm_batches_stay_inside_the_allowed_project() {
             "proj-alpha",
             "pub-alpha",
         ] {
-            let foreign = project.ends_with("bravosecret");
             for (method, action, body) in [
                 ("PATCH", "", &revised),
                 ("POST", "/retry", &decision),
@@ -3307,7 +3306,7 @@ async fn scoped_phone_swarm_batches_stay_inside_the_allowed_project() {
                 let missing = format!("{batches}/missing-batch{action}");
                 let (missing_status, _, missing_raw) =
                     send_json(fx.port, token, method, &missing, Some(body)).await;
-                let expected = if foreign && scope == "mobile:standard" {
+                let expected = if scope == "mobile:standard" {
                     StatusCode::NOT_FOUND
                 } else {
                     StatusCode::FORBIDDEN
@@ -3315,6 +3314,23 @@ async fn scoped_phone_swarm_batches_stay_inside_the_allowed_project() {
                 assert_eq!(status, expected, "{context}: {raw}");
                 assert_eq!((status, &raw), (missing_status, &missing_raw), "{context}");
                 fx.assert_no_foreign_data(&context, &raw.replace(project, ""));
+                if project.ends_with("-alpha") {
+                    continue;
+                }
+                let absent = path.replace(project, "missing-2616");
+                for body in [body, &json!({})] {
+                    let (foreign_status, _, foreign_raw) =
+                        send_json(fx.port, token, method, &path, Some(body)).await;
+                    let (absent_status, _, absent_raw) =
+                        send_json(fx.port, token, method, &absent, Some(body)).await;
+                    assert_eq!(foreign_status, expected, "{context} {body}: {foreign_raw}");
+                    assert_eq!(absent_status, expected, "{context} {body}: {absent_raw}");
+                    assert_eq!(
+                        foreign_raw.replace(project, ""),
+                        absent_raw.replace("missing-2616", ""),
+                        "{context} {body}"
+                    );
+                }
             }
         }
     }
@@ -7080,7 +7096,7 @@ async fn scoped_phone_cannot_tell_foreign_from_missing_work_when_starts_are_refu
         (
             HostMode::Normal,
             &starts[..2],
-            (StatusCode::FORBIDDEN, "owner_required"),
+            (StatusCode::BAD_REQUEST, "invalid_request"),
         ),
     ] {
         fx.state.host_state.mark_resumed(mode);
@@ -7107,7 +7123,12 @@ async fn scoped_phone_cannot_tell_foreign_from_missing_work_when_starts_are_refu
             }
             for id in [own, foreign, "missing-2616"] {
                 let phone = send(UNRESTRICTED_PHONE, path, body, id).await;
-                if refused(&phone) != expected {
+                let wanted = if mode == HostMode::Normal && id == "missing-2616" {
+                    (StatusCode::NOT_FOUND, not_found.to_string())
+                } else {
+                    expected.clone()
+                };
+                if refused(&phone) != wanted {
                     problems.push(format!(
                         "unlimited phone {mode:?} POST {path} {id}: {} {}",
                         phone.0, phone.2
