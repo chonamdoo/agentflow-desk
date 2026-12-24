@@ -25,6 +25,7 @@ object BotBrowserEventMapper {
     const val EVENT_STEP = "bot.browser.step"
     const val EVENT_SCREENSHOT = "bot.browser.screenshot"
     const val EVENT_WALL = "bot.browser.wall"
+    const val EVENT_WALL_RESOLVED = "bot.browser.wall_resolved"
 
     fun parseStep(obj: JsonObject, fallbackTimestamp: Long): AgUiEvent.BotBrowserStepEvent {
         val botId = obj.str("botId") ?: throw AgUiParseException("Missing required field: botId")
@@ -88,6 +89,9 @@ object BotBrowserEventMapper {
         )
         return AgUiEvent.BotBrowserWallEvent(wall = wall, timestamp = fallbackTimestamp)
     }
+
+    fun parseResolvedRunId(obj: JsonObject): String =
+        obj.str("runId") ?: throw AgUiParseException("Missing required field: runId")
 
     private fun JsonObject.str(key: String): String? =
         this[key]?.takeIf { it !is JsonNull }?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotEmpty() }
@@ -181,6 +185,19 @@ object BotBrowserActivityReducer {
             verifiedOrigin = wall.origin.takeIf { it.isNotBlank() } ?: state.verifiedOrigin,
             activeWall = wall,
             updatedAtEpochMs = maxOf(state.updatedAtEpochMs, event.timestamp),
+        )
+    }
+
+    fun reduceWallResolved(
+        state: BotBrowserActivityState,
+        runId: String,
+        timestamp: Long,
+    ): BotBrowserActivityState {
+        val wall = state.activeWall ?: return state
+        if (wall.runId != null && wall.runId != runId) return state
+        return state.copy(
+            activeWall = null,
+            updatedAtEpochMs = maxOf(state.updatedAtEpochMs, timestamp),
         )
     }
 }
