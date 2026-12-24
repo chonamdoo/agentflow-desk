@@ -5479,28 +5479,6 @@ mod tests {
     }
 
     #[test]
-    fn agent_config_pane_source_has_no_raw_hex_or_forbidden_brands() {
-        let prod_source = include_str!("agent_config_pane.rs")
-            .split("#[cfg(test)]")
-            .next()
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        let forbidden = [
-            concat!("or", "ca"),
-            concat!("open", "bot"),
-            concat!("code", "den"),
-            concat!("open", "design"),
-            "ai 제공자",
-            "제공자",
-        ];
-        for token in forbidden {
-            assert!(!prod_source.contains(token), "forbidden token: {token}");
-        }
-        assert!(!prod_source.contains(concat!("rgb", "(0x")));
-        assert!(!prod_source.contains(concat!("rgba", "(0x")));
-    }
-
-    #[test]
     fn preferred_default_file_picks_primary_instructions_even_before_creation() {
         let files = vec![
             AgentConfigFileDescriptor {

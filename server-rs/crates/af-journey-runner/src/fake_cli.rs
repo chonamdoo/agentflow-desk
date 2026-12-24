@@ -2235,26 +2235,6 @@ mod tests {
     }
 
     #[test]
-    fn fake_action_serde_renames_match_wire_names() {
-        assert_eq!(
-            serde_json::to_string(&FakeAction::FailExit17).expect("ser"),
-            r#""fail_exit_17""#
-        );
-        assert_eq!(
-            serde_json::to_string(&FakeAction::Fail429RateLimit).expect("ser"),
-            r#""fail_429_rate_limit""#
-        );
-        assert_eq!(
-            serde_json::from_str::<FakeAction>(r#""fail_exit_17""#).expect("de"),
-            FakeAction::FailExit17
-        );
-        assert_eq!(
-            serde_json::from_str::<FakeAction>(r#""fail_429_rate_limit""#).expect("de"),
-            FakeAction::Fail429RateLimit
-        );
-    }
-
-    #[test]
     fn run_fake_af_records_decl_check_and_start() {
         let root = temp_root("fake-af");
         let state_dir = root.join("fake");

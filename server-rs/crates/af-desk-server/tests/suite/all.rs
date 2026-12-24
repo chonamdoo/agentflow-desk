@@ -73,8 +73,6 @@ mod bot_skills_g67_e2e;
 mod bot_subagents_e2e;
 #[path = "../bot_templates_g15_e2e.rs"]
 mod bot_templates_g15_e2e;
-#[path = "../bot_tone_g1_e2e.rs"]
-mod bot_tone_g1_e2e;
 #[path = "../bot_tool_approval_execute_e2e.rs"]
 mod bot_tool_approval_execute_e2e;
 #[path = "../bot_upload_redesign_e2e.rs"]
@@ -161,8 +159,6 @@ mod factory_admit_issue_key;
 mod factory_followups_set_type_e2e;
 #[path = "../factory_loop_e2e.rs"]
 mod factory_loop_e2e;
-#[path = "../factory_ports_fakes.rs"]
-mod factory_ports_fakes;
 #[path = "../fix_rust_agy_codex_audit.rs"]
 mod fix_rust_agy_codex_audit;
 #[path = "../fix_rust_effort_validation.rs"]

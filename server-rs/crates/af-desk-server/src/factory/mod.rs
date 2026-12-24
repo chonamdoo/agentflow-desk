@@ -19,6 +19,7 @@ use af_desk_db::factory::{
     FactoryPassOutcome, FactoryRevertScan, SpotCheckFilingReservation,
     normalize_factory_autonomy_mode,
 };
+use af_desk_db::post_merge_watch::LimitsWriter;
 use af_desk_db::settings::try_read_settings_json;
 use af_desk_db::write::{GlobalFactoryCommand, new_uuid, now_iso};
 use af_factory_core::{
@@ -38,7 +39,9 @@ use hyper::Response;
 use serde_json::{Value, json};
 
 use crate::boot_hold::{boot_hold_response, is_boot_hold_blocked_autonomy_mode};
+use crate::capability::State;
 use crate::config::HostMode;
+use crate::factory::loop_task::FactorySupervisor;
 use crate::factory::ports::RepoRef;
 use crate::factory::vision::{
     VisionPolicyError, VisionWriteError, parse_expected_rev_token, parse_if_match_rev,
@@ -110,6 +113,20 @@ fn vision_policy_error_response(
 ) -> Response<Full<Bytes>> {
     let (status, code) = err.http_status_and_code();
     ctx.err(status, code, &err.to_string())
+}
+
+pub(crate) fn limits_writer(actor: &str, supervisor: Option<&FactorySupervisor>) -> LimitsWriter {
+    let watch_unavailable = match supervisor {
+        Some(supervisor) => supervisor.post_merge_watch_unavailable(),
+        None => match loop_task::post_merge_watch::capability_state() {
+            State::Available => None,
+            State::Unavailable(reason) => Some(reason),
+        },
+    };
+    LimitsWriter {
+        is_owner: crate::oncall_repro::is_owner_approval_actor(actor),
+        watch_unavailable,
+    }
 }
 
 fn resolve_effective_limits(
@@ -534,6 +551,7 @@ async fn handle_project_autonomy_put(
         return limit_validation_error_response(err, ctx);
     }
 
+    let limits_writer = limits_writer(ctx.actor, ctx.state.factory_supervisor().as_deref());
     let pid_notify = project_id.clone();
     let enabled_at_ts = ctx
         .state
@@ -547,6 +565,7 @@ async fn handle_project_autonomy_put(
             limits.as_ref(),
             spot_check_percent,
             enabled_at_ts,
+            limits_writer,
         )
     })
     .await;

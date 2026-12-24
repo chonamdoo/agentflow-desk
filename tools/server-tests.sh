@@ -61,7 +61,7 @@ case "$TARGET_DIR" in
 esac
 PLAIN_TARGET_DIR="$TARGET_DIR/plain"
 NESTED_TARGET_DIR="$TARGET_DIR/nested"
-JOBS=(prepare plain server_build server_warm other_build other_warm server other nested)
+JOBS=(prepare plain server_build server_warm other_build other_warm feature_build server other nested)
 for job in "${JOBS[@]}"; do
   printf -v "STATE_$job" '%s' pending
   printf -v "GROUP_$job" '%s' ""
@@ -159,7 +159,7 @@ mount_memory_disk() {
   [ ! -e "$VOLUMES_DIR/$name" ] || return 1
   taken="$(mounted_device "$VOLUMES_DIR/$name")" && [ -z "$taken" ] || return 1
   MEMORY_DISK="$(hdiutil attach -nomount "ram://$((size * 2097152))" 2>/dev/null | awk 'NR == 1 { print $1 }')" \
-    || return 1
+    || MEMORY_DISK=""
   if ! [[ "$MEMORY_DISK" =~ $MEMORY_DISK_DEVICE_PATTERN ]]; then
     MEMORY_DISK=""
     return 1
@@ -744,9 +744,12 @@ job_other_build() {
 }
 
 job_other_warm() {
+  warm_group other "($OTHER_EXPR)"
+}
+
+job_feature_build() {
   local index=0
   local -a args=()
-  warm_group other "($OTHER_EXPR)"
   while [ "$index" -lt "${#FEATURE_PKGS[@]}" ]; do
     read -r -a args <<< "${FEATURE_FLAGS[$index]}"
     CARGO_TARGET_DIR="$NESTED_TARGET_DIR" cargo test --locked --manifest-path "$MANIFEST" \
@@ -829,7 +832,7 @@ job_gate() {
         fail | skipped) GATE=skip ;;
       esac
       ;;
-    other_warm)
+    other_warm | feature_build)
       case "$STATE_other_build" in
         ok) GATE=start ;;
         fail | skipped) GATE=skip ;;
@@ -846,7 +849,14 @@ job_gate() {
       ;;
     other | nested)
       case "$STATE_other_build" in
-        ok) if first_runs_done; then GATE=start; fi ;;
+        ok)
+          first_runs_done || return 0
+          if [ "$1" = other ] && [ "$STATE_plain" != fail ]; then
+            GATE=start
+          else
+            case "$STATE_feature_build" in ok | fail) GATE=start ;; esac
+          fi
+          ;;
         fail | skipped) GATE=skip ;;
       esac
       ;;

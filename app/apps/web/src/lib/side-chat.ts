@@ -1,5 +1,5 @@
-import { isSideChatSession, type Session } from "@codeden/contracts";
-import { useIsMutating, useMutation } from "@tanstack/react-query";
+import { isSideChatSession, type Session, type SessionSnapshot } from "@codeden/contracts";
+import { useIsMutating, useMutation, useQueries, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { toast } from "sonner";
 import { hasCompletedAssistantReply } from "@/components/composer/side-chat-command";
@@ -11,7 +11,7 @@ import { useClient } from "./api";
 import { isCapabilityAvailable, useCapabilities } from "./capabilities";
 import { useI18n } from "./i18n";
 import { createOfflineApiError, isClientDisconnected } from "./offline-guard";
-import { useProjectArchived, useSnapshotData } from "./queries";
+import { useProjectArchived, useSessionLookup, useSnapshotData } from "./queries";
 
 function useSideChatBlock(session: Session): string | null {
   const { t } = useI18n();
@@ -32,9 +32,16 @@ const loadedTurns = (sessionId: string) => {
 const isUnused = (sessionId: string) => loadedTurns(sessionId) === 0;
 
 const UNTITLED = "Side chat";
+const OPENED_EMPTY_PURPOSE = "Side chat: ";
 
-export const wasAsked = (chat: Session) =>
-  chat.title !== UNTITLED || chat.updatedAt !== chat.createdAt || Boolean(loadedTurns(chat.id));
+const openedEmpty = (chat: Session) => chat.purpose.startsWith(OPENED_EMPTY_PURPOSE);
+const changedSinceOpened = (chat: Session) => chat.updatedAt !== chat.createdAt;
+
+export function wasAsked(chat: Session) {
+  if (!openedEmpty(chat)) return true;
+  const turns = loadedTurns(chat.id);
+  return turns === undefined ? changedSinceOpened(chat) : turns > 0;
+}
 
 export function useSideChats(parentId: string): Session[] {
   return useSnapshotData(
@@ -49,6 +56,34 @@ export function useSideChats(parentId: string): Session[] {
         .sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
     [],
   );
+}
+
+export function useAskedSideChats(parentId: string): Session[] {
+  const client = useClient();
+  const queryClient = useQueryClient();
+  const chats = useSideChats(parentId);
+  const unread = chats.filter(
+    (chat) => openedEmpty(chat) && changedSinceOpened(chat) && loadedTurns(chat.id) === undefined,
+  );
+  const reads = useQueries({
+    queries: unread.map((chat) => ({
+      queryKey: ["side-chat-asked", chat.id, chat.updatedAt],
+      queryFn: () => client.getSessionSnapshot(chat.id, { turns: 1, countEarlier: false }),
+      placeholderData: () =>
+        queryClient
+          .getQueriesData<SessionSnapshot>({ queryKey: ["side-chat-asked", chat.id] })
+          .map(([, read]) => read)
+          .find((read) => read && read.turns.length > 0),
+      staleTime: Number.POSITIVE_INFINITY,
+      retry: false,
+      networkMode: "always" as const,
+    })),
+  });
+  return chats.filter((chat) => {
+    const read = reads[unread.indexOf(chat)];
+    if (!read) return wasAsked(chat);
+    return read.data ? read.data.turns.length > 0 : read.isError;
+  });
 }
 
 export function useSideChatTitle(
@@ -81,6 +116,19 @@ export function useSideChatClosedNote() {
   };
 }
 
+export function useToggleRightPanel() {
+  const noteClosed = useSideChatClosedNote();
+  const sideChatId = useLayoutStore((s) => s.sideChat?.sessionId);
+  const { session: chat } = useSessionLookup(sideChatId);
+  return (open?: boolean, sessionId?: string) => {
+    const layout = useLayoutStore.getState();
+    const closing = (layout.rightOpen || layout.rightSheetOpen) && !(open ?? !layout.rightOpen);
+    const hidden = closing && layout.sideChatOnScreen ? layout.sideChat : null;
+    layout.toggleRight(open, sessionId);
+    if (hidden) noteClosed(hidden.parentSessionId, chat);
+  };
+}
+
 const isShowing = (sessionId: string) => (layout: ReturnType<typeof useLayoutStore.getState>) =>
   layout.activeRightSessionId === sessionId ||
   (layout.sideChat?.parentSessionId === sessionId &&
@@ -99,7 +147,7 @@ export function useSideChatEntry(session: Session): SideChatEntry {
   const capable = isCapabilityAvailable(useCapabilities(), "sessions.side_chat");
   const projectArchived = useProjectArchived(session.projectId);
   const onScreen = useLayoutStore(isShowing(session.id));
-  const openSideChat = useLayoutStore((s) => s.openSideChat);
+  const openSideChat = useOpenSideChat();
   const reason = useSideChatBlock(session);
   const siblings = useSideChats(session.id);
   const mutationKey = ["side-chat", session.id];

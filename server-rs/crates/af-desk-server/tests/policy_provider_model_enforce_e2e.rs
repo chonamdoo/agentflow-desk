@@ -1932,6 +1932,76 @@ async fn http_endpoint_hosts_setting_is_owner_only_and_mobile_standard_is_refuse
     fx.shutdown().await;
 }
 
+#[tokio::test]
+async fn remote_registry_hosts_setting_is_owner_only_and_other_mcp_keys_stay_open() {
+    let fx = ProviderPolicyFx::start(DEFAULT_FAKE_SCRIPT).await;
+    let mobile_token = pair_mobile_token(&fx, "registry-hosts-mobile-device").await;
+    let settings_path = fx.root.join("data/settings.json");
+    let saved_mcp = || {
+        let bytes = fs::read(&settings_path).expect("read settings");
+        serde_json::from_slice::<Value>(&bytes).expect("settings json")["mcp"].clone()
+    };
+    let (st, saved) = fx
+        .req(
+            Method::PATCH,
+            "/api/settings",
+            Some(json!({"mcp": {"remoteRegistryHosts": ["registry.example.com"]}})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{saved}");
+    let before = fs::read(&settings_path).expect("read settings");
+
+    for body in [
+        json!({"mcp": {"remoteRegistryHosts": ["other.example.com"]}}),
+        json!({"mcp": {"remoteRegistryHosts": ["registry.example.com", "other.example.com"]}}),
+        json!({"mcp": {"remoteRegistryHosts": []}}),
+        json!({"mcp": {"remoteRegistryHosts": null}}),
+        json!({"mcp": {"futureKey": true, "remoteRegistryHosts": []}}),
+        json!({"mcp": null}),
+        json!({"mcp": []}),
+    ] {
+        let (st, denied) = fx
+            .req_with_token(
+                Method::PATCH,
+                "/api/settings",
+                Some(body.clone()),
+                &mobile_token,
+            )
+            .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{body}: {denied}");
+        assert_eq!(
+            denied["error"]["code"], "owner_required",
+            "{body}: {denied}"
+        );
+    }
+    assert_eq!(fs::read(&settings_path).expect("read settings"), before);
+
+    let (st, saved) = fx
+        .req_with_token(
+            Method::PATCH,
+            "/api/settings",
+            Some(json!({"mcp": {}})),
+            &mobile_token,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{saved}");
+    assert_eq!(
+        saved_mcp(),
+        json!({"remoteRegistryHosts": ["registry.example.com"]})
+    );
+
+    let (st, saved) = fx
+        .req(
+            Method::PATCH,
+            "/api/settings",
+            Some(json!({"mcp": {"remoteRegistryHosts": []}})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{saved}");
+    assert_eq!(saved_mcp()["remoteRegistryHosts"], json!([]));
+    fx.shutdown().await;
+}
+
 async fn pair_mobile_token(fx: &ProviderPolicyFx, device_id: &str) -> String {
     let (st, issued) = fx
         .req(

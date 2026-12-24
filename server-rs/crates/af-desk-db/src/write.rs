@@ -12,6 +12,7 @@ use uuid::Uuid;
 
 use crate::migrate::{DbError, DeskDb};
 use crate::models::{AutomationRecord, AutomationRunRecord, PROJECT_SLUG_LIMIT, ProjectRecord};
+use crate::post_merge_watch::{LimitsWriter, limits_to_store};
 use crate::qa_nodes_leases::{
     is_any_qa_node_online_for_request, now_mono_ms, sweep_expired_qa_leases_on_conn,
 };
@@ -443,7 +444,17 @@ impl DeskDb {
         })
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn update_project(&self, id: &str, patch: &Value) -> Result<ProjectRecord, DbError> {
+        self.update_project_as(id, patch, LimitsWriter::OWNER)
+    }
+
+    pub fn update_project_as(
+        &self,
+        id: &str,
+        patch: &Value,
+        writer: LimitsWriter,
+    ) -> Result<ProjectRecord, DbError> {
         let no_comment_policy =
             parse_optional_bool_field(patch, "noCommentPolicy", "invalid_no_comment_policy")?;
         let agent_ci_env = parse_optional_bool_field(patch, "agentCiEnv", "invalid_agent_ci_env")?;
@@ -550,11 +561,11 @@ impl DeskDb {
                     });
                 }
                 if let Some(val) = patch_clone.get("factoryLimits") {
-                    let s = if val.is_null() {
-                        None
-                    } else {
-                        Some(serde_json::to_string(val)?)
-                    };
+                    let stored = get_project_on_conn(tx, &pid)?.factory_limits;
+                    let s = limits_to_store(stored.as_ref(), val, writer)?
+                        .as_ref()
+                        .map(serde_json::to_string)
+                        .transpose()?;
                     tx.execute(
                         "UPDATE projects SET factory_limits = ?1, updated_at = ?2 WHERE id = ?3",
                         params![s, now, pid],
