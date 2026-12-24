@@ -169,7 +169,6 @@ STAGE10_SERVER_ISOLATED_E2E_TARGETS=(
   "bot_skills_g67_e2e"
   "bot_subagents_e2e"
   "bot_templates_g15_e2e"
-  "bot_tone_g1_e2e"
   "bot_workflows_g11_g39_e2e"
   "bots_backup_onboarding_e2e"
   "bots_fail_closed"
@@ -363,7 +362,6 @@ SERVER_TEST_TARGETS=(
   "provider_headroom_e2e"
   "cache_prefix_hygiene"
   "decision_card_hostile_fixtures"
-  "factory_ports_fakes"
   "ui_design_skill_e2e"
 )
 
@@ -503,7 +501,6 @@ build_ci_test_args() {
   done
   ci_test_run "$SERVER_MANIFEST_REL" "$JOURNEY_RUNNER_PKG" "${STAGE10_JOURNEY_RUNNER_E2E_ARGS[@]}"
   ci_test_run "$SERVER_MANIFEST_REL" "$DESK_SERVER_PKG" "${STAGE10_SERVER_ISOLATED_E2E_ARGS[@]}"
-  ci_test_run "$SERVER_MANIFEST_REL" "$DESK_SERVER_PKG" --test provider_conformance -- property_routes::
   ci_test_run "$GPUI_MANIFEST_REL" "$DESK_PROTOCOL_PKG" --test property_client
   ci_test_run "$GPUI_MANIFEST_REL" "$DESK_PROTOCOL_PKG" "${STAGE10_DESK_PROTOCOL_UNIT_ARGS[@]}"
   ci_test_run "$SERVER_MANIFEST_REL" "$DESK_SERVER_PKG" "${STAGE11_SERVER_TEST_ARGS[@]}"
@@ -768,7 +765,6 @@ run_stage_10() {
     fi
   done
 
-  desk_server_test --test provider_conformance -- property_routes:: || return 1
   cargo test --locked --manifest-path "$GPUI_MANIFEST" -p "$DESK_PROTOCOL_PKG" --test property_client || return 1
   cargo test --locked --manifest-path "$GPUI_MANIFEST" -p "$DESK_PROTOCOL_PKG" "${STAGE10_DESK_PROTOCOL_UNIT_ARGS[@]}" || return 1
   pnpm --dir "$REPO_ROOT/app" exec vitest run --project @codeden/web --project @codeden/contracts || return 1

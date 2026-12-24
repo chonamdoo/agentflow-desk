@@ -63,6 +63,7 @@ class SessionParityViewModel @Inject constructor(
     private val unconfirmedHere = mutableSetOf<String>()
     private val awaitingOutcome = mutableMapOf<String, SessionToolApproval>()
     private var lastQuestionId: String? = null
+    private var unshownDecisionError: Pair<String, String>? = null
 
     fun bind(host: HostProfile?, sessionId: String?) {
         val cleanSession = sessionId?.trim()?.takeIf { it.isNotEmpty() }
@@ -79,6 +80,7 @@ class SessionParityViewModel @Inject constructor(
         unconfirmedHere.clear()
         awaitingOutcome.clear()
         lastQuestionId = null
+        unshownDecisionError = null
         _state.value = SessionParityUiState(
             hostId = host?.id,
             sessionId = cleanSession,
@@ -130,9 +132,7 @@ class SessionParityViewModel @Inject constructor(
         }
     }
 
-    fun refreshToolApprovals() = reloadToolApprovals(decisionError = null)
-
-    private fun reloadToolApprovals(decisionError: String?) {
+    fun refreshToolApprovals() {
         val host = boundHost ?: return
         val sessionId = boundSessionId ?: return
         val expectedGen = generation
@@ -143,11 +143,16 @@ class SessionParityViewModel @Inject constructor(
         refreshJob = viewModelScope.launch {
             try {
                 repository.listToolApprovals(host, sessionId, "pending").onSuccess { items ->
-                    val settled = settledElsewhere(host, sessionId, shown, items)
+                    val pendingIds = items.map { it.approvalId }.toSet()
+                    val gone = shown.filterNot { it.approvalId in pendingIds || it.approvalId in decidedHere }
+                    val lookup = settledElsewhere(host, sessionId, gone.map { it.approvalId }.toSet())
                     if (isCurrent(expectedGen, host, sessionId) && refreshGeneration == expectedRefresh) {
                         val hasNewRequest = items.any { item -> shown.none { it.approvalId == item.approvalId } }
-                        val error = decisionError.takeIf { settled == null }
-                        if (settled != null) awaitingOutcome.keys.retainAll(items.map { it.approvalId }.toSet())
+                        val settled = lookup.getOrNull()
+                        val error = unshownDecisionError?.second.takeIf { settled == null }
+                        unshownDecisionError = null
+                        if (lookup.isFailure) gone.forEach { awaitingOutcome[it.approvalId] = it }
+                        if (settled != null) awaitingOutcome.keys.retainAll(pendingIds)
                         _state.update {
                             it.copy(
                                 toolApprovals = items.toImmutableList(),
@@ -159,6 +164,7 @@ class SessionParityViewModel @Inject constructor(
                     }
                 }.onFailure { err ->
                     if (isCurrent(expectedGen, host, sessionId) && refreshGeneration == expectedRefresh) {
+                        unshownDecisionError = null
                         _state.update {
                             it.copy(
                                 approvalsError = err.message,
@@ -179,17 +185,16 @@ class SessionParityViewModel @Inject constructor(
     private suspend fun settledElsewhere(
         host: HostProfile,
         sessionId: String,
-        shown: List<SessionToolApproval>,
-        pending: List<SessionToolApproval>,
-    ): String? {
-        val gone = shown.map { it.approvalId }.toSet() - pending.map { it.approvalId }.toSet() - decidedHere
-        if (gone.isEmpty()) return null
-        return repository.listToolApprovals(host, sessionId, null).getOrNull().orEmpty()
-            .filter { it.approvalId in gone }
-            .map { settledToolApprovalNotice(it, maybeMine = it.approvalId in unconfirmedHere) }
-            .distinct()
-            .takeIf { it.isNotEmpty() }
-            ?.joinToString("\n")
+        gone: Set<String>,
+    ): Result<String?> {
+        if (gone.isEmpty()) return Result.success(null)
+        return repository.listToolApprovals(host, sessionId, null).map { all ->
+            all.filter { it.approvalId in gone }
+                .map { settledToolApprovalNotice(it, maybeMine = it.approvalId in unconfirmedHere) }
+                .distinct()
+                .takeIf { it.isNotEmpty() }
+                ?.joinToString("\n")
+        }
     }
 
     fun decideToolApproval(
@@ -211,6 +216,7 @@ class SessionParityViewModel @Inject constructor(
         }
         decidedHere += approval.approvalId
         awaitingOutcome -= approval.approvalId
+        if (unshownDecisionError?.first == approval.approvalId) unshownDecisionError = null
         viewModelScope.launch {
             try {
                 repository.decideToolApproval(
@@ -230,7 +236,7 @@ class SessionParityViewModel @Inject constructor(
                                 noticeQuestionId = lastQuestionId,
                             )
                         }
-                        reloadToolApprovals(decisionError = null)
+                        refreshToolApprovals()
                     }
                 }.onFailure { err ->
                     if (isCurrent(expectedGen, host, sessionId)) {
@@ -243,7 +249,8 @@ class SessionParityViewModel @Inject constructor(
                         if (resultUnknown) unconfirmedHere += approval.approvalId
                         if (refused || resultUnknown) {
                             awaitingOutcome[approval.approvalId] = approval
-                            reloadToolApprovals(err.message)
+                            unshownDecisionError = err.message?.let { approval.approvalId to it }
+                            refreshToolApprovals()
                         }
                     }
                 }
