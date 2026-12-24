@@ -64,6 +64,24 @@ final class AgUiProtocolTests: XCTestCase {
         XCTAssertNil(try parser.finish())
     }
 
+    func testRawByteSseParserRejectsFramesExceedingFourMiB() throws {
+        var lineOverflowParser = SseLineParser()
+        let fourMiB = SseLineParser.defaultMaxFrameBytes
+        XCTAssertEqual(fourMiB, 4 * 1024 * 1024)
+        let oversizedSingleLine = Data(repeating: UInt8(ascii: "a"), count: fourMiB + 16)
+        XCTAssertThrowsError(try lineOverflowParser.feed(bytes: oversizedSingleLine)) { error in
+            XCTAssertEqual(error as? SseParserError, .frameSizeExceeded(maxBytes: fourMiB))
+        }
+
+        var multiDataParser = SseLineParser(maxFrameBytes: 128)
+        let chunkA = "data: " + String(repeating: "x", count: 80) + "\n"
+        let chunkB = "data: " + String(repeating: "y", count: 80) + "\n"
+        XCTAssertEqual(try multiDataParser.feed(bytes: Data(chunkA.utf8)).count, 0)
+        XCTAssertThrowsError(try multiDataParser.feed(bytes: Data(chunkB.utf8))) { error in
+            XCTAssertEqual(error as? SseParserError, .frameSizeExceeded(maxBytes: 128))
+        }
+    }
+
     func testAll17AgUiEventTypesDecodeAndReduce() throws {
         let payloads: [String] = [
             #"{"type":"STATE_SNAPSHOT","snapshot":{"bot":{"botId":"b1"},"estop":{"active":false},"pendingApprovalCount":0},"timestamp":1}"#,

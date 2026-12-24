@@ -9,18 +9,6 @@ import AppKit
 
 @MainActor
 final class FourTabShellLayoutTests: XCTestCase {
-    private func makeProfile(scope: MobileScope = .standard) -> RemoteHostProfile {
-        RemoteHostProfile(
-            id: "host-1",
-            label: "Desk-Mac",
-            baseURL: URL(string: "http://127.0.0.1:19129")!,
-            scope: scope
-        )
-    }
-
-    #if canImport(AppKit)
-    #endif
-
     func testResumableAndRoomGatesRespectEstopAndReadOnlyScope() {
         XCTAssertTrue(MobileBotActionGate.canResumeRecovery(scope: .standard, estopActive: false, hostMode: nil))
         XCTAssertFalse(MobileBotActionGate.canResumeRecovery(scope: .standard, estopActive: true, hostMode: nil))

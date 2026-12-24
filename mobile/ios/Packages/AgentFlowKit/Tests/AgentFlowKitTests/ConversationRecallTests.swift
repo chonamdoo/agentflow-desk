@@ -385,6 +385,33 @@ final class ConversationRecallTests: XCTestCase {
         )
     }
 
+    func testSessionSendBodyCarriesMessageIdMemoryExclusionAndQuoteReferenceOnly() throws {
+        let quote = QuoteRef(
+            sessionId: "sess-1",
+            itemId: "item-1",
+            contentRevision: 1,
+            contentSha256: String(repeating: "a", count: 64)
+        )
+        let messageDto = SendSessionMessageRequestDTO(
+            text: "적용해 주세요",
+            quoteRefs: [quote],
+            excludeMemoryIds: ["mem-2"],
+            clientMessageId: "cmid-99"
+        )
+        let msgData = try JSONEncoder().encode(messageDto)
+        let msgObject = try XCTUnwrap(JSONSerialization.jsonObject(with: msgData) as? [String: Any])
+        XCTAssertEqual(msgObject["clientMessageId"] as? String, "cmid-99")
+        XCTAssertEqual(msgObject["excludeMemoryIds"] as? [String], ["mem-2"])
+        let quoteRefs = try XCTUnwrap(msgObject["quoteRefs"] as? [[String: Any]])
+        XCTAssertEqual(quoteRefs.map { Set($0.keys) }, [["sessionId", "itemId", "contentRevision", "contentSha256"]])
+
+        let plainDto = SendSessionMessageRequestDTO(text: "일반 메시지")
+        let plainData = try JSONEncoder().encode(plainDto)
+        let plainObject = try XCTUnwrap(JSONSerialization.jsonObject(with: plainData) as? [String: Any])
+        XCTAssertNil(plainObject["quoteRefs"])
+        XCTAssertNil(plainObject["excludeMemoryIds"])
+    }
+
     func testLiveClientHitsExactEndpointsForSearchSourceApproveRevokeAndAudit() async throws {
         let server = RecallServerStub()
         await server.setRoute(

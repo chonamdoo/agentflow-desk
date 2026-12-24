@@ -419,6 +419,15 @@ final class PersonalAssistAuthorityTests: XCTestCase {
         XCTAssertEqual(access.log.filter { $0 == "save" }.count, 1)
     }
 
+    func testAttachingInTheBackgroundReadsNothing() async throws {
+        let authority = PersonalAssistAuthority()
+        let access = ScriptedAccess()
+        authority.attach(access, suspended: true)
+        XCTAssertNil(authority.work)
+        authority.resume()
+        try await prove(authority, access)
+    }
+
     func testEditingOrCancellingAnApplyKeepsTheQueuedRefresh() async throws {
         for refreshing in [false, true] {
             for editing in [false, true] {

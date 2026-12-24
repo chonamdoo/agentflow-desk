@@ -93,20 +93,6 @@ final class HealthStudioTests: XCTestCase {
         return LiveHealthStudioRepository(apiClient: apiClient, profileStore: profileStore)
     }
 
-    private func readBody(_ request: URLRequest) -> Data {
-        if let body = request.httpBody { return body }
-        guard let stream = request.httpBodyStream else { return Data() }
-        stream.open()
-        defer { stream.close() }
-        var data = Data()
-        var buffer = [UInt8](repeating: 0, count: 4096)
-        while stream.hasBytesAvailable {
-            let count = stream.read(&buffer, maxLength: buffer.count)
-            if count > 0 { data.append(buffer, count: count) } else { break }
-        }
-        return data
-    }
-
     private func sampleHealthSummaryJSON(windowDays: Int = 30) -> String {
         """
         {

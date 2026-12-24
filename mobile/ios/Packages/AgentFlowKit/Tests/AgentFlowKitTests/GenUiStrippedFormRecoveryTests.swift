@@ -22,13 +22,6 @@ final class GenUiStrippedFormRecoveryTests: XCTestCase {
         ]
     }
 
-    private let expected: [GenUiRenderDecision] = [
-        .allowed(.form),
-        .fallbackToPlainText(reason: "form_without_fields", text: "회의 준비"),
-        .fallbackToPlainText(reason: "form_without_fields", text: "회의 준비"),
-        .allowed(.form)
-    ]
-
     private func stored(_ blocks: [String]) -> [GenUiBlock] {
         let entries = blocks.enumerated().map { #"{"blockId":"i:\#($0.offset)","fenceIndex":\#($0.offset),"block":\#($0.element)}"# }
         let json = "[" + entries.joined(separator: ",") + "]"

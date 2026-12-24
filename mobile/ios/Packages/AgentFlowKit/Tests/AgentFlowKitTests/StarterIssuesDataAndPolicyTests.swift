@@ -211,6 +211,61 @@ final class StarterIssuesDataAndPolicyTests: XCTestCase {
         return (response, Data(body.utf8))
     }
 
+    func testNonOkListStatusesForceEmptyItemsAndUnknownStatusFailsClosed() async throws {
+        let profile = makeProfile()
+        let api = makeClient()
+        let store = try await makeStore(profile: profile, apiClient: api)
+        let repo = LiveStarterIssuesRepository(api: api, profileStore: store)
+
+        for statusWire in ["stale", "unlinked", "sync_failed", "never_synced"] {
+            let payload = """
+            {
+              "status": "\(statusWire)",
+              "repo": "chonamdoo/agentflow-desk",
+              "syncedAt": "2026-12-13T10:00:00Z",
+              "staleAfterSec": 900,
+              "items": [
+                {
+                  "repo": "chonamdoo/agentflow-desk",
+                  "number": 42,
+                  "title": "Must not leak when not ok",
+                  "state": "open",
+                  "reasonKind": "linked_open",
+                  "lastActivityAt": "2026-12-13T10:00:00Z",
+                  "latestSessionId": null,
+                  "latestSessionTitle": null,
+                  "linkedSessionCount": 1,
+                  "linkSource": "session"
+                }
+              ]
+            }
+            """
+            StarterIssuesStubURLProtocol.configure { request in
+                Self.jsonResponse(request, status: 200, body: payload)
+            }
+            let result = try await repo.fetchStarterIssues(projectId: "proj-1", limit: 3)
+            XCTAssertEqual(result.status.rawValue, statusWire)
+            XCTAssertTrue(result.items.isEmpty)
+        }
+
+        StarterIssuesStubURLProtocol.configure { request in
+            Self.jsonResponse(
+                request,
+                status: 200,
+                body: #"{"status":"future_unknown","repo":null,"syncedAt":null,"staleAfterSec":900,"items":[]}"#
+            )
+        }
+        do {
+            _ = try await repo.fetchStarterIssues(projectId: "proj-1", limit: 3)
+            XCTFail("Unknown status must fail closed")
+        } catch let error as DomainError {
+            if case .networkFailure = error {
+            } else {
+                XCTFail("Expected decode failure, got \(error)")
+            }
+        }
+    }
+
     func testPreSendRevalidationHandlesValidClosed409403401AndPreservesDraft() async throws {
         let profile = makeProfile(id: "host-1")
         let api = makeClient()
@@ -402,6 +457,37 @@ final class StarterIssuesDataAndPolicyTests: XCTestCase {
         )
         XCTAssertTrue(readResult.isSendAllowed)
         XCTAssertEqual(StarterIssuesStubURLProtocol.recorded().first?.query, "repo=chonamdoo/agentflow-desk")
+    }
+
+    func testUnsupportedCapabilityOr404DoesNotFallbackToGithubIssues() async throws {
+        let profile = makeProfile()
+        let api = makeClient()
+        let store = try await makeStore(profile: profile, apiClient: api)
+        let repo = LiveStarterIssuesRepository(api: api, profileStore: store)
+
+        XCTAssertFalse(StarterIssuesDraftPolicy.isCapabilitySupported(schema: nil, capabilityState: "available"))
+        XCTAssertFalse(StarterIssuesDraftPolicy.isCapabilitySupported(schema: 2, capabilityState: "available"))
+        XCTAssertFalse(StarterIssuesDraftPolicy.isCapabilitySupported(schema: 1, capabilityState: "disabled"))
+        XCTAssertTrue(StarterIssuesDraftPolicy.isCapabilitySupported(schema: 1, capabilityState: "available"))
+
+        for (status, body) in [
+            (404, #"{"error":{"code":"not_found","message":"Not found"}}"#),
+            (501, #"{"error":{"code":"not_implemented","message":"Not implemented"}}"#),
+            (503, #"{"error":{"code":"capability_unavailable","message":"Disabled"}}"#),
+        ] {
+            StarterIssuesStubURLProtocol.configure { request in
+                Self.jsonResponse(request, status: status, body: body)
+            }
+            do {
+                _ = try await repo.fetchStarterIssues(projectId: "proj-1", limit: 3)
+                XCTFail("Expected error for HTTP \(status)")
+            } catch let error as DomainError {
+                XCTAssertEqual(StarterIssuesDraftPolicy.classifyError(error, forSend: false), .unsupported)
+            }
+            let paths = StarterIssuesStubURLProtocol.recorded().map(\.path)
+            XCTAssertEqual(paths, ["/api/projects/proj-1/starter-issues"])
+            XCTAssertFalse(paths.contains(where: { $0.contains("/github/issues") }))
+        }
     }
 
     func testDraftOnlyPolicyNeverAutoSendsAndNeverOverwritesExistingDraftOrAttachments() {
