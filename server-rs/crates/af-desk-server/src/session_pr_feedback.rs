@@ -203,7 +203,7 @@ fn parse_retry_after_secs(message: &str) -> u64 {
     DEFAULT_RATE_LIMIT_RETRY_AFTER_SECS
 }
 
-fn map_gh_error(err: PortError) -> PrFeedbackFetchError {
+pub(crate) fn map_gh_error(err: PortError) -> PrFeedbackFetchError {
     match err {
         PortError::NotFound(msg) => PrFeedbackFetchError::NotFound(msg),
         PortError::TimedOut(msg) | PortError::Io(msg) => PrFeedbackFetchError::Transient(msg),
@@ -489,7 +489,7 @@ pub(crate) struct PrFeedbackPollerState {
     pr_locks: Mutex<PrLockMap>,
 }
 
-fn global_pr_feedback_poller_state() -> &'static Arc<Mutex<PrFeedbackPollerState>> {
+pub(crate) fn global_pr_feedback_poller_state() -> &'static Arc<Mutex<PrFeedbackPollerState>> {
     static STATE: std::sync::OnceLock<Arc<Mutex<PrFeedbackPollerState>>> =
         std::sync::OnceLock::new();
     STATE.get_or_init(|| Arc::new(Mutex::new(PrFeedbackPollerState::default())))
@@ -2073,7 +2073,6 @@ pub(crate) fn spawn_session_pr_feedback_poller(
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::process::Command;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -2152,7 +2151,7 @@ mod tests {
     fn init_git_repo(dir: &Path, origin_url: &str, branch: &str) -> String {
         fs::create_dir_all(dir).expect("mkdir repo");
         let run = |args: &[&str]| {
-            let out = Command::new("git")
+            let out = crate::git_env::git_std_command()
                 .current_dir(dir)
                 .args(args)
                 .env("GIT_CONFIG_GLOBAL", "/dev/null")

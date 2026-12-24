@@ -1,10 +1,11 @@
+mod incident_inputs;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::Path;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock};
 
 use af_desk_db::write::{new_uuid, now_iso, write_json_atomic};
-use af_desk_db::{DbError, DeskDb};
 use af_redact::{
     SecretVerdict, inspect_text_for_persistence, is_sensitive_json_key,
     redact_sensitive_text_untruncated, redact_text_secrets_untruncated_json, sha256_hex,
@@ -17,13 +18,19 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use super::cli::{is_canonical_uuid_str, is_diagnostic_user_input_key, sanitize_diagnostic_str};
-use crate::approved_recall::RecallProjectScope;
 use crate::boot_hold::boot_hold_response;
 use crate::config::HostMode;
-use crate::features::read_api::registry::Registry;
-use crate::mobile_project_scope::ForeignOwners;
+#[cfg(test)]
+use crate::incident_store::empty_incidents_store;
+use crate::incident_store::{
+    INCIDENT_ID_KEYS, default_schema_1, foreign_incident_ids, incident_entry_id,
+    incident_publish_supported, load_incidents_store_strict, non_empty_json_str,
+};
+pub use crate::incident_store::{
+    IncidentDispatchLedger, IncidentDispatchRecord, IncidentHttpError, IncidentPublishConfig,
+    TargetPublishConfig,
+};
 use crate::oncall_repro::{is_oncall_repro_disabled, is_owner_approval_actor};
-use crate::routes_batch1::run_db;
 use crate::routes_batch2::Batch2Context;
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 
@@ -39,24 +46,7 @@ const MAX_DELIVERY_KEYS: usize = 512;
 const MAX_APPROVALS: usize = 256;
 const MAX_SIGNALS_LEDGER: usize = 512;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct IncidentHttpError {
-    pub status: StatusCode,
-    pub code: &'static str,
-    pub message: String,
-    pub extra: Option<Value>,
-}
-
 impl IncidentHttpError {
-    fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
-        Self {
-            status,
-            code,
-            message: message.into(),
-            extra: None,
-        }
-    }
-
     fn with_extra(
         status: StatusCode,
         code: &'static str,
@@ -550,45 +540,6 @@ impl IncidentTrackingRecord {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TargetPublishConfig {
-    pub enabled: bool,
-    pub writer_id: String,
-    #[serde(default)]
-    pub authoritative_state_root: String,
-    #[serde(default)]
-    pub writer_registry_dir: Option<String>,
-    #[serde(default)]
-    pub allowed_fields: Vec<String>,
-    #[serde(default = "default_max_pending_queue")]
-    pub max_pending_queue: u64,
-    #[serde(default = "default_min_comment_interval")]
-    pub min_comment_interval_secs: u64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct IncidentPublishConfig {
-    #[serde(default = "default_schema_1")]
-    pub schema: u32,
-    #[serde(default)]
-    pub enabled: bool,
-    #[serde(default)]
-    pub unattended_updates_enabled: bool,
-    #[serde(default)]
-    pub targets: BTreeMap<String, TargetPublishConfig>,
-}
-
-impl Default for IncidentPublishConfig {
-    fn default() -> Self {
-        Self {
-            schema: 1,
-            enabled: false,
-            unattended_updates_enabled: false,
-            targets: BTreeMap::new(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IncidentApprovalRecord {
     #[serde(default = "default_schema_1")]
     pub schema: u32,
@@ -606,56 +557,6 @@ pub struct IncidentApprovalRecord {
     pub used: bool,
     #[serde(default)]
     pub draft_body_snapshot: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct IncidentDispatchRecord {
-    pub request_marker: String,
-    pub delivery_key: String,
-    pub target_repo: String,
-    pub draft_id: String,
-    #[serde(default)]
-    pub fingerprint: String,
-    pub approval_id: String,
-    pub action: String,
-    #[serde(default)]
-    pub issue_number: Option<u64>,
-    #[serde(default)]
-    pub occurrence_ids: Vec<String>,
-    pub state: Value,
-    pub body_sha256: String,
-    pub external_requests_sent: u64,
-    pub created_at: String,
-    pub updated_at: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct IncidentDispatchLedger {
-    #[serde(default = "default_schema_1")]
-    pub schema: u32,
-    #[serde(default)]
-    pub records: Vec<IncidentDispatchRecord>,
-    #[serde(default)]
-    pub delivery_keys: BTreeMap<String, String>,
-    #[serde(default)]
-    pub dropped_count: u64,
-    #[serde(default)]
-    pub error_counts: BTreeMap<String, u64>,
-    #[serde(default)]
-    pub total_external_requests_sent: u64,
-}
-
-impl Default for IncidentDispatchLedger {
-    fn default() -> Self {
-        Self {
-            schema: 1,
-            records: Vec::new(),
-            delivery_keys: BTreeMap::new(),
-            dropped_count: 0,
-            error_counts: BTreeMap::new(),
-            total_external_requests_sent: 0,
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -703,24 +604,6 @@ fn default_approval_policy_ref() -> String {
 
 fn default_true() -> bool {
     true
-}
-
-fn default_schema_1() -> u32 {
-    1
-}
-
-fn default_max_pending_queue() -> u64 {
-    32
-}
-
-fn default_min_comment_interval() -> u64 {
-    300
-}
-
-fn non_empty_json_str(val: Option<&Value>) -> Option<&str> {
-    val.and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
 }
 
 fn is_valid_incident_id(raw: &str) -> bool {
@@ -910,15 +793,6 @@ fn is_readonly_actor(actor: &str) -> bool {
     lower.contains("readonly") || lower.starts_with("mobile:readonly")
 }
 
-const INCIDENT_ID_KEYS: [&str; 6] = [
-    "id",
-    "draftId",
-    "draft_id",
-    "incidentId",
-    "incident_id",
-    "targetId",
-];
-
 fn parse_safe_incident_id(raw: &str, install_token: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed == "[REDACTED]" {
@@ -1039,15 +913,6 @@ fn scrub_install_token_in_value(value: &mut Value, install_token: &str) {
         }
         _ => {}
     }
-}
-
-fn incident_entry_id(val: &Value) -> Option<&str> {
-    for key in INCIDENT_ID_KEYS {
-        if let Some(id) = non_empty_json_str(val.get(key)) {
-            return Some(id);
-        }
-    }
-    None
 }
 
 fn merge_incident_data(existing_record: Option<&Value>, body: &Value) -> Value {
@@ -1347,79 +1212,6 @@ fn upsert_incident_list_entry(incidents: &mut Vec<Value>, id: &str, record: &Val
     }
 }
 
-fn incident_publish_supported() -> bool {
-    matches!(
-        crate::capability::misc::AF_INCIDENT_PUBLISH_STATE,
-        crate::capability::State::Available
-    )
-}
-
-fn normalize_incidents_store(mut val: Value) -> Value {
-    let Some(obj) = val.as_object_mut() else {
-        return empty_incidents_store();
-    };
-    if !obj.get("drafts").is_some_and(Value::is_object) {
-        obj.insert("drafts".to_string(), json!({}));
-    }
-    if !obj.get("incidents").is_some_and(Value::is_array) {
-        obj.insert("incidents".to_string(), json!([]));
-    }
-    if !obj.get("tracking").is_some_and(Value::is_object) {
-        obj.insert("tracking".to_string(), json!({}));
-    }
-    if !obj.get("approvals").is_some_and(Value::is_object) {
-        obj.insert("approvals".to_string(), json!({}));
-    }
-    if !obj.get("publishConfig").is_some_and(Value::is_object) {
-        obj.insert(
-            "publishConfig".to_string(),
-            serde_json::to_value(IncidentPublishConfig::default()).unwrap_or_else(|_| json!({})),
-        );
-    }
-    if !obj.get("dispatchLedger").is_some_and(Value::is_object) {
-        obj.insert(
-            "dispatchLedger".to_string(),
-            serde_json::to_value(IncidentDispatchLedger::default()).unwrap_or_else(|_| json!({})),
-        );
-    }
-    if !obj.get("signalsLedger").is_some_and(Value::is_object) {
-        obj.insert("signalsLedger".to_string(), json!({}));
-    }
-    obj.insert(
-        "publishSupported".to_string(),
-        json!(incident_publish_supported()),
-    );
-    let draft_entries: Vec<(String, Value)> = obj
-        .get("drafts")
-        .and_then(Value::as_object)
-        .map(|drafts| drafts.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
-        .unwrap_or_default();
-    if let Some(incidents) = obj.get_mut("incidents").and_then(Value::as_array_mut) {
-        for (draft_id, draft_val) in draft_entries {
-            if !incidents
-                .iter()
-                .any(|item| incident_entry_id(item) == Some(draft_id.as_str()))
-            {
-                incidents.push(draft_val);
-            }
-        }
-    }
-    val
-}
-
-fn empty_incidents_store() -> Value {
-    json!({
-        "incidents": [],
-        "drafts": {},
-        "tracking": {},
-        "approvals": {},
-        "publishConfig": IncidentPublishConfig::default(),
-        "dispatchLedger": IncidentDispatchLedger::default(),
-        "signalsLedger": {},
-        "publishSupported": incident_publish_supported(),
-    })
-}
-
 fn read_json_object_file_strict(
     path: &Path,
     error_code: &'static str,
@@ -1451,82 +1243,9 @@ fn read_json_object_file_strict(
     }
 }
 
-pub(crate) fn load_incidents_store_strict(data_dir: &Path) -> Result<Value, IncidentHttpError> {
-    let path = data_dir.join("af-incidents.json");
-    match fs::read_to_string(&path) {
-        Ok(raw) => {
-            let val = serde_json::from_str::<Value>(&raw).map_err(|err| {
-                IncidentHttpError::new(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "incidents_store_corrupt",
-                    format!("Corrupt incidents store JSON: {err}"),
-                )
-            })?;
-            if !val.is_object() {
-                return Err(IncidentHttpError::new(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "incidents_store_corrupt",
-                    "Incidents store root must be a JSON object",
-                ));
-            }
-            Ok(normalize_incidents_store(val))
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(empty_incidents_store()),
-        Err(err) => Err(IncidentHttpError::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "incidents_store_read_failed",
-            format!("Failed to read incidents store: {err}"),
-        )),
-    }
-}
-
 #[cfg(test)]
 pub(crate) fn read_incidents_store(data_dir: &Path) -> Value {
     load_incidents_store_strict(data_dir).unwrap_or_else(|_| empty_incidents_store())
-}
-
-pub(crate) async fn foreign_incident_ids(
-    db: &Arc<DeskDb>,
-    scope: RecallProjectScope,
-    store: Value,
-) -> Result<BTreeSet<String>, IncidentHttpError> {
-    if !scope.is_restricted() {
-        return Ok(BTreeSet::new());
-    }
-    run_db(db, move |db| {
-        let aliases = Registry::aliases(db)?;
-        incidents_naming_foreign_owner(&ForeignOwners::new(db, &aliases, &scope), &store)
-    })
-    .await
-    .map_err(|err| {
-        IncidentHttpError::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "incidents_scope_check_failed",
-            format!("Failed to check the incident projects: {err}"),
-        )
-    })
-}
-
-fn incidents_naming_foreign_owner(
-    owners: &ForeignOwners<'_>,
-    store: &Value,
-) -> Result<BTreeSet<String>, DbError> {
-    let mut ids = BTreeSet::new();
-    for section in ["drafts", "tracking"] {
-        for (id, record) in store[section].as_object().into_iter().flatten() {
-            if owners.named_in(record)? {
-                ids.insert(id.clone());
-            }
-        }
-    }
-    for record in store["incidents"].as_array().into_iter().flatten() {
-        if let Some(id) = incident_entry_id(record)
-            && owners.named_in(record)?
-        {
-            ids.insert(id.to_string());
-        }
-    }
-    Ok(ids)
 }
 
 fn remove_incidents(store: &mut Value, ids: &BTreeSet<String>) {
@@ -3548,6 +3267,10 @@ fn execute_incident_action_inner(
         ));
     }
 
+    incident_inputs::check_action(action, body)?;
+    let named = incident_inputs::with_owner_repo(action, body);
+    let body = &named;
+
     let mut tracking = load_tracking_record(&store, &id, &now);
 
     match action {
@@ -3693,6 +3416,7 @@ fn execute_incident_action_inner(
                 &mut approvals,
                 &now,
             )?;
+            incident_inputs::check_tracking(body)?;
             let record = build_incident_record(
                 &id,
                 action,

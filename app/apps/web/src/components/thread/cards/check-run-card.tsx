@@ -30,7 +30,7 @@ const look: Record<CheckStatus, { icon: typeof CircleCheck; tone: string }> = {
 
 /** One check: its status, command and duration; its output opens below it. */
 function CheckRow({ check }: { check: CheckResult }) {
-  const { t } = useI18n();
+  const { lang, t } = useI18n();
   const [open, setOpen] = useState(false);
   const l = look[check.status];
   const output = check.output?.trim();
@@ -58,7 +58,7 @@ function CheckRow({ check }: { check: CheckResult }) {
         {detail && <span className="shrink-0 text-status-failed">{detail}</span>}
         {check.durationMs !== undefined && (
           <span className="shrink-0 tabular-nums text-muted-foreground">
-            {duration(check.durationMs)}
+            {duration(check.durationMs, lang)}
           </span>
         )}
         {output && (

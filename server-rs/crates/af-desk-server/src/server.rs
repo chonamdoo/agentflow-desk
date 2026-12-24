@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, ready};
 use std::time::{Duration, Instant};
 
-use af_desk_db::DeskDb;
+use af_desk_db::{DeskDb, InboxItemRecord};
 use bytes::{Buf, Bytes};
 use futures_util::{FutureExt, StreamExt};
 use http::header::{
@@ -52,6 +52,8 @@ use crate::factory::ports::SystemClock;
 use crate::features::af_cli::attach::{AfAttachConfig, AfAttachSupervisor};
 use crate::features::af_cli::attach_inbox::{AfAttachRead, spawn_af_inbox_broadcaster};
 use crate::features::af_cli::cli_capabilities::AfCliCapabilityProbe;
+use crate::features::af_cli::periodic_reconcile::PeriodicReconcile;
+use crate::features::af_cli::pr_observer::{PrObserver, spawn_pr_observer};
 use crate::features::af_cli::projector::{
     AfProjector, refresh_projection_once_for_publish_startup,
 };
@@ -172,6 +174,7 @@ pub struct ServerState {
     pub skills_sync: Option<Arc<af_skills_sync::SkillsSync>>,
     pub af_attach: Option<Arc<AfAttachSupervisor>>,
     pub af_projector: Option<Arc<AfProjector>>,
+    pr_notices: watch::Sender<Vec<InboxItemRecord>>,
     pub(crate) af_cli_probe: Arc<AfCliCapabilityProbe>,
     pub factory_supervisor: Option<Arc<FactorySupervisor>>,
     pub power_gate: Arc<crate::power_gate::PowerGate>,
@@ -208,6 +211,7 @@ impl ServerState {
         Arc::new(AfAttachRead::new(
             self.af_attach.clone(),
             self.data_dir.clone(),
+            self.pr_notices.subscribe(),
         ))
     }
 
@@ -276,7 +280,19 @@ impl ServerState {
         .await?;
         state.init_af_attach(Some(AfAttachConfig::default()));
         state.init_factory_supervisor(None);
+        state.spawn_periodic_reconcile();
         Ok(state)
+    }
+
+    fn spawn_periodic_reconcile(&self) {
+        let Some(dir) = self.data_dir.as_ref() else {
+            return;
+        };
+        if self.config.headless_host || self.config.legacy_upstream.is_some() {
+            return;
+        }
+        PeriodicReconcile::new(dir.clone(), self.publish_credential.clone())
+            .spawn(self.shutdown_tx.subscribe());
     }
 
     #[cfg(feature = "skills-sync")]
@@ -405,6 +421,7 @@ impl ServerState {
             self.shutdown_tx.subscribe(),
             attach_cfg,
             self.db.clone(),
+            Some(self.batch3_state.orchestration().clone()),
         );
         supervisor.spawn_loop();
         if let Some(db) = self.db.clone() {
@@ -413,6 +430,7 @@ impl ServerState {
                 dir.clone(),
                 db,
                 Arc::clone(&self.batch4_state),
+                self.pr_notices.subscribe(),
                 self.shutdown_tx.subscribe(),
             );
         }
@@ -465,6 +483,13 @@ impl ServerState {
                         config.migrations_dir.as_deref(),
                     )?;
                 }
+                if matches!(config.host_mode, HostMode::Normal | HostMode::BootHold)
+                    && config.legacy_upstream.is_none()
+                    && let Err(err) =
+                        af_desk_db::ProjectionWriter::for_data_dir(dir).recover_interrupted_write()
+                {
+                    eprintln!("Projection database recovery warning: {err}");
+                }
                 if config.host_mode == HostMode::Normal
                     && config.legacy_upstream.is_none()
                     && db_path.is_file()
@@ -495,6 +520,9 @@ impl ServerState {
                 }
                 let migrations_dir = config.migrations_dir.clone();
                 let mut opened = DeskDb::open(&db_path, migrations_dir.as_deref())?;
+                opened.set_protected_login_dirs(
+                    crate::policy_shadow::collect_protected_login_dirs_with_home,
+                );
                 if config.legacy_upstream.is_none() {
                     opened.start_personal_drafts();
                     opened.recover_pm_swarm_slices_on_restart()?;
@@ -1011,6 +1039,20 @@ impl ServerState {
                     shutdown_tx.subscribe(),
                 );
             }
+            if startup_plan.allows(StartupStep::SpawnLimitResumeLoop)
+                && let Some(resume_db) = &db
+            {
+                executed_startup_steps.push(StartupStep::SpawnLimitResumeLoop);
+                crate::limit_resume::spawn_limit_resume_loop(
+                    crate::automation_engine::AutomationRuntime {
+                        db: Arc::clone(resume_db),
+                        state: Arc::clone(&batch3_state),
+                        realtime: Arc::clone(&batch4_state),
+                        data_dir: dir.clone(),
+                    },
+                    shutdown_tx.subscribe(),
+                );
+            }
             if startup_plan.allows(StartupStep::SpawnStorageMaintenance)
                 && std::env::var("AFDESK_DISABLE_STORAGE_MAINTENANCE").as_deref() != Ok("1")
                 && let Some(maint_db) = &db
@@ -1103,6 +1145,7 @@ impl ServerState {
             skills_sync,
             af_attach: None,
             af_projector,
+            pr_notices: watch::Sender::new(Vec::new()),
             af_cli_probe,
             factory_supervisor: None,
             power_gate,
@@ -1122,6 +1165,19 @@ impl ServerState {
         Self::spawn_tailscale_desired_restore(state);
         if let Some(projector) = &state.af_projector {
             projector.start();
+        }
+        if let (Some(projector), Some(dir)) = (&state.af_projector, &state.data_dir) {
+            spawn_pr_observer(
+                PrObserver::new(
+                    dir.clone(),
+                    GhCli::new(),
+                    state.publish_credential.clone(),
+                    state.pr_notices.clone(),
+                ),
+                Arc::clone(projector),
+                state.host_state.mode_handle(),
+                state.shutdown_tx.subscribe(),
+            );
         }
         state.af_cli_probe.spawn_refresh();
         Ok(())
@@ -1537,6 +1593,11 @@ impl RunningServer {
     }
 
     #[cfg(any(test, feature = "test-support"))]
+    pub fn notify_limit_resume_loop(&self) {
+        self.state.batch3_state.limit_resume_notify.notify_one();
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
     pub fn notify_webhook_wake_worker(&self) {
         self.state.batch3_state.webhook_wake_notify.notify_one();
     }
@@ -1609,6 +1670,18 @@ impl RunningServer {
     /// Configures an in-process tool approval timeout override for isolated test runs.
     pub fn set_test_tool_approval_ttl(&self, ttl: Option<Duration>) {
         self.state.batch3_state.tool_approvals.set_ttl_override(ttl);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn hold_test_session_lock(
+        &self,
+        session_id: &str,
+    ) -> tokio::sync::OwnedMutexGuard<()> {
+        self.state
+            .batch3_state
+            .session_lock(session_id)
+            .lock_owned()
+            .await
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -2071,6 +2144,27 @@ pub async fn spawn_server_with_isolated_discovery(
         SpawnServerExtras {
             isolated_discovery: Some((home, bin_dir, disable_live_discovery)),
             af_attach_config: Some(AfAttachConfig::default()),
+            disable_af_projector: true,
+            ..SpawnServerExtras::default()
+        },
+    )
+    .await
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub async fn spawn_isolated_server_with_attach_config(
+    config: Config,
+    home: PathBuf,
+    bin_dir: PathBuf,
+    af_attach_config: AfAttachConfig,
+) -> Result<RunningServer, Box<dyn std::error::Error + Send + Sync>> {
+    spawn_server_inner(
+        config,
+        None,
+        default_trust_anchors(),
+        SpawnServerExtras {
+            isolated_discovery: Some((home, bin_dir, true)),
+            af_attach_config: Some(af_attach_config),
             disable_af_projector: true,
             ..SpawnServerExtras::default()
         },
@@ -4090,8 +4184,15 @@ async fn dispatch_and_apply_lifecycle(
 ) -> Result<Response<BoxBody>, std::io::Error> {
     let is_resume_call = args.is_resume_call;
     let is_shutdown_call = args.is_shutdown_call;
-    let resp =
-        crate::auth::enforce_cors_credentials_guard(dispatch_authenticated(args, state).await?);
+    let dispatched = if crate::phone_send::is_send_execute(&args.parts.method, &args.decoded_path) {
+        let state = Arc::clone(state);
+        tokio::spawn(async move { dispatch_authenticated(args, &state).await })
+            .await
+            .map_err(std::io::Error::other)??
+    } else {
+        dispatch_authenticated(args, state).await?
+    };
+    let resp = crate::auth::enforce_cors_credentials_guard(dispatched);
     let status_is_ok = resp.status() == StatusCode::OK;
     let resume_succeeded = is_resume_call && status_is_ok;
     let shutdown_triggered = resume_succeeded || (is_shutdown_call && status_is_ok);
@@ -4218,6 +4319,7 @@ async fn dispatch_authenticated(
             handler_bearer: bearer_token(&args.parts),
             db: state.db.as_ref(),
             b2: &state.batch2_state,
+            data_dir: state.data_dir.as_deref(),
             starts_held: is_boot_hold_blocked(
                 state,
                 &args.parts.method,

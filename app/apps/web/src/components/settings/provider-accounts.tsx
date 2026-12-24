@@ -967,12 +967,12 @@ export function ProviderAccountsSettings({
               )}
             </SettingRow>
             <SettingRow
-              label="모바일 계정 전환 허용"
-              help="페어링된 모바일(mobile:standard)이 허용된 프로젝트에서 새 대화 계정을 수동으로 고를 수 있게 합니다. 읽기 전용 기기(mobile:readonly)는 켜져 있어도 항상 차단됩니다."
+              label="휴대폰에서 계정 바꾸기"
+              help="연결한 휴대폰에서도 대화에 쓸 계정을 고를 수 있어요. 휴대폰에 허용한 프로젝트에서만 되고, 읽기 전용으로 연결한 휴대폰에서는 안 돼요."
             >
               <Switch
                 checked={allowMobileSwitch}
-                aria-label="모바일 계정 전환 허용"
+                aria-label="휴대폰에서 계정 바꾸기"
                 data-testid="mobile-account-switch-toggle"
                 onCheckedChange={(checked) =>
                   updateSettings({ mobile: { allowConversationAccountSwitch: checked } })
@@ -985,7 +985,7 @@ export function ProviderAccountsSettings({
 
           <SettingsSection
             title="서비스별 연결 계정"
-            description="각 서비스의 계정을 수동으로 선택합니다. 구독 한도에 도달해도 다른 계정으로 자동 전환하지 않습니다."
+            description="다른 계정이나 유료 API로 저절로 바꾸지 않아요. 바꿀 계정은 직접 골라요."
           >
             <div className="space-y-[var(--s4u)] p-[var(--s4u)]">
               <p className="text-xs text-muted-foreground">

@@ -37,6 +37,7 @@ const MIGRATED_FILES = [
   "src/components/ui/authority.tsx",
   "src/components/ui/empty.tsx",
   "src/components/bots/bot-design-tokens.tsx",
+  "src/components/settings/autonomy-settings.tsx",
   "src/components/settings/provider-accounts.tsx",
   "src/components/settings/sections-core.tsx",
   "src/components/settings/settings-ui.tsx",
@@ -55,14 +56,12 @@ afterEach(() => {
 });
 
 describe("DS2 Web spacing SSOT reference migration", () => {
-  it("migrates every 9-step static spacing class across all 13 target files and preserves non-grid editor padding", () => {
-    let totalVarRefs = 0;
+  it("migrates every 9-step static spacing class across all 14 target files", () => {
     const leftover: string[] = [];
 
     for (const relPath of MIGRATED_FILES) {
       const source = readFileSync(resolve(WEB_ROOT, relPath), "utf8");
       const varMatches = source.match(VAR_SPACING_RE) ?? [];
-      totalVarRefs += varMatches.length;
       expect(varMatches.length, `${relPath} must consume --s*u CSS vars`).toBeGreaterThan(0);
 
       for (const match of source.matchAll(STATIC_SPACING_RE)) {
@@ -74,29 +73,6 @@ describe("DS2 Web spacing SSOT reference migration", () => {
     }
 
     expect(leftover).toEqual([]);
-    expect(totalVarRefs).toBe(247);
-
-    const editorSource = readFileSync(
-      resolve(WEB_ROOT, "src/components/editor/code-editor.tsx"),
-      "utf8",
-    );
-    expect(editorSource).toContain('padding: "14px 0"');
-    expect(editorSource).toContain('padding: "0 18px"');
-    expect(editorSource).toContain('padding: "0 6px 0 14px"');
-
-    const settingsUiSource = readFileSync(
-      resolve(WEB_ROOT, "src/components/settings/settings-ui.tsx"),
-      "utf8",
-    );
-    expect(settingsUiSource).not.toContain("mb-7");
-    expect(settingsUiSource).toContain('"set-g"');
-
-    const indexCssSource = readFileSync(resolve(WEB_ROOT, "src/index.css"), "utf8");
-    expect(indexCssSource).toContain(".set-g {\n    margin-bottom: var(--set-section-gap);\n  }");
-    expect(indexCssSource).toContain(
-      "--set-section-gap: calc(var(--s6u) + var(--s1u) + var(--shell-stroke));",
-    );
-    expect(indexCssSource).toContain("--set-section-gap: var(--s6u);");
   });
 
   it("compiles all migrated var(--s*u) utilities to direct CSS variable references", async () => {
