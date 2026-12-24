@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { sweepProcesses } from "./process-sweep";
+import { blockProviderClis, serverProviderClis } from "./provider-cli-block";
 
 export interface E2eServer {
   url: string;
@@ -120,7 +121,11 @@ exec ${script} "$@"
     XDG_STATE_HOME: join(base, "xdg", "state"),
     XDG_CACHE_HOME: join(base, "xdg", "cache"),
   };
-  const env = opts.env ? opts.env(base, baseEnv) : baseEnv;
+  const env = blockProviderClis(
+    base,
+    opts.env ? opts.env(base, baseEnv) : baseEnv,
+    serverProviderClis(),
+  );
   const repo = makeTempRepo(base, seamBin ? env : undefined);
   async function boot(port: string) {
     const child: ChildProcess = spawn(
