@@ -56,7 +56,7 @@ export function ServerDeploymentSection() {
 
 function DeploymentRows() {
   const client = useClient();
-  const { t } = useI18n();
+  const { t, lang } = useI18n();
   const query = useQuery({
     queryKey: ["server-deployment"],
     queryFn: () => fetchServerDeployment(client.updates),
@@ -139,7 +139,7 @@ function DeploymentRows() {
       {deployment.finishedAt === null ? null : (
         <SettingRow label={t("settings.deployment.finishedAt")}>
           <time dateTime={deployment.finishedAt} className="t-ui ink3 tabular-nums">
-            {formatAt(deployment.finishedAt)}
+            {formatAt(deployment.finishedAt, lang)}
           </time>
         </SettingRow>
       )}
