@@ -6138,6 +6138,7 @@ mod file_stream_tests {
             cwd: std::env::temp_dir(),
             sandbox_host: crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext::default(),
             clear_inherited_env: false,
+            project_ci_env: false,
             test_exec_env: None,
         };
         for (record, exit, expected) in [
@@ -9369,7 +9370,10 @@ pub fn spawn_session_turn_with_provenance(
         );
         let cli = match ProviderCli::resolve(&state, provider, &data_dir, Path::new(&preferred_cwd))
         {
-            Ok(cli) => cli,
+            Ok(cli) => {
+                cli.with_project_ci_env(&db, session.project_id.as_deref())
+                    .await
+            }
             Err(error) => {
                 let session_lock = state.session_lock(&session.id);
                 let _session_guard = session_lock.lock().await;
@@ -13794,6 +13798,7 @@ printf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\
             cwd: dir.clone(),
             sandbox_host: crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext::default(),
             clear_inherited_env: false,
+            project_ci_env: false,
             test_exec_env: None,
         };
         let empty_instructions = crate::providers::TurnInstructions::empty();
@@ -13887,6 +13892,7 @@ printf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\
             cwd: dir.clone(),
             sandbox_host: crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext::default(),
             clear_inherited_env: false,
+            project_ci_env: false,
             test_exec_env: None,
         };
         let empty_instructions = crate::providers::TurnInstructions::empty();
@@ -14027,6 +14033,7 @@ done
             cwd: dir.clone(),
             sandbox_host: crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext::default(),
             clear_inherited_env: false,
+            project_ci_env: false,
             test_exec_env: None,
         };
         let mut account_env = crate::providers::AccountRuntimeEnv::default();
@@ -14168,6 +14175,7 @@ done
                 ..Default::default()
             },
             clear_inherited_env: false,
+            project_ci_env: false,
             test_exec_env: None,
         };
         let empty_instructions = crate::providers::TurnInstructions::empty();
@@ -15545,6 +15553,7 @@ exit 0\n",
             cwd: dir.clone(),
             sandbox_host: crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext::default(),
             clear_inherited_env: false,
+            project_ci_env: false,
             test_exec_env: None,
         };
         let empty_instructions = crate::providers::TurnInstructions::empty();
@@ -19280,6 +19289,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             cwd: dir.clone(),
             sandbox_host: crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext::default(),
             clear_inherited_env: false,
+            project_ci_env: false,
             test_exec_env: None,
         };
         let trace = InvocationTrace::root();
@@ -20567,6 +20577,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             cwd: dir.clone(),
             sandbox_host: crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext::default(),
             clear_inherited_env: false,
+            project_ci_env: false,
             test_exec_env: None,
         };
         let trace = InvocationTrace::root();
@@ -21723,6 +21734,7 @@ sys.stdout.flush()
             cwd: work_dir.clone(),
             sandbox_host: crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext::default(),
             clear_inherited_env: false,
+            project_ci_env: false,
             test_exec_env: None,
         };
         let trace = InvocationTrace::root();

@@ -653,6 +653,8 @@ function ScopedBotsPage({
                     autonomyLevel: nextItem.autonomyLevel,
                     writeMode: nextItem.writeMode ?? existing.writeMode ?? "read_only",
                     effectiveWriteScope: nextItem.effectiveWriteScope,
+                    answer: nextItem.answer,
+                    modelLabel: nextItem.answer ? nextItem.modelLabel : existing.modelLabel,
                     soulSha256: nextItem.soulSha256 || existing.soulSha256,
                   }
                 : nextItem;

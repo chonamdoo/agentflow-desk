@@ -14,6 +14,8 @@ pub mod automations_catalog;
 pub(crate) mod blocking_db;
 pub mod body_limit;
 pub mod boot_hold;
+mod bot_account_gate;
+mod bot_answer;
 pub mod bot_chat_runner;
 pub mod bot_write_scope;
 pub(crate) mod budget_alerts;

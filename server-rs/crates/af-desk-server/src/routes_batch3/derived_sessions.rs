@@ -1234,7 +1234,7 @@ async fn run_handoff_or_review(
         ) {
             return Err(DbError::Conflict {
                 code: crate::providers::CAPABILITY_UNAVAILABLE_CODE,
-                message: crate::providers::AGY_READ_ONLY_UNAVAILABLE_MESSAGE.to_string(),
+                message: crate::providers::agy_read_only_unavailable_message(),
             });
         }
         let write_targets = crate::policy_shadow::resolve_session_body_write_targets_on_db(
@@ -1558,7 +1558,7 @@ async fn run_handoff_or_review(
         ) {
             return Err(DbError::Conflict {
                 code: crate::providers::CAPABILITY_UNAVAILABLE_CODE,
-                message: crate::providers::AGY_READ_ONLY_UNAVAILABLE_MESSAGE.to_string(),
+                message: crate::providers::agy_read_only_unavailable_message(),
             });
         }
         let derived_attended = derived_autonomy.attended;

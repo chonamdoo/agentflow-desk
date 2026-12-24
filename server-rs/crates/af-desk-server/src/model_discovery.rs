@@ -1041,6 +1041,7 @@ impl ModelDiscoveryCache {
                     "fork": false,
                     "images": false,
                     "planMode": false,
+                    "compact": true,
                     "readOnly": crate::providers::read_only_supported(Some(data_dir), provider),
                     "reasoningEffort": desc.models.reasoning_effort,
                     "oneShot": desc.capabilities.text_only_one_shot,
