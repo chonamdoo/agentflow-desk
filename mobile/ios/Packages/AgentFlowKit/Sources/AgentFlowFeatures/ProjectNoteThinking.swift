@@ -61,9 +61,19 @@ final class ProjectNoteThinking {
         }
     }
 
+    private struct Notice: Hashable {
+        let slot: Slot
+        let pairing: UInt64
+
+        init(_ editor: ProjectNotes.Editor) {
+            slot = Slot(editor)
+            pairing = editor.scope.generation
+        }
+    }
+
     @ObservationIgnored var workspace: @MainActor (ConnectionStore) -> WorkspaceClient? = { $0.state.workspace }
     private var sending: Set<Slot> = []
-    private var failures: [Slot: String] = [:]
+    private var failures: [Notice: String] = [:]
     private var closed: Set<Slot> = []
     private static let unsaved = "메모를 이 기기에 저장하지 못했어요."
 
@@ -72,7 +82,7 @@ final class ProjectNoteThinking {
     }
 
     func failure(_ editor: ProjectNotes.Editor) -> String? {
-        failures[Slot(editor)]
+        failures[Notice(editor)]
     }
 
     func memoAppeared(_ editor: ProjectNotes.Editor) {
@@ -91,29 +101,30 @@ final class ProjectNoteThinking {
         guard editor.scope == DirectoryScope(connection.state) else { return }
         guard let client = workspace(connection) else {
             notes.save(text, from: editor)
-            failures[Slot(editor)] = Self.unsaved
+            failures[Notice(editor)] = Self.unsaved
             return
         }
-        report(notes.keep(text, from: editor, to: client), for: Slot(editor))
+        report(notes.keep(text, from: editor, to: client), for: Notice(editor))
     }
 
     func erase(from editor: ProjectNotes.Editor, notes: ProjectNotes, connection: ConnectionStore) {
         guard editor.scope == DirectoryScope(connection.state) else { return }
         guard let client = workspace(connection) else {
             notes.save("", from: editor)
-            failures[Slot(editor)] = Self.unsaved
+            failures[Notice(editor)] = Self.unsaved
             return
         }
-        report(notes.erase(from: editor, in: client), for: Slot(editor))
+        report(notes.erase(from: editor, in: client), for: Notice(editor))
     }
 
-    private func report(_ step: Task<Void, Error>, for slot: Slot) {
-        failures[slot] = nil
+    private func report(_ step: Task<Void, Error>, for notice: Notice) {
+        failures[notice] = nil
         Task {
             do {
                 try await step.value
+                if failures[notice] == Self.unsaved { failures[notice] = nil }
             } catch {
-                failures[slot] = Self.unsaved
+                failures[notice] = Self.unsaved
             }
         }
     }
@@ -127,19 +138,20 @@ final class ProjectNoteThinking {
         failedAfterClosing: @escaping @MainActor () -> Void = {}
     ) {
         let slot = Slot(editor)
+        let notice = Notice(editor)
         let prompt = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !prompt.isEmpty,
               editor.scope == DirectoryScope(connection.state),
               let client = workspace(connection),
               sending.insert(slot).inserted else { return }
-        failures[slot] = nil
+        failures[notice] = nil
         let stored = notes.keep(text, from: editor, to: client)
         Task {
             defer { sending.remove(slot) }
             do {
                 try await stored.value
             } catch {
-                failures[slot] = Self.unsaved
+                failures[notice] = Self.unsaved
                 return
             }
             do {
@@ -148,7 +160,7 @@ final class ProjectNoteThinking {
                 guard Self.isSameComputer(editor, connection) else { return }
                 opened(sessionId)
             } catch {
-                failures[slot] = Self.message(for: error)
+                failures[notice] = Self.message(for: error)
                 if isMemoClosed(editor), Self.isSameComputer(editor, connection) { failedAfterClosing() }
                 if case DomainError.unauthorized = error, Self.isSameComputer(editor, connection) {
                     connection.send(.sessionUnauthorized)

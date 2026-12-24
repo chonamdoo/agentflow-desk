@@ -18,7 +18,7 @@ private struct ThinkStartReceipt: Decodable, Sendable {
 extension WorkspaceClient {
     package func startThinking(_ text: String) async throws -> String {
         let context = try await profiles.boundRequestContext(for: host, requireWrite: true)
-        return try await profiles.executeIsolated(context: context) { context in
+        do {
             let reply = try await api.postRawAllowingStatuses(
                 baseURL: context.profile.baseURL,
                 path: "/api/sessions",
@@ -33,6 +33,9 @@ extension WorkspaceClient {
                 throw DomainError.invalidInput("서버가 대화를 시작하지 않았어요.")
             }
             return sessionId
+        } catch {
+            guard await profiles.isContextActive(context) else { throw DomainError.noActiveProfile }
+            throw error
         }
     }
 }

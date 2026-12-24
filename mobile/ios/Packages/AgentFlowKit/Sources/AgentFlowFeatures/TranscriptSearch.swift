@@ -49,6 +49,7 @@ struct TranscriptSearch: View {
     ) {
         self.store = store
         self.connection = connection
+        let initialProjectId = Self.projectFilter(initialProjectId)
         self.initialProjectId = initialProjectId
         self.initialOwnerOnly = initialOwnerOnly
         self.recallClientOverride = recallClientOverride
@@ -63,6 +64,10 @@ struct TranscriptSearch: View {
                 canEditWorkspace: connection.state.canEditWorkspace
             )
         )
+    }
+
+    nonisolated static func projectFilter(_ id: String?) -> String? {
+        id?.isEmpty == true ? nil : id
     }
 
     nonisolated static func emptyPromptText(projectName: String?) -> String {

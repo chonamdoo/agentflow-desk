@@ -512,6 +512,8 @@ final class ProjectNoteThinkTests: XCTestCase {
         start("아이디어", on: phone) { _ in XCTFail("다른 컴퓨터에서 앞 컴퓨터의 대화를 열었습니다") }
         await waitForScreen("요청이 서버에 닿음") { phone.desk.server.waiting(self.held) == 1 }
         let other = try ScreenActionDesk.host("other")
+        try await phone.profiles.saveProfile(other, bearerToken: "other-token")
+        _ = try await phone.profiles.selectProfile(id: other.id)
         phone.connection.send(.pairingSucceeded(other, attemptId: phone.connection.state.pairingAttemptId))
         XCTAssertEqual(phone.connection.state.activeProfile?.id, other.id)
         phone.notes.select(DirectoryScope(phone.connection.state))
@@ -519,8 +521,58 @@ final class ProjectNoteThinkTests: XCTestCase {
         await waitForScreen("시작이 끝남") { !phone.notes.thinking.isSending(phone.editor) }
         try await Task.sleep(for: .milliseconds(100))
 
+        XCTAssertNil(phone.notes.thinking.failure(phone.editor))
         let kept = await restarted(phone)
         XCTAssertEqual(kept, "")
+    }
+
+    private func pairAgain(_ phone: Phone) -> ProjectNotes.Editor {
+        phone.connection.send(.pairingSucceeded(phone.desk.profile, attemptId: phone.connection.state.pairingAttemptId))
+        let scope = DirectoryScope(phone.connection.state)
+        XCTAssertGreaterThan(scope.generation, phone.editor.scope.generation)
+        phone.notes.select(scope)
+        return phone.notes.editor(for: "atlas", in: scope)
+    }
+
+    func testAFailureFromBeforePairingAgainIsNotShownAfterwards() async throws {
+        let phone = try await phone()
+        phone.desk.server.reply(create, status: 502, "")
+        start("아이디어", on: phone) { _ in XCTFail("응답이 없는데 대화를 열었습니다") }
+        await failed(phone)
+
+        XCTAssertNil(phone.notes.failure(pairAgain(phone)))
+    }
+
+    func testAFailureThatArrivesAfterPairingAgainIsNotShownOnTheNewPairing() async throws {
+        let phone = try await phone()
+        phone.desk.server.reply(create, status: 502, "")
+        phone.desk.server.hold(held)
+        start("아이디어", on: phone) { _ in XCTFail("앞 연결의 대화를 열었습니다") }
+        await waitForScreen("요청이 서버에 닿음") { phone.desk.server.waiting(self.held) == 1 }
+        try await phone.profiles.saveProfile(phone.desk.profile, bearerToken: "new-token")
+        let again = pairAgain(phone)
+        XCTAssertTrue(phone.notes.thinking.isSending(again))
+        phone.desk.server.release(held)
+        await waitForScreen("시작이 끝남") { !phone.notes.thinking.isSending(again) }
+
+        XCTAssertNil(phone.notes.failure(again))
+    }
+
+    func testAStepThatSucceedsClearsTheErrorAnEarlierStepLeft() async throws {
+        let phone = try await phone()
+        phone.notes.markUnread(true, for: phone.editor)
+        phone.notes.thinking.keep("아이디어", from: phone.editor, notes: phone.notes, connection: phone.connection)
+        phone.notes.thinking.erase(from: phone.editor, notes: phone.notes, connection: phone.connection)
+        try await phone.notes.inOrder {}.value
+        try await Task.sleep(for: .milliseconds(100))
+
+        XCTAssertNil(phone.notes.thinking.failure(phone.editor))
+    }
+
+    func testAConversationWithoutAProjectSearchesEveryProject() {
+        XCTAssertNil(TranscriptSearch.projectFilter(""))
+        XCTAssertNil(TranscriptSearch.projectFilter(nil))
+        XCTAssertEqual(TranscriptSearch.projectFilter("atlas"), "atlas")
     }
 
     func testThinkingAndThePastListWorkWithAnyProvider() async throws {
