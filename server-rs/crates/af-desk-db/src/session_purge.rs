@@ -183,6 +183,10 @@ pub(crate) fn hide_deleted_session_on_conn(
     )?;
     delete_session_rows(conn, session_id, &SESSION_OWNED_TABLES)?;
     conn.execute(
+        "UPDATE pm_swarm_slices SET outbox_json = NULL, request_json = NULL WHERE session_id = ?1",
+        [session_id],
+    )?;
+    conn.execute(
         "DELETE FROM blob_pin WHERE kind = 'chat_message' AND owner_id = ?1",
         [session_id],
     )?;
@@ -324,6 +328,87 @@ mod tests {
 
         assert_eq!(db.next_limit_resume().expect("next resume"), None);
         db.set_estop(true).expect("emergency stop");
+    }
+
+    #[test]
+    fn deleted_work_conversation_leaves_nothing_in_the_task_view() {
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open desk db");
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO sessions
+                     (id, project_id, role, parent_session_id, started_by, purpose, work_key,
+                      scope, provider, autonomy, status, cwd, created_at, updated_at)
+                 VALUES
+                     ('s-pm', 'p-1', 'pm', NULL, 'user', 'purpose', 'key-pm', 'write',
+                      'never-seen-provider', 'standard', 'idle', '/tmp/s-pm',
+                      '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'),
+                     ('s-task', 'p-1', 'worker', 's-pm', 'user', 'work_task', 'key-task', 'write',
+                      'never-seen-provider', 'standard', 'idle', '/tmp/s-task',
+                      '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+                 INSERT INTO threads (session_id, id, created_at)
+                     VALUES ('s-task', 'main', '2026-01-01T00:00:00Z');
+                 INSERT INTO turns (session_id, id, thread_id, status, started_at)
+                     VALUES ('s-task', 'turn-1', 'main', 'completed', '2026-01-01T00:00:00Z');
+                 INSERT INTO items
+                     (session_id, id, thread_id, turn_id, position, kind, status, data, created_at,
+                      updated_at)
+                 VALUES
+                     ('s-task', 'ask', 'main', 'turn-1', 0, 'user_message', 'completed',
+                      '{\"input\":{\"origin\":\"owner\",\"text\":\"SAID\"}}',
+                      '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'),
+                     ('s-task', 'reply', 'main', 'turn-1', 1, 'assistant_message', 'completed',
+                      '{\"text\":\"REPLIED\"}',
+                      '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+                 INSERT INTO pm_swarm_notes
+                     (note_id, project_id, kind, body_json, plan_id, plan_sha, approved_at,
+                      created_at, updated_at)
+                 VALUES ('note-1', 'p-1', 'plan', '{}', 'plan-1', 'sha', '2026-01-01T00:00:00Z',
+                         '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+                 INSERT INTO pm_swarm_slices
+                     (slice_id, project_id, mode, state, provenance, declared_owned_paths_json,
+                      plan_id, plan_sha, authorized_estop_epoch, request_id, pinned_provider,
+                      pinned_model, executor, completion_kind, parent_session_id, session_id,
+                      outbox_json, created_at, updated_at)
+                 VALUES ('task-1', 'p-1', 'single', 'withdrawn', 'user', '[]', 'plan-1', 'sha', 0,
+                         'plan-1:a', 'claude', 'm', 'desk_session', 'human_approval', 's-pm',
+                         's-task', '[{\"key\":\"k-1\",\"text\":\"WAITING\"}]', '2026-01-01T00:00:00Z',
+                         '2026-01-01T00:00:00Z');",
+            )?;
+            Ok(())
+        })
+        .expect("seed finished work task");
+        let before = db.pm_work_session_notes("s-task").expect("notes before");
+        assert_eq!(before.last_text.as_deref(), Some("REPLIED"));
+        let shown = db.list_pm_work_tasks("s-pm").expect("tasks before");
+        assert!(shown[0].turn.is_some() && shown[0].owner_message.is_some());
+        assert_eq!(shown[0].outbox.len(), 1);
+
+        db.delete_session("s-task")
+            .expect("delete work conversation");
+
+        assert_eq!(
+            db.pm_work_session_notes("s-task").expect("notes after"),
+            Default::default()
+        );
+        let shown = db.list_pm_work_tasks("s-pm").expect("tasks after");
+        assert!(shown[0].turn.is_none() && shown[0].owner_message.is_none());
+        let waiting: i64 = db
+            .with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT COUNT(*) FROM pm_swarm_slices \
+                     WHERE outbox_json IS NOT NULL OR request_json IS NOT NULL",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
+            .expect("count waiting messages");
+        assert_eq!(waiting, 0);
+        assert_eq!(db.list_pm_work_parents().expect("parents"), ["s-pm"]);
+
+        db.delete_session("s-pm")
+            .expect("delete the PM conversation");
+
+        assert!(db.list_pm_work_parents().expect("parents").is_empty());
     }
 
     #[test]
