@@ -1676,7 +1676,7 @@ impl Fx {
 }
 
 #[tokio::test]
-async fn a_phone_reads_its_plans_but_only_the_owner_decides_them() {
+async fn a_phone_reads_and_decides_plans_only_in_its_projects() {
     let fx = Fx::start("phone").await;
     fx.turn_on().await;
     let desk = fx.project("alpha").await;
@@ -1704,13 +1704,14 @@ async fn a_phone_reads_its_plans_but_only_the_owner_decides_them() {
         );
     }
     let stranger = fx.phone("mobile:standard", &other.project_id).await;
-    let owner_only = (StatusCode::FORBIDDEN, Some("owner_required"));
+    let reader = fx.phone("mobile:readonly", &desk.project_id).await;
+    let read_only = (StatusCode::FORBIDDEN, Some("forbidden"));
     let unseen = (StatusCode::NOT_FOUND, Some("project_not_found"));
-    for (token, decision, answers) in [
-        (&phone, "approve", &[owner_only][..]),
-        (&phone, "reject", &[owner_only]),
-        (&stranger, "approve", &[owner_only, unseen]),
-        (&stranger, "reject", &[owner_only, unseen]),
+    for (token, decision, answer) in [
+        (&reader, "approve", read_only),
+        (&reader, "reject", read_only),
+        (&stranger, "approve", unseen),
+        (&stranger, "reject", unseen),
     ] {
         let (status, denied) = fx
             .call_as(
@@ -1720,13 +1721,19 @@ async fn a_phone_reads_its_plans_but_only_the_owner_decides_them() {
                 Some(json!({ "planSha": plan["data"]["plan_sha"] })),
             )
             .await;
-        assert!(
-            answers.contains(&(status, denied["error"]["code"].as_str())),
-            "{decision}: {status} {denied}"
+        assert_eq!(
+            (status, denied["error"]["code"].as_str()),
+            answer,
+            "{decision}: {denied}"
         );
     }
     let kept = fx.ok(Method::GET, &batches, None).await;
     assert_eq!(kept["batches"][0]["batchId"], plan_id, "{kept}");
+    assert_eq!(
+        kept["batches"][0]["planSha"], plan["data"]["plan_sha"],
+        "{kept}"
+    );
+    assert!(fx.af_calls("start").is_empty());
     let conversation = format!("/api/sessions/{}", desk.pm);
     let (status, own) = fx.call_as(&phone, Method::GET, &conversation, None).await;
     assert_eq!(status, StatusCode::OK, "{own}");
@@ -1737,6 +1744,116 @@ async fn a_phone_reads_its_plans_but_only_the_owner_decides_them() {
     assert!(hidden.get("workTasks").is_none(), "{hidden}");
     fx.hides(&stranger, Method::GET, &desk.tasks_path(), &desk.pm, None)
         .await;
+
+    let reject = format!("{batches}/{plan_id}/reject");
+    let seen = json!({ "planSha": plan["data"]["plan_sha"] });
+    let (status, rejected) = fx.call_as(&phone, Method::POST, &reject, Some(seen)).await;
+    assert_eq!(status, StatusCode::OK, "{rejected}");
+    assert!(fx.af_calls("start").is_empty());
+
+    fx.rule("# one", json!([{ "hold": "one" }]));
+    let next = fx.plan(&desk, one_then_two()).await;
+    let next_id = next["data"]["plan_id"].as_str().expect("plan id");
+    let approve = format!("{batches}/{next_id}/approve");
+    let seen = json!({ "planSha": next["data"]["plan_sha"] });
+    let (status, approved) = fx
+        .call_as(&phone, Method::POST, &approve, Some(seen.clone()))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{approved}");
+    fx.held("one").await;
+    let (status, again) = fx.call_as(&phone, Method::POST, &approve, Some(seen)).await;
+    assert_eq!(
+        (status, again["error"]["code"].as_str()),
+        (StatusCode::CONFLICT, Some("plan_already_consumed")),
+        "{again}"
+    );
+    fx.until_status(
+        &desk,
+        &[
+            ("one", "running", None),
+            ("two", "waiting", Some("dependency")),
+        ],
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let starts = fx
+        .turns()
+        .iter()
+        .filter(|turn| {
+            turn["prompt"]
+                .as_str()
+                .is_some_and(|prompt| prompt.contains("# one"))
+        })
+        .count();
+    assert_eq!(starts, 1);
+    fx.release("one");
+}
+
+#[tokio::test]
+async fn a_revision_checks_the_plan_is_this_projects_before_reading_it() {
+    let fx = Fx::start("revise").await;
+    fx.turn_on().await;
+    let desk = fx.project("alpha").await;
+    let other = fx.project("beta").await;
+    let plan = fx.plan(&other, one_then_two()).await;
+    let plan_id = plan["data"]["plan_id"].as_str().expect("plan id");
+    let phone = fx.phone("mobile:standard", &desk.project_id).await;
+    let holder = fx.phone("mobile:standard", &other.project_id).await;
+    let batch =
+        |desk: &Desk, id: &str| format!("/api/projects/{}/swarm/batches/{id}", desk.project_id);
+    let checked = json!({
+        "planSha": plan["data"]["plan_sha"],
+        "slices": [
+            {
+                "ref": "one", "task": "one 작업을 다시 해요",
+                "ownedPaths": ["src/a.rs"], "acceptanceCommand": "cargo test",
+                "provider": "claude", "model": "claude-sonnet-4-5",
+            },
+            {
+                "ref": "two", "task": "two 작업을 다시 해요",
+                "ownedPaths": ["src/b.rs"], "acceptanceCommand": "cargo test",
+                "provider": "codex", "model": "gpt-5.5",
+            },
+        ],
+    });
+    let missing = "00000000-0000-4000-8000-000000000000";
+    let mut refused = Vec::new();
+    for enabled in [true, false] {
+        if !enabled {
+            let mut own = checked.clone();
+            for slice in own["slices"].as_array_mut().expect("slices") {
+                slice["ownedPaths"] = json!([]);
+                slice["acceptanceCommand"] = json!("");
+            }
+            let (status, revised) = fx
+                .call_as(&holder, Method::PATCH, &batch(&other, plan_id), Some(own))
+                .await;
+            assert_eq!(status, StatusCode::OK, "{revised}");
+            assert_eq!(
+                revised["previousPlanSha"], plan["data"]["plan_sha"],
+                "{revised}"
+            );
+            fx.ok(
+                Method::PATCH,
+                "/api/settings",
+                Some(json!({ "sessions": { "pmWorkTasks": false } })),
+            )
+            .await;
+        }
+        for token in [TEST_TOKEN, &phone] {
+            for id in [plan_id, missing] {
+                let path = batch(&desk, id);
+                refused.push(
+                    fx.call_as(token, Method::PATCH, &path, Some(checked.clone()))
+                        .await,
+                );
+            }
+        }
+    }
+    let (status, first) = refused[0].clone();
+    assert_eq!(status, StatusCode::NOT_FOUND, "{first}");
+    assert_eq!(first["error"]["code"], "plan_not_found", "{first}");
+    assert_eq!(refused, vec![(status, first); 8]);
 }
 
 #[tokio::test]
