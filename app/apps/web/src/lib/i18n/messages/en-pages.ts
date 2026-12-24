@@ -1577,6 +1577,7 @@ export const enPages = {
   "bots.memory.titlePlaceholder": "Title",
   "bots.memory.bodyPlaceholder": "Body",
   "bots.memory.pinned": "Pinned",
+  "bots.memory.origin": "Source: {provenance} · Status: {status}",
   "bots.memory.conflict": "Memory changed. Review the latest version.",
   "bots.memory.conflictReview": "Review latest server version (r{rev}) before overwriting.",
   "bots.memory.conflictUseLatest": "Acknowledge latest and keep my draft",

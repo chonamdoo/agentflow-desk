@@ -2,10 +2,10 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 
-use af_desk_db::DeskDb;
 use af_desk_db::bot_home_skills::compute_skill_tree_sha256;
 use af_desk_db::migrate::DbError;
 use af_desk_db::write::sha256_lower_hex;
+use af_desk_db::{ClaimedWorkflowModelHandoff, DeskDb};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -227,15 +227,19 @@ pub fn build_workflow_skill_audit_records(skills: &[PinnedSkillInjection]) -> Ve
 }
 
 pub fn format_workflow_step_prompt(
-    kind: &str,
-    step_name: &str,
-    generation: i64,
-    goal_json: &str,
-    state_json: &str,
-    taint: i64,
-    authority_ceiling: i64,
+    claimed: &ClaimedWorkflowModelHandoff,
     pinned_skills: &[PinnedSkillInjection],
 ) -> String {
+    let kind = claimed.claim.kind.as_str();
+    let generation = claimed.claim.generation;
+    let ClaimedWorkflowModelHandoff {
+        step_name,
+        goal_json,
+        state_json,
+        taint,
+        authority_ceiling,
+        ..
+    } = claimed;
     let mut parts = Vec::new();
     parts.push(format!(
         "Execute workflow step '{step_name}' (kind={kind}, generation={generation}).\n\
