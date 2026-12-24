@@ -12,6 +12,7 @@ use http_body_util::Full;
 use hyper::Response;
 use serde_json::{Value, json};
 
+use crate::features::af_cli::access;
 use crate::features::read_api::registry::Registry;
 use crate::providers::SupportedProvider;
 use crate::routes_batch1::{db_error_response, resolve_contained_path, run_db};
@@ -26,6 +27,9 @@ pub async fn handle(
     let b1 = ctx.as_batch1();
 
     if path == "/projects" && *method == Method::POST {
+        if let Some(refusal) = access::refuse_new_project(ctx).await {
+            return Some(refusal);
+        }
         let body = match parse_json_body(ctx.body, ctx) {
             Ok(v) => v,
             Err(r) => return Some(*r),
@@ -125,6 +129,9 @@ pub async fn handle(
     }
 
     if path == "/projects/clone" && *method == Method::POST {
+        if let Some(refusal) = access::refuse_new_project(ctx).await {
+            return Some(refusal);
+        }
         let body = match parse_json_body(ctx.body, ctx) {
             Ok(v) => v,
             Err(r) => return Some(*r),
@@ -201,13 +208,17 @@ pub async fn handle(
                     .collect()
             })
             .unwrap_or_default();
+        let scope = crate::mobile_project_guard::read_scope(&b1.recall_scope);
         let res = run_db(ctx.db, move |db| {
             let registry = Registry::aliases(db)?;
             for id in &mut ids {
                 registry.storage_id(id);
             }
+            ids.retain(|id| scope.allows(Some(id), &registry));
             db.reorder_projects(&ids)?;
-            Ok(Registry::load(db, false)?.projects)
+            let mut projects = Registry::load(db, false)?.projects;
+            projects.retain(|project| scope.allows(Some(&project.id), &registry));
+            Ok(projects)
         })
         .await;
         return Some(match res {
@@ -337,6 +348,12 @@ pub async fn handle(
                     if let Some(resp) = validate_project_bool_fields(&body, ctx) {
                         return Some(resp);
                     }
+                    let limits_writer = crate::factory::limits_writer(
+                        ctx.actor,
+                        ctx.server_state
+                            .as_ref()
+                            .and_then(|state| state.factory_supervisor.as_deref()),
+                    );
                     let audit_default_accounts = body.get("defaultAccounts").cloned();
                     let audit_actor = if crate::oncall_repro::is_owner_approval_actor(ctx.actor) {
                         "owner"
@@ -344,7 +361,7 @@ pub async fn handle(
                         "non_owner"
                     };
                     let res = run_db(ctx.db, move |db| {
-                        let proj = db.update_project(&id, &body)?;
+                        let proj = db.update_project_as(&id, &body, limits_writer)?;
                         if let Some(Value::Object(ref map)) = audit_default_accounts {
                             for (provider, acc) in map {
                                 let _ = db.record_account_audit(af_desk_db::AccountAuditInput {
@@ -530,6 +547,11 @@ pub async fn handle(
             }
             Some(_) => true,
         };
+        let modifies_owner_registry_hosts = match body.get("mcp") {
+            None => false,
+            Some(Value::Object(mcp)) => mcp.contains_key("remoteRegistryHosts"),
+            Some(_) => true,
+        };
         let modifies_owner_mobile_policy = body.get("mobile").is_some();
         let modifies_owner_autonomy_policy = body.get("autonomy").is_some()
             || match body.get("projects") {
@@ -540,6 +562,7 @@ pub async fn handle(
                 Some(_) => true,
             };
         if (modifies_owner_provider_policy
+            || modifies_owner_registry_hosts
             || modifies_owner_mobile_policy
             || modifies_owner_autonomy_policy)
             && !crate::oncall_repro::is_owner_approval_actor(ctx.actor)
@@ -585,7 +608,20 @@ pub async fn handle(
         let personal_state = std::sync::Arc::clone(ctx.state);
         let data_dir_for_write = data_dir.clone();
         let lsp_patch = body.get("lsp").cloned();
+        let scope = crate::mobile_project_guard::read_scope(&b1.recall_scope);
+        let write_scope = scope.clone();
         let res = run_db(ctx.db, move |db| {
+            let mut body = body;
+            let aliases = write_scope.aliases_in(db)?;
+            crate::mobile_project_scope::check_settings_projects(&aliases, &write_scope, &body)?;
+            if let Some(usage) = body.get_mut("usage") {
+                crate::mobile_project_scope::keep_hidden_budgets(
+                    &aliases,
+                    &write_scope,
+                    &af_desk_db::read_settings_json(&data_dir_for_write)["usage"],
+                    usage,
+                );
+            }
             crate::personal_access::change_owner_settings(
                 db,
                 &personal_state,
@@ -596,7 +632,7 @@ pub async fn handle(
         })
         .await;
         return Some(match res {
-            Ok(settings) => {
+            Ok(mut settings) => {
                 ctx.state
                     .provider_update
                     .sync_auto_update_consent_from_settings(&data_dir, &settings, "owner");
@@ -606,6 +642,17 @@ pub async fn handle(
                     srv.lsp_manager
                         .on_settings_patched(lsp_patch.as_ref())
                         .await;
+                }
+                if scope.is_restricted() {
+                    let aliases = match run_db(ctx.db, Registry::aliases).await {
+                        Ok(aliases) => aliases,
+                        Err(err) => return Some(db_error_response(err, &b1)),
+                    };
+                    crate::mobile_project_scope::filter_settings_value(
+                        &aliases,
+                        &scope,
+                        &mut settings,
+                    );
                 }
                 json_response_opts(StatusCode::OK, &settings, ctx.csp_host, ctx.skip_csp)
             }
@@ -790,16 +837,11 @@ async fn write_config_file(body: &Value, ctx: &Batch2Context<'_>) -> Response<Fu
                 Err(err) => return db_error_response(err, &b1),
             };
             (PathBuf::from(proj.path), &[], ConfigWriteRoot::Project)
-        } else if let Some((provider, cr)) = SupportedProvider::by_config_root(root_kind) {
-            let root_enum = match provider {
-                SupportedProvider::Claude => ConfigWriteRoot::Claude,
-                SupportedProvider::Codex => ConfigWriteRoot::Codex,
-                SupportedProvider::Agy => ConfigWriteRoot::Agy,
-            };
+        } else if let Some((_, cr)) = SupportedProvider::by_config_root(root_kind) {
             (
                 PathBuf::from(&home).join(cr.dir),
                 cr.blocked_files,
-                root_enum,
+                cr.write_root,
             )
         } else {
             return json_error_opts(
@@ -992,7 +1034,7 @@ fn resolve_git_clone_target(raw: &str) -> Result<String, &'static str> {
     Err("Clone url must be https://, http://, ssh://, file://, git@host:path, or owner/repo")
 }
 
-fn parse_optional_clone_path<'a>(
+pub(super) fn parse_optional_clone_path<'a>(
     body: &'a Value,
     key: &str,
 ) -> Result<Option<&'a str>, &'static str> {

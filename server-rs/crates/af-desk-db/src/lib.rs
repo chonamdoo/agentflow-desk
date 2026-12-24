@@ -2,6 +2,7 @@
 
 pub mod af_delegations;
 pub mod approved_recall;
+pub mod archived_turns;
 pub mod automation_guards_pr_feedback;
 pub mod automations_schedule;
 pub mod bot_approvals;
@@ -45,6 +46,7 @@ pub mod personal_oauth;
 pub mod personal_safety;
 pub mod personal_web_sessions;
 pub mod pm_swarm;
+pub mod post_merge_watch;
 pub mod project_brief_read;
 pub mod project_config;
 pub mod projection;
@@ -57,6 +59,7 @@ pub mod read_bots;
 mod role_sessions;
 pub mod room_summary;
 pub mod rooms;
+mod routine_failure_notice;
 pub mod self_improvement;
 pub mod session_lifecycle;
 pub mod session_tool_approvals;
@@ -132,11 +135,11 @@ pub use channel_tickets::{
     IssueBotActionTicketInput,
 };
 pub use connectors::{
-    CONNECTOR_STATES, CONNECTOR_TRANSPORT_MODES, ClaimOutboundSendInput, ConnectorRuntimePatch,
-    ConnectorRuntimeRecord, CreateOutboundSendApprovalInput, EXTERNAL_CONNECTOR_KINDS,
-    OUTBOUND_APPROVAL_TTL_MS, OutboundSendApprovalRecord, OutboundSendPreviewData,
-    compute_outbound_send_payload_sha256, default_transport_mode_for_kind, is_secret_key_name,
-    is_valid_connector_id, is_valid_connector_kind, millis_to_iso_utc,
+    CONNECTOR_PLAIN_FIELDS, CONNECTOR_STATES, CONNECTOR_TRANSPORT_MODES, ClaimOutboundSendInput,
+    ConnectorRuntimePatch, ConnectorRuntimeRecord, CreateOutboundSendApprovalInput,
+    EXTERNAL_CONNECTOR_KINDS, OUTBOUND_APPROVAL_TTL_MS, OutboundSendApprovalRecord,
+    OutboundSendPreviewData, compute_outbound_send_payload_sha256, default_transport_mode_for_kind,
+    is_secret_key_name, is_valid_connector_id, is_valid_connector_kind, millis_to_iso_utc,
     normalize_connector_allowlist, scrub_secret_keys_from_value,
 };
 pub use direct_api_binding::{
@@ -161,7 +164,7 @@ pub use factory::{
 pub use lsp_install_intents::{
     ConsumeLspInstallCasInput, LspInstallCasOutcome, StoredLspInstallIntent,
 };
-pub use migrate::{DbError, DeskDb};
+pub use migrate::{DbError, DeskDb, ProtectedLoginDirs};
 pub use models::*;
 pub use multi_account::{
     AccountAuditInput, AccountAuditRecord, AccountImpactAutomation, AccountImpactBlockingWork,
@@ -183,7 +186,7 @@ pub use projection::{
 };
 pub use projection_writer::{ProjectionApplyReport, ProjectionWriter};
 pub use read::DEFAULT_USAGE_PRICES_AS_OF;
-pub use read_bots::WorkflowDelegationProgress;
+pub use read_bots::{BotOwned, WorkflowDelegationProgress};
 pub use rusqlite;
 pub use session_tool_approvals::{
     ConsumeSessionToolApprovalInput, CreateSessionToolApprovalInput,
@@ -205,7 +208,7 @@ pub use settings::{
     parse_session_auto_compact_override, read_account_failover_settings,
     read_account_failover_settings_from_dir, read_automations_enabled, read_blackbox_models,
     read_disabled_providers, read_global_auto_compact_threshold_percent, read_http_endpoint_hosts,
-    read_mobile_allow_conversation_account_switch,
+    read_mcp_remote_registry_hosts, read_mobile_allow_conversation_account_switch,
     read_mobile_allow_conversation_account_switch_from_dir, read_owner_autonomy_cap,
     read_project_settings_entry, read_provider_allowlist, read_provider_cli_auto_update_enabled,
     read_provider_cli_auto_update_map, read_provider_default_model, read_provider_default_models,
