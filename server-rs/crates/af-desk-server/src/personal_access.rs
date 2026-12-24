@@ -95,9 +95,9 @@ impl Principal {
 }
 
 #[derive(Default)]
-pub(crate) struct PersonalAccess {
-    pub(crate) attach: OnceLock<Weak<SshAttachManager>>,
-    pub(crate) realtime: OnceLock<Weak<Batch4State>>,
+pub struct PersonalAccess {
+    pub attach: OnceLock<Weak<SshAttachManager>>,
+    pub realtime: OnceLock<Weak<Batch4State>>,
     listeners: Mutex<Vec<Listener>>,
     binding: Mutex<Option<String>>,
     feature: Mutex<Option<Uuid>>,
@@ -106,7 +106,7 @@ pub(crate) struct PersonalAccess {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct PersonalConnection(pub Uuid);
+pub struct PersonalConnection(pub Uuid);
 
 #[derive(Clone)]
 pub struct PersonalAssistGrant {
@@ -121,7 +121,7 @@ pub struct PersonalAssistGrant {
 }
 
 tokio::task_local! {
-    pub(crate) static REQUEST_GRANT: Option<PersonalAssistGrant>;
+    pub static REQUEST_GRANT: Option<PersonalAssistGrant>;
 }
 
 fn denied() -> DbError {
@@ -230,13 +230,13 @@ impl PersonalAssistGrant {
     }
 }
 
-pub(crate) trait InstallOwnerContext {
+pub trait InstallOwnerContext {
     fn personal_state(&self) -> &Arc<Batch2State>;
     fn ingress_mode(&self) -> &crate::auth::IngressMode;
     fn actor(&self) -> &str;
 }
 
-pub(crate) fn is_install_owner(ctx: &impl InstallOwnerContext) -> bool {
+pub fn is_install_owner(ctx: &impl InstallOwnerContext) -> bool {
     let state = ctx.personal_state();
     match Principal::from_session(state, ctx.ingress_mode(), ctx.actor(), None, None) {
         Some(Principal::Local) => true,
@@ -245,7 +245,7 @@ pub(crate) fn is_install_owner(ctx: &impl InstallOwnerContext) -> bool {
     }
 }
 
-pub(crate) fn change_owner_settings(
+pub fn change_owner_settings(
     db: &DeskDb,
     b2: &Batch2State,
     data_dir: &Path,
@@ -363,7 +363,7 @@ pub(crate) fn change_owner_settings(
     })
 }
 
-pub(crate) fn capture(
+pub fn capture(
     db: &Arc<DeskDb>,
     b2: &Arc<Batch2State>,
     mode: &IngressMode,
@@ -487,7 +487,7 @@ pub(crate) fn handle(method: &Method, path: &str, ctx: &Batch3Context<'_>) -> Op
     Some(reply)
 }
 
-pub(crate) fn admit(
+pub fn admit(
     grant: Result<PersonalAssistGrant, DbError>,
     parts: &mut http::request::Parts,
     path: &str,
@@ -525,7 +525,7 @@ struct Listener {
     tx: mpsc::Sender<Notice>,
 }
 
-pub(crate) enum Notice {
+pub enum Notice {
     Revoked,
     Changed(String, Uuid),
 }
@@ -538,11 +538,11 @@ pub struct PersonalSocket {
 
 impl PersonalAccess {
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn set_release_manifest_for_test(&mut self, raw: &str) {
+    pub fn set_release_manifest_for_test(&mut self, raw: &str) {
         self.release = ReleaseGate::from_manifest(raw);
     }
 
-    pub(crate) fn initialize_on_boot(&self, db: &DeskDb, data_dir: &Path) {
+    pub fn initialize_on_boot(&self, db: &DeskDb, data_dir: &Path) {
         match db.consume_personal_boot_state(
             data_dir,
             self.release.evidence(),
@@ -564,7 +564,7 @@ impl PersonalAccess {
         }
     }
 
-    pub(crate) fn reply_style_state(&self, db: &DeskDb, b2: &Batch2State) -> State {
+    pub fn reply_style_state(&self, db: &DeskDb, b2: &Batch2State) -> State {
         if !self.enabled.load(Ordering::Acquire) {
             return State::Unavailable(Reason::Disabled);
         }
@@ -735,7 +735,7 @@ impl PersonalAccess {
 }
 
 impl PersonalSocket {
-    pub(crate) fn register(
+    pub fn register(
         b2: &Arc<Batch2State>,
         mode: &IngressMode,
         actor: &str,
@@ -762,14 +762,14 @@ impl PersonalSocket {
         })
     }
 
-    pub(crate) async fn receive(socket: &mut Option<Self>) -> Option<Notice> {
+    pub async fn receive(socket: &mut Option<Self>) -> Option<Notice> {
         match socket {
             Some(socket) => socket.rx.recv().await,
             None => std::future::pending().await,
         }
     }
 
-    pub(crate) fn deliver<T>(
+    pub fn deliver<T>(
         &self,
         db: &DeskDb,
         notice: Notice,

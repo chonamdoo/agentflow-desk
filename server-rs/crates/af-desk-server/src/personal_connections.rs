@@ -20,7 +20,7 @@ use crate::{auth::IngressMode, routes_batch3::Batch3Context, routes_wave0::json_
 pub(crate) mod actions;
 pub(crate) mod calendar;
 pub(crate) mod chat;
-pub(crate) mod device;
+pub mod device;
 pub mod gmail;
 pub mod imap;
 pub(crate) mod reply_drafts;
@@ -40,7 +40,7 @@ pub(crate) const HANDOFF_END_TASK: &str = "/api/personal-connections/handoff/end
 pub(crate) const HANDOFF_LOGOUT: &str = "/api/personal-connections/handoff/logout";
 const MAX_BODY: usize = 64 * 1024;
 
-pub(crate) const MANAGEMENT: &str = "/api/personal-connections/management";
+pub const MANAGEMENT: &str = "/api/personal-connections/management";
 pub(crate) const ALIAS: &str = "/api/personal-connections/alias";
 
 pub(crate) fn identifier(s: &str) -> bool {
@@ -58,7 +58,7 @@ pub(crate) fn revoke_id<'a>(method: &Method, path: &'a str) -> Option<&'a str> {
     identifier(id).then_some(id)
 }
 
-pub(crate) fn handoff_session_id<'a>(method: &Method, path: &'a str) -> Option<&'a str> {
+pub fn handoff_session_id<'a>(method: &Method, path: &'a str) -> Option<&'a str> {
     if *method != Method::GET {
         return None;
     }
@@ -66,7 +66,7 @@ pub(crate) fn handoff_session_id<'a>(method: &Method, path: &'a str) -> Option<&
     identifier(id).then_some(id)
 }
 
-pub(crate) fn reject_path(method: &Method, raw: &str, path: &str) -> bool {
+pub fn reject_path(method: &Method, raw: &str, path: &str) -> bool {
     (raw.starts_with(ROOT) || path.starts_with(ROOT))
         && (raw != path
             || !((*method == Method::POST

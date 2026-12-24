@@ -23,7 +23,7 @@ pub mod room_summary;
 pub mod sessions_inbox_orch;
 pub mod studios_smalls;
 pub mod studios_workbench_factory;
-pub(crate) mod subagent_stop;
+pub mod subagent_stop;
 pub mod voice;
 
 use std::collections::{BTreeMap, HashMap};
@@ -58,13 +58,12 @@ pub struct Batch3State {
     pub env: Arc<ExecEnvState>,
     pub bot: Arc<BotRuntimeState>,
     pub session: Arc<SessionRuntimeState>,
-    pub(crate) personal_workflow_server:
-        Option<af_desk_db::bot_workflows::personal::WorkflowServer>,
-    pub(crate) personal_oauth: personal_oauth::State,
-    pub(crate) personal_reads: crate::personal_connections::ReadService,
-    pub(crate) personal_action_leases: Arc<Mutex<std::collections::HashSet<String>>>,
-    pub(crate) personal_host: crate::personal_host::PersonalHostRuntime,
-    pub(crate) configured_bind_host: Mutex<String>,
+    pub personal_workflow_server: Option<af_desk_db::bot_workflows::personal::WorkflowServer>,
+    pub personal_oauth: personal_oauth::State,
+    pub personal_reads: crate::personal_connections::ReadService,
+    pub personal_action_leases: Arc<Mutex<std::collections::HashSet<String>>>,
+    pub personal_host: crate::personal_host::PersonalHostRuntime,
+    pub configured_bind_host: Mutex<String>,
     pub studios: Mutex<BTreeMap<String, Value>>,
     pub recipes: Mutex<BTreeMap<String, Value>>,
     pub qa_evidence: Mutex<BTreeMap<String, Value>>,
@@ -109,7 +108,7 @@ impl Default for Batch3State {
 }
 
 impl Batch3State {
-    pub(crate) fn assemble(session: Arc<SessionRuntimeState>) -> Self {
+    pub fn assemble(session: Arc<SessionRuntimeState>) -> Self {
         session
             .pm_turn_starter
             .get_or_init(|| crate::routes_batch3::sessions_inbox_orch::start_boxed_pm_turn);

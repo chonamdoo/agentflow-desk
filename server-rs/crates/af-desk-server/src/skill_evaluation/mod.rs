@@ -416,7 +416,7 @@ pub(super) async fn handle(
     }
 }
 
-pub(crate) fn spawn(
+pub fn spawn(
     db: Arc<DeskDb>,
     dir: PathBuf,
     models: Arc<ModelDiscoveryCache>,

@@ -21,7 +21,7 @@ use crate::routes_batch3::Batch3Context;
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 use crate::vault::{KeystoreProbeStatus, ServerVault};
 
-pub(crate) const STATUS: &str = "/api/personal-connections/host/status";
+pub const STATUS: &str = "/api/personal-connections/host/status";
 pub(crate) const CLAIM: &str = "/api/personal-connections/host/claim";
 pub(crate) const RECONCILE: &str = "/api/personal-connections/host/reconcile";
 pub(crate) const RESUME_AFTER_RESTORE: &str = "/api/personal-connections/host/resume-after-restore";

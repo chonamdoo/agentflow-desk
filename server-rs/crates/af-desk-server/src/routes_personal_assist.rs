@@ -320,7 +320,7 @@ pub(crate) fn retired_signal(actor: &str, host: Option<&str>, skip: bool) -> Res
     response
 }
 
-pub(crate) fn before_body(
+pub fn before_body(
     method: &Method,
     trimmed_path: &str,
     req: &PersonalAssistRequest<'_>,

@@ -486,7 +486,7 @@ fn extract_prompt_text(body: &Value) -> Option<String> {
 }
 
 #[derive(Debug)]
-pub(crate) enum SessionTurnDispatchError {
+pub enum SessionTurnDispatchError {
     Db(DbError),
     Attachment(AttachmentError),
     CapabilityUnavailable,
@@ -1508,7 +1508,7 @@ fn wake_turn_origin(provenance: WakeProvenance) -> TurnOrigin {
     }
 }
 
-pub(crate) struct EnvRoleWakePort {
+pub struct EnvRoleWakePort {
     pub db: Arc<DeskDb>,
     pub state: Arc<crate::session_state::SessionRuntimeState>,
     pub realtime: Arc<Batch4State>,

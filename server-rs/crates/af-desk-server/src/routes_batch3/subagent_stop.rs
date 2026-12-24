@@ -29,7 +29,7 @@ struct StopRequest {
     control_id: String,
 }
 
-pub(crate) fn parent_id<'a>(method: &Method, path: &'a str) -> Option<&'a str> {
+pub fn parent_id<'a>(method: &Method, path: &'a str) -> Option<&'a str> {
     let id = path
         .strip_prefix("/api/sessions/")?
         .strip_suffix("/subagents/stop")?;
@@ -671,7 +671,7 @@ pub(crate) async fn handle(parent: &str, ctx: &Batch3Context<'_>) -> Response<Fu
     }
 }
 
-pub(crate) async fn reject(
+pub async fn reject(
     db: &Arc<DeskDb>,
     parent: &str,
     scope: RecallScope,

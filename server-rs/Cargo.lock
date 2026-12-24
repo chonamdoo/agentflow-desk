@@ -201,13 +201,50 @@ dependencies = [
 ]
 
 [[package]]
-name = "af-desk-server"
+name = "af-desk-routes"
 version = "0.1.0"
 dependencies = [
  "af-adr-lint",
  "af-arch-lint",
  "af-desk-bots",
  "af-desk-db",
+ "af-factory-core",
+ "af-journey-runner",
+ "af-policy",
+ "af-protocol",
+ "af-redact",
+ "af-review-gate",
+ "af-skill-bundle",
+ "af-skills-mcp",
+ "af-vault",
+ "bytes",
+ "chrono",
+ "chrono-tz",
+ "futures-util",
+ "getrandom 0.4.3",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "libc",
+ "serde",
+ "serde_json",
+ "sha2",
+ "subtle",
+ "tokio",
+ "tokio-tungstenite",
+ "url",
+ "uuid",
+]
+
+[[package]]
+name = "af-desk-server"
+version = "0.1.0"
+dependencies = [
+ "af-adr-lint",
+ "af-arch-lint",
+ "af-desk-db",
+ "af-desk-routes",
  "af-factory-core",
  "af-journey-runner",
  "af-policy",

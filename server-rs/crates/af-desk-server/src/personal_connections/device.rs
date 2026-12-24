@@ -36,7 +36,7 @@ pub(crate) const PERMISSION: &str = "/api/personal-connections/device-permission
 pub(crate) const PRESENCE: &str = "/api/personal-connections/device-presence";
 pub(crate) const QUERY: &str = "/api/personal-connections/device/query";
 pub(crate) const DISCOVERY: &str = "/api/personal-connections/device/discovery";
-pub(crate) const PENDING: &str = "/api/personal-connections/device/pending";
+pub const PENDING: &str = "/api/personal-connections/device/pending";
 pub(crate) const RESPOND: &str = "/api/personal-connections/device/respond";
 
 const MAX_BODY: usize = 16 * 1024;

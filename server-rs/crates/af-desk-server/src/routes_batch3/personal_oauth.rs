@@ -73,7 +73,7 @@ impl Error {
 type PendingRefresh = std::sync::Weak<tokio::sync::watch::Receiver<Option<ResultOf<Value>>>>;
 
 #[derive(Default)]
-pub(crate) struct State {
+pub struct State {
     observations: Mutex<HashMap<String, (i64, Observation)>>,
     refreshes: Mutex<HashMap<Link, PendingRefresh>>,
     logins: Mutex<HashMap<String, Login>>,

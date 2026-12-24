@@ -149,7 +149,7 @@ pub struct Batch2State {
     remote_image_grant_ttl: Mutex<Option<Duration>>,
     pub ws_tickets: Mutex<HashMap<String, Instant>>,
     pub diagnostics: Mutex<DiagnosticsState>,
-    pub(crate) setup_recovery_scope: Option<String>,
+    pub setup_recovery_scope: Option<String>,
     pub setup_status_cache: Arc<crate::setup_status::SetupStatusCache>,
     pub provider_update: Arc<crate::provider_update::ProviderUpdateManager>,
     pub auth_checks: Arc<crate::account_auth_runtime::AuthCheckCoordinator>,
@@ -160,12 +160,12 @@ pub struct Batch2State {
     pub power_gate: Mutex<Option<Arc<crate::power_gate::PowerGate>>>,
     pair_codes: Mutex<HashMap<String, PairCodeGrant>>,
     mobile_sessions: Mutex<HashMap<String, MobileSessionRecord>>,
-    pub(crate) personal: crate::personal_access::PersonalAccess,
+    pub personal: crate::personal_access::PersonalAccess,
     pub(crate) personal_device_queries: crate::personal_connections::device::DeviceQueryService,
     remote_access_lock: Mutex<()>,
-    pub(crate) secrets_lock: Mutex<()>,
-    pub(crate) direct_api_lock: Arc<tokio::sync::Mutex<()>>,
-    pub(crate) direct_api: Arc<crate::direct_api::DirectApiRuntimeState>,
+    pub secrets_lock: Mutex<()>,
+    pub direct_api_lock: Arc<tokio::sync::Mutex<()>>,
+    pub direct_api: Arc<crate::direct_api::DirectApiRuntimeState>,
     pub mcp_install_intents: crate::mcp_marketplace_runtime::McpInstallIntentStore,
     pub mcp_remote_catalog: crate::mcp_marketplace_runtime::McpRemoteCatalogCache,
     pub claude_sdk: Mutex<ClaudeSdkRuntimeState>,
@@ -175,7 +175,7 @@ pub struct Batch2State {
     material_ref_guard_disabled: std::sync::atomic::AtomicBool,
 }
 
-pub(crate) struct AccountLogoutInProgressGuard {
+pub struct AccountLogoutInProgressGuard {
     set: Arc<Mutex<std::collections::HashSet<String>>>,
     account_id: String,
 }
@@ -207,7 +207,7 @@ impl crate::runtime_state::RoomDeviceRoster for Batch2State {
 }
 
 impl Batch2State {
-    pub(crate) fn begin_account_logout(&self, account_id: &str) -> AccountLogoutInProgressGuard {
+    pub fn begin_account_logout(&self, account_id: &str) -> AccountLogoutInProgressGuard {
         if let Ok(mut guard) = self.logging_out_accounts.lock() {
             guard.insert(account_id.to_string());
         }
@@ -217,7 +217,7 @@ impl Batch2State {
         }
     }
 
-    pub(crate) fn account_op_lock(&self, account_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+    pub fn account_op_lock(&self, account_id: &str) -> Arc<tokio::sync::Mutex<()>> {
         let mut guard = self
             .account_op_locks
             .lock()
@@ -229,7 +229,7 @@ impl Batch2State {
         )
     }
 
-    pub(crate) fn direct_api_keystore(&self) -> Arc<dyn af_vault::keystore::MasterKeyStore> {
+    pub fn direct_api_keystore(&self) -> Arc<dyn af_vault::keystore::MasterKeyStore> {
         self.direct_api.keystore()
     }
 
@@ -286,7 +286,7 @@ impl Batch2State {
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn set_test_material_ref_guard_disabled(&self, disabled: bool) {
+    pub fn set_test_material_ref_guard_disabled(&self, disabled: bool) {
         self.material_ref_guard_disabled
             .store(disabled, std::sync::atomic::Ordering::SeqCst);
     }
@@ -340,10 +340,7 @@ impl Batch2State {
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn remote_image_connect_override(
-        &self,
-        authority: &str,
-    ) -> Option<std::net::SocketAddr> {
+    pub fn remote_image_connect_override(&self, authority: &str) -> Option<std::net::SocketAddr> {
         self.remote_image_connect_overrides
             .lock()
             .ok()?
@@ -370,10 +367,7 @@ impl Batch2State {
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn remote_image_resolution(
-        &self,
-        authority: &str,
-    ) -> Option<Vec<std::net::SocketAddr>> {
+    pub fn remote_image_resolution(&self, authority: &str) -> Option<Vec<std::net::SocketAddr>> {
         self.remote_image_resolve_overrides
             .lock()
             .ok()?
@@ -416,7 +410,7 @@ impl Batch2State {
         Some(f(session))
     }
 
-    pub(crate) fn issue_mobile_ws_ticket(&self, token: &str) -> Option<String> {
+    pub fn issue_mobile_ws_ticket(&self, token: &str) -> Option<String> {
         self.with_mobile_session(token, |session| {
             let now = Instant::now();
             session.ws_tickets.retain(|_, expiry| *expiry > now);
@@ -426,7 +420,7 @@ impl Batch2State {
         })
     }
 
-    pub(crate) fn take_mobile_ws_ticket_for_host(
+    pub fn take_mobile_ws_ticket_for_host(
         &self,
         ticket: &str,
         request_host: &str,
@@ -445,7 +439,7 @@ impl Batch2State {
         })
     }
 
-    pub(crate) fn mobile_subscription(&self, token: &str) -> Option<SessionSubscription> {
+    pub fn mobile_subscription(&self, token: &str) -> Option<SessionSubscription> {
         self.with_mobile_session(token, |session| session.subscribe())
     }
 
@@ -1221,7 +1215,6 @@ fn decode_hex_32(hex: &str) -> Option<[u8; 32]> {
     }
     Some(out)
 }
-
 
 impl MobileTokenVerifier for Batch2State {
     fn verify_cds_token(&self, token: &str) -> Option<VerifiedMobileSession> {

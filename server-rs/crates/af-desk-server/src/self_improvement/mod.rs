@@ -398,7 +398,7 @@ pub const UNSHIP_TRIGGER: &str = "Remove the project learning, impossible-task c
 
 pub use crate::harness_issue_tool::REPORT_HARNESS_ISSUE;
 
-pub(crate) fn harness_issue_descriptor() -> Value {
+pub fn harness_issue_descriptor() -> Value {
     json!({
         "name": REPORT_HARNESS_ISSUE,
         "description": "Record an environment or harness failure for the owner to investigate.",
@@ -421,7 +421,7 @@ pub(crate) fn harness_issue_descriptor() -> Value {
     })
 }
 
-pub(crate) async fn record_harness_issue(
+pub async fn record_harness_issue(
     db: &std::sync::Arc<af_desk_db::DeskDb>,
     session_id: Option<String>,
     args: &Value,
