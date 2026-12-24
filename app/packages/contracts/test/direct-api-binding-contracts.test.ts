@@ -33,8 +33,14 @@ const directResponse = (harness: string, extra: Record<string, unknown> = {}) =>
 });
 
 describe("direct API runtime bindings", () => {
-  it("lists exactly the thirteen harness ids", () => {
-    expect([...HarnessIdSchema.options].sort()).toEqual([...LEGACY, ...DIRECT].sort());
+  it("accepts every fixed name and any other well-formed name, and leaves the list to the server", () => {
+    for (const harness of [...LEGACY, ...DIRECT, "new-cli", "a".repeat(63)]) {
+      expect(HarnessIdSchema.safeParse(harness).success, harness).toBe(true);
+    }
+    const malformedNames = ["OpenAI-Responses", "", "-codex", "code x", "codex_2", "a".repeat(64)];
+    for (const malformed of malformedNames) {
+      expect(HarnessIdSchema.safeParse(malformed).success, malformed).toBe(false);
+    }
   });
 
   it("accepts the documented request shape for each direct harness", () => {
@@ -126,8 +132,8 @@ describe("direct API runtime bindings", () => {
     }
   });
 
-  it("rejects unknown harness ids and unknown keys", () => {
-    expect(ProviderBindingRequestSchema.safeParse(directRequest("opencode")).success).toBe(false);
+  it("rejects malformed harness names and unknown keys", () => {
+    expect(ProviderBindingRequestSchema.safeParse(directRequest("Open Code")).success).toBe(false);
     expect(
       ProviderBindingRequestSchema.safeParse(directRequest("openai-responses", { extra: 1 }))
         .success,
