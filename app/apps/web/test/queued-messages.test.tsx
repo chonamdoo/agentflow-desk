@@ -6,6 +6,7 @@ import { QueuedMessages } from "@/components/thread/queued-messages";
 import type { CodeDenClient } from "@/lib/api/client";
 import { ApiRequestError } from "@/lib/api/http";
 import { createMockClient } from "@/lib/api/mock";
+import { snapshotKey } from "@/lib/queries";
 import { queuePosition, senderLabel } from "@/lib/queue";
 import { startRealtime } from "@/lib/realtime";
 import { getDraft, useComposerStore } from "@/stores/composer";
@@ -119,14 +120,66 @@ describe("QueuedMessages", () => {
     expect(within(row).getByRole("button", { name: "Send now" })).toBeTruthy();
   });
 
-  it("hides send-now while no turn runs: the queue sends it next", async () => {
+  it.each(["claude", "never-seen"])(
+    "sends one message left in a resting session and keeps the others (%s)",
+    async (provider) => {
+      let items = [queued("a", "left first"), queued("b", "left second")];
+      const sendNow = vi.fn(async (_s: string, id: string) => {
+        items = items.filter((m) => m.id !== id);
+        return { status: "steered" as const };
+      });
+      renderWithClient(
+        <QueuedMessages session={session({ provider })} running={false} />,
+        withQueue({ list: async () => items, sendNow }),
+      );
+      const second = (await screen.findAllByTestId("queued-message"))[1] as HTMLElement;
+      const send = within(second).getByRole("button", { name: "Send now" });
+      expect(send.getAttribute("title")).toBe("Send now");
+      fireEvent.click(send);
+      await waitFor(() => expect(screen.getAllByTestId("queued-message")).toHaveLength(1));
+      expect(sendNow).toHaveBeenCalledExactlyOnceWith("s-q", "b");
+      expect(screen.getByText("left first")).toBeTruthy();
+    },
+  );
+
+  it("says that sending now stops the answer only while one is running", async () => {
     renderWithClient(
-      <QueuedMessages session={session()} running={false} />,
-      withQueue({ list: async () => [queued("a", "next up")] }),
+      <QueuedMessages session={session()} running />,
+      withQueue({ list: async () => [queued("a", "later")] }),
     );
+    const send = await screen.findByRole("button", { name: "Send now" });
+    expect(send.getAttribute("title")).toBe("Send now: stops the current answer");
+  });
+
+  it.each([
+    ["in an archived project", { projectId: "p-gone" }],
+    ["that is itself archived", { archivedAt: ts }],
+  ] as const)("offers no send-now to a resting session %s", async (_name, over) => {
+    const attachmentOnly: QueuedMessage = {
+      ...queued("a", ""),
+      input: { text: "", attachments: [{ type: "file", path: "left.md" }] },
+    };
+    const { queryClient } = renderWithClient(
+      <QueuedMessages session={session(over)} running={false} />,
+      withQueue({ list: async () => [attachmentOnly] }),
+    );
+    queryClient.setQueryData(snapshotKey, await createMockClient().getSnapshot());
+    const tray = await screen.findByRole("region", { name: "Queued messages" });
+    await waitFor(() =>
+      expect(within(tray).queryByRole("button", { name: "Send now" })).toBeNull(),
+    );
+    expect(within(tray).getByRole("button", { name: "Delete" })).toBeTruthy();
+    expect(tray.textContent).not.toContain("you can send or delete each message");
+  });
+
+  it("keeps send-now while a turn runs in an archived project", async () => {
+    const { queryClient } = renderWithClient(
+      <QueuedMessages session={session({ projectId: "p-gone" })} running />,
+      withQueue({ list: async () => [queued("a", "left")] }),
+    );
+    queryClient.setQueryData(snapshotKey, await createMockClient().getSnapshot());
     const row = await screen.findByTestId("queued-message");
-    await waitFor(() => expect(within(row).getByRole("button", { name: "Delete" })).toBeTruthy());
-    expect(within(row).queryByRole("button", { name: "Send now" })).toBeNull();
+    await waitFor(() => expect(within(row).getByRole("button", { name: "Send now" })).toBeTruthy());
   });
 
   it("hides edit while keeping delete for immutable queued messages", async () => {
