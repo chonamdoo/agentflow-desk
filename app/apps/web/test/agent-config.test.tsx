@@ -157,13 +157,13 @@ describe("SkillsView", () => {
       ],
     });
     renderWithClient(<SkillsView projectId="p-storefront" />, client, { withRouter: true });
-    expect(await screen.findByText("AGY")).toBeTruthy();
+    expect(await screen.findByText("Antigravity")).toBeTruthy();
     expect(screen.getByText("plan")).toBeTruthy();
     await screen.findByText("name-only");
     expect(screen.queryByRole("switch", { name: /plan:/ })).toBeNull();
 
     fireEvent.click(screen.getByRole("button", { name: /New skill/ }));
-    expect(await screen.findByRole("button", { name: "AGY" })).toBeTruthy();
+    expect(await screen.findByRole("button", { name: "Antigravity" })).toBeTruthy();
   });
 });
 
