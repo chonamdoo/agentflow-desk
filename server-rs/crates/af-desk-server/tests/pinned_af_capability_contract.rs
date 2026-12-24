@@ -324,7 +324,7 @@ async fn pinned_cli_advertises_desk_commands_and_flags() {
         ("resume", target.clone(), 2, "needs_human: resume"),
         (
             "merge",
-            json!({"run":run_id,"argv":["--expect","deadbeef"]}),
+            json!({"run":run_id,"expect":"0123456789abcdef0123456789abcdef01234567"}),
             2,
             "merge: active merge requires a human principal",
         ),

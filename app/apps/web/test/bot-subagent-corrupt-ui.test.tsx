@@ -1,5 +1,4 @@
 import { fireEvent, render, screen } from "@testing-library/react";
-import type { ReactNode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { type BotRosterItem, BotWorkspace } from "@/components/bots/bot-workspace";
 import {
@@ -10,13 +9,9 @@ import {
 } from "@/components/bots/bots-api";
 import { DiagnosticsDrawer } from "@/components/bots/diagnostics-drawer";
 import { formatProviderAccountMutationError } from "@/components/settings/provider-accounts";
-import { ApiRequestError, ClientProvider } from "@/lib/api";
+import { ApiRequestError } from "@/lib/api";
 import { createFetcher } from "@/lib/api/http";
-import { createMockClient } from "@/lib/api/mock";
-
-const clientWrapper = ({ children }: { children: ReactNode }) => (
-  <ClientProvider client={createMockClient()}>{children}</ClientProvider>
-);
+import { ClientWrapper } from "./utils";
 
 function makeBot(overrides?: Partial<BotRosterItem>): BotRosterItem {
   return {
@@ -84,7 +79,7 @@ describe("corrupt subagentConfig UI state and owner-only botId errors", () => {
         onDispatchTicket={() => {}}
         onToggleRoutine={() => {}}
       />,
-      { wrapper: clientWrapper },
+      { wrapper: ClientWrapper },
     );
 
     fireEvent.click(screen.getByTestId("toggle-inspector-btn"));
@@ -109,7 +104,7 @@ describe("corrupt subagentConfig UI state and owner-only botId errors", () => {
         onDispatchTicket={() => {}}
         onToggleRoutine={() => {}}
       />,
-      { wrapper: clientWrapper },
+      { wrapper: ClientWrapper },
     );
 
     fireEvent.click(screen.getByTestId("toggle-inspector-btn"));

@@ -76,6 +76,18 @@ describe("project mode acknowledgement", () => {
     });
   });
 
+  it("returns the limits no field shows as the server sent them", async () => {
+    const unshown = { intakeBatchLimit: 0, ciGraceSeconds: 900, mainCiWatchSeconds: 3600 };
+    const send = vi.fn(async (_url: string, _init?: RequestInit) =>
+      Response.json({ ...saved, factoryLimits: unshown }),
+    );
+    vi.stubGlobal("fetch", send);
+    const { limits } = await api.setMode("p1", { mode: "manual" });
+    expect(limits).toMatchObject(unshown);
+    await api.setMode("p1", { mode: "manual", limits });
+    expect(JSON.parse(String(send.mock.calls[1]?.[1]?.body)).limits).toMatchObject(unshown);
+  });
+
   it("preserves the normalized response and nested limits", async () => {
     const response = {
       projectId: "p1",

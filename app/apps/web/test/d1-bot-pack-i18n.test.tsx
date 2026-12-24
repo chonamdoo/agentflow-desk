@@ -1,6 +1,5 @@
 import type { PackInstallPreview, ScenarioPackV1 } from "@codeden/contracts/bots";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import type { ReactNode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   BUILTIN_BOT_PACK_IDS,
@@ -16,16 +15,10 @@ import {
   mergeBotDetailIntoRosterItem,
 } from "@/components/bots/bots-api";
 import { BotPackInstallerModal } from "@/components/bots/p45-pages/BotPackInstallerModal";
-import { ClientProvider } from "@/lib/api";
-import { createMockClient } from "@/lib/api/mock";
 import { translate } from "@/lib/i18n";
 import { BotsPage } from "@/routes/bots";
 import { useLocaleStore } from "@/stores/locale";
-import { renderWithClient } from "./utils";
-
-const clientWrapper = ({ children }: { children: ReactNode }) => (
-  <ClientProvider client={createMockClient()}>{children}</ClientProvider>
-);
+import { ClientWrapper, renderWithClient } from "./utils";
 
 const HEX_A = "a".repeat(64);
 const HEX_B = "b".repeat(64);
@@ -243,7 +236,7 @@ describe("D1 Bot Pack i18n, Workspace Descriptions, InstallerModal & Starter Chi
         focusBotTrigger={1}
         onDispatchTicket={() => {}}
       />,
-      { wrapper: clientWrapper },
+      { wrapper: ClientWrapper },
     );
 
     expect(screen.getByTestId("bot-thread-localized-title").textContent).toBe("코딩");
@@ -325,7 +318,7 @@ describe("D1 Bot Pack i18n, Workspace Descriptions, InstallerModal & Starter Chi
         onDispatchTicket={() => {}}
         onRunBot={onRunBot}
       />,
-      { wrapper: clientWrapper },
+      { wrapper: ClientWrapper },
     );
 
     const chipsBox = screen.getByTestId("bot-starter-chips");
@@ -630,7 +623,7 @@ describe("D1 Bot Pack i18n, Workspace Descriptions, InstallerModal & Starter Chi
         onDispatchTicket={() => {}}
         onRunBot={onRunBot}
       />,
-      { wrapper: clientWrapper },
+      { wrapper: ClientWrapper },
     );
 
     const textarea = screen.getByTestId("bot-run-prompt-input") as HTMLTextAreaElement;

@@ -1,9 +1,8 @@
-import {
-  type AgentConfigDiff,
-  AgentConfigProvider,
-  type McpConfigScope,
-  type McpServerEntry,
-  type McpServerTarget,
+import type {
+  AgentConfigDiff,
+  McpConfigScope,
+  McpServerEntry,
+  McpServerTarget,
 } from "@codeden/contracts";
 import { useMutation } from "@tanstack/react-query";
 import { Loader2, PlugZap } from "lucide-react";
@@ -24,8 +23,8 @@ import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
 import { useClient } from "@/lib/api";
-import { useSnapshotData } from "@/lib/queries";
-import { providerName } from "./agent-config-labels";
+import { useProviderChoices } from "@/lib/provider-choices";
+import { PROVIDER_LABELS } from "./agent-config-labels";
 import { emptyMcpForm, formToSpec, type McpForm, mcpFormValid, specToForm } from "./mcp-form";
 import { McpTestResultView, useMcpTest } from "./mcp-test-result";
 import { PatchDialog } from "./patch-dialog";
@@ -72,11 +71,9 @@ export function McpServerDialog({
   onSaved: () => void;
 }) {
   const client = useClient();
-  const providers = useSnapshotData((s) => s.providers, undefined) ?? [];
-  const choices: string[] =
-    providers.length > 0 ? providers.map((p) => p.id) : AgentConfigProvider.options;
+  const choices = useProviderChoices(PROVIDER_LABELS);
   const [picked, setPicked] = useState<string | null>(null);
-  const provider = picked ?? choices[0] ?? "";
+  const provider = picked ?? choices.first;
   const [scope, setScope] = useState<McpConfigScope>("user");
   const [name, setName] = useState("");
   const [form, setForm] = useState<McpForm>(emptyMcpForm);
@@ -132,9 +129,13 @@ export function McpServerDialog({
   const valid = nameValid && mcpFormValid(form) && !needsProject && duplicateEntry === null;
   const testable = mcpFormValid(form) && !needsProject;
 
-  const runTest = () => void test.run({ ...target, name: nameValid ? name : "unsaved", spec });
+  const runTest = () => {
+    setPicked(provider);
+    void test.run({ ...target, name: nameValid ? name : "unsaved", spec });
+  };
 
   const preview = async () => {
+    setPicked(provider);
     setDiff(undefined);
     setDiffError(null);
     setReview(true);
@@ -182,10 +183,7 @@ export function McpServerDialog({
                       setScope("user");
                       if (p !== "claude" && form.type === "sse") set({ type: "http" });
                     }}
-                    options={choices.map((id) => ({
-                      value: id,
-                      label: providerName(providers, id),
-                    }))}
+                    options={choices.ids.map((id) => ({ value: id, label: choices.label(id) }))}
                   />
                 </div>
                 <Segmented
@@ -194,7 +192,7 @@ export function McpServerDialog({
                     resetTest();
                     setScope(nextScope);
                   }}
-                  options={SCOPES[provider] ?? USER_SCOPE}
+                  options={(Object.hasOwn(SCOPES, provider) && SCOPES[provider]) || USER_SCOPE}
                 />
               </div>
             )}
