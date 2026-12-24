@@ -571,6 +571,89 @@ final class PhoneActionsRealServerTests: XCTestCase {
         }
     }
 
+    func testPickingAProjectFromTheTitleOpensThatProjectsChat() async throws {
+        let folders = [try workFolder(), try workFolder(), try workFolder()]
+        UserDefaults.standard.removeObject(forKey: LastChatStore.key)
+        defer {
+            folders.forEach { try? FileManager.default.removeItem(at: $0) }
+            UserDefaults.standard.removeObject(forKey: LastChatStore.key)
+        }
+        try await withServer { server in
+            _ = try await owner(server, "POST", "/api/setup/complete", [:])
+            var projects: [String] = []
+            for (index, folder) in folders.enumerated() {
+                let project = try await owner(server, "POST", "/api/projects", ["name": "제목 전환 \(index)", "path": folder.path])
+                projects.append(try XCTUnwrap((project["project"] as? [String: Any])?["id"] as? String ?? project["id"] as? String))
+            }
+            var sessions: [String] = []
+            for index in 0..<2 {
+                let session = try await owner(server, "POST", "/api/sessions", [
+                    "projectId": projects[index], "cwd": folders[index].path, "title": "대화 \(index)",
+                    "provider": "claude", "role": "agent", "autonomy": "supervised"
+                ])
+                sessions.append(try XCTUnwrap((session["session"] as? [String: Any])?["id"] as? String ?? session["id"] as? String))
+            }
+            let phone = try await pair(server, scope: .standard)
+            LastChatStore().remember(LastChat(projectId: projects[0], sessionId: sessions[0]), on: phone.profile.id)
+            let before = try await sessionCount(on: server)
+
+            let (stores, router, window) = openApp(phone)
+            defer { closeApp(window) }
+            window.makeKeyAndOrderFront(nil)
+            try await wait("마지막 대화") { stores.projectSession.state.session?.id == sessions[0] }
+
+            try await chooseFromTitle(projects[1], in: window)
+            try await wait("고른 프로젝트의 대화") { stores.projectSession.state.session?.id == sessions[1] }
+            try await wait("마지막 대화 저장") {
+                LastChatStore().chat(on: phone.profile.id) == LastChat(projectId: projects[1], sessionId: sessions[1])
+            }
+
+            try await chooseFromTitle(projects[2], in: window)
+            try await wait("대화가 없는 프로젝트의 시작 화면") {
+                router.chat == .newChat && stores.orchestrator.state.selectedProjectId == projects[2]
+                    && self.element("project-start-title", in: window) != nil
+            }
+
+            try await chooseFromTitle("all", in: window)
+            try await wait("전체 대화") { router.chat == .overall && self.element("home-composer-field", in: window) != nil }
+
+            try await chooseFromTitle(projects[0], in: window)
+            try await wait("전체 화면에서 고른 프로젝트의 대화") {
+                guard case .session(_, let opened, _, _) = router.chat else { return false }
+                return opened == sessions[0] && stores.projectSession.state.session?.id == sessions[0]
+            }
+            XCTAssertEqual(router.homePath, [])
+            let after = try await sessionCount(on: server)
+            XCTAssertEqual(after, before)
+        }
+    }
+
+    private func sessionCount(on server: Desk) async throws -> Int {
+        let (status, reply) = try await SubagentStopRealServerTests.requestJSON(
+            method: "GET", url: server.baseURL.appendingPathComponent("/api/snapshot"), token: server.token, body: nil
+        )
+        XCTAssertEqual(status, 200)
+        return try XCTUnwrap(reply["sessions"] as? [[String: Any]]).count
+    }
+
+    private func chooseFromTitle(_ choice: String, in window: NSWindow) async throws {
+        try await press("home-project-target", in: window)
+        try await press("project-choice-\(choice)", in: window)
+        try await wait("프로젝트 고르기 닫기") { window.sheets.isEmpty }
+    }
+
+    private func press(_ id: String, in window: NSWindow) async throws {
+        try await wait("누를 수 있는 \(id)") {
+            guard let target = self.element(id, in: window), target.isAccessibilityEnabled?() == true else { return false }
+            _ = target.accessibilityPerformPress?()
+            return true
+        }
+    }
+
+    private func element(_ id: String, in window: NSWindow) -> AnyObject? {
+        elements(in: window).first { $0.accessibilityIdentifier?() == id }
+    }
+
     private func openApp(_ phone: Phone) -> (AppStores, AppRouter, NSWindow) {
         PushTokenCenter.shared.update(deviceToken: Data([0xab, 0xcd]))
         resetDependencies()
@@ -650,16 +733,21 @@ final class PhoneActionsRealServerTests: XCTestCase {
     }
 
     private func labels(in window: NSWindow) -> [String] {
+        elements(in: window).compactMap { $0.accessibilityLabel?() }
+    }
+
+    private func elements(in window: NSWindow) -> [AnyObject] {
         NSApplication.shared.perform(
             NSSelectorFromString("accessibilitySetValue:forAttribute:"),
             with: NSNumber(value: true), with: "AXEnhancedUserInterface" as NSString
         )
         window.contentView?.layoutSubtreeIfNeeded()
-        var found: [String] = []
+        var found: [AnyObject] = []
         var queue: [Any] = [window]
+        queue += window.sheets as [Any]
         while !queue.isEmpty {
             let next = queue.removeFirst() as AnyObject
-            if let label = next.accessibilityLabel?() { found.append(label) }
+            found.append(next)
             queue += next.accessibilityChildren?() ?? []
         }
         return found

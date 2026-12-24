@@ -211,6 +211,7 @@ final class ChatStartTests: XCTestCase {
     func testPickingAProjectFromTheTitleOfTheOverallChatOpensItsNewestChat() async throws {
         let (_, stores, router, screen) = try await openApp(snapshot)
         defer { screen.close() }
+        screen.show()
         await waitForScreen("마지막 대화") { root(router) != nil }
         router.showChat(.overall)
         stores.orchestrator.send(.selectProjectTarget(id: nil, name: nil))
@@ -231,6 +232,7 @@ final class ChatStartTests: XCTestCase {
     func testTheStatusPillOfAChatOpensTheStatusMenu() async throws {
         let (_, stores, router, screen) = try await openApp(snapshot)
         defer { screen.close() }
+        screen.show()
         await waitForScreen("마지막 대화") {
             screen.settle()
             return stores.projectSession.state.session != nil && screen.identifiers().contains("home-status-pill")
