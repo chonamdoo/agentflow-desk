@@ -7,7 +7,7 @@ use serde_json::Value;
 use crate::migrate::{DbError, DeskDb};
 use crate::settings::{is_known_provider_id, normalize_provider_id};
 use crate::write::{new_uuid, now_iso, with_write_tx};
-use crate::write_sessions::table_exists_on_conn;
+use crate::write_sessions::{BOT_TURN_LOGIN_PREFIX, table_exists_on_conn};
 
 pub const MAX_ACCOUNT_DISPLAY_ALIAS_CHARS: usize = 64;
 
@@ -320,6 +320,20 @@ fn value_mentions_account_id(val: &Value, account_id: &str) -> bool {
         _ => false,
     }
 }
+
+const RUNNING_TURNS_ON_ACCOUNT_SQL: &str = "SELECT COUNT(*) FROM turns t
+     JOIN sessions s ON s.id = t.session_id
+     LEFT JOIN desk_flags f ON f.key = ?2 || t.session_id || ':' || t.id
+     WHERE CASE WHEN f.key IS NULL THEN s.account_id
+                ELSE json_extract(f.value, '$.accountId') END = ?1
+       AND t.status IN ('running', 'queued')";
+
+const PENDING_APPROVALS_ON_ACCOUNT_SQL: &str = "SELECT COUNT(*) FROM session_tool_approvals a
+     JOIN sessions s ON s.id = a.session_id
+     LEFT JOIN desk_flags f ON f.key = ?2 || a.session_id || ':' || a.turn_id
+     WHERE CASE WHEN f.key IS NULL THEN s.account_id
+                ELSE json_extract(f.value, '$.accountId') END = ?1
+       AND a.status = 'pending'";
 
 fn bound_bots_for_account_on_conn(
     conn: &Connection,
@@ -689,10 +703,8 @@ impl DeskDb {
 
             let session_running_turns: i64 = if table_exists_on_conn(conn, "turns")? {
                 conn.query_row(
-                    "SELECT COUNT(*) FROM turns t
-                     JOIN sessions s ON s.id = t.session_id
-                     WHERE s.account_id = ?1 AND t.status IN ('running', 'queued')",
-                    [&aid],
+                    RUNNING_TURNS_ON_ACCOUNT_SQL,
+                    params![&aid, BOT_TURN_LOGIN_PREFIX],
                     |r| r.get(0),
                 )?
             } else {
@@ -714,10 +726,8 @@ impl DeskDb {
             let session_pending_approvals: i64 =
                 if table_exists_on_conn(conn, "session_tool_approvals")? {
                     conn.query_row(
-                        "SELECT COUNT(*) FROM session_tool_approvals a
-                         JOIN sessions s ON s.id = a.session_id
-                         WHERE s.account_id = ?1 AND a.status = 'pending'",
-                        [&aid],
+                        PENDING_APPROVALS_ON_ACCOUNT_SQL,
+                        params![&aid, BOT_TURN_LOGIN_PREFIX],
                         |r| r.get(0),
                     )?
                 } else {
@@ -805,10 +815,8 @@ impl DeskDb {
     ) -> Result<(), DbError> {
         if table_exists_on_conn(tx, "turns")? {
             let running: i64 = tx.query_row(
-                "SELECT COUNT(*) FROM turns t
-                 JOIN sessions s ON s.id = t.session_id
-                 WHERE s.account_id = ?1 AND t.status IN ('running', 'queued')",
-                [account_id],
+                RUNNING_TURNS_ON_ACCOUNT_SQL,
+                params![account_id, BOT_TURN_LOGIN_PREFIX],
                 |r| r.get(0),
             )?;
             if running > 0 {
@@ -820,10 +828,8 @@ impl DeskDb {
         }
         if table_exists_on_conn(tx, "session_tool_approvals")? {
             let pending: i64 = tx.query_row(
-                "SELECT COUNT(*) FROM session_tool_approvals a
-                 JOIN sessions s ON s.id = a.session_id
-                 WHERE s.account_id = ?1 AND a.status = 'pending'",
-                [account_id],
+                PENDING_APPROVALS_ON_ACCOUNT_SQL,
+                params![account_id, BOT_TURN_LOGIN_PREFIX],
                 |r| r.get(0),
             )?;
             if pending > 0 {

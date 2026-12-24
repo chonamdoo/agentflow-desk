@@ -1192,6 +1192,8 @@ elif NAME == "codex" and ARGS[:1] == ["app-server"]:
                 "usedPercent": 1, "windowDurationMins": 300, "resetsAt": 4102444800}}})
 elif NAME == "codex" and "exec" in ARGS:
     number = record(" ".join(ARGS) + (required(sys.stdin.read()) if ARGS[-1] == "-" else ""))
+    while os.path.exists(os.path.join(ROOT, "hold")):
+        time.sleep(0.02)
     if LOGGED_OUT:
         sys.stderr.write("401 Unauthorized: not logged in\n")
         sys.exit(1)
@@ -1396,6 +1398,22 @@ impl ServerFx {
         })
         .await
         .expect("turn reaches the status")
+    }
+
+    async fn wait_for_calls(&self, account: &str, count: usize) {
+        tokio::time::timeout(TIMEOUT, async {
+            while self
+                .received()
+                .iter()
+                .filter(|call| call["account"] == account)
+                .count()
+                < count
+            {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        })
+        .await
+        .expect("provider is called with the account")
     }
 
     async fn expect_account_unavailable(&self, chat: &str) {
@@ -1632,6 +1650,109 @@ async fn a_bot_call_with_a_picked_default_login_keeps_the_chosen_account() {
             expected.insert(1, "acc-used");
         }
         assert_eq!(accounts, expected, "{provider} queued={queued}");
+    }
+}
+
+#[tokio::test]
+async fn a_bot_call_is_tracked_under_the_account_the_bot_runs_with() {
+    for provider in ["claude", "codex"] {
+        let fx = ServerFx::start_recording("bot-runs", true).await;
+        let project = fx.create_project("Runs", "proj-a").await;
+        fx.verify_account("acc-used", provider).await;
+        fx.verify_account("acc-b", provider).await;
+        fx.create_helper_bot().await;
+        let made = fx
+            .create_session(&project, provider, Some("acc-used"))
+            .await;
+        let chat = made["sessionId"].as_str().expect("chat");
+        let made = fx
+            .create_session(&project, provider, Some("acc-used"))
+            .await;
+        let other = made["sessionId"].as_str().expect("other chat");
+        let to_chat = format!("/api/sessions/{chat}/messages");
+        let to_other = format!("/api/sessions/{other}/messages");
+        let call_bot = json!({
+            "text": "@helper check this",
+            "modelSelection": { "provider": provider, "accountId": "acc-b", "model": "default" }
+        });
+
+        fs::write(fx.sub("hold"), "").expect("hold the bot turn");
+        let (st, sent) = fx.api(Method::POST, &to_chat, Some(call_bot.clone())).await;
+        assert_eq!(st, StatusCode::OK, "{sent}");
+        fx.wait_for_calls("acc-b", 1).await;
+        for (account, in_use) in [("acc-b", true), ("acc-used", false)] {
+            let path = format!("/api/provider-accounts/{account}/impact");
+            let (st, impact) = fx.api(Method::GET, &path, None).await;
+            assert_eq!(st, StatusCode::OK, "{impact}");
+            assert_eq!(
+                impact["blockingWork"]["runningTurns"] != 0,
+                in_use,
+                "{provider} {account}: {impact}"
+            );
+        }
+        for (method, path, body) in [
+            (
+                Method::POST,
+                "/api/provider-accounts/acc-b/logout",
+                Some(json!({})),
+            ),
+            (Method::DELETE, "/api/provider-accounts/acc-b", None),
+        ] {
+            let (st, refused) = fx.api(method, path, body).await;
+            assert_eq!(st, StatusCode::CONFLICT, "{provider}: {refused}");
+            assert_eq!(refused["error"]["code"], "account_switch_blocked");
+            assert_eq!(refused["error"]["blockReason"], "turn_running");
+        }
+        for queued in [false, true] {
+            if queued {
+                let (st, sent) = fx
+                    .api(Method::POST, &to_chat, Some(json!({ "text": "next" })))
+                    .await;
+                assert_eq!(st, StatusCode::OK, "{sent}");
+            }
+            let (st, refused) = fx
+                .api(Method::POST, &to_other, Some(json!({ "text": "other" })))
+                .await;
+            assert_eq!(st, StatusCode::CONFLICT, "{provider}: {refused}");
+            assert_eq!(refused["error"]["code"], "account_concurrent_unsupported");
+        }
+        fs::remove_file(fx.sub("hold")).expect("release the bot turn");
+        fx.wait_for_turn(chat, 1, "completed").await;
+
+        fs::write(fx.sub("hold"), "").expect("hold the chat turn");
+        for message in [json!({ "text": "running question" }), call_bot.clone()] {
+            let (st, sent) = fx.api(Method::POST, &to_chat, Some(message)).await;
+            assert_eq!(st, StatusCode::OK, "{sent}");
+        }
+        let (st, refused) = fx
+            .api(Method::DELETE, "/api/provider-accounts/acc-b", None)
+            .await;
+        assert_eq!(st, StatusCode::CONFLICT, "{provider}: {refused}");
+        assert_eq!(refused["error"]["code"], "account_switch_blocked");
+        let (st, sent) = fx
+            .api(Method::POST, &to_other, Some(json!({ "text": "other" })))
+            .await;
+        assert_eq!(st, StatusCode::OK, "{provider}: {sent}");
+        fs::remove_file(fx.sub("hold")).expect("release the chat turn");
+        fx.wait_for_turn(chat, 3, "completed").await;
+        fx.wait_for_turn(other, 0, "completed").await;
+
+        fs::write(fx.sub("hold"), "").expect("hold the bot turn");
+        let (st, sent) = fx.api(Method::POST, &to_chat, Some(call_bot)).await;
+        assert_eq!(st, StatusCode::OK, "{sent}");
+        fx.wait_for_calls("acc-b", 3).await;
+        let (_, unused) = fx
+            .api(
+                Method::POST,
+                "/api/provider-accounts/acc-used/logout",
+                Some(json!({})),
+            )
+            .await;
+        assert_ne!(
+            unused["error"]["code"], "account_switch_blocked",
+            "{provider}: {unused}"
+        );
+        fs::remove_file(fx.sub("hold")).expect("release the bot turn");
     }
 }
 

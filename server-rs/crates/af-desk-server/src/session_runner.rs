@@ -6571,7 +6571,8 @@ async fn run_session_bot_handoff(
     let handoff_attachments = turn.attachments.to_vec();
     let handoff_attachment_context =
         crate::chat_attachments::format_attachments_prompt_block(&handoff_attachments);
-    let (payload, bot_turn) = run_db(&runtime.db, move |db| {
+    let (payload, bot_turn, bot_login) = run_db(&runtime.db, move |db| {
+        let (login_session_id, login_turn_id) = (session_id.clone(), turn_id.clone());
         let material = db.turn_material(&session_id, &turn_id)?;
         let selected = db.turn_subscription_model(&session_id, &turn_id)?;
         let turn_effort = db.turn_effort_patch(&session_id, &turn_id)?;
@@ -6597,6 +6598,7 @@ async fn run_session_bot_handoff(
                 parent_invocation_id,
             },
         )?;
+        let mut bot_login = None;
         if let Some(turn) = &mut bot_turn {
             turn.attachments = handoff_attachments;
             turn.attachment_context = handoff_attachment_context;
@@ -6648,11 +6650,33 @@ async fn run_session_bot_handoff(
                     turn.effort_override = Some(effort);
                 }
             }
+            bot_login = match &turn.model_selection {
+                Some(selected) => Some((selected.provider.clone(), selected.account_id.clone())),
+                None => crate::bot_chat_runner::resolve_bot_provider(db, &bot_id)
+                    .ok()
+                    .map(|(provider, _, account_id)| (provider, account_id)),
+            };
+            if let Some((provider, account_id)) = &bot_login {
+                let _ = db.set_bot_turn_login(
+                    &login_session_id,
+                    &login_turn_id,
+                    provider,
+                    account_id.as_deref(),
+                );
+            }
         }
-        Ok((response, bot_turn))
+        Ok((response, bot_turn, bot_login))
     })
     .await
     .map_err(crate::bot_chat_runner::bot_db_error)?;
+    if let Some((provider, account_id)) = &bot_login {
+        runtime.state.rebind_active_account_turn(
+            provider,
+            &turn.session.id,
+            turn.turn_id,
+            account_id.as_deref(),
+        );
+    }
     let (text, files) = match bot_turn {
         Some(bot_turn) => {
             let file_sink = Arc::clone(&bot_turn.file_sink);
@@ -8793,6 +8817,32 @@ fn keep_turn_rights_until_start(
     }
 }
 
+fn keep_running_bot_login(params: &SpawnTurnParams, running_turn_id: &str) {
+    let recorded = |turn_id: &str| {
+        params
+            .db
+            .bot_turn_login(&params.session.id, turn_id)
+            .ok()
+            .flatten()
+    };
+    let running = recorded(running_turn_id);
+    if running.is_none() && recorded(&params.turn_id).is_none() {
+        return;
+    }
+    let (provider, account_id) = running.unwrap_or_else(|| {
+        (
+            params.session.provider.clone(),
+            params.session.account_id.clone(),
+        )
+    });
+    params.state.rebind_active_account_turn(
+        &provider,
+        &params.session.id,
+        running_turn_id,
+        account_id.as_deref(),
+    );
+}
+
 /// Spawns a background provider CLI task for a session turn with explicit caller provenance.
 pub fn spawn_session_turn_with_provenance(
     mut params: SpawnTurnParams,
@@ -8880,6 +8930,9 @@ pub fn spawn_session_turn_with_provenance(
                         );
                     }
                 }
+                let running_turn_id = active.turn_id.clone();
+                drop(active_guard);
+                keep_running_bot_login(&params, &running_turn_id);
                 return;
             }
         }
@@ -8959,12 +9012,21 @@ pub fn spawn_session_turn_with_provenance(
             },
         );
     }
-    if let Some(ref aid) = params.session.account_id {
-        params.state.register_active_account_turn(
-            &params.session.provider,
-            &params.session.id,
-            aid,
-        );
+    let (login_provider, login_account) = params
+        .db
+        .bot_turn_login(&params.session.id, &params.turn_id)
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| {
+            (
+                params.session.provider.clone(),
+                params.session.account_id.clone(),
+            )
+        });
+    if let Some(ref aid) = login_account {
+        params
+            .state
+            .register_active_account_turn(&login_provider, &params.session.id, aid);
     }
 
     let post_register_estop_blocked = match params.db.get_estop_state() {
