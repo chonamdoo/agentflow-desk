@@ -12,9 +12,12 @@ pub mod codex;
 pub mod codex_auth;
 pub mod contract;
 pub mod drivers;
+pub mod feature_flags;
 pub mod live_progress;
 #[cfg(feature = "synthetic-provider")]
 pub mod synthetic;
+
+pub use feature_flags::{SkillOverrideStore, SkillSpec};
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -190,7 +193,7 @@ supported_providers! {
 
 pub const CAPABILITY_UNAVAILABLE_CODE: &str = "capability_unavailable";
 
-pub const AGY_READ_ONLY_UNAVAILABLE_MESSAGE: &str = "Antigravity (agy) does not enforce read-only or unattended ACP permission locks yet (providers.agy_read_only). Select Claude or Codex instead.";
+pub const AGY_READ_ONLY_UNAVAILABLE_MESSAGE: &str = "Antigravity (agy) does not enforce read-only or unattended ACP permission locks yet (providers.agy_read_only).";
 
 pub const fn is_read_only_or_unattended_permission(
     profile: ToolProfile,
@@ -205,6 +208,10 @@ pub const fn is_read_only_or_unattended_permission(
     )
 }
 
+pub fn agy_read_only_unavailable_message() -> String {
+    feature_flags::read_only_refusal(AGY_READ_ONLY_UNAVAILABLE_MESSAGE)
+}
+
 pub fn agy_read_only_lock_reason(data_dir: Option<&Path>) -> crate::capability::Reason {
     match read_only_lock_state(SupportedProvider::Agy, data_dir) {
         Some((_, crate::capability::State::Unavailable(reason))) => reason,
@@ -216,7 +223,7 @@ pub fn agy_read_only_capability_error(data_dir: Option<&Path>) -> ProviderError 
     ProviderError::CapabilityUnavailable {
         capability: af_protocol::capabilities::CapabilityId::ProvidersAgyReadOnly,
         reason: agy_read_only_lock_reason(data_dir),
-        message: AGY_READ_ONLY_UNAVAILABLE_MESSAGE.to_string(),
+        message: agy_read_only_unavailable_message(),
     }
 }
 
@@ -324,7 +331,7 @@ pub fn read_only_lock_rejection(
         ProviderError::CapabilityUnavailable {
             capability: spec.capability,
             reason,
-            message: spec.unavailable_message.to_string(),
+            message: feature_flags::read_only_refusal(spec.unavailable_message),
         }
     })
 }
@@ -612,7 +619,7 @@ pub fn agy_read_only_unavailable_response(
 ) -> hyper::Response<http_body_util::Full<bytes::Bytes>> {
     agy_read_only_unavailable_response_with_message(
         data_dir,
-        AGY_READ_ONLY_UNAVAILABLE_MESSAGE,
+        &agy_read_only_unavailable_message(),
         csp_host,
         skip_csp,
     )
@@ -767,6 +774,7 @@ pub struct ProviderDescriptor {
     pub turn: TurnSpec,
     pub capabilities: Capabilities,
     pub cli_update: CliUpdateSpec,
+    pub skills: SkillSpec,
 }
 
 impl ProviderDescriptor {
@@ -3216,33 +3224,39 @@ pub(crate) mod tests {
                 .expect("create session")
                 .0;
             assert_eq!(session.provider, id);
-            let refused = db
-                .create_live_session_user_question_unless_estopped(
-                    &af_desk_db::CreateLiveSessionQuestionInput {
-                        session_id: &session.id,
-                        turn_id: "turn-1",
-                        request_id: "request-1",
-                        title: "title",
-                        body: "body",
-                        questions: &[json!({
-                            "id": "q1",
-                            "question": "Which?",
-                            "options": [{"label": "A"}, {"label": "B"}],
-                        })],
-                    },
+            let questions = [json!({
+                "id": "q1",
+                "question": "Which?",
+                "options": [{"label": "A"}, {"label": "B"}],
+            })];
+            let ask = |provider_asks_questions: fn(&str) -> bool| {
+                let refused = db
+                    .create_live_session_user_question_unless_estopped(
+                        &af_desk_db::CreateLiveSessionQuestionInput {
+                            session_id: &session.id,
+                            turn_id: "turn-1",
+                            request_id: "request-1",
+                            title: "title",
+                            body: "body",
+                            questions: &questions,
+                            provider_asks_questions,
+                        },
+                    )
+                    .expect_err("the session has no turn to attach a question to");
+                matches!(
+                    refused,
+                    af_desk_db::DbError::Conflict {
+                        code: "unsupported_provider",
+                        ..
+                    }
                 )
-                .expect_err("the session has no turn to attach a question to");
-            let unsupported = matches!(
-                refused,
-                af_desk_db::DbError::Conflict {
-                    code: "unsupported_provider",
-                    ..
-                }
-            );
+            };
             assert_eq!(
-                !unsupported, declared.interactive_question,
-                "{id} question: {refused:?}"
+                !ask(feature_flags::asks_interactive_questions),
+                declared.interactive_question,
+                "{id} question"
             );
+            assert!(!ask(|_| true), "{id} question follows the caller's flag");
 
             assert_eq!(
                 coordinator.register_local_agent_handle(
@@ -3719,7 +3733,7 @@ pub(crate) mod tests {
                             ),
                             "{cell}"
                         );
-                        assert_ne!(err.message(), AGY_READ_ONLY_UNAVAILABLE_MESSAGE);
+                        assert_ne!(err.message(), agy_read_only_unavailable_message());
                     } else {
                         assert!(verdict.is_ok(), "{cell}");
                     }
