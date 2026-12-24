@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use af_desk_db::DeskDb;
 use af_desk_db::pm_swarm::{PmSwarmSlice, SliceState};
@@ -9,6 +10,7 @@ use tokio::sync::{Notify, watch};
 
 use super::cli::{AfCallKind, AfInvokeOptions, AfInvokeResult, invoke_af_with_options};
 use super::delegation::parse_af_start_output;
+use super::worker_autonomy::lowered_start_args;
 use crate::config::HostMode;
 use crate::factory::af_port::classify_start_result;
 use crate::factory::ports::StartOutcome as FactoryStartOutcome;
@@ -60,6 +62,25 @@ fn is_in_flight(request_id: &str) -> bool {
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .contains_key(request_id)
+}
+
+fn claim_start(request_id: &str) -> Option<StartInFlight> {
+    let mut starts = STARTS_IN_FLIGHT
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if starts.contains_key(request_id) {
+        return None;
+    }
+    starts.insert(request_id.to_string(), 1);
+    Some(StartInFlight(request_id.to_string()))
+}
+
+fn new_request_id() -> Option<String> {
+    let since_epoch = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
+    let millis = u64::try_from(since_epoch.as_millis()).ok()?;
+    let [a, b, c, d, e, f, g, h, i, j, ..] = uuid::Uuid::new_v4().into_bytes();
+    let id = uuid::Builder::from_unix_timestamp_millis(millis, &[a, b, c, d, e, f, g, h, i, j]);
+    Some(id.into_uuid().to_string())
 }
 
 /// One queued request exactly as the control ledger recorded it.
@@ -216,6 +237,13 @@ fn classify_outcome(out: &AfInvokeResult) -> StartOutcome {
     }
 }
 
+enum Lowering {
+    Unneeded,
+    Replaced(QueuedStart),
+    Skip,
+    NoSlot,
+}
+
 enum StartPermission {
     Blocked,
     Open,
@@ -286,23 +314,82 @@ impl QueueRound {
         }
     }
 
-    async fn call(&self, project: &ProjectQueue, start: &QueuedStart) -> StartOutcome {
-        let argv = start.argv(&self.host_id);
-        let result = invoke_af_with_options(AfInvokeOptions {
+    async fn af(
+        &self,
+        project: &ProjectQueue,
+        kind: AfCallKind,
+        argv: &[String],
+    ) -> Option<AfInvokeResult> {
+        invoke_af_with_options(AfInvokeOptions {
             home_dir: &self.home_dir,
             cwd: &project.path,
-            argv: &argv,
-            kind: AfCallKind::Write,
+            argv,
+            kind,
             human: false,
             timeout_override: None,
             kill_grace_override: None,
             state_root_override: None,
             publish_credential: self.publish_credential.as_deref(),
         })
-        .await;
-        match result {
-            Ok(out) => classify_outcome(&out),
-            Err(_) => StartOutcome::NextRound,
+        .await
+        .ok()
+        .filter(|out| !out.timed_out)
+    }
+
+    async fn call(&self, project: &ProjectQueue, start: &QueuedStart) -> StartOutcome {
+        let argv = start.argv(&self.host_id);
+        self.af(project, AfCallKind::Write, &argv)
+            .await
+            .map_or(StartOutcome::NextRound, |out| classify_outcome(&out))
+    }
+
+    async fn lower_permission(
+        &self,
+        project: &ProjectQueue,
+        start: &QueuedStart,
+        attended: bool,
+    ) -> Lowering {
+        let Some(start_args) =
+            lowered_start_args(&self.home_dir, &start.start_args, attended).await
+        else {
+            return Lowering::Unneeded;
+        };
+        let (Some(_claim), Some(request_id)) = (claim_start(&start.request_id), new_request_id())
+        else {
+            return Lowering::Skip;
+        };
+        let status = ["status".to_string(), "--board".to_string()];
+        let Some(board) = self
+            .af(project, AfCallKind::Read, &status)
+            .await
+            .filter(|out| out.code == Some(0))
+            .and_then(|out| serde_json::from_str::<Value>(out.stdout.trim()).ok())
+        else {
+            return Lowering::Skip;
+        };
+        if !board["control"]["hold"].is_null() || is_full(&board) {
+            return Lowering::NoSlot;
+        }
+        let still_queued = board["requests"].as_array().is_some_and(|requests| {
+            requests
+                .iter()
+                .any(|request| queued_start(request, &self.host_id).as_ref() == Some(start))
+        });
+        if !still_queued {
+            return Lowering::Skip;
+        }
+        let abort = [
+            "abort".to_string(),
+            "--request".to_string(),
+            start.request_id.clone(),
+        ];
+        match self.af(project, AfCallKind::Write, &abort).await {
+            Some(out) if matches!(out.code, Some(0 | 4)) => Lowering::Replaced(QueuedStart {
+                request_id,
+                origin: start.origin.clone(),
+                start_args,
+            }),
+            _ => Lowering::Skip,
         }
     }
 
@@ -325,7 +412,17 @@ impl QueueRound {
                     Some((slot, slice.slice_id))
                 }
             };
-            match self.call(project, start).await {
+            let attended = self.db.is_some() && slice.is_none();
+            let replaced = match self.lower_permission(project, start, attended).await {
+                Lowering::Unneeded => None,
+                Lowering::Replaced(replaced) => Some(replaced),
+                Lowering::Skip => continue,
+                Lowering::NoSlot => return,
+            };
+            if let (Some((slot, _)), Some(replaced)) = (&slice, &replaced) {
+                slot.link(&replaced.request_id);
+            }
+            match self.call(project, replaced.as_ref().unwrap_or(start)).await {
                 StartOutcome::Started(run_id) => {
                     if let Some((slot, slice_id)) = slice {
                         slot.settle(run_id.as_deref());
@@ -401,6 +498,29 @@ mod tests {
     use serde_json::json;
 
     const HOST: &str = "host-1";
+
+    #[test]
+    fn a_request_that_is_being_started_is_not_claimed_for_cancelling() {
+        let id = "claim-while-starting";
+        let argv = ["start", "--request-id", id].map(String::from);
+        let starting = track_start(&argv).expect("tracked");
+        assert!(claim_start(id).is_none());
+        drop(starting);
+        let claim = claim_start(id).expect("free");
+        assert!(claim_start(id).is_none() && is_in_flight(id));
+        drop(claim);
+        assert!(!is_in_flight(id));
+    }
+
+    #[test]
+    fn a_new_request_id_is_a_uuid_v7() {
+        let id = new_request_id().expect("clock");
+        assert_eq!(
+            uuid::Uuid::parse_str(&id).expect("uuid").get_version_num(),
+            7
+        );
+        assert_ne!(Some(id), new_request_id());
+    }
 
     fn request(id: &str, changes: &[(&str, Value)]) -> Value {
         let mut request = json!({

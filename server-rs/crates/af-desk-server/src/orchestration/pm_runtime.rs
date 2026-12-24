@@ -251,6 +251,12 @@ pub struct QueuedSliceSlot {
 }
 
 impl QueuedSliceSlot {
+    pub fn link(&self, af_request_id: &str) {
+        self.rt
+            .fair
+            .with_scheduler(|scheduler| scheduler.link_start(&self.request_id, af_request_id));
+    }
+
     /// Keeps the slot after the start ended, until the board shows its run or shows that no such run is live.
     pub fn settle(&self, run_id: Option<&str>) {
         self.rt
