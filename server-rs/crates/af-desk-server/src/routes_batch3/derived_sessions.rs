@@ -30,6 +30,7 @@ use crate::features::af_cli::cli::{
     AfCallKind, AfInvokeOptions, classify_project_add_refusal, invoke_af_with_options,
     parse_project_add_registration, project_add_invoke_error_payload,
 };
+use crate::features::read_api::registry::Registry;
 use crate::providers::SupportedProvider;
 use crate::routes_batch1::{db_error_response, run_db};
 use crate::routes_batch3::studios_workbench_factory::{
@@ -1959,13 +1960,35 @@ fn build_promote_project_payload(
     })
 }
 
-async fn is_registered_project_path(ctx: &Batch3Context<'_>, path: &str) -> Result<bool, RouteErr> {
+async fn phone_project_folder(
+    ctx: &Batch3Context<'_>,
+    path: &str,
+) -> Result<Option<String>, RouteErr> {
+    let Ok(scope) = ctx.as_batch1().recall_scope else {
+        return Ok(None);
+    };
     let path = PathBuf::from(path);
     run_db(ctx.db, move |db| {
-        Ok(db
+        if !path.is_absolute() {
+            return Ok(None);
+        }
+        let Ok(folder) = fs::canonicalize(&path) else {
+            return Ok(None);
+        };
+        let aliases = Registry::aliases(db)?;
+        let holders = db
             .list_projects(false)?
+            .into_iter()
+            .filter(|project| fs::canonicalize(&project.path).is_ok_and(|held| held == folder))
+            .collect::<Vec<_>>();
+        let all_allowed = holders
             .iter()
-            .any(|project| Path::new(&project.path) == path))
+            .all(|project| scope.allows(Some(&project.id), &aliases));
+        Ok(holders
+            .into_iter()
+            .next()
+            .filter(|_| all_allowed)
+            .map(|project| project.path))
     })
     .await
     .map_err(|e| RouteErr::db(e, ctx))
@@ -1989,7 +2012,7 @@ async fn run_promote(
             "target must be note, prd, or project",
         ));
     }
-    let req_path = parse_optional_str(&body, "path", None, false)?;
+    let mut req_path = parse_optional_str(&body, "path", None, false)?;
     if !matches!(ctx.ingress_mode, IngressMode::Local) && target == "project" && req_path.is_some()
     {
         return Err(RouteErr::json(
@@ -2001,9 +2024,11 @@ async fn run_promote(
     if target == "project"
         && let Some(path) = req_path.as_deref()
         && let Some(refusal) = access::refuse_new_project(&ctx.as_batch2()).await
-        && !is_registered_project_path(ctx, path).await?
     {
-        return Err(RouteErr::Raw(Box::new(refusal)));
+        let Some(registered) = phone_project_folder(ctx, path).await? else {
+            return Err(RouteErr::Raw(Box::new(refusal)));
+        };
+        req_path = Some(registered);
     }
     let explicit_filename = parse_optional_str(&body, "filename", Some(160), false)?;
     let explicit_title = parse_optional_str(&body, "title", Some(TITLE_MAX), false)?;

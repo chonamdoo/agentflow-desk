@@ -3938,18 +3938,7 @@ async fn a_restricted_phone_cannot_register_a_new_project_by_promoting_a_session
     answer_project_add(&fx.root);
     let db = Arc::clone(fx.state.db.as_ref().expect("db"));
     let alpha = fx.root.join("work-alpha");
-    let session = db
-        .create_session(
-            &json!({
-                "provider": "claude",
-                "sessionMode": "ideation",
-                "title": "Everyday Idea"
-            }),
-            af_desk_db::UsageInitiatorKind::Unknown,
-        )
-        .expect("create everyday session")
-        .0
-        .id;
+    let session = everyday_session(&db);
     let new_folder = fx.root.join("new-repo");
     let inside_allowed = alpha.join("nested");
     fs::create_dir_all(&new_folder).expect("mkdir new folder");
@@ -4051,6 +4040,143 @@ async fn a_restricted_phone_cannot_register_a_new_project_by_promoting_a_session
         assert_eq!(answer["projectId"], "proj-added", "{raw}");
     }
     assert_eq!(rows().0, before.0 + 1);
+    fx.stop().await;
+}
+
+fn everyday_session(db: &af_desk_db::DeskDb) -> String {
+    db.create_session(
+        &json!({
+            "provider": "claude",
+            "sessionMode": "ideation",
+            "title": "Everyday Idea"
+        }),
+        af_desk_db::UsageInitiatorKind::Unknown,
+    )
+    .expect("create everyday session")
+    .0
+    .id
+}
+
+async fn promote_folder(
+    fx: &ScopeFixture,
+    session: &str,
+    token: &str,
+    folder: &Path,
+) -> (StatusCode, Value, String) {
+    let route = format!("/api/sessions/{session}/promote");
+    let body = json!({ "target": "project", "path": folder });
+    send_json(fx.port, token, "POST", &route, Some(&body)).await
+}
+
+fn standard_restricted_tokens() -> Vec<&'static str> {
+    restricted_phones()
+        .into_iter()
+        .filter(|(_, scope, _)| *scope == "mobile:standard")
+        .map(|(token, _, _)| token)
+        .collect()
+}
+
+#[tokio::test]
+async fn a_restricted_phone_reaches_its_project_under_any_spelling_of_the_folder() {
+    use std::os::unix::fs::symlink;
+
+    let fx = start_scope_fixture("promote-spelling").await;
+    answer_project_add(&fx.root);
+    let db = Arc::clone(fx.state.db.as_ref().expect("db"));
+    let session = everyday_session(&db);
+    let alpha = fx.root.join("work-alpha");
+    let link = fx.root.join("link-to-alpha");
+    symlink(&alpha, &link).expect("link alpha");
+    let resolved = fs::canonicalize(&alpha).expect("resolve alpha");
+
+    let tokens = standard_restricted_tokens();
+    for token in &tokens {
+        for folder in [&link, &resolved] {
+            let (status, answer, raw) = promote_folder(&fx, &session, token, folder).await;
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "{token} {}: {raw}",
+                folder.display()
+            );
+            assert_eq!(answer["action"], "registered_project", "{raw}");
+            assert_eq!(answer["projectId"], "proj-alpha", "{raw}");
+        }
+    }
+    assert_eq!(
+        project_add_calls(&fx.root),
+        vec![format!("project add {}", alpha.display()); tokens.len() * 2]
+    );
+
+    for token in [UNRESTRICTED_PHONE, TEST_TOKEN] {
+        fs::remove_file(fx.root.join("bin/calls.log")).expect("reset calls");
+        let (status, answer, raw) = promote_folder(&fx, &session, token, &link).await;
+        assert_eq!(status, StatusCode::OK, "{raw}");
+        assert_eq!(answer["action"], "registered_project", "{raw}");
+        assert_eq!(
+            project_add_calls(&fx.root),
+            [format!("project add {}", link.display())]
+        );
+    }
+    fx.stop().await;
+}
+
+#[tokio::test]
+async fn a_restricted_phone_cannot_use_another_projects_registration_of_a_folder() {
+    use std::os::unix::fs::symlink;
+
+    let fx = start_scope_fixture("promote-owner-of-folder").await;
+    answer_project_add(&fx.root);
+    let db = Arc::clone(fx.state.db.as_ref().expect("db"));
+    let session = everyday_session(&db);
+    let (token, _, _) = MULTI_PHONE;
+    let move_charlie = |folder: &Path| {
+        let folder = folder.to_string_lossy().into_owned();
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE projects SET path = ?1 WHERE id = 'proj-charlie'",
+                [&folder],
+            )?;
+            Ok(())
+        })
+        .expect("move charlie");
+    };
+    let own = fx.root.join("work-charlie/deep/er");
+    let inside_own = own.join("inside");
+    let elsewhere = fx.root.join("elsewhere");
+    fs::create_dir_all(&inside_own).expect("mkdir inside");
+    fs::create_dir_all(&elsewhere).expect("mkdir elsewhere");
+    move_charlie(&own);
+
+    let short = fx.root.join("short");
+    symlink(&inside_own, &short).expect("link into charlie");
+    db.create_project(&json!({"id": "proj-hidden", "path": short.to_string_lossy()}))
+        .expect("create hidden project");
+    let shared = fx.root.join("shared");
+    symlink(&elsewhere, &shared).expect("link elsewhere");
+    db.create_project(&json!({"id": "proj-shared", "path": shared.to_string_lossy()}))
+        .expect("create shared project");
+
+    let (status, _, raw) = promote_folder(&fx, &session, token, &own).await;
+    assert_eq!(status, StatusCode::OK, "{raw}");
+    fs::remove_file(fx.root.join("bin/calls.log")).expect("reset calls");
+
+    let refused = |folder: PathBuf| {
+        let fx = &fx;
+        let session = &session;
+        async move {
+            let (status, answer, raw) = promote_folder(fx, session, token, &folder).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{}: {raw}", folder.display());
+            assert_eq!(answer["error"]["code"], "project_add_restricted", "{raw}");
+        }
+    };
+    refused(short).await;
+    fs::remove_file(&shared).expect("unlink shared");
+    symlink(&own, &shared).expect("point shared at charlie");
+    refused(own.clone()).await;
+    move_charlie(&std::env::current_dir().expect("current dir"));
+    refused(PathBuf::from(".")).await;
+    assert_eq!(project_add_calls(&fx.root), Vec::<String>::new());
     fx.stop().await;
 }
 
