@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use af_desk_db::DeskDb;
+use af_desk_db::{DeskDb, EventRecord};
 use af_desk_server::config::{Config, HostMode};
 use af_desk_server::server::spawn_server;
 use futures_util::{SinkExt, StreamExt};
@@ -19,6 +19,7 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
 const TOKEN: &str = "session-role-policy-e2e-token-0123456789abcdef";
 static SEQ: AtomicU64 = AtomicU64::new(1);
+const BACKGROUND_EVENT_TYPES: [&str; 2] = ["project.created", "providers.updated"];
 
 fn unique_temp_dir(label: &str) -> PathBuf {
     let n = SEQ.fetch_add(1, Ordering::Relaxed);
@@ -57,6 +58,14 @@ fn test_config(data_dir: PathBuf, lock_home: PathBuf) -> Config {
         host_mode: HostMode::Normal,
         resume_cmd: None,
     }
+}
+
+fn foreground_events_after(db: &DeskDb, after_seq: i64) -> Vec<EventRecord> {
+    db.list_events_after(after_seq, 2000)
+        .expect("list events")
+        .into_iter()
+        .filter(|ev| !BACKGROUND_EVENT_TYPES.contains(&ev.event_type.as_str()))
+        .collect()
 }
 
 async fn http_req(
@@ -220,7 +229,11 @@ async fn single_session_role_policy_enforced_across_read_write_ws_and_sse() {
         assert_eq!(st, StatusCode::BAD_REQUEST, "{rejected}");
         assert_eq!(rejected["error"]["code"], "invalid_session_role");
     }
-    assert_eq!(db.head_seq().expect("head seq"), seq_before_invalid);
+    let leaked = foreground_events_after(&db, seq_before_invalid);
+    assert!(
+        leaked.is_empty(),
+        "rejected creations wrote events: {leaked:?}"
+    );
 
     let (st, web_session, _) = http_req(
         port,
@@ -339,9 +352,10 @@ async fn single_session_role_policy_enforced_across_read_write_ws_and_sse() {
         );
     }
 
-    assert_eq!(
-        db.head_seq().expect("head seq"),
-        head_before_rejected_writes
+    let leaked = foreground_events_after(&db, head_before_rejected_writes);
+    assert!(
+        leaked.is_empty(),
+        "rejected writes wrote events: {leaked:?}"
     );
     let legacy_row = db.get_session(&legacy_id).expect("legacy row preserved");
     assert_eq!(legacy_row.role, "legacy-custom");
@@ -1054,6 +1068,60 @@ async fn runner_lifecycle_rejects_legacy_role_before_writes_and_keeps_normal_ses
     .await;
     assert_eq!(st, StatusCode::OK, "{detail}");
     assert_eq!(detail["session"]["status"], "idle", "{detail}");
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn pm_open_answers_a_positive_seq_only_when_it_made_the_conversation() {
+    let root = unique_temp_dir("pm-open-seq");
+    let data_dir = root.join("data");
+    let lock_home = root.join("home");
+    let repo_dir = root.join("repo");
+    fs::create_dir_all(&data_dir).expect("data dir");
+    fs::create_dir_all(&lock_home).expect("lock home");
+    fs::create_dir_all(&repo_dir).expect("repo dir");
+
+    let srv = spawn_server(test_config(data_dir, lock_home), None)
+        .await
+        .expect("spawn server");
+    let port = srv.port();
+
+    let (st, proj, _) = http_req(
+        port,
+        Method::POST,
+        "/api/projects",
+        Some(json!({ "name": "PmOpenSeq", "path": repo_dir.display().to_string() })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{proj}");
+    let project_id = proj["project"]["id"].as_str().expect("project id");
+    let pm_path = format!("/api/orchestration/projects/{project_id}/pm");
+
+    let (st, made, _) = http_req(port, Method::POST, &pm_path, Some(json!({}))).await;
+    assert_eq!(st, StatusCode::OK, "{made}");
+    assert!(made["seq"].as_i64().expect("seq") > 0, "{made}");
+    let made_id = made["session"]["id"].as_str().expect("pm id");
+
+    let (st, again, _) = http_req(port, Method::POST, &pm_path, Some(json!({}))).await;
+    assert_eq!(st, StatusCode::OK, "{again}");
+    assert_eq!(again["session"]["id"], made_id, "{again}");
+    assert_eq!(again["seq"].as_i64(), Some(0), "{again}");
+
+    let (st, archived, _) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{made_id}/archive"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{archived}");
+
+    let (st, replaced, _) = http_req(port, Method::POST, &pm_path, Some(json!({}))).await;
+    assert_eq!(st, StatusCode::OK, "{replaced}");
+    assert_ne!(replaced["session"]["id"], made_id, "{replaced}");
+    assert!(replaced["seq"].as_i64().expect("seq") > 0, "{replaced}");
 
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);

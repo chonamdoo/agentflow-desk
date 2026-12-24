@@ -167,7 +167,6 @@ describe("Settings layout, autonomy pick cards, and shortcut table", () => {
         "help",
         "theme",
         "settings",
-        "orchestrator",
         "inbox",
         "filterSidebar",
         "sidebar",

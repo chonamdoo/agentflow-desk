@@ -10,6 +10,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { formatAt, timezones } from "@/lib/cron";
+import { useI18n } from "@/lib/i18n";
 import {
   DAY_NAMES,
   fromCron,
@@ -52,10 +53,7 @@ function Pick<T extends string | number>({
         if (found) onChange(found.value);
       }}
     >
-      <SelectTrigger
-        className={cn("h-8 w-auto min-w-24 text-[13px]", className)}
-        aria-label={label}
-      >
+      <SelectTrigger className={cn("h-8 w-auto min-w-24 t-ui", className)} aria-label={label}>
         <SelectValue />
       </SelectTrigger>
       <SelectContent>
@@ -78,14 +76,15 @@ function TimeInput({
   onChange: (v: string) => void;
   disabled?: boolean;
 }) {
+  const { t } = useI18n();
   return (
     <Input
       type="time"
-      aria-label="Time"
+      aria-label={t("automations.schedule.time")}
       value={value}
       disabled={disabled}
       onChange={(e) => e.target.value && onChange(e.target.value)}
-      className="h-8 w-28 text-[13px]"
+      className="h-8 w-28 t-ui"
     />
   );
 }
@@ -103,17 +102,25 @@ function ChoiceFields({
   onChange: (c: ScheduleChoice) => void;
   disabled?: boolean;
 }) {
-  const text = "text-xs text-muted-foreground";
+  const { lang, t } = useI18n();
+  const ko = lang === "ko";
+  const word = (en: string, korean: string) => {
+    const label = ko ? korean : en;
+    return label && <span className="text-xs text-muted-foreground">{label}</span>;
+  };
   switch (choice.kind) {
     case "minutes":
       return (
         <>
-          <span className={text}>every</span>
+          {word("every", "")}
           <Pick
-            label="Minutes"
+            label={t("automations.schedule.minutes")}
             value={choice.every}
             disabled={disabled}
-            options={MINUTE_STEPS.map((n) => ({ value: n, label: `${n} minutes` }))}
+            options={MINUTE_STEPS.map((n) => ({
+              value: n,
+              label: ko ? `${n}분마다` : `${n} minutes`,
+            }))}
             onChange={(every) => onChange({ ...choice, every })}
           />
         </>
@@ -121,22 +128,25 @@ function ChoiceFields({
     case "hours":
       return (
         <>
-          <span className={text}>every</span>
+          {word("every", "")}
           <Pick
-            label="Hours"
+            label={t("automations.schedule.hours")}
             value={choice.every}
             disabled={disabled}
-            options={HOUR_STEPS.map((n) => ({ value: n, label: n === 1 ? "hour" : `${n} hours` }))}
+            options={HOUR_STEPS.map((n) => ({
+              value: n,
+              label: ko ? `${n}시간마다` : n === 1 ? "hour" : `${n} hours`,
+            }))}
             onChange={(every) => onChange({ ...choice, every })}
           />
-          <span className={text}>at minute</span>
+          {word("at minute", choice.every === 1 ? "매시" : "")}
           <Pick
-            label="Minute past the hour"
+            label={t("automations.schedule.minuteOfHour")}
             value={choice.minute}
             disabled={disabled}
             options={[0, 5, 10, 15, 20, 30, 45].map((n) => ({
               value: n,
-              label: `:${String(n).padStart(2, "0")}`,
+              label: ko ? `${n}분` : `:${String(n).padStart(2, "0")}`,
             }))}
             onChange={(minute) => onChange({ ...choice, minute })}
           />
@@ -146,7 +156,7 @@ function ChoiceFields({
     case "weekdays":
       return (
         <>
-          <span className={text}>at</span>
+          {word("at", "")}
           <TimeInput
             value={choice.time}
             disabled={disabled}
@@ -157,15 +167,18 @@ function ChoiceFields({
     case "weekly":
       return (
         <>
-          <span className={text}>on</span>
+          {word("on", "")}
           <Pick
-            label="Day of the week"
+            label={t("automations.schedule.day")}
             value={choice.day}
             disabled={disabled}
-            options={[1, 2, 3, 4, 5, 6, 0].map((d) => ({ value: d, label: DAY_NAMES[d] ?? "" }))}
+            options={[1, 2, 3, 4, 5, 6, 0].map((d) => ({
+              value: d,
+              label: DAY_NAMES[lang][d] ?? "",
+            }))}
             onChange={(day) => onChange({ ...choice, day })}
           />
-          <span className={text}>at</span>
+          {word("at", "")}
           <TimeInput
             value={choice.time}
             disabled={disabled}
@@ -176,18 +189,18 @@ function ChoiceFields({
     case "monthly":
       return (
         <>
-          <span className={text}>on the</span>
+          {word("on the", "")}
           <Pick
-            label="Day of the month"
+            label={t("automations.schedule.monthDay")}
             value={choice.day}
             disabled={disabled}
             options={Array.from({ length: 28 }, (_, i) => ({
               value: i + 1,
-              label: ordinal(i + 1),
+              label: ko ? `${i + 1}일` : ordinal(i + 1),
             }))}
             onChange={(day) => onChange({ ...choice, day })}
           />
-          <span className={text}>at</span>
+          {word("at", "")}
           <TimeInput
             value={choice.time}
             disabled={disabled}
@@ -198,13 +211,13 @@ function ChoiceFields({
     case "custom":
       return (
         <Input
-          aria-label="Cron expression"
+          aria-label={t("automations.schedule.cron")}
           value={choice.expression}
           disabled={disabled}
           spellCheck={false}
           placeholder="0 9 * * 1-5"
           onChange={(e) => onChange({ kind: "custom", expression: e.target.value })}
-          className="h-8 w-56 font-mono text-[13px]"
+          className="h-8 w-56 max-w-full font-mono t-ui"
         />
       );
   }
@@ -226,6 +239,7 @@ export function SchedulePicker({
   disabled?: boolean;
   projectTimezone: string;
 }) {
+  const { lang, t } = useI18n();
   const id = useId();
   // Custom stays custom while editing, even when the cron happens to match a human choice.
   const [custom, setCustom] = useState(() => fromCron(trigger.expression).kind === "custom");
@@ -237,24 +251,27 @@ export function SchedulePicker({
     onChange({ ...trigger, expression: next.kind === "custom" ? next.expression : toCron(next) });
   };
   const tz = trigger.timezone || projectTimezone;
-  const preview = schedulePreview(trigger.expression, tz);
+  const preview = schedulePreview(trigger.expression, tz, 3, undefined, lang);
   return (
     <div className="space-y-3" data-testid="schedule-picker">
       <div className="flex flex-wrap items-center gap-2">
         <Pick<ScheduleKind>
-          label="How often"
+          label={t("automations.schedule.howOften")}
           value={choice.kind}
           disabled={disabled}
-          className="min-w-40"
-          options={SCHEDULE_KINDS.map((k) => ({ value: k.id, label: k.label }))}
+          className="min-w-[min(10rem,100%)]"
+          options={SCHEDULE_KINDS.map((kind) => ({
+            value: kind,
+            label: t(`automations.schedule.kind.${kind}`),
+          }))}
           onChange={(kind) => kind !== choice.kind && set(switchKind(kind, choice))}
         />
         <ChoiceFields choice={choice} onChange={set} disabled={disabled} />
       </div>
       <Field
-        label="Timezone"
+        label={t("automations.schedule.timezone")}
         htmlFor={`${id}-tz`}
-        help={`Empty: the project's timezone (${projectTimezone}).`}
+        help={t("automations.schedule.timezoneHelp", { tz: projectTimezone })}
         className="max-w-xs"
       >
         <Input
@@ -264,7 +281,7 @@ export function SchedulePicker({
           placeholder={projectTimezone}
           disabled={disabled}
           onChange={(e) => onChange({ ...trigger, timezone: e.target.value.trim() || undefined })}
-          className="h-8 text-[13px]"
+          className="h-8 t-ui"
         />
         <datalist id={`${id}-tzs`}>
           {timezones().map((z) => (
@@ -287,7 +304,9 @@ export function SchedulePicker({
           )}
         />
         {preview.error ? (
-          <span className="text-[var(--failed)]">{preview.error}</span>
+          <span className="text-[var(--failed)]">
+            {t("automations.schedule.invalid", { error: preview.error })}
+          </span>
         ) : (
           <span className="min-w-0">
             <span className="font-medium text-fg" data-testid="schedule-summary">
@@ -298,7 +317,9 @@ export function SchedulePicker({
               <code className="ml-1.5 font-mono ink3">{trigger.expression}</code>
             )}
             <span className="mt-1 block ink3">
-              Next: {preview.next.map((d) => formatAt(d, tz)).join("  ·  ")}
+              {t("automations.schedule.next", {
+                runs: preview.next.map((d) => formatAt(d, lang, tz)).join("  ·  "),
+              })}
             </span>
           </span>
         )}
