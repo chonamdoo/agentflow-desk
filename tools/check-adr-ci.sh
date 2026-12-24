@@ -118,6 +118,7 @@ GENERATED_CONTRACTS_DIR="$REPO_ROOT/$GENERATED_CONTRACTS_REL"
 ADR_LINT_PKG="af-adr-lint"
 DESK_PROTOCOL_PKG="desk-protocol"
 DESK_SERVER_PKG="af-desk-server"
+DESK_SERVER_TEST_FEATURES=(--features test-support)
 PINNED_AF_TEST_TARGET="pinned_af_capability_contract"
 G1_WIRING_TEST_TARGET="g1_wiring_gate"
 ARCH_LINT_PKG="af-arch-lint"
@@ -142,54 +143,124 @@ STAGE10_DESK_PROTOCOL_UNIT_TARGETS=(
   "realtime_sync_regressions"
 )
 STAGE10_SERVER_ISOLATED_E2E_TARGETS=(
+  "account_failover_bot_e2e"
+  "account_failover_session_e2e"
+  "af_abort_target"
+  "af_review_q2_e2e"
   "agent_config_unified_api"
+  "agy_model_discovery"
+  "agy_usage_probe"
   "artifact_security"
   "automations_engine_g05_g59_e2e"
   "automations_starter_templates_upcoming_e2e"
   "batch1_reads"
+  "batch2_control_crud"
   "batch3_sessions_bots"
   "batch4_realtime_cutover"
   "bot_approvals_g10_e2e"
+  "bot_tool_approval_execute_e2e"
   "bot_channel_owner_only"
+  "bot_genui_g66_e2e"
+  "bot_message_phase_e2e"
+  "bot_runner_mcp_4axis"
   "bot_runtime_4axis_routes"
   "bot_skill_health_api"
+  "bot_skills_g4_e2e"
+  "bot_skills_g67_e2e"
+  "bot_subagents_e2e"
   "bot_templates_g15_e2e"
   "bot_workflows_g11_g39_e2e"
   "bots_backup_onboarding_e2e"
   "bots_fail_closed"
   "bots_library_integrity"
+  "browser_core_w14"
+  "browser_live_e2e"
+  "capability_contract"
   "channel_pairings_security"
   "channels_connectors_p3_e2e"
   "channels_ops_tickets_inbound_g32_e2e"
+  "claude_session_isolation"
+  "codebase_gardener_bot_e2e"
   "codeden_678_685_http"
   "codeden_679_provider_disable"
   "codeden_684_project_config_http"
+  "combo_e2e_matrix"
   "dark_factory_integration"
   "decision_evidence_e2e"
+  "deep_drill_bot_e2e"
   "derived_sessions_e2e"
+  "desk_doctor_cli"
+  "desk_ux_reliability_wave_b"
+  "everyday_think_sessions"
+  "external_mcp_installs_e2e"
   "factory_admit_issue_key"
+  "factory_followups_set_type_e2e"
+  "factory_loop_e2e"
   "fix_rust_agy_codex_audit"
   "fix_rust_effort_validation"
   "gap_closure_integration"
+  "github_cli_g34_g35_e2e"
   "history_paging"
+  "host_boot_hold_and_adopt"
+  "host_cli"
+  "leader_ro_pm_e2e"
   "market_research_skill_e2e"
+  "mcp_endpoint_spec"
+  "mcp_p1_runtime_and_diff_e2e"
   "mcp_png_boundary"
   "mcp_security_p0"
   "mobile_auth_surface"
+  "mobile_bot_chat_tailscale_e2e"
+  "mobile_pair_e2e"
   "mobile_parity_e2e"
   "mobile_qa_contract"
+  "model_switch_and_realtime_fixes"
+  "no_comment_policy_e2e"
+  "pm_session_perf_and_display"
+  "proc_profiles_hardening"
+  "progress_heartbeats_e2e"
   "project_add_diagnostic"
+  "project_brief_mcp_e2e"
+  "project_settings_clone_e2e"
   "projects_create_contract_e2e"
+  "provider_account_probe_e2e"
+  "publish_credential"
+  "qa_arm_b_synthetic_verdicts"
+  "qa_browser_cdp"
   "qa_build_binding_regression"
   "qa_commit_sha_and_artifact_g4"
   "qa_evidence_strict_contract"
+  "qa_mobile_local_e2e"
   "qa_node_lease_and_room_dedup"
   "qa_node_security_and_artifacts"
   "qa_summary_e2e"
+  "runtime_reliability_hardening"
   "schedule_calendar"
   "security_fs_cors_repairing"
+  "self_improvement_api"
+  "session_chat_runner"
+  "session_tool_approval_e2e"
   "settings_g48_e2e"
+  "settings_g49_e2e"
+  "setup_onboarding_api"
+  "skills_auto_loader_e2e"
+  "slash_commands_g54_e2e"
+  "smalls_parity_e2e"
+  "ssh_attach_security"
+  "stream_drain_resilience"
+  "tailscale_desired"
+  "tailscale_serve_pairing"
+  "usage_initiator_kind_journey_e2e"
+  "usage_ledger_e2e"
+  "user_regression_cases"
+  "vault_crypto_opt_a"
+  "voice_g55_e2e"
+  "w7c_tier1_e2e"
   "w8_ux_2b_e2e"
+  "wave0_integration"
+  "work_items_compaction_e2e"
+  "workbench_git_ahead_behind_and_turns"
+  "workbench_git_write_lease"
 )
 MODEL_MANIFEST_REL="design/model/Cargo.toml"
 MODEL_MANIFEST="$REPO_ROOT/$MODEL_MANIFEST_REL"
@@ -214,6 +285,7 @@ SERVER_TEST_TARGETS=(
   "dc4_session_turn_origin"
   "dc4_decision_metrics_e2e"
   "conversation_recall_cr1_e2e"
+  "mobile_project_scope_e2e"
   "policy_shadow_e2e"
   "policy_stop_enforce_e2e"
   "policy_provider_model_enforce_e2e"
@@ -224,11 +296,15 @@ SERVER_TEST_TARGETS=(
   "oncall_repro_class_b_off_claim_e2e"
   "qa_node_report_evidence_real_node_e2e"
   "af_projection_recovery_e2e"
+  "projection_hot_journal_e2e"
   "response_style_redelivery_e2e"
   "turn_error_retryable_e2e"
   "setup_status_auth_invalidation_e2e"
   "mcp_filesystem_risk_tier_e2e"
   "git_dir_isolation"
+  "git_status_provider_dirs_e2e"
+  "af_op_permissions_e2e"
+  "pr_merge_permissions_e2e"
   "af_start_model_selection"
   "af_cli_dynamic_capabilities_e2e"
   "usage_af_run_breakdown_e2e"
@@ -318,6 +394,15 @@ SERVER_LIB_TEST_FILTERS=(
   "worktree_retirement"
   "worktree_removal"
   "retire_by_identity"
+  "every_registered_provider_declares_guardable_dirs_and_credential_env_vars"
+  "every_provider_settings_dir_is_protected_and_lookalikes_stay_allowed"
+  "every_provider_settings_dir_is_hidden_and_lookalikes_stay_visible"
+  "skill_probe_child_keeps_plain_env_and_drops_every_provider_credential"
+  "session_isolation_denies_every_other_provider_settings_dir_but_not_its_own"
+  "default_policy_refuses_a_turn_without_other_provider_dirs"
+  "external_mcp_env_cannot_redirect_any_provider_profile_dir"
+  "hard_deny_blocks_every_provider_credential_file_only"
+  "protected_scope_blocks_every_registered_provider_settings_dir_under_home"
 )
 
 G1_SERVER_PKGS=(
@@ -331,7 +416,7 @@ STAGE10_CARGO_TEST_SPECS=(
   "$JOURNEY_RUNNER_PKG|--lib --bins"
   "$POLICY_PKG|"
   "$PROTOCOL_PKG|"
-  "af-desk-db|--lib --test pm_swarm_db --test af_delegate_tool_gate --test project_brief_read --test dc4_conversation_refs --test provider_allowlist_seed --test property_storage --test direct_api_harness_binding --test qa_oncall_repro_db --test qa_cancel_ack_db --test provider_account_key_generation --test qa_report_evidence_db --test qa_oncall_repro_followups_db --test direct_api_owner_only_chat --test session_work_key_conflicts --test bot_genui_db --test bot_home_skills --test bot_message_phase --test bot_policy_decide --test bot_resume_reseed --test bot_runtime_4axis --test bot_skill_health --test bot_templates_db --test bot_turn_context --test channel_pairings_db --test codeden_678_685 --test db_batch2_writes --test db_batch3_sessions_bots --test db_migrations_and_reads --test desk_retention --test doctor_probe --test factory_schema --test global_search_pagination --test migrations_location --test no_comment_policy_db --test project_agent_ci_env_db --test project_config_684 --test qa_lease_and_room_db --test qa_summary_skills_p0 --test self_improvement_redaction --test tool_guardrails_and_computer_scope --test usage_cache_metrics --test usage_initiator_kind"
+  "af-desk-db|--lib --test pm_swarm_db --test post_merge_watch_db --test af_delegate_tool_gate --test project_brief_read --test dc4_conversation_refs --test provider_allowlist_seed --test property_storage --test direct_api_harness_binding --test qa_oncall_repro_db --test qa_cancel_ack_db --test provider_account_key_generation --test qa_report_evidence_db --test qa_oncall_repro_followups_db --test direct_api_owner_only_chat --test session_work_key_conflicts --test bot_genui_db --test bot_home_skills --test bot_message_phase --test bot_policy_decide --test bot_resume_reseed --test bot_runtime_4axis --test bot_skill_health --test bot_templates_db --test bot_turn_context --test channel_pairings_db --test codeden_678_685 --test db_batch2_writes --test db_batch3_sessions_bots --test db_migrations_and_reads --test desk_retention --test doctor_probe --test factory_schema --test global_search_pagination --test migrations_location --test no_comment_policy_db --test project_agent_ci_env_db --test project_config_684 --test qa_lease_and_room_db --test qa_summary_skills_p0 --test self_improvement_redaction --test tool_guardrails_and_computer_scope --test usage_cache_metrics --test usage_initiator_kind"
   "af-vault|--test keychain_file --test vault_opt_a"
   "af-tamper-verdict|"
   "af-arch-lint|--test execution_sites_policy_matrix --test agy_terms_rules_matrix --test arch_lint --test routing_boundary --test rust_module_graph_adapter --test secret_prefix_ssot_matrix"
@@ -347,6 +432,19 @@ STAGE10_CARGO_TEST_SPECS=(
   "af-qa-node|--test qa_node_cli_e2e"
 )
 
+STAGE10_DEV_PYTHON_FILES=(
+  "deploy/vm/afdesk-release.py"
+  "deploy/vm/test-release.py"
+  "native/computer-use-macos/IntegrationTests/background_button.py"
+  "native/computer-use-macos/IntegrationTests/replay_background.py"
+  "tools/dev-check.py"
+  "tools/generate-bot-profiles.py"
+  "tools/reclaim-merged.py"
+  "tools/run-android-shell-approvals-v9.py"
+  "tools/test-dev-check.py"
+  "tools/test-reclaim-merged.py"
+)
+
 G1_SERVER_PKGS_SUMMARY="$(join_by '+' ${G1_SERVER_PKGS[@]+"${G1_SERVER_PKGS[@]}"})"
 SERVER_TEST_TARGETS_SUMMARY="$(join_by '+' ${SERVER_TEST_TARGETS[@]+"${SERVER_TEST_TARGETS[@]}"})"
 SERVER_LIB_TEST_FILTERS_SUMMARY="$(join_by '+' ${SERVER_LIB_TEST_FILTERS[@]+"${SERVER_LIB_TEST_FILTERS[@]}"})"
@@ -358,6 +456,7 @@ STAGE10_SERVER_ISOLATED_E2E_SUMMARY="$(join_by '+' ${STAGE10_SERVER_ISOLATED_E2E
 ci_test_run() {
   local manifest="$1" pkg="$2"
   shift 2
+  [ "$pkg" != "$DESK_SERVER_PKG" ] || set -- "${DESK_SERVER_TEST_FEATURES[@]}" ${1+"$@"}
   CI_TEST_RUNS+=("${manifest}|${pkg}|flags:$(join_by '+' ${1+"$@"})")
 }
 
@@ -369,6 +468,7 @@ build_ci_test_args() {
     SERVER_TEST_ARGS+=(--test "$target")
   done
   SERVER_LIB_TEST_ARGS=(--lib -- "${SERVER_LIB_TEST_FILTERS[@]}")
+  FOURTH_PROVIDER_TEST_ARGS=(--features synthetic-provider --test fourth_provider_e2e)
   STAGE10_JOURNEY_RUNNER_E2E_ARGS=()
   for target in "${STAGE10_JOURNEY_RUNNER_E2E_TARGETS[@]}"; do
     STAGE10_JOURNEY_RUNNER_E2E_ARGS+=(--test "$target")
@@ -391,6 +491,7 @@ build_ci_test_args() {
   ci_test_run "$SERVER_MANIFEST_REL" "$ADR_LINT_PKG"
   ci_test_run "$SERVER_MANIFEST_REL" "$DESK_SERVER_PKG" "${SERVER_TEST_ARGS[@]}"
   ci_test_run "$SERVER_MANIFEST_REL" "$DESK_SERVER_PKG" "${SERVER_LIB_TEST_ARGS[@]}"
+  ci_test_run "$SERVER_MANIFEST_REL" "$DESK_SERVER_PKG" "${FOURTH_PROVIDER_TEST_ARGS[@]}"
   ci_test_run "$SERVER_MANIFEST_REL" "$DESK_SERVER_PKG" --test "$PINNED_AF_TEST_TARGET"
   for spec in "${STAGE10_CARGO_TEST_SPECS[@]}"; do
     IFS='|' read -r pkg extra_flags <<< "$spec"
@@ -518,8 +619,12 @@ EOF
   fi
 }
 
+desk_server_test() {
+  cargo test --locked --manifest-path "$SERVER_MANIFEST" -p "$DESK_SERVER_PKG" "${DESK_SERVER_TEST_FEATURES[@]}" "$@"
+}
+
 run_stage_4() {
-  cargo clippy --manifest-path "$SERVER_MANIFEST" --workspace --tests -- -D warnings
+  cargo clippy --manifest-path "$SERVER_MANIFEST" --workspace --tests --features "$DESK_SERVER_PKG/test-support" -- -D warnings
 }
 
 run_stage_5() {
@@ -569,7 +674,7 @@ run_stage_7() {
 run_stage_8() {
   local filter listed
   for filter in "${SERVER_LIB_TEST_FILTERS[@]}"; do
-    listed="$(cargo test --locked --manifest-path "$SERVER_MANIFEST" -p "$DESK_SERVER_PKG" --lib -- "$filter" --list)"
+    listed="$(desk_server_test --lib -- "$filter" --list)"
     case "$listed" in
       *": test"*) ;;
       *)
@@ -578,8 +683,9 @@ run_stage_8() {
         ;;
     esac
   done
-  cargo test --locked --manifest-path "$SERVER_MANIFEST" -p "$DESK_SERVER_PKG" "${SERVER_TEST_ARGS[@]}"
-  cargo test --locked --manifest-path "$SERVER_MANIFEST" -p "$DESK_SERVER_PKG" "${SERVER_LIB_TEST_ARGS[@]}"
+  desk_server_test "${SERVER_TEST_ARGS[@]}"
+  desk_server_test "${SERVER_LIB_TEST_ARGS[@]}"
+  desk_server_test "${FOURTH_PROVIDER_TEST_ARGS[@]}"
 }
 
 run_stage_9() {
@@ -597,14 +703,44 @@ run_stage_9() {
   cargo run --quiet --manifest-path "$SERVER_MANIFEST" -p "$ARCH_LINT_PKG" --bin "$ARCH_LINT_PKG" -- "${arch_lint_args[@]}"
 }
 
-run_stage_10() {
-  local zero_py_files
-  zero_py_files="$(git -C "$REPO_ROOT" ls-files '*.py')"
-  if [ -n "$zero_py_files" ]; then
-    echo "check-adr-ci.sh: Stage 10 failed (tracked Python files found; ADR-0019 requires zero Python):" >&2
-    printf '%s\n' "$zero_py_files" >&2
+stage10_is_dev_python_file() {
+  local candidate="$1" allowed
+  for allowed in ${STAGE10_DEV_PYTHON_FILES[@]+"${STAGE10_DEV_PYTHON_FILES[@]}"}; do
+    if [ "$candidate" = "$allowed" ]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+check_stage10_dev_python_files() {
+  local tracked_py_files py_file
+  local unlisted_py_files="" missing_py_files=""
+  tracked_py_files="$(git -C "$REPO_ROOT" ls-files '*.py')"
+  while IFS= read -r py_file; do
+    if [ -n "$py_file" ] && ! stage10_is_dev_python_file "$py_file"; then
+      unlisted_py_files="${unlisted_py_files}${py_file}"$'\n'
+    fi
+  done <<< "$tracked_py_files"
+  for py_file in ${STAGE10_DEV_PYTHON_FILES[@]+"${STAGE10_DEV_PYTHON_FILES[@]}"}; do
+    if ! grep -Fxq -- "$py_file" <<< "$tracked_py_files" || [ ! -f "$REPO_ROOT/$py_file" ]; then
+      missing_py_files="${missing_py_files}${py_file}"$'\n'
+    fi
+  done
+  if [ -n "$unlisted_py_files" ]; then
+    echo "check-adr-ci.sh: Stage 10 failed (tracked Python files found outside the ADR-0019 development allowlist):" >&2
+    printf '%s' "$unlisted_py_files" >&2
     exit 1
   fi
+  if [ -n "$missing_py_files" ]; then
+    echo "check-adr-ci.sh: Stage 10 failed (ADR-0019 development Python allowlist names missing files, untracked or absent):" >&2
+    printf '%s' "$missing_py_files" >&2
+    exit 1
+  fi
+}
+
+run_stage_10() {
+  check_stage10_dev_python_files
 
   local spec pkg extra_flags
   local -a flag_arr
@@ -617,7 +753,9 @@ run_stage_10() {
     if [ -n "$extra_flags" ]; then
       flag_arr=()
       read -r -a flag_arr <<< "$extra_flags"
-      if [ "${#flag_arr[@]}" -gt 0 ]; then
+      if [ "$pkg" = "$DESK_SERVER_PKG" ]; then
+        desk_server_test "${flag_arr[@]}"
+      elif [ "${#flag_arr[@]}" -gt 0 ]; then
         cargo test --locked --manifest-path "$SERVER_MANIFEST" -p "$pkg" "${flag_arr[@]}"
       else
         cargo test --locked --manifest-path "$SERVER_MANIFEST" -p "$pkg"
@@ -640,7 +778,7 @@ run_stage_10() {
     pnpm --dir "$REPO_ROOT/app/apps/web" exec tsx e2e/property-marketplace.journey.ts || return 1
   AFDESK_SERVER_BIN="$desk_server_bin" \
     cargo test --locked --manifest-path "$SERVER_MANIFEST" -p "$JOURNEY_RUNNER_PKG" "${STAGE10_JOURNEY_RUNNER_E2E_ARGS[@]}" || return 1
-  cargo test --locked --manifest-path "$SERVER_MANIFEST" -p "$DESK_SERVER_PKG" "${STAGE10_SERVER_ISOLATED_E2E_ARGS[@]}" || return 1
+  desk_server_test "${STAGE10_SERVER_ISOLATED_E2E_ARGS[@]}" || return 1
 
   if ! cargo run --locked --manifest-path "$SERVER_MANIFEST" \
     -p "$DESK_TOOLS_PKG" --bin "$DESK_TOOLS_PKG" -- gen-ts-contracts \
@@ -726,7 +864,7 @@ run_stage_10() {
 }
 
 run_stage_11() {
-  cargo test --locked --manifest-path "$SERVER_MANIFEST" -p "$DESK_SERVER_PKG" "${STAGE11_SERVER_TEST_ARGS[@]}"
+  desk_server_test "${STAGE11_SERVER_TEST_ARGS[@]}"
   cargo run --locked --manifest-path "$SERVER_MANIFEST" \
     -p "$DESK_TOOLS_PKG" --bin "$DESK_TOOLS_PKG" -- settings-effect-gate --repo-root "$REPO_ROOT"
   cargo run --locked --manifest-path "$SERVER_MANIFEST" \
@@ -985,7 +1123,7 @@ main() {
 
   if [ "$ONLY_STAGE" = "pinned-af" ]; then
     echo "[pinned-af] Verifying the pinned host binary"
-    cargo test --locked --manifest-path "$SERVER_MANIFEST" -p "$DESK_SERVER_PKG" --test "$PINNED_AF_TEST_TARGET"
+    desk_server_test --test "$PINNED_AF_TEST_TARGET"
     return
   fi
 

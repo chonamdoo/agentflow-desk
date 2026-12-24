@@ -13,6 +13,7 @@ use af_desk_db::write_usage::{
 };
 use af_desk_db::{DeskDb, SessionLatestUsage};
 use af_desk_server::config::{Config, HostMode};
+use af_desk_server::providers::SupportedProvider;
 use af_desk_server::server::{RunningServer, spawn_server};
 use af_desk_server::session_runner::{
     SessionReseedReason, evaluate_session_resume_policy, extract_cli_usage_snapshot,
@@ -661,6 +662,24 @@ async fn deduplicates_retransmits_respects_month_boundary_model_switch_and_limit
     assert_eq!(sess["totals"]["unpricedTurns"], 1);
     assert!(sess["totals"]["resolvedCostUsd"].is_null());
     assert_eq!(sess["totals"]["costStatus"], "partial");
+
+    for (id, provider) in [("acc-claude-rec", "claude"), ("acc-codex-zero", "codex")] {
+        let (st, created) = fx
+            .req_json(
+                Method::POST,
+                "/api/provider-accounts",
+                Some(json!({
+                    "id": id,
+                    "label": id,
+                    "providerKind": provider,
+                    "authMode": "subscription_cli",
+                    "profileIsolation": "isolated_dir",
+                    "profileDir": format!("profiles/{id}")
+                })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::CREATED, "{created}");
+    }
 
     let past_reset =
         (Utc::now() - Duration::minutes(10)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
@@ -2425,4 +2444,79 @@ async fn c58_threshold_compaction_call_counts_and_resume_for_codex_and_agy_e2e()
 
         fx.finish().await;
     }
+}
+
+#[tokio::test]
+async fn usage_report_labels_match_provider_names_and_keep_stored_ids() {
+    let fx = ServerFixture::start("provider-labels").await;
+    let (st, _) = fx
+        .req_json(
+            Method::PUT,
+            "/api/usage/settings",
+            Some(json!({ "timezone": "UTC", "prices": [], "budgets": [] })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let now = Utc::now();
+    let now_ts = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let today = now.format("%Y-%m-%d").to_string();
+    let db = fx.open_db();
+    let mut expected: Vec<(String, String)> = SupportedProvider::ALL
+        .into_iter()
+        .map(|provider| {
+            (
+                provider.id().to_string(),
+                provider.descriptor().display_name.to_string(),
+            )
+        })
+        .collect();
+    expected.push(("future-cli".to_string(), "future-cli".to_string()));
+    expected.sort();
+    assert!(expected.contains(&("agy".to_string(), "Antigravity".to_string())));
+
+    for (idx, (provider, _)) in expected.iter().enumerate() {
+        db.record_turn_usage(RecordTurnUsageInput {
+            session_id: format!("s-label-{idx}"),
+            turn_id: format!("t-label-{idx}"),
+            thread_id: format!("th-label-{idx}"),
+            provider: provider.clone(),
+            model: format!("model-{idx}"),
+            role: "agent".to_string(),
+            source: "user".to_string(),
+            input_tokens: 10,
+            output_tokens: 5,
+            ts: Some(now_ts.clone()),
+            ..Default::default()
+        })
+        .expect("record usage");
+    }
+
+    let (st, report) = fx
+        .req_json(
+            Method::GET,
+            &format!("/api/usage/report?from={today}&to={today}"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{report}");
+    for (view, buckets) in [
+        ("series.provider", &report["series"]["provider"]),
+        ("byProvider", &report["byProvider"]),
+    ] {
+        let mut shown: Vec<(String, String)> = buckets
+            .as_array()
+            .expect("provider rows")
+            .iter()
+            .map(|entry| {
+                (
+                    entry["key"].as_str().expect("key").to_string(),
+                    entry["label"].as_str().expect("label").to_string(),
+                )
+            })
+            .collect();
+        shown.sort();
+        assert_eq!(shown, expected, "{view}");
+    }
+
+    fx.finish().await;
 }

@@ -73,7 +73,6 @@ describe("QueuedMessages", () => {
     expect(within(first as HTMLElement).getByText("Fix the tests too")).toBeTruthy();
     expect(within(second as HTMLElement).getByText("2nd")).toBeTruthy();
     expect(within(second as HTMLElement).getByText("From the orchestrator")).toBeTruthy();
-    // The mock Claude provider can steer, so send-now is offered.
     await waitFor(() =>
       expect(within(first as HTMLElement).getByRole("button", { name: "Send now" })).toBeTruthy(),
     );
@@ -110,17 +109,17 @@ describe("QueuedMessages", () => {
     expect(within(container).queryByText(/next waiting/)).toBeNull();
   });
 
-  it("hides send-now when the provider cannot steer", async () => {
+  it("offers send-now for a provider that cannot steer", async () => {
     renderWithClient(
       <QueuedMessages session={session({ provider: "no-steer" })} running />,
       withQueue({ list: async () => [queued("a", "later")] }),
     );
     const row = await screen.findByTestId("queued-message");
     expect(within(row).getByRole("button", { name: "Edit" })).toBeTruthy();
-    expect(within(row).queryByRole("button", { name: "Send now" })).toBeNull();
+    expect(within(row).getByRole("button", { name: "Send now" })).toBeTruthy();
   });
 
-  it("hides send-now while no turn runs: it only steers a running turn", async () => {
+  it("hides send-now while no turn runs: the queue sends it next", async () => {
     renderWithClient(
       <QueuedMessages session={session()} running={false} />,
       withQueue({ list: async () => [queued("a", "next up")] }),

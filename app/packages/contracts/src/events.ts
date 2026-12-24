@@ -79,11 +79,11 @@ export const BotApprovalCreatedPayload = z
     botId: z.string().min(1).max(128),
     runId: z.string().min(1).max(128),
     actionId: z.string().min(1).max(128).optional(),
-    actionClass: ActionClassSchema,
+    actionClass: ActionClassSchema.optional(),
     reversible: z.boolean().optional(),
     tainted: z.boolean().optional(),
-    policyEpoch: z.int().min(1),
-    expiresAt: Timestamp,
+    policyEpoch: z.int().min(1).optional(),
+    expiresAt: Timestamp.optional(),
   })
   .strict();
 export type BotApprovalCreatedPayload = z.infer<typeof BotApprovalCreatedPayload>;
@@ -545,7 +545,13 @@ export const PersonalAssistNoticeEnvelope = z.object({
 });
 export type PersonalAssistNoticeEnvelope = z.infer<typeof PersonalAssistNoticeEnvelope>;
 
+export const TurnProgressEnvelope = z.object({
+  type: z.literal("agent.turn.progress"),
+  payload: z.object({ sessionId: Id, turnId: z.string().min(1).max(128) }),
+});
+
 const EPHEMERAL_EVENT_TYPES = new Set<string>([
+  "agent.turn.progress",
   "bot.chat.progress",
   ...PERSONAL_ASSIST_NOTICE_EVENT_TYPES,
 ]);
@@ -602,6 +608,16 @@ export const ProviderFailoverPayload = z.object({
 });
 export type ProviderFailoverPayload = z.infer<typeof ProviderFailoverPayload>;
 
+export const ProviderLimitReachedPayload = z.object({
+  sessionId: Id,
+  projectId: Id.nullable(),
+  provider: ProviderId,
+  message: z.string(),
+  resetsAt: z.string().nullable(),
+  accountId: ProviderAccountId.nullish(),
+});
+export type ProviderLimitReachedPayload = z.infer<typeof ProviderLimitReachedPayload>;
+
 const AGENT_TURN_SCOPED_TYPES = new Set([
   "turn.started",
   "turn.completed",
@@ -655,13 +671,10 @@ function normalizeLegacyEventEnvelope(raw: unknown): unknown {
         nextBody.threadId = legacyThreadId;
       }
     }
-    if (
-      subType === "turn.started" &&
-      nextBody.kind !== undefined &&
-      nextBody.kind !== "work" &&
-      nextBody.kind !== "compact"
-    ) {
-      delete nextBody.kind;
+    if (subType === "turn.started") {
+      const kind = nextBody.kind ?? turnObj?.kind;
+      if (kind === undefined || kind === null) delete nextBody.kind;
+      else nextBody.kind = kind;
     }
     return {
       ...env,
@@ -690,6 +703,11 @@ function normalizeLegacyEventEnvelope(raw: unknown): unknown {
     };
   }
 
+  if (env.type === "bot.approval.created") {
+    const { actor: _actor, actionId: _actionId, ...rest } = body;
+    return { ...env, type: "bot.approval_created", payload: rest };
+  }
+
   if (
     env.type === "bot.approval.approved" ||
     env.type === "bot.approval.denied" ||
@@ -704,19 +722,21 @@ function normalizeLegacyEventEnvelope(raw: unknown): unknown {
     const {
       actionId: _actionId,
       callId: _callId,
+      reason: _reason,
+      actor,
       approvedBy,
       deniedBy,
-      resolvedBy,
+      resolvedBy: answeredBy,
       ...rest
     } = body;
-    const actor = resolvedBy ?? approvedBy ?? deniedBy;
+    const resolvedBy = answeredBy ?? approvedBy ?? deniedBy ?? actor;
     return {
       ...env,
       type: "bot.approval_resolved",
       payload: {
         ...rest,
         status: rest.status ?? status,
-        ...(actor !== undefined ? { resolvedBy: actor } : {}),
+        ...(resolvedBy !== undefined ? { resolvedBy } : {}),
       },
     };
   }
@@ -887,6 +907,7 @@ const EventEnvelopeUnion = z.discriminatedUnion("type", [
   globalEvent("host.mode_changed", HostModeChangedPayload),
   globalEvent("qa.result", QaResultEvent),
   globalEvent("provider.failover", ProviderFailoverPayload),
+  globalEvent("provider.limit_reached", ProviderLimitReachedPayload),
   globalEvent("session.work_items.updated", SessionWorkItemsUpdatedPayload),
   globalEvent("session.tool_approval.requested", SessionToolApprovalRequestedPayload),
   globalEvent("session.tool_approval.resolved", SessionToolApprovalResolvedPayload),

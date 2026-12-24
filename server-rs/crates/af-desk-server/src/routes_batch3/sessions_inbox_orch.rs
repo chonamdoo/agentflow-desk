@@ -1,3 +1,4 @@
+mod archived_turns;
 mod conflicts;
 
 use af_desk_db::write_sessions::conflicts::CheckedStart;
@@ -6,7 +7,9 @@ use std::sync::Arc;
 
 use af_desk_db::pm_swarm::{HomeTargetBinding, NewHomeTargetBinding, RoleTurnGuard};
 use af_desk_db::write::new_uuid;
-use af_desk_db::write_sessions::{TurnOrigin, normalize_session_provider_id};
+use af_desk_db::write_sessions::{
+    TurnOrigin, new_session_provider_id, normalize_session_provider_id, patched_session_provider_id,
+};
 use af_desk_db::{
     DbError, DeskDb, SessionRecord, is_provider_disabled, read_disabled_providers,
     resolve_session_body_with_enabled_provider,
@@ -524,7 +527,7 @@ fn session_turn_error_response(
     }
 }
 
-fn agy_ro_conflict_err() -> DbError {
+pub(super) fn agy_ro_conflict_err() -> DbError {
     DbError::Conflict {
         code: crate::providers::CAPABILITY_UNAVAILABLE_CODE,
         message: crate::providers::AGY_READ_ONLY_UNAVAILABLE_MESSAGE.to_string(),
@@ -839,7 +842,9 @@ async fn dispatch_session_turn_action_locked(
 
     if is_control {
         env.state.bump_session_limit_retry_epoch(&sid);
-        cancel_active_turn(env.state, &sid);
+    }
+    let stopped_a_turn = is_control && cancel_active_turn(env.state, &sid);
+    if is_control && interrupts_queued {
         env.state.clear_queued_turn_wakes(&sid);
     }
     let act = action.clone();
@@ -858,7 +863,7 @@ async fn dispatch_session_turn_action_locked(
     > = Arc::new(std::sync::Mutex::new(None));
     let reserved_account_turn_db = Arc::clone(&reserved_account_turn);
     let (val, spawn_info) = match run_db(env.db, move |db| {
-        if is_control {
+        if is_control && interrupts_queued {
             crate::policy_shadow::clear_queued_turn_provenance_db(db, &sid_c);
         }
         let (role_guard, turn_grant) = if is_control {
@@ -873,15 +878,10 @@ async fn dispatch_session_turn_action_locked(
                 .as_ref()
                 .map(|s| s.model.as_str())
                 .or(current.model.as_deref());
+            let current_account = current.account_id.as_deref();
             let req_account = match selection.as_ref() {
-                Some(s) if s.account_id.is_some() => s.account_id.as_deref(),
-                Some(s)
-                    if s.preserve_account_if_same_provider && s.provider == current.provider =>
-                {
-                    current.account_id.as_deref()
-                }
-                Some(_) => None,
-                None => current.account_id.as_deref(),
+                Some(s) => s.account_after(&current.provider, current_account),
+                None => current_account,
             };
             let cross_parent_control = crate::policy_shadow::claimed_parent_differs(
                 body.get("parentSessionId")
@@ -1292,6 +1292,16 @@ async fn dispatch_session_turn_action_locked(
             }
         }
         sync_db_events_and_notify(env.db, env.realtime).await;
+        if action == "compact" && stopped_a_turn {
+            crate::session_runner::drain_next_queued_turn(
+                env.db,
+                env.state,
+                env.realtime,
+                env.data_dir,
+                &sid,
+            )
+            .await;
+        }
     }
     if let Some((session, thread_id, turn_id, prompt, attachments, turn_wake)) = spawn_info {
         crate::session_runner::spawn_session_turn_with_provenance(
@@ -1316,7 +1326,7 @@ async fn dispatch_session_turn_action_locked(
 
 fn action_interrupts_queued_turns(action: &str, body: &Value) -> bool {
     match action {
-        "interrupt" | "stop" | "compact" | "message" | "send" | "respond" => true,
+        "interrupt" | "stop" | "message" | "send" | "respond" => true,
         "messages" => body
             .get("whenBusy")
             .and_then(Value::as_str)
@@ -1353,24 +1363,38 @@ fn find_last_user_prompt(
     db: &DeskDb,
     session_id: &str,
     data_dir: &Path,
-) -> (String, Vec<SavedChatAttachment>) {
-    if let Ok(items) = db.list_items(session_id) {
-        for rec in items.iter().rev() {
-            if rec.item.get("kind").and_then(Value::as_str) != Some("user_message") {
-                continue;
-            }
+) -> (
+    String,
+    Vec<SavedChatAttachment>,
+    crate::policy_shadow::TurnProvenance,
+) {
+    if let Ok(mut messages) = db.list_items(session_id) {
+        messages.retain(|rec| rec.item.get("kind").and_then(Value::as_str) == Some("user_message"));
+        let received_last = messages.iter().map(|rec| &rec.created_at).max();
+        for rec in messages.iter().rev() {
             let attachments = rehydrate_saved_attachments_from_body(&rec.item, data_dir, Some(db));
             if let Some(prompt) = extract_prompt_text(&rec.item) {
-                return (prompt, attachments);
+                let sender = crate::policy_shadow::message_sender_db(
+                    db,
+                    session_id,
+                    &rec.turn_id,
+                    received_last == Some(&rec.created_at),
+                );
+                return (prompt, attachments, sender);
             }
         }
     }
-    ("Continue the previous task.".to_string(), Vec::new())
+    (
+        "Continue the previous task.".to_string(),
+        Vec::new(),
+        crate::policy_shadow::get_last_turn_provenance_db(db, session_id)
+            .unwrap_or_else(crate::policy_shadow::TurnProvenance::narrowest),
+    )
 }
 
 #[derive(Clone, Copy)]
-struct RoleSessionStart {
-    force_new: bool,
+struct RoleSessionStart<'a> {
+    replacing: Option<&'a [String]>,
     is_write_request: bool,
     initiator: af_desk_db::UsageInitiatorKind,
 }
@@ -1381,14 +1405,14 @@ fn ensure_role_session_with_enabled_provider(
     role: &str,
     project_id: Option<&str>,
     body: &Value,
-    start: RoleSessionStart,
-) -> Result<(SessionRecord, i64, Option<String>), DbError> {
+    start: RoleSessionStart<'_>,
+) -> Result<(SessionRecord, i64, Vec<String>), DbError> {
     let RoleSessionStart {
-        force_new,
+        replacing,
         is_write_request,
         initiator,
     } = start;
-    if !force_new && db.active_role_session_id(role, project_id)?.is_some() {
+    if replacing.is_none() && db.active_role_session_id(role, project_id)?.is_some() {
         let (session, seq, archived) =
             db.ensure_role_session_with_archived(role, project_id, false, body, initiator)?;
         if is_write_request
@@ -1410,7 +1434,10 @@ fn ensure_role_session_with_enabled_provider(
     ) {
         return Err(agy_ro_conflict_err());
     }
-    db.ensure_role_session_with_archived(role, project_id, force_new, &resolved, initiator)
+    match replacing {
+        Some(held) => db.replace_held_role_sessions(role, project_id, held, &resolved, initiator),
+        None => db.ensure_role_session_with_archived(role, project_id, false, &resolved, initiator),
+    }
 }
 
 struct RouteRoleWakePort<'a, 'b> {
@@ -1440,7 +1467,7 @@ impl RoleWakePort for RouteRoleWakePort<'_, '_> {
                     project_id.as_deref(),
                     &json!({}),
                     RoleSessionStart {
-                        force_new: false,
+                        replacing: None,
                         is_write_request: true,
                         initiator,
                     },
@@ -1514,7 +1541,7 @@ impl RoleWakePort for EnvRoleWakePort {
                     project_id.as_deref(),
                     &json!({}),
                     RoleSessionStart {
-                        force_new: false,
+                        replacing: None,
                         is_write_request: true,
                         initiator: af_desk_db::UsageInitiatorKind::Agent,
                     },
@@ -1696,6 +1723,7 @@ async fn handle_home_project_request(
     let home_message_id = body_str(&body, "homeMessageId").map_or_else(new_uuid, str::to_string);
     let request_id = body_str(&body, "requestId").map_or_else(new_uuid, str::to_string);
     let sha = raw_sha256.clone();
+    let scope = crate::mobile_project_guard::read_scope(&b1.recall_scope);
     let planned = run_db(ctx.db, move |db| {
         let registry = Registry::aliases(db)?;
         let resolution = match target_project_id {
@@ -1708,7 +1736,9 @@ async fn handle_home_project_request(
                     target_epoch: epoch,
                 })
             }
-            None => resolve_named_target(db, project_name.as_deref().unwrap_or_default())?,
+            None => resolve_named_target(db, project_name.as_deref().unwrap_or_default(), |id| {
+                scope.allows(Some(id), &registry)
+            })?,
         };
         match resolution {
             TargetResolution::Exact(target) => {
@@ -3079,10 +3109,14 @@ pub async fn handle(
                     Ok(s) => s,
                     Err(err) => return Some(db_error_response(err, &b1)),
                 };
-                let eff_provider = requested_provider.unwrap_or_else(|| {
-                    normalize_session_provider_id(&current.provider)
-                        .unwrap_or_else(|| current.provider.clone())
-                });
+                let eff_provider = match requested_provider {
+                    Some(raw_p) => match patched_session_provider_id(&raw_p, &current.provider) {
+                        Ok(norm) => norm,
+                        Err(err) => return Some(db_error_response(err, &b1)),
+                    },
+                    None => normalize_session_provider_id(&current.provider)
+                        .unwrap_or_else(|| current.provider.clone()),
+                };
                 let eff_model = match body.get("model") {
                     Some(Value::Null) => None,
                     Some(Value::String(raw_m)) => {
@@ -3128,6 +3162,17 @@ pub async fn handle(
                 let current = db.get_session(&sid)?;
                 current.validate_wire_role()?;
                 let mut patch_body = body;
+                if crate::policy_shadow::raises_read_only_chat(
+                    &current,
+                    patch_body.get("autonomy").and_then(Value::as_str),
+                ) {
+                    return Err(DbError::Conflict {
+                        code: "session_read_only",
+                        message:
+                            "Review and side chats are read-only. To edit files, fork the chat and raise the permission there."
+                                .to_string(),
+                    });
+                }
                 let enable_blackbox = patch_body.get("blackbox").and_then(Value::as_bool)
                     == Some(true)
                     || crate::policy_shadow::is_blackbox_start_meta(
@@ -3312,14 +3357,16 @@ pub async fn handle(
                     let raw = crate::session_runner::resolve_raw_session_autonomy_on_db(
                         db, &settings, &current,
                     );
+                    let (last_prompt, last_attachments, last_sender) =
+                        find_last_user_prompt(db, &sid_c, &data_dir_for_rec);
                     let preview_stored_prov = if let Some((_, ref q_tid, _, _)) =
                         db.next_queued_session_turn_with_attachments(&sid_c)?
                     {
                         crate::policy_shadow::peek_queued_turn_provenance_db(db, &sid_c, q_tid)
+                            .unwrap_or_else(crate::policy_shadow::TurnProvenance::narrowest)
                     } else {
-                        crate::policy_shadow::get_last_turn_provenance_db(db, &sid_c)
-                    }
-                    .unwrap_or_else(crate::policy_shadow::TurnProvenance::narrowest);
+                        last_sender
+                    };
                     let preview_eff_prov = crate::policy_shadow::narrow_turn_provenance(
                         preview_stored_prov,
                         rec_provenance,
@@ -3394,16 +3441,11 @@ pub async fn handle(
                         return Ok((val, None));
                     }
                     if val.get("alreadyQueued").and_then(Value::as_bool) == Some(false) {
-                        let stored_last =
-                            crate::policy_shadow::get_last_turn_provenance_db(db, &sid_c)
-                                .unwrap_or_else(crate::policy_shadow::TurnProvenance::narrowest);
                         let eff_prov = crate::policy_shadow::narrow_turn_provenance(
-                            stored_last,
+                            last_sender,
                             rec_provenance,
                         );
                         let session = db.get_session(&sid_c)?;
-                        let (prompt, attachments) =
-                            find_last_user_prompt(db, &sid_c, &data_dir_for_rec);
                         let thread_id = val
                             .get("threadId")
                             .and_then(Value::as_str)
@@ -3417,7 +3459,14 @@ pub async fn handle(
                             .to_string();
                         Ok((
                             val,
-                            Some((session, thread_id, turn_id, prompt, attachments, eff_prov)),
+                            Some((
+                                session,
+                                thread_id,
+                                turn_id,
+                                last_prompt,
+                                last_attachments,
+                                eff_prov,
+                            )),
                         ))
                     } else if let Some((thread_id, turn_id, prompt, raw_attachments)) =
                         db.next_queued_session_turn_with_attachments(&sid_c)?
@@ -3554,6 +3603,9 @@ pub async fn handle(
                 let res = run_db(ctx.db, move |db| {
                     let source = db.get_session(&sid)?;
                     source.validate_wire_role()?;
+                    if af_desk_db::settings::requested_session_provider(&body).is_none() {
+                        new_session_provider_id(&source.provider)?;
+                    }
                     let mut resolved = resolve_session_body_with_enabled_provider(
                         db,
                         &data_dir,
@@ -3680,6 +3732,7 @@ pub async fn handle(
                 };
                 let sid_c = sid.clone();
                 let res = run_db(ctx.db, move |db| {
+                    let had_open_turn = archive && db.has_active_session_turn(&sid_c)?;
                     if archive {
                         crate::policy_shadow::clear_queued_turn_provenance_db(db, &sid_c);
                     }
@@ -3716,10 +3769,10 @@ pub async fn handle(
                         },
                         None => ArchivedWorktree::None,
                     };
-                    Ok((session, seq, approved_repo, worktree))
+                    Ok((session, seq, approved_repo, worktree, had_open_turn))
                 })
                 .await;
-                let (mut session, seq, approved_repo, worktree) = match res {
+                let (mut session, seq, approved_repo, worktree, had_open_turn) = match res {
                     Ok(tuple) => tuple,
                     Err(err) => {
                         sync_db_events_and_notify(ctx.db, ctx.realtime).await;
@@ -3735,6 +3788,15 @@ pub async fn handle(
                         WorktreeRemovalOutcome::kept_with_reason(
                             "open_terminal",
                             "A terminal was open when archiving started, so the worktree was kept",
+                        )
+                    }
+                    ArchivedWorktree::DeskCreated {
+                        probe: WorktreeProbe::Present(identity),
+                        ..
+                    } if had_open_turn && !identity.is_displaced() => {
+                        WorktreeRemovalOutcome::kept_with_reason(
+                            "active_session",
+                            "Session or turn is still active",
                         )
                     }
                     ArchivedWorktree::DeskCreated { path, probe } => {
@@ -3783,6 +3845,7 @@ pub async fn handle(
     }
 
     if let Some(rest) = path.strip_prefix("/inbox/") {
+        let scope = crate::mobile_project_guard::request_read_scope(ctx);
         if (rest == "dismiss" || rest == "restore") && *method == Method::POST {
             let body = match ctx.parse_json() {
                 Ok(v) => v,
@@ -3799,13 +3862,17 @@ pub async fn handle(
                     }
                 }
             }
-            let target = if rest == "dismiss" {
-                "dismissed"
-            } else {
-                "open"
-            };
+            let dismiss = rest == "dismiss";
             let (ids, skipped_af_ids) = split_af_inbox_ids(ids);
-            let res = run_db(ctx.db, move |db| db.mutate_inbox_items(&ids, target, None)).await;
+            let res = run_db(ctx.db, move |db| {
+                let allowed = scope.allowed_in(db)?;
+                if dismiss {
+                    db.dismiss_open_inbox_items(&ids, allowed.as_deref())
+                } else {
+                    db.reopen_dismissed_inbox_items(&ids, allowed.as_deref())
+                }
+            })
+            .await;
             return Some(match res {
                 Ok(updated) => json_response_opts(
                     StatusCode::OK,
@@ -3855,7 +3922,12 @@ pub async fn handle(
             let id = iid;
             let res = run_db(ctx.db, move |db| {
                 let ids = vec![id.clone()];
-                let count = db.mutate_inbox_items(&ids, status, Some(&body))?;
+                let count = db.mutate_inbox_items_in_projects(
+                    &ids,
+                    status,
+                    Some(&body),
+                    scope.allowed_in(db)?.as_deref(),
+                )?;
                 if count == 0 {
                     return Err(af_desk_db::DbError::NotFound {
                         code: "inbox_item_not_found",
@@ -3874,7 +3946,10 @@ pub async fn handle(
             && *method == Method::POST
         {
             let id = try_decode_uri_component(raw_iid);
-            let res = run_db(ctx.db, move |db| db.retry_inbox_item(&id)).await;
+            let res = run_db(ctx.db, move |db| {
+                db.retry_inbox_item(&id, scope.allowed_in(db)?.as_deref())
+            })
+            .await;
             return Some(match res {
                 Ok(item) => json_response_opts(StatusCode::OK, &item, ctx.csp_host, ctx.skip_csp),
                 Err(err) => db_error_response(err, &b1),
@@ -3925,6 +4000,32 @@ async fn handle_session_switch_account(
     sid: String,
 ) -> Response<Full<Bytes>> {
     let b1 = ctx.as_batch1();
+    let verify_mobile = || {
+        if ctx.actor != "mobile:standard" {
+            return Ok(None);
+        }
+        ctx.bearer_token
+            .and_then(|token| ctx.b2.verify_cds_token(token))
+            .filter(|v| v.scope == "mobile:standard")
+            .map(Some)
+            .ok_or_else(|| {
+                Box::new(ctx.err(
+                    StatusCode::UNAUTHORIZED,
+                    "unauthorized",
+                    "Missing or invalid mobile session token",
+                ))
+            })
+    };
+    if ctx.actor == "mobile:readonly" {
+        return ctx.err(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Read-only mobile sessions cannot switch accounts",
+        );
+    }
+    if let Err(response) = verify_mobile() {
+        return *response;
+    }
     let body = match ctx.parse_json_or_empty() {
         Ok(v) => v,
         Err(r) => return *r,
@@ -4038,29 +4139,6 @@ async fn handle_session_switch_account(
         );
     }
 
-    let mobile_verified = if ctx.actor == "mobile:readonly" {
-        return ctx.err(
-            StatusCode::FORBIDDEN,
-            "forbidden",
-            "Read-only mobile sessions cannot switch accounts",
-        );
-    } else if ctx.actor == "mobile:standard" {
-        let Some(verified) = ctx
-            .bearer_token
-            .and_then(|token| ctx.b2.verify_cds_token(token))
-            .filter(|v| v.scope == "mobile:standard")
-        else {
-            return ctx.err(
-                StatusCode::UNAUTHORIZED,
-                "unauthorized",
-                "Missing or invalid mobile session token",
-            );
-        };
-        Some(verified)
-    } else {
-        None
-    };
-
     let switch_lock = ctx.state.session_switch_lock(&sid);
     let Ok(_switch_guard) = switch_lock.try_lock() else {
         return account_switch_blocked_response(
@@ -4089,21 +4167,9 @@ async fn handle_session_switch_account(
     {
         return account_switch_blocked_response(ctx, "turn_running", "A turn is already active");
     }
-    let mobile_verified = if ctx.actor == "mobile:standard" {
-        let Some(verified) = ctx
-            .bearer_token
-            .and_then(|token| ctx.b2.verify_cds_token(token))
-            .filter(|v| v.scope == "mobile:standard")
-        else {
-            return ctx.err(
-                StatusCode::UNAUTHORIZED,
-                "unauthorized",
-                "Missing or invalid mobile session token",
-            );
-        };
-        Some(verified)
-    } else {
-        mobile_verified
+    let mobile_verified = match verify_mobile() {
+        Ok(verified) => verified,
+        Err(response) => return *response,
     };
 
     let effort = if body.get("effort").is_some() || body.get("model").is_some() {
@@ -4215,6 +4281,9 @@ async fn handle_session_switch_account(
             }
         }
 
+        if multi_account_available || start_new_session == Some(true) {
+            new_session_provider_id(&current.provider)?;
+        }
         let effective_switch_model = match model.as_ref() {
             Some(Value::Null) => None,
             Some(Value::String(raw_m)) => Some(raw_m.as_str()),
@@ -4413,6 +4482,7 @@ async fn handle_session_side_chat(ctx: &Batch3Context<'_>, sid: String) -> Respo
     let create_res = run_db(ctx.db, move |db| {
         let source = db.get_session(&sid_create)?;
         source.validate_wire_role()?;
+        new_session_provider_id(&source.provider)?;
         let norm_provider = normalize_session_provider_id(&source.provider)
             .unwrap_or_else(|| source.provider.clone());
         let norm_provider = if question_for_create.is_some() {
@@ -4567,91 +4637,6 @@ async fn handle_session_side_chat(ctx: &Batch3Context<'_>, sid: String) -> Respo
     )
 }
 
-async fn change_queued_owner_turn(
-    ctx: &Batch3Context<'_>,
-    sid: String,
-    message_id: &str,
-    turn_id: &str,
-    method: &Method,
-) -> Response<Full<Bytes>> {
-    if !crate::oncall_repro::is_owner_approval_actor(ctx.actor) {
-        return ctx.err(
-            StatusCode::FORBIDDEN,
-            "owner_required",
-            "Only the owner can change queued turns",
-        );
-    }
-    let text = if *method == Method::PATCH {
-        let body = match ctx.parse_json() {
-            Ok(value) => value,
-            Err(response) => return *response,
-        };
-        let Some(text) = body
-            .as_object()
-            .filter(|obj| obj.len() == 1)
-            .and_then(|obj| obj.get("text"))
-            .and_then(Value::as_str)
-        else {
-            return ctx.err(
-                StatusCode::BAD_REQUEST,
-                "invalid_message",
-                "Only text can be edited",
-            );
-        };
-        Some(text.to_owned())
-    } else {
-        None
-    };
-    let lock = ctx.state.session_lock(&sid);
-    let _guard = lock.lock().await;
-    if ctx
-        .state
-        .active_turns
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .get(&sid)
-        .is_some_and(|active| active.turn_id == turn_id)
-    {
-        return ctx.err(
-            StatusCode::CONFLICT,
-            "already_sent",
-            "Delivery has taken this message",
-        );
-    }
-    let sid_db = sid.clone();
-    let tid_db = turn_id.to_owned();
-    let messages = match run_db(ctx.db, move |db| {
-        let messages = db.change_queued_owner_turn(&sid_db, &tid_db, text.as_deref())?;
-        if text.is_none() {
-            crate::policy_shadow::take_queued_turn_provenance_db(db, &sid_db, &tid_db);
-        }
-        Ok(messages)
-    })
-    .await
-    {
-        Ok(messages) => messages,
-        Err(err) => return db_error_response(err, &ctx.as_batch1()),
-    };
-    let mut result = if *method == Method::DELETE {
-        ctx.state.take_queued_turn_wake(&sid, turn_id);
-        json!({"ok":true})
-    } else {
-        let Some(edited) = messages.iter().find(|m| m.id == message_id) else {
-            return ctx.err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "internal_error",
-                "Edited message missing from queue",
-            );
-        };
-        let mut edited = json!(edited);
-        edited["from"] = json!("user");
-        edited
-    };
-    result["messages"] = json!(messages);
-    sync_db_events_and_notify(ctx.db, ctx.realtime).await;
-    json_response_opts(StatusCode::OK, &result, ctx.csp_host, ctx.skip_csp)
-}
-
 async fn handle_queue(
     method: &Method,
     sid: String,
@@ -4746,6 +4731,9 @@ async fn handle_queue(
     if let Some(mid) = msg_part.strip_suffix("/send-now")
         && *method == Method::POST
     {
+        if let Some(turn_id) = af_desk_db::write_sessions::queued_owner_turn_id(mid) {
+            return Some(super::queued_turns::send_now(ctx, sid, mid, turn_id).await);
+        }
         let lock = ctx.state.session_lock(&sid);
         let _guard = lock.lock().await;
         let mid_peek = mid.to_string();
@@ -4757,50 +4745,18 @@ async fn handle_queue(
         let peeked = match run_db(ctx.db, move |db| {
             let current = db.get_session(&sid_peek)?;
             let queued = db.peek_queued_message(&sid_peek, &mid_peek)?;
-            let cross_parent_control = crate::policy_shadow::claimed_parent_differs(
-                queued.input.get("parentSessionId").and_then(Value::as_str),
-                current.parent_session_id.as_deref(),
-            );
-            let settings = af_desk_db::read_settings_json(&data_dir_peek);
-            let raw =
-                crate::session_runner::resolve_raw_session_autonomy_on_db(db, &settings, &current);
-            let autonomy = crate::policy_shadow::build_session_autonomy_input(
+            super::queued_turns::check_send_now(
                 db,
-                &settings,
+                &data_dir_peek,
+                host_mode_peek,
+                &provider_update_peek,
                 &current,
-                &raw,
-                current.model.as_deref(),
-                Some(send_now_provenance),
-            );
-            let write_targets =
-                crate::policy_shadow::resolve_session_write_targets_on_db(db, &current, &autonomy);
-            if let Err(reason) = crate::policy_shadow::enforce_provider_policy_for_parent(
-                crate::policy_shadow::ProviderPolicyParams {
-                    db,
-                    data_dir: &data_dir_peek,
-                    host_mode: host_mode_peek,
-                    scope_paused: false,
-                    project_paused: false,
-                    requested_provider: &current.provider,
-                    requested_model: current.model.as_deref(),
-                    requested_account: current.account_id.as_deref(),
-                    account_ready: true,
-                    backup_accounts: Vec::new(),
-                    write_targets,
-                    autonomy,
+                &queued.input,
+                &super::queued_turns::SendNowAs {
+                    selected: None,
+                    provenance: send_now_provenance,
                 },
-                cross_parent_control,
-            ) {
-                return Err(crate::policy_shadow::stop_deny_db_error(reason));
-            }
-            if !current.is_af_bound()
-                && provider_update_peek.is_provider_id_updating(&current.provider)
-            {
-                return Err(crate::provider_update::provider_update_in_progress_db_error());
-            }
-            if session_violates_agy_read_only(db, &data_dir_peek, &current, None) {
-                return Err(agy_ro_conflict_err());
-            }
+            )?;
             Ok(queued)
         })
         .await
@@ -4899,7 +4855,7 @@ async fn handle_queue(
         if (*method == Method::PATCH || *method == Method::DELETE)
             && let Some(turn_id) = af_desk_db::write_sessions::queued_owner_turn_id(msg_part)
         {
-            return Some(change_queued_owner_turn(ctx, sid, msg_part, turn_id, method).await);
+            return Some(super::queued_turns::change(ctx, sid, msg_part, turn_id, method).await);
         }
         let mid_owned = msg_part.to_string();
         if *method == Method::PATCH {
@@ -5015,25 +4971,12 @@ async fn handle_orchestration(
             json!({})
         };
         let force_new = sub == "/orchestrator/start-fresh";
-        if force_new
-            && let Ok(Some(active_id)) =
-                run_db(ctx.db, |db| db.active_role_session_id("orchestrator", None)).await
-        {
-            cancel_active_turn(ctx.state, &active_id);
-            ctx.state.clear_queued_turn_wakes(&active_id);
-            let active_clr = active_id.clone();
-            let _ = run_db(ctx.db, move |db| {
-                crate::policy_shadow::clear_queued_turn_provenance_db(db, &active_clr);
-                Ok(())
-            })
-            .await;
-        }
         let data_dir = ctx.data_dir.to_path_buf();
         let is_post = *method == Method::POST;
         let orch_initiator = af_desk_db::UsageInitiatorKind::from_grant(
             crate::policy_shadow::elevation_grant_for_actor(ctx.actor),
         );
-        let res = run_db(ctx.db, move |db| {
+        let start = move |db: &DeskDb, replacing: Option<&[String]>| {
             ensure_role_session_with_enabled_provider(
                 db,
                 &data_dir,
@@ -5041,31 +4984,26 @@ async fn handle_orchestration(
                 None,
                 &body,
                 RoleSessionStart {
-                    force_new,
+                    replacing,
                     is_write_request: is_post,
                     initiator: orch_initiator,
                 },
             )
-        })
-        .await;
-        if let Ok((_, _, Some(archived_id))) = &res {
-            ctx.state.clear_queued_turn_wakes(archived_id);
-            let arch_clr = archived_id.clone();
-            let _ = run_db(ctx.db, move |db| {
-                crate::policy_shadow::clear_queued_turn_provenance_db(db, &arch_clr);
-                Ok(())
-            })
-            .await;
-        }
+        };
+        let res = if force_new {
+            archived_turns::start_fresh_role_session(ctx, "orchestrator", None, start).await
+        } else {
+            run_db(ctx.db, move |db| start(db, None)).await
+        };
         if let Ok((_, seq, _)) = &res
             && *seq > 0
         {
             sync_db_events_and_notify(ctx.db, ctx.realtime).await;
         }
         return Some(match res {
-            Ok((session, seq, archived_session_id)) => {
+            Ok((session, seq, archived_ids)) => {
                 let mut payload = json!({ "session": session, "seq": seq });
-                if let Some(archived_id) = archived_session_id {
+                if let Some(archived_id) = archived_ids.into_iter().next() {
                     payload["archivedSessionId"] = Value::String(archived_id);
                 }
                 json_response_opts(StatusCode::OK, &payload, ctx.csp_host, ctx.skip_csp)
@@ -5145,29 +5083,13 @@ async fn handle_orchestration(
                 json!({})
             };
             let force_new = tail == "pm/start-fresh";
-            if force_new {
-                let pid_cancel = project_id.clone();
-                if let Ok(Some(active_id)) = run_db(ctx.db, move |db| {
-                    db.active_role_session_id("pm", Some(&pid_cancel))
-                })
-                .await
-                {
-                    cancel_active_turn(ctx.state, &active_id);
-                    ctx.state.clear_queued_turn_wakes(&active_id);
-                    let active_clr = active_id.clone();
-                    let _ = run_db(ctx.db, move |db| {
-                        crate::policy_shadow::clear_queued_turn_provenance_db(db, &active_clr);
-                        Ok(())
-                    })
-                    .await;
-                }
-            }
             let data_dir = ctx.data_dir.to_path_buf();
             let is_post = *method == Method::POST;
             let pm_initiator = af_desk_db::UsageInitiatorKind::from_grant(
                 crate::policy_shadow::elevation_grant_for_actor(ctx.actor),
             );
-            let res = run_db(ctx.db, move |db| {
+            let fresh_project_id = project_id.clone();
+            let start = move |db: &DeskDb, replacing: Option<&[String]>| {
                 let _ = db.get_project(&project_id)?;
                 ensure_role_session_with_enabled_provider(
                     db,
@@ -5176,35 +5098,28 @@ async fn handle_orchestration(
                     Some(&project_id),
                     &body,
                     RoleSessionStart {
-                        force_new,
+                        replacing,
                         is_write_request: is_post,
                         initiator: pm_initiator,
                     },
                 )
-            })
-            .await;
-            if let Ok((_, _, Some(archived_id))) = &res {
-                ctx.state.clear_queued_turn_wakes(archived_id);
-                let arch_clr = archived_id.clone();
-                if let Err(err) = run_db(ctx.db, move |db| {
-                    crate::policy_shadow::clear_queued_turn_provenance_db(db, &arch_clr);
-                    Ok(())
-                })
-                .await
-                {
-                    eprintln!("pm/start-fresh queued provenance cleanup failed: {err}");
-                }
-            }
+            };
+            let res = if force_new {
+                archived_turns::start_fresh_role_session(ctx, "pm", Some(fresh_project_id), start)
+                    .await
+            } else {
+                run_db(ctx.db, move |db| start(db, None)).await
+            };
             if let Ok((_, seq, _)) = &res
                 && *seq > 0
             {
                 sync_db_events_and_notify(ctx.db, ctx.realtime).await;
             }
             return Some(match res {
-                Ok((mut session, seq, archived_session_id)) => {
+                Ok((mut session, seq, archived_ids)) => {
                     registry.session(&mut session);
                     let mut payload = json!({ "session": session, "seq": seq });
-                    if let Some(archived_id) = archived_session_id {
+                    if let Some(archived_id) = archived_ids.into_iter().next() {
                         payload["archivedSessionId"] = Value::String(archived_id);
                     }
                     json_response_opts(StatusCode::OK, &payload, ctx.csp_host, ctx.skip_csp)
@@ -5238,12 +5153,14 @@ async fn handle_orchestration(
         }
     }
     if sub == "/overview" && *method == Method::GET {
+        let scope = crate::mobile_project_guard::request_read_scope(ctx);
         let actor = ctx.actor.to_owned();
         let res = run_db(ctx.db, move |db| {
             let (orch, mut pms) = db.role_session_refs()?;
             let registry = Registry::aliases(db)?;
             registry.public_keys(&mut pms);
-            let mut notices = db.list_notices(None)?;
+            let mut notices =
+                db.list_notices(None, scope.allowed_ids(None, &registry).as_deref())?;
             let mut conflicts = if conflicts::owner(&actor).is_ok() {
                 db.list_session_conflicts(None, &actor, "open")?
             } else {
@@ -5252,6 +5169,9 @@ async fn handle_orchestration(
             registry.public_rows(&mut notices);
             for row in &mut conflicts {
                 conflicts::public_record(&registry, row);
+            }
+            if scope.is_restricted() {
+                pms.retain(|pid, _| scope.allows(Some(pid), &registry));
             }
             Ok(json!({
                 "orchestrator": orch,
@@ -5267,9 +5187,14 @@ async fn handle_orchestration(
         });
     }
     if sub == "/roles" && *method == Method::GET {
-        let res = run_db(ctx.db, |db| {
+        let scope = crate::mobile_project_guard::request_read_scope(ctx);
+        let res = run_db(ctx.db, move |db| {
             let (orch, mut pms) = db.role_session_refs()?;
-            Registry::aliases(db)?.public_keys(&mut pms);
+            let registry = Registry::aliases(db)?;
+            registry.public_keys(&mut pms);
+            if scope.is_restricted() {
+                pms.retain(|pid, _| scope.allows(Some(pid), &registry));
+            }
             Ok(json!({ "orchestrator": orch, "pms": pms }))
         })
         .await;
@@ -5279,14 +5204,19 @@ async fn handle_orchestration(
         });
     }
     if sub == "/notices" && *method == Method::GET {
+        let scope = crate::mobile_project_guard::request_read_scope(ctx);
         let q = parse_query_map(ctx.raw_query);
-        let mut pid = q.get("projectId").cloned();
+        let pid = q.get("projectId").cloned();
         let res = run_db(ctx.db, move |db| {
             let registry = Registry::aliases(db)?;
-            if let Some(id) = &mut pid {
-                registry.storage_id(id);
-            }
-            let mut notices = db.list_notices(pid.as_deref())?;
+            let db_pid = pid.clone().map(|mut id| {
+                registry.storage_id(&mut id);
+                id
+            });
+            let mut notices = db.list_notices(
+                db_pid.as_deref(),
+                scope.allowed_ids(None, &registry).as_deref(),
+            )?;
             registry.public_rows(&mut notices);
             Ok(notices)
         })
@@ -5704,6 +5634,14 @@ mod tests {
         );
         assert_eq!(db.list_items(&session.id).expect("items").len(), 2);
 
+        let no_cli = std::env::temp_dir().join(format!("af-compact-no-cli-{}", session.id));
+        *b3.test_provider_exec_env.lock().expect("exec env") =
+            Some(crate::providers::drivers::TestProviderExecEnv {
+                bin_dir: no_cli.clone(),
+                home_dir: no_cli,
+                child_env: std::collections::BTreeMap::new(),
+                stripped_env_prefixes: Vec::new(),
+            });
         let empty_body = b"{}";
         let compact_ctx = Batch3Context {
             model_discovery: &model_discovery,
@@ -5734,10 +5672,11 @@ mod tests {
         assert_eq!(compact_resp.status(), StatusCode::OK);
         let turns_after_compact = db.list_turns(&session.id).expect("turns after compact");
         assert!(
-            turns_after_compact
-                .iter()
-                .all(|t| t.status == "interrupted" && t.completed_at.is_some()),
-            "compact must mark interrupted open turns as 'interrupted', got: {turns_after_compact:?}"
+            turns_after_compact.iter().all(|t| {
+                (t.id == running_id && t.status == "interrupted" && t.completed_at.is_some())
+                    || (t.id == queued_id && t.status != "interrupted")
+            }),
+            "compact must interrupt only the running turn, got: {turns_after_compact:?}"
         );
 
         let (mut idle_session, _) = db
@@ -6295,7 +6234,60 @@ mod tests {
 
         let existing_msg_path = format!("/sessions/{}/messages", session.id);
         let switch_path = format!("/sessions/{}/switch-account", session.id);
-        for bearer in [None, Some("cds_revoked_r6_token")] {
+        let post = async |path: &str, payload: &[u8], bearer: Option<&str>| {
+            let ctx = Batch3Context {
+                model_discovery: &model_discovery,
+                db: &db,
+                b2: &b2,
+                state: &b3,
+                realtime: &b4,
+                data_dir: &dir,
+                host_state: &host_state,
+                ingress_mode: &ingress,
+                actor: "mobile:standard",
+                install_token: "tok",
+                version: "0.1.0",
+                port: 0,
+                csp_host: None,
+                skip_csp: true,
+                bearer_token: bearer,
+                raw_query: None,
+                body: payload,
+            };
+            let resp = super::handle(&Method::POST, path, &ctx)
+                .await
+                .expect("handled");
+            let status = resp.status();
+            let bytes = resp.into_body().collect().await.expect("body").to_bytes();
+            let parsed: Value = serde_json::from_slice(&bytes).expect("json");
+            (status, parsed)
+        };
+        let issued =
+            b2.issue_pair_code("localhost".into(), "test".into(), "mobile:standard".into());
+        let phone = b2
+            .exchange_pair_code(crate::routes_batch2::PairExchangeInput {
+                code: issued.code,
+                device_name: "phone".into(),
+                platform: Some("ios".into()),
+                requested_scope: None,
+                env: Some(issued.environment_id),
+                host: Some(issued.bound_host),
+                biometric_public_key: None,
+                node_id: None,
+                requested_project_ids: None,
+                requested_platforms: None,
+            })
+            .expect("pair");
+        let (status, parsed) = post(&switch_path, &[], Some(&phone.session_token)).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{parsed}");
+        assert_eq!(parsed["error"]["code"], "account_auto_switch_forbidden");
+        assert!(b2.revoke_device(&phone.session_id));
+
+        for bearer in [
+            None,
+            Some("cds_revoked_r6_token"),
+            Some(phone.session_token.as_str()),
+        ] {
             let routes: [(&str, &[u8]); 5] = [
                 ("/sessions", &create_body),
                 ("/sessions/nonexistent-session-id/messages", &msg_body),
@@ -6307,35 +6299,12 @@ mod tests {
                 (switch_path.as_str(), &[]),
             ];
             for (path, payload) in routes {
-                let ctx = Batch3Context {
-                    model_discovery: &model_discovery,
-                    db: &db,
-                    b2: &b2,
-                    state: &b3,
-                    realtime: &b4,
-                    data_dir: &dir,
-                    host_state: &host_state,
-                    ingress_mode: &ingress,
-                    actor: "mobile:standard",
-                    install_token: "tok",
-                    version: "0.1.0",
-                    port: 0,
-                    csp_host: None,
-                    skip_csp: true,
-                    bearer_token: bearer,
-                    raw_query: None,
-                    body: payload,
-                };
-                let resp = super::handle(&Method::POST, path, &ctx)
-                    .await
-                    .expect("handled");
+                let (status, parsed) = post(path, payload, bearer).await;
                 assert_eq!(
-                    resp.status(),
+                    status,
                     StatusCode::UNAUTHORIZED,
-                    "path={path} bearer={bearer:?}"
+                    "path={path} bearer={bearer:?} body={parsed}"
                 );
-                let bytes = resp.into_body().collect().await.expect("body").to_bytes();
-                let parsed: Value = serde_json::from_slice(&bytes).expect("json");
                 assert_eq!(
                     parsed["error"]["code"], "unauthorized",
                     "path={path} body={parsed}"

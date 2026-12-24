@@ -1091,10 +1091,10 @@ async fn c14_workflow_reject_restart_stale_generation_and_auth_guards_e2e() {
             .as_millis() as i64;
         db.with_conn(|c| {
             c.execute(
-                "INSERT INTO workflow_handoffs (handoff_id,workflow_run_id,step_index,generation,kind,token_sha256,goal_json,deadline_at,state,escalation_card_id,result_json,created_at,updated_at) VALUES (?1,?2,0,2,'ask_owner',?3,'{}',?4,'dispatched',NULL,NULL,?5,?5)",
+                "INSERT INTO workflow_handoffs (handoff_id,workflow_run_id,step_index,generation,kind,token_sha256,goal_json,deadline_at,state,escalation_card_id,result_json,created_at,updated_at) SELECT ?1,workflow_run_id,step_index,2,kind,?3,goal_json,?4,'dispatched',NULL,NULL,?5,?5 FROM workflow_handoffs WHERE handoff_id=?2",
                 af_desk_db::rusqlite::params![
                     hid_gen2,
-                    gen_run_id,
+                    hid_gen1,
                     "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
                     now_ms + 300_000,
                     now_ms

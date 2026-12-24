@@ -32,6 +32,7 @@ use super::start_model::{
 };
 use crate::capability::FeatureSupport;
 use crate::features::read_api::registry::Registry;
+use crate::mobile_project_scope::ForeignOwners;
 use crate::providers::SupportedProvider;
 use crate::publish_credential::{
     PublishCredentialHandle, strip_publish_credential_env_with_isolation,
@@ -130,7 +131,9 @@ fn handle_attach_retry(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
     )
 }
 
-fn ctx_publish_credential<'a>(ctx: &'a Batch2Context<'_>) -> Option<&'a PublishCredentialHandle> {
+pub(super) fn ctx_publish_credential<'a>(
+    ctx: &'a Batch2Context<'_>,
+) -> Option<&'a PublishCredentialHandle> {
     ctx.server_state
         .as_deref()
         .and_then(|state| state.publish_credential.as_deref())
@@ -157,19 +160,28 @@ pub async fn handle(
     ctx: &Batch2Context<'_>,
 ) -> Option<Response<Full<Bytes>>> {
     if path == "/af/diagnostics" && *method == Method::GET {
-        let payload = if let Ok(guard) = ctx.state.diagnostics.lock() {
-            let traces: Vec<Value> = guard
-                .traces
-                .iter()
-                .map(|trace| sanitize_diagnostic_trace_for_output(trace, ctx.install_token))
-                .collect();
-            json!({
-                "enabled": guard.enabled,
-                "traces": traces,
-            })
-        } else {
-            json!({ "enabled": false, "traces": [] })
+        let (enabled, mut traces) = match ctx.state.diagnostics.lock() {
+            Ok(guard) => (guard.enabled, guard.traces.clone()),
+            Err(_) => (false, Vec::new()),
         };
+        let scope = crate::mobile_project_guard::actor_read_scope(ctx.actor);
+        if scope.is_restricted() {
+            let visible = run_db(ctx.db, move |db| {
+                let aliases = Registry::aliases(db)?;
+                ForeignOwners::new(db, &aliases, &scope).retain(&mut traces)?;
+                Ok(traces)
+            })
+            .await;
+            traces = match visible {
+                Ok(traces) => traces,
+                Err(err) => return Some(db_error_response(err, &ctx.as_batch1())),
+            };
+        }
+        let traces: Vec<Value> = traces
+            .iter()
+            .map(|trace| sanitize_diagnostic_trace_for_output(trace, ctx.install_token))
+            .collect();
+        let payload = json!({ "enabled": enabled, "traces": traces });
         return Some(json_response_opts(
             StatusCode::OK,
             &payload,
@@ -258,13 +270,13 @@ pub async fn handle(
     }
 
     if path == "/af/incidents" && *method == Method::GET {
-        return Some(super::incidents::handle_get_incidents(ctx));
+        return Some(super::incidents::handle_get_incidents(ctx).await);
     }
 
     if let Some(draft_id) = path.strip_prefix("/af/incidents/drafts/")
         && *method == Method::GET
     {
-        return Some(super::incidents::handle_get_draft(ctx, draft_id));
+        return Some(super::incidents::handle_get_draft(ctx, draft_id).await);
     }
 
     if let Some(action) = path.strip_prefix("/af/incidents/")
@@ -1345,15 +1357,6 @@ fn resolve_validated_act_command(
 }
 
 async fn handle_af_act(ctx: &Batch2Context<'_>, body: &Value) -> Response<Full<Bytes>> {
-    if !crate::oncall_repro::is_owner_approval_actor(ctx.actor) {
-        return json_error_opts(
-            StatusCode::FORBIDDEN,
-            "owner_approval_required",
-            "Only an owner session may execute board approval, decision, or spec actions.",
-            ctx.csp_host,
-            ctx.skip_csp,
-        );
-    }
     if body.get("argv").is_some() {
         return json_error_opts(
             StatusCode::BAD_REQUEST,
@@ -1768,17 +1771,19 @@ fn validate_reconcile_project_id(raw: &str) -> Result<String, (&'static str, Str
 type ScreenAfOpTarget = (Vec<String>, bool);
 type ScreenAfOpError = (&'static str, String);
 
+fn optional_project_target(body: &Value) -> Result<Option<String>, ScreenAfOpError> {
+    match body.get("project") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(project)) => validate_reconcile_project_id(project).map(Some),
+        Some(_) => Err((
+            "invalid_request",
+            "Project must be a string when specified.".to_string(),
+        )),
+    }
+}
+
 fn build_reconcile_argv(body: &Value) -> Result<Option<ScreenAfOpTarget>, ScreenAfOpError> {
-    let mut target_project: Option<String> = match body.get("project") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(s)) => Some(validate_reconcile_project_id(s)?),
-        Some(_) => {
-            return Err((
-                "invalid_request",
-                "Project must be a string when specified.".to_string(),
-            ));
-        }
-    };
+    let mut target_project = optional_project_target(body)?;
     let mut target_run: Option<String> = match body.get("run") {
         None | Some(Value::Null) => None,
         Some(Value::String(s)) => Some(validate_reconcile_run_id(s)?),
@@ -1789,7 +1794,16 @@ fn build_reconcile_argv(body: &Value) -> Result<Option<ScreenAfOpTarget>, Screen
             ));
         }
     };
-    let mut has_all = false;
+    let mut has_all = match body.get("all") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(all)) => *all,
+        Some(_) => {
+            return Err((
+                "invalid_request",
+                "All must be a boolean when specified.".to_string(),
+            ));
+        }
+    };
     let mut timeout: Option<String> = None;
     let mut end_workers = false;
     let mut rearm = false;
@@ -1950,7 +1964,7 @@ fn build_reconcile_argv(body: &Value) -> Result<Option<ScreenAfOpTarget>, Screen
     Ok(Some((out, needs_project)))
 }
 
-fn non_empty_body_str<'a>(body: &'a Value, keys: &[&str]) -> Option<&'a str> {
+pub(super) fn non_empty_body_str<'a>(body: &'a Value, keys: &[&str]) -> Option<&'a str> {
     for key in keys {
         if let Some(s) = body
             .get(*key)
@@ -2187,7 +2201,17 @@ fn build_af_op_argv_with_mode(
         "reconcile" => return build_reconcile_argv(body),
         "doctor" => {
             needs_project = false;
-            vec![op.to_string()]
+            let mut out = vec![op.to_string()];
+            if body
+                .get("argv")
+                .and_then(Value::as_array)
+                .is_none_or(Vec::is_empty)
+                && let Some(project) = optional_project_target(body)?
+            {
+                out.push("--project".to_string());
+                out.push(project);
+            }
+            out
         }
         "hold" => {
             let mut out = vec!["hold".to_string()];
@@ -2355,7 +2379,9 @@ fn build_af_op_argv_with_mode(
                 }
             }
             if let Some(task) = non_empty_body_str(body, &["task", "prompt"]) {
-                out.push(task.to_string());
+                let task = super::start_task::deliverable_task(task);
+                require_task_text(&task)?;
+                out.push(task.into_owned());
             }
             return Ok(Some((out, needs_project)));
         }
@@ -2416,6 +2442,16 @@ fn build_af_op_argv_with_mode(
         }
     }
     Ok(Some((args, needs_project)))
+}
+
+fn require_task_text(task: &str) -> Result<(), ScreenAfOpError> {
+    if task.starts_with('-') {
+        return Err((
+            "invalid_request",
+            "af start would read this task as an option. Start the task with a word.".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 fn resolve_af_verb(argv: &[String]) -> Option<&str> {
@@ -3121,6 +3157,7 @@ pub async fn invoke_af_with_options_and_stdin(
     opts: AfInvokeOptions<'_>,
     stdin_bytes: Option<&[u8]>,
 ) -> Result<AfInvokeResult, AfInvokeError> {
+    let _start = super::queue_start::track_start(opts.argv);
     let (af_bin_env, effective_state_root_env) =
         read_effective_af_env(opts.home_dir, opts.state_root_override)?;
     let launch = resolve_af_launch(
@@ -3480,6 +3517,8 @@ impl WorkerAutonomyPreset {
                 &["--dangerously-bypass-approvals-and-sandbox"]
             }
             (_, SupportedProvider::Agy) => &[],
+            #[cfg(feature = "synthetic-provider")]
+            _ => &[],
         }
     }
 }
@@ -5043,6 +5082,23 @@ mod tests {
     }
 
     #[test]
+    fn a_dash_leading_task_is_never_an_af_start_option() {
+        for op in ["start", "pm-start"] {
+            for task in ["- fix login", "--exec-arg=--dangerously-skip-permissions"] {
+                let body = json!({ "requestId": "req-7", "origin": "card:c7", "task": task });
+                let (argv, _) = build_af_op_argv(op, &body)
+                    .expect("build argv")
+                    .expect("some argv");
+                assert_eq!(argv.last(), Some(&format!("할 일:\n{task}")));
+                assert!(!argv.iter().any(|arg| arg == task));
+            }
+        }
+        let error = super::require_task_text("--no-approval").expect_err("option-shaped task");
+        assert_eq!(error.0, "invalid_request");
+        super::require_task_text("fix login").expect("plain task");
+    }
+
+    #[test]
     fn with_host_arg_places_desk_host_after_origin_and_ignores_body_host() {
         let host = "0190a1b2-c3d4-7e5f-8a9b-000000000042";
         let (argv, _) = build_af_op_argv(
@@ -6079,7 +6135,7 @@ mod tests {
             ("forward-diagnostic", json!({ "id": id, "projectId": "p1" })),
             (
                 "reassign",
-                json!({ "id": id, "draftId": id, "target": "desk/repo#77", "summary": "" }),
+                json!({ "id": id, "draftId": id, "ownerRepo": "desk", "target": "desk/repo#77", "summary": "" }),
             ),
             ("merge", json!({ "id": id, "mergedWith": "inc-old" })),
             (
@@ -6277,7 +6333,7 @@ mod tests {
         );
         let (ret_b, rec_b) = run_action(
             "reassign",
-            &json!({ "id": id_b, "draftId": id_b, "target": "desk/repo#99" }),
+            &json!({ "id": id_b, "draftId": id_b, "ownerRepo": "desk", "target": "desk/repo#99" }),
             "install-secret-token-xyz",
         );
         assert_eq!(ret_a, id_a);
@@ -6879,7 +6935,7 @@ mod tests {
 
         let (argv_scoped_all, needs_project_scoped_all) = build_screen_af_op_argv(
             "reconcile",
-            &json!({"project": "proj-c13", "argv": ["--all"]}),
+            &json!({"project": "proj-c13", "all": true}),
             &resolve,
         )
         .expect("scoped --all ok")
@@ -6891,7 +6947,7 @@ mod tests {
         assert!(needs_project_scoped_all);
 
         let (argv_all, needs_project_all) =
-            build_screen_af_op_argv("reconcile", &json!({"argv": ["--all"]}), &resolve)
+            build_screen_af_op_argv("reconcile", &json!({"all": true}), &resolve)
                 .expect("global reconcile ok")
                 .expect("some argv");
         assert_eq!(argv_all, vec!["reconcile", "--all"]);
@@ -6926,7 +6982,10 @@ mod tests {
             json!({"project": "proj-a", "argv": ["--run", "orphan-term", "--all"]}),
             json!({"project": "proj-a", "run": "r1", "argv": ["--run", "r2"]}),
             json!({"argv": ["--run", "r1", "--run", "r2"]}),
-            json!({"project": "   ", "argv": ["--all"]}),
+            json!({"project": "   ", "all": true}),
+            json!({"project": "proj-a", "run": "orphan-term", "all": true}),
+            json!({"project": "proj-a", "all": "true"}),
+            json!({"project": ["proj-a"], "all": true}),
             json!({"project": "proj-a", "argv": ["--unknown-flag"]}),
         ] {
             let err = build_screen_af_op_argv("reconcile", &invalid, &resolve)
@@ -6934,14 +6993,44 @@ mod tests {
             assert_eq!(err.0, "invalid_request", "{invalid}");
         }
 
-        let (argv_doctor, needs_project_doctor) = build_screen_af_op_argv(
+        let (argv_doctor, needs_project_doctor) =
+            build_screen_af_op_argv("doctor", &json!({"project": "proj-c13"}), &resolve)
+                .expect("doctor ok")
+                .expect("some argv");
+        assert_eq!(argv_doctor, vec!["doctor", "--project", "proj-c13"]);
+        assert!(!needs_project_doctor);
+
+        let (argv_doctor_all, _) = build_screen_af_op_argv("doctor", &json!({}), &resolve)
+            .expect("doctor without project ok")
+            .expect("some argv");
+        assert_eq!(argv_doctor_all, vec!["doctor"]);
+        let (argv_doctor_flag, _) = build_screen_af_op_argv(
             "doctor",
             &json!({"project": "proj-c13", "argv": ["--project", "proj-c13"]}),
             &resolve,
         )
-        .expect("doctor ok")
+        .expect("doctor argv ok")
         .expect("some argv");
-        assert_eq!(argv_doctor, vec!["doctor", "--project", "proj-c13"]);
-        assert!(!needs_project_doctor);
+        assert_eq!(argv_doctor_flag, vec!["doctor", "--project", "proj-c13"]);
+        for project in [json!(" "), json!("--fix"), json!(["proj-c13"])] {
+            build_screen_af_op_argv("doctor", &json!({"project": project}), &resolve)
+                .expect_err("must fail closed");
+        }
+    }
+
+    #[test]
+    fn effort_max_syntax_keeps_the_joined_flag_form() {
+        for (syntax, joined) in [
+            (super::EffortMaxSyntax::RolePrefixed, "--effort=worker=max"),
+            (super::EffortMaxSyntax::Plain, "--effort=max"),
+        ] {
+            for input in ["--effort=max", "--effort=worker=max"] {
+                let argv = vec!["start".to_string(), input.to_string()];
+                assert_eq!(
+                    super::apply_effort_max_syntax(argv, syntax),
+                    vec!["start", joined]
+                );
+            }
+        }
     }
 }

@@ -3,6 +3,7 @@
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -48,6 +49,7 @@ for i, arg in enumerate(argv):
             continue
 if codex:
     configs.append({"mcpServers":codex})
+record["servers"] = sorted(name for cfg in configs for name in cfg.get("mcpServers", {}))
 for cfg in configs:
     pm = cfg.get("mcpServers",{}).get("afdesk_pm")
     if pm and os.path.exists(os.path.join(log_dir,"home-targets.json")):
@@ -235,6 +237,24 @@ impl Harness {
         let raw =
             fs::read_to_string(self.log_dir.join(format!("call-{idx}.json"))).expect("call log");
         serde_json::from_str(&raw).expect("call json")
+    }
+
+    async fn wait_for_call(&self, idx: usize) -> Value {
+        let path = self.log_dir.join(format!("call-{idx}.json"));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            if let Some(call) = fs::read_to_string(&path)
+                .ok()
+                .and_then(|raw| serde_json::from_str(&raw).ok())
+            {
+                return call;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "call {idx} was never logged"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
     }
 
     fn set_probe(&self, project_ref: &str) {
@@ -692,8 +712,50 @@ async fn interrupt_drops_the_wake_parked_for_a_queued_role_turn() {
 }
 
 #[tokio::test]
-async fn compact_drops_the_wake_parked_for_a_queued_role_turn() {
-    halt_running_role_turn("compact-drain", Halt::Compact).await;
+async fn compact_sends_the_queued_role_turn_with_its_wake() {
+    let h = Harness::start("compact-drain").await;
+    let pm_sid = queue_behind_slow_role_turn(&h).await;
+    let first = h.wait_for_call(1).await;
+    let lock = h.server.state().batch3_state.session_lock(&pm_sid);
+    let held = lock.lock().await;
+    let others = Arc::strong_count(&lock);
+    let path = format!("/api/sessions/{pm_sid}/compact");
+    let compact = || h.req(Method::POST, &path, Some(json!({})));
+    let (once, again, ()) = tokio::join!(
+        compact(),
+        async {
+            wait_in_line(&lock, others + 1).await;
+            compact().await
+        },
+        async {
+            wait_in_line(&lock, others + 2).await;
+            drop(held);
+        },
+    );
+    for (st, out) in [once, again] {
+        assert_eq!(st, StatusCode::OK, "{out}");
+    }
+    let detail = h.wait_idle(&pm_sid, 2).await;
+    let statuses: Vec<&str> = detail["turns"]
+        .as_array()
+        .expect("turns")
+        .iter()
+        .filter_map(|t| t["status"].as_str())
+        .collect();
+    assert_eq!(statuses, ["interrupted", "completed"], "{detail}");
+    assert_eq!(h.call_count(), 2, "{detail}");
+    let sent = h.wait_for_call(2).await;
+    let servers = &sent["servers"];
+    assert_eq!(servers, &first["servers"]);
+    assert!(
+        servers
+            .as_array()
+            .expect("servers")
+            .contains(&json!("afdesk_pm")),
+        "{servers}"
+    );
+    assert_eq!(parked_wakes(&h, &pm_sid), 0);
+    h.finish().await;
 }
 
 #[tokio::test]
@@ -742,6 +804,208 @@ async fn start_fresh_drops_the_wake_parked_for_the_archived_pm_session() {
         "start-fresh must drop parked wakes for the archived PM session"
     );
     h.finish().await;
+}
+
+#[tokio::test]
+async fn unarchived_pm_session_does_not_take_over_project_messages() {
+    let h = Harness::start("unarchive-routing").await;
+    let (alpha, _) = h.project("Alpha").await;
+    let old_sid = pm_session(&h, &alpha).await;
+    let (st, sent) = h
+        .req(
+            Method::POST,
+            &format!("/api/sessions/{old_sid}/messages"),
+            Some(json!({ "text": "first conversation" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{sent}");
+    h.wait_idle(&old_sid, 1).await;
+
+    let (st, fresh) = h
+        .req(
+            Method::POST,
+            &format!("/api/orchestration/projects/{alpha}/pm/start-fresh"),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{fresh}");
+    assert_eq!(fresh["archivedSessionId"], old_sid);
+    let new_sid = h.role_sessions().await["pms"][&alpha]
+        .as_str()
+        .expect("fresh pm session")
+        .to_string();
+    assert_ne!(new_sid, old_sid);
+    let (st, sent) = h
+        .req(
+            Method::POST,
+            &format!("/api/sessions/{new_sid}/messages"),
+            Some(json!({ "text": "second conversation" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{sent}");
+    h.wait_idle(&new_sid, 1).await;
+
+    let (st, unarchived) = h
+        .req(
+            Method::POST,
+            &format!("/api/sessions/{old_sid}/unarchive"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{unarchived}");
+    assert_eq!(h.role_sessions().await["pms"][&alpha], new_sid);
+
+    let (st, delivered) = h
+        .req(
+            Method::POST,
+            &format!("/api/orchestration/projects/{alpha}/pm/messages"),
+            Some(json!({ "content": "status?" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{delivered}");
+    assert_eq!(delivered["sessionId"], new_sid, "{delivered}");
+    h.wait_idle(&new_sid, 2).await;
+    let old = h.wait_idle(&old_sid, 1).await;
+    assert_eq!(old["turns"].as_array().map(Vec::len), Some(1), "{old}");
+    h.finish().await;
+}
+
+async fn say(h: &Harness, session_id: &str, turns: usize) {
+    let (st, sent) = h
+        .req(
+            Method::POST,
+            &format!("/api/sessions/{session_id}/messages"),
+            Some(json!({ "text": "to this chat" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{sent}");
+    h.wait_idle(session_id, turns).await;
+}
+
+async fn say_to_project(h: &Harness, project_id: &str, expected: &str, turns: usize) {
+    let (st, delivered) = h
+        .req(
+            Method::POST,
+            &format!("/api/orchestration/projects/{project_id}/pm/messages"),
+            Some(json!({ "content": "status?" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{delivered}");
+    assert_eq!(delivered["sessionId"], expected, "{delivered}");
+    h.wait_idle(expected, turns).await;
+    assert_eq!(h.role_sessions().await["pms"][project_id], expected);
+}
+
+async fn session_action(h: &Harness, session_id: &str, action: &str) {
+    let (st, body) = h
+        .req(
+            Method::POST,
+            &format!("/api/sessions/{session_id}/{action}"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+}
+
+#[tokio::test]
+async fn project_messages_go_to_the_newest_created_pm_session() {
+    let h = Harness::start("newest-routing").await;
+    let (alpha, _) = h.project("Alpha").await;
+    let old_sid = pm_session(&h, &alpha).await;
+    say(&h, &old_sid, 1).await;
+    let (st, fresh) = h
+        .req(
+            Method::POST,
+            &format!("/api/orchestration/projects/{alpha}/pm/start-fresh"),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{fresh}");
+    let new_sid = fresh["session"]["id"]
+        .as_str()
+        .expect("fresh pm session")
+        .to_string();
+    say(&h, &new_sid, 1).await;
+
+    session_action(&h, &old_sid, "unarchive").await;
+    say(&h, &old_sid, 2).await;
+    say_to_project(&h, &alpha, &new_sid, 2).await;
+
+    session_action(&h, &old_sid, "archive").await;
+    session_action(&h, &old_sid, "unarchive").await;
+    say_to_project(&h, &alpha, &new_sid, 3).await;
+
+    session_action(&h, &new_sid, "archive").await;
+    say_to_project(&h, &alpha, &old_sid, 3).await;
+    h.finish().await;
+}
+
+async fn start_fresh_stops_the_answering_older_chat(label: &str, role: &str) {
+    let h = Harness::start(label).await;
+    let (alpha, _) = h.project("Alpha").await;
+    let (path, newer) = if role == "pm" {
+        (
+            format!("/api/orchestration/projects/{alpha}/pm"),
+            json!({ "role": "pm", "projectId": alpha }),
+        )
+    } else {
+        (
+            "/api/orchestration/orchestrator".to_string(),
+            json!({ "role": "orchestrator" }),
+        )
+    };
+    let (st, first) = h.req(Method::GET, &path, None).await;
+    assert_eq!(st, StatusCode::OK, "{first}");
+    let old_sid = first["session"]["id"]
+        .as_str()
+        .expect("old chat")
+        .to_string();
+    let (st, added) = h.req(Method::POST, "/api/sessions", Some(newer)).await;
+    assert!(st.is_success(), "{added}");
+    assert_ne!(added["session"]["id"], old_sid, "{added}");
+
+    for text in ["SLOW_TURN first", "second"] {
+        let (st, sent) = h
+            .req(
+                Method::POST,
+                &format!("/api/sessions/{old_sid}/messages"),
+                Some(json!({ "text": text })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "{sent}");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        while h.call_count() < 1 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "first turn never launched"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+    assert_eq!(h.server.active_turn_count(), 1);
+    assert_eq!(parked_wakes(&h, &old_sid), 1);
+
+    let (st, fresh) = h
+        .req(
+            Method::POST,
+            &format!("{path}/start-fresh"),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{fresh}");
+    assert_eq!(h.server.active_turn_count(), 0, "{fresh}");
+    assert_eq!(parked_wakes(&h, &old_sid), 0);
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn pm_start_fresh_stops_the_answering_older_chat() {
+    start_fresh_stops_the_answering_older_chat("fresh-stops-pm", "pm").await;
+}
+
+#[tokio::test]
+async fn home_start_fresh_stops_the_answering_older_chat() {
+    start_fresh_stops_the_answering_older_chat("fresh-stops-home", "orchestrator").await;
 }
 
 #[tokio::test]
@@ -797,7 +1061,16 @@ enum Halt {
     HttpEstop,
     McpEstop,
     Interrupt,
-    Compact,
+}
+
+async fn wait_in_line(lock: &Arc<tokio::sync::Mutex<()>>, holders: usize) {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while Arc::strong_count(lock) < holders {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("a request waits for the session");
 }
 
 fn parked_wakes(h: &Harness, session_id: &str) -> usize {
@@ -807,10 +1080,9 @@ fn parked_wakes(h: &Harness, session_id: &str) -> usize {
         .parked_turn_wake_count(session_id)
 }
 
-async fn halt_running_role_turn(label: &str, halt: Halt) {
-    let h = Harness::start(label).await;
+async fn queue_behind_slow_role_turn(h: &Harness) -> String {
     let (alpha, _) = h.project("Alpha").await;
-    let pm_sid = pm_session(&h, &alpha).await;
+    let pm_sid = pm_session(h, &alpha).await;
     let (st, first) = h
         .req(
             Method::POST,
@@ -836,10 +1108,16 @@ async fn halt_running_role_turn(label: &str, halt: Halt) {
         .await;
     assert_eq!(st, StatusCode::OK, "{second}");
     assert_eq!(
-        parked_wakes(&h, &pm_sid),
+        parked_wakes(h, &pm_sid),
         1,
         "queued user turn parks its wake"
     );
+    pm_sid
+}
+
+async fn halt_running_role_turn(label: &str, halt: Halt) {
+    let h = Harness::start(label).await;
+    let pm_sid = queue_behind_slow_role_turn(&h).await;
 
     match halt {
         Halt::McpEstop => {
@@ -865,16 +1143,6 @@ async fn halt_running_role_turn(label: &str, halt: Halt) {
                 .req(
                     Method::POST,
                     &format!("/api/sessions/{pm_sid}/interrupt"),
-                    Some(json!({})),
-                )
-                .await;
-            assert_eq!(st, StatusCode::OK, "{out}");
-        }
-        Halt::Compact => {
-            let (st, out) = h
-                .req(
-                    Method::POST,
-                    &format!("/api/sessions/{pm_sid}/compact"),
                     Some(json!({})),
                 )
                 .await;

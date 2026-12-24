@@ -21,6 +21,7 @@ members = [
     "crates/af-journey-runner",
     "crates/af-qa-node",
 ]
+exclude = ["crates/af-test-support-guard"]
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
@@ -33,6 +34,12 @@ debug = "line-tables-only"
 
 [profile.test]
 debug = "line-tables-only"
+
+[profile.dev.package.sha2]
+opt-level = 3
+
+[profile.dev.package.libsqlite3-sys]
+opt-level = 3
 
 [profile.release]
 opt-level = 3

@@ -12,6 +12,7 @@ use crate::model_discovery::{
     ChildDiscoveryEnv, DISCOVERY_TIMEOUT, apply_child_discovery_env, non_empty_str,
     read_json_line_matching, read_stderr_string, terminate_child,
 };
+use crate::provider_update::compare_cli_versions;
 use crate::providers::drivers::{
     frame_prompt, is_safe_effort_token, isolated_bin_dir_from_env, json_f64, json_i64,
     json_object_has_error_signal, non_empty_trimmed, parse_json_values_fwd,
@@ -23,16 +24,20 @@ use crate::providers::{
     ModelRefreshPolicy, PermissionMapping, ProcessSpec, ProfileDirEnv, ProviderAdapter,
     ProviderDescriptor, ProviderError, QuotaProbe, QuotaRefreshPolicy, ResolvedPermission,
     SetupProbe, SetupSpec, StartupTimeout, StreamDialect, SupportedProvider, TurnLauncher,
-    TurnRequest, TurnSpec, TurnTransport, UsageMode,
+    TurnOutput, TurnRequest, TurnSpec, TurnTransport, VisualDecisionSupport,
 };
 use crate::session_runner::{
-    CliUsageSnapshot, ParsedCliOutput, ToolProfile, TurnPermissionPolicy,
-    extract_claude_or_agy_tool_events,
+    CliUsageSnapshot, ParsedCliOutput, SessionCostSpan, SessionCostTotal, ToolProfile,
+    TurnPermissionPolicy, extract_claude_or_agy_tool_events,
 };
 use crate::setup_status::{
     LOGIN_EXPIRY_WARNING_DAYS, SetupCheck, SetupProbeEnv, base_provider_check, elapsed_ms,
     expires_within, fix_cmd, locate_provider_binary, parse_version, run_cli_command,
 };
+use af_protocol::policy::ConfigWriteRoot;
+use af_protocol::providers::{ProviderId, ProviderRegistration};
+
+const FIRST_VERSION_REPORTING_SESSION_COST_TOTAL: &str = "2.1.277";
 
 pub const CLAUDE_SESSION_ISOLATION_ARGS: &[&str] = &[
     "--strict-mcp-config",
@@ -1053,13 +1058,15 @@ pub use auto_mode_fallback::{
 /// Adapter implementation for the `claude` (Claude Code) provider CLI.
 pub struct ClaudeAdapter;
 
+const REGISTRATION: &ProviderRegistration = ProviderId::Claude.registration();
+
 impl ProviderAdapter for ClaudeAdapter {
     const SKILL_TRANSPORT: super::SkillTransport = super::SkillTransport::StdioConfig;
     const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
-        id: "claude",
-        aliases: &["claude-code"],
+        id: REGISTRATION.id,
+        aliases: REGISTRATION.aliases,
         binary_name: "claude",
-        display_name: "Claude",
+        display_name: REGISTRATION.display_name,
         setup: SetupSpec {
             label: "Claude Code",
             subtitle: "Anthropic 구독 CLI",
@@ -1076,12 +1083,23 @@ impl ProviderAdapter for ClaudeAdapter {
             channel: InstructionChannel::SystemPromptEveryTurn,
             handoff_on_resume: false,
             reports_compaction: true,
+            session_self_read_root_files: &[
+                "CLAUDE.md",
+                ".claude/CLAUDE.md",
+                "CLAUDE.local.md",
+                "AGENTS.md",
+                ".claude/AGENTS.md",
+            ],
+            bot_self_read_root_files: &[],
         },
         models: ModelPolicy {
             refresh: ModelRefreshPolicy::BackgroundStale,
             reasoning_effort: true,
+            visual_decision: VisualDecisionSupport::EveryModel,
         },
         quota_refresh: QuotaRefreshPolicy::NotTracked,
+        limit_scope: REGISTRATION.limit_scope,
+        min_usage_interval_secs: crate::account_auth_runtime::DEFAULT_USAGE_MIN_INTERVAL_SECS,
         cli_sync: Some(CliSyncSpec {
             user_dir: ".claude",
             file_name: "CLAUDE.md",
@@ -1089,8 +1107,10 @@ impl ProviderAdapter for ClaudeAdapter {
         }),
         config_root: Some(ConfigRootSpec {
             dir: ".claude",
+            write_root: ConfigWriteRoot::Claude,
             blocked_files: &[".credentials.json"],
         }),
+        login_store: None,
         account_env: AccountEnvSpec {
             profile_dir: ProfileDirEnv::ClaudeConfigDir,
             subscription_env_removals: super::claude_auth::CLAUDE_SUBSCRIPTION_BLOCKED_ENV_VARS,
@@ -1104,6 +1124,7 @@ impl ProviderAdapter for ClaudeAdapter {
         },
         turn: TurnSpec {
             startup_timeout: StartupTimeout::Standard,
+            output: TurnOutput::Stream(StreamDialect::ClaudeStreamJson),
         },
         capabilities: Capabilities {
             room_routing: BotRouting::DeskMcpTools,
@@ -1114,12 +1135,19 @@ impl ProviderAdapter for ClaudeAdapter {
             text_only_one_shot: true,
             supports_isolated_bot_resume: false,
             read_only: crate::providers::ReadOnlySupport::Native,
-            usage_mode: UsageMode::PerTurnDelta,
+            usage_mode: REGISTRATION.usage_mode,
+            usage_tokens: REGISTRATION.usage_tokens,
             live_todo_stream: crate::providers::StructuredProgressSupport::Supported,
             live_subagent_stream: crate::providers::StructuredProgressSupport::Supported,
+            live_tool_approval: true,
+            interactive_question: true,
+            subagent_stop: true,
+            history_hide: false,
+            hooks: true,
+            skill_switches: true,
         },
         cli_update: CliUpdateSpec {
-            managed_local_cli: true,
+            managed_local_cli: REGISTRATION.managed_local_cli,
             latest_version_check: true,
             opt_in_auto_update: false,
             update_argv: &["update"],
@@ -2375,6 +2403,17 @@ fn apply_claude_result_object(res: &Value, snapshot: &mut CliUsageSnapshot) {
     }
 }
 
+fn session_cost_total_from_init(init: &Value) -> Option<SessionCostTotal> {
+    let version = non_empty_trimmed(init.get("claude_code_version"))?;
+    let session_id = non_empty_trimmed(init.get("session_id"))?;
+    compare_cli_versions(&version, FIRST_VERSION_REPORTING_SESSION_COST_TOTAL)?
+        .is_ge()
+        .then_some(SessionCostTotal {
+            session_id,
+            span: SessionCostSpan::SingleTurn,
+        })
+}
+
 pub(crate) fn ingest_claude_value(
     val: &Value,
     snapshot: &mut CliUsageSnapshot,
@@ -2385,6 +2424,9 @@ pub(crate) fn ingest_claude_value(
     }
     let ev_type = val.get("type").and_then(Value::as_str);
     let ev_subtype = val.get("subtype").and_then(Value::as_str);
+    if ev_type == Some("system") && ev_subtype == Some("init") {
+        snapshot.session_cost_total = session_cost_total_from_init(val);
+    }
     if ev_type == Some("compact_boundary")
         || (ev_type == Some("system") && ev_subtype == Some("compact_boundary"))
     {
@@ -4112,6 +4154,44 @@ mod tests {
         assert_eq!(snapshot.cache_read_tokens, 800);
         assert_eq!(snapshot.cache_write_tokens, 100);
         assert_eq!(snapshot.api_request_count(), Some(1));
+    }
+
+    #[test]
+    fn claude_cost_is_a_session_total_only_from_the_version_that_restores_it() {
+        let total_for = |init: serde_json::Value| {
+            let mut snapshot = crate::session_runner::CliUsageSnapshot::default();
+            let mut saw_result = false;
+            super::ingest_claude_value(&init, &mut snapshot, &mut saw_result);
+            super::ingest_claude_value(
+                &json!({"type": "result", "session_id": "s1", "total_cost_usd": 0.3}),
+                &mut snapshot,
+                &mut saw_result,
+            );
+            assert_eq!(snapshot.reported_cost_usd, Some(0.3));
+            snapshot.session_cost_total
+        };
+        let init = |version: &str| {
+            json!({
+                "type": "system",
+                "subtype": "init",
+                "session_id": "s1",
+                "claude_code_version": version
+            })
+        };
+        let restored = Some(crate::session_runner::SessionCostTotal {
+            session_id: "s1".to_string(),
+            span: crate::session_runner::SessionCostSpan::SingleTurn,
+        });
+        for version in ["2.1.277", "2.1.356", "2.2.0", "3.0.0"] {
+            assert_eq!(total_for(init(version)), restored, "{version}");
+        }
+        for version in ["2.1.276", "2.1.99", "2.0.300", "1.9.999", "unknown", ""] {
+            assert_eq!(total_for(init(version)), None, "{version}");
+        }
+        assert_eq!(
+            total_for(json!({"type": "system", "subtype": "init", "session_id": "s1"})),
+            None
+        );
     }
 
     #[test]

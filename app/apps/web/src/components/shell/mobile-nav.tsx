@@ -1,5 +1,5 @@
 import { Link, useParams, useRouterState } from "@tanstack/react-router";
-import { Folder, Home, Menu, MessagesSquare, ShieldCheck } from "lucide-react";
+import { Folder, Menu, MessagesSquare, ShieldCheck } from "lucide-react";
 import { useEffect, useRef } from "react";
 import { Button } from "@/components/ui/button";
 import { Sheet, SheetContent, SheetDescription, SheetTitle } from "@/components/ui/sheet";
@@ -8,9 +8,11 @@ import { useI18n } from "@/lib/i18n";
 import { useSnapshot } from "@/lib/queries";
 import { cn } from "@/lib/utils";
 import { useViewport } from "@/lib/viewport";
+import { useLayoutStore } from "@/stores/layout";
 import { useUiStore } from "@/stores/ui";
 import type { MobileTabId } from "./shell-routes";
 import { Sidebar } from "./sidebar/sidebar";
+import { useConfirmCount } from "./sidebar/sidebar-bots";
 
 /** Opens the sidebar drawer; shown in page headers on phones and portrait tablets only. */
 export function MobileNavButton({ className }: { className?: string }) {
@@ -80,14 +82,16 @@ export function MobileBottomNav({
   const params = useParams({ strict: false }) as { projectId?: string };
   const setNavOpen = useUiStore((s) => s.setNavOpen);
   const { t } = useI18n();
+  const confirmCount = useConfirmCount();
 
   const projects = snapshot?.projects ?? [];
+  const lastProjectId = useLayoutStore((s) => s.lastConversation?.projectId);
+  const open = projects.filter((project) => !project.archivedAt);
   const activeProject =
-    (params.projectId
-      ? projects.find((project) => project.id === params.projectId && !project.archivedAt)
-      : undefined) ?? projects.find((project) => !project.archivedAt);
+    open.find((project) => project.id === params.projectId) ??
+    open.find((project) => project.id === lastProjectId) ??
+    open[0];
 
-  const isHome = activeTab === "home";
   const isInbox = activeTab === "inbox";
   const isProjects = activeTab === "projects";
   const isBots = activeTab === "bots";
@@ -103,23 +107,23 @@ export function MobileBottomNav({
     >
       <div data-testid="mobile-bottom-nav-pill">
         <Link
-          to="/"
-          data-testid="mobile-tab-home"
-          data-active={isHome ? "true" : "false"}
-          aria-current={isHome ? "page" : undefined}
-          className={tabClass}
-        >
-          <Home className="size-5 shrink-0" />
-          <span>{t("nav.home")}</span>
-        </Link>
-        <Link
           to="/inbox"
           data-testid="mobile-tab-inbox"
           data-active={isInbox ? "true" : "false"}
           aria-current={isInbox ? "page" : undefined}
           className={tabClass}
         >
-          <ShieldCheck className="size-5 shrink-0" />
+          <span className="relative">
+            <ShieldCheck className="size-5 shrink-0" />
+            {confirmCount > 0 && (
+              <span
+                data-testid="mobile-tab-inbox-count"
+                className="absolute -top-1 left-3 flex h-[var(--lh-3xs)] min-w-[var(--lh-3xs)] items-center justify-center rounded-full bg-[var(--needs)] px-[var(--s1u)] font-mono text-[length:var(--t-3xs)] font-semibold text-[var(--action-ink)] tabular-nums"
+              >
+                {confirmCount}
+              </span>
+            )}
+          </span>
           <span>{t("nav.inbox")}</span>
         </Link>
         {activeProject ? (

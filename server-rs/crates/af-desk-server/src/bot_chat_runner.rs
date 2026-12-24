@@ -24,6 +24,7 @@ use serde_json::{Value, json};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 use tokio::task::JoinSet;
 
+use crate::agent_instructions::RepoInstructionFiles;
 use crate::agy_routing::{RoutingCall, RoutingToolset};
 use crate::event_hub::{Batch4State, sync_db_events_and_notify};
 use crate::power_gate::{BeforeDeliveryGate, PowerGateDeferReason};
@@ -40,6 +41,7 @@ use crate::providers::{
     ResolvedPermission, StartupTimeout, SupportedProvider, TurnExecutionEvidence,
     TurnExecutionEvidenceSink, TurnInstructions, TurnRequest, TurnTransport,
 };
+use crate::room_runner::ROOM_RESPONSE_GUIDANCE;
 use crate::routes_batch1::run_db;
 use crate::routes_batch3::Batch3State;
 #[cfg(any(test, feature = "test-support"))]
@@ -162,6 +164,22 @@ const DEEP_DRILL_PASS2_BOUNDARY: &str = "Execution boundary: execute this reques
 const PASS1_PENDING: &str = "1단계 심화 프롬프트 재작성 중…";
 const SINGLE_PASS_PENDING: &str = "생각 중…";
 const ESTOP_POLL_INTERVAL: Duration = Duration::from_millis(200);
+
+pub(crate) fn localize_answer_language(prompt: String, data_dir: &Path) -> String {
+    if af_desk_db::read_ui_locale(&af_desk_db::read_settings_json(data_dir)) != "en" {
+        return prompt;
+    }
+    [
+        RESPONSE_GUIDANCE,
+        ROOM_RESPONSE_GUIDANCE,
+        DEEP_DRILL_PASS1_PROMPT,
+    ]
+    .into_iter()
+    .fold(prompt, |text, fixed| {
+        let english = fixed.replacen("Answer in Korean unless", "Answer in English unless", 1);
+        text.replace(fixed, &english)
+    })
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LegacySubagentHarness {
@@ -3421,6 +3439,7 @@ impl BotCliTurn {
             .filter(|s| !s.is_empty());
         let shared_instructions = resolve_bot_shared_instructions(
             &runtime.data_dir,
+            &spec.provider,
             spec.cwd,
             spec.is_bound_project,
             bot_project_id,
@@ -4779,7 +4798,10 @@ async fn run_delegated_bot_turn(
     merge_activity_events(&mut delegated_events, &cli.skill_events);
     let display_name = sanitize_progress_display_name(mentioned_bot["displayName"].as_str());
     let role = mentioned_bot["role"].as_str().unwrap_or("assistant");
-    let identity = build_bot_identity_prompt(&display_name, role);
+    let identity = localize_answer_language(
+        build_bot_identity_prompt(&display_name, role),
+        &runtime.data_dir,
+    );
     let heartbeat_interval = runtime.state.progress_heartbeat_interval();
 
     let delegated_turn_base = format!("{}:delegated:{}", host_turn.message_id, trace.invocation_id);
@@ -4838,7 +4860,10 @@ async fn run_delegated_bot_turn(
         CliProgressSignal::PHASE_START,
     );
     let rewrite_instructions = TurnInstructions::with_bot_identity(
-        build_deep_drill_pass1_role_prompt(&identity, cli.instructions.as_deref()),
+        localize_answer_language(
+            build_deep_drill_pass1_role_prompt(&identity, cli.instructions.as_deref()),
+            &runtime.data_dir,
+        ),
         cli.shared_instructions.clone(),
     );
     let pass1_turn_id = format!("{delegated_turn_base}:pass1");
@@ -6289,6 +6314,7 @@ fn is_outside_project_read_dir(cwd: &Path, read_dir: &Path) -> bool {
 
 fn resolve_bot_shared_instructions(
     data_dir: &Path,
+    provider: &str,
     cwd: &Path,
     is_bound_project: bool,
     project_id: Option<&str>,
@@ -6299,12 +6325,16 @@ fn resolve_bot_shared_instructions(
         return EffectiveInstructions::load_for_bot(data_dir, None, false, include_response_style);
     }
     let effective_project_dir = project_read_dir.unwrap_or(cwd);
-    let outside_checkout = is_outside_project_read_dir(cwd, effective_project_dir);
+    let repo_instruction_files = if is_outside_project_read_dir(cwd, effective_project_dir) {
+        RepoInstructionFiles::OutsideCheckout
+    } else {
+        crate::root_instruction_fallback::for_bot(provider, effective_project_dir)
+    };
     EffectiveInstructions::load_for_bot_project(
         data_dir,
         Some(effective_project_dir),
         project_id,
-        outside_checkout,
+        &repo_instruction_files,
         include_response_style,
     )
 }
@@ -6905,10 +6935,14 @@ async fn run_single_subagent_task(
         .as_deref()
         .or_else(|| turn.bot["role"].as_str())
         .unwrap_or("assistant");
-    let identity = build_bot_identity_prompt(&display_name, role_name);
+    let identity = localize_answer_language(
+        build_bot_identity_prompt(&display_name, role_name),
+        &runtime.data_dir,
+    );
     let (cwd, is_bound_project) = turn_cwd(runtime, turn)?;
     let shared_instructions = resolve_bot_shared_instructions(
         &runtime.data_dir,
+        &task_call.slot.harness,
         &cwd,
         is_bound_project,
         turn.bot["projectId"].as_str(),
@@ -8305,7 +8339,10 @@ async fn run_bot_passes(
 
     let display_name = sanitize_progress_display_name(turn.bot["displayName"].as_str());
     let role = turn.bot["role"].as_str().unwrap_or("assistant");
-    let identity = build_bot_identity_prompt(&display_name, role);
+    let identity = localize_answer_language(
+        build_bot_identity_prompt(&display_name, role),
+        &runtime.data_dir,
+    );
     let execution_mode = if turn.is_deep_drill() {
         REWRITE_AND_EXECUTE
     } else {
@@ -8597,7 +8634,10 @@ async fn run_bot_passes(
         CliProgressSignal::PHASE_START,
     );
     let rewrite_instructions = TurnInstructions::with_bot_identity(
-        build_deep_drill_pass1_role_prompt(&identity, cli.instructions.as_deref()),
+        localize_answer_language(
+            build_deep_drill_pass1_role_prompt(&identity, cli.instructions.as_deref()),
+            &runtime.data_dir,
+        ),
         cli.shared_instructions.clone(),
     );
     let pass1_turn_id = format!("{}:pass1", turn.base_turn_id());
@@ -9669,6 +9709,24 @@ mod tests {
     }
 
     #[test]
+    fn answer_language_rewrites_only_the_fixed_guidance() {
+        let dir = std::env::temp_dir().join(format!("af-answer-language-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).expect("dir");
+        fs::write(
+            dir.join("settings.json"),
+            json!({"locale": "en", "appearance": {"language": "en"}}).to_string(),
+        )
+        .expect("settings");
+        let user_text = "Answer in Korean unless I write in French.";
+        let identity = build_bot_identity_prompt("Helper", "assistant");
+        let localized = localize_answer_language(format!("{identity}\n\n{user_text}"), &dir);
+        assert!(localized.contains("Answer in English unless the user asks otherwise."));
+        assert!(localized.ends_with(user_text));
+        assert_eq!(localized.matches("Answer in Korean unless").count(), 1);
+        fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
     fn bot_system_prompt_stays_byte_identical_across_utc_dates_and_subagent_roster_changes() {
         let day1 = chrono::NaiveDate::from_ymd_opt(2026, 11, 29).expect("date");
         let day2 = chrono::NaiveDate::from_ymd_opt(2026, 11, 30).expect("date");
@@ -10538,7 +10596,7 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
             ..SubagentPoolResolution::empty()
         };
         let agy_cursor = agy_same_pool.begin_failover("agy", Some("acc-a1"), Some("acc-a1"));
-        assert_eq!(
+        assert!(
             agy_same_pool
                 .eligible_candidates_for_turn(
                     None,
@@ -10547,10 +10605,8 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
                     BotTurnContext::Direct,
                     BotCwdKind::Isolated,
                 )
-                .iter()
-                .map(|c| c.harness.as_str())
-                .collect::<Vec<_>>(),
-            vec!["agy"]
+                .is_empty(),
+            "CONTRACTS §26.7 forbids automatic switching between accounts of one provider (#1981, #1982)"
         );
         assert!(
             agy_same_pool
@@ -12283,6 +12339,57 @@ done
         );
 
         drop(db);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn bot_gets_one_root_file_only_when_its_cli_cannot_read_it_inside_the_project() {
+        let root = std::env::temp_dir().join(format!("bot-root-file-{}", uuid::Uuid::new_v4()));
+        let data_dir = root.join("data");
+        let project = root.join("project");
+        let outside = root.join("outside");
+        for dir in [&data_dir, &project, &outside] {
+            fs::create_dir_all(dir).expect("dir");
+        }
+        fs::write(
+            data_dir.join("settings.json"),
+            r#"{"responseStyle":{"preset":"none","customText":""}}"#,
+        )
+        .expect("settings");
+        fs::write(data_dir.join("INSTRUCTIONS.md"), "Global rule.\n").expect("global");
+        fs::write(project.join("AGENTS.md"), "Agents rule.\n").expect("agents");
+        let load = |provider: &str, cwd: &Path, bound: bool, read_dir: Option<&Path>| {
+            resolve_bot_shared_instructions(&data_dir, provider, cwd, bound, None, read_dir, true)
+                .as_deref()
+                .map(ToOwned::to_owned)
+        };
+        let base = "[Global Instructions]\nGlobal rule.";
+        let with_agents = format!("{base}\n\n[Project AGENTS.md]\nAgents rule.");
+
+        assert_eq!(
+            load("claude", &project, true, None).as_deref(),
+            Some(with_agents.as_str())
+        );
+        for provider in ["codex", "agy"] {
+            assert_eq!(
+                load(provider, &project, true, None).as_deref(),
+                Some(base),
+                "{provider}"
+            );
+        }
+        for provider in ["claude", "codex", "agy"] {
+            assert_eq!(
+                load(provider, &project, false, None).as_deref(),
+                Some(base),
+                "{provider} unbound"
+            );
+            assert_eq!(
+                load(provider, &outside, true, Some(&project)).as_deref(),
+                Some(with_agents.as_str()),
+                "{provider} outside the project"
+            );
+        }
+
         let _ = fs::remove_dir_all(&root);
     }
 
