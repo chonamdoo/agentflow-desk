@@ -1385,7 +1385,25 @@ pub(crate) fn bot_direct_message_provider_rejection_with_probe(
     }
     let context = bot_turn_context_for_direct_body(&bot, body);
     let owner_ok = is_owner && !body_is_non_owner_direct_origin(body);
-    bot_provider_rejection_for_bot(db, &bot, provider_override, context, None, probe, owner_ok)
+    let rejection = bot_provider_rejection_for_bot(
+        db,
+        &bot,
+        provider_override,
+        context,
+        None,
+        probe,
+        owner_ok,
+    )?;
+    if rejection.is_none()
+        && crate::direct_api::turn::body_requests_effort(body)
+        && matches!(
+            direct_api_selection_gate_with_probe(db, bot_id, None, probe)?,
+            BotSelectionGate::DirectApi(_)
+        )
+    {
+        return Err(crate::direct_api::turn::effort_unsupported_error());
+    }
+    Ok(rejection)
 }
 
 #[cfg(test)]
@@ -7651,6 +7669,11 @@ async fn resolve_bot_execution_target(
     let visual_decision = turn.visual_decision;
     let has_delegation = turn.delegation.is_some();
     let model_selection = turn.model_selection.clone();
+    let requested_effort =
+        crate::direct_api::turn::requests_effort(turn.effort_override.as_deref())
+            || model_selection.as_ref().is_some_and(|selection| {
+                crate::direct_api::turn::requests_effort(selection.effort.as_deref())
+            });
 
     run_db(&runtime.db, move |db| {
         let probe_data =
@@ -7675,6 +7698,9 @@ async fn resolve_bot_execution_target(
                 code: "invalid_visual_decision",
                 message: "Direct API runtimes do not support visual decision turns".to_string(),
             });
+        }
+        if requested_effort {
+            return Err(crate::direct_api::turn::effort_unsupported_error());
         }
         if has_delegation {
             return Err(DbError::Conflict {
@@ -7866,9 +7892,10 @@ async fn run_direct_api_turn(
     before_delivery: Option<&BeforeDeliveryGate>,
 ) -> Result<BotPassesOutcome, CliTurnError> {
     use crate::direct_api::DirectApiErrorDetails as _;
+    use crate::direct_api::turn::DirectApiNextStep;
     use crate::direct_api::{
         DirectApiCallContext, DirectApiCallOutcome, DirectApiMessage, DirectApiRequest,
-        DirectApiStopReason, DirectApiToolResult,
+        DirectApiToolResult,
     };
 
     if !matches!(turn.origin, BotChatOrigin::Direct)
@@ -7993,7 +8020,10 @@ async fn run_direct_api_turn(
             }
         };
         turn_pin = Some(pin.clone());
-        if response.stop_reason != DirectApiStopReason::ToolUse || response.tool_calls.is_empty() {
+        let next_step = crate::direct_api::turn::next_step(&response).map_err(|unfinished| {
+            CliTurnError::new(unfinished.code, redact_direct_api_text(&unfinished.message))
+        })?;
+        if matches!(next_step, DirectApiNextStep::Answer) {
             let final_text = redact_direct_api_text(&response.text);
             return Ok(BotPassesOutcome::Completed(BotTurnPassResult {
                 text: final_text,
