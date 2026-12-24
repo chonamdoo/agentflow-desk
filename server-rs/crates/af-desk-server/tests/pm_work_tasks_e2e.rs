@@ -1939,6 +1939,28 @@ fn one_then_two() -> Value {
 }
 
 impl Fx {
+    async fn approve_check_commands(&self, desk: &Desk) {
+        self.server
+            .as_ref()
+            .expect("running")
+            .set_test_completion_checks_enabled(true);
+        let config = desk.dir.join(".codeden");
+        fs::create_dir_all(&config).expect("config dir");
+        fs::write(
+            config.join("project.json"),
+            json!({ "checks": ["true"] }).to_string(),
+        )
+        .expect("project config");
+        let path = format!("/api/projects/{}/completion-checks", desk.project_id);
+        let seen = self.ok(Method::GET, &path, None).await;
+        self.ok(
+            Method::PUT,
+            &path,
+            Some(json!({ "enabled": true, "approvedHash": seen["current"]["hash"] })),
+        )
+        .await;
+    }
+
     async fn run_plan(&self, desk: &Desk, slices: Value) {
         let plan = self.plan(desk, slices).await;
         let (status, approved) = self.approve(desk, &plan).await;
@@ -1952,11 +1974,18 @@ async fn putting_away_a_work_session_or_its_project_can_stop_its_tasks() {
     fx.turn_on().await;
     let desk = fx.project("alpha").await;
     let other = fx.project("beta").await;
+    fx.approve_check_commands(&desk).await;
     fx.rule("# one", json!([{ "hold": "one" }]));
     fx.run_plan(&desk, one_then_two()).await;
     fx.held("one").await;
     let one = task(&fx.tasks(&desk).await, "one");
     let work = format!("/api/sessions/{}", one["sessionId"].as_str().unwrap());
+    let shown = fx.ok(Method::GET, &work, None).await;
+    assert_eq!(
+        shown["session"]["checks"]["commands"],
+        json!([{ "command": "true", "timeoutSec": 600 }]),
+        "{shown}"
+    );
 
     let archive = format!("{work}/archive");
     let removal = format!("/api/projects/{}", desk.project_id);

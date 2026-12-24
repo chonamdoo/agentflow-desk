@@ -5,9 +5,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::migrate::{DbError, DeskDb};
-use crate::models::serialize_session_record_value;
+use crate::models::{SessionCheckUsageSummary, SessionRecord, serialize_session_record_value};
 use crate::project_config::{CHECK_DEFAULT_TIMEOUT_SEC, ProjectCheckConfig};
-use crate::read::get_session_on_conn;
+use crate::read::{
+    ModelPriceRate, TurnCostInput, UsageDateRange, UsageSample, add_usage, empty_totals,
+    finalize_summary, get_session_on_conn, parse_ledger_ts_utc, resolve_turn_cost_details,
+    uncached_ledger_input,
+};
 use crate::settings::{is_provider_disabled, try_read_persisted_settings_json};
 use crate::write::{
     append_event_on_conn, new_uuid, now_iso, persist_settings_on_conn, set_policy_flag_on_tx,
@@ -52,9 +56,11 @@ pub const STOP_FEATURE_DISABLED: &str = "feature_disabled";
 
 pub const DETAIL_ESTOP_ACTIVE: &str = "estop_active";
 pub const DETAIL_UNATTENDED_WRITE_UNAVAILABLE: &str = "unattended_write_unavailable";
+pub const DETAIL_AUTO_RETRY_OFF: &str = "auto_retry_off";
 pub const DETAIL_QUEUED_TURN_MISSING: &str = "queued_turn_missing";
 pub const DETAIL_CHECK_GROUP_UNVERIFIED: &str = "check_group_unverified";
 
+const SESSION_CHECK_ROUNDS_INPUT_MAX: i64 = 10;
 const QUEUED_TURN_PROVENANCE_PREFIX: &str = "queued_turn_prov:";
 const PENDING_META_FLAG_PREFIX: &str = "completion_check_meta:";
 
@@ -316,20 +322,6 @@ pub enum TryStartAutoTurnOutcome {
     Stale,
 }
 
-#[cfg(any(test, feature = "test-support"))]
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CompletionCheckUsageSummary {
-    pub origin: String,
-    pub turns: i64,
-    pub input_tokens: i64,
-    pub output_tokens: i64,
-    pub cache_read_tokens: i64,
-    pub cache_write_tokens: i64,
-    pub reasoning_tokens: i64,
-    pub reported_cost_usd: f64,
-}
-
 #[derive(Debug, Clone)]
 pub struct QueuedAutoTurnRecovery {
     pub chain: CompletionCheckChainRecord,
@@ -575,6 +567,288 @@ pub fn build_completion_check_item_json(chain: &CompletionCheckChainRecord) -> V
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionRetryChoice {
+    pub until_pass: bool,
+    pub max_returns: i64,
+}
+
+pub(crate) fn read_session_checks(raw: Option<String>) -> Option<Value> {
+    raw.map(|text| serde_json::from_str(&text).unwrap_or_else(|_| json!({})))
+}
+
+pub fn session_retry_choice(checks: Option<&Value>) -> SessionRetryChoice {
+    let Some(checks) = checks.filter(|v| !v.is_null()) else {
+        return SessionRetryChoice {
+            until_pass: true,
+            max_returns: COMPLETION_CHECK_MAX_RETURNS,
+        };
+    };
+    SessionRetryChoice {
+        until_pass: checks["untilPass"].as_bool().unwrap_or(false),
+        max_returns: checks["maxRounds"]
+            .as_i64()
+            .unwrap_or(1)
+            .clamp(1, COMPLETION_CHECK_MAX_RETURNS),
+    }
+}
+
+pub fn can_session_run_checks(session: &SessionRecord) -> bool {
+    !session.is_af_bound()
+        && session.automation_run_id.is_none()
+        && matches!(session.role.as_str(), "agent" | "worker")
+        && !session.id.starts_with("bot:")
+        && session
+            .project_id
+            .as_deref()
+            .is_some_and(|p| !p.trim().is_empty())
+        && !matches!(
+            session.started_by.get("kind").and_then(Value::as_str),
+            Some("automation" | "workflow" | "routine" | "bot" | "pm" | "orchestrator")
+        )
+}
+
+fn session_checks_json(commands: &Value, choice: SessionRetryChoice) -> Value {
+    json!({
+        "commands": commands,
+        "untilPass": choice.until_pass,
+        "maxRounds": choice.max_returns,
+    })
+}
+
+fn shown_commands(checks: Option<&Value>) -> Value {
+    checks
+        .map(|c| &c["commands"])
+        .filter(|c| c.is_array())
+        .cloned()
+        .unwrap_or_else(|| json!([]))
+}
+
+fn invalid_session_checks(message: &str) -> DbError {
+    DbError::InvalidInput {
+        code: "invalid_session_checks",
+        message: message.to_string(),
+    }
+}
+
+fn apply_session_checks_input(
+    stored: Option<&Value>,
+    input: &Value,
+) -> Result<Option<Value>, DbError> {
+    let until_pass = input.get("untilChecksPass").filter(|v| !v.is_null());
+    let rounds = input.get("checkRounds").filter(|v| !v.is_null());
+    if until_pass.is_none() && rounds.is_none() {
+        return Ok(None);
+    }
+    let mut choice = session_retry_choice(stored);
+    if let Some(raw) = until_pass {
+        choice.until_pass = raw
+            .as_bool()
+            .ok_or_else(|| invalid_session_checks("untilChecksPass must be true or false"))?;
+    }
+    if let Some(raw) = rounds {
+        choice.max_returns = raw
+            .as_i64()
+            .filter(|n| (1..=SESSION_CHECK_ROUNDS_INPUT_MAX).contains(n))
+            .ok_or_else(|| invalid_session_checks("checkRounds must be an integer from 1 to 10"))?
+            .min(COMPLETION_CHECK_MAX_RETURNS);
+    }
+    Ok(Some(session_checks_json(&shown_commands(stored), choice)))
+}
+
+fn write_session_checks_on_conn(
+    conn: &Connection,
+    session_id: &str,
+    checks: &Value,
+) -> Result<(), DbError> {
+    conn.execute(
+        "UPDATE sessions SET checks = ?2 WHERE id = ?1",
+        params![session_id, serde_json::to_string(checks)?],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn store_session_checks_input_on_conn(
+    conn: &Connection,
+    session: SessionRecord,
+    input: &Value,
+) -> Result<SessionRecord, DbError> {
+    if !can_session_run_checks(&session) {
+        return Ok(session);
+    }
+    let Some(next) = apply_session_checks_input(session.checks.as_ref(), input)? else {
+        return Ok(session);
+    };
+    write_session_checks_on_conn(conn, &session.id, &next)?;
+    get_session_on_conn(conn, &session.id)
+}
+
+pub(crate) fn start_session_checks_on_conn(
+    conn: &Connection,
+    mut session: SessionRecord,
+    input: &Value,
+) -> Result<SessionRecord, DbError> {
+    let source_checks = session
+        .forked_from
+        .as_ref()
+        .and_then(|origin| origin["sessionId"].as_str())
+        .filter(|_| can_session_run_checks(&session))
+        .and_then(|id| get_session_on_conn(conn, id).ok())
+        .filter(|source| source.project_id == session.project_id)
+        .and_then(|source| source.checks);
+    if let Some(checks) = source_checks {
+        let inherited = session_checks_json(&json!([]), session_retry_choice(Some(&checks)));
+        write_session_checks_on_conn(conn, &session.id, &inherited)?;
+        session.checks = Some(inherited);
+    }
+    store_session_checks_input_on_conn(conn, session, input)
+}
+
+fn show_check_commands_on_conn(
+    conn: &Connection,
+    session: SessionRecord,
+    commands: &Value,
+) -> Result<SessionRecord, DbError> {
+    let nothing_to_show = commands.as_array().is_none_or(Vec::is_empty);
+    if !can_session_run_checks(&session)
+        || shown_commands(session.checks.as_ref()) == *commands
+        || (session.checks.is_none() && nothing_to_show)
+    {
+        return Ok(session);
+    }
+    let choice = session_retry_choice(session.checks.as_ref());
+    write_session_checks_on_conn(conn, &session.id, &session_checks_json(commands, choice))?;
+    record_session_updated_on_conn(conn, &session.id)?;
+    get_session_on_conn(conn, &session.id)
+}
+
+fn check_turn_usage_on_conn(
+    conn: &Connection,
+    session_id: &str,
+) -> Result<Vec<CheckTurnUsage>, DbError> {
+    let mut stmt = conn.prepare(
+        "WITH auto(turn_id, at) AS ( \
+             SELECT id, started_at FROM turns \
+             WHERE session_id = ?1 AND kind = ?2 AND status <> 'queued' \
+             UNION \
+             SELECT l.turn_id, l.ts FROM usage_ledger AS l \
+             WHERE l.session_id = ?1 AND l.turn_kind = ?2 \
+               AND NOT EXISTS (SELECT 1 FROM turns AS t \
+                               WHERE t.session_id = ?1 AND t.id = l.turn_id AND t.kind = ?2) \
+         ) \
+         SELECT COALESCE(l.ts, auto.at), l.turn_id IS NOT NULL AND COALESCE(l.tokens_observed, 1) <> 0, \
+                COALESCE(l.provider, ''), COALESCE(l.model, ''), \
+                COALESCE(l.input_tokens, 0), COALESCE(l.output_tokens, 0), \
+                COALESCE(l.cache_read_tokens, 0), COALESCE(l.cache_write_tokens, 0), \
+                COALESCE(l.cache_write_5m_tokens, 0), COALESCE(l.cache_write_1h_tokens, 0), \
+                COALESCE(l.reasoning_tokens, 0), l.reported_cost_usd \
+         FROM auto LEFT JOIN usage_ledger AS l \
+           ON l.session_id = ?1 AND l.turn_id = auto.turn_id",
+    )?;
+    let rows = stmt
+        .query_map(params![session_id, COMPLETION_CHECK_TURN_KIND], |r| {
+            Ok(CheckTurnUsage {
+                at: r.get(0)?,
+                observed: r.get(1)?,
+                provider: r.get(2)?,
+                model: r.get(3)?,
+                input: r.get(4)?,
+                output: r.get(5)?,
+                cache_read: r.get(6)?,
+                cache_write: r.get(7)?,
+                cache_write_5m: r.get(8)?,
+                cache_write_1h: r.get(9)?,
+                reasoning: r.get(10)?,
+                reported_cost_usd: r.get(11)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+struct CheckTurnUsage {
+    at: String,
+    observed: bool,
+    provider: String,
+    model: String,
+    input: i64,
+    output: i64,
+    cache_read: i64,
+    cache_write: i64,
+    cache_write_5m: i64,
+    cache_write_1h: i64,
+    reasoning: i64,
+    reported_cost_usd: Option<f64>,
+}
+
+pub(crate) fn session_check_usage_on_conn(
+    conn: &Connection,
+    session_id: &str,
+    range: &UsageDateRange,
+    overrides: &[ModelPriceRate],
+) -> Result<Option<SessionCheckUsageSummary>, DbError> {
+    if !table_ready(conn)? {
+        return Ok(None);
+    }
+    let mut totals = empty_totals();
+    let mut unknown_turns = 0;
+    for turn in check_turn_usage_on_conn(conn, session_id)? {
+        let is_outside = parse_ledger_ts_utc(&turn.at).is_none_or(|at| !range.contains(at));
+        if range.has_bounds() && is_outside {
+            continue;
+        }
+        if !turn.observed {
+            unknown_turns += 1;
+            continue;
+        }
+        let input = uncached_ledger_input(&turn.provider, turn.input, turn.cache_write);
+        let (cost, cost_source) = resolve_turn_cost_details(
+            &TurnCostInput {
+                provider: &turn.provider,
+                model: &turn.model,
+                input_tokens: input,
+                output_tokens: turn.output,
+                cache_read_tokens: turn.cache_read,
+                cache_write_tokens: turn.cache_write,
+                cache_write_5m_tokens: turn.cache_write_5m,
+                cache_write_1h_tokens: turn.cache_write_1h,
+                reasoning_tokens: turn.reasoning,
+                reported_cost_usd: turn.reported_cost_usd,
+            },
+            overrides,
+        );
+        add_usage(
+            &mut totals,
+            &UsageSample {
+                provider: &turn.provider,
+                inp: input,
+                outp: turn.output,
+                cr: turn.cache_read,
+                cw: turn.cache_write,
+                reas: turn.reasoning,
+                cost,
+                cost_source,
+            },
+        );
+    }
+    let known_turns = totals.turns;
+    if known_turns + unknown_turns == 0 {
+        return Ok(None);
+    }
+    finalize_summary(&mut totals, usize::from(known_turns > 0));
+    let usage_status = match (known_turns, unknown_turns) {
+        (0, _) => "unknown",
+        (_, 0) => "observed",
+        _ => "partial",
+    };
+    Ok(Some(SessionCheckUsageSummary {
+        turns: known_turns + unknown_turns,
+        unknown_turns,
+        usage_status: usage_status.to_string(),
+        totals: (known_turns > 0).then_some(totals),
+    }))
+}
+
 fn table_ready(conn: &Connection) -> Result<bool, DbError> {
     let exists: Option<i64> = conn
         .query_row(
@@ -653,15 +927,20 @@ pub(crate) fn upsert_completion_check_item_on_conn(
     thread_id_hint: Option<&str>,
     now: &str,
 ) -> Result<Value, DbError> {
-    let item_json = build_completion_check_item_json(chain);
-    let session_exists: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sessions WHERE id = ?1)",
-        [&chain.session_id],
-        |r| r.get(0),
-    )?;
-    if !session_exists {
+    let mut item_json = build_completion_check_item_json(chain);
+    let stored_checks: Option<Option<String>> = conn
+        .query_row(
+            "SELECT checks FROM sessions WHERE id = ?1",
+            [&chain.session_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(stored_checks) = stored_checks else {
         return Ok(item_json);
-    }
+    };
+    let checks = read_session_checks(stored_checks);
+    let max_returns = session_retry_choice(checks.as_ref()).max_returns;
+    item_json["maxReturns"] = json!(max_returns.max(chain.returned_count));
     let item_data = serde_json::to_string(&item_json)?;
     let item_status = if chain.state == STATE_REPORTED {
         "completed"
@@ -1085,6 +1364,48 @@ impl DeskDb {
                         Vec::new()
                     };
                 Ok((next_setting, interrupted))
+            })
+        })
+    }
+
+    pub fn show_session_check_commands(
+        &self,
+        session_id: &str,
+        commands: &Value,
+    ) -> Result<SessionRecord, DbError> {
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                show_check_commands_on_conn(tx, get_session_on_conn(tx, session_id)?, commands)
+            })
+        })
+    }
+
+    pub fn show_project_check_commands(
+        &self,
+        project_id: Option<&str>,
+        commands: &Value,
+    ) -> Result<usize, DbError> {
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let ids = tx
+                    .prepare(
+                        "SELECT id FROM sessions \
+                         WHERE (?1 IS NULL OR project_id = ?1) \
+                           AND role IN ('agent', 'worker') \
+                           AND (checks IS NOT NULL OR (archived_at IS NULL AND ?2 <> '[]'))",
+                    )?
+                    .query_map(params![project_id, commands.to_string()], |r| {
+                        r.get::<_, String>(0)
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?;
+                let mut changed = 0;
+                for id in ids {
+                    let session = get_session_on_conn(tx, &id)?;
+                    let before = session.checks.clone();
+                    let after = show_check_commands_on_conn(tx, session, commands)?;
+                    changed += usize::from(after.checks != before);
+                }
+                Ok(changed)
             })
         })
     }
@@ -2208,39 +2529,6 @@ impl DeskDb {
                     interrupted_chains,
                 })
             })
-        })
-    }
-
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn completion_check_usage_summary(
-        &self,
-        session_id: &str,
-    ) -> Result<CompletionCheckUsageSummary, DbError> {
-        self.with_conn(|conn| {
-            let row = conn.query_row(
-                "SELECT COUNT(*), \
-                 COALESCE(SUM(input_tokens), 0), \
-                 COALESCE(SUM(output_tokens), 0), \
-                 COALESCE(SUM(cache_read_tokens), 0), \
-                 COALESCE(SUM(cache_write_tokens), 0), \
-                 COALESCE(SUM(reasoning_tokens), 0), \
-                 COALESCE(SUM(COALESCE(reported_cost_usd, 0.0)), 0.0) \
-                 FROM usage_ledger WHERE session_id = ?1 AND turn_kind = ?2",
-                params![session_id, COMPLETION_CHECK_USAGE_ORIGIN],
-                |r| {
-                    Ok(CompletionCheckUsageSummary {
-                        origin: COMPLETION_CHECK_USAGE_ORIGIN.to_string(),
-                        turns: r.get(0)?,
-                        input_tokens: r.get(1)?,
-                        output_tokens: r.get(2)?,
-                        cache_read_tokens: r.get(3)?,
-                        cache_write_tokens: r.get(4)?,
-                        reasoning_tokens: r.get(5)?,
-                        reported_cost_usd: r.get(6)?,
-                    })
-                },
-            )?;
-            Ok(row)
         })
     }
 }
