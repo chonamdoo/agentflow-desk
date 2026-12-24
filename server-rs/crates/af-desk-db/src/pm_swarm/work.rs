@@ -315,10 +315,21 @@ fn row_to_work_task(row: &Row<'_>) -> rusqlite::Result<PmWorkTask> {
     })
 }
 
+fn session_is_deleted(conn: &Connection, session_id: &str) -> Result<bool, DbError> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sessions WHERE id = ?1 AND deleted_at IS NOT NULL)",
+        [session_id],
+        |r| r.get(0),
+    )?)
+}
+
 fn attach_session_facts(conn: &Connection, task: &mut PmWorkTask) -> Result<(), DbError> {
     let Some(session_id) = task.session_id.as_deref() else {
         return Ok(());
     };
+    if session_is_deleted(conn, session_id)? {
+        return Ok(());
+    }
     task.turn = conn
         .query_row(
             "SELECT id, status, started_at, completed_at, \
@@ -377,6 +388,29 @@ fn load_work_task(
     Ok(task)
 }
 
+pub struct DeleteWork {
+    pub own_task: Option<String>,
+    pub tasks: Vec<PmWorkTask>,
+    pub estop: bool,
+    pub estop_epoch: i64,
+}
+
+pub(crate) fn delete_work_on_conn(
+    conn: &Connection,
+    session_id: &str,
+) -> Result<DeleteWork, DbError> {
+    let (parent, own_task) = match load_work_task(conn, "session_id", session_id)? {
+        Some(task) => (task.parent_session_id, Some(task.slice.slice_id)),
+        None => (session_id.to_string(), None),
+    };
+    Ok(DeleteWork {
+        own_task,
+        tasks: list_on_conn(conn, &parent)?,
+        estop: crate::write_realtime::read_estop_flag_on_conn(conn)?,
+        estop_epoch: crate::write_bots::estop_epoch_on_conn(conn)?,
+    })
+}
+
 fn require_work_task(conn: &Connection, task_id: &str) -> Result<PmWorkTask, DbError> {
     load_work_task(conn, "slice_id", task_id)?.ok_or_else(|| DbError::NotFound {
         code: "work_task_not_found",
@@ -425,7 +459,7 @@ fn check_parent_on_conn(
 ) -> Result<(), DbError> {
     let matches: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM sessions WHERE id = ?1 AND project_id = ?2 \
-         AND role = 'pm' AND (?3 OR archived_at IS NULL))",
+         AND role = 'pm' AND deleted_at IS NULL AND (?3 OR archived_at IS NULL))",
         params![parent_session_id, project_id, allow_archived],
         |r| r.get(0),
     )?;
@@ -1051,6 +1085,9 @@ impl DeskDb {
 
     pub fn pm_work_session_notes(&self, session_id: &str) -> Result<WorkSessionNotes, DbError> {
         self.with_conn(|conn| {
+            if session_is_deleted(conn, session_id)? {
+                return Ok(WorkSessionNotes::default());
+            }
             let latest = |kind: &str| -> Result<Option<Value>, DbError> {
                 let raw: Option<String> = conn
                     .query_row(
@@ -1122,7 +1159,9 @@ impl DeskDb {
         self.with_conn(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT DISTINCT parent_session_id FROM pm_swarm_slices \
-                 WHERE parent_session_id IS NOT NULL ORDER BY parent_session_id",
+                 WHERE parent_session_id IS NOT NULL \
+                 AND parent_session_id NOT IN (SELECT id FROM sessions WHERE deleted_at IS NOT NULL) \
+                 ORDER BY parent_session_id",
             )?;
             Ok(stmt
                 .query_map([], |r| r.get(0))?

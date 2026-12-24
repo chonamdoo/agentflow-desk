@@ -28,6 +28,7 @@ const EXPECTED_IDS: &[&str] = &[
     "sessions.handoff",
     "sessions.promote",
     "sessions.checkpoints",
+    "sessions.delete",
     "workbench.browser",
     "voice.speech",
     "voice.local_stt",
@@ -137,6 +138,7 @@ const RUNTIME_PROBED_IDS: &[&str] = &[
 ];
 
 const BUILT_PROBES: &[(&str, &str, &str)] = &[
+    ("DELETE", "/api/sessions/s-1", "sessions.delete"),
     ("GET", "/api/remote-image/cap-probe", "images.remote_fetch"),
     ("POST", "/api/remote-image", "images.remote_fetch"),
     ("POST", "/api/connectors/c-1/sync", "connectors.runtime"),
@@ -586,6 +588,7 @@ fn methods_for(verb: Verb) -> &'static [&'static str] {
         Verb::GetPost => &["GET", "HEAD", "POST"],
         Verb::GetPatch => &["GET", "HEAD", "PATCH"],
         Verb::GetPut => &["GET", "HEAD", "PUT"],
+        Verb::Delete => &["DELETE"],
         Verb::Any => &["GET", "HEAD", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"],
     }
 }
