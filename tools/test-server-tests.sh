@@ -48,7 +48,20 @@ for entry in "${HELPER_BINS[@]}"; do
   done
 done
 mkdir -p "$FAKE_REPO/tools" "$FAKE_BIN" "$TMP_DIR/target" "$TMP_DIR/scratch"
-cp "$RUNNER" "$FAKE_REPO/tools/server-tests.sh"
+REAL_GIT="$(command -v git)"
+SHIM_GIT="$TMP_DIR/shim/git"
+DIRECT_GIT="$TMP_DIR/direct/git"
+mkdir -p "$TMP_DIR/shim" "$TMP_DIR/direct"
+for wrapper in "$SHIM_GIT" "$DIRECT_GIT"; do
+  printf '#!/bin/sh\nexec "%s" "$@"\n' "$REAL_GIT" > "$wrapper"
+  chmod +x "$wrapper"
+done
+for line in GIT_SHIM=/usr/bin/git XCRUN_BIN=/usr/bin/xcrun; do
+  [ "$(grep -cx "$line" "$RUNNER")" = 1 ] || { echo "FAIL: runner does not set $line" >&2; exit 1; }
+done
+sed -e "s|^GIT_SHIM=/usr/bin/git\$|GIT_SHIM=$SHIM_GIT|" \
+  -e "s|^XCRUN_BIN=/usr/bin/xcrun\$|XCRUN_BIN=$FAKE_BIN/xcrun|" \
+  "$RUNNER" > "$FAKE_REPO/tools/server-tests.sh"
 git init -q "$FAKE_REPO"
 git -C "$FAKE_REPO" config core.excludesFile /dev/null
 git -C "$FAKE_REPO" config core.hooksPath /dev/null
@@ -73,7 +86,12 @@ shift
 args="$*"
 
 step() {
-  local entry peer waited
+  local entry peer waited=0
+  while [ -n "${FAKE_WAIT_FILE:-}" ] && [ ! -f "$FAKE_WAIT_FILE" ]; do
+    [ "$waited" -lt 200 ] || exit 1
+    sleep 0.05
+    waited=$((waited + 1))
+  done
   echo "begin $1" >> "$FAKE_DIR/timeline"
   : > "$FAKE_DIR/began.$1"
   case " ${FAKE_HANG:-} " in
@@ -208,6 +226,10 @@ case "$command" in
         done
         [ -s "$metadata" ] && [ -s "$binaries" ] || exit 96
         echo "nextest run $group $args" >> "$FAKE_DIR/calls"
+        echo "$group $(command -v git) -> $(readlink "$(command -v git)" || true)" >> "$FAKE_DIR/git"
+        case ":$PATH:" in */git-bin:*) echo "path-has-git-bin" >> "$FAKE_DIR/git" ;; esac
+        echo "$group mode=$(ls -ld "${TMPDIR:-/}" | cut -c1-10)" >> "$FAKE_DIR/mode"
+        echo "$group TMPDIR=${TMPDIR:-} DB=${AFDESK_TEST_DB_TEMPLATE_DIR:-}" >> "$FAKE_DIR/env"
         lists="" files=()
         [ -z "${AFDESK_TEST_BINARIES:-}" ] || IFS=':' read -r -a files <<< "$AFDESK_TEST_BINARIES"
         for file in ${files[@]+"${files[@]}"}; do
@@ -302,6 +324,85 @@ echo "${FAKE_CPUS-18}"
 SH
 chmod +x "$FAKE_BIN/getconf"
 
+cat > "$FAKE_BIN/uname" <<'SH'
+#!/usr/bin/env bash
+[ "$*" = "-s" ] || exit 2
+echo "${FAKE_UNAME:-Linux}"
+SH
+chmod +x "$FAKE_BIN/uname"
+
+cat > "$FAKE_BIN/sysctl" <<'SH'
+#!/usr/bin/env bash
+[ "$*" = "-n hw.memsize" ] || exit 2
+echo "${FAKE_MEMSIZE:-68719476736}"
+SH
+chmod +x "$FAKE_BIN/sysctl"
+
+cat > "$FAKE_BIN/mount" <<'SH'
+#!/usr/bin/env bash
+[ "$#" -eq 0 ] || exit 2
+cat "$FAKE_DIR/mounts" 2>/dev/null || true
+SH
+chmod +x "$FAKE_BIN/mount"
+
+cat > "$FAKE_BIN/hdiutil" <<'SH'
+#!/usr/bin/env bash
+echo "hdiutil $*" >> "$FAKE_DIR/disks"
+case "$1 $2" in
+  "attach -nomount")
+    [ -z "${FAKE_ATTACH_FAIL:-}" ] || exit 1
+    echo "${FAKE_ATTACH_OUTPUT:-/dev/disk9   }"
+    ;;
+  "detach /dev/disk"*)
+    [ -z "${FAKE_DETACH_FAIL:-}" ] || exit 1
+    echo "detach-disk" >> "$FAKE_DIR/timeline"
+    [ -f "$FAKE_DIR/mounts" ] || exit 0
+    while read -r device _ point _; do
+      [ "$2" = "$device" ] || [ "$2" = /dev/disk9 ] || continue
+      case "$point" in "$FAKE_ROOT"/*) rm -rf "$point"/* "$point"/.[!.]* ;; esac
+    done < "$FAKE_DIR/mounts"
+    awk -v device="$2" 'device != "/dev/disk9" && $1 != device' "$FAKE_DIR/mounts" > "$FAKE_DIR/mounts.next"
+    mv "$FAKE_DIR/mounts.next" "$FAKE_DIR/mounts"
+    ;;
+  *) exit 2 ;;
+esac
+SH
+chmod +x "$FAKE_BIN/hdiutil"
+
+cat > "$FAKE_BIN/diskutil" <<'SH'
+#!/usr/bin/env bash
+echo "diskutil $*" >> "$FAKE_DIR/disks"
+case "$1" in
+  eraseDisk)
+    [ "$2 $4" = "APFS /dev/disk9" ] || exit 2
+    [ -z "${FAKE_ERASE_FAIL:-}" ] || exit 1
+    [ -n "${FAKE_NO_VOLUME:-}" ] || echo "/dev/disk11s1 on /Volumes/$3 (apfs, local)" >> "$FAKE_DIR/mounts"
+    ;;
+  unmount)
+    [ "$2" = /dev/disk11s1 ] || exit 2
+    [ -z "${FAKE_UNMOUNT_FAIL:-}" ] || exit 1
+    : > "$FAKE_DIR/mounts"
+    ;;
+  mount)
+    [ "$2 $3 $5" = "nobrowse -mountPoint /dev/disk11s1" ] || exit 2
+    [ -z "${FAKE_MOUNT_FAIL:-}" ] || exit 1
+    chmod 755 "$4"
+    echo "/dev/disk11s1 on $(cd "$4" && pwd -P) (apfs, local, nobrowse)" >> "$FAKE_DIR/mounts"
+    ;;
+  *) exit 2 ;;
+esac
+SH
+chmod +x "$FAKE_BIN/diskutil"
+
+cat > "$FAKE_BIN/xcrun" <<'SH'
+#!/usr/bin/env bash
+[ "$*" = "-f git" ] || exit 2
+echo "xcrun" >> "$FAKE_DIR/xcrun"
+[ -z "${FAKE_XCRUN_FAIL:-}" ] || exit 1
+echo "$FAKE_XCRUN_GIT"
+SH
+chmod +x "$FAKE_BIN/xcrun"
+
 cat > "$FAKE_BIN/find" <<'SH'
 #!/usr/bin/env bash
 args=() previous="" aged=0
@@ -349,7 +450,8 @@ server_layout() {
 
 reset_fixtures() {
   server_layout
-  rm -rf "$FAKE_DIR"
+  rm -rf "$FAKE_DIR" "$TMP_DIR/scratch"
+  mkdir -p "$TMP_DIR/scratch"
   mkdir -p "$FAKE_DIR"
   : > "$CALLS"
   : > "$RAN"
@@ -531,6 +633,7 @@ RUNNER_ENV=(env -u AFDESK_SERVER_BIN -u AF_DESK_SERVER_BIN
   -u AFDESK_DESK_SKILLS_BIN -u AFDESK_JOURNEY_RUNNER_BIN -u AFDESK_QA_NODE_BIN
   -u SERVER_TEST_THREADS_SERVER -u SERVER_TEST_THREADS_OTHER -u SERVER_TEST_THREADS_NESTED
   -u SERVER_TESTS_STOP_SECONDS -u AFDESK_TEST_BINARIES -u AFDESK_TEST_BINARIES_TREE
+  -u SERVER_TESTS_MEMORY_DISK_GB FAKE_ROOT="$TMP_DIR" FAKE_XCRUN_GIT="$DIRECT_GIT"
   PATH="$FAKE_BIN:$PATH" FAKE_DIR="$FAKE_DIR" CARGO_TARGET_DIR="$TMP_DIR/target" TMPDIR="$TMP_DIR/scratch")
 
 runner() {
@@ -627,6 +730,52 @@ interrupted() {
   [ -z "$(ls -A "$TMP_DIR/scratch")" ] || fail "temporary folder left behind after $signal"
 }
 
+output_closed() {
+  local errors="$1" rc=0 job line
+  local -a trace=()
+  shift
+  reset_fixtures
+  rm -f "$TMP_DIR/pipe"
+  mkfifo "$TMP_DIR/pipe"
+  [ "$errors" = same ] || trace=(-x)
+  set -m
+  if [ "$errors" = same ]; then
+    "${RUNNER_ENV[@]}" FAKE_UNAME=Darwin FAKE_WAIT_FILE="$FAKE_DIR/closed" "$@" \
+      perl -e '$SIG{PIPE} = "DEFAULT"; exec @ARGV' "$SHELL_BIN" "${run[1]}" run > "$TMP_DIR/pipe" 2>&1 &
+  else
+    "${RUNNER_ENV[@]}" FAKE_UNAME=Darwin FAKE_WAIT_FILE="$FAKE_DIR/closed" "$@" \
+      perl -e '$SIG{PIPE} = "DEFAULT"; exec @ARGV' "$SHELL_BIN" "${trace[@]}" "${run[1]}" run > "$TMP_DIR/pipe" 2> "$OUT" &
+  fi
+  job=$!
+  set +m
+  while IFS= read -r line; do
+    case "$line" in *"prepare 시작"*) break ;; esac
+  done < "$TMP_DIR/pipe"
+  : > "$FAKE_DIR/closed"
+  wait "$job" || rc=$?
+  [ "$rc" = 141 ] || fail "exit code after the output closed: $rc"
+  has "$FAKE_DIR/disks" "hdiutil detach /dev/disk11s1 -force"
+}
+
+nothing_left() {
+  no_memory_disk_left
+  [ -z "$(ls -A "$TMP_DIR/scratch")" ] || fail "temporary folder left behind after the output closed"
+}
+
+errors_closed() {
+  local rc=0 job
+  reset_fixtures
+  rm -f "$TMP_DIR/pipe"
+  mkfifo "$TMP_DIR/pipe"
+  "${RUNNER_ENV[@]}" FAKE_UNAME=Darwin FAKE_WAIT_FILE="$FAKE_DIR/closed" "$@" \
+    perl -e '$SIG{PIPE} = "DEFAULT"; exec @ARGV' "${run[@]}" run > "$OUT" 2> "$TMP_DIR/pipe" &
+  job=$!
+  : < "$TMP_DIR/pipe"
+  : > "$FAKE_DIR/closed"
+  wait "$job" || rc=$?
+  [ "$rc" = 0 ] || fail "exit code with a closed error output: $rc"
+}
+
 run_ok() {
   runner "$@" || fail "expected success, got $?"
 }
@@ -715,6 +864,47 @@ object_fixtures() {
   done
   mkdir -p "$TMP_DIR/target/release/deps"
   touch -t 202001010000 "$TMP_DIR/target/release/deps/old.rcgu.o"
+}
+
+test_env_is() {
+  local group
+  for group in server other nested; do
+    grep -qE -- "^$group TMPDIR=$1 DB=$2\$" "$FAKE_DIR/env" || fail "test environment of $group: $(cat "$FAKE_DIR/env")"
+  done
+}
+
+disks_are() {
+  local want got
+  want="$(printf '%s\n' "$@")"
+  got="$(cat "$FAKE_DIR/disks" 2>/dev/null || true)"
+  [ "$got" = "$want" ] || fail "disk commands: want '$want', got '$got'"
+}
+
+git_is() {
+  local group
+  for group in server other nested; do
+    grep -qE -- "^$group $1\$" "$FAKE_DIR/git" || fail "git of $group: $(cat "$FAKE_DIR/git")"
+  done
+}
+
+disk_commands() {
+  printf '%s\n' "hdiutil attach -nomount ram://12582912" \
+    "diskutil eraseDisk APFS afm-N /dev/disk9" \
+    "diskutil unmount /dev/disk11s1" \
+    "diskutil mount nobrowse -mountPoint $TMP_DIR/scratch/afm-N /dev/disk11s1" \
+    "hdiutil detach /dev/disk11s1 -force"
+}
+
+no_memory_disk_left() {
+  [ -z "$(find_left)" ] || fail "mount folder left behind: $(find_left)"
+  [ ! -s "$FAKE_DIR/mounts" ] || fail "disk left mounted: $(cat "$FAKE_DIR/mounts")"
+}
+
+find_left() {
+  local point
+  for point in "$TMP_DIR"/scratch/afm-*; do
+    [ ! -e "$point" ] || echo "$point"
+  done
 }
 
 objects_kept() {
@@ -1202,6 +1392,208 @@ af-desk-tools::settings_effect_gate effect_test' ] || fail "nested group: $(ran_
   run_blocked "${run[@]}" run
   stopped_before_builds
   rm -rf "$FAKE_REPO/unborn"
+
+  scratch_tmp="$TMP_DIR/scratch"
+  disk_db="$scratch_tmp/af-server-tests\.[^/]+/db-template"
+  memory_tmp="$scratch_tmp/afm-[0-9]+"
+
+  CASE="Linux keeps the temporary folder and calls no disk command"
+  reset_fixtures
+  run_ok "${run[@]}" run
+  disks_are ""
+  test_env_is "$scratch_tmp" "$disk_db"
+  has "$OUT" "시험 임시 폴더: 보통 디스크"
+
+  CASE="macOS runs the tests on a memory disk and detaches it"
+  reset_fixtures
+  run_ok FAKE_UNAME=Darwin "${run[@]}" run
+  test_env_is "$memory_tmp" "$memory_tmp/db-template"
+  lacks "$OUT" "보통 디스크"
+  [ "$(sed 's/afm-[0-9]*/afm-N/g' "$FAKE_DIR/disks")" = "$(disk_commands)" ] \
+    || fail "disk commands: $(cat "$FAKE_DIR/disks")"
+  [ "$(LC_ALL=C sort -u "$FAKE_DIR/mode" | tr '\n' ' ')" = "nested mode=drwx------ other mode=drwx------ server mode=drwx------ " ] \
+    || fail "mount folder mode: $(cat "$FAKE_DIR/mode")"
+  no_memory_disk_left
+
+  for command in list verify; do
+    CASE="$command makes no memory disk"
+    reset_fixtures
+    run_ok FAKE_UNAME=Darwin "${run[@]}" "$command"
+    disks_are ""
+  done
+
+  for size in SERVER_TESTS_MEMORY_DISK_GB=5=10485760 FAKE_MEMSIZE=21474836480=10485760; do
+    CASE="memory disk size: ${size%=*}"
+    reset_fixtures
+    run_ok FAKE_UNAME=Darwin "${size%=*}" "${run[@]}" run
+    has "$FAKE_DIR/disks" "ram://${size##*=}"
+  done
+
+  for small in FAKE_MEMSIZE=17179869184 SERVER_TESTS_MEMORY_DISK_GB=4; do
+    CASE="a disk under 5GB is not made: $small"
+    reset_fixtures
+    run_ok FAKE_UNAME=Darwin "$small" "${run[@]}" run
+    disks_are ""
+    has "$OUT" "메모리 디스크를 만들지 못해"
+    has "$OUT" "시험 임시 폴더: 보통 디스크"
+    test_env_is "$scratch_tmp" "$disk_db"
+    no_memory_disk_left
+  done
+
+  for device in "/dev/disk9s1" "/Volumes/data" "hdiutil: attach failed"; do
+    CASE="unexpected hdiutil output is not erased or detached: $device"
+    reset_fixtures
+    run_ok FAKE_UNAME=Darwin FAKE_ATTACH_OUTPUT="$device" "${run[@]}" run
+    disks_are "hdiutil attach -nomount ram://12582912"
+    has "$OUT" "메모리 디스크를 만들지 못해"
+    test_env_is "$scratch_tmp" "$disk_db"
+    no_memory_disk_left
+  done
+
+  CASE="limit 0 turns the memory disk off"
+  reset_fixtures
+  run_ok FAKE_UNAME=Darwin SERVER_TESTS_MEMORY_DISK_GB=0 "${run[@]}" run
+  disks_are ""
+  test_env_is "$scratch_tmp" "$disk_db"
+
+  for value in -1 1.5 all; do
+    CASE="memory disk limit is rejected: '$value'"
+    reset_fixtures
+    run_blocked FAKE_UNAME=Darwin SERVER_TESTS_MEMORY_DISK_GB="$value" "${run[@]}" run
+    has "$OUT" "SERVER_TESTS_MEMORY_DISK_GB"
+    disks_are ""
+    lacks "$CALLS" "build "
+  done
+
+  CASE="attach failure warns and continues"
+  reset_fixtures
+  run_ok FAKE_UNAME=Darwin FAKE_ATTACH_FAIL=1 "${run[@]}" run
+  has "$OUT" "메모리 디스크를 만들지 못해"
+  disks_are "hdiutil attach -nomount ram://12582912"
+  has "$OUT" "시험 임시 폴더: 보통 디스크"
+  test_env_is "$scratch_tmp" "$disk_db"
+  no_memory_disk_left
+
+  for step in FAKE_ERASE_FAIL FAKE_NO_VOLUME FAKE_UNMOUNT_FAIL FAKE_MOUNT_FAIL; do
+    CASE="$step detaches, warns and continues"
+    reset_fixtures
+    run_ok FAKE_UNAME=Darwin "$step=1" "${run[@]}" run
+    has "$OUT" "메모리 디스크를 만들지 못해"
+    has "$FAKE_DIR/disks" "hdiutil detach /dev/disk9 -force"
+    [ "$step" != FAKE_NO_VOLUME ] || lacks "$FAKE_DIR/disks" "diskutil unmount"
+    [ "$(grep -n -m1 -x detach-disk "$FAKE_DIR/timeline" | cut -d: -f1)" -lt "$(grep -n -m1 -x 'begin build-server' "$FAKE_DIR/timeline" | cut -d: -f1)" ] \
+      || fail "the unused disk was kept during the run"
+    test_env_is "$scratch_tmp" "$disk_db"
+    [ -z "$(find_left)" ] || fail "mount folder left behind: $(find_left)"
+  done
+
+  CASE="detach failure says how to detach"
+  reset_fixtures
+  run_ok FAKE_UNAME=Darwin FAKE_DETACH_FAIL=1 "${run[@]}" run
+  has "$OUT" "hdiutil detach /dev/disk11s1 -force"
+
+  CASE="only disks of dead runs are detached"
+  reset_fixtures
+  true &
+  dead=$!
+  wait "$dead"
+  true &
+  unmounted=$!
+  wait "$unmounted"
+  true &
+  halfway=$!
+  wait "$halfway"
+  true &
+  kept=$!
+  wait "$kept"
+  mkdir "$scratch_tmp/afm-$dead" "$scratch_tmp/afm-$unmounted" "$scratch_tmp/afm-$halfway" \
+    "$scratch_tmp/afm-$kept" "$scratch_tmp/afm-$$" "$scratch_tmp/afm-mine"
+  : > "$scratch_tmp/afm-$kept/file"
+  printf '%s\n' "/dev/disk21s1 on $scratch_tmp/afm-$dead (apfs)" \
+    "/dev/disk22s1 on /Volumes/afm-$halfway (apfs)" \
+    "/dev/disk23s1 on $scratch_tmp/afm-$$ (apfs)" \
+    "/dev/disk24s1 on $scratch_tmp/afm-mine (apfs)" > "$FAKE_DIR/mounts"
+  ln -s "$scratch_tmp" "$TMP_DIR/scratch-link"
+  run_ok FAKE_UNAME=Darwin TMPDIR="$TMP_DIR/scratch-link/" SERVER_TESTS_MEMORY_DISK_GB=4 "${run[@]}" run
+  rm "$TMP_DIR/scratch-link"
+  disks_are_sorted="$(cat "$FAKE_DIR/disks" 2>/dev/null | LC_ALL=C sort | tr '\n' ' ')"
+  [ "$disks_are_sorted" = "hdiutil detach /dev/disk21s1 -force hdiutil detach /dev/disk22s1 -force " ] \
+    || fail "detached: $disks_are_sorted"
+  [ ! -e "$scratch_tmp/afm-$dead" ] && [ ! -e "$scratch_tmp/afm-$unmounted" ] && [ ! -e "$scratch_tmp/afm-$halfway" ] \
+    || fail "folder of a dead run is left"
+  [ -f "$scratch_tmp/afm-$kept/file" ] && [ -d "$scratch_tmp/afm-$$" ] && [ -d "$scratch_tmp/afm-mine" ] \
+    || fail "another folder was removed"
+
+  CASE="a disk left under the same process id is detached first"
+  reset_fixtures
+  run_ok FAKE_UNAME=Darwin bash -c 'mkdir "$TMPDIR/afm-$$" && echo "/dev/disk25s1 on $TMPDIR/afm-$$ (apfs)" > "$FAKE_DIR/mounts" && exec "$@"' _ "${run[@]}" run
+  has "$FAKE_DIR/disks" "hdiutil detach /dev/disk25s1 -force"
+  test_env_is "$memory_tmp" "$memory_tmp/db-template"
+
+  CASE="a folder that stays taken is not reused"
+  reset_fixtures
+  run_ok FAKE_UNAME=Darwin bash -c 'mkdir "$TMPDIR/afm-$$" && : > "$TMPDIR/afm-$$/file" && exec "$@"' _ "${run[@]}" run
+  disks_are ""
+  test_env_is "$scratch_tmp" "$disk_db"
+  [ -n "$(find_left)" ] || fail "a folder with content was removed"
+
+  for stop in INT=130 TERM=143 HUP=129; do
+    CASE="${stop%%=*} detaches the memory disk"
+    interrupted "${stop%%=*}" "${stop#*=}" "run-server run-other" FAKE_UNAME=Darwin
+    has "$FAKE_DIR/disks" "hdiutil detach /dev/disk11s1 -force"
+    no_memory_disk_left
+  done
+
+  CASE="a closed output detaches the memory disk"
+  output_closed separate
+  grep -qE '^\++ kill -TERM -- -[1-9][0-9]*$' "$OUT" || fail "no job group was stopped"
+  if grep -E '^\++ kill -TERM ' "$OUT" | grep -qvE '^\++ kill -TERM -- -[1-9][0-9]*$'; then
+    fail "cleanup signalled something that is not a job group"
+  fi
+  nothing_left
+
+  CASE="closed output and errors detach the memory disk"
+  output_closed same
+  nothing_left
+
+  CASE="a failed detach warning with closed errors still removes the work folder"
+  output_closed same FAKE_DETACH_FAIL=1
+  [ -z "$(cd "$TMP_DIR/scratch" && ls -d af-server-tests.* 2>/dev/null)" ] || fail "work folder left behind"
+
+  CASE="a detach warning to a closed error output after a full run still removes the work folder"
+  errors_closed FAKE_DETACH_FAIL=1
+  has "$OUT" "모두 끝: 종료값 0"
+  [ -z "$(cd "$TMP_DIR/scratch" && ls -d af-server-tests.* 2>/dev/null)" ] || fail "work folder left behind"
+
+  CASE="the server binary is run once before the server tests"
+  reset_fixtures
+  mkdir -p "$TMP_DIR/target/debug"
+  printf '#!/bin/sh\nsleep 1\necho "server-first-run $*" >> "$FAKE_DIR/timeline"\n' > "$TMP_DIR/target/debug/af-desk-server"
+  chmod +x "$TMP_DIR/target/debug/af-desk-server"
+  run_ok "${run[@]}" run
+  has "$FAKE_DIR/timeline" "server-first-run --help"
+  [ "$(grep -n -m1 '^server-first-run ' "$FAKE_DIR/timeline" | cut -d: -f1)" -lt "$(grep -n -m1 -x 'begin run-server' "$FAKE_DIR/timeline" | cut -d: -f1)" ] \
+    || fail "server tests started before the first run of the server binary"
+  rm "$TMP_DIR/target/debug/af-desk-server"
+
+  CASE="the git stand-in is skipped"
+  reset_fixtures
+  run_ok PATH="$TMP_DIR/shim:$FAKE_BIN:$PATH" "${run[@]}" run
+  git_is "$TMP_DIR/scratch/af-server-tests\.[^/]+/git-bin/git -> $DIRECT_GIT"
+
+  CASE="another git on PATH is kept"
+  reset_fixtures
+  run_ok "${run[@]}" run
+  [ ! -f "$FAKE_DIR/xcrun" ] || fail "xcrun was called"
+  lacks "$FAKE_DIR/git" "git-bin"
+
+  for unusable in FAKE_XCRUN_FAIL=1 "FAKE_XCRUN_GIT=$SHIM_GIT" FAKE_XCRUN_GIT=/nonexistent/git; do
+    CASE="the git stand-in stays when xcrun names no other git: $unusable"
+    reset_fixtures
+    run_ok PATH="$TMP_DIR/shim:$FAKE_BIN:$PATH" "$unusable" "${run[@]}" run
+    git_is "$SHIM_GIT -> "
+    lacks "$FAKE_DIR/git" "path-has-git-bin"
+  done
 
   CASE="interrupt during the first builds"
   interrupted INT 130 "plain build-server"
