@@ -38,7 +38,6 @@ import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.agui.AgUiStreamSignal
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
-import com.agentflow.mobile.core.model.AccountFailoverProvider
 import com.agentflow.mobile.core.model.AgentHueSlot
 import com.agentflow.mobile.core.model.BotCharacterState
 import com.agentflow.mobile.core.model.BotChatSendResult
@@ -74,6 +73,7 @@ import com.agentflow.mobile.domain.repository.BotChatRepository
 import com.agentflow.mobile.domain.repository.BotStreamRepository
 import com.agentflow.mobile.domain.repository.GenUiRepository
 import com.agentflow.mobile.domain.repository.HomeInstructionReceipt
+import com.agentflow.mobile.core.model.ProviderId
 import com.agentflow.mobile.domain.repository.NewChatAccount
 import com.agentflow.mobile.domain.repository.ProjectSessionRepository
 import com.agentflow.mobile.domain.repository.QuickInstructionRepository
@@ -806,7 +806,7 @@ class HomeProjectStarterDPhaseATest {
                 RegisteredProject("fresh", "새 프로젝트", defaultProvider = "claude"),
                 RegisteredProject("with-pm", "하던 프로젝트", defaultProvider = "claude", sessions = persistentListOf(pm)),
             )
-            val accounts = mapOf(AccountFailoverProvider.CLAUDE to "acc-2")
+            val accounts = mapOf(ProviderId("claude") to "acc-2")
             val vm = BriefingViewModel(quickRepo)
             fun say(project: String, text: String, vararg files: String) {
                 vm.selectProjectTarget(project)
@@ -873,7 +873,7 @@ class HomeProjectStarterDPhaseATest {
                 }
             }
             val projects = listOf(RegisteredProject("local", "내 컴퓨터 모델", defaultProvider = "brand-new-local"))
-            val accounts = mapOf(AccountFailoverProvider.CLAUDE to "acc-2")
+            val accounts = mapOf(ProviderId("claude") to "acc-2")
             val vm = BriefingViewModel(quickRepo)
             vm.selectProjectTarget("local")
             vm.edit("글만")
