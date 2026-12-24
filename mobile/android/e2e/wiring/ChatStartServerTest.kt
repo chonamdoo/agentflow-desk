@@ -1,11 +1,16 @@
 package com.agentflow.mobile.e2e
 
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.test.SemanticsNodeInteraction
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isSelectable
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performSemanticsAction
 import androidx.test.core.app.ActivityScenario
 import com.agentflow.mobile.InMemoryHostRepository
 import com.agentflow.mobile.MainActivity
@@ -80,6 +85,10 @@ class ChatStartServerTest : WiringServerCase() {
         }
     }
 
+    private fun SemanticsNodeInteraction.pressInSheet() {
+        assertIsDisplayed().assertIsEnabled().performSemanticsAction(SemanticsActions.OnClick)
+    }
+
     @Test
     fun theAppOpensTheLastRealConversationAndTheTitleSwitchesProjects() {
         val reading = newProject("reading-club")
@@ -97,7 +106,7 @@ class ChatStartServerTest : WiringServerCase() {
         fun switchTo(project: String, detail: String) {
             compose.onNodeWithTag("home-project-target-picker").performClick()
             compose.waitForIdle()
-            compose.onNode(hasText(project) and hasText(detail)).performClick()
+            compose.onNode(hasText(project) and hasText(detail)).pressInSheet()
         }
         onPhone(LastChat(reading, saved)) { host ->
             awaitHeader("reading-club", "모임 준비")
