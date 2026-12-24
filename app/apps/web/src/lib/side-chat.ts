@@ -1,5 +1,5 @@
-import { isSideChatSession, type Session } from "@codeden/contracts";
-import { useIsMutating, useMutation, useQueries } from "@tanstack/react-query";
+import { isSideChatSession, type Session, type SessionSnapshot } from "@codeden/contracts";
+import { useIsMutating, useMutation, useQueries, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { toast } from "sonner";
 import { hasCompletedAssistantReply } from "@/components/composer/side-chat-command";
@@ -60,6 +60,7 @@ export function useSideChats(parentId: string): Session[] {
 
 export function useAskedSideChats(parentId: string): Session[] {
   const client = useClient();
+  const queryClient = useQueryClient();
   const chats = useSideChats(parentId);
   const unread = chats.filter(
     (chat) => openedEmpty(chat) && changedSinceOpened(chat) && loadedTurns(chat.id) === undefined,
@@ -68,6 +69,11 @@ export function useAskedSideChats(parentId: string): Session[] {
     queries: unread.map((chat) => ({
       queryKey: ["side-chat-asked", chat.id, chat.updatedAt],
       queryFn: () => client.getSessionSnapshot(chat.id, { turns: 1, countEarlier: false }),
+      placeholderData: () =>
+        queryClient
+          .getQueriesData<SessionSnapshot>({ queryKey: ["side-chat-asked", chat.id] })
+          .map(([, read]) => read)
+          .find((read) => read && read.turns.length > 0),
       staleTime: Number.POSITIVE_INFINITY,
       retry: false,
       networkMode: "always" as const,

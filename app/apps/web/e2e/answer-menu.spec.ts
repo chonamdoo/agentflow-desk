@@ -271,7 +271,7 @@ test("an answer can be quoted or asked about on the side while the chat stays as
     await page.screenshot({ path: info.outputPath("side-closed-narrow.png") });
 
     await page.setViewportSize({ width: 1280, height: 800 });
-    for (const path of [`/projects/${project.id}`, `/projects/${project.id}/factory/view`]) {
+    const askAsideFrom = async (path: string) => {
       await page.goto(`${server.url}${path}`);
       await expect(page.getByText("정원에서 신청한 사람 수를 빼요.").first()).toBeVisible();
       const ask = page.getByRole("combobox", { name: "메시지" });
@@ -279,7 +279,16 @@ test("an answer can be quoted or asked about on the side while the chat stays as
       await ask.press("Enter");
       await expect(page).toHaveURL(new RegExp(`/sessions/${pm.id}$`));
       await expect(side).toBeVisible();
-    }
+    };
+    await askAsideFrom(`/projects/${project.id}`);
+    await api("PUT", `/projects/${project.id}/vision`, {
+      vision: "# Vision\n- Keep seats right\n",
+    });
+    await api("PUT", `/projects/${project.id}/autonomy`, {
+      mode: "software_factory",
+      limits: { dailyBudgetUsd: 25 },
+    });
+    await askAsideFrom(`/projects/${project.id}/factory/view`);
   } finally {
     if (existsSync(join(bin, "calls")))
       appendFileSync(info.outputPath("calls.txt"), readFileSync(join(bin, "calls")));

@@ -369,7 +369,6 @@ export function SessionComposer({
     useConnectionStore((s) => draftsLocked(s) || s.hostMode !== "normal") ||
     !!missingContext ||
     projects.some((p) => p.id === session.projectId && (p.killSwitch || p.archivedAt));
-  const openSideChat = useLayoutStore((s) => s.openSideChat);
   const goToSideChat = useOpenSideChat();
   const sideChatEntry = useSideChatEntry(session);
   const [sideChatPending, setSideChatPending] = useState(false);
@@ -573,8 +572,9 @@ export function SessionComposer({
         .startSideChat(targetSessionId, parsed.question ? { question: parsed.question } : {})
         .then((res) => {
           if (epoch !== getComposerDraftAuthEpoch()) return;
-          const show = window.location.pathname === askedFrom ? goToSideChat : openSideChat;
-          show(targetSessionId, res.sessionId);
+          const onThatChat = useLayoutStore.getState().shellSessionId === targetSessionId;
+          if (onThatChat || window.location.pathname === askedFrom)
+            goToSideChat(targetSessionId, res.sessionId);
         })
         .catch((e: Error) => {
           if (epoch !== getComposerDraftAuthEpoch()) return;
