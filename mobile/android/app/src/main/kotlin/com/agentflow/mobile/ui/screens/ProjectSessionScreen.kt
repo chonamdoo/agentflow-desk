@@ -173,7 +173,7 @@ internal fun ProjectSessionScreen(
     }?.entry?.let { entry ->
         lockReason?.let { AskAside(projectSessionLockNoticeText(it), entry.onOpen) } ?: entry
     }
-    val isTurnActive = !state.isSending &&
+    val isTurnActive = !state.isSending && !state.isUnavailable &&
         (session?.isActiveTurn == true || !state.liveProgressLabel.isNullOrBlank())
     val canInterrupt = canSendRole && isTurnActive && !state.isInterrupting &&
         state.sessionId.isNotBlank() && session?.isArchived != true && onInterrupt != null
