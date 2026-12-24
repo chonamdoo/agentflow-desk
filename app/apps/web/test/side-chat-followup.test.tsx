@@ -123,6 +123,10 @@ async function world(
       const template = next.runner.providers[0] as (typeof next.runner.providers)[number];
       return {
         ...next,
+        settings: {
+          ...next.settings,
+          appearance: { ...next.settings.appearance, language: "ko" },
+        },
         runner: {
           ...next.runner,
           providers: [
