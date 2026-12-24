@@ -561,7 +561,7 @@ test("every visible control on the touch screens is at least 44px (#852)", async
     const { context, page } = await touchContext(browser, viewport);
     try {
       for (const [label, path] of [
-        ["home", "/"],
+        ["home", "/home"],
         ["inbox", "/inbox"],
         ["project", `/projects/${project}`],
         ["session", `/sessions/${sessionId}`],

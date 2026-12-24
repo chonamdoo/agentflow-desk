@@ -285,6 +285,15 @@ describe("agy neutral display and subscription CLI ordering", () => {
       checks: [...makeRustSetupStatus().checks].reverse(),
     });
     vi.spyOn(client, "getSetupStatus").mockResolvedValue(rustStatus);
+    const snapshot = await client.getSnapshot();
+    vi.spyOn(client, "getSnapshot").mockResolvedValue({
+      ...snapshot,
+      providers: [
+        { id: "claude", displayName: "Claude" },
+        { id: "codex", displayName: "Codex" },
+        { id: "agy", displayName: "Antigravity" },
+      ],
+    });
     vi.spyOn(client, "getClaudeSdkStatus").mockResolvedValue({
       state: "ready",
       version: "built-in",
@@ -313,10 +322,12 @@ describe("agy neutral display and subscription CLI ordering", () => {
     expect(screen.queryByTestId("setup-no-providers-notice")).toBeNull();
     expect(screen.queryByTestId("setup-terminal-hint")).toBeNull();
 
-    const orderedIds = Array.from(mainList.querySelectorAll(":scope > [data-check]"))
-      .map((node) => node.getAttribute("data-check"))
-      .filter((id) => id !== "claude-sdk");
-    expect(orderedIds.slice(0, 3)).toEqual(["claude", "codex", "agy"]);
+    await waitFor(() => {
+      const orderedIds = Array.from(mainList.querySelectorAll(":scope > [data-check]"))
+        .map((node) => node.getAttribute("data-check"))
+        .filter((id) => id !== "claude-sdk" && !id?.endsWith("-cli-update"));
+      expect(orderedIds.slice(0, 3)).toEqual(["claude", "codex", "agy"]);
+    });
 
     expect(providerAvailability("agy", rustStatus.checks)).toEqual({
       ready: true,

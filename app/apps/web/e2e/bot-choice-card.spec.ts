@@ -2,14 +2,14 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, test } from "@playwright/test";
 import { discoveredModel, withClaudeDiscovery } from "./support/claude-discovery";
-import { startE2eServer } from "./support/server";
+import { startProxiedServer } from "./support/proxied-server";
 
 test("a choice card in a bot chat sends the confirmed option once and reaches the bot after approval", async ({
   page,
 }) => {
   test.setTimeout(90_000);
   let inputs = "";
-  const server = await startE2eServer({
+  const server = await startProxiedServer({
     env: (base, env) => {
       inputs = join(base, "inputs");
       writeFileSync(inputs, "");
@@ -88,9 +88,9 @@ process.stdout.write(JSON.stringify({ type: "result", subtype: "success", sessio
     await api("PATCH", "/bots/chooser", { state: "active" });
     bodies.length = 0;
 
-    await page.route("**/genui/pick/submit", async (route) => {
+    server.onPageRequest(/\/genui\/pick\/submit$/, async () => {
       await new Promise((resolve) => setTimeout(resolve, 1_000));
-      await route.continue();
+      return undefined;
     });
     await confirm.evaluate((button: HTMLButtonElement) => {
       button.click();

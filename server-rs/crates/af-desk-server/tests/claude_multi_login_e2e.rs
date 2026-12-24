@@ -244,6 +244,7 @@ async fn wait_for_session_turn_done(port: u16, session_id: &str, expected_turns:
 fn synthetic_claude_multi_login_script(status_counter: &Path, turn_counter: &Path) -> String {
     format!(
         r#"#!/bin/sh
+afm=; case " $* " in *" exec "*" - ") afm=exec ;; " -p "*) afm=p; if [ "$#" -gt 1 ]; then case "$2" in --*) ;; *) afm= ;; esac; fi; for afa in "$@"; do case "$afa" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n "$afm" ]; then afi=$(/bin/cat); if [ -z "$afi" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ "$afm" = p ]; then shift; set -- -p "$afi" "$@"; else afn=$#; for afa in "$@"; do shift; afn=$((afn - 1)); [ "$afn" -eq 0 ] || set -- "$@" "$afa"; done; set -- "$@" "$afi"; fi; fi
 set -eu
 CFG="${{CLAUDE_CONFIG_DIR:-$HOME/.claude}}"
 if [ "${{1:-}}" = "--version" ]; then
