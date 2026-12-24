@@ -227,7 +227,7 @@ export function createMockClient(opts: MockClientOptions = {}): CodeDenClient {
         if (next) runTurn(sessionId, next.input.text);
       });
       running.set(sessionId, script.start());
-      return { status: "compacting" as const };
+      return { status: "idle" as const };
     },
     async respond(sessionId, requestId, response) {
       if (workTasks.answer(requestId, response)) return;

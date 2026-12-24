@@ -138,6 +138,7 @@ const REASON_KEY: Record<WorkTaskStatus, { fallback: MessageKey } & Record<strin
     no_result: "work.reason.noResult",
     start_unknown: "work.reason.startUnknown",
     run_needs_you: "work.reason.runNeedsYou",
+    run_blocked: "work.reason.runBlocked",
   },
   paused: {
     fallback: "work.reason.paused",
@@ -149,6 +150,7 @@ const REASON_KEY: Record<WorkTaskStatus, { fallback: MessageKey } & Record<strin
     fallback: "work.reason.failed",
     start_failed: "work.reason.startFailed",
     run_failed: "work.reason.runFailed",
+    cancelled: "work.reason.cancelled",
     withdrawn: "work.reason.withdrawn",
   },
   done: { fallback: "work.reason.done" },
