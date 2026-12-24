@@ -2748,12 +2748,12 @@ impl SupportedProvider {
     }
 }
 
-#[cfg(all(test, unix))]
-mod chat_text_tests;
-
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    mod chat_text;
 
     pub(crate) static SYNTHETIC_DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
         id: "synthetic",
