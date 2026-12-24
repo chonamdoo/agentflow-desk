@@ -795,6 +795,7 @@ fn boot_hold_matches_all_14_ts_route_patterns() {
         "/api/orchestration/projects/proj-1/pm",
         "/api/orchestration/projects/proj-1/pm/messages",
         "/api/orchestration/projects/proj-1/pm/start-fresh",
+        "/api/personal-connections/device/insert",
     ];
     for path in blocked {
         assert!(
