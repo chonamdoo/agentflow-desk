@@ -151,15 +151,35 @@ describe("QueuedMessages", () => {
     expect(send.getAttribute("title")).toBe("Send now: stops the current answer");
   });
 
-  it("offers no send-now in an archived project, whose sessions are read-only", async () => {
+  it.each([
+    ["in an archived project", { projectId: "p-gone" }],
+    ["that is itself archived", { archivedAt: ts }],
+  ] as const)("offers no send-now to a resting session %s", async (_name, over) => {
+    const attachmentOnly: QueuedMessage = {
+      ...queued("a", ""),
+      input: { text: "", attachments: [{ type: "file", path: "left.md" }] },
+    };
     const { queryClient } = renderWithClient(
-      <QueuedMessages session={session({ projectId: "p-gone" })} running={false} />,
+      <QueuedMessages session={session(over)} running={false} />,
+      withQueue({ list: async () => [attachmentOnly] }),
+    );
+    queryClient.setQueryData(snapshotKey, await createMockClient().getSnapshot());
+    const tray = await screen.findByRole("region", { name: "Queued messages" });
+    await waitFor(() =>
+      expect(within(tray).queryByRole("button", { name: "Send now" })).toBeNull(),
+    );
+    expect(within(tray).getByRole("button", { name: "Delete" })).toBeTruthy();
+    expect(tray.textContent).not.toContain("you can send or delete each message");
+  });
+
+  it("keeps send-now while a turn runs in an archived project", async () => {
+    const { queryClient } = renderWithClient(
+      <QueuedMessages session={session({ projectId: "p-gone" })} running />,
       withQueue({ list: async () => [queued("a", "left")] }),
     );
     queryClient.setQueryData(snapshotKey, await createMockClient().getSnapshot());
     const row = await screen.findByTestId("queued-message");
-    await waitFor(() => expect(within(row).queryByRole("button", { name: "Send now" })).toBeNull());
-    expect(within(row).getByRole("button", { name: "Delete" })).toBeTruthy();
+    await waitFor(() => expect(within(row).getByRole("button", { name: "Send now" })).toBeTruthy());
   });
 
   it("hides edit while keeping delete for immutable queued messages", async () => {

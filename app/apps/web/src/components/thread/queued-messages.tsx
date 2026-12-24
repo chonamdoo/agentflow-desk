@@ -301,6 +301,10 @@ function QueuedMessagesTray({
     .map((m) => m.input.text.trim())
     .filter(Boolean)
     .join(" · ");
+  const hint = canSendNow
+    ? t(running ? "thread.queue.waitsForTurn" : "thread.queue.waitsForYou")
+    : "";
+  const note = preview || hint;
   const waitText = next
     ? lang === "ko"
       ? `다음 대기 ${ageShort(next, lang, now)}`
@@ -323,9 +327,7 @@ function QueuedMessagesTray({
           <span className="shrink-0 font-medium text-[var(--fg,var(--foreground))]">
             {messages.length} queued
           </span>
-          <span className="min-w-0 flex-1 truncate">
-            {`· ${preview || t(running ? "thread.queue.waitsForTurn" : "thread.queue.waitsForYou")}`}
-          </span>
+          <span className="min-w-0 flex-1 truncate">{note && `· ${note}`}</span>
           {next && waited >= 60_000 && (
             <span
               className={cn(
@@ -358,13 +360,14 @@ function QueuedMessagesTray({
 export function QueuedMessages({ session, running }: { session: Session; running: boolean }) {
   const { data: messages = [] } = useQueuedMessages(session.id);
   const projectArchived = useProjectArchived(session.projectId);
+  const readOnly = projectArchived || Boolean(session.archivedAt);
   if (messages.length === 0) return null;
   return (
     <QueuedMessagesTray
       session={session}
       messages={messages}
       running={running}
-      canSendNow={!projectArchived}
+      canSendNow={running || !readOnly}
     />
   );
 }

@@ -386,7 +386,7 @@ test("messages left by archiving are sent or deleted one at a time after unarchi
     const session = `/sessions/${started.sessionId}`;
     await page.goto(`${url}${session}`);
     await expect.poll(hits, { timeout: 15_000 }).toEqual(["LEFTHOLD"]);
-    for (const text of ["Drop AFX-DROPPED", "Send AFX-CHOSEN"]) {
+    for (const text of ["Drop AFX-DROPPED", "Keep AFX-KEPT", "Send AFX-CHOSEN"]) {
       expect((await send(page, text)).status).toBe("queued");
     }
 
@@ -395,8 +395,8 @@ test("messages left by archiving are sent or deleted one at a time after unarchi
     await page.reload();
     await expect(stopButton(page)).toHaveCount(0, { timeout: 30_000 });
     const rows = tray(page).getByTestId("queued-message");
-    await expect(rows).toHaveCount(2);
-    await expect(rows.getByRole("button", { name: "Send now" })).toHaveCount(2);
+    await expect(rows).toHaveCount(3);
+    await expect(rows.getByRole("button", { name: "Send now" })).toHaveCount(3);
     for (const [lang, width] of [
       ["ko", 1440],
       ["en", 390],
@@ -405,25 +405,26 @@ test("messages left by archiving are sent or deleted one at a time after unarchi
       await api("/settings", { appearance: { language: lang } }, "PATCH");
       await page.setViewportSize({ width, height: 900 });
       await page.reload();
-      await expect(page.getByTestId("queued-message")).toHaveCount(2);
+      await expect(page.getByTestId("queued-message")).toHaveCount(3);
       await page.screenshot({
         path: join(process.env.AF_EVIDENCE_DIR, `left-messages-${lang}-${width}.png`),
       });
     }
 
     await rows.nth(0).getByRole("button", { name: "Delete" }).click();
-    await expect(rows).toHaveCount(1);
+    await expect(rows).toHaveCount(2);
     await page.reload();
-    await expect(rows).toHaveCount(1);
-    await expect(rows.nth(0)).toContainText("AFX-CHOSEN");
+    await expect(rows).toHaveCount(2);
+    await expect(rows.nth(0)).toContainText("AFX-KEPT");
+    await expect(rows.nth(1)).toContainText("AFX-CHOSEN");
     expect(hits()).toEqual(["LEFTHOLD"]);
 
-    await rows.nth(0).getByRole("button", { name: "Send now" }).click();
-    await expect.poll(hits, { timeout: 30_000 }).toEqual(["LEFTHOLD", "CHOSEN"]);
+    await rows.nth(1).getByRole("button", { name: "Send now" }).click();
+    await expect.poll(hits, { timeout: 30_000 }).toEqual(["LEFTHOLD", "CHOSEN", "KEPT"]);
     await expect(tray(page)).toHaveCount(0, { timeout: 30_000 });
-    await expect(page.getByText("reply CHOSEN", { exact: true }).first()).toBeVisible({
-      timeout: 30_000,
-    });
+    for (const text of ["reply CHOSEN", "reply KEPT"]) {
+      await expect(page.getByText(text, { exact: true }).first()).toBeVisible({ timeout: 30_000 });
+    }
     await page.reload();
     await expect(page.getByText("reply CHOSEN", { exact: true }).first()).toBeVisible();
     await expect(tray(page)).toHaveCount(0);
