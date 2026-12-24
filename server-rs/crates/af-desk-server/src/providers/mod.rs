@@ -1,5 +1,6 @@
 #![deny(clippy::wildcard_enum_match_arm)]
 
+pub(crate) mod acp_todos;
 pub mod agy;
 pub mod agy_model_discovery;
 pub mod agy_sandbox_profile;
@@ -11,12 +12,9 @@ pub mod codex;
 pub mod codex_auth;
 pub mod contract;
 pub mod drivers;
-pub mod feature_flags;
 pub mod live_progress;
 #[cfg(feature = "synthetic-provider")]
 pub mod synthetic;
-
-pub use feature_flags::{SkillOverrideStore, SkillSpec};
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -30,6 +28,7 @@ use af_protocol::providers::{LimitScope, ProviderId, UsageTokenOverlap};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::agent_instructions::RepoInstructionFiles;
 use crate::agy_acp::{AGY_ACP_ARGS, AcpTurnPlan};
 use crate::agy_routing::RoutingToolset;
 use crate::chat_attachments::SavedChatAttachment;
@@ -191,7 +190,7 @@ supported_providers! {
 
 pub const CAPABILITY_UNAVAILABLE_CODE: &str = "capability_unavailable";
 
-pub const AGY_READ_ONLY_UNAVAILABLE_MESSAGE: &str = "Antigravity (agy) does not enforce read-only or unattended ACP permission locks yet (providers.agy_read_only).";
+pub const AGY_READ_ONLY_UNAVAILABLE_MESSAGE: &str = "Antigravity (agy) does not enforce read-only or unattended ACP permission locks yet (providers.agy_read_only). Select Claude or Codex instead.";
 
 pub const fn is_read_only_or_unattended_permission(
     profile: ToolProfile,
@@ -206,10 +205,6 @@ pub const fn is_read_only_or_unattended_permission(
     )
 }
 
-pub fn agy_read_only_unavailable_message() -> String {
-    feature_flags::read_only_refusal(AGY_READ_ONLY_UNAVAILABLE_MESSAGE)
-}
-
 pub fn agy_read_only_lock_reason(data_dir: Option<&Path>) -> crate::capability::Reason {
     match read_only_lock_state(SupportedProvider::Agy, data_dir) {
         Some((_, crate::capability::State::Unavailable(reason))) => reason,
@@ -221,7 +216,7 @@ pub fn agy_read_only_capability_error(data_dir: Option<&Path>) -> ProviderError 
     ProviderError::CapabilityUnavailable {
         capability: af_protocol::capabilities::CapabilityId::ProvidersAgyReadOnly,
         reason: agy_read_only_lock_reason(data_dir),
-        message: agy_read_only_unavailable_message(),
+        message: AGY_READ_ONLY_UNAVAILABLE_MESSAGE.to_string(),
     }
 }
 
@@ -329,7 +324,7 @@ pub fn read_only_lock_rejection(
         ProviderError::CapabilityUnavailable {
             capability: spec.capability,
             reason,
-            message: feature_flags::read_only_refusal(spec.unavailable_message),
+            message: spec.unavailable_message.to_string(),
         }
     })
 }
@@ -617,7 +612,7 @@ pub fn agy_read_only_unavailable_response(
 ) -> hyper::Response<http_body_util::Full<bytes::Bytes>> {
     agy_read_only_unavailable_response_with_message(
         data_dir,
-        &agy_read_only_unavailable_message(),
+        AGY_READ_ONLY_UNAVAILABLE_MESSAGE,
         csp_host,
         skip_csp,
     )
@@ -772,7 +767,6 @@ pub struct ProviderDescriptor {
     pub turn: TurnSpec,
     pub capabilities: Capabilities,
     pub cli_update: CliUpdateSpec,
-    pub skills: SkillSpec,
 }
 
 impl ProviderDescriptor {
@@ -842,6 +836,7 @@ impl ProviderDescriptor {
                     .copied(),
             )
             .chain(self.account_env.api_key.always_clear_vars.iter().copied())
+            .filter(|key| !key.is_empty())
     }
 
     /// Converts this static descriptor and live enabled flag into the `/api/snapshot` wire DTO.
@@ -1036,6 +1031,8 @@ pub struct InstructionPolicy {
     pub channel: InstructionChannel,
     pub handoff_on_resume: bool,
     pub reports_compaction: bool,
+    pub session_self_read_root_files: &'static [&'static str],
+    pub bot_self_read_root_files: &'static [&'static str],
 }
 
 /// What Desk last delivered as the response style for a resumed conversation.
@@ -2045,7 +2042,7 @@ impl EffectiveInstructions {
             data_dir,
             project_dir,
             None,
-            outside_checkout,
+            &RepoInstructionFiles::outside_checkout(outside_checkout),
             include_response_style,
         )
     }
@@ -2054,14 +2051,14 @@ impl EffectiveInstructions {
         data_dir: &Path,
         project_dir: Option<&Path>,
         project_id: Option<&str>,
-        outside_checkout: bool,
+        repo_instruction_files: &RepoInstructionFiles,
         include_response_style: bool,
     ) -> Self {
         let loaded = crate::agent_instructions::load_effective_instructions_structured_for_bot(
             data_dir,
             project_dir,
             project_id,
-            outside_checkout,
+            repo_instruction_files,
             include_response_style,
         );
         Self {
@@ -2074,7 +2071,7 @@ impl EffectiveInstructions {
         data_dir: &Path,
         project_dir: Option<&Path>,
         no_comment_policy: bool,
-        outside_checkout: bool,
+        repo_instruction_files: &RepoInstructionFiles,
         role: &str,
         project_id: Option<&str>,
     ) -> Self {
@@ -2082,7 +2079,7 @@ impl EffectiveInstructions {
             data_dir,
             project_dir,
             no_comment_policy,
-            outside_checkout,
+            repo_instruction_files,
             role,
             project_id,
         );
@@ -2590,6 +2587,7 @@ pub struct TurnRequest<'a> {
 /// Concrete arguments and environment overrides for spawning a provider child process.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcessSpec {
+    pub input: Option<String>,
     pub args: Vec<String>,
     pub env: BTreeMap<String, String>,
     pub env_remove: Vec<String>,
@@ -2755,6 +2753,9 @@ impl SupportedProvider {
 pub(crate) mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    mod chat_text;
+
     pub(crate) static SYNTHETIC_DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
         id: "synthetic",
         aliases: &[],
@@ -2821,11 +2822,13 @@ pub(crate) mod tests {
                 descriptor.id
             );
             let env_vars: Vec<&str> = descriptor.credential_env_vars().collect();
-            assert!(
+            assert_eq!(
                 env_vars.contains(&descriptor.account_env.api_key.api_key_var),
+                !is_local,
                 "{}",
                 descriptor.id
             );
+            assert!(!env_vars.contains(&""), "{}", descriptor.id);
             for key in descriptor.account_env.isolated_only_subscription_removals {
                 assert!(env_vars.contains(key), "{} {key}", descriptor.id);
             }
@@ -2973,25 +2976,15 @@ pub(crate) mod tests {
                 descriptor.models.visual_decision
             );
 
-            for model in [
-                "opus",
-                "sonnet",
-                "claude-haiku-5-5",
-                "gpt-5.4",
-                "never-seen",
-            ] {
-                for window in ["weekly-opus", "seven_day_haiku", "5h", "model:never-seen"] {
-                    let scope = window
-                        .strip_prefix("model:")
-                        .filter(|_| descriptor.limit_scope != LimitScope::Account)
-                        .or_else(|| descriptor.limit_scope.model_scope(window));
-                    assert_eq!(
-                        af_protocol::providers::window_covers_model(provider.id(), window, model),
-                        scope.is_some_and(|scope| model.contains(scope)),
-                        "{} {window} {model}",
-                        provider.id()
-                    );
-                }
+            for model in ["opus", "sonnet", "claude-opus-4-6", "gpt-5.4", "never-seen"] {
+                let window = crate::account_failover::model_window_id_for(provider.id(), model);
+                let scope = window.and_then(|id| descriptor.limit_scope.model_scope(id));
+                assert_eq!(
+                    window.is_some(),
+                    scope.is_some_and(|scope| model.contains(scope)),
+                    "{} {model}",
+                    provider.id()
+                );
                 assert_eq!(
                     af_desk_db::resolve_known_model_context_window(provider.id(), Some(model)),
                     af_protocol::providers::model_traits(model).context_window,
@@ -3001,10 +2994,7 @@ pub(crate) mod tests {
             }
             for window in ["weekly", "5h", "weekly-opus", "weekly-sonnet"] {
                 if descriptor.limit_scope.model_scope(window).is_some() {
-                    assert!(!crate::account_failover::is_account_wide_window_id(
-                        provider.id(),
-                        window
-                    ));
+                    assert!(!crate::account_failover::is_account_wide_window_id(window));
                 }
             }
             for model in ["gemini-4-neon", "claude-opus-4-6", "never-seen"] {
@@ -3213,39 +3203,33 @@ pub(crate) mod tests {
                 .expect("create session")
                 .0;
             assert_eq!(session.provider, id);
-            let questions = [json!({
-                "id": "q1",
-                "question": "Which?",
-                "options": [{"label": "A"}, {"label": "B"}],
-            })];
-            let ask = |provider_asks_questions: fn(&str) -> bool| {
-                let refused = db
-                    .create_live_session_user_question_unless_estopped(
-                        &af_desk_db::CreateLiveSessionQuestionInput {
-                            session_id: &session.id,
-                            turn_id: "turn-1",
-                            request_id: "request-1",
-                            title: "title",
-                            body: "body",
-                            questions: &questions,
-                            provider_asks_questions,
-                        },
-                    )
-                    .expect_err("the session has no turn to attach a question to");
-                matches!(
-                    refused,
-                    af_desk_db::DbError::Conflict {
-                        code: "unsupported_provider",
-                        ..
-                    }
+            let refused = db
+                .create_live_session_user_question_unless_estopped(
+                    &af_desk_db::CreateLiveSessionQuestionInput {
+                        session_id: &session.id,
+                        turn_id: "turn-1",
+                        request_id: "request-1",
+                        title: "title",
+                        body: "body",
+                        questions: &[json!({
+                            "id": "q1",
+                            "question": "Which?",
+                            "options": [{"label": "A"}, {"label": "B"}],
+                        })],
+                    },
                 )
-            };
-            assert_eq!(
-                !ask(feature_flags::asks_interactive_questions),
-                declared.interactive_question,
-                "{id} question"
+                .expect_err("the session has no turn to attach a question to");
+            let unsupported = matches!(
+                refused,
+                af_desk_db::DbError::Conflict {
+                    code: "unsupported_provider",
+                    ..
+                }
             );
-            assert!(!ask(|_| true), "{id} question follows the caller's flag");
+            assert_eq!(
+                !unsupported, declared.interactive_question,
+                "{id} question: {refused:?}"
+            );
 
             assert_eq!(
                 coordinator.register_local_agent_handle(
@@ -3332,6 +3316,8 @@ pub(crate) mod tests {
             channel: InstructionChannel::FirstTurnPrompt,
             handoff_on_resume: false,
             reports_compaction: true,
+            session_self_read_root_files: &[],
+            bot_self_read_root_files: &[],
         };
         for (index, (delivered, current_sha256, compacted)) in states.into_iter().enumerate() {
             let got = reporting.response_style_delivery(ResponseStyleTurnInput {
@@ -3720,7 +3706,7 @@ pub(crate) mod tests {
                             ),
                             "{cell}"
                         );
-                        assert_ne!(err.message(), agy_read_only_unavailable_message());
+                        assert_ne!(err.message(), AGY_READ_ONLY_UNAVAILABLE_MESSAGE);
                     } else {
                         assert!(verdict.is_ok(), "{cell}");
                     }

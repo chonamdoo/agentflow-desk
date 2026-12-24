@@ -32,9 +32,14 @@ impl Drop for DecisionFormat {
 }
 
 pub(crate) fn supported_subscription(model: &ChatTurnModel) -> bool {
+    if model.provider == crate::providers::SupportedProvider::Agy.id() {
+        return model.subscription_only && model.model == "gemini-4-neon";
+    }
     model.subscription_only
-        && SupportedProvider::from_id(&model.provider)
-            .is_ok_and(|provider| provider.supports_visual_decision(&model.model))
+        && matches!(
+            SupportedProvider::from_id(&model.provider),
+            Ok(SupportedProvider::Codex | SupportedProvider::Claude)
+        )
 }
 
 impl DecisionFormat {
@@ -147,8 +152,7 @@ pub(super) async fn run(
     }
     cli.write_mode = BotWriteMode::ReadOnly;
     cli.bound_memory = BoundDirectMemory::Forbidden;
-    let boxing =
-        crate::providers::feature_flags::chooses_screen_action_by_move_calls(&selection.provider);
+    let boxing = selection.provider == crate::providers::SupportedProvider::Agy.id();
     cli.decision = Some(if boxing {
         DecisionFormat::Boxing
     } else {
@@ -224,6 +228,7 @@ mod tests {
     fn transport(dialect: StreamDialect) -> TurnTransport {
         TurnTransport::OneShotCli {
             spawn: ProcessSpec {
+                input: None,
                 args: vec!["exec".into(), "--json".into()],
                 env: BTreeMap::new(),
                 env_remove: Vec::new(),

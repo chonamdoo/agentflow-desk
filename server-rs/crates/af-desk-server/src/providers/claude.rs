@@ -12,6 +12,7 @@ use crate::model_discovery::{
     ChildDiscoveryEnv, DISCOVERY_TIMEOUT, apply_child_discovery_env, non_empty_str,
     read_json_line_matching, read_stderr_string, terminate_child,
 };
+use crate::provider_update::compare_cli_versions;
 use crate::providers::drivers::{
     frame_prompt, is_safe_effort_token, isolated_bin_dir_from_env, json_f64, json_i64,
     json_object_has_error_signal, non_empty_trimmed, parse_json_values_fwd,
@@ -26,8 +27,8 @@ use crate::providers::{
     TurnOutput, TurnRequest, TurnSpec, TurnTransport, VisualDecisionSupport,
 };
 use crate::session_runner::{
-    CliUsageSnapshot, ParsedCliOutput, ToolProfile, TurnPermissionPolicy,
-    extract_claude_or_agy_tool_events,
+    CliUsageSnapshot, ParsedCliOutput, SessionCostSpan, SessionCostTotal, ToolProfile,
+    TurnPermissionPolicy, extract_claude_or_agy_tool_events,
 };
 use crate::setup_status::{
     LOGIN_EXPIRY_WARNING_DAYS, SetupCheck, SetupProbeEnv, base_provider_check, elapsed_ms,
@@ -35,6 +36,8 @@ use crate::setup_status::{
 };
 use af_protocol::policy::ConfigWriteRoot;
 use af_protocol::providers::{ProviderId, ProviderRegistration};
+
+const FIRST_VERSION_REPORTING_SESSION_COST_TOTAL: &str = "2.1.277";
 
 pub const CLAUDE_SESSION_ISOLATION_ARGS: &[&str] = &[
     "--strict-mcp-config",
@@ -339,6 +342,7 @@ mod auto_mode_fallback {
         }
         replaced.then(|| TurnTransport::OneShotCli {
             spawn: ProcessSpec {
+                input: spawn.input.clone(),
                 args,
                 env: spawn.env.clone(),
                 env_remove: spawn.env_remove.clone(),
@@ -1080,6 +1084,14 @@ impl ProviderAdapter for ClaudeAdapter {
             channel: InstructionChannel::SystemPromptEveryTurn,
             handoff_on_resume: false,
             reports_compaction: true,
+            session_self_read_root_files: &[
+                "CLAUDE.md",
+                ".claude/CLAUDE.md",
+                "CLAUDE.local.md",
+                "AGENTS.md",
+                ".claude/AGENTS.md",
+            ],
+            bot_self_read_root_files: &[],
         },
         models: ModelPolicy {
             refresh: ModelRefreshPolicy::BackgroundStale,
@@ -1134,10 +1146,6 @@ impl ProviderAdapter for ClaudeAdapter {
             history_hide: false,
             hooks: true,
             skill_switches: true,
-        },
-        skills: super::SkillSpec {
-            project_dir: Some(".claude/skills"),
-            override_store: Some(super::SkillOverrideStore::SettingsJson),
         },
         cli_update: CliUpdateSpec {
             managed_local_cli: REGISTRATION.managed_local_cli,
@@ -1393,9 +1401,6 @@ impl ClaudeAdapter {
             && request.permission.policy() == TurnPermissionPolicy::Supervised
             && !request.permission.rejects_interactive_prompts();
         args.push("-p".to_string());
-        if !supervised_stdio {
-            args.push(framed_prompt.clone());
-        }
         args.push("--output-format".to_string());
         args.push("stream-json".to_string());
         args.push("--verbose".to_string());
@@ -1755,6 +1760,7 @@ impl ClaudeAdapter {
         }
         Ok(TurnTransport::OneShotCli {
             spawn: ProcessSpec {
+                input: (!supervised_stdio).then_some(framed_prompt),
                 args,
                 env,
                 env_remove,
@@ -2396,6 +2402,17 @@ fn apply_claude_result_object(res: &Value, snapshot: &mut CliUsageSnapshot) {
     }
 }
 
+fn session_cost_total_from_init(init: &Value) -> Option<SessionCostTotal> {
+    let version = non_empty_trimmed(init.get("claude_code_version"))?;
+    let session_id = non_empty_trimmed(init.get("session_id"))?;
+    compare_cli_versions(&version, FIRST_VERSION_REPORTING_SESSION_COST_TOTAL)?
+        .is_ge()
+        .then_some(SessionCostTotal {
+            session_id,
+            span: SessionCostSpan::SingleTurn,
+        })
+}
+
 pub(crate) fn ingest_claude_value(
     val: &Value,
     snapshot: &mut CliUsageSnapshot,
@@ -2406,6 +2423,9 @@ pub(crate) fn ingest_claude_value(
     }
     let ev_type = val.get("type").and_then(Value::as_str);
     let ev_subtype = val.get("subtype").and_then(Value::as_str);
+    if ev_type == Some("system") && ev_subtype == Some("init") {
+        snapshot.session_cost_total = session_cost_total_from_init(val);
+    }
     if ev_type == Some("compact_boundary")
         || (ev_type == Some("system") && ev_subtype == Some("compact_boundary"))
     {
@@ -2621,9 +2641,9 @@ mod tests {
     fn sample_claude_auto_transport() -> TurnTransport {
         TurnTransport::OneShotCli {
             spawn: ProcessSpec {
+                input: Some("hello".to_string()),
                 args: vec![
                     "-p".to_string(),
-                    "hello".to_string(),
                     "--permission-mode".to_string(),
                     "auto".to_string(),
                 ],
@@ -3154,7 +3174,7 @@ mod tests {
     }
 
     #[test]
-    fn claude_prompt_is_delivered_once_by_stdin_when_supervised_and_by_argv_otherwise() {
+    fn claude_prompt_is_delivered_once_by_stdin() {
         use crate::providers::{
             AccountRuntimeEnv, EffectiveInstructions, IsolationScope, ResolvedPermission,
             SupportedProvider, TurnInstructions, TurnRequest,
@@ -3269,8 +3289,9 @@ mod tests {
                         "{label}"
                     );
                 } else {
-                    assert_eq!(argv_deliveries, 1, "{label}: {args:?}");
-                    assert_eq!(args[1], framed, "{label}: {args:?}");
+                    assert_eq!(argv_deliveries, 0, "{label}: {args:?}");
+                    assert_eq!(spawn.input.as_ref(), Some(&framed), "{label}: {args:?}");
+                    assert_eq!(args[1], "--output-format", "{label}: {args:?}");
                     assert!(interactive_control.is_none(), "{label}");
                     assert!(
                         !args
@@ -4133,6 +4154,44 @@ mod tests {
         assert_eq!(snapshot.cache_read_tokens, 800);
         assert_eq!(snapshot.cache_write_tokens, 100);
         assert_eq!(snapshot.api_request_count(), Some(1));
+    }
+
+    #[test]
+    fn claude_cost_is_a_session_total_only_from_the_version_that_restores_it() {
+        let total_for = |init: serde_json::Value| {
+            let mut snapshot = crate::session_runner::CliUsageSnapshot::default();
+            let mut saw_result = false;
+            super::ingest_claude_value(&init, &mut snapshot, &mut saw_result);
+            super::ingest_claude_value(
+                &json!({"type": "result", "session_id": "s1", "total_cost_usd": 0.3}),
+                &mut snapshot,
+                &mut saw_result,
+            );
+            assert_eq!(snapshot.reported_cost_usd, Some(0.3));
+            snapshot.session_cost_total
+        };
+        let init = |version: &str| {
+            json!({
+                "type": "system",
+                "subtype": "init",
+                "session_id": "s1",
+                "claude_code_version": version
+            })
+        };
+        let restored = Some(crate::session_runner::SessionCostTotal {
+            session_id: "s1".to_string(),
+            span: crate::session_runner::SessionCostSpan::SingleTurn,
+        });
+        for version in ["2.1.277", "2.1.356", "2.2.0", "3.0.0"] {
+            assert_eq!(total_for(init(version)), restored, "{version}");
+        }
+        for version in ["2.1.276", "2.1.99", "2.0.300", "1.9.999", "unknown", ""] {
+            assert_eq!(total_for(init(version)), None, "{version}");
+        }
+        assert_eq!(
+            total_for(json!({"type": "system", "subtype": "init", "session_id": "s1"})),
+            None
+        );
     }
 
     #[test]

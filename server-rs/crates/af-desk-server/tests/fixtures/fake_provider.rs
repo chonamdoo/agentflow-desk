@@ -290,6 +290,34 @@ fn agy(config: &Value, record: &mut Value) -> Result<()> {
     Ok(())
 }
 
+fn take_piped_text(argv: &mut Vec<String>) -> Result<()> {
+    if argv.iter().any(|arg| arg == "--input-format") {
+        return Ok(());
+    }
+    let exec = argv.iter().any(|arg| arg == "exec") && argv.last().is_some_and(|arg| arg == "-");
+    let print = argv
+        .iter()
+        .position(|arg| arg == "-p")
+        .filter(|_| !exec && !argv.iter().any(|arg| arg == "--"))
+        .filter(|at| argv.get(at + 1).is_none_or(|next| next.starts_with("--")));
+    if print.is_none() && !exec {
+        return Ok(());
+    }
+    let text = io::read_to_string(io::stdin())?;
+    if text.is_empty() {
+        eprintln!("fake cli: empty input");
+        std::process::exit(97);
+    }
+    match print {
+        Some(at) => argv.insert(at + 1, text),
+        None => {
+            argv.pop();
+            argv.push(text);
+        }
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let exe = std::env::current_exe()?;
     let config: Value = serde_json::from_slice(&fs::read(exe.with_extension("json"))?)?;
@@ -299,7 +327,8 @@ fn main() -> Result<()> {
         gate.lock_shared()?;
         return Ok(());
     }
-    let argv: Vec<_> = std::env::args().skip(1).collect();
+    let mut argv: Vec<_> = std::env::args().skip(1).collect();
+    take_piped_text(&mut argv)?;
     let mut record = json!({"argv":argv,"stdin":[],"mcpConfigs":[]});
     if provider == "probe" {
         provider = if argv.iter().any(|arg| arg == "acp") {

@@ -1234,7 +1234,7 @@ async fn run_handoff_or_review(
         ) {
             return Err(DbError::Conflict {
                 code: crate::providers::CAPABILITY_UNAVAILABLE_CODE,
-                message: crate::providers::agy_read_only_unavailable_message(),
+                message: crate::providers::AGY_READ_ONLY_UNAVAILABLE_MESSAGE.to_string(),
             });
         }
         let write_targets = crate::policy_shadow::resolve_session_body_write_targets_on_db(
@@ -1557,7 +1557,7 @@ async fn run_handoff_or_review(
         ) {
             return Err(DbError::Conflict {
                 code: crate::providers::CAPABILITY_UNAVAILABLE_CODE,
-                message: crate::providers::agy_read_only_unavailable_message(),
+                message: crate::providers::AGY_READ_ONLY_UNAVAILABLE_MESSAGE.to_string(),
             });
         }
         let derived_attended = derived_autonomy.attended;
@@ -2241,14 +2241,8 @@ async fn run_get_checkpoints(
 }
 
 fn restore_is_read_only(db: &DeskDb, data_dir: &Path, session: &SessionRecord) -> bool {
-    matches!(
-        session
-            .forked_from
-            .as_ref()
-            .and_then(|source| source.get("kind"))
-            .and_then(Value::as_str),
-        Some("review" | "side_chat")
-    ) || af_desk_db::normalize_autonomy_level(Some(&session.autonomy)) == Some("read_only")
+    af_desk_db::models::is_read_only_chat(session.forked_from.as_ref())
+        || af_desk_db::normalize_autonomy_level(Some(&session.autonomy)) == Some("read_only")
         || crate::policy_shadow::evaluate_session_autonomy_on_db(
             db,
             &af_desk_db::read_settings_json(data_dir),

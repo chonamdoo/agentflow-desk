@@ -1,4 +1,4 @@
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { type QueryClient, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -14,7 +14,7 @@ import {
   listBotMemory,
   updateBotMemoryNote,
 } from "./dashboard-memory-api";
-import type { BotMemoryNote, BotMemoryPack } from "./dashboard-memory-schemas";
+import type { BotMemoryList, BotMemoryNote, BotMemoryPack } from "./dashboard-memory-schemas";
 
 export interface BotMemoryFallbackNote {
   readonly noteId: string;
@@ -31,8 +31,34 @@ export interface BotMemoryPanelProps {
   readonly onMemoryChanged?: () => void;
 }
 
-function botMemoryQueryKey(botId: string, includeInactive: boolean) {
-  return ["bot-memory", botId, includeInactive] as const;
+const botMemoryQueryPrefix = (botId: string) => ["bot-memory", botId] as const;
+
+export async function syncRemoteBotMemory(
+  queryClient: QueryClient,
+  botId: string,
+  removedNoteIds: ReadonlySet<string>,
+) {
+  const queryKey = botMemoryQueryPrefix(botId);
+  await queryClient.cancelQueries({ queryKey });
+  if (removedNoteIds.size > 0) {
+    queryClient.setQueriesData<BotMemoryList>(
+      {
+        queryKey,
+        predicate: (query) =>
+          query.queryKey.length === queryKey.length + 1 &&
+          typeof query.queryKey[queryKey.length] === "boolean",
+      },
+      (data) =>
+        data
+          ? {
+              ...data,
+              notes: data.notes.filter((note) => !removedNoteIds.has(note.noteId)),
+              items: data.items.filter((note) => !removedNoteIds.has(note.noteId)),
+            }
+          : data,
+    );
+  }
+  await queryClient.invalidateQueries({ queryKey });
 }
 
 function statusToneForMemory(status: string): ToneKey {
@@ -66,7 +92,7 @@ export function BotMemoryPanel({
   const [pack, setPack] = useState<BotMemoryPack | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
-  const queryKey = botMemoryQueryKey(botId, includeInactive);
+  const queryKey = [...botMemoryQueryPrefix(botId), includeInactive] as const;
 
   const memoryQuery = useQuery({
     queryKey,
@@ -76,7 +102,7 @@ export function BotMemoryPanel({
   });
 
   const invalidate = async () => {
-    await queryClient.invalidateQueries({ queryKey: ["bot-memory", botId] });
+    await queryClient.invalidateQueries({ queryKey: botMemoryQueryPrefix(botId) });
     onMemoryChanged?.();
   };
 
@@ -117,7 +143,7 @@ export function BotMemoryPanel({
       if (err instanceof BotDashboardMemoryError && err.isConflict) {
         setConflictNoteId(noteId);
         setNotice(t("bots.memory.conflict"));
-        await queryClient.invalidateQueries({ queryKey: ["bot-memory", botId] });
+        await queryClient.invalidateQueries({ queryKey: botMemoryQueryPrefix(botId) });
         return;
       }
       setNotice(err instanceof Error ? err.message : String(err));
@@ -140,7 +166,7 @@ export function BotMemoryPanel({
     onError: async (err) => {
       if (err instanceof BotDashboardMemoryError && err.isConflict) {
         setNotice(t("bots.memory.conflict"));
-        await queryClient.invalidateQueries({ queryKey: ["bot-memory", botId] });
+        await queryClient.invalidateQueries({ queryKey: botMemoryQueryPrefix(botId) });
         return;
       }
       setNotice(err instanceof Error ? err.message : String(err));
@@ -158,7 +184,7 @@ export function BotMemoryPanel({
       setConfirmForgetId(null);
       if (err instanceof BotDashboardMemoryError && err.isConflict) {
         setNotice(t("bots.memory.conflict"));
-        await queryClient.invalidateQueries({ queryKey: ["bot-memory", botId] });
+        await queryClient.invalidateQueries({ queryKey: botMemoryQueryPrefix(botId) });
         return;
       }
       setNotice(err instanceof Error ? err.message : String(err));
@@ -414,7 +440,10 @@ export function BotMemoryPanel({
                       )}
                       <p className="whitespace-pre-wrap text-2xs text-foreground">{note.body}</p>
                       <div className="font-mono text-3xs text-muted-foreground">
-                        {note.provenance}
+                        {t("bots.memory.origin", {
+                          provenance: note.provenance,
+                          status: note.status,
+                        })}
                         {note.expiresAt ? ` · exp:${note.expiresAt}` : ""}
                       </div>
                       {!readOnly && (
@@ -496,7 +525,7 @@ export function BotMemoryPanel({
                 <ToneBadge tone={statusToneForMemory(note.status)}>{note.status}</ToneBadge>
               </div>
               <div className="font-mono text-3xs text-muted-foreground">
-                {note.provenance}
+                {t("bots.memory.origin", { provenance: note.provenance, status: note.status })}
                 {note.expiresAt ? ` · exp:${note.expiresAt}` : ""}
               </div>
             </li>
