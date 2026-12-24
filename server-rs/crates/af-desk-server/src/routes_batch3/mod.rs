@@ -334,6 +334,29 @@ impl Batch3State {
         }
     }
 
+    pub fn rebind_active_account_turn(
+        &self,
+        provider: &str,
+        session_id: &str,
+        turn_id: &str,
+        account_id: Option<&str>,
+    ) {
+        let turns = self
+            .active_turns
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if turns
+            .get(session_id)
+            .is_none_or(|handle| handle.turn_id != turn_id)
+        {
+            return;
+        }
+        self.unregister_active_account_turn(session_id);
+        if let Some(account_id) = account_id {
+            self.register_active_account_turn(provider, session_id, account_id);
+        }
+    }
+
     pub fn unregister_active_account_turn_if_idle(&self, session_id: &str) {
         let has_active = self
             .active_turns
