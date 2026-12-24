@@ -66,6 +66,16 @@ mutate() {
                     inner.push("--permission-mode".to_string());
                     inner.push("dontAsk".to_string());' 'TurnPermissionPolicy::UnattendedReject => {
                     inner.push("--dangerously-skip-permissions".to_string());' ;;
+        account-allowlist) replace "$policy" '&& entry.account.trim() == account' '&& !account.is_empty()' ;;
+        pinned-model-provider) replace "$policy" '                if let Err(reason) =
+                    provider_decision(&model_input.provider, &input.disabled_providers)
+                {
+                    return PolicyDecision::Deny(reason);
+                }' '                let _ = provider_decision(&model_input.provider, &input.disabled_providers);' ;;
+        pinned-model) replace "$policy" '                    Err(reason) => return PolicyDecision::Deny(reason),' '                    Err(_) => None,' ;;
+        resolution-failed) replace "$policy" '    input.resolution_failed
+        || input' '    false
+        || input' ;;
         approval) replace "$policy" 'policy_scalars::approval_advances(!approved)' 'policy_scalars::approval_advances(approved && !approved)' ;;
         *) return 2 ;;
     esac
@@ -164,6 +174,10 @@ disabled-provider G05 r11-pinned r11-provider-disabled-status json '/disabled' g
 room-estop G06 r11-room r11-room-start (room terminal status 'COMPLETED' != 'ESTOPPED'|db 'events' expected <= 2, got)
 mobile-release G07 r11-guard r11-mobile-release status 200 != 403
 unattended-argv G08 j07 j7-dc2-1sub-manual-triangulate (bypassFlags .*--dangerously-skip-permissions|missing flag.*dontAsk)
+account-allowlist P r11-account r11-account-denied json '/allowed' got true
+resolution-failed P r11-guard r11-protected-resolution-failed json '/allowed' got true
+pinned-model-provider P r11-pinned r11-pinned-disabled status 200 != 409
+pinned-model P r11-pinned r11-pinned-model status 200 != 409
 approval P r09 r9-reject-run-1 json '/workflowRun/status' got
 MATRIX
 
