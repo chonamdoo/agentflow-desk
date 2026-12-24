@@ -460,9 +460,25 @@ data class AfProjectStateDto(
 )
 
 @Serializable
+data class AfAttachBlockedDto(
+    val project: String? = null,
+    val card: String? = null,
+    val run: String? = null,
+    val code: String? = null,
+    val until: String? = null,
+    val count: Int? = null,
+)
+
+@Serializable
+data class AfAttachDto(
+    val blocked: List<AfAttachBlockedDto> = emptyList(),
+)
+
+@Serializable
 data class AfStateDto(
     val projects: List<AfProjectStateDto> = emptyList(),
     val runs: List<AfRunDto> = emptyList(),
+    val attach: AfAttachDto? = null,
 )
 
 @Serializable
