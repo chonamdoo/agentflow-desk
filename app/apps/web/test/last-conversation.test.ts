@@ -101,6 +101,22 @@ describe("the last conversation", () => {
     expect(visit({ pathname: "/inbox" })).toBe(last);
   });
 
+  it("neither remembers nor reopens a split work task's conversation", () => {
+    const task = session("a-task", "a", 55, {
+      role: "worker",
+      purpose: "work_task",
+      parentSessionId: "a-pm",
+    });
+    const last = { projectId: "a", sessionId: "a1" };
+    expect(visitedConversation({ pathname: "/sessions/a-task", session: task, last })).toBe(last);
+    expect(
+      lastConversationTarget(
+        { projects: [project("a")], sessions: [session("a1", "a", 10), task] },
+        { projectId: "a", sessionId: "a-task" },
+      ),
+    ).toEqual({ kind: "session", sessionId: "a1" });
+  });
+
   it("drops a damaged saved value", () => {
     expect(parseLastConversation({ projectId: 3 })).toBeNull();
     expect(parseLastConversation("a")).toBeNull();

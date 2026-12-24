@@ -1,4 +1,10 @@
-import { isSideChatSession, type Project, type Session, type Snapshot } from "@codeden/contracts";
+import {
+  isSideChatSession,
+  isWorkTaskSession,
+  type Project,
+  type Session,
+  type Snapshot,
+} from "@codeden/contracts";
 
 export interface LastConversation {
   readonly projectId: string;
@@ -16,7 +22,8 @@ function isProjectConversation(session: Session): boolean {
     !session.archivedAt &&
     Boolean(session.projectId) &&
     session.role !== "orchestrator" &&
-    !isSideChatSession(session)
+    !isSideChatSession(session) &&
+    !isWorkTaskSession(session)
   );
 }
 
