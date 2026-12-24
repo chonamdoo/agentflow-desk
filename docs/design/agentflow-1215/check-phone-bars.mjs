@@ -80,6 +80,11 @@ async function relink(page, device, id, name) {
   await field.fill("복사할 글");
   assert.equal(await field.inputValue(), "복사할 글", name);
   assert.equal(await blocked.isDisabled(), true, `${name} still blocked after typing`);
+  for (const key of ["Control+Enter", "Meta+Enter"]) {
+    await field.press(key);
+    assert.equal(await field.inputValue(), "복사할 글", `${name} ${key} keeps the draft`);
+    assert.equal(await frame.locator("#root").getByText("복사할 글", { exact: true }).count(), 0, `${name} ${key} sends nothing`);
+  }
 }
 
 try {
