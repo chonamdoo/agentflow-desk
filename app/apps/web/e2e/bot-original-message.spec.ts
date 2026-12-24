@@ -1,9 +1,9 @@
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { type CDPSession, expect, type Page, test } from "@playwright/test";
+import { expect, type Page, test } from "@playwright/test";
 import { discoveredModel, withClaudeDiscovery } from "./support/claude-discovery";
-import { startE2eServer } from "./support/server";
+import { type ProxiedServer, startProxiedServer } from "./support/proxied-server";
 
 const QUOTE = "keep canary rollout under ten percent";
 const ORIGINAL_ID = "owner-original";
@@ -11,7 +11,7 @@ const CONVERSATION_ID = "conv-original";
 const PAGE_SIZE = 50;
 
 type Seeded = {
-  readonly server: Awaited<ReturnType<typeof startE2eServer>>;
+  readonly server: ProxiedServer;
   readonly call: (method: string, path: string, data: object) => Promise<unknown>;
   readonly remove: (where: string) => void;
 };
@@ -30,7 +30,7 @@ async function withCitedMessage(
   options: { readonly total: number; readonly originalSeq: number },
   body: (seeded: Seeded) => Promise<void>,
 ) {
-  const server = await startE2eServer({
+  const server = await startProxiedServer({
     env: (base, env) => {
       const provider = join(base, "live-answer");
       const usage = { inputTokens: 1, outputTokens: 1, contextWindow: 200_000 };
@@ -168,21 +168,27 @@ async function switchTo(page: Page, botId: string) {
   );
 }
 
-async function holdOlderPages(page: Page) {
-  const cdp: CDPSession = await page.context().newCDPSession(page);
-  const held: { readonly id: string; readonly url: string }[] = [];
-  cdp.on("Fetch.requestPaused", ({ requestId, request }) => {
-    held.push({ id: requestId, url: request.url });
+async function holdOlderPages(page: Page, server: ProxiedServer) {
+  const cdp = await page.context().newCDPSession(page);
+  await cdp.send("Network.enable");
+  await cdp.send("Network.setCacheDisabled", { cacheDisabled: true });
+  const held: { readonly url: string; readonly resume: () => void }[] = [];
+  const stopHolding = server.onPageRequest(/^\/api\/bots\//, async ({ url, searchParams }) => {
+    if (!searchParams.has("beforeSeq")) return undefined;
+    const resumed = Promise.withResolvers<void>();
+    held.push({ url, resume: resumed.resolve });
+    await resumed.promise;
+    return undefined;
   });
-  await cdp.send("Fetch.enable", { patterns: [{ urlPattern: "*beforeSeq=*" }] });
   return {
     held,
-    release: () => cdp.send("Fetch.disable"),
-    releaseBot: async (botId: string) => {
-      for (const { id, url } of held) {
-        if (url.includes(`/bots/${botId}/`)) {
-          await cdp.send("Fetch.continueRequest", { requestId: id });
-        }
+    release: () => {
+      stopHolding();
+      for (const { resume } of held) resume();
+    },
+    releaseBot: (botId: string) => {
+      for (const { url, resume } of held) {
+        if (url.includes(`/bots/${botId}/`)) resume();
       }
     },
   };
@@ -320,7 +326,7 @@ test("a search left behind by a bot change stops and does not disturb a new one"
     async ({ server, call, remove }) => {
       const olderPages = countOlderPages(page);
       const quote = await openCard(page, server);
-      const { held, release } = await holdOlderPages(page);
+      const { held, release } = await holdOlderPages(page, server);
       await quote.click();
       await expect.poll(() => held.length).toBe(1);
       await switchTo(page, "other");
@@ -330,7 +336,7 @@ test("a search left behind by a bot change stops and does not disturb a new one"
       const finished = page.waitForEvent("requestfinished", (request) =>
         request.url().includes("beforeSeq="),
       );
-      await release();
+      release();
       expect((await (await finished).response())?.status()).toBe(200);
       await call("PATCH", "/bots/other", { displayName: "other settled" });
       await expect(page.getByText("other settled").first()).toBeVisible();
@@ -338,14 +344,14 @@ test("a search left behind by a bot change stops and does not disturb a new one"
       await expect(original(page)).toHaveCount(0);
       await expect(notice(page)).toHaveText("");
 
-      const again = await holdOlderPages(page);
+      const again = await holdOlderPages(page, server);
       await quoteIn(page).click();
       await expect.poll(() => again.held.length).toBe(1);
       await switchTo(page, "other");
       await switchTo(page, "cite");
       await quoteIn(page).click();
       await expect.poll(() => again.held.length).toBe(2);
-      await again.release();
+      again.release();
       await expect(original(page)).toBeInViewport({ timeout: 20_000 });
       await expect(original(page)).toBeFocused();
       await expect(notice(page)).toHaveText("");
@@ -357,11 +363,11 @@ test("a press joins an older page that is already loading", async ({ page }) => 
   await withCitedMessage(page, { total: 130, originalSeq: 2 }, async ({ server }) => {
     const olderPages = countOlderPages(page);
     const quote = await openCard(page, server);
-    const { held, release } = await holdOlderPages(page);
+    const { held, release } = await holdOlderPages(page, server);
     await page.getByTestId("bot-chat-load-older-btn").click();
     await expect.poll(() => held.length).toBe(1);
     await quote.click();
-    await release();
+    release();
     await expect(original(page)).toBeInViewport({ timeout: 10_000 });
     await expect(notice(page)).toHaveText("");
     expect(olderPages).toHaveLength(2);
@@ -372,7 +378,7 @@ test("a press joins an older page that is already loading", async ({ page }) => 
 test("a press does not wait for an older page of another bot", async ({ page }) => {
   await withCitedMessage(page, { total: 100, originalSeq: 2 }, async ({ server }) => {
     await openCard(page, server);
-    const { held, releaseBot } = await holdOlderPages(page);
+    const { held, releaseBot } = await holdOlderPages(page, server);
     const loadOlder = page.getByTestId("bot-chat-load-older-btn");
     const heldFor = (botId: string) =>
       held.filter(({ url }) => url.includes(`/bots/${botId}/`)).length;
@@ -384,7 +390,7 @@ test("a press does not wait for an older page of another bot", async ({ page }) 
     await switchTo(page, "cite");
     await quoteIn(page).click();
     await expect.poll(() => heldFor("cite")).toBe(2);
-    await releaseBot("cite");
+    releaseBot("cite");
     await expect(original(page)).toBeInViewport({ timeout: 10_000 });
     await expect(original(page)).toBeFocused();
     await expect(notice(page)).toHaveText("");

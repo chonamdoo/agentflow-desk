@@ -240,7 +240,7 @@ export function RecentColumn({
               {w.title}
             </span>
             <span className={cn("ml-auto shrink-0 text-3xs", s.cls)}>
-              {STAGE_LABEL[w.stage].label.toLowerCase()} · {ago(w.updatedAt)}
+              {STAGE_LABEL[w.stage].label.toLowerCase()} · {ago(w.updatedAt, "en")}
             </span>
           </>
         );

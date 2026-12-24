@@ -3,13 +3,13 @@ import { join } from "node:path";
 import { FactorySpendToday } from "@codeden/contracts";
 import { expect, test } from "@playwright/test";
 import { openFactoryProject, startFactoryServer } from "./support/factory-server";
-import type { E2eServer } from "./support/server";
+import { type ProxiedServer, proxyServer } from "./support/proxied-server";
 
-let server: E2eServer;
+let server: ProxiedServer;
 
 test.beforeAll(async () => {
   test.setTimeout(120_000);
-  server = await startFactoryServer();
+  server = await proxyServer(await startFactoryServer());
 });
 
 test.afterAll(async () => {
@@ -93,15 +93,14 @@ test("renders real factory costs and distinguishes a synthetic null from unverif
 
     await test.step("synthetic null response reaches the same view without changing persisted spend", async () => {
       let injected = 0;
-      const target = `${api}/factory`;
-      await page.route(target, async (route) => {
-        const response = await route.fetch();
-        expect(response.status()).toBe(200);
-        const payload = await response.json();
+      const restoreSpend = server.onPageRequest(`/api/projects/${id}/factory`, async (ctx) => {
+        const { status, headers, json } = await ctx.forward();
+        expect(status).toBe(200);
+        const payload = json<{ loop: { loop: { spendToday: number | null } } }>();
         expect(payload.loop.loop.spendToday).toBe(12.5);
         payload.loop.loop.spendToday = null;
         injected++;
-        await route.fulfill({ response, json: payload });
+        return { status, headers, json: payload };
       });
       try {
         await page.reload();
@@ -110,7 +109,7 @@ test("renders real factory costs and distinguishes a synthetic null from unverif
         await expect(spendStat).toContainText("of $25");
         expect(injected).toBeGreaterThan(0);
       } finally {
-        await page.unroute(target);
+        restoreSpend();
       }
       await checkCost(12.5);
     });

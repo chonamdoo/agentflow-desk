@@ -73,14 +73,14 @@ async function expectHomeTargetAboveComposer(page: Page) {
   const pickerBox = await readableBox(picker);
   const selectBox = await touchBox(select);
   expect(pickerBox.bottom).toBeLessThanOrEqual(frame.top);
-  expect(pickerBox.left).toBeGreaterThanOrEqual(frame.left);
-  expect(pickerBox.right).toBeLessThanOrEqual(frame.right);
+  await expect(page.locator(".message-dock").getByTestId("home-project-target-picker")).toHaveCount(
+    0,
+  );
   expect(selectBox.bottom).toBeLessThanOrEqual(frame.top);
   if ((await picker.getAttribute("data-selected")) === "true") {
     const clearBox = await touchBox(page.getByTestId("home-project-target-clear"));
     expect(clearBox.bottom).toBeLessThanOrEqual(frame.top);
     expect(clearBox.left).toBeGreaterThanOrEqual(selectBox.right);
-    expect(clearBox.right).toBeLessThanOrEqual(frame.right);
   }
   return { frame, pickerBox, selectBox };
 }
@@ -148,8 +148,8 @@ async function expectRoomControls(page: Page) {
   }
   await expect(submit).toBeEnabled();
   try {
-    const [audience, attach, target, send] = await Promise.all([
-      readableBox(page.getByTestId("room-audience-pill").locator("span")),
+    await expect(form.getByTestId("room-audience")).toHaveCount(0);
+    const [attach, target, send] = await Promise.all([
       touchBox(page.getByTestId("room-attach-btn")),
       touchBox(reply),
       touchBox(submit),
@@ -157,13 +157,7 @@ async function expectRoomControls(page: Page) {
     await readableBox(reply.locator("span"));
     expect(attach.right).toBeLessThanOrEqual(target.left);
     expect(target.right).toBeLessThanOrEqual(send.left);
-    if (page.viewportSize()!.width <= 390) {
-      expect(audience.bottom).toBeLessThanOrEqual(attach.top);
-    } else {
-      expect(audience.left).toBeGreaterThanOrEqual(attach.right);
-      expect(audience.right).toBeLessThanOrEqual(target.left);
-    }
-    return { audience, attach, target, send };
+    return { attach, target, send };
   } finally {
     if (wasEmpty) {
       await input.fill(initialValue);
@@ -366,14 +360,14 @@ for (const displayName of ["Discovered Claude", "Lite"]) {
         content: "상태",
       });
       await page.goto(server.launchUrl);
-      for (const path of ["/", `/projects/${project.id}`]) {
+      for (const path of ["/home", `/projects/${project.id}`]) {
         await page.goto(server.url + path);
         const tools = page.locator(".message-tools");
         const model = tools.locator('[data-composer-picker="model"]');
         await expect(model).toHaveCount(1);
         await expect(model).toHaveAccessibleName(new RegExp(displayName));
         const body = page.locator(".message-body");
-        if (path !== "/") {
+        if (path !== "/home") {
           await body.fill("/pm");
           await expect(page.getByTestId("home-project-target-picker")).toHaveCount(0);
           await body.fill("/project");
@@ -395,7 +389,7 @@ for (const displayName of ["Discovered Claude", "Lite"]) {
           const send = await readableBox(tools.getByRole("button", { name: /^(Send|전송)$/ }));
           expect(trigger.right).toBeLessThanOrEqual(mic.left);
           expect(mic.right).toBeLessThanOrEqual(send.left);
-          const capture = displayName === "Discovered Claude" && path === "/";
+          const capture = displayName === "Discovered Claude" && path === "/home";
           await expect(page.getByTestId("home-project-target-picker")).toHaveCount(0);
           if (capture) {
             await page.locator(".message-dock").screenshot({
@@ -456,7 +450,7 @@ for (const displayName of ["Discovered Claude", "Lite"]) {
             await page.keyboard.press("Escape");
             await expect(hint).toHaveCount(0);
           }
-          if (path !== "/") {
+          if (path !== "/home") {
             await expect(
               page
                 .getByRole("main")
@@ -599,7 +593,7 @@ test("#1042 short project screen keeps file and slash suggestions reachable", as
   }
 });
 
-test("#2377 short home screen tightens the suggestion menu above the target row", async ({
+test("#2377 short home screen keeps the suggestion menu on screen with the target above the chat", async ({
   page,
 }, info) => {
   const server = await startE2eServer({ pinPath: true, env: withClaudeDiscovery });
@@ -610,24 +604,21 @@ test("#2377 short home screen tightens the suggestion menu above the target row"
     });
     await page.goto(server.launchUrl);
     await page.setViewportSize({ width: 320, height: 541 });
-    await page.goto(`${server.url}/`);
+    await page.goto(`${server.url}/home`);
     const composer = page.locator(".voice-composer");
     const field = composer.locator(".message-body");
     await field.fill("/pm");
     await page.getByTestId("home-project-target-select").selectOption(project.id);
     await expect(field).toHaveValue("");
-    await expect(composer.locator(".message-above")).toBeVisible();
+    await expect(page.getByTestId("home-target-bar")).toBeVisible();
+    await expect(composer.getByTestId("home-project-target-select")).toHaveCount(0);
     await field.fill("/");
     const menu = composer.locator(".candidate-menu");
-    const title = menu.locator(".candidate-title");
     await expect(menu).toBeVisible();
-    for (const [height, margin, padding] of [
-      [541, "8px", "6px"],
-      [410, "2px", "2px"],
-    ] as const) {
+    for (const height of [541, 410]) {
       await page.setViewportSize({ width: 320, height });
-      await expect(menu).toHaveCSS("margin-bottom", margin);
-      await expect(title).toHaveCSS("padding-top", padding);
+      await expect(menu).toBeInViewport({ ratio: 1 });
+      await expect(field).toBeInViewport({ ratio: 1 });
       await page.screenshot({
         path: info.outputPath(`home-menu-${height}.png`),
         animations: "disabled",
@@ -761,7 +752,7 @@ for (const theme of ["dark", "light"] as const) {
 
       await test.step("neutral Home shows 3 cards and produces 0 writes", async () => {
         await page.setViewportSize({ width: 1280, height: 800 });
-        await page.goto(`${server.url}/`);
+        await page.goto(`${server.url}/home`);
         await expect(page.getByTestId("home-d-guide")).toBeVisible();
         await expect
           .poll(() => page.locator("html").evaluate((el) => el.classList.contains("dark")))
@@ -1080,19 +1071,19 @@ for (const theme of ["dark", "light"] as const) {
         await page.setViewportSize({ width: 1440, height: 900 });
       });
 
-      await test.step("group room renders audience and reply target pills without writes", async () => {
+      await test.step("group room shows the audience in its header and the reply target in the composer without writes", async () => {
         await openConversation(
           page,
           `${server.url}/bots?room=room-release-check`,
           "room:room-release-check",
         );
-        const audiencePill = page.getByTestId("room-audience-pill");
+        const audience = page.getByTestId("room-audience");
         const replyTargetPill = page.getByTestId("room-reply-target-pill");
-        await expect(audiencePill).toBeVisible();
+        await expect(audience).toBeVisible();
         await expect(replyTargetPill).toBeVisible();
-        await expect(audiencePill).toContainText("공개:");
-        await expect(audiencePill).toContainText("릴리즈 리더");
-        await expect(audiencePill).toContainText("품질 점검");
+        await expect(audience).toContainText("공개:");
+        await expect(audience).toContainText("릴리즈 리더");
+        await expect(audience).toContainText("품질 점검");
         await expect(replyTargetPill).toContainText("답장:");
         const measure = async () => {
           const controls = await expectRoomControls(page);
@@ -1226,7 +1217,9 @@ for (const theme of ["dark", "light"] as const) {
 
       await test.step("new conversation shows the same permission in the menu and trigger", async () => {
         await page.goto(`${server.url}/projects/${project.id}/new`);
-        const name = page.getByTestId("new-session-project-name");
+        const name = page.locator(
+          '[data-testid="new-session-project-name"], header[data-project-id] [data-testid="project-title-menu"]',
+        );
         await expect(name).toContainText(project.name);
         const tools = page.locator(".message-tools");
         const inputTools = tools.getByRole("button", { name: /^(입력 도구|Input tools)$/ });
@@ -1260,7 +1253,7 @@ for (const theme of ["dark", "light"] as const) {
       });
 
       await test.step("home routes to the selected PM, with durable proof and working links", async () => {
-        await page.goto(`${server.url}/`);
+        await page.goto(`${server.url}/home`);
         const message = page.getByLabel("메시지", { exact: true });
         const remove = page.getByRole("button", { name: "Remove note.png" });
         await expect(remove).toBeVisible();
@@ -1324,7 +1317,7 @@ for (const theme of ["dark", "light"] as const) {
         await expect(page.getByText(content, { exact: true }).first()).toBeVisible();
       });
       await test.step("Home sends one selected mention to that bot only", async () => {
-        await page.goto(`${server.url}/`);
+        await page.goto(`${server.url}/home`);
         await resize({ width: 360, height: 740 });
         const field = page.getByLabel("메시지", { exact: true });
         await expect(field).toHaveValue("");
