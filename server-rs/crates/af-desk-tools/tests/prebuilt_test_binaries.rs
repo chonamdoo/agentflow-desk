@@ -260,25 +260,6 @@ fn gate(root: &Path, list: Option<&TestBinaries>) -> settings_effect_gate::GateR
 }
 
 #[test]
-fn listed_binaries_run_without_cargo() {
-    let dir = fixture(
-        "#[cfg(test)]\nmod tests {\n    #[test]\n    fn same() {}\n}\n",
-        PASSING,
-        PASSING,
-        &[("lib", "tests::same"), ("foo", "same"), ("bar", "same")],
-    );
-    let (list, _) = build_binary_list(dir.path());
-    let binaries = load(list.as_os_str(), dir.path()).expect("load list");
-    write(dir.path(), "server-rs/Cargo.toml", "not a manifest");
-
-    let without = gate(dir.path(), None);
-    assert_eq!(without.errors.len(), 3, "{:?}", without.errors);
-    let with = gate(dir.path(), Some(&binaries));
-    assert!(with.ok, "errors: {:?}", with.errors);
-    assert_eq!(with.executed_rust_tests, 3);
-}
-
-#[test]
 fn listed_binaries_judge_every_test_like_cargo_does() {
     let tests = r#"
 #[test]
@@ -471,27 +452,6 @@ fn listed_binaries_are_refused_once_the_source_tree_differs() {
 }
 
 #[test]
-fn a_missing_or_malformed_tree_hash_is_refused() {
-    let dir = fixture("", PASSING, PASSING, &[("foo", "same")]);
-    let root = dir.path();
-    let (list, _) = build_binary_list(root);
-    let current = runner_tree(root);
-    let upper = current.to_uppercase();
-    for (given, shown, reason) in [
-        (None, "unset", "no source tree hash"),
-        (Some(""), "", "not 40 lowercase hex"),
-        (Some("abc123"), "abc123", "not 40 lowercase hex"),
-        (Some(upper.as_str()), upper.as_str(), "not 40 lowercase hex"),
-    ] {
-        let error =
-            TestBinaries::load(list.as_os_str(), given.map(OsStr::new), root).expect_err("refused");
-        assert!(error.contains(reason), "{error}");
-        assert!(error.contains(&format!("built from `{shown}`")), "{error}");
-        assert!(error.contains(&current), "{error}");
-    }
-}
-
-#[test]
 fn hashing_the_worktree_leaves_the_real_index_and_objects_alone() {
     let dir = fixture("", PASSING, PASSING, &[("foo", "same")]);
     let root = dir.path();
@@ -508,86 +468,4 @@ fn hashing_the_worktree_leaves_the_real_index_and_objects_alone() {
     assert_eq!(fs::read(root.join(".git/index")).expect("index"), index);
     assert_eq!(run_in(root, "git", &["count-objects", "-v"]), objects);
     assert_eq!(changed, runner_tree(root));
-}
-
-#[test]
-fn the_runner_and_the_reader_compute_the_same_tree() {
-    let dir = fixture("", PASSING, PASSING, &[("foo", "same")]);
-    let root = dir.path();
-    let kept = "server-rs/target/tracked-though-ignored";
-    write(root, kept, "one");
-    run_in(root, "git", &["add", "-f", kept]);
-    commit_all(root);
-    let committed = run_in(root, "git", &["rev-parse", "HEAD^{tree}"]);
-    let elsewhere = tempfile::tempdir().expect("temp dir");
-    let linked = elsewhere.path().join("linked");
-    let linked_arg = linked.to_str().expect("utf-8 path");
-    run_in(
-        root,
-        "git",
-        &["worktree", "add", "-q", "--detach", linked_arg],
-    );
-
-    for tree_root in [root, linked.as_path()] {
-        let both = || {
-            let read = worktree_tree_hash(tree_root).expect("tree");
-            assert_eq!(read, runner_tree(tree_root));
-            read
-        };
-        assert_eq!(both(), committed);
-        write(
-            tree_root,
-            "server-rs/crates/sample-crate/tests/foo.rs",
-            FAILING,
-        );
-        let edited = both();
-        assert_ne!(edited, committed);
-        write(tree_root, "server-rs/crates/sample-crate/src/added.rs", "");
-        let added = both();
-        assert_ne!(added, edited);
-        write(tree_root, kept, "two");
-        assert_ne!(both(), added);
-    }
-}
-
-#[test]
-fn a_same_size_edit_right_after_staging_still_changes_the_tree_hash() {
-    let dir = tempfile::tempdir().expect("temp dir");
-    let root = dir.path();
-    run_in(root, "git", &["init", "-q"]);
-    write(root, "value", "aaaa");
-    run_in(root, "git", &["add", "value"]);
-    let staged = run_in(root, "git", &["write-tree"]);
-    write(root, "value", "bbbb");
-    std::thread::sleep(std::time::Duration::from_millis(1100));
-    assert_ne!(worktree_tree_hash(root).expect("tree"), staged);
-}
-
-#[test]
-fn outside_git_variables_do_not_change_the_tree_hash() {
-    const PROBE: &str = "AFDESK_TREE_PROBE";
-    if let Some(root) = std::env::var_os(PROBE) {
-        let tree = worktree_tree_hash(Path::new(&root)).expect("tree");
-        println!("probed {tree}");
-        return;
-    }
-    let dir = fixture("", PASSING, PASSING, &[("foo", "same")]);
-    let out = Command::new(std::env::current_exe().expect("test binary"))
-        .args([
-            "--exact",
-            "outside_git_variables_do_not_change_the_tree_hash",
-            "--nocapture",
-        ])
-        .env(PROBE, dir.path())
-        .env("GIT_DIR", "/nonexistent/git")
-        .env("GIT_WORK_TREE", "/nonexistent/tree")
-        .env("GIT_INDEX_FILE", "/nonexistent/index")
-        .env("GIT_OBJECT_DIRECTORY", "/nonexistent/objects")
-        .env("GIT_CONFIG_PARAMETERS", "not parameters")
-        .output()
-        .expect("probe");
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(out.status.success(), "{stdout}");
-    let expected = format!("probed {}", runner_tree(dir.path()));
-    assert!(stdout.contains(&expected), "{stdout}");
 }

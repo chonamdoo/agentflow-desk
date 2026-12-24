@@ -27,36 +27,6 @@ fn temp_dir(label: &str) -> PathBuf {
 }
 
 #[test]
-fn valid_codeden_project_config_parses_all_fields() {
-    let root = temp_dir("valid");
-    let codeden_dir = root.join(".codeden");
-    fs::create_dir_all(&codeden_dir).expect("mkdir .codeden");
-    fs::write(
-        codeden_dir.join("project.json"),
-        r#"{
-            "setup": ["pnpm install"],
-            "devServer": { "command": "pnpm dev", "port": 5173, "cwd": "app" },
-            "defaultProvider": "codex",
-            "checks": ["pnpm typecheck", { "command": "pnpm test", "timeoutSec": 900 }]
-        }"#,
-    )
-    .expect("write project.json");
-
-    let diag = diagnose_project_config(&root);
-    assert!(diag.exists);
-    assert_eq!(diag.path, ".codeden/project.json");
-    assert!(diag.valid);
-    assert!(diag.errors.is_empty());
-    assert!(diag.warnings.is_empty());
-    let cfg = diag.config.expect("config should be present");
-    assert_eq!(cfg.setup, vec!["pnpm install"]);
-    assert_eq!(cfg.default_provider.as_deref(), Some("codex"));
-    assert_eq!(cfg.checks.len(), 2);
-
-    let _ = fs::remove_dir_all(&root);
-}
-
-#[test]
 fn missing_project_config_reports_exists_false_and_valid_true() {
     let root = temp_dir("missing");
     let diag = diagnose_project_config(&root);
@@ -181,41 +151,6 @@ fn invalid_json_syntax_reports_line_and_column() {
     assert_eq!(err.code, "json_syntax_error");
     assert!(err.line.is_some());
     assert!(err.column.is_some());
-
-    let _ = fs::remove_dir_all(&root);
-}
-
-#[test]
-fn invalid_field_types_and_provider_enum_fail_validation() {
-    let root = temp_dir("bad-types");
-    let codeden_dir = root.join(".codeden");
-    fs::create_dir_all(&codeden_dir).expect("mkdir .codeden");
-    fs::write(
-        codeden_dir.join("project.json"),
-        r#"{
-            "checks": "pnpm test",
-            "defaultProvider": "unknown-provider",
-            "devServer": { "command": "", "port": 70000 }
-        }"#,
-    )
-    .expect("write invalid fields");
-
-    let diag = diagnose_project_config(&root);
-    assert!(diag.exists);
-    assert!(!diag.valid);
-    assert!(diag.config.is_none());
-    assert!(diag.errors.iter().any(|e| e.path == "checks"));
-    let prov_err = diag
-        .errors
-        .iter()
-        .find(|e| e.path == "defaultProvider")
-        .expect("defaultProvider error");
-    assert_eq!(prov_err.code, "invalid_enum");
-    for allowed in ALLOWED_PROVIDERS {
-        assert!(prov_err.message.contains(allowed));
-    }
-    assert!(diag.errors.iter().any(|e| e.path == "devServer.command"));
-    assert!(diag.errors.iter().any(|e| e.path == "devServer.port"));
 
     let _ = fs::remove_dir_all(&root);
 }

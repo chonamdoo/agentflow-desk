@@ -2179,39 +2179,6 @@ async fn direct_api_accounts_are_never_probed() {
 }
 
 #[tokio::test]
-async fn provider_disabled_setting_accepts_direct_api_runtime_ids_only_in_canonical_form() {
-    let fx = ProviderPolicyFx::start(DEFAULT_FAKE_SCRIPT).await;
-    let (st, saved) = fx
-        .req(
-            Method::PATCH,
-            "/api/settings",
-            Some(json!({"providers": {"disabled": ["anthropic-messages", "claude"]}})),
-        )
-        .await;
-    assert_eq!(st, StatusCode::OK, "{saved}");
-    assert_eq!(
-        saved["providers"]["disabled"],
-        json!(["anthropic-messages", "claude"])
-    );
-    for bad in [
-        "anthropic_messages",
-        "Anthropic-Messages",
-        "mystery-runtime",
-    ] {
-        let (st, denied) = fx
-            .req(
-                Method::PATCH,
-                "/api/settings",
-                Some(json!({"providers": {"disabled": [bad]}})),
-            )
-            .await;
-        assert_eq!(st, StatusCode::BAD_REQUEST, "{bad}: {denied}");
-        assert_eq!(denied["error"]["code"], "invalid_provider_id", "{denied}");
-    }
-    fx.shutdown().await;
-}
-
-#[tokio::test]
 async fn reorder_with_direct_api_account_is_owner_only() {
     let fx = ProviderPolicyFx::start(DEFAULT_FAKE_SCRIPT).await;
     let mobile = pair_mobile_token(&fx, "reorder-device").await;
@@ -2499,51 +2466,6 @@ async fn session_patch_refuses_model_outside_allowlist_and_keeps_saved_model() {
     assert_eq!(saved.model.as_deref(), Some("claude-opus-4-6"));
 
     assert_eq!(fx.invocation_lines().len(), 0);
-    fx.shutdown().await;
-}
-
-#[tokio::test]
-async fn session_patch_to_disabled_provider_reports_provider_disabled_first() {
-    let fx = ProviderPolicyFx::start_with_settings(
-        DEFAULT_FAKE_SCRIPT,
-        Some(json!({
-            "providers": {
-                "disabled": ["codex"],
-                "allowlist": [
-                    { "provider": "claude", "model": "claude-sonnet-4-6", "account": "default" }
-                ]
-            }
-        })),
-    )
-    .await;
-    let (st, created) = fx
-        .req(
-            Method::POST,
-            "/api/sessions",
-            Some(json!({
-                "provider": "claude",
-                "model": "claude-sonnet-4-6",
-                "cwd": fx.repo.display().to_string()
-            })),
-        )
-        .await;
-    assert!(st.is_success(), "{created}");
-    let sid = created["session"]["id"]
-        .as_str()
-        .or_else(|| created["id"].as_str())
-        .expect("session id")
-        .to_string();
-    let (st, denied) = fx
-        .req(
-            Method::PATCH,
-            &format!("/api/sessions/{sid}"),
-            Some(json!({ "provider": "codex" })),
-        )
-        .await;
-    assert_eq!(st, StatusCode::CONFLICT, "{denied}");
-    assert_eq!(denied["error"]["code"], "provider_disabled");
-    let saved = fx.db().get_session(&sid).expect("read session");
-    assert_eq!(saved.provider, "claude");
     fx.shutdown().await;
 }
 

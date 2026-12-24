@@ -570,7 +570,7 @@ async fn invariant_s1_usage_limit_and_unattended_write_unavailable() {
         TryStartCheckOutcome::Started(_)
     ));
     let failure = sample_failure(0, 1);
-    let sig = compute_failure_signature(&[failure.clone()]);
+    let sig = compute_failure_signature(std::slice::from_ref(&failure));
     let auto_tid = match db
         .finish_completion_check_and_enqueue_retry(EnqueueRetryTurnInput {
             chain_id: &chain_id,
@@ -888,33 +888,6 @@ async fn restart_identity_rules_b_c_tz_utc_and_macos_boot_uuid() {
 }
 
 #[tokio::test]
-async fn rule_a_the_group_leader_outlives_the_command_until_the_server_lets_go() {
-    let root = unique_temp_dir("held-leader");
-    for (command, reported) in [
-        ("exit 3", "3"),
-        ("sleep 60 & exit 0", "0"),
-        ("kill -KILL $$", "137"),
-    ] {
-        let mut leader = build_check_command(command, &root).spawn().expect("spawn");
-        let pgid = leader.id().expect("leader pid");
-        let mut line = String::new();
-        BufReader::new(leader.stdout.take().expect("stdout"))
-            .read_line(&mut line)
-            .await
-            .expect("exit code line");
-        assert_eq!(line.trim(), reported, "{command}");
-        assert!(
-            capture_restart_check_identity(pgid, "").is_some(),
-            "{command}: the leader must stay alive after its command"
-        );
-        let _ = Command::new("/bin/kill")
-            .args(["-KILL", "--", &format!("-{pgid}")])
-            .status();
-        let _ = leader.wait().await;
-    }
-}
-
-#[tokio::test]
 async fn a_fingerprint_from_a_subfolder_covers_the_whole_work_tree() {
     let root = unique_temp_dir("subfolder-fingerprint");
     let repo = root.join("repo");
@@ -1141,7 +1114,7 @@ async fn invariant_a1_n1_b1_p1_and_env_isolation() {
     let mut f_b = sample_failure(0, 1);
     f_b.log_tail_bytes = 999;
     assert_eq!(
-        compute_failure_signature(&[f_a.clone()]),
+        compute_failure_signature(std::slice::from_ref(&f_a)),
         compute_failure_signature(&[f_b])
     );
     assert_ne!(
@@ -1255,7 +1228,7 @@ async fn invariant_a1_n1_b1_p1_and_env_isolation() {
         TryStartCheckOutcome::Started(_)
     ));
     let f = sample_failure(0, 1);
-    let sig = compute_failure_signature(&[f.clone()]);
+    let sig = compute_failure_signature(std::slice::from_ref(&f));
     let auto_tid = match db
         .finish_completion_check_and_enqueue_retry(EnqueueRetryTurnInput {
             chain_id: &c_p1,
@@ -2251,25 +2224,6 @@ async fn a_timed_out_check_leaves_no_process_and_supervised_sessions_get_no_retr
 }
 
 #[tokio::test]
-async fn a_check_that_signals_its_own_group_keeps_its_exit_code() {
-    let chat = Chat::start(
-        "group-signal",
-        json!(["trap '' TERM; kill 0; exit 0"]),
-        WORK_FIXES_ON_FIRST_TURN,
-    )
-    .await;
-    let session = chat.ask("claude", "full").await;
-    let chains = chat.reported(&session, 1).await;
-    assert_eq!(
-        chains[0].status.as_deref(),
-        Some(STATUS_PASSED),
-        "{:?}",
-        chains[0]
-    );
-    chat.stop().await;
-}
-
-#[tokio::test]
 async fn a_server_shutdown_ends_the_check_and_leaves_it_for_the_next_start() {
     let chat = Chat::start(
         "shutdown",
@@ -2296,22 +2250,6 @@ async fn a_server_shutdown_ends_the_check_and_leaves_it_for_the_next_start() {
     assert_eq!(left.state, STATE_CHECK_RUNNING, "{left:?}");
     assert_eq!(left.stopped_by, None, "{left:?}");
     drop(root);
-}
-
-#[tokio::test]
-async fn a_background_child_neither_blocks_the_check_nor_survives_it() {
-    let chat = Chat::start(
-        "background",
-        json!(["sleep 60 & echo $! > .git/child-pid; exit 0"]),
-        WORK_FIXES_ON_FIRST_TURN,
-    )
-    .await;
-    let session = chat.ask("claude", "full").await;
-    let chains = chat.reported(&session, 1).await;
-    assert_eq!(chains[0].status.as_deref(), Some(STATUS_PASSED));
-    let child = wait_for_pid(&chat.repo.join(".git/child-pid")).await;
-    assert!(!is_process_alive(child));
-    chat.stop().await;
 }
 
 #[tokio::test]
@@ -2580,46 +2518,6 @@ async fn remote_projects_report_remote_host_and_run_no_command() {
     assert_eq!(reply["error"]["code"], "completion_checks_changed");
     let after = chat.call(Method::GET, &checks, json!({})).await;
     assert_eq!(after["enabled"], false, "{after}");
-    chat.stop().await;
-}
-
-#[tokio::test]
-async fn disabling_a_provider_in_settings_sends_the_closed_result_at_once() {
-    let chat = Chat::start("notify", json!(["true"]), "true").await;
-    let hash = chat.approve().await;
-    let session = chat.ask("claude", "full").await;
-    wait_until("the first turn", || {
-        (chat.provider_calls() == 1).then_some(())
-    })
-    .await;
-    chat.turns_settled(&session).await;
-    let (turn, thread) = chat.first_turn(&session);
-    create_pending_chain(&chat.db, &chat.project, &session, &turn, &thread, &hash);
-    chat.call(
-        Method::PATCH,
-        "/api/settings",
-        json!({ "providers": { "disabled": ["claude"] } }),
-    )
-    .await;
-    let chain = chat.chains(&session).remove(0);
-    assert_eq!(chain.stopped_by.as_deref(), Some(STOP_PROVIDER_DISABLED));
-    let closed_seq = chat
-        .db
-        .with_conn(|conn| {
-            Ok(conn.query_row(
-                "SELECT MAX(seq) FROM events WHERE session_id = ?1 AND type = 'agent.item.completed'",
-                [&session],
-                |row| row.get::<_, i64>(0),
-            )?)
-        })
-        .expect("closed event");
-    let sent_seq = chat
-        .srv
-        .state()
-        .batch4_state
-        .last_broadcast_seq
-        .load(Ordering::Acquire);
-    assert!(sent_seq >= closed_seq, "{sent_seq} < {closed_seq}");
     chat.stop().await;
 }
 

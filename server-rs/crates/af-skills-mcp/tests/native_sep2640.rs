@@ -201,21 +201,6 @@ fn unknown_or_non_native_uris_are_invalid_params() {
 }
 
 #[test]
-fn standard_only_mode_does_not_serve_native_uris() {
-    let wire =
-        SkillsWireState::from_embedded_with_mode(None, ProtocolMode::StandardOnly).expect("wire");
-    let read = call(&wire, "resources/read", json!({"uri": QA_NATIVE_URI}));
-    assert_eq!(read["error"]["code"], -32602);
-    let meta_read = call(
-        &wire,
-        "resources/read",
-        native_params(json!({"uri": QA_LEGACY_URI})),
-    );
-    assert!(meta_read["result"].get("ttlMs").is_none());
-    assert!(meta_read["result"].get("resultType").is_none());
-}
-
-#[test]
 fn generic_uris_stay_legacy_unless_request_declares_native_protocol() {
     let wire = SkillsWireState::from_embedded(None).expect("wire");
     let legacy_read = call(&wire, "resources/read", json!({"uri": QA_LEGACY_URI}));

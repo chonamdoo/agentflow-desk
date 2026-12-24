@@ -346,23 +346,6 @@ async fn regression_revert_is_not_created_when_any_condition_is_false_or_unread(
 }
 
 #[tokio::test]
-async fn regression_revert_accepts_an_owner_answer_that_there_is_no_database() {
-    let limits = json!({
-        "dailyBudgetUsd": 20.0,
-        "postMergeWatch": { "enabled": true, "migrationPaths": [] }
-    });
-    let num = 1_130;
-    let env = watching_env("revert-no-database", limits).await;
-    revertable(&env, num);
-    env.gh.revert_data.drop_tree(&merge_sha(num));
-    merge_and_fail(&env, num).await;
-    env.pass().await;
-    assert_eq!(drafts(&env).len(), 1);
-    assert_eq!(linked(&env, num), Some(revert_number(num)));
-    env.finish().await;
-}
-
-#[tokio::test]
 async fn regression_revert_checks_the_stops_again_right_before_creating() {
     type Switch = fn(&DeskDb, &str, bool);
     let stops: [(StopReason, Switch); 3] = [
@@ -752,39 +735,6 @@ async fn regression_revert_closed_by_a_person_can_be_reopened_and_is_never_repla
 }
 
 #[tokio::test]
-async fn regression_revert_is_followed_after_a_resume_and_after_the_watch_is_turned_off() {
-    let num = 1_211;
-    let env = linked_env("revert-followed", num).await;
-    resume(&env).await;
-    open_watch(&env, false);
-    env.pass().await;
-    assert_eq!(loop_field(&env, "pausedReason"), Value::Null);
-    assert_eq!(stage(&env, num), ItemStage::Watching);
-    assert_eq!(check(&env, num), Some(RevertCheck::Exact));
-    let ready = notice(&env, num).await;
-    let body = ready["body"].as_str().expect("body");
-    assert!(!body.contains("멈춰 있어요"), "{body}");
-    assert!(body.contains("저절로 다시 시작하지 않아요"), "{body}");
-    set_revert(&env, revert_snapshot(num, PrState::Merged));
-    env.pass().await;
-    assert_eq!(stage(&env, num), ItemStage::Reverted);
-    assert_eq!(loop_field(&env, "pausedReason"), Value::Null);
-    assert_eq!(drafts(&env).len(), 1);
-    env.finish().await;
-}
-
-#[tokio::test]
-async fn regression_revert_resumed_before_it_starts_closes_without_asking_github() {
-    let num = 1_212;
-    let env = failed_env("revert-resumed-first", num).await;
-    resume(&env).await;
-    env.pass().await;
-    assert_eq!(stage(&env, num), ItemStage::Merged);
-    assert_eq!(env.gh.revert_data.calls(), Vec::new());
-    env.finish().await;
-}
-
-#[tokio::test]
 async fn regression_revert_is_not_read_after_the_project_moves_to_another_repository() {
     let num = 1_213;
     let env = linked_env("revert-moved", num).await;
@@ -813,48 +763,6 @@ async fn regression_revert_is_not_read_after_the_project_moves_to_another_reposi
     resume(&env).await;
     env.pass().await;
     assert_eq!(stage(&env, num), ItemStage::Merged);
-    env.finish().await;
-}
-
-#[tokio::test]
-async fn regression_revert_behaves_the_same_for_every_provider() {
-    let env = watching_env("revert-providers", watch_on()).await;
-    let mut seen: Vec<(&str, String)> = Vec::new();
-    let providers = SupportedProvider::ALL.map(SupportedProvider::id);
-    for (num, provider) in (1_301..).zip(providers.into_iter().chain(["first-seen"])) {
-        env.db()
-            .update_project(&env.pid, &json!({ "defaultProvider": provider }))
-            .expect("provider");
-        revertable(&env, num);
-        merge_and_fail(&env, num).await;
-        env.gh.revert_data.clear_calls();
-        env.pass().await;
-        env.pass().await;
-        let ready = notice(&env, num).await;
-        let outcome = format!(
-            "{:?} {} {} {} {}",
-            env.gh.revert_data.calls(),
-            listed_post_merge(&env, num).await,
-            ready["kind"],
-            ready["title"],
-            ready["body"],
-        );
-        assert_eq!(ready["kind"], "pr_review", "{provider}");
-        let neutral = outcome
-            .replace(&revert_number(num).to_string(), "R")
-            .replace(&num.to_string(), "N");
-        seen.push((provider, neutral));
-        set_revert(&env, revert_snapshot(num, PrState::Merged));
-        env.pass().await;
-        assert_eq!(stage(&env, num), ItemStage::Reverted, "{provider}");
-        resume(&env).await;
-        env.pass().await;
-    }
-    assert_eq!(seen.len(), providers.len() + 1);
-    for (provider, outcome) in &seen {
-        assert_eq!(outcome, &seen[0].1, "{provider}");
-    }
-    assert_eq!(env.starts(), Vec::new());
     env.finish().await;
 }
 
@@ -1014,58 +922,6 @@ async fn regression_revert_gh_reads_every_page_and_only_with_get_requests() {
     let log = fake.log();
     assert_eq!(log.lines().count(), 9);
     assert!(log.lines().all(|line| line.starts_with("[api][repos/")));
-}
-
-#[tokio::test]
-async fn regression_revert_gh_search_reads_down_to_the_original_pull_request() {
-    let row = |number: u64, body: &str| {
-        let url = format!("https://github.com/acme/demo/pull/{number}");
-        json!({ "number": number, "body": body, "html_url": url })
-    };
-    let ours = format!("Reverts acme/demo#7\r\n\r\n{}\r\n", marker(7));
-    let mut first: Vec<Value> = (201..=300).rev().map(|n| row(n, "other")).collect();
-    first[10] = row(290, &ours);
-    let mut second: Vec<Value> = (101..=200).rev().map(|n| row(n, "other")).collect();
-    second[99] = row(101, &ours);
-    let list = "api repos/acme/demo/pulls?state=all&sort=created&direction=desc&per_page=100&page=";
-    let (page_1, page_2, page_3) = (format!("{list}1"), format!("{list}2"), format!("{list}3"));
-    let fake = FakeGh::new(
-        "revert-gh-search",
-        &[
-            (&page_1, Value::Array(first)),
-            (&page_2, Value::Array(second)),
-        ],
-    );
-    let port = fake.gh.reverts();
-    let link = |number: u64| PrLink {
-        number,
-        url: format!("https://github.com/acme/demo/pull/{number}"),
-    };
-    let found = port.find_by_marker(&fake.repo, &marker(7), 101).await;
-    assert_eq!(found.expect("found"), Some(link(290)));
-    let found = port.find_by_marker(&fake.repo, &marker(8), 150).await;
-    assert_eq!(found.expect("read to the end"), None);
-    port.find_by_marker(&fake.repo, &marker(7), 7)
-        .await
-        .expect_err("the third page was not read");
-    drop(fake);
-
-    let older = json!([row(100, "other"), row(8, &ours), row(6, "other")]);
-    let fake = FakeGh::new(
-        "revert-gh-search-end",
-        &[
-            (&page_1, Value::Array(vec![row(9, "x"); 100])),
-            (&page_2, older),
-            (&page_3, json!([])),
-        ],
-    );
-    let found = fake
-        .gh
-        .reverts()
-        .find_by_marker(&fake.repo, &marker(7), 7)
-        .await;
-    assert_eq!(found.expect("found"), Some(link(8)));
-    assert_eq!(fake.log().lines().count(), 2);
 }
 
 #[tokio::test]

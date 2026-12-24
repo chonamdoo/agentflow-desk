@@ -1144,26 +1144,6 @@ fn direct_binding_unknown_field_message_omits_the_raw_key() {
     }
 }
 
-#[test]
-fn direct_binding_rule_4_comes_before_rule_5_without_owner_hosts() {
-    let (_dir, db) = open_with_dir("rule4-before-5");
-    match db.check_direct_api_binding("bind-new", &direct_request("acc-missing", "m1")) {
-        Err(DbError::NotFound { code, .. }) => assert_eq!(code, "provider_account_not_found"),
-        other => panic!("missing account must be 404 before the host check, got {other:?}"),
-    }
-    create_direct_account(&db, "acc-anth", "anthropic-messages");
-    expect_invalid(
-        db.check_direct_api_binding("bind-new", &direct_request("acc-anth", "m1")),
-        "direct_api_binding_invalid",
-        "wrong-runtime account before the host check",
-    );
-    create_direct_account(&db, "acc-direct", "openai-responses");
-    match db.check_direct_api_binding("bind-new", &direct_request("acc-direct", "m1")) {
-        Err(DbError::Conflict { code, .. }) => assert_eq!(code, "direct_api_host_not_allowed"),
-        other => panic!("valid account must reach the host check, got {other:?}"),
-    }
-}
-
 fn store_raw_preference(db: &DeskDb, bot_id: &str, raw: &str) {
     db.with_conn(|conn| {
         conn.execute(

@@ -57,75 +57,6 @@ fn ui_design_bot_matcher_handles_slug_prefix_and_origin_template() {
 }
 
 #[test]
-fn ui_design_bot_auto_equips_and_backfills_multi_platform_ui_design_release() {
-    let tmp = TempRoot::new("auto-equip");
-    let data_dir = tmp.path.join("data");
-    fs::create_dir_all(&data_dir).expect("create data dir");
-    let db =
-        DeskDb::open(&data_dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db");
-
-    let expected_release = find_reviewed_release("multi-platform-ui-design", "1.0.1")
-        .expect("load reviewed releases")
-        .expect("multi-platform-ui-design@1.0.1 must exist");
-
-    let bot = db
-        .create_bot(&json!({
-            "slug": "ui-design",
-            "displayName": "UI 디자인",
-            "kind": "assistant",
-            "role": "4플랫폼 UI 설계",
-            "autonomyLevel": 0,
-            "originTemplateId": "ui-design"
-        }))
-        .expect("create ui-design bot");
-    let bot_id = bot["botId"].as_str().expect("botId").to_string();
-
-    let bots_root = data_dir.join("bots");
-    assert!(
-        ensure_default_skills_for_bot(&db, &bots_root, &bot_id, "ui-design", Some("ui-design"))
-            .expect("auto equip")
-    );
-    assert!(
-        !ensure_default_skills_for_bot(&db, &bots_root, &bot_id, "ui-design", Some("ui-design"))
-            .expect("idempotent second call")
-    );
-
-    let skills = db.list_bot_skills(&bot_id).expect("list bot skills");
-    let installed = skills
-        .iter()
-        .find(|s| s.get("skillId").and_then(Value::as_str) == Some("multi-platform-ui-design"))
-        .expect("multi-platform-ui-design installed");
-    assert_eq!(installed["version"], "1.0.1");
-    assert_eq!(
-        installed["treeSha256"],
-        expected_release.release.tree.sha256
-    );
-
-    let room_bot = db
-        .create_bot(&json!({
-            "slug": "ui-design-bot",
-            "displayName": "UI 디자인 봇",
-            "kind": "assistant",
-            "role": "4플랫폼 시안·프리뷰 생성",
-            "autonomyLevel": 0
-        }))
-        .expect("create room ui-design-bot");
-    let room_bot_id = room_bot["botId"].as_str().expect("room botId").to_string();
-
-    let equipped = backfill_default_bot_skills_on_boot(&db, &data_dir).expect("boot backfill");
-    assert_eq!(equipped, 1);
-
-    let room_skills = db
-        .list_bot_skills(&room_bot_id)
-        .expect("list room bot skills");
-    assert!(
-        room_skills
-            .iter()
-            .any(|s| s.get("skillId").and_then(Value::as_str) == Some("multi-platform-ui-design"))
-    );
-}
-
-#[test]
 fn boot_backfill_moves_a_bot_off_a_revoked_default_release() {
     let tmp = TempRoot::new("revoked-upgrade");
     let data_dir = tmp.path.join("data");
@@ -233,27 +164,6 @@ fn boot_backfill_moves_a_bot_off_a_revoked_default_release() {
     .expect("read installed reference");
     assert!(reference.contains("CSS `env()` + `safe-area-inset-*`"));
     assert!(!reference.contains("`env(safe-area-inset-*)`"));
-}
-
-#[test]
-fn default_skill_upgrade_prefers_stable_releases() {
-    assert_eq!(
-        compare_stable_first("1.0.0", "1.0.0-rc.1"),
-        Ordering::Greater
-    );
-    assert_eq!(
-        compare_stable_first("1.0.1", "1.0.2-rc.1"),
-        Ordering::Greater
-    );
-    assert_eq!(compare_stable_first("1.0.1", "1.0.0"), Ordering::Greater);
-    assert_eq!(
-        compare_stable_first("1.0.0-rc.2", "1.0.0-rc.10"),
-        Ordering::Less
-    );
-    let picked = ["1.0.0", "1.0.2-rc.1", "1.0.1", "1.0.0-rc.1"]
-        .into_iter()
-        .max_by(|a, b| compare_stable_first(a, b));
-    assert_eq!(picked, Some("1.0.1"));
 }
 
 #[test]

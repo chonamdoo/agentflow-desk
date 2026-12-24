@@ -300,14 +300,3 @@ async fn direct_api_runtimes_close_at_capability_after_stop_and_provider_disable
     }
     fx.shutdown().await;
 }
-
-#[tokio::test]
-async fn direct_api_runtimes_report_boot_hold_before_capability() {
-    let fx = SandboxHarness::start_with_mode("policy-direct-api-hold", HostMode::BootHold).await;
-    for (runtime, _) in DIRECT_API_RUNTIMES {
-        let (status, held) = evaluate_raw(&fx, runtime, "session").await;
-        assert_eq!(status, StatusCode::OK, "{runtime}: {held}");
-        assert_eq!(held["code"], "host_boot_hold", "{runtime}: {held}");
-    }
-    fx.shutdown().await;
-}

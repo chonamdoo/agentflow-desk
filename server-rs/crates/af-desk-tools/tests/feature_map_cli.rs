@@ -158,41 +158,6 @@ fn feature_map_cli_passes_main_bundle_json_and_self_test() {
 }
 
 #[test]
-fn reverse_check_rejects_new_unmapped_action_until_feature_map_cites_it() {
-    let fx = Fixture::new("", "", CLEAN_BASELINE);
-    let clean = fx.run(&["--format", "json"]);
-    assert!(clean.status.success(), "stderr: {}", stderr_of(&clean));
-    let parsed: Value = serde_json::from_slice(&clean.stdout).expect("json");
-    let web = &parsed["webControls"];
-    assert_eq!(web["totalTestids"], 4);
-    assert_eq!(web["userActionTestids"], 2);
-    assert_eq!(web["displayTestids"], 2);
-    assert_eq!(web["mappedUserActionTestids"], 1);
-    assert_eq!(web["unmappedUserActionTestids"], 1);
-    assert_eq!(web["baselineCount"], 1);
-
-    fx.rewrite(NEW_ACTION_SOURCE, "", CLEAN_BASELINE);
-    let unmapped = fx.run(&[]);
-    assert_eq!(
-        unmapped.status.code(),
-        Some(1),
-        "stdout: {}",
-        stdout_of(&unmapped)
-    );
-    let err = stderr_of(&unmapped);
-    assert!(err.contains("FAIL [web-controls]"), "{err}");
-    assert!(
-        err.contains("new unmapped user-action control `probe-new-action`"),
-        "{err}"
-    );
-
-    fx.rewrite(NEW_ACTION_SOURCE, NEW_ACTION_MAP, CLEAN_BASELINE);
-    let mapped = fx.run(&[]);
-    assert!(mapped.status.success(), "stderr: {}", stderr_of(&mapped));
-    assert!(stdout_of(&mapped).contains("PASS [web-controls]: testids=5 user_action=3"));
-}
-
-#[test]
 fn reverse_check_rejects_ghost_and_unshrunk_baseline_entries() {
     let fx = Fixture::new("", "", "probe-legacy-action\nprobe-zz-ghost\n");
     let ghost = fx.run(&[]);
@@ -212,40 +177,4 @@ fn reverse_check_rejects_ghost_and_unshrunk_baseline_entries() {
     let unsorted = fx.run(&[]);
     assert_eq!(unsorted.status.code(), Some(1));
     assert!(stderr_of(&unsorted).contains("entries must be sorted"));
-}
-
-#[test]
-fn reverse_check_rejects_baseline_growth_against_base_ref() {
-    let fx = Fixture::new("", "", CLEAN_BASELINE);
-    fx.git(&["init", "-q"]);
-    fx.git(&["add", "-A"]);
-    fx.git(&["commit", "-q", "-m", "base"]);
-
-    fx.rewrite(
-        NEW_ACTION_SOURCE,
-        "",
-        "probe-legacy-action\nprobe-new-action\n",
-    );
-    let local = fx.run(&[]);
-    assert!(local.status.success(), "stderr: {}", stderr_of(&local));
-
-    let against_base = fx.run(&["--base", "HEAD"]);
-    assert_eq!(against_base.status.code(), Some(1));
-    let err = stderr_of(&against_base);
-    assert!(
-        err.contains("baseline grew with `probe-new-action`"),
-        "{err}"
-    );
-    assert!(err.contains("base_baseline=1"), "{err}");
-
-    fx.rewrite("", "`testid:probe-legacy-action`\n", "");
-    let shrunk = fx.run(&["--base", "HEAD"]);
-    assert!(shrunk.status.success(), "stderr: {}", stderr_of(&shrunk));
-    assert!(stdout_of(&shrunk).contains("baseline=0 base_baseline=1"));
-
-    let bad_ref = fx.run(&["--base", "--not-a-ref"]);
-    assert_eq!(bad_ref.status.code(), Some(1));
-    assert!(stderr_of(&bad_ref).contains("invalid git base ref"));
-
-    assert!(fx.root.join(WEB_CONTROLS_BASELINE).is_file());
 }

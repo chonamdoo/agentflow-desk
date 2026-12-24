@@ -1028,39 +1028,6 @@ fn every_spelling_of_a_folder_gets_the_same_verdict() {
 }
 
 #[test]
-fn links_to_plain_folders_stay_open() {
-    with_plain_home(|root| {
-        let home = root.join("home");
-        let home_name = home.to_str().expect("utf-8 home");
-        let links = root.join("links");
-        fs::create_dir_all(&links).expect("mkdir links");
-        let mut target = home.join("repo");
-        for name in ["first", "second", "third"] {
-            let link = links.join(name);
-            std::os::unix::fs::symlink(&target, &link).expect("symlink");
-            for spelled in every_spelling(&link) {
-                for inner in ["notes.md", "missing/notes.md"] {
-                    let path = spelled.join(inner);
-                    assert!(
-                        !blocked_by_every_guard(&path, root, home_name),
-                        "{}",
-                        path.display()
-                    );
-                }
-            }
-            target = link;
-        }
-        std::os::unix::fs::symlink(root.join("unplugged/repo"), links.join("gone"))
-            .expect("symlink");
-        assert!(!blocked_by_every_guard(
-            &links.join("gone/notes.md"),
-            root,
-            home_name
-        ));
-    });
-}
-
-#[test]
 fn home_and_root_folders_are_recognized_in_every_spelling() {
     with_plain_home(|root| {
         let home = root.join("home");

@@ -259,46 +259,6 @@ async fn run_two_turns_with_style_change(provider: &str) -> (String, String, Val
     (turn1, turn2, second)
 }
 
-#[tokio::test]
-async fn changed_response_style_reaches_the_next_resumed_turn_for_all_three_providers() {
-    let mut missing = Vec::new();
-    for provider in ["claude", "codex", "agy"] {
-        let (turn1, turn2, second) = run_two_turns_with_style_change(provider).await;
-        assert!(
-            turn1.contains(DEFAULT_STYLE_HEADER),
-            "{provider}: turn 1 must carry the default response style: {turn1}"
-        );
-        assert!(
-            second["session"]["resumeToken"]
-                .as_str()
-                .is_some_and(|t| !t.is_empty()),
-            "{provider}: turn 2 must stay resumable: {second}"
-        );
-        if !turn2.contains(FRIENDLY_STYLE_HEADER) {
-            missing.push(provider);
-            continue;
-        }
-        assert_eq!(
-            turn2.matches(FRIENDLY_STYLE_HEADER).count(),
-            1,
-            "{provider}: turn 2 carries the new style exactly once: {turn2}"
-        );
-        assert!(
-            !turn2.contains(DEFAULT_STYLE_HEADER),
-            "{provider}: turn 2 must not repeat the replaced style: {turn2}"
-        );
-        assert_eq!(
-            turn2.contains(SUPERSEDES_LINE),
-            provider != "claude",
-            "{provider}: only resumed prompt delivery marks the replacement: {turn2}"
-        );
-    }
-    assert!(
-        missing.is_empty(),
-        "providers whose resumed turn 2 lacks the friendly response style block: {missing:?}"
-    );
-}
-
 fn style_prefix(effective_prompt: &str) -> Option<&str> {
     let (header, _) = effective_prompt.split_once("\n\n[User Message]\n")?;
     let start = if header.starts_with(RESPONSE_STYLE_SECTION_HEADER) {

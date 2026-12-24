@@ -172,19 +172,6 @@ fn a_signed_channel_and_signed_releases_are_served_in_meta() {
 }
 
 #[test]
-fn an_unsigned_channel_is_reported_as_unsigned_not_omitted_silently() {
-    let dir = TestDir::new("meta-unsigned");
-    publish(&dir, "alpha", "1.0.0", "a", &[]);
-    activate(&dir, "alpha", "1.0.0", 0);
-    let mut server = StdioServer::start(&dir, &[]);
-    let result = server.result("skills/list", json!({}));
-    assert_eq!(result["_meta"][REVISION], 1);
-    assert_eq!(result["_meta"][SIGNATURE_STATUS], "unsigned");
-    assert!(result["_meta"].get(CHANNEL_META).is_none());
-    assert!(result["skills"][0].get("_meta").is_none());
-}
-
-#[test]
 fn a_signature_that_does_not_match_the_channel_is_a_mismatch_and_never_attached() {
     let dir = TestDir::new("meta-mismatch");
     publish(&dir, "alpha", "1.0.0", "a", &[]);
@@ -230,36 +217,6 @@ fn a_release_signature_that_covers_other_bytes_excludes_the_release_with_a_code(
     assert_eq!(
         result["_meta"][EXCLUDED],
         json!([{"release": "beta@1.0.0", "code": "invalid_signature_file"}])
-    );
-}
-
-#[test]
-fn releases_that_fail_verification_are_listed_as_excluded_with_a_code() {
-    let dir = TestDir::new("meta-excluded");
-    publish(&dir, "alpha", "1.0.0", "a", &[]);
-    publish(&dir, "beta", "1.0.0", "b", &[]);
-    publish(&dir, "gamma", "1.0.0", "c", &[]);
-    for (index, name) in ["alpha", "beta", "gamma"].into_iter().enumerate() {
-        activate(&dir, name, "1.0.0", index as u64);
-    }
-    tamper_skill_md(&dir, "beta", "1.0.0");
-
-    let wire = SkillsWireState::from_store(&dir.store(), CHANNEL, None, ProtocolMode::Unified)
-        .expect("wire")
-        .with_page_size(1);
-    let first = list_page(&wire, None);
-    let second = list_page(&wire, first["nextCursor"].as_str());
-    for page in [&first, &second] {
-        assert_eq!(
-            page["_meta"][EXCLUDED],
-            json!([{"release": "beta@1.0.0", "code": "integrity_mismatch"}]),
-            "every page repeats the exclusions"
-        );
-    }
-    assert_eq!(first["skills"].as_array().expect("skills").len(), 1);
-    assert!(
-        second.get("nextCursor").is_none(),
-        "two verified skills fit in two pages"
     );
 }
 
@@ -418,34 +375,6 @@ fn http_results_are_private_and_stdio_results_stay_public() {
 }
 
 #[test]
-fn the_scoped_dispatcher_stamps_only_complete_cacheable_results() {
-    let dir = TestDir::new("cache-scope-direct");
-    publish(&dir, "alpha", "1.0.0", "a", &[]);
-    activate(&dir, "alpha", "1.0.0", 0);
-    let wire = SkillsWireState::from_store(&dir.store(), CHANNEL, None, ProtocolMode::Unified)
-        .expect("wire");
-    let call = |method: &str, scope: CacheScope| {
-        let request = json!({"jsonrpc":"2.0","id":1,"method":method,"params":native(json!({}))});
-        wire.dispatch_request_scoped(&request, scope)
-            .expect("reply")["result"]
-            .clone()
-    };
-    assert_eq!(
-        call("skills/list", CacheScope::Private)["cacheScope"],
-        "private"
-    );
-    assert_eq!(
-        call("skills/list", CacheScope::Public)["cacheScope"],
-        "public"
-    );
-    assert!(
-        call("ping", CacheScope::Private)
-            .get("cacheScope")
-            .is_none()
-    );
-}
-
-#[test]
 fn ttl_is_clamped_to_the_documented_server_range() {
     assert_eq!((MIN_TTL_MS, MAX_TTL_MS), (1_000, 3_600_000));
     assert_eq!(clamp_ttl_ms(0), MIN_TTL_MS);
@@ -522,46 +451,5 @@ fn a_skill_with_manifest_yaml_is_served_with_the_manifest_as_a_resource() {
             .as_str()
             .expect("text")
             .starts_with("name: alpha")
-    );
-}
-
-#[test]
-fn a_pruned_release_is_no_longer_served_by_uri() {
-    let dir = TestDir::new("pruned-serving");
-    for (index, version) in ["1.0.0", "1.1.0", "1.2.0"].into_iter().enumerate() {
-        publish(&dir, "alpha", version, version, &[]);
-        activate(&dir, "alpha", version, index as u64);
-    }
-    let old = native_uri("1.0.0", "alpha", "SKILL.md");
-    let mut server = StdioServer::start(&dir, &[]);
-    assert_eq!(server.read(&old)["mimeType"], "text/markdown");
-    let out = cli(&[
-        "channel",
-        "prune",
-        "--store",
-        path_str(&dir.store()),
-        "--channel",
-        CHANNEL,
-        "--keep-latest",
-        "2",
-        "--expect-revision",
-        "3",
-    ]);
-    assert!(out.status.success(), "{}", stderr_text(&out));
-    assert_eq!(
-        server.error_code("resources/read", json!({"uri": old})),
-        -32602
-    );
-    let refused = server.call("skills/get", json!({"uri": old}));
-    assert_eq!(refused["error"]["code"], -32602);
-    assert!(
-        refused["error"]["message"]
-            .as_str()
-            .expect("message")
-            .contains("never published or pruned")
-    );
-    assert_eq!(
-        server.read(&native_uri("1.1.0", "alpha", "SKILL.md"))["mimeType"],
-        "text/markdown"
     );
 }

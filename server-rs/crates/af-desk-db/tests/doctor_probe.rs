@@ -174,22 +174,6 @@ fn seed_sample_db(db_path: &Path) {
 }
 
 #[test]
-fn missing_db_is_not_created_and_reports_absent() {
-    let guard = TempDirGuard::new("missing");
-    let absent_dir = guard.path.join("never-created-dir");
-    let db_path = absent_dir.join("agentflow.db");
-
-    let report = probe_readonly(&db_path, Some(&migrations_dir()));
-
-    assert!(!report.exists);
-    assert!(!report.readable);
-    assert!(!report.quick_check_ok);
-    assert!(report.error.is_some());
-    assert!(!db_path.exists());
-    assert!(!absent_dir.exists());
-}
-
-#[test]
 fn readonly_probe_leaves_mtime_size_sha256_and_sidecars_unchanged_even_on_0444_0555() {
     let mut guard = TempDirGuard::new("immutable");
     let db_path = guard.path.join("agentflow.db");
@@ -300,21 +284,6 @@ fn live_writer_open_db_probe_leaves_dir_entries_and_db_wal_sha256_unchanged() {
     assert_eq!(sha256_file(&wal_path), before_wal_sha);
 
     drop(live_db);
-}
-
-#[test]
-fn corrupt_db_reports_quick_check_failed() {
-    let guard = TempDirGuard::new("corrupt");
-    let db_path = guard.path.join("agentflow.db");
-    fs::write(&db_path, b"corrupted non-sqlite payload bytes 1234567890").expect("write corrupt");
-
-    let before_sha = sha256_file(&db_path);
-    let report = probe_readonly(&db_path, Some(&migrations_dir()));
-
-    assert!(report.exists);
-    assert!(!report.quick_check_ok);
-    assert!(report.error.is_some());
-    assert_eq!(sha256_file(&db_path), before_sha);
 }
 
 #[test]

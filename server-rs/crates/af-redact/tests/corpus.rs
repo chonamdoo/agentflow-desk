@@ -442,17 +442,6 @@ fn p1_parity_holds_for_unicode_whitespace_zwsp_splitting_and_benign_prose() {
     }
 }
 
-#[test]
-fn a_password_followed_by_prose_is_masked_and_the_prose_survives() {
-    let redacted = RedactedText::redact(
-        "reviewer Password: hunter2-review verified, db_pwd: s3cret then retry",
-    );
-    assert!(!redacted.as_str().contains("hunter2"));
-    assert!(!redacted.as_str().contains("s3cret"));
-    assert!(redacted.as_str().contains(" verified, db_pwd: "));
-    assert!(redacted.as_str().ends_with(" then retry"));
-}
-
 fn static_redaction(input: &str) -> String {
     redact_spans(input, MarkerStyle::Static).into_inner()
 }

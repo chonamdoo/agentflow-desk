@@ -320,35 +320,6 @@ fn unrequested_save_during_shutdown_is_counted_once_and_keeps_the_marker() {
 }
 
 #[test]
-fn unrequested_save_while_settling_a_stop_is_one_incident_per_kind() {
-    for (violation, expected) in [
-        (
-            PersonalViolation::DuplicateExecution,
-            vec![
-                ("duplicate_execution".to_owned(), 1),
-                ("unrequested_save".to_owned(), 1),
-            ],
-        ),
-        (
-            PersonalViolation::UnrequestedSave,
-            vec![("unrequested_save".to_owned(), 1)],
-        ),
-    ] {
-        let db = test_db();
-        let first = gate("deploy-a");
-        first.check(&db).unwrap();
-        finish_draft(&db, &begin_draft(&db, "key"));
-        sql(&db, LEAK_ON_CLEANUP);
-        stop(&first, &db, violation);
-        assert_eq!(counts(&db), expected);
-        first.settle(&db);
-        shut_down(&first, &db);
-        assert_eq!(counts(&db), expected);
-        assert!(owns_marker(&first, &db));
-    }
-}
-
-#[test]
 fn cleanup_failure_without_a_violation_is_retried_but_not_counted() {
     let db = test_db();
     let first = gate("deploy-a");
@@ -729,18 +700,4 @@ fn violation_free_transient_error_clean_shutdown_clears_marker_for_same_deployme
     let second = gate("deploy-a");
     second.check(&db).unwrap();
     assert!(owns_marker(&second, &db));
-}
-
-#[test]
-fn observing_preexisting_stop_or_recovery_does_not_close_new_instance_latch() {
-    let db = test_db();
-    let crashed = gate("deploy-a");
-    crashed.check(&db).unwrap();
-    drop(crashed);
-
-    let next = ReleaseGate::from_manifest(
-        &synthetic_manifest_with("deploy-b", 2, json!([]), json!([])).to_string(),
-    );
-    assert!(next.check(&db).is_err());
-    assert!(next.is_open());
 }

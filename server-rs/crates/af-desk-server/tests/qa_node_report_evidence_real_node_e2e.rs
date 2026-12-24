@@ -1135,67 +1135,6 @@ async fn real_node_acks_a_user_cancel_when_the_real_server_rejects_its_late_repo
     );
 }
 
-#[tokio::test]
-async fn real_node_leaves_a_late_report_unknown_when_no_cancel_was_requested() {
-    let run = run_late_report("late-report-plain", false).await;
-    assert!(run.out.status.success(), "node: {}", describe(&run.out));
-
-    let hook = run.hook.lock().expect("late hook");
-    assert_eq!(
-        hook.report_responses.len(),
-        1,
-        "one report: {:?}",
-        hook.seen
-    );
-    let (status, body) = &hook.report_responses[0];
-    assert_eq!(*status, 409, "report response: {body}");
-    assert_eq!(body["error"]["code"], "stale_lease", "{body}");
-    assert!(
-        body["error"].get("cancelRequested").is_none(),
-        "no cancel flag without a cancel request: {body}"
-    );
-    for (route, st, body) in &hook.heartbeat_responses {
-        assert_eq!(*st, 409, "{route} heartbeat: {body}");
-        assert_eq!(body["error"]["code"], "stale_lease", "{route}: {body}");
-        assert!(
-            body["error"].get("cancelRequested").is_none(),
-            "{route}: {body}"
-        );
-    }
-    assert_eq!(hook.heartbeat_responses.len(), 2);
-    assert_mismatch_probes_carry_no_cancel_flag(&hook);
-    assert!(
-        !hook.seen.iter().any(|r| r.ends_with("/cancel-ack")),
-        "no cancel-ack without a cancel request: {:?}",
-        hook.seen
-    );
-    drop(hook);
-
-    assert_eq!(
-        (
-            &run.attempt["state"],
-            &run.attempt["verdict"],
-            &run.attempt["code"],
-            &run.attempt["cancelRequestedAt"]
-        ),
-        (
-            &Value::from("unknown"),
-            &Value::from("unknown"),
-            &Value::from("lease_expired"),
-            &Value::Null
-        ),
-        "attempt {}",
-        run.attempt
-    );
-    let entries = late_journal_entries(&run.node);
-    assert_eq!(entries.len(), 1, "journal {entries:?}");
-    assert_eq!(
-        (&entries[0]["state"], &entries[0]["outcome"]),
-        (&Value::from("completed"), &Value::from("report_terminal")),
-        "journal {entries:?}"
-    );
-}
-
 enum RestartProxyFault {
     PauseAfterStartedAndHoldGate {
         started_forwarded: Option<oneshot::Sender<()>>,

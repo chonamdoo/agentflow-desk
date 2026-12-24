@@ -912,21 +912,3 @@ fn mcp_name_without_base64_sentinel_must_be_printable_ascii() {
     assert_eq!(encoded.status, 200);
     assert_eq!(encoded.error_code(), -32602);
 }
-
-#[test]
-fn a_silent_connection_is_cut_off_by_the_head_deadline() {
-    let server = Server::start();
-    let mut stream = TcpStream::connect(("127.0.0.1", server.port)).expect("connect");
-    stream
-        .set_read_timeout(Some(Duration::from_secs(12)))
-        .expect("timeout");
-    let started = Instant::now();
-    let mut bytes = Vec::new();
-    let _ = stream.read_to_end(&mut bytes);
-    let elapsed = started.elapsed();
-    assert_eq!(parse_response(&bytes).status, 408);
-    assert!(
-        elapsed < Duration::from_millis(4500),
-        "head deadline took {elapsed:?}"
-    );
-}

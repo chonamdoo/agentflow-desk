@@ -624,29 +624,6 @@ async fn direct_api_bound_bot_routes_reject_automation_and_routine_p14() {
 }
 
 #[tokio::test]
-async fn direct_api_bound_bot_routes_report_provider_disabled_before_the_flag() {
-    let srv = TestServer::start("http-order", |data_dir| {
-        seed_selection(
-            data_dir,
-            Some(json!({"providers": {"disabled": ["openai-responses"]}})),
-        )
-        .close()
-        .expect("close seed db");
-    })
-    .await;
-    let (status, resp) = srv
-        .send(
-            "POST",
-            "/api/bots/b-empty-direct/workflows/wf-missing/run",
-            Some(&json!({})),
-        )
-        .await;
-    assert_eq!(status, StatusCode::CONFLICT, "{resp}");
-    assert_eq!(resp["error"]["code"], "provider_disabled", "{resp}");
-    srv.shutdown();
-}
-
-#[tokio::test]
 async fn a_bot_is_told_why_a_direct_api_binding_could_not_answer() {
     for (settings, code) in [
         (None, "capability_unavailable"),

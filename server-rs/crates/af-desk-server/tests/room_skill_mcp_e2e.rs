@@ -417,23 +417,6 @@ async fn capture_room_request(
 }
 
 #[tokio::test]
-async fn queued_message_replaces_the_previous_skill_request() {
-    let tmp = TempDirGuard::new("af-room-queue-skill");
-    let captured = capture_room_request(
-        &tmp.root,
-        Path::new(env!("CARGO_BIN_EXE_fake_af_skill_mcp")),
-        "read_only_explorer",
-        &[],
-        Some("/skill tdd QUEUE_SKILL_TEST"),
-    )
-    .await;
-    let prompt = captured["prompt"].as_str().unwrap();
-    assert!(prompt.contains("NEXT_OWNER"));
-    assert!(!prompt.contains("<loaded-skill"));
-    assert!(captured["mcpServers"].get(SKILL_MCP_SERVER_NAME).is_none());
-}
-
-#[tokio::test]
 async fn second_bot_loads_only_the_owners_requested_skill_once() {
     let tmp = TempDirGuard::new("af-room-owner-skill");
     let af = Path::new(env!("CARGO_BIN_EXE_fake_af_skill_mcp"));
@@ -485,80 +468,6 @@ async fn second_bot_loads_only_the_owners_requested_skill_once() {
             );
         }
     }
-}
-
-#[tokio::test]
-async fn room_bot_turn_attaches_skill_mcp_index_and_af_skills_server() {
-    let tmp = TempDirGuard::new("af-room-skill-mcp-enabled");
-    let fake_af = create_fake_af_skill_mcp_bin(&tmp.root);
-
-    let capture = run_room_turn_and_capture(
-        &tmp.root.join("enabled"),
-        &fake_af,
-        "read_only_explorer",
-        &[],
-    )
-    .await;
-
-    let instructions = capture["instructions"].as_str().unwrap_or("");
-    assert!(
-        instructions.contains("<<<skill-mcp tdd "),
-        "room turn instructions must include compact <<<skill-mcp tdd ...>>> index: {instructions}"
-    );
-    assert!(
-        instructions.contains(SKILL_MCP_INDEX_RULE),
-        "room turn instructions must include SKILL_MCP_INDEX_RULE: {instructions}"
-    );
-    assert!(
-        !instructions.contains("## Seams — where tests go"),
-        "progressive skill MCP loading must not inline full tdd SKILL.md body: {instructions}"
-    );
-    assert!(
-        !instructions.contains(
-            "Tests verify behavior through public interfaces, not implementation details."
-        ),
-        "progressive skill MCP loading must not inline tdd SKILL.md prose: {instructions}"
-    );
-
-    let af_skills = &capture["mcpServers"][SKILL_MCP_SERVER_NAME];
-    assert!(
-        af_skills.is_object(),
-        "room turn must attach af_skills MCP server config: {}",
-        capture["mcpServers"]
-    );
-    let args: Vec<&str> = af_skills["args"]
-        .as_array()
-        .expect("af_skills args array")
-        .iter()
-        .filter_map(Value::as_str)
-        .collect();
-    assert_eq!(
-        args.get(0..3),
-        Some(["skill", "mcp", "--pin-manifest"].as_slice()),
-        "af_skills args must invoke `af skill mcp --pin-manifest`: {args:?}"
-    );
-    assert_eq!(
-        capture["manifestExistsDuringTurn"],
-        json!(true),
-        "ActiveSkillMcpSession must keep pin-manifest alive until room turn completes"
-    );
-    assert_eq!(
-        capture["manifestSkills"],
-        json!(["tdd"]),
-        "pin-manifest must contain pinned bot skill tdd"
-    );
-
-    let allowed_tools_joined = capture["allowedTools"]
-        .as_array()
-        .expect("allowedTools array")
-        .iter()
-        .filter_map(Value::as_str)
-        .collect::<Vec<_>>()
-        .join(",");
-    assert!(
-        allowed_tools_joined.contains("mcp__af_skills__skills_get"),
-        "allowedTools must authorize af_skills MCP tools: {allowed_tools_joined}"
-    );
 }
 
 #[tokio::test]

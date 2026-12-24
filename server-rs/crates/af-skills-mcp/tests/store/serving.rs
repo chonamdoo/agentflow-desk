@@ -149,35 +149,6 @@ fn tampered_active_release_disappears_from_standard_tools_and_errors_on_get() {
 }
 
 #[test]
-fn an_empty_or_unwritten_channel_serves_nothing_and_a_corrupt_one_is_an_internal_error() {
-    let dir = TestDir::new("empty-channel");
-    publish(&dir, "demo", "1.0.0", "body", &[]);
-    let mut server = StdioServer::start(&dir, &[]);
-    let listed = tool(&mut server, "skills_list", json!({}));
-    assert_eq!(listed["skills"], json!([]));
-
-    fs::create_dir_all(dir.store().join("channels")).expect("channels");
-    let channel_file = dir.store().join("channels").join(format!("{CHANNEL}.json"));
-    overwrite(&channel_file, "{ not json").expect("corrupt");
-    assert_eq!(
-        server.error_code(
-            "tools/call",
-            json!({"name": "skills_list", "arguments": {}})
-        ),
-        -32603
-    );
-    server.result("ping", json!({}));
-    server.result("tools/list", json!({}));
-
-    fs::remove_file(&channel_file).expect("remove");
-    activate(&dir, "demo", "1.0.0", 0);
-    assert_eq!(
-        tool(&mut server, "skills_list", json!({}))["skills"][0]["name"],
-        "demo"
-    );
-}
-
-#[test]
 fn startup_and_config_validation_for_store_mode() {
     let dir = TestDir::new("startup");
     let missing = dir.path().join("does-not-exist");

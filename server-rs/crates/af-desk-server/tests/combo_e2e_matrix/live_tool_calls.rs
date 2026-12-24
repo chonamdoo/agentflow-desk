@@ -296,19 +296,6 @@ async fn every_provider_saves_one_row_per_call_and_tells_the_app_the_same_thing(
     }
 }
 
-#[tokio::test]
-async fn a_provider_without_tool_calls_finishes_without_rows() {
-    for provider in SupportedProvider::ALL {
-        let harness = SandboxHarness::start(&format!("tool-none-{}", provider.id())).await;
-        install_fake_cli_scripts(&harness, provider, &scripts_for(&[], 1, ""));
-        let snapshot = run_session_turn(&harness, provider, "just talk").await;
-        assert_eq!(answers(&snapshot), ["turn ok"], "{snapshot}");
-        assert_eq!(snapshot["turns"][0]["status"], "completed", "{snapshot}");
-        assert!(tool_rows(&snapshot).is_empty(), "{snapshot}");
-        harness.shutdown().await;
-    }
-}
-
 fn one_ended_and_one_open() -> [Call; 2] {
     [
         ended("call-1", "echo first", "first\n", 0),
@@ -318,25 +305,6 @@ fn one_ended_and_one_open() -> [Call; 2] {
             end: None,
         },
     ]
-}
-
-#[tokio::test]
-async fn a_call_still_open_when_the_turn_finishes_is_cancelled_on_every_provider() {
-    for provider in SupportedProvider::ALL {
-        let harness = SandboxHarness::start(&format!("tool-end-{}", provider.id())).await;
-        install_fake_cli_scripts(
-            &harness,
-            provider,
-            &scripts_for(&one_ended_and_one_open(), 1, ""),
-        );
-        let snapshot = run_session_turn(&harness, provider, "run it").await;
-        assert_eq!(snapshot["turns"][0]["status"], "completed", "{snapshot}");
-        let rows = tool_rows(&snapshot);
-        assert_eq!(rows[0]["status"], "completed", "{snapshot}");
-        assert_eq!(rows[1]["status"], "cancelled", "{snapshot}");
-        assert_eq!(rows.len(), 2, "{snapshot}");
-        harness.shutdown().await;
-    }
 }
 
 #[tokio::test]

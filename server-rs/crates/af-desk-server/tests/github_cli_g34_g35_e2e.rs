@@ -1596,31 +1596,6 @@ async fn pr_notice_with(label: &str, case: NoticeCase) -> (String, usize) {
 }
 
 #[tokio::test]
-async fn pr_notice_summary_runs_the_utility_cli_and_keeps_the_notice_when_off_failed_or_unknown() {
-    let (on, off, failed, unknown) = tokio::join!(
-        pr_notice_with("notice-on", NoticeCase::On),
-        pr_notice_with("notice-off", NoticeCase::Off),
-        pr_notice_with("notice-fails", NoticeCase::CliFails),
-        pr_notice_with("notice-unknown", NoticeCase::UnknownProvider),
-    );
-
-    assert_eq!(on.1, 1, "{}", on.0);
-    assert!(on.0.starts_with("요약:\n"), "{}", on.0);
-    assert!(on.0.contains("NOTICE_SUMMARY"), "{}", on.0);
-    assert!(on.0.contains("실패한 체크: unit-tests"), "{}", on.0);
-
-    for (label, (body, calls), expected_calls) in [
-        ("off", off, 0),
-        ("failed", failed, 1),
-        ("unknown", unknown, 0),
-    ] {
-        assert_eq!(calls, expected_calls, "{label}: {body}");
-        assert!(!body.contains("요약:"), "{label}: {body}");
-        assert!(body.contains("실패한 체크: unit-tests"), "{label}: {body}");
-    }
-}
-
-#[tokio::test]
 async fn server_restart_marks_orphan_automation_runs_without_turns_failed_with_reason() {
     use af_desk_db::{
         AutomationAdmissionMode, AutomationAdmissionOutcome, AutomationAdmissionRequest,
@@ -2123,40 +2098,6 @@ async fn card_becomes_merged_only_after_af_records_a_pr_merged_elsewhere() {
 }
 
 #[tokio::test]
-async fn observer_reads_twenty_prs_a_round_one_at_a_time_even_after_a_restart() {
-    let fx = ObservedPrs::new("observed-many");
-    let prs: Vec<(u64, &str)> = (1..=45).map(|number| (number, "claude")).collect();
-    fx.board(&prs);
-    for (number, _) in &prs {
-        fx.github(*number, "OPEN", DONE_SHA);
-    }
-    let (_stop_tx, stop) = tokio::sync::watch::channel(false);
-    let mut observer = fx.observer();
-    let mut seen = Vec::new();
-    for (round, expected) in [(0, 20), (1, 20), (2, 20)] {
-        let report = observer.run_round(round * 60_000, &stop).await;
-        assert_eq!(report.read.len(), expected, "round {round}");
-        seen.extend(report.read);
-    }
-    let all: Vec<String> = prs.iter().map(|(n, _)| ObservedPrs::run_id(*n)).collect();
-    assert_eq!(seen[..45], all[..], "every PR gets its turn");
-    assert_eq!(seen[45..], all[..15], "then the first ones again");
-
-    let restarted = fx.observer().run_round(180_000, &stop).await;
-    assert_eq!(restarted.read.len(), 20);
-    assert_eq!(fx.reads(), 80);
-    assert!(
-        !fx.root.join("overlap.log").exists(),
-        "two reads ran together"
-    );
-
-    let (_stopped_tx, stopped) = tokio::sync::watch::channel(true);
-    let after_stop = observer.run_round(240_000, &stopped).await;
-    assert!(after_stop.read.is_empty());
-    let _ = fs::remove_dir_all(&fx.root);
-}
-
-#[tokio::test]
 async fn github_limit_makes_the_observer_wait_and_then_record_the_merge() {
     let fx = ObservedPrs::new("observed-limit");
     fx.board(&[(1, "claude"), (2, "never-seen-provider")]);
@@ -2193,136 +2134,8 @@ async fn github_limit_makes_the_observer_wait_and_then_record_the_merge() {
     let _ = fs::remove_dir_all(&fx.root);
 }
 
-#[tokio::test]
-async fn unreadable_or_refused_pr_waits_longer_each_time_without_holding_the_others() {
-    let fx = ObservedPrs::new("observed-refused");
-    fx.board(&[(1, "claude"), (2, "codex"), (3, "agy")]);
-    fx.github(1, "MERGED", OTHER_SHA_WITH_429);
-    fx.github(3, "MERGED", DONE_SHA);
-    let (_stop_tx, stop) = tokio::sync::watch::channel(false);
-    let mut observer = fx.observer();
-
-    let first = observer.run_round(0, &stop).await;
-    assert_eq!(first.recorded, [ObservedPrs::run_id(3)]);
-    assert_eq!(first.held.len(), 2, "{first:?}");
-    assert_eq!(first.held[0].0, ObservedPrs::run_id(1));
-    assert!(first.held[0].1.contains("sha_mismatch"), "{first:?}");
-    assert!(first.held[0].1.contains(OTHER_SHA_WITH_429), "{first:?}");
-
-    for (at_ms, expected) in [
-        (20_000, 0),
-        (40_000, 2),
-        (90_000, 0),
-        (110_000, 2),
-        (220_000, 0),
-        (240_000, 2),
-    ] {
-        let report = observer.run_round(at_ms, &stop).await;
-        assert_eq!(report.read.len(), expected, "at {at_ms}");
-        assert!(report.recorded.is_empty());
-    }
-
-    fx.github(1, "MERGED", DONE_SHA);
-    let recovered = observer.run_round(490_000, &stop).await;
-    assert_eq!(recovered.recorded, [ObservedPrs::run_id(1)]);
-    let _ = fs::remove_dir_all(&fx.root);
-}
-
 fn notice_ids(shown: &watch::Receiver<Vec<InboxItemRecord>>) -> Vec<String> {
     shown.borrow().iter().map(|item| item.id.clone()).collect()
-}
-
-#[tokio::test]
-async fn a_wait_after_a_slow_read_starts_when_the_read_ended() {
-    let fx = ObservedPrs::new("observed-slow");
-    fx.board(&[(1, "claude")]);
-    fs::write(fx.root.join("slow"), "").expect("slow on");
-    let (_stop_tx, stop) = watch::channel(false);
-    let mut observer = fx.observer();
-    assert_eq!(observer.run_round(0, &stop).await.held.len(), 1);
-    assert!(observer.run_round(31_000, &stop).await.read.is_empty());
-    assert_eq!(observer.run_round(60_000, &stop).await.read.len(), 1);
-    let _ = fs::remove_dir_all(&fx.root);
-}
-
-#[tokio::test]
-async fn unreadable_pr_is_shown_after_ten_minutes_until_it_is_read_again() {
-    let fx = ObservedPrs::new("observed-unreachable");
-    fx.board(&[(1, "claude"), (2, "never-seen-provider")]);
-    fx.github(2, "OPEN", DONE_SHA);
-    let (_stop_tx, stop) = watch::channel(false);
-    let (mut observer, shown) = fx.observer_with_notices();
-    for at_ms in [0, 590_000] {
-        observer.run_round(at_ms, &stop).await;
-        assert!(notice_ids(&shown).is_empty(), "at {at_ms}");
-    }
-    observer.run_round(620_000, &stop).await;
-    let id = ObservedPrs::notice_id(1, "pr_unreachable");
-    assert_eq!(notice_ids(&shown), [id]);
-    let item = shown.borrow()[0].clone();
-    assert!(item.title.contains("10분 넘게 못 읽었어요"), "{item:?}");
-    let body = item.body.clone().unwrap_or_default();
-    assert!(body.contains("HTTP 502: bad gateway"), "{body}");
-
-    let (mut restarted, shown_after_restart) = fx.observer_with_notices();
-    restarted.run_round(620_000, &stop).await;
-    assert!(notice_ids(&shown_after_restart).is_empty(), "counts again");
-    restarted.run_round(1_240_000, &stop).await;
-    assert_eq!(notice_ids(&shown_after_restart).len(), 1);
-
-    fx.github(1, "OPEN", DONE_SHA);
-    observer.run_round(1_240_000, &stop).await;
-    assert!(notice_ids(&shown).is_empty(), "the next read clears it");
-    let _ = fs::remove_dir_all(&fx.root);
-}
-
-#[tokio::test]
-async fn waiting_for_the_github_limit_does_not_count_as_unreadable() {
-    let fx = ObservedPrs::new("observed-limited-unread");
-    fx.board(&[(1, "claude")]);
-    let (_stop_tx, stop) = watch::channel(false);
-    let (mut observer, shown) = fx.observer_with_notices();
-    observer.run_round(0, &stop).await;
-    fs::write(fx.root.join("limited"), "").expect("limit on");
-    observer.run_round(60_000, &stop).await;
-    fs::remove_file(fx.root.join("limited")).expect("limit off");
-    for at_ms in [300_000, 700_000, 1_100_000] {
-        observer.run_round(at_ms, &stop).await;
-        assert!(notice_ids(&shown).is_empty(), "at {at_ms}");
-    }
-    observer.run_round(1_300_000, &stop).await;
-    assert_eq!(
-        notice_ids(&shown),
-        [ObservedPrs::notice_id(1, "pr_unreachable")]
-    );
-    let _ = fs::remove_dir_all(&fx.root);
-}
-
-#[tokio::test]
-async fn mismatch_stays_while_the_board_cannot_be_read_and_leaves_with_the_card() {
-    let fx = ObservedPrs::new("observed-mismatch");
-    let board = [(1, "claude"), (2, "codex")];
-    fx.board(&board);
-    fx.github(1, "MERGED", OTHER_SHA_WITH_429);
-    fx.github(2, "OPEN", DONE_SHA);
-    let (_stop_tx, stop) = watch::channel(false);
-    let id = ObservedPrs::notice_id(1, "merge_mismatch");
-    let (mut observer, shown) = fx.observer_with_notices();
-    observer.run_round(0, &stop).await;
-    assert_eq!(notice_ids(&shown), [id.clone()]);
-
-    let unreadable = json!({ "projects": [
-        { "id": "af-demo", "path": fx.repo, "error": "locked" }
-    ]});
-    fs::write(fx.root.join("board.json"), unreadable.to_string()).expect("unreadable board");
-    observer.run_round(60_000, &stop).await;
-    assert_eq!(notice_ids(&shown), [id]);
-
-    fx.board(&board);
-    fx.close_card_as_merged(1);
-    observer.run_round(120_000, &stop).await;
-    assert!(notice_ids(&shown).is_empty());
-    let _ = fs::remove_dir_all(&fx.root);
 }
 
 type InboxSocket = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>;

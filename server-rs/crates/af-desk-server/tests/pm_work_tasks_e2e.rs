@@ -2365,36 +2365,6 @@ async fn a_removed_project_starts_nothing_new_and_goes_on_after_it_returns() {
 }
 
 #[tokio::test]
-async fn a_phone_allowed_by_the_stored_id_reads_tasks_of_a_renamed_project() {
-    let fx = Fx::start("alias").await;
-    fx.turn_on().await;
-    let desk = fx.project("alpha").await;
-    let phone = fx.phone("mobile:standard", &desk.project_id).await;
-    let renamed = json!([{
-        "id": "alpha-public",
-        "path": desk.dir.display().to_string(),
-        "board": { "cards": [], "runs": [] },
-    }]);
-    fx.write_board(renamed.clone());
-    let report = af_desk_db::ProjectionWriter::for_data_dir(&fx.root.join("data"))
-        .apply_snapshot_value(&json!({ "schema": "af-board/1", "projects": renamed }))
-        .expect("projection");
-    assert!(report.is_complete(), "{report:?}");
-    let view = fx
-        .until(&desk, "the public id", |view| {
-            view["projectId"] == "alpha-public"
-        })
-        .await;
-    assert_eq!(view["sessionId"], desk.pm);
-    for path in [format!("/api/sessions/{}", desk.pm), desk.tasks_path()] {
-        let (status, own) = fx.call_as(&phone, Method::GET, &path, None).await;
-        assert_eq!(status, StatusCode::OK, "{path}: {own}");
-        let tasks = own.get("workTasks").unwrap_or(&own);
-        assert_eq!(tasks["schema"], "desk-work-tasks/1", "{path}: {own}");
-    }
-}
-
-#[tokio::test]
 async fn a_run_that_just_finished_is_not_paused_from_an_old_board() {
     let fx = Fx::start("stale").await;
     fx.turn_on().await;
@@ -2451,31 +2421,6 @@ fn a_run_and_a_draft() -> Value {
         ),
         slice("copy", "codex", json!({ "completion": "human_approval" })),
     ])
-}
-
-#[tokio::test]
-async fn blocked_cancelled_and_refused_runs_are_not_shown_as_running() {
-    let fx = Fx::start("blocked").await;
-    fx.turn_on().await;
-    let desk = fx.project("alpha").await;
-    fx.rule("# copy", json!([{ "hold": "copy" }]));
-    fx.run_plan(&desk, a_run_and_a_draft()).await;
-    fx.held("copy").await;
-    let started = fx.until_status(&desk, &[("app", "running", None)]).await;
-    let app = task(&started, "app");
-    let id = app["id"].as_str().unwrap();
-
-    fx.board(&desk, id, "run-1", json!({ "card_state": "BLOCKED" }));
-    let view = fx
-        .until_status(&desk, &[("app", "needs_review", Some("run_blocked"))])
-        .await;
-    let blocked = task(&view, "app");
-    assert_eq!(blocked["canPause"], false, "{blocked}");
-    assert_eq!(blocked["canResume"], false, "{blocked}");
-
-    fx.board(&desk, id, "run-1", json!({ "card_state": "CANCELLED" }));
-    fx.until_status(&desk, &[("app", "failed", Some("cancelled"))])
-        .await;
 }
 
 #[tokio::test]

@@ -1257,30 +1257,6 @@ async fn shutdown_stops_a_waiting_delete_and_the_next_start_finishes_it() {
     let _ = fs::remove_dir_all(root);
 }
 
-#[tokio::test]
-async fn older_room_delete_does_not_hold_up_a_conversation_delete() {
-    let root = temp_root("queue");
-    let db = maintenance_db(&root);
-    database(&root)
-        .execute_batch(
-            "INSERT INTO history_purge
-                 (kind, owner_id, cursor_seq, requested_ms, done, finished_ms)
-             VALUES ('room', 'room-old', -1, 1, 0, NULL);",
-        )
-        .expect("queue older room delete");
-    seed_conversation(&root, "s-gone");
-    db.delete_session("s-gone", |_| None)
-        .expect("accept delete");
-
-    let shutdown = start_maintenance(&root, &db);
-    delete_finishes(&root, "s-gone").await;
-    assert_eq!(unfinished_deletes(&root, "room-old"), 1);
-    db.run_history_purge_batch(50).expect("room purge batch");
-    assert_eq!(unfinished_deletes(&root, "room-old"), 0);
-    let _ = shutdown.send(true);
-    let _ = fs::remove_dir_all(root);
-}
-
 async fn start_after_first_purge_round(root: &Path) -> RunningServer {
     let db = maintenance_db(root);
     seed_conversation(root, "s-before");

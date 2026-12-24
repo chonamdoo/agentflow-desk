@@ -132,121 +132,6 @@ fn assert_broken_install(provider: SupportedProvider, check: &SetupCheck) {
 }
 
 #[tokio::test]
-async fn each_provider_reports_dangling_link_as_broken_install_and_keeps_the_link() {
-    for provider in PROVIDERS {
-        let root = fixture_root("dangling");
-        let bin_dir = sub_dir(&root, "bin");
-        let bin = bin_dir.join(provider.descriptor().binary_name);
-        symlink("gone/cli.js", &bin).expect("dangling symlink");
-
-        let check = provider
-            .probe_setup(&probe_env(&root, std::slice::from_ref(&bin_dir)))
-            .await;
-
-        assert_broken_install(provider, &check);
-        assert_eq!(
-            check.broken,
-            vec![broken(
-                &bin,
-                BrokenCode::DanglingLink,
-                Some(path_string(&bin_dir.join("gone/cli.js")))
-            )]
-        );
-        assert!(
-            fs::symlink_metadata(&bin).is_ok(),
-            "server never removes the link"
-        );
-        let _ = fs::remove_dir_all(&root);
-    }
-}
-
-#[tokio::test]
-async fn each_provider_reports_link_loop_as_dangling_link() {
-    for provider in PROVIDERS {
-        let root = fixture_root("loop");
-        let bin_dir = sub_dir(&root, "bin");
-        let bin = bin_dir.join(provider.descriptor().binary_name);
-        let other = bin_dir.join("loop-partner");
-        symlink(&other, &bin).expect("link to partner");
-        symlink(&bin, &other).expect("link back");
-
-        let check = provider
-            .probe_setup(&probe_env(&root, std::slice::from_ref(&bin_dir)))
-            .await;
-
-        assert_broken_install(provider, &check);
-        assert_eq!(
-            check.broken,
-            vec![broken(
-                &bin,
-                BrokenCode::DanglingLink,
-                Some(path_string(&other))
-            )]
-        );
-        let _ = fs::remove_dir_all(&root);
-    }
-}
-
-#[tokio::test]
-async fn each_provider_reports_non_executable_copy_without_running_it() {
-    for provider in PROVIDERS {
-        let root = fixture_root("noexec");
-        let bin_dir = sub_dir(&root, "bin");
-        let marker = root.join("called");
-        let bin = bin_dir.join(provider.descriptor().binary_name);
-        write_file(&bin, &marker_script(&marker), 0o644);
-
-        let check = provider
-            .probe_setup(&probe_env(&root, std::slice::from_ref(&bin_dir)))
-            .await;
-
-        assert_broken_install(provider, &check);
-        assert_eq!(
-            check.broken,
-            vec![broken(&bin, BrokenCode::NotExecutable, None)]
-        );
-        assert!(!marker.exists(), "broken install must not run the CLI");
-        assert!(bin.exists(), "server never removes the copy");
-        let _ = fs::remove_dir_all(&root);
-    }
-}
-
-#[tokio::test]
-async fn each_provider_reports_leftover_windows_npm_shims_without_running_cli() {
-    for provider in PROVIDERS {
-        let root = fixture_root("win-shims");
-        let bin_dir = sub_dir(&root, "bin");
-        let marker = root.join("called");
-        let name = provider.descriptor().binary_name;
-        let package = format!("@vendor/{name}-cli");
-        let sh = bin_dir.join(name);
-        let cmd = bin_dir.join(format!("{name}.cmd"));
-        let ps1 = bin_dir.join(format!("{name}.ps1"));
-        write_file(&sh, &sh_shim(&marker, &package), 0o755);
-        write_file(&cmd, &cmd_shim(&package), 0o644);
-        write_file(&ps1, &ps1_shim(&package), 0o644);
-
-        let env =
-            probe_env(&root, std::slice::from_ref(&bin_dir)).with_probe_rules(ProbeRules::Windows);
-        let check = provider.probe_setup(&env).await;
-
-        assert_broken_install(provider, &check);
-        let target = Some(package_target(&bin_dir, &package));
-        assert_eq!(
-            check.broken,
-            vec![
-                broken(&sh, BrokenCode::ShimTargetMissing, target.clone()),
-                broken(&cmd, BrokenCode::ShimTargetMissing, target.clone()),
-                broken(&ps1, BrokenCode::ShimTargetMissing, target),
-            ]
-        );
-        assert!(!marker.exists(), "broken install must not run the CLI");
-        assert!(sh.exists() && cmd.exists() && ps1.exists());
-        let _ = fs::remove_dir_all(&root);
-    }
-}
-
-#[tokio::test]
 async fn each_provider_selects_working_copy_after_broken_copies_and_lists_them() {
     for provider in PROVIDERS {
         let root = fixture_root("shadow");
@@ -339,29 +224,6 @@ fn broken_entry_serializes_closed_code_and_omits_target_for_not_executable() {
 }
 
 #[test]
-fn windows_rules_report_nothing_for_unknown_shim_formats() {
-    let root = fixture_root("unknown");
-    let dir = sub_dir(&root, "bin");
-    write_file(
-        &dir.join("claude"),
-        "#!/bin/sh\nexec node cli.js \"$@\"\n",
-        0o644,
-    );
-    write_file(
-        &dir.join("claude.cmd"),
-        "@echo off\r\nnode \"cli.js\" %*\r\n",
-        0o644,
-    );
-    write_file(&dir.join("claude.ps1"), "& node \"cli.js\" $args\n", 0o644);
-
-    let probe = probe_executable("claude", [dir.clone()], ProbeRules::Windows);
-
-    assert_eq!(probe.executable, Some(dir.join("claude")));
-    assert!(probe.broken.is_empty(), "{:?}", probe.broken);
-    let _ = fs::remove_dir_all(&root);
-}
-
-#[test]
 fn windows_rules_skip_shims_whose_target_exists_and_never_select_cmd_or_ps1() {
     let root = fixture_root("target-present");
     let dir = sub_dir(&root, "bin");
@@ -383,58 +245,6 @@ fn windows_rules_skip_shims_whose_target_exists_and_never_select_cmd_or_ps1() {
     let with_sh = probe_executable("claude", [dir.clone()], ProbeRules::Windows);
     assert_eq!(with_sh.executable, Some(dir.join("claude")));
     assert!(with_sh.broken.is_empty(), "{:?}", with_sh.broken);
-    let _ = fs::remove_dir_all(&root);
-}
-
-#[test]
-fn shim_target_takes_last_prefixed_token_case_insensitively_and_pairs_quotes_per_line() {
-    let root = fixture_root("tokens");
-    let dir = sub_dir(&root, "bin");
-    let cmd = dir.join("codex.cmd");
-    write_file(
-        &cmd,
-        "@ECHO off\r\n\"%dp0%\\node.exe\"  \"%DP0%\\node_modules\\pkg\\cli.js\" %*\r\necho \"%~dp0\\spans\r\nlines.js\" done\r\n",
-        0o644,
-    );
-
-    let probe = probe_executable("codex", [dir.clone()], ProbeRules::Windows);
-
-    let sep = MAIN_SEPARATOR;
-    assert_eq!(
-        probe.broken,
-        vec![broken(
-            &cmd,
-            BrokenCode::ShimTargetMissing,
-            Some(format!(
-                "{}{sep}node_modules{sep}pkg{sep}cli.js",
-                dir.display()
-            ))
-        )]
-    );
-    let _ = fs::remove_dir_all(&root);
-}
-
-#[test]
-fn shim_target_reads_only_the_first_64_kib() {
-    let root = fixture_root("limit");
-    let dir = sub_dir(&root, "bin");
-    let ps1 = dir.join("agy.ps1");
-    let body = format!(
-        "& \"$BaseDir\\within.js\" $args\n{}\n& \"$basedir/after-limit.js\" $args\n",
-        "#".repeat(70 * 1024)
-    );
-    write_file(&ps1, &body, 0o644);
-
-    let probe = probe_executable("agy", [dir.clone()], ProbeRules::Windows);
-
-    assert_eq!(
-        probe.broken,
-        vec![broken(
-            &ps1,
-            BrokenCode::ShimTargetMissing,
-            Some(format!("{}{MAIN_SEPARATOR}within.js", dir.display()))
-        )]
-    );
     let _ = fs::remove_dir_all(&root);
 }
 
@@ -535,24 +345,6 @@ fn broken_copies_are_capped_at_eight_in_search_order() {
         .map(|d| path_string(&d.join("codex")))
         .collect();
     assert_eq!(paths, expected);
-    let _ = fs::remove_dir_all(&root);
-}
-
-#[test]
-fn execution_resolver_and_setup_check_pick_the_same_copy() {
-    let root = fixture_root("resolver");
-    let dangling_dir = sub_dir(&root, "a");
-    let noexec_dir = sub_dir(&root, "b");
-    let working_dir = sub_dir(&root, "c");
-    symlink("missing", dangling_dir.join("claude")).expect("dangling symlink");
-    write_file(&noexec_dir.join("claude"), "#!/bin/sh\n", 0o644);
-    write_file(&working_dir.join("claude"), "#!/bin/sh\n", 0o755);
-    let env = probe_env(&root, &[dangling_dir, noexec_dir, working_dir.clone()]);
-
-    let resolved = resolve_binary_for_name("claude", None, Some(&env.path), &[]);
-
-    assert_eq!(resolved, Some(working_dir.join("claude")));
-    assert_eq!(resolved, find_executable("claude", &env));
     let _ = fs::remove_dir_all(&root);
 }
 

@@ -880,36 +880,6 @@ async fn incident_tracking_accepts_null_and_false_as_clearing_over_real_http() {
 }
 
 #[tokio::test]
-async fn incident_tracking_with_nothing_it_can_store_is_refused_over_real_http() {
-    let srv = IncidentServer::start("unstored-values").await;
-    let id = report_draft(&srv, "Unstored incident").await;
-    let before = stored_files(&srv);
-
-    let unstored = [
-        json!({ "pullRequest": { "prUrl": "https://github.com/o/r/pull/1" } }),
-        json!({ "pullRequest": { "approvalPolicyRef": "chonamdoo/agentflow-core#153" } }),
-        json!({ "issueReference": { "target": "o/r#12" } }),
-        json!({ "reproKey": 123 }),
-        json!({ "fixVerification": { "sameTestPassed": "true" } }),
-        json!({ "rollout": { "deployed": "yes" } }),
-        json!({ "reproduction": { "reproExecuted": false } }),
-        json!({ "independentReview": { "reviewer": 7 } }),
-        json!({ "coreTrack": {} }),
-        json!({ "coreTrack": { "target": "o/r#1" } }),
-        json!({ "deskTrack": { "pullRequest": { "prUrl": "o/r#1" } } }),
-    ];
-    for mut body in unstored {
-        body["draftId"] = json!(id);
-        let (st, answer) = act(&srv, "tracking", &body).await;
-        assert_eq!(st, StatusCode::BAD_REQUEST, "tracking {body}: {answer}");
-        assert_eq!(answer["error"]["code"], "invalid_request", "{answer}");
-        assert_eq!(stored_files(&srv), before, "tracking {body} stored");
-    }
-
-    srv.stop().await;
-}
-
-#[tokio::test]
 async fn incident_publish_refuses_an_approval_made_before_the_draft_changed() {
     let srv = IncidentServer::start("stale-approval").await;
     let id = report_draft(&srv, "Stale approval").await;

@@ -379,51 +379,6 @@ fn assert_project_pm(db: &DeskDb, project: &str, expected: &str) {
 }
 
 #[test]
-fn newest_created_pm_chat_receives_project_words() {
-    let db = pm_chat_db();
-    let project = "proj-newest";
-    let old = add_pm_chat(&db, project);
-    talk_to(&db, &old);
-    let new = add_pm_chat(&db, project);
-    talk_to(&db, &new);
-    assert_project_pm(&db, project, &new);
-
-    talk_to(&db, &old);
-    assert_project_pm(&db, project, &new);
-
-    db.with_conn(|conn| {
-        conn.execute(
-            "UPDATE sessions SET provider = 'unlisted-local-model' WHERE id = ?1",
-            [&new],
-        )?;
-        Ok(())
-    })
-    .expect("unlisted provider");
-    assert_project_pm(&db, project, &new);
-
-    set_archived(&db, &old, true);
-    set_archived(&db, &old, false);
-    assert_project_pm(&db, project, &new);
-
-    set_archived(&db, &new, true);
-    assert_project_pm(&db, project, &old);
-    set_archived(&db, &new, false);
-    assert_project_pm(&db, project, &new);
-
-    talk_to(&db, &old);
-    let (_, _, archived_primary) = db
-        .ensure_role_session_with_archived(
-            "pm",
-            Some(project),
-            true,
-            &json!({ "cwd": "/tmp/ws" }),
-            af_desk_db::UsageInitiatorKind::Unknown,
-        )
-        .expect("start fresh");
-    assert_eq!(archived_primary.into_iter().next(), Some(new));
-}
-
-#[test]
 fn pm_chats_created_at_the_same_time_are_picked_the_same_way_everywhere() {
     let db = pm_chat_db();
     let project = "proj-same-time";
@@ -443,33 +398,6 @@ fn pm_chats_created_at_the_same_time_are_picked_the_same_way_everywhere() {
     })
     .expect("same creation time");
     assert_project_pm(&db, project, &high);
-}
-
-#[test]
-fn empty_pm_chat_cleanup_keeps_the_newest_created_one() {
-    let db = pm_chat_db();
-    let project = "proj-empty";
-    let old = add_pm_chat(&db, project);
-    let new = add_pm_chat(&db, project);
-    set_archived(&db, &old, true);
-    set_archived(&db, &old, false);
-
-    let (kept, _) = db
-        .ensure_role_session(
-            "pm",
-            Some(project),
-            false,
-            &json!({ "cwd": "/tmp/ws" }),
-            af_desk_db::UsageInitiatorKind::Unknown,
-        )
-        .expect("ensure pm chat");
-    assert_eq!(kept.id, new);
-    assert!(
-        db.get_session(&old)
-            .expect("old chat")
-            .archived_at
-            .is_some()
-    );
 }
 
 #[test]

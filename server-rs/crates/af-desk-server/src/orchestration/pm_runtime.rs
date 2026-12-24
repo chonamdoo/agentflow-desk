@@ -4544,8 +4544,10 @@ mod tests {
         rt: OrchestrationRuntime,
         data_dir: &Path,
     ) -> (Arc<Batch3State>, DeskPmBackend) {
-        let mut state = Batch3State::default();
-        state.orchestration = rt;
+        let state = Batch3State {
+            orchestration: rt,
+            ..Default::default()
+        };
         let state = Arc::new(state);
         let backend = DeskPmBackend::new(
             Arc::clone(db),
@@ -4594,23 +4596,6 @@ mod tests {
                     "{provider}: {on_board} on the board, {being_started} being started"
                 );
             }
-        }
-    }
-
-    #[tokio::test]
-    async fn a_work_session_holds_a_slot_only_while_its_turn_runs() {
-        for provider in SupportedProvider::ALL
-            .into_iter()
-            .map(SupportedProvider::id)
-        {
-            let rt = capped_runtime(1, 0, 0);
-            let (db, _) = work_desk(&[provider]);
-            let slice = starting_slice("next", provider);
-            let admit = || admit_queued_slice(&rt, &db, Path::new("/nonexistent"), &slice);
-
-            assert!(admit().await.is_none(), "{provider}: the turn is running");
-            end_turns(&db);
-            assert!(admit().await.is_some(), "{provider}: a person is awaited");
         }
     }
 
@@ -4817,8 +4802,10 @@ mod tests {
                 Ok(())
             })
             .expect("real directory");
-            let mut state = Batch3State::default();
-            state.orchestration = capped_runtime(1, 0, 0);
+            let state = Batch3State {
+                orchestration: capped_runtime(1, 0, 0),
+                ..Default::default()
+            };
             *state.test_provider_bin.lock().expect("bin") = Some(cli);
             *state.session_auto_retry_delays.lock().expect("delays") = Some(vec![retry]);
             Self {

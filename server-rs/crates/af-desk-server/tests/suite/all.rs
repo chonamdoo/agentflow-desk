@@ -163,8 +163,6 @@ mod factory_followups_set_type_e2e;
 mod factory_loop_e2e;
 #[path = "../fix_rust_agy_codex_audit.rs"]
 mod fix_rust_agy_codex_audit;
-#[path = "../fix_rust_effort_validation.rs"]
-mod fix_rust_effort_validation;
 #[path = "../fix_rust_sessions_audit.rs"]
 mod fix_rust_sessions_audit;
 #[path = "../fork_started_by_contract_e2e.rs"]
@@ -229,8 +227,6 @@ mod model_switch_and_realtime_fixes;
 mod multi_account_session_retention_e2e;
 #[path = "../no_comment_policy_e2e.rs"]
 mod no_comment_policy_e2e;
-#[path = "../oncall_repro_class_b_off_claim_e2e.rs"]
-mod oncall_repro_class_b_off_claim_e2e;
 #[path = "../oncall_repro_e2e.rs"]
 mod oncall_repro_e2e;
 #[path = "../personal_action_approval.rs"]

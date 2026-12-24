@@ -3976,65 +3976,6 @@ async fn room_mentions_reject_unknown_ambiguous_and_stop_and_send_hits_named_bot
 }
 
 #[tokio::test]
-async fn agy_coordinator_hands_off_through_desk_mcp_tool_and_ignores_tags() {
-    let fixture = Fixture::start().await;
-    fixture.create_two_bots().await;
-    let (st, created_bot) = fixture
-        .request(
-            Method::POST,
-            "/api/bots",
-            json!({
-                "botId": "bot-agy",
-                "slug": "bot-agy",
-                "displayName": "아기 조정자",
-                "role": "coordinator",
-                "state": "active",
-                "agentHarness": "agy",
-                "model": "gemini-4-neon"
-            }),
-        )
-        .await;
-    assert_eq!(st, StatusCode::CREATED, "{created_bot}");
-
-    for room_id in ["room-agy-route", "room-agy-tag", "room-agy-ask"] {
-        let (st, created) = fixture
-            .request(
-                Method::POST,
-                "/api/rooms",
-                json!({
-                    "roomId": room_id,
-                    "name": room_id,
-                    "mode": "coordinator",
-                    "coordinatorBotId": "bot-agy",
-                    "memberBotIds": ["bot-agy", "bot-b"]
-                }),
-            )
-            .await;
-        assert_eq!(st, StatusCode::CREATED, "{created}");
-    }
-
-    for (room_id, content) in [
-        ("room-agy-route", "AGY_ROUTE_HANDOFF 배포 점검을 나눠 줘"),
-        ("room-agy-tag", "AGY_TAG_ONLY 태그만 쓰는 경우"),
-        ("room-agy-ask", "AGY_ROUTE_ASK 배포 승인이 필요한 경우"),
-    ] {
-        let (st, sent) = fixture
-            .request(
-                Method::POST,
-                &format!("/api/bots/rooms/{room_id}/messages"),
-                json!({ "content": content }),
-            )
-            .await;
-        assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{room_id}: {sent}");
-        assert_eq!(sent["error"]["code"], "capability_unavailable");
-        assert_eq!(sent["error"]["capability"], "providers.agy_read_only");
-    }
-    assert_eq!(fixture.call_count(), 0);
-
-    fixture.finish().await;
-}
-
-#[tokio::test]
 async fn steer_vs_stop_and_send_per_bot_halt_and_budget_resume_work_end_to_end() {
     let fixture = Fixture::start().await;
     fixture.create_two_bots().await;

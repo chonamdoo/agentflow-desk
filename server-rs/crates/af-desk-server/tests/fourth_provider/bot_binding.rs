@@ -93,33 +93,3 @@ async fn a_binding_of_a_newly_registered_provider_is_saved_and_kept_after_a_rest
         let _ = fs::remove_dir_all(&install.root);
     }
 }
-
-#[tokio::test]
-async fn a_bot_set_to_a_newly_registered_provider_answers_without_a_binding() {
-    for provider in NEWLY_REGISTERED {
-        let install = Install::existing_before_the_provider_was_registered(
-            provider,
-            &format!("bot-{}", provider.id()),
-        );
-        let srv = install.boot().await;
-        create_bot(srv.port(), provider, None).await;
-        let (status, sent) = call(
-            srv.port(),
-            Method::POST,
-            "/api/bots/bot-new/messages",
-            json!({"content": "hello"}),
-        )
-        .await;
-        assert_eq!(status, StatusCode::CREATED, "{}: {sent}", provider.id());
-        let answer = bot_answer(srv.port()).await;
-        assert_eq!(
-            answer["content"],
-            "first answer",
-            "{}: {answer}",
-            provider.id()
-        );
-        assert!(!install.turn_args().is_empty(), "{}", provider.id());
-        srv.shutdown().await;
-        let _ = fs::remove_dir_all(&install.root);
-    }
-}

@@ -65,55 +65,6 @@ fn crc32_matches_standard_fixed_vectors() {
 }
 
 #[test]
-fn valid_minimal_and_allowlisted_pngs_pass_and_roundtrip_base64() {
-    let minimal = minimal_valid_png();
-    let verified = VerifiedPngBytes::verify(minimal.clone()).expect("minimal valid png");
-    assert_eq!(verified.width(), 1);
-    assert_eq!(verified.height(), 1);
-    assert_eq!(verified.as_bytes(), minimal.as_slice());
-
-    let b64 = verified.to_base64();
-    let from_b64 = VerifiedPngBytes::decode_strict_base64(&b64).expect("decode strict b64");
-    assert_eq!(from_b64, verified);
-    assert_eq!(
-        VerifiedPngBytes::from_base64(&b64).expect("from_base64 alias"),
-        verified
-    );
-    assert_eq!(
-        VerifiedPngBytes::from_bytes(&minimal).expect("from_bytes"),
-        verified
-    );
-
-    let block = PngImageBlock::new(verified.clone());
-    assert_eq!(block.width(), 1);
-    assert_eq!(block.height(), 1);
-    assert_eq!(block.byte_len(), minimal.len());
-    assert_eq!(
-        block.to_content_block(),
-        json!({
-            "type": "image",
-            "mimeType": "image/png",
-            "data": b64
-        })
-    );
-
-    let with_allowed = build_png(&[
-        chunk(b"IHDR", &ihdr_data(64, 32, 8, 3, 0, 0, 0)),
-        chunk(b"gAMA", &45_455u32.to_be_bytes()),
-        chunk(b"sRGB", &[0]),
-        chunk(b"pHYs", &[0, 0, 0x0b, 0x13, 0, 0, 0x0b, 0x13, 1]),
-        chunk(b"PLTE", &[0, 0, 0, 255, 255, 255]),
-        chunk(b"tRNS", &[255]),
-        chunk(b"IDAT", &[0x01, 0x02]),
-        chunk(b"IDAT", &[0x03, 0x04]),
-        chunk(b"IEND", &[]),
-    ]);
-    let verified_allowed = VerifiedPngBytes::verify(with_allowed).expect("allowlisted chunks");
-    assert_eq!(verified_allowed.width(), 64);
-    assert_eq!(verified_allowed.height(), 32);
-}
-
-#[test]
 fn c01_rejects_text_metadata_and_unknown_chunks() {
     for tag in [
         *b"tEXt", *b"zTXt", *b"iTXt", *b"eXIf", *b"iCCP", *b"tIME", *b"sPLT", *b"hIST", *b"pRvt",

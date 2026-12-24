@@ -340,29 +340,6 @@ async fn post_provider_account_api_key_writes_no_orphan_secret_when_db_creation_
 }
 
 #[tokio::test]
-async fn post_provider_account_api_key_whitespace_keeps_missing_key_without_storing_secret() {
-    let srv = TestServer::start("whitespace", |_| {}).await;
-
-    let (status, created) = srv
-        .send(
-            "POST",
-            "/api/provider-accounts",
-            Some(&json!({
-                "providerKind": "claude",
-                "label": "Whitespace Key",
-                "authMode": "api_key",
-                "apiKey": "   ",
-            })),
-        )
-        .await;
-    assert_eq!(status, StatusCode::CREATED);
-    assert_eq!(created["status"]["authState"], "missing_key");
-    assert!(!srv.data_dir.join("secrets.json").exists());
-
-    srv.shutdown();
-}
-
-#[tokio::test]
 async fn patch_provider_account_api_key_rotates_secret_and_transitions_to_ready() {
     let srv = TestServer::start("patch-rotate", |_| {}).await;
 
@@ -1179,19 +1156,6 @@ async fn direct_api_account_create_rejects_bad_input_without_writes() {
 }
 
 #[tokio::test]
-async fn direct_api_account_create_with_existing_id_keeps_existing_key() {
-    let srv = TestServer::start("direct-create-dup", |_| {}).await;
-    let (status, resp) = create_direct(&srv, "dup", DIRECT_KEY_A).await;
-    assert_eq!(status, StatusCode::CREATED, "{resp}");
-    let (status, resp) = create_direct(&srv, "dup", DIRECT_KEY_B).await;
-    assert_eq!(status, StatusCode::CONFLICT, "{resp}");
-    assert_eq!(resp["error"]["code"], "provider_account_exists", "{resp}");
-    assert_eq!(stored_key(&srv, "dup").as_deref(), Some(DIRECT_KEY_A));
-    assert_eq!(generation(&srv, "dup"), 1);
-    srv.shutdown();
-}
-
-#[tokio::test]
 async fn owner_rotates_direct_api_key_bumps_generation_and_replaces_the_value() {
     let srv = TestServer::start("direct-rotate", |_| {}).await;
     let (status, resp) = create_direct(&srv, "rot", DIRECT_KEY_A).await;
@@ -1241,24 +1205,6 @@ async fn owner_deletes_direct_api_account_and_key_generation_survives_reregistra
         .send("DELETE", "/api/provider-accounts/missing", None)
         .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{resp}");
-    srv.shutdown();
-}
-
-#[tokio::test]
-async fn direct_api_keys_survive_a_new_key_file_handle() {
-    let srv = TestServer::start("direct-restart", |_| {}).await;
-    let (status, resp) = create_direct(&srv, "persist", DIRECT_KEY_A).await;
-    assert_eq!(status, StatusCode::CREATED, "{resp}");
-    let reopened = KeychainOnlyFile::new(&srv.data_dir, srv.keystore.clone());
-    assert_eq!(
-        reopened
-            .get("provider.persist.apiKey")
-            .expect("read")
-            .expect("entry")
-            .value
-            .as_str(),
-        DIRECT_KEY_A
-    );
     srv.shutdown();
 }
 

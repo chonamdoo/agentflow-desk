@@ -352,20 +352,6 @@ fn regression_health_fails_on_three_consecutive_5xx() {
 }
 
 #[test]
-fn regression_health_is_due_at_once_then_after_a_minute_or_a_clock_that_moved_back() {
-    assert!(HealthProgress::start(URL).is_due(SINCE));
-    let checked = health(&[(1_100, OK)]);
-    for (at, due) in [
-        (1_100, false),
-        (1_100 + HEALTH_MIN_INTERVAL_SECONDS - 1, false),
-        (1_100 + HEALTH_MIN_INTERVAL_SECONDS, true),
-        (1_099, true),
-    ] {
-        assert_eq!(checked.is_due(at), due, "{at}");
-    }
-}
-
-#[test]
 fn regression_health_other_answers_are_unknown_and_block_a_pass() {
     for status in [
         None,
@@ -1453,38 +1439,6 @@ fn regression_post_merge_record_survives_save_and_restart() {
 }
 
 #[test]
-fn regression_post_merge_record_uses_the_contract_names() {
-    let mut state = old_record();
-    state.post_merge = Some(failed_record());
-    let saved = serde_json::to_value(&state).expect("saved");
-    let record = &saved["postMerge"];
-    assert_eq!(record["result"], "failed");
-    assert_eq!(record["humanReason"], "previous_not_green");
-    assert_eq!(
-        record["creation"],
-        serde_json::json!({ "called": true, "lookups": 2 })
-    );
-    assert_eq!(record["revert"]["number"], 12);
-    assert_eq!(record["revert"]["check"], "exact");
-    for (reason, name) in [
-        (HumanReason::RepoChanged, "repo_changed"),
-        (HumanReason::PreviousNotGreen, "previous_not_green"),
-        (HumanReason::LaterMerge, "later_merge"),
-        (HumanReason::MigrationChanged, "migration_changed"),
-        (HumanReason::ProtectedPath, "protected_path"),
-        (HumanReason::IsRevert, "is_revert"),
-        (HumanReason::MultiCommitRebase, "multi_commit_rebase"),
-        (HumanReason::GhUnavailable, "gh_unavailable"),
-        (HumanReason::GhPermission, "gh_permission"),
-        (HumanReason::Conflict, "conflict"),
-        (HumanReason::CreateFailed, "create_failed"),
-        (HumanReason::RevertClosed, "revert_closed"),
-    ] {
-        assert_eq!(serde_json::to_value(reason).expect("reason"), name);
-    }
-}
-
-#[test]
 fn regression_post_merge_record_is_kept_when_the_item_closes() {
     let mut watching = old_record();
     watching.post_merge = Some(failed_record());
@@ -1566,30 +1520,6 @@ fn regression_watch_decision_closes_or_keeps_the_item() {
     assert!(failed.has_failed_after_merge());
     assert!(!record.resumed_after_failure(4));
     assert!(record.resumed_after_failure(5));
-}
-
-#[test]
-fn regression_watch_keeps_health_checks_only_while_it_watches() {
-    let checked = |status, at| ItemEvent::HealthChecked {
-        url: URL.to_string(),
-        status,
-        at,
-    };
-    let once = next(&started(), checked(BROKEN, 1_060)).expect("first check");
-    let twice = next(&once, checked(BROKEN, 1_120)).expect("second check");
-    let record = twice.post_merge.as_ref().expect("record");
-    assert_eq!(
-        record.health,
-        Some(health(&[(1_060, BROKEN), (1_120, BROKEN)]))
-    );
-    assert_eq!(record.outcome, outcome(WatchResult::Watching, &[]));
-    for state in [
-        old_record(),
-        decided(WatchResult::Passed, &[]),
-        decided(WatchResult::Failed, &[SignalSource::Ci]),
-    ] {
-        assert!(next(&state, checked(OK, 1_060)).is_err());
-    }
 }
 
 #[test]

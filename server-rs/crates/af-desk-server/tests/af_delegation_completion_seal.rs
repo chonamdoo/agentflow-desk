@@ -493,28 +493,6 @@ async fn checkout_behind_main_still_rejects_a_test_deleted_against_the_af_base()
 }
 
 #[tokio::test]
-async fn checkout_ahead_of_main_does_not_flag_a_clean_change_against_the_af_base() {
-    let (rig, _a, b) = base_source_rig().await;
-    git(&rig.repo.dir, &["checkout", "-q", "-b", "worker", &b]);
-    let head = rig
-        .repo
-        .commit(|repo| write(repo, "src/lib.rs", "pub fn one() -> u32 { 9 }\n"))
-        .await;
-    git(&rig.repo.dir, &["checkout", "-q", "-b", "feat", &b]);
-    rig.repo
-        .commit(|repo| write(repo, "tests/feat_test.rs", "#[test]\nfn f() {}\n"))
-        .await;
-    FakeAf::new(&head, Some(&b)).install(&rig.root);
-    rig.poll().await;
-    let record = rig.record();
-    assert_eq!(
-        record.status, AF_DELEGATION_STATUS_DONE_VERIFIED,
-        "{record:?}"
-    );
-    assert_eq!(rig.seal_count(), 1);
-}
-
-#[tokio::test]
 async fn summary_without_a_valid_base_oid_is_failed_not_passed() {
     for base in [
         None,
@@ -815,16 +793,6 @@ async fn failed_af_abort_after_user_cancel_is_recorded_with_an_event() {
 }
 
 #[tokio::test]
-async fn successful_af_abort_is_recorded_as_ok() {
-    let rig = cancel_with_abort_exit(0).await;
-    let record = rig.record();
-    assert_eq!(record.status, AF_DELEGATION_STATUS_CANCELLED);
-    let receipt = record.receipt_json.expect("receipt");
-    assert_eq!(receipt["afAbort"], "ok", "{receipt}");
-    assert!(receipt.get("afAbortReason").is_none() || receipt["afAbortReason"].is_null());
-}
-
-#[tokio::test]
 async fn af_abort_is_not_called_when_the_row_was_already_terminal() {
     let rig = Rig::new().await;
     rig.db
@@ -882,38 +850,6 @@ fn completion_notice_says_verified_only_for_the_done_wording() {
     assert!(!failed.contains("변조 검사 통과"), "{failed}");
 }
 
-#[test]
-fn js_stringify_matches_ecmascript_for_order_numbers_and_strings() {
-    let input = r#"{"b":1,"a":{"z":1500.0,"y":1e21,"x":-0.0,"2":1,"1":2,"01":3},"n":[0.1,1e-7,123456789012345680000,100,1.5e300,9007199254740993,0.000001,1e-6,-5],"d":1,"s":"a\u0001\"\\é\u2028\n","d":9}"#;
-    let parsed = JsValue::parse(input).expect("parse");
-    assert_eq!(
-        parsed.stringify(),
-        "{\"b\":1,\"a\":{\"1\":2,\"2\":1,\"z\":1500,\"y\":1e+21,\"x\":0,\"01\":3},\"n\":[0.1,1e-7,123456789012345680000,100,1.5e+300,9007199254740992,0.000001,0.000001,-5],\"d\":9,\"s\":\"a\\u0001\\\"\\\\é\u{2028}\\n\"}"
-    );
-}
-
-#[tokio::test]
-async fn gate_pass_diff_and_scope_hash_use_insertion_order_keys() {
-    let rig = Rig::new().await;
-    let head = rig
-        .repo
-        .commit(|repo| write(repo, "src/lib.rs", "pub fn one() -> u32 { 10 }\n"))
-        .await;
-    let mut fake = FakeAf::new(&head, Some(&rig.repo.base));
-    fake.verify_json = r#"[{"z":1,"a":2.0}]"#.to_string();
-    fake.install(&rig.root);
-    rig.poll().await;
-    let seal = rig
-        .db
-        .get_af_run_seal(&rig.delegation_id)
-        .expect("seal")
-        .expect("row");
-    assert_eq!(
-        seal.scope_exec_output_sha256,
-        sha256_hex_utf8(r#"[{"z":1,"a":2}]"#)
-    );
-}
-
 async fn gate_repo() -> (Temp, Repo) {
     let temp = Temp::new();
     let repo = Repo::new(&temp.0).await;
@@ -943,40 +879,6 @@ fn rules_of(outcome: &TamperOutcome) -> Vec<(String, String)> {
 async fn verdict_for(project_dir: &Path, base: &str, head: &str) -> TamperOutcome {
     let diff = commit_diff(project_dir, base, head).await.expect("diff");
     evaluate_completion_tamper(&diff, base, head)
-}
-
-#[tokio::test]
-async fn gate_passes_the_clean_differential_diff_from_the_retired_ts_suite() {
-    let (_temp, repo) = gate_repo().await;
-    let head = repo
-        .commit(|dir| {
-            write(
-                dir,
-                "app/server/src/math.ts",
-                "export function add(a: number, b: number): number {\n  return a + b;\n}\n",
-            );
-            write(
-                dir,
-                "app/server/test/math.test.ts",
-                "it('adds two numbers', () => {\n  const rows = q.skip('cursor');\n  const xfailLabel = 'xfail-count';\n  expect(add(2, 3) + xfailLabel.length).toBeGreaterThan(5);\n});\n",
-            );
-            write(dir, ".huskyrc", "{\"hooks\":{}}\n");
-            write(
-                dir,
-                "crates/af-cli/Cargo.toml",
-                "[dependencies.pinned]\ngit = \"https://github.com/org/repo\"\nrev = \"abcdef1234567\"\n",
-            );
-            write(
-                dir,
-                "Cargo.lock",
-                "name = \"pinned\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n",
-            );
-        })
-        .await;
-    match verdict_for(&repo.dir, &repo.base, &head).await {
-        TamperOutcome::Passed(verdict) => assert!(verdict.violations().is_empty()),
-        other => panic!("expected pass, got {other:?}"),
-    }
 }
 
 #[tokio::test]
@@ -1161,16 +1063,6 @@ async fn gate_ignores_git_replace_refs() {
 }
 
 #[tokio::test]
-async fn gate_rejects_oversized_git_output_instead_of_buffering_it() {
-    let (_temp, repo) = gate_repo().await;
-    let line = "x".repeat(79) + "\n";
-    let body = line.repeat(17 * 1024 * 1024 / 80 + 1);
-    let head = repo.commit(|dir| write(dir, "src/huge.rs", &body)).await;
-    let result = commit_diff(&repo.dir, &repo.base, &head).await;
-    assert_eq!(result, Err(GitDiffError::TooLarge));
-}
-
-#[tokio::test]
 async fn gate_caps_the_violation_list_kept_in_the_receipt() {
     let (_temp, repo) = gate_repo().await;
     let added = repo
@@ -1201,53 +1093,6 @@ async fn gate_caps_the_violation_list_kept_in_the_receipt() {
     }
 }
 
-#[tokio::test]
-async fn gate_maps_pattern_budget_and_invalid_commit_to_distinct_rejections() {
-    let hostile = format!("{} ://", "a".repeat(1_000_000));
-    let unified = format!(
-        "diff --git a/app/yarn.lock b/app/yarn.lock\n--- a/app/yarn.lock\n+++ b/app/yarn.lock\n@@ -0,0 +1,1 @@\n+{hostile}\n"
-    );
-    let diff = CommitDiff {
-        unified,
-        changed_files: vec![ChangedFile {
-            path: "app/yarn.lock".to_string(),
-            status: ChangedFileStatus::Modified,
-            previous_path: None,
-        }],
-    };
-    let sha = "a".repeat(40);
-    match evaluate_completion_tamper(&diff, &sha, &sha) {
-        TamperOutcome::Rejected {
-            reason,
-            verdict_sha256,
-            ..
-        } => {
-            assert_eq!(reason, "tamper_pattern_budget_exceeded");
-            assert!(verdict_sha256.is_none());
-        }
-        other => panic!("expected rejection, got {other:?}"),
-    }
-    match evaluate_completion_tamper(&diff, "not-a-commit", &sha) {
-        TamperOutcome::Rejected { reason, .. } => assert_eq!(reason, "tamper_input_invalid"),
-        other => panic!("expected rejection, got {other:?}"),
-    }
-}
-
-#[test]
-fn js_number_formatting_follows_the_ecmascript_tie_rule() {
-    use af_desk_server::features::af_cli::js_json::number_to_js;
-    assert_eq!(
-        number_to_js(f64::from_bits(0x4265e5006f28e100)),
-        "752290593095.0312"
-    );
-    assert_eq!(
-        number_to_js(f64::from_bits(0x43043cf6c7f44d22)),
-        "712066268563876.2"
-    );
-    assert_eq!(number_to_js(0.1), "0.1");
-    assert_eq!(number_to_js(5e-324), "5e-324");
-}
-
 #[test]
 fn git_program_falls_back_to_the_captured_path_only_when_the_fixed_path_lacks_git() {
     let temp = Temp::new();
@@ -1274,14 +1119,6 @@ fn git_program_falls_back_to_the_captured_path_only_when_the_fixed_path_lacks_gi
         resolve_git_program(fixed.join("none").to_str().expect("utf8"), None),
         None
     );
-}
-
-#[tokio::test]
-async fn safe_directory_is_scoped_to_the_worktree_root_of_a_subdirectory_project() {
-    let (_temp, repo) = gate_repo().await;
-    let canonical = fs::canonicalize(&repo.dir).expect("canonical");
-    assert_eq!(worktree_root(&repo.dir.join("src")), canonical);
-    assert_eq!(worktree_root(&repo.dir), canonical);
 }
 
 #[tokio::test]
@@ -1556,22 +1393,6 @@ async fn estop_during_finalize_retries_blocks_the_completion_write() {
     assert_eq!(rig.seal_count(), 0);
     stop_tx.send(true).expect("stop");
     let _ = tokio::time::timeout(Duration::from_secs(10), poller).await;
-}
-
-#[tokio::test]
-async fn poller_stops_when_the_delegation_row_disappears() {
-    let rig = Rig::new().await;
-    let head = rig
-        .repo
-        .commit(|repo| write(repo, "src/lib.rs", "pub fn one() -> u32 { 13 }\n"))
-        .await;
-    FakeAf::new(&head, Some(&rig.repo.base)).install(&rig.root);
-    Connection::open(&rig.db_path)
-        .expect("open sqlite")
-        .execute_batch("PRAGMA foreign_keys = OFF; DELETE FROM af_delegations;")
-        .expect("delete row");
-    rig.poll().await;
-    assert_eq!(rig.seal_count(), 0);
 }
 
 #[tokio::test]

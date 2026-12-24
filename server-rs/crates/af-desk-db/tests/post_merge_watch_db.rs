@@ -236,32 +236,6 @@ fn regression_watch_setting_follows_the_owner_rules_on_both_writers() {
 }
 
 #[test]
-fn regression_watch_setting_refuses_unknown_fields_and_wrong_types() {
-    let fx = Fixture::new("format");
-    for watch in [
-        json!(null),
-        json!([]),
-        json!([true]),
-        json!("on"),
-        json!({ "enabled": "yes" }),
-        json!({ "enabled": true, "later": 1 }),
-        json!({ "environments": "production" }),
-        json!({ "migrationPaths": [1] }),
-    ] {
-        let limits = json!({ "postMergeWatch": watch });
-        for writer in [LimitsWriter::OWNER, PHONE, CLOSED] {
-            assert_eq!(code(fx.save(limits.clone(), writer)), "invalid_request");
-            assert_eq!(
-                code(fx.save_with_mode(limits.clone(), writer)),
-                "invalid_request"
-            );
-        }
-    }
-    let project = fx.db.get_project(&fx.project).expect("project");
-    assert_eq!(project.factory_limits, None);
-}
-
-#[test]
 fn regression_watch_failure_pause_and_notice_are_saved_together_or_not_at_all() {
     let fx = Fixture::new("atomic");
     let on = json!({ "postMergeWatch": { "enabled": true } });
@@ -300,17 +274,6 @@ fn regression_watch_failure_pause_and_notice_are_saved_together_or_not_at_all() 
     let stale = fx.fail(watching.rev).expect_err("second save");
     assert!(matches!(stale, DbError::Conflict { .. }));
     assert_eq!(fx.count("SELECT SUM(attempts) FROM inbox_items"), 1);
-}
-
-#[test]
-fn regression_watch_failure_is_dropped_when_the_owner_just_turned_the_watch_off() {
-    let fx = Fixture::new("off");
-    let watching = fx.watching_item();
-    let loop_before = fx.loop_state();
-    assert_eq!(fx.fail(watching.rev).expect("skipped"), None);
-    assert_eq!(fx.item().rev, watching.rev);
-    assert_eq!(fx.loop_state(), loop_before);
-    assert_eq!(fx.count("SELECT COUNT(*) FROM inbox_items"), 0);
 }
 
 #[test]

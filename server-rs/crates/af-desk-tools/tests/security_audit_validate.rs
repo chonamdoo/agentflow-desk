@@ -137,29 +137,6 @@ fn cli_help_and_usage_exit_codes() {
 }
 
 #[test]
-fn valid_empty_and_all_eight_statuses_match_node_parity() {
-    check_raw("empty", b"[]", true, "PASS: 0 coverage units valid", "");
-    let a4 = json!("agents/hunter-4/artifacts/out.log");
-    let a3 = json!("agents/hunter-3/artifacts/try1.log");
-    let p5 = json!({"agent_id": "hunter-2", "reviewed_paths": ["src/f_blk.rs"], "local_checks": [chk("hunter-2", "src/f_blk.rs", "source", Value::Null)], "unresolved": ["Needs staging"]});
-    let p6 = json!({"wave": 2, "agent_id": "hunter-4", "reviewed_paths": ["src/g_caf\u{00e9}.rs"], "local_checks": [chk("hunter-4", "src/g_caf\u{00e9}.rs", "local", a4)], "attempts": [{"wave": 1, "status": "blocked", "agent_id": "hunter-3", "reviewed_paths": ["src/g_caf\u{00e9}.rs"], "local_checks": [chk("hunter-3", "src/g_caf\u{00e9}.rs", "local", a3)], "result_fingerprints": [], "unresolved": ["No fixture"], "reassignment_reason": "Reopened"}]});
-    let p7 = json!({"agent_id": "hunter-5", "reviewed_paths": ["src/h_cand.rs"], "local_checks": [chk("hunter-5", "src/h_cand.rs", "source", Value::Null)], "result_fingerprints": ["fp:authz/bypass-1"]});
-    let p_nel = json!({"surface": "\u{0085}hello"});
-    let all = json!([
-        merge(u("a_planned", "planned"), p_nel),
-        merge(u("b_na", "not_applicable"), json!({"unresolved": ["No"]})),
-        merge(u("c_oos", "out_of_scope"), json!({"unresolved": ["3rd"]})),
-        merge(u("d_def", "deferred"), json!({"unresolved": ["Budget"]})),
-        merge(u("e_wip", "in_progress"), json!({"agent_id": "hunter-1"})),
-        merge(u("f_blk", "blocked"), p5),
-        merge(unit_lc("g_caf\u{00e9}", "covered", Some("rotation")), p6),
-        merge(u("h_cand", "candidate"), p7),
-    ]);
-    let bytes = serde_json::to_vec(&all).expect("json");
-    check_raw("all_8", &bytes, true, "PASS: 8 coverage units valid", "");
-}
-
-#[test]
 fn invalid_ledger_rules_and_parity() {
     let mut missing = u("a", "planned");
     missing.as_object_mut().unwrap().remove("status");

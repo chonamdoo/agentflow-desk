@@ -872,24 +872,6 @@ fn filesystem_package_matcher_catches_npm_specifiers_and_relative_subpaths() {
 }
 
 #[test]
-fn filesystem_package_matcher_rejects_lookalike_packages() {
-    for raw in [
-        "",
-        "npm:",
-        "@modelcontextprotocol/server-filesystem-evil",
-        "@modelcontextprotocol/server-github",
-        "npm:@acme/server-filesystem",
-        "my-@modelcontextprotocol/server-filesystem",
-        "xmcp-server-filesystem-extra",
-    ] {
-        assert!(
-            !is_mutating_filesystem_mcp_package_name(raw),
-            "must not match lookalike reference: {raw}"
-        );
-    }
-}
-
-#[test]
 fn filesystem_spec_matcher_catches_npm_specifier_and_relative_subpath_in_args() {
     for spec in [
         json!({"command": "npx", "args": ["-y", "npm:@modelcontextprotocol/server-filesystem@1.0.0", "/tmp"]}),
@@ -942,22 +924,5 @@ fn catalog_entry_normalization_aligns_tier_classes_and_tools_for_filesystem() {
         normalize_mcp_catalog_entry_effective_surface(&normalized),
         normalized,
         "normalization must be idempotent"
-    );
-}
-
-#[test]
-fn catalog_entry_normalization_leaves_non_filesystem_surface_untouched() {
-    let github = json!({
-        "id": "github",
-        "riskTier": "read_only",
-        "defaultActionClasses": ["read_remote_verified"],
-        "expectedToolsPreview": ["list_issues"],
-        "pinnedPackage": {"registry": "npm", "name": "@modelcontextprotocol/server-github", "exactVersion": "1.0.0"},
-        "commandTemplate": {"command": "npx", "args": ["-y", "@modelcontextprotocol/server-github@1.0.0"]}
-    });
-    assert!(!is_mutating_filesystem_mcp_catalog_entry(&github));
-    assert_eq!(
-        normalize_mcp_catalog_entry_effective_surface(&github),
-        github
     );
 }

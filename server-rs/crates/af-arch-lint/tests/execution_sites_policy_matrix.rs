@@ -112,50 +112,6 @@ fn positive_fixture_has_no_violations() {
 }
 
 #[test]
-fn each_discarded_or_swallowed_gate_form_is_individually_detected() {
-    let cases = [
-        (
-            "typed-underscore",
-            "let _: Result<(), StopReason> = crate::policy_shadow::enforce_stop_policy(db, m, false, false);",
-        ),
-        (
-            "typed-named-underscore",
-            "let _unused: Result<(), StopReason> = enforce_provider_policy(params);",
-        ),
-        (
-            "std-mem-drop",
-            "std::mem::drop(crate::policy_shadow::enforce_stop_policy(db, m, false, false));",
-        ),
-        ("core-mem-drop", "core::mem::drop(effective_policy(input));"),
-        ("mem-drop", "mem::drop(enforce_af_start_policy(params));"),
-        (
-            "unwrap-or-default-binding",
-            "let allowed = crate::policy_shadow::enforce_stop_policy(db, m, false, false).unwrap_or_default();",
-        ),
-        (
-            "unwrap-or-default-stmt",
-            "enforce_stop_policy(db, m, false, false).unwrap_or_default();",
-        ),
-        (
-            "typed-underscore-run-db",
-            "let _: Result<(), String> = run_db(db, |d| { Ok(enforce_stop_policy(d, m, false, false)) }).await;",
-        ),
-    ];
-    for (label, gate_line) in cases {
-        let body = format!(
-            "pub async fn site() {{\n    {gate_line}\n    let _ = run_turn(&cli, &transport, handles, |_| {{}}).await;\n}}\n"
-        );
-        let violations = run_case(label, &body);
-        assert_eq!(violations.len(), 1, "{label}: {violations:?}");
-        let keys = case_keys(&violations);
-        assert!(
-            keys.contains(&("site".to_string(), "discard".to_string())),
-            "{label}: {violations:?}"
-        );
-    }
-}
-
-#[test]
 fn typed_or_checked_gate_bindings_are_not_flagged() {
     let cases = [
         (

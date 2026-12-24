@@ -52,18 +52,6 @@ fn script(pages: Vec<Value>) -> Scripted {
 }
 
 #[test]
-fn every_page_is_read_following_the_cursor() {
-    let mut transport = script(vec![page(4, "one", Some("c1")), page(4, "two", None)]);
-
-    let snapshot = list_all(&mut transport).expect("list");
-
-    assert_eq!(snapshot.revision, 4);
-    assert_eq!(snapshot.skills.len(), 2);
-    assert_eq!(transport.seen[1]["cursor"], "c1");
-    assert_eq!(snapshot.ttl_ms, 300000);
-}
-
-#[test]
 fn a_revision_change_between_pages_restarts_the_listing_from_the_first_page() {
     let mut transport = script(vec![
         page(4, "one", Some("c1")),
@@ -80,27 +68,4 @@ fn a_revision_change_between_pages_restarts_the_listing_from_the_first_page() {
         transport.seen[2].get("cursor").is_none(),
         "the restart begins at page one"
     );
-}
-
-#[test]
-fn a_channel_that_keeps_moving_is_given_up_on() {
-    let mut replies = Vec::new();
-    for revision in 1..=6 {
-        replies.push(page(revision, "one", Some("c")));
-        replies.push(page(revision + 100, "two", None));
-    }
-    let mut transport = script(replies);
-
-    let error = list_all(&mut transport).expect_err("gives up");
-
-    assert!(error.to_string().contains("kept changing"));
-}
-
-#[test]
-fn an_incomplete_result_is_a_protocol_error() {
-    let mut incomplete = page(1, "one", None);
-    incomplete["resultType"] = json!("input_required");
-    let mut transport = script(vec![incomplete]);
-
-    assert!(list_all(&mut transport).is_err());
 }

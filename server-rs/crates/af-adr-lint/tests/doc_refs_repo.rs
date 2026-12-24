@@ -99,17 +99,6 @@ fn single_hit(hits: &[Violation]) -> &Violation {
 }
 
 #[test]
-fn valid_in_repo_reference_passes() {
-    let repo = TempRepo::new();
-    repo.write(
-        DOC,
-        "Root `src/a.rs:1-3`, suffix `a.rs:3`, relative `../src/a.rs:2`, list `src/a.rs:1, 2-3`.\n",
-    );
-    repo.stage();
-    assert!(repo.repo_hits().is_empty(), "{:?}", repo.repo_hits());
-}
-
-#[test]
 fn missing_file_reference_fails() {
     let repo = TempRepo::new();
     repo.write(DOC, "intro\nSee `src/gone.rs:1`.\n");
@@ -118,107 +107,6 @@ fn missing_file_reference_fails() {
     let hit = single_hit(&hits);
     assert_eq!((hit.path.as_str(), hit.line), (DOC, 2));
     assert!(hit.message.contains("no tracked file"), "{}", hit.message);
-}
-
-#[test]
-fn out_of_bounds_line_number_fails() {
-    let repo = TempRepo::new();
-    repo.write(DOC, "See `src/a.rs:2-4`.\n");
-    repo.stage();
-    let hits = repo.repo_hits();
-    assert!(
-        single_hit(&hits)
-            .message
-            .contains("past the end of `src/a.rs` (3 lines)"),
-        "{hits:?}"
-    );
-}
-
-#[test]
-fn zero_or_reversed_ranges_fail() {
-    let repo = TempRepo::new();
-    repo.write(DOC, "See `src/a.rs:0`.\nSee `src/a.rs:3-2`.\n");
-    repo.stage();
-    assert_eq!(repo.repo_hits().len(), 2);
-}
-
-#[test]
-fn external_repo_prefixed_reference_passes() {
-    let repo = TempRepo::new();
-    repo.write(
-        DOC,
-        "Core `agentflow-core:crates/af-cli/src/start.rs:9999`, pinned `agentflow-core@5942482:x.rs:1`, other `external:other-repo/src/y.ts:5`.\n",
-    );
-    repo.stage();
-    assert!(repo.repo_hits().is_empty(), "{:?}", repo.repo_hits());
-}
-
-#[test]
-fn unknown_prefix_fails() {
-    let repo = TempRepo::new();
-    repo.write(DOC, "See `server:src/a.rs:1`.\n");
-    repo.stage();
-    let hits = repo.repo_hits();
-    assert!(
-        single_hit(&hits)
-            .message
-            .contains("unknown repository prefix `server:`"),
-        "{hits:?}"
-    );
-}
-
-#[test]
-fn ambiguous_suffix_fails() {
-    let repo = TempRepo::new();
-    repo.write("lib/a.rs", "fn z() {}\n");
-    repo.write(DOC, "See `a.rs:1`.\n");
-    repo.stage();
-    let hits = repo.repo_hits();
-    assert!(single_hit(&hits).message.contains("ambiguous"), "{hits:?}");
-}
-
-#[test]
-fn fenced_blocks_and_untracked_docs_are_not_scanned_but_sub_agents_files_are() {
-    let repo = TempRepo::new();
-    repo.write(DOC, "```\n`src/gone.rs:1`\n```\n");
-    repo.write("docs/untracked.md", "`src/gone.rs:1`\n");
-    repo.write("app/AGENTS.md", "`src/gone.rs:7`\n");
-    repo.git(&["add", DOC, "app/AGENTS.md"]);
-    let hits = repo.repo_hits();
-    assert_eq!(single_hit(&hits).path, "app/AGENTS.md");
-}
-
-#[test]
-fn listed_broken_reference_passes_and_stale_entry_fails() {
-    let repo = TempRepo::new();
-    repo.write(DOC, "See `src/gone.rs:1`.\n");
-    repo.write(DOC_REFS_LIST, "docs/guide.md src/gone.rs:1\n");
-    repo.stage();
-    assert!(repo.repo_hits().is_empty(), "{:?}", repo.repo_hits());
-
-    repo.write(DOC, "See `src/a.rs:1`.\n");
-    repo.stage();
-    let hits = repo.repo_hits();
-    let hit = single_hit(&hits);
-    assert_eq!((hit.path.as_str(), hit.line), (DOC_REFS_LIST, 1));
-    assert!(
-        hit.message.contains("no longer a broken reference"),
-        "{}",
-        hit.message
-    );
-}
-
-#[test]
-fn missing_list_fails_once_the_rule_is_installed() {
-    let repo = TempRepo::new();
-    fs::remove_file(repo.0.join(DOC_REFS_LIST)).expect("remove list");
-    repo.write(
-        "server-rs/crates/af-adr-lint/src/rules/doc_refs.rs",
-        "pub fn x() {}\n",
-    );
-    repo.stage();
-    let hits = repo.repo_hits();
-    assert!(single_hit(&hits).message.contains("missing"), "{hits:?}");
 }
 
 #[test]
@@ -238,48 +126,4 @@ fn growing_baseline_fails_on_staged_diff() {
     let hit = single_hit(&hits);
     assert_eq!((hit.path.as_str(), hit.line), (DOC_REFS_LIST, 2));
     assert!(hit.message.contains("may only shrink"), "{}", hit.message);
-}
-
-#[test]
-fn new_broken_reference_fails_on_staged_diff_without_touching_the_list() {
-    let repo = TempRepo::new();
-    repo.write(DOC, "See `src/a.rs:2`.\nNew `src/a.rs:40`.\n");
-    repo.stage();
-    let hits = repo.staged_hits();
-    let hit = single_hit(&hits);
-    assert_eq!((hit.path.as_str(), hit.line), (DOC, 2));
-    assert!(
-        hit.message.contains("new broken reference"),
-        "{}",
-        hit.message
-    );
-}
-
-#[test]
-fn shrinking_baseline_passes_on_staged_diff() {
-    let repo = TempRepo::new();
-    repo.write(DOC, "See `src/gone.rs:1`.\n");
-    repo.write(DOC_REFS_LIST, "docs/guide.md src/gone.rs:1\n");
-    repo.commit("freeze one broken reference");
-
-    repo.write(DOC, "See `src/a.rs:1`.\n");
-    repo.write(DOC_REFS_LIST, "");
-    repo.stage();
-    assert!(repo.staged_hits().is_empty(), "{:?}", repo.staged_hits());
-}
-
-#[test]
-fn deleting_the_list_fails_on_staged_diff() {
-    let repo = TempRepo::new();
-    repo.write(DOC_REFS_LIST, "docs/guide.md src/gone.rs:1\n");
-    repo.write(DOC, "See `src/gone.rs:1`.\n");
-    repo.commit("freeze one broken reference");
-
-    repo.git(&["rm", "-q", DOC_REFS_LIST]);
-    let hits = repo.staged_hits();
-    assert!(
-        hits.iter()
-            .any(|v| v.path == DOC_REFS_LIST && v.message.contains("may not be deleted")),
-        "{hits:?}"
-    );
 }

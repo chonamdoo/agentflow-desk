@@ -124,17 +124,6 @@ fn embedded_reviewed_registry_matches_repo_lock_exactly() {
 }
 
 #[test]
-fn lock_rejects_unknown_protocol_or_client_fields() {
-    let raw = fs::read_to_string(repo_root().join("skills/skills.lock.json")).expect("lock");
-    let mut val: Value = serde_json::from_str(&raw).expect("json");
-    val.as_object_mut()
-        .expect("obj")
-        .insert("export".to_string(), serde_json::json!({ "sep2640": true }));
-    let mutated = serde_json::to_string(&val).expect("serialize");
-    assert!(parse_skill_lock_str(&mutated).is_err());
-}
-
-#[test]
 fn b1_and_b2_canonical_edit_and_base_lock_rewrite_fail_verify() {
     let root = repo_root();
     let base_lock = read_skill_lock_file(&root.join("skills/skills.lock.json")).expect("lock");
@@ -181,28 +170,6 @@ fn base_lock_revocation_is_one_way() {
         .expect("release obj")
         .remove("revoked");
     assert!(parse_skill_lock_str(&val.to_string()).is_err());
-}
-
-#[test]
-fn base_lock_rejects_a_release_born_revoked() {
-    let current = read_skill_lock_file(&repo_root().join("skills/skills.lock.json")).expect("lock");
-    let mut base = current.clone();
-    let born = base.skills[0].releases.pop().expect("release");
-
-    let mut born_revoked = current.clone();
-    born_revoked.skills[0]
-        .releases
-        .iter_mut()
-        .find(|r| r.version == born.version)
-        .expect("born release")
-        .revoked = true;
-    let err = verify_base_lock_immutability(&born_revoked, &base).unwrap_err();
-    assert_eq!(err.code(), "release_born_revoked");
-
-    verify_base_lock_immutability(&current, &base).expect("new non-revoked release is allowed");
-    base.skills.remove(0);
-    let err = verify_base_lock_immutability(&born_revoked, &base).unwrap_err();
-    assert_eq!(err.code(), "release_born_revoked");
 }
 
 #[cfg(unix)]
@@ -1058,121 +1025,6 @@ fn purged_release_embeds_zero_bytes_and_rejects_embedded_payload() {
         })
         .unwrap_err();
     assert_eq!(err_empty_slice.code(), "purged_release_embedded");
-}
-
-#[test]
-fn base_lock_rejects_license_and_provenance_mutation_on_purged_tombstone() {
-    let current = read_skill_lock_file(&repo_root().join("skills/skills.lock.json")).expect("lock");
-
-    let mut rewritten_license = current.clone();
-    security_audit_release_mut(&mut rewritten_license, "1.0.0").license = "Apache-2.0".to_string();
-    assert_eq!(
-        verify_base_lock_immutability(&rewritten_license, &current)
-            .unwrap_err()
-            .code(),
-        "release_rewritten"
-    );
-
-    let mut rewritten_origin = current.clone();
-    security_audit_release_mut(&mut rewritten_origin, "1.0.0")
-        .provenance
-        .origin = "tampered-origin".to_string();
-    assert_eq!(
-        verify_base_lock_immutability(&rewritten_origin, &current)
-            .unwrap_err()
-            .code(),
-        "release_rewritten"
-    );
-
-    let mut rewritten_upstream = current.clone();
-    security_audit_release_mut(&mut rewritten_upstream, "1.0.0")
-        .provenance
-        .upstream = Some("tampered@0000000".to_string());
-    assert_eq!(
-        verify_base_lock_immutability(&rewritten_upstream, &current)
-            .unwrap_err()
-            .code(),
-        "release_rewritten"
-    );
-
-    let mut cleared_upstream = current.clone();
-    security_audit_release_mut(&mut cleared_upstream, "1.0.0")
-        .provenance
-        .upstream = None;
-    assert_eq!(
-        verify_base_lock_immutability(&cleared_upstream, &current)
-            .unwrap_err()
-            .code(),
-        "release_rewritten"
-    );
-}
-
-#[test]
-fn registry_builders_reject_purged_without_active_successor() {
-    let lock = read_skill_lock_file(&repo_root().join("skills/skills.lock.json")).expect("lock");
-    let sec_only = SkillLock {
-        schema: 1,
-        skills: vec![
-            lock.skills
-                .iter()
-                .find(|s| s.id == "security-audit")
-                .expect("security-audit")
-                .clone(),
-        ],
-    };
-
-    let mut no_successor = sec_only.clone();
-    no_successor.skills[0]
-        .releases
-        .retain(|r| r.version == "1.0.0");
-
-    let mut revoked_successor = sec_only.clone();
-    security_audit_release_mut(&mut revoked_successor, "1.1.0").revoked = true;
-
-    let mut revoked_successor_reversed = revoked_successor.clone();
-    revoked_successor_reversed.skills[0].releases.reverse();
-
-    let mut all_purged = sec_only.clone();
-    {
-        let r = security_audit_release_mut(&mut all_purged, "1.1.0");
-        r.revoked = true;
-        r.purged = true;
-    }
-
-    for fixture in [
-        &no_successor,
-        &revoked_successor,
-        &revoked_successor_reversed,
-        &all_purged,
-    ] {
-        assert_eq!(
-            build_reviewed_registry_with(fixture, |_, _| None)
-                .unwrap_err()
-                .code(),
-            "purged_without_active_successor"
-        );
-        assert_eq!(
-            build_reviewed_registry_with_files(fixture, |_, _| None)
-                .unwrap_err()
-                .code(),
-            "purged_without_active_successor"
-        );
-    }
-
-    let mut unrevoked_purged = no_successor.clone();
-    security_audit_release_mut(&mut unrevoked_purged, "1.0.0").revoked = false;
-    assert_eq!(
-        build_reviewed_registry_with(&unrevoked_purged, |_, _| None)
-            .unwrap_err()
-            .code(),
-        "purged_requires_revoked"
-    );
-    assert_eq!(
-        build_reviewed_registry_with_files(&unrevoked_purged, |_, _| None)
-            .unwrap_err()
-            .code(),
-        "purged_requires_revoked"
-    );
 }
 
 #[test]

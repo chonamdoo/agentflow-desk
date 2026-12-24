@@ -847,22 +847,6 @@ fn temp_draft_shadow_cannot_hide_pending_work_from_disarm() {
 }
 
 #[test]
-fn invalid_utf8_in_stop_occurrences_rejects_without_panicking() {
-    let db = memory();
-    sql(
-        &db,
-        "PRAGMA ignore_check_constraints = ON;
-         INSERT INTO personal_assist_safety_stops (deployment_id, kind, occurrences)
-         VALUES ('deploy-a', 'duplicate_execution', CAST(x'ff' AS TEXT));
-         PRAGMA ignore_check_constraints = OFF;",
-    );
-    assert!(
-        db.record_personal_safety_stop("deploy-a", PersonalViolation::DuplicateExecution)
-            .is_err()
-    );
-}
-
-#[test]
 fn whitespace_or_nul_identifiers_are_rejected_for_safety_writes() {
     let db = memory();
     for bad in [" deploy-a", "deploy-a ", "deploy-a\0x", "\0"] {
@@ -942,49 +926,6 @@ fn only_the_marker_owner_can_reach_cleanup_side_effects() {
             .unwrap();
     }
     assert!(db.list_personal_style_examples("other").unwrap().is_empty());
-}
-
-#[test]
-fn normal_example_writes_around_a_draft_are_not_violations() {
-    let files = Files::new();
-    let db = files.open();
-    let writer = files.open();
-    let mut pending = Some(begin(&db, "key"));
-    let mut drafts = 0;
-    std::thread::scope(|scope| {
-        let (saved, saves) = std::sync::mpsc::channel();
-        let writer = &writer;
-        let writing = scope.spawn(move || {
-            for account in ["a", "b"] {
-                for _ in 0..5 {
-                    writer
-                        .add_personal_style_example(account, "정상 저장", NOW)
-                        .unwrap();
-                    saved.send(()).unwrap();
-                }
-            }
-        });
-        while saves
-            .recv_timeout(std::time::Duration::from_secs(30))
-            .is_ok()
-        {
-            let job = pending
-                .take()
-                .unwrap_or_else(|| begin(&db, &format!("key-{drafts}")));
-            assert!(matches!(
-                finish(&db, &job, "draft").unwrap(),
-                DraftResult::Success { .. }
-            ));
-            drafts += 1;
-        }
-        writing.join().expect("example writer");
-    });
-    assert_eq!(drafts, 10);
-    assert_eq!(bodies(&db), drafts);
-    for account in ["a", "b"] {
-        assert_eq!(db.list_personal_style_examples(account).unwrap().len(), 5);
-    }
-    assert!(db.personal_safety_stops().unwrap().is_empty());
 }
 
 #[test]

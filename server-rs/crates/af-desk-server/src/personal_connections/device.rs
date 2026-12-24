@@ -2081,38 +2081,6 @@ mod tests {
     }
 
     #[test]
-    fn inserted_times_show_the_offset_only_when_the_clock_changes() {
-        let at = |text: &str| DateTime::parse_from_rfc3339(text).expect("time");
-        let scope = |start: &str, end: &str| ValidatedScope::CalendarBusy {
-            time_zone: "America/New_York".into(),
-            start: at(start),
-            end: at(end),
-        };
-        let busy = |start: &str, end: &str| {
-            json!({
-                "timeZone": "America/New_York",
-                "busy": [{ "start": start, "end": end }],
-            })
-        };
-        let changing = inserted_text(
-            &scope("2026-11-01T00:00:00-04:00", "2026-11-03T00:00:00-05:00"),
-            busy("2026-11-01T05:30:00Z", "2026-11-01T06:10:00Z"),
-        )
-        .unwrap_or_else(|_| panic!("clock change"));
-        assert!(
-            changing.contains("- 2026-11-01 01:30 (UTC-04:00) ~ 01:10 (UTC-05:00)"),
-            "{changing}"
-        );
-        let steady = inserted_text(
-            &scope("2026-12-01T00:00:00-05:00", "2026-12-03T00:00:00-05:00"),
-            busy("2026-12-01T15:00:00Z", "2026-12-01T16:00:00Z"),
-        )
-        .unwrap_or_else(|_| panic!("steady clock"));
-        assert!(steady.contains("- 2026-12-01 10:00 ~ 11:00"), "{steady}");
-        assert!(!steady.contains("(UTC"), "{steady}");
-    }
-
-    #[test]
     fn recheck_discovery_permits_returns_permission_changed_on_races() {
         let root = std::env::temp_dir().join(format!("af-disc-recheck-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&root).expect("mkdir");

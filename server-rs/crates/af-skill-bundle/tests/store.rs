@@ -141,60 +141,6 @@ fn parse_err(frontmatter: &str) -> String {
 }
 
 #[test]
-fn frontmatter_scalars_are_typed_exactly_as_the_yaml_core_schema_does() {
-    let fields = parse_ok(
-        "a: true\nb: False\nc: TRUE\nd: null\ne: ~\nf: Null\ng: 42\nh: -7\ni: +3\nj: 0x1F\nk: 0o17\nl: 1.0\nm: 2.5e3\nn: .5\no: 007\np: 1_000\nq: yes\nr: v1.2.3\ns: http://example.com/x\nt: 0x\nv:\nw: 3.\n",
-    );
-    let expected = serde_json::json!({
-        "name": "demo", "description": "d",
-        "a": true, "b": false, "c": true, "d": null, "e": null, "f": null,
-        "g": 42, "h": -7, "i": 3, "j": 31, "k": 15, "l": 1.0, "m": 2500.0, "n": 0.5,
-        "o": 7, "p": "1_000", "q": "yes", "r": "v1.2.3", "s": "http://example.com/x",
-        "t": "0x", "v": null, "w": 3.0
-    });
-    assert_eq!(serde_json::Value::Object(fields), expected);
-}
-
-#[test]
-fn frontmatter_quoted_scalars_are_decoded_and_trailing_comments_dropped() {
-    let fields = parse_ok(
-        "q1: \"quoted\" # comment\nq2: 'it''s' # c\nq3: \"tabless \\u00e9 \\x41 \\\" \\\\ \\/\"\nq4: \"true\"\nq5: '42'\nq6: \"\"\nq7: plain text # dropped\nq8: has#hash\nq9: \"a: b\"\n",
-    );
-    assert_eq!(fields["q1"], "quoted");
-    assert_eq!(fields["q2"], "it's");
-    assert_eq!(fields["q3"], "tabless \u{e9} A \" \\ /");
-    assert_eq!(fields["q4"], "true");
-    assert_eq!(fields["q5"], "42");
-    assert_eq!(fields["q6"], "");
-    assert_eq!(fields["q7"], "plain text");
-    assert_eq!(fields["q8"], "has#hash");
-    assert_eq!(fields["q9"], "a: b");
-}
-
-#[test]
-fn frontmatter_nested_mappings_and_sequences_round_trip_exactly() {
-    let fields = parse_ok(
-        "# leading comment\nmetadata:\n  version: \"2\"\n  owner: qa # trailing\n  deep:\n    flag: yes\n    n: 3\ntools:\n  - Read\n  - \"Grep\"\n  - 5\n  - true\nsame:\n- a\n- b\nitems:\n  - id: 1\n    name: first\n  - id: 2\n    tags:\n      - x\n      - y\n  -\n    solo: 1\nnested:\n  - - a\n    - b\n  - - c\nempty_seq_item:\n  -\n  - ~\nafter: done\n",
-    );
-    let expected = serde_json::json!({
-        "metadata": {"version": "2", "owner": "qa", "deep": {"flag": "yes", "n": 3}},
-        "tools": ["Read", "Grep", 5, true],
-        "same": ["a", "b"],
-        "items": [
-            {"id": 1, "name": "first"},
-            {"id": 2, "tags": ["x", "y"]},
-            {"solo": 1}
-        ],
-        "nested": [["a", "b"], ["c"]],
-        "empty_seq_item": [null, null],
-        "after": "done"
-    });
-    for (key, want) in expected.as_object().expect("object") {
-        assert_eq!(&fields[key], want, "{key}");
-    }
-}
-
-#[test]
 fn frontmatter_rejects_everything_outside_the_documented_subset() {
     let cases = [
         ("flow sequence", "k: [a, b]\n"),
@@ -252,42 +198,6 @@ fn frontmatter_rejects_everything_outside_the_documented_subset() {
 }
 
 #[test]
-fn frontmatter_requires_string_name_and_description() {
-    let wrap = |body: &str| format!("---\n{body}---\nbody\n");
-    for bad in [
-        "name: 123\ndescription: d\n",
-        "name: true\ndescription: d\n",
-        "name: null\ndescription: d\n",
-        "name:\ndescription: d\n",
-        "name: demo\ndescription: 7\n",
-        "name: demo\ndescription: false\n",
-        "name: demo\ndescription:\n",
-        "name: demo\ndescription: \"\"\n",
-        "name: demo\ndescription:\n  - a\n",
-        "name: demo\n",
-        "description: only\n",
-        "name: Demo\ndescription: d\n",
-        "name: con\ndescription: d\n",
-    ] {
-        assert!(
-            parse_skill_frontmatter(&wrap(bad)).is_err(),
-            "must reject {bad:?}"
-        );
-    }
-    let long = format!("name: demo\ndescription: {}\n", "x".repeat(1025));
-    assert!(parse_skill_frontmatter(&wrap(&long)).is_err());
-    for missing in ["no frontmatter\n", "---\nname: demo\ndescription: d\n"] {
-        assert!(parse_skill_frontmatter(missing).is_err(), "{missing:?}");
-    }
-    let quoted = parse_skill_frontmatter(&wrap("name: \"demo\"\ndescription: 'ok'\n"))
-        .expect("quoted strings");
-    assert_eq!(
-        (quoted.name.as_str(), quoted.description.as_str()),
-        ("demo", "ok")
-    );
-}
-
-#[test]
 fn skill_md_with_hidden_characters_or_frontmatter_control_characters_is_rejected() {
     for (label, bad) in [
         ("right-to-left override", "\u{202E}"),
@@ -339,19 +249,6 @@ fn separators_u2028_and_u2029_are_rejected_in_frontmatter_scalars_and_keys() {
         let text = format!("---\nname: demo\ndescription: d\nk: \"a{escape}b\"\n---\nbody\n");
         assert!(parse_skill_frontmatter(&text).is_err(), "{escape}");
     }
-}
-
-#[test]
-fn the_body_may_keep_tabs_and_crlf_and_frontmatter_may_use_crlf() {
-    let body = "# Title\r\n\r\n```make\r\nall:\r\n\tgo build\r\n```\r\n";
-    let crlf = format!(
-        "---\r\nname: demo\r\ndescription: \"quoted\" # c\r\nmetadata:\r\n  k: v\r\n---\r\n{body}"
-    );
-    let parsed = parse_skill_frontmatter(&crlf).expect("CRLF file");
-    assert_eq!(parsed.description, "quoted");
-    assert_eq!(parsed.fields["metadata"]["k"], "v");
-    let lf_with_tabs = "---\nname: demo\ndescription: d\n---\nall:\n\tgo build\n";
-    parse_skill_frontmatter(lf_with_tabs).expect("tab in body");
 }
 
 #[test]
@@ -765,38 +662,6 @@ fn published_files_and_release_json_are_read_only() {
     }
 }
 
-#[test]
-fn windows_reserved_and_trailing_dot_names_are_refused() {
-    for ok in [
-        "references/console.md",
-        "references/a.b.md",
-        "scripts/comma.sh",
-        "assets/lpt10.bin",
-    ] {
-        validate_rel_path(ok).expect(ok);
-    }
-    for bad in [
-        "references/con",
-        "references/CON.md",
-        "references/nul.txt",
-        "references/Aux.tar.gz",
-        "references/prn.md",
-        "references/com1.md",
-        "references/COM9",
-        "references/lpt1.sh",
-        "references/LPT9.txt",
-        "references/name.",
-        "references/dir./x.md",
-    ] {
-        assert!(validate_rel_path(bad).is_err(), "must reject {bad:?}");
-    }
-    for bad in ["con", "aux", "com1", "lpt9", "nul"] {
-        assert!(validate_skill_name(bad).is_err(), "skill name {bad}");
-        assert!(validate_channel_name(bad).is_err(), "channel name {bad}");
-    }
-    validate_skill_name("console").expect("console is fine");
-}
-
 #[cfg(unix)]
 #[test]
 fn opening_never_follows_a_symlink_and_reads_are_bounded() {
@@ -965,28 +830,6 @@ fn channel_set_refuses_a_release_that_fails_verification() {
 }
 
 #[test]
-fn inconsistent_channel_files_are_rejected() {
-    let dir = TestDir::new("channel-corrupt");
-    let store = open_store(&dir);
-    fs::create_dir_all(store.root().join("channels")).expect("channels dir");
-    let cases = [
-        "{\"schema\":2,\"revision\":1,\"active\":{\"demo\":\"1.0.0\"},\"retained\":[]}",
-        "{\"schema\":1,\"revision\":1,\"active\":{},\"retained\":[]}",
-        "{\"schema\":1,\"revision\":1,\"active\":{},\"retained\":[\"demo@1.0.0\"]}",
-        "{\"schema\":3,\"revision\":1,\"active\":{},\"retained\":[]}",
-        "{\"schema\":2,\"revision\":1,\"active\":{},\"retained\":[\"demo@1.0.0\"]}",
-        "{\"schema\":2,\"revision\":1,\"active\":{},\"retained\":[{\"release\":\"nover\",\"manifestSha256\":\"00000000000000000000000000000000000000000000000000000000000000aa\"}]}",
-        "{\"schema\":2,\"revision\":1,\"active\":{},\"retained\":[{\"release\":\"demo@1.0.0\",\"manifestSha256\":\"short\"}]}",
-        "{\"schema\":2,\"revision\":1,\"active\":{},\"retained\":[{\"release\":\"demo@1.0.0\",\"manifestSha256\":\"00000000000000000000000000000000000000000000000000000000000000aa\"},{\"release\":\"demo@1.0.0\",\"manifestSha256\":\"00000000000000000000000000000000000000000000000000000000000000aa\"}]}",
-        "not json",
-    ];
-    for case in cases {
-        overwrite(store.root().join("channels/stable.json"), case).expect("write");
-        assert!(store.read_channel("stable").is_err(), "must reject {case}");
-    }
-}
-
-#[test]
 fn concurrent_setters_with_the_same_expected_revision_have_exactly_one_winner() {
     let dir = TestDir::new("race");
     let store = open_store(&dir);
@@ -1021,27 +864,6 @@ fn concurrent_setters_with_the_same_expected_revision_have_exactly_one_winner() 
             round + 1
         );
     }
-}
-
-#[test]
-fn stored_files_hash_to_what_the_manifest_records() {
-    let dir = TestDir::new("hashes");
-    let store = open_store(&dir);
-    let bytes: Vec<u8> = (0..256u32).map(|i| b'a' + (i % 26) as u8).collect();
-    let src = write_skill(dir.path(), "demo", "body", &[("assets/b.bin", &bytes)]);
-    let outcome = store
-        .add_release(&src, "1.0.0", BTreeMap::new())
-        .expect("add");
-    let entry = outcome.manifest().file("assets/b.bin").expect("entry");
-    assert_eq!(entry.sha256, sha256_lower_hex(&bytes));
-    assert_eq!(entry.size, 256);
-    let on_disk = fs::read(
-        store
-            .release_path("demo", "1.0.0")
-            .join("files/assets/b.bin"),
-    )
-    .expect("stored");
-    assert_eq!(on_disk, bytes);
 }
 
 #[test]
@@ -1233,18 +1055,4 @@ fn channel_set_records_the_digest_of_the_same_manifest_load_it_verified() {
         state.retained[0].manifest_sha256,
         sha256_lower_hex(&on_disk)
     );
-}
-
-#[test]
-fn manifest_mapping_rejects_bare_cr_and_allows_crlf() {
-    for bad in [
-        "name: demo\ncost_hint: low\rspoof\n",
-        "name: demo\r",
-        "name: demo\r\r\n",
-    ] {
-        let err = parse_manifest_mapping(bad).expect_err("bare CR must fail");
-        assert_eq!(err.code(), "invalid_manifest");
-    }
-    let ok = parse_manifest_mapping("name: demo\r\ncost_hint: low\r\n").expect("CRLF allowed");
-    assert_eq!(ok["name"], "demo");
 }

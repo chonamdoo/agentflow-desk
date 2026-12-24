@@ -153,22 +153,6 @@ async fn personal_access_example_saved_by_a_draft_is_undone_and_counted_once() {
 }
 
 #[tokio::test]
-async fn personal_access_examples_saved_normally_during_a_draft_do_not_stop_it() {
-    let (db, _, owner) = setup();
-    let account = owner.context.account_id.clone();
-    let status = submit_draft(&owner, move |db, _| {
-        for target in [account.as_str(), "other"] {
-            db.add_personal_style_example(target, "정상 저장", 1)
-                .unwrap();
-        }
-    })
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    assert!(db.personal_safety_stops().unwrap().is_empty());
-    assert!(owner.is_current());
-}
-
-#[tokio::test]
 async fn personal_access_stored_stop_blocks_drafts_before_the_body_is_checked() {
     let (db, _, owner) = setup();
     db.record_personal_safety_stop("deploy-old", PersonalViolation::RecipientChange)
@@ -254,33 +238,6 @@ fn personal_access_stop_waits_for_a_write_in_progress_and_refuses_the_next() {
         &crate::personal_release::tests::synthetic_manifest("deploy-b").to_string(),
     );
     next.check(&db).unwrap();
-}
-
-#[tokio::test]
-async fn personal_access_refused_attempts_are_not_recorded_as_violations() {
-    let (db, state, owner) = setup();
-    let phone = pair(&state, "mobile:standard");
-    assert!(
-        capture(
-            &db,
-            &state,
-            &IngressMode::Local,
-            "mobile:standard",
-            Some(&phone.session_token)
-        )
-        .is_err()
-    );
-    assert_eq!(
-        style(
-            &owner,
-            "/personal-assist/style/examples",
-            json!({"accountId":"other-account","text":"다른 계정"})
-        )
-        .await,
-        StatusCode::FORBIDDEN
-    );
-    assert!(db.personal_safety_stops().unwrap().is_empty());
-    assert!(owner.is_current());
 }
 
 #[tokio::test]

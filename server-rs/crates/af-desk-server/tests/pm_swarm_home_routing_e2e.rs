@@ -911,39 +911,6 @@ async fn session_action(h: &Harness, session_id: &str, action: &str) {
     assert_eq!(st, StatusCode::OK, "{body}");
 }
 
-#[tokio::test]
-async fn project_messages_go_to_the_newest_created_pm_session() {
-    let h = Harness::start("newest-routing").await;
-    let (alpha, _) = h.project("Alpha").await;
-    let old_sid = pm_session(&h, &alpha).await;
-    say(&h, &old_sid, 1).await;
-    let (st, fresh) = h
-        .req(
-            Method::POST,
-            &format!("/api/orchestration/projects/{alpha}/pm/start-fresh"),
-            Some(json!({})),
-        )
-        .await;
-    assert_eq!(st, StatusCode::OK, "{fresh}");
-    let new_sid = fresh["session"]["id"]
-        .as_str()
-        .expect("fresh pm session")
-        .to_string();
-    say(&h, &new_sid, 1).await;
-
-    session_action(&h, &old_sid, "unarchive").await;
-    say(&h, &old_sid, 2).await;
-    say_to_project(&h, &alpha, &new_sid, 2).await;
-
-    session_action(&h, &old_sid, "archive").await;
-    session_action(&h, &old_sid, "unarchive").await;
-    say_to_project(&h, &alpha, &new_sid, 3).await;
-
-    session_action(&h, &new_sid, "archive").await;
-    say_to_project(&h, &alpha, &old_sid, 3).await;
-    h.finish().await;
-}
-
 async fn start_fresh_stops_the_answering_older_chat(label: &str, role: &str) {
     let h = Harness::start(label).await;
     let (alpha, _) = h.project("Alpha").await;

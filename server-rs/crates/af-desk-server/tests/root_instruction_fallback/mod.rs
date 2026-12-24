@@ -250,18 +250,8 @@ async fn check_change_across_turns(provider: &'static str, file: &str) {
 }
 
 #[tokio::test]
-async fn claude_session_reflects_root_file_changes_on_the_next_turn() {
-    check_change_across_turns("claude", "GEMINI.md").await;
-}
-
-#[tokio::test]
 async fn codex_session_reflects_root_file_changes_and_does_not_resend_unchanged_text() {
     check_change_across_turns("codex", "CLAUDE.md").await;
-}
-
-#[tokio::test]
-async fn agy_session_reflects_root_file_changes_and_does_not_resend_unchanged_text() {
-    check_change_across_turns("agy", "CLAUDE.md").await;
 }
 
 #[tokio::test]

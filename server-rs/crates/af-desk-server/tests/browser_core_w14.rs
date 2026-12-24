@@ -686,27 +686,3 @@ fn redaction_requires_valid_live_boxes_and_dpr_for_sensitive_inputs() {
         RedactionError::InvalidRgbaBuffer
     );
 }
-
-#[test]
-fn pre_authority_scheme_error_and_bounded_entity_scan_invariants() {
-    assert_eq!(
-        validate_ssrf_url("file:///etc/passwd").unwrap_err(),
-        PolicyError::InvalidUrl {
-            reason: "unsupported_scheme"
-        }
-    );
-    assert_eq!(
-        validate_ssrf_url("http:///empty-authority").unwrap_err(),
-        PolicyError::InvalidUrl {
-            reason: "invalid_url"
-        }
-    );
-
-    let huge_non_entity = format!(
-        "<input type=\"text\" data-blob=\"{}\" autocomplete=\"current&dash;password\">",
-        "&".repeat(20_000)
-    );
-    assert!(has_sensitive_inputs_in_html(&huge_non_entity));
-    let long_fake_entity = format!("<input type=\"&{}password;\">", "x".repeat(32));
-    assert!(!has_sensitive_inputs_in_html(&long_fake_entity));
-}

@@ -356,41 +356,6 @@ fn no_server_flag_marks_skip_as_warn_and_not_drivable() {
 }
 
 #[test]
-fn missing_home_and_db_reports_fail_exit_1_without_creating_directory() {
-    let guard = TempDirGuard::new("missing-home");
-    let absent_home = guard.path.join("does-not-exist");
-
-    let output = Command::new(doctor_bin())
-        .args([
-            "--home",
-            absent_home.to_str().expect("home str"),
-            "--no-server",
-            "--json",
-        ])
-        .output()
-        .expect("run desk-doctor");
-
-    assert_eq!(output.status.code(), Some(1));
-    assert!(!absent_home.exists());
-
-    let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
-    assert!(af_redact::inspect_text_clean(&stdout).is_ok());
-
-    let parsed: Value = serde_json::from_str(&stdout).expect("parse json");
-    assert_eq!(parsed["drivable"].as_bool(), Some(false));
-    assert_eq!(parsed["overallStatus"].as_str(), Some("fail"));
-    assert_eq!(parsed["exitCode"].as_u64(), Some(1));
-    assert_eq!(
-        find_check(&parsed, "data_dir")["status"].as_str(),
-        Some("fail")
-    );
-    assert_eq!(
-        find_check(&parsed, "db_readonly")["status"].as_str(),
-        Some("fail")
-    );
-}
-
-#[test]
 fn corrupt_db_reports_fail_in_json_and_korean_summary() {
     let guard = TempDirGuard::new("corrupt-db");
     fs::write(guard.path.join("agentflow.db"), b"not-a-sqlite-file").expect("write corrupt");

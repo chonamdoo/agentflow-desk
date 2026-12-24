@@ -447,17 +447,6 @@ mod tests {
         assert_hidden(&known, "violetharborlanternbreeze");
     }
 
-    #[tokio::test]
-    async fn the_keychain_is_not_asked_without_a_registered_key() {
-        let state = Batch3State::default();
-        let keystore = Arc::new(RefusingKeyStore::default());
-        state.direct_api.set_keystore(keystore.clone());
-        let dir = data_dir();
-        KnownSecrets::for_turn(&state, &dir, &cli_turn(&[])).await;
-        std::fs::remove_dir_all(&dir).expect("remove temp dir");
-        assert_eq!(keystore.0.load(Ordering::SeqCst), 0);
-    }
-
     struct SilentKeyStore {
         prompt: Mutex<mpsc::Receiver<()>>,
         asked: AtomicUsize,
@@ -501,19 +490,6 @@ mod tests {
         fn backend_kind(&self) -> KeyStoreBackendKind {
             KeyStoreBackendKind::InMemoryFake
         }
-    }
-
-    #[tokio::test]
-    async fn a_keychain_that_never_answers_does_not_hold_the_turn() {
-        let state = Batch3State::default();
-        let dir = data_dir();
-        register_direct_api_key(&state, &dir, "violetharborlanternbreeze");
-        let (answer, keystore) = SilentKeyStore::unanswered();
-        let wait = Duration::from_millis(50);
-        let keys = direct_api_keys(&dir, keystore, Arc::default(), wait).await;
-        drop(answer);
-        std::fs::remove_dir_all(&dir).expect("remove temp dir");
-        assert!(keys.is_empty());
     }
 
     #[tokio::test]

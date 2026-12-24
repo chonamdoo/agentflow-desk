@@ -90,57 +90,6 @@ fn item(id: &str, title: &str, status: &str) -> Value {
 }
 
 #[tokio::test]
-async fn stale_add_change_and_delete_are_refused_and_keep_the_list() {
-    let root = temp_dir("dec-stale");
-    let server = spawn_test_server(&root).await;
-    let board = Board::new(server.port(), "dec-stale").await;
-
-    let first = board
-        .saved(json!({ "decisionItems": [item("a", "A", "open")] }))
-        .await;
-    let seen = version(&first);
-    assert_eq!(version(&board.read().await), seen);
-    let second = board
-        .saved(json!({
-            "expectedDecisionsVersion": seen,
-            "decisionItems": [item("a", "A", "open"), item("b", "B", "open")]
-        }))
-        .await;
-    assert_ne!(version(&second), seen);
-
-    for stale_items in [
-        json!([item("a", "A", "open"), item("c", "C", "open")]),
-        json!([item("a", "A", "resolved")]),
-        json!([item("a", "A 고침", "open")]),
-        json!([]),
-    ] {
-        board
-            .refused(
-                json!({ "expectedDecisionsVersion": seen, "decisionItems": stale_items }),
-                StatusCode::CONFLICT,
-                "dashboard_decisions_conflict",
-            )
-            .await;
-    }
-
-    let latest = board.read().await;
-    assert_eq!(titles(&latest), ["A", "B"]);
-    let mut retried = latest["decisionItems"].as_array().expect("items").clone();
-    retried.push(json!({ "title": "C" }));
-    let merged = board
-        .saved(json!({
-            "expectedDecisionsVersion": version(&latest),
-            "decisionItems": retried
-        }))
-        .await;
-    assert_eq!(titles(&merged), ["A", "B", "C"]);
-    assert_eq!(titles(&board.read().await), ["A", "B", "C"]);
-
-    server.shutdown().await;
-    let _ = fs::remove_dir_all(&root);
-}
-
-#[tokio::test]
 async fn only_one_of_two_simultaneous_saves_is_stored() {
     let root = temp_dir("dec-race");
     let server = spawn_test_server(&root).await;

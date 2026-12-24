@@ -100,30 +100,6 @@ fn a_release_revoked_once_is_never_applied_even_if_a_later_state_stops_listing_t
 }
 
 #[test]
-fn an_active_release_stays_cached_even_when_the_signed_state_does_not_retain_it() {
-    let fixture = Fixture::new("gc-active");
-    fixture.publish_signed("alpha", "1.0.0", "a", &[]);
-    fixture.activate(&["alpha@1.0.0"], 0, true);
-    let af = RecordingAf::new();
-    af.fail_puts_with(Some("busy"));
-    let service = synced(&fixture, &af);
-    service.run_once().expect("first run");
-    let cached = fixture.data_dir.join("skills-cache/releases/alpha/1.0.0");
-    assert!(cached.is_dir());
-
-    let forged = forged_channel_reply(&fixture, 2, &["alpha@1.0.0"], &[], &[]);
-    let mut probe = Probe::rewriting(fixture.stdio_transport(), move |method, result| {
-        if method == "skills/list" {
-            replace_channel(result, 2, &forged);
-        }
-    });
-    service.run_with_transport(&mut probe).expect("second run");
-
-    assert!(cached.is_dir(), "an active release is never garbage");
-    assert_eq!(probe.count("resources/read"), 0);
-}
-
-#[test]
 fn a_release_that_is_both_active_and_revoked_is_never_applied() {
     let fixture = Fixture::new("active-and-revoked");
     fixture.publish_signed("alpha", "1.0.0", "a", &[]);

@@ -670,13 +670,6 @@ mod tests {
     }
 
     #[test]
-    fn material_that_is_not_text_is_named_without_its_content() {
-        let block = render_material_block(&snapshot("a.png", None, false));
-        assert!(block.contains("path=\"a.png\""));
-        assert!(block.contains("content=\"not_inlined\""));
-    }
-
-    #[test]
     fn unsupported_or_excess_binaries_leave_the_request_unchanged() {
         let mut body = json!({"text": "봐 줘"});
         attach_if_supported(

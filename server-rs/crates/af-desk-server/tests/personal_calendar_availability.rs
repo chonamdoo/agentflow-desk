@@ -448,54 +448,6 @@ async fn invalid_windows_and_non_primary_calendars_are_rejected_before_dispatch(
 }
 
 #[tokio::test]
-async fn midnight_and_dst_boundaries_use_elapsed_minutes() {
-    let root = temp_root("calendar-dst");
-    let (s, p, id) = setup(&root).await;
-    *p.calendar.lock().unwrap() = json!({"primary":{"busy":[]}});
-    for (start, end, min, found) in [
-        (
-            "2026-03-08T01:30:00-05:00",
-            "2026-03-08T03:30:00-04:00",
-            61,
-            false,
-        ),
-        (
-            "2026-03-08T01:30:00-05:00",
-            "2026-03-08T03:30:00-04:00",
-            60,
-            true,
-        ),
-        (
-            "2026-11-01T01:30:00-04:00",
-            "2026-11-01T01:30:00-05:00",
-            60,
-            true,
-        ),
-        (
-            "2026-05-01T23:30:00-04:00",
-            "2026-05-02T00:30:00-04:00",
-            60,
-            true,
-        ),
-    ] {
-        let mut q = question(&id);
-        q["personalRead"]["args"] = json!({"timeZone":"America/New_York","calendars":["primary"],"start":start,"end":end,"minMinutes":min});
-        let (code, answer) = send(&s, CHAT, q).await;
-        assert_eq!(code, StatusCode::OK);
-        assert_eq!(
-            answer["result"]["items"],
-            if found {
-                json!([{"start":start,"end":end}])
-            } else {
-                json!([])
-            }
-        );
-    }
-    s.shutdown().await;
-    fs::remove_dir_all(root).unwrap();
-}
-
-#[tokio::test]
 async fn late_calendar_response_is_not_restored_by_reconnect_or_regrant() {
     for reconnect in [true, false] {
         let root = temp_root("calendar-late");

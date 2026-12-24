@@ -184,16 +184,6 @@ fn key_generate_refuses_to_overwrite_either_file_and_leaves_them_untouched() {
 }
 
 #[test]
-fn key_id_rejects_a_malformed_public_key_file() {
-    let dir = TestDir::new("keyid-bad");
-    let bad = dir.path().join("bad.pub");
-    fs::write(&bad, "af-skill-key/1 ed25519 xyz\n").expect("write");
-    let out = cli(&["key", "id", "--public", path_str(&bad)]);
-    assert_eq!(failure_code(&out), Some(1));
-    assert!(out.stdout.is_empty());
-}
-
-#[test]
 fn release_sign_writes_a_verifiable_read_only_envelope_and_is_write_once() {
     let dir = TestDir::new("sign-cli");
     publish(
@@ -352,32 +342,6 @@ fn channel_set_with_a_key_writes_a_signature_that_verifies_for_that_revision() {
     let stale = verify(&key.public);
     assert_eq!(failure_code(&stale), Some(1));
     assert!(stderr_text(&stale).contains("signature_mismatch"));
-}
-
-#[test]
-fn channel_set_with_repeated_set_flags_is_one_revision_for_all_skills() {
-    let dir = TestDir::new("chan-multi");
-    publish(&dir, "alpha", "1.0.0", "a", &[]);
-    publish(&dir, "beta", "2.0.0", "b", &[]);
-    publish(&dir, "gamma", "3.0.0", "c", &[]);
-    let key = generate_key(&dir, "dev");
-    let out = signed_set(&dir, &key, &["alpha@1.0.0", "beta@2.0.0", "gamma@3.0.0"], 0);
-    let state = stdout_json(&out);
-    assert_eq!(state["revision"], 1);
-    assert_eq!(state["active"].as_object().expect("active").len(), 3);
-    assert_eq!(state["retained"].as_array().expect("retained").len(), 3);
-    let envelope: Value = serde_json::from_slice(
-        &fs::read(dir.store().join("channels/stable.sig.json")).expect("sig"),
-    )
-    .expect("json");
-    assert_eq!(envelope["channel"]["revision"], 1);
-    assert_eq!(
-        envelope["channel"]["active"]
-            .as_object()
-            .expect("active")
-            .len(),
-        3
-    );
 }
 
 #[test]

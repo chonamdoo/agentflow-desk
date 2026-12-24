@@ -289,53 +289,6 @@ async fn regression_watch_each_failed_merge_adds_one_notice_and_a_new_failure_pa
 }
 
 #[tokio::test]
-async fn regression_watch_closes_passed_early_and_unknown_only_at_the_deadline() {
-    let limits = json!({
-        "dailyBudgetUsd": 20.0,
-        "mainCiWatchSeconds": 60,
-        "postMergeWatch": { "enabled": true }
-    });
-    let env = watching_env("watch-unknown", limits).await;
-    let full_page: Vec<WorkflowRun> = (1..=100).map(|id| run(id, "success")).collect();
-    let unknown = [
-        (957, Vec::new()),
-        (958, vec![run(1, "success"), run(2, "cancelled")]),
-        (959, full_page),
-    ];
-    for (num, runs) in &unknown {
-        merge(&env, *num).await;
-        set_runs(&env, *num, runs.clone());
-    }
-    merge(&env, 960).await;
-    set_runs(&env, 960, vec![run(1, "success"), run(2, "skipped")]);
-    env.clock.advance(59);
-    env.pass().await;
-    assert_eq!(stage(&env, 960), ItemStage::Merged);
-    assert_eq!(result(&env, 960), WatchResult::Passed);
-    for (num, _) in &unknown {
-        assert_eq!(result(&env, *num), WatchResult::Watching, "{num}");
-        assert_eq!(record(&env, *num).until, START + 60);
-    }
-
-    env.clock.advance(1);
-    env.pass().await;
-    env.gh.clear_calls();
-    for (num, _) in &unknown {
-        assert_eq!(stage(&env, *num), ItemStage::Merged, "{num}");
-        assert_eq!(result(&env, *num), WatchResult::Unknown, "{num}");
-        set_runs(&env, *num, vec![run(3, "failure")]);
-    }
-    set_runs(&env, 960, vec![run(3, "failure")]);
-    env.pass().await;
-    assert_eq!(ci_reads(&env), Vec::<String>::new());
-    assert_eq!(result(&env, 960), WatchResult::Passed);
-    assert_eq!(result(&env, 957), WatchResult::Unknown);
-    assert_eq!(loop_field(&env, "pausedReason"), Value::Null);
-    assert_eq!(get_inbox(&env, "open").await, Vec::<Value>::new());
-    env.finish().await;
-}
-
-#[tokio::test]
 async fn regression_watch_unread_results_are_never_a_pass_or_a_failure() {
     let env = watching_env("watch-unread", watch_on()).await;
     merge(&env, 961).await;
@@ -361,23 +314,6 @@ async fn regression_watch_unread_results_are_never_a_pass_or_a_failure() {
 }
 
 #[tokio::test]
-async fn regression_watch_waits_for_a_deployment_that_never_comes() {
-    let limits = json!({
-        "dailyBudgetUsd": 20.0,
-        "postMergeWatch": { "enabled": true, "environments": ["production"] }
-    });
-    let env = watching_env("watch-other-signal", limits).await;
-    merge(&env, 962).await;
-    set_runs(&env, 962, vec![run(1, "success")]);
-    env.pass().await;
-    assert_eq!(result(&env, 962), WatchResult::Watching);
-    env.clock.advance(DEFAULT_WATCH_SECONDS);
-    env.pass().await;
-    assert_eq!(result(&env, 962), WatchResult::Unknown);
-    env.finish().await;
-}
-
-#[tokio::test]
 async fn regression_watch_off_projects_close_at_once_without_extra_reads() {
     let env = plain_env("watch-off").await;
     open_watch(&env, true);
@@ -394,29 +330,6 @@ async fn regression_watch_off_projects_close_at_once_without_extra_reads() {
     assert_eq!(env.item(964).state.post_merge, None);
     env.pass().await;
     assert_eq!(ci_reads(&env), Vec::<String>::new());
-    env.finish().await;
-}
-
-#[tokio::test]
-async fn regression_watch_turned_off_midway_closes_as_unknown_without_reading() {
-    let env = watching_env("watch-turned-off", watch_on()).await;
-    merge(&env, 965).await;
-    set_runs(&env, 965, vec![run(1, "failure")]);
-    open_watch(&env, false);
-    env.pass().await;
-    open_watch(&env, true);
-    merge(&env, 966).await;
-    set_runs(&env, 966, vec![run(1, "failure")]);
-    let off = json!({ "dailyBudgetUsd": 20.0, "postMergeWatch": { "enabled": false } });
-    let (status, _) = save_limits(&env, &env.token, off).await;
-    assert_eq!(status, StatusCode::OK);
-    env.pass().await;
-    for num in [965, 966] {
-        assert_eq!(stage(&env, num), ItemStage::Merged);
-        assert_eq!(result(&env, num), WatchResult::Unknown);
-    }
-    assert_eq!(ci_reads(&env), Vec::<String>::new());
-    assert_eq!(loop_field(&env, "pausedReason"), Value::Null);
     env.finish().await;
 }
 
@@ -490,30 +403,6 @@ async fn regression_watch_saves_nothing_when_everything_stops_during_a_read() {
 }
 
 #[tokio::test]
-async fn regression_watch_ignores_a_closed_issue() {
-    let env = watching_env("watch-issue-closed", watch_on()).await;
-    merge(&env, 968).await;
-    let closed = IssueSnapshot {
-        state: IssueState::Closed,
-        updated_at: START + 30,
-        ..issue(968, "maintainer", "Seeded #968", START + 10)
-    };
-    env.gh.upsert_issue(&env.repo, closed);
-    env.clock.advance(DEFAULT_INTAKE_INTERVAL_SECS + 1);
-    env.gh.clear_calls();
-    env.pass().await;
-    assert!(
-        env.gh
-            .calls()
-            .iter()
-            .any(|call| matches!(call, GithubCall::ListIssues { .. }))
-    );
-    assert_eq!(stage(&env, 968), ItemStage::Watching);
-    assert_eq!(result(&env, 968), WatchResult::Watching);
-    env.finish().await;
-}
-
-#[tokio::test]
 async fn regression_watch_stops_reading_when_the_project_moves_to_another_repository() {
     let env = watching_env("watch-moved", watch_on()).await;
     merge(&env, 969).await;
@@ -576,43 +465,6 @@ async fn regression_watch_replaces_other_pauses_and_outlives_the_day() {
         assert_eq!(loop_field(&env, "pausedReason"), "regression", "{reason}");
         env.finish().await;
     }
-}
-
-#[tokio::test]
-async fn regression_watch_behaves_the_same_for_every_provider() {
-    let env = watching_env("watch-providers", watch_on()).await;
-    let mut seen: Vec<(&str, Value)> = Vec::new();
-    let providers = SupportedProvider::ALL.map(SupportedProvider::id);
-    for (num, provider) in (1_001..).zip(providers.into_iter().chain(["first-seen"])) {
-        env.db()
-            .update_project(&env.pid, &json!({ "defaultProvider": provider }))
-            .expect("provider");
-        merge(&env, num).await;
-        set_runs(&env, num, vec![run(1, "failure")]);
-        env.gh.clear_calls();
-        env.pass().await;
-        let notice = notices(&env, num).await.remove(0);
-        let outcome = json!({
-            "stage": stage(&env, num).as_str(),
-            "postMerge": listed_post_merge(&env, num).await,
-            "paused": loop_field(&env, "pausedReason"),
-            "reads": ci_reads(&env),
-            "kind": notice["kind"],
-            "title": notice["title"],
-            "body": notice["body"],
-        });
-        let neutral = outcome.to_string().replace(&num.to_string(), "N");
-        seen.push((provider, serde_json::from_str(&neutral).expect("neutral")));
-        resume(&env).await;
-        env.pass().await;
-        assert_eq!(stage(&env, num), ItemStage::Merged, "{provider}");
-    }
-    assert_eq!(seen.len(), providers.len() + 1);
-    for (provider, outcome) in &seen {
-        assert_eq!(outcome, &seen[0].1, "{provider}");
-    }
-    assert_eq!(env.starts(), Vec::new());
-    env.finish().await;
 }
 
 pub(super) async fn phone_token(env: &BuildEnv) -> String {

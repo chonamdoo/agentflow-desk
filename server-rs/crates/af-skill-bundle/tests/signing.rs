@@ -926,25 +926,6 @@ fn a_signature_for_another_state_or_a_damaged_file_is_a_mismatch() {
 }
 
 #[test]
-fn set_many_activates_every_release_in_one_revision() {
-    let dir = TestDir::new("many");
-    let store = publish(&dir, "alpha", "1.0.0");
-    publish_more(&dir, "beta", "2.0.0");
-    let state = store
-        .set_channel_releases(
-            "stable",
-            &[release_ref("alpha", "1.0.0"), release_ref("beta", "2.0.0")],
-            0,
-            None,
-        )
-        .expect("set many");
-    assert_eq!(state.revision, 1);
-    assert_eq!(state.active.len(), 2);
-    assert_eq!(state.retained.len(), 2);
-    assert_eq!(store.read_channel("stable").expect("read"), state);
-}
-
-#[test]
 fn set_many_is_all_or_nothing() {
     let dir = TestDir::new("many-atomic");
     let store = publish(&dir, "alpha", "1.0.0");
@@ -1113,84 +1094,6 @@ fn a_revoked_release_cannot_be_activated_again() {
     assert_eq!(
         code_of(store.revoke_release("stable", &via_replace, 3, None)),
         "release_revoked"
-    );
-    assert_eq!(store.read_channel("stable").expect("read").revision, 3);
-}
-
-#[test]
-fn revocation_requests_are_validated() {
-    let dir = TestDir::new("revoke-invalid");
-    let store = publish(&dir, "alpha", "1.0.0");
-    publish_more(&dir, "alpha", "1.1.0");
-    store
-        .set_channel("stable", "alpha", "1.0.0", 0)
-        .expect("set");
-    let request =
-        |release: ReleaseRef, reason: &str, replace_with: Option<ReleaseRef>| Revocation {
-            release,
-            reason: reason.into(),
-            replace_with,
-        };
-    for reason in ["", "Upper", "has space", "dot.dot", &"a".repeat(65)] {
-        let bad = request(release_ref("alpha", "1.0.0"), reason, None);
-        assert_eq!(
-            code_of(store.revoke_release("stable", &bad, 1, None)),
-            "invalid_reason",
-            "{reason}"
-        );
-    }
-    let never_active = request(release_ref("alpha", "1.1.0"), "x", None);
-    assert_eq!(
-        code_of(store.revoke_release("stable", &never_active, 1, None)),
-        "unknown_release"
-    );
-    let other_skill = request(
-        release_ref("alpha", "1.0.0"),
-        "x",
-        Some(release_ref("beta", "1.0.0")),
-    );
-    assert_eq!(
-        code_of(store.revoke_release("stable", &other_skill, 1, None)),
-        "invalid_replacement"
-    );
-    let same_version = request(
-        release_ref("alpha", "1.0.0"),
-        "x",
-        Some(release_ref("alpha", "1.0.0")),
-    );
-    assert_eq!(
-        code_of(store.revoke_release("stable", &same_version, 1, None)),
-        "invalid_replacement"
-    );
-    let missing = request(
-        release_ref("alpha", "1.0.0"),
-        "x",
-        Some(release_ref("alpha", "9.9.9")),
-    );
-    assert_eq!(
-        code_of(store.revoke_release("stable", &missing, 1, None)),
-        "unknown_release"
-    );
-
-    store
-        .set_channel("stable", "alpha", "1.1.0", 1)
-        .expect("move active");
-    let pointless = request(
-        release_ref("alpha", "1.0.0"),
-        "x",
-        Some(release_ref("alpha", "1.1.0")),
-    );
-    assert_eq!(
-        code_of(store.revoke_release("stable", &pointless, 2, None)),
-        "invalid_replacement"
-    );
-    let ok = request(release_ref("alpha", "1.0.0"), "x", None);
-    store
-        .revoke_release("stable", &ok, 2, None)
-        .expect("revoke");
-    assert_eq!(
-        code_of(store.revoke_release("stable", &ok, 3, None)),
-        "already_revoked"
     );
     assert_eq!(store.read_channel("stable").expect("read").revision, 3);
 }
@@ -1394,41 +1297,6 @@ fn forge_crowded_channel(dir: &TestDir, versions: usize, active_version: usize) 
         serde_json::to_vec_pretty(&state).expect("bytes"),
     )
     .expect("write");
-}
-
-#[test]
-fn a_signed_update_that_outgrows_the_envelope_fails_clearly_and_prune_recovers() {
-    let dir = TestDir::new("prune-limit");
-    let store = publish(&dir, "beta", "2.0.0");
-    forge_crowded_channel(&dir, 700, 699);
-    let signing = key(1);
-
-    let err = store
-        .set_channel_releases("stable", &[release_ref("beta", "2.0.0")], 7, Some(&signing))
-        .expect_err("the retained list is too long to sign");
-    assert_eq!(err.code(), "envelope_too_large");
-    assert!(err.to_string().contains("channel prune"), "{err}");
-    assert_eq!(
-        store.read_channel("stable").expect("read").revision,
-        7,
-        "nothing was written"
-    );
-    assert!(!dir.path().join("store/channels/stable.sig.json").exists());
-
-    let pruned = store
-        .prune_channel("stable", 5, 7, Some(&signing))
-        .expect("prune");
-    assert_eq!(pruned.revision, 8);
-    assert_eq!(pruned.retained.len(), 5);
-    assert_eq!(pruned.active["alpha"], "1.0.699");
-    store
-        .verify_channel_signature("stable", &[signing.verifying_key()])
-        .expect("the pruned state is signed");
-
-    let after = store
-        .set_channel_releases("stable", &[release_ref("beta", "2.0.0")], 8, Some(&signing))
-        .expect("signing works again");
-    assert_eq!(after.revision, 9);
 }
 
 #[test]

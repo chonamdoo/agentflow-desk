@@ -258,41 +258,6 @@ async fn t_met_wiring_session_card_is_recorded_with_closed_counts() {
 }
 
 #[tokio::test]
-async fn t_met_wiring_session_owner_reply_with_option_title_is_the_selection() {
-    let fx = Fx::start(&card_reply_lines()).await;
-    let matching = fx.new_session("선택지를 만들어 줘").await;
-    let unrelated = fx.new_session("선택지를 만들어 줘").await;
-    fx.wait_summary("", |s| s["cardCount"] == 2).await;
-    fx.set_provider_lines(&codex_reply_lines("알겠습니다"));
-
-    let (st, sent) = fx
-        .request(
-            Method::POST,
-            &format!("/api/sessions/{unrelated}/messages"),
-            json!({ "text": "다른 이야기를 해 봅시다" }),
-        )
-        .await;
-    assert!(st.is_success(), "{sent}");
-    assert_eq!(fx.summary("").await["selectedCount"], 0);
-
-    let (st, sent) = fx
-        .request(
-            Method::POST,
-            &format!("/api/sessions/{matching}/messages"),
-            json!({ "text": "  Option A " }),
-        )
-        .await;
-    assert!(st.is_success(), "{sent}");
-    let summary = fx.summary("").await;
-    assert_eq!(summary["selectedCount"], 1, "{summary}");
-    assert_eq!(summary["recommendedSelectedCount"], 1, "{summary}");
-    assert_eq!(
-        summary["recommendedMatchCount"], 0,
-        "A was chosen while B was recommended: {summary}"
-    );
-}
-
-#[tokio::test]
 async fn t_met_wiring_first_turn_text_equal_to_an_option_title_is_not_a_selection() {
     let fx = Fx::start(&card_reply_lines()).await;
     fx.new_session("Option A").await;

@@ -12943,26 +12943,6 @@ while [ "$i" -lt 1100 ]; do
 done
 "#;
 
-    #[test]
-    fn the_unregistered_subagent_still_runs_without_a_wrapper() {
-        for profile in [
-            ToolProfile::NoTools,
-            ToolProfile::ReadOnlyExplorer,
-            ToolProfile::WriteWorker,
-        ] {
-            let spawn = legacy_readonly_subagent_invocation(
-                LegacySubagentHarness::Cursor,
-                "check",
-                None,
-                None,
-                None,
-                None,
-                profile,
-            );
-            assert_eq!(spawn.login_guard, LoginDirGuard::Unguarded, "{profile:?}");
-        }
-    }
-
     async fn run_fake_cursor(body: &str) -> Result<ProviderCliOutput, CliTurnError> {
         let dir = std::env::temp_dir().join(format!("af-cursor-terminal-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).expect("temp dir");

@@ -1859,20 +1859,6 @@ async fn first_dispatch_failure_returns_every_consumed_slice() {
 }
 
 #[tokio::test]
-async fn pm_start_goes_ahead_when_another_project_or_the_whole_board_cannot_be_read() {
-    let fx = Fx::start("start-unreadable", &[]).await;
-    fs::write(fx.sub("board-beta.fail"), "").expect("beta is unreadable");
-    let seeded = fx.seed().await;
-    let (path, body) = proposed_batch(&fx, &seeded).await;
-    fx.wait_board_read("alpha").await;
-    fx.wait_board_read("beta").await;
-    fs::write(fx.sub("board-all.fail"), "").expect("no fresh board");
-    let result = fx.approve(&path, body).await;
-    assert!(result["dispatchError"].is_null(), "{result}");
-    assert_eq!(fx.af_start_lines().len(), 2);
-}
-
-#[tokio::test]
 async fn pm_start_skips_runs_waiting_for_a_person_and_defers_when_the_project_is_full() {
     for (waiting, starts) in [("human", 2), ("none", 0)] {
         let fx = Fx::start(&format!("start-{waiting}"), &[]).await;

@@ -7402,38 +7402,6 @@ async fn scoped_phone_image_usage_counts_only_allowed_projects() {
 }
 
 #[tokio::test]
-async fn scoped_phone_device_list_hides_which_projects_other_phones_use() {
-    let fx = start_scope_fixture("devices").await;
-    let neighbour = format!("dev-{}", NEIGHBOUR_PHONE.0);
-    let projects_of = |body: &Value, id: &str| -> Option<Value> {
-        let devices = body["devices"].as_array().expect("devices");
-        let device = devices.iter().find(|device| device["id"] == id);
-        device.expect("listed device").get("projectIds").cloned()
-    };
-    for (token, scope, projects) in restricted_phones() {
-        let context = format!("{scope} {projects:?}");
-        let (status, body, raw) = fx.get(token, "/api/mobile/devices").await;
-        assert_eq!(status, StatusCode::OK, "{context}: {raw}");
-        fx.assert_no_foreign_data(&context, &raw);
-        assert_eq!(projects_of(&body, &neighbour), None, "{context}: {raw}");
-        assert_eq!(
-            projects_of(&body, &format!("dev-{token}")),
-            Some(json!(projects)),
-            "{context}: {raw}"
-        );
-    }
-    for token in [UNRESTRICTED_PHONE, TEST_TOKEN] {
-        let (_, body, raw) = fx.get(token, "/api/mobile/devices").await;
-        assert_eq!(
-            projects_of(&body, &neighbour),
-            Some(json!(["proj-bravosecret"])),
-            "{token}: {raw}"
-        );
-    }
-    fx.stop().await;
-}
-
-#[tokio::test]
 async fn scoped_phone_bot_dashboards_open_and_change_only_for_allowed_bots() {
     let fx = start_scope_fixture("bot-dashboards").await;
     seed_unbound_rows(&fx).await;

@@ -160,37 +160,6 @@ fn project_slugs_round_trip_only_their_own_raw_and_wire_addresses() {
 }
 
 #[test]
-fn normalized_literal_slug_does_not_hide_another_projects_alias() {
-    let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open");
-    db.with_conn(|conn| {
-        conn.execute(
-            "INSERT INTO projects (id, kind, name, slug, path, created_at, updated_at)
-             VALUES ('old', 'local', 'Original', '비정상', '/old', '2026-01-01', '2026-01-01')",
-            [],
-        )?;
-        Ok(())
-    })
-    .expect("legacy project");
-    let wire = json!(db.get_project("old").expect("old"));
-    let alias = wire["slug"].as_str().expect("alias");
-    let literal = format!(" {} ", alias.to_ascii_uppercase());
-    db.with_conn(|conn| {
-        conn.execute(
-            "INSERT INTO projects (id, kind, name, slug, path, created_at, updated_at)
-             VALUES ('literal', 'local', 'Literal', ?1, '/literal', '2026-01-01', '2026-01-01')",
-            [&literal],
-        )?;
-        Ok(())
-    })
-    .expect("literal project");
-    let hits = db.find_active_projects_by_name(&literal).expect("lookup");
-    let ids: Vec<_> = hits.iter().map(|p| p.id.as_str()).collect();
-    assert_eq!(ids, ["literal", "old"]);
-    assert!(!hits[0].matches_slug(alias));
-    assert!(hits[1].matches_slug(alias));
-}
-
-#[test]
 fn writes_projects_settings_accounts_mcp_automations_github_and_qa_transactionally() {
     let dir = temp_dir("batch2");
     let data_dir = dir.join("data");

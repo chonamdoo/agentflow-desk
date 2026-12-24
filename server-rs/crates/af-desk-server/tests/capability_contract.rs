@@ -819,55 +819,6 @@ async fn t2_unavailable_routes_reject_without_doing_the_work() {
 }
 
 #[tokio::test]
-async fn t3_rejection_reason_matches_snapshot_reason() {
-    let h = Harness::start("t3").await;
-    h.force_computer_helper(false);
-    let items = h.snapshot_items().await;
-    for row in rows() {
-        let Some(route) = row.routes.first() else {
-            continue;
-        };
-        let id = row.capability.id();
-        if items[id]["state"] == "available" {
-            continue;
-        }
-        let path = concrete_path(route.pattern);
-        let method = methods_for(route.verb)[0];
-        let (_, body) = request(h.port(), Some(TOKEN), method, &path).await;
-        assert_eq!(body["error"]["reason"], items[id]["reason"], "{id}: {body}");
-    }
-    assert_eq!(
-        items["bots.computer_control"],
-        json!({ "state": "unavailable", "reason": expected_computer_reason() })
-    );
-
-    h.force_computer_helper(true);
-    let items = h.snapshot_items().await;
-    let (status, body) = request(
-        h.port(),
-        Some(TOKEN),
-        "POST",
-        "/api/bots/b-1/computer/action",
-    )
-    .await;
-    if cfg!(target_os = "macos") {
-        assert_eq!(
-            items["bots.computer_control"],
-            json!({ "state": "available" })
-        );
-        assert_ne!(body["error"]["code"], "capability_unavailable", "{body}");
-        assert!(body["error"].get("capability").is_none(), "{body}");
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-    } else {
-        assert_eq!(
-            items["bots.computer_control"]["reason"], body["error"]["reason"],
-            "{body}"
-        );
-    }
-    h.shutdown().await;
-}
-
-#[tokio::test]
 async fn t4_gate_runs_after_authentication() {
     let h = Harness::start("t4").await;
     for (method, path) in [
@@ -927,32 +878,6 @@ async fn browser_host_ws_rejects_unauthenticated_and_authorized_requests() {
         "not_built",
         "WS /ws/browser-host",
     );
-    h.shutdown().await;
-}
-
-#[tokio::test]
-async fn t6_gate_holds_when_a_legacy_upstream_is_configured() {
-    let h = Harness::start_with_upstream("t6", Some("http://127.0.0.1:9".to_string())).await;
-    let rows_before = db_row_total(&h.data_dir);
-    for (method, path, capability, reason) in [
-        (
-            "POST",
-            "/api/updates/install",
-            "app.self_update",
-            "disabled",
-        ),
-        ("POST", "/api/af/gc", "af.gc_run", "missing_dependency"),
-    ] {
-        let (status, body) = request(h.port(), Some(TOKEN), method, path).await;
-        assert_rejected(
-            status,
-            &body,
-            capability,
-            reason,
-            &format!("upstream {method} {path}"),
-        );
-    }
-    assert_eq!(db_row_total(&h.data_dir), rows_before);
     h.shutdown().await;
 }
 

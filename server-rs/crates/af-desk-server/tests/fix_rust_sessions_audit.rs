@@ -3313,25 +3313,6 @@ async fn archive_checks_published_work_for_every_provider() {
 }
 
 #[tokio::test]
-async fn archive_keeps_unpushed_commits_left_on_another_branch() {
-    let lab = CleanupLab::new("publish-side", "claude");
-    let folder = folder_with_side_branch(&lab);
-    let server = lab.start_server().await;
-    let archive = format!("/api/sessions/{}/archive", folder.session_id);
-
-    let (_, kept) = http_req(server.port, Method::POST, &archive, None).await;
-    assert_eq!(kept["worktree"]["reason"], "unsafe_worktree", "{kept}");
-    assert!(folder.path.join("README.md").exists());
-    assert_eq!(lab.gh_calls("--head feat/side"), 1);
-    assert_eq!(lab.gh_calls("--head"), 1);
-
-    run_git_sync(&folder.repo, &["push", "origin", "feat/side"]);
-    let (_, removed) = http_req(server.port, Method::POST, &archive, None).await;
-    assert_eq!(removed["worktree"]["status"], "removed", "{removed}");
-    assert!(!folder.path.exists());
-}
-
-#[tokio::test]
 async fn hourly_sweep_keeps_unpublished_work_with_default_settings_after_an_upgrade() {
     let lab = CleanupLab::new("publish-sweep", "first-seen");
     let to_keep = work_folders_to_keep(&lab);

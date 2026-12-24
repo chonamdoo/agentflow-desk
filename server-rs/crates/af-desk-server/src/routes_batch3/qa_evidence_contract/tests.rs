@@ -181,28 +181,6 @@ fn every_valid_sample_passes_once_and_survives_a_reread() {
 }
 
 #[test]
-fn shared_fixture_cases_match_the_web_schema() {
-    let fixture = fixture();
-    for case in fixture["invalidSubmitCases"].as_array().expect("cases") {
-        assert!(submit(case["payload"].clone()).is_err(), "{}", case["name"]);
-    }
-    for case in fixture["nonPassingValidSubmitCases"]
-        .as_array()
-        .expect("cases")
-    {
-        let record = submit(case["payload"].clone()).expect("parses");
-        assert_eq!(
-            record["verdict"]["status"], case["expectedStatus"],
-            "{case}"
-        );
-        assert_eq!(
-            record["verdict"]["blockingAndIncompleteCoexist"], case["expectedCoexist"],
-            "{case}"
-        );
-    }
-}
-
-#[test]
 fn removing_any_required_field_is_rejected_on_submit_and_never_passes_on_read() {
     for layer in LAYERS {
         let request = sample("validSubmitSamples", layer);

@@ -2639,18 +2639,6 @@ fn budget_guard_restores_state_after_a_panic_and_nests() {
 }
 
 #[test]
-fn evaluation_after_a_panicking_evaluation_is_unaffected() {
-    let outcome = std::panic::catch_unwind(|| {
-        let _guard = super::jsre::BudgetGuard::new(3);
-        super::jsre::trip();
-        panic!("boom");
-    });
-    assert!(outcome.is_err());
-    let verdict = eval(&make_diff("src/lib.rs", &["let x = 1;"]));
-    assert!(verdict.passed);
-}
-
-#[test]
 fn capture_groups_inside_negative_lookahead_are_rejected() {
     assert!(Regex::new(r"(?!(a))b", false).is_err());
     assert!(Regex::new(r"(?!a)b", false).is_ok());

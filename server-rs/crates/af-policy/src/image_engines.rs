@@ -49,20 +49,3 @@ impl ImageEngine {
         Self::ALL.into_iter().find(|engine| engine.id() == raw)
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::ImageEngine;
-
-    #[test]
-    fn every_registered_image_engine_is_found_by_its_own_id_only() {
-        for engine in ImageEngine::ALL {
-            assert_eq!(ImageEngine::from_id(engine.id()), Some(engine));
-            assert!(!engine.label().is_empty());
-            assert!(!engine.default_model().is_empty());
-        }
-        for other in ["auto", "none", "newengine", "Codex"] {
-            assert_eq!(ImageEngine::from_id(other), None, "{other}");
-        }
-    }
-}

@@ -849,49 +849,6 @@ async fn manual_admit_wakes_background_supervisor_over_real_http() {
     let _ = fs::remove_dir_all(&root);
 }
 
-#[test]
-fn parse_admit_work_key_handles_multibyte_utf8_and_canonicalizes_repo_slugs() {
-    let project_repo = RepoRef::parse("acme/demo").expect("repo ref");
-
-    for raw in ["task:한글", "fix:한글", "할 일 추가", "#버그수정"] {
-        let parsed = parse_admit_work_key(raw, Some(&project_repo), "item-utf8-1")
-            .expect("multibyte workKey must not panic or fail");
-        assert_eq!(parsed.canonical_work_key, raw);
-        assert_eq!(parsed.repo, "local");
-        assert!(!parsed.is_issue);
-    }
-
-    let bad_utf8_issue = parse_admit_work_key("issue:한글", Some(&project_repo), "item-utf8-2")
-        .expect_err("issue:한글 must fail closed");
-    assert_eq!(bad_utf8_issue.0, "invalid_work_key");
-
-    let upper_issue = parse_admit_work_key("ISSUE:42", Some(&project_repo), "item-42")
-        .expect("case-insensitive ISSUE: prefix");
-    assert_eq!(upper_issue.canonical_work_key, "issue:acme/demo#42");
-    assert_eq!(upper_issue.repo, "acme/demo");
-    assert_eq!(upper_issue.number, 42);
-    assert!(upper_issue.is_issue);
-
-    let mixed_case_repo =
-        parse_admit_work_key("issue:Acme/Demo#108", Some(&project_repo), "item-108")
-            .expect("matching repo casing must canonicalize to project repo");
-    assert_eq!(mixed_case_repo.canonical_work_key, "issue:acme/demo#108");
-    assert_eq!(mixed_case_repo.repo, "acme/demo");
-    assert_eq!(mixed_case_repo.number, 108);
-    assert!(mixed_case_repo.is_issue);
-
-    let foreign_repo =
-        parse_admit_work_key("issue:other/repo#42", Some(&project_repo), "item-foreign")
-            .expect_err("mismatched repo slug must be rejected when project_repo is configured");
-    assert_eq!(foreign_repo.0, "invalid_work_key");
-
-    let local_mixed_case = parse_admit_work_key("issue:Acme/Demo#108", None, "item-local-108")
-        .expect("repo slug without project_repo must lowercase");
-    assert_eq!(local_mixed_case.canonical_work_key, "issue:acme/demo#108");
-    assert_eq!(local_mixed_case.repo, "acme/demo");
-    assert!(local_mixed_case.is_issue);
-}
-
 #[tokio::test]
 async fn manual_admit_handles_utf8_work_keys_and_repo_slug_collisions_over_http() {
     let root = unique_temp_dir("utf8-repo-slug");

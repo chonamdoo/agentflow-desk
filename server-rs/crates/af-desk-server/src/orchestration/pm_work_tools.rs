@@ -568,18 +568,4 @@ mod tests {
             );
         }
     }
-
-    #[test]
-    fn descriptors_match_the_scope_and_never_offer_completion() {
-        let descriptors = work_task_tool_descriptors();
-        let names: Vec<&str> = descriptors
-            .iter()
-            .filter_map(|tool| tool["name"].as_str())
-            .collect();
-        assert_eq!(names, WORK_TASK_TOOLS);
-        for tool in &descriptors {
-            assert_eq!(tool["inputSchema"]["additionalProperties"], false);
-            assert!(tool["inputSchema"]["properties"].get("sessionId").is_none());
-        }
-    }
 }

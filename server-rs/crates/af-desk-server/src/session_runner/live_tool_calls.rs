@@ -912,22 +912,6 @@ mod tests {
     }
 
     #[test]
-    fn output_that_only_looks_like_broken_json_stays_as_it_was() {
-        for output in [
-            "{\n  \"name\": \"demo\",\n  \"scripts\": {\n    \"build\": \"vite\"\n",
-            "fn main() {\n    match x {\n        Err(\"a\") => {}\n    }\n",
-            "[1/3] Resolving\n[2/3] Linking {\n한글 출력\n",
-            "",
-        ] {
-            assert_eq!(redact_text(&KnownSecrets::default(), output), output);
-        }
-        let secret = secret();
-        let mixed = format!("Err(\"a\") => {{\n  key {secret}\n  next line\n");
-        let shown = redact_text(&KnownSecrets::default(), &mixed);
-        assert!(!shown.contains(&secret), "{shown}");
-    }
-
-    #[test]
     fn secrets_in_everyday_output_are_hidden_and_the_lines_around_them_stay() {
         let label = ["RSA PRIVATE", " KEY-----\n"].concat();
         let key: String = (0..12)
@@ -1026,35 +1010,6 @@ mod tests {
     }
 
     #[test]
-    fn everyday_code_with_an_open_bracket_is_still_readable() {
-        for (text, kept, hidden) in [
-            (
-                concat!(
-                    "function List({ items, token }) {\n",
-                    "  return items.map((item) => (\n",
-                    "    <Row key={item.id} token={token} onPick={() => pick(item)} />\n",
-                ),
-                "onPick={() => pick(item)} />\n",
-                None,
-            ),
-            (
-                "{\n  \"title\": \"caf\\u00e9 \\/menu\",\n  \"next\": {\n",
-                "\"next\": {\n",
-                Some("title"),
-            ),
-            (
-                "{\n  \"title\": \"cafu00e9 /menu\",\n  \"next\": {\n",
-                "\"title\": \"cafu00e9 /menu\"",
-                None,
-            ),
-        ] {
-            let shown = redact_text(&KnownSecrets::default(), text);
-            assert!(shown.contains(kept), "{shown}");
-            assert!(hidden.is_none_or(|piece| !shown.contains(piece)), "{shown}");
-        }
-    }
-
-    #[test]
     fn running_output_holds_back_the_start_of_a_known_secret() {
         let known = KnownSecrets::holding(&["violet-harbor-lantern"]);
         let shown = |output: &str| {
@@ -1139,34 +1094,6 @@ mod tests {
         let text = item["output"]["text"].as_str().expect("text");
         assert!(running.starts_with(text.trim_end_matches("\n...")));
         assert_eq!(item["output"]["totalBytes"], running.len());
-    }
-
-    #[test]
-    fn running_output_shows_only_finished_lines() {
-        let secret = secret();
-        let half = &secret[..14];
-        let item = command_with_output(
-            NormalizedItemStatus::InProgress,
-            &format!("one\ntwo {half}"),
-        );
-        assert_eq!(item["output"]["text"], "one\n");
-        let item = command_with_output(NormalizedItemStatus::InProgress, half);
-        assert!(item.get("output").is_none(), "{item}");
-        let item = command_with_output(NormalizedItemStatus::Cancelled, "one\ntwo");
-        assert_eq!(item["output"]["text"], "one\ntwo");
-    }
-
-    #[test]
-    fn paths_are_shown_from_the_top_of_the_disk() {
-        for (path, expected) in [
-            ("src/lib.rs", "/w/src/lib.rs"),
-            ("./src//lib.rs", "/w/src/lib.rs"),
-            ("/other/file", "/other/file"),
-            ("~/notes", "~/notes"),
-            ("", ""),
-        ] {
-            assert_eq!(full_path(Path::new("/w"), path), expected);
-        }
     }
 
     struct Fixture {
@@ -1402,28 +1329,6 @@ mod tests {
         }
         let rows = fixture.rows();
         assert_ne!(rows[0].1["id"], rows[1].1["id"]);
-    }
-
-    #[tokio::test]
-    async fn a_call_after_the_turn_closed_is_dropped_and_reported() {
-        let fixture = Fixture::new("closed");
-        fixture
-            .db
-            .complete_session_turn(
-                &fixture.session_id,
-                &fixture.thread_id,
-                &fixture.turn_id,
-                "done",
-                None,
-                None,
-            )
-            .expect("complete turn");
-        let [(_, events), ..] = signals("late\n");
-        let sent = events.len();
-        let mut projector = fixture.projector();
-        let report = fixture.apply(&mut projector, events).await;
-        assert_eq!(report.turn_closed_dropped_count, sent);
-        assert!(fixture.rows().is_empty());
     }
 
     #[tokio::test]

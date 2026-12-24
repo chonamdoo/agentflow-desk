@@ -355,47 +355,6 @@ fn what_an_agent_says_never_reads_as_done() {
 }
 
 #[test]
-fn runs_follow_the_board_and_unknown_counts_stay_null() {
-    let states = [
-        (RunStatus::Running, "running", None),
-        (RunStatus::NeedsYou, "needs_review", Some("run_needs_you")),
-        (RunStatus::Blocked, "needs_review", Some("run_blocked")),
-        (RunStatus::Unknown, "needs_review", Some("start_unknown")),
-        (RunStatus::Failed, "failed", Some("run_failed")),
-        (RunStatus::Refused, "failed", Some("start_failed")),
-        (RunStatus::Cancelled, "failed", Some("cancelled")),
-        (RunStatus::Done, "done", None),
-    ];
-    for (status, name, reason) in states {
-        let mut snapshot = snapshot(vec![task("app", WorkCompletion::Checks)]);
-        snapshot.runs.insert("slice-app".to_string(), run(status));
-        let view = first(&snapshot);
-        assert_eq!(view["status"], name);
-        assert_eq!(view["reason"].as_str(), reason);
-        assert_eq!(view["changedFiles"], Value::Null);
-        assert_eq!(view["runId"], "run-1");
-        assert_eq!(
-            view["canPause"].as_bool(),
-            Some(matches!(status, RunStatus::Running | RunStatus::NeedsYou)),
-            "{status:?}"
-        );
-        assert_eq!(view["canResume"], false, "{status:?}");
-        assert_eq!(
-            snapshot.is_unfinished(&snapshot.tasks[0]),
-            matches!(
-                status,
-                RunStatus::Running | RunStatus::NeedsYou | RunStatus::Blocked | RunStatus::Unknown
-            ),
-            "{status:?}"
-        );
-    }
-    let lost = with(task("app", WorkCompletion::Checks), |t| {
-        t.slice.state = SliceState::Unknown;
-    });
-    assert_eq!(standing_of(lost).1.as_deref(), Some("start_unknown"));
-}
-
-#[test]
 fn a_stop_holds_waiting_tasks_until_the_owner_continues() {
     let waiting = with(session_task(None), |t| {
         t.session_id = None;

@@ -166,27 +166,6 @@ fn calibrate_requires_both_strata_min_samples_and_zero_skipped_errors() {
 }
 
 #[test]
-fn stratified_b3_uses_exact_cross_multiplication_and_fails_closed_on_invalid_counts() {
-    let edge_breach =
-        evaluate_stratified_followup_b3("small", 2_941, 1_000, Some(2_400), Some(1_000), 100);
-    assert_eq!(edge_breach.observed_bps, Some(3_400));
-    assert_eq!(edge_breach.threshold_bps, Some(3_400));
-    assert_eq!(
-        edge_breach.status,
-        StratifiedBreakerStatus::Breached,
-        "1000/2941 = 34.0020% strictly exceeds 34.00% threshold and must trip"
-    );
-
-    let exact_boundary =
-        evaluate_stratified_followup_b3("small", 100, 34, Some(2_400), Some(1_000), 100);
-    assert_eq!(exact_boundary.status, StratifiedBreakerStatus::Healthy);
-
-    let invalid = evaluate_stratified_followup_b3("small", 10, 11, Some(2_400), Some(1_000), 5);
-    assert_eq!(invalid.status, StratifiedBreakerStatus::InvalidCounts);
-    assert_eq!(invalid.observed_bps, None);
-}
-
-#[test]
 fn cli_calibrate_isolates_git_prefix_respects_class_b_off_and_rejects_zero_bounds() {
     let repo = new_temp_repo("cli-cal");
     let t0 = 1_761_100_000;

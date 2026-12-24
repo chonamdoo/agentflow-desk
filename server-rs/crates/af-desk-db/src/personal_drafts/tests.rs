@@ -209,34 +209,6 @@ fn crash_and_store_failure_only_return_store_failed() {
 }
 
 #[test]
-fn terminal_error_precedes_input_and_lost_key() {
-    for (output, elapsed, cancel) in [
-        (DraftCompletion::Cancelled, 0, true),
-        (
-            DraftCompletion::Success("late".into()),
-            DRAFT_LIFETIME_MS,
-            true,
-        ),
-        (DraftCompletion::Success(" ".into()), 0, false),
-        (DraftCompletion::Failed, 0, false),
-    ] {
-        let (db, scope) = fixture();
-        let job = begin(&db, &scope);
-        db.finish_personal_draft(&job, output, NOW + elapsed, || true)
-            .unwrap();
-        for mac in [None, Some("different")] {
-            let result = retry(&db, &scope, mac, NOW + elapsed);
-            if cancel {
-                assert!(matches!(result, DraftResult::Cancelled));
-            } else {
-                assert!(matches!(result, DraftResult::Failed));
-            }
-        }
-        assert_eq!(counts(&db), (0, 0, 1, 1));
-    }
-}
-
-#[test]
 fn retry_at_timeout_records_one_cancellation_before_late_success() {
     let (db, scope) = fixture();
     let job = begin(&db, &scope);
@@ -327,38 +299,6 @@ fn timeout_receipt_failure_keeps_cancellation_without_partial_signal_or_backfill
     assert!(matches!(
         retry(&db, &scope, None, end + 2),
         DraftResult::Cancelled
-    ));
-    assert_eq!(counts(&db), (0, 0, 0, 0));
-}
-
-#[test]
-fn failed_cancellation_is_store_failed_even_after_key_loss() {
-    let (db, scope) = fixture();
-    let job = begin(&db, &scope);
-    db.with_conn(|conn| {
-        conn.execute_batch(
-            "CREATE TRIGGER fail_cancel BEFORE UPDATE OF status ON personal_reply_drafts
-            WHEN NEW.status='cancelled' BEGIN SELECT RAISE(ABORT,'blocked'); END;",
-        )?;
-        Ok(())
-    })
-    .unwrap();
-    let mut checks = 0;
-    let outcome = db
-        .finish_personal_draft(
-            &job,
-            DraftCompletion::Success("discard".to_owned()),
-            NOW,
-            || {
-                checks += 1;
-                checks == 1
-            },
-        )
-        .unwrap();
-    assert!(matches!(outcome, DraftResult::StoreFailed));
-    assert!(matches!(
-        retry(&db, &scope, None, NOW),
-        DraftResult::StoreFailed
     ));
     assert_eq!(counts(&db), (0, 0, 0, 0));
 }

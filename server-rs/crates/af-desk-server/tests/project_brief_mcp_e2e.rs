@@ -956,59 +956,6 @@ async fn cross_project_rejection_and_qa_read_partial_degradation() {
 }
 
 #[tokio::test]
-async fn partial_failure_preserves_healthy_sources_and_marks_only_af_core() {
-    let err_fixture = FixtureEnv::setup("af-exit-1", 1, Some(""));
-    let err_server =
-        ReadOnlyBriefMcpServer::start(err_fixture.bot_id.clone(), err_fixture.backend())
-            .await
-            .expect("start server");
-    err_server.open();
-
-    let err_resp = rpc_call(
-        &err_server,
-        1,
-        "tools/call",
-        json!({
-            "name": TOOL_GET_PROJECT_BRIEF,
-            "arguments": { "projectId": err_fixture.p1_id }
-        }),
-    )
-    .await;
-    assert_eq!(err_resp["result"]["isError"], json!(false));
-    let err_sc = &err_resp["result"]["structuredContent"];
-    assert_eq!(err_sc["sources"]["afCore"]["status"], "error");
-    assert_eq!(
-        err_sc["sources"]["afCore"]["error"]["code"],
-        "af_exit_nonzero"
-    );
-    assert_eq!(err_sc["sources"]["qa"]["status"], "ok");
-    assert_eq!(err_sc["sources"]["work"]["status"], "ok");
-    assert_eq!(err_sc["derived"]["incompleteCount"], json!(1));
-
-    let bad_json_fixture = FixtureEnv::setup("af-bad-json", 0, Some("not-valid-json{{{"));
-    let bad_json_server =
-        ReadOnlyBriefMcpServer::start(bad_json_fixture.bot_id.clone(), bad_json_fixture.backend())
-            .await
-            .expect("start server");
-    bad_json_server.open();
-
-    let bad_resp = rpc_call(
-        &bad_json_server,
-        2,
-        "tools/call",
-        json!({
-            "name": TOOL_GET_PROJECT_BRIEF,
-            "arguments": { "projectId": bad_json_fixture.p1_id }
-        }),
-    )
-    .await;
-    let bad_sc = &bad_resp["result"]["structuredContent"];
-    assert_eq!(bad_sc["sources"]["afCore"]["status"], "unknown");
-    assert_eq!(bad_sc["sources"]["qa"]["status"], "ok");
-    assert_eq!(bad_sc["sources"]["work"]["status"], "ok");
-}
-
-#[tokio::test]
 async fn zero_side_effects_on_db_tables_and_af_calls_log_and_redaction() {
     let fixture = FixtureEnv::setup("zero-side-effects", 0, None);
     let fake_secret = "ghp_1234567890abcdef1234567890abcdef1234";

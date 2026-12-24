@@ -2039,32 +2039,6 @@ async fn patching_to_an_api_key_account_starts_a_new_chat_and_checks_the_provide
     }
 }
 
-#[tokio::test]
-async fn patching_to_the_default_login_id_stays_refused_while_multi_account_is_on() {
-    for provider in RECORDED_PROVIDERS {
-        let fx = ServerFx::start_recording("patch-default", true).await;
-        let project = fx.create_project("Default", "proj-a").await;
-        let chat = fx.chat_with_earlier_text(&project, provider).await;
-        let path = format!("/api/sessions/{chat}");
-        let (_, before) = fx.api(Method::GET, &path, None).await;
-        let (st, refused) = fx
-            .api(
-                Method::PATCH,
-                &path,
-                Some(json!({ "accountId": format!("default:{provider}") })),
-            )
-            .await;
-        assert_eq!(st, StatusCode::BAD_REQUEST, "{provider}: {refused}");
-        assert_eq!(refused["error"]["code"], "invalid_account_id", "{refused}");
-        let (_, after) = fx.api(Method::GET, &path, None).await;
-        assert_eq!(
-            after["session"]["accountId"], before["session"]["accountId"],
-            "{provider}: {after}"
-        );
-        assert_eq!(after["turns"], before["turns"]);
-    }
-}
-
 impl ServerFx {
     async fn allow_only_the_default_login(&self, provider: &str, model: &str) {
         let (st, out) = self

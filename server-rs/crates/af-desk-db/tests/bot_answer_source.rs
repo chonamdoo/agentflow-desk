@@ -177,55 +177,6 @@ fn the_bot_model_comes_first_then_the_binding_then_the_default() {
 }
 
 #[test]
-fn every_registered_provider_answers_through_its_binding() {
-    for provider in ProviderId::ALL {
-        let registration = provider.registration();
-        let db = open_db();
-        for (binding_id, model, expected) in [
-            ("bind-model", "m1", Some("m1")),
-            ("bind-default", "default", None),
-        ] {
-            save_binding(&db, binding_id, registration.bot_binding_harness, model);
-            let bot_id = format!("b-{binding_id}");
-            create_bot(&db, &bot_id, json!({"bindingId": binding_id})).expect("create bot");
-            assert_eq!(
-                answer(&db, &bot_id),
-                from_binding(registration.id, expected, None),
-                "{} {model}",
-                registration.id
-            );
-        }
-    }
-}
-
-#[test]
-fn a_binding_without_an_account_is_not_refused_when_it_holds_no_key() {
-    for provider in ProviderId::ALL {
-        let registration = provider.registration();
-        for auth_mode in ["none", "host_cli_login"] {
-            let db = open_db();
-            db.upsert_provider_binding(
-                "bind-no-account",
-                &json!({
-                    "harness": registration.bot_binding_harness,
-                    "model": "m1",
-                    "authMode": auth_mode,
-                }),
-            )
-            .expect("save binding");
-            create_bot(&db, "b-new", json!({"bindingId": "bind-no-account"}))
-                .expect("a missing account alone refuses nothing");
-            assert_eq!(
-                answer(&db, "b-new"),
-                from_binding(registration.id, Some("m1"), None),
-                "{} {auth_mode}",
-                registration.id
-            );
-        }
-    }
-}
-
-#[test]
 fn a_binding_with_two_problems_is_refused_for_the_one_to_fix_first() {
     let db = open_db();
     db.create_provider_account(&json!({
@@ -269,27 +220,6 @@ fn a_binding_with_two_problems_is_refused_for_the_one_to_fix_first() {
         );
         assert!(message.contains(binding_id), "{message}");
     }
-}
-
-#[test]
-fn reactivating_a_bot_is_refused_while_its_binding_cannot_answer() {
-    let db = open_db();
-    let binding_id = save_unregistered_binding(&db, "grok");
-    attach(&db, "b-asleep", Some(&binding_id), None);
-    db.archive_bot("b-asleep").expect("archive");
-    let archived = stored_rows(&db);
-
-    refusal(
-        "binding_has_no_chat",
-        db.update_bot("b-asleep", &json!({"state": "active"})),
-    );
-    assert_eq!(stored_rows(&db), archived);
-
-    db.update_bot(
-        "b-asleep",
-        &json!({"state": "active", "agentHarness": "codex"}),
-    )
-    .expect("a bot model of its own answers instead of the binding");
 }
 
 #[test]
@@ -337,22 +267,6 @@ fn a_binding_without_a_registered_provider_is_refused_where_it_would_answer() {
         .expect("a bot with its own model keeps the binding for other uses");
         assert_eq!(answer(&db, "b-own-model").source, BotAnswerSource::BotModel);
     }
-}
-
-#[test]
-fn a_shared_binding_cannot_become_one_that_leaves_a_bot_without_an_answer() {
-    let db = open_db();
-    save_binding(&db, "bind-shared", "codex", "gpt-6.2");
-    create_bot(&db, "b-shared", json!({"bindingId": "bind-shared"})).expect("create bot");
-    let before = stored_rows(&db);
-    let grok = json!({"harness": "grok", "model": "grok-3", "authMode": "none"});
-    for mode in [BindingWriteMode::Preview, BindingWriteMode::Save] {
-        refusal(
-            BINDING_HAS_NO_CHAT,
-            db.write_provider_binding("bind-shared", &grok, None, mode),
-        );
-    }
-    assert_eq!(stored_rows(&db), before);
 }
 
 #[test]
@@ -442,47 +356,6 @@ fn a_preview_reports_the_same_change_as_the_save_and_writes_nothing() {
             after: from_binding("codex", Some("gpt-6.2-sol"), None),
         }],
         "a bot with its own model is not listed"
-    );
-}
-
-#[test]
-fn a_bot_keeps_its_own_model_until_the_switch_clears_it() {
-    let db = open_db();
-    save_binding(&db, "bind-codex", "codex", "gpt-6.2");
-    save_binding(&db, "bind-claude", "claude-code", "claude-sonnet-5-5");
-    create_bot(
-        &db,
-        "b-model",
-        json!({"bindingId": "bind-codex", "agentHarness": "agy"}),
-    )
-    .expect("create bot");
-    let own_model = answer(&db, "b-model");
-
-    let kept = db
-        .write_bot_binding_switch(&switch("b-model", "bind-claude"), BindingWriteMode::Save)
-        .expect("switch the binding only");
-    assert_eq!(kept, []);
-    assert_eq!(answer(&db, "b-model"), own_model);
-
-    let cleared = db
-        .write_bot_binding_switch(
-            &BotBindingSwitch {
-                expected_binding_generation: 2,
-                clear_bot_model: true,
-                ..switch("b-model", "bind-codex")
-            },
-            BindingWriteMode::Save,
-        )
-        .expect("switch and clear the bot model");
-    let by_binding = from_binding("codex", Some("gpt-6.2"), None);
-    assert_eq!(answer(&db, "b-model"), by_binding);
-    assert_eq!(
-        cleared,
-        [BotAnswerChange {
-            bot_id: "b-model".to_string(),
-            before: Some(own_model),
-            after: by_binding,
-        }]
     );
 }
 

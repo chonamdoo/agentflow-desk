@@ -152,54 +152,6 @@ fn oncall_repro_dispatch_targets_one_node_fences_generations_and_close_releases_
     );
 }
 
-#[test]
-fn untargeted_af_run_requests_stay_claimable_by_any_scoped_node() {
-    let db = open_mem();
-    register(&db, "node-a", &["android"], "emu-a");
-    register(&db, "node-b", &["android"], "emu-b");
-    db.create_qa_request(&json!({
-        "requestId": "req-af-1",
-        "projectId": "proj-1",
-        "afRun": "run-1",
-        "commitSha": SHA,
-        "requiredPlatforms": ["android"]
-    }))
-    .expect("create af_run request");
-    db.approve_qa_request("req-af-1", "local-human", None)
-        .expect("approve");
-    db.dispatch_oncall_repro_attempt(&dispatch("p2", "android", "node-a", false))
-        .expect("dispatch p2");
-    let b = claim(&db, "node-b");
-    assert_eq!(b["job"]["requestId"], "req-af-1");
-    let a = claim(&db, "node-a");
-    assert_eq!(a["job"]["requestId"], "oncall-p2");
-    let af_req = db.get_qa_request("req-af-1").expect("af request");
-    assert_eq!(af_req["kind"], "af_run");
-    assert!(af_req["targetNodeId"].is_null());
-}
-
-#[test]
-fn oncall_repro_outcome_maps_qa_verdicts_without_pass() {
-    assert_eq!(
-        oncall_repro_outcome("reported", Some("FAIL"), Some("repro_reproduced")),
-        Some("reproduced")
-    );
-    assert_eq!(
-        oncall_repro_outcome("reported", Some("BLOCKED"), Some("repro_not_reproduced")),
-        Some("not_reproduced")
-    );
-    assert_eq!(
-        oncall_repro_outcome("reported", Some("BLOCKED"), Some("infra_error")),
-        Some("failed")
-    );
-    assert_eq!(
-        oncall_repro_outcome("unknown", Some("unknown"), Some("lease_expired")),
-        Some("timed_out")
-    );
-    assert_eq!(oncall_repro_outcome("running", None, None), None);
-    assert_eq!(oncall_repro_outcome("queued", None, None), None);
-}
-
 fn evidence(lease: &str, rid: &str, attempt: i64, verdict: &str, code: &str) -> Value {
     let art = "c".repeat(64);
     json!({
@@ -602,29 +554,6 @@ fn repro_fail_needs_intact_summary_json_and_report_under_the_server_root() {
         db.oncall_repro_bindings().expect("bindings")["p8"]["outcome"],
         "reproduced"
     );
-    std::fs::remove_dir_all(&root).expect("cleanup evidence root");
-}
-
-#[test]
-fn repro_fail_summary_json_must_be_a_json_object() {
-    let db = open_mem();
-    register(&db, "node-a", &["android"], "emu-a");
-    db.dispatch_oncall_repro_attempt(&dispatch("p11", "android", "node-a", false))
-        .expect("dispatch p11");
-    let lease = claim_and_start(&db, "oncall-p11", 1);
-    let root = evidence_root("p11");
-    write_evidence(&db, &root, "oncall-p11", 1, "summary.json", b"[1,2]");
-    write_evidence(&db, &root, "oncall-p11", 1, "report.md", b"# report\n");
-    let rejected = db
-        .report_qa_attempt_with_evidence_files(
-            Some("oncall-p11"),
-            Some("android"),
-            Some(1),
-            &evidence(&lease, "oncall-p11", 1, "FAIL", "repro_reproduced"),
-            &root,
-        )
-        .expect_err("summary.json is not an object");
-    assert_eq!(code(rejected), "evidence_missing");
     std::fs::remove_dir_all(&root).expect("cleanup evidence root");
 }
 

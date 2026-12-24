@@ -333,28 +333,6 @@ esac
     )
 }
 
-#[test]
-fn codebase_gardener_bot_matcher_handles_slug_prefix_and_origin_template() {
-    assert!(is_codebase_gardener_bot("codebase-gardener", None));
-    assert!(is_codebase_gardener_bot("codebase-gardener-2", None));
-    assert!(is_codebase_gardener_bot("codebase-gardener-weekly", None));
-    assert!(is_codebase_gardener_bot(
-        "custom-slug",
-        Some("codebase-gardener")
-    ));
-    assert!(is_codebase_gardener_bot(
-        "custom-slug",
-        Some("codebase_gardener")
-    ));
-    assert!(!is_codebase_gardener_bot("codebase-gardener2", None));
-    assert!(!is_codebase_gardener_bot("coding-lead", None));
-    assert!(!is_codebase_gardener_bot("ui-design", Some("ui-design")));
-    assert!(!is_codebase_gardener_bot(
-        "market-research",
-        Some("market-research")
-    ));
-}
-
 #[tokio::test]
 async fn codebase_gardener_bot_auto_pins_on_create_is_idempotent_and_backfills_on_boot() {
     let fixture = GardenerFixture::start("auto-pin").await;

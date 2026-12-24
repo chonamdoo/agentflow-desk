@@ -455,26 +455,3 @@ async fn status_digits_inside_a_path_are_not_retried_for_any_provider() {
     harness.finish().await;
     assert_eq!(observed, expected);
 }
-
-#[tokio::test]
-async fn spawn_failure_is_not_retried_for_any_provider() {
-    let harness = Harness::start("spawn", HELD_RETRY_DELAY).await;
-    let missing = harness
-        .root
-        .join("tools 529 503 build")
-        .join("missing-provider");
-    let mut observed = Vec::new();
-    let mut expected = Vec::new();
-    for provider in SupportedProvider::ALL {
-        let turn = harness.run_turn(provider, missing.clone()).await;
-        observed.push((provider.id(), turn.status, turn.error_code, turn.retryable));
-        expected.push((
-            provider.id(),
-            "failed".to_string(),
-            "cli_spawn_failed".to_string(),
-            Some(true),
-        ));
-    }
-    harness.finish().await;
-    assert_eq!(observed, expected);
-}

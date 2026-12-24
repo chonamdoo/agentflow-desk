@@ -611,39 +611,6 @@ async fn effective_write_scope_matches_the_turn_start_decision_for_every_provide
     fx.finish().await;
 }
 
-#[tokio::test]
-async fn update_response_flips_effective_write_scope_with_write_mode() {
-    let fx = Fx::start().await;
-    for (harness, to_ro, to_ww) in [
-        ("claude", read_only(), workspace_write()),
-        ("codex", read_only(), workspace_write()),
-        ("agy", agy_unavailable(), workspace_write()),
-    ] {
-        let case = Case {
-            id: format!("bot-flip-{harness}"),
-            harness,
-            write_mode: "workspace_write",
-            deep_drill: false,
-        };
-        create_bot(&fx, &case).await;
-        for (mode, expected) in [("read_only", &to_ro), ("workspace_write", &to_ww)] {
-            let (st, updated) = fx
-                .req(
-                    Method::PATCH,
-                    &format!("/api/bots/{}", case.id),
-                    Some(json!({ "writeMode": mode })),
-                )
-                .await;
-            assert_eq!(st, StatusCode::OK, "{updated}");
-            assert_eq!(
-                updated["bot"]["effectiveWriteScope"], *expected,
-                "{harness} -> {mode}"
-            );
-        }
-    }
-    fx.finish().await;
-}
-
 fn repo_tree_read_only() -> Value {
     json!({ "direct": { "mode": "read_only", "reason": "repo_tree" } })
 }

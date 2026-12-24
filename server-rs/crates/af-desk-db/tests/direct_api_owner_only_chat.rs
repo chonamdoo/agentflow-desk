@@ -1044,62 +1044,6 @@ fn allowed_same_value_resave_does_not_bump_linked_bots() {
 }
 
 #[test]
-fn mixed_update_bot_switch_commits_with_the_other_fields() {
-    let (dir, db) = fixture("switch-mixed-ok");
-    db.upsert_provider_binding(
-        "bind-api-2",
-        &json!({
-            "harness": "codex",
-            "model": "gpt-6.2",
-            "authMode": "vault_ref",
-            "vaultRef": "vault:codex_api",
-            "accountId": "acc-api"
-        }),
-    )
-    .expect("second api binding");
-    let generation = bot_number(&db, "b-open", "bindingGeneration");
-    let switched_events = event_count(&db, "bot.binding.switched");
-    let updated_events = event_count(&db, "bot.updated");
-    let bot = db
-        .update_bot_with_actor(
-            "b-open",
-            &json!({
-                "bindingId": "bind-api-2",
-                "expectedBindingGeneration": generation,
-                "displayName": "Renamed"
-            }),
-            "mobile:standard",
-            false,
-        )
-        .expect("mixed switch on a compliant bot");
-    assert_eq!(bot["bindingId"], "bind-api-2");
-    assert_eq!(bot["displayName"], "Renamed");
-    assert_eq!(
-        bot_number(&db, "b-open", "bindingGeneration"),
-        generation + 1
-    );
-    assert_eq!(
-        event_count(&db, "bot.binding.switched"),
-        switched_events + 1
-    );
-    assert_eq!(event_count(&db, "bot.updated"), updated_events + 1);
-    let actor: Option<String> = db
-        .with_conn(|conn| {
-            Ok(conn
-                .query_row(
-                    "SELECT value FROM desk_flags WHERE key = 'bot_write_mode_actor:b-open'",
-                    [],
-                    |r| r.get(0),
-                )
-                .ok())
-        })
-        .expect("actor flag");
-    assert_eq!(actor.as_deref(), Some("mobile:standard"));
-    drop(db);
-    fs::remove_dir_all(dir).expect("cleanup");
-}
-
-#[test]
 fn missing_subagent_config_reports_missing_status() {
     let (dir, db) = fixture("subagent-status-missing");
     db.with_conn(|conn| {

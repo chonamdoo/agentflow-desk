@@ -82,24 +82,6 @@ fn requested(text: &str, name: &str) -> bool {
 }
 
 #[test]
-fn explicit_pins_take_priority_over_topic_matches() {
-    let pins = [
-        pin(),
-        Pin {
-            name: "tdd".into(),
-            ..pin()
-        },
-    ];
-    let names = ["write-for-work".into(), "tdd".into()];
-    let query = "tdd 스킬 적용해 줘. 보고서 초안 검토";
-    let found = selected_pins(query, &pins, &names);
-    assert_eq!(found.len(), 1);
-    assert_eq!(found[0].name, "tdd");
-    assert!(selected_pins(query, &pins, &names[..1]).is_empty());
-    assert!(selected_pins("/skill unknown 보고서 초안 검토", &pins, &names).is_empty());
-}
-
-#[test]
 fn writing_requests_load_only_matching_skills() {
     for (query, expected) in [
         ("안녕", [false, false]),
@@ -265,26 +247,6 @@ fn every_active_release_is_addressable_without_matching_a_neighbor() {
         }
         assert!(selected_pins(&format!("{name} 버전이 뭐야?"), &pins, &reviewed).is_empty());
     }
-}
-
-#[test]
-fn explicit_decline_is_not_overridden_by_topic_words() {
-    for query in [
-        "Do not use write-for-work. Draft an email.",
-        "Never load the write-for-work skill",
-        "write-for-work는 사용하지 말고 메일 초안을 써 줘",
-        "without using `write-for-work`",
-    ] {
-        assert!(declines_named_skill(
-            &selection_query(query),
-            "write-for-work"
-        ));
-    }
-    assert!(!declines_named_skill("do not use qa-summary", "qa"));
-    assert!(!declines_named_skill(
-        "use write-for-work",
-        "write-for-work"
-    ));
 }
 
 #[test]

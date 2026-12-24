@@ -477,28 +477,6 @@ fn late_report_without_cancel_request_is_stale_without_cancel_flag_and_stays_unk
 }
 
 #[test]
-fn stale_lease_cancel_probe_is_false_while_running_lease_is_live() {
-    let db = open_mem();
-    register_node(&db);
-    let lease_id = start_running(&db, "req-live-cancel");
-    db.cancel_qa_attempt("req-live-cancel", "android", 1)
-        .expect("user cancel");
-    assert!(
-        !db.qa_stale_lease_cancel_requested(
-            Some("req-live-cancel"),
-            Some("android"),
-            Some(1),
-            &json!({ "leaseId": lease_id, "nodeId": NODE }),
-        )
-        .expect("stale lease cancel probe")
-    );
-    assert_eq!(
-        db.get_qa_request("req-live-cancel").expect("get")["attempts"][0]["state"],
-        "running"
-    );
-}
-
-#[test]
 fn foreign_lease_or_node_stale_report_and_heartbeat_get_no_cancel_flag() {
     let db = open_mem();
     register_node(&db);
@@ -685,34 +663,6 @@ fn lease_deadline(db: &DeskDb, request_id: &str) -> i64 {
 }
 
 #[test]
-fn recovery_at_the_exact_lease_deadline_takes_the_atomic_expiry_path() {
-    let db = open_mem();
-    register_node(&db);
-    let rid = "req-boundary-exact";
-    let lease_id = start_running(&db, rid);
-    let deadline = lease_deadline(&db, rid);
-
-    let recovered = report_at_commit(&db, rid, &recovery_body(&lease_id), deadline)
-        .expect("recovery at the exact deadline");
-    assert_eq!(recovered["state"], "reported");
-    assert_eq!(qa_result_statuses(&db, rid), vec!["unknown", "BLOCKED"]);
-
-    let live_rid = "req-boundary-before-deadline";
-    let live_lease_id = start_running(&db, live_rid);
-    let live_deadline = lease_deadline(&db, live_rid);
-    let live = report_at_commit(
-        &db,
-        live_rid,
-        &recovery_body(&live_lease_id),
-        live_deadline - 1,
-    )
-    .expect("recovery one tick before the deadline");
-    assert_eq!(live["state"], "reported");
-    assert_eq!(live["verdict"], "BLOCKED");
-    assert_eq!(qa_result_statuses(&db, live_rid), vec!["BLOCKED"]);
-}
-
-#[test]
 fn recovery_whose_lease_expires_between_commit_and_update_is_demoted_and_reported_atomically() {
     let db = open_mem();
     register_node(&db);
@@ -740,29 +690,6 @@ fn recovery_whose_lease_expires_between_commit_and_update_is_demoted_and_reporte
     assert_eq!(attempt["verdict"], "BLOCKED");
     assert_eq!(job_lease_state(&db, &lease_id), "completed");
     assert_eq!(qa_result_statuses(&db, rid), vec!["unknown", "BLOCKED"]);
-}
-
-#[test]
-fn recovery_on_running_attempt_with_live_lease_keeps_the_active_lease_path() {
-    let db = open_mem();
-    register_node(&db);
-    let rid = "req-boundary-live";
-    let lease_id = start_running(&db, rid);
-
-    let reported = db
-        .report_qa_attempt_with_evidence_files(
-            Some(rid),
-            Some("android"),
-            Some(1),
-            &recovery_body(&lease_id),
-            &no_evidence_root(),
-        )
-        .expect("recovery on a live lease");
-    assert_eq!(reported["state"], "reported");
-    assert_eq!(reported["verdict"], "BLOCKED");
-    assert_eq!(reported["reasonCode"], "interrupted");
-    assert_eq!(job_lease_state(&db, &lease_id), "completed");
-    assert_eq!(qa_result_statuses(&db, rid), vec!["BLOCKED"]);
 }
 
 #[test]

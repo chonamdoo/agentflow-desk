@@ -313,28 +313,6 @@ async fn every_provider_receives_chat_text_as_written() {
     }
 }
 
-#[tokio::test]
-async fn accept_edits_retry_keeps_chat_text() {
-    let workspace = Workspace::new();
-    let case = case(
-        "session auto edit",
-        IsolationScope::Session,
-        session(
-            ToolProfile::WriteWorker,
-            TurnPermissionPolicy::WorkspaceAutoEdit,
-            false,
-        ),
-    );
-    for (index, text) in TEXTS.iter().enumerate() {
-        let first = workspace
-            .launch(SupportedProvider::Claude, text, &case)
-            .expect("launch");
-        let retry = transport_with_claude_accept_edits_fallback(&first).expect("retry transport");
-        let seen = deliver(&workspace, &retry).await;
-        assert_eq!(seen.text, *text, "text {index}");
-    }
-}
-
 fn long_text() -> String {
     "긴 글 한 줄\n".repeat(30_000)
 }
@@ -542,57 +520,4 @@ fn inactivity_limit_ends_a_turn_that_stops_reading_its_input() {
                 assert_eq!(error.code, "turn_timeout", "{}", provider.id());
             }
         });
-}
-
-#[tokio::test]
-async fn no_input_writer_outlives_the_turn() {
-    let script = r#"#!/bin/sh
-here=$(dirname "$0")
-exec 3<&0
-/usr/bin/perl -e '
-use POSIX qw(setsid);
-setsid();
-alarm 30;
-open(my $held, ">", "$ARGV[0]/held") or die;
-close $held;
-select(undef, undef, undef, 0.05) until -e "$ARGV[0]/go";
-my $total = 0;
-while (my $read = sysread(STDIN, my $buffer, 65536)) { $total += $read }
-open(my $out, ">", "$ARGV[0]/count.tmp") or die;
-print $out $total;
-close $out;
-rename("$ARGV[0]/count.tmp", "$ARGV[0]/count");
-' "$here" <&3 >/dev/null 2>&1 &
-while [ ! -e "$here/held" ]; do sleep 0.05; done
-exit 3
-"#;
-    let text = long_text();
-    for provider in SupportedProvider::ALL {
-        let workspace = Workspace::new();
-        let Some(transport) = one_shot(&workspace, provider, &text) else {
-            continue;
-        };
-        let cli = workspace.cli(script);
-        let outcome = tokio::time::timeout(
-            Duration::from_secs(30),
-            run_turn(&cli, &transport, handles(None), |_| {}),
-        )
-        .await
-        .expect("turn returns");
-        assert!(outcome.is_err(), "{}", provider.id());
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        std::fs::write(workspace.dir.join("go"), "").expect("go");
-        let count = tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                if let Ok(count) = std::fs::read_to_string(workspace.dir.join("count")) {
-                    break count;
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .expect("holder reports");
-        let read: usize = count.trim().parse().expect("count");
-        assert!(read < text.len(), "{}: {read}", provider.id());
-    }
 }

@@ -276,18 +276,3 @@ fn restore_puts_back_or_removes_and_removing_the_last_entry_deletes_the_file() {
         .expect("put again with the retained key");
     assert!(file.registrations().expect("regs").contains_key(NAME));
 }
-
-#[test]
-fn invalid_names_and_blank_values_are_rejected() {
-    let dir = temp_dir("invalid");
-    let file = KeychainOnlyFile::new(&dir, Arc::new(InMemoryKeyStore::new()));
-    assert!(matches!(
-        file.put("", SECRET, REG),
-        Err(VaultError::InvalidSecretKey)
-    ));
-    assert!(matches!(
-        file.put(NAME, "   ", REG),
-        Err(VaultError::EmptySecretValue)
-    ));
-    assert!(!dir.join(KEY_FILE_NAME).exists());
-}

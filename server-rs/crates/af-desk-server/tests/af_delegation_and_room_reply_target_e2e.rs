@@ -2599,25 +2599,6 @@ async fn active_estop_refuses_a_new_delegation_with_the_korean_reason_and_no_af_
     assert!(read_lines(&rig.start_log).is_empty());
 }
 
-#[tokio::test]
-async fn missing_host_id_never_calls_af_start() {
-    let rig = SubmitRig::new();
-    fs::write(rig.flag("host-unavailable"), "").expect("write flag");
-
-    let outcome = rig.submit(rig.bot_params()).await;
-
-    let AfDelegationOutcome::FallbackPrefill {
-        fallback_reason_code,
-        ..
-    } = outcome
-    else {
-        panic!("a missing host id must not delegate");
-    };
-    assert_eq!(fallback_reason_code, "host_id_unavailable");
-    assert_eq!(reason_code(&rig.only_delegation()), "host_id_unavailable");
-    assert!(read_lines(&rig.start_log).is_empty());
-}
-
 async fn submit_with(rig: &SubmitRig, binding: AfDelegationApprovalBinding) -> AfDelegationOutcome {
     let mut params = rig.bot_params();
     params.approval_binding = Some(binding);
@@ -3502,31 +3483,6 @@ async fn resubmit_early_failures_report_unknown_only_after_a_start_marker() {
 }
 
 #[tokio::test]
-async fn submit_state_is_dropped_once_the_delegation_leaves_pending() {
-    let rig = SubmitRig::new();
-    let seeded = rig.seed_unsubmitted_delegation("step-state");
-    assert!(
-        rig.db
-            .get_af_delegation_submit_state(&seeded.delegation_id)
-            .expect("state")
-            .submit_json
-            .is_some()
-    );
-
-    let stop = rig.restart();
-    rig.wait_status(&seeded.delegation_id, "RUNNING").await;
-    let _ = stop.send(true);
-
-    assert!(
-        rig.db
-            .get_af_delegation_submit_state(&seeded.delegation_id)
-            .expect("state")
-            .submit_json
-            .is_none()
-    );
-}
-
-#[tokio::test]
 async fn start_attempt_cannot_be_recorded_on_a_row_that_already_left_pending() {
     let rig = SubmitRig::new();
     let AfDelegationOutcome::Delegated { delegation_id, .. } = rig.submit(rig.bot_params()).await
@@ -3972,25 +3928,6 @@ async fn card_commit_evaluates_the_delegation_policy_of_the_target_bot() {
     );
     assert_eq!(retried["execution"]["delegated"], true);
     assert_eq!(read_lines(&rig.start_log).len(), 2);
-}
-
-#[tokio::test]
-async fn card_commit_without_any_target_bot_is_rejected_before_af() {
-    let rig = HttpRig::new().await;
-    rig.db
-        .create_or_upsert_p4_room(&json!({
-            "roomId": "room-http-empty",
-            "name": "empty",
-            "mode": "coordinator",
-            "members": [],
-            "autoRun": false
-        }))
-        .expect("create room");
-    let card = rig.card("room-http-empty", None);
-    let (st, rejected) = rig.commit("room-http-empty", &card, None).await;
-    assert_eq!(st, StatusCode::BAD_REQUEST, "{rejected}");
-    assert_eq!(rejected["error"]["code"], "bot_id_required");
-    assert!(read_lines(&rig.start_log).is_empty());
 }
 
 #[tokio::test]

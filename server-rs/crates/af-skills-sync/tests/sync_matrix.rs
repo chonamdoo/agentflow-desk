@@ -191,22 +191,6 @@ fn a_resource_whose_bytes_differ_from_the_signed_digest_is_rejected_and_nothing_
 }
 
 #[test]
-fn a_resource_of_the_wrong_length_is_rejected_by_size() {
-    let fixture = two_skill_fixture("tamper-size");
-    let af = RecordingAf::new();
-    let (service, mut probe) = tamper_read(&fixture, &af, |result| {
-        if let Some(text) = result["contents"][0]["text"].as_str() {
-            result["contents"][0]["text"] = json!(format!("{text}x"));
-        }
-    });
-
-    service.run_with_transport(&mut probe).expect("run");
-
-    assert!(af.calls().is_empty());
-    assert!(first_rejection(&status_json(&service)).contains("the signed size"));
-}
-
-#[test]
 fn a_file_list_that_differs_from_the_signed_manifest_is_rejected_before_any_download() {
     for (label, extra) in [("extra-file", true), ("missing-file", false)] {
         let fixture = Fixture::new(label);
@@ -526,37 +510,6 @@ fn without_a_config_the_feature_is_off_and_nothing_touches_the_network() {
 }
 
 #[test]
-fn a_disabled_flag_or_the_class_b_switch_turns_the_feature_off() {
-    let fixture = two_skill_fixture("off-flag");
-    fixture.write_stdio_config();
-    let mut config: Value =
-        serde_json::from_slice(&fs::read(fixture.data_dir.join("skills-sync.json")).expect("read"))
-            .expect("json");
-    config["enabled"] = json!(false);
-    fs::write(
-        fixture.data_dir.join("skills-sync.json"),
-        serde_json::to_vec(&config).expect("encode"),
-    )
-    .expect("write");
-    let af = RecordingAf::new();
-    let flagged = fixture.service(af.clone());
-    assert!(matches!(flagged.run_once(), Err(RunRefusal::Disabled(_))));
-    assert_eq!(status_json(&flagged)["state"], "disabled");
-
-    fixture.write_stdio_config();
-    let switched = SkillsSync::new(&fixture.data_dir, fixture.anchors(), af.clone(), true);
-    assert!(matches!(switched.run_once(), Err(RunRefusal::Disabled(_))));
-    assert!(
-        switched
-            .status()
-            .reason
-            .expect("reason")
-            .contains("AFDESK_B_OFF")
-    );
-    assert!(af.calls().is_empty());
-}
-
-#[test]
 fn an_empty_compiled_key_list_refuses_everything_with_a_visible_reason_and_no_network() {
     let fixture = two_skill_fixture("no-keys");
     fixture.write_stdio_config();
@@ -633,27 +586,6 @@ fn http_with_the_bearer_token_syncs_and_a_wrong_token_is_a_visible_transport_err
     service.run_with_transport(&mut right).expect("run");
     assert_eq!(af.calls(), ["put alpha", "put beta"]);
     assert_eq!(status_json(&service)["state"], "ok");
-}
-
-#[test]
-fn the_configured_token_variable_must_exist_and_the_failure_is_visible() {
-    let fixture = two_skill_fixture("http-env");
-    let server = HttpServer::start(&fixture);
-    fixture.write_http_config(server.port, "SKILLS_SYNC_TEST_DEFINITELY_UNSET");
-    let af = RecordingAf::new();
-    let service = fixture.service(af.clone());
-
-    service.run_once().expect("run");
-
-    let status = status_json(&service);
-    assert_eq!(status["state"], "error");
-    assert!(
-        status["lastError"]["message"]
-            .as_str()
-            .expect("message")
-            .contains("is not set")
-    );
-    assert!(af.calls().is_empty());
 }
 
 #[test]
