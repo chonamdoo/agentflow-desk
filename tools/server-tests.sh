@@ -831,6 +831,16 @@ prune_old_objects() {
   echo "==> [+${SECONDS}s] 오래된 *.rcgu.o 삭제: $((matched - failed))개"
 }
 
+use_direct_git() {
+  local real
+  [ "$(command -v git)" = /usr/bin/git ] && [ -x /usr/bin/xcrun ] || return 0
+  real="$(/usr/bin/xcrun -f git 2>/dev/null)" || return 0
+  [ "$real" != /usr/bin/git ] && [ -x "$real" ] || return 0
+  mkdir -m 700 "$WORK_DIR/git-bin"
+  ln -s "$real" "$WORK_DIR/git-bin/git"
+  export PATH="$WORK_DIR/git-bin:$PATH"
+}
+
 run_all() {
   local job state busy group status=0 report="$TARGET_DIR/nextest" index=0
   resolve_threads
@@ -844,6 +854,7 @@ run_all() {
   done
   mkdir -m 700 "$WORK_DIR/db-template"
   export AFDESK_TEST_DB_TEMPLATE_DIR="$WORK_DIR/db-template"
+  use_direct_git
   [ -z "${AFDESK_SERVER_BIN:-${AF_DESK_SERVER_BIN:-}}" ] || STATE_plain=given
 
   while :; do
