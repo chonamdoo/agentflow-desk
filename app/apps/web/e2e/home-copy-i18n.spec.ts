@@ -30,7 +30,7 @@ test("G-29 & G-58: Home empty-state copy and Composer i18n on real af-desk-serve
     expect(snap.capabilities?.items?.["github.sync"]?.state).toBe("available");
 
     await test.step("0 projects in English shows honest onboarding copy and non-project suggestions", async () => {
-      await page.goto(`${server.url}/`);
+      await page.goto(`${server.url}/home`);
       await expect(page.getByText("How can I help?")).toBeVisible();
       await expect(page.getByText("A place to work with your AI teammates.")).toBeVisible();
       await expect(page.getByRole("button", { name: "Polish writing" })).toBeVisible();

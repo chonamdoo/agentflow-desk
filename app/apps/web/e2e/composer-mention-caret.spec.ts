@@ -280,7 +280,7 @@ test.describe("real af-desk-server composer mention caret determinism (#1169)", 
       }, theme);
 
       await page.setViewportSize({ width: 1280, height: 800 });
-      await page.goto(`${origin}/`, { waitUntil: "networkidle" });
+      await page.goto(`${origin}/home`, { waitUntil: "networkidle" });
       await expect
         .poll(() => page.locator("html").evaluate((el) => el.classList.contains("dark")))
         .toBe(theme === "dark");

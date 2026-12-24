@@ -19,7 +19,7 @@ use af_desk_db::bot_policy::{
 };
 use af_desk_db::rusqlite::OptionalExtension;
 use af_desk_db::tool_schema::{builtin_tool_input_schema, validate_args};
-use af_desk_db::write_bots::CreateBotApprovalBoundInput;
+use af_desk_db::write_bots::{COMPUTER_USE_ACTION_ID_PREFIX, CreateBotApprovalBoundInput};
 use af_desk_db::{DbError, DeskDb};
 use icu_properties::CodePointMapData;
 use icu_properties::props::GeneralCategory;
@@ -29,6 +29,7 @@ use tokio::sync::{Mutex as AsyncMutex, broadcast, watch};
 use tokio::time::timeout;
 use uuid::Uuid;
 
+use crate::approved_recall::RecallProjectScope;
 use crate::computer_use::helper_client::{
     DEFAULT_RPC_TIMEOUT, HelperClient, HelperClientError, HelperSpawnConfig, ManagedChildPid,
     current_platform_name, discover_helper_binary, open_permissions_pane, probe_helper_permissions,
@@ -46,6 +47,8 @@ use crate::computer_use::takeover::{
 };
 use crate::computer_use::tree_diff::TreeDiffStore;
 use crate::event_hub::{Batch4State, sync_db_events_and_notify};
+use crate::features::read_api::registry::Registry;
+use crate::mobile_project_scope::bot_in_scope;
 use crate::routes_batch1::run_db;
 
 const CIRCUIT_CRASH_WINDOW: Duration = Duration::from_secs(60);
@@ -445,9 +448,10 @@ impl ComputerUseManager {
         }
     }
 
-    pub async fn status(
+    pub(crate) async fn status(
         &self,
         db: &Arc<DeskDb>,
+        scope: RecallProjectScope,
     ) -> Result<ComputerStatusResponse, ComputerRouteError> {
         let estop_active = run_db(db, |d| d.is_estop_active()).await?;
         let helper_bin = self.helper_binary();
@@ -483,11 +487,24 @@ impl ComputerUseManager {
                 )
             };
 
-        let active_sessions = self
+        let mut active_sessions = self
             .takeover
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .active_sessions();
+        if scope.is_restricted() {
+            active_sessions = run_db(db, move |d| {
+                let aliases = Registry::aliases(d)?;
+                let mut visible = Vec::new();
+                for session in active_sessions {
+                    if bot_in_scope(d, &aliases, &scope, &session.bot_id)? {
+                        visible.push(session);
+                    }
+                }
+                Ok(visible)
+            })
+            .await?;
+        }
 
         Ok(ComputerStatusResponse {
             platform,
@@ -868,7 +885,8 @@ impl ComputerUseManager {
                 } else {
                     let bid_for_create = canonical_bot_id.clone();
                     let run_id = format!("cu-run-{}", Uuid::new_v4().simple());
-                    let action_id = format!("cu-act-{}", Uuid::new_v4().simple());
+                    let action_id =
+                        format!("{COMPUTER_USE_ACTION_ID_PREFIX}{}", Uuid::new_v4().simple());
                     let eff_class_str = decision.effective_class.as_str().to_string();
                     let sha_for_create = payload_sha256.clone();
                     let ttl_sec = decision
@@ -1552,6 +1570,7 @@ mod tests {
     use serde_json::{Value, json};
     use tokio::net::TcpStream;
 
+    use crate::approved_recall::RecallProjectScope;
     use crate::computer_use::helper_client::{
         HelperClient, HelperClientError, HelperSpawnConfig, prepare_helper_runtime_files,
     };
@@ -1913,7 +1932,10 @@ if __name__ == "__main__":
         ] {
             let helper = write_status_only_helper(&temp, label, &format!("{{{base}{extra}}}"));
             let mgr = ComputerUseManager::with_test_helper(helper, Duration::from_secs(3));
-            let status = mgr.status(&db).await.expect("status");
+            let status = mgr
+                .status(&db, RecallProjectScope::Unrestricted)
+                .await
+                .expect("status");
             assert!(status.helper_available, "{label}");
             assert!(status.screen_recording_granted, "{label}");
             assert!(!status.accessibility_granted, "{label}");
