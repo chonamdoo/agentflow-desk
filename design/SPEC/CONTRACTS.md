@@ -1575,6 +1575,23 @@ gates:
 - **등록하는 때.** `af project add`(앱의 "프로젝트 추가"도 이것이다), 그리고 등록되지 않은 저장소에서 처음 부른 **`af start`**(§3.4의 0단계. `--request-id`가 있든 없든). `af scope init`은 기계 층의 틀을 만드는 명령이라 등록하지 않는다.
 - **하는 일.** 전체 제어 원장 lock 아래에서 `project.added{id, path, by, auto?}`를 적고, 저장소에 `project.json`을 쓴다(§25.1). 같은 `id`가 이미 다른 경로로 등록돼 있으면(저장소를 옮겼다) 2(`project_moved`)와 `--rebind` 안내.
 - 자동 등록은 실패해도 시작을 막지 않는다(전체 제어 원장을 쓸 수 없으면 경고 한 줄을 내고 계속한다. 그 저장소는 `--all`에 나오지 않는다는 것이 `af doctor`에 보인다).
+- **이름만으로 새로 만들기 (`POST /api/projects/empty`, #2882).** Desk 서버가 새 폴더, `git init`, 빈 첫 커밋을 만든 뒤 `POST /api/af/project-add`의 처리에 그 경로를 넘긴다. `af` 호출은 `af project add <경로>` 하나다. 코어의 등록과 거절 규칙은 바꾸지 않는다. 이미 있는 폴더에서 `git init`을 하지 않는다.
+  - **요청.** `{"name": string, "parentDir"?: string | null}`. 폴더 자리는 `<parentDir>/<name>`이고, `parentDir`가 없거나 비었으면 `<홈>/AgentFlow/<name>`이다. `<홈>`은 Desk 서버 프로세스의 `HOME`이다. `<홈>/AgentFlow`가 없으면 만들고, 이미 있는 폴더면 안에 있던 것을 건드리지 않는다. 그 이름이 파일이거나 심볼릭 링크면(어디를 가리키든) 따라가지 않고 `400 project_folder_unavailable`로 거절한다. `HOME`이 없거나 절대 경로가 아니어도 같다. `name`의 앞뒤 공백은 뗀다. `parentDir`는 절대 경로다. 없는 부모 폴더는 `POST /api/projects/clone`처럼 만든다.
+  - **권한.** `project-add`와 같다. 같은 검사를 폴더를 만들기 전에 한다. 소유자와 프로젝트 제한이 없는 `mobile:standard`는 되고, 프로젝트가 제한된 `mobile:standard`는 `403 project_add_restricted`, `mobile:readonly`는 `403 forbidden`이다. 승인 단계는 없다.
+  - **응답.** `project-add`의 응답을 상태 코드와 본문 그대로 준다. 성공은 `200`, `code: 0`, `registration.project.{id, path}`다. `path`는 만든 폴더의 절대 경로이고, 앱은 이 값을 사용자에게 보여 준다. `af`가 거절하면 `code`가 0이 아니다.
+  - **넘기기 전의 오류.** 본문은 `{"error": {"code", "message"}}`다.
+
+    | HTTP | 코드 | 언제 |
+    |---|---|---|
+    | 400 | `invalid_project_name` | `name`이 문자열이 아니거나 비었다. `/`, `\`, `..`, 제어 문자가 들었다. `.`으로 시작한다. 255바이트를 넘는다 |
+    | 400 | `invalid_request` | `parentDir`가 절대 경로 문자열이 아니다 |
+    | 400 | `project_folder_unavailable` | 그 자리에 폴더를 만들 수 없다. 기본 자리의 `<홈>/AgentFlow`가 폴더가 아니다. 홈을 찾지 못했다 |
+    | 409 | `project_folder_exists` | 같은 이름의 파일이나 폴더가 있다. 덮어쓰지 않는다 |
+    | 503 | `git_not_found` | 이 컴퓨터에 Git이 없다 |
+    | 502 | `git_init_failed` | `git init`이나 첫 커밋이 실패했거나 30초를 넘겼다 |
+
+  - **첫 커밋.** 만든 사람의 이름과 이메일은 그 명령의 환경에만 준다. 두 명령 모두 훅을 돌리지 않고, 첫 커밋은 서명하지 않으며, `git init`은 템플릿을 쓰지 않는다. 사용자의 Git 설정 파일은 쓰지 않는다.
+  - **정리.** 폴더는 "이미 있으면 실패"로 만들고, 실패하면 이 요청이 만든 그 폴더만 지운다. 부모 폴더와 이미 있던 폴더는 지우지 않는다. `af`가 성공했거나 그 저장소에 `<common>/agent-flow/project.json` 또는 `project-pending.json`을 남겼으면 등록됐을 수 있으므로 폴더를 남긴다.
 - **해제.** `af project remove`(§16.3). 끝나지 않은 run이 있으면 거부한다. 원장과 run은 지우지 않는다.
 
 ### 25.4 kit — 설치도 자동이다
@@ -4278,6 +4295,10 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 ### 2026-12-23 · #2854 리뷰 대화와 옆 대화의 권한 올리기 거절과 포크 권한
 
 `§30.5`에 **리뷰 대화와 옆 대화** 항목을 더했다. 두 대화는 읽기 전용으로만 실행되는데, 권한을 올리는 요청은 받아들여 저장했다. 그래서 화면에 보이는 권한과 실제 권한이 달랐다. 이제 읽기 전용보다 높은 권한을 적은 요청을 `409 session_read_only`로 거절한다. 예전에 높은 권한으로 저장된 대화도 같다. 읽기 전용으로 바꾸는 요청, 제목 같은 다른 값만 바꾸는 요청은 전과 같다. 오류 코드는 되돌리기 거절이 이미 쓰는 것을 그대로 쓴다. 두 대화에서 권한을 적지 않고 포크하면 새 대화가 읽기 전용으로 시작한다. 권한을 직접 적은 포크와 보통 대화의 포크는 전과 같다. 권한과 자동 동작은 늘지 않는다. 소유자가 2026-12-23에 세 문장을 승인했다. 닿는 패키지: `af-desk-db`(`models.rs`, `write_sessions.rs`), `af-desk-server`(`policy_shadow.rs`, `routes_batch3/sessions_inbox_orch.rs`).
+
+### 2026-12-23 · #2882 이름만으로 빈 프로젝트 만들기
+
+§25.3에 `POST /api/projects/empty`의 요청, 권한, 응답, 오류, 정리 규칙을 더했다. 소유자가 2026-12-23에 1안과 이 계약 변경을 승인했다(`#2882`의 2026-12-23T02:01:58Z 댓글). 처음 계약의 기본 자리 `<데이터 폴더>/projects/<name>`은 비밀 자리 검사에 걸려 지침 파일과 자료 목록을 쓸 수 없었다. 소유자가 같은 날 기본 자리를 `<홈>/AgentFlow/<name>`으로 바꾸는 것을 승인했다(`#2882` 댓글). 비밀 자리 검사는 바꾸지 않는다. 권한은 `project-add`와 같다. `projects/clone`은 프로젝트가 제한된 휴대폰을 막지 않아 그 경우만 다르다. 코어의 거절 규칙, `af` 동사, 기존 경로는 바꾸지 않는다. 영향 범위는 `af-desk-server`다.
 
 ### 2026-12-23 · #3150 끝나지 않은 `projection.db` 쓰기를 기동 때 되돌리기
 
