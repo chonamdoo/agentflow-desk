@@ -10,7 +10,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::routes_batch1::{db_error_response, run_db};
-use crate::routes_batch2::{SCOPE_MOBILE_READONLY, SCOPE_QA_NODE};
+use crate::http_primitives::{SCOPE_MOBILE_READONLY, SCOPE_QA_NODE};
 use crate::routes_batch3::Batch3Context;
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 

@@ -13,7 +13,7 @@ use crate::auth::IngressMode;
 use crate::features::read_api::registry::Registry;
 use crate::providers::SupportedProvider;
 use crate::routes_batch1::run_db;
-use crate::routes_batch2::Batch2State;
+use crate::batch2_state::Batch2State;
 use crate::routes_batch3::Batch3Context;
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 use crate::ssh_attach::SshAttachManager;
@@ -224,12 +224,12 @@ impl CallerCredentials {
                     ));
                 }
             };
-        if self.actor == crate::routes_batch2::SCOPE_MOBILE_STANDARD {
+        if self.actor == crate::http_primitives::SCOPE_MOBILE_STANDARD {
             let Some(verified) = self
                 .bearer_token
                 .as_deref()
                 .and_then(|token| self.b2.verify_cds_token(token))
-                .filter(|sess| sess.scope == crate::routes_batch2::SCOPE_MOBILE_STANDARD)
+                .filter(|sess| sess.scope == crate::http_primitives::SCOPE_MOBILE_STANDARD)
             else {
                 return Err(Box::new(error_response(
                     UNAUTHORIZED.0,
@@ -244,7 +244,7 @@ impl CallerCredentials {
                 writable: true,
             });
         }
-        if self.actor == crate::routes_batch2::SCOPE_MOBILE_READONLY {
+        if self.actor == crate::http_primitives::SCOPE_MOBILE_READONLY {
             return Ok(LiveCallerAuth {
                 principal: None,
                 scope,

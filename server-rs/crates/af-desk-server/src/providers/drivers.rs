@@ -3944,8 +3944,8 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":10,"output_tok
             std::fs::set_permissions(&non_exec, std::fs::Permissions::from_mode(0o644))
                 .expect("chmod");
         }
-        let state = crate::routes_batch3::Batch3State::default();
-        *state.env.test_provider_exec_env.lock().expect("lock") = Some(TestProviderExecEnv {
+        let env = crate::runtime_state::ExecEnvState::default();
+        *env.test_provider_exec_env.lock().expect("lock") = Some(TestProviderExecEnv {
             bin_dir: dir.clone(),
             home_dir: dir.clone(),
             child_env: BTreeMap::new(),
@@ -3953,17 +3953,17 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":10,"output_tok
         });
         let probe_path = format!("{}:/bin:/usr/bin", other_dir.display());
         assert_eq!(
-            resolve_test_or_system_binary(&state.env, "claude", &dir, Some(&probe_path)),
+            resolve_test_or_system_binary(&env, "claude", &dir, Some(&probe_path)),
             Some(stub)
         );
         for missing in ["codex", "sh", "agy"] {
             assert_eq!(
-                resolve_test_or_system_binary(&state.env, missing, &dir, Some(&probe_path)),
+                resolve_test_or_system_binary(&env, missing, &dir, Some(&probe_path)),
                 None
             );
         }
         let (resolved_home, env_agy_home) =
-            resolve_provider_agy_home_and_env(&state.env, &other_dir);
+            resolve_provider_agy_home_and_env(&env, &other_dir);
         assert_eq!(resolved_home, dir);
         assert_eq!(env_agy_home, None);
         let _ = std::fs::remove_dir_all(&dir);
@@ -4120,8 +4120,8 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":10,"output_tok
 
         let (_, direct_env_agy) = resolve_agy_home_and_env_with_isolated_home(None, &data_dir);
         assert_eq!(direct_env_agy, None);
-        let state = crate::routes_batch3::Batch3State::default();
-        let (_, provider_env_agy) = resolve_provider_agy_home_and_env(&state.env, &data_dir);
+        let env = crate::runtime_state::ExecEnvState::default();
+        let (_, provider_env_agy) = resolve_provider_agy_home_and_env(&env, &data_dir);
         assert_eq!(provider_env_agy, None);
 
         let path_str = decoy_path.display().to_string();

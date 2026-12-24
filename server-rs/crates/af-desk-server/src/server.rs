@@ -434,8 +434,9 @@ impl ServerState {
                 self.shutdown_tx.subscribe(),
             );
         }
-        self.batch3_state
-            .set_af_attach(Some(Arc::clone(&supervisor)));
+        self.batch3_state.set_af_attach(Some(
+            Arc::clone(&supervisor) as Arc<dyn crate::session_extensions::AfAttachNotifier>
+        ));
         self.af_attach = Some(supervisor);
     }
 

@@ -422,8 +422,8 @@ async fn handle_session_runtime_respond(
                 "Missing or invalid token",
             );
         };
-        if verified.scope == crate::routes_batch2::SCOPE_QA_NODE
-            || verified.scope == crate::routes_batch2::SCOPE_MOBILE_READONLY
+        if verified.scope == crate::http_primitives::SCOPE_QA_NODE
+            || verified.scope == crate::http_primitives::SCOPE_MOBILE_READONLY
         {
             return ctx.err(
                 StatusCode::FORBIDDEN,

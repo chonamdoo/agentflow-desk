@@ -2382,7 +2382,7 @@ pub(super) struct RoomSender {
 }
 
 pub(super) fn room_sender(ctx: &Batch3Context<'_>, room: &str) -> Option<RoomSender> {
-    let session = if crate::routes_batch2::is_valid_mobile_scope(ctx.actor)
+    let session = if crate::http_primitives::is_valid_mobile_scope(ctx.actor)
         || ctx.actor == "desktop:attach"
     {
         let verified = ctx.b2.verify_cds_token(ctx.bearer_token?)?;
@@ -8307,7 +8307,7 @@ mod tests {
     use crate::config::HostMode;
     use crate::event_hub::Batch4State;
     use crate::model_discovery::ModelDiscoveryCache;
-    use crate::routes_batch2::Batch2State;
+    use crate::batch2_state::Batch2State;
     use crate::routes_batch3::Batch3State;
     use crate::routes_wave0::HostRuntimeState;
     use af_desk_db::DeskDb;

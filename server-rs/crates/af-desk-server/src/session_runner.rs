@@ -15127,7 +15127,11 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         let db = std::sync::Arc::new(
             af_desk_db::DeskDb::open(&dir.join("desk.sqlite"), Some(&migrations)).expect("db"),
         );
-        let state = std::sync::Arc::new(crate::routes_batch3::Batch3State::default());
+        let state = std::sync::Arc::new(crate::session_state::SessionRuntimeState::new(
+            std::sync::Arc::new(crate::runtime_state::BotRuntimeState::new(
+                std::sync::Arc::new(crate::runtime_state::ExecEnvState::default()),
+            )),
+        ));
         *state.env.test_provider_bin.lock().expect("lock") = Some(cli);
         let realtime = std::sync::Arc::new(crate::event_hub::Batch4State::default());
 
@@ -15158,7 +15162,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
 
         super::spawn_session_turn(super::SpawnTurnParams {
             db: std::sync::Arc::clone(&db),
-            state: std::sync::Arc::clone(&state.session),
+            state: std::sync::Arc::clone(&state),
             realtime: std::sync::Arc::clone(&realtime),
             data_dir: dir.clone(),
             session: sess.clone(),
@@ -15326,7 +15330,11 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         std::fs::set_permissions(&agy_mock, std::fs::Permissions::from_mode(0o755))
             .expect("chmod agy mock");
 
-        let state = std::sync::Arc::new(crate::routes_batch3::Batch3State::default());
+        let state = std::sync::Arc::new(crate::session_state::SessionRuntimeState::new(
+            std::sync::Arc::new(crate::runtime_state::BotRuntimeState::new(
+                std::sync::Arc::new(crate::runtime_state::ExecEnvState::default()),
+            )),
+        ));
         *state.env.test_provider_bin.lock().expect("lock") = Some(agy_mock);
         let realtime = std::sync::Arc::new(crate::event_hub::Batch4State::default());
 
@@ -15343,7 +15351,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
 
         super::spawn_session_turn(super::SpawnTurnParams {
             db: std::sync::Arc::clone(&db),
-            state: std::sync::Arc::clone(&state.session),
+            state: std::sync::Arc::clone(&state),
             realtime: std::sync::Arc::clone(&realtime),
             data_dir: dir.clone(),
             session: unattended_sess.clone(),
@@ -15434,7 +15442,11 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         std::fs::set_permissions(&agy_mock, std::fs::Permissions::from_mode(0o755))
             .expect("chmod agy mock");
 
-        let state = std::sync::Arc::new(crate::routes_batch3::Batch3State::default());
+        let state = std::sync::Arc::new(crate::session_state::SessionRuntimeState::new(
+            std::sync::Arc::new(crate::runtime_state::BotRuntimeState::new(
+                std::sync::Arc::new(crate::runtime_state::ExecEnvState::default()),
+            )),
+        ));
         *state.env.test_provider_bin.lock().expect("lock") = Some(agy_mock);
         let realtime = std::sync::Arc::new(crate::event_hub::Batch4State::default());
 
@@ -15460,7 +15472,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
 
         super::spawn_session_turn(super::SpawnTurnParams {
             db: std::sync::Arc::clone(&db),
-            state: std::sync::Arc::clone(&state.session),
+            state: std::sync::Arc::clone(&state),
             realtime: std::sync::Arc::clone(&realtime),
             data_dir: dir.clone(),
             session: sess.clone(),
@@ -15486,10 +15498,9 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             .parse()
             .expect("parse pid");
 
-        super::cancel_active_turn(&state.session, &sess.id);
+        super::cancel_active_turn(&state, &sess.id);
         assert!(
             !state
-                .session
                 .active_turns
                 .lock()
                 .expect("active turns lock")
@@ -16617,7 +16628,11 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         let migrations = af_desk_db::test_support::migrations_dir();
         let db =
             std::sync::Arc::new(af_desk_db::DeskDb::open_in_memory(Some(&migrations)).expect("db"));
-        let state = std::sync::Arc::new(crate::routes_batch3::Batch3State::default());
+        let state = std::sync::Arc::new(crate::session_state::SessionRuntimeState::new(
+            std::sync::Arc::new(crate::runtime_state::BotRuntimeState::new(
+                std::sync::Arc::new(crate::runtime_state::ExecEnvState::default()),
+            )),
+        ));
         *state.env.test_provider_bin.lock().expect("lock") = Some(claude_mock.clone());
         let realtime = std::sync::Arc::new(crate::event_hub::Batch4State::default());
 
@@ -16657,7 +16672,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                 .expect("append turn");
             super::spawn_session_turn(super::SpawnTurnParams {
                 db: std::sync::Arc::clone(&db),
-                state: std::sync::Arc::clone(&state.session),
+                state: std::sync::Arc::clone(&state),
                 realtime: std::sync::Arc::clone(&realtime),
                 data_dir: dir.clone(),
                 session: current,
@@ -16717,7 +16732,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             .expect("append turn 3");
         super::spawn_session_turn(super::SpawnTurnParams {
             db: std::sync::Arc::clone(&db),
-            state: std::sync::Arc::clone(&state.session),
+            state: std::sync::Arc::clone(&state),
             realtime: std::sync::Arc::clone(&realtime),
             data_dir: dir.clone(),
             session: current,
@@ -16758,7 +16773,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         dir: std::path::PathBuf,
         calls_log: std::path::PathBuf,
         db: std::sync::Arc<af_desk_db::DeskDb>,
-        state: std::sync::Arc<crate::routes_batch3::Batch3State>,
+        state: std::sync::Arc<crate::session_state::SessionRuntimeState>,
         realtime: std::sync::Arc<crate::event_hub::Batch4State>,
         session_id: String,
     }
@@ -16807,7 +16822,11 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             let db = std::sync::Arc::new(
                 af_desk_db::DeskDb::open_in_memory(Some(&migrations)).expect("db"),
             );
-            let state = std::sync::Arc::new(crate::routes_batch3::Batch3State::default());
+            let state = std::sync::Arc::new(crate::session_state::SessionRuntimeState::new(
+            std::sync::Arc::new(crate::runtime_state::BotRuntimeState::new(
+                std::sync::Arc::new(crate::runtime_state::ExecEnvState::default()),
+            )),
+        ));
             *state.env.test_provider_bin.lock().expect("lock") = Some(claude_mock);
             let realtime = std::sync::Arc::new(crate::event_hub::Batch4State::default());
             let (proj, _) = db
@@ -16851,7 +16870,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             let turn_id = turn_val["turnId"].as_str().expect("trid").to_string();
             super::spawn_session_turn(super::SpawnTurnParams {
                 db: std::sync::Arc::clone(&self.db),
-                state: std::sync::Arc::clone(&self.state.session),
+                state: std::sync::Arc::clone(&self.state),
                 realtime: std::sync::Arc::clone(&self.realtime),
                 data_dir: self.dir.clone(),
                 session: current,
@@ -17452,12 +17471,16 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         let next_tid = next_turn["turnId"].as_str().expect("turnId");
         let _ = prior_turn_id;
 
-        let state = super::Arc::new(crate::routes_batch3::Batch3State::default());
-        *state.session.test_utility_executor.lock().expect("lock") =
+        let state = super::Arc::new(crate::session_state::SessionRuntimeState::new(
+            std::sync::Arc::new(crate::runtime_state::BotRuntimeState::new(
+                std::sync::Arc::new(crate::runtime_state::ExecEnvState::default()),
+            )),
+        ));
+        *state.test_utility_executor.lock().expect("lock") =
             Some(super::Arc::new(FixedExec("UTILITY_RESEED_SUMMARY_OK")));
         let (ctx_enabled, _) = super::resolve_handoff_context_for_session(
             &db,
-            &state.session,
+            &state,
             &data_dir,
             &sess,
             next_tid,
@@ -17485,7 +17508,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         .expect("write disabled settings");
         let (ctx_disabled, _) = super::resolve_handoff_context_for_session(
             &db,
-            &state.session,
+            &state,
             &data_dir,
             &sess,
             next_tid,
@@ -17509,7 +17532,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         .expect("write auto settings");
         let (ctx_auto, _) = super::resolve_handoff_context_for_session(
             &db,
-            &state.session,
+            &state,
             &data_dir,
             &sess,
             next_tid,
@@ -17976,7 +17999,11 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             .unwrap();
         session.id = "missing-session-id".to_string();
 
-        let state = std::sync::Arc::new(crate::routes_batch3::Batch3State::default());
+        let state = std::sync::Arc::new(crate::session_state::SessionRuntimeState::new(
+            std::sync::Arc::new(crate::runtime_state::BotRuntimeState::new(
+                std::sync::Arc::new(crate::runtime_state::ExecEnvState::default()),
+            )),
+        ));
         let realtime = std::sync::Arc::new(crate::event_hub::Batch4State::default());
         let cli = super::ProviderCli {
             binary: std::path::PathBuf::from("claude"),
@@ -17995,7 +18022,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         let result = super::run_session_account_failover(
             super::SessionFailoverContext {
                 db: &db,
-                state: &state.session,
+                state: &state,
                 realtime: &realtime,
                 data_dir: &dir,
                 provider: crate::providers::SupportedProvider::Claude,
@@ -18798,7 +18825,11 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         let db = std::sync::Arc::new(
             af_desk_db::DeskDb::open(&dir.join("desk.sqlite"), Some(&migrations)).unwrap(),
         );
-        let state = std::sync::Arc::new(crate::routes_batch3::Batch3State::default());
+        let state = std::sync::Arc::new(crate::session_state::SessionRuntimeState::new(
+            std::sync::Arc::new(crate::runtime_state::BotRuntimeState::new(
+                std::sync::Arc::new(crate::runtime_state::ExecEnvState::default()),
+            )),
+        ));
         *state.env.test_provider_bin.lock().unwrap() = Some(cli);
         let realtime = std::sync::Arc::new(crate::event_hub::Batch4State::default());
 
@@ -18830,7 +18861,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
 
         super::spawn_session_turn(super::SpawnTurnParams {
             db: std::sync::Arc::clone(&db),
-            state: std::sync::Arc::clone(&state.session),
+            state: std::sync::Arc::clone(&state),
             realtime: std::sync::Arc::clone(&realtime),
             data_dir: dir.clone(),
             session: sess.clone(),
@@ -18893,7 +18924,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
 
         super::spawn_session_turn(super::SpawnTurnParams {
             db: std::sync::Arc::clone(&db),
-            state: std::sync::Arc::clone(&state.session),
+            state: std::sync::Arc::clone(&state),
             realtime: std::sync::Arc::clone(&realtime),
             data_dir: dir.clone(),
             session: corrupt_loaded.clone(),
@@ -19034,7 +19065,11 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         let thread_id = turn_val["threadId"].as_str().unwrap().to_string();
         let turn_id = turn_val["turnId"].as_str().unwrap().to_string();
 
-        let state = std::sync::Arc::new(crate::routes_batch3::Batch3State::default());
+        let state = std::sync::Arc::new(crate::session_state::SessionRuntimeState::new(
+            std::sync::Arc::new(crate::runtime_state::BotRuntimeState::new(
+                std::sync::Arc::new(crate::runtime_state::ExecEnvState::default()),
+            )),
+        ));
         state.set_local_mcp_endpoint(Some("http://127.0.0.1:19999/mcp".to_string()));
         let realtime = std::sync::Arc::new(crate::event_hub::Batch4State::default());
         let provider_cli = super::ProviderCli {
@@ -19054,7 +19089,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         let result = super::run_session_account_failover(
             super::SessionFailoverContext {
                 db: &db,
-                state: &state.session,
+                state: &state,
                 realtime: &realtime,
                 data_dir: &dir,
                 provider: crate::providers::SupportedProvider::Claude,
@@ -19186,7 +19221,11 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         let db = std::sync::Arc::new(
             af_desk_db::DeskDb::open(&dir.join("desk.sqlite"), Some(&migrations)).unwrap(),
         );
-        let state = std::sync::Arc::new(crate::routes_batch3::Batch3State::default());
+        let state = std::sync::Arc::new(crate::session_state::SessionRuntimeState::new(
+            std::sync::Arc::new(crate::runtime_state::BotRuntimeState::new(
+                std::sync::Arc::new(crate::runtime_state::ExecEnvState::default()),
+            )),
+        ));
         *state.env.test_provider_bin.lock().unwrap() = Some(cli);
         let realtime = std::sync::Arc::new(crate::event_hub::Batch4State::default());
 
@@ -19235,7 +19274,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
 
         super::spawn_session_turn(super::SpawnTurnParams {
             db: std::sync::Arc::clone(&db),
-            state: std::sync::Arc::clone(&state.session),
+            state: std::sync::Arc::clone(&state),
             realtime: std::sync::Arc::clone(&realtime),
             data_dir: dir.clone(),
             session: loaded,
@@ -19323,7 +19362,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         let s2_t2_id = s2_t2["turnId"].as_str().unwrap().to_string();
         super::spawn_session_turn(super::SpawnTurnParams {
             db: std::sync::Arc::clone(&db),
-            state: std::sync::Arc::clone(&state.session),
+            state: std::sync::Arc::clone(&state),
             realtime: std::sync::Arc::clone(&realtime),
             data_dir: dir.clone(),
             session: s2_loaded,
@@ -20188,7 +20227,11 @@ sys.stdout.flush()
             std::fs::remove_file(dir.join("projection.db")).unwrap();
         }
 
-        let state = std::sync::Arc::new(crate::routes_batch3::Batch3State::default());
+        let state = std::sync::Arc::new(crate::session_state::SessionRuntimeState::new(
+            std::sync::Arc::new(crate::runtime_state::BotRuntimeState::new(
+                std::sync::Arc::new(crate::runtime_state::ExecEnvState::default()),
+            )),
+        ));
         let realtime = std::sync::Arc::new(crate::event_hub::Batch4State::default());
         let provider_cli = super::ProviderCli {
             binary: cli,
@@ -20205,7 +20248,7 @@ sys.stdout.flush()
 
         let fo_ctx = super::SessionFailoverContext {
             db: &db,
-            state: &state.session,
+            state: &state,
             realtime: &realtime,
             data_dir: &dir,
             provider: crate::providers::SupportedProvider::Claude,

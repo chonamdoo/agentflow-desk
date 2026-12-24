@@ -2061,7 +2061,7 @@ mod tests {
             AccountRuntimeEnv, EffectiveInstructions, IsolationScope, ResolvedPermission,
             SupportedProvider, TurnInstructions, TurnRequest,
         };
-        use crate::session_runner::{ToolProfile, TurnPermissionPolicy};
+        use crate::cli_turn_types::{ToolProfile, TurnPermissionPolicy};
 
         let root = std::env::temp_dir().join(format!(
             "af-codex-staged-dir-{}",
@@ -2201,7 +2201,7 @@ mod tests {
             AccountRuntimeEnv, EffectiveInstructions, IsolationScope, ResolvedPermission,
             SupportedProvider, TurnInstructions, TurnRequest,
         };
-        use crate::session_runner::{ToolProfile, TurnPermissionPolicy};
+        use crate::cli_turn_types::{ToolProfile, TurnPermissionPolicy};
 
         let instructions =
             TurnInstructions::compose(None, EffectiveInstructions::empty_for_compat());
@@ -2292,7 +2292,7 @@ mod tests {
             ExternalMcpServer, ExternalMcpTransport, IsolationScope, ResolvedPermission,
             SupportedProvider, TurnInstructions, TurnRequest,
         };
-        use crate::session_runner::{ToolProfile, TurnPermissionPolicy};
+        use crate::cli_turn_types::{ToolProfile, TurnPermissionPolicy};
 
         let instructions =
             TurnInstructions::compose(None, EffectiveInstructions::empty_for_compat());

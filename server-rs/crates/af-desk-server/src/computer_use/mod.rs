@@ -1570,7 +1570,7 @@ mod tests {
     use serde_json::{Value, json};
     use tokio::net::TcpStream;
 
-    use crate::approved_recall::RecallProjectScope;
+    use crate::recall_scope::RecallProjectScope;
     use crate::computer_use::helper_client::{
         HelperClient, HelperClientError, HelperSpawnConfig, prepare_helper_runtime_files,
     };

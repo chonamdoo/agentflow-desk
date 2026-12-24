@@ -40,10 +40,11 @@ use http_body_util::Full;
 use hyper::Response;
 use serde_json::{Value, json};
 
+use crate::batch2_state::Batch2State;
 use crate::event_hub::Batch4State;
 use crate::http_primitives::{parse_json_body_opts, parse_json_body_or_empty_obj_opts};
 use crate::routes_batch1::{Batch1Context, run_db};
-use crate::routes_batch2::{Batch2Context, Batch2State};
+use crate::routes_batch2::Batch2Context;
 use crate::routes_wave0::{HostRuntimeState, json_error_opts, json_response_opts};
 
 pub use crate::runtime_state::{
@@ -424,7 +425,7 @@ impl Batch3State {
 
     pub fn set_af_attach(
         &self,
-        attach: Option<Arc<crate::features::af_cli::attach::AfAttachSupervisor>>,
+        attach: Option<Arc<dyn crate::session_extensions::AfAttachNotifier>>,
     ) {
         self.session.set_af_attach(attach)
     }

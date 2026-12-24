@@ -2411,11 +2411,15 @@ mod tests {
             )
             .expect("create session");
 
-        let state = std::sync::Arc::new(crate::routes_batch3::Batch3State::default());
+        let state = std::sync::Arc::new(crate::session_state::SessionRuntimeState::new(
+            std::sync::Arc::new(crate::runtime_state::BotRuntimeState::new(
+                std::sync::Arc::new(crate::runtime_state::ExecEnvState::default()),
+            )),
+        ));
         let none_when_no_listener = super::maybe_prepare_session_work_items_mcp(
             &db,
             &dir,
-            &state.session,
+            &state,
             &sess.id,
             None,
             SupportedProvider::Claude,
@@ -2436,7 +2440,7 @@ mod tests {
         let claude_active = super::maybe_prepare_session_work_items_mcp(
             &db,
             &dir,
-            &state.session,
+            &state,
             &sess.id,
             None,
             SupportedProvider::Claude,
@@ -2560,7 +2564,7 @@ mod tests {
         let codex_active = super::maybe_prepare_session_work_items_mcp(
             &db,
             &dir,
-            &state.session,
+            &state,
             &sess.id,
             None,
             SupportedProvider::Codex,
@@ -2626,7 +2630,7 @@ mod tests {
         let agy_active = super::maybe_prepare_session_work_items_mcp(
             &db,
             &dir,
-            &state.session,
+            &state,
             &sess.id,
             None,
             SupportedProvider::Agy,
@@ -2832,7 +2836,7 @@ mod tests {
 
         use af_desk_db::{UpsertSessionWorkItemInput, WORK_ITEM_STATUS_VERIFIED_DONE};
 
-        use crate::features::realtime::mcp_endpoint::McpCaller;
+        use crate::mcp_caller::McpCaller;
 
         let db = Arc::new(DeskDb::open_in_memory(Some(&migrations_dir())).expect("open db"));
         let (sess, _) = db

@@ -50,7 +50,7 @@ pub struct SessionRuntimeState {
     pub session_switch_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     pub queued_turn_wakes: Mutex<HashMap<String, HashMap<String, crate::turn_wake::TurnWake>>>,
     pub orchestration: crate::orchestration::fleet_runtime::OrchestrationRuntime,
-    pub af_attach: Mutex<Option<Arc<crate::features::af_cli::attach::AfAttachSupervisor>>>,
+    pub af_attach: Mutex<Option<Arc<dyn crate::session_extensions::AfAttachNotifier>>>,
 }
 
 impl SessionRuntimeState {
@@ -184,7 +184,7 @@ impl SessionRuntimeState {
 
     pub fn set_af_attach(
         &self,
-        attach: Option<Arc<crate::features::af_cli::attach::AfAttachSupervisor>>,
+        attach: Option<Arc<dyn crate::session_extensions::AfAttachNotifier>>,
     ) {
         if let Ok(mut guard) = self.af_attach.lock() {
             *guard = attach;

@@ -31,7 +31,7 @@ pub fn reply_style_state() -> State {
     capability_state(Capability::PersonalAssistReplyStyle, &ProbeCtx::default())
 }
 
-pub(crate) fn reply_style_state_for(db: &DeskDb, b2: &crate::routes_batch2::Batch2State) -> State {
+pub(crate) fn reply_style_state_for(db: &DeskDb, b2: &crate::batch2_state::Batch2State) -> State {
     b2.personal.reply_style_state(db, b2)
 }
 
@@ -587,7 +587,7 @@ mod tests {
         body: Value,
     ) -> (StatusCode, Value) {
         let (actor, account, device) = identity;
-        let grant = crate::oncall_repro::is_owner_approval_actor(actor).then(|| {
+        let grant = crate::http_primitives::is_owner_approval_actor(actor).then(|| {
             Ok(TestAccess(PersonalAssistContext {
                 account_id: account.into(),
                 device_id: device.into(),

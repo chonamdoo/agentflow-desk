@@ -106,7 +106,7 @@ async fn refuse_other_senders(
             "Only the sender or the owner can change this queued message",
         ))
     };
-    if ctx.actor != crate::routes_batch2::SCOPE_MOBILE_STANDARD {
+    if ctx.actor != crate::http_primitives::SCOPE_MOBILE_STANDARD {
         return owner_required();
     }
     let scope = match crate::routes_batch3::recall_scope_for_request(ctx) {

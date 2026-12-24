@@ -211,7 +211,7 @@ mod tests {
     use crate::config::HostMode;
     use crate::event_hub::Batch4State;
     use crate::model_discovery::ModelDiscoveryCache;
-    use crate::routes_batch2::Batch2State;
+    use crate::batch2_state::Batch2State;
     use crate::routes_batch3::{Batch3Context, Batch3State};
     use crate::routes_wave0::HostRuntimeState;
     use crate::ssh_attach::{DeviceExchangeInput, SshAttachManager};

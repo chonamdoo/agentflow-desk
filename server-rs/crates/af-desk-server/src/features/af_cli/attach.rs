@@ -2021,6 +2021,12 @@ impl AfAttachSupervisor {
     }
 }
 
+impl crate::session_extensions::AfAttachNotifier for AfAttachSupervisor {
+    fn notify_start(&self, cwd: Option<&Path>, host_id: Option<&str>) {
+        AfAttachSupervisor::notify_start(self, cwd, host_id);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

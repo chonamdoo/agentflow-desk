@@ -2667,7 +2667,7 @@ mod workbench_subpath_tests {
     use crate::config::HostMode;
     use crate::event_hub::Batch4State;
     use crate::model_discovery::ModelDiscoveryCache;
-    use crate::routes_batch2::Batch2State;
+    use crate::batch2_state::Batch2State;
     use crate::routes_batch3::{Batch3Context, Batch3State, try_handle_batch3};
     use crate::routes_wave0::HostRuntimeState;
 

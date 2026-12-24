@@ -4492,7 +4492,6 @@ mod tests {
         dispatch_bot_routine_run, expand_routine_occurrences, format_schedule_summary,
         parse_natural_language_schedule, resolve_timezone_offset, select_due_slots,
     };
-    use crate::routes_batch3::Batch3State;
 
     #[tokio::test]
     async fn worktree_retirement_sweep_waits_for_the_running_one_and_starts_after_it() {
@@ -4816,13 +4815,14 @@ mod tests {
             dispatch_bot_routine_run,
         };
         use crate::event_hub::Batch4State;
-        use crate::routes_batch3::Batch3State;
 
         let dir = std::env::temp_dir().join(format!("sched-dispatch-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&dir).expect("temp dir");
         let migrations = af_desk_db::test_support::migrations_dir();
         let db = Arc::new(DeskDb::open(&dir.join("test.sqlite"), Some(&migrations)).expect("db"));
-        let state = Arc::new(Batch3State::default());
+        let state = Arc::new(crate::runtime_state::BotRuntimeState::new(Arc::new(
+            crate::runtime_state::ExecEnvState::default(),
+        )));
         let realtime = Arc::new(Batch4State::default());
 
         let count_file = dir.join("cli-count.txt");
@@ -4874,7 +4874,7 @@ mod tests {
 
         let runtime = BotChatRuntime {
             db: Arc::clone(&db),
-            state: Arc::clone(&state.bot),
+            state: Arc::clone(&state),
             realtime: Arc::clone(&realtime),
             data_dir: dir.clone(),
         };
@@ -4956,13 +4956,14 @@ mod tests {
 
         use super::{BotChatRuntime, dispatch_bot_routine_run};
         use crate::event_hub::Batch4State;
-        use crate::routes_batch3::Batch3State;
 
         let dir = std::env::temp_dir().join(format!("sched-perm-deny-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&dir).expect("temp dir");
         let migrations = af_desk_db::test_support::migrations_dir();
         let db = Arc::new(DeskDb::open(&dir.join("test.sqlite"), Some(&migrations)).expect("db"));
-        let state = Arc::new(Batch3State::default());
+        let state = Arc::new(crate::runtime_state::BotRuntimeState::new(Arc::new(
+            crate::runtime_state::ExecEnvState::default(),
+        )));
         let realtime = Arc::new(Batch4State::default());
 
         let log = dir.join("sched-agy.log");
@@ -5022,7 +5023,7 @@ mod tests {
 
         let runtime = BotChatRuntime {
             db: Arc::clone(&db),
-            state: Arc::clone(&state.bot),
+            state: Arc::clone(&state),
             realtime: Arc::clone(&realtime),
             data_dir: dir.clone(),
         };
@@ -5167,7 +5168,9 @@ mod tests {
         fs::set_permissions(&fake_codex, perms).expect("chmod");
 
         let db = Arc::new(DeskDb::open(&dir.join("desk.db"), None).expect("open db"));
-        let state = Arc::new(Batch3State::default());
+        let state = Arc::new(crate::runtime_state::BotRuntimeState::new(Arc::new(
+            crate::runtime_state::ExecEnvState::default(),
+        )));
         let realtime = Arc::new(Batch4State::default());
         *state.env.test_provider_bin.lock().expect("lock") = Some(fake_codex);
 
@@ -5226,7 +5229,7 @@ mod tests {
 
         let runtime = BotChatRuntime {
             db: Arc::clone(&db),
-            state: Arc::clone(&state.bot),
+            state: Arc::clone(&state),
             realtime: Arc::clone(&realtime),
             data_dir: dir.clone(),
         };
@@ -5622,13 +5625,14 @@ mod tests {
         use crate::power_gate::{
             BeforeDeliveryGate, FakePowerStateProvider, PowerGate, PowerStateProvider,
         };
-        use crate::routes_batch3::Batch3State;
 
         let dir = std::env::temp_dir().join(format!("sched-power-gate-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&dir).expect("temp dir");
         let migrations = af_desk_db::test_support::migrations_dir();
         let db = Arc::new(DeskDb::open(&dir.join("test.sqlite"), Some(&migrations)).expect("db"));
-        let state = Arc::new(Batch3State::default());
+        let state = Arc::new(crate::runtime_state::BotRuntimeState::new(Arc::new(
+            crate::runtime_state::ExecEnvState::default(),
+        )));
         let realtime = Arc::new(Batch4State::default());
 
         let count_file = dir.join("cli-calls.txt");
@@ -5677,7 +5681,7 @@ mod tests {
 
         let tick_runtime = BotChatRuntime {
             db: Arc::clone(&db),
-            state: Arc::clone(&state.bot),
+            state: Arc::clone(&state),
             realtime: Arc::clone(&realtime),
             data_dir: dir.clone(),
         };
@@ -5748,7 +5752,7 @@ mod tests {
         fake.bump_epoch();
         let runtime = BotChatRuntime {
             db: Arc::clone(&db),
-            state: Arc::clone(&state.bot),
+            state: Arc::clone(&state),
             realtime: Arc::clone(&realtime),
             data_dir: dir.clone(),
         };
@@ -6048,13 +6052,14 @@ mod tests {
         use crate::power_gate::{
             BeforeDeliveryGate, FakePowerStateProvider, PowerGate, PowerStateProvider,
         };
-        use crate::routes_batch3::Batch3State;
 
         let dir = std::env::temp_dir().join(format!("sched-q-cancel-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&dir).expect("temp dir");
         let migrations = af_desk_db::test_support::migrations_dir();
         let db = Arc::new(DeskDb::open(&dir.join("test.sqlite"), Some(&migrations)).expect("db"));
-        let state = Arc::new(Batch3State::default());
+        let state = Arc::new(crate::runtime_state::BotRuntimeState::new(Arc::new(
+            crate::runtime_state::ExecEnvState::default(),
+        )));
         let realtime = Arc::new(Batch4State::default());
 
         let bot = db
@@ -6107,12 +6112,12 @@ mod tests {
             .expect("pause routine");
 
         let guard1 =
-            ActiveRoutineRunGuard::try_register(&state.bot, &r2_id).expect("register guard1");
+            ActiveRoutineRunGuard::try_register(&state, &r2_id).expect("register guard1");
         execute_dispatched_routine_run(
             DispatchedRoutineRun {
                 runtime: BotChatRuntime {
                     db: Arc::clone(&db),
-                    state: Arc::clone(&state.bot),
+                    state: Arc::clone(&state),
                     realtime: Arc::clone(&realtime),
                     data_dir: dir.clone(),
                 },
@@ -6158,12 +6163,12 @@ mod tests {
         db.archive_bot(&bot_id).expect("archive bot");
 
         let guard2 =
-            ActiveRoutineRunGuard::try_register(&state.bot, &r3_id).expect("register guard2");
+            ActiveRoutineRunGuard::try_register(&state, &r3_id).expect("register guard2");
         let wait_fut = execute_dispatched_routine_run(
             DispatchedRoutineRun {
                 runtime: BotChatRuntime {
                     db: Arc::clone(&db),
-                    state: Arc::clone(&state.bot),
+                    state: Arc::clone(&state),
                     realtime: Arc::clone(&realtime),
                     data_dir: dir.clone(),
                 },
@@ -6387,7 +6392,6 @@ mod tests {
         use super::{BotChatRuntime, RoutineSchedulerState, run_routine_scheduler_tick};
         use crate::event_hub::Batch4State;
         use crate::power_gate::{FakePowerStateProvider, PowerGate, PowerStateProvider};
-        use crate::routes_batch3::Batch3State;
 
         let dir = std::env::temp_dir().join(format!(
             "af-sched-multi-wake-{}-{}",
@@ -6401,7 +6405,9 @@ mod tests {
             DeskDb::open(&db_path, Some(&af_desk_db::test_support::migrations_dir()))
                 .expect("open db"),
         );
-        let state = Arc::new(Batch3State::default());
+        let state = Arc::new(crate::runtime_state::BotRuntimeState::new(Arc::new(
+            crate::runtime_state::ExecEnvState::default(),
+        )));
         let realtime = Arc::new(Batch4State::default());
         let bot = db
             .create_bot(&json!({ "displayName": "Multi Wake Bot", "role": "assistant" }))
@@ -6437,7 +6443,7 @@ mod tests {
         let (_tx, rx) = watch::channel(false);
         let runtime = BotChatRuntime {
             db: Arc::clone(&db),
-            state: Arc::clone(&state.bot),
+            state: Arc::clone(&state),
             realtime: Arc::clone(&realtime),
             data_dir: dir.clone(),
         };

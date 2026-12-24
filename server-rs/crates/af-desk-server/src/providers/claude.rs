@@ -2630,7 +2630,7 @@ mod tests {
     use serde_json::json;
 
     use crate::providers::{ProcessSpec, StartupTimeout, StreamDialect, TurnTransport};
-    use crate::session_runner::CliUsageSnapshot;
+    use crate::cli_turn_types::CliUsageSnapshot;
 
     use super::{
         CLAUDE_AUTO_MODE_REJECTION_TTL, ClaudeAutoModeRejectionCache,
@@ -3091,7 +3091,7 @@ mod tests {
             AccountRuntimeEnv, BotTurnContext, BotWriteMode, EffectiveInstructions, IsolationScope,
             ResolvedPermission, SupportedProvider, TurnInstructions, TurnLauncher, TurnRequest,
         };
-        use crate::session_runner::{ToolProfile, TurnPermissionPolicy};
+        use crate::cli_turn_types::{ToolProfile, TurnPermissionPolicy};
 
         let instructions =
             TurnInstructions::compose(None, EffectiveInstructions::empty_for_compat());
@@ -3180,7 +3180,7 @@ mod tests {
             AccountRuntimeEnv, EffectiveInstructions, IsolationScope, ResolvedPermission,
             SupportedProvider, TurnInstructions, TurnRequest,
         };
-        use crate::session_runner::{ToolProfile, TurnPermissionPolicy};
+        use crate::cli_turn_types::{ToolProfile, TurnPermissionPolicy};
 
         let instructions =
             TurnInstructions::compose(None, EffectiveInstructions::empty_for_compat());
@@ -3305,8 +3305,8 @@ mod tests {
     }
 
     fn claude_args_for_cwd_turn(
-        policy: crate::session_runner::TurnPermissionPolicy,
-        profile: crate::session_runner::ToolProfile,
+        policy: crate::cli_turn_types::TurnPermissionPolicy,
+        profile: crate::cli_turn_types::ToolProfile,
         cwd: &std::path::Path,
         isolation: crate::providers::IsolationScope,
     ) -> Vec<String> {
@@ -3345,7 +3345,7 @@ mod tests {
 
     #[test]
     fn claude_bot_workspace_write_denies_nested_git_and_agent_flow_writes() {
-        use crate::session_runner::{ToolProfile, TurnPermissionPolicy};
+        use crate::cli_turn_types::{ToolProfile, TurnPermissionPolicy};
         let root =
             std::env::temp_dir().join(format!("af-claude-deny-{}", af_desk_db::write::new_uuid()));
         std::fs::create_dir_all(&root).expect("cwd");
@@ -3409,7 +3409,7 @@ mod tests {
             AccountRuntimeEnv, EffectiveInstructions, IsolationScope, ResolvedPermission,
             SupportedProvider, TurnInstructions, TurnRequest,
         };
-        use crate::session_runner::{ToolProfile, TurnPermissionPolicy};
+        use crate::cli_turn_types::{ToolProfile, TurnPermissionPolicy};
 
         let root = std::env::temp_dir().join(format!(
             "af-claude-ro-scope-{}",
@@ -3493,7 +3493,7 @@ mod tests {
             AccountRuntimeEnv, EffectiveInstructions, IsolationScope, ResolvedPermission,
             SupportedProvider, TurnInstructions, TurnRequest,
         };
-        use crate::session_runner::{ToolProfile, TurnPermissionPolicy};
+        use crate::cli_turn_types::{ToolProfile, TurnPermissionPolicy};
 
         let root = std::env::temp_dir().join(format!(
             "af-claude-staged-read-{}",
@@ -3606,8 +3606,8 @@ mod tests {
         super::ClaudeAutoFallbackRequest {
             provider: crate::providers::SupportedProvider::Claude,
             permission: crate::providers::ResolvedPermission::from_parts(
-                crate::session_runner::ToolProfile::WriteWorker,
-                crate::session_runner::TurnPermissionPolicy::WorkspaceAutoEdit,
+                crate::cli_turn_types::ToolProfile::WriteWorker,
+                crate::cli_turn_types::TurnPermissionPolicy::WorkspaceAutoEdit,
                 false,
             ),
             resolved_account_id: Some(account),
@@ -3907,7 +3907,7 @@ mod tests {
 
     #[test]
     fn claude_assistant_message_usage_is_tracked_without_result_and_deduplicates_message_id() {
-        let mut snapshot = crate::session_runner::CliUsageSnapshot::default();
+        let mut snapshot = crate::cli_turn_types::CliUsageSnapshot::default();
         let mut saw_result = false;
         super::ingest_claude_value(
             &json!({
@@ -3995,7 +3995,7 @@ mod tests {
 
     #[test]
     fn claude_cost_only_result_without_assistant_usage_keeps_usage_observed_false() {
-        let mut snapshot = crate::session_runner::CliUsageSnapshot::default();
+        let mut snapshot = crate::cli_turn_types::CliUsageSnapshot::default();
         let mut saw_result = false;
         super::ingest_claude_value(
             &json!({
@@ -4015,7 +4015,7 @@ mod tests {
 
     #[test]
     fn claude_system_task_notification_and_empty_or_zero_usage_do_not_clobber_assistant_tokens() {
-        let mut snapshot = crate::session_runner::CliUsageSnapshot::default();
+        let mut snapshot = crate::cli_turn_types::CliUsageSnapshot::default();
         let mut saw_result = false;
         super::ingest_claude_value(
             &json!({
@@ -4080,7 +4080,7 @@ mod tests {
     #[test]
     fn claude_stream_event_message_start_and_delta_track_midstream_usage_and_deduplicate_assistant()
     {
-        let mut snapshot = crate::session_runner::CliUsageSnapshot::default();
+        let mut snapshot = crate::cli_turn_types::CliUsageSnapshot::default();
         let mut saw_result = false;
         super::ingest_claude_value(
             &json!({
@@ -4159,7 +4159,7 @@ mod tests {
     #[test]
     fn claude_cost_is_a_session_total_only_from_the_version_that_restores_it() {
         let total_for = |init: serde_json::Value| {
-            let mut snapshot = crate::session_runner::CliUsageSnapshot::default();
+            let mut snapshot = crate::cli_turn_types::CliUsageSnapshot::default();
             let mut saw_result = false;
             super::ingest_claude_value(&init, &mut snapshot, &mut saw_result);
             super::ingest_claude_value(
@@ -4178,9 +4178,9 @@ mod tests {
                 "claude_code_version": version
             })
         };
-        let restored = Some(crate::session_runner::SessionCostTotal {
+        let restored = Some(crate::cli_turn_types::SessionCostTotal {
             session_id: "s1".to_string(),
-            span: crate::session_runner::SessionCostSpan::SingleTurn,
+            span: crate::cli_turn_types::SessionCostSpan::SingleTurn,
         });
         for version in ["2.1.277", "2.1.356", "2.2.0", "3.0.0"] {
             assert_eq!(total_for(init(version)), restored, "{version}");
@@ -4196,7 +4196,7 @@ mod tests {
 
     #[test]
     fn claude_model_usage_does_not_overwrite_observed_turn_model() {
-        let mut snapshot = crate::session_runner::CliUsageSnapshot::default();
+        let mut snapshot = crate::cli_turn_types::CliUsageSnapshot::default();
         let mut saw_result = false;
         super::ingest_claude_value(
             &json!({
@@ -4249,7 +4249,7 @@ mod tests {
         assert_eq!(snapshot.input_tokens, 2000);
         assert_eq!(snapshot.output_tokens, 120);
 
-        let mut fallback_snapshot = crate::session_runner::CliUsageSnapshot::default();
+        let mut fallback_snapshot = crate::cli_turn_types::CliUsageSnapshot::default();
         let mut fallback_saw_result = false;
         super::ingest_claude_value(
             &json!({

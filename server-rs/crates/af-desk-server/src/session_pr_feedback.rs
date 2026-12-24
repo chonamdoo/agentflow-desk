@@ -2222,7 +2222,11 @@ mod tests {
             .expect("create session");
         let runtime = AutomationRuntime {
             db,
-            state: Arc::clone(&crate::routes_batch3::Batch3State::default().session),
+            state: Arc::new(SessionRuntimeState::new(Arc::new(
+                crate::runtime_state::BotRuntimeState::new(Arc::new(
+                    crate::runtime_state::ExecEnvState::default(),
+                )),
+            ))),
             realtime: Arc::new(Batch4State::default()),
             data_dir,
         };

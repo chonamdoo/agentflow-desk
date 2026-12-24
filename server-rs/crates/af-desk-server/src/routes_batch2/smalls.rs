@@ -37,21 +37,9 @@ const MAX_GENERATED_IMAGE_BYTES: usize = 20 * 1024 * 1024;
 pub(crate) const CODEX_RPC_TIMEOUT: Duration = Duration::from_secs(30);
 const IMAGE_HTTP_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// Runtime state for on-demand Claude SDK installation under `<data_dir>/deps`.
-#[derive(Default, Clone)]
-pub struct ClaudeSdkRuntimeState {
-    pub installing: bool,
-    pub progress: Option<String>,
-    pub error: Option<String>,
-}
-
-/// Optional test overrides for image connection testing endpoints and Codex binary/env.
+pub use crate::batch2_state::ClaudeSdkRuntimeState;
 #[cfg(any(test, feature = "test-support"))]
-#[derive(Default, Clone)]
-pub struct ImageTestOverrides {
-    pub openai_base_url: Option<String>,
-    pub gemini_base_url: Option<String>,
-}
+pub use crate::batch2_state::ImageTestOverrides;
 
 struct ImageTestParsedRequest {
     engine: Option<String>,

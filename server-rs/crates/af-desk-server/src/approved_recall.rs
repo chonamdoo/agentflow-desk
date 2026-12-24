@@ -23,10 +23,9 @@ use crate::conversation_recall::{
     RecallError, actor_can_quote_recall, map_db_error_to_recall, map_db_error_to_recall_code,
 };
 use crate::features::read_api::registry::Registry;
-use crate::http_primitives::RouteRequest;
+use crate::http_primitives::{RouteRequest, SCOPE_MOBILE_READONLY, SCOPE_QA_NODE};
 use crate::recall_scope::recall_error;
 use crate::routes_batch1::run_db;
-use crate::routes_batch2::{SCOPE_MOBILE_READONLY, SCOPE_QA_NODE};
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 
 const DIRECT_OWNER_BLOCKING_KEYS: &[&str] = &[
@@ -774,7 +773,7 @@ fn parse_approve_body(body: &Value) -> Result<ApproveMemoryRequest, DbError> {
 fn scope_from_bearer(
     actor: &str,
     bearer: Option<&str>,
-    verify: impl Fn(&str) -> Option<crate::routes_batch2::VerifiedMobileSession>,
+    verify: impl Fn(&str) -> Option<crate::http_primitives::VerifiedMobileSession>,
 ) -> Result<RecallProjectScope, RecallError> {
     let mobile_actor = actor.starts_with("mobile:");
     let Some(bearer) = bearer.filter(|tok| tok.starts_with("cds_")) else {
@@ -808,7 +807,7 @@ fn scope_from_bearer(
 pub fn recall_scope_for_bearer(
     actor: &str,
     bearer: Option<&str>,
-    verify: impl Fn(&str) -> Option<crate::routes_batch2::VerifiedMobileSession>,
+    verify: impl Fn(&str) -> Option<crate::http_primitives::VerifiedMobileSession>,
 ) -> RecallScope {
     scope_from_bearer(actor, bearer, verify)
 }
@@ -1574,16 +1573,19 @@ mod tests {
             vec![memory.memory_id.clone()]
         );
 
-        let state = std::sync::Arc::new(crate::routes_batch3::Batch3State::default());
+        let state = std::sync::Arc::new(crate::session_state::SessionRuntimeState::new(
+            std::sync::Arc::new(crate::runtime_state::BotRuntimeState::new(
+                std::sync::Arc::new(crate::runtime_state::ExecEnvState::default()),
+            )),
+        ));
         *state.env.test_provider_bin.lock().expect("bin") = Some(cli);
         *state
-            .session
             .session_auto_retry_delays
             .lock()
             .expect("delays") = Some(vec![std::time::Duration::from_millis(10)]);
         crate::session_runner::spawn_session_turn(crate::session_runner::SpawnTurnParams {
             db: std::sync::Arc::clone(&db),
-            state: std::sync::Arc::clone(&state.session),
+            state: std::sync::Arc::clone(&state),
             realtime: std::sync::Arc::new(crate::event_hub::Batch4State::default()),
             data_dir: dir.clone(),
             session: db.get_session(&session.id).expect("load"),
@@ -1687,7 +1689,7 @@ mod tests {
 
     async fn run_owner_turn_to_idle(
         db: &std::sync::Arc<DeskDb>,
-        state: &std::sync::Arc<crate::routes_batch3::Batch3State>,
+        state: &std::sync::Arc<crate::session_state::SessionRuntimeState>,
         dir: &Path,
         session_id: &str,
         text: &str,
@@ -1722,7 +1724,7 @@ mod tests {
         };
         crate::session_runner::spawn_session_turn(crate::session_runner::SpawnTurnParams {
             db: std::sync::Arc::clone(db),
-            state: std::sync::Arc::clone(&state.session),
+            state: std::sync::Arc::clone(state),
             realtime: std::sync::Arc::new(crate::event_hub::Batch4State::default()),
             data_dir: dir.to_path_buf(),
             session: db.get_session(session_id).expect("load"),
@@ -1813,7 +1815,11 @@ mod tests {
             })
             .expect("approve")
             .memory;
-        let state = std::sync::Arc::new(crate::routes_batch3::Batch3State::default());
+        let state = std::sync::Arc::new(crate::session_state::SessionRuntimeState::new(
+            std::sync::Arc::new(crate::runtime_state::BotRuntimeState::new(
+                std::sync::Arc::new(crate::runtime_state::ExecEnvState::default()),
+            )),
+        ));
         *state.env.test_provider_bin.lock().expect("bin") = Some(cli);
 
         let warm = new_session();
@@ -2214,8 +2220,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    fn verified(scope: &str, allowed: &[&str]) -> crate::routes_batch2::VerifiedMobileSession {
-        crate::routes_batch2::VerifiedMobileSession {
+    fn verified(scope: &str, allowed: &[&str]) -> crate::http_primitives::VerifiedMobileSession {
+        crate::http_primitives::VerifiedMobileSession {
             session_id: "m-1".to_string(),
             label: "phone".to_string(),
             scope: scope.to_string(),

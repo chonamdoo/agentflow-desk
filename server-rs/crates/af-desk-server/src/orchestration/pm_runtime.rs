@@ -3592,7 +3592,11 @@ mod tests {
         use super::super::role_wake::{WakeOrigin, WakeProvenance, authorize_role_wake};
 
         let (db, session, project_id) = pm_turn_fixture();
-        let state = Arc::new(crate::routes_batch3::Batch3State::default());
+        let state = Arc::new(crate::session_state::SessionRuntimeState::new(Arc::new(
+            crate::runtime_state::BotRuntimeState::new(Arc::new(
+                crate::runtime_state::ExecEnvState::default(),
+            )),
+        )));
         let realtime = Arc::new(Batch4State::default());
         let data_dir = std::env::temp_dir();
         let start = |wake: Option<TurnWake>| {
@@ -3604,7 +3608,7 @@ mod tests {
             async move {
                 start_pm_turn_mcp(
                     &db,
-                    &state.session,
+                    &state,
                     &realtime,
                     &data_dir,
                     PmTurnSpec {

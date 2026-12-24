@@ -3,7 +3,7 @@ use crate::{
     auth::IngressMode,
     capability::{Capability, Reason, unavailable_response_with_message},
     routes_batch1::{db_error_response, run_db},
-    routes_batch2::SCOPE_MOBILE_STANDARD,
+    http_primitives::SCOPE_MOBILE_STANDARD,
     routes_batch3::{Batch3Context, connectors_runtime::with_no_store},
     routes_wave0::json_response_opts,
 };

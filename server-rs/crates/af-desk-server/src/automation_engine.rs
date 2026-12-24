@@ -3848,7 +3848,11 @@ mod tests {
             .expect("create project");
         let runtime = AutomationRuntime {
             db,
-            state: Arc::clone(&crate::routes_batch3::Batch3State::default().session),
+            state: Arc::new(crate::session_state::SessionRuntimeState::new(Arc::new(
+                crate::runtime_state::BotRuntimeState::new(Arc::new(
+                    crate::runtime_state::ExecEnvState::default(),
+                )),
+            ))),
             realtime: Arc::new(Batch4State::default()),
             data_dir,
         };
@@ -4892,7 +4896,7 @@ mod tests {
             other => panic!("wait promotion bypassed maxPerDay: {other:?}"),
         }
 
-        assert!(crate::oncall_repro::is_owner_approval_actor(
+        assert!(crate::http_primitives::is_owner_approval_actor(
             PROMOTE_OWNER_ACTOR
         ));
         let quiet_forced = runtime

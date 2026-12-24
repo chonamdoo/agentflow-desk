@@ -985,7 +985,7 @@ mod tests {
         std::fs::create_dir_all(&data_dir).expect("mkdir");
         let mig = af_desk_db::test_support::migrations_dir();
         let db = Arc::new(DeskDb::open_in_memory(Some(&mig)).expect("db"));
-        let state = Arc::new(crate::routes_batch3::Batch3State::default());
+        let env = Arc::new(crate::runtime_state::ExecEnvState::default());
         let iso = ensure_scratch_session_workspace_dir(&data_dir, "triangulation").expect("iso");
         assert!(iso.is_dir() && !iso.starts_with(std::fs::canonicalize(&data_dir).expect("c")));
         let c = pj(r#"{"prompt":"Q","optionsJson":"[{\"optionId\":\"a\",\"label\":\"A\"}]"}"#);
@@ -993,7 +993,7 @@ mod tests {
         let san = sanitize_second_vote_input(&inp, "same_provider");
         let runner = HostSecondVoteRunner::new(
             db,
-            Arc::clone(&state.env),
+            Arc::clone(&env),
             data_dir.clone(),
             data_dir.clone(),
         );

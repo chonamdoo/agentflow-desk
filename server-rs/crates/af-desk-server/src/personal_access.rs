@@ -22,7 +22,7 @@ use crate::auth::IngressMode;
 use crate::capability::{Capability, Reason, State, unavailable_response};
 use crate::event_hub::Batch4State;
 use crate::personal_release::{ReleaseGate, unavailable};
-use crate::routes_batch2::Batch2State;
+use crate::batch2_state::Batch2State;
 use crate::routes_batch3::Batch3Context;
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 use crate::ssh_attach::SshAttachManager;

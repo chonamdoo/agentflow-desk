@@ -669,14 +669,14 @@ mod tests {
         assert_eq!(
             agy_pm_sandbox_capability_state(),
             agy_pm_sandbox_capability_state_for(
-                crate::providers::agy_sandbox_profile::agy_pm_sandbox_effective_support()
+                crate::agy_sandbox_support::agy_pm_sandbox_effective_support()
             )
         );
     }
 
     #[test]
     fn providers_agy_read_only_stays_fail_closed_without_opt_in_and_under_class_b_off() {
-        use crate::providers::agy_sandbox_profile::agy_pm_sandbox_effective_support_with;
+        use crate::agy_sandbox_support::agy_pm_sandbox_effective_support_with;
 
         assert_eq!(
             agy_pm_sandbox_capability_state_for(agy_pm_sandbox_effective_support_with(
@@ -796,7 +796,7 @@ mod tests {
         assert!(is_multi_account_login_available(Some(&multi_on), None));
 
         assert_eq!(
-            crate::providers::agy_sandbox_profile::agy_pm_sandbox_support_for_opt_in_with(
+            crate::agy_sandbox_support::agy_pm_sandbox_support_for_opt_in_with(
                 Some(false),
                 Some("1"),
             ),

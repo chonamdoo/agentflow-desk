@@ -1278,7 +1278,7 @@ mod tests {
         let host_state =
             crate::routes_wave0::HostRuntimeState::new(crate::config::HostMode::Normal);
         let settings = json!({ "sessions": { "conversationQuote": true } });
-        let b2_state = std::sync::Arc::new(crate::routes_batch2::Batch2State::default());
+        let b2_state = std::sync::Arc::new(crate::batch2_state::Batch2State::default());
 
         for (actor, bearer) in [
             ("mobile:standard", None),

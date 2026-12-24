@@ -663,7 +663,7 @@ mod tests {
     use super::*;
     use crate::lsp_manager::install::StrictOfflineRejectSource;
     use crate::lsp_manager::{LspManagerConfig, SystemRssSampler};
-    use crate::session_runner::{ToolProfile, TurnPermissionPolicy};
+    use crate::cli_turn_types::{ToolProfile, TurnPermissionPolicy};
     use http_body_util::BodyExt;
     use tokio::sync::watch;
 
