@@ -5927,7 +5927,7 @@ async fn bind_channel_bot_with(port: u16, bot_id: &str, owner_only: bool, allowl
 struct ChannelFixture {
     h: Harness,
     messenger: FakeMessenger,
-    woken: Arc<Mutex<Vec<(String, i64, i64, String)>>>,
+    woken: Arc<Mutex<Vec<WebhookWakeEntry>>>,
 }
 
 impl ChannelFixture {
@@ -6997,7 +6997,7 @@ struct ReceiveFixture {
     h: Harness,
     messenger: FakeMessenger,
     root: PathBuf,
-    woken: Arc<Mutex<Vec<(String, i64, i64, String)>>>,
+    woken: Arc<Mutex<Vec<WebhookWakeEntry>>>,
 }
 
 impl ReceiveFixture {
