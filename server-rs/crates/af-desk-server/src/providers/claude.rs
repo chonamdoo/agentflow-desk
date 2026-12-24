@@ -17,6 +17,7 @@ use crate::providers::drivers::{
     frame_prompt, is_safe_effort_token, isolated_bin_dir_from_env, json_f64, json_i64,
     json_object_has_error_signal, non_empty_trimmed, parse_json_values_fwd,
 };
+use crate::providers::login_dirs::{LoginDirGuard, LoginDirRule};
 use crate::providers::{
     AccountEnvSpec, AccountRuntimeEnv, ApiKeyEnv, BotRouting, Capabilities, ClaudeControlStdioSpec,
     CliSyncSpec, CliUpdateSpec, ConfigRootSpec, DiscoveryContext, InstallHint, InstructionChannel,
@@ -346,6 +347,8 @@ mod auto_mode_fallback {
                 args,
                 env: spawn.env.clone(),
                 env_remove: spawn.env_remove.clone(),
+                login_guard: spawn.login_guard,
+                settings_at: spawn.settings_at,
             },
             dialect: *dialect,
             startup_timeout: *startup_timeout,
@@ -1112,6 +1115,9 @@ impl ProviderAdapter for ClaudeAdapter {
             blocked_files: &[".credentials.json"],
         }),
         login_store: None,
+        login_dir_rule: LoginDirRule::Argv(|args, run| {
+            crate::providers::claude_isolation::deny_login_dirs(args, run.settings_at, run.dirs)
+        }),
         account_env: AccountEnvSpec {
             profile_dir: ProfileDirEnv::ClaudeConfigDir,
             subscription_env_removals: super::claude_auth::CLAUDE_SUBSCRIPTION_BLOCKED_ENV_VARS,
@@ -1146,6 +1152,11 @@ impl ProviderAdapter for ClaudeAdapter {
             history_hide: false,
             hooks: true,
             skill_switches: true,
+        },
+        unrecorded_worker: true,
+        skills: super::SkillSpec {
+            project_dir: Some(".claude/skills"),
+            override_store: Some(super::SkillOverrideStore::SettingsJson),
         },
         cli_update: CliUpdateSpec {
             managed_local_cli: REGISTRATION.managed_local_cli,
@@ -1410,19 +1421,22 @@ impl ClaudeAdapter {
             IsolationScope::Session | IsolationScope::Bot => CLAUDE_SESSION_ISOLATION_ARGS,
         };
         args.extend(isolation_args.iter().map(|arg| (*arg).to_string()));
-        if let Some(plan) = isolation_plan.as_ref() {
+        let settings = match isolation_plan.as_ref() {
+            Some(plan) => Some(plan.settings_json.clone()),
+            None => supervised_stdio.then(|| {
+                serde_json::json!({
+                    "permissions": {
+                        "ask": crate::tool_approvals::CLAUDE_SUPERVISED_ASK_TOOLS,
+                    }
+                })
+                .to_string()
+            }),
+        };
+        let settings_at = settings.map(|settings| {
             args.push("--settings".to_string());
-            args.push(plan.settings_json.clone());
-        } else if supervised_stdio {
-            let ask_settings = serde_json::json!({
-                "permissions": {
-                    "ask": crate::tool_approvals::CLAUDE_SUPERVISED_ASK_TOOLS,
-                }
-            })
-            .to_string();
-            args.push("--settings".to_string());
-            args.push(ask_settings);
-        }
+            args.push(settings);
+            args.len() - 1
+        });
         if let Some(rp) = request.instructions.as_deref() {
             args.push("--append-system-prompt".to_string());
             args.push(rp.to_string());
@@ -1764,6 +1778,12 @@ impl ClaudeAdapter {
                 args,
                 env,
                 env_remove,
+                login_guard: LoginDirGuard::for_turn(
+                    SupportedProvider::Claude,
+                    request.isolation,
+                    isolation_plan.is_some(),
+                ),
+                settings_at,
             },
             dialect: StreamDialect::ClaudeStreamJson,
             startup_timeout: Self::DESCRIPTOR.turn.startup_timeout,
@@ -2649,6 +2669,8 @@ mod tests {
                 ],
                 env: BTreeMap::new(),
                 env_remove: Vec::new(),
+                login_guard: Default::default(),
+                settings_at: None,
             },
             dialect: StreamDialect::ClaudeStreamJson,
             startup_timeout: StartupTimeout::Standard,
