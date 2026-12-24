@@ -23,5 +23,3 @@ pub mod start_task;
 pub mod tamper_verdict_gate;
 pub mod wait_overdue_inbox;
 pub(crate) mod worker_autonomy;
-
-pub(crate) use gc::refuse_unconfirmed_core;

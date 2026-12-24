@@ -57,7 +57,6 @@ use crate::features::af_cli::pr_observer::{PrObserver, spawn_pr_observer};
 use crate::features::af_cli::projector::{
     AfProjector, refresh_projection_once_for_publish_startup,
 };
-use crate::features::af_cli::refuse_unconfirmed_core;
 use crate::features::browser_live::LiveBrowserManager;
 use crate::hill_climb_runs::{HillClimbContext, try_handle_hill_climb_runs};
 use crate::http1::{
@@ -4451,13 +4450,8 @@ async fn dispatch_in_request_scope(
         && state.db.is_some()
         && parts.method == Method::POST
         && decoded_path == "/api/af/gc"
-        && let Some(resp) =
-            refuse_unconfirmed_core(&state.af_cli_probe, csp_host_ref, skip_csp).await
     {
-        return Ok(finalize_local_response(
-            attach_cookie(resp, set_cookie),
-            false,
-        ));
+        state.af_cli_probe.refresh().await;
     }
 
     if !proxy_only

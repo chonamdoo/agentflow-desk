@@ -322,11 +322,11 @@ async fn gc_run_keeps_the_worktree_when_it_is_in_use_or_unknown() {
         rig.refused(desired, conflict, "run_not_ended").await;
     }
     rig.board("finished-somehow", json!([]));
-    rig.refused("unreadable state", conflict, "workspace_unverified")
+    rig.refused("unreadable state", conflict, "cleanup_unverified")
         .await;
     rig.board("done", json!([]));
     rig.put("board-code", "1");
-    rig.refused("board command failed", conflict, "workspace_unverified")
+    rig.refused("board command failed", conflict, "cleanup_unverified")
         .await;
     rig.put("board-code", "0");
     rig.put(
@@ -364,7 +364,7 @@ async fn gc_run_keeps_the_worktree_when_it_is_in_use_or_unknown() {
     .await;
     db.execute_batch("ALTER TABLE turns RENAME TO turns_hidden")
         .expect("hide turns");
-    rig.refused("session lookup failed", conflict, "workspace_unverified")
+    rig.refused("session lookup failed", conflict, "cleanup_unverified")
         .await;
     db.execute_batch(
         "ALTER TABLE turns_hidden RENAME TO turns; UPDATE turns SET status = 'completed'",
@@ -377,21 +377,17 @@ async fn gc_run_keeps_the_worktree_when_it_is_in_use_or_unknown() {
     }
     rig.drop_file("open-pr");
     rig.put("gh-fail", "1");
-    rig.refused("gh failed", conflict, "workspace_unverified")
+    rig.refused("gh failed", conflict, "cleanup_unverified")
         .await;
     rig.drop_file("gh-fail");
     rig.remote(Some("https://git.example.com/acme/demo.git"));
-    rig.refused(
-        "remote that gh cannot read",
-        conflict,
-        "workspace_unverified",
-    )
-    .await;
+    rig.refused("remote that gh cannot read", conflict, "cleanup_unverified")
+        .await;
     rig.remote(None);
     rig.board("done", pull_request(false));
     let (status, body) = rig.remove(RUN).await;
     assert_eq!(status, conflict, "{body}");
-    assert_eq!(body["error"]["code"], "workspace_unverified", "{body}");
+    assert_eq!(body["error"]["code"], "cleanup_unverified", "{body}");
     assert!(
         body["error"]["message"]
             .as_str()
@@ -420,7 +416,7 @@ async fn gc_run_keeps_a_folder_that_a_session_or_another_run_uses_under_any_name
     rig.refused(
         "the board has no folder for the run",
         conflict,
-        "workspace_unverified",
+        "cleanup_unverified",
     )
     .await;
 
@@ -535,12 +531,13 @@ async fn gc_run_asks_the_core_again_when_clicked_after_it_was_upgraded() {
 }
 
 #[tokio::test]
-async fn gc_run_says_it_could_not_check_the_core_instead_of_calling_it_unsupported() {
+async fn gc_run_is_unavailable_and_removes_nothing_when_the_core_cannot_be_probed() {
     let flood = "x".repeat(2_000_000);
     let rig = Rig::start("gc-unreadable-core", &flood);
     let (status, body) = rig.remove(RUN).await;
-    assert_eq!(status, StatusCode::CONFLICT, "{body}");
-    assert_eq!(body["error"]["code"], "workspace_unverified", "{body}");
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["error"]["code"], "capability_unavailable", "{body}");
+    assert_unavailable(&body);
     assert!(rig.removals().is_empty(), "{:?}", rig.removals());
 }
 
@@ -559,7 +556,7 @@ async fn gc_run_asks_github_about_the_recorded_pull_request_of_any_branch() {
     rig.pull_request_state("CLOSED");
     let (status, body) = rig.remove(RUN).await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
-    assert_eq!(body["error"]["code"], "workspace_unverified", "{body}");
+    assert_eq!(body["error"]["code"], "cleanup_unverified", "{body}");
     assert!(
         body["error"]["message"]
             .as_str()
