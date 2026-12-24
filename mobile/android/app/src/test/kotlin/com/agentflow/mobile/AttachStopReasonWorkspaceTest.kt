@@ -65,7 +65,7 @@ class AttachStopReasonWorkspaceTest {
             sessionId = null,
             headSha = null,
             actions = emptyList(),
-            stopReason = AttachStopReason("진전 없는 턴이 이어져 연결이 멈췄습니다.", "컴퓨터에서 이 작업을 확인해 주세요."),
+            stopReason = AttachStopReason("진행이 없어서 멈췄어요.", "컴퓨터에서 이 작업을 확인해 주세요."),
         )
         val snapshot = DeskSnapshot(
             serverVersion = "1", generatedAt = "", estop = EstopState(false),
@@ -87,7 +87,7 @@ class AttachStopReasonWorkspaceTest {
         compose.onNodeWithText("이슈 · PR").performClick()
         listOf(
             "멈춘 작업",
-            "멈춘 까닭: 진전 없는 턴이 이어져 연결이 멈췄습니다.",
+            "멈춘 까닭: 진행이 없어서 멈췄어요.",
             "다음에 할 일: 컴퓨터에서 이 작업을 확인해 주세요.",
         ).forEach { line ->
             compose.onNodeWithTag("project-detail-list").performScrollToNode(hasText(line))

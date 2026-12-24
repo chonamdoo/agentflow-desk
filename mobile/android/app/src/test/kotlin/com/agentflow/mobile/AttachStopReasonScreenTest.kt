@@ -41,8 +41,8 @@ class AttachStopReasonScreenTest {
     val compose = createComposeRule()
 
     private val reason = AttachStopReason(
-        summary = "비대화형 권한 방식이 없어 대화형 세션이 필요합니다.",
-        nextStep = "컴퓨터에서 이 작업을 직접 이어 하거나, 프로젝트 권한과 권한 상한 설정을 확인해 주세요.",
+        summary = "지금 권한으로는 AI가 혼자 이어서 하지 못해요.",
+        nextStep = "컴퓨터에서 직접 이어서 하거나, 작업을 맡긴 프로젝트나 봇의 권한을 확인해 주세요. 바꾼 권한은 새로 시작한 작업부터 적용돼요.",
     )
     private val why = "멈춘 까닭: ${reason.summary}"
     private val next = "다음에 할 일: ${reason.nextStep}"
