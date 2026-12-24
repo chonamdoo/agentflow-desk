@@ -1852,4 +1852,5 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "now.idle.waiting": "확인에서 답을 기다리고 있어요",
   "now.idle.starting": "시작하는 중…",
   "now.idle.running": "작업하는 중…",
+  "diff.noChangedLines": "표시할 바뀐 줄이 없어요",
 };
