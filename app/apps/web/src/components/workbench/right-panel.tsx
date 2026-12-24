@@ -130,13 +130,11 @@ export function RightPanel({ sessionId, width }: { sessionId: string; width: num
 
   const validTab = tabs.some((item) => item.id === tab) ? tab : "diff";
   const active =
-    !hasWorkbench && showSideChat
-      ? "side-chat"
-      : tab === "thread" && showChild
-        ? "thread"
-        : tab === "side-chat" && showSideChat
-          ? "side-chat"
-          : validTab;
+    tab === "thread" && showChild
+      ? "thread"
+      : showSideChat && (!hasWorkbench || tab === "side-chat")
+        ? "side-chat"
+        : validTab;
 
   return (
     <aside className="ds-drawer-enter flex h-full w-full shrink-0 flex-col border-l border-[var(--line,var(--border))] bg-[var(--s1,var(--panel))] shadow-[var(--lift-2)]">
