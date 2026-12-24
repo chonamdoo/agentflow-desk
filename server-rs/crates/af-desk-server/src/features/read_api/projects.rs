@@ -432,22 +432,17 @@ pub(super) fn read_slash_commands_for_context(
             if !is_missing_or_symlink_dir(&commands_dir) {
                 scan_provider_commands_dir(&commands_dir, SupportedProvider::Claude.id(), &mut out);
             }
-            let claude_skills = claude_dir.join("skills");
-            if !is_missing_or_symlink_dir(&claude_skills) {
+        }
+        for (dir, _) in crate::providers::feature_flags::project_skill_dirs() {
+            let under_linked_claude =
+                Path::new(dir).starts_with(".claude") && is_missing_or_symlink_dir(&claude_dir);
+            if !under_linked_claude && !is_missing_or_symlink_dir(&root.join(dir)) {
                 scan_skills_dir(
-                    &claude_skills,
-                    Some(SupportedProvider::Claude.id()),
+                    &root.join(dir),
+                    crate::providers::feature_flags::sole_reader_of_project_skill_dir(dir),
                     &mut out,
                 );
             }
-        }
-        let agents_skills = root.join(".agents").join("skills");
-        if !is_missing_or_symlink_dir(&agents_skills) {
-            scan_skills_dir(
-                &agents_skills,
-                Some(SupportedProvider::Codex.id()),
-                &mut out,
-            );
         }
         let af_dir = root.join(".agent-flow");
         if !is_missing_or_symlink_dir(&af_dir) {
@@ -810,6 +805,34 @@ fn one_line_truncated(text: &str, max_chars: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_agents_folder_is_still_listed_and_a_linked_claude_folder_is_not() {
+        let root = std::env::temp_dir().join(format!("af-linked-skills-{}", uuid::Uuid::new_v4()));
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        for (shared, name) in [
+            ("shared-agents", "from-agents"),
+            ("shared-claude", "from-claude"),
+        ] {
+            let dir = root.join(shared).join("skills").join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join("SKILL.md"),
+                format!("---\nname: {name}\ndescription: linked\n---\nbody\n"),
+            )
+            .unwrap();
+        }
+        std::os::unix::fs::symlink(root.join("shared-agents"), repo.join(".agents")).unwrap();
+        std::os::unix::fs::symlink(root.join("shared-claude"), repo.join(".claude")).unwrap();
+        let names: Vec<String> = super::read_slash_commands_for_context(Some(&repo), None, false)
+            .into_iter()
+            .map(|entry| entry.name)
+            .collect();
+        assert_eq!(names, ["from-agents"]);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     use std::fs;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
