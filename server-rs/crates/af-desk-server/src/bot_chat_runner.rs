@@ -7896,25 +7896,6 @@ async fn verify_direct_api_turn_pin_unchanged(
     .map_err(bot_db_error)
 }
 
-fn direct_api_owner_cancelled(cancel: Option<&mut oneshot::Receiver<()>>) -> bool {
-    cancel.is_some_and(|rx| {
-        matches!(
-            rx.try_recv(),
-            Ok(()) | Err(oneshot::error::TryRecvError::Closed)
-        )
-    })
-}
-
-fn direct_api_stopped_turn_error(
-    owner_cancelled: bool,
-    watch_stop: &OnceLock<(&'static str, String)>,
-) -> CliTurnError {
-    match watch_stop.get() {
-        Some((code, message)) if !owner_cancelled => CliTurnError::new(code, message.clone()),
-        _ => CliTurnError::new("direct_api_cancelled", "Direct API turn was cancelled"),
-    }
-}
-
 async fn run_direct_api_turn(
     runtime: &BotChatRuntime,
     turn: &BotChatTurn,
@@ -7967,11 +7948,8 @@ async fn run_direct_api_turn(
     let poll_estop_epoch = turn.estop_epoch;
     let poll_target = vec![(turn.bot_id().to_owned(), turn.bot["policyEpoch"].clone())];
     let poll_tx = cancel_watch_tx.clone();
-    let watch_stop = Arc::new(OnceLock::new());
-    let poll_stop = Arc::clone(&watch_stop);
     let _poll_guard = DirectApiAbortOnDrop(tokio::spawn(async move {
-        let error = wait_for_bots_stop(&poll_runtime, poll_estop_epoch, poll_target).await;
-        poll_stop.get_or_init(|| (error.code, error.message));
+        let _ = wait_for_bots_stop(&poll_runtime, poll_estop_epoch, poll_target).await;
         poll_tx.send_replace(true);
     }));
 
@@ -7989,9 +7967,19 @@ async fn run_direct_api_turn(
                 "Direct API turn exceeded its deadline",
             ));
         }
-        let owner_cancelled = direct_api_owner_cancelled(cancel.as_deref_mut());
-        if owner_cancelled || *cancel_watch_rx.borrow() {
-            return Err(direct_api_stopped_turn_error(owner_cancelled, &watch_stop));
+        if *cancel_watch_rx.borrow()
+            || cancel.as_deref_mut().is_some_and(|rx| {
+                matches!(
+                    rx.try_recv(),
+                    Ok(()) | Err(oneshot::error::TryRecvError::Closed)
+                )
+            })
+        {
+            check_bot_active(runtime, turn).await?;
+            return Err(CliTurnError::new(
+                "direct_api_cancelled",
+                "Direct API turn was cancelled",
+            ));
         }
         if let Some(gate) = before_delivery
             && let Some(reason) = revalidate_before_delivery(gate, cancel.as_deref_mut()).await?
@@ -8019,7 +8007,7 @@ async fn run_direct_api_turn(
             max_output_tokens: DIRECT_API_MAX_OUTPUT_TOKENS,
             max_input_tokens: None,
         };
-        let call_result = run_direct_api_executor_call(
+        let outcome = match run_direct_api_executor_call(
             &executor,
             &call_ctx,
             &req,
@@ -8028,14 +8016,15 @@ async fn run_direct_api_turn(
             &cancel_watch_tx,
             &mut cancel_watch_rx,
         )
-        .await;
-        let outcome = match call_result {
+        .await
+        {
             Ok(outcome) => outcome,
-            Err(err) if err.code() == "direct_api_cancelled" && watch_stop.get().is_some() => {
-                let owner_cancelled = direct_api_owner_cancelled(cancel.as_deref_mut());
-                return Err(direct_api_stopped_turn_error(owner_cancelled, &watch_stop));
+            Err(err) => {
+                if err.code() == "direct_api_cancelled" {
+                    check_bot_active(runtime, turn).await?;
+                }
+                return Err(CliTurnError::new(err.code(), err.message()));
             }
-            Err(err) => return Err(CliTurnError::new(err.code(), err.message())),
         };
         let (response, pin) = match outcome {
             DirectApiCallOutcome::Executed { response, turn_pin } => (response, turn_pin),
@@ -13769,6 +13758,58 @@ printf '%s\n' '{{"type":"assistant","text":"early"}}'
                 "sk-unit-test-only".to_string(),
             ))));
         (root, data_dir, db, state)
+    }
+
+    #[tokio::test]
+    async fn direct_api_cancel_signal_before_stop_watch_keeps_the_estop_reason() {
+        let (root, data_dir, db, state) =
+            seed_direct_api_unit_fixture("stop-reason", "gpt-5", "acc-sr", "bot-sr");
+        let (_, turn) = prepare_direct_chat_turn(
+            &db,
+            "bot-sr",
+            &json!({"content": "hi"}),
+            Default::default(),
+            af_protocol::policy::ElevationGrant::Owner,
+        )
+        .expect("prepare turn");
+        let turn = turn.expect("turn");
+        let runtime = BotChatRuntime {
+            db: Arc::clone(&db),
+            state,
+            realtime: Arc::new(Batch4State::default()),
+            data_dir,
+        };
+        for (estop, expected) in [(false, "direct_api_cancelled"), (true, "estop_active")] {
+            if estop {
+                db.set_estop(true).expect("enable estop");
+            }
+            let (tx, mut rx) = oneshot::channel::<()>();
+            tx.send(()).expect("send cancel");
+            let target = DirectApiTarget {
+                runtime: crate::direct_api::DirectApiRuntime::OpenaiResponses,
+                model: "gpt-5".to_string(),
+                account_id: "acc-sr".to_string(),
+                binding_generation: 1,
+                key_generation: 1,
+            };
+            let Err(error) = run_direct_api_turn(
+                &runtime,
+                &turn,
+                target,
+                Some(&mut rx),
+                &mut Vec::new(),
+                None,
+            )
+            .await
+            else {
+                panic!("a cancelled turn must not complete");
+            };
+            assert_eq!(error.code, expected);
+        }
+        drop(turn);
+        drop(runtime);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[tokio::test]
