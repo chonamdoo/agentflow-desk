@@ -382,6 +382,114 @@ async fn wait_for_checkpoint_count(
     }
 }
 
+async fn start_restore_session(harness: &DerivedHarness) -> String {
+    harness.install_provider(SupportedProvider::Codex);
+    init_git_repo(&harness.repo_dir);
+    let (st, proj) = harness
+        .call(
+            Method::POST,
+            "/api/projects",
+            Some(json!({ "name": "demo", "path": harness.repo_dir })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{proj}");
+    let (st, created) = harness
+        .call(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "projectId": proj["project"]["id"],
+                "role": "agent",
+                "provider": "codex",
+                "purpose": "Rename a file",
+                "cwd": harness.repo_dir,
+                "input": { "text": "Step 1" },
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{created}");
+    let sid = created["sessionId"]
+        .as_str()
+        .expect("session id")
+        .to_string();
+    wait_for_session_idle(harness, &sid).await;
+    wait_for_checkpoint_count(harness, &sid, 2).await;
+    sid
+}
+
+#[tokio::test]
+async fn restoring_one_renamed_file_brings_back_the_old_name() {
+    let harness = DerivedHarness::start("restore-rename").await;
+    let sid = start_restore_session(&harness).await;
+    let repo = &harness.repo_dir;
+    fs::create_dir(repo.join("moved")).expect("create moved");
+    run_git_sync(repo, &["mv", "src/lib.rs", "moved/lib.rs"]);
+    fs::write(
+        repo.join("moved/lib.rs"),
+        "pub fn v() -> i32 { 1 }\npub fn w() {}\n",
+    )
+    .expect("edit renamed file");
+    fs::write(repo.join("other.txt"), "keep\n").expect("write other");
+    let (st, diff) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{sid}/diff"),
+            Some(json!({ "kind": "uncommitted" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{diff}");
+
+    let (st, restored) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{sid}/restore"),
+            Some(json!({ "index": 0, "paths": ["moved/lib.rs"] })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{restored}");
+    assert_eq!(
+        fs::read_to_string(repo.join("src/lib.rs")).ok().as_deref(),
+        Some("pub fn v() -> i32 { 1 }\n"),
+        "{restored} {diff}"
+    );
+    assert!(!repo.join("moved/lib.rs").exists(), "{restored}");
+    assert_eq!(
+        fs::read_to_string(repo.join("other.txt")).expect("read other"),
+        "keep\n"
+    );
+    assert_eq!(diff["files"][0]["path"], "moved/lib.rs", "{diff}");
+    assert_eq!(diff["files"][0]["previousPath"], "src/lib.rs", "{diff}");
+    assert_eq!(diff["files"][0]["change"], "rename", "{diff}");
+}
+
+#[tokio::test]
+async fn restoring_a_renamed_file_never_overwrites_a_file_at_its_old_name() {
+    let harness = DerivedHarness::start("restore-rename-taken").await;
+    let sid = start_restore_session(&harness).await;
+    let repo = &harness.repo_dir;
+    fs::rename(repo.join("src/lib.rs"), repo.join("moved.rs")).expect("rename");
+    for ignored in [false, true] {
+        if ignored {
+            fs::write(repo.join(".git/info/exclude"), "src/lib.rs\n").expect("exclude");
+        }
+        fs::write(repo.join("src/lib.rs"), "user work\n").expect("write at old name");
+        let (st, refused) = harness
+            .call(
+                Method::POST,
+                &format!("/api/sessions/{sid}/restore"),
+                Some(json!({ "index": 0, "paths": ["moved.rs"] })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::CONFLICT, "ignored={ignored} {refused}");
+        assert_eq!(refused["error"]["code"], "restore_failed");
+        assert_eq!(
+            fs::read_to_string(repo.join("src/lib.rs")).expect("read old name"),
+            "user work\n"
+        );
+        assert!(repo.join("moved.rs").exists(), "ignored={ignored}");
+    }
+}
+
 #[tokio::test]
 async fn checkpoints_restore_handoff_and_review_real_server_journey() {
     let harness = DerivedHarness::start("git-flow").await;

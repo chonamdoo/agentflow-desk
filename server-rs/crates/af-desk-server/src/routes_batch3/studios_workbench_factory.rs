@@ -1039,6 +1039,28 @@ fn split_unified_diff_by_file(raw: &str) -> Vec<(String, String, &str)> {
     chunks
 }
 
+fn numstat_rename_readings(path: &str) -> impl Iterator<Item = (String, String)> {
+    let sides = path.split_once(" => ");
+    let braced = sides.and_then(|(left, right)| {
+        let (prefix, old) = left.rsplit_once('{')?;
+        let (new, suffix) = right.split_once('}')?;
+        let join = |name: &str| {
+            format!("{prefix}{name}{suffix}")
+                .replace("//", "/")
+                .trim_start_matches('/')
+                .to_string()
+        };
+        Some((join(old), join(new)))
+    });
+    let plain = sides.map(|(old, new)| {
+        (
+            old.trim_matches('"').to_string(),
+            new.trim_matches('"').to_string(),
+        )
+    });
+    [braced, plain].into_iter().flatten()
+}
+
 fn parse_numstat_files(raw: &str, diff_text: &str) -> Vec<Value> {
     let patches = split_unified_diff_by_file(diff_text);
     let mut files = Vec::new();
@@ -1048,25 +1070,29 @@ fn parse_numstat_files(raw: &str, diff_text: &str) -> Vec<Value> {
             continue;
         };
         let binary = add.trim() == "-" && del.trim() == "-";
-        let clean_path = path
-            .rsplit_once(" => ")
-            .map(|(_, rhs)| rhs.trim_end_matches('}'))
-            .unwrap_or(path);
-        let matched = patches
-            .iter()
-            .find(|(p, _, _)| p == path || p == clean_path);
+        let renamed = numstat_rename_readings(path).find(|(_, new)| {
+            patches
+                .iter()
+                .any(|(p, _, change)| p == new && *change == "rename")
+        });
+        let new_path = renamed.as_ref().map_or(path, |(_, new)| new.as_str());
+        let matched = patches.iter().find(|(p, _, _)| p == new_path);
         let (patch, change) = match matched {
             Some((_, sec, ch)) => (sec.clone(), *ch),
             None => (String::new(), "modify"),
         };
-        files.push(json!({
-            "path": path,
+        let mut file = json!({
+            "path": new_path,
             "change": change,
             "additions": add.parse::<u64>().unwrap_or(0),
             "deletions": del.parse::<u64>().unwrap_or(0),
             "binary": binary,
             "patch": patch
-        }));
+        });
+        if let Some((old, _)) = &renamed {
+            file["previousPath"] = json!(old);
+        }
+        files.push(file);
     }
     files
 }
