@@ -1365,14 +1365,27 @@ impl PermissionMapping for ClaudeAdapter {
     }
 }
 
+fn claude_option_value_at(args: &[String], option: &str) -> Option<usize> {
+    let mut at = 0;
+    while at + 1 < args.len() {
+        if args[at] == option {
+            return Some(at + 1);
+        }
+        let skips_value = matches!(
+            args[at].as_str(),
+            "--append-system-prompt" | "--resume" | "--model" | "--effort"
+        );
+        at += if skips_value { 2 } else { 1 };
+    }
+    None
+}
+
 fn append_claude_allowed_tools(args: &mut Vec<String>, extra_tools: &[String]) {
     if extra_tools.is_empty() {
         return;
     }
-    if let Some(idx) = args.iter().position(|arg| arg == "--allowedTools")
-        && idx + 1 < args.len()
-    {
-        let mut existing: Vec<String> = args[idx + 1]
+    if let Some(at) = claude_option_value_at(args, "--allowedTools") {
+        let mut existing: Vec<String> = args[at]
             .split(',')
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -1383,7 +1396,7 @@ fn append_claude_allowed_tools(args: &mut Vec<String>, extra_tools: &[String]) {
                 existing.push(tool.clone());
             }
         }
-        args[idx + 1] = existing.join(",");
+        args[at] = existing.join(",");
     } else {
         args.push("--allowedTools".to_string());
         args.push(extra_tools.join(","));
@@ -1648,10 +1661,9 @@ impl ClaudeAdapter {
                 allowed_rules.push("WebFetch".to_string());
             }
             if request.permission.profile() == ToolProfile::NoTools
-                && let Some(idx) = args.iter().position(|arg| arg == "--tools")
-                && idx + 1 < args.len()
+                && let Some(at) = claude_option_value_at(&args, "--tools")
             {
-                let mut existing: Vec<String> = args[idx + 1]
+                let mut existing: Vec<String> = args[at]
                     .split(',')
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
@@ -1662,7 +1674,7 @@ impl ClaudeAdapter {
                         existing.push(tool.clone());
                     }
                 }
-                args[idx + 1] = existing.join(",");
+                args[at] = existing.join(",");
             }
             append_claude_allowed_tools(&mut args, &allowed_rules);
         }
@@ -3481,6 +3493,17 @@ mod tests {
             let refused = CliMemory::Unknown.turn_off(&mut same).unwrap_err();
             assert_eq!(refused.code(), "capability_unavailable");
         }
+    }
+
+    #[test]
+    fn an_option_value_that_reads_like_an_option_is_skipped() {
+        let mut args = Vec::new();
+        for flag in ["--append-system-prompt", "--resume", "--model", "--effort"] {
+            args.extend([flag.to_string(), "--tools".to_string()]);
+        }
+        assert_eq!(super::claude_option_value_at(&args, "--tools"), None);
+        args.extend(["--tools".to_string(), "Read".to_string()]);
+        assert_eq!(super::claude_option_value_at(&args, "--tools"), Some(9));
     }
 
     #[test]
