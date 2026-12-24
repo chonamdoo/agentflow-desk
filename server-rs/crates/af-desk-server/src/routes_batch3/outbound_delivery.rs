@@ -7,8 +7,8 @@ use tokio::time::{Instant, sleep, timeout_at};
 
 use crate::routes_batch3::channels_ops::is_pre_send_certain_failure;
 use crate::routes_batch3::connectors_runtime::{
-    HttpRequestSpec, connector_api_base, extract_external_message_id, require_connector_gate_open,
-    safe_connector_http_request,
+    ConnectorEgress, HttpRequestSpec, connector_api_base, extract_external_message_id,
+    require_connector_gate_open, safe_connector_http_request,
 };
 use crate::routes_batch3::{Batch3Context, messenger_rejection};
 
@@ -43,18 +43,18 @@ impl SendFailure {
     }
 }
 
-async fn request_once(
+pub(super) async fn request_once(
     kind: &str,
     spec: &HttpRequestSpec,
     secrets: &Map<String, Value>,
-    ctx: &Batch3Context<'_>,
+    egress: &impl ConnectorEgress,
 ) -> Result<Value, SendFailure> {
     let resp = safe_connector_http_request(
         spec.method,
         &spec.url,
         &spec.headers,
         spec.body.as_deref(),
-        ctx,
+        egress,
     )
     .await
     .map_err(|fail| SendFailure {

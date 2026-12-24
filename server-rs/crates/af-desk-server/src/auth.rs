@@ -1789,6 +1789,17 @@ mod cds_denied_path_tests {
     }
 
     #[test]
+    fn deleting_a_conversation_is_closed_to_read_only_phones() {
+        let path = "/api/sessions/s-1";
+        assert!(is_cds_denied_path(&Method::DELETE, path, "mobile:readonly"));
+        assert!(!is_cds_denied_path(
+            &Method::DELETE,
+            path,
+            "mobile:standard"
+        ));
+    }
+
+    #[test]
     fn provider_cli_update_is_denied_for_mobile_and_allowed_for_ssh_attach() {
         for provider in ["claude", "codex", "agy"] {
             let path = format!("/api/providers/{provider}/update");
