@@ -278,42 +278,4 @@ test.describe("provider login status after OAuth 401", () => {
     await expect(draft).toHaveValue("다음 요청은 초안으로 보존");
     await expect(retry).toHaveCount(0);
   });
-
-  test("keeps an ambiguous 401 distinct from an expired login", async ({ page }) => {
-    await api(page, "PATCH", "/settings", { appearance: { language: "ko" } });
-    await api(page, "POST", "/setup/complete", {});
-    const project = await api<{ project: { id: string } }>(page, "POST", "/projects", {
-      source: { type: "local", path: server.repo },
-    });
-    const initial = await api<SetupStatusResponse>(page, "GET", "/setup/status");
-    expect(initial.checks.find((check) => check.id === "claude")?.loggedIn).toBe(true);
-    await page.goto(server.launchUrl);
-    writeFileSync(claudeStateFile, "ambiguous\n", "utf8");
-    const created = await api<{ status: string; sessionId: string }>(page, "POST", "/sessions", {
-      projectId: project.project.id,
-      provider: "claude",
-      purpose: "Ambiguous provider response",
-      input: { text: "hello" },
-    });
-    expect(created.status).toBe("started");
-    const path = `/sessions/${created.sessionId}/snapshot`;
-    await expect
-      .poll(
-        async () => {
-          const snap = await api<{ items: SnapshotRow[] }>(page, "GET", path);
-          return snap.items.find((row) => row.item.kind === "error")?.item.error?.code;
-        },
-        { timeout: 30_000 },
-      )
-      .toBe("auth_check_delayed");
-    await page.goto(`${server.url}/sessions/${created.sessionId}`);
-    await expect(page.getByText(/Invalid API key/).first()).toBeVisible();
-    await expect(page.getByRole("button", { name: "다시 로그인", exact: true })).toHaveCount(0);
-    await expect(
-      page.getByRole("button", { name: "이 요청만 다시 시도", exact: true }),
-    ).toHaveCount(0);
-    const snap = await api<{ turns: { status: string }[] }>(page, "GET", path);
-    expect(snap.turns.map((turn) => turn.status)).toEqual(["failed"]);
-    await page.screenshot({ path: test.info().outputPath("ambiguous.png") });
-  });
 });

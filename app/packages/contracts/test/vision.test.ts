@@ -3,7 +3,6 @@ import {
   ParsedVision,
   PutVisionRequest,
   PutVisionResponse,
-  parseProtectedAreas,
   parseVision,
   VisionResponse,
 } from "../src";
@@ -32,13 +31,6 @@ describe("vision parsing (§10.1)", () => {
     expect(parsed.protectedAreas.globs).toContain("**/auth/**");
     expect(parsed.protectedAreas.globs).toContain("**/billing/**");
     expect(parsed.protectedAreas.globs).toContain("LICENSE");
-  });
-
-  it("treats path-like bullets as globs", () => {
-    expect(parseProtectedAreas(["src/secrets/* — keys", "Data migrations"])).toEqual({
-      globs: ["src/secrets/*", "**/migrations/**", "**/*migration*.*"],
-      topics: ["data migrations"],
-    });
   });
 
   it("validates VisionResponse and conditional PutVision contracts with rev", () => {

@@ -1464,6 +1464,9 @@ pub async fn try_handle_batch2(
     if trimmed == "/projects/empty" && *method == Method::POST {
         return Some(empty_project::create(ctx).await);
     }
+    if let Some(resp) = crate::completion_checks::handle(method, trimmed, ctx).await {
+        return Some(resp);
+    }
     if trimmed == "/projects"
         || trimmed.starts_with("/projects/")
             && !trimmed.contains("/automations")

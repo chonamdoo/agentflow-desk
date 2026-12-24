@@ -1342,6 +1342,7 @@ async fn dispatch_session_turn_action_locked(
             }
         }
         sync_db_events_and_notify(env.db, env.realtime).await;
+        crate::completion_checks::abort_running_checks_if_stopped(env.db, env.state).await;
         if action == "compact" && stopped_a_turn {
             crate::session_runner::drain_next_queued_turn(
                 env.db,
@@ -2974,18 +2975,29 @@ pub async fn handle(
             .ok()
             .map(|()| ctx.actor.to_owned());
         let headroom_data_dir = ctx.data_dir.to_path_buf();
+        let checks_enabled = crate::completion_checks::is_feature_enabled(ctx.state);
         let created_res = run_db(ctx.db, move |db| {
             if let Some(applied) = &applied_headroom {
                 applied.verify_on_db(db, &headroom_data_dir, chrono::Utc::now())?;
             }
-            db.create_checked_session(
+            let start = db.create_checked_session(
                 &resolved,
                 create_initiator,
                 &original_start,
                 owner.as_deref(),
                 create_force.as_ref(),
                 has_initial_turn,
-            )
+            )?;
+            let CheckedStart::Created(session, seq) = start else {
+                return Ok(start);
+            };
+            let shown = crate::completion_checks::show_approved_commands_on_db(
+                db,
+                checks_enabled,
+                &headroom_data_dir,
+                *session,
+            );
+            Ok(CheckedStart::Created(Box::new(shown), seq))
         })
         .await;
         let (mut session, mut seq) = match created_res {
@@ -3173,6 +3185,10 @@ pub async fn handle(
         }
         let sub = parts.next();
 
+        if sub.is_none() && *method == Method::DELETE {
+            return Some(super::session_delete::handle_delete_session(ctx, sid).await);
+        }
+
         if sub == Some("chat-models") && *method == Method::GET {
             let accounts = run_db(ctx.db, move |db| {
                 db.get_session(&sid)?.validate_wire_role()?;
@@ -3301,6 +3317,7 @@ pub async fn handle(
             let disabled = read_disabled_providers(ctx.data_dir);
             let data_dir_patch = ctx.data_dir.to_path_buf();
             let patch_actor_grant = crate::policy_shadow::elevation_grant_for_actor(ctx.actor);
+            let checks_enabled = crate::completion_checks::is_feature_enabled(ctx.state);
             let res = run_db(ctx.db, move |db| {
                 let current = db.get_session(&sid)?;
                 current.validate_wire_role()?;
@@ -3446,6 +3463,12 @@ pub async fn handle(
                         _ => Ok(()),
                     },
                 )?;
+                session = crate::completion_checks::show_approved_commands_on_db(
+                    db,
+                    checks_enabled,
+                    &data_dir_patch,
+                    session,
+                );
                 registry.session(&mut session);
                 Ok(session)
             })
@@ -3732,6 +3755,7 @@ pub async fn handle(
                     );
                 crate::policy_shadow::strip_client_policy_start_meta(&mut body);
                 af_desk_db::settings::canonicalize_requested_autonomy(&mut body);
+                let checks_enabled = crate::completion_checks::is_feature_enabled(ctx.state);
                 let res = run_db(ctx.db, move |db| {
                     let source = db.get_session(&sid)?;
                     source.validate_wire_role()?;
@@ -3794,11 +3818,17 @@ pub async fn handle(
                         return Err(agy_ro_conflict_err());
                     }
                     let registry = session_registry(db, &source)?;
-                    let (mut session, seq) = db.fork_session(
+                    let (session, seq) = db.fork_session(
                         &sid,
                         &resolved,
                         af_desk_db::UsageInitiatorKind::from_grant(fork_actor_grant),
                     )?;
+                    let mut session = crate::completion_checks::show_approved_commands_on_db(
+                        db,
+                        checks_enabled,
+                        &data_dir,
+                        session,
+                    );
                     registry.session(&mut session);
                     Ok((session, seq))
                 })
@@ -3874,12 +3904,20 @@ pub async fn handle(
                     false
                 };
                 let sid_c = sid.clone();
+                let data_dir_archive = ctx.data_dir.to_path_buf();
+                let checks_enabled = crate::completion_checks::is_feature_enabled(ctx.state);
                 let res = run_db(ctx.db, move |db| {
                     let had_open_turn = archive && db.has_active_session_turn(&sid_c)?;
                     if archive {
                         crate::policy_shadow::clear_queued_turn_provenance_db(db, &sid_c);
                     }
                     let (session, seq) = db.set_session_archived(&sid_c, archive)?;
+                    let session = crate::completion_checks::show_approved_commands_on_db(
+                        db,
+                        checks_enabled,
+                        &data_dir_archive,
+                        session,
+                    );
                     let approved_repo = session
                         .project_id
                         .as_deref()
@@ -3922,6 +3960,10 @@ pub async fn handle(
                         return Some(db_error_response(err, &b1));
                     }
                 };
+                if archive {
+                    crate::completion_checks::abort_running_checks_if_stopped(ctx.db, ctx.state)
+                        .await;
+                }
                 let worktree_result = match worktree {
                     ArchivedWorktree::None => WorktreeRemovalOutcome::none(),
                     ArchivedWorktree::Skipped { reason, message } => {
@@ -4673,6 +4715,7 @@ async fn handle_session_side_chat(ctx: &Batch3Context<'_>, sid: String) -> Respo
     let turn_id_for_create = turn_id_ref.clone();
     let side_actor_grant = crate::policy_shadow::elevation_grant_for_actor(ctx.actor);
     let provider_update_side = Arc::clone(&ctx.state.provider_update);
+    let checks_enabled = crate::completion_checks::is_feature_enabled(ctx.state);
     let create_res = run_db(ctx.db, move |db| {
         let source = db.get_session(&sid_create)?;
         source.validate_wire_role()?;
@@ -4736,6 +4779,12 @@ async fn handle_session_side_chat(ctx: &Batch3Context<'_>, sid: String) -> Respo
             &Value::Object(req_body),
             af_desk_db::UsageInitiatorKind::from_grant(side_actor_grant),
         )?;
+        let session = crate::completion_checks::show_approved_commands_on_db(
+            db,
+            checks_enabled,
+            &data_dir_side,
+            session,
+        );
         Ok((session, seq, registry))
     })
     .await;

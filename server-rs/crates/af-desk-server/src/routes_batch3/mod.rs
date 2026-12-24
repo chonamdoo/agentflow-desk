@@ -23,6 +23,7 @@ pub(crate) mod qa_evidence_contract;
 pub mod qa_summary_turn;
 mod queued_turns;
 pub mod room_summary;
+pub(crate) mod session_delete;
 pub mod sessions_inbox_orch;
 pub mod studios_smalls;
 pub mod studios_workbench_factory;
@@ -168,6 +169,7 @@ pub struct Batch3State {
     pub limit_resume_notify: Arc<tokio::sync::Notify>,
     pub webhook_wake_notify: Arc<tokio::sync::Notify>,
     pub webhook_rate_limiter: Arc<crate::workflow_runtime::WebhookRateLimiter>,
+    pub completion_checks: crate::completion_checks::CompletionCheckRuntime,
     #[cfg(any(test, feature = "test-support"))]
     pub test_workflow_step_runner:
         Mutex<Option<Arc<dyn crate::workflow_runtime::WorkflowStepRunner>>>,
