@@ -17,7 +17,7 @@ pub enum DirectApiRuntime {
 }
 
 impl DirectApiRuntime {
-    pub(crate) fn from_harness(raw: &str) -> Option<Self> {
+    pub fn from_harness(raw: &str) -> Option<Self> {
         match af_desk_db::direct_api_binding::canonical_direct_api_harness(raw)? {
             "anthropic-messages" => Some(Self::AnthropicMessages),
             "openai-responses" => Some(Self::OpenaiResponses),
@@ -26,7 +26,7 @@ impl DirectApiRuntime {
         }
     }
 
-    pub(crate) fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::AnthropicMessages => "anthropic-messages",
             Self::OpenaiResponses => "openai-responses",
@@ -246,7 +246,7 @@ impl DirectApiErrorDetails for DirectApiError {
 }
 
 impl DirectApiError {
-    pub(crate) fn new(code: &'static str, http_status: u16, message: impl Into<String>) -> Self {
+    pub fn new(code: &'static str, http_status: u16, message: impl Into<String>) -> Self {
         Self {
             code,
             http_status,

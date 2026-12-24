@@ -8,7 +8,7 @@ use serde_json::Value;
 
 use crate::http_primitives::run_db;
 
-pub(crate) fn class_b_off() -> bool {
+pub fn class_b_off() -> bool {
     std::env::var("AFDESK_B_OFF").is_ok_and(|value| value.trim() == "1")
 }
 
@@ -28,7 +28,7 @@ fn raw_proposal_mode_is_non_draft(data_dir: &Path) -> bool {
     mode_val.as_str() != Some(SELF_IMPROVEMENT_PROPOSAL_MODE_DRAFT_ONLY)
 }
 
-pub(crate) fn loop_settings(
+pub fn loop_settings(
     data_dir: &Path,
 ) -> Result<SelfImprovementSettingsData, (&'static str, &'static str)> {
     if raw_proposal_mode_is_non_draft(data_dir) {
@@ -53,7 +53,7 @@ pub(crate) fn loop_settings(
     Ok(settings)
 }
 
-pub(crate) async fn project_learnings(
+pub async fn project_learnings(
     db: &std::sync::Arc<af_desk_db::DeskDb>,
     data_dir: &Path,
     project_id: &str,

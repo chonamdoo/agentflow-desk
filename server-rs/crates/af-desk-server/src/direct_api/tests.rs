@@ -33,7 +33,7 @@ use super::types::{
 };
 
 impl Fixture {
-    fn new(label: &str, runtime: DirectApiRuntime, cap_micro_usd: i64) -> Self {
+    pub fn new(label: &str, runtime: DirectApiRuntime, cap_micro_usd: i64) -> Self {
         Self::new_with_migrations(
             label,
             runtime,

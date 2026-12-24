@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-use crate::turn_files::FileEvidence;
+pub use crate::turn_files::FileEvidence;
 
 const DEFAULT_TURN_TIMEOUT_SECS: u64 = 3600;
 const DEFAULT_PGID_REAP_GRACE: Duration = Duration::from_secs(2);
@@ -155,7 +155,7 @@ pub(crate) struct CliTurnError {
 }
 
 impl CliTurnError {
-    pub(crate) fn new(code: &'static str, message: impl Into<String>) -> Self {
+    pub fn new(code: &'static str, message: impl Into<String>) -> Self {
         Self {
             code,
             message: message.into(),

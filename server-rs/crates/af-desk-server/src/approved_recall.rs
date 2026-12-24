@@ -25,7 +25,7 @@ use crate::conversation_recall::{
 use crate::features::read_api::registry::Registry;
 use crate::http_primitives::run_db;
 use crate::http_primitives::{RouteRequest, SCOPE_MOBILE_READONLY, SCOPE_QA_NODE};
-use crate::recall_scope::recall_error;
+pub use crate::recall_scope::recall_error;
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 
 const DIRECT_OWNER_BLOCKING_KEYS: &[&str] = &[
@@ -253,7 +253,7 @@ fn plan_new_session_recall_gated(
     }
 }
 
-fn session_in_scope(db: &DeskDb, scope: &RecallProjectScope, session_id: &str) -> bool {
+pub fn session_in_scope(db: &DeskDb, scope: &RecallProjectScope, session_id: &str) -> bool {
     if matches!(scope, RecallProjectScope::Unrestricted) {
         return true;
     }

@@ -35,7 +35,7 @@ fn signal_process_target(target: &str, signal: &str) -> bool {
 }
 
 #[cfg(unix)]
-pub(crate) fn signal_process_group(pgid: u32, signal: &str) -> bool {
+pub fn signal_process_group(pgid: u32, signal: &str) -> bool {
     if !is_safe_child_pgid(pgid) {
         return false;
     }
@@ -44,7 +44,7 @@ pub(crate) fn signal_process_group(pgid: u32, signal: &str) -> bool {
 }
 
 #[cfg(unix)]
-pub(crate) fn signal_process(pid: u32, signal: &str) -> bool {
+pub fn signal_process(pid: u32, signal: &str) -> bool {
     if !is_safe_child_pgid(pid) {
         return false;
     }
@@ -53,7 +53,7 @@ pub(crate) fn signal_process(pid: u32, signal: &str) -> bool {
 }
 
 #[cfg(unix)]
-pub(crate) fn is_process_group_alive(pgid: u32) -> bool {
+pub fn is_process_group_alive(pgid: u32) -> bool {
     if !is_safe_child_pgid(pgid) {
         return false;
     }
@@ -114,7 +114,7 @@ fn finish_reap_process_group_blocking(pgid: u32, grace: Duration) {
 }
 
 #[cfg(unix)]
-pub(crate) async fn reap_process_group_async(pgid: u32, grace: Duration) {
+pub async fn reap_process_group_async(pgid: u32, grace: Duration) {
     if !is_safe_child_pgid(pgid) || !is_process_group_alive(pgid) {
         return;
     }
@@ -122,7 +122,7 @@ pub(crate) async fn reap_process_group_async(pgid: u32, grace: Duration) {
     finish_reap_process_group_async(pgid, grace).await;
 }
 
-pub(crate) async fn reap_child_process_group(pgid: Option<u32>, grace: Duration) {
+pub async fn reap_child_process_group(pgid: Option<u32>, grace: Duration) {
     #[cfg(unix)]
     if let Some(pgid) = pgid {
         reap_process_group_async(pgid, grace).await;
@@ -131,20 +131,20 @@ pub(crate) async fn reap_child_process_group(pgid: Option<u32>, grace: Duration)
     let _ = (pgid, grace);
 }
 
-pub(crate) struct ProcessGroupGuard {
+pub struct ProcessGroupGuard {
     pgid: Option<u32>,
     grace: Duration,
 }
 
 impl ProcessGroupGuard {
-    pub(crate) fn new(pgid: Option<u32>, grace: Duration) -> Self {
+    pub fn new(pgid: Option<u32>, grace: Duration) -> Self {
         Self {
             pgid: pgid.filter(|&id| is_safe_child_pgid(id)),
             grace,
         }
     }
 
-    pub(crate) fn disarm(&mut self) {
+    pub fn disarm(&mut self) {
         self.pgid = None;
     }
 }

@@ -9,7 +9,7 @@ use tokio::time::Instant;
 
 use super::{WorktreeRemovalOutcome, git_stdout, kept_while_git_runs, outcome_from_claim_error};
 use crate::factory::github_gh::{GhCli, PullRequestHead};
-use crate::factory::loop_task::{parse_github_remote_url, resolve_project_repo};
+pub use crate::factory::loop_task::{parse_github_remote_url, resolve_project_repo};
 use crate::factory::ports::{PortError, RepoRef};
 use crate::http_primitives::run_db;
 

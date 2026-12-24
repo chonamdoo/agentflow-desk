@@ -37,7 +37,7 @@ pub(crate) enum NormalizedTodoStatus {
 }
 
 impl NormalizedTodoStatus {
-    pub(crate) const fn as_str(self) -> &'static str {
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::Pending => "pending",
             Self::InProgress => "in_progress",
@@ -56,7 +56,7 @@ pub(crate) enum NormalizedItemStatus {
 }
 
 impl NormalizedItemStatus {
-    pub(crate) const fn as_str(self) -> &'static str {
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::InProgress => "in_progress",
             Self::Completed => "completed",
@@ -104,7 +104,7 @@ pub(crate) struct NormalizedSubagentStats {
 }
 
 impl NormalizedSubagentStats {
-    pub(crate) fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.total_tokens.is_none() && self.tool_uses.is_none() && self.duration_ms.is_none()
     }
 
@@ -178,8 +178,8 @@ pub(crate) struct LiveProgressParser {
 }
 
 impl LiveProgressParser {
-    #[cfg(test)]
-    pub(crate) fn new(dialect: StreamDialect) -> Self {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn new(dialect: StreamDialect) -> Self {
         Self::new_with_initial_todos(dialect, Vec::new())
     }
 

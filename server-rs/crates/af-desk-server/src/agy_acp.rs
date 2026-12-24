@@ -35,7 +35,7 @@ use crate::cli_turn_types::{
     pgid_reap_grace_duration, turn_timeout_duration,
 };
 use crate::providers::agy_usage_probe::AgyProvenanceUsageCache;
-use crate::providers::drivers::{ProcessGroupGuard, reap_child_process_group};
+pub use crate::providers::drivers::{ProcessGroupGuard, reap_child_process_group};
 use crate::providers::drivers::{append_capped_chunk, finalize_capped_stream_bytes};
 use crate::providers::{
     ExternalMcpAttachment, ProviderError, ReadOnlyMcpAttachment, SessionWorkItemsMcpAttachment,
@@ -1925,7 +1925,7 @@ struct RoutingAttachment {
 }
 
 impl RoutingAttachment {
-    fn new(server: &RoutingMcpServer) -> Self {
+    pub fn new(server: &RoutingMcpServer) -> Self {
         Self {
             server_entry: server.acp_server_entry(),
             control_tools: server.control_tool_names(),
@@ -2004,7 +2004,7 @@ struct TurnState<F> {
 }
 
 impl<F: FnMut(CliProgressSignal)> TurnState<F> {
-    fn new(
+    pub fn new(
         tool_profile: ToolProfile,
         sink: UsageSnapshotSink,
         heartbeat_interval: Duration,
@@ -2816,7 +2816,7 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
         error
     }
 
-    fn finish(self, stop_reason: &str) -> Result<ProviderCliOutput, CliTurnError> {
+    pub fn finish(self, stop_reason: &str) -> Result<ProviderCliOutput, CliTurnError> {
         match stop_reason {
             "refusal" => Err(self.attach_usage(CliTurnError::new(
                 "refusal",
@@ -2960,7 +2960,7 @@ struct AcpConnection<W, R> {
 }
 
 impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> AcpConnection<W, R> {
-    fn new(writer: W, reader: R, heartbeat_interval: Duration) -> Self {
+    pub fn new(writer: W, reader: R, heartbeat_interval: Duration) -> Self {
         let effective = heartbeat_interval.max(MIN_PROGRESS_HEARTBEAT_INTERVAL);
         let mut heartbeat =
             tokio::time::interval_at(tokio::time::Instant::now() + effective, effective);

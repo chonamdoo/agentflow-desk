@@ -150,7 +150,7 @@ pub(crate) fn agy_pm_sandbox_support_for_opt_in_with(
     }
 }
 
-pub(crate) fn agy_pm_sandbox_support_for_opt_in(opted_in: Option<bool>) -> AgyPmSandboxSupport {
+pub fn agy_pm_sandbox_support_for_opt_in(opted_in: Option<bool>) -> AgyPmSandboxSupport {
     let env_raw = std::env::var(AGY_PM_SANDBOX_OPT_IN_ENV).ok();
     agy_pm_sandbox_support_for_opt_in_with(opted_in, env_raw.as_deref())
 }

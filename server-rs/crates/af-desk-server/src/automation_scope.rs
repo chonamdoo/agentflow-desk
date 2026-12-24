@@ -8,7 +8,7 @@ pub fn jstr<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
         .filter(|s| !s.is_empty())
 }
 
-pub(crate) fn target_project_id(target: &Value) -> Option<&str> {
+pub fn target_project_id(target: &Value) -> Option<&str> {
     target
         .get("projectId")
         .or_else(|| target.get("project_id"))
@@ -17,7 +17,7 @@ pub(crate) fn target_project_id(target: &Value) -> Option<&str> {
         .filter(|s| !s.is_empty())
 }
 
-pub(crate) fn is_bot_targeted_automation(target: &Value) -> bool {
+pub fn is_bot_targeted_automation(target: &Value) -> bool {
     target
         .get("botId")
         .or_else(|| target.get("bot_id"))
@@ -26,7 +26,7 @@ pub(crate) fn is_bot_targeted_automation(target: &Value) -> bool {
         .is_some_and(|s| !s.is_empty())
 }
 
-pub(crate) fn resolve_effective_project_id(
+pub fn resolve_effective_project_id(
     db: &DeskDb,
     auto: &AutomationRecord,
     explicit: Option<&str>,
@@ -43,6 +43,6 @@ pub(crate) fn resolve_effective_project_id(
         })
 }
 
-pub(crate) fn runs_in_every_project(target: &Value) -> bool {
+pub fn runs_in_every_project(target: &Value) -> bool {
     target_project_id(target).is_none() && !is_bot_targeted_automation(target)
 }

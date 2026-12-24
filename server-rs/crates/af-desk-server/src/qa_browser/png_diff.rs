@@ -348,7 +348,7 @@ struct BitReader<'a> {
 }
 
 impl<'a> BitReader<'a> {
-    fn new(data: &'a [u8]) -> Self {
+    pub fn new(data: &'a [u8]) -> Self {
         Self {
             data,
             byte_pos: 0,
@@ -807,7 +807,7 @@ mod tests {
     }
 
     impl BitWriter {
-        fn new() -> Self {
+        pub fn new() -> Self {
             Self {
                 bytes: Vec::new(),
                 cur: 0,
@@ -841,7 +841,7 @@ mod tests {
             }
         }
 
-        fn finish(mut self) -> Vec<u8> {
+        pub fn finish(mut self) -> Vec<u8> {
             if self.used > 0 {
                 self.bytes.push(self.cur);
             }

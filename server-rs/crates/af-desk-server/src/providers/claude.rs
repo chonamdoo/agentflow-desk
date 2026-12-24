@@ -3626,7 +3626,7 @@ mod tests {
     }
 
     impl DowngradeFixture {
-        fn new(label: &str) -> Self {
+        pub fn new(label: &str) -> Self {
             let fixture = Self {
                 account: format!("acc-1439-{label}-{}", uuid::Uuid::new_v4()),
                 cli: std::path::PathBuf::from(format!("/nonexistent/af-1439-{label}-claude")),

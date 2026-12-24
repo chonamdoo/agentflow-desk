@@ -107,25 +107,25 @@ pub fn build_claude_control_response(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum StopTaskWireOutcome {
+pub enum StopTaskWireOutcome {
     Success,
     Error,
     Disconnected,
 }
 
-pub(crate) struct ClaudeStopTaskCommand {
-    pub(crate) request_id: String,
-    pub(crate) task_id: String,
-    pub(crate) response_timeout: Duration,
-    pub(crate) reply_tx: oneshot::Sender<StopTaskWireOutcome>,
+pub struct ClaudeStopTaskCommand {
+    pub request_id: String,
+    pub task_id: String,
+    pub response_timeout: Duration,
+    pub reply_tx: oneshot::Sender<StopTaskWireOutcome>,
 }
 
-pub(crate) struct ClaudeControlChannelReceiver {
-    pub(crate) cmd_rx: mpsc::Receiver<ClaudeStopTaskCommand>,
-    pub(crate) stdin_alive: Arc<AtomicBool>,
+pub struct ClaudeControlChannelReceiver {
+    pub cmd_rx: mpsc::Receiver<ClaudeStopTaskCommand>,
+    pub stdin_alive: Arc<AtomicBool>,
 }
 
-pub(crate) fn build_claude_stop_task_request(request_id: &str, task_id: &str) -> String {
+pub fn build_claude_stop_task_request(request_id: &str, task_id: &str) -> String {
     json!({
         "type": "control_request",
         "request_id": request_id,
@@ -137,7 +137,7 @@ pub(crate) fn build_claude_stop_task_request(request_id: &str, task_id: &str) ->
     .to_string()
 }
 
-pub(crate) fn parse_claude_control_response(val: &Value) -> Option<(&str, StopTaskWireOutcome)> {
+pub fn parse_claude_control_response(val: &Value) -> Option<(&str, StopTaskWireOutcome)> {
     if val.get("type").and_then(Value::as_str) != Some("control_response") {
         return None;
     }

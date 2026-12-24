@@ -360,7 +360,7 @@ struct ActiveUpdateSlotGuard {
 }
 
 impl ActiveUpdateSlotGuard {
-    fn new(
+    pub fn new(
         manager: Arc<ProviderUpdateManager>,
         provider: SupportedProvider,
         executable_key: Option<PathBuf>,

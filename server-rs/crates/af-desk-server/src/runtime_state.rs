@@ -193,7 +193,7 @@ impl BotRuntimeState {
         count
     }
 
-    pub(crate) fn new(env: Arc<ExecEnvState>) -> Self {
+    pub fn new(env: Arc<ExecEnvState>) -> Self {
         let room_devices: Weak<dyn RoomDeviceRoster> = Weak::<NoRoomDevices>::new();
         Self {
             env,

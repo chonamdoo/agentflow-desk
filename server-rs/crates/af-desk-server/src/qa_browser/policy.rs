@@ -6,7 +6,7 @@ use super::{QaError, QaResult};
 
 pub const PNG_MAGIC: &[u8] = b"\x89PNG\r\n\x1a\n";
 
-pub(super) fn browser_url(raw: &str) -> QaResult<Url> {
+pub fn browser_url(raw: &str) -> QaResult<Url> {
     let (scheme, rest) = raw
         .split_once("://")
         .ok_or_else(|| QaError::invalid("Expected an HTTP or HTTPS URL"))?;
@@ -59,7 +59,7 @@ pub(super) fn allowed_ip(ip: IpAddr) -> bool {
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct Viewport {
+pub struct Viewport {
     pub name: &'static str,
     pub width: u32,
     pub height: u32,

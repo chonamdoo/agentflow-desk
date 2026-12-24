@@ -199,7 +199,7 @@ pub(crate) struct WorkbenchSessionSlot {
 }
 
 impl WorkbenchSessionSlot {
-    fn new() -> Self {
+    pub fn new() -> Self {
         let (broadcast, _) = broadcast::channel(64);
         Self {
             running: Mutex::new(None),

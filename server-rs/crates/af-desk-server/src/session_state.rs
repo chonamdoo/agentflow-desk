@@ -54,7 +54,7 @@ pub struct SessionRuntimeState {
 }
 
 impl SessionRuntimeState {
-    pub(crate) fn new(bot: Arc<BotRuntimeState>) -> Self {
+    pub fn new(bot: Arc<BotRuntimeState>) -> Self {
         Self {
             env: Arc::clone(&bot.env),
             bot,

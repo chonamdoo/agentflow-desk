@@ -47,7 +47,7 @@ fn parse_env_opt_in_flag(raw: Option<&str>) -> bool {
     raw.map(str::trim) == Some("1")
 }
 
-pub(crate) fn is_lsp_class_b_off() -> bool {
+pub fn is_lsp_class_b_off() -> bool {
     crate::mcp_schema_compat::is_class_b_off_value(
         std::env::var(crate::mcp_schema_compat::CLASS_B_OFF_ENV)
             .ok()
@@ -55,7 +55,7 @@ pub(crate) fn is_lsp_class_b_off() -> bool {
     )
 }
 
-pub(crate) fn is_lsp_off_flag() -> bool {
+pub fn is_lsp_off_flag() -> bool {
     parse_env_opt_in_flag(std::env::var("AFDESK_LSP_OFF").ok().as_deref())
 }
 
@@ -63,9 +63,9 @@ fn is_lsp_env_disabled() -> bool {
     is_lsp_class_b_off() || is_lsp_off_flag()
 }
 
-pub(crate) const MULTI_ACCOUNT_LOGIN_PREREQUISITES_VERIFIED: bool = true;
+pub const MULTI_ACCOUNT_LOGIN_PREREQUISITES_VERIFIED: bool = true;
 
-pub(crate) fn resolve_explicit_bool_setting(
+pub fn resolve_explicit_bool_setting(
     data_dir: Option<&std::path::Path>,
     settings: Option<&serde_json::Value>,
     pointer: &str,
@@ -119,7 +119,7 @@ pub(crate) fn lsp_capability_state_for(
     State::Available
 }
 
-pub(crate) fn lsp_opt_in_enabled(
+pub fn lsp_opt_in_enabled(
     data_dir: Option<&std::path::Path>,
     settings: Option<&serde_json::Value>,
 ) -> bool {
@@ -137,7 +137,7 @@ pub(crate) fn lsp_bridge_opt_in_enabled(
     }
 }
 
-pub(crate) fn lsp_direct_download_status(
+pub fn lsp_direct_download_status(
     data_dir: Option<&std::path::Path>,
     settings: Option<&serde_json::Value>,
     runtime_disabled: bool,
@@ -192,7 +192,7 @@ pub(crate) fn lsp_direct_download_status(
 
 pub(crate) const CLAUDE_LIVE_PREFLIGHT_ENV: &str = "AFDESK_CLAUDE_LIVE_PREFLIGHT";
 
-pub(crate) fn claude_force_live_preflight_status(
+pub fn claude_force_live_preflight_status(
     data_dir: Option<&std::path::Path>,
     settings: Option<&serde_json::Value>,
 ) -> af_protocol::feature_discovery::FeatureSettingStatus {
@@ -210,7 +210,7 @@ pub(crate) fn claude_force_live_preflight_status(
     }
 }
 
-pub(crate) fn lsp_bridge_state_for_turn(
+pub fn lsp_bridge_state_for_turn(
     data_dir: Option<&std::path::Path>,
     settings: Option<&serde_json::Value>,
     runtime_disabled: bool,
@@ -237,7 +237,7 @@ fn lsp_bridge_state(probe: &ProbeCtx<'_>) -> State {
 
 const REGRESSION_WATCH_BUILT: State = State::Unavailable(Reason::Disabled);
 
-pub(crate) fn regression_watch_state_for(built: State, class_b_off: bool) -> State {
+pub fn regression_watch_state_for(built: State, class_b_off: bool) -> State {
     if class_b_off {
         State::Unavailable(Reason::Disabled)
     } else {
@@ -245,7 +245,7 @@ pub(crate) fn regression_watch_state_for(built: State, class_b_off: bool) -> Sta
     }
 }
 
-pub(crate) fn regression_watch_state() -> State {
+pub fn regression_watch_state() -> State {
     regression_watch_state_for(
         REGRESSION_WATCH_BUILT,
         crate::mcp_schema_compat::is_class_b_off(),
@@ -572,7 +572,7 @@ fn google_generate_content_state(probe: &ProbeCtx<'_>) -> State {
     direct_api_state(probe, "google-generate-content")
 }
 
-fn personal_reply_style_state(probe: &ProbeCtx<'_>) -> State {
+pub fn personal_reply_style_state(probe: &ProbeCtx<'_>) -> State {
     probe.personal_reply_style_state()
 }
 
@@ -590,7 +590,7 @@ pub(crate) fn resolve_multi_account_login_with(
     }
 }
 
-pub(crate) fn is_multi_account_login_available(
+pub fn is_multi_account_login_available(
     settings: Option<&serde_json::Value>,
     data_dir: Option<&std::path::Path>,
 ) -> bool {

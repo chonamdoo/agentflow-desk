@@ -1625,7 +1625,7 @@ async fn personal_assist_http(
 #[tokio::test]
 async fn personal_access_http_signal_rejected_before_body_without_writes() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    use tokio::time::{Duration, timeout};
+    pub use tokio::time::{Duration, timeout};
     let (db, b2, owner) = setup();
     let phone = pair(&b2, "mobile:standard");
     assert!(owner.decision(&phone.session_id, Some(true)).unwrap());

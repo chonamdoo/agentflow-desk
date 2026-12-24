@@ -1343,7 +1343,7 @@ enum RetryMode {
 }
 
 impl RetryMode {
-    fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::Rereview => "rereview",
             Self::Rebuild => "rebuild",

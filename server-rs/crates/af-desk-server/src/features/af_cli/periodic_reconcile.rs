@@ -24,7 +24,7 @@ pub(crate) struct PeriodicReconcile {
 }
 
 impl PeriodicReconcile {
-    pub(crate) fn new(
+    pub fn new(
         data_dir: PathBuf,
         publish_credential: Option<Arc<PublishCredentialHandle>>,
     ) -> Self {
@@ -111,7 +111,7 @@ mod tests {
     }
 
     impl FakeAf {
-        fn new(tag: &str, reconcile_body: &str) -> Self {
+        pub fn new(tag: &str, reconcile_body: &str) -> Self {
             let dir =
                 std::env::temp_dir().join(format!("af-reconcile-{tag}-{}", uuid::Uuid::new_v4()));
             fs::create_dir_all(&dir).expect("mkdir");

@@ -280,7 +280,7 @@ impl TargetAddress {
 pub(super) struct PrivateDirectory(Option<PathBuf>);
 
 impl PrivateDirectory {
-    pub(super) fn create(path: PathBuf) -> io::Result<Self> {
+    pub fn create(path: PathBuf) -> io::Result<Self> {
         create_private_dir(&path)?;
         Ok(Self(Some(path)))
     }

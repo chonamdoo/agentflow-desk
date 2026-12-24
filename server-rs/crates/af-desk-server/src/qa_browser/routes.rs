@@ -10,7 +10,7 @@ use super::mobile::{
     IOS_FRAMESTATS_BLOCKED_REASON, IOS_HIERARCHY_BLOCKED_REASON, Platform, ScrollDirection,
     UiSelector,
 };
-use super::policy::{Viewport, browser_url};
+pub use super::policy::{Viewport, browser_url};
 use super::session::{Assertions, Input, Key, Session};
 use super::{AllowedProjects, QaBrowserManager, QaError, QaResult, SessionHandle};
 use crate::capability_status::{Capability, Reason};
@@ -97,7 +97,7 @@ pub async fn handle(
     Some(response)
 }
 
-async fn create(
+pub async fn create(
     manager: &Arc<QaBrowserManager>,
     allowed: AllowedProjects<'_>,
     body: &[u8],
@@ -376,7 +376,7 @@ impl JsonBody {
             .ok_or_else(|| QaError::invalid(&format!("Missing {key}")))
     }
 
-    fn number(&self, key: &str) -> QaResult<Option<f64>> {
+    pub fn number(&self, key: &str) -> QaResult<Option<f64>> {
         self.optional(key, Value::as_f64)
     }
 

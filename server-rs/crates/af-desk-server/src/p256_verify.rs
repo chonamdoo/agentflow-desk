@@ -44,20 +44,20 @@ pub fn base64_decode(input: &str) -> Result<Vec<u8>, &'static str> {
     Ok(out)
 }
 
-pub(crate) struct DerCursor<'a> {
+pub struct DerCursor<'a> {
     bytes: &'a [u8],
 }
 
 impl<'a> DerCursor<'a> {
-    pub(crate) fn new(bytes: &'a [u8]) -> Self {
+    pub fn new(bytes: &'a [u8]) -> Self {
         Self { bytes }
     }
 
-    pub(crate) fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.bytes.is_empty()
     }
 
-    pub(crate) fn read_tlv(&mut self, expected_tag: u8) -> Result<&'a [u8], &'static str> {
+    pub fn read_tlv(&mut self, expected_tag: u8) -> Result<&'a [u8], &'static str> {
         let (&tag, rest) = self.bytes.split_first().ok_or("unexpected EOF")?;
         if tag != expected_tag {
             return Err("unexpected DER tag");
@@ -90,7 +90,7 @@ impl<'a> DerCursor<'a> {
         Ok(val)
     }
 
-    pub(crate) fn read_positive_int_be(&mut self) -> Result<&'a [u8], &'static str> {
+    pub fn read_positive_int_be(&mut self) -> Result<&'a [u8], &'static str> {
         let raw = self.read_tlv(0x02)?;
         if raw.is_empty() {
             return Err("empty DER integer");
@@ -115,7 +115,7 @@ impl<'a> DerCursor<'a> {
         Ok(stripped)
     }
 
-    pub(crate) fn read_uint_be_allow_zero(&mut self) -> Result<&'a [u8], &'static str> {
+    pub fn read_uint_be_allow_zero(&mut self) -> Result<&'a [u8], &'static str> {
         let raw = self.read_tlv(0x02)?;
         if raw.is_empty() || (raw[0] & 0x80 != 0) {
             return Err("invalid DER unsigned integer");
@@ -131,16 +131,16 @@ impl<'a> DerCursor<'a> {
     }
 }
 
-pub(crate) const OID_EC_PUBLIC_KEY: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01];
-pub(crate) const OID_PRIME256V1: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07];
+pub const OID_EC_PUBLIC_KEY: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01];
+pub const OID_PRIME256V1: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct BigUint {
+pub struct BigUint {
     limbs: Vec<u64>,
 }
 
 impl BigUint {
-    pub(crate) fn from_u64(v: u64) -> Self {
+    pub fn from_u64(v: u64) -> Self {
         if v == 0 {
             Self { limbs: Vec::new() }
         } else {
@@ -148,7 +148,7 @@ impl BigUint {
         }
     }
 
-    pub(crate) fn from_be_bytes(bytes: &[u8]) -> Self {
+    pub fn from_be_bytes(bytes: &[u8]) -> Self {
         let trimmed = bytes
             .iter()
             .position(|&b| b != 0)
@@ -169,7 +169,7 @@ impl BigUint {
         out
     }
 
-    pub(crate) fn to_be_bytes(&self, len: usize) -> Result<Vec<u8>, &'static str> {
+    pub fn to_be_bytes(&self, len: usize) -> Result<Vec<u8>, &'static str> {
         let mut out = vec![0u8; len];
         let mut idx = len;
         for &limb in &self.limbs {
@@ -194,7 +194,7 @@ impl BigUint {
         }
     }
 
-    pub(crate) fn is_zero(&self) -> bool {
+    pub fn is_zero(&self) -> bool {
         self.limbs.is_empty()
     }
 
@@ -225,7 +225,7 @@ impl BigUint {
         Ordering::Equal
     }
 
-    pub(crate) fn cmp_val(&self, other: &Self) -> Ordering {
+    pub fn cmp_val(&self, other: &Self) -> Ordering {
         Self::cmp_slice(&self.limbs, &other.limbs)
     }
 
@@ -279,7 +279,7 @@ impl BigUint {
         }
     }
 
-    pub(crate) fn mod_reduce(&self, m: &Self) -> Self {
+    pub fn mod_reduce(&self, m: &Self) -> Self {
         if self.cmp_val(m) == Ordering::Less {
             return self.clone();
         }
@@ -293,7 +293,7 @@ impl BigUint {
         rem
     }
 
-    pub(crate) fn mod_add(&self, other: &Self, m: &Self) -> Self {
+    pub fn mod_add(&self, other: &Self, m: &Self) -> Self {
         let sum = self.add_val(other);
         if sum.cmp_val(m) != Ordering::Less {
             sum.sub_val(m)
@@ -311,14 +311,14 @@ impl BigUint {
     }
 }
 
-pub(crate) struct MontCtx<'a> {
+pub struct MontCtx<'a> {
     modulus: &'a [u64],
     n0_inv: u64,
     r2: Vec<u64>,
 }
 
 impl<'a> MontCtx<'a> {
-    pub(crate) fn new(m: &'a BigUint) -> Result<Self, &'static str> {
+    pub fn new(m: &'a BigUint) -> Result<Self, &'static str> {
         if m.limbs.is_empty() || m.limbs[0].is_multiple_of(2) {
             return Err("modulus must be odd");
         }
@@ -391,7 +391,7 @@ impl<'a> MontCtx<'a> {
         res
     }
 
-    pub(crate) fn mod_pow(&self, base: &BigUint, exp: &BigUint, modulus: &BigUint) -> BigUint {
+    pub fn mod_pow(&self, base: &BigUint, exp: &BigUint, modulus: &BigUint) -> BigUint {
         let reduced = base.mod_reduce(modulus);
         let k = self.modulus.len();
         let mut base_limbs = reduced.limbs;
@@ -412,7 +412,7 @@ impl<'a> MontCtx<'a> {
         out
     }
 
-    pub(crate) fn mod_mul(&self, a: &BigUint, b: &BigUint) -> BigUint {
+    pub fn mod_mul(&self, a: &BigUint, b: &BigUint) -> BigUint {
         let k = self.modulus.len();
         let mut al = a.limbs.clone();
         let mut bl = b.limbs.clone();
@@ -431,18 +431,18 @@ impl<'a> MontCtx<'a> {
     }
 }
 
-pub(crate) struct P256Curve {
-    pub(crate) p: BigUint,
-    pub(crate) n: BigUint,
+pub struct P256Curve {
+    pub p: BigUint,
+    pub n: BigUint,
     b: BigUint,
-    pub(crate) gx: BigUint,
-    pub(crate) gy: BigUint,
+    pub gx: BigUint,
+    pub gy: BigUint,
     p_minus_2: BigUint,
-    pub(crate) n_minus_2: BigUint,
+    pub n_minus_2: BigUint,
 }
 
 impl P256Curve {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         let p = BigUint::from_be_bytes(&[
             0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
             0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
@@ -597,7 +597,7 @@ impl P256Curve {
         (x3, y3, z3)
     }
 
-    pub(crate) fn scalar_mul(
+    pub fn scalar_mul(
         &self,
         mont_p: &MontCtx<'_>,
         k: &BigUint,
@@ -619,7 +619,7 @@ impl P256Curve {
         acc
     }
 
-    pub(crate) fn to_affine(
+    pub fn to_affine(
         &self,
         mont_p: &MontCtx<'_>,
         pt: &(BigUint, BigUint, BigUint),

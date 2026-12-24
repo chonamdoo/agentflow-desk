@@ -33,10 +33,10 @@ use crate::cli_turn_types::{
 pub(crate) use crate::process_group::is_process_group_alive;
 pub use crate::process_group::is_safe_child_pgid;
 #[cfg(unix)]
-pub(crate) use crate::process_group::reap_process_group_async;
-pub(crate) use crate::process_group::{ProcessGroupGuard, reap_child_process_group};
+pub use crate::process_group::reap_process_group_async;
+pub use crate::process_group::{ProcessGroupGuard, reap_child_process_group};
 #[cfg(unix)]
-use crate::process_group::{signal_process, signal_process_group};
+pub use crate::process_group::{signal_process, signal_process_group};
 use crate::providers::agy::process_agy_auth_records;
 use crate::providers::agy_usage_probe::AgyProvenanceUsageCache;
 use crate::providers::claude::{
@@ -58,7 +58,7 @@ use crate::providers::{
 };
 use crate::runtime_state::ExecEnvState;
 use crate::setup_status::{ProbeRules, probe_executable};
-use crate::turn_files::FileEvidence;
+pub use crate::turn_files::FileEvidence;
 
 const POST_EXIT_PIPE_DRAIN_GRACE: Duration = Duration::from_millis(100);
 const PIPE_READ_CHUNK_BYTES: usize = 8_192;
@@ -82,7 +82,7 @@ struct OfficialStreamIngestor {
 }
 
 impl OfficialStreamIngestor {
-    fn new(dialect: StreamDialect) -> Self {
+    pub fn new(dialect: StreamDialect) -> Self {
         Self {
             dialect,
             claude_saw_result: false,
@@ -467,7 +467,7 @@ pub(crate) struct OneShotControlOptions<'a> {
     pub(crate) interactive_control: Option<&'a ClaudeControlStdioSpec>,
     pub(crate) tool_approval: Option<crate::tool_approvals::TurnToolApprovalContext>,
     pub(crate) live_progress: Option<LiveProgressStreamConfig>,
-    pub(crate) subagent_control: Option<crate::turn_control_wire::ClaudeControlChannelReceiver>,
+    pub subagent_control: Option<crate::turn_control_wire::ClaudeControlChannelReceiver>,
 }
 
 fn extract_codex_resume_token(args: &[String]) -> Option<&str> {
@@ -508,7 +508,7 @@ pub(crate) struct TurnExecutionControl {
     pub(crate) evidence_sink: Option<TurnExecutionEvidenceSink>,
     pub(crate) tool_approval: Option<crate::tool_approvals::TurnToolApprovalContext>,
     pub(crate) live_progress: Option<LiveProgressStreamConfig>,
-    pub(crate) subagent_control: Option<crate::turn_control_wire::ClaudeControlChannelReceiver>,
+    pub subagent_control: Option<crate::turn_control_wire::ClaudeControlChannelReceiver>,
 }
 
 pub(crate) async fn run_turn_with_live_progress<F>(
@@ -1967,7 +1967,7 @@ pub(crate) struct StreamingUsageTracker {
 }
 
 impl StreamingUsageTracker {
-    pub(crate) fn new(dialect: StreamDialect, sink: Option<UsageSnapshotSink>) -> Self {
+    pub fn new(dialect: StreamDialect, sink: Option<UsageSnapshotSink>) -> Self {
         Self::new_with_initial_todos(dialect, sink, Vec::new())
     }
 
@@ -2410,7 +2410,7 @@ impl StreamingUsageTracker {
         }
     }
 
-    pub(crate) fn finish(mut self) -> Option<CliUsageSnapshot> {
+    pub fn finish(mut self) -> Option<CliUsageSnapshot> {
         self.flush_remaining();
         (self.snapshot.has_usage()
             || !self.snapshot.rate_limits.is_empty()
@@ -2558,7 +2558,7 @@ struct StdoutRetainer {
 }
 
 impl StdoutRetainer {
-    fn new(cap: usize, skip_claude_stream_events: bool) -> Self {
+    pub fn new(cap: usize, skip_claude_stream_events: bool) -> Self {
         Self {
             kept: Vec::new(),
             truncated: false,
@@ -2621,7 +2621,7 @@ impl StdoutRetainer {
         }
     }
 
-    fn finish(mut self) -> (Vec<u8>, bool) {
+    pub fn finish(mut self) -> (Vec<u8>, bool) {
         if !self.pending_line.is_empty() && !is_claude_stream_event_line(&self.pending_line) {
             append_capped_chunk(
                 &mut self.kept,
@@ -2739,7 +2739,7 @@ struct StdinAliveGuard {
 }
 
 impl StdinAliveGuard {
-    fn new(flag: Option<Arc<std::sync::atomic::AtomicBool>>, alive: bool) -> Self {
+    pub fn new(flag: Option<Arc<std::sync::atomic::AtomicBool>>, alive: bool) -> Self {
         if let Some(f) = &flag {
             f.store(alive, std::sync::atomic::Ordering::Release);
         }

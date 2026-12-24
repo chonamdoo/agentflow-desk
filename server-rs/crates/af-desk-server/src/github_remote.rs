@@ -121,7 +121,7 @@ pub fn resolve_project_repo(project: &ProjectRecord) -> Option<RepoRef> {
     parse_github_origin_from_git_config(Path::new(&project.path))
 }
 
-pub(crate) fn parse_github_origin_from_git_config(repo_root: &Path) -> Option<RepoRef> {
+pub fn parse_github_origin_from_git_config(repo_root: &Path) -> Option<RepoRef> {
     let config_path = repo_root.join(".git").join("config");
     let raw = fs::read_to_string(config_path).ok()?;
     let mut in_origin = false;
@@ -144,7 +144,7 @@ pub(crate) fn parse_github_origin_from_git_config(repo_root: &Path) -> Option<Re
     None
 }
 
-pub(crate) fn parse_github_remote_url(url: &str) -> Option<RepoRef> {
+pub fn parse_github_remote_url(url: &str) -> Option<RepoRef> {
     let stripped = url
         .strip_prefix("https://github.com/")
         .or_else(|| url.strip_prefix("http://github.com/"))

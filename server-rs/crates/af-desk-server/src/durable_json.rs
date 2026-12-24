@@ -5,9 +5,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::Serialize;
 
-pub(crate) static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+pub static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
-pub(crate) fn write_json_atomic_durable<T: Serialize>(
+pub fn write_json_atomic_durable<T: Serialize>(
     path: &Path,
     val: &T,
     private_mode: bool,

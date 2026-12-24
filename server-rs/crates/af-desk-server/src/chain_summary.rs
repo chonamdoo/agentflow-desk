@@ -1,4 +1,4 @@
-pub(crate) const DIRECTION_SECTION: &str = "\n\n### 새 체인 방향\n\n";
+pub const DIRECTION_SECTION: &str = "\n\n### 새 체인 방향\n\n";
 
 fn fit_summary_section(text: &str, limit: usize) -> String {
     if text.len() <= limit {
@@ -18,7 +18,7 @@ fn fit_summary_section(text: &str, limit: usize) -> String {
     format!("{head}{GAP}{tail}")
 }
 
-pub(crate) fn bound_chain_summary(text: &str, limit: usize) -> String {
+pub fn bound_chain_summary(text: &str, limit: usize) -> String {
     if text.len() <= limit {
         return text.to_owned();
     }

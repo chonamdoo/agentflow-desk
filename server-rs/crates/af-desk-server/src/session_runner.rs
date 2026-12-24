@@ -60,7 +60,7 @@ use crate::providers::{
 };
 use crate::runtime_state::ActiveTurnHandle;
 use crate::session_state::SessionRuntimeState;
-use crate::turn_files::FileEvidence;
+pub use crate::turn_files::FileEvidence;
 
 pub use crate::cli_output::{
     CODEX_CLIENT_STARTUP_TIMEOUT, CODEX_SERVER_STARTUP_TIMEOUT, InvocationTrace,
@@ -343,8 +343,8 @@ const AGENTFLOW_NAMING_INSTRUCTION: &str = "Always refer to the platform and its
 
 #[cfg(test)]
 use crate::providers::claude::CLAUDE_SESSION_ISOLATION_ARGS;
-#[cfg(test)]
-use crate::providers::codex::CODEX_SESSION_ISOLATION_ARGS;
+#[cfg(any(test, feature = "test-support"))]
+pub use crate::providers::codex::CODEX_SESSION_ISOLATION_ARGS;
 
 /// Formats a cache-friendly UTC calendar date line at day granularity (`Current UTC date: YYYY-MM-DD.`).
 pub fn format_utc_date_instruction(date: chrono::NaiveDate) -> String {
@@ -6583,8 +6583,8 @@ struct LiveTurnProgressProjector {
 }
 
 impl LiveTurnProgressProjector {
-    #[cfg(test)]
-    fn new(session_id: String, root_thread_id: String, turn_id: String) -> Self {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn new(session_id: String, root_thread_id: String, turn_id: String) -> Self {
         Self::with_control(session_id, root_thread_id, turn_id, None)
     }
 
@@ -16768,7 +16768,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
 
     #[cfg(unix)]
     impl ClaudeDowngradeHarness {
-        fn new(label: &str, accept_edits_body: &str) -> Self {
+        pub fn new(label: &str, accept_edits_body: &str) -> Self {
             use std::os::unix::fs::PermissionsExt;
 
             let dir = std::env::temp_dir().join(format!(
@@ -16925,7 +16925,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                 .collect()
         }
 
-        fn finish(self) {
+        pub fn finish(self) {
             super::instruction_receipts::invalidate_session_turn_context(&self.session_id);
             drop(self.db);
             let _ = std::fs::remove_dir_all(&self.dir);
@@ -19125,7 +19125,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
 
     #[tokio::test]
     async fn codex_session_not_found_clears_stale_resume_token_and_reseeds_once() {
-        use crate::providers::codex::session_not_found_class_b;
+        pub use crate::providers::codex::session_not_found_class_b;
         use std::os::unix::fs::PermissionsExt;
 
         assert!(session_not_found_class_b::is_class_b_off_value(Some("1")));

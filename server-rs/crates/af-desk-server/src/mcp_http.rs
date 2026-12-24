@@ -24,15 +24,15 @@ use crate::auth::tokens_equal;
 /// Environment variable name used by Codex to pass the per-turn bearer token without exposing it in argv.
 pub const READONLY_BRIEF_TOKEN_ENV_VAR: &str = "AFDESK_RO_TOKEN";
 
-pub(crate) const MCP_PATH: &str = "/mcp";
+pub const MCP_PATH: &str = "/mcp";
 const MCP_PROTOCOL_VERSION_HEADER: &str = "mcp-protocol-version";
 pub(crate) const MAX_REQUEST_BODY_BYTES: usize = 64 * 1024;
 pub(crate) const MAX_CONCURRENT_CONNECTIONS: usize = 32;
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(5);
 const BODY_READ_TIMEOUT: Duration = Duration::from_secs(5);
 const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(10);
-pub(crate) const PROTOCOL_VERSIONS: [&str; 2] = ["2025-06-18", "2025-11-25"];
-pub(crate) const LATEST_PROTOCOL_VERSION: &str = "2025-11-25";
+pub const PROTOCOL_VERSIONS: [&str; 2] = ["2025-06-18", "2025-11-25"];
+pub const LATEST_PROTOCOL_VERSION: &str = "2025-11-25";
 
 /// Health and freshness status of a single project brief source.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -160,7 +160,7 @@ pub fn cleanup_stale_tmp_mcp_files_with_prefix(data_dir: &Path, file_prefix: &st
     removed
 }
 
-pub(crate) async fn accept_connections<S, H, Fut>(listener: TcpListener, shared: Arc<S>, handler: H)
+pub async fn accept_connections<S, H, Fut>(listener: TcpListener, shared: Arc<S>, handler: H)
 where
     S: Send + Sync + 'static,
     H: Fn(Request<Incoming>, Arc<S>) -> Fut + Copy + Send + Sync + 'static,
@@ -195,9 +195,9 @@ where
     }
 }
 
-pub(crate) type McpResponse = Response<Full<Bytes>>;
+pub type McpResponse = Response<Full<Bytes>>;
 
-pub(crate) async fn handle_mcp_request<R, Fut>(
+pub async fn handle_mcp_request<R, Fut>(
     request: Request<Incoming>,
     port: u16,
     token: &str,
@@ -283,7 +283,7 @@ fn admit_request(request: &Request<Incoming>, port: u16, token: &str) -> Result<
     Ok(())
 }
 
-pub(crate) fn status_response(status: StatusCode) -> McpResponse {
+pub fn status_response(status: StatusCode) -> McpResponse {
     let mut response = Response::new(Full::new(Bytes::new()));
     *response.status_mut() = status;
     response

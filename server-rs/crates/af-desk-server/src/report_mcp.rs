@@ -8,7 +8,7 @@ use tokio::task::JoinHandle;
 
 use crate::event_hub::Batch4State;
 use crate::features::realtime::mcp_endpoint;
-use crate::readonly_brief_mcp::{MCP_PATH, accept_connections, handle_mcp_request};
+pub use crate::readonly_brief_mcp::{MCP_PATH, accept_connections, handle_mcp_request};
 use crate::routes_batch3::Batch3State;
 use crate::routes_batch4::Batch4HttpContext;
 use crate::session_state::ReportServerStarter;

@@ -330,7 +330,7 @@ pub fn is_real_git_repo(path: &Path) -> bool {
         })
 }
 
-fn non_empty_json_str<'a>(val: &'a Value, keys: &[&str]) -> Option<&'a str> {
+pub fn non_empty_json_str<'a>(val: &'a Value, keys: &[&str]) -> Option<&'a str> {
     for key in keys {
         if let Some(s) = val
             .get(*key)

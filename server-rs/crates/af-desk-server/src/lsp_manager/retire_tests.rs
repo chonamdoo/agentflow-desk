@@ -59,7 +59,7 @@ struct Fixture {
 }
 
 impl Fixture {
-    fn new(gate_open: bool) -> Self {
+    pub fn new(gate_open: bool) -> Self {
         let root = std::env::temp_dir().join(format!("af-lsp-retire-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(root.join("data")).expect("data dir");
         let script = root.join("gated_lsp.py");

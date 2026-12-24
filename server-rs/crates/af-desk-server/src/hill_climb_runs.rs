@@ -11,7 +11,7 @@ use hyper::Response;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::hill_climb_value::redact_bound;
+pub use crate::hill_climb_value::redact_bound;
 pub use crate::hill_climb_value::{
     HillClimbRoundSummary, HillClimbRunSummary, MAX_HILL_ROUNDS_CAP, normalize_hill_climb_verdict,
 };

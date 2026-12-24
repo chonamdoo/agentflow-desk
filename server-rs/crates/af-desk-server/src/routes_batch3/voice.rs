@@ -121,7 +121,7 @@ impl VoiceEngineState {
 
 struct TempDirGuard(PathBuf);
 impl TempDirGuard {
-    fn new(p: &str) -> Result<Self, VoiceErr> {
+    pub fn new(p: &str) -> Result<Self, VoiceErr> {
         let d = std::env::temp_dir().join(format!("af-voice-{p}-{}", new_uuid()));
         fs::create_dir_all(&d).map_err(io_err)?;
         Ok(Self(d))

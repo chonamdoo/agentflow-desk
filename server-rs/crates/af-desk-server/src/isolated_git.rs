@@ -3,7 +3,7 @@ use std::process::Stdio;
 
 use tokio::process::Command;
 
-pub(crate) fn configure_isolated_git_cmd(cmd: &mut Command, workdir: &Path) {
+pub fn configure_isolated_git_cmd(cmd: &mut Command, workdir: &Path) {
     crate::publish_credential::strip_publish_credential_env(cmd);
     cmd.current_dir(workdir)
         .stdin(Stdio::null())
@@ -12,7 +12,7 @@ pub(crate) fn configure_isolated_git_cmd(cmd: &mut Command, workdir: &Path) {
         .env("GIT_TERMINAL_PROMPT", "0");
 }
 
-pub(crate) async fn run_isolated_git(
+pub async fn run_isolated_git(
     workdir: &Path,
     args: &[&str],
 ) -> Result<std::process::Output, String> {
@@ -24,7 +24,7 @@ pub(crate) async fn run_isolated_git(
         .map_err(|e| format!("Failed to spawn git: {e}"))
 }
 
-pub(crate) async fn git_resolve_commit(workdir: &Path, rev: &str) -> Option<String> {
+pub async fn git_resolve_commit(workdir: &Path, rev: &str) -> Option<String> {
     let target = format!("{rev}^{{commit}}");
     let out = run_isolated_git(workdir, &["rev-parse", "--verify", "--quiet", &target])
         .await

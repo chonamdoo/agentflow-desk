@@ -179,7 +179,7 @@ pub(crate) struct UiSelector {
 }
 
 impl UiSelector {
-    pub(crate) fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.text.is_none()
             && self.content_desc.is_none()
             && self.resource_id.is_none()

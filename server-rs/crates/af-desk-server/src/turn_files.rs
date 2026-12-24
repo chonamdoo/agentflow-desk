@@ -81,7 +81,7 @@ struct File {
 }
 
 #[derive(Default, Serialize)]
-pub(crate) struct FileEvidence {
+pub struct FileEvidence {
     files: Vec<File>,
     truncated: bool,
     #[serde(skip)]
@@ -117,15 +117,15 @@ fn supplied_patch(v: &Value) -> Option<&str> {
 }
 
 impl FileEvidence {
-    pub(crate) fn has_records(&self) -> bool {
+    pub fn has_records(&self) -> bool {
         !self.files.is_empty() || self.truncated
     }
 
-    pub(crate) fn mark_truncated(&mut self) {
+    pub fn mark_truncated(&mut self) {
         self.truncated = true;
     }
 
-    pub(crate) fn finish(mut self, stream_truncated: bool) -> Option<Value> {
+    pub fn finish(mut self, stream_truncated: bool) -> Option<Value> {
         self.truncated |= stream_truncated;
         if !self.has_records() {
             return None;
@@ -245,7 +245,7 @@ impl FileEvidence {
         }
     }
 
-    pub(crate) fn codex(&mut self, event: &Value) {
+    pub fn codex(&mut self, event: &Value) {
         let pending = match field(event, "type") {
             Some("item.started") => true,
             Some("item.completed" | "item.updated") => false,
@@ -409,7 +409,7 @@ impl FileEvidence {
         }
     }
 
-    pub(crate) fn cli_message(&mut self, event: &Value) {
+    pub fn cli_message(&mut self, event: &Value) {
         if event["isReplay"] == true || event["is_replay"] == true {
             return;
         }
@@ -455,7 +455,7 @@ impl FileEvidence {
         }
     }
 
-    pub(crate) fn acp(&mut self, update: &Value) {
+    pub fn acp(&mut self, update: &Value) {
         let Some(id) = call_id(field(update, "toolCallId")) else {
             return;
         };

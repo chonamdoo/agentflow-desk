@@ -53,7 +53,7 @@ fn supported_subscription_inner(model: &ChatTurnModel) -> bool {
 }
 
 impl DecisionFormat {
-    fn new(provider: &str, dir: &Path) -> Result<Self, CliTurnError> {
+    pub fn new(provider: &str, dir: &Path) -> Result<Self, CliTurnError> {
         let provider = SupportedProvider::from_id(provider).map_err(|_| unsupported())?;
         Self::for_output(
             provider.descriptor().models.visual_decision,

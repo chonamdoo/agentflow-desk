@@ -852,7 +852,7 @@ mod tests {
     }
 
     impl Folders {
-        fn new() -> Self {
+        pub fn new() -> Self {
             let root = std::env::temp_dir().join(format!("af-pty-launch-{}", uuid::Uuid::new_v4()));
             let folders = Self {
                 worktree: root.join("wt"),

@@ -25,9 +25,9 @@ use crate::artifact_security::{
 use crate::auth::{IngressMode, tokens_equal};
 use crate::disk_guard::DiskGuard;
 use crate::features::read_api::registry::Registry;
-use crate::http_primitives::is_forbidden_ip;
+pub use crate::http_primitives::is_forbidden_ip;
 pub use crate::http_primitives::validate_ssrf_remote_image_url;
-use crate::mobile_project_scope::{default_project_in_scope, keep_automation_in_scope};
+pub use crate::mobile_project_scope::{default_project_in_scope, keep_automation_in_scope};
 use crate::qa_browser::{QaBrowserManager, routes as qa_routes};
 use crate::routes_batch1::{db_error_response, parse_query_map, resolve_contained_path, run_db};
 use crate::routes_batch2::{

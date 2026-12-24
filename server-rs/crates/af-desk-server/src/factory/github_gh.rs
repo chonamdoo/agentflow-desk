@@ -9,13 +9,13 @@ use crate::factory::ports::{
     GithubPort, IssueSnapshot, IssueState, PortError, PortFuture, PrMergeable, PrSnapshot, PrState,
     RepoRef,
 };
-use crate::github_gh::validate_safe_cli_value;
+pub use crate::github_gh::validate_safe_cli_value;
 #[cfg(test)]
 use crate::github_gh::{
     filter_and_sort_inline_review_comments, normalize_author_association, parse_issue_comments,
 };
 
-pub(crate) use crate::github_gh::PullRequestHead;
+pub use crate::github_gh::PullRequestHead;
 pub use crate::github_gh::{AFDESK_TEST_GH_BIN_ENV, GhCli, resolve_gh_binary_with_env};
 
 const MAX_ISSUE_PAGES: usize = 100;

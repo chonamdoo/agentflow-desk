@@ -26,7 +26,7 @@ use icu_properties::props::GeneralCategory;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex as AsyncMutex, broadcast, watch};
-use tokio::time::timeout;
+pub use tokio::time::timeout;
 use uuid::Uuid;
 
 use crate::computer_use::helper_client::{
@@ -48,7 +48,7 @@ use crate::computer_use::tree_diff::TreeDiffStore;
 use crate::event_hub::{Batch4State, sync_db_events_and_notify};
 use crate::features::read_api::registry::Registry;
 use crate::http_primitives::run_db;
-use crate::mobile_project_scope::bot_in_scope;
+pub use crate::mobile_project_scope::bot_in_scope;
 use crate::recall_scope::RecallProjectScope;
 
 const CIRCUIT_CRASH_WINDOW: Duration = Duration::from_secs(60);
@@ -188,7 +188,7 @@ struct HelperCircuitBreaker {
 }
 
 impl HelperCircuitBreaker {
-    fn is_open(&mut self, now: Instant) -> bool {
+    pub fn is_open(&mut self, now: Instant) -> bool {
         if let Some(until) = self.open_until {
             if now < until {
                 return true;
@@ -699,8 +699,8 @@ impl ComputerUseManager {
         });
     }
 
-    #[cfg(test)]
-    pub(crate) async fn active_helper_count(&self) -> usize {
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn active_helper_count(&self) -> usize {
         self.sessions.lock().await.len()
     }
 

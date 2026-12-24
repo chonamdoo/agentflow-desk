@@ -21,11 +21,11 @@ use crate::event_hub::{Batch4State, sync_db_events_and_notify};
 use crate::features::browser_core::sanitizer::{
     sanitize_untrusted_web_body, wrap_untrusted_web_content,
 };
-use crate::git_checkpoint::git_top_level;
+pub use crate::git_checkpoint::git_top_level;
 use crate::github_gh::GhCli;
 use crate::github_remote::{PortError, RepoRef};
-use crate::github_remote::{parse_github_remote_url, resolve_project_repo};
-use crate::isolated_git::{git_resolve_commit, run_isolated_git};
+pub use crate::github_remote::{parse_github_remote_url, resolve_project_repo};
+pub use crate::isolated_git::{git_resolve_commit, run_isolated_git};
 use crate::session_state::SessionRuntimeState;
 use crate::utility_model::{
     UtilityModelExecutor, digest_hex, global_notice_dedup, make_utility_executor,
@@ -169,7 +169,7 @@ pub(crate) struct GhPrFeedbackSource {
 }
 
 impl GhPrFeedbackSource {
-    pub(crate) fn new(gh: GhCli) -> Self {
+    pub fn new(gh: GhCli) -> Self {
         Self { gh }
     }
 }
@@ -2093,7 +2093,7 @@ mod tests {
     }
 
     impl FakePrFeedbackSource {
-        fn new(response: Result<PrFeedbackSnapshot, PrFeedbackFetchError>) -> Self {
+        pub fn new(response: Result<PrFeedbackSnapshot, PrFeedbackFetchError>) -> Self {
             Self {
                 calls: AtomicUsize::new(0),
                 response: Mutex::new(response),
@@ -2120,7 +2120,7 @@ mod tests {
     }
 
     impl FluctuatingUtilityExecutor {
-        fn new(delay_ms: u64) -> Arc<Self> {
+        pub fn new(delay_ms: u64) -> Arc<Self> {
             Arc::new(Self {
                 calls: AtomicUsize::new(0),
                 delay_ms,

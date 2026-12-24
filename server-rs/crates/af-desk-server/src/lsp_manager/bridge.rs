@@ -18,7 +18,7 @@ use super::evidence::{
 use super::install::LspLanguage;
 use super::path_guard::CanonicalWorktreeRoot;
 use super::{LspManager, LspReadRequest};
-use crate::capability::{State, lsp_bridge_state_for_turn};
+pub use crate::capability::{State, lsp_bridge_state_for_turn};
 use crate::mcp_http::{
     MCP_PATH, McpResponse, PROTOCOL_VERSIONS, TempMcpConfigFile, accept_connections,
     handle_mcp_request,

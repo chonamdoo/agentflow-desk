@@ -452,7 +452,7 @@ struct ProjectWorkerHandle {
 }
 
 impl ProjectWorkerHandle {
-    fn new() -> Self {
+    pub fn new() -> Self {
         let (stop_tx, _) = watch::channel(false);
         Self {
             notify: Arc::new(Notify::new()),
@@ -4400,7 +4400,7 @@ pub fn classify_by_keywords(title: &str) -> WorkType {
 
 #[cfg(test)]
 use crate::github_remote::parse_github_origin_from_git_config;
-pub(crate) use crate::github_remote::parse_github_remote_url;
+pub use crate::github_remote::parse_github_remote_url;
 pub use crate::github_remote::resolve_project_repo;
 
 pub(crate) fn parse_autonomy_mode(raw: &str) -> AutonomyMode {
@@ -8984,7 +8984,7 @@ mod tests {
     }
 
     impl HookedAf {
-        fn new(inner: Arc<FakeAf>) -> Self {
+        pub fn new(inner: Arc<FakeAf>) -> Self {
             Self {
                 inner,
                 on_cost_since: Mutex::new(None),

@@ -24,7 +24,7 @@ use crate::agent_instructions::{
 };
 use crate::agy_account::resolve_user_home_dir;
 use crate::auth::IngressMode;
-use crate::network_config_file::read_network_json_for_update;
+pub use crate::network_config_file::read_network_json_for_update;
 use crate::providers::SupportedProvider;
 use crate::routes_batch1::system_fs::{
     is_forbidden_config_relative_path, is_forbidden_read_config_target, resolve_path_for_guard,
@@ -39,7 +39,7 @@ use crate::routes_batch2::{
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 use crate::ssh_attach::DeviceExchangeInput;
 use crate::static_web::resolve_environment_id;
-use crate::tailscale_serve::{DEFAULT_TAILSCALE_SERVE_PORT, write_json_atomic_durable};
+pub use crate::tailscale_serve::{DEFAULT_TAILSCALE_SERVE_PORT, write_json_atomic_durable};
 use af_protocol::policy::{ConfigWriteRoot, is_allowed_home_config_relative_path};
 
 pub async fn handle(
@@ -4883,7 +4883,7 @@ fn is_valid_device_id(did: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 
-pub(crate) use crate::network_config_file::{read_network_json, sanitize_network_response};
+pub use crate::network_config_file::{read_network_json, sanitize_network_response};
 
 fn persist_network_json(data_dir: &Path, net: &Value) -> Result<(), String> {
     let file = data_dir.join("remote-access.json");

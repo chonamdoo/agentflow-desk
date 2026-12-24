@@ -61,7 +61,7 @@ use crate::setup_status::{
     CommandRun, DEFAULT_COMMAND_TIMEOUT, SetupCheck, SetupProbeEnv, base_provider_check,
     elapsed_ms, find_executable, fix_cmd, locate_provider_binary, parse_version,
 };
-use crate::turn_files::FileEvidence;
+pub use crate::turn_files::FileEvidence;
 use af_protocol::providers::{ProviderId, ProviderRegistration};
 
 const SANDBOX_ARG: &str = "--sandbox";
@@ -1374,7 +1374,7 @@ struct ScratchDiscoveryDir {
 }
 
 impl ScratchDiscoveryDir {
-    fn create() -> Self {
+    pub fn create() -> Self {
         let seq = AGY_DISCOVERY_SCRATCH_SEQ.fetch_add(1, Ordering::Relaxed);
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)

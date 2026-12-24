@@ -61,7 +61,7 @@ pub fn normalize_hill_climb_verdict(raw: &str) -> String {
     }
 }
 
-pub(crate) fn encode_clean_hill_climb_json<T: Serialize>(
+pub fn encode_clean_hill_climb_json<T: Serialize>(
     status: StatusCode,
     payload: &T,
     csp_host: Option<&str>,
@@ -85,7 +85,7 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
     text.chars().take(max_chars).collect()
 }
 
-pub(crate) fn redact_bound(raw: &str, max_chars: usize) -> String {
+pub fn redact_bound(raw: &str, max_chars: usize) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return String::new();
@@ -100,7 +100,7 @@ fn round_score(val: f64) -> f64 {
     (val * 10_000.0).round() / 10_000.0
 }
 
-pub(crate) fn parse_hill_climb_run_value(path: &Path, val: &Value) -> Option<HillClimbRunSummary> {
+pub fn parse_hill_climb_run_value(path: &Path, val: &Value) -> Option<HillClimbRunSummary> {
     let obj = val.as_object()?;
     let verdict = obj
         .get("verdict")

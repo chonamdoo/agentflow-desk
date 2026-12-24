@@ -12,7 +12,7 @@ pub const UNSHIP_TRIGGER: &str = "Remove conversation_grounding.rs and its expor
 const CODE_QUOTE_NOT_FOUND: &str = "quote_not_found";
 #[cfg(any(test, feature = "test-support"))]
 pub const CODE_QUOTE_NOT_FOUND: &str = "quote_not_found";
-pub(crate) const CODE_INVALID_EVIDENCE: &str = "invalid_evidence";
+pub const CODE_INVALID_EVIDENCE: &str = "invalid_evidence";
 const MAX_CONVERSATION_REF_CHECKS_PER_CALL: usize = 64;
 
 #[derive(Clone)]

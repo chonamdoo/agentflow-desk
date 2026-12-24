@@ -200,7 +200,7 @@ pub fn parse_json_body_or_empty_obj_opts(
     parse_json_body_opts(body, csp_host, skip_csp)
 }
 
-pub(crate) fn is_forbidden_ip(ip: IpAddr) -> bool {
+pub fn is_forbidden_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
             v4.is_loopback()

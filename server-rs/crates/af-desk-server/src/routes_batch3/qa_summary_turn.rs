@@ -77,7 +77,7 @@ impl TextOnlyModelExecutor for UnwiredModelExecutor {
     }
 }
 
-pub(crate) use crate::slash_skill::parse_leading_slash_skill;
+pub use crate::slash_skill::parse_leading_slash_skill;
 
 /// Harmonized skill selector parser shared by `POST /bots/:id/messages` and `POST /bots/:id/runs` (`D18`).
 pub fn parse_turn_skill_selection(

@@ -57,7 +57,7 @@ pub(crate) fn global_notice_dedup() -> &'static UtilityDedupCache {
 struct TempUtilityCwd(PathBuf);
 
 impl TempUtilityCwd {
-    fn create() -> Self {
+    pub fn create() -> Self {
         let path = std::env::temp_dir().join(format!(
             "af-utility-cwd-{}-{}",
             std::process::id(),
@@ -464,7 +464,7 @@ pub(crate) struct HostUtilityModelExecutor {
 }
 
 impl HostUtilityModelExecutor {
-    pub(crate) fn new(db: Arc<DeskDb>, state: Arc<SessionRuntimeState>, data_dir: PathBuf) -> Self {
+    pub fn new(db: Arc<DeskDb>, state: Arc<SessionRuntimeState>, data_dir: PathBuf) -> Self {
         Self {
             db,
             state: Arc::downgrade(&state),
@@ -1232,7 +1232,7 @@ mod tests {
             })
         }
 
-        fn timeout(delay_ms: u64) -> Arc<Self> {
+        pub fn timeout(delay_ms: u64) -> Arc<Self> {
             Arc::new(Self {
                 calls: AtomicUsize::new(0),
                 last_allow_tools: Mutex::new(None),

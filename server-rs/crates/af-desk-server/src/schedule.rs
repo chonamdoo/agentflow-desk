@@ -4372,7 +4372,7 @@ struct WorktreeCleanupTimer {
 }
 
 impl WorktreeCleanupTimer {
-    fn new(now_ms: i64) -> Self {
+    pub fn new(now_ms: i64) -> Self {
         Self {
             last_started_ms: now_ms,
             running: None,

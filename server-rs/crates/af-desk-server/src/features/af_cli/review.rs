@@ -20,7 +20,7 @@ use hyper::Response;
 use serde_json::{Map, Value, json};
 
 use crate::batch1_context::db_error_response;
-use crate::capability::FeatureSupport;
+pub use crate::capability::FeatureSupport;
 use crate::features::af_cli::context::AfHttpContext;
 use crate::features::read_api::registry::Registry;
 use crate::http_primitives::parse_json_body_opts;

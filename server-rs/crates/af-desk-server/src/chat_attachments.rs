@@ -32,7 +32,7 @@ pub struct AttachmentError {
 }
 
 impl AttachmentError {
-    fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
+    pub fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
         Self {
             status,
             code,
@@ -1552,10 +1552,7 @@ pub(crate) fn recover_bot_uploads(db: &DeskDb, root: &Path) -> Result<(), af_des
     })
 }
 
-pub(crate) fn recover_bot_uploads_on_boot(
-    db: &DeskDb,
-    root: &Path,
-) -> Result<(), af_desk_db::DbError> {
+pub fn recover_bot_uploads_on_boot(db: &DeskDb, root: &Path) -> Result<(), af_desk_db::DbError> {
     match recover_bot_uploads(db, root) {
         Ok(()) => Ok(()),
         Err(af_desk_db::DbError::Io(err)) => {
@@ -1566,7 +1563,7 @@ pub(crate) fn recover_bot_uploads_on_boot(
     }
 }
 
-pub(crate) fn stage_bot_uploads(
+pub fn stage_bot_uploads(
     data_dir: &Path,
     bot_id: &str,
     conversation_id: &str,
@@ -1660,7 +1657,7 @@ impl PendingUploads {
         Ok(self.files.iter().map(|att| att.id.clone()).collect())
     }
 
-    pub(crate) fn stage_bot_tx(
+    pub fn stage_bot_tx(
         &mut self,
         tx: &af_desk_db::rusqlite::Connection,
         owner_id: &str,
@@ -1770,11 +1767,11 @@ impl PendingUploads {
         }
     }
 
-    pub(crate) fn mark_committed(&mut self) {
+    pub fn mark_committed(&mut self) {
         self.committed = true;
     }
 
-    pub(crate) fn publish_committed(mut self) -> std::io::Result<Vec<SavedChatAttachment>> {
+    pub fn publish_committed(mut self) -> std::io::Result<Vec<SavedChatAttachment>> {
         if !self.has_uploads() {
             return Ok(Vec::new());
         }
@@ -1801,11 +1798,11 @@ impl PendingUploads {
         Ok(std::mem::take(&mut self.files))
     }
 
-    pub(crate) fn has_uploads(&self) -> bool {
+    pub fn has_uploads(&self) -> bool {
         !self.files.is_empty()
     }
 
-    pub(crate) fn publish(&mut self) -> std::io::Result<()> {
+    pub fn publish(&mut self) -> std::io::Result<()> {
         if !self.has_uploads() {
             return Ok(());
         }
@@ -1838,7 +1835,7 @@ impl PendingUploads {
     }
 
     #[cfg(not(any(test, feature = "test-support")))]
-    pub(crate) fn finish(self) -> Vec<SavedChatAttachment> {
+    pub fn finish(self) -> Vec<SavedChatAttachment> {
         self.finish_inner()
     }
 
@@ -1897,7 +1894,7 @@ fn prepare_room_uploads_inner(
     )
 }
 
-pub(crate) fn stage_session_uploads(
+pub fn stage_session_uploads(
     data_dir: &Path,
     session_id: &str,
     body: &Value,
@@ -2012,7 +2009,7 @@ fn relative_attachment_path(data_dir: &Path, path: &Path) -> Option<String> {
     (!rel_str.is_empty()).then_some(rel_str)
 }
 
-pub(crate) fn load_room_turn_attachments(
+pub fn load_room_turn_attachments(
     db: &DeskDb,
     data_dir: &Path,
     room_id: &str,
@@ -2992,7 +2989,7 @@ fn check_attachment_directory(
     Ok(())
 }
 
-pub(crate) fn decode_base64_relaxed(encoded: &str) -> Option<Vec<u8>> {
+pub fn decode_base64_relaxed(encoded: &str) -> Option<Vec<u8>> {
     let compact: Vec<u8> = encoded
         .bytes()
         .filter(|b| !b.is_ascii_whitespace())

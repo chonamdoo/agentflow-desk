@@ -104,7 +104,7 @@ impl ClaudeControlChannelSender {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(crate) enum PrincipalKey {
+pub enum PrincipalKey {
     Local,
     Attach(String),
     Mobile(String),
@@ -341,7 +341,7 @@ pub struct WsSubagentControl {
 }
 
 impl WsSubagentControl {
-    pub(crate) fn new(
+    pub fn new(
         coordinator: Arc<SubagentControlCoordinator>,
         principal: PrincipalKey,
         access_check: WsAccessChecker,
@@ -370,7 +370,7 @@ pub struct HttpSubagentControl {
 }
 
 impl HttpSubagentControl {
-    pub(crate) fn new(
+    pub fn new(
         coordinator: Arc<SubagentControlCoordinator>,
         principal: Option<PrincipalKey>,
         connection_id: String,
@@ -397,7 +397,7 @@ pub(crate) struct HttpEnrichContext<'a> {
 }
 
 impl SubagentControlCoordinator {
-    pub(crate) fn response_timeout(&self) -> Duration {
+    pub fn response_timeout(&self) -> Duration {
         #[cfg(any(test, feature = "test-support"))]
         if let Ok(guard) = self.response_timeout_override.lock()
             && let Some(timeout) = *guard

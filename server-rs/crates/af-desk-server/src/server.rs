@@ -1255,7 +1255,7 @@ impl ServerState {
         });
     }
 
-    fn personal_reply_style_state(&self) -> capability::State {
+    pub fn personal_reply_style_state(&self) -> capability::State {
         match &self.db {
             Some(db) => self
                 .batch2_state
@@ -2667,7 +2667,7 @@ struct WireFramingTracker {
 }
 
 impl WireFramingTracker {
-    fn new(chunk_sizes: Arc<Mutex<ChunkSizeTracker>>, framing_active: Arc<AtomicBool>) -> Self {
+    pub fn new(chunk_sizes: Arc<Mutex<ChunkSizeTracker>>, framing_active: Arc<AtomicBool>) -> Self {
         Self {
             state: FramingState::Head { buf: Vec::new() },
             next_req_id: 0,
@@ -2883,7 +2883,7 @@ struct ProxyStream<S> {
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> ProxyStream<S> {
-    fn new(
+    pub fn new(
         stream: S,
         pre_response_1xx: PreResponse1xx,
         framing_active: Arc<AtomicBool>,

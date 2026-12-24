@@ -9,7 +9,7 @@ use hyper::Response;
 use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
 
-use crate::chat_attachments::{decode_base64_relaxed, encode_base64};
+pub use crate::chat_attachments::{decode_base64_relaxed, encode_base64};
 use crate::routes_batch3::Batch3Context;
 use crate::routes_batch3::studios_workbench_factory::{ensure_studios_loaded, persist_studios};
 use crate::routes_wave0::json_response_opts;

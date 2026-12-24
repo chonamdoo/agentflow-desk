@@ -47,21 +47,11 @@ const MAX_DELIVERY_KEYS: usize = 512;
 const MAX_APPROVALS: usize = 256;
 const MAX_SIGNALS_LEDGER: usize = 512;
 
-impl IncidentHttpError {
-    fn with_extra(
-        status: StatusCode,
-        code: &'static str,
-        message: impl Into<String>,
-        extra: Value,
-    ) -> Self {
-        Self {
-            status,
-            code,
-            message: message.into(),
-            extra: Some(extra),
-        }
-    }
+trait IncidentHttpResponse {
+    fn into_response(self, ctx: &AfHttpContext<'_>) -> Response<Full<Bytes>>;
+}
 
+impl IncidentHttpResponse for IncidentHttpError {
     fn into_response(self, ctx: &AfHttpContext<'_>) -> Response<Full<Bytes>> {
         if let Some(extra) = self.extra {
             let mut body = json!({
@@ -432,7 +422,7 @@ pub struct IncidentTrackingRecord {
 }
 
 impl IncidentTrackingRecord {
-    fn new(draft_id: &str, now: &str) -> Self {
+    pub fn new(draft_id: &str, now: &str) -> Self {
         let mut record = Self {
             draft_id: draft_id.to_string(),
             assigned: false,

@@ -29,7 +29,7 @@ use super::start_model::{
 };
 #[cfg(test)]
 use crate::af_exec::append_af_call_audit_with_limit;
-pub(crate) use crate::af_exec::resolve_af_launch_for_probe;
+pub use crate::af_exec::resolve_af_launch_for_probe;
 pub use crate::af_exec::{
     AfCallKind, AfInvokeError, AfInvokeOptions, AfInvokeResult, ScopeExecRole, default_af_timeout,
     default_xdg_af_state_root_if_locked_from, invoke_af_with_env, is_publish_af_call,
@@ -43,12 +43,12 @@ use crate::af_exec::{
 };
 pub use crate::af_exec::{invoke_af_with_options, invoke_af_with_options_and_stdin};
 use crate::batch1_context::db_error_response;
-use crate::capability::FeatureSupport;
+pub use crate::capability::FeatureSupport;
 use crate::features::af_cli::context::AfHttpContext;
 use crate::features::read_api::registry::Registry;
 use crate::http_primitives::run_db;
 use crate::http_primitives::{parse_json_body_opts, parse_json_body_or_empty_obj_opts};
-use crate::mobile_project_scope::ForeignOwners;
+pub use crate::mobile_project_scope::ForeignOwners;
 use crate::providers::SupportedProvider;
 use crate::publish_credential::{
     PublishCredentialHandle, strip_publish_credential_env_with_isolation,

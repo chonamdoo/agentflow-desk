@@ -5,14 +5,14 @@ use std::process::Stdio;
 use af_desk_db::write::new_uuid;
 use tokio::io::AsyncWriteExt;
 
-use crate::isolated_git::{configure_isolated_git_cmd, run_isolated_git};
+pub use crate::isolated_git::{configure_isolated_git_cmd, run_isolated_git};
 
 const CHECKPOINT_ROOT: &str = "refs/codeden/checkpoints";
 
-pub(crate) struct TempIndexDir(pub(crate) PathBuf);
+pub struct TempIndexDir(pub PathBuf);
 
 impl TempIndexDir {
-    pub(crate) fn create(tag: &str) -> Result<Self, String> {
+    pub fn create(tag: &str) -> Result<Self, String> {
         let short: String = ref_component(tag).chars().take(24).collect();
         let path = std::env::temp_dir().join(format!("codeden-idx-{short}-{}", new_uuid()));
         fs::create_dir_all(&path).map_err(|e| format!("Failed to create temp index dir: {e}"))?;
@@ -24,7 +24,7 @@ impl TempIndexDir {
         Ok(Self(path))
     }
 
-    pub(crate) fn index_file(&self) -> PathBuf {
+    pub fn index_file(&self) -> PathBuf {
         self.0.join("index")
     }
 }
@@ -57,7 +57,7 @@ pub fn checkpoint_ref(session_id: &str, index: i64) -> String {
     format!("{CHECKPOINT_ROOT}/{}/{index}", ref_component(session_id))
 }
 
-pub(crate) async fn run_isolated_git_env(
+pub async fn run_isolated_git_env(
     workdir: &Path,
     args: &[&str],
     envs: &[(&str, &str)],
@@ -91,7 +91,7 @@ pub(crate) async fn run_isolated_git_env(
         .map_err(|e| format!("Failed to wait for git: {e}"))
 }
 
-pub(crate) async fn git_top_level(workdir: &Path) -> Result<PathBuf, String> {
+pub async fn git_top_level(workdir: &Path) -> Result<PathBuf, String> {
     let out = run_isolated_git(workdir, &["rev-parse", "--show-toplevel"]).await?;
     if !out.status.success() {
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
@@ -103,7 +103,7 @@ pub(crate) async fn git_top_level(workdir: &Path) -> Result<PathBuf, String> {
     Ok(PathBuf::from(raw))
 }
 
-pub(crate) async fn snapshot_tree(top: &Path, session_id: &str) -> Result<String, String> {
+pub async fn snapshot_tree(top: &Path, session_id: &str) -> Result<String, String> {
     let tmp = TempIndexDir::create(session_id)?;
     let idx = tmp.index_file();
     let idx_s = idx.to_string_lossy().into_owned();

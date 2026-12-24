@@ -19,10 +19,10 @@ use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use crate::auth::IngressMode;
+use crate::batch2_state::Batch2State;
 use crate::capability::{Capability, Reason, State, unavailable_response};
 use crate::event_hub::Batch4State;
 use crate::personal_release::{ReleaseGate, unavailable};
-use crate::batch2_state::Batch2State;
 use crate::routes_batch3::Batch3Context;
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 use crate::ssh_attach::SshAttachManager;
@@ -675,7 +675,7 @@ impl PersonalAccess {
         result
     }
 
-    pub(crate) fn finish(&self, b2: &Batch2State, db: &DeskDb, data_dir: Option<&Path>) {
+    pub fn finish(&self, b2: &Batch2State, db: &DeskDb, data_dir: Option<&Path>) {
         b2.with_remote_access_lock(|| {
             let was_enabled = self.enabled.swap(false, Ordering::AcqRel);
             let plan = self.release.begin_shutdown_with_state(was_enabled);

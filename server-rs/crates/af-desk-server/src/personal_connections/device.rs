@@ -60,7 +60,7 @@ pub enum QueryKind {
 }
 
 impl QueryKind {
-    fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::CalendarBusy => QUERY_KIND_CALENDAR_BUSY,
             Self::ContactSelected => QUERY_KIND_CONTACT_SELECTED,
@@ -85,7 +85,7 @@ enum ContactField {
 }
 
 impl ContactField {
-    fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::DisplayName => "displayName",
             Self::Phone => "phone",
@@ -336,7 +336,7 @@ struct CleanupGuard<'a> {
 }
 
 impl<'a> CleanupGuard<'a> {
-    fn new(service: &'a DeviceQueryService, request_id: String) -> Self {
+    pub fn new(service: &'a DeviceQueryService, request_id: String) -> Self {
         Self {
             service,
             request_id,
@@ -344,7 +344,7 @@ impl<'a> CleanupGuard<'a> {
         }
     }
 
-    fn disarm(&mut self) {
+    pub fn disarm(&mut self) {
         self.armed = false;
     }
 }

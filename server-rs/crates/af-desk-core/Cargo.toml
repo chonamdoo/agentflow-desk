@@ -16,6 +16,9 @@ test-support = []
 skills-sync = []
 
 [dependencies]
+af-policy = { path = "../af-policy" }
+icu_properties = { version = "2", default-features = false, features = ["compiled_data"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
 af-journey-runner = { path = "../af-journey-runner" }
 af-adr-lint = { path = "../af-adr-lint" }
 af-desk-db = { path = "../af-desk-db" }

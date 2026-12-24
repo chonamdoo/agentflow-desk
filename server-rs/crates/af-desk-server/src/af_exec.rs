@@ -18,19 +18,18 @@ use crate::publish_credential::{
     PublishCredentialHandle, strip_publish_credential_env_with_isolation,
 };
 
-pub(crate) const AF_READ_TIMEOUT: Duration = Duration::from_secs(10);
+pub const AF_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const AF_WRITE_TIMEOUT: Duration = Duration::from_secs(60);
 const AF_LONG_WRITE_TIMEOUT: Duration = Duration::from_secs(600);
 const AF_KILL_GRACE: Duration = Duration::from_secs(2);
 const AF_CALLS_LOG_MAX_BYTES: u64 = 10 * 1024 * 1024;
 
-pub(crate) struct AfAuditLogState {
+pub struct AfAuditLogState {
     last_seq: u64,
     last_len: u64,
 }
 
-pub(crate) static AF_CALLS_LOG_STATE: OnceLock<Mutex<HashMap<PathBuf, AfAuditLogState>>> =
-    OnceLock::new();
+pub static AF_CALLS_LOG_STATE: OnceLock<Mutex<HashMap<PathBuf, AfAuditLogState>>> = OnceLock::new();
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AfCallKind {
@@ -115,7 +114,7 @@ pub fn default_af_timeout(kind: AfCallKind, argv: &[String]) -> Duration {
     AF_WRITE_TIMEOUT
 }
 
-pub(crate) fn verify_locked_executable(path: &Path) -> Result<(), AfInvokeError> {
+pub fn verify_locked_executable(path: &Path) -> Result<(), AfInvokeError> {
     if !path.is_absolute() {
         return Err(AfInvokeError {
             code: "tools_lock_invalid",
@@ -205,7 +204,7 @@ fn read_tools_lock_af_path(lock_file: &Path) -> Result<PathBuf, AfInvokeError> {
     Ok(af_path)
 }
 
-pub(crate) fn read_env_var_opt(
+pub fn read_env_var_opt(
     name: &str,
     err_code: &'static str,
 ) -> Result<Option<String>, AfInvokeError> {
@@ -237,7 +236,7 @@ fn validate_state_root_path(raw: &str, label: &str) -> Result<PathBuf, AfInvokeE
     Ok(p)
 }
 
-pub(crate) fn resolve_explicit_state_root_with_env(
+pub fn resolve_explicit_state_root_with_env(
     override_root: Option<&Path>,
     state_root_env: Option<&str>,
 ) -> Result<Option<PathBuf>, AfInvokeError> {
@@ -358,7 +357,7 @@ async fn probe_state_root_from_af(
     if p.is_absolute() { Some(p) } else { None }
 }
 
-pub(crate) fn is_secret_start_refusal(code: Option<i32>, stdout: &str) -> bool {
+pub fn is_secret_start_refusal(code: Option<i32>, stdout: &str) -> bool {
     if code != Some(2) {
         return false;
     }
@@ -430,7 +429,7 @@ fn redact_cli_argv(
     out
 }
 
-pub(crate) fn append_af_call_audit(
+pub fn append_af_call_audit(
     opts: &AfInvokeOptions<'_>,
     exe: &str,
     code: Option<i32>,
@@ -458,7 +457,7 @@ fn read_existing_audit_last_seq(log_path: &Path) -> Result<u64, AfInvokeError> {
     Ok(max_seq.max(line_count))
 }
 
-pub(crate) fn append_af_call_audit_with_limit(
+pub fn append_af_call_audit_with_limit(
     opts: &AfInvokeOptions<'_>,
     exe: &str,
     code: Option<i32>,
@@ -583,7 +582,7 @@ pub fn default_xdg_af_state_root_if_locked_from(
         .map(|_| base.display().to_string())
 }
 
-pub(crate) fn default_xdg_af_state_root_if_locked() -> Option<String> {
+pub fn default_xdg_af_state_root_if_locked() -> Option<String> {
     let xdg = std::env::var("XDG_STATE_HOME").ok();
     let home = std::env::var("HOME").ok();
     default_xdg_af_state_root_if_locked_from(xdg.as_deref(), home.as_deref())
@@ -612,7 +611,7 @@ pub fn resolve_af_executable_with_default_xdg(
     )
 }
 
-pub(crate) fn read_effective_af_env(
+pub fn read_effective_af_env(
     home_dir: &Path,
     state_root_override: Option<&Path>,
 ) -> Result<(Option<String>, Option<String>), AfInvokeError> {
@@ -630,7 +629,7 @@ pub(crate) fn read_effective_af_env(
     Ok((af_bin_env, effective_state_root_env))
 }
 
-pub(crate) async fn resolve_af_launch_for_probe(
+pub async fn resolve_af_launch_for_probe(
     home_dir: &Path,
     cwd: &Path,
     state_root_override: Option<&Path>,
@@ -650,12 +649,12 @@ pub(crate) async fn resolve_af_launch_for_probe(
     Ok((launch.exe_path, launch.state_root))
 }
 
-pub(crate) struct AfLaunch {
-    pub(crate) exe_path: PathBuf,
-    pub(crate) state_root: Option<PathBuf>,
+pub struct AfLaunch {
+    pub exe_path: PathBuf,
+    pub state_root: Option<PathBuf>,
 }
 
-pub(crate) async fn resolve_af_launch(
+pub async fn resolve_af_launch(
     home_dir: &Path,
     cwd: &Path,
     state_root_override: Option<&Path>,
@@ -708,7 +707,7 @@ pub async fn invoke_af_with_env(
     run_af_with_launch(opts, launch, None).await
 }
 
-pub(crate) async fn run_af_with_launch(
+pub async fn run_af_with_launch(
     opts: AfInvokeOptions<'_>,
     launch: AfLaunch,
     stdin_bytes: Option<&[u8]>,
@@ -851,7 +850,7 @@ pub(crate) async fn run_af_with_launch(
     })
 }
 
-pub(crate) fn redact_error_message(
+pub fn redact_error_message(
     message: String,
     publish_credential: Option<&PublishCredentialHandle>,
 ) -> String {
@@ -937,7 +936,7 @@ pub fn track_start(argv: &[String]) -> Option<StartInFlight> {
     Some(StartInFlight(request_id))
 }
 
-pub(crate) fn is_start_in_flight(request_id: &str) -> bool {
+pub fn is_start_in_flight(request_id: &str) -> bool {
     STARTS_IN_FLIGHT
         .lock()
         .unwrap_or_else(PoisonError::into_inner)

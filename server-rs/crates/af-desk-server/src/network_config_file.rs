@@ -4,7 +4,7 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 
-pub(crate) fn sanitize_network_response(mut net: Value) -> Value {
+pub fn sanitize_network_response(mut net: Value) -> Value {
     if let Some(obj) = net.as_object_mut() {
         obj.remove("passwordHash");
     }
@@ -28,7 +28,7 @@ fn default_network_json(port: u16) -> Value {
     })
 }
 
-pub(crate) fn read_network_json_for_update(data_dir: &Path, port: u16) -> Result<Value, String> {
+pub fn read_network_json_for_update(data_dir: &Path, port: u16) -> Result<Value, String> {
     let file = data_dir.join("remote-access.json");
     match fs::read_to_string(&file) {
         Ok(raw) => {
@@ -47,7 +47,7 @@ pub(crate) fn read_network_json_for_update(data_dir: &Path, port: u16) -> Result
     }
 }
 
-pub(crate) fn read_network_json(data_dir: &Path, port: u16) -> Value {
+pub fn read_network_json(data_dir: &Path, port: u16) -> Value {
     let file = data_dir.join("remote-access.json");
     if let Ok(raw) = fs::read_to_string(file)
         && let Ok(val) = serde_json::from_str::<Value>(&raw)

@@ -14,7 +14,7 @@ use super::{
     parse_github_remote_url, record_error, with_inbox_input,
 };
 use crate::capability::Reason;
-pub(crate) use crate::capability::misc::regression_watch_state as capability_state;
+pub use crate::capability::misc::regression_watch_state as capability_state;
 use crate::event_hub::sync_db_events_and_notify;
 use crate::factory::ports::{InboxNotice, PortError, RepoRef};
 use crate::http_primitives::run_db;
@@ -311,7 +311,7 @@ pub(super) fn skip_stale<T>(result: Result<T, DbError>) -> Result<Option<T>, Str
 mod tests {
     use super::*;
     use crate::capability::State;
-    use crate::capability::misc::regression_watch_state_for as state_for;
+    pub use crate::capability::misc::regression_watch_state_for as state_for;
 
     #[test]
     fn class_b_off_closes_an_open_watch() {

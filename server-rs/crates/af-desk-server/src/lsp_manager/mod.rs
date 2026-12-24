@@ -426,7 +426,7 @@ struct InFlightSpawn {
 }
 
 impl InFlightSpawn {
-    fn new(identity: Arc<WorktreeIdentity>) -> Self {
+    pub fn new(identity: Arc<WorktreeIdentity>) -> Self {
         Self {
             identity,
             retired: watch::Sender::new(false),

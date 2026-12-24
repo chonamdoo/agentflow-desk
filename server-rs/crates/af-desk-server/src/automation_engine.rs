@@ -605,7 +605,7 @@ pub fn run_to_contract(r: &AutomationRunRecord) -> Value {
     v
 }
 
-pub(crate) use crate::automation_scope::target_project_id;
+pub use crate::automation_scope::target_project_id;
 
 fn compute_next_run_iso(
     auto: &AutomationRecord,
@@ -676,7 +676,7 @@ pub(crate) fn resolve_project_schedule_state(
     }
 }
 
-use crate::automation_scope::is_bot_targeted_automation;
+pub use crate::automation_scope::is_bot_targeted_automation;
 
 fn build_project_state_value(
     auto: &AutomationRecord,
@@ -1513,7 +1513,7 @@ pub fn validate_trigger_spec(trigger: &Value) -> Result<(), String> {
     Ok(())
 }
 
-pub(crate) use crate::automation_scope::resolve_effective_project_id;
+pub use crate::automation_scope::resolve_effective_project_id;
 
 fn resolve_template_value(ctx: &Value, path: &str) -> Option<String> {
     let val = ctx
@@ -3602,7 +3602,7 @@ pub async fn dispatch_automation_event(
         .0
 }
 
-pub(crate) use crate::automation_scope::runs_in_every_project;
+pub use crate::automation_scope::runs_in_every_project;
 
 pub(crate) fn automation_run_project(
     db: &DeskDb,

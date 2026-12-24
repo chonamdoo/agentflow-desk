@@ -9,7 +9,7 @@ pub(crate) fn conversation_quote_enabled_for_settings(
         .unwrap_or(false)
 }
 
-pub(crate) fn conversation_quote_state_for_data_dir(data_dir: Option<&std::path::Path>) -> State {
+pub fn conversation_quote_state_for_data_dir(data_dir: Option<&std::path::Path>) -> State {
     let settings = data_dir.map(af_desk_db::read_settings_json);
     if conversation_quote_enabled_for_settings(settings.as_ref()) {
         State::Available
@@ -18,7 +18,7 @@ pub(crate) fn conversation_quote_state_for_data_dir(data_dir: Option<&std::path:
     }
 }
 
-pub(crate) fn conversation_quote_state(probe: &ProbeCtx<'_>) -> State {
+pub fn conversation_quote_state(probe: &ProbeCtx<'_>) -> State {
     match probe.settings_value() {
         Some(settings) => {
             if conversation_quote_enabled_for_settings(Some(settings)) {
@@ -31,7 +31,7 @@ pub(crate) fn conversation_quote_state(probe: &ProbeCtx<'_>) -> State {
     }
 }
 
-pub(crate) const APPROVED_RECALL_PREREQUISITES_VERIFIED: bool = true;
+pub const APPROVED_RECALL_PREREQUISITES_VERIFIED: bool = true;
 
 fn approved_recall_state_from(settings: Option<&serde_json::Value>) -> State {
     approved_recall_state_with(settings, APPROVED_RECALL_PREREQUISITES_VERIFIED)
@@ -53,7 +53,7 @@ fn approved_recall_state_with(
     }
 }
 
-pub(crate) fn approved_recall_state_for_data_dir(data_dir: Option<&std::path::Path>) -> State {
+pub fn approved_recall_state_for_data_dir(data_dir: Option<&std::path::Path>) -> State {
     let settings = data_dir.map(af_desk_db::read_settings_json);
     approved_recall_state_from(settings.as_ref())
 }

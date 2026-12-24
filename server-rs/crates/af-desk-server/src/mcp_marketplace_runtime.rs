@@ -18,7 +18,7 @@ use subtle::ConstantTimeEq;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::process::Command;
-use tokio::time::timeout;
+pub use tokio::time::timeout;
 use url::{Host, Url};
 
 use crate::vault::{PersistenceMode, ServerVault, VaultWarning};

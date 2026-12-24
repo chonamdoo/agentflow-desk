@@ -23,7 +23,7 @@ use crate::config::HostMode;
 use crate::durable_json::ATOMIC_TMP_SEQ;
 use crate::server::{MAX_CONCURRENT_CONNECTIONS, ServerState, serve_ingress_listener};
 
-pub(crate) use crate::durable_json::write_json_atomic_durable;
+pub use crate::durable_json::write_json_atomic_durable;
 
 pub const DEFAULT_TAILSCALE_SERVE_PORT: u16 = 443;
 pub const DEFAULT_RESTORE_RETRY_DELAYS: &[Duration] = &[
@@ -101,7 +101,7 @@ pub struct TailscaleServeError {
 }
 
 impl TailscaleServeError {
-    fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
+    pub fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
         Self {
             status,
             code,

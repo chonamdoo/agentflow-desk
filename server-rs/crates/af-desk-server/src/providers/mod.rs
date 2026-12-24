@@ -38,7 +38,7 @@ use crate::setup_status::{SetupCheck, SetupProbeEnv};
 
 use self::agy::AgyAdapter;
 use self::claude::ClaudeAdapter;
-use self::codex::CodexAdapter;
+pub use self::codex::CodexAdapter;
 pub use self::live_progress::StructuredProgressSupport;
 #[cfg(feature = "synthetic-provider")]
 use self::synthetic::{SyntheticAdapter, SyntheticLocalAdapter};
@@ -2812,7 +2812,7 @@ pub(crate) mod test_descriptors {
 pub(crate) mod tests {
     use super::*;
 
-    pub(crate) use super::test_descriptors::{LOCAL_DESCRIPTOR, SYNTHETIC_DESCRIPTOR};
+    use super::test_descriptors::LOCAL_DESCRIPTOR;
 
     #[test]
     fn every_registered_provider_declares_guardable_dirs_and_credential_env_vars() {

@@ -55,7 +55,7 @@ struct NewFolder {
 }
 
 impl NewFolder {
-    fn create(path: PathBuf) -> Result<Self, Failure> {
+    pub fn create(path: PathBuf) -> Result<Self, Failure> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|err| unavailable(&path, &err))?;
         }
@@ -82,7 +82,7 @@ impl Drop for NewFolder {
     }
 }
 
-pub(super) async fn create(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
+pub async fn create(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
     if let Some(refusal) = access::refuse(&Method::POST, PROJECT_ADD, &ctx.as_af()).await {
         return refusal;
     }

@@ -32,7 +32,7 @@ use crate::http_primitives::parse_json_body_opts;
 use crate::http_primitives::{parse_query_map, run_db};
 use crate::routes_batch3::Batch3Context;
 use crate::routes_wave0::{json_error_opts, json_response_opts};
-use crate::self_improvement_learnings::{class_b_off, loop_settings};
+pub use crate::self_improvement_learnings::{class_b_off, loop_settings};
 
 use self::retro_proposals::{
     AfRetroRecommendation, AfRetroReport, AttachedLxLesson, ExistingRetroProposalRef,
@@ -396,7 +396,7 @@ fn handle_af_retro_incident_cohort_post(ctx: &AfHttpContext<'_>) -> Response<Ful
 
 pub const UNSHIP_TRIGGER: &str = "Remove the project learning, impossible-task capture and replay hooks when af core supplies project-scoped history and strengthened replay acceptance.";
 
-pub(crate) use crate::harness_issue_tool::REPORT_HARNESS_ISSUE;
+pub use crate::harness_issue_tool::REPORT_HARNESS_ISSUE;
 
 pub(crate) fn harness_issue_descriptor() -> Value {
     json!({
@@ -1179,7 +1179,7 @@ enum RefreshMode {
 }
 
 impl RefreshMode {
-    fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::Auto => "auto",
             Self::Retro => "retro",

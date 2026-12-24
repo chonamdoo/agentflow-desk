@@ -464,7 +464,7 @@ struct InflightResetGuard {
 }
 
 impl InflightResetGuard {
-    fn new(slot: Arc<CodexAccountSlot>, is_refresh: bool, started_gen: i64) -> Self {
+    pub fn new(slot: Arc<CodexAccountSlot>, is_refresh: bool, started_gen: i64) -> Self {
         Self {
             slot,
             is_refresh,
@@ -473,7 +473,7 @@ impl InflightResetGuard {
         }
     }
 
-    fn disarm(&mut self) {
+    pub fn disarm(&mut self) {
         self.disarmed = true;
     }
 }
@@ -2927,7 +2927,7 @@ mod tests {
     struct TestTempDir(PathBuf);
 
     impl TestTempDir {
-        fn new(tag: &str) -> Self {
+        pub fn new(tag: &str) -> Self {
             let dir = std::env::temp_dir().join(format!("af-codex-auth-unit-{tag}-{}", new_uuid()));
             fs::create_dir_all(&dir).expect("mkdir");
             Self(dir)

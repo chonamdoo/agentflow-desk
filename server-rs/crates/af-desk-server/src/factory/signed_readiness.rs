@@ -1476,7 +1476,7 @@ mod tests {
     }
 
     impl TempEnv {
-        fn new(label: &str) -> Self {
+        pub fn new(label: &str) -> Self {
             let unique = format!(
                 "af-sr-{label}-{}-{}",
                 std::process::id(),

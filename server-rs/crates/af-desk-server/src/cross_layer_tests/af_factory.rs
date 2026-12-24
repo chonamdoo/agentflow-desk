@@ -17,7 +17,7 @@ struct Fixture {
 }
 
 impl Fixture {
-    fn new() -> Self {
+    pub fn new() -> Self {
         let root = std::env::temp_dir().join(format!("af-wt-retire-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&root).expect("temp root");
         let root = fs::canonicalize(root).expect("canonical root");

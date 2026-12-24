@@ -237,7 +237,7 @@ mod tests {
     }
 
     impl TestHarness {
-        fn new(label: &str) -> Self {
+        pub fn new(label: &str) -> Self {
             let data_dir = std::env::temp_dir().join(format!(
                 "af-2222-{label}-{}-{}",
                 std::process::id(),

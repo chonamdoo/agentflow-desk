@@ -54,7 +54,7 @@ use crate::session_runner::{
     merge_activity_events, persist_usage_snapshot, push_activity_event,
     resolve_agy_env_for_session,
 };
-use crate::turn_files::FileEvidence;
+pub use crate::turn_files::FileEvidence;
 #[cfg(test)]
 use crate::workspace_isolation::classify_executed_cwd;
 use crate::workspace_isolation::{BotCwdKind, classify_bot_cwd};
@@ -326,7 +326,7 @@ struct LegacySubagentIngestor {
 }
 
 impl LegacySubagentIngestor {
-    fn new(harness: LegacySubagentHarness) -> Self {
+    pub fn new(harness: LegacySubagentHarness) -> Self {
         Self {
             harness,
             cursor_saw_result: false,

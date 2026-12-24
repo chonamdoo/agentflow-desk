@@ -1338,7 +1338,7 @@ struct BorrowedInFlightClaimGuard<'a> {
 }
 
 impl<'a> BorrowedInFlightClaimGuard<'a> {
-    fn new(projector: &'a mut FleetProjector, claimed: Vec<(String, bool)>) -> Self {
+    pub fn new(projector: &'a mut FleetProjector, claimed: Vec<(String, bool)>) -> Self {
         Self {
             projector,
             remaining: claimed.into_iter().collect(),
@@ -1370,7 +1370,7 @@ struct SharedInFlightClaimGuard {
 }
 
 impl SharedInFlightClaimGuard {
-    fn new(inner: Arc<Mutex<FleetProjector>>, claimed: Vec<(String, bool)>) -> Self {
+    pub fn new(inner: Arc<Mutex<FleetProjector>>, claimed: Vec<(String, bool)>) -> Self {
         Self {
             inner,
             remaining: claimed.into_iter().collect(),

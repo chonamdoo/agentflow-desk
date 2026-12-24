@@ -5,7 +5,7 @@ use crate::agy_routing::{
     PROPOSE_NEXT_ACTIONS_TOOL, RoomRouteSpec, RoutingCall, RoutingMcpServer, RoutingToolset,
 };
 use crate::cli_turn_types::{CliUsageSnapshot, ToolProfile, TurnPermissionPolicy};
-use crate::providers::codex::ingest_codex_value;
+pub use crate::providers::codex::ingest_codex_value;
 use crate::providers::{IsolationScope, ResolvedPermission, SupportedProvider, UsageMode};
 
 #[test]

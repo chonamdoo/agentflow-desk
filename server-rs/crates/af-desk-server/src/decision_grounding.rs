@@ -562,7 +562,7 @@ mod tests {
     struct TempRoot(PathBuf);
 
     impl TempRoot {
-        fn new() -> Self {
+        pub fn new() -> Self {
             let dir = std::env::temp_dir().join(format!("af-grounding-{}", uuid::Uuid::new_v4()));
             fs::create_dir_all(&dir).expect("create temp root");
             Self(dir)

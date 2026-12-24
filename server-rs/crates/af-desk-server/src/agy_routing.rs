@@ -51,7 +51,7 @@ pub(crate) const ALLOWED_ACTION_KINDS: [&str; 6] = [
     "dismiss",
 ];
 
-const MCP_PATH: &str = "/mcp";
+pub const MCP_PATH: &str = "/mcp";
 const MCP_PROTOCOL_VERSION_HEADER: &str = "mcp-protocol-version";
 const MAX_REQUEST_BODY_BYTES: usize = 64 * 1024;
 const MAX_CONNECTIONS: usize = 8;
@@ -67,8 +67,8 @@ pub(crate) const MAX_TRIANGULATION_EVIDENCE_REFS: usize = 16;
 pub(crate) const MAX_TRIANGULATION_REF_CHARS: usize = 512;
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(5);
 const BODY_READ_TIMEOUT: Duration = Duration::from_secs(5);
-const PROTOCOL_VERSIONS: [&str; 2] = ["2025-06-18", "2025-11-25"];
-const LATEST_PROTOCOL_VERSION: &str = "2025-11-25";
+pub const PROTOCOL_VERSIONS: [&str; 2] = ["2025-06-18", "2025-11-25"];
+pub const LATEST_PROTOCOL_VERSION: &str = "2025-11-25";
 const JSONRPC_PARSE_ERROR: i64 = -32700;
 const JSONRPC_INVALID_REQUEST: i64 = -32600;
 const JSONRPC_METHOD_NOT_FOUND: i64 = -32601;
@@ -1404,7 +1404,7 @@ impl DecisionGate {
     }
 }
 
-struct RoutingShared {
+pub struct RoutingShared {
     toolset: RoutingToolset,
     token: String,
     port: u16,
@@ -1522,7 +1522,7 @@ fn random_bearer_token() -> std::io::Result<String> {
     Ok(token)
 }
 
-async fn accept_connections(listener: TcpListener, shared: Arc<RoutingShared>) {
+pub async fn accept_connections(listener: TcpListener, shared: Arc<RoutingShared>) {
     let mut connections = JoinSet::new();
     loop {
         tokio::select! {
@@ -1645,7 +1645,7 @@ fn admit_request(request: &Request<Incoming>, shared: &RoutingShared) -> Result<
     Ok(())
 }
 
-fn status_response(status: StatusCode) -> RoutingResponse {
+pub fn status_response(status: StatusCode) -> RoutingResponse {
     let mut response = Response::new(Full::new(Bytes::new()));
     *response.status_mut() = status;
     response

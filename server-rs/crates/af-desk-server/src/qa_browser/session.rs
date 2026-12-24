@@ -6,7 +6,7 @@ use uuid::Uuid;
 
 use super::cdp::Cdp;
 use super::diagnostics::Diagnostics;
-use super::policy::Viewport;
+pub use super::policy::Viewport;
 use super::process::BrowserProcess;
 use super::{QaError, QaResult};
 

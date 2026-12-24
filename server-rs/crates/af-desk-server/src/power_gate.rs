@@ -7,7 +7,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use tokio::process::Command as TokioCommand;
 use tokio::sync::{Mutex as AsyncMutex, watch};
-use tokio::time::timeout;
+pub use tokio::time::timeout;
 
 #[cfg(target_os = "macos")]
 const DEFAULT_SETTLE_COOLDOWN_MS: u64 = 10_000;

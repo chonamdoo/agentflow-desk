@@ -41,7 +41,7 @@ struct TempTestDir {
 }
 
 impl TempTestDir {
-    fn new(prefix: &str) -> Self {
+    pub fn new(prefix: &str) -> Self {
         let path = std::env::temp_dir().join(format!("{prefix}-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&path).expect("create temp test dir");
         Self { path }

@@ -33,11 +33,11 @@ pub struct GhCli {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct PullRequestHead {
-    pub(crate) number: u64,
-    pub(crate) is_open: bool,
-    pub(crate) branch: String,
-    pub(crate) commit: String,
+pub struct PullRequestHead {
+    pub number: u64,
+    pub is_open: bool,
+    pub branch: String,
+    pub commit: String,
 }
 
 impl PullRequestHead {
@@ -124,7 +124,7 @@ fn normalize_issue_json(item: &Value) -> Option<Value> {
     }))
 }
 
-pub(crate) fn normalize_author_association(raw: &Value) -> Option<String> {
+pub fn normalize_author_association(raw: &Value) -> Option<String> {
     let assoc = str_field(raw, "authorAssociation", None)
         .or_else(|| str_field(raw, "author_association", None))?
         .to_ascii_lowercase();
@@ -321,7 +321,7 @@ fn parse_issue_comments_with_mode(
     parsed[parsed.len().saturating_sub(cap)..].to_vec()
 }
 
-pub(crate) fn parse_issue_comments(raw: Option<&Value>, fallback_url: &str) -> Vec<Value> {
+pub fn parse_issue_comments(raw: Option<&Value>, fallback_url: &str) -> Vec<Value> {
     parse_issue_comments_with_mode(raw, fallback_url, false)
 }
 
@@ -389,8 +389,8 @@ impl GhCli {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn with_env(
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_env(
         test_gh_bin: Option<String>,
         path_env: Option<String>,
         system_dirs: Vec<PathBuf>,
@@ -416,11 +416,11 @@ impl GhCli {
         self
     }
 
-    pub(crate) fn timeout(&self) -> Duration {
+    pub fn timeout(&self) -> Duration {
         self.timeout
     }
 
-    pub(crate) fn issue_page_limit(&self) -> usize {
+    pub fn issue_page_limit(&self) -> usize {
         self.issue_page_limit
     }
 
@@ -442,7 +442,7 @@ impl GhCli {
         )
     }
 
-    pub(crate) async fn run_gh(&self, args: &[String]) -> Result<String, PortError> {
+    pub async fn run_gh(&self, args: &[String]) -> Result<String, PortError> {
         let bin = self.resolve_binary()?;
         let mut cmd = Command::new(&bin);
         strip_publish_credential_env(&mut cmd);
@@ -604,7 +604,7 @@ impl GhCli {
         .await
     }
 
-    pub(crate) async fn pull_request_heads(
+    pub async fn pull_request_heads(
         &self,
         repo: &RepoRef,
         branch: Option<&str>,
@@ -718,7 +718,7 @@ impl GhCli {
         Ok(normalize_author_association(&raw))
     }
 
-    pub(crate) async fn view_pr_details_for_feedback(
+    pub async fn view_pr_details_for_feedback(
         &self,
         repo: &RepoRef,
         number: u64,
@@ -759,7 +759,7 @@ impl GhCli {
         Ok(pr)
     }
 
-    pub(crate) async fn view_trusted_pr_review_comments(
+    pub async fn view_trusted_pr_review_comments(
         &self,
         repo: &RepoRef,
         number: u64,
@@ -796,7 +796,7 @@ impl GhCli {
         Ok(sorted)
     }
 
-    pub(crate) async fn check_spot_check_label(
+    pub async fn check_spot_check_label(
         &self,
         repo: &RepoRef,
         label: &str,
@@ -813,7 +813,7 @@ impl GhCli {
         }
     }
 
-    pub(crate) async fn spot_check_issue_by_marker(
+    pub async fn spot_check_issue_by_marker(
         &self,
         repo: &RepoRef,
         id: &str,
@@ -1119,7 +1119,7 @@ fn inline_comment_sort_key(idx: usize, comment: &Value) -> (Option<i64>, Option<
     (ts, id, idx)
 }
 
-pub(crate) fn filter_and_sort_inline_review_comments(raw: Vec<Value>) -> Vec<Value> {
+pub fn filter_and_sort_inline_review_comments(raw: Vec<Value>) -> Vec<Value> {
     let mut active: Vec<(usize, Value)> = raw
         .into_iter()
         .enumerate()
@@ -1170,7 +1170,7 @@ fn is_gh_not_found(code: Option<i32>, stderr: &str, stdout: &str) -> bool {
     .any(|needle| combined.contains(needle))
 }
 
-pub(crate) fn validate_safe_cli_value(value: &str, field: &str) -> Result<String, PortError> {
+pub fn validate_safe_cli_value(value: &str, field: &str) -> Result<String, PortError> {
     let trimmed = value.trim();
     if trimmed.is_empty()
         || trimmed.starts_with('-')

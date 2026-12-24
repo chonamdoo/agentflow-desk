@@ -23,8 +23,8 @@ const SUMMARY_LINE_MAX_CHARS: usize = 220;
 const PRIOR_SUMMARY_MAX_BYTES: usize = 4_096;
 const SUMMARY_HEADING: &str = "## 이전 체인 컨텍스트 요약";
 
-use crate::chain_summary::DIRECTION_SECTION;
-pub(crate) use crate::chain_summary::bound_chain_summary;
+pub use crate::chain_summary::DIRECTION_SECTION;
+pub use crate::chain_summary::bound_chain_summary;
 const PRIOR_HEADING: &str = "### 직전 요약\n\n";
 
 fn clip_summary_line(raw: &str, max_chars: usize) -> String {

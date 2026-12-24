@@ -71,7 +71,7 @@ pub struct SshAttachError {
 }
 
 impl SshAttachError {
-    fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
+    pub fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
         Self {
             status,
             code,

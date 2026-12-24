@@ -40,7 +40,7 @@ use crate::setup_status::{
     SetupCheck, SetupProbeEnv, base_provider_check, contains_ascii_ci, elapsed_ms, fix_cmd,
     format_run_detail, locate_provider_binary, parse_codex_login, parse_version, run_cli_command,
 };
-use crate::turn_files::FileEvidence;
+pub use crate::turn_files::FileEvidence;
 use af_protocol::policy::ConfigWriteRoot;
 use af_protocol::providers::{ProviderId, ProviderRegistration};
 
@@ -379,7 +379,7 @@ pub(crate) fn attach_room_routing(
     spawn.args.splice(index..index, args);
 }
 
-pub(crate) fn append_codex_mcp_server_args(
+pub fn append_codex_mcp_server_args(
     args: &mut Vec<String>,
     env: &mut std::collections::BTreeMap<String, String>,
     server_name: &str,
@@ -1454,7 +1454,7 @@ pub fn parse_codex_model_list_page(result: &Value) -> Result<(Vec<Value>, Option
     Ok((out, next_cursor))
 }
 
-pub(crate) async fn initialize_codex_metadata(
+pub async fn initialize_codex_metadata(
     stdin: &mut tokio::process::ChildStdin,
     lines: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
     subscription_only: bool,

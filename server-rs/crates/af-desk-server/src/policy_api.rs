@@ -125,7 +125,7 @@ impl Runtime {
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct DirectApiInputs<'a> {
-    pub(crate) probe: Option<capability::DirectApiCapabilityProbe>,
+    pub probe: Option<capability::DirectApiCapabilityProbe>,
     pub(crate) account_ready: bool,
     pub(crate) pricing: Option<&'a dyn crate::direct_api::DirectApiPricingCatalog>,
 }

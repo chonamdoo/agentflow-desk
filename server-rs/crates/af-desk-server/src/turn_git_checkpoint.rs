@@ -7,8 +7,10 @@ use af_desk_db::models::SessionRecord;
 use af_desk_db::write::now_iso;
 
 use crate::event_hub::sync_db_events_and_notify;
-use crate::git_checkpoint::{checkpoint_ref, git_top_level, run_isolated_git_env, snapshot_tree};
-use crate::isolated_git::{git_resolve_commit, run_isolated_git};
+pub use crate::git_checkpoint::{
+    checkpoint_ref, git_top_level, run_isolated_git_env, snapshot_tree,
+};
+pub use crate::isolated_git::{git_resolve_commit, run_isolated_git};
 use crate::session_runner::is_everyday_session_record;
 
 pub(crate) fn is_af_run_session(session: &SessionRecord) -> bool {

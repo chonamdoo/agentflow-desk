@@ -52,11 +52,11 @@ impl RecallProjectScope {
         Self::Projects(Vec::new())
     }
 
-    pub(crate) fn is_restricted(&self) -> bool {
+    pub fn is_restricted(&self) -> bool {
         matches!(self, Self::Projects(_))
     }
 
-    pub(crate) fn allows(&self, project_id: Option<&str>, aliases: &Registry) -> bool {
+    pub fn allows(&self, project_id: Option<&str>, aliases: &Registry) -> bool {
         match self {
             Self::Unrestricted => true,
             Self::Projects(allowed) => project_id.is_some_and(|raw| {
@@ -79,25 +79,21 @@ impl RecallProjectScope {
         }
     }
 
-    pub(crate) fn allows_projectless(&self) -> bool {
+    pub fn allows_projectless(&self) -> bool {
         match self {
             Self::Unrestricted => true,
             Self::Projects(allowed) => !allowed.is_empty(),
         }
     }
 
-    pub(crate) fn allows_or_projectless(
-        &self,
-        project_id: Option<&str>,
-        aliases: &Registry,
-    ) -> bool {
+    pub fn allows_or_projectless(&self, project_id: Option<&str>, aliases: &Registry) -> bool {
         match project_id.map(str::trim).filter(|id| !id.is_empty()) {
             Some(id) => self.allows(Some(id), aliases),
             None => self.allows_projectless(),
         }
     }
 
-    pub(crate) fn same_project_id(a: &str, b: &str, aliases: &Registry) -> bool {
+    pub fn same_project_id(a: &str, b: &str, aliases: &Registry) -> bool {
         if a == b {
             return true;
         }
@@ -108,7 +104,7 @@ impl RecallProjectScope {
         a_stored == b_stored
     }
 
-    pub(crate) fn allows_requested(
+    pub fn allows_requested(
         &self,
         requested: Option<&str>,
         project_id: Option<&str>,
@@ -123,11 +119,7 @@ impl RecallProjectScope {
             })
     }
 
-    pub(crate) fn allowed_ids(
-        &self,
-        requested: Option<&str>,
-        aliases: &Registry,
-    ) -> Option<Vec<String>> {
+    pub fn allowed_ids(&self, requested: Option<&str>, aliases: &Registry) -> Option<Vec<String>> {
         let mut ids = self.owned_ids(requested, aliases)?;
         if requested.is_none() && self.allows_projectless() {
             ids.push(String::new());
@@ -159,7 +151,7 @@ impl RecallProjectScope {
         Some(ids.into_iter().collect())
     }
 
-    pub(crate) fn aliases_in(&self, db: &DeskDb) -> Result<Registry, DbError> {
+    pub fn aliases_in(&self, db: &DeskDb) -> Result<Registry, DbError> {
         if self.is_restricted() {
             Registry::aliases(db)
         } else {
@@ -167,24 +159,21 @@ impl RecallProjectScope {
         }
     }
 
-    pub(crate) fn allowed_in(&self, db: &DeskDb) -> Result<Option<Vec<String>>, DbError> {
+    pub fn allowed_in(&self, db: &DeskDb) -> Result<Option<Vec<String>>, DbError> {
         if !self.is_restricted() {
             return Ok(None);
         }
         Ok(self.allowed_ids(None, &Registry::aliases(db)?))
     }
 
-    pub(crate) fn owned_in(&self, db: &DeskDb) -> Result<Option<Vec<String>>, DbError> {
+    pub fn owned_in(&self, db: &DeskDb) -> Result<Option<Vec<String>>, DbError> {
         if !self.is_restricted() {
             return Ok(None);
         }
         Ok(self.owned_ids(None, &Registry::aliases(db)?))
     }
 
-    pub(crate) fn project_filter(
-        self,
-        db: &DeskDb,
-    ) -> Result<impl Fn(&str) -> bool + use<>, DbError> {
+    pub fn project_filter(self, db: &DeskDb) -> Result<impl Fn(&str) -> bool + use<>, DbError> {
         let aliases = match self {
             Self::Unrestricted => Registry::default(),
             Self::Projects(_) => Registry::aliases(db)?,
@@ -195,7 +184,7 @@ impl RecallProjectScope {
 
 pub type RecallScope = Result<RecallProjectScope, RecallError>;
 
-pub(crate) fn recall_error(status: StatusCode, code: &'static str, message: &str) -> RecallError {
+pub fn recall_error(status: StatusCode, code: &'static str, message: &str) -> RecallError {
     RecallError {
         status,
         code,
@@ -213,10 +202,10 @@ pub fn recall_scope_unverified() -> RecallScope {
 }
 
 tokio::task_local! {
-    pub(crate) static REQUEST_SCOPE: RecallProjectScope;
+    pub static REQUEST_SCOPE: RecallProjectScope;
 }
 
-pub(crate) fn read_scope(fallback: &RecallScope) -> RecallProjectScope {
+pub fn read_scope(fallback: &RecallScope) -> RecallProjectScope {
     REQUEST_SCOPE.try_with(Clone::clone).unwrap_or_else(|_| {
         fallback
             .clone()

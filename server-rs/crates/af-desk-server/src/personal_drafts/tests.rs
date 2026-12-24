@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 struct Access(DraftScope, Arc<AtomicBool>);
 
 impl Access {
-    fn new(account: &str) -> Self {
+    pub fn new(account: &str) -> Self {
         Self(
             DraftScope {
                 account_id: account.into(),

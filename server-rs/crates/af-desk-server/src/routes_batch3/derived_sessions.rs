@@ -26,7 +26,7 @@ use crate::features::af_cli::cli::{
     AfCallKind, AfInvokeOptions, classify_project_add_refusal, invoke_af_with_options,
     parse_project_add_registration, project_add_invoke_error_payload,
 };
-use crate::git_checkpoint::{TempIndexDir, run_isolated_git_env, snapshot_tree};
+pub use crate::git_checkpoint::{TempIndexDir, run_isolated_git_env, snapshot_tree};
 use crate::http_primitives::run_db;
 use crate::providers::SupportedProvider;
 use crate::routes_batch3::studios_workbench_factory::{
@@ -38,9 +38,9 @@ use crate::session_runner::{SpawnTurnParams, is_everyday_session_record};
 use crate::workspace_isolation::sibling_workspace_root;
 use crate::worktree_identity::{PathBinding, WorktreeIdentity, WorktreeProbe};
 
-pub(crate) use crate::git_checkpoint::git_top_level;
+pub use crate::git_checkpoint::git_top_level;
 pub use crate::git_checkpoint::{checkpoint_ref, ref_component};
-pub(crate) use crate::isolated_git::{git_resolve_commit, run_isolated_git};
+pub use crate::isolated_git::{git_resolve_commit, run_isolated_git};
 pub(crate) use crate::turn_git_checkpoint::is_af_run_session;
 
 const TITLE_MAX: usize = 200;
@@ -57,7 +57,7 @@ enum DerivedKind {
 }
 
 impl DerivedKind {
-    const fn as_str(self) -> &'static str {
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::Handoff => "handoff",
             Self::Review => "review",

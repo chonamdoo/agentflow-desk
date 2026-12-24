@@ -499,7 +499,7 @@ pub(crate) fn genui_block_project_id(block: &Value) -> Option<String> {
     .find_map(|p| non_empty(block.pointer(p)))
 }
 
-pub(crate) use crate::registered_repo::registered_repo_root;
+pub use crate::registered_repo::registered_repo_root;
 
 fn bot_configured_provider(db: &DeskDb, bot_id: &str) -> Option<SupportedProvider> {
     let pref = db

@@ -110,7 +110,11 @@ impl WorktreeRemovalOutcome {
         Self::new("skipped_external", Some(reason), Some(message.into()))
     }
 
-    fn new(status: &'static str, reason: Option<&'static str>, message: Option<String>) -> Self {
+    pub fn new(
+        status: &'static str,
+        reason: Option<&'static str>,
+        message: Option<String>,
+    ) -> Self {
         Self {
             status,
             reason,
@@ -812,7 +816,7 @@ struct MovedWorktree {
 }
 
 impl MovedWorktree {
-    async fn finish(self) -> WorktreeRemovalOutcome {
+    pub async fn finish(self) -> WorktreeRemovalOutcome {
         let current = match WorktreeIdentity::capture(&self.path) {
             WorktreeProbe::Present(current)
                 if current.same_directory(&self.original)
@@ -2744,7 +2748,7 @@ mod tests {
     }
 
     impl Fixture {
-        fn new() -> Self {
+        pub fn new() -> Self {
             let root = std::env::temp_dir().join(format!("af-wt-retire-{}", uuid::Uuid::new_v4()));
             fs::create_dir_all(&root).expect("temp root");
             let root = fs::canonicalize(root).expect("canonical root");

@@ -10,7 +10,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
-use crate::capability::{Capability, ProbeCtx, State, capability_state, unavailable_response};
+pub use crate::capability::{Capability, ProbeCtx, State, capability_state, unavailable_response};
 use crate::http_primitives::run_db;
 use crate::personal_access::{PersonalAssistContext, PersonalAssistGrant};
 use crate::routes_batch3::Batch3Context;

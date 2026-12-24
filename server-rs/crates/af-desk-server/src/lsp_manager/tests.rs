@@ -358,7 +358,7 @@ struct TempTestDir {
 }
 
 impl TempTestDir {
-    fn new(label: &str) -> Self {
+    pub fn new(label: &str) -> Self {
         let root = std::env::temp_dir().join(format!("af-lsp-test-{label}-{}", Uuid::new_v4()));
         fs::create_dir_all(&root).expect("create temp test dir");
         Self { root }
@@ -439,7 +439,7 @@ struct MockRssSampler {
 }
 
 impl MockRssSampler {
-    fn new(default_bytes: u64) -> Self {
+    pub fn new(default_bytes: u64) -> Self {
         Self {
             values: Mutex::new(BTreeMap::new()),
             default_bytes: AtomicU64::new(default_bytes),
@@ -474,7 +474,7 @@ struct LocalFakeArtifactSource {
 }
 
 impl LocalFakeArtifactSource {
-    fn new(payload: Vec<u8>, chunk_size: usize, chunk_delay: Duration) -> Self {
+    pub fn new(payload: Vec<u8>, chunk_size: usize, chunk_delay: Duration) -> Self {
         Self {
             payload,
             chunk_size,

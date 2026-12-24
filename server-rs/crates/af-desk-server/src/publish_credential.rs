@@ -82,7 +82,7 @@ impl PublishCredentialError {
         Self::new(PublishCredentialErrorCode::Unreadable, message)
     }
 
-    fn new(code: PublishCredentialErrorCode, message: impl Into<String>) -> Self {
+    pub fn new(code: PublishCredentialErrorCode, message: impl Into<String>) -> Self {
         Self {
             code,
             message: message.into(),

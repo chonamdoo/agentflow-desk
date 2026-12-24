@@ -26,10 +26,10 @@ use crate::mobile_project_scope::{
 use crate::mobile_project_writes::{
     Refusal, WriteCheck, foreign_write_refusal, is_fixed_path_word,
 };
-use crate::recall_scope::REQUEST_SCOPE;
+pub use crate::recall_scope::REQUEST_SCOPE;
 use crate::routes_wave0::json_error_opts;
 
-pub(crate) use crate::recall_scope::read_scope;
+pub use crate::recall_scope::read_scope;
 
 pub(crate) async fn with_request_scope<F: Future>(scope: RecallProjectScope, work: F) -> F::Output {
     REQUEST_SCOPE.scope(scope, work).await

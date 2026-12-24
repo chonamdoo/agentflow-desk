@@ -21,7 +21,7 @@ use url::Url;
 use uuid::Uuid;
 
 use crate::capability_status::{CAPABILITY_UNAVAILABLE_CODE, Capability, Reason, reason_status};
-use policy::Viewport;
+pub use policy::Viewport;
 use process::{BrowserProcess, PrivateDirectory, find_browser, prepare_profiles};
 use session::Session;
 
@@ -103,7 +103,7 @@ impl QaBrowserManager {
         json!({"browserAvailable": browser.is_some(), "browserPath": *browser, "sessions": summaries})
     }
 
-    async fn create(
+    pub async fn create(
         self: &Arc<Self>,
         viewport: Viewport,
         url: Option<Url>,
@@ -246,7 +246,7 @@ pub struct QaError {
 }
 
 impl QaError {
-    fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
+    pub fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
         Self {
             status,
             code,
@@ -286,7 +286,7 @@ impl QaError {
         Self::new(StatusCode::BAD_GATEWAY, "qa_operation_failed", message)
     }
 
-    fn timeout(message: &str) -> Self {
+    pub fn timeout(message: &str) -> Self {
         Self::new(StatusCode::GATEWAY_TIMEOUT, "qa_timeout", message)
     }
 

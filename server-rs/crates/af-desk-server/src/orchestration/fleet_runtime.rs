@@ -829,7 +829,7 @@ mod tests {
     }
 
     impl RecordingPort {
-        fn new(session_id: String) -> Self {
+        pub fn new(session_id: String) -> Self {
             Self {
                 session_id,
                 deliveries: std::sync::Mutex::new(Vec::new()),

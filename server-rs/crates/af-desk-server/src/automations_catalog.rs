@@ -4,7 +4,7 @@ use crate::automation_engine::{
     slugify, validate_trigger_spec,
 };
 use crate::features::read_api::registry::Registry;
-use crate::mobile_project_scope::retain_automations;
+pub use crate::mobile_project_scope::retain_automations;
 use crate::schedule::ParsedCron;
 use af_desk_db::models::AutomationRecord;
 use af_desk_db::{DbError, DeskDb, read_automations_enabled, read_settings_json};

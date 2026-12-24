@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
-use crate::capability::{AfCliCapabilitySummary, FeatureSupport};
+pub use crate::capability::{AfCliCapabilitySummary, FeatureSupport};
 use crate::publish_credential::strip_publish_credential_env_with_isolation;
 
 use super::cli::{default_xdg_af_state_root_if_locked_from, resolve_af_executable_with_env};
@@ -291,7 +291,7 @@ pub(crate) struct ProbeRequest<'a> {
 }
 
 impl AfCliCapabilityProbe {
-    pub(crate) fn new(data_dir: Option<PathBuf>) -> Self {
+    pub fn new(data_dir: Option<PathBuf>) -> Self {
         Self::with_runner(data_dir, Arc::new(ProcessAfProbeRunner))
     }
 

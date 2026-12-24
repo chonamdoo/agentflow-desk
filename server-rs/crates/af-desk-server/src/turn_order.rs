@@ -23,7 +23,7 @@ struct ConversationQueue {
 }
 
 impl ConversationQueue {
-    fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             order: VecDeque::new(),
             wake: Arc::new(Notify::new()),

@@ -1164,7 +1164,7 @@ struct InflightSlotGuard {
 }
 
 impl InflightSlotGuard {
-    fn finish(mut self, result: ClaudeAccountProbeResult) {
+    pub fn finish(mut self, result: ClaudeAccountProbeResult) {
         self.remove_slot();
         if let Some(tx) = self.tx.take() {
             let _ = tx.send(result);

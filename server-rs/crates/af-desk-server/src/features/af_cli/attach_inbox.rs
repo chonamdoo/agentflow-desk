@@ -25,7 +25,7 @@ struct AfInboxVersion {
 }
 
 impl AfInboxVersion {
-    fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             server_id: new_uuid(),
             revision: Mutex::new(0),

@@ -1490,7 +1490,7 @@ struct BotTurnFailure {
 }
 
 impl BotTurnFailure {
-    fn new(
+    pub fn new(
         error: CliTurnError,
         provider: Option<String>,
         model: Option<String>,
@@ -3471,7 +3471,7 @@ struct ChainPassGuard {
 }
 
 impl ChainPassGuard {
-    fn new(db: Arc<DeskDb>, chain_id: Option<String>, pass_id: String, active: bool) -> Self {
+    pub fn new(db: Arc<DeskDb>, chain_id: Option<String>, pass_id: String, active: bool) -> Self {
         Self {
             db,
             chain_id,

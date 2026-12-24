@@ -20,8 +20,10 @@ use crate::approved_recall::RecallProjectScope;
 use crate::artifact_security::{
     content_disposition_header, safe_inline_content_type, with_sandboxed_artifact_headers,
 };
-use crate::incident_store::{IncidentHttpError, foreign_incident_ids, load_incidents_store_strict};
-use crate::mobile_project_scope::record_in_scope;
+pub use crate::incident_store::{
+    IncidentHttpError, foreign_incident_ids, load_incidents_store_strict,
+};
+pub use crate::mobile_project_scope::record_in_scope;
 use crate::provider_secrets_store::{
     account_probe_status, account_secret_configured, has_configured_secret,
 };

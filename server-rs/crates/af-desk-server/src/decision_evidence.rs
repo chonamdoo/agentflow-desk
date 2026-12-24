@@ -89,7 +89,7 @@ const EVIDENCE_TOP_LEVEL_KEYS: [&str; 7] = [
     "triangulation",
 ];
 
-fn is_zero(value: &u32) -> bool {
+pub fn is_zero(value: &u32) -> bool {
     *value == 0
 }
 
