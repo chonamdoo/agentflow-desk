@@ -69,6 +69,7 @@ cli_guard_enter() {
   unset IFS
   CLI_GUARD_HOME="$(mktemp -d /tmp/afh-XXXXXX)" || return 1
   printf '[user]\n\tname = Test\n\temail = test@example.invalid\n' > "$CLI_GUARD_HOME/.gitconfig"
+  export AFDESK_TEST_PINNED_AF_LOCK_ROOT="${AFDESK_TEST_PINNED_AF_LOCK_ROOT:-${AGENT_FLOW_STATE_ROOT:-${XDG_STATE_HOME:-$HOME/.local/state}/agent-flow}}"
   export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
   export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
   export HOME="$CLI_GUARD_HOME"

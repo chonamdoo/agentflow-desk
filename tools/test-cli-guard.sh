@@ -42,6 +42,7 @@ check '[ "$HOME" != "'"$FAKE_HOME"'" ] && [ ! -e "$HOME/.local/bin/claude" ]' "H
 check '[ -z "${XDG_STATE_HOME:-}" ] && [ -z "${AFDESK_TEST_PROVIDER_BIN:-}" ]' "XDG or provider override survives"
 check '[ -z "${AFDESK_TEST_DISCOVERY_BIN_NEWPROVIDER:-}" ]' "an inherited discovery override survives"
 check 'stub="$(command -v claude)" && [ -f "${stub%/*}/.cli-guard-stubs" ]' "the stub folder is not marked"
+check '[ "$AFDESK_TEST_PINNED_AF_LOCK_ROOT" = "'"$FAKE_HOME"'/state/agent-flow" ]' "the pinned af lock folder is not named"
 check '[ "$(neighbor)" = kept ]' "a neighbor of the CLI is gone"
 check 'case "$(command -v claude)$(command -v newprovider)" in *path-tail*) exit 1 ;; esac' "the real CLI is still found"
 check 'case ":$PATH:" in *":'"$FAKE_REAL"':"*) exit 1 ;; esac' "the folder with the real CLI stays on PATH"

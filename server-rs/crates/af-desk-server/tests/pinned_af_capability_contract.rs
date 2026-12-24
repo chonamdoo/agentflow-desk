@@ -13,8 +13,7 @@ use std::process::Stdio;
 
 use af_desk_server::features::af_cli::attach_inbox::{af_action_choice_key, af_action_key};
 use af_desk_server::features::af_cli::cli::{
-    build_screen_af_op_argv, default_xdg_af_state_root_if_locked_from,
-    resolve_af_executable_with_env,
+    build_screen_af_op_argv, resolve_af_executable_with_env,
 };
 use af_desk_server::features::af_cli::compositions::CUSTOM_WORKFLOW_CAPABILITY;
 use af_desk_server::features::af_cli::review::{
@@ -36,17 +35,41 @@ const PINNED_VERSION: &str = "2.0.0-alpha.2";
 const PINNED_MACOS_ARM64_SHA256: &str =
     "acb0c4f586e9a615ca030090017f3e39fdb041fa8f36c77109f6195984642a7f";
 
+const PINNED_AF_LOCK_ROOT_ENV: &str = "AFDESK_TEST_PINNED_AF_LOCK_ROOT";
+
+fn assert_throwaway_home() {
+    let temp_dirs: Vec<PathBuf> = [env::temp_dir(), PathBuf::from("/tmp")]
+        .iter()
+        .filter_map(|dir| dir.canonicalize().ok())
+        .collect();
+    let is_throwaway = |value: &OsStr| {
+        Path::new(value)
+            .canonicalize()
+            .is_ok_and(|real| temp_dirs.iter().any(|dir| real.starts_with(dir)))
+    };
+    let home = env::var_os("HOME").expect("HOME");
+    assert!(
+        is_throwaway(&home),
+        "pinned af writes under HOME: run through `bash tools/cli-guard.sh cargo test ...`"
+    );
+    for name in ["XDG_STATE_HOME", "AGENT_FLOW_STATE_ROOT"] {
+        assert!(
+            env::var_os(name).is_none_or(|value| is_throwaway(&value)),
+            "pinned af writes under {name}: it must point to a temporary folder"
+        );
+    }
+}
+
+async fn start_sandbox(label: &str) -> SandboxHarness {
+    assert_throwaway_home();
+    SandboxHarness::start(label).await
+}
+
 fn verified_af(dir: &Path) -> (PathBuf, String, String) {
-    let state = env::var_os("AGENT_FLOW_STATE_ROOT")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            default_xdg_af_state_root_if_locked_from(
-                env::var("XDG_STATE_HOME").ok().as_deref(),
-                env::var("HOME").ok().as_deref(),
-            )
-            .expect("pinned af requires tools.lock.json in the agent-flow state root")
-            .into()
-        });
+    let state = PathBuf::from(
+        env::var_os(PINNED_AF_LOCK_ROOT_ENV)
+            .expect("tools/cli-guard.sh names the folder with the pinned af tools.lock.json"),
+    );
     let path = resolve_af_executable_with_env(&state, None, None, None).expect("locked af.path");
     let lock: Value =
         serde_json::from_slice(&fs::read(state.join("tools.lock.json")).unwrap()).unwrap();
@@ -63,6 +86,12 @@ fn verified_af(dir: &Path) -> (PathBuf, String, String) {
     );
     let version = lock["af"]["version"].as_str().expect("locked af.version");
     assert_eq!(version, PINNED_VERSION, "unexpected locked af.version");
+    fs::create_dir_all(dir.join("data")).expect("data dir");
+    fs::write(
+        dir.join("data/tools.lock.json"),
+        json!({ "schema": 1, "af": { "path": copy } }).to_string(),
+    )
+    .expect("point the sandbox server at the copied af");
     (copy, digest, version.to_owned())
 }
 
@@ -210,7 +239,7 @@ async fn assert_desk_claims(
 
 #[tokio::test]
 async fn installed_kit_matches_desk() {
-    let h = SandboxHarness::start("pinned-kit").await;
+    let h = start_sandbox("pinned-kit").await;
     let (af, digest, version) = verified_af(&h.root);
     run(&h, "git", &["init", "-q"], 0);
     let actual_version = run(&h, &af, &["--version"], 0);
@@ -264,7 +293,7 @@ async fn installed_kit_matches_desk() {
 
 #[tokio::test]
 async fn pinned_cli_advertises_desk_commands_and_flags() {
-    let h = SandboxHarness::start("pinned-help").await;
+    let h = start_sandbox("pinned-help").await;
     let (af, _, _) = verified_af(&h.root);
     run(&h, "git", &["init", "-q"], 0);
     let help = run(&h, &af, &["--help"], 0);
@@ -454,7 +483,7 @@ async fn pinned_cli_advertises_desk_commands_and_flags() {
 }
 
 async fn registered_project(label: &str) -> (SandboxHarness, String) {
-    let h = SandboxHarness::start(label).await;
+    let h = start_sandbox(label).await;
     let (af, _, _) = verified_af(&h.root);
     run(&h, "git", &["init", "-q"], 0);
     let registration: Value =
@@ -646,7 +675,7 @@ fn count_af_calls(data_dir: &Path) -> usize {
 
 #[tokio::test]
 async fn desk_act_and_install_enforce_board_revalidation_human_surface_and_computed_inbox() {
-    let h = SandboxHarness::start("pinned-act-inbox").await;
+    let h = start_sandbox("pinned-act-inbox").await;
     let (af, _, _) = verified_af(&h.root);
     run(&h, "git", &["init", "-q"], 0);
     let repo_path = h.repo_dir.canonicalize().unwrap();
