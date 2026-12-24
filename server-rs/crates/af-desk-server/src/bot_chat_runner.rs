@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use af_desk_db::material_refs::{MaterialDelivery, MaterialRef};
 use af_desk_db::read_bots::{
     BotProviderPreference, BotSubagentSpec, REWRITE_AND_EXECUTE, SINGLE_PASS, SUBAGENT_MAX_SLOTS,
     SUBAGENT_MODE_AUTO, SUBAGENT_MODE_MANUAL, SUBAGENT_MODE_OFF,
@@ -28,6 +29,9 @@ use crate::agent_instructions::RepoInstructionFiles;
 use crate::agy_routing::{RoutingCall, RoutingToolset};
 use crate::event_hub::{Batch4State, sync_db_events_and_notify};
 use crate::power_gate::{BeforeDeliveryGate, PowerGateDeferReason};
+use crate::project_materials::{
+    TurnRecipient, prompt_with_material, recheck_material, withdraw_unused_start,
+};
 use crate::providers::claude::ingest_claude_value;
 use crate::providers::drivers::{
     JsonStreamIngestor, ProviderCli, StreamTerminal, StreamingUsageTracker, TurnHandles,
@@ -1391,7 +1395,25 @@ pub(crate) fn bot_direct_message_provider_rejection_with_probe(
     }
     let context = bot_turn_context_for_direct_body(&bot, body);
     let owner_ok = is_owner && !body_is_non_owner_direct_origin(body);
-    bot_provider_rejection_for_bot(db, &bot, provider_override, context, None, probe, owner_ok)
+    let rejection = bot_provider_rejection_for_bot(
+        db,
+        &bot,
+        provider_override,
+        context,
+        None,
+        probe,
+        owner_ok,
+    )?;
+    if rejection.is_none()
+        && crate::direct_api::turn::body_requests_effort(body)
+        && matches!(
+            direct_api_selection_gate_with_probe(db, bot_id, None, probe)?,
+            BotSelectionGate::DirectApi(_)
+        )
+    {
+        return Err(crate::direct_api::turn::effort_unsupported_error());
+    }
+    Ok(rejection)
 }
 
 #[cfg(test)]
@@ -1576,6 +1598,7 @@ pub struct BotChatTurn {
     pub(crate) effort_override: Option<String>,
     pub(crate) attachment_context: Option<String>,
     pub(crate) attachments: Vec<crate::chat_attachments::SavedChatAttachment>,
+    pub(crate) material: Option<MaterialDelivery>,
     pub(crate) file_sink: FileEvidenceSink,
     pub(crate) pinned_skill: Option<(String, String)>,
     pub(crate) pinned_skills: Vec<(String, String)>,
@@ -1639,6 +1662,7 @@ impl BotChatTurn {
             effort_override: self.effort_override.clone(),
             attachment_context: self.attachment_context.clone(),
             attachments: self.attachments.clone(),
+            material: self.material.clone(),
             file_sink: Arc::clone(&self.file_sink),
             pinned_skill: self.pinned_skill.clone(),
             pinned_skills: self.pinned_skills.clone(),
@@ -1742,6 +1766,10 @@ fn prepare_chat_turn(
     direct: Option<af_protocol::policy::ElevationGrant>,
     mut uploads: crate::chat_attachments::PendingUploads,
 ) -> Result<(Value, Option<BotChatTurn>), DbError> {
+    let material = match direct {
+        Some(_) => MaterialRef::from_payload(body)?.map(MaterialDelivery::for_request),
+        None => None,
+    };
     let mut bot = db.get_bot(bot_id)?;
     let canonical_id = bot["botId"].as_str().unwrap_or(bot_id).to_owned();
     db.ensure_bot_exec_host_local_ready(&canonical_id)?;
@@ -2008,6 +2036,7 @@ fn prepare_chat_turn(
         effort_override: None,
         attachment_context: None,
         attachments,
+        material,
         file_sink: FileEvidenceSink::default(),
         pinned_skill: None,
         pinned_skills: Vec::new(),
@@ -3919,6 +3948,7 @@ impl BotCliTurn {
             ));
         }
         let (thread_id, turn_id) = (pass.thread_id, pass.turn_id);
+        let material_started_before = cancel_ctx.material.is_some_and(MaterialDelivery::started);
         let roster = subagent_roster.filter(|slots| !slots.is_empty());
         let memory = if resume_requested || pass.pass_context == BotTurnContext::Subagent {
             None
@@ -3928,7 +3958,16 @@ impl BotCliTurn {
                 BoundDirectMemory::DirectLoaded(None) | BoundDirectMemory::Forbidden => None,
             }
         };
-        let effective_prompt = format_bot_turn_prompt(pass.prompt, &self.provider, roster, memory);
+        let user_prompt = prompt_with_material(
+            &cancel_ctx.runtime.db,
+            &cancel_ctx.runtime.data_dir,
+            pass.prompt,
+            cancel_ctx.material,
+            TurnRecipient::Bot(&self.bot_id),
+        )
+        .await
+        .map_err(|err| (err, snapshot_evidence(&evidence_sink)))?;
+        let effective_prompt = format_bot_turn_prompt(&user_prompt, &self.provider, roster, memory);
         let prefix_sha256 = compute_static_prefix_sha256(pass.instructions.as_deref());
         let mut account_env = ProviderAccountRuntimeEnv::default();
         if let Some(agy) = &self.agy_env {
@@ -4315,13 +4354,22 @@ impl BotCliTurn {
                 ));
             }
         }
-        if let Err(err) = check_bots_active(
+        let mut launch_ready = check_bots_active(
             cancel_ctx.runtime,
             cancel_ctx.estop_epoch,
             &cancel_ctx.targets,
         )
-        .await
-        {
+        .await;
+        if launch_ready.is_ok() {
+            launch_ready = recheck_material(
+                &cancel_ctx.runtime.db,
+                &cancel_ctx.runtime.data_dir,
+                cancel_ctx.material,
+                TurnRecipient::Bot(&self.bot_id),
+            )
+            .await;
+        }
+        if let Err(err) = launch_ready {
             if let Some(session) = readonly_mcp_session {
                 session.server.close_and_record_evidence(&evidence_sink);
             }
@@ -4487,6 +4535,15 @@ impl BotCliTurn {
         }
         if let Ok(mut guard) = self.pending_usage.lock() {
             *guard = None;
+        }
+        if !matches!(pass_outcome, BotPassOutcome::Finished(Ok(_))) {
+            withdraw_unused_start(
+                &cancel_ctx.runtime.db,
+                cancel_ctx.material,
+                material_started_before,
+                &evidence_sink,
+            )
+            .await;
         }
         match pass_outcome {
             BotPassOutcome::Cancelled => {
@@ -4657,19 +4714,21 @@ struct BotPassCancel<'a> {
     runtime: &'a BotChatRuntime,
     estop_epoch: i64,
     targets: Vec<(String, Value)>,
+    material: Option<&'a MaterialDelivery>,
     cancel: Option<&'a mut oneshot::Receiver<()>>,
 }
 
 impl<'a> BotPassCancel<'a> {
     fn for_turn(
         runtime: &'a BotChatRuntime,
-        turn: &BotChatTurn,
+        turn: &'a BotChatTurn,
         cancel: Option<&'a mut oneshot::Receiver<()>>,
     ) -> Self {
         Self {
             runtime,
             estop_epoch: turn.estop_epoch,
             targets: vec![(turn.bot_id().to_owned(), turn.bot["policyEpoch"].clone())],
+            material: turn.material.as_ref(),
             cancel,
         }
     }
@@ -4847,6 +4906,7 @@ async fn run_delegated_bot_turn(
                     runtime,
                     estop_epoch: host_turn.estop_epoch,
                     targets,
+                    material: host_turn.material.as_ref(),
                     cancel,
                 },
                 BotPassParams {
@@ -4893,6 +4953,7 @@ async fn run_delegated_bot_turn(
                 runtime,
                 estop_epoch: host_turn.estop_epoch,
                 targets: targets.clone(),
+                material: host_turn.material.as_ref(),
                 cancel: cancel.as_deref_mut(),
             },
             BotPassParams {
@@ -4938,6 +4999,7 @@ async fn run_delegated_bot_turn(
                 runtime,
                 estop_epoch: host_turn.estop_epoch,
                 targets,
+                material: host_turn.material.as_ref(),
                 cancel,
             },
             BotPassParams {
@@ -7680,6 +7742,11 @@ async fn resolve_bot_execution_target(
     let visual_decision = turn.visual_decision;
     let has_delegation = turn.delegation.is_some();
     let model_selection = turn.model_selection.clone();
+    let requested_effort =
+        crate::direct_api::turn::requests_effort(turn.effort_override.as_deref())
+            || model_selection.as_ref().is_some_and(|selection| {
+                crate::direct_api::turn::requests_effort(selection.effort.as_deref())
+            });
 
     run_db(&runtime.db, move |db| {
         let probe_data =
@@ -7704,6 +7771,9 @@ async fn resolve_bot_execution_target(
                 code: "invalid_visual_decision",
                 message: "Direct API runtimes do not support visual decision turns".to_string(),
             });
+        }
+        if requested_effort {
+            return Err(crate::direct_api::turn::effort_unsupported_error());
         }
         if has_delegation {
             return Err(DbError::Conflict {
@@ -7886,6 +7956,25 @@ async fn verify_direct_api_turn_pin_unchanged(
     .map_err(bot_db_error)
 }
 
+fn direct_api_owner_cancelled(cancel: Option<&mut oneshot::Receiver<()>>) -> bool {
+    cancel.is_some_and(|rx| {
+        matches!(
+            rx.try_recv(),
+            Ok(()) | Err(oneshot::error::TryRecvError::Closed)
+        )
+    })
+}
+
+fn direct_api_stopped_turn_error(
+    owner_cancelled: bool,
+    watch_stop: &OnceLock<(&'static str, String)>,
+) -> CliTurnError {
+    match watch_stop.get() {
+        Some((code, message)) if !owner_cancelled => CliTurnError::new(code, message.clone()),
+        _ => CliTurnError::new("direct_api_cancelled", "Direct API turn was cancelled"),
+    }
+}
+
 async fn run_direct_api_turn(
     runtime: &BotChatRuntime,
     turn: &BotChatTurn,
@@ -7895,9 +7984,10 @@ async fn run_direct_api_turn(
     before_delivery: Option<&BeforeDeliveryGate>,
 ) -> Result<BotPassesOutcome, CliTurnError> {
     use crate::direct_api::DirectApiErrorDetails as _;
+    use crate::direct_api::turn::DirectApiNextStep;
     use crate::direct_api::{
         DirectApiCallContext, DirectApiCallOutcome, DirectApiMessage, DirectApiRequest,
-        DirectApiStopReason, DirectApiToolResult,
+        DirectApiToolResult,
     };
 
     if !matches!(turn.origin, BotChatOrigin::Direct)
@@ -7937,13 +8027,24 @@ async fn run_direct_api_turn(
     let poll_estop_epoch = turn.estop_epoch;
     let poll_target = vec![(turn.bot_id().to_owned(), turn.bot["policyEpoch"].clone())];
     let poll_tx = cancel_watch_tx.clone();
+    let watch_stop = Arc::new(OnceLock::new());
+    let poll_stop = Arc::clone(&watch_stop);
     let _poll_guard = DirectApiAbortOnDrop(tokio::spawn(async move {
-        let _ = wait_for_bots_stop(&poll_runtime, poll_estop_epoch, poll_target).await;
+        let error = wait_for_bots_stop(&poll_runtime, poll_estop_epoch, poll_target).await;
+        poll_stop.get_or_init(|| (error.code, error.message));
         poll_tx.send_replace(true);
     }));
 
     let tools = direct_api_tool_defs();
-    let mut messages = vec![DirectApiMessage::UserText(turn.prompt.clone())];
+    let user_text = prompt_with_material(
+        &runtime.db,
+        &runtime.data_dir,
+        &turn.prompt,
+        turn.material.as_ref(),
+        TurnRecipient::Bot(turn.bot_id()),
+    )
+    .await?;
+    let mut messages = vec![DirectApiMessage::UserText(user_text)];
     let mut turn_pin: Option<crate::direct_api::DirectApiTurnPin> = None;
     let mut seen_tool_call_ids = std::collections::HashSet::new();
     let mut total_tool_calls = 0usize;
@@ -7956,23 +8057,23 @@ async fn run_direct_api_turn(
                 "Direct API turn exceeded its deadline",
             ));
         }
-        if *cancel_watch_rx.borrow()
-            || cancel.as_deref_mut().is_some_and(|rx| {
-                matches!(
-                    rx.try_recv(),
-                    Ok(()) | Err(oneshot::error::TryRecvError::Closed)
-                )
-            })
-        {
-            return Err(CliTurnError::new(
-                "direct_api_cancelled",
-                "Direct API turn was cancelled",
-            ));
+        let owner_cancelled = direct_api_owner_cancelled(cancel.as_deref_mut());
+        if owner_cancelled || *cancel_watch_rx.borrow() {
+            return Err(direct_api_stopped_turn_error(owner_cancelled, &watch_stop));
         }
         if let Some(gate) = before_delivery
             && let Some(reason) = revalidate_before_delivery(gate, cancel.as_deref_mut()).await?
         {
             return Ok(BotPassesOutcome::Deferred(reason));
+        }
+        if call_index == 0 {
+            recheck_material(
+                &runtime.db,
+                &runtime.data_dir,
+                turn.material.as_ref(),
+                TurnRecipient::Bot(turn.bot_id()),
+            )
+            .await?;
         }
         let call_ctx = DirectApiCallContext {
             bot_id: turn.bot_id().to_owned(),
@@ -7995,7 +8096,7 @@ async fn run_direct_api_turn(
             max_output_tokens: DIRECT_API_MAX_OUTPUT_TOKENS,
             max_input_tokens: None,
         };
-        let outcome = run_direct_api_executor_call(
+        let call_result = run_direct_api_executor_call(
             &executor,
             &call_ctx,
             &req,
@@ -8004,8 +8105,15 @@ async fn run_direct_api_turn(
             &cancel_watch_tx,
             &mut cancel_watch_rx,
         )
-        .await
-        .map_err(|err| CliTurnError::new(err.code(), err.message()))?;
+        .await;
+        let outcome = match call_result {
+            Ok(outcome) => outcome,
+            Err(err) if err.code() == "direct_api_cancelled" && watch_stop.get().is_some() => {
+                let owner_cancelled = direct_api_owner_cancelled(cancel.as_deref_mut());
+                return Err(direct_api_stopped_turn_error(owner_cancelled, &watch_stop));
+            }
+            Err(err) => return Err(CliTurnError::new(err.code(), err.message())),
+        };
         let (response, pin) = match outcome {
             DirectApiCallOutcome::Executed { response, turn_pin } => (response, turn_pin),
             DirectApiCallOutcome::Replayed(_) => {
@@ -8022,7 +8130,10 @@ async fn run_direct_api_turn(
             }
         };
         turn_pin = Some(pin.clone());
-        if response.stop_reason != DirectApiStopReason::ToolUse || response.tool_calls.is_empty() {
+        let next_step = crate::direct_api::turn::next_step(&response).map_err(|unfinished| {
+            CliTurnError::new(unfinished.code, redact_direct_api_text(&unfinished.message))
+        })?;
+        if matches!(next_step, DirectApiNextStep::Answer) {
             let final_text = redact_direct_api_text(&response.text);
             return Ok(BotPassesOutcome::Completed(BotTurnPassResult {
                 text: final_text,
