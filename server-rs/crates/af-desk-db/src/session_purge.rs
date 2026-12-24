@@ -7,7 +7,8 @@ use crate::read::get_session_on_conn;
 use crate::storage_maintenance::MAINTENANCE_BATCH_ROWS;
 use crate::write::{append_event_on_conn, now_millis, with_write_tx};
 
-const SESSION_OWNED_TABLES: [&str; 11] = [
+const SESSION_OWNED_TABLES: [&str; 12] = [
+    "session_limit_resumes",
     "events",
     "queued_messages",
     "notices",
@@ -295,6 +296,34 @@ mod tests {
                 .expect("pending")
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn deleted_conversation_leaves_no_usage_limit_resume_behind() {
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open desk db");
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO sessions
+                     (id, project_id, role, started_by, purpose, work_key, scope, provider,
+                      autonomy, status, cwd, created_at, updated_at)
+                 VALUES ('s-gone', 'p-1', 'worker', 'user', 'purpose', 'key', 'write',
+                         'never-seen-provider', 'standard', 'idle', '/tmp/s-gone',
+                         '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+                 INSERT INTO session_limit_resumes
+                     (session_id, failed_turn_id, resume_at, estop_epoch, provider, model,
+                      resolved_account_id, auth_generation, provenance)
+                 VALUES ('s-gone', 't-1', '2026-01-01T00:00:00Z', 0, 'never-seen-provider',
+                         'model', 'account', 0, 'provenance');",
+            )?;
+            Ok(())
+        })
+        .expect("seed scheduled resume");
+        assert!(db.next_limit_resume().expect("scheduled").is_some());
+
+        db.delete_session("s-gone").expect("delete conversation");
+
+        assert_eq!(db.next_limit_resume().expect("next resume"), None);
+        db.set_estop(true).expect("emergency stop");
     }
 
     #[test]
