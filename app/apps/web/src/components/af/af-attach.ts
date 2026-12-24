@@ -6,9 +6,11 @@ import {
   type AfAttachState,
   type AfCard,
   type InboxItem,
+  type UiLanguage,
 } from "@codeden/contracts";
 import { ApiRequestError } from "@/lib/api/http";
 import { until } from "@/lib/format";
+import { translate } from "@/lib/i18n";
 import { isAfInboxItem } from "@/lib/inbox";
 
 export function extractAttachRetryTarget(item: InboxItem): AfAttachRetryRequest | null {
@@ -92,32 +94,41 @@ export function findCardAttachBlocked(
   );
 }
 
-export function formatAttachBlockedReason(blocked: AfAttachBlocked, now?: number): string {
+export function formatAttachBlockedReason(
+  blocked: AfAttachBlocked,
+  lang: UiLanguage,
+  now?: number,
+): string {
   switch (blocked.code) {
     case "no_scope":
-      return "실행 범위가 없어 워커를 붙일 수 없습니다. 실행 범위를 초기화한 뒤 새로 시작해 주세요.";
+      return translate(lang, "af.attach.noScope");
     case "unsupported":
-      return "자동 연결을 지원하지 않는 프로바이더입니다.";
+      return translate(lang, "af.attach.unsupported");
     case "needs_interactive_session":
-      return "비대화형 권한 방식이 없어 대화형 세션이 필요합니다.";
+      return translate(lang, "af.attach.needsPerson");
     case "provider_not_locked":
-      return "프로바이더 잠금 목록에 없어 워커를 붙일 수 없습니다.";
+      return translate(lang, "af.attach.providerNotLocked");
     case "backed_off": {
-      const parts = ["빠른 종료가 반복되어 잠시 쉬는 중입니다"];
-      if (blocked.count !== null) parts.push(`${blocked.count}회`);
+      const parts = [translate(lang, "af.attach.backedOff")];
+      if (blocked.count !== null) {
+        parts.push(translate(lang, "af.attach.exits", { count: blocked.count }));
+      }
       if (blocked.until) {
-        const formattedUntil = Number.isFinite(Date.parse(blocked.until))
-          ? until(blocked.until, now)
+        const time = Number.isFinite(Date.parse(blocked.until))
+          ? until(blocked.until, lang, now)
           : blocked.until;
-        parts.push(`재시도 예정: ${formattedUntil}`);
+        parts.push(translate(lang, "af.attach.retryAt", { time }));
       }
       return parts.join(" · ");
     }
-    case "stalled":
-      return blocked.count !== null
-        ? `진전 없는 턴이 이어져 연결이 멈췄습니다 · ${blocked.count}턴`
-        : "진전 없는 턴이 이어져 연결이 멈췄습니다";
+    case "stalled": {
+      const parts = [translate(lang, "af.attach.stalled")];
+      if (blocked.count !== null) {
+        parts.push(translate(lang, "af.attach.turns", { count: blocked.count }));
+      }
+      return parts.join(" · ");
+    }
     default:
-      return "붙이지 못함";
+      return translate(lang, "af.attach.other");
   }
 }

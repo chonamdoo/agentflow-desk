@@ -47,7 +47,12 @@ import { ProjectAutomations } from "./project-automations";
 import { type GroupPosition, useProjectMenu } from "./project-menu";
 import { RowMenu, RowMenuButton, useRowMenu } from "./row-menu";
 import { sessionMenuEntries } from "./session-menu";
-import { waitsForConfirmation } from "./sidebar-bots";
+import {
+  countWaiting,
+  useOpenConflicts,
+  usePendingToolApprovals,
+  withToolApprovals,
+} from "./sidebar-bots";
 
 const COMPACT_PROJECT_LIMIT = 4;
 
@@ -343,11 +348,18 @@ export function ChildTaskRow({ task }: { task: SidebarTaskItem }) {
         void queryClient.invalidateQueries({ queryKey: snapshotKey });
         setConfirming(false);
         const { worktree } = archived;
-        const description =
-          worktree.status === "skipped_external" ||
-          (worktree.status === "kept_changes" && !worktree.unpushed)
+        const kept =
+          worktree.status === "skipped_external" || worktree.status === "kept_changes"
             ? describeWorktreePreservationReason(worktree.status, worktree.reason, t)
             : undefined;
+        const detail = worktree.message?.trim();
+        let description = kept;
+        if (kept && detail && !worktree.reason) description = detail;
+        const unnamed =
+          worktree.reason === "unsafe_worktree" || worktree.reason === "unapproved_repository";
+        if (kept && detail && unnamed) {
+          description = `${kept} ${detail}`;
+        }
         toast.success(t("sidebar.archiveChatDone"), {
           description,
           action: {
@@ -524,10 +536,9 @@ export function ProjectGroup({
   const automationsEnabled = useSnapshotData((s) => s.features?.automations ?? false, false);
   const afProject = afState?.projects?.find((p) => p.id === project.id) ?? null;
   const projectHold = Boolean(afProject && (afProject as { hold?: unknown }).hold);
-  const actionableInbox = useSnapshotData(
-    (s) => s.inbox.filter((item) => item.projectId === project.id && waitsForConfirmation(item)),
-    [],
-  );
+  const inbox = useSnapshotData((s) => s.inbox, []);
+  const toolApprovals = usePendingToolApprovals().data ?? [];
+  const conflicts = useOpenConflicts().data ?? [];
 
   const runs = new Map<string, AfRun>();
   for (const run of afProject?.runs ?? []) {
@@ -548,7 +559,14 @@ export function ProjectGroup({
   const hasChildTasks = childTasks.length > 0;
   const waitingSessions = agents.filter((s) => s.status === "waiting").length;
   const needsCardCount = afCards.filter((c) => c.card_state === "NEEDS_YOU").length;
-  const needsCount = Math.max(actionableInbox.length, needsCardCount, waitingSessions);
+  const waitingCount = countWaiting(
+    withToolApprovals(inbox, toolApprovals, sessions).filter(
+      (item) => item.projectId === project.id,
+    ),
+    conflicts.filter((c) => c.projectId === project.id),
+    0,
+  );
+  const needsCount = Math.max(waitingCount, needsCardCount, waitingSessions);
   const readyToMerge = afCards.some((c) => c.card_state === "READY_TO_MERGE");
   const workingCardCount = afCards.filter((c) => c.card_state === "WORKING").length;
   const runningSessions = agents.filter((s) => statusTone[s.status] === "running").length;

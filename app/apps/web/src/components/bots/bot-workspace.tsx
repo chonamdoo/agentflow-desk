@@ -20,6 +20,7 @@ import {
   type DragEvent,
   type FormEvent,
   type KeyboardEvent,
+  type MouseEvent,
   type ReactNode,
   useCallback,
   useContext,
@@ -30,6 +31,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { flushSync } from "react-dom";
 import { toast } from "sonner";
 import {
   ComposerForm,
@@ -47,7 +49,6 @@ import { MaterialDraftBanner } from "@/components/project-materials-panel";
 import { StarterOverwriteDialog } from "@/components/starter-overwrite-dialog";
 import { Markdown } from "@/components/thread/markdown";
 import { WorkingCard, WorkingRoom, type WorkingRoomItem } from "@/components/thread/working-card";
-import { DsContextMenu } from "@/components/ui/context-menu";
 import {
   ActionSheetDialog,
   applyAtMention,
@@ -123,6 +124,7 @@ import {
   suggestionStatus,
 } from "../composer/suggestion-menu";
 import { applyTrigger, detectTrigger, rankCommands } from "../composer/trigger";
+import type { BotAnswerView } from "./bot-answer";
 import { BotAvatarEditor } from "./bot-avatar-editor";
 import {
   applyWorkBoardSnapshot,
@@ -164,8 +166,11 @@ import {
   tonePillStyle,
   toneSurfaceStyle,
 } from "./bot-design-tokens";
+import { BotForgottenMemory } from "./bot-forgotten-memory";
+import { BotHelpersPanel } from "./bot-helpers-panel";
 import { BotMemoryPanel } from "./bot-memory-panel";
-import { BotMessageSearch } from "./bot-message-search";
+import { BotMessageMenu, type BotMessageMenuTarget, messageMenuPlace } from "./bot-message-menu";
+import { BotMessageSearch, type BotMessageSearchHandle } from "./bot-message-search";
 import { BotModelPicker } from "./bot-model-picker";
 import { BotDecisionCards, type FindBotMessage } from "./bot-original-message";
 import { resolveLocalizedPackCopy } from "./bot-pack-copy";
@@ -185,6 +190,7 @@ import {
   type BotGenUiBlockRow,
   type BotModelSelection,
   type BotResultChecklistResult,
+  type BotRoomChange,
   type BotRoomMessageRow,
   type BotRunSummaryRow,
   type BotSubagentConfigStatus,
@@ -197,6 +203,7 @@ import {
   fetchBotResultChecklist,
   type PostBotRoomMessagePayload,
   type PostBotRoomMessageResult,
+  type PostStopBotRoomResult,
   patchBot,
   patchBotResultChecklistItem,
   postBotRoomMessage,
@@ -211,6 +218,7 @@ import { RoomExecutionHoldNotice } from "./room-execution-hold";
 import { roomRequestId } from "./room-outbox";
 import type { PendingRoomRetry, RoomDeliveryLookupOutcome } from "./room-outbox-coordinator";
 import { RoomReplyEvidence, RoomReplySummary } from "./room-reply-progress";
+import { EndRoomButton, RoomSettings } from "./room-settings";
 import { RoutineEditor } from "./routine-editor";
 import { StopReasonBanner } from "./stop-reason-banner";
 import { useRoomOutbox } from "./use-room-outbox";
@@ -319,12 +327,14 @@ export interface BotRosterItem {
   role: string;
   originTemplateId?: string | null;
   isPrimary: boolean;
+  roomEligible?: boolean;
   status: "idle" | "thinking" | "browsing" | "waiting" | "delegating" | "paused";
   autonomyLevel: 0 | 1 | 2 | 3;
   writeMode?: BotWriteMode;
   effectiveWriteScope?: BotEffectiveWriteScopeView;
   subagentConfigStatus?: BotSubagentConfigStatus;
   soulSha256: string;
+  answer?: BotAnswerView;
   modelLabel: string;
   harnessLabel: string;
   instructionsMd?: string | null;
@@ -348,8 +358,7 @@ export interface BotRosterItem {
     routineId: string;
     name: string;
     triggerKind: string;
-    precheckStatus: "ok" | "quiet" | "failed" | "paused";
-    lastTickResult: string;
+    paused: boolean;
     promptMd?: string;
     scheduleMode?: RoutineScheduleMode;
     timezone?: string;
@@ -426,6 +435,8 @@ export interface BotRoomSummary {
   name: string;
   memberCount: number;
   members?: readonly string[];
+  coordinatorBotId?: string;
+  turnOwner?: string;
   activeChainStatus: BotRoomChainStatus;
   turnSeq?: number;
   haltReason?: string;
@@ -487,6 +498,8 @@ export interface BotWorkspaceProps {
   } | null;
   readonly roomWorkingItems?: readonly WorkingRoomItem[];
   readonly onStopRoom?: (roomId: string, turnSeq?: number) => void;
+  readonly onChangeRoom?: (roomId: string, change: BotRoomChange) => Promise<PostStopBotRoomResult>;
+  readonly onEndRoom?: (roomId: string) => Promise<PostStopBotRoomResult>;
   readonly genUiBlocks?: readonly BotGenUiBlockRow[];
   readonly activeConversationId?: string | null;
   readonly onSubmitGenUiForm?: (
@@ -1328,6 +1341,8 @@ export function BotWorkspace({
   streamingChatMessage = null,
   roomWorkingItems,
   onStopRoom,
+  onChangeRoom,
+  onEndRoom,
   genUiBlocks = [],
   activeConversationId = null,
   onSubmitGenUiForm,
@@ -1377,6 +1392,8 @@ export function BotWorkspace({
   const roomFileInputRef = useRef<HTMLInputElement>(null);
   const roomReplyTriggerRef = useRef<HTMLButtonElement>(null);
   const botRunsListRef = useRef<HTMLDivElement>(null);
+  const messageSearchRef = useRef<BotMessageSearchHandle>(null);
+  const inspectorRef = useRef<HTMLElement>(null);
   const botRunFormRef = useRef<HTMLFormElement>(null);
   const botScrollStickRef = useRef(true);
   const selectionRafRef = useRef<number | null>(null);
@@ -1414,14 +1431,28 @@ export function BotWorkspace({
     controlledRoomId ?? null,
   );
   const [inspectorOpen, setInspectorOpen] = useState(false);
-  const [msgContextMenu, setMsgContextMenu] = useState<{
-    messageId: string;
-    sender: string;
-    content: string;
-    x: number;
-    y: number;
-  } | null>(null);
+  const [msgContextMenu, setMsgContextMenu] = useState<BotMessageMenuTarget | null>(null);
+  const openMessageMenu = (
+    event: MouseEvent<HTMLElement>,
+    messageId: string,
+    sender: string,
+    content: string,
+  ) =>
+    setMsgContextMenu({
+      messageId,
+      sender,
+      content,
+      ...messageMenuPlace(event, botRunsListRef.current),
+    });
   const [inspectorTab, setInspectorTab] = useState<BotInspectorTab>("overview");
+  const toggleInspectorFromMenu = () => {
+    flushSync(() => setInspectorOpen(!inspectorOpen));
+    const panel = inspectorRef.current;
+    panel?.scrollIntoView({ block: "start" });
+    panel
+      ?.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]')
+      ?.focus({ preventScroll: true });
+  };
   const [routinesDisclosureOpen, setRoutinesDisclosureOpen] = useState(false);
   const [workflowsDisclosureOpen, setWorkflowsDisclosureOpen] = useState(false);
   const [workflowOptions, setWorkflowOptions] = useState<readonly WorkflowDefinitionRecordWeb[]>(
@@ -1941,7 +1972,12 @@ export function BotWorkspace({
         : (optimisticWriteModeByBotId[activeBot.botId] ?? activeBot.writeMode)) ?? "read_only")
     : "read_only";
 
-  const writeScopeLine = describeWriteScope(activeBot?.effectiveWriteScope);
+  const readOnlyProviders = (
+    useOptionalSnapshotData((s) => s.providers, undefined) ?? []
+  ).flatMap((p) =>
+    p.capabilities?.readOnly && p.enabled !== false ? [p.displayName || p.id] : [],
+  );
+  const writeScopeLine = describeWriteScope(activeBot?.effectiveWriteScope, readOnlyProviders);
 
   const handleSelectWriteMode = useCallback(
     (botId: string, writeMode: BotWriteMode) => {
@@ -3764,6 +3800,7 @@ export function BotWorkspace({
                   </div>
                 </div>
                 <BotMessageSearch
+                  ref={messageSearchRef}
                   key={JSON.stringify([activeBot.botId, activeBotConversationId])}
                   botId={activeBot.botId}
                   conversationId={activeBotConversationId}
@@ -3870,7 +3907,7 @@ export function BotWorkspace({
 
             {activeBot.autonomyLevel === 0 ||
             activeBot.status === "paused" ||
-            activeBot.routines.some((r) => r.precheckStatus === "paused") ? (
+            activeBot.routines.some((r) => r.paused) ? (
               <div
                 data-testid="bot-setup-guidance"
                 style={toneSurfaceStyle("needs")}
@@ -4147,7 +4184,7 @@ export function BotWorkspace({
                         <p className="mb-1.5 text-[10px] font-bold tracking-[0.08em] text-muted-foreground uppercase">
                           사람 확인이 필요한 경우
                         </p>
-                        <p className="text-[11px]">봇 실행을 멈추고 사람의 확인을 기다립니다.</p>
+                        <p className="text-[length:var(--t-2xs)]">봇 실행을 멈추고 사람의 확인을 기다립니다.</p>
                       </div>
                     </div>
                   </div>
@@ -4223,16 +4260,9 @@ export function BotWorkspace({
                             data-message-role="user"
                             data-message-owner={speaker.ownerId}
                             className="ds-card-enter flex flex-col items-end gap-[var(--s0_5u)] text-xs"
-                            onContextMenu={(event) => {
-                              event.preventDefault();
-                              setMsgContextMenu({
-                                messageId: msg.messageId,
-                                sender: speaker.label,
-                                content: msg.content,
-                                x: event.clientX,
-                                y: event.clientY,
-                              });
-                            }}
+                            onContextMenu={(event) =>
+                              openMessageMenu(event, msg.messageId, speaker.label, msg.content)
+                            }
                           >
                             <div className="flex items-center gap-[var(--s1_5u)] px-[var(--s1u)] t-3xs text-muted-foreground">
                               <span data-testid={`bot-chat-msg-speaker-${msg.messageId}`}>
@@ -4290,16 +4320,9 @@ export function BotWorkspace({
                             data-message-final={phaseMeta.isFinal ? "true" : "false"}
                             data-coding-run-complete="false"
                             className="flex items-start gap-[var(--s2u)] text-xs"
-                            onContextMenu={(event) => {
-                              event.preventDefault();
-                              setMsgContextMenu({
-                                messageId: msg.messageId,
-                                sender: speaker.label,
-                                content: cleanContent,
-                                x: event.clientX,
-                                y: event.clientY,
-                              });
-                            }}
+                            onContextMenu={(event) =>
+                              openMessageMenu(event, msg.messageId, speaker.label, cleanContent)
+                            }
                           >
                             <div
                               data-ctx-open={isCtxOpen ? "" : undefined}
@@ -4354,16 +4377,9 @@ export function BotWorkspace({
                           data-message-final={phaseMeta.isFinal ? "true" : "false"}
                           data-coding-run-complete="false"
                           className="flex items-start gap-2.5 text-xs"
-                          onContextMenu={(event) => {
-                            event.preventDefault();
-                            setMsgContextMenu({
-                              messageId: msg.messageId,
-                              sender: speaker.label,
-                              content: cleanContent,
-                              x: event.clientX,
-                              y: event.clientY,
-                            });
-                          }}
+                          onContextMenu={(event) =>
+                            openMessageMenu(event, msg.messageId, speaker.label, cleanContent)
+                          }
                         >
                           <BotCharacter
                             seed={speaker.avatarSeed ?? `${activeBot.botId}:${activeBot.name}`}
@@ -4787,7 +4803,7 @@ export function BotWorkspace({
                   data-testid="bot-starter-chips"
                   className="flex flex-col gap-1.5 px-3.5 pb-2.5"
                 >
-                  <p className="text-[10.5px] font-medium text-muted-foreground">
+                  <p className="text-[length:var(--t-2xs)] font-medium text-muted-foreground">
                     {t("bots.workspace.startersHeading")}
                   </p>
                   <div className="flex flex-wrap gap-1.5">
@@ -5345,37 +5361,22 @@ export function BotWorkspace({
               const roomWorkingItemsResolved: readonly WorkingRoomItem[] =
                 roomWorkingItems && roomWorkingItems.length > 0
                   ? roomWorkingItems.map(({ onStop: _onStop, ...item }) => item)
-                  : activeRoom.activeChainStatus === "running" && activeRoomMembers.length > 0
-                    ? (() => {
-                        const participants = activeRoomMembers
-                          .map((member) => botsById.get(member.botId))
-                          .filter((bot): bot is BotRosterItem => bot !== undefined);
-                        const hasActive = participants.some(
-                          (b) =>
-                            b.status === "thinking" ||
-                            b.status === "browsing" ||
-                            b.status === "delegating",
-                        );
-                        return participants.map((participant, idx) => {
-                          const isBotActive =
-                            participant.status === "thinking" ||
-                            participant.status === "browsing" ||
-                            participant.status === "delegating" ||
-                            (!hasActive && idx === 0);
-                          return {
-                            id: participant.botId,
-                            bot: { id: participant.botId, name: participant.name },
-                            stage: participant.status === "browsing" ? "reading" : "thinking",
-                            status:
-                              participant.status === "paused"
-                                ? "stopped"
-                                : isBotActive
-                                  ? "running"
-                                  : "waiting",
-                            startedAt: roomStartedAt,
-                          } satisfies WorkingRoomItem;
-                        });
-                      })()
+                  : activeRoom.activeChainStatus === "running" && activeRoom.turnOwner
+                    ? activeRoomMembers
+                        .map((member) => botsById.get(member.botId))
+                        .filter((bot): bot is BotRosterItem => bot !== undefined)
+                        .map((participant) => ({
+                          id: participant.botId,
+                          bot: { id: participant.botId, name: participant.name },
+                          stage: "thinking",
+                          status:
+                            participant.status === "paused"
+                              ? "stopped"
+                              : participant.botId === activeRoom.turnOwner
+                                ? "running"
+                                : "waiting",
+                          startedAt: roomStartedAt,
+                        }))
                     : [];
               const hasActiveRoomWorkingItem = roomWorkingItemsResolved.some(
                 (item) => item.status === "running" || item.status === "late",
@@ -5409,6 +5410,14 @@ export function BotWorkspace({
                       <p className="mt-0.5 text-[11.5px] text-muted-foreground">
                         참여 봇 {activeRoom.memberCount}명 · {activeRoomMeta.label}
                       </p>
+                      {roomAudience ? (
+                        <p
+                          data-testid="room-audience"
+                          className="mt-0.5 text-[length:var(--t-2xs)] text-muted-foreground wrap-anywhere"
+                        >
+                          {t("bots.roomAudienceLabel", { members: roomAudience })}
+                        </p>
+                      ) : null}
                       {activeRoom.replyProgress && (
                         <RoomReplySummary progress={activeRoom.replyProgress} />
                       )}
@@ -5435,6 +5444,14 @@ export function BotWorkspace({
                         >
                           {activeRoom.taint ? "외부 입력 감지" : "외부 입력 감지 기록 없음"}
                         </ToneBadge>
+                      )}
+                      {onChangeRoom && !viewOnly && (
+                        <RoomSettings
+                          key={activeRoom.roomId}
+                          room={activeRoom}
+                          bots={orderedBots}
+                          onChange={onChangeRoom}
+                        />
                       )}
                       {activeBot ? (
                         <button
@@ -5570,6 +5587,15 @@ export function BotWorkspace({
                           ? "내용을 확인하고 ‘재개하고 보내기’를 눌러 대화를 이어가세요."
                           : "그룹 대화가 멈췄습니다."}
                       </p>
+                      {onEndRoom && !viewOnly && (
+                        <div className="mt-3">
+                          <EndRoomButton
+                            key={activeRoom.roomId}
+                            room={activeRoom}
+                            onEnd={onEndRoom}
+                          />
+                        </div>
+                      )}
                     </div>
                   ) : null}
 
@@ -6206,19 +6232,6 @@ export function BotWorkspace({
                                   onAttach={() => roomFileInputRef.current?.click()}
                                 />
                               )}
-                              {roomAudience ? (
-                                <div className="order-first flex min-w-0 basis-full @sm:order-none @sm:max-w-1/2 @sm:basis-auto">
-                                  <span
-                                    data-testid="room-audience-pill"
-                                    className="inline-flex max-w-full min-w-0 items-center rounded-2xl border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] px-2.5 py-1 text-[length:var(--t-2xs)] font-medium text-[var(--fg3,var(--muted-foreground))]"
-                                    title={roomAudience}
-                                  >
-                                    <span className="max-h-24 min-w-0 overflow-y-auto wrap-anywhere">
-                                      {t("bots.roomAudienceLabel", { members: roomAudience })}
-                                    </span>
-                                  </span>
-                                </div>
-                              ) : null}
                               <div className="relative min-w-24 flex-1">
                                 <button
                                   ref={roomReplyTriggerRef}
@@ -6456,6 +6469,7 @@ export function BotWorkspace({
 
       {inspectorOpen && activeBot ? (
         <section
+          ref={inspectorRef}
           aria-label="봇 설정"
           data-testid="bot-inspector"
           className="ds-drawer-enter flex min-w-0 flex-col gap-3 rounded-b-[15px] border-t border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] p-4 shadow-[var(--lift-2)] lg:col-span-4 lg:rounded-bl-none lg:rounded-tr-[15px] lg:border-t-0 lg:border-l"
@@ -6764,7 +6778,16 @@ export function BotWorkspace({
                 <BotRoutingPanel
                   key={activeBot.botId}
                   botId={activeBot.botId}
+                  answer={activeBot.answer}
                   estopActive={changesLocked}
+                  onAnswerChanged={onRefreshWorkspace}
+                />
+
+                <BotHelpersPanel
+                  key={`helpers:${activeBot.botId}`}
+                  botId={activeBot.botId}
+                  readOnly={changesLocked || bootHold}
+                  onSaved={() => onRefreshWorkspace?.()}
                 />
 
                 <details
@@ -6784,6 +6807,15 @@ export function BotWorkspace({
                     fallbackNotes={activeBot.memoryNotes}
                     onMemoryChanged={() => onRefreshWorkspace?.()}
                   />
+                  {viewOnly ? null : (
+                    <BotForgottenMemory
+                      key={`forgotten:${activeBot.botId}`}
+                      botId={activeBot.botId}
+                      noteCount={activeBot.memoryNotes.length}
+                      locked={changesLocked || Boolean(bootHold)}
+                      onRestored={() => onRefreshWorkspace?.()}
+                    />
+                  )}
                 </details>
 
                 <details
@@ -7172,31 +7204,22 @@ export function BotWorkspace({
                 {activeBot.routines.length > 0 ? (
                   <div className={`${AF_SURFACE_WELL} p-3`}>
                     <p className="mb-2 text-[10px] font-bold tracking-[0.1em] text-muted-foreground uppercase">
-                      예약 실행 기록 ({activeBot.routines.length})
+                      예약된 반복 작업 ({activeBot.routines.length})
                     </p>
                     <ul className="flex flex-col gap-1.5">
-                      {activeBot.routines.map((rt) => {
-                        const skipTone: ToneKey =
-                          rt.precheckStatus === "quiet" || rt.precheckStatus === "paused"
-                            ? "refusal"
-                            : rt.precheckStatus === "failed"
-                              ? "failed"
-                              : "done";
-                        return (
-                          <li
-                            key={rt.routineId}
-                            className="flex items-center justify-between gap-2 rounded-[8px] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] px-2.5 py-2"
-                          >
-                            <div className="min-w-0 flex-1">
-                              <div className="truncate font-medium text-foreground">{rt.name}</div>
-                              <div className="truncate font-mono text-[10.5px] text-muted-foreground">
-                                {rt.triggerKind} · {rt.lastTickResult}
-                              </div>
-                            </div>
-                            <ToneBadge tone={skipTone}>{rt.precheckStatus}</ToneBadge>
-                          </li>
-                        );
-                      })}
+                      {activeBot.routines.map((rt) => (
+                        <li
+                          key={rt.routineId}
+                          className="flex items-center justify-between gap-2 rounded-[var(--r-md)] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] px-2.5 py-2"
+                        >
+                          <div className="min-w-0 flex-1 truncate font-medium text-foreground">
+                            {rt.name}
+                          </div>
+                          <ToneBadge tone={rt.paused ? "refusal" : "done"}>
+                            {rt.paused ? "멈춤" : "활성"}
+                          </ToneBadge>
+                        </li>
+                      ))}
                     </ul>
                   </div>
                 ) : null}
@@ -7227,34 +7250,12 @@ export function BotWorkspace({
         </section>
       ) : null}
       {msgContextMenu ? (
-        <DsContextMenu
-          open
-          x={msgContextMenu.x}
-          y={msgContextMenu.y}
-          header={{ title: msgContextMenu.sender, subtitle: msgContextMenu.messageId }}
-          entries={[
-            { kind: "group", label: "복사" },
-            {
-              kind: "item",
-              id: "copy-message",
-              label: "메시지 복사",
-              onSelect: () => {
-                void navigator.clipboard?.writeText(msgContextMenu.content);
-              },
-            },
-            ...(activeBot
-              ? [
-                  {
-                    kind: "item" as const,
-                    id: "copy-bot-id",
-                    label: "봇 ID 복사",
-                    onSelect: () => {
-                      void navigator.clipboard?.writeText(activeBot.botId);
-                    },
-                  },
-                ]
-              : []),
-          ]}
+        <BotMessageMenu
+          target={msgContextMenu}
+          botId={activeBot?.botId}
+          settingsOpen={inspectorOpen}
+          onFind={() => messageSearchRef.current?.open()}
+          onToggleSettings={toggleInspectorFromMenu}
           onClose={() => setMsgContextMenu(null)}
         />
       ) : null}

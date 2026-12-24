@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use crate::checks::CiSnapshot;
 pub use crate::events::{BoardRunCheck, BoardRunObs};
 use crate::limits::{AutonomyMode, FactoryLimits};
+use crate::regression::PostMergeRecord;
 use crate::state::{
     HeldReason, ItemStage, ItemState, LocalDay, StageData, Timestamp, VerifySubstage,
 };
@@ -160,6 +161,7 @@ impl LoopState {
         next.consecutive_failures = next.consecutive_failures.saturating_add(1);
         if limits.consecutive_failure_limit > 0
             && next.consecutive_failures >= limits.consecutive_failure_limit
+            && next.paused_reason != Some(PauseReason::Regression)
         {
             next.paused_reason = Some(PauseReason::Failures);
         }
@@ -367,7 +369,7 @@ pub fn plan(
     effects
 }
 
-fn desired_inbox(item: &ItemState) -> Option<(InboxKind, InboxPriority)> {
+pub fn desired_inbox(item: &ItemState) -> Option<(InboxKind, InboxPriority)> {
     if item.is_spec_pending() {
         return Some((InboxKind::SpecApproval, InboxPriority::Normal));
     }
@@ -381,6 +383,20 @@ fn desired_inbox(item: &ItemState) -> Option<(InboxKind, InboxPriority)> {
             };
             Some((InboxKind::Held { reason: *reason }, priority))
         }
+        StageData::Watching { .. }
+            if item
+                .post_merge
+                .as_ref()
+                .is_some_and(PostMergeRecord::is_revert_ready) =>
+        {
+            Some((InboxKind::ReadyToMerge, InboxPriority::Normal))
+        }
+        StageData::Watching { .. } if item.has_failed_after_merge() => Some((
+            InboxKind::LoopPaused {
+                reason: PauseReason::Regression,
+            },
+            InboxPriority::High,
+        )),
         _ => None,
     }
 }

@@ -6,6 +6,7 @@ use af_desk_db::{
     ArtifactRecord, DbError, DeskDb, is_provider_disabled, normalize_provider_id,
     read_disabled_providers, read_settings_json,
 };
+use af_protocol::image_engines::ImageEngine;
 use bytes::Bytes;
 use chrono::{DateTime, Local};
 use http::StatusCode;
@@ -20,9 +21,7 @@ use crate::approved_recall::RecallProjectScope;
 use crate::artifact_security::{
     content_disposition_header, safe_inline_content_type, with_sandboxed_artifact_headers,
 };
-use crate::features::af_cli::incidents::{
-    IncidentHttpError, foreign_incident_ids, load_incidents_store_strict,
-};
+use crate::incident_store::{IncidentHttpError, foreign_incident_ids, load_incidents_store_strict};
 use crate::mobile_project_scope::record_in_scope;
 use crate::provider_secrets_store::{
     account_probe_status, account_secret_configured, has_configured_secret,
@@ -80,7 +79,7 @@ pub(crate) fn is_forbidden_config_relative_path(rel: &Path) -> bool {
             }
         }
     }
-    af_protocol::policy::is_forbidden_config_filename(&rel.to_string_lossy())
+    crate::policy_shadow::is_forbidden_config_filename(&rel.to_string_lossy())
 }
 
 pub(crate) fn is_forbidden_read_config_target(
@@ -378,6 +377,26 @@ pub(crate) fn evaluate_codex_image_engine(
     (false, Some("Codex 로그인이 필요합니다".to_string()))
 }
 
+fn project_entry<'a>(
+    projects: &'a serde_json::Map<String, Value>,
+    project_id: &str,
+    aliases: &Registry,
+    scope: &RecallProjectScope,
+) -> Option<&'a Value> {
+    if !scope.is_restricted() {
+        return projects.get(project_id);
+    }
+    if !scope.allows(Some(project_id), aliases) {
+        return None;
+    }
+    projects.get(project_id).or_else(|| {
+        projects
+            .iter()
+            .find(|(id, _)| RecallProjectScope::same_project_id(id, project_id, aliases))
+            .map(|(_, entry)| entry)
+    })
+}
+
 async fn handle_image_engines(ctx: &Batch1Context<'_>) -> Response<Full<Bytes>> {
     let q = parse_query_map(ctx.raw_query);
     let project_id = q
@@ -385,14 +404,22 @@ async fn handle_image_engines(ctx: &Batch1Context<'_>) -> Response<Full<Bytes>> 
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
-    let (accounts, artifacts) = match run_db(ctx.db, |db| {
+    let scope = crate::mobile_project_guard::read_scope(&ctx.recall_scope);
+    let artifact_scope = scope.clone();
+    let (accounts, artifacts, aliases) = match run_db(ctx.db, move |db| {
         let accounts = db.list_provider_accounts()?;
-        let artifacts = db.list_artifacts(None, None)?;
-        Ok((accounts, artifacts))
+        let aliases = artifact_scope.aliases_in(db)?;
+        let mut artifacts = Vec::new();
+        for artifact in db.list_artifacts(None, None)? {
+            if artifact_in_scope(db, &aliases, &artifact_scope, &artifact)? {
+                artifacts.push(artifact);
+            }
+        }
+        Ok((accounts, artifacts, aliases))
     })
     .await
     {
-        Ok(pair) => pair,
+        Ok(found) => found,
         Err(err) => return db_error_response(err, ctx),
     };
 
@@ -402,7 +429,7 @@ async fn handle_image_engines(ctx: &Batch1Context<'_>) -> Response<Full<Bytes>> 
     let proj_ig = project_id.as_deref().and_then(|pid| {
         ig.and_then(|m| m.get("projects"))
             .and_then(Value::as_object)
-            .and_then(|projects| projects.get(pid))
+            .and_then(|projects| project_entry(projects, pid, &aliases, &scope))
             .and_then(Value::as_object)
     });
 
@@ -455,33 +482,33 @@ async fn handle_image_engines(ctx: &Batch1Context<'_>) -> Response<Full<Bytes>> 
     let engines = [
         ImageEngineDescriptor {
             id: SupportedProvider::Codex.id(),
-            label: "Codex",
+            label: ImageEngine::CLI.label(),
             available: codex_avail,
             reason: codex_reason,
             requires_api_key: false,
             reference_images: true,
             exact_size: false,
-            default_model: "gpt-image-1",
+            default_model: ImageEngine::CLI.default_model(),
         },
         ImageEngineDescriptor {
-            id: "gemini",
-            label: "Gemini",
+            id: ImageEngine::Gemini.id(),
+            label: ImageEngine::Gemini.label(),
             available: gemini_avail,
             reason: gemini_reason,
             requires_api_key: true,
             reference_images: true,
             exact_size: false,
-            default_model: "gemini-2.5-flash-image",
+            default_model: ImageEngine::Gemini.default_model(),
         },
         ImageEngineDescriptor {
-            id: "openai",
-            label: "OpenAI Images",
+            id: ImageEngine::OpenAi.id(),
+            label: ImageEngine::OpenAi.label(),
             available: openai_avail,
             reason: openai_reason,
             requires_api_key: true,
             reference_images: true,
             exact_size: true,
-            default_model: "gpt-image-1",
+            default_model: ImageEngine::OpenAi.default_model(),
         },
     ];
 
@@ -491,10 +518,7 @@ async fn handle_image_engines(ctx: &Batch1Context<'_>) -> Response<Full<Bytes>> 
             "engine": Value::Null,
             "reason": "이미지 생성이 꺼져 있습니다",
         })
-    } else if normalized_engine == SupportedProvider::Codex.id()
-        || normalized_engine == "gemini"
-        || normalized_engine == "openai"
-    {
+    } else if ImageEngine::from_id(&normalized_engine).is_some() {
         if let Some(eng) = engines.iter().find(|e| e.id == normalized_engine) {
             if eng.available {
                 json!({ "engine": eng.id })
@@ -545,6 +569,18 @@ async fn handle_image_engines(ctx: &Batch1Context<'_>) -> Response<Full<Bytes>> 
     json_response_opts(StatusCode::OK, &payload, ctx.csp_host, ctx.skip_csp)
 }
 
+fn is_forbidden_artifact_target(resolved: &Path, data_dir: &Path) -> bool {
+    let (Some(target), Some(data_dir)) = (
+        resolve_path_for_guard(resolved),
+        resolve_path_for_guard(data_dir),
+    ) else {
+        return true;
+    };
+    target
+        .strip_prefix(&data_dir)
+        .is_ok_and(is_forbidden_config_relative_path)
+}
+
 fn serve_artifact_file(
     rel_or_abs: &str,
     media_type: &str,
@@ -583,18 +619,7 @@ fn serve_artifact_file(
             return json_error_opts(status, code, &msg, ctx.csp_host, ctx.skip_csp);
         }
     };
-    let Some(canon_data_dir) = resolve_path_for_guard(ctx.data_dir) else {
-        return json_error_opts(
-            StatusCode::FORBIDDEN,
-            "forbidden_file",
-            "Reading daemon state or credential files is not allowed",
-            ctx.csp_host,
-            ctx.skip_csp,
-        );
-    };
-    if let Ok(canon_rel) = resolved.strip_prefix(&canon_data_dir)
-        && is_forbidden_config_relative_path(canon_rel)
-    {
+    if is_forbidden_artifact_target(&resolved, ctx.data_dir) {
         return json_error_opts(
             StatusCode::FORBIDDEN,
             "forbidden_file",
@@ -1159,6 +1184,70 @@ mod tests {
             Some(10)
         );
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn artifact_links_to_credential_files_are_refused_in_every_spelling_of_the_data_dir() {
+        let root = std::env::temp_dir().join(format!(
+            "af-spelled-artifact-{}",
+            af_desk_db::write::new_uuid()
+        ));
+        fs::create_dir_all(&root).expect("mkdir");
+        let root = fs::canonicalize(&root).expect("canonicalize root");
+        fs::write(root.join("auth.json"), "canary").expect("credential file");
+        fs::write(root.join("report.md"), "report").expect("artifact file");
+        for (link, target) in [("a.md", "auth.json"), ("b.md", "report.md")] {
+            std::os::unix::fs::symlink(target, root.join(link)).expect("symlink");
+        }
+        let mut data_dirs = vec![root.clone()];
+        if cfg!(target_os = "macos") {
+            data_dirs.push(format!("/System/Volumes/Data{}", root.display()).into());
+        }
+        for data_dir in data_dirs {
+            for (link, forbidden) in [("a.md", true), ("b.md", false)] {
+                let resolved =
+                    super::resolve_contained_path(&data_dir, link).expect("resolve artifact");
+                assert_eq!(
+                    super::is_forbidden_artifact_target(&resolved, &data_dir),
+                    forbidden,
+                    "{}",
+                    resolved.display()
+                );
+            }
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn every_spelling_of_the_data_dir_is_refused_by_the_folder_list() {
+        let root = std::env::temp_dir().join(format!(
+            "af-spelled-fs-list-{}",
+            af_desk_db::write::new_uuid()
+        ));
+        for dir in ["home/repo", "data/vault"] {
+            fs::create_dir_all(root.join(dir)).expect("mkdir");
+        }
+        let root = fs::canonicalize(&root).expect("canonicalize root");
+        let home = root.join("home").display().to_string();
+        let list = |path: String| {
+            super::list_fs_directories_payload(Some(&path), true, &home, &root.join("data"))
+        };
+        for prefix in ["", "/System/Volumes/Data", "/.nofollow", "/.resolve/1"] {
+            for refused in ["data", "data/vault"] {
+                let path = format!("{prefix}{}/{refused}", root.display());
+                assert!(
+                    list(path.clone()).is_err_and(|(status, _, _)| status == StatusCode::FORBIDDEN),
+                    "{path}"
+                );
+            }
+            let path = format!("{prefix}{home}");
+            let listed = list(path.clone()).expect("list home");
+            assert_eq!(listed["path"], json!(home), "{path}");
+            assert_eq!(listed["entries"][0]["name"], json!("repo"), "{path}");
+        }
         let _ = fs::remove_dir_all(&root);
     }
 

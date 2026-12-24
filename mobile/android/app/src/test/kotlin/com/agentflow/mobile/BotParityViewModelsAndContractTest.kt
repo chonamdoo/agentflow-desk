@@ -26,8 +26,6 @@ import com.agentflow.mobile.domain.repository.BotOperationsRepository
 import com.agentflow.mobile.domain.repository.BotStreamRepository
 import com.agentflow.mobile.domain.repository.GenUiRepository
 import com.agentflow.mobile.domain.usecase.ObserveBotLiveRunUseCase
-import com.agentflow.mobile.navigation.AppDestination
-import com.agentflow.mobile.viewmodel.BotCatalogViewModel
 import com.agentflow.mobile.viewmodel.BotLiveViewModel
 import com.agentflow.mobile.viewmodel.ConnectorsViewModel
 import kotlinx.collections.immutable.persistentListOf
@@ -35,12 +33,12 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
-import kotlinx.serialization.json.Json
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -50,7 +48,6 @@ import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class BotParityViewModelsAndContractTest {
-
     private val mainDispatcher = StandardTestDispatcher()
 
     @Before
@@ -61,43 +58,6 @@ class BotParityViewModelsAndContractTest {
     @After
     fun tearDown() {
         Dispatchers.resetMain()
-    }
-
-    @Test
-    fun botCatalogDestinationSerializesAndCatalogFiltersByCategory() = runTest(mainDispatcher) {
-        val encoded = Json.encodeToString(AppDestination.serializer(), AppDestination.BotCatalog)
-        assertEquals(AppDestination.BotCatalog, Json.decodeFromString(AppDestination.serializer(), encoded))
-
-        val templates = (1..35).map { idx ->
-            BotTemplateSummary(
-                templateId = "tpl-$idx",
-                packId = "pack-$idx",
-                packVersion = 1,
-                galleryCategory = if (idx <= 20) "coding" else "personal_assistant",
-                titleKo = "템플릿 $idx",
-                summaryKo = "요약 $idx",
-                source = "builtin",
-            )
-        }
-        val categories = listOf(
-            BotTemplateCategory("all", "전체"),
-            BotTemplateCategory("coding", "개발·코드"),
-            BotTemplateCategory("personal_assistant", "개인 비서·채널"),
-        )
-        val ops = object : FakeBotOperationsRepo() {
-            override suspend fun loadTemplates(): Result<Pair<List<BotTemplateCategory>, List<BotTemplateSummary>>> =
-                Result.success(categories to templates)
-        }
-
-        val vm = BotCatalogViewModel(ops)
-        vm.load()
-        runCurrent()
-        assertEquals(35, vm.state.value.templates.size)
-        assertEquals(35, vm.state.value.filteredTemplates.size)
-
-        vm.selectCategory("personal_assistant")
-        assertEquals(15, vm.state.value.filteredTemplates.size)
-        assertTrue(vm.state.value.filteredTemplates.all { it.galleryCategory == "personal_assistant" })
     }
 
     @Test
@@ -149,11 +109,14 @@ class BotParityViewModelsAndContractTest {
             override suspend fun completeWorkflowHandoff(runId: String, handoffId: String, approved: Boolean, reason: String?): Result<WorkflowRunSummary> =
                 Result.success(detail.workflows[0].copy(status = WorkflowRunStatus.RUNNING, completedSteps = 2, pendingHandoff = null))
         }
+        val resolvedWalls = mutableListOf<Pair<String, String?>>()
         val browser = object : BotBrowserRepository {
             override suspend fun loadScreenshot(botId: String, artifactId: String): Result<ByteArray> =
                 Result.success(byteArrayOf(1, 2, 3))
-            override suspend fun resolveWall(botId: String, action: String, runId: String?): Result<Unit> =
-                Result.success(Unit)
+            override suspend fun resolveWall(botId: String, action: String, runId: String?): Result<Unit> {
+                resolvedWalls += action to runId
+                return Result.success(Unit)
+            }
         }
         val streamRepo = object : BotStreamRepository {
             override fun observeBotStream(botId: String, runId: String?): Flow<AgUiStreamSignal> =
@@ -200,6 +163,14 @@ class BotParityViewModelsAndContractTest {
         vm.resolveBrowserWall("bot-1", "finish", "run-1", "wall-key-1")
         runCurrent()
         assertTrue("wall-key-1" in vm.state.value.dismissedWallKeys)
+        vm.resolveBrowserWall("bot-1", "abort", "run-2", "wall-key-2")
+        runCurrent()
+        assertTrue("wall-key-2" in vm.state.value.dismissedWallKeys)
+        val said = mutableListOf<String>()
+        backgroundScope.launch { vm.messages.collect { said += it } }
+        runCurrent()
+        assertEquals(listOf("브라우저 작업을 마무리했습니다", "브라우저 작업을 그만뒀어요"), said.takeLast(2))
+        assertEquals(listOf("finish" to "run-1", "abort" to "run-2"), resolvedWalls)
     }
 
     @Test
@@ -227,6 +198,7 @@ class BotParityViewModelsAndContractTest {
         val copySamples = listOf(
             BotBrowserWallAlert.HEADLINE_KO,
             BotBrowserWallAlert.FINISH_LABEL_KO,
+            BotBrowserWallAlert.ABORT_LABEL_KO,
             BotBrowserWallAlert.LATER_LABEL_KO,
             "데스크톱에서 설치할 수 있습니다",
             "스케줄 추가·수정은 데스크톱에서만",

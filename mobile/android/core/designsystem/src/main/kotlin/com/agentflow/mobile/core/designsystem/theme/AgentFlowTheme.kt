@@ -65,6 +65,7 @@ object AgentFlowRadius {
     val lg = GeneratedAgentFlowRadius.lg
     val xl = GeneratedAgentFlowRadius.xl
     val xxl = GeneratedAgentFlowRadius.xxl
+    val checkbox = 6.dp
     val sheetTop = 28.dp
     val dock = 35.dp
     val dockTab = 29.dp

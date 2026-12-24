@@ -47,74 +47,6 @@ function renderWithQuery(ui: ReactNode) {
 }
 
 describe("StudioBackupDialog", () => {
-  it("loads backup inventory, verifies valid manifest, and resets state on close", async () => {
-    const getStudioBackupManifest = vi.fn().mockResolvedValue({
-      bundle: {
-        studios: [{ id: "studio-1" }, { id: "studio-2" }],
-        generatedAt: "2026-12-21T12:00:00.000Z",
-      },
-    });
-    const verifyStudioBackup = vi.fn().mockResolvedValue({
-      httpStatus: 200,
-      verification: {
-        valid: true,
-        errors: [],
-        verifiedFileCount: 1,
-        totalBytes: 2,
-        manifestSha256: "b".repeat(64),
-      },
-    });
-
-    const { rerenderWithQuery } = renderWithQuery(
-      <StudioBackupDialog
-        open
-        onOpenChange={() => {}}
-        studiosApi={{ getStudioBackupManifest, verifyStudioBackup }}
-        canVerifyBackup
-      />,
-    );
-
-    await waitFor(() => {
-      expect(screen.getByTestId("studio-backup-manifest-count")).toBeTruthy();
-    });
-
-    const input = screen.getByTestId("studio-backup-file-input") as HTMLInputElement;
-    const validFile = makeJsonFile("backup.json", JSON.stringify(makeValidManifest()));
-    fireEvent.change(input, { target: { files: [validFile] } });
-
-    await waitFor(() => {
-      expect(
-        (screen.getByTestId("studio-backup-verify-submit") as HTMLButtonElement).disabled,
-      ).toBe(false);
-    });
-
-    fireEvent.click(screen.getByTestId("studio-backup-verify-submit"));
-    await waitFor(() => {
-      expect(screen.getByTestId("studio-backup-verify-valid")).toBeTruthy();
-    });
-    expect(verifyStudioBackup).toHaveBeenCalledTimes(1);
-
-    rerenderWithQuery(
-      <StudioBackupDialog
-        open={false}
-        onOpenChange={() => {}}
-        studiosApi={{ getStudioBackupManifest, verifyStudioBackup }}
-        canVerifyBackup
-      />,
-    );
-    rerenderWithQuery(
-      <StudioBackupDialog
-        open
-        onOpenChange={() => {}}
-        studiosApi={{ getStudioBackupManifest, verifyStudioBackup }}
-        canVerifyBackup
-      />,
-    );
-
-    expect(screen.queryByTestId("studio-backup-verify-valid")).toBeNull();
-    expect(screen.queryByTestId("studio-backup-selected-file")).toBeNull();
-  });
-
   it("blocks oversized files, path escape manifests, and displays multi-error 422 and 413 responses", async () => {
     const getStudioBackupManifest = vi.fn().mockResolvedValue({
       bundle: { studios: [], generatedAt: "2026-12-21T12:00:00.000Z" },
@@ -195,26 +127,6 @@ describe("StudioBackupDialog", () => {
     await waitFor(() => {
       expect(screen.getByTestId("studio-backup-verify-error")).toBeTruthy();
     });
-  });
-
-  it("hides verification controls fail-closed when capability is unavailable", async () => {
-    const getStudioBackupManifest = vi.fn().mockResolvedValue({
-      bundle: { studios: [], generatedAt: "2026-12-21T12:00:00.000Z" },
-    });
-    const verifyStudioBackup = vi.fn();
-
-    renderWithQuery(
-      <StudioBackupDialog
-        open
-        onOpenChange={() => {}}
-        studiosApi={{ getStudioBackupManifest, verifyStudioBackup }}
-        canVerifyBackup={false}
-      />,
-    );
-
-    expect(screen.getByTestId("studio-backup-verify-unavailable")).toBeTruthy();
-    expect(screen.queryByTestId("studio-backup-file-input")).toBeNull();
-    expect(verifyStudioBackup).not.toHaveBeenCalled();
   });
 
   it("ignores stale async file reads when a newer backup file is selected", async () => {

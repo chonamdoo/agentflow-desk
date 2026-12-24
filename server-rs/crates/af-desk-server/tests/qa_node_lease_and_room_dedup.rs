@@ -237,7 +237,7 @@ async fn qa_node_lease_expiry_and_six_link_binding_http_e2e() {
         port,
         "POST",
         "/api/qa-node/claim",
-        Some(&json!({ "nodeId": "mac-qa-1", "platforms": ["android"], "leaseTtlMs": 15 })),
+        Some(&json!({ "nodeId": "mac-qa-1", "platforms": ["android"], "leaseTtlMs": 30_000 })),
     )
     .await;
     assert_eq!(st, StatusCode::OK);

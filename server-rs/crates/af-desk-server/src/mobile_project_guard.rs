@@ -1,4 +1,5 @@
 use std::future::Future;
+use std::path::Path;
 use std::sync::Arc;
 
 use af_desk_db::conversation_recall::ERR_CROSS_SCOPE_RECALL_FORBIDDEN;
@@ -72,6 +73,7 @@ pub(crate) struct GuardedRequest<'a> {
     pub handler_bearer: Option<&'a str>,
     pub db: Option<&'a Arc<DeskDb>>,
     pub b2: &'a Batch2State,
+    pub data_dir: Option<&'a Path>,
     pub starts_held: bool,
     pub csp_host: Option<&'a str>,
     pub skip_csp: bool,
@@ -168,11 +170,22 @@ pub(crate) async fn authorize(
                 .to_string(),
         }));
     }
+    if handler_refuses_every_restricted_phone(&req) {
+        return pass(scope, false);
+    }
     let mut authorized = authorize_resource(&req, scope, policy, is_read).await?;
     if !is_read && let Some(missing) = refuse_foreign_write(&req, &authorized.scope).await? {
         authorized.missing = Some(missing);
     }
     Ok(authorized)
+}
+
+fn handler_refuses_every_restricted_phone(req: &GuardedRequest<'_>) -> bool {
+    req.parts.method == Method::POST
+        && matches!(
+            req.path,
+            "/api/projects" | "/api/projects/clone" | "/api/projects/empty"
+        )
 }
 
 async fn refuse_foreign_write(
@@ -183,6 +196,7 @@ async fn refuse_foreign_write(
         return Ok(None);
     };
     let starts_held = req.starts_held;
+    let quote_scope = scope.clone();
     let (scope, path, body) = (scope.clone(), req.path.to_string(), req.body.clone());
     let query = json!(parse_query_map(req.parts.uri.query()));
     let check = run_db(db, move |db| {
@@ -193,8 +207,42 @@ async fn refuse_foreign_write(
         Ok(WriteCheck::Allowed) => Ok(None),
         Ok(WriteCheck::Missing(refusal)) => Ok(Some(refusal)),
         Ok(WriteCheck::Refused(refusal)) => Err(req.deny(&refusal)),
+        Ok(WriteCheck::QuotedCreate {
+            project_id,
+            refusal,
+        }) => Err(quote_gate_answer(req, db, quote_scope, project_id)
+            .await
+            .unwrap_or_else(|| req.deny(&refusal))),
         Err(_) => Err(req.deny(&scope_unknown())),
     }
+}
+
+async fn quote_gate_answer(
+    req: &GuardedRequest<'_>,
+    db: &Arc<DeskDb>,
+    scope: RecallProjectScope,
+    project_id: String,
+) -> Option<Box<Response<Full<Bytes>>>> {
+    let data_dir = req.data_dir?.to_path_buf();
+    let actor = req.actor.to_string();
+    let mut body = serde_json::from_slice::<Value>(req.body).ok()?;
+    let answer = run_db(db, move |db| {
+        Ok(
+            crate::conversation_recall::validate_and_prepare_session_create_quotes_on_db(
+                db,
+                &data_dir,
+                &actor,
+                &scope,
+                Some(&project_id),
+                true,
+                &mut body,
+            )
+            .err(),
+        )
+    })
+    .await
+    .ok()??;
+    Some(Box::new(answer.into_response(req.csp_host, req.skip_csp)))
 }
 
 fn scope_unknown() -> Refusal {
@@ -228,11 +276,7 @@ async fn authorize_resource(
             message: "This session is not permitted to access this conversation.".to_string(),
         }
     } else if !is_read && is_session_git_path(req.path) {
-        Refusal {
-            status: StatusCode::FORBIDDEN,
-            code: "project_forbidden",
-            message: "This session is not permitted to access this project.".to_string(),
-        }
+        Refusal::project_forbidden()
     } else {
         resource.not_found()
     };

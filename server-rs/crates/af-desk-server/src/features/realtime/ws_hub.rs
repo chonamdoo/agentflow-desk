@@ -494,24 +494,14 @@ async fn run_main_ws(
                         if progress_gate.should_drop_ephemeral(&ev.event_type, &ev.payload) {
                             continue;
                         }
-                        if project_scope.is_restricted() {
-                            let check_scope = project_scope.clone();
-                            let ev_check = ev.clone();
-                            let allowed = run_db(&db, move |d| {
-                                let aliases =
-                                    crate::features::read_api::registry::Registry::aliases(d)?;
-                                Ok(crate::mobile_project_scope::filter_ephemeral_ws_event(
-                                    d,
-                                    &aliases,
-                                    &check_scope,
-                                    &ev_check,
-                                ))
-                            })
-                            .await
-                            .unwrap_or(false);
-                            if !allowed {
-                                continue;
-                            }
+                        if !crate::mobile_project_scope::ephemeral_event_in_scope(
+                            &db,
+                            &project_scope,
+                            &ev,
+                        )
+                        .await
+                        {
+                            continue;
                         }
                         let frame = json!({
                             "type": "events",

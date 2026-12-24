@@ -19,7 +19,7 @@ use super::install::LspLanguage;
 use super::path_guard::CanonicalWorktreeRoot;
 use super::{LspManager, LspReadRequest};
 use crate::capability::{State, lsp_bridge_state_for_turn};
-use crate::providers::{IsolationScope, ResolvedPermission, SupportedProvider};
+use crate::providers::{IsolationScope, ResolvedPermission, SkillTransport, SupportedProvider};
 use crate::readonly_brief_mcp::{
     MCP_PATH, McpResponse, PROTOCOL_VERSIONS, TempMcpConfigFile, accept_connections,
     handle_mcp_request,
@@ -160,8 +160,8 @@ pub async fn maybe_prepare_session_lsp_bridge_mcp(
         Uuid::new_v4().simple()
     );
     let url = format!("http://127.0.0.1:{port}{MCP_PATH}");
-    let claude_config_guard = match input.provider {
-        SupportedProvider::Claude => {
+    let claude_config_guard = match input.provider.skill_transport() {
+        SkillTransport::StdioConfig => {
             let tmp_dir = input.data_dir.join("tmp");
             TempMcpConfigFile::create_with_prefix(
                 &tmp_dir,
@@ -172,9 +172,11 @@ pub async fn maybe_prepare_session_lsp_bridge_mcp(
             )
             .ok()
         }
-        SupportedProvider::Codex | SupportedProvider::Agy => None,
+        SkillTransport::Host | SkillTransport::Stdio | SkillTransport::SandboxedStdio => None,
     };
-    if matches!(input.provider, SupportedProvider::Claude) && claude_config_guard.is_none() {
+    if input.provider.skill_transport() == SkillTransport::StdioConfig
+        && claude_config_guard.is_none()
+    {
         return None;
     }
     let mcp_config_path = claude_config_guard

@@ -106,7 +106,7 @@ pub(crate) fn check(
     };
     Err(Rejection {
         message,
-        code: slack_code.map_or_else(
+        code: slack_code.filter(|_| answered).map_or_else(
             || {
                 if http_ok {
                     "upstream_rejected".to_string()

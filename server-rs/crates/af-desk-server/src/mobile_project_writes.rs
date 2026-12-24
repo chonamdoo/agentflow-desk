@@ -31,6 +31,14 @@ impl Refusal {
         }
     }
 
+    pub(crate) fn project_forbidden() -> Self {
+        Self {
+            status: StatusCode::FORBIDDEN,
+            code: "project_forbidden",
+            message: "This session is not permitted to access this project.".to_string(),
+        }
+    }
+
     fn unknown_room_member(id: &str) -> Self {
         Self {
             status: StatusCode::BAD_REQUEST,
@@ -45,15 +53,20 @@ pub(crate) enum WriteCheck {
     Allowed,
     Missing(Refusal),
     Refused(Refusal),
+    QuotedCreate {
+        project_id: String,
+        refusal: Refusal,
+    },
 }
 
-const FIXED_PATH_WORDS: [&str; 30] = [
+const FIXED_PATH_WORDS: [&str; 31] = [
     "backups",
     "board",
     "clone",
     "config-schema",
     "create-options",
     "draft",
+    "empty",
     "estop",
     "events",
     "export",
@@ -89,7 +102,7 @@ enum Item {
     Automation,
     AutomationRun,
     BotOwned(BotOwned),
-    InboxItem,
+    Inbox,
     Ticket,
     ToolApproval,
 }
@@ -119,7 +132,7 @@ impl NamedItem {
                 format!("No automation run {id}"),
             ),
             ["automations", "triage", id, ..] => Self::new(
-                Item::InboxItem,
+                Item::Inbox,
                 id,
                 "inbox_not_found",
                 format!("No inbox item {id}"),
@@ -240,7 +253,7 @@ impl WriteScope<'_> {
                 let ticket = db.load_bot_action_ticket(id)?;
                 return self.bot_item(ticket.map(|ticket| ticket.bot_id));
             }
-            Item::InboxItem => found(db.get_inbox_item(id))?
+            Item::Inbox => found(db.get_inbox_item(id))?
                 .map(|row| inbox_item_in_scope(db, aliases, scope, &row))
                 .transpose()?,
             Item::ToolApproval => db
@@ -286,6 +299,34 @@ impl WriteScope<'_> {
                 .any(|project| !self.scope.allows(Some(&project.id), self.aliases));
         Ok(reaches_others
             .then(|| Refusal::missing("automation_not_found", format!("No automation {id}"))))
+    }
+
+    fn shared_binding_refusal(&self, path: &str) -> Result<Option<Refusal>, DbError> {
+        let Some(rest) = path.strip_prefix("/api/bots/provider-bindings/") else {
+            return Ok(None);
+        };
+        for binding_id in std::iter::once(rest).chain(rest.strip_suffix("/preview")) {
+            for bot_id in self.db.provider_binding_bot_ids(binding_id.trim())? {
+                if !bot_in_scope(self.db, self.aliases, self.scope, &bot_id)? {
+                    return Ok(Some(Refusal::project_forbidden()));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn foreign_quoted_project(&self, path: &str, body: &Value) -> Option<String> {
+        let quotes = body["quoteRefs"]
+            .as_array()
+            .is_some_and(|refs| !refs.is_empty());
+        if path != "/api/sessions" || !quotes {
+            return None;
+        }
+        body["projectId"]
+            .as_str()
+            .map(str::trim)
+            .filter(|id| !id.is_empty() && !self.scope.allows(Some(id), self.aliases))
+            .map(str::to_string)
     }
 
     fn owner_refusal(&self, resource: &BoundResource) -> Result<Option<Refusal>, DbError> {
@@ -377,6 +418,16 @@ fn names_folder(key: &str) -> bool {
     matches!(key.as_str(), "cwd" | "worktree" | "directory") || key.ends_with("path")
 }
 
+fn field_checked_by_handler(path: &str, body: &Value) -> Option<&'static str> {
+    let merge = path
+        .strip_prefix("/api/prs/")
+        .is_some_and(|rest| rest.ends_with("/merge"));
+    if merge && body["projectId"].is_string() {
+        return Some("projectId");
+    }
+    (path == "/api/projects/order" && body["projectIds"].is_array()).then_some("projectIds")
+}
+
 fn handler_checks_named_owners(path: &str) -> bool {
     is_send_execute(&Method::POST, path)
         || ["/api/af", "/api/recall", "/api/qa", "/api/inbox"]
@@ -403,7 +454,12 @@ pub(crate) fn foreign_write_refusal(
         scope,
         starts_held,
     };
-    let body = serde_json::from_slice::<Value>(body).unwrap_or(Value::Null);
+    let mut body = serde_json::from_slice::<Value>(body).unwrap_or(Value::Null);
+    if let Some(field) = field_checked_by_handler(path, &body)
+        && let Some(fields) = body.as_object_mut()
+    {
+        fields.remove(field);
+    }
     let mut check = WriteCheck::Allowed;
     if let Some(named) = NamedItem::from_path(path) {
         check = match writes.named_binding(&named)? {
@@ -424,9 +480,18 @@ pub(crate) fn foreign_write_refusal(
     if let Some(refusal) = writes.shared_automation_refusal(path, &body)? {
         return Ok(WriteCheck::Refused(refusal));
     }
+    if let Some(refusal) = writes.shared_binding_refusal(path)? {
+        return Ok(WriteCheck::Refused(refusal));
+    }
     for named in [&query, &body] {
         if let Some(refusal) = writes.body_refusal(named, true)? {
-            return Ok(WriteCheck::Refused(refusal));
+            return Ok(match writes.foreign_quoted_project(path, &body) {
+                Some(project_id) => WriteCheck::QuotedCreate {
+                    project_id,
+                    refusal,
+                },
+                None => WriteCheck::Refused(refusal),
+            });
         }
     }
     Ok(check)
@@ -447,7 +512,7 @@ mod tests {
             ),
             (
                 "/api/automations/triage/i1/accept",
-                Some((Item::InboxItem, "i1")),
+                Some((Item::Inbox, "i1")),
             ),
             (
                 "/api/tool-approvals/t1/decision",
