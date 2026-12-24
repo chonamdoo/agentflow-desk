@@ -3,6 +3,7 @@ package com.agentflow.mobile
 import androidx.activity.OnBackPressedDispatcher
 import androidx.activity.compose.LocalOnBackPressedDispatcherOwner
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -11,54 +12,53 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsNotEnabled
-import androidx.compose.ui.test.junit4.StateRestorationTester
-import androidx.compose.ui.test.onAllNodesWithTag
-import androidx.compose.ui.test.onNodeWithContentDescription
-import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasScrollToNodeAction
-import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasSetTextAction
+import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
-import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.isSelectable
+import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToNode
+import androidx.compose.ui.test.performTextInput
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
-import com.agentflow.mobile.core.model.AccountFailoverProvider
 import com.agentflow.mobile.core.model.AndroidAppUpdateInfo
 import com.agentflow.mobile.core.model.BrokenCliExecutable
 import com.agentflow.mobile.core.model.CapabilityAvailability
 import com.agentflow.mobile.core.model.CapabilityDecision
 import com.agentflow.mobile.core.model.CliInstallState
 import com.agentflow.mobile.core.model.CliPostUpdateCheckStatus
-import com.agentflow.mobile.core.model.CliProviderId
 import com.agentflow.mobile.core.model.CliUpdateCheckStatus
 import com.agentflow.mobile.core.model.CliUpdateOutcome
+import com.agentflow.mobile.core.model.DeskSnapshot
 import com.agentflow.mobile.core.model.DeviceOverview
-import com.agentflow.mobile.core.model.MobileScope
-import com.agentflow.mobile.core.model.PairedDevice
-import com.agentflow.mobile.core.model.ProviderCliAutoUpdateReadOnly
-import com.agentflow.mobile.core.model.ProviderCliPostUpdateCheckSummary
+import com.agentflow.mobile.core.model.EstopState
 import com.agentflow.mobile.core.model.HostPreview
 import com.agentflow.mobile.core.model.HostProbeResult
-import com.agentflow.mobile.core.model.DeskSnapshot
-import com.agentflow.mobile.core.model.EstopState
 import com.agentflow.mobile.core.model.HostProfile
-import com.agentflow.mobile.core.model.RegisteredProject
 import com.agentflow.mobile.core.model.HostUpdatesOverview
+import com.agentflow.mobile.core.model.MobileScope
+import com.agentflow.mobile.core.model.PairedDevice
 import com.agentflow.mobile.core.model.PairingPayload
 import com.agentflow.mobile.core.model.ProjectSessionSummary
+import com.agentflow.mobile.core.model.ProviderCliAutoUpdateReadOnly
 import com.agentflow.mobile.core.model.ProviderAccountItem
 import com.agentflow.mobile.core.model.ProviderFailoverSlice
 import com.agentflow.mobile.core.model.ProviderCliHealthyCache
 import com.agentflow.mobile.core.model.ProviderCliLastUpdate
+import com.agentflow.mobile.core.model.ProviderCliPostUpdateCheckSummary
 import com.agentflow.mobile.core.model.ProviderCliToolStatus
+import com.agentflow.mobile.core.model.ProviderId
+import com.agentflow.mobile.core.model.RegisteredProject
 import com.agentflow.mobile.core.model.RemoteUpdateAccess
 import com.agentflow.mobile.core.model.ServerDeskUpdateStatus
 import com.agentflow.mobile.core.model.ServerHealthyCache
@@ -91,18 +91,16 @@ import com.agentflow.mobile.navigation.ProjectStart
 import com.agentflow.mobile.navigation.shellUiState
 import com.agentflow.mobile.prefs.DevicePrefs
 import com.agentflow.mobile.prefs.ReadAloudScope
-import com.agentflow.mobile.ui.ShellScreen
-import com.agentflow.mobile.ui.screens.ProjectDrawer
-import com.agentflow.mobile.ui.screens.WorkspaceScreen
 import com.agentflow.mobile.prefs.DevicePrefsState
+import com.agentflow.mobile.ui.components.LocalProviderDirectory
+import com.agentflow.mobile.ui.ShellScreen
 import com.agentflow.mobile.ui.screens.ConnectionBrowser
+import com.agentflow.mobile.ui.screens.ProjectDrawer
 import com.agentflow.mobile.ui.screens.SettingsScreen
+import com.agentflow.mobile.ui.screens.WorkspaceScreen
 import com.agentflow.mobile.viewmodel.ConnectionViewModel
 import com.agentflow.mobile.viewmodel.UpdatesViewModel
 import com.agentflow.mobile.viewmodel.WorkspaceViewModel
-import org.robolectric.RuntimeEnvironment
-import org.robolectric.annotation.Config
-import org.robolectric.annotation.GraphicsMode
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -124,6 +122,9 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
 
 @OptIn(ExperimentalCoroutinesApi::class)
 @RunWith(RobolectricTestRunner::class)
@@ -244,7 +245,7 @@ class UpdatesSettingsViewModelAndUiTest {
             return rollbackResult
         }
 
-        override suspend fun triggerProviderCliUpdate(provider: CliProviderId): Result<ProviderCliToolStatus> {
+        override suspend fun triggerProviderCliUpdate(provider: ProviderId): Result<ProviderCliToolStatus> {
             providerUpdateCalls += 1
             providerUpdateGate?.await()
             return providerUpdateResult
@@ -266,27 +267,29 @@ class UpdatesSettingsViewModelAndUiTest {
         val released = mutableListOf<String?>()
         composeRule.setContent {
             val selection = remember { mutableStateOf<String?>("one") }
-            AgentFlowTheme(darkTheme = false) {
-                WorkspaceScreen(
-                    onOpenDrawer = {},
-                    start = ProjectStart.LIST,
-                    host = host, snapshot = snapshot, online = true, scope = host.scope,
-                    selected = selection.value, onSelectProject = { selection.value = it },
-                    splitProjects = false, workspace = workspace,
-                    onRefresh = {}, onSearch = {}, onRequest = {}, onSession = { _, _ -> },
-                    onEvidence = {}, onModels = { Result.success(emptyList()) },
-                    onBack = {}, onAllWork = {},
-                    selectedNewChatAccounts = mapOf(AccountFailoverProvider.CLAUDE to "acc-1"),
-                    holdNewChatAccounts = { { released += it } },
-                    accountSlices = listOf(
-                        ProviderFailoverSlice(
-                            AccountFailoverProvider.CLAUDE,
-                            availableAccounts = persistentListOf(
-                                ProviderAccountItem("acc-1", AccountFailoverProvider.CLAUDE, "업무용", "oauth", true, 0),
+            CompositionLocalProvider(LocalProviderDirectory provides testProviders) {
+                AgentFlowTheme(darkTheme = false) {
+                    WorkspaceScreen(
+                        onOpenDrawer = {},
+                        start = ProjectStart.LIST,
+                        host = host, snapshot = snapshot, online = true, scope = host.scope,
+                        selected = selection.value, onSelectProject = { selection.value = it },
+                        splitProjects = false, workspace = workspace,
+                        onRefresh = {}, onSearch = {}, onRequest = {}, onSession = { _, _ -> },
+                        onEvidence = {}, onModels = { Result.success(emptyList()) },
+                        onBack = {}, onAllWork = {},
+                        selectedNewChatAccounts = mapOf(ProviderId("claude") to "acc-1"),
+                        holdNewChatAccounts = { { released += it } },
+                        accountSlices = listOf(
+                            ProviderFailoverSlice(
+                                ProviderId("claude"),
+                                availableAccounts = persistentListOf(
+                                    ProviderAccountItem("acc-1", ProviderId("claude"), "업무용", "oauth", true, 0),
+                                ),
                             ),
                         ),
-                    ),
-                )
+                    )
+                }
             }
         }
         composeRule.onNodeWithText("새 작업").performScrollTo().performClick()
@@ -657,7 +660,7 @@ class UpdatesSettingsViewModelAndUiTest {
         estopActive: Boolean? = false,
         tools: List<ProviderCliToolStatus> = listOf(
             ProviderCliToolStatus(
-                provider = CliProviderId.CLAUDE,
+                provider = ProviderId("claude"),
                 installState = CliInstallState.READY,
                 installed = true,
                 currentVersion = "1.0.21",
@@ -668,7 +671,7 @@ class UpdatesSettingsViewModelAndUiTest {
                 probeHttpStatus = 403,
             ),
             ProviderCliToolStatus(
-                provider = CliProviderId.CODEX,
+                provider = ProviderId("codex"),
                 installState = CliInstallState.BROKEN,
                 installed = false,
                 currentVersion = null,
@@ -679,7 +682,7 @@ class UpdatesSettingsViewModelAndUiTest {
                 probeHttpStatus = 403,
             ),
             ProviderCliToolStatus(
-                provider = CliProviderId.AGY,
+                provider = ProviderId("agy"),
                 installState = CliInstallState.MISSING,
                 installed = false,
                 currentVersion = null,
@@ -713,7 +716,7 @@ class UpdatesSettingsViewModelAndUiTest {
                             cliCap = CapabilityDecision(CapabilityAvailability.AVAILABLE),
                             tools = listOf(
                                 ProviderCliToolStatus(
-                                    provider = CliProviderId.CLAUDE,
+                                    provider = ProviderId("claude"),
                                     installState = CliInstallState.READY,
                                     installed = true,
                                     currentVersion = "1.0.21",
@@ -730,7 +733,7 @@ class UpdatesSettingsViewModelAndUiTest {
                             setupError = "setup endpoint 500",
                             tools = listOf(
                                 ProviderCliToolStatus(
-                                    provider = CliProviderId.CLAUDE,
+                                    provider = ProviderId("claude"),
                                     installState = CliInstallState.MISSING,
                                     installed = false,
                                     currentVersion = null,
@@ -751,7 +754,7 @@ class UpdatesSettingsViewModelAndUiTest {
 
         vm.load(refresh = false)
         advanceUntilIdle()
-        val firstClaude = vm.state.value.overview.providerCliTools.first { it.provider == CliProviderId.CLAUDE }
+        val firstClaude = vm.state.value.overview.providerCliTools.first { it.provider == ProviderId("claude") }
         assertEquals(CliInstallState.READY, firstClaude.installState)
         assertEquals("1.0.21", firstClaude.currentVersion)
         assertTrue(UpdateAccessPolicy.canRequestProviderCliUpdate("desktop:owner", vm.state.value.overview.providersCliUpdateCapability, firstClaude))
@@ -759,7 +762,7 @@ class UpdatesSettingsViewModelAndUiTest {
         vm.refreshCheck()
         advanceUntilIdle()
 
-        val afterClaude = vm.state.value.overview.providerCliTools.first { it.provider == CliProviderId.CLAUDE }
+        val afterClaude = vm.state.value.overview.providerCliTools.first { it.provider == ProviderId("claude") }
         assertEquals(CliInstallState.MISSING, afterClaude.installState)
         assertFalse(afterClaude.installed)
         assertFalse(afterClaude.isCurrentlyRunnable)
@@ -768,7 +771,7 @@ class UpdatesSettingsViewModelAndUiTest {
         assertEquals("1.0.21", afterClaude.lastHealthyCache?.version)
         assertFalse(UpdateAccessPolicy.canRequestProviderCliUpdate("desktop:owner", vm.state.value.overview.providersCliUpdateCapability, afterClaude))
 
-        vm.requestProviderCliUpdate(CliProviderId.CLAUDE)
+        vm.requestProviderCliUpdate(ProviderId("claude"))
         advanceUntilIdle()
         assertEquals(0, repo.providerUpdateCalls)
         assertNull(vm.state.value.lastActionMessage)
@@ -786,7 +789,7 @@ class UpdatesSettingsViewModelAndUiTest {
                             cliCap = CapabilityDecision(CapabilityAvailability.AVAILABLE),
                             tools = listOf(
                                 ProviderCliToolStatus(
-                                    provider = CliProviderId.CLAUDE,
+                                    provider = ProviderId("claude"),
                                     installState = CliInstallState.READY,
                                     installed = true,
                                     currentVersion = "1.0.21",
@@ -794,7 +797,7 @@ class UpdatesSettingsViewModelAndUiTest {
                                     remoteUpdateAccess = RemoteUpdateAccess.AVAILABLE,
                                 ),
                                 ProviderCliToolStatus(
-                                    provider = CliProviderId.CODEX,
+                                    provider = ProviderId("codex"),
                                     installState = CliInstallState.READY,
                                     installed = true,
                                     currentVersion = "0.42.0",
@@ -802,7 +805,7 @@ class UpdatesSettingsViewModelAndUiTest {
                                     remoteUpdateAccess = RemoteUpdateAccess.AVAILABLE,
                                 ),
                                 ProviderCliToolStatus(
-                                    provider = CliProviderId.AGY,
+                                    provider = ProviderId("agy"),
                                     installState = CliInstallState.READY,
                                     installed = true,
                                     currentVersion = "0.9.0",
@@ -819,7 +822,7 @@ class UpdatesSettingsViewModelAndUiTest {
                             setupError = "setup unavailable",
                             tools = listOf(
                                 ProviderCliToolStatus(
-                                    provider = CliProviderId.CLAUDE,
+                                    provider = ProviderId("claude"),
                                     installState = CliInstallState.UNKNOWN,
                                     installed = false,
                                     currentVersion = null,
@@ -827,7 +830,7 @@ class UpdatesSettingsViewModelAndUiTest {
                                     probeHttpStatus = 403,
                                 ),
                                 ProviderCliToolStatus(
-                                    provider = CliProviderId.CODEX,
+                                    provider = ProviderId("codex"),
                                     installState = CliInstallState.UNKNOWN,
                                     installed = false,
                                     currentVersion = null,
@@ -836,7 +839,7 @@ class UpdatesSettingsViewModelAndUiTest {
                                     probeError = "진행 중인 af 작업이 있어 업데이트를 미뤘습니다 (af_run_active, HTTP 409).",
                                 ),
                                 ProviderCliToolStatus(
-                                    provider = CliProviderId.AGY,
+                                    provider = ProviderId("agy"),
                                     installState = CliInstallState.UNKNOWN,
                                     installed = false,
                                     currentVersion = null,
@@ -861,9 +864,9 @@ class UpdatesSettingsViewModelAndUiTest {
         vm.refreshCheck()
         advanceUntilIdle()
 
-        val claude = vm.state.value.overview.providerCliTools.first { it.provider == CliProviderId.CLAUDE }
-        val codex = vm.state.value.overview.providerCliTools.first { it.provider == CliProviderId.CODEX }
-        val agy = vm.state.value.overview.providerCliTools.first { it.provider == CliProviderId.AGY }
+        val claude = vm.state.value.overview.providerCliTools.first { it.provider == ProviderId("claude") }
+        val codex = vm.state.value.overview.providerCliTools.first { it.provider == ProviderId("codex") }
+        val agy = vm.state.value.overview.providerCliTools.first { it.provider == ProviderId("agy") }
 
         assertEquals(CliInstallState.UNKNOWN, claude.installState)
         assertTrue(claude.isUnknownState)
@@ -883,9 +886,9 @@ class UpdatesSettingsViewModelAndUiTest {
         assertEquals("0.9.0", agy.lastHealthyCache?.version)
         assertEquals(RemoteUpdateAccess.OFFLINE_OR_ERROR, agy.remoteUpdateAccess)
 
-        vm.requestProviderCliUpdate(CliProviderId.CLAUDE)
-        vm.requestProviderCliUpdate(CliProviderId.CODEX)
-        vm.requestProviderCliUpdate(CliProviderId.AGY)
+        vm.requestProviderCliUpdate(ProviderId("claude"))
+        vm.requestProviderCliUpdate(ProviderId("codex"))
+        vm.requestProviderCliUpdate(ProviderId("agy"))
         advanceUntilIdle()
         assertEquals(0, repo.providerUpdateCalls)
     }
@@ -1002,7 +1005,7 @@ class UpdatesSettingsViewModelAndUiTest {
                     capabilitiesError = "snapshot offline",
                     tools = listOf(
                         ProviderCliToolStatus(
-                            provider = CliProviderId.CLAUDE,
+                            provider = ProviderId("claude"),
                             installState = CliInstallState.READY,
                             installed = true,
                             currentVersion = "1.0.21",
@@ -1027,7 +1030,7 @@ class UpdatesSettingsViewModelAndUiTest {
             UpdateAccessPolicy.remoteInstallBoundarySummary("mobile:standard", mobileVm.state.value.overview)
                 .contains("CLI 모바일 정책 차단"),
         )
-        mobileVm.requestProviderCliUpdate(CliProviderId.CLAUDE)
+        mobileVm.requestProviderCliUpdate(ProviderId("claude"))
         advanceUntilIdle()
         assertEquals(0, repo.providerUpdateCalls)
         assertEquals(UpdateRemoteBlockReason.MOBILE_POLICY_BLOCKED, mobileVm.state.value.lastBlockedReason)
@@ -1047,7 +1050,7 @@ class UpdatesSettingsViewModelAndUiTest {
             UpdateAccessPolicy.remoteInstallBoundarySummary("desktop:owner", desktopVm.state.value.overview)
                 .contains("CLI 기능 표지 미확인"),
         )
-        desktopVm.requestProviderCliUpdate(CliProviderId.CLAUDE)
+        desktopVm.requestProviderCliUpdate(ProviderId("claude"))
         advanceUntilIdle()
         assertEquals(0, repo.providerUpdateCalls)
         assertEquals(UpdateRemoteBlockReason.CAPABILITY_UNKNOWN, desktopVm.state.value.lastBlockedReason)
@@ -1086,7 +1089,7 @@ class UpdatesSettingsViewModelAndUiTest {
         advanceUntilIdle()
         assertNotNull(vm.state.value.overview.serverUpdate)
         assertEquals("0.7.14", vm.state.value.overview.serverHealthyCache?.version)
-        assertEquals(CliInstallState.READY, vm.state.value.overview.providerCliTools.first { it.provider == CliProviderId.CLAUDE }.installState)
+        assertEquals(CliInstallState.READY, vm.state.value.overview.providerCliTools.first { it.provider == ProviderId("claude") }.installState)
 
         vm.refreshCheck()
         advanceUntilIdle()
@@ -1094,7 +1097,7 @@ class UpdatesSettingsViewModelAndUiTest {
         assertNull(vm.state.value.overview.serverUpdate)
         assertEquals("0.7.14", vm.state.value.overview.serverHealthyCache?.version)
         assertFalse(UpdateAccessPolicy.canRequestServerInstall("mobile:standard", vm.state.value.overview))
-        val offlineClaude = vm.state.value.overview.providerCliTools.first { it.provider == CliProviderId.CLAUDE }
+        val offlineClaude = vm.state.value.overview.providerCliTools.first { it.provider == ProviderId("claude") }
         assertEquals(CliInstallState.UNKNOWN, offlineClaude.installState)
         assertFalse(offlineClaude.isCurrentlyRunnable)
         assertNull(offlineClaude.currentVersion)
@@ -1120,7 +1123,7 @@ class UpdatesSettingsViewModelAndUiTest {
                     setupError = "setup 503",
                     providerCliTools = persistentListOf(
                         ProviderCliToolStatus(
-                            provider = CliProviderId.CLAUDE,
+                            provider = ProviderId("claude"),
                             installState = CliInstallState.UNKNOWN,
                             installed = false,
                             remoteUpdateAccess = RemoteUpdateAccess.READ_ONLY_BLOCKED,
@@ -1210,7 +1213,7 @@ class UpdatesSettingsViewModelAndUiTest {
         assertTrue(vm.state.value.authExpired)
         assertTrue(sessionExpiry.isExpired(host))
         vm.requestServerInstall()
-        vm.requestProviderCliUpdate(CliProviderId.CLAUDE)
+        vm.requestProviderCliUpdate(ProviderId("claude"))
         advanceUntilIdle()
         assertEquals(0, repo.installCalls)
         assertEquals(0, repo.providerUpdateCalls)
@@ -1269,7 +1272,7 @@ class UpdatesSettingsViewModelAndUiTest {
         vm.requestServerInstall()
         vm.requestServerRestart()
         vm.requestServerRollback()
-        vm.requestProviderCliUpdate(CliProviderId.CLAUDE)
+        vm.requestProviderCliUpdate(ProviderId("claude"))
         assertTrue(vm.state.value.isMutating)
         installGate.complete(Unit)
         advanceUntilIdle()
@@ -1320,7 +1323,7 @@ class UpdatesSettingsViewModelAndUiTest {
         val partial403Overview = sampleOverview(
             tools = listOf(
                 ProviderCliToolStatus(
-                    provider = CliProviderId.CLAUDE,
+                    provider = ProviderId("claude"),
                     installState = CliInstallState.READY,
                     installed = true,
                     currentVersion = "1.0.21",
@@ -1328,7 +1331,7 @@ class UpdatesSettingsViewModelAndUiTest {
                     probeHttpStatus = 403,
                 ),
                 ProviderCliToolStatus(
-                    provider = CliProviderId.CODEX,
+                    provider = ProviderId("codex"),
                     installState = CliInstallState.READY,
                     installed = true,
                     currentVersion = "0.42.0",
@@ -1389,7 +1392,7 @@ class UpdatesSettingsViewModelAndUiTest {
                 providersCliUpdateCapability = CapabilityDecision(CapabilityAvailability.AVAILABLE),
                 providerCliTools = persistentListOf(
                     ProviderCliToolStatus(
-                        provider = CliProviderId.CLAUDE,
+                        provider = ProviderId("claude"),
                         installState = CliInstallState.UNKNOWN,
                         installed = false,
                         currentVersion = null,
@@ -1406,7 +1409,7 @@ class UpdatesSettingsViewModelAndUiTest {
                         ),
                     ),
                     ProviderCliToolStatus(
-                        provider = CliProviderId.CODEX,
+                        provider = ProviderId("codex"),
                         installState = CliInstallState.MISSING,
                         installed = false,
                         currentVersion = null,
@@ -1415,7 +1418,7 @@ class UpdatesSettingsViewModelAndUiTest {
                         probeHttpStatus = 403,
                     ),
                     ProviderCliToolStatus(
-                        provider = CliProviderId.AGY,
+                        provider = ProviderId("agy"),
                         installState = CliInstallState.BROKEN,
                         installed = false,
                         currentVersion = null,
@@ -1581,7 +1584,7 @@ class UpdatesSettingsViewModelAndUiTest {
                 ),
                 providerCliTools = persistentListOf(
                     ProviderCliToolStatus(
-                        provider = CliProviderId.CLAUDE,
+                        provider = ProviderId("claude"),
                         label = "Claude Code",
                         installState = CliInstallState.WARNING,
                         installed = true,
@@ -1691,7 +1694,7 @@ class UpdatesSettingsViewModelAndUiTest {
                 providersCliUpdateCapability = CapabilityDecision(CapabilityAvailability.AVAILABLE),
                 providerCliTools = persistentListOf(
                     ProviderCliToolStatus(
-                        provider = CliProviderId.CODEX,
+                        provider = ProviderId("codex"),
                         label = "Codex CLI",
                         installState = CliInstallState.READY,
                         installed = true,

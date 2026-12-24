@@ -1,6 +1,5 @@
 package com.agentflow.mobile
 
-import com.agentflow.mobile.core.model.AccountFailoverProvider
 import com.agentflow.mobile.core.model.AccountFailoverSnapshot
 import com.agentflow.mobile.core.model.ChatAttachmentDraft
 import com.agentflow.mobile.core.model.ChatModelOption
@@ -16,6 +15,7 @@ import com.agentflow.mobile.core.model.RegisteredProject
 import com.agentflow.mobile.domain.repository.AccountFailoverRepository
 import com.agentflow.mobile.domain.repository.DeskRealtimeRepository
 import com.agentflow.mobile.domain.repository.HomeInstructionReceipt
+import com.agentflow.mobile.core.model.ProviderId
 import com.agentflow.mobile.domain.repository.NewChatAccount
 import com.agentflow.mobile.notification.OngoingStatusNotifier
 import com.agentflow.mobile.prefs.DevicePrefs
@@ -60,10 +60,10 @@ class NewChatAccountOnceTest {
         )
 
         override suspend fun patchPolicy(
-            provider: AccountFailoverProvider,
+            provider: ProviderId,
             autoSwitchOnLimit: Boolean?,
             backupAccountIds: List<String>?,
-        ): Result<ImmutableMap<AccountFailoverProvider, ProviderFailoverPolicyData>> = error("Unexpected patch")
+        ): Result<ImmutableMap<ProviderId, ProviderFailoverPolicyData>> = error("Unexpected patch")
     }
     private val realtime = object : DeskRealtimeRepository {
         override fun observeEvents(): Flow<DeskRealtimeEvent> = emptyFlow()
@@ -104,7 +104,7 @@ class NewChatAccountOnceTest {
 
     private fun account(id: String, label: String, priority: Int) = ProviderAccountItem(
         id = id,
-        provider = AccountFailoverProvider.CLAUDE,
+        provider = ProviderId("claude"),
         label = label,
         authMode = "subscription_cli",
         enabled = true,
@@ -123,7 +123,7 @@ class NewChatAccountOnceTest {
         )
         val briefing = BriefingViewModel(chats)
 
-        val picked get() = settings.accountFailover.value.selectedNewChatAccounts[AccountFailoverProvider.CLAUDE]
+        val picked get() = settings.accountFailover.value.selectedNewChatAccounts[ProviderId("claude")]
 
         fun send(projectId: String) {
             briefing.selectProjectTarget(projectId)
@@ -201,14 +201,14 @@ class NewChatAccountOnceTest {
     @Test
     fun theNewConversationNamesTheAiAndTheAccountItWillStartWith() = phone {
         val slices = settings.accountFailover.value.slices
-        val picks = mapOf(AccountFailoverProvider.CLAUDE to "acc-1")
-        assertEquals("시작 AI: Claude · 하나", newChatStartLabel(projects[0], picks, slices))
-        assertEquals("시작 AI: Claude · 고른 계정", newChatStartLabel(projects[0], picks, emptyList()))
-        assertEquals("시작 AI: Claude · 기본 계정", newChatStartLabel(projects[0], emptyMap(), slices))
-        assertEquals("시작 AI: Claude · 하나", newChatStartLabel(projects[1], picks, slices))
-        assertEquals("시작 AI: 컴퓨터에 정한 기본 AI", newChatStartLabel(projects[1], emptyMap(), slices))
-        assertEquals("시작 AI: brand-new-local · 기본 계정", newChatStartLabel(projects[2], picks, slices))
+        val picks = mapOf(ProviderId("claude") to "acc-1")
+        assertEquals("시작 AI: Claude · 하나", newChatStartLabel(testProviders, projects[0], picks, slices))
+        assertEquals("시작 AI: Claude · 고른 계정", newChatStartLabel(testProviders, projects[0], picks, emptyList()))
+        assertEquals("시작 AI: Claude · 기본 계정", newChatStartLabel(testProviders, projects[0], emptyMap(), slices))
+        assertEquals("시작 AI: Claude · 하나", newChatStartLabel(testProviders, projects[1], picks, slices))
+        assertEquals("시작 AI: 컴퓨터에 정한 기본 AI", newChatStartLabel(testProviders, projects[1], emptyMap(), slices))
+        assertEquals("시작 AI: brand-new-local · 기본 계정", newChatStartLabel(testProviders, projects[2], picks, slices))
         val opened = projects[0].copy(sessions = persistentListOf(ProjectSessionSummary("pm", "claude-project", "PM", "idle", role = "pm")))
-        assertNull(newChatStartLabel(opened, picks, slices))
+        assertNull(newChatStartLabel(testProviders, opened, picks, slices))
     }
 }

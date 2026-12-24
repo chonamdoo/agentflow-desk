@@ -60,11 +60,10 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowLegacySpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
-import com.agentflow.mobile.core.model.AccountFailoverProvider
 import com.agentflow.mobile.core.model.AccountFailoverUiState
 import com.agentflow.mobile.core.model.ProviderAccountItem
 import com.agentflow.mobile.core.model.BudgetLevel
-import com.agentflow.mobile.core.model.CliProviderId
+import com.agentflow.mobile.core.model.ProviderId
 import com.agentflow.mobile.core.model.ConnectorHealthSummary
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.IncidentDraftRow
@@ -131,7 +130,7 @@ fun SettingsScreen(
     onSelectConversationAccount: ((ProviderAccountItem) -> Unit)? = null,
     updatesState: UpdatesUiState? = null,
     onRefreshUpdates: (() -> Unit)? = null,
-    onRequestProviderCliUpdate: ((CliProviderId) -> Unit)? = null,
+    onRequestProviderCliUpdate: ((ProviderId) -> Unit)? = null,
     projects: List<RegisteredProject> = emptyList(),
     start: SettingsStart = SettingsStart.INDEX,
     afParityViewModel: com.agentflow.mobile.viewmodel.AfParityViewModel? = null,
@@ -600,7 +599,7 @@ fun SettingsScreen(
 @Composable
 private fun rememberHiltUpdatesBinding(
     host: HostProfile?,
-): Triple<UpdatesUiState, () -> Unit, (CliProviderId) -> Unit> {
+): Triple<UpdatesUiState, () -> Unit, (ProviderId) -> Unit> {
     val viewModel: UpdatesViewModel = hiltViewModel()
     val state by viewModel.state.collectAsStateWithLifecycle()
     androidx.compose.runtime.LaunchedEffect(host?.id, host?.baseUrl, host?.scope, host?.pairedAtEpochMs) {
