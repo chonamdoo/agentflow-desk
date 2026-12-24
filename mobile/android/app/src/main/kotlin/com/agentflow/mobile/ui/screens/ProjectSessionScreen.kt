@@ -163,9 +163,6 @@ internal fun ProjectSessionScreen(
     usageLimit: UsageLimitUi? = null,
     modifier: Modifier = Modifier,
 ) {
-    val askAside = sideChat?.takeIf {
-        state.session?.isArchived == false && state.session.sideChatOf == null
-    }?.entry
     val tokens = AgentFlowTokens.colors
     val session = state.session
     val effectiveOffline = isOffline ||
@@ -181,7 +178,12 @@ internal fun ProjectSessionScreen(
         isArchived = session?.isArchived == true,
     )
     val canSendRole = lockReason == null
-    val isTurnActive = !state.isSending &&
+    val askAside = sideChat?.takeIf {
+        state.session?.isArchived == false && state.session.sideChatOf == null
+    }?.entry?.let { entry ->
+        lockReason?.let { AskAside(projectSessionLockNoticeText(it), entry.onOpen) } ?: entry
+    }
+    val isTurnActive = !state.isSending && !state.isUnavailable &&
         (session?.isActiveTurn == true || !state.liveProgressLabel.isNullOrBlank())
     val canInterrupt = canSendRole && isTurnActive && !state.isInterrupting &&
         state.sessionId.isNotBlank() && session?.isArchived != true && onInterrupt != null

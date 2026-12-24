@@ -8,7 +8,9 @@ import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.ProjectSessionMessage
 import com.agentflow.mobile.core.model.lastSent
 import com.agentflow.mobile.domain.repository.ProjectSessionRepository
+import com.agentflow.mobile.domain.repository.SessionExpiry
 import com.agentflow.mobile.domain.repository.SideChatRepository
+import com.agentflow.mobile.domain.repository.UnauthorizedSessionException
 import dagger.hilt.android.lifecycle.HiltViewModel
 import javax.inject.Inject
 import kotlinx.collections.immutable.ImmutableList
@@ -50,6 +52,7 @@ data class SideChatUiState(
 class SideChatViewModel @Inject constructor(
     private val sideChats: SideChatRepository,
     private val sessions: ProjectSessionRepository,
+    private val sessionExpiry: SessionExpiry,
 ) : ViewModel() {
     private data class Binding(val host: HostProfile, val parentSessionId: String)
 
@@ -118,7 +121,10 @@ class SideChatViewModel @Inject constructor(
                     if (asked.sessionId == null) onStarted()
                     watch()
                 }
-                .onFailure { error -> _state.update { it.copy(isSending = false, error = error.message ?: "질문을 보내지 못했어요.") } }
+                .onFailure { error ->
+                    expireRevoked(current.host, error)
+                    _state.update { it.copy(isSending = false, error = error.message ?: "질문을 보내지 못했어요.") }
+                }
         }
     }
 
@@ -126,11 +132,13 @@ class SideChatViewModel @Inject constructor(
         watchJob?.cancel()
         val opened = _state.value
         val sessionId = opened.sessionId ?: return
+        val host = binding?.host ?: return
         if (!opened.isOpen || opened.isSending) return
         watchJob = viewModelScope.launch {
             var unanswered = 0
             while (true) {
                 val detail = sessions.loadSession(sessionId).getOrElse { error ->
+                    expireRevoked(host, error)
                     _state.update {
                         it.copy(isLoading = false, isAnswering = false, error = error.message ?: "대화를 불러오지 못했어요.", canReload = true)
                     }
@@ -154,6 +162,10 @@ class SideChatViewModel @Inject constructor(
                 delay(POLL_INTERVAL_MS)
             }
         }
+    }
+
+    private fun expireRevoked(host: HostProfile, error: Throwable) {
+        if (error is UnauthorizedSessionException) sessionExpiry.expire(host)
     }
 
     private companion object {

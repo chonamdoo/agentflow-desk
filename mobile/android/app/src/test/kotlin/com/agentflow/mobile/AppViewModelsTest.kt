@@ -23,7 +23,10 @@ import com.agentflow.mobile.core.model.ProjectSessionMessage
 import com.agentflow.mobile.core.model.ProjectSessionSummary
 import com.agentflow.mobile.core.model.RegisteredProject
 import com.agentflow.mobile.core.model.parseHomeProjectDirective
+import com.agentflow.mobile.domain.mvi.BriefingUiState
+import com.agentflow.mobile.domain.mvi.HomeChatMessage
 import com.agentflow.mobile.domain.mvi.HomeChatRole
+import com.agentflow.mobile.domain.mvi.lastBeforeWaiting
 import com.agentflow.mobile.domain.repository.DeskRealtimeRepository
 import com.agentflow.mobile.domain.repository.HomeInstructionReceipt
 import com.agentflow.mobile.domain.repository.QuickInstructionRepository
@@ -970,6 +973,18 @@ class AppViewModelsTest {
             vm.setVisible(false)
             runCurrent()
         }
+    }
+
+    @Test
+    fun aDroppedMessageDoesNotCloseTheChoiceOnHome() {
+        val state = BriefingUiState(
+            messages = listOf(
+                HomeChatMessage("a1", HomeChatRole.ASSISTANT, "골라 주세요"),
+                HomeChatMessage("u2", HomeChatRole.USER, "보내지 않은 말", delivery = MessageDelivery.DROPPED),
+            ),
+        )
+        assertEquals("a1", state.messages.lastBeforeWaiting?.id)
+        assertTrue(state.canSubmitChoice)
     }
 
     @Test
