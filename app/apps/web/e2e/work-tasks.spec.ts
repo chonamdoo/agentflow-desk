@@ -32,10 +32,7 @@ test("a plan is approved, answered and sent from the PM conversation", async ({ 
       return res.json();
     };
     await api("POST", "/setup/complete", {});
-    await api("PATCH", "/settings", {
-      sessions: { pmWorkTasks: true },
-      appearance: { language: "ko" },
-    });
+    await api("PATCH", "/settings", { appearance: { language: "ko" } });
     await api("POST", "/connectors", {
       id: "team-channel",
       kind: "slack",
@@ -62,6 +59,17 @@ test("a plan is approved, answered and sent from the PM conversation", async ({ 
     const { session: pm } = await api("POST", `/orchestration/projects/${project.id}/pm`, {
       provider: "claude",
     });
+    const off = await page.request.get(`${server.url}/api/sessions/${pm.id}/work-tasks`, {
+      headers,
+    });
+    expect([off.status(), (await off.json()).error.code]).toEqual([503, "capability_unavailable"]);
+    await page.goto(server.launchUrl);
+    await page.goto(`${server.url}/projects/${project.id}/pm`);
+    await expect(page.getByRole("combobox", { name: "메시지" })).toBeVisible();
+    await expect(page.getByTestId("work-panel")).toHaveCount(0);
+    await expect(page.getByTestId("work-strip")).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "오른쪽 패널 토글" })).toHaveCount(0);
+    await api("PATCH", "/settings", { sessions: { pmWorkTasks: true } });
     const tasks = async (): Promise<
       { ref: string; id: string; title: string; status: string; reason: string | null }[]
     > => (await api("GET", `/sessions/${pm.id}/work-tasks`)).tasks;
