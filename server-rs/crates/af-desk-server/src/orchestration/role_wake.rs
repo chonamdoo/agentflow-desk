@@ -16,55 +16,7 @@ pub struct TurnWake {
     pub user_turn_id: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum RoleTarget {
-    Orchestrator,
-    Pm(String),
-}
-
-impl RoleTarget {
-    pub fn role(&self) -> &'static str {
-        match self {
-            Self::Orchestrator => "orchestrator",
-            Self::Pm(_) => "pm",
-        }
-    }
-
-    pub fn project_id(&self) -> Option<&str> {
-        match self {
-            Self::Orchestrator => None,
-            Self::Pm(project_id) => Some(project_id),
-        }
-    }
-
-    pub fn from_session(role: &str, project_id: Option<&str>) -> Option<Self> {
-        match role.trim().to_ascii_lowercase().as_str() {
-            "orchestrator" => Some(Self::Orchestrator),
-            "pm" => project_id
-                .map(str::trim)
-                .filter(|id| !id.is_empty())
-                .map(|id| Self::Pm(id.to_string())),
-            _ => None,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WakeProvenance {
-    User,
-    TransitionNotice,
-    Relay,
-}
-
-impl WakeProvenance {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::User => "user",
-            Self::TransitionNotice => "transition_notice",
-            Self::Relay => "relay",
-        }
-    }
-}
+pub use crate::turn_wake::{RoleTarget, WakeProvenance};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WakeOrigin<'a> {

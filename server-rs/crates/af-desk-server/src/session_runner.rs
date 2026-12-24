@@ -61,13 +61,20 @@ use crate::routes_batch2::providers_secrets::select_active_account_for_provider;
 use crate::routes_batch3::{ActiveTurnHandle, Batch3State};
 use crate::turn_files::FileEvidence;
 
+pub use crate::cli_turn_types::{
+    CliCacheMetrics, CliRateLimitWindow, CliUsageSnapshot, ParsedCliOutput, SessionCostSpan,
+    SessionCostTotal, ToolProfile, TurnPermissionPolicy,
+};
+pub(crate) use crate::cli_turn_types::{
+    CliProgressSignal, CliTurnError, FileEvidenceSink, ProviderCliOutput, UsageSnapshotSink,
+    pgid_reap_grace_duration, turn_timeout_duration,
+};
 pub(crate) use crate::providers::drivers::append_capped_chunk;
 pub use crate::providers::drivers::{
     build_enriched_path, build_enriched_path_with_system_dirs, finalize_capped_stream_bytes,
     is_safe_child_pgid,
 };
 
-const DEFAULT_TURN_TIMEOUT_SECS: u64 = 3600;
 const DEFAULT_INACTIVITY_TIMEOUT_SECS: u64 = 600;
 const DEFAULT_CANCEL_TIMEOUT_MS: u64 = 600;
 /// Codex server-side startup budget before client startup timeout expires.
@@ -92,28 +99,6 @@ const SESSION_RESEED_RECENT_TURNS: usize = 6;
 pub const MAX_CLI_STDOUT_BYTES: usize = 1_048_576;
 /// Hard byte cap for buffered provider CLI stderr (64 KiB).
 pub const MAX_CLI_STDERR_BYTES: usize = 65_536;
-const DEFAULT_PGID_REAP_GRACE: Duration = Duration::from_secs(2);
-
-/// Structural tool-access tier enforced via provider CLI flags.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum ToolProfile {
-    NoTools,
-    ReadOnlyExplorer,
-    #[default]
-    WriteWorker,
-}
-
-/// Explicit per-turn permission policy enforced across provider CLIs and AGY ACP.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum TurnPermissionPolicy {
-    ReadOnly,
-    UnattendedReject,
-    BotWorkspaceWrite,
-    Supervised,
-    #[default]
-    WorkspaceAutoEdit,
-    FullBypass,
-}
 
 /// Resolves the effective workspace autonomy level following `session explicit -> project.autonomy -> settings.autonomy.default -> "auto"`, protecting unattended sessions from inheriting elevated autonomy and isolating Dark Factory `autonomy_mode`.
 pub fn resolve_effective_session_autonomy(
@@ -312,122 +297,6 @@ impl CliInvocation {
         }
         self
     }
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct CliRateLimitWindow {
-    pub window_id: String,
-    pub status: String,
-    pub used_percent: Option<f64>,
-    pub resets_at: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct CliCacheMetrics {
-    pub api_request_count: Option<i64>,
-    pub last_context_tokens: Option<i64>,
-    pub peak_context_tokens: Option<i64>,
-    pub cache_write_5m_tokens: Option<i64>,
-    pub cache_write_1h_tokens: Option<i64>,
-    pub compact_boundary_seen: bool,
-    pub(crate) seen_message_ids: HashSet<String>,
-    pub(crate) assistant_message_usage: std::collections::HashMap<String, [i64; 5]>,
-    pub(crate) active_stream_message_ids: std::collections::HashMap<Option<String>, String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SessionCostTotal {
-    pub session_id: String,
-    pub span: SessionCostSpan,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SessionCostSpan {
-    SingleTurn,
-    NewSession,
-    ResumedSession,
-}
-
-#[derive(Debug, Clone, PartialEq, Default)]
-pub struct CliUsageSnapshot {
-    pub input_tokens: i64,
-    pub output_tokens: i64,
-    pub cache_read_tokens: i64,
-    pub cache_write_tokens: i64,
-    pub reasoning_tokens: i64,
-    pub reported_cost_usd: Option<f64>,
-    pub model: Option<String>,
-    pub rate_limits: Vec<CliRateLimitWindow>,
-    pub is_cumulative: bool,
-    pub codex_thread_id: Option<String>,
-    pub acp_session_id: Option<String>,
-    pub acp_is_resumed: bool,
-    pub session_cost_total: Option<SessionCostTotal>,
-    pub usage_observed: bool,
-    pub cache_metrics: Option<Box<CliCacheMetrics>>,
-}
-
-impl CliUsageSnapshot {
-    pub fn cache_metrics_mut(&mut self) -> &mut CliCacheMetrics {
-        self.cache_metrics
-            .get_or_insert_with(|| Box::new(CliCacheMetrics::default()))
-    }
-
-    pub fn api_request_count(&self) -> Option<i64> {
-        self.cache_metrics
-            .as_deref()
-            .and_then(|m| m.api_request_count)
-    }
-
-    pub fn last_context_tokens(&self) -> Option<i64> {
-        self.cache_metrics
-            .as_deref()
-            .and_then(|m| m.last_context_tokens)
-    }
-
-    pub fn peak_context_tokens(&self) -> Option<i64> {
-        self.cache_metrics
-            .as_deref()
-            .and_then(|m| m.peak_context_tokens)
-    }
-
-    pub fn cache_write_5m_tokens(&self) -> Option<i64> {
-        self.cache_metrics
-            .as_deref()
-            .and_then(|m| m.cache_write_5m_tokens)
-    }
-
-    pub fn cache_write_1h_tokens(&self) -> Option<i64> {
-        self.cache_metrics
-            .as_deref()
-            .and_then(|m| m.cache_write_1h_tokens)
-    }
-
-    pub fn compact_boundary_seen(&self) -> bool {
-        self.cache_metrics
-            .as_deref()
-            .is_some_and(|m| m.compact_boundary_seen)
-    }
-
-    pub fn has_tokens(&self) -> bool {
-        self.input_tokens > 0
-            || self.output_tokens > 0
-            || self.cache_read_tokens > 0
-            || self.cache_write_tokens > 0
-            || self.reasoning_tokens > 0
-    }
-
-    pub fn has_usage(&self) -> bool {
-        self.has_tokens() || self.reported_cost_usd.is_some() || self.usage_observed
-    }
-}
-
-/// Parsed assistant text, optional resume token, and structured tool/skill activity extracted from provider CLI stdout.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ParsedCliOutput {
-    pub text: String,
-    pub resume_token: Option<String>,
-    pub tool_events: Vec<Value>,
 }
 
 /// Parameters required to execute a session turn asynchronously via a provider CLI.
@@ -2739,32 +2608,6 @@ fn structured_reset_hint(error: &Value) -> Option<String> {
         .find_map(reset_hint)
 }
 
-#[derive(Debug)]
-pub(crate) struct CliTurnError {
-    pub(crate) code: &'static str,
-    pub(crate) message: String,
-    pub(crate) resets_at: Option<String>,
-    pub(crate) usage: Option<Box<CliUsageSnapshot>>,
-}
-
-impl CliTurnError {
-    pub(crate) fn new(code: &'static str, message: impl Into<String>) -> Self {
-        Self {
-            code,
-            message: message.into(),
-            resets_at: None,
-            usage: None,
-        }
-    }
-
-    fn with_reset_hint(mut self, resets_at: Option<String>) -> Self {
-        if self.code == "usage_limit_reached" {
-            self.resets_at = resets_at.or(self.resets_at);
-        }
-        self
-    }
-}
-
 fn classify_error_from_parts(
     provider: &str,
     human_reason: Option<String>,
@@ -3185,15 +3028,6 @@ pub fn cancel_non_af_active_turns_on_estop(
     (cancelled_ids, done_waiters)
 }
 
-pub(crate) fn turn_timeout_duration() -> Duration {
-    let secs = std::env::var("AFDESK_TURN_TIMEOUT_SECS")
-        .ok()
-        .and_then(|raw| raw.trim().parse::<u64>().ok())
-        .filter(|&s| s > 0)
-        .unwrap_or(DEFAULT_TURN_TIMEOUT_SECS);
-    Duration::from_secs(secs)
-}
-
 pub(crate) fn inactivity_timeout_duration() -> Duration {
     let secs = std::env::var("AFDESK_INACTIVITY_TIMEOUT_SECS")
         .ok()
@@ -3237,17 +3071,6 @@ pub(crate) fn validate_codex_startup_timeouts(
     Ok(())
 }
 
-pub(crate) fn pgid_reap_grace_duration() -> Duration {
-    let millis = std::env::var("AFDESK_PGID_REAP_GRACE_MS")
-        .ok()
-        .and_then(|raw| raw.trim().parse::<u64>().ok())
-        .filter(|&ms| ms > 0);
-    millis.map_or(DEFAULT_PGID_REAP_GRACE, Duration::from_millis)
-}
-
-pub(crate) type UsageSnapshotSink = Arc<std::sync::Mutex<Option<CliUsageSnapshot>>>;
-pub(crate) type FileEvidenceSink = Arc<std::sync::Mutex<FileEvidence>>;
-
 fn reset_file_evidence_sink(sink: &FileEvidenceSink) {
     *sink.lock().unwrap_or_else(|e| e.into_inner()) = FileEvidence::default();
 }
@@ -3265,27 +3088,6 @@ fn reset_retry_sinks(
     *usage_sink.lock().unwrap_or_else(|e| e.into_inner()) = None;
     *activity_sink.lock().unwrap_or_else(|e| e.into_inner()) = None;
     reset_file_evidence_sink(file_sink);
-}
-
-pub(crate) struct ProviderCliOutput {
-    pub(crate) parsed: ParsedCliOutput,
-    pub(crate) machine_fallback: bool,
-    pub(crate) usage: Option<CliUsageSnapshot>,
-    pub(crate) routing_call: Option<Box<crate::agy_routing::RoutingCall>>,
-}
-
-/// Signal emitted during provider CLI streaming to distinguish phase starts, stdout activity, and alive heartbeats.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct CliProgressSignal {
-    pub(crate) heartbeat: bool,
-    pub(crate) has_output: bool,
-}
-
-impl CliProgressSignal {
-    pub(crate) const PHASE_START: Self = Self {
-        heartbeat: false,
-        has_output: false,
-    };
 }
 
 pub(crate) fn emit_turn_progress(

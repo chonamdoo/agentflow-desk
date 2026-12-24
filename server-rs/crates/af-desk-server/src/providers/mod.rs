@@ -31,6 +31,7 @@ use crate::agent_instructions::RepoInstructionFiles;
 use crate::agy_acp::{AGY_ACP_ARGS, AcpTurnPlan};
 use crate::agy_routing::RoutingToolset;
 use crate::chat_attachments::SavedChatAttachment;
+pub use crate::provider_kinds::IsolationScope;
 use crate::session_runner::{
     CliUsageSnapshot, ToolProfile, TurnPermissionPolicy, effective_permission_policy,
     effective_tool_profile_for_policy,
@@ -2165,14 +2166,6 @@ impl TurnInstructions {
             .map(str::trim)
             .filter(|s| !s.is_empty())
     }
-}
-
-/// Whether a turn runs with session-level or bot-level isolation flags.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum IsolationScope {
-    Session,
-    Bot,
-    AfWorker,
 }
 
 /// Resolved environment additions and removals for a provider account.

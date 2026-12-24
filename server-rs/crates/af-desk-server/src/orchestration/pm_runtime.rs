@@ -38,11 +38,10 @@ use crate::features::af_cli::attach_plan::{
     BoardCard, BoardProject, BoardRun, BoardSnapshot, parse_all_board_snapshot,
 };
 use crate::features::af_cli::cli::{
-    AfCallKind, AfInvokeOptions, ScopeExecRole, WorkerAutonomyPreset, apply_af_start_worker_pin,
-    build_af_op_argv, desk_host_id, invoke_af_with_options, is_canonical_uuid,
-    resolve_af_executable_with_default_xdg, resolve_af_project_cwd,
-    resolve_project_autonomy_for_af_start, role_scope_exec_argv, start_provider_from_argv,
-    with_exec_args, with_host_arg, worker_pin_from_start_body,
+    AfCallKind, AfInvokeOptions, WorkerAutonomyPreset, apply_af_start_worker_pin, build_af_op_argv,
+    desk_host_id, invoke_af_with_options, is_canonical_uuid, resolve_af_project_cwd,
+    resolve_project_autonomy_for_af_start, start_provider_from_argv, with_exec_args, with_host_arg,
+    worker_pin_from_start_body,
 };
 use crate::features::af_cli::compositions::find_project;
 use crate::features::af_cli::delegation::parse_af_start_output;
@@ -58,10 +57,11 @@ use crate::routes_batch3::sessions_inbox_orch::deliver_user_message_to_session;
 use crate::swarm_scope_core::{
     CandidateSliceScope, DEFAULT_STERILE_GIT_TIMEOUT, resolve_head_oid_with_timeout,
 };
+use crate::turn_wake::GLOBAL_ROLE_PROJECT;
+pub use crate::turn_wake::{RoleScopeExec, role_scope_exec_args};
 
 const UNATTRIBUTED_PROVIDER: &str = "unattributed";
 const MAX_DIGEST_PATH_LINES: usize = 40;
-const GLOBAL_ROLE_PROJECT: &str = "global";
 
 fn db_error(err: DbError) -> PmToolError {
     match &err {
@@ -2872,95 +2872,6 @@ impl RoleTurnExtras {
     }
 }
 
-/// Linux scope wrapper that runs a PM or Orchestrator provider process under `af scope exec --role`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RoleScopeExec {
-    af_bin: PathBuf,
-    provider_bin: PathBuf,
-    role: ScopeExecRole,
-    project: String,
-}
-
-/// Builds the `af` arguments that run `provider_bin args…` under a role scope; `None` off Linux or for unsafe inputs.
-pub fn role_scope_exec_args(
-    linux: bool,
-    role: ScopeExecRole,
-    project: &str,
-    provider_bin: &Path,
-    args: &[String],
-) -> Option<Vec<String>> {
-    if !linux {
-        return None;
-    }
-    let mut argv = vec![provider_bin.display().to_string()];
-    argv.extend(args.iter().cloned());
-    role_scope_exec_argv(role, project, None, &argv)
-}
-
-impl RoleScopeExec {
-    /// Returns the wrapper for a PM or Orchestrator session when running on Linux with a resolvable `af` binary.
-    pub fn for_session(
-        linux: bool,
-        home_dir: &Path,
-        role: &str,
-        project_id: Option<&str>,
-        provider_bin: &Path,
-    ) -> Option<Self> {
-        if !linux {
-            return None;
-        }
-        let (role, project) = match role.trim().to_ascii_lowercase().as_str() {
-            "pm" => (ScopeExecRole::Pm, project_id?.trim().to_string()),
-            "orchestrator" => (ScopeExecRole::Orchestrator, GLOBAL_ROLE_PROJECT.to_string()),
-            _ => return None,
-        };
-        let af_bin = resolve_af_executable_with_default_xdg(home_dir, None).ok()?;
-        Some(Self {
-            af_bin,
-            provider_bin: provider_bin.to_path_buf(),
-            role,
-            project,
-        })
-    }
-
-    /// Rewrites a one-shot transport so the provider runs under `af scope exec`; ACP transports are left untouched.
-    pub fn wrap(
-        &self,
-        cli: &ProviderCli,
-        transport: &TurnTransport,
-    ) -> Option<(ProviderCli, TurnTransport)> {
-        let TurnTransport::OneShotCli {
-            spawn,
-            dialect,
-            startup_timeout,
-            interactive_control,
-        } = transport
-        else {
-            return None;
-        };
-        let args = role_scope_exec_args(
-            true,
-            self.role,
-            &self.project,
-            &self.provider_bin,
-            &spawn.args,
-        )?;
-        let mut wrapped_cli = cli.clone();
-        wrapped_cli.binary = self.af_bin.clone();
-        let mut wrapped_spawn = spawn.clone();
-        wrapped_spawn.args = args;
-        Some((
-            wrapped_cli,
-            TurnTransport::OneShotCli {
-                spawn: wrapped_spawn,
-                dialect: *dialect,
-                startup_timeout: *startup_timeout,
-                interactive_control: interactive_control.clone(),
-            },
-        ))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::super::fair_limits::FairLimitsConfig;
@@ -2970,6 +2881,7 @@ mod tests {
     use super::super::wake_coalesce::WakeCoalesceConfig;
     use super::*;
     use crate::features::af_cli::attach_plan::BoardProject;
+    use crate::features::af_cli::cli::ScopeExecRole;
 
     fn project(id: &str, card_key: &str, run: &str) -> BoardProject {
         BoardProject {
