@@ -104,6 +104,16 @@ class ProjectSessionSendOnceViewModelTest {
         runCurrent()
     }
 
+    private fun TestScope.open(vm: ProjectSessionViewModel, sessionId: String) {
+        vm.openSession(sessionId)
+        runCurrent()
+    }
+
+    private fun TestScope.resend(vm: ProjectSessionViewModel) {
+        vm.sendMessage()
+        runCurrent()
+    }
+
     private fun TestScope.choose(vm: ProjectSessionViewModel, option: String) {
         vm.submitChoice(option)
         runCurrent()
@@ -267,5 +277,69 @@ class ProjectSessionSendOnceViewModelTest {
         assertEquals(listOf("s1", "s2", "s2"), repo.sent.map { it.sessionId })
         assertNotNull(repo.sent[1].key)
         assertEquals(repo.sent[1].key, repo.sent[2].key)
+    }
+
+    @Test
+    fun eachConversationKeepsItsOwnKeyAcrossSwitches() = inOpenedConversation { vm, repo ->
+        repo.reply = lost
+
+        send(vm, "안녕")
+        open(vm, "s2")
+        open(vm, "s1")
+        resend(vm)
+        open(vm, "s2")
+        send(vm, "반가워")
+        open(vm, "s1")
+        resend(vm)
+        open(vm, "s2")
+        resend(vm)
+
+        assertEquals(listOf("s1", "s1", "s2", "s1", "s2"), repo.sent.map { it.sessionId })
+        val keys = repo.sent.map { it.key }
+        assertNotNull(keys[0])
+        assertNotNull(keys[2])
+        assertEquals(keys[0], keys[1])
+        assertEquals(keys[0], keys[3])
+        assertEquals(keys[2], keys[4])
+        assertNotEquals(keys[0], keys[2])
+    }
+
+    @Test
+    fun aSuccessThatArrivesInAnotherConversationDropsItsOwnKey() = inOpenedConversation { vm, repo ->
+        val first = CompletableDeferred<Result<String>>()
+        repo.reply = { first.await() }
+
+        send(vm, "안녕")
+        open(vm, "s2")
+        first.complete(Result.success("running"))
+        runCurrent()
+        repo.reply = delivered
+        open(vm, "s1")
+        send(vm, "안녕")
+
+        assertEquals(listOf("s1", "s1"), repo.sent.map { it.sessionId })
+        assertNotNull(repo.sent[0].key)
+        assertNotNull(repo.sent[1].key)
+        assertNotEquals(repo.sent[0].key, repo.sent[1].key)
+    }
+
+    @Test
+    fun resetConnectionForgetsChoiceAndDraftKeys() = inOpenedConversation { vm, repo ->
+        repo.reply = lost
+
+        send(vm, "안녕")
+        choose(vm, "안 A")
+        vm.resetConnection()
+        runCurrent()
+        open(vm, "s1")
+        send(vm, "안녕")
+        choose(vm, "안 A")
+
+        assertEquals(listOf("안녕", "안 A", "안녕", "안 A"), repo.sent.map { it.text })
+        val keys = repo.sent.map { it.key }
+        assertNotNull(keys[0])
+        assertNotNull(keys[1])
+        assertNotEquals(keys[0], keys[2])
+        assertNotEquals(keys[1], keys[3])
     }
 }
