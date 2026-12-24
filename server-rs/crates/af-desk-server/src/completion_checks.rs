@@ -577,7 +577,7 @@ async fn show_approved_commands_in_project(
 
 fn show_approved_commands_in_every_project(env: &CheckEnv, feature_enabled: bool) -> usize {
     let shown = if feature_enabled {
-        env.db.list_projects(false).and_then(|projects| {
+        env.db.list_projects(true).and_then(|projects| {
             let settings = read_settings_json(&env.data_dir);
             projects.iter().try_fold(0, |changed, project| {
                 let setting = read_project_completion_checks_setting(&settings, &project.id);

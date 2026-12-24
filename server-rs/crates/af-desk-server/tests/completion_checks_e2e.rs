@@ -2937,6 +2937,17 @@ async fn a_chat_shows_the_switch_only_while_the_owner_approves_the_commands() {
         assert_eq!(status, StatusCode::BAD_REQUEST, "{wrong}: {error}");
         assert_eq!(error["error"]["code"], "invalid_session_checks", "{error}");
     }
+
+    chat.db
+        .archive_project(&chat.project)
+        .expect("archive project");
+    write_project_checks(
+        &chat.repo,
+        json!([{ "command": "false", "timeoutSec": 30 }]),
+    );
+    reconcile_on_boot(&chat.check_env()).await;
+    let shelved = chat.db.get_session(&session).expect("session");
+    assert_eq!(shelved.checks.expect("kept choice")["commands"], json!([]));
     chat.stop().await;
 }
 
