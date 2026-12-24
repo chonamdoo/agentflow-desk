@@ -41,14 +41,21 @@ export async function syncRemoteBotMemory(
   const queryKey = botMemoryQueryPrefix(botId);
   await queryClient.cancelQueries({ queryKey });
   if (removedNoteIds.size > 0) {
-    queryClient.setQueriesData<BotMemoryList>({ queryKey }, (data) =>
-      data
-        ? {
-            ...data,
-            notes: data.notes.filter((note) => !removedNoteIds.has(note.noteId)),
-            items: data.items.filter((note) => !removedNoteIds.has(note.noteId)),
-          }
-        : data,
+    queryClient.setQueriesData<BotMemoryList>(
+      {
+        queryKey,
+        predicate: (query) =>
+          query.queryKey.length === queryKey.length + 1 &&
+          typeof query.queryKey[queryKey.length] === "boolean",
+      },
+      (data) =>
+        data
+          ? {
+              ...data,
+              notes: data.notes.filter((note) => !removedNoteIds.has(note.noteId)),
+              items: data.items.filter((note) => !removedNoteIds.has(note.noteId)),
+            }
+          : data,
     );
   }
   await queryClient.invalidateQueries({ queryKey });
