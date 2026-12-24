@@ -456,16 +456,18 @@ function Question({
               {t("channels.deviceAsk.clear")}
             </Button>
           </div>
-          <Insert
-            key={answer.requestId}
-            answer={answer}
-            target={target}
-            onLost={() => {
-              clear();
-              setFailure("channels.deviceAsk.insertLost");
-              void refresh();
-            }}
-          />
+          {open && (
+            <Insert
+              key={answer.requestId}
+              answer={answer}
+              target={target}
+              onLost={() => {
+                clear();
+                setFailure("channels.deviceAsk.insertLost");
+                void refresh();
+              }}
+            />
+          )}
         </div>
       )}
     </li>
