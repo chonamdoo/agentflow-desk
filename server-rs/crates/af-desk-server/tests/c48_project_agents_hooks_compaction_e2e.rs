@@ -241,7 +241,7 @@ fn write_fake_provider(provider: &str, script_path: &Path, calls_dir: &Path, mod
     let dir = calls_dir.display();
     let mode_path = mode_file.display();
     let common_head = format!(
-        "#!/bin/sh\nif [ -p /dev/stdin ]; then case \" $* \" in *--input-format*) ;; \" -p \"*) afi=$(/bin/cat); if [ -z \"$afi\" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; shift; set -- -p \"$afi\" \"$@\" ;; *\" exec \"*\" - \") afi=$(/bin/cat); if [ -z \"$afi\" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$afi\" ;; esac; fi\n\
+        "#!/bin/sh\nafm=; case \" $* \" in *\" exec \"*\" - \") afm=exec ;; \" -p \"*) afm=p; if [ \"$#\" -gt 1 ]; then case \"$2\" in --*) ;; *) afm= ;; esac; fi; for afa in \"$@\"; do case \"$afa\" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n \"$afm\" ]; then afi=$(/bin/cat); if [ -z \"$afi\" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ \"$afm\" = p ]; then shift; set -- -p \"$afi\" \"$@\"; else afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$afi\"; fi; fi\n\
          set -eu\n\
          CALLS_DIR=\"{dir}\"\n\
          MODE_FILE=\"{mode_path}\"\n\

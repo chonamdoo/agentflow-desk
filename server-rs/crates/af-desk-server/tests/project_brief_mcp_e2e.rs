@@ -2567,7 +2567,7 @@ def call_ro(url, token, tool_name):
 
 if sys.argv[-1] == "-":
     sys.argv[-1] = (sys.stdin.read() or sys.exit('fake cli: empty input'))
-elif "-p" in sys.argv and "--input-format" not in sys.argv:
+elif "-p" in sys.argv and "--input-format" not in sys.argv and "--" not in sys.argv and all(a.startswith("--") for a in sys.argv[sys.argv.index("-p") + 1:][:1]):
     sys.argv.insert(sys.argv.index("-p") + 1, (sys.stdin.read() or sys.exit('fake cli: empty input')))
 argv = sys.argv[1:]
 url = None
@@ -2817,7 +2817,7 @@ import sys
 
 if sys.argv[-1] == "-":
     sys.argv[-1] = (sys.stdin.read() or sys.exit('fake cli: empty input'))
-elif "-p" in sys.argv and "--input-format" not in sys.argv:
+elif "-p" in sys.argv and "--input-format" not in sys.argv and "--" not in sys.argv and all(a.startswith("--") for a in sys.argv[sys.argv.index("-p") + 1:][:1]):
     sys.argv.insert(sys.argv.index("-p") + 1, (sys.stdin.read() or sys.exit('fake cli: empty input')))
 argv = sys.argv[1:]
 url = None

@@ -16387,7 +16387,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         std::fs::write(
             &cli,
             format!(
-                "#!/bin/sh\nif [ -p /dev/stdin ]; then case \" $* \" in *--input-format*) ;; \" -p \"*) afi=$(/bin/cat); if [ -z \"$afi\" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; shift; set -- -p \"$afi\" \"$@\" ;; *\" exec \"*\" - \") afi=$(/bin/cat); if [ -z \"$afi\" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$afi\" ;; esac; fi\nset -eu\nfor a in \"$@\"; do printf '%s\\n' \"$a\" >> \"{}\"; done\nprintf '%s\\n' '{{\"type\":\"result\",\"result\":\"ok\"}}'\n",
+                "#!/bin/sh\nafm=; case \" $* \" in *\" exec \"*\" - \") afm=exec ;; \" -p \"*) afm=p; if [ \"$#\" -gt 1 ]; then case \"$2\" in --*) ;; *) afm= ;; esac; fi; for afa in \"$@\"; do case \"$afa\" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n \"$afm\" ]; then afi=$(/bin/cat); if [ -z \"$afi\" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ \"$afm\" = p ]; then shift; set -- -p \"$afi\" \"$@\"; else afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$afi\"; fi; fi\nset -eu\nfor a in \"$@\"; do printf '%s\\n' \"$a\" >> \"{}\"; done\nprintf '%s\\n' '{{\"type\":\"result\",\"result\":\"ok\"}}'\n",
                 argv_log.display()
             ),
         )
@@ -17864,7 +17864,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         let calls_log = dir.join("calls.log");
         let claude_mock = dir.join("fake-claude.sh");
         let v1_script = format!(
-            "#!/bin/sh\nif [ -p /dev/stdin ]; then case \" $* \" in *--input-format*) ;; \" -p \"*) afi=$(/bin/cat); if [ -z \"$afi\" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; shift; set -- -p \"$afi\" \"$@\" ;; *\" exec \"*\" - \") afi=$(/bin/cat); if [ -z \"$afi\" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$afi\" ;; esac; fi\n\
+            "#!/bin/sh\nafm=; case \" $* \" in *\" exec \"*\" - \") afm=exec ;; \" -p \"*) afm=p; if [ \"$#\" -gt 1 ]; then case \"$2\" in --*) ;; *) afm= ;; esac; fi; for afa in \"$@\"; do case \"$afa\" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n \"$afm\" ]; then afi=$(/bin/cat); if [ -z \"$afi\" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ \"$afm\" = p ]; then shift; set -- -p \"$afi\" \"$@\"; else afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$afi\"; fi; fi\n\
              mode=\"\"\n\
              prev=\"\"\n\
              for arg in \"$@\"; do\n\
@@ -17960,7 +17960,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         );
 
         let v2_script = format!(
-            "#!/bin/sh\nif [ -p /dev/stdin ]; then case \" $* \" in *--input-format*) ;; \" -p \"*) afi=$(/bin/cat); if [ -z \"$afi\" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; shift; set -- -p \"$afi\" \"$@\" ;; *\" exec \"*\" - \") afi=$(/bin/cat); if [ -z \"$afi\" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$afi\" ;; esac; fi\n\
+            "#!/bin/sh\nafm=; case \" $* \" in *\" exec \"*\" - \") afm=exec ;; \" -p \"*) afm=p; if [ \"$#\" -gt 1 ]; then case \"$2\" in --*) ;; *) afm= ;; esac; fi; for afa in \"$@\"; do case \"$afa\" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n \"$afm\" ]; then afi=$(/bin/cat); if [ -z \"$afi\" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ \"$afm\" = p ]; then shift; set -- -p \"$afi\" \"$@\"; else afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$afi\"; fi; fi\n\
              mode=\"\"\n\
              prev=\"\"\n\
              for arg in \"$@\"; do\n\
@@ -18046,7 +18046,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             let calls_log = dir.join("calls.log");
             let claude_mock = dir.join("fake-claude.sh");
             let script = format!(
-                "#!/bin/sh\nif [ -p /dev/stdin ]; then case \" $* \" in *--input-format*) ;; \" -p \"*) afi=$(/bin/cat); if [ -z \"$afi\" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; shift; set -- -p \"$afi\" \"$@\" ;; *\" exec \"*\" - \") afi=$(/bin/cat); if [ -z \"$afi\" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$afi\" ;; esac; fi\n\
+                "#!/bin/sh\nafm=; case \" $* \" in *\" exec \"*\" - \") afm=exec ;; \" -p \"*) afm=p; if [ \"$#\" -gt 1 ]; then case \"$2\" in --*) ;; *) afm= ;; esac; fi; for afa in \"$@\"; do case \"$afa\" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n \"$afm\" ]; then afi=$(/bin/cat); if [ -z \"$afi\" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ \"$afm\" = p ]; then shift; set -- -p \"$afi\" \"$@\"; else afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$afi\"; fi; fi\n\
                  mode=\"\"\n\
                  prev=\"\"\n\
                  for arg in \"$@\"; do\n\
@@ -20042,7 +20042,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         let argv_log = dir.join("argv.log");
         let cli = dir.join("fake-claude");
         let script = format!(
-            "#!/bin/sh\nif [ -p /dev/stdin ]; then case \" $* \" in *--input-format*) ;; \" -p \"*) afi=$(/bin/cat); if [ -z \"$afi\" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; shift; set -- -p \"$afi\" \"$@\" ;; *\" exec \"*\" - \") afi=$(/bin/cat); if [ -z \"$afi\" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$afi\" ;; esac; fi\nfor arg in \"$@\"; do printf '%s\\n' \"$arg\" >> \"{}\"; done\nprintf '%s\\n' '---' >> \"{}\"\nprintf '%s\\n' '{{\"type\":\"result\",\"subtype\":\"success\",\"session_id\":\"cl-think-1\",\"result\":\"2x2 analysis\"}}'\n",
+            "#!/bin/sh\nafm=; case \" $* \" in *\" exec \"*\" - \") afm=exec ;; \" -p \"*) afm=p; if [ \"$#\" -gt 1 ]; then case \"$2\" in --*) ;; *) afm= ;; esac; fi; for afa in \"$@\"; do case \"$afa\" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n \"$afm\" ]; then afi=$(/bin/cat); if [ -z \"$afi\" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ \"$afm\" = p ]; then shift; set -- -p \"$afi\" \"$@\"; else afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$afi\"; fi; fi\nfor arg in \"$@\"; do printf '%s\\n' \"$arg\" >> \"{}\"; done\nprintf '%s\\n' '---' >> \"{}\"\nprintf '%s\\n' '{{\"type\":\"result\",\"subtype\":\"success\",\"session_id\":\"cl-think-1\",\"result\":\"2x2 analysis\"}}'\n",
             argv_log.display(),
             argv_log.display()
         );
@@ -20201,7 +20201,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         let argv_log = dir.join("argv.log");
         let cli = dir.join("fake-claude");
         let script = format!(
-            "#!/bin/sh\nif [ -p /dev/stdin ]; then case \" $* \" in *--input-format*) ;; \" -p \"*) afi=$(/bin/cat); if [ -z \"$afi\" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; shift; set -- -p \"$afi\" \"$@\" ;; *\" exec \"*\" - \") afi=$(/bin/cat); if [ -z \"$afi\" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$afi\" ;; esac; fi\nfor arg in \"$@\"; do printf '%s\\n' \"$arg\" >> \"{}\"; done\nprintf '%s\\n' '---' >> \"{}\"\nprintf '%s\\n' '{{\"type\":\"result\",\"subtype\":\"success\",\"session_id\":\"cl-think-fo\",\"result\":\"backup ok\"}}'\n",
+            "#!/bin/sh\nafm=; case \" $* \" in *\" exec \"*\" - \") afm=exec ;; \" -p \"*) afm=p; if [ \"$#\" -gt 1 ]; then case \"$2\" in --*) ;; *) afm= ;; esac; fi; for afa in \"$@\"; do case \"$afa\" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n \"$afm\" ]; then afi=$(/bin/cat); if [ -z \"$afi\" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ \"$afm\" = p ]; then shift; set -- -p \"$afi\" \"$@\"; else afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$afi\"; fi; fi\nfor arg in \"$@\"; do printf '%s\\n' \"$arg\" >> \"{}\"; done\nprintf '%s\\n' '---' >> \"{}\"\nprintf '%s\\n' '{{\"type\":\"result\",\"subtype\":\"success\",\"session_id\":\"cl-think-fo\",\"result\":\"backup ok\"}}'\n",
             argv_log.display(),
             argv_log.display()
         );
@@ -20426,7 +20426,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         let argv_log = dir.join("codex-argv.log");
         let cli = dir.join("codex");
         let script = format!(
-            "#!/bin/sh\nif [ -p /dev/stdin ]; then case \" $* \" in *--input-format*) ;; \" -p \"*) afi=$(/bin/cat); if [ -z \"$afi\" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; shift; set -- -p \"$afi\" \"$@\" ;; *\" exec \"*\" - \") afi=$(/bin/cat); if [ -z \"$afi\" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$afi\" ;; esac; fi\nprintf 'CALL:%s\\n' \"$1:$2:$3\" >> \"{}\"\ncase \"$*\" in\n  *\"resume dead-thread-1\"*)\n    echo 'Error: thread/resume: thread/resume failed: no rollout found for thread id dead-thread-1 (code -32600)' >&2\n    exit 1\n    ;;\n  *\"resume partial-dead-thread\"*)\n    echo '{{\"type\":\"item.completed\",\"item\":{{\"id\":\"msg-p\",\"type\":\"agent_message\",\"text\":\"partial\"}}}}'\n    echo 'Error: thread/resume: thread/resume failed: no rollout found for thread id partial-dead-thread (code -32600)' >&2\n    exit 1\n    ;;\n  *)\n    printf 'PROMPT:%s\\n' \"$*\" | tr '\\n' ' ' >> \"{}\"\n    printf '\\n' >> \"{}\"\n    echo '{{\"type\":\"thread.started\",\"thread_id\":\"fresh-thread-2\"}}'\n    echo '{{\"type\":\"item.completed\",\"item\":{{\"id\":\"msg-1\",\"type\":\"agent_message\",\"text\":\"reseeded ok\"}}}}'\n    echo '{{\"type\":\"turn.completed\",\"usage\":{{\"input_tokens\":10,\"output_tokens\":4}}}}'\n    exit 0\n    ;;\nesac\n",
+            "#!/bin/sh\nafm=; case \" $* \" in *\" exec \"*\" - \") afm=exec ;; \" -p \"*) afm=p; if [ \"$#\" -gt 1 ]; then case \"$2\" in --*) ;; *) afm= ;; esac; fi; for afa in \"$@\"; do case \"$afa\" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n \"$afm\" ]; then afi=$(/bin/cat); if [ -z \"$afi\" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ \"$afm\" = p ]; then shift; set -- -p \"$afi\" \"$@\"; else afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$afi\"; fi; fi\nprintf 'CALL:%s\\n' \"$1:$2:$3\" >> \"{}\"\ncase \"$*\" in\n  *\"resume dead-thread-1\"*)\n    echo 'Error: thread/resume: thread/resume failed: no rollout found for thread id dead-thread-1 (code -32600)' >&2\n    exit 1\n    ;;\n  *\"resume partial-dead-thread\"*)\n    echo '{{\"type\":\"item.completed\",\"item\":{{\"id\":\"msg-p\",\"type\":\"agent_message\",\"text\":\"partial\"}}}}'\n    echo 'Error: thread/resume: thread/resume failed: no rollout found for thread id partial-dead-thread (code -32600)' >&2\n    exit 1\n    ;;\n  *)\n    printf 'PROMPT:%s\\n' \"$*\" | tr '\\n' ' ' >> \"{}\"\n    printf '\\n' >> \"{}\"\n    echo '{{\"type\":\"thread.started\",\"thread_id\":\"fresh-thread-2\"}}'\n    echo '{{\"type\":\"item.completed\",\"item\":{{\"id\":\"msg-1\",\"type\":\"agent_message\",\"text\":\"reseeded ok\"}}}}'\n    echo '{{\"type\":\"turn.completed\",\"usage\":{{\"input_tokens\":10,\"output_tokens\":4}}}}'\n    exit 0\n    ;;\nesac\n",
             argv_log.display(),
             argv_log.display(),
             argv_log.display()

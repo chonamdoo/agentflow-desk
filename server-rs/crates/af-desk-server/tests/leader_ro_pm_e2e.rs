@@ -238,7 +238,7 @@ async fn real_server_pm_claude_runs_readonly_outside_checkout_with_repo_instruct
 import json, os, sys
 if sys.argv[-1] == "-":
     sys.argv[-1] = (sys.stdin.read() or sys.exit('fake cli: empty input'))
-elif "-p" in sys.argv and "--input-format" not in sys.argv:
+elif "-p" in sys.argv and "--input-format" not in sys.argv and "--" not in sys.argv and all(a.startswith("--") for a in sys.argv[sys.argv.index("-p") + 1:][:1]):
     sys.argv.insert(sys.argv.index("-p") + 1, (sys.stdin.read() or sys.exit('fake cli: empty input')))
 log_dir = "__LOG_DIR__"
 count_file = os.path.join(log_dir, "count")
@@ -402,7 +402,7 @@ async fn real_server_pm_codex_runs_readonly_outside_checkout_across_fresh_and_re
 import json, os, sys
 if sys.argv[-1] == "-":
     sys.argv[-1] = (sys.stdin.read() or sys.exit('fake cli: empty input'))
-elif "-p" in sys.argv and "--input-format" not in sys.argv:
+elif "-p" in sys.argv and "--input-format" not in sys.argv and "--" not in sys.argv and all(a.startswith("--") for a in sys.argv[sys.argv.index("-p") + 1:][:1]):
     sys.argv.insert(sys.argv.index("-p") + 1, (sys.stdin.read() or sys.exit('fake cli: empty input')))
 log_dir = "__LOG_DIR__"
 count_file = os.path.join(log_dir, "count")
@@ -527,7 +527,7 @@ async fn real_server_pm_agy_fails_closed_at_launch_without_spawning() {
 import json, os, sys
 if sys.argv[-1] == "-":
     sys.argv[-1] = (sys.stdin.read() or sys.exit('fake cli: empty input'))
-elif "-p" in sys.argv and "--input-format" not in sys.argv:
+elif "-p" in sys.argv and "--input-format" not in sys.argv and "--" not in sys.argv and all(a.startswith("--") for a in sys.argv[sys.argv.index("-p") + 1:][:1]):
     sys.argv.insert(sys.argv.index("-p") + 1, (sys.stdin.read() or sys.exit('fake cli: empty input')))
 
 log_dir = "__LOG_DIR__"
@@ -655,7 +655,7 @@ async fn real_server_pm_ignores_worktree_path_and_project_subdir_cwd_bypass() {
 import json, os, sys
 if sys.argv[-1] == "-":
     sys.argv[-1] = (sys.stdin.read() or sys.exit('fake cli: empty input'))
-elif "-p" in sys.argv and "--input-format" not in sys.argv:
+elif "-p" in sys.argv and "--input-format" not in sys.argv and "--" not in sys.argv and all(a.startswith("--") for a in sys.argv[sys.argv.index("-p") + 1:][:1]):
     sys.argv.insert(sys.argv.index("-p") + 1, (sys.stdin.read() or sys.exit('fake cli: empty input')))
 log_dir = "__LOG_DIR__"
 count_file = os.path.join(log_dir, "count")
@@ -851,7 +851,7 @@ async fn real_server_pm_bot_mention_keeps_leader_cwd_with_project_read_dir_and_i
 import json, os, sys
 if sys.argv[-1] == "-":
     sys.argv[-1] = (sys.stdin.read() or sys.exit('fake cli: empty input'))
-elif "-p" in sys.argv and "--input-format" not in sys.argv:
+elif "-p" in sys.argv and "--input-format" not in sys.argv and "--" not in sys.argv and all(a.startswith("--") for a in sys.argv[sys.argv.index("-p") + 1:][:1]):
     sys.argv.insert(sys.argv.index("-p") + 1, (sys.stdin.read() or sys.exit('fake cli: empty input')))
 log_dir = "__LOG_DIR__"
 count_file = os.path.join(log_dir, "count")
@@ -1032,7 +1032,7 @@ async fn real_server_worker_worktree_subdir_bot_mention_does_not_stage_repo_root
 import json, os, sys
 if sys.argv[-1] == "-":
     sys.argv[-1] = (sys.stdin.read() or sys.exit('fake cli: empty input'))
-elif "-p" in sys.argv and "--input-format" not in sys.argv:
+elif "-p" in sys.argv and "--input-format" not in sys.argv and "--" not in sys.argv and all(a.startswith("--") for a in sys.argv[sys.argv.index("-p") + 1:][:1]):
     sys.argv.insert(sys.argv.index("-p") + 1, (sys.stdin.read() or sys.exit('fake cli: empty input')))
 log_dir = "__LOG_DIR__"
 count_file = os.path.join(log_dir, "count")
