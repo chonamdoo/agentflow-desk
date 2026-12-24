@@ -11638,6 +11638,40 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
     }
 
     #[test]
+    fn legacy_subagent_pass_sends_chat_text_as_written() {
+        let build = |text: &str| {
+            build_bot_pass_invocation(
+                "cursor",
+                text,
+                Some("model-x"),
+                None,
+                "",
+                None,
+                ToolProfile::NoTools,
+            )
+        };
+        let reference = build("reference").args;
+        let texts = [
+            "--help",
+            "-x value",
+            "--",
+            "- 첫 항목\n- 둘째 항목",
+            "  빈칸  ",
+        ];
+        for (index, text) in texts.iter().enumerate() {
+            let args = build(text).args;
+            let split = args.len() - 1;
+            assert_eq!(args[split - 1], "--", "text {index}");
+            assert_eq!(args[split], *text, "text {index}");
+            assert_eq!(
+                args[..split],
+                reference[..reference.len() - 1],
+                "text {index}"
+            );
+        }
+    }
+
+    #[test]
     fn subagent_bot_pass_invocation_preserves_handback_and_readonly_for_supported_harnesses() {
         for harness in ["cursor", "codex", "claude"] {
             let inv = build_bot_pass_invocation(

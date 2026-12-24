@@ -111,6 +111,8 @@ mod channel_pairings_security;
 mod channels_connectors_p3_e2e;
 #[path = "../channels_ops_tickets_inbound_g32_e2e.rs"]
 mod channels_ops_tickets_inbound_g32_e2e;
+#[path = "../chat_text_delivery_e2e.rs"]
+mod chat_text_delivery_e2e;
 #[path = "../claude_multi_login_e2e.rs"]
 mod claude_multi_login_e2e;
 #[path = "../claude_session_isolation.rs"]

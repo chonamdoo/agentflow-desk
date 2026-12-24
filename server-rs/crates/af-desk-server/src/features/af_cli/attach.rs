@@ -2094,6 +2094,43 @@ mod tests {
         );
     }
 
+    #[test]
+    fn headless_worker_receives_the_first_input() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!("af-attach-input-{}", new_uuid()));
+        std::fs::create_dir_all(&root).expect("root");
+        let script = root.join("provider-cli");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nhere=$(dirname \"$0\")\nfor item in \"$@\"; do printf '%s\\0' \"$item\" >> \"$here/seen\"; done\ncat >> \"$here/seen\"\n",
+        )
+        .expect("script");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+
+        for provider in SupportedProvider::ALL.iter().copied() {
+            if !provider.descriptor().capabilities.af_coding_delegation {
+                continue;
+            }
+            let _ = std::fs::remove_file(root.join("seen"));
+            let argv = build_headless_worker_argv(&script, provider, &[], &root).expect("argv");
+            let status = std::process::Command::new(&argv[0])
+                .args(&argv[1..])
+                .stdin(std::process::Stdio::null())
+                .status()
+                .expect("run");
+            assert!(status.success(), "{}", provider.id());
+            let seen = std::fs::read_to_string(root.join("seen")).expect("seen");
+            assert!(
+                seen.split('\0')
+                    .any(|item| item.ends_with(ATTACH_FIRST_INPUT)),
+                "{}",
+                provider.id()
+            );
+        }
+        std::fs::remove_dir_all(&root).ok();
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn watcher_fast_exit_does_not_leak_live_children_on_multi_thread_race() {
         use std::os::unix::fs::PermissionsExt;

@@ -2747,6 +2747,9 @@ impl SupportedProvider {
     }
 }
 
+#[cfg(all(test, unix))]
+mod chat_text_tests;
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
