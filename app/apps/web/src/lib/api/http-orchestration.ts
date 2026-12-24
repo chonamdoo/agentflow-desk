@@ -11,7 +11,6 @@ import {
   MergePrResponse,
   Notice,
   Overview,
-  PlannedWorkflow,
   ProjectStatusResponse,
   ProposedSwarmBatches,
   RemoveSessionWorktreeRequest,
@@ -76,7 +75,6 @@ const SwarmBatchStateSchema = z.enum([
 
 const SwarmBatchSliceDetailSchema = z.object({
   ref: z.string(),
-  composition: PlannedWorkflow.nullable().optional(),
   sliceId: z.string(),
   attemptCount: z.number().int().nonnegative(),
   state: z.string(),
@@ -320,10 +318,10 @@ export function httpOrchestrationApi(http: Fetcher): OrchestrationApi {
       get(`/projects/${enc(projectId)}/swarm/batches/${enc(batchId)}`, (v) =>
         SwarmBatchDetailSchema.parse(v),
       ),
-    decideBatch: (projectId, batchId, planSha, decision, shown) =>
+    decideBatch: (projectId, batchId, planSha, decision) =>
       post(
         `/projects/${enc(projectId)}/swarm/batches/${enc(batchId)}/${decision}`,
-        { planSha, ...shown },
+        { planSha },
         (v) => SwarmBatchDecision.parse(v),
       ),
     retryBatch: (projectId, batchId, planSha, sliceRefs) => {

@@ -58,7 +58,6 @@ import type {
   MergePrResponse,
   Notice,
   Overview,
-  PlannedWorkflow,
   ProjectStatusResponse,
   ProposedSwarmBatches,
   RoleMessageResponse,
@@ -297,7 +296,6 @@ export type SwarmBatchSliceStatus =
 
 export interface SwarmBatchSliceDetail {
   ref: string;
-  composition?: PlannedWorkflow | null;
   sliceId: string;
   attemptCount: number;
   state: string;
@@ -388,7 +386,6 @@ export interface OrchestrationApi {
     batchId: string,
     planSha: string,
     decision: "approve" | "reject",
-    shown?: { readonly compositionsShown: true },
   ): Promise<SwarmBatchDecision>;
   retryBatch(
     projectId: string,

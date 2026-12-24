@@ -1,7 +1,7 @@
 use super::*;
 
-pub(super) const AD_FLOW: &str = ".agent-flow/compositions/ad-copy.yaml";
-pub(super) const FIXED_REQUEST: &str = "0190a1b2-c3d4-7e5f-8a9b-000000001234";
+const AD_FLOW: &str = ".agent-flow/compositions/ad-copy.yaml";
+const FIXED_REQUEST: &str = "0190a1b2-c3d4-7e5f-8a9b-000000001234";
 
 const WORKFLOW_AF: &str = r#"#!/bin/sh
 set -eu
@@ -21,9 +21,6 @@ if [ "${1:-}" = --version ]; then
   printf '%s\n' 'af 2.5.0'
   exit 0
 fi
-if [ "${1:-}" = start ] && [ -f "__ROOT__/change-flow-on-start" ]; then
-  mv "__ROOT__/change-flow-on-start" "$(cat "__ROOT__/flow-to-change")"
-fi
 if [ "${1:-}" = capabilities ] && [ -f "__ROOT__/stage-models" ]; then
   printf '{"schema":1,"version":"2.5.0","capabilities":{"stage_models":{"supported":true,"syntax":"%s"}}}\n' "$(cat "__ROOT__/stage-models")"
   exit 0
@@ -31,18 +28,18 @@ fi
 exec "__ROOT__/fake-af-base.sh" "$@"
 "#;
 
-pub(super) fn write_flow(project: &Path, id: &str, yaml: &str) {
+fn write_flow(project: &Path, id: &str, yaml: &str) {
     let dir = project.join(".agent-flow").join("compositions");
     fs::create_dir_all(&dir).expect("flow dir");
     fs::write(dir.join(format!("{id}.yaml")), yaml).expect("flow file");
 }
 
-pub(super) fn commit_flows(project: &Path) {
+fn commit_flows(project: &Path) {
     git(project, &["add", "-A"]);
     git(project, &["commit", "-q", "-m", "workflows"]);
 }
 
-pub(super) fn write_kit(project: &Path, capabilities: &[&str]) {
+fn write_kit(project: &Path, capabilities: &[&str]) {
     let dir = project.join(".git/agent-flow/kit");
     fs::create_dir_all(&dir).expect("kit dir");
     fs::write(
@@ -52,7 +49,7 @@ pub(super) fn write_kit(project: &Path, capabilities: &[&str]) {
     .expect("kit");
 }
 
-pub(super) async fn workflow_fixture(tag: &str, provider: &str) -> (Fx, Seeded) {
+async fn workflow_fixture(tag: &str, provider: &str) -> (Fx, Seeded) {
     let sandbox = [("AFDESK_AGY_PM_SANDBOX", "1")];
     let fx = Fx::start(tag, if provider == "agy" { &sandbox } else { &[] }).await;
     let seeded = fx.seed_provider(provider).await;
@@ -81,12 +78,12 @@ fn start_args(request_id: &str, workflow: Option<&str>) -> Value {
     args
 }
 
-pub(super) async fn pm_calls(fx: &Fx, seeded: &Seeded, text: &str, calls: Value) -> Value {
+async fn pm_calls(fx: &Fx, seeded: &Seeded, text: &str, calls: Value) -> Value {
     fs::write(fx.sub("logs").join("calls.json"), calls.to_string()).expect("calls");
     fx.pm_turn(seeded, "calls", text).await
 }
 
-pub(super) fn expected_start(slice_id: &str, workflow: Option<&str>) -> String {
+fn expected_start(slice_id: &str, workflow: Option<&str>) -> String {
     let head = format!(
         "start --request-id {FIXED_REQUEST} --origin card:{slice_id} --host 0190a1b2-c3d4-7e5f-8a9b-00000000f00d"
     );
@@ -108,7 +105,7 @@ fn workflow_row<'a>(rows: &'a [Value], selector: &str) -> &'a Value {
         .unwrap_or_else(|| panic!("missing workflow {selector}: {rows:?}"))
 }
 
-pub(super) fn stored_slices(fx: &Fx, seeded: &Seeded) -> usize {
+fn stored_slices(fx: &Fx, seeded: &Seeded) -> usize {
     fx.db()
         .list_pm_swarm_slices(&seeded.project_id)
         .expect("slices")
@@ -260,7 +257,6 @@ async fn unusable_workflows_start_nothing_and_leave_the_next_start_free() {
             "composition_needs_managed",
         ),
     ];
-    let head = git(&alpha, &["rev-parse", "HEAD"]);
     let mut calls: Vec<Value> = refused
         .iter()
         .enumerate()
@@ -269,35 +265,25 @@ async fn unusable_workflows_start_nothing_and_leave_the_next_start_free() {
             json!([selector, "start_session", args])
         })
         .collect();
-    calls.extend(refused.iter().map(|(selector, _)| {
-        let slice = |name: &str, workflow: &str| {
-            json!({
-                "ref": name,
-                "task": "Update the module",
-                "ownedPaths": [format!("src/{name}.rs")],
-                "acceptanceCommand": "cargo test",
-                "provider": "claude",
-                "model": "claude-sonnet-4-5",
-                "composition": workflow,
-            })
-        };
-        json!([
-            format!("plan {selector}"),
-            "plan_slices",
-            {"baseOid": head, "slices": [slice("a", "bugfix"), slice("b", selector)]}
-        ])
-    }));
+    calls.push(json!([
+        "in_plan",
+        "plan_slices",
+        {"baseOid": "HEAD", "slices": [{
+            "ref": "s1",
+            "task": "Update the module",
+            "ownedPaths": ["src/a.rs"],
+            "acceptanceCommand": "cargo test",
+            "provider": "claude",
+            "model": "claude-sonnet-4-5",
+            "composition": "bugfix",
+        }]}
+    ]));
     let record = pm_calls(&fx, &seeded, "try unusable workflows", Value::Array(calls)).await;
     for (selector, code) in refused {
         assert_eq!(
             error_code(pm_entry(&record, selector)).as_deref(),
             Some(code),
             "{selector}: {record}"
-        );
-        assert_eq!(
-            error_code(pm_entry(&record, &format!("plan {selector}"))).as_deref(),
-            Some(code),
-            "{selector} in a plan: {record}"
         );
     }
     let reason = |label: &str| {
@@ -307,6 +293,14 @@ async fn unusable_workflows_start_nothing_and_leave_the_next_start_free() {
             .to_string()
     };
     assert!(reason(".agent-flow/compositions/too-many.yaml").contains("rounds_max 11"));
+    assert_eq!(
+        error_code(pm_entry(&record, "in_plan")).as_deref(),
+        Some("invalid_params")
+    );
+    assert!(
+        reason("in_plan").contains("not supported in `plan_slices` yet"),
+        "{record}"
+    );
     assert!(fx.af_start_lines().is_empty(), "{:?}", fx.af_start_lines());
     assert_eq!(stored_slices(&fx, &seeded), 0);
 
@@ -465,45 +459,6 @@ async fn policy_checks_the_worker_model_when_step_models_use_the_same_flag() {
         starts[1]
     );
 
-    let af_script = fs::read_to_string(fx.sub("fake-af.sh")).expect("fake af");
-    write_exec(&fx.sub("fake-af.sh"), &format!("{af_script}\n"));
-    let screen_start = |model: &str| {
-        json!({
-            "project": seeded.project_id,
-            "title": "Start from the screen",
-            "task": "implement the change",
-            "provider": "claude",
-            "model": model,
-            "composition": "bugfix",
-        })
-    };
-    let (status, body) = fx
-        .api(Method::POST, "/api/af/start", Some(screen_start("default")))
-        .await;
-    assert_eq!(status, StatusCode::OK, "{}", redact_api_payload(&body));
-    let starts = fx.af_start_lines();
-    assert_eq!(starts.len(), 3, "{starts:?}");
-    assert!(
-        starts[2].contains("--model plan=claude:claude-opus-5-5 --effort plan=high")
-            && !starts[2].contains("worker="),
-        "{}",
-        starts[2]
-    );
-    let (status, body) = fx
-        .api(
-            Method::POST,
-            "/api/af/start",
-            Some(screen_start("claude-haiku-4-5")),
-        )
-        .await;
-    assert_eq!(
-        status,
-        StatusCode::CONFLICT,
-        "{}",
-        redact_api_payload(&body)
-    );
-    assert_eq!(body["error"]["code"], "model_not_allowed", "{body}");
-
     let mut other_model = start_args("0190a1b2-c3d4-7e5f-8a9b-000000001235", Some("bugfix"));
     other_model["model"] = json!("claude-haiku-4-5");
     other_model["ownedPaths"] = json!(["src/b.rs"]);
@@ -519,7 +474,7 @@ async fn policy_checks_the_worker_model_when_step_models_use_the_same_flag() {
         Some("model_not_allowed"),
         "{record}"
     );
-    assert_eq!(fx.af_start_lines().len(), 3, "{:?}", fx.af_start_lines());
+    assert_eq!(fx.af_start_lines().len(), 2, "{:?}", fx.af_start_lines());
 }
 
 #[tokio::test]
@@ -788,38 +743,6 @@ async fn never_seen_client_reads_every_page_and_starts_a_user_made_workflow() {
         fx.af_start_lines(),
         vec![expected_start(slice_id, Some(AD_FLOW))]
     );
-
-    let planned = |name: &str, workflow: Value| {
-        json!({
-            "ref": name,
-            "task": "Update the module",
-            "ownedPaths": [format!("src/{name}.rs")],
-            "acceptanceCommand": "cargo test",
-            "provider": "claude",
-            "model": "claude-sonnet-4-5",
-            "composition": workflow,
-        })
-    };
-    let head = git(&fx.sub("alpha"), &["rev-parse", "HEAD"]);
-    let plan = client
-        .tool(
-            "plan_slices",
-            json!({
-                "baseOid": head,
-                "slices": [planned("b", json!(AD_FLOW)), planned("c", json!("bugfix"))],
-            }),
-        )
-        .await;
-    let plan = assert_ok_envelope(&plan, "afdesk.pm-plan-slices/1");
-    let stored = fx
-        .db()
-        .get_pm_plan(plan["plan_id"].as_str().expect("plan id"))
-        .expect("plan")
-        .expect("stored plan");
-    let stored: Value = serde_json::from_str(&stored.body_json).expect("plan body");
-    assert_eq!(stored["slices"][0]["composition"]["selector"], AD_FLOW);
-    assert_eq!(stored["slices"][1]["composition"]["selector"], "bugfix");
-    assert_eq!(fx.af_start_lines().len(), 1, "{:?}", fx.af_start_lines());
     fs::write(fx.sub("logs").join("go"), "1").expect("go");
     fx.wait_idle(&seeded.pm_session, 2).await;
 }

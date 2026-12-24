@@ -2055,11 +2055,6 @@ pub async fn handle(
             provider: String,
             model: String,
             effort: Option<String>,
-            #[serde(
-                default,
-                deserialize_with = "crate::orchestration::pm_workflow::sent_choice"
-            )]
-            composition: Option<Option<String>>,
         }
         #[derive(serde::Deserialize)]
         #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -2075,14 +2070,6 @@ pub async fn handle(
                 "Expected planSha, optional baseOid, and slices",
             ));
         };
-        let chosen_workflows = body
-            .slices
-            .iter()
-            .filter_map(|slice| {
-                let chosen = slice.composition.clone()?;
-                Some((slice.slice_ref.trim().to_string(), chosen))
-            })
-            .collect();
         let slices: Vec<crate::orchestration::pm_mcp::PmPlanSlice> = body
             .slices
             .into_iter()
@@ -2094,7 +2081,6 @@ pub async fn handle(
                 provider: slice.provider,
                 model: slice.model,
                 effort: slice.effort,
-                composition: None,
             })
             .collect();
         let mut id = project.to_string();
@@ -2113,13 +2099,7 @@ pub async fn handle(
         let batch_id = batch.to_string();
         let outcome = tokio::spawn(async move {
             backend
-                .revise_batch(
-                    batch_id,
-                    body.plan_sha,
-                    body.base_oid,
-                    slices,
-                    chosen_workflows,
-                )
+                .revise_batch(batch_id, body.plan_sha, body.base_oid, slices)
                 .await
         })
         .await
@@ -2134,12 +2114,9 @@ pub async fn handle(
             Err(err) => ctx.err(
                 match err.code.as_str() {
                     "plan_not_found" => StatusCode::NOT_FOUND,
-                    "invalid_request"
-                    | "invalid_params"
-                    | "unsupported_af_coding_provider"
-                    | "composition_not_found"
-                    | "composition_invalid"
-                    | "composition_needs_managed" => StatusCode::BAD_REQUEST,
+                    "invalid_request" | "invalid_params" | "unsupported_af_coding_provider" => {
+                        StatusCode::BAD_REQUEST
+                    }
                     "estop_active" | "protected_path" => StatusCode::FORBIDDEN,
                     "af_board_unavailable"
                     | "boot_hold_active"
@@ -2282,8 +2259,6 @@ pub async fn handle(
         #[serde(rename_all = "camelCase", deny_unknown_fields)]
         struct BatchDecision {
             plan_sha: String,
-            #[serde(default)]
-            compositions_shown: bool,
         }
         let Ok(body) = serde_json::from_slice::<BatchDecision>(ctx.body) else {
             return Some(ctx.err(
@@ -2306,18 +2281,17 @@ pub async fn handle(
             None,
         );
         let batch_id = batch.to_string();
-        let decision = tokio::spawn(async move {
-            backend
-                .decide_batch(batch_id, body.plan_sha, approve, body.compositions_shown)
-                .await
-        })
-        .await
-        .unwrap_or_else(|_| {
-            Err(crate::orchestration::pm_mcp::PmToolError::new(
-                "db_error",
-                "Batch decision task failed",
-            ))
-        });
+        let decision =
+            tokio::spawn(
+                async move { backend.decide_batch(batch_id, body.plan_sha, approve).await },
+            )
+            .await
+            .unwrap_or_else(|_| {
+                Err(crate::orchestration::pm_mcp::PmToolError::new(
+                    "db_error",
+                    "Batch decision task failed",
+                ))
+            });
         return Some(match decision {
             Ok(result) => json_response_opts(StatusCode::OK, &result, ctx.csp_host, ctx.skip_csp),
             Err(err) => ctx.err(

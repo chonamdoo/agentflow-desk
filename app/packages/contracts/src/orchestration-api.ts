@@ -10,14 +10,6 @@ import { ConflictRecord, NoticeTarget } from "./orchestration";
 import { MaterialRef } from "./project-materials";
 import { ConflictDecision } from "./work";
 
-export const PlannedWorkflow = z.object({
-  selector: z.string().min(1),
-  label: z.string().min(1),
-  disposition: z.string().nullable(),
-  sha256: z.string().min(1),
-});
-export type PlannedWorkflow = z.infer<typeof PlannedWorkflow>;
-
 export const ProposedSwarmBatches = z.object({
   batches: z.array(
     z.object({
@@ -34,7 +26,6 @@ export const ProposedSwarmBatches = z.object({
           model: z.string(),
           effort: z.string().nullable(),
           acceptanceCommand: z.string(),
-          composition: PlannedWorkflow.nullable().optional(),
         }),
       ),
     }),
