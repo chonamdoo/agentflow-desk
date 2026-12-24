@@ -10,6 +10,8 @@ CHECK_ONLY=0
 INIT_BINDING=0
 LIMA_REHEARSAL=0
 DATA_DEVICE=""
+FIRST_RELEASE=""
+SERVER_VERSION=""
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -21,8 +23,18 @@ while [ "$#" -gt 0 ]; do
       DATA_DEVICE="${1:-}"
       [ -n "$DATA_DEVICE" ] || { echo "provision.sh: --data-device requires a value" >&2; exit 2; }
       ;;
+    --first-release)
+      shift
+      FIRST_RELEASE="${1:-}"
+      [ -d "$FIRST_RELEASE" ] || { echo "provision.sh: --first-release requires a release directory" >&2; exit 2; }
+      ;;
+    --server-version)
+      shift
+      SERVER_VERSION="${1:-}"
+      [ -n "$SERVER_VERSION" ] || { echo "provision.sh: --server-version requires a value" >&2; exit 2; }
+      ;;
     *)
-      echo "Usage: provision.sh [--check] [--init-binding] [--lima-rehearsal] [--data-device <dev>]" >&2
+      echo "Usage: provision.sh [--check] [--init-binding] [--lima-rehearsal] [--data-device <dev>] [--first-release <dir>] [--server-version <version>]" >&2
       exit 2
       ;;
   esac
@@ -36,6 +48,8 @@ fi
 
 AFDESK_HOME="/home/$AFDESK_USER"
 HOSTCTL_DST="/usr/local/sbin/afdesk-hostctl"
+RELEASE_TOOL_DST="/usr/local/libexec/afdesk/afdesk-release.py"
+DEPLOY_DIR="/var/lib/afdesk/deploy"
 SUDOERS_DST="/etc/sudoers.d/afdesk-hostctl"
 SSHD_DROPIN_DST="/etc/ssh/sshd_config.d/99-afdesk.conf"
 AUTHKEYS_DIR="/etc/ssh/authorized_keys.d"
@@ -107,6 +121,10 @@ run_check() {
   check_item "profile.d umask 0022" grep -Eq '^umask 0022$' "$UMASK_PROFILE_DST"
 
   check_item "hostctl installed (0755 root:root)" bash -c "test -x '$HOSTCTL_DST' && test \"\$(stat -c '%u:%g %a' '$HOSTCTL_DST')\" = '0:0 755'"
+  check_item "release tool matches (0755 root:root)" bash -c "cmp -s '$SCRIPT_DIR/afdesk-release.py' '$RELEASE_TOOL_DST' && test \"\$(stat -c '%u:%g %a' '$RELEASE_TOOL_DST')\" = '0:0 755'"
+  check_item "server release selected" test -x /opt/afdesk/current/af-desk-server
+  check_item "server command follows the selected release" test "$(readlink /usr/local/bin/af-desk-server)" = "/opt/afdesk/current/af-desk-server"
+  check_item "host command follows the selected release" test "$(readlink /usr/local/bin/af-desk-host)" = "/opt/afdesk/current/af-desk-host"
   check_item "sudoers installed and valid" bash -c "test -f '$SUDOERS_DST' && test \"\$(stat -c '%u:%g %a' '$SUDOERS_DST')\" = '0:0 440' && visudo -cf '$SUDOERS_DST' >/dev/null"
   check_item "sudoers allows only afdesk-hostctl" bash -c "
     cmds=\$(sudo -l -U '$AFDESK_USER' 2>/dev/null | awk '/NOPASSWD:/ {sub(/.*NOPASSWD:[[:space:]]*/, \"\"); print}')
@@ -149,6 +167,11 @@ if [ "$CHECK_ONLY" -eq 1 ]; then
   exit 0
 fi
 
+install -d -m 0755 -o root -g root /var/lib/afdesk "$DEPLOY_DIR"
+exec 9>>"$DEPLOY_DIR/lock"
+chmod 0600 "$DEPLOY_DIR/lock"
+flock -n 9 || fail "deploy_in_progress: another command holds the deploy lock"
+
 # Ubuntu 24.04 defaults to USERGROUPS_ENAB=yes (umask 0002), causing af project add to create
 # 0775 directories rejected by af start (PF-0 Finding A).
 if grep -Eq '^[#[:space:]]*UMASK[[:space:]]+' /etc/login.defs; then
@@ -183,11 +206,11 @@ if [ "$SCRIPT_DIR" != "/opt/afdesk" ]; then
   chmod 0755 /opt/afdesk/provision.sh /opt/afdesk/afdesk-hostctl \
     /opt/afdesk/check-scope.sh /opt/afdesk/check-sockets.sh /opt/afdesk/check-state-root.sh
 fi
-if [ -d "$SCRIPT_DIR/migrations" ]; then
-  install -d -m 0755 -o root -g root /usr/local/drizzle
-  cp -a "$SCRIPT_DIR/migrations/." /usr/local/drizzle/
-  chown -R root:root /usr/local/drizzle
-fi
+LAYOUT_ARGS=(--lock-fd 9)
+[ -z "$FIRST_RELEASE" ] || LAYOUT_ARGS+=("--first-release=$FIRST_RELEASE")
+[ -z "$SERVER_VERSION" ] || LAYOUT_ARGS+=("--server-version=$SERVER_VERSION")
+[ ! -d "$SCRIPT_DIR/migrations" ] || LAYOUT_ARGS+=("--migrations=$SCRIPT_DIR/migrations")
+python3 -I "$SCRIPT_DIR/afdesk-release.py" init-layout "${LAYOUT_ARGS[@]}"
 install -d -m 0750 -o root -g "$AFDESK_USER" /etc/afdesk
 install -d -m 0755 -o "$AFDESK_USER" -g "$AFDESK_USER" \
   "$AFDESK_HOME/.local" \
@@ -202,6 +225,8 @@ else
   chmod 0644 "$AUTHKEYS_FILE"
 fi
 
+install -d -m 0755 -o root -g root "$(dirname "$RELEASE_TOOL_DST")"
+install -m 0755 -o root -g root "$SCRIPT_DIR/afdesk-release.py" "$RELEASE_TOOL_DST"
 install -m 0755 -o root -g root "$SCRIPT_DIR/afdesk-hostctl" "$HOSTCTL_DST"
 TMP_SUDOERS=$(mktemp)
 trap 'rm -f "$TMP_SUDOERS"' EXIT
@@ -273,6 +298,7 @@ done
 
 systemctl daemon-reload
 systemctl enable afdesk-boot-guard.service >/dev/null
+exec 9>&-
 systemctl start afdesk-boot-guard.service
 
 systemctl start "user@${AFDESK_UID}.service"
