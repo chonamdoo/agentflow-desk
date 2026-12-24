@@ -47,6 +47,8 @@ mod batch3_sessions_bots;
 mod batch4_realtime_cutover;
 #[path = "../bot_approvals_g10_e2e.rs"]
 mod bot_approvals_g10_e2e;
+#[path = "../bot_browser_switch_e2e.rs"]
+mod bot_browser_switch_e2e;
 #[path = "../bot_channel_owner_only.rs"]
 mod bot_channel_owner_only;
 #[path = "../bot_compaction_source_e2e.rs"]
@@ -73,8 +75,6 @@ mod bot_skills_g67_e2e;
 mod bot_subagents_e2e;
 #[path = "../bot_templates_g15_e2e.rs"]
 mod bot_templates_g15_e2e;
-#[path = "../bot_tone_g1_e2e.rs"]
-mod bot_tone_g1_e2e;
 #[path = "../bot_tool_approval_execute_e2e.rs"]
 mod bot_tool_approval_execute_e2e;
 #[path = "../bot_upload_redesign_e2e.rs"]
@@ -159,8 +159,6 @@ mod factory_admit_issue_key;
 mod factory_followups_set_type_e2e;
 #[path = "../factory_loop_e2e.rs"]
 mod factory_loop_e2e;
-#[path = "../factory_ports_fakes.rs"]
-mod factory_ports_fakes;
 #[path = "../fix_rust_agy_codex_audit.rs"]
 mod fix_rust_agy_codex_audit;
 #[path = "../fix_rust_effort_validation.rs"]
@@ -173,6 +171,8 @@ mod fork_started_by_contract_e2e;
 mod g1_wiring_gate;
 #[path = "../gap_closure_integration.rs"]
 mod gap_closure_integration;
+#[path = "../git_status_provider_dirs_e2e.rs"]
+mod git_status_provider_dirs_e2e;
 #[path = "../github_cli_g34_g35_e2e.rs"]
 mod github_cli_g34_g35_e2e;
 #[path = "../history_paging.rs"]
@@ -287,6 +287,8 @@ mod policy_reject_and_protected_path_e2e;
 mod policy_shadow_e2e;
 #[path = "../policy_stop_enforce_e2e.rs"]
 mod policy_stop_enforce_e2e;
+#[path = "../pr_merge_permissions_e2e.rs"]
+mod pr_merge_permissions_e2e;
 #[path = "../proc_profiles_hardening.rs"]
 mod proc_profiles_hardening;
 #[path = "../progress_heartbeats_e2e.rs"]
