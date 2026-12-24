@@ -6562,6 +6562,114 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn project_ci_env_reaches_an_acp_turn_and_its_sandbox_wrapper() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("af-acp-ci-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let log = dir.join("ci.log");
+        let script = dir.join("brand-new-llm");
+        std::fs::write(
+            &script,
+            format!(
+                r#"#!/bin/sh
+printf '%s' "${{CI-__UNSET__}}" > '{}'
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/^{{"jsonrpc":"2.0","id":\([0-9]*\),.*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":1}}}}\n' "$id" ;;
+    *'"method":"session/new"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"ci-1"}}}}\n' "$id" ;;
+    *'"method":"session/prompt"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn"}}}}\n' "$id"
+      exit 0 ;;
+    *)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "$id" ;;
+  esac
+done
+"#,
+                log.display()
+            ),
+        )
+        .expect("write ci mock");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod ci mock");
+        let cli = crate::providers::drivers::ProviderCli {
+            binary: script,
+            path: "/usr/bin:/bin".to_string(),
+            cwd: dir.clone(),
+            sandbox_host: crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext::default(),
+            clear_inherited_env: true,
+            project_ci_env: true,
+            test_exec_env: Some(crate::providers::drivers::TestProviderExecEnv {
+                bin_dir: dir.clone(),
+                home_dir: dir.clone(),
+                child_env: BTreeMap::new(),
+                stripped_env_prefixes: Vec::new(),
+            }),
+        };
+        let spec = crate::providers::ProcessSpec {
+            input: None,
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            env_remove: Vec::new(),
+            login_guard: Default::default(),
+            settings_at: None,
+        };
+
+        let _ = run_agy_acp_turn(
+            cli.command_from_spec(&spec),
+            AcpTurnRequest {
+                plan: &plan(ToolProfile::WriteWorker),
+                cwd: &dir,
+                heartbeat_interval: Duration::from_secs(5),
+                usage_sink: None,
+                file_sink: None,
+                evidence_sink: None,
+                launch_gate: None,
+                cancel_rx: None,
+                tool_approval: None,
+                live_progress: None,
+                sandbox_host: None,
+                clear_inherited_env: true,
+                auth_records: &AgyProvenanceUsageCache::default(),
+            },
+            |_| {},
+        )
+        .await;
+        assert_eq!(std::fs::read_to_string(&log).expect("ci log"), "true");
+
+        let turn_inputs = crate::providers::agy_sandbox_profile::AgyPmSandboxTurnInputs {
+            denied_home_dirs: crate::providers::private_home_dirs_of_other_providers(
+                SupportedProvider::Agy,
+            )
+            .collect(),
+            ..Default::default()
+        };
+        let (wrapped, _session) =
+            crate::providers::agy_sandbox_profile::prepare_agy_pm_sandbox_command(
+                cli.command_from_spec(&spec),
+                &dir,
+                Some(&turn_inputs),
+                None,
+                None,
+                crate::providers::agy_sandbox_profile::AgyPmSandboxSupport::Supported,
+                true,
+            )
+            .expect("wrap");
+        assert!(
+            wrapped
+                .as_std()
+                .get_envs()
+                .any(|(key, value)| key == "CI" && value == Some(std::ffi::OsStr::new("true"))),
+            "the sandbox wrapper must keep CI"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[tokio::test]
     async fn external_cancel_sends_session_cancel_before_reaping_child() {
         use std::os::unix::fs::PermissionsExt;
@@ -8673,6 +8781,7 @@ done
             cwd: dir.to_path_buf(),
             sandbox_host: crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext::default(),
             clear_inherited_env: false,
+            project_ci_env: false,
             test_exec_env: None,
         };
         let result = crate::providers::drivers::run_turn_with_auth_records(

@@ -1506,6 +1506,13 @@ impl BotChatOrigin {
         }
     }
 
+    pub(crate) fn run_project_id<'a>(&'a self, bot: &'a Value) -> Option<&'a str> {
+        match self {
+            Self::Session { project_id, .. } => project_id.as_deref(),
+            Self::Direct | Self::Routine | Self::WorkflowStep { .. } => bot["projectId"].as_str(),
+        }
+    }
+
     pub(crate) fn project_read_dir(&self) -> Option<&Path> {
         match self {
             Self::Direct | Self::Routine | Self::WorkflowStep { .. } => None,
@@ -3438,6 +3445,7 @@ struct BotCliSpec<'a> {
     cwd_kind: BotCwdKind,
     project_read_dir: Option<&'a Path>,
     is_bound_project: bool,
+    run_project_id: Option<&'a str>,
     provider: String,
     model: Option<String>,
     account_id: Option<String>,
@@ -3496,6 +3504,9 @@ impl BotCliTurn {
                 )?
             }
         };
+        let cli = cli
+            .with_project_ci_env(&runtime.db, spec.run_project_id)
+            .await;
         let resolved_runtime_env = resolve_account_runtime_env_with_generation(
             &runtime.db,
             &runtime.data_dir,
@@ -3736,6 +3747,7 @@ impl BotCliTurn {
                 cwd_kind: origin.executed_cwd_kind(cwd),
                 project_read_dir: origin.project_read_dir(),
                 is_bound_project,
+                run_project_id: origin.run_project_id(bot),
                 provider,
                 model,
                 account_id,
@@ -6592,6 +6604,7 @@ async fn resolve_cli_for_slot(
             cwd_kind: turn.origin.executed_cwd_kind(&cwd),
             project_read_dir: turn.origin.project_read_dir(),
             is_bound_project,
+            run_project_id: turn.origin.run_project_id(&turn.bot),
             provider: slot.harness.clone(),
             model: slot.model.clone(),
             account_id: slot.account_id.clone(),
@@ -12963,6 +12976,7 @@ done
             cwd: dir.clone(),
             sandbox_host: crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext::default(),
             clear_inherited_env: false,
+            project_ci_env: false,
             test_exec_env: None,
         };
         let spawn = ProcessSpec {
