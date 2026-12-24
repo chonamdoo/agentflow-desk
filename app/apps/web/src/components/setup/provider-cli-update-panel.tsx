@@ -8,11 +8,10 @@ import { ProviderCliUpdateRow } from "@/components/setup/provider-cli-update-row
 import { isCapabilityAvailable } from "@/lib/capabilities";
 import { useOptionalSnapshotData, useSetupStatus, useSnapshotData } from "@/lib/queries";
 
-const DEFAULT_CLI_PROVIDER_ORDER = ["claude", "codex", "agy"] as const;
-
 export function ProviderCliUpdatePanel() {
   const capabilities = useOptionalSnapshotData((s) => s.capabilities, undefined);
   const providers = useSnapshotData((s) => s.runner.providers, []);
+  const registered = useOptionalSnapshotData((s) => s.providers, undefined) ?? [];
   const setupChecks = useSetupStatus({ staleTime: 60_000 }).data?.checks ?? [];
   const cliUpdateAvailable = isCapabilityAvailable(capabilities, "providers.cli_update");
   const autoUpdateAvailable = isCapabilityAvailable(capabilities, "providers.cli_auto_update");
@@ -28,9 +27,9 @@ export function ProviderCliUpdatePanel() {
     };
   });
 
-  for (const fallbackId of DEFAULT_CLI_PROVIDER_ORDER) {
-    if (rawTargets.some((item) => item.id.toLowerCase() === fallbackId)) continue;
-    const check = checkById.get(fallbackId);
+  for (const { id: fallbackId } of registered) {
+    if (rawTargets.some((item) => item.id.toLowerCase() === fallbackId.toLowerCase())) continue;
+    const check = checkById.get(fallbackId.toLowerCase());
     if (check?.installed) {
       rawTargets.push({
         id: fallbackId,

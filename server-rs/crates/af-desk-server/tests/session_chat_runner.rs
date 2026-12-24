@@ -1568,8 +1568,11 @@ fn extract_cli_error_parses_claude_codex_agy_without_leaking_json() {
 
     let agy_str = r#"{"error":"Backend model temporarily unavailable"}"#;
     let (agy_err_code, agy_err_msg) = extract_cli_error("agy", agy_str, "", Some(1));
-    assert_eq!(agy_err_code, "cli_error");
-    assert_eq!(agy_err_msg, "Backend model temporarily unavailable");
+    assert_eq!(agy_err_code, "network_error");
+    assert_eq!(
+        agy_err_msg,
+        "일시적인 네트워크 또는 응답 지연으로 작업을 완료하지 못했습니다 (Backend model temporarily unavailable)"
+    );
 
     let (plain_code, plain_msg) = extract_cli_error("claude", "", "plain stderr failure", Some(2));
     assert_eq!(plain_code, "cli_exit_nonzero");
@@ -1917,7 +1920,7 @@ async fn snapshot_refresh_models_and_codex_session_model_effort_end_to_end() {
     );
     write_executable(
         &bin_dir.join("codex"),
-        "#!/bin/sh\nwhile IFS= read -r line; do\n  case \"$line\" in\n    *\"\\\"initialize\\\"\"*) echo '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"userAgent\":\"codex-mock\"}}' ;;\n    *account/read*) plan=plus; [ -f \"$HOME/free-plan\" ] && plan=free; case \"$CODEX_HOME\" in */free) plan=free ;; esac; echo '{\"jsonrpc\":\"2.0\",\"id\":42,\"result\":{\"account\":{\"type\":\"chatgpt\", \"planType\":\"'\"$plan\"'\"}}}' ;;\n    *\"\\\"id\\\":2\"*) echo '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"data\":[{\"model\":\"gpt-5.4\",\"displayName\":\"GPT-5.4\",\"supportedReasoningEfforts\":[{\"reasoningEffort\":\"low\"},{\"reasoningEffort\":\"medium\"},{\"reasoningEffort\":\"high\"}],\"defaultReasoningEffort\":\"medium\",\"isDefault\":true}],\"nextCursor\":null}}' ; break ;;\n  esac\ndone\n",
+        "#!/bin/sh\nwhile IFS= read -r line; do\n  case \"$line\" in\n    *\"\\\"initialize\\\"\"*) printf '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"userAgent\":\"codex-mock\",\"codexHome\":\"%s\"}}\\n' \"$CODEX_HOME\" ;;\n    *account/read*) plan=plus; [ -f \"$HOME/free-plan\" ] && plan=free; case \"$CODEX_HOME\" in */free) plan=free ;; esac; echo '{\"jsonrpc\":\"2.0\",\"id\":42,\"result\":{\"account\":{\"type\":\"chatgpt\", \"planType\":\"'\"$plan\"'\"}}}' ;;\n    *\"\\\"id\\\":2\"*) echo '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"data\":[{\"model\":\"gpt-5.4\",\"displayName\":\"GPT-5.4\",\"supportedReasoningEfforts\":[{\"reasoningEffort\":\"low\"},{\"reasoningEffort\":\"medium\"},{\"reasoningEffort\":\"high\"}],\"defaultReasoningEffort\":\"medium\",\"isDefault\":true}],\"nextCursor\":null}}' ; break ;;\n  esac\ndone\n",
     );
     write_executable(
         &bin_dir.join("agy"),

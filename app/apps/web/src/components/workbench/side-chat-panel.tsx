@@ -6,13 +6,15 @@ import { SessionComposer } from "@/components/composer/composer";
 import { Transcript } from "@/components/thread/transcript";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
-import { statusLabel } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
 import { useEarlierTurns, useSessionLookup, useTranscript } from "@/lib/queries";
+import { useSideChatTitle } from "@/lib/side-chat";
 import { activeTurn } from "@/lib/transcript/reducer";
+import { SideChatTellPm } from "./side-chat-tell-pm";
 
 export function SideChatPanel({ sessionId, onClose }: { sessionId: string; onClose: () => void }) {
   const { t } = useI18n();
+  const titleOf = useSideChatTitle();
   const { session, loading } = useSessionLookup(sessionId);
   const { transcript, isLoading, error } = useTranscript(sessionId);
   const earlier = useEarlierTurns(sessionId);
@@ -31,14 +33,14 @@ export function SideChatPanel({ sessionId, onClose }: { sessionId: string; onClo
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-1.5">
             {session && <StatusDot status={session.status} />}
-            <span className="truncate text-[13px] font-medium">
-              {session?.title ?? t("sideChat.title")}
+            <span className="truncate text-[length:var(--t-ui)] font-medium">
+              {titleOf(session)}
             </span>
           </div>
           <div className="flex items-center gap-1.5 text-3xs text-muted-foreground">
             <Lock className="size-2.5" />
             <span>{t("sideChat.readOnly")}</span>
-            {session && <span>· {statusLabel[session.status]}</span>}
+            {session && <span>· {t(`details.status.${session.status}`)}</span>}
           </div>
         </div>
         <Button
@@ -95,6 +97,11 @@ export function SideChatPanel({ sessionId, onClose }: { sessionId: string; onClo
 
       {session && (
         <div className="border-t border-border pt-2">
+          {transcript && !running && (
+            <div className="flex justify-end px-3 empty:hidden">
+              <SideChatTellPm key={session.id} session={session} transcript={transcript} />
+            </div>
+          )}
           <SessionComposer session={session} running={running} allowSideChat={false} compact />
         </div>
       )}

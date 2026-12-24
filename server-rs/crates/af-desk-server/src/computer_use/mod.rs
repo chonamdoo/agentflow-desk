@@ -19,7 +19,7 @@ use af_desk_db::bot_policy::{
 };
 use af_desk_db::rusqlite::OptionalExtension;
 use af_desk_db::tool_schema::{builtin_tool_input_schema, validate_args};
-use af_desk_db::write_bots::CreateBotApprovalBoundInput;
+use af_desk_db::write_bots::{COMPUTER_USE_ACTION_ID_PREFIX, CreateBotApprovalBoundInput};
 use af_desk_db::{DbError, DeskDb};
 use icu_properties::CodePointMapData;
 use icu_properties::props::GeneralCategory;
@@ -840,11 +840,13 @@ impl ComputerUseManager {
                     let aid = raw_aid.to_string();
                     let bid_for_cas = canonical_bot_id.clone();
                     let sha_for_cas = payload_sha256.clone();
+                    let class_for_cas = decision.effective_class.as_str().to_string();
                     let expected_epoch = policy_ctx.policy_epoch;
                     let cas_res = run_db(db, move |d| {
                         d.consume_approved_bot_approval_once(
                             &bid_for_cas,
                             &aid,
+                            &class_for_cas,
                             &sha_for_cas,
                             expected_epoch,
                             "local-human",
@@ -866,7 +868,8 @@ impl ComputerUseManager {
                 } else {
                     let bid_for_create = canonical_bot_id.clone();
                     let run_id = format!("cu-run-{}", Uuid::new_v4().simple());
-                    let action_id = format!("cu-act-{}", Uuid::new_v4().simple());
+                    let action_id =
+                        format!("{COMPUTER_USE_ACTION_ID_PREFIX}{}", Uuid::new_v4().simple());
                     let eff_class_str = decision.effective_class.as_str().to_string();
                     let sha_for_create = payload_sha256.clone();
                     let ttl_sec = decision

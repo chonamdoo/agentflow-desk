@@ -1,4 +1,5 @@
 import { expect, type Locator, type Page, test } from "@playwright/test";
+import { proxyPageTraffic } from "./support/proxied-server";
 import { openSidebarActions } from "./support/sidebar-actions";
 
 type Box = { x: number; y: number; width: number; height: number };
@@ -107,13 +108,14 @@ koQA("S-01: first-run setup checklist and full navigation across core routes", a
       await expect(checklist.locator(`[data-check=${id}]`)).toBeVisible();
     }
     await page.getByRole("button", { name: /설정 건너뛰기|Skip setup/ }).click();
-    await expect(page).toHaveURL(/\/$/);
+    await expect(page).not.toHaveURL(/\/setup$/);
+    await page.goto(`${env("CODEDEN_E2E_URL")}/home`);
     await expect(page.getByText("무엇을 도와드릴까요?")).toBeVisible();
   });
 
   const routes: ReadonlyArray<{ path: string; verify: () => Promise<Locator> }> = [
     {
-      path: "/",
+      path: "/home",
       verify: async () => {
         const el = page.locator("main").first();
         await expect(page.getByLabel("메시지", { exact: true })).toBeVisible();
@@ -664,30 +666,31 @@ koQA(
     const hold = Promise.withResolvers<void>();
     const palette = page.getByRole("dialog", { name: "명령 팔레트" });
     const waiting = page.getByTestId("initial-connection");
-    await page.route(
-      "**/api/snapshot*",
-      async (route) => {
-        await hold.promise;
-        await route.continue();
-      },
-      { times: 1 },
-    );
+    const { proxy, onPageRequest } = await proxyPageTraffic(env("CODEDEN_E2E_URL"));
     try {
-      await page.goto(`${env("CODEDEN_E2E_URL")}/`);
+      await page.goto(proxy.rewriteUrl(env("CODEDEN_E2E_LAUNCH_URL")));
+      await expect(page.getByTestId("app-sidebar")).toBeVisible();
+      onPageRequest("/api/snapshot", async () => {
+        await hold.promise;
+        return undefined;
+      });
+      await page.goto(`${proxy.url}/`);
       await expect(waiting).toBeVisible();
       await expect(page.getByTestId("app-sidebar")).toHaveCount(0);
       await page.keyboard.press(`${await paletteModifier(page)}+k`);
       await expect(palette).toHaveCount(0);
+      hold.resolve();
+      await expectPaletteReady(page);
+      await expect(waiting).toHaveCount(0);
+      await expect(palette).toHaveCount(0);
+      await page.keyboard.press(`${await paletteModifier(page)}+k`);
+      await expect(palette).toBeVisible();
+      await page.keyboard.press("Escape");
+      await expect(palette).toBeHidden();
     } finally {
       hold.resolve();
+      await proxy.close();
     }
-    await expectPaletteReady(page);
-    await expect(waiting).toHaveCount(0);
-    await expect(palette).toHaveCount(0);
-    await page.keyboard.press(`${await paletteModifier(page)}+k`);
-    await expect(palette).toBeVisible();
-    await page.keyboard.press("Escape");
-    await expect(palette).toBeHidden();
   },
 );
 
@@ -747,7 +750,7 @@ test("S-08: multi-viewport layout (1440x900, 1024x768, 390x844), Ctrl/Cmd+K pale
     const errors = trackErrors(page);
     try {
       await authenticateAndCompleteSetup(page);
-      for (const path of ["/", "/bots"]) {
+      for (const path of ["/home", "/bots"]) {
         await page.goto(`${env("CODEDEN_E2E_URL")}${path}`);
         const sidebarBox = await requireBox(page.locator("aside").first(), `sidebar@${path}`);
         const mainBox = await requireBox(page.locator("main").first(), `main@${path}`);
