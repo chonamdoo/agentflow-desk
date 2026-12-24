@@ -3159,13 +3159,6 @@ struct OutboundClaim {
     estop_epoch: Option<i64>,
 }
 
-struct OutboundDelivery {
-    effect_id: String,
-    delivered_at: String,
-    external_message_id: Option<String>,
-    payload_sha256: String,
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum OutboundOutcome {
     NotSent,
@@ -3243,7 +3236,7 @@ async fn deliver_outbound_send(
     rec: &ConnectorRuntimeRecord,
     preview: &OutboundSendPreviewData,
     claim: OutboundClaim,
-) -> Result<OutboundDelivery, OutboundFailure> {
+) -> Result<(), OutboundFailure> {
     let vault = resolve_vault(egress);
     let Some(secrets) = load_connector_secrets(&vault, &rec.id) else {
         return Err(OutboundFailure::not_sent(
@@ -3271,7 +3264,7 @@ async fn deliver_outbound_send(
         payload_sha256: compute_outbound_send_payload_sha256(preview),
         effect_id: effect_id.clone(),
     };
-    let payload_sha256 = run_db(db, move |db| db.claim_outbound_send_approval(&claim_input))
+    run_db(db, move |db| db.claim_outbound_send_approval(&claim_input))
         .await
         .map_err(|err| OutboundFailure::db(OutboundOutcome::NotSent, err))?;
     let failed = |reason_code: &str, reason: &str, nothing_was_sent: bool| FailedOutboundSend {
@@ -3297,46 +3290,32 @@ async fn deliver_outbound_send(
         }
     }
 
-    let parsed_body =
-        match outbound_delivery::request_once(&rec.kind, &spec, &secrets, egress).await {
-            Ok(body) => body,
-            Err(failure) => {
-                let message = af_redact::redact_sensitive_text(&failure.message);
-                let unsent = failure.nothing_was_sent;
-                void_outbound_send(db, failed(&failure.reason_code, &message, unsent)).await;
-                return Err(OutboundFailure {
-                    outcome: if unsent {
-                        OutboundOutcome::NotSent
-                    } else {
-                        OutboundOutcome::Uncertain
-                    },
-                    cause: OutboundFailureCause::Http(ConnectorHttpFailure {
-                        status: failure.status,
-                        code: failure.code,
-                        message,
-                    }),
-                });
-            }
-        };
+    if let Err(failure) = outbound_delivery::request_once(&rec.kind, &spec, &secrets, egress).await
+    {
+        let message = af_redact::redact_sensitive_text(&failure.message);
+        let unsent = failure.nothing_was_sent;
+        void_outbound_send(db, failed(&failure.reason_code, &message, unsent)).await;
+        return Err(OutboundFailure {
+            outcome: if unsent {
+                OutboundOutcome::NotSent
+            } else {
+                OutboundOutcome::Uncertain
+            },
+            cause: OutboundFailureCause::Http(ConnectorHttpFailure {
+                status: failure.status,
+                code: failure.code,
+                message,
+            }),
+        });
+    }
 
     let delivered_at = millis_to_iso_utc(now_millis());
-    let marks = (
-        approval_id,
-        rec.id.clone(),
-        effect_id.clone(),
-        delivered_at.clone(),
-    );
+    let marks = (approval_id, rec.id.clone(), effect_id, delivered_at);
     run_db(db, move |db| {
         db.finalize_outbound_send_success(&marks.0, &marks.1, &marks.2, &marks.3)
     })
     .await
-    .map_err(|err| OutboundFailure::db(OutboundOutcome::Sent, err))?;
-    Ok(OutboundDelivery {
-        effect_id,
-        delivered_at,
-        external_message_id: extract_external_message_id(&parsed_body),
-        payload_sha256,
-    })
+    .map_err(|err| OutboundFailure::db(OutboundOutcome::Sent, err))
 }
 
 pub(crate) async fn send_approved_work_message(
@@ -3346,7 +3325,7 @@ pub(crate) async fn send_approved_work_message(
     request: &WorkRequest,
 ) -> WorkSendOutcome {
     let failure = match try_work_message(db, state, data_dir, request).await {
-        Ok(_) => return WorkSendOutcome::Sent,
+        Ok(()) => return WorkSendOutcome::Sent,
         Err(failure) => failure,
     };
     match failure.outcome {
@@ -3363,7 +3342,7 @@ async fn try_work_message(
     state: &Arc<Batch3State>,
     data_dir: &Path,
     request: &WorkRequest,
-) -> Result<OutboundDelivery, OutboundFailure> {
+) -> Result<(), OutboundFailure> {
     let content = &request.content;
     let Some(approved_epoch) = request.approved_epoch else {
         return Err(OutboundFailure::not_sent(
