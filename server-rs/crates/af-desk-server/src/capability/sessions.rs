@@ -74,6 +74,14 @@ pub(crate) fn completion_checks_state(probe: &ProbeCtx<'_>) -> State {
         .unwrap_or(State::Unavailable(Reason::Disabled))
 }
 
+fn session_delete_state(_: &ProbeCtx<'_>) -> State {
+    if std::env::var("AFDESK_SESSION_DELETE_OFF").is_ok_and(|raw| raw.trim() == "1") {
+        State::Unavailable(Reason::Disabled)
+    } else {
+        State::Available
+    }
+}
+
 pub(crate) fn pm_work_tasks_enabled(settings: Option<&serde_json::Value>) -> bool {
     settings
         .and_then(|s| s.pointer("/sessions/pmWorkTasks"))
@@ -125,6 +133,11 @@ pub(super) const ROWS: &[Row] = &[
             route(Verb::Post, "/api/sessions/*/restore"),
         ],
         state: available,
+    },
+    Row {
+        capability: Capability::SessionsDelete,
+        routes: &[route(Verb::Delete, "/api/sessions/*")],
+        state: session_delete_state,
     },
     Row {
         capability: Capability::SessionsPrFeedback,

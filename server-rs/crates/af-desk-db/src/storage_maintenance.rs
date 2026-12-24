@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::migrate::{DbError, DeskDb};
+use crate::session_purge::{hide_deleted_session_on_conn, purge_session_batch_on_conn};
 use crate::write::{append_event_on_conn, now_millis, with_write_tx};
 
 pub const MAINTENANCE_BATCH_ROWS: usize = 50;
@@ -673,6 +674,12 @@ fn reapply_staged_history_purges(
                        UNION ALL
                        SELECT 1 FROM bot_chat_messages
                        WHERE ?1 = 'bot_conversation' AND conversation_id = ?2
+                       UNION ALL
+                       SELECT 1 FROM items WHERE ?1 = 'session' AND session_id = ?2
+                       UNION ALL
+                       SELECT 1 FROM turns WHERE ?1 = 'session' AND session_id = ?2
+                       UNION ALL
+                       SELECT 1 FROM item_search WHERE ?1 = 'session' AND session_id = ?2
                    )",
                 params![rec.kind, rec.owner_id],
             )?;
@@ -688,6 +695,9 @@ fn hide_purged_history_on_conn(
     owner_id: &str,
     now: i64,
 ) -> Result<(), DbError> {
+    if kind == "session" {
+        return hide_deleted_session_on_conn(conn, owner_id, now);
+    }
     if kind == "room" {
         conn.execute(
             "UPDATE p4_rooms
@@ -1998,6 +2008,15 @@ impl DeskDb {
                         jobs_completed: 0,
                     });
                 };
+
+                if kind == "session" {
+                    let (deleted_rows, finished) =
+                        purge_session_batch_on_conn(tx, &owner_id, cap, now)?;
+                    return Ok(HistoryPurgeOutcome {
+                        deleted_rows,
+                        jobs_completed: usize::from(finished),
+                    });
+                }
 
                 if kind == "room" {
                     let mut stmt = tx.prepare(

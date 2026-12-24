@@ -89,6 +89,7 @@ describe("capability contract", () => {
       "af.unverified_start_models",
       "sessions.conversation_quote",
       "sessions.approved_recall",
+      "sessions.delete",
       "sessions.pm_work_tasks",
       "lsp.manager",
       "lsp.bridge",
