@@ -7,6 +7,7 @@ import type { CodeDenClient } from "@/lib/api/client";
 import { ApiRequestError } from "@/lib/api/http";
 import { createMockClient } from "@/lib/api/mock";
 import { MESSAGES } from "@/lib/i18n";
+import { applyStarterDraftText, applySuggestionDraftText } from "@/lib/new-session-starters";
 import { HomePage } from "@/routes/home";
 import { NewSessionPage } from "@/routes/new-session";
 import { PmPage } from "@/routes/pm";
@@ -259,6 +260,67 @@ describe("Issue #1193 Phase A Web: D-option neutral Home and searchable 24+ proj
     await waitFor(() => expect(screen.queryByTestId("home-project-picker-dialog")).toBeNull());
     expect(send).not.toHaveBeenCalled();
     expect(startSession).not.toHaveBeenCalled();
+  });
+
+  it("preserves leading/trailing whitespace, line breaks, single newline append, cursor at end, attachments, undo, and IME guard", async () => {
+    expect(applySuggestionDraftText("  첫 줄\n둘째 줄  ", "추가 문장", "append")).toBe(
+      "  첫 줄\n둘째 줄  \n추가 문장",
+    );
+    expect(applyStarterDraftText("  앞뒤 공백  ", "새 문장", "append")).toBe(
+      "  앞뒤 공백  \n새 문장",
+    );
+
+    const base = createMockClient();
+    const send = vi.fn(base.orchestration.send);
+    const client: CodeDenClient = {
+      ...base,
+      orchestration: { ...base.orchestration, send },
+      getSnapshot: async () => {
+        const snap = await base.getSnapshot();
+        return {
+          ...snap,
+          sessions: snap.sessions.filter((s) => s.role !== "orchestrator"),
+          roleSessions: { orchestrator: null, pms: {} },
+        };
+      },
+    };
+
+    renderWithClient(<HomePage />, client, { withRouter: true });
+    await screen.findByTestId("home-starter-writing");
+
+    const box = screen.getByRole("textbox", {
+      name: MESSAGES.ko["composer.messageAria"],
+    }) as HTMLTextAreaElement;
+    const originalDraft = "  첫 줄 메모\n둘째 줄 메모  ";
+    fireEvent.change(box, { target: { value: originalDraft } });
+    pasteImage(box);
+    await screen.findByRole("button", { name: "Remove memo.png" });
+
+    fireEvent.keyDown(box, { key: "Enter", keyCode: 229 });
+    expect(send).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByTestId("home-starter-todo"));
+    const dialog = await screen.findByTestId("starter-overwrite-dialog");
+    expect(within(dialog).getByTestId("starter-overwrite-preview").textContent).toBe(originalDraft);
+    expect(within(dialog).getByTestId("starter-overwrite-attachments").textContent).toContain(
+      "1개",
+    );
+
+    fireEvent.click(within(dialog).getByTestId("starter-overwrite-append"));
+    const expectedAppended = `${originalDraft}\n${MESSAGES.ko["home.starterTodoDraft"]}`;
+    expect(box.value).toBe(expectedAppended);
+    expect(box.selectionStart).toBe(expectedAppended.length);
+    expect(box.selectionEnd).toBe(expectedAppended.length);
+    expect(
+      getDraft(useComposerStore.getState(), roleDraftKey("orchestrator", null)).attachments,
+    ).toHaveLength(1);
+
+    fireEvent.click(screen.getByTestId("starter-undo-replace"));
+    expect(box.value).toBe(originalDraft);
+    expect(
+      getDraft(useComposerStore.getState(), roleDraftKey("orchestrator", null)).attachments,
+    ).toHaveLength(1);
+    expect(send).not.toHaveBeenCalled();
   });
 });
 
