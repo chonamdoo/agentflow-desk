@@ -264,6 +264,7 @@ export const enPages = {
   "inbox.agentReportUnverified": "Agent report · unverified",
   "inbox.resolved": "Resolved {ago}",
   "inbox.group.work": "From your tasks",
+  "inbox.workTurnOn": "Turn on {setting} in Settings to answer.",
   "inbox.group.approval": "Approvals",
   "inbox.group.question": "Questions",
   "factory.spec.viewOnly": "This connection is view only. Decide in the app on the computer.",

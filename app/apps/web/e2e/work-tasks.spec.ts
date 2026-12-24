@@ -135,6 +135,28 @@ test("a plan is approved, answered and sent from the PM conversation", async ({ 
     await leftover.getByRole("button", { name: "취소", exact: true }).click();
     await expect.poll(() => state("notice")).toEqual(["needs_review", "send"]);
 
+    await page.goto(`${server.url}/inbox`);
+    const row = waiting.getByRole("link");
+    await expect(row).toHaveCount(1);
+    const waitingCount = page.getByText(/^\d+개 확인 대기 중$/).first();
+    const countWhileOn = (await waitingCount.textContent()) ?? "";
+    await api("PATCH", "/settings", { sessions: { pmWorkTasks: false } });
+    await page.reload();
+    const turnOn = "설정의 일 나눠서 동시에 하기를 켜면 답할 수 있어요.";
+    await expect(row).toContainText(turnOn);
+    await expect(waitingCount).toHaveText(countWhileOn);
+    await row.click();
+    await expect(page).toHaveURL(/\/settings\/general/);
+    const toggle = page.getByTestId("feature-toggle-sessions.pmWorkTasks");
+    await toggle.click();
+    await expect(toggle).toHaveAttribute("aria-checked", "true");
+    await page.goto(`${server.url}/inbox`);
+    await expect(row).not.toContainText(turnOn);
+    await row.click();
+    await expect(page).toHaveURL(/\/sessions\//);
+    await expect(send).toBeVisible();
+    await page.goto(`${server.url}/projects/${project.id}/pm`);
+
     const requestId = async () =>
       (await api("GET", `/sessions/${pm.id}/work-tasks`)).tasks.find(
         (task: { ref: string }) => task.ref === "notice",

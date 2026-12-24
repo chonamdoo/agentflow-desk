@@ -24,6 +24,7 @@ import { createMockClient } from "@/lib/api/mock";
 import { httpWorkTasksApi } from "@/lib/api/work-tasks-api";
 import { type MessageParams, translate } from "@/lib/i18n";
 import { inboxCounts } from "@/lib/inbox";
+import { snapshotKey } from "@/lib/queries";
 import { useWorkBoard } from "@/lib/work-tasks";
 import { InboxPage } from "@/routes/inbox";
 import { useLocaleStore } from "@/stores/locale";
@@ -75,6 +76,51 @@ function ReopenableBoard({ session }: { session: Session }) {
       {shown ? <BoardProbe session={session} /> : null}
     </>
   );
+}
+
+async function inboxWithRequest() {
+  const { client, pm } = await splitClient();
+  await client.updateSettings({ sessions: { pmWorkTasks: true } });
+  const read = client.getSnapshot.bind(client);
+  const task = (await client.workTasks?.board(pm.id))?.tasks.find((entry) => entry.ref === "copy");
+  const first = await read();
+  const session = first.sessions.find((entry) => entry.id === task?.sessionId);
+  if (!session || !task?.request) throw new Error("expected a task request");
+  const requestId = task.request.id;
+  const item = {
+    ...first.inbox[0],
+    id: requestId,
+    requestId,
+    kind: "approval",
+    title: "문구 확인",
+    body: null,
+    sessionId: session.id,
+    projectId: session.projectId,
+    itemId: null,
+    pr: null,
+    issue: null,
+    status: "open",
+  } as unknown as InboxItem;
+  vi.spyOn(client, "getSnapshot").mockImplementation(async () => {
+    const snapshot = await read();
+    const board = await client.workTasks?.board(pm.id);
+    return {
+      ...snapshot,
+      inbox: board?.tasks.some((entry) => entry.request?.id === requestId) ? [item] : [],
+      capabilities: {
+        schema: CAPABILITIES_SCHEMA,
+        items: {
+          ...snapshot.capabilities?.items,
+          [WORK_TASKS_CAPABILITY]: snapshot.settings.sessions.pmWorkTasks
+            ? { state: "available" }
+            : { state: "unavailable", reason: "disabled" },
+        },
+      },
+    } as typeof snapshot;
+  });
+  vi.spyOn(client, "listConflicts").mockResolvedValue([]);
+  vi.stubGlobal("fetch", async () => new Response(JSON.stringify({ approvals: [] })));
+  return { client, session, requestId };
 }
 
 beforeEach(() => act(() => useLocaleStore.getState().setLanguage("en")));
@@ -181,6 +227,80 @@ describe("work tasks outside the panel", () => {
       createdAt: "2026-12-23T00:00:00.000Z",
     } as unknown as InboxItem;
     expect(inboxCounts([item], 0)).toEqual({ all: 1, asks: 1, reviews: 0, problems: 0 });
+  });
+
+  it("keeps the row and the count while the setting is off, and answers once it is on again", async () => {
+    const { client, session, requestId } = await inboxWithRequest();
+    const respond = vi.spyOn(client, "respond");
+    const { queryClient } = renderWithClient(
+      <>
+        <InboxPage />
+        <WorkRequests session={session} />
+      </>,
+      client,
+      { withRouter: true },
+    );
+    const turn = (on: boolean) =>
+      act(async () => {
+        await client.updateSettings({ sessions: { pmWorkTasks: on } });
+        await queryClient.invalidateQueries({ queryKey: snapshotKey });
+      });
+    const row = () => screen.getByTestId(`inbox-work-${requestId}`);
+    const hint = t("inbox.workTurnOn", { setting: t("work.settingLabel") });
+    const taskPage = `/sessions/${session.id}`;
+
+    await screen.findByTestId("work-requests");
+    expect(row().getAttribute("href")).toBe(taskPage);
+    expect(row().textContent).not.toContain(hint);
+
+    await turn(false);
+    await waitFor(() => expect(row().getAttribute("href")).toBe("/settings/general"));
+    expect(row().textContent).toContain(hint);
+    expect(screen.queryByTestId("work-requests")).toBeNull();
+    expect(screen.getByText(t("inbox.waitingMeta", { count: 1 }))).toBeTruthy();
+
+    await turn(true);
+    await waitFor(() => expect(row().getAttribute("href")).toBe(taskPage));
+    expect(row().textContent).not.toContain(hint);
+    fireEvent.click(await screen.findByRole("button", { name: t("work.approve") }));
+    await waitFor(() =>
+      expect(respond).toHaveBeenCalledWith(session.id, requestId, {
+        kind: "approval",
+        decision: "allow_once",
+      }),
+    );
+    await act(() => queryClient.invalidateQueries({ queryKey: snapshotKey }));
+    await waitFor(() => expect(screen.queryByTestId(`inbox-work-${requestId}`)).toBeNull());
+  });
+
+  it.each([
+    ["ssh-attach", "success", "/settings/general"],
+    ["tailscale", "success", null],
+    ["unknown", "error", null],
+  ])("lets only a device that may change the setting open it (%s)", async (mode, status, href) => {
+    const { client, requestId } = await inboxWithRequest();
+    await client.updateSettings({ sessions: { pmWorkTasks: false } });
+    const identity = vi.spyOn(client.diagnostics, "getRealtimeAuthContext");
+    if (status === "error") identity.mockRejectedValue(new Error("offline"));
+    else identity.mockResolvedValue({ mode });
+    const { queryClient } = renderWithClient(<InboxPage />, client, { withRouter: true });
+    await screen.findByTestId(`inbox-work-${requestId}`);
+    await waitFor(() =>
+      expect(queryClient.getQueryState(["diagnostics", "realtime-auth-context"])?.status).toBe(
+        status,
+      ),
+    );
+    await act(() => new Promise((resolve) => setTimeout(resolve, 0)));
+    const row = screen.getByTestId(`inbox-work-${requestId}`);
+    expect(row.getAttribute("href")).toBe(href);
+    expect(row.textContent).toContain(t("inbox.workTurnOn", { setting: t("work.settingLabel") }));
+    expect(screen.getByText(t("inbox.waitingMeta", { count: 1 }))).toBeTruthy();
+  });
+
+  it("names the setting the way the settings screen does", () => {
+    expect(
+      translate("ko", "inbox.workTurnOn", { setting: translate("ko", "work.settingLabel") }),
+    ).toBe("설정의 일 나눠서 동시에 하기를 켜면 답할 수 있어요.");
   });
 
   it.each([

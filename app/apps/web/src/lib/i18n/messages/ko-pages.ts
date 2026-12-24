@@ -261,6 +261,7 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "inbox.agentReportUnverified": "에이전트 보고 · 미검증",
   "inbox.resolved": "{ago} 해결됨",
   "inbox.group.work": "작업에서 확인할 일",
+  "inbox.workTurnOn": "설정의 {setting}를 켜면 답할 수 있어요.",
   "inbox.group.approval": "승인 요청",
   "inbox.group.question": "질문",
   "factory.spec.viewOnly": "보기 전용 연결이에요. 컴퓨터의 앱에서 결정해 주세요.",
