@@ -1,7 +1,8 @@
 use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::os::unix::fs::MetadataExt;
+use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 
@@ -399,6 +400,92 @@ fn parse_z_name_status(stdout: &[u8]) -> (Vec<String>, Vec<String>) {
     (restored, deleted)
 }
 
+async fn git_stdout(
+    top: &Path,
+    envs: &[(&str, &str)],
+    args: &[&str],
+    stdin: Option<&[u8]>,
+) -> Result<Vec<u8>, String> {
+    let out = run_isolated_git_env(top, args, envs, stdin).await?;
+    if !out.status.success() {
+        return Err(format!(
+            "git {} failed: {}",
+            args[0],
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(out.stdout)
+}
+
+fn can_bring_back(top: &Path, origin: &str, renamed: &str) -> bool {
+    let moved = fs::symlink_metadata(top.join(renamed)).ok();
+    Path::new(origin)
+        .ancestors()
+        .take_while(|path| !path.as_os_str().is_empty())
+        .enumerate()
+        .all(|(depth, path)| match fs::symlink_metadata(top.join(path)) {
+            Ok(found) => {
+                (depth > 0 && found.is_dir())
+                    || moved
+                        .as_ref()
+                        .is_some_and(|m| (m.dev(), m.ino()) == (found.dev(), found.ino()))
+            }
+            Err(e) => matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ),
+        })
+}
+
+async fn rename_origins(
+    top: &Path,
+    current: &str,
+    commit: &str,
+    paths: &[String],
+) -> Result<Vec<String>, String> {
+    let asked: Vec<PathBuf> = paths
+        .iter()
+        .map(|p| {
+            Path::new(p)
+                .components()
+                .filter(|c| *c != Component::CurDir)
+                .collect()
+        })
+        .collect();
+    let renames = git_stdout(
+        top,
+        &[],
+        &[
+            "diff",
+            "--name-status",
+            "-z",
+            "--find-renames",
+            "--no-rename-empty",
+            "--diff-filter=R",
+            current,
+            commit,
+        ],
+        None,
+    )
+    .await?;
+    let mut origins = Vec::new();
+    let mut fields = renames.split(|b| *b == 0);
+    while let (Some(_), Some(renamed), Some(origin)) = (fields.next(), fields.next(), fields.next())
+    {
+        let renamed = String::from_utf8_lossy(renamed);
+        let origin = String::from_utf8_lossy(origin);
+        if asked
+            .iter()
+            .any(|a| Path::new(renamed.as_ref()).starts_with(a))
+            && is_safe_repo_rel_path(&origin)
+            && can_bring_back(top, &origin, &renamed)
+        {
+            origins.push(origin.into_owned());
+        }
+    }
+    Ok(origins)
+}
+
 async fn restore_commit_into_workdir(
     top: &Path,
     session_id: &str,
@@ -406,6 +493,10 @@ async fn restore_commit_into_workdir(
     paths: &[String],
 ) -> Result<(Vec<String>, Vec<String>), String> {
     let current = snapshot_tree(top, session_id).await?;
+    let mut targets = paths.to_vec();
+    if !paths.is_empty() {
+        targets.extend(rename_origins(top, &current, commit, paths).await?);
+    }
     let mut diff_args = vec![
         "-c",
         "core.quotepath=false",
@@ -416,9 +507,9 @@ async fn restore_commit_into_workdir(
         current.as_str(),
         commit,
     ];
-    if !paths.is_empty() {
+    if !targets.is_empty() {
         diff_args.push("--");
-        diff_args.extend(paths.iter().map(String::as_str));
+        diff_args.extend(targets.iter().map(String::as_str));
     }
     let diff_out =
         run_isolated_git_env(top, &diff_args, &[("GIT_LITERAL_PATHSPECS", "1")], None).await?;
