@@ -1407,7 +1407,7 @@ mod tests {
             Some(HeadroomReason::AuthGenerationMismatch)
         );
 
-        windows[0].window_id = "weekly-opus".to_string();
+        windows[0].window_id = "model:opus".to_string();
         meta.remove(&(
             "alpha".to_string(),
             "acc-a".to_string(),
@@ -1417,7 +1417,7 @@ mod tests {
             &mut meta,
             "alpha",
             "acc-a",
-            "weekly-opus",
+            "model:opus",
             2,
             RateLimitObservationSource::OfficialCli,
         );
@@ -1511,6 +1511,7 @@ mod tests {
         assert!(is_model_scoped_window_id("claude", "seven_day_opus"));
         assert!(is_model_scoped_window_id("claude", "SEVEN_DAY_SONNET"));
         assert!(is_model_scoped_window_id("claude", "seven_day_haiku"));
+        assert!(is_model_scoped_window_id("claude", "weekly-opus"));
         assert!(is_model_scoped_window_id("newcli", "model:foo"));
         assert!(!is_model_scoped_window_id("claude", "weekly"));
         assert!(!is_model_scoped_window_id("codex", "seven_day_haiku"));
