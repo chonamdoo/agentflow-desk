@@ -8,6 +8,9 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use af_desk_db::DbError;
+use af_desk_db::migrate::refuse_unknown_migrations;
+use af_protocol::host_mode::EXIT_UNKNOWN_MIGRATIONS;
 use bytes::Bytes;
 use http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HOST};
 use http::{Method, Request, StatusCode};
@@ -44,7 +47,7 @@ const HOSTCTL_TIMEOUT: Duration = Duration::from_secs(30);
 
 const ROOT_HELP: &str = "\
 Usage:
-  af-desk-host host <status|resume|adopt|restore> [options]
+  af-desk-host host <status|resume|adopt|restore|check-db> [options]
   af-desk-host session issue [options]
 
 Run \"af-desk-host host help\" or \"af-desk-host session help\" for details.
@@ -57,12 +60,14 @@ Usage:
   af-desk-host host adopt --original-retired <instanceId> [--json] [--home <dir>] [--lock-home <dir>]
   af-desk-host host adopt --commit [--json] [--home <dir>] [--lock-home <dir>]
   af-desk-host host restore --backup <fileName|path> [--json] [--home <dir>] [--lock-home <dir>]
+  af-desk-host host check-db --migrations-dir <dir> [--home <dir>]
 
 Options:
   --json                         Print JSON output
   --commit                       Finalize adoption (sanitize DB, reissue tokens, transition to boot-hold)
   --original-retired <id>        Record retired original instance ID before entering adopting mode
   --backup <fileName|path>       Backup file name under <home>/backups or explicit SQLite backup path
+  --migrations-dir <dir>         Migrations of the release to compare with <home>/agentflow.db (exit 78 when the database is newer)
   --mode-file <path>             Override host mode file path (default /run/afdesk/mode)
   --hostctl <path>               Override afdesk-hostctl binary path
   --url <baseUrl>                Override local loopback AgentFlow server URL
@@ -202,6 +207,7 @@ struct ParsedArgs {
     commit: bool,
     original_retired: Option<String>,
     backup: Option<String>,
+    migrations_dir: Option<PathBuf>,
     mode_file: Option<PathBuf>,
     hostctl_bin: Option<String>,
     url: Option<String>,
@@ -278,6 +284,13 @@ fn parse_args(args: &[String]) -> Result<ParsedArgs, String> {
                     return Err("Missing value for --backup.".to_string());
                 }
                 parsed.backup = Some(raw);
+            }
+            "--migrations-dir" => {
+                let raw = next_flag_value(args, &mut idx, arg)?;
+                if raw.trim().is_empty() {
+                    return Err("Missing value for --migrations-dir.".to_string());
+                }
+                parsed.migrations_dir = Some(PathBuf::from(raw));
             }
             "--mode-file" => {
                 parsed.mode_file = Some(PathBuf::from(next_flag_value(args, &mut idx, arg)?));
@@ -741,6 +754,7 @@ async fn handle_host_command(
         "resume" => host_resume_command(home, parsed, deps).await,
         "adopt" => host_adopt_command(home, parsed, deps).await,
         "restore" => host_restore_command(home, parsed, deps).await,
+        "check-db" => host_check_db_command(home, parsed),
         other => CliOutput::err(
             2,
             format!("Unknown host subcommand \"{other}\".\n\n{HOST_HELP}"),
@@ -1401,6 +1415,41 @@ async fn host_adopt_command(home: &Path, parsed: &ParsedArgs, deps: &CliDeps) ->
         s
     };
     CliOutput::ok(out)
+}
+
+fn host_check_db_command(home: &Path, parsed: &ParsedArgs) -> CliOutput {
+    let Some(migrations_dir) = parsed.migrations_dir.as_deref() else {
+        return CliOutput::err(
+            2,
+            format!("Missing required --migrations-dir <dir> option.\n\n{HOST_HELP}"),
+        );
+    };
+    if !migrations_dir.is_dir() {
+        return CliOutput::err(
+            1,
+            format!(
+                "Migrations directory \"{}\" does not exist.",
+                migrations_dir.display()
+            ),
+        );
+    }
+    let db_path = home.join("agentflow.db");
+    if !db_path.is_file() {
+        return CliOutput::err(
+            1,
+            format!("Database \"{}\" does not exist.", db_path.display()),
+        );
+    }
+    match refuse_unknown_migrations(&db_path, Some(migrations_dir)) {
+        Ok(()) => CliOutput::ok(format!(
+            "Every migration in \"{}\" is known.\n",
+            db_path.display()
+        )),
+        Err(err @ DbError::UnknownMigrations { .. }) => {
+            CliOutput::err(i32::from(EXIT_UNKNOWN_MIGRATIONS), err.to_string())
+        }
+        Err(err) => CliOutput::err(1, format!("Cannot check the database: {err}")),
+    }
 }
 
 async fn host_restore_command(home: &Path, parsed: &ParsedArgs, deps: &CliDeps) -> CliOutput {

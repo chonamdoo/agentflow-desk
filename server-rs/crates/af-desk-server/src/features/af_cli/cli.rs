@@ -3157,6 +3157,7 @@ pub async fn invoke_af_with_options_and_stdin(
     opts: AfInvokeOptions<'_>,
     stdin_bytes: Option<&[u8]>,
 ) -> Result<AfInvokeResult, AfInvokeError> {
+    let _start = super::queue_start::track_start(opts.argv);
     let (af_bin_env, effective_state_root_env) =
         read_effective_af_env(opts.home_dir, opts.state_root_override)?;
     let launch = resolve_af_launch(
@@ -3516,6 +3517,8 @@ impl WorkerAutonomyPreset {
                 &["--dangerously-bypass-approvals-and-sandbox"]
             }
             (_, SupportedProvider::Agy) => &[],
+            #[cfg(feature = "synthetic-provider")]
+            _ => &[],
         }
     }
 }
@@ -6139,7 +6142,7 @@ mod tests {
             ("forward-diagnostic", json!({ "id": id, "projectId": "p1" })),
             (
                 "reassign",
-                json!({ "id": id, "draftId": id, "target": "desk/repo#77", "summary": "" }),
+                json!({ "id": id, "draftId": id, "ownerRepo": "desk", "target": "desk/repo#77", "summary": "" }),
             ),
             ("merge", json!({ "id": id, "mergedWith": "inc-old" })),
             (
@@ -6337,7 +6340,7 @@ mod tests {
         );
         let (ret_b, rec_b) = run_action(
             "reassign",
-            &json!({ "id": id_b, "draftId": id_b, "target": "desk/repo#99" }),
+            &json!({ "id": id_b, "draftId": id_b, "ownerRepo": "desk", "target": "desk/repo#99" }),
             "install-secret-token-xyz",
         );
         assert_eq!(ret_a, id_a);

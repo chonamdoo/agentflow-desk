@@ -512,6 +512,19 @@ mod updates_boundary_e2e {
         feed_url: Option<&str>,
         channel: Option<&str>,
     ) -> ChildServer {
+        let bin = PathBuf::from(env!("CARGO_BIN_EXE_af-desk-server"));
+        spawn_binary_in_root(&bin, None, root, cleanup_root, version, feed_url, channel).await
+    }
+
+    async fn spawn_binary_in_root(
+        bin: &Path,
+        deployment_root: Option<&Path>,
+        root: PathBuf,
+        cleanup_root: bool,
+        version: &str,
+        feed_url: Option<&str>,
+        channel: Option<&str>,
+    ) -> ChildServer {
         let lock_home = root.join("lock");
         let data_dir = root.join("data");
         fs::create_dir_all(&lock_home).expect("mkdir lock");
@@ -521,7 +534,6 @@ mod updates_boundary_e2e {
         fs::write(&token_path, format!("{TOKEN}\n")).expect("write token");
         fs::set_permissions(&token_path, fs::Permissions::from_mode(0o600)).expect("chmod 0600");
 
-        let bin = env!("CARGO_BIN_EXE_af-desk-server");
         let mut cmd = af_desk_server::git_env::command_std_without_git_env(bin);
         cmd.env(
             "AFDESK_MIGRATIONS_DIR",
@@ -531,6 +543,7 @@ mod updates_boundary_e2e {
         .env_remove("CODEDEN_UPDATE_CHECK")
         .env_remove("AFDESK_UPDATE_CHECK_URL")
         .env_remove("AFDESK_UPDATE_CHANNEL")
+        .env_remove("AFDESK_SERVER_DEPLOYMENT_ROOT")
         .args([
             "--host",
             "127.0.0.1",
@@ -549,6 +562,9 @@ mod updates_boundary_e2e {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
+        if let Some(deployed) = deployment_root {
+            cmd.env("AFDESK_SERVER_DEPLOYMENT_ROOT", deployed);
+        }
         if let Some(url) = feed_url {
             cmd.env("AFDESK_UPDATE_CHECK_URL", url);
         }
@@ -739,6 +755,251 @@ mod updates_boundary_e2e {
                 .is_some_and(|msg| msg.contains("AFDESK_UPDATE_CHECK_URL")),
             "{refreshed}"
         );
+    }
+
+    const NEW_RELEASE: &str = "0.7.14-aaaaaaaa";
+    const OLD_RELEASE: &str = "0.7.13-bbbbbbbb";
+
+    fn deployment_record(changes: Value) -> Value {
+        let mut record = json!({
+            "schema": 1,
+            "deployId": "20261223T010203Z-abcdef",
+            "kind": "deploy",
+            "startedFrom": "settled",
+            "phase": "settled",
+            "result": "confirmed",
+            "reason": null,
+            "verified": true,
+            "target": NEW_RELEASE,
+            "fallback": {
+                "release": OLD_RELEASE,
+                "fingerprint": "f".repeat(64),
+                "backup": { "file": "20261223T010203Z-abcdef.db", "sha256": "e".repeat(64) },
+            },
+            "dataVolumeSerial": "vol-secret-serial",
+            "startedAt": "2026-12-23T01:02:03Z",
+            "updatedAt": "2026-12-23T01:04:05Z",
+        });
+        for (key, value) in changes.as_object().expect("changes") {
+            record[key] = value.clone();
+        }
+        record
+    }
+
+    fn select_release(deployed: &Path, release: &str) {
+        let current = deployed.join("opt/afdesk/current");
+        let _ = fs::remove_file(&current);
+        std::os::unix::fs::symlink(deployed.join("opt/afdesk/releases").join(release), &current)
+            .expect("select release");
+    }
+
+    fn unknown_deployment(current_release: Value) -> Value {
+        json!({
+            "state": "unknown",
+            "kind": null,
+            "currentRelease": current_release,
+            "previousRelease": null,
+            "targetRelease": null,
+            "reason": null,
+            "verified": false,
+            "finishedAt": null,
+        })
+    }
+
+    #[tokio::test]
+    async fn server_deployment_reports_the_record_only_when_it_matches_the_running_release() {
+        let path = "/api/updates/deployment";
+        let root = make_temp_root("deployment");
+        let deployed = root.join("deployed");
+        let record_path = deployed.join("var/lib/afdesk/deploy/record.json");
+        fs::create_dir_all(record_path.parent().expect("record folder")).expect("mkdir record");
+        for release in [NEW_RELEASE, OLD_RELEASE] {
+            fs::create_dir_all(deployed.join("opt/afdesk/releases").join(release))
+                .expect("mkdir release");
+        }
+        let bin = deployed
+            .join("opt/afdesk/releases")
+            .join(NEW_RELEASE)
+            .join("af-desk-server");
+        fs::copy(env!("CARGO_BIN_EXE_af-desk-server"), &bin).expect("install release");
+        select_release(&deployed, NEW_RELEASE);
+
+        let srv = spawn_binary_in_root(
+            &bin,
+            Some(&deployed),
+            root.join("server"),
+            false,
+            "0.7.14",
+            None,
+            None,
+        )
+        .await;
+        let (st, missing) = api_req(srv.port, Method::GET, path, None).await;
+        assert_eq!(st, StatusCode::OK, "{missing}");
+        assert_eq!(missing, unknown_deployment(json!(NEW_RELEASE)));
+
+        let host_path = deployed.display().to_string();
+        for (label, raw) in [
+            ("broken", "{ \"schema\": 1".to_string()),
+            (
+                "oversized",
+                format!("{}{}", deployment_record(json!({})), " ".repeat(70_000)),
+            ),
+            (
+                "schema",
+                deployment_record(json!({ "schema": 2 })).to_string(),
+            ),
+            (
+                "phase",
+                deployment_record(json!({ "phase": "later" })).to_string(),
+            ),
+            (
+                "no result",
+                deployment_record(json!({ "result": null })).to_string(),
+            ),
+            (
+                "reason path",
+                deployment_record(json!({ "reason": host_path })).to_string(),
+            ),
+            (
+                "target path",
+                deployment_record(json!({ "target": host_path })).to_string(),
+            ),
+            (
+                "other target",
+                deployment_record(json!({ "target": OLD_RELEASE })).to_string(),
+            ),
+            (
+                "confirmed without a check",
+                deployment_record(json!({ "verified": false })).to_string(),
+            ),
+            (
+                "confirmed rollback",
+                deployment_record(json!({ "kind": "rollback" })).to_string(),
+            ),
+            (
+                "returned to another release",
+                deployment_record(json!({ "result": "rolled_back" })).to_string(),
+            ),
+            (
+                "returned to nothing",
+                deployment_record(json!({ "result": "rolled_back", "fallback": null })).to_string(),
+            ),
+        ] {
+            fs::write(&record_path, raw).expect("write record");
+            let (st, body) = api_req(srv.port, Method::GET, path, None).await;
+            assert_eq!(st, StatusCode::OK, "{label}: {body}");
+            assert_eq!(body, unknown_deployment(json!(NEW_RELEASE)), "{label}");
+        }
+
+        let ended = json!("2026-12-23T01:04:05Z");
+        for (changes, expected) in [
+            (
+                json!({}),
+                json!({ "state": "confirmed", "kind": "deploy", "previousRelease": OLD_RELEASE,
+                    "targetRelease": NEW_RELEASE, "reason": null, "verified": true, "finishedAt": ended }),
+            ),
+            (
+                json!({ "result": "rolled_back", "reason": "not_confirmed", "verified": false,
+                    "target": OLD_RELEASE, "fallback": { "release": NEW_RELEASE } }),
+                json!({ "state": "rolled_back", "kind": "deploy", "previousRelease": null,
+                    "targetRelease": OLD_RELEASE, "reason": "not_confirmed", "verified": false,
+                    "finishedAt": ended }),
+            ),
+            (
+                json!({ "kind": "rollback", "result": "rolled_back",
+                    "fallback": { "release": NEW_RELEASE } }),
+                json!({ "state": "rolled_back", "kind": "rollback", "previousRelease": null,
+                    "targetRelease": NEW_RELEASE, "reason": null, "verified": true, "finishedAt": ended }),
+            ),
+            (
+                json!({ "result": "cancelled", "reason": "active_runs", "target": OLD_RELEASE,
+                    "fallback": null }),
+                json!({ "state": "cancelled", "kind": "deploy", "previousRelease": null,
+                    "targetRelease": OLD_RELEASE, "reason": "active_runs", "verified": true,
+                    "finishedAt": ended }),
+            ),
+            (
+                json!({ "phase": "halted", "result": null, "reason": "migration_present",
+                    "verified": false }),
+                json!({ "state": "needs_human", "kind": "deploy", "previousRelease": OLD_RELEASE,
+                    "targetRelease": NEW_RELEASE, "reason": "migration_present", "verified": false,
+                    "finishedAt": ended }),
+            ),
+            (
+                json!({ "phase": "starting", "result": null, "verified": false }),
+                json!({ "state": "in_progress", "kind": "deploy", "previousRelease": OLD_RELEASE,
+                    "targetRelease": NEW_RELEASE, "reason": null, "verified": false,
+                    "finishedAt": null }),
+            ),
+        ] {
+            fs::write(&record_path, deployment_record(changes).to_string()).expect("write record");
+            let (st, body) = api_req(srv.port, Method::GET, path, None).await;
+            assert_eq!(st, StatusCode::OK, "{body}");
+            let mut expected = expected;
+            expected["currentRelease"] = json!(NEW_RELEASE);
+            assert_eq!(body, expected);
+        }
+
+        select_release(&deployed, OLD_RELEASE);
+        let (_, during) = api_req(srv.port, Method::GET, path, None).await;
+        assert_eq!(during["state"], "in_progress", "{during}");
+        fs::write(&record_path, deployment_record(json!({})).to_string()).expect("write record");
+        let (_, moved) = api_req(srv.port, Method::GET, path, None).await;
+        assert_eq!(moved, unknown_deployment(json!(NEW_RELEASE)));
+        select_release(&deployed, NEW_RELEASE);
+
+        for scope in ["mobile:standard", "mobile:readonly"] {
+            let token = pair_mobile_token(srv.port, scope, "deployment-phone").await;
+            let (st, denied) = api_req_token(srv.port, Some(&token), Method::GET, path, None).await;
+            assert_eq!(st, StatusCode::FORBIDDEN, "{scope}: {denied}");
+            assert_eq!(denied["error"]["code"], "forbidden", "{scope}");
+            let (st, updates) =
+                api_req_token(srv.port, Some(&token), Method::GET, "/api/updates", None).await;
+            assert_eq!(st, StatusCode::OK, "{scope}: {updates}");
+        }
+        let (_, updates) = api_req(srv.port, Method::GET, "/api/updates", None).await;
+        let update_keys = |body: &Value| -> Vec<String> {
+            body.as_object()
+                .map(|fields| fields.keys().cloned().collect())
+                .unwrap_or_default()
+        };
+        let keys_when_on = update_keys(&updates);
+        assert_eq!(updates["canRollback"], json!(false));
+        let (st, install) = api_req(
+            srv.port,
+            Method::POST,
+            "/api/updates/install",
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{install}");
+        drop(srv);
+
+        let elsewhere = spawn_binary_in_root(
+            Path::new(env!("CARGO_BIN_EXE_af-desk-server")),
+            Some(&deployed),
+            root.join("elsewhere"),
+            false,
+            "0.7.14",
+            None,
+            None,
+        )
+        .await;
+        let (_, body) = api_req(elsewhere.port, Method::GET, path, None).await;
+        assert_eq!(body, unknown_deployment(Value::Null));
+        drop(elsewhere);
+
+        let off = spawn_real_server_in_root(root.join("off"), false, "0.7.14", None, None).await;
+        let (st, body) = api_req(off.port, Method::GET, path, None).await;
+        assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        assert_eq!(body["error"]["code"], "capability_unavailable");
+        assert_eq!(body["error"]["capability"], "updates.server_deployment");
+        let (_, updates) = api_req(off.port, Method::GET, "/api/updates", None).await;
+        assert!(!keys_when_on.is_empty());
+        assert_eq!(keys_when_on, update_keys(&updates));
+        drop(off);
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[tokio::test]

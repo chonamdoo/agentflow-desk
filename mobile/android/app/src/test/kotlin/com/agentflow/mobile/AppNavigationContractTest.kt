@@ -78,7 +78,6 @@ class AppNavigationContractTest {
             AppDestination.QaList,
             AppDestination.QaDetail(afRun = "run_91c4", requestId = "req-1", attempt = 2, platform = "android"),
             AppDestination.HostModeDetail,
-            AppDestination.StopHandoff(runId = "run_91c4", exitCode = 75),
             AppDestination.AppUpdates,
         )
         keys.forEach { key ->

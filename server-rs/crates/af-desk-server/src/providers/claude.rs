@@ -24,7 +24,7 @@ use crate::providers::{
     ModelRefreshPolicy, PermissionMapping, ProcessSpec, ProfileDirEnv, ProviderAdapter,
     ProviderDescriptor, ProviderError, QuotaProbe, QuotaRefreshPolicy, ResolvedPermission,
     SetupProbe, SetupSpec, StartupTimeout, StreamDialect, SupportedProvider, TurnLauncher,
-    TurnRequest, TurnSpec, TurnTransport, UsageMode,
+    TurnOutput, TurnRequest, TurnSpec, TurnTransport, VisualDecisionSupport,
 };
 use crate::session_runner::{
     CliUsageSnapshot, ParsedCliOutput, SessionCostSpan, SessionCostTotal, ToolProfile,
@@ -34,6 +34,8 @@ use crate::setup_status::{
     LOGIN_EXPIRY_WARNING_DAYS, SetupCheck, SetupProbeEnv, base_provider_check, elapsed_ms,
     expires_within, fix_cmd, locate_provider_binary, parse_version, run_cli_command,
 };
+use af_protocol::policy::ConfigWriteRoot;
+use af_protocol::providers::{ProviderId, ProviderRegistration};
 
 const FIRST_VERSION_REPORTING_SESSION_COST_TOTAL: &str = "2.1.277";
 
@@ -1056,13 +1058,15 @@ pub use auto_mode_fallback::{
 /// Adapter implementation for the `claude` (Claude Code) provider CLI.
 pub struct ClaudeAdapter;
 
+const REGISTRATION: &ProviderRegistration = ProviderId::Claude.registration();
+
 impl ProviderAdapter for ClaudeAdapter {
     const SKILL_TRANSPORT: super::SkillTransport = super::SkillTransport::StdioConfig;
     const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
-        id: "claude",
-        aliases: &["claude-code"],
+        id: REGISTRATION.id,
+        aliases: REGISTRATION.aliases,
         binary_name: "claude",
-        display_name: "Claude",
+        display_name: REGISTRATION.display_name,
         setup: SetupSpec {
             label: "Claude Code",
             subtitle: "Anthropic 구독 CLI",
@@ -1079,12 +1083,23 @@ impl ProviderAdapter for ClaudeAdapter {
             channel: InstructionChannel::SystemPromptEveryTurn,
             handoff_on_resume: false,
             reports_compaction: true,
+            session_self_read_root_files: &[
+                "CLAUDE.md",
+                ".claude/CLAUDE.md",
+                "CLAUDE.local.md",
+                "AGENTS.md",
+                ".claude/AGENTS.md",
+            ],
+            bot_self_read_root_files: &[],
         },
         models: ModelPolicy {
             refresh: ModelRefreshPolicy::BackgroundStale,
             reasoning_effort: true,
+            visual_decision: VisualDecisionSupport::EveryModel,
         },
         quota_refresh: QuotaRefreshPolicy::NotTracked,
+        limit_scope: REGISTRATION.limit_scope,
+        min_usage_interval_secs: crate::account_auth_runtime::DEFAULT_USAGE_MIN_INTERVAL_SECS,
         cli_sync: Some(CliSyncSpec {
             user_dir: ".claude",
             file_name: "CLAUDE.md",
@@ -1092,8 +1107,10 @@ impl ProviderAdapter for ClaudeAdapter {
         }),
         config_root: Some(ConfigRootSpec {
             dir: ".claude",
+            write_root: ConfigWriteRoot::Claude,
             blocked_files: &[".credentials.json"],
         }),
+        login_store: None,
         account_env: AccountEnvSpec {
             profile_dir: ProfileDirEnv::ClaudeConfigDir,
             subscription_env_removals: super::claude_auth::CLAUDE_SUBSCRIPTION_BLOCKED_ENV_VARS,
@@ -1107,6 +1124,7 @@ impl ProviderAdapter for ClaudeAdapter {
         },
         turn: TurnSpec {
             startup_timeout: StartupTimeout::Standard,
+            output: TurnOutput::Stream(StreamDialect::ClaudeStreamJson),
         },
         capabilities: Capabilities {
             room_routing: BotRouting::DeskMcpTools,
@@ -1117,12 +1135,19 @@ impl ProviderAdapter for ClaudeAdapter {
             text_only_one_shot: true,
             supports_isolated_bot_resume: false,
             read_only: crate::providers::ReadOnlySupport::Native,
-            usage_mode: UsageMode::PerTurnDelta,
+            usage_mode: REGISTRATION.usage_mode,
+            usage_tokens: REGISTRATION.usage_tokens,
             live_todo_stream: crate::providers::StructuredProgressSupport::Supported,
             live_subagent_stream: crate::providers::StructuredProgressSupport::Supported,
+            live_tool_approval: true,
+            interactive_question: true,
+            subagent_stop: true,
+            history_hide: false,
+            hooks: true,
+            skill_switches: true,
         },
         cli_update: CliUpdateSpec {
-            managed_local_cli: true,
+            managed_local_cli: REGISTRATION.managed_local_cli,
             latest_version_check: true,
             opt_in_auto_update: false,
             update_argv: &["update"],
