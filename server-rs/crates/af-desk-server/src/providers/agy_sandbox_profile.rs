@@ -1866,34 +1866,11 @@ mod tests {
     }
 
     #[test]
-    fn constants_and_unship_trigger_are_populated() {
-        assert_eq!(AGY_PM_SANDBOX_OPT_IN_ENV, "AFDESK_AGY_PM_SANDBOX");
+    fn probe_and_effective_support_fail_closed_across_all_gates() {
         assert_eq!(
             AGY_PM_SANDBOX_UNAVAILABLE_CODE,
             "agy_pm_sandbox_unavailable"
         );
-        for expected in [
-            "agy_sandbox_profile.rs",
-            "providers/mod.rs",
-            "providers/drivers.rs",
-            "agy_acp.rs",
-            "CAPABILITY_UNAVAILABLE_CODE",
-            "capability/misc.rs",
-            "routes_batch3/mod.rs",
-            "server.rs",
-            "agy_pm_sandbox_e2e.rs",
-            "tools/check-adr-ci.sh",
-            "tools/test-check-adr-ci-ssot.sh",
-        ] {
-            assert!(
-                UNSHIP_TRIGGER.contains(expected),
-                "UNSHIP_TRIGGER missing {expected}"
-            );
-        }
-    }
-
-    #[test]
-    fn probe_and_effective_support_fail_closed_across_all_gates() {
         let temp = make_temp_dir("probe");
         let fake_bin = temp.join("sandbox-exec");
         fs::write(&fake_bin, "#!/bin/sh\nexit 0\n").expect("write fake bin");

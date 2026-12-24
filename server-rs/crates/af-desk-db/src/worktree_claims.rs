@@ -30,6 +30,7 @@ const SWEEP_CLEAR_OUT_OF_SCOPE_SQL: &str = "UPDATE sessions \
      WHERE worktree_retire_state = 'pending' \
        AND (worktree_origin <> 'desk_created' \
          OR archived_at IS NULL \
+         OR deleted_at IS NOT NULL \
          OR worktree_removed_at IS NOT NULL \
          OR project_id IS NULL \
          OR TRIM(COALESCE(project_id, '')) = '' \
@@ -39,6 +40,7 @@ const SWEEP_CLEAR_OUT_OF_SCOPE_SQL: &str = "UPDATE sessions \
 const SWEEP_PENDING_PROBE_SQL: &str = "SELECT 1 FROM sessions \
      WHERE worktree_origin = 'desk_created' \
        AND archived_at IS NOT NULL \
+       AND deleted_at IS NULL \
        AND worktree_removed_at IS NULL \
        AND worktree_retire_state = 'pending' \
      LIMIT 1";
@@ -47,6 +49,7 @@ const SWEEP_ADMIT_SQL: &str = "UPDATE sessions AS s \
      WHERE worktree_retire_state = 'idle' \
        AND worktree_origin = 'desk_created' \
        AND archived_at IS NOT NULL \
+       AND deleted_at IS NULL \
        AND worktree_removed_at IS NULL \
        AND project_id IS NOT NULL \
        AND TRIM(COALESCE(project_id, '')) <> '' \
@@ -64,6 +67,7 @@ const SWEEP_PENDING_PAGE_SQL: &str = "SELECT id, project_id, worktree_path, upda
      FROM sessions \
      WHERE worktree_origin = 'desk_created' \
        AND archived_at IS NOT NULL \
+       AND deleted_at IS NULL \
        AND worktree_removed_at IS NULL \
        AND worktree_retire_state = 'pending' \
        AND project_id IS NOT NULL \
@@ -171,6 +175,29 @@ struct ClaimedSessionRow {
     updated_at: String,
     pr: Option<String>,
 }
+
+type PendingRetirementRow = (
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    String,
+    bool,
+    bool,
+);
+
+type RetirementCandidateRow = (
+    Option<String>,
+    Option<String>,
+    String,
+    String,
+    bool,
+    bool,
+    String,
+    Option<String>,
+    String,
+    Option<String>,
+    bool,
+);
 
 struct ClaimedPath {
     token: u64,
@@ -402,6 +429,18 @@ fn ensure_ttl_eligible(
     Ok(())
 }
 
+type ClaimedSessionColumns = (
+    Option<String>,
+    Option<String>,
+    String,
+    String,
+    bool,
+    bool,
+    Option<String>,
+    String,
+    Option<String>,
+);
+
 fn claimed_session_row_on_conn(
     conn: &Connection,
     claim: &WorktreeRetirementClaim,
@@ -415,17 +454,7 @@ fn claimed_session_row_on_conn(
             "Worktree retirement claim is no longer active",
         ));
     }
-    let row: Option<(
-        Option<String>,
-        Option<String>,
-        String,
-        String,
-        bool,
-        bool,
-        Option<String>,
-        String,
-        Option<String>,
-    )> = conn
+    let row: Option<ClaimedSessionColumns> = conn
         .query_row(
             "SELECT worktree_path, project_id, worktree_origin, worktree_retire_state, \
              worktree_removed_at IS NOT NULL, archived_at IS NOT NULL, af_run, updated_at, pr \
@@ -592,16 +621,26 @@ pub(crate) fn ensure_session_worktree_available_on_conn(
     ensure_paths_not_retiring(&paths)
 }
 
+pub(crate) struct SessionWorktreeBinding<'a> {
+    pub(crate) session_id: &'a str,
+    pub(crate) project_id: Option<&'a str>,
+    pub(crate) requested_worktree: Option<&'a str>,
+    pub(crate) path: &'a str,
+}
+
 pub(crate) fn record_worktree_identity_on_conn(
     conn: &Connection,
-    session_id: &str,
-    project_id: Option<&str>,
-    requested_worktree: Option<&str>,
-    path: &str,
+    binding: &SessionWorktreeBinding<'_>,
     forked_from: Option<&str>,
     now: &str,
     created: Option<&CreatedWorktree>,
 ) -> Result<(WorktreeOrigin, Option<String>), DbError> {
+    let &SessionWorktreeBinding {
+        session_id,
+        project_id,
+        requested_worktree,
+        path,
+    } = binding;
     if let Some(proof) = created {
         if session_id.starts_with(AF_SESSION_ID_PREFIX) {
             return Err(conflict(
@@ -944,14 +983,7 @@ impl DeskDb {
             });
         }
         self.with_write_tx(|tx| {
-            let row: Option<(
-                Option<String>,
-                Option<String>,
-                Option<String>,
-                String,
-                bool,
-                bool,
-            )> = tx
+            let row: Option<PendingRetirementRow> = tx
                 .query_row(
                     "SELECT project_id, worktree_path, af_run, worktree_origin, \
                      archived_at IS NOT NULL, worktree_removed_at IS NOT NULL \
@@ -1028,19 +1060,7 @@ impl DeskDb {
             canonical,
         };
         let mut claim = self.with_write_tx(|tx| {
-            let row: Option<(
-                Option<String>,
-                Option<String>,
-                String,
-                String,
-                bool,
-                bool,
-                String,
-                Option<String>,
-                String,
-                Option<String>,
-                bool,
-            )> = tx
+            let row: Option<RetirementCandidateRow> = tx
                 .query_row(
                     &format!(
                         "SELECT worktree_path, project_id, worktree_origin, worktree_retire_state, \
@@ -1688,17 +1708,14 @@ mod tests {
         fn insert_legacy_session(
             &self,
             id: &str,
-            project_id: Option<&str>,
             worktree_path: Option<&str>,
-            origin: &str,
-            retire_state: &str,
+            (origin, retire_state): (&str, &str),
             archived: bool,
             updated_at: &str,
             pr: Option<&str>,
         ) {
-            if let Some(pid) = project_id {
-                self.ensure_project(pid);
-            }
+            let project_id = "proj-a";
+            self.ensure_project(project_id);
             let archived_at = archived.then_some(updated_at);
             let status = if archived { "archived" } else { "idle" };
             let cwd = worktree_path.unwrap_or("/tmp");
@@ -2679,30 +2696,24 @@ mod tests {
         for i in 0..200 {
             fixture.insert_legacy_session(
                 &format!("ext-{i:03}"),
-                Some("proj-a"),
                 Some(&format!("/tmp/ext-{i}")),
-                "external",
-                "idle",
+                ("external", "idle"),
                 true,
                 "2026-01-01T00:00:00Z",
                 None,
             );
             fixture.insert_legacy_session(
                 &format!("unk-{i:03}"),
-                Some("proj-a"),
                 Some(&format!("/tmp/unk-{i}")),
-                "unknown",
-                "idle",
+                ("unknown", "idle"),
                 true,
                 "2026-01-01T00:00:00Z",
                 None,
             );
             fixture.insert_legacy_session(
                 &format!("live-{i:03}"),
-                Some("proj-a"),
                 Some(&format!("/tmp/live-{i}")),
-                "desk_created",
-                "idle",
+                ("desk_created", "idle"),
                 false,
                 "2026-01-01T00:00:00Z",
                 None,
@@ -2710,30 +2721,24 @@ mod tests {
         }
         fixture.insert_legacy_session(
             "miss-001",
-            Some("proj-a"),
             Some("/tmp/miss-1"),
-            "desk_created",
-            "missing",
+            ("desk_created", "missing"),
             true,
             "2026-01-01T00:00:00Z",
             None,
         );
         fixture.insert_legacy_session(
             "repl-001",
-            Some("proj-a"),
             Some("/tmp/repl-1"),
-            "desk_created",
-            "replaced",
+            ("desk_created", "replaced"),
             true,
             "2026-01-01T00:00:00Z",
             None,
         );
         fixture.insert_legacy_session(
             "target-ok",
-            Some("proj-a"),
             Some("/tmp/target-ok"),
-            "desk_created",
-            "idle",
+            ("desk_created", "idle"),
             true,
             "2026-01-02T00:00:00Z",
             None,
@@ -2753,10 +2758,8 @@ mod tests {
         for i in 0..205 {
             fixture.insert_legacy_session(
                 &format!("pr-{i:03}"),
-                Some("proj-a"),
                 Some(&format!("/tmp/pr-{i}")),
-                "desk_created",
-                "idle",
+                ("desk_created", "idle"),
                 true,
                 "2026-01-01T00:00:00Z",
                 Some(r#"{"state":"open"}"#),
@@ -2764,10 +2767,8 @@ mod tests {
         }
         fixture.insert_legacy_session(
             "eligible-after-pr",
-            Some("proj-a"),
             Some("/tmp/eligible"),
-            "desk_created",
-            "idle",
+            ("desk_created", "idle"),
             true,
             "2026-01-02T00:00:00Z",
             Some(r#"{"state":"merged"}"#),
@@ -2939,20 +2940,16 @@ mod tests {
         for i in 0..201 {
             fixture.insert_legacy_session(
                 &format!("open-pr-{i:03}"),
-                Some("proj-a"),
                 Some(&format!("/tmp/open-pr-{i}")),
-                "desk_created",
-                "idle",
+                ("desk_created", "idle"),
                 true,
                 "2026-01-01T00:00:00Z",
                 Some(r#"{"state":"open"}"#),
             );
             fixture.insert_legacy_session(
                 &format!("refused-{i:03}"),
-                Some("proj-a"),
                 Some(&format!("/tmp/refused-{i}")),
-                "desk_created",
-                "idle",
+                ("desk_created", "idle"),
                 true,
                 "2026-01-01T00:00:00Z",
                 None,
@@ -2960,10 +2957,8 @@ mod tests {
         }
         fixture.insert_legacy_session(
             "target-after-all",
-            Some("proj-a"),
             Some("/tmp/target-after-all"),
-            "desk_created",
-            "idle",
+            ("desk_created", "idle"),
             true,
             "2026-01-01T00:00:00Z",
             None,
@@ -3229,10 +3224,8 @@ mod tests {
         for id in ["drop-proj", "drop-wt", "set-af"] {
             fixture.insert_legacy_session(
                 id,
-                Some("proj-a"),
                 Some(&format!("/tmp/{id}")),
-                "desk_created",
-                "idle",
+                ("desk_created", "idle"),
                 true,
                 "2026-01-01T00:00:00Z",
                 None,
@@ -3240,10 +3233,8 @@ mod tests {
         }
         fixture.insert_legacy_session(
             "eligible-next",
-            Some("proj-a"),
             Some("/tmp/eligible-next"),
-            "desk_created",
-            "idle",
+            ("desk_created", "idle"),
             true,
             "2026-01-02T00:00:00Z",
             None,
@@ -3438,10 +3429,8 @@ mod tests {
         let id = "missing-no-fp";
         fixture.insert_legacy_session(
             id,
-            Some("proj-a"),
             Some(&fixture.root.join("gone").display().to_string()),
-            "external",
-            "idle",
+            ("external", "idle"),
             true,
             "2026-01-01T00:00:00Z",
             None,

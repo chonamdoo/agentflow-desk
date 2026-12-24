@@ -60,11 +60,12 @@ class AndroidParityRepositoriesTest {
                     .setResponseCode(403)
                     .setBody("""{"error":{"code":"owner_approval_required","message":"desktop only"}}"""),
             )
-            val res = h.botRepo.updateTone(h.host, "b1", "tone.md", "hi")
+            val res = h.botRepo.updateTone(h.host, "bot 1", "tone.md", "hi")
             assertTrue(res.isFailure)
             val err = res.exceptionOrNull() as ParityFailureException
             assertEquals("owner_approval_required", err.code)
             assertEquals(403, err.httpStatus)
+            assertEquals("/api/bots/bot%201/tone", server.takeRequest().path)
 
             server.enqueue(
                 MockResponse()

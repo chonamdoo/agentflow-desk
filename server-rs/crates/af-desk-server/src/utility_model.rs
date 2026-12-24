@@ -845,13 +845,13 @@ fn update_automatic_session_title(
     let updated = db.with_write_tx(|tx| {
         let rows = match first_line_title {
             Some(current) => tx.execute(
-                "UPDATE sessions SET title = ?1 WHERE id = ?2 AND title = ?3",
+                "UPDATE sessions SET title = ?1 WHERE id = ?2 AND title = ?3 AND deleted_at IS NULL",
                 [candidate, session_id, current],
             )?,
             None => tx.execute(
                 "UPDATE sessions
                  SET title = ?1
-                 WHERE id = ?2
+                 WHERE id = ?2 AND deleted_at IS NULL
                    AND (title IS NULL OR TRIM(title) = '' OR LOWER(TRIM(title)) IN ('new session', 'untitled', 'untitled session') OR TRIM(title) IN ('새 세션', '제목 없음'))",
                 [candidate, session_id],
             )?,
@@ -1590,6 +1590,32 @@ mod tests {
             p
         };
         assert!(!cwd_path.exists());
+    }
+
+    #[test]
+    fn late_automatic_title_is_not_written_to_a_deleted_session() {
+        let db = DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
+            .expect("mem db");
+        let (sess, _) = db
+            .create_session(
+                &json!({ "provider": "claude", "startedBy": { "kind": "user" } }),
+                af_desk_db::UsageInitiatorKind::Owner,
+            )
+            .expect("create sess");
+        assert_eq!(sess.title, None);
+        db.delete_session(&sess.id, |_| None).expect("delete sess");
+
+        assert!(!update_automatic_session_title(&db, &sess.id, None, "Late Title").unwrap());
+        let title: Option<String> = db
+            .with_write_tx(|tx| {
+                Ok(tx.query_row(
+                    "SELECT title FROM sessions WHERE id = ?1",
+                    [sess.id.as_str()],
+                    |row| row.get(0),
+                )?)
+            })
+            .expect("read title");
+        assert_eq!(title, None);
     }
 
     #[tokio::test]

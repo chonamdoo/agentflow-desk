@@ -937,10 +937,15 @@ fn factory_digest_notice_body(digest: &Value) -> String {
         lines.extend(
             entries
                 .iter()
+                .rev()
                 .take(DIGEST_TITLES_PER_GROUP)
                 .filter_map(|entry| entry["title"].as_str())
                 .map(|title| format!("- {label}: {}", title.replace(['\r', '\n'], " "))),
         );
+        let hidden = entries.len().saturating_sub(DIGEST_TITLES_PER_GROUP);
+        if hidden > 0 {
+            lines.push(format!("- {label}: 외 {hidden}건"));
+        }
     }
     lines.join("\n")
 }
@@ -1162,6 +1167,15 @@ impl DeskDb {
                     "UPDATE projects SET kill_switch = ?1, updated_at = ?2 WHERE id = ?3",
                     params![i64::from(active), now, pid],
                 )?;
+                if active {
+                    crate::completion_checks::record_stop_for_project_on_conn(
+                        tx,
+                        &pid,
+                        crate::completion_checks::STOP_PROJECT_PAUSED,
+                        Some(crate::completion_checks::STOP_PROJECT_PAUSED),
+                        &now,
+                    )?;
+                }
                 let existing_loop: Option<String> = tx
                     .query_row(
                         "SELECT loop FROM factory_loops WHERE project_id = ?1",
@@ -2680,15 +2694,17 @@ impl DeskDb {
         let day = body
             .get("day")
             .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-            .map(ToString::to_string)
-            .unwrap_or_else(|| Local::now().format("%Y-%m-%d").to_string());
+            .and_then(|s| chrono::NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d").ok())
+            .unwrap_or_else(|| Local::now().date_naive())
+            .format("%Y-%m-%d")
+            .to_string();
         let body_clone = body.clone();
 
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
                 let mut stmt = tx.prepare(
-                    "SELECT id, stage, work_key, item FROM factory_items WHERE project_id = ?1",
+                    "SELECT id, stage, work_key, item FROM factory_items WHERE project_id = ?1 \
+                     ORDER BY created_at, id",
                 )?;
                 let rows = stmt
                     .query_map([&pid], |r| {
@@ -2742,7 +2758,7 @@ impl DeskDb {
                 if let (Some(dst), Some(src)) = (digest_val.as_object_mut(), body_clone.as_object())
                 {
                     for (k, v) in src {
-                        if k != "id" && k != "projectId" {
+                        if k != "id" && k != "projectId" && k != "day" {
                             dst.insert(k.clone(), v.clone());
                         }
                     }

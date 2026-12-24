@@ -18,6 +18,8 @@ use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
 
+#[path = "support/pm_workflow_plan.rs"]
+mod workflow_plan;
 #[path = "support/pm_workflow_start.rs"]
 mod workflow_start;
 
@@ -35,6 +37,8 @@ const RECORDING_PROVIDER: &str = r#"#!__PY__
 import json, os, sys, threading, time, urllib.request
 log = "__LOG__"
 argv = sys.argv[1:]
+if "-p" in argv and "--input-format" not in argv and "--" not in argv and all(a.startswith("--") for a in argv[argv.index("-p") + 1:][:1]):
+    argv.insert(argv.index("-p") + 1, (sys.stdin.read() or sys.exit('fake cli: empty input')))
 servers = {}
 def emit(obj):
     print(json.dumps(obj), flush=True)
@@ -116,7 +120,7 @@ for i, arg in enumerate(argv):
     if arg in ("--resume", "resume") and i + 1 < len(argv):
         resume_sid = argv[i + 1]
         break
-stdin_prompt = sys.stdin.read() if "acp" not in argv and "exec" in argv and "-" in argv else ""
+stdin_prompt = (sys.stdin.read() or sys.exit('fake cli: empty input')) if "acp" not in argv and "exec" in argv and "-" in argv else ""
 record = {
     "argv": argv,
     "servers": sorted(servers),
@@ -1739,11 +1743,14 @@ async fn check_stage4_approval(provider: &str) {
         .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{err}");
     assert_eq!(err["error"]["code"], "plan_not_found", "{err}");
+    let elsewhere = fx
+        .create_project("Elsewhere", &fx.make_repo("elsewhere"))
+        .await;
     let (status, pair) = fx
         .api(
             Method::POST,
             "/api/network/mobile-pair",
-            Some(json!({"allowLoopback":true,"scope":"mobile:standard"})),
+            Some(json!({"allowLoopback":true,"scope":"mobile:standard","projectIds":[elsewhere]})),
         )
         .await;
     assert_eq!(status, StatusCode::OK);
@@ -1758,8 +1765,8 @@ async fn check_stage4_approval(provider: &str) {
         )
         .await
         .unwrap();
-    assert_eq!(status, StatusCode::FORBIDDEN, "{denial}");
-    assert_eq!(denial["error"]["code"], "owner_required", "{denial}");
+    assert_eq!(status, StatusCode::NOT_FOUND, "{denial}");
+    assert_eq!(denial["error"]["code"], "project_not_found", "{denial}");
     assert!(fx.af_start_lines().is_empty());
     let (first, second) = tokio::join!(
         fx.api(Method::POST, &path, Some(body.clone())),

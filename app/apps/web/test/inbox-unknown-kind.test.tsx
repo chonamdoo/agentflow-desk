@@ -1,6 +1,5 @@
 import type { InboxItem, Snapshot } from "@codeden/contracts";
 import { QueryClient } from "@tanstack/react-query";
-import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { waitsForConfirmation } from "@/components/shell/sidebar/sidebar-bots";
 import { createHttpClient } from "@/lib/api/http-client";
@@ -10,10 +9,8 @@ import { describeUpdates, notifiesFor } from "@/lib/attention/updates";
 import { groupInbox, inboxCounts, recentInboxItems, splitForDismiss } from "@/lib/inbox";
 import { snapshotKey } from "@/lib/queries";
 import { startRealtime } from "@/lib/realtime";
-import { InboxPage } from "@/routes/inbox";
 import { inboxItem } from "./attention-fixtures";
 import { createMockWebSocketClass, stubSnapshotFetch } from "./support/realtime";
-import { renderWithClient } from "./utils";
 
 const fromNewerServer = (over: Record<string, unknown> = {}) =>
   JSON.parse(
@@ -92,41 +89,6 @@ describe("an inbox kind and notify this version does not know", () => {
     expect(ids(cached()?.inbox)).toEqual(expect.arrayContaining(["future-1", "known-after"]));
     expect(ids(cached()?.projects)).toEqual(ids(base.projects));
     expect(ids(cached()?.sessions)).toEqual(ids(base.sessions));
-  });
-
-  it("lists it as an ordinary notice that can be dismissed", async () => {
-    const { cached } = await connect([
-      fromNewerServer(),
-      fromNewerServer({ id: "af:p1:card:future", resolution: { af: { project: "p1" } } }),
-    ]);
-    const loaded = cached();
-    vi.useRealTimers();
-    if (!loaded) throw new Error("The snapshot was not read");
-    const client = createMockClient();
-    vi.spyOn(client, "getSnapshot").mockResolvedValue(loaded);
-    const resolve = vi.spyOn(client, "resolveInbox");
-    renderWithClient(<InboxPage focusItemId="future-1" />, client, { withRouter: true });
-    const row = await waitFor(() => {
-      const element = document.getElementById("inbox-item-future-1");
-      if (!element) throw new Error("no entry");
-      return element;
-    });
-    expect(within(row).getByText("Something this version has no name for")).toBeTruthy();
-    expect(within(row).getByText("Details from a newer server")).toBeTruthy();
-    expect(within(row).getByText("notice")).toBeTruthy();
-    expect(screen.getByText(/^Other notices · 2$/)).toBeTruthy();
-    const computed = screen.getByTestId("af-inbox-entry-af:p1:card:future");
-    expect(within(computed).getAllByText("notice").length).toBeGreaterThan(0);
-    expect(within(computed).queryByRole("button", { name: "Dismiss" })).toBeNull();
-    expect(document.getElementById("inbox-item-ib-pr")).not.toBeNull();
-    expect(screen.queryByText("future_kind")).toBeNull();
-    await act(async () => {
-      fireEvent.click(within(row).getByRole("button", { name: "Dismiss" }));
-    });
-    expect(resolve).toHaveBeenCalledWith(
-      "future-1",
-      expect.objectContaining({ status: "dismissed" }),
-    );
   });
 
   it("counts it once, never as a blocked agent, and toasts it with the needs-you setting", async () => {

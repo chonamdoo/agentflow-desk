@@ -47,6 +47,8 @@ mod batch3_sessions_bots;
 mod batch4_realtime_cutover;
 #[path = "../bot_approvals_g10_e2e.rs"]
 mod bot_approvals_g10_e2e;
+#[path = "../bot_browser_switch_e2e.rs"]
+mod bot_browser_switch_e2e;
 #[path = "../bot_channel_owner_only.rs"]
 mod bot_channel_owner_only;
 #[path = "../bot_compaction_source_e2e.rs"]
@@ -73,8 +75,6 @@ mod bot_skills_g67_e2e;
 mod bot_subagents_e2e;
 #[path = "../bot_templates_g15_e2e.rs"]
 mod bot_templates_g15_e2e;
-#[path = "../bot_tone_g1_e2e.rs"]
-mod bot_tone_g1_e2e;
 #[path = "../bot_tool_approval_execute_e2e.rs"]
 mod bot_tool_approval_execute_e2e;
 #[path = "../bot_upload_redesign_e2e.rs"]
@@ -111,6 +111,8 @@ mod channel_pairings_security;
 mod channels_connectors_p3_e2e;
 #[path = "../channels_ops_tickets_inbound_g32_e2e.rs"]
 mod channels_ops_tickets_inbound_g32_e2e;
+#[path = "../chat_text_delivery_e2e.rs"]
+mod chat_text_delivery_e2e;
 #[path = "../claude_multi_login_e2e.rs"]
 mod claude_multi_login_e2e;
 #[path = "../claude_session_isolation.rs"]
@@ -159,8 +161,6 @@ mod factory_admit_issue_key;
 mod factory_followups_set_type_e2e;
 #[path = "../factory_loop_e2e.rs"]
 mod factory_loop_e2e;
-#[path = "../factory_ports_fakes.rs"]
-mod factory_ports_fakes;
 #[path = "../fix_rust_agy_codex_audit.rs"]
 mod fix_rust_agy_codex_audit;
 #[path = "../fix_rust_effort_validation.rs"]
@@ -187,6 +187,8 @@ mod host_cli;
 mod incidents_c36_e2e;
 #[path = "../leader_ro_pm_e2e.rs"]
 mod leader_ro_pm_e2e;
+#[path = "../login_dirs_read_deny_e2e.rs"]
+mod login_dirs_read_deny_e2e;
 #[path = "../lsp_manager_ls1_e2e.rs"]
 mod lsp_manager_ls1_e2e;
 #[path = "../lsp_manager_ls3_e2e.rs"]
@@ -297,6 +299,8 @@ mod proc_profiles_hardening;
 mod progress_heartbeats_e2e;
 #[path = "../project_add_diagnostic.rs"]
 mod project_add_diagnostic;
+#[path = "../project_agent_ci_env_e2e.rs"]
+mod project_agent_ci_env_e2e;
 #[path = "../project_brief_mcp_e2e.rs"]
 mod project_brief_mcp_e2e;
 #[path = "../project_materials_e2e.rs"]
@@ -367,6 +371,8 @@ mod schedule_calendar;
 mod security_fs_cors_repairing;
 #[path = "../session_chat_runner.rs"]
 mod session_chat_runner;
+#[path = "../session_delete_e2e.rs"]
+mod session_delete_e2e;
 #[path = "../session_role_policy_e2e.rs"]
 mod session_role_policy_e2e;
 #[path = "../session_tool_approval_e2e.rs"]

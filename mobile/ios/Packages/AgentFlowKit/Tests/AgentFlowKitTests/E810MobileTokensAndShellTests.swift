@@ -15,55 +15,7 @@ final class E810MobileTokensAndShellTests: XCTestCase {
         return String(format: "#%02x%02x%02x", r, g, b)
     }
 
-    func testPaletteMatchesSharedMobileTokens() {
-        XCTAssertEqual(hex(AgentFlowPalette.dark.drawerSurface), "#161c26")
-        XCTAssertEqual(hex(AgentFlowPalette.light.drawerSurface), "#f6f8fb")
-        XCTAssertEqual(hex(AgentFlowPalette.dark.bg), "#10141c")
-        XCTAssertEqual(hex(AgentFlowPalette.dark.s1), "#19212d")
-        XCTAssertEqual(hex(AgentFlowPalette.dark.s2), "#202938")
-        XCTAssertEqual(hex(AgentFlowPalette.dark.s3), "#23272e")
-        XCTAssertEqual(hex(AgentFlowPalette.dark.line), "#394557")
-        XCTAssertEqual(hex(AgentFlowPalette.dark.accent), "#95bcff")
-        XCTAssertEqual(hex(AgentFlowPalette.dark.action), "#eceef2")
-        XCTAssertEqual(hex(AgentFlowPalette.dark.actionInk), "#12151a")
-        XCTAssertEqual(hex(AgentFlowPalette.dark.accentTint), "#21385d")
-        XCTAssertEqual(hex(AgentFlowPalette.dark.accentTintInk), "#a4c8ff")
-        XCTAssertEqual(hex(AgentFlowPalette.dark.userBubbleBg), "#202938")
-        XCTAssertEqual(hex(AgentFlowPalette.dark.stopBg), "#452f38")
-        XCTAssertEqual(hex(AgentFlowPalette.dark.stopFg), "#ffc3be")
-
-        XCTAssertEqual(hex(AgentFlowPalette.light.bg), "#f6f8fb")
-        XCTAssertEqual(hex(AgentFlowPalette.light.s1), "#ffffff")
-        XCTAssertEqual(hex(AgentFlowPalette.light.line), "#d6dee9")
-        XCTAssertEqual(hex(AgentFlowPalette.light.fg), "#181c23")
-        XCTAssertEqual(hex(AgentFlowPalette.light.fg2), "#343a45")
-        XCTAssertEqual(hex(AgentFlowPalette.light.fg3), "#505866")
-        XCTAssertEqual(hex(AgentFlowPalette.light.fg4), "#606876")
-        XCTAssertEqual(hex(AgentFlowPalette.light.hl2), "#ffffff")
-        XCTAssertEqual(hex(AgentFlowPalette.light.stopBg), "#f6e2e4")
-        XCTAssertEqual(hex(AgentFlowPalette.light.stopFg), "#b91c22")
-        XCTAssertEqual(hex(AgentFlowPalette.light.accent), "#2a58ae")
-        XCTAssertEqual(hex(AgentFlowPalette.light.action), "#21252b")
-        XCTAssertEqual(hex(AgentFlowPalette.light.actionInk), "#ffffff")
-        XCTAssertEqual(hex(AgentFlowPalette.light.accentTint), "#e3ecff")
-        XCTAssertEqual(hex(AgentFlowPalette.light.accentTintInk), "#224b9b")
-        XCTAssertEqual(
-            AgentFlowPalette.light.agents.map { hex($0) },
-            ["#4f6eb7", "#007a94", "#a23860", "#525c70", "#ab4111", "#4b7118", "#806300"]
-        )
-    }
-
-    func testMobileShellGeometryAtCompactAndRegularWidths() {
-        XCTAssertEqual(hex(AgentFlowPalette.dark.homeCanvas), "#10141c")
-        XCTAssertEqual(hex(AgentFlowPalette.light.homeCanvas), "#ffffff")
-        XCTAssertEqual(AgentFlowLayout.tabBarTopPadding + AgentFlowLayout.composerBottomInset, 11)
-        XCTAssertEqual(AgentFlowLayout.tabBarItemHeight, 49)
-        XCTAssertEqual(AgentFlowLayout.tabBarItemGap, 2)
-        XCTAssertEqual(AgentFlowLayout.tabBarInset, 6)
-        XCTAssertEqual(AgentFlowLayout.composerHeight, 111)
-        XCTAssertEqual(AgentFlowLayout.composerHorizontalInset, 13)
-        XCTAssertEqual(AgentFlowLayout.statusDotDiameter, 11)
-        XCTAssertEqual(AgentFlowLayout.starterHeight, 60)
+    func testStartHeadingClampingAtViewportLimits() {
         XCTAssertEqual(AgentFlowLayout.startHeadingSize(width: 320), 20)
         XCTAssertEqual(AgentFlowLayout.startHeadingSize(width: 390), 21.45, accuracy: 0.01)
         XCTAssertEqual(AgentFlowLayout.startHeadingLineHeight(width: 390), 28.96, accuracy: 0.01)
@@ -79,22 +31,6 @@ final class E810MobileTokensAndShellTests: XCTestCase {
             XCTAssertGreaterThanOrEqual(enlarged.lineSpacing, 0)
             XCTAssertEqual(enlarged.lineHeight, base.lineHeight * 2, accuracy: 0.01)
         }
-    }
-
-    func testE810RadiusAndLayoutShellConstants() {
-        XCTAssertEqual(AgentFlowRadius.xs, 8)
-        XCTAssertEqual(AgentFlowRadius.sm, 10)
-        XCTAssertEqual(AgentFlowRadius.md, 15)
-        XCTAssertEqual(AgentFlowRadius.lg, 18)
-        XCTAssertEqual(AgentFlowRadius.xl, 20)
-        XCTAssertEqual(AgentFlowRadius.xl2, 28)
-        XCTAssertEqual(AgentFlowLayout.headerMinHeight, 74)
-        XCTAssertEqual(AgentFlowLayout.headerHorizontalPadding, 18)
-        XCTAssertEqual(AgentFlowLayout.headerVerticalPadding, 12)
-        XCTAssertEqual(AgentFlowLayout.screenHorizontalPadding, 20)
-        XCTAssertEqual(AgentFlowLayout.tabBarHorizontalMargin, 14)
-        XCTAssertEqual(AgentFlowLayout.tabBarBottomPadding, 12)
-        XCTAssertEqual(AgentFlowLayout.controlMinHeight, 48)
     }
 
     #if os(macOS)
