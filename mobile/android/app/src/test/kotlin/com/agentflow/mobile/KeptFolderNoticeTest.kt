@@ -20,6 +20,7 @@ import com.agentflow.mobile.core.model.RegisteredProject
 import com.agentflow.mobile.core.model.TailscaleTransportKind
 import com.agentflow.mobile.domain.repository.ImageEngine
 import com.agentflow.mobile.domain.repository.KeptFolder
+import com.agentflow.mobile.domain.repository.OpenTasksChoice
 import com.agentflow.mobile.domain.repository.ProjectQuery
 import com.agentflow.mobile.domain.repository.ProjectRecord
 import com.agentflow.mobile.domain.repository.SessionArchive
@@ -174,7 +175,7 @@ class KeptFolderNoticeTest {
 
     private class Desk(private val folder: KeptFolder) : TestWorkspace {
         val archived = mutableListOf<String>()
-        override suspend fun archiveSession(host: HostProfile, session: String): Result<SessionArchive> {
+        override suspend fun archiveSession(host: HostProfile, session: String, openTasks: OpenTasksChoice?): Result<SessionArchive> {
             archived += session
             return Result.success(SessionArchive(session, folder))
         }

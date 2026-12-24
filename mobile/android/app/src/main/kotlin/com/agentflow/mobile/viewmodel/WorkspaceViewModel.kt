@@ -86,7 +86,7 @@ class WorkspaceViewModel @Inject constructor(
     suspend fun apply(host: HostProfile, change: WorkspaceEdit, onArchived: (SessionArchive) -> Unit = {}): Result<String> =
         exclusively {
             if (change is WorkspaceEdit.Archive && !change.restore) {
-                repository.archiveSession(host, change.session).onSuccess(onArchived).map { it.session }
+                repository.archiveSession(host, change.session, change.openTasks).onSuccess(onArchived).map { it.session }
             } else {
                 repository.edit(host, change)
             }

@@ -98,6 +98,10 @@ class WorkspaceRepository @Inject constructor(
         throw Rejected(refusal?.message?.takeIf { it.isNotBlank() } ?: "항목이 바뀌었습니다. 목록을 새로 고치세요.")
     }
 
+    private suspend fun requestArchive(binding: HostBinding, session: String, openTasks: OpenTasksChoice?) =
+        api.archiveSession(binding, session, buildJsonObject { if (openTasks == OpenTasksChoice.STOP) put("workTasks", "stop") })
+            .refusingUnstoppedTasks()
+
     private fun <T> Response<T>.refusingUnstoppedTasks(): Response<T> {
         if (code() != 409) return this
         val body = errorBody()?.string().orEmpty()
@@ -287,9 +291,10 @@ class WorkspaceRepository @Inject constructor(
         saved
     }
 
-    override suspend fun archiveSession(host: HostProfile, session: String) = request(host, write = true) { binding ->
-        api.archiveSession(binding, session).value().toSessionArchive()
-    }
+    override suspend fun archiveSession(host: HostProfile, session: String, openTasks: OpenTasksChoice?) =
+        request(host, write = true) { binding ->
+            requestArchive(binding, session, openTasks).value().toSessionArchive()
+        }
 
     override suspend fun edit(host: HostProfile, change: WorkspaceEdit) = request(host, write = true) { binding ->
         when (change) {
@@ -330,8 +335,7 @@ class WorkspaceRepository @Inject constructor(
                 val result = if (change.restore) {
                     api.restoreSession(binding, change.session).explainingRestoreRefusal()
                 } else {
-                    api.archiveSession(binding, change.session, buildJsonObject { if (change.openTasks == OpenTasksChoice.STOP) put("workTasks", "stop") })
-                        .refusingUnstoppedTasks()
+                    requestArchive(binding, change.session, change.openTasks)
                 }
                 result.value().session.id
             }
