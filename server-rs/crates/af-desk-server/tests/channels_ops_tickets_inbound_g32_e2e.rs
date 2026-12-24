@@ -7383,6 +7383,111 @@ async fn auto_receive_turned_off_for_the_whole_server_leaves_the_manual_sync_as_
 }
 
 #[tokio::test]
+async fn connector_list_says_which_telegram_connection_is_receiving() {
+    let fx = ReceiveFixture::start("rx-list").await;
+    let p = fx.h.port();
+    bind_channel_bot(p, "bot-channel", true).await;
+    fx.h.db()
+        .with_conn(|conn| {
+            let changed = conn.execute(
+                "UPDATE desk_flags SET value = json_set(value, '$.harness', 'unseen-provider') \
+                 WHERE key = 'bot_provider_pref:bot-channel'",
+                [],
+            )?;
+            assert_eq!(changed, 1);
+            Ok(())
+        })
+        .expect("set unseen provider");
+    create_channel_bot(p, "bot-nokey", "claude").await;
+    for (id, kind, secrets) in [
+        (
+            "telegram-unbound",
+            "telegram",
+            json!({ "botToken": "222:synthetic" }),
+        ),
+        ("telegram-nokey", "telegram", Value::Null),
+        (
+            "slack-list",
+            "slack",
+            json!({ "botToken": "xoxb-list-synthetic" }),
+        ),
+    ] {
+        let (st, _, saved) = req_json(
+            p,
+            "POST",
+            "/api/connectors",
+            Some(json!({
+                "id": id,
+                "kind": kind,
+                "label": id,
+                "transportMode": "polling",
+                "config": { "apiBaseUrl": "http://connector.test.example" },
+                "secrets": secrets,
+                "persistenceMode": "memory_only",
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{saved}");
+    }
+    let (st, _, bound) = req_json(
+        p,
+        "PUT",
+        "/api/connectors/bots/bot-nokey/bindings/telegram-nokey",
+        Some(json!({ "mode": "send_with_approval" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{bound}");
+
+    let listed = async || {
+        let (st, _, list) = req_json(p, "GET", "/api/connectors", None).await;
+        assert_eq!(st, StatusCode::OK, "{list}");
+        [
+            "telegram",
+            "telegram-unbound",
+            "telegram-nokey",
+            "slack-list",
+        ]
+        .map(|id| {
+            list["connectors"]
+                .as_array()
+                .expect("connectors")
+                .iter()
+                .find(|connector| connector["id"] == id)
+                .and_then(|connector| connector.get("pollingActive"))
+                .cloned()
+                .unwrap_or_else(|| panic!("{id} has no pollingActive: {list}"))
+        })
+    };
+    let channel = async || {
+        let (_, _, list) = req_json(p, "GET", "/api/channels/connectors", None).await;
+        assert_eq!(list["connectors"][0]["connectorId"], "telegram", "{list}");
+        list["connectors"][0]["pollingActive"].clone()
+    };
+    let none = [json!(false), json!(false), json!(false), Value::Null];
+    let one = [json!(true), json!(false), json!(false), Value::Null];
+
+    assert_eq!(listed().await, none, "the whole server is off");
+    assert_eq!(channel().await, false);
+    fx.receive();
+    assert_eq!(listed().await, one);
+    assert_eq!(channel().await, true);
+
+    fx.switch(false).await;
+    assert_eq!(listed().await, none, "the switch is off");
+    assert_eq!(channel().await, false);
+    fx.switch(true).await;
+    assert_eq!(listed().await, one);
+
+    set_telegram_state(&fx.h.db(), "paused");
+    assert_eq!(listed().await, none, "the connector is paused");
+    assert_eq!(channel().await, false);
+    set_telegram_state(&fx.h.db(), "connected");
+    assert_eq!(listed().await, one);
+    assert_eq!(channel().await, true);
+    fx.finish().await;
+}
+
+#[tokio::test]
 async fn auto_receive_shows_why_a_text_is_waiting_until_it_is_taken() {
     let fx = ReceiveFixture::start("rx-waiting").await;
     bind_channel_bot(fx.h.port(), "bot-channel", true).await;
