@@ -8,10 +8,22 @@ import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useI18n } from "@/lib/i18n";
 import { useEarlierTurns, useSessionLookup, useTranscript } from "@/lib/queries";
+import { useSideChatTitle } from "@/lib/side-chat";
 import { activeTurn } from "@/lib/transcript/reducer";
+import { useLayoutStore } from "@/stores/layout";
+import { SideChatTellPm } from "./side-chat-tell-pm";
+
+function markOnScreen(node: HTMLDivElement | null) {
+  if (!node) return;
+  useLayoutStore.setState({ sideChatOnScreen: true });
+  return () => {
+    useLayoutStore.setState({ sideChatOnScreen: false });
+  };
+}
 
 export function SideChatPanel({ sessionId, onClose }: { sessionId: string; onClose: () => void }) {
   const { t } = useI18n();
+  const titleOf = useSideChatTitle();
   const { session, loading } = useSessionLookup(sessionId);
   const { transcript, isLoading, error } = useTranscript(sessionId);
   const earlier = useEarlierTurns(sessionId);
@@ -22,7 +34,7 @@ export function SideChatPanel({ sessionId, onClose }: { sessionId: string; onClo
   );
 
   return (
-    <div className="flex h-full flex-col" data-testid="side-chat-panel">
+    <div ref={markOnScreen} className="flex h-full flex-col" data-testid="side-chat-panel">
       <div className="flex items-center gap-2 border-b border-border px-3 py-2">
         <span className="flex size-6 shrink-0 items-center justify-center rounded-md bg-primary/12 text-primary">
           <MessageSquareText className="size-3.5" />
@@ -30,8 +42,8 @@ export function SideChatPanel({ sessionId, onClose }: { sessionId: string; onClo
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-1.5">
             {session && <StatusDot status={session.status} />}
-            <span className="truncate text-[13px] font-medium">
-              {session?.title ?? t("sideChat.title")}
+            <span className="truncate text-[length:var(--t-ui)] font-medium">
+              {titleOf(session)}
             </span>
           </div>
           <div className="flex items-center gap-1.5 text-3xs text-muted-foreground">
@@ -94,6 +106,11 @@ export function SideChatPanel({ sessionId, onClose }: { sessionId: string; onClo
 
       {session && (
         <div className="border-t border-border pt-2">
+          {transcript && !running && (
+            <div className="flex justify-end px-3 empty:hidden">
+              <SideChatTellPm key={session.id} session={session} transcript={transcript} />
+            </div>
+          )}
           <SessionComposer session={session} running={running} allowSideChat={false} compact />
         </div>
       )}

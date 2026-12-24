@@ -38,6 +38,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import com.agentflow.mobile.push.approvalAlertWording
 import kotlinx.coroutines.delay
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -731,7 +732,7 @@ private fun PermissionsStep(
                 }
             }
             Text(
-                "승인이 필요할 때만 보냅니다. 본문은 \"봇 이름: 종류 승인 필요\"로 고정이고 금액·수신자·해시는 들어가지 않습니다.",
+                "${approvalAlertWording()}. 본문은 \"봇 이름: 종류 승인 필요\"로 고정이고 금액·수신자·해시는 들어가지 않습니다.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = tokens.fg2,
             )

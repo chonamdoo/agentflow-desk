@@ -47,8 +47,9 @@ use crate::git_env::git_tokio_command;
 use crate::oncall_repro::is_owner_approval_actor;
 use crate::policy_shadow::{
     TurnProvenance, build_session_autonomy_input, elevation_grant_as_str, elevation_grant_from_str,
-    enforce_provider_policy_with_stop, narrow_elevation_grant, provider_contract_input_on_db,
-    resolve_session_write_targets_on_db, seed_provider_policy_logged,
+    enforce_provider_policy_with_stop, narrow_elevation_grant, precheck_account,
+    provider_contract_input_on_db, resolve_session_write_targets_on_db,
+    seed_provider_policy_logged,
 };
 use crate::providers::SupportedProvider;
 use crate::providers::drivers::reap_held_process_group;
@@ -164,17 +165,19 @@ impl CompletionCheckRuntime {
         chain_id: &str,
         cancel_tx: oneshot::Sender<()>,
         done_rx: oneshot::Receiver<()>,
-    ) {
-        self.active_checks
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(
-                chain_id.to_string(),
-                ActiveCheckHandle {
-                    cancel_tx: Some(cancel_tx),
-                    done_rx: Some(done_rx),
-                },
-            );
+    ) -> bool {
+        let mut active = self.active_checks.lock().unwrap_or_else(|p| p.into_inner());
+        if self.is_shutting_down() {
+            return false;
+        }
+        active.insert(
+            chain_id.to_string(),
+            ActiveCheckHandle {
+                cancel_tx: Some(cancel_tx),
+                done_rx: Some(done_rx),
+            },
+        );
+        true
     }
 
     fn unregister_active_check(&self, chain_id: &str) {
@@ -1154,7 +1157,11 @@ fn evaluate_auto_turn_decision(ctx: PolicyCheckCtx<'_>) -> StartDecision {
         data_dir: ctx.data_dir,
         requested_provider: &ctx.session.provider,
         requested_model: ctx.session.model.as_deref(),
-        requested_account: ctx.session.account_id.as_deref(),
+        requested_account: precheck_account(
+            ctx.db,
+            &ctx.session.provider,
+            ctx.session.account_id.as_deref(),
+        ),
         account_ready: true,
         backup_accounts: Vec::new(),
         write_targets,
@@ -1832,7 +1839,9 @@ async fn run_started_check(
         estop_rx: env.state.subscribe_estop_sweep(),
     };
     let checks = &env.state.completion_checks;
-    checks.register_active_check(&chain.id, cancel_tx, done_rx);
+    if !checks.register_active_check(&chain.id, cancel_tx, done_rx) {
+        return;
+    }
     let end = execute_checks(env, chain, project, cwd, &mut signals).await;
     if !checks.is_shutting_down() {
         match end {
@@ -2221,6 +2230,15 @@ pub fn usage_origin_for_turn_on_conn(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_check_that_arrives_after_shutdown_began_is_not_registered() {
+        let runtime = CompletionCheckRuntime::default();
+        runtime.shutdown().await;
+        let (cancel_tx, _cancel_rx) = oneshot::channel();
+        let (_done_tx, done_rx) = oneshot::channel();
+        assert!(!runtime.register_active_check("chain", cancel_tx, done_rx));
+    }
 
     #[test]
     fn a_long_log_without_a_newline_near_its_end_keeps_its_tail() {

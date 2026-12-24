@@ -983,15 +983,19 @@ pub(crate) fn upsert_completion_check_item_on_conn(
             ],
         )?;
     }
-    let (ev_name, ev_type) = if chain.state == STATE_REPORTED {
-        ("agent.item.completed", "item.completed")
+    let ev_type = if chain.state == STATE_REPORTED {
+        "item.completed"
     } else {
-        ("agent.item.started", "item.started")
+        "item.started"
     };
     append_event_on_conn(
         conn,
         Some(&chain.session_id),
-        ev_name,
+        if chain.state == STATE_REPORTED {
+            "agent.item.completed"
+        } else {
+            "agent.item.started"
+        },
         &json!({
             "type": ev_type,
             "sessionId": chain.session_id,
