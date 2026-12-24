@@ -15,11 +15,16 @@ use serde::Deserialize;
 use serde_json::Value;
 use tokio::process::Command;
 
+use crate::factory::deployment_port::DeploymentPort;
 use crate::factory::ports::{
     GithubPort, IssueSnapshot, IssueState, PortError, PortFuture, PrMergeable, PrSnapshot, PrState,
     RepoRef,
 };
+use crate::factory::revert_port::RevertPort;
 use crate::publish_credential::strip_publish_credential_env;
+
+mod deployments;
+mod revert;
 
 pub const AFDESK_TEST_GH_BIN_ENV: &str = "AFDESK_TEST_GH_BIN";
 
@@ -1649,6 +1654,14 @@ impl GithubPort for GhCli {
             .map(str::to_string);
             parse_commit_runs(&self.run_gh(&args).await?, &clean_sha)
         })
+    }
+
+    fn deployments(&self) -> &dyn DeploymentPort {
+        self
+    }
+
+    fn reverts(&self) -> &dyn RevertPort {
+        self
     }
 }
 

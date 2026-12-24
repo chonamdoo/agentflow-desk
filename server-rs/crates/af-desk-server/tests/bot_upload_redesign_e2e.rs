@@ -525,8 +525,9 @@ done
     let f = Fixture::open_with_discovery(root, false).await;
     let script = f.root.join("fake-cli.sh");
     fs::write(&script,r#"#!/bin/sh
+afm=; case " $* " in *" exec "*" - ") afm=exec ;; " -p "*) afm=p; if [ "$#" -gt 1 ]; then case "$2" in --*) ;; *) afm= ;; esac; fi; for afa in "$@"; do case "$afa" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n "$afm" ]; then afi=$(/bin/cat); if [ -z "$afi" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ "$afm" = p ]; then shift; set -- -p "$afi" "$@"; else afn=$#; for afa in "$@"; do shift; afn=$((afn - 1)); [ "$afn" -eq 0 ] || set -- "$@" "$afa"; done; set -- "$@" "$afi"; fi; fi
 case " $* " in
-    *" --sandbox read-only "*) ;;
+    *' -c sandbox_mode="read-only" '*) ;;
     *) exit 12 ;;
 esac
 while [ "$#" -gt 0 ]; do

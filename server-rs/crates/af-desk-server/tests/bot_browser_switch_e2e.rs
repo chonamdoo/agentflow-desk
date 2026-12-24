@@ -528,6 +528,118 @@ async fn capability_list_that_cannot_be_saved_is_refused_and_changes_nothing() {
 }
 
 #[tokio::test]
+async fn a_stale_screen_cannot_undo_what_another_screen_saved_for_every_provider() {
+    let desk = Desk::start("stale").await;
+    let project = json!({ "projectIds": ["p1"] });
+    let providers = SupportedProvider::ALL
+        .iter()
+        .map(|provider| provider.id())
+        .chain(["never-registered"]);
+    for provider in providers {
+        let bot = desk
+            .create_bot(
+                &format!("stale-{provider}"),
+                json!({ "agentHarness": provider, "capabilities": [read_on(), interact_on()] }),
+            )
+            .await;
+        desk.grant(&bot, "project.read", project.clone()).await;
+        let path = format!("/api/bots/{bot}");
+        let save = async |seen: &Value, wanted: Value| {
+            desk.send(
+                Method::PATCH,
+                &path,
+                Some(json!({
+                    "displayName": "Changed",
+                    "capabilities": wanted,
+                    "expectedCapabilities": seen
+                })),
+            )
+            .await
+        };
+
+        let seen_by_both = desk.detail(&bot).await["capabilities"].clone();
+        let (status, body) = save(&seen_by_both, json!([])).await;
+        assert_eq!(status, StatusCode::OK, "{provider}: {body}");
+        assert_eq!(desk.shown(&bot).await, ["project.read"], "{provider}");
+        desk.send(Method::PATCH, &path, Some(json!({ "displayName": "Kept" })))
+            .await;
+
+        let (status, body) = save(&seen_by_both, json!([read_on()])).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{provider}: {body}");
+        assert_eq!(code(&body), "bot_capabilities_changed", "{provider}");
+        assert_eq!(desk.shown(&bot).await, ["project.read"], "{provider}");
+        assert_eq!(
+            desk.detail(&bot).await["bot"]["displayName"],
+            "Kept",
+            "{provider}"
+        );
+        assert_eq!(
+            desk.open_code(&bot).await,
+            "browser_read_capability_required",
+            "{provider}"
+        );
+
+        let reloaded = desk.detail(&bot).await["capabilities"].clone();
+        desk.grant(&bot, "project.read", json!({ "projectIds": ["p2"] }))
+            .await;
+        let (status, body) = save(&reloaded, json!([read_on()])).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{provider}: {body}");
+
+        let reloaded = desk.detail(&bot).await["capabilities"].clone();
+        let (status, body) = save(&reloaded, json!([read_on()])).await;
+        assert_eq!(status, StatusCode::OK, "{provider}: {body}");
+        assert_eq!(
+            desk.shown(&bot).await,
+            ["browser.read", "project.read"],
+            "{provider}"
+        );
+
+        for unseen in [json!({}), json!({ "expectedCapabilities": null })] {
+            let mut old_app = json!({ "capabilities": [] });
+            for (name, value) in unseen.as_object().expect("fields") {
+                old_app[name] = value.clone();
+            }
+            let (status, body) = desk.send(Method::PATCH, &path, Some(old_app)).await;
+            assert_eq!(status, StatusCode::OK, "{provider}: {body}");
+            assert_eq!(desk.shown(&bot).await, ["project.read"], "{provider}");
+        }
+    }
+    desk.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_malformed_expected_list_is_refused_and_changes_nothing() {
+    let desk = Desk::start("expected").await;
+    let bot = desk
+        .create_bot("expected", json!({ "capabilities": [read_on()] }))
+        .await;
+    let before = desk.stored(&bot).await;
+    let path = format!("/api/bots/{bot}");
+    for body in [
+        json!({ "capabilities": [], "expectedCapabilities": { "browser.read": true } }),
+        json!({ "capabilities": [], "expectedCapabilities": ["browser.read"] }),
+        json!({ "capabilities": [], "expectedCapabilities": [{ "capability": "browser.read" }] }),
+        json!({ "capabilities": [], "expectedCapabilities": [read_on(), read_on()] }),
+        json!({
+            "capabilities": [],
+            "expectedCapabilities": [{ "capability": "browser.read", "scopeJson": "{}", "on": true }]
+        }),
+        json!({ "displayName": "Changed", "expectedCapabilities": [read_on()] }),
+    ] {
+        let (status, answer) = desk.send(Method::PATCH, &path, Some(body.clone())).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body} {answer}");
+        assert_eq!(code(&answer), "invalid_capability", "{body} {answer}");
+        assert_eq!(desk.stored(&bot).await, before, "{body}");
+        assert_eq!(
+            desk.detail(&bot).await["bot"]["displayName"],
+            "expected",
+            "{body}"
+        );
+    }
+    desk.shutdown().await;
+}
+
+#[tokio::test]
 async fn only_the_owner_and_an_unrestricted_phone_can_change_capabilities() {
     let desk = Desk::start("actors").await;
     let bot = desk.create_bot("actors", json!({})).await;

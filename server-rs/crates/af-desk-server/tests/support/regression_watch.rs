@@ -2,10 +2,10 @@ use super::*;
 use af_desk_server::providers::SupportedProvider;
 use af_factory_core::{HumanReason, PostMergeRecord, SignalSource, WatchResult};
 
-const START: Timestamp = 1_764_892_800;
-const DEFAULT_WATCH_SECONDS: i64 = 7_200;
+pub(super) const START: Timestamp = 1_764_892_800;
+pub(super) const DEFAULT_WATCH_SECONDS: i64 = 7_200;
 
-fn run(id: u64, conclusion: &str) -> WorkflowRun {
+pub(super) fn run(id: u64, conclusion: &str) -> WorkflowRun {
     WorkflowRun {
         id,
         attempt: 1,
@@ -14,15 +14,15 @@ fn run(id: u64, conclusion: &str) -> WorkflowRun {
     }
 }
 
-fn merge_sha(num: u64) -> String {
+pub(super) fn merge_sha(num: u64) -> String {
     format!("{num:040}")
 }
 
-fn watch_on() -> Value {
+pub(super) fn watch_on() -> Value {
     json!({ "dailyBudgetUsd": 20.0, "postMergeWatch": { "enabled": true } })
 }
 
-async fn save_limits(env: &BuildEnv, token: &str, limits: Value) -> (StatusCode, Value) {
+pub(super) async fn save_limits(env: &BuildEnv, token: &str, limits: Value) -> (StatusCode, Value) {
     http_req(
         env.srv.port(),
         token,
@@ -33,7 +33,7 @@ async fn save_limits(env: &BuildEnv, token: &str, limits: Value) -> (StatusCode,
     .await
 }
 
-fn open_watch(env: &BuildEnv, open: bool) {
+pub(super) fn open_watch(env: &BuildEnv, open: bool) {
     env.srv
         .factory_supervisor()
         .expect("supervisor")
@@ -50,13 +50,13 @@ async fn turn_on(env: &BuildEnv, limits: Value) {
     assert_eq!(status, StatusCode::OK, "{body}");
 }
 
-async fn watching_env(label: &str, limits: Value) -> BuildEnv {
+pub(super) async fn watching_env(label: &str, limits: Value) -> BuildEnv {
     let env = plain_env(label).await;
     turn_on(&env, limits).await;
     env
 }
 
-async fn merge(env: &BuildEnv, num: u64) {
+pub(super) async fn merge(env: &BuildEnv, num: u64) {
     let head = "e".repeat(40);
     seed_gates_item(env, num, &head);
     env.gh.upsert_pr(
@@ -66,18 +66,18 @@ async fn merge(env: &BuildEnv, num: u64) {
     env.pass().await;
 }
 
-fn set_runs(env: &BuildEnv, num: u64, runs: Vec<WorkflowRun>) {
+pub(super) fn set_runs(env: &BuildEnv, num: u64, runs: Vec<WorkflowRun>) {
     env.gh.set_commit_runs(&env.repo, merge_sha(num), runs);
 }
 
-async fn merge_and_fail(env: &BuildEnv, num: u64) {
+pub(super) async fn merge_and_fail(env: &BuildEnv, num: u64) {
     merge(env, num).await;
     set_runs(env, num, vec![run(num, "failure")]);
     env.pass().await;
     assert_eq!(result(env, num), WatchResult::Failed);
 }
 
-async fn resume(env: &BuildEnv) {
+pub(super) async fn resume(env: &BuildEnv) {
     env.post_ok(
         &format!("/api/projects/{}/factory/resume", env.pid),
         json!({}),
@@ -85,19 +85,19 @@ async fn resume(env: &BuildEnv) {
     .await;
 }
 
-fn record(env: &BuildEnv, num: u64) -> PostMergeRecord {
+pub(super) fn record(env: &BuildEnv, num: u64) -> PostMergeRecord {
     env.item(num).state.post_merge.expect("watch record")
 }
 
-fn result(env: &BuildEnv, num: u64) -> WatchResult {
+pub(super) fn result(env: &BuildEnv, num: u64) -> WatchResult {
     record(env, num).outcome.result
 }
 
-fn stage(env: &BuildEnv, num: u64) -> ItemStage {
+pub(super) fn stage(env: &BuildEnv, num: u64) -> ItemStage {
     env.item(num).state.stage()
 }
 
-fn loop_field(env: &BuildEnv, field: &str) -> Value {
+pub(super) fn loop_field(env: &BuildEnv, field: &str) -> Value {
     env.db()
         .get_factory_project_state(&env.pid)
         .expect("project state")["loop"]["loop"][field]
@@ -122,7 +122,7 @@ fn decisions(env: &BuildEnv, num: u64) -> usize {
         .count()
 }
 
-async fn notices(env: &BuildEnv, num: u64) -> Vec<Value> {
+pub(super) async fn notices(env: &BuildEnv, num: u64) -> Vec<Value> {
     let item = json!(format!("item-{num}"));
     get_inbox(env, "open")
         .await
@@ -131,13 +131,13 @@ async fn notices(env: &BuildEnv, num: u64) -> Vec<Value> {
         .collect()
 }
 
-async fn get(env: &BuildEnv, path: &str) -> Value {
+pub(super) async fn get(env: &BuildEnv, path: &str) -> Value {
     let (status, body) = http_req(env.srv.port(), &env.token, Method::GET, path, None).await;
     assert_eq!(status, StatusCode::OK, "GET {path} -> {body}");
     body
 }
 
-async fn listed_post_merge(env: &BuildEnv, num: u64) -> Value {
+pub(super) async fn listed_post_merge(env: &BuildEnv, num: u64) -> Value {
     let state = get(env, &format!("/api/projects/{}/factory", env.pid)).await;
     let id = json!(format!("item-{num}"));
     let listed = state["items"]
@@ -168,6 +168,7 @@ async fn regression_watch_failure_pauses_once_starts_nothing_and_survives_restar
             "since": "2025-12-05T00:00:00Z",
             "until": "2025-12-05T02:00:00Z",
             "humanReason": null,
+            "deploymentRecord": null,
             "revert": null
         })
     );
@@ -360,7 +361,7 @@ async fn regression_watch_unread_results_are_never_a_pass_or_a_failure() {
 }
 
 #[tokio::test]
-async fn regression_watch_waits_for_signals_this_server_cannot_read_yet() {
+async fn regression_watch_waits_for_a_deployment_that_never_comes() {
     let limits = json!({
         "dailyBudgetUsd": 20.0,
         "postMergeWatch": { "enabled": true, "environments": ["production"] }
@@ -614,7 +615,7 @@ async fn regression_watch_behaves_the_same_for_every_provider() {
     env.finish().await;
 }
 
-async fn phone_token(env: &BuildEnv) -> String {
+pub(super) async fn phone_token(env: &BuildEnv) -> String {
     let issued = env
         .post_ok(
             "/api/network/mobile-pair",
@@ -640,7 +641,11 @@ async fn phone_token(env: &BuildEnv) -> String {
         .to_string()
 }
 
-async fn patch_project(env: &BuildEnv, token: &str, limits: Value) -> (StatusCode, Value) {
+pub(super) async fn patch_project(
+    env: &BuildEnv,
+    token: &str,
+    limits: Value,
+) -> (StatusCode, Value) {
     http_req(
         env.srv.port(),
         token,
@@ -651,7 +656,7 @@ async fn patch_project(env: &BuildEnv, token: &str, limits: Value) -> (StatusCod
     .await
 }
 
-fn stored(env: &BuildEnv) -> (String, Option<Value>) {
+pub(super) fn stored(env: &BuildEnv) -> (String, Option<Value>) {
     let project = env.db().get_project(&env.pid).expect("project");
     (project.name, project.factory_limits)
 }
