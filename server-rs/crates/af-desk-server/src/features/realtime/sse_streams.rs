@@ -441,8 +441,10 @@ pub async fn handle_ag_ui_stream(bot_id: &str, ctx: &Batch4HttpContext<'_>) -> B
     let bid = bot_id.to_string();
     let scope = read_scope(&recall_scope_unverified());
     let bot_scope = scope.clone();
+    let direct_api = Arc::clone(&ctx.batch3.direct_api);
     let bot_res = run_db(ctx.db, move |db| {
-        let bot = crate::bot_write_scope::with_effective_write_scope(db, db.get_bot(&bid)?)?;
+        let bot =
+            crate::bot_write_scope::with_effective_write_scope(db, &direct_api, db.get_bot(&bid)?)?;
         if !bot_scope.is_restricted() {
             return Ok(bot);
         }
