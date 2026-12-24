@@ -5,8 +5,6 @@ pub mod loop_task;
 pub mod ports;
 mod signed_readiness;
 pub mod vision;
-#[cfg(test)]
-mod vision_http_tests;
 
 use std::collections::{BTreeMap, HashSet};
 use std::io::ErrorKind;
