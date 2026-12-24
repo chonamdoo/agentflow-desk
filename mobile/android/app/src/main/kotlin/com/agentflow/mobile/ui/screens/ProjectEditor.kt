@@ -18,9 +18,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
-import com.agentflow.mobile.core.model.AccountFailoverProvider
 import com.agentflow.mobile.core.model.ChatModelOption
 import com.agentflow.mobile.core.model.ProjectSessionSummary
+import com.agentflow.mobile.core.model.ProviderId
 import com.agentflow.mobile.core.model.RegisteredProject
 import com.agentflow.mobile.domain.repository.WorkspaceEdit
 import com.agentflow.mobile.ui.components.ChatModelPicker
@@ -28,6 +28,7 @@ import com.agentflow.mobile.viewmodel.newChatAccount
 import com.agentflow.mobile.viewmodel.newConversationStartLabel
 import com.agentflow.mobile.core.model.ProviderFailoverSlice
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
+import com.agentflow.mobile.ui.components.LocalProviderDirectory
 
 @Composable
 internal fun ProjectEditor(
@@ -41,9 +42,10 @@ internal fun ProjectEditor(
     loadVision: suspend (String) -> Result<String>,
     onClose: () -> Unit,
     submit: (WorkspaceEdit) -> Unit,
-    selectedNewChatAccounts: Map<AccountFailoverProvider, String> = emptyMap(),
+    selectedNewChatAccounts: Map<ProviderId, String> = emptyMap(),
     accountSlices: List<ProviderFailoverSlice> = emptyList(),
 ) {
+    val providers = LocalProviderDirectory.current
     val id = project?.projectId.orEmpty()
     var input by remember {
         mutableStateOf(when (form) {
@@ -109,7 +111,7 @@ internal fun ProjectEditor(
                     }
                     else -> {
                         if (form == ProjectForm.START && writable && project != null) {
-                            NewChatStartLine(newConversationStartLabel(project.defaultProvider, selectedNewChatAccounts, accountSlices), Modifier)
+                            NewChatStartLine(newConversationStartLabel(providers, project.defaultProvider, selectedNewChatAccounts, accountSlices), Modifier)
                         }
                         OutlinedTextField(input, { input = it }, Modifier.fillMaxWidth(), enabled = !busy, singleLine = true,
                             label = { Text(if (form == ProjectForm.ADD || form == ProjectForm.NAME) "프로젝트 이름" else "대화 제목") })
@@ -132,7 +134,7 @@ internal fun ProjectEditor(
                         ProjectForm.NAME -> WorkspaceEdit.Name(id, input)
                         ProjectForm.START -> {
                             val targetProject = requireNotNull(project)
-                            val account = newChatAccount(targetProject.defaultProvider, selectedNewChatAccounts)
+                            val account = newChatAccount(providers, targetProject.defaultProvider, selectedNewChatAccounts)
                             WorkspaceEdit.Start(
                                 project = targetProject,
                                 title = input,
