@@ -750,7 +750,7 @@ test("S-08: multi-viewport layout (1440x900, 1024x768, 390x844), Ctrl/Cmd+K pale
     const errors = trackErrors(page);
     try {
       await authenticateAndCompleteSetup(page);
-      for (const path of ["/", "/bots"]) {
+      for (const path of ["/home", "/bots"]) {
         await page.goto(`${env("CODEDEN_E2E_URL")}${path}`);
         const sidebarBox = await requireBox(page.locator("aside").first(), `sidebar@${path}`);
         const mainBox = await requireBox(page.locator("main").first(), `main@${path}`);

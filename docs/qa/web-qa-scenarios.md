@@ -132,14 +132,14 @@ This document defines the UI element/action inventory and executable QA scenario
 - **data**: Named bot dispatch prompt and nameless general coordination prompt.
 - **steps**:
   1. Execute `pnpm --dir app --filter @codeden/server exec vitest run test/orchestrator-bots-e2e.test.ts` to verify server-level orchestrator status digest bot awareness, named bot dispatch, and nameless routing via Fake provider.
-  2. In Playwright (`/`), verify the Orchestrator UI renders `orchestrator-readonly-badge` (`Read-only orchestrator`) and accepts a Fake-provider turn without console/page errors.
+  2. In Playwright (`/home`), verify the Orchestrator UI renders `orchestrator-readonly-badge` (`Read-only orchestrator`) and accepts a Fake-provider turn without console/page errors.
 - **expected**:
   - Orchestrator status digest includes loaded active bots.
   - Named dispatch routes to the requested bot; nameless dispatch routes safely without paid LLM calls.
 - **oracle_source**: `APPROVED_CONTRACT` (`orchestrator-bots-e2e.test.ts`, `orchestration.ts`, `home.tsx`).
 - **required_targets**: `server-vitest-integration`, `chromium-desktop-1440x900`
 - **cleanup**: Isolated temp server/DB teardown.
-- **evidence**: `vitest run test/orchestrator-bots-e2e.test.ts` pass output + Playwright `/` orchestrator UI verification.
+- **evidence**: `vitest run test/orchestrator-bots-e2e.test.ts` pass output + Playwright `/home` orchestrator UI verification.
 
 ### S-06: Channels & Inbox View Checks + Zero Console/Page Errors
 - **scenario_id**: `S-06`

@@ -9,7 +9,6 @@ export type ConversationTarget =
   | { readonly kind: "session"; readonly sessionId: string }
   | { readonly kind: "project"; readonly projectId: string };
 
-const WORK_TASK_PURPOSE = "work_task";
 const PROJECT_PATH = /^\/projects\/[^/]+(\/pm)?\/?$/;
 
 function isProjectConversation(session: Session): boolean {
@@ -17,8 +16,7 @@ function isProjectConversation(session: Session): boolean {
     !session.archivedAt &&
     Boolean(session.projectId) &&
     session.role !== "orchestrator" &&
-    !isSideChatSession(session) &&
-    !(session.purpose === WORK_TASK_PURPOSE && session.parentSessionId)
+    !isSideChatSession(session)
   );
 }
 
@@ -68,12 +66,14 @@ export function lastConversationTarget(
         projects.some((project) => project.id === session.projectId),
     )
     .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
+  const recent = conversations.filter((session) => session.role !== "worker");
   const remembered = projects.find((project) => project.id === last?.projectId);
-  const projectId = remembered?.id ?? conversations[0]?.projectId ?? projects[0]?.id;
+  const projectId = remembered?.id ?? recent[0]?.projectId ?? projects[0]?.id;
   if (!projectId) return null;
   if (remembered && last?.sessionId === null) return { kind: "project", projectId };
-  const inProject = conversations.filter((session) => session.projectId === projectId);
-  const session = inProject.find((item) => item.id === last?.sessionId) ?? inProject[0];
+  const session =
+    conversations.find((item) => item.projectId === projectId && item.id === last?.sessionId) ??
+    recent.find((item) => item.projectId === projectId);
   return session && session.role !== "pm"
     ? { kind: "session", sessionId: session.id }
     : { kind: "project", projectId };

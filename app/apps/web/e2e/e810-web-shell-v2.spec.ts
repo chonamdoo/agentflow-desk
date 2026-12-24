@@ -153,6 +153,18 @@ test("e810 web shell v2: exact 360x740 & 390x844 2-tab geometry, short-viewport 
   expect(slots390.map((s) => s.ariaCurrent)).toEqual([null, null]);
   await page.goBack();
   await expect(page.getByTestId("mobile-tab-inbox")).toHaveAttribute("aria-current", "page");
+
+  await page.setViewportSize({ width: 360, height: 740 });
+  await page.goto(`${env("CODEDEN_E2E_URL")}/home`);
+  const composer = page.locator("textarea").first();
+  await expect(composer).toBeVisible();
+  const homePill = await requireBox(pill, "pill@home360");
+  const composerBox = await requireBox(composer, "composer@360");
+  expect(composerBox.y + composerBox.height).toBeLessThanOrEqual(homePill.y + 1);
+
+  await page.setViewportSize({ width: 360, height: 520 });
+  await expect(nav).toBeHidden();
+  await expect(composer).toBeVisible();
 });
 
 test("e810 web shell v2: 639/640/767/768px transitions preserve textarea DOM node, focus, draft, Korean IME, and mutually exclusive chrome", async ({
