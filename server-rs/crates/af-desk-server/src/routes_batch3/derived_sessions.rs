@@ -21,7 +21,6 @@ use hyper::Response;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
-use tokio::process::Command;
 
 use crate::auth::{IngressMode, try_decode_uri_component};
 use crate::event_hub::sync_db_events_and_notify;
@@ -29,6 +28,7 @@ use crate::features::af_cli::cli::{
     AfCallKind, AfInvokeOptions, classify_project_add_refusal, invoke_af_with_options,
     parse_project_add_registration, project_add_invoke_error_payload,
 };
+use crate::isolated_git::configure_isolated_git_cmd;
 use crate::providers::SupportedProvider;
 use crate::routes_batch1::{db_error_response, run_db};
 use crate::routes_batch3::studios_workbench_factory::{
@@ -39,6 +39,8 @@ use crate::routes_wave0::json_response_opts;
 use crate::session_runner::{SpawnTurnParams, is_everyday_session_record};
 use crate::workspace_isolation::sibling_workspace_root;
 use crate::worktree_identity::{PathBinding, WorktreeIdentity, WorktreeProbe};
+
+pub(crate) use crate::isolated_git::{git_resolve_commit, run_isolated_git};
 
 const CHECKPOINT_ROOT: &str = "refs/codeden/checkpoints";
 const TITLE_MAX: usize = 200;
@@ -138,27 +140,6 @@ pub(crate) fn is_af_run_session(session: &SessionRecord) -> bool {
     session.is_af_bound()
 }
 
-fn configure_isolated_git_cmd(cmd: &mut Command, workdir: &Path) {
-    crate::publish_credential::strip_publish_credential_env(cmd);
-    cmd.current_dir(workdir)
-        .stdin(Stdio::null())
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_TERMINAL_PROMPT", "0");
-}
-
-pub(crate) async fn run_isolated_git(
-    workdir: &Path,
-    args: &[&str],
-) -> Result<std::process::Output, String> {
-    let mut cmd = crate::git_env::git_tokio_command();
-    configure_isolated_git_cmd(&mut cmd, workdir);
-    cmd.args(args)
-        .output()
-        .await
-        .map_err(|e| format!("Failed to spawn git: {e}"))
-}
-
 async fn run_isolated_git_env(
     workdir: &Path,
     args: &[&str],
@@ -203,18 +184,6 @@ pub(crate) async fn git_top_level(workdir: &Path) -> Result<PathBuf, String> {
         return Err("Not a git repository".to_string());
     }
     Ok(PathBuf::from(raw))
-}
-
-pub(crate) async fn git_resolve_commit(workdir: &Path, rev: &str) -> Option<String> {
-    let target = format!("{rev}^{{commit}}");
-    let out = run_isolated_git(workdir, &["rev-parse", "--verify", "--quiet", &target])
-        .await
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    (!sha.is_empty()).then_some(sha)
 }
 
 async fn git_current_branch_or_head(workdir: &Path) -> Option<String> {

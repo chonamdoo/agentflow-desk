@@ -401,7 +401,7 @@ fn class_b_off() -> bool {
     std::env::var("AFDESK_B_OFF").is_ok_and(|value| value.trim() == "1")
 }
 
-pub(crate) const REPORT_HARNESS_ISSUE: &str = "report_harness_issue";
+pub(crate) use crate::harness_issue_tool::REPORT_HARNESS_ISSUE;
 
 pub(crate) fn harness_issue_descriptor() -> Value {
     json!({

@@ -8,7 +8,7 @@ use af_desk_db::{
     DbError, DeskDb, EventRecord, InsertSubagentStopParams, ItemRecord, SessionRecord,
     SubagentStopState, ThreadRecord,
 };
-use serde_json::{Value, json};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, oneshot, watch};
 use uuid::Uuid;
@@ -16,6 +16,10 @@ use uuid::Uuid;
 use crate::approved_recall::RecallProjectScope;
 use crate::features::read_api::registry::Registry;
 use crate::providers::SupportedProvider;
+pub(crate) use crate::turn_control_wire::{
+    ClaudeControlChannelReceiver, ClaudeStopTaskCommand, StopTaskWireOutcome,
+    build_claude_stop_task_request, parse_claude_control_response,
+};
 
 pub(crate) const CONNECTION_ID_HEADER: &str = "x-af-connection-id";
 
@@ -46,29 +50,10 @@ const MAX_ISSUED_GRANTS: usize = 4096;
 const MAX_EVER_ISSUED_TARGETS: usize = 4096;
 const STOP_CMD_CHANNEL_CAPACITY: usize = 32;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum StopTaskWireOutcome {
-    Success,
-    Error,
-    Disconnected,
-}
-
-pub(crate) struct ClaudeStopTaskCommand {
-    pub(crate) request_id: String,
-    pub(crate) task_id: String,
-    pub(crate) response_timeout: Duration,
-    pub(crate) reply_tx: oneshot::Sender<StopTaskWireOutcome>,
-}
-
 #[derive(Clone)]
 pub(crate) struct ClaudeControlChannelSender {
     cmd_tx: mpsc::Sender<ClaudeStopTaskCommand>,
     stdin_alive: Arc<AtomicBool>,
-}
-
-pub(crate) struct ClaudeControlChannelReceiver {
-    pub(crate) cmd_rx: mpsc::Receiver<ClaudeStopTaskCommand>,
-    pub(crate) stdin_alive: Arc<AtomicBool>,
 }
 
 pub(crate) fn claude_control_channel() -> (ClaudeControlChannelSender, ClaudeControlChannelReceiver)
@@ -113,34 +98,6 @@ impl ClaudeControlChannelSender {
             .map_err(|_| ())?;
         Ok(reply_rx)
     }
-}
-
-pub(crate) fn build_claude_stop_task_request(request_id: &str, task_id: &str) -> String {
-    json!({
-        "type": "control_request",
-        "request_id": request_id,
-        "request": {
-            "subtype": "stop_task",
-            "task_id": task_id,
-        }
-    })
-    .to_string()
-}
-
-pub(crate) fn parse_claude_control_response(val: &Value) -> Option<(&str, StopTaskWireOutcome)> {
-    if val.get("type").and_then(Value::as_str) != Some("control_response") {
-        return None;
-    }
-    let response = val.get("response")?.as_object()?;
-    let request_id = response
-        .get("request_id")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())?;
-    let outcome = match response.get("subtype").and_then(Value::as_str) {
-        Some("success") => StopTaskWireOutcome::Success,
-        _ => StopTaskWireOutcome::Error,
-    };
-    Some((request_id, outcome))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -1271,6 +1228,7 @@ fn is_child_thread_bound_on_db(
 mod tests {
     use super::*;
     use crate::providers::claude::claude_version_supports_subagent_stop;
+    use serde_json::json;
 
     fn sample_binding(item_id: &str, task_id: &str, execution_gen: u64) -> SubagentTargetBinding {
         SubagentTargetBinding {
