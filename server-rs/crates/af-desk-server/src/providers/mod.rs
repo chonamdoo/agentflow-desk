@@ -1195,7 +1195,7 @@ pub enum ProfileDirEnv {
     ClaudeConfigDir,
     CodexHome,
     AgyHome,
-    #[cfg(any(test, feature = "synthetic-provider"))]
+    #[cfg(any(test, feature = "test-support", feature = "synthetic-provider"))]
     Custom(&'static str),
 }
 
@@ -1206,7 +1206,7 @@ impl ProfileDirEnv {
             Self::ClaudeConfigDir => "CLAUDE_CONFIG_DIR",
             Self::CodexHome => "CODEX_HOME",
             Self::AgyHome => "AGY_HOME",
-            #[cfg(any(test, feature = "synthetic-provider"))]
+            #[cfg(any(test, feature = "test-support", feature = "synthetic-provider"))]
             Self::Custom(name) => name,
         }
     }
@@ -1513,8 +1513,11 @@ pub(crate) fn registered_descriptors() -> impl Iterator<Item = &'static Provider
     let registered = SupportedProvider::ALL
         .into_iter()
         .map(SupportedProvider::descriptor);
-    #[cfg(test)]
-    let registered = registered.chain([&tests::SYNTHETIC_DESCRIPTOR, &tests::LOCAL_DESCRIPTOR]);
+    #[cfg(any(test, feature = "test-support"))]
+    let registered = registered.chain([
+        &test_descriptors::SYNTHETIC_DESCRIPTOR,
+        &test_descriptors::LOCAL_DESCRIPTOR,
+    ]);
     registered
 }
 
@@ -2753,8 +2756,8 @@ pub fn should_retry_bot_session_not_found(
         && attempt == 0
 }
 
-#[cfg(test)]
-pub(crate) mod tests {
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) mod test_descriptors {
     use super::*;
 
     pub(crate) static SYNTHETIC_DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
@@ -2803,6 +2806,13 @@ pub(crate) mod tests {
         },
         ..<CodexAdapter as ProviderAdapter>::DESCRIPTOR
     };
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    pub(crate) use super::test_descriptors::{LOCAL_DESCRIPTOR, SYNTHETIC_DESCRIPTOR};
 
     #[test]
     fn every_registered_provider_declares_guardable_dirs_and_credential_env_vars() {

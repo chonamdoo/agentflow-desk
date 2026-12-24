@@ -9,7 +9,7 @@ use super::{
     is_protected_path_for_policy, registered_provider_home_env_vars,
 };
 use crate::features::read_api::system_fs::is_forbidden_config_relative_path;
-use crate::providers::tests::LOCAL_DESCRIPTOR;
+use crate::providers::test_descriptors::LOCAL_DESCRIPTOR;
 use crate::providers::{ProviderDescriptor, registered_descriptors};
 
 #[test]
