@@ -1970,7 +1970,12 @@ export function BotWorkspace({
         : (optimisticWriteModeByBotId[activeBot.botId] ?? activeBot.writeMode)) ?? "read_only")
     : "read_only";
 
-  const writeScopeLine = describeWriteScope(activeBot?.effectiveWriteScope);
+  const readOnlyProviders = (
+    useOptionalSnapshotData((s) => s.providers, undefined) ?? []
+  ).flatMap((p) =>
+    p.capabilities?.readOnly && p.enabled !== false ? [p.displayName || p.id] : [],
+  );
+  const writeScopeLine = describeWriteScope(activeBot?.effectiveWriteScope, readOnlyProviders);
 
   const handleSelectWriteMode = useCallback(
     (botId: string, writeMode: BotWriteMode) => {
@@ -4177,7 +4182,7 @@ export function BotWorkspace({
                         <p className="mb-1.5 text-[10px] font-bold tracking-[0.08em] text-muted-foreground uppercase">
                           사람 확인이 필요한 경우
                         </p>
-                        <p className="text-[11px]">봇 실행을 멈추고 사람의 확인을 기다립니다.</p>
+                        <p className="text-[length:var(--t-2xs)]">봇 실행을 멈추고 사람의 확인을 기다립니다.</p>
                       </div>
                     </div>
                   </div>
@@ -4796,7 +4801,7 @@ export function BotWorkspace({
                   data-testid="bot-starter-chips"
                   className="flex flex-col gap-1.5 px-3.5 pb-2.5"
                 >
-                  <p className="text-[10.5px] font-medium text-muted-foreground">
+                  <p className="text-[length:var(--t-2xs)] font-medium text-muted-foreground">
                     {t("bots.workspace.startersHeading")}
                   </p>
                   <div className="flex flex-wrap gap-1.5">

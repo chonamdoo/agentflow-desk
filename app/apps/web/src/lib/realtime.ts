@@ -39,7 +39,7 @@ import type { CodeDenClient } from "./api/client";
 import { ApiRequestError, normalizeConnectionId } from "./api/http";
 import { providerAccountsKey } from "./api/provider-accounts-api";
 import { syncSessionQueries } from "./archived-sessions";
-import { invalidateAutomations } from "./automations";
+import { invalidateAutomations, isAutomationEvent } from "./automations";
 import { isCapabilityAvailable } from "./capabilities";
 import { applyRoomCardRealtimeEvent, decisionKeys } from "./decision-queries";
 import { invalidateFactory } from "./factory";
@@ -533,7 +533,13 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
       return;
     }
     const parsed = EventEnvelopeSchema.safeParse(raw);
-    if (!parsed.success) return;
+    if (!parsed.success) {
+      if (isAutomationEvent(raw.type)) {
+        invalidateAutomations(queryClient, raw);
+        if (raw.seq > conn().seq) conn().setSeq(raw.seq);
+      }
+      return;
+    }
     const env = parsed.data;
     if (env.type === "bot.chat.done") {
       recordBotChatTerminal(
