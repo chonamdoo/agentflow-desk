@@ -839,7 +839,7 @@ pub fn render_mac_app_update_card(
                 .line_height(px(type_scale::LH_BODY))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(rgb(palette.text_primary))
-                .child("AgentFlow · Mac"),
+                .child("Nara · Mac"),
         )
         .child(
             div()

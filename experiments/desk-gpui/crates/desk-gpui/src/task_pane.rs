@@ -1469,7 +1469,7 @@ impl TaskListPane {
                             .font_weight(FontWeight::BOLD)
                             .text_color(rgb(palette.fg))
                             .whitespace_nowrap()
-                            .child("AgentFlow"),
+                            .child("Nara"),
                     ),
             );
 

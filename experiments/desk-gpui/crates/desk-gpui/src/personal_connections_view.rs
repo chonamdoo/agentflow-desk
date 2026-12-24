@@ -413,7 +413,7 @@ impl PersonalConnectionsView {
         guard
             .as_ref()
             .cloned()
-            .ok_or_else(|| "실행 중인 AgentFlow 서버에 연결되어 있지 않습니다.".to_string())
+            .ok_or_else(|| "실행 중인 Nara 서버에 연결되어 있지 않습니다.".to_string())
     }
 
     fn invalidate_transient_state(&mut self) {

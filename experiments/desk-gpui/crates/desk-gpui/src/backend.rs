@@ -11033,7 +11033,7 @@ impl BackendController {
                     .sync_agent_config_to_cli(project_id.as_deref(), targets.as_deref())
                     .await
                     .map_err(|err| err.to_string()),
-                None => Err("실행 중인 AgentFlow 서버에 연결되어 있지 않습니다.".to_string()),
+                None => Err("실행 중인 Nara 서버에 연결되어 있지 않습니다.".to_string()),
             };
             let _ = tx
                 .send(BackendMsg::AgentConfigCliSynced {

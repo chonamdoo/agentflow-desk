@@ -1605,12 +1605,12 @@ pub(crate) fn build_delete_confirm_copy(confirm: &PendingDeleteConfirm) -> Delet
                 project_name.as_str()
             };
             let suffix =
-                "을(를) AgentFlow에서 제거만 합니다. 파일은 디스크에 그대로 남아 있습니다.";
+                "을(를) Nara에서 제거만 합니다. 파일은 디스크에 그대로 남아 있습니다.";
             let start = PREFIX.len();
             let end = start + target.len();
             let secondary_body = if *workspace_count > 0 {
                 Some(format!(
-                    "이 프로젝트의 작업 {workspace_count}개도 AgentFlow에서 제거됩니다."
+                    "이 프로젝트의 작업 {workspace_count}개도 Nara에서 제거됩니다."
                 ))
             } else {
                 None
@@ -22284,7 +22284,7 @@ impl DeskApp {
         if let SettingsPage::Native(SettingsTab::General | SettingsTab::UpdatesNetwork) = page {
             let server = self.settings_pane.read(cx).server_version.trim();
             let info = format!(
-                "AgentFlow Desk {} · 서버 {} · 프로젝트 {}개",
+                "Nara {} · 서버 {} · 프로젝트 {}개",
                 env!("CARGO_PKG_VERSION"),
                 if server.is_empty() {
                     "버전 확인 불가"
@@ -23100,7 +23100,7 @@ fn resolve_context_label(
 ) -> String {
     match mode {
         CenterMode::Home => "홈".to_string(),
-        CenterMode::WorkspaceEmpty => "AgentFlow".to_string(),
+        CenterMode::WorkspaceEmpty => "Nara".to_string(),
         CenterMode::Setup => "초기 설정".to_string(),
         CenterMode::Confirm => {
             if confirm_count > 0 {
@@ -23491,7 +23491,7 @@ pub(crate) fn render_workspace_empty_surface(
                                 .text_size(px(type_scale::legacy::T26))
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(rgb(palette.fg))
-                                .child("AgentFlow"),
+                                .child("Nara"),
                         )
                         .child(
                             div()
@@ -24619,7 +24619,7 @@ fn platform_titlebar_options() -> TitlebarOptions {
     #[cfg(not(target_os = "macos"))]
     {
         TitlebarOptions {
-            title: Some("AgentFlow Desk".into()),
+            title: Some("Nara".into()),
             appears_transparent: false,
             traffic_light_position: None,
         }
@@ -26165,7 +26165,7 @@ mod tests {
         );
         assert_eq!(
             resolve_context_label(CenterMode::WorkspaceEmpty, None, None, None, None, 0),
-            "AgentFlow"
+            "Nara"
         );
         assert_eq!(
             resolve_context_label(CenterMode::Setup, None, None, None, None, 0),
@@ -26751,11 +26751,11 @@ mod tests {
         assert_eq!(proj_copy.confirm_label, "제거");
         assert_eq!(
             proj_copy.body,
-            "이 작업은 agentflow-desk을(를) AgentFlow에서 제거만 합니다. 파일은 디스크에 그대로 남아 있습니다."
+            "이 작업은 agentflow-desk을(를) Nara에서 제거만 합니다. 파일은 디스크에 그대로 남아 있습니다."
         );
         assert_eq!(
             proj_copy.secondary_body.as_deref(),
-            Some("이 프로젝트의 작업 2개도 AgentFlow에서 제거됩니다.")
+            Some("이 프로젝트의 작업 2개도 Nara에서 제거됩니다.")
         );
         assert_eq!(
             &proj_copy.body[proj_copy.highlight_range.clone()],

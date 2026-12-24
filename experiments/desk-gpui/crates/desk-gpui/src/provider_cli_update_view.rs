@@ -396,7 +396,7 @@ pub fn render_cli_updates_panel(
                 .text_size(px(type_scale::XS2))
                 .text_color(rgb(palette.text_tertiary))
                 .child(
-                    "AgentFlow 앱 자체 업데이트와 별도로 이 Mac에 설치된 제공자 CLI를 관리합니다. 같은 설치 경로에 계정이 여럿이어도 설정은 하나만 적용됩니다.",
+                    "Nara 앱 자체 업데이트와 별도로 이 Mac에 설치된 제공자 CLI를 관리합니다. 같은 설치 경로에 계정이 여럿이어도 설정은 하나만 적용됩니다.",
                 ),
         )
         .child(

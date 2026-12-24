@@ -9508,7 +9508,7 @@ fn render_assistant_message(
                             on_select_choice,
                             on_toggle,
                         };
-                        let mut ctx = GenUiRenderContext::new("AgentFlow", palette, &callbacks);
+                        let mut ctx = GenUiRenderContext::new("Nara", palette, &callbacks);
                         ctx.scope_key = Some(&a2ui_ctx.scope_key);
                         ctx.core_choice_surface = choice_surface;
                         ctx.provenance = provenance;
@@ -9724,7 +9724,7 @@ fn render_assistant_message(
                         on_select_choice,
                         on_toggle,
                     };
-                    let mut ctx = GenUiRenderContext::new("AgentFlow", palette, &callbacks);
+                    let mut ctx = GenUiRenderContext::new("Nara", palette, &callbacks);
                     ctx.scope_key = Some(&a2ui_ctx.scope_key);
                     ctx.core_choice_surface = choice_surface;
                     ctx.provenance = provenance;

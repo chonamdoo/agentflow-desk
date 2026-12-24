@@ -388,7 +388,7 @@ fn verify_server_command_line(
 
     if !has_server_entrypoint_token(&without_home) {
         return Err(DeskError::Transport(format!(
-            "Desk server PID {pid} command line does not match AgentFlow Desk server"
+            "Desk server PID {pid} command line does not match Nara server"
         )));
     }
 

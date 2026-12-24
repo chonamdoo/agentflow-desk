@@ -352,6 +352,7 @@ fn policy_gate_rejects_all_five_forbidden_kinds_and_authority_mimicry() {
     assert_eq!(safe_submit_label(None), "보내기");
 
     assert!(is_forbidden_title("AgentFlow 검증 요약 · ActionDescriptor"));
+    assert!(is_forbidden_title("Nara 검증 요약"));
     assert!(is_secret_field_hint("비밀번호"));
     assert!(is_secret_field_hint("API key"));
     assert!(is_secret_field_hint("OTP"));

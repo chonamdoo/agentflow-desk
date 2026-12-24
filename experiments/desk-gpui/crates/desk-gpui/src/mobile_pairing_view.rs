@@ -32,7 +32,7 @@ const QR_QUIET_MODULES: usize = 4;
 const ISSUANCE_QR_SIZE_PX: f32 = dim::legacy::D168;
 const EXPIRY_TICK_INTERVAL: Duration = Duration::from_secs(1);
 const ISSUED_PAIR_SCOPE: MobileScope = MobileScope::MobileStandard;
-const ISSUANCE_READY_BANNER: &str = "휴대폰 연결 QR을 발급했습니다. 제한 시간 안에 AgentFlow Mobile로 스캔하고, 휴대폰에 나온 코드가 대조 코드와 같은지 확인하세요.";
+const ISSUANCE_READY_BANNER: &str = "휴대폰 연결 QR을 발급했습니다. 제한 시간 안에 Nara로 스캔하고, 휴대폰에 나온 코드가 대조 코드와 같은지 확인하세요.";
 const ISSUANCE_EXPIRED_NOTICE: &str =
     "QR 유효 시간이 지났습니다. 'QR 다시 발급'을 눌러 새 QR을 만들어 주세요.";
 
@@ -2344,7 +2344,9 @@ impl MobilePairingView {
                                 div()
                                     .text_size(px(type_scale::legacy::T11_5))
                                     .text_color(rgb(palette.fg3))
-                                    .child("일회용 페어링 코드를 발급해 AgentFlow Mobile 앱에서 즉시 연결합니다."),
+                                    .child(
+                                        "일회용 페어링 코드를 발급해 Nara 앱에서 즉시 연결합니다.",
+                                    ),
                             ),
                     )
                     .when(!is_remote, |row| {
@@ -3059,7 +3061,7 @@ impl MobilePairingView {
                         } else {
                             StatusTone::Idle
                         },
-                        description: "'Tailscale 켜기'를 누르면 https://*.ts.net 보안 QR 코드가 만들어집니다. 휴대폰의 AgentFlow 앱으로 스캔하세요.",
+                        description: "'Tailscale 켜기'를 누르면 https://*.ts.net 보안 QR 코드가 만들어집니다. 휴대폰의 Nara 앱으로 스캔하세요.",
                         actions: Vec::new(),
                     },
                     palette,

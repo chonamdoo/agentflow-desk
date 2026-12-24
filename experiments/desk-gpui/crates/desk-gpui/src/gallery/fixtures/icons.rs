@@ -8,7 +8,7 @@ use crate::theme::{ThemePalette, radius, space, type_scale};
 const SOURCES: &[&str] = &["icons.rs"];
 
 pub const ENTRIES: &[GalleryEntry] = gallery_entries!(IconsCatalog, SOURCES;
-    "typical", Typical, typical, || sv(&["아이콘 카탈로그", "AgentFlow", "icons/settings.svg", "icons/bots.svg"]), None;
+    "typical", Typical, typical, || sv(&["아이콘 카탈로그", "Nara", "icons/settings.svg", "icons/bots.svg"]), None;
     "dense", Dense, dense, || sv(&["아이콘 크기 · 색상 매트릭스", "icons/shield.svg", "icons/alert.svg"]), None;
 );
 
@@ -70,7 +70,7 @@ fn typical(fx: &mut FixtureCx) -> GalleryView {
                         .items_center()
                         .gap(px(space::S2U))
                         .child(crate::icons::brand_logo(space::S5U))
-                        .child("AgentFlow"),
+                        .child("Nara"),
                 )
                 .child(shapes)
                 .child(grid),

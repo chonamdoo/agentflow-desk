@@ -19,7 +19,7 @@ pub struct WorktreeLaunchDecision {
 }
 
 #[derive(Debug, Clone, Parser)]
-#[command(name = "desk-gpui", about = "AgentFlow Desk GPUI workbench")]
+#[command(name = "desk-gpui", about = "Nara GPUI workbench")]
 pub struct Args {
     #[arg(long)]
     pub url: Option<String>,

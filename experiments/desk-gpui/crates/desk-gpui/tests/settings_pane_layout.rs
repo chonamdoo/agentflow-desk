@@ -983,7 +983,7 @@ fn measure_rendered_live_settings_pane(
                                 "환경 및 상세 설정",
                                 "외관 · 언어",
                                 "후속 제안 · 세션 동작",
-                                "AgentFlow 데이터 폴더",
+                                "Nara 데이터 폴더",
                             ],
                             _ => &["환경 및 상세 설정"],
                         };

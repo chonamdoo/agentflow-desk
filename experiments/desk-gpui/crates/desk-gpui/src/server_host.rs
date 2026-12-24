@@ -542,8 +542,8 @@ pub async fn ensure_local_desk_running(
         Err(_) => {}
     }
 
-    let home_dir = resolve_desk_home(opts.home.as_deref())
-        .context("failed to resolve AgentFlow Desk home directory")?;
+    let home_dir =
+        resolve_desk_home(opts.home.as_deref()).context("failed to resolve Nara home directory")?;
     match recover_orphaned_backend(&home_dir, RecoveryOptions::default()).await {
         RecoveryOutcome::Healthy { .. } => {
             if let Ok(discovered) = discover_local_desk(Some(&home_dir)).await {

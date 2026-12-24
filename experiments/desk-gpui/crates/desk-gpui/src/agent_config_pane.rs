@@ -669,11 +669,11 @@ pub fn format_cli_sync_banner(
                 synced_count += 1;
                 if let Some(bp) = backup {
                     parts.push(format!(
-                        "{cli_label}({path_label}) 외부 CLI의 AgentFlow 관리 블록을 정리했습니다 · 백업: {bp}"
+                        "{cli_label}({path_label}) 외부 CLI의 Nara 관리 블록을 정리했습니다 · 백업: {bp}"
                     ));
                 } else {
                     parts.push(format!(
-                        "{cli_label}({path_label}) 외부 CLI의 AgentFlow 관리 블록을 정리했습니다"
+                        "{cli_label}({path_label}) 외부 CLI의 Nara 관리 블록을 정리했습니다"
                     ));
                 }
             }
@@ -753,7 +753,7 @@ fn format_file_header_label(
         if project_id.is_some() {
             format!(".agent-flow/{sel_path}")
         } else {
-            format!("AgentFlow/{sel_path}")
+            format!("Nara/{sel_path}")
         }
     } else if sel_root.eq_ignore_ascii_case("project") {
         format!("<project>/{sel_path}")
@@ -1085,7 +1085,7 @@ impl AgentConfigPane {
         guard
             .as_ref()
             .cloned()
-            .ok_or_else(|| "실행 중인 AgentFlow 서버에 연결되어 있지 않습니다.".to_string())
+            .ok_or_else(|| "실행 중인 Nara 서버에 연결되어 있지 않습니다.".to_string())
     }
 
     fn spawn_backend_task<T, F, A>(&mut self, cx: &mut Context<Self>, work: F, apply: A)
@@ -5628,8 +5628,7 @@ mod tests {
         };
         let cleaned_banner = format_cli_sync_banner(&registry, &cleaned_resp).unwrap();
         assert!(
-            cleaned_banner
-                .contains("Claude(CLAUDE.md) 외부 CLI의 AgentFlow 관리 블록을 정리했습니다")
+            cleaned_banner.contains("Claude(CLAUDE.md) 외부 CLI의 Nara 관리 블록을 정리했습니다")
         );
     }
 

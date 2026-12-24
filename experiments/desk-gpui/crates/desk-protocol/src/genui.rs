@@ -43,7 +43,8 @@ pub const GENUI_FORBIDDEN_KINDS: [&str; 5] = [
 ];
 
 const FORBIDDEN_LABEL_WORDS: [&str; 6] = ["approve", "allow", "confirm", "승인", "허용", "확인"];
-pub(crate) const FORBIDDEN_TITLE_PHRASES: [&str; 2] = ["agentflow 검증 요약", "actiondescriptor"];
+pub(crate) const FORBIDDEN_TITLE_PHRASES: [&str; 3] =
+    ["nara 검증 요약", "agentflow 검증 요약", "actiondescriptor"];
 const SECRET_FIELD_KEYWORDS: [&str; 22] = [
     "password",
     "passcode",

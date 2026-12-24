@@ -301,7 +301,7 @@ fn parse_project_add_http_error(
 
     match code {
         "tools_lock_missing" => Some(ProjectAddFailure {
-            summary_ko: "AgentFlow 실행 설정(tools.lock.json)을 찾지 못해 프로젝트를 추가할 수 없습니다."
+            summary_ko: "Nara 실행 설정(tools.lock.json)을 찾지 못해 프로젝트를 추가할 수 없습니다."
                 .to_string(),
             guidance_ko: Some(match expected_lock_path {
                 Some(lock_path) => format!(
@@ -316,7 +316,7 @@ fn parse_project_add_http_error(
             retry_path,
         }),
         "tools_lock_invalid" => Some(ProjectAddFailure {
-            summary_ko: "AgentFlow 실행 설정(tools.lock.json)이 올바르지 않아 프로젝트를 추가할 수 없습니다."
+            summary_ko: "Nara 실행 설정(tools.lock.json)이 올바르지 않아 프로젝트를 추가할 수 없습니다."
                 .to_string(),
             guidance_ko: Some(match expected_lock_path {
                 Some(lock_path) => format!(
@@ -331,7 +331,7 @@ fn parse_project_add_http_error(
             retry_path,
         }),
         "af_not_executable" => Some(ProjectAddFailure {
-            summary_ko: "등록된 AgentFlow(af) 실행 파일을 실행할 수 없습니다.".to_string(),
+            summary_ko: "등록된 Nara(af) 실행 파일을 실행할 수 없습니다.".to_string(),
             guidance_ko: Some(match expected_lock_path {
                 Some(lock_path) => format!(
                     "`{lock_path}`의 실행 파일 권한을 확인하거나 `{remediation_cmd}` 또는 `{env_var_hint}` 설정 후 다시 시도해 주세요."
@@ -345,7 +345,7 @@ fn parse_project_add_http_error(
             retry_path,
         }),
         "state_root_resolution_failed" => Some(ProjectAddFailure {
-            summary_ko: "AgentFlow 상태 경로(AGENT_FLOW_STATE_ROOT)를 확인하지 못했습니다."
+            summary_ko: "Nara 상태 경로(AGENT_FLOW_STATE_ROOT)를 확인하지 못했습니다."
                 .to_string(),
             guidance_ko: Some(
                 "`AGENT_FLOW_STATE_ROOT` 환경 변수가 올바른 절대 경로인지 확인한 뒤 다시 시도해 주세요."
