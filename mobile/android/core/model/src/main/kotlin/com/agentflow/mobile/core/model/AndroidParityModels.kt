@@ -206,6 +206,7 @@ data class BotDashboardDecisionDraft(
     val title: String,
     val reason: String = "",
     val status: String = "open",
+    val evidenceLinks: List<BotDashboardEvidence> = emptyList(),
 )
 
 sealed interface BotDashboardSnapshot {
