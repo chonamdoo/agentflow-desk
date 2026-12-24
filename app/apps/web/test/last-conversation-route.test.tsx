@@ -1,6 +1,6 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { createMemoryHistory, RouterProvider } from "@tanstack/react-router";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { ClientProvider } from "@/lib/api";
@@ -10,15 +10,19 @@ import { useLayoutStore } from "@/stores/layout";
 import { useUiStore } from "@/stores/ui";
 import "./focused-deeplink-setup";
 
-async function open(path: string, edit: { withoutProjects?: boolean } = {}) {
+async function open(
+  path: string,
+  edit: { withoutProjects?: boolean; withoutSessions?: boolean } = {},
+) {
   const base = createMockClient();
   await base.updateSettings({ setup: { completed: true } } as never);
   const snapshot = await base.getSnapshot();
-  const client = Object.assign(base, {
-    getSnapshot: vi.fn(async () =>
-      edit.withoutProjects ? { ...snapshot, projects: [], sessions: [] } : snapshot,
-    ),
-  });
+  const shown = edit.withoutProjects
+    ? { ...snapshot, projects: [], sessions: [] }
+    : edit.withoutSessions
+      ? { ...snapshot, sessions: [] }
+      : snapshot;
+  const client = Object.assign(base, { getSnapshot: vi.fn(async () => shown) });
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const router = createAppRouter(createMemoryHistory({ initialEntries: [path] }));
   render(
@@ -31,6 +35,26 @@ async function open(path: string, edit: { withoutProjects?: boolean } = {}) {
     </ClientProvider>,
   );
   return { router, snapshot };
+}
+
+function usePhone() {
+  vi.spyOn(window, "matchMedia").mockImplementation(
+    (query: string) =>
+      ({
+        matches: query.includes("max-width"),
+        media: query,
+        addEventListener: () => {},
+        removeEventListener: () => {},
+      }) as unknown as MediaQueryList,
+  );
+}
+
+const HOME_NAME = /^(Home|홈)$/;
+
+function expectNoHomeEntry() {
+  expect(document.querySelectorAll('a[href="/home"]')).toHaveLength(0);
+  expect(screen.queryByRole("link", { name: HOME_NAME })).toBeNull();
+  expect(screen.queryByRole("button", { name: HOME_NAME })).toBeNull();
 }
 
 describe("opening the app", () => {
@@ -79,19 +103,63 @@ describe("opening the app", () => {
     expect(useUiStore.getState().addProjectOpen).toBe(true);
   });
 
+  it("opens the first project's chat when there is no conversation yet", async () => {
+    const { router, snapshot } = await open("/", { withoutSessions: true });
+    const first = snapshot.projects.find((project) => !project.archivedAt);
+    if (!first) throw new Error("missing fixture project");
+    await waitFor(() => expect(router.state.location.pathname).toBe(`/projects/${first.id}`));
+  });
+
+  it("shows home when /home is typed", async () => {
+    const { router } = await open("/home");
+    expect(await screen.findByTestId("home-d-guide")).toBeTruthy();
+    expect(router.state.location.pathname).toBe("/home");
+  });
+
   it("keeps the menu within reach on a phone before the first project", async () => {
-    vi.spyOn(window, "matchMedia").mockImplementation(
-      (query: string) =>
-        ({
-          matches: query.includes("max-width"),
-          media: query,
-          addEventListener: () => {},
-          removeEventListener: () => {},
-        }) as unknown as MediaQueryList,
-    );
+    usePhone();
     await open("/", { withoutProjects: true });
     await screen.findByTestId("first-project");
     fireEvent.click(screen.getByTestId("mobile-nav-button"));
     expect(useUiStore.getState().navOpen).toBe(true);
+  });
+});
+
+describe("no way to home on screen", () => {
+  afterEach(() => {
+    cleanup();
+    useLayoutStore.setState({ lastConversation: null, sidebarCollapsed: false });
+    useUiStore.setState({ navOpen: false, paletteOpen: false });
+  });
+
+  it.each([
+    ["the sidebar", false, "app-sidebar"],
+    ["the collapsed rail", true, "app-sidebar-rail"],
+  ])("has none in %s", async (_, sidebarCollapsed, testId) => {
+    useLayoutStore.setState({ sidebarCollapsed });
+    await open("/projects/p-billing");
+    expect(await screen.findByTestId(testId)).toBeTruthy();
+    expectNoHomeEntry();
+  });
+
+  it("has none in the phone's tabs and menu", async () => {
+    usePhone();
+    await open("/inbox");
+    expect(await screen.findByTestId("mobile-bottom-nav")).toBeTruthy();
+    expectNoHomeEntry();
+    act(() => useUiStore.getState().setNavOpen(true));
+    expect(await screen.findByTestId("mobile-nav")).toBeTruthy();
+    expectNoHomeEntry();
+  });
+
+  it("has none in the command palette", async () => {
+    await open("/inbox");
+    await screen.findByTestId("app-sidebar");
+    act(() => useUiStore.getState().setPaletteOpen(true));
+    const options = await screen.findAllByRole("option");
+    for (const option of options) {
+      expect(option.textContent).not.toMatch(/^(Home|Orchestrator|홈|조율)/);
+    }
+    expectNoHomeEntry();
   });
 });
