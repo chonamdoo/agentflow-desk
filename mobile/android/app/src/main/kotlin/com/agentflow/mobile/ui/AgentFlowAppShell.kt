@@ -1053,7 +1053,6 @@ fun AgentFlowAppShell(
                                             projectSessionViewModel.refresh()
                                         }
                                     },
-                                    offline = sessionOffline,
                                 )
                             },
                             toolApprovalsSlot = if (sessionParityState.sessionId == key.sessionId) {
@@ -1066,6 +1065,7 @@ fun AgentFlowAppShell(
                                         onDecide = { approval, decision ->
                                             sessionParityViewModel.decideToolApproval(approval, decision)
                                         },
+                                        offline = sessionOffline,
                                     )
                                 }
                             } else {
