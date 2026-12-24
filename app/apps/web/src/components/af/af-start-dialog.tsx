@@ -552,7 +552,12 @@ export function AfStartDialog({
   const formattedRefusal = useMemo(
     () =>
       hasRefusal
-        ? formatStartRefusal(refusal?.diagnostic, refusal?.message ?? refusalMessage, refusal?.code)
+        ? formatStartRefusal(
+            refusal?.diagnostic,
+            refusal?.message ?? refusalMessage,
+            refusal?.code,
+            refusal?.stdout,
+          )
         : null,
     [hasRefusal, refusal, refusalMessage],
   );
