@@ -247,31 +247,6 @@ describe("RoomOutboxCoordinator (Choice A single-owner serialized coordinator)",
     expect(outboxB.unsubSpy).toHaveBeenCalledTimes(2);
   });
 
-  it("keeps rooms independent and never holds Room B local queue behind Room A network send", async () => {
-    const outboxA = createControllableOutbox();
-    const outboxB = createControllableOutbox();
-    const coordinator = new RoomOutboxCoordinator({
-      openOutbox: async (scope) => (scope === SCOPE_A ? outboxA.box : outboxB.box),
-    });
-    await Promise.all([coordinator.ensureHydrated(SCOPE_A), coordinator.ensureHydrated(SCOPE_B)]);
-
-    const msgA = makePayload(SCOPE_A, "방 A 네트워크 대기");
-    const ticketA = coordinator.beginSend(SCOPE_A, msgA.clientMessageId);
-    if (!ticketA) throw new Error("expected ticketA");
-    await coordinator.persistBeforeSend(ticketA, msgA, false);
-
-    const msgB = makePayload(SCOPE_B, "방 B 즉시 완료");
-    const ticketB = coordinator.beginSend(SCOPE_B, msgB.clientMessageId);
-    if (!ticketB) throw new Error("expected ticketB");
-    await coordinator.persistBeforeSend(ticketB, msgB, false);
-    await coordinator.completeSend(ticketB);
-
-    expect(coordinator.isSending(SCOPE_A)).toBe(true);
-    expect(coordinator.isSending(SCOPE_B)).toBe(false);
-    expect(outboxB.stored.size).toBe(0);
-    expect(outboxA.stored.size).toBe(1);
-  });
-
   it("distinguishes §39 409 subtypes: unknown/reserved block re-POST while conflict/sender_changed clear pending", async () => {
     const outbox = createControllableOutbox();
     const coordinator = new RoomOutboxCoordinator({

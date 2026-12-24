@@ -189,7 +189,7 @@ fn run_gate(
         return Ok(RunGate::Over);
     }
     let run = session
-        .af_run_compat
+        .af_run
         .as_deref()
         .map(str::trim)
         .filter(|run| !run.is_empty());
@@ -552,12 +552,16 @@ mod tests {
                 ..
             }
         ));
-        assert!(db.next_limit_resume().expect("scheduled").is_some());
+        assert!(
+            db.next_limit_resume_except(&[])
+                .expect("scheduled")
+                .is_some()
+        );
 
         db.with_conn(|conn| hide_deleted_session_on_conn(conn, "s-gone", 1_767_225_600_000))
             .expect("hide a restored conversation again");
 
-        assert_eq!(db.next_limit_resume().expect("next resume"), None);
+        assert_eq!(db.next_limit_resume_except(&[]).expect("next resume"), None);
         db.set_estop(true).expect("emergency stop");
     }
 
