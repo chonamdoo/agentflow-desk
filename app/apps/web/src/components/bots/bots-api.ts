@@ -29,7 +29,7 @@ import type { BotEffectiveWriteScope } from "@/generated/contracts";
 import { serverOrigin } from "@/lib/api";
 import { parseRoomOwnerCardsBoundary, RoomOwnerCardWireSchema } from "@/lib/decision-queries";
 import { explainDeviceRefusal, botFetch as fetch } from "@/lib/view-only";
-import type { BotCardItem, CardTicketDispatch } from "./bot-cards";
+import { type BotCardItem, type CardTicketDispatch, isStoppedRunCard } from "./bot-cards";
 import type { CreateBotFormValues } from "./bot-create-modal";
 import type {
   BotRoomSummary,
@@ -1530,7 +1530,9 @@ export async function dispatchCardTicket(
     return postControlHandoff(ticket.action, sourceCard?.descriptor.target);
   }
 
-  if (ticket.action === "answer") {
+  const cancelsStoppedRun =
+    ticket.action === "deny" && sourceCard !== undefined && isStoppedRunCard(sourceCard);
+  if (ticket.action === "answer" || cancelsStoppedRun) {
     try {
       const res = await fetch(`${serverOrigin}/api/bots/tickets/dispatch`, {
         method: "POST",
@@ -1542,7 +1544,7 @@ export async function dispatchCardTicket(
           approvalId: ticket.approvalId,
           botId: sourceCard?.botId ?? "",
           runId: sourceCard?.runId ?? "",
-          selectedOption: ticket.selectedOption ?? "",
+          selectedOption: cancelsStoppedRun ? "cancel" : (ticket.selectedOption ?? ""),
           payloadSha256: ticket.payloadSha256,
           policyEpoch: ticket.policyEpoch,
         }),

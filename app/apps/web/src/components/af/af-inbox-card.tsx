@@ -104,8 +104,8 @@ export function AfInboxCard({ item }: { item: InboxItem }) {
       ? afState?.projects.find((p) => p.id === item.projectId)?.scope?.grade
       : undefined) ?? afState?.scope?.grade;
   const conflictFiles =
-    item.kind === "conflict" && Array.isArray(afPayload?.files)
-      ? afPayload.files.filter((f): f is string => typeof f === "string")
+    item.kind === "conflict" && Array.isArray(afPayload?.overlappingPaths)
+      ? afPayload.overlappingPaths.filter((f): f is string => typeof f === "string")
       : [];
 
   const handleAction = async (overrideBody?: Record<string, unknown>) => {

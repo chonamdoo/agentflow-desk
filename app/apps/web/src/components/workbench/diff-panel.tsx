@@ -14,6 +14,17 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 import { EmptyState } from "@/components/common/bits";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+  AlertDialogTrigger,
+} from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
 import { CommentPolicyCard } from "@/components/ui/decision-card";
 import {
@@ -161,6 +172,18 @@ export function DiffPanel({ sessionId }: { sessionId: string }) {
   const commentPolicyError =
     data?.commentPolicyError ??
     (commentPolicyBoundary.status === "error" ? commentPolicyBoundary.error : undefined);
+  const removedByRestore = useMemo(() => {
+    const first = new Map<string, string>();
+    for (const r of data?.fileEvidence?.files ?? []) {
+      if (r.state === "applied" && !first.has(r.path)) first.set(r.path, r.action);
+    }
+    for (const f of files) if (!first.has(f.path)) first.set(f.path, f.change);
+    return new Set(
+      [...first].flatMap(([path, change]) =>
+        change === "add" || change === "rename" ? [path] : [],
+      ),
+    );
+  }, [data?.fileEvidence, files]);
   const add = files.reduce((n, f) => n + f.additions, 0);
   const del = files.reduce((n, f) => n + f.deletions, 0);
   // A comparison says why it couldn't run (e.g. the other session has no checkpoints yet).
@@ -397,6 +420,7 @@ export function DiffPanel({ sessionId }: { sessionId: string }) {
                 ranges={anchors.ranges}
                 options={{ theme, split, wrap }}
                 commentable={!comparing}
+                removedByRestore={removedByRestore.has(f.path)}
                 onRestore={canRestore && f.path ? () => restore.mutate([f.path]) : undefined}
               />
             ))}
@@ -422,6 +446,7 @@ function FilePatch({
   ranges,
   options,
   commentable,
+  removedByRestore,
   onRestore,
 }: {
   sessionId: string;
@@ -434,9 +459,11 @@ function FilePatch({
   options: { theme: "dark" | "light"; split: boolean; wrap: boolean };
   /** Whether lines can be picked and commented on (not in a comparison). */
   commentable: boolean;
+  removedByRestore: boolean;
   onRestore?: () => void;
 }) {
   const card = useCommentButtonLabels();
+  const { t } = useI18n();
   const [opened, setOpened] = useState(() => !isLargePatch(file));
   const open = opened || annotations.length > 0;
   const [picked, setPicked] = useState<SelectedLineRange | null>(null);
@@ -471,17 +498,37 @@ function FilePatch({
           />
         )}
         {onRestore && (
-          <Button
-            variant="secondary"
-            size="xs"
-            className={hoverReveal}
-            onClick={onRestore}
-            aria-label={`Restore ${file.path}`}
-            title={`Restore ${file.path}`}
-          >
-            <RotateCcw />
-            <span className={cardLabel}>Restore file</span>
-          </Button>
+          <AlertDialog key={`${sessionId}\0${scopeKey}`}>
+            <AlertDialogTrigger asChild>
+              <Button
+                variant="secondary"
+                size="xs"
+                className={hoverReveal}
+                aria-label={`Restore ${file.path}`}
+                title={`Restore ${file.path}`}
+              >
+                <RotateCcw />
+                <span className={cardLabel}>Restore file</span>
+              </Button>
+            </AlertDialogTrigger>
+            <AlertDialogContent>
+              <AlertDialogHeader>
+                <AlertDialogTitle>{t("diff.restoreFileTitle")}</AlertDialogTitle>
+                <AlertDialogDescription className="break-all">
+                  {file.path}
+                  {removedByRestore && (
+                    <span className="block">{t("diff.restoreFileRemoves")}</span>
+                  )}
+                </AlertDialogDescription>
+              </AlertDialogHeader>
+              <AlertDialogFooter>
+                <AlertDialogCancel>{t("ambient.cancel")}</AlertDialogCancel>
+                <AlertDialogAction onClick={onRestore}>
+                  {t("diff.restoreFileConfirm")}
+                </AlertDialogAction>
+              </AlertDialogFooter>
+            </AlertDialogContent>
+          </AlertDialog>
         )}
       </div>
     ) : null;
