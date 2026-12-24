@@ -13093,6 +13093,7 @@ impl PendingHookBatch {
             error_summary: None,
             file_evidence: None,
             genui_blocks: None,
+            output_hidden: false,
         });
         *self = Self::default();
     }
@@ -13227,6 +13228,7 @@ fn format_failed_hook_item(
         error_summary: None,
         file_evidence: None,
         genui_blocks: None,
+        output_hidden: false,
     }
 }
 
@@ -13279,6 +13281,7 @@ fn item_to_view(
                 error_summary: None,
                 file_evidence: None,
                 genui_blocks: None,
+                output_hidden: false,
             })
         }
         Item::AssistantMessage(a) => {
@@ -13306,6 +13309,7 @@ fn item_to_view(
                 error_summary: None,
                 file_evidence,
                 genui_blocks,
+                output_hidden: false,
             })
         }
         Item::Reasoning(r) => {
@@ -13327,6 +13331,7 @@ fn item_to_view(
                 error_summary: None,
                 file_evidence: None,
                 genui_blocks: None,
+                output_hidden: false,
             })
         }
         Item::ToolCall(t) => Some(format_tool_call_item(id, t)),
@@ -13344,6 +13349,7 @@ fn item_to_view(
                 error_summary: None,
                 file_evidence: None,
                 genui_blocks: None,
+                output_hidden: false,
             })
         }
         Item::Error(e) => Some(ThreadItemView {
@@ -13358,6 +13364,7 @@ fn item_to_view(
                 .and(e.file_evidence.as_ref())
                 .cloned(),
             genui_blocks: None,
+            output_hidden: false,
         }),
         Item::Notice(n) => {
             let trimmed = n.message.trim();
@@ -13378,6 +13385,7 @@ fn item_to_view(
                 error_summary: None,
                 file_evidence: None,
                 genui_blocks: None,
+                output_hidden: false,
             })
         }
         Item::Other(v) => {
@@ -13451,6 +13459,10 @@ fn format_tool_call_item(id: String, t: &ToolCallItemFields) -> ThreadItemView {
         _ => tool_name.to_string(),
     };
 
+    let hidden = hides_whole_output(
+        t.output.as_ref().map(|o| o.text.as_str()),
+        t.error.as_ref().map(|e| e.message.as_str()),
+    );
     let summary = t
         .title
         .as_deref()
@@ -13491,6 +13503,7 @@ fn format_tool_call_item(id: String, t: &ToolCallItemFields) -> ThreadItemView {
         role_kind: ThreadRoleKind::Tool,
         body: truncate_inline(&summary, MAX_INLINE_SUMMARY_CHARS),
         meta,
+        output_hidden: hidden,
         error_summary,
         file_evidence: None,
         genui_blocks: None,
@@ -13612,9 +13625,11 @@ fn summarize_error_output_text(raw: &str) -> Option<String> {
         return None;
     }
     if looks_like_json_blob(trimmed) {
-        return serde_json::from_str::<serde_json::Value>(trimmed)
-            .ok()
-            .and_then(|val| summarize_error_json_value(&val, 0));
+        match serde_json::from_str::<serde_json::Value>(trimmed) {
+            Ok(val) => return summarize_error_json_value(&val, 0),
+            Err(_) if starts_like_json(trimmed) => return None,
+            Err(_) => {}
+        }
     }
     first_error_line(trimmed)
 }
@@ -13634,6 +13649,22 @@ fn format_other_item(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or("도구 결과");
+        let hidden = hides_whole_output(
+            v.get("output")
+                .and_then(|o| {
+                    o.as_str()
+                        .or_else(|| o.get("text").and_then(serde_json::Value::as_str))
+                })
+                .or_else(|| {
+                    v.get("content")
+                        .or_else(|| v.get("text"))
+                        .and_then(serde_json::Value::as_str)
+                }),
+            v.get("error").and_then(|e| {
+                e.as_str()
+                    .or_else(|| e.get("message").and_then(serde_json::Value::as_str))
+            }),
+        );
         let summary = v
             .get("summary")
             .or_else(|| v.get("title"))
@@ -13654,7 +13685,13 @@ fn format_other_item(
                     .and_then(serde_json::Value::as_str)
                     .and_then(summarize_output_text)
             })
-            .unwrap_or_else(|| "결과 수신 완료".to_string());
+            .unwrap_or_else(|| {
+                if hidden {
+                    name.to_string()
+                } else {
+                    "결과 수신 완료".to_string()
+                }
+            });
         let is_error = v
             .get("isError")
             .or_else(|| v.get("is_error"))
@@ -13713,6 +13750,7 @@ fn format_other_item(
             role_kind: ThreadRoleKind::Tool,
             body: truncate_inline(&summary, MAX_INLINE_SUMMARY_CHARS),
             meta,
+            output_hidden: hidden,
             error_summary,
             file_evidence: None,
             genui_blocks: None,
@@ -13732,6 +13770,7 @@ fn format_other_item(
             error_summary: None,
             file_evidence: None,
             genui_blocks: None,
+            output_hidden: false,
         });
     }
     if lower_kind == "plan"
@@ -13746,6 +13785,7 @@ fn format_other_item(
             error_summary: None,
             file_evidence: None,
             genui_blocks: None,
+            output_hidden: false,
         });
     }
     if lower_kind == "user_question"
@@ -13769,6 +13809,7 @@ fn format_other_item(
             error_summary: None,
             file_evidence: None,
             genui_blocks: None,
+            output_hidden: false,
         });
     }
 
@@ -13807,6 +13848,7 @@ fn format_other_item(
         error_summary: None,
         file_evidence: None,
         genui_blocks: None,
+        output_hidden: false,
     })
 }
 
@@ -13867,14 +13909,17 @@ fn clean_non_json_inline(raw: &str) -> Option<String> {
 
 fn summarize_output_text(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || is_redaction_marker(trimmed) {
         return None;
     }
     if looks_like_json_blob(trimmed) {
-        return serde_json::from_str::<serde_json::Value>(trimmed)
-            .ok()
-            .and_then(|val| summarize_json_value(&val))
-            .or_else(|| Some("결과 수신 완료".to_string()));
+        let parsed = serde_json::from_str::<serde_json::Value>(trimmed);
+        if parsed.is_ok() || starts_like_json(trimmed) {
+            return parsed
+                .ok()
+                .and_then(|val| summarize_json_value(&val))
+                .or_else(|| Some("결과 수신 완료".to_string()));
+        }
     }
     first_meaningful_line(trimmed)
 }
@@ -14032,6 +14077,27 @@ fn looks_like_json_blob(trimmed: &str) -> bool {
         || (trimmed.starts_with('[') && trimmed.ends_with(']'))
 }
 
+fn starts_like_json(trimmed: &str) -> bool {
+    trimmed
+        .strip_prefix(['{', '['])
+        .is_some_and(|rest| rest.trim_start().starts_with(['{', '[', '"']))
+}
+
+fn is_redaction_marker(text: &str) -> bool {
+    text.trim()
+        .strip_prefix("[REDACTED sha256:")
+        .and_then(|rest| rest.strip_suffix(']'))
+        .is_some_and(|hex| hex.len() == 12 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+fn hides_whole_output(output: Option<&str>, error: Option<&str>) -> bool {
+    output
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .or(error)
+        .is_some_and(is_redaction_marker)
+}
+
 fn first_meaningful_line(raw: &str) -> Option<String> {
     let line = raw.lines().map(str::trim).find(|l| !l.is_empty())?;
     let collapsed: String = line.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -14055,6 +14121,8 @@ fn truncate_inline(text: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::thread_pane::{OUTPUT_HIDDEN_NOTICE, build_thread_working_card_data};
+    use crate::working_card::{WorkingStep, WorkingStepStatus};
     use desk_protocol::{
         AssistantMessageFields, ItemRecord, Session, SessionStatus, ToolKind, ToolOutput,
         TranscriptUserInput, Turn, UserMessageFields,
@@ -19200,6 +19268,175 @@ Idle: 2
         }
         let _ = shutdown_tx.send(true);
         let _ = tokio::time::timeout(Duration::from_secs(2), sup_task).await;
+    }
+
+    fn tool_view(mut item: serde_json::Value) -> ThreadItemView {
+        item["id"] = "call".into();
+        let record = ItemRecord {
+            session_id: "s1".to_string(),
+            thread_id: "th1".to_string(),
+            turn_id: "t1".to_string(),
+            position: 0,
+            created_at: "2026-12-08T01:00:00Z".to_string(),
+            updated_at: "2026-12-08T01:00:00Z".to_string(),
+            item: serde_json::from_value(item).expect("item"),
+        };
+        item_to_view(&record, None, &mut HashSet::new()).expect("tool view")
+    }
+
+    fn card_steps(session_status: &str, views: &[ThreadItemView]) -> Vec<WorkingStep> {
+        let now = Instant::now();
+        build_thread_working_card_data(
+            "s1",
+            session_status,
+            false,
+            views,
+            None,
+            Some(now),
+            Some(now),
+            None,
+            false,
+            true,
+            now,
+        )
+        .expect("working card")
+        .steps
+    }
+
+    fn command_call(
+        tool_name: &str,
+        status: &str,
+        output: &str,
+        error: Option<&str>,
+    ) -> serde_json::Value {
+        let mut item = serde_json::json!({
+            "kind": "tool_call",
+            "toolKind": "command",
+            "toolName": tool_name,
+            "status": status,
+            "command": "cat .env",
+            "output": { "text": output, "truncated": false, "totalBytes": output.len() },
+        });
+        if let Some(message) = error {
+            item["error"] = serde_json::json!({ "message": message });
+        }
+        item
+    }
+
+    const MARKER: &str = "[REDACTED sha256:0123456789ab]";
+    const PROVIDER_TOOLS: [&str; 4] = ["Bash", "command_execution", "run_command", "acme_shell"];
+
+    #[test]
+    fn a_wholly_hidden_output_says_why_under_the_working_card_step() {
+        for tool in PROVIDER_TOOLS {
+            for (status, session, step_status) in [
+                ("completed", "idle", WorkingStepStatus::Done),
+                ("in_progress", "running", WorkingStepStatus::Running),
+                ("failed", "idle", WorkingStepStatus::Failed),
+            ] {
+                let output = format!("\n {MARKER} \n");
+                let view = tool_view(command_call(tool, status, &output, None));
+                assert_eq!(view.body, "cat .env", "{tool} {status}");
+                let steps = card_steps(session, &[view]);
+                assert_eq!(steps.len(), 1, "{tool} {status}");
+                assert_eq!(steps[0].status, step_status, "{tool} {status}");
+                assert_eq!(
+                    steps[0].notice,
+                    Some(OUTPUT_HIDDEN_NOTICE),
+                    "{tool} {status}"
+                );
+            }
+            for (output, error) in [(MARKER, Some(MARKER)), ("", Some(MARKER))] {
+                let view = tool_view(command_call(tool, "failed", output, error));
+                assert_eq!(view.meta.as_deref(), Some("실패"), "{tool}");
+                let steps = card_steps("idle", &[view]);
+                assert_eq!(steps[0].status, WorkingStepStatus::Failed, "{tool}");
+                assert_eq!(steps[0].notice, Some(OUTPUT_HIDDEN_NOTICE), "{tool}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_wholly_hidden_output_is_never_summarized_as_received() {
+        let untitled = tool_view(serde_json::json!({
+            "kind": "tool_call",
+            "toolKind": "other",
+            "toolName": "acme_shell",
+            "status": "completed",
+            "output": { "text": MARKER, "truncated": false, "totalBytes": 30 },
+        }));
+        assert_eq!(untitled.body, "acme_shell");
+        assert!(untitled.output_hidden);
+
+        for output in [
+            serde_json::json!(MARKER),
+            serde_json::json!({ "text": MARKER }),
+        ] {
+            let done = tool_view(serde_json::json!({
+                "kind": "tool_result",
+                "toolName": "acme_shell",
+                "output": output,
+            }));
+            assert_eq!(done.body, "acme_shell");
+            assert!(done.output_hidden);
+
+            let failed = tool_view(serde_json::json!({
+                "kind": "tool_result",
+                "toolName": "acme_shell",
+                "status": "failed",
+                "output": output,
+                "error": { "message": MARKER },
+            }));
+            assert_eq!(failed.body, "acme_shell");
+            assert_eq!(failed.meta.as_deref(), Some("실패"));
+            assert!(failed.output_hidden);
+        }
+    }
+
+    #[test]
+    fn a_shown_output_does_not_take_the_notice_of_a_hidden_one() {
+        let hidden = tool_view(command_call("Bash", "completed", MARKER, None));
+        let shown = tool_view(command_call("Bash", "completed", "ok", None));
+        let notices: Vec<_> = card_steps("idle", &[hidden.clone(), shown.clone(), hidden])
+            .into_iter()
+            .map(|step| step.notice)
+            .collect();
+        assert_eq!(
+            notices,
+            [Some(OUTPUT_HIDDEN_NOTICE), None, Some(OUTPUT_HIDDEN_NOTICE)]
+        );
+        assert_eq!(card_steps("idle", &[shown.clone(), shown]).len(), 1);
+    }
+
+    #[test]
+    fn bracketed_and_partly_hidden_output_is_kept_as_text() {
+        for (text, shown) in [
+            ("[INFO] ready [ok]", "[INFO] ready [ok]"),
+            (
+                "[REDACTED] in the header [REDACTED]",
+                "[REDACTED] in the header [REDACTED]",
+            ),
+            ("{name} is not set {hint}", "{name} is not set {hint}"),
+        ] {
+            assert_eq!(summarize_output_text(text).as_deref(), Some(shown));
+            assert_eq!(summarize_error_output_text(text).as_deref(), Some(shown));
+            let view = tool_view(command_call("Bash", "failed", text, None));
+            assert!(!view.output_hidden);
+            assert_eq!(card_steps("idle", &[view])[0].notice, None);
+        }
+        let partial = format!("TOKEN={MARKER}\nerror: denied");
+        let view = tool_view(command_call("Bash", "failed", &partial, None));
+        assert_eq!(view.error_summary.as_deref(), Some("error: denied"));
+        assert!(!view.output_hidden);
+        assert_eq!(
+            summarize_output_text(r#"{"ok":true"#).as_deref(),
+            Some(r#"{"ok":true"#)
+        );
+        assert_eq!(
+            summarize_output_text(r#"[{"ok":true,}]"#).as_deref(),
+            Some("결과 수신 완료")
+        );
+        assert_eq!(summarize_error_output_text(r#"[{"ok":true,}]"#), None);
     }
 
     #[test]

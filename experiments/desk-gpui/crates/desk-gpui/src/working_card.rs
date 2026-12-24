@@ -305,10 +305,16 @@ pub struct WorkingStep {
     pub kind: WorkingStepKind,
     pub label: String,
     pub detail: Option<String>,
+    pub notice: Option<&'static str>,
     pub status: WorkingStepStatus,
 }
 
 impl WorkingStep {
+    pub fn with_notice(mut self, notice: Option<&'static str>) -> Self {
+        self.notice = notice;
+        self
+    }
+
     pub fn running(
         kind: WorkingStepKind,
         label: impl Into<String>,
@@ -318,6 +324,7 @@ impl WorkingStep {
             kind,
             label: label.into(),
             detail,
+            notice: None,
             status: WorkingStepStatus::Running,
         }
     }
@@ -327,6 +334,7 @@ impl WorkingStep {
             kind,
             label: label.into(),
             detail,
+            notice: None,
             status: WorkingStepStatus::Done,
         }
     }
@@ -340,6 +348,7 @@ impl WorkingStep {
             kind,
             label: label.into(),
             detail,
+            notice: None,
             status: WorkingStepStatus::Skipped,
         }
     }
@@ -349,6 +358,7 @@ impl WorkingStep {
             kind,
             label: label.into(),
             detail,
+            notice: None,
             status: WorkingStepStatus::Failed,
         }
     }
@@ -978,7 +988,26 @@ fn render_step_row(
         )));
     }
 
-    row
+    let Some(notice) = step.notice else {
+        return row;
+    };
+    div()
+        .w_full()
+        .min_w_0()
+        .flex_shrink_0()
+        .flex()
+        .flex_col()
+        .child(row)
+        .child(
+            div()
+                .w_full()
+                .min_w_0()
+                .pl(px(space::S6U))
+                .text_size(px(type_scale::XS2))
+                .line_height(px(type_scale::LH_XS2))
+                .text_color(rgb(palette.fg3))
+                .child(notice),
+        )
 }
 
 fn render_streaming_prose(prose: &str, palette: &'static ThemePalette) -> Div {

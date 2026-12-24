@@ -553,6 +553,7 @@ fn snapshot_to_thread_items(snap: &SessionSnapshot) -> Vec<ThreadItemView> {
                 error_summary: None,
                 file_evidence: None,
                 genui_blocks: None,
+                output_hidden: false,
             }),
             Item::AssistantMessage(msg) => views.push(ThreadItemView {
                 id: id.clone(),
@@ -563,6 +564,7 @@ fn snapshot_to_thread_items(snap: &SessionSnapshot) -> Vec<ThreadItemView> {
                 error_summary: None,
                 file_evidence: None,
                 genui_blocks: core_blocks_for(&id, &msg.genui_blocks),
+                output_hidden: false,
             }),
             _ => {}
         }

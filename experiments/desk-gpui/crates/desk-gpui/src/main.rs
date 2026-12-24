@@ -29200,6 +29200,7 @@ mod tests {
             error_summary: None,
             file_evidence: None,
             genui_blocks: None,
+            output_hidden: false,
         };
         let u1 = item("u-1", thread_pane::ThreadRoleKind::User);
         let a1 = item("a-1", thread_pane::ThreadRoleKind::Assistant);

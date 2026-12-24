@@ -166,6 +166,8 @@ pub fn find_jump_anchor_row_index(
     None
 }
 
+pub(crate) const OUTPUT_HIDDEN_NOTICE: &str = "비밀 값이 있을 수 있어 출력을 가렸어요.";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThreadItemView {
     pub id: String,
@@ -174,6 +176,7 @@ pub struct ThreadItemView {
     pub body: String,
     pub meta: Option<String>,
     pub error_summary: Option<String>,
+    pub output_hidden: bool,
     pub file_evidence: Option<Arc<desk_protocol::file_evidence::FileEvidence>>,
     pub genui_blocks: Option<Arc<Vec<CoreInlineBlock>>>,
 }
@@ -10609,6 +10612,7 @@ fn push_compact_working_step(steps: &mut Vec<WorkingStep>, step: WorkingStep) {
     const MAX_VISIBLE_WORKING_STEPS: usize = 3;
     if let Some(prev) = steps.last_mut()
         && prev.label == step.label
+        && prev.notice == step.notice
     {
         prev.status = step.status;
         prev.kind = step.kind;
@@ -10760,7 +10764,8 @@ pub(crate) fn build_thread_working_card_data(
                     Some("실행 중") => continue,
                     _ => WorkingStep::done(kind, phase_label, None),
                 };
-                push_compact_working_step(&mut steps, step);
+                let notice = item.output_hidden.then_some(OUTPUT_HIDDEN_NOTICE);
+                push_compact_working_step(&mut steps, step.with_notice(notice));
             }
             ThreadRoleKind::Error => {
                 let is_hook_error = matches!(item.badge.as_str(), "훅 실패" | "훅 차단");
@@ -11841,6 +11846,7 @@ mod tests {
                 error_summary: None,
                 file_evidence: None,
                 genui_blocks: None,
+                output_hidden: false,
             },
             ThreadItemView {
                 id: "t-1".to_string(),
@@ -11851,6 +11857,7 @@ mod tests {
                 error_summary: None,
                 file_evidence: None,
                 genui_blocks: None,
+                output_hidden: false,
             },
             ThreadItemView {
                 id: "t-2".to_string(),
@@ -11861,6 +11868,7 @@ mod tests {
                 error_summary: None,
                 file_evidence: None,
                 genui_blocks: None,
+                output_hidden: false,
             },
         ];
 
@@ -11952,6 +11960,7 @@ mod tests {
                 error_summary: None,
                 file_evidence: None,
                 genui_blocks: None,
+                output_hidden: false,
             },
             ThreadItemView {
                 id: "a-plain".to_string(),
@@ -11962,6 +11971,7 @@ mod tests {
                 error_summary: None,
                 file_evidence: None,
                 genui_blocks: None,
+                output_hidden: false,
             },
         ];
         let streaming = build_thread_working_card_data(
@@ -12044,6 +12054,7 @@ mod tests {
                 error_summary: None,
                 file_evidence: None,
                 genui_blocks: None,
+                output_hidden: false,
             },
             ThreadItemView {
                 id: "h-1".to_string(),
@@ -12054,6 +12065,7 @@ mod tests {
                 error_summary: None,
                 file_evidence: None,
                 genui_blocks: None,
+                output_hidden: false,
             },
             ThreadItemView {
                 id: "t-1".to_string(),
@@ -12064,6 +12076,7 @@ mod tests {
                 error_summary: None,
                 file_evidence: None,
                 genui_blocks: None,
+                output_hidden: false,
             },
             ThreadItemView {
                 id: "h-2".to_string(),
@@ -12074,6 +12087,7 @@ mod tests {
                 error_summary: None,
                 file_evidence: None,
                 genui_blocks: None,
+                output_hidden: false,
             },
             ThreadItemView {
                 id: "a-1".to_string(),
@@ -12084,6 +12098,7 @@ mod tests {
                 error_summary: None,
                 file_evidence: None,
                 genui_blocks: None,
+                output_hidden: false,
             },
         ];
 
@@ -12172,6 +12187,7 @@ mod tests {
                 error_summary: None,
                 file_evidence: None,
                 genui_blocks: None,
+                output_hidden: false,
             },
             ThreadItemView {
                 id: "t-fail-1".to_string(),
@@ -12182,6 +12198,7 @@ mod tests {
                 error_summary: None,
                 file_evidence: None,
                 genui_blocks: None,
+                output_hidden: false,
             },
             ThreadItemView {
                 id: "t-fail-exit".to_string(),
@@ -12192,6 +12209,7 @@ mod tests {
                 error_summary: None,
                 file_evidence: None,
                 genui_blocks: None,
+                output_hidden: false,
             },
             ThreadItemView {
                 id: "t-cancel".to_string(),
@@ -12202,6 +12220,7 @@ mod tests {
                 error_summary: None,
                 file_evidence: None,
                 genui_blocks: None,
+                output_hidden: false,
             },
             ThreadItemView {
                 id: "t-run".to_string(),
@@ -12212,6 +12231,7 @@ mod tests {
                 error_summary: None,
                 file_evidence: None,
                 genui_blocks: None,
+                output_hidden: false,
             },
         ];
 
@@ -12253,6 +12273,7 @@ mod tests {
                 error_summary: None,
                 file_evidence: None,
                 genui_blocks: None,
+                output_hidden: false,
             },
             ThreadItemView {
                 id: "m-1".to_string(),
@@ -12263,6 +12284,7 @@ mod tests {
                 error_summary: None,
                 file_evidence: None,
                 genui_blocks: None,
+                output_hidden: false,
             },
             ThreadItemView {
                 id: "m-2".to_string(),
@@ -12273,6 +12295,7 @@ mod tests {
                 error_summary: None,
                 file_evidence: None,
                 genui_blocks: None,
+                output_hidden: false,
             },
             ThreadItemView {
                 id: "m-3".to_string(),
@@ -12283,6 +12306,7 @@ mod tests {
                 error_summary: None,
                 file_evidence: None,
                 genui_blocks: None,
+                output_hidden: false,
             },
             ThreadItemView {
                 id: "m-4".to_string(),
@@ -12293,6 +12317,7 @@ mod tests {
                 error_summary: None,
                 file_evidence: None,
                 genui_blocks: None,
+                output_hidden: false,
             },
             ThreadItemView {
                 id: "m-5".to_string(),
@@ -12303,6 +12328,7 @@ mod tests {
                 error_summary: None,
                 file_evidence: None,
                 genui_blocks: None,
+                output_hidden: false,
             },
         ];
         assert_eq!(visible_thread_item_count(&mcp_items), 1);
@@ -12416,6 +12442,7 @@ mod tests {
                     error_summary: None,
                     file_evidence: None,
                     genui_blocks: None,
+                    output_hidden: false,
                 })
                 .collect::<Vec<_>>()
         };
@@ -14361,6 +14388,7 @@ mod tests {
                 error_summary: None,
                 file_evidence: None,
                 genui_blocks: None,
+                output_hidden: false,
             },
             ThreadItemView {
                 id: "item-2".to_string(),
@@ -14371,6 +14399,7 @@ mod tests {
                 error_summary: None,
                 file_evidence: None,
                 genui_blocks: None,
+                output_hidden: false,
             },
             ThreadItemView {
                 id: "item-3".to_string(),
@@ -14381,6 +14410,7 @@ mod tests {
                 error_summary: None,
                 file_evidence: None,
                 genui_blocks: None,
+                output_hidden: false,
             },
         ];
         let mut thread_ids = HashMap::new();
@@ -14546,6 +14576,7 @@ mod tests {
             error_summary: Some("error[E0425]: cannot find value `x`".to_string()),
             file_evidence: None,
             genui_blocks: None,
+            output_hidden: false,
         };
         assert_eq!(
             tool_row_error_state(&with_summary),
@@ -14561,6 +14592,7 @@ mod tests {
             error_summary: Some("   ".to_string()),
             file_evidence: None,
             genui_blocks: None,
+            output_hidden: false,
         };
         assert_eq!(tool_row_error_state(&failed_meta_only), (true, None));
 
@@ -14573,6 +14605,7 @@ mod tests {
             error_summary: None,
             file_evidence: None,
             genui_blocks: None,
+            output_hidden: false,
         };
         assert_eq!(tool_row_error_state(&ok), (false, None));
     }
@@ -14637,6 +14670,7 @@ mod tests {
                 error_summary: None,
                 file_evidence: None,
                 genui_blocks: None,
+                output_hidden: false,
             },
             ThreadItemView {
                 id: "e1".to_string(),
@@ -14647,6 +14681,7 @@ mod tests {
                 error_summary: None,
                 file_evidence: None,
                 genui_blocks: None,
+                output_hidden: false,
             },
         ];
         let card = build_thread_working_card_data(
@@ -14685,6 +14720,7 @@ mod tests {
                 error_summary: None,
                 file_evidence: None,
                 genui_blocks: None,
+                output_hidden: false,
             },
             ThreadItemView {
                 id: "e1".to_string(),
@@ -14695,6 +14731,7 @@ mod tests {
                 error_summary: None,
                 file_evidence: None,
                 genui_blocks: None,
+                output_hidden: false,
             },
             ThreadItemView {
                 id: "h1".to_string(),
@@ -14705,6 +14742,7 @@ mod tests {
                 error_summary: None,
                 file_evidence: None,
                 genui_blocks: None,
+                output_hidden: false,
             },
         ];
         let card = build_thread_working_card_data(
@@ -14743,6 +14781,7 @@ mod tests {
                 error_summary: None,
                 file_evidence: None,
                 genui_blocks: None,
+                output_hidden: false,
             },
             ThreadItemView {
                 id: "h1".to_string(),
@@ -14753,6 +14792,7 @@ mod tests {
                 error_summary: None,
                 file_evidence: None,
                 genui_blocks: None,
+                output_hidden: false,
             },
         ];
         let card = build_thread_working_card_data(

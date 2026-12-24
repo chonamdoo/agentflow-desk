@@ -81,7 +81,10 @@ use crate::task_pane::{
     SidebarSelection, TaskListPane, TaskSessionItem,
 };
 use crate::theme::{ThemeMode, ThemePalette, sidebar_scroll};
-use crate::thread_pane::{ThreadItemView, ThreadPane, ThreadRoleKind, WORK_ITEMS_LIST_MAX_H_PX};
+use crate::thread_pane::{
+    ThreadItemView, ThreadPane, ThreadRoleKind, WORK_ITEMS_LIST_MAX_H_PX,
+    build_thread_working_card_data,
+};
 use crate::ui_components::factory_stop::FactoryStopControl;
 use crate::ui_components::{
     ChildLayoutProbe, probe_div_children, render_connections_channel_chips, render_custom_flow_chip,
@@ -90,7 +93,7 @@ use crate::workbench_git_pane::{WorkbenchGitCallbacks, WorkbenchGitPane, Workben
 use crate::working_card::{
     WorkingBotIdentity, WorkingCardData, WorkingDetails, WorkingHeaderKind, WorkingNote,
     WorkingNoteKind, WorkingRoomData, WorkingRoomEntry, WorkingStage, WorkingStep, WorkingStepKind,
-    WorkingStepStatus, WorkingVisualState, render_working_room_observed,
+    WorkingStepStatus, WorkingVisualState, render_working_card, render_working_room_observed,
 };
 
 type ProbeMap = Arc<Mutex<BTreeMap<&'static str, Bounds<Pixels>>>>;
@@ -2005,6 +2008,7 @@ fn sample_audit_thread_messages(count: usize) -> Vec<ThreadItemView> {
             error_summary: None,
             file_evidence: None,
             genui_blocks: None,
+            output_hidden: false,
         })
         .collect()
 }
@@ -2316,6 +2320,7 @@ fn measure_thread_continuity(
         error_summary: None,
         file_evidence: None,
         genui_blocks: None,
+        output_hidden: false,
     };
     let mut rows: Vec<_> = (0..30).map(message).collect();
     let refresh = |cx: &mut App, rows: &[ThreadItemView]| {
@@ -2473,6 +2478,64 @@ fn measure_thread_continuity(
     assert!(!probe.lock().unwrap().contains_key("thread-jump"));
 }
 
+fn measure_hidden_output_notice(window: &mut Window, cx: &mut App, failures: &mut Vec<String>) {
+    let palette = ThemePalette::for_mode(ThemeMode::Dark);
+    for width in [320.0, 780.0] {
+        let [plain, noted] = [false, true].map(|output_hidden| {
+            let failed = ThreadItemView {
+                id: "hidden-output".into(),
+                badge: "Bash".into(),
+                role_kind: ThreadRoleKind::Tool,
+                body: "cat .env".into(),
+                meta: Some("실패".into()),
+                error_summary: None,
+                file_evidence: None,
+                genui_blocks: None,
+                output_hidden,
+            };
+            let now = std::time::Instant::now();
+            let card = build_thread_working_card_data(
+                "session",
+                "idle",
+                false,
+                &[failed],
+                None,
+                Some(now),
+                Some(now),
+                None,
+                false,
+                true,
+                now,
+            )
+            .expect("working card");
+            let slot: Rc<RefCell<Option<Bounds<Pixels>>>> = Rc::new(RefCell::new(None));
+            let capture = Rc::clone(&slot);
+            let root = div()
+                .w(px(width))
+                .on_children_prepainted(move |children, _, _| {
+                    if let Some(b) = children.first().copied() {
+                        *capture.borrow_mut() = Some(b);
+                    }
+                })
+                .child(render_working_card(
+                    &card,
+                    &Default::default(),
+                    palette,
+                    false,
+                ));
+            prepaint_sized(root.into_any_element(), width, 600.0, window, cx);
+            let bounds = slot.borrow().unwrap_or_default();
+            px_f(bounds.size.height)
+        });
+        println!("hidden_output width={width} plain={plain:.1} noted={noted:.1}");
+        if noted < plain + 12.0 {
+            failures.push(format!(
+                "hidden_output width={width}: no notice line under the working card step"
+            ));
+        }
+    }
+}
+
 fn measure_turn_diff(window: &mut Window, cx: &mut App, failures: &mut Vec<String>) {
     use crate::thread_pane::{ThreadItemView, ThreadRoleKind};
     use desk_protocol::Item;
@@ -2516,6 +2579,7 @@ fn measure_turn_diff(window: &mut Window, cx: &mut App, failures: &mut Vec<Strin
                         error_summary: None,
                         file_evidence: message.file_evidence,
                         genui_blocks: None,
+                        output_hidden: false,
                     }],
                 );
                 pane
@@ -3670,6 +3734,7 @@ fn measure_working_card(
                     kind: WorkingStepKind::RunCommand,
                     label: "cargo clippy --all-targets".to_string(),
                     detail: Some("experiments/desk-gpui/crates/desk-gpui/src/bots_pane.rs".to_string()),
+                    notice: None,
                     status: WorkingStepStatus::Done,
                 }],
                 streaming_prose: Some(
@@ -6919,6 +6984,7 @@ fn measure_w7c_thread_memory_soak(window: &mut Window, cx: &mut App, failures: &
                     error_summary: None,
                     file_evidence: None,
                     genui_blocks: None,
+                    output_hidden: false,
                 })
                 .collect::<Vec<_>>();
             p.set_items(sid.clone(), items);
@@ -6972,6 +7038,7 @@ fn run_audit(window: &mut Window, cx: &mut App) -> Vec<String> {
         return failures;
     }
     measure_turn_diff(window, cx, &mut failures);
+    measure_hidden_output_notice(window, cx, &mut failures);
     if std::env::args().skip(1).any(|arg| arg == "turn_diff") {
         return failures;
     }

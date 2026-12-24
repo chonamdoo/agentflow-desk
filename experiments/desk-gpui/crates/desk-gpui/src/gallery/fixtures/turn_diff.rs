@@ -52,6 +52,7 @@ fn build_pane(fx: &mut FixtureCx, evidence: Arc<FileEvidence>, expand: bool) -> 
                 error_summary: None,
                 file_evidence: Some(evidence),
                 genui_blocks: None,
+                output_hidden: false,
             }],
         );
         pane.displayed_session_id = Some(SESSION_ID.into());
