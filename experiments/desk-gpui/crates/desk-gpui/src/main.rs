@@ -16628,6 +16628,10 @@ impl DeskApp {
         }
 
         self.thread_pane.update(cx, |pane, _| {
+            if let Some(snap) = &state.snapshot {
+                let held = snap.sessions.iter().map(|s| s.id.as_str());
+                pane.note_held(listed_by.as_ref(), held);
+            }
             pane.note_listed(
                 listed_by.as_ref(),
                 state

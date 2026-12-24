@@ -62,3 +62,16 @@ fn a_link_waits_for_its_own_computer_and_goes_quiet_when_the_chat_leaves_the_lis
     chats.record(chat("mac", "D"), "E");
     assert!(chats.awaits(&mac, "E"));
 }
+
+#[test]
+fn a_chat_the_server_holds_but_the_list_hides_is_not_waited_for() {
+    let mut chats = MovedChats::default();
+    let mac: Arc<str> = Arc::from("mac");
+    chats.record(chat("mac", "A"), "B");
+    chats.settle(&Arc::from("studio"), ["B"].into_iter());
+    assert!(chats.awaits(&mac, "B"));
+    chats.settle(&mac, ["A", "B"].into_iter());
+    chats.list(Some(&mac), ["A"].into_iter());
+    assert!(!chats.awaits(&mac, "B"));
+    assert_eq!(chats.reachable(&chat("mac", "A")), None);
+}

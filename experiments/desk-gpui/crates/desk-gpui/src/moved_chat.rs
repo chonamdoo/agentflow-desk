@@ -53,11 +53,16 @@ impl MovedChats {
             return;
         };
         let listed: HashSet<String> = ids.map(str::to_owned).collect();
+        self.settle(server, listed.iter().map(String::as_str));
+        self.listed.insert(Arc::clone(server), listed);
+    }
+
+    fn settle<'a>(&mut self, server: &Arc<str>, held: impl Iterator<Item = &'a str>) {
+        let held: HashSet<&str> = held.collect();
         self.unlisted.retain(|origin| {
             origin.server != *server
-                || !matches!(&origin.chat, Chat::Existing(id) if listed.contains(id.as_ref()))
+                || !matches!(&origin.chat, Chat::Existing(id) if held.contains(id.as_ref()))
         });
-        self.listed.insert(Arc::clone(server), listed);
     }
 
     fn has(&self, server: &Arc<str>, id: &str) -> bool {
@@ -117,6 +122,18 @@ impl ThreadPane {
 
     fn bound_server(&self) -> Option<&Arc<str>> {
         self.send_server.as_ref().filter(|_| self.send_ready)
+    }
+
+    pub(crate) fn note_held<'a>(
+        &mut self,
+        from: Option<&Arc<str>>,
+        ids: impl Iterator<Item = &'a str>,
+    ) {
+        if let Some(server) = from
+            && self.bound_server() == from
+        {
+            self.moved_chats.settle(server, ids);
+        }
     }
 
     pub(crate) fn note_listed<'a>(

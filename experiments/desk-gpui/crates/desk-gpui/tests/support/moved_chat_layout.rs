@@ -359,5 +359,58 @@ fn switch_computers(window: &mut Window, cx: &mut App) {
         "another computer's list answered for this one"
     );
     assert_eq!(card(cx).as_deref(), Some("B"));
+
+    app.update(cx, |app, cx| {
+        app.thread_pane.update(cx, |pane, cx| {
+            assert!(pane.retry_session_prompt(mac, "F", "보관될 말".to_owned(), cx));
+        });
+    });
+    tell(
+        BackendMsg::ChatSendFinished {
+            request: 2,
+            result: Ok(Some("E".to_owned())),
+        },
+        cx,
+    );
+    let card_on_f = |cx: &mut App| {
+        app.update(cx, |app, cx| {
+            app.thread_pane.update(cx, |pane, _| {
+                open(pane, "F");
+                pane.moved_chat().map(str::to_owned)
+            })
+        })
+    };
+    assert_eq!(card_on_f(cx).as_deref(), Some("E"));
+    assert!(waits("E", cx));
+    app.update(cx, |app, _| {
+        app.center_mode = CenterMode::Project;
+        app.active_session_id = Some("E".to_owned());
+    });
+    let mut archived = desk_state(2, Some(&["A", "B", "F", "E"]));
+    for session in archived.snapshot.iter_mut().flat_map(|s| &mut s.sessions) {
+        if session.id == "E" {
+            session.archived_at = Some("2026-12-23T00:00:00Z".to_owned());
+        }
+    }
+    tell(
+        BackendMsg::ConnectionSnapshotUpdated(mac, Box::new(archived)),
+        cx,
+    );
+    assert!(
+        !waits("E", cx),
+        "a chat archived before the list showed it is still waited for"
+    );
+    assert_eq!(card_on_f(cx), None);
+    assert_ne!(app.read(cx).active_session_id.as_deref(), Some("E"));
+
+    tell(
+        BackendMsg::RealtimeConnectionChanged(ConnectionState::Disconnected),
+        cx,
+    );
+    assert_eq!(
+        card(cx).as_deref(),
+        Some("B"),
+        "the chat stays readable over a dropped connection, so does its card"
+    );
     println!("moved_chat lists stay with their computer");
 }
