@@ -78,6 +78,7 @@ data class ReviewConfigStatus(
     val supportsEffort: Map<String, Boolean> = emptyMap(),
     val parseIssues: List<String> = emptyList(),
     val kitCapabilities: List<String> = emptyList(),
+    val providers: ProviderDirectory = ProviderDirectory(),
 )
 
 @Immutable
@@ -127,14 +128,8 @@ object ReviewPolicyDrafts {
 
     private val AUTH_LOST_STATES = setOf("not_connected", "needs_login", "missing_key", "error")
 
-    fun normalizeProvider(raw: String): String = when (val lower = raw.trim().lowercase()) {
-        "claude-code" -> "claude"
-        "antigravity" -> "agy"
-        else -> lower
-    }
-
     fun unitFor(status: ReviewConfigStatus, provider: String): ReviewUnit? =
-        status.units.firstOrNull { normalizeProvider(it.provider) == normalizeProvider(provider) }
+        status.units.firstOrNull { status.providers.keyOf(it.provider) == status.providers.keyOf(provider) }
 
     fun accountOptions(unit: ReviewUnit?): List<ReviewAccountOption> {
         val ids = unit?.accountIds ?: return emptyList()
@@ -143,10 +138,10 @@ object ReviewPolicyDrafts {
     }
 
     fun modelsFor(status: ReviewConfigStatus, provider: String): List<ReviewModelOption> =
-        status.availableModels[normalizeProvider(provider)] ?: status.availableModels[provider] ?: emptyList()
+        status.availableModels[status.providers.keyOf(provider)] ?: status.availableModels[provider] ?: emptyList()
 
     fun effortsFor(status: ReviewConfigStatus, provider: String, modelId: String?): List<String> {
-        val key = normalizeProvider(provider)
+        val key = status.providers.keyOf(provider)
         val supports = status.supportsEffort[key] ?: status.supportsEffort[provider] ?: false
         if (!supports) return emptyList()
         val models = modelsFor(status, key)
@@ -171,8 +166,8 @@ object ReviewPolicyDrafts {
 
     private fun defaultProviderForNewSlot(status: ReviewConfigStatus, existing: List<ReviewPolicySlot>): String {
         val pool = candidatePool(status)
-        val used = existing.map { normalizeProvider(it.primary.provider) }.toSet()
-        return pool.firstOrNull { normalizeProvider(it.provider) !in used }?.provider ?: pool.firstOrNull()?.provider.orEmpty()
+        val used = existing.map { status.providers.keyOf(it.primary.provider) }.toSet()
+        return pool.firstOrNull { status.providers.keyOf(it.provider) !in used }?.provider ?: pool.firstOrNull()?.provider.orEmpty()
     }
 
     private fun nextSlotId(existing: List<ReviewPolicySlot>): String {
@@ -218,8 +213,8 @@ object ReviewPolicyDrafts {
     fun addSlot(draft: ReviewPolicyDraft, status: ReviewConfigStatus): ReviewPolicyDraft {
         val provider = defaultProviderForNewSlot(status, draft.slots)
         if (provider.isEmpty()) return draft
-        val usedKeys = draft.slots.map { candidateKey(it.primary) }.toSet()
-        val unused = accountOptions(unitFor(status, provider)).firstOrNull { "${normalizeProvider(provider)}:${it.id}" !in usedKeys }
+        val usedKeys = draft.slots.map { candidateKey(status, it.primary) }.toSet()
+        val unused = accountOptions(unitFor(status, provider)).firstOrNull { "${status.providers.keyOf(provider)}:${it.id}" !in usedKeys }
         val slot = ReviewPolicySlot(nextSlotId(draft.slots), defaultCandidate(status, provider, unused?.id))
         return draft.copy(slots = draft.slots + slot)
     }
@@ -238,7 +233,7 @@ object ReviewPolicyDrafts {
         effort: String? = null,
     ): ReviewCandidate {
         val nextProvider = provider ?: current.provider
-        if (normalizeProvider(nextProvider) != normalizeProvider(current.provider)) return defaultCandidate(status, nextProvider)
+        if (status.providers.keyOf(nextProvider) != status.providers.keyOf(current.provider)) return defaultCandidate(status, nextProvider)
         val nextModel = (model ?: current.model)?.takeIf { it.isNotBlank() }
         val valid = effortsFor(status, nextProvider, nextModel)
         val nextEffort = (effort ?: current.effort)?.takeIf { it.isNotBlank() && it in valid }
@@ -256,10 +251,10 @@ object ReviewPolicyDrafts {
 
     fun addBackup(draft: ReviewPolicyDraft, slotIndex: Int, status: ReviewConfigStatus): ReviewPolicyDraft {
         val target = draft.slots.getOrNull(slotIndex) ?: return draft
-        val existing = (listOf(target.primary) + target.backups).map { candidateKey(it) }.toSet()
+        val existing = (listOf(target.primary) + target.backups).map { candidateKey(status, it) }.toSet()
         val pool = candidatePool(status)
         val chosen = pool.firstNotNullOfOrNull { unit ->
-            accountOptions(unit).firstOrNull { "${normalizeProvider(unit.provider)}:${it.id}" !in existing }
+            accountOptions(unit).firstOrNull { "${status.providers.keyOf(unit.provider)}:${it.id}" !in existing }
                 ?.let { defaultCandidate(status, unit.provider, it.id) }
         } ?: defaultCandidate(status, pool.firstOrNull()?.provider ?: target.primary.provider)
         return mapSlot(draft, slotIndex) { it.copy(backups = it.backups + chosen) }
@@ -332,7 +327,7 @@ object ReviewPolicyDrafts {
         return "독립 제공자 $independent / 정족수 $required ($floor)"
     }
 
-    private fun candidateKey(candidate: ReviewCandidate) = "${normalizeProvider(candidate.provider)}:${candidate.accountId}"
+    private fun candidateKey(status: ReviewConfigStatus, candidate: ReviewCandidate) = "${status.providers.keyOf(candidate.provider)}:${candidate.accountId}"
 
     fun windowBadge(window: ReviewLimitWindow): ReviewLifecycleBadge? {
         val id = window.windowId.lowercase()
@@ -364,15 +359,16 @@ object ReviewPolicyDrafts {
         accounts: List<ReviewAccountState>,
         windows: List<ReviewLimitWindow>,
         attempts: List<ReviewAttemptSignal>,
+        providers: ProviderDirectory = ProviderDirectory(),
     ): List<ReviewLifecycleBadge> {
-        val provider = normalizeProvider(unit.provider)
+        val provider = providers.keyOf(unit.provider)
         val seen = mutableSetOf<ReviewLifecycleKind>()
         val badges = mutableListOf<ReviewLifecycleBadge>()
         fun push(badge: ReviewLifecycleBadge) {
             if (seen.add(badge.kind)) badges += badge
         }
-        windows.filter { normalizeProvider(it.provider) == provider }.mapNotNull(::windowBadge).forEach(::push)
-        val owned = accounts.filter { normalizeProvider(it.provider) == provider }
+        windows.filter { providers.keyOf(it.provider) == provider }.mapNotNull(::windowBadge).forEach(::push)
+        val owned = accounts.filter { providers.keyOf(it.provider) == provider }
         if (owned.any { it.archived || !it.enabled }) {
             push(ReviewLifecycleBadge(ReviewLifecycleKind.CANCELLED, "취소·비활성 계정", "비활성화되었거나 해제된 계정으로 이전 응답은 채택되지 않습니다.", StatusTone.IDLE))
         }
@@ -383,7 +379,7 @@ object ReviewPolicyDrafts {
         } else if (owned.any { it.authState == "expiring" }) {
             push(ReviewLifecycleBadge(ReviewLifecycleKind.REAUTH, "재인증 필요", "로그인 만료가 임박해 재인증이 필요합니다.", StatusTone.NEEDS))
         }
-        attempts.filter { normalizeProvider(it.provider) == provider }.forEach { attempt ->
+        attempts.filter { providers.keyOf(it.provider) == provider }.forEach { attempt ->
             val token = "${attempt.status.orEmpty()} ${attempt.verdict.orEmpty()}".lowercase()
             when {
                 "fallback" in token || "failover" in token ->

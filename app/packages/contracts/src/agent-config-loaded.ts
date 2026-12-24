@@ -43,7 +43,7 @@ export const LoadedAgentConfig = z.object({
   skills: z.array(AgentSkill),
   subagents: z.array(AgentConfigFile),
   /** Enabled MCP servers, including CodeDen's own. */
-  mcpServers: z.array(McpServerEntry),
+  mcpServers: z.array(McpServerEntry.extend({ provider: z.string() })),
   /** Hooks from the provider's settings files; null when its native config has no hooks. */
   hooks: LoadedHooks.nullable(),
 });
