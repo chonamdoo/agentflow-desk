@@ -58,7 +58,9 @@ async function startWithPm(page: Page) {
     role: "pm",
     input: { text: "남은 자리는 어떻게 계산해?" },
   });
-  await expect.poll(async () => (await api("GET", `/sessions/${pm.id}`)).turns.length).toBe(1);
+  await expect
+    .poll(async () => (await api("GET", `/sessions/${pm.id}`)).turns[0]?.status)
+    .toBe("completed");
   await page.goto(server.launchUrl);
   return { server, api, projectId: project.id as string };
 }
@@ -125,6 +127,9 @@ test("a closed side chat can be opened again while the factory PM chat sheet sta
       await page.setViewportSize({ width, height });
       await page.goto(`${server.url}/projects/${projectId}/factory/view`);
       await page.getByTestId(opener).click();
+      await expect(
+        page.getByRole("dialog").getByText(ANSWER, { exact: true }).last(),
+      ).toBeVisible();
       const box = page.getByRole("combobox", { name: "메시지" });
       await box.fill(`/btw ${width} 화면에서 남은 일은?`);
       await box.press("Enter");
