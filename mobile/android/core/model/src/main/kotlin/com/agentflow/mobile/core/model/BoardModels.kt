@@ -302,13 +302,7 @@ data class EvidenceTarget(
     val headSha: String?,
     val actions: List<AfActionRef>,
     val parallelReview: ParallelReviewProgress? = null,
-)
-
-/** An action the ledger offers on a run. The client never builds argv; the server derives it from the projection. */
-data class AfActionRef(
-    val index: Int,
-    val op: String,
-    val label: String,
+    val stopReason: AttachStopReason? = null,
 )
 
 data class VisualEvidence(

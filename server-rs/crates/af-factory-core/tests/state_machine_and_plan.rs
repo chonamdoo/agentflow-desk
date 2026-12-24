@@ -3,7 +3,7 @@ use af_factory_core::{
     GateReport, HeldPreviousStage, HeldReason, InboxKind, InboxPriority, IssueRef, ItemEvent,
     ItemStage, ItemState, LocalDay, LoopPhase, LoopState, Observations, PauseReason, PrRef,
     Rejected, RejectedReason, RunDesired, RunEndOutcome, StageData, StopReason, TrustKind,
-    VerifySubstage, WaitingKind, WorkType, admit_issue, next, plan,
+    VerifySubstage, WORKER_REFUSED_CODE, WaitingKind, WorkType, admit_issue, next, plan,
 };
 use af_review_gate::manifest::DiffIntegrity;
 
@@ -2094,6 +2094,66 @@ fn model_conformance_retry_and_kill_switch_guard_table() {
 }
 
 #[test]
+fn selected_provider_is_set_once_and_survives_retry() {
+    let select = |provider: &str| ItemEvent::ProviderSelected {
+        provider: provider.to_string(),
+    };
+    let queued = admit_issue(
+        "item-60",
+        sample_issue(60, "alice", 100),
+        true,
+        WorkType::Bug,
+        Some("req-60".to_string()),
+    )
+    .expect("queued");
+    assert_eq!(queued.provider, None);
+    assert_eq!(
+        next(&queued, select(" ")),
+        Err(Rejected::EmptyField { field: "provider" })
+    );
+    let selected = next(&queued, select("first")).expect("selected");
+    assert_eq!(selected.provider.as_deref(), Some("first"));
+    assert_eq!(selected.data, queued.data);
+    assert_eq!(
+        next(&selected, select("second")),
+        Err(Rejected::ProviderAlreadySelected {
+            provider: "first".to_string()
+        })
+    );
+
+    let building = next(&selected, ItemEvent::StartInitiated).expect("building");
+    let failed = next(
+        &building,
+        ItemEvent::StartRefused {
+            code: "dirty_leader".to_string(),
+        },
+    )
+    .expect("failed");
+    let retried = next(
+        &failed,
+        ItemEvent::Retry {
+            new_request_id: "req-60b".to_string(),
+            board_check: BoardRunCheck::default(),
+        },
+    )
+    .expect("retried");
+    assert_eq!(retried.provider.as_deref(), Some("first"));
+
+    let old: ItemState = serde_json::from_value({
+        let mut raw = serde_json::to_value(&queued).expect("json");
+        assert!(
+            raw.as_object_mut()
+                .expect("object")
+                .remove("provider")
+                .is_none()
+        );
+        raw
+    })
+    .expect("item without a provider");
+    assert_eq!(old, queued);
+}
+
+#[test]
 fn start_deferred_returns_unattached_building_to_queued_preserving_request_id() {
     let queued = admit_issue(
         "item-61",
@@ -2104,7 +2164,7 @@ fn start_deferred_returns_unattached_building_to_queued_preserving_request_id() 
     )
     .expect("queued");
     let initiated = next(&queued, ItemEvent::StartInitiated).expect("initiated");
-    for code in ["at_capacity", "busy", "on_hold"] {
+    for code in ["at_capacity", "busy", "on_hold", WORKER_REFUSED_CODE] {
         let deferred = next(
             &initiated,
             ItemEvent::StartDeferred {

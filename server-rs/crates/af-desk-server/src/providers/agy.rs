@@ -11,7 +11,7 @@ use tokio::process::{ChildStdin, Command};
 
 use crate::agy_account::{
     AGY_CLI_FORCE_FILE_TOKEN_STORAGE_ENV, AgyUsageProvenance, assess_agy_account_profile,
-    canonical_agy_account_scope_key, global_agy_acp_session_tracker, resolve_agy_account_env,
+    canonical_agy_account_scope_key, resolve_agy_account_env,
 };
 use crate::agy_acp::{AGY_ACP_ARGS, AGY_ACP_STRIP_ENV_KEYS, AcpTurnPlan, MAX_ACP_LINE_BYTES};
 use crate::chat_attachments::{append_attachments_prompt_block, collect_attachment_parent_dirs};
@@ -68,18 +68,13 @@ const MAX_PROBE_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
 static GLOBAL_AGY_QUOTA_CACHE: LazyLock<AgyQuotaProbeCache> =
     LazyLock::new(AgyQuotaProbeCache::default);
 
-pub(crate) fn current_agy_auth_generation(scope_key: &str) -> u64 {
-    GLOBAL_AGY_QUOTA_CACHE
-        .provenance()
-        .current_generation(scope_key)
+pub(crate) fn process_agy_auth_records() -> &'static AgyProvenanceUsageCache {
+    GLOBAL_AGY_QUOTA_CACHE.provenance()
 }
 
-pub(crate) fn bump_agy_auth_generation(scope_key: &str) -> u64 {
-    let next = GLOBAL_AGY_QUOTA_CACHE
-        .provenance()
-        .bump_generation(scope_key);
-    global_agy_acp_session_tracker().invalidate_account(scope_key);
-    next
+#[cfg(any(test, feature = "test-support"))]
+pub fn global_agy_acp_session_tracker() -> &'static crate::agy_account::AgyAcpSessionTracker {
+    process_agy_auth_records().acp_sessions()
 }
 
 /// ACP sandbox and policy resolution produced by `AgyAdapter::permission_plan`.
@@ -118,6 +113,8 @@ impl ProviderAdapter for AgyAdapter {
             channel: InstructionChannel::FirstTurnPromptWithResumeFallback,
             handoff_on_resume: true,
             reports_compaction: false,
+            session_self_read_root_files: &["AGENTS.md", "GEMINI.md"],
+            bot_self_read_root_files: &["AGENTS.md", "GEMINI.md"],
         },
         models: ModelPolicy {
             refresh: ModelRefreshPolicy::ManualOnly,
@@ -174,7 +171,7 @@ impl ProviderAdapter for AgyAdapter {
             ),
             usage_mode: REGISTRATION.usage_mode,
             usage_tokens: REGISTRATION.usage_tokens,
-            live_todo_stream: crate::providers::StructuredProgressSupport::Unsupported,
+            live_todo_stream: crate::providers::StructuredProgressSupport::Supported,
             live_subagent_stream: crate::providers::StructuredProgressSupport::Unsupported,
             live_tool_approval: true,
             interactive_question: false,
@@ -183,6 +180,7 @@ impl ProviderAdapter for AgyAdapter {
             hooks: false,
             skill_switches: false,
         },
+        unrecorded_worker: false,
         skills: super::SkillSpec {
             project_dir: Some(".agents/skills"),
             override_store: None,
@@ -361,6 +359,7 @@ impl TurnLauncher for AgyAdapter {
 
         TurnTransport::AcpSession {
             spawn: ProcessSpec {
+                input: None,
                 args,
                 env,
                 env_remove,
@@ -884,7 +883,6 @@ async fn probe_agy_usage_with_provenance_and_version(
     });
     if options.allow_system_dirs && report.failure_kind == Some(AgyUsageFailureKind::AuthExpired) {
         let bumped_gen = cache.bump_generation(&scope_key);
-        global_agy_acp_session_tracker().invalidate_account(&scope_key);
         report.auth_generation = bumped_gen;
         let bumped_key = AgyUsageProvenanceCacheKey {
             account_id: scope_key,

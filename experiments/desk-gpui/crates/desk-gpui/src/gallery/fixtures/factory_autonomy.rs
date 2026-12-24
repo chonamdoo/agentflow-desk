@@ -2,6 +2,7 @@ use std::sync::{Arc, OnceLock};
 
 use desk_protocol::{
     FactoryLoopRecord, FactoryProjectState, FactoryStartThrottle, FactoryThrottleReason,
+    FactoryWorkerRefusal,
 };
 use gpui::{AppContext, IntoElement, ParentElement, Styled, div};
 use serde_json::{Value, json};
@@ -18,6 +19,8 @@ use crate::gallery::registry::{
 use crate::ui_components::factory_stop::FactoryStopControl;
 
 const SOURCES: &[&str] = &["factory_incidents_pane.rs"];
+const WORKER_REFUSAL_MESSAGE: &str =
+    "Future Coder은(는) 코딩 작업자로 쓸 수 없어요. 다른 프로바이더를 골라 주세요.";
 
 pub const ENTRIES: &[GalleryEntry] = &[
     GalleryEntry {
@@ -30,10 +33,13 @@ pub const ENTRIES: &[GalleryEntry] = &[
                 "assisted",
                 None,
                 Some(12.5),
-                Some(FactoryStartThrottle {
-                    reason: FactoryThrottleReason::CostUnknown,
-                    detail: Some("usd_missing".into()),
-                }),
+                FactoryProjectState {
+                    start_throttle: Some(FactoryStartThrottle {
+                        reason: FactoryThrottleReason::CostUnknown,
+                        detail: Some("usd_missing".into()),
+                    }),
+                    ..FactoryProjectState::default()
+                },
             )
         },
         viewports: ViewportSet::DEFAULT,
@@ -45,6 +51,37 @@ pub const ENTRIES: &[GalleryEntry] = &[
                 "비용을 확인하지 못해 새 실행 시작을 멈춤 (cost_unknown) usd_missing".into(),
                 "!text:오늘 사용 $12.50".into(),
             ]
+        }),
+        min_nodes: None,
+    },
+    GalleryEntry {
+        screen: ScreenId::FactoryAutonomy,
+        state: "worker-refused",
+        class: StateClass::Blocked,
+        build: |fx| {
+            pane_view(
+                fx,
+                "software_factory",
+                Some(json!({ "dailyBudgetUsd": 25.0 })),
+                Some(12.5),
+                FactoryProjectState {
+                    worker_refusal: Some(FactoryWorkerRefusal {
+                        provider: Some("provider-from-the-future".into()),
+                        code: "code_from_the_future".into(),
+                        missing: None,
+                        message: WORKER_REFUSAL_MESSAGE.into(),
+                    }),
+                    ..FactoryProjectState::default()
+                },
+            )
+        },
+        viewports: ViewportSet::DEFAULT,
+        themes: ThemeSet::DEFAULT,
+        sources: SOURCES,
+        expect: Some(|| {
+            vec![format!(
+                "새 작업을 시작하지 않아요. {WORKER_REFUSAL_MESSAGE}"
+            )]
         }),
         min_nodes: None,
     },
@@ -106,12 +143,12 @@ fn budget_set(fx: &mut FixtureCx) -> GalleryView {
             "intakeBatchLimit": 3
         })),
         Some(12.5),
-        None,
+        FactoryProjectState::default(),
     )
 }
 
 fn budget_missing(fx: &mut FixtureCx) -> GalleryView {
-    pane_view(fx, "manual", None, None, None)
+    pane_view(fx, "manual", None, None, FactoryProjectState::default())
 }
 
 fn pane_view(
@@ -119,7 +156,7 @@ fn pane_view(
     mode: &'static str,
     limits: Option<Value>,
     spend_today: Option<f64>,
-    start_throttle: Option<FactoryStartThrottle>,
+    base: FactoryProjectState,
 ) -> GalleryView {
     let theme = fx.theme;
     let factory_stop = fx.app.new(|_| FactoryStopControl::new(|_| false));
@@ -140,7 +177,6 @@ fn pane_view(
         }
         pane.seed_fixtures(
             Some(FactoryProjectState {
-                start_throttle,
                 project_id: "proj-demo".to_string(),
                 loop_state: Some(FactoryLoopRecord {
                     project_id: "proj-demo".to_string(),
@@ -148,7 +184,7 @@ fn pane_view(
                     loop_data,
                     updated_at: "2026-12-06T00:00:00Z".to_string(),
                 }),
-                ..FactoryProjectState::default()
+                ..base
             }),
             None,
             VISION_STARTER_TEMPLATE,
