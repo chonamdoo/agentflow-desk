@@ -7,16 +7,22 @@ use std::time::{Duration, Instant};
 use af_desk_db::rusqlite::Connection;
 use af_desk_db::test_support::migrations_dir;
 use af_desk_server::config::{Config, HostMode};
+use af_desk_server::features::af_cli::attach::AfAttachConfig;
 use af_desk_server::publish_credential::{
     PublishCredentialError, PublishCredentialErrorCode, PublishCredentialOptions,
 };
-use af_desk_server::server::{spawn_server, spawn_server_with_publish_credential};
+use af_desk_server::server::{
+    spawn_server, spawn_server_with_attach_config, spawn_server_with_publish_credential,
+};
 use bytes::Bytes;
 use http::{Method, Request, StatusCode};
 use http_body_util::{BodyExt, Full};
 use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
+
+#[path = "common/wait_overdue_inbox.rs"]
+mod wait_overdue_inbox;
 
 const TEST_TOKEN: &str = "proj-recovery-token-0123456789abcdef";
 const SYNTHETIC_PUBLISH_TOKEN: &str = "ghp_synthetic_projection_recovery_0123456789";
@@ -1593,6 +1599,258 @@ async fn af_act_board_revalidation_and_computed_inbox_e2e() {
         count_writes(&calls_after),
         writes_after_ok,
         "revoked live card and failed live refresh must produce 0 write CLI calls"
+    );
+    srv.shutdown().await;
+}
+
+fn run_git(dir: &Path, args: &[&str]) {
+    let out = af_desk_server::git_env::git_std_command()
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .expect("run git");
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+type InboxWs =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+async fn inbox_frame(ws: &mut InboxWs, want: impl Fn(&[&str]) -> bool) -> Value {
+    use futures_util::StreamExt;
+    tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            let msg = ws.next().await.expect("ws open").expect("ws message");
+            let tokio_tungstenite::tungstenite::Message::Text(text) = msg else {
+                continue;
+            };
+            let frame: Value = serde_json::from_str(text.as_str()).expect("frame json");
+            if frame["type"] != "inbox" {
+                continue;
+            }
+            let ids: Vec<&str> = frame["items"]
+                .as_array()
+                .expect("items")
+                .iter()
+                .filter_map(|item| item["id"].as_str())
+                .collect();
+            if want(&ids) {
+                return frame;
+            }
+        }
+    })
+    .await
+    .expect("inbox frame before timeout")
+}
+
+fn conflict_board(state_root: &Path, repo: &Path, runs: &[(&str, &Path, &str)]) -> String {
+    json!({
+        "schema": "af-board/1",
+        "state_root": state_root.display().to_string(),
+        "global": { "hold": null, "roles": [] },
+        "self": { "version": "0.1.0" },
+        "projects": [{
+            "id": "proj-conflict",
+            "path": repo.display().to_string(),
+            "kit": { "version": "2.0.0-alpha.2" },
+            "board": {
+                "schema": "af-board/1",
+                "runs": runs.iter().map(|(run, worktree, state)| json!({
+                    "run": run,
+                    "origin": format!("card:{run}"),
+                    "desired": "live",
+                    "card_state": state,
+                    "provider": "never-seen-cli",
+                    "worktree": worktree.display().to_string()
+                })).collect::<Vec<_>>(),
+                "requests": [],
+                "cards": runs.iter().map(|(run, _, state)| json!({
+                    "key": format!("card:{run}"),
+                    "origin": format!("card:{run}"),
+                    "title": run,
+                    "provider": "never-seen-cli",
+                    "host": "another-host",
+                    "request_id": format!("req-{run}"),
+                    "run": run,
+                    "card_state": state
+                })).collect::<Vec<_>>(),
+                "prs": [],
+                "roles": [],
+                "scope": null,
+                "control": { "hold": null },
+                "project": { "id": "proj-conflict" },
+                "capacity": { "max_live_runs": 2, "counted": 2 }
+            }
+        }]
+    })
+    .to_string()
+}
+
+#[tokio::test]
+async fn two_runs_changing_one_file_reach_the_inbox_with_class_b_off_and_leave_after_merge() {
+    let guard = TempGuard::new("conflict-inbox");
+    let root = guard.path().to_path_buf();
+    let data_dir = root.join("data");
+    let lock_dir = root.join("lock");
+    let state_root = root.join("state");
+    let repo = root.join("repo");
+    for d in [&data_dir, &lock_dir, &state_root, &repo] {
+        fs::create_dir_all(d).expect("mkdir");
+    }
+    fs::write(repo.join("shared.txt"), "base\n").expect("write shared");
+    run_git(&repo, &["init", "-q", "-b", "main"]);
+    run_git(&repo, &["config", "user.name", "Test"]);
+    run_git(&repo, &["config", "user.email", "test@example.com"]);
+    run_git(&repo, &["add", "."]);
+    run_git(&repo, &["commit", "-q", "-m", "init"]);
+    let worktrees = ["run-a", "run-b"].map(|run| {
+        let path = root.join(run);
+        run_git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                &format!("int-{run}"),
+                &path.display().to_string(),
+            ],
+        );
+        fs::write(path.join("shared.txt"), format!("{run}\n")).expect("edit shared");
+        path
+    });
+
+    let board_file = root.join("board.json");
+    fs::write(
+        &board_file,
+        conflict_board(&state_root, &repo, &[("run-a", &worktrees[0], "WORKING")]),
+    )
+    .expect("write board");
+    install_fake_af(&root.join("bin"), &data_dir, &state_root, &board_file, None);
+
+    let srv = spawn_server_with_attach_config(
+        test_config(&data_dir, &lock_dir),
+        None,
+        Some(AfAttachConfig {
+            class_b_off_override: Some(true),
+            ..AfAttachConfig::default()
+        }),
+    )
+    .await
+    .expect("spawn server");
+    let port = srv.port();
+    let (st, ticket) = http_req(port, Method::POST, "/api/auth/ws-ticket", Some(json!({}))).await;
+    assert_eq!(st, StatusCode::OK, "{ticket}");
+    let ticket = ticket["ticket"].as_str().expect("ticket");
+    let (mut ws, _) =
+        tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}/ws?ticket={ticket}"))
+            .await
+            .expect("ws connect");
+
+    let id_a = "af:proj-conflict:card:run-a:conflict";
+    let id_b = "af:proj-conflict:card:run-b:conflict";
+    fs::write(
+        &board_file,
+        conflict_board(
+            &state_root,
+            &repo,
+            &[
+                ("run-a", &worktrees[0], "WORKING"),
+                ("run-b", &worktrees[1], "WORKING"),
+            ],
+        ),
+    )
+    .expect("write board with two runs");
+    let frame = inbox_frame(&mut ws, |ids| ids.contains(&id_a) && ids.contains(&id_b)).await;
+    assert!(frame["afInboxVersion"]["revision"].is_u64(), "{frame}");
+
+    let (st, listed) = http_req(
+        port,
+        Method::GET,
+        "/api/inbox?projectId=proj-conflict",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{listed}");
+    let conflicts: Vec<&Value> = listed
+        .as_array()
+        .expect("inbox list")
+        .iter()
+        .filter(|item| item["kind"] == "conflict")
+        .collect();
+    assert_eq!(conflicts.len(), 2, "{listed}");
+    assert_eq!(conflicts[0]["id"], id_a);
+    assert_eq!(conflicts[0]["notify"], "needs_you");
+    assert_eq!(
+        conflicts[0]["resolution"]["af"],
+        json!({
+            "project": "proj-conflict",
+            "cardKey": "card:run-a",
+            "run": "run-a",
+            "overlappingRuns": ["run-b"],
+            "overlappingPaths": ["shared.txt"]
+        })
+    );
+
+    let (_, other) = http_req(port, Method::GET, "/api/inbox?projectId=proj-other", None).await;
+    assert_eq!(other, json!([]));
+
+    let (st, refused) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/inbox/{id_a}/resolve"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(refused["error"]["code"], "af_inbox_read_only");
+    assert!(
+        refused["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("overlapping paths")),
+        "{refused}"
+    );
+
+    let writes = fs::read_to_string(data_dir.join("af-calls.jsonl"))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|call| call["kind"] == "write")
+        .count();
+    assert_eq!(writes, 0, "a conflict must not change any run");
+    for (run, worktree) in ["run-a", "run-b"].iter().zip(&worktrees) {
+        assert_eq!(
+            fs::read_to_string(worktree.join("shared.txt")).expect("read shared"),
+            format!("{run}\n")
+        );
+    }
+
+    fs::write(
+        &board_file,
+        conflict_board(
+            &state_root,
+            &repo,
+            &[
+                ("run-a", &worktrees[0], "WORKING"),
+                ("run-b", &worktrees[1], "MERGED"),
+            ],
+        ),
+    )
+    .expect("write merged board");
+    inbox_frame(&mut ws, |ids| !ids.contains(&id_a) && !ids.contains(&id_b)).await;
+    let (_, after) = http_req(port, Method::GET, "/api/inbox", None).await;
+    assert!(
+        after
+            .as_array()
+            .expect("inbox list")
+            .iter()
+            .all(|item| item["kind"] != "conflict"),
+        "{after}"
     );
     srv.shutdown().await;
 }

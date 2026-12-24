@@ -814,7 +814,7 @@ const MAX_GIT_STATUS_STDOUT_BYTES: usize = 2 * 1024 * 1024;
 const GIT_STATUS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 fn is_sensitive_untracked_git_status_path(rel_path: &str) -> bool {
-    if af_protocol::policy::is_forbidden_config_filename(rel_path)
+    if crate::policy_shadow::is_forbidden_config_filename(rel_path)
         || af_policy::is_protected_write_target(rel_path, &[])
     {
         return true;
@@ -823,14 +823,13 @@ fn is_sensitive_untracked_git_status_path(rel_path: &str) -> bool {
         if seg.is_empty() {
             continue;
         }
-        if af_protocol::policy::is_forbidden_config_filename(seg) {
+        if crate::policy_shadow::is_forbidden_config_filename(seg) {
             return true;
         }
         let lower = seg.to_ascii_lowercase();
-        if matches!(
-            lower.as_str(),
-            ".ssh" | ".gnupg" | ".aws" | ".git" | ".agent-flow" | ".claude" | ".codex" | ".gemini"
-        ) {
+        if matches!(lower.as_str(), ".ssh" | ".gnupg" | ".aws")
+            || crate::swarm_scope_core::PROTECTED_ROOT_DIRS.contains(&lower.as_str())
+        {
             return true;
         }
     }
@@ -2167,23 +2166,27 @@ async fn handle_harness_qa_evidence(
     let q = parse_query_map(ctx.raw_query);
 
     if path == "/harness-progress" && *method == Method::GET {
+        let scope = crate::mobile_project_guard::request_read_scope(ctx);
         let project_filter = q.get("projectId").filter(|s| !s.is_empty()).cloned();
         let provider_filter = q.get("provider").filter(|s| !s.is_empty()).cloned();
-        let res = run_db(ctx.db, |db| db.list_harness_progress()).await;
+        let res = run_db(ctx.db, move |db| {
+            let mut runs = db.list_harness_progress(scope.allowed_in(db)?.as_deref())?;
+            crate::mobile_project_scope::retain_rows_in_scope(db, &scope, &mut runs)?;
+            let aliases = crate::features::read_api::registry::Registry::aliases(db)?;
+            runs.retain(|run| {
+                let project_id = run.get("projectId").and_then(Value::as_str);
+                project_filter
+                    .as_deref()
+                    .is_none_or(|wanted| scope.allows_requested(Some(wanted), project_id, &aliases))
+                    && provider_filter
+                        .as_deref()
+                        .is_none_or(|p| run.get("provider").and_then(Value::as_str) == Some(p))
+            });
+            Ok(runs)
+        })
+        .await;
         return Some(match res {
-            Ok(runs) => {
-                let filtered: Vec<Value> = runs
-                    .into_iter()
-                    .filter(|r| {
-                        let pid_ok = project_filter
-                            .as_deref()
-                            .is_none_or(|p| r.get("projectId").and_then(Value::as_str) == Some(p));
-                        let prov_ok = provider_filter
-                            .as_deref()
-                            .is_none_or(|p| r.get("provider").and_then(Value::as_str) == Some(p));
-                        pid_ok && prov_ok
-                    })
-                    .collect();
+            Ok(filtered) => {
                 let count = filtered.len();
                 json_response_opts(
                     StatusCode::OK,
@@ -2209,7 +2212,16 @@ async fn handle_harness_qa_evidence(
             return Some(ctx.err(StatusCode::BAD_REQUEST, "invalid_request", "Invalid runId"));
         }
         let rid = run_id.to_string();
-        let res = run_db(ctx.db, move |db| db.get_harness_progress(&rid)).await;
+        let scope = crate::mobile_project_guard::request_read_scope(ctx);
+        let res = run_db(ctx.db, move |db| {
+            let mut found = vec![db.get_harness_progress(&rid, scope.allowed_in(db)?.as_deref())?];
+            crate::mobile_project_scope::retain_rows_in_scope(db, &scope, &mut found)?;
+            found.pop().ok_or_else(|| DbError::NotFound {
+                code: "harness_progress_not_found",
+                message: format!("Harness progress not found for run {rid}"),
+            })
+        })
+        .await;
         return Some(match res {
             Ok(snapshot) => {
                 json_response_opts(StatusCode::OK, &snapshot, ctx.csp_host, ctx.skip_csp)
@@ -2235,11 +2247,15 @@ async fn handle_harness_qa_evidence(
             let rid = query.run_id.clone().map(SegmentId::into_string);
             let lyr = query.layer.as_ref().map(wire_name);
             let res = run_db(ctx.db, move |db| {
+                let aliases = crate::features::read_api::registry::Registry::aliases(db)?;
                 db.list_qa_evidence(
-                    pid.as_deref(),
+                    pid.as_deref().filter(|_| !scope.is_restricted()),
                     rid.as_deref(),
                     lyr.as_deref(),
-                    scope.project_filter(db)?,
+                    |project_id| {
+                        !scope.is_restricted()
+                            || scope.allows_requested(pid.as_deref(), Some(project_id), &aliases)
+                    },
                 )
             })
             .await;
@@ -2444,6 +2460,37 @@ async fn handle_harness_qa_evidence(
         }
     }
     None
+}
+
+#[cfg(test)]
+mod sensitive_untracked_path_tests {
+    use super::is_sensitive_untracked_git_status_path;
+    use crate::providers::registered_descriptors;
+
+    #[test]
+    fn every_provider_settings_dir_is_hidden_and_lookalikes_stay_visible() {
+        for descriptor in registered_descriptors() {
+            for name in descriptor.credential_file_names() {
+                assert!(is_sensitive_untracked_git_status_path(name), "{name}");
+                assert!(!is_sensitive_untracked_git_status_path(&format!(
+                    "src/{name}.md"
+                )));
+            }
+            for dir in descriptor.settings_dirs() {
+                for hidden in [
+                    format!("{dir}/notes.md"),
+                    format!("sub/{}/notes.md", dir.to_ascii_uppercase()),
+                ] {
+                    assert!(is_sensitive_untracked_git_status_path(&hidden), "{hidden}");
+                }
+                let visible = format!("src/{}/notes.md", dir.trim_start_matches('.'));
+                assert!(
+                    !is_sensitive_untracked_git_status_path(&visible),
+                    "{visible}"
+                );
+            }
+        }
+    }
 }
 
 #[cfg(test)]
