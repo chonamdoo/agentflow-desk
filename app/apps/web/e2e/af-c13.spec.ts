@@ -11,6 +11,7 @@ import { join } from "node:path";
 import { expect, type Page, test } from "@playwright/test";
 
 import { requestedAfWrites } from "./support/af-calls";
+import { proxyPageTraffic } from "./support/proxied-server";
 import { type E2eServer, startE2eServer } from "./support/server";
 
 let server: E2eServer;
@@ -775,17 +776,18 @@ test.describe("M1 C13 Web UI & Server Assembly", () => {
 
   test("INBOX shows its loading state while the conflicts list is pending", async ({ page }) => {
     seedE2eSnapshot({ schema: "af-board/1", state_root: server.afStateDir, projects: [] });
-    await page.goto(server.launchUrl);
+    const traffic = await proxyPageTraffic(() => server.url);
+    await page.goto(traffic.proxy.rewriteUrl(server.launchUrl));
     const setup = await page.request.post(`${server.url}/api/setup/complete`, { data: {} });
     expect(setup.ok()).toBe(true);
     const conflictsGate = Promise.withResolvers<void>();
     const request = page.waitForRequest("**/api/conflicts");
     const response = page.waitForResponse("**/api/conflicts");
-    await page.route(
-      "**/api/conflicts",
-      async (route) => {
+    traffic.onPageRequest(
+      "/api/conflicts",
+      async () => {
         await conflictsGate.promise;
-        await route.continue();
+        return undefined;
       },
       { times: 1 },
     );
@@ -793,7 +795,7 @@ test.describe("M1 C13 Web UI & Server Assembly", () => {
       name: /^(확인 항목 불러오는 중|Loading confirmations)$/,
     });
     try {
-      await page.goto(new URL("/inbox", server.launchUrl).href);
+      await page.goto(new URL("/inbox", traffic.proxy.origin).href);
       await request;
       await expect(page.getByTestId("initial-connection")).toHaveCount(0);
       await expect(loading).toBeVisible();
@@ -803,5 +805,6 @@ test.describe("M1 C13 Web UI & Server Assembly", () => {
     }
     expect((await response).status()).toBe(200);
     await expect(loading).toHaveCount(0);
+    await traffic.proxy.close();
   });
 });
