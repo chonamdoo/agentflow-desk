@@ -1824,9 +1824,18 @@ async fn attach_skips_no_host_and_other_host() {
     assert!(fx.af.calls_of(("scope", "exec")).is_empty());
     assert_eq!(fx.af.board_run(&hostless)["turns"], 0);
     assert_eq!(fx.af.board_run(&other)["turns"], 0);
-    assert_eq!(attach.skipped_run_code(&hostless), Some("no_host"));
-    assert_eq!(attach.skipped_run_code(&other), Some("other_host"));
-    assert_eq!(attach.skipped_run_code(&gone), Some("missing_worktree"));
+    assert_eq!(
+        attach.settled_run_block(&hostless),
+        Some(Some("no_host".to_string()))
+    );
+    assert_eq!(
+        attach.settled_run_block(&other),
+        Some(Some("other_host".to_string()))
+    );
+    assert_eq!(
+        attach.settled_run_block(&gone),
+        Some(Some("missing_worktree".to_string()))
+    );
     fx.shutdown_server().await;
 }
 

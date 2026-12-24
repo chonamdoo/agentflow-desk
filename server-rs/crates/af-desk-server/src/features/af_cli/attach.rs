@@ -234,6 +234,7 @@ struct AttachInner {
     self_refusals: BTreeMap<String, String>,
     run_self_refusals: BTreeMap<String, String>,
     run_skips: BTreeMap<String, AttachSkipReason>,
+    decisions_settled: bool,
     run_states: BTreeMap<String, RunAttachRecord>,
     board_cards: BTreeMap<String, BoardCardRef>,
     pending_wake_cwd: Option<PathBuf>,
@@ -1374,9 +1375,25 @@ impl AfAttachSupervisor {
         self.attach_report_at(self.now_ms())
     }
 
-    pub fn skipped_run_code(&self, run: &str) -> Option<&'static str> {
+    pub fn settled_run_block(&self, run: &str) -> Option<Option<String>> {
+        let now_ms = self.now_ms();
         let guard = self.inner.lock().ok()?;
-        guard.run_skips.get(run).map(|reason| reason.as_str())
+        if !guard.decisions_settled {
+            return None;
+        }
+        let status = self.status_from_guard(&guard, now_ms);
+        Some(
+            blocked_cards(&guard, &status)
+                .into_iter()
+                .find(|card| card.run == run)
+                .map(|card| card.code)
+                .or_else(|| {
+                    guard
+                        .run_skips
+                        .get(run)
+                        .map(|reason| reason.as_str().to_string())
+                }),
+        )
     }
 
     pub fn attach_report_at(&self, now_ms: u64) -> AttachReport {
@@ -1560,6 +1577,7 @@ impl AfAttachSupervisor {
             guard.self_refusals.clear();
             guard.run_self_refusals.clear();
             guard.run_skips.clear();
+            guard.decisions_settled = false;
             guard.board_cards = board_cards;
             self.reconcile_run_states(&mut guard, &board_meta, &host_id, now_ms, b_off);
             let stalled_runs = guard
@@ -1591,11 +1609,13 @@ impl AfAttachSupervisor {
 
         let decisions = plan_attach(&board, &host_id, &local, now_ms);
         let mut report = AttachTickReport::default();
+        let mut cut_short = false;
 
         for decision in decisions {
             if self.host_mode.current_mode() != HostMode::Normal
                 || self.is_stopping(&self.shutdown_rx)
             {
+                cut_short = true;
                 break;
             }
             match decision {
@@ -1636,6 +1656,10 @@ impl AfAttachSupervisor {
                     self.attach_target(*target, &mut report).await;
                 }
             }
+        }
+
+        if !cut_short && let Ok(mut guard) = self.inner.lock() {
+            guard.decisions_settled = true;
         }
 
         report

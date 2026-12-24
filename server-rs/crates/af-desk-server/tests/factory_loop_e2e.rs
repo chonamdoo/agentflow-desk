@@ -25,6 +25,7 @@ use af_desk_server::factory::ports::{
     PrSnapshot, PrState, PublishOutcome, RepoRef, RunId, StartOutcome, StartRequest,
 };
 use af_desk_server::factory::revert_port::RevertPort;
+use af_desk_server::features::af_cli::attach::{AfAttachConfig, AfAttachSupervisor};
 use af_desk_server::providers::SupportedProvider;
 use af_desk_server::providers::drivers::TestProviderExecEnv;
 use af_desk_server::routes_wave0::HostRuntimeState;
@@ -5982,6 +5983,35 @@ async fn unrecorded_run_keeps_running_with_notice() {
     env.pass().await;
     assert_eq!(get_inbox(&env, "open").await.len(), 1);
 
+    env.set_runs(vec![recorded_run("run-743", 743, "req-743", None)]);
+    let key = format!("unrecorded:{}", env.item(743).id);
+    let blocked = json!({ "workerNotices": { key: "blocked before the restart" } });
+    let db = env.db();
+    let state = db
+        .get_factory_loop_row(&env.pid)
+        .expect("loop row")
+        .expect("saved loop")
+        .state;
+    db.merge_factory_loop_state_checking_resume(&env.pid, 0, &state, &blocked, &state, &blocked)
+        .expect("seed the notice state");
+    let (_stop, stop_rx) = watch::channel(false);
+    env.srv
+        .factory_supervisor()
+        .expect("supervisor")
+        .set_attach_supervisor(Some(AfAttachSupervisor::new(
+            env.root.join("attach-home"),
+            HostRuntimeState::new(HostMode::Normal).mode_handle(),
+            None,
+            stop_rx,
+            AfAttachConfig::default(),
+        )));
+    env.pass().await;
+    let saved = db
+        .get_factory_loop_row(&env.pid)
+        .expect("loop row")
+        .expect("saved loop");
+    assert_eq!(saved.loop_data["workerNotices"], blocked["workerNotices"]);
+
     let recorded = coding_providers()
         .into_iter()
         .find(|id| *id != worker.id())
@@ -6047,6 +6077,21 @@ async fn worker_refusal_inbox_deduped() {
     let open = get_inbox(&env, "open").await;
     assert_eq!(open.len(), 1, "{open:?}");
     assert_ne!(open[0]["id"], first_id.as_str());
+
+    env.gh
+        .set_viewer_login(Err(PortError::GhUnauthenticated(None, "out".to_string())));
+    env.clock.advance(DEFAULT_VIEWER_LOGIN_TTL_SECS + 1);
+    set_default_provider(&env, Some(coding_providers()[0]));
+    assert_eq!(
+        env.pass().await.worker,
+        FactoryWorkerStatus::gh_unauthenticated()
+    );
+    assert!(get_inbox(&env, "open").await.is_empty());
+    assert_eq!(factory_status(&env).await["workerRefusal"], Value::Null);
+    env.gh.set_viewer_login(Ok("maintainer".to_string()));
+    set_default_provider(&env, Some("third-unseen-provider"));
+    env.pass().await;
+    assert_eq!(get_inbox(&env, "open").await.len(), 1);
 
     let (st, _) = http_req(
         env.srv.port(),

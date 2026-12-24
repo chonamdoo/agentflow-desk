@@ -296,6 +296,8 @@ struct ResumeCursor {
 
 struct GhUnauthContext<'a> {
     project_id: &'a str,
+    settings: &'a Value,
+    existing_loop_obj: &'a Map<String, Value>,
     entry: &'a ProjectWorkerHandle,
     mode: AutonomyMode,
     loop_state: &'a mut LoopState,
@@ -1360,6 +1362,8 @@ impl FactorySupervisor {
                             .finish_gh_unauthenticated(
                                 GhUnauthContext {
                                     project_id,
+                                    settings: &settings,
+                                    existing_loop_obj: &existing_loop_obj,
                                     entry: &entry,
                                     mode,
                                     loop_state: &mut loop_state,
@@ -1462,6 +1466,8 @@ impl FactorySupervisor {
                                 .finish_gh_unauthenticated(
                                     GhUnauthContext {
                                         project_id,
+                                        settings: &settings,
+                                        existing_loop_obj: &existing_loop_obj,
                                         entry: &entry,
                                         mode,
                                         loop_state: &mut loop_state,
@@ -1541,6 +1547,8 @@ impl FactorySupervisor {
                             .finish_gh_unauthenticated(
                                 GhUnauthContext {
                                     project_id,
+                                    settings: &settings,
+                                    existing_loop_obj: &existing_loop_obj,
                                     entry: &entry,
                                     mode,
                                     loop_state: &mut loop_state,
@@ -1597,6 +1605,8 @@ impl FactorySupervisor {
                             .finish_gh_unauthenticated(
                                 GhUnauthContext {
                                     project_id,
+                                    settings: &settings,
+                                    existing_loop_obj: &existing_loop_obj,
                                     entry: &entry,
                                     mode,
                                     loop_state: &mut loop_state,
@@ -2304,6 +2314,7 @@ impl FactorySupervisor {
                     &settings,
                     &row.state,
                     run,
+                    &mut unobserved_notices,
                 )),
                 None => {
                     unobserved_notices.insert(unrecorded_notice_key(&row.id));
@@ -3296,6 +3307,7 @@ impl FactorySupervisor {
         settings: &Value,
         item: &ItemState,
         run: &BoardRunEntry,
+        unobserved: &mut HashSet<String>,
     ) -> Option<WorkerNotice> {
         let configured = configured_provider(None, project.default_provider.as_deref(), settings);
         let RunProvider::Unrecorded(provider) =
@@ -3306,19 +3318,12 @@ impl FactorySupervisor {
         if run.is_live_free() {
             return None;
         }
-        let blocked = self.attach_supervisor().and_then(|attach| {
-            attach
-                .attach_report()
-                .blocked
-                .into_iter()
-                .find(|card| card.run == run.run.as_str())
-                .map(|card| card.code)
-                .or_else(|| {
-                    attach
-                        .skipped_run_code(run.run.as_str())
-                        .map(ToString::to_string)
-                })
-        });
+        let Some(blocked) = self.attach_supervisor().map_or(Some(None), |attach| {
+            attach.settled_run_block(run.run.as_str())
+        }) else {
+            unobserved.insert(unrecorded_notice_key(&item.id));
+            return None;
+        };
         let text = unrecorded_run_notice(provider, blocked.as_deref());
         Some(WorkerNotice {
             key: unrecorded_notice_key(&item.id),
@@ -4253,7 +4258,7 @@ impl FactorySupervisor {
 
     async fn finish_gh_unauthenticated(
         &self,
-        ctx: GhUnauthContext<'_>,
+        mut ctx: GhUnauthContext<'_>,
         err_msg: String,
     ) -> Result<PassReport, String> {
         self.clear_viewer_login_cache();
@@ -4276,6 +4281,46 @@ impl FactorySupervisor {
         self.sync_resume_from_db(ctx.project_id, ctx.entry, ctx.loop_state, ctx.resume)
             .await?;
         let core_items: Vec<ItemState> = ctx.items.iter().map(|r| r.state.clone()).collect();
+        let notice_lock = self.notice_lock(ctx.project_id);
+        let _notice_guard = notice_lock.lock().await;
+        let pid = ctx.project_id.to_string();
+        let latest_project = run_db(&self.db, move |db| db.get_project(&pid))
+            .await
+            .map_err(|err| err.to_string())?;
+        if !parse_autonomy_mode(&latest_project.autonomy_mode).is_autonomous_factory() {
+            return Ok(ctx.progress.into_report(
+                ctx.project_id,
+                LoopPhase::Stopped,
+                Some(StopReason::ManualOrAssisted),
+                worker,
+            ));
+        }
+        let mut worker_fields = Map::new();
+        if persisted_worker_refusal(ctx.existing_loop_obj).is_some() {
+            let refusal =
+                waiting_worker_refusal(&core_items, &latest_project, ctx.settings, ctx.limits);
+            let desired = refusal
+                .iter()
+                .map(|refusal| worker_refusal_notice(&latest_project, refusal))
+                .collect();
+            let unobserved: HashSet<String> = ctx
+                .items
+                .iter()
+                .filter(|row| row.state.provider.is_none() && row.state.live_build_run().is_some())
+                .map(|row| unrecorded_notice_key(&row.id))
+                .collect();
+            let notices = self
+                .reconcile_worker_notices(
+                    ctx.project_id,
+                    desired,
+                    &unobserved,
+                    &mut ctx.progress,
+                    &mut None,
+                )
+                .await?;
+            worker_fields.insert("workerRefusal".to_string(), json!(refusal));
+            worker_fields.insert("workerNotices".to_string(), notices);
+        }
         normalize_sticky_pause(ctx.loop_state, ctx.limits);
         let phase = ctx.loop_state.compute_phase(&core_items, ctx.limits);
         let mut next_loop = Map::new();
@@ -4293,6 +4338,7 @@ impl FactorySupervisor {
             },
         );
         next_loop.insert("lastError".to_string(), Value::String(err_msg.clone()));
+        next_loop.extend(worker_fields.clone());
 
         let mut resumed_loop_state = ctx.loop_state.apply_resume();
         normalize_sticky_pause(&mut resumed_loop_state, ctx.limits);
@@ -4312,6 +4358,7 @@ impl FactorySupervisor {
             },
         );
         resumed_loop.insert("lastError".to_string(), Value::String(err_msg));
+        resumed_loop.extend(worker_fields);
 
         let persisted = self
             .persist_loop_summary_checked(
