@@ -12,6 +12,7 @@ export function CommandOutput({
   exitCode,
   cwd,
   notice,
+  hidden = false,
 }: {
   command: string;
   output: string;
@@ -19,14 +20,14 @@ export function CommandOutput({
   exitCode?: number | null;
   cwd?: string;
   notice?: ReactNode;
+  hidden?: boolean;
 }) {
   const ref = useRef<HTMLPreElement>(null);
   const pinned = useRef(true);
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: re-pin whenever new output arrives.
   useEffect(() => {
     const el = ref.current;
-    if (el && pinned.current) el.scrollTop = el.scrollHeight;
+    if (el && output && pinned.current) el.scrollTop = el.scrollHeight;
   }, [output]);
 
   return (
@@ -50,8 +51,12 @@ export function CommandOutput({
           </span>
         )}
       </div>
-      {notice && <div className="border-b border-border bg-muted/30 px-3 py-0.5">{notice}</div>}
-      {output ? (
+      {notice && (
+        <div className={cn("bg-muted/30 px-3 py-0.5", !hidden && "border-b border-border")}>
+          {notice}
+        </div>
+      )}
+      {hidden ? null : output ? (
         <pre
           ref={ref}
           onScroll={(e) => {
