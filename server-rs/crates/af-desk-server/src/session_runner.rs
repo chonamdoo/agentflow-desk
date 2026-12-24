@@ -4,8 +4,13 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use af_desk_db::limit_resume::{
+    LimitFailure, LimitResumeAccount, LimitResumeTarget, USAGE_LIMIT_CODE,
+};
 use af_desk_db::validation::truncate_utf8_chars;
-use af_desk_db::write_sessions::{EverydayLens, SessionModeKind, TurnOrigin};
+use af_desk_db::write_sessions::{
+    EverydayLens, FailSessionTurnParams, SessionModeKind, TurnOrigin,
+};
 use af_desk_db::write_usage::CodexCumulativeContext;
 use af_desk_db::{
     DbError, DeskDb, RecordRateLimitWindowInput, RecordTurnUsageInput, SessionLatestUsage,
@@ -14,6 +19,7 @@ use af_desk_db::{
     normalize_provider_id, read_sessions_settings, read_settings_json,
     resolve_session_cwd_from_project, worktree_path_covers_cwd,
 };
+use af_protocol::policy::resolve_path_for_policy_strict;
 use af_redact::redact_sensitive_text_untruncated;
 use af_skill_bundle::auto_resolve::{
     AutoSkillTaskKind, DEFAULT_MAX_AUTO_SKILLS, MAX_AUTO_SKILLS_LIMIT, requests_behavior_qa,
@@ -23,7 +29,7 @@ use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
 use crate::agent_instructions::{
-    AutoSkillsPolicy, MAX_AUTO_SKILLS_PROMPT_BYTES, SkillDeliveryMode,
+    AutoSkillsPolicy, MAX_AUTO_SKILLS_PROMPT_BYTES, RepoInstructionFiles, SkillDeliveryMode,
     ensure_readonly_staged_skills_dir, format_resumed_turn_skill_reminder,
     is_class_b_auto_skills_disabled, persist_session_skill_receipts, project_instructions_path,
     read_persisted_session_skill_fingerprint, reset_session_skill_receipts,
@@ -37,6 +43,8 @@ use crate::bot_chat_runner::{
     resolve_mentioned_bot, should_reseed_bot_resume,
 };
 use crate::event_hub::{Batch4State, sync_db_events_and_notify};
+use crate::limit_resume::PendingLimitResume;
+use crate::project_materials::{TurnMaterial, prepend_turn_references};
 use crate::prompt_compaction::{
     CompactionMessage, CompactionToolEvent, compact_structured_checkpoint,
     render_handoff_summary_block, render_handoff_summary_block_with_executor,
@@ -291,6 +299,7 @@ impl InvocationTrace {
 /// Built CLI arguments and extra environment variables for a provider turn invocation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CliInvocation {
+    pub input: Option<String>,
     pub args: Vec<String>,
     pub env: BTreeMap<String, String>,
     pub env_remove: Vec<String>,
@@ -335,6 +344,19 @@ pub struct CliCacheMetrics {
     pub(crate) active_stream_message_ids: std::collections::HashMap<Option<String>, String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionCostTotal {
+    pub session_id: String,
+    pub span: SessionCostSpan,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionCostSpan {
+    SingleTurn,
+    NewSession,
+    ResumedSession,
+}
+
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct CliUsageSnapshot {
     pub input_tokens: i64,
@@ -349,6 +371,7 @@ pub struct CliUsageSnapshot {
     pub codex_thread_id: Option<String>,
     pub acp_session_id: Option<String>,
     pub acp_is_resumed: bool,
+    pub session_cost_total: Option<SessionCostTotal>,
     pub usage_observed: bool,
     pub cache_metrics: Option<Box<CliCacheMetrics>>,
 }
@@ -1723,12 +1746,14 @@ pub fn try_build_cli_turn_invocation(
     })?;
     Ok(match transport {
         TurnTransport::OneShotCli { spawn, .. } => CliInvocation {
+            input: spawn.input,
             args: spawn.args,
             env: spawn.env,
             env_remove: spawn.env_remove,
             acp_turn: None,
         },
         TurnTransport::AcpSession { spawn, plan } => CliInvocation {
+            input: spawn.input,
             args: spawn.args,
             env: spawn.env,
             env_remove: spawn.env_remove,
@@ -3016,7 +3041,7 @@ where
     Err(DbError::Poisoned)
 }
 
-async fn drain_next_queued_turn(
+pub(crate) async fn drain_next_queued_turn(
     db: &Arc<DeskDb>,
     state: &Arc<Batch3State>,
     realtime: &Arc<Batch4State>,
@@ -3109,8 +3134,7 @@ async fn drain_next_queued_turn(
 }
 
 /// Cancels and removes any active turn handle registered for `session_id`.
-pub fn cancel_active_turn(state: &Batch3State, session_id: &str) {
-    state.bump_session_limit_retry_epoch(session_id);
+pub fn cancel_active_turn(state: &Batch3State, session_id: &str) -> bool {
     let handle = {
         let mut guard = state
             .active_turns
@@ -3118,17 +3142,18 @@ pub fn cancel_active_turn(state: &Batch3State, session_id: &str) {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         guard.remove(session_id)
     };
-    if let Some(handle) = handle {
-        state.unregister_active_account_turn(session_id);
-        let _ = handle.cancel_tx.send(());
-    }
+    let Some(handle) = handle else {
+        return false;
+    };
+    state.unregister_active_account_turn(session_id);
+    let _ = handle.cancel_tx.send(());
+    true
 }
 
 pub fn cancel_non_af_active_turns_on_estop(
     state: &Batch3State,
 ) -> (Vec<String>, Vec<(String, oneshot::Receiver<()>)>) {
     let mut cancelled_ids = Vec::new();
-    let mut af_bound_ids = std::collections::HashSet::new();
     let mut senders = Vec::new();
     let mut done_waiters = Vec::new();
     {
@@ -3151,16 +3176,12 @@ pub fn cancel_non_af_active_turns_on_estop(
                         cancelled_ids.push(sid);
                     }
                 }
-                af_protocol::policy::StopSweepDecision::Leave => {
-                    af_bound_ids.insert(sid);
-                }
+                af_protocol::policy::StopSweepDecision::Leave => {}
             }
         }
     }
-    state.bump_non_af_limit_retry_epochs(&af_bound_ids);
     for sid in &cancelled_ids {
         state.unregister_active_account_turn(sid);
-        state.bump_session_limit_retry_epoch(sid);
         state.clear_queued_turn_wakes(sid);
     }
     for tx in senders {
@@ -3312,6 +3333,12 @@ struct ActiveTurnSlotGuard {
     turn_id: String,
 }
 
+impl ActiveTurnSlotGuard {
+    fn leave_to_next_turn(mut self) {
+        self.turn_id.clear();
+    }
+}
+
 impl Drop for ActiveTurnSlotGuard {
     fn drop(&mut self) {
         release_active_turn_slot(&self.state, &self.session_id, &self.turn_id);
@@ -3437,6 +3464,92 @@ fn claude_preflight_probe_env(
     crate::setup_status::SetupProbeEnv::for_production(data_dir)
 }
 
+fn match_session_account(
+    provider: SupportedProvider,
+    accounts: &[Value],
+    account_id: Option<&str>,
+    subscription_only: bool,
+) -> Result<Option<Value>, CliTurnError> {
+    let explicit_id = account_id
+        .map(str::trim)
+        .filter(|s| subscription_only || !is_default_host_account_alias(s));
+    if let Some(req_id) = explicit_id {
+        if !subscription_only
+            && provider
+                .descriptor()
+                .setup
+                .matches_legacy_account_alias(req_id)
+        {
+            Ok(None)
+        } else {
+            let Some(found) = accounts
+                .iter()
+                .find(|a| a.get("id").and_then(Value::as_str) == Some(req_id))
+            else {
+                return Err(CliTurnError::new(
+                    "account_unavailable",
+                    format!("선택한 계정({req_id})을 찾을 수 없습니다."),
+                ));
+            };
+            let enabled = found.get("enabled").and_then(Value::as_bool) == Some(true);
+            let archived = found.get("archivedAt").is_some_and(|v| !v.is_null());
+            let kind = found
+                .get("providerKind")
+                .and_then(Value::as_str)
+                .map(|k| normalize_provider_id(&k.trim().to_ascii_lowercase()).to_string())
+                .unwrap_or_default();
+            if !enabled
+                || archived
+                || kind != provider.id()
+                || (subscription_only && found["authMode"] != "subscription_cli")
+            {
+                return Err(CliTurnError::new(
+                    "account_unavailable",
+                    format!("선택한 계정({req_id})을 사용할 수 없습니다."),
+                ));
+            }
+            Ok(Some(found.clone()))
+        }
+    } else if subscription_only {
+        Ok(None)
+    } else {
+        Ok(select_active_account_for_provider(
+            accounts,
+            provider.id(),
+            account_id,
+        ))
+    }
+}
+
+fn account_identity(matched: Option<&Value>) -> (Option<String>, Option<i64>) {
+    let id = matched
+        .and_then(|account| account.get("id"))
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
+    let auth_generation = matched.map_or(0, |account| {
+        account
+            .get("authGeneration")
+            .and_then(Value::as_i64)
+            .unwrap_or(1)
+            .max(1)
+    });
+    (id, Some(auth_generation))
+}
+
+pub(crate) fn next_turn_account(
+    session: &SessionRecord,
+    accounts: &[Value],
+) -> Option<LimitResumeAccount> {
+    let provider = SupportedProvider::from_id(&session.provider).ok()?;
+    let matched =
+        match_session_account(provider, accounts, session.account_id.as_deref(), false).ok()?;
+    let (id, auth_generation) = account_identity(matched.as_ref());
+    Some(LimitResumeAccount {
+        id,
+        auth_generation,
+    })
+}
+
 async fn resolve_session_account_isolation_with_agy_home(
     db: &Arc<DeskDb>,
     data_dir: &Path,
@@ -3484,46 +3597,7 @@ async fn resolve_session_account_isolation_with_agy_home(
             ));
         }
     }
-    let explicit_id = account_id
-        .map(str::trim)
-        .filter(|s| subscription_only || !is_default_host_account_alias(s));
-    let matched = if let Some(req_id) = explicit_id {
-        if !subscription_only && desc.setup.matches_legacy_account_alias(req_id) {
-            None
-        } else {
-            let Some(found) = accounts
-                .iter()
-                .find(|a| a.get("id").and_then(Value::as_str) == Some(req_id))
-            else {
-                return Err(CliTurnError::new(
-                    "account_unavailable",
-                    format!("선택한 계정({req_id})을 찾을 수 없습니다."),
-                ));
-            };
-            let enabled = found.get("enabled").and_then(Value::as_bool) == Some(true);
-            let archived = found.get("archivedAt").is_some_and(|v| !v.is_null());
-            let kind = found
-                .get("providerKind")
-                .and_then(Value::as_str)
-                .map(|k| normalize_provider_id(&k.trim().to_ascii_lowercase()).to_string())
-                .unwrap_or_default();
-            if !enabled
-                || archived
-                || kind != norm_provider
-                || (subscription_only && found["authMode"] != "subscription_cli")
-            {
-                return Err(CliTurnError::new(
-                    "account_unavailable",
-                    format!("선택한 계정({req_id})을 사용할 수 없습니다."),
-                ));
-            }
-            Some(found.clone())
-        }
-    } else if subscription_only {
-        None
-    } else {
-        select_active_account_for_provider(&accounts, &norm_provider, account_id)
-    };
+    let matched = match_session_account(official, &accounts, account_id, subscription_only)?;
     let matched_endpoint = matched
         .as_ref()
         .and_then(|acc| acc.get("endpointUrl"))
@@ -3594,19 +3668,7 @@ async fn resolve_session_account_isolation_with_agy_home(
             matched_endpoint,
         );
     }
-    let auth_generation = match matched.as_ref() {
-        Some(acc) => Some(
-            acc.get("authGeneration")
-                .and_then(Value::as_i64)
-                .unwrap_or(1)
-                .max(1),
-        ),
-        None => Some(0),
-    };
-    let resolved_id = matched.and_then(|mut a| match a.get_mut("id")?.take() {
-        Value::String(id) => Some(id),
-        _ => None,
-    });
+    let (resolved_id, auth_generation) = account_identity(matched.as_ref());
     Ok((env, env_remove, resolved_id, auth_generation))
 }
 
@@ -3633,12 +3695,45 @@ pub(crate) async fn resolve_agy_env_for_session(
 
 fn is_unsafe_unscoped_session_cwd(raw: &str) -> bool {
     let trimmed = raw.trim();
-    if is_placeholder_session_cwd(trimmed) || trimmed == "/" {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    is_placeholder_session_cwd(trimmed)
+        || is_home_or_root_folder(Path::new(trimmed), home.as_deref())
+}
+
+pub(crate) fn is_home_or_root_folder(folder: &Path, home: Option<&Path>) -> bool {
+    let Some(folder) = resolve_path_for_policy_strict(folder) else {
         return true;
+    };
+    folder == Path::new("/")
+        || home.and_then(resolve_path_for_policy_strict).as_ref() == Some(&folder)
+}
+
+async fn located_session_folder(
+    db: &Arc<DeskDb>,
+    session: &SessionRecord,
+    folder: String,
+) -> Result<String, (&'static str, String)> {
+    if resolve_path_for_policy_strict(Path::new(folder.trim())).is_none() {
+        let project = match session
+            .project_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+        {
+            Some(pid) => run_db(db, move |d| d.get_project(&pid)).await.ok(),
+            None => None,
+        };
+        let message = if project
+            .is_some_and(|project| normalized_session_path_eq(&folder, &project.path))
+        {
+            "이 프로젝트 폴더의 실제 위치를 확인할 수 없어요. 보통 경로로 프로젝트를 다시 추가해 주세요."
+        } else {
+            "이 세션 폴더의 실제 위치를 확인할 수 없어요. 보통 경로로 폴더를 다시 골라 주세요."
+        };
+        return Err(("invalid_session_cwd", message.to_string()));
     }
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .is_some_and(|home| Path::new(trimmed) == home.as_path())
+    Ok(folder)
 }
 
 fn normalize_session_path_str(raw: &str) -> &str {
@@ -3656,7 +3751,68 @@ fn normalized_session_path_eq(a: &str, b: &str) -> bool {
     !na.is_empty() && na == nb
 }
 
+fn real_project_folder(registered: &str) -> Option<PathBuf> {
+    let registered = PathBuf::from(registered.trim());
+    let folder = if !registered.is_absolute()
+        || registered
+            .components()
+            .any(|part| part == Component::ParentDir)
+        || verify_dir_no_symlinks_from_root(&registered)
+    {
+        registered
+    } else {
+        std::fs::canonicalize(&registered).unwrap_or(registered)
+    };
+    resolve_path_for_policy_strict(&folder)
+        .is_some()
+        .then_some(folder)
+}
+
+fn inside_real_project_folder(cwd: &str, registered: &str) -> String {
+    match (
+        real_project_folder(registered),
+        Path::new(cwd).strip_prefix(registered.trim()),
+    ) {
+        (Some(real), Ok(inside)) if real != Path::new(registered.trim()) => real
+            .components()
+            .chain(inside.components())
+            .collect::<PathBuf>()
+            .to_string_lossy()
+            .into_owned(),
+        _ => cwd.to_string(),
+    }
+}
+
+async fn at_real_project_folder(
+    db: &Arc<DeskDb>,
+    session: &SessionRecord,
+    folder: String,
+) -> String {
+    let Some(pid) = session
+        .project_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+    else {
+        return folder;
+    };
+    match run_db(db, move |d| d.get_project(&pid)).await {
+        Ok(project) => inside_real_project_folder(&folder, &project.path),
+        Err(_) => folder,
+    }
+}
+
 pub(crate) async fn resolve_effective_session_cwd(
+    db: &Arc<DeskDb>,
+    data_dir: &Path,
+    session: &SessionRecord,
+) -> Result<String, (&'static str, String)> {
+    let cwd = resolve_recorded_session_cwd(db, data_dir, session).await?;
+    Ok(at_real_project_folder(db, session, cwd).await)
+}
+
+async fn resolve_recorded_session_cwd(
     db: &Arc<DeskDb>,
     data_dir: &Path,
     session: &SessionRecord,
@@ -3699,6 +3855,7 @@ pub(crate) async fn resolve_effective_session_cwd(
                 format!("Project {pid} has no active workspace directory"),
             ));
         }
+        located_session_folder(db, session, project.path).await?;
         let leader_dir =
             crate::workspace_isolation::ensure_leader_project_workspace_dir(data_dir, &pid)
                 .map_err(|err| {
@@ -3718,11 +3875,12 @@ pub(crate) async fn resolve_effective_session_cwd(
         && session.worktree_removed_at.is_none()
     {
         if Path::new(wt).is_dir() {
-            return Ok(resolve_session_cwd_from_project(
-                Some(wt),
-                &session.cwd,
-                None,
-            ));
+            return located_session_folder(
+                db,
+                session,
+                resolve_session_cwd_from_project(Some(wt), &session.cwd, None),
+            )
+            .await;
         }
         return Err((
             "worktree_missing",
@@ -3738,6 +3896,9 @@ pub(crate) async fn resolve_effective_session_cwd(
         && raw_worktree.is_some_and(|wt| {
             worktree_path_covers_cwd(wt, &session.cwd) || !Path::new(session.cwd.trim()).is_dir()
         });
+    if !cwd_points_to_removed_worktree && !is_placeholder_session_cwd(&session.cwd) {
+        located_session_folder(db, session, session.cwd.clone()).await?;
+    }
     if !cwd_points_to_removed_worktree
         && ((has_project && !is_placeholder_session_cwd(&session.cwd))
             || (!has_project && !is_unsafe_unscoped_session_cwd(&session.cwd)))
@@ -3779,14 +3940,24 @@ pub(crate) async fn resolve_effective_session_cwd(
             format!("Project {pid} has no active workspace directory"),
         ));
     }
-    Ok(resolve_session_cwd_from_project(
-        None,
-        "",
-        Some(&project.path),
-    ))
+    located_session_folder(
+        db,
+        session,
+        resolve_session_cwd_from_project(None, "", Some(&project.path)),
+    )
+    .await
 }
 
 pub(crate) async fn resolve_session_read_workspace_dir(
+    db: &Arc<DeskDb>,
+    data_dir: &Path,
+    session: &SessionRecord,
+) -> Result<String, (&'static str, String)> {
+    let folder = resolve_recorded_read_workspace_dir(db, data_dir, session).await?;
+    Ok(at_real_project_folder(db, session, folder).await)
+}
+
+async fn resolve_recorded_read_workspace_dir(
     db: &Arc<DeskDb>,
     data_dir: &Path,
     session: &SessionRecord,
@@ -3800,7 +3971,7 @@ pub(crate) async fn resolve_session_read_workspace_dir(
         && session.worktree_removed_at.is_none()
     {
         if Path::new(wt).is_dir() {
-            return Ok(wt.to_string());
+            return located_session_folder(db, session, wt.to_string()).await;
         }
         return Err((
             "worktree_missing",
@@ -3830,13 +4001,14 @@ pub(crate) async fn resolve_session_read_workspace_dir(
                 format!("Project {pid} has no active workspace directory"),
             ));
         }
-        return Ok(resolve_session_cwd_from_project(
-            None,
-            "",
-            Some(&project.path),
-        ));
+        return located_session_folder(
+            db,
+            session,
+            resolve_session_cwd_from_project(None, "", Some(&project.path)),
+        )
+        .await;
     }
-    resolve_effective_session_cwd(db, data_dir, session).await
+    resolve_recorded_session_cwd(db, data_dir, session).await
 }
 
 #[derive(Debug, Default)]
@@ -3989,11 +4161,13 @@ async fn resolve_session_project_metadata(
             no_comment_policy: false,
         };
     };
-    let proj_path = PathBuf::from(&project.path);
-    let project_path = (project.archived_at.is_none()
-        && !is_placeholder_session_cwd(&project.path))
-    .then(|| proj_path.clone());
-    let clean_proj_root = normalize_non_traversing_path(&project.path);
+    let proj_path = real_project_folder(&project.path);
+    let project_path = proj_path
+        .clone()
+        .filter(|_| project.archived_at.is_none() && !is_placeholder_session_cwd(&project.path));
+    let clean_proj_root = proj_path
+        .as_deref()
+        .and_then(|dir| normalize_non_traversing_path(&dir.to_string_lossy()));
     let clean_worktree_root = worktree_path
         .and_then(normalize_non_traversing_path)
         .filter(|wt| verify_dir_no_symlinks_from_root(wt));
@@ -4005,16 +4179,19 @@ async fn resolve_session_project_metadata(
                 .as_deref()
                 .is_some_and(|root| verify_dir_within_allowed_root(dir, root))
     });
-    let instructions_dir = if project_instructions_path(&proj_path).is_file() {
-        Some(proj_path.clone())
+    let instructions_dir = if proj_path
+        .as_deref()
+        .is_some_and(|dir| project_instructions_path(dir).is_file())
+    {
+        proj_path.clone()
     } else if let Some(ref cwd_dir) = bounded_cwd_dir
         && project_instructions_path(cwd_dir).is_file()
     {
         Some(cwd_dir.clone())
     } else {
-        Some(proj_path.clone())
+        proj_path.clone()
     };
-    let skill_scan_dir = bounded_cwd_dir.or(Some(proj_path));
+    let skill_scan_dir = bounded_cwd_dir.or(proj_path);
     SessionProjectMetadata {
         project_name: Some(project.name),
         project_path,
@@ -4732,7 +4909,7 @@ async fn prepare_session_turn_context_with_options(
                     .await
                     .ok()
                     .filter(|p| p.archived_at.is_none() && !is_placeholder_session_cwd(&p.path))
-                    .map(|p| PathBuf::from(p.path))
+                    .and_then(|p| real_project_folder(&p.path))
             }
             None => None,
         };
@@ -4894,13 +5071,27 @@ async fn prepare_session_turn_context_with_options(
         .as_deref()
         .is_some_and(|dir| !normalized_session_path_eq(cwd, &dir.to_string_lossy()));
     let outside_checkout = role_lower == "pm" && running_outside_project;
+    let repo_instruction_files = if outside_checkout {
+        RepoInstructionFiles::OutsideCheckout
+    } else {
+        crate::root_instruction_fallback::for_session(
+            &inst_policy,
+            &crate::root_instruction_fallback::SessionCheckout {
+                worktree_path: session.worktree_path.as_deref(),
+                project_dir: project_dir
+                    .as_deref()
+                    .map(|dir| project_meta.project_path.as_deref().unwrap_or(dir)),
+                cwd,
+            },
+        )
+    };
 
     let base_instructions = if inst_policy.channel.resolves_role_context(has_resume) {
         let shared_instructions = EffectiveInstructions::load_for_session(
             data_dir,
             project_dir.as_deref(),
             inject_no_comment_policy,
-            outside_checkout,
+            &repo_instruction_files,
             &role_lower,
             session.project_id.as_deref(),
         );
@@ -4913,7 +5104,7 @@ async fn prepare_session_turn_context_with_options(
         data_dir,
         project_dir.as_deref(),
         inject_no_comment_policy,
-        outside_checkout,
+        &repo_instruction_files,
     );
     let core_combined = match (
         role_prompt
@@ -5956,6 +6147,7 @@ mod file_stream_tests {
             (r#"{"type":"result","text":"nonzero exit"}"#, "17", None),
         ] {
             let spawn = crate::providers::ProcessSpec {
+                input: None,
                 args: [
                     "-c",
                     r#"printf '%s\n' "$1"; exit "$2""#,
@@ -5967,6 +6159,8 @@ mod file_stream_tests {
                 .into(),
                 env: Default::default(),
                 env_remove: Vec::new(),
+                login_guard: Default::default(),
+                settings_at: None,
             };
             let actual = crate::providers::drivers::run_one_shot(
                 &cli,
@@ -6033,8 +6227,9 @@ async fn fail_turn_and_notify(
         message,
         FailTurnNotifyExtra {
             resets_at,
+            limit_reset: crate::limit_resume::known_reset(resets_at, message),
             file_evidence,
-            limit_meta: None,
+            ..FailTurnNotifyExtra::default()
         },
     )
     .await;
@@ -6043,6 +6238,8 @@ async fn fail_turn_and_notify(
 #[derive(Default)]
 struct FailTurnNotifyExtra<'a> {
     resets_at: Option<&'a str>,
+    limit_reset: Option<String>,
+    limit_resume: Option<PendingLimitResume>,
     file_evidence: Option<Value>,
     limit_meta: Option<&'a LimitReachedFailoverMeta>,
 }
@@ -6062,10 +6259,25 @@ async fn fail_turn_and_notify_extra(
     let msg_owned = truncate_utf8_chars(message.trim(), MAX_ERROR_MESSAGE_CHARS).to_string();
     let limit_payload = (turn.emit_native_provider_limit && code == "usage_limit_reached")
         .then(|| turn.limit_reached_payload(&msg_owned, extra.resets_at, extra.limit_meta));
-    let file_evidence = extra.file_evidence;
+    let FailTurnNotifyExtra {
+        limit_reset,
+        limit_resume,
+        file_evidence,
+        ..
+    } = extra;
     if let Err(err) = run_db(db, move |d| {
-        let failed =
-            d.fail_session_turn(&sid, &tid, &trid, &code_owned, &msg_owned, file_evidence)?;
+        let failed = d.fail_session_turn_with_params(FailSessionTurnParams {
+            session_id: &sid,
+            thread_id: &tid,
+            turn_id: &trid,
+            error_code: &code_owned,
+            error_message: &msg_owned,
+            file_evidence,
+            limit: LimitFailure {
+                resets_at: limit_reset,
+                resume: limit_resume.map(PendingLimitResume::into_request),
+            },
+        })?;
         if failed["ok"] == true
             && let Some(payload) = limit_payload
         {
@@ -6275,6 +6487,7 @@ async fn run_session_bot_handoff(
     let handoff_attachment_context =
         crate::chat_attachments::format_attachments_prompt_block(&handoff_attachments);
     let (payload, bot_turn) = run_db(&runtime.db, move |db| {
+        let material = db.turn_material(&session_id, &turn_id)?;
         let selected = db.turn_subscription_model(&session_id, &turn_id)?;
         let turn_effort = db.turn_effort_patch(&session_id, &turn_id)?;
         let session_initiator = db
@@ -6302,6 +6515,7 @@ async fn run_session_bot_handoff(
         if let Some(turn) = &mut bot_turn {
             turn.attachments = handoff_attachments;
             turn.attachment_context = handoff_attachment_context;
+            turn.material = material;
             turn.elevation_grant = provenance.grant;
             turn.initiator_kind = session_initiator;
             if let Some(mut sel) = selected {
@@ -6499,88 +6713,155 @@ pub(crate) struct UsagePersistenceTarget {
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct AcpCostState {
+struct SessionCostState {
     prev: Option<f64>,
     last_turn_id: String,
     last: f64,
+    #[serde(default)]
+    last_started_at: Option<i64>,
 }
 
-struct AcpCostResolution {
+struct SessionCostResolution {
     reported_cost_usd: Option<f64>,
-    next_flag: Option<(String, AcpCostState)>,
+    next_flag: Option<(String, SessionCostState)>,
 }
 
-fn resolve_agy_acp_cost_and_next_state_on_conn(
-    conn: &af_desk_db::rusqlite::Connection,
-    acp_session_id: Option<&str>,
+struct SessionCostScope {
+    flag_key: Option<String>,
     is_resumed: bool,
+}
+
+fn session_cost_scope(
+    provider: &str,
+    usage_mode: UsageMode,
+    snapshot: &CliUsageSnapshot,
+) -> Option<SessionCostScope> {
+    if let Some(total) = snapshot.session_cost_total.as_ref() {
+        return Some(SessionCostScope {
+            flag_key: Some(total.session_id.trim())
+                .filter(|sid| !sid.is_empty() && total.span != SessionCostSpan::SingleTurn)
+                .map(|sid| format!("cli_session_cost:{provider}:{sid}")),
+            is_resumed: total.span == SessionCostSpan::ResumedSession,
+        });
+    }
+    matches!(usage_mode, UsageMode::DeduplicatedAcpSession).then(|| SessionCostScope {
+        flag_key: snapshot
+            .acp_session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|sid| format!("agy_acp_cost:{sid}")),
+        is_resumed: snapshot.acp_is_resumed,
+    })
+}
+
+fn resolve_session_cost_and_next_state_on_conn(
+    conn: &af_desk_db::rusqlite::Connection,
+    scope: SessionCostScope,
     turn_id: &str,
+    started_at: Option<i64>,
     raw_cost: f64,
-) -> af_desk_db::rusqlite::Result<AcpCostResolution> {
-    let unchanged = |reported_cost_usd, next_flag| AcpCostResolution {
+) -> af_desk_db::rusqlite::Result<SessionCostResolution> {
+    let SessionCostScope {
+        flag_key,
+        is_resumed,
+    } = scope;
+    let unchanged = |reported_cost_usd, next_flag| SessionCostResolution {
         reported_cost_usd,
         next_flag,
     };
     if !raw_cost.is_finite() || raw_cost < 0.0 {
         return Ok(unchanged(None, None));
     }
-    let Some(sid) = acp_session_id.map(str::trim).filter(|s| !s.is_empty()) else {
+    let Some(flag_key) = flag_key else {
         return Ok(unchanged((!is_resumed).then_some(raw_cost), None));
     };
-    let flag_key = format!("agy_acp_cost:{sid}");
     let mut stmt = conn.prepare("SELECT value FROM desk_flags WHERE key = ?1 LIMIT 1")?;
     let mut rows = stmt.query([flag_key.as_str()])?;
     let stored = match rows.next()? {
-        Some(row) => serde_json::from_str::<AcpCostState>(&row.get::<_, String>(0)?).ok(),
+        Some(row) => serde_json::from_str::<SessionCostState>(&row.get::<_, String>(0)?).ok(),
         None => None,
     };
+    let saved_after_a_later_turn = stored.as_ref().is_some_and(|state| {
+        state.last_turn_id != turn_id
+            && state
+                .last_started_at
+                .zip(started_at)
+                .is_some_and(|(seen, now)| now < seen)
+    });
+    if saved_after_a_later_turn {
+        return Ok(unchanged((!is_resumed).then_some(raw_cost), None));
+    }
     if !is_resumed {
         let baseline = stored
             .as_ref()
             .filter(|state| state.last_turn_id == turn_id)
             .map_or(Some(0.0), |state| state.prev);
         let delta = baseline.map(|base| (raw_cost - base).max(0.0));
-        let next = AcpCostState {
+        let next = SessionCostState {
             prev: baseline,
             last_turn_id: turn_id.to_string(),
             last: stored
                 .as_ref()
                 .map_or(raw_cost, |state| raw_cost.max(state.last)),
+            last_started_at: started_at,
         };
         return Ok(unchanged(delta, Some((flag_key, next))));
     }
+    let lost_total = raw_cost <= 0.0 && stored.as_ref().is_none_or(|state| state.last > 0.0);
+    if lost_total {
+        return Ok(unchanged(None, None));
+    }
     match stored {
         Some(state) => {
-            let baseline = if state.last_turn_id == turn_id {
+            let same_turn = state.last_turn_id == turn_id;
+            let started_later = state
+                .last_started_at
+                .zip(started_at)
+                .is_some_and(|(seen, now)| now > seen);
+            let last_started_at = started_at.max(state.last_started_at);
+            let baseline = if same_turn {
                 state.prev
             } else {
                 Some(state.last)
             };
             match baseline {
                 Some(base) if raw_cost >= base => {
-                    let next = AcpCostState {
+                    let next = SessionCostState {
                         prev: Some(base),
                         last_turn_id: turn_id.to_string(),
                         last: raw_cost.max(state.last),
+                        last_started_at,
                     };
                     Ok(unchanged(Some(raw_cost - base), Some((flag_key, next))))
                 }
+                Some(_) if !same_turn && started_later => {
+                    let next = SessionCostState {
+                        prev: None,
+                        last_turn_id: turn_id.to_string(),
+                        last: raw_cost,
+                        last_started_at,
+                    };
+                    Ok(unchanged(None, Some((flag_key, next))))
+                }
                 Some(_) => Ok(unchanged(None, None)),
                 None => {
-                    let next = AcpCostState {
+                    let next = SessionCostState {
                         prev: None,
                         last_turn_id: turn_id.to_string(),
                         last: raw_cost.max(state.last),
+                        last_started_at,
                     };
                     Ok(unchanged(None, Some((flag_key, next))))
                 }
             }
         }
         None => {
-            let next = AcpCostState {
+            let next = SessionCostState {
                 prev: None,
                 last_turn_id: turn_id.to_string(),
                 last: raw_cost,
+                last_started_at: started_at,
             };
             Ok(unchanged(None, Some((flag_key, next))))
         }
@@ -6655,24 +6936,17 @@ pub(crate) async fn persist_usage_snapshot(
         .unwrap_or(UsageMode::PerTurnDelta);
     if let Err(err) = run_db(db, move |d| {
         d.with_write_tx(|tx| {
-            let (reported_cost_usd, acp_cost_update) = match usage_mode {
-                UsageMode::DeduplicatedAcpSession => match snapshot.reported_cost_usd {
-                    Some(raw_cost) => {
-                        let resolved = resolve_agy_acp_cost_and_next_state_on_conn(
-                            tx,
-                            snapshot.acp_session_id.as_deref(),
-                            snapshot.acp_is_resumed,
-                            &turn_id,
-                            raw_cost,
+            let cost_scope = session_cost_scope(&provider, usage_mode, &snapshot);
+            let (reported_cost_usd, session_cost_update) =
+                match (snapshot.reported_cost_usd, cost_scope) {
+                    (Some(raw_cost), Some(scope)) => {
+                        let resolved = resolve_session_cost_and_next_state_on_conn(
+                            tx, scope, &turn_id, started_at, raw_cost,
                         )?;
                         (resolved.reported_cost_usd, resolved.next_flag)
                     }
-                    None => (None, None),
-                },
-                UsageMode::PerTurnDelta | UsageMode::CumulativeThread => {
-                    (snapshot.reported_cost_usd, None)
-                }
-            };
+                    (reported_cost_usd, _) => (reported_cost_usd, None),
+                };
             let has_usage = snapshot.has_usage() || reported_cost_usd.is_some();
             let usage_input = has_usage.then(|| RecordTurnUsageInput {
                 session_id: session_id.clone(),
@@ -6757,7 +7031,7 @@ pub(crate) async fn persist_usage_snapshot(
                     &[],
                 )?;
             }
-            if let Some((flag_key, next_state)) = acp_cost_update
+            if let Some((flag_key, next_state)) = session_cost_update
                 && let Ok(payload) = serde_json::to_string(&next_state)
             {
                 let now_ms = chrono::Utc::now().timestamp_millis();
@@ -6773,7 +7047,9 @@ pub(crate) async fn persist_usage_snapshot(
     .await
     {
         eprintln!("Failed to persist turn usage: {err}");
+        return;
     }
+    crate::budget_alerts::check(db).await;
 }
 
 fn normalize_optional_model(raw: Option<&str>) -> Option<String> {
@@ -6888,7 +7164,17 @@ async fn persist_session_turn_usage(
             started_at: meta.started_at,
         },
     };
-    persist_usage_snapshot(db, target, Some(snapshot)).await;
+    let mut snapshot = snapshot.clone();
+    if let Some(total) = snapshot.session_cost_total.as_mut() {
+        let is_resumed =
+            session.resume_token.as_deref().map(str::trim) == Some(total.session_id.as_str());
+        total.span = if is_resumed {
+            SessionCostSpan::ResumedSession
+        } else {
+            SessionCostSpan::NewSession
+        };
+    }
+    persist_usage_snapshot(db, target, Some(&snapshot)).await;
 }
 
 async fn emit_session_usage_updated(
@@ -6925,9 +7211,12 @@ async fn emit_session_usage_updated(
             json!(snapshot.reasoning_tokens.max(0)),
         );
     }
-    if let Some(cost) = snapshot
-        .reported_cost_usd
-        .filter(|&c| c >= 0.0 && c.is_finite())
+    let cost_covers_this_turn_only =
+        snapshot.session_cost_total.is_none() && snapshot.acp_session_id.is_none();
+    if cost_covers_this_turn_only
+        && let Some(cost) = snapshot
+            .reported_cost_usd
+            .filter(|&c| c >= 0.0 && c.is_finite())
     {
         usage.insert("costUsd".to_string(), json!(cost));
     }
@@ -7062,6 +7351,7 @@ struct GatedSessionAttemptCtx<'a> {
     activity_sink: &'a crate::providers::drivers::ActivityLabelSink,
     tool_approval_ctx: &'a Option<crate::tool_approvals::TurnToolApprovalContext>,
     trace: &'a InvocationTrace,
+    material: Option<&'a TurnMaterial>,
 }
 
 enum GatedSessionAttemptOutcome {
@@ -7194,6 +7484,11 @@ async fn run_gated_session_turn_attempt(
     } else {
         None
     };
+    if let Some(material) = ctx.material
+        && let Err(err) = material.recheck(ctx.db, ctx.data_dir).await
+    {
+        return GatedSessionAttemptOutcome::Finished(Box::new(Err(err)));
+    }
     let (acp_cancel_tx, acp_cancel_rx) = oneshot::channel::<()>();
     let mut acp_cancel_tx = Some(acp_cancel_tx);
     let handles = TurnHandles {
@@ -7274,6 +7569,11 @@ async fn run_gated_session_turn_attempt(
     };
     let drain_report =
         drain_live_progress_consumer(live_progress_handle, LIVE_PROGRESS_DRAIN_TIMEOUT).await;
+    let answered =
+        matches!(&outcome, GatedSessionAttemptOutcome::Finished(result) if result.is_ok());
+    if !answered && let Some(material) = ctx.material {
+        material.withdraw_unused_start(ctx.db, evidence_sink).await;
+    }
     match outcome {
         GatedSessionAttemptOutcome::Finished(boxed) => match *boxed {
             Ok(output) => {
@@ -8390,11 +8690,34 @@ pub fn spawn_session_turn(params: SpawnTurnParams) {
     spawn_session_turn_with_provenance(params, provenance);
 }
 
+fn keep_turn_rights_until_start(
+    params: &SpawnTurnParams,
+    provenance: crate::policy_shadow::TurnProvenance,
+) {
+    let (session_id, turn_id) = (&params.session.id, &params.turn_id);
+    if let Err(err) = crate::policy_shadow::park_queued_turn_provenance_db(
+        &params.db, session_id, turn_id, provenance,
+    ) {
+        eprintln!("Failed to keep turn provenance for {session_id}:{turn_id}: {err}");
+    }
+    if let Some(wake) = params.turn_wake.clone() {
+        params
+            .state
+            .park_queued_turn_wake(session_id, turn_id.clone(), wake);
+    }
+}
+
 /// Spawns a background provider CLI task for a session turn with explicit caller provenance.
 pub fn spawn_session_turn_with_provenance(
     mut params: SpawnTurnParams,
     mut provenance: crate::policy_shadow::TurnProvenance,
 ) {
+    crate::policy_shadow::remember_turn_sender_db(
+        &params.db,
+        &params.session.id,
+        &params.turn_id,
+        provenance,
+    );
     let (estop_active, authorized_estop_epoch) = match params.db.get_estop_state() {
         Ok((active, _, epoch)) => (active, epoch),
         Err(_) => (true, -1),
@@ -8496,6 +8819,12 @@ pub fn spawn_session_turn_with_provenance(
                     &turn_id,
                 )
                 .unwrap_or_else(crate::policy_shadow::TurnProvenance::narrowest);
+                crate::policy_shadow::remember_turn_sender_db(
+                    &params.db,
+                    &params.session.id,
+                    &turn_id,
+                    provenance,
+                );
             }
             params.turn_wake = params.state.exchange_queued_turn_wake(
                 &params.session.id,
@@ -8518,6 +8847,9 @@ pub fn spawn_session_turn_with_provenance(
         params.turn_wake = params
             .state
             .take_queued_turn_wake(&params.session.id, &params.turn_id);
+    }
+    if params.is_queued_recovery {
+        keep_turn_rights_until_start(&params, provenance);
     }
 
     let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
@@ -8618,15 +8950,22 @@ pub fn spawn_session_turn_with_provenance(
             let session_lock = state.session_lock(&session.id);
             let _session_guard = session_lock.lock().await;
             if cancel_rx.try_recv().is_ok() {
+                slot_guard.leave_to_next_turn();
                 return;
             }
             let sid = session.id.clone();
             let tid = thread_id.clone();
             let trid = turn_id.clone();
-            let started = run_db(&db, move |d| d.start_queued_session_turn(&sid, &tid, &trid))
-                .await
-                .unwrap_or(false);
-            if !started {
+            let started = run_db(&db, move |d| {
+                let started = d.start_queued_session_turn(&sid, &tid, &trid)?;
+                crate::policy_shadow::take_queued_turn_provenance_db(d, &sid, &trid);
+                Ok(started)
+            })
+            .await;
+            if started.is_ok() {
+                state.take_queued_turn_wake(&session.id, &turn_id);
+            }
+            if !started.unwrap_or(false) {
                 if !finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
                     drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id).await;
                 }
@@ -9052,6 +9391,20 @@ pub fn spawn_session_turn_with_provenance(
                 return;
             }
         };
+        let turn_material = match TurnMaterial::load(&db, &data_dir, &session.id, &turn_id).await {
+            Ok(material) => material,
+            Err(err) => {
+                let session_lock = state.session_lock(&session.id);
+                let _session_guard = session_lock.lock().await;
+                if finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
+                    return;
+                }
+                fail_turn_and_notify(&db, &realtime, &turn, err.code, &err.message, None, None)
+                    .await;
+                drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id).await;
+                return;
+            }
+        };
         let has_one_shot_quotes = initial_quote_block.is_some();
         if has_one_shot_quotes {
             resume_decision = SessionResumeDecision {
@@ -9194,12 +9547,11 @@ pub fn spawn_session_turn_with_provenance(
             }
         }
         let mut base_unquoted_effective_prompt = effective_prompt.clone();
-        if let Some(ref quote_block) = initial_quote_block {
-            effective_prompt = crate::conversation_recall::prepend_one_shot_quote_block(
-                &effective_prompt,
-                quote_block,
-            );
-        }
+        effective_prompt = prepend_turn_references(
+            &effective_prompt,
+            initial_quote_block.as_deref(),
+            turn_material.as_ref(),
+        );
 
         let runtime_account_env = AccountRuntimeEnv {
             env: account_env,
@@ -9565,7 +9917,7 @@ pub fn spawn_session_turn_with_provenance(
             crate::approved_recall::prepend_approved_memory_block(
                 &effective_prompt,
                 &memory_block,
-                has_one_shot_quotes,
+                has_one_shot_quotes || turn_material.is_some(),
             )
         });
         let launched_transport = match launch_session_turn(
@@ -9658,6 +10010,7 @@ pub fn spawn_session_turn_with_provenance(
             activity_sink: &activity_sink,
             tool_approval_ctx: &tool_approval_ctx,
             trace: &trace,
+            material: turn_material.as_ref(),
         };
         let mut policy_stop_reason: Option<crate::policy_shadow::StopEnforceError> = None;
         let mut maybe_outcome = {
@@ -9865,15 +10218,14 @@ pub fn spawn_session_turn_with_provenance(
                     )
                     .await
                     {
-                        Ok(Some(quote_block)) => {
-                            effective_prompt =
-                                crate::conversation_recall::prepend_one_shot_quote_block(
-                                    &effective_prompt,
-                                    &quote_block,
-                                );
+                        Ok(quote_block) => {
+                            effective_prompt = prepend_turn_references(
+                                &effective_prompt,
+                                quote_block.as_deref(),
+                                turn_material.as_ref(),
+                            );
                             true
                         }
-                        Ok(None) => true,
                         Err(err) => {
                             maybe_outcome = Some(Err(CliTurnError::new(err.code, err.message)));
                             false
@@ -10016,15 +10368,12 @@ pub fn spawn_session_turn_with_provenance(
                     )
                     .await
                     {
-                        Ok(Some(quote_block)) => {
-                            effective_prompt =
-                                crate::conversation_recall::prepend_one_shot_quote_block(
-                                    &base_unquoted_effective_prompt,
-                                    &quote_block,
-                                );
-                        }
-                        Ok(None) => {
-                            effective_prompt = base_unquoted_effective_prompt.clone();
+                        Ok(quote_block) => {
+                            effective_prompt = prepend_turn_references(
+                                &base_unquoted_effective_prompt,
+                                quote_block.as_deref(),
+                                turn_material.as_ref(),
+                            );
                         }
                         Err(err) => {
                             maybe_outcome = Some(Err(CliTurnError::new(err.code, err.message)));
@@ -10937,10 +11286,8 @@ pub fn spawn_session_turn_with_provenance(
                     fallback.as_ref(),
                 )
                 .await;
-                let reset_for_retry = limit_failover_terminal
-                    .as_ref()
-                    .and_then(|(_, _, r)| r.clone())
-                    .or_else(|| error.resets_at.clone());
+                let limit_reset =
+                    crate::limit_resume::known_reset(error.resets_at.as_deref(), &error.message);
                 let (final_error_code, final_error_message) =
                     if provider == SupportedProvider::Codex {
                         let rec = crate::providers::codex_auth::reconcile_codex_turn_error(
@@ -10964,12 +11311,33 @@ pub fn spawn_session_turn_with_provenance(
                     } else {
                         (error.code, error.message.clone())
                     };
+                let has_limit_resume = final_error_code == USAGE_LIMIT_CODE;
+                let limit_resume = has_limit_resume.then(|| PendingLimitResume {
+                    data_dir: data_dir.clone(),
+                    is_excluded: headroom_confirmed || is_compacted_turn(&session, &prompt),
+                    resets_at: limit_failover_terminal
+                        .as_ref()
+                        .and_then(|(_, _, reset)| reset.clone())
+                        .or_else(|| limit_reset.clone()),
+                    target: LimitResumeTarget::new(
+                        &session,
+                        LimitResumeAccount {
+                            id: resolved_account_id.clone(),
+                            auth_generation: turn_auth_generation,
+                        },
+                    ),
+                    provenance,
+                    turn_wake: turn_wake.clone(),
+                    test_delays: resolve_session_auto_retry_delays_override(&state),
+                });
                 if let Some((mut meta, msg_override, reset_override)) = limit_failover_terminal {
                     meta.model_requested = model_requested.clone();
                     meta.model_observed = observed_for_telemetry.clone();
                     meta.attempted_models = attempted_models.clone();
                     let extra = FailTurnNotifyExtra {
                         resets_at: reset_override.as_deref().or(error.resets_at.as_deref()),
+                        limit_reset,
+                        limit_resume,
                         file_evidence: files,
                         limit_meta: Some(&meta),
                     };
@@ -10983,16 +11351,24 @@ pub fn spawn_session_turn_with_provenance(
                     )
                     .await;
                 } else {
-                    fail_turn_and_notify(
+                    fail_turn_and_notify_extra(
                         &db,
                         &realtime,
                         &turn,
                         final_error_code,
                         &final_error_message,
-                        error.resets_at.as_deref(),
-                        files,
+                        FailTurnNotifyExtra {
+                            resets_at: error.resets_at.as_deref(),
+                            limit_reset,
+                            limit_resume,
+                            file_evidence: files,
+                            limit_meta: None,
+                        },
                     )
                     .await;
+                }
+                if has_limit_resume {
+                    state.limit_resume_notify.notify_one();
                 }
                 let sid_err = session.id.clone();
                 let telemetry = turn.model_telemetry_payload(ModelTelemetryParams {
@@ -11013,32 +11389,15 @@ pub fn spawn_session_turn_with_provenance(
                 })
                 .await;
                 sync_db_events_and_notify(&db, &realtime).await;
-                if !headroom_confirmed
-                    && error.code == "usage_limit_reached"
-                    && !is_compacted_turn(&session, &prompt)
-                {
-                    maybe_schedule_usage_limit_auto_retry(
-                        &db,
-                        &state,
-                        &realtime,
-                        &data_dir,
-                        &session.id,
-                        UsageLimitRetry {
-                            failed_turn_id: &turn_id,
-                            resets_at: reset_for_retry.as_deref(),
-                            turn_wake: turn_wake.clone(),
-                            provenance,
-                        },
-                    )
-                    .await;
-                }
             }
         }
         drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id).await;
     });
 }
 
-fn resolve_session_auto_retry_delays_override(state: &Batch3State) -> Option<Vec<Duration>> {
+pub(crate) fn resolve_session_auto_retry_delays_override(
+    state: &Batch3State,
+) -> Option<Vec<Duration>> {
     #[cfg(any(test, feature = "test-support"))]
     if let Some(delays) = state
         .session_auto_retry_delays
@@ -11060,277 +11419,6 @@ fn resolve_session_auto_retry_delays(state: &Batch3State) -> Vec<Duration> {
             Duration::from_secs(300),
         ]
     })
-}
-
-fn is_eligible_for_usage_limit_retry(
-    d: &DeskDb,
-    sid: &str,
-    failed_tid: &str,
-) -> Result<bool, DbError> {
-    let session = d.get_session(sid)?;
-    if crate::provider_headroom::session_has_headroom_selection_confirmed(
-        session.start_meta.as_ref(),
-    ) {
-        return Ok(false);
-    }
-    if session.archived_at.is_some() || session.status != "idle" {
-        return Ok(false);
-    }
-    let turns = d.list_turns(sid)?;
-    if turns
-        .last()
-        .is_none_or(|t| t.id != failed_tid || t.status != "failed")
-    {
-        return Ok(false);
-    }
-    let consecutive = turns
-        .iter()
-        .rev()
-        .take_while(|t| {
-            t.status == "failed"
-                && t.error
-                    .as_ref()
-                    .and_then(|v| v.get("code"))
-                    .and_then(Value::as_str)
-                    == Some("usage_limit_reached")
-        })
-        .count();
-    Ok(consecutive <= 3)
-}
-
-struct UsageLimitRetry<'a> {
-    failed_turn_id: &'a str,
-    resets_at: Option<&'a str>,
-    turn_wake: Option<crate::orchestration::role_wake::TurnWake>,
-    provenance: crate::policy_shadow::TurnProvenance,
-}
-
-async fn maybe_schedule_usage_limit_auto_retry(
-    db: &Arc<DeskDb>,
-    state: &Arc<Batch3State>,
-    realtime: &Arc<Batch4State>,
-    data_dir: &Path,
-    session_id: &str,
-    retry: UsageLimitRetry<'_>,
-) {
-    let UsageLimitRetry {
-        failed_turn_id,
-        resets_at,
-        turn_wake,
-        provenance,
-    } = retry;
-    if !read_sessions_settings(&read_settings_json(data_dir)).auto_retry {
-        return;
-    }
-    let Some(raw_reset) = resets_at.map(str::trim).filter(|s| !s.is_empty()) else {
-        return;
-    };
-    let Ok(parsed_reset) = chrono::DateTime::parse_from_rfc3339(raw_reset) else {
-        return;
-    };
-    let (reset_utc, now) = (parsed_reset.with_timezone(&chrono::Utc), chrono::Utc::now());
-    let delta = reset_utc.signed_duration_since(now);
-    if delta < chrono::TimeDelta::seconds(-5) || delta > chrono::TimeDelta::days(8) {
-        return;
-    }
-    let delay = match resolve_session_auto_retry_delays_override(state) {
-        Some(delays) => match delays.first().copied() {
-            Some(first) => first,
-            None => return,
-        },
-        None => (reset_utc + chrono::TimeDelta::minutes(1))
-            .signed_duration_since(now)
-            .to_std()
-            .unwrap_or(Duration::ZERO),
-    };
-    let (sid_check, tid_check) = (session_id.to_string(), failed_turn_id.to_string());
-    let Ok((true, scheduled_estop_epoch)) = run_db(db, move |d| {
-        let (estop_now, _, estop_epoch) = d.get_estop_state()?;
-        if estop_now {
-            return Ok((false, estop_epoch));
-        }
-        let eligible = is_eligible_for_usage_limit_retry(d, &sid_check, &tid_check)?;
-        Ok((eligible, estop_epoch))
-    })
-    .await
-    else {
-        return;
-    };
-    let epoch = state.register_session_limit_retry_epoch(session_id);
-    let (db_c, state_c, realtime_c, data_dir_c) = (
-        Arc::clone(db),
-        Arc::clone(state),
-        Arc::clone(realtime),
-        data_dir.to_path_buf(),
-    );
-    let (sid_c, failed_tid_c) = (session_id.to_string(), failed_turn_id.to_string());
-    let mut shutdown_rx = state
-        .shutdown_rx
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .clone();
-    tokio::spawn(async move {
-        let sleeper = tokio::time::sleep(delay);
-        tokio::pin!(sleeper);
-        let cancelled = loop {
-            match shutdown_rx.as_mut() {
-                Some(rx) => tokio::select! {
-                    biased;
-                    res = rx.changed() => if res.is_err() || *rx.borrow() { break true; },
-                    _ = &mut sleeper => break false,
-                },
-                None => {
-                    sleeper.await;
-                    break false;
-                }
-            }
-        };
-        if cancelled
-            || state_c.current_session_limit_retry_epoch(&sid_c) != epoch
-            || !read_sessions_settings(&read_settings_json(&data_dir_c)).auto_retry
-        {
-            return;
-        }
-        let session_lock = state_c.session_lock(&sid_c);
-        let _guard = session_lock.lock().await;
-        if state_c.current_session_limit_retry_epoch(&sid_c) != epoch
-            || state_c
-                .active_turns
-                .lock()
-                .is_ok_and(|g| g.contains_key(&sid_c))
-        {
-            return;
-        }
-        let host_mode_retry = state_c.current_host_mode();
-        let retry_sid_for_gate = sid_c.clone();
-        let retry_data_dir = data_dir_c.clone();
-        let retry_provenance = provenance;
-        let stop_check = run_db(&db_c, move |d| {
-            let current = d.get_session(&retry_sid_for_gate)?;
-            let settings = read_settings_json(&retry_data_dir);
-            let raw = resolve_raw_session_autonomy_on_db(d, &settings, &current);
-            let autonomy = crate::policy_shadow::build_session_autonomy_input(
-                d,
-                &settings,
-                &current,
-                &raw,
-                current.model.as_deref(),
-                Some(retry_provenance),
-            );
-            let write_targets =
-                crate::policy_shadow::resolve_session_write_targets_on_db(d, &current, &autonomy);
-            let af_bound = current.is_af_bound();
-            let (estop_now, _, epoch_now) = d.get_estop_state()?;
-            let estop_fenced = estop_now || (!af_bound && epoch_now != scheduled_estop_epoch);
-            let (scope_paused, project_paused) =
-                crate::policy_shadow::resolve_unattended_automation_retry_stop_flags(
-                    d,
-                    &retry_data_dir,
-                    &current,
-                    retry_provenance,
-                );
-            crate::policy_shadow::seed_provider_policy_logged(
-                d,
-                &retry_data_dir,
-                "usage_limit_retry",
-            );
-            Ok((
-                af_bound,
-                crate::policy_shadow::enforce_provider_policy_with_stop(
-                    crate::policy_shadow::ProviderPolicyStopParams {
-                        stop: af_protocol::policy::StopInput {
-                            host_mode: host_mode_retry,
-                            estop: estop_fenced,
-                            scope_paused,
-                            project_paused,
-                        },
-                        data_dir: &retry_data_dir,
-                        provider_contract: crate::policy_shadow::provider_contract_input_on_db(
-                            d,
-                            &current.provider,
-                            current.account_id.as_deref(),
-                        ),
-                        requested_provider: &current.provider,
-                        requested_model: current.model.as_deref(),
-                        requested_account: current.account_id.as_deref(),
-                        account_ready: true,
-                        backup_accounts: Vec::new(),
-                        write_targets,
-                        autonomy,
-                    },
-                ),
-            ))
-        })
-        .await;
-        let Ok((retry_af_bound, Ok(enforced_retry))) = stop_check else {
-            return;
-        };
-        if enforced_retry.resolved_model.provider.is_empty() {
-            return;
-        }
-        let blocked_by_provider_update = !retry_af_bound
-            && state_c
-                .provider_update
-                .is_provider_id_updating(&enforced_retry.resolved_model.provider);
-        let retry_prompt =
-            "Previous turn stopped (usage limit reached); continue where you left off.".to_string();
-        let (prompt_c, sid_db, tid_db) = (retry_prompt.clone(), sid_c.clone(), failed_tid_c);
-        let retry_prep = run_db(&db_c, move |d| {
-            if !is_eligible_for_usage_limit_retry(d, &sid_db, &tid_db)? {
-                return Ok(None);
-            }
-            let val = d.append_session_turn_message(
-                &sid_db,
-                "messages",
-                &json!({ "text": prompt_c }),
-                TurnOrigin::Host,
-            )?;
-            if val.get("duplicate").and_then(Value::as_bool) == Some(true) {
-                return Ok(None);
-            }
-            let thread_id = val["threadId"].as_str().unwrap_or(&sid_db).to_string();
-            let turn_id = val["turnId"].as_str().unwrap_or_default().to_string();
-            if blocked_by_provider_update {
-                d.fail_session_turn(
-                    &sid_db,
-                    &thread_id,
-                    &turn_id,
-                    crate::provider_update::PROVIDER_UPDATE_IN_PROGRESS_CODE,
-                    crate::provider_update::PROVIDER_UPDATE_IN_PROGRESS_MESSAGE,
-                    None,
-                )?;
-                return Ok(Some(Err(())));
-            }
-            let refreshed = d.get_session(&sid_db)?;
-            Ok(Some(Ok((refreshed, thread_id, turn_id))))
-        })
-        .await;
-        let (refreshed, thread_id, turn_id) = match retry_prep {
-            Ok(Some(Ok(ready))) => ready,
-            Ok(Some(Err(()))) => {
-                sync_db_events_and_notify(&db_c, &realtime_c).await;
-                return;
-            }
-            _ => return,
-        };
-        sync_db_events_and_notify(&db_c, &realtime_c).await;
-        spawn_session_turn_with_provenance(
-            SpawnTurnParams {
-                db: db_c,
-                state: state_c,
-                realtime: realtime_c,
-                data_dir: data_dir_c,
-                session: refreshed,
-                thread_id,
-                turn_id,
-                prompt: retry_prompt,
-                attachments: Vec::new(),
-                is_queued_recovery: false,
-                turn_wake,
-            },
-            provenance,
-        );
-    });
 }
 
 pub(crate) fn should_retry_session_not_found(
@@ -11357,7 +11445,7 @@ fn is_transient_retryable_turn_error(err: &CliTurnError) -> bool {
     ) {
         return true;
     }
-    if !is_retryable_failure_code(err.code) {
+    if err.code == "cli_spawn_failed" || !is_retryable_failure_code(err.code) {
         return false;
     }
     let lower = err.message.to_ascii_lowercase();
@@ -11372,12 +11460,33 @@ fn is_transient_retryable_turn_error(err: &CliTurnError) -> bool {
         "econnreset",
         "etimedout",
         "502 bad gateway",
-        "503 ",
         "504 gateway",
-        "529",
     ]
     .iter()
     .any(|needle| lower.contains(needle))
+        || ["503 ", "529"]
+            .iter()
+            .any(|needle| mentions_standalone_status_code(&lower, needle))
+}
+
+fn mentions_standalone_status_code(text: &str, needle: &str) -> bool {
+    let ends_token = |c: char| c.is_whitespace() || matches!(c, '"' | ',' | '{' | '}');
+    let glued = |near: Option<char>, beyond: Option<char>| match near {
+        Some('.' | ',') => beyond.is_some_and(|c| c.is_ascii_digit()),
+        other => other.is_some_and(char::is_alphanumeric),
+    };
+    text.match_indices(needle).any(|(start, _)| {
+        let (before, rest) = text.split_at(start);
+        let after = &rest[needle.trim_end().len()..];
+        let mut left = before.chars().rev();
+        let mut right = after.chars();
+        let head = before.rsplit(ends_token).next().unwrap_or_default();
+        let tail = after.split(ends_token).next().unwrap_or_default();
+        !glued(left.next(), left.next())
+            && !glued(right.next(), right.next())
+            && !head.contains(['/', '\\'])
+            && !tail.trim_end_matches('\\').contains(['/', '\\'])
+    })
 }
 
 const PUBLIC_PROJECT_ID_LOOKUP_TIMEOUT: Duration = Duration::from_millis(500);
@@ -11731,6 +11840,11 @@ async fn execute_session_failover_attempt(
             };
         }
     };
+    let failover_material =
+        match TurnMaterial::load(ctx.db, ctx.data_dir, &attempt_session.id, ctx.turn_id).await {
+            Ok(material) => material,
+            Err(err) => return FailoverAttemptOutcome::OtherError { err, files: None },
+        };
     let failover_reseed = reseed_context || failover_quote_block.is_some();
     let (work_items_block, backup_work_items_delivery) =
         crate::work_items::build_open_work_items_block(
@@ -11744,12 +11858,11 @@ async fn execute_session_failover_attempt(
         &prepared.effective_prompt,
         work_items_block.as_deref(),
     );
-    if let Some(ref quote_block) = failover_quote_block {
-        effective_prompt = crate::conversation_recall::prepend_one_shot_quote_block(
-            &effective_prompt,
-            quote_block,
-        );
-    }
+    effective_prompt = prepend_turn_references(
+        &effective_prompt,
+        failover_quote_block.as_deref(),
+        failover_material.as_ref(),
+    );
     let (handoff_context, handoff_floor_position) = resolve_handoff_context_for_session(
         ctx.db,
         ctx.state,
@@ -11945,6 +12058,14 @@ async fn execute_session_failover_attempt(
     } else {
         None
     };
+    if let Some(material) = &failover_material
+        && let Err(err) = material.recheck(ctx.db, ctx.data_dir).await
+    {
+        if let Some(m) = mcp {
+            m.close().await;
+        }
+        return FailoverAttemptOutcome::OtherError { err, files: None };
+    }
     let maybe_out = {
         let handles = TurnHandles {
             provider_label: ctx.provider.id(),
@@ -12025,6 +12146,13 @@ async fn execute_session_failover_attempt(
             other => other,
         }
     };
+    if !matches!(maybe_out, Some(Ok(_)))
+        && let Some(material) = &failover_material
+    {
+        material
+            .withdraw_unused_start(ctx.db, &backup_evidence_sink)
+            .await;
+    }
     drop(_lease);
     if let Some(m) = mcp {
         m.close().await;
@@ -12617,7 +12745,12 @@ mod tests {
     fn invocation_prompts(invocation: &CliInvocation) -> Vec<String> {
         match invocation.acp_turn.as_ref() {
             Some(plan) => vec![plan.prompt.clone()],
-            None => invocation.args.clone(),
+            None => invocation
+                .args
+                .iter()
+                .chain(invocation.input.iter())
+                .cloned()
+                .collect(),
         }
     }
 
@@ -12822,10 +12955,11 @@ mod tests {
                     "read-only",
                     "-c",
                     "approval_policy=\"never\"",
-                    "ship",
+                    "-",
                 ],
             )
         );
+        assert_eq!(codex_future_effort.input.as_deref(), Some("ship"));
 
         let codex_unsafe_effort = build_cli_invocation(
             "codex",
@@ -12847,10 +12981,11 @@ mod tests {
                     "read-only",
                     "-c",
                     "approval_policy=\"never\"",
-                    "ship",
+                    "-",
                 ],
             )
         );
+        assert_eq!(codex_unsafe_effort.input.as_deref(), Some("ship"));
     }
 
     #[test]
@@ -12905,10 +13040,11 @@ mod tests {
                     "read-only",
                     "-c",
                     "approval_policy=\"never\"",
-                    "fix",
+                    "-",
                 ],
             )
         );
+        assert_eq!(codex_default_effort.input.as_deref(), Some("fix"));
 
         let codex_explicit = build_cli_invocation(
             "codex",
@@ -12932,10 +13068,11 @@ mod tests {
                     "sandbox_mode=\"read-only\"",
                     "-c",
                     "approval_policy=\"never\"",
-                    "ship it",
+                    "-",
                 ],
             )
         );
+        assert_eq!(codex_explicit.input.as_deref(), Some("ship it"));
 
         let codex_ultra = build_cli_invocation(
             "codex",
@@ -12959,10 +13096,11 @@ mod tests {
                     "read-only",
                     "-c",
                     "approval_policy=\"never\"",
-                    "deep task",
+                    "-",
                 ],
             )
         );
+        assert_eq!(codex_ultra.input.as_deref(), Some("deep task"));
     }
 
     #[test]
@@ -13200,9 +13338,13 @@ mod tests {
                     "read-only",
                     "-c",
                     "approval_policy=\"never\"",
-                    expected_prefixed.as_str(),
+                    "-",
                 ],
             )
+        );
+        assert_eq!(
+            codex_fresh.input.as_deref(),
+            Some(expected_prefixed.as_str())
         );
 
         let codex_resume = build_cli_turn_invocation(&CliTurnInvocationInput {
@@ -13229,10 +13371,11 @@ mod tests {
                     "sandbox_mode=\"read-only\"",
                     "-c",
                     "approval_policy=\"never\"",
-                    "후속 질문",
+                    "-",
                 ],
             )
         );
+        assert_eq!(codex_resume.input.as_deref(), Some("후속 질문"));
 
         let agy_fresh = build_cli_turn_invocation(&CliTurnInvocationInput {
             provider: "agy",
@@ -13336,9 +13479,10 @@ mod tests {
                 "read-only",
                 "-c",
                 "approval_policy=\"never\"",
-                "inspect repo",
+                "-",
             ]
         );
+        assert_eq!(codex.input.as_deref(), Some("inspect repo"));
         assert!(!codex.args.iter().any(|arg| arg == "--ephemeral"));
 
         let expected_ask_settings = serde_json::json!({
@@ -13434,10 +13578,11 @@ mod tests {
                     "read-only",
                     "-c",
                     "approval_policy=\"never\"",
-                    "run work",
+                    "-",
                 ],
             )
         );
+        assert_eq!(work_inv.input.as_deref(), Some("run work"));
 
         let (survey_model, survey_inv) = resolve_workflow_step_invocation(
             &settings,
@@ -13818,7 +13963,7 @@ done
         let signals = Arc::new(Mutex::new(Vec::new()));
         let signal_sink = Arc::clone(&signals);
         let usage_sink: super::UsageSnapshotSink = Arc::new(Mutex::new(None));
-        let output = crate::providers::drivers::run_turn(
+        let output = crate::providers::drivers::run_turn_with_auth_records(
             &cli,
             &transport,
             crate::providers::drivers::TurnHandles {
@@ -13830,6 +13975,13 @@ done
                 launch_gate: None,
                 cancel_rx: None,
             },
+            crate::providers::drivers::TurnExecutionControl {
+                evidence_sink: None,
+                tool_approval: None,
+                live_progress: None,
+                subagent_control: None,
+            },
+            &crate::providers::agy_usage_probe::AgyProvenanceUsageCache::default(),
             move |signal| signal_sink.lock().expect("signals").push(signal),
         )
         .await
@@ -13945,7 +14097,7 @@ done
                 cwd: None,
             },
         );
-        let err = match crate::providers::drivers::run_turn(
+        let err = match crate::providers::drivers::run_turn_with_auth_records(
             &cli,
             &transport,
             crate::providers::drivers::TurnHandles {
@@ -13957,6 +14109,13 @@ done
                 launch_gate: None,
                 cancel_rx: None,
             },
+            crate::providers::drivers::TurnExecutionControl {
+                evidence_sink: None,
+                tool_approval: None,
+                live_progress: None,
+                subagent_control: None,
+            },
+            &crate::providers::agy_usage_probe::AgyProvenanceUsageCache::default(),
             |_| {},
         )
         .await
@@ -14368,6 +14527,285 @@ done
         assert_eq!(rows[3].0, "turn-4");
         assert!((rows[3].2.unwrap_or_default() - 0.10).abs() < 1e-9);
         std::fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    async fn stored_session_total_costs(
+        provider: &str,
+        turns: &[(&str, i64, bool, f64)],
+    ) -> Vec<(String, Option<f64>)> {
+        let dir = std::env::temp_dir().join(format!("af-session-cost-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let migrations = af_desk_db::test_support::migrations_dir();
+        let db = std::sync::Arc::new(
+            af_desk_db::DeskDb::open(&dir.join("test.sqlite"), Some(&migrations)).expect("db"),
+        );
+        for (turn_id, started_at, is_resumed, total) in turns {
+            super::persist_usage_snapshot(
+                &db,
+                super::UsagePersistenceTarget {
+                    session_id: "sess-total".to_string(),
+                    turn_id: (*turn_id).to_string(),
+                    thread_id: "th-total".to_string(),
+                    project_id: None,
+                    provider: provider.to_string(),
+                    account_id: None,
+                    auth_generation: None,
+                    model: Some("some-model".to_string()),
+                    role: "pm".to_string(),
+                    source: "user".to_string(),
+                    automation_id: None,
+                    initiator_kind: super::UsageInitiatorKind::Owner,
+                    codex_thread_id: None,
+                    codex_is_resumed: *is_resumed,
+                    prefix_sha256: None,
+                    started_at: Some(*started_at),
+                },
+                Some(&super::CliUsageSnapshot {
+                    input_tokens: 10,
+                    output_tokens: 5,
+                    reported_cost_usd: Some(*total),
+                    session_cost_total: Some(super::SessionCostTotal {
+                        session_id: "cli-session-1".to_string(),
+                        span: if *is_resumed {
+                            super::SessionCostSpan::ResumedSession
+                        } else {
+                            super::SessionCostSpan::NewSession
+                        },
+                    }),
+                    ..Default::default()
+                }),
+            )
+            .await;
+        }
+        let rows = db
+            .with_conn(|conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT turn_id, reported_cost_usd FROM usage_ledger ORDER BY rowid ASC",
+                )?;
+                let mut out = Vec::new();
+                let mut iter = stmt.query([])?;
+                while let Some(row) = iter.next()? {
+                    out.push((row.get(0)?, row.get(1)?));
+                }
+                Ok(out)
+            })
+            .expect("query ledger");
+        std::fs::remove_dir_all(dir).expect("cleanup");
+        rows
+    }
+
+    fn assert_stored_costs(rows: &[(String, Option<f64>)], expected: &[(&str, Option<f64>)]) {
+        assert_eq!(rows.len(), expected.len(), "{rows:?}");
+        for ((turn_id, cost), (expected_turn, expected_cost)) in rows.iter().zip(expected) {
+            assert_eq!(turn_id, expected_turn, "{rows:?}");
+            match (cost, expected_cost) {
+                (Some(cost), Some(expected_cost)) => {
+                    assert!((cost - expected_cost).abs() < 1e-9, "{rows:?}");
+                }
+                _ => assert_eq!(cost, expected_cost, "{rows:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn session_total_cost_is_stored_as_each_turns_share_for_any_provider() {
+        for provider in ["claude", "codex", "agy", "first-seen-provider"] {
+            let rows = stored_session_total_costs(
+                provider,
+                &[
+                    ("t1", 1, false, 0.10),
+                    ("t2", 2, true, 0.25),
+                    ("t2", 2, true, 0.30),
+                    ("t3", 3, true, 0.60),
+                ],
+            )
+            .await;
+            assert_stored_costs(
+                &rows,
+                &[("t1", Some(0.10)), ("t2", Some(0.20)), ("t3", Some(0.30))],
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn session_total_cost_is_unknown_not_zero_without_a_trustworthy_baseline() {
+        let resumed_before_tracking = stored_session_total_costs(
+            "claude",
+            &[
+                ("t1", 1, true, 0.90),
+                ("t1", 1, true, 0.95),
+                ("t2", 2, true, 1.05),
+            ],
+        )
+        .await;
+        assert_stored_costs(
+            &resumed_before_tracking,
+            &[("t1", None), ("t2", Some(0.10))],
+        );
+
+        let failed_turn_repeats_the_total = stored_session_total_costs(
+            "claude",
+            &[
+                ("t1", 1, false, 0.50),
+                ("t2", 2, true, 0.50),
+                ("t3", 3, true, 0.80),
+            ],
+        )
+        .await;
+        assert_stored_costs(
+            &failed_turn_repeats_the_total,
+            &[("t1", Some(0.50)), ("t2", None), ("t3", Some(0.30))],
+        );
+    }
+
+    #[tokio::test]
+    async fn session_total_cost_starts_over_after_a_reset_but_ignores_a_late_turn() {
+        let reset = stored_session_total_costs(
+            "claude",
+            &[
+                ("t1", 1, false, 0.30),
+                ("t2", 2, true, 0.05),
+                ("t2", 2, true, 0.06),
+                ("t3", 3, true, 0.40),
+            ],
+        )
+        .await;
+        assert_stored_costs(
+            &reset,
+            &[("t1", Some(0.30)), ("t2", None), ("t3", Some(0.34))],
+        );
+
+        let late = stored_session_total_costs(
+            "claude",
+            &[
+                ("t1", 1, false, 0.10),
+                ("t3", 3, true, 0.30),
+                ("t2-late", 2, true, 0.20),
+                ("t4", 4, true, 0.40),
+            ],
+        )
+        .await;
+        assert_stored_costs(
+            &late,
+            &[
+                ("t1", Some(0.10)),
+                ("t3", Some(0.20)),
+                ("t2-late", None),
+                ("t4", Some(0.10)),
+            ],
+        );
+    }
+
+    #[tokio::test]
+    async fn session_total_cost_saved_late_never_moves_the_baseline() {
+        let late_after_reset = stored_session_total_costs(
+            "claude",
+            &[
+                ("t1", 1, false, 0.10),
+                ("t3", 3, true, 0.05),
+                ("t2-late", 2, true, 0.20),
+                ("t4", 4, true, 0.15),
+            ],
+        )
+        .await;
+        assert_stored_costs(
+            &late_after_reset,
+            &[
+                ("t1", Some(0.10)),
+                ("t3", None),
+                ("t2-late", None),
+                ("t4", Some(0.10)),
+            ],
+        );
+
+        let late_first_turn = stored_session_total_costs(
+            "claude",
+            &[
+                ("t2", 2, true, 0.25),
+                ("t3", 3, true, 0.05),
+                ("t1-late", 1, false, 0.10),
+                ("t4", 4, true, 0.15),
+            ],
+        )
+        .await;
+        assert_stored_costs(
+            &late_first_turn,
+            &[
+                ("t2", None),
+                ("t3", None),
+                ("t1-late", Some(0.10)),
+                ("t4", Some(0.10)),
+            ],
+        );
+    }
+
+    #[tokio::test]
+    async fn session_total_cost_of_zero_after_a_crash_keeps_the_last_known_total() {
+        for provider in ["claude", "agy", "first-seen-provider"] {
+            let crashed = stored_session_total_costs(
+                provider,
+                &[
+                    ("t1", 1, false, 0.30),
+                    ("t2", 2, true, 0.0),
+                    ("t3", 3, true, 0.40),
+                ],
+            )
+            .await;
+            assert_stored_costs(
+                &crashed,
+                &[("t1", Some(0.30)), ("t2", None), ("t3", Some(0.10))],
+            );
+
+            let crashed_before_tracking = stored_session_total_costs(
+                provider,
+                &[
+                    ("t1", 1, true, 0.0),
+                    ("t2", 2, true, 1.00),
+                    ("t3", 3, true, 1.10),
+                ],
+            )
+            .await;
+            assert_stored_costs(
+                &crashed_before_tracking,
+                &[("t1", None), ("t2", None), ("t3", Some(0.10))],
+            );
+        }
+    }
+
+    #[test]
+    fn session_total_cost_keeps_a_baseline_only_for_sessions_that_can_continue() {
+        let scope_for = |session_id: &str, span| {
+            let snapshot = super::CliUsageSnapshot {
+                session_cost_total: Some(super::SessionCostTotal {
+                    session_id: session_id.to_string(),
+                    span,
+                }),
+                ..Default::default()
+            };
+            super::session_cost_scope(
+                "first-seen-provider",
+                super::UsageMode::PerTurnDelta,
+                &snapshot,
+            )
+            .map(|scope| (scope.flag_key, scope.is_resumed))
+        };
+        let key = Some("cli_session_cost:first-seen-provider:cli-session-1".to_string());
+        assert_eq!(
+            scope_for("cli-session-1", super::SessionCostSpan::SingleTurn),
+            Some((None, false))
+        );
+        assert_eq!(
+            scope_for("cli-session-1", super::SessionCostSpan::NewSession),
+            Some((key.clone(), false))
+        );
+        assert_eq!(
+            scope_for("cli-session-1", super::SessionCostSpan::ResumedSession),
+            Some((key, true))
+        );
+        assert_eq!(
+            scope_for(" ", super::SessionCostSpan::ResumedSession),
+            Some((None, true))
+        );
     }
 
     #[tokio::test]
@@ -15840,7 +16278,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         std::fs::write(
             &cli,
             format!(
-                "#!/bin/sh\nset -eu\nfor a in \"$@\"; do printf '%s\\n' \"$a\" >> \"{}\"; done\nprintf '%s\\n' '{{\"type\":\"result\",\"result\":\"ok\"}}'\n",
+                "#!/bin/sh\nafm=; case \" $* \" in *\" exec \"*\" - \") afm=exec ;; \" -p \"*) afm=p; if [ \"$#\" -gt 1 ]; then case \"$2\" in --*) ;; *) afm= ;; esac; fi; for afa in \"$@\"; do case \"$afa\" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n \"$afm\" ]; then afi=$(/bin/cat); if [ -z \"$afi\" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ \"$afm\" = p ]; then shift; set -- -p \"$afi\" \"$@\"; else afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$afi\"; fi; fi\nset -eu\nfor a in \"$@\"; do printf '%s\\n' \"$a\" >> \"{}\"; done\nprintf '%s\\n' '{{\"type\":\"result\",\"result\":\"ok\"}}'\n",
                 argv_log.display()
             ),
         )
@@ -16432,7 +16870,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                 .any(|w| w == ["-c", "approval_policy=\"never\""])
         );
         assert!(!codex_auto.args.iter().any(|a| a == "--full-auto"));
-        assert_eq!(codex_auto.args.last().map(String::as_str), Some("edit"));
+        assert_eq!(codex_auto.input.as_deref(), Some("edit"));
 
         let codex_full = build_cli_turn_invocation(&CliTurnInvocationInput {
             provider: "codex",
@@ -16452,7 +16890,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                 .iter()
                 .any(|a| a == "--dangerously-bypass-approvals-and-sandbox")
         );
-        assert_eq!(codex_full.args.last().map(String::as_str), Some("edit"));
+        assert_eq!(codex_full.input.as_deref(), Some("edit"));
 
         let agy_full = build_cli_turn_invocation(&CliTurnInvocationInput {
             provider: "agy",
@@ -16589,8 +17027,8 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         });
         assert!(
             codex_inv
-                .args
-                .last()
+                .input
+                .as_deref()
                 .expect("prompt")
                 .contains("[Project Instructions]\nKeep changes strictly within project scope.")
         );
@@ -17317,7 +17755,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         let calls_log = dir.join("calls.log");
         let claude_mock = dir.join("fake-claude.sh");
         let v1_script = format!(
-            "#!/bin/sh\n\
+            "#!/bin/sh\nafm=; case \" $* \" in *\" exec \"*\" - \") afm=exec ;; \" -p \"*) afm=p; if [ \"$#\" -gt 1 ]; then case \"$2\" in --*) ;; *) afm= ;; esac; fi; for afa in \"$@\"; do case \"$afa\" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n \"$afm\" ]; then afi=$(/bin/cat); if [ -z \"$afi\" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ \"$afm\" = p ]; then shift; set -- -p \"$afi\" \"$@\"; else afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$afi\"; fi; fi\n\
              mode=\"\"\n\
              prev=\"\"\n\
              for arg in \"$@\"; do\n\
@@ -17413,7 +17851,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         );
 
         let v2_script = format!(
-            "#!/bin/sh\n\
+            "#!/bin/sh\nafm=; case \" $* \" in *\" exec \"*\" - \") afm=exec ;; \" -p \"*) afm=p; if [ \"$#\" -gt 1 ]; then case \"$2\" in --*) ;; *) afm= ;; esac; fi; for afa in \"$@\"; do case \"$afa\" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n \"$afm\" ]; then afi=$(/bin/cat); if [ -z \"$afi\" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ \"$afm\" = p ]; then shift; set -- -p \"$afi\" \"$@\"; else afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$afi\"; fi; fi\n\
              mode=\"\"\n\
              prev=\"\"\n\
              for arg in \"$@\"; do\n\
@@ -17499,7 +17937,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             let calls_log = dir.join("calls.log");
             let claude_mock = dir.join("fake-claude.sh");
             let script = format!(
-                "#!/bin/sh\n\
+                "#!/bin/sh\nafm=; case \" $* \" in *\" exec \"*\" - \") afm=exec ;; \" -p \"*) afm=p; if [ \"$#\" -gt 1 ]; then case \"$2\" in --*) ;; *) afm= ;; esac; fi; for afa in \"$@\"; do case \"$afa\" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n \"$afm\" ]; then afi=$(/bin/cat); if [ -z \"$afi\" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ \"$afm\" = p ]; then shift; set -- -p \"$afi\" \"$@\"; else afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$afi\"; fi; fi\n\
                  mode=\"\"\n\
                  prev=\"\"\n\
                  for arg in \"$@\"; do\n\
@@ -17737,6 +18175,93 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             "attempt 1 fileEvidence leaked: {leaked:?}"
         );
         harness.finish();
+    }
+
+    #[test]
+    fn transient_retry_ignores_spawn_failures_and_status_digits_inside_other_text() {
+        let retried: Vec<(&str, &str)> = [
+            (
+                "cli_spawn_failed",
+                "Failed to start /opt/tools 529 503 build/claude: No such file or directory (os error 2)",
+            ),
+            (
+                "cli_spawn_failed",
+                "Failed to start /opt/connection refused/claude: Permission denied (os error 13)",
+            ),
+            ("cli_exit_nonzero", "cannot open /tmp/run-529/state.db"),
+            ("cli_exit_nonzero", "cannot open /tmp/af-529-7/state.db"),
+            ("cli_exit_nonzero", "cannot open /srv/cache/503 directory"),
+            ("cli_exit_nonzero", "cannot open C:\\Users\\dev\\529\\state.db"),
+            ("cli_exit_nonzero", "request req_011CQ529abc was rejected"),
+            ("cli_exit_nonzero", "process 15290 exited"),
+            ("cli_exit_nonzero", "wrote 1503 rows"),
+            ("cli_exit_nonzero", "npm error code E503 in the log"),
+            ("cli_exit_nonzero", "prompt used 12,503 tokens"),
+            ("cli_exit_nonzero", "stopped at 10:00:00.529 local time"),
+            ("cli_exit_nonzero", "the call took 529.7 ms"),
+        ]
+        .into_iter()
+        .filter(|&(code, message)| {
+            super::is_transient_retryable_turn_error(&super::CliTurnError::new(code, message))
+        })
+        .collect();
+        assert_eq!(retried, Vec::<(&str, &str)>::new());
+    }
+
+    #[test]
+    fn transient_retry_keeps_real_overload_status_codes() {
+        let dropped: Vec<&str> = [
+            "API Error: 529 upstream error",
+            "API Error: 529",
+            "API Error: 503 upstream error",
+            "HTTP/1.1 503 upstream error",
+            "503 Service Unavailable",
+            "upstream replied (529).",
+            "upstream replied status=529, retry later",
+            r#"{"type":"error","status":529}"#,
+            r#"{"error":{"code":529,"url":"https://api.example.com/v1/messages"}}"#,
+            r#"{"code":"529","detail":"see https://status.example.com"}"#,
+            r#"{\"code\":\"529\"}"#,
+        ]
+        .into_iter()
+        .filter(|message| {
+            !super::is_transient_retryable_turn_error(&super::CliTurnError::new(
+                "cli_failed",
+                *message,
+            ))
+        })
+        .collect();
+        assert_eq!(dropped, Vec::<&str>::new());
+    }
+
+    #[test]
+    fn transient_retry_decides_the_same_for_registered_and_unregistered_providers() {
+        let real = [
+            "API Error: 529 upstream error",
+            "API Error: 503 upstream error",
+        ];
+        let path = "cannot open /srv/run-529/503 directory";
+        for provider in crate::providers::SupportedProvider::ALL
+            .map(crate::providers::SupportedProvider::id)
+            .into_iter()
+            .chain(["local-llm"])
+        {
+            let retried = |stderr: &str| {
+                super::is_transient_retryable_turn_error(&super::classify_cli_turn_error(
+                    provider,
+                    "",
+                    stderr,
+                    Some(1),
+                ))
+            };
+            assert_eq!(real.map(retried), [true, true], "{provider}");
+            assert!(!retried(path), "{provider}");
+        }
+        let acp_retried = |raw: &str| {
+            super::is_transient_retryable_turn_error(&crate::agy_acp::classify_acp_error_text(raw))
+        };
+        assert_eq!(real.map(acp_retried), [true, true]);
+        assert!(!acp_retried(path));
     }
 
     #[test]
@@ -18960,6 +19485,247 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    #[test]
+    fn project_folders_without_links_keep_their_registered_spelling() {
+        let base = std::env::temp_dir().join(format!(
+            "af-runner-plain-project-{}",
+            af_desk_db::write::new_uuid()
+        ));
+        let project = base.join("app");
+        std::fs::create_dir_all(project.join("packages/ui")).unwrap();
+        let registered = project.to_string_lossy().to_string();
+
+        for inside in ["", "/", "/packages/ui", "/packages/ui/", "/missing"] {
+            let cwd = format!("{registered}{inside}");
+            assert_eq!(super::inside_real_project_folder(&cwd, &registered), cwd);
+        }
+        for registered in ["", ".", "app", "/af-no-such-folder/app"] {
+            assert_eq!(
+                super::real_project_folder(registered).as_deref(),
+                Some(std::path::Path::new(registered))
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn project_folder_with_parent_steps_is_not_resolved() {
+        let base = std::fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!(
+                "af-runner-parent-project-{}",
+                af_desk_db::write::new_uuid()
+            ));
+        let data_dir = base.join("data");
+        for dir in ["data", "dir-a", "dir-b", "dir-c"] {
+            std::fs::create_dir_all(base.join(dir)).unwrap();
+        }
+        std::os::unix::fs::symlink(base.join("dir-c"), base.join("linked")).unwrap();
+
+        for folder in ["dir-a/../dir-b", "dir-a/../linked"] {
+            let db = std::sync::Arc::new(
+                af_desk_db::DeskDb::open_in_memory(Some(
+                    &af_desk_db::test_support::migrations_dir(),
+                ))
+                .unwrap(),
+            );
+            let registered = base.join(folder);
+            let (project, _) = db
+                .create_project(&json!({
+                    "name": "parent-steps",
+                    "path": registered.to_string_lossy()
+                }))
+                .unwrap();
+            assert_eq!(std::path::Path::new(&project.path), registered);
+            let (mut session, _) = db
+                .create_session(
+                    &json!({
+                        "projectId": project.id,
+                        "provider": "claude",
+                        "role": "worker",
+                        "cwd": registered.to_string_lossy()
+                    }),
+                    af_desk_db::UsageInitiatorKind::Unknown,
+                )
+                .unwrap();
+            session.cwd = ".".to_string();
+
+            let resolved = super::resolve_effective_session_cwd(&db, &data_dir, &session)
+                .await
+                .unwrap();
+            assert_eq!(std::path::Path::new(&resolved), registered, "{folder}");
+            let metadata = super::resolve_session_project_metadata(
+                &db,
+                &data_dir,
+                session.project_id.as_deref(),
+                session.worktree_path.as_deref(),
+                &resolved,
+            )
+            .await;
+            assert_eq!(metadata.project_path, Some(registered), "{folder}");
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn linked_project_folder_runs_at_its_real_location_and_links_inside_stay_links() {
+        let base = std::fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!(
+                "af-runner-linked-project-{}",
+                af_desk_db::write::new_uuid()
+            ));
+        let data_dir = base.join("data");
+        let real = base.join("disk/app");
+        let elsewhere = base.join("elsewhere");
+        for dir in [
+            &data_dir,
+            &elsewhere,
+            &real.join("packages/ui"),
+            &real.join("worktrees/task"),
+            &real.join(".agent-flow"),
+        ] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(real.join(".agent-flow/INSTRUCTIONS.md"), "rule\n").unwrap();
+        std::os::unix::fs::symlink(&elsewhere, real.join("link-out")).unwrap();
+        let linked_folder = base.join("app");
+        std::os::unix::fs::symlink(&real, &linked_folder).unwrap();
+        let linked_parent = base.join("linked-disk");
+        std::os::unix::fs::symlink(base.join("disk"), &linked_parent).unwrap();
+
+        for registered in [linked_folder, linked_parent.join("app")] {
+            let db = std::sync::Arc::new(
+                af_desk_db::DeskDb::open_in_memory(Some(
+                    &af_desk_db::test_support::migrations_dir(),
+                ))
+                .unwrap(),
+            );
+            let (project, _) = db
+                .create_project(&json!({
+                    "name": "linked",
+                    "path": registered.to_string_lossy()
+                }))
+                .unwrap();
+            assert_eq!(std::path::Path::new(&project.path), registered);
+            let (session, _) = db
+                .create_session(
+                    &json!({
+                        "projectId": project.id,
+                        "provider": "codex",
+                        "role": "worker",
+                        "cwd": registered.to_string_lossy()
+                    }),
+                    af_desk_db::UsageInitiatorKind::Unknown,
+                )
+                .unwrap();
+
+            for provider in ["claude", "codex", "agy", "local-llm"] {
+                for (cwd, worktree, runs_in, skills_from) in [
+                    (registered.clone(), None, real.clone(), real.clone()),
+                    (".".into(), None, real.clone(), real.clone()),
+                    (
+                        registered.join("packages/ui"),
+                        None,
+                        real.join("packages/ui"),
+                        real.join("packages/ui"),
+                    ),
+                    (
+                        registered.join("link-out"),
+                        None,
+                        real.join("link-out"),
+                        real.clone(),
+                    ),
+                    (elsewhere.clone(), None, elsewhere.clone(), real.clone()),
+                    (
+                        registered.join("worktrees/task"),
+                        Some(registered.join("worktrees/task")),
+                        real.join("worktrees/task"),
+                        real.join("worktrees/task"),
+                    ),
+                    (
+                        elsewhere.clone(),
+                        Some(elsewhere.clone()),
+                        elsewhere.clone(),
+                        elsewhere.clone(),
+                    ),
+                ] {
+                    let mut session = session.clone();
+                    session.provider = provider.to_string();
+                    session.cwd = cwd.to_string_lossy().to_string();
+                    session.worktree_path = worktree.map(|path| path.to_string_lossy().to_string());
+                    let resolved = super::resolve_effective_session_cwd(&db, &data_dir, &session)
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        std::path::Path::new(&resolved),
+                        runs_in,
+                        "{provider} {cwd:?}"
+                    );
+                    let read_from =
+                        super::resolve_session_read_workspace_dir(&db, &data_dir, &session)
+                            .await
+                            .unwrap();
+                    assert_eq!(
+                        std::path::Path::new(&read_from),
+                        runs_in,
+                        "{provider} {cwd:?}"
+                    );
+
+                    let metadata = super::resolve_session_project_metadata(
+                        &db,
+                        &data_dir,
+                        session.project_id.as_deref(),
+                        session.worktree_path.as_deref(),
+                        &resolved,
+                    )
+                    .await;
+                    assert_eq!(
+                        metadata.project_path.as_ref(),
+                        Some(&real),
+                        "{provider} {cwd:?}"
+                    );
+                    assert_eq!(
+                        metadata.instructions_dir.as_ref(),
+                        Some(&real),
+                        "{provider} {cwd:?}"
+                    );
+                    assert_eq!(
+                        metadata.skill_scan_dir,
+                        Some(skills_from),
+                        "{provider} {cwd:?}"
+                    );
+                }
+            }
+
+            let mut pm = session.clone();
+            pm.role = "pm".to_string();
+            let leader = crate::workspace_isolation::ensure_leader_project_workspace_dir(
+                &data_dir,
+                &project.id,
+            )
+            .unwrap();
+            assert_eq!(
+                super::resolve_effective_session_cwd(&db, &data_dir, &pm)
+                    .await
+                    .unwrap(),
+                leader.to_string_lossy()
+            );
+            assert_eq!(
+                super::resolve_session_read_workspace_dir(&db, &data_dir, &pm)
+                    .await
+                    .unwrap(),
+                real.to_string_lossy()
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     #[tokio::test]
     async fn resolve_effective_session_cwd_falls_back_when_removed_worktree_subdir_still_exists_on_disk()
      {
@@ -19034,6 +19800,265 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         .to_string();
         assert_eq!(resolved_unscoped, expected_scratch);
 
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn resolve_effective_session_cwd_explains_a_folder_it_cannot_locate() {
+        let base =
+            std::env::temp_dir().join(format!("af-runner-lost-{}", af_desk_db::write::new_uuid()));
+        let data_dir = base.join("data");
+        let plain = base.join("plain");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&plain).unwrap();
+        std::os::unix::fs::symlink(base.join("loop-b"), base.join("loop-a")).unwrap();
+        std::os::unix::fs::symlink(base.join("loop-a"), base.join("loop-b")).unwrap();
+        let db = std::sync::Arc::new(
+            af_desk_db::DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
+                .unwrap(),
+        );
+        let (mut session, _) = db
+            .create_session(
+                &json!({ "provider": "codex", "role": "worker", "cwd": plain }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
+            .unwrap();
+        assert_eq!(
+            super::resolve_effective_session_cwd(&db, &data_dir, &session).await,
+            Ok(plain.to_string_lossy().to_string())
+        );
+        let mut lost = vec![base.join("loop-a")];
+        if cfg!(target_os = "macos") {
+            use std::os::unix::fs::MetadataExt;
+            let meta = std::fs::metadata(&plain).unwrap();
+            lost.push(format!("/.vol/{}/{}", meta.dev(), meta.ino()).into());
+        }
+        for folder in lost {
+            session.cwd = folder.to_string_lossy().to_string();
+            let (code, message) = super::resolve_effective_session_cwd(&db, &data_dir, &session)
+                .await
+                .expect_err("a folder without a known location must not be replaced");
+            assert_eq!(code, "invalid_session_cwd");
+            assert!(message.contains("다시 골라"), "{message}");
+        }
+        assert!(!data_dir.join("scratch").exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn project_sessions_refuse_a_folder_without_a_known_location() {
+        let base = std::fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!(
+                "af-runner-lost-project-{}",
+                af_desk_db::write::new_uuid()
+            ));
+        let data_dir = base.join("data");
+        let plain = base.join("plain");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&plain).unwrap();
+        std::os::unix::fs::symlink(base.join("loop-b"), base.join("loop-a")).unwrap();
+        std::os::unix::fs::symlink(base.join("loop-a"), base.join("loop-b")).unwrap();
+        let mut lost = vec![base.join("loop-a")];
+        if cfg!(target_os = "macos") {
+            use std::os::unix::fs::MetadataExt;
+            let meta = std::fs::metadata(&plain).unwrap();
+            lost.push(format!("/.vol/{}/{}", meta.dev(), meta.ino()).into());
+        }
+        for folder in lost.iter().chain([&plain]) {
+            let db = std::sync::Arc::new(
+                af_desk_db::DeskDb::open_in_memory(Some(
+                    &af_desk_db::test_support::migrations_dir(),
+                ))
+                .unwrap(),
+            );
+            let (project, _) = db
+                .create_project(&json!({ "name": "located", "path": folder }))
+                .unwrap();
+            let (mut session, _) = db
+                .create_session(
+                    &json!({
+                        "projectId": project.id,
+                        "provider": "codex",
+                        "role": "worker",
+                        "cwd": plain
+                    }),
+                    af_desk_db::UsageInitiatorKind::Unknown,
+                )
+                .unwrap();
+            let mut folders = Vec::new();
+            for saved in [folder.to_string_lossy().to_string(), ".".to_string()] {
+                session.cwd = saved;
+                folders.push(super::resolve_effective_session_cwd(&db, &data_dir, &session).await);
+                folders.push(
+                    super::resolve_session_read_workspace_dir(&db, &data_dir, &session).await,
+                );
+            }
+            if folder.is_dir() {
+                session.worktree_path = Some(folder.to_string_lossy().to_string());
+                folders.push(super::resolve_effective_session_cwd(&db, &data_dir, &session).await);
+                folders.push(
+                    super::resolve_session_read_workspace_dir(&db, &data_dir, &session).await,
+                );
+                session.worktree_path = None;
+            }
+            session.role = "pm".to_string();
+            let leader = super::resolve_effective_session_cwd(&db, &data_dir, &session).await;
+            folders.push(super::resolve_session_read_workspace_dir(&db, &data_dir, &session).await);
+            let metadata = super::resolve_session_project_metadata(
+                &db,
+                &data_dir,
+                session.project_id.as_deref(),
+                None,
+                &plain.to_string_lossy(),
+            )
+            .await;
+            if folder == &plain {
+                let expected: Result<String, (&'static str, String)> =
+                    Ok(plain.to_string_lossy().to_string());
+                assert!(
+                    folders.iter().all(|found| *found == expected),
+                    "{folders:?}"
+                );
+                assert!(leader.is_ok(), "{leader:?}");
+                assert_eq!(metadata.project_path.as_ref(), Some(&plain));
+                assert_eq!(metadata.instructions_dir.as_ref(), Some(&plain));
+                assert_eq!(metadata.skill_scan_dir.as_ref(), Some(&plain));
+            } else {
+                folders.push(leader);
+                for found in folders {
+                    let (code, message) = found.expect_err("an unknown location must be refused");
+                    assert_eq!(code, "invalid_session_cwd", "{}", folder.display());
+                    assert!(message.contains("다시 추가"), "{message}");
+                }
+                assert_eq!(metadata.project_path, None, "{}", folder.display());
+                assert_eq!(metadata.instructions_dir, None, "{}", folder.display());
+                assert_eq!(metadata.skill_scan_dir, None, "{}", folder.display());
+            }
+            for role in ["orchestrator", "worker", "agent"] {
+                session.role = role.to_string();
+                let turn = super::prepare_session_turn_context(
+                    &db,
+                    &data_dir,
+                    &session,
+                    &plain.to_string_lossy(),
+                    "plan",
+                )
+                .await;
+                assert_eq!(
+                    turn.project_path.as_ref(),
+                    (folder == &plain).then_some(&plain),
+                    "{role} {}",
+                    folder.display()
+                );
+            }
+        }
+        let kept = base.join("kept");
+        std::fs::create_dir_all(&kept).unwrap();
+        let db = std::sync::Arc::new(
+            af_desk_db::DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
+                .unwrap(),
+        );
+        let (project, _) = db
+            .create_project(&json!({ "name": "kept", "path": kept }))
+            .unwrap();
+        let (mut session, _) = db
+            .create_session(
+                &json!({
+                    "projectId": project.id,
+                    "provider": "codex",
+                    "role": "worker",
+                    "cwd": kept
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
+            .unwrap();
+        for folder in &lost {
+            session.role = "worker".to_string();
+            session.cwd = folder.to_string_lossy().to_string();
+            session.worktree_path = None;
+            let mut picked = vec![
+                super::resolve_effective_session_cwd(&db, &data_dir, &session).await,
+                super::resolve_session_read_workspace_dir(&db, &data_dir, &session).await,
+            ];
+            if folder.is_dir() {
+                session.worktree_path = Some(folder.to_string_lossy().to_string());
+                picked.push(super::resolve_effective_session_cwd(&db, &data_dir, &session).await);
+                picked.push(
+                    super::resolve_session_read_workspace_dir(&db, &data_dir, &session).await,
+                );
+                session.role = "pm".to_string();
+                picked.push(
+                    super::resolve_session_read_workspace_dir(&db, &data_dir, &session).await,
+                );
+            }
+            for found in picked {
+                let (code, message) = found.expect_err("an unknown location must be refused");
+                assert_eq!(code, "invalid_session_cwd", "{}", folder.display());
+                assert!(message.contains("다시 골라"), "{message}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pm_sessions_start_as_before_when_the_project_folder_is_missing() {
+        let base = std::fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!(
+                "af-runner-missing-project-{}",
+                af_desk_db::write::new_uuid()
+            ));
+        let data_dir = base.join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::os::unix::fs::symlink(base.join("nowhere"), base.join("dangling")).unwrap();
+        for folder in [base.join("missing"), base.join("dangling")] {
+            let db = std::sync::Arc::new(
+                af_desk_db::DeskDb::open_in_memory(Some(
+                    &af_desk_db::test_support::migrations_dir(),
+                ))
+                .unwrap(),
+            );
+            let (project, _) = db
+                .create_project(&json!({ "name": "gone", "path": folder }))
+                .unwrap();
+            let (session, _) = db
+                .create_session(
+                    &json!({ "projectId": project.id, "provider": "codex", "role": "pm" }),
+                    af_desk_db::UsageInitiatorKind::Unknown,
+                )
+                .unwrap();
+            let leader = super::resolve_effective_session_cwd(&db, &data_dir, &session)
+                .await
+                .expect("a missing project folder must not stop the PM");
+            assert!(std::path::Path::new(&leader).is_dir(), "{leader}");
+            assert_eq!(
+                super::resolve_session_read_workspace_dir(&db, &data_dir, &session).await,
+                Ok(folder.to_string_lossy().to_string())
+            );
+            let metadata = super::resolve_session_project_metadata(
+                &db,
+                &data_dir,
+                session.project_id.as_deref(),
+                None,
+                &leader,
+            )
+            .await;
+            assert_eq!(metadata.project_path.as_ref(), Some(&folder));
+            assert_eq!(metadata.instructions_dir.as_ref(), Some(&folder));
+            assert_eq!(metadata.skill_scan_dir.as_ref(), Some(&folder));
+            for role in ["orchestrator", "worker", "agent"] {
+                let mut session = session.clone();
+                session.role = role.to_string();
+                let turn =
+                    super::prepare_session_turn_context(&db, &data_dir, &session, &leader, "plan")
+                        .await;
+                assert_eq!(turn.project_path.as_ref(), Some(&folder), "{role}");
+            }
+        }
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -19167,7 +20192,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         let argv_log = dir.join("argv.log");
         let cli = dir.join("fake-claude");
         let script = format!(
-            "#!/bin/sh\nfor arg in \"$@\"; do printf '%s\\n' \"$arg\" >> \"{}\"; done\nprintf '%s\\n' '---' >> \"{}\"\nprintf '%s\\n' '{{\"type\":\"result\",\"subtype\":\"success\",\"session_id\":\"cl-think-1\",\"result\":\"2x2 analysis\"}}'\n",
+            "#!/bin/sh\nafm=; case \" $* \" in *\" exec \"*\" - \") afm=exec ;; \" -p \"*) afm=p; if [ \"$#\" -gt 1 ]; then case \"$2\" in --*) ;; *) afm= ;; esac; fi; for afa in \"$@\"; do case \"$afa\" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n \"$afm\" ]; then afi=$(/bin/cat); if [ -z \"$afi\" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ \"$afm\" = p ]; then shift; set -- -p \"$afi\" \"$@\"; else afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$afi\"; fi; fi\nfor arg in \"$@\"; do printf '%s\\n' \"$arg\" >> \"{}\"; done\nprintf '%s\\n' '---' >> \"{}\"\nprintf '%s\\n' '{{\"type\":\"result\",\"subtype\":\"success\",\"session_id\":\"cl-think-1\",\"result\":\"2x2 analysis\"}}'\n",
             argv_log.display(),
             argv_log.display()
         );
@@ -19326,7 +20351,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         let argv_log = dir.join("argv.log");
         let cli = dir.join("fake-claude");
         let script = format!(
-            "#!/bin/sh\nfor arg in \"$@\"; do printf '%s\\n' \"$arg\" >> \"{}\"; done\nprintf '%s\\n' '---' >> \"{}\"\nprintf '%s\\n' '{{\"type\":\"result\",\"subtype\":\"success\",\"session_id\":\"cl-think-fo\",\"result\":\"backup ok\"}}'\n",
+            "#!/bin/sh\nafm=; case \" $* \" in *\" exec \"*\" - \") afm=exec ;; \" -p \"*) afm=p; if [ \"$#\" -gt 1 ]; then case \"$2\" in --*) ;; *) afm= ;; esac; fi; for afa in \"$@\"; do case \"$afa\" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n \"$afm\" ]; then afi=$(/bin/cat); if [ -z \"$afi\" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ \"$afm\" = p ]; then shift; set -- -p \"$afi\" \"$@\"; else afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$afi\"; fi; fi\nfor arg in \"$@\"; do printf '%s\\n' \"$arg\" >> \"{}\"; done\nprintf '%s\\n' '---' >> \"{}\"\nprintf '%s\\n' '{{\"type\":\"result\",\"subtype\":\"success\",\"session_id\":\"cl-think-fo\",\"result\":\"backup ok\"}}'\n",
             argv_log.display(),
             argv_log.display()
         );
@@ -19551,7 +20576,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         let argv_log = dir.join("codex-argv.log");
         let cli = dir.join("codex");
         let script = format!(
-            "#!/bin/sh\nprintf 'CALL:%s\\n' \"$1:$2:$3\" >> \"{}\"\ncase \"$*\" in\n  *\"resume dead-thread-1\"*)\n    echo 'Error: thread/resume: thread/resume failed: no rollout found for thread id dead-thread-1 (code -32600)' >&2\n    exit 1\n    ;;\n  *\"resume partial-dead-thread\"*)\n    echo '{{\"type\":\"item.completed\",\"item\":{{\"id\":\"msg-p\",\"type\":\"agent_message\",\"text\":\"partial\"}}}}'\n    echo 'Error: thread/resume: thread/resume failed: no rollout found for thread id partial-dead-thread (code -32600)' >&2\n    exit 1\n    ;;\n  *)\n    printf 'PROMPT:%s\\n' \"$*\" | tr '\\n' ' ' >> \"{}\"\n    printf '\\n' >> \"{}\"\n    echo '{{\"type\":\"thread.started\",\"thread_id\":\"fresh-thread-2\"}}'\n    echo '{{\"type\":\"item.completed\",\"item\":{{\"id\":\"msg-1\",\"type\":\"agent_message\",\"text\":\"reseeded ok\"}}}}'\n    echo '{{\"type\":\"turn.completed\",\"usage\":{{\"input_tokens\":10,\"output_tokens\":4}}}}'\n    exit 0\n    ;;\nesac\n",
+            "#!/bin/sh\nafm=; case \" $* \" in *\" exec \"*\" - \") afm=exec ;; \" -p \"*) afm=p; if [ \"$#\" -gt 1 ]; then case \"$2\" in --*) ;; *) afm= ;; esac; fi; for afa in \"$@\"; do case \"$afa\" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n \"$afm\" ]; then afi=$(/bin/cat); if [ -z \"$afi\" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ \"$afm\" = p ]; then shift; set -- -p \"$afi\" \"$@\"; else afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$afi\"; fi; fi\nprintf 'CALL:%s\\n' \"$1:$2:$3\" >> \"{}\"\ncase \"$*\" in\n  *\"resume dead-thread-1\"*)\n    echo 'Error: thread/resume: thread/resume failed: no rollout found for thread id dead-thread-1 (code -32600)' >&2\n    exit 1\n    ;;\n  *\"resume partial-dead-thread\"*)\n    echo '{{\"type\":\"item.completed\",\"item\":{{\"id\":\"msg-p\",\"type\":\"agent_message\",\"text\":\"partial\"}}}}'\n    echo 'Error: thread/resume: thread/resume failed: no rollout found for thread id partial-dead-thread (code -32600)' >&2\n    exit 1\n    ;;\n  *)\n    printf 'PROMPT:%s\\n' \"$*\" | tr '\\n' ' ' >> \"{}\"\n    printf '\\n' >> \"{}\"\n    echo '{{\"type\":\"thread.started\",\"thread_id\":\"fresh-thread-2\"}}'\n    echo '{{\"type\":\"item.completed\",\"item\":{{\"id\":\"msg-1\",\"type\":\"agent_message\",\"text\":\"reseeded ok\"}}}}'\n    echo '{{\"type\":\"turn.completed\",\"usage\":{{\"input_tokens\":10,\"output_tokens\":4}}}}'\n    exit 0\n    ;;\nesac\n",
             argv_log.display(),
             argv_log.display(),
             argv_log.display()

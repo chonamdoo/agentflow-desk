@@ -1,5 +1,6 @@
 #![deny(clippy::wildcard_enum_match_arm)]
 
+pub(crate) mod acp_todos;
 pub mod agy;
 pub mod agy_model_discovery;
 pub mod agy_sandbox_profile;
@@ -9,11 +10,16 @@ pub mod claude_auth;
 pub mod claude_isolation;
 pub mod codex;
 pub mod codex_auth;
+mod codex_login_dirs;
 pub mod contract;
 pub mod drivers;
+pub mod feature_flags;
 pub mod live_progress;
+pub mod login_dirs;
 #[cfg(feature = "synthetic-provider")]
 pub mod synthetic;
+
+pub use feature_flags::{SkillOverrideStore, SkillSpec};
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -27,6 +33,7 @@ use af_protocol::providers::{LimitScope, ProviderId, UsageTokenOverlap};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::agent_instructions::RepoInstructionFiles;
 use crate::agy_acp::{AGY_ACP_ARGS, AcpTurnPlan};
 use crate::agy_routing::RoutingToolset;
 use crate::chat_attachments::SavedChatAttachment;
@@ -188,7 +195,7 @@ supported_providers! {
 
 pub const CAPABILITY_UNAVAILABLE_CODE: &str = "capability_unavailable";
 
-pub const AGY_READ_ONLY_UNAVAILABLE_MESSAGE: &str = "Antigravity (agy) does not enforce read-only or unattended ACP permission locks yet (providers.agy_read_only). Select Claude or Codex instead.";
+pub const AGY_READ_ONLY_UNAVAILABLE_MESSAGE: &str = "Antigravity (agy) does not enforce read-only or unattended ACP permission locks yet (providers.agy_read_only).";
 
 pub const fn is_read_only_or_unattended_permission(
     profile: ToolProfile,
@@ -203,6 +210,10 @@ pub const fn is_read_only_or_unattended_permission(
     )
 }
 
+pub fn agy_read_only_unavailable_message() -> String {
+    feature_flags::read_only_refusal(AGY_READ_ONLY_UNAVAILABLE_MESSAGE)
+}
+
 pub fn agy_read_only_lock_reason(data_dir: Option<&Path>) -> crate::capability::Reason {
     match read_only_lock_state(SupportedProvider::Agy, data_dir) {
         Some((_, crate::capability::State::Unavailable(reason))) => reason,
@@ -214,7 +225,7 @@ pub fn agy_read_only_capability_error(data_dir: Option<&Path>) -> ProviderError 
     ProviderError::CapabilityUnavailable {
         capability: af_protocol::capabilities::CapabilityId::ProvidersAgyReadOnly,
         reason: agy_read_only_lock_reason(data_dir),
-        message: AGY_READ_ONLY_UNAVAILABLE_MESSAGE.to_string(),
+        message: agy_read_only_unavailable_message(),
     }
 }
 
@@ -322,7 +333,7 @@ pub fn read_only_lock_rejection(
         ProviderError::CapabilityUnavailable {
             capability: spec.capability,
             reason,
-            message: spec.unavailable_message.to_string(),
+            message: feature_flags::read_only_refusal(spec.unavailable_message),
         }
     })
 }
@@ -610,7 +621,7 @@ pub fn agy_read_only_unavailable_response(
 ) -> hyper::Response<http_body_util::Full<bytes::Bytes>> {
     agy_read_only_unavailable_response_with_message(
         data_dir,
-        AGY_READ_ONLY_UNAVAILABLE_MESSAGE,
+        &agy_read_only_unavailable_message(),
         csp_host,
         skip_csp,
     )
@@ -700,6 +711,10 @@ impl TurnExecutionEvidence {
         }
     }
 
+    pub fn produced_nothing(&self) -> bool {
+        self.tool_use_count == 0 && self.output_text_bytes == 0
+    }
+
     pub fn is_side_effect_free(&self) -> bool {
         self.tool_use_count == 0
             && self.unknown_tool_or_block_count == 0
@@ -761,10 +776,12 @@ pub struct ProviderDescriptor {
     pub cli_sync: Option<CliSyncSpec>,
     pub config_root: Option<ConfigRootSpec>,
     pub login_store: Option<LoginStoreSpec>,
+    pub login_dir_rule: login_dirs::LoginDirRule,
     pub account_env: AccountEnvSpec,
     pub turn: TurnSpec,
     pub capabilities: Capabilities,
     pub cli_update: CliUpdateSpec,
+    pub skills: SkillSpec,
 }
 
 impl ProviderDescriptor {
@@ -834,6 +851,7 @@ impl ProviderDescriptor {
                     .copied(),
             )
             .chain(self.account_env.api_key.always_clear_vars.iter().copied())
+            .filter(|key| !key.is_empty())
     }
 
     /// Converts this static descriptor and live enabled flag into the `/api/snapshot` wire DTO.
@@ -1028,6 +1046,8 @@ pub struct InstructionPolicy {
     pub channel: InstructionChannel,
     pub handoff_on_resume: bool,
     pub reports_compaction: bool,
+    pub session_self_read_root_files: &'static [&'static str],
+    pub bot_self_read_root_files: &'static [&'static str],
 }
 
 /// What Desk last delivered as the response style for a resumed conversation.
@@ -1164,6 +1184,7 @@ pub struct ConfigRootSpec {
 pub struct LoginStoreSpec {
     pub home_dirs: &'static [&'static str],
     pub files: &'static [&'static str],
+    pub data_dirs: &'static [&'static str],
 }
 
 /// Environment variable bindings for isolated profiles, subscription auth, and API keys.
@@ -1260,6 +1281,34 @@ pub struct Capabilities {
     pub history_hide: bool,
     pub hooks: bool,
     pub skill_switches: bool,
+    pub cli_memory: CliMemory,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum CliMemory {
+    NeverSaves,
+    AutoSaves {
+        turn_off: fn(&mut TurnTransport) -> Result<(), ProviderError>,
+    },
+    Unknown,
+}
+
+impl CliMemory {
+    pub(crate) fn turn_off(self, transport: &mut TurnTransport) -> Result<(), ProviderError> {
+        match self {
+            Self::NeverSaves => Ok(()),
+            Self::AutoSaves { turn_off } => turn_off(transport),
+            Self::Unknown => Err(cli_memory_not_off()),
+        }
+    }
+}
+
+pub(crate) fn cli_memory_not_off() -> ProviderError {
+    ProviderError::CapabilityUnavailable {
+        capability: af_protocol::capabilities::CapabilityId::PersonalDeviceQuery,
+        reason: crate::capability::Reason::MissingDependency,
+        message: "휴대폰에서 받은 글을 이 AI에 보내지 않았습니다. 이 AI가 대화를 따로 기억하지 않게 막을 수 있는지 확인되지 않았습니다. 다른 AI를 고르거나 새 대화를 시작하세요.".to_string(),
+    }
 }
 
 /// Bot/room routing communication mechanism used by a provider.
@@ -1462,6 +1511,18 @@ const fn has_guardable_settings_dirs(descriptor: &ProviderDescriptor) -> bool {
     config_ok && sync_ok
 }
 
+const fn is_guardable_data_dir(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        if !matches!(bytes[index], b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_') {
+            return false;
+        }
+        index += 1;
+    }
+    !bytes.is_empty()
+}
+
 const fn has_guardable_login_dirs(descriptor: &ProviderDescriptor) -> bool {
     let Some(spec) = descriptor.login_store else {
         return true;
@@ -1469,6 +1530,13 @@ const fn has_guardable_login_dirs(descriptor: &ProviderDescriptor) -> bool {
     let mut index = 0;
     while index < spec.home_dirs.len() {
         if !is_guardable_login_dir(spec.home_dirs[index]) {
+            return false;
+        }
+        index += 1;
+    }
+    let mut index = 0;
+    while index < spec.data_dirs.len() {
+        if !is_guardable_data_dir(spec.data_dirs[index]) {
             return false;
         }
         index += 1;
@@ -1500,7 +1568,7 @@ const _: () = {
         );
         assert!(
             has_guardable_login_dirs(SupportedProvider::ALL[index].descriptor()),
-            "login_store home_dirs must be lowercase dot paths without empty, `.` or `..` segments"
+            "login_store home_dirs must be lowercase dot paths without empty, `.` or `..` segments, and data_dirs must be single lowercase names"
         );
         index += 1;
     }
@@ -2037,7 +2105,7 @@ impl EffectiveInstructions {
             data_dir,
             project_dir,
             None,
-            outside_checkout,
+            &RepoInstructionFiles::outside_checkout(outside_checkout),
             include_response_style,
         )
     }
@@ -2046,14 +2114,14 @@ impl EffectiveInstructions {
         data_dir: &Path,
         project_dir: Option<&Path>,
         project_id: Option<&str>,
-        outside_checkout: bool,
+        repo_instruction_files: &RepoInstructionFiles,
         include_response_style: bool,
     ) -> Self {
         let loaded = crate::agent_instructions::load_effective_instructions_structured_for_bot(
             data_dir,
             project_dir,
             project_id,
-            outside_checkout,
+            repo_instruction_files,
             include_response_style,
         );
         Self {
@@ -2066,7 +2134,7 @@ impl EffectiveInstructions {
         data_dir: &Path,
         project_dir: Option<&Path>,
         no_comment_policy: bool,
-        outside_checkout: bool,
+        repo_instruction_files: &RepoInstructionFiles,
         role: &str,
         project_id: Option<&str>,
     ) -> Self {
@@ -2074,7 +2142,7 @@ impl EffectiveInstructions {
             data_dir,
             project_dir,
             no_comment_policy,
-            outside_checkout,
+            repo_instruction_files,
             role,
             project_id,
         );
@@ -2582,9 +2650,12 @@ pub struct TurnRequest<'a> {
 /// Concrete arguments and environment overrides for spawning a provider child process.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcessSpec {
+    pub input: Option<String>,
     pub args: Vec<String>,
     pub env: BTreeMap<String, String>,
     pub env_remove: Vec<String>,
+    pub login_guard: login_dirs::LoginDirGuard,
+    pub settings_at: Option<usize>,
 }
 
 /// Output stream dialect parsed by `drivers::run_one_shot`.
@@ -2747,6 +2818,9 @@ impl SupportedProvider {
 pub(crate) mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    mod chat_text;
+
     pub(crate) static SYNTHETIC_DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
         id: "synthetic",
         aliases: &[],
@@ -2759,6 +2833,7 @@ pub(crate) mod tests {
         login_store: Some(LoginStoreSpec {
             home_dirs: &[".synthetic-store", ".config/synthetic"],
             files: &["synthetic-store.json"],
+            data_dirs: &["synthetic-gated"],
         }),
         account_env: AccountEnvSpec {
             profile_dir: ProfileDirEnv::Custom("SYNTHETIC_HOME"),
@@ -2780,6 +2855,7 @@ pub(crate) mod tests {
         cli_sync: None,
         config_root: None,
         login_store: None,
+        login_dir_rule: login_dirs::LoginDirRule::NoFileTools,
         account_env: AccountEnvSpec {
             profile_dir: ProfileDirEnv::Custom(""),
             subscription_env_removals: &[],
@@ -2813,11 +2889,13 @@ pub(crate) mod tests {
                 descriptor.id
             );
             let env_vars: Vec<&str> = descriptor.credential_env_vars().collect();
-            assert!(
+            assert_eq!(
                 env_vars.contains(&descriptor.account_env.api_key.api_key_var),
+                !is_local,
                 "{}",
                 descriptor.id
             );
+            assert!(!env_vars.contains(&""), "{}", descriptor.id);
             for key in descriptor.account_env.isolated_only_subscription_removals {
                 assert!(env_vars.contains(key), "{} {key}", descriptor.id);
             }
@@ -2879,6 +2957,20 @@ pub(crate) mod tests {
         ] {
             assert!(!is_guardable_login_dir(rejected), "{rejected}");
         }
+        for rejected in [
+            "",
+            ".",
+            "..",
+            "../synthetic",
+            "a/b",
+            "/a",
+            "Synthetic",
+            "a b",
+            "*",
+        ] {
+            assert!(!is_guardable_data_dir(rejected), "{rejected}");
+        }
+        assert!(is_guardable_data_dir("synthetic-gated"));
         for accepted in [".synthetic", ".synthetic/login", ".config/synthetic"] {
             assert!(is_guardable_login_dir(accepted), "{accepted}");
         }
@@ -2965,15 +3057,25 @@ pub(crate) mod tests {
                 descriptor.models.visual_decision
             );
 
-            for model in ["opus", "sonnet", "claude-opus-4-6", "gpt-5.4", "never-seen"] {
-                let window = crate::account_failover::model_window_id_for(provider.id(), model);
-                let scope = window.and_then(|id| descriptor.limit_scope.model_scope(id));
-                assert_eq!(
-                    window.is_some(),
-                    scope.is_some_and(|scope| model.contains(scope)),
-                    "{} {model}",
-                    provider.id()
-                );
+            for model in [
+                "opus",
+                "sonnet",
+                "claude-haiku-5-5",
+                "gpt-5.4",
+                "never-seen",
+            ] {
+                for window in ["weekly-opus", "seven_day_haiku", "5h", "model:never-seen"] {
+                    let scope = window
+                        .strip_prefix("model:")
+                        .filter(|_| descriptor.limit_scope != LimitScope::Account)
+                        .or_else(|| descriptor.limit_scope.model_scope(window));
+                    assert_eq!(
+                        af_protocol::providers::window_covers_model(provider.id(), window, model),
+                        scope.is_some_and(|scope| model.contains(scope)),
+                        "{} {window} {model}",
+                        provider.id()
+                    );
+                }
                 assert_eq!(
                     af_desk_db::resolve_known_model_context_window(provider.id(), Some(model)),
                     af_protocol::providers::model_traits(model).context_window,
@@ -2983,7 +3085,10 @@ pub(crate) mod tests {
             }
             for window in ["weekly", "5h", "weekly-opus", "weekly-sonnet"] {
                 if descriptor.limit_scope.model_scope(window).is_some() {
-                    assert!(!crate::account_failover::is_account_wide_window_id(window));
+                    assert!(!crate::account_failover::is_account_wide_window_id(
+                        provider.id(),
+                        window
+                    ));
                 }
             }
             for model in ["gemini-4-neon", "claude-opus-4-6", "never-seen"] {
@@ -3192,33 +3297,39 @@ pub(crate) mod tests {
                 .expect("create session")
                 .0;
             assert_eq!(session.provider, id);
-            let refused = db
-                .create_live_session_user_question_unless_estopped(
-                    &af_desk_db::CreateLiveSessionQuestionInput {
-                        session_id: &session.id,
-                        turn_id: "turn-1",
-                        request_id: "request-1",
-                        title: "title",
-                        body: "body",
-                        questions: &[json!({
-                            "id": "q1",
-                            "question": "Which?",
-                            "options": [{"label": "A"}, {"label": "B"}],
-                        })],
-                    },
+            let questions = [json!({
+                "id": "q1",
+                "question": "Which?",
+                "options": [{"label": "A"}, {"label": "B"}],
+            })];
+            let ask = |provider_asks_questions: fn(&str) -> bool| {
+                let refused = db
+                    .create_live_session_user_question_unless_estopped(
+                        &af_desk_db::CreateLiveSessionQuestionInput {
+                            session_id: &session.id,
+                            turn_id: "turn-1",
+                            request_id: "request-1",
+                            title: "title",
+                            body: "body",
+                            questions: &questions,
+                            provider_asks_questions,
+                        },
+                    )
+                    .expect_err("the session has no turn to attach a question to");
+                matches!(
+                    refused,
+                    af_desk_db::DbError::Conflict {
+                        code: "unsupported_provider",
+                        ..
+                    }
                 )
-                .expect_err("the session has no turn to attach a question to");
-            let unsupported = matches!(
-                refused,
-                af_desk_db::DbError::Conflict {
-                    code: "unsupported_provider",
-                    ..
-                }
-            );
+            };
             assert_eq!(
-                !unsupported, declared.interactive_question,
-                "{id} question: {refused:?}"
+                !ask(feature_flags::asks_interactive_questions),
+                declared.interactive_question,
+                "{id} question"
             );
+            assert!(!ask(|_| true), "{id} question follows the caller's flag");
 
             assert_eq!(
                 coordinator.register_local_agent_handle(
@@ -3305,6 +3416,8 @@ pub(crate) mod tests {
             channel: InstructionChannel::FirstTurnPrompt,
             handoff_on_resume: false,
             reports_compaction: true,
+            session_self_read_root_files: &[],
+            bot_self_read_root_files: &[],
         };
         for (index, (delivered, current_sha256, compacted)) in states.into_iter().enumerate() {
             let got = reporting.response_style_delivery(ResponseStyleTurnInput {
@@ -3693,7 +3806,7 @@ pub(crate) mod tests {
                             ),
                             "{cell}"
                         );
-                        assert_ne!(err.message(), AGY_READ_ONLY_UNAVAILABLE_MESSAGE);
+                        assert_ne!(err.message(), agy_read_only_unavailable_message());
                     } else {
                         assert!(verdict.is_ok(), "{cell}");
                     }

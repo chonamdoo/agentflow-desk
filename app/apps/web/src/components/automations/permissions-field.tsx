@@ -1,6 +1,7 @@
 import type { AutonomyLevel } from "@codeden/contracts";
 import { AlertTriangle } from "lucide-react";
 import { AUTONOMY, AUTONOMY_LEVELS } from "@/components/thread/autonomy";
+import { useCapNote, useUnattendedCap } from "@/lib/autonomy-cap";
 import { useI18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 
@@ -20,6 +21,7 @@ export function PermissionsField({
   disabled?: boolean;
   readOnlySupported?: boolean;
 }) {
+  const capNote = useCapNote(useUnattendedCap());
   const { t } = useI18n();
   return (
     <div className="space-y-2">
@@ -31,6 +33,7 @@ export function PermissionsField({
         {AUTONOMY_LEVELS.map((level) => {
           const o = AUTONOMY[level];
           const unavailable = level === "read_only" && !readOnlySupported;
+          const lowered = capNote(level);
           const selected = level === value;
           return (
             <button
@@ -49,6 +52,7 @@ export function PermissionsField({
                   ? t("composer.noReadOnly")
                   : t(`composer.levelHint.${level === "supervised" ? "unattended" : level}`)}
               </span>
+              {lowered && <span className="t-3xs leading-snug ink3">{lowered}</span>}
             </button>
           );
         })}

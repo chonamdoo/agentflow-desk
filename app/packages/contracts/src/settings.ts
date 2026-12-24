@@ -242,6 +242,8 @@ const SettingsObject = z.object({
   autonomy: z
     .object({
       default: AutonomyLevel.default("supervised"),
+      ownerCap: AutonomyLevel.nullish().transform((level) => level ?? "full"),
+      unattendedCap: AutonomyLevel.nullish().transform((level) => level ?? "full"),
     })
     .prefault({}),
   providers: z
@@ -542,6 +544,12 @@ const SettingsObject = z.object({
       memoryRestoreReview: z.boolean().optional(),
     })
     .optional(),
+  skills: z
+    .object({
+      autoLoad: z.boolean().optional(),
+    })
+    .optional()
+    .catch(undefined),
 });
 export const Settings = z.preprocess(normalizeSetupSettings, SettingsObject);
 export type Settings = z.infer<typeof SettingsObject>;

@@ -10,14 +10,15 @@ use af_protocol::providers::{ProviderId, ProviderRegistration};
 use serde_json::{Value, json};
 
 use crate::providers::drivers::frame_prompt;
+use crate::providers::login_dirs::{LoginDirGuard, LoginDirRule};
 use crate::providers::{
     AccountEnvSpec, ApiKeyEnv, BotRouting, Capabilities, CliUpdateSpec, ConfigRootSpec,
     DiscoveryContext, InstallHint, InstructionChannel, InstructionPolicy, LoginStoreSpec,
     LoginVerification, ModelDiscoverer, ModelPolicy, ModelRefreshPolicy, PermissionMapping,
     ProcessSpec, ProfileDirEnv, ProviderAdapter, ProviderDescriptor, QuotaProbe,
-    QuotaRefreshPolicy, ReadOnlySupport, ResolvedPermission, SetupProbe, SetupSpec, StartupTimeout,
-    StreamDialect, StructuredProgressSupport, TurnLauncher, TurnOutput, TurnRequest, TurnSpec,
-    TurnTransport, VisualDecisionSupport,
+    QuotaRefreshPolicy, ReadOnlySupport, ResolvedPermission, SetupProbe, SetupSpec, SkillSpec,
+    StartupTimeout, StreamDialect, StructuredProgressSupport, SupportedProvider, TurnLauncher,
+    TurnOutput, TurnRequest, TurnSpec, TurnTransport, VisualDecisionSupport,
 };
 use crate::session_runner::CliRateLimitWindow;
 use crate::setup_status::{
@@ -60,6 +61,8 @@ impl ProviderAdapter for SyntheticAdapter {
             channel: InstructionChannel::FirstTurnPrompt,
             handoff_on_resume: false,
             reports_compaction: false,
+            session_self_read_root_files: &[],
+            bot_self_read_root_files: &[],
         },
         models: ModelPolicy {
             refresh: ModelRefreshPolicy::BackgroundStale,
@@ -78,7 +81,9 @@ impl ProviderAdapter for SyntheticAdapter {
         login_store: Some(LoginStoreSpec {
             home_dirs: &[".synthetic-store", ".config/synthetic"],
             files: &["synthetic-store.json"],
+            data_dirs: &[],
         }),
+        login_dir_rule: LoginDirRule::NoFileTools,
         account_env: AccountEnvSpec {
             profile_dir: ProfileDirEnv::Custom("SYNTHETIC_HOME"),
             subscription_env_removals: &[],
@@ -113,6 +118,11 @@ impl ProviderAdapter for SyntheticAdapter {
             history_hide: false,
             hooks: false,
             skill_switches: false,
+            cli_memory: crate::providers::CliMemory::NeverSaves,
+        },
+        skills: SkillSpec {
+            project_dir: None,
+            override_store: None,
         },
         cli_update: CliUpdateSpec {
             managed_local_cli: REGISTRATION.managed_local_cli,
@@ -134,31 +144,36 @@ impl PermissionMapping for SyntheticAdapter {
 
 impl TurnLauncher for SyntheticAdapter {
     fn launch(&self, request: &TurnRequest<'_>) -> TurnTransport {
-        let mut args = vec![
-            "-p".to_string(),
-            frame_prompt(
-                request.prompt,
-                request.instructions.as_deref(),
-                request.handoff_context,
-            ),
-        ];
-        args.extend(SYNTHETIC_ISOLATION_ARGS.iter().map(ToString::to_string));
-        if let Some(token) = request.resume_token {
-            args.extend(["--resume".to_string(), token.to_string()]);
-        }
-        if let Some(model) = request.model {
-            args.extend(["--model".to_string(), model.to_string()]);
-        }
-        TurnTransport::OneShotCli {
-            spawn: ProcessSpec {
-                args,
-                env: BTreeMap::new(),
-                env_remove: Vec::new(),
-            },
-            dialect: StreamDialect::ClaudeStreamJson,
-            startup_timeout: StartupTimeout::Standard,
-            interactive_control: None,
-        }
+        launch_without_tools(SupportedProvider::Synthetic, request)
+    }
+}
+
+fn launch_without_tools(provider: SupportedProvider, request: &TurnRequest<'_>) -> TurnTransport {
+    let input = frame_prompt(
+        request.prompt,
+        request.instructions.as_deref(),
+        request.handoff_context,
+    );
+    let mut args = vec!["-p".to_string()];
+    args.extend(SYNTHETIC_ISOLATION_ARGS.iter().map(ToString::to_string));
+    if let Some(token) = request.resume_token {
+        args.extend(["--resume".to_string(), token.to_string()]);
+    }
+    if let Some(model) = request.model {
+        args.extend(["--model".to_string(), model.to_string()]);
+    }
+    TurnTransport::OneShotCli {
+        spawn: ProcessSpec {
+            input: Some(input),
+            args,
+            env: BTreeMap::new(),
+            env_remove: Vec::new(),
+            login_guard: LoginDirGuard::for_turn(provider, request.isolation, true),
+            settings_at: None,
+        },
+        dialect: StreamDialect::ClaudeStreamJson,
+        startup_timeout: StartupTimeout::Standard,
+        interactive_control: None,
     }
 }
 
@@ -268,7 +283,7 @@ impl PermissionMapping for SyntheticLocalAdapter {
 
 impl TurnLauncher for SyntheticLocalAdapter {
     fn launch(&self, request: &TurnRequest<'_>) -> TurnTransport {
-        SyntheticAdapter.launch(request)
+        launch_without_tools(SupportedProvider::SyntheticLocal, request)
     }
 }
 
