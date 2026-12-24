@@ -257,6 +257,7 @@ internal fun WorkspaceScreen(
                     }
                     val detailState = rememberLazyListState()
                     LaunchedEffect(kept) { if (kept != null) detailState.animateScrollToItem(0) }
+                    LaunchedEffect(error) { if (error != null && form == null) detailState.animateScrollToItem(0) }
                     ScreenList(Modifier.weight(1f).testTag("project-detail-list"), state = detailState) {
                         item {
                             ProjectDetailHeader(

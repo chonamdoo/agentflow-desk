@@ -775,9 +775,10 @@ private suspend fun fetchSessionDetailWithSnapshot(
     val body = response.body()
     if (!response.isSuccessful || body == null) {
         val err = parseApiError(response.errorBody()?.string())
-        if (isConversationUnavailable(response.code(), err?.code)) throw ConversationUnavailableException()
-        if (response.code() == 403 && err?.code in RECONNECT_CODES) {
-            throw IllegalStateException("인증이 만료되었거나 해제되었습니다. 기기를 다시 연결해 주세요.")
+        val code = err?.code?.trim()?.lowercase()
+        if (isConversationUnavailable(response.code(), code)) throw ConversationUnavailableException()
+        if (response.code() == 403 && code in RECONNECT_CODES) {
+            throw UnauthorizedSessionException("인증이 만료되었거나 해제되었습니다. 기기를 다시 연결해 주세요.")
         }
         throw IllegalStateException(
             err?.message?.takeIf { it.isNotBlank() }
