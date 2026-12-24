@@ -7,7 +7,9 @@ use std::sync::Arc;
 
 use af_desk_db::pm_swarm::{HomeTargetBinding, NewHomeTargetBinding, RoleTurnGuard};
 use af_desk_db::write::new_uuid;
-use af_desk_db::write_sessions::{TurnOrigin, normalize_session_provider_id};
+use af_desk_db::write_sessions::{
+    TurnOrigin, new_session_provider_id, normalize_session_provider_id, patched_session_provider_id,
+};
 use af_desk_db::{
     DbError, DeskDb, SessionRecord, is_provider_disabled, read_disabled_providers,
     resolve_session_body_with_enabled_provider,
@@ -3107,10 +3109,14 @@ pub async fn handle(
                     Ok(s) => s,
                     Err(err) => return Some(db_error_response(err, &b1)),
                 };
-                let eff_provider = requested_provider.unwrap_or_else(|| {
-                    normalize_session_provider_id(&current.provider)
-                        .unwrap_or_else(|| current.provider.clone())
-                });
+                let eff_provider = match requested_provider {
+                    Some(raw_p) => match patched_session_provider_id(&raw_p, &current.provider) {
+                        Ok(norm) => norm,
+                        Err(err) => return Some(db_error_response(err, &b1)),
+                    },
+                    None => normalize_session_provider_id(&current.provider)
+                        .unwrap_or_else(|| current.provider.clone()),
+                };
                 let eff_model = match body.get("model") {
                     Some(Value::Null) => None,
                     Some(Value::String(raw_m)) => {
@@ -3156,6 +3162,17 @@ pub async fn handle(
                 let current = db.get_session(&sid)?;
                 current.validate_wire_role()?;
                 let mut patch_body = body;
+                if crate::policy_shadow::raises_read_only_chat(
+                    &current,
+                    patch_body.get("autonomy").and_then(Value::as_str),
+                ) {
+                    return Err(DbError::Conflict {
+                        code: "session_read_only",
+                        message:
+                            "Review and side chats are read-only. To edit files, fork the chat and raise the permission there."
+                                .to_string(),
+                    });
+                }
                 let enable_blackbox = patch_body.get("blackbox").and_then(Value::as_bool)
                     == Some(true)
                     || crate::policy_shadow::is_blackbox_start_meta(
@@ -3586,6 +3603,9 @@ pub async fn handle(
                 let res = run_db(ctx.db, move |db| {
                     let source = db.get_session(&sid)?;
                     source.validate_wire_role()?;
+                    if af_desk_db::settings::requested_session_provider(&body).is_none() {
+                        new_session_provider_id(&source.provider)?;
+                    }
                     let mut resolved = resolve_session_body_with_enabled_provider(
                         db,
                         &data_dir,
@@ -4261,6 +4281,9 @@ async fn handle_session_switch_account(
             }
         }
 
+        if multi_account_available || start_new_session == Some(true) {
+            new_session_provider_id(&current.provider)?;
+        }
         let effective_switch_model = match model.as_ref() {
             Some(Value::Null) => None,
             Some(Value::String(raw_m)) => Some(raw_m.as_str()),
@@ -4459,6 +4482,7 @@ async fn handle_session_side_chat(ctx: &Batch3Context<'_>, sid: String) -> Respo
     let create_res = run_db(ctx.db, move |db| {
         let source = db.get_session(&sid_create)?;
         source.validate_wire_role()?;
+        new_session_provider_id(&source.provider)?;
         let norm_provider = normalize_session_provider_id(&source.provider)
             .unwrap_or_else(|| source.provider.clone());
         let norm_provider = if question_for_create.is_some() {

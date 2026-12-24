@@ -15,7 +15,7 @@ use crate::read::{
     get_session_on_conn,
 };
 use crate::role_sessions::open_role_session_ids_newest_first;
-use crate::settings::{is_known_provider_id, normalize_provider_id};
+use crate::settings::{is_known_provider_id, is_registered_provider_id, normalize_provider_id};
 use crate::worktree_claims::{
     CreatedWorktree, SessionWorktreeBinding, ensure_paths_not_retiring,
     ensure_session_worktree_available_on_conn, record_worktree_identity_on_conn,
@@ -782,17 +782,27 @@ pub fn resolve_session_cwd_from_project(
 /// Normalizes a session provider ID or alias (`claude-code` -> `claude`, `antigravity` -> `agy`) when valid.
 pub fn normalize_session_provider_id(raw: &str) -> Option<String> {
     let lower = raw.trim().to_ascii_lowercase();
-    if lower.is_empty() {
-        return None;
+    let normalized = normalize_provider_id(&lower);
+    is_known_provider_id(normalized).then(|| normalized.to_string())
+}
+
+pub fn new_session_provider_id(raw: &str) -> Result<String, DbError> {
+    normalize_session_provider_id(raw)
+        .filter(|id| is_registered_provider_id(id))
+        .ok_or_else(|| unknown_session_provider(raw))
+}
+
+pub fn patched_session_provider_id(raw: &str, stored: &str) -> Result<String, DbError> {
+    match normalize_session_provider_id(raw) {
+        Some(id) if normalize_session_provider_id(stored).as_ref() == Some(&id) => Ok(id),
+        _ => new_session_provider_id(raw),
     }
-    let normalized = match normalize_provider_id(&lower) {
-        "antigravity" => "agy",
-        other => other,
-    };
-    if is_known_provider_id(normalized) || normalized == "agy" {
-        Some(normalized.to_string())
-    } else {
-        None
+}
+
+fn unknown_session_provider(raw: &str) -> DbError {
+    DbError::InvalidInput {
+        code: "unknown_provider",
+        message: format!("Unknown provider: {}", raw.trim()),
     }
 }
 
@@ -2110,8 +2120,7 @@ fn create_session_on_conn_with_git_refs(
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(|s| normalize_session_provider_id(s).unwrap_or_else(|| s.to_string()))
-        .unwrap_or_else(|| "codex".to_string());
+        .map_or_else(|| Ok("codex".to_string()), new_session_provider_id)?;
     let model = input
         .get("model")
         .and_then(Value::as_str)
@@ -2691,12 +2700,7 @@ impl DeskDb {
                 let (provider, provider_changed) = match patch_clone.get("provider") {
                     None | Some(Value::Null) => (current.provider, false),
                     Some(Value::String(raw)) => {
-                        let Some(norm) = normalize_session_provider_id(raw) else {
-                            return Err(DbError::InvalidInput {
-                                code: "unknown_provider",
-                                message: format!("Unknown provider: {}", raw.trim()),
-                            });
-                        };
+                        let norm = patched_session_provider_id(raw, &current.provider)?;
                         let changed = norm != current_norm_provider;
                         (norm, changed)
                     }
@@ -4967,6 +4971,8 @@ impl DeskDb {
         let (autonomy, autonomy_explicit) =
             if let Some(explicit) = body_autonomy.filter(|_| body_explicit_flag != Some(false)) {
                 (explicit.to_string(), true)
+            } else if crate::models::is_read_only_chat(source.forked_from.as_ref()) {
+                ("read_only".to_string(), true)
             } else if source_explicit {
                 (source.autonomy.clone(), true)
             } else {
@@ -5823,9 +5829,11 @@ impl DeskDb {
 mod tests {
     use std::path::PathBuf;
 
+    use af_protocol::providers::ProviderId;
     use serde_json::json;
 
     use crate::DeskDb;
+    use crate::migrate::DbError;
     use crate::write_sessions::TurnOrigin;
 
     fn migrations_dir() -> PathBuf {
@@ -6093,6 +6101,67 @@ mod tests {
             assert_eq!(loaded.model.as_deref(), Some(model));
             assert_eq!(loaded.effort.as_deref(), Some(effort));
             assert_eq!(loaded.account_id.as_deref(), Some(account_id));
+        }
+    }
+
+    #[test]
+    fn a_new_session_needs_a_registered_provider_and_a_stored_retired_one_stays_readable() {
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open db");
+        let create = |provider: &str| {
+            db.create_session(
+                &json!({ "provider": provider, "cwd": "/tmp" }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
+        };
+        let is_unknown = |err: &DbError| {
+            matches!(
+                err,
+                DbError::InvalidInput {
+                    code: "unknown_provider",
+                    ..
+                }
+            )
+        };
+
+        for provider in ProviderId::ALL {
+            let (created, _) = create(provider.id()).expect("registered provider");
+            assert_eq!(created.provider, provider.id());
+        }
+        for name in ["cursor", "gemini", "never-registered"] {
+            let refused = create(name).expect_err(name);
+            assert!(is_unknown(&refused), "{name}: {refused:?}");
+        }
+
+        for retired in ["cursor", "gemini"] {
+            let (session, _) = create("claude").expect("create session");
+            let refused = db
+                .update_session(&session.id, &json!({ "provider": retired }))
+                .expect_err(retired);
+            assert!(is_unknown(&refused), "{retired}: {refused:?}");
+            db.with_conn(|conn| {
+                conn.execute(
+                    "UPDATE sessions SET provider = ?2 WHERE id = ?1",
+                    rusqlite::params![session.id, retired],
+                )
+                .map_err(DbError::from)
+            })
+            .expect("store retired provider");
+
+            let (kept, _) = db
+                .update_session(
+                    &session.id,
+                    &json!({ "provider": retired, "title": "kept" }),
+                )
+                .expect("patch a stored retired session");
+            assert_eq!(
+                (kept.provider.as_str(), kept.title.as_deref()),
+                (retired, Some("kept"))
+            );
+            assert_eq!(db.get_session(&session.id).expect("read").provider, retired);
+            let (moved, _) = db
+                .update_session(&session.id, &json!({ "provider": "codex" }))
+                .expect("move to a registered provider");
+            assert_eq!(moved.provider, "codex");
         }
     }
 
@@ -7427,6 +7496,70 @@ mod tests {
     }
 
     #[test]
+    fn forking_a_review_or_side_chat_starts_read_only_unless_a_permission_is_written() {
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open db");
+        let providers = crate::settings::KNOWN_PROVIDER_IDS
+            .iter()
+            .copied()
+            .chain(["acme-local"]);
+        for provider in providers {
+            let is_registered = af_protocol::providers::ProviderId::ALL
+                .iter()
+                .any(|registered| registered.id() == provider);
+            let stand_in = if is_registered { provider } else { "claude" };
+            for kind in ["review", "side_chat", "fork", "handoff"] {
+                for is_explicit in [true, false] {
+                    let (source, _) = db
+                        .create_session(
+                            &json!({
+                                "provider": stand_in,
+                                "autonomy": "auto",
+                                "startMeta": { "autonomyExplicit": is_explicit },
+                                "forkedFrom": { "sessionId": "source", "kind": kind },
+                                "cwd": "/tmp",
+                            }),
+                            crate::write_usage::UsageInitiatorKind::Unknown,
+                        )
+                        .expect("create source");
+                    db.with_conn(|conn| {
+                        Ok(conn.execute(
+                            "UPDATE sessions SET provider = ?2 WHERE id = ?1",
+                            rusqlite::params![source.id, provider],
+                        )?)
+                    })
+                    .expect("store provider");
+                    let fork = |mut body: serde_json::Value| {
+                        if !is_registered {
+                            body["provider"] = json!(stand_in);
+                        }
+                        db.fork_session(
+                            &source.id,
+                            &body,
+                            crate::write_usage::UsageInitiatorKind::Unknown,
+                        )
+                        .expect("fork")
+                        .0
+                        .autonomy
+                    };
+                    let is_read_only = matches!(kind, "review" | "side_chat");
+                    let label = format!("{provider} {kind} {is_explicit}");
+                    let inherited = if is_read_only { "read_only" } else { "auto" };
+                    assert_eq!(fork(json!({})), inherited, "{label}");
+                    let from_settings =
+                        json!({ "autonomy": "full", "startMeta": { "autonomyExplicit": false } });
+                    let expected = match (is_read_only, is_explicit) {
+                        (true, _) => "read_only",
+                        (false, true) => "auto",
+                        (false, false) => "full",
+                    };
+                    assert_eq!(fork(from_settings), expected, "{label}");
+                    assert_eq!(fork(json!({ "autonomy": "full" })), "full", "{label}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn session_cwd_defaults_to_project_path_when_placeholder_and_preserves_explicit() {
         let db = DeskDb::open_in_memory(Some(&migrations_dir())).unwrap();
         let (proj, _) = db
@@ -7611,10 +7744,21 @@ mod tests {
         let db = DeskDb::open_in_memory(Some(&migrations_dir())).unwrap();
         let (session, _) = db
             .create_session(
-                &json!({ "provider": "first-seen-provider", "cwd": "/tmp/ws" }),
+                &json!({ "provider": "claude", "cwd": "/tmp/ws" }),
                 crate::write_usage::UsageInitiatorKind::Unknown,
             )
             .expect("create session");
+        db.with_conn(|conn| {
+            Ok(conn.execute(
+                "UPDATE sessions SET provider = 'first-seen-provider' WHERE id = ?1",
+                [&session.id],
+            )?)
+        })
+        .expect("store unregistered provider");
+        assert_eq!(
+            db.get_session(&session.id).expect("session").provider,
+            "first-seen-provider"
+        );
 
         let finished = db
             .append_session_turn_message(

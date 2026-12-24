@@ -789,17 +789,14 @@ fn effective_parent_session_id_of(
     }
 }
 
-pub(crate) fn is_read_only_chat(forked_from: Option<&Value>) -> bool {
-    matches!(
-        forked_from
-            .and_then(|origin| origin.get("kind"))
-            .and_then(Value::as_str),
-        Some("review" | "side_chat")
-    )
+pub(crate) fn raises_read_only_chat(session: &SessionRecord, requested: Option<&str>) -> bool {
+    af_desk_db::models::is_read_only_chat(session.forked_from.as_ref())
+        && AutonomyLevel::from_str_lossy(af_desk_db::normalize_autonomy_level(requested))
+            .is_some_and(|level| level > AutonomyLevel::ReadOnly)
 }
 
 fn session_shape_cap(role: &str, plan_mode: bool, forked_from: Option<&Value>) -> AutonomyLevel {
-    if is_read_only_chat(forked_from)
+    if af_desk_db::models::is_read_only_chat(forked_from)
         || plan_mode
         || crate::session_runner::tool_profile_for_session_role(role)
             != crate::session_runner::ToolProfile::WriteWorker
@@ -3690,6 +3687,25 @@ mod tests {
         );
     }
 
+    fn create_stored_session(db: &DeskDb, body: &Value) -> SessionRecord {
+        let provider = body["provider"].as_str().expect("provider");
+        let mut input = body.clone();
+        if crate::providers::SupportedProvider::from_id(provider).is_err() {
+            input["provider"] = json!("claude");
+        }
+        let (session, _) = db
+            .create_session(&input, af_desk_db::UsageInitiatorKind::Unknown)
+            .expect("create session");
+        db.with_conn(|conn| {
+            Ok(conn.execute(
+                "UPDATE sessions SET provider = ?2 WHERE id = ?1",
+                af_desk_db::rusqlite::params![session.id, provider],
+            )?)
+        })
+        .expect("store provider");
+        db.get_session(&session.id).expect("read session")
+    }
+
     #[test]
     fn a_new_chat_is_judged_by_the_origin_it_will_be_saved_with() {
         let (_dir, db) = temp_db();
@@ -3731,9 +3747,8 @@ mod tests {
                     expected,
                     "{provider} {origin}"
                 );
-                let (saved, _) = db
-                    .create_session(&body, af_desk_db::UsageInitiatorKind::Unknown)
-                    .expect("create session");
+                let saved = create_stored_session(&db, &body);
+                assert_eq!(saved.provider, provider);
                 assert_eq!(
                     evaluate_session_autonomy_on_db(&db, &settings, &saved, None, None).0,
                     expected,
@@ -3744,11 +3759,49 @@ mod tests {
     }
 
     #[test]
+    fn only_a_review_or_side_chat_set_above_read_only_counts_as_a_raise() {
+        let (_dir, db) = temp_db();
+        let levels = ["read_only", "supervised", "auto", "full"];
+        let providers = crate::providers::SupportedProvider::ALL
+            .iter()
+            .map(|provider| provider.id())
+            .chain(["acme-local"]);
+        for provider in providers {
+            for kind in ["review", "side_chat", "fork", "handoff"] {
+                for saved in levels {
+                    let chat = create_stored_session(
+                        &db,
+                        &json!({
+                            "provider": provider,
+                            "role": "agent",
+                            "cwd": "/tmp",
+                            "autonomy": saved,
+                            "forkedFrom": { "sessionId": "source", "kind": kind },
+                        }),
+                    );
+                    assert_eq!(chat.provider, provider);
+                    assert_eq!(chat.autonomy, saved);
+                    for requested in levels {
+                        assert_eq!(
+                            raises_read_only_chat(&chat, Some(requested)),
+                            matches!(kind, "review" | "side_chat") && requested != "read_only",
+                            "{provider} {kind} {saved} to {requested}"
+                        );
+                    }
+                    assert!(!raises_read_only_chat(&chat, None));
+                    assert!(!raises_read_only_chat(&chat, Some("not-a-level")));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn review_and_side_chats_are_read_only_for_every_provider_and_saved_permission() {
         let (_dir, db) = temp_db();
         let settings = json!({});
         let open = |provider: &str, forked_from: Value, parent: Option<&str>| {
-            db.create_session(
+            create_stored_session(
+                &db,
                 &json!({
                     "provider": provider,
                     "role": "agent",
@@ -3757,10 +3810,7 @@ mod tests {
                     "parentSessionId": parent,
                     "forkedFrom": forked_from,
                 }),
-                af_desk_db::UsageInitiatorKind::Unknown,
             )
-            .expect("create session")
-            .0
         };
         let level = |session: &SessionRecord, grant: Option<ElevationGrant>| {
             let provenance = grant.map(|grant| TurnProvenance {

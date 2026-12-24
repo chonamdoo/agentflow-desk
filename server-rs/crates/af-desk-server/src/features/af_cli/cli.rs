@@ -3577,6 +3577,8 @@ impl WorkerAutonomyPreset {
                 &["--dangerously-bypass-approvals-and-sandbox"]
             }
             (_, SupportedProvider::Agy) => &[],
+            #[cfg(feature = "synthetic-provider")]
+            _ => &[],
         }
     }
 }

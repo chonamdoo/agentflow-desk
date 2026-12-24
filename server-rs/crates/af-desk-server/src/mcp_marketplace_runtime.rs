@@ -3026,8 +3026,8 @@ pub async fn maybe_prepare_external_mcp_installs_with_class_b_off(
     if servers.is_empty() {
         return None;
     }
-    let claude_config_guard = match scope.provider {
-        crate::providers::SupportedProvider::Claude => {
+    let claude_config_guard = match scope.provider.skill_transport() {
+        crate::providers::SkillTransport::StdioConfig => {
             let mut servers_obj = Map::new();
             for srv in &servers {
                 servers_obj.insert(srv.server_name.clone(), srv.claude_config_entry());
@@ -3042,9 +3042,9 @@ pub async fn maybe_prepare_external_mcp_installs_with_class_b_off(
                 .ok()?,
             )
         }
-        crate::providers::SupportedProvider::Codex | crate::providers::SupportedProvider::Agy => {
-            None
-        }
+        crate::providers::SkillTransport::Host
+        | crate::providers::SkillTransport::Stdio
+        | crate::providers::SkillTransport::SandboxedStdio => None,
     };
     let mcp_config_path = claude_config_guard
         .as_ref()

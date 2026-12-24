@@ -15,7 +15,7 @@ use af_desk_db::automation_guards_pr_feedback::{
 };
 use af_desk_db::automations_schedule::AutomationScheduleSnapshot;
 use af_desk_db::write::{AutomationRunSpec, now_millis};
-use af_desk_db::write_sessions::{TurnEffortPatch, TurnOrigin};
+use af_desk_db::write_sessions::{TurnEffortPatch, TurnOrigin, new_session_provider_id};
 use af_desk_db::{
     AutomationRecord, AutomationRunRecord, DbError, DeskDb, read_automations_enabled,
     read_settings_json,
@@ -1575,15 +1575,39 @@ fn build_automation_prompt(auto: &AutomationRecord, trigger_context: Option<&Val
     }
 }
 
-fn resolve_automation_provider(auto: &AutomationRecord, settings: &Value) -> String {
-    jstr(&auto.action, "provider")
+fn resolve_automation_provider(
+    auto: &AutomationRecord,
+    settings: &Value,
+) -> Result<String, DbError> {
+    let requested = jstr(&auto.action, "provider")
         .map(ToString::to_string)
         .unwrap_or_else(|| {
             crate::policy_shadow::resolve_default_provider_for_kind(
                 crate::policy_shadow::DefaultProviderKind::Automation,
                 settings,
             )
-        })
+        });
+    new_session_provider_id(&requested)
+}
+
+fn fail_admitted_run(
+    db: &DeskDb,
+    run_id: &str,
+    reason: &DbError,
+) -> Result<AutomationRunRecord, DbError> {
+    let error = json!({ "message": reason.to_string() });
+    let failed = bind_admitted_run_session(db, run_id, None, "failed", true, Some(&error))?;
+    if let Some(waiting_session_id) = failed.session_id.as_deref() {
+        db.append_session_turn_with_model(
+            waiting_session_id,
+            "stop",
+            &json!({}),
+            None,
+            &TurnEffortPatch::default(),
+            TurnOrigin::Host,
+        )?;
+    }
+    Ok(failed)
 }
 
 pub async fn execute_manual_automation_run(
@@ -1661,7 +1685,7 @@ pub async fn execute_manual_automation_run(
                     Some(pid) => db.is_automation_project_paused(&auto.id, pid)?,
                     None => false,
                 };
-                let resolved_provider = resolve_automation_provider(&auto, &settings);
+                let resolved_provider = resolve_automation_provider(&auto, &settings)?;
                 let requested_model = jstr(&auto.action, "model").map(ToString::to_string);
                 let requested_account = jstr(&auto.action, "accountId").map(ToString::to_string);
                 let (auto_autonomy_input, auto_grant) =
@@ -2002,49 +2026,59 @@ async fn execute_automation_run_inner(
             Some(pid) => db.is_automation_project_paused(&auto.id, pid)?,
             None => false,
         };
-        let resolved_provider = resolve_automation_provider(&auto, &settings);
         let requested_model = jstr(&auto.action, "model").map(ToString::to_string);
         let requested_account = jstr(&auto.action, "accountId").map(ToString::to_string);
-        let (auto_autonomy_input, auto_grant) =
-            crate::policy_shadow::build_automation_autonomy_input(
-                &db,
-                &settings,
-                &auto,
-                actor_grant,
-                &resolved_provider,
-                requested_model.as_deref(),
-            );
-        let auto_write_targets = crate::policy_shadow::resolve_write_targets_input_on_db(
-            &db,
-            eff_pid.as_deref(),
-            None,
-            None,
-            &auto_autonomy_input,
-        );
-        let policy_enforced = match crate::policy_shadow::enforce_provider_policy(
-            crate::policy_shadow::ProviderPolicyParams {
-                db: &db,
-                data_dir: &data_dir,
-                host_mode,
-                scope_paused: global_paused,
-                project_paused,
-                requested_provider: &resolved_provider,
-                requested_model: requested_model.as_deref(),
-                requested_account: requested_account.as_deref(),
-                account_ready: true,
-                backup_accounts: Vec::new(),
-                write_targets: auto_write_targets,
-                autonomy: auto_autonomy_input,
-            },
-        ) {
-            Ok(enforced) => enforced,
-            Err(reason) => return Err(AutomationExecuteError::PolicyDenied(reason)),
+        let judged = match resolve_automation_provider(&auto, &settings) {
+            Ok(provider) => {
+                let (autonomy_input, grant) = crate::policy_shadow::build_automation_autonomy_input(
+                    &db,
+                    &settings,
+                    &auto,
+                    actor_grant,
+                    &provider,
+                    requested_model.as_deref(),
+                );
+                let write_targets = crate::policy_shadow::resolve_write_targets_input_on_db(
+                    &db,
+                    eff_pid.as_deref(),
+                    None,
+                    None,
+                    &autonomy_input,
+                );
+                let enforced = crate::policy_shadow::enforce_provider_policy(
+                    crate::policy_shadow::ProviderPolicyParams {
+                        db: &db,
+                        data_dir: &data_dir,
+                        host_mode,
+                        scope_paused: global_paused,
+                        project_paused,
+                        requested_provider: &provider,
+                        requested_model: requested_model.as_deref(),
+                        requested_account: requested_account.as_deref(),
+                        account_ready: true,
+                        backup_accounts: Vec::new(),
+                        write_targets,
+                        autonomy: autonomy_input,
+                    },
+                )
+                .map_err(AutomationExecuteError::PolicyDenied)?;
+                Ok((autonomy_input, grant, enforced))
+            }
+            Err(err) if trig == "manual" && promote_run_id.is_none() => return Err(err.into()),
+            Err(unregistered) => {
+                crate::policy_shadow::enforce_stop_policy(
+                    &db,
+                    host_mode,
+                    global_paused,
+                    project_paused,
+                )
+                .map_err(AutomationExecuteError::PolicyDenied)?;
+                Err(unregistered)
+            }
         };
-        let policy_resolved = policy_enforced.resolved_model;
-        let effective_model = crate::policy_shadow::resolved_model_for_cli(&policy_resolved);
-        let resolved_account = crate::policy_shadow::resolved_account_for_cli(&policy_resolved);
-        let resolved_provider = policy_resolved.provider;
-        let update_in_progress = provider_update_exec.is_provider_id_updating(&resolved_provider);
+        let update_in_progress = judged.as_ref().is_ok_and(|(_, _, enforced)| {
+            provider_update_exec.is_provider_id_updating(&enforced.resolved_model.provider)
+        });
         let retried_later = trig == "event" && wk_clone.is_some();
         if update_in_progress && (trig == "manual" || retried_later) {
             return Err(AutomationExecuteError::ProviderUpdateInProgress);
@@ -2226,6 +2260,16 @@ async fn execute_automation_run_inner(
                 return Err(err.into());
             }
         };
+        let (auto_autonomy_input, auto_grant, policy_enforced) = match judged {
+            Ok(judged) => judged,
+            Err(unregistered) => {
+                return Ok(Err(fail_admitted_run(&db, &admitted_run_id, &unregistered)?));
+            }
+        };
+        let policy_resolved = policy_enforced.resolved_model;
+        let effective_model = crate::policy_shadow::resolved_model_for_cli(&policy_resolved);
+        let resolved_account = crate::policy_shadow::resolved_account_for_cli(&policy_resolved);
+        let resolved_provider = policy_resolved.provider;
         let shadow_db = Arc::clone(&db);
         let shadow_data_dir = data_dir.clone();
         let shadow_auto_id = auto.id.clone();
@@ -3820,6 +3864,267 @@ mod tests {
             data_dir,
         };
         (root, runtime, proj.id)
+    }
+
+    fn stored_run_statuses(runtime: &AutomationRuntime, automation_id: &str) -> Vec<String> {
+        runtime
+            .db
+            .with_conn(|conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT status FROM automation_runs WHERE automation_id = ?1 ORDER BY rowid",
+                )?;
+                let rows = stmt.query_map([automation_id], |row| row.get(0))?;
+                Ok(rows.collect::<Result<Vec<String>, _>>()?)
+            })
+            .expect("read runs")
+    }
+
+    fn enqueue_waiting_run(
+        runtime: &AutomationRuntime,
+        automation_id: &str,
+        pid: &str,
+    ) -> (String, String) {
+        let (session, _) = runtime
+            .db
+            .create_session(
+                &json!({
+                    "title": "waiting",
+                    "provider": "claude",
+                    "projectId": pid,
+                    "startedBy": { "kind": "user" },
+                    "startMeta": { "autonomyExplicit": true, "elevationGrant": "owner" },
+                    "status": "queued"
+                }),
+                af_desk_db::UsageInitiatorKind::Automation,
+            )
+            .expect("waiting session");
+        let outcome = runtime
+            .db
+            .try_admit_automation_run(&AutomationAdmissionRequest {
+                automation_id,
+                project_id: Some(pid),
+                triggered_by: "manual",
+                slot_key: None,
+                work_key_override: None,
+                session_id: Some(&session.id),
+                now_ms: now_millis(),
+                max_concurrent: 1,
+                max_per_day: None,
+                quiet_hours_active: false,
+                overlap_policy_skip: false,
+                force: false,
+                allow_when_disabled: true,
+                mode: AutomationAdmissionMode::EnqueueWait,
+                promote_run_id: None,
+                record_skip_run: false,
+            })
+            .expect("enqueue");
+        match outcome {
+            AutomationAdmissionOutcome::Admitted { run_id, .. } => (run_id, session.id),
+            other => panic!("expected waiting row, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unregistered_provider_is_refused_only_after_stop_and_guard_checks() {
+        let (root, runtime, pid) = test_db_runtime("unregistered-guards");
+        let settings_path = runtime.data_dir.join("settings.json");
+        let create = |enabled: bool, guards: Value| {
+            runtime
+                .db
+                .create_automation(&json!({
+                    "name": "guarded",
+                    "enabled": enabled,
+                    "trigger": { "type": "manual" },
+                    "action": { "type": "start_session", "prompt": "hi", "provider": "cursor" },
+                    "guards": guards,
+                    "target": { "type": "project", "projectId": pid }
+                }))
+                .expect("create automation")
+        };
+        let run = async |automation_id: &str| {
+            execute_automation_run(
+                &runtime,
+                automation_id,
+                Some(&pid),
+                "event",
+                None,
+                Some("s"),
+            )
+            .await
+        };
+
+        let off = create(false, json!({}));
+        assert!(matches!(
+            run(&off.id).await,
+            Err(AutomationExecuteError::Db(DbError::InvalidInput {
+                code: "disabled",
+                ..
+            }))
+        ));
+        assert!(stored_run_statuses(&runtime, &off.id).is_empty());
+
+        let quiet = create(
+            true,
+            json!({ "quietHours": { "start": "00:00", "end": "23:59", "timezone": "UTC" } }),
+        );
+        let at_noon = Utc
+            .with_ymd_and_hms(2026, 6, 10, 12, 0, 0)
+            .unwrap()
+            .timestamp_millis();
+        let skipped = execute_automation_run_at(
+            &runtime,
+            &quiet.id,
+            Some(&pid),
+            "event",
+            None,
+            Some("s"),
+            at_noon,
+            false,
+        )
+        .await
+        .unwrap_or_else(|_| panic!("quiet hours must leave a skipped record"));
+        assert_eq!(skipped.status, "skipped");
+
+        let stopped = create(true, json!({}));
+        let paused = json!({ "automations": { "enabled": false } });
+        std::fs::write(&settings_path, paused.to_string()).expect("pause");
+        assert!(matches!(
+            run(&stopped.id).await,
+            Err(AutomationExecuteError::PolicyDenied(
+                af_protocol::policy::PolicyDenyReason::ScopePaused
+            ))
+        ));
+        assert!(stored_run_statuses(&runtime, &stopped.id).is_empty());
+        std::fs::write(&settings_path, "{}").expect("resume");
+        let failed = run(&stopped.id)
+            .await
+            .unwrap_or_else(|_| panic!("the refusal must leave a run record after the pause"));
+        assert_eq!(failed.status, "failed");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn a_waiting_run_of_an_unregistered_provider_ends_with_its_session_unless_cancelled() {
+        let (root, runtime, pid) = test_db_runtime("unregistered-waiting");
+        let auto = runtime
+            .db
+            .create_automation(&json!({
+                "name": "waiting",
+                "enabled": true,
+                "trigger": { "type": "manual" },
+                "action": { "type": "start_session", "prompt": "hi", "provider": "claude" },
+                "target": { "type": "project", "projectId": pid }
+            }))
+            .expect("create automation");
+        let (cancelled_id, _) = enqueue_waiting_run(&runtime, &auto.id, &pid);
+        let (waiting_id, session_id) = enqueue_waiting_run(&runtime, &auto.id, &pid);
+        runtime
+            .db
+            .update_automation(
+                &auto.id,
+                &json!({ "action": { "type": "start_session", "prompt": "hi", "provider": "cursor" } }),
+            )
+            .expect("switch to a retired provider");
+        cancel_automation_run_with_turn(None, &runtime.db, &cancelled_id)
+            .await
+            .expect("cancel");
+
+        assert!(matches!(
+            promote_waiting_automation_run(&runtime, &cancelled_id, PROMOTE_OWNER_ACTOR).await,
+            Err(AutomationExecuteError::Db(DbError::Conflict {
+                code: "invalid_admission_state",
+                ..
+            }))
+        ));
+        let failed = promote_waiting_automation_run(&runtime, &waiting_id, PROMOTE_OWNER_ACTOR)
+            .await
+            .unwrap_or_else(|_| panic!("the refusal must end the waiting run"));
+        assert_eq!(failed.id, waiting_id);
+        assert_eq!(failed.session_id.as_deref(), Some(session_id.as_str()));
+        assert!(failed.error.expect("error").to_string().contains("cursor"));
+        assert_eq!(
+            stored_run_statuses(&runtime, &auto.id),
+            ["cancelled", "failed"]
+        );
+        let session = runtime.db.get_session(&session_id).expect("session");
+        assert_eq!(session.status, "stopped");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn an_automation_of_an_unregistered_provider_fails_by_name_without_a_session() {
+        let (root, runtime, pid) = test_db_runtime("unregistered-provider");
+        let settings = json!({ "providers": { "disabled": ["gemini"], "allowlist": [
+                { "provider": "cursor", "model": "default", "account": "default" }
+            ] } });
+        std::fs::write(runtime.data_dir.join("settings.json"), settings.to_string())
+            .expect("write settings");
+
+        for name in ["cursor", "gemini", "never-registered"] {
+            let auto = runtime
+                .db
+                .create_automation(&json!({
+                    "name": name,
+                    "enabled": true,
+                    "trigger": { "type": "manual" },
+                    "action": { "type": "start_session", "prompt": "hi", "provider": name },
+                    "target": { "type": "project", "projectId": pid }
+                }))
+                .expect("create automation");
+
+            let by_hand = execute_manual_automation_run(
+                &runtime,
+                &auto.id,
+                Some(&pid),
+                None,
+                false,
+                None,
+                "owner",
+            )
+            .await;
+            assert!(
+                matches!(
+                    by_hand,
+                    Err(AutomationExecuteError::Db(DbError::InvalidInput {
+                        code: "unknown_provider",
+                        ..
+                    }))
+                ),
+                "{name}"
+            );
+
+            let run =
+                execute_automation_run(&runtime, &auto.id, Some(&pid), "event", None, Some(name))
+                    .await
+                    .unwrap_or_else(|_| panic!("{name}: the refusal must leave a run record"));
+            assert_eq!((run.status.as_str(), run.session_id), ("failed", None));
+            let error = run.error.expect("error").to_string();
+            assert!(error.contains(name), "{error}");
+
+            let redelivered =
+                execute_automation_run(&runtime, &auto.id, Some(&pid), "event", None, Some(name))
+                    .await;
+            assert!(
+                matches!(
+                    redelivered,
+                    Err(AutomationExecuteError::Db(DbError::InvalidInput {
+                        code: "automation_slot_taken",
+                        ..
+                    }))
+                ),
+                "{name}"
+            );
+            assert_eq!(stored_run_statuses(&runtime, &auto.id), ["failed"]);
+        }
+        let sessions: i64 = runtime
+            .db
+            .with_conn(|conn| {
+                Ok(conn.query_row("SELECT COUNT(*) FROM sessions", [], |row| row.get(0))?)
+            })
+            .expect("count sessions");
+        assert_eq!(sessions, 0);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[tokio::test]
