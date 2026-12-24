@@ -233,6 +233,10 @@ impl Rig {
                 title: QUESTION,
                 body: QUESTION,
                 questions: &[json!({ "id": "q1", "question": QUESTION, "options": ["a", "b"] })],
+                provider_asks_questions: |raw| {
+                    SupportedProvider::from_id(raw)
+                        .is_ok_and(|p| p.descriptor().capabilities.interactive_question)
+                },
             })
             .expect("question");
         self.publish().await;
