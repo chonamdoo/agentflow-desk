@@ -173,6 +173,8 @@ mod fork_started_by_contract_e2e;
 mod g1_wiring_gate;
 #[path = "../gap_closure_integration.rs"]
 mod gap_closure_integration;
+#[path = "../git_status_provider_dirs_e2e.rs"]
+mod git_status_provider_dirs_e2e;
 #[path = "../github_cli_g34_g35_e2e.rs"]
 mod github_cli_g34_g35_e2e;
 #[path = "../history_paging.rs"]
