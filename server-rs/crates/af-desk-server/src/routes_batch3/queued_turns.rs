@@ -1,9 +1,9 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use af_desk_db::models::SessionWireRole;
 use af_desk_db::write_sessions::ChatTurnModel;
 use af_desk_db::{DbError, DeskDb, SessionRecord};
-use af_protocol::policy::ElevationGrant;
 use bytes::Bytes;
 use http::{Method, StatusCode};
 use http_body_util::Full;
@@ -91,7 +91,7 @@ pub(super) fn check_send_now(
     Ok(())
 }
 
-async fn refuse_other_senders(
+async fn refuse_unless_owner_or_phone(
     ctx: &Batch3Context<'_>,
     sid: &str,
     turn_id: &str,
@@ -103,7 +103,7 @@ async fn refuse_other_senders(
         Some(ctx.err(
             StatusCode::FORBIDDEN,
             "owner_required",
-            "Only the sender or the owner can change this queued message",
+            "Only the owner can change this queued message",
         ))
     };
     if ctx.actor != crate::routes_batch2::SCOPE_MOBILE_STANDARD {
@@ -116,19 +116,23 @@ async fn refuse_other_senders(
     let unseen = format!("No such session {sid}");
     let (sid, turn_id) = (sid.to_string(), turn_id.to_string());
     let checked = run_db(ctx.db, move |db| {
-        let project = db.get_session(&sid)?.project_id;
+        let session = db.get_session(&sid)?;
+        let conversation = session.validate_wire_role()? != SessionWireRole::Orchestrator
+            && !session.is_af_bound();
         let restricted = matches!(
             scope,
             crate::approved_recall::RecallProjectScope::Projects(_)
         );
-        let allowed = match project {
+        let owners_only = restricted && session.project_id.is_none();
+        let allowed = match session.project_id {
             Some(project) => scope.project_filter(db)?(&project),
-            None => !restricted,
+            None => scope.allows_projectless(),
         };
-        let from_phone = crate::policy_shadow::waiting_message_sender_db(db, &sid, &turn_id)
-            .is_some_and(|sender| sender.grant == ElevationGrant::MobileStandard);
+        let from_a_person = crate::policy_shadow::waiting_message_sender_db(db, &sid, &turn_id)
+            .is_some_and(|sender| sender.attended);
         let waits = db.is_session_turn_queued(&sid, &turn_id)?;
-        Ok((allowed, from_phone || !waits))
+        let may_change = conversation && !owners_only && (from_a_person || !waits);
+        Ok((allowed, may_change))
     })
     .await;
     match checked {
@@ -162,11 +166,11 @@ pub(super) async fn send_now(
     message_id: &str,
     turn_id: &str,
 ) -> Response<Full<Bytes>> {
-    if let Some(denied) = refuse_other_senders(ctx, &sid, turn_id).await {
-        return denied;
-    }
     let lock = ctx.state.session_lock(&sid);
     let _guard = lock.lock().await;
+    if let Some(denied) = refuse_unless_owner_or_phone(ctx, &sid, turn_id).await {
+        return denied;
+    }
     if delivery_has(ctx, &sid, turn_id) {
         return already_sent(ctx);
     }
@@ -265,7 +269,9 @@ pub(super) async fn change(
     turn_id: &str,
     method: &Method,
 ) -> Response<Full<Bytes>> {
-    if let Some(denied) = refuse_other_senders(ctx, &sid, turn_id).await {
+    let lock = ctx.state.session_lock(&sid);
+    let _guard = lock.lock().await;
+    if let Some(denied) = refuse_unless_owner_or_phone(ctx, &sid, turn_id).await {
         return denied;
     }
     if *method == Method::PATCH && !crate::oncall_repro::is_owner_approval_actor(ctx.actor) {
@@ -296,8 +302,6 @@ pub(super) async fn change(
     } else {
         None
     };
-    let lock = ctx.state.session_lock(&sid);
-    let _guard = lock.lock().await;
     if delivery_has(ctx, &sid, turn_id) {
         return already_sent(ctx);
     }
