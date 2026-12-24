@@ -1,4 +1,4 @@
-PM 작업 세션 모델  상태 594448  전이 2805002  반례 0  순환 0
+PM 작업 세션 모델  상태 687088  전이 3295812  반례 0  순환 0
   도달 두 작업이 모두 완료
   도달 앞 작업이 끝나 뒤 작업이 시작
   도달 앞 작업을 기다리는 대기
@@ -37,6 +37,7 @@ PM 작업 세션 모델  상태 594448  전이 2805002  반례 0  순환 0
   DeliverWhilePaused -> W7_paused_task_gets_no_turn
   PauseStopsOthers -> W8_other_tasks_keep_going
   FailureWithdrawsOthers -> W8_other_tasks_keep_going
+  RefusalKeepsDependents -> W25_refused_start_releases_waiting_tasks
   SecondSessionAfterRestart -> W9_one_session_per_task
   WithdrawWaitingOnRestart -> W10_waiting_task_is_kept
   WithdrawWhenFull -> W10_waiting_task_is_kept
@@ -50,7 +51,7 @@ PM 작업 세션 모델  상태 594448  전이 2805002  반례 0  순환 0
   OffStarts -> W15_off_starts_nothing
   OffDelivers -> W15_off_starts_nothing
   ForeignParentAccepted -> W17_parent_in_same_project
-변이 검출: 33 / 33
+변이 검출: 34 / 34
 시작 근거 모델  상태 1408  전이 3138  반례 0  순환 0
   도달 무인 시작이 막힌 프로바이더도 승인한 계획은 시작
   도달 승인 없는 시작은 프로바이더가 허용할 때만

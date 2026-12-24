@@ -1180,7 +1180,10 @@ PM과 Orchestrator의 턴을 시작시키는 호스트 함수는 **하나**다(`
   - **작업 흐름 고르기 (#2874, 2026-12-23).** `start_session`은 `composition`을 선택으로 받는다. 값은 `GET /api/af/compositions`가 주는 `selector`이고, 내장 흐름과 사용자가 만든 흐름을 똑같이 다룬다. 값이 없으면 지금과 같은 인자로 시작한다.
     - 호스트는 슬라이스를 만들기 전에 그 프로젝트의 목록과 같은 검사로 확인한다. 없으면 `composition_not_found`, 쓸 수 없으면 `composition_invalid`, 관리형 시작에서만 되는 흐름이면 `composition_needs_managed`이고 쓰기 0, 시작 0이다.
     - 고를 수 있는 목록은 `get_project_status`에 `filter: "workflow"`를 주어 읽는다. 도구 수 5개는 그대로다. 다른 조회의 결과는 바뀌지 않는다.
-  - **작업 세션(`#2631`, §54, 표지 `sessions.pm_work_tasks`).** 표지가 켜져 있으면 `plan_slices`의 항목은 `kind`, `title`, `completion`, `dependsOn`을 더 받는다. 검사 명령이 없는 항목은 부모 대화에 묶인 작업 세션으로 실행하고 사람만 완료로 만든다. 앞 작업과 자리를 기다리는 `approved`는 닫지 않고 남긴다. 도구 수(5), `K >= 2` 사람 승인, `plan_sha` 결속은 바뀌지 않는다. 표지가 꺼져 있으면 이 절의 나머지 규칙 그대로다.
+    - `plan_slices`가 받은 흐름은 `{selector, label, disposition, sha256}`으로 계획 본문에 저장하고 `plan_sha`에 포함한다. 승인 카드는 이 값을 표시한다. 승인할 때와 시작 직전에 파일의 `sha256`이 다르면 `composition_changed`이고 시작 0이다.
+    - 흐름이 든 계획은 승인 요청에 `compositionsShown: true`가 없으면 `composition_not_shown`이고 승인되지 않는다. 앱은 승인 카드에 그 계획의 흐름을 보여 줄 때만 이 값을 보낸다. 흐름이 없는 계획의 승인 요청은 전과 같다.
+    - 흐름은 조각마다 고른다. 고르지 않은 조각은 계획 본문에 `composition`이 없고 `plan_sha`가 전과 같다. 승인이 `409 composition_changed`면 계획은 승인되지 않고 남는다. 수정(`PATCH`)에서 `composition`을 보내지 않은 조각은 지금 값을 그대로 두고, `null`은 값을 지우고, `selector`는 지금 파일 내용으로 다시 묶는다. 다시 시도도 시작하기 전에 같은 `sha256`을 확인한다.
+  - **작업 세션(`#2631`, §54, 표지 `sessions.pm_work_tasks`).** 표지가 켜져 있으면 `plan_slices`의 항목은 `kind`, `title`, `completion`, `dependsOn`을 더 받는다. 검사 명령이 없는 항목은 부모 대화에 묶인 작업 세션으로 실행하고 사람만 완료로 만든다. 앞 작업과 자리를 기다리는 `approved`는 닫지 않고 남긴다. `composition_changed`일 때는 예외(§54.2). 도구 수(5), `K >= 2` 사람 승인, `plan_sha` 결속은 바뀌지 않는다. 표지가 꺼져 있으면 이 절의 나머지 규칙 그대로다.
   - **정직한 4-힌트 `annotations`:** 읽기 2종(`get_project_status`, `read_worker_digest`)은 `readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false`, 쓰기 3종(`start_session`, `message_session`, `plan_slices`)은 `readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false`를 선언한다.
   - **단일 봉투 및 이중 응답:** 모든 도구 응답은 `{schema, ok, error, data}` 단일 봉투를 사용하며 `structuredContent`와 `content[0].text`를 함께 반환한다.
   - **Class A 호스트 브리지 7대 가드:** (1) `127.0.0.1` 루프백 전용 + 턴별 Bearer 토큰 상수 시간 대조·`Host` 검증·`Origin` 거절, (2) `accept()` 동시 연결 세마포어 상한 `>= 32` 및 요청 본문·읽기 기한 제한, (3) `provenance == user`와 `user_turn_id` 결속(단계 ③ `K=1` 단일 슬라이스 즉시 슬롯; 비사용자 턴 및 `message_pm` 연쇄 시작 차단), (4) 단계 ④(`K >= 2`) `plan_slices` 보호 경로·`frozen[]`·`ACTIVE` 임대 교집합 차단 및 사람 승인 CAS(`plan_sha`) 선행, (5) `start_attempted=1` 선영속 + `estop_epoch` 재확인 및 취소된 카드/origin 재기동·메시지(`409`) 차단, (6) `af` 호출은 §7.1 단일 호출기(`cli.rs`)만 경유하며 카드 고정 `(provider, model, effort)` 임의 대체 금지, (7) 출력 `af-redact` 마스킹 후 바이트 상한 `<= 4,096 B` 강제(`read_worker_digest`는 `[에이전트 보고(미검증)]` 표식 포함).
@@ -4376,11 +4379,14 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 
 - 표지가 켜져 있으면 `plan_slices`의 항목은 `kind`(40자 이하), `title`(120자 이하), `completion`, `dependsOn`(같은 계획의 `ref` 목록)을 받는다. `completion`이 없으면 `checks`다. 표지가 꺼져 있으면 이 필드를 `invalid_params`로 거절한다.
 - `checks` 항목은 §18.4의 규칙을 그대로 지킨다. 다른 항목은 `ownedPaths`와 `acceptanceCommand`를 받지 않는다. 값이 있으면 `invalid_params`다.
+- `composition`(§18.4)은 `checks` 항목만 받는다. `human_choice`나 `human_approval` 항목에 `composition`이 있으면 `invalid_params`로 거절하고 쓰기 0이다. 이유에 그 항목의 `ref`와, 이 작업은 `af` run 없이 작업 세션에서 하므로 작업 흐름을 쓸 수 없다는 것을 적는다. 흐름 파일은 읽지 않는다. 계획을 수정할 때(`PATCH`)도 수정한 뒤의 항목에 같은 규칙을 적용한다.
 - `K`는 `completion`과 상관없이 항목 전체의 수다. `K >= 2`의 사람 승인은 그대로다. `checks`가 아닌 항목이 하나뿐인 계획은 `plan_needs_two_tasks`로 거절한다. 그 일은 지금 대화에서 한다.
 - `dependsOn`은 없는 `ref`, 자기 자신, 순환이면 `invalid_dependency`다. 겹치는 파일 등으로 거절된 항목을 기다리는 항목은 `dependency_rejected`로 함께 거절한다.
 - `baseOid`는 `checks` 항목이 하나라도 있을 때만 필수다.
 - 이 필드는 계획 본문에 들어가고 `plan_sha`에 포함된다. 승인 뒤 바뀌면 다시 승인받는다.
-- 승인한 계획의 작업은 앞 작업이 모두 완료됐고, 자리가 있고, 멈추지 않았을 때 시작한다. 그 전에는 `approved`로 기다린다. 하나가 실패하거나 멈춰도 나머지를 닫지 않는다.
+- 승인한 계획의 작업은 앞 작업이 모두 완료됐고, 자리가 있고, 멈추지 않았을 때 시작한다. 그 전에는 `approved`로 기다린다. 하나가 실패하거나 멈춰도 나머지를 닫지 않는다. `composition_changed`일 때는 예외(아래 항목).
+- 흐름이 든 `checks` 작업은 시작하기 직전에 흐름 파일의 `sha256`을 다시 확인한다. 다르면 `composition_changed`이고 `af start`는 0회다. 그 작업을 `failed`(`start_failed`)로 끝내고 스스로 다시 시작하지 않는다. 그 작업을 직접 또는 거쳐서 기다리는, 아직 시작하지 않은 작업도 함께 `failed`(`withdrawn`)로 끝내 파일 자리를 놓는다. 나머지 작업은 그대로 둔다.
+- 파일이 원래 내용으로 돌아오면 사람이 다시 시도할 수 있다. 바뀐 흐름으로 하려면, 다시 할 작업이 둘 이상이면 PM이 계획을 새로 내고 사람이 다시 승인한다. 하나면 사람이 PM에게 다시 시키고 PM이 `start_session`으로 시작한다. 이유에 이 두 가지 길을 적는다.
 
 ### 54.3 시작 근거
 
@@ -4567,6 +4573,10 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 
 PM 병렬 계획의 수정·승인·거절·다시 시도를 데스크톱 소유자와 SSH attach만 할 수 있었다(#2514). 소유자가 휴대폰에서도 하도록 정했다. §18.4에 표준 휴대폰과 허용 프로젝트 범위, 거절 코드를 적었다. 수정에서 `effort`를 보내지 않으면 지워지던 것을 그대로 두게 했다. 보기 전용 휴대폰, 봇, 역할 세션은 계속 결정하지 못한다. 재현 계획 승인(§27.7)은 바꾸지 않았다. 적용 대상은 `af-desk-server`다.
 
+### 2026-12-25 · #2874 작업 세션 계획의 작업 흐름
+
+`§54.2`에 `checks` 항목만 `composition`을 받는 규칙과, `composition_changed`일 때 그 작업과 기다리는 작업을 끝내는 규칙을 옮겼다. 소유자가 2026-12-25에 승인했다.
+
 ### 2026-12-23 · #2854 리뷰 대화와 옆 대화의 권한 올리기 거절과 포크 권한
 
 `§30.5`에 **리뷰 대화와 옆 대화** 항목을 더했다. 두 대화는 읽기 전용으로만 실행되는데, 권한을 올리는 요청은 받아들여 저장했다. 그래서 화면에 보이는 권한과 실제 권한이 달랐다. 이제 읽기 전용보다 높은 권한을 적은 요청을 `409 session_read_only`로 거절한다. 예전에 높은 권한으로 저장된 대화도 같다. 읽기 전용으로 바꾸는 요청, 제목 같은 다른 값만 바꾸는 요청은 전과 같다. 오류 코드는 되돌리기 거절이 이미 쓰는 것을 그대로 쓴다. 두 대화에서 권한을 적지 않고 포크하면 새 대화가 읽기 전용으로 시작한다. 권한을 직접 적은 포크와 보통 대화의 포크는 전과 같다. 권한과 자동 동작은 늘지 않는다. 소유자가 2026-12-23에 세 문장을 승인했다. 닿는 패키지: `af-desk-db`(`models.rs`, `write_sessions.rs`), `af-desk-server`(`policy_shadow.rs`, `routes_batch3/sessions_inbox_orch.rs`).
@@ -4612,6 +4622,10 @@ PM 병렬 계획의 수정·승인·거절·다시 시도를 데스크톱 소유
 ### 2026-12-23 · #2738 로그인 실패 뒤 새 대화로 보내는 이전 내용
 
 `§26.7`의 "동시 실행·외부 변경 차단"에 로그인 실패 뒤의 규칙을 더했다. 로그인이 한 번 실패하면 서버는 기존 대화를 재개하지 않는데, 이때 이전 내용까지 빠져 같은 계정으로 다시 로그인한 사용자도 맥락을 잃었다. 비교할 신원 값이 없으면 다른 계정으로 로그인했어도 이전 내용이 간다. 프로바이더가 신원 값을 주지 않는 경우는 소유자가 2026-12-23에 승인했고([기록](https://github.com/chonamdoo/agentflow-desk/issues/2738#issuecomment-7976440293)), 서버를 다시 켜서 기록이 없는 경우는 PM이 2026-12-23에 확인했다. 구현은 `#2886`이다. 계정 전환, 인용, 자동 압축, 봇이 실패한 뒤의 다음 말이 이전 내용을 보내는 동작은 이 결정에 들어가지 않는다. `retryPrompt`·`lastPrompt` 금지도 그대로다.
+
+### 2026-12-23 · #2874 PM의 병렬 계획에 작업 흐름을 담는 계약
+
+`§18.4`의 `plan_slices`에 조각마다 고르는 `composition`을 더했다. 근거는 PM 승인(2026-12-23)이다: PM이 작업 흐름을 고르고, 사용자가 만든 흐름도 포함한다. 고른 흐름은 파일의 `sha256`과 함께 계획 본문과 `plan_sha`에 들어가고, 웹과 Mac의 승인 카드가 그 이름을 보인다. 승인할 때와 각 작업을 시작하기 직전에 `sha256`을 다시 확인하고, 다르면 `composition_changed`로 시작하지 않는다. 흐름을 보여 주지 못하는 옛 앱은 흐름이 든 계획을 승인할 수 없다(소유자 승인, 2026-12-23): 승인 요청에 `compositionsShown: true`가 없으면 `composition_not_shown`이다. 흐름을 고르지 않은 계획의 본문, `plan_sha`, 승인 요청과 `af`로 가는 인자는 전과 같다. 도구 수, 권한, `af` 동사와 판은 바뀌지 않는다. 영향 범위는 `af-desk-server`, 웹과 Mac 앱이다.
 
 ### 2026-12-23 · #2874 PM이 작업을 시작할 때 작업 흐름을 고르는 계약
 

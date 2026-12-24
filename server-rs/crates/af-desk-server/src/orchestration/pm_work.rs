@@ -4,8 +4,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use af_desk_db::{
-    DbError, DeskDb, PmWorkTask, SessionRecord, SliceState, WorkCompletion, WorkRequestPhase,
-    WorkSendOutcome,
+    COMPOSITION_CHANGED, DbError, DeskDb, PmWorkTask, SessionRecord, SliceState, WorkCompletion,
+    WorkRequestPhase, WorkSendOutcome,
 };
 use af_protocol::host_mode::HostMode;
 use serde_json::{Value, json};
@@ -380,6 +380,15 @@ impl WorkSupervisor {
             let started = backend
                 .dispatch_work_run(&task.slice, &work, snapshot.done_checks())
                 .await;
+            if started
+                .as_ref()
+                .is_err_and(|error| error.code == COMPOSITION_CHANGED)
+            {
+                let task_id = task.slice.slice_id.clone();
+                return run_db(&self.db, move |db| db.refuse_pm_slice_start(&task_id))
+                    .await
+                    .is_ok();
+            }
             return started.is_ok() || !is_deferred(started.err().as_ref());
         }
         let Some(slot) = backend.admit_work_session(&task.slice).await else {
