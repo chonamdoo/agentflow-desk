@@ -20,6 +20,7 @@ use crate::read::{
 };
 use crate::role_sessions::open_role_session_ids_newest_first;
 use crate::settings::{is_known_provider_id, is_registered_provider_id, normalize_provider_id};
+use crate::tool_call_items::cancel_open_tool_calls_on_conn;
 use crate::worktree_claims::{
     CreatedWorktree, SessionWorktreeBinding, ensure_paths_not_retiring,
     ensure_session_worktree_available_on_conn, record_worktree_identity_on_conn,
@@ -402,7 +403,7 @@ fn upsert_item_search_on_conn(
     upsert_item_search_text_on_conn(conn, session_id, item_id, &text)
 }
 
-fn sync_item_search_by_id_on_conn(
+pub fn sync_item_search_by_id_on_conn(
     conn: &Connection,
     session_id: &str,
     item_id: &str,
@@ -1005,6 +1006,9 @@ impl ChatTurnModel {
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
+        let provider_changed = prev_identity
+            .as_ref()
+            .is_some_and(|(prev_provider, _)| *prev_provider != self.provider);
         let identity_changed = prev_identity.is_some_and(|(prev_provider, prev_account)| {
             if preserve_account_flag == 1 && prev_provider == self.provider {
                 false
@@ -1048,9 +1052,97 @@ impl ChatTurnModel {
                  ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
                 params![reseed_key, now],
             )?;
+            if !provider_changed {
+                forget_session_login_on_conn(conn, session_id, &self.provider)?;
+            }
         }
         Ok(())
     }
+}
+
+fn session_login_key(session_id: &str, provider: &str) -> String {
+    let provider = crate::settings::normalize_provider_id(provider);
+    format!("session_login:{session_id}:{provider}")
+}
+
+const UNKNOWN_SESSION_LOGIN: &str = "null";
+
+fn forget_session_login_on_conn(
+    conn: &Connection,
+    session_id: &str,
+    provider: &str,
+) -> Result<(), DbError> {
+    write_session_login_on_conn(
+        conn,
+        &session_login_key(session_id, provider),
+        UNKNOWN_SESSION_LOGIN,
+    )
+}
+
+fn write_session_login_on_conn(conn: &Connection, key: &str, login: &str) -> Result<(), DbError> {
+    conn.execute(
+        "INSERT INTO desk_flags (key, value, updated_at) VALUES (?1, ?2, ?3) \
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+        params![key, login, now_iso()],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn session_login_on_conn(
+    conn: &Connection,
+    session_id: &str,
+    provider: &str,
+) -> Result<Option<Option<String>>, DbError> {
+    Ok(recorded_session_login_on_conn(conn, session_id, provider)?
+        .map(|login| login.filter(|account| !account.starts_with("default:"))))
+}
+
+fn recorded_session_login_on_conn(
+    conn: &Connection,
+    session_id: &str,
+    provider: &str,
+) -> Result<Option<Option<String>>, DbError> {
+    let parse = |raw: String| serde_json::from_str::<Value>(&raw).ok();
+    let account_of = |login: Value| login["accountId"].as_str().map(ToString::to_string);
+    let flag = |key: String| {
+        conn.query_row(
+            "SELECT value FROM desk_flags WHERE key = ?1 LIMIT 1",
+            [key],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+    };
+    if let Some(raw) = flag(session_login_key(session_id, provider))? {
+        if raw == UNKNOWN_SESSION_LOGIN {
+            return Ok(None);
+        }
+        return Ok(parse(raw).map(account_of));
+    }
+    let current: Option<(String, Option<String>)> = conn
+        .query_row(
+            "SELECT provider, resume_token FROM sessions WHERE id = ?1",
+            [session_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    if let Some((chat_provider, Some(token))) = current
+        && crate::settings::normalize_provider_id(&chat_provider) == provider
+        && let Some(issued) = flag(format!("session_resume_account:{session_id}"))?.and_then(parse)
+        && issued["resumeToken"].as_str() == Some(token.as_str())
+    {
+        return Ok(Some(account_of(issued)));
+    }
+    let last_used: Option<Option<String>> = conn
+        .query_row(
+            "SELECT account_id FROM usage_ledger \
+             WHERE session_id = ?1 AND provider = ?2 \
+             ORDER BY updated_at DESC, ts DESC, rowid DESC \
+             LIMIT 1",
+            params![session_id, provider],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(last_used)
 }
 
 fn turn_model_on_conn(
@@ -1529,7 +1621,7 @@ pub(crate) fn finalize_aborted_subagents_on_conn(
             }),
         )?;
     }
-    Ok(())
+    cancel_open_tool_calls_on_conn(conn, session_id, now)
 }
 
 /// Transitions orphaned `'running'`/`'starting'` turns to `'interrupted'` and active sessions to `'idle'` on startup.
@@ -2849,6 +2941,9 @@ impl DeskDb {
                         "DELETE FROM desk_flags WHERE key IN (?1, ?2)",
                         params![anchor_key, account_key],
                     )?;
+                    if !provider_changed {
+                        forget_session_login_on_conn(tx, &sid, &provider)?;
+                    }
                     tx.execute(
                         "INSERT INTO desk_flags (key, value, updated_at) VALUES (?1, '1', ?2) \
                          ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
@@ -4425,6 +4520,7 @@ impl DeskDb {
                      WHERE session_id = ?1 AND id = ?2",
                     params![sid, trid, now],
                 )?;
+                cancel_open_tool_calls_on_conn(tx, Some(&sid), &now)?;
                 clear_home_bound_turn_flag_on_tx(tx, &sid, &trid)?;
                 tx.execute(
                     "UPDATE sessions SET \
@@ -4965,6 +5061,85 @@ impl DeskDb {
                 let trimmed = acct.trim();
                 (!trimmed.is_empty()).then(|| trimmed.to_string())
             }))
+        })
+    }
+
+    pub fn set_session_login_in_use(
+        &self,
+        session_id: &str,
+        provider: &str,
+        account_id: Option<&str>,
+    ) -> Result<(), DbError> {
+        let key = session_login_key(session_id, provider);
+        self.with_write_tx(|tx| {
+            let known: Option<String> = tx
+                .query_row(
+                    "SELECT value FROM desk_flags WHERE key = ?1",
+                    [&key],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let answered = match known.map(|raw| serde_json::from_str::<Value>(&raw)) {
+                Some(login) => login.is_ok_and(|login| {
+                    login["answered"] == true && login["accountId"].as_str() == account_id
+                }),
+                None => {
+                    session_login_on_conn(tx, session_id, provider)?
+                        .is_some_and(|used| used.as_deref() == account_id)
+                        && tx.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM turns t \
+                             WHERE t.session_id = ?1 AND t.status = 'completed' AND (\
+                             EXISTS(SELECT 1 FROM usage_ledger u WHERE u.session_id = ?1 \
+                             AND u.turn_id = t.id AND u.provider = ?2) \
+                             OR NOT EXISTS(SELECT 1 FROM usage_ledger u \
+                             WHERE u.session_id = ?1 AND u.turn_id = t.id)))",
+                            params![session_id, provider],
+                            |row| row.get(0),
+                        )?
+                }
+            };
+            let login = json!({ "accountId": account_id, "answered": answered });
+            write_session_login_on_conn(tx, &key, &login.to_string())
+        })
+    }
+
+    pub fn confirm_session_login(&self, session_id: &str, provider: &str) -> Result<(), DbError> {
+        self.with_write_tx(|tx| {
+            tx.execute(
+                "UPDATE desk_flags SET value = json_set(value, '$.answered', json('true')) \
+                 WHERE key = ?1 AND value != ?2",
+                params![
+                    session_login_key(session_id, provider),
+                    UNKNOWN_SESSION_LOGIN
+                ],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn session_login_in_use(
+        &self,
+        session_id: &str,
+        provider: &str,
+    ) -> Result<Option<Option<String>>, DbError> {
+        self.with_conn(|conn| session_login_on_conn(conn, session_id, provider))
+    }
+
+    pub fn release_unproven_session_login(
+        &self,
+        session_id: &str,
+        provider: &str,
+    ) -> Result<(), DbError> {
+        self.with_write_tx(|tx| {
+            tx.execute(
+                "UPDATE desk_flags SET value = ?2 \
+                 WHERE key = ?1 AND json_extract(value, '$.answered') IS NOT 1",
+                params![
+                    session_login_key(session_id, provider),
+                    UNKNOWN_SESSION_LOGIN
+                ],
+            )?;
+            Ok(())
         })
     }
 
@@ -5963,6 +6138,7 @@ mod tests {
     use std::path::PathBuf;
 
     use af_protocol::providers::ProviderId;
+    use rusqlite::params;
     use serde_json::json;
 
     use crate::DeskDb;
@@ -8157,6 +8333,266 @@ mod tests {
         );
         assert_eq!(attachments[0]["source"]["type"], "artifact");
         assert_eq!(attachments[0]["source"]["artifactId"], "art-queued-1");
+    }
+
+    #[test]
+    fn login_in_use_works_for_a_provider_without_login_or_usage_and_clears_on_account_change() {
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).unwrap();
+        let unseen = "unseen-local-llm";
+        let (session, _) = db
+            .create_session(
+                &json!({ "provider": "claude", "cwd": "/tmp/ws" }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
+            .expect("create session");
+        let sid = session.id.as_str();
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE sessions SET provider = ?2 WHERE id = ?1",
+                params![sid, unseen],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(db.session_login_in_use(sid, unseen).unwrap(), None);
+
+        db.set_session_login_in_use(sid, unseen, None).unwrap();
+        assert_eq!(db.session_login_in_use(sid, unseen).unwrap(), Some(None));
+        assert_eq!(db.session_login_in_use(sid, "claude").unwrap(), None);
+        db.release_unproven_session_login(sid, unseen).unwrap();
+        assert_eq!(db.session_login_in_use(sid, unseen).unwrap(), None);
+
+        db.set_session_login_in_use(sid, unseen, Some("acc-one"))
+            .unwrap();
+        db.confirm_session_login(sid, unseen).unwrap();
+        db.set_session_login_in_use(sid, unseen, Some("acc-one"))
+            .unwrap();
+        db.release_unproven_session_login(sid, unseen).unwrap();
+        assert_eq!(
+            db.session_login_in_use(sid, unseen).unwrap(),
+            Some(Some("acc-one".to_string()))
+        );
+        db.update_session(sid, &json!({ "title": "only title" }))
+            .unwrap();
+        assert!(db.session_login_in_use(sid, unseen).unwrap().is_some());
+        db.update_session(sid, &json!({ "accountId": "acc-two" }))
+            .unwrap();
+        assert_eq!(db.session_login_in_use(sid, unseen).unwrap(), None);
+    }
+
+    #[test]
+    fn older_records_do_not_bring_back_a_login_after_an_account_change_or_a_failed_login() {
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).unwrap();
+        for account_change in [true, false] {
+            let (session, _) = db
+                .create_session(
+                    &json!({ "provider": "claude", "accountId": "acc-old", "cwd": "/tmp/ws" }),
+                    crate::write_usage::UsageInitiatorKind::Unknown,
+                )
+                .expect("create session");
+            let sid = session.id.as_str();
+            db.with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO usage_ledger (session_id, turn_id, thread_id, provider, model, role, \
+                     source, ts, updated_at, account_id) \
+                     VALUES (?1, 'one', ?1, 'claude', 'm', 'agent', 'session', ?2, ?2, 'acc-old')",
+                    params![sid, "2026-01-01T00:00:00Z"],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(
+                db.session_login_in_use(sid, "claude").unwrap(),
+                Some(Some("acc-old".to_string()))
+            );
+            if account_change {
+                db.update_session(sid, &json!({ "accountId": null }))
+                    .unwrap();
+            } else {
+                db.set_session_login_in_use(sid, "claude", None).unwrap();
+                db.release_unproven_session_login(sid, "claude").unwrap();
+            }
+            assert_eq!(db.session_login_in_use(sid, "claude").unwrap(), None);
+            db.set_session_login_in_use(sid, "claude", None).unwrap();
+            assert_eq!(db.session_login_in_use(sid, "claude").unwrap(), Some(None));
+            db.update_session(sid, &json!({ "provider": "codex" }))
+                .unwrap();
+            db.set_session_login_in_use(sid, "codex", Some("acc-codex"))
+                .unwrap();
+            db.update_session(sid, &json!({ "provider": "claude" }))
+                .unwrap();
+            assert_eq!(db.session_login_in_use(sid, "claude").unwrap(), Some(None));
+        }
+    }
+
+    #[test]
+    fn each_provider_keeps_its_own_login_when_messages_change_the_provider() {
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).unwrap();
+        let (session, _) = db
+            .create_session(
+                &json!({ "provider": "claude", "cwd": "/tmp/ws" }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
+            .expect("create session");
+        let sid = session.id.as_str();
+        let choose = |provider: &str| {
+            let selection = super::ChatTurnModel {
+                provider: provider.to_string(),
+                model: "default".to_string(),
+                account_id: None,
+                effort: None,
+                clear_effort: false,
+                subscription_only: false,
+                preserve_account_if_same_provider: true,
+            };
+            db.with_conn(|conn| selection.apply(conn, sid)).unwrap();
+        };
+        db.set_session_resume_token_if_identity_matches(sid, "claude-token", "claude", None)
+            .unwrap();
+        db.set_session_resume_account_id(sid, "claude-token", None)
+            .unwrap();
+        assert_eq!(db.session_login_in_use(sid, "claude").unwrap(), Some(None));
+        db.set_session_login_in_use(sid, "claude", None).unwrap();
+
+        choose("codex");
+        assert_eq!(db.session_login_in_use(sid, "codex").unwrap(), None);
+        db.set_session_login_in_use(sid, "codex", Some("acc-codex"))
+            .unwrap();
+        choose("claude");
+        assert_eq!(db.session_login_in_use(sid, "claude").unwrap(), Some(None));
+        assert_eq!(
+            db.session_login_in_use(sid, "codex").unwrap(),
+            Some(Some("acc-codex".to_string()))
+        );
+    }
+
+    #[test]
+    fn only_a_login_that_answered_is_kept_after_a_failed_login() {
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).unwrap();
+        for (older_turn, released) in [("completed", false), ("failed", true)] {
+            let (session, _) = db
+                .create_session(
+                    &json!({ "provider": "claude", "cwd": "/tmp/ws" }),
+                    crate::write_usage::UsageInitiatorKind::Unknown,
+                )
+                .expect("create session");
+            let sid = session.id.as_str();
+            db.with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO turns (id, thread_id, session_id, status, started_at) \
+                     VALUES ('one', ?1, ?1, ?2, '2026-01-01T00:00:00Z')",
+                    params![sid, older_turn],
+                )?;
+                conn.execute(
+                    "INSERT INTO usage_ledger (session_id, turn_id, thread_id, provider, model, \
+                     role, source, ts, updated_at, account_id) \
+                     VALUES (?1, 'one', ?1, 'claude', 'm', 'agent', 'session', ?2, ?2, \
+                     'default:claude')",
+                    params![sid, "2026-01-01T00:00:00Z"],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+            db.set_session_login_in_use(sid, "claude", None).unwrap();
+            db.release_unproven_session_login(sid, "claude").unwrap();
+            assert_eq!(
+                db.session_login_in_use(sid, "claude").unwrap(),
+                (!released).then_some(None),
+                "{older_turn}"
+            );
+
+            for (provider, account) in [("codex", None), ("claude", Some("acc-next"))] {
+                db.set_session_login_in_use(sid, provider, account).unwrap();
+                db.release_unproven_session_login(sid, provider).unwrap();
+                assert_eq!(db.session_login_in_use(sid, provider).unwrap(), None);
+                db.set_session_login_in_use(sid, provider, account).unwrap();
+                db.confirm_session_login(sid, provider).unwrap();
+                db.release_unproven_session_login(sid, provider).unwrap();
+                assert_eq!(
+                    db.session_login_in_use(sid, provider).unwrap(),
+                    Some(account.map(ToString::to_string))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_answer_from_another_provider_does_not_keep_an_unanswered_login() {
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).unwrap();
+        let (session, _) = db
+            .create_session(
+                &json!({ "provider": "claude", "cwd": "/tmp/ws" }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
+            .expect("create session");
+        let sid = session.id.as_str();
+        db.with_conn(|conn| {
+            for (turn, provider, status) in
+                [("one", "codex", "completed"), ("two", "claude", "failed")]
+            {
+                conn.execute(
+                    "INSERT INTO turns (id, thread_id, session_id, status, started_at) \
+                     VALUES (?1, ?2, ?2, ?3, '2026-01-01T00:00:00Z')",
+                    params![turn, sid, status],
+                )?;
+                conn.execute(
+                    "INSERT INTO usage_ledger (session_id, turn_id, thread_id, provider, model, \
+                     role, source, ts, updated_at, account_id) \
+                     VALUES (?1, ?2, ?1, ?3, 'm', 'agent', 'session', ?4, ?4, ?5)",
+                    params![
+                        sid,
+                        turn,
+                        provider,
+                        "2026-01-01T00:00:00Z",
+                        format!("default:{provider}")
+                    ],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        db.set_session_login_in_use(sid, "claude", None).unwrap();
+        db.release_unproven_session_login(sid, "claude").unwrap();
+        assert_eq!(db.session_login_in_use(sid, "claude").unwrap(), None);
+    }
+
+    #[test]
+    fn login_in_use_is_read_from_older_records_when_the_chat_has_no_flag() {
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).unwrap();
+        let (session, _) = db
+            .create_session(
+                &json!({ "provider": "claude", "cwd": "/tmp/ws" }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
+            .expect("create session");
+        let sid = session.id.as_str();
+        db.with_conn(|conn| {
+            for (turn, account, at) in [
+                ("one", Some("acc-old"), "2026-01-01T00:00:00Z"),
+                ("two", None, "2026-01-02T00:00:00Z"),
+            ] {
+                conn.execute(
+                    "INSERT INTO usage_ledger (session_id, turn_id, thread_id, provider, model, role, \
+                     source, ts, updated_at, account_id) \
+                     VALUES (?1, ?2, ?1, 'claude', 'm', 'agent', 'session', ?3, ?3, ?4)",
+                    params![sid, turn, at, account],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(db.session_login_in_use(sid, "claude").unwrap(), Some(None));
+        assert_eq!(db.session_login_in_use(sid, "codex").unwrap(), None);
+        db.set_session_resume_account_id(sid, "token", Some("acc-old"))
+            .unwrap();
+        assert_eq!(db.session_login_in_use(sid, "claude").unwrap(), Some(None));
+        db.set_session_resume_token_if_identity_matches(sid, "token", "claude", None)
+            .unwrap();
+        assert_eq!(
+            db.session_login_in_use(sid, "claude").unwrap(),
+            Some(Some("acc-old".to_string()))
+        );
+        assert_eq!(db.session_login_in_use(sid, "codex").unwrap(), None);
     }
 
     #[test]
