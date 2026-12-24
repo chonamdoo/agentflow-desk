@@ -5027,8 +5027,10 @@ async fn channels_connectors_messenger_adapter_contract_e2e() {
     h2.shutdown().await;
 }
 
+type WebhookWakeEntry = (String, i64, i64, String);
+
 struct RecordingWebhookRunner {
-    woken: Arc<std::sync::Mutex<Vec<(String, i64, i64, String)>>>,
+    woken: Arc<std::sync::Mutex<Vec<WebhookWakeEntry>>>,
 }
 
 impl af_desk_server::workflow_runtime::WebhookWakeRunner for RecordingWebhookRunner {

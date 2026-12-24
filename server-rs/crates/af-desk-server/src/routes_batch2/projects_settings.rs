@@ -12,6 +12,7 @@ use http_body_util::Full;
 use hyper::Response;
 use serde_json::{Value, json};
 
+use crate::features::af_cli::access;
 use crate::features::read_api::registry::Registry;
 use crate::providers::SupportedProvider;
 use crate::routes_batch1::{db_error_response, resolve_contained_path, run_db};
@@ -26,6 +27,9 @@ pub async fn handle(
     let b1 = ctx.as_batch1();
 
     if path == "/projects" && *method == Method::POST {
+        if let Some(refusal) = access::refuse_new_project(ctx).await {
+            return Some(refusal);
+        }
         let body = match parse_json_body(ctx.body, ctx) {
             Ok(v) => v,
             Err(r) => return Some(*r),
@@ -125,6 +129,9 @@ pub async fn handle(
     }
 
     if path == "/projects/clone" && *method == Method::POST {
+        if let Some(refusal) = access::refuse_new_project(ctx).await {
+            return Some(refusal);
+        }
         let body = match parse_json_body(ctx.body, ctx) {
             Ok(v) => v,
             Err(r) => return Some(*r),
@@ -603,6 +610,7 @@ pub async fn handle(
         let lsp_patch = body.get("lsp").cloned();
         let scope = crate::mobile_project_guard::read_scope(&b1.recall_scope);
         let write_scope = scope.clone();
+        let saves_usage = body.get("usage").is_some();
         let res = run_db(ctx.db, move |db| {
             let mut body = body;
             let aliases = write_scope.aliases_in(db)?;
@@ -646,6 +654,9 @@ pub async fn handle(
                         &scope,
                         &mut settings,
                     );
+                }
+                if saves_usage {
+                    crate::budget_alerts::check(ctx.db).await;
                 }
                 json_response_opts(StatusCode::OK, &settings, ctx.csp_host, ctx.skip_csp)
             }
@@ -865,7 +876,11 @@ async fn write_config_file(body: &Value, ctx: &Batch2Context<'_>) -> Response<Fu
         return json_error_opts(
             StatusCode::FORBIDDEN,
             "forbidden_file",
-            "Writing protected or credential files is not allowed",
+            super::network_mobile_config::forbidden_config_message(
+                &base_dir,
+                root_kind == "project",
+                "Writing protected or credential files is not allowed",
+            ),
             ctx.csp_host,
             ctx.skip_csp,
         );
