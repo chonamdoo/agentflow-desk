@@ -18,7 +18,7 @@ package struct WorkspaceClient: Sendable {
     let profiles: RemoteProfileStore
     let host: RemoteHostProfile
 
-    private func execute<T: Sendable>(
+    func execute<T: Sendable>(
         write: Bool = false,
         operation: (HostRequestContext) async throws -> T
     ) async throws -> T {
