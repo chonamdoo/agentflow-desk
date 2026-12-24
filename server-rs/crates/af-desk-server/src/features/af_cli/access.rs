@@ -111,6 +111,13 @@ pub(crate) async fn refuse(
         .map(|refusal| *refusal)
 }
 
+pub(crate) async fn refuse_new_project(ctx: &Batch2Context<'_>) -> Option<Response<Full<Bytes>>> {
+    check_phone(PhoneAccess::AddProject, "project-add", &Value::Null, ctx)
+        .await
+        .err()
+        .map(|refusal| *refusal)
+}
+
 async fn check(method: &Method, route: &str, ctx: &Batch2Context<'_>) -> Result<(), Refusal> {
     if is_owner_approval_actor(ctx.actor) {
         return Ok(());

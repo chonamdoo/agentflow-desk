@@ -557,16 +557,7 @@ impl WorkflowExecutor {
             .iter()
             .map(|s| (s.skill_id.clone(), s.instructions_md.clone()))
             .collect();
-        let prompt = format_workflow_step_prompt(
-            claimed.claim.kind.as_str(),
-            &claimed.step_name,
-            claimed.claim.generation,
-            &claimed.goal_json,
-            &claimed.state_json,
-            claimed.taint,
-            claimed.authority_ceiling,
-            &pinned_skills,
-        );
+        let prompt = format_workflow_step_prompt(&claimed, &pinned_skills);
         let step_req = WorkflowStepExecutionRequest {
             bot_id: claimed.bot_id.clone(),
             workflow_id: claimed.workflow_id.clone(),

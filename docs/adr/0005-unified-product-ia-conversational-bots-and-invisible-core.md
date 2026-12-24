@@ -21,7 +21,7 @@ scope: agentflow-desk, design/SPEC, docs/adr
 
 | ID | 확정 채택안 | 거부·보류 | 핵심 근거 및 코드·계약 경계 |
 |---|---|---|---|
-| **D1: 제품 IA** | 상위 명사 4개(`프로젝트`·`봇`·`작업`·`확인`) + 시작 위치 `홈`, 단일 사이드바(좌측 실시간 상태 · 중앙 대화 · 우측 접이식 서랍), 프로젝트·봇당 지속 대화 하나, 프로젝트 결과 고정 위치 `작업 · PR` | 프로젝트별 주제 대화 트리, 별도 PM·Orchestrator 메뉴, `/bots` 내부 이중 사이드바 폐기 | `design/SPEC/CONTRACTS.md` §18.1, `app/apps/web/src/components/orchestration/role-chat.tsx:28`, `app/apps/web/src/routes/bots.tsx:936-981`, `app/apps/web/src/components/bots/bot-workspace.tsx:488` |
+| **D1: 제품 IA** | 상위 명사 4개(`프로젝트`·`봇`·`작업`·`확인`) + 시작 위치는 마지막 대화(`/`), 단일 사이드바(좌측 실시간 상태 · 중앙 대화 · 우측 접이식 서랍), 프로젝트·봇당 지속 대화 하나, 프로젝트 결과 고정 위치 `작업 · PR` | 프로젝트별 주제 대화 트리, 별도 PM·Orchestrator 메뉴, `/bots` 내부 이중 사이드바 폐기 | `design/SPEC/CONTRACTS.md` §18.1, `app/apps/web/src/components/orchestration/role-chat.tsx:28`, `app/apps/web/src/routes/bots.tsx:936-981`, `app/apps/web/src/components/bots/bot-workspace.tsx:488` |
 | **D2: 출처와 라우팅** | 홈에서 맡긴 일은 홈 제자리에서 진행·결과 카드로 응답하고, 대상이 확정된 실제 사용자 요청만 서버가 해당 역할(`sendToRole → wakeRole`)에 직접 전달. 작업은 홈과 프로젝트 `작업 · PR`에서 동일 원본 ID로 참조 | 강제 화면 이동(자동 텔레포트), 모델이 재작성한 전달문에 사용자 권한 부여, `message_pm`의 자동 PM 기동(`noSpawn: false`) 거부 | `design/SPEC/M3.md:82` (C21), `design/SPEC/CONTRACTS.md` §18.4, `app/apps/server/src/services/orchestration/orchestration-service.ts:383`, `app/apps/server/test/orchestrator/tools-list.test.ts:124`, `app/apps/server/src/services/orchestration/prompts.ts:49` |
 | **D3: 대화 런타임** | 홈·프로젝트·봇이 기존 세션 엔진의 대화 이력·실시간 스트림·재연결 방식을 공유하고 봇 실행 어댑터를 연결. 평문 응답은 메시지, 실행은 작업, 실물 산출물은 검증·봉인 대상으로 분리. 일반 대화의 가짜 `research_report` 자동 봉인 제거 | 채팅 입력마다 `oneShot`·`bot_run` 생성, 일반 답변의 `required: true` 보고서 봉인, 답변 요약을 대화 이력으로 재사용하는 방식 폐기(독립 단발 작업용 `oneShot`만 유지 가능) | `app/apps/server/src/bots/runtime/http-text-executor.ts:499`, `app/apps/runner/src/one-shot.ts:299`, `app/apps/server/src/bots/runtime/bot-live-run.ts:599,4058`, `design/SPEC/CONTRACTS.md` §7.4·§26.1 |
 | **D4: 행동 단위 승인** | `매번 묻기 / 자동 검토 / 묻지 않음`을 행동 단위로 적용. 팩 기본 설치값(`L0`, `bindingId: null`, `enabledCapabilities: []`, `routines[].paused: true`, `scriptsInert: true`) 유지. `executeL0NeedsYouGate` 일괄 선차단 폐기, 확인 대기 중 독립 대화 턴 허용 | run 전체 L0 선차단, 승인 후 상태만 전이하고 실행 미재개, 팩 권한 상향, 정책상 필수 승인(`financial`·`destructive`·`af_delegate`) 생략, 불확실 부작용 자동 재전송 거부 | `app/apps/server/src/bots/runtime/bot-live-run.ts:2461`, `app/apps/server/src/bots/runtime/bot-run-shared.ts:225`, `app/apps/server/src/bots/policy/policy-engine.ts:331-391`, `app/apps/server/src/routes/bots.ts:5643`, `docs/adr/0004` §2.1·§2.3 |
@@ -47,7 +47,7 @@ scope: agentflow-desk, design/SPEC, docs/adr
 
 ## 3. 정본 제품 모델, 단일 사이드바 IA 및 22개 라우트 전수 처분표
 
-### 3.1 정본 제품 모델 (`프로젝트 · 봇 · 작업 · 확인` + `홈`)
+### 3.1 정본 제품 모델 (`프로젝트 · 봇 · 작업 · 확인`)
 
 사용자가 배우는 상위 명사는 정확히 4개다.
 
@@ -56,9 +56,11 @@ scope: agentflow-desk, design/SPEC, docs/adr
 - **작업:** 진행 상태와 변경 결과를 추적하는 실행 단위.
 - **확인:** 지금 사람이 내려야 할 결정(승인·질문·충돌·머지).
 
-`홈`은 시작 위치, `대화`는 기본 입력 방식, `검색 ⌘K`와 `설정`은 공통 기능이다.
+`대화`는 기본 입력 방식, `검색 ⌘K`와 `설정`은 공통 기능이다.
 
-- **여러 프로젝트 조율은 어디서?** `홈`에 말한다. 대상이 분명하면 그 자리에서 일을 맡기고 결과를 받는다.
+**시작 위치 (2026-12-23 소유자 결정):** 앱을 열면(`/`) 마지막 프로젝트의 마지막 대화를 연다. 그 대화를 보관했거나 지웠으면 같은 프로젝트의 최근 대화를 연다. 프로젝트가 없으면 첫 프로젝트 추가 안내를 보인다. 홈은 `/home`에 그대로 두고 화면의 입구만 뺀다. 홈의 코드, 화면, 서버 기능, 설정은 지우지 않는다. 이 문서에서 `홈`은 `/home` 화면을 뜻한다.
+
+- **여러 프로젝트 조율은 어디서?** `홈`(`/home`)에 말한다. 화면에 입구는 없다. 대상이 분명하면 그 자리에서 일을 맡기고 결과를 받는다.
 - **특정 프로젝트 진행은 어디서?** `프로젝트`를 누르고 `대화`에 말한다. 진행과 변경 사항은 같은 프로젝트의 `작업 · PR` 탭에서 본다.
 - **봇은 언제?** 같은 전문성이나 기본 스킬(백엔드·앱·웹 개발, 리서치, 운영 등)을 여러 프로젝트에서 반복해 쓰고 싶을 때 그 `봇`에 말한다.
 
@@ -67,7 +69,6 @@ scope: agentflow-desk, design/SPEC, docs/adr
 화면은 **좌측 단일 사이드바(실시간 상태 배지) · 중앙 지속 대화 · 우측 접이식 설정/진단 서랍(기본 닫힘)** 3-구역으로 통일한다.
 
 ```text
-홈
 확인                         [처리할 건수]
 
 프로젝트                     [+]
@@ -90,7 +91,8 @@ scope: agentflow-desk, design/SPEC, docs/adr
 
 | 화면 | 기본 레이아웃과 동작 |
 |---|---|
-| **홈 `/`** | 중앙 지속 대화 + 하단 입력창. 빈 화면에서 바로 입력하거나 최근 작업을 다시 열 수 있다. 프로젝트 요청은 같은 대화에 `프로젝트명 · 작업명 · 현재 상태` 카드로 나타나며, 카드의 `변경 보기`를 누를 때만 해당 프로젝트 작업으로 이동한다. 단순히 프로젝트 이름을 언급한 질문은 작업을 생성하지 않는다. |
+| **시작 `/`** | 마지막 프로젝트의 마지막 대화를 연다. 보관·삭제한 대화면 같은 프로젝트의 최근 대화를 연다. 프로젝트가 없으면 첫 프로젝트 추가 안내를 보인다. |
+| **홈 `/home`** | 중앙 지속 대화 + 하단 입력창. 빈 화면에서 바로 입력하거나 최근 작업을 다시 열 수 있다. 프로젝트 요청은 같은 대화에 `프로젝트명 · 작업명 · 현재 상태` 카드로 나타나며, 카드의 `변경 보기`를 누를 때만 해당 프로젝트 작업으로 이동한다. 단순히 프로젝트 이름을 언급한 질문은 작업을 생성하지 않는다. |
 | **프로젝트 `/projects/$projectId`** | 헤더에 프로젝트명·설정 버튼, 본문에 정확히 `대화`와 `작업 · PR` 2개 탭(기본 `대화`). `작업 · PR`은 앱·터미널에서 시작한 작업과 PR을 함께 표시하며, 작업 상세에서 Worktree·Diff·검증 결과·PR·사람의 머지/중단 조작을 제공한다. 저장소 보류는 프로젝트 제어에, 예약·비전·저장소별 설정은 헤더 설정에 둔다. |
 | **봇 `/bots/$botId`** | 헤더에 봇 이름·설정 버튼, 중앙 지속 대화 1개, 하단 입력창. 생성·설치 직후 바로 이 주소로 열고 입력창에 포커스를 둔다. 우측 설정 서랍과 그 안의 `진단`은 기본 닫힘이며, 스킬·모델·승인 방식·연결·예약을 서랍에서 관리한다. 스타터 칩은 입력창만 채운다. 사용 가능한 프로바이더가 없으면 사용자 원문을 보존하고 `프로바이더 연결` 안내를 표시한다. |
 | **확인** | 승인·질문·충돌·사람의 머지 결정 중 **지금 사용자가 처리할 수 있는 항목**만 모은다. 목록과 원래 대화의 인라인 카드는 동일 원본 ID를 공유해 어느 쪽에서 처리해도 1회만 해소된다. 완료 알림·CI 대기·프로바이더 한도 대기는 건수에서 제외한다. |
@@ -105,8 +107,8 @@ scope: agentflow-desk, design/SPEC, docs/adr
 
 | # | 기존 경로 | 확정 목적지 및 호환 동작 |
 |---|---|---|
-| 1 | `/` | 홈 지속 대화. 현재 화면에서 작업 카드와 답을 받는다. |
-| 2 | `/think` | 홈 입력창. 기존 Think 세션과 선택 모드는 이력·검색에서 열며, 링크 진입만으로 새 세션을 만들지 않는다. |
+| 1 | `/` | 마지막 프로젝트의 마지막 대화(없으면 같은 프로젝트의 최근 대화, 프로젝트가 없으면 첫 프로젝트 추가 안내). 홈 지속 대화는 `/home`으로 옮겼다(2026-12-23 소유자 결정). |
+| 2 | `/think` | 홈 입력창(`/home`). 기존 Think 세션과 선택 모드는 이력·검색에서 열며, 링크 진입만으로 새 세션을 만들지 않는다. |
 | 3 | `/inbox` | `확인`. `?item=`은 원래 항목에 포커스한다. 종결 항목·정보 알림의 옛 링크도 이력을 열되 미결 건수를 늘리지 않는다. |
 | 4 | `/search` | `검색 ⌘K`의 주소 있는 결과 화면. `q`, `project`, `role`, `archived=false` 쿼리를 보존한다. |
 | 5 | `/sessions/$sessionId` | 원래 대화 또는 작업의 기록 상세. `item`, `thread`, `threadItem`이 가리키는 메시지·하위 스레드까지 복원한다. |
@@ -126,7 +128,7 @@ scope: agentflow-desk, design/SPEC, docs/adr
 | 19 | `/incidents` | 설정 → 안전·진단의 사건 이력. 조치가 필요한 사건은 `확인`에서도 같은 원본을 연다. |
 | 20 | `/settings` | 설정 → 일반. |
 | 21 | `/settings/$section` | 기존 섹션에 대응하는 설정 상세. 저장된 섹션 링크를 유지한다. |
-| 22 | `/setup` | 기존 전체 화면 초기 설정. 완료 후 홈으로 진입한다. |
+| 22 | `/setup` | 기존 전체 화면 초기 설정. 완료 후 프로젝트를 추가했으면 그 프로젝트의 새 대화로, 건너뛰었으면 `/`로 진입한다. |
 
 **`/bots` 내부 패널 전수 이관 (`app/apps/web/src/routes/bots.tsx:936`):**
 - `BotWorkspace` 대화 → `/bots/$botId` 중앙 대화

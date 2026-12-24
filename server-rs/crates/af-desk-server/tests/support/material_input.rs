@@ -62,6 +62,21 @@ if [ "${1:-}" = "acp" ]; then
   done
   exit 0
 fi
+prompt_on_stdin=
+case " $* " in
+  *" exec "*" - ") prompt_on_stdin=1 ;;
+  " -p "*)
+    if [ "$#" -eq 1 ]; then prompt_on_stdin=1; else case "$2" in --*) prompt_on_stdin=1 ;; esac; fi
+    for arg in "$@"; do case "$arg" in --|--input-format) prompt_on_stdin= ;; esac; done ;;
+esac
+if [ -n "$prompt_on_stdin" ]; then
+  cat > "$base.part"
+  if [ ! -s "$base.part" ]; then
+    echo 'fake cli: empty input' >&2
+    exit 97
+  fi
+  mv "$base.part" "$base.input"
+fi
 case " $* " in
   *" --input-format "*)
     while IFS= read -r line; do
@@ -277,6 +292,9 @@ impl Bed {
                         .split('\0')
                         .map(ToString::to_string)
                         .collect();
+                if let Ok(prompt) = fs::read_to_string(argv.with_extension("input")) {
+                    parts.push(prompt);
+                }
                 if let Ok(line) = fs::read_to_string(argv.with_extension("stdin")) {
                     let message: Value = serde_json::from_str(&line).expect("stdin json");
                     collect_strings(&message, &mut parts);

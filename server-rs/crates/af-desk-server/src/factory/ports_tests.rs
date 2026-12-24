@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use af_factory_core::{
     AbortCause, BoardRunCheck, CiCheckConclusion, CiCheckRun, CiSnapshot, HeldReason, InboxKind,
-    InboxPriority, LocalDay, PrRef, RunDesired, WaitingKind,
+    InboxPriority, LocalDay, PrRef, RunDesired, WaitingKind, WorkflowRun,
 };
 use serde_json::{Value, json};
 
@@ -26,6 +26,15 @@ use crate::features::af_cli::cli::AfInvokeResult;
 use crate::publish_credential::{PublishCredentialOptions, load_publish_credential};
 
 const TEST_HOST_ID: &str = "0194f3a8-0000-7000-8000-0000000000ff";
+
+fn workflow_run(id: u64, conclusion: &str) -> WorkflowRun {
+    WorkflowRun {
+        id,
+        attempt: 1,
+        status: "completed".to_string(),
+        conclusion: Some(conclusion.to_string()),
+    }
+}
 
 struct TempTestDir {
     path: PathBuf,
@@ -128,7 +137,7 @@ async fn fake_github_is_in_memory_and_records_all_calls() {
         },
     };
     fake.upsert_pr(&repo, pr.clone());
-    fake.set_branch_ci(&repo, "main", "deadbeef", pr.checks.clone());
+    fake.set_commit_runs(&repo, "deadbeef", vec![workflow_run(7, "success")]);
 
     assert_eq!(fake.viewer_login().await.expect("viewer"), "trusted-dev");
 
@@ -152,11 +161,11 @@ async fn fake_github_is_in_memory_and_records_all_calls() {
     assert!(!pr_got.to_pr_obs().closed);
     assert!(!pr_got.to_pr_obs().merged);
 
-    let ci_got = fake
-        .branch_ci(&repo, "main", "deadbeef")
+    let runs_got = fake
+        .commit_runs(&repo, "deadbeef", 100)
         .await
-        .expect("branch_ci");
-    assert_eq!(ci_got, pr.checks);
+        .expect("commit_runs");
+    assert_eq!(runs_got, vec![workflow_run(7, "success")]);
 
     assert_eq!(
         fake.calls(),
@@ -178,10 +187,10 @@ async fn fake_github_is_in_memory_and_records_all_calls() {
                 repo: repo.clone(),
                 number: 12,
             },
-            GithubCall::BranchCi {
+            GithubCall::CommitRuns {
                 repo: repo.clone(),
-                branch: "main".to_string(),
                 sha: "deadbeef".to_string(),
+                limit: 100,
             },
         ]
     );
@@ -632,8 +641,8 @@ case "$1 $2" in
     ;;
   "run list")
     printf '[
-      {{"name":"ci-main","status":"completed","conclusion":"success","headSha":"deadbeef"}},
-      {{"name":"ci-other","status":"completed","conclusion":"failure","headSha":"00000000"}}
+      {{"databaseId":7,"attempt":2,"status":"completed","conclusion":"success","headSha":"DEADBEEF"}},
+      {{"databaseId":8,"attempt":1,"status":"in_progress","conclusion":"","headSha":"deadbeef"}}
     ]\n'
     ;;
   *)
@@ -690,16 +699,23 @@ esac
         ]
     );
 
-    let ci = gh
-        .branch_ci(&repo, "main", "deadbeef")
+    let runs = gh
+        .commit_runs(&repo, "deadbeef", 100)
         .await
-        .expect("branch_ci");
+        .expect("commit_runs");
     assert_eq!(
-        ci.checks,
-        vec![CiCheckRun {
-            name: "ci-main".to_string(),
-            conclusion: CiCheckConclusion::Success,
-        }]
+        runs,
+        vec![
+            WorkflowRun {
+                attempt: 2,
+                ..workflow_run(7, "success")
+            },
+            WorkflowRun {
+                status: "in_progress".to_string(),
+                conclusion: None,
+                ..workflow_run(8, "")
+            },
+        ]
     );
 
     assert!(
@@ -713,7 +729,43 @@ esac
     assert!(lines[1].contains("--search updated:>=2026-12-05T00:00:00Z sort:updated-asc"));
     assert!(lines[2].starts_with("issue view 2 --repo acme/demo"));
     assert!(lines[3].starts_with("pr view 42 --repo acme/demo"));
-    assert!(lines[4].starts_with("run list --repo acme/demo --branch main --commit deadbeef"));
+    assert_eq!(
+        lines[4],
+        "run list --repo acme/demo --commit deadbeef --limit 100 \
+         --json databaseId,attempt,status,conclusion,headSha"
+    );
+}
+
+#[tokio::test]
+async fn gh_cli_commit_runs_rejects_other_commits_and_incomplete_rows() {
+    let tmp = TempTestDir::new("af-gh-commit-runs");
+    let fake_gh = tmp.path().join("runs-gh.sh");
+    write_executable_script(
+        &fake_gh,
+        r#"#!/bin/sh
+case "$6" in
+  aaaa) echo '[]' ;;
+  bbbb) echo '[{"databaseId":7,"attempt":1,"status":"completed","conclusion":"success","headSha":"cccc"}]' ;;
+  dddd) echo '[{"databaseId":7,"status":"completed","conclusion":"success","headSha":"dddd"}]' ;;
+  *) echo '{"check_runs":[]}' ;;
+esac
+"#,
+    );
+    let gh = GhCli::with_bin(fake_gh);
+    let repo = RepoRef::parse("acme/demo").expect("repo");
+    assert_eq!(
+        gh.commit_runs(&repo, "aaaa", 100).await.expect("no runs"),
+        Vec::new()
+    );
+    for sha in ["bbbb", "dddd", "eeee"] {
+        assert!(
+            matches!(
+                gh.commit_runs(&repo, sha, 100).await,
+                Err(PortError::ParseError(_))
+            ),
+            "{sha}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -894,11 +946,7 @@ async fn gh_cli_maps_unauthenticated_narrow_not_found_and_rejects_flag_injection
         Err(PortError::InvalidInput(_))
     ));
     assert!(matches!(
-        gh_nf.branch_ci(&repo, "--all", "abc123").await,
-        Err(PortError::InvalidInput(_))
-    ));
-    assert!(matches!(
-        gh_nf.branch_ci(&repo, "main", "--commit").await,
+        gh_nf.commit_runs(&repo, "--commit", 100).await,
         Err(PortError::InvalidInput(_))
     ));
 }
