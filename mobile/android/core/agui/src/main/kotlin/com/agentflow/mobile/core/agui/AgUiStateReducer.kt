@@ -460,6 +460,13 @@ object AgUiStateReducer {
                                 BotBrowserEventMapper.parseWall(obj, event.timestamp),
                             )
                         }.getOrDefault(state.browserActivity)
+                        BotBrowserEventMapper.EVENT_WALL_RESOLVED -> runCatching {
+                            BotBrowserActivityReducer.reduceWallResolved(
+                                state.browserActivity,
+                                BotBrowserEventMapper.parseResolvedRunId(obj),
+                                event.timestamp,
+                            )
+                        }.getOrDefault(state.browserActivity)
                         else -> state.browserActivity
                     }
                 } ?: state.browserActivity
