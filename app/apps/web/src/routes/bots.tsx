@@ -16,7 +16,7 @@ import { Link, useRouter } from "@tanstack/react-router";
 import { ChevronRight, MessagesSquare } from "lucide-react";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
-import { sendChannelName } from "@/components/bots/approval-send-preview-card";
+import { sendChannelName, sendFailureText } from "@/components/bots/approval-send-preview-card";
 import type { BotCardItem, CardTicketDispatch } from "@/components/bots/bot-cards";
 import { BotCharacter, deriveBotCharacterState } from "@/components/bots/bot-character";
 import {
@@ -1277,14 +1277,7 @@ function ScopedBotsPage({
           return;
         }
         settlingSendsRef.current.delete(ticket.approvalId);
-        setDispatchError(
-          preview && result.problem
-            ? t(`bots.send.${result.problem}`, {
-                channel: sendChannelName(preview),
-                reason: result.error,
-              })
-            : result.error,
-        );
+        setDispatchError(sendFailureText(t, preview, result));
         triggerRefresh();
       });
     },

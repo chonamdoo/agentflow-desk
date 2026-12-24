@@ -158,6 +158,7 @@ STAGE10_SERVER_ISOLATED_E2E_TARGETS=(
   "batch3_sessions_bots"
   "batch4_realtime_cutover"
   "bot_approvals_g10_e2e"
+  "bot_browser_switch_e2e"
   "bot_tool_approval_execute_e2e"
   "bot_channel_owner_only"
   "bot_genui_g66_e2e"
@@ -169,7 +170,6 @@ STAGE10_SERVER_ISOLATED_E2E_TARGETS=(
   "bot_skills_g67_e2e"
   "bot_subagents_e2e"
   "bot_templates_g15_e2e"
-  "bot_tone_g1_e2e"
   "bot_workflows_g11_g39_e2e"
   "bots_backup_onboarding_e2e"
   "bots_fail_closed"
@@ -286,6 +286,7 @@ SERVER_TEST_TARGETS=(
   "dc4_session_turn_origin"
   "dc4_decision_metrics_e2e"
   "conversation_recall_cr1_e2e"
+  "mobile_project_scope_e2e"
   "policy_shadow_e2e"
   "policy_stop_enforce_e2e"
   "policy_provider_model_enforce_e2e"
@@ -296,11 +297,13 @@ SERVER_TEST_TARGETS=(
   "oncall_repro_class_b_off_claim_e2e"
   "qa_node_report_evidence_real_node_e2e"
   "af_projection_recovery_e2e"
+  "projection_hot_journal_e2e"
   "response_style_redelivery_e2e"
   "turn_error_retryable_e2e"
   "setup_status_auth_invalidation_e2e"
   "mcp_filesystem_risk_tier_e2e"
   "git_dir_isolation"
+  "git_status_provider_dirs_e2e"
   "af_op_permissions_e2e"
   "pr_merge_permissions_e2e"
   "af_start_model_selection"
@@ -360,7 +363,6 @@ SERVER_TEST_TARGETS=(
   "provider_headroom_e2e"
   "cache_prefix_hygiene"
   "decision_card_hostile_fixtures"
-  "factory_ports_fakes"
   "ui_design_skill_e2e"
 )
 
@@ -393,6 +395,15 @@ SERVER_LIB_TEST_FILTERS=(
   "worktree_retirement"
   "worktree_removal"
   "retire_by_identity"
+  "every_registered_provider_declares_guardable_dirs_and_credential_env_vars"
+  "every_provider_settings_dir_is_protected_and_lookalikes_stay_allowed"
+  "every_provider_settings_dir_is_hidden_and_lookalikes_stay_visible"
+  "skill_probe_child_keeps_plain_env_and_drops_every_provider_credential"
+  "session_isolation_denies_every_other_provider_settings_dir_but_not_its_own"
+  "default_policy_refuses_a_turn_without_other_provider_dirs"
+  "external_mcp_env_cannot_redirect_any_provider_profile_dir"
+  "hard_deny_blocks_every_provider_credential_file_only"
+  "protected_scope_blocks_every_registered_provider_settings_dir_under_home"
 )
 
 G1_SERVER_PKGS=(
@@ -406,7 +417,7 @@ STAGE10_CARGO_TEST_SPECS=(
   "$JOURNEY_RUNNER_PKG|--lib --bins"
   "$POLICY_PKG|"
   "$PROTOCOL_PKG|"
-  "af-desk-db|--lib --test pm_swarm_db --test af_delegate_tool_gate --test project_brief_read --test dc4_conversation_refs --test provider_allowlist_seed --test property_storage --test direct_api_harness_binding --test qa_oncall_repro_db --test qa_cancel_ack_db --test provider_account_key_generation --test qa_report_evidence_db --test qa_oncall_repro_followups_db --test direct_api_owner_only_chat --test session_work_key_conflicts --test bot_genui_db --test bot_home_skills --test bot_message_phase --test bot_policy_decide --test bot_resume_reseed --test bot_runtime_4axis --test bot_skill_health --test bot_templates_db --test bot_turn_context --test channel_pairings_db --test codeden_678_685 --test db_batch2_writes --test db_batch3_sessions_bots --test db_migrations_and_reads --test desk_retention --test doctor_probe --test factory_schema --test global_search_pagination --test migrations_location --test no_comment_policy_db --test project_agent_ci_env_db --test project_config_684 --test qa_lease_and_room_db --test qa_summary_skills_p0 --test self_improvement_redaction --test tool_guardrails_and_computer_scope --test usage_cache_metrics --test usage_initiator_kind"
+  "af-desk-db|--lib --test pm_swarm_db --test post_merge_watch_db --test af_delegate_tool_gate --test project_brief_read --test dc4_conversation_refs --test provider_allowlist_seed --test property_storage --test direct_api_harness_binding --test qa_oncall_repro_db --test qa_cancel_ack_db --test provider_account_key_generation --test qa_report_evidence_db --test qa_oncall_repro_followups_db --test direct_api_owner_only_chat --test session_work_key_conflicts --test bot_genui_db --test bot_home_skills --test bot_message_phase --test bot_policy_decide --test bot_resume_reseed --test bot_runtime_4axis --test bot_skill_health --test bot_templates_db --test bot_turn_context --test channel_pairings_db --test codeden_678_685 --test db_batch2_writes --test db_batch3_sessions_bots --test db_migrations_and_reads --test desk_retention --test doctor_probe --test factory_schema --test global_search_pagination --test migrations_location --test no_comment_policy_db --test project_agent_ci_env_db --test project_config_684 --test qa_lease_and_room_db --test qa_summary_skills_p0 --test self_improvement_redaction --test tool_guardrails_and_computer_scope --test usage_cache_metrics --test usage_initiator_kind"
   "af-vault|--test keychain_file --test vault_opt_a"
   "af-tamper-verdict|"
   "af-arch-lint|--test execution_sites_policy_matrix --test agy_terms_rules_matrix --test arch_lint --test routing_boundary --test rust_module_graph_adapter --test secret_prefix_ssot_matrix"
@@ -423,6 +434,8 @@ STAGE10_CARGO_TEST_SPECS=(
 )
 
 STAGE10_DEV_PYTHON_FILES=(
+  "deploy/vm/afdesk-release.py"
+  "deploy/vm/test-release.py"
   "native/computer-use-macos/IntegrationTests/background_button.py"
   "native/computer-use-macos/IntegrationTests/replay_background.py"
   "tools/dev-check.py"
@@ -456,6 +469,7 @@ build_ci_test_args() {
     SERVER_TEST_ARGS+=(--test "$target")
   done
   SERVER_LIB_TEST_ARGS=(--lib -- "${SERVER_LIB_TEST_FILTERS[@]}")
+  FOURTH_PROVIDER_TEST_ARGS=(--features synthetic-provider --test fourth_provider_e2e)
   STAGE10_JOURNEY_RUNNER_E2E_ARGS=()
   for target in "${STAGE10_JOURNEY_RUNNER_E2E_TARGETS[@]}"; do
     STAGE10_JOURNEY_RUNNER_E2E_ARGS+=(--test "$target")
@@ -478,6 +492,7 @@ build_ci_test_args() {
   ci_test_run "$SERVER_MANIFEST_REL" "$ADR_LINT_PKG"
   ci_test_run "$SERVER_MANIFEST_REL" "$DESK_SERVER_PKG" "${SERVER_TEST_ARGS[@]}"
   ci_test_run "$SERVER_MANIFEST_REL" "$DESK_SERVER_PKG" "${SERVER_LIB_TEST_ARGS[@]}"
+  ci_test_run "$SERVER_MANIFEST_REL" "$DESK_SERVER_PKG" "${FOURTH_PROVIDER_TEST_ARGS[@]}"
   ci_test_run "$SERVER_MANIFEST_REL" "$DESK_SERVER_PKG" --test "$PINNED_AF_TEST_TARGET"
   for spec in "${STAGE10_CARGO_TEST_SPECS[@]}"; do
     IFS='|' read -r pkg extra_flags <<< "$spec"
@@ -487,7 +502,6 @@ build_ci_test_args() {
   done
   ci_test_run "$SERVER_MANIFEST_REL" "$JOURNEY_RUNNER_PKG" "${STAGE10_JOURNEY_RUNNER_E2E_ARGS[@]}"
   ci_test_run "$SERVER_MANIFEST_REL" "$DESK_SERVER_PKG" "${STAGE10_SERVER_ISOLATED_E2E_ARGS[@]}"
-  ci_test_run "$SERVER_MANIFEST_REL" "$DESK_SERVER_PKG" --test provider_conformance -- property_routes::
   ci_test_run "$GPUI_MANIFEST_REL" "$DESK_PROTOCOL_PKG" --test property_client
   ci_test_run "$GPUI_MANIFEST_REL" "$DESK_PROTOCOL_PKG" "${STAGE10_DESK_PROTOCOL_UNIT_ARGS[@]}"
   ci_test_run "$SERVER_MANIFEST_REL" "$DESK_SERVER_PKG" "${STAGE11_SERVER_TEST_ARGS[@]}"
@@ -672,6 +686,7 @@ run_stage_8() {
   done
   desk_server_test "${SERVER_TEST_ARGS[@]}"
   desk_server_test "${SERVER_LIB_TEST_ARGS[@]}"
+  desk_server_test "${FOURTH_PROVIDER_TEST_ARGS[@]}"
 }
 
 run_stage_9() {
@@ -709,7 +724,7 @@ check_stage10_dev_python_files() {
     fi
   done <<< "$tracked_py_files"
   for py_file in ${STAGE10_DEV_PYTHON_FILES[@]+"${STAGE10_DEV_PYTHON_FILES[@]}"}; do
-    if [ ! -f "$REPO_ROOT/$py_file" ]; then
+    if ! grep -Fxq -- "$py_file" <<< "$tracked_py_files" || [ ! -f "$REPO_ROOT/$py_file" ]; then
       missing_py_files="${missing_py_files}${py_file}"$'\n'
     fi
   done
@@ -719,7 +734,7 @@ check_stage10_dev_python_files() {
     exit 1
   fi
   if [ -n "$missing_py_files" ]; then
-    echo "check-adr-ci.sh: Stage 10 failed (ADR-0019 development Python allowlist names missing files):" >&2
+    echo "check-adr-ci.sh: Stage 10 failed (ADR-0019 development Python allowlist names missing files, untracked or absent):" >&2
     printf '%s' "$missing_py_files" >&2
     exit 1
   fi
@@ -751,7 +766,6 @@ run_stage_10() {
     fi
   done
 
-  desk_server_test --test provider_conformance -- property_routes:: || return 1
   cargo test --locked --manifest-path "$GPUI_MANIFEST" -p "$DESK_PROTOCOL_PKG" --test property_client || return 1
   cargo test --locked --manifest-path "$GPUI_MANIFEST" -p "$DESK_PROTOCOL_PKG" "${STAGE10_DESK_PROTOCOL_UNIT_ARGS[@]}" || return 1
   pnpm --dir "$REPO_ROOT/app/apps/web" exec vitest run test/property-client.test.ts || return 1

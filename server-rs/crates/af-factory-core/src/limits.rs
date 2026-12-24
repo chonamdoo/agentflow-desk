@@ -1,6 +1,7 @@
 use std::fmt;
 
-use serde::{Deserialize, Serialize};
+use serde::de::IgnoredAny;
+use serde::{Deserialize, Deserializer, Serialize};
 
 pub const DEFAULT_MAX_CONCURRENT_BUILDS: u32 = 1;
 pub const DEFAULT_MAX_OPEN_PRS: u32 = 2;
@@ -29,6 +30,31 @@ impl AutonomyMode {
     pub fn is_autonomous_factory(self) -> bool {
         matches!(self, Self::SoftwareFactory | Self::DarkFactory)
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
+pub struct PostMergeWatch {
+    pub enabled: bool,
+    pub environments: Vec<String>,
+    pub health_url: Option<String>,
+    pub migration_paths: Option<Vec<String>>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum StoredPostMergeWatch {
+    Known(PostMergeWatch),
+    Unreadable(IgnoredAny),
+}
+
+fn post_merge_watch_or_off<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<PostMergeWatch, D::Error> {
+    Ok(match StoredPostMergeWatch::deserialize(deserializer)? {
+        StoredPostMergeWatch::Known(watch) => watch,
+        StoredPostMergeWatch::Unreadable(_) => PostMergeWatch::default(),
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -62,6 +88,8 @@ pub struct FactoryLimits {
     pub auto_merge: bool,
     #[serde(default)]
     pub spec_approval: bool,
+    #[serde(default, deserialize_with = "post_merge_watch_or_off")]
+    pub post_merge_watch: PostMergeWatch,
 }
 
 impl Default for FactoryLimits {
@@ -81,6 +109,7 @@ impl Default for FactoryLimits {
             main_ci_watch_seconds: default_main_ci_watch_seconds(),
             auto_merge: false,
             spec_approval: false,
+            post_merge_watch: PostMergeWatch::default(),
         }
     }
 }

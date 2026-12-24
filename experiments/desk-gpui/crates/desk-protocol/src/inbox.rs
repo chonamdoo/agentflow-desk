@@ -239,7 +239,7 @@ pub enum RuntimeResponse {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DismissInboxResponse {
-    pub dismissed: u64,
+    pub updated: u64,
     #[serde(default)]
     pub ids: Vec<String>,
     #[serde(default)]
