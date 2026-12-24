@@ -11,7 +11,13 @@ struct Signals {
     claude: Vec<Value>,
 }
 
-fn print_lines(frames: &[Value]) -> String {
+pub(super) struct SignalScripts {
+    pub(super) acp: String,
+    pub(super) codex: String,
+    pub(super) claude: String,
+}
+
+pub(super) fn print_lines(frames: &[Value]) -> String {
     frames
         .iter()
         .map(|frame| {
@@ -22,7 +28,7 @@ fn print_lines(frames: &[Value]) -> String {
         .collect()
 }
 
-fn acp_update(update: &Value) -> Value {
+pub(super) fn acp_update(update: &Value) -> Value {
     json!({
         "jsonrpc": "2.0",
         "method": "session/update",
@@ -32,13 +38,26 @@ fn acp_update(update: &Value) -> Value {
 
 fn install_fake_cli(harness: &SandboxHarness, provider: SupportedProvider, signals: &Signals) {
     let acp_frames: Vec<Value> = signals.acp.iter().map(acp_update).collect();
-    let acp = print_lines(&acp_frames);
+    install_fake_cli_scripts(
+        harness,
+        provider,
+        &SignalScripts {
+            acp: print_lines(&acp_frames),
+            codex: print_lines(&signals.codex),
+            claude: print_lines(&signals.claude),
+        },
+    );
+}
+
+pub(super) fn install_fake_cli_scripts(
+    harness: &SandboxHarness,
+    provider: SupportedProvider,
+    SignalScripts { acp, codex, claude }: &SignalScripts,
+) {
     let acp_reply = print_lines(&[acp_update(&json!({
         "sessionUpdate": "agent_message_chunk",
         "content": { "type": "text", "text": "turn ok" },
     }))]);
-    let codex = print_lines(&signals.codex);
-    let claude = print_lines(&signals.claude);
     let script = format!(
         r#"#!/bin/sh
 set -eu
@@ -86,7 +105,7 @@ fn todo_items(snapshot: &Value) -> Vec<Value> {
         .collect()
 }
 
-fn answers(snapshot: &Value) -> Vec<String> {
+pub(super) fn answers(snapshot: &Value) -> Vec<String> {
     snapshot["items"]
         .as_array()
         .expect("snapshot items")

@@ -187,6 +187,8 @@ mod host_cli;
 mod incidents_c36_e2e;
 #[path = "../leader_ro_pm_e2e.rs"]
 mod leader_ro_pm_e2e;
+#[path = "../login_dirs_read_deny_e2e.rs"]
+mod login_dirs_read_deny_e2e;
 #[path = "../lsp_manager_ls1_e2e.rs"]
 mod lsp_manager_ls1_e2e;
 #[path = "../lsp_manager_ls3_e2e.rs"]
@@ -297,6 +299,8 @@ mod proc_profiles_hardening;
 mod progress_heartbeats_e2e;
 #[path = "../project_add_diagnostic.rs"]
 mod project_add_diagnostic;
+#[path = "../project_agent_ci_env_e2e.rs"]
+mod project_agent_ci_env_e2e;
 #[path = "../project_brief_mcp_e2e.rs"]
 mod project_brief_mcp_e2e;
 #[path = "../project_materials_e2e.rs"]
@@ -367,6 +371,8 @@ mod schedule_calendar;
 mod security_fs_cors_repairing;
 #[path = "../session_chat_runner.rs"]
 mod session_chat_runner;
+#[path = "../session_delete_e2e.rs"]
+mod session_delete_e2e;
 #[path = "../session_role_policy_e2e.rs"]
 mod session_role_policy_e2e;
 #[path = "../session_tool_approval_e2e.rs"]

@@ -152,9 +152,27 @@ pub(crate) enum SessionMcpScope {
     WorkItems,
     Report,
     WorkItemsAndReport,
+    WorkTask,
 }
 
 impl SessionMcpScope {
+    pub(crate) async fn for_session(
+        db: &Arc<DeskDb>,
+        data_dir: &Path,
+        session_id: &str,
+        work_items: bool,
+        unattended: bool,
+    ) -> Option<Self> {
+        if crate::capability::pm_work_tasks_enabled_for_data_dir(Some(data_dir)) {
+            let sid = session_id.to_string();
+            let task = run_db(db, move |db| db.pm_work_task_for_session(&sid)).await;
+            if task.ok().flatten().is_some() {
+                return Some(Self::WorkTask);
+            }
+        }
+        Self::resolve(work_items, unattended)
+    }
+
     pub(crate) fn resolve(work_items: bool, unattended: bool) -> Option<Self> {
         match (
             work_items,
@@ -168,9 +186,14 @@ impl SessionMcpScope {
     }
 
     pub(crate) fn from_role(role: &str) -> Option<Self> {
-        [Self::WorkItems, Self::Report, Self::WorkItemsAndReport]
-            .into_iter()
-            .find(|scope| role.eq_ignore_ascii_case(scope.role()))
+        [
+            Self::WorkItems,
+            Self::Report,
+            Self::WorkItemsAndReport,
+            Self::WorkTask,
+        ]
+        .into_iter()
+        .find(|scope| role.eq_ignore_ascii_case(scope.role()))
     }
 
     fn role(self) -> &'static str {
@@ -178,14 +201,15 @@ impl SessionMcpScope {
             Self::WorkItems => MCP_ROLE_SESSION_WORK_ITEMS,
             Self::Report => "session_harness_report",
             Self::WorkItemsAndReport => "session_work_items_and_report",
+            Self::WorkTask => "session_work_task",
         }
     }
 
     pub(crate) fn tools(self) -> Vec<&'static str> {
-        let mut names = if self == Self::Report {
-            Vec::new()
-        } else {
-            SESSION_WORK_ITEMS_MCP_TOOLS.to_vec()
+        let mut names = match self {
+            Self::Report => Vec::new(),
+            Self::WorkTask => crate::orchestration::pm_work_tools::WORK_TASK_TOOLS.to_vec(),
+            Self::WorkItems | Self::WorkItemsAndReport => SESSION_WORK_ITEMS_MCP_TOOLS.to_vec(),
         };
         if self != Self::WorkItems && !crate::mcp_schema_compat::is_class_b_off() {
             names.push(crate::self_improvement::REPORT_HARNESS_ISSUE);
@@ -221,7 +245,9 @@ pub(crate) async fn maybe_prepare_session_work_items_mcp(
             .ok()?;
             (server.url.clone(), "afdesk_harness", Some(server))
         }
-        SessionMcpScope::WorkItems | SessionMcpScope::WorkItemsAndReport => {
+        SessionMcpScope::WorkItems
+        | SessionMcpScope::WorkItemsAndReport
+        | SessionMcpScope::WorkTask => {
             let endpoint = state.local_mcp_endpoint()?;
             let url = endpoint.trim();
             if url.is_empty() {

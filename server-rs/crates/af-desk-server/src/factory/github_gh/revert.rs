@@ -11,11 +11,11 @@ use crate::factory::revert_port::{Commit, DraftRevert, PrLink, PullRequest, Reve
 const PAGE_SIZE: usize = 100;
 const MAX_PAGES: usize = 100;
 
-fn unreadable(what: &str) -> PortError {
+pub(super) fn unreadable(what: &str) -> PortError {
     PortError::ParseError(format!("gh returned an unreadable {what}"))
 }
 
-fn text(value: &Value, what: &str) -> Result<String, PortError> {
+pub(super) fn text(value: &Value, what: &str) -> Result<String, PortError> {
     value
         .as_str()
         .filter(|text| !text.is_empty())
@@ -34,7 +34,7 @@ fn commit_sha(value: &Value) -> Result<String, PortError> {
     text(value, "commit id").and_then(checked_sha)
 }
 
-fn checked_sha(sha: String) -> Result<String, PortError> {
+pub(super) fn checked_sha(sha: String) -> Result<String, PortError> {
     if is_valid_commit_sha(&sha) {
         Ok(sha)
     } else {
@@ -137,10 +137,11 @@ fn tree_listing(raw: &Value) -> Result<TreeListing, PortError> {
 }
 
 impl GhCli {
-    async fn api_rows(&self, path: &str, label: &str) -> Result<Vec<Value>, PortError> {
+    pub(super) async fn api_rows(&self, path: &str, label: &str) -> Result<Vec<Value>, PortError> {
+        let joint = if path.contains('?') { '&' } else { '?' };
         let mut rows = Vec::new();
         for page in 1..=MAX_PAGES {
-            let path = format!("{path}?per_page={PAGE_SIZE}&page={page}");
+            let path = format!("{path}{joint}per_page={PAGE_SIZE}&page={page}");
             let raw = self.run_gh_json(&["api", &path], label).await?;
             let found = raw.as_array().ok_or_else(|| unreadable(label))?;
             rows.extend(found.iter().cloned());

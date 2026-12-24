@@ -38,6 +38,8 @@ pub(crate) struct EnrichedRateLimitWindow {
     pub auth_generation: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub observation_source: Option<RateLimitObservationSource>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_scope: Option<String>,
 }
 
 pub(crate) fn parse_observation_source(raw: &str) -> Option<RateLimitObservationSource> {
@@ -185,7 +187,13 @@ pub(crate) fn enrich_windows(
         .into_iter()
         .map(|window| {
             let entry = window_meta_lookup(meta, &window);
+            let model_scope = af_protocol::providers::provider_window_model_scope(
+                &window.provider,
+                &window.window_id,
+            )
+            .map(ToString::to_string);
             EnrichedRateLimitWindow {
+                model_scope,
                 window,
                 auth_generation: entry.map(|m| m.auth_generation),
                 observation_source: entry.map(|m| m.observation_source),
@@ -1148,5 +1156,30 @@ mod tests {
         assert_eq!(synth_only.status, "limited");
         assert_eq!(synth_only.state, "limited");
         assert_eq!(synth_only.primary_data_source, None);
+    }
+
+    #[test]
+    fn usage_windows_say_which_model_a_limit_blocks() {
+        let observed = "2026-12-06T11:50:00Z";
+        let window = |provider: &str, window_id: &str| RateLimitWindowRecord {
+            provider: provider.to_string(),
+            ..mk(window_id, "limited", None, None, None, observed, false)
+        };
+        let sent = |provider: &str, window_id: &str| {
+            let enriched = enrich_windows(vec![window(provider, window_id)], &HashMap::new());
+            serde_json::to_value(&enriched[0]).expect("serialize")
+        };
+        assert_eq!(sent("claude", "seven_day_haiku")["modelScope"], "haiku");
+        assert_eq!(sent("newcli", "model:alpha")["modelScope"], "alpha");
+        for (provider, window_id) in [
+            ("claude", "weekly"),
+            ("codex", "seven_day_haiku"),
+            ("newcli", "5h-opus"),
+        ] {
+            assert!(
+                sent(provider, window_id).get("modelScope").is_none(),
+                "{provider} {window_id}"
+            );
+        }
     }
 }

@@ -210,6 +210,10 @@ impl Registry {
         &self.storage
     }
 
+    pub fn stored_id<'a>(&'a self, id: &'a str) -> &'a str {
+        self.storage.get(id).map_or(id, String::as_str)
+    }
+
     pub fn storage_id(&self, id: &mut String) {
         if let Some(stored) = self.storage.get(id) {
             id.clone_from(stored);
@@ -219,6 +223,22 @@ impl Registry {
     pub fn public_id(&self, id: &mut String) {
         if let Some(public) = self.public.get(id) {
             id.clone_from(public);
+        }
+    }
+
+    pub fn public_ids<'a>(&self, ids: impl Iterator<Item = &'a mut String>) {
+        let ids: Vec<_> = ids.collect();
+        let shown: HashSet<String> = ids
+            .iter()
+            .filter(|id| self.storage.contains_key(id.as_str()))
+            .map(|id| id.to_string())
+            .collect();
+        for id in ids {
+            if let Some(public) = self.public.get(id.as_str())
+                && !shown.contains(public)
+            {
+                id.clone_from(public);
+            }
         }
     }
 
@@ -338,6 +358,22 @@ mod tests {
         ));
         assert_eq!(db.get_project("first").unwrap().path, "/first");
         assert_eq!(db.get_project("second").unwrap().path, "/second");
+    }
+
+    #[test]
+    fn a_list_that_already_shows_the_registered_id_keeps_the_stored_one_apart() {
+        let registry = Registry {
+            public: HashMap::from([("stored".to_string(), "registered".to_string())]),
+            storage: HashMap::from([("registered".to_string(), "stored".to_string())]),
+            ..Registry::default()
+        };
+        let shown = |ids: &[&str]| {
+            let mut ids: Vec<String> = ids.iter().map(|id| id.to_string()).collect();
+            registry.public_ids(ids.iter_mut());
+            ids
+        };
+        assert_eq!(shown(&["stored", "other"]), ["registered", "other"]);
+        assert_eq!(shown(&["stored", "registered"]), ["stored", "registered"]);
     }
 
     #[test]
