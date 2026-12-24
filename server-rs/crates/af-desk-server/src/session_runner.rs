@@ -9026,8 +9026,13 @@ pub fn spawn_session_turn_with_provenance(
             let sid = session.id.clone();
             let tid = thread_id.clone();
             let trid = turn_id.clone();
+            let message = json!({ "text": &prompt });
             let started = run_db(&db, move |d| {
-                let started = d.start_queued_session_turn(&sid, &tid, &trid)?;
+                let started = if calls_a_bot(d, &message)? {
+                    d.start_queued_bot_call(&sid, &tid, &trid)?
+                } else {
+                    d.start_queued_session_turn(&sid, &tid, &trid)?
+                };
                 crate::policy_shadow::take_queued_turn_provenance_db(d, &sid, &trid);
                 Ok(started)
             })

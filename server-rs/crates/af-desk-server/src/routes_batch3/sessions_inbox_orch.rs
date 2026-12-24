@@ -1079,6 +1079,9 @@ async fn dispatch_session_turn_action_locked(
         } else {
             None
         };
+        let calls_bot = !is_control
+            && selection.is_some()
+            && crate::session_runner::calls_a_bot(db, &body)?;
         let models = (selection.as_ref(), &effort_patch);
         let turn_append_res = if !is_control
             && (pending.has_uploads() || extract_prompt_text(&body).is_some())
@@ -1096,7 +1099,12 @@ async fn dispatch_session_turn_action_locked(
                 &act,
                 &body,
                 models,
-                (role_guard.as_ref(), &prior, Some(&mut || pending.publish())),
+                (
+                    role_guard.as_ref(),
+                    &prior,
+                    Some(&mut || pending.publish()),
+                    calls_bot,
+                ),
                 origin,
             )
         } else {
@@ -1126,8 +1134,8 @@ async fn dispatch_session_turn_action_locked(
         if !is_control
             && !is_duplicate
             && val["status"] == "running"
+            && !calls_bot
             && let Some(picked) = selection.as_ref().filter(|s| s.picks_host_login())
-            && matches!(crate::session_runner::calls_a_bot(db, &body), Ok(false))
         {
             let _ = db.use_picked_host_login(&sid_c, &picked.provider);
         }

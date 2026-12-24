@@ -930,7 +930,7 @@ fn prior_flag_narrowing_commits_only_when_the_append_adds_a_turn() {
             "messages",
             body,
             (None, &TurnEffortPatch::Unchanged),
-            (None, &prior, None),
+            (None, &prior, None, false),
             TurnOrigin::Owner,
         )
     };
@@ -994,7 +994,7 @@ fn prior_flag_narrowing_is_left_unchanged_by_invalid_when_busy_and_rolled_back_w
             "messages",
             &body,
             (None, &TurnEffortPatch::Unchanged),
-            (None, &prior, None),
+            (None, &prior, None, false),
             TurnOrigin::Owner,
         )
     };
