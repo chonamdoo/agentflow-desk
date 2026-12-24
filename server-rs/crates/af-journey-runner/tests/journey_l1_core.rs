@@ -1692,7 +1692,8 @@ async fn negative_controls_fail_shrink_persist_minimal_counterexample_and_replay
                 .await
         }
     })
-    .await;
+    .await
+    .expect("shrink");
     assert_eq!(apr_shrunk.minimal.len(), 1);
     assert!(matches!(
         apr_shrunk.minimal[0],
@@ -1877,7 +1878,8 @@ async fn negative_controls_fail_shrink_persist_minimal_counterexample_and_replay
                         .await
                     }
                 })
-                .await;
+                .await
+                .expect("shrink");
                 assert_eq!(shrunk.original.len(), full_sequence.len());
                 assert!(
                     shrunk.minimal.len() <= max_minimal_len,
@@ -2352,7 +2354,8 @@ async fn real_distinct_server_binary_and_flaky_repeat_consistency_controls() {
             .await
         }
     })
-    .await;
+    .await
+    .expect("shrink");
     assert_eq!(shrunk.minimal.len(), 1);
 
     let cfg = GeneratorConfig {
@@ -3223,7 +3226,8 @@ async fn state_model_cli_enforces_fail_closed_hmac_signing_and_zero_secret_expos
                 .await
         }
     })
-    .await;
+    .await
+    .expect("shrink");
     let provenance = ExecutionProvenance {
         authority: EvidenceAuthority::ClassARunner,
         client_kind: ClientExecutionKind::ServerApiContractOnly,

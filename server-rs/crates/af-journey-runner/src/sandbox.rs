@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt::Display;
+use std::fmt::{Display, Formatter};
 use std::fs::{self, File};
 use std::net::SocketAddr;
 use std::os::unix::fs::{PermissionsExt, symlink};
@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::process::{Child, Command};
+use tokio::sync::Mutex;
 use tokio::time::{Instant, sleep, timeout};
 use url::{Host, Url};
 
@@ -60,6 +61,118 @@ pub enum SandboxError {
     InvalidUrl(String),
     UnsupportedScheme(String),
     NonLoopbackHost(String),
+    InvalidRequest(String),
+    Connection(Box<ConnectionFailure>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectionStage {
+    Connect,
+    Handshake,
+    Send,
+    Body,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectionFailure {
+    pub stage: ConnectionStage,
+    pub url: String,
+    pub cause: String,
+    pub server: Option<ServerProcess>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerProcess {
+    pub state: ServerState,
+    pub stderr_tail: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ServerState {
+    Running,
+    Exited(String),
+    Unknown(String),
+}
+
+impl Display for SandboxError {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidUrl(url) => write!(f, "invalid url: {}", mask_secrets(url, &[])),
+            Self::UnsupportedScheme(scheme) => write!(f, "unsupported url scheme: {scheme}"),
+            Self::NonLoopbackHost(host) => write!(f, "non-loopback host: {host}"),
+            Self::InvalidRequest(cause) => write!(f, "invalid request: {cause}"),
+            Self::Connection(failure) => Display::fmt(failure, f),
+        }
+    }
+}
+
+impl Display for ConnectionFailure {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        let stage = match self.stage {
+            ConnectionStage::Connect => "connect",
+            ConnectionStage::Handshake => "handshake",
+            ConnectionStage::Send => "send",
+            ConnectionStage::Body => "body",
+        };
+        write!(
+            f,
+            "connection failed at {stage} for {}: {}",
+            self.url, self.cause
+        )?;
+        let Some(server) = &self.server else {
+            return Ok(());
+        };
+        match &server.state {
+            ServerState::Running => f.write_str("; server process still running")?,
+            ServerState::Exited(status) => write!(f, "; server process exited ({status})")?,
+            ServerState::Unknown(cause) => write!(f, "; server process state unknown: {cause}")?,
+        }
+        write!(f, "; server stderr tail:\n{}", server.stderr_tail)
+    }
+}
+
+const STDERR_READ_BYTES: usize = 64 * 1024;
+const STDERR_TAIL_CHARS: usize = 2000;
+const EXIT_STATUS_WAIT: Duration = Duration::from_millis(200);
+
+fn mask_secrets(text: &str, known: &[&str]) -> String {
+    let mut out = text.to_owned();
+    for secret in known.iter().chain(&[SANDBOX_TOKEN]) {
+        let value = secret.split_once('=').map(|(_, value)| value);
+        for part in [Some(*secret), value].into_iter().flatten() {
+            if !part.is_empty() {
+                out = out.replace(part, "[masked]");
+            }
+        }
+    }
+    af_redact::redact_sensitive_text_untruncated(&out)
+}
+
+fn stderr_tail(path: &Path, known: &[&str]) -> String {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) => return format!("<stderr unreadable: {e}>"),
+    };
+    let start = bytes.len().saturating_sub(STDERR_READ_BYTES);
+    let mut window = &bytes[start..];
+    if start > 0 {
+        let cut = window.iter().position(|b| *b == b'\n');
+        window = cut.map_or(&[][..], |at| &window[at + 1..]);
+    }
+    let masked = mask_secrets(&String::from_utf8_lossy(window), known);
+    let skip = masked.chars().count().saturating_sub(STDERR_TAIL_CHARS);
+    masked.chars().skip(skip).collect()
+}
+
+fn cause_chain(e: &dyn std::error::Error) -> String {
+    let mut out = e.to_string();
+    let mut next = e.source();
+    while let Some(source) = next {
+        out.push_str(": ");
+        out.push_str(&source.to_string());
+        next = source.source();
+    }
+    out
 }
 
 #[derive(Debug, Clone, Default)]
@@ -339,21 +452,29 @@ pub async fn loopback_http_with_cookie(
     let u = validate_loopback_url(raw_url)?;
     let host = u.host_str().unwrap_or("127.0.0.1");
     let port = u.port_or_known_default().unwrap_or(80);
-    let err = || SandboxError::InvalidUrl(raw_url.into());
+    let known: Vec<&str> = [auth_token, cookie].into_iter().flatten().collect();
+    let failed = |stage: ConnectionStage, e: &dyn std::error::Error| {
+        SandboxError::Connection(Box::new(ConnectionFailure {
+            stage,
+            url: mask_secrets(raw_url, &known),
+            cause: mask_secrets(&cause_chain(e), &known),
+            server: None,
+        }))
+    };
     let sock = match u.host() {
         Some(Host::Ipv4(ip)) => TcpStream::connect(SocketAddr::from((ip, port)))
             .await
-            .map_err(|_| err())?,
+            .map_err(|e| failed(ConnectionStage::Connect, &e))?,
         Some(Host::Ipv6(ip)) => TcpStream::connect(SocketAddr::from((ip, port)))
             .await
-            .map_err(|_| err())?,
+            .map_err(|e| failed(ConnectionStage::Connect, &e))?,
         Some(Host::Domain(_)) => TcpStream::connect(("localhost", port))
             .await
-            .map_err(|_| err())?,
-        None => return Err(err()),
+            .map_err(|e| failed(ConnectionStage::Connect, &e))?,
+        None => return Err(SandboxError::InvalidUrl(raw_url.into())),
     };
     let hs = hyper::client::conn::http1::handshake(TokioIo::new(sock)).await;
-    let (mut tx, conn) = hs.map_err(|_| err())?;
+    let (mut tx, conn) = hs.map_err(|e| failed(ConnectionStage::Handshake, &e))?;
     tokio::spawn(async move {
         let _ = conn.await;
     });
@@ -374,8 +495,13 @@ pub async fn loopback_http_with_cookie(
     if let Some(ck) = cookie {
         b = b.header("cookie", ck);
     }
-    let req = b.body(Full::new(Bytes::from(raw))).map_err(|_| err())?;
-    let res = tx.send_request(req).await.map_err(|_| err())?;
+    let req = b
+        .body(Full::new(Bytes::from(raw)))
+        .map_err(|e| SandboxError::InvalidRequest(mask_secrets(&e.to_string(), &known)))?;
+    let res = tx
+        .send_request(req)
+        .await
+        .map_err(|e| failed(ConnectionStage::Send, &e))?;
     let st = res.status();
     let set_cookie = res
         .headers()
@@ -388,7 +514,7 @@ pub async fn loopback_http_with_cookie(
         .into_body()
         .collect()
         .await
-        .map_err(|_| err())?
+        .map_err(|e| failed(ConnectionStage::Body, &e))?
         .to_bytes();
     let val = serde_json::from_slice(&bytes)
         .unwrap_or_else(|_| json!({"raw": String::from_utf8_lossy(&bytes)}));
@@ -587,7 +713,7 @@ async fn spawn_server_process(
         Ok(Ok(pair)) => pair,
         other => {
             let _ = child.kill().await;
-            let err = fs::read_to_string(&stderr_path).unwrap_or_default();
+            let err = stderr_tail(&stderr_path, &[]);
             return Err(format!("server start failed ({other:?}): {err}"));
         }
     };
@@ -613,7 +739,7 @@ pub struct OutOfProcessSandbox {
     pub staged_skills: BTreeMap<String, StagedSkillInfo>,
     cfg: SandboxLaunchConfig,
     seq: u64,
-    child: Option<Child>,
+    child: Option<Mutex<Child>>,
     _root_guard: TempRootGuard,
 }
 
@@ -860,13 +986,13 @@ impl OutOfProcessSandbox {
             staged_skills,
             cfg,
             seq,
-            child: Some(child),
+            child: Some(Mutex::new(child)),
             _root_guard: guard,
         })
     }
 
     pub async fn stop_server(&mut self) {
-        if let Some(mut c) = self.child.take() {
+        if let Some(mut c) = self.child.take().map(Mutex::into_inner) {
             if let Some(pid) = c.id().filter(|&pid| pid > 1) {
                 let _ = Command::new(self.path("bin/kill"))
                     .args(["-TERM", &pid.to_string()])
@@ -888,7 +1014,7 @@ impl OutOfProcessSandbox {
         self.seq = next_seq;
         self.port = port;
         self.base_url = base_url;
-        self.child = Some(child);
+        self.child = Some(Mutex::new(child));
         Ok(())
     }
 
@@ -920,7 +1046,8 @@ impl OutOfProcessSandbox {
         body: Option<Value>,
         with_auth: bool,
     ) -> Result<(StatusCode, Value), SandboxError> {
-        loopback_http(method, raw_url, with_auth.then_some(SANDBOX_TOKEN), body).await
+        let res = loopback_http(method, raw_url, with_auth.then_some(SANDBOX_TOKEN), body).await;
+        self.with_server_state(raw_url, &[], res).await
     }
 
     pub async fn request_url_with_cookie(
@@ -930,7 +1057,35 @@ impl OutOfProcessSandbox {
         cookie: Option<&str>,
         body: Option<Value>,
     ) -> Result<(StatusCode, Option<String>, Value), SandboxError> {
-        loopback_http_with_cookie(method, raw_url, None, cookie, body).await
+        let res = loopback_http_with_cookie(method, raw_url, None, cookie, body).await;
+        let known: Vec<&str> = cookie.into_iter().collect();
+        self.with_server_state(raw_url, &known, res).await
+    }
+
+    async fn with_server_state<T>(
+        &self,
+        raw_url: &str,
+        known: &[&str],
+        res: Result<T, SandboxError>,
+    ) -> Result<T, SandboxError> {
+        let mut failure = match res {
+            Err(SandboxError::Connection(failure)) => failure,
+            other => return other,
+        };
+        let own_server = validate_loopback_url(raw_url)
+            .is_ok_and(|u| u.port_or_known_default() == Some(self.port));
+        if own_server && let Some(child) = &self.child {
+            let state = match timeout(EXIT_STATUS_WAIT, child.lock().await.wait()).await {
+                Ok(Ok(status)) => ServerState::Exited(status.to_string()),
+                Ok(Err(e)) => ServerState::Unknown(e.to_string()),
+                Err(_) => ServerState::Running,
+            };
+            failure.server = Some(ServerProcess {
+                state,
+                stderr_tail: stderr_tail(&self.path("server.stderr"), known),
+            });
+        }
+        Err(SandboxError::Connection(failure))
     }
 
     pub async fn request(
@@ -951,9 +1106,10 @@ impl OutOfProcessSandbox {
         body: Option<Value>,
     ) -> Result<(StatusCode, Value), String> {
         let url = format!("{}{path}", self.base_url);
-        loopback_http(method, &url, Some(token), body)
+        let res = loopback_http(method, &url, Some(token), body).await;
+        self.with_server_state(&url, &[token], res)
             .await
-            .map_err(|e| format!("req {path}: {e:?}"))
+            .map_err(|e| format!("req {path}: {e}"))
     }
 
     pub async fn provision_mobile_token(&self, scope: &str) -> Result<String, String> {
@@ -974,7 +1130,7 @@ impl OutOfProcessSandbox {
             .filter(|c| !c.is_empty())
             .ok_or_else(|| format!("mobile-pair ({scope}) missing code: {pair_body}"))?;
         let exchange_url = format!("{}/api/auth/pair/exchange", self.base_url);
-        let (ex_st, ex_body) = loopback_http(
+        let exchange = loopback_http(
             Method::POST,
             &exchange_url,
             None,
@@ -985,8 +1141,11 @@ impl OutOfProcessSandbox {
                 "platform": "ios",
             })),
         )
-        .await
-        .map_err(|e| format!("pair exchange ({scope}): {e:?}"))?;
+        .await;
+        let (ex_st, ex_body) = self
+            .with_server_state(&exchange_url, &[code], exchange)
+            .await
+            .map_err(|e| format!("pair exchange ({scope}): {e}"))?;
         if ex_st != StatusCode::OK {
             return Err(format!("pair exchange ({scope}) failed: {ex_st} {ex_body}"));
         }
@@ -1264,7 +1423,7 @@ impl OutOfProcessSandbox {
     }
 
     pub async fn shutdown(mut self) {
-        if let Some(mut c) = self.child.take() {
+        if let Some(mut c) = self.child.take().map(Mutex::into_inner) {
             if let Some(pid) = c.id().filter(|&pid| pid > 1) {
                 let _ = Command::new(self.path("bin/kill"))
                     .args(["-TERM", &pid.to_string()])
@@ -1281,7 +1440,7 @@ impl OutOfProcessSandbox {
 
 impl Drop for OutOfProcessSandbox {
     fn drop(&mut self) {
-        if let Some(mut c) = self.child.take() {
+        if let Some(mut c) = self.child.take().map(Mutex::into_inner) {
             if let Some(pid) = c.id().filter(|&pid| pid > 1) {
                 let _ = std::process::Command::new(self.path("bin/kill"))
                     .args(["-TERM", &pid.to_string()])
@@ -2245,6 +2404,127 @@ mod tests {
             .await
             .expect_err("closed port must fail");
         assert!(matches!(err_conn, CheckError::Harness(_)), "{err_conn:?}");
+    }
+
+    fn sandbox_around(child: Child, root: PathBuf, port: u16) -> OutOfProcessSandbox {
+        OutOfProcessSandbox {
+            root: root.clone(),
+            base_url: format!("http://127.0.0.1:{port}"),
+            port,
+            repos: BTreeMap::new(),
+            staged_skills: BTreeMap::new(),
+            cfg: SandboxLaunchConfig::default(),
+            seq: 0,
+            child: Some(Mutex::new(child)),
+            _root_guard: TempRootGuard(root),
+        }
+    }
+
+    fn fake_server(label: &str, stderr: &str) -> (PathBuf, Child) {
+        let root = std::env::temp_dir().join(format!("af-sb-{label}-{}", std::process::id()));
+        fs::create_dir_all(&root).expect("mkdir");
+        fs::write(root.join("server.stderr"), stderr).expect("stderr");
+        let child = Command::new("/bin/sh")
+            .args(["-c", "exec sleep 30"])
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn");
+        (root, child)
+    }
+
+    fn connection_failure(message: Result<(StatusCode, Value), SandboxError>) -> ConnectionFailure {
+        match message {
+            Err(SandboxError::Connection(failure)) => *failure,
+            other => panic!("expected a connection failure, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_server_killed_mid_run_is_reported_with_exit_status_and_stderr() {
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = closed.local_addr().expect("addr").port();
+        drop(closed);
+        let (root, mut child) = fake_server("killed", "thread main panicked at boom\n");
+        child.start_kill().expect("kill");
+        let sb = sandbox_around(child, root, port);
+        let url = format!("{}/api/health", sb.base_url);
+
+        let failure = connection_failure(sb.request_url(Method::GET, &url, None, true).await);
+
+        assert_eq!(failure.stage, ConnectionStage::Connect);
+        let server = failure.server.clone().expect("server state");
+        assert!(
+            matches!(server.state, ServerState::Exited(ref status) if status.contains('9')),
+            "{server:?}"
+        );
+        assert!(
+            server.stderr_tail.contains("panicked at boom"),
+            "{server:?}"
+        );
+        let text = sb
+            .request(Method::GET, "/api/health", None)
+            .await
+            .expect_err("dead server");
+        assert!(text.contains("at connect"), "{text}");
+        assert!(text.contains("server process exited"), "{text}");
+        assert!(!text.contains("InvalidUrl"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn a_dropped_connection_from_a_live_server_names_the_stage() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let srv = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut buf).await;
+            }
+        });
+        let (root, child) = fake_server("dropped", "still here\n");
+        let sb = sandbox_around(child, root, port);
+        let url = format!("{}/api/health", sb.base_url);
+
+        let failure = connection_failure(sb.request_url(Method::GET, &url, None, false).await);
+        let _ = srv.await;
+
+        assert_eq!(failure.stage, ConnectionStage::Send);
+        let server = failure.server.expect("server state");
+        assert_eq!(server.state, ServerState::Running);
+    }
+
+    #[tokio::test]
+    async fn secrets_in_server_stderr_are_masked() {
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = closed.local_addr().expect("addr").port();
+        drop(closed);
+        let stderr = format!(
+            "Authorization: Bearer opaque-bearer-value-7f3a9c\nCookie: af_session=opaque-cookie-value-51bd\ninstall token {SANDBOX_TOKEN}\nrequest token opaque-request-value-c204\nlast line\n"
+        );
+        let (root, mut child) = fake_server("masked", &stderr);
+        child.start_kill().expect("kill");
+        let sb = sandbox_around(child, root, port);
+
+        let text = sb
+            .request_with_token(
+                Method::GET,
+                "/api/health",
+                "opaque-request-value-c204",
+                None,
+            )
+            .await
+            .expect_err("dead server");
+
+        assert!(text.contains("last line"), "{text}");
+        for secret in [
+            "opaque-bearer-value-7f3a9c",
+            "opaque-cookie-value-51bd",
+            SANDBOX_TOKEN,
+            "opaque-request-value-c204",
+        ] {
+            assert!(!text.contains(secret), "{secret} leaked: {text}");
+        }
     }
 
     #[test]

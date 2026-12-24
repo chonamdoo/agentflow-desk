@@ -1427,10 +1427,15 @@ impl ShrinkerState {
         }
     }
 
-    fn observe(&mut self, candidate: Vec<JourneyCommand>, outcome: RunOutcome) {
+    fn observe(
+        &mut self,
+        candidate: Vec<JourneyCommand>,
+        outcome: RunOutcome,
+    ) -> Result<(), String> {
         let matched = match outcome {
             RunOutcome::Mismatch(rep) if rep.signature() == self.initial_signature => Some(*rep),
-            _ => None,
+            RunOutcome::Mismatch(_) | RunOutcome::Pass { .. } => None,
+            RunOutcome::HarnessError(error) => return Err(error),
         };
         match self.phase {
             ShrinkPhase::PrefixCut => {
@@ -1467,6 +1472,7 @@ impl ShrinkerState {
             }
             ShrinkPhase::Done => {}
         }
+        Ok(())
     }
 
     fn finish(self) -> ShrinkResult {
@@ -1484,7 +1490,7 @@ pub async fn shrink_sequence<F, Fut>(
     original: &[JourneyCommand],
     initial_mismatch: MismatchReport,
     mut eval: F,
-) -> ShrinkResult
+) -> Result<ShrinkResult, String>
 where
     F: FnMut(Vec<JourneyCommand>) -> Fut,
     Fut: std::future::Future<Output = RunOutcome>,
@@ -1492,25 +1498,25 @@ where
     let mut state = ShrinkerState::new(original, initial_mismatch);
     while let Some(cand) = state.next_candidate() {
         let outcome = eval(cand.clone()).await;
-        state.observe(cand, outcome);
+        state.observe(cand, outcome)?;
     }
-    state.finish()
+    Ok(state.finish())
 }
 
 pub fn shrink_sequence_sync<F>(
     original: &[JourneyCommand],
     initial_mismatch: MismatchReport,
     mut eval: F,
-) -> ShrinkResult
+) -> Result<ShrinkResult, String>
 where
     F: FnMut(&[JourneyCommand]) -> RunOutcome,
 {
     let mut state = ShrinkerState::new(original, initial_mismatch);
     while let Some(cand) = state.next_candidate() {
         let outcome = eval(&cand);
-        state.observe(cand, outcome);
+        state.observe(cand, outcome)?;
     }
-    state.finish()
+    Ok(state.finish())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -5835,7 +5841,13 @@ pub async fn execute_and_shrink_real_server_with_key(
                     .await
                 }
             })
-            .await;
+            .await
+            .map_err(|err| {
+                StateModelError::harness(
+                    "HARNESS_EXECUTION_ERROR",
+                    redact_text_with_key(&err, Some(key)),
+                )
+            })?;
             let provenance = ExecutionProvenance {
                 authority: EvidenceAuthority::ClassARunner,
                 client_kind: ClientExecutionKind::ServerApiContractOnly,
@@ -6113,6 +6125,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_setup_error_during_shrinking_stops_with_the_real_text() {
+        let cmds = vec![
+            JourneyCommand::UpdateTone {
+                preset: "concise".into(),
+                actor: ModelActor::Owner,
+            },
+            JourneyCommand::CheckRestartPersistence,
+        ];
+        let initial = MismatchReport {
+            step_index: 1,
+            code: "INJECTED".into(),
+            message: "injected mismatch".into(),
+            server_version: "test".into(),
+            accessibility_elements: vec![],
+            server_result: json!({"status": 201}),
+            restart_result: None,
+            side_effects: SideEffectCounts::default(),
+            trace: vec![],
+        };
+        let setup_error = "server start failed: injected setup error";
+        let mut sync_runs = 0usize;
+        let sync_err = shrink_sequence_sync(&cmds, initial.clone(), |_| {
+            sync_runs += 1;
+            RunOutcome::HarnessError(setup_error.into())
+        })
+        .expect_err("a setup error is not a shrink answer");
+        let async_err = shrink_sequence(&cmds, initial, |_| async move {
+            RunOutcome::HarnessError(setup_error.into())
+        })
+        .await
+        .expect_err("a setup error is not a shrink answer");
+
+        assert_eq!(sync_err, setup_error);
+        assert_eq!(async_err, setup_error);
+        assert_eq!(sync_runs, 1);
+    }
+
+    #[tokio::test]
     async fn sync_and_async_shrink_share_exact_signature_filter_and_reject_drifted_failures() {
         let cmds = vec![
             JourneyCommand::CreateBot {
@@ -6208,8 +6258,10 @@ mod tests {
         let RunOutcome::Mismatch(initial) = eval(&cmds) else {
             panic!("expected initial mismatch");
         };
-        let sync_res = shrink_sequence_sync(&cmds, (*initial).clone(), eval);
-        let async_res = shrink_sequence(&cmds, *initial, |cand| async move { eval(&cand) }).await;
+        let sync_res = shrink_sequence_sync(&cmds, (*initial).clone(), eval).expect("sync shrink");
+        let async_res = shrink_sequence(&cmds, *initial, |cand| async move { eval(&cand) })
+            .await
+            .expect("async shrink");
         assert_eq!(sync_res.minimal, async_res.minimal);
         assert_eq!(sync_res.shrink_attempts, async_res.shrink_attempts);
         assert_eq!(sync_res.minimal.len(), 2);

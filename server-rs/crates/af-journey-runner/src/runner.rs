@@ -1342,7 +1342,7 @@ pub async fn run_journey_t0_classified(
                         let (st, new_ck, resp) = sb
                             .request_url_with_cookie(m.clone(), &path, ck, body.clone())
                             .await
-                            .map_err(|e| JourneyError::Harness(format!("{}: {e:?}", step.id)))?;
+                            .map_err(|e| JourneyError::Harness(format!("{}: {e}", step.id)))?;
                         if let Some(c) = new_ck {
                             site_cookies.insert(origin, c);
                         }
