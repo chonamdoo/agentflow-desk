@@ -23,7 +23,7 @@ case " $* " in
 esac
 `;
 
-async function startWithPm(page: Page) {
+async function startWith(page: Page, role: "pm" | "agent" = "pm") {
   const server: E2eServer = await startE2eServer({
     pinPath: true,
     env: (base, env) => {
@@ -52,24 +52,24 @@ async function startWithPm(page: Page) {
   const { project } = await api("POST", "/projects", {
     source: { type: "local", path: server.repo },
   });
-  const { session: pm } = await api("POST", "/sessions", {
+  const { session } = await api("POST", "/sessions", {
     projectId: project.id,
     provider: "claude",
-    role: "pm",
+    role,
     input: { text: "남은 자리는 어떻게 계산해?" },
   });
   await expect
-    .poll(async () => (await api("GET", `/sessions/${pm.id}`)).turns[0]?.status)
+    .poll(async () => (await api("GET", `/sessions/${session.id}`)).turns[0]?.status)
     .toBe("completed");
   await page.goto(server.launchUrl);
-  return { server, api, projectId: project.id as string };
+  return { server, api, projectId: project.id as string, sessionId: session.id as string };
 }
 
 test("the tab picked in the PM chat panel is the one shown", async ({ page }, info) => {
   test.setTimeout(90_000);
   page.setDefaultTimeout(15_000);
   await page.setViewportSize({ width: 1280, height: 800 });
-  const { server, projectId } = await startWithPm(page);
+  const { server, projectId } = await startWith(page);
   try {
     await page.goto(`${server.url}/projects/${projectId}`);
     const main = page.getByRole("main");
@@ -105,7 +105,7 @@ test("a closed side chat can be opened again while the factory PM chat sheet sta
 }, info) => {
   test.setTimeout(150_000);
   page.setDefaultTimeout(15_000);
-  const { server, api, projectId } = await startWithPm(page);
+  const { server, api, projectId } = await startWith(page);
   try {
     await api("PATCH", "/settings", { factory: { enabled: true } });
     await api("PUT", `/projects/${projectId}/vision`, {
@@ -132,6 +132,17 @@ test("a closed side chat can be opened again while the factory PM chat sheet sta
       await expect(
         page.getByRole("dialog").getByText(ANSWER, { exact: true }).last(),
       ).toBeVisible();
+      await page
+        .getByRole("dialog")
+        .getByTestId("subagent-card")
+        .getByRole("button")
+        .first()
+        .click();
+      const brief = page.getByTestId("child-thread-brief");
+      await expect(brief).toContainText(HELPER_SUMMARY);
+      await page.getByRole("button", { name: "Close panel" }).click();
+      await expect(brief).toHaveCount(0);
+      await expect(page.getByRole("dialog")).toHaveCount(1);
       const box = page.getByRole("combobox", { name: "메시지" });
       await box.fill(`/btw ${width} 화면에서 남은 일은?`);
       await box.press("Enter");
@@ -153,4 +164,50 @@ test("a closed side chat can be opened again while the factory PM chat sheet sta
   } finally {
     await server.stop();
   }
+});
+
+test.describe("touch at 390px", () => {
+  test.use({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true });
+
+  test("a subagent card opens its panel in a PM chat with no side chat", async ({ page }, info) => {
+    test.setTimeout(90_000);
+    page.setDefaultTimeout(15_000);
+    const { server, projectId } = await startWith(page);
+    try {
+      await page.goto(`${server.url}/projects/${projectId}`);
+      await page.getByTestId("subagent-card").first().getByRole("button").first().tap();
+      const brief = page.getByTestId("right-sheet").getByTestId("child-thread-brief");
+      await expect(brief).toContainText(HELPER_SUMMARY);
+      await page.screenshot({ path: info.outputPath("card-open-390.png"), animations: "disabled" });
+    } finally {
+      await server.stop();
+    }
+  });
+
+  test("touching reopen on the closed side chat note keeps the session sheet open", async ({
+    page,
+  }, info) => {
+    test.setTimeout(120_000);
+    page.setDefaultTimeout(15_000);
+    const { server, sessionId } = await startWith(page, "agent");
+    try {
+      await page.goto(`${server.url}/sessions/${sessionId}`);
+      const box = page.getByRole("combobox", { name: "메시지" }).first();
+      await box.fill("/btw 남은 일은?");
+      await box.press("Enter");
+      const sheet = page.getByTestId("right-sheet");
+      const side = sheet.getByTestId("side-chat-panel");
+      await expect(side.getByText(ANSWER, { exact: true }).last()).toBeVisible();
+      await side.getByRole("button", { name: "잠깐 물어보기 닫기" }).tap();
+      await expect(side).toHaveCount(0);
+      await page.getByRole("button", { name: "다시 열기", exact: true }).tap();
+      await expect(side).toBeVisible();
+      await page.waitForTimeout(1_000);
+      await expect(sheet).toHaveAttribute("data-state", "open");
+      await expect(side).toBeVisible();
+      await page.screenshot({ path: info.outputPath("reopened-390.png"), animations: "disabled" });
+    } finally {
+      await server.stop();
+    }
+  });
 });
