@@ -110,6 +110,7 @@ async function openPanel(
       descriptor("alpha", true),
       descriptor("beta", true),
       descriptor("gamma", false),
+      descriptor("delta", false),
       descriptor("acme", false),
     ],
   };
@@ -305,8 +306,10 @@ describe("bot helpers", () => {
       providers: [],
     });
     const list = await screen.findByTestId("bot-helpers-list");
-    expect(within(list).queryByText(/cannot be checked here|off or removed/)).toBeNull();
-    expect((await optionNames()).some((name) => name?.startsWith("Studio"))).toBe(true);
+    expect(within(list).queryByText(/cannot check this provider|off or removed/)).toBeNull();
+    const names = await optionNames();
+    expect(names).toContain("Local model");
+    expect(names.filter((name) => name?.startsWith("Studio"))).toEqual([]);
   });
 
   it("does not offer a provider the server cannot run, and says it cannot check the saved helper", async () => {
@@ -419,6 +422,37 @@ describe("bot helpers", () => {
       candidates: async () => [grant("one", "acme-2", "acme-cli")],
     });
     expect(await optionNames()).toEqual(["Studio one · acme-2"]);
+  });
+
+  it("offers no registered account before the server's provider list arrives", async () => {
+    serveBot({ ...SAVED, subAgents: [] });
+    await openPanel([true, true], false, {
+      extra: [
+        keyed("one", { providerKind: "ollama", authMode: "local_none", defaultModel: "o-1" }),
+      ],
+      providers: [],
+      candidates: async () => [grant("one", "o-1", "ollama"), grant("acct-2", "model-b", "beta")],
+    });
+    expect(await optionNames()).toEqual(["Work · model-b"]);
+  });
+
+  it("leaves out listed models of a provider that cannot run or is switched off", async () => {
+    serveBot({ ...SAVED, subAgents: [] }, "valid", undefined, {
+      models: [
+        { provider: "unrunnable", accountId: "host:unrunnable", model: "u-1", label: "Cannot run" },
+        { provider: "alpha", accountId: "acct-1", model: "model-a", label: "Home · model-a" },
+        { provider: "beta", accountId: "acct-2", model: "model-b", label: "Work · model-b" },
+      ],
+    });
+    await openPanel([true, true], false, {
+      disabled: ["alpha"],
+      candidates: async () => [
+        grant("default", "u-1", "unrunnable"),
+        grant("acct-1", "model-a", "alpha"),
+        grant("acct-2", "model-b", "beta"),
+      ],
+    });
+    expect(await optionNames()).toEqual(["Work · model-b"]);
   });
 
   it("asks again instead of guessing when the allowed models cannot be read", async () => {

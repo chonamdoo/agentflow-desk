@@ -103,6 +103,8 @@ function modelsByAccount(
     const account = own ? option.accountId : HOST_GRANT_ACCOUNT;
     return (
       (own || !managed.has(provider)) &&
+      runnable(descriptors, provider) &&
+      !disabled.includes(provider) &&
       isAllowed(grants, descriptors, provider, account, option.model)
     );
   });
@@ -113,7 +115,7 @@ function modelsByAccount(
       account.authMode === "subscription_cli" ||
       !isLive(entry) ||
       disabled.includes(provider) ||
-      !runnable(descriptors, provider)
+      !descriptorOf(descriptors, provider)
     )
       return [];
     const known = models
