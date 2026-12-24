@@ -553,6 +553,7 @@ data class DeskSnapshot(
     val approvalFeedState: ApprovalFeedState = ApprovalFeedState.Loaded(approvals),
     val parallelReviewAvailable: Boolean = false,
     val projectMaterialsAvailable: Boolean = false,
+    val providers: ProviderDirectory = ProviderDirectory(),
     val sideChatAvailable: Boolean = false,
     val providersWithoutReadOnly: Set<String> = emptySet(),
     val workTasksAvailable: Boolean = false,

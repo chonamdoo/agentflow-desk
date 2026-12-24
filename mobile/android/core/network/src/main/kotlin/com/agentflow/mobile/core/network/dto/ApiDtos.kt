@@ -599,6 +599,14 @@ data class CapabilitiesSnapshotDto(
 )
 
 @Serializable
+data class ProviderDescriptorDto(
+    val id: String = "",
+    val displayName: String = "",
+    val aliases: List<String> = emptyList(),
+    val loginCommand: String? = null,
+)
+
+@Serializable
 data class SnapshotResponseDto(
     val seq: Long = 0L,
     val serverVersion: String = "",
@@ -611,6 +619,7 @@ data class SnapshotResponseDto(
     val af: AfStateDto? = null,
     val hostMode: String? = null,
     val capabilities: CapabilitiesSnapshotDto? = null,
+    val providers: List<ProviderDescriptorDto> = emptyList(),
     val runner: RunnerSnapshotDto? = null,
 )
 

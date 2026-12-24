@@ -40,6 +40,7 @@ import com.agentflow.mobile.core.model.MessageDelivery
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.NotificationFilter
 import com.agentflow.mobile.core.model.NotificationProjection
+import com.agentflow.mobile.core.model.ProviderDirectory
 import com.agentflow.mobile.core.model.RegisteredProject
 import com.agentflow.mobile.core.model.QaPlatform
 import com.agentflow.mobile.core.model.QaResumeAnchor
@@ -721,6 +722,7 @@ fun AgentFlowAppShell(
                     }
                 },
                 com.agentflow.mobile.ui.components.LocalComposerDirectory provides composerDirectorySource,
+                com.agentflow.mobile.ui.components.LocalProviderDirectory provides (snapshot?.providers ?: ProviderDirectory()),
                 LocalSpeaker provides speaker,
             ) {
             NavDisplay(
@@ -783,9 +785,16 @@ fun AgentFlowAppShell(
                             nowMs = nowMs,
                             onEdit = briefingViewModel::edit,
                             onSend = { sid ->
-                                briefingViewModel.send(sid, activeProjects, newChatAccounts, settingsViewModel.holdNewChatAccounts())
+                                briefingViewModel.send(
+                                    sid,
+                                    activeProjects,
+                                    newChatAccounts,
+                                    settingsViewModel.holdNewChatAccounts(snapshot?.providers ?: ProviderDirectory()),
+                                    snapshot?.providers ?: ProviderDirectory(),
+                                )
                             },
                             newChatStart = newChatStartLabel(
+                                snapshot?.providers ?: ProviderDirectory(),
                                 activeProjects.firstOrNull { it.projectId == briefingState.selectedProjectId },
                                 newChatAccounts,
                                 accountFailoverState.slices,
@@ -959,7 +968,7 @@ fun AgentFlowAppShell(
                             onAllWork = { push(AppDestination.Projects(ProjectStart.CHANGES)) },
                             selectedNewChatAccounts = newChatAccounts,
                             accountSlices = accountFailoverState.slices,
-                            holdNewChatAccounts = settingsViewModel::holdNewChatAccounts,
+                            holdNewChatAccounts = { settingsViewModel.holdNewChatAccounts(snapshot?.providers ?: ProviderDirectory()) },
                             waits = { waitsForSend(it, briefingState.isSending, briefingState.selectedProjectId) },
                             onAddProjectAf = afParityViewModel::addProjectAwait,
                             loadWorkTasks = workTasksViewModel::readBoard,
@@ -1012,6 +1021,7 @@ fun AgentFlowAppShell(
                             accounts = accountFailoverState,
                             provider = projectSessionState.session?.provider,
                             project = cachedMatch?.first,
+                            providers = snapshot?.providers ?: ProviderDirectory(),
                         ),
                         workspace = workspace,
                         loadAccounts = settingsViewModel::loadAccountFailover,
@@ -1893,6 +1903,7 @@ fun AgentFlowAppShell(
             activeFailoverToast?.let { toastEvent ->
                 FailoverToastBanner(
                     event = toastEvent,
+                    providers = snapshot?.providers ?: ProviderDirectory(),
                     onOpenSettings = {
                         settingsViewModel.dismissFailoverToast()
                         push(AppDestination.Settings())
@@ -1912,6 +1923,7 @@ fun AgentFlowAppShell(
     activeLimitNotice?.takeIf { USAGE_LIMIT_NOTICE && !limitedHere }?.let { limitNotice ->
         LimitNoticeDialog(
             notice = limitNotice,
+            providers = snapshot?.providers ?: ProviderDirectory(),
             nowMs = nowMs,
             hasCard = snapshot?.projects.orEmpty().any { project -> project.sessions.any { it.sessionId == limitNotice.sessionId } },
             onOpenSettings = {

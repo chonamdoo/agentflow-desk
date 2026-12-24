@@ -32,6 +32,7 @@ import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
 import com.agentflow.mobile.core.network.interceptor.HostBinding
 import com.agentflow.mobile.data.mapper.DeskMappers
 import com.agentflow.mobile.data.mapper.ParallelReviewMapper
+import com.agentflow.mobile.data.mapper.mapProviderDirectory
 import com.agentflow.mobile.data.mapper.toolApprovalWaits
 import com.agentflow.mobile.domain.approval.ApprovalDispatchLedger
 import com.agentflow.mobile.domain.approval.ApprovalFeedStateStore
@@ -218,6 +219,7 @@ class DeskSnapshotRepositoryImpl @Inject constructor(
                     parallelReviewAvailable = parallelReviewAvailable,
                     projectMaterialsAvailable = snapBody.capabilities?.takeIf { it.schema == 1 }
                         ?.items?.get("projects.materials")?.state == "available",
+                    providers = mapProviderDirectory(snapBody.providers),
                     sideChatAvailable = snapBody.capabilities?.takeIf { it.schema == 1 }
                         ?.items?.get("sessions.side_chat")?.state == "available",
                     providersWithoutReadOnly = snapBody.runner?.providers.orEmpty()

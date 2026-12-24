@@ -47,7 +47,6 @@ import com.agentflow.mobile.core.designsystem.components.SectionLabel
 import com.agentflow.mobile.core.designsystem.components.SettingsRow
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowProjectMetrics
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
-import com.agentflow.mobile.core.model.AccountFailoverProvider
 import com.agentflow.mobile.core.model.ProviderFailoverSlice
 import com.agentflow.mobile.core.model.ChatModelOption
 import com.agentflow.mobile.core.model.DeskSnapshot
@@ -55,6 +54,7 @@ import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.PermissionLevel
 import com.agentflow.mobile.core.model.ProjectSessionSummary
+import com.agentflow.mobile.core.model.ProviderId
 import com.agentflow.mobile.core.model.RegisteredProject
 import com.agentflow.mobile.core.model.WorkTaskBoard
 import com.agentflow.mobile.core.model.WorkTaskStatus
@@ -104,7 +104,7 @@ internal fun WorkspaceScreen(
     onBack: () -> Unit,
     onOpenDrawer: (ProjectDrawer) -> Unit,
     onAllWork: () -> Unit,
-    selectedNewChatAccounts: Map<AccountFailoverProvider, String> = emptyMap(),
+    selectedNewChatAccounts: Map<ProviderId, String> = emptyMap(),
     accountSlices: List<ProviderFailoverSlice> = emptyList(),
     holdNewChatAccounts: () -> (String?) -> Unit = { {} },
     onAddProjectAf: (suspend (String) -> Result<String>)? = null,

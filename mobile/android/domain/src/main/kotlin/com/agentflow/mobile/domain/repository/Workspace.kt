@@ -1,9 +1,9 @@
 package com.agentflow.mobile.domain.repository
 
-import com.agentflow.mobile.core.model.AccountFailoverProvider
 import com.agentflow.mobile.core.model.ChatModelOption
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.ProjectSessionSummary
+import com.agentflow.mobile.core.model.ProviderId
 import com.agentflow.mobile.core.model.RegisteredProject
 import com.agentflow.mobile.core.model.WORK_TASKS_NOT_STOPPED_KO
 
@@ -63,7 +63,7 @@ sealed interface WorkspaceEdit {
     data class Rename(val session: String, val title: String) : WorkspaceEdit
     data class Archive(val session: String, val restore: Boolean, val openTasks: OpenTasksChoice? = null) : WorkspaceEdit
     data class DailyAlert(val limit: Double) : WorkspaceEdit
-    data class Account(val provider: AccountFailoverProvider, val label: String) : WorkspaceEdit
+    data class Account(val provider: ProviderId, val label: String) : WorkspaceEdit
     data class Image(val engine: String) : WorkspaceEdit
 }
 

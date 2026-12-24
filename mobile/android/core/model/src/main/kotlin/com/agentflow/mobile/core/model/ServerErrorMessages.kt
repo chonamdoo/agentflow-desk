@@ -65,6 +65,7 @@ private val SERVER_ERROR_REASONS_KO = mapOf(
     "payload_too_large" to "보낸 내용이 너무 큽니다. 크기를 줄여 다시 보내 주세요.",
     "attachment_too_large" to "첨부 파일이 너무 큽니다. 크기를 줄여 다시 보내 주세요.",
     "unsupported_attachment_type" to "지원하지 않는 첨부 파일입니다.",
+    "symlink_rejected" to "보안을 위해 심볼릭 링크 경로는 허용되지 않습니다.",
     "shutting_down" to "컴퓨터의 서버가 꺼지는 중입니다. 잠시 후 다시 시도해 주세요.",
 )
 
