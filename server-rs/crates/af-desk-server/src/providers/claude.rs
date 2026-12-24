@@ -1154,6 +1154,7 @@ impl ProviderAdapter for ClaudeAdapter {
                 turn_off: turn_off_claude_auto_memory,
             },
         },
+        unrecorded_worker: true,
         cli_update: CliUpdateSpec {
             managed_local_cli: REGISTRATION.managed_local_cli,
             latest_version_check: true,

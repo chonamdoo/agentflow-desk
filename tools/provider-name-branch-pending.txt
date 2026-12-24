@@ -86,7 +86,7 @@ server-rs/crates/af-desk-server/src/bin/desk-doctor.rs 3
 server-rs/crates/af-desk-server/src/bot_chat_runner.rs 4
 server-rs/crates/af-desk-server/src/bot_chat_runner/visual_decision.rs 4
 server-rs/crates/af-desk-server/src/features/af_cli/attach.rs 3
-server-rs/crates/af-desk-server/src/features/af_cli/attach_plan.rs 4
+server-rs/crates/af-desk-server/src/features/af_cli/attach_plan.rs 3
 server-rs/crates/af-desk-server/src/features/af_cli/cli.rs 8
 server-rs/crates/af-desk-server/src/features/af_cli/grade_d_model_preset.rs 6
 server-rs/crates/af-desk-server/src/features/af_cli/review.rs 4

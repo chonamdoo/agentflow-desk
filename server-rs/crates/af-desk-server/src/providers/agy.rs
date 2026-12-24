@@ -184,6 +184,7 @@ impl ProviderAdapter for AgyAdapter {
             skill_switches: false,
             cli_memory: crate::providers::CliMemory::Unknown,
         },
+        unrecorded_worker: false,
         cli_update: CliUpdateSpec {
             managed_local_cli: REGISTRATION.managed_local_cli,
             latest_version_check: false,

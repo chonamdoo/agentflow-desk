@@ -25,7 +25,7 @@ import { platform } from "@/lib/platform";
 import { useProject, useTranscript } from "@/lib/queries";
 import { hasLoadedRootTurn, type TranscriptState } from "@/lib/transcript/reducer";
 import { cn } from "@/lib/utils";
-import { FactoryInboxCard, factoryInboxKind } from "./factory-inbox";
+import { FactoryInboxCard, factoryInboxKind, isFactoryNotice } from "./factory-inbox";
 import { InboxActions, PrReviewStatus } from "./inbox-actions";
 import { SettledLine } from "./settled-line";
 import { TriageCard } from "./triage-card";
@@ -401,7 +401,7 @@ export function InboxEntry({
               <div className="rounded-[var(--r-lg,12px)] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--surface))] px-3 py-2 text-[13px]">
                 <Markdown>{item.body}</Markdown>
               </div>
-            ) : item.kind === "message" ? (
+            ) : item.kind === "message" && !isFactoryNotice(item) ? (
               <div className="bot-prose" data-slot="bot-prose" data-authority="untrusted-bot-text">
                 <span className="bh">{t("inbox.agentReportUnverified")}</span>
                 <p className="m-0 whitespace-pre-wrap break-words">{item.body}</p>

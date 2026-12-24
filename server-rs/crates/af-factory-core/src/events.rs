@@ -120,6 +120,9 @@ pub enum ItemEvent {
         work_type: WorkType,
         request_id: String,
     },
+    ProviderSelected {
+        provider: String,
+    },
     StartInitiated,
     StartAccepted {
         run: String,
@@ -201,6 +204,7 @@ impl ItemEvent {
         match self {
             Self::IssueSeen { .. } => "issue_seen",
             Self::Admitted { .. } => "admitted",
+            Self::ProviderSelected { .. } => "provider_selected",
             Self::StartInitiated => "start_initiated",
             Self::StartAccepted { .. } => "start_accepted",
             Self::StartDeferred { .. } => "start_deferred",
@@ -230,6 +234,8 @@ impl ItemEvent {
     }
 }
 
+pub const WORKER_REFUSED_CODE: &str = "worker_refused";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Rejected {
     TerminalState {
@@ -250,6 +256,9 @@ pub enum Rejected {
         field: &'static str,
     },
     DuplicateRequestId,
+    ProviderAlreadySelected {
+        provider: String,
+    },
     HeadMismatch {
         gate_head: String,
         pr_head: String,
@@ -292,6 +301,9 @@ impl fmt::Display for Rejected {
             Self::EmptyField { field } => write!(f, "required field '{}' must not be empty", field),
             Self::DuplicateRequestId => {
                 write!(f, "new request_id must differ from previous request_id")
+            }
+            Self::ProviderAlreadySelected { provider } => {
+                write!(f, "item already runs on provider '{}'", provider)
             }
             Self::HeadMismatch { gate_head, pr_head } => {
                 write!(
@@ -372,6 +384,7 @@ pub fn next(state: &ItemState, event: ItemEvent) -> Result<ItemState, Rejected> 
             work_type,
             request_id,
         } => handle_admitted(state, &by, work_type, &request_id),
+        ItemEvent::ProviderSelected { provider } => handle_provider_selected(state, &provider),
         ItemEvent::StartInitiated => handle_start_initiated(state),
         ItemEvent::StartAccepted { run } => handle_start_accepted(state, &run),
         ItemEvent::StartDeferred { code } => handle_start_deferred(state, &code),
@@ -476,6 +489,18 @@ fn handle_admitted(
     Ok(next_state)
 }
 
+fn handle_provider_selected(state: &ItemState, provider: &str) -> Result<ItemState, Rejected> {
+    let selected = require_non_empty(provider, "provider")?;
+    if let Some(existing) = &state.provider {
+        return Err(Rejected::ProviderAlreadySelected {
+            provider: existing.clone(),
+        });
+    }
+    let mut next_state = state.clone();
+    next_state.provider = Some(selected);
+    Ok(next_state)
+}
+
 fn handle_start_initiated(state: &ItemState) -> Result<ItemState, Rejected> {
     let StageData::Queued {
         request_id,
@@ -538,7 +563,7 @@ fn handle_start_accepted(state: &ItemState, run: &str) -> Result<ItemState, Reje
 
 fn handle_start_deferred(state: &ItemState, code: &str) -> Result<ItemState, Rejected> {
     let trimmed = require_non_empty(code, "code")?;
-    if !is_transient_start_code(&trimmed) {
+    if !is_transient_start_code(&trimmed) && trimmed != WORKER_REFUSED_CODE {
         return Err(Rejected::NonTransientStartCode { code: trimmed });
     }
     let StageData::Building {
