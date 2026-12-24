@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::Hash;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use af_desk_db::limit_resume::{
@@ -65,7 +66,9 @@ use crate::providers::{
     TurnExecutionEvidenceSink, TurnInstructions, TurnRequest, TurnTransport, UsageMode,
 };
 use crate::routes_batch1::run_db;
-use crate::routes_batch2::providers_secrets::select_active_account_for_provider;
+use crate::routes_batch2::providers_secrets::{
+    account_matches_enabled_provider, select_active_account_for_provider,
+};
 use crate::routes_batch3::{ActiveTurnHandle, Batch3State};
 use crate::turn_files::FileEvidence;
 
@@ -74,6 +77,13 @@ pub use crate::providers::drivers::{
     build_enriched_path, build_enriched_path_with_system_dirs, finalize_capped_stream_bytes,
     is_safe_child_pgid,
 };
+
+mod bracket_fallback;
+mod known_secrets;
+mod live_tool_calls;
+
+use known_secrets::KnownSecrets;
+use live_tool_calls::{LiveToolCalls, queued_tool_calls};
 
 const DEFAULT_TURN_TIMEOUT_SECS: u64 = 3600;
 const DEFAULT_INACTIVITY_TIMEOUT_SECS: u64 = 600;
@@ -810,18 +820,21 @@ pub fn format_session_turn_context_for_date(
     role: &str,
     project_names: &[String],
     utc_date: chrono::NaiveDate,
-    fleet_counter: Option<&str>,
+    host_counter: Option<&str>,
 ) -> Option<String> {
     match role.trim().to_ascii_lowercase().as_str() {
-        "pm" => Some(format!(
-            "[Turn Context]\n{}",
-            format_utc_date_instruction(utc_date)
-        )),
+        "pm" => {
+            let date = format_utc_date_instruction(utc_date);
+            Some(match host_counter {
+                Some(counter) => format!("[Turn Context]\n{date}\n\n{counter}"),
+                None => format!("[Turn Context]\n{date}"),
+            })
+        }
         "orchestrator" => Some(
             crate::orchestration::home_binding::format_home_turn_context(
                 utc_date,
                 project_names,
-                fleet_counter,
+                host_counter,
             ),
         ),
         _ => None,
@@ -3469,6 +3482,7 @@ fn match_session_account(
     accounts: &[Value],
     account_id: Option<&str>,
     subscription_only: bool,
+    login_in_use: Option<Option<String>>,
 ) -> Result<Option<Value>, CliTurnError> {
     let explicit_id = account_id
         .map(str::trim)
@@ -3513,11 +3527,27 @@ fn match_session_account(
     } else if subscription_only {
         Ok(None)
     } else {
-        Ok(select_active_account_for_provider(
-            accounts,
-            provider.id(),
-            account_id,
-        ))
+        let desc = provider.descriptor();
+        let first_enabled = select_active_account_for_provider(accounts, provider.id(), account_id);
+        let host_chosen = account_id.is_some_and(|id| desc.setup.matches_legacy_account_alias(id));
+        Ok(match login_in_use.filter(|_| !host_chosen) {
+            None => first_enabled,
+            Some(login) => login
+                .filter(|id| {
+                    !is_default_host_account_alias(id)
+                        && !desc.setup.matches_legacy_account_alias(id)
+                })
+                .and_then(|used| {
+                    accounts
+                        .iter()
+                        .find(|a| {
+                            a.get("id").and_then(Value::as_str) == Some(used.as_str())
+                                && account_matches_enabled_provider(a, provider.id())
+                        })
+                        .cloned()
+                        .or(first_enabled)
+                }),
+        })
     }
 }
 
@@ -3539,10 +3569,17 @@ fn account_identity(matched: Option<&Value>) -> (Option<String>, Option<i64>) {
 pub(crate) fn next_turn_account(
     session: &SessionRecord,
     accounts: &[Value],
+    login_in_use: Option<Option<String>>,
 ) -> Option<LimitResumeAccount> {
     let provider = SupportedProvider::from_id(&session.provider).ok()?;
-    let matched =
-        match_session_account(provider, accounts, session.account_id.as_deref(), false).ok()?;
+    let matched = match_session_account(
+        provider,
+        accounts,
+        session.account_id.as_deref(),
+        false,
+        login_in_use,
+    )
+    .ok()?;
     let (id, auth_generation) = account_identity(matched.as_ref());
     Some(LimitResumeAccount {
         id,
@@ -3571,12 +3608,16 @@ async fn resolve_session_account_isolation_with_agy_home(
     let desc = official.descriptor();
     let norm_provider = official.id().to_string();
     let turn = turn.map(|(sid, tid)| (sid.to_owned(), tid.to_owned()));
-    let (accounts, selected) = run_db(db, move |d| {
-        let selected = match turn {
-            Some((sid, tid)) => d.turn_subscription_model(&sid, &tid)?,
-            None => None,
+    let login_provider = norm_provider.clone();
+    let (accounts, selected, login_in_use) = run_db(db, move |d| {
+        let (selected, login_in_use) = match turn {
+            Some((sid, tid)) => (
+                d.turn_subscription_model(&sid, &tid)?,
+                d.session_login_in_use(&sid, &login_provider)?,
+            ),
+            None => (None, None),
         };
-        Ok((d.list_provider_accounts()?, selected))
+        Ok((d.list_provider_accounts()?, selected, login_in_use))
     })
     .await
     .map_err(|err| {
@@ -3597,7 +3638,13 @@ async fn resolve_session_account_isolation_with_agy_home(
             ));
         }
     }
-    let matched = match_session_account(official, &accounts, account_id, subscription_only)?;
+    let matched = match_session_account(
+        official,
+        &accounts,
+        account_id,
+        subscription_only,
+        login_in_use,
+    )?;
     let matched_endpoint = matched
         .as_ref()
         .and_then(|acc| acc.get("endpointUrl"))
@@ -4767,6 +4814,19 @@ pub async fn prepare_session_turn_context(
     .await
 }
 
+async fn session_host_counter(
+    state: &Arc<Batch3State>,
+    db: &Arc<DeskDb>,
+    data_dir: &Path,
+    session: &SessionRecord,
+) -> Option<String> {
+    if session.role == "pm" {
+        crate::orchestration::pm_work::work_digest(state, db, data_dir, &session.id).await
+    } else {
+        crate::orchestration::fleet_runtime::home_counter_line(state.orchestration())
+    }
+}
+
 /// Prepares per-turn instructions, prompt reinforcement, and optional read-only `af skill mcp` attachment gated by `permission`.
 pub async fn prepare_session_turn_context_for_permission(
     db: &Arc<DeskDb>,
@@ -4775,7 +4835,7 @@ pub async fn prepare_session_turn_context_for_permission(
     cwd: &str,
     prompt: &str,
     permission: ResolvedPermission,
-    fleet_counter: Option<String>,
+    host_counter: Option<String>,
 ) -> PreparedSessionTurnContext {
     prepare_session_turn_context_with_options(
         db,
@@ -4789,7 +4849,7 @@ pub async fn prepare_session_turn_context_for_permission(
             skill_mcp_permission: Some(permission),
             skill_mcp_af_bin_override: None,
             skill_mcp_class_b_off: crate::skill_mcp::is_skill_mcp_class_b_off(),
-            fleet_counter,
+            host_counter,
         },
     )
     .await
@@ -4825,7 +4885,7 @@ pub async fn prepare_session_turn_context_with_skill_mcp_options(
             skill_mcp_permission: Some(skill_mcp.permission),
             skill_mcp_af_bin_override: skill_mcp.af_bin_override,
             skill_mcp_class_b_off: skill_mcp.afdesk_b_off || skill_mcp.af_b_off,
-            fleet_counter: None,
+            host_counter: None,
         },
     )
     .await
@@ -4837,7 +4897,7 @@ struct TurnContextResolveOptions {
     skill_mcp_permission: Option<ResolvedPermission>,
     skill_mcp_af_bin_override: Option<PathBuf>,
     skill_mcp_class_b_off: bool,
-    fleet_counter: Option<String>,
+    host_counter: Option<String>,
 }
 
 async fn prepare_session_turn_context_inner(
@@ -4860,7 +4920,7 @@ async fn prepare_session_turn_context_inner(
             skill_mcp_permission: None,
             skill_mcp_af_bin_override: None,
             skill_mcp_class_b_off: crate::skill_mcp::is_skill_mcp_class_b_off(),
-            fleet_counter: None,
+            host_counter: None,
         },
     )
     .await
@@ -4995,7 +5055,7 @@ async fn prepare_session_turn_context_with_options(
         &role_lower,
         &orchestrator_projects,
         utc_date,
-        options.fleet_counter.as_deref(),
+        options.host_counter.as_deref(),
     );
     let turn_context = if !has_resume
         && let Some(pid) = session.project_id.as_deref()
@@ -5045,6 +5105,16 @@ async fn prepare_session_turn_context_with_options(
                         role: "pm",
                         project_name: project_meta.project_name.as_deref(),
                         cwd: pm_workspace_display.as_deref().unwrap_or(cwd),
+                    })
+                    .map(|role| {
+                        if crate::capability::pm_work_tasks_enabled_for_data_dir(Some(data_dir)) {
+                            format!(
+                                "{role} {}",
+                                crate::orchestration::pm_work_plan::PM_WORK_TASKS_GUIDANCE
+                            )
+                        } else {
+                            role
+                        }
                     });
                     (
                         role,
@@ -5638,6 +5708,9 @@ async fn load_side_chat_parent_handoff_context(
     let parent_id = parent_session_id.to_string();
     let cutoff_turn = up_to_turn_id.map(ToString::to_string);
     run_db(db, move |d| {
+        if let Err(DbError::NotFound { .. }) = d.get_session(&parent_id) {
+            return Ok(None);
+        }
         let mut turns_raw = d.list_turns(&parent_id)?;
         if let Some(cutoff) = cutoff_turn.as_deref()
             && let Some(idx) = turns_raw.iter().position(|t| t.id == cutoff)
@@ -6100,6 +6173,7 @@ mod file_stream_tests {
             cwd: std::env::temp_dir(),
             sandbox_host: crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext::default(),
             clear_inherited_env: false,
+            project_ci_env: false,
             test_exec_env: None,
         };
         for (record, exit, expected) in [
@@ -6948,6 +7022,8 @@ pub(crate) async fn persist_usage_snapshot(
                     (reported_cost_usd, _) => (reported_cost_usd, None),
                 };
             let has_usage = snapshot.has_usage() || reported_cost_usd.is_some();
+            let usage_turn_kind =
+                crate::completion_checks::usage_origin_for_turn_on_conn(tx, &session_id, &turn_id);
             let usage_input = has_usage.then(|| RecordTurnUsageInput {
                 session_id: session_id.clone(),
                 turn_id,
@@ -6966,7 +7042,7 @@ pub(crate) async fn persist_usage_snapshot(
                 reasoning_tokens: snapshot.reasoning_tokens,
                 reported_cost_usd,
                 ts: None,
-                turn_kind: None,
+                turn_kind: usage_turn_kind,
                 api_request_count: snapshot.api_request_count(),
                 last_context_tokens: snapshot.last_context_tokens(),
                 cache_write_5m_tokens: snapshot.cache_write_5m_tokens(),
@@ -7509,6 +7585,7 @@ async fn run_gated_session_turn_attempt(
             .ok()
             .flatten()
     };
+    let known_secrets = KnownSecrets::for_turn(ctx.state, ctx.data_dir, transport).await;
     let (live_subagent_control, subagent_control_rx, _turn_control_cleanup) =
         build_live_subagent_control(
             &ctx.state.subagent_control,
@@ -7518,12 +7595,13 @@ async fn run_gated_session_turn_attempt(
             ctx.turn_id,
             session_project_id,
         );
-    let (live_progress_tx, live_progress_handle) = spawn_live_progress_consumer(
+    let (live_progress_tx, live_progress_handle, handled) = spawn_live_progress_consumer(
         Arc::clone(ctx.db),
         Arc::clone(ctx.realtime),
         ctx.session_id.to_string(),
         ctx.thread_id.to_string(),
         ctx.turn_id.to_string(),
+        LiveToolCalls::new(cli.cwd.clone(), known_secrets),
         live_subagent_control,
     );
     let outcome = {
@@ -7539,6 +7617,7 @@ async fn run_gated_session_turn_attempt(
                     initial_todos,
                 }),
                 subagent_control: subagent_control_rx,
+                chat_id: Some(ctx.session_id.to_string()),
             },
             |signal| {
                 let active_label = activity_for_progress.lock().ok().and_then(|g| g.clone());
@@ -7568,7 +7647,8 @@ async fn run_gated_session_turn_attempt(
         }
     };
     let drain_report =
-        drain_live_progress_consumer(live_progress_handle, LIVE_PROGRESS_DRAIN_TIMEOUT).await;
+        drain_live_progress_consumer(live_progress_handle, &handled, LIVE_PROGRESS_DRAIN_TIMEOUT)
+            .await;
     let answered =
         matches!(&outcome, GatedSessionAttemptOutcome::Finished(result) if result.is_ok());
     if !answered && let Some(material) = ctx.material {
@@ -7641,20 +7721,30 @@ fn live_progress_drain_error(report: &LiveProgressDrainReport) -> Option<CliTurn
 
 async fn drain_live_progress_consumer(
     mut handle: tokio::task::JoinHandle<LiveProgressDrainReport>,
+    handled: &AtomicUsize,
     timeout: Duration,
 ) -> LiveProgressDrainReport {
-    match tokio::time::timeout(timeout, &mut handle).await {
-        Ok(Ok(report)) => report,
-        Ok(Err(join_err)) => LiveProgressDrainReport {
-            db_error_count: 1,
-            last_db_error: Some(format!("consumer task failed: {join_err}")),
-            ..LiveProgressDrainReport::default()
-        },
-        Err(_) => {
-            handle.abort();
-            LiveProgressDrainReport {
-                timed_out: true,
-                ..LiveProgressDrainReport::default()
+    let mut handled_before = handled.load(Ordering::Relaxed);
+    loop {
+        match tokio::time::timeout(timeout, &mut handle).await {
+            Ok(Ok(report)) => return report,
+            Ok(Err(join_err)) => {
+                return LiveProgressDrainReport {
+                    db_error_count: 1,
+                    last_db_error: Some(format!("consumer task failed: {join_err}")),
+                    ..LiveProgressDrainReport::default()
+                };
+            }
+            Err(_) => {
+                let handled_now = handled.load(Ordering::Relaxed);
+                if handled_now == handled_before {
+                    handle.abort();
+                    return LiveProgressDrainReport {
+                        timed_out: true,
+                        ..LiveProgressDrainReport::default()
+                    };
+                }
+                handled_before = handled_now;
             }
         }
     }
@@ -7975,6 +8065,7 @@ struct LiveTurnProgressProjector {
     root_thread_id: String,
     turn_id: String,
     todo_items: HashMap<String, LiveTodoState>,
+    tool_calls: LiveToolCalls,
     subagents: HashMap<String, LiveSubagentState>,
     live_control: Option<LiveSubagentControlConfig>,
     claude_version_supported: Option<bool>,
@@ -7983,13 +8074,15 @@ struct LiveTurnProgressProjector {
 impl LiveTurnProgressProjector {
     #[cfg(test)]
     fn new(session_id: String, root_thread_id: String, turn_id: String) -> Self {
-        Self::with_control(session_id, root_thread_id, turn_id, None)
+        let tool_calls = LiveToolCalls::new(PathBuf::new(), KnownSecrets::default());
+        Self::with_control(session_id, root_thread_id, turn_id, tool_calls, None)
     }
 
     fn with_control(
         session_id: String,
         root_thread_id: String,
         turn_id: String,
+        tool_calls: LiveToolCalls,
         live_control: Option<LiveSubagentControlConfig>,
     ) -> Self {
         Self {
@@ -7997,10 +8090,22 @@ impl LiveTurnProgressProjector {
             root_thread_id,
             turn_id,
             todo_items: HashMap::new(),
+            tool_calls,
             subagents: HashMap::new(),
             live_control,
             claude_version_supported: None,
         }
+    }
+
+    fn started_parent_thread_id(&self, parent_child_id: Option<&str>) -> String {
+        parent_child_id
+            .map(|pid| live_subagent_child_thread_id(&self.root_thread_id, &self.turn_id, pid))
+            .filter(|pid| {
+                self.subagents
+                    .get(pid)
+                    .is_some_and(|parent| parent.thread_started)
+            })
+            .unwrap_or_else(|| self.root_thread_id.clone())
     }
 
     async fn apply(
@@ -8011,6 +8116,9 @@ impl LiveTurnProgressProjector {
         report: &mut LiveProgressDrainReport,
     ) {
         match event {
+            NormalizedProgressEvent::ToolCall(call) => {
+                self.apply_tool_call(db, call, report).await;
+            }
             NormalizedProgressEvent::TodoList {
                 provider_item_id,
                 status,
@@ -8099,17 +8207,8 @@ impl LiveTurnProgressProjector {
             } => {
                 let child_thread_id =
                     live_subagent_child_thread_id(&self.root_thread_id, &self.turn_id, &child_id);
-                let resolved_parent_thread_id = parent_child_id
-                    .as_deref()
-                    .map(|pid| {
-                        live_subagent_child_thread_id(&self.root_thread_id, &self.turn_id, pid)
-                    })
-                    .filter(|pid| {
-                        self.subagents
-                            .get(pid)
-                            .is_some_and(|parent| parent.thread_started)
-                    })
-                    .unwrap_or_else(|| self.root_thread_id.clone());
+                let resolved_parent_thread_id =
+                    self.started_parent_thread_id(parent_child_id.as_deref());
                 if !self.subagents.contains_key(&child_thread_id) {
                     let restored = match load_existing_live_subagent_state(
                         db,
@@ -8656,26 +8755,61 @@ fn spawn_live_progress_consumer(
     session_id: String,
     root_thread_id: String,
     turn_id: String,
+    tool_calls: LiveToolCalls,
     live_control: Option<LiveSubagentControlConfig>,
 ) -> (
     tokio::sync::mpsc::UnboundedSender<NormalizedProgressEvent>,
     tokio::task::JoinHandle<LiveProgressDrainReport>,
+    Arc<AtomicUsize>,
 ) {
+    let handled = Arc::new(AtomicUsize::new(0));
+    let handled_by_task = Arc::clone(&handled);
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let handle = tokio::spawn(async move {
         let mut projector = LiveTurnProgressProjector::with_control(
             session_id,
             root_thread_id,
             turn_id,
+            tool_calls,
             live_control,
         );
         let mut report = LiveProgressDrainReport::default();
-        while let Some(event) = rx.recv().await {
-            projector.apply(&db, &realtime, event, &mut report).await;
+        let mut held = None;
+        loop {
+            let next = match held.take() {
+                Some(event) => Ok(Some(event)),
+                None => match projector.tool_calls.next_output_at() {
+                    Some(at) => tokio::time::timeout_at(at, rx.recv()).await,
+                    None => Ok(rx.recv().await),
+                },
+            };
+            match next {
+                Ok(Some(NormalizedProgressEvent::ToolCall(call))) => {
+                    let (calls, other) = queued_tool_calls(*call, &mut rx);
+                    held = other;
+                    let signals = calls.len();
+                    projector.apply_tool_calls(&db, calls, &mut report).await;
+                    handled_by_task.fetch_add(signals, Ordering::Relaxed);
+                }
+                Ok(Some(event)) => {
+                    projector.apply(&db, &realtime, event, &mut report).await;
+                    handled_by_task.fetch_add(1, Ordering::Relaxed);
+                }
+                Ok(None) => break,
+                Err(_) => {
+                    projector.send_waiting_tool_output(&db, &mut report).await;
+                }
+            }
+            let more_are_queued = held.is_some() || !rx.is_empty();
+            projector
+                .announce_tool_calls(&db, &realtime, more_are_queued)
+                .await;
         }
+        projector.send_waiting_tool_output(&db, &mut report).await;
+        projector.announce_tool_calls(&db, &realtime, false).await;
         report
     });
-    (tx, handle)
+    (tx, handle, handled)
 }
 
 /// Spawns a background provider CLI task for a session turn, racing completion against cancellation and timeout.
@@ -8939,6 +9073,17 @@ pub fn spawn_session_turn_with_provenance(
             is_queued_recovery,
             turn_wake,
         } = params;
+        let mut auto_turn_end = crate::completion_checks::AutoTurnEndGuard::for_turn(
+            crate::completion_checks::CheckEnv {
+                db: Arc::clone(&db),
+                state: Arc::clone(&state),
+                realtime: Arc::clone(&realtime),
+                data_dir: data_dir.clone(),
+            },
+            &session.id,
+            &thread_id,
+            &turn_id,
+        );
         let slot_guard = ActiveTurnSlotGuard {
             state: Arc::clone(&state),
             session_id: session.id.clone(),
@@ -8953,23 +9098,36 @@ pub fn spawn_session_turn_with_provenance(
                 slot_guard.leave_to_next_turn();
                 return;
             }
-            let sid = session.id.clone();
-            let tid = thread_id.clone();
-            let trid = turn_id.clone();
-            let started = run_db(&db, move |d| {
-                let started = d.start_queued_session_turn(&sid, &tid, &trid)?;
-                crate::policy_shadow::take_queued_turn_provenance_db(d, &sid, &trid);
-                Ok(started)
-            })
+            let cc_decision = crate::completion_checks::before_auto_turn_start(
+                &db, &state, &realtime, &data_dir, &session, &turn_id, provenance,
+            )
             .await;
-            if started.is_ok() {
-                state.take_queued_turn_wake(&session.id, &turn_id);
-            }
-            if !started.unwrap_or(false) {
+            if cc_decision == crate::completion_checks::AutoTurnStartDecision::Denied {
                 if !finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
                     drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id).await;
                 }
                 return;
+            }
+            if cc_decision == crate::completion_checks::AutoTurnStartDecision::NotAutoTurn {
+                let sid = session.id.clone();
+                let tid = thread_id.clone();
+                let trid = turn_id.clone();
+                let started = run_db(&db, move |d| {
+                    let started = d.start_queued_session_turn(&sid, &tid, &trid)?;
+                    crate::policy_shadow::take_queued_turn_provenance_db(d, &sid, &trid);
+                    Ok(started)
+                })
+                .await;
+                if started.is_ok() {
+                    state.take_queued_turn_wake(&session.id, &turn_id);
+                }
+                if !started.unwrap_or(false) {
+                    if !finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
+                        drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id)
+                            .await;
+                    }
+                    return;
+                }
             }
             let sid_refresh = session.id.clone();
             if let Ok(fresh) = run_db(&db, move |d| d.get_session(&sid_refresh)).await {
@@ -9009,13 +9167,14 @@ pub fn spawn_session_turn_with_provenance(
             realtime: realtime.clone(),
             data_dir: data_dir.clone(),
         };
-        if Box::pin(route_session_bot_mention(
-            &bot_runtime,
-            &turn,
-            provenance,
-            &mut cancel_rx,
-        ))
-        .await
+        if !auto_turn_end.is_auto_turn()
+            && Box::pin(route_session_bot_mention(
+                &bot_runtime,
+                &turn,
+                provenance,
+                &mut cancel_rx,
+            ))
+            .await
         {
             return;
         }
@@ -9259,9 +9418,24 @@ pub fn spawn_session_turn_with_provenance(
             Path::new(&preferred_cwd),
         )
         .await;
+        let completion_check_start_fp = crate::completion_checks::on_turn_start(
+            &db,
+            &state,
+            &data_dir,
+            &session,
+            Path::new(&preferred_cwd),
+        )
+        .await;
+        auto_turn_end.record_start(
+            Path::new(&preferred_cwd),
+            completion_check_start_fp.as_ref(),
+        );
         let cli = match ProviderCli::resolve(&state, provider, &data_dir, Path::new(&preferred_cwd))
         {
-            Ok(cli) => cli,
+            Ok(cli) => {
+                cli.with_project_ci_env(&db, session.project_id.as_deref())
+                    .await
+            }
             Err(error) => {
                 let session_lock = state.session_lock(&session.id);
                 let _session_guard = session_lock.lock().await;
@@ -9478,7 +9652,7 @@ pub fn spawn_session_turn_with_provenance(
             &preferred_cwd,
             &prompt,
             permission,
-            crate::orchestration::fleet_runtime::home_counter_line(state.orchestration()),
+            session_host_counter(&state, &db, &data_dir, &session).await,
         )
         .await;
         let prepared_project_path = prepared_turn.project_path.clone();
@@ -9602,6 +9776,13 @@ pub fn spawn_session_turn_with_provenance(
                             ) {
                                 return;
                             }
+                            if pre_err.code == "account_login_required" {
+                                let sid = session.id.clone();
+                                let _ = run_db(&db, move |d| {
+                                    d.release_unproven_session_login(&sid, provider.id())
+                                })
+                                .await;
+                            }
                             fail_turn_and_notify(
                                 &db,
                                 &realtime,
@@ -9627,10 +9808,15 @@ pub fn spawn_session_turn_with_provenance(
             None
         };
         let session_work_items_mcp = if let Some(scope) =
-            crate::work_items::SessionMcpScope::resolve(
+            crate::work_items::SessionMcpScope::for_session(
+                &db,
+                &data_dir,
+                &session.id,
                 should_attach_session_work_items_mcp(&session, permission),
                 !session_autonomy_input.attended,
-            ) {
+            )
+            .await
+        {
             crate::work_items::maybe_prepare_session_work_items_mcp(
                 &db,
                 &data_dir,
@@ -9845,6 +10031,11 @@ pub fn spawn_session_turn_with_provenance(
         } else {
             None
         };
+        let (login_sid, login_used) = (session.id.clone(), resolved_account_id.clone());
+        let _ = run_db(&db, move |d| {
+            d.set_session_login_in_use(&login_sid, provider.id(), login_used.as_deref())
+        })
+        .await;
         let launch_session_turn = |launch_prompt: &str| {
             provider.try_launch_in(
                 Some(&data_dir),
@@ -10032,10 +10223,11 @@ pub fn spawn_session_turn_with_provenance(
                 }
             }
         };
-        let headroom_confirmed = crate::provider_headroom::session_has_headroom_selection_confirmed(
-            session.start_meta.as_ref(),
-        );
-        if !headroom_confirmed && let Some(ref fallback_session) = active_claude_auto_fallback {
+        let selection_pinned = auto_turn_end.is_auto_turn()
+            || crate::provider_headroom::session_has_headroom_selection_confirmed(
+                session.start_meta.as_ref(),
+            );
+        if !selection_pinned && let Some(ref fallback_session) = active_claude_auto_fallback {
             let fallback_base = crate::approved_recall::memory_free_fallback_base(
                 &active_transport,
                 first_launch_prompt.is_some(),
@@ -10148,7 +10340,7 @@ pub fn spawn_session_turn_with_provenance(
                 .ok()
                 .map(|g| g.clone())
                 .unwrap_or_default();
-            if !headroom_confirmed
+            if !selection_pinned
                 && should_retry_session_not_found(
                     &ev_snapshot,
                     err.code,
@@ -10175,7 +10367,7 @@ pub fn spawn_session_turn_with_provenance(
                     &preferred_cwd,
                     &prompt,
                     permission,
-                    crate::orchestration::fleet_runtime::home_counter_line(state.orchestration()),
+                    session_host_counter(&state, &db, &data_dir, &session).await,
                 )
                 .await;
                 instructions = reseed_prepared.instructions;
@@ -10340,8 +10532,7 @@ pub fn spawn_session_turn_with_provenance(
             }
         }
         let auto_retry_delays = resolve_session_auto_retry_delays(&state);
-        if !headroom_confirmed && read_sessions_settings(&read_settings_json(&data_dir)).auto_retry
-        {
+        if !selection_pinned && read_sessions_settings(&read_settings_json(&data_dir)).auto_retry {
             for delay in auto_retry_delays {
                 let Some(Err(ref err)) = maybe_outcome else {
                     break;
@@ -10652,7 +10843,7 @@ pub fn spawn_session_turn_with_provenance(
                     (switched.origin, switched.origin_reset),
                 )
             };
-            if headroom_confirmed {
+            if selection_pinned {
                 let (sid, prov, acct, rst, sc) = (
                     session.id.clone(),
                     provider.id().to_string(),
@@ -10911,6 +11102,11 @@ pub fn spawn_session_turn_with_provenance(
                     output.usage.as_ref(),
                 )
                 .await;
+                let login_sid = session.id.clone();
+                let _ = run_db(&db, move |d| {
+                    d.confirm_session_login(&login_sid, provider.id())
+                })
+                .await;
                 let compact_boundary = output
                     .usage
                     .as_ref()
@@ -11109,6 +11305,21 @@ pub fn spawn_session_turn_with_provenance(
                             Some(&turn_id),
                         )
                         .await;
+                            crate::completion_checks::on_turn_completed(
+                                crate::completion_checks::TurnCompletedContext {
+                                    db: &db,
+                                    state: &state,
+                                    realtime: &realtime,
+                                    data_dir: &data_dir,
+                                    session: &session,
+                                    thread_id: &thread_id,
+                                    turn_id: &turn_id,
+                                    provenance,
+                                    cwd: Path::new(&preferred_cwd),
+                                    start_fingerprint: completion_check_start_fp,
+                                },
+                            )
+                            .await;
                             let d_args = (
                                 session.id.clone(),
                                 provider.id().to_string(),
@@ -11311,10 +11522,17 @@ pub fn spawn_session_turn_with_provenance(
                     } else {
                         (error.code, error.message.clone())
                     };
+                if final_error_code == "auth_required" {
+                    let sid = session.id.clone();
+                    let _ = run_db(&db, move |d| {
+                        d.release_unproven_session_login(&sid, provider.id())
+                    })
+                    .await;
+                }
                 let has_limit_resume = final_error_code == USAGE_LIMIT_CODE;
                 let limit_resume = has_limit_resume.then(|| PendingLimitResume {
                     data_dir: data_dir.clone(),
-                    is_excluded: headroom_confirmed || is_compacted_turn(&session, &prompt),
+                    is_excluded: selection_pinned || is_compacted_turn(&session, &prompt),
                     resets_at: limit_failover_terminal
                         .as_ref()
                         .and_then(|(_, _, reset)| reset.clone())
@@ -11719,7 +11937,7 @@ async fn execute_session_failover_attempt(
             ctx.data_dir,
             ctx.provider.id(),
             account_id_override,
-            None,
+            (!is_account_failover).then_some((session.id.as_str(), ctx.turn_id)),
         )
         .await
         {
@@ -11811,7 +12029,7 @@ async fn execute_session_failover_attempt(
         ctx.preferred_cwd,
         ctx.prompt,
         attempt_permission,
-        crate::orchestration::fleet_runtime::home_counter_line(ctx.state.orchestration()),
+        session_host_counter(ctx.state, ctx.db, ctx.data_dir, &attempt_session).await,
     )
     .await;
     let backup_skill_mcp = prepared.skill_mcp.clone();
@@ -11877,10 +12095,15 @@ async fn execute_session_failover_attempt(
         env: account_env,
         env_remove: account_env_remove,
     };
-    let mcp = if let Some(scope) = crate::work_items::SessionMcpScope::resolve(
+    let mcp = if let Some(scope) = crate::work_items::SessionMcpScope::for_session(
+        ctx.db,
+        ctx.data_dir,
+        &attempt_session.id,
         should_attach_session_work_items_mcp(&attempt_session, attempt_permission),
         !ctx.autonomy_input.attended,
-    ) {
+    )
+    .await
+    {
         crate::work_items::maybe_prepare_session_work_items_mcp(
             ctx.db,
             ctx.data_dir,
@@ -12090,6 +12313,7 @@ async fn execute_session_failover_attempt(
             });
         let (fut_cli, fut_transport) = ctx.role_extras.exec_target(ctx.cli, &transport);
         let initial_todos = load_latest_session_todos(ctx.db, &attempt_session.id).await;
+        let known_secrets = KnownSecrets::for_turn(ctx.state, ctx.data_dir, &fut_transport).await;
         let (fo_subagent_control, fo_subagent_control_rx, _fo_turn_control_cleanup) =
             build_live_subagent_control(
                 &ctx.state.subagent_control,
@@ -12099,12 +12323,13 @@ async fn execute_session_failover_attempt(
                 ctx.turn_id,
                 attempt_session.project_id.clone(),
             );
-        let (live_progress_tx, live_progress_handle) = spawn_live_progress_consumer(
+        let (live_progress_tx, live_progress_handle, handled) = spawn_live_progress_consumer(
             Arc::clone(ctx.db),
             Arc::clone(ctx.realtime),
             attempt_session.id.clone(),
             ctx.thread_id.to_string(),
             ctx.turn_id.to_string(),
+            LiveToolCalls::new(fut_cli.cwd.clone(), known_secrets),
             fo_subagent_control,
         );
         let outcome = {
@@ -12120,6 +12345,7 @@ async fn execute_session_failover_attempt(
                         initial_todos,
                     }),
                     subagent_control: fo_subagent_control_rx,
+                    chat_id: Some(attempt_session.id.clone()),
                 },
                 |_| {}
             ));
@@ -12133,8 +12359,12 @@ async fn execute_session_failover_attempt(
                 res = &mut fut => Some(res),
             }
         };
-        let drain_report =
-            drain_live_progress_consumer(live_progress_handle, LIVE_PROGRESS_DRAIN_TIMEOUT).await;
+        let drain_report = drain_live_progress_consumer(
+            live_progress_handle,
+            &handled,
+            LIVE_PROGRESS_DRAIN_TIMEOUT,
+        )
+        .await;
         match outcome {
             Some(Ok(out)) => {
                 if let Some(err) = live_progress_drain_error(&drain_report) {
@@ -13693,6 +13923,7 @@ printf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\
             cwd: dir.clone(),
             sandbox_host: crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext::default(),
             clear_inherited_env: false,
+            project_ci_env: false,
             test_exec_env: None,
         };
         let empty_instructions = crate::providers::TurnInstructions::empty();
@@ -13786,6 +14017,7 @@ printf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\
             cwd: dir.clone(),
             sandbox_host: crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext::default(),
             clear_inherited_env: false,
+            project_ci_env: false,
             test_exec_env: None,
         };
         let empty_instructions = crate::providers::TurnInstructions::empty();
@@ -13926,6 +14158,7 @@ done
             cwd: dir.clone(),
             sandbox_host: crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext::default(),
             clear_inherited_env: false,
+            project_ci_env: false,
             test_exec_env: None,
         };
         let mut account_env = crate::providers::AccountRuntimeEnv::default();
@@ -13980,6 +14213,7 @@ done
                 tool_approval: None,
                 live_progress: None,
                 subagent_control: None,
+                chat_id: None,
             },
             &crate::providers::agy_usage_probe::AgyProvenanceUsageCache::default(),
             move |signal| signal_sink.lock().expect("signals").push(signal),
@@ -14066,6 +14300,7 @@ done
                 ..Default::default()
             },
             clear_inherited_env: false,
+            project_ci_env: false,
             test_exec_env: None,
         };
         let empty_instructions = crate::providers::TurnInstructions::empty();
@@ -14114,6 +14349,7 @@ done
                 tool_approval: None,
                 live_progress: None,
                 subagent_control: None,
+                chat_id: None,
             },
             &crate::providers::agy_usage_probe::AgyProvenanceUsageCache::default(),
             |_| {},
@@ -15442,6 +15678,7 @@ exit 0\n",
             cwd: dir.clone(),
             sandbox_host: crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext::default(),
             clear_inherited_env: false,
+            project_ci_env: false,
             test_exec_env: None,
         };
         let empty_instructions = crate::providers::TurnInstructions::empty();
@@ -16056,6 +16293,53 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         .expect_err("explicit disabled account must fail closed");
         assert_eq!(disabled_err.code, "account_unavailable");
 
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn chosen_host_login_wins_over_the_account_in_older_usage_records() {
+        let dir = std::env::temp_dir().join(format!(
+            "af-session-host-choice-{}-{}",
+            std::process::id(),
+            af_desk_db::write::now_millis()
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir temp");
+        let migrations = af_desk_db::test_support::migrations_dir();
+        let db = std::sync::Arc::new(
+            af_desk_db::DeskDb::open(&dir.join("agentflow.db"), Some(&migrations)).expect("db"),
+        );
+        db.create_provider_account(&json!({
+            "id": "acc-old",
+            "providerKind": "agy",
+            "label": "Old",
+            "authMode": "subscription_cli",
+            "profileIsolation": "isolated_dir",
+            "profileDir": "profiles/acc-old"
+        }))
+        .expect("account");
+        let (session, _) = db
+            .create_session(
+                &json!({ "provider": "agy", "accountId": "default:agy", "cwd": "/tmp/ws" }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
+            .expect("session");
+        db.set_session_login_in_use(&session.id, "agy", Some("acc-old"))
+            .expect("older login");
+
+        for (chosen, expected) in [(Some("default:agy"), None), (None, Some("acc-old"))] {
+            let (_, _, resolved, _) = super::resolve_session_account_isolation_with_agy_home(
+                &db,
+                &dir,
+                "agy",
+                chosen,
+                Some((session.id.as_str(), "turn")),
+                Some(dir.as_path()),
+            )
+            .await
+            .expect("resolve");
+            assert_eq!(resolved.as_deref(), expected);
+        }
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -19130,6 +19414,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             cwd: dir.clone(),
             sandbox_host: crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext::default(),
             clear_inherited_env: false,
+            project_ci_env: false,
             test_exec_env: None,
         };
         let trace = InvocationTrace::root();
@@ -19345,7 +19630,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                     skill_mcp_permission: None,
                     skill_mcp_af_bin_override: None,
                     skill_mcp_class_b_off: false,
-                    fleet_counter: None,
+                    host_counter: None,
                 },
             )
             .await;
@@ -19376,7 +19661,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                     skill_mcp_permission: None,
                     skill_mcp_af_bin_override: None,
                     skill_mcp_class_b_off: true,
-                    fleet_counter: None,
+                    host_counter: None,
                 },
             )
             .await;
@@ -20448,6 +20733,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             cwd: dir.clone(),
             sandbox_host: crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext::default(),
             clear_inherited_env: false,
+            project_ci_env: false,
             test_exec_env: None,
         };
         let trace = InvocationTrace::root();
@@ -21101,9 +21387,12 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             super::LiveProgressDrainReport::default()
         });
         let started = tokio::time::Instant::now();
-        let timeout_report =
-            super::drain_live_progress_consumer(slow_handle, std::time::Duration::from_millis(50))
-                .await;
+        let timeout_report = super::drain_live_progress_consumer(
+            slow_handle,
+            &std::sync::atomic::AtomicUsize::new(0),
+            std::time::Duration::from_millis(50),
+        )
+        .await;
         assert!(started.elapsed() < std::time::Duration::from_secs(2));
         assert!(timeout_report.timed_out);
         let timeout_err = super::live_progress_drain_error(&timeout_report).expect("timeout error");
@@ -21601,6 +21890,7 @@ sys.stdout.flush()
             cwd: work_dir.clone(),
             sandbox_host: crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext::default(),
             clear_inherited_env: false,
+            project_ci_env: false,
             test_exec_env: None,
         };
         let trace = InvocationTrace::root();
@@ -21827,5 +22117,96 @@ sys.stdout.flush()
                 .and_then(|w| w.used_percent),
             Some(100.0)
         );
+    }
+
+    #[tokio::test]
+    async fn deleted_source_neither_widens_its_fork_nor_reaches_its_side_chat() {
+        use crate::policy_shadow::{
+            TurnProvenance, evaluate_session_autonomy_on_db, resolve_parent_cap_by_id,
+        };
+        use af_protocol::policy::{AutonomyLevel, ElevationGrant};
+
+        let migrations = af_desk_db::test_support::migrations_dir();
+        let db =
+            std::sync::Arc::new(af_desk_db::DeskDb::open_in_memory(Some(&migrations)).expect("db"));
+        let open = |extra: serde_json::Value| {
+            let mut body = json!({
+                "provider": "claude",
+                "role": "agent",
+                "cwd": "/tmp",
+                "autonomy": "full",
+            });
+            for (key, value) in extra.as_object().expect("extra fields") {
+                body[key] = value.clone();
+            }
+            db.create_session(&body, af_desk_db::UsageInitiatorKind::Unknown)
+                .expect("create session")
+                .0
+        };
+        let plain = open(json!({}));
+        let side = open(json!({
+            "parentSessionId": plain.id,
+            "forkedFrom": { "sessionId": plain.id, "kind": "side_chat" },
+        }));
+        let phone = open(json!({ "startMeta": { "elevationGrant": "mobile_standard" } }));
+        let fork = open(json!({
+            "parentSessionId": side.id,
+            "forkedFrom": { "sessionId": side.id, "kind": "fork" },
+        }));
+        db.append_session_turn_message(
+            &plain.id,
+            "messages",
+            &json!({ "text": "SOURCE-ONLY" }),
+            TurnOrigin::Host,
+        )
+        .expect("source turn");
+        db.with_conn(|conn| {
+            conn.execute_batch(&format!(
+                "UPDATE turns SET status = 'completed' WHERE session_id = '{0}';
+                 UPDATE sessions SET status = 'idle' WHERE id = '{0}';",
+                plain.id
+            ))?;
+            Ok(())
+        })
+        .expect("finish source turn");
+
+        let before = super::load_side_chat_parent_handoff_context(&db, &plain.id, None)
+            .await
+            .expect("context before");
+        assert!(before.is_some_and(|context| context.contains("SOURCE-ONLY")));
+        let settings = json!({});
+        let caps = || {
+            let paired = TurnProvenance {
+                grant: ElevationGrant::MobileStandard,
+                attended: true,
+            };
+            (
+                resolve_parent_cap_by_id(&db, &settings, Some(&plain.id)),
+                resolve_parent_cap_by_id(&db, &settings, Some(&side.id)),
+                resolve_parent_cap_by_id(&db, &settings, Some(&phone.id)),
+                evaluate_session_autonomy_on_db(&db, &settings, &fork, None, Some(paired)).0,
+            )
+        };
+        let expected = (
+            AutonomyLevel::Full,
+            AutonomyLevel::ReadOnly,
+            AutonomyLevel::Supervised,
+            AutonomyLevel::ReadOnly,
+        );
+        assert_eq!(caps(), expected);
+
+        for id in [&side.id, &phone.id, &plain.id] {
+            db.delete_session(id, |_| None).expect("delete source");
+        }
+
+        assert_eq!(caps(), expected);
+        assert_eq!(
+            resolve_parent_cap_by_id(&db, &settings, Some("s-never")),
+            AutonomyLevel::ReadOnly
+        );
+        let after = super::load_side_chat_parent_handoff_context(&db, &plain.id, None)
+            .await
+            .expect("context after");
+        assert_eq!(after, None);
     }
 }

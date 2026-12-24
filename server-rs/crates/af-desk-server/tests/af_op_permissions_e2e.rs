@@ -551,6 +551,97 @@ async fn phones_run_the_same_af_ops_as_an_owner() {
 }
 
 #[tokio::test]
+async fn phones_start_the_workflow_they_picked_in_allowed_projects() {
+    let h = Harness::start("picked-flow").await;
+    let restricted = h.phone("mobile:standard", Some(json!(["proj-a"]))).await;
+    let starts = || -> Vec<String> {
+        h.calls()
+            .into_iter()
+            .filter(|call| call.contains("|[start]"))
+            .collect()
+    };
+    let flows = ["full-feature", ".agent-flow/compositions/mine.yaml"];
+    for caller in [
+        owner(),
+        h.phone("mobile:standard", None).await,
+        restricted.clone(),
+    ] {
+        for flow in flows {
+            for provider in [Value::Null, json!("claude"), json!("codex")] {
+                let before = starts().len();
+                let body = json!({
+                    "project": "proj-a",
+                    "task": "t",
+                    "composition": flow,
+                    "provider": provider,
+                });
+                let (status, response) = h.af(&caller, "start", body.clone()).await;
+                assert_eq!(status, StatusCode::OK, "{body}: {response}");
+                let started = starts().split_off(before);
+                assert_eq!(started.len(), 1, "{body}: {started:?}");
+                assert!(
+                    started[0].starts_with(&h.call(true, &h.repo_a, &["start"])),
+                    "{started:?}"
+                );
+                assert!(
+                    started[0].contains(&format!("[--composition][{flow}]")),
+                    "{started:?}"
+                );
+            }
+        }
+    }
+    let providers = SupportedProvider::ALL
+        .iter()
+        .map(|provider| {
+            let capabilities = &provider.descriptor().capabilities;
+            (provider.id(), capabilities.af_coding_delegation)
+        })
+        .chain([("first-seen-model", false)]);
+    for (provider, delegates) in providers {
+        let mut answers = Vec::new();
+        for caller in [owner(), restricted.clone()] {
+            let before = starts().len();
+            let body = json!({
+                "project": "proj-a",
+                "task": "t",
+                "composition": flows[0],
+                "provider": provider,
+            });
+            let (status, response) = h.af(&caller, "start", body).await;
+            let started = starts().split_off(before);
+            assert_eq!(
+                status == StatusCode::OK,
+                delegates,
+                "{provider}: {response}"
+            );
+            assert_eq!(started.len(), usize::from(delegates), "{provider}");
+            answers.push((status, response["error"]["code"].clone()));
+        }
+        assert_eq!(answers[0], answers[1], "{provider}");
+    }
+    let before = starts();
+    let readonly = h.phone("mobile:readonly", None).await;
+    for flow in flows {
+        let elsewhere = json!({ "project": "proj-b", "task": "t", "composition": flow });
+        assert_refused(
+            "another project",
+            &h.af(&restricted, "start", elsewhere).await,
+            StatusCode::FORBIDDEN,
+            "project_forbidden",
+        );
+        let body = json!({ "project": "proj-a", "task": "t", "composition": flow });
+        assert_refused(
+            "readonly",
+            &h.af(&readonly, "start", body).await,
+            StatusCode::FORBIDDEN,
+            "forbidden",
+        );
+    }
+    assert_eq!(starts(), before);
+    h.stop().await;
+}
+
+#[tokio::test]
 async fn restricted_phones_cannot_leave_their_project() {
     let h = Harness::start("restricted").await;
     let restricted = h.phone("mobile:standard", Some(json!(["proj-a"]))).await;

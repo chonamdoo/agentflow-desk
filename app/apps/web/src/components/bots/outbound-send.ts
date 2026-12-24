@@ -1,4 +1,4 @@
-import type { OutboundSendPreview } from "@codeden/contracts";
+import { OutboundSendDeliverySchema, type OutboundSendPreview } from "@codeden/contracts";
 import { serverOrigin } from "@/lib/api";
 import { explainDeviceRefusal, botFetch as fetch, isViewOnlyReason } from "@/lib/view-only";
 
@@ -21,6 +21,7 @@ interface Refusal {
   readonly status: number;
   readonly code: string | null;
   readonly message: string;
+  readonly delivery: unknown;
 }
 
 const APPROVAL_ENDED = new Set([
@@ -60,6 +61,7 @@ async function post(path: string, body: unknown): Promise<Reply> {
     });
     const data = (await res.json().catch(() => null)) as {
       error?: { code?: string; message?: string };
+      delivery?: unknown;
     } | null;
     if (res.ok) return { data };
     const code = data?.error?.code ?? null;
@@ -68,7 +70,7 @@ async function post(path: string, body: unknown): Promise<Reply> {
       data?.error?.message ??
       code ??
       `HTTP ${res.status}`;
-    return { refusal: { status: res.status, code, message } };
+    return { refusal: { status: res.status, code, message, delivery: data?.delivery } };
   } catch {
     return null;
   }
@@ -82,7 +84,14 @@ function refused(refusal: Refusal, problem: OutboundSendProblem): OutboundSendRe
 const messengerRefused = (message: string): boolean =>
   /HTTP [34]\d\d\b|API rejected credentials/.test(message);
 
-function sendProblem({ status, code, message }: Refusal): OutboundSendProblem {
+function reportedProblem(delivery: unknown, code: string | null): OutboundSendProblem {
+  const state = OutboundSendDeliverySchema.safeParse(delivery).data?.state;
+  if (state === "not_sent") return "rejected";
+  return state === "sent" && code === "approval_already_consumed" ? "closed" : "unconfirmed";
+}
+
+function sendProblem({ status, code, message, delivery }: Refusal): OutboundSendProblem {
+  if (delivery !== undefined) return reportedProblem(delivery, code);
   if (code === "approval_already_consumed") return "closed";
   if (code === "delivery_failed") return messengerRefused(message) ? "rejected" : "unconfirmed";
   if (code && (APPROVAL_ENDED.has(code) || NEVER_LEFT.has(code))) return "rejected";

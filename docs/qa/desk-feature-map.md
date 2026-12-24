@@ -83,6 +83,7 @@
 | Web (봇 아바타) | `testid:edit-bot-avatar` | `/bots/$botId`에서 봇 인스펙터를 연다. 잠금 상태에서는 버튼이 비활성화된다. | ‘아바타 변경’을 눌러 ‘봇 프로필 편집’ 창을 연다. 아바타 16개 중 현재 아바타가 선택되어 있고 ‘적용’은 비활성이다. 다른 아바타를 고른 뒤 ‘취소’하면 저장 요청 없이 닫히고 포커스가 버튼으로 돌아온다. ‘적용’하면 헤더·인스펙터·사이드바 아바타가 바뀌고 새로고침 뒤에도 유지된다. 저장에 실패하면 창에 오류를 보이고 기존 아바타를 유지한다. |
 | Web (봇의 잊은 기억 되살리기) | `testid:bot-forgotten-memory`, `testid:bot-forgotten-list` | 설정의 `잊은 기억 복구 검토` 켬, 이 컴퓨터에서 연 소유자 화면, 백업 뒤에 잊은 기억(`bot-forgotten-memory.tsx`) | 봇 설정 패널의 메모리 칸에서 `testid:bot-forgotten-memory`를 펼친다. `testid:bot-forgotten-list`에 이 봇의 잊은 기억만 나온다. `되살리기`를 누르면 그 기억만 메모리 목록에 돌아오고 나머지는 잊은 상태로 남는다. 설정이 꺼져 있으면 칸이 보이지 않는다. |
 | Web (봇 고정 스킬) | `testid:bot-skills-refresh-btn`, `testid:bot-skill-zip-input`, `testid:bot-skill-id-input`, `testid:bot-skill-import-btn` | 봇 인스펙터 고정 스킬 섹션(`bot-pinned-skills-section.tsx`) | `testid:bot-skills-refresh-btn`으로 서버의 명시적 고정 스킬 목록을 다시 조회한다. `testid:bot-skill-zip-input`으로 `.zip` 스킬 번들을 고르고 교체 시 선택적으로 `testid:bot-skill-id-input`에 기존 ID를 입력한 뒤 `testid:bot-skill-import-btn`으로 등록·고정한다(파일 미선택 또는 잠금 시 비활성, 등록·교체 시 이전 정책 승인 세대는 자동 무효화된다). |
+| Web (봇 도우미) | `testid:bot-helpers-panel`, `testid:bot-helpers-mode`, `testid:bot-helpers-list`, `testid:bot-helpers-add`, `testid:bot-helpers-max`, `testid:bot-helpers-auto-note` | 봇 설정 패널의 도우미 칸(`bot-helpers-panel.tsx`) | `testid:bot-helpers-mode`에서 `자동`·`직접 고르기`·`끄기`를 고르면 바로 저장된다. `직접 고르기`는 `testid:bot-helpers-add`로 모델을 최대 3개 넣는다. `자동`은 `testid:bot-helpers-auto-note`에 나눌 수 있는 계정 수나 나누지 못하는 이유를 보여 준다. `testid:bot-helpers-max`로 동시에 쓸 개수를 고른다. 설정이 손상되면 `처음 값으로 되돌리기`만 보여 준다. |
 
 ---
 

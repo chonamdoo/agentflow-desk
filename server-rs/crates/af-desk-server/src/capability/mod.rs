@@ -11,6 +11,7 @@ mod studio;
 pub(crate) use sessions::{
     APPROVED_RECALL_PREREQUISITES_VERIFIED, approved_recall_state_for_data_dir,
     conversation_quote_state, conversation_quote_state_for_data_dir,
+    pm_work_tasks_enabled_for_data_dir,
 };
 
 pub use af_protocol::capabilities::{
@@ -84,6 +85,8 @@ pub enum Verb {
     Post,
     GetPost,
     GetPatch,
+    GetPut,
+    Delete,
     Any,
 }
 
@@ -91,6 +94,7 @@ impl Verb {
     fn accepts(self, method: &Method) -> bool {
         match self {
             Verb::Any => true,
+            Verb::Delete => *method == Method::DELETE,
             Verb::Get => *method == Method::GET || *method == Method::HEAD,
             Verb::Post => *method == Method::POST,
             Verb::GetPost => {
@@ -98,6 +102,9 @@ impl Verb {
             }
             Verb::GetPatch => {
                 *method == Method::GET || *method == Method::HEAD || *method == Method::PATCH
+            }
+            Verb::GetPut => {
+                *method == Method::GET || *method == Method::HEAD || *method == Method::PUT
             }
         }
     }
@@ -154,6 +161,7 @@ pub struct ProbeCtx<'a> {
     personal_device_query: Option<State>,
     cli_auto_update: Option<State>,
     af_cli_capabilities: Option<AfCliCapabilitySummary>,
+    completion_checks_override: Option<State>,
     direct_api: Option<DirectApiCapabilityProbe>,
 }
 
@@ -172,6 +180,7 @@ impl<'a> ProbeCtx<'a> {
             personal_device_query: None,
             cli_auto_update: None,
             af_cli_capabilities: None,
+            completion_checks_override: None,
             direct_api: None,
         }
     }
@@ -279,6 +288,17 @@ impl<'a> ProbeCtx<'a> {
 
     pub(crate) fn af_cli_capabilities(&self) -> Option<AfCliCapabilitySummary> {
         self.af_cli_capabilities
+    }
+
+    pub(crate) fn with_completion_checks_state(self, state: State) -> Self {
+        Self {
+            completion_checks_override: Some(state),
+            ..self
+        }
+    }
+
+    pub(crate) fn completion_checks_override(&self) -> Option<State> {
+        self.completion_checks_override
     }
 
     pub(crate) fn data_dir_path(&self) -> Option<&'a std::path::Path> {

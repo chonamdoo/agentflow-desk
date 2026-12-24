@@ -541,6 +541,98 @@ test("an approval chimes, badges the favicon and keeps a sticky toast until reso
   });
 });
 
+test("a tool approval and a start conflict show one waiting count everywhere", async ({
+  page,
+  request,
+}) => {
+  test.setTimeout(120_000);
+  await withIsolatedServer(page, request, async ({ server, projectId }) => {
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto(`${server.url}/projects/${projectId}`);
+    const sidebar = page.getByTestId("app-sidebar");
+    const badge = sidebar.getByTestId("sidebar-inbox-total-badge");
+    const statusbar = page.getByTestId("statusbar-needs-you");
+    const chip = page.getByTestId("ambient-needs-you");
+    const tab = page.getByTestId("mobile-tab-inbox-count");
+    const heading = (count: number) =>
+      page.getByText(`${count} waiting on you`, { exact: true }).first();
+    const expectWide = async (count: number) => {
+      await expect(badge).toHaveText(`${count}`);
+      await expect(statusbar).toHaveText(new RegExp(` ${count}$`));
+      await expect(chip).toHaveText(new RegExp(` ${count}$`));
+    };
+    await expect(statusbar).toHaveText(/ 0$/);
+
+    const { sessionId, toolApproval } = await startApproval(
+      request,
+      server,
+      projectId,
+      "Count the ask",
+      "count",
+    );
+    try {
+      await test.step("a tool approval alone counts without a reload", async () => {
+        await expectWide(1);
+      });
+
+      const { session } = await api<{ session: { workKey: string } }>(
+        request,
+        server,
+        "GET",
+        `/sessions/${encodeURIComponent(sessionId)}/snapshot`,
+      );
+      const duplicate = await request.post(`${server.url}/api/sessions`, {
+        headers: { authorization: `Bearer ${server.token}` },
+        data: {
+          projectId,
+          role: "worker",
+          provider: "claude",
+          autonomy: "supervised",
+          workKey: session.workKey,
+          purpose: "Count the ask again",
+          input: { text: "again" },
+        },
+      });
+      expect(duplicate.status(), await duplicate.text()).toBe(409);
+      await page.reload();
+
+      await test.step("the list, the wide and narrow sidebars and the phone tab agree", async () => {
+        await expectWide(2);
+        await page.goto(`${server.url}/inbox`);
+        await expect(heading(2)).toBeVisible();
+        await expectWide(2);
+        await sidebar.getByRole("button", { name: "Collapse sidebar" }).click();
+        const rail = page.getByTestId("app-sidebar-rail");
+        await expect(rail.getByRole("link", { name: "Confirm" })).toHaveText("2");
+        await page.setViewportSize({ width: 390, height: 844 });
+        await expect(tab).toHaveText("2");
+        await expect(heading(2)).toBeAttached();
+      });
+
+      await test.step("deciding each one lowers every count", async () => {
+        await approveTool(request, server, sessionId, toolApproval);
+        await expect(tab).toHaveText("1");
+        await expect(heading(1)).toBeAttached();
+        await page.getByTestId("conflict-card").getByRole("button", { name: /Skip/ }).click();
+        await expect(tab).toHaveCount(0);
+        await page.setViewportSize({ width: 1440, height: 900 });
+        const rail = page.getByTestId("app-sidebar-rail");
+        await expect(rail.getByRole("link", { name: "Confirm" })).toHaveText("");
+        await expect(statusbar).toHaveText(/ 0$/);
+        await expect(chip).toHaveCount(0);
+      });
+    } finally {
+      await api(
+        request,
+        server,
+        "POST",
+        `/sessions/${encodeURIComponent(sessionId)}/stop`,
+        {},
+      ).catch(() => undefined);
+    }
+  });
+});
+
 test("Open goes straight to the waiting session", async ({ page, request }) => {
   test.setTimeout(90_000);
   await withIsolatedServer(page, request, async ({ server, projectId, markerDir }) => {
