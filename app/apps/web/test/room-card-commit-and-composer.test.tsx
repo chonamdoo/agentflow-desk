@@ -2538,6 +2538,7 @@ describe("Group Room Proposal Card Commits & Composer UX in BotWorkspace", () =>
       roomId: "room-stop-fallback",
       memberCount: 1,
       members: ["bot-architect"],
+      turnOwner: "bot-architect",
     };
 
     rerender(

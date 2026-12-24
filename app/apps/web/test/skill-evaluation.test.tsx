@@ -85,7 +85,7 @@ it("keeps the default off and saves a bounded project policy with no live call",
   expect(toggle.getAttribute("aria-checked")).toBe("false");
   expect(screen.queryByText("실측 계획 승인")).toBeNull();
   fireEvent.click(toggle);
-  fireEvent.click(screen.getByText("AGY"));
+  fireEvent.click(screen.getByText("Antigravity"));
   fireEvent.click(screen.getByText("반복 실패"));
   fireEvent.change(screen.getByLabelText("유휴 시간"), { target: { value: "121" } });
   expect(screen.getByRole("button", { name: "설정 저장" }).hasAttribute("disabled")).toBe(true);
