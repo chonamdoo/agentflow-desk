@@ -17,6 +17,7 @@ use crate::providers::drivers::{
     frame_prompt, is_safe_effort_token, isolated_bin_dir_from_env, json_f64, json_i64,
     json_object_has_error_signal, non_empty_trimmed, parse_json_values_fwd,
 };
+use crate::providers::login_dirs::{LoginDirGuard, LoginDirRule};
 use crate::providers::{
     AccountEnvSpec, AccountRuntimeEnv, ApiKeyEnv, BotRouting, Capabilities, ClaudeControlStdioSpec,
     CliSyncSpec, CliUpdateSpec, ConfigRootSpec, DiscoveryContext, InstallHint, InstructionChannel,
@@ -346,6 +347,8 @@ mod auto_mode_fallback {
                 args,
                 env: spawn.env.clone(),
                 env_remove: spawn.env_remove.clone(),
+                login_guard: spawn.login_guard,
+                settings_at: spawn.settings_at,
             },
             dialect: *dialect,
             startup_timeout: *startup_timeout,
@@ -1112,6 +1115,9 @@ impl ProviderAdapter for ClaudeAdapter {
             blocked_files: &[".credentials.json"],
         }),
         login_store: None,
+        login_dir_rule: LoginDirRule::Argv(|args, run| {
+            crate::providers::claude_isolation::deny_login_dirs(args, run.settings_at, run.dirs)
+        }),
         account_env: AccountEnvSpec {
             profile_dir: ProfileDirEnv::ClaudeConfigDir,
             subscription_env_removals: super::claude_auth::CLAUDE_SUBSCRIPTION_BLOCKED_ENV_VARS,
@@ -1146,6 +1152,10 @@ impl ProviderAdapter for ClaudeAdapter {
             history_hide: false,
             hooks: true,
             skill_switches: true,
+        },
+        skills: super::SkillSpec {
+            project_dir: Some(".claude/skills"),
+            override_store: Some(super::SkillOverrideStore::SettingsJson),
         },
         cli_update: CliUpdateSpec {
             managed_local_cli: REGISTRATION.managed_local_cli,
@@ -1295,14 +1305,27 @@ impl PermissionMapping for ClaudeAdapter {
     }
 }
 
+fn claude_option_value_at(args: &[String], option: &str) -> Option<usize> {
+    let mut at = 0;
+    while at + 1 < args.len() {
+        if args[at] == option {
+            return Some(at + 1);
+        }
+        let skips_value = matches!(
+            args[at].as_str(),
+            "--append-system-prompt" | "--resume" | "--model" | "--effort"
+        );
+        at += if skips_value { 2 } else { 1 };
+    }
+    None
+}
+
 fn append_claude_allowed_tools(args: &mut Vec<String>, extra_tools: &[String]) {
     if extra_tools.is_empty() {
         return;
     }
-    if let Some(idx) = args.iter().position(|arg| arg == "--allowedTools")
-        && idx + 1 < args.len()
-    {
-        let mut existing: Vec<String> = args[idx + 1]
+    if let Some(at) = claude_option_value_at(args, "--allowedTools") {
+        let mut existing: Vec<String> = args[at]
             .split(',')
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -1313,7 +1336,7 @@ fn append_claude_allowed_tools(args: &mut Vec<String>, extra_tools: &[String]) {
                 existing.push(tool.clone());
             }
         }
-        args[idx + 1] = existing.join(",");
+        args[at] = existing.join(",");
     } else {
         args.push("--allowedTools".to_string());
         args.push(extra_tools.join(","));
@@ -1410,19 +1433,22 @@ impl ClaudeAdapter {
             IsolationScope::Session | IsolationScope::Bot => CLAUDE_SESSION_ISOLATION_ARGS,
         };
         args.extend(isolation_args.iter().map(|arg| (*arg).to_string()));
-        if let Some(plan) = isolation_plan.as_ref() {
+        let settings = match isolation_plan.as_ref() {
+            Some(plan) => Some(plan.settings_json.clone()),
+            None => supervised_stdio.then(|| {
+                serde_json::json!({
+                    "permissions": {
+                        "ask": crate::tool_approvals::CLAUDE_SUPERVISED_ASK_TOOLS,
+                    }
+                })
+                .to_string()
+            }),
+        };
+        let settings_at = settings.map(|settings| {
             args.push("--settings".to_string());
-            args.push(plan.settings_json.clone());
-        } else if supervised_stdio {
-            let ask_settings = serde_json::json!({
-                "permissions": {
-                    "ask": crate::tool_approvals::CLAUDE_SUPERVISED_ASK_TOOLS,
-                }
-            })
-            .to_string();
-            args.push("--settings".to_string());
-            args.push(ask_settings);
-        }
+            args.push(settings);
+            args.len() - 1
+        });
         if let Some(rp) = request.instructions.as_deref() {
             args.push("--append-system-prompt".to_string());
             args.push(rp.to_string());
@@ -1575,10 +1601,9 @@ impl ClaudeAdapter {
                 allowed_rules.push("WebFetch".to_string());
             }
             if request.permission.profile() == ToolProfile::NoTools
-                && let Some(idx) = args.iter().position(|arg| arg == "--tools")
-                && idx + 1 < args.len()
+                && let Some(at) = claude_option_value_at(&args, "--tools")
             {
-                let mut existing: Vec<String> = args[idx + 1]
+                let mut existing: Vec<String> = args[at]
                     .split(',')
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
@@ -1589,7 +1614,7 @@ impl ClaudeAdapter {
                         existing.push(tool.clone());
                     }
                 }
-                args[idx + 1] = existing.join(",");
+                args[at] = existing.join(",");
             }
             append_claude_allowed_tools(&mut args, &allowed_rules);
         }
@@ -1764,6 +1789,12 @@ impl ClaudeAdapter {
                 args,
                 env,
                 env_remove,
+                login_guard: LoginDirGuard::for_turn(
+                    SupportedProvider::Claude,
+                    request.isolation,
+                    isolation_plan.is_some(),
+                ),
+                settings_at,
             },
             dialect: StreamDialect::ClaudeStreamJson,
             startup_timeout: Self::DESCRIPTOR.turn.startup_timeout,
@@ -2649,6 +2680,8 @@ mod tests {
                 ],
                 env: BTreeMap::new(),
                 env_remove: Vec::new(),
+                login_guard: Default::default(),
+                settings_at: None,
             },
             dialect: StreamDialect::ClaudeStreamJson,
             startup_timeout: StartupTimeout::Standard,
@@ -3341,6 +3374,17 @@ mod tests {
             .spawn_spec()
             .args
             .clone()
+    }
+
+    #[test]
+    fn an_option_value_that_reads_like_an_option_is_skipped() {
+        let mut args = Vec::new();
+        for flag in ["--append-system-prompt", "--resume", "--model", "--effort"] {
+            args.extend([flag.to_string(), "--tools".to_string()]);
+        }
+        assert_eq!(super::claude_option_value_at(&args, "--tools"), None);
+        args.extend(["--tools".to_string(), "Read".to_string()]);
+        assert_eq!(super::claude_option_value_at(&args, "--tools"), Some(9));
     }
 
     #[test]

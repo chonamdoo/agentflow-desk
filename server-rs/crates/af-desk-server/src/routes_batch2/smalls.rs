@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use af_desk_db::write::{new_uuid, sha256_lower_hex};
 use af_desk_db::write_sessions::RegisterArtifactParams;
 use af_desk_db::{is_provider_disabled, read_disabled_providers, read_settings_json};
+use af_protocol::image_engines::ImageEngine as ImageEngineKind;
 use bytes::Bytes;
 use chrono::Local;
 use http::{Method, StatusCode};
@@ -58,38 +59,6 @@ struct ImageTestParsedRequest {
     project_id: Option<String>,
     generate: bool,
     prompt: String,
-}
-
-enum ImageEngineKind {
-    Codex,
-    Gemini,
-    OpenAi,
-}
-
-impl ImageEngineKind {
-    fn id(&self) -> &'static str {
-        match self {
-            Self::Codex => SupportedProvider::Codex.id(),
-            Self::Gemini => "gemini",
-            Self::OpenAi => "openai",
-        }
-    }
-
-    fn label(&self) -> &'static str {
-        match self {
-            Self::Codex => "Codex",
-            Self::Gemini => "Gemini",
-            Self::OpenAi => "OpenAI Images",
-        }
-    }
-
-    fn default_model(&self) -> &'static str {
-        match self {
-            Self::Codex => "gpt-image-1",
-            Self::Gemini => "gemini-2.5-flash-image",
-            Self::OpenAi => "gpt-image-1",
-        }
-    }
 }
 
 /// Handles `/images/test` and `/setup/claude-sdk*` routes.
@@ -187,15 +156,15 @@ fn parse_image_test_request(
         None | Some(Value::Null) => None,
         Some(Value::String(raw)) => {
             let trimmed = raw.trim();
-            if trimmed != "auto"
-                && trimmed != SupportedProvider::Codex.id()
-                && !matches!(trimmed, "gemini" | "openai")
-            {
+            if trimmed != "auto" && ImageEngineKind::from_id(trimmed).is_none() {
                 return Err(Box::new(b2_err(
                     ctx,
                     StatusCode::BAD_REQUEST,
                     "invalid_image_engine",
-                    "engine must be one of: auto, codex, gemini, openai",
+                    &format!(
+                        "engine must be one of: auto, {}",
+                        ImageEngineKind::ALL.map(ImageEngineKind::id).join(", ")
+                    ),
                 )));
             }
             Some(trimmed.to_string())

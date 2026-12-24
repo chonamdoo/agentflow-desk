@@ -35,6 +35,7 @@ use crate::providers::drivers::{
     non_empty_trimmed, parse_json_objects_rev, parse_json_values_fwd, parse_single_json_payload,
     resolve_account_env_for_spec, run_turn_with_evidence,
 };
+use crate::providers::login_dirs::LoginDirGuard;
 use crate::providers::{
     AccountRuntimeEnv as ProviderAccountRuntimeEnv, BotRouting, BotTurnContext, BotWriteMode,
     EffectiveInstructions, IsolationScope, ProcessSpec, ProfileDirEnv, ProviderError,
@@ -302,6 +303,8 @@ fn legacy_readonly_subagent_invocation(
         args,
         env: BTreeMap::new(),
         env_remove: Vec::new(),
+        login_guard: LoginDirGuard::Unguarded,
+        settings_at: None,
     }
 }
 
@@ -1388,7 +1391,25 @@ pub(crate) fn bot_direct_message_provider_rejection_with_probe(
     }
     let context = bot_turn_context_for_direct_body(&bot, body);
     let owner_ok = is_owner && !body_is_non_owner_direct_origin(body);
-    bot_provider_rejection_for_bot(db, &bot, provider_override, context, None, probe, owner_ok)
+    let rejection = bot_provider_rejection_for_bot(
+        db,
+        &bot,
+        provider_override,
+        context,
+        None,
+        probe,
+        owner_ok,
+    )?;
+    if rejection.is_none()
+        && crate::direct_api::turn::body_requests_effort(body)
+        && matches!(
+            direct_api_selection_gate_with_probe(db, bot_id, None, probe)?,
+            BotSelectionGate::DirectApi(_)
+        )
+    {
+        return Err(crate::direct_api::turn::effort_unsupported_error());
+    }
+    Ok(rejection)
 }
 
 #[cfg(test)]
@@ -5322,7 +5343,7 @@ fn is_bot_cli_provider(provider: &str) -> bool {
 }
 
 pub(crate) fn read_vault_secret_keys(data_dir: &Path) -> BTreeMap<String, Value> {
-    let file = data_dir.join("secrets.json");
+    let file = data_dir.join(crate::provider_secrets_store::SECRETS_FILE_NAME);
     let Ok(raw) = std::fs::read_to_string(file) else {
         return BTreeMap::new();
     };
@@ -7664,6 +7685,11 @@ async fn resolve_bot_execution_target(
     let visual_decision = turn.visual_decision;
     let has_delegation = turn.delegation.is_some();
     let model_selection = turn.model_selection.clone();
+    let requested_effort =
+        crate::direct_api::turn::requests_effort(turn.effort_override.as_deref())
+            || model_selection.as_ref().is_some_and(|selection| {
+                crate::direct_api::turn::requests_effort(selection.effort.as_deref())
+            });
 
     run_db(&runtime.db, move |db| {
         let probe_data =
@@ -7688,6 +7714,9 @@ async fn resolve_bot_execution_target(
                 code: "invalid_visual_decision",
                 message: "Direct API runtimes do not support visual decision turns".to_string(),
             });
+        }
+        if requested_effort {
+            return Err(crate::direct_api::turn::effort_unsupported_error());
         }
         if has_delegation {
             return Err(DbError::Conflict {
@@ -7879,9 +7908,10 @@ async fn run_direct_api_turn(
     before_delivery: Option<&BeforeDeliveryGate>,
 ) -> Result<BotPassesOutcome, CliTurnError> {
     use crate::direct_api::DirectApiErrorDetails as _;
+    use crate::direct_api::turn::DirectApiNextStep;
     use crate::direct_api::{
         DirectApiCallContext, DirectApiCallOutcome, DirectApiMessage, DirectApiRequest,
-        DirectApiStopReason, DirectApiToolResult,
+        DirectApiToolResult,
     };
 
     if !matches!(turn.origin, BotChatOrigin::Direct)
@@ -7948,6 +7978,7 @@ async fn run_direct_api_turn(
                 )
             })
         {
+            check_bot_active(runtime, turn).await?;
             return Err(CliTurnError::new(
                 "direct_api_cancelled",
                 "Direct API turn was cancelled",
@@ -7979,7 +8010,7 @@ async fn run_direct_api_turn(
             max_output_tokens: DIRECT_API_MAX_OUTPUT_TOKENS,
             max_input_tokens: None,
         };
-        let outcome = run_direct_api_executor_call(
+        let outcome = match run_direct_api_executor_call(
             &executor,
             &call_ctx,
             &req,
@@ -7989,7 +8020,15 @@ async fn run_direct_api_turn(
             &mut cancel_watch_rx,
         )
         .await
-        .map_err(|err| CliTurnError::new(err.code(), err.message()))?;
+        {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                if err.code() == "direct_api_cancelled" {
+                    check_bot_active(runtime, turn).await?;
+                }
+                return Err(CliTurnError::new(err.code(), err.message()));
+            }
+        };
         let (response, pin) = match outcome {
             DirectApiCallOutcome::Executed { response, turn_pin } => (response, turn_pin),
             DirectApiCallOutcome::Replayed(_) => {
@@ -8006,7 +8045,10 @@ async fn run_direct_api_turn(
             }
         };
         turn_pin = Some(pin.clone());
-        if response.stop_reason != DirectApiStopReason::ToolUse || response.tool_calls.is_empty() {
+        let next_step = crate::direct_api::turn::next_step(&response).map_err(|unfinished| {
+            CliTurnError::new(unfinished.code, redact_direct_api_text(&unfinished.message))
+        })?;
+        if matches!(next_step, DirectApiNextStep::Answer) {
             let final_text = redact_direct_api_text(&response.text);
             return Ok(BotPassesOutcome::Completed(BotTurnPassResult {
                 text: final_text,
@@ -12649,6 +12691,26 @@ while [ "$i" -lt 1100 ]; do
 done
 "#;
 
+    #[test]
+    fn the_unregistered_subagent_still_runs_without_a_wrapper() {
+        for profile in [
+            ToolProfile::NoTools,
+            ToolProfile::ReadOnlyExplorer,
+            ToolProfile::WriteWorker,
+        ] {
+            let spawn = legacy_readonly_subagent_invocation(
+                LegacySubagentHarness::Cursor,
+                "check",
+                None,
+                None,
+                None,
+                None,
+                profile,
+            );
+            assert_eq!(spawn.login_guard, LoginDirGuard::Unguarded, "{profile:?}");
+        }
+    }
+
     async fn run_fake_cursor(body: &str) -> Result<ProviderCliOutput, CliTurnError> {
         let dir = std::env::temp_dir().join(format!("af-cursor-terminal-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).expect("temp dir");
@@ -12669,6 +12731,8 @@ done
             args: Vec::new(),
             env: BTreeMap::new(),
             env_remove: Vec::new(),
+            login_guard: Default::default(),
+            settings_at: None,
         };
         let output = run_legacy_readonly_subagent_one_shot(
             &cli,
@@ -13719,6 +13783,58 @@ printf '%s\n' '{{"type":"assistant","text":"early"}}'
                 "sk-unit-test-only".to_string(),
             ))));
         (root, data_dir, db, state)
+    }
+
+    #[tokio::test]
+    async fn direct_api_cancel_signal_before_stop_watch_keeps_the_estop_reason() {
+        let (root, data_dir, db, state) =
+            seed_direct_api_unit_fixture("stop-reason", "gpt-5", "acc-sr", "bot-sr");
+        let (_, turn) = prepare_direct_chat_turn(
+            &db,
+            "bot-sr",
+            &json!({"content": "hi"}),
+            Default::default(),
+            af_protocol::policy::ElevationGrant::Owner,
+        )
+        .expect("prepare turn");
+        let turn = turn.expect("turn");
+        let runtime = BotChatRuntime {
+            db: Arc::clone(&db),
+            state,
+            realtime: Arc::new(Batch4State::default()),
+            data_dir,
+        };
+        for (estop, expected) in [(false, "direct_api_cancelled"), (true, "estop_active")] {
+            if estop {
+                db.set_estop(true).expect("enable estop");
+            }
+            let (tx, mut rx) = oneshot::channel::<()>();
+            tx.send(()).expect("send cancel");
+            let target = DirectApiTarget {
+                runtime: crate::direct_api::DirectApiRuntime::OpenaiResponses,
+                model: "gpt-5".to_string(),
+                account_id: "acc-sr".to_string(),
+                binding_generation: 1,
+                key_generation: 1,
+            };
+            let Err(error) = run_direct_api_turn(
+                &runtime,
+                &turn,
+                target,
+                Some(&mut rx),
+                &mut Vec::new(),
+                None,
+            )
+            .await
+            else {
+                panic!("a cancelled turn must not complete");
+            };
+            assert_eq!(error.code, expected);
+        }
+        drop(turn);
+        drop(runtime);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[tokio::test]
