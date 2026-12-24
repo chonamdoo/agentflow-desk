@@ -308,6 +308,7 @@ const AUTOMATION_AUTONOMY_ACTOR_PREFIX: &str = "automation_autonomy_actor:";
 const BOT_WRITE_MODE_ACTOR_PREFIX: &str = "bot_write_mode_actor:";
 const QUEUED_TURN_PROVENANCE_PREFIX: &str = "queued_turn_prov:";
 const LAST_TURN_PROVENANCE_PREFIX: &str = "last_turn_prov:";
+const TURN_SENDER_PREFIX: &str = "turn_sender:";
 const ROOM_QUEUE_GRANT_PREFIX: &str = "room_queue_grant:";
 const ROOM_STEER_GRANT_PREFIX: &str = "room_steer_grant:";
 
@@ -541,6 +542,56 @@ pub fn get_last_turn_provenance_db(db: &DeskDb, session_id: &str) -> Option<Turn
         .flatten()
         .as_deref()
         .and_then(TurnProvenance::decode)
+}
+
+pub fn remember_turn_sender_db(
+    db: &DeskDb,
+    session_id: &str,
+    turn_id: &str,
+    sender: TurnProvenance,
+) {
+    let key = format!("{TURN_SENDER_PREFIX}{session_id}:{turn_id}");
+    let kept = match db.get_policy_flag(&key) {
+        Ok(Some(_)) => Ok(()),
+        Ok(None) => db.set_policy_flag(&key, &sender.encode()),
+        Err(err) => Err(err),
+    };
+    if let Err(err) = kept {
+        eprintln!("policy_shadow: failed to keep turn sender '{key}': {err}");
+    }
+}
+
+fn kept_turn_sender_db(db: &DeskDb, session_id: &str, turn_id: &str) -> Option<TurnProvenance> {
+    let key = format!("{TURN_SENDER_PREFIX}{session_id}:{turn_id}");
+    db.get_policy_flag(&key)
+        .ok()
+        .flatten()
+        .as_deref()
+        .and_then(TurnProvenance::decode)
+}
+
+pub fn waiting_message_sender_db(
+    db: &DeskDb,
+    session_id: &str,
+    turn_id: &str,
+) -> Option<TurnProvenance> {
+    peek_queued_turn_provenance_db(db, session_id, turn_id)
+        .or_else(|| kept_turn_sender_db(db, session_id, turn_id))
+}
+
+pub fn message_sender_db(
+    db: &DeskDb,
+    session_id: &str,
+    turn_id: &str,
+    received_last: bool,
+) -> TurnProvenance {
+    let kept = kept_turn_sender_db(db, session_id, turn_id);
+    let sender = if kept.is_none() && received_last {
+        get_last_turn_provenance_db(db, session_id)
+    } else {
+        kept
+    };
+    sender.unwrap_or_else(TurnProvenance::narrowest)
 }
 
 pub fn room_turn_grant_flags(
