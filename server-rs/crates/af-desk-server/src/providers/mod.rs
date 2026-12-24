@@ -9,9 +9,11 @@ pub mod claude_auth;
 pub mod claude_isolation;
 pub mod codex;
 pub mod codex_auth;
+mod codex_login_dirs;
 pub mod contract;
 pub mod drivers;
 pub mod live_progress;
+pub mod login_dirs;
 #[cfg(feature = "synthetic-provider")]
 pub mod synthetic;
 
@@ -762,6 +764,7 @@ pub struct ProviderDescriptor {
     pub cli_sync: Option<CliSyncSpec>,
     pub config_root: Option<ConfigRootSpec>,
     pub login_store: Option<LoginStoreSpec>,
+    pub login_dir_rule: login_dirs::LoginDirRule,
     pub account_env: AccountEnvSpec,
     pub turn: TurnSpec,
     pub capabilities: Capabilities,
@@ -1168,6 +1171,7 @@ pub struct ConfigRootSpec {
 pub struct LoginStoreSpec {
     pub home_dirs: &'static [&'static str],
     pub files: &'static [&'static str],
+    pub data_dirs: &'static [&'static str],
 }
 
 /// Environment variable bindings for isolated profiles, subscription auth, and API keys.
@@ -1466,6 +1470,18 @@ const fn has_guardable_settings_dirs(descriptor: &ProviderDescriptor) -> bool {
     config_ok && sync_ok
 }
 
+const fn is_guardable_data_dir(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        if !matches!(bytes[index], b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_') {
+            return false;
+        }
+        index += 1;
+    }
+    !bytes.is_empty()
+}
+
 const fn has_guardable_login_dirs(descriptor: &ProviderDescriptor) -> bool {
     let Some(spec) = descriptor.login_store else {
         return true;
@@ -1473,6 +1489,13 @@ const fn has_guardable_login_dirs(descriptor: &ProviderDescriptor) -> bool {
     let mut index = 0;
     while index < spec.home_dirs.len() {
         if !is_guardable_login_dir(spec.home_dirs[index]) {
+            return false;
+        }
+        index += 1;
+    }
+    let mut index = 0;
+    while index < spec.data_dirs.len() {
+        if !is_guardable_data_dir(spec.data_dirs[index]) {
             return false;
         }
         index += 1;
@@ -1504,7 +1527,7 @@ const _: () = {
         );
         assert!(
             has_guardable_login_dirs(SupportedProvider::ALL[index].descriptor()),
-            "login_store home_dirs must be lowercase dot paths without empty, `.` or `..` segments"
+            "login_store home_dirs must be lowercase dot paths without empty, `.` or `..` segments, and data_dirs must be single lowercase names"
         );
         index += 1;
     }
@@ -2589,6 +2612,7 @@ pub struct ProcessSpec {
     pub args: Vec<String>,
     pub env: BTreeMap<String, String>,
     pub env_remove: Vec<String>,
+    pub login_guard: login_dirs::LoginDirGuard,
 }
 
 /// Output stream dialect parsed by `drivers::run_one_shot`.
@@ -2763,6 +2787,7 @@ pub(crate) mod tests {
         login_store: Some(LoginStoreSpec {
             home_dirs: &[".synthetic-store", ".config/synthetic"],
             files: &["synthetic-store.json"],
+            data_dirs: &["synthetic-gated"],
         }),
         account_env: AccountEnvSpec {
             profile_dir: ProfileDirEnv::Custom("SYNTHETIC_HOME"),
@@ -2784,6 +2809,7 @@ pub(crate) mod tests {
         cli_sync: None,
         config_root: None,
         login_store: None,
+        login_dir_rule: login_dirs::LoginDirRule::NoFileTools,
         account_env: AccountEnvSpec {
             profile_dir: ProfileDirEnv::Custom(""),
             subscription_env_removals: &[],
@@ -2885,6 +2911,20 @@ pub(crate) mod tests {
         ] {
             assert!(!is_guardable_login_dir(rejected), "{rejected}");
         }
+        for rejected in [
+            "",
+            ".",
+            "..",
+            "../synthetic",
+            "a/b",
+            "/a",
+            "Synthetic",
+            "a b",
+            "*",
+        ] {
+            assert!(!is_guardable_data_dir(rejected), "{rejected}");
+        }
+        assert!(is_guardable_data_dir("synthetic-gated"));
         for accepted in [".synthetic", ".synthetic/login", ".config/synthetic"] {
             assert!(is_guardable_login_dir(accepted), "{accepted}");
         }
