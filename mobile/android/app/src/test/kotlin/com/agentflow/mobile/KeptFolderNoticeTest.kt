@@ -172,7 +172,7 @@ class KeptFolderNoticeTest {
         return desk
     }
 
-    private class Desk(private val folder: KeptFolder) : Workspace {
+    private class Desk(private val folder: KeptFolder) : TestWorkspace {
         val archived = mutableListOf<String>()
         override suspend fun archiveSession(host: HostProfile, session: String): Result<SessionArchive> {
             archived += session
