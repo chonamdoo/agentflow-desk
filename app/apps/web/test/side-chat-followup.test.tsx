@@ -16,6 +16,7 @@ import { AppShell } from "@/components/shell/app-shell";
 import { ThreadHeader } from "@/components/thread/thread-header";
 import { DropdownMenu, DropdownMenuContent } from "@/components/ui/dropdown-menu";
 import { TooltipProvider } from "@/components/ui/tooltip";
+import { RightPanel } from "@/components/workbench/right-panel";
 import { ClientProvider, type CodeDenClient } from "@/lib/api";
 import { createMockClient } from "@/lib/api/mock";
 import { snapshotKey, useSession, useTranscript } from "@/lib/queries";
@@ -596,6 +597,35 @@ describe("/btw shows the side chat it starts", () => {
   });
 });
 
+it("shows the tab picked between the side chat and a subagent", async () => {
+  const { client, parent } = await world(askedChat);
+  const helper = {
+    id: "t-helper",
+    sessionId: PM,
+    parentThreadId: parent.rootThreadId,
+    parentItemId: null,
+    title: "자료 조사 맡은 일",
+    agentType: null,
+    createdAt: day(2),
+  };
+  const read = await client.getSessionSnapshot(PM);
+  useTranscriptsStore.getState().load({ ...read, threads: [...read.threads, helper] });
+  useLayoutStore.getState().openSideChat(PM, SIDE);
+  useLayoutStore.getState().openChildThread(PM, helper.id);
+  renderWithClient(<RightPanel sessionId={PM} width={460} />, client, { withRouter: true });
+
+  expect(await screen.findByText(helper.title)).toBeTruthy();
+  expect(panel()).toBeNull();
+
+  fireEvent.click(screen.getByRole("tab", { name: "잠깐 물어보기" }));
+  expect(await screen.findByTestId("side-chat-panel")).toBeTruthy();
+  expect(screen.queryByText(helper.title)).toBeNull();
+
+  fireEvent.click(screen.getByRole("tab", { name: "서브에이전트" }));
+  expect(await screen.findByText(helper.title)).toBeTruthy();
+  expect(panel()).toBeNull();
+});
+
 const SCREENS: [string, string][] = [
   ["the project chat", `/projects/${PROJECT}`],
   ["the factory view", `/projects/${PROJECT}/factory/view`],
@@ -683,45 +713,6 @@ describe.each(SCREENS)("a side chat beside %s", (name, path) => {
     act(() => toast.mock.calls[0]?.[1].action.onClick());
     expect(await screen.findByTestId("side-chat-panel")).toBeTruthy();
     expect(router.state.location.href).toBe(path);
-  });
-
-  it("shows the tab picked between the side chat and a subagent", async () => {
-    const { client, parent } = await world(askedChat);
-    const helper = {
-      id: "t-helper",
-      sessionId: PM,
-      parentThreadId: parent.rootThreadId,
-      parentItemId: null,
-      title: "자료 조사 맡은 일",
-      agentType: null,
-      createdAt: day(2),
-    };
-    renderApp(
-      {
-        ...client,
-        getSessionSnapshot: async (id, query) => {
-          const read = await client.getSessionSnapshot(id, query);
-          return id === PM ? { ...read, threads: [...read.threads, helper] } : read;
-        },
-      },
-      path,
-    );
-    await waitFor(() =>
-      expect(useTranscriptsStore.getState().byId[PM]?.threads[helper.id]).toBeDefined(),
-    );
-    await showSideChat(PM);
-    act(() => useLayoutStore.getState().openChildThread(PM, helper.id));
-
-    expect(await screen.findByText(helper.title)).toBeTruthy();
-    expect(panel()).toBeNull();
-
-    fireEvent.click(screen.getByRole("tab", { name: "잠깐 물어보기" }));
-    expect(await screen.findByTestId("side-chat-panel")).toBeTruthy();
-    expect(screen.queryByText(helper.title)).toBeNull();
-
-    fireEvent.click(screen.getByRole("tab", { name: "서브에이전트" }));
-    expect(await screen.findByText(helper.title)).toBeTruthy();
-    expect(panel()).toBeNull();
   });
 
   it("is a sheet on a phone", async () => {
