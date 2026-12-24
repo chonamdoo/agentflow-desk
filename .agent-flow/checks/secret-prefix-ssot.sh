@@ -200,6 +200,7 @@ function emit_violation(path, line_no, message,    ep, er, em) {
 BEGIN {
   prefix_pat = "\"(sk-|sk-ant-|sk-proj-|sk-live-|sk-test-|sk_live_|sk_test_|ghp_|gho_|ghu_|ghs_|ghr_|github_pat_|glpat-|xox[abepr]-|xoxe\\.xox[abepr]-|AKIA|ASIA|akia|asia|AIza|aiza|npm_|pypi-|-----BEGIN( [A-Z0-9 ]*PRIVATE KEY-----)? ?)\""
   table_pat = "(^|[^A-Za-z0-9_])(SECRET_TOKEN_PREFIXES|SECRET_KEY_NAMES|is_mcp_sensitive_key)([^A-Za-z0-9_]|$)"
+  candidate_pat = "SECRET_TOKEN_PREFIXES|SECRET_KEY_NAMES|is_mcp_sensitive_key|(^|[^A-Za-z0-9_])(S(E(C(R(E(T[A-Z_]*)?)?)?)?)?|i(s(_(m(c(p[a-z_]*)?)?)?)?)?)(/[*].*[*]/|\".*\")[A-Za-z_/\"\047]"
   cfg_test_re = "^#\\[[[:space:]]*cfg[[:space:]]*\\([[:space:]]*test[[:space:]]*\\)[[:space:]]*\\]"
   mod_decl_re = "^(pub([[:space:]]*\\([^)]*\\))?[[:space:]]+)?mod[[:space:]]+[A-Za-z_][A-Za-z0-9_]*([[:space:]]*\\{|[[:space:]]*;|$)"
   count = 0
@@ -209,6 +210,14 @@ BEGIN {
 {
   path = $0
   sub(/^\.\//, "", path)
+  candidate = 0
+  while (!candidate && (getline raw < path) > 0) {
+    candidate = (raw ~ prefix_pat || raw ~ candidate_pat)
+  }
+  close(path)
+  if (!candidate) {
+    next
+  }
   pending_cfg_mod = 0
   in_cfg_test = 0
   depth = 0
