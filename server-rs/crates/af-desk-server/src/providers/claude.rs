@@ -342,6 +342,7 @@ mod auto_mode_fallback {
         }
         replaced.then(|| TurnTransport::OneShotCli {
             spawn: ProcessSpec {
+                input: spawn.input.clone(),
                 args,
                 env: spawn.env.clone(),
                 env_remove: spawn.env_remove.clone(),
@@ -1400,9 +1401,6 @@ impl ClaudeAdapter {
             && request.permission.policy() == TurnPermissionPolicy::Supervised
             && !request.permission.rejects_interactive_prompts();
         args.push("-p".to_string());
-        if !supervised_stdio {
-            args.push(framed_prompt.clone());
-        }
         args.push("--output-format".to_string());
         args.push("stream-json".to_string());
         args.push("--verbose".to_string());
@@ -1762,6 +1760,7 @@ impl ClaudeAdapter {
         }
         Ok(TurnTransport::OneShotCli {
             spawn: ProcessSpec {
+                input: (!supervised_stdio).then_some(framed_prompt),
                 args,
                 env,
                 env_remove,
@@ -2642,9 +2641,9 @@ mod tests {
     fn sample_claude_auto_transport() -> TurnTransport {
         TurnTransport::OneShotCli {
             spawn: ProcessSpec {
+                input: Some("hello".to_string()),
                 args: vec![
                     "-p".to_string(),
-                    "hello".to_string(),
                     "--permission-mode".to_string(),
                     "auto".to_string(),
                 ],
@@ -3175,7 +3174,7 @@ mod tests {
     }
 
     #[test]
-    fn claude_prompt_is_delivered_once_by_stdin_when_supervised_and_by_argv_otherwise() {
+    fn claude_prompt_is_delivered_once_by_stdin() {
         use crate::providers::{
             AccountRuntimeEnv, EffectiveInstructions, IsolationScope, ResolvedPermission,
             SupportedProvider, TurnInstructions, TurnRequest,
@@ -3290,8 +3289,9 @@ mod tests {
                         "{label}"
                     );
                 } else {
-                    assert_eq!(argv_deliveries, 1, "{label}: {args:?}");
-                    assert_eq!(args[1], framed, "{label}: {args:?}");
+                    assert_eq!(argv_deliveries, 0, "{label}: {args:?}");
+                    assert_eq!(spawn.input.as_ref(), Some(&framed), "{label}: {args:?}");
+                    assert_eq!(args[1], "--output-format", "{label}: {args:?}");
                     assert!(interactive_control.is_none(), "{label}");
                     assert!(
                         !args
