@@ -373,6 +373,7 @@ case "$1 $2" in
   "attach -nomount")
     [ -z "${FAKE_ATTACH_FAIL:-}" ] || exit 1
     echo "${FAKE_ATTACH_OUTPUT:-/dev/disk9   }"
+    exit "${FAKE_ATTACH_STATUS:-0}"
     ;;
   "detach /dev/disk"*)
     if [ -n "${FAKE_DETACH_WAIT_FILE:-}" ]; then
@@ -1491,6 +1492,17 @@ af-desk-tools::settings_effect_gate effect_test' ] || fail "nested group: $(ran_
     no_memory_disk_left
   done
 
+  for device in "/dev/disk9" "hdiutil: attach failed"; do
+    CASE="output of a failed hdiutil attach is not kept: $device"
+    reset_fixtures
+    run_ok FAKE_UNAME=Darwin FAKE_ATTACH_STATUS=1 FAKE_ATTACH_OUTPUT="$device" "${run[@]}" run
+    disks_are "hdiutil attach -nomount ram://12582912"
+    has "$OUT" "메모리 디스크를 만들지 못해"
+    lacks "$OUT" "메모리 디스크를 떼지 못했습니다"
+    test_env_is "$scratch_tmp" "$disk_db"
+    no_memory_disk_left
+  done
+
   CASE="limit 0 turns the memory disk off"
   reset_fixtures
   run_ok FAKE_UNAME=Darwin SERVER_TESTS_MEMORY_DISK_GB=0 "${run[@]}" run
@@ -2021,6 +2033,34 @@ af-skills-sync sync_matrix matrix_test'
     has "$OUT" "fake feature output $pkg"
   done
   has "$OUT" "nested 끝: 종료값 0"
+
+  CASE="other starts while the feature build is still running and nested waits for it"
+  feature_fixtures
+  run_ok FAKE_MEET="list-feature-af-desk-server:run-other" FAKE_SLOW="list-feature-af-protocol" "${run[@]}" run
+  lacks "$CALLS" "no overlap"
+  before list-feature-af-desk-server run-nested
+  before list-feature-af-protocol run-nested
+
+  CASE="other waits for the feature build when it shares the nested target"
+  feature_fixtures
+  run_blocked FAKE_FAIL_BUILD=af-desk-server FAKE_SLOW="list-feature-af-protocol" "${run[@]}" run
+  has "$OUT" "FAIL: 단계 plain: fail"
+  before list-feature-af-protocol run-other
+  before list-feature-af-protocol run-nested
+
+  CASE="a failing feature build fails the run"
+  feature_fixtures
+  run_blocked FAKE_FAIL_LIST=af-protocol "${run[@]}" run
+  has "$OUT" "FAIL: 단계 feature_build: fail"
+  [ "$(ran_groups)" = "nested other server " ] || fail "groups: $(ran_groups)"
+  called "$SERVER_FEATURE_CALL"
+  called "$PROTOCOL_FEATURE_CALL"
+
+  CASE="no feature line means no feature build"
+  reset_fixtures
+  run_ok "${run[@]}" run
+  has "$OUT" "feature_build 끝: 종료값 0"
+  no_cargo_test
 
   CASE="a feature on another package is run separately even when it is test-support"
   reset_fixtures
