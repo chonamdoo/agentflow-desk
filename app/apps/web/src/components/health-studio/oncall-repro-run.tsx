@@ -24,7 +24,7 @@ import {
 } from "@/components/ui/design-system";
 import { Label } from "@/components/ui/label";
 import { useClient } from "@/lib/api";
-import { isCapabilityAvailable } from "@/lib/capabilities";
+import { isCapabilityAvailable, useCapabilities } from "@/lib/capabilities";
 import { type MessageKey, useI18n } from "@/lib/i18n";
 import { useOptionalSnapshotData } from "@/lib/queries";
 import {
@@ -49,22 +49,35 @@ const OUTCOME: Readonly<Record<string, { key: MessageKey; tone: DsStatusTone }>>
   timed_out: { key: "oncall.run.timedOut", tone: "needs" },
 };
 
-export function OncallReproRun({
-  plan,
-  onChanged,
-}: {
+interface OncallReproRunProps {
   readonly plan: OncallReproPlan;
   readonly onChanged: () => Promise<unknown>;
-}) {
+}
+
+export function OncallReproRun({ plan, onChanged }: OncallReproRunProps) {
+  const { t } = useI18n();
+  const capabilities = useCapabilities();
+  const canLease =
+    isCapabilityAvailable(capabilities, "oncall.repro") &&
+    isCapabilityAvailable(capabilities, "oncall.repro_mobile_lease");
+  const mobile = plan.surface === "android" || plan.surface === "ios";
+
+  if (mobile && canLease) {
+    return <OncallReproRunControls plan={plan} onChanged={onChanged} />;
+  }
+  if (plan.approvalStatus !== "approved_for_sandbox") return null;
+  return (
+    <Well className="border border-line text-xs text-fg2" data-testid="oncall-run-unsupported">
+      {t(mobile ? "oncall.run.unavailable" : "oncall.run.planOnly")}
+    </Well>
+  );
+}
+
+function OncallReproRunControls({ plan, onChanged }: OncallReproRunProps) {
   const client = useClient();
   const { t } = useI18n();
   const id = useId();
-  const canLease = useOptionalSnapshotData(
-    (s) => isCapabilityAvailable(s.capabilities, "oncall.repro_mobile_lease"),
-    false,
-  );
   const projects = useOptionalSnapshotData((s) => s.projects, []);
-  const mobile = plan.surface === "android" || plan.surface === "ios";
   const lease = plan.activeLease ?? null;
   const result = plan.executionResult ?? null;
   const open = isReproAttemptOpen(plan);
@@ -72,13 +85,13 @@ export function OncallReproRun({
   const [pickedProject, setPickedProject] = useState("");
   const [pickedNode, setPickedNode] = useState("");
   const [confirming, setConfirming] = useState(false);
-  const runnable = canLease && mobile && !plan.cleanupReceipt && !finished;
+  const runnable = !plan.cleanupReceipt && !finished;
   const nodesQuery = useQuery({
     networkMode: "always",
     refetchOnReconnect: "always",
     queryKey: ["qa", "nodes", "oncall-repro"],
     queryFn: ({ signal }) => client.qa.listNodes({ signal }),
-    enabled: canLease && mobile && (runnable || lease !== null),
+    enabled: runnable || lease !== null,
     retry: false,
   });
   const start = useMutation({
@@ -94,13 +107,6 @@ export function OncallReproRun({
   });
 
   if (plan.approvalStatus !== "approved_for_sandbox") return null;
-  if (!mobile || !canLease) {
-    return (
-      <Well className="border border-line text-xs text-fg2" data-testid="oncall-run-unsupported">
-        {t(mobile ? "oncall.run.unavailable" : "oncall.run.planOnly")}
-      </Well>
-    );
-  }
 
   const activeProjects = projects.filter((project) => !project.archivedAt);
   const projectId = lease?.projectId || pickedProject || activeProjects[0]?.id || "";

@@ -2,7 +2,9 @@ import { QaNodeListResponse } from "@codeden/contracts";
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { HealthStudioPage, type OncallReproPlan } from "@/components/health-studio";
+import { OncallReproRun } from "@/components/health-studio/oncall-repro-run";
 import { createMockClient } from "@/lib/api/mock";
+import { useCapabilities } from "@/lib/capabilities";
 import { type MessageKey, translate } from "@/lib/i18n";
 import { useLocaleStore } from "@/stores/locale";
 import { renderWithClient } from "./utils";
@@ -63,6 +65,7 @@ async function setup(
     lease?: boolean;
     nodes?: "ios-only" | "revoked-first" | "revoked-only";
     refuse?: { status: number; code: string };
+    repro?: boolean;
   } = {},
 ) {
   const base = createMockClient();
@@ -100,7 +103,10 @@ async function setup(
         schema: snapshot.capabilities?.schema ?? 1,
         items: {
           ...(snapshot.capabilities?.items ?? {}),
-          "oncall.repro": { state: "available" as const },
+          "oncall.repro":
+            opts.repro === false
+              ? { state: "unavailable" as const, reason: "disabled" as const }
+              : { state: "available" as const },
           "oncall.repro_mobile_lease":
             opts.lease === false
               ? { state: "unavailable" as const, reason: "disabled" as const }
@@ -149,6 +155,10 @@ async function setup(
 
 const button = (name: string) => screen.findByRole("button", { name });
 
+function CapabilityProbe() {
+  return useCapabilities() ? <span data-testid="capabilities-loaded" /> : null;
+}
+
 describe("running an approved on-call plan", () => {
   it("runs once on the online node that covers the platform, then shows the new state", async () => {
     const { posts, projectId } = await setup(() => PLAN);
@@ -183,6 +193,53 @@ describe("running an approved on-call plan", () => {
       expect(listNodes).not.toHaveBeenCalled();
     },
   );
+
+  it("offers no lease or cleanup when on-call repro itself is off", async () => {
+    const base = createMockClient();
+    const snapshot = await base.getSnapshot();
+    const listNodes = vi.fn(async () => QaNodeListResponse.parse({ nodes: [], anyOnline: false }));
+    const client = {
+      ...base,
+      qa: { ...base.qa, listNodes },
+      getSnapshot: async () => ({
+        ...snapshot,
+        capabilities: {
+          schema: snapshot.capabilities?.schema ?? 1,
+          items: {
+            ...(snapshot.capabilities?.items ?? {}),
+            "oncall.repro": { state: "unavailable" as const, reason: "disabled" as const },
+            "oncall.repro_mobile_lease": { state: "available" as const },
+          },
+        },
+      }),
+    } as unknown as ReturnType<typeof createMockClient>;
+    renderWithClient(
+      <>
+        <CapabilityProbe />
+        <OncallReproRun plan={PLAN} onChanged={async () => undefined} />
+      </>,
+      client,
+    );
+    await screen.findByTestId("capabilities-loaded");
+    expect(screen.queryByRole("button", { name: "Run" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Clean up" })).toBeNull();
+    expect(screen.getByTestId("oncall-run-unsupported")).toBeTruthy();
+    expect(listNodes).not.toHaveBeenCalled();
+  });
+
+  it("says on the page that on-call repro is off and offers no run or cleanup", async () => {
+    const { posts, listNodes } = await setup(
+      (id) => ({ ...PLAN, activeLease: lease("running", id) }),
+      { repro: false },
+    );
+    expect(
+      await screen.findByText("현재 온콜 자동 재현 기능이 비활성화되어 있습니다."),
+    ).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Run" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Clean up" })).toBeNull();
+    expect(listNodes).not.toHaveBeenCalled();
+    expect(posts).toEqual([]);
+  });
 
   it("keeps Run off when no node covers the platform", async () => {
     await setup(() => PLAN, { nodes: "ios-only" });
