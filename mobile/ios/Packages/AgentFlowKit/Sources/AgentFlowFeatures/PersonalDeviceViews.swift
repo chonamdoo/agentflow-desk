@@ -904,7 +904,7 @@ struct SettingsPersonalDeviceGate: View {
                 PersonalDeviceHubView(store: activeStore)
             } else {
                 EmptyStateCard(
-                    title: "연결된 Desk 호스트가 없습니다",
+                    title: "연결된 Nara 호스트가 없습니다",
                     detail: "호스트와 페어링한 뒤 기기 조회 및 외부 작업 승인을 사용할 수 있습니다."
                 )
             }

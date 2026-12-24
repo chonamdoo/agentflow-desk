@@ -1156,7 +1156,7 @@ impl IssuanceBuildError {
     fn message_ko(&self) -> String {
         match self {
             Self::MissingPairUri => {
-                "서버가 연결 링크를 보내지 않았습니다. Desk 서버를 최신 버전으로 업데이트한 뒤 QR을 다시 발급해 주세요."
+                "서버가 연결 링크를 보내지 않았습니다. Nara 서버를 최신 버전으로 업데이트한 뒤 QR을 다시 발급해 주세요."
                     .to_string()
             }
             Self::Qr(err) => format!("QR 코드 생성 실패: {err}"),
@@ -4164,8 +4164,8 @@ mod tests {
         assert!(not_enabled.contains("휴대폰 연결 켜고 QR 만들기"));
         assert!(!not_enabled.contains("tailscale_not_enabled"));
         assert_eq!(
-            format_pairing_issue_error_ko("Desk 서버에 연결되지 않았습니다."),
-            "Desk 서버에 연결되지 않았습니다."
+            format_pairing_issue_error_ko("Nara 서버에 연결되지 않았습니다."),
+            "Nara 서버에 연결되지 않았습니다."
         );
         let other = "http error 400: {\"error\":{\"code\":\"invalid_scope\",\"message\":\"bad\"}}";
         assert_eq!(format_pairing_issue_error_ko(other), other);

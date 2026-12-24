@@ -35,7 +35,7 @@ export type AfDiagnosisVerdict = z.infer<typeof AfDiagnosisVerdict>;
 export const AF_DIAGNOSIS_VERDICT_LABEL: Readonly<Record<AfDiagnosisVerdict, string>> =
   Object.freeze({
     core_not_reflected: "Core 미반영",
-    desk_display_delayed: "Desk 표시 지연",
+    desk_display_delayed: "Nara 표시 지연",
     normal_display: "정상 표시",
     insufficient_evidence: "근거 부족",
   });

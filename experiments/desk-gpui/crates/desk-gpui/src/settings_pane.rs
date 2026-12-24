@@ -2672,7 +2672,7 @@ impl SettingsPane {
                             });
                         } else if this.client_slot.is_some() {
                             this.apply_computer_action_result(
-                                Err("Desk 서버에 연결되지 않았습니다.".to_string()),
+                                Err("Nara 서버에 연결되지 않았습니다.".to_string()),
                                 cx,
                             );
                         } else {
@@ -2702,7 +2702,7 @@ impl SettingsPane {
                             });
                         } else if this.client_slot.is_some() {
                             this.apply_computer_action_result(
-                                Err("Desk 서버에 연결되지 않았습니다.".to_string()),
+                                Err("Nara 서버에 연결되지 않았습니다.".to_string()),
                                 cx,
                             );
                         } else {
@@ -2734,7 +2734,7 @@ impl SettingsPane {
                             });
                         } else if this.client_slot.is_some() {
                             this.apply_computer_action_result(
-                                Err("Desk 서버에 연결되지 않았습니다.".to_string()),
+                                Err("Nara 서버에 연결되지 않았습니다.".to_string()),
                                 cx,
                             );
                         } else {

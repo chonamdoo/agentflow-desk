@@ -295,13 +295,13 @@ send({
     await expect(reading).toHaveAttribute("data-usage-status", "observed");
     await expect(reading).toContainText("1.2K");
     await expect(observedContext.surface.getByTestId("context-compaction-source")).toHaveText(
-      "Desk 직접 요약 (최근 20개 유지)",
+      "Nara 직접 요약 (최근 20개 유지)",
     );
     await expect(observedContext.surface.getByTestId("context-compaction-policy")).toHaveText(
       "최근 20개 메시지 유지 · 전역 사용자 임계값 미적용",
     );
     await expect(observedContext.surface.getByTestId("context-compaction-counts")).toHaveText(
-      "압축 횟수 · Desk 0 · 프로바이더 1 · 합계 1",
+      "압축 횟수 · Nara 0 · 프로바이더 1 · 합계 1",
     );
     await observedContext.close();
   } finally {

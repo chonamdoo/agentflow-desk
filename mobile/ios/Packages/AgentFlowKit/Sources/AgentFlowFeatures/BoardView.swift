@@ -59,8 +59,8 @@ public struct BoardView: View {
 
                     if connection.state.activeProfile == nil {
                         EmptyStateCard(
-                            title: "연결된 Desk가 없습니다",
-                            detail: "같은 Tailnet의 Desk 데스크톱과 기기를 연결하면 확인 항목이 표시됩니다.",
+                            title: "연결된 Nara가 없습니다",
+                            detail: "같은 Tailnet의 Nara 데스크톱과 기기를 연결하면 확인 항목이 표시됩니다.",
                             actionTitle: "기기 연결",
                             action: onPair
                         )

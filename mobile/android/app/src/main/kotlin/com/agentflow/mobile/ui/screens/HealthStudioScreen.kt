@@ -122,7 +122,7 @@ fun HealthStudioScreen(
         if (!connected) {
             item(key = "unpaired") {
                 EmptyStateCard(
-                    title = "연결된 Desk가 없습니다",
+                    title = "연결된 Nara가 없습니다",
                     body = "데스크톱과 기기를 연결하면 봇 실행 상태와 비용, 문제 재현, 스킬 자동 개선을 볼 수 있습니다.",
                     actionLabel = "기기 연결",
                     onAction = onOpenPairing,

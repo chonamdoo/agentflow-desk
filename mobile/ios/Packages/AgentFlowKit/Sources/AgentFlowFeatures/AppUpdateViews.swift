@@ -741,10 +741,10 @@ public struct DeviceUpdateMenuSheet: View {
             .accessibilityIdentifier("device-menu-app-updates")
 
             VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
-                Text(activeHostLabel ?? "연결된 Desk 없음")
+                Text(activeHostLabel ?? "연결된 Nara 없음")
                     .font(.system(size: AgentFlowLegacyTypeSize.v14, weight: .semibold))
                     .foregroundStyle(palette.fg2)
-                Text(isConnected ? "연결됨 · 기기 설정이나 다시 연결을 열 수 있어요." : "오프라인 · QR 또는 연결 주소로 Desk를 연결하세요.")
+                Text(isConnected ? "연결됨 · 기기 설정이나 다시 연결을 열 수 있어요." : "오프라인 · QR 또는 연결 주소로 Nara를 연결하세요.")
                     .font(.system(size: AgentFlowLegacyTypeSize.v14, weight: .regular))
                     .foregroundStyle(palette.fg2)
             }

@@ -615,7 +615,7 @@ fn resolve_strict_dir_under(
             return Err((
                 StatusCode::FORBIDDEN,
                 "path_escape",
-                "Path is outside allowed Desk root".to_string(),
+                "Path is outside allowed Nara root".to_string(),
             ));
         }
     };
@@ -658,7 +658,7 @@ fn resolve_strict_dir_under(
                 return Err((
                     StatusCode::FORBIDDEN,
                     "path_escape",
-                    "Path escapes allowed Desk root".to_string(),
+                    "Path escapes allowed Nara root".to_string(),
                 ));
             }
         }
@@ -668,7 +668,7 @@ fn resolve_strict_dir_under(
         return Err((
             StatusCode::FORBIDDEN,
             "path_escape",
-            "Path cannot equal allowed Desk root".to_string(),
+            "Path cannot equal allowed Nara root".to_string(),
         ));
     }
 
@@ -679,7 +679,7 @@ fn resolve_strict_dir_under(
             return Err((
                 StatusCode::FORBIDDEN,
                 "path_escape",
-                "Canonical path escapes allowed Desk root".to_string(),
+                "Canonical path escapes allowed Nara root".to_string(),
             ));
         }
         Ok(resolved)
@@ -804,7 +804,7 @@ fn resolve_eval_file_under(
             return Err((
                 StatusCode::FORBIDDEN,
                 "path_escape",
-                "Canonical skill-eval-loop path escapes allowed Desk root".to_string(),
+                "Canonical skill-eval-loop path escapes allowed Nara root".to_string(),
             ));
         }
         Some(resolved)
@@ -5159,7 +5159,7 @@ pub async fn handle(
                 return Some(json_error_opts(
                     StatusCode::FORBIDDEN,
                     "owner_required",
-                    "Only the Desk owner can save direct API provider bindings.",
+                    "Only the Nara owner can save direct API provider bindings.",
                     ctx.csp_host,
                     ctx.skip_csp,
                 ));
@@ -6742,7 +6742,7 @@ async fn handle_bot_subroute(
             return Some(json_no_store_response(json_error_opts(
                 StatusCode::FORBIDDEN,
                 "owner_required",
-                "Only the Desk owner can manage direct API budgets.",
+                "Only the Nara owner can manage direct API budgets.",
                 ctx.csp_host,
                 ctx.skip_csp,
             )));

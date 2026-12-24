@@ -1083,7 +1083,7 @@ class StateJourneyRealServerAvdTest {
             assertTrue(
                 "Localized offline error and retry button must render during proxy outage (labels=${safeVisibleLabels()})",
                 waitForCondition(20_000L) {
-                    hasAnyNodeWithText("Desk에 연결할 수 없습니다") &&
+                    hasAnyNodeWithText("Nara에 연결할 수 없습니다") &&
                         hasSubstringNode("호스트에 연결할 수 없습니다") &&
                         hasAnyNodeWithText("다시 시도")
                 },
@@ -1095,7 +1095,7 @@ class StateJourneyRealServerAvdTest {
             assertTrue(
                 "C45_COMPLETED_STATE_REGRESSED: UI must clear offline error and converge with real server after proxy restore (labels=${safeVisibleLabels()})",
                 waitForCondition(20_000L) {
-                    !hasAnyNodeWithText("Desk에 연결할 수 없습니다") && hasAnyNodeWithText(args.botName)
+                    !hasAnyNodeWithText("Nara에 연결할 수 없습니다") && hasAnyNodeWithText(args.botName)
                 },
             )
         } finally {

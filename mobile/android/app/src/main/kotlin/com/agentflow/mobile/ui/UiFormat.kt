@@ -66,7 +66,7 @@ object UiFormat {
         }
         val normalizedHost = hostPart.lowercase(Locale.ROOT)
         if (normalizedHost == "127.0.0.1" || normalizedHost == "10.0.2.2" || normalizedHost == "::1" || normalizedHost == "localhost") {
-            return "로컬 Desk ($authority)"
+            return "로컬 Nara ($authority)"
         }
         if (isIpLiteral(hostPart)) {
             return authority

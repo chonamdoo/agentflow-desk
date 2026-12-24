@@ -6428,7 +6428,7 @@ mod tests {
         state.model_default_in_flight = state.model_default_in_flight.saturating_add(1);
         state.apply_model_default_saved_locally(&key_c, payload_c);
         state
-            .apply_model_default_save_error(confirmed_b, "Desk 서버에 연결되지 않았습니다.".into());
+            .apply_model_default_save_error(confirmed_b, "Nara 서버에 연결되지 않았습니다.".into());
         assert_eq!(state.model_default_in_flight, 0);
         assert!(state.model_default_dirty);
         assert_eq!(state.status_notice_ko, None);
@@ -6437,7 +6437,7 @@ mod tests {
                 .error_notice_ko
                 .as_deref()
                 .unwrap_or("")
-                .contains("Desk 서버에 연결되지 않았습니다.")
+                .contains("Nara 서버에 연결되지 않았습니다.")
         );
         assert_eq!(
             state

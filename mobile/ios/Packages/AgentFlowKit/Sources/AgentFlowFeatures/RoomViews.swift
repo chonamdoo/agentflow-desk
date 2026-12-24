@@ -120,7 +120,7 @@ public struct CreateRoomSheetView: View {
                             tone: .needs,
                             icon: "person.2",
                             title: "봇이 2명 이상 필요합니다",
-                            detail: "현재 등록된 봇이 \(bots.count)명입니다. Desk에서 봇을 추가한 뒤 그룹 대화를 만들 수 있습니다."
+                            detail: "현재 등록된 봇이 \(bots.count)명입니다. Nara에서 봇을 추가한 뒤 그룹 대화를 만들 수 있습니다."
                         )
                     } else {
                         VStack(spacing: AgentFlowSpace.u2) {

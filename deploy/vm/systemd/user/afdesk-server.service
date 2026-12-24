@@ -1,5 +1,5 @@
 [Unit]
-Description=AgentFlow Desk Server (headless host)
+Description=Nara Server (headless host)
 ConditionUser=afdesk
 ConditionPathExists=/run/afdesk/start-ok
 ConditionPathExists=!/var/lib/afdesk/deploy/server-hold

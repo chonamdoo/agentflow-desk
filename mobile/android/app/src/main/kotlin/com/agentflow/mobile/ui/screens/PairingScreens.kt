@@ -329,7 +329,7 @@ internal fun PairingEntryScreen(
             item { QrScanner(onScanned = actions.onStage) }
             item {
                 Text(
-                    "데스크톱 Desk의 모바일 연결 화면에 있는 QR을 사각형 안에 맞추세요.",
+                    "데스크톱 Nara의 모바일 연결 화면에 있는 QR을 사각형 안에 맞추세요.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = tokens.fg2,
                 )

@@ -643,7 +643,7 @@ fun QaListScreen(
         if (!connected) {
             item {
                 EmptyStateCard(
-                    title = "연결된 Desk가 없습니다",
+                    title = "연결된 Nara가 없습니다",
                     body = "호스트에 연결하면 모바일 QA 요청과 결과를 볼 수 있습니다.",
                 )
             }

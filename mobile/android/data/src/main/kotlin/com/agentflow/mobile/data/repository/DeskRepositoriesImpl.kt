@@ -351,7 +351,7 @@ class ApprovalRepositoryImpl @Inject constructor(
             return Result.success(
                 refused(
                     decision.approvalId,
-                    "거부 — 연결된 Desk 호스트가 없어 승인 동사를 전송하지 않았습니다",
+                    "거부 — 연결된 Nara 호스트가 없어 승인 동사를 전송하지 않았습니다",
                 ),
             )
         }
@@ -762,7 +762,7 @@ class BotStreamRepositoryImpl @Inject constructor(
                     val (key, profile) = pair ?: run {
                         emit(
                             AgUiStreamSignal.StreamError(
-                                message = "연결된 Desk 호스트가 없습니다. 연결 탭에서 Tailscale 호스트를 연결하세요.",
+                                message = "연결된 Nara 호스트가 없습니다. 연결 탭에서 Tailscale 호스트를 연결하세요.",
                                 willRetry = false,
                             ),
                         )
@@ -881,7 +881,7 @@ class EstopRepositoryImpl @Inject constructor(
 
     private fun requireHostSession(): Pair<HostProfile, com.agentflow.mobile.core.network.interceptor.ActiveHostEndpoint?> {
         val active = hostRepository.activeProfile.value
-            ?: throw IllegalStateException("연결된 Desk 호스트가 없어 전체 봇 멈춤 상태를 변경할 수 없습니다")
+            ?: throw IllegalStateException("연결된 Nara 호스트가 없어 전체 봇 멈춤 상태를 변경할 수 없습니다")
         if (sessionExpiry.isExpired(active)) throw UnauthorizedSessionException()
         val endpoint = registry.snapshot()?.takeIf { it.baseUrl == active.baseUrl }
         return active to endpoint

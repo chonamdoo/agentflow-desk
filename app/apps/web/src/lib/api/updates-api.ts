@@ -45,7 +45,7 @@ export function rollbackSelfUpdate(api: UpdatesApi): Promise<UpdateStatus> {
 }
 
 export function fetchServerDeployment(api: UpdatesApi): Promise<ServerDeployment> {
-  if (!api.http) return Promise.reject(new Error("server deployment needs a Desk server"));
+  if (!api.http) return Promise.reject(new Error("server deployment needs a Nara server"));
   return api.http.get("/updates/deployment", (value) => ServerDeployment.parse(value));
 }
 

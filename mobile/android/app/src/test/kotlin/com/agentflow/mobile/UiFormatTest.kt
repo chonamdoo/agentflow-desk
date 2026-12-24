@@ -45,10 +45,10 @@ class UiFormatTest {
 
     @Test
     fun hostLabelPreservesIpAddressesAndTrimsHostnameSuffixes() {
-        assertEquals("로컬 Desk (127.0.0.1:4317)", UiFormat.hostLabel("http://127.0.0.1:4317"))
-        assertEquals("로컬 Desk (10.0.2.2:4317)", UiFormat.hostLabel("http://10.0.2.2:4317"))
-        assertEquals("로컬 Desk ([::1]:4317)", UiFormat.hostLabel("http://[::1]:4317"))
-        assertEquals("로컬 Desk (localhost:4317)", UiFormat.hostLabel("http://localhost:4317"))
+        assertEquals("로컬 Nara (127.0.0.1:4317)", UiFormat.hostLabel("http://127.0.0.1:4317"))
+        assertEquals("로컬 Nara (10.0.2.2:4317)", UiFormat.hostLabel("http://10.0.2.2:4317"))
+        assertEquals("로컬 Nara ([::1]:4317)", UiFormat.hostLabel("http://[::1]:4317"))
+        assertEquals("로컬 Nara (localhost:4317)", UiFormat.hostLabel("http://localhost:4317"))
         assertEquals("192.168.0.4:4317", UiFormat.hostLabel("http://192.168.0.4:4317"))
         assertEquals("100.64.0.1:4317", UiFormat.hostLabel("https://100.64.0.1:4317"))
         assertEquals("m5-studio", UiFormat.hostLabel("https://m5-studio.tail8f2.ts.net:8787"))

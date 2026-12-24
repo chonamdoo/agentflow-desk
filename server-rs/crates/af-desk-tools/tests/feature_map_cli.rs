@@ -104,7 +104,7 @@ fn feature_map_cli_passes_main_bundle_json_and_self_test() {
         String::from_utf8_lossy(&main_run.stderr)
     );
     let main_stdout = String::from_utf8_lossy(&main_run.stdout);
-    assert!(main_stdout.contains("PASS: Desk Feature Map selectors verified"));
+    assert!(main_stdout.contains("PASS: Nara Feature Map selectors verified"));
     assert!(
         main_stdout.contains("PASS [web-controls]: "),
         "{main_stdout}"

@@ -346,7 +346,7 @@ impl QaPane {
         });
         if !self.connected {
             self.artifact_preview = Some(QaArtifactPreviewState::Error(
-                "Desk 서버에 연결되지 않았습니다.".to_string(),
+                "Nara 서버에 연결되지 않았습니다.".to_string(),
             ));
             cx.notify();
             return;
@@ -358,7 +358,7 @@ impl QaPane {
             .and_then(|guard| guard.clone())
         else {
             self.artifact_preview = Some(QaArtifactPreviewState::Error(
-                "증거를 불러올 Desk 클라이언트가 연결되지 않았습니다.".to_string(),
+                "증거를 불러올 Nara 클라이언트가 연결되지 않았습니다.".to_string(),
             ));
             cx.notify();
             return;

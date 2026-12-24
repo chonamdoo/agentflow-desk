@@ -50,7 +50,7 @@ fn direct_api_account_rejection(
         return Some(json_error_opts(
             StatusCode::FORBIDDEN,
             "owner_required",
-            "Only the Desk owner can manage direct API provider accounts.",
+            "Only the Nara owner can manage direct API provider accounts.",
             ctx.csp_host,
             ctx.skip_csp,
         ));
@@ -67,7 +67,7 @@ async fn direct_api_account_capability_rejection(
         return Some(json_error_opts(
             StatusCode::FORBIDDEN,
             "owner_required",
-            "Only the Desk owner can manage direct API provider accounts.",
+            "Only the Nara owner can manage direct API provider accounts.",
             ctx.csp_host,
             ctx.skip_csp,
         ));
@@ -822,7 +822,7 @@ pub async fn handle(
                         return Some(json_error_opts(
                             StatusCode::FORBIDDEN,
                             "owner_required",
-                            "Only the Desk owner can inspect provider account impact.",
+                            "Only the Nara owner can inspect provider account impact.",
                             ctx.csp_host,
                             ctx.skip_csp,
                         ));
@@ -5003,7 +5003,7 @@ async fn handle_provider_account_logout(
         return json_error_opts(
             StatusCode::FORBIDDEN,
             "owner_required",
-            "Only the Desk owner can log out provider accounts.",
+            "Only the Nara owner can log out provider accounts.",
             ctx.csp_host,
             ctx.skip_csp,
         );

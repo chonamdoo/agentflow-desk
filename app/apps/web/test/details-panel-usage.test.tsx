@@ -830,10 +830,10 @@ it("renders Desk bot window policy, split counts, and scopes query by conversati
     "Last 20 messages · Global user threshold not applied",
   );
   expect(screen.getByTestId("context-compaction-source").textContent).toBe(
-    "Desk direct summary (last 20 messages)",
+    "Nara direct summary (last 20 messages)",
   );
   expect(screen.getByTestId("context-compaction-counts").textContent).toBe(
-    "Compactions · Desk 2 · Provider 1 · Total 3",
+    "Compactions · Nara 2 · Provider 1 · Total 3",
   );
   expect(screen.queryByTestId("session-compaction-controls")).toBeNull();
 });

@@ -45,7 +45,7 @@ pub const MCP_SESSION_ISOLATION_NOTICE: &str = "보안 격리 정책에 따라 �
 
 /// User-facing notice warning about duplicate instructions when syncing to external CLIs on a default profile.
 pub const CLI_SYNC_DEFAULT_PROFILE_NOTICE: &str =
-    "기본 프로필 계정에서 외부 CLI에 동기화하면 Desk 세션과 지침이 중복 적용될 수 있습니다.";
+    "기본 프로필 계정에서 외부 CLI에 동기화하면 Nara 세션과 지침이 중복 적용될 수 있습니다.";
 
 /// Callback triggered when returning from `AgentConfigPane` to Settings.
 pub type BackToSettingsCallback = Arc<dyn Fn(&mut Window, &mut App) + Send + Sync>;

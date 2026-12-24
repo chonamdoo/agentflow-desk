@@ -96,7 +96,7 @@ pub fn resolve_desk_home_with(
     }
     let home = user_home.ok_or_else(|| {
         DeskError::InvalidConfig(
-            "cannot resolve Desk home directory: HOME environment variable is unset".to_string(),
+            "cannot resolve Nara home directory: HOME environment variable is unset".to_string(),
         )
     })?;
     let preferred = home.join(".agentflow-desk");
@@ -116,7 +116,7 @@ pub async fn discover_local_desk(explicit_home: Option<&Path>) -> Result<Discove
     let lock_raw = fs::read_to_string(&lock_path).map_err(|err| {
         if err.kind() == std::io::ErrorKind::NotFound {
             DeskError::Transport(format!(
-                "no running Desk server found (missing {})",
+                "no running Nara server found (missing {})",
                 lock_path.display()
             ))
         } else {
@@ -151,7 +151,7 @@ pub async fn discover_local_desk(explicit_home: Option<&Path>) -> Result<Discove
     let health = DeskClient::probe_health(&base_url).await?;
     if !health.ok {
         return Err(DeskError::Transport(format!(
-            "Desk server at {base_url} reported ok=false"
+            "Nara server at {base_url} reported ok=false"
         )));
     }
 
@@ -254,7 +254,7 @@ fn verify_server_pid_owned(
     let self_uid = resolve_self_uid()?;
     let Some(live) = inspect_process(pid)? else {
         return Err(DeskError::Transport(format!(
-            "Desk server PID {pid} is not running"
+            "Nara server PID {pid} is not running"
         )));
     };
     let backend_record = read_matching_backend_record(home_dir, pid);
@@ -315,12 +315,12 @@ fn verify_server_process_identity(
     }
     if live.state.starts_with('Z') {
         return Err(DeskError::Transport(format!(
-            "Desk server PID {pid} is not running"
+            "Nara server PID {pid} is not running"
         )));
     }
     if live.uid != self_uid {
         return Err(DeskError::Transport(format!(
-            "Desk server PID {pid} is owned by uid {}, expected {self_uid}",
+            "Nara server PID {pid} is owned by uid {}, expected {self_uid}",
             live.uid
         )));
     }
@@ -328,37 +328,37 @@ fn verify_server_process_identity(
     if let Some(rec) = backend_record {
         if normalize_whitespace(&live.start_time) != normalize_whitespace(&rec.start_time) {
             return Err(DeskError::Transport(format!(
-                "Desk server PID {pid} start time does not match desktop/backend.json"
+                "Nara server PID {pid} start time does not match desktop/backend.json"
             )));
         }
         if !rec.command_line.trim().is_empty()
             && normalize_whitespace(&live.command_line) != normalize_whitespace(&rec.command_line)
         {
             return Err(DeskError::Transport(format!(
-                "Desk server PID {pid} command line does not match desktop/backend.json"
+                "Nara server PID {pid} command line does not match desktop/backend.json"
             )));
         }
     }
 
     let lock_secs = parse_iso8601_utc_secs(expected_started_at).ok_or_else(|| {
         DeskError::Transport(format!(
-            "Desk server PID {pid} has invalid startedAt timestamp in server.json"
+            "Nara server PID {pid} has invalid startedAt timestamp in server.json"
         ))
     })?;
     let proc_secs = parse_lstart_utc_secs(&live.start_time).ok_or_else(|| {
         DeskError::Transport(format!(
-            "Desk server PID {pid} reported unparseable process start time"
+            "Nara server PID {pid} reported unparseable process start time"
         ))
     })?;
 
     if proc_secs > lock_secs + MAX_START_TIME_FUTURE_SKEW_SECS {
         return Err(DeskError::Transport(format!(
-            "Desk server PID {pid} started after server.json timestamp (possible PID reuse)"
+            "Nara server PID {pid} started after server.json timestamp (possible PID reuse)"
         )));
     }
     if lock_secs - proc_secs > MAX_START_TIME_LAG_SECS {
         return Err(DeskError::Transport(format!(
-            "Desk server PID {pid} start time predates server.json (possible PID reuse)"
+            "Nara server PID {pid} start time predates server.json (possible PID reuse)"
         )));
     }
 
@@ -373,7 +373,7 @@ fn verify_server_command_line(
     let normalized = normalize_whitespace(command_line);
     if normalized.is_empty() {
         return Err(DeskError::Transport(format!(
-            "Desk server PID {pid} has empty command line"
+            "Nara server PID {pid} has empty command line"
         )));
     }
 
@@ -382,13 +382,13 @@ fn verify_server_command_line(
         && !paths_equivalent(Path::new(&cmd_home), home_dir)
     {
         return Err(DeskError::Transport(format!(
-            "Desk server PID {pid} belongs to a different Desk home"
+            "Nara server PID {pid} belongs to a different Nara home"
         )));
     }
 
     if !has_server_entrypoint_token(&without_home) {
         return Err(DeskError::Transport(format!(
-            "Desk server PID {pid} command line does not match Nara server"
+            "Nara server PID {pid} command line does not match Nara server"
         )));
     }
 

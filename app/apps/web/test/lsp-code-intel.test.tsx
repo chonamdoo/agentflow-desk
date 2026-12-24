@@ -338,7 +338,7 @@ describe("CodeIntelPanel", () => {
     renderPanel({}, clientWithLsp({ state: "unavailable", reason: "not_built" }));
     await openPanel();
     expect(
-      await screen.findByText(/이 Desk 서버 버전은 코드 분석을 지원하지 않습니다/),
+      await screen.findByText(/이 Nara 서버 버전은 코드 분석을 지원하지 않습니다/),
     ).toBeTruthy();
     expect(calls.filter((c) => c.url.includes("/api/lsp/"))).toEqual([]);
   });
@@ -376,7 +376,7 @@ describe("CodeIntelPanel", () => {
     renderPanel({}, clientWithLsp(null));
     await openPanel();
     expect(
-      await screen.findByText(/이 Desk 서버 버전은 코드 분석을 지원하지 않습니다/),
+      await screen.findByText(/이 Nara 서버 버전은 코드 분석을 지원하지 않습니다/),
     ).toBeTruthy();
     expect(screen.queryByRole("button", { name: "진단 실행" })).toBeNull();
     expect(calls.filter((c) => c.url.includes("/api/lsp/"))).toEqual([]);

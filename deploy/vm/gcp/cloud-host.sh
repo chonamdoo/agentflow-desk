@@ -51,7 +51,7 @@ Usage:
   cloud-host.sh use-local [--desk-home <path>]
 
 Commands:
-  up         Provision/reuse GCP Seoul VM, bootstrap pure-Rust AgentFlow Desk
+  up         Provision/reuse GCP Seoul VM, bootstrap pure-Rust Nara
              headless server + Tailscale, enforce zero public ingress, and
              register the cloud profile for the desktop app target switcher.
   deploy     Build this main commit on the VM and hand it to afdesk-hostctl deploy.
@@ -75,7 +75,7 @@ Options:
   --machine-type <type>    Machine type for create-vm.sh (default: e2-standard-4)
   --network <name>         VPC network (default: default)
   --tag <network-tag>      Target network tag (default: afdesk-vm)
-  --desk-home <path>       Local AgentFlow Desk home (default: ~/.agentflow-desk)
+  --desk-home <path>       Local Nara home (default: ~/.agentflow-desk)
   --destination <target>   SSH destination (e.g. afdesk@100.x.y.z) for register
   --ssh-key <path>         SSH attach private key path override
   --attach-port <port>     Remote ssh-attach port (default: 4327)
@@ -348,7 +348,7 @@ open_iap_session() {
     --project="$PROJECT" --network="$NETWORK" --direction=INGRESS \
     --priority="$IAP_PRIORITY" --action=ALLOW --rules="tcp:22" \
     --source-ranges="$IAP_SOURCE_CIDR" --target-tags="$NETWORK_TAG" \
-    --description="Temporary IAP-only SSH bootstrap for AgentFlow Desk" >/dev/null
+    --description="Temporary IAP-only SSH bootstrap for Nara" >/dev/null
   IAP_CREATED=1
 
   echo "Waiting for IAP SSH connectivity to $INSTANCE_NAME ($ZONE)..."
@@ -428,7 +428,7 @@ REMOTE_EOF
 if [ "$SUBCMD" = "deploy" ]; then
   if [ "$DRY_RUN" -eq 1 ]; then
     cat <<EOF
-[dry-run] Deploy the AgentFlow Desk server at HEAD to ${INSTANCE_NAME} (project=${PROJECT}, zone=${ZONE}):
+[dry-run] Deploy the Nara server at HEAD to ${INSTANCE_NAME} (project=${PROJECT}, zone=${ZONE}):
   1. Require HEAD to be a first-parent commit of origin/main
   2. Apply temporary IAP-only TCP:22 rule (${IAP_RULE_NAME}, source=${IAP_SOURCE_CIDR}, priority=${IAP_PRIORITY})
   3. Upload server-rs + deploy/vm, build on the VM and pack one release bundle (init-layout=${INIT_LAYOUT})
@@ -612,7 +612,7 @@ EOF
 
 upload_bundle afdesk-bootstrap.tar.gz
 
-echo "Building and provisioning pure-Rust AgentFlow Desk on $INSTANCE_NAME..."
+echo "Building and provisioning pure-Rust Nara on $INSTANCE_NAME..."
 {
   printf 'TS_KEY=%q\n' "${AFDESK_TAILSCALE_AUTHKEY:-}"
   cat <<'REMOTE_EOF'
@@ -715,7 +715,7 @@ Cloud Host Ready:
   Registry     : ${REGISTRY_FILE}
   GCP VM       : ${PROJECT} / ${ZONE} / ${INSTANCE_NAME}
 
-Select '${LABEL}' in the AgentFlow Desk header switcher (로컬 / 클라우드) to attach.
+Select '${LABEL}' in the Nara header switcher (로컬 / 클라우드) to attach.
 When idle, stop compute billing with:
   deploy/vm/gcp/cloud-host.sh stop --project ${PROJECT} --zone ${ZONE} --instance ${INSTANCE_NAME}
 EOF

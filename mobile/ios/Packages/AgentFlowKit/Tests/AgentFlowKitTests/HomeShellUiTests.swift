@@ -246,7 +246,7 @@ final class HomeShellUiTests: XCTestCase {
         XCTAssertEqual(unpairedTop.tone, .idle)
 
         let connectedCalmTop = HomeConnectionPillState.resolve(isConnected: true, pendingConfirmations: 0)
-        XCTAssertEqual(connectedCalmTop.title, "Desk 연결됨")
+        XCTAssertEqual(connectedCalmTop.title, "Nara 연결됨")
         XCTAssertEqual(connectedCalmTop.action, .openSettings)
         XCTAssertEqual(connectedCalmTop.tone, .done)
 

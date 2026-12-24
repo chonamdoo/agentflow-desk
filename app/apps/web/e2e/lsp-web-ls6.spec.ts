@@ -441,7 +441,7 @@ async function withLegacyProxy(
 }
 
 const UNSUPPORTED_NOTICE =
-  "이 Desk 서버 버전은 코드 분석을 지원하지 않습니다. 서버를 업데이트하면 쓸 수 있습니다.";
+  "이 Nara 서버 버전은 코드 분석을 지원하지 않습니다. 서버를 업데이트하면 쓸 수 있습니다.";
 
 async function openCodeIntel(page: Page) {
   const toggle = page.getByRole("button", { name: "코드 분석", exact: true });

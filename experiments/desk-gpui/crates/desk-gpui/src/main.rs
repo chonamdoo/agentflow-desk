@@ -501,7 +501,7 @@ async fn project_archive_entries(
 ) -> Result<Vec<DirectoryEntry>, &'static str> {
     let client = backend
         .current_desk_client()
-        .ok_or("Desk 서버에 연결한 뒤 보관함을 다시 여세요.")?;
+        .ok_or("Nara 서버에 연결한 뒤 보관함을 다시 여세요.")?;
     let mut entries = Vec::new();
     let mut cursors = HashSet::new();
     let mut cursor = None;
@@ -2973,7 +2973,7 @@ impl DeskApp {
                                     div()
                                         .text_size(px(type_scale::XS3))
                                         .text_color(rgb(palette.text_tertiary))
-                                        .child("로컬 Desk 서버 및 저장소에서 실행"),
+                                        .child("로컬 Nara 서버 및 저장소에서 실행"),
                                 ),
                         ),
                 )
@@ -17446,7 +17446,7 @@ impl DeskApp {
         }
         let Some(base_url) = self.backend.current_base_url() else {
             self.server_error = Some(crate::banners::format_connection_error_ko(
-                "Not connected to Desk server",
+                "Not connected to Nara server",
             ));
             cx.notify();
             return;
@@ -18418,7 +18418,7 @@ impl DeskApp {
                             .whitespace_nowrap()
                             .text_color(danger_fg)
                             .child(format!(
-                                "Desk 서버 연결 오류: {}",
+                                "Nara 서버 연결 오류: {}",
                                 crate::banners::format_connection_error_ko(err)
                             )),
                     ),
@@ -24774,7 +24774,7 @@ pub fn run() -> Result<()> {
             }
             ResolvedConnection::DiscoveryFailed { error } => {
                 if args.bench_report.is_some() {
-                    bail!("No running Desk server found: {error}");
+                    bail!("No running Nara server found: {error}");
                 }
                 (
                     Some(error),

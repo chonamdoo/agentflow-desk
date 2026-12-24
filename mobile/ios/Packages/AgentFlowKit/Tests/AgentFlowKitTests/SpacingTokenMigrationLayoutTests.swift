@@ -138,7 +138,7 @@ final class SpacingTokenMigrationLayoutTests: XCTestCase {
     @MainActor
     private func makeFeatureComponentsStack() -> some View {
         VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
-            EmptyStateCard(title: "연결된 Desk가 없습니다", detail: "기기를 연결해 주세요.", actionTitle: "기기 연결") {}
+            EmptyStateCard(title: "연결된 Nara가 없습니다", detail: "기기를 연결해 주세요.", actionTitle: "기기 연결") {}
             QaBindingChainRowView(
                 chain: QaBindingChain(
                     approvedSha: "abcdef1234567",

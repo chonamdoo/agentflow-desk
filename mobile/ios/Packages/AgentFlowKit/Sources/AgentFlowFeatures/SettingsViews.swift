@@ -671,7 +671,7 @@ private struct SettingsConnectionStatusContent: View {
             .agentFlowCard()
         } else {
             EmptyStateCard(
-                title: "연결된 Desk가 없습니다",
+                title: "연결된 Nara가 없습니다",
                 detail: "기기를 연결하면 호스트와 권한이 여기에 나옵니다.",
                 actionTitle: "기기 연결",
                 action: { actions.onPair() }

@@ -144,7 +144,7 @@ private fun compactionOwnerLabel(owner: String?): String = when (owner?.lowercas
     null -> "미확인"
     "session" -> "이 세션"
     "user", "global" -> "전역 사용자 설정"
-    "desk" -> "Desk 직접 관리"
+    "desk" -> "Nara 직접 관리"
     "provider" -> "제공자 기본 정책"
     else -> owner
 }

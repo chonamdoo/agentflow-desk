@@ -425,7 +425,7 @@ fn corrupt_db_reports_fail_in_json_and_korean_summary() {
         .expect("run text");
     assert_eq!(text_output.status.code(), Some(1));
     let text_stdout = String::from_utf8(text_output.stdout).expect("utf8");
-    assert!(text_stdout.contains("Desk 진단 결과: 실패"));
+    assert!(text_stdout.contains("Nara 진단 결과: 실패"));
     assert!(text_stdout.contains("실행 가능: 불가"));
     assert!(text_stdout.contains("조치:"));
 }

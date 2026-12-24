@@ -391,7 +391,7 @@ public struct PairingFlowView: View {
         permissionCard(
             title: "알림",
             badge: "권장",
-            detail: "\"봇이름: 종류 승인 필요\" 형식으로만 보냅니다. 허용하면 이 기기의 푸시 주소를 연결한 Desk에 등록합니다.",
+            detail: "\"봇이름: 종류 승인 필요\" 형식으로만 보냅니다. 허용하면 이 기기의 푸시 주소를 연결한 Nara에 등록합니다.",
             done: state.notificationsAllowed != nil,
             actionTitle: "알림 허용",
             action: onRequestNotifications,
@@ -570,11 +570,11 @@ public struct DeviceListSlice: Sendable, Equatable {
 
     static func pushLine(serverPush: ServerPushStatus?, registration: PushRegistrationStatus) -> String? {
         guard let push = serverPush else { return nil }
-        if !push.apns { return "이 Desk는 푸시를 보내도록 설정되어 있지 않아 알림은 앱을 열었을 때만 옵니다." }
+        if !push.apns { return "이 Nara는 푸시를 보내도록 설정되어 있지 않아 알림은 앱을 열었을 때만 옵니다." }
         switch registration {
-        case .registered: return "푸시 주소를 Desk에 등록했습니다."
+        case .registered: return "푸시 주소를 Nara에 등록했습니다."
         case .failed(let message): return "푸시 주소를 등록하지 못했습니다: \(message)"
-        case .notRegistered: return "이 기기의 푸시 주소는 아직 Desk에 등록되지 않았습니다."
+        case .notRegistered: return "이 기기의 푸시 주소는 아직 Nara에 등록되지 않았습니다."
         }
     }
 }

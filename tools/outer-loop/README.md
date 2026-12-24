@@ -29,7 +29,7 @@ macOS에서는 묶음 폴더에서 아래 명령을 한 번 실행합니다. 설
 sh install-mac.sh /absolute/path/to/project ./af-review-gate refs/heads/main
 ```
 
-네 번째 인자로 프로젝트에 맞는 사례 JSON 경로를 선택할 수 있습니다. 다른 프로젝트에 Desk 전용 사례를 복사하지 마세요. 설치 시 출력한 경로가 설치 폴더입니다. 그 아래 `results`가 결과 폴더입니다. 다른 운영체제에서는 같은 daily 명령을 해당 시스템의 스케줄러에서 실행합니다. GitHub Actions가 필요하지 않습니다.
+네 번째 인자로 프로젝트에 맞는 사례 JSON 경로를 선택할 수 있습니다. 다른 프로젝트에 Nara 전용 사례를 복사하지 마세요. 설치 시 출력한 경로가 설치 폴더입니다. 그 아래 `results`가 결과 폴더입니다. 다른 운영체제에서는 같은 daily 명령을 해당 시스템의 스케줄러에서 실행합니다. GitHub Actions가 필요하지 않습니다.
 
 예약을 해제하려면 설치 경로 마지막 16자리로 KEY를 지정하고 다음 명령을 실행합니다. 기존 평가 파일은 보존합니다.
 
@@ -55,7 +55,7 @@ mv "$HOME/Library/LaunchAgents/$LABEL.plist" "$HOME/Library/Application Support/
 
 ## 공통 평가와 선택 연결
 
-- `cases.json`에는 검토한 사례만 넣습니다. 원인 커밋의 부모 base, 원인 head, 수정 fix, 변경 파일과 줄 번호, 재현 조건을 적습니다. Desk 개발용 두 예시는 형식 참고용이며 제품 사용자의 기본 사례가 아닙니다. 정상 대조군은 사람이 확인하고 expected_findings를 빈 배열로 둡니다.
+- `cases.json`에는 검토한 사례만 넣습니다. 원인 커밋의 부모 base, 원인 head, 수정 fix, 변경 파일과 줄 번호, 재현 조건을 적습니다. Nara 개발용 두 예시는 형식 참고용이며 제품 사용자의 기본 사례가 아닙니다. 정상 대조군은 사람이 확인하고 expected_findings를 빈 배열로 둡니다.
 - 모델 없이 변경 위치와 최근 28일 안에 있는 원인 커밋의 14일 이내 수정 연결을 점검합니다. 연결 누락은 오류로 처리합니다. 과거 사례도 입력 파일에는 남습니다.
 - 어떤 리뷰어라도 기존 af-review-gate 형식의 봉인된 평가 사례와 저장된 리뷰를 `replay/cases`, `replay/cassettes`에 두면 매일 오프라인으로 채점합니다. 자료가 없으면 미측정입니다. 두 폴더는 동일한 프로젝트와 동일한 평가 묶음만 사용하세요. 모델별 비교는 결과 폴더를 분리합니다.
 - `eval-input.yaml`은 선택형 평가 도구에 전달할 입력입니다. CLI를 지원하는 사용자만 프로젝트에서 `claude code-review eval init --add-cases "$OUT/eval-input.yaml"`로 확인한 사례를 등록합니다. 평가 실행과 비용 승인은 별도입니다. 이 도구의 채점 결과는 공통 점수와 자동 합산되지 않습니다.

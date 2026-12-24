@@ -1093,13 +1093,13 @@ fn check_exclusive_lock_in_dir(dir: &Path) -> Option<String> {
     if let Some(owner_pid) = parse_exclusive_lock_pid(&raw) {
         if is_pid_alive(owner_pid) {
             return Some(format!(
-                "Desk server lock \"{}\" is held by live pid {owner_pid}.",
+                "Nara server lock \"{}\" is held by live pid {owner_pid}.",
                 exclusive_lock_path.display()
             ));
         }
     } else if !raw.trim().is_empty() {
         return Some(format!(
-            "Desk server lock \"{}\" is held.",
+            "Nara server lock \"{}\" is held.",
             exclusive_lock_path.display()
         ));
     }
@@ -1120,7 +1120,7 @@ async fn find_active_server_for_adopt(
         for dir in &dirs {
             if let Some((target, pid)) = probe_running_server_from_lock(dir).await {
                 return Some(format!(
-                    "Desk server is currently running (pid {pid}, port {}).",
+                    "Nara server is currently running (pid {pid}, port {}).",
                     target.port
                 ));
             }
@@ -1143,7 +1143,7 @@ async fn find_active_server_for_adopt(
                 && is_pid_alive(pid)
             {
                 return Some(format!(
-                    "Desk server lock \"{}\" references live pid {pid}.",
+                    "Nara server lock \"{}\" references live pid {pid}.",
                     server_json_path.display()
                 ));
             }
@@ -1223,7 +1223,7 @@ async fn host_adopt_command(home: &Path, parsed: &ParsedArgs, deps: &CliDeps) ->
     if let Some(running_reason) = find_active_server_for_adopt(home, &lock_home, deps).await {
         return CliOutput::err(
             1,
-            format!("Refusing host adopt: {running_reason} Stop the Desk server first."),
+            format!("Refusing host adopt: {running_reason} Stop the Nara server first."),
         );
     }
 
@@ -1468,7 +1468,7 @@ async fn host_restore_command(home: &Path, parsed: &ParsedArgs, deps: &CliDeps) 
     if let Some(reason) = find_active_server_for_adopt(home, &lock_home, deps).await {
         return CliOutput::err(
             1,
-            format!("Cannot restore backup while Desk server is active: {reason}"),
+            format!("Cannot restore backup while Nara server is active: {reason}"),
         );
     }
 

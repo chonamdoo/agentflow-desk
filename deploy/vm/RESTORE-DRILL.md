@@ -5,7 +5,7 @@ Spec reference: `design/SPEC/notes/cloud-desk-final.md` (§5.5, §7.1–7.4, §1
 ## Security Boundary: Zero AWS Credentials on the VM
 
 - Snapshots are managed by AWS Data Lifecycle Manager (`aws/dlm-snapshot-policy.json`) with a dedicated DLM service role (`aws/dlm-iam-policy.json`).
-- The Desk EC2 VM MUST have **no IAM instance profile** (or zero EC2/EBS/DLM/KMS permissions) and **no `~/.aws` or `AWS_*` variables**.
+- The Nara EC2 VM MUST have **no IAM instance profile** (or zero EC2/EBS/DLM/KMS permissions) and **no `~/.aws` or `AWS_*` variables**.
 - Always run `backup-status.sh` and `restore-volume.sh` from the **operator workstation**, never from the VM.
 - Verify on the VM:
   ```bash

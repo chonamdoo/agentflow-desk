@@ -1,6 +1,6 @@
-# AgentFlow Desk Headless VM Deployment (`deploy/vm/`)
+# Nara Headless VM Deployment (`deploy/vm/`)
 
-Provisioning, host-mode guard, systemd units, firewall, SSH key policies, and verification scripts for running AgentFlow Desk on a single Linux arm64 VM (Lima rehearsal or AWS Seoul EC2 Ubuntu 24.04).
+Provisioning, host-mode guard, systemd units, firewall, SSH key policies, and verification scripts for running Nara on a single Linux arm64 VM (Lima rehearsal or AWS Seoul EC2 Ubuntu 24.04).
 
 Spec reference: `design/SPEC/notes/cloud-desk-final.md` (§3.3, §3.4, §3.6, §5.2, §6.3, §7.1–7.4, §11.2 CD-2).
 
@@ -173,7 +173,7 @@ Single-owner dedicated Linux VM deployment for always-on personal assistant sche
 
 ### Emergency Stop (`estop`), Rollback & Data Deletion
 
-- **Emergency stop**: Trigger Desk `estop` (`POST /api/bots/estop`) to halt all personal scheduled reads immediately (`409 estop_active`) without aborting in-flight coding `af` runs; use `af hold --global --pause` separately to pause coding `af` runs.
+- **Emergency stop**: Trigger Nara `estop` (`POST /api/bots/estop`) to halt all personal scheduled reads immediately (`409 estop_active`) without aborting in-flight coding `af` runs; use `af hold --global --pause` separately to pause coding `af` runs.
 - **Rollback**: Use `deploy/vm/restore-volume.sh --mode same-instance-rollback` (boots into `quarantine` -> `adopting` -> `boot-hold` with `restore_paused = true`). Follow `RESTORE-DRILL.md` to reconcile uncertain effects and explicitly confirm selected jobs via `POST /api/personal-connections/host/resume-after-restore`.
 - **Data deletion**:
   - Per-connection local revocation: `DELETE /api/personal-connections/revoke/{connectionId}` immediately clears permissions, active web sessions, caches, and connection-scoped vault secrets while preserving action dedup audit records.

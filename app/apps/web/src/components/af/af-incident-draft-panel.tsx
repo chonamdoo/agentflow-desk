@@ -307,7 +307,7 @@ export function AfIncidentDraftPanel({
               >
                 <option value="core">core (agentflow-core)</option>
                 <option value="desk">desk (agentflow-desk)</option>
-                <option value="both">both (Core + Desk 양쪽)</option>
+                <option value="both">both (Core + Nara 양쪽)</option>
               </select>
               <Button
                 size="sm"

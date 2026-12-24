@@ -130,7 +130,7 @@ final class SettingsModelLoader {
             } catch {
                 guard !Task.isCancelled, self?.current == request,
                       request.scope == DirectoryScope(connection.state), request.session.accepts(connection, error: error) else { return }
-                self?.outcome = .failed((error as? DomainError)?.userFacingMessageKo ?? "Desk 연결을 확인하세요.")
+                self?.outcome = .failed((error as? DomainError)?.userFacingMessageKo ?? "Nara 연결을 확인하세요.")
             }
         }
         task = next

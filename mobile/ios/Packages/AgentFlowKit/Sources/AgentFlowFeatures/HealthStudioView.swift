@@ -42,7 +42,7 @@ public struct HealthStudioView: View {
 
                 if !isConnected {
                     EmptyStateCard(
-                        title: "연결된 Desk가 없습니다",
+                        title: "연결된 Nara가 없습니다",
                         detail: "기기를 연결하면 봇·스킬 실행 상태, 문제 재현, 스킬 자동 개선 기록을 확인할 수 있습니다.",
                         actionTitle: "기기 연결",
                         action: onPair
@@ -385,7 +385,7 @@ public struct HealthStudioView: View {
         InlineNotice(
             tone: .needs,
             icon: "lock.shield",
-            title: "승인·거절은 Mac Desk 소유자 세션에서만 가능합니다",
+            title: "승인·거절은 Mac Nara 소유자 세션에서만 가능합니다",
             detail: "앱이나 서비스에 문제가 생겼을 때, 최근 변경 전후를 비교해 문제를 다시 확인하는 점검 계획을 미리 만들어 둡니다. 모바일에서는 초안 작성과 상태 조회만 지원하며 코드나 실행 기록을 자동으로 바꾸지 않습니다. 민감한 정보는 저장 전에 가려지며, 재현 결과가 완료 판정이나 코드 병합 승인을 대신하지 않습니다."
         )
         .accessibilityIdentifier("oncall-repro-desktop-owner-notice")
@@ -574,7 +574,7 @@ public struct HealthStudioView: View {
                     tone: .done,
                     icon: "checkmark.circle",
                     title: "재현 계획 초안이 저장되었습니다",
-                    detail: "새 재현 계획 초안이 승인 대기 목록에 추가되었습니다. Mac Desk에서 검토 후 승인할 수 있습니다."
+                    detail: "새 재현 계획 초안이 승인 대기 목록에 추가되었습니다. Mac Nara에서 검토 후 승인할 수 있습니다."
                 )
                 .accessibilityIdentifier("oncall-repro-form-success")
             }
@@ -637,8 +637,8 @@ public struct HealthStudioView: View {
         InlineNotice(
             tone: .running,
             icon: "lock.shield",
-            title: "최대 \(cap)회 오프라인 시험, 실제 적용은 Mac Desk 승인 필요",
-            detail: "봇이 쓰는 스킬(작업 지침)을 유료 AI 호출 없이 오프라인 시험으로 최대 \(cap)회까지 단계별로 다듬어 비교하는 기능입니다. 시험 점수가 올라도 Mac Desk에서 사용자가 직접 승인하기 전까지 실제 봇에 적용된 버전은 바뀌지 않습니다."
+            title: "최대 \(cap)회 오프라인 시험, 실제 적용은 Mac Nara 승인 필요",
+            detail: "봇이 쓰는 스킬(작업 지침)을 유료 AI 호출 없이 오프라인 시험으로 최대 \(cap)회까지 단계별로 다듬어 비교하는 기능입니다. 시험 점수가 올라도 Mac Nara에서 사용자가 직접 승인하기 전까지 실제 봇에 적용된 버전은 바뀌지 않습니다."
         )
         .accessibilityIdentifier("hill-climb-policy-notice")
 
@@ -872,7 +872,7 @@ private struct OncallReproPlanCard: View {
                             .fill(palette.s2)
                     )
                 } else if plan.approvalStatus == .awaitingOwnerApproval {
-                    Text("승인·거절은 Mac Desk 소유자 세션에서만 처리할 수 있습니다.")
+                    Text("승인·거절은 Mac Nara 소유자 세션에서만 처리할 수 있습니다.")
                         .font(AgentFlowFont.xxs)
                         .foregroundStyle(palette.fg3)
                 }
@@ -998,7 +998,7 @@ private struct HillClimbRunCard: View {
                 )
                 KindTag("블라인드 A/B · \(run.blindAbWinnerLabelKo)")
                 if run.requiresOwnerApprovalToSwapPin {
-                    KindTag("배포 변경: Mac Desk 승인 필요")
+                    KindTag("배포 변경: Mac Nara 승인 필요")
                 }
             }
 

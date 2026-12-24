@@ -1055,7 +1055,7 @@ public enum HealthStudioFormat {
     public static func decisionActorLabelKo(_ rawActor: String) -> String {
         let trimmed = rawActor.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.hasPrefix("desktop_owner:") {
-            return "Mac Desk 소유자"
+            return "Mac Nara 소유자"
         }
         if trimmed.hasPrefix("ssh_attach:") {
             return "원격 세션 소유자"
@@ -1074,7 +1074,7 @@ public enum HealthStudioFormat {
         case "host_boot_hold":
             return "호스트가 대기 잠금 상태입니다. 잠금을 해제한 뒤 다시 시도해 주세요."
         case "owner_approval_required", "desktop_owner_required":
-            return "재현 계획 승인·거절은 Mac Desk 소유자 세션에서만 할 수 있습니다."
+            return "재현 계획 승인·거절은 Mac Nara 소유자 세션에서만 할 수 있습니다."
         case "mobile_readonly", "mobile_scope_denied", "mobile_forbidden", "forbidden", "http_403":
             if context == .createReproPlan {
                 return "보기 전용으로 연결된 기기에서는 새 재현 계획을 만들 수 없습니다."
@@ -1093,7 +1093,7 @@ public enum HealthStudioFormat {
         case "plan_not_found":
             return "요청한 재현 계획을 찾지 못했습니다. 새로고침해 목록을 확인해 주세요."
         case "repro_queue_full":
-            return "승인 대기 중인 계획이 최대치에 도달했습니다. Mac Desk에서 기존 계획을 먼저 처리해 주세요."
+            return "승인 대기 중인 계획이 최대치에 도달했습니다. Mac Nara에서 기존 계획을 먼저 처리해 주세요."
         case "invalid_window_days":
             return "집계 기간은 1일에서 90일 사이로 선택해 주세요."
         case "invalid_limit":

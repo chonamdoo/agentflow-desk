@@ -1,4 +1,4 @@
-> upstream 원문이다. 이 저장소의 서버·데스크톱과 다르다. Desk 서버는 `server-rs/`, 데스크톱은 `experiments/desk-gpui/`이고, 아래의 `npx codeden`, Electron 설치본, TS 서버 안내는 이 저장소에 맞지 않는다. `app/` 작업 안내는 `AGENTS.md`를 본다.
+> upstream 원문이다. 이 저장소의 서버·데스크톱과 다르다. Nara 서버는 `server-rs/`, 데스크톱은 `experiments/desk-gpui/`이고, 아래의 `npx codeden`, Electron 설치본, TS 서버 안내는 이 저장소에 맞지 않는다. `app/` 작업 안내는 `AGENTS.md`를 본다.
 
 <div align="center">
 

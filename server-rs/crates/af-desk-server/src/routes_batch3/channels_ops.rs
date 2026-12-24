@@ -255,7 +255,7 @@ pub async fn handle_channel_tickets(
             if let Err((st, code, msg)) = require_local_owner_ingress(
                 ctx.ingress_mode,
                 ctx.actor,
-                "Channel action tickets must be issued from a local Desk owner session",
+                "Channel action tickets must be issued from a local Nara owner session",
             ) {
                 return Some(ctx.err(st, code, &msg));
             }
@@ -350,7 +350,7 @@ pub async fn handle_channel_tickets(
             if let Err((st, code, msg)) = require_local_owner_ingress(
                 ctx.ingress_mode,
                 ctx.actor,
-                "Channel action ticket revocation requires a local Desk owner session",
+                "Channel action ticket revocation requires a local Nara owner session",
             ) {
                 return Some(ctx.err(st, code, &msg));
             }
@@ -802,7 +802,7 @@ pub async fn handle_channel_connector_delivery(
             if let Err((st, code, msg)) = require_local_owner_ingress(
                 ctx.ingress_mode,
                 ctx.actor,
-                "Channel connector test delivery requires a local Desk owner session",
+                "Channel connector test delivery requires a local Nara owner session",
             ) {
                 return Some(ctx.err(st, code, &msg));
             }
@@ -816,7 +816,7 @@ pub async fn handle_channel_connector_delivery(
             if let Err((st, code, msg)) = require_local_owner_ingress(
                 ctx.ingress_mode,
                 ctx.actor,
-                "Channel action ticket delivery requires a local Desk owner session",
+                "Channel action ticket delivery requires a local Nara owner session",
             ) {
                 return Some(ctx.err(st, code, &msg));
             }
@@ -2102,7 +2102,7 @@ pub async fn handle_bot_ticket_route(
             if let Err((st, code, msg)) = require_local_owner_ingress(
                 ctx.ingress_mode,
                 ctx.actor,
-                "Channel action ticket creation requires a local Desk owner session",
+                "Channel action ticket creation requires a local Nara owner session",
             ) {
                 return ctx.err(st, code, &msg);
             }
@@ -2309,7 +2309,7 @@ pub async fn handle_bot_ticket_route(
                 if let Err((st, code, msg)) = require_local_owner_ingress(
                     ctx.ingress_mode,
                     ctx.actor,
-                    "Channel action ticket dispatch requires a local Desk owner session",
+                    "Channel action ticket dispatch requires a local Nara owner session",
                 ) {
                     return ctx.err(st, code, &msg);
                 }

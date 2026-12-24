@@ -488,8 +488,8 @@ struct SettingsCodeReviewGate: View {
                 }
             } else {
                 EmptyStateCard(
-                    title: "연결된 Desk가 없습니다",
-                    detail: "기기를 Desk에 연결하면 프로젝트별 코드 리뷰 정책을 확인하고 설정할 수 있습니다."
+                    title: "연결된 Nara가 없습니다",
+                    detail: "기기를 Nara에 연결하면 프로젝트별 코드 리뷰 정책을 확인하고 설정할 수 있습니다."
                 )
             }
         }
@@ -542,7 +542,7 @@ public struct CodeReviewSettingsView: View {
                     tone: .idle,
                     icon: "lock",
                     title: "병렬 코드 리뷰 설정이 아직 열려 있지 않습니다",
-                    detail: "연결된 Desk에서 af.parallel_review 기능이 활성화되면 이 화면에서 프로젝트별 리뷰 정책을 구성할 수 있습니다."
+                    detail: "연결된 Nara에서 af.parallel_review 기능이 활성화되면 이 화면에서 프로젝트별 리뷰 정책을 구성할 수 있습니다."
                 )
                 .accessibilityIdentifier("code-review-capability-disabled")
             } else if viewModel.projects.isEmpty {

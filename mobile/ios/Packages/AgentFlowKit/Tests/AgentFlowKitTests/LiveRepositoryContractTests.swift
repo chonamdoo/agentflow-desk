@@ -706,7 +706,7 @@ final class LiveRepositoryContractTests: XCTestCase {
             id: "inb-1",
             source: .decisionInbox,
             botId: "proj-1",
-            botName: "Desk Inbox",
+            botName: "Nara Inbox",
             runId: "sess-1",
             actionId: "req-1",
             actionClass: .writeLocal,

@@ -1,5 +1,5 @@
 [Unit]
-Description=AgentFlow Desk Periodic Reconcile Timer
+Description=Nara Periodic Reconcile Timer
 ConditionUser=afdesk
 ConditionPathExists=/run/afdesk/start-ok
 

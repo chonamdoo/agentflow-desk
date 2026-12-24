@@ -121,7 +121,7 @@ public struct QaRequestListView: View {
 
                 if connection.state.activeProfile == nil {
                     EmptyStateCard(
-                        title: "연결된 Desk가 없습니다",
+                        title: "연결된 Nara가 없습니다",
                         detail: "기기를 연결하면 모바일 QA 요청과 실행 결과를 확인할 수 있습니다.",
                         actionTitle: "기기 연결",
                         action: onPair

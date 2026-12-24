@@ -1,5 +1,5 @@
 [Unit]
-Description=AgentFlow Desk Boot Guard (data mount, volume serial binding, host mode)
+Description=Nara Boot Guard (data mount, volume serial binding, host mode)
 DefaultDependencies=no
 After=local-fs.target systemd-machine-id-commit.service
 Before=user@__AFDESK_UID__.service

@@ -1,6 +1,6 @@
-# `desk-gpui` — AgentFlow Desk GPUI Workbench
+# `desk-gpui` — Nara GPUI Workbench
 
-Native Apple Silicon macOS Rust + GPUI client for AgentFlow Desk (`experiments/desk-gpui`).
+Native Apple Silicon macOS Rust + GPUI client for Nara (`experiments/desk-gpui`).
 
 ## Build & Test
 
@@ -12,9 +12,9 @@ cargo build --release --manifest-path experiments/desk-gpui/Cargo.toml
 
 ## Launch
 
-### Standalone Autostart & Real Desk Launcher (Zero Flags)
+### Standalone Autostart & Real Nara Launcher (Zero Flags)
 
-`desk-gpui` first checks for a running local Desk server (`AFDESK_HOME` or `~/.agentflow-desk`). If none is running and `--no-autostart` is not passed, it automatically launches the standalone Rust `af-desk-server` (`../Resources/bin/af-desk-server` inside the `.app` bundle, or `server-rs/target/{release,debug}/af-desk-server` in a dev checkout) with `--home`, `--port`, `--migrations-dir`, and `--web-dir`, and stops only the process it spawned when GPUI quits. Externally started servers are reused (`auto: <home>`) and left running on quit.
+`desk-gpui` first checks for a running local Nara server (`AFDESK_HOME` or `~/.agentflow-desk`). If none is running and `--no-autostart` is not passed, it automatically launches the standalone Rust `af-desk-server` (`../Resources/bin/af-desk-server` inside the `.app` bundle, or `server-rs/target/{release,debug}/af-desk-server` in a dev checkout) with `--home`, `--port`, `--migrations-dir`, and `--web-dir`, and stops only the process it spawned when GPUI quits. Externally started servers are reused (`auto: <home>`) and left running on quit.
 
 ```bash
 sh experiments/desk-gpui/scripts/launch-real-desk.sh
@@ -46,8 +46,8 @@ Signing is handled by `scripts/sign-macos-app.sh`, `scripts/codesign-identity.sh
 ```
 
 Additional flags:
-- `--home <PATH>`: explicit Desk home directory for auto-discovery and standalone server startup.
-- `--no-autostart`: disable standalone local Desk server autostart (only connect to an already-running server).
+- `--home <PATH>`: explicit Nara home directory for auto-discovery and standalone server startup.
+- `--no-autostart`: disable standalone local Nara server autostart (only connect to an already-running server).
 - `--server-entry <PATH>` or `AFDESK_SERVER_BIN` / `AFDESK_RUST_SERVER_BIN` env: explicit path to `af-desk-server` (or pass a `.js`/`.mjs` path via `--server-entry` / `AFDESK_SERVER_ENTRY` to use the legacy Node `cli.js` backend).
 - `--node-bin <PATH>` or `AFDESK_NODE_BIN` env: explicit path to the Node.js binary when using a legacy `.js`/`.mjs` server entry.
 - `--token <TOKEN>` or `DESK_TOKEN` env: bearer token override.
@@ -64,8 +64,8 @@ Additional flags:
 - `Cmd+4`: Focus **Diff** (virtualized file list & unified diff lines)
 - `Cmd+5`: Focus **Inbox** (open approvals/notices, Approve/Deny/Dismiss, Jump to Session; `af:` items read-only)
 - `Cmd+6`: Focus **Bots** (native Bot Workspace: bot rail, starter auto-fill, Korean-IME-safe prompt composer, runs, pause/resume & E-STOP)
-- `Cmd+Shift+W`: **Open Web UI** (opens the connected loopback Desk URL in the default browser)
+- `Cmd+Shift+W`: **Open Web UI** (opens the connected loopback Nara URL in the default browser)
 - `Cmd+K`: Focus sidebar quick filter (Korean-IME-safe; `Esc` clears/blurs)
-- `Cmd+Shift+T`: Toggle AgentFlow v2 **Dark / Light** theme across all panes and Terminal ANSI palette
+- `Cmd+Shift+T`: Toggle Nara v2 **Dark / Light** theme across all panes and Terminal ANSI palette
 - `Cmd+N`: Open **New Session** modal (`Enter` start, `Shift+Enter` newline, `Esc` cancel)
-- `Cmd+W` / `Cmd+Q`: Close window / quit (detaches PTY sockets cleanly and shuts down any GPUI-spawned standalone Desk server without touching external servers)
+- `Cmd+W` / `Cmd+Q`: Close window / quit (detaches PTY sockets cleanly and shuts down any GPUI-spawned standalone Nara server without touching external servers)

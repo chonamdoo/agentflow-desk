@@ -1433,7 +1433,7 @@ impl HealthStudioPane {
                                         );
                                     } else if this.client_slot.is_some() {
                                         this.apply_plan_created(
-                                            Err("Desk 서버에 연결되지 않았습니다".to_string()),
+                                            Err("Nara 서버에 연결되지 않았습니다".to_string()),
                                             cx,
                                         );
                                     } else {
@@ -1698,7 +1698,7 @@ impl HealthStudioPane {
                                                 );
                                             } else if this.client_slot.is_some() {
                                                 this.apply_plan_decided(
-                                                    Err("Desk 서버에 연결되지 않았습니다"
+                                                    Err("Nara 서버에 연결되지 않았습니다"
                                                         .to_string()),
                                                     cx,
                                                 );
@@ -1757,7 +1757,7 @@ impl HealthStudioPane {
                                                 );
                                             } else if this.client_slot.is_some() {
                                                 this.apply_plan_decided(
-                                                    Err("Desk 서버에 연결되지 않았습니다"
+                                                    Err("Nara 서버에 연결되지 않았습니다"
                                                         .to_string()),
                                                     cx,
                                                 );

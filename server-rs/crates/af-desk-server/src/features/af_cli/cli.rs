@@ -2338,7 +2338,7 @@ fn build_af_op_argv_with_mode(
                         if s == "--host" || s.starts_with("--host=") {
                             return Err((
                                 "invalid_request",
-                                "`--host`는 Desk만 정합니다. 요청의 argv에 넣을 수 없습니다."
+                                "`--host`는 Nara만 정합니다. 요청의 argv에 넣을 수 없습니다."
                                     .to_string(),
                             ));
                         }

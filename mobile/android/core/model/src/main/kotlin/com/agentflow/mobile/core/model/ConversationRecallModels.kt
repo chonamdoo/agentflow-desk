@@ -383,7 +383,7 @@ sealed interface ConversationRecallBlockReason {
             is RevisionChanged,
             is SourceRevisionMismatch,
             -> "원문이 바뀌었습니다. 원문을 다시 확인하고 선택해 주세요."
-            is HostContextChanged -> "연결된 Desk 호스트나 프로젝트가 바뀌어 선택을 초기화했습니다."
+            is HostContextChanged -> "연결된 Nara 호스트나 프로젝트가 바뀌어 선택을 초기화했습니다."
             is SourceItemNotFound -> "원문이 삭제됐거나 찾을 수 없습니다."
             is ApprovalRevoked -> "승인이 철회됐습니다."
             is IdempotencyKeyConflict -> "같은 요청 키로 다른 내용을 보냈습니다. 새로 다시 보내 주세요."

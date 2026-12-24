@@ -731,7 +731,7 @@ impl DeskDb {
         {
             return Err(DbError::Forbidden {
                 code: "owner_required",
-                message: "Only the local Desk owner can modify LSP or bot memory restore settings."
+                message: "Only the local Nara owner can modify LSP or bot memory restore settings."
                     .into(),
             });
         }
@@ -744,7 +744,7 @@ impl DeskDb {
         {
             return Err(DbError::Forbidden {
                 code: "owner_required",
-                message: "Only the Desk owner can modify policy or opt-in settings.".into(),
+                message: "Only the Nara owner can modify policy or opt-in settings.".into(),
             });
         }
         crate::settings::validate_settings_patch(patch)?;
@@ -1446,7 +1446,7 @@ impl DeskDb {
                             return Err(DbError::Forbidden {
                                 code: "owner_required",
                                 message:
-                                    "Only the Desk owner can manage direct API provider accounts."
+                                    "Only the Nara owner can manage direct API provider accounts."
                                         .to_string(),
                             });
                         }

@@ -4483,7 +4483,7 @@ impl BotCliTurn {
                 let err = if estop_now {
                     CliTurnError::new(
                         "estop_active",
-                        "Desk emergency stop interrupted the bot turn",
+                        "Nara emergency stop interrupted the bot turn",
                     )
                 } else {
                     CliTurnError::new("turn_cancelled", "봇 실행이 취소되었습니다.")
@@ -4972,7 +4972,7 @@ fn ensure_direct_collaborator_active(bot: &Value) -> Result<(), DbError> {
         Some("active") => Ok(()),
         Some("estopped") => Err(DbError::Forbidden {
             code: "estop_active",
-            message: "Desk emergency stop is active".to_string(),
+            message: "Nara emergency stop is active".to_string(),
         }),
         _ => Err(DbError::Conflict {
             code: "bot_unavailable",

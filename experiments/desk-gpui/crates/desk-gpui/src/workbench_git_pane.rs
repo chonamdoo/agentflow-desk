@@ -1026,7 +1026,7 @@ impl WorkbenchGitPane {
 
     fn open_or_attach_pty(&mut self, force_new: bool, cx: &mut Context<Self>) {
         let Some(client) = self.client.clone() else {
-            self.error_message = Some("Desk 서버에 연결되지 않았습니다.".to_string());
+            self.error_message = Some("Nara 서버에 연결되지 않았습니다.".to_string());
             cx.notify();
             return;
         };
