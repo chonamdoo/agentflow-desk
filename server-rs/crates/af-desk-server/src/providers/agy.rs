@@ -40,6 +40,7 @@ use crate::providers::drivers::{
     frame_prompt, json_f64, json_i64, non_empty_trimmed, parse_json_values_fwd,
     parse_single_json_payload, reap_child_process_group,
 };
+use crate::providers::login_dirs::{LoginDirGuard, LoginDirRule};
 use crate::providers::{
     AccountEnvSpec, ApiKeyEnv, BotRouting, Capabilities, CliSyncSpec, CliUpdateSpec,
     DiscoveryContext, ExternalMcpAttachment, InstallHint, InstructionChannel, InstructionPolicy,
@@ -133,7 +134,9 @@ impl ProviderAdapter for AgyAdapter {
         login_store: Some(LoginStoreSpec {
             home_dirs: &[".gemini", ".gemini/antigravity-cli", ".config/agy", ".agy"],
             files: &["oauth_creds.json"],
+            data_dirs: &[crate::agy_account::REVIEW_HOME_DIR],
         }),
+        login_dir_rule: LoginDirRule::AcpSettings,
         account_env: AccountEnvSpec {
             profile_dir: ProfileDirEnv::AgyHome,
             subscription_env_removals: &[
@@ -179,6 +182,7 @@ impl ProviderAdapter for AgyAdapter {
             history_hide: false,
             hooks: false,
             skill_switches: false,
+            cli_memory: crate::providers::CliMemory::Unknown,
         },
         unrecorded_worker: false,
         skills: super::SkillSpec {
@@ -363,6 +367,12 @@ impl TurnLauncher for AgyAdapter {
                 args,
                 env,
                 env_remove,
+                login_guard: LoginDirGuard::for_turn(
+                    SupportedProvider::Agy,
+                    request.isolation,
+                    perm.sandbox,
+                ),
+                settings_at: None,
             },
             plan: Box::new(plan),
         }
