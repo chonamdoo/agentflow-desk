@@ -294,5 +294,10 @@ mod tests {
             summary.display_state,
             ProviderCliUpdateSummaryDisplayState::Unknown
         );
+
+        let defer: ProviderCliUpdateDeferReason =
+            serde_json::from_value(serde_json::json!("some_future_defer_reason"))
+                .expect("forward-compatible defer reason decode");
+        assert_eq!(defer, ProviderCliUpdateDeferReason::Unknown);
     }
 }

@@ -162,7 +162,7 @@ test("a pasted image shows as a thumbnail in the orchestrator chat, also after a
   const server = await startE2eServer({ pinPath: true, env: echoProvider });
   try {
     await setupServer(page, server);
-    await page.goto(`${server.url}/`);
+    await page.goto(`${server.url}/home`);
     const composer = messageInput(page);
     await composer.fill("Hello orchestrator");
     await composer.press("Enter");

@@ -76,23 +76,15 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                     .unwrap_or(false);
                 let (mut automations, mut scheduled) = if automations_enabled {
                     let mut records = db.list_automations()?;
-                    let aliases = if scope.is_restricted() {
-                        super::registry::Registry::aliases(db)?
-                    } else {
-                        super::registry::Registry::default()
-                    };
-                    let scheduled = crate::automations_catalog::upcoming_for_automations(
-                        db,
-                        &records,
-                        None,
-                        |project_id| scope.allows_or_projectless(project_id, &aliases),
-                        20,
-                    )?;
+                    let aliases = scope.aliases_in(db)?;
                     crate::mobile_project_scope::retain_automations(
                         db,
                         &aliases,
                         &scope,
                         &mut records,
+                    )?;
+                    let scheduled = crate::automations_catalog::upcoming_for_automations(
+                        db, &records, None, &aliases, &scope, 20,
                     )?;
                     let automations = records
                         .iter()
@@ -178,15 +170,15 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                     });
                     archived_counts.retain(|pid, _| scope.allows(Some(pid), &registry));
                     pms.retain(|pid, _| scope.allows(Some(pid), &registry));
-                    let visible_sessions: std::collections::HashSet<&str> =
-                        sessions.iter().map(|session| session.id.as_str()).collect();
-                    runners.retain(|runner| match (&runner.project_id, &runner.session_id) {
-                        (Some(project_id), _) => {
-                            scope.allows_or_projectless(Some(project_id), &registry)
+                    let mut visible_runners = Vec::with_capacity(runners.len());
+                    for runner in runners.drain(..) {
+                        if crate::mobile_project_scope::runner_in_scope(
+                            db, &registry, &scope, &runner,
+                        )? {
+                            visible_runners.push(runner);
                         }
-                        (None, Some(session_id)) => visible_sessions.contains(session_id.as_str()),
-                        (None, None) => true,
-                    });
+                    }
+                    runners = visible_runners;
                     crate::mobile_project_scope::filter_settings_value(
                         &registry,
                         &scope,
@@ -253,7 +245,10 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
             let res = run_db(ctx.db, move |db| {
                 if scope.is_restricted() {
                     let aliases = super::registry::Registry::aliases(db)?;
-                    db.activity_summary_scoped(|pid| scope.allows_or_projectless(pid, &aliases))
+                    db.activity_summary_scoped(
+                        |pid| scope.allows_or_projectless(pid, &aliases),
+                        |pid| scope.allows(pid, &aliases),
+                    )
                 } else {
                     db.activity_summary()
                 }

@@ -1,7 +1,7 @@
 package com.agentflow.mobile.data.repository
 
-import com.agentflow.mobile.core.model.AccountFailoverProvider
 import com.agentflow.mobile.core.model.HostProfile
+import com.agentflow.mobile.core.model.ProviderId
 import com.agentflow.mobile.core.model.RegisteredProject
 import com.agentflow.mobile.core.model.TailscaleTransportKind
 import com.agentflow.mobile.core.network.dto.DeskSettingsDto
@@ -16,9 +16,9 @@ import com.agentflow.mobile.core.network.dto.SnapshotResponseDto
 import com.agentflow.mobile.core.network.interceptor.HostBinding
 import com.agentflow.mobile.domain.repository.UnauthorizedSessionException
 import com.agentflow.mobile.domain.repository.WorkspaceEdit
-import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.Assert.assertEquals
@@ -51,6 +51,7 @@ class AccountFailoverRepositoryImplTest {
                         settings = DeskSettingsDto(
                             mobile = MobileSettingsDto(allowConversationAccountSwitch = true),
                         ),
+                        providers = testProviderDescriptors,
                     ),
                 )
 
@@ -119,7 +120,7 @@ class AccountFailoverRepositoryImplTest {
         assertEquals("노을", snapshot.accounts[1].displayLabel)
         assertEquals("cli_auth_expired", snapshot.accounts[1].failureClass)
 
-        val patchResult = repo.patchPolicy(AccountFailoverProvider.CODEX, true, listOf("cx2"))
+        val patchResult = repo.patchPolicy(ProviderId("codex"), true, listOf("cx2"))
         assertTrue(patchResult.isFailure)
     }
 

@@ -18,12 +18,13 @@ use crate::models::{
     AutomationSpendRecord, InboxCounts, InboxItemRecord, ItemRecord, ProjectExecution,
     ProjectRecord, QueuedMessageRecord, RateLimitWindowRecord, RateLimitsResponse,
     ResumableSessionItem, RunnerRecord, SessionCompactionPolicySummary, SessionContextUsageSummary,
-    SessionRecord, SessionSnapshotResponse, ThreadItemsPage, ThreadRecord, TokenCountsSummary,
-    TranscriptPage, TranscriptSearchHit, TranscriptSearchResponse, TurnRecord,
+    SessionDetail, SessionRecord, SessionSnapshotResponse, ThreadItemsPage, ThreadRecord,
+    TokenCountsSummary, TranscriptPage, TranscriptSearchHit, TranscriptSearchResponse, TurnRecord,
     UsageAutomationsSummary, UsageAveragesSummary, UsageBucket, UsageBudgetsResponse,
     UsageProjectSummary, UsageQueryEcho, UsageReportResponse, UsageSeriesRecord,
     UsageSessionRowRecord, UsageSessionSummary, UsageSettingsResponse,
 };
+use crate::role_sessions::open_role_sessions_newest_first;
 use crate::settings::{
     DefaultProviderKind, normalize_provider_id, parse_session_auto_compact_override,
     read_global_auto_compact_threshold_percent, read_settings_json, read_usage_settings_json,
@@ -769,26 +770,13 @@ impl DeskDb {
 
     pub fn role_session_refs(&self) -> Result<(Option<String>, BTreeMap<String, String>), DbError> {
         self.with_conn(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT id, role, project_id FROM sessions
-                 WHERE role IN ('orchestrator', 'pm') AND archived_at IS NULL
-                 ORDER BY created_at ASC",
-            )?;
-            let rows = stmt.query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, Option<String>>(2)?,
-                ))
-            })?;
             let mut orchestrator = None;
             let mut pms = BTreeMap::new();
-            for row in rows {
-                let (id, role, project_id) = row?;
-                if role == "orchestrator" {
-                    orchestrator = Some(id);
-                } else if let Some(pid) = project_id {
-                    pms.insert(pid, id);
+            for session in open_role_sessions_newest_first(conn)? {
+                if session.role == "orchestrator" {
+                    orchestrator.get_or_insert(session.id);
+                } else if let Some(project_id) = session.project_id {
+                    pms.entry(project_id).or_insert(session.id);
                 }
             }
             Ok((orchestrator, pms))
@@ -885,6 +873,23 @@ impl DeskDb {
 
     pub fn list_items(&self, session_id: &str) -> Result<Vec<ItemRecord>, DbError> {
         self.with_conn(|conn| list_items_on_conn(conn, session_id))
+    }
+
+    pub fn session_detail(&self, session_id: &str) -> Result<SessionDetail, DbError> {
+        self.with_conn(|conn| {
+            let read = conn.unchecked_transaction()?;
+            let session = get_session_on_conn(&read, session_id)?;
+            session.validate_wire_role()?;
+            Ok(SessionDetail {
+                session,
+                threads: list_threads_on_conn(&read, session_id)?,
+                turns: list_turns_on_conn(&read, session_id)?,
+                items: list_items_on_conn(&read, session_id)?,
+                queued_messages: crate::write_sessions::load_queued_messages_on_conn(
+                    &read, session_id,
+                )?,
+            })
+        })
     }
 
     pub fn session_snapshot(
@@ -1120,12 +1125,10 @@ impl DeskDb {
                 args.push(SqlValue::Text(sid.to_string()));
                 clauses.push(format!("session_id = ?{}", args.len()));
             }
-            push_allowed_projects_clause(
-                &mut clauses,
-                &mut args,
-                |_| row_or_session_project("inbox_items"),
-                allowed_project_ids,
-            );
+            if let Some(allowed) = allowed_projects_param(allowed_project_ids) {
+                args.push(SqlValue::Text(allowed));
+                clauses.push(inbox_in_allowed_projects(args.len()));
+            }
             let where_sql = if clauses.is_empty() {
                 String::new()
             } else {
@@ -1165,7 +1168,7 @@ impl DeskDb {
                         COALESCE(SUM(CASE WHEN status = 'open' AND notify = 'needs_you' THEN 1 ELSE 0 END), 0),
                         COUNT(*)
                      FROM inbox_items WHERE {}",
-                    row_or_session_in_allowed_projects("inbox_items", 1)
+                    inbox_in_allowed_projects(1)
                 ),
                 [allowed_projects_param(allowed_project_ids)],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
@@ -1462,12 +1465,13 @@ impl DeskDb {
     }
 
     pub fn activity_summary(&self) -> Result<ActivitySummary, DbError> {
-        self.activity_summary_scoped(|_| true)
+        self.activity_summary_scoped(|_| true, |_| true)
     }
 
     pub fn activity_summary_scoped(
         &self,
         mut project_visible: impl FnMut(Option<&str>) -> bool,
+        mut budget_alert_visible: impl FnMut(Option<&str>) -> bool,
     ) -> Result<ActivitySummary, DbError> {
         self.with_conn(|conn| {
             let mut starting = 0i64;
@@ -1494,13 +1498,20 @@ impl DeskDb {
             }
             let mut inbox = 0i64;
             let mut inbox_stmt = conn.prepare(&format!(
-                "SELECT {} FROM inbox_items WHERE status = 'open'",
+                "SELECT {}, {BUDGET_ALERT_SQL} FROM inbox_items WHERE status = 'open'",
                 row_or_session_project("inbox_items")
             ))?;
-            let inbox_rows = inbox_stmt.query_map([], |r| r.get::<_, Option<String>>(0))?;
+            let inbox_rows = inbox_stmt.query_map([], |r| {
+                Ok((r.get::<_, Option<String>>(0)?, r.get::<_, bool>(1)?))
+            })?;
             for row in inbox_rows {
-                let project_id = row?;
-                if project_visible(project_id.as_deref()) {
+                let (project_id, budget_alert) = row?;
+                let visible = if budget_alert {
+                    budget_alert_visible(project_id.as_deref())
+                } else {
+                    project_visible(project_id.as_deref())
+                };
+                if visible {
                     inbox += 1;
                 }
             }
@@ -1978,7 +1989,11 @@ impl DeskDb {
 
             finalize_summary(&mut totals, total_sessions.len());
             let by_day = map_session_buckets(day_map, None);
-            let by_provider = map_session_buckets(provider_map, None);
+            let provider_names: HashMap<String, String> = provider_map
+                .keys()
+                .map(|id| (id.clone(), usage_provider_label(id).to_string()))
+                .collect();
+            let by_provider = map_session_buckets(provider_map, Some(&provider_names));
             let by_model = map_session_buckets(model_map, None);
             let by_project = map_session_buckets(project_map, Some(&project_names));
             let by_initiator_kind = map_session_buckets(initiator_map, None);
@@ -4871,7 +4886,7 @@ fn usage_provider_label(provider: &str) -> &str {
         "claude" => "Claude",
         "codex" => "Codex",
         "gemini" => "Gemini",
-        "agy" => "AGY",
+        "agy" => "Antigravity",
         _ => provider,
     }
 }
@@ -5591,6 +5606,16 @@ fn row_or_session_project(table: &str) -> String {
 
 pub(crate) fn row_or_session_in_allowed_projects(table: &str, param: usize) -> String {
     in_allowed_projects(&row_or_session_project(table), param)
+}
+
+const BUDGET_ALERT_SQL: &str = "inbox_items.id LIKE 'budget:%'";
+
+pub(crate) fn inbox_in_allowed_projects(param: usize) -> String {
+    format!(
+        "{} AND (?{param} IS NULL OR NOT ({BUDGET_ALERT_SQL}) \
+         OR COALESCE(TRIM(inbox_items.project_id), '') != '')",
+        row_or_session_in_allowed_projects("inbox_items", param)
+    )
 }
 
 pub(crate) fn bot_in_allowed_projects(bot_expr: &str, param: usize) -> String {

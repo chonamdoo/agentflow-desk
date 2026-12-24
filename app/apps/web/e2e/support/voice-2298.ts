@@ -1,4 +1,4 @@
-import { type APIRequestContext, expect, type Page } from "@playwright/test";
+import { type APIRequestContext, type BrowserContext, expect, type Page } from "@playwright/test";
 import { discoveredModel, withClaudeDiscovery } from "./claude-discovery";
 import { startE2eServer } from "./server";
 
@@ -32,7 +32,7 @@ declare global {
 
 export const CANCEL_LABEL = /받아쓰기 취소|Cancel dictation/;
 
-export function installFakeSpeechRecognition() {
+function installFakeSpeechRecognition() {
   try {
     window.localStorage.removeItem("codeden.voice.browserSttUnavailable");
   } catch {
@@ -142,6 +142,10 @@ export function installFakeSpeechRecognition() {
   };
   target.SpeechRecognition = FakeSpeechRecognition;
   target.webkitSpeechRecognition = FakeSpeechRecognition;
+}
+
+export async function addFakeSpeechRecognition(target: Page | BrowserContext) {
+  await target.addInitScript(installFakeSpeechRecognition);
 }
 
 export async function setupVoiceWorkspace(request: APIRequestContext) {

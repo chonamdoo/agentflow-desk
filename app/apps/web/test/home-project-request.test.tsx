@@ -1719,7 +1719,7 @@ describe("HomeProjectRequestCard and RoleChat Home wiring", () => {
 
       expect(screen.queryByTestId("home-project-target-picker")).toBeNull();
       expect(screen.queryByTestId("home-project-target-select")).toBeNull();
-      expect(view.container.querySelector(".message-above")).toBeNull();
+      expect(view.container.querySelector('[data-testid="home-target-bar"]')).toBeNull();
 
       for (const nonTrigger of [
         "Storefront status?",
@@ -1738,7 +1738,10 @@ describe("HomeProjectRequestCard and RoleChat Home wiring", () => {
           screen.queryByTestId("home-project-target-select"),
           `${mode}:${nonTrigger}`,
         ).toBeNull();
-        expect(view.container.querySelector(".message-above"), `${mode}:${nonTrigger}`).toBeNull();
+        expect(
+          view.container.querySelector('[data-testid="home-target-bar"]'),
+          `${mode}:${nonTrigger}`,
+        ).toBeNull();
       }
 
       const select = await openHomeTargetSelect(box, "/pm");
@@ -1751,7 +1754,7 @@ describe("HomeProjectRequestCard and RoleChat Home wiring", () => {
       expect(messageBox, `${mode} home message box`).toBeTruthy();
       expect(tools?.contains(picker)).toBe(false);
       expect(messageBox?.contains(picker)).toBe(false);
-      expect(picker.closest(".message-above")).toBeTruthy();
+      expect(picker.closest('[data-testid="home-target-bar"]')).toBeTruthy();
       expect(
         Boolean(
           messageBox &&
@@ -1779,7 +1782,7 @@ describe("HomeProjectRequestCard and RoleChat Home wiring", () => {
       fireEvent.click(clearBtn);
       expect(screen.queryByTestId("home-project-target-picker")).toBeNull();
       expect(screen.queryByTestId("home-project-target-select")).toBeNull();
-      expect(view.container.querySelector(".message-above")).toBeNull();
+      expect(view.container.querySelector('[data-testid="home-target-bar"]')).toBeNull();
 
       const reopenedSelect = await openHomeTargetSelect(box, "/project");
       const reopenedPicker = screen.getByTestId("home-project-target-picker");
@@ -1816,7 +1819,7 @@ describe("HomeProjectRequestCard and RoleChat Home wiring", () => {
     expect(pmView.container.querySelector("fieldset.message-box")).toBeTruthy();
     expect(pm.queryByTestId("home-project-target-picker")).toBeNull();
     expect(pm.queryByTestId("home-project-target-select")).toBeNull();
-    expect(pmView.container.querySelector(".message-above")).toBeNull();
+    expect(pmView.container.querySelector('[data-testid="home-target-bar"]')).toBeNull();
     expect(pmView.container.querySelector(".pm-permission")).toBeNull();
     expect(pmView.container.querySelector(".message-submit-label")).toBeNull();
     expect(pmView.container.querySelector(".message-more")).toBeNull();
@@ -1826,7 +1829,7 @@ describe("HomeProjectRequestCard and RoleChat Home wiring", () => {
       fireEvent.change(pmBox, { target: { value: trigger } });
       expect(pm.queryByTestId("home-project-target-picker")).toBeNull();
       expect(pm.queryByTestId("home-project-target-select")).toBeNull();
-      expect(pmView.container.querySelector(".message-above")).toBeNull();
+      expect(pmView.container.querySelector('[data-testid="home-target-bar"]')).toBeNull();
     }
     pmView.unmount();
 
@@ -1883,12 +1886,12 @@ describe("HomeProjectRequestCard and RoleChat Home wiring", () => {
     })) as HTMLTextAreaElement;
     expect(ongoingPm.queryByTestId("home-project-target-picker")).toBeNull();
     expect(ongoingPm.queryByTestId("home-project-target-select")).toBeNull();
-    expect(ongoingPmView.container.querySelector(".message-above")).toBeNull();
+    expect(ongoingPmView.container.querySelector('[data-testid="home-target-bar"]')).toBeNull();
     for (const trigger of ["/pm", "/project"]) {
       fireEvent.change(ongoingPmBox, { target: { value: trigger } });
       expect(ongoingPm.queryByTestId("home-project-target-picker")).toBeNull();
       expect(ongoingPm.queryByTestId("home-project-target-select")).toBeNull();
-      expect(ongoingPmView.container.querySelector(".message-above")).toBeNull();
+      expect(ongoingPmView.container.querySelector('[data-testid="home-target-bar"]')).toBeNull();
     }
     ongoingPmView.unmount();
   });
