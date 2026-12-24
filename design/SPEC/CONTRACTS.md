@@ -3549,7 +3549,7 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 - `GET /api/sessions/:id/worktree-removal`: 인증된 소유자에게 삭제 대상과 확인값(`sessionId`, `projectId`, `worktreePath`, `origin`: `"desk_created" | "external" | "unknown"`, `expectedFingerprint`)을 `200`으로 반환한다. 조회는 세션, 등록 지문, 기간 정리 상태와 제거 시각을 변경하지 않는다. `expectedFingerprint`는 `[sessionId, projectId, normalizedWorktreePath, registeredFingerprint]`(`normalizedWorktreePath`는 `normalize_worktree_path_key` 정규화 결과)의 UTF-8 JSON 직렬화 SHA-256 소문자 64자리 값이며, 전체 등록 지문 대신 대상 결속에만 사용한다. `GET`이 반환할 수 있는 오류는 `401`, `403 owner_required`, `404 session_not_found`, `404 worktree_missing`, `409 af_worktree_forbidden`, `409 session_not_archived`, `409 worktree_removed`, `409 worktree_identity_unavailable`, `503 worktree_inspection_failed`이다. 삭제 대상이 없으면 확인값을 반환하지 않는다.
 - `POST /api/sessions/:id/worktree-removal`: `{ sessionId, projectId, worktreePath, expectedFingerprint, confirm: true }`를 엄격히 검증하며(`force`, `owned`, `managed`, `origin` 등 추가 필드 거절), 저장된 대상과 확인값을 다시 비교하고 §49.4의 모든 검사를 적용한다. 성공 응답은 `200` `{ session, worktree: { status: "removed", reason: null, message } }`이며, `session.worktreeRemovedAt`은 실제 제거 시각을 담는다.
 
-삭제 요청은 활성 세션을 중지하거나 열린 터미널을 종료하지 않는다. 기존 보관 요청의 `force`는 수동 삭제 권한을 부여하지 않는다. 성공하면 해당 연결 워크트리 폴더와 그 연결 등록만 제거하며, 브랜치·세션·턴·메시지·체크포인트·실행 기록을 삭제하지 않는다. 대화 삭제는 §54를 따른다.
+삭제 요청은 활성 세션을 중지하거나 열린 터미널을 종료하지 않는다. 기존 보관 요청의 `force`는 수동 삭제 권한을 부여하지 않는다. 성공하면 해당 연결 워크트리 폴더와 그 연결 등록만 제거하며, 브랜치·세션·턴·메시지·체크포인트·실행 기록을 삭제하지 않는다. 대화 삭제는 §55를 따른다.
 
 | HTTP | `error.code` | 조건 |
 |---:|---|---|
@@ -4328,7 +4328,7 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 
 ---
 
-## 54. 일반 Desk 대화 삭제 (`#2977`)
+## 55. 일반 Desk 대화 삭제 (`#2977`)
 
 > **승인됨(2026-12-23).** 소유자 결정(2026-12-23): 삭제는 바로 영구이고, 끝나지 않은 일이 있으면 거절하며, 프로바이더 폴더는 건드리지 않고, 백업을 되돌릴 때 지운 목록을 다시 적용한다.
 
