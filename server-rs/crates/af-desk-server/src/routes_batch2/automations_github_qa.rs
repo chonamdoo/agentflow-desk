@@ -667,11 +667,14 @@ pub async fn handle(
             Err(err) => return Some(db_error_response(err, &b1)),
         };
         if scope.is_restricted() {
-            if body.get("budgets").is_none_or(Value::is_null) {
-                body["budgets"] = json!([]);
+            let mut stored = af_desk_db::settings::read_usage_settings_json(ctx.data_dir);
+            if body["budgets"].is_null() {
+                body["budgets"] = stored["budgets"].take();
+            } else {
+                crate::mobile_project_scope::keep_hidden_budgets(
+                    &aliases, &scope, &stored, &mut body,
+                );
             }
-            let stored = af_desk_db::settings::read_usage_settings_json(ctx.data_dir);
-            crate::mobile_project_scope::keep_hidden_budgets(&aliases, &scope, &stored, &mut body);
         }
         if let Err(err) = write_json_atomic(&ctx.data_dir.join("usage-settings.json"), &body) {
             return Some(json_error_opts(
@@ -2792,9 +2795,21 @@ async fn handle_github(
                 Ok(v) => v,
                 Err(resp) => return Some(*resp),
             };
+            if let Some(requested) = project_id_opt.as_deref()
+                && let Some(refusal) =
+                    crate::features::af_cli::access::refuse_phone_outside_project(requested, ctx)
+                        .await
+            {
+                return Some(refusal);
+            }
             let (pr, project_opt) =
                 match find_pr_and_project(ctx, &aliases, &scope, pr_ref, project_id_opt).await {
                     Ok(pair) => pair,
+                    Err(resp)
+                        if scope.is_restricted() && resp.status() == StatusCode::NOT_FOUND =>
+                    {
+                        return Some(*crate::features::af_cli::access::project_forbidden(ctx));
+                    }
                     Err(resp) => return Some(*resp),
                 };
             let Some(project) = project_opt else {
@@ -2805,6 +2820,12 @@ async fn handle_github(
                     ctx,
                 ));
             };
+            if let Some(refusal) =
+                crate::features::af_cli::access::refuse_phone_outside_project(&project.id, ctx)
+                    .await
+            {
+                return Some(refusal);
+            }
             let repo = match repo_or_err(&project, ctx) {
                 Ok(r) => r,
                 Err(resp) => return Some(*resp),

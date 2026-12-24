@@ -7,6 +7,8 @@ import { useI18n } from "./i18n";
 import { useSnapshotData } from "./queries";
 import { checksRunning } from "./transcript/checks";
 
+export const COMPACTION_SETTINGS_ANCHOR = "compaction";
+
 const NOT_STARTED = new Set<Session["status"]>(["created", "queued", "starting"]);
 
 /**

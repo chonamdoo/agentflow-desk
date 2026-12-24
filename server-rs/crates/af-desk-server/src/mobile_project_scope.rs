@@ -382,6 +382,11 @@ pub const MOBILE_READ_ROUTE_POLICIES: &[MobileReadRoutePolicy] = &[
         MobileReadScopePolicy::GlobalSafeNoProjectData,
     ),
     route_policy(
+        "/api/updates/deployment",
+        "/api/updates/deployment",
+        MobileReadScopePolicy::DeniedForMobile,
+    ),
+    route_policy(
         "/api/updates/notes",
         "/api/updates/notes",
         MobileReadScopePolicy::GlobalSafeNoProjectData,
@@ -2027,23 +2032,23 @@ pub(crate) fn keep_hidden_budgets(
     let Some(budgets) = change.get_mut("budgets").and_then(Value::as_array_mut) else {
         return;
     };
-    let (hidden, visible): (Vec<&Value>, Vec<&Value>) = stored["budgets"]
+    let sent: BTreeSet<&str> = budgets
+        .iter()
+        .filter_map(|budget| non_empty_pointer(budget, "/id"))
+        .collect();
+    let mut hidden: Vec<Value> = stored["budgets"]
         .as_array()
         .into_iter()
         .flatten()
-        .partition(|budget| {
-            row_project_id(budget).is_some_and(|id| !scope.allows(Some(id), aliases))
-        });
-    let known: BTreeSet<&str> = visible
-        .into_iter()
-        .filter_map(|budget| non_empty_pointer(budget, "/id"))
+        .filter(|budget| row_project_id(budget).is_some_and(|id| !scope.allows(Some(id), aliases)))
+        .cloned()
         .collect();
-    for budget in budgets.iter_mut() {
-        if non_empty_pointer(budget, "/id").is_some_and(|id| !known.contains(id)) {
+    for budget in &mut hidden {
+        if non_empty_pointer(budget, "/id").is_some_and(|id| sent.contains(id)) {
             budget["id"] = json!(format!("budget-{}", uuid::Uuid::new_v4().simple()));
         }
     }
-    budgets.extend(hidden.into_iter().cloned());
+    budgets.extend(hidden);
 }
 
 fn non_empty_pointer<'a>(payload: &'a Value, pointer: &str) -> Option<&'a str> {

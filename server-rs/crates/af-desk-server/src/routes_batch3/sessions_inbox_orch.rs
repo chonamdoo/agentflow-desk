@@ -1,3 +1,4 @@
+mod archived_turns;
 mod conflicts;
 
 use af_desk_db::write_sessions::conflicts::CheckedStart;
@@ -6,7 +7,9 @@ use std::sync::Arc;
 
 use af_desk_db::pm_swarm::{HomeTargetBinding, NewHomeTargetBinding, RoleTurnGuard};
 use af_desk_db::write::new_uuid;
-use af_desk_db::write_sessions::{TurnOrigin, normalize_session_provider_id};
+use af_desk_db::write_sessions::{
+    TurnOrigin, new_session_provider_id, normalize_session_provider_id, patched_session_provider_id,
+};
 use af_desk_db::{
     DbError, DeskDb, SessionRecord, is_provider_disabled, read_disabled_providers,
     resolve_session_body_with_enabled_provider,
@@ -1390,8 +1393,8 @@ fn find_last_user_prompt(
 }
 
 #[derive(Clone, Copy)]
-struct RoleSessionStart {
-    force_new: bool,
+struct RoleSessionStart<'a> {
+    replacing: Option<&'a [String]>,
     is_write_request: bool,
     initiator: af_desk_db::UsageInitiatorKind,
 }
@@ -1402,14 +1405,14 @@ fn ensure_role_session_with_enabled_provider(
     role: &str,
     project_id: Option<&str>,
     body: &Value,
-    start: RoleSessionStart,
-) -> Result<(SessionRecord, i64, Option<String>), DbError> {
+    start: RoleSessionStart<'_>,
+) -> Result<(SessionRecord, i64, Vec<String>), DbError> {
     let RoleSessionStart {
-        force_new,
+        replacing,
         is_write_request,
         initiator,
     } = start;
-    if !force_new && db.active_role_session_id(role, project_id)?.is_some() {
+    if replacing.is_none() && db.active_role_session_id(role, project_id)?.is_some() {
         let (session, seq, archived) =
             db.ensure_role_session_with_archived(role, project_id, false, body, initiator)?;
         if is_write_request
@@ -1431,7 +1434,10 @@ fn ensure_role_session_with_enabled_provider(
     ) {
         return Err(agy_ro_conflict_err());
     }
-    db.ensure_role_session_with_archived(role, project_id, force_new, &resolved, initiator)
+    match replacing {
+        Some(held) => db.replace_held_role_sessions(role, project_id, held, &resolved, initiator),
+        None => db.ensure_role_session_with_archived(role, project_id, false, &resolved, initiator),
+    }
 }
 
 struct RouteRoleWakePort<'a, 'b> {
@@ -1461,7 +1467,7 @@ impl RoleWakePort for RouteRoleWakePort<'_, '_> {
                     project_id.as_deref(),
                     &json!({}),
                     RoleSessionStart {
-                        force_new: false,
+                        replacing: None,
                         is_write_request: true,
                         initiator,
                     },
@@ -1535,7 +1541,7 @@ impl RoleWakePort for EnvRoleWakePort {
                     project_id.as_deref(),
                     &json!({}),
                     RoleSessionStart {
-                        force_new: false,
+                        replacing: None,
                         is_write_request: true,
                         initiator: af_desk_db::UsageInitiatorKind::Agent,
                     },
@@ -3103,10 +3109,14 @@ pub async fn handle(
                     Ok(s) => s,
                     Err(err) => return Some(db_error_response(err, &b1)),
                 };
-                let eff_provider = requested_provider.unwrap_or_else(|| {
-                    normalize_session_provider_id(&current.provider)
-                        .unwrap_or_else(|| current.provider.clone())
-                });
+                let eff_provider = match requested_provider {
+                    Some(raw_p) => match patched_session_provider_id(&raw_p, &current.provider) {
+                        Ok(norm) => norm,
+                        Err(err) => return Some(db_error_response(err, &b1)),
+                    },
+                    None => normalize_session_provider_id(&current.provider)
+                        .unwrap_or_else(|| current.provider.clone()),
+                };
                 let eff_model = match body.get("model") {
                     Some(Value::Null) => None,
                     Some(Value::String(raw_m)) => {
@@ -3152,6 +3162,17 @@ pub async fn handle(
                 let current = db.get_session(&sid)?;
                 current.validate_wire_role()?;
                 let mut patch_body = body;
+                if crate::policy_shadow::raises_read_only_chat(
+                    &current,
+                    patch_body.get("autonomy").and_then(Value::as_str),
+                ) {
+                    return Err(DbError::Conflict {
+                        code: "session_read_only",
+                        message:
+                            "Review and side chats are read-only. To edit files, fork the chat and raise the permission there."
+                                .to_string(),
+                    });
+                }
                 let enable_blackbox = patch_body.get("blackbox").and_then(Value::as_bool)
                     == Some(true)
                     || crate::policy_shadow::is_blackbox_start_meta(
@@ -3582,6 +3603,9 @@ pub async fn handle(
                 let res = run_db(ctx.db, move |db| {
                     let source = db.get_session(&sid)?;
                     source.validate_wire_role()?;
+                    if af_desk_db::settings::requested_session_provider(&body).is_none() {
+                        new_session_provider_id(&source.provider)?;
+                    }
                     let mut resolved = resolve_session_body_with_enabled_provider(
                         db,
                         &data_dir,
@@ -3708,6 +3732,7 @@ pub async fn handle(
                 };
                 let sid_c = sid.clone();
                 let res = run_db(ctx.db, move |db| {
+                    let had_open_turn = archive && db.has_active_session_turn(&sid_c)?;
                     if archive {
                         crate::policy_shadow::clear_queued_turn_provenance_db(db, &sid_c);
                     }
@@ -3744,10 +3769,10 @@ pub async fn handle(
                         },
                         None => ArchivedWorktree::None,
                     };
-                    Ok((session, seq, approved_repo, worktree))
+                    Ok((session, seq, approved_repo, worktree, had_open_turn))
                 })
                 .await;
-                let (mut session, seq, approved_repo, worktree) = match res {
+                let (mut session, seq, approved_repo, worktree, had_open_turn) = match res {
                     Ok(tuple) => tuple,
                     Err(err) => {
                         sync_db_events_and_notify(ctx.db, ctx.realtime).await;
@@ -3763,6 +3788,15 @@ pub async fn handle(
                         WorktreeRemovalOutcome::kept_with_reason(
                             "open_terminal",
                             "A terminal was open when archiving started, so the worktree was kept",
+                        )
+                    }
+                    ArchivedWorktree::DeskCreated {
+                        probe: WorktreeProbe::Present(identity),
+                        ..
+                    } if had_open_turn && !identity.is_displaced() => {
+                        WorktreeRemovalOutcome::kept_with_reason(
+                            "active_session",
+                            "Session or turn is still active",
                         )
                     }
                     ArchivedWorktree::DeskCreated { path, probe } => {
@@ -3828,19 +3862,15 @@ pub async fn handle(
                     }
                 }
             }
-            let target = if rest == "dismiss" {
-                "dismissed"
-            } else {
-                "open"
-            };
+            let dismiss = rest == "dismiss";
             let (ids, skipped_af_ids) = split_af_inbox_ids(ids);
             let res = run_db(ctx.db, move |db| {
-                db.mutate_inbox_items_in_projects(
-                    &ids,
-                    target,
-                    None,
-                    scope.allowed_in(db)?.as_deref(),
-                )
+                let allowed = scope.allowed_in(db)?;
+                if dismiss {
+                    db.dismiss_open_inbox_items(&ids, allowed.as_deref())
+                } else {
+                    db.reopen_dismissed_inbox_items(&ids, allowed.as_deref())
+                }
             })
             .await;
             return Some(match res {
@@ -4251,6 +4281,9 @@ async fn handle_session_switch_account(
             }
         }
 
+        if multi_account_available || start_new_session == Some(true) {
+            new_session_provider_id(&current.provider)?;
+        }
         let effective_switch_model = match model.as_ref() {
             Some(Value::Null) => None,
             Some(Value::String(raw_m)) => Some(raw_m.as_str()),
@@ -4449,6 +4482,7 @@ async fn handle_session_side_chat(ctx: &Batch3Context<'_>, sid: String) -> Respo
     let create_res = run_db(ctx.db, move |db| {
         let source = db.get_session(&sid_create)?;
         source.validate_wire_role()?;
+        new_session_provider_id(&source.provider)?;
         let norm_provider = normalize_session_provider_id(&source.provider)
             .unwrap_or_else(|| source.provider.clone());
         let norm_provider = if question_for_create.is_some() {
@@ -4937,25 +4971,12 @@ async fn handle_orchestration(
             json!({})
         };
         let force_new = sub == "/orchestrator/start-fresh";
-        if force_new
-            && let Ok(Some(active_id)) =
-                run_db(ctx.db, |db| db.active_role_session_id("orchestrator", None)).await
-        {
-            cancel_active_turn(ctx.state, &active_id);
-            ctx.state.clear_queued_turn_wakes(&active_id);
-            let active_clr = active_id.clone();
-            let _ = run_db(ctx.db, move |db| {
-                crate::policy_shadow::clear_queued_turn_provenance_db(db, &active_clr);
-                Ok(())
-            })
-            .await;
-        }
         let data_dir = ctx.data_dir.to_path_buf();
         let is_post = *method == Method::POST;
         let orch_initiator = af_desk_db::UsageInitiatorKind::from_grant(
             crate::policy_shadow::elevation_grant_for_actor(ctx.actor),
         );
-        let res = run_db(ctx.db, move |db| {
+        let start = move |db: &DeskDb, replacing: Option<&[String]>| {
             ensure_role_session_with_enabled_provider(
                 db,
                 &data_dir,
@@ -4963,31 +4984,26 @@ async fn handle_orchestration(
                 None,
                 &body,
                 RoleSessionStart {
-                    force_new,
+                    replacing,
                     is_write_request: is_post,
                     initiator: orch_initiator,
                 },
             )
-        })
-        .await;
-        if let Ok((_, _, Some(archived_id))) = &res {
-            ctx.state.clear_queued_turn_wakes(archived_id);
-            let arch_clr = archived_id.clone();
-            let _ = run_db(ctx.db, move |db| {
-                crate::policy_shadow::clear_queued_turn_provenance_db(db, &arch_clr);
-                Ok(())
-            })
-            .await;
-        }
+        };
+        let res = if force_new {
+            archived_turns::start_fresh_role_session(ctx, "orchestrator", None, start).await
+        } else {
+            run_db(ctx.db, move |db| start(db, None)).await
+        };
         if let Ok((_, seq, _)) = &res
             && *seq > 0
         {
             sync_db_events_and_notify(ctx.db, ctx.realtime).await;
         }
         return Some(match res {
-            Ok((session, seq, archived_session_id)) => {
+            Ok((session, seq, archived_ids)) => {
                 let mut payload = json!({ "session": session, "seq": seq });
-                if let Some(archived_id) = archived_session_id {
+                if let Some(archived_id) = archived_ids.into_iter().next() {
                     payload["archivedSessionId"] = Value::String(archived_id);
                 }
                 json_response_opts(StatusCode::OK, &payload, ctx.csp_host, ctx.skip_csp)
@@ -5067,29 +5083,13 @@ async fn handle_orchestration(
                 json!({})
             };
             let force_new = tail == "pm/start-fresh";
-            if force_new {
-                let pid_cancel = project_id.clone();
-                if let Ok(Some(active_id)) = run_db(ctx.db, move |db| {
-                    db.active_role_session_id("pm", Some(&pid_cancel))
-                })
-                .await
-                {
-                    cancel_active_turn(ctx.state, &active_id);
-                    ctx.state.clear_queued_turn_wakes(&active_id);
-                    let active_clr = active_id.clone();
-                    let _ = run_db(ctx.db, move |db| {
-                        crate::policy_shadow::clear_queued_turn_provenance_db(db, &active_clr);
-                        Ok(())
-                    })
-                    .await;
-                }
-            }
             let data_dir = ctx.data_dir.to_path_buf();
             let is_post = *method == Method::POST;
             let pm_initiator = af_desk_db::UsageInitiatorKind::from_grant(
                 crate::policy_shadow::elevation_grant_for_actor(ctx.actor),
             );
-            let res = run_db(ctx.db, move |db| {
+            let fresh_project_id = project_id.clone();
+            let start = move |db: &DeskDb, replacing: Option<&[String]>| {
                 let _ = db.get_project(&project_id)?;
                 ensure_role_session_with_enabled_provider(
                     db,
@@ -5098,35 +5098,28 @@ async fn handle_orchestration(
                     Some(&project_id),
                     &body,
                     RoleSessionStart {
-                        force_new,
+                        replacing,
                         is_write_request: is_post,
                         initiator: pm_initiator,
                     },
                 )
-            })
-            .await;
-            if let Ok((_, _, Some(archived_id))) = &res {
-                ctx.state.clear_queued_turn_wakes(archived_id);
-                let arch_clr = archived_id.clone();
-                if let Err(err) = run_db(ctx.db, move |db| {
-                    crate::policy_shadow::clear_queued_turn_provenance_db(db, &arch_clr);
-                    Ok(())
-                })
-                .await
-                {
-                    eprintln!("pm/start-fresh queued provenance cleanup failed: {err}");
-                }
-            }
+            };
+            let res = if force_new {
+                archived_turns::start_fresh_role_session(ctx, "pm", Some(fresh_project_id), start)
+                    .await
+            } else {
+                run_db(ctx.db, move |db| start(db, None)).await
+            };
             if let Ok((_, seq, _)) = &res
                 && *seq > 0
             {
                 sync_db_events_and_notify(ctx.db, ctx.realtime).await;
             }
             return Some(match res {
-                Ok((mut session, seq, archived_session_id)) => {
+                Ok((mut session, seq, archived_ids)) => {
                     registry.session(&mut session);
                     let mut payload = json!({ "session": session, "seq": seq });
-                    if let Some(archived_id) = archived_session_id {
+                    if let Some(archived_id) = archived_ids.into_iter().next() {
                         payload["archivedSessionId"] = Value::String(archived_id);
                     }
                     json_response_opts(StatusCode::OK, &payload, ctx.csp_host, ctx.skip_csp)

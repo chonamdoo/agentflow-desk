@@ -198,6 +198,13 @@ pub struct WorktreeRetirementClaim {
     pub peer_ids: Vec<String>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WorktreePublication {
+    pub branches: Vec<String>,
+    pub base_branch: Option<String>,
+    pub pull_requests: Vec<(String, u64)>,
+}
+
 impl WorktreeRetirementClaim {
     fn requires_desk_created(&self) -> bool {
         matches!(
@@ -1252,6 +1259,41 @@ impl DeskDb {
         })?;
         claim.peer_ids = self.find_sessions_referencing_worktree(session_id, worktree_path)?;
         Ok(claim)
+    }
+
+    pub fn worktree_publication(
+        &self,
+        claim: &WorktreeRetirementClaim,
+    ) -> Result<WorktreePublication, DbError> {
+        self.with_conn(|conn| {
+            let mut branch_of = conn.prepare("SELECT branch FROM sessions WHERE id = ?1")?;
+            let mut pulls_of = conn.prepare(
+                "SELECT repository, pr_number FROM session_pr_links WHERE session_id = ?1",
+            )?;
+            let mut publication = WorktreePublication {
+                base_branch: conn
+                    .query_row(
+                        "SELECT base_branch FROM sessions WHERE id = ?1",
+                        [&claim.session_id],
+                        |row| row.get(0),
+                    )
+                    .optional()?
+                    .flatten(),
+                ..WorktreePublication::default()
+            };
+            for id in std::iter::once(&claim.session_id).chain(&claim.peer_ids) {
+                let branch: Option<Option<String>> =
+                    branch_of.query_row([id], |row| row.get(0)).optional()?;
+                publication.branches.extend(branch.flatten());
+                let pulls = pulls_of.query_map([id], |row| {
+                    Ok((row.get(0)?, u64::from(row.get::<_, u32>(1)?)))
+                })?;
+                for pull in pulls {
+                    publication.pull_requests.push(pull?);
+                }
+            }
+            Ok(publication)
+        })
     }
 
     pub fn claim_worktree_retirement(

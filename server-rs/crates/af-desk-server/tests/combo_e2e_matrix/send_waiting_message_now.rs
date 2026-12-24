@@ -558,7 +558,7 @@ async fn a_phone_deletes_and_sends_what_a_person_sent_in_a_project_it_may_use() 
     );
     let late = (StatusCode::CONFLICT, "already_sent");
     for (token, edit, other) in [(&mine, owner_only, late), (&stranger, unseen, unseen)] {
-        for path in [&own, &dropped] {
+        for path in [&own, &dropped, &owners] {
             for (method, path, (status, code)) in [
                 (Method::PATCH, path.clone(), edit),
                 (Method::DELETE, path.clone(), other),

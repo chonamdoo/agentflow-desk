@@ -28,7 +28,7 @@ import { formatProviderAccountMutationError } from "./provider-accounts";
 const FALLBACK_PROVIDER_OPTIONS: Array<{ readonly value: ProviderKind; readonly label: string }> = [
   { value: "codex", label: "Codex" },
   { value: "claude", label: "Claude" },
-  { value: "agy", label: "AGY" },
+  { value: "agy", label: "Antigravity" },
   { value: "opencode", label: "OpenCode" },
   { value: "gemini", label: "Gemini CLI" },
   { value: "ollama", label: "Ollama (로컬)" },
