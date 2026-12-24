@@ -12,6 +12,7 @@ use http_body_util::Full;
 use hyper::Response;
 use serde_json::{Value, json};
 
+use crate::features::af_cli::access;
 use crate::features::read_api::registry::Registry;
 use crate::providers::SupportedProvider;
 use crate::routes_batch1::{db_error_response, resolve_contained_path, run_db};
@@ -26,6 +27,9 @@ pub async fn handle(
     let b1 = ctx.as_batch1();
 
     if path == "/projects" && *method == Method::POST {
+        if let Some(refusal) = access::refuse_new_project(ctx).await {
+            return Some(refusal);
+        }
         let body = match parse_json_body(ctx.body, ctx) {
             Ok(v) => v,
             Err(r) => return Some(*r),
@@ -125,6 +129,9 @@ pub async fn handle(
     }
 
     if path == "/projects/clone" && *method == Method::POST {
+        if let Some(refusal) = access::refuse_new_project(ctx).await {
+            return Some(refusal);
+        }
         let body = match parse_json_body(ctx.body, ctx) {
             Ok(v) => v,
             Err(r) => return Some(*r),
@@ -341,6 +348,12 @@ pub async fn handle(
                     if let Some(resp) = validate_project_bool_fields(&body, ctx) {
                         return Some(resp);
                     }
+                    let limits_writer = crate::factory::limits_writer(
+                        ctx.actor,
+                        ctx.server_state
+                            .as_ref()
+                            .and_then(|state| state.factory_supervisor.as_deref()),
+                    );
                     let audit_default_accounts = body.get("defaultAccounts").cloned();
                     let audit_actor = if crate::oncall_repro::is_owner_approval_actor(ctx.actor) {
                         "owner"
@@ -348,7 +361,7 @@ pub async fn handle(
                         "non_owner"
                     };
                     let res = run_db(ctx.db, move |db| {
-                        let proj = db.update_project(&id, &body)?;
+                        let proj = db.update_project_as(&id, &body, limits_writer)?;
                         if let Some(Value::Object(ref map)) = audit_default_accounts {
                             for (provider, acc) in map {
                                 let _ = db.record_account_audit(af_desk_db::AccountAuditInput {
@@ -534,6 +547,11 @@ pub async fn handle(
             }
             Some(_) => true,
         };
+        let modifies_owner_registry_hosts = match body.get("mcp") {
+            None => false,
+            Some(Value::Object(mcp)) => mcp.contains_key("remoteRegistryHosts"),
+            Some(_) => true,
+        };
         let modifies_owner_mobile_policy = body.get("mobile").is_some();
         let modifies_owner_autonomy_policy = body.get("autonomy").is_some()
             || match body.get("projects") {
@@ -544,6 +562,7 @@ pub async fn handle(
                 Some(_) => true,
             };
         if (modifies_owner_provider_policy
+            || modifies_owner_registry_hosts
             || modifies_owner_mobile_policy
             || modifies_owner_autonomy_policy)
             && !crate::oncall_repro::is_owner_approval_actor(ctx.actor)
@@ -558,7 +577,8 @@ pub async fn handle(
         }
         if let Some(resp) = release_prerequisite_unmet_response_for(
             &body,
-            crate::capability::misc::MULTI_ACCOUNT_LOGIN_PREREQUISITES_VERIFIED,
+            is_owner,
+            RELEASE_PREREQUISITES,
             ctx.csp_host,
             ctx.skip_csp,
         ) {
@@ -711,27 +731,50 @@ fn feature_status_owner_guard(
     Some(resp)
 }
 
+#[derive(Clone, Copy)]
+struct ReleasePrerequisites {
+    multi_account_login: bool,
+    approved_recall: bool,
+}
+
+const RELEASE_PREREQUISITES: ReleasePrerequisites = ReleasePrerequisites {
+    multi_account_login: crate::capability::misc::MULTI_ACCOUNT_LOGIN_PREREQUISITES_VERIFIED,
+    approved_recall: crate::capability::APPROVED_RECALL_PREREQUISITES_VERIFIED,
+};
+
 fn release_prerequisite_unmet_response_for(
     body: &Value,
-    multi_account_login_prerequisites_verified: bool,
+    is_owner: bool,
+    verified: ReleasePrerequisites,
     csp_host: Option<&str>,
     skip_csp: bool,
 ) -> Option<Response<Full<Bytes>>> {
-    if body
-        .pointer("/providers/multiAccountLogin")
-        .and_then(Value::as_bool)
-        == Some(true)
-        && !multi_account_login_prerequisites_verified
-    {
-        return Some(json_error_opts(
-            StatusCode::CONFLICT,
-            "release_prerequisite_unmet",
-            "Release prerequisites for providers.multiAccountLogin are not yet verified.",
-            csp_host,
-            skip_csp,
-        ));
+    if !is_owner {
+        return None;
     }
-    None
+    let (_, name, _) = [
+        (
+            "/providers/multiAccountLogin",
+            "providers.multiAccountLogin",
+            verified.multi_account_login,
+        ),
+        (
+            "/sessions/approvedRecall",
+            "sessions.approvedRecall",
+            verified.approved_recall,
+        ),
+    ]
+    .into_iter()
+    .find(|(pointer, _, verified)| {
+        !verified && body.pointer(pointer).and_then(Value::as_bool) == Some(true)
+    })?;
+    Some(json_error_opts(
+        StatusCode::CONFLICT,
+        "release_prerequisite_unmet",
+        &format!("Release prerequisites for {name} are not yet verified."),
+        csp_host,
+        skip_csp,
+    ))
 }
 
 async fn write_config_file(body: &Value, ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
@@ -794,16 +837,11 @@ async fn write_config_file(body: &Value, ctx: &Batch2Context<'_>) -> Response<Fu
                 Err(err) => return db_error_response(err, &b1),
             };
             (PathBuf::from(proj.path), &[], ConfigWriteRoot::Project)
-        } else if let Some((provider, cr)) = SupportedProvider::by_config_root(root_kind) {
-            let root_enum = match provider {
-                SupportedProvider::Claude => ConfigWriteRoot::Claude,
-                SupportedProvider::Codex => ConfigWriteRoot::Codex,
-                SupportedProvider::Agy => ConfigWriteRoot::Agy,
-            };
+        } else if let Some((_, cr)) = SupportedProvider::by_config_root(root_kind) {
             (
                 PathBuf::from(&home).join(cr.dir),
                 cr.blocked_files,
-                root_enum,
+                cr.write_root,
             )
         } else {
             return json_error_opts(
@@ -834,7 +872,11 @@ async fn write_config_file(body: &Value, ctx: &Batch2Context<'_>) -> Response<Fu
         return json_error_opts(
             StatusCode::FORBIDDEN,
             "forbidden_file",
-            "Writing protected or credential files is not allowed",
+            super::network_mobile_config::forbidden_config_message(
+                &base_dir,
+                root_kind == "project",
+                "Writing protected or credential files is not allowed",
+            ),
             ctx.csp_host,
             ctx.skip_csp,
         );
@@ -996,7 +1038,7 @@ fn resolve_git_clone_target(raw: &str) -> Result<String, &'static str> {
     Err("Clone url must be https://, http://, ssh://, file://, git@host:path, or owner/repo")
 }
 
-fn parse_optional_clone_path<'a>(
+pub(super) fn parse_optional_clone_path<'a>(
     body: &'a Value,
     key: &str,
 ) -> Result<Option<&'a str>, &'static str> {
@@ -1043,7 +1085,10 @@ fn resolve_clone_target_dir(
     if let Some(parent) = parse_optional_clone_path(body, "parentDir")? {
         return Ok(PathBuf::from(parent).join(derive_repo_folder_name(resolved_url)));
     }
-    Ok(data_dir.join("clones").join(new_uuid()))
+    Ok(data_dir
+        .join("clones")
+        .join(new_uuid())
+        .join(derive_repo_folder_name(resolved_url)))
 }
 
 async fn run_non_interactive_git_clone(
@@ -1529,46 +1574,52 @@ mod tests {
 
     #[tokio::test]
     async fn release_prerequisite_gate_and_feature_status_owner_only() {
-        use super::{feature_status_owner_guard, release_prerequisite_unmet_response_for};
+        use super::{
+            RELEASE_PREREQUISITES, ReleasePrerequisites, feature_status_owner_guard,
+            release_prerequisite_unmet_response_for,
+        };
         use http::StatusCode;
         use http_body_util::BodyExt;
         use serde_json::{Value, json};
 
-        let blocked = release_prerequisite_unmet_response_for(
-            &json!({ "providers": { "multiAccountLogin": true } }),
-            false,
-            None,
-            true,
-        )
-        .expect("must reject when prerequisite unmet");
-        assert_eq!(blocked.status(), StatusCode::CONFLICT);
-        let bytes = blocked
-            .into_body()
-            .collect()
-            .await
-            .expect("collect")
-            .to_bytes();
-        let body: Value = serde_json::from_slice(&bytes).expect("json");
-        assert_eq!(body["error"]["code"], "release_prerequisite_unmet");
+        let unmet = ReleasePrerequisites {
+            multi_account_login: false,
+            approved_recall: false,
+        };
+        let refusal = |body: Value, is_owner: bool, verified: ReleasePrerequisites| {
+            release_prerequisite_unmet_response_for(&body, is_owner, verified, None, true)
+        };
+        for (parent, key) in [
+            ("providers", "multiAccountLogin"),
+            ("sessions", "approvedRecall"),
+        ] {
+            let blocked = refusal(json!({ parent: { key: true } }), true, unmet)
+                .expect("must reject when prerequisite unmet");
+            assert_eq!(blocked.status(), StatusCode::CONFLICT);
+            let bytes = blocked
+                .into_body()
+                .collect()
+                .await
+                .expect("collect")
+                .to_bytes();
+            let body: Value = serde_json::from_slice(&bytes).expect("json");
+            assert_eq!(body["error"]["code"], "release_prerequisite_unmet");
+            assert_eq!(
+                body["error"]["message"],
+                format!("Release prerequisites for {parent}.{key} are not yet verified.")
+            );
 
-        assert!(
-            release_prerequisite_unmet_response_for(
-                &json!({ "providers": { "multiAccountLogin": false } }),
-                false,
-                None,
-                true,
-            )
-            .is_none()
-        );
-        assert!(
-            release_prerequisite_unmet_response_for(
-                &json!({ "providers": { "multiAccountLogin": true } }),
-                true,
-                None,
-                true,
-            )
-            .is_none()
-        );
+            assert!(refusal(json!({ parent: { key: false } }), true, unmet).is_none());
+            assert!(refusal(json!({ parent: { key: true } }), false, unmet).is_none());
+            assert!(
+                refusal(
+                    json!({ parent: { key: true } }),
+                    true,
+                    RELEASE_PREREQUISITES
+                )
+                .is_none()
+            );
+        }
 
         assert!(
             feature_status_owner_guard(
