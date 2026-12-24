@@ -345,14 +345,16 @@ test("every helper the menu offers is saved and gets work", async ({ page }) => 
   expect(granted.some((grant) => grant.account === "offered-codex")).toBe(true);
   await setAllowed(
     page,
-    granted.filter((grant) => grant.account !== "offered-codex"),
+    granted.filter((grant) => grant.account !== "offered-codex" && grant.model !== HELPER_MODEL),
   );
   const withheld = await (await openMenu()).menu.getByRole("menuitem").allInnerTexts();
   expect(withheld.join("\n")).not.toContain("코덱스 키");
+  expect(withheld.join("\n")).not.toContain(HELPER_MODEL);
   await setAllowed(page, granted);
   const offered = await (await openMenu()).menu.getByRole("menuitem").allInnerTexts();
   console.log(`offered: ${JSON.stringify(offered)}`);
   expect(offered.join("\n")).toContain("코덱스 키");
+  expect(offered.join("\n")).toContain(HELPER_MODEL);
   expect(offered.join("\n")).not.toContain("제미나이 키");
 
   for (const [index, name] of offered.entries()) {

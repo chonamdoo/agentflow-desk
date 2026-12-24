@@ -28,6 +28,7 @@ import type { BotModelSelection } from "./bots-api";
 
 const EMPTY_DESCRIPTORS: SnapshotProviderDescriptor[] = [];
 const EMPTY_DISABLED: string[] = [];
+const HOST_GRANT_ACCOUNT = "default";
 type Grant = { provider: string; model: string; account: string };
 
 function selectionOf(spec: HelperSpec): BotModelSelection | null {
@@ -70,6 +71,21 @@ function accountState(
   return runnable(descriptors, provider) ? "live" : "unverified";
 }
 
+function isAllowed(
+  grants: readonly Grant[],
+  descriptors: readonly SnapshotProviderDescriptor[],
+  provider: string,
+  account: string,
+  model: string,
+) {
+  return grants.some(
+    (grant) =>
+      grant.account === account &&
+      (model === "" || grant.model === model) &&
+      canonicalId(descriptors, grant.provider) === provider,
+  );
+}
+
 function modelsByAccount(
   models: readonly BrowserDecisionModel[],
   accounts: readonly ProviderAccountWithStatus[],
@@ -81,9 +97,15 @@ function modelsByAccount(
   const providerOf = (id: string) => canonicalId(descriptors, id);
   const registered = new Set(accounts.map(({ account }) => account.id));
   const managed = new Set(accounts.map(({ account }) => providerOf(account.providerKind)));
-  const listed = models.filter(
-    (option) => registered.has(option.accountId) || !managed.has(providerOf(option.provider)),
-  );
+  const listed = models.filter((option) => {
+    const provider = providerOf(option.provider);
+    const own = registered.has(option.accountId);
+    const account = own ? option.accountId : HOST_GRANT_ACCOUNT;
+    return (
+      (own || !managed.has(provider)) &&
+      isAllowed(grants, descriptors, provider, account, option.model)
+    );
+  });
   const added = accounts.flatMap((entry) => {
     const { account } = entry;
     const provider = providerOf(account.providerKind);
@@ -98,11 +120,8 @@ function modelsByAccount(
       .filter((option) => providerOf(option.provider) === provider)
       .map((option) => option.model);
     const names = [...new Set([account.defaultModel ?? "", ...known])].filter(Boolean);
-    const granted = grants.filter(
-      (grant) => providerOf(grant.provider) === provider && grant.account === account.id,
-    );
     return (names.length > 0 ? names : [""])
-      .filter((model) => granted.some((grant) => model === "" || grant.model === model))
+      .filter((model) => isAllowed(grants, descriptors, provider, account.id, model))
       .map((model) => ({
         provider,
         accountId: account.id,

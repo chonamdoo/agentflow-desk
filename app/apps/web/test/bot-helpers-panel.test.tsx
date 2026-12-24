@@ -25,6 +25,8 @@ const MODELS = {
   ],
 };
 
+const SERVER_HARNESSES = new Set(["alpha", "beta", "gamma", "delta", "acme", "cursor"]);
+
 const json = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), {
     status,
@@ -37,9 +39,13 @@ function serveBot(config: unknown, status = "valid", refusal?: string, models: o
   vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
     if (String(input).endsWith("/chat-models")) return json(models);
     if (init?.method === "PATCH") {
-      const { subagentConfig } = JSON.parse(String(init.body)) as { subagentConfig: unknown };
+      const { subagentConfig } = JSON.parse(String(init.body)) as {
+        subagentConfig: { subAgents?: { harness: string }[] } | null;
+      };
       saved.push(subagentConfig);
       if (refusal) return json({ error: { code: refusal, message: "raw server text" } }, 403);
+      if (subagentConfig?.subAgents?.some(({ harness }) => !SERVER_HARNESSES.has(harness)))
+        return json({ error: { code: "invalid_subagent_config", message: "unsupported" } }, 400);
       bot = {
         subagentConfig: subagentConfig ?? null,
         subagentConfigStatus: subagentConfig ? "valid" : "missing",
@@ -133,14 +139,20 @@ async function openPanel(
     sessionPolicy: {
       candidates:
         candidates ??
-        (async () =>
-          list.accounts.flatMap(({ account }) =>
+        (async () => [
+          ...list.accounts.flatMap(({ account }) =>
             ["acme-1", account.defaultModel ?? "other"].map((model) => ({
               provider: account.providerKind,
               model,
               account: account.id,
             })),
-          )),
+          ),
+          ...MODELS.models.map(({ provider, accountId, model }) => ({
+            provider,
+            model,
+            account: accountId.startsWith("host:") ? "default" : accountId,
+          })),
+        ]),
     },
   } as unknown as typeof base;
   const onSaved = vi.fn();
@@ -363,7 +375,11 @@ describe("bot helpers", () => {
     });
     await openPanel([true, true], false, {
       extra: [keyed("one"), keyed("two"), keyed("three")],
-      candidates: async () => [grant("one", "acme-1"), grant("two", "acme-9")],
+      candidates: async () => [
+        grant("one", "acme-1"),
+        grant("two", "acme-9"),
+        grant("acct-2", "model-b", "beta"),
+      ],
     });
     const names = await optionNames();
     expect(names.filter((name) => name?.startsWith("Studio"))).toEqual(["Studio one · acme-1"]);
@@ -371,6 +387,19 @@ describe("bot helpers", () => {
     expect(screen.getByText("Studio three")).toBeTruthy();
     expect(screen.queryByText(/off or removed|cannot check this provider/)).toBeNull();
     expect(saved).toEqual([]);
+  });
+
+  it("offers a signed-in model only when it is allowed for that login", async () => {
+    serveBot({ ...SAVED, subAgents: [] });
+    await openPanel([true, true], false, {
+      candidates: async () => [
+        grant("acct-2", "model-b", "beta"),
+        grant("acct-1", "model-b", "alpha"),
+        grant("acct-1", "model-d", "delta"),
+        grant("default", "acme-1"),
+      ],
+    });
+    expect(await optionNames()).toEqual(["Work · model-b", "Local model"]);
   });
 
   it("offers the account default only when some model is allowed to the account", async () => {
