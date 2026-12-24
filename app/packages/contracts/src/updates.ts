@@ -64,6 +64,18 @@ export const UpdateStatus = z.object({
 });
 export type UpdateStatus = z.infer<typeof UpdateStatus>;
 
+export const ServerDeployment = z.object({
+  state: z.enum(["confirmed", "rolled_back", "cancelled", "needs_human", "in_progress", "unknown"]),
+  kind: z.enum(["deploy", "rollback", "restore_db"]).nullable(),
+  currentRelease: z.string().nullable(),
+  previousRelease: z.string().nullable(),
+  targetRelease: z.string().nullable(),
+  reason: z.string().nullable(),
+  verified: z.boolean(),
+  finishedAt: Timestamp.nullable(),
+});
+export type ServerDeployment = z.infer<typeof ServerDeployment>;
+
 /** `POST /api/updates/install`: install `version` (default: the latest) and restart into it. */
 export const UpdateInstallRequest = z.object({
   version: z.string().min(1).optional(),

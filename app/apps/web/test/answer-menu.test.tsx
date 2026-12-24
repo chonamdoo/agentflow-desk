@@ -381,7 +381,8 @@ describe("past side chats in the answer menu", () => {
 
   it("leaves out one that nothing was asked on", async () => {
     const at = "2026-12-23T00:00:00.000Z";
-    await asked("pm", 2, 0, { title: "Side chat", createdAt: at, updatedAt: at });
+    const purpose = "Side chat: 결제 흐름 고치기";
+    await asked("pm", 2, 0, { title: "Side chat", purpose, createdAt: at, updatedAt: at });
     expect(screen.queryByText("물어본 대화")).toBeNull();
   });
 

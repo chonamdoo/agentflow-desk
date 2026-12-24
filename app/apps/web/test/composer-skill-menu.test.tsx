@@ -1,20 +1,14 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import type { ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { type BotRosterItem, BotWorkspace } from "@/components/bots/bot-workspace";
 import { Composer } from "@/components/composer/composer";
 import { orderSuggestions, SuggestionMenu } from "@/components/composer/suggestion-menu";
 import { detectTrigger, rankCommands } from "@/components/composer/trigger";
 import { botSuggestions } from "@/components/composer/use-suggestions";
-import { ClientProvider } from "@/lib/api";
 import type { CodeDenClient } from "@/lib/api/client";
 import { createMockClient } from "@/lib/api/mock";
 import { getDraft, useComposerStore } from "@/stores/composer";
-import { renderWithClient } from "./utils";
-
-const clientWrapper = ({ children }: { children: ReactNode }) => (
-  <ClientProvider client={createMockClient()}>{children}</ClientProvider>
-);
+import { ClientWrapper, renderWithClient } from "./utils";
 
 function makeBot(overrides?: Partial<BotRosterItem>): BotRosterItem {
   return {
@@ -506,7 +500,7 @@ describe("composer skill & command menu", () => {
         onRunBot={onRunBot}
         listProjectSlashCommands={listProjectSlashCommands}
       />,
-      { wrapper: clientWrapper },
+      { wrapper: ClientWrapper },
     );
 
     expect(screen.queryByTestId("bot-run-project-select")).toBeNull();
@@ -610,7 +604,7 @@ describe("composer skill & command menu", () => {
         onDispatchTicket={() => {}}
         onRunBot={onRunBot}
       />,
-      { wrapper: clientWrapper },
+      { wrapper: ClientWrapper },
     );
 
     const promptInput = screen.getByTestId("bot-run-prompt-input") as HTMLTextAreaElement;
