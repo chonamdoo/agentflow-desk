@@ -2477,7 +2477,7 @@ async fn git_stdout(dir: &Path, args: &[&str]) -> io::Result<Option<Vec<u8>>> {
     stdout_unless_running(run_git(cmd, GIT_COMMAND_LIMIT).await)
 }
 
-async fn resolve_git_path(dir: &Path, flag: &str) -> io::Result<Option<PathBuf>> {
+pub(crate) async fn resolve_git_path(dir: &Path, flag: &str) -> io::Result<Option<PathBuf>> {
     let Some(stdout) = git_stdout(dir, &["rev-parse", flag]).await? else {
         return Ok(None);
     };
