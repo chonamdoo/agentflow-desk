@@ -640,7 +640,7 @@ it("shows the summary of a subagent that wrote no text", async () => {
   };
   const task = {
     sessionId: PM,
-    threadId: parent.rootThreadId,
+    threadId: parent.rootThreadId as string,
     turnId: "turn-quiet",
     position: 0,
     item: {
