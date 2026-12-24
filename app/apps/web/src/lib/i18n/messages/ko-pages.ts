@@ -454,6 +454,7 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "channels.binding.error.subscription":
     "구독 로그인을 쓰는 봇은 “나만 말을 걸 수 있게”를 끌 수 없습니다.",
   "channels.binding.error.save": "바인딩 저장에 실패했습니다.",
+  "channels.binding.error.delete": "바인딩 삭제에 실패했습니다.",
   "search.dialogTitle": "전체 대화 기록 검색",
   "search.dialogLabel": "대화 · 도구 · 명령 · 파일",
   "search.dialogPlaceholder": "전체 대화·도구·명령·파일 검색…",
