@@ -1,11 +1,9 @@
 import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { delimiter, join, resolve } from "node:path";
+import { delimiter, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { blockProviderClis, serverProviderClis } from "../e2e/support/provider-cli-block";
-
-const CRATES_DIR = resolve(import.meta.dirname, "../../../../server-rs/crates");
 
 function writeProviderSource(cratesDir: string, adapters: string[], rows: string[]) {
   const adapterDir = join(cratesDir, "af-desk-server/src/providers");
@@ -38,7 +36,7 @@ describe("e2e provider CLI block", () => {
   });
 
   it("puts a failing stub ahead of the installed CLI of every registered provider", () => {
-    const clis = serverProviderClis(CRATES_DIR);
+    const clis = serverProviderClis();
     const env = blockProviderClis(runDir, { PATH: "/usr/bin" }, clis, "linux");
     const dir = join(runDir, "blocked-provider-cli");
 

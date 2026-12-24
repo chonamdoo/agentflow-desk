@@ -1,11 +1,12 @@
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
-import { delimiter, join, sep } from "node:path";
+import { delimiter, join, resolve, sep } from "node:path";
 
 export interface ProviderClis {
   ids: string[];
   binaryNames: string[];
 }
 
+const SERVER_CRATES_DIR = resolve(import.meta.dirname, "../../../../../server-rs/crates");
 const ADAPTERS = /^supported_providers!\s*\{([^}]*)\}/m;
 const BINARY_NAME = /binary_name: "([^"]+)"/g;
 const REGISTRY_ID = /=>\s*ProviderRegistration\s*\{\s*id: "([^"]+)"/g;
@@ -14,7 +15,7 @@ function captures(source: string, pattern: RegExp): string[] {
   return Array.from(source.matchAll(pattern), (match) => match[1] as string);
 }
 
-export function serverProviderClis(cratesDir: string): ProviderClis {
+export function serverProviderClis(cratesDir = SERVER_CRATES_DIR): ProviderClis {
   const adapterDir = join(cratesDir, "af-desk-server/src/providers");
   const adapters = readdirSync(adapterDir)
     .filter((name) => name.endsWith(".rs"))
