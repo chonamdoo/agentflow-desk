@@ -102,6 +102,8 @@ sh experiments/desk-gpui/scripts/bundle-macos-app.sh
 open experiments/desk-gpui/dist/AgentFlow.app
 ```
 
+웹 개발 서버(`pnpm -C app dev`)를 쓸 때는 따로 띄우는 `af-desk-server`에 `--allowed-origin http://localhost:5173`을 더해야 실시간 연결(`/ws`)이 됩니다. 두 서버의 install-token도 같아야 하므로 서버의 `--home`에 `app/apps/web/vite.config.ts`의 `devHome` 폴더를 지정합니다. 토큰 파일이 없으면 서버가 만들고, 토큰이 다르면 요청이 `401`로 거절되어 "Open AgentFlow from the terminal link" 화면이 뜹니다.
+
 주요 테스트와 린트 명령은 다음과 같습니다.
 
 ```sh
