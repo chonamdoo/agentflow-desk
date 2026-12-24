@@ -324,7 +324,6 @@ export const enSettings = {
   "settings.tokenSaver.lite": "Lite",
   "settings.tokenSaver.full": "Full",
   "settings.tokenSaver.ultra": "Ultra",
-  "settings.tokenSaver.roleOrchestrator": "Home assistant",
   "settings.tokenSaver.rolePm": "Project chat",
   "settings.tokenSaver.roleAgent": "Agent sessions",
   "settings.tokenSaver.projectHelp":
