@@ -265,7 +265,7 @@ fn classify_send_error(error: DeskError) -> SendFailure {
         return SendFailure::Rejected(reason.into());
     }
     if let Some(reason) = error.refusal_message() {
-        return SendFailure::Rejected(reason.into());
+        return SendFailure::Rejected(reason);
     }
     match error {
         DeskError::InvalidConfig(_) | DeskError::SessionRevoked => SendFailure::ConnectionChanged,
