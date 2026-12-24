@@ -27,7 +27,7 @@ object AttachStopReasonMapper {
         "backed_off" -> listOfNotNull(
             "시작하자마자 꺼지는 일이 되풀이돼 잠시 쉬고 있어요",
             entry.count?.let { "${it}회" },
-            clock(entry.until, zone)?.let { "$it에 다시 시도" },
+            clock(entry.until, zone)?.let { "${it}에 다시 시도" },
         ).joinToString(" · ")
         "stalled" -> listOfNotNull(
             "진행이 없어서 멈췄어요",
