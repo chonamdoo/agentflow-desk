@@ -18,13 +18,15 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
-import com.agentflow.mobile.core.model.AccountFailoverProvider
 import com.agentflow.mobile.core.model.ChatModelOption
 import com.agentflow.mobile.core.model.ProjectSessionSummary
+import com.agentflow.mobile.core.model.ProviderDirectory
+import com.agentflow.mobile.core.model.ProviderId
 import com.agentflow.mobile.core.model.RegisteredProject
 import com.agentflow.mobile.domain.repository.WorkspaceEdit
 import com.agentflow.mobile.ui.components.ChatModelPicker
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
+import com.agentflow.mobile.ui.components.LocalProviderDirectory
 
 @Composable
 internal fun ProjectEditor(
@@ -38,8 +40,9 @@ internal fun ProjectEditor(
     loadVision: suspend (String) -> Result<String>,
     onClose: () -> Unit,
     submit: (WorkspaceEdit) -> Unit,
-    selectedNewChatAccounts: Map<AccountFailoverProvider, String> = emptyMap(),
+    selectedNewChatAccounts: Map<ProviderId, String> = emptyMap(),
 ) {
+    val providers = LocalProviderDirectory.current
     val id = project?.projectId.orEmpty()
     var input by remember {
         mutableStateOf(when (form) {
@@ -126,16 +129,8 @@ internal fun ProjectEditor(
                         ProjectForm.NAME -> WorkspaceEdit.Name(id, input)
                         ProjectForm.START -> {
                             val targetProject = requireNotNull(project)
-                            val matchedProvider = AccountFailoverProvider.fromWire(targetProject.defaultProvider)
-                            val (overrideProvider, overrideAccountId) = when {
-                                matchedProvider != null && selectedNewChatAccounts.containsKey(matchedProvider) ->
-                                    targetProject.defaultProvider to selectedNewChatAccounts[matchedProvider]
-                                targetProject.defaultProvider == null && selectedNewChatAccounts.size == 1 -> {
-                                    val entry = selectedNewChatAccounts.entries.first()
-                                    entry.key.wire to entry.value
-                                }
-                                else -> null to null
-                            }
+                            val (overrideProvider, overrideAccountId) =
+                                newChatAccount(providers, targetProject.defaultProvider, selectedNewChatAccounts)
                             WorkspaceEdit.Start(
                                 project = targetProject,
                                 title = input,
@@ -161,4 +156,18 @@ internal fun ProjectEditor(
         },
         dismissButton = { TextButton(onClose, enabled = !busy) { Text(if (writable) "취소" else "닫기") } },
     )
+}
+
+internal fun newChatAccount(
+    providers: ProviderDirectory,
+    defaultProvider: String?,
+    selected: Map<ProviderId, String>,
+): Pair<String?, String?> {
+    val matched = providers.idOf(defaultProvider)
+    val picked = matched?.let { selected[it] }
+    return when {
+        picked != null -> defaultProvider to picked
+        defaultProvider == null && selected.size == 1 -> selected.entries.first().let { it.key.wire to it.value }
+        else -> null to null
+    }
 }

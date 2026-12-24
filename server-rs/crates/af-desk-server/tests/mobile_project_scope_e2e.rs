@@ -2040,6 +2040,11 @@ fn install_fake_board_af(root: &Path, data_dir: &Path) {
 async fn start_scope_fixture(label: &str) -> ScopeFixture {
     let (port, root, data_dir, state, server) =
         start_test_server_prepared(label, install_fake_board_af).await;
+    *state
+        .batch3_state
+        .test_provider_bin
+        .lock()
+        .expect("test provider bin") = Some(root.join("bin").join("claude"));
     let db = Arc::clone(state.db.as_ref().expect("db"));
     let charlie_dir = root.join("work-charlie");
     fs::create_dir_all(&charlie_dir).expect("mkdir charlie");
@@ -2203,8 +2208,8 @@ async fn start_scope_fixture(label: &str) -> ScopeFixture {
                     "pub-bravosecret": {"orchestrator": {"provider": "claude"}}
                 }},
                 "imageGeneration": {"projects": {
-                    "pub-alpha": {"dailyLimit": 3},
-                    "proj-bravosecret": {"dailyLimit": 4}
+                    "pub-alpha": {"dailyCap": 3},
+                    "proj-bravosecret": {"dailyCap": 4}
                 }},
                 "tokenSaver": {"projects": {
                     "proj-alpha": {"level": "lite"},
@@ -2390,7 +2395,7 @@ async fn scoped_phone_settings_and_runners_hide_foreign_projects() {
                 "{context}"
             );
             assert_eq!(
-                settings["imageGeneration"]["projects"]["pub-alpha"]["dailyLimit"], 3,
+                settings["imageGeneration"]["projects"]["pub-alpha"]["dailyCap"], 3,
                 "{context}"
             );
             assert_eq!(
@@ -6188,6 +6193,18 @@ async fn scoped_phone_writes_that_name_foreign_work_change_nothing() {
     assert!(problems.is_empty(), "{}", problems.join("\n"));
     assert_eq!(stored_work(&fx), before);
 
+    for token in STANDARD_PHONES.into_iter().chain([UNRESTRICTED_PHONE]) {
+        let body = json!({"projectId": "pub-alpha"});
+        let path = "/api/bots/bot-alpha";
+        let (status, reply, raw) = send_json(fx.port, token, "PATCH", path, Some(&body)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{token}: {raw}");
+        assert_eq!(
+            reply["error"]["code"], "project_not_found",
+            "{token}: {raw}"
+        );
+        assert_eq!(stored_work(&fx), before, "{token}");
+    }
+
     let free_folder = fx.root.join("free-folder");
     fs::create_dir_all(&free_folder).expect("mkdir free folder");
     for token in STANDARD_PHONES.into_iter().chain([UNRESTRICTED_PHONE]) {
@@ -6225,7 +6242,7 @@ async fn scoped_phone_writes_that_name_foreign_work_change_nothing() {
             (
                 "PATCH",
                 "/api/bots/bot-alpha".to_string(),
-                json!({"projectId": "pub-alpha"}),
+                json!({"projectId": "proj-alpha"}),
             ),
         ];
         for (method, path, body) in allowed {
@@ -6374,6 +6391,15 @@ async fn scoped_phone_shared_writes_reach_only_allowed_projects() {
         assert_eq!(status, StatusCode::OK, "{token}: {raw}");
         assert_eq!(target(&name)["projectId"], "proj-alpha", "{token}: {raw}");
 
+        db.with_conn(|conn| {
+            Ok(conn.execute(
+                "UPDATE automation_runs SET status = 'completed', admission_state = 'released' \
+                 WHERE automation_id = ?1",
+                [shared.as_str()],
+            )?)
+        })
+        .expect("finish the earlier phone's runs");
+
         for (path, body) in [
             (
                 "/api/automations/events".to_string(),
@@ -6391,6 +6417,18 @@ async fn scoped_phone_shared_writes_reach_only_allowed_projects() {
             let run = reply["runs"].get(0).unwrap_or(&reply["run"]);
             assert_eq!(run["automationId"], shared.as_str(), "{context}: {raw}");
             assert_eq!(run["projectId"], "pub-alpha", "{context}: {raw}");
+            let session = run["sessionId"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{context} automation session id: {raw}"));
+            let (status, snapshot, raw) = fx.get(token, "/api/snapshot").await;
+            assert_eq!(status, StatusCode::OK, "{context}: {raw}");
+            let listed = snapshot["sessions"]
+                .as_array()
+                .expect("sessions")
+                .iter()
+                .any(|row| row["id"] == session);
+            assert!(listed, "{context} {session}: {raw}");
+            fx.assert_no_foreign_data(&format!("{context} snapshot"), &raw);
         }
 
         let budgets = json!({"budgets": [
@@ -6764,13 +6802,13 @@ async fn scoped_phone_budget_and_settings_writes_keep_what_the_phone_cannot_see(
         ]});
         let (status, reply, raw) = send_json(fx.port, token, "PUT", path, Some(&body)).await;
         assert_eq!(status, StatusCode::OK, "{token}: {raw}");
-        fx.assert_no_foreign_data(&format!("{token} taken budget id"), &raw);
-        let saved = reply["settings"]["budgets"].as_array().expect("budgets");
-        let saved_ids: Vec<&str> = saved.iter().filter_map(|row| row["id"].as_str()).collect();
         assert_eq!(
-            saved_ids,
-            ["budget-alpha", guesses[0], guesses[1]],
+            reply["settings"]["budgets"], body["budgets"],
             "{token}: a taken id must look like a free one"
+        );
+        fx.assert_no_foreign_data(
+            &format!("{token} taken budget id"),
+            &raw.replace(guesses[0], "budget-own"),
         );
         let kept = stored();
         let rows = kept.as_array().expect("stored budgets");

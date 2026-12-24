@@ -3,6 +3,7 @@ package com.agentflow.mobile.viewmodel
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.agentflow.mobile.core.model.HostProfile
+import com.agentflow.mobile.core.model.ProviderDirectory
 import com.agentflow.mobile.core.model.ReviewAttemptSignal
 import com.agentflow.mobile.core.model.ReviewCandidate
 import com.agentflow.mobile.core.model.ReviewConfigError
@@ -111,7 +112,7 @@ class ReviewConfigViewModel @Inject constructor(
                         attempts = selected?.let { id -> overview.attempts[id] }.orEmpty(),
                     )
                 }
-                if (overview.capabilityAvailable && selected != null) loadProject(host, selected, refresh)
+                if (overview.capabilityAvailable && selected != null) loadProject(host, selected, refresh, overview.providers)
                 else _state.update { it.copy(context = null, baseline = null, draft = null) }
             }.onFailure { error ->
                 if (sameHost(this@ReviewConfigViewModel.host, host)) {
@@ -123,12 +124,13 @@ class ReviewConfigViewModel @Inject constructor(
         }
     }
 
-    private suspend fun loadProject(host: HostProfile, projectId: String, refresh: Boolean) {
+    private suspend fun loadProject(host: HostProfile, projectId: String, refresh: Boolean, providers: ProviderDirectory) {
         _state.update { it.copy(loading = true, loadError = null) }
         repository.load(host, projectId, refresh).onSuccess { context ->
             if (!sameHost(this.host, host) || _state.value.selectedProjectId != projectId) return@onSuccess
-            val draft = ReviewPolicyDrafts.fromStatus(context.status)
-            _state.update { it.copy(loading = false, context = context, baseline = draft, draft = draft, saveError = null, serverMayHaveChanged = false) }
+            val status = context.status.copy(providers = providers)
+            val draft = ReviewPolicyDrafts.fromStatus(status)
+            _state.update { it.copy(loading = false, context = context.copy(status = status), baseline = draft, draft = draft, saveError = null, serverMayHaveChanged = false) }
         }.onFailure { error ->
             if (sameHost(this.host, host) && _state.value.selectedProjectId == projectId) {
                 _state.update { it.copy(loading = false, loadError = error.message ?: "불러오지 못했습니다.") }
@@ -244,11 +246,12 @@ class ReviewConfigViewModel @Inject constructor(
                         it.copy(saving = false, saveError = ReviewPolicyDrafts.describeError("saved_policy_unconfirmed", outcome.status.revision.orEmpty()))
                     }
                 } else {
-                    val baseline = ReviewPolicyDrafts.fromStatus(outcome.status)
+                    val status = outcome.status.copy(providers = overview.providers)
+                    val baseline = ReviewPolicyDrafts.fromStatus(status)
                     _state.update {
                         it.copy(
                             saving = false,
-                            context = it.context?.copy(status = outcome.status),
+                            context = it.context?.copy(status = status),
                             baseline = baseline,
                             draft = baseline,
                             savedRevision = outcome.status.revision ?: "",
