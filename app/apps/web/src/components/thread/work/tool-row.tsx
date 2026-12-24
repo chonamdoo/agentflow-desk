@@ -39,7 +39,7 @@ function Details({ sessionId, entry }: { sessionId: string; entry: WorkEntry }) 
       : undefined;
   const formattedInput = useMemo(() => formatToolInput(rawInput), [rawInput]);
   const error = entry.kind === "tool_call" ? entry.error : undefined;
-  const shownError = shown.hidden && isHiddenMarker(error?.message) ? undefined : error;
+  const shownError = shown.reason && isHiddenMarker(error?.message) ? undefined : error;
   if (entry.kind === "reasoning") {
     return (
       <p className="text-[13px] leading-relaxed whitespace-pre-wrap wrap-break-word text-muted-foreground italic">
@@ -58,7 +58,7 @@ function Details({ sessionId, entry }: { sessionId: string; entry: WorkEntry }) 
             exitCode={entry.exitCode}
             cwd={entry.cwd}
             notice={shown.notice}
-            hidden={shown.hidden}
+            hidden={shown.reason !== null}
           />
           {shownError && (
             <p className="mt-1.5 font-mono text-[11.5px] text-status-failed">
@@ -92,7 +92,7 @@ function Details({ sessionId, entry }: { sessionId: string; entry: WorkEntry }) 
               <span className="text-diff-del tabular-nums">−{c.deletions ?? 0}</span>
             </div>
           ))}
-          {shown.hidden && <div className="px-3 py-1.5">{shown.notice}</div>}
+          {shown.reason && <div className="px-3 py-1.5">{shown.reason}</div>}
           {shownError && (
             <p className="border-t border-border px-3 py-1.5 font-mono text-2xs text-status-failed">
               {shownError.message}

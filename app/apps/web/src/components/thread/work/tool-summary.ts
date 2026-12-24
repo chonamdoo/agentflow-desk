@@ -22,15 +22,10 @@ const JSON_START = /^[[{]\s*[[{"]/;
 
 const HIDDEN_OUTPUT = /^\[REDACTED sha256:[0-9a-fA-F]{12}\]$/;
 
-/** Whether the text is one redaction marker and nothing else, as the server writes it. */
 export function isHiddenMarker(text: string | undefined): boolean {
   return text !== undefined && HIDDEN_OUTPUT.test(text.trim());
 }
 
-/**
- * Whether the server hid everything a tool call has to show: its output, or, when it has no
- * output, its error message.
- */
 export function hidesWholeOutput(output: string | undefined, error: string | undefined): boolean {
   return isHiddenMarker(output?.trim() || error);
 }

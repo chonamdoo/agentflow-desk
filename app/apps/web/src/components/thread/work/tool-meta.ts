@@ -85,7 +85,6 @@ export function entryLabel(e: WorkEntry): { verb: string; target?: string; meta?
   }
 }
 
-/** An MCP row's note. A failed row already says why its output is hidden, in its error box. */
 function mcpOutputMeta(e: WorkEntry & { kind: "tool_call" }): string | undefined {
   if (!hidesWholeOutput(e.output?.text, e.error?.message)) return outputSummary(e.output?.text);
   return toolErrorSummary(e) ? undefined : t("thread.work.outputHidden");

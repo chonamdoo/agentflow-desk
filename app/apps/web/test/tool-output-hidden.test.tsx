@@ -160,6 +160,21 @@ describe("a wholly hidden output on other tools", () => {
     expectNothingRaw();
   });
 
+  it("says only the reason on a file edit whose hidden output was cut", () => {
+    show({
+      id: "f",
+      kind: "tool_call",
+      toolKind: "file_edit",
+      status: "completed",
+      toolName: "Edit",
+      changes: [{ path: "/w/.env", change: "modify" }],
+      output: { text: MARKER, truncated: true, totalBytes: 2_000_000 },
+    });
+    expect(screen.getByText(EN)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Show full output" })).toBeNull();
+    expectNothingRaw();
+  });
+
   it("speaks Korean when the app does", () => {
     useLocaleStore.getState().setLanguage("ko");
     show(command());

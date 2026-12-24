@@ -1,7 +1,7 @@
 import { type ToolOutputResponse, utf8ByteLength } from "@codeden/contracts";
 import { useMutation } from "@tanstack/react-query";
 import { Loader2 } from "lucide-react";
-import type { ReactNode } from "react";
+import type { ReactElement, ReactNode } from "react";
 import { Button } from "@/components/ui/button";
 import { useClient } from "@/lib/api";
 import { formatBytes } from "@/lib/format";
@@ -42,8 +42,7 @@ export interface ShownOutput {
   text: string;
   /** The bar saying the output was cut, with Show full output; null when nothing was cut. */
   notice: ReactNode;
-  /** The server hid the whole output: `text` is empty and `notice` says why. */
-  hidden: boolean;
+  reason: ReactElement | null;
 }
 
 interface Target {
@@ -52,33 +51,12 @@ interface Target {
 }
 
 /**
- * A tool call's output as the transcript shows it, or why there is none to show when the server
- * hid all of it. The cut bar stays under that reason, so the stored output can still be loaded.
- */
-export function useShownOutput(sessionId: string, entry: WorkEntry): ShownOutput {
-  const { t } = useI18n();
-  const { text, notice } = useCutOutput(sessionId, entry);
-  const error = entry.kind === "tool_call" ? entry.error?.message : undefined;
-  if (!hidesWholeOutput(text, error)) return { text, notice, hidden: false };
-  return {
-    text: "",
-    hidden: true,
-    notice: (
-      <>
-        <p className="font-sans text-2xs text-muted-foreground">{t("thread.work.outputHidden")}</p>
-        {notice}
-      </>
-    ),
-  };
-}
-
-/**
- * The transcript's copy of the output, or the stored one. When its copy was cut (`truncated`), the
+ * A tool call's output as the transcript shows it. When its copy was cut (`truncated`), the
  * notice says how much is shown and loads what the server stored on demand (§6). A load belongs
  * to the item it was made for: a result or a request still in flight for another item is never
  * shown. A load while the command still runs is a snapshot until "Back to live output".
  */
-function useCutOutput(sessionId: string, entry: WorkEntry): Omit<ShownOutput, "hidden"> {
+function useCutOutput(sessionId: string, entry: WorkEntry): Pick<ShownOutput, "text" | "notice"> {
   const client = useClient();
   const load = useMutation({
     mutationFn: (t: Target) => client.getToolOutput(t.sessionId, t.itemId),
@@ -129,6 +107,26 @@ function useCutOutput(sessionId: string, entry: WorkEntry): Omit<ShownOutput, "h
           )}
         </Button>
       </div>
+    ),
+  };
+}
+
+export function useShownOutput(sessionId: string, entry: WorkEntry): ShownOutput {
+  const { t } = useI18n();
+  const { text, notice } = useCutOutput(sessionId, entry);
+  const error = entry.kind === "tool_call" ? entry.error?.message : undefined;
+  if (!hidesWholeOutput(text, error)) return { text, notice, reason: null };
+  const reason = (
+    <p className="font-sans text-2xs text-muted-foreground">{t("thread.work.outputHidden")}</p>
+  );
+  return {
+    text: "",
+    reason,
+    notice: (
+      <>
+        {reason}
+        {notice}
+      </>
     ),
   };
 }

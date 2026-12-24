@@ -3,8 +3,7 @@ import { cn } from "@/lib/utils";
 
 /**
  * Live command output: monospace, capped height, pinned to the bottom while streaming.
- * `notice` (output was cut or hidden, see `useShownOutput`) sits between the command and its
- * output. A `hidden` output leaves only the notice.
+ * `notice` (output was cut, see `useShownOutput`) sits between the command and its output.
  */
 export function CommandOutput({
   command,
@@ -26,10 +25,9 @@ export function CommandOutput({
   const ref = useRef<HTMLPreElement>(null);
   const pinned = useRef(true);
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: re-pin whenever new output arrives.
   useEffect(() => {
     const el = ref.current;
-    if (el && pinned.current) el.scrollTop = el.scrollHeight;
+    if (el && output && pinned.current) el.scrollTop = el.scrollHeight;
   }, [output]);
 
   return (
