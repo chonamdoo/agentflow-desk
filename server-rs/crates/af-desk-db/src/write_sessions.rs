@@ -2743,9 +2743,7 @@ impl DeskDb {
                 })?;
                 let effort =
                     patch_optional_nullable_text(&patch_clone, &["effort"], current.effort, None)?;
-                let patched_autonomy = crate::settings::normalize_autonomy_level(
-                    patch_clone.get("autonomy").and_then(Value::as_str),
-                );
+                let patched_autonomy = crate::settings::requested_autonomy(&patch_clone);
                 let autonomy = patched_autonomy
                     .map(ToString::to_string)
                     .unwrap_or(current.autonomy);
@@ -7572,6 +7570,50 @@ mod tests {
                 .and_then(serde_json::Value::as_bool),
             Some(true)
         );
+    }
+
+    #[test]
+    fn a_patch_saves_only_a_permission_it_can_read() {
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open db");
+        let providers = crate::settings::KNOWN_PROVIDER_IDS
+            .iter()
+            .copied()
+            .chain(["acme-local"]);
+        for provider in providers {
+            let (chat, _) = db
+                .create_session(
+                    &json!({ "provider": crate::settings::KNOWN_PROVIDER_IDS[0], "autonomy": "full", "cwd": "/tmp" }),
+                    crate::write_usage::UsageInitiatorKind::Unknown,
+                )
+                .expect("create chat");
+            db.with_conn(|conn| {
+                Ok(conn.execute(
+                    "UPDATE sessions SET provider = ?2 WHERE id = ?1",
+                    [chat.id.as_str(), provider],
+                )?)
+            })
+            .expect("store provider");
+            assert_eq!(
+                db.get_session(&chat.id).expect("read chat").provider,
+                provider
+            );
+            for (written, saved) in [
+                (json!("not-a-level"), "full"),
+                (json!(""), "full"),
+                (json!(null), "full"),
+                (json!(7), "full"),
+                (json!("workspace_auto"), "auto"),
+                (json!("read_only"), "read_only"),
+                (json!("not-a-level"), "read_only"),
+                (json!("supervised"), "supervised"),
+                (json!("full"), "full"),
+            ] {
+                let (patched, _) = db
+                    .update_session(&chat.id, &json!({ "autonomy": written }))
+                    .expect("patch chat");
+                assert_eq!(patched.autonomy, saved, "{provider} {written}");
+            }
+        }
     }
 
     #[test]

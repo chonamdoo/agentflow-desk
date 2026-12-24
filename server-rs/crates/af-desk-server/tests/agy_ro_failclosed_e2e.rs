@@ -514,6 +514,36 @@ async fn agy_read_only_and_unattended_paths_fail_closed_with_zero_spawn_and_zero
         assert_agy_ro_refused(st, &resp, label);
     }
 
+    let (read_only_chat, _) = db
+        .create_session(
+            &json!({
+                "role": "worker",
+                "provider": "claude",
+                "autonomy": "read_only",
+                "cwd": fx.root.join("repo").display().to_string()
+            }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
+        .expect("seed read-only chat");
+    for patch in [
+        json!({ "provider": "agy" }),
+        json!({ "provider": "agy", "autonomy": "not-a-level" }),
+    ] {
+        let (st, resp) = fx
+            .req(
+                Method::PATCH,
+                &format!("/api/sessions/{}", read_only_chat.id),
+                Some(patch.clone()),
+            )
+            .await;
+        assert_agy_ro_refused(st, &resp, &format!("read-only chat {patch}"));
+        let kept = db.get_session(&read_only_chat.id).expect("read chat");
+        assert_eq!(
+            (kept.provider.as_str(), kept.autonomy.as_str()),
+            ("claude", "read_only")
+        );
+    }
+
     let (st, ro_bot) = fx
         .req(
             Method::POST,

@@ -3879,6 +3879,49 @@ mod tests {
     }
 
     #[test]
+    fn only_the_owner_widens_who_approved_a_permission() {
+        let (_dir, db) = temp_db();
+        let settings = json!({});
+        let providers = crate::providers::SupportedProvider::ALL
+            .iter()
+            .map(|provider| provider.id())
+            .chain(["acme-local"]);
+        for provider in providers {
+            for stored in ["absent", "mobile_standard", "bot_or_session_token"] {
+                let chat = session_stored_as(
+                    &db,
+                    provider,
+                    json!({
+                        "role": "agent",
+                        "cwd": "/tmp",
+                        "autonomy": "full",
+                        "startMeta": { "autonomyExplicit": true, "elevationGrant": stored },
+                    }),
+                );
+                for actor in [
+                    ElevationGrant::Absent,
+                    ElevationGrant::RequestBody,
+                    ElevationGrant::MobileStandard,
+                    ElevationGrant::BotOrSessionToken,
+                    ElevationGrant::Owner,
+                ] {
+                    let (input, grant) = build_session_patch_autonomy_input(
+                        &db, &settings, &chat, "full", None, actor,
+                    );
+                    let is_owner = actor == ElevationGrant::Owner;
+                    let label = format!("{provider} {stored} {actor:?}");
+                    assert_eq!(grant == ElevationGrant::Owner, is_owner, "{label}");
+                    assert_eq!(
+                        effective_autonomy(&input).0 == AutonomyLevel::Full,
+                        is_owner,
+                        "{label}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn review_and_side_chats_are_read_only_for_every_provider_and_saved_permission() {
         let (_dir, db) = temp_db();
         let settings = json!({});
