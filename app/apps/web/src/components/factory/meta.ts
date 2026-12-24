@@ -192,7 +192,7 @@ export function stepHelp(step: PipelineStep, type: WorkType | null, autoMerge: b
           ? "An agent makes the documentation change in its own worktree and opens a pull request. The pull request moves it on to the checks."
           : "The same agent builds the feature to the spec in its own worktree and opens a pull request with test results, and screenshots for UI changes. The pull request moves it on to review.";
     case "review":
-      return "The merge checks run on the pull request, then CI. When both pass it moves on to Merge; if either fails, the item stops and waits for you.";
+      return "The merge checks run on the pull request, then CI. It moves on to Merge when both pass and, in a project with local verification turned on, that approval is in too. If either fails, the item stops and waits for you.";
     case "merge":
       return autoMerge
         ? "With every check green, AgentFlow merges the pull request itself and watches CI on main; a regression opens a revert and pauses the factory. Work let in from an untrusted author always waits for you."
