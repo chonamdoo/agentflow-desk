@@ -171,7 +171,7 @@ impl ProviderAdapter for AgyAdapter {
             ),
             usage_mode: REGISTRATION.usage_mode,
             usage_tokens: REGISTRATION.usage_tokens,
-            live_todo_stream: crate::providers::StructuredProgressSupport::Unsupported,
+            live_todo_stream: crate::providers::StructuredProgressSupport::Supported,
             live_subagent_stream: crate::providers::StructuredProgressSupport::Unsupported,
             live_tool_approval: true,
             interactive_question: false,
