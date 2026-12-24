@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::Hash;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use af_desk_db::limit_resume::{
@@ -65,7 +66,9 @@ use crate::providers::{
     TurnExecutionEvidenceSink, TurnInstructions, TurnRequest, TurnTransport, UsageMode,
 };
 use crate::routes_batch1::run_db;
-use crate::routes_batch2::providers_secrets::select_active_account_for_provider;
+use crate::routes_batch2::providers_secrets::{
+    account_matches_enabled_provider, select_active_account_for_provider,
+};
 use crate::routes_batch3::{ActiveTurnHandle, Batch3State};
 use crate::turn_files::FileEvidence;
 
@@ -74,6 +77,13 @@ pub use crate::providers::drivers::{
     build_enriched_path, build_enriched_path_with_system_dirs, finalize_capped_stream_bytes,
     is_safe_child_pgid,
 };
+
+mod bracket_fallback;
+mod known_secrets;
+mod live_tool_calls;
+
+use known_secrets::KnownSecrets;
+use live_tool_calls::{LiveToolCalls, queued_tool_calls};
 
 const DEFAULT_TURN_TIMEOUT_SECS: u64 = 3600;
 const DEFAULT_INACTIVITY_TIMEOUT_SECS: u64 = 600;
@@ -3472,6 +3482,7 @@ fn match_session_account(
     accounts: &[Value],
     account_id: Option<&str>,
     subscription_only: bool,
+    login_in_use: Option<Option<String>>,
 ) -> Result<Option<Value>, CliTurnError> {
     let explicit_id = account_id
         .map(str::trim)
@@ -3516,11 +3527,27 @@ fn match_session_account(
     } else if subscription_only {
         Ok(None)
     } else {
-        Ok(select_active_account_for_provider(
-            accounts,
-            provider.id(),
-            account_id,
-        ))
+        let desc = provider.descriptor();
+        let first_enabled = select_active_account_for_provider(accounts, provider.id(), account_id);
+        let host_chosen = account_id.is_some_and(|id| desc.setup.matches_legacy_account_alias(id));
+        Ok(match login_in_use.filter(|_| !host_chosen) {
+            None => first_enabled,
+            Some(login) => login
+                .filter(|id| {
+                    !is_default_host_account_alias(id)
+                        && !desc.setup.matches_legacy_account_alias(id)
+                })
+                .and_then(|used| {
+                    accounts
+                        .iter()
+                        .find(|a| {
+                            a.get("id").and_then(Value::as_str) == Some(used.as_str())
+                                && account_matches_enabled_provider(a, provider.id())
+                        })
+                        .cloned()
+                        .or(first_enabled)
+                }),
+        })
     }
 }
 
@@ -3542,10 +3569,17 @@ fn account_identity(matched: Option<&Value>) -> (Option<String>, Option<i64>) {
 pub(crate) fn next_turn_account(
     session: &SessionRecord,
     accounts: &[Value],
+    login_in_use: Option<Option<String>>,
 ) -> Option<LimitResumeAccount> {
     let provider = SupportedProvider::from_id(&session.provider).ok()?;
-    let matched =
-        match_session_account(provider, accounts, session.account_id.as_deref(), false).ok()?;
+    let matched = match_session_account(
+        provider,
+        accounts,
+        session.account_id.as_deref(),
+        false,
+        login_in_use,
+    )
+    .ok()?;
     let (id, auth_generation) = account_identity(matched.as_ref());
     Some(LimitResumeAccount {
         id,
@@ -3574,12 +3608,16 @@ async fn resolve_session_account_isolation_with_agy_home(
     let desc = official.descriptor();
     let norm_provider = official.id().to_string();
     let turn = turn.map(|(sid, tid)| (sid.to_owned(), tid.to_owned()));
-    let (accounts, selected) = run_db(db, move |d| {
-        let selected = match turn {
-            Some((sid, tid)) => d.turn_subscription_model(&sid, &tid)?,
-            None => None,
+    let login_provider = norm_provider.clone();
+    let (accounts, selected, login_in_use) = run_db(db, move |d| {
+        let (selected, login_in_use) = match turn {
+            Some((sid, tid)) => (
+                d.turn_subscription_model(&sid, &tid)?,
+                d.session_login_in_use(&sid, &login_provider)?,
+            ),
+            None => (None, None),
         };
-        Ok((d.list_provider_accounts()?, selected))
+        Ok((d.list_provider_accounts()?, selected, login_in_use))
     })
     .await
     .map_err(|err| {
@@ -3600,7 +3638,13 @@ async fn resolve_session_account_isolation_with_agy_home(
             ));
         }
     }
-    let matched = match_session_account(official, &accounts, account_id, subscription_only)?;
+    let matched = match_session_account(
+        official,
+        &accounts,
+        account_id,
+        subscription_only,
+        login_in_use,
+    )?;
     let matched_endpoint = matched
         .as_ref()
         .and_then(|acc| acc.get("endpointUrl"))
@@ -6126,6 +6170,7 @@ mod file_stream_tests {
             cwd: std::env::temp_dir(),
             sandbox_host: crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext::default(),
             clear_inherited_env: false,
+            project_ci_env: false,
             test_exec_env: None,
         };
         for (record, exit, expected) in [
@@ -7535,6 +7580,7 @@ async fn run_gated_session_turn_attempt(
             .ok()
             .flatten()
     };
+    let known_secrets = KnownSecrets::for_turn(ctx.state, ctx.data_dir, transport).await;
     let (live_subagent_control, subagent_control_rx, _turn_control_cleanup) =
         build_live_subagent_control(
             &ctx.state.subagent_control,
@@ -7544,12 +7590,13 @@ async fn run_gated_session_turn_attempt(
             ctx.turn_id,
             session_project_id,
         );
-    let (live_progress_tx, live_progress_handle) = spawn_live_progress_consumer(
+    let (live_progress_tx, live_progress_handle, handled) = spawn_live_progress_consumer(
         Arc::clone(ctx.db),
         Arc::clone(ctx.realtime),
         ctx.session_id.to_string(),
         ctx.thread_id.to_string(),
         ctx.turn_id.to_string(),
+        LiveToolCalls::new(cli.cwd.clone(), known_secrets),
         live_subagent_control,
     );
     let outcome = {
@@ -7565,6 +7612,7 @@ async fn run_gated_session_turn_attempt(
                     initial_todos,
                 }),
                 subagent_control: subagent_control_rx,
+                chat_id: Some(ctx.session_id.to_string()),
             },
             |signal| {
                 let active_label = activity_for_progress.lock().ok().and_then(|g| g.clone());
@@ -7594,7 +7642,8 @@ async fn run_gated_session_turn_attempt(
         }
     };
     let drain_report =
-        drain_live_progress_consumer(live_progress_handle, LIVE_PROGRESS_DRAIN_TIMEOUT).await;
+        drain_live_progress_consumer(live_progress_handle, &handled, LIVE_PROGRESS_DRAIN_TIMEOUT)
+            .await;
     let answered =
         matches!(&outcome, GatedSessionAttemptOutcome::Finished(result) if result.is_ok());
     if !answered && let Some(material) = ctx.material {
@@ -7667,20 +7716,30 @@ fn live_progress_drain_error(report: &LiveProgressDrainReport) -> Option<CliTurn
 
 async fn drain_live_progress_consumer(
     mut handle: tokio::task::JoinHandle<LiveProgressDrainReport>,
+    handled: &AtomicUsize,
     timeout: Duration,
 ) -> LiveProgressDrainReport {
-    match tokio::time::timeout(timeout, &mut handle).await {
-        Ok(Ok(report)) => report,
-        Ok(Err(join_err)) => LiveProgressDrainReport {
-            db_error_count: 1,
-            last_db_error: Some(format!("consumer task failed: {join_err}")),
-            ..LiveProgressDrainReport::default()
-        },
-        Err(_) => {
-            handle.abort();
-            LiveProgressDrainReport {
-                timed_out: true,
-                ..LiveProgressDrainReport::default()
+    let mut handled_before = handled.load(Ordering::Relaxed);
+    loop {
+        match tokio::time::timeout(timeout, &mut handle).await {
+            Ok(Ok(report)) => return report,
+            Ok(Err(join_err)) => {
+                return LiveProgressDrainReport {
+                    db_error_count: 1,
+                    last_db_error: Some(format!("consumer task failed: {join_err}")),
+                    ..LiveProgressDrainReport::default()
+                };
+            }
+            Err(_) => {
+                let handled_now = handled.load(Ordering::Relaxed);
+                if handled_now == handled_before {
+                    handle.abort();
+                    return LiveProgressDrainReport {
+                        timed_out: true,
+                        ..LiveProgressDrainReport::default()
+                    };
+                }
+                handled_before = handled_now;
             }
         }
     }
@@ -8001,6 +8060,7 @@ struct LiveTurnProgressProjector {
     root_thread_id: String,
     turn_id: String,
     todo_items: HashMap<String, LiveTodoState>,
+    tool_calls: LiveToolCalls,
     subagents: HashMap<String, LiveSubagentState>,
     live_control: Option<LiveSubagentControlConfig>,
     claude_version_supported: Option<bool>,
@@ -8009,13 +8069,15 @@ struct LiveTurnProgressProjector {
 impl LiveTurnProgressProjector {
     #[cfg(test)]
     fn new(session_id: String, root_thread_id: String, turn_id: String) -> Self {
-        Self::with_control(session_id, root_thread_id, turn_id, None)
+        let tool_calls = LiveToolCalls::new(PathBuf::new(), KnownSecrets::default());
+        Self::with_control(session_id, root_thread_id, turn_id, tool_calls, None)
     }
 
     fn with_control(
         session_id: String,
         root_thread_id: String,
         turn_id: String,
+        tool_calls: LiveToolCalls,
         live_control: Option<LiveSubagentControlConfig>,
     ) -> Self {
         Self {
@@ -8023,10 +8085,22 @@ impl LiveTurnProgressProjector {
             root_thread_id,
             turn_id,
             todo_items: HashMap::new(),
+            tool_calls,
             subagents: HashMap::new(),
             live_control,
             claude_version_supported: None,
         }
+    }
+
+    fn started_parent_thread_id(&self, parent_child_id: Option<&str>) -> String {
+        parent_child_id
+            .map(|pid| live_subagent_child_thread_id(&self.root_thread_id, &self.turn_id, pid))
+            .filter(|pid| {
+                self.subagents
+                    .get(pid)
+                    .is_some_and(|parent| parent.thread_started)
+            })
+            .unwrap_or_else(|| self.root_thread_id.clone())
     }
 
     async fn apply(
@@ -8037,6 +8111,9 @@ impl LiveTurnProgressProjector {
         report: &mut LiveProgressDrainReport,
     ) {
         match event {
+            NormalizedProgressEvent::ToolCall(call) => {
+                self.apply_tool_call(db, call, report).await;
+            }
             NormalizedProgressEvent::TodoList {
                 provider_item_id,
                 status,
@@ -8125,17 +8202,8 @@ impl LiveTurnProgressProjector {
             } => {
                 let child_thread_id =
                     live_subagent_child_thread_id(&self.root_thread_id, &self.turn_id, &child_id);
-                let resolved_parent_thread_id = parent_child_id
-                    .as_deref()
-                    .map(|pid| {
-                        live_subagent_child_thread_id(&self.root_thread_id, &self.turn_id, pid)
-                    })
-                    .filter(|pid| {
-                        self.subagents
-                            .get(pid)
-                            .is_some_and(|parent| parent.thread_started)
-                    })
-                    .unwrap_or_else(|| self.root_thread_id.clone());
+                let resolved_parent_thread_id =
+                    self.started_parent_thread_id(parent_child_id.as_deref());
                 if !self.subagents.contains_key(&child_thread_id) {
                     let restored = match load_existing_live_subagent_state(
                         db,
@@ -8682,26 +8750,61 @@ fn spawn_live_progress_consumer(
     session_id: String,
     root_thread_id: String,
     turn_id: String,
+    tool_calls: LiveToolCalls,
     live_control: Option<LiveSubagentControlConfig>,
 ) -> (
     tokio::sync::mpsc::UnboundedSender<NormalizedProgressEvent>,
     tokio::task::JoinHandle<LiveProgressDrainReport>,
+    Arc<AtomicUsize>,
 ) {
+    let handled = Arc::new(AtomicUsize::new(0));
+    let handled_by_task = Arc::clone(&handled);
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let handle = tokio::spawn(async move {
         let mut projector = LiveTurnProgressProjector::with_control(
             session_id,
             root_thread_id,
             turn_id,
+            tool_calls,
             live_control,
         );
         let mut report = LiveProgressDrainReport::default();
-        while let Some(event) = rx.recv().await {
-            projector.apply(&db, &realtime, event, &mut report).await;
+        let mut held = None;
+        loop {
+            let next = match held.take() {
+                Some(event) => Ok(Some(event)),
+                None => match projector.tool_calls.next_output_at() {
+                    Some(at) => tokio::time::timeout_at(at, rx.recv()).await,
+                    None => Ok(rx.recv().await),
+                },
+            };
+            match next {
+                Ok(Some(NormalizedProgressEvent::ToolCall(call))) => {
+                    let (calls, other) = queued_tool_calls(*call, &mut rx);
+                    held = other;
+                    let signals = calls.len();
+                    projector.apply_tool_calls(&db, calls, &mut report).await;
+                    handled_by_task.fetch_add(signals, Ordering::Relaxed);
+                }
+                Ok(Some(event)) => {
+                    projector.apply(&db, &realtime, event, &mut report).await;
+                    handled_by_task.fetch_add(1, Ordering::Relaxed);
+                }
+                Ok(None) => break,
+                Err(_) => {
+                    projector.send_waiting_tool_output(&db, &mut report).await;
+                }
+            }
+            let more_are_queued = held.is_some() || !rx.is_empty();
+            projector
+                .announce_tool_calls(&db, &realtime, more_are_queued)
+                .await;
         }
+        projector.send_waiting_tool_output(&db, &mut report).await;
+        projector.announce_tool_calls(&db, &realtime, false).await;
         report
     });
-    (tx, handle)
+    (tx, handle, handled)
 }
 
 /// Spawns a background provider CLI task for a session turn, racing completion against cancellation and timeout.
@@ -9287,7 +9390,10 @@ pub fn spawn_session_turn_with_provenance(
         .await;
         let cli = match ProviderCli::resolve(&state, provider, &data_dir, Path::new(&preferred_cwd))
         {
-            Ok(cli) => cli,
+            Ok(cli) => {
+                cli.with_project_ci_env(&db, session.project_id.as_deref())
+                    .await
+            }
             Err(error) => {
                 let session_lock = state.session_lock(&session.id);
                 let _session_guard = session_lock.lock().await;
@@ -9628,6 +9734,13 @@ pub fn spawn_session_turn_with_provenance(
                             ) {
                                 return;
                             }
+                            if pre_err.code == "account_login_required" {
+                                let sid = session.id.clone();
+                                let _ = run_db(&db, move |d| {
+                                    d.release_unproven_session_login(&sid, provider.id())
+                                })
+                                .await;
+                            }
                             fail_turn_and_notify(
                                 &db,
                                 &realtime,
@@ -9876,6 +9989,11 @@ pub fn spawn_session_turn_with_provenance(
         } else {
             None
         };
+        let (login_sid, login_used) = (session.id.clone(), resolved_account_id.clone());
+        let _ = run_db(&db, move |d| {
+            d.set_session_login_in_use(&login_sid, provider.id(), login_used.as_deref())
+        })
+        .await;
         let launch_session_turn = |launch_prompt: &str| {
             provider.try_launch_in(
                 Some(&data_dir),
@@ -10942,6 +11060,11 @@ pub fn spawn_session_turn_with_provenance(
                     output.usage.as_ref(),
                 )
                 .await;
+                let login_sid = session.id.clone();
+                let _ = run_db(&db, move |d| {
+                    d.confirm_session_login(&login_sid, provider.id())
+                })
+                .await;
                 let compact_boundary = output
                     .usage
                     .as_ref()
@@ -11342,6 +11465,13 @@ pub fn spawn_session_turn_with_provenance(
                     } else {
                         (error.code, error.message.clone())
                     };
+                if final_error_code == "auth_required" {
+                    let sid = session.id.clone();
+                    let _ = run_db(&db, move |d| {
+                        d.release_unproven_session_login(&sid, provider.id())
+                    })
+                    .await;
+                }
                 let has_limit_resume = final_error_code == USAGE_LIMIT_CODE;
                 let limit_resume = has_limit_resume.then(|| PendingLimitResume {
                     data_dir: data_dir.clone(),
@@ -11750,7 +11880,7 @@ async fn execute_session_failover_attempt(
             ctx.data_dir,
             ctx.provider.id(),
             account_id_override,
-            None,
+            (!is_account_failover).then_some((session.id.as_str(), ctx.turn_id)),
         )
         .await
         {
@@ -12126,6 +12256,7 @@ async fn execute_session_failover_attempt(
             });
         let (fut_cli, fut_transport) = ctx.role_extras.exec_target(ctx.cli, &transport);
         let initial_todos = load_latest_session_todos(ctx.db, &attempt_session.id).await;
+        let known_secrets = KnownSecrets::for_turn(ctx.state, ctx.data_dir, &fut_transport).await;
         let (fo_subagent_control, fo_subagent_control_rx, _fo_turn_control_cleanup) =
             build_live_subagent_control(
                 &ctx.state.subagent_control,
@@ -12135,12 +12266,13 @@ async fn execute_session_failover_attempt(
                 ctx.turn_id,
                 attempt_session.project_id.clone(),
             );
-        let (live_progress_tx, live_progress_handle) = spawn_live_progress_consumer(
+        let (live_progress_tx, live_progress_handle, handled) = spawn_live_progress_consumer(
             Arc::clone(ctx.db),
             Arc::clone(ctx.realtime),
             attempt_session.id.clone(),
             ctx.thread_id.to_string(),
             ctx.turn_id.to_string(),
+            LiveToolCalls::new(fut_cli.cwd.clone(), known_secrets),
             fo_subagent_control,
         );
         let outcome = {
@@ -12156,6 +12288,7 @@ async fn execute_session_failover_attempt(
                         initial_todos,
                     }),
                     subagent_control: fo_subagent_control_rx,
+                    chat_id: Some(attempt_session.id.clone()),
                 },
                 |_| {}
             ));
@@ -12169,8 +12302,12 @@ async fn execute_session_failover_attempt(
                 res = &mut fut => Some(res),
             }
         };
-        let drain_report =
-            drain_live_progress_consumer(live_progress_handle, LIVE_PROGRESS_DRAIN_TIMEOUT).await;
+        let drain_report = drain_live_progress_consumer(
+            live_progress_handle,
+            &handled,
+            LIVE_PROGRESS_DRAIN_TIMEOUT,
+        )
+        .await;
         match outcome {
             Some(Ok(out)) => {
                 if let Some(err) = live_progress_drain_error(&drain_report) {
@@ -13729,6 +13866,7 @@ printf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\
             cwd: dir.clone(),
             sandbox_host: crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext::default(),
             clear_inherited_env: false,
+            project_ci_env: false,
             test_exec_env: None,
         };
         let empty_instructions = crate::providers::TurnInstructions::empty();
@@ -13822,6 +13960,7 @@ printf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\
             cwd: dir.clone(),
             sandbox_host: crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext::default(),
             clear_inherited_env: false,
+            project_ci_env: false,
             test_exec_env: None,
         };
         let empty_instructions = crate::providers::TurnInstructions::empty();
@@ -13962,6 +14101,7 @@ done
             cwd: dir.clone(),
             sandbox_host: crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext::default(),
             clear_inherited_env: false,
+            project_ci_env: false,
             test_exec_env: None,
         };
         let mut account_env = crate::providers::AccountRuntimeEnv::default();
@@ -14016,6 +14156,7 @@ done
                 tool_approval: None,
                 live_progress: None,
                 subagent_control: None,
+                chat_id: None,
             },
             &crate::providers::agy_usage_probe::AgyProvenanceUsageCache::default(),
             move |signal| signal_sink.lock().expect("signals").push(signal),
@@ -14102,6 +14243,7 @@ done
                 ..Default::default()
             },
             clear_inherited_env: false,
+            project_ci_env: false,
             test_exec_env: None,
         };
         let empty_instructions = crate::providers::TurnInstructions::empty();
@@ -14150,6 +14292,7 @@ done
                 tool_approval: None,
                 live_progress: None,
                 subagent_control: None,
+                chat_id: None,
             },
             &crate::providers::agy_usage_probe::AgyProvenanceUsageCache::default(),
             |_| {},
@@ -15478,6 +15621,7 @@ exit 0\n",
             cwd: dir.clone(),
             sandbox_host: crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext::default(),
             clear_inherited_env: false,
+            project_ci_env: false,
             test_exec_env: None,
         };
         let empty_instructions = crate::providers::TurnInstructions::empty();
@@ -16092,6 +16236,53 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         .expect_err("explicit disabled account must fail closed");
         assert_eq!(disabled_err.code, "account_unavailable");
 
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn chosen_host_login_wins_over_the_account_in_older_usage_records() {
+        let dir = std::env::temp_dir().join(format!(
+            "af-session-host-choice-{}-{}",
+            std::process::id(),
+            af_desk_db::write::now_millis()
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir temp");
+        let migrations = af_desk_db::test_support::migrations_dir();
+        let db = std::sync::Arc::new(
+            af_desk_db::DeskDb::open(&dir.join("agentflow.db"), Some(&migrations)).expect("db"),
+        );
+        db.create_provider_account(&json!({
+            "id": "acc-old",
+            "providerKind": "agy",
+            "label": "Old",
+            "authMode": "subscription_cli",
+            "profileIsolation": "isolated_dir",
+            "profileDir": "profiles/acc-old"
+        }))
+        .expect("account");
+        let (session, _) = db
+            .create_session(
+                &json!({ "provider": "agy", "accountId": "default:agy", "cwd": "/tmp/ws" }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
+            .expect("session");
+        db.set_session_login_in_use(&session.id, "agy", Some("acc-old"))
+            .expect("older login");
+
+        for (chosen, expected) in [(Some("default:agy"), None), (None, Some("acc-old"))] {
+            let (_, _, resolved, _) = super::resolve_session_account_isolation_with_agy_home(
+                &db,
+                &dir,
+                "agy",
+                chosen,
+                Some((session.id.as_str(), "turn")),
+                Some(dir.as_path()),
+            )
+            .await
+            .expect("resolve");
+            assert_eq!(resolved.as_deref(), expected);
+        }
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -19166,6 +19357,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             cwd: dir.clone(),
             sandbox_host: crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext::default(),
             clear_inherited_env: false,
+            project_ci_env: false,
             test_exec_env: None,
         };
         let trace = InvocationTrace::root();
@@ -20484,6 +20676,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             cwd: dir.clone(),
             sandbox_host: crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext::default(),
             clear_inherited_env: false,
+            project_ci_env: false,
             test_exec_env: None,
         };
         let trace = InvocationTrace::root();
@@ -21137,9 +21330,12 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             super::LiveProgressDrainReport::default()
         });
         let started = tokio::time::Instant::now();
-        let timeout_report =
-            super::drain_live_progress_consumer(slow_handle, std::time::Duration::from_millis(50))
-                .await;
+        let timeout_report = super::drain_live_progress_consumer(
+            slow_handle,
+            &std::sync::atomic::AtomicUsize::new(0),
+            std::time::Duration::from_millis(50),
+        )
+        .await;
         assert!(started.elapsed() < std::time::Duration::from_secs(2));
         assert!(timeout_report.timed_out);
         let timeout_err = super::live_progress_drain_error(&timeout_report).expect("timeout error");
@@ -21637,6 +21833,7 @@ sys.stdout.flush()
             cwd: work_dir.clone(),
             sandbox_host: crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext::default(),
             clear_inherited_env: false,
+            project_ci_env: false,
             test_exec_env: None,
         };
         let trace = InvocationTrace::root();

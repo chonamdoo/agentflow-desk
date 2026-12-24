@@ -829,27 +829,20 @@ pub fn attach_contract_json(supervisor: Option<&AfAttachSupervisor>) -> Value {
     })
 }
 
-pub fn resolve_attach_project_no_comment_policy(
-    projects: &[ProjectRecord],
+pub fn find_attach_project<'a>(
+    projects: &'a [ProjectRecord],
     project_id: &str,
     project_path: Option<&str>,
-) -> bool {
+) -> Option<&'a ProjectRecord> {
     if let Some(proj) = projects.iter().find(|p| p.id == project_id) {
-        return proj.archived_at.is_none() && proj.no_comment_policy;
+        return proj.archived_at.is_none().then_some(proj);
     }
-    let Some(path) = project_path.map(str::trim).filter(|p| !p.is_empty()) else {
-        return false;
-    };
+    let path = project_path.map(str::trim).filter(|p| !p.is_empty())?;
     let mut matches = projects
         .iter()
         .filter(|p| p.archived_at.is_none() && p.path == path);
-    let Some(proj) = matches.next() else {
-        return false;
-    };
-    if matches.next().is_some() {
-        return false;
-    }
-    proj.no_comment_policy
+    let proj = matches.next()?;
+    matches.next().is_none().then_some(proj)
 }
 
 pub fn resolve_project_no_comment_policy_from_db(
@@ -857,13 +850,21 @@ pub fn resolve_project_no_comment_policy_from_db(
     project_id: &str,
     project_path: Option<&str>,
 ) -> bool {
+    resolve_attach_project_flag(db, project_id, project_path, |proj| proj.no_comment_policy)
+}
+
+fn resolve_attach_project_flag(
+    db: &DeskDb,
+    project_id: &str,
+    project_path: Option<&str>,
+    flag: fn(&ProjectRecord) -> bool,
+) -> bool {
     if let Ok(proj) = db.get_project(project_id) {
-        return proj.archived_at.is_none() && proj.no_comment_policy;
+        return proj.archived_at.is_none() && flag(&proj);
     }
     db.list_projects(false)
-        .map(|projects| {
-            resolve_attach_project_no_comment_policy(&projects, project_id, project_path)
-        })
+        .ok()
+        .and_then(|projects| find_attach_project(&projects, project_id, project_path).map(flag))
         .unwrap_or(false)
 }
 
@@ -969,6 +970,19 @@ impl AfAttachSupervisor {
         let ppath = project_path.map(ToString::to_string);
         tokio::task::spawn_blocking(move || {
             resolve_project_no_comment_policy_from_db(&db, &pid, ppath.as_deref())
+        })
+        .await
+        .unwrap_or(false)
+    }
+
+    async fn resolve_agent_ci_env(&self, project_id: &str, project_path: Option<&str>) -> bool {
+        let Some(db) = self.db.clone() else {
+            return false;
+        };
+        let pid = project_id.to_string();
+        let ppath = project_path.map(ToString::to_string);
+        tokio::task::spawn_blocking(move || {
+            resolve_attach_project_flag(&db, &pid, ppath.as_deref(), |proj| proj.agent_ci_env)
         })
         .await
         .unwrap_or(false)
@@ -1697,6 +1711,10 @@ impl AfAttachSupervisor {
             &worker_argv,
         );
 
+        let project_ci_env = self
+            .resolve_agent_ci_env(&target.project_id, target.project_path.as_deref())
+            .await;
+
         let spawned = match spawn_af_supervised(AfSupervisedSpawn {
             home_dir: &self.home_dir,
             cwd: worktree_path,
@@ -1704,6 +1722,7 @@ impl AfAttachSupervisor {
             stdout: Stdio::piped(),
             stderr: Stdio::piped(),
             publish_credential: self.publish_credential.as_deref(),
+            project_ci_env,
         })
         .await
         {
