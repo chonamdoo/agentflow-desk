@@ -1,5 +1,5 @@
 import type { OutboundSendPreview } from "@codeden/contracts";
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ApprovalSendPreviewCard } from "@/components/bots/approval-send-preview-card";
 import { BotConnectorBindings } from "@/components/channels/bot-connector-bindings";
@@ -296,33 +296,38 @@ describe("Channels Wizard, Email/Social Gate, Bindings & Outbound Send Preview",
     });
   });
 
-  it("says who can talk is unconfirmed without a value and shows why a removal failed", async () => {
+  it("keeps a late list of the previous bot off the screen of the next bot", async () => {
+    let releaseFirst = () => {};
+    const firstHeld = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    let firstAnswered = false;
     vi.stubGlobal(
       "fetch",
-      vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) =>
-        init?.method === "DELETE"
-          ? new Response(JSON.stringify({ error: { code: "internal", message: "Ledger busy" } }), {
-              status: 500,
-              headers: { "Content-Type": "application/json" },
-            })
-          : new Response(
-              JSON.stringify({
-                bindings: [{ botId: "bot-1", connectorId: "slack-primary", mode: "owner_chat" }],
-              }),
-              { status: 200, headers: { "Content-Type": "application/json" } },
-            ),
-      ),
+      vi.fn(async (input: RequestInfo | URL) => {
+        const first = String(input).includes("/bots/bot-1/");
+        if (first) await firstHeld;
+        const botId = first ? "bot-1" : "bot-2";
+        const response = new Response(
+          JSON.stringify({
+            bindings: [{ botId, connectorId: `of-${botId}`, mode: "read_only" }],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+        if (first) firstAnswered = true;
+        return response;
+      }),
     );
 
-    renderWithClient(<BotConnectorBindings botId="bot-1" connectors={[makeConnector()]} />);
+    const view = render(<BotConnectorBindings botId="bot-1" connectors={[makeConnector()]} />);
+    view.rerender(<BotConnectorBindings botId="bot-2" connectors={[makeConnector()]} />);
+    await screen.findByText("of-bot-2");
 
-    const row = (await screen.findByText("slack-primary")).closest("div") as HTMLElement;
-    expect(row.textContent).toContain("Chat and replies · Not confirmed");
-
-    fireEvent.click(within(row).getByRole("button"));
-    await waitFor(() => {
-      expect(screen.getByTestId("binding-error-banner").textContent).toContain("Ledger busy");
-    });
+    releaseFirst();
+    await waitFor(() => expect(firstAnswered).toBe(true));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(screen.queryByText("of-bot-1")).toBeNull();
+    expect(screen.getByText("of-bot-2")).toBeTruthy();
   });
 
   it("imports credentials.json in self-hosted Gmail OAuth flow without exposing secret in DOM", async () => {

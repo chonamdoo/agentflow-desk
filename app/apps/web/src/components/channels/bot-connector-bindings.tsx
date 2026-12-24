@@ -92,10 +92,9 @@ export function BotConnectorBindings({ botId, connectors }: BotConnectorBindings
     try {
       await deleteBotChannelBinding(botId.trim(), connectorId);
       await reload();
-    } catch (err) {
-      setError(
-        err instanceof Error ? { text: err.message } : { key: "channels.binding.error.delete" },
-      );
+    } catch {
+      setError({ key: "channels.binding.error.delete" });
+      await reload();
     } finally {
       setBusy(false);
     }

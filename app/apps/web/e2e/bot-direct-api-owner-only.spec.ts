@@ -49,6 +49,16 @@ function openChannelBinding(dbPath: string, botId: string) {
   }
 }
 
+function dropChannelBinding(dbPath: string, botId: string) {
+  const db = new DatabaseSync(dbPath);
+  try {
+    db.exec("PRAGMA busy_timeout = 5000;");
+    db.prepare("DELETE FROM bot_channel_bindings WHERE bot_id = ?").run(botId);
+  } finally {
+    db.close();
+  }
+}
+
 test.beforeAll(async () => {
   test.setTimeout(120_000);
   server = await startE2eServer({ pinPath: true });
@@ -166,7 +176,13 @@ test("saving an open channel binding for a bot on a direct API account is refuse
   openChannelBinding(dbPath, botId);
   await page.reload();
   await page.getByTestId("toggle-inspector-btn").click();
-  await expect(
-    section.getByText(`${CONNECTOR} · 대화와 답장 · 다른 사람도 말을 걸 수 있음`),
-  ).toBeVisible();
+  const openRow = section.getByText(`${CONNECTOR} · 대화와 답장 · 다른 사람도 말을 걸 수 있음`);
+  await expect(openRow).toBeVisible();
+
+  dropChannelBinding(dbPath, botId);
+  await openRow.locator("..").getByRole("button").click();
+  await expect(section.getByTestId("binding-error-banner")).toHaveText(
+    "바인딩 삭제에 실패했습니다.",
+  );
+  await expect(openRow).toHaveCount(0);
 });
