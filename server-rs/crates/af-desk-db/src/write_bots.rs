@@ -1847,6 +1847,22 @@ pub(crate) struct ProviderBindingWrite<'a> {
     pub(crate) write_mode_actor: Option<&'a str>,
 }
 
+fn provider_binding_users_on_conn(
+    conn: &Connection,
+    binding_id: &str,
+) -> Result<BTreeMap<String, bool>, DbError> {
+    let mut stmt = conn.prepare(
+        "SELECT bot_id, state = 'archived' FROM bots WHERE binding_id = ?1 \
+         UNION SELECT b.bot_id, b.state = 'archived' FROM bot_route_steps brs \
+         INNER JOIN bots b ON b.bot_id = brs.bot_id \
+         WHERE brs.binding_id = ?1",
+    )?;
+    let rows = stmt.query_map([binding_id], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?))
+    })?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
 pub(crate) fn persist_provider_binding_on_tx(
     tx: &Connection,
     data_dir: Option<&Path>,
@@ -1917,22 +1933,7 @@ pub(crate) fn persist_provider_binding_on_tx(
     )?;
     let mut bumped_bots = Vec::new();
     if prev_row.is_some() {
-        let mut linked: BTreeMap<String, bool> = BTreeMap::new();
-        {
-            let mut stmt = tx.prepare(
-                "SELECT bot_id, state = 'archived' FROM bots WHERE binding_id = ?1 \
-                 UNION SELECT b.bot_id, b.state = 'archived' FROM bot_route_steps brs \
-                 INNER JOIN bots b ON b.bot_id = brs.bot_id \
-                 WHERE brs.binding_id = ?1",
-            )?;
-            let rows = stmt.query_map([input.binding_id], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?))
-            })?;
-            for r in rows {
-                let (linked_bot_id, archived) = r?;
-                linked.insert(linked_bot_id, archived);
-            }
-        }
+        let linked = provider_binding_users_on_conn(tx, input.binding_id)?;
         let linked_ids: Vec<String> = linked.keys().cloned().collect();
         ensure_bots_channel_bindings_allow_auth_on_conn(tx, data_dir, &linked_ids)?;
         let sorted_ids: Vec<String> = linked
@@ -6237,6 +6238,14 @@ impl DeskDb {
                     "updatedAt": now
                 }))
             })
+        })
+    }
+
+    pub fn provider_binding_bot_ids(&self, binding_id: &str) -> Result<Vec<String>, DbError> {
+        self.with_conn(|conn| {
+            Ok(provider_binding_users_on_conn(conn, binding_id)?
+                .into_keys()
+                .collect())
         })
     }
 

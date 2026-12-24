@@ -88,16 +88,11 @@ pub(crate) async fn handle_installed_binding_write(
     let binding_id = binding_id.to_string();
     let actor = write_mode_actor(ctx);
     let direct_api = Arc::clone(&ctx.state.direct_api);
-    let scope = crate::mobile_project_guard::request_read_scope(ctx);
     let result = run_db(ctx.db, move |db| {
         let (binding, changes) =
             db.write_provider_binding(&binding_id, &body, actor.as_deref(), mode)?;
         match mode {
-            BindingWriteMode::Preview => {
-                let mut rows = crate::bot_answer::describe_changes(db, &direct_api, changes)?;
-                crate::mobile_project_scope::retain_rows_in_scope(db, &scope, &mut rows)?;
-                Ok(json!({ "answerChanges": rows }))
-            }
+            BindingWriteMode::Preview => answer_changes(db, &direct_api, changes),
             BindingWriteMode::Save => Ok(binding),
         }
     })
