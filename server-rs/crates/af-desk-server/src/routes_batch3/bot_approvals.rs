@@ -449,6 +449,15 @@ async fn handle_session_runtime_respond(
             "requestId must be a valid non-empty identifier",
         );
     };
+    if request_id.starts_with(af_desk_db::WORK_REQUEST_PREFIX)
+        && !super::work_tasks::may_answer(ctx.actor)
+    {
+        return ctx.err(
+            StatusCode::FORBIDDEN,
+            "owner_required",
+            "Only the owner can answer a work task request",
+        );
+    }
     let Some(response_payload) = body.get("response").filter(|v| v.is_object()).cloned() else {
         return ctx.err(
             StatusCode::BAD_REQUEST,

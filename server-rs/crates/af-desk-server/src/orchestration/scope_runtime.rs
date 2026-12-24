@@ -111,10 +111,13 @@ pub struct ProjectBoardScopeMeasurement {
 }
 
 fn slice_holds_lease(slice: &PmSwarmSlice) -> bool {
-    matches!(
+    let live = matches!(
         slice.state,
         SliceState::Approved | SliceState::Submitting | SliceState::Submitted | SliceState::Unknown
-    )
+    );
+    let owns_nothing = slice.af_run_id.is_none()
+        && parse_declared(&slice.declared_owned_paths_json).is_some_and(|paths| paths.is_empty());
+    live && !owns_nothing
 }
 
 fn parse_declared(raw: &str) -> Option<Vec<String>> {
@@ -1136,6 +1139,24 @@ mod tests {
                 check.verdicts
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_task_that_owns_no_files_needs_no_repository() {
+        let dir = std::env::temp_dir().join(format!("af-no-repo-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let db = test_db();
+        add_slice(&db, "s-draft", "[]", "approved", None);
+        add_slice(&db, "s-turn", "[]", "submitted", None);
+        let none = BTreeSet::new();
+        let measure = || compute_project_scope_status_for_board(&db, &dir, "p1", &dir, None, &none);
+        let quiet = measure().await.expect("measure").status;
+        assert!(!quiet.completion_withheld, "{:?}", quiet.degraded);
+        assert!(quiet.degraded.is_none(), "{:?}", quiet.degraded);
+        add_slice(&db, "s-code", "[\"a/**\"]", "approved", None);
+        let held = measure().await.expect("measure").status;
+        assert!(held.completion_withheld);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn board_with_run(run: &str, worktree: &Path, provider: &str) -> BoardSnapshot {

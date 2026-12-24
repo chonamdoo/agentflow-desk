@@ -6,9 +6,10 @@ use serde_json::{Value, json};
 use crate::migrate::{DbError, DeskDb};
 use crate::models::{SessionRecord, serialize_session_record_value};
 use crate::read::get_session_on_conn;
+use crate::settings::normalize_provider_id;
 use crate::write::{append_event_on_conn, list_provider_accounts_on_conn, with_write_tx};
 use crate::write_bots::{estop_epoch_on_conn, is_estop_on_conn};
-use crate::write_sessions::TurnOrigin;
+use crate::write_sessions::{TurnOrigin, session_login_on_conn};
 
 pub const USAGE_LIMIT_CODE: &str = "usage_limit_reached";
 const MAX_CONSECUTIVE_LIMIT_FAILURES: usize = 3;
@@ -47,7 +48,8 @@ pub struct LimitResumeAccount {
     pub auth_generation: Option<i64>,
 }
 
-pub type AccountOf = fn(&SessionRecord, &[Value]) -> Option<LimitResumeAccount>;
+pub type AccountOf =
+    fn(&SessionRecord, &[Value], Option<Option<String>>) -> Option<LimitResumeAccount>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LimitResumeTarget {
@@ -228,7 +230,12 @@ fn check_with_account_on_conn(
     let check = check_on_conn(conn, reservation, now)?;
     if let LimitResumeCheck::Ready(session) = &check {
         let accounts = list_provider_accounts_on_conn(conn)?;
-        if account_of(session, &accounts).as_ref() != Some(&reservation.target.account) {
+        let provider = session.provider.trim().to_ascii_lowercase();
+        let login_in_use =
+            session_login_on_conn(conn, &session.id, normalize_provider_id(&provider))?;
+        if account_of(session, &accounts, login_in_use).as_ref()
+            != Some(&reservation.target.account)
+        {
             return Ok(LimitResumeCheck::Refused(LimitResumeReason::AccountChanged));
         }
     }
@@ -324,6 +331,24 @@ pub(crate) fn close_limit_resume_on_conn(
     Ok(closed > 0)
 }
 
+pub(crate) fn end_limit_resume_on_conn(
+    conn: &Connection,
+    session_id: &str,
+    reason: LimitResumeReason,
+) -> Result<(), DbError> {
+    if !close_limit_resume_on_conn(conn, session_id, reason)? {
+        return Ok(());
+    }
+    let session = get_session_on_conn(conn, session_id)?;
+    append_event_on_conn(
+        conn,
+        Some(session_id),
+        "session.updated",
+        &json!({ "session": serialize_session_record_value(&session)? }),
+    )?;
+    Ok(())
+}
+
 pub(crate) fn stop_limit_resumes_on_estop_on_conn(conn: &Connection) -> Result<(), DbError> {
     let scheduled = conn
         .prepare("SELECT session_id FROM session_limit_resumes WHERE resume_at IS NOT NULL")?
@@ -402,17 +427,28 @@ impl DeskDb {
     }
 
     pub fn next_limit_resume(&self) -> Result<Option<LimitResumeReservation>, DbError> {
+        self.next_limit_resume_except(&[])
+    }
+
+    pub fn next_limit_resume_except(
+        &self,
+        skipped: &[(String, String)],
+    ) -> Result<Option<LimitResumeReservation>, DbError> {
         self.with_conn(|conn| {
-            Ok(conn
-                .query_row(
-                    &format!(
-                        "SELECT {RESERVATION_COLUMNS} FROM session_limit_resumes \
-                         WHERE resume_at IS NOT NULL ORDER BY resume_at, session_id LIMIT 1"
-                    ),
-                    [],
-                    row_to_reservation,
-                )
-                .optional()?)
+            let mut statement = conn.prepare(&format!(
+                "SELECT {RESERVATION_COLUMNS} FROM session_limit_resumes \
+                 WHERE resume_at IS NOT NULL ORDER BY resume_at, session_id"
+            ))?;
+            for row in statement.query_map([], row_to_reservation)? {
+                let reservation = row?;
+                let is_skipped = skipped.iter().any(|(session_id, turn_id)| {
+                    *session_id == reservation.session_id && *turn_id == reservation.failed_turn_id
+                });
+                if !is_skipped {
+                    return Ok(Some(reservation));
+                }
+            }
+            Ok(None)
         })
     }
 
@@ -441,19 +477,10 @@ impl DeskDb {
     ) -> Result<(), DbError> {
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                if reservation_on_conn(tx, session_id, failed_turn_id)?.is_none()
-                    || !close_limit_resume_on_conn(tx, session_id, reason)?
-                {
+                if reservation_on_conn(tx, session_id, failed_turn_id)?.is_none() {
                     return Ok(());
                 }
-                let session = get_session_on_conn(tx, session_id)?;
-                append_event_on_conn(
-                    tx,
-                    Some(session_id),
-                    "session.updated",
-                    &json!({ "session": serialize_session_record_value(&session)? }),
-                )?;
-                Ok(())
+                end_limit_resume_on_conn(tx, session_id, reason)
             })
         })
     }
@@ -680,7 +707,11 @@ mod tests {
         }
     }
 
-    fn same_account(_: &SessionRecord, _: &[Value]) -> Option<LimitResumeAccount> {
+    fn same_account(
+        _: &SessionRecord,
+        _: &[Value],
+        _: Option<Option<String>>,
+    ) -> Option<LimitResumeAccount> {
         Some(LimitResumeAccount::default())
     }
 
@@ -937,8 +968,8 @@ mod tests {
 
         let signed_in_again = limited_chat(in_one_hour());
         let account_views: [AccountOf; 2] = [
-            |_, _| None,
-            |_, _| {
+            |_, _, _| None,
+            |_, _, _| {
                 Some(LimitResumeAccount {
                     id: None,
                     auth_generation: Some(2),
@@ -954,6 +985,39 @@ mod tests {
             assert_eq!(view["resumeAt"], Value::Null);
         }
         assert!(fx.is_scheduled(&signed_in_again));
+    }
+
+    fn account_from_login(
+        _: &SessionRecord,
+        _: &[Value],
+        login_in_use: Option<Option<String>>,
+    ) -> Option<LimitResumeAccount> {
+        Some(LimitResumeAccount {
+            id: login_in_use.map(|login| login.unwrap_or_else(|| "host".to_string())),
+            auth_generation: None,
+        })
+    }
+
+    #[test]
+    fn a_resume_is_checked_against_the_login_the_chat_was_using_for_every_provider() {
+        let fx = Fixture::new();
+        for provider in KNOWN_PROVIDER_IDS.iter().copied().chain(["acme-local"]) {
+            let sid = fx.chat(provider);
+            fx.hit_limit(&sid, Ok(in_one_hour()));
+            let reason = || {
+                fx.db
+                    .limit_resume_view(&sid, true, account_from_login)
+                    .expect("view")["reason"]
+                    .clone()
+            };
+            assert_eq!(reason(), Value::Null, "{provider}");
+            for login in [None, Some("acc-used")] {
+                fx.db
+                    .set_session_login_in_use(&sid, provider, login)
+                    .expect("login in use");
+                assert_eq!(reason(), "account_changed", "{provider} {login:?}");
+            }
+        }
     }
 
     #[test]

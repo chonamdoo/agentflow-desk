@@ -1548,6 +1548,103 @@ async fn real_server_login_failure_never_resumes_a_chat_without_a_confirmed_iden
     }
 }
 
+#[tokio::test]
+async fn real_server_keeps_a_blocked_chat_blocked_after_a_quoted_message() {
+    let fixture = LoginFixture::new("quote");
+    fixture.set_identity(Some("acct-alpha"));
+    let (port, mut server) = fixture.start();
+    let (status, body) = http_req(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({ "sessions": { "conversationQuote": true } })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let project = fixture.create_project(port).await;
+    let source = fixture.open_chat(port, &project).await;
+    let chat = fixture.open_chat(port, &project).await;
+    fixture.set_logged_in(false);
+    send_chat(port, &chat, "logged out", 2).await;
+    fixture.set_logged_in(true);
+    fixture.set_identity(Some("acct-beta"));
+    let blocked = send_chat(port, &chat, "after login", 3).await;
+    assert_eq!(
+        blocked["turns"][2]["error"]["code"],
+        "account_identity_unverified"
+    );
+
+    let (_, snapshot) = http_req(
+        port,
+        Method::GET,
+        &format!("/api/sessions/{source}/snapshot"),
+        None,
+    )
+    .await;
+    let item = snapshot["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .map(|row| &row["item"])
+        .find(|item| item["kind"] == "user_message")
+        .and_then(|item| item["id"].as_str())
+        .expect("quoted item");
+    let (status, quoted) = http_req(
+        port,
+        Method::GET,
+        &format!("/api/sessions/{source}/items/{item}/source"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{quoted}");
+    let (status, body) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{chat}/messages"),
+        Some(json!({ "text": "with a quote", "quoteRefs": [{
+            "sessionId": source,
+            "itemId": item,
+            "contentRevision": quoted["contentRevision"],
+            "contentSha256": quoted["contentSha256"]
+        }] })),
+    )
+    .await;
+    assert!(status.is_success(), "{status} {body}");
+    wait_for_last_turn(port, &chat, 4).await;
+    let next = send_chat(port, &chat, "after the quote", 5).await;
+    assert_eq!(next["turns"][4]["status"], "completed", "{next}");
+
+    fixture.set_logged_in(false);
+    send_chat(port, &chat, "logged out again", 6).await;
+    fixture.set_logged_in(true);
+    fixture.take_session_calls();
+    let renewed = send_chat(port, &chat, "after second login", 7).await;
+    assert_eq!(renewed["turns"][6]["status"], "completed", "{renewed}");
+    let calls = fixture.take_session_calls();
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert!(calls[0].starts_with("new conv-"), "{calls:?}");
+    server.shutdown();
+}
+
+#[test]
+fn blocked_conversations_outlive_the_tracking_limit() {
+    let tracker = AgyAcpSessionTracker::default();
+    let binding = AgyAcpConnectionBinding {
+        account_id: "agy:host".to_string(),
+        auth_generation: 1,
+        profile_fingerprint: "host".to_string(),
+        identity: None,
+    };
+    tracker.record_connected("blocked", binding.clone(), Some("conv-0".to_string()));
+    tracker.block_history("blocked");
+    for index in 0..1100 {
+        tracker.record_connected(&format!("chat-{index}"), binding.clone(), None);
+    }
+    assert!(tracker.is_history_blocked("blocked"));
+    assert!(tracker.tracked_binding("chat-0").is_none());
+    assert!(tracker.tracked_binding("chat-1099").is_some());
+}
+
 async fn send_bot_message(port: u16, text: &str, answers: usize) -> Value {
     let (status, body) = http_req(
         port,

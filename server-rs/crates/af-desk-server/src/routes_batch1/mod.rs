@@ -50,6 +50,7 @@ pub struct Batch1Context<'a> {
     pub capability_probe: ProbeCtx<'a>,
     pub recall_scope: crate::approved_recall::RecallScope,
     pub subagent_control: Option<crate::subagent_control::HttpSubagentControl>,
+    pub(crate) work_tasks: Option<Arc<crate::orchestration::pm_work::WorkTasks>>,
 }
 
 pub async fn try_handle_batch1(

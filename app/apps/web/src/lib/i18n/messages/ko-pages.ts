@@ -140,6 +140,19 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "role.startingChat": "대화 시작하는 중",
   "role.swarmMissingTask": "이전 계획에 작업 지시가 없습니다. 거절한 뒤 새 계획을 요청하세요.",
   "role.swarmReview": "워커 계획 검토",
+  "role.swarmWorkflow": "작업 흐름: {label}",
+  "role.swarmWorkflowReport": "보고서로 끝남",
+  "role.swarmWorkflowPr": "PR로 끝남",
+  "role.swarmWorkflowChanged":
+    "계획을 만든 뒤 작업 흐름이 바뀌었거나 지워져 시작하지 않았습니다. PM에게 새 계획을 요청해 주세요.",
+  "role.swarmWorkflowNotShown":
+    "이 앱이 계획에 든 작업 흐름을 보여 주지 못해 승인하지 않았습니다. 앱을 새로고침하거나 업데이트한 뒤 다시 승인해 주세요.",
+  "role.swarmWorkflowNotFound":
+    "계획에 적힌 작업 흐름을 찾지 못했습니다. PM에게 새 계획을 요청해 주세요.",
+  "role.swarmWorkflowInvalid":
+    "계획에 적힌 작업 흐름을 지금은 쓸 수 없습니다. 자세한 까닭을 확인한 뒤 PM에게 새 계획을 요청해 주세요.",
+  "role.swarmWorkflowNeedsManaged":
+    "이 작업 흐름은 관리 모드로만 시작할 수 있습니다. PM에게 다른 흐름으로 새 계획을 요청해 주세요.",
   "role.swarmApprove": "승인하고 시작",
   "role.swarmReject": "거절",
   "role.swarmLoadError": "워커 계획을 불러올 수 없습니다",
@@ -1010,6 +1023,38 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "setup.claudeSupportRetry": "다시 시도",
   "setup.claudeSupportInstallNow": "지금 설치",
   "bots.roomAudienceLabel": "공개: {members}",
+  "bots.helpers.title": "도우미",
+  "bots.helpers.loading": "도우미 설정을 불러오는 중이에요.",
+  "bots.helpers.loadFailed": "도우미 설정을 불러오지 못했어요.",
+  "bots.helpers.saveFailed": "도우미 설정을 저장하지 못했어요.",
+  "bots.helpers.split": "도우미 나누기",
+  "bots.helpers.offHint": "혼자서 해요.",
+  "bots.helpers.onHint": "필요할 때 일을 나눠 맡겨요. 사용량이 더 들어요.",
+  "bots.helpers.auto": "자동",
+  "bots.helpers.manual": "직접 고르기",
+  "bots.helpers.off": "끄기",
+  "bots.helpers.atOnce": "동시에",
+  "bots.helpers.count": "{n}개",
+  "bots.helpers.accountDefaultModel": "계정 기본 모델",
+  "bots.helpers.add": "도우미 고르기",
+  "bots.helpers.remove": "도우미 {n} 빼기",
+  "bots.helpers.manualEmpty": "도우미를 골라야 일을 나눠 맡겨요.",
+  "bots.helpers.autoChosen": "직접 고르기에 넣은 도우미 {n}개에게 맡겨요.",
+  "bots.helpers.autoReady": "등록한 계정 {n}개로 나눠 맡겨요.",
+  "bots.helpers.autoShort":
+    "자동은 설정에 켜 둔 계정 가운데 자동으로 나눌 수 있는 것이 2개 이상이어야 해요. 지금은 {n}개예요. 직접 고르기는 계정이 적어도 돼요.",
+  "bots.helpers.accountGone": "계정이나 프로바이더가 꺼졌거나 없어서 일을 맡기지 않아요",
+  "bots.helpers.changedElsewhere":
+    "다른 곳에서 도우미 설정이 바뀌어서 새로 불러왔어요. 확인하고 다시 골라 주세요.",
+  "bots.helpers.ownerOnly":
+    "이 봇은 다른 사람도 말을 걸 수 있는 채널에 연결돼 있어요. 채널을 나만 쓰게 바꾼 뒤 다시 저장해 주세요.",
+  "bots.helpers.corrupt":
+    "저장된 도우미 설정을 읽지 못해요. 처음 값으로 되돌리면 다시 고를 수 있어요.",
+  "bots.helpers.pickAgain": "다른 모델을 다시 골라 주세요.",
+  "bots.helpers.providerUnverified":
+    "이 화면에서 확인할 수 없는 프로바이더예요. 저장한 설정은 그대로 둬요",
+  "bots.helpers.accountsFailed": "계정 목록을 불러오지 못했어요.",
+  "bots.helpers.reset": "처음 값으로 되돌리기",
   "bots.routing.title": "프로바이더 바인딩과 라우트 단계",
   "bots.routing.loading": "바인딩과 라우트 단계를 불러오는 중…",
   "bots.routing.loadError": "라우팅 설정을 불러오지 못했습니다",

@@ -1,6 +1,7 @@
 #![deny(clippy::wildcard_enum_match_arm)]
 
 pub(crate) mod acp_todos;
+pub(crate) mod acp_tool_calls;
 pub mod agy;
 pub mod agy_model_discovery;
 pub mod agy_sandbox_profile;
@@ -16,8 +17,10 @@ pub mod drivers;
 pub mod feature_flags;
 pub mod live_progress;
 pub mod login_dirs;
+mod stream_tool_calls;
 #[cfg(feature = "synthetic-provider")]
 pub mod synthetic;
+pub(crate) mod tool_calls;
 
 pub use feature_flags::{SkillOverrideStore, SkillSpec};
 
@@ -1270,6 +1273,7 @@ pub struct Capabilities {
     pub af_coding_delegation: bool,
     pub text_only_one_shot: bool,
     pub supports_isolated_bot_resume: bool,
+    pub supports_session_continuation: bool,
     pub read_only: ReadOnlySupport,
     pub usage_mode: UsageMode,
     pub usage_tokens: UsageTokenOverlap,
@@ -2346,6 +2350,14 @@ impl SessionWorkItemsMcpAttachment {
             && !crate::mcp_schema_compat::is_class_b_off()
     }
 
+    pub(crate) fn allowed_when_read_only(&self) -> bool {
+        self.is_report_only()
+            || self
+                .allowed_tool_names
+                .iter()
+                .any(|name| name == crate::orchestration::pm_work_tools::SUBMIT_RESULT)
+    }
+
     /// Returns the ACP `mcpServers` HTTP entry object for AGY sessions.
     pub fn acp_server_entry(&self) -> Value {
         json!({
@@ -2758,6 +2770,10 @@ impl SupportedProvider {
             }
             VisualDecisionSupport::Unsupported => false,
         }
+    }
+
+    pub const fn supports_session_continuation(self) -> bool {
+        self.descriptor().capabilities.supports_session_continuation
     }
 
     pub const fn live_todo_stream_support(self) -> StructuredProgressSupport {
@@ -3460,6 +3476,25 @@ pub(crate) mod tests {
         let ro_dbg = format!("{ro:?}");
         assert!(ro_dbg.contains("[REDACTED]"));
         assert!(!ro_dbg.contains(secret));
+    }
+
+    #[test]
+    fn a_read_only_turn_keeps_only_work_task_and_report_tools() {
+        for (tool, allowed) in [
+            (crate::orchestration::pm_work_tools::SUBMIT_RESULT, true),
+            (crate::self_improvement::REPORT_HARNESS_ISSUE, true),
+            ("desk.session.work_items.list", false),
+        ] {
+            let attachment = SessionWorkItemsMcpAttachment {
+                url: "http://127.0.0.1:45123/mcp".to_string(),
+                token: "token".to_string(),
+                server_name: "afdesk_work_items".to_string(),
+                token_env_var: "AFDESK_WORK_ITEMS_TOKEN".to_string(),
+                allowed_tool_names: vec![tool.to_string()],
+                mcp_config_path: None,
+            };
+            assert_eq!(attachment.allowed_when_read_only(), allowed, "{tool}");
+        }
     }
 
     #[test]
