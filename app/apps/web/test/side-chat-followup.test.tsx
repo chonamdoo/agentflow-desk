@@ -1,0 +1,520 @@
+import type { Session, SessionSnapshot } from "@codeden/contracts";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import {
+  createBrowserHistory,
+  createRootRoute,
+  createRoute,
+  createRouter,
+  Outlet,
+  RouterProvider,
+} from "@tanstack/react-router";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { SessionComposer } from "@/components/composer/composer";
+import { PastSideChats } from "@/components/composer/side-chat-item";
+import { QuickChat } from "@/components/factory-view/quick-chat";
+import { AppShell } from "@/components/shell/app-shell";
+import { AssistantMessage } from "@/components/thread/messages";
+import { ThreadHeader } from "@/components/thread/thread-header";
+import { DropdownMenu, DropdownMenuContent } from "@/components/ui/dropdown-menu";
+import { TooltipProvider } from "@/components/ui/tooltip";
+import { ClientProvider, type CodeDenClient } from "@/lib/api";
+import { createMockClient } from "@/lib/api/mock";
+import { useSession, useTranscript } from "@/lib/queries";
+import { useSideChatClosedNote } from "@/lib/side-chat";
+import { ProjectPage } from "@/routes/project";
+import { useComposerStore } from "@/stores/composer";
+import { useLayoutStore } from "@/stores/layout";
+import { useLocaleStore } from "@/stores/locale";
+import { useTranscriptsStore } from "@/stores/transcripts";
+import { useUiStore } from "@/stores/ui";
+import { renderWithClient } from "./utils";
+
+const toast = vi.hoisted(() =>
+  Object.assign(vi.fn(), {
+    error: vi.fn(),
+    success: vi.fn(),
+    info: vi.fn(),
+    warning: vi.fn(),
+    message: vi.fn(),
+    loading: vi.fn(),
+    custom: vi.fn(),
+    dismiss: vi.fn(),
+    promise: vi.fn(),
+  }),
+);
+vi.mock("sonner", async (original) => ({
+  ...(await original<typeof import("sonner")>()),
+  toast,
+}));
+
+const PROVIDER = "local-llm";
+const PM = "s-pm-storefront";
+const PROJECT = "p-storefront";
+const SIDE = "s-side-followup";
+const QUESTION = "마감일은?";
+
+const day = (hour: number) => new Date(Date.UTC(2026, 11, 23, hour)).toISOString();
+
+function sideChat(parent: Session, id: string, init: Partial<Session> = {}): Session {
+  return {
+    ...parent,
+    id,
+    role: "agent",
+    parentSessionId: parent.id,
+    provider: PROVIDER,
+    autonomy: "read_only",
+    status: "idle",
+    title: "Side chat",
+    purpose: `Side chat: ${parent.title}`,
+    rootThreadId: `t-${id}`,
+    forkedFrom: { sessionId: parent.id, checkpoint: null, kind: "side_chat" },
+    createdAt: day(1),
+    updatedAt: day(1),
+    ...init,
+  };
+}
+
+function snapshotOf(session: Session, turnCount: number): SessionSnapshot {
+  const threadId = session.rootThreadId ?? session.id;
+  return {
+    seq: 1,
+    session,
+    threads: [
+      {
+        id: threadId,
+        sessionId: session.id,
+        parentThreadId: null,
+        parentItemId: null,
+        title: null,
+        agentType: null,
+        createdAt: day(1),
+      },
+    ],
+    turns: Array.from({ length: turnCount }, (_, index) => ({
+      id: `${session.id}-turn-${index}`,
+      sessionId: session.id,
+      threadId,
+      status: "completed" as const,
+      startedAt: day(2),
+      completedAt: day(2),
+      error: null,
+    })),
+    items: [],
+    earlierTurns: 0,
+    hasMoreTurns: false,
+  };
+}
+
+async function world(
+  build: (parent: Session) => { chat: Session; turns: number }[],
+  parentId = PM,
+) {
+  const base = createMockClient();
+  const found = (await base.getSnapshot()).sessions.find((s) => s.id === parentId) as Session;
+  const parent = { ...found, provider: PROVIDER };
+  const chats = build(parent);
+  const reads: string[] = [];
+  const client: CodeDenClient = {
+    ...base,
+    getSnapshot: async () => {
+      const next = await base.getSnapshot();
+      const template = next.runner.providers[0] as (typeof next.runner.providers)[number];
+      return {
+        ...next,
+        runner: {
+          ...next.runner,
+          providers: [
+            ...next.runner.providers,
+            {
+              ...template,
+              id: PROVIDER,
+              name: "Local LLM",
+              capabilities: { ...template.capabilities, readOnly: true },
+            },
+          ],
+        },
+        sessions: [
+          ...next.sessions.map((s) => (s.id === parent.id ? parent : s)),
+          ...chats.map((c) => c.chat),
+        ],
+      };
+    },
+    getSessionSnapshot: async (id, query) => {
+      const side = chats.find((c) => c.chat.id === id);
+      if (!side) return base.getSessionSnapshot(id, query);
+      reads.push(id);
+      return snapshotOf(side.chat, side.turns);
+    },
+  };
+  return { client, parent, chats: chats.map((c) => c.chat), reads };
+}
+
+function Closer({ parentId, chat }: { parentId: string; chat: Session }) {
+  const note = useSideChatClosedNote();
+  return (
+    <button type="button" onClick={() => note(parentId, chat)}>
+      close
+    </button>
+  );
+}
+
+const askedChat = (parent: Session) => [
+  { chat: sideChat(parent, SIDE, { title: QUESTION, purpose: QUESTION }), turns: 1 },
+];
+
+beforeEach(() => {
+  localStorage.clear();
+  act(() => useLocaleStore.getState().setLanguage("ko"));
+  useComposerStore.setState({ drafts: {}, pendingFocus: null });
+  useLayoutStore.setState({
+    sidebarWidth: null,
+    sidebarCollapsed: false,
+    rightOpen: true,
+    rightSheetOpen: false,
+    rightWidth: 460,
+    rightTab: "diff",
+    childThread: null,
+    sideChat: null,
+    activeRightSessionId: null,
+    shellSessionId: null,
+    dismissedRightForSession: {},
+  });
+});
+
+afterEach(() => {
+  toast.mockReset();
+  act(() => useUiStore.getState().setPaletteOpen(false));
+  useTranscriptsStore.setState({ byId: {} });
+  window.history.replaceState(null, "", "/");
+  vi.restoreAllMocks();
+});
+
+describe("which side chats count as asked", () => {
+  const list = (client: CodeDenClient, parentId: string) =>
+    renderWithClient(
+      <DropdownMenu open>
+        <DropdownMenuContent>
+          <PastSideChats parentId={parentId} />
+        </DropdownMenuContent>
+      </DropdownMenu>,
+      client,
+    );
+  const titles = () =>
+    screen.queryAllByRole("menuitem").map((row) => row.firstElementChild?.textContent);
+
+  it("lists only chats with a question, whatever their settings or name", async () => {
+    const { client, parent, reads } = await world((p) => [
+      {
+        chat: sideChat(p, "asked-first", { title: "먼저 물어본 것", purpose: QUESTION }),
+        turns: 1,
+      },
+      {
+        chat: sideChat(p, "asked-later", {
+          title: "나중에 물어본 것",
+          createdAt: day(0),
+          updatedAt: day(3),
+        }),
+        turns: 1,
+      },
+      { chat: sideChat(p, "renamed", { title: "이름만 바꾼 것", updatedAt: day(3) }), turns: 0 },
+      { chat: sideChat(p, "remodeled", { model: "other", updatedAt: day(3) }), turns: 0 },
+      { chat: sideChat(p, "untitled", { title: null }), turns: 0 },
+    ]);
+    list(client, parent.id);
+    await waitFor(() => expect(titles()).toEqual(["먼저 물어본 것", "나중에 물어본 것"]));
+    expect(reads.sort()).toEqual(["asked-later", "remodeled", "renamed"]);
+  });
+
+  it("uses a conversation already loaded instead of reading it again", async () => {
+    const { client, parent, chats, reads } = await world((p) => [
+      { chat: sideChat(p, "renamed", { title: "이름만 바꾼 것", updatedAt: day(3) }), turns: 0 },
+      { chat: sideChat(p, "asked-first", { title: "먼저", purpose: QUESTION }), turns: 1 },
+    ]);
+    useTranscriptsStore.getState().load(snapshotOf(chats[0] as Session, 0));
+    list(client, parent.id);
+    await waitFor(() => expect(titles()).toEqual(["먼저"]));
+    expect(reads).toEqual([]);
+  });
+
+  it("keeps a chat listed when its conversation cannot be read", async () => {
+    const { client, parent } = await world((p) => [
+      { chat: sideChat(p, "unknown", { title: "읽지 못한 것", updatedAt: day(3) }), turns: 0 },
+    ]);
+    list(
+      {
+        ...client,
+        getSessionSnapshot: async () => {
+          throw new Error("offline");
+        },
+      },
+      parent.id,
+    );
+    await waitFor(() => expect(titles()).toEqual(["읽지 못한 것"]));
+  });
+
+  it.each([
+    ["was renamed", { title: "이름만 바꾼 것", updatedAt: day(3) }, true],
+    ["changed its model", { model: "other", updatedAt: day(3) }, true],
+    ["has no title", { title: null }, false],
+  ])("says nothing on closing an unasked chat that %s", async (_name, changed, loaded) => {
+    const { client, parent, chats } = await world((p) => [
+      { chat: sideChat(p, SIDE, changed), turns: 0 },
+    ]);
+    const chat = chats[0] as Session;
+    if (loaded) useTranscriptsStore.getState().load(snapshotOf(chat, 0));
+    renderWithClient(<Closer parentId={parent.id} chat={chat} />, client);
+    fireEvent.click(screen.getByRole("button", { name: "close" }));
+    expect(toast).not.toHaveBeenCalled();
+  });
+});
+
+function setViewportWidth(width: number) {
+  Object.defineProperty(window, "innerWidth", {
+    configurable: true,
+    writable: true,
+    value: width,
+  });
+  vi.spyOn(window, "matchMedia").mockImplementation(
+    (query: string) =>
+      ({
+        matches:
+          (query.includes("767.98px") && width < 768) ||
+          (query.includes("1023.98px") && width < 1024) ||
+          (query.includes("1279.98px") && width < 1280),
+        media: query,
+        onchange: null,
+        addListener: () => {},
+        removeListener: () => {},
+        addEventListener: () => {},
+        removeEventListener: () => {},
+        dispatchEvent: () => false,
+      }) as MediaQueryList,
+  );
+}
+
+function renderApp(client: CodeDenClient, path: string, width = 1440) {
+  setViewportWidth(width);
+  window.history.replaceState(null, "", path);
+  const root = createRootRoute({ component: () => <Outlet /> });
+  const shell = createRoute({ getParentRoute: () => root, id: "shell", component: AppShell });
+  const session = createRoute({
+    getParentRoute: () => shell,
+    path: "/sessions/$sessionId",
+    component: function SessionView() {
+      const { sessionId } = session.useParams();
+      const found = useSession(sessionId);
+      useTranscript(sessionId);
+      return found ? (
+        <>
+          <ThreadHeader session={found} running={false} />
+          <SessionComposer session={found} running={false} />
+        </>
+      ) : null;
+    },
+  });
+  const project = createRoute({
+    getParentRoute: () => shell,
+    path: "/projects/$projectId",
+    component: function Project() {
+      const { projectId } = project.useParams();
+      return <ProjectPage projectId={projectId} tab="chat" />;
+    },
+  });
+  const factory = createRoute({
+    getParentRoute: () => root,
+    path: "/projects/$projectId/factory/view",
+    component: function Factory() {
+      const { projectId } = factory.useParams();
+      return (
+        <>
+          <QuickChat projectId={projectId} />
+          <AssistantMessage
+            item={{ id: "a1", kind: "assistant_message", status: "completed", text: "답변" }}
+            streaming={false}
+            sessionId={PM}
+            menuTurnId="pm-turn-1"
+          />
+        </>
+      );
+    },
+  });
+  const router = createRouter({
+    routeTree: root.addChildren([shell.addChildren([session, project]), factory]),
+    history: createBrowserHistory(),
+  });
+  const view = render(
+    <ClientProvider client={client}>
+      <QueryClientProvider
+        client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}
+      >
+        <TooltipProvider>
+          <RouterProvider router={router} />
+        </TooltipProvider>
+      </QueryClientProvider>
+    </ClientProvider>,
+  );
+  return { ...view, router };
+}
+
+const panel = () => screen.queryByTestId("side-chat-panel");
+
+async function showSideChat(parentId: string) {
+  await waitFor(() => expect(useLayoutStore.getState().shellSessionId).toBe(parentId));
+  act(() => useLayoutStore.getState().openSideChat(parentId, SIDE));
+  await screen.findByTestId("side-chat-panel");
+}
+
+const CLOSED = "잠깐 물어보기를 닫았어요";
+const pressToggle = () =>
+  fireEvent.keyDown(window, { key: "\\", code: "Backslash", ctrlKey: true });
+
+const CLOSE_PATHS: [string, number, () => Promise<unknown> | unknown][] = [
+  [
+    "the panel's close button",
+    1440,
+    () => fireEvent.click(screen.getByRole("button", { name: "Close panel" })),
+  ],
+  [
+    "the header's panel toggle",
+    1440,
+    () => fireEvent.click(screen.getByRole("button", { name: "오른쪽 패널 토글" })),
+  ],
+  ["the keyboard shortcut", 1440, pressToggle],
+  [
+    "the command palette",
+    1440,
+    async () => {
+      act(() => useUiStore.getState().setPaletteOpen(true));
+      fireEvent.click(await screen.findByRole("option", { name: /오른쪽 패널 토글/ }));
+    },
+  ],
+  [
+    "Escape on the phone sheet",
+    390,
+    () => fireEvent.keyDown(screen.getByTestId("side-chat-panel"), { key: "Escape" }),
+  ],
+  [
+    "the side chat's own close button",
+    1440,
+    () => fireEvent.click(screen.getByRole("button", { name: "잠깐 물어보기 닫기" })),
+  ],
+];
+
+describe("closing an asked side chat", () => {
+  it.each(CLOSE_PATHS)("offers it again after %s", async (_name, width, close) => {
+    const { client, parent } = await world(askedChat);
+    renderApp(client, `/sessions/${parent.id}`, width);
+    await showSideChat(parent.id);
+    await close();
+    await waitFor(() => expect(panel()).toBeNull());
+    expect(toast).toHaveBeenCalledTimes(1);
+    expect(toast.mock.calls[0]?.[0]).toBe(CLOSED);
+    act(() => toast.mock.calls[0]?.[1].action.onClick());
+    expect(await screen.findByTestId("side-chat-panel")).toBeTruthy();
+  });
+
+  it("says nothing while another tab is showing, and nothing on opening the panel", async () => {
+    const found = (await createMockClient().getSnapshot()).sessions.find(
+      (s) => s.role === "agent" && s.projectId === PROJECT && !s.archivedAt && !s.forkedFrom,
+    ) as Session;
+    const { client, parent } = await world(askedChat, found.id);
+    renderApp(client, `/sessions/${parent.id}`);
+    await showSideChat(parent.id);
+    act(() => useLayoutStore.getState().openRightTab("diff"));
+    await waitFor(() => expect(panel()).toBeNull());
+    fireEvent.click(screen.getByRole("button", { name: "Close panel" }));
+    pressToggle();
+    expect(toast).not.toHaveBeenCalled();
+  });
+
+  it("says nothing when the chat was never asked", async () => {
+    const { client, parent } = await world((p) => [{ chat: sideChat(p, SIDE), turns: 0 }]);
+    renderApp(client, `/sessions/${parent.id}`);
+    await showSideChat(parent.id);
+    await waitFor(() => expect(useTranscriptsStore.getState().byId[SIDE]).toBeDefined());
+    fireEvent.click(screen.getByRole("button", { name: "Close panel" }));
+    await waitFor(() => expect(panel()).toBeNull());
+    expect(toast).not.toHaveBeenCalled();
+  });
+});
+
+async function askBtw() {
+  const box = (await screen.findByRole("combobox", { name: "메시지" })) as HTMLTextAreaElement;
+  await waitFor(() => expect(useTranscriptsStore.getState().byId[PM]).toBeDefined());
+  fireEvent.change(box, { target: { value: `/btw ${QUESTION}` } });
+  fireEvent.keyDown(box, { key: "Enter" });
+}
+
+describe("/btw shows the side chat it starts", () => {
+  async function started() {
+    const made = await world(askedChat);
+    let answer = () => {};
+    const startSideChat = vi.fn(
+      () =>
+        new Promise<{ sessionId: string }>((resolve) => {
+          answer = () => resolve({ sessionId: SIDE });
+        }),
+    );
+    return {
+      ...made,
+      client: { ...made.client, startSideChat },
+      startSideChat,
+      answer: () => answer(),
+    };
+  }
+
+  it.each([
+    ["the project chat", `/projects/${PROJECT}`],
+    ["the factory view", `/projects/${PROJECT}/factory/view`],
+  ])("moves from %s to the chat that has the panel", async (_name, path) => {
+    const { client, startSideChat, answer } = await started();
+    const { router } = renderApp(client, path);
+    await askBtw();
+    await waitFor(() => expect(startSideChat).toHaveBeenCalledWith(PM, { question: QUESTION }));
+    act(() => answer());
+    await waitFor(() => expect(router.state.location.pathname).toBe(`/sessions/${PM}`));
+    expect(await screen.findByTestId("side-chat-panel")).toBeTruthy();
+  });
+
+  it("stays on a chat that already has the panel", async () => {
+    const { client, startSideChat, answer } = await started();
+    const { router } = renderApp(client, `/sessions/${PM}`);
+    await askBtw();
+    await waitFor(() => expect(startSideChat).toHaveBeenCalled());
+    const before = window.history.length;
+    act(() => answer());
+    expect(await screen.findByTestId("side-chat-panel")).toBeTruthy();
+    expect(router.state.location.pathname).toBe(`/sessions/${PM}`);
+    expect(window.history.length).toBe(before);
+  });
+
+  it("does not pull back a user who has left the screen", async () => {
+    const { client, startSideChat, answer } = await started();
+    const { router } = renderApp(client, `/projects/${PROJECT}`);
+    await askBtw();
+    await waitFor(() => expect(startSideChat).toHaveBeenCalled());
+    await act(async () => {
+      router.history.push(`/projects/${PROJECT}/factory/view`);
+    });
+    await act(async () => answer());
+    expect(router.state.location.pathname).toBe(`/projects/${PROJECT}/factory/view`);
+    expect(useLayoutStore.getState().sideChat).toEqual({ parentSessionId: PM, sessionId: SIDE });
+  });
+
+  it("moves to the chat when the answer menu asks from the factory view", async () => {
+    const { client, startSideChat, answer } = await started();
+    const { router } = renderApp(client, `/sessions/${PM}`);
+    await waitFor(() => expect(useLayoutStore.getState().activeRightSessionId).toBe(PM));
+    await act(async () => {
+      router.history.push(`/projects/${PROJECT}/factory/view`);
+    });
+    const menus = await screen.findAllByRole("button", { name: "답변 더 보기" });
+    fireEvent.keyDown(menus.at(-1) as HTMLElement, { key: "Enter" });
+    fireEvent.click(await screen.findByRole("menuitem", { name: "하던 일은 두고 잠깐 물어보기" }));
+    await waitFor(() => expect(startSideChat).toHaveBeenCalled());
+    act(() => answer());
+    await waitFor(() => expect(router.state.location.pathname).toBe(`/sessions/${PM}`));
+    expect(await screen.findByTestId("side-chat-panel")).toBeTruthy();
+  });
+});
