@@ -665,7 +665,8 @@ pub async fn handle(
             ));
         }
         let scope = crate::mobile_project_guard::read_scope(&b1.recall_scope);
-        let aliases = match run_db(ctx.db, Registry::aliases).await {
+        let writer = scope.clone();
+        let aliases = match run_db(ctx.db, move |db| writer.aliases_in(db)).await {
             Ok(aliases) => aliases,
             Err(err) => return Some(db_error_response(err, &b1)),
         };
