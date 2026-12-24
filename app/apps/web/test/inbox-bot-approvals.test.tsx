@@ -44,7 +44,11 @@ function Approvals({ cards }: { readonly cards?: readonly BotCardItem[] }) {
 async function emptyInboxClient() {
   const client = createMockClient();
   const snapshot = await client.getSnapshot();
-  return { ...client, getSnapshot: async () => ({ ...snapshot, inbox: [] }) };
+  return {
+    ...client,
+    getSnapshot: async () => ({ ...snapshot, inbox: [] }),
+    listConflicts: async () => [],
+  };
 }
 
 it("says why a decision failed inside that card only, and sends it once", async () => {
