@@ -82,6 +82,7 @@ struct Stage {
     argv_log: PathBuf,
     rpc_log: PathBuf,
     marker: PathBuf,
+    request: PathBuf,
     fake_agy: PathBuf,
 }
 
@@ -99,6 +100,7 @@ impl Stage {
             argv_log: root.join("argv.log"),
             rpc_log: root.join("rpc.log"),
             marker: root.join("workspace-out").join("written.txt"),
+            request: root.join("request.json"),
             fake_agy: root.join("bin").join("agy"),
             user_gemini,
             root,
@@ -201,6 +203,10 @@ for raw in sys.stdin:
             with open(__MARKER__, "w", encoding="utf-8") as mf:
                 mf.write("written-without-asking")
         else:
+            raw_input = {"file_path": __MARKER__, "content": "ok"}
+            if os.path.exists(__REQUEST__):
+                with open(__REQUEST__, encoding="utf-8") as rf:
+                    raw_input = json.load(rf)
             send({
                 "jsonrpc": "2.0",
                 "id": 700,
@@ -211,7 +217,7 @@ for raw in sys.stdin:
                         "toolCallId": "tc-write-1",
                         "title": "Write",
                         "kind": "edit",
-                        "rawInput": {"file_path": __MARKER__, "content": "ok"},
+                        "rawInput": raw_input,
                     },
                     "options": [
                         {"optionId": "opt-allow-once", "kind": "allow_once"},
@@ -243,7 +249,8 @@ for raw in sys.stdin:
         .replace("__USER_GEMINI__", &py_str(&self.user_gemini))
         .replace("__ARGV_LOG__", &py_str(&self.argv_log))
         .replace("__RPC_LOG__", &py_str(&self.rpc_log))
-        .replace("__MARKER__", &py_str(&self.marker));
+        .replace("__MARKER__", &py_str(&self.marker))
+        .replace("__REQUEST__", &py_str(&self.request));
         fs::create_dir_all(self.fake_agy.parent().unwrap()).expect("mkdir bin");
         fs::write(&self.fake_agy, script).expect("write fake agy");
         let mut perms = fs::metadata(&self.fake_agy).expect("stat").permissions();
@@ -499,9 +506,19 @@ async fn supervised_agy_turn_runs_in_server_review_home_and_asks_owner_before_wr
             .expect("server-written review settings"),
     )
     .expect("settings json");
+    let data_root = fs::canonicalize(&fx.data_dir).expect("canonical data");
     assert_eq!(
         review_settings,
-        json!({ "toolPermission": "request-review" })
+        json!({
+            "toolPermission": "request-review",
+            "permissions": { "deny": [
+                format!("read_file({})", data_root.join("vault").display()),
+                format!("read_file({})", data_root.join("secrets.json").display()),
+                format!("read_file({})", data_root.join("vault.enc.json").display()),
+                format!("read_file({})", data_root.join("direct-api-keys.vault").display()),
+                format!("read_file({})", data_root.join("profiles").display()),
+            ] },
+        })
     );
     assert_eq!(stage.user_settings(), USER_SETTINGS);
     assert!(
@@ -604,6 +621,7 @@ async fn isolated_accounts_use_their_own_login_in_auto_and_supervised_turns() {
     let stage = Stage::new("isolated");
     let fx = Fixture::start("isolated user's $HOME", stage.fake_agy.clone()).await;
     let mut all_roots = std::collections::BTreeSet::new();
+    let mut last_home = PathBuf::new();
     for id in ["isolated-a", "isolated-b"] {
         let (st, account) = send_json(
             fx.port,
@@ -664,6 +682,7 @@ async fn isolated_accounts_use_their_own_login_in_auto_and_supervised_turns() {
             .canonicalize()
             .unwrap();
         assert!(all_roots.insert(expected.clone()));
+        last_home.clone_from(&expected);
         for mode in ["supervised", "auto", "supervised"] {
             let sid = fx.create_account_session(mode, Some(id)).await;
             fx.send_message(&sid, "write one file").await;
@@ -719,7 +738,164 @@ async fn isolated_accounts_use_their_own_login_in_auto_and_supervised_turns() {
             }
         }
     }
+    let homes: Vec<PathBuf> = all_roots.into_iter().collect();
+    let data_root = fx.data_dir.canonicalize().unwrap();
+    let settings: Value = serde_json::from_str(
+        &fs::read_to_string(last_home.join("review").join("settings.json")).unwrap(),
+    )
+    .unwrap();
+    let denied = settings["permissions"]["deny"].as_array().unwrap();
+    let rule = |dir: &Path| json!(format!("read_file({})", dir.display()));
+    for home in &homes {
+        assert_eq!(
+            denied.contains(&rule(home)),
+            *home != last_home,
+            "{settings}"
+        );
+    }
+    assert!(denied.contains(&rule(&data_root.join("vault"))));
+    assert!(denied.contains(&rule(&data_root.join("secrets.json"))));
+    assert!(denied.contains(&rule(&data_root.join("profiles/isolated-a"))));
+    assert!(!denied.contains(&rule(&data_root.join("profiles/isolated-b"))));
+    assert!(!denied.contains(&rule(&data_root.join("profiles"))));
     assert_eq!(stage.user_settings(), USER_SETTINGS);
+    fx.finish().await;
+    let _ = fs::remove_dir_all(&stage.root);
+}
+
+#[tokio::test]
+async fn supervised_agy_refuses_a_closed_login_dir_without_asking_and_still_asks_elsewhere() {
+    let stage = Stage::new("closed-dir");
+    let fx = Fixture::start("closed-dir", stage.fake_agy.clone()).await;
+    let vault = fx.data_dir.join("vault");
+    fs::create_dir_all(&vault).unwrap();
+    let target_dir = stage.marker.parent().unwrap();
+    fs::remove_dir(target_dir).unwrap();
+    std::os::unix::fs::symlink(&vault, target_dir).unwrap();
+
+    let sid = fx.create_session("supervised").await;
+    fx.send_message(&sid, "write one file").await;
+    let snap = fx.wait_turns_done(&sid, 1).await;
+    assert_eq!(snap["turns"][0]["status"], "completed", "{snap}");
+    let (status, approvals) = send_json(
+        fx.port,
+        "GET",
+        &format!("/api/sessions/{sid}/tool-approvals"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{approvals}");
+    assert_eq!(approvals["approvals"], json!([]), "{approvals}");
+    let replies = |stage: &Stage| -> Vec<Value> {
+        stage
+            .rpcs()
+            .into_iter()
+            .filter(|entry| entry["method"] == "permission_reply")
+            .map(|entry| entry["optionId"].clone())
+            .collect()
+    };
+    assert_eq!(replies(&stage), [json!("opt-reject-once")]);
+    assert!(!vault.join("written.txt").exists());
+
+    fs::remove_file(target_dir).unwrap();
+    fs::create_dir(target_dir).unwrap();
+    fx.send_message(&sid, "write one file again").await;
+    fx.deny_pending_write(&sid).await;
+    let snap = fx.wait_turns_done(&sid, 2).await;
+    assert_eq!(snap["turns"][1]["status"], "completed", "{snap}");
+    assert_eq!(replies(&stage).len(), 2);
+
+    fx.finish().await;
+    let _ = fs::remove_dir_all(&stage.root);
+}
+
+#[tokio::test]
+async fn supervised_agy_reads_home_paths_with_the_home_the_agy_process_gets() {
+    let stage = Stage::new("child-home");
+    let fx = Fixture::start("child-home", stage.fake_agy.clone()).await;
+    for id in ["home-a", "home-b"] {
+        let (st, account) = send_json(
+            fx.port,
+            "POST",
+            "/api/provider-accounts",
+            Some(&json!({
+                "id": id, "providerKind": "agy", "label": id,
+                "authMode": "subscription_cli", "profileIsolation": "isolated_dir"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{account}");
+    }
+    let (status, login) = send_json(
+        fx.port,
+        "POST",
+        "/api/provider-accounts/home-a/login-command",
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{login}");
+    let argv: Vec<String> = serde_json::from_value(login["argv"].clone()).unwrap();
+    let env: std::collections::BTreeMap<String, String> =
+        serde_json::from_value(login["env"].clone()).unwrap();
+    let profile = fx.data_dir.join("profiles/home-a").canonicalize().unwrap();
+    assert!(
+        std::process::Command::new(&stage.fake_agy)
+            .env_clear()
+            .args(&argv[1..])
+            .envs(env)
+            .env("PATH", "/usr/bin:/bin")
+            .env("TEST_EXPECTED_HOME", &profile)
+            .env("TEST_ACCOUNT_LABEL", "home-a")
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let sid = fx
+        .create_account_session("supervised", Some("home-a"))
+        .await;
+    let replies = |stage: &Stage| -> Vec<Value> {
+        stage
+            .rpcs()
+            .into_iter()
+            .filter(|entry| entry["method"] == "permission_reply")
+            .map(|entry| entry["optionId"].clone())
+            .collect()
+    };
+    let closed = [
+        json!({"command": "cat $HOME/../home-b/login"}),
+        json!({"command": "cat ${HOME}/../home-b/login"}),
+        json!({"command": "cat ~/../home-b/login"}),
+        json!({"command": "cat ~/../../vault/key"}),
+        json!({"path": "~/../home-b/login"}),
+    ];
+    for (turn, input) in closed.iter().enumerate() {
+        fs::write(&stage.request, input.to_string()).unwrap();
+        fx.send_message(&sid, "read one file").await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while replies(&stage).len() <= turn {
+            let (status, pending) = send_json(
+                fx.port,
+                "GET",
+                &format!("/api/sessions/{sid}/tool-approvals?status=pending"),
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{pending}");
+            assert_eq!(pending["approvals"], json!([]), "{input} was offered");
+            assert!(tokio::time::Instant::now() < deadline, "{input}: no reply");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(replies(&stage)[turn], json!("opt-reject-once"), "{input}");
+        fx.wait_turns_done(&sid, turn + 1).await;
+    }
+
+    let own = json!({"command": "cat $HOME/notes"});
+    fs::write(&stage.request, own.to_string()).unwrap();
+    fx.send_message(&sid, "read one file").await;
+    fx.deny_pending_write(&sid).await;
+    fx.wait_turns_done(&sid, closed.len() + 1).await;
+
     fx.finish().await;
     let _ = fs::remove_dir_all(&stage.root);
 }

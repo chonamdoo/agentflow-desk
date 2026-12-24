@@ -108,13 +108,14 @@ koQA("S-01: first-run setup checklist and full navigation across core routes", a
       await expect(checklist.locator(`[data-check=${id}]`)).toBeVisible();
     }
     await page.getByRole("button", { name: /설정 건너뛰기|Skip setup/ }).click();
-    await expect(page).toHaveURL(/\/$/);
+    await expect(page).not.toHaveURL(/\/setup$/);
+    await page.goto(`${env("CODEDEN_E2E_URL")}/home`);
     await expect(page.getByText("무엇을 도와드릴까요?")).toBeVisible();
   });
 
   const routes: ReadonlyArray<{ path: string; verify: () => Promise<Locator> }> = [
     {
-      path: "/",
+      path: "/home",
       verify: async () => {
         const el = page.locator("main").first();
         await expect(page.getByLabel("메시지", { exact: true })).toBeVisible();
@@ -749,7 +750,7 @@ test("S-08: multi-viewport layout (1440x900, 1024x768, 390x844), Ctrl/Cmd+K pale
     const errors = trackErrors(page);
     try {
       await authenticateAndCompleteSetup(page);
-      for (const path of ["/", "/bots"]) {
+      for (const path of ["/home", "/bots"]) {
         await page.goto(`${env("CODEDEN_E2E_URL")}${path}`);
         const sidebarBox = await requireBox(page.locator("aside").first(), `sidebar@${path}`);
         const mainBox = await requireBox(page.locator("main").first(), `main@${path}`);

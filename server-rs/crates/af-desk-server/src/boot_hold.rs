@@ -18,6 +18,7 @@ pub enum StartupStep {
     SpawnRoutineScheduler,
     SpawnSkillsSyncLoop,
     SpawnStorageMaintenance,
+    SpawnLimitResumeLoop,
     SpawnAfAttachLoop,
     SpawnFactoryLoop,
 }
@@ -37,6 +38,7 @@ pub const NORMAL_ONLY_STARTUP_STEPS: &[StartupStep] = &[
     #[cfg(feature = "skills-sync")]
     StartupStep::SpawnSkillsSyncLoop,
     StartupStep::SpawnStorageMaintenance,
+    StartupStep::SpawnLimitResumeLoop,
     StartupStep::SpawnAfAttachLoop,
     StartupStep::SpawnFactoryLoop,
 ];
@@ -185,6 +187,7 @@ pub fn is_boot_hold_blocked_start_path(method: &str, path: &str) -> bool {
             ]
             | ["providers", _, "update"]
             | ["personal-connections", "host", "schedules", "run"]
+            | ["personal-connections", "device", "insert"]
     )
 }
 

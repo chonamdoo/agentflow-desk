@@ -4,7 +4,11 @@ use std::path::{Component, Path, PathBuf};
 use serde_json::{Value, json};
 
 use crate::providers::drivers::isolated_bin_dir_from_env;
-use crate::providers::{AccountRuntimeEnv, IsolationScope, ProviderError, TurnRequest};
+use crate::providers::login_dirs::LoginDirs;
+use crate::providers::{
+    AccountRuntimeEnv, IsolationScope, ProviderDescriptor, ProviderError, SupportedProvider,
+    TurnRequest, private_home_dirs_of_other_providers, registered_descriptors,
+};
 
 pub const CLAUDE_ISOLATION_REJECTED_CODE: &str = "claude_isolation_path_rejected";
 pub const CLAUDE_ISOLATION_SETTINGS_ERROR_CODE: &str = "claude_isolation_settings_unavailable";
@@ -20,8 +24,6 @@ pub const CLAUDE_SANDBOX_DENY_READ_PATTERNS: &[&str] = &[
     "~/.npmrc",
     "~/.pypirc",
     "~/.git-credentials",
-    "~/.codex",
-    "~/.gemini",
     "~/.claude/.credentials.json",
     "~/.claude.json",
 ];
@@ -37,8 +39,6 @@ const CLAUDE_DENY_SENSITIVE_SUBPATHS: &[(&str, bool)] = &[
     (".npmrc", false),
     (".pypirc", false),
     (".git-credentials", false),
-    (".codex", true),
-    (".gemini", true),
     (".claude/.credentials.json", false),
     (".claude.json", false),
 ];
@@ -53,9 +53,6 @@ const BLOCKED_SENSITIVE_SEGMENTS: &[&str] = &[
     ".npmrc",
     ".pypirc",
     ".git-credentials",
-    ".claude",
-    ".codex",
-    ".gemini",
 ];
 
 const BLOCKED_SYSTEM_PREFIXES: &[&str] = &[
@@ -183,9 +180,12 @@ fn is_blocked_sensitive_path(path: &Path, synthetic_home: Option<&Path>) -> bool
         return true;
     }
     let normals = normalized_components_lower(path);
-    if normals
+    if BLOCKED_SENSITIVE_SEGMENTS
         .iter()
-        .any(|seg| BLOCKED_SENSITIVE_SEGMENTS.contains(&seg.as_str()))
+        .copied()
+        .chain(registered_descriptors().flat_map(ProviderDescriptor::private_home_dirs))
+        .map(|blocked| blocked.split('/').collect::<Vec<_>>())
+        .any(|blocked| normals.windows(blocked.len()).any(|segs| segs == blocked))
     {
         return true;
     }
@@ -518,6 +518,12 @@ pub fn build_claude_session_isolation_settings_json_for_env(
     )
 }
 
+fn denied_home_subpaths() -> impl Iterator<Item = (&'static str, bool)> {
+    CLAUDE_DENY_SENSITIVE_SUBPATHS.iter().copied().chain(
+        private_home_dirs_of_other_providers(SupportedProvider::Claude).map(|dir| (dir, true)),
+    )
+}
+
 fn canonicalize_dir_or_clone(path: &Path) -> PathBuf {
     fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
@@ -530,9 +536,13 @@ pub fn build_claude_session_isolation_settings_json_for_env_with_ask(
     let mut deny_read: Vec<String> = CLAUDE_SANDBOX_DENY_READ_PATTERNS
         .iter()
         .map(|pat| (*pat).to_string())
+        .chain(
+            private_home_dirs_of_other_providers(SupportedProvider::Claude)
+                .map(|dir| format!("~/{dir}")),
+        )
         .collect();
     let mut perm_deny: Vec<String> = Vec::new();
-    for &(subpath, is_dir) in CLAUDE_DENY_SENSITIVE_SUBPATHS {
+    for (subpath, is_dir) in denied_home_subpaths() {
         let suffix = if is_dir { "/**" } else { "" };
         push_unique_string(&mut perm_deny, format!("Read(~/{subpath}{suffix})"));
         push_unique_string(&mut perm_deny, format!("Edit(~/{subpath}{suffix})"));
@@ -540,7 +550,7 @@ pub fn build_claude_session_isolation_settings_json_for_env_with_ask(
 
     if let Some(home) = synthetic_home {
         let canon_home = canonicalize_dir_or_clone(home);
-        for &(subpath, is_dir) in CLAUDE_DENY_SENSITIVE_SUBPATHS {
+        for (subpath, is_dir) in denied_home_subpaths() {
             let full = canon_home.join(subpath);
             add_abs_deny_target(&mut deny_read, &mut perm_deny, &full, is_dir);
         }
@@ -584,6 +594,52 @@ pub fn build_claude_session_isolation_settings_json_for_env_with_ask(
             "Failed to serialize Claude session isolation settings: {err}"
         ))
     })
+}
+
+fn extend_string_list(object: &mut Value, key: &str, items: impl IntoIterator<Item = String>) {
+    let list = &mut object[key];
+    if !list.is_array() {
+        *list = json!([]);
+    }
+    if let Some(list) = list.as_array_mut() {
+        list.extend(items.into_iter().map(Value::from));
+    }
+}
+
+pub(crate) fn deny_login_dirs(
+    args: &mut Vec<String>,
+    value_at: Option<usize>,
+    dirs: &LoginDirs,
+) -> bool {
+    let mut settings = match value_at {
+        Some(at) => match args.get(at).map(|raw| serde_json::from_str::<Value>(raw)) {
+            Some(Ok(settings)) if settings.is_object() => settings,
+            _ => return false,
+        },
+        None => json!({}),
+    };
+    let rules = dirs.closed().into_iter().flat_map(|dir| {
+        ["Read", "Edit"].into_iter().flat_map(move |tool| {
+            [true, false]
+                .into_iter()
+                .filter_map(|is_dir| format_abs_deny_rule(tool, &dir, is_dir))
+                .collect::<Vec<_>>()
+        })
+    });
+    extend_string_list(&mut settings["permissions"], "deny", rules);
+    if settings.get("sandbox").is_some() {
+        extend_string_list(
+            &mut settings["sandbox"]["filesystem"],
+            "denyRead",
+            dirs.closed().iter().map(|dir| dir.display().to_string()),
+        );
+    }
+    let settings = settings.to_string();
+    match value_at {
+        Some(at) => args[at] = settings,
+        None => args.extend(["--settings".to_string(), settings]),
+    }
+    true
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -667,4 +723,61 @@ pub fn validate_and_build_claude_session_isolation(
         canonical_attachments,
         add_dirs,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_isolation_denies_every_other_provider_settings_dir_but_not_its_own() {
+        let fake_home =
+            std::env::temp_dir().join(format!("af-claude-iso-providers-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&fake_home).expect("mkdir fake_home");
+        let canon_home = fs::canonicalize(&fake_home).expect("canon fake_home");
+        let settings: Value = serde_json::from_str(
+            &build_claude_session_isolation_settings_json(Some(&fake_home)).unwrap(),
+        )
+        .unwrap();
+        let listed = |pointer: &str, wanted: &str| {
+            settings
+                .pointer(pointer)
+                .and_then(Value::as_array)
+                .unwrap()
+                .iter()
+                .any(|entry| entry.as_str() == Some(wanted))
+        };
+        for descriptor in registered_descriptors() {
+            let is_other = descriptor.id != SupportedProvider::Claude.descriptor().id;
+            for dir in descriptor.private_home_dirs() {
+                assert_eq!(
+                    listed("/sandbox/filesystem/denyRead", &format!("~/{dir}")),
+                    is_other,
+                    "{dir}"
+                );
+                let abs_target = canon_home.join(dir).display().to_string();
+                assert_eq!(
+                    listed("/sandbox/filesystem/denyRead", &abs_target),
+                    is_other,
+                    "{abs_target}"
+                );
+                for tool in ["Read", "Edit"] {
+                    assert_eq!(
+                        listed("/permissions/deny", &format!("{tool}(~/{dir}/**)")),
+                        is_other,
+                        "{tool} {dir}"
+                    );
+                }
+                assert!(is_blocked_sensitive_path(
+                    &Path::new("/work/repo").join(dir),
+                    None
+                ));
+                assert!(!is_blocked_sensitive_path(
+                    &Path::new("/work/repo").join(dir.trim_start_matches('.')),
+                    None
+                ));
+            }
+        }
+        let _ = fs::remove_dir_all(&fake_home);
+    }
 }

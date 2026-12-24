@@ -214,7 +214,12 @@ describe("bots-api archived bot handling", () => {
       if (path === "/api/bots/bot-status") {
         return jsonResponse({
           bot: makeBotRow({ botId: "bot-status" }),
-          memoryNotes: [
+        });
+      }
+      if (path === "/api/bots/bot-status/library") return jsonResponse({ entries: [] });
+      if (path === "/api/bots/bot-status/memory") {
+        return jsonResponse({
+          notes: [
             {
               noteId: "n-verified",
               title: "Owner Approved",
@@ -256,8 +261,6 @@ describe("bots-api archived bot handling", () => {
           ],
         });
       }
-      if (path === "/api/bots/bot-status/library") return jsonResponse({ entries: [] });
-      if (path === "/api/bots/bot-status/memory") return jsonResponse({ notes: [] });
       return jsonResponse({});
     });
 

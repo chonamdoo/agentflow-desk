@@ -26,10 +26,12 @@ use super::pm_mcp::{
     PmStartRun, PmStartedRun, PmStatusQuery, PmStatusRow, PmToolError, SharedReadBudget,
     WORKER_DIGEST_LABEL, start_pm_mcp_server,
 };
+use super::pm_workflow;
 use super::role_wake::{RoleTarget, TurnWake};
+use super::run_start::run_start_commits;
 use super::scope_runtime::{
     active_leases_from_slices_excluding_runs, compute_project_scope_status_for_board,
-    live_dirty_leases, plan_slices_scope_check_for_project_at_oid,
+    live_dirty_leases, plan_slices_scope_check_for_project_at_oid, scan_run_changes,
 };
 use crate::event_hub::Batch4State;
 use crate::features::af_cli::attach_plan::{
@@ -42,6 +44,7 @@ use crate::features::af_cli::cli::{
     resolve_project_autonomy_for_af_start, role_scope_exec_argv, start_provider_from_argv,
     with_exec_args, with_host_arg, worker_pin_from_start_body,
 };
+use crate::features::af_cli::compositions::find_project;
 use crate::features::af_cli::delegation::parse_af_start_output;
 use crate::features::af_cli::grade_d_model_preset::is_class_b_off;
 use crate::providers::drivers::ProviderCli;
@@ -53,8 +56,7 @@ use crate::routes_batch1::run_db;
 use crate::routes_batch3::Batch3State;
 use crate::routes_batch3::sessions_inbox_orch::deliver_user_message_to_session;
 use crate::swarm_scope_core::{
-    CandidateSliceScope, DEFAULT_STERILE_GIT_TIMEOUT, detect_worktree_dirty_paths_with_timeout,
-    resolve_fork_point_with_timeout, resolve_head_oid_with_timeout,
+    CandidateSliceScope, DEFAULT_STERILE_GIT_TIMEOUT, resolve_head_oid_with_timeout,
 };
 
 const UNATTRIBUTED_PROVIDER: &str = "unattributed";
@@ -647,15 +649,14 @@ fn lookup_card<'a>(board: &'a BoardSnapshot, project_id: &str, id: &str) -> Card
     CardLookup::Missing
 }
 
-fn diff_summary_lines(project_root: &Path, worktree: &Path) -> Result<Vec<String>, String> {
+pub(super) fn diff_summary_lines(
+    project_root: &Path,
+    worktree: &Path,
+    started_at: Option<&str>,
+) -> Result<Vec<String>, String> {
     let head = resolve_head_oid_with_timeout(project_root, DEFAULT_STERILE_GIT_TIMEOUT)
         .map_err(|err| err.to_string())?;
-    let fork = resolve_fork_point_with_timeout(worktree, &head, DEFAULT_STERILE_GIT_TIMEOUT)
-        .map_err(|err| err.to_string())?;
-    let dirty =
-        detect_worktree_dirty_paths_with_timeout(worktree, &fork, DEFAULT_STERILE_GIT_TIMEOUT)
-            .map_err(|err| err.to_string())?
-            .without_harness_runtime_paths();
+    let dirty = scan_run_changes(worktree, started_at, &head, None)?;
     let mut lines = vec![format!(
         "- {WORKER_DIGEST_LABEL} changed paths: {} committed, {} uncommitted, {} total",
         dirty.committed.len(),
@@ -833,6 +834,7 @@ impl DeskPmBackend {
         let excluded = BTreeSet::new();
         let status = match compute_project_scope_status_for_board(
             &self.db,
+            &self.data_dir,
             &self.project_id,
             project_root,
             board.as_ref(),
@@ -887,6 +889,12 @@ impl DeskPmBackend {
     }
 
     async fn collect_status(&self, query: PmStatusQuery) -> Result<Vec<PmStatusRow>, PmToolError> {
+        if pm_workflow::is_list_filter(query.filter.as_deref()) {
+            let project = find_project(&self.db, &self.data_dir, &self.project_id)
+                .await
+                .map_err(db_error)?;
+            return pm_workflow::rows(&self.data_dir, &project, query.card.as_deref()).await;
+        }
         let project_root = self.project_root().await?;
         let mut rows = self.fleet_rows();
         rows.extend(self.scope_rows(&project_root).await);
@@ -963,7 +971,16 @@ impl DeskPmBackend {
             if let Some(worktree) = run.worktree.as_deref().filter(|w| !w.is_empty()) {
                 let root = project_root.clone();
                 let tree = PathBuf::from(worktree);
-                match tokio::task::spawn_blocking(move || diff_summary_lines(&root, &tree)).await {
+                let started_at =
+                    run_start_commits(&self.data_dir, vec![(root.clone(), run.run.clone())])
+                        .await
+                        .into_values()
+                        .next();
+                match tokio::task::spawn_blocking(move || {
+                    diff_summary_lines(&root, &tree, started_at.as_deref())
+                })
+                .await
+                {
                     Ok(Ok(diff)) => lines.extend(diff),
                     Ok(Err(reason)) => {
                         lines.push(format!(
@@ -1032,6 +1049,7 @@ impl DeskPmBackend {
         let board = self.read_board(&root).await.ok();
         let scope_measure = compute_project_scope_status_for_board(
             &self.db,
+            &self.data_dir,
             &self.project_id,
             &root,
             board.as_ref(),
@@ -1410,6 +1428,7 @@ impl DeskPmBackend {
         let board = self.read_board(&root).await.ok();
         let scope_measure = compute_project_scope_status_for_board(
             &self.db,
+            &self.data_dir,
             &self.project_id,
             &root,
             board.as_ref(),
@@ -1584,6 +1603,7 @@ impl DeskPmBackend {
         }
         let scope_measure = compute_project_scope_status_for_board(
             &self.db,
+            &self.data_dir,
             &self.project_id,
             &root,
             board.as_ref(),
@@ -1707,6 +1727,7 @@ impl DeskPmBackend {
         };
         let scope_measure = compute_project_scope_status_for_board(
             &self.db,
+            &self.data_dir,
             &self.project_id,
             &root,
             board.as_ref(),
@@ -1910,6 +1931,7 @@ impl DeskPmBackend {
         }
         let scope_measure = compute_project_scope_status_for_board(
             &self.db,
+            &self.data_dir,
             &self.project_id,
             &root,
             Some(&board),
@@ -2125,7 +2147,7 @@ impl DeskPmBackend {
             .await
             .map_err(db_error)?;
         let id = slice.slice_id.clone();
-        match self.start_pinned_slice(slice, task).await {
+        match self.start_pinned_slice(slice, task, None).await {
             Ok(run) => run_db(&self.db, move |db| {
                 db.record_pm_swarm_slice_run(&id, &run.run_id)
             })
@@ -2146,10 +2168,11 @@ impl DeskPmBackend {
         &self,
         slice: &PmSwarmSlice,
         prompt: &str,
+        composition: Option<&str>,
     ) -> Result<PmStartedRun, PmToolError> {
         let project_root = self.project_root().await?;
         let cwd = resolve_af_project_cwd(&self.data_dir, &slice.project_id).unwrap_or(project_root);
-        let body = json!({
+        let mut body = json!({
             "requestId": af_request_id_for_slice(slice),
             "origin": format!("card:{}", slice.slice_id),
             "provider": slice.pinned_provider,
@@ -2157,6 +2180,7 @@ impl DeskPmBackend {
             "model": slice.pinned_model,
             "effort": slice.pinned_effort,
         });
+        pm_workflow::add_to_start_body(&mut body, composition);
         let (argv, _) = match build_af_op_argv("start", &body) {
             Ok(Some(pair)) => pair,
             Ok(None) => {
@@ -2167,6 +2191,15 @@ impl DeskPmBackend {
             }
             Err((code, message)) => return Err(PmToolError::new(code, message)),
         };
+        let worker_model = crate::policy_shadow::extract_explicit_worker_model(&argv);
+        let argv = pm_workflow::with_step_models(
+            &self.data_dir,
+            &cwd,
+            composition,
+            &slice.pinned_provider,
+            argv,
+        )
+        .await?;
         let Some(host_id) = desk_host_id(&self.data_dir, &cwd, None).await else {
             return Err(PmToolError::new(
                 "host_id_unavailable",
@@ -2189,7 +2222,7 @@ impl DeskPmBackend {
         let pm_explicit_provider =
             crate::policy_shadow::extract_explicit_flag_value(&argv, "--provider")
                 .map(ToString::to_string);
-        let pm_explicit_model = crate::policy_shadow::extract_explicit_worker_model(&argv);
+        let pm_explicit_model = worker_model.clone();
         run_db(&self.db, move |db| {
             if let Err(reason) = crate::policy_shadow::enforce_af_start_policy(
                 crate::policy_shadow::AfStartPolicyParams {
@@ -2217,7 +2250,7 @@ impl DeskPmBackend {
         let shadow_explicit_provider =
             crate::policy_shadow::extract_explicit_flag_value(&argv, "--provider")
                 .map(ToString::to_string);
-        let shadow_explicit_model = crate::policy_shadow::extract_explicit_worker_model(&argv);
+        let shadow_explicit_model = worker_model;
         crate::policy_shadow::spawn_shadow_task("af_start_pm_slice", move || {
             let _ = crate::policy_shadow::evaluate_af_start_site_shadow(
                 crate::policy_shadow::AfStartShadowParams {
@@ -2468,7 +2501,21 @@ impl PmMcpBackend for DeskPmBackend {
                 .await
                 .map_err(db_error)?
                 .ok_or_else(|| PmToolError::new("slice_not_found", "Claimed slice is missing"))?;
-            self.start_pinned_slice(&slice, &run.prompt).await
+            self.start_pinned_slice(&slice, &run.prompt, run.composition.as_deref())
+                .await
+        })
+    }
+
+    fn start_workflow_check(
+        &self,
+        composition: String,
+        worker_provider: String,
+    ) -> BoxBackendFuture<'_, Result<(), PmToolError>> {
+        Box::pin(async move {
+            let project = find_project(&self.db, &self.data_dir, &self.project_id)
+                .await
+                .map_err(db_error)?;
+            pm_workflow::check(&self.data_dir, &project, &composition, &worker_provider).await
         })
     }
 
@@ -2783,7 +2830,7 @@ pub async fn start_pm_turn_mcp(
         }
     }
     .ok()?;
-    if provider == SupportedProvider::Claude {
+    if provider.skill_transport() == crate::providers::SkillTransport::StdioConfig {
         let dir = crate::workspace_isolation::ensure_isolated_mcp_tmp_dir().ok()?;
         handle.write_claude_mcp_config(&dir).ok()?;
     }
@@ -2900,8 +2947,10 @@ impl RoleScopeExec {
         )?;
         let mut wrapped_cli = cli.clone();
         wrapped_cli.binary = self.af_bin.clone();
+        let prefix = args.len() - spawn.args.len();
         let mut wrapped_spawn = spawn.clone();
         wrapped_spawn.args = args;
+        wrapped_spawn.settings_at = spawn.settings_at.map(|at| at + prefix);
         Some((
             wrapped_cli,
             TurnTransport::OneShotCli {
@@ -2981,6 +3030,48 @@ mod tests {
         assert!(RoleScopeExec::for_session(false, &dir, "pm", Some("p"), provider).is_none());
         assert!(RoleScopeExec::for_session(true, &dir, "worker", Some("p"), provider).is_none());
         assert!(RoleScopeExec::for_session(true, &dir, "pm", None, provider).is_none());
+    }
+
+    #[test]
+    fn role_scope_wrap_keeps_the_turn_input() {
+        let scope = RoleScopeExec {
+            af_bin: PathBuf::from("/bin/af"),
+            provider_bin: PathBuf::from("/bin/claude"),
+            role: ScopeExecRole::Pm,
+            project: "proj-1".to_string(),
+        };
+        let cli = ProviderCli {
+            binary: PathBuf::from("/bin/claude"),
+            path: String::new(),
+            cwd: std::env::temp_dir(),
+            sandbox_host: crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext::default(),
+            clear_inherited_env: false,
+            test_exec_env: None,
+        };
+        let transport = TurnTransport::OneShotCli {
+            spawn: crate::providers::ProcessSpec {
+                input: Some("  task\n".to_string()),
+                args: ["-p", "--settings", "{}"].map(str::to_string).to_vec(),
+                env: BTreeMap::new(),
+                env_remove: Vec::new(),
+                login_guard: Default::default(),
+                settings_at: Some(2),
+            },
+            dialect: crate::providers::StreamDialect::ClaudeStreamJson,
+            startup_timeout: crate::providers::StartupTimeout::Standard,
+            interactive_control: None,
+        };
+        let Some((wrapped_cli, TurnTransport::OneShotCli { spawn, .. })) =
+            scope.wrap(&cli, &transport)
+        else {
+            panic!("wrapped one-shot transport");
+        };
+        assert_eq!(wrapped_cli.binary, PathBuf::from("/bin/af"));
+        assert_eq!(spawn.input.as_deref(), Some("  task\n"));
+        assert_eq!(
+            spawn.settings_at.map(|at| spawn.args[at].as_str()),
+            Some("{}")
+        );
     }
 
     #[test]

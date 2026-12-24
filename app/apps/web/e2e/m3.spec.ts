@@ -79,11 +79,21 @@ test("a template added on a project runs now on a supported provider stub and sh
   writeFileSync(calls, "");
   const server = await startE2eServer({
     legacyFixture: true,
-    env: (base, baseEnv) => {
+    env: (base, serverEnv) => {
+      const { AFDESK_DISABLE_LIVE_MODEL_DISCOVERY: _, ...baseEnv } = serverEnv;
       const bin = join(base, "m3-provider-stub");
       writeFileSync(
         bin,
         `#!/bin/sh
+if [ "$1" = app-server ]; then
+  while IFS= read -r line; do
+    case "$line" in
+      *'"method":"initialize"'*) echo '{"id":1,"result":{}}' ;;
+      *'"method":"model/list"'*) echo '{"id":2,"result":{"data":[{"model":"gpt-5.4","displayName":"GPT-5.4"},{"model":"gpt-5.5","displayName":"GPT-5.5","isDefault":true}]}}'; exit 0 ;;
+    esac
+  done
+  exit 0
+fi
 printf 'ARGS:%s\\n' "$*" >> '${calls.replaceAll("'", "'\\''")}'
 while [ "$#" -gt 0 ] && [ "$1" != exec ]; do shift; done
 if [ "$#" -gt 0 ]; then
@@ -101,7 +111,7 @@ fi
 `,
         { mode: 0o755 },
       );
-      return { ...baseEnv, AFDESK_TEST_PROVIDER_BIN: bin };
+      return { ...baseEnv, AFDESK_TEST_PROVIDER_BIN: bin, AFDESK_TEST_DISCOVERY_BIN_CODEX: bin };
     },
   });
 
@@ -122,16 +132,23 @@ fi
     });
     const project = created.project.id;
 
-    const snap = await req<{
-      runner: {
-        providers: Array<{
-          id: string;
-          displayName: string;
-          models: Array<{ id: string; label: string }>;
-        }>;
-      };
-    }>("GET", "/snapshot");
-    const codex = snap.runner.providers.find((p) => p.id === "codex");
+    const codexProvider = async () => {
+      const snap = await req<{
+        runner: {
+          providers: Array<{
+            id: string;
+            displayName: string;
+            models: Array<{ id: string; label: string }>;
+            capabilities: { discoveryStatus: string };
+          }>;
+        };
+      }>("GET", "/snapshot");
+      return snap.runner.providers.find((p) => p.id === "codex");
+    };
+    await expect
+      .poll(async () => (await codexProvider())?.capabilities.discoveryStatus, { timeout: 20_000 })
+      .toBe("live");
+    const codex = await codexProvider();
     const targetModel = codex?.models[0];
     if (!codex || !targetModel) {
       throw new Error("codex provider with models is required for m3 E2E");

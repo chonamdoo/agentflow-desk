@@ -1,5 +1,7 @@
 package com.agentflow.mobile.data.repository
 
+import com.agentflow.mobile.core.model.BotDashboardDecisionDraft
+import com.agentflow.mobile.core.model.BotDashboardEvidence
 import com.agentflow.mobile.core.model.BotDashboardMilestoneDraft
 import com.agentflow.mobile.core.model.BotMemoryDraft
 import com.agentflow.mobile.core.model.HostProfile
@@ -58,11 +60,12 @@ class AndroidParityRepositoriesTest {
                     .setResponseCode(403)
                     .setBody("""{"error":{"code":"owner_approval_required","message":"desktop only"}}"""),
             )
-            val res = h.botRepo.updateTone(h.host, "b1", "tone.md", "hi")
+            val res = h.botRepo.updateTone(h.host, "bot 1", "tone.md", "hi")
             assertTrue(res.isFailure)
             val err = res.exceptionOrNull() as ParityFailureException
             assertEquals("owner_approval_required", err.code)
             assertEquals(403, err.httpStatus)
+            assertEquals("/api/bots/bot%201/tone", server.takeRequest().path)
 
             server.enqueue(
                 MockResponse()
@@ -225,6 +228,46 @@ class AndroidParityRepositoriesTest {
             assertTrue(confirmed.isSuccess)
             assertEquals("sha123", confirmed.getOrThrow().confirmed.layoutSha256)
             assertEquals(1L, confirmed.getOrThrow().confirmedVersion)
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun decisionUpdateSendsEvidenceLinksBack() = runTest {
+        val server = MockWebServer()
+        server.start()
+        try {
+            val h = Harness(server)
+            server.enqueue(
+                MockResponse().setResponseCode(200).setBody(
+                    """
+                    {"botId":"b1","decisionItems":[{"itemId":"d1","title":"t","reason":"","status":"resolved",
+                      "evidenceLinks":[{"kind":"bot_message","targetId":"m1","label":"l","verified":false}],
+                      "updatedAt":2}]}
+                    """.trimIndent(),
+                ),
+            )
+            val saved = h.botRepo.updateDecisions(
+                h.host,
+                "b1",
+                listOf(
+                    BotDashboardDecisionDraft(
+                        itemId = "d1",
+                        title = "t",
+                        status = "resolved",
+                        evidenceLinks = listOf(BotDashboardEvidence("bot_message", "m1", "l", true)),
+                    ),
+                ),
+            )
+            assertEquals("resolved", saved.getOrThrow().single().status)
+            val request = server.takeRequest()
+            assertEquals("/api/bots/b1/dashboard/decisions", request.path)
+            assertEquals(
+                """{"decisionItems":[{"itemId":"d1","title":"t","status":"resolved",""" +
+                    """"evidenceLinks":[{"kind":"bot_message","targetId":"m1","label":"l"}]}]}""",
+                request.body.readUtf8(),
+            )
         } finally {
             server.shutdown()
         }

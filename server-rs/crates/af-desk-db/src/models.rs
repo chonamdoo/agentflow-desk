@@ -238,6 +238,15 @@ pub struct SessionRecord {
 
 pub const AF_SESSION_ID_PREFIX: &str = "af:";
 
+pub fn is_read_only_chat(forked_from: Option<&Value>) -> bool {
+    matches!(
+        forked_from
+            .and_then(|origin| origin.get("kind"))
+            .and_then(Value::as_str),
+        Some("review" | "side_chat")
+    )
+}
+
 impl SessionRecord {
     pub fn wire_role(&self) -> Option<SessionWireRole> {
         classify_session_wire_role(&self.role)
@@ -297,6 +306,16 @@ pub struct TranscriptPage {
     pub threads: Vec<ThreadRecord>,
     pub turns: Vec<TurnRecord>,
     pub items: Vec<ItemRecord>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionDetail {
+    pub session: SessionRecord,
+    pub threads: Vec<ThreadRecord>,
+    pub turns: Vec<TurnRecord>,
+    pub items: Vec<ItemRecord>,
+    pub queued_messages: Vec<QueuedMessageRecord>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -2067,3 +2067,518 @@ async fn device_query_still_rejects_changed_support_after_discovery() {
     s.shutdown().await;
     fs::remove_dir_all(root).unwrap();
 }
+
+const INSERT: &str = "/api/personal-connections/device/insert";
+const OTHER_BOT: &str = "bot-neighbor";
+const BOT_CLI: &str = r##"#!/usr/bin/python3
+import json, os, sys
+
+ARGS = sys.argv[1:]
+
+
+def record(text):
+    with open("__CALLS__", "a") as log:
+        log.write(json.dumps({"args": ARGS, "text": text,
+                              "memoryOff": os.environ.get("CLAUDE_CODE_DISABLE_AUTO_MEMORY")}) + "\n")
+
+
+def emit(value):
+    print(json.dumps(value), flush=True)
+
+
+if "--version" in ARGS:
+    print("2.1.300 (Claude Code)")
+elif "acp" in ARGS:
+    for raw in sys.stdin:
+        message = json.loads(raw)
+        method, mid = message.get("method"), message.get("id")
+        if mid is None or method is None:
+            continue
+        result = {}
+        if method == "initialize":
+            result = {"protocolVersion": 1, "agentCapabilities": {
+                "loadSession": True, "sessionCapabilities": {"resume": {}, "close": {}}}}
+        elif method in ("session/new", "session/resume", "session/load"):
+            result = {"sessionId": "acp-1"}
+        elif method == "session/prompt":
+            record(json.dumps(message["params"]["prompt"], ensure_ascii=False))
+            emit({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "acp-1", "update": {
+                "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "answer"}}}})
+            result = {"stopReason": "end_turn"}
+        emit({"jsonrpc": "2.0", "id": mid, "result": result})
+        if method == "session/close":
+            break
+elif "exec" in ARGS:
+    record(" ".join(ARGS) + (sys.stdin.read() if ARGS[-1] == "-" else ""))
+    emit({"type": "thread.started", "thread_id": "thread-1"})
+    emit({"type": "item.completed", "item": {"id": "m1", "type": "agent_message", "text": "answer"}})
+    emit({"type": "turn.completed", "usage": {"input_tokens": 1, "cached_input_tokens": 0, "output_tokens": 1}})
+elif "-p" in ARGS or "--print" in ARGS:
+    record(" ".join(ARGS) + sys.stdin.read())
+    emit({"type": "result", "subtype": "success", "is_error": False, "result": "answer", "session_id": "s-1"})
+"##;
+
+struct InsertFx {
+    server: RunningServer,
+    root: std::path::PathBuf,
+    phone: PairedDevice,
+    version: i64,
+}
+
+impl InsertFx {
+    async fn start(tag: &str, harness: &str) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        let root = temp_root(tag);
+        let (server, _, _) = spawn_test_server(&root, Arc::new(InMemoryKeyStore::new())).await;
+        let cli = root.join("bot-cli");
+        let script = BOT_CLI.replace("__CALLS__", &root.join("calls").display().to_string());
+        fs::write(&cli, script).unwrap();
+        fs::set_permissions(&cli, fs::Permissions::from_mode(0o755)).unwrap();
+        server.set_test_provider_bin(Some(cli));
+        let db = server.state().db.clone().unwrap();
+        for bot in [BOT_ID, OTHER_BOT] {
+            db.create_bot(&json!({
+                "botId": bot,
+                "slug": bot,
+                "displayName": bot,
+                "agentHarness": harness,
+                "writeMode": "workspace_write",
+                "subagentConfig": {"mode": "off"}
+            }))
+            .unwrap();
+        }
+        let phone = pair_device(&server, "mobile:standard", "Phone").await;
+        let kinds = ["calendar_busy", "contact_selected"];
+        assert_eq!(
+            set_presence(&server, &phone, true, &kinds).await.0,
+            StatusCode::OK
+        );
+        let mut version = 0;
+        for kind in kinds {
+            let (st, allowed) = set_permission(&server, &phone.id, CONV_ID, kind, true).await;
+            assert_eq!(st, StatusCode::OK, "{allowed}");
+            version = allowed["permissionVersion"].as_i64().unwrap();
+        }
+        Self {
+            server,
+            root,
+            phone,
+            version,
+        }
+    }
+
+    async fn ask(&self, request_id: &str, kind: &str, scope: Value, payload: Value) -> Value {
+        let query = json!({
+            "requestId": request_id,
+            "deviceId": self.phone.id,
+            "botId": BOT_ID,
+            "conversationId": CONV_ID,
+            "queryKind": kind,
+            "scope": scope,
+            "timeoutMs": 10000,
+        });
+        let response = json!({
+            "requestId": request_id,
+            "deviceId": self.phone.id,
+            "permissionVersion": self.version,
+            "decision": "accepted",
+            "payload": payload,
+        });
+        let (asked, ()) = tokio::join!(
+            req(&self.server, Method::POST, QUERY, TOKEN, Some(query)),
+            async {
+                wait_for_pending(&self.server, &self.phone, request_id).await;
+                let (st, body) = req(
+                    &self.server,
+                    Method::POST,
+                    RESPOND,
+                    &self.phone.token,
+                    Some(response),
+                )
+                .await;
+                assert_eq!(st, StatusCode::OK, "{body}");
+            }
+        );
+        assert_eq!(asked.0, StatusCode::OK, "{}", asked.1);
+        json!({
+            "requestId": request_id,
+            "deviceId": self.phone.id,
+            "botId": BOT_ID,
+            "conversationId": CONV_ID,
+            "queryKind": kind,
+            "permissionVersion": self.version,
+            "payload": asked.1["result"],
+        })
+    }
+
+    async fn ask_calendar(&self, request_id: &str) -> Value {
+        let busy = json!([{"start": "2026-12-20T01:00:00Z", "end": "2026-12-20T02:00:00Z"}]);
+        self.ask(
+            request_id,
+            "calendar_busy",
+            calendar_scope(),
+            json!({ "busy": busy }),
+        )
+        .await
+    }
+
+    async fn insert(&self, body: &Value) -> (StatusCode, Value) {
+        req(
+            &self.server,
+            Method::POST,
+            INSERT,
+            TOKEN,
+            Some(body.clone()),
+        )
+        .await
+    }
+
+    async fn expect_refused(&self, body: &Value, status: StatusCode, code: &str) {
+        let (st, refused) = self.insert(body).await;
+        assert_eq!(st, status, "{body}: {refused}");
+        assert_eq!(refused["error"]["code"], code, "{body}: {refused}");
+    }
+
+    fn messages(&self, bot: &str) -> Vec<Value> {
+        let db = self.server.state().db.clone().unwrap();
+        db.list_bot_chat_messages(bot, None).unwrap()
+    }
+
+    fn calls(&self) -> Vec<Value> {
+        fs::read_to_string(self.root.join("calls"))
+            .unwrap_or_default()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    async fn wait_for_answer(&self, bot: &str) {
+        for _ in 0..800 {
+            if self
+                .messages(bot)
+                .last()
+                .is_some_and(|m| m["content"] == "answer")
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("no answer from {bot}: {:?}", self.messages(bot));
+    }
+
+    async fn stop(self) {
+        self.server.shutdown().await;
+        fs::remove_dir_all(self.root).unwrap();
+    }
+}
+
+fn blocks_cli_memory(call: &Value) -> bool {
+    let args = call["args"].as_array().unwrap();
+    let denied = args
+        .iter()
+        .position(|arg| arg == "--disallowedTools")
+        .and_then(|at| args[at + 1].as_str())
+        .unwrap_or_default();
+    call["memoryOff"] == "1"
+        && ["Read", "Edit", "Write"].iter().all(|tool| {
+            denied
+                .split(',')
+                .any(|rule| rule.starts_with(tool) && rule.ends_with("/projects/**)"))
+        })
+}
+
+#[tokio::test]
+async fn a_phone_answer_enters_the_chat_once_and_only_when_the_owner_inserts_it() {
+    for (harness, saves_by_itself) in [("claude", true), ("codex", false)] {
+        let fx = InsertFx::start("device-insert", harness).await;
+        let answer = fx.ask_calendar("req-insert-1").await;
+        assert_eq!(fx.messages(BOT_ID), Vec::<Value>::new(), "{harness}");
+        assert_eq!(fx.calls(), Vec::<Value>::new(), "{harness}");
+
+        let (st, inserted) = fx.insert(&answer).await;
+        assert_eq!(st, StatusCode::CREATED, "{harness}: {inserted}");
+        fx.wait_for_answer(BOT_ID).await;
+        let shown = "2026-12-20 10:00 ~ 11:00";
+        let messages = fx.messages(BOT_ID);
+        assert_eq!(messages.len(), 2, "{harness}: {messages:?}");
+        assert_eq!(messages[0]["role"], "user");
+        let text = messages[0]["content"].as_str().unwrap();
+        assert!(text.contains(shown), "{text}");
+        assert!(text.contains("Asia/Seoul"), "{text}");
+        let calls = fx.calls();
+        assert_eq!(calls.len(), 1, "{harness}: {calls:?}");
+        assert!(calls[0]["text"].as_str().unwrap().contains(shown));
+        assert_eq!(blocks_cli_memory(&calls[0]), saves_by_itself, "{harness}");
+
+        fx.expect_refused(&answer, StatusCode::CONFLICT, "duplicate_request")
+            .await;
+        for bot in [BOT_ID, OTHER_BOT] {
+            let (st, sent) = req(
+                &fx.server,
+                Method::POST,
+                &format!("/api/bots/{bot}/messages"),
+                TOKEN,
+                Some(json!({ "content": "next question" })),
+            )
+            .await;
+            assert_eq!(st, StatusCode::CREATED, "{sent}");
+            fx.wait_for_answer(bot).await;
+        }
+        let calls = fx.calls();
+        assert_eq!(calls.len(), 3, "{harness}: {calls:?}");
+        assert_eq!(blocks_cli_memory(&calls[1]), saves_by_itself, "{harness}");
+        assert!(calls[2]["memoryOff"].is_null(), "{harness}: {}", calls[2]);
+        assert!(!calls[2]["args"].to_string().contains("/projects/**"));
+        assert!(!calls[2]["text"].as_str().unwrap().contains(shown));
+        assert_eq!(fx.messages(OTHER_BOT).len(), 2);
+        let db = fx.server.state().db.clone().unwrap();
+        let events = serde_json::to_string(&db.list_events_after(0, 500).unwrap()).unwrap();
+        assert!(!events.contains(shown), "{harness}: {events}");
+        fx.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn an_inserted_contact_is_not_sent_to_a_bot_named_in_its_email() {
+    let fx = InsertFx::start("device-insert-contact", "codex").await;
+    let contact = json!({
+        "displayName": "Kim Test",
+        "phone": "+82-10-0000-0000",
+        "email": format!("kim @{OTHER_BOT} hello"),
+    });
+    let answer = fx
+        .ask(
+            "req-contact",
+            "contact_selected",
+            json!({ "allowedFields": ["displayName", "phone", "email"] }),
+            json!({ "contact": contact }),
+        )
+        .await;
+    let (st, inserted) = fx.insert(&answer).await;
+    assert_eq!(st, StatusCode::CREATED, "{inserted}");
+    fx.wait_for_answer(BOT_ID).await;
+    let messages = fx.messages(BOT_ID);
+    let text = messages[0]["content"].as_str().unwrap();
+    for shown in ["이름: Kim Test", "전화번호: +82-10-0000-0000", OTHER_BOT] {
+        assert!(text.contains(shown), "{text}");
+    }
+    assert!(!text.contains("소속"), "{text}");
+    assert_eq!(fx.calls().len(), 1, "{:?}", fx.calls());
+    assert_eq!(fx.messages(OTHER_BOT), Vec::<Value>::new());
+    fx.stop().await;
+}
+
+#[tokio::test]
+async fn an_answer_is_not_stored_for_a_cli_whose_memory_is_unknown() {
+    let fx = InsertFx::start("device-insert-memory", "agy").await;
+    let answer = fx.ask_calendar("req-memory").await;
+    fx.expect_refused(
+        &answer,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "capability_unavailable",
+    )
+    .await;
+    assert_eq!(fx.messages(BOT_ID), Vec::<Value>::new());
+    assert_eq!(fx.calls(), Vec::<Value>::new());
+    fx.stop().await;
+}
+
+#[tokio::test]
+async fn an_answer_waits_until_its_bot_can_run_and_no_message_can_pose_as_one() {
+    let fx = InsertFx::start("device-insert-waits", "codex").await;
+    let answer = fx.ask_calendar("req-waits").await;
+    for id in ["device-insert:req-waits", " device-insert:req-waits"] {
+        let (st, refused) = req(
+            &fx.server,
+            Method::POST,
+            &format!("/api/bots/{BOT_ID}/messages"),
+            &fx.phone.token,
+            Some(json!({ "content": "x", "clientMessageId": id })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{refused}");
+        assert_eq!(refused["error"]["code"], "invalid_client_message_id");
+    }
+    let switch = |disabled: Value| {
+        req(
+            &fx.server,
+            Method::PATCH,
+            "/api/settings",
+            TOKEN,
+            Some(json!({ "providers": { "disabled": disabled } })),
+        )
+    };
+    let (st, off) = switch(json!(["codex"])).await;
+    assert_eq!(st, StatusCode::OK, "{off}");
+    fx.expect_refused(&answer, StatusCode::CONFLICT, "provider_disabled")
+        .await;
+    assert_eq!(fx.messages(BOT_ID), Vec::<Value>::new());
+
+    let (st, on) = switch(json!([])).await;
+    assert_eq!(st, StatusCode::OK, "{on}");
+    let (st, inserted) = fx.insert(&answer).await;
+    assert_eq!(st, StatusCode::CREATED, "{inserted}");
+    fx.wait_for_answer(BOT_ID).await;
+    assert_eq!(fx.messages(BOT_ID).len(), 2);
+    assert_eq!(fx.calls().len(), 1, "{:?}", fx.calls());
+    fx.stop().await;
+}
+
+#[tokio::test]
+async fn refused_inserts_store_nothing_and_run_no_bot() {
+    let fx = InsertFx::start("device-insert-refused", "codex").await;
+    let answer = fx.ask_calendar("req-refused").await;
+    let with = |field: &str, value: Value| {
+        let mut body = answer.clone();
+        body[field] = value;
+        body
+    };
+    let project = fx.root.join("project-a");
+    fs::create_dir_all(&project).unwrap();
+    let (st, made) = req(
+        &fx.server,
+        Method::POST,
+        "/api/projects",
+        TOKEN,
+        Some(json!({ "name": "A", "path": project })),
+    )
+    .await;
+    assert!(st.is_success(), "{made}");
+    let project_id = made["project"]["id"]
+        .as_str()
+        .or_else(|| made["id"].as_str())
+        .unwrap()
+        .to_string();
+    let (st, issued) = req(
+        &fx.server,
+        Method::POST,
+        "/api/network/mobile-pair",
+        TOKEN,
+        Some(json!({
+            "scope": "mobile:standard", "allowLoopback": true, "projectIds": [project_id]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{issued}");
+    let (st, limited) = req(
+        &fx.server,
+        Method::POST,
+        "/api/auth/pair/exchange",
+        "",
+        Some(
+            json!({ "code": issued["code"], "deviceName": "Limited", "scope": "mobile:standard" }),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{limited}");
+    let readonly = pair_device(&fx.server, "mobile:readonly", "Viewer").await;
+    let limited_token = limited["sessionToken"].as_str().unwrap();
+    for (token, code) in [
+        (fx.phone.token.as_str(), "owner_required"),
+        (limited_token, "owner_required"),
+        (readonly.token.as_str(), "forbidden"),
+    ] {
+        let (st, refused) = req(
+            &fx.server,
+            Method::POST,
+            INSERT,
+            token,
+            Some(answer.clone()),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{refused}");
+        assert_eq!(refused["error"]["code"], code, "{refused}");
+    }
+
+    let denied = "personal_device_query_denied";
+    for body in [
+        with("deviceId", json!(readonly.id)),
+        with("botId", json!(OTHER_BOT)),
+        with("conversationId", json!("conv-elsewhere")),
+        with("conversationId", json!("room-group-1")),
+        with("queryKind", json!("contact_selected")),
+    ] {
+        fx.expect_refused(&body, StatusCode::FORBIDDEN, denied)
+            .await;
+    }
+    for body in [
+        with("permissionVersion", json!(fx.version - 1)),
+        with("requestId", json!("req-never-asked")),
+    ] {
+        fx.expect_refused(&body, StatusCode::CONFLICT, "permission_changed")
+            .await;
+    }
+    let slot = |start: &str, end: &str| json!({ "start": start, "end": end });
+    for payload in [
+        json!({ "timeZone": "UTC", "busy": [] }),
+        json!({ "timeZone": "Asia/Seoul", "busy": [], "title": "extra" }),
+        json!({
+            "timeZone": "Asia/Seoul",
+            "busy": [slot("2026-12-25T01:00:00Z", "2026-12-25T02:00:00Z")]
+        }),
+        json!({ "contact": { "displayName": "Someone" } }),
+        json!("free text"),
+    ] {
+        fx.expect_refused(
+            &with("payload", payload),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_device_payload",
+        )
+        .await;
+    }
+    fx.expect_refused(
+        &with("roomId", json!("room-group-1")),
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "invalid_input",
+    )
+    .await;
+
+    let (st, off) = set_permission(&fx.server, &fx.phone.id, CONV_ID, "calendar_busy", false).await;
+    assert_eq!(st, StatusCode::OK, "{off}");
+    fx.expect_refused(&answer, StatusCode::FORBIDDEN, denied)
+        .await;
+    let (st, on) = set_permission(&fx.server, &fx.phone.id, CONV_ID, "calendar_busy", true).await;
+    assert_eq!(st, StatusCode::OK, "{on}");
+    fx.expect_refused(&answer, StatusCode::CONFLICT, "permission_changed")
+        .await;
+    fx.expect_refused(
+        &with("permissionVersion", on["permissionVersion"].clone()),
+        StatusCode::CONFLICT,
+        "permission_changed",
+    )
+    .await;
+
+    for enabled in [true, false] {
+        let (st, stop) = req(
+            &fx.server,
+            Method::POST,
+            "/api/bots/estop",
+            TOKEN,
+            Some(json!({ "enabled": enabled })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{stop}");
+        let (st, refused) = fx.insert(&answer).await;
+        assert!(!st.is_success(), "{refused}");
+    }
+
+    let second = pair_device(&fx.server, "mobile:standard", "Second").await;
+    let (st, kept) = set_permission(&fx.server, &second.id, CONV_ID, "calendar_busy", true).await;
+    assert_eq!(st, StatusCode::OK, "{kept}");
+    let (st, removed) = req(
+        &fx.server,
+        Method::DELETE,
+        &format!("/api/network/devices/{}", fx.phone.id),
+        TOKEN,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{removed}");
+    fx.expect_refused(&answer, StatusCode::FORBIDDEN, denied)
+        .await;
+
+    assert_eq!(fx.messages(BOT_ID), Vec::<Value>::new());
+    assert_eq!(fx.messages(OTHER_BOT), Vec::<Value>::new());
+    assert_eq!(fx.calls(), Vec::<Value>::new());
+    fx.stop().await;
+}
