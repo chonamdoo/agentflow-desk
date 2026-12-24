@@ -160,6 +160,7 @@ import com.agentflow.mobile.domain.mvi.HomeReducer
 import com.agentflow.mobile.domain.mvi.HomeUiEffect
 import com.agentflow.mobile.domain.mvi.HomeUiIntent
 import com.agentflow.mobile.domain.mvi.HomeUiState
+import com.agentflow.mobile.domain.mvi.lastBeforeWaiting
 import com.agentflow.mobile.domain.mvi.InboxReducer
 import com.agentflow.mobile.domain.mvi.InboxUiEffect
 import com.agentflow.mobile.domain.mvi.InboxUiIntent
@@ -2448,6 +2449,10 @@ class GlobalHaltViewModel @Inject constructor(
         ).state
     }
 
+    private fun applyHaltAnswer(answer: EstopState) {
+        syncFromSnapshot(answer.copy(containmentGrade = answer.containmentGrade ?: mutableState.value.estop.containmentGrade))
+    }
+
     fun dispatchReset() {
         mutableState.value = GlobalHaltReducer.reduce(mutableState.value, GlobalHaltUiIntent.ResetReleaseFlow).state
     }
@@ -2463,7 +2468,7 @@ class GlobalHaltViewModel @Inject constructor(
         mutableState.value = GlobalHaltReducer.reduce(mutableState.value, GlobalHaltUiIntent.SubmitStarted).state
         viewModelScope.launch {
             toggleGlobalHalt.engage("mobile_global_estop")
-                .onSuccess { next -> syncFromSnapshot(next) }
+                .onSuccess(::applyHaltAnswer)
                 .onFailure { error ->
                     mutableState.value = GlobalHaltReducer.reduce(
                         mutableState.value,
@@ -2480,7 +2485,7 @@ class GlobalHaltViewModel @Inject constructor(
         mutableState.value = GlobalHaltReducer.reduce(current, GlobalHaltUiIntent.SubmitStarted).state
         viewModelScope.launch {
             toggleGlobalHalt.release(current.releaseStepOneConfirmed, "전체 정지 해제 (2단계)", "mobile_estop_release")
-                .onSuccess { next -> syncFromSnapshot(next) }
+                .onSuccess(::applyHaltAnswer)
                 .onFailure { error ->
                     mutableState.value = GlobalHaltReducer.reduce(
                         mutableState.value,
@@ -2889,7 +2894,7 @@ class BriefingViewModel internal constructor(
         val current = mutableState.value
         val targetSessionId = current.sessionId ?: sessionId ?: return
         val trimmedChoice = choiceText.trim()
-        val lastMessageId = current.messages.lastOrNull()?.id ?: return
+        val lastMessageId = current.messages.lastBeforeWaiting?.id ?: return
         if (trimmedChoice.isEmpty() || !current.canSubmitChoice) return
         val sendId = ++nextSendId
         activeSendId = sendId

@@ -147,4 +147,6 @@ interface Workspace {
     suspend fun archive(host: HostProfile, project: String, cursor: String?): Result<WorkspacePage<ProjectSessionSummary>>
     suspend fun vision(host: HostProfile, project: String): Result<String>
     suspend fun edit(host: HostProfile, change: WorkspaceEdit): Result<String>
+    suspend fun archiveSession(host: HostProfile, session: String): Result<SessionArchive> =
+        edit(host, WorkspaceEdit.Archive(session, restore = false)).map { SessionArchive(it, null) }
 }

@@ -31,7 +31,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -130,6 +129,7 @@ import com.agentflow.mobile.domain.mvi.HomeContentState
 import com.agentflow.mobile.domain.mvi.HomeUiState
 import com.agentflow.mobile.domain.mvi.RoomThreadReducer
 import com.agentflow.mobile.domain.mvi.StarterDraftApplyMode
+import com.agentflow.mobile.domain.mvi.lastBeforeWaiting
 import com.agentflow.mobile.domain.repository.RecentSessionLogin
 import com.agentflow.mobile.navigation.ProjectStart
 import com.agentflow.mobile.navigation.SettingsStart
@@ -433,7 +433,7 @@ fun BriefingScreen(
         }
 
         if (hasConversation && showFollowUps && writable && state.input.isEmpty() && !state.isSending && !state.isAwaitingReply &&
-            state.messages.lastOrNull()?.let { it.role == HomeChatRole.ASSISTANT && !it.isError } == true
+            state.messages.lastBeforeWaiting?.let { it.role == HomeChatRole.ASSISTANT && !it.isError } == true
         ) {
             val followUpFocus = remember { FocusRequester() }
             val followUpStarter = remember {
@@ -1641,10 +1641,11 @@ private fun HomeConversationStream(
                 )
             }
         }
-        itemsIndexed(
+        val answerId = messages.lastBeforeWaiting?.id
+        items(
             items = messages,
-            key = { _, message -> message.id },
-        ) { index, message ->
+            key = { message -> message.id },
+        ) { message ->
             when {
                 message.role == HomeChatRole.USER -> HomeUserBubble(text = message.text)
                 message.isError -> NoticeBox(
@@ -1662,7 +1663,7 @@ private fun HomeConversationStream(
                     message.genuiBlocks.forEach { block ->
                         SessionChoiceBlock(
                             block = block,
-                            onSubmit = if (index == messages.lastIndex && canSubmitChoice) onChoiceSelected else null,
+                            onSubmit = if (message.id == answerId && canSubmitChoice) onChoiceSelected else null,
                         )
                     }
                 }

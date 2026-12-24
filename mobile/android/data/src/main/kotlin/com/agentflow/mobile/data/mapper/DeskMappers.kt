@@ -988,6 +988,7 @@ object DeskMappers {
                         dto = run.review,
                         parallelReviewAvailable = parallelReviewAvailable,
                     ),
+                    stopReason = AttachStopReasonMapper.find(af, project.id, run.run),
                 )
             }
         }
@@ -1104,7 +1105,8 @@ object DeskMappers {
             )
         val seenIds = mutableSetOf<String>()
         val queuedTurnIds = dto.turns.filter { it.status.trim().equals("queued", ignoreCase = true) }.mapTo(mutableSetOf()) { it.id }
-        val waiting = if (session.isActiveTurn) MessageDelivery.QUEUED else MessageDelivery.HELD
+        val isAnswering = session.isActiveTurn && sessionDto.archivedAt.isNullOrBlank()
+        val waiting = if (isAnswering) MessageDelivery.QUEUED else MessageDelivery.HELD
         val messages = sortedItems
             .mapIndexedNotNull { index, item ->
                 mapSessionItem(item, waiting.takeIf { item.turnId in queuedTurnIds })?.let { mapped ->

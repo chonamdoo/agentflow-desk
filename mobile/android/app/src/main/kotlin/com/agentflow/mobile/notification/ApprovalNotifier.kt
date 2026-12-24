@@ -16,6 +16,7 @@ import com.agentflow.mobile.core.model.BotApprovalItem
 import com.agentflow.mobile.core.model.NotificationDeepLinkParser
 import com.agentflow.mobile.core.model.NotificationEntry
 import com.agentflow.mobile.core.model.NotificationProjection
+import com.agentflow.mobile.push.approvalAlertWording
 import dagger.hilt.android.qualifiers.ApplicationContext
 import java.util.Collections
 import javax.inject.Inject
@@ -36,7 +37,7 @@ class ApprovalNotifier @Inject constructor(
         deviceId: String? = null,
     ): Boolean {
         val posted = context.postNotificationIfPermitted(item.approvalId.hashCode()) {
-            ensureChannel(CHANNEL_ID, "승인 알림", "승인이 필요할 때만 보냅니다.")
+            ensureApprovalChannel()
             build(
                 channelId = CHANNEL_ID,
                 requestCode = item.approvalId.hashCode(),
@@ -141,17 +142,24 @@ class ApprovalNotifier @Inject constructor(
         deferredApprovalIds.clear()
     }
 
+    fun refreshChannelWording() {
+        val manager = context.getSystemService(NotificationManager::class.java)
+        if (manager.getNotificationChannel(CHANNEL_ID) != null) ensureApprovalChannel()
+    }
+
+    private fun ensureApprovalChannel() {
+        ensureChannel(CHANNEL_ID, "승인 알림", "${approvalAlertWording()}.")
+    }
+
     private fun ensureChannel(id: String, name: String, about: String) {
         if (Build.VERSION.SDK_INT >= 26) {
             val manager = context.getSystemService(NotificationManager::class.java)
-            if (manager.getNotificationChannel(id) == null) {
-                manager.createNotificationChannel(
-                    NotificationChannel(id, name, NotificationManager.IMPORTANCE_HIGH).apply {
-                        description = about
-                        lockscreenVisibility = NotificationCompat.VISIBILITY_PRIVATE
-                    },
-                )
-            }
+            manager.createNotificationChannel(
+                NotificationChannel(id, name, NotificationManager.IMPORTANCE_HIGH).apply {
+                    description = about
+                    lockscreenVisibility = NotificationCompat.VISIBILITY_PRIVATE
+                },
+            )
         }
     }
 

@@ -773,6 +773,12 @@ class HomeProjectStarterDPhaseATest {
             val opened = mutableListOf<String>()
             val requested = mutableListOf<String>()
             val quickRepo = object : TestQuickInstructionRepository {
+                override suspend fun send(
+                    sessionId: String?,
+                    text: String,
+                    selection: ChatModelOption?,
+                ): Result<HomeInstructionReceipt> = error("unexpected send")
+
                 override suspend fun resolveSession(): Result<ProjectSessionSummary> =
                     Result.success(ProjectSessionSummary("sess-home", "", "전체", "idle"))
 
@@ -838,6 +844,12 @@ class HomeProjectStarterDPhaseATest {
             val opened = mutableListOf<String>()
             val requested = mutableListOf<String>()
             val quickRepo = object : TestQuickInstructionRepository {
+                override suspend fun send(
+                    sessionId: String?,
+                    text: String,
+                    selection: ChatModelOption?,
+                ): Result<HomeInstructionReceipt> = error("unexpected send")
+
                 override suspend fun resolveSession(): Result<ProjectSessionSummary> =
                     Result.success(ProjectSessionSummary("sess-home", "", "전체", "idle"))
 

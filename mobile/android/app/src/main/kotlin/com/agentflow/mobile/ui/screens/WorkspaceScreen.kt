@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -40,6 +41,7 @@ import com.agentflow.mobile.core.designsystem.components.DsCard
 import com.agentflow.mobile.core.designsystem.components.FilterPill
 import com.agentflow.mobile.core.designsystem.components.AgentFlowModalBottomSheet
 import com.agentflow.mobile.core.designsystem.components.NoticeBox
+import com.agentflow.mobile.core.designsystem.components.NoticeTone
 import com.agentflow.mobile.core.designsystem.components.ScreenTitle
 import com.agentflow.mobile.core.designsystem.components.SectionLabel
 import com.agentflow.mobile.core.designsystem.components.SettingsRow
@@ -123,6 +125,7 @@ internal fun WorkspaceScreen(
     var archiveStep by remember(host.id) { mutableStateOf<ArchiveStep?>(null) }
     var reading by remember(host.id) { mutableStateOf<Any?>(null) }
     var revision by remember { mutableStateOf(0) }
+    var kept by remember(host.id, selected) { mutableStateOf<String?>(null) }
     var restored by remember(host.id) { mutableStateOf<ProjectSessionSummary?>(null) }
     val coroutine = rememberCoroutineScope()
     val project = snapshot.projects.find { it.projectId == selected }
@@ -149,6 +152,7 @@ internal fun WorkspaceScreen(
         busy = true
         reading = null
         error = null
+        kept = null
         restored = null
         val accountUsed = holdNewChatAccounts()
         coroutine.launch {
@@ -164,7 +168,7 @@ internal fun WorkspaceScreen(
                 val result = if (change is WorkspaceEdit.Add && onAddProjectAf != null) {
                     onAddProjectAf(change.path)
                 } else {
-                    workspace.apply(host, change)
+                    workspace.apply(host, change) { kept = it.folder?.let(::keptFolderNotice) }
                 }
                 result.onSuccess { id ->
                     val asked = archiveStep as? ArchiveStep.Ask
@@ -300,7 +304,9 @@ internal fun WorkspaceScreen(
                             }
                         }
                     }
-                    ScreenList(Modifier.weight(1f).testTag("project-detail-list")) {
+                    val detailState = rememberLazyListState()
+                    LaunchedEffect(kept) { if (kept != null) detailState.animateScrollToItem(0) }
+                    ScreenList(Modifier.weight(1f).testTag("project-detail-list"), state = detailState) {
                         item {
                             ProjectDetailHeader(
                                 onBack = if (splitProjects && start != ProjectStart.LIST) null else ::back,
@@ -323,6 +329,7 @@ internal fun WorkspaceScreen(
                             if (!online) TextButton(onRefresh) { Text("연결 오류 · 다시 시도") }
                             else if (!writable) Text("읽기 전용")
                             if (form == null) error?.let { NoticeBox("요청 실패", it) }
+                            if (form == null) kept?.let { NoticeBox("보관 결과", it, tone = NoticeTone.WARN, icon = DsIcons.Folder) }
                         }
                         if (tab == ProjectTab.OVERVIEW) {
                             item {
@@ -411,7 +418,12 @@ internal fun WorkspaceScreen(
                                     item { SectionLabel("변경 사항 · PR") }
                                     val evidence = snapshot.evidence.filter { it.projectId == project.projectId }
                                     if (evidence.isEmpty()) item { Text("등록된 변경 증거가 없습니다") }
-                                    items(evidence, key = { "run:${it.runId}" }) { run -> SettingsRow(run.title, onClick = { onEvidence(run.runId) }) }
+                                    items(evidence, key = { "run:${it.runId}" }) { run ->
+                                        Column {
+                                            SettingsRow(run.title, onClick = { onEvidence(run.runId) })
+                                            run.stopReason?.let { AttachStopReasonText(it) }
+                                        }
+                                    }
                                 }
                             }
                             ProjectTab.RECORDS -> item {
