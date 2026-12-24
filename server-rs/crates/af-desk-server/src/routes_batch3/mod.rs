@@ -12,9 +12,11 @@ pub mod channels_connectors;
 pub mod channels_ops;
 pub mod connectors_runtime;
 pub mod derived_sessions;
+mod messenger_rejection;
 pub mod mobile_crypto;
 pub mod mobile_parity;
 mod mobile_push_events;
+mod outbound_delivery;
 pub(crate) mod personal_management;
 pub(crate) mod personal_oauth;
 pub(crate) mod qa_evidence_contract;
@@ -126,6 +128,7 @@ pub struct Batch3State {
         Mutex<Option<Arc<dyn crate::utility_model::UtilityModelExecutor>>>,
     pub progress_heartbeat_interval: Mutex<Option<Duration>>,
     pub(crate) report_mcp_host: Option<Arc<crate::self_improvement::report_mcp::ReportMcpHost>>,
+    pub(crate) server_token: Option<String>,
     pub local_mcp_endpoint: Mutex<Option<String>>,
     pub sandbox_host: Mutex<crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext>,
     pub model_discovery: Mutex<Option<Arc<crate::model_discovery::ModelDiscoveryCache>>>,

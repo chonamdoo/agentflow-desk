@@ -312,7 +312,7 @@ describe("M2 C20 UI components", () => {
 
   it("groups conflict inbox items under problems and renders overlapping file paths in AfInboxCard", async () => {
     const conflictItem = InboxItem.parse({
-      id: `af:${project}:conflict:run-1:run-2`,
+      id: `af:${project}:card-1:conflict`,
       kind: "conflict",
       status: "open",
       title: "Overlapping edits between run-1 and run-2",
@@ -331,8 +331,10 @@ describe("M2 C20 UI components", () => {
       resolution: {
         af: {
           project,
-          runs: ["run-1", "run-2"],
-          files: ["src/auth/login.ts", "src/routes/api.ts"],
+          cardKey: "card-1",
+          run: "run-1",
+          overlappingRuns: ["run-2"],
+          overlappingPaths: ["src/auth/login.ts", "src/routes/api.ts"],
         },
       },
     });
