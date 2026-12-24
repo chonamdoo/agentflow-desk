@@ -1188,7 +1188,7 @@ fn script_approval_is_kept_until_the_content_or_the_policy_changes() {
 
     let cards = skill
         .db
-        .list_bot_approval_cards(None, None, true)
+        .list_bot_approval_cards(None, None, true, None)
         .expect("cards")
         .cards;
     assert_eq!(cards.len(), 1);

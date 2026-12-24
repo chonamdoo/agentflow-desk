@@ -16,10 +16,12 @@ class ChatModelPickerHelpersTest {
     @Test
     fun providerNamesPreferServerLabelAndKoreanEffortLabelsMapCleanly() {
         assertEquals("Server Label", formatProviderDisplayName("agy", "Server Label"))
-        assertEquals("Claude", formatProviderDisplayName("claude"))
-        assertEquals("Codex", formatProviderDisplayName("codex"))
-        assertEquals("Antigravity", formatProviderDisplayName("agy"))
-        assertEquals("Antigravity", formatProviderDisplayName("antigravity"))
+        assertEquals("Claude", formatProviderDisplayName("claude", providers = testProviders))
+        assertEquals("Codex", formatProviderDisplayName("codex", providers = testProviders))
+        assertEquals("Antigravity", formatProviderDisplayName("agy", providers = testProviders))
+        assertEquals("Antigravity", formatProviderDisplayName("antigravity", providers = testProviders))
+        assertEquals("노바 로컬", formatProviderDisplayName("nova-local", providers = testProviders))
+        assertEquals("never-seen", formatProviderDisplayName("never-seen", providers = testProviders))
 
         assertEquals("기본", formatEffortLabelKo(null))
         assertEquals("낮음", formatEffortLabelKo("low"))
@@ -36,7 +38,7 @@ class ChatModelPickerHelpersTest {
         val codex = ChatModelOption("host:codex", "codex", "gpt-5.4", "Codex · GPT-5.4", providerLabel = "Codex", efforts = listOf("low", "high"), defaultEffort = "high")
         val claude = ChatModelOption("host:claude", "claude", "claude-opus-4-1", "Claude · Opus 4.1", providerLabel = "Claude", efforts = listOf("low", "medium", "high", "max"), defaultEffort = "medium")
 
-        val grouped = groupModelsByProvider(listOf(agy, codex, claude))
+        val grouped = groupModelsByProvider(listOf(agy, codex, claude), testProviders)
         assertEquals(listOf("claude", "codex", "agy"), grouped.map { it.first })
         assertEquals(listOf(claude), grouped[0].second)
         assertEquals(listOf(codex), grouped[1].second)

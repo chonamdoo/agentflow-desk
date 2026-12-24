@@ -13,10 +13,10 @@ use af_desk_db::history_paging::{parse_decimal_cursor, parse_history_page_limit}
 use af_desk_db::rooms::attach_room_workspace_fields;
 use af_desk_db::write::{new_uuid, now_millis, sha256_lower_hex};
 use af_desk_db::write_bots::{
-    AppendMemoryNoteInput, ApproveMemoryProposalInput, ConsumeBotApprovalInput,
-    CreateBotApprovalBoundInput, PinBotSkillInput, ProposeBotToolInput, ProposeMemoryNoteInput,
-    RecordToolReceiptInput, UpdateMemoryNoteInput, compute_bot_page_hashes_from_stored_bundle,
-    legacy_bot_page_metadata_sha256, validate_stored_bot_page_bundle_for_legacy_upgrade,
+    AppendMemoryNoteInput, ApproveMemoryProposalInput, ConsumeBotApprovalInput, PinBotSkillInput,
+    ProposeBotToolInput, ProposeMemoryNoteInput, RecordToolReceiptInput, UpdateMemoryNoteInput,
+    compute_bot_page_hashes_from_stored_bundle, legacy_bot_page_metadata_sha256,
+    validate_stored_bot_page_bundle_for_legacy_upgrade,
 };
 use af_redact::{
     SecretVerdict, inspect_chat_markdown_for_persistence, redact_sensitive_text_untruncated,
@@ -50,6 +50,7 @@ use crate::room_runner::{
 };
 use crate::routes_batch1::{db_error_response, parse_query_map, resolve_contained_path, run_db};
 use crate::routes_batch3::Batch3Context;
+use crate::routes_batch3::bot_local_import;
 use crate::routes_batch3::qa_summary_turn::{gate_unbound_proposed_action, parse_proposed_action};
 use crate::routes_batch3::skill_script_approvals;
 use crate::routes_wave0::{json_error_opts, json_response_opts};
@@ -2887,6 +2888,57 @@ async fn room_delivery_action(
     }
 }
 
+fn trimmed_str(value: Option<&Value>) -> Option<&str> {
+    value
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+async fn verify_room_material(
+    ctx: &Batch3Context<'_>,
+    room_id: &str,
+    body: &Value,
+) -> Result<Option<crate::project_materials::VerifiedMaterial>, Box<Response<Full<Bytes>>>> {
+    let reply_target = body
+        .get("replyTarget")
+        .and_then(Value::as_object)
+        .filter(|target| target.get("mode").and_then(Value::as_str) == Some("bot"))
+        .and_then(|target| target.get("botId"));
+    let explicit_target = body
+        .get("handoffToBotId")
+        .or_else(|| body.get("toBotId"))
+        .or_else(|| body.get("targetBotId"));
+    crate::project_materials::verify_material_ref_for_send(
+        &ctx.as_material_guard(),
+        body,
+        crate::project_materials::MaterialSendTarget::RoomMessage {
+            room_id,
+            reply_target_bot_id: trimmed_str(reply_target),
+            explicit_target_bot_id: trimmed_str(explicit_target),
+            deep_drill: body
+                .get("deepDrill")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            body_project_id: trimmed_str(body.get("projectId")),
+        },
+    )
+    .await
+}
+
+pub(super) async fn accept_room_material(
+    ctx: &Batch3Context<'_>,
+    room_id: &str,
+    body: &mut Value,
+) -> Result<(), Box<Response<Full<Bytes>>>> {
+    match verify_room_material(ctx, room_id, body).await? {
+        Some(verified) => verified
+            .apply(body)
+            .map_err(|err| Box::new(db_error_response(err, &ctx.as_batch1()))),
+        None => Ok(()),
+    }
+}
+
 async fn handle_rooms_route(
     method: &Method,
     sub: &str,
@@ -2901,8 +2953,24 @@ async fn handle_rooms_route(
                 let include_archived = q
                     .get("includeArchived")
                     .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+                let scope = crate::mobile_project_guard::request_read_scope(ctx);
                 let res = run_db(ctx.db, move |db| {
-                    db.list_p4_rooms_filtered(bot_filter.as_deref(), include_archived)
+                    let mut rooms =
+                        db.list_p4_rooms_filtered(bot_filter.as_deref(), include_archived)?;
+                    if scope.is_restricted() {
+                        let aliases = crate::features::read_api::registry::Registry::aliases(db)?;
+                        rooms.retain(|room| {
+                            room.get("roomId")
+                                .and_then(Value::as_str)
+                                .is_some_and(|rid| {
+                                    crate::mobile_project_scope::room_in_scope(
+                                        db, &aliases, &scope, rid,
+                                    )
+                                    .unwrap_or(false)
+                                })
+                        });
+                    }
+                    Ok(rooms)
                 })
                 .await;
                 Some(match res {
@@ -3217,51 +3285,20 @@ async fn handle_rooms_route(
                     "Room sender changed",
                 ));
             }
-            let guard_ctx = ctx.as_material_guard();
-            let deep_drill = body
-                .get("deepDrill")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let reply_target_bot_id = body
-                .get("replyTarget")
-                .and_then(Value::as_object)
-                .filter(|rt| rt.get("mode").and_then(Value::as_str) == Some("bot"))
-                .and_then(|rt| rt.get("botId"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            let explicit_target_bot_id = body
-                .get("handoffToBotId")
-                .or_else(|| body.get("toBotId"))
-                .or_else(|| body.get("targetBotId"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            let body_project_id = body
-                .get("projectId")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            if let Err(resp) = crate::project_materials::verify_material_ref_for_send(
-                &guard_ctx,
-                &body,
-                crate::project_materials::MaterialSendTarget::RoomMessage {
-                    room_id: &room_id,
-                    reply_target_bot_id,
-                    explicit_target_bot_id,
-                    deep_drill,
-                    body_project_id,
-                },
-            )
-            .await
-            {
-                return Some(*resp);
-            }
+            let verified_material = match verify_room_material(ctx, &room_id, &body).await {
+                Ok(verified) => verified,
+                Err(resp) => return Some(*resp),
+            };
             let key =
                 match af_desk_db::rooms::RoomSendKey::from_request(&sender.principal, &mut body) {
                     Ok(key) => key,
                     Err(err) => return Some(db_error_response(err, &b1)),
                 };
+            if let Some(verified) = verified_material
+                && let Err(err) = verified.apply(&mut body)
+            {
+                return Some(db_error_response(err, &b1));
+            }
             let should_spawn = sender.owner && is_owner_room_message(&body);
             let source = match sender.normalize(&mut body) {
                 Ok(source) => source,
@@ -4595,6 +4632,39 @@ fn parse_health_summary_days(raw: Option<&str>) -> Result<u32, String> {
     Ok(parsed)
 }
 
+fn exec_host_option(row: &Value) -> Value {
+    let local = row["kind"] == "local";
+    let state = match row["state"].as_str() {
+        Some("ready") if !local => "server_required",
+        Some(state) => state,
+        None => "unreachable",
+    };
+    json!({
+        "hostId": row["hostId"],
+        "kind": row["kind"],
+        "label": row["label"],
+        "address": row["address"],
+        "state": state,
+        "selectable": local && state == "ready"
+    })
+}
+
+fn create_option_hosts(rows: &[Value]) -> Vec<Value> {
+    let mut hosts: Vec<Value> = rows.iter().map(exec_host_option).collect();
+    if !hosts.iter().any(|host| host["hostId"] == "local") {
+        let local = json!({
+            "hostId": "local",
+            "kind": "local",
+            "label": "로컬 Mac (macOS)",
+            "address": "127.0.0.1",
+            "state": "ready",
+            "selectable": true
+        });
+        hosts.insert(0, local);
+    }
+    hosts
+}
+
 pub async fn handle(
     method: &Method,
     path: &str,
@@ -4614,11 +4684,11 @@ pub async fn handle(
                 .get("includeArchived")
                 .or_else(|| q.get("include_archived"))
                 .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+            let scope = crate::mobile_project_guard::request_read_scope(ctx);
             let res = run_db(ctx.db, move |db| {
-                crate::bot_write_scope::with_effective_write_scopes(
-                    db,
-                    db.list_bots_with_archived(include_archived)?,
-                )
+                let mut bots = db.list_bots_with_archived(include_archived)?;
+                crate::mobile_project_scope::retain_rows_in_scope(db, &scope, &mut bots)?;
+                crate::bot_write_scope::with_effective_write_scopes(db, bots)
             })
             .await;
             return Some(match res {
@@ -4636,6 +4706,12 @@ pub async fn handle(
                 Ok(v) => v,
                 Err(r) => return Some(*r),
             };
+            let grants_capabilities = body
+                .get("capabilities")
+                .is_some_and(|list| !list.is_null() && *list != json!([]));
+            if grants_capabilities && let Err(resp) = check_capability_change_access(ctx) {
+                return Some(*resp);
+            }
             let bots_root = default_bots_root(ctx);
             let create_actor = ctx.actor.to_string();
             let res = run_db(ctx.db, move |db| {
@@ -4676,7 +4752,20 @@ pub async fn handle(
                     return Some(ctx.err(StatusCode::BAD_REQUEST, "invalid_window_days", &msg));
                 }
             };
-            let res = run_db(ctx.db, move |db| db.bot_skill_health_summary(days)).await;
+            let scope = crate::mobile_project_guard::request_read_scope(ctx);
+            let res = run_db(ctx.db, move |db| {
+                if !scope.is_restricted() {
+                    return db.bot_skill_health_summary(days);
+                }
+                let mut bots = db.list_bots()?;
+                crate::mobile_project_scope::retain_rows_in_scope(db, &scope, &mut bots)?;
+                let visible = bots
+                    .iter()
+                    .filter_map(|bot| bot["botId"].as_str().map(ToString::to_string))
+                    .collect();
+                db.bot_skill_health_summary_for_bots(days, &visible)
+            })
+            .await;
             return Some(match res {
                 Ok(report) => {
                     json_response_opts(StatusCode::OK, &report, ctx.csp_host, ctx.skip_csp)
@@ -4695,8 +4784,10 @@ pub async fn handle(
             return Some(handle_post_hill_climb_runs(ctx).await);
         }
         (&Method::GET, "/status") => {
-            let res = run_db(ctx.db, |db| {
-                let bots = db.list_bots()?;
+            let scope = crate::mobile_project_guard::request_read_scope(ctx);
+            let res = run_db(ctx.db, move |db| {
+                let mut bots = db.list_bots()?;
+                crate::mobile_project_scope::retain_rows_in_scope(db, &scope, &mut bots)?;
                 let (estop, updated_at) = db.get_estop()?;
                 Ok(json!({ "ok": true, "estop": estop, "updatedAt": updated_at, "botCount": bots.len() }))
             })
@@ -4754,12 +4845,22 @@ pub async fn handle(
             ));
         }
         (&Method::GET, "/create-options") => {
-            return Some(json_response_opts(
-                StatusCode::OK,
-                &json!({ "kinds": ["primary", "specialist", "ephemeral"], "autonomyLevels": [0, 1, 2, 3] }),
-                ctx.csp_host,
-                ctx.skip_csp,
-            ));
+            let res = run_db(ctx.db, |db| db.list_exec_hosts()).await;
+            let data_dir = ctx.db.data_dir().unwrap_or(ctx.data_dir);
+            return Some(match res {
+                Ok(rows) => json_response_opts(
+                    StatusCode::OK,
+                    &json!({
+                        "kinds": ["primary", "specialist", "ephemeral"],
+                        "autonomyLevels": [0, 1, 2, 3],
+                        "hosts": create_option_hosts(&rows),
+                        "importCandidates": bot_local_import::candidates(data_dir)
+                    }),
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ),
+                Err(err) => db_error_response(err, &b1),
+            });
         }
         (&Method::GET, "/hosts") => {
             let res = run_db(ctx.db, |db| db.list_exec_hosts()).await;
@@ -4790,19 +4891,24 @@ pub async fn handle(
             };
             let res = run_db(ctx.db, move |db| db.upsert_exec_host(&body)).await;
             return Some(match res {
-                Ok(v) => json_response_opts(StatusCode::CREATED, &v, ctx.csp_host, ctx.skip_csp),
+                Ok(mut v) => {
+                    let host = exec_host_option(&v);
+                    v["host"] = host;
+                    json_response_opts(StatusCode::CREATED, &v, ctx.csp_host, ctx.skip_csp)
+                }
                 Err(err) => db_error_response(err, &b1),
             });
         }
         (&Method::GET, "/board") => {
-            let scope = skill_script_approvals::list_scope(ctx);
+            let scope = crate::mobile_project_guard::request_read_scope(ctx);
             let res = run_db(ctx.db, move |db| {
-                let bots =
-                    crate::bot_write_scope::with_effective_write_scopes(db, db.list_bots()?)?;
+                let mut bots = db.list_bots()?;
+                crate::mobile_project_scope::retain_rows_in_scope(db, &scope, &mut bots)?;
+                let bots = crate::bot_write_scope::with_effective_write_scopes(db, bots)?;
                 let approvals = skill_script_approvals::visible_approvals(
                     db,
                     &scope,
-                    db.list_bot_approvals(None)?,
+                    db.list_bot_approvals_in_projects(None, scope.allowed_in(db)?.as_deref())?,
                 )?;
                 Ok(json!({ "items": bots, "bots": bots, "approvals": approvals }))
             })
@@ -4813,8 +4919,10 @@ pub async fn handle(
             });
         }
         (&Method::GET, "/library") => {
-            let res = run_db(ctx.db, |db| {
-                let bots = db.list_bots()?;
+            let scope = crate::mobile_project_guard::request_read_scope(ctx);
+            let res = run_db(ctx.db, move |db| {
+                let mut bots = db.list_bots()?;
+                crate::mobile_project_scope::retain_rows_in_scope(db, &scope, &mut bots)?;
                 let mut entries = Vec::new();
                 for bot in bots {
                     let Some(bid) = bot
@@ -4843,32 +4951,6 @@ pub async fn handle(
                 Err(err) => db_error_response(err, &b1),
             });
         }
-        (&Method::GET, "/approvals") => {
-            let bot_filter = q.get("botId").filter(|s| !s.is_empty()).cloned();
-            let status_filter = q.get("status").filter(|s| !s.is_empty()).cloned();
-            let res = run_db(ctx.db, move |db| {
-                db.list_bot_approvals(bot_filter.as_deref())
-            })
-            .await;
-            return Some(match res {
-                Ok(list) => {
-                    let filtered: Vec<Value> = match status_filter.as_deref() {
-                        Some("all") | None => list,
-                        Some(st) => list
-                            .into_iter()
-                            .filter(|a| a.get("status").and_then(Value::as_str) == Some(st))
-                            .collect(),
-                    };
-                    json_response_opts(
-                        StatusCode::OK,
-                        &json!({ "cards": filtered, "approvals": filtered, "items": filtered }),
-                        ctx.csp_host,
-                        ctx.skip_csp,
-                    )
-                }
-                Err(err) => db_error_response(err, &b1),
-            });
-        }
         (&Method::GET, "/provider-bindings") => {
             let res = run_db(ctx.db, |db| db.list_provider_bindings()).await;
             return Some(match res {
@@ -4884,8 +4966,13 @@ pub async fn handle(
         (&Method::GET, "/workflows") => {
             let bot_filter = q.get("botId").filter(|s| !s.is_empty()).cloned();
             let status_filter = q.get("status").filter(|s| !s.is_empty()).cloned();
+            let scope = crate::mobile_project_guard::request_read_scope(ctx);
             let res = run_db(ctx.db, move |db| {
-                db.list_workflow_runs(bot_filter.as_deref())
+                let rows = db.list_workflow_runs_in_projects(
+                    bot_filter.as_deref(),
+                    scope.allowed_in(db)?.as_deref(),
+                )?;
+                Ok(rows)
             })
             .await;
             return Some(match res {
@@ -4911,8 +4998,13 @@ pub async fn handle(
         }
         (&Method::GET, "/watches") => {
             let bot_filter = q.get("botId").filter(|s| !s.is_empty()).cloned();
+            let scope = crate::mobile_project_guard::request_read_scope(ctx);
             let res = run_db(ctx.db, move |db| {
-                db.list_bot_watch_cursors(bot_filter.as_deref())
+                let rows = db.list_bot_watch_cursors_in_projects(
+                    bot_filter.as_deref(),
+                    scope.allowed_in(db)?.as_deref(),
+                )?;
+                Ok(rows)
             })
             .await;
             return Some(match res {
@@ -5188,7 +5280,22 @@ pub async fn handle(
             && *method == Method::GET
         {
             let rid = run_id.to_string();
-            let res = run_db(ctx.db, move |db| db.list_workflow_steps(&rid)).await;
+            let scope = crate::mobile_project_guard::request_read_scope(ctx);
+            let res = run_db(ctx.db, move |db| {
+                if !crate::mobile_project_scope::owner_bot_in_scope(
+                    db,
+                    &scope,
+                    af_desk_db::BotOwned::WorkflowRun,
+                    &rid,
+                )? {
+                    return Err(af_desk_db::DbError::NotFound {
+                        code: "workflow_run_not_found",
+                        message: format!("Workflow run '{rid}' not found"),
+                    });
+                }
+                db.list_workflow_steps(&rid)
+            })
+            .await;
             return Some(match res {
                 Ok(mut v) => {
                     crate::routes_batch3::bot_workflows::strip_delegation_fields(
@@ -5244,7 +5351,26 @@ pub async fn handle(
         && *method == Method::GET
     {
         let bid = blob_id.to_string();
-        let res = run_db(ctx.db, move |db| db.get_tool_output_blob(&bid)).await;
+        let scope = crate::mobile_project_guard::request_read_scope(ctx);
+        let res = run_db(ctx.db, move |db| {
+            let blob = db.get_tool_output_blob(&bid)?;
+            if scope.is_restricted() {
+                let aliases = crate::features::read_api::registry::Registry::aliases(db)?;
+                let owners = crate::mobile_project_scope::ForeignOwners::new(db, &aliases, &scope);
+                let visible = match db.tool_output_owner(&bid)? {
+                    Some(owner) => !owners.named_in(&owner)?,
+                    None => false,
+                };
+                if !visible {
+                    return Err(af_desk_db::DbError::NotFound {
+                        code: "blob_not_found",
+                        message: format!("No tool output blob {}", bid.trim()),
+                    });
+                }
+            }
+            Ok(blob)
+        })
+        .await;
         return Some(match res {
             Ok(blob) => json_response_opts(StatusCode::OK, &blob, ctx.csp_host, ctx.skip_csp),
             Err(err) => db_error_response(err, &b1),
@@ -5316,6 +5442,11 @@ pub async fn handle(
                 Ok(v) => v,
                 Err(r) => return Some(*r),
             };
+            if body.get("capabilities").is_some_and(|list| !list.is_null())
+                && let Err(resp) = check_capability_change_access(ctx)
+            {
+                return Some(*resp);
+            }
             let patch_actor = ctx.actor.to_string();
             let is_owner = crate::oncall_repro::is_owner_approval_actor(ctx.actor);
             let res = run_db(ctx.db, move |db| {
@@ -5357,6 +5488,29 @@ pub async fn handle(
     }
 
     None
+}
+
+fn check_capability_change_access(
+    ctx: &Batch3Context<'_>,
+) -> Result<(), Box<Response<Full<Bytes>>>> {
+    if crate::oncall_repro::is_owner_approval_actor(ctx.actor) {
+        return Ok(());
+    }
+    let unrestricted_phone = ctx
+        .bearer_token
+        .and_then(|token| ctx.b2.verify_cds_token(token))
+        .is_some_and(|session| {
+            session.scope == crate::routes_batch2::SCOPE_MOBILE_STANDARD
+                && session.allowed_project_ids.is_empty()
+        });
+    if unrestricted_phone {
+        return Ok(());
+    }
+    Err(Box::new(ctx.err(
+        StatusCode::FORBIDDEN,
+        "forbidden",
+        "This session is not permitted to change bot capabilities",
+    )))
 }
 
 async fn handle_bot_subroute(
@@ -5487,111 +5641,6 @@ async fn handle_bot_subroute(
                     ctx.csp_host,
                     ctx.skip_csp,
                 ),
-                Err(err) => db_error_response(err, &b1),
-            });
-        }
-    }
-
-    if tail == "approvals" {
-        if *method == Method::GET {
-            let bid = bot_id.clone();
-            let res = run_db(ctx.db, move |db| db.list_bot_approvals(Some(&bid))).await;
-            return Some(match res {
-                Ok(approvals) => json_response_opts(
-                    StatusCode::OK,
-                    &json!({
-                        "botId": bot_id,
-                        "cards": approvals,
-                        "approvals": approvals,
-                        "items": approvals
-                    }),
-                    ctx.csp_host,
-                    ctx.skip_csp,
-                ),
-                Err(err) => db_error_response(err, &b1),
-            });
-        }
-        if *method == Method::POST {
-            let body = match ctx.parse_json() {
-                Ok(v) => v,
-                Err(r) => return Some(*r),
-            };
-            let run_id = body
-                .get("runId")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            let step_id = body
-                .get("stepId")
-                .or_else(|| body.get("actionId"))
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            if run_id.is_empty() || step_id.is_empty() {
-                return Some(ctx.err(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_request",
-                    "runId and stepId are required",
-                ));
-            }
-            let action_class = body
-                .get("actionClass")
-                .and_then(Value::as_str)
-                .unwrap_or("write_external")
-                .to_string();
-            let channel = body
-                .get("channel")
-                .and_then(Value::as_str)
-                .map(ToString::to_string);
-            let explicit_sha =
-                match super::bot_approvals::af_delegate_payload_override(&action_class, &body) {
-                    Ok(Some(sha)) => Some(sha),
-                    Ok(None) => body
-                        .get("payloadSha256")
-                        .and_then(Value::as_str)
-                        .map(ToString::to_string),
-                    Err(msg) => {
-                        return Some(ctx.err(StatusCode::BAD_REQUEST, "invalid_request", msg));
-                    }
-                };
-            let reversible = body
-                .get("reversible")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let tainted = body.get("tainted").and_then(Value::as_bool).unwrap_or(true);
-            let ttl_sec = body.get("ttlSec").and_then(Value::as_u64);
-            let res = run_db(ctx.db, move |db| {
-                if let Some(sha) = explicit_sha.as_deref() {
-                    let default_ttl =
-                        if matches!(action_class.as_str(), "financial" | "destructive") {
-                            300
-                        } else {
-                            600
-                        };
-                    db.create_bot_approval_bound(CreateBotApprovalBoundInput {
-                        bot_id: &bot_id,
-                        run_id: &run_id,
-                        action_id: &step_id,
-                        action_class: &action_class,
-                        reversible,
-                        tainted,
-                        payload_sha256: sha,
-                        ttl_sec: ttl_sec.unwrap_or(default_ttl),
-                        channel: channel.as_deref(),
-                    })
-                } else {
-                    db.create_bot_approval(
-                        &bot_id,
-                        &run_id,
-                        &step_id,
-                        &action_class,
-                        channel.as_deref(),
-                    )
-                }
-            })
-            .await;
-            return Some(match res {
-                Ok(v) => json_response_opts(StatusCode::CREATED, &v, ctx.csp_host, ctx.skip_csp),
                 Err(err) => db_error_response(err, &b1),
             });
         }
@@ -6027,7 +6076,7 @@ async fn handle_bot_subroute(
             });
         }
         if *method == Method::POST {
-            let raw_body = match ctx.parse_json() {
+            let mut raw_body = match ctx.parse_json() {
                 Ok(v) => v,
                 Err(r) => return Some(*r),
             };
@@ -6050,7 +6099,7 @@ async fn handle_bot_subroute(
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
-            if let Err(resp) = crate::project_materials::verify_material_ref_for_send(
+            match crate::project_materials::verify_material_ref_for_send(
                 &guard_ctx,
                 &raw_body,
                 crate::project_materials::MaterialSendTarget::BotMessage {
@@ -6060,7 +6109,13 @@ async fn handle_bot_subroute(
             )
             .await
             {
-                return Some(*resp);
+                Ok(Some(verified)) => {
+                    if let Err(err) = verified.apply(&mut raw_body) {
+                        return Some(db_error_response(err, &b1));
+                    }
+                }
+                Ok(None) => {}
+                Err(resp) => return Some(*resp),
             }
             let data_dir_for_att = ctx.data_dir.to_path_buf();
             let bid_lookup = bot_id.clone();
@@ -6137,7 +6192,9 @@ async fn handle_bot_subroute(
                 }
                 if mode
                     != (if selection.as_ref().is_some_and(|m| {
-                        m.provider == crate::providers::SupportedProvider::Agy.id()
+                        crate::providers::feature_flags::chooses_screen_action_by_move_calls(
+                            &m.provider,
+                        )
                     }) {
                         "boxing"
                     } else {
@@ -7283,8 +7340,20 @@ async fn handle_bot_subroute(
     {
         let cid = call_id.to_string();
         let bid = bot_id.clone();
+        let scope = crate::mobile_project_guard::request_read_scope(ctx);
         let res = run_db(ctx.db, move |db| {
             let _ = db.get_bot(&bid)?;
+            if !crate::mobile_project_scope::owner_bot_in_scope(
+                db,
+                &scope,
+                af_desk_db::BotOwned::ToolCall,
+                &cid,
+            )? {
+                return Err(af_desk_db::DbError::NotFound {
+                    code: "tool_receipt_not_found",
+                    message: format!("Tool receipt not found for callId {cid}"),
+                });
+            }
             db.get_bot_tool_receipt(&cid)
         })
         .await;
@@ -7302,8 +7371,20 @@ async fn handle_bot_subroute(
     {
         let rid = run_id.to_string();
         let bid = bot_id.clone();
+        let scope = crate::mobile_project_guard::request_read_scope(ctx);
         let res = run_db(ctx.db, move |db| {
             let _ = db.get_bot(&bid)?;
+            if !crate::mobile_project_scope::owner_bot_in_scope(
+                db,
+                &scope,
+                af_desk_db::BotOwned::Run,
+                &rid,
+            )? {
+                return Err(af_desk_db::DbError::NotFound {
+                    code: "bot_run_not_found",
+                    message: format!("Bot run {rid} not found"),
+                });
+            }
             db.verify_bot_run_event_chain(&rid)
         })
         .await;
@@ -7490,6 +7571,9 @@ async fn handle_bot_subroute(
             });
         }
         if matches!(*method, Method::PUT | Method::POST) {
+            if let Err(resp) = check_capability_change_access(ctx) {
+                return Some(*resp);
+            }
             let body = match ctx.parse_json() {
                 Ok(v) => v,
                 Err(r) => return Some(*r),
@@ -7524,6 +7608,9 @@ async fn handle_bot_subroute(
         && !cap_name.contains('/')
         && *method == Method::DELETE
     {
+        if let Err(resp) = check_capability_change_access(ctx) {
+            return Some(*resp);
+        }
         let cap = cap_name.to_string();
         let res = run_db(ctx.db, move |db| db.delete_bot_capability(&bot_id, &cap)).await;
         return Some(match res {
@@ -8283,7 +8370,7 @@ fn load_bot_memory_pack_prior_units(
         data_dir,
         project_dir.as_deref(),
         project_id,
-        false,
+        &crate::agent_instructions::RepoInstructionFiles::Omitted,
         include_response_style,
     );
     let mut deduper = af_desk_db::memory_scope::StructuredMemoryDeduper::new(shared.prior_units());

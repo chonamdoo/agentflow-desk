@@ -307,6 +307,9 @@ pub(crate) fn parse_response(
     }
     let has_refusal = !refusal_parts.is_empty();
     let stop_reason = match status {
+        Some("incomplete") if incomplete_reason.as_deref() == Some("content_filter") => {
+            DirectApiStopReason::Safety
+        }
         Some("incomplete") => DirectApiStopReason::Incomplete,
         Some("completed") if has_refusal => DirectApiStopReason::Refusal,
         Some("completed") if !tool_calls.is_empty() => DirectApiStopReason::ToolUse,
@@ -314,6 +317,8 @@ pub(crate) fn parse_response(
         _ if has_refusal => DirectApiStopReason::Refusal,
         _ => DirectApiStopReason::Other,
     };
+    let refused_detail =
+        (stop_reason == DirectApiStopReason::Refusal).then(|| "refusal".to_string());
     let text = if has_refusal && text_parts.is_empty() {
         refusal_parts.join("")
     } else {
@@ -323,7 +328,9 @@ pub(crate) fn parse_response(
         text,
         tool_calls,
         stop_reason,
-        stop_reason_detail: incomplete_reason.or_else(|| status.map(ToString::to_string)),
+        stop_reason_detail: refused_detail
+            .or(incomplete_reason)
+            .or_else(|| status.map(ToString::to_string)),
         usage,
         provider_payload: Some(Value::Array(output_items.clone())),
     })
