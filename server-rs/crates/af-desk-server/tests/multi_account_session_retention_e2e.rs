@@ -228,6 +228,10 @@ impl ServerFx {
     }
 
     async fn send_and_wait(&self, sid: &str, text: &str) -> Value {
+        self.post_and_wait(sid, json!({ "text": text })).await
+    }
+
+    async fn post_and_wait(&self, sid: &str, message: Value) -> Value {
         let (_, before) = self
             .api(Method::GET, &format!("/api/sessions/{sid}"), None)
             .await;
@@ -236,7 +240,7 @@ impl ServerFx {
             .api(
                 Method::POST,
                 &format!("/api/sessions/{sid}/messages"),
-                Some(json!({ "text": text })),
+                Some(message),
             )
             .await;
         assert_eq!(st, StatusCode::OK, "{out}");
@@ -313,7 +317,7 @@ async fn relogin_loop_false_positive_matrix_and_real_expiry_control_group() {
     write_exec(
         &fx.sub("bin").join("claude"),
         &format!(
-            "#!/bin/sh\nset -eu\ncfg=\"${{CLAUDE_CONFIG_DIR:-default}}\"\nid=$(basename \"$cfg\")\nif [ \"$1\" = \"auth\" ] && [ \"$2\" = \"status\" ]; then\n  case \"$cfg\" in\n    *canary*) printf '{{\"loggedIn\":false}}\\n'; exit 0 ;;\n  esac\n  printf '%s\\n' \"$id\" >> \"{}\"\n  printf '{{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"apiProvider\":\"firstParty\",\"email\":\"%s@example.com\",\"configDirectory\":\"%s\"}}\\n' \"$id\" \"$cfg\"\n  exit 0\nfi\nprintf '%s\\n' \"$id\" >> \"{}\"\nif [ \"$id\" = \"acc-c2\" ]; then\n  printf '{{\"type\":\"result\",\"result\":\"acc-c2-ok\",\"session_id\":\"s-c2\"}}\\n'\n  exit 0\nfi\nmode=\"\"\nif [ -f \"{}\" ]; then mode=$(cat \"{}\"); fi\ncase \"$mode\" in\n  perm403) echo \"HTTP 403 Forbidden permission_error: workspace write denied\" >&2; exit 1 ;;\n  model_restricted) echo \"HTTP 403 organization does not have access to model claude-opus\" >&2; exit 1 ;;\n  ambig401) echo \"HTTP 401 Unauthorized\" >&2; exit 1 ;;\n  network) echo \"HTTP 503 temporarily unavailable ECONNRESET\" >&2; exit 1 ;;\n  keychain) echo \"SecKeychainCopyMatching user interaction is not allowed\" >&2; exit 1 ;;\n  org_mismatch) echo \"organization mismatch for requested account\" >&2; exit 1 ;;\n  usage_fail) echo \"usage api failed while refreshing quota\" >&2; exit 1 ;;\n  real_expiry) echo \"HTTP 401 token_expired: Please log in again\" >&2; exit 1 ;;\n  *) printf '{{\"type\":\"result\",\"result\":\"acc-c1-ok\",\"session_id\":\"s-c1\"}}\\n' ;;\nesac\n",
+            "#!/bin/sh\nafm=; case \" $* \" in *\" exec \"*\" - \") afm=exec ;; \" -p \"*) afm=p; if [ \"$#\" -gt 1 ]; then case \"$2\" in --*) ;; *) afm= ;; esac; fi; for afa in \"$@\"; do case \"$afa\" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n \"$afm\" ]; then afi=$(/bin/cat); if [ -z \"$afi\" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ \"$afm\" = p ]; then shift; set -- -p \"$afi\" \"$@\"; else afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$afi\"; fi; fi\nset -eu\ncfg=\"${{CLAUDE_CONFIG_DIR:-default}}\"\nid=$(basename \"$cfg\")\nif [ \"$1\" = \"auth\" ] && [ \"$2\" = \"status\" ]; then\n  case \"$cfg\" in\n    *canary*) printf '{{\"loggedIn\":false}}\\n'; exit 0 ;;\n  esac\n  printf '%s\\n' \"$id\" >> \"{}\"\n  printf '{{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"apiProvider\":\"firstParty\",\"email\":\"%s@example.com\",\"configDirectory\":\"%s\"}}\\n' \"$id\" \"$cfg\"\n  exit 0\nfi\nprintf '%s\\n' \"$id\" >> \"{}\"\nif [ \"$id\" = \"acc-c2\" ]; then\n  printf '{{\"type\":\"result\",\"result\":\"acc-c2-ok\",\"session_id\":\"s-c2\"}}\\n'\n  exit 0\nfi\nmode=\"\"\nif [ -f \"{}\" ]; then mode=$(cat \"{}\"); fi\ncase \"$mode\" in\n  perm403) echo \"HTTP 403 Forbidden permission_error: workspace write denied\" >&2; exit 1 ;;\n  model_restricted) echo \"HTTP 403 organization does not have access to model claude-opus\" >&2; exit 1 ;;\n  ambig401) echo \"HTTP 401 Unauthorized\" >&2; exit 1 ;;\n  network) echo \"HTTP 503 temporarily unavailable ECONNRESET\" >&2; exit 1 ;;\n  keychain) echo \"SecKeychainCopyMatching user interaction is not allowed\" >&2; exit 1 ;;\n  org_mismatch) echo \"organization mismatch for requested account\" >&2; exit 1 ;;\n  usage_fail) echo \"usage api failed while refreshing quota\" >&2; exit 1 ;;\n  real_expiry) echo \"HTTP 401 token_expired: Please log in again\" >&2; exit 1 ;;\n  *) printf '{{\"type\":\"result\",\"result\":\"acc-c1-ok\",\"session_id\":\"s-c1\"}}\\n' ;;\nesac\n",
             calls_log.display(),
             calls_log.display(),
             mode_file.display(),
@@ -684,7 +688,7 @@ async fn multi_account_login_gate_concurrent_guard_and_new_session_switch() {
     write_exec(
         &fx.sub("bin").join("claude"),
         &format!(
-            "#!/bin/sh\nset -eu\ncfg=\"${{CLAUDE_CONFIG_DIR:-default}}\"\nid=$(basename \"$cfg\")\nif [ \"$1\" = \"auth\" ] && [ \"$2\" = \"status\" ]; then\n  case \"$cfg\" in\n    *canary*) printf '{{\"loggedIn\":false}}\\n'; exit 0 ;;\n  esac\n  printf '{{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"apiProvider\":\"firstParty\",\"email\":\"%s@example.com\",\"configDirectory\":\"%s\"}}\\n' \"$id\" \"$cfg\"\n  exit 0\nfi\nif [ \"$id\" = \"acc-m1\" ]; then\n  touch \"{}\"\n  i=0\n  while [ ! -f \"{}\" ] && [ \"$i\" -lt 100 ]; do sleep 0.05; i=$((i+1)); done\nfi\nprintf '{{\"type\":\"result\",\"result\":\"ok-%s\",\"session_id\":\"s-%s\"}}\\n' \"$id\" \"$id\"\n",
+            "#!/bin/sh\nafm=; case \" $* \" in *\" exec \"*\" - \") afm=exec ;; \" -p \"*) afm=p; if [ \"$#\" -gt 1 ]; then case \"$2\" in --*) ;; *) afm= ;; esac; fi; for afa in \"$@\"; do case \"$afa\" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n \"$afm\" ]; then afi=$(/bin/cat); if [ -z \"$afi\" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ \"$afm\" = p ]; then shift; set -- -p \"$afi\" \"$@\"; else afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$afi\"; fi; fi\nset -eu\ncfg=\"${{CLAUDE_CONFIG_DIR:-default}}\"\nid=$(basename \"$cfg\")\nif [ \"$1\" = \"auth\" ] && [ \"$2\" = \"status\" ]; then\n  case \"$cfg\" in\n    *canary*) printf '{{\"loggedIn\":false}}\\n'; exit 0 ;;\n  esac\n  printf '{{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"apiProvider\":\"firstParty\",\"email\":\"%s@example.com\",\"configDirectory\":\"%s\"}}\\n' \"$id\" \"$cfg\"\n  exit 0\nfi\nif [ \"$id\" = \"acc-m1\" ]; then\n  touch \"{}\"\n  i=0\n  while [ ! -f \"{}\" ] && [ \"$i\" -lt 100 ]; do sleep 0.05; i=$((i+1)); done\nfi\nprintf '{{\"type\":\"result\",\"result\":\"ok-%s\",\"session_id\":\"s-%s\"}}\\n' \"$id\" \"$id\"\n",
             started_flag.display(),
             release_flag.display()
         ),
@@ -1088,4 +1092,510 @@ async fn host_restart_reconnect_and_legacy_backup_restore_zero_auto_switch() {
     let db = DeskDb::open(&fx2.sub("data").join("agentflow.db"), None).expect("db");
     let events = db.list_events_after(0, 200).expect("events");
     assert!(!events.iter().any(|e| e.event_type == "provider.failover"));
+}
+
+const RECORDING_CLI: &str = r##"#!/usr/bin/python3
+import json, os, re, sys
+
+ROOT = "__ROOT__"
+NAME = os.path.basename(sys.argv[0])
+ARGS = sys.argv[1:]
+HOME_VAR = {"claude": "CLAUDE_CONFIG_DIR", "codex": "CODEX_HOME", "agy": "AGY_HOME"}[NAME]
+PLACES = [os.environ.get(HOME_VAR) or ""]
+if NAME == "agy":
+    PLACES += [os.environ.get("HOME", ""), " ".join(ARGS)]
+FOUND = next(filter(None, (re.search(r"/profiles/(acc-[^/ ]+)", place) for place in PLACES)), None)
+ACCOUNT = FOUND.group(1) if FOUND else "host"
+KNOWN = FOUND or PLACES[0] in ("", os.environ.get("HOME", "") + "/.codex")
+LOGGED_OUT = os.path.exists(os.path.join(ROOT, f"logged-out-{ACCOUNT}"))
+
+
+def record(text):
+    with open(os.path.join(ROOT, "calls"), "a+") as log:
+        log.write(json.dumps({"cli": NAME, "account": ACCOUNT, "text": text,
+                              "key": os.environ.get("ANTHROPIC_API_KEY", "")}) + "\n")
+        log.seek(0)
+        return len(log.readlines())
+
+
+def emit(value):
+    print(json.dumps(value), flush=True)
+
+
+def required(sent):
+    if not sent:
+        sys.stderr.write("fake cli: empty input\n")
+        sys.exit(97)
+    return sent
+
+
+def answer(mid, result):
+    emit({"jsonrpc": "2.0", "id": mid, "result": result})
+
+
+def messages():
+    for raw in sys.stdin:
+        try:
+            yield json.loads(raw)
+        except ValueError:
+            pass
+
+
+if "--version" in ARGS:
+    print({"claude": "2.1.300 (Claude Code)", "codex": "codex-cli 0.179.0", "agy": "agy 1.6.1"}[NAME])
+elif NAME == "claude" and ARGS[:2] == ["auth", "status"]:
+    signed_out = os.path.exists(os.path.join(ROOT, f"signed-out-{ACCOUNT}"))
+    emit({"loggedIn": "canary" not in PLACES[0] and not signed_out, "authMethod": "claude.ai", "apiProvider": "firstParty",
+          "email": f"{ACCOUNT}@example.com", "orgId": f"org-{ACCOUNT}", "configDirectory": PLACES[0]})
+elif NAME == "claude" and ("-p" in ARGS or "--print" in ARGS):
+    after = ARGS[ARGS.index("-p") + 1:] if "-p" in ARGS else []
+    typed = bool(after) and not after[0].startswith("--")
+    number = record(" ".join(ARGS) + ("" if typed else required(sys.stdin.read())))
+    if os.path.exists(os.path.join(ROOT, f"broken-{ACCOUNT}")):
+        sys.stderr.write("fake cli: broken\n")
+        sys.exit(1)
+    if LOGGED_OUT:
+        emit({"type": "assistant", "message": {"id": "m1", "model": "claude", "content": [],
+                                               "usage": {"input_tokens": 0, "output_tokens": 0}}})
+        sys.stderr.write("HTTP 401 token_expired: Please log in again\n")
+        sys.exit(1)
+    emit({"type": "result", "subtype": "success", "is_error": False, "result": "answer",
+          "session_id": f"claude-{number}"})
+elif NAME == "codex" and ARGS[:2] == ["login", "status"]:
+    print("Logged in using ChatGPT" if KNOWN else "Not logged in")
+    sys.exit(0 if KNOWN else 1)
+elif NAME == "codex" and ARGS[:1] == ["app-server"]:
+    for message in messages():
+        method, mid = message.get("method"), message.get("id")
+        if method == "initialize":
+            answer(mid, {"codexHome": PLACES[0]})
+        elif method == "config/read":
+            answer(mid, {"config": {"cli_auth_credentials_store": "file"}})
+        elif method == "account/read" and not KNOWN:
+            answer(mid, {"requiresOpenaiAuth": True, "account": None})
+        elif method == "account/read":
+            answer(mid, {"requiresOpenaiAuth": True, "userId": f"user-{ACCOUNT}",
+                         "workspaceRouting": {"chatgptAccountId": f"org-{ACCOUNT}"},
+                         "account": {"type": "chatgpt", "email": f"{ACCOUNT}@example.com",
+                                     "planType": "pro", "workspaceName": "ws"}})
+        elif method == "model/list":
+            answer(mid, {"data": []})
+        elif method == "account/rateLimits/read":
+            answer(mid, {"ordinaryUsageAllowed": True, "rateLimits": {"limitId": "codex", "primary": {
+                "usedPercent": 1, "windowDurationMins": 300, "resetsAt": 4102444800}}})
+elif NAME == "codex" and "exec" in ARGS:
+    number = record(" ".join(ARGS) + (required(sys.stdin.read()) if ARGS[-1] == "-" else ""))
+    if LOGGED_OUT:
+        sys.stderr.write("401 Unauthorized: not logged in\n")
+        sys.exit(1)
+    emit({"type": "thread.started", "thread_id": f"codex-{number}"})
+    emit({"type": "item.completed", "item": {"id": "m1", "type": "agent_message", "text": "answer"}})
+    emit({"type": "turn.completed", "usage": {"input_tokens": 1, "cached_input_tokens": 0, "output_tokens": 1}})
+elif NAME == "agy" and "acp" in ARGS:
+    session = None
+    for message in messages():
+        method, mid = message.get("method"), message.get("id")
+        if mid is None or method is None:
+            continue
+        if method == "initialize":
+            answer(mid, {"protocolVersion": 1, "agentCapabilities": {
+                "loadSession": True, "sessionCapabilities": {"resume": {}, "close": {}}}})
+        elif method in ("session/new", "session/resume", "session/load"):
+            session = message["params"].get("sessionId") or f"agy-{os.getpid()}"
+            answer(mid, {"sessionId": session})
+        elif method == "session/prompt":
+            required("".join(part.get("text", "") for part in message["params"]["prompt"]))
+            record(json.dumps(message["params"]["prompt"], ensure_ascii=False))
+            emit({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": session, "update": {
+                "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "answer"}}}})
+            answer(mid, {"stopReason": "end_turn"})
+        else:
+            answer(mid, {})
+            if method == "session/close":
+                break
+"##;
+
+const EARLIER_TEXT: &str = "EARLIER-PRIVATE-TEXT";
+const RECORDED_PROVIDERS: [&str; 3] = ["claude", "codex", "agy"];
+
+impl ServerFx {
+    async fn start_recording(tag: &str, multi_account: bool) -> Self {
+        let multi: &[(&str, &str)] = &[("AFDESK_MULTI_ACCOUNT_LOGIN_AVAILABLE", "1")];
+        Self::start_recording_with(tag, if multi_account { multi } else { &[] }).await
+    }
+
+    async fn start_recording_with(tag: &str, env: &[(&str, &str)]) -> Self {
+        let fx = Self::start(tag, env).await;
+        let script = RECORDING_CLI.replace("__ROOT__", &fx.root.display().to_string());
+        for name in RECORDED_PROVIDERS {
+            write_exec(&fx.sub("bin").join(name), &script);
+        }
+        write_exec(&fx.sub("bin").join("security"), "#!/bin/sh\nexit 44\n");
+        fx
+    }
+
+    fn received(&self) -> Vec<Value> {
+        fs::read_to_string(self.sub("calls"))
+            .unwrap_or_default()
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("recorded call"))
+            .collect()
+    }
+
+    async fn chat_with_earlier_text(&self, project: &str, provider: &str) -> String {
+        let made = self.create_session(project, provider, None).await;
+        let chat = made["sessionId"].as_str().expect("chat").to_string();
+        let first = self.send_and_wait(&chat, EARLIER_TEXT).await;
+        assert_eq!(first["turns"][0]["status"], "completed", "{first}");
+        chat
+    }
+
+    async fn verify_account(&self, id: &str, provider: &str) {
+        self.create_account(id, provider, id).await;
+        let (st, probed) = self
+            .api(
+                Method::POST,
+                &format!("/api/provider-accounts/{id}/probe?refresh=manual"),
+                Some(json!({ "refresh": "manual" })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "{probed}");
+    }
+}
+
+#[tokio::test]
+async fn chat_without_a_chosen_account_keeps_its_login_when_an_account_is_added() {
+    for multi_account in [false, true] {
+        for provider in RECORDED_PROVIDERS {
+            let fx = ServerFx::start_recording("keep-login", multi_account).await;
+            let project = fx.create_project("Keep", "proj-a").await;
+            let chat = fx.chat_with_earlier_text(&project, provider).await;
+            let unused = fx.create_session(&project, provider, None).await["sessionId"]
+                .as_str()
+                .expect("unused chat")
+                .to_string();
+            fx.create_account("acc-later", provider, "Later").await;
+
+            for text in ["second question", "third question"] {
+                let detail = fx.send_and_wait(&chat, text).await;
+                let last = detail["turns"].as_array().expect("turns").last().cloned();
+                assert_eq!(last.expect("turn")["status"], "completed", "{detail}");
+                assert!(detail["session"]["accountId"].is_null(), "{detail}");
+            }
+            let received = fx.received();
+            assert_eq!(received.len(), 3, "{provider}: {received:?}");
+            assert!(
+                received.iter().all(|call| call["account"] == "host"),
+                "{provider} multi={multi_account}: {received:?}"
+            );
+
+            if !multi_account {
+                fx.send_and_wait(&unused, "first words").await;
+                let received = fx.received();
+                let first = received.last().expect("first call of the unused chat");
+                assert_eq!(first["account"], "acc-later", "{provider}: {first}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn changing_the_provider_by_message_keeps_each_providers_own_login() {
+    for (first, second) in [("claude", "codex"), ("codex", "agy"), ("agy", "claude")] {
+        let fx = ServerFx::start_recording("provider-trip", false).await;
+        let project = fx.create_project("Trip", "proj-a").await;
+        let chat = fx.chat_with_earlier_text(&project, first).await;
+        fx.create_account("acc-second", second, "Second").await;
+        fx.create_account("acc-later", first, "Later").await;
+        for (provider, account) in [(second, "acc-second"), (first, "host")] {
+            let detail = fx
+                .post_and_wait(
+                    &chat,
+                    json!({
+                        "text": "next question",
+                        "modelSelection": { "provider": provider, "model": "default" }
+                    }),
+                )
+                .await;
+            let last = detail["turns"].as_array().expect("turns").last().cloned();
+            assert_eq!(last.expect("turn")["status"], "completed", "{detail}");
+            assert_eq!(detail["session"]["provider"], provider, "{detail}");
+            let received = fx.received();
+            let call = received.last().expect("call");
+            assert_eq!(call["cli"], provider, "{received:?}");
+            assert_eq!(call["account"], account, "{first}: {received:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_logged_out_host_is_not_kept_after_another_provider_answered() {
+    let fx = ServerFx::start_recording("logged-out-second", false).await;
+    let project = fx.create_project("Second", "proj-a").await;
+    let chat = fx.chat_with_earlier_text(&project, "codex").await;
+    fs::write(fx.sub("logged-out-host"), "").expect("log out host");
+    let choose = json!({ "provider": "claude", "model": "default" });
+    let failed = fx
+        .post_and_wait(&chat, json!({ "text": "hello", "modelSelection": choose }))
+        .await;
+    assert_eq!(failed["turns"][1]["error"]["code"], "auth_required");
+
+    fx.create_account("acc-later", "claude", "Later").await;
+    let answered = fx.send_and_wait(&chat, "hello again").await;
+    assert_eq!(answered["turns"][2]["status"], "completed", "{answered}");
+    assert_eq!(fx.received().last().expect("call")["account"], "acc-later");
+}
+
+#[tokio::test]
+async fn chat_that_never_got_an_answer_from_a_logged_out_host_uses_the_added_account() {
+    let fx = ServerFx::start_recording("logged-out-host", false).await;
+    fs::write(fx.sub("logged-out-host"), "").expect("log out host");
+    let project = fx.create_project("Out", "proj-a").await;
+    let made = fx.create_session(&project, "claude", None).await;
+    let chat = made["sessionId"].as_str().expect("chat");
+    let failed = fx.send_and_wait(chat, "hello").await;
+    assert_eq!(failed["turns"][0]["error"]["code"], "auth_required");
+
+    fx.create_account("acc-later", "claude", "Later").await;
+    let answered = fx.send_and_wait(chat, "hello again").await;
+    assert_eq!(answered["turns"][1]["status"], "completed", "{answered}");
+    assert_eq!(fx.received().last().expect("call")["account"], "acc-later");
+}
+
+#[tokio::test]
+async fn a_default_login_that_answered_before_the_update_stays_after_a_failed_login() {
+    let fx = ServerFx::start_recording("older-host", false).await;
+    let project = fx.create_project("Older", "proj-a").await;
+    let chat = fx.chat_with_earlier_text(&project, "codex").await;
+    let db = DeskDb::open(
+        &fx.sub("data").join("agentflow.db"),
+        Some(&af_desk_db::test_support::migrations_dir()),
+    )
+    .expect("open db");
+    db.with_conn(|conn| {
+        conn.execute(
+            "DELETE FROM desk_flags WHERE key = ?1",
+            [format!("session_login:{chat}:codex")],
+        )?;
+        Ok(())
+    })
+    .expect("leave the chat as an older server did");
+    db.clear_session_resume_token(&chat)
+        .expect("drop the resume record");
+
+    fs::write(fx.sub("logged-out-host"), "").expect("log out host");
+    let failed = fx.send_and_wait(&chat, "second question").await;
+    assert_eq!(
+        failed["turns"][1]["error"]["code"], "auth_required",
+        "{failed}"
+    );
+    fx.create_account("acc-later", "codex", "Later").await;
+    fx.send_and_wait(&chat, "third question").await;
+    let received = fx.received();
+    assert_eq!(received.len(), 3, "{received:?}");
+    assert!(
+        received.iter().all(|call| call["account"] == "host"),
+        "{received:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_login_that_never_answered_is_released_when_the_claude_login_check_fails() {
+    let env = [("AFDESK_CLAUDE_LIVE_PREFLIGHT", "1")];
+    let fx = ServerFx::start_recording_with("login-check", &env).await;
+    let project = fx.create_project("Check", "proj-a").await;
+    let made = fx.create_session(&project, "claude", None).await;
+    let chat = made["sessionId"].as_str().expect("chat");
+    fs::write(fx.sub("broken-host"), "").expect("break host");
+    let failed = fx.send_and_wait(chat, "hello").await;
+    assert_eq!(failed["turns"][0]["status"], "failed", "{failed}");
+    assert_ne!(
+        failed["turns"][0]["error"]["code"], "auth_required",
+        "{failed}"
+    );
+
+    fs::write(fx.sub("signed-out-host"), "").expect("sign out host");
+    fx.create_account("acc-later", "claude", "Later").await;
+    let refused = fx.send_and_wait(chat, "hello again").await;
+    assert_eq!(
+        refused["turns"][1]["error"]["code"], "account_login_required",
+        "{refused}"
+    );
+    let answered = fx.send_and_wait(chat, "and again").await;
+    assert_eq!(answered["turns"][2]["status"], "completed", "{answered}");
+    assert_eq!(fx.received().last().expect("call")["account"], "acc-later");
+}
+
+#[tokio::test]
+async fn changing_the_account_by_patch_starts_a_new_chat_like_switch_account() {
+    for provider in RECORDED_PROVIDERS {
+        let fx = ServerFx::start_recording("patch-switch", true).await;
+        let project = fx.create_project("Patch", "proj-a").await;
+        let chat = fx.chat_with_earlier_text(&project, provider).await;
+        fx.verify_account("acc-next", provider).await;
+        let path = format!("/api/sessions/{chat}");
+
+        let (mixed_st, mixed) = fx
+            .api(
+                Method::PATCH,
+                &path,
+                Some(json!({ "accountId": "acc-next", "title": "renamed" })),
+            )
+            .await;
+        assert_eq!(mixed_st, StatusCode::CONFLICT, "{mixed}");
+        assert_eq!(
+            mixed["error"]["code"],
+            "account_switch_new_session_required"
+        );
+
+        let (switch_st, switched) = fx
+            .api(
+                Method::POST,
+                &format!("{path}/switch-account"),
+                Some(json!({ "accountId": "acc-next" })),
+            )
+            .await;
+        let (patch_st, patched) = fx
+            .api(
+                Method::PATCH,
+                &path,
+                Some(json!({ "accountId": "acc-next" })),
+            )
+            .await;
+        assert_eq!(patch_st, switch_st, "{provider}: {patched} {switched}");
+        let (_, source) = fx.api(Method::GET, &path, None).await;
+        assert!(source["session"]["accountId"].is_null(), "{source}");
+        assert_ne!(source["session"]["title"], "renamed");
+        assert_eq!(source["turns"].as_array().map(Vec::len), Some(1));
+        if patch_st != StatusCode::OK {
+            assert_eq!(provider, "agy", "{patched}");
+            assert_eq!(patched["error"]["code"], switched["error"]["code"]);
+            continue;
+        }
+
+        let opened = patched["id"].as_str().expect("new chat id");
+        assert_ne!(opened, chat);
+        assert_eq!(patched["accountId"], "acc-next", "{patched}");
+        assert_eq!(
+            patched
+                .as_object()
+                .map(|session| session.keys().collect::<Vec<_>>()),
+            switched["session"]
+                .as_object()
+                .map(|session| session.keys().collect::<Vec<_>>())
+        );
+        let answered = fx.send_and_wait(opened, "next question").await;
+        assert_eq!(answered["turns"].as_array().map(Vec::len), Some(1));
+        let received = fx.received();
+        let last = received.last().expect("call on the new account");
+        assert_eq!(last["account"], "acc-next", "{last}");
+        let text = last["text"].as_str().expect("text");
+        assert!(text.contains("next question"), "{text}");
+        assert!(!text.contains(EARLIER_TEXT), "{text}");
+
+        let (clear_st, clear) = fx
+            .api(
+                Method::PATCH,
+                &format!("/api/sessions/{opened}"),
+                Some(json!({ "accountId": null })),
+            )
+            .await;
+        assert_eq!(clear_st, StatusCode::CONFLICT, "{clear}");
+        assert_eq!(clear["error"]["code"], "account_auto_switch_forbidden");
+        let (same_st, same) = fx
+            .api(
+                Method::PATCH,
+                &format!("/api/sessions/{opened}"),
+                Some(json!({ "accountId": "acc-next", "title": "renamed" })),
+            )
+            .await;
+        assert_eq!(same_st, StatusCode::OK, "{same}");
+        assert_eq!(same["id"], *opened);
+        assert_eq!(same["title"], "renamed");
+    }
+}
+
+#[tokio::test]
+async fn patching_to_an_api_key_account_starts_a_new_chat_and_checks_the_provider_first() {
+    for provider in RECORDED_PROVIDERS {
+        let fx = ServerFx::start_recording("patch-key", true).await;
+        fs::write(
+            fx.sub("data").join("secrets.json"),
+            r#"{"test_api_key":"fake-key-value"}"#,
+        )
+        .expect("secret");
+        let project = fx.create_project("Key", "proj-a").await;
+        let chat = fx.chat_with_earlier_text(&project, provider).await;
+        let (made_st, made) = fx
+            .api(
+                Method::POST,
+                "/api/provider-accounts",
+                Some(json!({
+                    "id": "acc-key",
+                    "providerKind": provider,
+                    "label": "Key",
+                    "authMode": "api_key",
+                    "vaultSecretRef": "vault:test_api_key"
+                })),
+            )
+            .await;
+        assert_eq!(made_st, StatusCode::CREATED, "{made}");
+        let path = format!("/api/sessions/{chat}");
+
+        for unknown in [json!("no-such-provider"), json!(null), json!(7)] {
+            let (st, refused) = fx
+                .api(
+                    Method::PATCH,
+                    &path,
+                    Some(json!({ "accountId": "acc-key", "provider": unknown })),
+                )
+                .await;
+            assert_eq!(st, StatusCode::BAD_REQUEST, "{refused}");
+            assert_eq!(refused["error"]["code"], "unknown_provider", "{refused}");
+        }
+
+        let (st, patched) = fx
+            .api(
+                Method::PATCH,
+                &path,
+                Some(json!({ "accountId": "acc-key", "provider": provider })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "{provider}: {patched}");
+        let opened = patched["id"].as_str().expect("new chat id");
+        assert_ne!(opened, chat);
+        assert_eq!(patched["accountId"], "acc-key");
+        let (_, source) = fx.api(Method::GET, &path, None).await;
+        assert!(source["session"]["accountId"].is_null(), "{source}");
+
+        if provider == "claude" {
+            let answered = fx.send_and_wait(opened, "next question").await;
+            assert_eq!(answered["turns"][0]["status"], "completed", "{answered}");
+            let received = fx.received();
+            let last = received.last().expect("call with the key");
+            assert_eq!(last["key"], "fake-key-value", "{last}");
+            let text = last["text"].as_str().expect("text");
+            assert!(text.contains("next question"), "{text}");
+            assert!(!text.contains(EARLIER_TEXT), "{text}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn changing_the_account_by_patch_keeps_the_chat_while_multi_account_is_off() {
+    let fx = ServerFx::start_recording("patch-off", false).await;
+    let project = fx.create_project("Off", "proj-a").await;
+    let chat = fx.chat_with_earlier_text(&project, "claude").await;
+    fx.create_account("acc-next", "claude", "Next").await;
+    let (st, patched) = fx
+        .api(
+            Method::PATCH,
+            &format!("/api/sessions/{chat}"),
+            Some(json!({ "accountId": "acc-next", "title": "renamed" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{patched}");
+    assert_eq!(patched["id"], *chat);
+    assert_eq!(patched["accountId"], "acc-next");
+    assert_eq!(patched["title"], "renamed");
 }

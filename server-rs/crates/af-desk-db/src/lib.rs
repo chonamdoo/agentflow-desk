@@ -7,6 +7,7 @@ pub mod automation_guards_pr_feedback;
 pub mod automations_schedule;
 pub mod bot_approvals;
 pub mod bot_browser_db;
+pub(crate) mod bot_capability_switches;
 pub mod bot_dashboard;
 pub mod bot_genui;
 pub mod bot_home_skills;
@@ -17,6 +18,8 @@ pub mod bot_skills_tone;
 pub mod bot_templates;
 pub mod bot_turn_context;
 pub mod bot_workflows;
+pub mod budget_alerts;
+pub mod budget_periods;
 pub mod channel_pairings;
 pub mod channel_tickets;
 pub mod connectors;
@@ -30,13 +33,16 @@ pub mod doctor_probe;
 pub mod factory;
 pub mod factory_duration;
 pub mod history_paging;
+pub mod limit_resume;
 pub mod lsp_install_intents;
+pub mod material_refs;
 pub mod memory_restore_review;
 pub mod memory_scope;
 pub mod migrate;
 pub mod mobile_push;
 pub mod models;
 pub mod multi_account;
+pub mod outbound_send_outcomes;
 mod personal_access;
 pub mod personal_assist;
 pub mod personal_connections;
@@ -65,12 +71,14 @@ pub mod session_lifecycle;
 pub mod session_tool_approvals;
 pub mod settings;
 pub(crate) mod settings_contract;
+pub(crate) mod settings_names;
 pub mod skill_release;
 pub mod starter_issues;
 pub mod storage_maintenance;
 pub mod subagent_stop;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
+mod tool_call_items;
 pub mod tool_schema;
 pub mod types;
 pub mod validation;
@@ -218,6 +226,7 @@ pub use settings::{
     resolve_effective_compaction_threshold, resolve_enabled_provider,
     resolve_known_model_context_window, resolve_session_body_with_enabled_provider,
 };
+pub use settings_names::{validate_usage_budget, validate_usage_percent, validate_usage_price};
 pub use starter_issues::{
     DEFAULT_STARTER_ISSUES_LIMIT, DEFAULT_STARTER_ISSUES_STALE_AFTER_SEC,
     MAX_STARTER_ISSUE_TITLE_CHARS, MAX_STARTER_ISSUES_LIMIT, StarterAfFailureSignal,

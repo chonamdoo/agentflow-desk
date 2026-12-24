@@ -942,23 +942,7 @@ impl DeskDb {
     }
 
     pub fn list_provider_accounts(&self) -> Result<Vec<Value>, DbError> {
-        self.with_conn(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT id, provider_kind, label, auth_mode, profile_isolation, profile_dir,
-                        vault_secret_ref, endpoint_url, enabled, priority, default_model,
-                        default_effort, created_at, updated_at, archived_at,
-                        default_display_number, display_alias, auth_generation
-                 FROM provider_accounts
-                 WHERE archived_at IS NULL
-                 ORDER BY priority ASC, created_at ASC",
-            )?;
-            let rows = stmt.query_map([], row_to_provider_account_json)?;
-            let mut out = Vec::new();
-            for row in rows {
-                out.push(row?);
-            }
-            Ok(out)
-        })
+        self.with_conn(list_provider_accounts_on_conn)
     }
 
     pub fn get_provider_account(&self, id: &str) -> Result<Value, DbError> {
@@ -3770,6 +3754,24 @@ impl DeskDb {
     }
 }
 
+pub(crate) fn list_provider_accounts_on_conn(conn: &Connection) -> Result<Vec<Value>, DbError> {
+    let mut stmt = conn.prepare(
+        "SELECT id, provider_kind, label, auth_mode, profile_isolation, profile_dir,
+                vault_secret_ref, endpoint_url, enabled, priority, default_model,
+                default_effort, created_at, updated_at, archived_at,
+                default_display_number, display_alias, auth_generation
+         FROM provider_accounts
+         WHERE archived_at IS NULL
+         ORDER BY priority ASC, created_at ASC",
+    )?;
+    let rows = stmt.query_map([], row_to_provider_account_json)?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
 fn row_to_provider_account_json(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
     let default_display_number = r.get::<_, i64>(15).unwrap_or(1).max(1);
     let display_alias: Option<String> = r.get::<_, Option<String>>(16).unwrap_or(None);
@@ -5082,6 +5084,11 @@ fn apply_settings_patch_on_conn_with_reply_style(
     crate::settings::validate_account_failover_patch(patch)?;
     validate_account_failover_accounts_on_conn(tx, patch)?;
     let mut base = try_read_persisted_settings_json(data_dir)?;
+    crate::settings_names::validate_changed_settings(
+        patch,
+        &base,
+        &crate::settings::read_usage_settings_json(data_dir),
+    )?;
     let prev_disabled = disabled_providers_from_settings(&base);
     merge_settings_value(&mut base, patch);
     crate::settings::sync_patch_touched_aliases(&mut base, patch);
@@ -5209,7 +5216,7 @@ fn persist_settings_on_conn_with_reply_style(
     write_atomic_json_file(&data_dir.join("settings.json"), settings, true)
 }
 
-fn is_map_delete_container(path: &[&str]) -> bool {
+pub(crate) fn is_map_delete_container(path: &[&str]) -> bool {
     matches!(
         path,
         ["projects"]

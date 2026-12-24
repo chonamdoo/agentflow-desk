@@ -747,6 +747,7 @@ impl ServerState {
         let batch3_state = Arc::new(Batch3State {
             personal_workflow_server,
             room_devices: Arc::downgrade(&batch2_state),
+            server_token: Some(auth.token.clone()),
             report_mcp_host: local_mcp_active.then(|| {
                 Arc::new(crate::self_improvement::report_mcp::ReportMcpHost {
                     realtime: Arc::clone(&batch4_state),
@@ -1032,6 +1033,20 @@ impl ServerState {
                     batch3_state.orchestration(),
                     crate::routes_batch3::sessions_inbox_orch::EnvRoleWakePort {
                         db: Arc::clone(fleet_db),
+                        state: Arc::clone(&batch3_state),
+                        realtime: Arc::clone(&batch4_state),
+                        data_dir: dir.clone(),
+                    },
+                    shutdown_tx.subscribe(),
+                );
+            }
+            if startup_plan.allows(StartupStep::SpawnLimitResumeLoop)
+                && let Some(resume_db) = &db
+            {
+                executed_startup_steps.push(StartupStep::SpawnLimitResumeLoop);
+                crate::limit_resume::spawn_limit_resume_loop(
+                    crate::automation_engine::AutomationRuntime {
+                        db: Arc::clone(resume_db),
                         state: Arc::clone(&batch3_state),
                         realtime: Arc::clone(&batch4_state),
                         data_dir: dir.clone(),
@@ -1576,6 +1591,11 @@ impl RunningServer {
     #[cfg(any(test, feature = "test-support"))]
     pub fn notify_workflow_runtime(&self) {
         self.state.batch3_state.workflow_notify.notify_one();
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn notify_limit_resume_loop(&self) {
+        self.state.batch3_state.limit_resume_notify.notify_one();
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -4165,8 +4185,15 @@ async fn dispatch_and_apply_lifecycle(
 ) -> Result<Response<BoxBody>, std::io::Error> {
     let is_resume_call = args.is_resume_call;
     let is_shutdown_call = args.is_shutdown_call;
-    let resp =
-        crate::auth::enforce_cors_credentials_guard(dispatch_authenticated(args, state).await?);
+    let dispatched = if crate::phone_send::is_send_execute(&args.parts.method, &args.decoded_path) {
+        let state = Arc::clone(state);
+        tokio::spawn(async move { dispatch_authenticated(args, &state).await })
+            .await
+            .map_err(std::io::Error::other)??
+    } else {
+        dispatch_authenticated(args, state).await?
+    };
+    let resp = crate::auth::enforce_cors_credentials_guard(dispatched);
     let status_is_ok = resp.status() == StatusCode::OK;
     let resume_succeeded = is_resume_call && status_is_ok;
     let shutdown_triggered = resume_succeeded || (is_shutdown_call && status_is_ok);

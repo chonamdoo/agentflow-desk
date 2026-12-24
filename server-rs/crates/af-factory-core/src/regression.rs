@@ -7,7 +7,9 @@ use crate::metrics::shas_match;
 use crate::state::{PrRef, Timestamp};
 
 pub const HEALTH_FAILURE_STREAK: u32 = 3;
+pub const HEALTH_MIN_INTERVAL_SECONDS: i64 = 60;
 pub const HEALTH_MAX_GAP_SECONDS: i64 = 180;
+pub const REVERT_LOOKUP_LIMIT: u32 = 3;
 
 const MIGRATION_DIRECTORIES: [&str; 8] = [
     "migrations",
@@ -95,6 +97,8 @@ pub struct WatchOutcome {
     pub result: WatchResult,
     #[serde(default)]
     pub failed_signals: Vec<SignalSource>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_deployment_record: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -135,6 +139,13 @@ pub struct RevertPrRecord {
     pub head_sha: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RevertCreation {
+    pub called: bool,
+    pub lookups: u32,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PostMergeRecord {
@@ -146,6 +157,8 @@ pub struct PostMergeRecord {
     pub health: Option<HealthProgress>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub human_reason: Option<HumanReason>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub creation: Option<RevertCreation>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revert: Option<RevertPrRecord>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -160,11 +173,13 @@ impl PostMergeRecord {
             outcome: WatchOutcome {
                 result: WatchResult::Watching,
                 failed_signals: Vec::new(),
+                no_deployment_record: false,
             },
             since,
             until,
             health: None,
             human_reason: None,
+            creation: None,
             revert: None,
             pr,
             resume_seq: None,
@@ -173,6 +188,114 @@ impl PostMergeRecord {
 
     pub fn resumed_after_failure(&self, resume_seq: u64) -> bool {
         self.outcome.result == WatchResult::Failed && resume_seq > self.resume_seq.unwrap_or(0)
+    }
+
+    pub fn is_revert_ready(&self) -> bool {
+        self.outcome.result == WatchResult::Failed
+            && self.human_reason.is_none()
+            && self
+                .revert
+                .as_ref()
+                .is_some_and(|revert| revert.check == RevertCheck::Exact)
+    }
+
+    pub fn has_unlinked_call(&self) -> bool {
+        self.revert.is_none() && self.creation.is_some_and(|creation| creation.called)
+    }
+
+    pub(crate) fn ask_human(&mut self, reason: HumanReason) -> bool {
+        if self.human_reason.is_some() {
+            return false;
+        }
+        self.human_reason = Some(reason);
+        if let Some(revert) = self.revert.as_mut() {
+            revert.check = RevertCheck::Pending;
+            revert.base_sha = None;
+            revert.head_sha = None;
+        }
+        true
+    }
+
+    pub(crate) fn intend_revert(&mut self) -> bool {
+        let allowed =
+            self.human_reason.is_none() && self.creation.is_none() && self.revert.is_none();
+        if allowed {
+            self.creation = Some(RevertCreation::default());
+        }
+        allowed
+    }
+
+    pub(crate) fn call_revert(&mut self) -> bool {
+        if self.human_reason.is_some() || self.revert.is_some() {
+            return false;
+        }
+        match self.creation.as_mut() {
+            Some(creation) if !creation.called => {
+                creation.called = true;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub(crate) fn refuse_revert(&mut self, reason: HumanReason) -> bool {
+        if !self.has_unlinked_call() || !self.ask_human(reason) {
+            return false;
+        }
+        if let Some(creation) = self.creation.as_mut() {
+            creation.called = false;
+        }
+        true
+    }
+
+    pub(crate) fn miss_revert(&mut self) -> bool {
+        if !self.has_unlinked_call() || self.human_reason.is_some() {
+            return false;
+        }
+        let lookups = self.creation.as_mut().map_or(0, |creation| {
+            creation.lookups = creation.lookups.saturating_add(1);
+            creation.lookups
+        });
+        lookups < REVERT_LOOKUP_LIMIT || self.ask_human(HumanReason::CreateFailed)
+    }
+
+    pub(crate) fn link_revert(&mut self, number: u64, url: String) -> bool {
+        let searching = self
+            .creation
+            .is_some_and(|creation| creation.called || self.human_reason.is_none());
+        if self.revert.is_some() || !searching {
+            return false;
+        }
+        self.human_reason = None;
+        self.revert = Some(RevertPrRecord {
+            number,
+            url,
+            check: RevertCheck::Pending,
+            base_sha: None,
+            head_sha: None,
+        });
+        true
+    }
+
+    pub(crate) fn compare_linked_revert(
+        &mut self,
+        check: RevertCheck,
+        base_sha: Option<String>,
+        head_sha: Option<String>,
+    ) -> bool {
+        let compared = base_sha.is_some() && head_sha.is_some();
+        let Some(revert) = self
+            .revert
+            .as_mut()
+            .filter(|_| compared || check == RevertCheck::Pending)
+        else {
+            return false;
+        };
+        revert.check = check;
+        revert.base_sha = base_sha;
+        revert.head_sha = head_sha;
+        self.human_reason = None;
+        true
     }
 }
 
@@ -293,6 +416,16 @@ pub fn judge_ci(runs: Option<&[WorkflowRun]>, requested_limit: usize) -> SignalV
     }
 }
 
+pub fn newest_deployment<'a>(
+    environment: &str,
+    deployments: &'a [Deployment],
+) -> Option<&'a Deployment> {
+    deployments
+        .iter()
+        .filter(|deployment| deployment.environment == environment)
+        .max_by_key(|deployment| (deployment.created_at, deployment.id))
+}
+
 pub fn judge_deployments(
     environments: &[String],
     deployments: Option<&[Deployment]>,
@@ -303,10 +436,7 @@ pub fn judge_deployments(
     let verdicts: Vec<SignalVerdict> = environments
         .iter()
         .map(|environment| {
-            let state = deployments
-                .iter()
-                .filter(|deployment| deployment.environment == *environment)
-                .max_by_key(|deployment| (deployment.created_at, deployment.id))
+            let state = newest_deployment(environment, deployments)
                 .and_then(|deployment| deployment.statuses.as_ref())
                 .and_then(|statuses| {
                     statuses
@@ -324,6 +454,18 @@ pub fn judge_deployments(
     combine_verdicts(&verdicts)
 }
 
+pub fn commit_has_no_deployment(
+    environments: &[String],
+    deployments: Option<&[Deployment]>,
+) -> bool {
+    !environments.is_empty()
+        && deployments.is_some_and(|listed| {
+            environments
+                .iter()
+                .all(|environment| newest_deployment(environment, listed).is_none())
+        })
+}
+
 impl HealthProgress {
     pub fn start(url: impl Into<String>) -> Self {
         Self {
@@ -332,6 +474,11 @@ impl HealthProgress {
             consecutive_failures: 0,
             all_passed: true,
         }
+    }
+
+    pub fn is_due(&self, at: Timestamp) -> bool {
+        self.last_checked_at
+            .is_none_or(|last| !(0..HEALTH_MIN_INTERVAL_SECONDS).contains(&at.saturating_sub(last)))
     }
 
     pub fn record(&self, since: Timestamp, url: &str, status: Option<u16>, at: Timestamp) -> Self {
@@ -401,6 +548,7 @@ pub fn decide_watch(readings: &SignalReadings, until: Timestamp) -> WatchOutcome
             .filter(|(_, reading)| reading.verdict == SignalVerdict::Fail)
             .map(|(source, _)| source)
             .collect(),
+        no_deployment_record: false,
     }
 }
 

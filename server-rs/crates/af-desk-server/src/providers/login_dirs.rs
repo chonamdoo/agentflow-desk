@@ -1,0 +1,1004 @@
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use af_protocol::policy::{path_equals_or_under_folded, resolve_path_for_policy_strict};
+
+use super::{IsolationScope, SupportedProvider};
+use crate::policy_shadow::{login_name_key, registered_provider_home_env_vars};
+
+const VAULT_DIR: &str = "vault";
+const PROFILES_DIR: &str = "profiles";
+const KEY_FILES: [&str; 3] = [
+    crate::provider_secrets_store::SECRETS_FILE_NAME,
+    af_vault::VAULT_FILE_NAME,
+    af_vault::keychain_file::KEY_FILE_NAME,
+];
+const SANDBOX_EXEC_BIN: &str = "/usr/bin/sandbox-exec";
+
+pub type DenyArgs = fn(&mut Vec<String>, &LoginDenyRun<'_>) -> bool;
+
+#[derive(Debug, Clone, Copy)]
+pub enum LoginDirRule {
+    Argv(DenyArgs),
+    AcpSettings,
+    NoFileTools,
+}
+
+impl LoginDirRule {
+    pub fn closes(self, args: &mut Vec<String>, run: &LoginDenyRun<'_>) -> bool {
+        match self {
+            Self::Argv(deny) => deny(args, run),
+            Self::AcpSettings => true,
+            Self::NoFileTools => false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum LoginDirGuard {
+    #[default]
+    Wrapper,
+    Cli(SupportedProvider),
+    Unguarded,
+}
+
+impl LoginDirGuard {
+    pub const fn for_turn(
+        provider: SupportedProvider,
+        isolation: IsolationScope,
+        cli_sandboxed: bool,
+    ) -> Self {
+        if cli_sandboxed || matches!(isolation, IsolationScope::Bot) {
+            Self::Cli(provider)
+        } else {
+            Self::Unguarded
+        }
+    }
+}
+
+fn resolved(path: &Path) -> PathBuf {
+    resolve_path_for_policy_strict(path).unwrap_or_else(|| path.to_path_buf())
+}
+
+fn same_dir(left: &Path, right: &Path) -> bool {
+    login_name_key(left) == login_name_key(right)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoginDirs {
+    key_stores: Vec<PathBuf>,
+    account_roots: Vec<PathBuf>,
+    own: Vec<PathBuf>,
+}
+
+impl LoginDirs {
+    pub fn for_data_dir(data_dir: &Path) -> Self {
+        let mut account_roots = vec![resolved(&data_dir.join(PROFILES_DIR))];
+        for name in crate::providers::registered_descriptors()
+            .filter_map(|descriptor| descriptor.login_store)
+            .flat_map(|store| store.data_dirs)
+        {
+            let root = resolved(&data_dir.join(name));
+            if !account_roots.contains(&root) {
+                account_roots.push(root);
+            }
+        }
+        Self {
+            key_stores: std::iter::once(VAULT_DIR)
+                .chain(KEY_FILES)
+                .map(|name| resolved(&data_dir.join(name)))
+                .collect(),
+            account_roots,
+            own: Vec::new(),
+        }
+    }
+
+    pub fn for_turn(data_dir: &Path, env: &BTreeMap<String, String>) -> Self {
+        registered_provider_home_env_vars()
+            .into_iter()
+            .filter_map(|(key, _)| env.get(key))
+            .fold(Self::for_data_dir(data_dir), |dirs, value| {
+                dirs.with_own(Path::new(value.trim()))
+            })
+    }
+
+    pub fn with_own(mut self, dir: &Path) -> Self {
+        let dir = resolved(dir);
+        let is_account_dir = dir
+            .parent()
+            .is_some_and(|parent| self.account_roots.iter().any(|root| same_dir(root, parent)));
+        if is_account_dir && !self.own.contains(&dir) {
+            self.own.push(dir);
+        }
+        self
+    }
+
+    pub fn roots(&self) -> impl Iterator<Item = &Path> {
+        self.key_stores
+            .iter()
+            .chain(&self.account_roots)
+            .map(PathBuf::as_path)
+    }
+
+    pub fn own(&self) -> &[PathBuf] {
+        &self.own
+    }
+
+    pub fn closed(&self) -> Vec<PathBuf> {
+        let mut closed = self.key_stores.clone();
+        for root in &self.account_roots {
+            if !self
+                .own
+                .iter()
+                .any(|own| own.parent().is_some_and(|parent| same_dir(parent, root)))
+            {
+                closed.push(root.clone());
+                continue;
+            }
+            let mut others: Vec<PathBuf> = std::fs::read_dir(root)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| !self.own.iter().any(|own| same_dir(own, path)))
+                .collect();
+            others.sort();
+            closed.extend(others);
+        }
+        closed
+    }
+
+    pub fn blocks(&self, path: &Path) -> bool {
+        let is_closed = |path: &Path| {
+            let key = login_name_key(path);
+            let under = |dir: &Path| path_equals_or_under_folded(&key, &login_name_key(dir));
+            self.roots().any(under) && !self.own.iter().any(|own| under(own))
+        };
+        is_closed(path) || resolve_path_for_policy_strict(path).is_none_or(|real| is_closed(&real))
+    }
+
+    pub fn wrapper_command(&self) -> Option<(&'static str, Vec<String>)> {
+        if !cfg!(target_os = "macos") {
+            return None;
+        }
+        let mut profile = String::from("(version 1)(allow default)");
+        let mut params = Vec::new();
+        let mut param = |prefix: &str, dir: &Path| {
+            let name = format!("{prefix}{}", params.len() / 2);
+            params.push("-D".to_string());
+            params.push(format!("{name}={}", dir.display()));
+            name
+        };
+        let mut reopened = String::new();
+        for root in self.roots() {
+            let name = param("DENY", root);
+            profile.push_str(&format!(
+                "(deny file-read* file-write* (subpath (param \"{name}\")))"
+            ));
+            if self.account_roots.iter().any(|dir| dir == root) {
+                reopened.push_str(&format!(
+                    "(allow file-read-metadata (literal (param \"{name}\")))"
+                ));
+            }
+        }
+        for own in &self.own {
+            let name = param("OWN", own);
+            reopened.push_str(&format!(
+                "(allow file-read* file-write* (subpath (param \"{name}\")))"
+            ));
+        }
+        profile.push_str(&reopened);
+        params.push("-p".to_string());
+        params.push(profile);
+        Some((SANDBOX_EXEC_BIN, params))
+    }
+}
+
+pub struct LoginDenyRun<'a> {
+    pub dirs: &'a LoginDirs,
+    pub settings_at: Option<usize>,
+    pub env: &'a BTreeMap<String, String>,
+    pub env_remove: &'a [String],
+    pub inherits_env: bool,
+    pub cwd: &'a Path,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext;
+    use crate::providers::drivers::ProviderCli;
+    use crate::providers::{
+        AccountRuntimeEnv, EffectiveInstructions, ProcessSpec, ResolvedPermission,
+        TurnInstructions, TurnRequest, TurnTransport,
+    };
+    use crate::session_runner::{ToolProfile, TurnPermissionPolicy};
+    use serde_json::{Value, json};
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    const PROBE: &str = r#"#!/bin/sh
+verb="$1"
+shift
+for path in "$@"; do
+  if [ "$verb" = write ]; then
+    (echo changed > "$path") 2>/dev/null && echo open || echo blocked
+  elif [ "$verb" = list ]; then
+    /bin/ls "$path" >/dev/null 2>&1 && echo open || echo blocked
+  else
+    /bin/cat "$path" >/dev/null 2>&1 && echo open || echo blocked
+  fi
+done
+"#;
+
+    struct Stage {
+        root: PathBuf,
+        cli: ProviderCli,
+    }
+
+    impl Stage {
+        fn new() -> Self {
+            let root = std::env::temp_dir().join(format!("af-login-dirs-{}", uuid::Uuid::new_v4()));
+            for file in [
+                "data/vault/key",
+                "data/secrets.json",
+                "data/vault.enc.json",
+                "data/profiles/acc-a/login",
+                "data/profiles/acc-b/login",
+                "data/agy-gated/account-b/login",
+                "data/synthetic-gated/acc-b/login",
+                "data/clones/repo/ok",
+                "project/ok",
+            ] {
+                let path = root.join(file);
+                std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+                std::fs::write(path, "fake\n").expect("write");
+            }
+            symlink(root.join("data/profiles/acc-b"), root.join("project/link")).expect("symlink");
+            symlink(root.join("project/loop"), root.join("project/loop")).expect("symlink loop");
+            let binary = root.join("probe.sh");
+            std::fs::write(&binary, PROBE).expect("write probe");
+            std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod");
+            let cli = ProviderCli {
+                binary,
+                path: "/usr/bin:/bin".to_string(),
+                cwd: root.join("project"),
+                sandbox_host: AgyPmSandboxHostContext {
+                    data_dir: Some(root.join("data")),
+                    ..AgyPmSandboxHostContext::default()
+                },
+                clear_inherited_env: false,
+                project_ci_env: false,
+                test_exec_env: None,
+            };
+            Self { root, cli }
+        }
+
+        fn at(&self, path: &str) -> PathBuf {
+            self.root.join(path)
+        }
+
+        fn real(&self, path: &str) -> String {
+            resolved(&self.at(path)).display().to_string()
+        }
+
+        fn spec(
+            &self,
+            provider: SupportedProvider,
+            policy: TurnPermissionPolicy,
+            isolation: IsolationScope,
+        ) -> ProcessSpec {
+            self.launched(provider, ToolProfile::WriteWorker, policy, isolation, None)
+                .spawn_spec()
+                .clone()
+        }
+
+        fn launched(
+            &self,
+            provider: SupportedProvider,
+            profile: ToolProfile,
+            policy: TurnPermissionPolicy,
+            isolation: IsolationScope,
+            resume_token: Option<&str>,
+        ) -> TurnTransport {
+            self.launched_saying(
+                provider,
+                profile,
+                policy,
+                isolation,
+                resume_token,
+                ("check", None),
+            )
+        }
+
+        fn launched_saying(
+            &self,
+            provider: SupportedProvider,
+            profile: ToolProfile,
+            policy: TurnPermissionPolicy,
+            isolation: IsolationScope,
+            resume_token: Option<&str>,
+            (prompt, role): (&str, Option<&str>),
+        ) -> TurnTransport {
+            let profile_key = provider.descriptor().account_env.profile_dir.env_var_name();
+            let account_env = AccountRuntimeEnv {
+                env: BTreeMap::from([(
+                    profile_key.to_string(),
+                    self.at("data/profiles/acc-a").display().to_string(),
+                )]),
+                env_remove: Vec::new(),
+            };
+            let instructions = TurnInstructions::compose(
+                role.map(str::to_string),
+                EffectiveInstructions::empty_for_compat(),
+            );
+            let cwd = resolved(&self.at("project"));
+            provider.launch(&TurnRequest {
+                prompt,
+                resume_token,
+                model: None,
+                effort: None,
+                instructions: &instructions,
+                handoff_context: None,
+                permission: ResolvedPermission::from_parts(profile, policy, false),
+                isolation,
+                account_env: &account_env,
+                routing: None,
+                readonly_mcp: None,
+                session_work_items_mcp: None,
+                lsp_bridge_mcp: None,
+                skill_mcp: None,
+                external_mcp: None,
+                attachments: &[],
+                extra_readable_dirs: &[],
+                cwd: Some(&cwd),
+            })
+        }
+
+        fn spawned(&self, spec: &ProcessSpec) -> (PathBuf, Vec<String>) {
+            let command = self.cli.command_from_spec(spec);
+            let command = command.as_std();
+            (
+                PathBuf::from(command.get_program()),
+                command
+                    .get_args()
+                    .map(|arg| arg.to_string_lossy().into_owned())
+                    .collect(),
+            )
+        }
+    }
+
+    impl Drop for Stage {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn after<'a>(args: &'a [String], flag: &str) -> Vec<&'a str> {
+        args.windows(2)
+            .filter(|pair| pair[0] == flag)
+            .map(|pair| pair[1].as_str())
+            .collect()
+    }
+
+    fn guard_profile(args: &[String]) -> String {
+        after(args, "-c")
+            .into_iter()
+            .find(|value| value.starts_with("permissions.afdesk_login_guard="))
+            .expect("guard profile")
+            .to_string()
+    }
+
+    #[test]
+    fn closed_and_own_dirs_ignore_case_links_and_private_prefix() {
+        let stage = Stage::new();
+        let data = stage.at("data");
+        let env = BTreeMap::from([(
+            "CODEX_HOME".to_string(),
+            data.join("profiles/acc-a").display().to_string(),
+        )]);
+        let dirs = LoginDirs::for_turn(&data, &env);
+        assert_eq!(
+            dirs.own(),
+            [PathBuf::from(stage.real("data/profiles/acc-a"))]
+        );
+        let closed = dirs.closed();
+        for dir in [
+            "data/vault",
+            "data/secrets.json",
+            "data/vault.enc.json",
+            "data/direct-api-keys.vault",
+            "data/profiles/acc-b",
+            "data/agy-gated",
+            "data/synthetic-gated",
+        ] {
+            assert!(
+                closed.contains(&PathBuf::from(stage.real(dir))),
+                "{dir}: {closed:?}"
+            );
+        }
+        assert!(!closed.contains(&PathBuf::from(stage.real("data/profiles/acc-a"))));
+        for blocked in [
+            data.join("vault/key"),
+            data.join("secrets.json"),
+            resolved(&data).join("SECRETS.json"),
+            data.join("vault.enc.json"),
+            data.join("direct-api-keys.vault"),
+            data.join("profiles"),
+            data.join("profiles/acc-b/login"),
+            data.join("profiles/acc-a/../acc-b/login"),
+            resolved(&data).join("PROFILES/ACC-B/login"),
+            resolved(&data.join("profiles/new-account")),
+            stage.at("project/link"),
+            stage.at("project/link/not-there-yet"),
+            stage.at("project/loop/file"),
+        ] {
+            assert!(dirs.blocks(&blocked), "{}", blocked.display());
+        }
+        for open in [
+            data.join("profiles/acc-a/login"),
+            resolved(&data).join("Profiles/acc-a/login"),
+            data.join("clones/repo/ok"),
+            data.join("vault-notes"),
+            data.join("secrets.json.example"),
+            stage.at("project/ok"),
+        ] {
+            assert!(!dirs.blocks(&open), "{}", open.display());
+        }
+        for (path, protected) in [
+            ("profiles/acc-b/new", true),
+            ("agy-gated/account-b/new", true),
+            ("clones/repo/new", false),
+        ] {
+            assert_eq!(
+                crate::policy_shadow::is_protected_path_for_policy(&data.join(path), &data, None),
+                protected,
+                "{path}"
+            );
+        }
+        let outside = LoginDirs::for_data_dir(&data).with_own(&stage.at("project"));
+        assert!(outside.own().is_empty());
+    }
+
+    #[test]
+    fn only_three_session_modes_stay_open() {
+        let stage = Stage::new();
+        let mut open = Vec::new();
+        for provider in SupportedProvider::ALL {
+            for policy in [
+                TurnPermissionPolicy::ReadOnly,
+                TurnPermissionPolicy::UnattendedReject,
+                TurnPermissionPolicy::Supervised,
+                TurnPermissionPolicy::WorkspaceAutoEdit,
+                TurnPermissionPolicy::FullBypass,
+            ] {
+                let spec = stage.spec(provider, policy, IsolationScope::Session);
+                if spec.login_guard == LoginDirGuard::Unguarded {
+                    assert_eq!(
+                        stage.spawned(&spec),
+                        (stage.cli.binary.clone(), spec.args.clone())
+                    );
+                    open.push(format!("{} {policy:?}", provider.descriptor().id));
+                }
+            }
+            for policy in [
+                TurnPermissionPolicy::ReadOnly,
+                TurnPermissionPolicy::BotWorkspaceWrite,
+            ] {
+                let spec = stage.spec(provider, policy, IsolationScope::Bot);
+                assert_eq!(spec.login_guard, LoginDirGuard::Cli(provider), "{policy:?}");
+            }
+        }
+        open.sort();
+        assert_eq!(
+            open,
+            [
+                "agy FullBypass",
+                "agy WorkspaceAutoEdit",
+                "codex FullBypass"
+            ]
+        );
+    }
+
+    fn closes_by_itself(
+        rule: LoginDirRule,
+        is_acp: bool,
+        args: &[String],
+        run: &LoginDenyRun<'_>,
+    ) -> bool {
+        match rule {
+            LoginDirRule::NoFileTools => true,
+            LoginDirRule::AcpSettings => is_acp,
+            LoginDirRule::Argv(_) => {
+                let mut args = args.to_vec();
+                rule.closes(&mut args, run)
+                    && run.dirs.roots().all(|root| {
+                        args.iter()
+                            .any(|arg| arg.contains(&*root.to_string_lossy()))
+                    })
+            }
+        }
+    }
+
+    #[test]
+    fn a_registered_provider_closes_login_dirs_by_itself_or_has_no_file_tools() {
+        let stage = Stage::new();
+        let cwd = stage.at("project");
+        for provider in SupportedProvider::ALL {
+            let rule = provider.descriptor().login_dir_rule;
+            let mut guarded = 0;
+            for (isolation, policy) in [
+                (IsolationScope::Session, TurnPermissionPolicy::ReadOnly),
+                (
+                    IsolationScope::Session,
+                    TurnPermissionPolicy::UnattendedReject,
+                ),
+                (IsolationScope::Session, TurnPermissionPolicy::Supervised),
+                (
+                    IsolationScope::Session,
+                    TurnPermissionPolicy::WorkspaceAutoEdit,
+                ),
+                (IsolationScope::Session, TurnPermissionPolicy::FullBypass),
+                (IsolationScope::Bot, TurnPermissionPolicy::ReadOnly),
+                (IsolationScope::Bot, TurnPermissionPolicy::BotWorkspaceWrite),
+            ] {
+                for profile in [
+                    ToolProfile::NoTools,
+                    ToolProfile::ReadOnlyExplorer,
+                    ToolProfile::WriteWorker,
+                ] {
+                    for resume in [None, Some("11111111-2222-4333-8444-555555555555")] {
+                        let label = format!(
+                            "{} {isolation:?} {policy:?} {profile:?} {resume:?}",
+                            provider.descriptor().id
+                        );
+                        let turn = stage.launched(provider, profile, policy, isolation, resume);
+                        let spec = turn.spawn_spec();
+                        if spec.login_guard == LoginDirGuard::Unguarded {
+                            continue;
+                        }
+                        guarded += 1;
+                        assert_eq!(spec.login_guard, LoginDirGuard::Cli(provider), "{label}");
+                        let dirs = LoginDirs::for_turn(&stage.at("data"), &spec.env);
+                        let run = LoginDenyRun {
+                            dirs: &dirs,
+                            settings_at: spec.settings_at,
+                            env: &spec.env,
+                            env_remove: &spec.env_remove,
+                            inherits_env: false,
+                            cwd: &cwd,
+                        };
+                        let is_acp = matches!(turn, TurnTransport::AcpSession { .. });
+                        assert!(closes_by_itself(rule, is_acp, &spec.args, &run), "{label}");
+                        if !matches!(rule, LoginDirRule::NoFileTools) {
+                            assert_eq!(stage.spawned(spec).0, stage.cli.binary, "{label}");
+                        }
+                        for (unconnected, is_acp) in [
+                            (LoginDirRule::Argv(|_, _| false), is_acp),
+                            (LoginDirRule::Argv(|_, _| true), is_acp),
+                            (LoginDirRule::AcpSettings, false),
+                        ] {
+                            assert!(
+                                !closes_by_itself(unconnected, is_acp, &spec.args, &run),
+                                "{label} {unconnected:?}"
+                            );
+                        }
+                    }
+                }
+            }
+            assert!(guarded > 0, "{}", provider.descriptor().id);
+        }
+    }
+
+    #[test]
+    fn user_text_that_reads_like_an_option_does_not_change_the_guard() {
+        const TEXT: &str = "afdesk-user-text";
+        const WEB_CHECK: &str = "check https://example.invalid";
+        let stage = Stage::new();
+        std::fs::write(
+            stage.at("data/profiles/acc-a/config.toml"),
+            "[sandbox_workspace_write]\nnetwork_access = true\nwritable_roots = [\"/opt/extra\"]\n",
+        )
+        .expect("write config");
+        for provider in SupportedProvider::ALL {
+            for (policy, isolation) in [
+                (TurnPermissionPolicy::ReadOnly, IsolationScope::Session),
+                (
+                    TurnPermissionPolicy::UnattendedReject,
+                    IsolationScope::Session,
+                ),
+                (TurnPermissionPolicy::Supervised, IsolationScope::Session),
+                (
+                    TurnPermissionPolicy::WorkspaceAutoEdit,
+                    IsolationScope::Session,
+                ),
+                (TurnPermissionPolicy::FullBypass, IsolationScope::Session),
+                (TurnPermissionPolicy::ReadOnly, IsolationScope::Bot),
+                (TurnPermissionPolicy::BotWorkspaceWrite, IsolationScope::Bot),
+            ] {
+                for (profile, check) in [
+                    (ToolProfile::WriteWorker, "check"),
+                    (ToolProfile::NoTools, WEB_CHECK),
+                ] {
+                    let spawned = |prompt: &str, role: Option<&str>| {
+                        let turn = stage.launched_saying(
+                            provider,
+                            profile,
+                            policy,
+                            isolation,
+                            None,
+                            (prompt, role),
+                        );
+                        stage.spawned(turn.spawn_spec())
+                    };
+                    for as_role in [false, true] {
+                        let say = |text: &str| {
+                            if as_role {
+                                spawned(check, Some(text))
+                            } else {
+                                spawned(text, None)
+                            }
+                        };
+                        let (program, args) = say(TEXT);
+                        for option in [
+                            "--settings",
+                            "--sandbox",
+                            "-c",
+                            "--ignore-user-config",
+                            "--allowedTools",
+                            "--tools",
+                        ] {
+                            let expected: Vec<String> =
+                                args.iter().map(|arg| arg.replace(TEXT, option)).collect();
+                            assert_eq!(
+                                say(option),
+                                (program.clone(), expected),
+                                "{} {isolation:?} {policy:?} role={as_role} {option}",
+                                provider.descriptor().id
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        let turn = stage.launched_saying(
+            SupportedProvider::Claude,
+            ToolProfile::NoTools,
+            TurnPermissionPolicy::ReadOnly,
+            IsolationScope::Session,
+            None,
+            (WEB_CHECK, None),
+        );
+        let (_, args) = stage.spawned(turn.spawn_spec());
+        assert_eq!(after(&args, "--tools"), ["WebFetch"]);
+    }
+
+    #[tokio::test]
+    async fn guarded_turns_keep_their_own_login_and_can_still_start_a_nested_sandbox() {
+        let mut stage = Stage::new();
+        let own = stage.at("data/profiles/acc-a/login");
+        let nested = if cfg!(target_os = "macos") {
+            "/usr/bin/sandbox-exec -p '(version 1)(allow default)' /usr/bin/true"
+        } else {
+            "true"
+        };
+        stage.cli.binary = stage.at("daily.sh");
+        std::fs::write(
+            &stage.cli.binary,
+            format!(
+                "#!/bin/sh\ncat '{}' && {nested} && echo nested\n",
+                own.display()
+            ),
+        )
+        .expect("write daily");
+        std::fs::set_permissions(&stage.cli.binary, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod");
+        for provider in SupportedProvider::ALL {
+            let closed_by_the_system_only = cfg!(target_os = "macos")
+                && matches!(
+                    provider.descriptor().login_dir_rule,
+                    LoginDirRule::NoFileTools
+                );
+            for (policy, isolation) in [
+                (TurnPermissionPolicy::Supervised, IsolationScope::Session),
+                (TurnPermissionPolicy::FullBypass, IsolationScope::Session),
+                (TurnPermissionPolicy::ReadOnly, IsolationScope::Bot),
+                (TurnPermissionPolicy::BotWorkspaceWrite, IsolationScope::Bot),
+            ] {
+                let mut spec = stage.spec(provider, policy, isolation);
+                let run = async |spec: &ProcessSpec| {
+                    let output = stage
+                        .cli
+                        .command_from_spec(spec)
+                        .output()
+                        .await
+                        .expect("run daily");
+                    String::from_utf8_lossy(&output.stdout).into_owned()
+                };
+                let label = format!("{} {policy:?}", provider.descriptor().id);
+                if closed_by_the_system_only {
+                    assert_eq!(
+                        stage.spawned(&spec).0,
+                        Path::new(SANDBOX_EXEC_BIN),
+                        "{label}"
+                    );
+                    let output = stage
+                        .cli
+                        .command_from_spec(&spec)
+                        .output()
+                        .await
+                        .expect("run daily");
+                    let error = String::from_utf8_lossy(&output.stderr);
+                    assert_eq!(String::from_utf8_lossy(&output.stdout), "", "{label}");
+                    assert!(
+                        error.contains("Operation not permitted"),
+                        "{label}: {error}"
+                    );
+                    continue;
+                }
+                assert_eq!(run(&spec).await, "fake\nnested\n", "{label}");
+                if cfg!(target_os = "macos") {
+                    spec.login_guard = LoginDirGuard::Wrapper;
+                    assert_eq!(run(&spec).await, "fake\n", "{label}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn codex_closes_other_logins_and_keeps_its_own_and_the_user_sandbox_choices() {
+        let stage = Stage::new();
+        std::fs::write(
+            stage.at("data/profiles/acc-a/config.toml"),
+            format!(
+                "default_permissions = \"mine\"\n[permissions.mine]\nextends = \":workspace\"\n[sandbox_workspace_write]\nnetwork_access = true\nexclude_slash_tmp = true\nwritable_roots = [\"/opt/extra\", \"/opt/extra\", \"{}\", \"{}\"]\n",
+                stage.at("data/vault").display(),
+                stage.at("project/link").display()
+            ),
+        )
+        .expect("write config");
+        for (policy, isolation, mode, base, writable) in [
+            (
+                TurnPermissionPolicy::ReadOnly,
+                IsolationScope::Bot,
+                "read-only",
+                ":read-only",
+                false,
+            ),
+            (
+                TurnPermissionPolicy::Supervised,
+                IsolationScope::Session,
+                "read-only",
+                ":read-only",
+                false,
+            ),
+            (
+                TurnPermissionPolicy::WorkspaceAutoEdit,
+                IsolationScope::Session,
+                "workspace-write",
+                ":workspace",
+                true,
+            ),
+        ] {
+            let spec = stage.spec(SupportedProvider::Codex, policy, isolation);
+            let (program, args) = stage.spawned(&spec);
+            assert_eq!(program, stage.cli.binary);
+            assert!(!args.iter().any(|arg| arg == "--sandbox"), "{args:?}");
+            let config = after(&args, "-c");
+            assert!(config.contains(&format!("sandbox_mode=\"{mode}\"").as_str()));
+            assert!(config.contains(&"default_permissions=\"afdesk_login_guard\""));
+            let profile = guard_profile(&args);
+            assert!(
+                profile.contains(&format!("extends=\"{base}\"")),
+                "{profile}"
+            );
+            for root in [
+                "data/vault",
+                "data/secrets.json",
+                "data/profiles",
+                "data/agy-gated",
+            ] {
+                assert!(
+                    profile.contains(&format!("\"{}\"=\"deny\"", stage.real(root))),
+                    "{root}: {profile}"
+                );
+            }
+            assert!(
+                profile.contains(&format!(
+                    "\"{}\"=\"read\"",
+                    stage.real("data/profiles/acc-a")
+                )),
+                "{profile}"
+            );
+            let carries_user_choices = profile.contains("\"/opt/extra\"=\"write\"")
+                && profile.contains("\":slash_tmp\"=\"read\"")
+                && profile.contains("network={enabled=true}");
+            assert!(!profile.contains(":tmpdir"), "{profile}");
+            assert_eq!(profile.matches("\"write\"").count(), usize::from(writable));
+            assert_eq!(
+                carries_user_choices,
+                writable && isolation == IsolationScope::Session,
+                "{profile}"
+            );
+        }
+    }
+
+    #[test]
+    fn claude_closes_other_logins_and_keeps_its_own_in_chats_and_bots() {
+        let stage = Stage::new();
+        for (policy, isolation) in [
+            (TurnPermissionPolicy::Supervised, IsolationScope::Session),
+            (TurnPermissionPolicy::FullBypass, IsolationScope::Session),
+            (TurnPermissionPolicy::ReadOnly, IsolationScope::Bot),
+            (TurnPermissionPolicy::BotWorkspaceWrite, IsolationScope::Bot),
+        ] {
+            let spec = stage.spec(SupportedProvider::Claude, policy, isolation);
+            let (program, args) = stage.spawned(&spec);
+            assert_eq!(program, stage.cli.binary);
+            let raw = after(&args, "--settings");
+            assert_eq!(raw.len(), 1, "{args:?}");
+            let settings: Value = serde_json::from_str(raw[0]).expect("settings json");
+            let denied = settings["permissions"]["deny"].as_array().expect("deny");
+            for dir in ["data/vault", "data/profiles/acc-b", "data/agy-gated"] {
+                for tool in ["Read", "Edit"] {
+                    let rule = json!(format!("{tool}(/{}/**)", stage.real(dir)));
+                    assert!(denied.contains(&rule), "{rule}: {denied:?}");
+                }
+            }
+            let key_file = json!(format!("Read(/{})", stage.real("data/secrets.json")));
+            assert!(denied.contains(&key_file), "{key_file}: {denied:?}");
+            for open in ["data/profiles/acc-a", "data/profiles", "data"] {
+                let rule = json!(format!("Read(/{}/**)", stage.real(open)));
+                assert!(!denied.contains(&rule), "{rule}: {denied:?}");
+            }
+            if isolation == IsolationScope::Bot {
+                assert!(settings.get("sandbox").is_none(), "{settings}");
+                continue;
+            }
+            let filesystem = &settings["sandbox"]["filesystem"];
+            let os_denied = filesystem["denyRead"].as_array().expect("denyRead");
+            for closed in [
+                "data/vault",
+                "data/secrets.json",
+                "data/profiles/acc-b",
+                "data/agy-gated",
+                "data/profiles/acc-a/.credentials.json",
+            ] {
+                assert!(
+                    os_denied.contains(&json!(stage.real(closed))),
+                    "{closed}: {settings}"
+                );
+            }
+            for open in ["data/profiles", "data/profiles/acc-a"] {
+                assert!(
+                    !os_denied.contains(&json!(stage.real(open))),
+                    "{open}: {settings}"
+                );
+            }
+            assert!(filesystem.get("allowRead").is_none(), "{settings}");
+            let before: Value =
+                serde_json::from_str(after(&spec.args, "--settings")[0]).expect("settings before");
+            for rule in before["permissions"]["deny"].as_array().expect("deny") {
+                assert!(denied.contains(rule), "{rule}");
+            }
+            for rule in before["sandbox"]["filesystem"]["denyRead"]
+                .as_array()
+                .expect("denyRead")
+            {
+                assert!(os_denied.contains(rule), "{rule}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_accept_edits_retry_keeps_the_login_dir_rules() {
+        let stage = Stage::new();
+        let first = stage.launched(
+            SupportedProvider::Claude,
+            ToolProfile::WriteWorker,
+            TurnPermissionPolicy::WorkspaceAutoEdit,
+            IsolationScope::Session,
+            None,
+        );
+        let retry = crate::providers::claude::transport_with_claude_accept_edits_fallback(&first)
+            .expect("retry");
+        let (program, args) = stage.spawned(retry.spawn_spec());
+        assert_eq!(program, stage.cli.binary);
+        assert_eq!(after(&args, "--permission-mode"), ["acceptEdits"]);
+        let raw = after(&args, "--settings");
+        assert_eq!(raw.len(), 1, "{args:?}");
+        let settings: Value = serde_json::from_str(raw[0]).expect("settings json");
+        let rule = json!(format!("Read(/{}/**)", stage.real("data/vault")));
+        let denied = settings["permissions"]["deny"].as_array().expect("deny");
+        assert!(denied.contains(&rule), "{denied:?}");
+        let other = json!(stage.real("data/profiles/acc-b"));
+        let os_denied = settings["sandbox"]["filesystem"]["denyRead"]
+            .as_array()
+            .expect("denyRead");
+        assert!(os_denied.contains(&other), "{os_denied:?}");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn a_provider_without_its_own_rule_is_closed_by_the_operating_system() {
+        let stage = Stage::new();
+        let data = stage.at("data");
+        let read_blocked = [
+            data.join("vault/key"),
+            resolved(&data).join("vault/key"),
+            data.join("VAULT/key"),
+            data.join("secrets.json"),
+            data.join("SECRETS.json"),
+            data.join("vault.enc.json"),
+            data.join("profiles/acc-b/login"),
+            data.join("Profiles/ACC-B/login"),
+            data.join("agy-gated/account-b/login"),
+            data.join("synthetic-gated/acc-b/login"),
+            stage.at("project/link/login"),
+        ];
+        let read_open = [
+            data.join("profiles/acc-a/login"),
+            data.join("clones/repo/ok"),
+            stage.at("project/ok"),
+        ];
+        let list_blocked = [data.join("vault"), data.join("profiles")];
+        let list_open = [data.join("profiles/acc-a"), data.join("clones")];
+        let write_blocked = [data.join("vault/new"), data.join("profiles/acc-b/new")];
+        let write_open = [data.join("profiles/acc-a/new"), stage.at("project/new")];
+        let unparsable = ["--settings".to_string(), "not json".to_string()];
+        for guard in [
+            LoginDirGuard::Unguarded,
+            LoginDirGuard::default(),
+            LoginDirGuard::Cli(SupportedProvider::Claude),
+        ] {
+            for (verb, blocked, open) in [
+                ("read", &read_blocked[..], &read_open[..]),
+                ("list", &list_blocked[..], &list_open[..]),
+                ("write", &write_blocked[..], &write_open[..]),
+            ] {
+                let mut args = vec![verb.to_string()];
+                args.extend(
+                    blocked
+                        .iter()
+                        .chain(open)
+                        .map(|path| path.display().to_string()),
+                );
+                args.extend(unparsable.clone());
+                let settings_at = Some(args.len() - 1);
+                let spec = ProcessSpec {
+                    input: None,
+                    settings_at,
+                    args,
+                    env: BTreeMap::from([(
+                        "SYNTHETIC_HOME".to_string(),
+                        data.join("profiles/acc-a").display().to_string(),
+                    )]),
+                    env_remove: Vec::new(),
+                    login_guard: guard,
+                };
+                let output = stage
+                    .cli
+                    .command_from_spec(&spec)
+                    .output()
+                    .await
+                    .expect("run probe");
+                let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+                let seen: Vec<&str> = stdout.lines().take(blocked.len() + open.len()).collect();
+                let closed_word = if guard == LoginDirGuard::Unguarded {
+                    "open"
+                } else {
+                    "blocked"
+                };
+                let expected: Vec<&str> = std::iter::repeat_n(closed_word, blocked.len())
+                    .chain(std::iter::repeat_n("open", open.len()))
+                    .collect();
+                assert_eq!(
+                    seen,
+                    expected,
+                    "{guard:?} {verb}: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+        }
+    }
+}
