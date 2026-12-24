@@ -8369,8 +8369,9 @@ mod tests {
                 )?;
                 conn.execute(
                     "INSERT INTO usage_ledger (session_id, turn_id, thread_id, provider, model, \
-                     role, source, ts, updated_at) \
-                     VALUES (?1, 'one', ?1, 'claude', 'm', 'agent', 'session', ?2, ?2)",
+                     role, source, ts, updated_at, account_id) \
+                     VALUES (?1, 'one', ?1, 'claude', 'm', 'agent', 'session', ?2, ?2, \
+                     'default:claude')",
                     params![sid, "2026-01-01T00:00:00Z"],
                 )?;
                 Ok(())
@@ -8397,6 +8398,46 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn an_answer_from_another_provider_does_not_keep_an_unanswered_login() {
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).unwrap();
+        let (session, _) = db
+            .create_session(
+                &json!({ "provider": "claude", "cwd": "/tmp/ws" }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
+            .expect("create session");
+        let sid = session.id.as_str();
+        db.with_conn(|conn| {
+            for (turn, provider, status) in
+                [("one", "codex", "completed"), ("two", "claude", "failed")]
+            {
+                conn.execute(
+                    "INSERT INTO turns (id, thread_id, session_id, status, started_at) \
+                     VALUES (?1, ?2, ?2, ?3, '2026-01-01T00:00:00Z')",
+                    params![turn, sid, status],
+                )?;
+                conn.execute(
+                    "INSERT INTO usage_ledger (session_id, turn_id, thread_id, provider, model, \
+                     role, source, ts, updated_at, account_id) \
+                     VALUES (?1, ?2, ?1, ?3, 'm', 'agent', 'session', ?4, ?4, ?5)",
+                    params![
+                        sid,
+                        turn,
+                        provider,
+                        "2026-01-01T00:00:00Z",
+                        format!("default:{provider}")
+                    ],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        db.set_session_login_in_use(sid, "claude", None).unwrap();
+        db.release_unproven_session_login(sid, "claude").unwrap();
+        assert_eq!(db.session_login_in_use(sid, "claude").unwrap(), None);
     }
 
     #[test]
