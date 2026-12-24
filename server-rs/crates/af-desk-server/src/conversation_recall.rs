@@ -6,6 +6,7 @@ use af_desk_db::conversation_recall::{
     ResolvedOneShotQuote, canonicalize_quote_refs, check_client_message_idempotency,
     parse_and_validate_quote_refs,
 };
+use af_desk_db::material_refs::MATERIAL_REF_KEY;
 use af_desk_db::{DbError, DeskDb, SessionRecord};
 use bytes::Bytes;
 use http::StatusCode;
@@ -517,6 +518,9 @@ fn idempotency_check_payload(canonical_refs: &[QuoteRef], body: &Value) -> Value
     if let Some(excludes) = body.get("excludeMemoryIds") {
         payload["excludeMemoryIds"] = excludes.clone();
     }
+    if let Some(material) = body.get(MATERIAL_REF_KEY) {
+        payload[MATERIAL_REF_KEY] = material.clone();
+    }
     payload
 }
 
@@ -855,7 +859,7 @@ pub async fn maybe_reject_room_quote_promotion(
     ))
 }
 
-fn escape_xml_text(raw: &str) -> String {
+pub(crate) fn escape_xml_text(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for ch in raw.chars() {
         match ch {
@@ -868,7 +872,7 @@ fn escape_xml_text(raw: &str) -> String {
     out
 }
 
-fn escape_xml_attr(raw: &str) -> String {
+pub(crate) fn escape_xml_attr(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for ch in raw.chars() {
         match ch {
@@ -1417,6 +1421,7 @@ mod tests {
                 proj_a.id.clone(),
             ])),
             subagent_control: None,
+            work_tasks: None,
         };
         let scoped_search = handle_owner_transcript_search(
             &scoped_ctx,
@@ -1766,6 +1771,7 @@ mod tests {
             capability_probe: crate::capability::ProbeCtx::default().with_settings(&settings),
             recall_scope: Ok(RecallProjectScope::Projects(vec![proj_a.id.clone()])),
             subagent_control: None,
+            work_tasks: None,
         };
 
         let missing_src = handle_get_item_source(&sess_b.id, "nonexistent-item", &scoped_ctx).await;
@@ -2030,6 +2036,7 @@ mod tests {
             capability_probe: crate::capability::ProbeCtx::default().with_settings(&settings),
             recall_scope: Ok(RecallProjectScope::Unrestricted),
             subagent_control: None,
+            work_tasks: None,
         };
 
         for query_project_id in [af_public_id, proj.id.as_str()] {

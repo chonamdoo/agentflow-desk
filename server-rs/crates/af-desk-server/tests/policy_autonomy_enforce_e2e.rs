@@ -1411,7 +1411,7 @@ async fn b2_mobile_bot_write_mode_and_room_turns_stay_read_only_without_bypass()
             );
         } else {
             assert!(
-                line.contains("--sandbox read-only")
+                line.contains("sandbox_mode=\"read-only\"")
                     && !line.contains("sandbox_mode=\"workspace-write\"")
                     && !line.contains("--dangerously-bypass-approvals-and-sandbox"),
                 "B2: mobile-patched codex bot must run in read-only sandbox without workspace-write or bypass: {line}"
@@ -1439,7 +1439,7 @@ async fn b2_mobile_bot_write_mode_and_room_turns_stay_read_only_without_bypass()
             );
         } else {
             assert!(
-                owner_line.contains("--sandbox read-only")
+                owner_line.contains("sandbox_mode=\"read-only\"")
                     && !owner_line.contains("sandbox_mode=\"workspace-write\"")
                     && !owner_line.contains("--dangerously-bypass-approvals-and-sandbox"),
                 "B2: owner turn on mobile-patched codex bot must still stay read-only: {owner_line}"
@@ -1504,7 +1504,7 @@ async fn b2_mobile_bot_write_mode_and_room_turns_stay_read_only_without_bypass()
     fx.wait_room_idle("room-b2-policy", 4).await;
     let room_mobile_line = fx.invocation_lines().pop().expect("room mobile line");
     assert!(
-        room_mobile_line.contains("--sandbox read-only")
+        room_mobile_line.contains("sandbox_mode=\"read-only\"")
             && !room_mobile_line.contains("sandbox_mode=\"workspace-write\"")
             && !room_mobile_line.contains("--dangerously-bypass-approvals-and-sandbox"),
         "B2: mobile room message targeting owner workspace_write bot must be clamped to read-only: {room_mobile_line}"
@@ -1918,7 +1918,7 @@ async fn f2_actor_recording_transactional_no_promotion_and_legacy_boundary() {
     fx.wait_bot_message("bot-f2-tamper", bot_mid).await;
     let bot_line = fx.invocation_lines().pop().expect("f2 bot line");
     assert!(
-        bot_line.contains("--sandbox read-only")
+        bot_line.contains("sandbox_mode=\"read-only\"")
             && !bot_line.contains("sandbox_mode=\"workspace-write\""),
         "F2: non-owner instructions PATCH on workspace_write bot must narrow actor to read-only: {bot_line}"
     );
@@ -2156,7 +2156,7 @@ printf '{{"type":"turn.completed","usage":{{"input_tokens":10,"output_tokens":5}
         .find(|l| l.contains("F3_ROOM_MOBILE_QUEUED"))
         .expect("mobile queued room invocation");
     assert!(
-        mobile_room_line.contains("--sandbox read-only")
+        mobile_room_line.contains("sandbox_mode=\"read-only\"")
             && !mobile_room_line.contains("sandbox_mode=\"workspace-write\""),
         "F3: mobile queued room turn behind owner chain must run read-only: {mobile_room_line}"
     );
@@ -2202,8 +2202,8 @@ async fn f4_codex_unattended_supervised_enforces_readonly_sandbox() {
 
     let line = fx.invocation_lines().pop().expect("f4 codex invocation");
     assert!(
-        line.contains("--sandbox read-only"),
-        "F4: Codex unattended supervised turn must enforce --sandbox read-only: {line}"
+        line.contains("sandbox_mode=\"read-only\""),
+        "F4: Codex unattended supervised turn must enforce sandbox_mode=\"read-only\": {line}"
     );
     assert!(
         line.contains("approval_policy=\"never\""),
@@ -2437,8 +2437,8 @@ async fn issue_676_codex_interactive_supervised_enforces_readonly_never_approval
         .pop()
         .expect("codex supervised turn1 invocation");
     assert!(
-        turn1_line.contains("--sandbox read-only"),
-        "issue #676: codex interactive supervised fresh turn must pass --sandbox read-only: {turn1_line}"
+        turn1_line.contains("sandbox_mode=\"read-only\""),
+        "issue #676: codex interactive supervised fresh turn must pass sandbox_mode=\"read-only\": {turn1_line}"
     );
     assert!(
         turn1_line.contains("approval_policy=\"never\""),
@@ -2606,7 +2606,7 @@ async fn mobile_binding_switch_route_narrows_the_bot_like_the_patch_route() {
     fx.wait_bot_message("bot-pr7-bind", mid).await;
     let after_line = fx.invocation_lines().pop().expect("owner after line");
     assert!(
-        after_line.contains("--sandbox read-only")
+        after_line.contains("sandbox_mode=\"read-only\"")
             && !after_line.contains("sandbox_mode=\"workspace-write\"")
             && !after_line.contains("--dangerously-bypass-approvals-and-sandbox"),
         "a mobile binding switch must narrow later owner turns to read-only like a mobile PATCH: {after_line}"
@@ -2773,7 +2773,7 @@ printf '{{"type":"turn.completed","usage":{{"input_tokens":10,"output_tokens":5}
         "an owner queued room turn keeps the owner grant: {owner_line}"
     );
     assert!(
-        mobile_line.contains("--sandbox read-only")
+        mobile_line.contains("sandbox_mode=\"read-only\"")
             && !mobile_line.contains("sandbox_mode=\"workspace-write\""),
         "a mobile queue-endpoint room turn runs read-only: {mobile_line}"
     );
@@ -2886,7 +2886,7 @@ async fn mobile_provider_binding_update_narrows_bound_bots_like_the_switch_route
     fx.wait_bot_message("bot-c3-put", mid).await;
     let after_line = fx.invocation_lines().pop().expect("owner after line");
     assert!(
-        after_line.contains("--sandbox read-only")
+        after_line.contains("sandbox_mode=\"read-only\"")
             && !after_line.contains("sandbox_mode=\"workspace-write\"")
             && !after_line.contains("--dangerously-bypass-approvals-and-sandbox"),
         "a mobile binding update must narrow later owner turns to read-only like a binding switch: {after_line}"

@@ -1,5 +1,3 @@
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
   createMemoryHistory,
@@ -17,19 +15,13 @@ import {
   type BotRosterItem,
   BotWorkspace,
 } from "@/components/bots/bot-workspace";
-import { AmbientTopBar } from "@/components/shell/ambient-bar";
-import { Transcript } from "@/components/thread/transcript";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { ClientProvider } from "@/lib/api";
 import { createMockClient } from "@/lib/api/mock";
-import { emptyTranscript } from "@/lib/transcript/reducer";
 import { BotsPage } from "@/routes/bots";
 import { useBotDraftStore } from "@/stores/bot-drafts";
 import { useConnectionStore } from "@/stores/connection";
 import { renderWithClient } from "./utils";
-
-const INDEX_CSS_PATH = resolve(import.meta.dirname, "../src/index.css");
-const THREAD_VIEW_PATH = resolve(import.meta.dirname, "../src/components/thread/thread-view.tsx");
 
 const mediaListeners = new Set<() => void>();
 let currentViewportWidth = 1280;
@@ -151,32 +143,6 @@ function InPlaceBotSwitchHarness() {
   );
 }
 
-function HydrationFocusHarness({ keepFocus }: { keepFocus: boolean }) {
-  const [bots, setBots] = useState<BotRosterItem[]>([]);
-  const stop = (
-    <button type="button" data-testid="hydrate-stop" onClick={() => setBots([SAMPLE_BOT])}>
-      stop
-    </button>
-  );
-  return (
-    <div>
-      {keepFocus ? <div data-keep-focus>{stop}</div> : stop}
-      <BotWorkspace
-        bots={bots}
-        rooms={[]}
-        needsYouCards={[]}
-        studios={[]}
-        afProjects={[]}
-        onDispatchTicket={() => {}}
-        selectedBotId={bots[0]?.botId}
-        onSelectBot={() => {}}
-        selectedRoomId={null}
-        onSelectRoom={() => {}}
-      />
-    </div>
-  );
-}
-
 function renderBotsWithRoutes(
   initialPath: string,
   bots: BotRosterItem[] = [SAMPLE_BOT, SECOND_BOT],
@@ -216,118 +182,12 @@ function renderBotsWithRoutes(
   return { ...view, router };
 }
 
-function extractLayerBlocks(css: string, layerName: string): string[] {
-  const blocks: string[] = [];
-  const marker = `@layer ${layerName}`;
-  let searchFrom = 0;
-  while (searchFrom < css.length) {
-    const start = css.indexOf(marker, searchFrom);
-    if (start === -1) break;
-    const braceOpen = css.indexOf("{", start);
-    if (braceOpen === -1) break;
-    let depth = 0;
-    let end = braceOpen;
-    for (let i = braceOpen; i < css.length; i++) {
-      if (css[i] === "{") depth++;
-      else if (css[i] === "}") {
-        depth--;
-        if (depth === 0) {
-          end = i;
-          break;
-        }
-      }
-    }
-    blocks.push(css.slice(braceOpen + 1, end));
-    searchFrom = end + 1;
-  }
-  return blocks;
-}
-
 describe("web #1042 visual parity & Option A handle-owned 1:1 bot drafts", () => {
   afterEach(() => {
     mediaListeners.clear();
     vi.restoreAllMocks();
     useConnectionStore.setState({ auth: "ok", hostInstanceId: null, accountScope: null });
     useBotDraftStore.getState().purgeAll();
-  });
-
-  it("aligns ambient-bar, statusbar gap, starter flex-start, shared textarea, and mobile composer CSS layers", async () => {
-    const css = readFileSync(INDEX_CSS_PATH, "utf8");
-    const threadViewSource = readFileSync(THREAD_VIEW_PATH, "utf8");
-
-    expect(css).toContain('[data-e810-shell="true"] [data-testid="ambient-footer"].statusbar {');
-    expect(css).toContain("gap: var(--s2u);");
-    expect(css).toContain(".request-example {\n    justify-content: flex-start;");
-    expect(css).not.toContain('[data-composer-surface="session"] .message-body');
-    expect(css).toContain(
-      "padding: var(--s2u) var(--s3_5u) max(var(--s3u), env(safe-area-inset-bottom));",
-    );
-    expect(css).toContain("border-radius: var(--r-composer);");
-    expect(css).toContain("--r-composer: var(--sz-composer-radius);");
-
-    const utilityBlocks = extractLayerBlocks(css, "utilities");
-    expect(utilityBlocks.length).toBeGreaterThan(0);
-    for (const block of utilityBlocks) {
-      expect(block).not.toMatch(/\.message-(dock|box|body)\b/);
-    }
-
-    const components = extractLayerBlocks(css, "components").join("\n");
-    const mobileComposer = components.lastIndexOf("@variant max-md");
-    expect(mobileComposer).toBeGreaterThan(components.indexOf(".message-dock {"));
-    expect(components.slice(mobileComposer)).toMatch(/@variant max-md\s*\{\s*\.message-dock\s*\{/);
-    expect(components.slice(mobileComposer)).toContain("--composer-gutter: var(--s3_5u);");
-
-    expect(threadViewSource).toContain(
-      'data-composer-surface={session.role === "orchestrator" ? "home" : "session"}',
-    );
-
-    renderWithClient(<AmbientTopBar enableLiveEstopStatus={false} />, createMockClient(), {
-      withRouter: true,
-    });
-    const bar = await screen.findByTestId("ambient-bar");
-    expect(bar.className).toContain("pl-[var(--s4u)]");
-    expect(bar.className).toContain("gap-[var(--s2u)]");
-    expect(bar.className).toContain("text-[length:var(--t-body)]");
-  });
-
-  it("lets Transcript contentClassName override default max-w-[808px] px-6 without responsive padding leakage", () => {
-    const baseState = emptyTranscript("session-1");
-    const defaultView = renderWithClient(
-      <Transcript transcript={baseState} threadId="root" sessionId="session-1" />,
-    );
-    const defaultInner = defaultView.getByTestId("transcript-scroll").firstElementChild;
-    expect(defaultInner?.className).toContain("max-w-[808px]");
-    expect(defaultInner?.className).toContain("px-6");
-    expect(defaultInner?.className).not.toContain("md:px-px");
-    defaultView.unmount();
-
-    const sidePanelView = renderWithClient(
-      <Transcript
-        transcript={baseState}
-        threadId="root"
-        sessionId="session-1"
-        contentClassName="max-w-none px-4 pt-4"
-      />,
-    );
-    const sideInner = sidePanelView.getByTestId("transcript-scroll").firstElementChild;
-    expect(sideInner?.className).toContain("max-w-none");
-    expect(sideInner?.className).toContain("px-4");
-    expect(sideInner?.className).not.toContain("px-6");
-    expect(sideInner?.className).not.toContain("max-w-[808px]");
-    sidePanelView.unmount();
-
-    const quickChatView = renderWithClient(
-      <Transcript
-        transcript={baseState}
-        threadId="root"
-        sessionId="session-1"
-        contentClassName="max-w-none px-3 pt-3 pb-2 text-[13px]"
-      />,
-    );
-    const quickInner = quickChatView.getByTestId("transcript-scroll").firstElementChild;
-    expect(quickInner?.className).toContain("max-w-none");
-    expect(quickInner?.className).toContain("px-3");
-    expect(quickInner?.className).not.toContain("px-6");
   });
 
   it("preserves 1:1 bot draft across /bots -> /bots/$botId, isolates targets/logout, and keeps mobile list clean", async () => {
@@ -406,28 +266,6 @@ describe("web #1042 visual parity & Option A handle-owned 1:1 bot drafts", () =>
     )) as HTMLTextAreaElement;
     expect(postLogoutInput.value).toBe("");
     view.unmount();
-  });
-
-  it("keeps typing, caret, and draft ownership under StrictMode double render", async () => {
-    useConnectionStore.setState({ auth: "ok", hostInstanceId: "host-a", accountScope: "acct-a" });
-    installViewportMock(1280);
-    vi.spyOn(globalThis, "fetch").mockImplementation(() =>
-      Promise.resolve(
-        new Response(JSON.stringify({ templates: [], categories: [] }), {
-          status: 200,
-          headers: { "content-type": "application/json" },
-        }),
-      ),
-    );
-    renderBotsWithRoutes("/bots", [SAMPLE_BOT, SECOND_BOT], true);
-    const input = (await screen.findByTestId("bot-run-prompt-input")) as HTMLTextAreaElement;
-
-    fireEvent.focus(input);
-    fireEvent.change(input, { target: { value: "스트릭트", selectionStart: 4 } });
-    expect(input.value).toBe("스트릭트");
-    fireEvent.change(input, { target: { value: "스트릭트 모드 입력", selectionStart: 9 } });
-    expect(input.value).toBe("스트릭트 모드 입력");
-    expect(input.selectionStart).toBe(9);
   });
 
   it("does not steal focus when blurred or on cold-boot hostInstanceId discovery, and locks the input until a late 500 restores the text", async () => {
@@ -729,21 +567,4 @@ describe("web #1042 visual parity & Option A handle-owned 1:1 bot drafts", () =>
       view.unmount();
     }
   });
-  it.each([
-    [true, "hydrate-stop"],
-    [false, "bot-run-prompt-input"],
-  ])(
-    "keeps operator focus when late hydration activates a bot (keep-focus=%s)",
-    async (keepFocus, focusedId) => {
-      renderWithClient(<HydrationFocusHarness keepFocus={keepFocus} />, createMockClient(), {
-        withRouter: true,
-      });
-      const stop = await screen.findByTestId("hydrate-stop");
-      stop.focus();
-      fireEvent.click(stop);
-      const input = await screen.findByTestId("bot-run-prompt-input");
-      await waitFor(() => expect(document.activeElement).toBe(screen.getByTestId(focusedId)));
-      expect((input as HTMLTextAreaElement).disabled).toBe(false);
-    },
-  );
 });

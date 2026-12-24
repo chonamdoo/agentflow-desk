@@ -248,8 +248,23 @@ printf '%s\n' '{"type":"item.completed","item":{"id":"answer","type":"agent_mess
     assert_eq!(st, StatusCode::CREATED);
     let sid = created["sessionId"].as_str().unwrap();
     let snap = wait_for_session_idle(server.port, sid, 1).await;
-    let record = &snap["items"][1];
-    assert_eq!(record["item"]["kind"], "assistant_message");
+    let items = snap["items"].as_array().unwrap();
+    let kinds: Vec<_> = items
+        .iter()
+        .map(|record| record["item"]["kind"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            "user_message",
+            "tool_call",
+            "tool_call",
+            "tool_call",
+            "tool_call",
+            "assistant_message"
+        ]
+    );
+    let record = &items[5];
     assert_eq!(record["turnId"], snap["turns"][0]["id"]);
     assert_eq!(
         fs::read_to_string(provider.with_extension("actual")).unwrap(),
@@ -270,8 +285,9 @@ printf '%s\n' '{"type":"item.completed","item":{"id":"answer","type":"agent_mess
     .unwrap();
     assert_eq!(st, StatusCode::OK);
     let next = wait_for_session_idle(server.port, sid, 2).await;
-    assert_eq!(next["items"][3]["item"]["kind"], "assistant_message");
-    assert!(next["items"][3]["item"].get("fileEvidence").is_none());
+    assert_eq!(next["items"].as_array().unwrap().len(), 8);
+    assert_eq!(next["items"][7]["item"]["kind"], "assistant_message");
+    assert!(next["items"][7]["item"].get("fileEvidence").is_none());
     let (st, diff) = http_req(
         server.port,
         Method::POST,

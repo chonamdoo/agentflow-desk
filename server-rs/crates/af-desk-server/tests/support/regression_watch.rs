@@ -2,8 +2,8 @@ use super::*;
 use af_desk_server::providers::SupportedProvider;
 use af_factory_core::{HumanReason, PostMergeRecord, SignalSource, WatchResult};
 
-const START: Timestamp = 1_764_892_800;
-const DEFAULT_WATCH_SECONDS: i64 = 7_200;
+pub(super) const START: Timestamp = 1_764_892_800;
+pub(super) const DEFAULT_WATCH_SECONDS: i64 = 7_200;
 
 pub(super) fn run(id: u64, conclusion: &str) -> WorkflowRun {
     WorkflowRun {
@@ -56,7 +56,7 @@ pub(super) async fn watching_env(label: &str, limits: Value) -> BuildEnv {
     env
 }
 
-async fn merge(env: &BuildEnv, num: u64) {
+pub(super) async fn merge(env: &BuildEnv, num: u64) {
     let head = "e".repeat(40);
     seed_gates_item(env, num, &head);
     env.gh.upsert_pr(
@@ -66,7 +66,7 @@ async fn merge(env: &BuildEnv, num: u64) {
     env.pass().await;
 }
 
-fn set_runs(env: &BuildEnv, num: u64, runs: Vec<WorkflowRun>) {
+pub(super) fn set_runs(env: &BuildEnv, num: u64, runs: Vec<WorkflowRun>) {
     env.gh.set_commit_runs(&env.repo, merge_sha(num), runs);
 }
 
@@ -89,7 +89,7 @@ pub(super) fn record(env: &BuildEnv, num: u64) -> PostMergeRecord {
     env.item(num).state.post_merge.expect("watch record")
 }
 
-fn result(env: &BuildEnv, num: u64) -> WatchResult {
+pub(super) fn result(env: &BuildEnv, num: u64) -> WatchResult {
     record(env, num).outcome.result
 }
 
@@ -131,7 +131,7 @@ pub(super) async fn notices(env: &BuildEnv, num: u64) -> Vec<Value> {
         .collect()
 }
 
-async fn get(env: &BuildEnv, path: &str) -> Value {
+pub(super) async fn get(env: &BuildEnv, path: &str) -> Value {
     let (status, body) = http_req(env.srv.port(), &env.token, Method::GET, path, None).await;
     assert_eq!(status, StatusCode::OK, "GET {path} -> {body}");
     body
@@ -168,6 +168,7 @@ async fn regression_watch_failure_pauses_once_starts_nothing_and_survives_restar
             "since": "2025-12-05T00:00:00Z",
             "until": "2025-12-05T02:00:00Z",
             "humanReason": null,
+            "deploymentRecord": null,
             "revert": null
         })
     );
@@ -360,7 +361,7 @@ async fn regression_watch_unread_results_are_never_a_pass_or_a_failure() {
 }
 
 #[tokio::test]
-async fn regression_watch_waits_for_signals_this_server_cannot_read_yet() {
+async fn regression_watch_waits_for_a_deployment_that_never_comes() {
     let limits = json!({
         "dailyBudgetUsd": 20.0,
         "postMergeWatch": { "enabled": true, "environments": ["production"] }
@@ -614,7 +615,7 @@ async fn regression_watch_behaves_the_same_for_every_provider() {
     env.finish().await;
 }
 
-async fn phone_token(env: &BuildEnv) -> String {
+pub(super) async fn phone_token(env: &BuildEnv) -> String {
     let issued = env
         .post_ok(
             "/api/network/mobile-pair",
@@ -640,7 +641,11 @@ async fn phone_token(env: &BuildEnv) -> String {
         .to_string()
 }
 
-async fn patch_project(env: &BuildEnv, token: &str, limits: Value) -> (StatusCode, Value) {
+pub(super) async fn patch_project(
+    env: &BuildEnv,
+    token: &str,
+    limits: Value,
+) -> (StatusCode, Value) {
     http_req(
         env.srv.port(),
         token,
@@ -651,7 +656,7 @@ async fn patch_project(env: &BuildEnv, token: &str, limits: Value) -> (StatusCod
     .await
 }
 
-fn stored(env: &BuildEnv) -> (String, Option<Value>) {
+pub(super) fn stored(env: &BuildEnv) -> (String, Option<Value>) {
     let project = env.db().get_project(&env.pid).expect("project");
     (project.name, project.factory_limits)
 }

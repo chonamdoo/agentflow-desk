@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::Path;
 
+use af_protocol::providers::{PRICE_CATALOGS, ProviderId, usage_token_overlap};
 use af_redact::redact_sensitive_text_untruncated;
 use chrono::{DateTime, Duration, FixedOffset, NaiveDate, NaiveDateTime, TimeZone, Utc};
 use rusqlite::{
@@ -46,7 +47,7 @@ const PROJECT_ARCHIVED_WIRE_ROLE_SQL: &str = "TRIM(role) IN ('agent', 'pm', 'wor
 
 pub(crate) const PROJECT_SELECT: &str = "SELECT id, kind, name, slug, path, is_git_repo, default_branch, default_provider, default_model, default_effort, autonomy, autonomy_mode, vision_path, factory_limits, kill_switch, timezone, agent_ci_env, execution_backend, pinned, sort_order, github, remote_warning, created_at, updated_at, archived_at, no_comment_policy, default_accounts_json FROM projects";
 
-pub(crate) const SESSION_SELECT: &str = "SELECT id, project_id, role, parent_session_id, started_by, purpose, work_key, scope, progress, title, provider, account_id, model, effort, autonomy, plan_mode, checks, status, cwd, worktree_path, branch, base_branch, issue, pr, resume_token, runner_id, automation_run_id, root_thread_id, created_at, updated_at, ended_at, archived_at, worktree_removed_at, forked_from, start_meta, af_run, af_task, af_attempt, result, start_error, mcp_servers FROM sessions";
+pub(crate) const SESSION_SELECT: &str = "SELECT id, project_id, role, parent_session_id, started_by, purpose, work_key, scope, progress, title, provider, account_id, model, effort, autonomy, plan_mode, checks, status, cwd, worktree_path, branch, base_branch, issue, pr, resume_token, runner_id, automation_run_id, root_thread_id, created_at, updated_at, ended_at, archived_at, worktree_removed_at, forked_from, start_meta, af_run, af_task, af_attempt, result, start_error, mcp_servers FROM (SELECT rowid, * FROM sessions WHERE deleted_at IS NULL) AS sessions";
 
 pub struct SnapshotQuery<'a> {
     pub turns: usize,
@@ -80,7 +81,7 @@ fn parse_started_by(raw: String) -> Value {
     crate::write_sessions::normalize_started_by_value(&parsed)
 }
 
-fn parse_forked_from(raw: Option<String>) -> Option<Value> {
+pub(crate) fn parse_forked_from(raw: Option<String>) -> Option<Value> {
     let raw = raw?;
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -215,7 +216,7 @@ pub(crate) fn row_to_session(row: &Row<'_>) -> rusqlite::Result<SessionRecord> {
         effort: row.get(13)?,
         autonomy: row.get(14)?,
         plan_mode: row.get::<_, i64>(15)? != 0,
-        checks: parse_json_opt(row.get(16)?),
+        checks: crate::completion_checks::read_session_checks(row.get(16)?),
         status: row.get(17)?,
         cwd: row.get(18)?,
         worktree_path: row.get(19)?,
@@ -378,6 +379,15 @@ pub(crate) fn row_to_inbox(row: &Row<'_>) -> rusqlite::Result<InboxItemRecord> {
 
 pub(crate) fn hydrate_inbox_questions_on_conn(conn: &Connection, item: &mut InboxItemRecord) {
     if item.kind != "question" || item.status != "open" || item.id.starts_with("af:") {
+        return;
+    }
+    if item.id.starts_with(crate::WORK_REQUEST_PREFIX) {
+        item.questions = crate::pm_swarm::work::work_request_questions_on_conn(conn, &item.id)
+            .ok()
+            .flatten()
+            .and_then(|questions| {
+                crate::bot_approvals::canonicalize_hydrated_questions(&questions, None)
+            });
         return;
     }
     let (Some(sid), Some(item_id), Some(req_id)) = (
@@ -579,6 +589,12 @@ impl DeskDb {
         self.with_conn(|conn| get_session_on_conn(conn, id))
     }
 
+    pub fn get_session_for_permission_cap(&self, id: &str) -> Result<SessionRecord, DbError> {
+        let any_session = SESSION_SELECT.replacen(" WHERE deleted_at IS NULL", "", 1);
+        let sql = format!("{any_session} WHERE id = ?1 LIMIT 1");
+        self.with_conn(|conn| Ok(conn.query_row(&sql, [id], row_to_session)?))
+    }
+
     pub fn snapshot_sessions(&self) -> Result<Vec<SessionRecord>, DbError> {
         self.snapshot_sessions_in_projects(None)
     }
@@ -595,7 +611,7 @@ impl DeskDb {
                  WHERE {in_projects} AND (archived_at IS NULL
                     OR id IN (
                       SELECT id FROM sessions
-                      WHERE archived_at IS NOT NULL AND archived_at >= ?1 AND {CANONICAL_WIRE_ROLE_SQL}
+                      WHERE archived_at IS NOT NULL AND deleted_at IS NULL AND archived_at >= ?1 AND {CANONICAL_WIRE_ROLE_SQL}
                         AND {in_projects}
                       ORDER BY archived_at DESC LIMIT ?2
                     ))
@@ -625,7 +641,7 @@ impl DeskDb {
         self.with_conn(|conn| {
             let sql = format!(
                 "SELECT project_id, COUNT(*) FROM sessions
-                 WHERE {PROJECT_ARCHIVED_WIRE_ROLE_SQL} AND archived_at IS NOT NULL AND project_id IS NOT NULL
+                 WHERE {PROJECT_ARCHIVED_WIRE_ROLE_SQL} AND archived_at IS NOT NULL AND deleted_at IS NULL AND project_id IS NOT NULL
                  GROUP BY project_id"
             );
             let mut stmt = conn.prepare(&sql)?;
@@ -681,7 +697,7 @@ impl DeskDb {
             let limit_param = args.len();
             let sql = format!(
                 "{SESSION_SELECT}
-                 WHERE project_id = ?1 AND {PROJECT_ARCHIVED_WIRE_ROLE_SQL} AND archived_at IS NOT NULL{cursor_clause}
+                 WHERE project_id = ?1 AND {PROJECT_ARCHIVED_WIRE_ROLE_SQL} AND archived_at IS NOT NULL AND deleted_at IS NULL{cursor_clause}
                  ORDER BY archived_at DESC, id DESC LIMIT ?{limit_param}"
             );
             let mut stmt = conn.prepare(&sql)?;
@@ -805,7 +821,7 @@ impl DeskDb {
     ) -> Result<Option<Value>, DbError> {
         self.with_conn(|conn| {
             let exists: bool = conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM sessions s WHERE s.id = ?1 AND
+                "SELECT EXISTS(SELECT 1 FROM sessions s WHERE s.id = ?1 AND s.deleted_at IS NULL AND
                      (?2 IS NULL OR EXISTS(SELECT 1 FROM turns t WHERE t.session_id = s.id AND t.id = ?2)))",
                 params![session_id, turn_id],
                 |row| row.get(0),
@@ -1554,8 +1570,10 @@ impl DeskDb {
         }
 
         self.with_conn(|conn| {
-            let mut clauses =
-                vec!["TRIM(s.role) IN ('orchestrator', 'pm', 'agent', 'worker')".to_string()];
+            let mut clauses = vec![
+                "TRIM(s.role) IN ('orchestrator', 'pm', 'agent', 'worker')".to_string(),
+                "s.deleted_at IS NULL".to_string(),
+            ];
             let mut args: Vec<SqlValue> = Vec::new();
             if scope.exclude_archived {
                 clauses.push("s.archived_at IS NULL".to_string());
@@ -3277,12 +3295,16 @@ impl DeskDb {
                     },
                 }
             };
+            let completion_checks = crate::completion_checks::session_check_usage_on_conn(
+                conn, session_id, &range, &overrides,
+            )?;
             Ok(UsageSessionSummary {
                 session_id: session_id.to_string(),
                 totals,
                 turns,
                 latest_turn_context_tokens,
                 context_usage: Some(context_usage),
+                completion_checks,
             })
         })
     }
@@ -4699,7 +4721,7 @@ struct SessionReportMetadata {
     pr: Option<Value>,
 }
 
-fn empty_totals() -> TokenCountsSummary {
+pub(crate) fn empty_totals() -> TokenCountsSummary {
     TokenCountsSummary {
         input_tokens: 0,
         output_tokens: 0,
@@ -4720,7 +4742,7 @@ fn empty_totals() -> TokenCountsSummary {
 }
 
 pub(crate) fn uncached_ledger_input(provider: &str, input: i64, cache_writes: i64) -> i64 {
-    if provider == "codex" {
+    if usage_token_overlap(provider).input_includes_cache_writes {
         input.saturating_sub(cache_writes).max(0)
     } else {
         input
@@ -4728,21 +4750,22 @@ pub(crate) fn uncached_ledger_input(provider: &str, input: i64, cache_writes: i6
 }
 
 fn additive_reasoning_tokens(provider: &str, reasoning_tokens: i64) -> i64 {
-    match crate::settings::normalize_provider_id(&provider.trim().to_ascii_lowercase()) {
-        "agy" | "gemini" => reasoning_tokens.max(0),
-        _ => 0,
+    if usage_token_overlap(provider).reasoning_outside_output {
+        reasoning_tokens.max(0)
+    } else {
+        0
     }
 }
 
-struct UsageSample<'a> {
-    provider: &'a str,
-    inp: i64,
-    outp: i64,
-    cr: i64,
-    cw: i64,
-    reas: i64,
-    cost: Option<f64>,
-    cost_source: &'static str,
+pub(crate) struct UsageSample<'a> {
+    pub(crate) provider: &'a str,
+    pub(crate) inp: i64,
+    pub(crate) outp: i64,
+    pub(crate) cr: i64,
+    pub(crate) cw: i64,
+    pub(crate) reas: i64,
+    pub(crate) cost: Option<f64>,
+    pub(crate) cost_source: &'static str,
 }
 
 fn sample_total_tokens(sample: &UsageSample<'_>) -> i64 {
@@ -4753,7 +4776,7 @@ fn sample_total_tokens(sample: &UsageSample<'_>) -> i64 {
         + additive_reasoning_tokens(sample.provider, sample.reas)
 }
 
-fn add_usage(target: &mut TokenCountsSummary, sample: &UsageSample<'_>) {
+pub(crate) fn add_usage(target: &mut TokenCountsSummary, sample: &UsageSample<'_>) {
     target.input_tokens += sample.inp;
     target.output_tokens += sample.outp;
     target.cache_read_tokens += sample.cr;
@@ -4790,7 +4813,7 @@ fn round_usd(value: f64) -> f64 {
     }
 }
 
-fn finalize_summary(totals: &mut TokenCountsSummary, session_count: usize) {
+pub(crate) fn finalize_summary(totals: &mut TokenCountsSummary, session_count: usize) {
     totals.cost_usd = round_usd(totals.cost_usd);
     totals.estimated_cost_usd = round_usd(totals.estimated_cost_usd);
     let has_estimated = totals.cost_status == "estimated" || totals.estimated_cost_usd > 0.0;
@@ -5423,18 +5446,18 @@ fn load_automation_names(conn: &Connection) -> Result<HashMap<String, String>, D
     Ok(out)
 }
 
-struct UsageDateRange {
+pub(crate) struct UsageDateRange {
     start_utc: Option<DateTime<Utc>>,
     end_utc: Option<(DateTime<Utc>, bool)>,
     offset: FixedOffset,
 }
 
 impl UsageDateRange {
-    fn has_bounds(&self) -> bool {
+    pub(crate) fn has_bounds(&self) -> bool {
         self.start_utc.is_some() || self.end_utc.is_some()
     }
 
-    fn contains(&self, dt_utc: DateTime<Utc>) -> bool {
+    pub(crate) fn contains(&self, dt_utc: DateTime<Utc>) -> bool {
         if let Some(start) = self.start_utc
             && dt_utc < start
         {
@@ -5836,303 +5859,6 @@ pub(crate) struct ModelPriceRate {
     cache_write_per_m_tok: f64,
 }
 
-const BUNDLED_MODEL_PRICES: &[(&str, &str, &str, f64, f64, f64, f64)] = &[
-    (
-        "claude",
-        "claude-fable-5-2",
-        "Fable 5.2",
-        8.0,
-        40.0,
-        0.2,
-        10.0,
-    ),
-    (
-        "claude",
-        "claude-fable-5-1",
-        "Fable 5.1",
-        10.0,
-        50.0,
-        0.25,
-        12.5,
-    ),
-    ("claude", "claude-fable-5", "Fable 5", 10.0, 50.0, 1.0, 12.5),
-    ("claude", "claude-opus-5-5", "Opus 5.5", 4.0, 20.0, 0.2, 5.0),
-    ("claude", "claude-opus-5", "Opus 5", 5.0, 25.0, 0.5, 6.25),
-    (
-        "claude",
-        "claude-opus-4-8",
-        "Opus 4.8",
-        5.0,
-        25.0,
-        0.5,
-        6.25,
-    ),
-    (
-        "claude",
-        "claude-opus-4-7",
-        "Opus 4.7",
-        5.0,
-        25.0,
-        0.5,
-        6.25,
-    ),
-    (
-        "claude",
-        "claude-opus-4-6",
-        "Opus 4.6",
-        5.0,
-        25.0,
-        0.5,
-        6.25,
-    ),
-    (
-        "claude",
-        "claude-opus-4-5",
-        "Opus 4.5",
-        5.0,
-        25.0,
-        0.5,
-        6.25,
-    ),
-    (
-        "claude",
-        "claude-opus-4-1",
-        "Opus 4.1",
-        15.0,
-        75.0,
-        1.5,
-        18.75,
-    ),
-    ("claude", "claude-opus-4", "Opus 4", 15.0, 75.0, 1.5, 18.75),
-    (
-        "claude",
-        "claude-sonnet-5-5",
-        "Sonnet 5.5",
-        2.0,
-        10.0,
-        0.1,
-        2.5,
-    ),
-    ("claude", "claude-sonnet-5", "Sonnet 5", 2.0, 10.0, 0.2, 2.5),
-    (
-        "claude",
-        "claude-sonnet-4-6",
-        "Sonnet 4.6",
-        3.0,
-        15.0,
-        0.3,
-        3.75,
-    ),
-    (
-        "claude",
-        "claude-sonnet-4-5",
-        "Sonnet 4.5",
-        3.0,
-        15.0,
-        0.3,
-        3.75,
-    ),
-    (
-        "claude",
-        "claude-haiku-5-5",
-        "Haiku 5.5",
-        0.1,
-        0.5,
-        0.01,
-        0.125,
-    ),
-    (
-        "claude",
-        "claude-haiku-4-5",
-        "Haiku 4.5",
-        1.0,
-        5.0,
-        0.1,
-        1.25,
-    ),
-    ("claude", "fable", "Fable (latest)", 8.0, 40.0, 0.2, 10.0),
-    ("claude", "opus", "Opus (latest)", 4.0, 20.0, 0.2, 5.0),
-    ("claude", "sonnet", "Sonnet (latest)", 2.0, 10.0, 0.1, 2.5),
-    ("claude", "haiku", "Haiku (latest)", 0.1, 0.5, 0.01, 0.125),
-    (
-        "codex",
-        "gpt-6.2-astra",
-        "GPT-6.2 Astra",
-        8.0,
-        40.0,
-        0.4,
-        10.0,
-    ),
-    ("codex", "gpt-6.2-sol", "GPT-6.2 Sol", 2.0, 10.0, 0.1, 2.5),
-    ("codex", "gpt-6.1-sol", "GPT-6.1 Sol", 2.0, 10.0, 0.1, 2.5),
-    (
-        "codex",
-        "gpt-6.1-terra",
-        "GPT-6.1 Terra",
-        1.0,
-        5.0,
-        0.05,
-        1.25,
-    ),
-    ("codex", "gpt-6-sol", "GPT-6 Sol", 2.0, 10.0, 0.2, 2.5),
-    ("codex", "gpt-6-astra", "GPT-6 Astra", 10.0, 50.0, 1.0, 12.5),
-    ("codex", "gpt-6-luna", "GPT-6 Luna", 0.1, 0.5, 0.01, 0.125),
-    ("codex", "gpt-5.6-sol", "GPT-5.6 Sol", 4.0, 20.0, 0.4, 5.0),
-    (
-        "codex",
-        "gpt-5.6-terra",
-        "GPT-5.6 Terra",
-        2.0,
-        12.0,
-        0.2,
-        2.5,
-    ),
-    (
-        "codex",
-        "gpt-5.6-luna",
-        "GPT-5.6 Luna",
-        0.2,
-        1.2,
-        0.02,
-        0.25,
-    ),
-    ("codex", "gpt-5.5", "GPT-5.5", 5.0, 30.0, 0.5, 5.0),
-    ("codex", "gpt-5.4", "GPT-5.4", 2.5, 15.0, 0.25, 2.5),
-    (
-        "codex",
-        "gpt-5.4-mini",
-        "GPT-5.4 mini",
-        0.75,
-        4.5,
-        0.075,
-        0.75,
-    ),
-    (
-        "codex",
-        "gpt-5.3-codex",
-        "GPT-5.3 Codex",
-        1.75,
-        14.0,
-        0.175,
-        1.75,
-    ),
-    (
-        "codex",
-        "gpt-5.2-codex",
-        "GPT-5.2 Codex",
-        1.75,
-        14.0,
-        0.175,
-        1.75,
-    ),
-    ("codex", "gpt-5.2", "GPT-5.2", 1.75, 14.0, 0.175, 1.75),
-    (
-        "codex",
-        "gpt-5.1-codex-max",
-        "GPT-5.1 Codex Max",
-        1.25,
-        10.0,
-        0.125,
-        1.25,
-    ),
-    (
-        "codex",
-        "gpt-5.1-codex-mini",
-        "GPT-5.1 Codex mini",
-        0.25,
-        2.0,
-        0.025,
-        0.25,
-    ),
-    (
-        "codex",
-        "gpt-5.1-codex",
-        "GPT-5.1 Codex",
-        1.25,
-        10.0,
-        0.125,
-        1.25,
-    ),
-    ("codex", "gpt-5.1", "GPT-5.1", 1.25, 10.0, 0.125, 1.25),
-    (
-        "codex",
-        "gpt-5-codex",
-        "GPT-5 Codex",
-        1.25,
-        10.0,
-        0.125,
-        1.25,
-    ),
-    ("codex", "gpt-5-mini", "GPT-5 mini", 0.25, 2.0, 0.025, 0.25),
-    ("codex", "gpt-5", "GPT-5", 1.25, 10.0, 0.125, 1.25),
-    ("codex", "o3", "o3", 2.0, 8.0, 0.5, 2.0),
-    ("codex", "o4-mini", "o4-mini", 1.1, 4.4, 0.275, 1.1),
-    (
-        "gemini",
-        "gemini-5-pro",
-        "Gemini 5 Pro",
-        1.25,
-        10.0,
-        0.125,
-        0.0,
-    ),
-    (
-        "gemini",
-        "gemini-4-neon",
-        "Gemini 4 Neon",
-        1.25,
-        10.0,
-        0.125,
-        0.0,
-    ),
-    (
-        "gemini",
-        "gemini-4-flash",
-        "Gemini 4 Flash",
-        0.3,
-        2.5,
-        0.03,
-        0.0,
-    ),
-    (
-        "gemini",
-        "gemini-4-draft",
-        "Gemini 4 Draft",
-        0.3,
-        2.5,
-        0.03,
-        0.0,
-    ),
-    ("gemini", "gemini-4", "Gemini 4", 1.25, 10.0, 0.125, 0.0),
-    (
-        "gemini",
-        "gemini-3.8-flash",
-        "Gemini 3.8 Flash",
-        0.3,
-        2.5,
-        0.03,
-        0.0,
-    ),
-    (
-        "gemini",
-        "gemini-2.5-pro",
-        "Gemini 2.5 Pro",
-        1.25,
-        10.0,
-        0.125,
-        0.0,
-    ),
-    (
-        "gemini",
-        "gemini-2.5-flash",
-        "Gemini 2.5 Flash",
-        0.3,
-        2.5,
-        0.03,
-        0.0,
-    ),
-];
-
 pub(crate) fn load_price_overrides(data_dir: Option<&Path>) -> Vec<ModelPriceRate> {
     let Some(dir) = data_dir else {
         return Vec::new();
@@ -6166,7 +5892,13 @@ pub(crate) fn load_price_overrides(data_dir: Option<&Path>) -> Vec<ModelPriceRat
                 .get("cacheWritePerMTok")
                 .and_then(Value::as_f64)
                 .filter(|v| v.is_finite() && *v >= 0.0)
-                .unwrap_or(if provider == "codex" { input } else { 0.0 });
+                .unwrap_or(
+                    if usage_token_overlap(&provider).input_includes_cache_writes {
+                        input
+                    } else {
+                        0.0
+                    },
+                );
             Some(ModelPriceRate {
                 provider,
                 model: model.to_string(),
@@ -6228,23 +5960,34 @@ fn match_price_in_list(
     })
 }
 
+fn price_lookup_keys(provider: &str) -> Vec<&str> {
+    let mut keys = vec![provider];
+    if let Some(known) = ProviderId::resolve(provider) {
+        for catalog in known.registration().price_catalogs {
+            if !keys.contains(&catalog.key) {
+                keys.push(catalog.key);
+            }
+        }
+    }
+    keys
+}
+
 pub(crate) fn bundled_price_models_for_provider(provider: &str) -> Vec<String> {
     let norm = normalize_provider_id(&provider.trim().to_ascii_lowercase()).to_string();
+    let keys = price_lookup_keys(&norm);
+    let suffixes =
+        ProviderId::resolve(&norm).map_or(&[][..], |known| known.registration().effort_suffixes);
     let mut out = Vec::new();
-    for (entry_provider, model, _, _, _, _, _) in BUNDLED_MODEL_PRICES {
-        let matches = match norm.as_str() {
-            "agy" => matches!(*entry_provider, "gemini" | "claude"),
-            other => *entry_provider == other,
-        };
-        if !matches {
+    for catalog in PRICE_CATALOGS {
+        if !keys.contains(&catalog.key) {
             continue;
         }
-        let m = (*model).to_string();
-        if !out.contains(&m) {
-            out.push(m.clone());
-        }
-        if norm == "agy" {
-            for suffix in ["low", "medium", "high", "xhigh"] {
+        for price in catalog.models {
+            let m = price.model.to_string();
+            if !out.contains(&m) {
+                out.push(m.clone());
+            }
+            for suffix in suffixes {
                 let combined = format!("{m}-{suffix}");
                 if !out.contains(&combined) {
                     out.push(combined);
@@ -6256,18 +5999,18 @@ pub(crate) fn bundled_price_models_for_provider(provider: &str) -> Vec<String> {
 }
 
 fn bundled_price_rates() -> Vec<ModelPriceRate> {
-    BUNDLED_MODEL_PRICES
+    PRICE_CATALOGS
         .iter()
-        .map(
-            |(provider, model, _, inp, outp, read, write)| ModelPriceRate {
-                provider: (*provider).to_string(),
-                model: (*model).to_string(),
-                input_per_m_tok: *inp,
-                output_per_m_tok: *outp,
-                cache_read_per_m_tok: *read,
-                cache_write_per_m_tok: *write,
-            },
-        )
+        .flat_map(|catalog| {
+            catalog.models.iter().map(|price| ModelPriceRate {
+                provider: catalog.key.to_string(),
+                model: price.model.to_string(),
+                input_per_m_tok: price.input_per_m_tok,
+                output_per_m_tok: price.output_per_m_tok,
+                cache_read_per_m_tok: price.cache_read_per_m_tok,
+                cache_write_per_m_tok: price.cache_write_per_m_tok,
+            })
+        })
         .collect()
 }
 
@@ -6279,31 +6022,24 @@ fn find_price_rate(
     let norm_provider = normalize_provider_id(&provider.trim().to_ascii_lowercase()).to_string();
     let norm_model = normalize_price_model(model);
     let bundled = bundled_price_rates();
+    let keys = price_lookup_keys(&norm_provider);
 
     for list in [overrides, bundled.as_slice()] {
-        if let Some(found) = match_price_in_list(&norm_provider, &norm_model, list) {
-            return Some(found);
-        }
-        if norm_provider == "agy" {
-            for alias_provider in ["gemini", "claude"] {
-                if let Some(found) = match_price_in_list(alias_provider, &norm_model, list) {
-                    return Some(found);
-                }
+        for key in &keys {
+            if let Some(found) = match_price_in_list(key, &norm_model, list) {
+                return Some(found);
             }
         }
     }
 
     if let Some((vendor, rest)) = model.split_once('/') {
-        let mapped = match vendor.trim().to_ascii_lowercase().as_str() {
-            "anthropic" => Some("claude"),
-            "openai" => Some("codex"),
-            "google" => Some("gemini"),
-            _ => None,
-        };
-        if let Some(target_provider) = mapped
-            && target_provider != norm_provider
+        let vendor = vendor.trim();
+        if let Some(catalog) = PRICE_CATALOGS
+            .iter()
+            .find(|catalog| catalog.vendor.eq_ignore_ascii_case(vendor))
+            && catalog.key != norm_provider
         {
-            return find_price_rate(target_provider, rest, overrides);
+            return find_price_rate(catalog.key, rest, overrides);
         }
     }
 
@@ -6467,18 +6203,20 @@ pub(crate) fn sum_project_effective_cost_since_breakdown(
 }
 
 fn bundled_prices_json() -> Vec<Value> {
-    BUNDLED_MODEL_PRICES
+    PRICE_CATALOGS
         .iter()
-        .map(|(provider, model, label, inp, outp, read, write)| {
-            json!({
-                "provider": provider,
-                "model": model,
-                "label": label,
-                "inputPerMTok": inp,
-                "outputPerMTok": outp,
-                "cacheReadPerMTok": read,
-                "cacheWritePerMTok": write,
-                "asOf": DEFAULT_USAGE_PRICES_AS_OF
+        .flat_map(|catalog| {
+            catalog.models.iter().map(|price| {
+                json!({
+                    "provider": catalog.key,
+                    "model": price.model,
+                    "label": price.label,
+                    "inputPerMTok": price.input_per_m_tok,
+                    "outputPerMTok": price.output_per_m_tok,
+                    "cacheReadPerMTok": price.cache_read_per_m_tok,
+                    "cacheWritePerMTok": price.cache_write_per_m_tok,
+                    "asOf": DEFAULT_USAGE_PRICES_AS_OF
+                })
             })
         })
         .collect()
@@ -6890,7 +6628,7 @@ mod tests {
     #[test]
     fn default_model_without_reported_cost_is_unpriced_and_zero_estimated() {
         let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("db");
-        for (idx, provider) in ["claude", "codex", "agy", "gemini"].iter().enumerate() {
+        for (idx, provider) in ProviderId::ALL.iter().map(|p| p.id()).enumerate() {
             let details = resolve_turn_cost_details(
                 &TurnCostInput {
                     provider,
@@ -6914,7 +6652,7 @@ mod tests {
                 turn_id: format!("t-{idx}"),
                 thread_id: format!("th-{idx}"),
                 project_id: None,
-                provider: (*provider).to_string(),
+                provider: provider.to_string(),
                 account_id: None,
                 model: "default".to_string(),
                 role: "agent".to_string(),
@@ -6993,14 +6731,10 @@ mod tests {
     #[test]
     fn unpriced_default_and_unknown_model_turns_have_null_cost_and_count_once() {
         let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("db");
-        let cases = [
-            ("claude", "default"),
-            ("codex", "default"),
-            ("agy", "default"),
-            ("codex", "mystery-model-9"),
-            ("claude", "mystery-model-9"),
-            ("agy", "mystery-model-9"),
-        ];
+        let cases: Vec<(&str, &str)> = ["default", "mystery-model-9"]
+            .into_iter()
+            .flat_map(|model| ProviderId::ALL.iter().map(move |p| (p.id(), model)))
+            .collect();
         for (idx, (provider, model)) in cases.iter().enumerate() {
             let sid = format!("s-unpriced-{idx}");
             let tid = format!("t-unpriced-{idx}");
@@ -9036,5 +8770,63 @@ mod tests {
         assert_eq!(focused_threads, vec!["th-m", "me-a"]);
         assert!(me_focused.items.iter().any(|i| i.item["id"] == "me-a-msg"));
         assert!(!me_focused.items.iter().any(|i| i.item["id"] == "me-c-msg"));
+    }
+
+    #[test]
+    fn every_provider_prices_its_catalogs_and_a_new_one_needs_an_override() {
+        let cost = |provider: &str, model: &str, overrides: &[ModelPriceRate]| {
+            resolve_turn_cost_details(
+                &TurnCostInput {
+                    provider,
+                    model,
+                    input_tokens: 1_000_000,
+                    output_tokens: 0,
+                    cache_read_tokens: 0,
+                    cache_write_tokens: 0,
+                    cache_write_5m_tokens: 0,
+                    cache_write_1h_tokens: 0,
+                    reasoning_tokens: 0,
+                    reported_cost_usd: None,
+                },
+                overrides,
+            )
+        };
+        for provider in ProviderId::ALL {
+            let registration = provider.registration();
+            for catalog in registration.price_catalogs {
+                for price in catalog.models {
+                    assert_eq!(
+                        cost(registration.id, price.model, &[]),
+                        (Some(price.input_per_m_tok), "estimated"),
+                        "{} {}",
+                        registration.id,
+                        price.model
+                    );
+                    assert!(
+                        bundled_price_models_for_provider(registration.id)
+                            .iter()
+                            .any(|model| model == price.model)
+                    );
+                }
+            }
+        }
+
+        assert_eq!(cost("newcli", "opus", &[]), (None, "unpriced"));
+        assert!(bundled_price_models_for_provider("newcli").is_empty());
+        assert_eq!(cost("newcli", "anthropic/opus", &[]).1, "estimated");
+        let own = [ModelPriceRate {
+            provider: "newcli".to_string(),
+            model: "alpha-large".to_string(),
+            input_per_m_tok: 7.0,
+            output_per_m_tok: 0.0,
+            cache_read_per_m_tok: 0.0,
+            cache_write_per_m_tok: 0.0,
+        }];
+        assert_eq!(
+            cost("newcli", "alpha-large", &own),
+            (Some(7.0), "estimated")
+        );
+        assert_eq!(uncached_ledger_input("newcli", 100, 30), 100);
+        assert_eq!(additive_reasoning_tokens("newcli", 5), 0);
     }
 }

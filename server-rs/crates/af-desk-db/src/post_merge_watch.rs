@@ -112,6 +112,7 @@ pub(crate) fn expose_post_merge(item: &mut Value) {
                 "since": rfc3339(record.since),
                 "until": rfc3339(record.until),
                 "humanReason": record.human_reason,
+                "deploymentRecord": record.outcome.no_deployment_record.then_some("none"),
                 "revert": record.revert.map(|revert| json!({
                     "number": revert.number,
                     "url": revert.url,
