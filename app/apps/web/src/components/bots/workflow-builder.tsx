@@ -817,6 +817,7 @@ function SingleBotWorkflowBuilder({
   const startedLoad = useRef(0);
   const appliedLoad = useRef(0);
   const startedRunsLoad = useRef(0);
+  const runsLoadWhenAsked = useRef(0);
   const appliedRunsLoad = useRef(0);
   const startedInspect = useRef(0);
   const appliedInspect = useRef(0);
@@ -894,19 +895,22 @@ function SingleBotWorkflowBuilder({
         const batchRunIds = new Set(pendingRefreshRunIds.current);
         pendingRefreshRunIds.current.clear();
 
-        const runsLoad = ++startedRunsLoad.current;
-        try {
-          const runList = await listBotWorkflowRuns(botId);
-          if (mounted.current && runsLoad >= appliedRunsLoad.current) {
-            appliedRunsLoad.current = runsLoad;
-            setRuns(Array.isArray(runList) ? runList : []);
-            if (runsLoad === startedRunsLoad.current) {
-              setLoadFailed(false);
+        const alreadyReloading = startedRunsLoad.current > runsLoadWhenAsked.current;
+        if (!alreadyReloading) {
+          const runsLoad = ++startedRunsLoad.current;
+          try {
+            const runList = await listBotWorkflowRuns(botId);
+            if (mounted.current && runsLoad >= appliedRunsLoad.current) {
+              appliedRunsLoad.current = runsLoad;
+              setRuns(Array.isArray(runList) ? runList : []);
+              if (runsLoad === startedRunsLoad.current) {
+                setLoadFailed(false);
+              }
             }
-          }
-        } catch {
-          if (runsLoad === startedRunsLoad.current && mounted.current) {
-            setLoadFailed(true);
+          } catch {
+            if (runsLoad === startedRunsLoad.current && mounted.current) {
+              setLoadFailed(true);
+            }
           }
         }
 
@@ -932,6 +936,7 @@ function SingleBotWorkflowBuilder({
     } else {
       pendingRefreshAll.current = true;
     }
+    runsLoadWhenAsked.current = startedRunsLoad.current;
     if (runsRefreshInFlight.current) {
       runsRefreshPending.current = true;
       return;

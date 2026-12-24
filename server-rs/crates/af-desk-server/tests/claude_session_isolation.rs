@@ -459,6 +459,18 @@ fn claude_session_settings_json_is_deterministic_and_enforces_sandbox_and_deny_r
                 "missing denyRead pattern {pat} in {deny_read:?}"
             );
         }
+        for provider in SupportedProvider::ALL
+            .into_iter()
+            .filter(|provider| *provider != SupportedProvider::Claude)
+        {
+            for dir in provider.descriptor().settings_dirs() {
+                let pat = format!("~/{dir}");
+                assert!(
+                    deny_read.iter().any(|v| v.as_str() == Some(pat.as_str())),
+                    "missing denyRead pattern {pat} in {deny_read:?}"
+                );
+            }
+        }
         let canon_fake_home = fs::canonicalize(&fake_home).expect("canon fake home");
         let expected_synth_ssh = canon_fake_home.join(".ssh").display().to_string();
         assert!(

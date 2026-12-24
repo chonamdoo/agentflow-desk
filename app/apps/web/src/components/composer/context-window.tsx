@@ -7,7 +7,7 @@ import type {
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { FoldVertical } from "lucide-react";
-import { useId, useState } from "react";
+import { type ReactNode, useId, useState } from "react";
 import { toast } from "sonner";
 import { Button, Input } from "@/components/ui/design-system";
 import {
@@ -354,6 +354,7 @@ export function ComposerContextToolsButton({
   disabled,
   overflow,
   recording = false,
+  items,
   "data-testid": testId,
 }: {
   source: ContextSource;
@@ -361,6 +362,7 @@ export function ComposerContextToolsButton({
   disabled?: boolean;
   overflow?: ComposerToolsOverflow;
   recording?: boolean;
+  items?: ReactNode;
   "data-testid"?: string;
 }) {
   const { lang } = useI18n();
@@ -375,6 +377,7 @@ export function ComposerContextToolsButton({
       disabled={disabled}
       onAttach={onAttach}
       overflow={overflow}
+      items={items}
       context={
         hasContext
           ? {

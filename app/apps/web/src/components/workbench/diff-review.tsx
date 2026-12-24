@@ -27,7 +27,7 @@ import {
 
 const busyStatuses: SessionStatus[] = ["starting", "running", "waiting"];
 const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
-const noAnchors: ReviewAnchors = { byPath: new Map(), ranges: new Map(), outdated: [] };
+const noAnchors: ReviewAnchors = { byFile: new Map(), ranges: new Map(), outdated: [] };
 
 /**
  * Where one view's comments go in its diff as it is now: under the lines they quote, wherever
@@ -54,7 +54,13 @@ export function useReviewAnchors(
     const wanted = new Set(ids.split(" "));
     const comments = sessionComments(useDiffReviewStore.getState(), sessionId)
       .filter((c) => wanted.has(c.id))
-      .map((c) => ({ id: c.id, path: c.path, range: currentRange(c), quote: c.quote }));
+      .map((c) => ({
+        id: c.id,
+        path: c.path,
+        range: currentRange(c),
+        quote: c.quote,
+        entry: c.entry,
+      }));
     return anchorComments(comments, files);
   }, [ids, files, sessionId]);
   useEffect(() => {

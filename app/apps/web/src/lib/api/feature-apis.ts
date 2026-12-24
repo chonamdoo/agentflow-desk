@@ -58,7 +58,8 @@ import type {
   MergePrResponse,
   Notice,
   Overview,
-  ProjectStatus,
+  PlannedWorkflow,
+  ProjectStatusResponse,
   ProposedSwarmBatches,
   RoleMessageResponse,
   SecretsStatus,
@@ -296,6 +297,7 @@ export type SwarmBatchSliceStatus =
 
 export interface SwarmBatchSliceDetail {
   ref: string;
+  composition?: PlannedWorkflow | null;
   sliceId: string;
   attemptCount: number;
   state: string;
@@ -386,6 +388,7 @@ export interface OrchestrationApi {
     batchId: string,
     planSha: string,
     decision: "approve" | "reject",
+    shown?: { readonly compositionsShown: true },
   ): Promise<SwarmBatchDecision>;
   retryBatch(
     projectId: string,
@@ -416,7 +419,7 @@ export interface OrchestrationApi {
     projectId: string | null,
     sessionId: string,
   ): Promise<StartFreshRoleResponse>;
-  projectStatus(projectId: string): Promise<ProjectStatus>;
+  projectStatus(projectId: string): Promise<ProjectStatusResponse>;
   overview(): Promise<Overview>;
   notices(query?: {
     projectId?: string;

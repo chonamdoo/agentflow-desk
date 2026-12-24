@@ -1,4 +1,4 @@
-import type { AutonomyLevel, ProviderInfo } from "@codeden/contracts";
+import type { AutonomyLevel } from "@codeden/contracts";
 import { Eye, type LucideIcon, ShieldAlert, ShieldCheck, ShieldOff } from "lucide-react";
 import { useI18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
@@ -33,8 +33,10 @@ export const AUTONOMY_LEVELS: AutonomyLevel[] = ["read_only", "supervised", "aut
  * Whether a provider can run the `read_only` level (`capabilities.readOnly`). Unknown
  * providers (not connected) are treated as able to, the server checks again at start.
  */
-export function supportsReadOnly(provider: ProviderInfo | undefined): boolean {
-  return provider ? provider.capabilities.readOnly === true : true;
+export function supportsReadOnly(
+  provider: { capabilities?: { readOnly?: boolean | undefined } | undefined } | undefined,
+): boolean {
+  return provider ? provider.capabilities?.readOnly === true : true;
 }
 
 export function AutonomyBadge({ level, className }: { level: AutonomyLevel; className?: string }) {

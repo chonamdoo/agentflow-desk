@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use af_protocol::policy::ElevationGrant;
+use af_protocol::providers::ProviderId;
 
 use crate::migrate::{DbError, DeskDb};
 use crate::settings::normalize_provider_id;
@@ -357,6 +358,7 @@ fn load_legacy_codex_prior_totals(
     session_id: &str,
     exclude_turn_id: &str,
     thread_id: &str,
+    provider: &str,
 ) -> Result<CumulativeTokenCounts, DbError> {
     conn.query_row(
         "SELECT input_tokens,
@@ -365,10 +367,10 @@ fn load_legacy_codex_prior_totals(
                 cache_write_tokens,
                 reasoning_tokens
          FROM usage_ledger
-         WHERE session_id = ?1 AND provider = 'codex' AND source != 'bot' AND turn_id != ?2
+         WHERE session_id = ?1 AND provider = ?4 AND source != 'bot' AND turn_id != ?2
          ORDER BY (thread_id = ?3) DESC, ts DESC, rowid DESC
          LIMIT 1",
-        params![session_id, exclude_turn_id, thread_id.trim()],
+        params![session_id, exclude_turn_id, thread_id.trim(), provider],
         |r| {
             Ok(CumulativeTokenCounts {
                 input_tokens: r.get::<_, i64>(0)?.max(0),
@@ -428,7 +430,13 @@ fn apply_codex_cumulative_delta(
             state.last.clone()
         }
     } else {
-        load_legacy_codex_prior_totals(conn, session_id, turn_id, &input.thread_id)?
+        load_legacy_codex_prior_totals(
+            conn,
+            session_id,
+            turn_id,
+            &input.thread_id,
+            &normalize_ledger_provider(&input.provider),
+        )?
     };
     let (delta_inp, delta_outp, delta_cr, delta_cw, delta_reas, next_last) = if ctx.is_cumulative {
         let cur_raw_in = cur.input_tokens + cur.cache_read_tokens;
@@ -619,7 +627,9 @@ pub(crate) fn record_turn_usage_on_conn(
         None => {
             if cache_write_1h_tokens > 0 {
                 cache_write_tokens.saturating_sub(cache_write_1h_tokens)
-            } else if provider == "claude" {
+            } else if ProviderId::resolve(&provider)
+                .is_some_and(|known| known.registration().unsplit_cache_writes_are_5m)
+            {
                 cache_write_tokens
             } else {
                 0
@@ -976,9 +986,7 @@ fn record_turn_usage_with_delta_on_conn(
     codex_cumulative: Option<CodexCumulativeContext>,
 ) -> Result<(), DbError> {
     if let Some(mut usage_input) = usage {
-        let should_write = if let Some(ref ctx) = codex_cumulative
-            && normalize_ledger_provider(&usage_input.provider) == "codex"
-        {
+        let should_write = if let Some(ref ctx) = codex_cumulative {
             apply_codex_cumulative_delta(tx, &mut usage_input, ctx)?
         } else {
             true
@@ -3511,5 +3519,52 @@ mod tests {
         assert_eq!(limits.windows.len(), 1);
         assert_eq!(limits.windows[0].account_id, "default:codex");
         assert_eq!(limits.windows[0].used_percent, Some(12.0));
+    }
+
+    #[test]
+    fn cumulative_totals_are_counted_once_for_every_provider_that_sends_a_context() {
+        let turn = |provider: &str, session_id: &str, turn_id: &str, input_tokens: i64| {
+            RecordTurnUsageInput {
+                session_id: session_id.to_string(),
+                turn_id: turn_id.to_string(),
+                thread_id: "thread-1".to_string(),
+                provider: provider.to_string(),
+                model: "alpha-large".to_string(),
+                role: "agent".to_string(),
+                source: "user".to_string(),
+                input_tokens,
+                ..Default::default()
+            }
+        };
+        let context = |is_resumed| CodexCumulativeContext {
+            codex_thread_id: "cumulative-thread".to_string(),
+            is_resumed,
+            is_cumulative: true,
+        };
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("db");
+        for provider in ProviderId::ALL.iter().map(|p| p.id()).chain(["newcli"]) {
+            let stored = format!("stored-{provider}");
+            for (turn_id, total, is_resumed) in [("t-1", 100, false), ("t-2", 160, true)] {
+                db.record_turn_usage_and_limits(
+                    Some(turn(provider, &stored, turn_id, total)),
+                    Some(context(is_resumed)),
+                    Vec::new(),
+                )
+                .expect("cumulative turn");
+            }
+            let earlier = format!("earlier-{provider}");
+            db.record_turn_usage(turn(provider, &earlier, "t-1", 100))
+                .expect("earlier turn");
+            db.record_turn_usage_and_limits(
+                Some(turn(provider, &earlier, "t-2", 160)),
+                Some(context(true)),
+                Vec::new(),
+            )
+            .expect("resumed turn");
+            for session in [stored, earlier] {
+                let summary = db.usage_session(&session).expect("summary");
+                assert_eq!(summary.totals.input_tokens, 160, "{session}");
+            }
+        }
     }
 }

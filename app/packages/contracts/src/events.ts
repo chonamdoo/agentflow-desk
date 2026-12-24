@@ -671,13 +671,10 @@ function normalizeLegacyEventEnvelope(raw: unknown): unknown {
         nextBody.threadId = legacyThreadId;
       }
     }
-    if (
-      subType === "turn.started" &&
-      nextBody.kind !== undefined &&
-      nextBody.kind !== "work" &&
-      nextBody.kind !== "compact"
-    ) {
-      delete nextBody.kind;
+    if (subType === "turn.started") {
+      const kind = nextBody.kind ?? turnObj?.kind;
+      if (kind === undefined || kind === null) delete nextBody.kind;
+      else nextBody.kind = kind;
     }
     return {
       ...env,

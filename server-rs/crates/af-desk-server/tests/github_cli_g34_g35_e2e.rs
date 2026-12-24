@@ -7,14 +7,16 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use af_desk_db::DeskDb;
+use af_desk_db::{DeskDb, InboxItemRecord};
 use af_desk_server::factory::github_gh::GhCli;
 use af_desk_server::factory::ports::RepoRef;
+use af_desk_server::features::af_cli::pr_observer::PrObserver;
 use http_body_util::{BodyExt, Full};
 use hyper::{Method, Request, StatusCode};
 use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
+use tokio::sync::watch;
 
 #[path = "support/af_gc_run.rs"]
 mod af_gc_run;
@@ -60,6 +62,16 @@ fn spawn_test_server_with_env(
     token: &str,
     extra_env: &[(&str, &str)],
 ) -> (u16, PathBuf, ChildGuard) {
+    spawn_test_server_at(root, gh_bin, token, extra_env, 0)
+}
+
+fn spawn_test_server_at(
+    root: &Path,
+    gh_bin: &Path,
+    token: &str,
+    extra_env: &[(&str, &str)],
+    port: u16,
+) -> (u16, PathBuf, ChildGuard) {
     let data_dir = root.join("data");
     let lock_dir = root.join("lock");
     let home_dir = root.join("home");
@@ -76,7 +88,7 @@ fn spawn_test_server_with_env(
         "--host",
         "127.0.0.1",
         "--port",
-        "0",
+        &port.to_string(),
         "--token-file",
         tok_file.to_str().expect("tok utf8"),
         "--lock-home",
@@ -92,6 +104,9 @@ fn spawn_test_server_with_env(
     .env("AFDESK_HOME", root)
     .env("AF_DESK_HOME", root)
     .env("HOME", &home_dir)
+    .env_remove("AF_BIN")
+    .env_remove("AGENT_FLOW_STATE_ROOT")
+    .env_remove("AFDESK_B_OFF")
     .envs(extra_env.iter().copied())
     .stdout(Stdio::piped())
     .stderr(Stdio::inherit());
@@ -164,6 +179,14 @@ if [ -n "${{AFDESK_TOKEN:-}}" ] || [ -n "${{AFDESK_VAULT_KEY:-}}" ]; then
 fi
 echo "$@" >> "{}"
 case "$1 $2" in
+  "api repos/acme/demo/pulls/7")
+    printf '{{"changed_files":4,"head":{{"sha":"{sha}"}}}}\n'
+    exit 0
+    ;;
+  "api repos/acme/demo/pulls/7/files?per_page=100&page=1")
+    printf '[{{"filename":"src/lib.rs","status":"modified","additions":1,"deletions":1,"patch":"@@ -1 +1 @@\\n-old\\n+new"}},{{"filename":"new.txt","status":"added","additions":1,"deletions":0,"patch":"@@ -0,0 +1 @@\\n+hi"}},{{"filename":"moved.rs","previous_filename":"old.rs","status":"renamed","additions":0,"deletions":0}},{{"filename":"gone.txt","status":"removed","additions":0,"deletions":1,"patch":"@@ -1 +0,0 @@\\n-bye"}}]\n'
+    exit 0
+    ;;
   "api user")
     printf '{{"login":"octocat","name":"The Octocat","avatar_url":"https://avatars.githubusercontent.com/u/1","html_url":"https://github.com/octocat"}}\n'
     exit 0
@@ -464,6 +487,34 @@ exit 1
     assert_eq!(pr_view["mergeState"], "clean");
     assert_eq!(pr_view["files"][0]["path"], "src/lib.rs");
     assert_eq!(pr_view["linkedIssues"], json!([]));
+
+    let (st, diff) = http_req(
+        port,
+        token,
+        Method::GET,
+        &format!("/api/prs/{}:7/diff", proj.id),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{diff}");
+    assert_eq!(diff["headSha"], LIVE_HEAD_SHA);
+    assert_eq!(diff["changedFiles"], 4);
+    assert_eq!(
+        diff["files"],
+        json!([
+            { "path": "src/lib.rs", "status": "modified", "additions": 1, "deletions": 1,
+              "patch": "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-old\n+new\n" },
+            { "path": "new.txt", "status": "added", "additions": 1, "deletions": 0,
+              "patch": "diff --git a/new.txt b/new.txt\nnew file mode 100644\n--- /dev/null\n+++ b/new.txt\n@@ -0,0 +1 @@\n+hi\n" },
+            { "path": "moved.rs", "previousPath": "old.rs", "status": "renamed", "additions": 0,
+              "deletions": 0, "patch": null },
+            { "path": "gone.txt", "status": "removed", "additions": 0, "deletions": 1,
+              "patch": "diff --git a/gone.txt b/gone.txt\ndeleted file mode 100644\n--- a/gone.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-bye\n" }
+        ])
+    );
+
+    let (st, missing) = http_req(port, token, Method::GET, "/api/prs/999/diff", None).await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "{missing}");
 
     let (st, canonical_pr_view) = http_req(
         port,
@@ -874,6 +925,104 @@ exit 1
     let _ = fs::remove_dir_all(&root);
 }
 
+#[tokio::test]
+async fn pr_diff_stays_in_the_phone_project_scope_and_never_signs_the_app_out() {
+    let root = unique_temp_dir("diff-scope");
+    let logged_out = root.join("logged-out");
+    let fake_gh = write_fake_gh(
+        &root,
+        "fake-gh",
+        &format!(
+            r#"#!/bin/sh
+if [ -f "{flag}" ]; then
+  echo 'not logged into any GitHub hosts. Run gh auth login' >&2
+  exit 4
+fi
+case "$1 $2" in
+  "issue list") printf '[]\n' ;;
+  "pr list") printf '[{{"number":7,"title":"Fix pipeline","state":"OPEN","isDraft":false,"url":"https://github.com/acme/demo/pull/7","headRefName":"feat/fix-7","baseRefName":"main","headRefOid":"{sha}","statusCheckRollup":[],"author":{{"login":"octocat"}},"reviewDecision":"APPROVED","mergeable":"MERGEABLE","createdAt":"2026-12-01T00:00:00Z","updatedAt":"2026-12-03T00:00:00Z","mergedAt":null,"closedAt":null}}]\n' ;;
+  "api repos/acme/demo/pulls/7") printf '{{"changed_files":0,"head":{{"sha":"{sha}"}}}}\n' ;;
+  "api repos/acme/demo/pulls/7/files?per_page=100&page=1") printf '[]\n' ;;
+  *) echo "unexpected args: $@" >&2; exit 1 ;;
+esac
+"#,
+            flag = logged_out.display(),
+            sha = LIVE_HEAD_SHA
+        ),
+    );
+    let repo_dir = root.join("repo-demo");
+    fs::create_dir_all(repo_dir.join(".git")).expect("repo dir");
+    fs::write(
+        repo_dir.join(".git/config"),
+        "[core]\n\trepositoryformatversion = 0\n[remote \"origin\"]\n\turl = git@github.com:acme/demo.git\n",
+    )
+    .expect("write git config");
+
+    let token = "test-gh-token-0123456789abcdef0123456789";
+    let (port, data_dir, guard) = spawn_test_server(&root, &fake_gh, token);
+    let db = DeskDb::open(&data_dir.join("agentflow.db"), None).expect("open db");
+    let (proj, _) = db
+        .create_project(&json!({ "name": "Demo", "path": repo_dir.to_str().expect("utf8") }))
+        .expect("create project");
+    let (st, synced) = http_req(
+        port,
+        token,
+        Method::POST,
+        &format!("/api/projects/{}/github/sync", proj.id),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{synced}");
+    drop(db);
+    drop(guard);
+
+    let inside = "cds_2878_phone_inside_0123456789abcdef01234567";
+    let outside = "cds_2878_phone_outside_0123456789abcdef0123456";
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .expect("reserve port")
+        .local_addr()
+        .expect("addr")
+        .port();
+    let device = |id: &str, raw: &str, project: &str| {
+        json!({
+            "id": id,
+            "tokenHash": af_desk_db::write::sha256_lower_hex(raw.as_bytes()),
+            "label": id,
+            "scope": "mobile:standard",
+            "boundHost": format!("127.0.0.1:{port}"),
+            "expiresAt": "2099-01-01T00:00:00Z",
+            "projectIds": [project]
+        })
+    };
+    fs::write(
+        data_dir.join("remote-access.json"),
+        json!({ "devices": [
+            device("phone-inside", inside, &proj.id),
+            device("phone-outside", outside, "another-project")
+        ] })
+        .to_string(),
+    )
+    .expect("write devices");
+    let (port, _, _guard) = spawn_test_server_at(&root, &fake_gh, token, &[], port);
+
+    let path = format!("/api/prs/{}:7/diff", proj.id);
+    let (st, allowed) = http_req(port, inside, Method::GET, &path, None).await;
+    assert_eq!(st, StatusCode::OK, "{allowed}");
+    for denied_path in [
+        path.clone(),
+        format!("/api/prs/7/diff?projectId={}", proj.id),
+    ] {
+        let (st, denied) = http_req(port, outside, Method::GET, &denied_path, None).await;
+        assert_eq!(st, StatusCode::NOT_FOUND, "{denied}");
+        assert_eq!(denied["error"]["code"], "pr_not_found");
+    }
+
+    fs::write(&logged_out, "").expect("flag");
+    let (st, signed_out) = http_req(port, token, Method::GET, &path, None).await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{signed_out}");
+    assert_eq!(signed_out["error"]["code"], "gh_unauthenticated");
+}
+
 fn git_in(repo: &Path, args: &[&str]) -> String {
     let out = af_desk_server::git_env::command_std_without_git_env("git")
         .current_dir(repo)
@@ -1067,9 +1216,19 @@ esac
     let _ = fs::remove_dir_all(&root);
 }
 
-#[tokio::test]
-async fn pr_feedback_reaches_inbox_and_one_automation_run_until_switched_off() {
-    let root = unique_temp_dir("pr-feedback");
+const PR_FEEDBACK_TOKEN: &str = "test-gh-token-0123456789abcdef0123456789";
+
+struct PrFeedbackFixture {
+    root: PathBuf,
+    data_dir: PathBuf,
+    port: u16,
+    project_id: String,
+    session_id: String,
+    _guard: ChildGuard,
+}
+
+async fn pr_feedback_fixture(label: &str, claude_script: &str) -> PrFeedbackFixture {
+    let root = unique_temp_dir(label);
     let repo = root.join("repo");
     fs::create_dir_all(&repo).expect("repo dir");
     git_in(&repo, &["init", "-q", "-b", "feat/fix-7"]);
@@ -1123,8 +1282,6 @@ async fn pr_feedback_reaches_inbox_and_one_automation_run_until_switched_off() {
     });
     fs::write(root.join("pr.json"), pr.to_string()).expect("pr json");
     fs::write(root.join("prs.json"), json!([pr]).to_string()).expect("prs json");
-    let gh_log = root.join("gh.log");
-    let prompt_log = root.join("prompts.log");
     let dir = root.display();
     let gh = write_fake_gh(
         &root,
@@ -1146,23 +1303,12 @@ esac
     let claude = write_fake_gh(
         &root,
         "fake-claude",
-        &format!(
-            r#"#!/bin/sh
-prompt="$*"
-case "$*" in
-  *"--input-format stream-json"*) IFS= read -r prompt ;;
-esac
-printf '%s\n' "$prompt" | tr '\n' ' ' >> "{dir}/prompts.log"
-printf '\n' >> "{dir}/prompts.log"
-printf '{{"type":"result","result":"ok","session_id":"fake-1","usage":{{"input_tokens":1,"output_tokens":1}}}}\n'
-"#
-        ),
+        &claude_script.replace("__DIR__", &root.display().to_string()),
     );
-    let token = "test-gh-token-0123456789abcdef0123456789";
     let (port, data_dir, _guard) = spawn_test_server_with_env(
         &root,
         &gh,
-        token,
+        PR_FEEDBACK_TOKEN,
         &[
             ("AFDESK_TEST_PR_FEEDBACK_POLL_SECS", "1"),
             (
@@ -1173,7 +1319,7 @@ printf '{{"type":"result","result":"ok","session_id":"fake-1","usage":{{"input_t
     );
     let (st, settings) = http_req(
         port,
-        token,
+        PR_FEEDBACK_TOKEN,
         Method::PATCH,
         "/api/settings",
         Some(json!({
@@ -1208,6 +1354,42 @@ printf '{{"type":"result","result":"ok","session_id":"fake-1","usage":{{"input_t
     })
     .expect("attach worktree");
     drop(db);
+    PrFeedbackFixture {
+        root,
+        data_dir,
+        port,
+        project_id: proj.id,
+        session_id: sess.id,
+        _guard,
+    }
+}
+
+#[tokio::test]
+async fn pr_feedback_reaches_inbox_and_one_automation_run_until_switched_off() {
+    let PrFeedbackFixture {
+        root,
+        port,
+        project_id,
+        session_id,
+        _guard,
+        ..
+    } = pr_feedback_fixture(
+        "pr-feedback",
+        r#"#!/bin/sh
+afm=; case " $* " in *" exec "*" - ") afm=exec ;; " -p "*) afm=p; if [ "$#" -gt 1 ]; then case "$2" in --*) ;; *) afm= ;; esac; fi; for afa in "$@"; do case "$afa" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n "$afm" ]; then afi=$(/bin/cat); if [ -z "$afi" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ "$afm" = p ]; then shift; set -- -p "$afi" "$@"; else afn=$#; for afa in "$@"; do shift; afn=$((afn - 1)); [ "$afn" -eq 0 ] || set -- "$@" "$afa"; done; set -- "$@" "$afi"; fi; fi
+prompt="$*"
+case "$*" in
+  *"--input-format stream-json"*) IFS= read -r prompt ;;
+esac
+printf '%s\n' "$prompt" | tr '\n' ' ' >> "__DIR__/prompts.log"
+printf '\n' >> "__DIR__/prompts.log"
+printf '{"type":"result","result":"ok","session_id":"fake-1","usage":{"input_tokens":1,"output_tokens":1}}\n'
+"#,
+    )
+    .await;
+    let token = PR_FEEDBACK_TOKEN;
+    let gh_log = root.join("gh.log");
+    let prompt_log = root.join("prompts.log");
 
     let (st, automation) = http_req(
         port,
@@ -1224,7 +1406,7 @@ printf '{{"type":"result","result":"ok","session_id":"fake-1","usage":{{"input_t
                 "model": "haiku-4.5",
                 "prompt": "PR_FIX {{category}} {{url}}"
             },
-            "target": { "type": "project", "projectId": proj.id }
+            "target": { "type": "project", "projectId": project_id }
         })),
     )
     .await;
@@ -1235,7 +1417,7 @@ printf '{{"type":"result","result":"ok","session_id":"fake-1","usage":{{"input_t
         port,
         token,
         Method::POST,
-        &format!("/api/projects/{}/github/sync", proj.id),
+        &format!("/api/projects/{project_id}/github/sync"),
         Some(json!({})),
     )
     .await;
@@ -1269,7 +1451,7 @@ printf '{{"type":"result","result":"ok","session_id":"fake-1","usage":{{"input_t
         .filter(|item| item["kind"] == "pr_review")
         .collect();
     assert_eq!(items.len(), 1, "{inbox}");
-    assert_eq!(items[0]["sessionId"], sess.id);
+    assert_eq!(items[0]["sessionId"], session_id);
     let title = items[0]["title"].as_str().expect("inbox title");
     assert!(title.contains("체크 실패"), "{title}");
     let body = items[0]["body"].as_str().expect("inbox body");
@@ -1306,6 +1488,139 @@ printf '{{"type":"result","result":"ok","session_id":"fake-1","usage":{{"input_t
     assert_eq!(count_lines_with(&gh_log, "pr view 7"), polls_when_off);
 
     let _ = fs::remove_dir_all(&root);
+}
+
+const NOTICE_CLI: &str = r#"#!/bin/sh
+afm=; case " $* " in *" exec "*" - ") afm=exec ;; " -p "*) afm=p; if [ "$#" -gt 1 ]; then case "$2" in --*) ;; *) afm= ;; esac; fi; for afa in "$@"; do case "$afa" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n "$afm" ]; then afi=$(/bin/cat); if [ -z "$afi" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ "$afm" = p ]; then shift; set -- -p "$afi" "$@"; else afn=$#; for afa in "$@"; do shift; afn=$((afn - 1)); [ "$afn" -eq 0 ] || set -- "$@" "$afa"; done; set -- "$@" "$afi"; fi; fi
+case "$*" in
+  *"utility job 'noticeSummaries'"*)
+    echo noticeSummaries >> "__DIR__/utility.log"
+    [ ! -f "__DIR__/utility-fails" ] || exit 1
+    printf '%s\n' '{"type":"result","result":"NOTICE_SUMMARY","session_id":"utility-1","usage":{"input_tokens":5,"output_tokens":5}}'
+    ;;
+  *) exit 1 ;;
+esac
+"#;
+
+#[derive(Clone, Copy, PartialEq)]
+enum NoticeCase {
+    On,
+    Off,
+    CliFails,
+    UnknownProvider,
+}
+
+async fn pr_notice_with(label: &str, case: NoticeCase) -> (String, usize) {
+    let fx = pr_feedback_fixture(label, NOTICE_CLI).await;
+    let token = PR_FEEDBACK_TOKEN;
+    let (st, saved) = http_req(
+        fx.port,
+        token,
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({
+            "utilityModel": {
+                "provider": "claude",
+                "model": "haiku-4.5",
+                "jobs": { "noticeSummaries": case != NoticeCase::Off }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{saved}");
+    if case == NoticeCase::CliFails {
+        fs::write(fx.root.join("utility-fails"), "").expect("make the utility cli fail");
+    }
+    if case == NoticeCase::UnknownProvider {
+        let path = fx.data_dir.join("settings.json");
+        let raw = fs::read(&path).expect("read settings");
+        let mut settings: Value = serde_json::from_slice(&raw).expect("parse settings");
+        settings["utilityModel"]["provider"] = json!("future-cli");
+        settings["providers"]["allowlist"] = Value::Null;
+        fs::write(&path, settings.to_string()).expect("write settings");
+    }
+
+    let (st, synced) = http_req(
+        fx.port,
+        token,
+        Method::POST,
+        &format!("/api/projects/{}/github/sync", fx.project_id),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{synced}");
+
+    let gh_log = fx.root.join("gh.log");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let (st, inbox) = http_req(fx.port, token, Method::GET, "/api/inbox", None).await;
+        assert_eq!(st, StatusCode::OK, "{inbox}");
+        let delivered = inbox
+            .as_array()
+            .or_else(|| inbox["items"].as_array())
+            .expect("inbox items")
+            .iter()
+            .any(|item| item["kind"] == "pr_review");
+        if delivered {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for the notice: {inbox}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let polls_after_delivery = count_lines_with(&gh_log, "pr view 7");
+    wait_until("two more polls after the notice", || {
+        count_lines_with(&gh_log, "pr view 7") >= polls_after_delivery + 2
+    })
+    .await;
+
+    let (st, inbox) = http_req(fx.port, token, Method::GET, "/api/inbox", None).await;
+    assert_eq!(st, StatusCode::OK, "{inbox}");
+    let notices: Vec<&Value> = inbox
+        .as_array()
+        .or_else(|| inbox["items"].as_array())
+        .expect("inbox items")
+        .iter()
+        .filter(|item| item["kind"] == "pr_review")
+        .collect();
+    assert_eq!(notices.len(), 1, "{inbox}");
+    assert_eq!(notices[0]["sessionId"], fx.session_id);
+    let body = notices[0]["body"]
+        .as_str()
+        .expect("notice body")
+        .to_string();
+    let calls = count_lines_with(&fx.root.join("utility.log"), "noticeSummaries");
+    let root = fx.root.clone();
+    drop(fx);
+    let _ = fs::remove_dir_all(&root);
+    (body, calls)
+}
+
+#[tokio::test]
+async fn pr_notice_summary_runs_the_utility_cli_and_keeps_the_notice_when_off_failed_or_unknown() {
+    let (on, off, failed, unknown) = tokio::join!(
+        pr_notice_with("notice-on", NoticeCase::On),
+        pr_notice_with("notice-off", NoticeCase::Off),
+        pr_notice_with("notice-fails", NoticeCase::CliFails),
+        pr_notice_with("notice-unknown", NoticeCase::UnknownProvider),
+    );
+
+    assert_eq!(on.1, 1, "{}", on.0);
+    assert!(on.0.starts_with("요약:\n"), "{}", on.0);
+    assert!(on.0.contains("NOTICE_SUMMARY"), "{}", on.0);
+    assert!(on.0.contains("실패한 체크: unit-tests"), "{}", on.0);
+
+    for (label, (body, calls), expected_calls) in [
+        ("off", off, 0),
+        ("failed", failed, 1),
+        ("unknown", unknown, 0),
+    ] {
+        assert_eq!(calls, expected_calls, "{label}: {body}");
+        assert!(!body.contains("요약:"), "{label}: {body}");
+        assert!(body.contains("실패한 체크: unit-tests"), "{label}: {body}");
+    }
 }
 
 #[tokio::test]
@@ -1470,4 +1785,667 @@ async fn server_restart_marks_orphan_automation_runs_without_turns_failed_with_r
     );
 
     let _ = fs::remove_dir_all(&root);
+}
+
+const DONE_SHA: &str = "1234567890abcdef1234567890abcdef12345678";
+const OTHER_SHA_WITH_429: &str = "a429f0deadbeef11112222333344445555666677";
+
+struct ObservedPrs {
+    root: PathBuf,
+    repo: PathBuf,
+    data_dir: PathBuf,
+    gh: PathBuf,
+}
+
+impl ObservedPrs {
+    fn new(label: &str) -> Self {
+        let root = unique_temp_dir(label).canonicalize().expect("real root");
+        let repo = root.join("repo");
+        let data_dir = root.join("data");
+        for dir in ["repo", "data", "state", "github", "done", "recorded"] {
+            fs::create_dir_all(root.join(dir)).expect("fixture dir");
+        }
+        let dir = root.display();
+        let gh = write_fake_gh(
+            &root,
+            "fake-gh",
+            &format!(
+                r#"#!/bin/sh
+echo "$@" >> "{dir}/gh.log"
+mkdir "{dir}/gh.busy" 2>/dev/null || echo overlap >> "{dir}/overlap.log"
+trap 'rmdir "{dir}/gh.busy" 2>/dev/null' EXIT
+if [ -f "{dir}/limited" ]; then
+  echo "API rate limit exceeded for user" >&2
+  exit 1
+fi
+case "$1 $2" in
+  "api user") echo '{{"login":"octocat"}}' ;;
+  "issue list") echo '[]' ;;
+  "pr list") printf '['; cat "{dir}/github/104.json"; printf ']' ;;
+  "pr view")
+    [ -f "{dir}/slow" ] && sleep 3
+    [ -f "{dir}/github/$3.json" ] || {{ echo "HTTP 502: bad gateway" >&2; exit 1; }}
+    cat "{dir}/github/$3.json"
+    ;;
+  "pr merge")
+    sed 's/"state":"OPEN"/"state":"MERGED"/' "{dir}/github/$3.json" > "{dir}/github/next"
+    mv "{dir}/github/next" "{dir}/github/$3.json"
+    echo '{{"sha":"merged-by-button"}}'
+    ;;
+  *) echo "unexpected args: $@" >&2; exit 1 ;;
+esac
+"#
+            ),
+        );
+        let af = write_fake_gh(
+            &root,
+            "af",
+            &format!(
+                r#"#!/bin/sh
+case "$1" in
+  state-root) echo '{{"resolved":"{dir}/state"}}' ;;
+  status)
+    case "$*" in *--watch*) sleep 5; exit 0 ;; esac
+    marks=""
+    for done in "{dir}"/recorded/*; do
+      run=$(basename "$done")
+      marks="$marks;s/@STATE-$run@/MERGED/g;s/\"@MERGED-$run@\"/true/g"
+    done
+    sed "s/^//$marks;s/@STATE-[^@]*@/PR_OPEN/g;s/\"@MERGED-[^@]*@\"/false/g" "{dir}/board.json"
+    ;;
+  merge)
+    echo "human=${{AF_HUMAN_SURFACE:-unset}} cwd=$(pwd -P) $*" >> "{dir}/af.log"
+    read -r number sha < "{dir}/done/$3"
+    if grep -q '"state":"MERGED"' "{dir}/github/$number.json" &&
+      grep -q "\"headRefOid\":\"$sha\"" "{dir}/github/$number.json"; then
+      : > "{dir}/recorded/$3"
+      printf '{{"run":"%s","observed":true}}\n' "$3"
+    else
+      head=$(sed -n 's/.*"headRefOid":"\([0-9a-f]*\)".*/\1/p' "{dir}/github/$number.json")
+      echo "af: sha_mismatch: merged head \"$head\" does not match run.done sha $sha" >&2
+      exit 2
+    fi
+    ;;
+  *) echo '{{"ok":true}}' ;;
+esac
+"#
+            ),
+        );
+        fs::write(
+            data_dir.join("tools.lock.json"),
+            json!({ "schema": 1, "af": { "path": af } }).to_string(),
+        )
+        .expect("tools lock");
+        Self {
+            root,
+            repo,
+            data_dir,
+            gh,
+        }
+    }
+
+    fn run_id(number: u64) -> String {
+        format!("0190a1b2-c3d4-7e5f-8a9b-{number:012}")
+    }
+
+    fn board(&self, prs: &[(u64, &str)]) {
+        let runs: Vec<Value> = prs
+            .iter()
+            .map(|(number, provider)| {
+                let run = Self::run_id(*number);
+                json!({
+                    "run": run,
+                    "origin": format!("card:c{number}"),
+                    "provider": provider,
+                    "desired": "done",
+                    "card_state": format!("@STATE-{run}@")
+                })
+            })
+            .collect();
+        let recorded: Vec<Value> = prs
+            .iter()
+            .map(|(number, _)| {
+                let run = Self::run_id(*number);
+                fs::write(
+                    self.root.join("done").join(&run),
+                    format!("{number} {DONE_SHA}\n"),
+                )
+                .expect("done sha");
+                json!({
+                    "run": run,
+                    "sha": DONE_SHA,
+                    "url": format!("https://github.com/acme/demo/pull/{number}"),
+                    "number": number,
+                    "merged": format!("@MERGED-{run}@")
+                })
+            })
+            .collect();
+        let board = json!({
+            "schema": "af-board/1",
+            "state_root": self.root.join("state"),
+            "global": { "hold": null, "roles": [] },
+            "self": { "version": "0.1.0" },
+            "projects": [{
+                "id": "af-demo",
+                "path": self.repo,
+                "kit": { "version": "1.0.0" },
+                "board": {
+                    "schema": "af-board/1",
+                    "runs": runs,
+                    "requests": [],
+                    "cards": [],
+                    "prs": recorded,
+                    "roles": [],
+                    "scope": null,
+                    "control": { "hold": null },
+                    "project": { "id": "af-demo" },
+                    "capacity": { "max_live_runs": 2, "counted": 0 }
+                }
+            }]
+        });
+        fs::write(self.root.join("board.json"), format!("{board}\n")).expect("board");
+    }
+
+    fn github(&self, number: u64, state: &str, head: &str) {
+        let pr = json!({
+            "number": number,
+            "title": "Observed",
+            "state": state,
+            "isDraft": false,
+            "url": format!("https://github.com/acme/demo/pull/{number}"),
+            "headRefName": format!("af/{number}"),
+            "baseRefName": "main",
+            "headRefOid": head,
+            "mergeable": "MERGEABLE",
+            "statusCheckRollup": []
+        });
+        let next = self.root.join("github/test-next");
+        fs::write(&next, pr.to_string()).expect("github pr");
+        fs::rename(next, self.root.join(format!("github/{number}.json"))).expect("swap github pr");
+    }
+
+    fn observer(&self) -> PrObserver {
+        self.observer_with_notices().0
+    }
+
+    fn observer_with_notices(&self) -> (PrObserver, watch::Receiver<Vec<InboxItemRecord>>) {
+        let (notices, shown) = watch::channel(Vec::new());
+        let observer = PrObserver::new(
+            self.data_dir.clone(),
+            GhCli::with_bin(self.gh.clone()),
+            None,
+            notices,
+        );
+        (observer, shown)
+    }
+
+    fn notice_id(number: u64, suffix: &str) -> String {
+        format!("af:af-demo:c{number}:{}:{suffix}", Self::run_id(number))
+    }
+
+    fn close_card_as_merged(&self, number: u64) {
+        fs::write(self.root.join("recorded").join(Self::run_id(number)), "").expect("record merge");
+    }
+
+    fn reads(&self) -> usize {
+        count_lines_with(&self.root.join("gh.log"), "pr view")
+    }
+
+    fn af_calls(&self) -> String {
+        fs::read_to_string(self.root.join("af.log")).unwrap_or_default()
+    }
+}
+
+async fn board_run_state(port: u16, token: &str, number: u64) -> String {
+    let (st, state) = http_req(port, token, Method::GET, "/api/af/state", None).await;
+    assert_eq!(st, StatusCode::OK, "{state}");
+    let run = ObservedPrs::run_id(number);
+    state["runs"]
+        .as_array()
+        .and_then(|runs| runs.iter().find(|item| item["run"] == run.as_str()))
+        .and_then(|item| item["card_state"].as_str())
+        .unwrap_or_default()
+        .to_string()
+}
+
+async fn wait_for_board_state(port: u16, token: &str, number: u64, expected: &str) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let state = board_run_state(port, token, number).await;
+        if state == expected {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "PR {number} is {state}, expected {expected}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
+#[tokio::test]
+async fn card_becomes_merged_only_after_af_records_a_pr_merged_elsewhere() {
+    let fx = ObservedPrs::new("observed");
+    let providers = ["claude", "codex", "agy", "never-seen-provider"];
+    let outside = [201, 202, 203, 204];
+    let (button, other_commit, closed) = (104, 105, 106);
+    let mut prs: Vec<(u64, &str)> = outside.into_iter().zip(providers).collect();
+    prs.extend([(button, "claude"), (other_commit, "codex"), (closed, "agy")]);
+    fx.board(&prs);
+    for (number, _) in &prs {
+        fx.github(*number, "OPEN", DONE_SHA);
+    }
+    git_in(&fx.repo, &["init", "-q", "-b", "main"]);
+    git_in(
+        &fx.repo,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/acme/demo.git",
+        ],
+    );
+    let token = "test-gh-token-0123456789abcdef0123456789";
+    let (port, _data_dir, _guard) = spawn_test_server_with_env(
+        &fx.root,
+        &fx.gh,
+        token,
+        &[("AFDESK_TEST_PR_OBSERVER_SECS", "1")],
+    );
+    let (st, project) = http_req(
+        port,
+        token,
+        Method::POST,
+        "/api/projects",
+        Some(json!({ "name": "Demo", "path": fx.repo })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{project}");
+    let project_id = project["project"]["id"].as_str().expect("project id");
+    let (st, synced) = http_req(
+        port,
+        token,
+        Method::POST,
+        &format!("/api/projects/{project_id}/github/sync"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{synced}");
+    wait_for_board_state(port, token, button, "PR_OPEN").await;
+    wait_until("every open PR to be read", || fx.reads() >= prs.len()).await;
+    assert_eq!(fx.af_calls(), "", "open PRs must not reach af merge");
+
+    for number in outside {
+        fx.github(number, "MERGED", DONE_SHA);
+    }
+    fx.github(other_commit, "MERGED", LIVE_HEAD_SHA);
+    fx.github(closed, "CLOSED", DONE_SHA);
+    let (st, merged) = http_req(
+        port,
+        token,
+        Method::POST,
+        &format!("/api/prs/{project_id}:{button}/merge"),
+        Some(json!({ "method": "squash", "headSha": DONE_SHA })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{merged}");
+
+    for number in outside.into_iter().chain([button]) {
+        wait_for_board_state(port, token, number, "MERGED").await;
+    }
+    let refused = ObservedPrs::run_id(other_commit);
+    wait_until("af to refuse the other commit", || {
+        fx.af_calls().contains(&refused)
+    })
+    .await;
+    let reads = fx.reads();
+    wait_until("another round", || fx.reads() > reads).await;
+    assert_eq!(board_run_state(port, token, other_commit).await, "PR_OPEN");
+    assert_eq!(board_run_state(port, token, closed).await, "PR_OPEN");
+
+    let calls = fx.af_calls();
+    assert!(!calls.contains(&ObservedPrs::run_id(closed)), "{calls}");
+    for call in calls.lines() {
+        let run = call.split_whitespace().nth(4).unwrap_or_default();
+        assert_eq!(
+            call,
+            format!(
+                "human=unset cwd={} merge --run {run} --observed",
+                fx.repo.display()
+            )
+        );
+    }
+    assert_eq!(
+        count_lines_with(&fx.root.join("gh.log"), "pr merge"),
+        1,
+        "only the button merges"
+    );
+
+    drop(_guard);
+    let _ = fs::remove_dir_all(&fx.root);
+}
+
+#[tokio::test]
+async fn observer_reads_twenty_prs_a_round_one_at_a_time_even_after_a_restart() {
+    let fx = ObservedPrs::new("observed-many");
+    let prs: Vec<(u64, &str)> = (1..=45).map(|number| (number, "claude")).collect();
+    fx.board(&prs);
+    for (number, _) in &prs {
+        fx.github(*number, "OPEN", DONE_SHA);
+    }
+    let (_stop_tx, stop) = tokio::sync::watch::channel(false);
+    let mut observer = fx.observer();
+    let mut seen = Vec::new();
+    for (round, expected) in [(0, 20), (1, 20), (2, 20)] {
+        let report = observer.run_round(round * 60_000, &stop).await;
+        assert_eq!(report.read.len(), expected, "round {round}");
+        seen.extend(report.read);
+    }
+    let all: Vec<String> = prs.iter().map(|(n, _)| ObservedPrs::run_id(*n)).collect();
+    assert_eq!(seen[..45], all[..], "every PR gets its turn");
+    assert_eq!(seen[45..], all[..15], "then the first ones again");
+
+    let restarted = fx.observer().run_round(180_000, &stop).await;
+    assert_eq!(restarted.read.len(), 20);
+    assert_eq!(fx.reads(), 80);
+    assert!(
+        !fx.root.join("overlap.log").exists(),
+        "two reads ran together"
+    );
+
+    let (_stopped_tx, stopped) = tokio::sync::watch::channel(true);
+    let after_stop = observer.run_round(240_000, &stopped).await;
+    assert!(after_stop.read.is_empty());
+    let _ = fs::remove_dir_all(&fx.root);
+}
+
+#[tokio::test]
+async fn github_limit_makes_the_observer_wait_and_then_record_the_merge() {
+    let fx = ObservedPrs::new("observed-limit");
+    fx.board(&[(1, "claude"), (2, "never-seen-provider")]);
+    fx.github(1, "MERGED", DONE_SHA);
+    fx.github(2, "MERGED", DONE_SHA);
+    fs::write(fx.root.join("limited"), "").expect("limit on");
+    let (_stop_tx, stop) = tokio::sync::watch::channel(false);
+    let mut observer = fx.observer();
+
+    let limited = observer.run_round(0, &stop).await;
+    assert_eq!(
+        limited.read.len(),
+        1,
+        "the first limit answer ends the round"
+    );
+    assert!(limited.recorded.is_empty());
+    assert!(
+        limited.held[0].1.contains("rate limit"),
+        "{:?}",
+        limited.held
+    );
+    let restarted = fx.observer().run_round(60_000, &stop).await;
+    assert_eq!(
+        restarted.read.len(),
+        1,
+        "a restart asks once and waits again"
+    );
+
+    fs::remove_file(fx.root.join("limited")).expect("limit off");
+    assert!(observer.run_round(590_000, &stop).await.read.is_empty());
+    let resumed = observer.run_round(610_000, &stop).await;
+    assert_eq!(resumed.recorded.len(), 2, "{resumed:?}");
+    assert!(observer.run_round(660_000, &stop).await.read.is_empty());
+    let _ = fs::remove_dir_all(&fx.root);
+}
+
+#[tokio::test]
+async fn unreadable_or_refused_pr_waits_longer_each_time_without_holding_the_others() {
+    let fx = ObservedPrs::new("observed-refused");
+    fx.board(&[(1, "claude"), (2, "codex"), (3, "agy")]);
+    fx.github(1, "MERGED", OTHER_SHA_WITH_429);
+    fx.github(3, "MERGED", DONE_SHA);
+    let (_stop_tx, stop) = tokio::sync::watch::channel(false);
+    let mut observer = fx.observer();
+
+    let first = observer.run_round(0, &stop).await;
+    assert_eq!(first.recorded, [ObservedPrs::run_id(3)]);
+    assert_eq!(first.held.len(), 2, "{first:?}");
+    assert_eq!(first.held[0].0, ObservedPrs::run_id(1));
+    assert!(first.held[0].1.contains("sha_mismatch"), "{first:?}");
+    assert!(first.held[0].1.contains(OTHER_SHA_WITH_429), "{first:?}");
+
+    for (at_ms, expected) in [
+        (20_000, 0),
+        (40_000, 2),
+        (90_000, 0),
+        (110_000, 2),
+        (220_000, 0),
+        (240_000, 2),
+    ] {
+        let report = observer.run_round(at_ms, &stop).await;
+        assert_eq!(report.read.len(), expected, "at {at_ms}");
+        assert!(report.recorded.is_empty());
+    }
+
+    fx.github(1, "MERGED", DONE_SHA);
+    let recovered = observer.run_round(490_000, &stop).await;
+    assert_eq!(recovered.recorded, [ObservedPrs::run_id(1)]);
+    let _ = fs::remove_dir_all(&fx.root);
+}
+
+fn notice_ids(shown: &watch::Receiver<Vec<InboxItemRecord>>) -> Vec<String> {
+    shown.borrow().iter().map(|item| item.id.clone()).collect()
+}
+
+#[tokio::test]
+async fn a_wait_after_a_slow_read_starts_when_the_read_ended() {
+    let fx = ObservedPrs::new("observed-slow");
+    fx.board(&[(1, "claude")]);
+    fs::write(fx.root.join("slow"), "").expect("slow on");
+    let (_stop_tx, stop) = watch::channel(false);
+    let mut observer = fx.observer();
+    assert_eq!(observer.run_round(0, &stop).await.held.len(), 1);
+    assert!(observer.run_round(31_000, &stop).await.read.is_empty());
+    assert_eq!(observer.run_round(60_000, &stop).await.read.len(), 1);
+    let _ = fs::remove_dir_all(&fx.root);
+}
+
+#[tokio::test]
+async fn unreadable_pr_is_shown_after_ten_minutes_until_it_is_read_again() {
+    let fx = ObservedPrs::new("observed-unreachable");
+    fx.board(&[(1, "claude"), (2, "never-seen-provider")]);
+    fx.github(2, "OPEN", DONE_SHA);
+    let (_stop_tx, stop) = watch::channel(false);
+    let (mut observer, shown) = fx.observer_with_notices();
+    for at_ms in [0, 590_000] {
+        observer.run_round(at_ms, &stop).await;
+        assert!(notice_ids(&shown).is_empty(), "at {at_ms}");
+    }
+    observer.run_round(620_000, &stop).await;
+    let id = ObservedPrs::notice_id(1, "pr_unreachable");
+    assert_eq!(notice_ids(&shown), [id]);
+    let item = shown.borrow()[0].clone();
+    assert!(item.title.contains("10분 넘게 못 읽었어요"), "{item:?}");
+    let body = item.body.clone().unwrap_or_default();
+    assert!(body.contains("HTTP 502: bad gateway"), "{body}");
+
+    let (mut restarted, shown_after_restart) = fx.observer_with_notices();
+    restarted.run_round(620_000, &stop).await;
+    assert!(notice_ids(&shown_after_restart).is_empty(), "counts again");
+    restarted.run_round(1_240_000, &stop).await;
+    assert_eq!(notice_ids(&shown_after_restart).len(), 1);
+
+    fx.github(1, "OPEN", DONE_SHA);
+    observer.run_round(1_240_000, &stop).await;
+    assert!(notice_ids(&shown).is_empty(), "the next read clears it");
+    let _ = fs::remove_dir_all(&fx.root);
+}
+
+#[tokio::test]
+async fn waiting_for_the_github_limit_does_not_count_as_unreadable() {
+    let fx = ObservedPrs::new("observed-limited-unread");
+    fx.board(&[(1, "claude")]);
+    let (_stop_tx, stop) = watch::channel(false);
+    let (mut observer, shown) = fx.observer_with_notices();
+    observer.run_round(0, &stop).await;
+    fs::write(fx.root.join("limited"), "").expect("limit on");
+    observer.run_round(60_000, &stop).await;
+    fs::remove_file(fx.root.join("limited")).expect("limit off");
+    for at_ms in [300_000, 700_000, 1_100_000] {
+        observer.run_round(at_ms, &stop).await;
+        assert!(notice_ids(&shown).is_empty(), "at {at_ms}");
+    }
+    observer.run_round(1_300_000, &stop).await;
+    assert_eq!(
+        notice_ids(&shown),
+        [ObservedPrs::notice_id(1, "pr_unreachable")]
+    );
+    let _ = fs::remove_dir_all(&fx.root);
+}
+
+#[tokio::test]
+async fn mismatch_stays_while_the_board_cannot_be_read_and_leaves_with_the_card() {
+    let fx = ObservedPrs::new("observed-mismatch");
+    let board = [(1, "claude"), (2, "codex")];
+    fx.board(&board);
+    fx.github(1, "MERGED", OTHER_SHA_WITH_429);
+    fx.github(2, "OPEN", DONE_SHA);
+    let (_stop_tx, stop) = watch::channel(false);
+    let id = ObservedPrs::notice_id(1, "merge_mismatch");
+    let (mut observer, shown) = fx.observer_with_notices();
+    observer.run_round(0, &stop).await;
+    assert_eq!(notice_ids(&shown), [id.clone()]);
+
+    let unreadable = json!({ "projects": [
+        { "id": "af-demo", "path": fx.repo, "error": "locked" }
+    ]});
+    fs::write(fx.root.join("board.json"), unreadable.to_string()).expect("unreadable board");
+    observer.run_round(60_000, &stop).await;
+    assert_eq!(notice_ids(&shown), [id]);
+
+    fx.board(&board);
+    fx.close_card_as_merged(1);
+    observer.run_round(120_000, &stop).await;
+    assert!(notice_ids(&shown).is_empty());
+    let _ = fs::remove_dir_all(&fx.root);
+}
+
+type InboxSocket = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>;
+
+async fn open_inbox_socket(port: u16, token: &str) -> InboxSocket {
+    let (st, ticket) = http_req(
+        port,
+        token,
+        Method::POST,
+        "/api/auth/ws-ticket",
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{ticket}");
+    let ticket = ticket["ticket"].as_str().expect("ticket");
+    let url = format!("ws://127.0.0.1:{port}/ws?ticket={ticket}");
+    let (socket, _) = tokio_tungstenite::connect_async(url).await.expect("ws");
+    socket
+}
+
+fn inbox_item<'a>(items: &'a Value, id: &str) -> Option<&'a Value> {
+    items.as_array()?.iter().find(|item| item["id"] == id)
+}
+
+async fn wait_for_inbox_frame(socket: &mut InboxSocket, id: &str, shown: bool) {
+    use futures_util::StreamExt;
+    let wait = async {
+        loop {
+            let message = socket.next().await.expect("ws open").expect("ws message");
+            let tokio_tungstenite::tungstenite::Message::Text(text) = message else {
+                continue;
+            };
+            let frame: Value = serde_json::from_str(text.as_str()).expect("frame");
+            if frame["type"] == "inbox" && inbox_item(&frame["items"], id).is_some() == shown {
+                return;
+            }
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(30), wait)
+        .await
+        .unwrap_or_else(|_| panic!("no inbox frame with {id} shown={shown}"));
+}
+
+#[tokio::test]
+async fn merged_commit_mismatch_reaches_the_inbox_and_returns_after_a_restart() {
+    let fx = ObservedPrs::new("observed-inbox");
+    fx.board(&[(105, "codex")]);
+    fx.github(105, "OPEN", DONE_SHA);
+    let token = "test-gh-token-0123456789abcdef0123456789";
+    let env = [("AFDESK_TEST_PR_OBSERVER_SECS", "1")];
+    let id = ObservedPrs::notice_id(105, "merge_mismatch");
+    let (port, _, server) = spawn_test_server_with_env(&fx.root, &fx.gh, token, &env);
+    let mut socket = open_inbox_socket(port, token).await;
+    wait_until("the open PR to be read", || fx.reads() > 0).await;
+    let (_, before) = http_req(port, token, Method::GET, "/api/inbox", None).await;
+    assert!(inbox_item(&before, &id).is_none(), "{before}");
+
+    fx.github(105, "MERGED", OTHER_SHA_WITH_429);
+    wait_for_inbox_frame(&mut socket, &id, true).await;
+    let (_, inbox) = http_req(port, token, Method::GET, "/api/inbox", None).await;
+    let item = inbox_item(&inbox, &id).expect("mismatch item");
+    let run = ObservedPrs::run_id(105);
+    let url = "https://github.com/acme/demo/pull/105";
+    for (field, expected) in [
+        ("kind", json!("run_failed")),
+        ("notify", json!("failure")),
+        ("priority", json!("high")),
+        ("status", json!("open")),
+        ("projectId", json!("af-demo")),
+        (
+            "title",
+            json!("병합된 커밋이 검사한 커밋과 달라요: PR #105"),
+        ),
+        (
+            "pr",
+            json!({ "number": 105, "url": url, "state": "merged" }),
+        ),
+    ] {
+        assert_eq!(item[field], expected, "{field}");
+    }
+    let af = &item["resolution"]["af"];
+    assert_eq!(af["cardKey"], "c105");
+    assert_eq!(af["run"], run.as_str());
+    assert_eq!(af["pr"], json!({ "number": 105, "url": url }));
+    let reason = af["reason"].as_str().unwrap_or_default();
+    assert!(reason.contains(OTHER_SHA_WITH_429), "{reason}");
+    assert!(reason.contains(DONE_SHA), "{reason}");
+
+    let elsewhere = "/api/inbox?projectId=another-project";
+    let (_, other) = http_req(port, token, Method::GET, elsewhere, None).await;
+    assert!(inbox_item(&other, &id).is_none(), "{other}");
+    let (st, refused) = http_req(
+        port,
+        token,
+        Method::POST,
+        &format!("/api/inbox/{id}/resolve"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(refused["error"]["code"], "af_inbox_read_only");
+    assert_eq!(board_run_state(port, token, 105).await, "PR_OPEN");
+    drop(socket);
+    drop(server);
+
+    let (port, _, server) = spawn_test_server_with_env(&fx.root, &fx.gh, token, &env);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let (_, inbox) = http_req(port, token, Method::GET, "/api/inbox", None).await;
+        if inbox_item(&inbox, &id).is_some() {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "{inbox}");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let mut socket = open_inbox_socket(port, token).await;
+    fx.close_card_as_merged(105);
+    wait_for_inbox_frame(&mut socket, &id, false).await;
+    let (_, after) = http_req(port, token, Method::GET, "/api/inbox", None).await;
+    assert!(inbox_item(&after, &id).is_none(), "{after}");
+    drop(server);
+    let _ = fs::remove_dir_all(&fx.root);
 }

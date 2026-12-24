@@ -836,6 +836,28 @@ fn golden_server_snapshot_providers_deserializes_into_registry() {
 }
 
 #[test]
+fn never_seen_provider_with_new_server_fields_keeps_its_server_label() {
+    let raw = include_str!(
+        "../../../../../server-rs/crates/af-desk-server/tests/fixtures/snapshot_providers.golden.json"
+    );
+    let mut golden: serde_json::Value = serde_json::from_str(raw).expect("golden");
+    let mut unseen = golden["providers"][0].clone();
+    unseen["id"] = json!("never-seen");
+    unseen["displayName"] = json!("Never Seen");
+    unseen["aliases"] = json!([]);
+    unseen["fieldFromALaterServer"] = json!({ "nested": true });
+    golden["providers"]
+        .as_array_mut()
+        .expect("providers")
+        .push(unseen);
+
+    let snap: Snapshot = serde_json::from_value(golden).expect("snapshot");
+    let registry = snap.provider_registry();
+    assert_eq!(registry.ids(), vec!["claude", "codex", "agy", "never-seen"]);
+    assert_eq!(registry.display_name("never-seen"), "Never Seen");
+}
+
+#[test]
 fn attach_af_state_handles_omitted_null_and_object() {
     let omitted: desk_protocol::AfState = serde_json::from_value(json!({
         "projects": [],

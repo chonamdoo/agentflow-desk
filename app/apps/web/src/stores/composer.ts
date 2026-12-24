@@ -64,7 +64,7 @@ export interface TurnOptions {
   autonomy: AutonomyLevel;
 }
 
-type PendingFocusSource = "approval_revision" | "choice_write_own";
+type PendingFocusSource = "approval_revision" | "answer_quote" | "choice_write_own";
 
 interface PendingFocus {
   readonly draftKey: string;

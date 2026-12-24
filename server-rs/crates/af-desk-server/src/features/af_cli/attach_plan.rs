@@ -562,6 +562,8 @@ pub fn exec_args_has_non_interactive_permission(
             non_interactive
         }
         SupportedProvider::Agy => false,
+        #[cfg(feature = "synthetic-provider")]
+        _ => false,
     }
 }
 
