@@ -193,13 +193,12 @@ async fn owner_req(
 }
 
 async fn pair_mobile_device(port: u16, scope: &str, device_id: &str) -> String {
-    let (st, pair_code) = owner_req(
-        port,
-        "POST",
-        "/api/network/mobile-pair",
-        Some(json!({ "allowLoopback": true, "scope": scope })),
-    )
-    .await;
+    let request = json!({ "allowLoopback": true, "scope": scope });
+    pair_phone(port, request, device_id).await
+}
+
+async fn pair_phone(port: u16, request: Value, device_id: &str) -> String {
+    let (st, pair_code) = owner_req(port, "POST", "/api/network/mobile-pair", Some(request)).await;
     assert_eq!(st, StatusCode::OK, "{pair_code}");
     let (st, auth) = send_http(
         port,
@@ -3263,13 +3262,47 @@ async fn personal_approval_pushes_only_reach_phones_that_may_decide() {
         .upsert_mobile_push_token(&readonly, "apns", "apns-readonly")
         .expect("readonly push token");
 
+    let mut projects = Vec::new();
+    for name in ["inside", "outside"] {
+        let repo = h.root.join(name);
+        fs::create_dir_all(repo.join(".git")).expect("create repo");
+        let (st, created) = owner_req(
+            h.port(),
+            "POST",
+            "/api/projects",
+            Some(json!({ "path": repo.to_string_lossy() })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{name}: {created}");
+        let project = created["project"]["id"].as_str().expect("project id");
+        let request =
+            json!({ "allowLoopback": true, "scope": "mobile:standard", "projectIds": [project] });
+        let bearer = pair_phone(h.port(), request, &format!("dev-{name}")).await;
+        let (st, registered) = send_http(
+            h.port(),
+            "POST",
+            "/api/mobile/push-token",
+            Some(&bearer),
+            Some(json!({ "platform": "apns", "token": format!("apns-{name}") })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{name}: {registered}");
+        projects.push(project.to_string());
+    }
+    h.db()
+        .set_policy_flag(&format!("bot_project_id:{}", scope.bot_id), &projects[0])
+        .expect("bot project");
+
     grant_mail(&h, &scope, true).await;
     let ios_only = format!("device:{ios}");
     let mut announcements = Vec::new();
     for (device_scope, paths) in [
         ("local_only", Vec::new()),
         (ios_only.as_str(), vec![PHONE_PATHS[0]]),
-        ("owner_devices", PHONE_PATHS.to_vec()),
+        (
+            "owner_devices",
+            [PHONE_PATHS.as_slice(), &["/3/device/apns-inside"]].concat(),
+        ),
     ] {
         let action_id = propose_mail_for(&h, &scope, device_scope, device_scope).await;
         let (st, asked) = action_step(&h, &action_id, "request-approval").await;
