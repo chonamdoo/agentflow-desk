@@ -112,7 +112,7 @@ pub(crate) async fn refuse(
 }
 
 pub(crate) async fn refuse_new_project(ctx: &Batch2Context<'_>) -> Option<Response<Full<Bytes>>> {
-    check_phone(PhoneAccess::AddProject, &Value::Null, ctx)
+    check_phone(PhoneAccess::AddProject, "", &Value::Null, ctx)
         .await
         .err()
         .map(|refusal| *refusal)
