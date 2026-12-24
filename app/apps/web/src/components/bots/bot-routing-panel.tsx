@@ -2,6 +2,7 @@ import {
   type BotMediaStepParams,
   BotMediaStepParamsSchema,
   type HarnessId,
+  isDirectApiHarness,
   PROVIDER_ADAPTER_ID_RE,
   PROVIDER_VAULT_REF_RE,
   type ProviderAuthMode,
@@ -11,15 +12,19 @@ import {
   VAULT_REF_RE,
   validateProviderEndpoint,
 } from "@codeden/contracts/bots";
-import { type FormEvent, useEffect, useRef, useState } from "react";
+import { type FormEvent, useEffect, useMemo, useRef, useState } from "react";
 import {
-  ApiRequestError,
   type BotRouteStepRecord,
   type BotRouteStepSlot,
   type SetBotRouteStepInput,
+  type UpsertProviderBindingBody,
   useClient,
 } from "@/lib/api";
-import { type MessageKey, type MessageParams, useI18n } from "@/lib/i18n";
+import { type MessageKey, useI18n } from "@/lib/i18n";
+import { useOptionalSnapshotData } from "@/lib/queries";
+import type { BotAnswerView } from "./bot-answer";
+import { BotAnswerNow, useBindingAnswer } from "./bot-answer-source";
+import { bindingHarnessChoices, bindingHarnessLabel } from "./bot-binding-harness";
 import {
   AF_BTN_ACTION,
   AF_BTN_DANGER,
@@ -35,6 +40,11 @@ import {
   ROUTE_ROLE_PRESETS,
   type RouteRolePreset,
 } from "./bot-routing-copy";
+import {
+  bindingFailure,
+  type LocalizedMessage,
+  resolveRoutingErrorKey,
+} from "./bot-routing-errors";
 
 const BINDING_HARNESS_OPTIONS: readonly HarnessId[] = [
   "claude-code",
@@ -65,11 +75,6 @@ const STEP_SLOT_OPTIONS: readonly BotRouteStepSlot[] = [
   "bot_polish",
   "bot_media",
 ];
-
-interface LocalizedMessage {
-  readonly key: MessageKey;
-  readonly params?: MessageParams;
-}
 
 type BindingNoticeState =
   | { readonly kind: "i18n"; readonly key: MessageKey }
@@ -279,53 +284,6 @@ function validateBindingInput(input: {
   return { ok: true, binding: parsed.data };
 }
 
-const SERVER_ERROR_CODE_MAP: Readonly<Record<string, MessageKey>> = {
-  invalid_provider_binding: "bots.routing.err.invalidBinding",
-  binding_id_mismatch: "bots.routing.err.bindingIdMismatch",
-  invalid_provider_endpoint: "bots.routing.err.endpointNotAllowedServer",
-  endpoint_not_allowed: "bots.routing.err.endpointNotAllowedServer",
-  invalid_route_steps: "bots.routing.err.invalidRouteSteps",
-  invalid_route_step: "bots.routing.err.invalidRouteSteps",
-  invalid_route_step_slot: "bots.routing.err.invalidRouteSteps",
-  duplicate_route_step_seq: "bots.routing.err.invalidRouteSteps",
-  invalid_route_step_params: "bots.routing.err.invalidMediaParams",
-  invalid_route_step_harness: "bots.routing.err.invalidStepHarness",
-  mcp_unsupported_for_harness: "bots.routing.err.mcpUnsupported",
-  queued_video_must_be_tail: "bots.routing.videoMustBeLast",
-  queued_media_must_be_last_step: "bots.routing.videoMustBeLast",
-  binding_not_found: "bots.routing.err.bindingNotFound",
-  bot_not_found: "bots.routing.err.botNotFound",
-  keychain_unavailable: "bots.routing.err.keychainUnavailable",
-  db_unavailable: "bots.routing.err.dbUnavailable",
-  network: "bots.routing.err.network",
-};
-
-function resolveRoutingErrorKey(err: unknown, fallbackKey: MessageKey): MessageKey {
-  if (err instanceof ApiRequestError) {
-    const mappedKey = SERVER_ERROR_CODE_MAP[err.code];
-    if (mappedKey) return mappedKey;
-  }
-  if (err instanceof Error) {
-    const msg = err.message;
-    if (msg.includes("must be loopback or owner-allowlisted")) {
-      return "bots.routing.err.endpointNotAllowedServer";
-    }
-    if (msg.includes("Queued video") || msg.includes("queued_video")) {
-      return "bots.routing.videoMustBeLast";
-    }
-    if (msg.includes("Unknown provider binding")) {
-      return "bots.routing.err.bindingNotFound";
-    }
-    if (
-      msg.includes("requires 'http-media' harness") ||
-      msg.includes("cannot use 'http-media' harness")
-    ) {
-      return "bots.routing.err.invalidStepHarness";
-    }
-  }
-  return fallbackKey;
-}
-
 function createBlankEditableStep(
   id: string,
   stepKey: string,
@@ -349,13 +307,25 @@ function createBlankEditableStep(
 
 export interface BotRoutingPanelProps {
   readonly botId: string;
+  readonly answer?: BotAnswerView;
   readonly estopActive?: boolean;
+  readonly onAnswerChanged?: () => void;
 }
 
-export function BotRoutingPanel({ botId, estopActive = false }: BotRoutingPanelProps) {
+export function BotRoutingPanel({
+  botId,
+  answer,
+  estopActive = false,
+  onAnswerChanged,
+}: BotRoutingPanelProps) {
   const client = useClient();
   const { lang, t } = useI18n();
   const copy = getBotRoutingCopy(lang);
+  const providers = useOptionalSnapshotData((s) => s.providers, undefined);
+  const harnessChoices = useMemo(
+    () => bindingHarnessChoices(BINDING_HARNESS_OPTIONS, providers),
+    [providers],
+  );
   const [open, setOpen] = useState(false);
   const [loading, setLoading] = useState(false);
   const [loadedBotId, setLoadedBotId] = useState<string | null>(null);
@@ -375,6 +345,12 @@ export function BotRoutingPanel({ botId, estopActive = false }: BotRoutingPanelP
   const [bindingError, setBindingError] = useState<LocalizedMessage | null>(null);
   const [bindingNotice, setBindingNotice] = useState<BindingNoticeState | null>(null);
   const [lastSavedCopyId, setLastSavedCopyId] = useState<string | null>(null);
+  const answering = useBindingAnswer({
+    botId,
+    answer,
+    disabled: estopActive || bindingBusy,
+    onChanged: onAnswerChanged,
+  });
 
   const [savingBotId, setSavingBotId] = useState<string | null>(null);
   const [stepsError, setStepsError] = useState<LocalizedMessage | null>(null);
@@ -458,7 +434,10 @@ export function BotRoutingPanel({ botId, estopActive = false }: BotRoutingPanelP
     if (isHttpApiHarness(nextHarness) && authMode === "host_cli_login") {
       setAuthMode("vault_ref");
     } else if (!supportsEndpointHarness(nextHarness)) {
-      setAuthMode("host_cli_login");
+      setAuthMode(
+        harnessChoices.find((choice) => choice.harness === nextHarness)?.authMode ??
+          "host_cli_login",
+      );
       setEndpoint("");
       setVaultRef("");
     }
@@ -496,18 +475,42 @@ export function BotRoutingPanel({ botId, estopActive = false }: BotRoutingPanelP
       setBindingError(validation.error);
       return;
     }
+    const body: UpsertProviderBindingBody = {
+      harness: validation.binding.harness,
+      model: validation.binding.model,
+      authMode: validation.binding.authMode,
+      vaultRef: validation.binding.vaultRef ?? null,
+      endpoint: validation.binding.endpoint ?? null,
+      ...(validation.binding.adapter !== undefined ? { adapter: validation.binding.adapter } : {}),
+    };
     setBindingBusy(true);
     try {
-      const saved = await client.upsertProviderBinding(targetBindingId, {
-        harness: validation.binding.harness,
-        model: validation.binding.model,
-        authMode: validation.binding.authMode,
-        vaultRef: validation.binding.vaultRef ?? null,
-        endpoint: validation.binding.endpoint ?? null,
-        ...(validation.binding.adapter !== undefined
-          ? { adapter: validation.binding.adapter }
-          : {}),
-      });
+      const changes = isDirectApiHarness(body.harness)
+        ? []
+        : await client.previewProviderBinding(targetBindingId, body);
+      if (changes.length > 0) {
+        answering.confirmSave(targetBindingId, changes, () =>
+          saveBinding(targetBindingId, body, mode),
+        );
+        return;
+      }
+    } catch (err) {
+      setBindingError(bindingFailure(err, "bots.routing.err.saveBindingFailed"));
+      return;
+    } finally {
+      setBindingBusy(false);
+    }
+    await saveBinding(targetBindingId, body, mode);
+  };
+
+  const saveBinding = async (
+    targetBindingId: string,
+    body: UpsertProviderBindingBody,
+    mode: "in_place" | "bot_copy",
+  ) => {
+    setBindingBusy(true);
+    try {
+      const saved = await client.upsertProviderBinding(targetBindingId, body);
       setBindings((prev) =>
         [...prev.filter((item) => item.bindingId !== saved.bindingId), saved].sort((a, b) =>
           a.bindingId.localeCompare(b.bindingId),
@@ -520,9 +523,10 @@ export function BotRoutingPanel({ botId, estopActive = false }: BotRoutingPanelP
       } else {
         setLastSavedCopyId(null);
         setBindingNotice({ kind: "i18n", key: "bots.routing.bindingSaved" });
+        onAnswerChanged?.();
       }
     } catch (err) {
-      setBindingError({ key: resolveRoutingErrorKey(err, "bots.routing.err.saveBindingFailed") });
+      setBindingError(bindingFailure(err, "bots.routing.err.saveBindingFailed"));
     } finally {
       setBindingBusy(false);
     }
@@ -689,26 +693,39 @@ export function BotRoutingPanel({ botId, estopActive = false }: BotRoutingPanelP
             {t("bots.routing.bindingsHeading")}
           </p>
 
+          {answer ? <BotAnswerNow answer={answer} /> : null}
+
           {bindings.length === 0 ? (
-            <p className="text-[11px] text-muted-foreground">{t("bots.routing.noBindings")}</p>
+            routeDataReady ? (
+              <p className="text-[length:var(--t-2xs)] text-muted-foreground">
+                {t("bots.routing.noBindings")}
+              </p>
+            ) : null
           ) : (
-            <ul className="flex flex-col gap-1" data-testid="bot-bindings-list">
+            <ul className="flex flex-col gap-[var(--s2u)]" data-testid="bot-bindings-list">
               {bindings.map((item) => (
-                <li key={item.bindingId}>
+                <li
+                  key={item.bindingId}
+                  className="flex flex-wrap items-center gap-[var(--s1u)] rounded-[var(--r-md)] border border-[var(--line)] bg-[var(--s1)] p-[var(--s1u)]"
+                >
                   <button
                     type="button"
                     onClick={() => handleSelectBindingForEdit(item)}
-                    className="flex w-full items-center justify-between gap-2 rounded-[8px] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] px-2 py-1 text-left font-mono text-[10.5px] hover:bg-[var(--s2,var(--secondary))]"
+                    className="flex min-w-0 grow basis-48 flex-wrap items-center justify-between gap-x-2 rounded-[var(--r-sm)] px-2 py-1 text-left font-mono text-[length:var(--t-2xs)] hover:bg-[var(--s2,var(--secondary))]"
                   >
-                    <span className="truncate font-semibold text-foreground">{item.bindingId}</span>
-                    <span className="truncate text-muted-foreground">
-                      {item.harness} · {item.model}
+                    <span className="max-w-full truncate font-semibold text-foreground">
+                      {item.bindingId}
+                    </span>
+                    <span className="max-w-full truncate text-muted-foreground">
+                      {bindingHarnessLabel(harnessChoices, item.harness)} · {item.model}
                     </span>
                   </button>
+                  {answering.controlFor(item.bindingId)}
                 </li>
               ))}
             </ul>
           )}
+          {answering.message}
 
           <form onSubmit={handleSaveBinding} className="flex flex-col gap-1.5 pt-1">
             <div className="grid grid-cols-2 gap-1.5">
@@ -729,16 +746,16 @@ export function BotRoutingPanel({ botId, estopActive = false }: BotRoutingPanelP
                 <span>{t("bots.routing.harness")}</span>
                 <select
                   value={harness}
-                  onChange={(event) => handleHarnessChange(event.target.value as HarnessId)}
+                  onChange={(event) => handleHarnessChange(event.target.value)}
                   data-testid="binding-harness-select"
                   className={AF_INPUT_CLASS}
                 >
-                  {!BINDING_HARNESS_OPTIONS.includes(harness) ? (
+                  {!harnessChoices.some((choice) => choice.harness === harness) ? (
                     <option value={harness}>{harness}</option>
                   ) : null}
-                  {BINDING_HARNESS_OPTIONS.map((option) => (
-                    <option key={option} value={option}>
-                      {option}
+                  {harnessChoices.map((choice) => (
+                    <option key={choice.harness} value={choice.harness}>
+                      {choice.label}
                     </option>
                   ))}
                 </select>
@@ -902,6 +919,12 @@ export function BotRoutingPanel({ botId, estopActive = false }: BotRoutingPanelP
               {t("bots.routing.addStep")}
             </button>
           </div>
+          <p
+            data-testid="route-steps-unused"
+            className="text-[length:var(--t-2xs)] text-muted-foreground"
+          >
+            {t("bots.routing.stepsUnused")}
+          </p>
 
           <div
             data-testid="route-role-presets"
@@ -993,7 +1016,8 @@ export function BotRoutingPanel({ botId, estopActive = false }: BotRoutingPanelP
                       <option value="">{t("bots.routing.selectBinding")}</option>
                       {bindings.map((binding) => (
                         <option key={binding.bindingId} value={binding.bindingId}>
-                          {binding.bindingId} ({binding.harness})
+                          {binding.bindingId} (
+                          {bindingHarnessLabel(harnessChoices, binding.harness)})
                         </option>
                       ))}
                     </select>
@@ -1104,6 +1128,7 @@ export function BotRoutingPanel({ botId, estopActive = false }: BotRoutingPanelP
           </div>
         </form>
       </div>
+      {answering.dialog}
     </details>
   );
 }

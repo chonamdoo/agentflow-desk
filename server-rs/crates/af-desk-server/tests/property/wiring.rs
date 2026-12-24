@@ -63,6 +63,7 @@ fn property_p08_capability_routes() {
                     Verb::Post => &[Method::POST],
                     Verb::GetPost => &[Method::GET, Method::HEAD, Method::POST],
                     Verb::GetPatch => &[Method::GET, Method::HEAD, Method::PATCH],
+                    Verb::GetPut => &[Method::GET, Method::HEAD, Method::PUT],
                     Verb::Delete => &[Method::DELETE],
                 };
                 for method in methods {

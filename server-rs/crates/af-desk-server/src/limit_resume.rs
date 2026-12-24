@@ -422,7 +422,11 @@ async fn authorize(
                 ),
                 requested_provider: &session.provider,
                 requested_model: session.model.as_deref(),
-                requested_account: session.account_id.as_deref(),
+                requested_account: crate::policy_shadow::precheck_account(
+                    db,
+                    &session.provider,
+                    session.account_id.as_deref(),
+                ),
                 account_ready: true,
                 backup_accounts: Vec::new(),
                 write_targets,

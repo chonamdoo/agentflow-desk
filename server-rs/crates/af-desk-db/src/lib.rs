@@ -5,6 +5,7 @@ pub mod approved_recall;
 pub mod archived_turns;
 pub mod automation_guards_pr_feedback;
 pub mod automations_schedule;
+pub mod bot_answer_source;
 pub mod bot_approvals;
 pub mod bot_browser_db;
 pub(crate) mod bot_capability_switches;
@@ -22,6 +23,7 @@ pub mod budget_alerts;
 pub mod budget_periods;
 pub mod channel_pairings;
 pub mod channel_tickets;
+pub mod completion_checks;
 pub mod connectors;
 pub mod conversation_quotes;
 pub mod conversation_recall;
@@ -35,6 +37,7 @@ pub mod factory_duration;
 pub mod history_paging;
 pub mod limit_resume;
 pub mod lsp_install_intents;
+pub mod material_refs;
 pub mod memory_restore_review;
 pub mod memory_scope;
 pub mod migrate;
@@ -141,6 +144,21 @@ pub use channel_tickets::{
     AnswerNeedsYouRunInput, BotActionTicketRecord, ChannelActionTicketRecord,
     CreateChannelTicketInput, DEFAULT_BOT_TICKET_TTL_MS, DEFAULT_CHANNEL_TICKET_TTL_MS,
     IssueBotActionTicketInput,
+};
+#[cfg(any(test, feature = "test-support"))]
+pub use completion_checks::CompletionCheckUsageSummary;
+pub use completion_checks::{
+    AutoTurnEnd, AutoTurnGate, BootReconcileReport, COMPLETION_CHECK_ITEM_KIND,
+    COMPLETION_CHECK_MAX_RETURNS, COMPLETION_CHECK_TURN_KIND, COMPLETION_CHECK_USAGE_ORIGIN,
+    CompletionCheckChainRecord, CompletionCheckClose, CompletionCheckFailureSummary,
+    CompletionCheckLastResult, CompletionCheckPendingMeta, CompletionCheckSetting,
+    CreateCompletionCheckChainInput, DETAIL_CHECK_GROUP_UNVERIFIED, DETAIL_ESTOP_ACTIVE,
+    DETAIL_QUEUED_TURN_MISSING, DETAIL_UNATTENDED_WRITE_UNAVAILABLE, EnqueueRetryTurnInput,
+    EnqueueRetryTurnOutcome, InterruptedCompletionCheck, QueuedAutoTurnRecovery,
+    StoredCheckProcessIdentity, TryStartAutoTurnOutcome, TryStartCheckOutcome,
+    build_completion_check_item_json, check_command_str, check_effective_timeout_sec,
+    compute_commands_hash, read_project_completion_checks_setting,
+    validate_completion_checks_setting,
 };
 pub use connectors::{
     CONNECTOR_PLAIN_FIELDS, CONNECTOR_STATES, CONNECTOR_TRANSPORT_MODES, ClaimOutboundSendInput,

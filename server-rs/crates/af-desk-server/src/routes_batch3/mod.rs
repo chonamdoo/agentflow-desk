@@ -1,5 +1,6 @@
 pub mod bot_approvals;
 pub mod bot_backups_onboarding;
+mod bot_binding;
 pub mod bot_dashboard;
 pub mod bot_genui_skills;
 pub(crate) mod bot_local_import;
@@ -169,6 +170,7 @@ pub struct Batch3State {
     pub webhook_wake_notify: Arc<tokio::sync::Notify>,
     pub telegram_receive_notify: Arc<tokio::sync::Notify>,
     pub webhook_rate_limiter: Arc<crate::workflow_runtime::WebhookRateLimiter>,
+    pub completion_checks: crate::completion_checks::CompletionCheckRuntime,
     #[cfg(any(test, feature = "test-support"))]
     pub test_workflow_step_runner:
         Mutex<Option<Arc<dyn crate::workflow_runtime::WorkflowStepRunner>>>,
