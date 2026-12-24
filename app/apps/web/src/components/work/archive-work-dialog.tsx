@@ -1,7 +1,7 @@
-import type { Session } from "@codeden/contracts";
+import { isWorkTaskSession, type Session } from "@codeden/contracts";
 import { useI18n } from "@/lib/i18n";
 import { useSessionActions } from "@/lib/session-actions";
-import { type OpenWork, unconfirmedStart } from "@/lib/work-tasks";
+import type { OpenWork } from "@/lib/work-tasks";
 import { useUiStore } from "@/stores/ui";
 import { OpenWorkDialog } from "./open-work-dialog";
 
@@ -13,7 +13,17 @@ export function ArchiveWorkDialog() {
 function ArchiveWork({ session, work }: { session: Session; work: OpenWork }) {
   const { t } = useI18n();
   const setArchiveWork = useUiStore((s) => s.setArchiveWork);
-  const { stopAndArchive, archiving } = useSessionActions(session);
+  const { keepAndArchive, stopAndArchive, archiving } = useSessionActions(session);
+  const task = isWorkTaskSession(session);
+  const count = work.left ?? work.tasks.length;
+  const [title, body] =
+    work.left !== undefined
+      ? [t("work.archiveLeftTitle", { count }), t("work.sessionLeft")]
+      : count === 0
+        ? [t("work.unreadTitle"), t("work.unread")]
+        : task
+          ? [t("work.sessionTitle"), t("work.sessionBody")]
+          : [t("work.archiveTitle", { count }), t("work.chatBody")];
   return (
     <OpenWorkDialog
       open
@@ -22,22 +32,15 @@ function ArchiveWork({ session, work }: { session: Session; work: OpenWork }) {
       }}
       pending={archiving}
       work={work}
-      title={
-        work.stopped
-          ? t("work.archiveLeftTitle", { count: work.tasks.length })
-          : t("work.sessionTitle")
-      }
-      body={
-        !work.stopped
-          ? t("work.sessionBody")
-          : t(unconfirmedStart(work.tasks) ? "work.sessionLeftStart" : "work.sessionLeftStop")
-      }
+      title={title}
+      body={body}
       actions={[
         {
-          label: t(work.stopped ? "work.retryStop" : "work.sessionStop"),
-          destructive: !work.stopped,
+          label: t(work.left !== undefined ? "work.retryStop" : "work.stopArchive"),
+          destructive: work.left === undefined,
           onSelect: () => stopAndArchive(work),
         },
+        { label: t("work.keepArchive"), onSelect: keepAndArchive },
       ]}
     />
   );

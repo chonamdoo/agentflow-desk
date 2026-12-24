@@ -14,6 +14,40 @@ export const enSettings = {
   "settings.desc.general": "Theme, language, and conversation behavior",
   "settings.desc.providers": "Default models, connected accounts, and CLI updates",
   "settings.desc.autonomy": "Execution permissions, approvals, and project boundaries",
+  "settings.cap.title": "What agents can do alone",
+  "settings.cap.desc":
+    "Sessions, automations and bots cannot go above this limit. A change applies from the next answer.",
+  "settings.cap.coding":
+    "This limit does not apply to coding tasks yet. They follow the project's permissions.",
+  "settings.cap.project":
+    "The limit is {level}. Sessions stay within it. Coding tasks do not yet: they follow this project's permissions.",
+  "settings.cap.lowerOnly":
+    "You can still pick a higher level. It is lowered to this limit when it runs.",
+  "settings.cap.fullWarning": "It can also delete things or do hard-to-undo work without asking.",
+  "settings.cap.noAsk": "A provider that cannot ask does not edit files instead.",
+  "settings.cap.noReadOnly": "A provider that cannot enforce read-only does not start an answer.",
+  "settings.cap.defaultTitle": "Default permissions for new sessions",
+  "settings.cap.defaultDesc":
+    "New sessions start with this. You can change it per project, session and automation.",
+  "settings.cap.recommended": "recommended",
+  "settings.risky.label": "Risky actions",
+  "settings.risky.help":
+    "Only Supervised asks first. A provider that cannot ask does not edit files instead. Auto and Full do not ask, even for force pushes or deleting branches.",
+  "settings.risky.value": "Asks only in Supervised",
+  "settings.cap.openTitle": "Open sessions",
+  "settings.cap.differs": "Open sessions that differ from the limit: {count}",
+  "settings.cap.namesMore": "{names} and {count} more",
+  "settings.cap.above":
+    "Saved above the limit: {count}. They stay within the limit now and return to their saved level if you raise it.",
+  "settings.cap.changeAll": "Change all",
+  "settings.cap.cancel": "Cancel",
+  "settings.cap.confirm": "All {count} will change to {level}",
+  "settings.cap.confirmRaises": "Permissions go up for {count} of them.",
+  "settings.cap.confirmChange": "Change all {count}",
+  "settings.cap.changed": "Changed to {level}: {count}",
+  "settings.cap.changedAnswering": "Still answering: {count}. They change from the next answer.",
+  "settings.cap.nextAnswer": "Applies from the next answer.",
+  "settings.cap.failed": "Could not change: {count}",
   "settings.desc.codeReview": "Parallel review policy, reviewer slots, and backup order",
   "settings.desc.github": "GitHub repository and pull request integration",
   "settings.desc.voice": "Voice input, dictation language, and local transcription",
@@ -520,25 +554,47 @@ export const enSettings = {
   "settings.desktop.nativeBrowserHelp":
     "Show session browsers as real browser views in the panel: native scrolling, text selection and DevTools. Off uses the streamed view. Applies to browsers opened from now on.",
   "settings.network.title": "Network access",
-  "settings.network.desc":
-    "Open AgentFlow from your phone or tablet on the same Wi-Fi, or from anywhere over your own VPN such as Tailscale. Off by default.",
+  "settings.network.desc": "How your phone and other devices reach AgentFlow.",
   "settings.network.allow": "Allow network access",
-  "settings.network.allowRemoteHelp": "Change this on the computer running AgentFlow.",
-  "settings.network.allowOnHelp":
-    "Devices on your network can open AgentFlow after signing in with the password.",
-  "settings.network.allowOffHelp": "AgentFlow only answers on this computer (127.0.0.1).",
-  "settings.network.allowNeedPassword": "Set a password below first.",
+  "settings.network.allowOffHelp":
+    "Password access is turned off. Connect your phone over Tailscale.",
   "settings.network.password": "Password",
-  "settings.network.passwordSetHelp": "Set {ago}. Phones and tablets sign in with it once.",
+  "settings.network.passwordSetHelp": "A password is saved, but it isn't used right now.",
   "settings.network.passwordUnsetHelp":
-    "Phones and tablets sign in with it once. AgentFlow stores only a scrambled copy.",
+    "Password access is turned off. Connect your phone over Tailscale.",
+  "settings.network.pw.title": "Network access password",
+  "settings.network.pw.new": "New password",
+  "settings.network.pw.choose": "Choose a password",
+  "settings.network.pw.change": "Change",
+  "settings.network.pw.set": "Set password",
+  "settings.network.pw.generate": "Generate",
+  "settings.network.pw.yours": "Your new password (shown once)",
+  "settings.network.pw.copy": "Copy",
+  "settings.network.pw.copied": "Copied",
+  "settings.network.pw.copiedToast": "Password copied",
+  "settings.network.pw.saveNow":
+    "Save it in your password manager now: AgentFlow keeps only a scrambled copy and can't show it again.",
+  "settings.network.pw.saved": "I've saved it",
+  "settings.network.pw.setToast": "Password set",
+  "settings.network.pw.changedToast": "Password changed, every device signed out",
+  "settings.network.pw.failed": "Password not saved",
+  "settings.network.pw.signsOut": "Changing it signs out every phone and tablet.",
+  "settings.network.pw.rule":
+    "Use at least {min} characters. A short sentence or a few random words works well. Very common passwords, repeated characters and simple sequences such as abcdef… or 12345… are refused.",
+  "settings.network.pw.tooShort": "Use at least {min} characters (this one has {count}).",
+  "settings.network.pw.tooLong": "Use at most {max} characters.",
+  "settings.network.pw.repeats":
+    "That repeats the same few characters. Try a few random words instead.",
+  "settings.network.pw.sequence": "That is a simple sequence. Try a few random words instead.",
+  "settings.network.pw.common":
+    "That is too close to a very common password. Try a few random words instead.",
   "settings.network.addresses": "Addresses",
   "settings.network.addressesOnDesc":
-    "Scan a code with your phone's camera, or type the address into its browser.",
-  "settings.network.addressesOffDesc": "Where AgentFlow will answer once network access is on.",
-  "settings.network.notOnNetwork": "This computer isn't on a network right now.",
+    "Open the Tailscale address on your phone, or scan its QR code.",
+  "settings.network.addressesOffDesc":
+    "Right now only this computer can open these. Connect your phone over Tailscale.",
   "settings.network.vpnTip":
-    "Away from home, use your own VPN (Tailscale, WireGuard): its address shows up here and needs nothing else. These are plain http addresses, so phones won't allow notifications or the microphone on them. Tip: open AgentFlow on your phone and use Add to Home Screen.",
+    "A Tailscale address appears here by itself when Tailscale is on. Tip: on your phone, open AgentFlow and use 'Add to Home Screen'.",
   "settings.network.signedInDevices": "Signed-in devices",
   "settings.network.signedInDevicesDesc":
     "Each device stays signed in for 90 days, or until you sign it out.",

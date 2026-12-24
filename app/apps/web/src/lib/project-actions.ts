@@ -3,11 +3,12 @@ import { useQueryClient } from "@tanstack/react-query";
 import { useMemo } from "react";
 import { toast } from "sonner";
 import { useClient } from "./api";
-import { openWorkTasks } from "./api/work-tasks-api";
+import { notStoppedCount } from "./api/work-tasks-api";
 import { t } from "./i18n";
+import { findOpenWork, projectWorkSources } from "./open-work";
 import { moveWithinGroup, restoreOrder, withOrder, withPinned } from "./project-order";
 import { snapshotKey } from "./queries";
-import { nextOpenWork, type OpenWork } from "./work-tasks";
+import { leftOpenWork, type OpenWork } from "./work-tasks";
 
 const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
@@ -121,6 +122,15 @@ export function useProjectActions() {
           return false;
         }
       },
+      openWork: (project: Project) =>
+        findOpenWork(
+          client.workTasks,
+          projectWorkSources(
+            queryClient.getQueryData<Snapshot>(snapshotKey)?.sessions ?? [],
+            project.id,
+            { includeArchived: true },
+          ),
+        ),
       /**
        * Remove a project from AgentFlow without deleting local folder files: `af`-registered
        * projects go through `POST /api/af/project-remove`, legacy projects through
@@ -143,13 +153,9 @@ export function useProjectActions() {
               : client.archiveProject(project.id));
           }
         } catch (error) {
-          const tasks = openWorkTasks(error);
-          if (tasks) {
-            const { stopping } = opts ?? {};
-            return {
-              removed: false,
-              openWork: nextOpenWork(tasks, Boolean(stopping), stopping ?? null),
-            };
+          const left = notStoppedCount(error);
+          if (opts?.stopping && left !== null) {
+            return { removed: false, openWork: leftOpenWork(opts.stopping, left) };
           }
           toast.error(`${project.name} 프로젝트를 삭제하지 못했습니다`, {
             description: message(error),
@@ -174,7 +180,10 @@ export function useProjectActions() {
         await queryClient.invalidateQueries({ queryKey: snapshotKey });
         if (opts?.stopping) {
           toast.success(t("work.projectRemoved"), {
-            description: t("work.projectStopped", { count: opts.stopping.total }),
+            description:
+              opts.stopping.tasks.length > 0
+                ? t("work.projectStopped", { count: opts.stopping.tasks.length })
+                : undefined,
           });
           return { removed: true };
         }

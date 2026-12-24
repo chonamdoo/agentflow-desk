@@ -1,4 +1,4 @@
-import type { DiffScope } from "@codeden/contracts";
+import { type DiffScope, isWorkTaskSession } from "@codeden/contracts";
 import { useQuery } from "@tanstack/react-query";
 import {
   Bot,
@@ -33,6 +33,7 @@ import { listSessionWorkItems, sessionWorkItemsKey } from "./work-items-api";
 import { WorkItemsPanel } from "./work-items-panel";
 
 const SESSION_DIFF_SCOPE: DiffScope = { kind: "session" };
+const TASK_SESSION_TABS: RightTab[] = ["work-items", "github", "details"];
 
 function formatTabCount(count: number): string {
   return count > 99 ? "99+" : String(count);
@@ -91,6 +92,8 @@ export function RightPanel({ sessionId, width }: { sessionId: string; width: num
   const hasWorkbench = hasRightPanel(session);
   const work = useWorkBoard(session);
   const showWork = work.ownerId !== null;
+  const taskSession = showWork && session !== undefined && isWorkTaskSession(session);
+  const hasRecords = hasWorkbench || taskSession;
   const showChild = Boolean(child && child.sessionId === sessionId);
   const showSideChat = Boolean(sideChat && sideChat.parentSessionId === sessionId);
   const client = useClient();
@@ -98,7 +101,7 @@ export function RightPanel({ sessionId, width }: { sessionId: string; width: num
   const workItemsQuery = useQuery({
     queryKey: sessionWorkItemsKey(sessionId),
     queryFn: () => listSessionWorkItems(sessionId),
-    enabled: Boolean(sessionId && hasWorkbench && client.kind === "http"),
+    enabled: Boolean(sessionId && hasRecords && client.kind === "http"),
     staleTime: 10_000,
     retry: false,
   });
@@ -131,7 +134,9 @@ export function RightPanel({ sessionId, width }: { sessionId: string; width: num
 
   const tabs = [
     ...(showWork ? [{ id: "work" as const, label: t("work.tab"), icon: ListTodo }] : []),
-    ...(hasWorkbench ? workbenchTabs : []),
+    ...workbenchTabs.filter(
+      (item) => hasWorkbench || (taskSession && TASK_SESSION_TABS.includes(item.id)),
+    ),
   ];
   const validTab = tabs.some((item) => item.id === tab)
     ? tab
@@ -198,11 +203,11 @@ export function RightPanel({ sessionId, width }: { sessionId: string; width: num
         {active === "work" && showWork && <WorkPanel work={work} sessionId={sessionId} />}
         {active === "diff" && hasWorkbench && <DiffPanel sessionId={sessionId} />}
         {active === "files" && hasWorkbench && <FilesPanel sessionId={sessionId} />}
-        {active === "work-items" && hasWorkbench && (
+        {active === "work-items" && hasRecords && (
           <WorkItemsPanel key={sessionId} sessionId={sessionId} />
         )}
         {active === "browser" && hasWorkbench && <BrowserPanel sessionId={sessionId} />}
-        {active === "github" && hasWorkbench && <GitHubPanel sessionId={sessionId} />}
+        {active === "github" && hasRecords && <GitHubPanel sessionId={sessionId} />}
         {active === "details" && session && <DetailsPanel session={session} />}
         {active === "thread" && showChild && child && (
           <ChildThreadPanel

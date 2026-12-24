@@ -16,12 +16,13 @@ import {
 } from "@/components/ui/alert-dialog";
 import { OpenWorkDialog } from "@/components/work/open-work-dialog";
 import { useClient } from "@/lib/api";
-import { openWorkTasks, type WorkTasksArchiveChoice } from "@/lib/api/work-tasks-api";
+import { notStoppedCount, type WorkTasksArchiveChoice } from "@/lib/api/work-tasks-api";
 import { useI18n } from "@/lib/i18n";
+import { findOpenWork, projectWorkSources } from "@/lib/open-work";
 import { snapshotKey, useProjectArchived, useSnapshotData } from "@/lib/queries";
 import { withArchivedSession } from "@/lib/snapshot-reducer";
 import { workTasksKey } from "@/lib/work-task-events";
-import { nextOpenWork, type OpenWork, unconfirmedStart } from "@/lib/work-tasks";
+import { leftOpenWork, type OpenWork } from "@/lib/work-tasks";
 
 const isRole = ({ role }: Pick<Session, "role">) => role === "orchestrator" || role === "pm";
 
@@ -115,14 +116,17 @@ export function useStartFresh(session: Session, running: boolean) {
       setConfirming(false);
       void openRoleChat(session);
       const { projectId } = session;
-      if (session.role === "pm" && projectId) {
-        const note = openWork?.stopped
-          ? "work.freshLeft"
-          : workTasks === "stop"
+      if (openWork && projectId) {
+        const { left, tasks } = openWork;
+        const count = left === undefined ? tasks.length : workTasks === "stop" ? 0 : left;
+        const note =
+          workTasks === "stop"
             ? "work.freshStopped"
-            : "work.freshKept";
+            : left === undefined
+              ? "work.freshKept"
+              : "work.freshLeft";
         toast.success(t("work.freshStarted"), {
-          description: openWork ? t(note, { count: openWork.tasks.length }) : undefined,
+          description: count > 0 ? t(note, { count }) : undefined,
           action: {
             label: t("work.openArchive"),
             onClick: () =>
@@ -135,7 +139,7 @@ export function useStartFresh(session: Session, running: boolean) {
         });
         return;
       }
-      toast.success("Started a fresh orchestrator conversation", {
+      toast.success(`Started a fresh ${roleName(session)} conversation`, {
         description: "The earlier one is archived and read-only.",
         action: {
           label: "Open earlier",
@@ -144,12 +148,11 @@ export function useStartFresh(session: Session, running: boolean) {
         },
       });
     },
-    onError: (error, workTasks) => {
-      const tasks = openWorkTasks(error);
-      if (tasks) {
-        const stopped = workTasks === "stop";
-        if (stopped) void queryClient.invalidateQueries({ queryKey: workTasksKey(session.id) });
-        setOpenWork(nextOpenWork(tasks, stopped, openWork));
+    onError: (error) => {
+      const left = notStoppedCount(error);
+      if (openWork && left !== null) {
+        void queryClient.invalidateQueries({ queryKey: workTasksKey(session.id) });
+        setOpenWork(leftOpenWork(openWork, left));
         return;
       }
       toast.error("Couldn't start fresh", {
@@ -157,6 +160,22 @@ export function useStartFresh(session: Session, running: boolean) {
       });
     },
   });
+  const lookUpWork = useMutation({
+    mutationFn: () => {
+      const { projectId } = session;
+      if (session.role !== "pm" || !projectId) return Promise.resolve(null);
+      const sessions = queryClient.getQueryData<Snapshot>(snapshotKey)?.sessions ?? [];
+      const others = projectWorkSources(sessions, projectId, { includeArchived: false }).filter(
+        (source) => source.sessionId !== session.id,
+      );
+      return findOpenWork(client.workTasks, [{ sessionId: session.id }, ...others]);
+    },
+    onSuccess: (work) => {
+      if (work) setOpenWork(work);
+      else mutation.mutate(undefined);
+    },
+  });
+  const pending = lookUpWork.isPending || mutation.isPending;
   const projectArchived = useProjectArchived(session.projectId);
   const available = isRole(session) && !session.archivedAt;
   return {
@@ -164,7 +183,7 @@ export function useStartFresh(session: Session, running: boolean) {
     available,
     /** Why it can't run right now (null when it can). */
     blocked: available
-      ? mutation.isPending
+      ? pending
         ? "Starting fresh…"
         : projectArchived
           ? "The project is archived"
@@ -179,8 +198,9 @@ export function useStartFresh(session: Session, running: boolean) {
         session={session}
         open={confirming}
         onOpenChange={setConfirming}
-        pending={mutation.isPending}
+        pending={pending}
         openWork={openWork}
+        onAsk={() => lookUpWork.mutate()}
         onConfirm={(workTasks) => mutation.mutate(workTasks)}
       />
     ),
@@ -193,6 +213,7 @@ function StartFreshDialog({
   onOpenChange,
   pending,
   openWork,
+  onAsk,
   onConfirm,
 }: {
   session: Session;
@@ -200,38 +221,39 @@ function StartFreshDialog({
   onOpenChange: (open: boolean) => void;
   pending: boolean;
   openWork: OpenWork | null;
+  onAsk: () => void;
   onConfirm: (workTasks?: WorkTasksArchiveChoice) => void;
 }) {
   const { t } = useI18n();
   const name = roleName(session);
   if (openWork) {
-    const { tasks, stopped } = openWork;
-    const count = tasks.length;
-    const body = !stopped
-      ? "work.archiveBody"
-      : unconfirmedStart(tasks)
-        ? "work.archiveLeftStart"
-        : "work.archiveLeftStop";
-    const keep = !stopped
-      ? "work.archiveKeep"
-      : count > 1
-        ? "work.archiveLeftKeepMany"
-        : "work.archiveLeftKeep";
-    const stopAction = {
-      label: t("work.archiveStop"),
-      destructive: true,
-      onSelect: () => onConfirm("stop"),
-    };
-    const keepAction = { label: t(keep), onSelect: () => onConfirm("keep") };
+    const { left, tasks } = openWork;
+    const count = left ?? tasks.length;
+    const [title, body] =
+      left !== undefined
+        ? [t("work.archiveLeftTitle", { count }), t("work.freshNotStarted")]
+        : count === 0
+          ? [t("work.unreadTitle"), t("work.unread")]
+          : [t("work.archiveTitle", { count }), t("work.archiveBody")];
     return (
       <OpenWorkDialog
         open={open}
         onOpenChange={onOpenChange}
         pending={pending}
         work={openWork}
-        title={t(stopped ? "work.archiveLeftTitle" : "work.archiveTitle", { count })}
-        body={t(body)}
-        actions={stopped ? [keepAction] : [stopAction, keepAction]}
+        title={title}
+        body={body}
+        actions={[
+          {
+            label: t(left !== undefined ? "work.retryStop" : "work.archiveStop"),
+            destructive: left === undefined,
+            onSelect: () => onConfirm("stop"),
+          },
+          {
+            label: t(left !== undefined ? "work.archiveLeftKeep" : "work.archiveKeep"),
+            onSelect: () => onConfirm(),
+          },
+        ]}
       />
     );
   }
@@ -253,7 +275,7 @@ function StartFreshDialog({
             onClick={(e) => {
               // Closed by `onSuccess`, so a refusal keeps the dialog's context.
               e.preventDefault();
-              onConfirm();
+              onAsk();
             }}
           >
             Start fresh
