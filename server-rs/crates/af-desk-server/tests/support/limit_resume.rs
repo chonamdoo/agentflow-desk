@@ -732,6 +732,53 @@ async fn a_new_sign_in_is_shown_before_the_resume_is_due() {
 }
 
 #[tokio::test]
+async fn a_chat_on_the_stored_default_sign_in_resumes_under_a_default_only_allowlist() {
+    let desk = Desk::start("limit-default-id").await;
+    for provider in SupportedProvider::ALL {
+        let id = provider.id();
+        desk.call(
+            Method::PATCH,
+            "/api/settings",
+            Some(json!({ "providers": {
+                "autoSwitchOnLimit": false,
+                "allowlist": [{ "provider": id, "model": "default", "account": "default" }]
+            } })),
+        )
+        .await;
+        desk.limit_until(Some(in_one_hour()));
+        let created = desk
+            .call(
+                Method::POST,
+                "/api/sessions",
+                Some(json!({
+                    "provider": id,
+                    "cwd": desk.root.join("repo").display().to_string()
+                })),
+            )
+            .await;
+        let sid = created["sessionId"].as_str().expect("sid").to_string();
+        desk.call(
+            Method::PATCH,
+            &format!("/api/sessions/{sid}"),
+            Some(json!({ "accountId": format!("default:{id}") })),
+        )
+        .await;
+        desk.act(&sid, "messages", json!({ "text": "long task" }))
+            .await;
+        let detail = desk.limited(&sid).await;
+        assert_eq!(
+            detail["session"]["limitResume"]["state"], "scheduled",
+            "{id}: {detail}"
+        );
+
+        desk.lift_limit();
+        desk.make_due(&sid, TimeDelta::minutes(1));
+        desk.assert_resumes(&sid, id).await;
+    }
+    desk.stop().await;
+}
+
+#[tokio::test]
 async fn a_chat_whose_sign_in_is_gone_resumes_on_no_other_sign_in() {
     for change in ["off", "removed"] {
         let desk = Desk::start(&format!("limit-gone-{change}")).await;
