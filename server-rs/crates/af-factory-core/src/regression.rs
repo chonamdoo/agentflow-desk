@@ -7,6 +7,7 @@ use crate::metrics::shas_match;
 use crate::state::{PrRef, Timestamp};
 
 pub const HEALTH_FAILURE_STREAK: u32 = 3;
+pub const HEALTH_MIN_INTERVAL_SECONDS: i64 = 60;
 pub const HEALTH_MAX_GAP_SECONDS: i64 = 180;
 pub const REVERT_LOOKUP_LIMIT: u32 = 3;
 
@@ -96,6 +97,8 @@ pub struct WatchOutcome {
     pub result: WatchResult,
     #[serde(default)]
     pub failed_signals: Vec<SignalSource>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_deployment_record: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -170,6 +173,7 @@ impl PostMergeRecord {
             outcome: WatchOutcome {
                 result: WatchResult::Watching,
                 failed_signals: Vec::new(),
+                no_deployment_record: false,
             },
             since,
             until,
@@ -412,6 +416,16 @@ pub fn judge_ci(runs: Option<&[WorkflowRun]>, requested_limit: usize) -> SignalV
     }
 }
 
+pub fn newest_deployment<'a>(
+    environment: &str,
+    deployments: &'a [Deployment],
+) -> Option<&'a Deployment> {
+    deployments
+        .iter()
+        .filter(|deployment| deployment.environment == environment)
+        .max_by_key(|deployment| (deployment.created_at, deployment.id))
+}
+
 pub fn judge_deployments(
     environments: &[String],
     deployments: Option<&[Deployment]>,
@@ -422,10 +436,7 @@ pub fn judge_deployments(
     let verdicts: Vec<SignalVerdict> = environments
         .iter()
         .map(|environment| {
-            let state = deployments
-                .iter()
-                .filter(|deployment| deployment.environment == *environment)
-                .max_by_key(|deployment| (deployment.created_at, deployment.id))
+            let state = newest_deployment(environment, deployments)
                 .and_then(|deployment| deployment.statuses.as_ref())
                 .and_then(|statuses| {
                     statuses
@@ -443,6 +454,18 @@ pub fn judge_deployments(
     combine_verdicts(&verdicts)
 }
 
+pub fn commit_has_no_deployment(
+    environments: &[String],
+    deployments: Option<&[Deployment]>,
+) -> bool {
+    !environments.is_empty()
+        && deployments.is_some_and(|listed| {
+            environments
+                .iter()
+                .all(|environment| newest_deployment(environment, listed).is_none())
+        })
+}
+
 impl HealthProgress {
     pub fn start(url: impl Into<String>) -> Self {
         Self {
@@ -451,6 +474,11 @@ impl HealthProgress {
             consecutive_failures: 0,
             all_passed: true,
         }
+    }
+
+    pub fn is_due(&self, at: Timestamp) -> bool {
+        self.last_checked_at
+            .is_none_or(|last| !(0..HEALTH_MIN_INTERVAL_SECONDS).contains(&at.saturating_sub(last)))
     }
 
     pub fn record(&self, since: Timestamp, url: &str, status: Option<u16>, at: Timestamp) -> Self {
@@ -520,6 +548,7 @@ pub fn decide_watch(readings: &SignalReadings, until: Timestamp) -> WatchOutcome
             .filter(|(_, reading)| reading.verdict == SignalVerdict::Fail)
             .map(|(source, _)| source)
             .collect(),
+        no_deployment_record: false,
     }
 }
 
