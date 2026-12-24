@@ -39,9 +39,10 @@ const KNOWN_REASONS: Record<WorkTaskStatus, readonly string[]> = {
     "no_result",
     "start_unknown",
     "run_needs_you",
+    "run_blocked",
   ],
   paused: ["user", "estop", "server_restarted", "turn_interrupted"],
-  failed: ["turn_failed", "start_failed", "run_failed", "withdrawn"],
+  failed: ["turn_failed", "start_failed", "run_failed", "cancelled", "withdrawn"],
   done: [],
 };
 

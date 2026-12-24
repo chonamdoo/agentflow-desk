@@ -121,14 +121,14 @@ export function useStartFresh(session: Session, running: boolean) {
       setConfirming(false);
       void openRoleChat(session);
       const { projectId } = session;
-      if (session.role === "pm" && projectId) {
-        const note = openWork?.stopped
+      if (openWork && projectId) {
+        const note = openWork.stopped
           ? "work.freshLeft"
           : workTasks === "stop"
             ? "work.freshStopped"
             : "work.freshKept";
         toast.success(t("work.freshStarted"), {
-          description: openWork ? t(note, { count: openWork.tasks.length }) : undefined,
+          description: t(note, { count: openWork.tasks.length }),
           action: {
             label: t("work.openArchive"),
             onClick: () =>
@@ -141,7 +141,7 @@ export function useStartFresh(session: Session, running: boolean) {
         });
         return;
       }
-      toast.success("Started a fresh orchestrator conversation", {
+      toast.success(`Started a fresh ${roleName(session)} conversation`, {
         description: "The earlier one is archived and read-only.",
         action: {
           label: "Open earlier",

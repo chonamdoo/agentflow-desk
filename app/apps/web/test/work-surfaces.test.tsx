@@ -116,6 +116,27 @@ describe("work tasks outside the panel", () => {
     },
   );
 
+  it("keeps the earlier conversation one click away when no task was left open", async () => {
+    const client = createMockClient();
+    const pm = (await client.getSnapshot()).sessions.find((s) => s.role === "pm") as Session;
+    const started = vi.spyOn(toast, "success");
+    vi.spyOn(client.orchestration, "startFresh").mockResolvedValue({
+      session: { ...pm, id: "s-pm-next" },
+      archivedSessionId: pm.id,
+    });
+    renderWithClient(<StartFreshProbe session={{ ...pm, status: "idle" }} />, client, {
+      withRouter: true,
+    });
+    fireEvent.click(await screen.findByRole("button", { name: "open" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Start fresh" }));
+    await waitFor(() =>
+      expect(started).toHaveBeenCalledWith(
+        "Started a fresh PM conversation",
+        expect.objectContaining({ action: expect.objectContaining({ label: "Open earlier" }) }),
+      ),
+    );
+  });
+
   it("names only the tasks it could not stop, and then starts beside them", async () => {
     const client = createMockClient();
     const pm = (await client.getSnapshot()).sessions.find((s) => s.role === "pm") as Session;
