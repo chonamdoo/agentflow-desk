@@ -23,15 +23,16 @@ import { ApiRequestError } from "@/lib/api/http";
 import { createMockClient } from "@/lib/api/mock";
 import { httpWorkTasksApi } from "@/lib/api/work-tasks-api";
 import { type MessageParams, translate } from "@/lib/i18n";
+import { useSnapshotData } from "@/lib/queries";
 import { useLocaleStore } from "@/stores/locale";
 import { renderWithClient } from "./utils";
-import { serverSample } from "./work-tasks-fixture";
+import { serverSample, workClient } from "./work-tasks-fixture";
 
 const t = (key: Parameters<typeof translate>[1], params?: MessageParams) =>
   translate("en", key, params);
 
 async function splitClient() {
-  const client = createMockClient();
+  const client = await workClient();
   const pm = (await client.getSnapshot()).sessions.find((s) => s.role === "pm" && s.projectId);
   if (!pm?.projectId) throw new Error("expected a PM conversation");
   await client.orchestration.send(
@@ -48,14 +49,21 @@ async function splitClient() {
 
 function StartFreshProbe({ session }: { session: Session }) {
   const fresh = useStartFresh(session, false);
+  const loaded = useSnapshotData(() => true, false);
   return (
     <>
-      <button type="button" onClick={fresh.open}>
+      <button type="button" disabled={!loaded} onClick={fresh.open}>
         open
       </button>
       {fresh.dialog}
     </>
   );
+}
+
+async function openStartFresh() {
+  const open = await screen.findByRole("button", { name: "open" });
+  await waitFor(() => expect(open.hasAttribute("disabled")).toBe(false));
+  fireEvent.click(open);
 }
 
 beforeEach(() => act(() => useLocaleStore.getState().setLanguage("en")));
@@ -132,7 +140,7 @@ describe("work tasks outside the panel", () => {
       renderWithClient(<StartFreshProbe session={{ ...pm, status: "idle" }} />, client, {
         withRouter: true,
       });
-      fireEvent.click(await screen.findByRole("button", { name: "open" }));
+      await openStartFresh();
       fireEvent.click(await screen.findByRole("button", { name: "Start fresh" }));
       const choose = await screen.findByRole("button", { name: t(key) });
       expect(startFresh).not.toHaveBeenCalled();
@@ -155,7 +163,7 @@ describe("work tasks outside the panel", () => {
     renderWithClient(<StartFreshProbe session={{ ...pm, status: "idle" }} />, client, {
       withRouter: true,
     });
-    fireEvent.click(await screen.findByRole("button", { name: "open" }));
+    await openStartFresh();
     fireEvent.click(await screen.findByRole("button", { name: "Start fresh" }));
     fireEvent.click(await screen.findByRole("button", { name: t("work.archiveStop") }));
     fireEvent.click(await screen.findByRole("button", { name: t("work.archiveLeftKeep") }));
@@ -212,7 +220,7 @@ describe("work tasks outside the panel", () => {
   });
 
   it("asks the PM to do the work here when the split is turned down", async () => {
-    const client = createMockClient();
+    const client = await workClient();
     const pm = (await client.getSnapshot()).sessions.find((s) => s.role === "pm" && s.projectId);
     if (!pm?.projectId) throw new Error("expected a PM conversation");
     await client.orchestration.send(
@@ -326,7 +334,7 @@ describe("requests as the server sends them", () => {
   const base = `/sessions/${list.sessionId}/work-tasks`;
 
   async function openRequests() {
-    const mock = createMockClient();
+    const mock = await workClient();
     const pm = (await mock.getSnapshot()).sessions.find((s) => s.role === "pm");
     if (!pm) throw new Error("expected a PM conversation");
     const get = vi.fn(async (path: string, parse: (value: unknown) => unknown) =>

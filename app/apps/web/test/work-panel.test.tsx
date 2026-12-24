@@ -5,7 +5,6 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { ClientProvider, type CodeDenClient } from "@/lib/api";
-import { createMockClient } from "@/lib/api/mock";
 import { translate } from "@/lib/i18n";
 import { startRealtime } from "@/lib/realtime";
 import { createAppRouter } from "@/router";
@@ -14,6 +13,7 @@ import { useLayoutStore } from "@/stores/layout";
 import { useLocaleStore } from "@/stores/locale";
 import { useWorkSeenStore } from "@/stores/work-seen";
 import "./focused-deeplink-setup";
+import { workClient } from "./work-tasks-fixture";
 
 const t = (key: Parameters<typeof translate>[1], params?: Parameters<typeof translate>[2]) =>
   translate("en", key, params);
@@ -39,7 +39,7 @@ let stop: (() => void) | undefined;
 
 async function openApp(opts: { client?: CodeDenClient } = {}) {
   setWidth(1440);
-  const client = opts.client ?? createMockClient();
+  const client = opts.client ?? (await workClient());
   const snapshot = await client.getSnapshot();
   const pm = snapshot.sessions.find((s) => s.role === "pm" && !s.archivedAt && s.projectId);
   if (!pm?.projectId) throw new Error("expected a PM conversation");
@@ -125,7 +125,7 @@ afterEach(() => {
 
 describe("work panel", () => {
   it("shows nothing when the server does not have the feature", async () => {
-    const base = createMockClient();
+    const base = await workClient();
     const sent = vi.fn(base.orchestration.send);
     const client = {
       ...base,

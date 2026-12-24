@@ -38,6 +38,19 @@ export type DomainEventInit = DistributiveOmit<
   "seq" | "ts"
 >;
 
+function withWorkTasks(snapshot: Snapshot): Snapshot {
+  const state: CapabilityState = snapshot.settings.sessions.pmWorkTasks
+    ? { state: "available" }
+    : { state: "unavailable", reason: "disabled" };
+  return {
+    ...snapshot,
+    capabilities: {
+      schema: CAPABILITIES_SCHEMA,
+      items: { ...snapshot.capabilities?.items, [WORK_TASKS_CAPABILITY]: state },
+    },
+  };
+}
+
 /**
  * The mock server's state. Every change goes through `emitDomain` / `emitAgent`, which apply
  * the same reducers the UI uses and broadcast the envelope, so the mock behaves like the real
@@ -71,13 +84,11 @@ export class MockWorld {
       capabilities: {
         schema: CAPABILITIES_SCHEMA,
         items: Object.fromEntries(
-          [...CapabilityId.options, WORK_TASKS_CAPABILITY].map((id) => [
-            id,
-            { state: "available" } satisfies CapabilityState,
-          ]),
+          CapabilityId.options.map((id) => [id, { state: "available" } satisfies CapabilityState]),
         ),
       },
     };
+    this.snapshot = withWorkTasks(this.snapshot);
     const fixtures = [
       orchestratorTranscript,
       checkoutTranscript,
@@ -131,6 +142,7 @@ export class MockWorld {
     this.seq += 1;
     const env = { ...init, seq: this.seq, ts: new Date().toISOString() } as EventEnvelope;
     this.snapshot = applyDomainEvent(this.snapshot, env);
+    if (env.type === "settings.updated") this.snapshot = withWorkTasks(this.snapshot);
     this.broadcast(env);
   }
 
