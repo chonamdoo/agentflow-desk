@@ -4885,8 +4885,11 @@ pub async fn handle(
                 let mut bots = db.list_bots()?;
                 crate::mobile_project_scope::retain_rows_in_scope(db, &scope, &mut bots)?;
                 let bots = crate::bot_write_scope::with_effective_write_scopes(db, bots)?;
-                let approvals =
-                    db.list_bot_approvals_in_projects(None, scope.allowed_in(db)?.as_deref())?;
+                let approvals = skill_script_approvals::visible_approvals(
+                    db,
+                    &scope,
+                    db.list_bot_approvals_in_projects(None, scope.allowed_in(db)?.as_deref())?,
+                )?;
                 Ok(json!({ "items": bots, "bots": bots, "approvals": approvals }))
             })
             .await;
