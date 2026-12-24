@@ -12,6 +12,7 @@ use http_body_util::Full;
 use hyper::Response;
 use serde_json::{Value, json};
 
+use crate::features::af_cli::access;
 use crate::features::read_api::registry::Registry;
 use crate::providers::SupportedProvider;
 use crate::routes_batch1::{db_error_response, resolve_contained_path, run_db};
@@ -26,6 +27,9 @@ pub async fn handle(
     let b1 = ctx.as_batch1();
 
     if path == "/projects" && *method == Method::POST {
+        if let Some(refusal) = access::refuse_new_project(ctx).await {
+            return Some(refusal);
+        }
         let body = match parse_json_body(ctx.body, ctx) {
             Ok(v) => v,
             Err(r) => return Some(*r),
@@ -125,6 +129,9 @@ pub async fn handle(
     }
 
     if path == "/projects/clone" && *method == Method::POST {
+        if let Some(refusal) = access::refuse_new_project(ctx).await {
+            return Some(refusal);
+        }
         let body = match parse_json_body(ctx.body, ctx) {
             Ok(v) => v,
             Err(r) => return Some(*r),
