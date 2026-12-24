@@ -197,6 +197,18 @@ fn seed_personal_action_approval(
     .expect("seed personal action approval");
 }
 
+fn stored_run(data_dir: &Path, job_id: &str, slot_key: &str) -> (String, Option<String>) {
+    Connection::open(data_dir.join("agentflow.db"))
+        .expect("open db")
+        .query_row(
+            "SELECT status, error_code FROM personal_scheduled_read_runs \
+             WHERE job_id = ?1 AND slot_key = ?2",
+            [job_id, slot_key],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("stored run")
+}
+
 #[tokio::test]
 async fn startup_boundaries_fail_closed_only_affected_features() {
     let root = temp_root("pa19-boundaries");
@@ -534,8 +546,15 @@ async fn host_switch_mac_to_vm_at_most_once_and_reconcile_gate() {
         })),
     )
     .await;
-    assert_eq!(st, StatusCode::OK);
-    assert_eq!(run1["status"], "completed");
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(run1["error"]["code"], "scheduled_read_reader_unavailable");
+    assert_eq!(
+        stored_run(&data_dir, "job-inbox-poll", &slot_1),
+        (
+            "failed".to_string(),
+            Some("scheduled_read_reader_unavailable".to_string())
+        )
+    );
 
     let (st, dup) = send_json(
         &server,
@@ -551,6 +570,11 @@ async fn host_switch_mac_to_vm_at_most_once_and_reconcile_gate() {
     .await;
     assert_eq!(st, StatusCode::CONFLICT);
     assert_eq!(dup["error"]["code"], "duplicate_scheduled_read");
+    let message = dup["error"]["message"].as_str().expect("duplicate message");
+    assert!(
+        message.contains("failed (scheduled_read_reader_unavailable)"),
+        "{message}"
+    );
 
     let (st, inflight) = send_json(
         &server,
@@ -679,8 +703,8 @@ async fn host_switch_mac_to_vm_at_most_once_and_reconcile_gate() {
         })),
     )
     .await;
-    assert_eq!(st, StatusCode::OK);
-    assert_eq!(vm_run["status"], "completed");
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(vm_run["error"]["code"], "scheduled_read_reader_unavailable");
 
     server.shutdown().await;
 
@@ -977,8 +1001,8 @@ async fn backup_restore_pauses_automation_and_blocks_revoked_reuse() {
         })),
     )
     .await;
-    assert_eq!(st, StatusCode::OK);
-    assert_eq!(run_ok["status"], "completed");
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(run_ok["error"]["code"], "scheduled_read_reader_unavailable");
 
     let (st, unselected_paused) = send_json(
         &server2,
@@ -1033,22 +1057,24 @@ async fn start_server_binary(root: &Path, migrations: &Path) -> (Option<i32>, St
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&token_path, fs::Permissions::from_mode(0o600)).expect("chmod token");
     }
-    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_af-desk-server"))
-        .env("AFDESK_DISABLE_LIVE_MODEL_DISCOVERY", "1")
-        .args(["--host", "127.0.0.1", "--port", "0", "--token-file"])
-        .arg(&token_path)
-        .arg("--lock-home")
-        .arg(root.join("lock"))
-        .arg("--data-dir")
-        .arg(root.join("data"))
-        .arg("--migrations-dir")
-        .arg(migrations)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .expect("spawn af-desk-server");
+    let mut child = af_desk_server::git_env::command_tokio_without_git_env(env!(
+        "CARGO_BIN_EXE_af-desk-server"
+    ))
+    .env("AFDESK_DISABLE_LIVE_MODEL_DISCOVERY", "1")
+    .args(["--host", "127.0.0.1", "--port", "0", "--token-file"])
+    .arg(&token_path)
+    .arg("--lock-home")
+    .arg(root.join("lock"))
+    .arg("--data-dir")
+    .arg(root.join("data"))
+    .arg("--migrations-dir")
+    .arg(migrations)
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .kill_on_drop(true)
+    .spawn()
+    .expect("spawn af-desk-server");
     let mut ready = String::new();
     BufReader::new(child.stdout.take().expect("stdout"))
         .read_line(&mut ready)

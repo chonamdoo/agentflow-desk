@@ -535,7 +535,7 @@ describe("C29 UI lifecycle counterexamples", () => {
 
     renderWithClient(<McpServers projectId="proj-1" />, client);
     expect(await screen.findByText("agy-docs")).toBeTruthy();
-    expect(screen.getByText("AGY")).toBeTruthy();
+    expect(screen.getByText("Antigravity")).toBeTruthy();
 
     fireEvent.click(screen.getByRole("button", { name: "Remove agy-docs" }));
     await waitFor(() =>
@@ -549,7 +549,7 @@ describe("C29 UI lifecycle counterexamples", () => {
     fireEvent.click(await screen.findByRole("button", { name: "Keep editing" }));
     fireEvent.click(screen.getByRole("button", { name: /Add server/ }));
     const dialog = await screen.findByTestId("mcp-server-dialog");
-    fireEvent.click(within(dialog).getByRole("button", { name: "AGY" }));
+    fireEvent.click(within(dialog).getByRole("button", { name: "Antigravity" }));
     fireEvent.change(within(dialog).getByLabelText("Name"), { target: { value: "agy-docs" } });
     fireEvent.change(within(dialog).getByLabelText("Command"), { target: { value: "node" } });
 
