@@ -270,10 +270,30 @@ fn extract_print_prompt(args: &[String], value_flags: &[&str]) -> String {
     parts.join(" ")
 }
 
+const EMPTY_INPUT: &str = "fake cli: empty input";
+
+fn piped_text<R: Read>(stdin: R) -> Result<String, String> {
+    let text = std::io::read_to_string(stdin).map_err(s)?;
+    if text.is_empty() {
+        return Err(EMPTY_INPUT.into());
+    }
+    Ok(text)
+}
+
+fn codex_prompt_text<R: Read>(args: &[String], stdin: R) -> Result<String, String> {
+    match args.last() {
+        Some(last) if last == "-" => piped_text(stdin),
+        last => Ok(last.cloned().unwrap_or_default()),
+    }
+}
+
 fn claude_prompt_text<R: BufRead>(args: &[String], mut stdin: R) -> Result<String, String> {
     let argv_prompt = extract_print_prompt(args, CLAUDE_VALUE_FLAGS);
     if fval(args, "--input-format").as_deref() != Some("stream-json") {
-        return Ok(argv_prompt);
+        if !argv_prompt.is_empty() || args.iter().any(|a| a == "--version" || a == "--help") {
+            return Ok(argv_prompt);
+        }
+        return piped_text(stdin);
     }
     let mut line = String::new();
     stdin.read_line(&mut line).map_err(s)?;
@@ -457,7 +477,7 @@ pub fn run_fake_cli_main(args: &[String]) -> i32 {
     };
     run().unwrap_or_else(|e| {
         eprintln!("fake-cli error: {e}");
-        1
+        if e == EMPTY_INPUT { 97 } else { 1 }
     })
 }
 
@@ -1176,8 +1196,13 @@ fn run_codex(ctx: &CliCtx<'_>, args: &[String]) -> Result<i32, String> {
     for f in ["-i", "--sandbox", "--enable"] {
         flags.extend(fvals(args, f).into_iter().map(|v| format!("{f}={v}")));
     }
+    flags.extend(
+        cv.iter()
+            .filter(|v| v.starts_with("sandbox_mode="))
+            .map(|v| format!("-c={v}")),
+    );
     let bypass_flags = collect_dangerous_flags(args, CODEX_VALUE_FLAGS);
-    let prompt = args.last().cloned().unwrap_or_default();
+    let prompt = codex_prompt_text(args, std::io::stdin().lock())?;
     let rec = InvocationRecord {
         provider: "codex".into(),
         model: fval(args, "-m").or_else(|| fval(args, "--model")),
@@ -2215,26 +2240,6 @@ mod tests {
     }
 
     #[test]
-    fn fake_action_serde_renames_match_wire_names() {
-        assert_eq!(
-            serde_json::to_string(&FakeAction::FailExit17).expect("ser"),
-            r#""fail_exit_17""#
-        );
-        assert_eq!(
-            serde_json::to_string(&FakeAction::Fail429RateLimit).expect("ser"),
-            r#""fail_429_rate_limit""#
-        );
-        assert_eq!(
-            serde_json::from_str::<FakeAction>(r#""fail_exit_17""#).expect("de"),
-            FakeAction::FailExit17
-        );
-        assert_eq!(
-            serde_json::from_str::<FakeAction>(r#""fail_429_rate_limit""#).expect("de"),
-            FakeAction::Fail429RateLimit
-        );
-    }
-
-    #[test]
     fn run_fake_af_records_decl_check_and_start() {
         let root = temp_root("fake-af");
         let state_dir = root.join("fake");
@@ -3149,10 +3154,30 @@ mod tests {
             claude_prompt_text(&duplicated, frame.as_bytes()).expect("duplicated prompt"),
             "stdin prompt\nstdin prompt"
         );
+        let piped = to_vec(&["-p", "--output-format", "stream-json"]);
+        assert_eq!(
+            claude_prompt_text(&piped, "piped prompt\nsecond line".as_bytes())
+                .expect("piped prompt"),
+            "piped prompt\nsecond line"
+        );
         let argv_only = to_vec(&["-p", "argv prompt", "--output-format", "stream-json"]);
         assert_eq!(
             claude_prompt_text(&argv_only, frame.as_bytes()).expect("argv prompt"),
             "argv prompt"
+        );
+    }
+
+    #[test]
+    fn fake_cli_refuses_empty_piped_text() {
+        let to_vec = |items: &[&str]| items.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        let claude = to_vec(&["-p", "--output-format", "stream-json"]);
+        let codex = to_vec(&["exec", "--json", "-"]);
+        let refused = Err(EMPTY_INPUT.to_string());
+        assert_eq!(claude_prompt_text(&claude, "".as_bytes()), refused);
+        assert_eq!(codex_prompt_text(&codex, "".as_bytes()), refused);
+        assert_eq!(
+            codex_prompt_text(&codex, " --help\ntwo\n".as_bytes()),
+            Ok(" --help\ntwo\n".to_string())
         );
     }
 

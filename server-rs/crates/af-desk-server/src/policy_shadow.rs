@@ -17,6 +17,7 @@ use af_protocol::policy::{
     effective_policy, fold_path_case, has_protected_write_target, is_protected_config_write_target,
     normalize_lexical_path, normalize_provider_key, normalize_slash_path,
     path_equals_or_under_folded, resolve_path_for_policy, resolve_path_for_policy_strict,
+    usual_path_spelling,
 };
 use bytes::Bytes;
 use http::StatusCode;
@@ -307,6 +308,7 @@ const AUTOMATION_AUTONOMY_ACTOR_PREFIX: &str = "automation_autonomy_actor:";
 const BOT_WRITE_MODE_ACTOR_PREFIX: &str = "bot_write_mode_actor:";
 const QUEUED_TURN_PROVENANCE_PREFIX: &str = "queued_turn_prov:";
 const LAST_TURN_PROVENANCE_PREFIX: &str = "last_turn_prov:";
+const TURN_SENDER_PREFIX: &str = "turn_sender:";
 const ROOM_QUEUE_GRANT_PREFIX: &str = "room_queue_grant:";
 const ROOM_STEER_GRANT_PREFIX: &str = "room_steer_grant:";
 
@@ -542,6 +544,56 @@ pub fn get_last_turn_provenance_db(db: &DeskDb, session_id: &str) -> Option<Turn
         .and_then(TurnProvenance::decode)
 }
 
+pub fn remember_turn_sender_db(
+    db: &DeskDb,
+    session_id: &str,
+    turn_id: &str,
+    sender: TurnProvenance,
+) {
+    let key = format!("{TURN_SENDER_PREFIX}{session_id}:{turn_id}");
+    let kept = match db.get_policy_flag(&key) {
+        Ok(Some(_)) => Ok(()),
+        Ok(None) => db.set_policy_flag(&key, &sender.encode()),
+        Err(err) => Err(err),
+    };
+    if let Err(err) = kept {
+        eprintln!("policy_shadow: failed to keep turn sender '{key}': {err}");
+    }
+}
+
+fn kept_turn_sender_db(db: &DeskDb, session_id: &str, turn_id: &str) -> Option<TurnProvenance> {
+    let key = format!("{TURN_SENDER_PREFIX}{session_id}:{turn_id}");
+    db.get_policy_flag(&key)
+        .ok()
+        .flatten()
+        .as_deref()
+        .and_then(TurnProvenance::decode)
+}
+
+pub fn waiting_message_sender_db(
+    db: &DeskDb,
+    session_id: &str,
+    turn_id: &str,
+) -> Option<TurnProvenance> {
+    peek_queued_turn_provenance_db(db, session_id, turn_id)
+        .or_else(|| kept_turn_sender_db(db, session_id, turn_id))
+}
+
+pub fn message_sender_db(
+    db: &DeskDb,
+    session_id: &str,
+    turn_id: &str,
+    received_last: bool,
+) -> TurnProvenance {
+    let kept = kept_turn_sender_db(db, session_id, turn_id);
+    let sender = if kept.is_none() && received_last {
+        get_last_turn_provenance_db(db, session_id)
+    } else {
+        kept
+    };
+    sender.unwrap_or_else(TurnProvenance::narrowest)
+}
+
 pub fn room_turn_grant_flags(
     room_id: &str,
     grant: ElevationGrant,
@@ -737,17 +789,14 @@ fn effective_parent_session_id_of(
     }
 }
 
-pub(crate) fn is_read_only_chat(forked_from: Option<&Value>) -> bool {
-    matches!(
-        forked_from
-            .and_then(|origin| origin.get("kind"))
-            .and_then(Value::as_str),
-        Some("review" | "side_chat")
-    )
+pub(crate) fn raises_read_only_chat(session: &SessionRecord, requested: Option<&str>) -> bool {
+    af_desk_db::models::is_read_only_chat(session.forked_from.as_ref())
+        && AutonomyLevel::from_str_lossy(af_desk_db::normalize_autonomy_level(requested))
+            .is_some_and(|level| level > AutonomyLevel::ReadOnly)
 }
 
 fn session_shape_cap(role: &str, plan_mode: bool, forked_from: Option<&Value>) -> AutonomyLevel {
-    if is_read_only_chat(forked_from)
+    if af_desk_db::models::is_read_only_chat(forked_from)
         || plan_mode
         || crate::session_runner::tool_profile_for_session_role(role)
             != crate::session_runner::ToolProfile::WriteWorker
@@ -1329,7 +1378,11 @@ fn is_macos_private_path(folded: &str) -> bool {
 }
 
 pub(crate) fn login_name_key(path: &Path) -> String {
-    let folded = fold_path_case(&normalize_lexical_path(path));
+    let name = normalize_lexical_path(path);
+    let folded = usual_path_spelling(Path::new(&name)).map_or_else(
+        || fold_path_case(&name),
+        |usual| fold_path_case(&normalize_slash_path(&usual.to_string_lossy())),
+    );
     match folded.strip_prefix("/private") {
         Some(rest) if is_macos_private_path(rest) => rest.to_string(),
         _ => folded,
@@ -1448,26 +1501,41 @@ impl LoginGuard {
                 }
             }
         }
+        let linked_stores: Vec<String> = login_store_names
+            .iter()
+            .filter_map(|name| resolve_path_for_policy_strict(Path::new(name)))
+            .map(|place| normalize_slash_path(&place.to_string_lossy()))
+            .filter(|place| {
+                place != "/" && !login_store_names.contains(place) && !covered_by_base_home(place)
+            })
+            .collect();
+        login_store_names.extend(linked_stores);
         Self {
             resolved_dirs,
             login_store_names,
         }
     }
 
-    pub(crate) fn blocks_by_name(&self, path: &Path) -> bool {
+    fn login_store_name_over(&self, path: &Path) -> Option<&str> {
         let target = login_name_key(path);
         self.login_store_names
             .iter()
-            .any(|dir| path_equals_or_under_folded(&target, &login_name_key(Path::new(dir))))
+            .find(|dir| path_equals_or_under_folded(&target, &login_name_key(Path::new(dir))))
+            .map(String::as_str)
+    }
+
+    pub(crate) fn blocks_by_name(&self, path: &Path) -> bool {
+        usual_path_spelling(path).is_none() || self.login_store_name_over(path).is_some()
     }
 
     pub(crate) fn into_dirs(self) -> Vec<String> {
         let mut dirs = self.resolved_dirs;
         for name in self.login_store_names {
             let key = login_name_key(Path::new(&name));
-            let private_names =
-                is_macos_private_path(&key).then(|| [format!("/private{key}"), key]);
-            for dir in private_names.into_iter().flatten().chain([name]) {
+            let private_name = is_macos_private_path(&key).then(|| format!("/private{key}"));
+            let usual_name =
+                (private_name.is_some() || key != fold_path_case(&name)).then_some(key);
+            for dir in private_name.into_iter().chain(usual_name).chain([name]) {
                 if !dirs.contains(&dir) {
                     dirs.push(dir);
                 }
@@ -1510,8 +1578,8 @@ fn build_protected_path_input_with_home(
     let guard = LoginGuard::for_home(data_dir, home);
     let mut resolved_write_targets = Vec::with_capacity(paths.len());
     for target in paths {
-        if guard.blocks_by_name(target) {
-            resolved_write_targets.push(normalize_lexical_path(target));
+        if let Some(name) = guard.login_store_name_over(target) {
+            resolved_write_targets.push(name.to_string());
             continue;
         }
         let Some(resolved) = resolve_path_for_policy_strict(target) else {
@@ -2776,7 +2844,9 @@ pub const fn stop_deny_message(reason: PolicyDenyReason) -> &'static str {
         }
         PolicyDenyReason::ModelNotAllowed => "Model is not allowed.",
         PolicyDenyReason::AccountUnavailable => "Account is unavailable.",
-        PolicyDenyReason::ProtectedPath => "Target path is protected.",
+        PolicyDenyReason::ProtectedPath => {
+            "이 폴더에서는 실행할 수 없어요. 보호하는 폴더이거나 실제 위치를 확인할 수 없는 폴더예요. 보통 경로로 프로젝트 폴더를 다시 골라 주세요."
+        }
         PolicyDenyReason::ReadOnlyUnavailable => {
             "The provider does not support read-only execution."
         }
@@ -3623,6 +3693,25 @@ mod tests {
         );
     }
 
+    fn create_stored_session(db: &DeskDb, body: &Value) -> SessionRecord {
+        let provider = body["provider"].as_str().expect("provider");
+        let mut input = body.clone();
+        if crate::providers::SupportedProvider::from_id(provider).is_err() {
+            input["provider"] = json!("claude");
+        }
+        let (session, _) = db
+            .create_session(&input, af_desk_db::UsageInitiatorKind::Unknown)
+            .expect("create session");
+        db.with_conn(|conn| {
+            Ok(conn.execute(
+                "UPDATE sessions SET provider = ?2 WHERE id = ?1",
+                af_desk_db::rusqlite::params![session.id, provider],
+            )?)
+        })
+        .expect("store provider");
+        db.get_session(&session.id).expect("read session")
+    }
+
     #[test]
     fn a_new_chat_is_judged_by_the_origin_it_will_be_saved_with() {
         let (_dir, db) = temp_db();
@@ -3664,9 +3753,8 @@ mod tests {
                     expected,
                     "{provider} {origin}"
                 );
-                let (saved, _) = db
-                    .create_session(&body, af_desk_db::UsageInitiatorKind::Unknown)
-                    .expect("create session");
+                let saved = create_stored_session(&db, &body);
+                assert_eq!(saved.provider, provider);
                 assert_eq!(
                     evaluate_session_autonomy_on_db(&db, &settings, &saved, None, None).0,
                     expected,
@@ -3677,11 +3765,49 @@ mod tests {
     }
 
     #[test]
+    fn only_a_review_or_side_chat_set_above_read_only_counts_as_a_raise() {
+        let (_dir, db) = temp_db();
+        let levels = ["read_only", "supervised", "auto", "full"];
+        let providers = crate::providers::SupportedProvider::ALL
+            .iter()
+            .map(|provider| provider.id())
+            .chain(["acme-local"]);
+        for provider in providers {
+            for kind in ["review", "side_chat", "fork", "handoff"] {
+                for saved in levels {
+                    let chat = create_stored_session(
+                        &db,
+                        &json!({
+                            "provider": provider,
+                            "role": "agent",
+                            "cwd": "/tmp",
+                            "autonomy": saved,
+                            "forkedFrom": { "sessionId": "source", "kind": kind },
+                        }),
+                    );
+                    assert_eq!(chat.provider, provider);
+                    assert_eq!(chat.autonomy, saved);
+                    for requested in levels {
+                        assert_eq!(
+                            raises_read_only_chat(&chat, Some(requested)),
+                            matches!(kind, "review" | "side_chat") && requested != "read_only",
+                            "{provider} {kind} {saved} to {requested}"
+                        );
+                    }
+                    assert!(!raises_read_only_chat(&chat, None));
+                    assert!(!raises_read_only_chat(&chat, Some("not-a-level")));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn review_and_side_chats_are_read_only_for_every_provider_and_saved_permission() {
         let (_dir, db) = temp_db();
         let settings = json!({});
         let open = |provider: &str, forked_from: Value, parent: Option<&str>| {
-            db.create_session(
+            create_stored_session(
+                &db,
                 &json!({
                     "provider": provider,
                     "role": "agent",
@@ -3690,10 +3816,7 @@ mod tests {
                     "parentSessionId": parent,
                     "forkedFrom": forked_from,
                 }),
-                af_desk_db::UsageInitiatorKind::Unknown,
             )
-            .expect("create session")
-            .0
         };
         let level = |session: &SessionRecord, grant: Option<ElevationGrant>| {
             let provenance = grant.map(|grant| TurnProvenance {
