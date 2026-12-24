@@ -1740,6 +1740,73 @@ async fn a_phone_reads_its_plans_but_only_the_owner_decides_them() {
 }
 
 #[tokio::test]
+async fn a_revision_checks_the_plan_is_this_projects_before_reading_it() {
+    let fx = Fx::start("revise").await;
+    fx.turn_on().await;
+    let desk = fx.project("alpha").await;
+    let other = fx.project("beta").await;
+    let plan = fx.plan(&other, one_then_two()).await;
+    let plan_id = plan["data"]["plan_id"].as_str().expect("plan id");
+    let phone = fx.phone("mobile:standard", &desk.project_id).await;
+    let holder = fx.phone("mobile:standard", &other.project_id).await;
+    let batch =
+        |desk: &Desk, id: &str| format!("/api/projects/{}/swarm/batches/{id}", desk.project_id);
+    let checked = json!({
+        "planSha": plan["data"]["plan_sha"],
+        "slices": [
+            {
+                "ref": "one", "task": "one 작업을 다시 해요",
+                "ownedPaths": ["src/a.rs"], "acceptanceCommand": "cargo test",
+                "provider": "claude", "model": "claude-sonnet-4-5",
+            },
+            {
+                "ref": "two", "task": "two 작업을 다시 해요",
+                "ownedPaths": ["src/b.rs"], "acceptanceCommand": "cargo test",
+                "provider": "codex", "model": "gpt-5.5",
+            },
+        ],
+    });
+    let missing = "00000000-0000-4000-8000-000000000000";
+    let mut refused = Vec::new();
+    for enabled in [true, false] {
+        if !enabled {
+            let mut own = checked.clone();
+            for slice in own["slices"].as_array_mut().expect("slices") {
+                slice["ownedPaths"] = json!([]);
+                slice["acceptanceCommand"] = json!("");
+            }
+            let (status, revised) = fx
+                .call_as(&holder, Method::PATCH, &batch(&other, plan_id), Some(own))
+                .await;
+            assert_eq!(status, StatusCode::OK, "{revised}");
+            assert_eq!(
+                revised["previousPlanSha"], plan["data"]["plan_sha"],
+                "{revised}"
+            );
+            fx.ok(
+                Method::PATCH,
+                "/api/settings",
+                Some(json!({ "sessions": { "pmWorkTasks": false } })),
+            )
+            .await;
+        }
+        for token in [TEST_TOKEN, &phone] {
+            for id in [plan_id, missing] {
+                let path = batch(&desk, id);
+                refused.push(
+                    fx.call_as(token, Method::PATCH, &path, Some(checked.clone()))
+                        .await,
+                );
+            }
+        }
+    }
+    let (status, first) = refused[0].clone();
+    assert_eq!(status, StatusCode::NOT_FOUND, "{first}");
+    assert_eq!(first["error"]["code"], "plan_not_found", "{first}");
+    assert_eq!(refused, vec![(status, first); 8]);
+}
+
+#[tokio::test]
 async fn a_fresh_conversation_goes_on_and_stops_tasks_only_when_asked() {
     let fx = Fx::start("fresh").await;
     fx.turn_on().await;
