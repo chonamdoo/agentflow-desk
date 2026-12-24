@@ -365,7 +365,6 @@ impl WorkSupervisor {
         }
         let deliverable = task.runs_in_session()
             && !task.has_active_turn()
-            && task.slice.state != SliceState::Withdrawn
             && task.request.is_none()
             && task.failure_code.is_none()
             && !task.outbox.is_empty();
@@ -409,6 +408,14 @@ impl WorkSupervisor {
         else {
             return false;
         };
+        let task_id = task.slice.slice_id.clone();
+        let resumable = run_db(&self.db, move |db| {
+            db.check_pm_work_task_resumable(&task_id)
+        })
+        .await;
+        if resumable.is_err() {
+            return false;
+        }
         let backend = self.backend(&task.slice.project_id);
         let Some(slot) = backend.admit_work_session(&task.slice).await else {
             return false;
