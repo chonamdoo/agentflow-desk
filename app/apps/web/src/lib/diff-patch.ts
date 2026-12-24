@@ -35,6 +35,31 @@ export function changedLines(patch: string): { at: number; text: string }[] {
     .filter(({ text }) => text.startsWith("+") || text.startsWith("-"));
 }
 
+const lineKey = ({ side, lineNumber }: CommentAnchor) => `${side}:${lineNumber}`;
+
+export function annotationsPerCard(
+  files: DiffFile[],
+  byPath: ReadonlyMap<string, CommentAnchor[]>,
+  none: CommentAnchor[],
+): CommentAnchor[][] {
+  const cards = files.map((file) => byPath.get(file.path) ?? none);
+  for (const path of new Set(files.map((file) => file.path))) {
+    const same = files.flatMap((file, i) => (file.path === path ? [{ file, i }] : []));
+    if (same.length < 2 || !byPath.has(path)) continue;
+    const plain = same.filter(({ file }) => drawablePatch(file) === null);
+    const shown = new Set(
+      same
+        .filter((card) => !plain.includes(card))
+        .flatMap(({ file, i }) => annotationsIn(file.patch, cards[i] ?? none).map(lineKey)),
+    );
+    for (const { file, i } of plain) {
+      cards[i] = (cards[i] ?? none).filter((a) => !shown.has(lineKey(a)));
+      for (const a of annotationsIn(file.patch, cards[i])) shown.add(lineKey(a));
+    }
+  }
+  return cards;
+}
+
 export function annotationsIn(patch: string, annotations: CommentAnchor[]): CommentAnchor[] {
   const rows = parsePatchRows(patch);
   return annotations.filter(({ side, lineNumber }) =>

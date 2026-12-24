@@ -32,7 +32,7 @@ import {
   SESSION_DIFF_CACHE,
 } from "@/lib/decision-queries";
 import { cardKeys, DIFF_LIMITS, isLargePatch, visibleFiles } from "@/lib/diff-limits";
-import { annotationsIn, drawablePatch } from "@/lib/diff-patch";
+import { annotationsIn, annotationsPerCard, drawablePatch } from "@/lib/diff-patch";
 import {
   type CommentAnchor,
   captureRange,
@@ -188,6 +188,7 @@ export function DiffPanel({ sessionId }: { sessionId: string }) {
     [files, shown, anchors],
   );
   const keys = cardKeys(drawn);
+  const cardComments = annotationsPerCard(drawn, anchors.byPath, noComments);
   const body = useRef<HTMLDivElement>(null);
   const [reveal, setReveal] = useState<string | null>(null);
   const show = useCallback(
@@ -394,7 +395,7 @@ export function DiffPanel({ sessionId }: { sessionId: string }) {
                 sessionId={sessionId}
                 scopeKey={scopeKey}
                 file={f}
-                annotations={anchors.byPath.get(f.path) ?? noComments}
+                annotations={cardComments[i] ?? noComments}
                 ranges={anchors.ranges}
                 options={{ theme, split, wrap }}
                 commentable={!comparing}
