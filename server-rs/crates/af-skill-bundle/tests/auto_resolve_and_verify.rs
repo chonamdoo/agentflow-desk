@@ -15,8 +15,9 @@ use af_skill_bundle::verify::{
     CHECK_DART_NO_IGNORE, CHECK_KOTLIN_CONCURRENCY, CHECK_LOADED_RECEIPT,
     CHECK_NO_HARDCODED_SECRET, CHECK_NO_LINT_SUPPRESSION, CHECK_NO_LOW_VALUE_TEST_ANTIPATTERN,
     CHECK_PYTHON_NO_BARE_EXCEPT, CHECK_TEST_EVIDENCE, CHECK_TS_NO_EXPLICIT_ANY,
-    CHECK_UNTRACKED_SCAN_COMPLETE, CheckStatus, LoadedSkillReceiptEntry, VerifyOptions,
-    VerifyVerdict, validate_git_base_ref, verify_diff_text, verify_workspace_diff,
+    CHECK_UNTRACKED_SCAN_COMPLETE, CheckStatus, LoadedSkillReceiptEntry, SkillComplianceCheck,
+    SkillVerifyReport, VerifyOptions, VerifyVerdict, validate_git_base_ref, verify_diff_text,
+    verify_workspace_diff,
 };
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -1698,116 +1699,160 @@ fn express_authoring_requires_an_a2ui_hint() {
     }
 }
 
-#[test]
-fn low_value_test_antipattern_check_blocks_mirrors_and_allows_behavioral_fixtures() {
-    let ws = TempWorkspace::new("no-over-testing");
+fn committed_crate_in_repo_subdir(label: &str) -> (TempWorkspace, PathBuf) {
+    let ws = TempWorkspace::new(label);
     ws.write(
-        "Cargo.toml",
+        "pkg/Cargo.toml",
         "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
     );
+    ws.write(
+        "pkg/src/lib.rs",
+        "pub const API_ENDPOINT_PATH: &str = \"a\";\n",
+    );
+    ws.write("pkg/tests/existing.rs", "const SAMPLE: &str = r#\"\n\"#;\n");
+    ws.write(
+        "pkg/.agent-flow/fixtures/rule/negative/tests/sample.rs",
+        "\n",
+    );
+    for args in [
+        &["init"][..],
+        &["add", "."][..],
+        &["commit", "-m", "init"][..],
+    ] {
+        let out = std::process::Command::new("git")
+            .current_dir(&ws.root)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "T")
+            .env("GIT_AUTHOR_EMAIL", "t@t")
+            .env("GIT_COMMITTER_NAME", "T")
+            .env("GIT_COMMITTER_EMAIL", "t@t")
+            .output()
+            .expect("git");
+        assert!(out.status.success());
+    }
+    let pkg = ws.root.join("pkg");
+    (ws, pkg)
+}
+
+fn verify_pkg(pkg: &std::path::Path) -> SkillVerifyReport {
     let resolution =
-        resolve_auto_skills(&ws.root, AutoSkillTaskKind::Coding, Some("tdd"), 4).expect("resolve");
-    let receipts: Vec<LoadedSkillReceiptEntry> = resolution
-        .skills
-        .iter()
-        .map(|s| LoadedSkillReceiptEntry::from_resolved(s, "host_pre_turn_injection"))
-        .collect();
+        resolve_auto_skills(pkg, AutoSkillTaskKind::Coding, Some("tdd"), 4).expect("resolve");
     let options = VerifyOptions {
-        loaded_receipt: receipts,
+        loaded_receipt: resolution
+            .skills
+            .iter()
+            .map(|s| LoadedSkillReceiptEntry::from_resolved(s, "host_pre_turn_injection"))
+            .collect(),
+        max_skills: Some(4),
         ..VerifyOptions::default()
     };
+    verify_workspace_diff(pkg, AutoSkillTaskKind::Coding, None, Some("tdd"), &options)
+        .expect("verify workspace")
+}
 
-    let clean_diff = r##"diff --git a/tests/domain_contract.rs b/tests/domain_contract.rs
---- /dev/null
-+++ b/tests/domain_contract.rs
-@@ -0,0 +1,11 @@
-+#[test]
-+fn parses_fixtures_and_ignores_raw_strings() {
-+    let json_raw = include_str!("fixtures/sample.json");
-+    let rs_fixture = include_str!("fixtures/input.rs");
-+    let diff_sample = r#"
-+        let _x = include_str!("../src/lib.rs");
-+        assert_eq!(API_ENDPOINT_PATH, "/api/v1");
-+    "#;
-+    assert!(!json_raw.is_empty() && !rs_fixture.is_empty() && !diff_sample.is_empty());
-+}
-diff --git a/app/test/zero_check.test.ts b/app/test/zero_check.test.ts
---- /dev/null
-+++ b/app/test/zero_check.test.ts
-@@ -0,0 +1,2 @@
-+expect(totalVarRefs).toBe(0);
-+const ok = totalVarRefs === 0;
-diff --git a/.agent-flow/checks/fixtures/no-test-source-antipattern/negative/tests/sample.rs b/.agent-flow/checks/fixtures/no-test-source-antipattern/negative/tests/sample.rs
---- /dev/null
-+++ b/.agent-flow/checks/fixtures/no-test-source-antipattern/negative/tests/sample.rs
-@@ -0,0 +1,2 @@
-+let _src = include_str!("../src/lib.rs");
-+assert_eq!(API_ENDPOINT_PATH, "/api/v1");
-"##;
-    let clean = verify_diff_text("demo", &resolution, clean_diff, &options);
-    assert_eq!(clean.verdict, VerifyVerdict::Verified);
-    assert!(clean.compliance_checks.iter().any(|c| {
-        c.check_id == CHECK_NO_LOW_VALUE_TEST_ANTIPATTERN && c.status == CheckStatus::Passed
-    }));
-
-    let bad_diff = r#"diff --git a/tests/mirror_bad.rs b/tests/mirror_bad.rs
---- /dev/null
-+++ b/tests/mirror_bad.rs
-@@ -0,0 +1,11 @@
-+#[test]
-+fn mirrors_const_and_greps_source() {
-+    let _q = '"';
-+    let _bq = b'"';
-+    let _src = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/lib.rs"));
-+    assert_eq!(
-+        crate::API_ENDPOINT_PATH,
-+        "a, b",
-+        "custom msg",
-+    );
-+}
-diff --git a/app/test/tokens.test.ts b/app/test/tokens.test.ts
---- /dev/null
-+++ b/app/test/tokens.test.ts
-@@ -0,0 +1,1 @@
-+expect(totalVarRefs).toBe(252);
-"#;
-    let blocked = verify_diff_text("demo", &resolution, bad_diff, &options);
-    assert_eq!(blocked.verdict, VerifyVerdict::Blocked);
-    let check = blocked
+fn low_value_check(report: &SkillVerifyReport) -> &SkillComplianceCheck {
+    report
         .compliance_checks
         .iter()
         .find(|c| c.check_id == CHECK_NO_LOW_VALUE_TEST_ANTIPATTERN)
-        .expect("antipattern check present");
+        .expect("antipattern check present")
+}
+
+#[test]
+fn low_value_test_antipattern_check_blocks_mirrors_and_allows_behavioral_fixtures() {
+    let (ws, pkg) = committed_crate_in_repo_subdir("no-over-testing");
+    ws.write(
+        "pkg/tests/existing.rs",
+        "const SAMPLE: &str = r#\"\nlet _s = include_str!(\"../src/lib.rs\");\n\"#;\n",
+    );
+    ws.write("pkg/tests/data/sample.py", "print(1)\n");
+    ws.write("pkg/tests/cases/input.ts", "export {};\n");
+    ws.write("pkg/tests/fixtures/input.rs", "fn main() {}\n");
+    ws.write(
+        "pkg/tests/fixtures/mod.rs",
+        "pub const INPUT: &str = include_str!(\"input.rs\");\n",
+    );
+    ws.write(
+        "pkg/tests/reads_data.rs",
+        "const A: &str = include_str!(\"data/sample.py\");\nconst B: &str = include_str!(\"cases/input.ts\");\nconst C: &str = include_str!(concat!(env!(\"OUT_DIR\"), \"/src/lib.rs\"));\n",
+    );
+    ws.write(
+        "pkg/.agent-flow/fixtures/rule/negative/tests/sample.rs",
+        "const S: &str = include_str!(\"../../../../../src/lib.rs\");\n",
+    );
+    ws.write(
+        "pkg/app/test/tokens.test.ts",
+        "expect(totalVarRefs).toBe(3);\n",
+    );
+    let clean = verify_pkg(&pkg);
+    let check = low_value_check(&clean);
+    assert_eq!(check.status, CheckStatus::Passed, "{:?}", check.evidence);
+    assert_eq!(
+        clean.verdict,
+        VerifyVerdict::Verified,
+        "{:?}",
+        clean.compliance_checks
+    );
+
+    ws.write(
+        "pkg/tests/mirror_bad.rs",
+        r##"fn mirrors() {
+    let _q = ('"', b'"', cr#"a "b"#);
+    let _a = include_str!["../src/lib.rs"];
+    let _b = include_str! {"../src/lib.rs"};
+    let _c = include_str!("fixtures/../../src/lib.rs");
+    let _d = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/lib.rs"));
+    assert_eq![
+        crate::API_ENDPOINT_PATH,
+        "a, b",
+        "custom msg",
+    ];
+}
+"##,
+    );
+    let blocked = verify_pkg(&pkg);
+    assert_eq!(blocked.verdict, VerifyVerdict::Blocked);
+    let check = low_value_check(&blocked);
     assert_eq!(check.status, CheckStatus::Failed);
-    assert_eq!(check.evidence.len(), 3, "evidence={:?}", check.evidence);
+    assert_eq!(check.evidence.len(), 5, "evidence={:?}", check.evidence);
 
     let mut review_res =
-        resolve_auto_skills(&ws.root, AutoSkillTaskKind::CodeReview, None, 4).expect("review");
+        resolve_auto_skills(&pkg, AutoSkillTaskKind::CodeReview, None, 4).expect("review");
     review_res
         .skills
         .retain(|s| s.id != MANDATORY_CODING_PRINCIPLES_SKILL_ID);
-    assert!(
-        review_res.skills.iter().any(|s| s.id == "code-review"),
-        "expected code-review in CodeReview resolution"
-    );
-    let review_receipts: Vec<LoadedSkillReceiptEntry> = review_res
-        .skills
-        .iter()
-        .map(|s| LoadedSkillReceiptEntry::from_resolved(s, "host_pre_turn_injection"))
-        .collect();
-    let review_blocked = verify_diff_text(
+    let diff_only = verify_diff_text(
         "demo",
         &review_res,
-        bad_diff,
-        &VerifyOptions {
-            loaded_receipt: review_receipts,
-            ..VerifyOptions::default()
-        },
+        "+++ b/tests/x.rs\n@@ -0,0 +1 @@\n+assert_eq!(API_PATH, \"a\");\n",
+        &VerifyOptions::default(),
     );
-    assert_eq!(review_blocked.verdict, VerifyVerdict::Blocked);
-    assert!(review_blocked.compliance_checks.iter().any(|c| {
-        c.skill_slug == "code-review"
-            && c.check_id == CHECK_NO_LOW_VALUE_TEST_ANTIPATTERN
-            && c.status == CheckStatus::Failed
-    }));
+    let check = low_value_check(&diff_only);
+    assert_eq!(check.skill_slug, "code-review");
+    assert_eq!(check.status, CheckStatus::AdvisoryOnly);
+}
+
+#[test]
+fn class_b_off_skips_the_low_value_test_check() {
+    if std::env::var("AFDESK_B_OFF").as_deref() != Ok("1") {
+        let out = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args(["--exact", "class_b_off_skips_the_low_value_test_check"])
+            .env("AFDESK_B_OFF", "1")
+            .output()
+            .expect("rerun with Class B off");
+        assert!(
+            out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"),
+            "{}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        return;
+    }
+    let (ws, pkg) = committed_crate_in_repo_subdir("class-b-off");
+    ws.write(
+        "pkg/tests/mirror_bad.rs",
+        "const S: &str = include_str!(\"../src/lib.rs\");\n",
+    );
+    let report = verify_pkg(&pkg);
+    assert_eq!(low_value_check(&report).status, CheckStatus::Disabled);
+    assert_eq!(report.verdict, VerifyVerdict::AdvisoryOnly);
 }
