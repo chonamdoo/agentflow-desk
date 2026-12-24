@@ -129,7 +129,9 @@ function Workspace({ remoteDisconnect }: { remoteDisconnect: DesktopRemoteDiscon
   const hasSideChat = Boolean(sessionId && layout.sideChat?.parentSessionId === sessionId);
   useEffect(() => {
     layout.setActiveRightSessionId(sessionId ?? null);
-  }, [sessionId, layout.setActiveRightSessionId]);
+    layout.setShellSessionId(sessionId ?? null);
+    return () => layout.setShellSessionId(null);
+  }, [sessionId, layout.setActiveRightSessionId, layout.setShellSessionId]);
   useRightPanelAutoOpen(sessionId, hasWorkbench);
   useGlobalShortcuts();
   const inlineSidebar = !viewport.drawerNav && !isSettingsRoute;
