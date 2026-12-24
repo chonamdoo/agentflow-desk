@@ -27,6 +27,7 @@ async function onlyATaskRuns() {
     ...base,
     id: "s-worker",
     role: "worker",
+    provider: "local-llm",
     title: "포스터 시안",
     purpose: WORK_TASK_PURPOSE,
     projectId: pm.projectId,
