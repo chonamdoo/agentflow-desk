@@ -46,6 +46,7 @@ pub mod personal_oauth;
 pub mod personal_safety;
 pub mod personal_web_sessions;
 pub mod pm_swarm;
+pub mod post_merge_watch;
 pub mod project_brief_read;
 pub mod project_config;
 pub mod projection;
