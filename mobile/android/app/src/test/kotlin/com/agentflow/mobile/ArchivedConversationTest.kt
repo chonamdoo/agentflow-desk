@@ -52,6 +52,7 @@ class ArchivedConversationTest {
     @Volatile private var restoreRefusal: String? = null
 
     @Volatile private var listProviders = false
+    @Volatile private var earlierArchived = 0
     @Volatile private var restoreGate: CountDownLatch? = null
     private val providers = listOf("claude", "codex", "agy", "local-llm")
     private val restoredIds = CopyOnWriteArrayList<String>()
@@ -106,7 +107,8 @@ class ArchivedConversationTest {
                         val rows = if (listProviders) {
                             providers.filter { "s-$it" !in restoredIds }.joinToString(",") { archivedBy(it) }
                         } else {
-                            if (archived) conversation else ""
+                            val earlier = (1..earlierArchived).map { archivedBy("earlier-$it") }
+                            (earlier + listOfNotNull(conversation.takeIf { archived })).joinToString(",")
                         }
                         MockResponse().setBody("""{"sessions":[$rows],"nextCursor":null}""")
                     }
@@ -193,6 +195,17 @@ class ArchivedConversationTest {
     }
 
     @Test
+    @Config(qualifiers = "w360dp-h800dp-xhdpi")
+    fun aRefusalFarDownALongArchiveStillBringsTheReasonIntoView() {
+        earlierArchived = 11
+        restoreRefusal = "worktree_identity_mismatch"
+        openArchive()
+        composeRule.onNodeWithTag("archived-restore-s-pm").performScrollTo().performClick()
+        awaitText("작업 폴더가 다른 것으로 바뀌어서 되돌릴 수 없어요.")
+        composeRule.onNode(hasText("작업 폴더가 다른 것으로 바뀌어서 되돌릴 수 없어요.", substring = true)).assertIsDisplayed()
+    }
+
+    @Test
     fun anArchivedConversationLeavesTheListOnlyAfterTheServerAccepts() {
         restoreRefusal = "worktree_identity_mismatch"
         openArchive()
@@ -201,7 +214,7 @@ class ArchivedConversationTest {
         composeRule.onNodeWithTag("archived-open-s-pm").assertExists()
         restoreRefusal = "worktree_retiring"
         composeRule.onNodeWithTag("archived-restore-s-pm").performScrollTo().performClick()
-        awaitText("server says worktree_retiring")
+        awaitText("처리하지 못했습니다 (worktree_retiring)")
         composeRule.onNodeWithTag("archived-open-s-pm").assertExists()
         restoreRefusal = null
         composeRule.onNodeWithTag("archived-restore-s-pm").performScrollTo().performClick()
