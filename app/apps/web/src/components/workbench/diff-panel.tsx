@@ -211,7 +211,7 @@ export function DiffPanel({ sessionId }: { sessionId: string }) {
     () => visibleFiles(files, shown, (f) => anchors.byFile.has(f)),
     [files, shown, anchors],
   );
-  const keys = cardKeys(drawn);
+  const keys = useMemo(() => cardKeys(files), [files]);
   const body = useRef<HTMLDivElement>(null);
   const [reveal, setReveal] = useState<string | null>(null);
   const show = useCallback(
@@ -412,9 +412,9 @@ export function DiffPanel({ sessionId }: { sessionId: string }) {
           </EmptyState>
         ) : (
           <div className="space-y-3 p-2">
-            {drawn.map((f, i) => (
+            {drawn.map((f) => (
               <FilePatch
-                key={keys[i]}
+                key={keys.get(f)}
                 sessionId={sessionId}
                 scopeKey={scopeKey}
                 file={f}

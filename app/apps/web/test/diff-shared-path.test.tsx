@@ -6,6 +6,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { DiffPanel } from "@/components/workbench/diff-panel";
 import type { CodeDenClient } from "@/lib/api/client";
 import { createMockClient } from "@/lib/api/mock";
+import { cardKeys } from "@/lib/diff-limits";
 import { useDiffReviewStore } from "@/stores/diff-review";
 import { renderWithClient } from "./utils";
 
@@ -36,6 +37,11 @@ const first = file("@@ -1,3 +1,4 @@\n one\n two\n three\n+  return 0;\n");
 const later = file("@@ -40,1 +40,2 @@\n forty\n+  return 0;\n");
 
 afterEach(() => useDiffReviewStore.setState({ comments: {}, sending: {} }));
+
+it("keys every entry apart, over the whole list", () => {
+  const files = [first, later, { ...first, path: "b.ts" }];
+  expect([...cardKeys(files).values()]).toEqual(["0:a.ts", "1:a.ts", "0:b.ts"]);
+});
 
 it("sends a comment with the line of the entry it was written on", async () => {
   const sendMessage = vi.fn(async (..._args: Parameters<CodeDenClient["sendMessage"]>) => {});

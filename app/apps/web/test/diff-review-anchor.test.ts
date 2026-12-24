@@ -3,6 +3,7 @@ import {
   anchorComments,
   captureRange,
   diffScopeKey,
+  fileEntry,
   parsePatchRows,
   relocateRange,
   scopeFromKey,
@@ -100,6 +101,31 @@ describe("anchorComments", () => {
       ]);
       expect(anchors.outdated).toEqual([]);
     }
+  });
+});
+
+describe("a comment on a path the diff holds more than once", () => {
+  const entry = (line: number) => ({ path: "a.ts", patch: `@@ -${line} +${line} @@\n+same\n` });
+  const written = (files: ReturnType<typeof entry>[], at: number) => {
+    const file = files[at] as ReturnType<typeof entry>;
+    const range = captureRange(file.patch, { start: 1, side: "additions", end: 1 });
+    return { id: "c", path: "a.ts", ...range, entry: fileEntry(files, file) };
+  };
+
+  it("stays on the second of two identical entries", () => {
+    const files = [entry(1), entry(1)];
+    const anchors = anchorComments([written(files, 1)], files);
+    expect(anchors.byFile.has(files[0] as object)).toBe(false);
+    expect(anchors.byFile.get(files[1] as object)?.[0]?.metadata).toEqual(["c"]);
+  });
+
+  it.each([
+    ["two other entries are left", [entry(40), entry(60)]],
+    ["one other entry is left", [entry(40)]],
+  ])("is outdated, not moved, when its entry is gone and %s", (_, left) => {
+    const anchors = anchorComments([written([entry(1), entry(40)], 0)], left);
+    expect(anchors.outdated).toEqual(["c"]);
+    expect(anchors.ranges.size).toBe(0);
   });
 });
 
