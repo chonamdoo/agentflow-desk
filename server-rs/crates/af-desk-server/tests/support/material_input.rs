@@ -1,9 +1,9 @@
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::Duration;
 
 use af_desk_db::rusqlite::params;
+use af_desk_server::git_env::git_std_command;
 use af_desk_server::providers::{SupportedProvider, read_only_supported};
 use hyper::{Method, StatusCode};
 use serde_json::{Value, json};
@@ -108,7 +108,7 @@ struct Bed {
 }
 
 fn git(dir: &Path, args: &[&str]) {
-    let output = Command::new("git")
+    let output = git_std_command()
         .args([
             "-c",
             "user.name=Fixture",
