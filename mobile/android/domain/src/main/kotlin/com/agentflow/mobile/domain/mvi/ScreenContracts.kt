@@ -227,7 +227,7 @@ data class HomeChatMessage(
 )
 
 val List<HomeChatMessage>.lastBeforeWaiting: HomeChatMessage?
-    get() = lastOrNull { it.delivery != MessageDelivery.QUEUED && it.delivery != MessageDelivery.HELD }
+    get() = lastOrNull { it.delivery == MessageDelivery.SENT }
 
 @Immutable
 data class BriefingUiState(

@@ -3017,7 +3017,16 @@ class ProjectSessionViewModel internal constructor(
         }.onFailure { error ->
             if (error is CancellationException) throw error
             if (error is ConversationUnavailableException) {
-                mutableState.value = mutableState.value.copy(isLoading = false, isUnavailable = true, errorMessage = null)
+                cancelSubagentStopJobs()
+                mutableState.value = mutableState.value.copy(
+                    isLoading = false,
+                    isUnavailable = true,
+                    errorMessage = null,
+                    isConnectionLost = false,
+                    liveProgressLabel = null,
+                    turnStartedAtEpochMs = null,
+                    subagents = subagentCoordinator.clearAllControlIds(),
+                )
                 return LoadOutcome.FAILED
             }
             val offlineError = error is IOException || HomeBriefingHelpers.isConnectivityError(error.message)
@@ -3030,16 +3039,22 @@ class ProjectSessionViewModel internal constructor(
             if (error is UnauthorizedSessionException) {
                 hostRepository?.activeProfile?.value?.let { sessionExpiry?.expire(it) }
             }
+            val stillUnavailable = mutableState.value.isUnavailable &&
+                !offlineError && error !is UnauthorizedSessionException
             if (!suppressFailureUi || mutableState.value.messages.isEmpty()) {
                 mutableState.value = mutableState.value.copy(
                     isLoading = false,
+                    isUnavailable = false,
                     errorMessage = error.message ?: "대화를 불러오지 못했습니다",
                     isConnectionLost = offlineError,
                     subagents = clearedSubagents,
                 )
-            } else if (mutableState.value.isLoading || offlineError || clearedSubagents != mutableState.value.subagents) {
+            } else if (mutableState.value.isLoading || offlineError || stillUnavailable != mutableState.value.isUnavailable ||
+                clearedSubagents != mutableState.value.subagents
+            ) {
                 mutableState.value = mutableState.value.copy(
                     isLoading = false,
+                    isUnavailable = stillUnavailable,
                     isConnectionLost = offlineError || mutableState.value.isConnectionLost,
                     subagents = clearedSubagents,
                 )

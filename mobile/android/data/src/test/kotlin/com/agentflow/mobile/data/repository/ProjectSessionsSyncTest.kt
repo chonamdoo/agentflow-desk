@@ -26,9 +26,11 @@ import com.agentflow.mobile.core.network.di.NetworkModule
 import com.agentflow.mobile.data.mapper.DeskMappers
 import com.agentflow.mobile.domain.repository.HostConnectionRepository
 import com.agentflow.mobile.domain.repository.RecentSessionLogin
+import com.agentflow.mobile.domain.repository.UnauthorizedSessionException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
+import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -209,6 +211,18 @@ class ProjectSessionsSyncTest {
         val readonlyResult = readonlyRepo.sendMessage("sess-1", "test")
         assertTrue(readonlyResult.isFailure)
         assertFalse(readonlyResult.exceptionOrNull()?.message.isNullOrBlank())
+    }
+
+    @Test
+    fun aRevokedDeviceAnswerOnAConversationReadIsReportedAsAuthLoss() = runTest {
+        for (code in listOf("token_revoked", "unauthorized", "sign_in_required", "TOKEN_REVOKED")) {
+            val api = object : StubApiService() {
+                override suspend fun getSessionDetail(sessionId: String): Response<SessionDetailResponseDto> =
+                    Response.error(403, """{"error":{"code":"$code","message":"denied"}}""".toResponseBody(null))
+            }
+            val error = ProjectSessionRepositoryImpl(FakeHostRepo("mobile:standard"), api).loadSession("s").exceptionOrNull()
+            assertTrue(code, error is UnauthorizedSessionException)
+        }
     }
 
     @Test
