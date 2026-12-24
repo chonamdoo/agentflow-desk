@@ -452,7 +452,7 @@ async fn n03_r2_boot_reconcile_voids_approvals_trigger_pause_quiet_hours_deep_dr
     write_fake_cli(
         &fake_cli,
         &format!(
-            "#!/bin/sh\n\
+            "#!/bin/sh\nif [ -p /dev/stdin ]; then case \" $* \" in *--input-format*) ;; \" -p \"*) shift; set -- -p \"$(cat)\" \"$@\" ;; *\" exec \"*\" - \") afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$(cat)\" ;; esac; fi\n\
              set -eu\n\
              printf '%s\\n' \"$@\" >> \"{}\"\n\
              if printf '%s' \"$*\" | grep -q '<rewritten_prompt>'; then\n\

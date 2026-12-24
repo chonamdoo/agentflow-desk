@@ -276,7 +276,6 @@ fn legacy_readonly_subagent_invocation(
 
     let mut args = vec![
         "-p".to_string(),
-        frame_prompt(prompt, prefixed_role, handoff),
         "--output-format".to_string(),
         "json".to_string(),
     ];
@@ -295,8 +294,11 @@ fn legacy_readonly_subagent_invocation(
         }
         (_, ToolProfile::WriteWorker) => {}
     }
+    args.push("--".to_string());
+    args.push(frame_prompt(prompt, prefixed_role, handoff));
 
     crate::providers::ProcessSpec {
+        input: None,
         args,
         env: BTreeMap::new(),
         env_remove: Vec::new(),
@@ -3006,12 +3008,14 @@ pub fn try_build_bot_pass_invocation(
         })?;
         return Ok(match transport {
             TurnTransport::OneShotCli { spawn, .. } => CliInvocation {
+                input: spawn.input,
                 args: spawn.args,
                 env: spawn.env,
                 env_remove: spawn.env_remove,
                 acp_turn: None,
             },
             TurnTransport::AcpSession { spawn, plan } => CliInvocation {
+                input: spawn.input,
                 args: spawn.args,
                 env: spawn.env,
                 env_remove: spawn.env_remove,
@@ -3030,6 +3034,7 @@ pub fn try_build_bot_pass_invocation(
             effective_profile,
         );
         return Ok(CliInvocation {
+            input: spawn.input,
             args: spawn.args,
             env: spawn.env,
             env_remove: spawn.env_remove,
@@ -9522,8 +9527,12 @@ mod tests {
                 "-c",
                 "skills.bundled.enabled=false",
                 "--",
-                "[Role & Workspace Context]\nrole instructions\n\n[User Message]\naudit ledger",
+                "-",
             ]
+        );
+        assert_eq!(
+            codex.input.as_deref(),
+            Some("[Role & Workspace Context]\nrole instructions\n\n[User Message]\naudit ledger")
         );
         assert_eq!(
             codex
@@ -9547,7 +9556,6 @@ mod tests {
             claude.args,
             vec![
                 "-p",
-                "audit ledger",
                 "--output-format",
                 "stream-json",
                 "--verbose",
@@ -9566,6 +9574,7 @@ mod tests {
                 "--no-session-persistence",
             ]
         );
+        assert_eq!(claude.input.as_deref(), Some("audit ledger"));
         assert_eq!(
             claude
                 .args
@@ -9810,12 +9819,7 @@ mod tests {
                         .find(|w| w[0] == "--append-system-prompt")
                         .map(|w| w[1].clone())
                         .expect("append system prompt");
-                    let user = spawn
-                        .args
-                        .windows(2)
-                        .find(|w| w[0] == "-p")
-                        .map(|w| w[1].clone())
-                        .expect("user prompt");
+                    let user = spawn.input.clone().expect("user prompt");
                     (sys, user)
                 }
                 other => panic!("expected OneShotCli for Claude, got {other:?}"),
@@ -11683,10 +11687,16 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
                 None,
                 ToolProfile::NoTools,
             );
-            let joined = inv
-                .acp_turn
-                .as_ref()
-                .map_or_else(|| inv.args.join(" "), |plan| plan.prompt.clone());
+            let joined = inv.acp_turn.as_ref().map_or_else(
+                || {
+                    format!(
+                        "{} {}",
+                        inv.args.join(" "),
+                        inv.input.as_deref().unwrap_or_default()
+                    )
+                },
+                |plan| plan.prompt.clone(),
+            );
             assert!(
                 joined.contains("<subagent_handback>"),
                 "{harness} missing handback instructions: {joined}"
@@ -12655,6 +12665,7 @@ done
             test_exec_env: None,
         };
         let spawn = ProcessSpec {
+            input: None,
             args: Vec::new(),
             env: BTreeMap::new(),
             env_remove: Vec::new(),
@@ -12951,6 +12962,7 @@ printf '%s\n' '{{"type":"assistant","text":"early"}}'
                  set -eu\n\
                  last=\"\"\n\
                  for a in \"$@\"; do last=\"$a\"; done\n\
+                 [ \"$last\" != - ] || last=$(cat)\n\
                  case \"$last\" in\n\
                    *\"BLOCK_HEAD\"*)\n\
                      printf 'call:BLOCK_HEAD\\n' >> \"{}\"\n\
@@ -13203,6 +13215,7 @@ printf '%s\n' '{{"type":"assistant","text":"early"}}'
                  set -eu\n\
                  last=\"\"\n\
                  for a in \"$@\"; do last=\"$a\"; done\n\
+                 [ \"$last\" != - ] || last=$(cat)\n\
                  case \"$last\" in\n\
                    *\"NEXT_OK\"*)\n\
                      printf 'call:NEXT\\n' >> \"{}\"\n\

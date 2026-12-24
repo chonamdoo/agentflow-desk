@@ -236,6 +236,10 @@ fn assert_git_clean(repo_dir: &Path) {
 async fn real_server_pm_claude_runs_readonly_outside_checkout_with_repo_instructions_and_add_dir() {
     let script = r#"#!/usr/bin/env python3
 import json, os, sys
+if sys.argv[-1] == "-":
+    sys.argv[-1] = sys.stdin.read()
+elif "-p" in sys.argv and "--input-format" not in sys.argv:
+    sys.argv.insert(sys.argv.index("-p") + 1, sys.stdin.read())
 log_dir = "__LOG_DIR__"
 count_file = os.path.join(log_dir, "count")
 idx = 1
@@ -396,6 +400,10 @@ print(json.dumps({"type": "result", "subtype": "success", "session_id": "claude-
 async fn real_server_pm_codex_runs_readonly_outside_checkout_across_fresh_and_resume() {
     let script = r#"#!/usr/bin/env python3
 import json, os, sys
+if sys.argv[-1] == "-":
+    sys.argv[-1] = sys.stdin.read()
+elif "-p" in sys.argv and "--input-format" not in sys.argv:
+    sys.argv.insert(sys.argv.index("-p") + 1, sys.stdin.read())
 log_dir = "__LOG_DIR__"
 count_file = os.path.join(log_dir, "count")
 idx = 1
@@ -517,6 +525,10 @@ print(json.dumps({"type": "item.completed", "item": {"type": "agent_message", "t
 async fn real_server_pm_agy_fails_closed_at_launch_without_spawning() {
     let script = r#"#!/usr/bin/env python3
 import json, os, sys
+if sys.argv[-1] == "-":
+    sys.argv[-1] = sys.stdin.read()
+elif "-p" in sys.argv and "--input-format" not in sys.argv:
+    sys.argv.insert(sys.argv.index("-p") + 1, sys.stdin.read())
 
 log_dir = "__LOG_DIR__"
 count_path = os.path.join(log_dir, "invocations.txt")
@@ -641,6 +653,10 @@ sys.exit(1)
 async fn real_server_pm_ignores_worktree_path_and_project_subdir_cwd_bypass() {
     let script = r#"#!/usr/bin/env python3
 import json, os, sys
+if sys.argv[-1] == "-":
+    sys.argv[-1] = sys.stdin.read()
+elif "-p" in sys.argv and "--input-format" not in sys.argv:
+    sys.argv.insert(sys.argv.index("-p") + 1, sys.stdin.read())
 log_dir = "__LOG_DIR__"
 count_file = os.path.join(log_dir, "count")
 idx = 1
@@ -833,6 +849,10 @@ else:
 async fn real_server_pm_bot_mention_keeps_leader_cwd_with_project_read_dir_and_instructions() {
     let script = r#"#!/usr/bin/env python3
 import json, os, sys
+if sys.argv[-1] == "-":
+    sys.argv[-1] = sys.stdin.read()
+elif "-p" in sys.argv and "--input-format" not in sys.argv:
+    sys.argv.insert(sys.argv.index("-p") + 1, sys.stdin.read())
 log_dir = "__LOG_DIR__"
 count_file = os.path.join(log_dir, "count")
 idx = 1
@@ -1010,6 +1030,10 @@ async fn real_server_worker_worktree_subdir_bot_mention_does_not_stage_repo_root
  {
     let script = r#"#!/usr/bin/env python3
 import json, os, sys
+if sys.argv[-1] == "-":
+    sys.argv[-1] = sys.stdin.read()
+elif "-p" in sys.argv and "--input-format" not in sys.argv:
+    sys.argv.insert(sys.argv.index("-p") + 1, sys.stdin.read())
 log_dir = "__LOG_DIR__"
 count_file = os.path.join(log_dir, "count")
 idx = 1

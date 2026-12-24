@@ -525,6 +525,7 @@ done
     let f = Fixture::open_with_discovery(root, false).await;
     let script = f.root.join("fake-cli.sh");
     fs::write(&script,r#"#!/bin/sh
+if [ -p /dev/stdin ]; then case " $* " in *--input-format*) ;; " -p "*) shift; set -- -p "$(cat)" "$@" ;; *" exec "*" - ") afn=$#; for afa in "$@"; do shift; afn=$((afn - 1)); [ "$afn" -eq 0 ] || set -- "$@" "$afa"; done; set -- "$@" "$(cat)" ;; esac; fi
 case " $* " in
     *" --sandbox read-only "*) ;;
     *) exit 12 ;;

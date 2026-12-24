@@ -377,15 +377,25 @@ pub fn build_headless_worker_argv_with_policy(
         cwd: Some(worktree),
     };
     let transport = provider.try_launch(&request).map_err(|_| "unsupported")?;
-    let mut provider_args = match transport {
-        TurnTransport::OneShotCli { spawn, .. } => spawn.args,
+    let spawn = match transport {
+        TurnTransport::OneShotCli { spawn, .. } => spawn,
         TurnTransport::AcpSession { .. } => return Err("unsupported"),
     };
+    let (mut provider_args, input) = (spawn.args, spawn.input);
     match provider {
         SupportedProvider::Claude => {
+            let text_pos = provider_args
+                .iter()
+                .position(|arg| arg == "-p")
+                .map_or(0, |index| index + 1);
+            provider_args.splice(text_pos..text_pos, input);
             provider_args.extend(exec_args.iter().cloned());
         }
         SupportedProvider::Codex => {
+            if let Some(text) = input {
+                provider_args.pop();
+                provider_args.push(text);
+            }
             let exec_pos = provider_args
                 .iter()
                 .position(|arg| arg == "exec")

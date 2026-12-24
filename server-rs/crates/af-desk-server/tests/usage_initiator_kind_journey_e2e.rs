@@ -246,6 +246,7 @@ impl Fixture {
 
 fn write_fake_cli(path: &Path) {
     let script = r#"#!/bin/sh
+if [ -p /dev/stdin ]; then case " $* " in *--input-format*) ;; " -p "*) shift; set -- -p "$(cat)" "$@" ;; *" exec "*" - ") afn=$#; for afa in "$@"; do shift; afn=$((afn - 1)); [ "$afn" -eq 0 ] || set -- "$@" "$afa"; done; set -- "$@" "$(cat)" ;; esac; fi
 set -eu
 case "$*" in
   *--output-format\ stream-json*|*--output-format\ json*)

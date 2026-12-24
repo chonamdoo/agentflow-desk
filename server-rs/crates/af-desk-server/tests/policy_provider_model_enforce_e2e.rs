@@ -211,6 +211,7 @@ fn write_executable(path: &Path, body: &str) {
 }
 
 const DEFAULT_FAKE_SCRIPT: &str = r#"#!/bin/sh
+if [ -p /dev/stdin ]; then case " $* " in *--input-format*) ;; " -p "*) shift; set -- -p "$(cat)" "$@" ;; *" exec "*" - ") afn=$#; for afa in "$@"; do shift; afn=$((afn - 1)); [ "$afn" -eq 0 ] || set -- "$@" "$afa"; done; set -- "$@" "$(cat)" ;; esac; fi
 printf '%s\n' "$(printf '%s ' "$@" | tr '\n' ' ')" >> "__LOG__"
 case "$*" in
   *"--model unsupported-codex-model"*|*"-m unsupported-codex-model"*)
@@ -661,6 +662,7 @@ async fn p3_p4_p5_enforces_disabled_allowlist_default_model_no_fallback_and_owne
 }
 
 const FAILOVER_FAKE_SCRIPT: &str = r#"#!/bin/sh
+if [ -p /dev/stdin ]; then case " $* " in *--input-format*) ;; " -p "*) shift; set -- -p "$(cat)" "$@" ;; *" exec "*" - ") afn=$#; for afa in "$@"; do shift; afn=$((afn - 1)); [ "$afn" -eq 0 ] || set -- "$@" "$afa"; done; set -- "$@" "$(cat)" ;; esac; fi
 printf 'dir=%s args=%s\n' "${CLAUDE_CONFIG_DIR:-default}" "$(printf '%s ' "$@" | tr '\n' ' ')" >> "__LOG__"
 case "${CLAUDE_CONFIG_DIR:-}" in
   *acc-m8-primary*)

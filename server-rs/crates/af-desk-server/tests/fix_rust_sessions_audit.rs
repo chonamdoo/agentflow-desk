@@ -1387,6 +1387,7 @@ async fn p1_4_floating_session_account_switch_does_not_reuse_old_resume_token() 
     let fake_claude = root.join("fake-claude.sh");
     let script = format!(
         r#"#!/bin/sh
+if [ -p /dev/stdin ]; then case " $* " in *--input-format*) ;; " -p "*) shift; set -- -p "$(cat)" "$@" ;; *" exec "*" - ") afn=$#; for afa in "$@"; do shift; afn=$((afn - 1)); [ "$afn" -eq 0 ] || set -- "$@" "$afa"; done; set -- "$@" "$(cat)" ;; esac; fi
 set -eu
 CALLS_DIR="{}"
 N=$(ls "$CALLS_DIR" 2>/dev/null | grep -c '^call-[0-9]\+\.args$' || true)
@@ -1530,6 +1531,7 @@ async fn p2_3_handoff_caps_giant_assistant_and_preserves_latest_user_and_prior_t
     let fake_claude = root.join("fake-claude-handoff.sh");
     let script = format!(
         r#"#!/bin/sh
+if [ -p /dev/stdin ]; then case " $* " in *--input-format*) ;; " -p "*) shift; set -- -p "$(cat)" "$@" ;; *" exec "*" - ") afn=$#; for afa in "$@"; do shift; afn=$((afn - 1)); [ "$afn" -eq 0 ] || set -- "$@" "$afa"; done; set -- "$@" "$(cat)" ;; esac; fi
 set -eu
 CALLS_DIR="{}"
 N=$(ls "$CALLS_DIR" 2>/dev/null | grep -c '^call-[0-9]\+\.args$' || true)
@@ -2798,6 +2800,7 @@ async fn manual_removal_error_precedence_and_safety_gates() {
 }
 
 const FAKE_BOT_CLI: &str = r#"#!/bin/sh
+if [ -p /dev/stdin ]; then case " $* " in *--input-format*) ;; " -p "*) shift; set -- -p "$(cat)" "$@" ;; *" exec "*" - ") afn=$#; for afa in "$@"; do shift; afn=$((afn - 1)); [ "$afn" -eq 0 ] || set -- "$@" "$afa"; done; set -- "$@" "$(cat)" ;; esac; fi
 here=$(dirname "$0")
 case "$1" in
   --version | app-server)

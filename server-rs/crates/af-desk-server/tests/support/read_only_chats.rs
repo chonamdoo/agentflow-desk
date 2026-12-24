@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use super::{DerivedHarness, TEST_TOKEN, init_git_repo};
 
 const CLI_THAT_ANSWERS_WITH_ITS_PERMISSION: &str = r#"#!/bin/sh
+if [ -p /dev/stdin ]; then case " $* " in *--input-format*) ;; " -p "*) shift; set -- -p "$(cat)" "$@" ;; *" exec "*" - ") afn=$#; for afa in "$@"; do shift; afn=$((afn - 1)); [ "$afn" -eq 0 ] || set -- "$@" "$afa"; done; set -- "$@" "$(cat)" ;; esac; fi
 PATH=/usr/bin:/bin
 name=$(basename "$0")
 case "${1:-}" in

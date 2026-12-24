@@ -113,6 +113,7 @@ impl Harness {
     fn install_provider(&self, bin_dir: &Path, provider: SupportedProvider) {
         let bin_path = bin_dir.join(provider.descriptor().binary_name);
         let script = r#"#!/bin/sh
+if [ -p /dev/stdin ]; then case " $* " in *--input-format*) ;; " -p "*) shift; set -- -p "$(cat)" "$@" ;; *" exec "*" - ") afn=$#; for afa in "$@"; do shift; afn=$((afn - 1)); [ "$afn" -eq 0 ] || set -- "$@" "$afa"; done; set -- "$@" "$(cat)" ;; esac; fi
 set -eu
 if [ "${1:-}" = "exec" ] || [ "${2:-}" = "exec" ]; then
   printf '%s\n' '{"type":"thread.started","thread_id":"codex-th-1"}'

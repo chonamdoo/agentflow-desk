@@ -59,11 +59,11 @@ fn fake_cli_script(provider: &str, calls_dir: &Path) -> String {
         format!("n=$(ls \"{dir}\" | wc -l | tr -d ' ')\nn=$((n+1))\ncall=\"{dir}/call-$n.txt\"\n");
     match provider {
         "claude" => format!(
-            "#!/bin/sh\n{next_call}printf '%s\\n' \"$@\" > \"$call\"\n\
+            "#!/bin/sh\nif [ -p /dev/stdin ]; then case \" $* \" in *--input-format*) ;; \" -p \"*) shift; set -- -p \"$(cat)\" \"$@\" ;; *\" exec \"*\" - \") afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$(cat)\" ;; esac; fi\n{next_call}printf '%s\\n' \"$@\" > \"$call\"\n\
              echo '{{\"type\":\"result\",\"subtype\":\"success\",\"session_id\":\"cl-1\",\"result\":\"done\"}}'\n"
         ),
         "codex" => format!(
-            "#!/bin/sh\n{next_call}printf '%s\\n' \"$@\" > \"$call\"\n\
+            "#!/bin/sh\nif [ -p /dev/stdin ]; then case \" $* \" in *--input-format*) ;; \" -p \"*) shift; set -- -p \"$(cat)\" \"$@\" ;; *\" exec \"*\" - \") afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$(cat)\" ;; esac; fi\n{next_call}printf '%s\\n' \"$@\" > \"$call\"\n\
              echo '{{\"type\":\"thread.started\",\"thread_id\":\"cx-1\"}}'\n\
              echo '{{\"type\":\"item.completed\",\"item\":{{\"id\":\"m1\",\"type\":\"agent_message\",\"text\":\"done\"}}}}'\n"
         ),
@@ -1137,7 +1137,7 @@ async fn stale_resume_reseed_recovers_current_response_style_without_old_tone_or
     let fake_cli = root.join("fake-codex-reseed");
     let dir = calls_dir.display();
     let script = format!(
-        "#!/bin/sh\n\
+        "#!/bin/sh\nif [ -p /dev/stdin ]; then case \" $* \" in *--input-format*) ;; \" -p \"*) shift; set -- -p \"$(cat)\" \"$@\" ;; *\" exec \"*\" - \") afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$(cat)\" ;; esac; fi\n\
          n=$(ls \"{dir}\" | wc -l | tr -d ' ')\n\
          n=$((n+1))\n\
          call=\"{dir}/call-$n.txt\"\n\
@@ -1693,7 +1693,7 @@ async fn readonly_non_owner_revoked_and_invalid_tone_mutations_produce_zero_side
 fn fake_deep_drill_claude_script(calls_dir: &Path) -> String {
     let dir = calls_dir.display();
     format!(
-        "#!/bin/sh\n\
+        "#!/bin/sh\nif [ -p /dev/stdin ]; then case \" $* \" in *--input-format*) ;; \" -p \"*) shift; set -- -p \"$(cat)\" \"$@\" ;; *\" exec \"*\" - \") afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$(cat)\" ;; esac; fi\n\
          n=$(ls \"{dir}\" | wc -l | tr -d ' ')\n\
          n=$((n+1))\n\
          call=\"{dir}/call-$n.txt\"\n\

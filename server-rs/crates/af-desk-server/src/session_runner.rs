@@ -291,6 +291,7 @@ impl InvocationTrace {
 /// Built CLI arguments and extra environment variables for a provider turn invocation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CliInvocation {
+    pub input: Option<String>,
     pub args: Vec<String>,
     pub env: BTreeMap<String, String>,
     pub env_remove: Vec<String>,
@@ -1737,12 +1738,14 @@ pub fn try_build_cli_turn_invocation(
     })?;
     Ok(match transport {
         TurnTransport::OneShotCli { spawn, .. } => CliInvocation {
+            input: spawn.input,
             args: spawn.args,
             env: spawn.env,
             env_remove: spawn.env_remove,
             acp_turn: None,
         },
         TurnTransport::AcpSession { spawn, plan } => CliInvocation {
+            input: spawn.input,
             args: spawn.args,
             env: spawn.env,
             env_remove: spawn.env_remove,
@@ -6056,6 +6059,7 @@ mod file_stream_tests {
             (r#"{"type":"result","text":"nonzero exit"}"#, "17", None),
         ] {
             let spawn = crate::providers::ProcessSpec {
+                input: None,
                 args: [
                     "-c",
                     r#"printf '%s\n' "$1"; exit "$2""#,
@@ -12850,7 +12854,12 @@ mod tests {
     fn invocation_prompts(invocation: &CliInvocation) -> Vec<String> {
         match invocation.acp_turn.as_ref() {
             Some(plan) => vec![plan.prompt.clone()],
-            None => invocation.args.clone(),
+            None => invocation
+                .args
+                .iter()
+                .chain(invocation.input.iter())
+                .cloned()
+                .collect(),
         }
     }
 
@@ -13055,10 +13064,11 @@ mod tests {
                     "read-only",
                     "-c",
                     "approval_policy=\"never\"",
-                    "ship",
+                    "-",
                 ],
             )
         );
+        assert_eq!(codex_future_effort.input.as_deref(), Some("ship"));
 
         let codex_unsafe_effort = build_cli_invocation(
             "codex",
@@ -13080,10 +13090,11 @@ mod tests {
                     "read-only",
                     "-c",
                     "approval_policy=\"never\"",
-                    "ship",
+                    "-",
                 ],
             )
         );
+        assert_eq!(codex_unsafe_effort.input.as_deref(), Some("ship"));
     }
 
     #[test]
@@ -13138,10 +13149,11 @@ mod tests {
                     "read-only",
                     "-c",
                     "approval_policy=\"never\"",
-                    "fix",
+                    "-",
                 ],
             )
         );
+        assert_eq!(codex_default_effort.input.as_deref(), Some("fix"));
 
         let codex_explicit = build_cli_invocation(
             "codex",
@@ -13165,10 +13177,11 @@ mod tests {
                     "sandbox_mode=\"read-only\"",
                     "-c",
                     "approval_policy=\"never\"",
-                    "ship it",
+                    "-",
                 ],
             )
         );
+        assert_eq!(codex_explicit.input.as_deref(), Some("ship it"));
 
         let codex_ultra = build_cli_invocation(
             "codex",
@@ -13192,10 +13205,11 @@ mod tests {
                     "read-only",
                     "-c",
                     "approval_policy=\"never\"",
-                    "deep task",
+                    "-",
                 ],
             )
         );
+        assert_eq!(codex_ultra.input.as_deref(), Some("deep task"));
     }
 
     #[test]
@@ -13433,9 +13447,13 @@ mod tests {
                     "read-only",
                     "-c",
                     "approval_policy=\"never\"",
-                    expected_prefixed.as_str(),
+                    "-",
                 ],
             )
+        );
+        assert_eq!(
+            codex_fresh.input.as_deref(),
+            Some(expected_prefixed.as_str())
         );
 
         let codex_resume = build_cli_turn_invocation(&CliTurnInvocationInput {
@@ -13462,10 +13480,11 @@ mod tests {
                     "sandbox_mode=\"read-only\"",
                     "-c",
                     "approval_policy=\"never\"",
-                    "후속 질문",
+                    "-",
                 ],
             )
         );
+        assert_eq!(codex_resume.input.as_deref(), Some("후속 질문"));
 
         let agy_fresh = build_cli_turn_invocation(&CliTurnInvocationInput {
             provider: "agy",
@@ -13569,9 +13588,10 @@ mod tests {
                 "read-only",
                 "-c",
                 "approval_policy=\"never\"",
-                "inspect repo",
+                "-",
             ]
         );
+        assert_eq!(codex.input.as_deref(), Some("inspect repo"));
         assert!(!codex.args.iter().any(|arg| arg == "--ephemeral"));
 
         let expected_ask_settings = serde_json::json!({
@@ -16366,7 +16386,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         std::fs::write(
             &cli,
             format!(
-                "#!/bin/sh\nset -eu\nfor a in \"$@\"; do printf '%s\\n' \"$a\" >> \"{}\"; done\nprintf '%s\\n' '{{\"type\":\"result\",\"result\":\"ok\"}}'\n",
+                "#!/bin/sh\nif [ -p /dev/stdin ]; then case \" $* \" in *--input-format*) ;; \" -p \"*) shift; set -- -p \"$(cat)\" \"$@\" ;; *\" exec \"*\" - \") afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$(cat)\" ;; esac; fi\nset -eu\nfor a in \"$@\"; do printf '%s\\n' \"$a\" >> \"{}\"; done\nprintf '%s\\n' '{{\"type\":\"result\",\"result\":\"ok\"}}'\n",
                 argv_log.display()
             ),
         )
@@ -16958,7 +16978,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                 .any(|w| w == ["-c", "approval_policy=\"never\""])
         );
         assert!(!codex_auto.args.iter().any(|a| a == "--full-auto"));
-        assert_eq!(codex_auto.args.last().map(String::as_str), Some("edit"));
+        assert_eq!(codex_auto.input.as_deref(), Some("edit"));
 
         let codex_full = build_cli_turn_invocation(&CliTurnInvocationInput {
             provider: "codex",
@@ -16978,7 +16998,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                 .iter()
                 .any(|a| a == "--dangerously-bypass-approvals-and-sandbox")
         );
-        assert_eq!(codex_full.args.last().map(String::as_str), Some("edit"));
+        assert_eq!(codex_full.input.as_deref(), Some("edit"));
 
         let agy_full = build_cli_turn_invocation(&CliTurnInvocationInput {
             provider: "agy",
@@ -17115,8 +17135,8 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         });
         assert!(
             codex_inv
-                .args
-                .last()
+                .input
+                .as_deref()
                 .expect("prompt")
                 .contains("[Project Instructions]\nKeep changes strictly within project scope.")
         );
@@ -17843,7 +17863,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         let calls_log = dir.join("calls.log");
         let claude_mock = dir.join("fake-claude.sh");
         let v1_script = format!(
-            "#!/bin/sh\n\
+            "#!/bin/sh\nif [ -p /dev/stdin ]; then case \" $* \" in *--input-format*) ;; \" -p \"*) shift; set -- -p \"$(cat)\" \"$@\" ;; *\" exec \"*\" - \") afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$(cat)\" ;; esac; fi\n\
              mode=\"\"\n\
              prev=\"\"\n\
              for arg in \"$@\"; do\n\
@@ -17939,7 +17959,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         );
 
         let v2_script = format!(
-            "#!/bin/sh\n\
+            "#!/bin/sh\nif [ -p /dev/stdin ]; then case \" $* \" in *--input-format*) ;; \" -p \"*) shift; set -- -p \"$(cat)\" \"$@\" ;; *\" exec \"*\" - \") afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$(cat)\" ;; esac; fi\n\
              mode=\"\"\n\
              prev=\"\"\n\
              for arg in \"$@\"; do\n\
@@ -18025,7 +18045,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             let calls_log = dir.join("calls.log");
             let claude_mock = dir.join("fake-claude.sh");
             let script = format!(
-                "#!/bin/sh\n\
+                "#!/bin/sh\nif [ -p /dev/stdin ]; then case \" $* \" in *--input-format*) ;; \" -p \"*) shift; set -- -p \"$(cat)\" \"$@\" ;; *\" exec \"*\" - \") afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$(cat)\" ;; esac; fi\n\
                  mode=\"\"\n\
                  prev=\"\"\n\
                  for arg in \"$@\"; do\n\
@@ -20021,7 +20041,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         let argv_log = dir.join("argv.log");
         let cli = dir.join("fake-claude");
         let script = format!(
-            "#!/bin/sh\nfor arg in \"$@\"; do printf '%s\\n' \"$arg\" >> \"{}\"; done\nprintf '%s\\n' '---' >> \"{}\"\nprintf '%s\\n' '{{\"type\":\"result\",\"subtype\":\"success\",\"session_id\":\"cl-think-1\",\"result\":\"2x2 analysis\"}}'\n",
+            "#!/bin/sh\nif [ -p /dev/stdin ]; then case \" $* \" in *--input-format*) ;; \" -p \"*) shift; set -- -p \"$(cat)\" \"$@\" ;; *\" exec \"*\" - \") afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$(cat)\" ;; esac; fi\nfor arg in \"$@\"; do printf '%s\\n' \"$arg\" >> \"{}\"; done\nprintf '%s\\n' '---' >> \"{}\"\nprintf '%s\\n' '{{\"type\":\"result\",\"subtype\":\"success\",\"session_id\":\"cl-think-1\",\"result\":\"2x2 analysis\"}}'\n",
             argv_log.display(),
             argv_log.display()
         );
@@ -20180,7 +20200,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         let argv_log = dir.join("argv.log");
         let cli = dir.join("fake-claude");
         let script = format!(
-            "#!/bin/sh\nfor arg in \"$@\"; do printf '%s\\n' \"$arg\" >> \"{}\"; done\nprintf '%s\\n' '---' >> \"{}\"\nprintf '%s\\n' '{{\"type\":\"result\",\"subtype\":\"success\",\"session_id\":\"cl-think-fo\",\"result\":\"backup ok\"}}'\n",
+            "#!/bin/sh\nif [ -p /dev/stdin ]; then case \" $* \" in *--input-format*) ;; \" -p \"*) shift; set -- -p \"$(cat)\" \"$@\" ;; *\" exec \"*\" - \") afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$(cat)\" ;; esac; fi\nfor arg in \"$@\"; do printf '%s\\n' \"$arg\" >> \"{}\"; done\nprintf '%s\\n' '---' >> \"{}\"\nprintf '%s\\n' '{{\"type\":\"result\",\"subtype\":\"success\",\"session_id\":\"cl-think-fo\",\"result\":\"backup ok\"}}'\n",
             argv_log.display(),
             argv_log.display()
         );
@@ -20405,7 +20425,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         let argv_log = dir.join("codex-argv.log");
         let cli = dir.join("codex");
         let script = format!(
-            "#!/bin/sh\nprintf 'CALL:%s\\n' \"$1:$2:$3\" >> \"{}\"\ncase \"$*\" in\n  *\"resume dead-thread-1\"*)\n    echo 'Error: thread/resume: thread/resume failed: no rollout found for thread id dead-thread-1 (code -32600)' >&2\n    exit 1\n    ;;\n  *\"resume partial-dead-thread\"*)\n    echo '{{\"type\":\"item.completed\",\"item\":{{\"id\":\"msg-p\",\"type\":\"agent_message\",\"text\":\"partial\"}}}}'\n    echo 'Error: thread/resume: thread/resume failed: no rollout found for thread id partial-dead-thread (code -32600)' >&2\n    exit 1\n    ;;\n  *)\n    printf 'PROMPT:%s\\n' \"$*\" | tr '\\n' ' ' >> \"{}\"\n    printf '\\n' >> \"{}\"\n    echo '{{\"type\":\"thread.started\",\"thread_id\":\"fresh-thread-2\"}}'\n    echo '{{\"type\":\"item.completed\",\"item\":{{\"id\":\"msg-1\",\"type\":\"agent_message\",\"text\":\"reseeded ok\"}}}}'\n    echo '{{\"type\":\"turn.completed\",\"usage\":{{\"input_tokens\":10,\"output_tokens\":4}}}}'\n    exit 0\n    ;;\nesac\n",
+            "#!/bin/sh\nif [ -p /dev/stdin ]; then case \" $* \" in *--input-format*) ;; \" -p \"*) shift; set -- -p \"$(cat)\" \"$@\" ;; *\" exec \"*\" - \") afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$(cat)\" ;; esac; fi\nprintf 'CALL:%s\\n' \"$1:$2:$3\" >> \"{}\"\ncase \"$*\" in\n  *\"resume dead-thread-1\"*)\n    echo 'Error: thread/resume: thread/resume failed: no rollout found for thread id dead-thread-1 (code -32600)' >&2\n    exit 1\n    ;;\n  *\"resume partial-dead-thread\"*)\n    echo '{{\"type\":\"item.completed\",\"item\":{{\"id\":\"msg-p\",\"type\":\"agent_message\",\"text\":\"partial\"}}}}'\n    echo 'Error: thread/resume: thread/resume failed: no rollout found for thread id partial-dead-thread (code -32600)' >&2\n    exit 1\n    ;;\n  *)\n    printf 'PROMPT:%s\\n' \"$*\" | tr '\\n' ' ' >> \"{}\"\n    printf '\\n' >> \"{}\"\n    echo '{{\"type\":\"thread.started\",\"thread_id\":\"fresh-thread-2\"}}'\n    echo '{{\"type\":\"item.completed\",\"item\":{{\"id\":\"msg-1\",\"type\":\"agent_message\",\"text\":\"reseeded ok\"}}}}'\n    echo '{{\"type\":\"turn.completed\",\"usage\":{{\"input_tokens\":10,\"output_tokens\":4}}}}'\n    exit 0\n    ;;\nesac\n",
             argv_log.display(),
             argv_log.display(),
             argv_log.display()

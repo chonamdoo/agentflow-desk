@@ -139,6 +139,7 @@ fn write_executable(path: &Path, script: &str) {
 
 fn deep_drill_script() -> &'static str {
     r#"#!/bin/sh
+if [ -p /dev/stdin ]; then case " $* " in *--input-format*) ;; " -p "*) shift; set -- -p "$(cat)" "$@" ;; *" exec "*" - ") afn=$#; for afa in "$@"; do shift; afn=$((afn - 1)); [ "$afn" -eq 0 ] || set -- "$@" "$afa"; done; set -- "$@" "$(cat)" ;; esac; fi
 prompt=""
 for arg in "$@"; do
   prompt="$arg"
@@ -306,7 +307,7 @@ async fn a04_production_execute_bot_turn_waits_for_queue_before_acquiring_semaph
     let order_log = root.join("exec-order.log");
     let fake_cli = root.join("fake-provider.sh");
     let script = format!(
-        "#!/bin/sh\n\
+        "#!/bin/sh\nif [ -p /dev/stdin ]; then case \" $* \" in *--input-format*) ;; \" -p \"*) shift; set -- -p \"$(cat)\" \"$@\" ;; *\" exec \"*\" - \") afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$(cat)\" ;; esac; fi\n\
          prompt=\"\"\n\
          for arg in \"$@\"; do\n\
            prompt=\"$arg\"\n\
@@ -640,7 +641,7 @@ async fn a04_concurrent_prepare_bot_chat_turn_commits_and_executes_in_strict_use
     let order_log = root.join("exec-order.log");
     let fake_cli = root.join("fake-provider.sh");
     let script = format!(
-        "#!/bin/sh\n\
+        "#!/bin/sh\nif [ -p /dev/stdin ]; then case \" $* \" in *--input-format*) ;; \" -p \"*) shift; set -- -p \"$(cat)\" \"$@\" ;; *\" exec \"*\" - \") afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$(cat)\" ;; esac; fi\n\
          prompt=\"\"\n\
          for arg in \"$@\"; do\n\
            prompt=\"$arg\"\n\

@@ -266,7 +266,7 @@ fn assert_instructions_delivered(
         }
         ExpectedInstructionDelivery::FirstTurnPromptOnly => {
             let spec = transport.spawn_spec();
-            let last_arg = spec.args.last().expect("codex prompt arg");
+            let last_arg = spec.input.as_deref().expect("codex prompt input");
             if is_resume {
                 assert!(
                     !last_arg.contains(needle),

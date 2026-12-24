@@ -241,7 +241,7 @@ fn write_fake_provider(provider: &str, script_path: &Path, calls_dir: &Path, mod
     let dir = calls_dir.display();
     let mode_path = mode_file.display();
     let common_head = format!(
-        "#!/bin/sh\n\
+        "#!/bin/sh\nif [ -p /dev/stdin ]; then case \" $* \" in *--input-format*) ;; \" -p \"*) shift; set -- -p \"$(cat)\" \"$@\" ;; *\" exec \"*\" - \") afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$(cat)\" ;; esac; fi\n\
          set -eu\n\
          CALLS_DIR=\"{dir}\"\n\
          MODE_FILE=\"{mode_path}\"\n\

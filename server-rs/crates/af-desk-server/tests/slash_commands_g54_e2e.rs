@@ -212,6 +212,7 @@ fn write_command(root: &Path, name: &str, description: &str, body: &str) {
 fn install_recording_claude(bin_dir: &Path, args_log: &Path) {
     let script = format!(
         r#"#!/bin/sh
+if [ -p /dev/stdin ]; then case " $* " in *--input-format*) ;; " -p "*) shift; set -- -p "$(cat)" "$@" ;; *" exec "*" - ") afn=$#; for afa in "$@"; do shift; afn=$((afn - 1)); [ "$afn" -eq 0 ] || set -- "$@" "$afa"; done; set -- "$@" "$(cat)" ;; esac; fi
 set -eu
 printf '===INVOCATION===\n' >> "{log}"
 for arg in "$@"; do

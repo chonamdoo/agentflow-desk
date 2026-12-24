@@ -38,7 +38,7 @@ fn claude_launch_args(
     prompt: &str,
     instructions: &TurnInstructions,
     resume: Option<&str>,
-) -> Vec<String> {
+) -> (Vec<String>, String) {
     let env = AccountRuntimeEnv::default();
     let transport = ClaudeAdapter.launch(&TurnRequest {
         prompt,
@@ -61,7 +61,7 @@ fn claude_launch_args(
         cwd: None,
     });
     match transport {
-        TurnTransport::OneShotCli { spawn, .. } => spawn.args,
+        TurnTransport::OneShotCli { spawn, .. } => (spawn.args, spawn.input.expect("claude input")),
         other => panic!("expected OneShotCli for Claude, got {other:?}"),
     }
 }
@@ -142,16 +142,14 @@ fn room_role_prompt_is_byte_identical_across_consecutive_hops_and_budget_lives_a
     let inst_hop1 = TurnInstructions::empty().with_section(&role_hop1);
     let inst_hop2 = TurnInstructions::empty().with_section(&role_hop2);
 
-    let args_hop1 = claude_launch_args(&prompt_hop1, &inst_hop1, None);
-    let args_hop2 = claude_launch_args(&prompt_hop2, &inst_hop2, None);
+    let (args_hop1, user1) = claude_launch_args(&prompt_hop1, &inst_hop1, None);
+    let (args_hop2, user2) = claude_launch_args(&prompt_hop2, &inst_hop2, None);
 
     let sys1 = cli_flag_value(&args_hop1, "--append-system-prompt").expect("sys1");
     let sys2 = cli_flag_value(&args_hop2, "--append-system-prompt").expect("sys2");
     assert_eq!(sys1.as_bytes(), sys2.as_bytes());
     assert!(!sys1.contains("remaining hops"));
 
-    let user1 = cli_flag_value(&args_hop1, "-p").expect("user1");
-    let user2 = cli_flag_value(&args_hop2, "-p").expect("user2");
     assert!(
         user1.ends_with("[Room Turn Budget]\nremaining hops: 5"),
         "{user1}"
@@ -307,9 +305,9 @@ async fn resumed_claude_session_keeps_append_system_prompt_byte_identical_when_t
     assert!(!sys3.contains(AUTO_SKILLS_SECTION_HEADER));
     assert!(!sys3.contains("Task kind: code_review"));
 
-    let prompt1 = cli_flag_value(&inv1.args, "-p").expect("prompt1");
-    let prompt2 = cli_flag_value(&inv2.args, "-p").expect("prompt2");
-    let prompt3 = cli_flag_value(&inv3.args, "-p").expect("prompt3");
+    let prompt1 = inv1.input.as_deref().expect("prompt1");
+    let prompt2 = inv2.input.as_deref().expect("prompt2");
+    let prompt3 = inv3.input.as_deref().expect("prompt3");
     assert!(prompt1.contains(AUTO_SKILLS_SECTION_HEADER), "{prompt1}");
     assert!(
         prompt1.contains("code-generation-discipline@sha256:")

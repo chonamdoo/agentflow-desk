@@ -760,17 +760,29 @@ where
             .or_else(|| std::env::current_dir().ok())
             .and_then(|path| std::path::absolute(path).ok());
     }
+    let spawn_failed = |err: std::io::Error| {
+        CliTurnError::new(
+            "cli_spawn_failed",
+            format!("Failed to start {}: {err}", cli.binary.display()),
+        )
+    };
     if control.interactive_control.is_some() {
         cmd.stdin(Stdio::piped());
     }
+    if let Some(input) = spawn.input.clone() {
+        let (reader, mut writer) = std::io::pipe().map_err(spawn_failed)?;
+        cmd.stdin(reader);
+        tokio::task::spawn_blocking(move || {
+            std::io::Write::write_all(&mut writer, input.as_bytes())
+        });
+    }
     let mut child = match handles.launch_gate {
         Some(launch) => launch(cmd).await?,
-        None => cmd.spawn().map_err(|err| {
-            CliTurnError::new(
-                "cli_spawn_failed",
-                format!("Failed to start {}: {err}", cli.binary.display()),
-            )
-        })?,
+        None => {
+            let spawned = cmd.spawn();
+            drop(cmd);
+            spawned.map_err(spawn_failed)?
+        }
     };
     if let Some(sink) = &evidence_sink {
         let mut guard = sink.lock().unwrap_or_else(|err| err.into_inner());
@@ -3608,6 +3620,7 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"<
             test_exec_env: None,
         };
         let spawn = ProcessSpec {
+            input: None,
             args: Vec::new(),
             env: BTreeMap::new(),
             env_remove: Vec::new(),
@@ -3842,6 +3855,7 @@ done
             test_exec_env: None,
         };
         let spawn = ProcessSpec {
+            input: None,
             args: Vec::new(),
             env: BTreeMap::new(),
             env_remove: Vec::new(),
@@ -4181,6 +4195,7 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":10,"output_tok
         );
         spec_env.insert("AFDESK_TEST_ALLOWED".to_string(), "1".to_string());
         let spec = ProcessSpec {
+            input: None,
             args: Vec::new(),
             env: spec_env,
             env_remove: Vec::new(),
@@ -4385,6 +4400,7 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":10,"output_tok
     #[cfg(unix)]
     fn empty_process_spec() -> ProcessSpec {
         ProcessSpec {
+            input: None,
             args: Vec::new(),
             env: BTreeMap::new(),
             env_remove: Vec::new(),

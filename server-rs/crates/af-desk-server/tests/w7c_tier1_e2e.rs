@@ -371,7 +371,7 @@ impl ChildServerFixture {
 fn write_fake_claude_script(bin_dir: &Path, log_path: &Path, body_extra: &str) -> PathBuf {
     let path = bin_dir.join("claude");
     let script = format!(
-        "#!/bin/sh\nset -eu\nprintf 'claude|%s\\n' \"$*\" >> \"{}\"\n{}\n",
+        "#!/bin/sh\nif [ -p /dev/stdin ]; then case \" $* \" in *--input-format*) ;; \" -p \"*) shift; set -- -p \"$(cat)\" \"$@\" ;; *\" exec \"*\" - \") afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$(cat)\" ;; esac; fi\nset -eu\nprintf 'claude|%s\\n' \"$*\" >> \"{}\"\n{}\n",
         log_path.display(),
         body_extra
     );
@@ -383,6 +383,7 @@ fn write_fake_codex_script(bin_dir: &Path, log_path: &Path, body_extra: &str) ->
     let path = bin_dir.join("codex");
     let script = format!(
         r#"#!/bin/sh
+if [ -p /dev/stdin ]; then case " $* " in *--input-format*) ;; " -p "*) shift; set -- -p "$(cat)" "$@" ;; *" exec "*" - ") afn=$#; for afa in "$@"; do shift; afn=$((afn - 1)); [ "$afn" -eq 0 ] || set -- "$@" "$afa"; done; set -- "$@" "$(cat)" ;; esac; fi
 set -eu
 printf 'codex|%s\n' "$*" >> "{log}"
 if [ "${{1:-}}" = "app-server" ]; then
@@ -412,6 +413,7 @@ fn write_fake_agy_acp_script(bin_dir: &Path, log_path: &Path, reply_text: &str) 
     let path = bin_dir.join("agy");
     let script = format!(
         r#"#!/bin/sh
+if [ -p /dev/stdin ]; then case " $* " in *--input-format*) ;; " -p "*) shift; set -- -p "$(cat)" "$@" ;; *" exec "*" - ") afn=$#; for afa in "$@"; do shift; afn=$((afn - 1)); [ "$afn" -eq 0 ] || set -- "$@" "$afa"; done; set -- "$@" "$(cat)" ;; esac; fi
 set -eu
 printf 'agy|%s\n' "$*" >> "{log}"
 if [ "${{1:-}}" = "acp" ]; then

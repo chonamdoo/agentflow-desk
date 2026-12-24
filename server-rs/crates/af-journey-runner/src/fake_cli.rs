@@ -273,7 +273,12 @@ fn extract_print_prompt(args: &[String], value_flags: &[&str]) -> String {
 fn claude_prompt_text<R: BufRead>(args: &[String], mut stdin: R) -> Result<String, String> {
     let argv_prompt = extract_print_prompt(args, CLAUDE_VALUE_FLAGS);
     if fval(args, "--input-format").as_deref() != Some("stream-json") {
-        return Ok(argv_prompt);
+        if !argv_prompt.is_empty() {
+            return Ok(argv_prompt);
+        }
+        let mut text = String::new();
+        stdin.read_to_string(&mut text).map_err(s)?;
+        return Ok(text);
     }
     let mut line = String::new();
     stdin.read_line(&mut line).map_err(s)?;
@@ -1177,7 +1182,10 @@ fn run_codex(ctx: &CliCtx<'_>, args: &[String]) -> Result<i32, String> {
         flags.extend(fvals(args, f).into_iter().map(|v| format!("{f}={v}")));
     }
     let bypass_flags = collect_dangerous_flags(args, CODEX_VALUE_FLAGS);
-    let prompt = args.last().cloned().unwrap_or_default();
+    let mut prompt = args.last().cloned().unwrap_or_default();
+    if prompt == "-" {
+        prompt = std::io::read_to_string(std::io::stdin()).map_err(s)?;
+    }
     let rec = InvocationRecord {
         provider: "codex".into(),
         model: fval(args, "-m").or_else(|| fval(args, "--model")),
@@ -3148,6 +3156,12 @@ mod tests {
         assert_eq!(
             claude_prompt_text(&duplicated, frame.as_bytes()).expect("duplicated prompt"),
             "stdin prompt\nstdin prompt"
+        );
+        let piped = to_vec(&["-p", "--output-format", "stream-json"]);
+        assert_eq!(
+            claude_prompt_text(&piped, "piped prompt\nsecond line".as_bytes())
+                .expect("piped prompt"),
+            "piped prompt\nsecond line"
         );
         let argv_only = to_vec(&["-p", "argv prompt", "--output-format", "stream-json"]);
         assert_eq!(

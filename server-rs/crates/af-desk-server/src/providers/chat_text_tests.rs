@@ -6,7 +6,7 @@ use serde_json::Value;
 
 use crate::chat_attachments::SavedChatAttachment;
 use crate::providers::claude::transport_with_claude_accept_edits_fallback;
-use crate::providers::drivers::{ProviderCli, TurnHandles, run_turn};
+use crate::providers::drivers::{LaunchGateFuture, ProviderCli, TurnHandles, run_turn};
 use crate::providers::{
     AccountRuntimeEnv, IsolationScope, ProviderError, ResolvedPermission, SupportedProvider,
     TurnInstructions, TurnRequest, TurnTransport,
@@ -387,6 +387,43 @@ esac
         .expect("no stall")
         .expect("turn");
         assert!(workspace.read("input") == text, "{}", provider.id());
+    }
+}
+
+#[tokio::test]
+async fn chat_text_arrives_while_the_launch_step_is_still_running() {
+    for provider in SupportedProvider::ALL {
+        let workspace = Workspace::new();
+        let Some(transport) = one_shot(&workspace, provider, REFERENCE) else {
+            continue;
+        };
+        let cli = workspace.cli(ANSWERING_CLI);
+        let input = workspace.dir.join("input");
+        let input = &input;
+        let gate = move |mut cmd: tokio::process::Command| -> LaunchGateFuture<'_> {
+            Box::pin(async move {
+                let child = cmd.spawn().expect("spawn");
+                drop(cmd);
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    while std::fs::read_to_string(input)
+                        .unwrap_or_default()
+                        .is_empty()
+                    {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .expect("text arrives");
+                Ok(child)
+            })
+        };
+        let handles = TurnHandles {
+            launch_gate: Some(&gate),
+            ..handles(None)
+        };
+        run_turn(&cli, &transport, handles, |_| {})
+            .await
+            .expect("turn");
     }
 }
 

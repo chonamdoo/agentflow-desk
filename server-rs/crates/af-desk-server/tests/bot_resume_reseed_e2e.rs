@@ -140,6 +140,7 @@ fn claude_or_codex_logging_script(log_dir: &Path, session_prefix: &str) -> Strin
     let dir = log_dir.display();
     format!(
         r#"#!/bin/sh
+if [ -p /dev/stdin ]; then case " $* " in *--input-format*) ;; " -p "*) shift; set -- -p "$(cat)" "$@" ;; *" exec "*" - ") afn=$#; for afa in "$@"; do shift; afn=$((afn - 1)); [ "$afn" -eq 0 ] || set -- "$@" "$afa"; done; set -- "$@" "$(cat)" ;; esac; fi
 count_file="{dir}/count"
 n=0
 if [ -f "$count_file" ]; then

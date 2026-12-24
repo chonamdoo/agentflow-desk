@@ -443,7 +443,7 @@ async fn real_server_isolates_think_primary_and_failover_from_external_qa_mcp_wh
     let logs_dir = root.join("logs");
     let fake_claude = bin_dir.join("claude");
     let script = format!(
-        "#!/bin/sh\n\
+        "#!/bin/sh\nif [ -p /dev/stdin ]; then case \" $* \" in *--input-format*) ;; \" -p \"*) shift; set -- -p \"$(cat)\" \"$@\" ;; *\" exec \"*\" - \") afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$(cat)\" ;; esac; fi\n\
          set -eu\n\
          case \"${{1:-}}\" in\n\
            --version|-v)\n\

@@ -35,6 +35,8 @@ const RECORDING_PROVIDER: &str = r#"#!__PY__
 import json, os, sys, threading, time, urllib.request
 log = "__LOG__"
 argv = sys.argv[1:]
+if "-p" in argv and "--input-format" not in argv:
+    argv.insert(argv.index("-p") + 1, sys.stdin.read())
 servers = {}
 def emit(obj):
     print(json.dumps(obj), flush=True)
