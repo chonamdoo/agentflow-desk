@@ -333,7 +333,6 @@ impl QueueRound {
         })
         .await
         .ok()
-        .filter(|out| !out.timed_out)
     }
 
     async fn call(&self, project: &ProjectQueue, start: &QueuedStart) -> StartOutcome {
@@ -362,7 +361,7 @@ impl QueueRound {
         let Some(board) = self
             .af(project, AfCallKind::Read, &status)
             .await
-            .filter(|out| out.code == Some(0))
+            .filter(|out| !out.timed_out && out.code == Some(0))
             .and_then(|out| serde_json::from_str::<Value>(out.stdout.trim()).ok())
         else {
             return Lowering::Skip;
@@ -384,11 +383,13 @@ impl QueueRound {
             start.request_id.clone(),
         ];
         match self.af(project, AfCallKind::Write, &abort).await {
-            Some(out) if matches!(out.code, Some(0 | 4)) => Lowering::Replaced(QueuedStart {
-                request_id,
-                origin: start.origin.clone(),
-                start_args,
-            }),
+            Some(out) if !out.timed_out && matches!(out.code, Some(0 | 4)) => {
+                Lowering::Replaced(QueuedStart {
+                    request_id,
+                    origin: start.origin.clone(),
+                    start_args,
+                })
+            }
             _ => Lowering::Skip,
         }
     }
@@ -504,11 +505,162 @@ impl QueueStarter {
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+    use std::time::{Duration, Instant};
+
+    use af_desk_db::pm_swarm::{NewPmSwarmSlice, SliceMode, SliceProvenance};
+
     use super::*;
+    use crate::orchestration::fair_limits::{FairLimitsConfig, InFlightReservation};
+    use crate::orchestration::fleet_projector::{
+        FleetProjectorConfig, ProjectBoardSnapshot, ProjectPollResult,
+    };
+    use crate::orchestration::wake_coalesce::WakeCoalesceConfig;
     use crate::providers::SupportedProvider;
+    use crate::routes_wave0::HostRuntimeState;
     use serde_json::json;
 
     const HOST: &str = "host-1";
+
+    struct TimedOutStart {
+        called_as: String,
+        held: Vec<InFlightReservation>,
+    }
+
+    fn fake_af(root: &Path, board: &Value) {
+        let at = |name: &str| root.join(name).display().to_string();
+        std::fs::write(root.join("board.json"), board.to_string()).expect("board");
+        let script = format!(
+            "#!/bin/sh\ncase \"$1\" in\n\
+             status) cat '{board}' ;;\n\
+             abort) exit 0 ;;\n\
+             start) printf '%s\\n' \"$@\" > '{started}.new' && mv '{started}.new' '{started}'; exec sleep 30 ;;\n\
+             *) exit 1 ;;\n\
+             esac\n",
+            board = at("board.json"),
+            started = at("started"),
+        );
+        let af = root.join("af");
+        std::fs::write(&af, script).expect("af");
+        std::fs::set_permissions(&af, std::fs::Permissions::from_mode(0o755)).expect("mode");
+        let lock = json!({"schema": 1, "af": {"path": af}});
+        std::fs::write(root.join("tools.lock.json"), lock.to_string()).expect("lock");
+    }
+
+    async fn pm_start_that_times_out(slice_id: &str, start_args: &[&str]) -> TimedOutStart {
+        let root = std::env::temp_dir().join(format!("af-queue-timeout-{}", uuid::Uuid::new_v4()));
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&repo).expect("repo");
+        let queued = request(slice_id, &[("start_args", json!(start_args))]);
+        fake_af(&root, &json!({"requests": [queued]}));
+        let settings = json!({"autonomy": {"ownerCap": "full", "unattendedCap": "supervised"}});
+        std::fs::write(root.join("settings.json"), settings.to_string()).expect("settings");
+
+        let db = Arc::new(DeskDb::open_in_memory(None).expect("db"));
+        db.create_pm_swarm_slice(NewPmSwarmSlice {
+            slice_id: slice_id.to_string(),
+            project_id: "p1".to_string(),
+            mode: SliceMode::Plan,
+            provenance: SliceProvenance::User,
+            declared_owned_paths_json: "[\"src/a.rs\"]".to_string(),
+            plan_id: None,
+            plan_sha: None,
+            authorized_estop_epoch: 0,
+            request_id: format!("request-{slice_id}"),
+            pinned_provider: "claude".to_string(),
+            pinned_model: "any-model".to_string(),
+            pinned_effort: None,
+        })
+        .expect("slice");
+        let rt = OrchestrationRuntime::new(
+            FairLimitsConfig::default(),
+            WakeCoalesceConfig::default(),
+            FleetProjectorConfig::default(),
+        );
+        rt.fleet.with_projector(|projector| {
+            projector.register_project("p1".to_string(), Instant::now());
+            projector.apply_poll_result(
+                "p1",
+                ProjectPollResult::Ok(ProjectBoardSnapshot {
+                    project_id: "p1".to_string(),
+                    live_runs: 0,
+                    queued_runs: 0,
+                    live_run_refs: Vec::new(),
+                    exceptions: Vec::new(),
+                }),
+                Instant::now(),
+            );
+        });
+        let round = QueueRound {
+            all_board: String::new(),
+            host_id: HOST.to_string(),
+            home_dir: root.clone(),
+            db: Some(db),
+            orchestration: Some(rt.clone()),
+            host_mode: HostRuntimeState::new(HostMode::Normal).mode_handle(),
+            publish_credential: None,
+            stops: [watch::channel(false).1, watch::channel(false).1],
+            wake: Arc::default(),
+        };
+        let project = ProjectQueue {
+            path: repo,
+            starts: vec![queued_start(&queued, HOST).expect("queued")],
+        };
+
+        let running = tokio::spawn(async move { round.run_project(&project).await });
+        let started = root.join("started");
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !started.exists() {
+            assert!(
+                !running.is_finished() && Instant::now() < deadline,
+                "af start was not called"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(601)).await;
+        tokio::time::resume();
+        running.await.expect("round");
+
+        let called = std::fs::read_to_string(&started).expect("start args");
+        let called_as = called
+            .lines()
+            .skip_while(|arg| *arg != "--request-id")
+            .nth(1)
+            .expect("request id")
+            .to_string();
+        let held = rt
+            .fair
+            .with_scheduler(|scheduler| scheduler.settled_starts());
+        std::fs::remove_dir_all(&root).expect("cleanup");
+        TimedOutStart { called_as, held }
+    }
+
+    #[tokio::test]
+    async fn a_pm_start_that_times_out_keeps_its_slot() {
+        let id = "timed-out-pm-start";
+        let start = pm_start_that_times_out(id, &["--provider", "claude", "task"]).await;
+        assert_eq!(start.called_as, id);
+        assert_eq!(start.held.len(), 1, "the run may exist, so the slot stays");
+        assert!(start.held[0].is_run("", Some(id)));
+    }
+
+    #[tokio::test]
+    async fn a_lowered_pm_start_that_times_out_keeps_its_slot() {
+        let id = "timed-out-lowered-pm-start";
+        let args = [
+            "--provider",
+            "claude",
+            "--exec-arg",
+            "--dangerously-skip-permissions",
+            "task",
+        ];
+        let start = pm_start_that_times_out(id, &args).await;
+        assert_ne!(start.called_as, id, "the start is recorded again, lowered");
+        assert_eq!(start.held.len(), 1, "the run may exist, so the slot stays");
+        assert!(start.held[0].is_run("", Some(&start.called_as)));
+    }
 
     #[test]
     fn a_request_that_is_being_started_is_not_claimed_for_cancelling() {
