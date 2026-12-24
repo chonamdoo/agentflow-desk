@@ -195,6 +195,15 @@ fn set_composer(buf: &mut ComposerBuffer, value: &str) {
     }
 }
 
+fn was_typed(field: &str, stored: &str) -> bool {
+    if field == stored {
+        return false;
+    }
+    let mut untouched = ComposerBuffer::new();
+    set_composer(&mut untouched, stored);
+    field != untouched.text()
+}
+
 /// Parses an automation import JSON payload supporting single objects, arrays, or `{ automations: [...] }`.
 pub fn parse_import_automations_payload(raw: &str) -> Result<Vec<CreateAutomationRequest>, String> {
     let trimmed = raw.trim();
@@ -431,18 +440,19 @@ impl AutomationDraft {
         let before = Self::of(base);
         let trigger = if self.kind != before.kind {
             self.kind.map(|kind| new_trigger(kind, self.cron.trim()))
-        } else if self.kind == Some(TriggerKindFilter::Cron) && self.cron != before.cron {
+        } else if self.kind == Some(TriggerKindFilter::Cron) && was_typed(&self.cron, &before.cron)
+        {
             Some(with_cron(&base.trigger, self.cron.trim()))
         } else {
             None
         };
         UpdateAutomationRequest {
-            name: (self.name != before.name).then(|| self.name.trim().to_string()),
-            description: (self.description != before.description)
+            name: was_typed(&self.name, &before.name).then(|| self.name.trim().to_string()),
+            description: was_typed(&self.description, &before.description)
                 .then(|| self.description.trim().to_string()),
             enabled: (self.enabled != before.enabled).then_some(self.enabled),
             trigger,
-            action: (takes_prompt(&base.action) && self.prompt != before.prompt)
+            action: (takes_prompt(&base.action) && was_typed(&self.prompt, &before.prompt))
                 .then(|| with_prompt(&base.action, self.prompt.trim())),
             target: None,
             guards: None,
@@ -477,10 +487,11 @@ impl AutomationDraft {
             mine: &T,
             before: &T,
             now: &T,
+            edited: bool,
             label: &'static str,
             clashes: &mut Vec<&'static str>,
         ) -> T {
-            if mine == before {
+            if !edited {
                 return now.clone();
             }
             if now != before && now != mine {
@@ -492,11 +503,19 @@ impl AutomationDraft {
         let now = Self::of(latest);
         let mut clashes = Vec::new();
         let mut next = Self {
-            name: pick(&self.name, &before.name, &now.name, "이름", &mut clashes),
+            name: pick(
+                &self.name,
+                &before.name,
+                &now.name,
+                was_typed(&self.name, &before.name),
+                "이름",
+                &mut clashes,
+            ),
             description: pick(
                 &self.description,
                 &before.description,
                 &now.description,
+                was_typed(&self.description, &before.description),
                 "설명",
                 &mut clashes,
             ),
@@ -504,6 +523,7 @@ impl AutomationDraft {
                 &self.enabled,
                 &before.enabled,
                 &now.enabled,
+                self.enabled != before.enabled,
                 "켜짐",
                 &mut clashes,
             ),
@@ -512,16 +532,23 @@ impl AutomationDraft {
             prompt: self.prompt.clone(),
         };
         let trigger_touched = self.kind != before.kind
-            || (self.kind == Some(TriggerKindFilter::Cron) && self.cron != before.cron);
+            || (self.kind == Some(TriggerKindFilter::Cron) && was_typed(&self.cron, &before.cron));
         if !trigger_touched {
             next.kind = now.kind;
             next.cron = now.cron;
         } else if self.kind == before.kind && now.kind == before.kind {
-            next.cron = pick(&self.cron, &before.cron, &now.cron, "조건", &mut clashes);
+            next.cron = pick(
+                &self.cron,
+                &before.cron,
+                &now.cron,
+                was_typed(&self.cron, &before.cron),
+                "조건",
+                &mut clashes,
+            );
         } else if latest.trigger != base.trigger {
             clashes.push("조건");
         }
-        if self.prompt == before.prompt {
+        if !was_typed(&self.prompt, &before.prompt) {
             next.prompt = now.prompt;
         } else if !takes_prompt(&latest.action) {
             if takes_prompt(&base.action) {
@@ -532,6 +559,7 @@ impl AutomationDraft {
                 &self.prompt,
                 &before.prompt,
                 &now.prompt,
+                true,
                 "요청",
                 &mut clashes,
             );
@@ -656,6 +684,7 @@ pub struct AutomationsPane {
     pub(crate) status_message: Option<String>,
     pub(crate) editor_open: bool,
     pub(crate) editor_notice: Option<String>,
+    pub(crate) closed_failures: Vec<String>,
     editing: Option<AutomationRecord>,
     draft_enabled: bool,
     draft_trigger_type: Option<TriggerKindFilter>,
@@ -710,6 +739,7 @@ impl AutomationsPane {
             status_message: None,
             editor_open: false,
             editor_notice: None,
+            closed_failures: Vec::new(),
             editing: None,
             draft_enabled: true,
             draft_trigger_type: Some(TriggerKindFilter::Manual),
@@ -803,6 +833,12 @@ impl AutomationsPane {
         } else {
             cx.notify();
         }
+    }
+
+    pub(crate) fn press_refresh(&mut self, cx: &mut Context<Self>) {
+        self.closed_failures.clear();
+        cx.notify();
+        self.reload(cx);
     }
 
     pub fn reload(&mut self, cx: &mut Context<Self>) {
@@ -932,6 +968,18 @@ impl AutomationsPane {
             AutoField::Prompt => &mut self.prompt_composer,
             AutoField::ImportJson => &mut self.import_composer,
         }
+    }
+
+    fn shows_prompt(&self) -> bool {
+        self.editing
+            .as_ref()
+            .is_none_or(|auto| takes_prompt(&auto.action))
+            || !self.prompt_composer.text().is_empty()
+    }
+
+    fn typing_field(&self) -> Option<AutoField> {
+        self.active_field
+            .filter(|field| *field != AutoField::Prompt || self.shows_prompt())
     }
 
     pub(crate) fn focus_field(
@@ -1199,8 +1247,9 @@ impl AutomationsPane {
                 "닫은 자동화 '{name}'을(를) 저장하지 못했습니다: {err}"
             )),
         };
-        if failure.is_some() {
-            self.error_message = failure;
+        if let Some(failure) = failure {
+            self.closed_failures.push(failure);
+            self.status_message = None;
         }
         self.refresh(cx);
     }
@@ -1537,8 +1586,18 @@ impl AutomationsPane {
         .detach();
     }
 
+    pub(crate) fn paste(&mut self, text: &str, cx: &mut Context<Self>) {
+        let Some(field) = self.typing_field() else {
+            return;
+        };
+        self.composer_for_mut(field)
+            .replace_text_in_range(None, text);
+        CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+        cx.notify();
+    }
+
     fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
-        let Some(field) = self.active_field else {
+        let Some(field) = self.typing_field() else {
             return;
         };
         let ks = &event.keystroke;
@@ -1546,10 +1605,7 @@ impl AutomationsPane {
             if ks.key.as_str() == "v"
                 && let Some(text) = cx.read_from_clipboard().and_then(|item| item.text())
             {
-                self.composer_for_mut(field)
-                    .replace_text_in_range(None, &text);
-                CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
-                cx.notify();
+                self.paste(&text, cx);
                 cx.stop_propagation();
             }
             return;
@@ -1774,7 +1830,7 @@ impl AutomationsPane {
                                     .whitespace_nowrap()
                                     .flex_shrink_0()
                                     .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, _, cx| this.reload(cx)))
+                                    .on_click(cx.listener(|this, _, _, cx| this.press_refresh(cx)))
                                     .child(icon_svg(
                                         IconName::Refresh,
                                         12.0,
@@ -1913,15 +1969,19 @@ impl AutomationsPane {
             .min_w_0()
             .text_size(px(type_scale::XS2))
             .line_height(px(type_scale::LH_XS2))
-            .when_some(self.layout_probe.clone(), |row, probe| {
-                let text = text.clone();
-                row.on_children_prepainted(move |children, _, _| {
-                    for bounds in children {
-                        probe.borrow_mut().push((text.clone(), bounds));
-                    }
-                })
+            .map(|note| self.show_text(note, text))
+    }
+
+    fn show_text(&self, el: gpui::Div, text: String) -> gpui::Div {
+        el.when_some(self.layout_probe.clone(), |row, probe| {
+            let text = text.clone();
+            row.on_children_prepainted(move |children, _, _| {
+                for bounds in children {
+                    probe.borrow_mut().push((text.clone(), bounds));
+                }
             })
-            .child(text)
+        })
+        .child(text)
     }
 
     fn render_kept_values(
@@ -2101,12 +2161,7 @@ impl AutomationsPane {
             ));
         }
 
-        if self
-            .editing
-            .as_ref()
-            .is_none_or(|auto| takes_prompt(&auto.action))
-            || !self.prompt_composer.text().is_empty()
-        {
+        if self.shows_prompt() {
             card = card.child(self.render_input_box(
                 "auto-field-prompt",
                 AutoField::Prompt,
@@ -2929,7 +2984,7 @@ impl EntityInputHandler for AutomationsPane {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<String> {
-        let field = self.active_field?;
+        let field = self.typing_field()?;
         self.composer_for_mut(field)
             .text_for_range(range_utf16, adjusted_range)
     }
@@ -2940,7 +2995,7 @@ impl EntityInputHandler for AutomationsPane {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
-        let field = self.active_field?;
+        let field = self.typing_field()?;
         Some(UTF16Selection {
             range: self.composer_for(field).selected_text_range_utf16(),
             reversed: false,
@@ -2952,12 +3007,12 @@ impl EntityInputHandler for AutomationsPane {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Range<usize>> {
-        let field = self.active_field?;
+        let field = self.typing_field()?;
         self.composer_for(field).marked_text_range_utf16()
     }
 
     fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(field) = self.active_field {
+        if let Some(field) = self.typing_field() {
             self.composer_for_mut(field).unmark_text();
             cx.notify();
         }
@@ -2970,7 +3025,7 @@ impl EntityInputHandler for AutomationsPane {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(field) = self.active_field else {
+        let Some(field) = self.typing_field() else {
             return;
         };
         self.composer_for_mut(field)
@@ -2987,7 +3042,7 @@ impl EntityInputHandler for AutomationsPane {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(field) = self.active_field else {
+        let Some(field) = self.typing_field() else {
             return;
         };
         self.composer_for_mut(field).replace_and_mark_text_in_range(
@@ -3058,20 +3113,28 @@ impl Render for AutomationsPane {
             .overflow_hidden()
             .child(self.render_top_bar(palette, cx));
 
-        for err in self.editor_notice.iter().chain(&self.error_message) {
-            root = root.child(
-                div()
-                    .w_full()
-                    .flex_shrink_0()
-                    .px(px(space::S4U))
-                    .py(px(space::S2U))
-                    .bg(danger_bg)
-                    .border_b_1()
-                    .border_color(danger_border)
-                    .text_size(px(type_scale::XS2))
-                    .text_color(danger_fg)
-                    .child(err.clone()),
-            );
+        let closed_failures: Vec<String> = self
+            .closed_failures
+            .iter()
+            .map(|failure| format!("{failure} 새로고침을 누르면 이 알림이 사라집니다."))
+            .collect();
+        for err in self
+            .editor_notice
+            .iter()
+            .chain(&closed_failures)
+            .chain(&self.error_message)
+        {
+            let banner = div()
+                .w_full()
+                .flex_shrink_0()
+                .px(px(space::S4U))
+                .py(px(space::S2U))
+                .bg(danger_bg)
+                .border_b_1()
+                .border_color(danger_border)
+                .text_size(px(type_scale::XS2))
+                .text_color(danger_fg);
+            root = root.child(self.show_text(banner, err.clone()));
         }
         if self.editor_notice.is_none()
             && self.error_message.is_none()
