@@ -3,6 +3,7 @@ pub mod follow_ups;
 pub mod github_gh;
 pub mod loop_task;
 pub mod ports;
+pub mod revert_port;
 mod signed_readiness;
 pub mod vision;
 #[cfg(test)]
