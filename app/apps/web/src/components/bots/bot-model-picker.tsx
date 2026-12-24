@@ -39,12 +39,18 @@ function extractAccountLabel(label: string | undefined, model: string): string |
 export function BotModelPicker({
   botId,
   defaultLabel,
+  allowDefault = true,
+  arrange,
+  blockedReason,
   value,
   disabled,
   onChange,
 }: {
   botId: string;
   defaultLabel: string;
+  allowDefault?: boolean;
+  arrange?: (models: readonly BrowserDecisionModel[]) => readonly BrowserDecisionModel[];
+  blockedReason?: (model: BrowserDecisionModel) => string | null;
   value: BotModelSelection | null;
   disabled: boolean;
   onChange: (next: BotModelSelection | null) => void;
@@ -126,7 +132,11 @@ export function BotModelPicker({
       : fallback
     : null;
   const models: readonly BrowserDecisionModel[] =
-    !isLoading && !modelsQuery.isError && modelsQuery.data ? modelsQuery.data : [];
+    !isLoading && !modelsQuery.isError && modelsQuery.data
+      ? arrange
+        ? arrange(modelsQuery.data)
+        : modelsQuery.data
+      : [];
   const selectedKey = value ? tupleKey(value) : null;
   const selected = selectedKey ? models.find((o) => tupleKey(o) === selectedKey) : undefined;
   const selectedAccount = value
@@ -190,17 +200,21 @@ export function BotModelPicker({
         className="max-h-80 w-72 max-w-[calc(100vw-1rem)]"
         data-testid="bot-model-picker-menu"
       >
-        <DropdownMenuItem
-          onSelect={() => {
-            setRememberedAccount(null);
-            onChange(null);
-          }}
-          title={defaultItemText}
-          className={value === null ? "font-medium" : undefined}
-        >
-          <span className="min-w-0 flex-1 truncate">{defaultItemText}</span>
-        </DropdownMenuItem>
-        <DropdownMenuSeparator />
+        {allowDefault ? (
+          <>
+            <DropdownMenuItem
+              onSelect={() => {
+                setRememberedAccount(null);
+                onChange(null);
+              }}
+              title={defaultItemText}
+              className={value === null ? "font-medium" : undefined}
+            >
+              <span className="min-w-0 flex-1 truncate">{defaultItemText}</span>
+            </DropdownMenuItem>
+            <DropdownMenuSeparator />
+          </>
+        ) : null}
         {isLoading || errorMessage !== null ? (
           <div
             role={errorMessage !== null && !isLoading ? "alert" : "status"}
@@ -226,19 +240,26 @@ export function BotModelPicker({
             if (duplicate) labelOrdinals.set(label, ordinal);
             const displayLabel = duplicate ? `${label} (${ordinal})` : label;
             const accountLabel = extractAccountLabel(option.label, model);
+            const blocked = blockedReason?.(option) ?? null;
             return (
               <DropdownMenuItem
                 key={key}
+                disabled={blocked !== null}
                 onSelect={() => {
                   setRememberedAccount(
                     accountLabel ? { botId, authEpoch, tupleKey: key, accountLabel } : null,
                   );
                   onChange({ provider, accountId, model });
                 }}
-                title={`${label} (${provider} · ${model})`}
+                title={`${label} (${[provider, model].filter(Boolean).join(" · ")})`}
                 className={selectedKey === key ? "font-medium" : undefined}
               >
-                <span className="min-w-0 flex-1 truncate">{displayLabel}</span>
+                <span className="min-w-0 flex-1">
+                  <span className="block truncate">{displayLabel}</span>
+                  {blocked ? (
+                    <span className="block text-2xs text-muted-foreground">{blocked}</span>
+                  ) : null}
+                </span>
               </DropdownMenuItem>
             );
           })

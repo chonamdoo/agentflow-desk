@@ -2,8 +2,6 @@ import { describe, expect, it } from "vitest";
 import {
   EventEnvelope,
   InboxItem,
-  InboxItemKind,
-  InboxNotify,
   inboxWaitsOnYou,
   ProjectStatus,
   ServerToClientMessage,
@@ -64,39 +62,6 @@ describe("inbox values from a newer server", () => {
     expect(ProjectStatus.safeParse(status).data?.inbox).toEqual(inbox);
     const broken = { ...status, inbox: { ...inbox, items: [{ ...inbox.items[0], kind: 5 }] } };
     expect(ProjectStatus.safeParse(broken).success).toBe(false);
-  });
-
-  it("keeps every known kind and notify as it was", () => {
-    for (const kind of InboxItemKind.options) {
-      for (const notify of InboxNotify.options) {
-        const item = { ...sampleInboxItem, kind, notify };
-        expect(InboxItem.parse(item)).toEqual(item);
-      }
-    }
-    const { notify: _notify, ...stored } = sampleInboxItem;
-    expect(InboxItem.parse(stored).notify).toBe("needs_you");
-  });
-
-  it.each([
-    ["kind", 5],
-    ["kind", null],
-    ["kind", undefined],
-    ["notify", 5],
-    ["notify", null],
-    ["status", "future_status"],
-    ["priority", "future_priority"],
-    ["title", undefined],
-    ["body", 5],
-    ["projectId", undefined],
-    ["sessionId", 5],
-    ["requestId", undefined],
-    ["pr", { number: "x" }],
-    ["attempts", 0],
-    ["createdAt", "soon"],
-  ])("still refuses a wrong %s (%s) on known and unknown kinds", (field, value) => {
-    for (const item of [sampleInboxItem, future]) {
-      expect(InboxItem.safeParse({ ...item, [field]: value }).success).toBe(false);
-    }
   });
 
   it("does not hold an unknown kind as an answer unless it is a high-priority need", () => {

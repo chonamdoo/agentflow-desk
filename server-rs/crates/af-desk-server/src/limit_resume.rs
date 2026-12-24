@@ -1,6 +1,7 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use af_desk_db::limit_resume::{
     LimitResumeCheck, LimitResumeReason, LimitResumeRequest, LimitResumeReservation,
@@ -15,6 +16,7 @@ use tokio::sync::watch;
 use crate::account_failover::extract_reset_hint;
 use crate::automation_engine::AutomationRuntime;
 use crate::event_hub::sync_db_events_and_notify;
+use crate::orchestration::pm_runtime::{DeskPmBackend, WorkSessionSlot};
 use crate::orchestration::role_wake::TurnWake;
 use crate::policy_shadow::TurnProvenance;
 use crate::provider_headroom::session_has_headroom_selection_confirmed;
@@ -97,9 +99,17 @@ enum Attempt {
     Started,
     Settled,
     Held,
+    Full,
 }
 
-struct Pause {
+enum WorkPlace {
+    Chat,
+    Stopped,
+    Full,
+    Admitted(WorkSessionSlot),
+}
+
+pub(crate) struct Pause {
     wait: Duration,
     ends_on_notify: bool,
 }
@@ -118,8 +128,9 @@ pub(crate) fn spawn_limit_resume_loop(
     mut shutdown: watch::Receiver<bool>,
 ) {
     tokio::spawn(async move {
+        let mut queue = LimitResumeQueue::default();
         while !*shutdown.borrow() {
-            let pause = run_next(&runtime).await;
+            let pause = queue.run_next(&runtime).await;
             tokio::select! {
                 changed = shutdown.changed() => {
                     if changed.is_err() {
@@ -133,28 +144,82 @@ pub(crate) fn spawn_limit_resume_loop(
     });
 }
 
-async fn run_next(runtime: &AutomationRuntime) -> Pause {
-    let Ok(Some(reservation)) = run_db(&runtime.db, |db| db.next_limit_resume()).await else {
-        return Pause::at_most(MAX_WAIT);
+#[derive(Default)]
+pub(crate) struct LimitResumeQueue {
+    waiting_for_slot: HashMap<(String, String), Instant>,
+}
+
+impl LimitResumeQueue {
+    pub(crate) async fn run_next(&mut self, runtime: &AutomationRuntime) -> Pause {
+        let now = Instant::now();
+        self.waiting_for_slot.retain(|_, retry_at| *retry_at > now);
+        let skipped: Vec<(String, String)> = self.waiting_for_slot.keys().cloned().collect();
+        let until_retry = self
+            .waiting_for_slot
+            .values()
+            .map(|retry_at| retry_at.duration_since(now))
+            .fold(MAX_WAIT, Duration::min);
+        let Ok(Some(reservation)) =
+            run_db(&runtime.db, move |db| db.next_limit_resume_except(&skipped)).await
+        else {
+            return Pause::at_most(until_retry);
+        };
+        let remaining = reservation
+            .resume_at
+            .signed_duration_since(Utc::now())
+            .to_std()
+            .unwrap_or(Duration::ZERO);
+        if !remaining.is_zero() {
+            return Pause::at_most(remaining.min(until_retry));
+        }
+        match resume(runtime, &reservation).await {
+            Attempt::Started => Pause {
+                wait: gap_or(runtime, START_GAP),
+                ends_on_notify: false,
+            },
+            Attempt::Settled => Pause::at_most(Duration::ZERO),
+            Attempt::Held => Pause::at_most(MAX_WAIT),
+            Attempt::Full => {
+                self.waiting_for_slot.insert(
+                    (reservation.session_id, reservation.failed_turn_id),
+                    Instant::now() + gap_or(runtime, MAX_WAIT),
+                );
+                Pause::at_most(Duration::ZERO)
+            }
+        }
+    }
+}
+
+fn gap_or(runtime: &AutomationRuntime, default: Duration) -> Duration {
+    resolve_session_auto_retry_delays_override(&runtime.state)
+        .and_then(|delays| delays.first().copied())
+        .unwrap_or(default)
+}
+
+async fn find_work_place(
+    runtime: &AutomationRuntime,
+    session_id: &str,
+) -> Result<WorkPlace, DbError> {
+    let lookup = session_id.to_string();
+    let task = run_db(&runtime.db, move |db| db.pm_work_task_for_session(&lookup)).await?;
+    let Some(task) = task else {
+        return Ok(WorkPlace::Chat);
     };
-    let remaining = reservation
-        .resume_at
-        .signed_duration_since(Utc::now())
-        .to_std()
-        .unwrap_or(Duration::ZERO);
-    if !remaining.is_zero() {
-        return Pause::at_most(remaining.min(MAX_WAIT));
+    if !crate::capability::pm_work_tasks_enabled_for_data_dir(Some(&runtime.data_dir)) {
+        return Ok(WorkPlace::Stopped);
     }
-    match resume(runtime, &reservation).await {
-        Attempt::Started => Pause {
-            wait: resolve_session_auto_retry_delays_override(&runtime.state)
-                .and_then(|delays| delays.first().copied())
-                .unwrap_or(START_GAP),
-            ends_on_notify: false,
-        },
-        Attempt::Settled => Pause::at_most(Duration::ZERO),
-        Attempt::Held => Pause::at_most(MAX_WAIT),
-    }
+    let backend = DeskPmBackend::new(
+        Arc::clone(&runtime.db),
+        Arc::clone(&runtime.state),
+        Arc::clone(&runtime.realtime),
+        runtime.data_dir.clone(),
+        task.slice.project_id.clone(),
+        None,
+    );
+    Ok(backend
+        .admit_work_session(&task.slice)
+        .await
+        .map_or(WorkPlace::Full, WorkPlace::Admitted))
 }
 
 async fn resume(runtime: &AutomationRuntime, reservation: &LimitResumeReservation) -> Attempt {
@@ -190,6 +255,15 @@ async fn resume(runtime: &AutomationRuntime, reservation: &LimitResumeReservatio
         reservation.session_id.clone(),
         reservation.failed_turn_id.clone(),
     );
+    let slot = match find_work_place(runtime, &reservation.session_id).await {
+        Ok(WorkPlace::Chat) => None,
+        Ok(WorkPlace::Admitted(slot)) => Some(slot),
+        Ok(WorkPlace::Stopped) => {
+            return close(runtime, reservation, LimitResumeReason::Stopped).await;
+        }
+        Ok(WorkPlace::Full) => return Attempt::Full,
+        Err(_) => return Attempt::Held,
+    };
     let admitted = run_db(&runtime.db, move |db| {
         let turn = db.append_limit_resume_turn(&sid, &tid, RESUME_PROMPT)?;
         let thread_id = turn["threadId"].as_str().unwrap_or(&sid).to_string();
@@ -208,6 +282,9 @@ async fn resume(runtime: &AutomationRuntime, reservation: &LimitResumeReservatio
         Ok(Some((db.get_session(&sid)?, thread_id, turn_id)))
     })
     .await;
+    if let Some(slot) = slot {
+        slot.release().await;
+    }
     let (session, thread_id, turn_id) = match admitted {
         Ok(Some(admitted)) => admitted,
         Ok(None) => {
@@ -345,7 +422,11 @@ async fn authorize(
                 ),
                 requested_provider: &session.provider,
                 requested_model: session.model.as_deref(),
-                requested_account: session.account_id.as_deref(),
+                requested_account: crate::policy_shadow::precheck_account(
+                    db,
+                    &session.provider,
+                    session.account_id.as_deref(),
+                ),
                 account_ready: true,
                 backup_accounts: Vec::new(),
                 write_targets,

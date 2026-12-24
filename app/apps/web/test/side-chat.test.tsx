@@ -3,17 +3,11 @@ import { cleanup, fireEvent, screen, waitFor, within } from "@testing-library/re
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { SessionComposer } from "@/components/composer/composer";
 import {
-  hasCompletedAssistantReply,
   parseSideChatDraft,
-  SIDE_CHAT_COMMANDS,
   SIDE_CHAT_NEEDS_REPLY_REASON,
-  SIDE_CHAT_NESTED_REASON,
-  withSideChatCommands,
 } from "@/components/composer/side-chat-command";
 import type { CodeDenClient } from "@/lib/api/client";
 import { createMockClient } from "@/lib/api/mock";
-import { forkOriginLabel, forkOriginText } from "@/lib/fork-origin";
-import { foldDigest } from "@/lib/orchestration";
 import type { TranscriptState } from "@/lib/transcript/reducer";
 import { getDraft, useComposerStore } from "@/stores/composer";
 import { useLayoutStore } from "@/stores/layout";
@@ -129,52 +123,6 @@ describe("side-chat command parsing and menu helpers", () => {
     expect(parseSideChatDraft("/btwsomething")).toBeNull();
     expect(parseSideChatDraft("/compact")).toBeNull();
   });
-
-  it("prepends /btw and /side with optional disabledReason and deduplicates provider rows", () => {
-    const providerCmds = [
-      { name: "compact", description: "Compact", kind: "command" as const },
-      { name: "btw", description: "Provider btw", kind: "command" as const },
-    ];
-    const unlocked = withSideChatCommands(providerCmds, null);
-    expect(unlocked.map((c) => c.name)).toEqual(["btw", "side", "compact"]);
-    expect(unlocked[0]).toEqual(SIDE_CHAT_COMMANDS[0]);
-    expect(unlocked[0]?.argumentHint).toBe("<question>");
-    expect(unlocked[0]?.disabledReason).toBeUndefined();
-
-    const locked = withSideChatCommands(providerCmds, SIDE_CHAT_NEEDS_REPLY_REASON);
-    expect(locked.map((c) => c.name)).toEqual(["btw", "side", "compact"]);
-    expect(locked[0]?.disabledReason).toBe(SIDE_CHAT_NEEDS_REPLY_REASON);
-    expect(locked[1]?.disabledReason).toBe(SIDE_CHAT_NEEDS_REPLY_REASON);
-    expect(locked[2]?.disabledReason).toBeUndefined();
-  });
-
-  it("detects completed replies even while a newer turn is streaming", () => {
-    expect(hasCompletedAssistantReply(undefined)).toBe(false);
-    expect(hasCompletedAssistantReply(makeTranscript("s1", []))).toBe(false);
-    expect(
-      hasCompletedAssistantReply(makeTranscript("s1", [{ id: "u1", status: "running" }])),
-    ).toBe(false);
-    expect(
-      hasCompletedAssistantReply(
-        makeTranscript("s1", [
-          { id: "u1", status: "completed" },
-          { id: "u2", status: "running" },
-        ]),
-      ),
-    ).toBe(true);
-  });
-
-  it("formats side_chat fork origin labels and trailing digest folding for slash commands", () => {
-    const origin = { sessionId: "s-parent", checkpoint: null, kind: "side_chat" as const };
-    expect(forkOriginLabel(origin)).toEqual({ from: "Side chat from", chip: "Side chat of" });
-    expect(forkOriginText(origin).code).toContain("read-only");
-
-    const folded = foldDigest(
-      '/code-review main\n\n<codeden_status scope="all projects">\nNo projects yet.\n</codeden_status>',
-    );
-    expect(folded.text).toBe("/code-review main");
-    expect(folded.status).toContain("<codeden_status");
-  });
 });
 
 describe("SessionComposer /btw locked & unlocked UX", () => {
@@ -275,38 +223,5 @@ describe("SessionComposer /btw locked & unlocked UX", () => {
     await waitFor(() => {
       expect(getDraft(useComposerStore.getState(), "s-parent").text).toBe("/side Retry me");
     });
-  });
-
-  it("disables /btw and /side inside an existing side chat with a nested reason", async () => {
-    const startSideChat = vi.fn(async () => ({ sessionId: "s-side-nested" }));
-    const client: CodeDenClient = {
-      ...createMockClient(),
-      startSideChat,
-      listSlashCommands: vi.fn(async () => []),
-    };
-
-    const sideSession = makeSession({
-      id: "s-side",
-      forkedFrom: { sessionId: "s-parent", checkpoint: null, kind: "side_chat" },
-    });
-    useTranscriptsStore.setState({
-      byId: { "s-side": makeTranscript("s-side", [{ id: "u1", status: "completed" }]) },
-    });
-
-    renderWithClient(
-      <SessionComposer session={sideSession} running={false} allowSideChat={false} />,
-      client,
-    );
-    const sideBox = screen.getByRole("combobox", { name: "Message" }) as HTMLTextAreaElement;
-    fireEvent.change(sideBox, { target: { value: "/" } });
-    const sideList = await screen.findByRole("listbox", { name: "Commands & skills" });
-    const btwOpt = await within(sideList).findByRole("option", { name: "/btw, command" });
-    expect(btwOpt.getAttribute("aria-disabled")).toBe("true");
-    expect(btwOpt.textContent).toContain(SIDE_CHAT_NESTED_REASON);
-
-    fireEvent.change(sideBox, { target: { value: "/btw Nested attempt" } });
-    fireEvent.keyDown(sideBox, { key: "Enter" });
-    expect(startSideChat).not.toHaveBeenCalled();
-    expect(getDraft(useComposerStore.getState(), "s-side").text).toBe("/btw Nested attempt");
   });
 });

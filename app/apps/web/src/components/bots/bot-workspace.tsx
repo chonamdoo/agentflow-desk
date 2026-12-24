@@ -124,6 +124,7 @@ import {
   suggestionStatus,
 } from "../composer/suggestion-menu";
 import { applyTrigger, detectTrigger, rankCommands } from "../composer/trigger";
+import type { BotAnswerView } from "./bot-answer";
 import { BotAvatarEditor } from "./bot-avatar-editor";
 import {
   applyWorkBoardSnapshot,
@@ -166,6 +167,7 @@ import {
   toneSurfaceStyle,
 } from "./bot-design-tokens";
 import { BotForgottenMemory } from "./bot-forgotten-memory";
+import { BotHelpersPanel } from "./bot-helpers-panel";
 import { BotMemoryPanel } from "./bot-memory-panel";
 import { BotMessageMenu, type BotMessageMenuTarget, messageMenuPlace } from "./bot-message-menu";
 import { BotMessageSearch, type BotMessageSearchHandle } from "./bot-message-search";
@@ -332,6 +334,7 @@ export interface BotRosterItem {
   effectiveWriteScope?: BotEffectiveWriteScopeView;
   subagentConfigStatus?: BotSubagentConfigStatus;
   soulSha256: string;
+  answer?: BotAnswerView;
   modelLabel: string;
   harnessLabel: string;
   instructionsMd?: string | null;
@@ -6775,7 +6778,16 @@ export function BotWorkspace({
                 <BotRoutingPanel
                   key={activeBot.botId}
                   botId={activeBot.botId}
+                  answer={activeBot.answer}
                   estopActive={changesLocked}
+                  onAnswerChanged={onRefreshWorkspace}
+                />
+
+                <BotHelpersPanel
+                  key={`helpers:${activeBot.botId}`}
+                  botId={activeBot.botId}
+                  readOnly={changesLocked || bootHold}
+                  onSaved={() => onRefreshWorkspace?.()}
                 />
 
                 <details
