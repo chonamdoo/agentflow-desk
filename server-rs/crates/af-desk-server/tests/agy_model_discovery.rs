@@ -407,7 +407,7 @@ fn write_fake_acp_8_models_script(
     write_fake_agy(
         bin_dir,
         &format!(
-            "#!/bin/sh\nif [ -p /dev/stdin ]; then case \" $* \" in *--input-format*) ;; \" -p \"*) shift; set -- -p \"$(cat)\" \"$@\" ;; *\" exec \"*\" - \") afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$(cat)\" ;; esac; fi\n\
+            "#!/bin/sh\nif [ -p /dev/stdin ]; then case \" $* \" in *--input-format*) ;; \" -p \"*) shift; set -- -p \"$(/bin/cat)\" \"$@\" ;; *\" exec \"*\" - \") afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$(/bin/cat)\" ;; esac; fi\n\
 if [ \"$AGY_CLI_FORCE_FILE_TOKEN_STORAGE\" = \"1\" ]; then\n\
   [ \"$HOME\" = \"$AGY_HOME\" ] || exit 1\n\
 fi\n\

@@ -95,7 +95,7 @@ fn write_stateful_stub_tailscale(dir: &Path, state_file: &Path) -> PathBuf {
 fn write_overlapping_turn_provider(dir: &Path, gate_file: &Path) -> PathBuf {
     let script_path = dir.join("fake-claude-provider.sh");
     let script = format!(
-        "#!/bin/sh\nif [ -p /dev/stdin ]; then case \" $* \" in *--input-format*) ;; \" -p \"*) shift; set -- -p \"$(cat)\" \"$@\" ;; *\" exec \"*\" - \") afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$(cat)\" ;; esac; fi\n\
+        "#!/bin/sh\nif [ -p /dev/stdin ]; then case \" $* \" in *--input-format*) ;; \" -p \"*) shift; set -- -p \"$(/bin/cat)\" \"$@\" ;; *\" exec \"*\" - \") afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$(/bin/cat)\" ;; esac; fi\n\
          prompt=\"\"\n\
          for arg in \"$@\"; do\n\
            prompt=\"$arg\"\n\

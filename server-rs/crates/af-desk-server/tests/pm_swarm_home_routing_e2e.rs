@@ -28,6 +28,10 @@ idx = 1
 if os.path.exists(count_file):
     idx = int(open(count_file).read().strip()) + 1
 open(count_file, "w").write(str(idx))
+if sys.argv[-1] == "-":
+    sys.argv[-1] = sys.stdin.read()
+elif "-p" in sys.argv and "--input-format" not in sys.argv:
+    sys.argv.insert(sys.argv.index("-p") + 1, sys.stdin.read())
 argv = sys.argv[1:]
 record = {"argv": argv, "mcp": None}
 probe_file = os.path.join(log_dir, "probe")

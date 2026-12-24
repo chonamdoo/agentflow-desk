@@ -22,7 +22,7 @@ const CREDENTIAL_FORWARDING_MSG: &str =
     "The selected account belongs to a different provider; credentials are not forwarded.";
 
 const FAKE_ROOM_CLI_SCRIPT: &str = r#"#!/bin/sh
-if [ -p /dev/stdin ]; then case " $* " in *--input-format*) ;; " -p "*) shift; set -- -p "$(cat)" "$@" ;; *" exec "*" - ") afn=$#; for afa in "$@"; do shift; afn=$((afn - 1)); [ "$afn" -eq 0 ] || set -- "$@" "$afa"; done; set -- "$@" "$(cat)" ;; esac; fi
+if [ -p /dev/stdin ]; then case " $* " in *--input-format*) ;; " -p "*) shift; set -- -p "$(/bin/cat)" "$@" ;; *" exec "*" - ") afn=$#; for afa in "$@"; do shift; afn=$((afn - 1)); [ "$afn" -eq 0 ] || set -- "$@" "$afa"; done; set -- "$@" "$(/bin/cat)" ;; esac; fi
 printf '%s\n' "$(printf '%s ' "$@" | tr '\n' ' ')" >> "__LOG__"
 if [ "${1:-}" = "exec" ]; then
   printf '%s\n' '{"type":"thread.started","thread_id":"codex-room-th-1"}'

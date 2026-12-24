@@ -931,7 +931,7 @@ async fn macos_default_sandbox_config_blocks_desk_db_wal_shm_home_creds_and_pres
     let fake_cli = fx.root.join("fake-acp-default.sh");
     let script = format!(
         r#"#!/bin/sh
-if [ -p /dev/stdin ]; then case " $* " in *--input-format*) ;; " -p "*) shift; set -- -p "$(cat)" "$@" ;; *" exec "*" - ") afn=$#; for afa in "$@"; do shift; afn=$((afn - 1)); [ "$afn" -eq 0 ] || set -- "$@" "$afa"; done; set -- "$@" "$(cat)" ;; esac; fi
+if [ -p /dev/stdin ]; then case " $* " in *--input-format*) ;; " -p "*) shift; set -- -p "$(/bin/cat)" "$@" ;; *" exec "*" - ") afn=$#; for afa in "$@"; do shift; afn=$((afn - 1)); [ "$afn" -eq 0 ] || set -- "$@" "$afa"; done; set -- "$@" "$(/bin/cat)" ;; esac; fi
 set -u
 [ "$#" -eq 7 ] && [ "$4" = "--gemini-dir" ] && [ "$6" = "--app-data-dir" ] || exit 60
 [ "$HOME" = "$AGY_HOME" ] && [ "$7" = "review" ] || exit 61
@@ -1194,7 +1194,7 @@ async fn run_real_server_g4_child(expect_enabled: bool, root: PathBuf) {
     let relay_calls = root.join("relay-calls");
     let script = format!(
         r#"#!/bin/sh
-if [ -p /dev/stdin ]; then case " $* " in *--input-format*) ;; " -p "*) shift; set -- -p "$(cat)" "$@" ;; *" exec "*" - ") afn=$#; for afa in "$@"; do shift; afn=$((afn - 1)); [ "$afn" -eq 0 ] || set -- "$@" "$afa"; done; set -- "$@" "$(cat)" ;; esac; fi
+if [ -p /dev/stdin ]; then case " $* " in *--input-format*) ;; " -p "*) shift; set -- -p "$(/bin/cat)" "$@" ;; *" exec "*" - ") afn=$#; for afa in "$@"; do shift; afn=$((afn - 1)); [ "$afn" -eq 0 ] || set -- "$@" "$afa"; done; set -- "$@" "$(/bin/cat)" ;; esac; fi
 set -u
 case "$*" in
   *"RELAY_G4"*)

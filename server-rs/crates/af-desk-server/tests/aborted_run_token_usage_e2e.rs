@@ -200,7 +200,7 @@ async fn bot_chat_killed_and_stopped_runs_record_emitted_usage() {
     let bin_root = temp_dir("bot-bin");
     let stop_ready = bin_root.join("bot-stop-ready");
     let script = format!(
-        "#!/bin/sh\nif [ -p /dev/stdin ]; then case \" $* \" in *--input-format*) ;; \" -p \"*) shift; set -- -p \"$(cat)\" \"$@\" ;; *\" exec \"*\" - \") afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$(cat)\" ;; esac; fi\n\
+        "#!/bin/sh\nif [ -p /dev/stdin ]; then case \" $* \" in *--input-format*) ;; \" -p \"*) shift; set -- -p \"$(/bin/cat)\" \"$@\" ;; *\" exec \"*\" - \") afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$(/bin/cat)\" ;; esac; fi\n\
          prompt=\"$*\"\n\
          case \"$prompt\" in\n\
            *\"[BOT:baseline]\"*)\n\
@@ -352,7 +352,7 @@ async fn session_cancelled_run_records_emitted_usage_and_emits_usage_updated_eve
     let cancel_ready = bin_root.join("sess-cancel-ready");
     let ws = temp_dir("sess-cancel-ws");
     let script = format!(
-        "#!/bin/sh\nif [ -p /dev/stdin ]; then case \" $* \" in *--input-format*) ;; \" -p \"*) shift; set -- -p \"$(cat)\" \"$@\" ;; *\" exec \"*\" - \") afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$(cat)\" ;; esac; fi\n\
+        "#!/bin/sh\nif [ -p /dev/stdin ]; then case \" $* \" in *--input-format*) ;; \" -p \"*) shift; set -- -p \"$(/bin/cat)\" \"$@\" ;; *\" exec \"*\" - \") afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$(/bin/cat)\" ;; esac; fi\n\
          prompt=\"$*\"\n\
          case \"$prompt\" in\n\
            *\"[SESS:followup]\"*)\n\

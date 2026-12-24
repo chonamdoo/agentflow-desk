@@ -209,7 +209,7 @@ fn write_executable(path: &Path, body: &str) {
 }
 
 const DEFAULT_FAKE_SCRIPT: &str = r#"#!/bin/sh
-if [ -p /dev/stdin ]; then case " $* " in *--input-format*) ;; " -p "*) shift; set -- -p "$(cat)" "$@" ;; *" exec "*" - ") afn=$#; for afa in "$@"; do shift; afn=$((afn - 1)); [ "$afn" -eq 0 ] || set -- "$@" "$afa"; done; set -- "$@" "$(cat)" ;; esac; fi
+if [ -p /dev/stdin ]; then case " $* " in *--input-format*) ;; " -p "*) shift; set -- -p "$(/bin/cat)" "$@" ;; *" exec "*" - ") afn=$#; for afa in "$@"; do shift; afn=$((afn - 1)); [ "$afn" -eq 0 ] || set -- "$@" "$afa"; done; set -- "$@" "$(/bin/cat)" ;; esac; fi
 printf '%s\n' "$(printf '%s ' "$@" | tr '\n' ' ')" >> "__LOG__"
 case "$*" in
   *"--model unsupported-codex-model"*|*"-m unsupported-codex-model"*)

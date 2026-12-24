@@ -1695,7 +1695,7 @@ mod tests {
         let counter = dir.join("codex-count");
         let cli = dir.join("codex");
         let script = format!(
-            "#!/bin/sh\nn=$(cat \"{count}\" 2>/dev/null || echo 0)\nn=$((n+1))\necho \"$n\" > \"{count}\"\nprintf 'CALL%s:%s %s' \"$n\" \"$*\" \"$(cat)\" | tr '\\n' ' ' >> \"{log}\"\nprintf '\\n' >> \"{log}\"\nif [ \"$n\" = \"1\" ]; then\n  echo '503 Service Unavailable: overloaded' >&2\n  exit 1\nfi\necho '{{\"type\":\"thread.started\",\"thread_id\":\"retry-thread\"}}'\necho '{{\"type\":\"item.completed\",\"item\":{{\"id\":\"msg-1\",\"type\":\"agent_message\",\"text\":\"retried ok\"}}}}'\necho '{{\"type\":\"turn.completed\",\"usage\":{{\"input_tokens\":3,\"output_tokens\":2}}}}'\nexit 0\n",
+            "#!/bin/sh\nn=$(cat \"{count}\" 2>/dev/null || echo 0)\nn=$((n+1))\necho \"$n\" > \"{count}\"\nprintf 'CALL%s:%s %s' \"$n\" \"$*\" \"$(/bin/cat)\" | tr '\\n' ' ' >> \"{log}\"\nprintf '\\n' >> \"{log}\"\nif [ \"$n\" = \"1\" ]; then\n  echo '503 Service Unavailable: overloaded' >&2\n  exit 1\nfi\necho '{{\"type\":\"thread.started\",\"thread_id\":\"retry-thread\"}}'\necho '{{\"type\":\"item.completed\",\"item\":{{\"id\":\"msg-1\",\"type\":\"agent_message\",\"text\":\"retried ok\"}}}}'\necho '{{\"type\":\"turn.completed\",\"usage\":{{\"input_tokens\":3,\"output_tokens\":2}}}}'\nexit 0\n",
             count = counter.display(),
             log = prompt_log.display(),
         );
@@ -1953,7 +1953,7 @@ mod tests {
         let calls = dir.join("claude-calls.log");
         let cli = dir.join("claude");
         let script = format!(
-            "#!/bin/sh\nmode=''\nprev=''\nfor arg in \"$@\"; do\n  if [ \"$prev\" = '--permission-mode' ]; then mode=\"$arg\"; fi\n  prev=\"$arg\"\ndone\ncase \"$*\" in *--input-format*) input='' ;; *) input=$(cat) ;; esac\nprintf 'MODE=%s ARGS=%s %s' \"$mode\" \"$*\" \"$input\" | tr '\\n' ' ' >> \"{log}\"\nprintf '\\n' >> \"{log}\"\nif [ \"$mode\" = 'auto' ]; then\n  echo \"error: option '--permission-mode <mode>' argument 'auto' is invalid choice. Allowed choices are acceptEdits, bypassPermissions, dontAsk, plan.\" >&2\n  exit 1\nfi\nprintf '{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"cli-cr2\"}}\\n'\nprintf '{{\"type\":\"result\",\"subtype\":\"success\",\"session_id\":\"cli-cr2\",\"result\":\"ok\"}}\\n'\n",
+            "#!/bin/sh\nmode=''\nprev=''\nfor arg in \"$@\"; do\n  if [ \"$prev\" = '--permission-mode' ]; then mode=\"$arg\"; fi\n  prev=\"$arg\"\ndone\ncase \"$*\" in *--input-format*) input='' ;; *) input=$(/bin/cat) ;; esac\nprintf 'MODE=%s ARGS=%s %s' \"$mode\" \"$*\" \"$input\" | tr '\\n' ' ' >> \"{log}\"\nprintf '\\n' >> \"{log}\"\nif [ \"$mode\" = 'auto' ]; then\n  echo \"error: option '--permission-mode <mode>' argument 'auto' is invalid choice. Allowed choices are acceptEdits, bypassPermissions, dontAsk, plan.\" >&2\n  exit 1\nfi\nprintf '{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"cli-cr2\"}}\\n'\nprintf '{{\"type\":\"result\",\"subtype\":\"success\",\"session_id\":\"cli-cr2\",\"result\":\"ok\"}}\\n'\n",
             log = calls.display(),
         );
         std::fs::write(&cli, script).expect("script");

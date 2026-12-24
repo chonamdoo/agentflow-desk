@@ -201,6 +201,7 @@ async fn g66_genui_persists_across_restart_and_forwards_approved_submit_to_runne
         &fx.bin_dir.join("codex"),
         &format!(
             r#"#!/bin/sh
+if [ -p /dev/stdin ]; then case " $* " in *--input-format*) ;; " -p "*) shift; set -- -p "$(/bin/cat)" "$@" ;; *" exec "*" - ") afn=$#; for afa in "$@"; do shift; afn=$((afn - 1)); [ "$afn" -eq 0 ] || set -- "$@" "$afa"; done; set -- "$@" "$(/bin/cat)" ;; esac; fi
 set -eu
 for arg do last=$arg; done
 printf '%s\n---TURN---\n' "$last" >> "{}"

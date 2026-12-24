@@ -175,7 +175,7 @@ impl Fixture {
 
 fn write_fake_provider(path: &Path) {
     fs::write(path, r#"#!/bin/sh
-if [ -p /dev/stdin ]; then case " $* " in *--input-format*) ;; " -p "*) shift; set -- -p "$(cat)" "$@" ;; *" exec "*" - ") afn=$#; for afa in "$@"; do shift; afn=$((afn - 1)); [ "$afn" -eq 0 ] || set -- "$@" "$afa"; done; set -- "$@" "$(cat)" ;; esac; fi
+if [ -p /dev/stdin ]; then case " $* " in *--input-format*) ;; " -p "*) shift; set -- -p "$(/bin/cat)" "$@" ;; *" exec "*" - ") afn=$#; for afa in "$@"; do shift; afn=$((afn - 1)); [ "$afn" -eq 0 ] || set -- "$@" "$afa"; done; set -- "$@" "$(/bin/cat)" ;; esac; fi
 set -eu
 root=${0%/*}
 count=0
@@ -1015,6 +1015,10 @@ async fn bot_instructions_mention_does_not_auto_delegate_and_explicit_korean_men
     );
     let direct_prompt = fixture.invocation(1, "prompt");
     assert!(
+        direct_prompt.contains("B2B SaaS 온보딩 시장 조사"),
+        "{direct_prompt}"
+    );
+    assert!(
         !direct_prompt.contains("[협업 봇 @딥 드릴 분석 결과]"),
         "{direct_prompt}"
     );
@@ -1553,6 +1557,10 @@ async fn structured_memory_dedup_config_preservation_and_delegation_isolation_ac
     )
     .await;
     let delegated_argv = fixture.invocation(3, "argv");
+    assert!(
+        delegated_argv.contains("delegate memory check"),
+        "{delegated_argv}"
+    );
     for forbidden in [
         "OWN54",
         "BOUND_MEM54",
@@ -1589,6 +1597,7 @@ async fn structured_memory_dedup_config_preservation_and_delegation_isolation_ac
     )
     .await;
     let spoof_argv = fixture.invocation(5, "argv");
+    assert!(spoof_argv.contains("native question two"), "{spoof_argv}");
     for forbidden in [
         "OWN54",
         "BOUND_MEM54",

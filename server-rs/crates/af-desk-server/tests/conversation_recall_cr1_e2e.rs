@@ -304,7 +304,7 @@ fn build_recording_fake_claude(
         None => String::new(),
     };
     let script = format!(
-        "#!/bin/sh\nif [ -p /dev/stdin ]; then case \" $* \" in *--input-format*) ;; \" -p \"*) shift; set -- -p \"$(cat)\" \"$@\" ;; *\" exec \"*\" - \") afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$(cat)\" ;; esac; fi\n\
+        "#!/bin/sh\nif [ -p /dev/stdin ]; then case \" $* \" in *--input-format*) ;; \" -p \"*) shift; set -- -p \"$(/bin/cat)\" \"$@\" ;; *\" exec \"*\" - \") afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$(/bin/cat)\" ;; esac; fi\n\
          set -eu\n\
          echo call >> \"{}\"\n\
          n=$(wc -l < \"{}\" | tr -d ' ')\n\
@@ -838,6 +838,7 @@ async fn settings_api_toggles_conversation_quote_and_approved_recall_end_to_end(
     wait_for_session_idle_with_turns(port, &sid_a, 3).await;
     assert_eq!(provider_call_count(&count_file), 3);
     let prompt3 = fs::read_to_string(prompts_dir.join("prompt-3.txt")).expect("prompt-3");
+    assert!(prompt3.contains("plain follow up"), "{prompt3}");
     assert!(!prompt3.contains(sentinel), "{prompt3}");
 
     let (st, saved_off, _) = http_req(
@@ -1013,6 +1014,7 @@ async fn settings_api_toggles_conversation_quote_and_approved_recall_end_to_end(
     wait_for_session_idle_with_turns(port, &sid_c, 1).await;
     assert_eq!(provider_call_count(&count_file), 6);
     let prompt6 = fs::read_to_string(prompts_dir.join("prompt-6.txt")).expect("prompt-6");
+    assert!(prompt6.contains("first turn after revoke"), "{prompt6}");
     assert!(!prompt6.contains(sentinel), "{prompt6}");
 
     let (st, recall_off, _) = http_req(
@@ -1415,6 +1417,10 @@ async fn cr1_beyond_200_page2_subthread_archived_compact_restart_and_one_shot_is
     assert_eq!(provider_call_count(&count_file), 2);
 
     let prompt2 = fs::read_to_string(prompts_dir.join("prompt-2.txt")).expect("prompt 2");
+    assert!(
+        prompt2.contains("Second unrelated turn without quote."),
+        "{prompt2}"
+    );
     assert!(!prompt2.contains("--resume"));
     assert!(!prompt2.contains("fake-resume-cr1"));
     assert!(!prompt2.contains(old_text));
@@ -2512,7 +2518,7 @@ async fn cr1_r3_resume_isolation_retry_failover_and_minor_edge_cases() {
 
     let db_path = data_dir.join("agentflow.db");
     let script = format!(
-        "#!/bin/sh\nif [ -p /dev/stdin ]; then case \" $* \" in *--input-format*) ;; \" -p \"*) shift; set -- -p \"$(cat)\" \"$@\" ;; *\" exec \"*\" - \") afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$(cat)\" ;; esac; fi\n\
+        "#!/bin/sh\nif [ -p /dev/stdin ]; then case \" $* \" in *--input-format*) ;; \" -p \"*) shift; set -- -p \"$(/bin/cat)\" \"$@\" ;; *\" exec \"*\" - \") afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$(/bin/cat)\" ;; esac; fi\n\
          set -eu\n\
          echo call >> \"{count}\"\n\
          n=$(wc -l < \"{count}\" | tr -d ' ')\n\
@@ -3003,7 +3009,7 @@ async fn cr1_redesign_unified_reseed_handoff_claude_codex_and_fail_closed() {
     fs::create_dir_all(&prompts_dir).expect("prompts dir");
 
     let script = format!(
-        "#!/bin/sh\nif [ -p /dev/stdin ]; then case \" $* \" in *--input-format*) ;; \" -p \"*) shift; set -- -p \"$(cat)\" \"$@\" ;; *\" exec \"*\" - \") afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$(cat)\" ;; esac; fi\n\
+        "#!/bin/sh\nif [ -p /dev/stdin ]; then case \" $* \" in *--input-format*) ;; \" -p \"*) shift; set -- -p \"$(/bin/cat)\" \"$@\" ;; *\" exec \"*\" - \") afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$(/bin/cat)\" ;; esac; fi\n\
          set -eu\n\
          echo call >> \"{count}\"\n\
          n=$(wc -l < \"{count}\" | tr -d ' ')\n\
@@ -4091,7 +4097,7 @@ async fn cr1_issue_1004_paired_mobile_quote_reaches_claude_once_per_call() {
         &cli_path,
         &format!(
             r#"#!/bin/sh
-if [ -p /dev/stdin ]; then case " $* " in *--input-format*) ;; " -p "*) shift; set -- -p "$(cat)" "$@" ;; *" exec "*" - ") afn=$#; for afa in "$@"; do shift; afn=$((afn - 1)); [ "$afn" -eq 0 ] || set -- "$@" "$afa"; done; set -- "$@" "$(cat)" ;; esac; fi
+if [ -p /dev/stdin ]; then case " $* " in *--input-format*) ;; " -p "*) shift; set -- -p "$(/bin/cat)" "$@" ;; *" exec "*" - ") afn=$#; for afa in "$@"; do shift; afn=$((afn - 1)); [ "$afn" -eq 0 ] || set -- "$@" "$afa"; done; set -- "$@" "$(/bin/cat)" ;; esac; fi
 set -eu
 echo call >> "{count}"
 n=0

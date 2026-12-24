@@ -241,7 +241,7 @@ fn write_fake_provider(provider: &str, script_path: &Path, calls_dir: &Path, mod
     let dir = calls_dir.display();
     let mode_path = mode_file.display();
     let common_head = format!(
-        "#!/bin/sh\nif [ -p /dev/stdin ]; then case \" $* \" in *--input-format*) ;; \" -p \"*) shift; set -- -p \"$(cat)\" \"$@\" ;; *\" exec \"*\" - \") afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$(cat)\" ;; esac; fi\n\
+        "#!/bin/sh\nif [ -p /dev/stdin ]; then case \" $* \" in *--input-format*) ;; \" -p \"*) shift; set -- -p \"$(/bin/cat)\" \"$@\" ;; *\" exec \"*\" - \") afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$(/bin/cat)\" ;; esac; fi\n\
          set -eu\n\
          CALLS_DIR=\"{dir}\"\n\
          MODE_FILE=\"{mode_path}\"\n\
@@ -1091,6 +1091,9 @@ async fn deleted_instructions_agents_and_hooks_are_never_injected_across_all_thr
         wait_for_turns_settled(srv.port, &sid, 3).await;
 
         let turn3 = read_captured_turn_text(provider, &calls_dir.join("call-3.txt"));
+        if provider == "codex" {
+            assert!(turn3.contains("Turn 3 resumed steady"), "{turn3}");
+        }
         assert!(!turn3.contains("TEMP_RULE_DELETE_ME_551"));
         assert!(
             !turn3.contains(ACTIVE_INSTRUCTIONS_CLEARED_LINE),
@@ -1117,6 +1120,9 @@ async fn deleted_instructions_agents_and_hooks_are_never_injected_across_all_thr
         wait_for_turns_settled(srv.port, &sid, 4).await;
 
         let turn4 = read_captured_turn_text(provider, &calls_dir.join("call-4.txt"));
+        if provider == "codex" {
+            assert!(turn4.contains("Turn 4 after compact"), "{turn4}");
+        }
         assert!(
             !turn4.contains("TEMP_RULE_DELETE_ME_551"),
             "{provider}: deleted instructions must never return after compact: {turn4}"
@@ -1831,6 +1837,7 @@ async fn post_compaction_and_restart_deleted_instructions_emit_clear_directive_o
     wait_for_turns_settled(srv.port, &sid, 4).await;
 
     let turn4 = read_captured_turn_text("codex", &calls_dir.join("call-4.txt"));
+    assert!(turn4.contains("Turn 4 steady resumed"), "{turn4}");
     assert!(
         !turn4.contains(ACTIVE_INSTRUCTIONS_CLEARED_LINE),
         "steady resumed turn after clear must omit clear directive: {turn4}"
@@ -1888,6 +1895,7 @@ async fn post_compaction_and_restart_deleted_instructions_emit_clear_directive_o
     wait_for_turns_settled(restarted.port, &sid, 7).await;
 
     let turn7 = read_captured_turn_text("codex", &calls_dir.join("call-7.txt"));
+    assert!(turn7.contains("Turn 7 steady after restart"), "{turn7}");
     assert!(
         !turn7.contains(ACTIVE_INSTRUCTIONS_CLEARED_LINE),
         "second resumed turn after restart must omit clear directive: {turn7}"
