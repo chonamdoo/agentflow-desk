@@ -1041,7 +1041,7 @@ describe("SwarmApproval C21/C53 approval, partial failure, unknown state, and ex
     expect(retryBatch).toHaveBeenCalledWith("p1", "batch-1", "sha-v1", ["beta"]);
   });
 
-  it("wires HTTP listBatches, retryBatch and swarm_batch realtime frame parsing", async () => {
+  it("wires HTTP listBatches, inspectBatch, retryBatch and swarm_batch realtime frame parsing", async () => {
     const calls: Array<{ url: string; method: string; body?: string }> = [];
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const url = typeof input === "string" ? input : input.toString();
@@ -1077,6 +1077,9 @@ describe("SwarmApproval C21/C53 approval, partial failure, unknown state, and ex
     expect(listed.batches).toHaveLength(1);
     expect(listed.batches[0]?.state).toBe("partial_failure");
 
+    const inspected = await api.inspectBatch("p1", "batch-1");
+    expect(inspected.batchId).toBe("batch-1");
+
     const retriedAll = await api.retryBatch("p1", "batch-1", "sha-v1", ["gamma", "delta"]);
     expect(retriedAll.preserved[0]?.afRunId).toBe("af-run-alpha-1");
     expect(retriedAll.unknown).toHaveLength(1);
@@ -1089,14 +1092,15 @@ describe("SwarmApproval C21/C53 approval, partial failure, unknown state, and ex
     );
     expect(calls.map((c) => `${c.method} ${c.url}`)).toEqual([
       "GET http://127.0.0.1:4318/api/projects/p1/swarm/batches?state=all",
+      "GET http://127.0.0.1:4318/api/projects/p1/swarm/batches/batch-1",
       "POST http://127.0.0.1:4318/api/projects/p1/swarm/batches/batch-1/retry",
       "POST http://127.0.0.1:4318/api/projects/p1/swarm/batches/batch-1/retry",
     ]);
-    expect(JSON.parse(calls[1]?.body ?? "{}")).toEqual({
+    expect(JSON.parse(calls[2]?.body ?? "{}")).toEqual({
       planSha: "sha-v1",
       sliceRefs: ["gamma", "delta"],
     });
-    expect(JSON.parse(calls[2]?.body ?? "{}")).toEqual({
+    expect(JSON.parse(calls[3]?.body ?? "{}")).toEqual({
       planSha: "sha-v1",
       sliceRefs: ["gamma"],
     });
