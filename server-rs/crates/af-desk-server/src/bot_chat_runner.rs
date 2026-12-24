@@ -10621,6 +10621,13 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
         );
     }
 
+    fn wait_until_next_write_is_newer() {
+        let written = chrono::Utc::now().timestamp_millis();
+        while chrono::Utc::now().timestamp_millis() <= written + 1 {
+            std::thread::yield_now();
+        }
+    }
+
     #[tokio::test]
     async fn implicit_primary_bot_rate_limit_uses_pool_generation_and_rejects_stale() {
         let dir = std::env::temp_dir().join(format!("bot-imp-gen-{}", uuid::Uuid::new_v4()));
@@ -10683,6 +10690,7 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
             .expect("limited pool");
         assert!(limited_pool.primary_limited);
 
+        wait_until_next_write_is_newer();
         set_bot_account_rate_limit(&db, "codex", eff, fresh_gen, None, false).await;
         let cleared_pool = resolve_subagent_pool_on_db(&db, &dir, "imp-bot", "codex", None, 0)
             .expect("cleared pool");
@@ -10846,7 +10854,7 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
             status: "limited".to_string(),
             used_percent: Some(100.0),
             resets_at: Some(future),
-            observed_at: None,
+            observed_at: Some((chrono::Utc::now() - chrono::Duration::seconds(1)).to_rfc3339()),
             session_id: None,
         })
         .expect("rate limit claude");
@@ -10863,7 +10871,7 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
             status: "limited".to_string(),
             used_percent: Some(100.0),
             resets_at: Some(past),
-            observed_at: None,
+            observed_at: Some(chrono::Utc::now().to_rfc3339()),
             session_id: None,
         })
         .expect("expired limit");
