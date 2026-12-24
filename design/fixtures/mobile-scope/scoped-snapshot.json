@@ -1,0 +1,1949 @@
+{
+  "af": {
+    "attach": {
+      "active_runs": [],
+      "blocked": [],
+      "host_id": null,
+      "reason": null,
+      "running": true
+    },
+    "cards": [
+      {
+        "card_state": "IDLE",
+        "exec_args": null,
+        "host": "0190a1b2-c3d4-7e5f-8a9b-00000000f00d",
+        "key": "card:pub-alpha",
+        "origin": "card:pub-alpha",
+        "project": "pub-alpha",
+        "provider": "claude",
+        "request_id": null,
+        "run": "0190a1b2-c3d4-7e5f-8a9b-0000000000a1",
+        "title": "Card pub-alpha"
+      }
+    ],
+    "hold": null,
+    "host_state_root": null,
+    "projects": [
+      {
+        "cards": [
+          {
+            "card_state": "IDLE",
+            "exec_args": null,
+            "host": "0190a1b2-c3d4-7e5f-8a9b-00000000f00d",
+            "key": "card:pub-alpha",
+            "origin": "card:pub-alpha",
+            "project": "pub-alpha",
+            "provider": "claude",
+            "request_id": null,
+            "run": "0190a1b2-c3d4-7e5f-8a9b-0000000000a1",
+            "title": "Card pub-alpha"
+          }
+        ],
+        "hold": null,
+        "id": "pub-alpha",
+        "kit": {
+          "version": "1.0.0"
+        },
+        "path": "/work/work-alpha",
+        "runs": [
+          {
+            "attempt": {
+              "n": 1,
+              "task": "t1"
+            },
+            "branch": "af/0190a1b2-c3d4-7e5f-8a9b-0000000000a1",
+            "card_state": "IDLE",
+            "desired": "live",
+            "exec_args": [
+              "--permission-mode",
+              "auto"
+            ],
+            "host": "0190a1b2-c3d4-7e5f-8a9b-00000000f00d",
+            "origin": "card:pub-alpha",
+            "provider": "claude",
+            "run": "0190a1b2-c3d4-7e5f-8a9b-0000000000a1",
+            "turns": 0,
+            "worktree": "/work/wt-pub-alpha"
+          }
+        ],
+        "scope": null,
+        "state_root_mismatch": false
+      }
+    ],
+    "runs": [
+      {
+        "attempt": {
+          "n": 1,
+          "task": "t1"
+        },
+        "branch": "af/0190a1b2-c3d4-7e5f-8a9b-0000000000a1",
+        "card_state": "IDLE",
+        "desired": "live",
+        "exec_args": [
+          "--permission-mode",
+          "auto"
+        ],
+        "host": "0190a1b2-c3d4-7e5f-8a9b-00000000f00d",
+        "origin": "card:pub-alpha",
+        "project": "pub-alpha",
+        "provider": "claude",
+        "run": "0190a1b2-c3d4-7e5f-8a9b-0000000000a1",
+        "turns": 0,
+        "worktree": "/work/wt-pub-alpha"
+      }
+    ],
+    "state_root": "",
+    "state_root_mismatch": false,
+    "state_root_warning": null,
+    "unregistered_scopes": []
+  },
+  "afInboxVersion": {
+    "revision": 4,
+    "serverId": "f3cb5db9-5fc6-47cf-b6e9-0ad8aea1b9cc"
+  },
+  "archivedSessionCounts": {},
+  "automations": [],
+  "capabilities": {
+    "items": {
+      "af.effort_max": {
+        "reason": "disabled",
+        "state": "unavailable"
+      },
+      "af.gc_run": {
+        "reason": "missing_dependency",
+        "state": "unavailable"
+      },
+      "af.incident_publish": {
+        "reason": "disabled",
+        "state": "unavailable"
+      },
+      "af.parallel_review": {
+        "reason": "disabled",
+        "state": "unavailable"
+      },
+      "af.stage_models": {
+        "reason": "disabled",
+        "state": "unavailable"
+      },
+      "af.unverified_start_models": {
+        "reason": "disabled",
+        "state": "unavailable"
+      },
+      "agent_config.diff": {
+        "state": "available"
+      },
+      "agent_config.hooks_skills_write": {
+        "reason": "disabled",
+        "state": "unavailable"
+      },
+      "app.self_update": {
+        "reason": "disabled",
+        "state": "unavailable"
+      },
+      "automations.extended_guards": {
+        "state": "available"
+      },
+      "automations.import": {
+        "state": "available"
+      },
+      "automations.power_gate": {
+        "state": "available"
+      },
+      "automations.starter": {
+        "state": "available"
+      },
+      "automations.templates": {
+        "state": "available"
+      },
+      "automations.upcoming": {
+        "state": "available"
+      },
+      "bots.action_tickets": {
+        "state": "available"
+      },
+      "bots.backup_restore": {
+        "state": "available"
+      },
+      "bots.browser": {
+        "state": "available"
+      },
+      "bots.computer_control": {
+        "reason": "missing_dependency",
+        "state": "unavailable"
+      },
+      "bots.library_index": {
+        "state": "available"
+      },
+      "bots.memory_restore_review": {
+        "reason": "disabled",
+        "state": "unavailable"
+      },
+      "bots.onboarding": {
+        "state": "available"
+      },
+      "bots.result_checklists": {
+        "state": "available"
+      },
+      "bots.routine_run_once_on_wake": {
+        "state": "available"
+      },
+      "bots.templates": {
+        "state": "available"
+      },
+      "bots.workflow_definitions": {
+        "state": "available"
+      },
+      "bots.workflow_handoff_steps": {
+        "state": "available"
+      },
+      "bots.workflow_triggers_skills": {
+        "state": "available"
+      },
+      "channels.delivery": {
+        "state": "available"
+      },
+      "channels.webhook_bot_wake": {
+        "state": "available"
+      },
+      "connectors.runtime": {
+        "state": "available"
+      },
+      "factory.follow_ups": {
+        "state": "available"
+      },
+      "factory.set_type": {
+        "state": "available"
+      },
+      "github.pr_merge": {
+        "state": "available"
+      },
+      "github.sync": {
+        "state": "available"
+      },
+      "images.connection_test": {
+        "state": "available"
+      },
+      "images.remote_fetch": {
+        "state": "available"
+      },
+      "lsp.bridge": {
+        "reason": "disabled",
+        "state": "unavailable"
+      },
+      "lsp.manager": {
+        "reason": "disabled",
+        "state": "unavailable"
+      },
+      "mcp_marketplace.install_test": {
+        "state": "available"
+      },
+      "mcp_marketplace.preview": {
+        "state": "available"
+      },
+      "mobile.biometric": {
+        "state": "available"
+      },
+      "mobile.push": {
+        "state": "available"
+      },
+      "oncall.repro": {
+        "state": "available"
+      },
+      "oncall.repro_mobile_lease": {
+        "state": "available"
+      },
+      "personal_assist.action": {
+        "reason": "disabled",
+        "state": "unavailable"
+      },
+      "personal_assist.connector_read": {
+        "reason": "disabled",
+        "state": "unavailable"
+      },
+      "personal_assist.device_query": {
+        "reason": "disabled",
+        "state": "unavailable"
+      },
+      "personal_assist.reply_style": {
+        "reason": "disabled",
+        "state": "unavailable"
+      },
+      "personal_assist.web_handoff": {
+        "reason": "disabled",
+        "state": "unavailable"
+      },
+      "personal_assist.web_read": {
+        "reason": "disabled",
+        "state": "unavailable"
+      },
+      "projects.materials": {
+        "state": "available"
+      },
+      "providers.agy_read_only": {
+        "reason": "disabled",
+        "state": "unavailable"
+      },
+      "providers.anthropic_messages": {
+        "reason": "disabled",
+        "state": "unavailable"
+      },
+      "providers.cli_auto_update": {
+        "reason": "disabled",
+        "state": "unavailable"
+      },
+      "providers.cli_update": {
+        "state": "available"
+      },
+      "providers.google_generate_content": {
+        "reason": "disabled",
+        "state": "unavailable"
+      },
+      "providers.history": {
+        "state": "available"
+      },
+      "providers.multi_account_login": {
+        "reason": "disabled",
+        "state": "unavailable"
+      },
+      "providers.openai_responses": {
+        "reason": "disabled",
+        "state": "unavailable"
+      },
+      "qa.headless_browser": {
+        "state": "available"
+      },
+      "qa.ios_simulator_advanced": {
+        "reason": "unsupported_platform",
+        "state": "unavailable"
+      },
+      "qa.ios_simulator_input": {
+        "state": "available"
+      },
+      "qa.mobile_tooling": {
+        "state": "available"
+      },
+      "qa.summary_model": {
+        "state": "available"
+      },
+      "sessions.approved_recall": {
+        "reason": "disabled",
+        "state": "unavailable"
+      },
+      "sessions.checkpoints": {
+        "state": "available"
+      },
+      "sessions.conversation_quote": {
+        "reason": "disabled",
+        "state": "unavailable"
+      },
+      "sessions.handoff": {
+        "state": "available"
+      },
+      "sessions.material_ref_guard": {
+        "state": "available"
+      },
+      "sessions.pr_feedback": {
+        "state": "available"
+      },
+      "sessions.promote": {
+        "state": "available"
+      },
+      "sessions.review": {
+        "state": "available"
+      },
+      "sessions.side_chat": {
+        "state": "available"
+      },
+      "sessions.starter_issues": {
+        "state": "available"
+      },
+      "settings.utility_model": {
+        "state": "available"
+      },
+      "setup.claude_sdk": {
+        "state": "available"
+      },
+      "skills.sync": {
+        "reason": "disabled",
+        "state": "unavailable"
+      },
+      "studios.backup_verify": {
+        "state": "available"
+      },
+      "studios.bot_command": {
+        "state": "available"
+      },
+      "voice.local_stt": {
+        "state": "available"
+      },
+      "voice.speech": {
+        "state": "available"
+      },
+      "workbench.browser": {
+        "state": "available"
+      }
+    },
+    "schema": 1
+  },
+  "executionMatrix": {
+    "agy": {
+      "automation": {
+        "allowed": true,
+        "code": null,
+        "effectiveAutonomy": "supervised",
+        "reason": null
+      },
+      "bot": {
+        "allowed": false,
+        "code": "capability_unavailable",
+        "effectiveAutonomy": null,
+        "reason": "The provider does not support read-only execution."
+      },
+      "room": {
+        "allowed": false,
+        "code": "capability_unavailable",
+        "effectiveAutonomy": null,
+        "reason": "The provider does not support read-only execution."
+      },
+      "session": {
+        "allowed": true,
+        "code": null,
+        "effectiveAutonomy": "supervised",
+        "reason": null
+      },
+      "swarm": {
+        "allowed": false,
+        "code": "capability_unavailable",
+        "effectiveAutonomy": null,
+        "reason": "The provider does not support read-only execution."
+      },
+      "workflow": {
+        "allowed": false,
+        "code": "capability_unavailable",
+        "effectiveAutonomy": null,
+        "reason": "The provider does not support read-only execution."
+      }
+    },
+    "claude": {
+      "automation": {
+        "allowed": true,
+        "code": null,
+        "effectiveAutonomy": "supervised",
+        "reason": null
+      },
+      "bot": {
+        "allowed": true,
+        "code": null,
+        "effectiveAutonomy": "read_only",
+        "reason": null
+      },
+      "room": {
+        "allowed": true,
+        "code": null,
+        "effectiveAutonomy": "read_only",
+        "reason": null
+      },
+      "session": {
+        "allowed": true,
+        "code": null,
+        "effectiveAutonomy": "supervised",
+        "reason": null
+      },
+      "swarm": {
+        "allowed": true,
+        "code": null,
+        "effectiveAutonomy": "read_only",
+        "reason": null
+      },
+      "workflow": {
+        "allowed": true,
+        "code": null,
+        "effectiveAutonomy": "read_only",
+        "reason": null
+      }
+    },
+    "codex": {
+      "automation": {
+        "allowed": true,
+        "code": null,
+        "effectiveAutonomy": "supervised",
+        "reason": null
+      },
+      "bot": {
+        "allowed": true,
+        "code": null,
+        "effectiveAutonomy": "read_only",
+        "reason": null
+      },
+      "room": {
+        "allowed": true,
+        "code": null,
+        "effectiveAutonomy": "read_only",
+        "reason": null
+      },
+      "session": {
+        "allowed": true,
+        "code": null,
+        "effectiveAutonomy": "supervised",
+        "reason": null
+      },
+      "swarm": {
+        "allowed": true,
+        "code": null,
+        "effectiveAutonomy": "read_only",
+        "reason": null
+      },
+      "workflow": {
+        "allowed": true,
+        "code": null,
+        "effectiveAutonomy": "read_only",
+        "reason": null
+      }
+    }
+  },
+  "features": {
+    "automations": false
+  },
+  "generatedAt": "2026-12-22T15:40:40.908647+00:00",
+  "hostMode": "normal",
+  "inbox": [
+    {
+      "attempts": 1,
+      "automationRunId": null,
+      "body": null,
+      "createdAt": "2026-12-22T00:00:00Z",
+      "id": "inbox-alpha",
+      "issue": null,
+      "itemId": null,
+      "kind": "info",
+      "notify": "needs_you",
+      "pr": null,
+      "priority": "normal",
+      "projectId": "pub-alpha",
+      "requestId": null,
+      "resolution": null,
+      "resolvedAt": null,
+      "sessionId": "1b5366d3-1cf5-4618-9e7b-fe3dfdb0dad4",
+      "status": "open",
+      "threadId": null,
+      "title": "inbox-alpha",
+      "updatedAt": "2026-12-22T00:00:00Z"
+    }
+  ],
+  "projects": [
+    {
+      "agentCiEnv": true,
+      "archivedAt": null,
+      "autonomy": null,
+      "autonomyMode": "assisted",
+      "createdAt": "2026-12-22T15:40:40.425857+00:00",
+      "defaultAccounts": {},
+      "defaultBranch": null,
+      "defaultEffort": null,
+      "defaultModel": null,
+      "defaultProvider": null,
+      "execution": {
+        "backend": "local"
+      },
+      "id": "pub-alpha",
+      "isGitRepo": false,
+      "killSwitch": false,
+      "kind": "local",
+      "name": "Alpha Visible",
+      "noCommentPolicy": false,
+      "path": "/work/work-alpha",
+      "pinned": false,
+      "slug": "alpha-visible",
+      "sortOrder": 0,
+      "timezone": null,
+      "updatedAt": "2026-12-22T15:40:40.425857+00:00",
+      "visionPath": ".agent-flow/VISION.md"
+    }
+  ],
+  "providers": [
+    {
+      "aliases": [
+        "claude-code"
+      ],
+      "capabilities": {
+        "afCodingDelegation": true,
+        "autoFallback": true,
+        "concurrentMultiAccount": false,
+        "identityVerification": false,
+        "individualLogout": false,
+        "isolatedMultiProfile": false,
+        "latestVersionCheck": false,
+        "liveSubagentStream": true,
+        "liveTodoStream": true,
+        "officialLogin": false,
+        "optInAutoUpdate": false,
+        "perAccountUsageSource": false,
+        "readOnly": true,
+        "reasoningEffort": true,
+        "routingTools": false
+      },
+      "cliSyncPath": ".claude/CLAUDE.md",
+      "cliSyncSupported": true,
+      "configRoot": "claude",
+      "displayName": "Claude",
+      "enabled": true,
+      "id": "claude",
+      "loginCommand": "claude auth login",
+      "loginDeferredToSession": false,
+      "manualRefreshOnly": false,
+      "modelRefresh": "background",
+      "setupLabel": "Claude Code",
+      "setupSubtitle": "Anthropic 구독 CLI"
+    },
+    {
+      "aliases": [],
+      "capabilities": {
+        "afCodingDelegation": true,
+        "autoFallback": true,
+        "concurrentMultiAccount": false,
+        "identityVerification": false,
+        "individualLogout": false,
+        "isolatedMultiProfile": false,
+        "latestVersionCheck": false,
+        "liveSubagentStream": true,
+        "liveTodoStream": true,
+        "officialLogin": false,
+        "optInAutoUpdate": false,
+        "perAccountUsageSource": false,
+        "readOnly": true,
+        "reasoningEffort": true,
+        "routingTools": false
+      },
+      "cliSyncPath": ".codex/AGENTS.md",
+      "cliSyncSupported": true,
+      "configRoot": "codex",
+      "displayName": "Codex",
+      "enabled": true,
+      "id": "codex",
+      "loginCommand": "codex login",
+      "loginDeferredToSession": false,
+      "manualRefreshOnly": false,
+      "modelRefresh": "background",
+      "setupLabel": "Codex",
+      "setupSubtitle": "OpenAI 구독 CLI"
+    },
+    {
+      "aliases": [
+        "antigravity"
+      ],
+      "capabilities": {
+        "afCodingDelegation": false,
+        "autoFallback": false,
+        "concurrentMultiAccount": false,
+        "identityVerification": false,
+        "individualLogout": false,
+        "isolatedMultiProfile": false,
+        "latestVersionCheck": false,
+        "liveSubagentStream": false,
+        "liveTodoStream": false,
+        "officialLogin": false,
+        "optInAutoUpdate": false,
+        "perAccountUsageSource": false,
+        "readOnly": false,
+        "reasoningEffort": true,
+        "routingTools": true
+      },
+      "cliSyncPath": ".gemini/GEMINI.md",
+      "cliSyncSupported": true,
+      "configRoot": null,
+      "displayName": "Antigravity",
+      "enabled": true,
+      "id": "agy",
+      "loginCommand": "agy acp --login",
+      "loginDeferredToSession": true,
+      "manualRefreshOnly": true,
+      "modelRefresh": "manual",
+      "setupLabel": "Antigravity (agy)",
+      "setupSubtitle": "Antigravity 구독 CLI"
+    }
+  ],
+  "roleSessions": {
+    "orchestrator": null,
+    "pms": {
+      "pub-alpha": "1b5366d3-1cf5-4618-9e7b-fe3dfdb0dad4"
+    }
+  },
+  "runner": {
+    "lastError": null,
+    "providers": [
+      {
+        "capabilities": {
+          "approvals": true,
+          "discoveryError": null,
+          "discoveryStatus": "pending",
+          "fetchedAt": null,
+          "fork": false,
+          "images": false,
+          "interrupt": true,
+          "liveSubagentStream": true,
+          "liveTodoStream": true,
+          "mcp": true,
+          "oneShot": true,
+          "planMode": false,
+          "readOnly": true,
+          "reasoningEffort": true,
+          "resume": true,
+          "rollback": false,
+          "skills": true,
+          "steer": false,
+          "subagents": false,
+          "userQuestions": false
+        },
+        "displayName": "Claude",
+        "id": "claude",
+        "models": []
+      },
+      {
+        "capabilities": {
+          "approvals": true,
+          "discoveryError": null,
+          "discoveryStatus": "pending",
+          "fetchedAt": null,
+          "fork": false,
+          "images": false,
+          "interrupt": true,
+          "liveSubagentStream": true,
+          "liveTodoStream": true,
+          "mcp": true,
+          "oneShot": false,
+          "planMode": false,
+          "readOnly": true,
+          "reasoningEffort": true,
+          "resume": true,
+          "rollback": false,
+          "skills": true,
+          "steer": false,
+          "subagents": false,
+          "userQuestions": false
+        },
+        "displayName": "Codex",
+        "id": "codex",
+        "models": []
+      },
+      {
+        "capabilities": {
+          "approvals": true,
+          "discoveryError": null,
+          "discoveryStatus": "pending",
+          "fetchedAt": null,
+          "fork": false,
+          "images": false,
+          "interrupt": true,
+          "liveSubagentStream": false,
+          "liveTodoStream": false,
+          "mcp": true,
+          "oneShot": false,
+          "planMode": false,
+          "readOnly": false,
+          "reasoningEffort": true,
+          "resume": true,
+          "rollback": false,
+          "skills": true,
+          "steer": false,
+          "subagents": false,
+          "userQuestions": false
+        },
+        "displayName": "Antigravity",
+        "id": "agy",
+        "models": []
+      }
+    ],
+    "responsive": false,
+    "runnerId": null,
+    "state": "disconnected",
+    "version": null
+  },
+  "runners": [
+    {
+      "backend": "local",
+      "createdAt": "2026-12-22T00:00:00Z",
+      "home": false,
+      "id": "runner-alpha",
+      "imageVersion": null,
+      "lastError": "runner-alpha",
+      "lastSeenAt": null,
+      "projectId": "proj-alpha",
+      "runnerId": "runner-alpha",
+      "sandboxRef": null,
+      "sessionId": "1b5366d3-1cf5-4618-9e7b-fe3dfdb0dad4",
+      "state": "connected",
+      "version": null
+    }
+  ],
+  "scheduled": [],
+  "seq": 18,
+  "serverVersion": "0.9.0-2616",
+  "sessions": [
+    {
+      "accountId": null,
+      "afAttempt": null,
+      "afRun": null,
+      "afTask": null,
+      "archivedAt": null,
+      "automationRunId": null,
+      "autonomy": "read_only",
+      "baseBranch": null,
+      "branch": null,
+      "checks": null,
+      "createdAt": "2026-12-22T15:40:40.439261+00:00",
+      "cwd": "/private/work/data-workspaces/leaders/proj-alpha",
+      "effort": null,
+      "endedAt": null,
+      "forkedFrom": null,
+      "id": "1b5366d3-1cf5-4618-9e7b-fe3dfdb0dad4",
+      "issue": null,
+      "mcpServers": null,
+      "model": null,
+      "parentSessionId": null,
+      "planMode": false,
+      "pr": null,
+      "progress": null,
+      "projectId": "pub-alpha",
+      "provider": "claude",
+      "purpose": "Alpha Session",
+      "result": null,
+      "resumeToken": null,
+      "role": "pm",
+      "rootThreadId": "865148b4-effb-4de6-9cbf-9dd7a81a4ad2",
+      "runnerId": null,
+      "scope": {
+        "projectId": "pub-alpha"
+      },
+      "startError": null,
+      "startedBy": {
+        "kind": "user"
+      },
+      "status": "idle",
+      "title": "Alpha Session",
+      "updatedAt": "2026-12-22T15:40:40.439261+00:00",
+      "workKey": "session:1b5366d3-1cf5-4618-9e7b-fe3dfdb0dad4",
+      "worktreePath": null,
+      "worktreeRemovedAt": null
+    },
+    {
+      "accountId": null,
+      "afAttempt": null,
+      "afRun": null,
+      "afTask": null,
+      "archivedAt": null,
+      "automationRunId": null,
+      "autonomy": "read_only",
+      "baseBranch": null,
+      "branch": null,
+      "checks": null,
+      "createdAt": "2026-12-22T15:40:40.441820+00:00",
+      "cwd": "/work/work-alpha",
+      "effort": null,
+      "endedAt": null,
+      "forkedFrom": null,
+      "id": "a2f0a749-aa05-4ee6-86fa-20d34f32e45a",
+      "issue": null,
+      "mcpServers": null,
+      "model": null,
+      "parentSessionId": null,
+      "planMode": false,
+      "pr": null,
+      "progress": null,
+      "projectId": "pub-alpha",
+      "provider": "claude",
+      "purpose": "Alpha Public Session",
+      "result": null,
+      "resumeToken": null,
+      "role": "pm",
+      "rootThreadId": "3afd17e0-5d45-4c60-972d-ac36d653d8fe",
+      "runnerId": null,
+      "scope": {
+        "projectId": "pub-alpha"
+      },
+      "startError": null,
+      "startedBy": {
+        "kind": "user"
+      },
+      "status": "idle",
+      "title": "Alpha Public Session",
+      "updatedAt": "2026-12-22T15:40:40.441820+00:00",
+      "workKey": "session:a2f0a749-aa05-4ee6-86fa-20d34f32e45a",
+      "worktreePath": null,
+      "worktreeRemovedAt": null
+    }
+  ],
+  "settings": {
+    "af": {
+      "attach": {
+        "backoffMs": 300000,
+        "fastExitThresholdMs": 10000,
+        "maxFastExits": 3,
+        "maxStalledTurns": 5
+      }
+    },
+    "appearance": {
+      "language": "ko",
+      "theme": "system"
+    },
+    "autonomy": {
+      "default": "auto"
+    },
+    "factory": {
+      "enabled": false,
+      "killSwitch": false,
+      "killSwitchRevision": 0
+    },
+    "imageGeneration": {
+      "projects": {
+        "pub-alpha": {
+          "dailyLimit": 3
+        }
+      }
+    },
+    "locale": "ko",
+    "mobile": {
+      "allowConversationAccountSwitch": false
+    },
+    "projects": {
+      "proj-alpha": {
+        "autonomy": "read_only"
+      }
+    },
+    "providers": {
+      "accountFailover": {
+        "agy": {
+          "autoDowngradeModelOnLimit": false,
+          "autoSwitchOnLimit": false,
+          "backupAccountIds": [],
+          "fallbackModels": []
+        },
+        "claude": {
+          "autoDowngradeModelOnLimit": false,
+          "autoSwitchOnLimit": false,
+          "backupAccountIds": [],
+          "fallbackModels": []
+        },
+        "codex": {
+          "autoDowngradeModelOnLimit": false,
+          "autoSwitchOnLimit": false,
+          "backupAccountIds": [],
+          "fallbackModels": []
+        }
+      },
+      "allowlist": [
+        {
+          "account": "default",
+          "model": "claude-fable-5",
+          "provider": "claude"
+        },
+        {
+          "account": "default",
+          "model": "claude-fable-5-1",
+          "provider": "claude"
+        },
+        {
+          "account": "default",
+          "model": "claude-fable-5-2",
+          "provider": "claude"
+        },
+        {
+          "account": "default",
+          "model": "claude-haiku-4-5",
+          "provider": "claude"
+        },
+        {
+          "account": "default",
+          "model": "claude-haiku-5-5",
+          "provider": "claude"
+        },
+        {
+          "account": "default",
+          "model": "claude-opus-4",
+          "provider": "claude"
+        },
+        {
+          "account": "default",
+          "model": "claude-opus-4-1",
+          "provider": "claude"
+        },
+        {
+          "account": "default",
+          "model": "claude-opus-4-5",
+          "provider": "claude"
+        },
+        {
+          "account": "default",
+          "model": "claude-opus-4-6",
+          "provider": "claude"
+        },
+        {
+          "account": "default",
+          "model": "claude-opus-4-7",
+          "provider": "claude"
+        },
+        {
+          "account": "default",
+          "model": "claude-opus-4-8",
+          "provider": "claude"
+        },
+        {
+          "account": "default",
+          "model": "claude-opus-5",
+          "provider": "claude"
+        },
+        {
+          "account": "default",
+          "model": "claude-opus-5-5",
+          "provider": "claude"
+        },
+        {
+          "account": "default",
+          "model": "claude-sonnet-4-5",
+          "provider": "claude"
+        },
+        {
+          "account": "default",
+          "model": "claude-sonnet-4-6",
+          "provider": "claude"
+        },
+        {
+          "account": "default",
+          "model": "claude-sonnet-5",
+          "provider": "claude"
+        },
+        {
+          "account": "default",
+          "model": "claude-sonnet-5-5",
+          "provider": "claude"
+        },
+        {
+          "account": "default",
+          "model": "default",
+          "provider": "claude"
+        },
+        {
+          "account": "default",
+          "model": "fable",
+          "provider": "claude"
+        },
+        {
+          "account": "default",
+          "model": "haiku",
+          "provider": "claude"
+        },
+        {
+          "account": "default",
+          "model": "opus",
+          "provider": "claude"
+        },
+        {
+          "account": "default",
+          "model": "sonnet",
+          "provider": "claude"
+        },
+        {
+          "account": "default",
+          "model": "default",
+          "provider": "codex"
+        },
+        {
+          "account": "default",
+          "model": "gpt-5",
+          "provider": "codex"
+        },
+        {
+          "account": "default",
+          "model": "gpt-5-codex",
+          "provider": "codex"
+        },
+        {
+          "account": "default",
+          "model": "gpt-5-mini",
+          "provider": "codex"
+        },
+        {
+          "account": "default",
+          "model": "gpt-5.1",
+          "provider": "codex"
+        },
+        {
+          "account": "default",
+          "model": "gpt-5.1-codex",
+          "provider": "codex"
+        },
+        {
+          "account": "default",
+          "model": "gpt-5.1-codex-max",
+          "provider": "codex"
+        },
+        {
+          "account": "default",
+          "model": "gpt-5.1-codex-mini",
+          "provider": "codex"
+        },
+        {
+          "account": "default",
+          "model": "gpt-5.2",
+          "provider": "codex"
+        },
+        {
+          "account": "default",
+          "model": "gpt-5.2-codex",
+          "provider": "codex"
+        },
+        {
+          "account": "default",
+          "model": "gpt-5.3-codex",
+          "provider": "codex"
+        },
+        {
+          "account": "default",
+          "model": "gpt-5.4",
+          "provider": "codex"
+        },
+        {
+          "account": "default",
+          "model": "gpt-5.4-mini",
+          "provider": "codex"
+        },
+        {
+          "account": "default",
+          "model": "gpt-5.5",
+          "provider": "codex"
+        },
+        {
+          "account": "default",
+          "model": "gpt-5.6-luna",
+          "provider": "codex"
+        },
+        {
+          "account": "default",
+          "model": "gpt-5.6-sol",
+          "provider": "codex"
+        },
+        {
+          "account": "default",
+          "model": "gpt-5.6-terra",
+          "provider": "codex"
+        },
+        {
+          "account": "default",
+          "model": "gpt-6-astra",
+          "provider": "codex"
+        },
+        {
+          "account": "default",
+          "model": "gpt-6-luna",
+          "provider": "codex"
+        },
+        {
+          "account": "default",
+          "model": "gpt-6-sol",
+          "provider": "codex"
+        },
+        {
+          "account": "default",
+          "model": "gpt-6.1-sol",
+          "provider": "codex"
+        },
+        {
+          "account": "default",
+          "model": "gpt-6.1-terra",
+          "provider": "codex"
+        },
+        {
+          "account": "default",
+          "model": "gpt-6.2-astra",
+          "provider": "codex"
+        },
+        {
+          "account": "default",
+          "model": "gpt-6.2-sol",
+          "provider": "codex"
+        },
+        {
+          "account": "default",
+          "model": "o3",
+          "provider": "codex"
+        },
+        {
+          "account": "default",
+          "model": "o4-mini",
+          "provider": "codex"
+        },
+        {
+          "account": "default",
+          "model": "claude-fable-5",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "claude-fable-5-1",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "claude-fable-5-1-high",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "claude-fable-5-1-low",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "claude-fable-5-1-medium",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "claude-fable-5-1-xhigh",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "claude-fable-5-2",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "claude-fable-5-2-high",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "claude-fable-5-2-low",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "claude-fable-5-2-medium",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "claude-fable-5-2-xhigh",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "claude-fable-5-high",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "claude-fable-5-low",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "claude-fable-5-medium",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "claude-fable-5-xhigh",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "claude-haiku-4-5",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "claude-haiku-4-5-high",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "claude-haiku-4-5-low",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "claude-haiku-4-5-medium",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "claude-haiku-4-5-xhigh",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "claude-haiku-5-5",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "claude-haiku-5-5-high",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "claude-haiku-5-5-low",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "claude-haiku-5-5-medium",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "claude-haiku-5-5-xhigh",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "claude-opus-4",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "claude-opus-4-1",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "claude-opus-4-1-high",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "claude-opus-4-1-low",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "claude-opus-4-1-medium",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "claude-opus-4-1-xhigh",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "claude-opus-4-5",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "claude-opus-4-5-high",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "claude-opus-4-5-low",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "claude-opus-4-5-medium",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "claude-opus-4-5-xhigh",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "claude-opus-4-6",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "claude-opus-4-6-high",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "claude-opus-4-6-low",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "claude-opus-4-6-medium",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "claude-opus-4-6-xhigh",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "claude-opus-4-7",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "claude-opus-4-7-high",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "claude-opus-4-7-low",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "claude-opus-4-7-medium",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "claude-opus-4-7-xhigh",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "claude-opus-4-8",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "claude-opus-4-8-high",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "claude-opus-4-8-low",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "claude-opus-4-8-medium",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "claude-opus-4-8-xhigh",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "claude-opus-4-high",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "claude-opus-4-low",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "claude-opus-4-medium",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "claude-opus-4-xhigh",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "claude-opus-5",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "claude-opus-5-5",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "claude-opus-5-5-high",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "claude-opus-5-5-low",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "claude-opus-5-5-medium",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "claude-opus-5-5-xhigh",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "claude-opus-5-high",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "claude-opus-5-low",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "claude-opus-5-medium",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "claude-opus-5-xhigh",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "claude-sonnet-4-5",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "claude-sonnet-4-5-high",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "claude-sonnet-4-5-low",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "claude-sonnet-4-5-medium",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "claude-sonnet-4-5-xhigh",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "claude-sonnet-4-6",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "claude-sonnet-4-6-high",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "claude-sonnet-4-6-low",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "claude-sonnet-4-6-medium",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "claude-sonnet-4-6-xhigh",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "claude-sonnet-5",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "claude-sonnet-5-5",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "claude-sonnet-5-5-high",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "claude-sonnet-5-5-low",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "claude-sonnet-5-5-medium",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "claude-sonnet-5-5-xhigh",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "claude-sonnet-5-high",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "claude-sonnet-5-low",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "claude-sonnet-5-medium",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "claude-sonnet-5-xhigh",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "default",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "fable",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "fable-high",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "fable-low",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "fable-medium",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "fable-xhigh",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "gemini-2.5-flash",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "gemini-2.5-flash-high",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "gemini-2.5-flash-low",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "gemini-2.5-flash-medium",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "gemini-2.5-flash-xhigh",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "gemini-2.5-pro",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "gemini-2.5-pro-high",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "gemini-2.5-pro-low",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "gemini-2.5-pro-medium",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "gemini-2.5-pro-xhigh",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "gemini-3.8-flash",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "gemini-3.8-flash-high",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "gemini-3.8-flash-low",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "gemini-3.8-flash-medium",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "gemini-3.8-flash-xhigh",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "gemini-4",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "gemini-4-draft",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "gemini-4-draft-high",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "gemini-4-draft-low",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "gemini-4-draft-medium",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "gemini-4-draft-xhigh",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "gemini-4-flash",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "gemini-4-flash-high",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "gemini-4-flash-low",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "gemini-4-flash-medium",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "gemini-4-flash-xhigh",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "gemini-4-high",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "gemini-4-low",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "gemini-4-medium",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "gemini-4-neon",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "gemini-4-neon-high",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "gemini-4-neon-low",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "gemini-4-neon-medium",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "gemini-4-neon-xhigh",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "gemini-4-xhigh",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "gemini-5-pro",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "gemini-5-pro-high",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "gemini-5-pro-low",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "gemini-5-pro-medium",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "gemini-5-pro-xhigh",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "haiku",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "haiku-high",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "haiku-low",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "haiku-medium",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "haiku-xhigh",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "opus",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "opus-high",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "opus-low",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "opus-medium",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "opus-xhigh",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "sonnet",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "sonnet-high",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "sonnet-low",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "sonnet-medium",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "sonnet-xhigh",
+          "provider": "agy"
+        },
+        {
+          "account": "default",
+          "model": "default",
+          "provider": "cursor"
+        }
+      ],
+      "default": "claude",
+      "disabled": [],
+      "projects": {
+        "proj-alpha": {
+          "orchestrator": {
+            "provider": "claude"
+          }
+        }
+      },
+      "roles": {}
+    },
+    "responseStyle": {
+      "customText": "",
+      "preset": "default"
+    },
+    "selfImprovement": {
+      "captureReviewLessons": false,
+      "enabled": false,
+      "proposalMode": "draft_only"
+    },
+    "setup": {
+      "completed": false,
+      "completedAt": null
+    },
+    "setupCompleted": false,
+    "theme": "system",
+    "tokenSaver": {
+      "projects": {
+        "proj-alpha": {
+          "level": "lite"
+        }
+      }
+    },
+    "usage": {
+      "budgets": [],
+      "prices": []
+    },
+    "version": 1
+  }
+}

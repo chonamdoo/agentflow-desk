@@ -105,7 +105,9 @@ done
 assert_grep "server unit enables AFDESK_HEADLESS_HOST=1" '^Environment=AFDESK_HEADLESS_HOST=1$' "$SERVER_UNIT"
 assert_grep "server unit enables AFDESK_TAILSCALE_MOBILE=1" '^Environment=AFDESK_TAILSCALE_MOBILE=1$' "$SERVER_UNIT"
 assert_grep "server unit passes CODEDEN_GIT_CREDENTIAL_FILE path" '^Environment=CODEDEN_GIT_CREDENTIAL_FILE=/etc/afdesk/git-credential$' "$SERVER_UNIT"
-assert_grep "server unit invokes pure-Rust af-desk-server" '^ExecStart=/usr/local/bin/af-desk-server ' "$SERVER_UNIT"
+assert_grep "server unit invokes pure-Rust af-desk-server" '^ExecStart=/opt/afdesk/current/af-desk-server ' "$SERVER_UNIT"
+assert_grep "server unit reads the migrations of the selected release" '^ExecStart=.* --migrations-dir /opt/afdesk/current/drizzle$' "$SERVER_UNIT"
+assert_grep "server unit stays off while server-hold exists" '^ConditionPathExists=!/var/lib/afdesk/deploy/server-hold$' "$SERVER_UNIT"
 assert_not_grep "server unit does not invoke legacy codeden" '/usr/local/bin/codeden' "$SERVER_UNIT"
 assert_not_grep "server unit does not pass legacy --no-open flag" '--no-open' "$SERVER_UNIT"
 assert_not_grep "server unit does not pass legacy --tailscale-mobile flag" '--tailscale-mobile' "$SERVER_UNIT"
@@ -137,7 +139,7 @@ with open(sys.argv[1], "r", encoding="utf-8") as fh:
     exec_lines = [l.strip() for l in fh if l.strip().startswith("ExecStart=")]
 assert len(exec_lines) == 1, f"expected 1 ExecStart line, got {len(exec_lines)}"
 tokens = shlex.split(exec_lines[0].split("=", 1)[1])
-assert tokens[0] == "/usr/local/bin/af-desk-server", f"unexpected binary: {tokens[0]}"
+assert tokens[0] == "/opt/afdesk/current/af-desk-server", f"unexpected binary: {tokens[0]}"
 idx = 1
 while idx < len(tokens):
     flag = tokens[idx]
@@ -195,6 +197,7 @@ assert len(cmds) >= 4
 for c in cmds:
     assert c.startswith("/usr/local/sbin/afdesk-hostctl "), f"disallowed sudo command: {c}"
     assert "boot-guard" not in c, "afdesk must not invoke boot-guard via sudo"
+    assert c.split()[1] not in ("deploy", "rollback", "deploy-recover"), f"afdesk must not change the server release: {c}"
 PY
 then
   pass "sudoers strict single-binary allowlist verified"
@@ -362,6 +365,42 @@ if ! run_hostctl "$H4" adopt-commit 2>/dev/null && [ "$(cat "$H4/run/afdesk/mode
   pass "hostctl adopt-commit: refuses empty serial"
 else
   fail "hostctl adopt-commit: refuses empty serial"
+fi
+
+while IFS= read -r line; do
+  case "$line" in
+    "PASS: "*) pass "${line#PASS: }" ;;
+    "FAIL: "*) fail "${line#FAIL: }" ;;
+    "Release summary: "*) RELEASE_SUMMARY="$line" ;;
+  esac
+done < <(python3 "$SCRIPT_DIR/test-release.py" 2>&1)
+if [ -n "${RELEASE_SUMMARY:-}" ]; then
+  pass "test-release.py finished (${RELEASE_SUMMARY#Release summary: })"
+else
+  fail "test-release.py finished"
+fi
+
+if python3 - "$SCRIPT_DIR/provision.sh" <<'PY'
+import sys
+text = open(sys.argv[1], encoding="utf-8").read()
+steps = [
+    "run_check\n  exit 0\nfi",
+    "flock -n 9",
+    'cp -a "$SCRIPT_DIR/." /opt/afdesk/',
+    "init-layout",
+    '"$RELEASE_TOOL_DST"\ninstall',
+    'systemd/user/$unit" "/etc/systemd/user/$unit"',
+    "exec 9>&-",
+    "systemctl start afdesk-boot-guard.service",
+]
+places = [text.index(step) for step in steps]
+assert places == sorted(places), dict(zip(steps, places))
+assert "/usr/local/drizzle" not in text
+PY
+then
+  pass "provision.sh locks first, builds the release layout before the units and unlocks for boot-guard"
+else
+  fail "provision.sh locks first, builds the release layout before the units and unlocks for boot-guard"
 fi
 
 # 9. Functional + disable-to-fail tests of check-sockets.sh (§3.6).

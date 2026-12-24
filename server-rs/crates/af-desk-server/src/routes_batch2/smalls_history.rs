@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 
+use crate::approved_recall::recall_scope_unverified;
 use crate::model_discovery::read_json_line_matching;
 use crate::providers::SupportedProvider;
 use crate::providers::codex::initialize_codex_metadata;
@@ -66,8 +67,13 @@ async fn load_recorded_history_target(
     provider_id: &str,
 ) -> Result<(usize, HashMap<String, RecordedHistorySession>), af_desk_db::DbError> {
     let pid = provider_id.to_string();
+    let scope = crate::mobile_project_guard::read_scope(&recall_scope_unverified());
     run_db(db, move |conn| {
-        let rows = conn.list_recorded_provider_sessions(&pid, PROVIDER_HISTORY_MAX_ROWS)?;
+        let rows = conn.list_recorded_provider_sessions(
+            &pid,
+            scope.allowed_in(conn)?.as_deref(),
+            PROVIDER_HISTORY_MAX_ROWS,
+        )?;
         let recorded = rows.len();
         let mut by_token = HashMap::new();
         for row in rows {

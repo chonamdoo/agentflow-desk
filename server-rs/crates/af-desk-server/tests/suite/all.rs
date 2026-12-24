@@ -173,6 +173,8 @@ mod fork_started_by_contract_e2e;
 mod g1_wiring_gate;
 #[path = "../gap_closure_integration.rs"]
 mod gap_closure_integration;
+#[path = "../git_status_provider_dirs_e2e.rs"]
+mod git_status_provider_dirs_e2e;
 #[path = "../github_cli_g34_g35_e2e.rs"]
 mod github_cli_g34_g35_e2e;
 #[path = "../history_paging.rs"]
@@ -215,6 +217,8 @@ mod mobile_bot_chat_tailscale_e2e;
 mod mobile_pair_e2e;
 #[path = "../mobile_parity_e2e.rs"]
 mod mobile_parity_e2e;
+#[path = "../mobile_project_scope_e2e.rs"]
+mod mobile_project_scope_e2e;
 #[path = "../mobile_qa_contract.rs"]
 mod mobile_qa_contract;
 #[path = "../model_switch_and_realtime_fixes.rs"]
