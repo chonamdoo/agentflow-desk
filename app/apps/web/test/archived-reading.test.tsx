@@ -37,11 +37,15 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-async function archive(client: CodeDenClient, pick: (session: Session) => boolean) {
+async function archive(
+  client: CodeDenClient,
+  pick: (session: Session) => boolean,
+  patch: Partial<Session> = {},
+) {
   const snapshot = await client.getSnapshot();
   const found = snapshot.sessions.find(pick);
   if (!found) throw new Error("expected a session");
-  const session: Session = { ...found, status: "idle", archivedAt };
+  const session: Session = { ...found, ...patch, status: "idle", archivedAt };
   const sessions = snapshot.sessions.map((entry) => (entry.id === session.id ? session : entry));
   const loaded = await client.getSessionSnapshot(session.id);
   vi.spyOn(client, "getSnapshot").mockResolvedValue({ ...snapshot, sessions } as Snapshot);
@@ -99,6 +103,21 @@ describe("reading an archived conversation", () => {
       ),
     );
   });
+
+  it.each(["claude", "codex", "agy", "nova-local"])(
+    "reads an archived %s conversation the same way",
+    async (provider) => {
+      const client = createMockClient();
+      const session = await archive(client, (s) => s.role === "agent" && Boolean(s.projectId), {
+        provider: provider as Session["provider"],
+      });
+      renderWithClient(<ThreadView sessionId={session.id} />, client, { withRouter: true });
+      const notice = await screen.findByTestId("archived-notice");
+      expect(notice.textContent).toContain(t("thread.archivedReadonly"));
+      expect(screen.getByRole("button", { name: t("thread.unarchive") })).toBeTruthy();
+      expect(screen.queryByRole("textbox")).toBeNull();
+    },
+  );
 
   it("points an archived PM chat at the current one instead of restoring it", async () => {
     const client = createMockClient();
