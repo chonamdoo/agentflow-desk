@@ -31,6 +31,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import com.agentflow.mobile.ui.components.AskAsideOption
 import kotlinx.coroutines.delay
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -582,6 +583,7 @@ internal fun ProjectSessionScreen(
                 isStopping = state.isInterrupting,
                 onStop = if (canInterrupt) ({ confirmingInterrupt = true }) else null,
                 onOpenPlus = { showAttachmentSheet = true },
+                inputToolsSlot = if (askAside != null) ({ dismiss -> AskAsideOption(askAside, dismiss) }) else null,
                 modelTargetId = state.sessionId,
                 voiceContext = listOf(session?.projectId, scope),
                 currentModel = session?.model,
@@ -627,7 +629,6 @@ internal fun ProjectSessionScreen(
                     onPickPhoto = picker.launchPhotoPicker,
                     onPickFile = picker.launchFilePicker,
                     onOpenRecallQuote = recallActions.onOpenSearchSheet,
-                    askAside = askAside,
                 )
             }
         }
