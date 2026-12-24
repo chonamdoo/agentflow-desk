@@ -281,7 +281,7 @@ export function AfIncidentTrackingPanel({
           <div>
             <h3 className="t-title text-fg">B. 수정·배포 추적</h3>
             <p className="mt-1 text-xs text-fg3">
-              확인된 결함만 사람이 배정합니다. PR 생성 승인은 Core #153을 따르며, Desk는 별도 PR
+              확인된 결함만 사람이 배정합니다. PR 생성 승인은 Core의 승인 절차를 따르며, Nara는 별도 PR
               생성·병합 도구나 이슈 기반 자동 run 시작을 제공하지 않습니다.
             </p>
           </div>

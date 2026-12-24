@@ -578,7 +578,7 @@ fn desk_storage_root(ctx: &Batch3Context<'_>) -> Result<(PathBuf, PathBuf), Path
         return Err((
             StatusCode::BAD_REQUEST,
             "desk_root_missing",
-            format!("Desk root directory not found: {}", root.display()),
+            format!("Nara root directory not found: {}", root.display()),
         ));
     }
     let canon = fs::canonicalize(root).map_err(|err| {
@@ -8748,6 +8748,13 @@ mod tests {
             )
             .is_err()
         );
+        let missing_root = data_dir.join("nara-missing-root");
+        let ctx = Batch3Context {
+            data_dir: &missing_root,
+            ..ctx
+        };
+        let rejected = desk_storage_root(&ctx).expect_err("missing root must be rejected");
+        assert_eq!(rejected.1, "desk_root_missing");
     }
 
     #[test]
