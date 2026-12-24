@@ -1,5 +1,6 @@
 import { type AfPresetSummary, type AfProjectState, InboxItem } from "@codeden/contracts";
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { toast } from "sonner";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AfCardList } from "@/components/af/af-card-list";
 import { buildBuiltinCompositionItems } from "@/components/af/af-composition-helpers";
@@ -192,6 +193,51 @@ describe("M2 C20 UI components", () => {
         expect: expectedSha,
       });
     });
+  });
+
+  it.each([
+    {
+      answer: { code: null, stdout: "", stderr: "Timed out", timedOut: true },
+      status: 504,
+      unconfirmed: true,
+    },
+    { answer: { ...cliSuccess, code: 2, stderr: "sha_mismatch" }, status: 200, unconfirmed: false },
+  ])("says a merge that ran out of time is unconfirmed: $status", async (reply) => {
+    const snapshot = await snapshotResponse({
+      id: project,
+      path: "/repos/project-1",
+      prs: [
+        {
+          run: "run-1",
+          sha: "0123456789abcdef0123456789abcdef01234567",
+          url: "https://github.com/org/repo/pull/99",
+          merged: false,
+        },
+      ],
+      runs: [{ run: "run-1", project, desired: "done", card_state: "PR_OPEN" }],
+      cards: [
+        { key: "card:1", origin: "card:1", run: "run-1", title: "PR", card_state: "PR_OPEN" },
+      ],
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) =>
+        url.endsWith("/api/af/merge")
+          ? Response.json(reply.answer, { status: reply.status })
+          : Response.json(snapshot),
+      ),
+    );
+    const unconfirmed = vi.spyOn(toast, "warning");
+    const failed = vi.spyOn(toast, "error");
+    renderWithClient(<AfCardList projectId={project} />, createHttpClient("http://desk"));
+    fireEvent.click(await screen.findByTestId("af-action-merge"));
+    await waitFor(() =>
+      expect(unconfirmed.mock.calls.length + failed.mock.calls.length).toBeGreaterThan(0),
+    );
+    expect(unconfirmed.mock.calls).toEqual(
+      reply.unconfirmed ? [["Could not confirm whether it was merged"]] : [],
+    );
+    expect(failed).toHaveBeenCalledTimes(reply.unconfirmed ? 0 : 1);
   });
 
   it("shows presets in AfStartDialog and submits the selected preset name to /api/af/start", async () => {
