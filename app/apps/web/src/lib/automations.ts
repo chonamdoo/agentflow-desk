@@ -7,6 +7,7 @@ import type {
 import { type QueryClient, useQuery } from "@tanstack/react-query";
 import { useClient } from "./api";
 import type { AutomationRunsQuery } from "./api/automations-api";
+import { t } from "./i18n";
 
 /** Query keys of the automations views; all start with `automations`. */
 export const automationKeys = {
@@ -112,14 +113,14 @@ export function switchValue(item: AutomationListItem, projectId?: string): boole
 export function runResultText(res: RunAutomationResponse): string {
   switch (res.status) {
     case "started":
-      return "Run started";
+      return t("automations.run.started");
     case "queued":
-      return "Queued behind running work";
+      return t("automations.run.queued");
     case "skipped":
-      return "Skipped";
+      return t("automations.run.skipped");
     case "joined":
-      return "Sent to the running session";
+      return t("automations.run.joined");
     case "conflict":
-      return "Matching work is already running";
+      return t("automations.run.conflict");
   }
 }

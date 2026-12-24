@@ -125,7 +125,7 @@ function Verdict({ review, item }: { review: ReviewVerdict; item: FactoryItem })
 export function FactoryItemPage({ projectId, itemId }: { projectId: string; itemId: string }) {
   const project = useProject(projectId);
   const { data, error } = useFactoryItem(projectId, itemId);
-  if (error) return <div className="p-8 text-sm text-fg3">{error.message}</div>;
+  if (!data && error) return <div className="p-8 text-sm text-fg3">{error.message}</div>;
   if (!data || !project) return <Skeleton className="m-6 h-64 rounded-xl" />;
   const { item, cost } = data;
   const cap = capText(cost);
@@ -346,9 +346,9 @@ export function FactoryItemPage({ projectId, itemId }: { projectId: string; item
               totalDurationMs={data.totalDurationMs ?? null}
             />
             <div className="space-y-1 border-t border-[var(--line)] pt-3 text-3xs text-fg4">
-              <p>Found {ago(item.createdAt)}</p>
-              {item.mergedAt && <p>Merged {ago(item.mergedAt)}</p>}
-              {item.finishedAt && <p>Finished {ago(item.finishedAt)}</p>}
+              <p>Found {ago(item.createdAt, "en")}</p>
+              {item.mergedAt && <p>Merged {ago(item.mergedAt, "en")}</p>}
+              {item.finishedAt && <p>Finished {ago(item.finishedAt, "en")}</p>}
             </div>
           </aside>
         </div>

@@ -189,6 +189,12 @@ public enum UserFacingCopy {
             return "이 기기의 Face ID 인증 키가 등록되어 있지 않습니다. 기기를 다시 연결하거나 데스크톱에서 처리해 주세요."
         case "biometric_verification_failed", "invalid_biometric_signature":
             return "Face ID 확인에 실패했습니다. 다시 시도해 주세요."
+        case "biometric_required":
+            return "Face ID 확인을 마치지 못해 처리하지 않았습니다. 다시 시도해 주세요."
+        case "release_challenge_invalid":
+            return "해제 확인 시간이 지났습니다. 다시 시도해 주세요."
+        case "estop_not_active":
+            return "전체 봇 멈춤이 이미 해제되었습니다."
         case "note_forgotten", "invalid_note_status":
             return "이미 철회되었거나 바꿀 수 없는 기억입니다."
         case "memory_revision_conflict", "revision_conflict", "stale_revision":
@@ -201,11 +207,11 @@ public enum UserFacingCopy {
             return "만료된 카드입니다."
         case "card_not_found":
             return "해당 카드를 찾을 수 없습니다."
-        case "request_already_settled", "turn_not_active":
+        case "request_already_settled", "turn_not_active", "ticket_already_consumed":
             return "이미 처리되었거나 답할 시간이 지난 요청입니다."
         case "request_not_found":
             return "서버에서 해당 요청을 찾을 수 없습니다."
-        case "approval_not_found":
+        case "approval_not_found", "tool_approval_not_found":
             return "승인 요청을 찾을 수 없습니다. 이미 처리됐거나 만료됐을 수 있습니다."
         case "session_not_found", "room_not_found":
             return "대화를 찾을 수 없습니다. 삭제됐거나 다른 컴퓨터에 있는 대화일 수 있습니다."
@@ -217,7 +223,7 @@ public enum UserFacingCopy {
             return "서버가 이 답을 받지 않았습니다. 답을 고쳐 다시 보내 주세요."
         case "unauthorized", "sign_in_required", "token_revoked", "http_401":
             return "인증이 만료되었거나 해제되었습니다. 기기를 다시 연결해 주세요."
-        case "forbidden", "readonly_forbidden", "forbidden_origin", "http_403":
+        case "forbidden", "readonly_forbidden", "forbidden_origin", "tool_approval_actor_forbidden", "http_403":
             return "이 기기에는 요청을 실행할 권한이 없습니다."
         case "http_404":
             return "요청한 항목을 서버에서 찾을 수 없습니다."
