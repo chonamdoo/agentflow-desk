@@ -240,6 +240,9 @@ test("limits saved in the settings change what the factory lets through", async 
       page.getByTestId("pipeline-diagram").locator(`[data-lane="${name}"]`);
     await expect(lane("feature").locator('[data-node="Review feature"]')).toContainText("#71");
     await expect(lane("other").locator('[data-node="Checks"]')).toContainText("#75Chore");
+    await page.getByTestId("autonomy-mode-button").click();
+    await page.getByRole("dialog").getByRole("button", { name: "About Revise rounds" }).click();
+    await expect(page.getByRole("tooltip")).toContainText("so this number has no effect now");
   } finally {
     await server.stop();
   }
