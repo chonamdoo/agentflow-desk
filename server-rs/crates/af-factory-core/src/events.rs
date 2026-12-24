@@ -4,7 +4,9 @@ use af_review_gate::manifest::DiffIntegrity;
 use serde::{Deserialize, Serialize};
 
 use crate::checks::is_transient_start_code;
-use crate::regression::{HumanReason, PostMergeRecord, WatchOutcome, WatchResult};
+use crate::regression::{
+    HealthProgress, HumanReason, PostMergeRecord, RevertCheck, WatchOutcome, WatchResult,
+};
 use crate::state::{
     GateReport, HeldPreviousStage, HeldReason, IssueRef, ItemStage, ItemState, PrRef,
     RejectedReason, SpecApprovalRecord, SpecApprovalState, StageData, Timestamp, TrustKind,
@@ -121,6 +123,9 @@ pub enum ItemEvent {
         work_type: WorkType,
         request_id: String,
     },
+    ProviderSelected {
+        provider: String,
+    },
     StartInitiated,
     StartAccepted {
         run: String,
@@ -167,12 +172,35 @@ pub enum ItemEvent {
         #[serde(default)]
         pr: Option<PrRef>,
     },
+    HealthChecked {
+        url: String,
+        #[serde(default)]
+        status: Option<u16>,
+        at: Timestamp,
+    },
     WatchDecided {
         outcome: WatchOutcome,
         resume_seq: u64,
     },
     WatchNeedsHuman {
         reason: HumanReason,
+    },
+    RevertIntended,
+    RevertCalled,
+    RevertNotCreated {
+        reason: HumanReason,
+    },
+    RevertLookupMissed,
+    RevertLinked {
+        number: u64,
+        url: String,
+    },
+    RevertCompared {
+        check: RevertCheck,
+        #[serde(default)]
+        base_sha: Option<String>,
+        #[serde(default)]
+        head_sha: Option<String>,
     },
     WatchingCompleted,
     RevertedObserved {
@@ -214,6 +242,7 @@ impl ItemEvent {
         match self {
             Self::IssueSeen { .. } => "issue_seen",
             Self::Admitted { .. } => "admitted",
+            Self::ProviderSelected { .. } => "provider_selected",
             Self::StartInitiated => "start_initiated",
             Self::StartAccepted { .. } => "start_accepted",
             Self::StartDeferred { .. } => "start_deferred",
@@ -228,8 +257,15 @@ impl ItemEvent {
             Self::HeadMoved { .. } => "head_moved",
             Self::MergedObserved { .. } => "merged_observed",
             Self::WatchStarted { .. } => "watch_started",
+            Self::HealthChecked { .. } => "health_checked",
             Self::WatchDecided { .. } => "watch_decided",
             Self::WatchNeedsHuman { .. } => "watch_needs_human",
+            Self::RevertIntended => "revert_intended",
+            Self::RevertCalled => "revert_called",
+            Self::RevertNotCreated { .. } => "revert_not_created",
+            Self::RevertLookupMissed => "revert_lookup_missed",
+            Self::RevertLinked { .. } => "revert_linked",
+            Self::RevertCompared { .. } => "revert_compared",
             Self::WatchingCompleted => "watching_completed",
             Self::RevertedObserved { .. } => "reverted_observed",
             Self::PrClosedObserved => "pr_closed_observed",
@@ -245,6 +281,8 @@ impl ItemEvent {
         }
     }
 }
+
+pub const WORKER_REFUSED_CODE: &str = "worker_refused";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Rejected {
@@ -266,6 +304,9 @@ pub enum Rejected {
         field: &'static str,
     },
     DuplicateRequestId,
+    ProviderAlreadySelected {
+        provider: String,
+    },
     HeadMismatch {
         gate_head: String,
         pr_head: String,
@@ -308,6 +349,9 @@ impl fmt::Display for Rejected {
             Self::EmptyField { field } => write!(f, "required field '{}' must not be empty", field),
             Self::DuplicateRequestId => {
                 write!(f, "new request_id must differ from previous request_id")
+            }
+            Self::ProviderAlreadySelected { provider } => {
+                write!(f, "item already runs on provider '{}'", provider)
             }
             Self::HeadMismatch { gate_head, pr_head } => {
                 write!(
@@ -388,6 +432,7 @@ pub fn next(state: &ItemState, event: ItemEvent) -> Result<ItemState, Rejected> 
             work_type,
             request_id,
         } => handle_admitted(state, &by, work_type, &request_id),
+        ItemEvent::ProviderSelected { provider } => handle_provider_selected(state, &provider),
         ItemEvent::StartInitiated => handle_start_initiated(state),
         ItemEvent::StartAccepted { run } => handle_start_accepted(state, &run),
         ItemEvent::StartDeferred { code } => handle_start_deferred(state, &code),
@@ -406,11 +451,44 @@ pub fn next(state: &ItemState, event: ItemEvent) -> Result<ItemState, Rejected> 
             at,
         } => handle_merged_observed(state, &sha, watch_main_ci, at),
         ItemEvent::WatchStarted { until, pr } => handle_watch_started(state, until, pr),
+        ItemEvent::HealthChecked { url, status, at } => {
+            handle_health_checked(state, &url, status, at)
+        }
         ItemEvent::WatchDecided {
             outcome,
             resume_seq,
         } => handle_watch_decided(state, outcome, resume_seq),
-        ItemEvent::WatchNeedsHuman { reason } => handle_watch_needs_human(state, reason),
+        ItemEvent::WatchNeedsHuman { reason } => {
+            change_failed_watch(state, "watch_needs_human", |record| {
+                record.ask_human(reason)
+            })
+        }
+        ItemEvent::RevertIntended => {
+            change_failed_watch(state, "revert_intended", PostMergeRecord::intend_revert)
+        }
+        ItemEvent::RevertCalled => {
+            change_failed_watch(state, "revert_called", PostMergeRecord::call_revert)
+        }
+        ItemEvent::RevertNotCreated { reason } => {
+            change_failed_watch(state, "revert_not_created", |record| {
+                record.refuse_revert(reason)
+            })
+        }
+        ItemEvent::RevertLookupMissed => {
+            change_failed_watch(state, "revert_lookup_missed", PostMergeRecord::miss_revert)
+        }
+        ItemEvent::RevertLinked { number, url } => {
+            change_failed_watch(state, "revert_linked", |record| {
+                record.link_revert(number, url)
+            })
+        }
+        ItemEvent::RevertCompared {
+            check,
+            base_sha,
+            head_sha,
+        } => change_failed_watch(state, "revert_compared", |record| {
+            record.compare_linked_revert(check, base_sha, head_sha)
+        }),
         ItemEvent::WatchingCompleted => handle_watching_completed(state),
         ItemEvent::RevertedObserved { revert_pr } => handle_reverted_observed(state, revert_pr),
         ItemEvent::PrClosedObserved => handle_pr_closed(state),
@@ -498,6 +576,18 @@ fn handle_admitted(
     Ok(next_state)
 }
 
+fn handle_provider_selected(state: &ItemState, provider: &str) -> Result<ItemState, Rejected> {
+    let selected = require_non_empty(provider, "provider")?;
+    if let Some(existing) = &state.provider {
+        return Err(Rejected::ProviderAlreadySelected {
+            provider: existing.clone(),
+        });
+    }
+    let mut next_state = state.clone();
+    next_state.provider = Some(selected);
+    Ok(next_state)
+}
+
 fn handle_start_initiated(state: &ItemState) -> Result<ItemState, Rejected> {
     let StageData::Queued {
         request_id,
@@ -560,7 +650,7 @@ fn handle_start_accepted(state: &ItemState, run: &str) -> Result<ItemState, Reje
 
 fn handle_start_deferred(state: &ItemState, code: &str) -> Result<ItemState, Rejected> {
     let trimmed = require_non_empty(code, "code")?;
-    if !is_transient_start_code(&trimmed) {
+    if !is_transient_start_code(&trimmed) && trimmed != WORKER_REFUSED_CODE {
         return Err(Rejected::NonTransientStartCode { code: trimmed });
     }
     let StageData::Building {
@@ -1034,6 +1124,31 @@ fn handle_watch_started(
     }
 }
 
+fn handle_health_checked(
+    state: &ItemState,
+    url: &str,
+    status: Option<u16>,
+    at: Timestamp,
+) -> Result<ItemState, Rejected> {
+    let mut next_state = state.clone();
+    match (&state.data, next_state.post_merge.as_mut()) {
+        (StageData::Watching { since, .. }, Some(record))
+            if record.outcome.result == WatchResult::Watching =>
+        {
+            let progress = record
+                .health
+                .take()
+                .unwrap_or_else(|| HealthProgress::start(url));
+            record.health = Some(progress.record(*since, url, status, at));
+            Ok(next_state)
+        }
+        _ => Err(Rejected::InvalidTransition {
+            stage: state.stage(),
+            event: "health_checked",
+        }),
+    }
+}
+
 fn handle_watch_decided(
     state: &ItemState,
     outcome: WatchOutcome,
@@ -1062,19 +1177,25 @@ fn handle_watch_decided(
     }
 }
 
-fn handle_watch_needs_human(state: &ItemState, reason: HumanReason) -> Result<ItemState, Rejected> {
+fn change_failed_watch(
+    state: &ItemState,
+    event: &'static str,
+    change: impl FnOnce(&mut PostMergeRecord) -> bool,
+) -> Result<ItemState, Rejected> {
     let mut next_state = state.clone();
-    match (&state.data, next_state.post_merge.as_mut()) {
-        (StageData::Watching { .. }, Some(record))
-            if record.outcome.result == WatchResult::Failed && record.human_reason.is_none() =>
-        {
-            record.human_reason = Some(reason);
-            Ok(next_state)
-        }
-        _ => Err(Rejected::InvalidTransition {
+    let changed = matches!(state.data, StageData::Watching { .. })
+        && next_state
+            .post_merge
+            .as_mut()
+            .filter(|record| record.outcome.result == WatchResult::Failed)
+            .is_some_and(change);
+    if changed {
+        Ok(next_state)
+    } else {
+        Err(Rejected::InvalidTransition {
             stage: state.stage(),
-            event: "watch_needs_human",
-        }),
+            event,
+        })
     }
 }
 

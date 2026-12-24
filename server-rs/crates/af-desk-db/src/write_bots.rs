@@ -2945,6 +2945,7 @@ impl DeskDb {
                 )?;
                 let mut expired_tool_approval_ids = Vec::new();
                 if enabled {
+                    crate::limit_resume::stop_limit_resumes_on_estop_on_conn(tx)?;
                     tx.execute(
                         "UPDATE bots SET state = 'estopped', updated_at = ?1 WHERE state = 'active'",
                         [now],

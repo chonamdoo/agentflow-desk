@@ -1,8 +1,11 @@
 pub mod af_port;
+pub mod deployment_port;
 pub mod follow_ups;
 pub mod github_gh;
+pub mod health_port;
 pub mod loop_task;
 pub mod ports;
+pub mod revert_port;
 mod signed_readiness;
 pub mod vision;
 #[cfg(test)]
@@ -37,7 +40,9 @@ use http::{HeaderMap, Method, StatusCode};
 use http_body_util::Full;
 use hyper::Response;
 use serde_json::{Value, json};
+use url::Url;
 
+use crate::agy_routing::validate_readonly_web_url;
 use crate::boot_hold::{boot_hold_response, is_boot_hold_blocked_autonomy_mode};
 use crate::capability::State;
 use crate::config::HostMode;
@@ -127,6 +132,22 @@ pub(crate) fn limits_writer(actor: &str, supervisor: Option<&FactorySupervisor>)
         is_owner: crate::oncall_repro::is_owner_approval_actor(actor),
         watch_unavailable,
     }
+}
+
+pub(crate) fn health_address(raw: &str) -> Result<Url, String> {
+    let url = validate_readonly_web_url(raw)?;
+    if url.scheme() == "https" {
+        Ok(url)
+    } else {
+        Err("Only https URLs are allowed".to_string())
+    }
+}
+
+pub(crate) fn refused_health_address(limits: Option<&Value>) -> Option<String> {
+    let address = limits?.pointer("/postMergeWatch/healthUrl")?.as_str()?;
+    health_address(address)
+        .err()
+        .map(|reason| format!("Invalid limits.postMergeWatch.healthUrl: {reason}"))
 }
 
 fn resolve_effective_limits(
@@ -240,12 +261,16 @@ pub async fn handle_with_headers(
                             public_id(aliases, digest, "/digest/projectId");
                         }
                     }
-                    let start_throttle = v
-                        .pointer("/loop/loop/startThrottle")
-                        .cloned()
-                        .unwrap_or(Value::Null);
+                    let loop_field = |field: &str| {
+                        v.pointer(&format!("/loop/loop/{field}"))
+                            .cloned()
+                            .unwrap_or(Value::Null)
+                    };
+                    let start_throttle = loop_field("startThrottle");
+                    let worker_refusal = loop_field("workerRefusal");
                     if let Some(obj) = v.as_object_mut() {
                         obj.insert("startThrottle".to_string(), start_throttle);
+                        obj.insert("workerRefusal".to_string(), worker_refusal);
                         match ctx.state.factory_supervisor() {
                             Some(sup) => {
                                 if let Some(live) = sup.live_worker_status_for_project(&project_id)
@@ -463,6 +488,9 @@ async fn handle_project_autonomy_put(
             "limits must be an object or null",
         );
     }
+    if let Some(reason) = refused_health_address(limits.as_ref()) {
+        return ctx.err(StatusCode::BAD_REQUEST, "invalid_request", &reason);
+    }
 
     if body
         .get("tuning")
@@ -558,6 +586,10 @@ async fn handle_project_autonomy_put(
         .factory_supervisor()
         .map(|sup| sup.clock_now())
         .unwrap_or_else(|| chrono::Utc::now().timestamp());
+    let held_notices = match ctx.state.factory_supervisor() {
+        Some(sup) if !requires_autonomous_gate => Some(sup.hold_worker_notices(&project_id).await),
+        _ => None,
+    };
     let res = run_db(ctx.db, move |db| {
         db.set_project_factory_mode_and_sampling_at(
             &project_id,
@@ -572,10 +604,13 @@ async fn handle_project_autonomy_put(
     match res {
         Ok(v) => {
             if let Some(sup) = ctx.state.factory_supervisor() {
-                if requires_autonomous_gate {
-                    sup.notify_project(&pid_notify);
-                } else {
-                    sup.stop_project_task(&pid_notify);
+                match held_notices {
+                    Some(held) => {
+                        if let Err(err) = sup.retire_manual_project(&pid_notify, held).await {
+                            eprintln!("factory worker notices stay open for {pid_notify}: {err}");
+                        }
+                    }
+                    None => sup.notify_project(&pid_notify),
                 }
             }
             project_response(aliases, ctx, StatusCode::OK, v)
@@ -2449,9 +2484,38 @@ mod tests {
     use af_desk_db::factory::FactoryRevertScan;
 
     use super::{
-        SCORECARD_GIT_LOG_LIMIT, parse_git_log_reverts, scan_local_git_reverts_for_merges,
-        scan_local_git_reverts_since,
+        SCORECARD_GIT_LOG_LIMIT, health_address, parse_git_log_reverts,
+        scan_local_git_reverts_for_merges, scan_local_git_reverts_since,
     };
+
+    #[test]
+    fn only_a_public_https_address_can_be_registered() {
+        for address in [
+            "https://shop.example.com/health",
+            "https://shop.example.com:8443/health?full=1",
+            "https://93.184.215.14/health",
+        ] {
+            assert!(health_address(address).is_ok(), "{address}");
+        }
+        for address in [
+            "",
+            "shop.example.com/health",
+            "http://shop.example.com/health",
+            "https://user:secret@shop.example.com/health",
+            "https://localhost/health",
+            "https://shop.local/health",
+            "https://shop.tail1234.ts.net/health",
+            "https://127.0.0.1/health",
+            "https://10.0.0.5/health",
+            "https://169.254.169.254/latest/meta-data",
+            "https://100.64.0.1/health",
+            "https://[::1]/health",
+            "https://[fd00::1]/health",
+            "https://[::ffff:192.168.0.1]/health",
+        ] {
+            assert!(health_address(address).is_err(), "{address}");
+        }
+    }
 
     async fn scan_local_git_reverts(
         repo_path: &Path,

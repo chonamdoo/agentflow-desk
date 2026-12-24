@@ -29,6 +29,10 @@ use tokio::net::TcpStream;
 mod common;
 #[path = "combo_e2e_matrix/compact_keeps_waiting_messages.rs"]
 mod compact_keeps_waiting_messages;
+#[path = "support/fake_push.rs"]
+mod fake_push;
+#[path = "combo_e2e_matrix/phone_push_events.rs"]
+mod phone_push_events;
 
 use common::fake_provider::{FakeCliMode, FakeCliSpec, build_universal_fake_cli, write_executable};
 use common::matrix::{
@@ -68,6 +72,12 @@ async fn run_session_turn(
         .wait_for_session_terminal(created["sessionId"].as_str().expect("sid"))
         .await
 }
+
+#[path = "combo_e2e_matrix/live_todo_list.rs"]
+mod live_todo_list;
+
+#[path = "combo_e2e_matrix/live_tool_calls.rs"]
+mod live_tool_calls;
 
 fn assert_domain_coverage<const K: usize>(
     domain: &str,
