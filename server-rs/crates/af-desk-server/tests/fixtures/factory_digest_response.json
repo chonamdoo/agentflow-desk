@@ -1,0 +1,44 @@
+{
+  "id": "digest-id",
+  "projectId": "project-id",
+  "day": "2026-12-23",
+  "digest": {
+    "id": "digest-id",
+    "projectId": "project-id",
+    "day": "2026-12-23",
+    "shipped": [
+      {
+        "itemId": "fi-m",
+        "title": "완료 글"
+      }
+    ],
+    "rejected": [
+      {
+        "itemId": "fi-r",
+        "title": "거절 글",
+        "stage": "rejected"
+      },
+      {
+        "itemId": "fi-f",
+        "title": "실패 글",
+        "stage": "failed"
+      }
+    ],
+    "waiting": [
+      {
+        "itemId": "fi-a",
+        "title": "첫 대기 글",
+        "stage": "queued"
+      },
+      {
+        "itemId": "fi-b",
+        "title": "둘째 대기 글",
+        "stage": "candidate"
+      }
+    ],
+    "totalItems": 5,
+    "text": "Factory digest (2026-12-23): 1 shipped, 2 rejected, 2 waiting",
+    "createdAt": "2026-12-23T00:00:00+00:00"
+  },
+  "createdAt": "2026-12-23T00:00:00+00:00"
+}
