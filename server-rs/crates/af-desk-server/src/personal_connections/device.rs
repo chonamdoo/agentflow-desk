@@ -880,9 +880,11 @@ fn time_range(start: DateTime<Tz>, end: DateTime<Tz>, with_offset: bool) -> Stri
         INSERT_TIME_FORMAT
     };
     let offset = |at: &DateTime<Tz>| {
-        with_offset
-            .then(|| format!(" (UTC{})", at.format("%:z")))
-            .unwrap_or_default()
+        if with_offset {
+            format!(" (UTC{})", at.format("%:z"))
+        } else {
+            String::new()
+        }
     };
     format!(
         "{}{} ~ {}{}",
