@@ -540,6 +540,19 @@ describe("/btw shows the side chat it starts", () => {
     expect(useLayoutStore.getState().sideChat).toBeNull();
   });
 
+  it("does not pull back a user who switched the project's tab", async () => {
+    const { client, startSideChat, answer } = await started();
+    const { router } = renderApp(client, `/projects/${PROJECT}`);
+    await askBtw();
+    await waitFor(() => expect(startSideChat).toHaveBeenCalled());
+    await act(async () => {
+      router.history.push(`/projects/${PROJECT}?tab=work`);
+    });
+    await act(async () => answer());
+    expect(router.state.location.href).toBe(`/projects/${PROJECT}?tab=work`);
+    expect(useLayoutStore.getState().sideChat).toBeNull();
+  });
+
   it("leaves another chat's screen as it is", async () => {
     const { client, startSideChat, answer } = await started();
     const other = (await client.getSnapshot()).sessions.find(
