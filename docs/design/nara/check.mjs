@@ -140,6 +140,28 @@ const screens = async ([device, light]) => {
   return result.count;
 };
 
+const firstLoad = async device => {
+  const errors = [];
+  const page = await open(errors);
+  const lost = await page.evaluate(d => {
+    S.dev = d; S.tab = "job"; draw();
+    for (const id of Object.keys(X)) { HD.view(id); draw(); }
+    const open = switches => switches.filter(e => !e.disabled).map(e => `${S.at} ${e.getAttribute("aria-label")}`);
+    HD.view("chan"); draw();
+    const unlocked = ph() ? open([...document.querySelectorAll(".f [role=switch]")]) : [];
+    HD.go("x_side"); draw(); HD.tab("chat"); draw();
+    return [...unlocked, ...(ph() && S.pan ? ["대화로 옮겨도 남은 덮는 화면"] : [])];
+  }, device);
+  await page.reload();
+  await page.evaluate(d => { S.dev = d; S.tab = "job"; draw(); }, device);
+  await page.fill("#msg", "/btw 왜 막혔어?");
+  await page.keyboard.press("Enter");
+  assert.ok((await page.innerText(".sdc")).includes("왜 막혔어?"));
+  await page.close();
+  assert.deepEqual(errors, []);
+  assert.deepEqual(lost, [], device);
+};
+
 const suggestions = async () => {
   const errors = [];
   const page = await open(errors);
@@ -190,10 +212,12 @@ try {
     Promise.all(devices.map(scenarios)),
     Promise.all(themes.map(screens)),
     suggestions(),
+    ...devices.map(firstLoad),
   ]);
   console.log(lines.join("\n"));
   console.log(`화면 상태 ${counts.reduce((a, b) => a + b, 0)}개 통과`);
   console.log("추천 문구 통과");
+  console.log("막 연 화면 통과");
 } finally {
   await browser.close();
 }
