@@ -3133,6 +3133,10 @@ pub async fn handle(
         }
         let sub = parts.next();
 
+        if sub.is_none() && *method == Method::DELETE {
+            return Some(super::session_delete::handle_delete_session(ctx, sid).await);
+        }
+
         if sub == Some("chat-models") && *method == Method::GET {
             let accounts = run_db(ctx.db, move |db| {
                 db.get_session(&sid)?.validate_wire_role()?;

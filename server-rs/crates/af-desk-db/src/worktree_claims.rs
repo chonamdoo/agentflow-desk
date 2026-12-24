@@ -30,6 +30,7 @@ const SWEEP_CLEAR_OUT_OF_SCOPE_SQL: &str = "UPDATE sessions \
      WHERE worktree_retire_state = 'pending' \
        AND (worktree_origin <> 'desk_created' \
          OR archived_at IS NULL \
+         OR deleted_at IS NOT NULL \
          OR worktree_removed_at IS NOT NULL \
          OR project_id IS NULL \
          OR TRIM(COALESCE(project_id, '')) = '' \
@@ -39,6 +40,7 @@ const SWEEP_CLEAR_OUT_OF_SCOPE_SQL: &str = "UPDATE sessions \
 const SWEEP_PENDING_PROBE_SQL: &str = "SELECT 1 FROM sessions \
      WHERE worktree_origin = 'desk_created' \
        AND archived_at IS NOT NULL \
+       AND deleted_at IS NULL \
        AND worktree_removed_at IS NULL \
        AND worktree_retire_state = 'pending' \
      LIMIT 1";
@@ -47,6 +49,7 @@ const SWEEP_ADMIT_SQL: &str = "UPDATE sessions AS s \
      WHERE worktree_retire_state = 'idle' \
        AND worktree_origin = 'desk_created' \
        AND archived_at IS NOT NULL \
+       AND deleted_at IS NULL \
        AND worktree_removed_at IS NULL \
        AND project_id IS NOT NULL \
        AND TRIM(COALESCE(project_id, '')) <> '' \
@@ -64,6 +67,7 @@ const SWEEP_PENDING_PAGE_SQL: &str = "SELECT id, project_id, worktree_path, upda
      FROM sessions \
      WHERE worktree_origin = 'desk_created' \
        AND archived_at IS NOT NULL \
+       AND deleted_at IS NULL \
        AND worktree_removed_at IS NULL \
        AND worktree_retire_state = 'pending' \
        AND project_id IS NOT NULL \

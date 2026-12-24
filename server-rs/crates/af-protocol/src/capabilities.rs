@@ -31,6 +31,7 @@ define_capability_ids!(
     SessionsHandoff => "sessions.handoff",
     SessionsPromote => "sessions.promote",
     SessionsCheckpoints => "sessions.checkpoints",
+    SessionsDelete => "sessions.delete",
     WorkbenchBrowser => "workbench.browser",
     VoiceSpeech => "voice.speech",
     VoiceLocalStt => "voice.local_stt",

@@ -2178,6 +2178,58 @@ async fn requests_of_an_archived_conversation_stay_answerable() {
 }
 
 #[tokio::test]
+async fn a_message_for_a_removed_project_waits_until_it_returns() {
+    let fx = Fx::start("held-message").await;
+    fx.turn_on().await;
+    let desk = fx.project("alpha").await;
+    fx.rule(
+        "# one",
+        json!([
+            { "hold": "one" },
+            work_tool("submit_result", json!({ "title": "보세요", "content": "첫 결과" })),
+        ]),
+    );
+    fx.rule("색을 바꿔", json!([{ "hold": "again" }]));
+    fx.run_plan(&desk, one_then_two()).await;
+    fx.held("one").await;
+    let removal = format!("/api/projects/{}", desk.project_id);
+    fx.ok(Method::DELETE, &removal, None).await;
+    fx.release("one");
+    let view = fx
+        .until_status(&desk, &[("one", "needs_review", Some("result"))])
+        .await;
+    let turns = fx.turns().len();
+
+    let (status, answered) = fx
+        .answer(
+            &task(&view, "one"),
+            json!({ "kind": "approval", "decision": "deny", "message": "색을 바꿔 주세요" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{answered}");
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+
+    assert_eq!(fx.turns().len(), turns);
+    let still = fx.tasks(&desk).await;
+    assert_eq!(task(&still, "one")["status"], "waiting", "{still:#}");
+    assert_eq!(task(&still, "one")["reason"], "slot", "{still:#}");
+
+    let path = desk.dir.display().to_string();
+    fs::write(
+        fx.root.join("project-add.json"),
+        json!({ "project": { "id": desk.project_id, "path": path } }).to_string(),
+    )
+    .expect("registration");
+    fx.ok(
+        Method::POST,
+        "/api/af/project-add",
+        Some(json!({ "path": path })),
+    )
+    .await;
+    fx.held("again").await;
+}
+
+#[tokio::test]
 async fn a_removed_project_starts_nothing_new_and_goes_on_after_it_returns() {
     let fx = Fx::start("removed").await;
     fx.turn_on().await;
