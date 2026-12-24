@@ -1,10 +1,12 @@
 use af_factory_core::{
-    ChangedFile, Deployment, DeploymentStatus, FactoryLimits, GatePolicy, HealthProgress,
-    HumanReason, ItemEvent, ItemStage, ItemState, MergeCommitFacts, MergeEvidence, PostMergeRecord,
-    PreviousPath, PullRequestFacts, RevertCheck, RevertComparison, RevertFacts, RevertPrRecord,
-    SignalReading, SignalReadings, SignalSource, SignalVerdict, TreeFile, TreeListing,
-    WatchOutcome, WatchResult, WorkflowRun, build_protected_path_policy_with_vision,
-    check_revert_conditions, compare_revert, decide_watch, judge_ci, judge_deployments, next,
+    AutonomyMode, ChangedFile, Deployment, DeploymentStatus, Effect, FactoryLimits, GatePolicy,
+    HealthProgress, HumanReason, InboxKind, InboxPriority, ItemEvent, ItemStage, ItemState,
+    LocalDay, LoopState, MergeCommitFacts, MergeEvidence, Observations, PauseReason,
+    PostMergeRecord, PostMergeWatch, PrRef, PreviousPath, PullRequestFacts, RevertCheck,
+    RevertComparison, RevertFacts, RevertPrRecord, SignalReading, SignalReadings, SignalSource,
+    SignalVerdict, TreeFile, TreeListing, WatchOutcome, WatchResult, WorkflowRun,
+    build_protected_path_policy_with_vision, check_revert_conditions, compare_revert, decide_watch,
+    judge_ci, judge_deployments, next, plan,
 };
 
 const SINCE: i64 = 1_000;
@@ -1359,6 +1361,8 @@ fn failed_record() -> PostMergeRecord {
             base_sha: Some(MERGE_SHA.to_string()),
             head_sha: Some(OTHER_SHA.to_string()),
         }),
+        pr: None,
+        resume_seq: Some(4),
     }
 }
 
@@ -1442,5 +1446,219 @@ fn regression_post_merge_record_is_kept_when_the_item_closes() {
     assert_eq!(reverted.stage(), ItemStage::Reverted);
     for closed in [merged, reverted] {
         assert_eq!(closed.post_merge, Some(failed_record()));
+    }
+}
+
+fn outcome(result: WatchResult, failed_signals: &[SignalSource]) -> WatchOutcome {
+    WatchOutcome {
+        result,
+        failed_signals: failed_signals.to_vec(),
+    }
+}
+
+fn started() -> ItemState {
+    let pr = PrRef {
+        number: 7,
+        url: "https://github.com/acme/shop/pull/7".to_string(),
+        head_sha: OTHER_SHA.to_string(),
+    };
+    next(
+        &old_record(),
+        ItemEvent::WatchStarted {
+            until: UNTIL,
+            pr: Some(pr),
+        },
+    )
+    .expect("watch started")
+}
+
+fn decided(result: WatchResult, failed_signals: &[SignalSource]) -> ItemState {
+    next(
+        &started(),
+        ItemEvent::WatchDecided {
+            outcome: outcome(result, failed_signals),
+            resume_seq: 4,
+        },
+    )
+    .expect("watch decided")
+}
+
+#[test]
+fn regression_watch_starts_once_from_the_merge_time() {
+    let watching = started();
+    let record = watching.post_merge.as_ref().expect("record");
+    assert_eq!(watching.stage(), ItemStage::Watching);
+    assert_eq!(record.outcome, outcome(WatchResult::Watching, &[]));
+    assert_eq!((record.since, record.until), (SINCE, UNTIL));
+    assert_eq!(record.pr.as_ref().map(|pr| pr.number), Some(7));
+    let again = ItemEvent::WatchStarted {
+        until: UNTIL + 1,
+        pr: None,
+    };
+    assert!(next(&watching, again.clone()).is_err());
+    let merged = next(&old_record(), ItemEvent::WatchingCompleted).expect("merged");
+    assert!(next(&merged, again).is_err());
+}
+
+#[test]
+fn regression_watch_decision_closes_or_keeps_the_item() {
+    for result in [WatchResult::Passed, WatchResult::Unknown] {
+        let closed = decided(result, &[]);
+        let record = closed.post_merge.as_ref().expect("record");
+        assert_eq!(closed.stage(), ItemStage::Merged);
+        assert_eq!((record.outcome.result, record.resume_seq), (result, None));
+        assert!(!closed.has_failed_after_merge());
+    }
+    let failed = decided(WatchResult::Failed, &[SignalSource::Ci]);
+    let record = failed.post_merge.as_ref().expect("record");
+    assert_eq!(failed.stage(), ItemStage::Watching);
+    assert_eq!(record.resume_seq, Some(4));
+    assert!(failed.has_failed_after_merge());
+    assert!(!record.resumed_after_failure(4));
+    assert!(record.resumed_after_failure(5));
+}
+
+#[test]
+fn regression_watch_result_is_decided_once() {
+    let late_failure = ItemEvent::WatchDecided {
+        outcome: outcome(WatchResult::Failed, &[SignalSource::Ci]),
+        resume_seq: 9,
+    };
+    for state in [
+        old_record(),
+        decided(WatchResult::Passed, &[]),
+        decided(WatchResult::Unknown, &[]),
+        decided(WatchResult::Failed, &[SignalSource::Ci]),
+    ] {
+        assert!(next(&state, late_failure.clone()).is_err());
+    }
+    let undecided = ItemEvent::WatchDecided {
+        outcome: outcome(WatchResult::Watching, &[]),
+        resume_seq: 0,
+    };
+    assert!(next(&started(), undecided).is_err());
+    assert!(next(&started(), ItemEvent::WatchingCompleted).is_err());
+}
+
+#[test]
+fn regression_watch_needs_a_person_only_after_a_failure_and_keeps_the_first_reason() {
+    let repo_changed = ItemEvent::WatchNeedsHuman {
+        reason: HumanReason::RepoChanged,
+    };
+    assert!(next(&started(), repo_changed.clone()).is_err());
+    let failed = decided(WatchResult::Failed, &[SignalSource::Ci]);
+    let flagged = next(&failed, repo_changed).expect("flagged");
+    assert_eq!(
+        flagged.post_merge.as_ref().and_then(|r| r.human_reason),
+        Some(HumanReason::RepoChanged)
+    );
+    let second = ItemEvent::WatchNeedsHuman {
+        reason: HumanReason::LaterMerge,
+    };
+    assert!(next(&flagged, second).is_err());
+    let closed = next(&flagged, ItemEvent::WatchingCompleted).expect("closed");
+    assert_eq!(closed.stage(), ItemStage::Merged);
+    assert!(closed.has_failed_after_merge());
+}
+
+fn regression_loop() -> LoopState {
+    LoopState {
+        mode: AutonomyMode::DarkFactory,
+        enabled: true,
+        global_kill_switch: false,
+        project_kill_switch: false,
+        boot_hold: false,
+        estop: false,
+        paused_reason: Some(PauseReason::Regression),
+        current_day: LocalDay::new("2026-12-23"),
+        spend_today_usd: 0.0,
+        consecutive_failures: 0,
+        active_builds: 0,
+        open_prs: 0,
+    }
+}
+
+#[test]
+fn regression_watch_pause_outlives_failures_and_the_day_but_not_a_resume() {
+    let limits = FactoryLimits {
+        consecutive_failure_limit: 1,
+        daily_budget_usd: Some(20.0),
+        ..FactoryLimits::default()
+    };
+    let paused = regression_loop()
+        .record_failure_outcome(true, &limits)
+        .roll_new_day(LocalDay::new("2026-12-24"));
+    assert_eq!(paused.consecutive_failures, 1);
+    assert_eq!(paused.paused_reason, Some(PauseReason::Regression));
+    assert_eq!(paused.apply_resume().paused_reason, None);
+}
+
+#[test]
+fn regression_watch_failure_asks_for_one_notice_and_closing_resolves_it() {
+    let limits = FactoryLimits {
+        daily_budget_usd: Some(20.0),
+        ..FactoryLimits::default()
+    };
+    let kind = InboxKind::LoopPaused {
+        reason: PauseReason::Regression,
+    };
+    let planned = |state: &ItemState, open_inbox: Option<InboxKind>| {
+        let seen = Observations {
+            open_inbox,
+            ..Observations::default()
+        };
+        plan(state, &regression_loop(), &limits, &seen)
+    };
+    let failed = decided(WatchResult::Failed, &[SignalSource::Ci]);
+    assert_eq!(
+        planned(&failed, None),
+        vec![Effect::RaiseInbox {
+            item_id: failed.id.clone(),
+            kind: kind.clone(),
+            priority: InboxPriority::High,
+        }]
+    );
+    assert_eq!(planned(&failed, Some(kind.clone())), Vec::new());
+    assert_eq!(planned(&started(), None), Vec::new());
+    let closed = next(&failed, ItemEvent::WatchingCompleted).expect("closed");
+    assert_eq!(
+        planned(&closed, Some(kind)),
+        vec![Effect::ResolveInbox {
+            item_id: failed.id.clone(),
+        }]
+    );
+}
+
+#[test]
+fn regression_watch_setting_defaults_to_off_and_unreadable_values_stay_off() {
+    let read = |raw: serde_json::Value| -> FactoryLimits {
+        serde_json::from_value(raw).expect("limits stay readable")
+    };
+    assert_eq!(
+        read(serde_json::json!({})).post_merge_watch,
+        PostMergeWatch::default()
+    );
+    assert!(!PostMergeWatch::default().enabled);
+    let full = serde_json::json!({
+        "enabled": true,
+        "environments": ["production"],
+        "healthUrl": URL,
+        "migrationPaths": []
+    });
+    let watch = read(serde_json::json!({ "postMergeWatch": full })).post_merge_watch;
+    assert_eq!(serde_json::to_value(&watch).expect("written"), full);
+    assert_eq!(watch.migration_paths, Some(Vec::new()));
+    for unreadable in [
+        serde_json::json!(null),
+        serde_json::json!("on"),
+        serde_json::json!({ "enabled": "yes" }),
+        serde_json::json!({ "enabled": true, "later": 1 }),
+    ] {
+        let limits = read(serde_json::json!({
+            "dailyBudgetUsd": 20.0,
+            "postMergeWatch": unreadable
+        }));
+        assert_eq!(limits.post_merge_watch, PostMergeWatch::default());
+        assert_eq!(limits.daily_budget_usd, Some(20.0));
     }
 }

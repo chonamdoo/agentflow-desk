@@ -2,6 +2,7 @@ import { appendFileSync, existsSync, readFileSync, renameSync, writeFileSync } f
 import { join } from "node:path";
 import { Snapshot } from "@codeden/contracts";
 import { expect, type Page, type Route, test } from "@playwright/test";
+import { requestedAfWrites } from "./support/af-calls";
 import { discoveredModel, withClaudeDiscovery } from "./support/claude-discovery";
 import { type E2eServer, startE2eServer } from "./support/server";
 
@@ -27,7 +28,7 @@ function readExternalAfStubCalls(server: E2eServer): ExternalAfStubCallRecord[] 
 }
 
 function readExternalAfStubWriteCalls(server: E2eServer): ExternalAfStubCallRecord[] {
-  return readExternalAfStubCalls(server).filter((call) => call.kind === "write");
+  return requestedAfWrites(readExternalAfStubCalls(server));
 }
 
 function seedBoard(server: E2eServer, snapshot: Record<string, unknown>) {
