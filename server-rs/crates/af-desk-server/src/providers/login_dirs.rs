@@ -268,6 +268,7 @@ done
                     ..AgyPmSandboxHostContext::default()
                 },
                 clear_inherited_env: false,
+                project_ci_env: false,
                 test_exec_env: None,
             };
             Self { root, cli }
