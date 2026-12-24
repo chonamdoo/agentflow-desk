@@ -4,8 +4,13 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use af_desk_db::limit_resume::{
+    LimitFailure, LimitResumeAccount, LimitResumeTarget, USAGE_LIMIT_CODE,
+};
 use af_desk_db::validation::truncate_utf8_chars;
-use af_desk_db::write_sessions::{EverydayLens, SessionModeKind, TurnOrigin};
+use af_desk_db::write_sessions::{
+    EverydayLens, FailSessionTurnParams, SessionModeKind, TurnOrigin,
+};
 use af_desk_db::write_usage::CodexCumulativeContext;
 use af_desk_db::{
     DbError, DeskDb, RecordRateLimitWindowInput, RecordTurnUsageInput, SessionLatestUsage,
@@ -39,6 +44,7 @@ use crate::bot_chat_runner::{
     resolve_mentioned_bot, should_reseed_bot_resume,
 };
 use crate::event_hub::{Batch4State, sync_db_events_and_notify};
+use crate::limit_resume::PendingLimitResume;
 use crate::prompt_compaction::{
     CompactionMessage, CompactionToolEvent, compact_structured_checkpoint,
     render_handoff_summary_block, render_handoff_summary_block_with_executor,
@@ -3126,7 +3132,6 @@ pub(crate) async fn drain_next_queued_turn(
 
 /// Cancels and removes any active turn handle registered for `session_id`.
 pub fn cancel_active_turn(state: &Batch3State, session_id: &str) -> bool {
-    state.bump_session_limit_retry_epoch(session_id);
     let handle = {
         let mut guard = state
             .active_turns
@@ -3146,7 +3151,6 @@ pub fn cancel_non_af_active_turns_on_estop(
     state: &Batch3State,
 ) -> (Vec<String>, Vec<(String, oneshot::Receiver<()>)>) {
     let mut cancelled_ids = Vec::new();
-    let mut af_bound_ids = std::collections::HashSet::new();
     let mut senders = Vec::new();
     let mut done_waiters = Vec::new();
     {
@@ -3169,16 +3173,12 @@ pub fn cancel_non_af_active_turns_on_estop(
                         cancelled_ids.push(sid);
                     }
                 }
-                af_protocol::policy::StopSweepDecision::Leave => {
-                    af_bound_ids.insert(sid);
-                }
+                af_protocol::policy::StopSweepDecision::Leave => {}
             }
         }
     }
-    state.bump_non_af_limit_retry_epochs(&af_bound_ids);
     for sid in &cancelled_ids {
         state.unregister_active_account_turn(sid);
-        state.bump_session_limit_retry_epoch(sid);
         state.clear_queued_turn_wakes(sid);
     }
     for tx in senders {
@@ -3461,6 +3461,92 @@ fn claude_preflight_probe_env(
     crate::setup_status::SetupProbeEnv::for_production(data_dir)
 }
 
+fn match_session_account(
+    provider: SupportedProvider,
+    accounts: &[Value],
+    account_id: Option<&str>,
+    subscription_only: bool,
+) -> Result<Option<Value>, CliTurnError> {
+    let explicit_id = account_id
+        .map(str::trim)
+        .filter(|s| subscription_only || !is_default_host_account_alias(s));
+    if let Some(req_id) = explicit_id {
+        if !subscription_only
+            && provider
+                .descriptor()
+                .setup
+                .matches_legacy_account_alias(req_id)
+        {
+            Ok(None)
+        } else {
+            let Some(found) = accounts
+                .iter()
+                .find(|a| a.get("id").and_then(Value::as_str) == Some(req_id))
+            else {
+                return Err(CliTurnError::new(
+                    "account_unavailable",
+                    format!("선택한 계정({req_id})을 찾을 수 없습니다."),
+                ));
+            };
+            let enabled = found.get("enabled").and_then(Value::as_bool) == Some(true);
+            let archived = found.get("archivedAt").is_some_and(|v| !v.is_null());
+            let kind = found
+                .get("providerKind")
+                .and_then(Value::as_str)
+                .map(|k| normalize_provider_id(&k.trim().to_ascii_lowercase()).to_string())
+                .unwrap_or_default();
+            if !enabled
+                || archived
+                || kind != provider.id()
+                || (subscription_only && found["authMode"] != "subscription_cli")
+            {
+                return Err(CliTurnError::new(
+                    "account_unavailable",
+                    format!("선택한 계정({req_id})을 사용할 수 없습니다."),
+                ));
+            }
+            Ok(Some(found.clone()))
+        }
+    } else if subscription_only {
+        Ok(None)
+    } else {
+        Ok(select_active_account_for_provider(
+            accounts,
+            provider.id(),
+            account_id,
+        ))
+    }
+}
+
+fn account_identity(matched: Option<&Value>) -> (Option<String>, Option<i64>) {
+    let id = matched
+        .and_then(|account| account.get("id"))
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
+    let auth_generation = matched.map_or(0, |account| {
+        account
+            .get("authGeneration")
+            .and_then(Value::as_i64)
+            .unwrap_or(1)
+            .max(1)
+    });
+    (id, Some(auth_generation))
+}
+
+pub(crate) fn next_turn_account(
+    session: &SessionRecord,
+    accounts: &[Value],
+) -> Option<LimitResumeAccount> {
+    let provider = SupportedProvider::from_id(&session.provider).ok()?;
+    let matched =
+        match_session_account(provider, accounts, session.account_id.as_deref(), false).ok()?;
+    let (id, auth_generation) = account_identity(matched.as_ref());
+    Some(LimitResumeAccount {
+        id,
+        auth_generation,
+    })
+}
+
 async fn resolve_session_account_isolation_with_agy_home(
     db: &Arc<DeskDb>,
     data_dir: &Path,
@@ -3508,46 +3594,7 @@ async fn resolve_session_account_isolation_with_agy_home(
             ));
         }
     }
-    let explicit_id = account_id
-        .map(str::trim)
-        .filter(|s| subscription_only || !is_default_host_account_alias(s));
-    let matched = if let Some(req_id) = explicit_id {
-        if !subscription_only && desc.setup.matches_legacy_account_alias(req_id) {
-            None
-        } else {
-            let Some(found) = accounts
-                .iter()
-                .find(|a| a.get("id").and_then(Value::as_str) == Some(req_id))
-            else {
-                return Err(CliTurnError::new(
-                    "account_unavailable",
-                    format!("선택한 계정({req_id})을 찾을 수 없습니다."),
-                ));
-            };
-            let enabled = found.get("enabled").and_then(Value::as_bool) == Some(true);
-            let archived = found.get("archivedAt").is_some_and(|v| !v.is_null());
-            let kind = found
-                .get("providerKind")
-                .and_then(Value::as_str)
-                .map(|k| normalize_provider_id(&k.trim().to_ascii_lowercase()).to_string())
-                .unwrap_or_default();
-            if !enabled
-                || archived
-                || kind != norm_provider
-                || (subscription_only && found["authMode"] != "subscription_cli")
-            {
-                return Err(CliTurnError::new(
-                    "account_unavailable",
-                    format!("선택한 계정({req_id})을 사용할 수 없습니다."),
-                ));
-            }
-            Some(found.clone())
-        }
-    } else if subscription_only {
-        None
-    } else {
-        select_active_account_for_provider(&accounts, &norm_provider, account_id)
-    };
+    let matched = match_session_account(official, &accounts, account_id, subscription_only)?;
     let matched_endpoint = matched
         .as_ref()
         .and_then(|acc| acc.get("endpointUrl"))
@@ -3618,19 +3665,7 @@ async fn resolve_session_account_isolation_with_agy_home(
             matched_endpoint,
         );
     }
-    let auth_generation = match matched.as_ref() {
-        Some(acc) => Some(
-            acc.get("authGeneration")
-                .and_then(Value::as_i64)
-                .unwrap_or(1)
-                .max(1),
-        ),
-        None => Some(0),
-    };
-    let resolved_id = matched.and_then(|mut a| match a.get_mut("id")?.take() {
-        Value::String(id) => Some(id),
-        _ => None,
-    });
+    let (resolved_id, auth_generation) = account_identity(matched.as_ref());
     Ok((env, env_remove, resolved_id, auth_generation))
 }
 
@@ -6170,8 +6205,9 @@ async fn fail_turn_and_notify(
         message,
         FailTurnNotifyExtra {
             resets_at,
+            limit_reset: crate::limit_resume::known_reset(resets_at, message),
             file_evidence,
-            limit_meta: None,
+            ..FailTurnNotifyExtra::default()
         },
     )
     .await;
@@ -6180,6 +6216,8 @@ async fn fail_turn_and_notify(
 #[derive(Default)]
 struct FailTurnNotifyExtra<'a> {
     resets_at: Option<&'a str>,
+    limit_reset: Option<String>,
+    limit_resume: Option<PendingLimitResume>,
     file_evidence: Option<Value>,
     limit_meta: Option<&'a LimitReachedFailoverMeta>,
 }
@@ -6199,10 +6237,25 @@ async fn fail_turn_and_notify_extra(
     let msg_owned = truncate_utf8_chars(message.trim(), MAX_ERROR_MESSAGE_CHARS).to_string();
     let limit_payload = (turn.emit_native_provider_limit && code == "usage_limit_reached")
         .then(|| turn.limit_reached_payload(&msg_owned, extra.resets_at, extra.limit_meta));
-    let file_evidence = extra.file_evidence;
+    let FailTurnNotifyExtra {
+        limit_reset,
+        limit_resume,
+        file_evidence,
+        ..
+    } = extra;
     if let Err(err) = run_db(db, move |d| {
-        let failed =
-            d.fail_session_turn(&sid, &tid, &trid, &code_owned, &msg_owned, file_evidence)?;
+        let failed = d.fail_session_turn_with_params(FailSessionTurnParams {
+            session_id: &sid,
+            thread_id: &tid,
+            turn_id: &trid,
+            error_code: &code_owned,
+            error_message: &msg_owned,
+            file_evidence,
+            limit: LimitFailure {
+                resets_at: limit_reset,
+                resume: limit_resume.map(PendingLimitResume::into_request),
+            },
+        })?;
         if failed["ok"] == true
             && let Some(payload) = limit_payload
         {
@@ -11188,10 +11241,8 @@ pub fn spawn_session_turn_with_provenance(
                     fallback.as_ref(),
                 )
                 .await;
-                let reset_for_retry = limit_failover_terminal
-                    .as_ref()
-                    .and_then(|(_, _, r)| r.clone())
-                    .or_else(|| error.resets_at.clone());
+                let limit_reset =
+                    crate::limit_resume::known_reset(error.resets_at.as_deref(), &error.message);
                 let (final_error_code, final_error_message) =
                     if provider == SupportedProvider::Codex {
                         let rec = crate::providers::codex_auth::reconcile_codex_turn_error(
@@ -11215,12 +11266,33 @@ pub fn spawn_session_turn_with_provenance(
                     } else {
                         (error.code, error.message.clone())
                     };
+                let has_limit_resume = final_error_code == USAGE_LIMIT_CODE;
+                let limit_resume = has_limit_resume.then(|| PendingLimitResume {
+                    data_dir: data_dir.clone(),
+                    is_excluded: headroom_confirmed || is_compacted_turn(&session, &prompt),
+                    resets_at: limit_failover_terminal
+                        .as_ref()
+                        .and_then(|(_, _, reset)| reset.clone())
+                        .or_else(|| limit_reset.clone()),
+                    target: LimitResumeTarget::new(
+                        &session,
+                        LimitResumeAccount {
+                            id: resolved_account_id.clone(),
+                            auth_generation: turn_auth_generation,
+                        },
+                    ),
+                    provenance,
+                    turn_wake: turn_wake.clone(),
+                    test_delays: resolve_session_auto_retry_delays_override(&state),
+                });
                 if let Some((mut meta, msg_override, reset_override)) = limit_failover_terminal {
                     meta.model_requested = model_requested.clone();
                     meta.model_observed = observed_for_telemetry.clone();
                     meta.attempted_models = attempted_models.clone();
                     let extra = FailTurnNotifyExtra {
                         resets_at: reset_override.as_deref().or(error.resets_at.as_deref()),
+                        limit_reset,
+                        limit_resume,
                         file_evidence: files,
                         limit_meta: Some(&meta),
                     };
@@ -11234,16 +11306,24 @@ pub fn spawn_session_turn_with_provenance(
                     )
                     .await;
                 } else {
-                    fail_turn_and_notify(
+                    fail_turn_and_notify_extra(
                         &db,
                         &realtime,
                         &turn,
                         final_error_code,
                         &final_error_message,
-                        error.resets_at.as_deref(),
-                        files,
+                        FailTurnNotifyExtra {
+                            resets_at: error.resets_at.as_deref(),
+                            limit_reset,
+                            limit_resume,
+                            file_evidence: files,
+                            limit_meta: None,
+                        },
                     )
                     .await;
+                }
+                if has_limit_resume {
+                    state.limit_resume_notify.notify_one();
                 }
                 let sid_err = session.id.clone();
                 let telemetry = turn.model_telemetry_payload(ModelTelemetryParams {
@@ -11264,32 +11344,15 @@ pub fn spawn_session_turn_with_provenance(
                 })
                 .await;
                 sync_db_events_and_notify(&db, &realtime).await;
-                if !headroom_confirmed
-                    && error.code == "usage_limit_reached"
-                    && !is_compacted_turn(&session, &prompt)
-                {
-                    maybe_schedule_usage_limit_auto_retry(
-                        &db,
-                        &state,
-                        &realtime,
-                        &data_dir,
-                        &session.id,
-                        UsageLimitRetry {
-                            failed_turn_id: &turn_id,
-                            resets_at: reset_for_retry.as_deref(),
-                            turn_wake: turn_wake.clone(),
-                            provenance,
-                        },
-                    )
-                    .await;
-                }
             }
         }
         drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id).await;
     });
 }
 
-fn resolve_session_auto_retry_delays_override(state: &Batch3State) -> Option<Vec<Duration>> {
+pub(crate) fn resolve_session_auto_retry_delays_override(
+    state: &Batch3State,
+) -> Option<Vec<Duration>> {
     #[cfg(any(test, feature = "test-support"))]
     if let Some(delays) = state
         .session_auto_retry_delays
@@ -11311,277 +11374,6 @@ fn resolve_session_auto_retry_delays(state: &Batch3State) -> Vec<Duration> {
             Duration::from_secs(300),
         ]
     })
-}
-
-fn is_eligible_for_usage_limit_retry(
-    d: &DeskDb,
-    sid: &str,
-    failed_tid: &str,
-) -> Result<bool, DbError> {
-    let session = d.get_session(sid)?;
-    if crate::provider_headroom::session_has_headroom_selection_confirmed(
-        session.start_meta.as_ref(),
-    ) {
-        return Ok(false);
-    }
-    if session.archived_at.is_some() || session.status != "idle" {
-        return Ok(false);
-    }
-    let turns = d.list_turns(sid)?;
-    if turns
-        .last()
-        .is_none_or(|t| t.id != failed_tid || t.status != "failed")
-    {
-        return Ok(false);
-    }
-    let consecutive = turns
-        .iter()
-        .rev()
-        .take_while(|t| {
-            t.status == "failed"
-                && t.error
-                    .as_ref()
-                    .and_then(|v| v.get("code"))
-                    .and_then(Value::as_str)
-                    == Some("usage_limit_reached")
-        })
-        .count();
-    Ok(consecutive <= 3)
-}
-
-struct UsageLimitRetry<'a> {
-    failed_turn_id: &'a str,
-    resets_at: Option<&'a str>,
-    turn_wake: Option<crate::orchestration::role_wake::TurnWake>,
-    provenance: crate::policy_shadow::TurnProvenance,
-}
-
-async fn maybe_schedule_usage_limit_auto_retry(
-    db: &Arc<DeskDb>,
-    state: &Arc<Batch3State>,
-    realtime: &Arc<Batch4State>,
-    data_dir: &Path,
-    session_id: &str,
-    retry: UsageLimitRetry<'_>,
-) {
-    let UsageLimitRetry {
-        failed_turn_id,
-        resets_at,
-        turn_wake,
-        provenance,
-    } = retry;
-    if !read_sessions_settings(&read_settings_json(data_dir)).auto_retry {
-        return;
-    }
-    let Some(raw_reset) = resets_at.map(str::trim).filter(|s| !s.is_empty()) else {
-        return;
-    };
-    let Ok(parsed_reset) = chrono::DateTime::parse_from_rfc3339(raw_reset) else {
-        return;
-    };
-    let (reset_utc, now) = (parsed_reset.with_timezone(&chrono::Utc), chrono::Utc::now());
-    let delta = reset_utc.signed_duration_since(now);
-    if delta < chrono::TimeDelta::seconds(-5) || delta > chrono::TimeDelta::days(8) {
-        return;
-    }
-    let delay = match resolve_session_auto_retry_delays_override(state) {
-        Some(delays) => match delays.first().copied() {
-            Some(first) => first,
-            None => return,
-        },
-        None => (reset_utc + chrono::TimeDelta::minutes(1))
-            .signed_duration_since(now)
-            .to_std()
-            .unwrap_or(Duration::ZERO),
-    };
-    let (sid_check, tid_check) = (session_id.to_string(), failed_turn_id.to_string());
-    let Ok((true, scheduled_estop_epoch)) = run_db(db, move |d| {
-        let (estop_now, _, estop_epoch) = d.get_estop_state()?;
-        if estop_now {
-            return Ok((false, estop_epoch));
-        }
-        let eligible = is_eligible_for_usage_limit_retry(d, &sid_check, &tid_check)?;
-        Ok((eligible, estop_epoch))
-    })
-    .await
-    else {
-        return;
-    };
-    let epoch = state.register_session_limit_retry_epoch(session_id);
-    let (db_c, state_c, realtime_c, data_dir_c) = (
-        Arc::clone(db),
-        Arc::clone(state),
-        Arc::clone(realtime),
-        data_dir.to_path_buf(),
-    );
-    let (sid_c, failed_tid_c) = (session_id.to_string(), failed_turn_id.to_string());
-    let mut shutdown_rx = state
-        .shutdown_rx
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .clone();
-    tokio::spawn(async move {
-        let sleeper = tokio::time::sleep(delay);
-        tokio::pin!(sleeper);
-        let cancelled = loop {
-            match shutdown_rx.as_mut() {
-                Some(rx) => tokio::select! {
-                    biased;
-                    res = rx.changed() => if res.is_err() || *rx.borrow() { break true; },
-                    _ = &mut sleeper => break false,
-                },
-                None => {
-                    sleeper.await;
-                    break false;
-                }
-            }
-        };
-        if cancelled
-            || state_c.current_session_limit_retry_epoch(&sid_c) != epoch
-            || !read_sessions_settings(&read_settings_json(&data_dir_c)).auto_retry
-        {
-            return;
-        }
-        let session_lock = state_c.session_lock(&sid_c);
-        let _guard = session_lock.lock().await;
-        if state_c.current_session_limit_retry_epoch(&sid_c) != epoch
-            || state_c
-                .active_turns
-                .lock()
-                .is_ok_and(|g| g.contains_key(&sid_c))
-        {
-            return;
-        }
-        let host_mode_retry = state_c.current_host_mode();
-        let retry_sid_for_gate = sid_c.clone();
-        let retry_data_dir = data_dir_c.clone();
-        let retry_provenance = provenance;
-        let stop_check = run_db(&db_c, move |d| {
-            let current = d.get_session(&retry_sid_for_gate)?;
-            let settings = read_settings_json(&retry_data_dir);
-            let raw = resolve_raw_session_autonomy_on_db(d, &settings, &current);
-            let autonomy = crate::policy_shadow::build_session_autonomy_input(
-                d,
-                &settings,
-                &current,
-                &raw,
-                current.model.as_deref(),
-                Some(retry_provenance),
-            );
-            let write_targets =
-                crate::policy_shadow::resolve_session_write_targets_on_db(d, &current, &autonomy);
-            let af_bound = current.is_af_bound();
-            let (estop_now, _, epoch_now) = d.get_estop_state()?;
-            let estop_fenced = estop_now || (!af_bound && epoch_now != scheduled_estop_epoch);
-            let (scope_paused, project_paused) =
-                crate::policy_shadow::resolve_unattended_automation_retry_stop_flags(
-                    d,
-                    &retry_data_dir,
-                    &current,
-                    retry_provenance,
-                );
-            crate::policy_shadow::seed_provider_policy_logged(
-                d,
-                &retry_data_dir,
-                "usage_limit_retry",
-            );
-            Ok((
-                af_bound,
-                crate::policy_shadow::enforce_provider_policy_with_stop(
-                    crate::policy_shadow::ProviderPolicyStopParams {
-                        stop: af_protocol::policy::StopInput {
-                            host_mode: host_mode_retry,
-                            estop: estop_fenced,
-                            scope_paused,
-                            project_paused,
-                        },
-                        data_dir: &retry_data_dir,
-                        provider_contract: crate::policy_shadow::provider_contract_input_on_db(
-                            d,
-                            &current.provider,
-                            current.account_id.as_deref(),
-                        ),
-                        requested_provider: &current.provider,
-                        requested_model: current.model.as_deref(),
-                        requested_account: current.account_id.as_deref(),
-                        account_ready: true,
-                        backup_accounts: Vec::new(),
-                        write_targets,
-                        autonomy,
-                    },
-                ),
-            ))
-        })
-        .await;
-        let Ok((retry_af_bound, Ok(enforced_retry))) = stop_check else {
-            return;
-        };
-        if enforced_retry.resolved_model.provider.is_empty() {
-            return;
-        }
-        let blocked_by_provider_update = !retry_af_bound
-            && state_c
-                .provider_update
-                .is_provider_id_updating(&enforced_retry.resolved_model.provider);
-        let retry_prompt =
-            "Previous turn stopped (usage limit reached); continue where you left off.".to_string();
-        let (prompt_c, sid_db, tid_db) = (retry_prompt.clone(), sid_c.clone(), failed_tid_c);
-        let retry_prep = run_db(&db_c, move |d| {
-            if !is_eligible_for_usage_limit_retry(d, &sid_db, &tid_db)? {
-                return Ok(None);
-            }
-            let val = d.append_session_turn_message(
-                &sid_db,
-                "messages",
-                &json!({ "text": prompt_c }),
-                TurnOrigin::Host,
-            )?;
-            if val.get("duplicate").and_then(Value::as_bool) == Some(true) {
-                return Ok(None);
-            }
-            let thread_id = val["threadId"].as_str().unwrap_or(&sid_db).to_string();
-            let turn_id = val["turnId"].as_str().unwrap_or_default().to_string();
-            if blocked_by_provider_update {
-                d.fail_session_turn(
-                    &sid_db,
-                    &thread_id,
-                    &turn_id,
-                    crate::provider_update::PROVIDER_UPDATE_IN_PROGRESS_CODE,
-                    crate::provider_update::PROVIDER_UPDATE_IN_PROGRESS_MESSAGE,
-                    None,
-                )?;
-                return Ok(Some(Err(())));
-            }
-            let refreshed = d.get_session(&sid_db)?;
-            Ok(Some(Ok((refreshed, thread_id, turn_id))))
-        })
-        .await;
-        let (refreshed, thread_id, turn_id) = match retry_prep {
-            Ok(Some(Ok(ready))) => ready,
-            Ok(Some(Err(()))) => {
-                sync_db_events_and_notify(&db_c, &realtime_c).await;
-                return;
-            }
-            _ => return,
-        };
-        sync_db_events_and_notify(&db_c, &realtime_c).await;
-        spawn_session_turn_with_provenance(
-            SpawnTurnParams {
-                db: db_c,
-                state: state_c,
-                realtime: realtime_c,
-                data_dir: data_dir_c,
-                session: refreshed,
-                thread_id,
-                turn_id,
-                prompt: retry_prompt,
-                attachments: Vec::new(),
-                is_queued_recovery: false,
-                turn_wake,
-            },
-            provenance,
-        );
-    });
 }
 
 pub(crate) fn should_retry_session_not_found(
