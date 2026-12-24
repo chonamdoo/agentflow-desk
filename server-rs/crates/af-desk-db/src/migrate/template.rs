@@ -161,6 +161,23 @@ fn sidecars_absent(path: &Path, suffixes: &[&str]) -> bool {
     })
 }
 
+#[cfg(all(unix, any(test, feature = "test-support")))]
+pub(super) fn shared_folder_configured() -> bool {
+    shared::configured()
+}
+
+#[cfg(all(unix, any(test, feature = "test-support")))]
+pub(super) fn in_memory(migrations_dir: Option<&Path>) -> Result<Connection, DbError> {
+    let source = image(migrations_dir)?.source()?;
+    let schema_version: i64 = source.query_row("PRAGMA schema_version", [], |row| row.get(0))?;
+    let mut conn = Connection::open_in_memory()?;
+    if !matches!(Backup::new(&source, &mut conn)?.step(-1)?, StepResult::Done) {
+        return Err(io::Error::other("could not copy the migration template").into());
+    }
+    conn.pragma_update(None, "schema_version", schema_version)?;
+    Ok(conn)
+}
+
 pub(super) fn open(
     path: &Path,
     migrations_dir: Option<&Path>,
@@ -363,5 +380,116 @@ mod tests {
         };
         assert_eq!(applied_at(0)?, applied_at(99)?);
         Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_memory_database_from_the_template_matches_a_migrated_one() -> Result<(), DbError> {
+        let dir = crate::test_support::migrations_dir();
+        let migrated = DeskDb::open_in_memory_migrating(Some(&dir))?;
+        let copied = DeskDb::open_in_memory_from_template(Some(&dir))?;
+        assert_eq!(copied.personal_assist_ready, migrated.personal_assist_ready);
+        let expected = migrated.with_conn(memory_snapshot)?;
+        assert!(expected.iter().any(|line| line.starts_with("table|")));
+        assert_eq!(copied.with_conn(memory_snapshot)?, expected);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn memory_snapshot(conn: &Connection) -> Result<Vec<String>, DbError> {
+        let mut lines = Vec::new();
+        for pragma in [
+            "application_id",
+            "auto_vacuum",
+            "automatic_index",
+            "busy_timeout",
+            "cache_size",
+            "cell_size_check",
+            "encoding",
+            "foreign_keys",
+            "ignore_check_constraints",
+            "journal_mode",
+            "journal_size_limit",
+            "legacy_alter_table",
+            "locking_mode",
+            "mmap_size",
+            "page_size",
+            "query_only",
+            "recursive_triggers",
+            "reverse_unordered_selects",
+            "schema_version",
+            "secure_delete",
+            "synchronous",
+            "temp_store",
+            "trusted_schema",
+            "user_version",
+            "wal_autocheckpoint",
+        ] {
+            lines.extend(rows(conn, &format!("PRAGMA {pragma}"), pragma)?);
+        }
+        lines.extend(rows(
+            conn,
+            "SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY type, name",
+            "",
+        )?);
+        let tables: Vec<String> = conn
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")?
+            .query_map([], |row| row.get(0))?
+            .collect::<Result<_, _>>()?;
+        for table in tables {
+            let columns: Vec<String> = conn
+                .prepare(&format!("PRAGMA table_info(\"{table}\")"))?
+                .query_map([], |row| row.get::<_, String>(1))?
+                .collect::<Result<_, _>>()?;
+            let selected: Vec<String> = columns
+                .iter()
+                .filter(|column| !differs_per_database(&table, column))
+                .map(|column| format!("quote(\"{column}\")"))
+                .collect();
+            if selected.is_empty() {
+                continue;
+            }
+            let mut content = rows(
+                conn,
+                &format!("SELECT {} FROM \"{table}\"", selected.join(", ")),
+                &table,
+            )?;
+            content.sort();
+            lines.extend(content);
+        }
+        Ok(lines)
+    }
+
+    #[cfg(unix)]
+    fn differs_per_database(table: &str, column: &str) -> bool {
+        match (table, column) {
+            ("__drizzle_migrations", column) => column == "applied_at",
+            ("desk_flags", "value") | ("personal_assist_install_owner", "binding_id") => true,
+            (_, column) => column.ends_with("_at") || column.ends_with("_ms"),
+        }
+    }
+
+    #[cfg(unix)]
+    fn rows(conn: &Connection, sql: &str, label: &str) -> Result<Vec<String>, DbError> {
+        let mut statement = conn.prepare(sql)?;
+        let width = statement.column_count();
+        let mut found = statement.query([])?;
+        let mut lines = Vec::new();
+        while let Some(row) = found.next()? {
+            let mut line = label.to_string();
+            for index in 0..width {
+                let value: rusqlite::types::Value = row.get(index)?;
+                let text = match value {
+                    rusqlite::types::Value::Text(text) => text,
+                    other => format!("{other:?}"),
+                };
+                if !line.is_empty() {
+                    line.push('|');
+                }
+                line.push_str(&text);
+            }
+            lines.push(line);
+        }
+        Ok(lines)
     }
 }

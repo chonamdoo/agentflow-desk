@@ -231,7 +231,7 @@ fn applies_all_drizzle_migrations_idempotently_and_reads_core_tables() {
     );
     assert_eq!(db.usage_limits().expect("limits").windows.len(), 1);
 
-    let mem = DeskDb::open_in_memory(Some(&mig_dir)).expect("in-memory migrate");
+    let mem = DeskDb::open_in_memory_migrating(Some(&mig_dir)).expect("in-memory migrate");
     assert_eq!(mem.head_seq().expect("empty seq"), 0);
     mem.with_conn(|conn| {
         let shim_count: i64 = conn.query_row(
