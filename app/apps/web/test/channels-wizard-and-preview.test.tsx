@@ -291,7 +291,7 @@ describe("Channels Wizard, Email/Social Gate, Bindings & Outbound Send Preview",
 
     await waitFor(() => {
       expect(screen.getByTestId("binding-error-banner").textContent).toContain(
-        "구독 로그인을 쓰는 봇은 소유자 전용 대화를 끌 수 없습니다.",
+        "A bot that uses a subscription login cannot turn off “Only I can message the bot”.",
       );
     });
   });
