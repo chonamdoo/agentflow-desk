@@ -20,7 +20,7 @@ use tokio::time::Instant;
 use url::Url;
 use uuid::Uuid;
 
-use crate::capability::{CAPABILITY_UNAVAILABLE_CODE, Capability, Reason, reason_status};
+use crate::capability_status::{CAPABILITY_UNAVAILABLE_CODE, Capability, Reason, reason_status};
 use policy::Viewport;
 use process::{BrowserProcess, PrivateDirectory, find_browser, prepare_profiles};
 use session::Session;

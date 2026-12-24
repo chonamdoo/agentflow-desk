@@ -17,7 +17,7 @@ use super::png_diff::{DEFAULT_PIXEL_THRESHOLD, compare_pngs};
 use super::policy::PNG_MAGIC;
 use super::process::PrivateDirectory;
 use super::{QaError, QaResult};
-use crate::capability::{Capability, Reason};
+use crate::capability_status::{Capability, Reason};
 
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
 const AXE_COMMAND_TIMEOUT: Duration = Duration::from_secs(30);

@@ -18,22 +18,16 @@ pub use af_protocol::capabilities::{
     CapabilityState, CapabilityUnavailableReason as Reason,
 };
 use bytes::Bytes;
-use http::{Method, StatusCode};
+use http::Method;
 use http_body_util::Full;
 use hyper::Response;
 #[cfg(any(test, feature = "test-support"))]
 use serde_json::Value;
 
+pub use crate::capability_status::reason_status;
 use crate::features::browser_live::LiveBrowserManager;
 use crate::qa_browser::QaBrowserManager;
 use crate::routes_wave0::{ErrorBody, ErrorEnvelope, json_response_opts};
-
-pub fn reason_status(reason: Reason) -> StatusCode {
-    match reason {
-        Reason::NotBuilt | Reason::UnsupportedPlatform => StatusCode::NOT_IMPLEMENTED,
-        Reason::MissingDependency | Reason::Disabled => StatusCode::SERVICE_UNAVAILABLE,
-    }
-}
 
 fn reason_message(reason: Reason) -> &'static str {
     match reason {
@@ -549,6 +543,7 @@ fn segment_matches(expected: &str, actual: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use http::StatusCode;
 
     #[test]
     fn path_matches_single_and_multi_segment_wildcards() {

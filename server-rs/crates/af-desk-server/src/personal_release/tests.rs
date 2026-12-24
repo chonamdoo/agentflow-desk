@@ -1,3 +1,4 @@
+use super::fixtures::synthetic_manifest;
 use super::*;
 use af_desk_db::personal_drafts::{DraftCompletion, DraftJob, DraftResult, DraftScope};
 use serde_json::{Value, json};
@@ -28,29 +29,6 @@ pub(crate) fn synthetic_manifest_with(
             "apps": {"web": app, "mac": app, "android": app, "ios": app},
             "resolvedStops": resolved_stops,
             "resolvedRecoveries": resolved_recoveries,
-        },
-    })
-}
-
-pub(crate) fn synthetic_manifest(deployment: &str) -> Value {
-    let app = json!({
-        "version": "1.2.3",
-        "commit": "a".repeat(40),
-        "contractRevision": CONTRACT_REVISION,
-        "result": "passed",
-        "evidenceSha256": "b".repeat(64),
-    });
-    json!({
-        "schema": MANIFEST_SCHEMA,
-        "release": {
-            "deploymentId": deployment,
-            "deploymentRevision": 1,
-            "implementation": {
-                "issue1748": "c".repeat(40),
-                "issue1749": "d".repeat(40),
-                "issue1750": "e".repeat(40),
-            },
-            "apps": {"web": app, "mac": app, "android": app, "ios": app},
         },
     })
 }
