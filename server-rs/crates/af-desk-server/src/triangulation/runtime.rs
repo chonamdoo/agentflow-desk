@@ -229,6 +229,7 @@ impl SecondVoteRunner for HostSecondVoteRunner {
             };
             let _provider_turn_guard = self
                 .state
+                .env
                 .provider_update
                 .try_acquire_turn_guard(checker.provider)
                 .map_err(|_| {

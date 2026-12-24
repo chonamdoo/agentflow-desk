@@ -198,6 +198,12 @@ impl Drop for AccountLogoutInProgressGuard {
     }
 }
 
+impl crate::runtime_state::RoomDeviceRoster for Batch2State {
+    fn has_room_mobile_sender(&self, valid: &dyn Fn(&str) -> bool) -> bool {
+        self.has_mobile_sender(valid)
+    }
+}
+
 impl Batch2State {
     pub(crate) fn begin_account_logout(&self, account_id: &str) -> AccountLogoutInProgressGuard {
         if let Ok(mut guard) = self.logging_out_accounts.lock() {

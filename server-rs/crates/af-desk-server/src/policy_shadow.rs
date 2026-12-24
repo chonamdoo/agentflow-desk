@@ -2673,7 +2673,7 @@ pub async fn activate_estop_and_sweep(
     let (res, expired_tool_approval_ids) =
         crate::routes_batch1::run_db(db, |d| d.set_estop_with_expired_approvals(true)).await?;
     for aid in &expired_tool_approval_ids {
-        state.tool_approvals.notify_decided(aid);
+        state.session.tool_approvals.notify_decided(aid);
     }
     state.notify_estop_sweep();
     let (cancelled_session_ids, done_waiters) =
@@ -2682,6 +2682,7 @@ pub async fn activate_estop_and_sweep(
     crate::room_runner::cancel_all_active_room_runs(state);
     realtime.computer_use.terminate_all_helpers().await;
     state
+        .env
         .provider_update
         .terminate_all_active_updates_for_estop()
         .await;

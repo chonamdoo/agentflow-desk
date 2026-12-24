@@ -90,7 +90,6 @@ pub use crate::providers::drivers::{
 };
 
 const DEFAULT_CANCEL_TIMEOUT_MS: u64 = 600;
-pub(crate) const DEFAULT_PROGRESS_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
 const NORMAL_TURN_PROGRESS_LABEL: &str = "응답 생성 중…";
 pub(crate) const MAX_HANDOFF_TURNS: usize = 12;
 const MAX_HANDOFF_CHARS: usize = 8_000;
@@ -1923,6 +1922,7 @@ pub fn cancel_active_turn(state: &Batch3State, session_id: &str) -> bool {
     state.bump_session_limit_retry_epoch(session_id);
     let handle = {
         let mut guard = state
+            .session
             .active_turns
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -1945,6 +1945,7 @@ pub fn cancel_non_af_active_turns_on_estop(
     let mut done_waiters = Vec::new();
     {
         let mut guard = state
+            .session
             .active_turns
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -2063,6 +2064,7 @@ impl Drop for ActiveTurnSlotGuard {
 
 fn release_active_turn_slot(state: &Batch3State, session_id: &str, turn_id: &str) {
     let mut guard = state
+        .session
         .active_turns
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -2158,6 +2160,7 @@ fn claude_preflight_probe_env(
     data_dir: &Path,
 ) -> crate::setup_status::SetupProbeEnv {
     if let Some(exec_env) = state
+        .env
         .test_provider_exec_env
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -6074,6 +6077,7 @@ async fn run_gated_session_turn_attempt(
     let _provider_turn_guard = if !ctx.session_af_bound {
         match ctx
             .state
+            .env
             .provider_update
             .try_acquire_turn_guard_for_id(&enforced.resolved_model.provider)
         {
@@ -6110,7 +6114,7 @@ async fn run_gated_session_turn_attempt(
     };
     let (live_subagent_control, subagent_control_rx, _turn_control_cleanup) =
         build_live_subagent_control(
-            &ctx.state.subagent_control,
+            &ctx.state.session.subagent_control,
             cli,
             transport,
             ctx.session_id,
@@ -7364,6 +7368,7 @@ pub fn spawn_session_turn_with_provenance(
         {
             let active_guard = params
                 .state
+                .session
                 .active_turns
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -7451,6 +7456,7 @@ pub fn spawn_session_turn_with_provenance(
     {
         let mut guard = params
             .state
+            .session
             .active_turns
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -7485,6 +7491,7 @@ pub fn spawn_session_turn_with_provenance(
         {
             let mut guard = params
                 .state
+                .session
                 .active_turns
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -7766,7 +7773,7 @@ pub fn spawn_session_turn_with_provenance(
                 return;
             }
         };
-        if !session.is_af_bound() && state.provider_update.is_provider_updating(provider) {
+        if !session.is_af_bound() && state.env.provider_update.is_provider_updating(provider) {
             let session_lock = state.session_lock(&session.id);
             let _session_guard = session_lock.lock().await;
             if !finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
@@ -8558,7 +8565,7 @@ pub fn spawn_session_turn_with_provenance(
         let cancel_timeout = cancel_timeout_duration();
         let tool_approval_ctx =
             tool_approval_live.then(|| crate::tool_approvals::TurnToolApprovalContext {
-                broker: Arc::clone(&state.tool_approvals),
+                broker: Arc::clone(&state.session.tool_approvals),
                 db: Arc::clone(&db),
                 realtime: Arc::clone(&realtime),
                 session_id: session.id.clone(),
@@ -9974,6 +9981,7 @@ pub fn spawn_session_turn_with_provenance(
 fn resolve_session_auto_retry_delays_override(state: &Batch3State) -> Option<Vec<Duration>> {
     #[cfg(any(test, feature = "test-support"))]
     if let Some(delays) = state
+        .session
         .session_auto_retry_delays
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -10098,6 +10106,7 @@ async fn maybe_schedule_usage_limit_auto_retry(
     );
     let (sid_c, failed_tid_c) = (session_id.to_string(), failed_turn_id.to_string());
     let mut shutdown_rx = state
+        .session
         .shutdown_rx
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -10128,6 +10137,7 @@ async fn maybe_schedule_usage_limit_auto_retry(
         let _guard = session_lock.lock().await;
         if state_c.current_session_limit_retry_epoch(&sid_c) != epoch
             || state_c
+                .session
                 .active_turns
                 .lock()
                 .is_ok_and(|g| g.contains_key(&sid_c))
@@ -10203,6 +10213,7 @@ async fn maybe_schedule_usage_limit_auto_retry(
         }
         let blocked_by_provider_update = !retry_af_bound
             && state_c
+                .env
                 .provider_update
                 .is_provider_id_updating(&enforced_retry.resolved_model.provider);
         let retry_prompt =
@@ -10623,6 +10634,7 @@ async fn execute_session_failover_attempt(
     let _provider_turn_guard = if !attempt_session.is_af_bound() {
         match ctx
             .state
+            .env
             .provider_update
             .try_acquire_turn_guard(ctx.provider)
         {
@@ -10911,7 +10923,7 @@ async fn execute_session_failover_attempt(
         };
         let fo_tool_approval =
             fo_tool_approval_live.then(|| crate::tool_approvals::TurnToolApprovalContext {
-                broker: Arc::clone(&ctx.state.tool_approvals),
+                broker: Arc::clone(&ctx.state.session.tool_approvals),
                 db: Arc::clone(ctx.db),
                 realtime: Arc::clone(ctx.realtime),
                 session_id: attempt_session.id.clone(),
@@ -10925,7 +10937,7 @@ async fn execute_session_failover_attempt(
         let initial_todos = load_latest_session_todos(ctx.db, &attempt_session.id).await;
         let (fo_subagent_control, fo_subagent_control_rx, _fo_turn_control_cleanup) =
             build_live_subagent_control(
-                &ctx.state.subagent_control,
+                &ctx.state.session.subagent_control,
                 &fut_cli,
                 &fut_transport,
                 &attempt_session.id,
@@ -11187,7 +11199,11 @@ async fn run_session_account_failover(
             Ok(Ok(_)) => {
                 denied_backup_policy = None;
                 if !session.is_af_bound()
-                    && ctx.state.provider_update.is_provider_updating(ctx.provider)
+                    && ctx
+                        .state
+                        .env
+                        .provider_update
+                        .is_provider_updating(ctx.provider)
                 {
                     return SessionFailoverResult::TerminalOtherError {
                         err: CliTurnError::new(
@@ -15099,7 +15115,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             af_desk_db::DeskDb::open(&dir.join("desk.sqlite"), Some(&migrations)).expect("db"),
         );
         let state = std::sync::Arc::new(crate::routes_batch3::Batch3State::default());
-        *state.test_provider_bin.lock().expect("lock") = Some(cli);
+        *state.env.test_provider_bin.lock().expect("lock") = Some(cli);
         let realtime = std::sync::Arc::new(crate::event_hub::Batch4State::default());
 
         let (mut sess, _) = db
@@ -15298,7 +15314,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             .expect("chmod agy mock");
 
         let state = std::sync::Arc::new(crate::routes_batch3::Batch3State::default());
-        *state.test_provider_bin.lock().expect("lock") = Some(agy_mock);
+        *state.env.test_provider_bin.lock().expect("lock") = Some(agy_mock);
         let realtime = std::sync::Arc::new(crate::event_hub::Batch4State::default());
 
         let turn_val = db
@@ -15406,7 +15422,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             .expect("chmod agy mock");
 
         let state = std::sync::Arc::new(crate::routes_batch3::Batch3State::default());
-        *state.test_provider_bin.lock().expect("lock") = Some(agy_mock);
+        *state.env.test_provider_bin.lock().expect("lock") = Some(agy_mock);
         let realtime = std::sync::Arc::new(crate::event_hub::Batch4State::default());
 
         let (sess, _) = db
@@ -15460,6 +15476,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         super::cancel_active_turn(&state, &sess.id);
         assert!(
             !state
+                .session
                 .active_turns
                 .lock()
                 .expect("active turns lock")
@@ -16588,7 +16605,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         let db =
             std::sync::Arc::new(af_desk_db::DeskDb::open_in_memory(Some(&migrations)).expect("db"));
         let state = std::sync::Arc::new(crate::routes_batch3::Batch3State::default());
-        *state.test_provider_bin.lock().expect("lock") = Some(claude_mock.clone());
+        *state.env.test_provider_bin.lock().expect("lock") = Some(claude_mock.clone());
         let realtime = std::sync::Arc::new(crate::event_hub::Batch4State::default());
 
         let (proj, _) = db
@@ -16778,7 +16795,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                 af_desk_db::DeskDb::open_in_memory(Some(&migrations)).expect("db"),
             );
             let state = std::sync::Arc::new(crate::routes_batch3::Batch3State::default());
-            *state.test_provider_bin.lock().expect("lock") = Some(claude_mock);
+            *state.env.test_provider_bin.lock().expect("lock") = Some(claude_mock);
             let realtime = std::sync::Arc::new(crate::event_hub::Batch4State::default());
             let (proj, _) = db
                 .create_project(&json!({
@@ -17423,7 +17440,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         let _ = prior_turn_id;
 
         let state = super::Arc::new(super::Batch3State::default());
-        *state.test_utility_executor.lock().expect("lock") =
+        *state.session.test_utility_executor.lock().expect("lock") =
             Some(super::Arc::new(FixedExec("UTILITY_RESEED_SUMMARY_OK")));
         let (ctx_enabled, _) = super::resolve_handoff_context_for_session(
             &db, &state, &data_dir, &sess, next_tid, true,
@@ -18754,7 +18771,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             af_desk_db::DeskDb::open(&dir.join("desk.sqlite"), Some(&migrations)).unwrap(),
         );
         let state = std::sync::Arc::new(crate::routes_batch3::Batch3State::default());
-        *state.test_provider_bin.lock().unwrap() = Some(cli);
+        *state.env.test_provider_bin.lock().unwrap() = Some(cli);
         let realtime = std::sync::Arc::new(crate::event_hub::Batch4State::default());
 
         let (sess, _) = db
@@ -19142,7 +19159,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             af_desk_db::DeskDb::open(&dir.join("desk.sqlite"), Some(&migrations)).unwrap(),
         );
         let state = std::sync::Arc::new(crate::routes_batch3::Batch3State::default());
-        *state.test_provider_bin.lock().unwrap() = Some(cli);
+        *state.env.test_provider_bin.lock().unwrap() = Some(cli);
         let realtime = std::sync::Arc::new(crate::event_hub::Batch4State::default());
 
         let (sess, _) = db
