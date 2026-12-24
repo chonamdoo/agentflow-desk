@@ -1,9 +1,12 @@
 package com.agentflow.mobile
 
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Text
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertHasNoClickAction
 import androidx.compose.ui.test.assertHeightIsAtLeast
@@ -19,8 +22,12 @@ import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToNode
+import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.unit.dp
+import com.agentflow.mobile.core.designsystem.components.AgentFlowModalBottomSheet
+import com.agentflow.mobile.core.designsystem.components.LocalSheetNotice
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.model.ActionClass
 import com.agentflow.mobile.core.model.ActionDescriptor
@@ -50,8 +57,10 @@ import com.agentflow.mobile.core.model.QaRequest
 import com.agentflow.mobile.core.model.QaRequestState
 import com.agentflow.mobile.core.model.SessionQuestion
 import com.agentflow.mobile.core.model.SessionQuestionOption
+import com.agentflow.mobile.core.model.SessionToolApproval
 import com.agentflow.mobile.core.model.SessionUserQuestion
 import com.agentflow.mobile.core.model.TailscaleTransportKind
+import com.agentflow.mobile.core.model.ToolApprovalRiskLevel
 import com.agentflow.mobile.core.model.WaitingKind
 import com.agentflow.mobile.domain.mvi.BriefingUiState
 import com.agentflow.mobile.domain.mvi.ConnectionReducer
@@ -61,6 +70,7 @@ import com.agentflow.mobile.domain.mvi.HomeUiState
 import com.agentflow.mobile.domain.mvi.InboxUiState
 import com.agentflow.mobile.domain.mvi.Loadable
 import com.agentflow.mobile.ui.actionScope
+import com.agentflow.mobile.ui.components.expiredSheetNotice
 import com.agentflow.mobile.ui.screens.ApprovalScreen
 import com.agentflow.mobile.ui.screens.BoardScreen
 import com.agentflow.mobile.ui.screens.BriefingScreen
@@ -74,11 +84,14 @@ import com.agentflow.mobile.ui.screens.PersonalAssistantScreen
 import com.agentflow.mobile.ui.screens.ProjectSessionScreen
 import com.agentflow.mobile.ui.screens.QaDetailScreen
 import com.agentflow.mobile.ui.screens.QaListScreen
+import com.agentflow.mobile.ui.screens.SessionCompactAction
+import com.agentflow.mobile.ui.screens.SessionToolApprovalsSection
 import com.agentflow.mobile.ui.screens.ThreadsScreen
 import com.agentflow.mobile.viewmodel.EvidenceViewModel
 import com.agentflow.mobile.viewmodel.PersonalAssistantUiState
 import com.agentflow.mobile.viewmodel.ProjectSessionUiState
 import com.agentflow.mobile.viewmodel.QaAndHostUiState
+import com.agentflow.mobile.viewmodel.SessionParityUiState
 import kotlinx.collections.immutable.persistentListOf
 import org.junit.Assert.assertEquals
 import org.junit.Rule
@@ -321,6 +334,7 @@ class ConnectionExpiredNoticeTest {
                     onSelectModel = {},
                     onRetry = {},
                     onBack = {},
+                    onAnswerQuestion = { _, _ -> },
                     toolApprovalsSlot = { Text("도구 승인 자리") },
                 )
             }
@@ -333,7 +347,8 @@ class ConnectionExpiredNoticeTest {
                 reconnects = 0
             }
             assertOneNotice(DRAFT_LOST)
-            compose.onAllNodesWithText(SHORT).assertCountEquals(1)
+            compose.onAllNodesWithText(SHORT).assertCountEquals(0)
+            compose.onNodeWithText("스테이징").assertIsNotEnabled()
             compose.onAllNodesWithTag("composer-primary-action").assertCountEquals(0)
             compose.onNodeWithText("도구 승인 자리").assertIsDisplayed()
             compose.onAllNodesWithText("대화를 불러오지 못했습니다").assertCountEquals(0)
@@ -341,9 +356,100 @@ class ConnectionExpiredNoticeTest {
 
             compose.runOnIdle { expired = false }
             assertNoNotice()
+            compose.onNodeWithText("스테이징").assertIsEnabled()
             compose.onNodeWithTag("composer-primary-action").assertIsEnabled()
             compose.onNodeWithText("도구 승인 자리").assertIsDisplayed()
         }
+    }
+
+    @Test
+    fun expiredSessionApprovalsAndCompactionAddNoRedCardOrSecondSentence() {
+        val pending = SessionToolApproval(
+            approvalId = "a1",
+            sessionId = "sess-1",
+            turnId = "t1",
+            provider = "fake-alpha",
+            requestId = "r-a1",
+            toolName = "Edit",
+            toolInput = null,
+            riskLevel = ToolApprovalRiskLevel.MEDIUM,
+            mobileApprovable = true,
+            actionHash = "a".repeat(64),
+            status = "pending",
+            decision = null,
+            decisionReason = null,
+            decidedBy = null,
+            createdAt = "2026-12-22T00:00:00Z",
+            expiresAt = "2099-01-01T00:00:00Z",
+            decidedAt = null,
+            consumedAt = null,
+        )
+        compose.setContent {
+            AgentFlowTheme(darkTheme = true) {
+                ProjectSessionScreen(
+                    state = ProjectSessionUiState(sessionId = "sess-1", projectName = "AgentFlow"),
+                    scope = MobileScope.MOBILE_READONLY.wire,
+                    estopActive = false,
+                    hostMode = HostMode.NORMAL,
+                    authExpired = true,
+                    onReconnect = { reconnects++ },
+                    onEditInput = {},
+                    onSendMessage = {},
+                    onLoadModels = { Result.success(emptyList()) },
+                    onSelectModel = {},
+                    onRetry = {},
+                    onBack = {},
+                    compactAction = {
+                        SessionCompactAction(
+                            enabled = false,
+                            isCompacting = false,
+                            noticeMessage = null,
+                            errorMessage = SHORT,
+                            onCompact = {},
+                            authExpired = true,
+                        )
+                    },
+                    toolApprovalsSlot = {
+                        SessionToolApprovalsSection(
+                            state = SessionParityUiState(approvalsError = SHORT, toolApprovals = persistentListOf(pending)),
+                            scope = MobileScope.MOBILE_STANDARD.wire,
+                            nowMs = 1_000L,
+                            onRefresh = {},
+                            onDecide = { _, _ -> },
+                            authExpired = true,
+                        )
+                    },
+                )
+            }
+        }
+
+        assertOneNotice(DRAFT_LOST)
+        compose.onAllNodesWithText(SHORT).assertCountEquals(0)
+        compose.onAllNodesWithText("도구 승인 알림").assertCountEquals(0)
+        compose.onAllNodesWithText("세션 압축 실패").assertCountEquals(0)
+        compose.onNodeWithText("승인").performScrollTo().assertIsNotEnabled()
+    }
+
+    @OptIn(ExperimentalMaterial3Api::class)
+    @Test
+    fun aSheetOpenWhileExpiredShowsTheLineAndClosesBeforeReconnecting() {
+        val calls = mutableListOf<String>()
+        compose.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                CompositionLocalProvider(
+                    LocalSheetNotice provides expiredSheetNotice({ calls += "reconnect" }.takeIf { expired }),
+                ) {
+                    AgentFlowModalBottomSheet(onDismissRequest = { calls += "close" }) { Text("시트 내용") }
+                }
+            }
+        }
+
+        compose.onAllNodesWithText(SHORT).assertCountEquals(1)
+        compose.onNodeWithText(ACTION).assertIsDisplayed().performSemanticsAction(SemanticsActions.OnClick)
+        compose.runOnIdle { assertEquals(listOf("close", "reconnect"), calls) }
+
+        compose.runOnIdle { expired = false }
+        assertNoNotice()
     }
 
     @Test

@@ -22,6 +22,7 @@ import com.agentflow.mobile.ui.screens.BotCatalogScreen
 import com.agentflow.mobile.ui.screens.DevicesSection
 import com.agentflow.mobile.ui.screens.HealthStudioScreen
 import com.agentflow.mobile.ui.screens.IncidentsScreen
+import com.agentflow.mobile.ui.screens.SettingsIndex
 import com.agentflow.mobile.ui.screens.UpdateStatusSection
 import com.agentflow.mobile.ui.screens.UsageScreen
 import com.agentflow.mobile.viewmodel.ApprovedMemoriesActions
@@ -159,6 +160,15 @@ class ConnectionExpiredSettingsTest {
 
         assertOneLineInsteadOfCard("기능 상태를 확인하지 못했습니다")
         compose.onAllNodesWithText("다시 로그인해야 합니다.").assertCountEquals(0)
+    }
+
+    @Test
+    fun settingsFirstScreenShowsTheLine() {
+        show { SettingsIndex("", {}, {}, {}, onReconnectExpired = reconnect()) }
+
+        compose.onAllNodesWithText(EXPIRED_SENTENCE).assertCountEquals(1)
+        compose.onNodeWithText(RECONNECT).performClick()
+        assertEquals(1, reconnects)
     }
 
     @Test

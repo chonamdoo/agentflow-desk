@@ -24,6 +24,30 @@ extension View {
     ) -> some View {
         environment(\.expiredLink, state.isLinkExpired ? ExpiredLink(reconnect: reconnect) : nil)
             .environment(\.hidesRefusalNotices, state.isLinkExpired)
+            .environment(\.sheetDecoration, expiredLinkSheetDecoration)
+    }
+
+    func expiredLinkInSheet() -> some View {
+        modifier(ExpiredLinkSheet())
+    }
+}
+
+private let expiredLinkSheetDecoration = SheetDecoration { AnyView($0.expiredLinkInSheet()) }
+
+private struct ExpiredLinkSheet: ViewModifier {
+    @Environment(\.expiredLink) private var expiredLink
+    @Environment(\.dismiss) private var dismiss
+
+    func body(content: Content) -> some View {
+        let close = dismiss
+        content
+            .modifier(ExpiredLinkTopInset())
+            .environment(\.expiredLink, expiredLink.map { link in
+                ExpiredLink {
+                    close()
+                    link.reconnect()
+                }
+            })
     }
 }
 
@@ -84,6 +108,7 @@ struct ExpiredLinkLine: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .environment(\.isEnabled, true)
                 .accessibilityIdentifier("expired-link-reconnect")
             }
             .font(AgentFlowFont.ui)

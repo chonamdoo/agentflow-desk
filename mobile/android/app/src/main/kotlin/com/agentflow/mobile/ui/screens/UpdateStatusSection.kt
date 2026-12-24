@@ -604,7 +604,7 @@ fun ProviderCliUpdatesReadOnlySection(
             color = tokens.fg3,
             modifier = Modifier.testTag("provider-cli-readonly-banner"),
         )
-        overview.setupError?.let { setupError ->
+        overview.setupError?.takeUnless { updatesState.authExpired }?.let { setupError ->
             NoticeBox(
                 title = if (overview.hasProviderHealthyCache) {
                     "CLI 설치 진단을 다시 불러오지 못했습니다 (이전 정상 관측 별도 표시)"

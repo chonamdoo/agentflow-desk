@@ -95,7 +95,23 @@ final class ExpiredLinkNoticeTests: XCTestCase {
         XCTAssertTrue(UnifiedChatComposer.locksInput(isInputDisabled: true, isLinkExpired: false))
     }
 
+    @MainActor
+    func testExpiredLinkBlocksMemoryApproval() {
+        XCTAssertFalse(ApproveMemoryConfirmSheet.allowsApprove(isApproving: false, isLinkExpired: true))
+        XCTAssertTrue(ApproveMemoryConfirmSheet.allowsApprove(isApproving: false, isLinkExpired: false))
+        XCTAssertFalse(ApproveMemoryConfirmSheet.allowsApprove(isApproving: true, isLinkExpired: false))
+    }
+
     #if os(macOS)
+    @MainActor
+    func testSheetShowsTheLineOnlyWhileExpired() throws {
+        let sheet = Color.clear.frame(height: 120).expiredLinkInSheet()
+        let expired = Self.frames(of: sheet.expiredLink(from: try Self.connection(requiresRepair: true), reconnect: {}))
+        XCTAssertNotNil(expired["expired-link-line"])
+        let alive = Self.frames(of: sheet.expiredLink(from: try Self.connection(requiresRepair: false), reconnect: {}))
+        XCTAssertNil(alive["expired-link-line"])
+    }
+
     @MainActor
     func testExpiredComposerShowsTheLineAboveTheInputForAnyProvider() throws {
         for provider in ["fake-cloud/model-a", "fake-local-without-login/model-b"] {
@@ -126,11 +142,13 @@ final class ExpiredLinkNoticeTests: XCTestCase {
 
     @MainActor
     private static func composerFrames(provider: String, connection: ConnectionState) -> [String: CGRect] {
-        final class Box: @unchecked Sendable {
-            var frames: [String: CGRect] = [:]
-        }
-        let box = Box()
-        let view = ExpiredComposerHarness(provider: provider, connection: connection)
+        frames(of: ExpiredComposerHarness(provider: provider, connection: connection))
+    }
+
+    @MainActor
+    private static func frames(of content: some View) -> [String: CGRect] {
+        let box = ExpiredFrameBox()
+        let view = content
             .frame(width: 390)
             .onPreferenceChange(ComposerActionFramePreferenceKey.self) { next in
                 box.frames = next
@@ -147,6 +165,10 @@ final class ExpiredLinkNoticeTests: XCTestCase {
 }
 
 #if os(macOS)
+private final class ExpiredFrameBox: @unchecked Sendable {
+    var frames: [String: CGRect] = [:]
+}
+
 private struct ExpiredComposerHarness: View {
     let provider: String
     let connection: ConnectionState

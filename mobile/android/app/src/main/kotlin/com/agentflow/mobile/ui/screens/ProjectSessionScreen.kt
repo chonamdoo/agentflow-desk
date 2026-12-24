@@ -170,6 +170,11 @@ fun ProjectSessionScreen(
         sessionSynced = sessionSynced,
     )
     val canSendRole = lockReason == null
+    val workItems = if (authExpired && state.workItems.errorMessage == ConnectionExpiredNotice.MESSAGE_KO) {
+        state.workItems.copy(errorMessage = null)
+    } else {
+        state.workItems
+    }
     val isTurnActive = !state.isSending &&
         (session?.isActiveTurn == true || !state.liveProgressLabel.isNullOrBlank())
     val canInterrupt = canSendRole && isTurnActive && !state.isInterrupting &&
@@ -277,11 +282,7 @@ fun ProjectSessionScreen(
                 item(key = "session-work-items") {
                     SessionWorkItemsSection(
                         sessionId = state.sessionId,
-                        state = if (authExpired && state.workItems.errorMessage == ConnectionExpiredNotice.MESSAGE_KO) {
-                            state.workItems.copy(errorMessage = null)
-                        } else {
-                            state.workItems
-                        },
+                        state = workItems,
                         canEdit = canSendRole && session?.isArchived != true,
                         lockReason = lockReason,
                         isArchived = session?.isArchived == true,
@@ -343,6 +344,7 @@ fun ProjectSessionScreen(
                             canEdit = canSendRole,
                             isSending = state.isSending,
                             actions = recallActions,
+                            authExpired = authExpired,
                         )
                     }
                     item(key = "project-session-starter") {
@@ -376,8 +378,9 @@ fun ProjectSessionScreen(
                         },
                         isSending = requestId in parityState.answeringRequestIds,
                         isSent = requestId in parityState.answeredRequestIds,
-                        errorMessage = parityState.questionErrors[requestId],
+                        errorMessage = parityState.questionErrors[requestId].takeUnless { authExpired },
                         onAnswer = { answers -> onAnswerQuestion?.invoke(requestId, answers) },
+                        showsDisabledReason = !authExpired,
                     )
                     return@items
                 }
@@ -626,7 +629,7 @@ fun ProjectSessionScreen(
         if (todoSheetOpen) {
             SessionTodoSheet(
                 sessionId = state.sessionId,
-                state = state.workItems,
+                state = workItems,
                 canEdit = canSendRole && session?.isArchived != true,
                 lockReason = lockReason,
                 isArchived = session?.isArchived == true,

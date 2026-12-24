@@ -107,8 +107,8 @@ fun SchedulesScreen(
 
     var showCreateSheet by remember { mutableStateOf(false) }
     var editingRoutine by remember { mutableStateOf<BotRoutineSummary?>(null) }
-    var pendingDelete by remember { mutableStateOf<BotRoutineSummary?>(null) }
-    var pendingRun by remember { mutableStateOf<BotRoutineSummary?>(null) }
+    var pendingDelete by remember(onReconnectExpired == null) { mutableStateOf<BotRoutineSummary?>(null) }
+    var pendingRun by remember(onReconnectExpired == null) { mutableStateOf<BotRoutineSummary?>(null) }
 
     ScreenList(modifier = modifier.testTag("schedules-screen"), horizontalPadding = AgentFlowSpacing.s2u) {
         item(key = "back", contentType = "header") {

@@ -234,6 +234,7 @@ struct ProjectMaterialsBrowserSheet: View {
             .onDisappear {
                 projects.send(.dismissMaterialPreview)
             }
+            .expiredLinkInSheet()
         }
         .presentationDetents([.fraction(0.8), .large])
         .presentationDragIndicator(.visible)

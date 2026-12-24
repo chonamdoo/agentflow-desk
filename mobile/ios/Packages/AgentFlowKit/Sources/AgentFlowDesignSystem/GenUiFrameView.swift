@@ -13,6 +13,7 @@ public struct GenUiFrameView: View {
     nonisolated public static let minimumTouchTargetHeight: CGFloat = 44
 
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.sheetDecoration) private var sheetDecoration
     private let block: GenUiBlock
     private let sessionInput: Bool
     private var inlineSessionForm: Bool { sessionInput && block.rawKind == GenUiAllowedKind.form.rawValue }
@@ -199,7 +200,7 @@ public struct GenUiFrameView: View {
     }
 
     private func formSheet(palette: AgentFlowPalette) -> some View {
-        NavigationStack {
+        let content = AnyView(
             ScrollView {
                 VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
                     HStack(spacing: AgentFlowSpace.u1_5) {
@@ -239,6 +240,9 @@ public struct GenUiFrameView: View {
                     Rectangle().fill(palette.line2).frame(height: 0.5)
                 }
             }
+        )
+        return NavigationStack {
+            sheetDecoration?.apply(content) ?? content
         }
         .presentationDetents([.fraction(0.75), .large])
         .presentationContentInteraction(.scrolls)

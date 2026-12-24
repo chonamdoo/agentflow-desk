@@ -35,6 +35,7 @@ private func isRoomEligibleBot(_ bot: BotSummary) -> Bool {
 
 /// Modal sheet for creating a multi-bot group room with at least two selected bots.
 public struct CreateRoomSheetView: View {
+    @Environment(\.expiredLink) private var expiredLink
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dismiss) private var dismiss
     private let bots: [BotSummary]
@@ -63,6 +64,7 @@ public struct CreateRoomSheetView: View {
         !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             && selectedBotIds.count >= 2
             && !isCreating
+            && expiredLink == nil
     }
 
     public var body: some View {
@@ -200,6 +202,7 @@ public struct CreateRoomSheetView: View {
                     Button("닫기") { dismiss() }
                 }
             }
+            .expiredLinkInSheet()
         }
         .presentationCornerRadius(AgentFlowRadius.xl2)
     }
@@ -215,6 +218,7 @@ public struct CreateRoomSheetView: View {
 
 /// Modal sheet for editing room name, orchestration mode, and member bots (`PATCH /api/bots/rooms/:id`).
 public struct EditRoomMembersSheetView: View {
+    @Environment(\.expiredLink) private var expiredLink
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dismiss) private var dismiss
     private let room: RoomSummary
@@ -246,6 +250,7 @@ public struct EditRoomMembersSheetView: View {
         !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             && selectedBotIds.count >= 2
             && !isUpdating
+            && expiredLink == nil
     }
 
     public var body: some View {
@@ -344,6 +349,7 @@ public struct EditRoomMembersSheetView: View {
                     Button("닫기") { dismiss() }
                 }
             }
+            .expiredLinkInSheet()
         }
         .presentationCornerRadius(AgentFlowRadius.xl2)
     }

@@ -70,6 +70,7 @@ extension EnvironmentValues {
 }
 
 public struct ContextUsageDetailPanel: View {
+    @Environment(\.expiredLink) private var expiredLink
     @Environment(\.colorScheme) private var colorScheme
     private let scope: ComposerUsageScope
     private let usage: ComposerUsage
@@ -236,7 +237,7 @@ public struct ContextUsageDetailPanel: View {
                             .accessibilityIdentifier("context-compaction-counts")
 
                         if supportsSessionCompactionControls {
-                            let canEditControls = canMutate && compactionRepository != nil && !actionController.isMutating
+                            let canEditControls = canMutate && compactionRepository != nil && !actionController.isMutating && expiredLink == nil
                             let canCompactControls = canEditControls && !busy
 
                             Divider()
@@ -387,6 +388,10 @@ public struct ContextUsageDetailPanel: View {
         } message: { _ in
             Text("다음 답변부터 대화 문맥을 다시 구성합니다. 필요한 세부 내용은 다시 알려 주세요.")
         }
+        .onChange(of: expiredLink != nil) { _, expired in
+            if expired { pendingCompactScope = nil }
+        }
+        .expiredLinkInSheet()
     }
 }
 

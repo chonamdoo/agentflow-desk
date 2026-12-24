@@ -275,6 +275,7 @@ struct ProjectChooser: View {
                 else { failure = "등록한 프로젝트가 아직 목록에 없습니다. 목록을 다시 불러오세요." }
             }
             .onChange(of: connection.state.activeProfile?.id) { _, _ in dismiss() }
+            .expiredLinkInSheet()
         }
         .presentationDetents([.fraction(0.8), .large])
     }
@@ -350,6 +351,7 @@ private struct AddProjectForm: View {
                 }
             }
             .interactiveDismissDisabled(busy)
+            .expiredLinkInSheet()
         }
     }
 

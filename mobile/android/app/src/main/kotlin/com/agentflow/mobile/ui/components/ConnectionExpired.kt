@@ -4,6 +4,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.WifiOff
@@ -57,6 +58,19 @@ internal fun ConnectionExpiredLine(
         }
     }
 }
+
+internal fun expiredSheetNotice(reconnect: (() -> Unit)?): (@Composable (close: () -> Unit) -> Unit)? =
+    reconnect?.let { open ->
+        { close ->
+            ConnectionExpiredLine(
+                onReconnect = {
+                    close()
+                    open()
+                },
+                modifier = Modifier.padding(horizontal = AgentFlowSpacing.s4u),
+            )
+        }
+    }
 
 @Composable
 internal fun ConnectionExpiredButton(onReconnect: () -> Unit, modifier: Modifier = Modifier) {

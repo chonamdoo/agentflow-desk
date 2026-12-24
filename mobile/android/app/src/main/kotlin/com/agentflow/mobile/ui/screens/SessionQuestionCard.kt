@@ -53,6 +53,7 @@ fun SessionQuestionCard(
     errorMessage: String?,
     onAnswer: (Map<String, List<String>>) -> Unit,
     modifier: Modifier = Modifier,
+    showsDisabledReason: Boolean = true,
 ) {
     val tokens = AgentFlowTokens.colors
     val requestId = userQuestion.requestId
@@ -128,7 +129,7 @@ fun SessionQuestionCard(
                     style = MaterialTheme.typography.bodySmall,
                     color = tokens.fg3,
                 )
-                disabledReason?.let {
+                disabledReason?.takeIf { showsDisabledReason }?.let {
                     NoticeBox("지금은 답할 수 없습니다", it, tone = NoticeTone.WARN, emphasized = false)
                 }
                 errorMessage?.let {

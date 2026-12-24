@@ -926,6 +926,9 @@ public struct NewProjectSessionView: View {
         .onChange(of: connectionBoundaryKey) { _, _ in
             browsingMaterials = false
         }
+        .onChange(of: isConnected) { _, connected in
+            if !connected { browsingMaterials = false }
+        }
         .sheet(isPresented: $showRecallSearch) {
             if let projectsStore {
                 TranscriptSearch(

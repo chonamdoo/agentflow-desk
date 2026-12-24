@@ -30,7 +30,6 @@ import com.agentflow.mobile.core.designsystem.components.StatusPill
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.BotChatRole
-import com.agentflow.mobile.core.model.ConnectionExpiredNotice
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.ParityPermissionPolicy
 import com.agentflow.mobile.core.model.SessionToolApproval
@@ -49,8 +48,9 @@ fun SessionCompactAction(
     errorMessage: String?,
     onCompact: () -> Unit,
     modifier: Modifier = Modifier,
+    authExpired: Boolean = false,
 ) {
-    var confirming by remember { mutableStateOf(false) }
+    var confirming by remember(authExpired) { mutableStateOf(false) }
     Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u)) {
         SecondaryActionButton(
             label = if (isCompacting) "세션 압축 중" else "세션 압축",
@@ -61,7 +61,7 @@ fun SessionCompactAction(
         noticeMessage?.let { msg ->
             NoticeBox("세션 압축 완료", msg, emphasized = false)
         }
-        errorMessage?.let { err ->
+        errorMessage?.takeUnless { authExpired }?.let { err ->
             NoticeBox("세션 압축 실패", err, tone = NoticeTone.DANGER)
         }
     }
@@ -90,9 +90,7 @@ internal fun toolApprovalBlockedReason(
     scope: String,
     offline: Boolean,
     nowMs: Long,
-    authExpired: Boolean = false,
 ): String = when {
-    authExpired -> ConnectionExpiredNotice.MESSAGE_KO
     offline -> "연결이 끊겨 지금은 답할 수 없어요. 다시 연결되면 답할 수 있어요."
     !ParityPermissionPolicy.isWritable(scope) -> "이 기기는 보기만 할 수 있어요. 답하려면 승인·검토 권한으로 다시 연결해 주세요."
     ParityPermissionPolicy.isExpired(approval.expiresAt, nowMs) -> "답할 시간이 지났어요."
@@ -131,7 +129,7 @@ fun SessionToolApprovalsSection(
     authExpired: Boolean = false,
 ) {
     val tokens = AgentFlowTokens.colors
-    var pendingDecision by remember { mutableStateOf<Pair<SessionToolApproval, String>?>(null) }
+    var pendingDecision by remember(authExpired) { mutableStateOf<Pair<SessionToolApproval, String>?>(null) }
     Column(
         modifier = modifier.fillMaxWidth().testTag("session-tool-approvals-section"),
         verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
@@ -148,7 +146,7 @@ fun SessionToolApprovalsSection(
         state.approvalNotice?.let { msg ->
             NoticeBox("처리 결과", msg, emphasized = false)
         }
-        state.approvalsError?.let { err ->
+        state.approvalsError?.takeUnless { authExpired }?.let { err ->
             NoticeBox("도구 승인 알림", err, tone = NoticeTone.DANGER)
         }
         if (state.toolApprovals.isEmpty()) {
@@ -183,9 +181,9 @@ fun SessionToolApprovalsSection(
                     color = tokens.fg2,
                     modifier = Modifier.testTag("tool-approval-input-${approval.approvalId}"),
                 )
-                if (!canApprove) {
+                if (!canApprove && !authExpired) {
                     Text(
-                        toolApprovalBlockedReason(approval, scope, offline, nowMs, authExpired),
+                        toolApprovalBlockedReason(approval, scope, offline, nowMs),
                         style = MaterialTheme.typography.bodySmall,
                         color = tokens.fg3,
                     )

@@ -1158,6 +1158,7 @@ struct VoiceMicButton: View {
 }
 
 struct ComposerVoiceToolbar: View {
+    @Environment(\.expiredLink) private var expiredLink
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.dynamicTypeSize) private var typeSize
@@ -1263,6 +1264,7 @@ struct ComposerVoiceToolbar: View {
                             .foregroundStyle(palette.panel)
                     }
                 }
+                .disabled(expiredLink != nil)
                 .accessibilityLabel("받아쓴 내용과 초안 보내기")
                 .accessibilityIdentifier("composer-voice-send")
             }

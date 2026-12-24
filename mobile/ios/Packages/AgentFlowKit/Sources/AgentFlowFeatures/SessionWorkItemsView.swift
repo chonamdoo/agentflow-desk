@@ -303,6 +303,7 @@ public final class SessionWorkItemsViewModel {
 }
 
 public struct SessionWorkItemsSectionView: View {
+    @Environment(\.expiredLink) private var expiredLink
     @Environment(\.colorScheme) private var colorScheme
     private let sessionId: String
     private let hostId: String?
@@ -516,9 +517,10 @@ public struct SessionWorkItemsSectionView: View {
                                 if ok { showingCreateSheet = false }
                             }
                         }
-                        .disabled(newTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || viewModel.isMutating)
+                        .disabled(newTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || viewModel.isMutating || expiredLink != nil)
                     }
                 }
+                .expiredLinkInSheet()
             }
         }
         .sheet(item: $pendingVerifyItem) { item in
@@ -572,9 +574,10 @@ public struct SessionWorkItemsSectionView: View {
                             }
                         }
                         .accessibilityIdentifier("session-work-items-verify-submit-button")
-                        .disabled(evidenceInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || viewModel.isMutating)
+                        .disabled(evidenceInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || viewModel.isMutating || expiredLink != nil)
                     }
                 }
+                .expiredLinkInSheet()
             }
         }
         .sheet(isPresented: $showingHistorySheet) {
@@ -637,6 +640,7 @@ public struct SessionWorkItemsSectionView: View {
                         Button("닫기") { showingHistorySheet = false }
                     }
                 }
+                .expiredLinkInSheet()
             }
         }
     }

@@ -10,6 +10,7 @@ import androidx.compose.material3.SheetState
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
@@ -38,6 +39,8 @@ private object SheetScrollBarrierConnection : NestedScrollConnection {
 fun Modifier.sheetScrollBarrier(): Modifier = nestedScroll(SheetScrollBarrierConnection)
 
 internal fun bottomSheetDragHandleColor(tokens: AgentFlowColors): Color = tokens.fg4
+
+val LocalSheetNotice = compositionLocalOf<(@Composable (close: () -> Unit) -> Unit)?> { null }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -69,7 +72,17 @@ fun AgentFlowModalBottomSheet(
             topEnd = AgentFlowRadius.sheetTop,
         ),
     ) {
-        CompositionLocalProvider(LocalOverscrollFactory provides null) {
+        val notice = LocalSheetNotice.current
+        notice?.invoke(onDismissRequest)
+        val nestedNotice: (@Composable (() -> Unit) -> Unit)? = notice?.let { outer ->
+            { close ->
+                outer {
+                    close()
+                    onDismissRequest()
+                }
+            }
+        }
+        CompositionLocalProvider(LocalOverscrollFactory provides null, LocalSheetNotice provides nestedNotice) {
             content()
         }
     }

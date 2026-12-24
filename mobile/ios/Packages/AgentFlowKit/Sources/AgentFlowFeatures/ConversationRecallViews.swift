@@ -1364,6 +1364,7 @@ struct NewSessionApprovedMemoriesCard: View {
 }
 
 struct OwnerSourceDetailSheet: View {
+    @Environment(\.expiredLink) private var expiredLink
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
     let viewModel: OwnerRecallSearchViewModel
@@ -1480,7 +1481,7 @@ struct OwnerSourceDetailSheet: View {
                                     .foregroundStyle(palette.fg3)
                                     .fixedSize(horizontal: false, vertical: true)
 
-                                if let reason = quoteWriteGate.blockReason {
+                                if expiredLink == nil, let reason = quoteWriteGate.blockReason {
                                     Text(reason.userFacingMessageKo)
                                         .font(AgentFlowFont.xxxs)
                                         .foregroundStyle(palette.failed)
@@ -1505,7 +1506,7 @@ struct OwnerSourceDetailSheet: View {
                                     .font(AgentFlowFont.xxxs)
                                     .foregroundStyle(palette.failed)
                                     .fixedSize(horizontal: false, vertical: true)
-                            } else if let reason = memoryGate.blockReason {
+                            } else if expiredLink == nil, let reason = memoryGate.blockReason {
                                 Text(reason.userFacingMessageKo)
                                     .font(AgentFlowFont.xxxs)
                                     .foregroundStyle(palette.fg3)
@@ -1560,6 +1561,7 @@ struct OwnerSourceDetailSheet: View {
                     }
                 )
             }
+            .expiredLinkInSheet()
         }
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
@@ -1567,7 +1569,8 @@ struct OwnerSourceDetailSheet: View {
     }
 }
 
-private struct ApproveMemoryConfirmSheet: View {
+struct ApproveMemoryConfirmSheet: View {
+    @Environment(\.expiredLink) private var expiredLink
     @Environment(\.colorScheme) private var colorScheme
     let source: OwnerItemSource
     let projectName: String?
@@ -1576,6 +1579,10 @@ private struct ApproveMemoryConfirmSheet: View {
     let error: ConversationRecallBlockReason?
     let onCancel: () -> Void
     let onConfirm: () -> Void
+
+    static func allowsApprove(isApproving: Bool, isLinkExpired: Bool) -> Bool {
+        !isApproving && !isLinkExpired
+    }
 
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
@@ -1632,7 +1639,7 @@ private struct ApproveMemoryConfirmSheet: View {
                         .frame(maxWidth: .infinity, minHeight: 44)
                     }
                     .buttonStyle(AchromaticPrimaryButtonStyle())
-                    .disabled(isApproving)
+                    .disabled(!Self.allowsApprove(isApproving: isApproving, isLinkExpired: expiredLink != nil))
                     .accessibilityIdentifier("recall-approve-confirm-button")
                 }
                 .padding(AgentFlowSpace.u4)
@@ -1649,6 +1656,7 @@ private struct ApproveMemoryConfirmSheet: View {
                 }
             }
             .interactiveDismissDisabled(isApproving)
+            .expiredLinkInSheet()
         }
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)

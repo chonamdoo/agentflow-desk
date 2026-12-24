@@ -472,6 +472,7 @@ private struct ComposerModelSheet: View {
                     .accessibilityLabel("닫기")
                 }
             }
+            .expiredLinkInSheet()
         }
     }
 

@@ -249,12 +249,14 @@ internal fun NextSessionApprovedMemoriesCard(
     isSending: Boolean,
     actions: ProjectSessionRecallActions,
     modifier: Modifier = Modifier,
+    authExpired: Boolean = false,
 ) {
     val tokens = AgentFlowTokens.colors
     val plan = recall.nextSessionPlan
+    val memoriesError = recall.memoriesError?.takeUnless { authExpired }
     val activeMemories = recall.nextSessionMemories.filter { it.isActive }
     val hasContent = recall.isLoadingMemories ||
-        recall.memoriesError != null ||
+        memoriesError != null ||
         recall.memoryNotice != null ||
         activeMemories.isNotEmpty() ||
         (plan != null && (plan.memoryIds.isNotEmpty() || plan.skipped.isNotEmpty()))
@@ -304,7 +306,7 @@ internal fun NextSessionApprovedMemoriesCard(
                 modifier = Modifier.testTag("recall-memory-notice"),
             )
         }
-        recall.memoriesError?.let { error ->
+        memoriesError?.let { error ->
             NoticeBox(
                 title = "승인 기억을 불러오지 못했습니다",
                 body = error.userFacingMessageKo,
@@ -518,6 +520,8 @@ internal fun OwnerRecallSearchSheet(
                         color = tokens.fg3,
                     )
                 }
+            } else if (authExpired) {
+                Unit
             } else if (recall.capabilitiesError != null) {
                 NoticeBox(
                     title = "기능 확인 실패",
@@ -541,15 +545,16 @@ internal fun OwnerRecallSearchSheet(
                     hit = inspectedHit,
                     source = inspectedSource,
                     isLoading = recall.isLoadingSource,
-                    sourceError = recall.sourceError,
+                    sourceError = recall.sourceError.takeUnless { authExpired },
                     approveNotice = recall.approveNotice,
-                    approveError = recall.approveError,
+                    approveError = recall.approveError.takeUnless { authExpired },
                     writeQuoteBlockReason = writeQuoteGate.blockReason,
                     approvedMemoryBlockReason = approvedMemoryGate.blockReason,
                     targetProjectId = targetProjectId,
                     onBackToResults = actions.onCloseSourceDetail,
                     onQuoteOnce = actions.onAttachQuoteOnce,
                     onOpenApproveDialog = actions.onOpenApproveDialog,
+                    showsBlockReasons = !authExpired,
                 )
             } else {
                 OutlinedTextField(
@@ -589,7 +594,7 @@ internal fun OwnerRecallSearchSheet(
                         .fillMaxWidth()
                         .testTag("recall-search-submit"),
                 )
-                recall.searchError?.let { err ->
+                recall.searchError?.takeUnless { authExpired }?.let { err ->
                     NoticeBox(
                         title = "검색하지 못했습니다",
                         body = err.userFacingMessageKo,
@@ -625,7 +630,7 @@ internal fun OwnerRecallSearchSheet(
         }
     }
 
-    if (recall.isApproveDialogOpen && recall.inspectedSource != null) {
+    if (recall.isApproveDialogOpen && recall.inspectedSource != null && !authExpired) {
         ApprovePersistentMemoryDialog(
             source = recall.inspectedSource,
             pinned = recall.approvePinned,
@@ -689,6 +694,7 @@ private fun OwnerSourceInspectionPanel(
     onBackToResults: () -> Unit,
     onQuoteOnce: (OwnerItemSource) -> Unit,
     onOpenApproveDialog: () -> Unit,
+    showsBlockReasons: Boolean,
 ) {
     val tokens = AgentFlowTokens.colors
     Column(
@@ -812,7 +818,7 @@ private fun OwnerSourceInspectionPanel(
                     .fillMaxWidth()
                     .testTag("recall-action-quote-once"),
             )
-            effectiveQuoteBlock?.let { reason ->
+            effectiveQuoteBlock?.takeIf { showsBlockReasons }?.let { reason ->
                 Text(
                     text = reason.userFacingMessageKo,
                     style = MaterialTheme.typography.labelSmall,
@@ -828,7 +834,7 @@ private fun OwnerSourceInspectionPanel(
                     .fillMaxWidth()
                     .testTag("recall-action-approve-memory"),
             )
-            effectiveApproveBlock?.let { reason ->
+            effectiveApproveBlock?.takeIf { showsBlockReasons }?.let { reason ->
                 Text(
                     text = reason.userFacingMessageKo,
                     style = MaterialTheme.typography.labelSmall,

@@ -566,6 +566,8 @@ fun AgentFlowAppShell(
                 },
                 com.agentflow.mobile.ui.components.LocalComposerDirectory provides composerDirectorySource,
                 com.agentflow.mobile.ui.components.LocalProviderDirectory provides (snapshot?.providers ?: ProviderDirectory()),
+                com.agentflow.mobile.core.designsystem.components.LocalSheetNotice provides
+                    com.agentflow.mobile.ui.components.expiredSheetNotice(reconnectExpired),
             ) {
             NavDisplay(
                 backStack = backStack,
@@ -900,6 +902,7 @@ fun AgentFlowAppShell(
                                 isCompacting = sessionParityState.isCompacting,
                                 noticeMessage = sessionParityState.noticeMessage,
                                 errorMessage = sessionParityState.compactError,
+                                authExpired = homeState.authExpired,
                                 onCompact = {
                                     sessionParityViewModel.compactSession {
                                         projectSessionViewModel.refresh()
@@ -1531,9 +1534,9 @@ fun AgentFlowAppShell(
                 }
                 entry<AppDestination.Reference> { key ->
                     val counts = BoardProjection.ongoingCounts(visibleBoardCards)
-                    ReferenceScreen(key.page, BoardProjection.ongoingText(counts.working, counts.needsYou), ::pop, onCloseSettings = backStack.rememberSettingsCloseFor(key))
+                    ReferenceScreen(key.page, BoardProjection.ongoingText(counts.working, counts.needsYou), ::pop, onCloseSettings = backStack.rememberSettingsCloseFor(key), onReconnectExpired = reconnectExpired)
                 }
-                entry<AppDestination.Scope> { ScopeScreen(homeState.activeHost, ::pop, onCloseSettings = backStack.rememberSettingsCloseFor(AppDestination.Scope)) }
+                entry<AppDestination.Scope> { ScopeScreen(homeState.activeHost, ::pop, onCloseSettings = backStack.rememberSettingsCloseFor(AppDestination.Scope), onReconnectExpired = reconnectExpired) }
                 entry<AppDestination.Usage> {
                     LaunchedEffect(activeHost) { usageViewModel.load() }
                     key(activeHost?.id) {
@@ -1622,6 +1625,7 @@ fun AgentFlowAppShell(
                             qaViewModel.loadRequests()
                             push(AppDestination.QaList)
                         },
+                        onReconnectExpired = reconnectExpired,
                     )
                 }
                 entry<AppDestination.AppUpdates> {
@@ -1634,6 +1638,7 @@ fun AgentFlowAppShell(
                         onToggleDefer = { appReleaseUpdateViewModel.toggleDeferCurrentVersion() },
                         onToggleAlerts = appReleaseUpdateViewModel::toggleAlertsEnabled,
                         onBack = ::pop,
+                        onReconnectExpired = reconnectExpired,
                     )
                 }
                 entry<AppDestination.Pairing> {
@@ -1702,7 +1707,7 @@ fun AgentFlowAppShell(
         )
     }
 
-    if (showCreateRoomSheet) {
+    if (showCreateRoomSheet && !homeState.authExpired) {
         val installedBots = remember(snapshot?.bots) {
             snapshot?.bots.orEmpty().toImmutableList()
         }

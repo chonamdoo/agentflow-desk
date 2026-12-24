@@ -499,6 +499,7 @@ private struct EnvironmentEditor: View {
                 }
             }
             .interactiveDismissDisabled(action.busy)
+            .expiredLinkInSheet()
             .task(id: WorkspaceRequest(connection.state)) {
                 let request = WorkspaceRequest(connection.state)
                 defer { if request.accepts(connection) { loading = false } }

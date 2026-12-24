@@ -593,6 +593,7 @@ public struct SchedulesView: View {
 }
 
 public struct RoutineEditorSheetView: View {
+    @Environment(\.expiredLink) private var expiredLink
     private let titleLabel: String
     private let bots: [BotSummary]
     private let lockBot: Bool
@@ -658,7 +659,7 @@ public struct RoutineEditorSheetView: View {
     public var body: some View {
         NavigationStack {
             Form {
-                if let saveError {
+                if let saveError, expiredLink == nil {
                     Section {
                         Text(saveError)
                             .foregroundStyle(.red)
@@ -766,9 +767,10 @@ public struct RoutineEditorSheetView: View {
                             }
                         }
                     }
-                    .environment(\.isEnabled, !isSaving && !selectedBotId.isEmpty && (!title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !promptMd.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
+                    .environment(\.isEnabled, expiredLink == nil && !isSaving && !selectedBotId.isEmpty && (!title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !promptMd.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
                 }
             }
+            .expiredLinkInSheet()
         }
     }
 

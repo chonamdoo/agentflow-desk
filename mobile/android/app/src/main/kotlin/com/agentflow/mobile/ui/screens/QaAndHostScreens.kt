@@ -274,6 +274,7 @@ fun HostModeDetailScreen(
     onOpenApprovals: (() -> Unit)? = null,
     onOpenQaList: (() -> Unit)? = null,
     desktopConnectionState: DesktopConnectionState = status?.desktopConnectionState ?: DesktopConnectionState.UNKNOWN,
+    onReconnectExpired: (() -> Unit)? = null,
 ) {
     val tokens = AgentFlowTokens.colors
     val mode = status?.mode ?: HostMode.NORMAL
@@ -284,6 +285,9 @@ fun HostModeDetailScreen(
                 label = "뒤로",
                 trailing = { StatusPill(mode.labelKo, mode.tone) },
             )
+        }
+        if (onReconnectExpired != null) {
+            item(key = "connection-expired") { ConnectionExpiredLine(onReconnectExpired) }
         }
         item {
             ScreenTitle(

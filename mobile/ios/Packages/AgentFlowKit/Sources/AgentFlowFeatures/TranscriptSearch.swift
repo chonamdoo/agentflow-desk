@@ -4,6 +4,7 @@ import AgentFlowDomain
 import SwiftUI
 
 struct TranscriptSearch: View {
+    @Environment(\.expiredLink) private var expiredLink
     private struct Request: Equatable {
         let session: WorkspaceRequest
         let query: String
@@ -187,6 +188,7 @@ struct TranscriptSearch: View {
                 dismiss()
             }
             .task(id: request) { await load(request) }
+            .expiredLinkInSheet()
         }
     }
 
@@ -334,14 +336,16 @@ struct TranscriptSearch: View {
                 if ownerViewModel.isLoadingSearch {
                     ProgressView("내 지시 검색 중").listRowBackground(palette.s1)
                 } else if let blockReason = ownerViewModel.searchBlockReason {
-                    EmptyStateCard(
-                        title: "이전 지시를 찾지 못했습니다",
-                        detail: blockReason.userFacingMessageKo,
-                        actionTitle: "다시 검색",
-                        action: restart
-                    )
-                    .listRowBackground(Color.clear)
-                    .accessibilityIdentifier("transcript-search-owner-error")
+                    if expiredLink == nil {
+                        EmptyStateCard(
+                            title: "이전 지시를 찾지 못했습니다",
+                            detail: blockReason.userFacingMessageKo,
+                            actionTitle: "다시 검색",
+                            action: restart
+                        )
+                        .listRowBackground(Color.clear)
+                        .accessibilityIdentifier("transcript-search-owner-error")
+                    }
                 } else if ownerViewModel.hits.isEmpty {
                     Text("일치하는 내 지시가 없습니다.")
                         .foregroundStyle(palette.fg3)
@@ -395,8 +399,10 @@ struct TranscriptSearch: View {
                 }
                 if loading { ProgressView("검색 중").listRowBackground(palette.s1) }
                 else if let failure {
-                    EmptyStateCard(title: "검색하지 못했습니다", detail: failure, actionTitle: "다시 검색", action: restart)
-                        .listRowBackground(Color.clear)
+                    if expiredLink == nil {
+                        EmptyStateCard(title: "검색하지 못했습니다", detail: failure, actionTitle: "다시 검색", action: restart)
+                            .listRowBackground(Color.clear)
+                    }
                 } else if matches.isEmpty {
                     Text(next == nil ? "검색 결과가 없습니다." : "이 페이지에는 조건에 맞는 대화가 없습니다.")
                         .foregroundStyle(palette.fg3)

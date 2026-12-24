@@ -186,7 +186,7 @@ fun SettingsScreen(
                 SettingsPage.INCIDENTS -> onOpenIncidents()
                 else -> page = next
             }
-        }, modifier)
+        }, modifier, onReconnectExpired = onReconnectExpired)
         return
     }
     BackHandler { page = null }
@@ -203,9 +203,9 @@ fun SettingsScreen(
         BackHandler { workspacePage = null }
         androidx.compose.runtime.key(host) {
             if (workspacePage == "구성") {
-                AgentConfiguration(host, workspace, projects, { workspacePage = null }, { page = SettingsPage.CHANNELS }, onOpenHealthStudio, modifier, onCloseSettings = onBack)
+                AgentConfiguration(host, workspace, projects, { workspacePage = null }, { page = SettingsPage.CHANNELS }, onOpenHealthStudio, modifier, onCloseSettings = onBack, onReconnectExpired = onReconnectExpired)
             } else {
-                FlowBrowser(host, workspace, projects, bots, { workspacePage = null }, onBots, onSchedules, onProjects, modifier, onCloseSettings = onBack)
+                FlowBrowser(host, workspace, projects, bots, { workspacePage = null }, onBots, onSchedules, onProjects, modifier, onCloseSettings = onBack, onReconnectExpired = onReconnectExpired)
             }
         }
         return
@@ -240,7 +240,7 @@ fun SettingsScreen(
         onClose = onBack,
         modifier = modifier,
         onBack = { page = null },
-        onReconnectExpired = onReconnectExpired.takeIf { current == SettingsPage.DEVICES },
+        onReconnectExpired = onReconnectExpired,
     ) {
         item { ScreenTitle(current.title, subtitle = current.detail) }
         if (current == SettingsPage.GENERAL) {
@@ -457,7 +457,9 @@ fun SettingsScreen(
                 item(key = "account-failover-panel", contentType = "account-failover-panel") {
                     val allowSwitch = writable && accountFailoverState().allowConversationAccountSwitch
                     AccountFailoverSectionPanel(
-                        stateProvider = accountFailoverState,
+                        stateProvider = {
+                            accountFailoverState().let { if (onReconnectExpired == null) it else it.copy(errorMessage = null) }
+                        },
                         onRetryLoad = onLoadAccountFailover,
                         hostName = host.displayName,
                         canSwitchConversationAccount = allowSwitch,
@@ -617,8 +619,14 @@ private fun rememberHiltUpdatesBinding(
 }
 
 @Composable
-fun ScopeScreen(host: HostProfile?, onBack: () -> Unit, modifier: Modifier = Modifier, onCloseSettings: (() -> Unit)? = null) {
-    SettingsLayerList(onCloseSettings, modifier, onBack) {
+fun ScopeScreen(
+    host: HostProfile?,
+    onBack: () -> Unit,
+    modifier: Modifier = Modifier,
+    onCloseSettings: (() -> Unit)? = null,
+    onReconnectExpired: (() -> Unit)? = null,
+) {
+    SettingsLayerList(onCloseSettings, modifier, onBack, onReconnectExpired = onReconnectExpired) {
         item { ScreenTitle("권한 범위") }
         item { PermissionSummaryCard(host?.scope) }
         item { ScopeBlockedList() }

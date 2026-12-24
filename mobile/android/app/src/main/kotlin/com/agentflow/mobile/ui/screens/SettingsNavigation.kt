@@ -135,13 +135,14 @@ internal fun SettingsIndex(
     onClose: () -> Unit,
     open: (SettingsPage) -> Unit,
     modifier: Modifier = Modifier,
+    onReconnectExpired: (() -> Unit)? = null,
 ) {
     val groups = remember(query) {
         SettingsPage.entries.filter { page ->
             listOf(page.title, page.detail, page.area.label).any { it.contains(query.trim(), ignoreCase = true) }
         }.groupBy { it.area }
     }
-    SettingsLayerList(onClose, modifier, spacing = Dp.Hairline) {
+    SettingsLayerList(onClose, modifier, spacing = Dp.Hairline, onReconnectExpired = onReconnectExpired) {
         item { SearchInput("설정 검색", query, update) }
         if (groups.isEmpty()) item { Text("검색 결과가 없습니다") }
         groups.forEach { (area, pages) ->

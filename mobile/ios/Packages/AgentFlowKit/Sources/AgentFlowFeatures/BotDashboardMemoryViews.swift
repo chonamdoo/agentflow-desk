@@ -1187,6 +1187,7 @@ public final class BotDashboardMemoryViewModel {
 }
 
 public struct BotDashboardSectionView: View {
+    @Environment(\.expiredLink) private var expiredLink
     @Environment(\.colorScheme) private var colorScheme
     private let botId: String
     private let botName: String
@@ -1404,10 +1405,12 @@ public struct BotDashboardSectionView: View {
                                 || viewModel.isMutating
                                 || previewGoalDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                                 || previewMilestoneDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                || expiredLink != nil
                         )
                         .accessibilityIdentifier("bot-dashboard-preview-submit")
                     }
                 }
+                .expiredLinkInSheet()
             }
         }
         .confirmationDialog(
@@ -2037,6 +2040,10 @@ public struct BotDetailWorkspaceSheet: View {
             } message: { action in
                 Text(workspaceConfirmationMessage(action))
             }
+            .onChange(of: expiredLink != nil) { _, expired in
+                if expired { pendingConfirmation = nil }
+            }
+            .expiredLinkInSheet()
         }
     }
 
@@ -2539,10 +2546,12 @@ public struct BotDetailWorkspaceSheet: View {
                             || viewModel.isMutating
                             || newMemoryTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                             || newMemoryBody.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                            || expiredLink != nil
                     )
                     .accessibilityIdentifier("bot-memory-create-submit")
                 }
             }
+            .expiredLinkInSheet()
         }
     }
 
@@ -2576,6 +2585,7 @@ public struct BotDetailWorkspaceSheet: View {
 }
 
 public struct BotPageBundleViewerSheet: View {
+    @Environment(\.expiredLink) private var expiredLink
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dismiss) private var dismiss
     private let botName: String
@@ -2671,7 +2681,7 @@ public struct BotPageBundleViewerSheet: View {
                             pendingRevokePage = bundleResponse.page
                         }
                         .buttonStyle(SurfaceSecondaryButtonStyle())
-                        .disabled(!canMutate || viewModel.isMutating)
+                        .disabled(!canMutate || viewModel.isMutating || expiredLink != nil)
                         .accessibilityIdentifier("bot-page-viewer-revoke-button")
 
                         if !canMutate {
@@ -2718,6 +2728,10 @@ public struct BotPageBundleViewerSheet: View {
             } message: { page in
                 Text("'\(page.title)' 문서를 철회하면 재접근이 거절됩니다.")
             }
+            .onChange(of: expiredLink != nil) { _, expired in
+                if expired { pendingRevokePage = nil }
+            }
+            .expiredLinkInSheet()
         }
     }
 }

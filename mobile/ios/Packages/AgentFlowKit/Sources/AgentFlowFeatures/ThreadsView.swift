@@ -1573,7 +1573,6 @@ public struct BotLiveRunView: View {
                 onOpenSettings: onOpenSettings,
                 onUnauthorized: onUnauthorized
             )
-            .modifier(ExpiredLinkTopInset(beforeReconnect: { workspaceSheetPresentation = nil }))
         }
         .sheet(item: $evidencePageSummary) { page in
             let canMutateDashboard = BotDashboardMemoryPolicy.canMutate(

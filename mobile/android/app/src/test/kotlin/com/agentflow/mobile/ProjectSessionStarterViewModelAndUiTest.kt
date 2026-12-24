@@ -845,7 +845,7 @@ class ProjectSessionStarterViewModelAndUiTest {
         composeRule.onAllNodesWithText("연결이 만료됐어요. 쓰던 글은 지워졌어요. 다시 연결한 뒤 써 주세요.").assertCountEquals(1)
         composeRule.onNodeWithText("연결이 만료됐어요. 쓰던 글은 지워졌어요. 다시 연결한 뒤 써 주세요.").assertIsDisplayed()
         composeRule.onAllNodesWithText("연결 이슈를 숨겼어요", substring = true).assertCountEquals(0)
-        composeRule.onAllNodesWithText("연결이 만료됐어요. 다시 연결해 주세요.").assertCountEquals(1)
+        composeRule.onAllNodesWithText("연결이 만료됐어요. 다시 연결해 주세요.").assertCountEquals(0)
 
         authExpired = false
         scope = MobileScope.MOBILE_STANDARD.wire

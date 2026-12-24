@@ -145,6 +145,7 @@ internal fun FlowBrowser(
     newTask: () -> Unit,
     modifier: Modifier,
     onCloseSettings: (() -> Unit)? = null,
+    onReconnectExpired: (() -> Unit)? = null,
 ) {
     var tab by remember { mutableStateOf("코딩 작업 흐름") }
     var draft by remember { mutableStateOf(FlowDraft()) }
@@ -161,7 +162,7 @@ internal fun FlowBrowser(
     }
     BackHandler(bot != null && tab == "봇 작업 흐름") { active = null }
     key(tab, bot?.botId) {
-        SettingsLayerList(onCloseSettings, modifier, close) {
+        SettingsLayerList(onCloseSettings, modifier, close, onReconnectExpired = onReconnectExpired) {
             item { ScreenTitle("작업 흐름", subtitle = "단계와 실행 순서를 관리합니다.") }
             item { ChoiceStrip(listOf("코딩 작업 흐름", "봇 작업 흐름", "실행 기록"), tab, { it }, { tab = it }) }
             when (tab) {
@@ -196,14 +197,14 @@ internal fun FlowBrowser(
                         item { SettingsRow("반복 작업", subtitle = "자동화 관리", onClick = schedules) }
                     } else {
                         item { SettingsRow(bot.displayName, subtitle = "봇 목록으로", onClick = { active = null }) }
-                        item { LoadHint(flows, "등록된 작업 흐름이 없습니다.") { retry++ } }
+                        item { LoadHint(flows, "등록된 작업 흐름이 없습니다.", onReconnectExpired != null) { retry++ } }
                         items(flows?.getOrNull().orEmpty()) { flow ->
                             SettingsRow(flow.name, subtitle = (if (flow.enabled) "사용 중" else "사용 안 함") + "\n" + flow.description)
                         }
                     }
                 }
                 else -> {
-                    item { LoadHint(runs, "아직 실행 기록이 없습니다") { retry++ } }
+                    item { LoadHint(runs, "아직 실행 기록이 없습니다", onReconnectExpired != null) { retry++ } }
                     items(runs?.getOrNull().orEmpty()) { run ->
                         DsCard {
                             Text(run.displayTitle)
@@ -220,9 +221,10 @@ internal fun FlowBrowser(
 }
 
 @Composable
-private fun LoadHint(result: Result<List<*>>?, empty: String, retry: () -> Unit) {
+private fun LoadHint(result: Result<List<*>>?, empty: String, expired: Boolean, retry: () -> Unit) {
     when {
         result == null -> Text("불러오는 중")
+        result.isFailure && expired -> Unit
         result.isFailure -> SettingsRow(result.exceptionOrNull()?.message ?: "목록 조회 실패", subtitle = "다시 시도", onClick = retry)
         result.getOrThrow().isEmpty() -> Text(empty)
     }
@@ -249,19 +251,20 @@ internal fun AgentConfiguration(
     health: () -> Unit,
     modifier: Modifier,
     onCloseSettings: (() -> Unit)? = null,
+    onReconnectExpired: (() -> Unit)? = null,
 ) {
     var section by remember { mutableStateOf("AGENTS.md") }
     var retry by remember { mutableStateOf(0) }
     var installs by remember(section, retry) { mutableStateOf<Result<List<InstalledTool>>?>(null) }
     LaunchedEffect(section, retry) { if (section == "MCP 서버") installs = workspace.installs(host) }
-    SettingsLayerList(onCloseSettings, modifier, close) {
+    SettingsLayerList(onCloseSettings, modifier, close, onReconnectExpired = onReconnectExpired) {
         item { ScreenTitle("에이전트 구성") }
         item { ChoiceStrip(agentSections.keys.toList(), section, { it }, { section = it }) }
         item { SectionLabel(section) }
         item { Text(agentSections.getValue(section)) }
         if (section == "MCP 서버") {
             item { SecondaryActionButton("도구 찾기", tools) }
-            item { LoadHint(installs, "설치한 MCP 서버가 없습니다.") { retry++ } }
+            item { LoadHint(installs, "설치한 MCP 서버가 없습니다.", onReconnectExpired != null) { retry++ } }
             items(installs?.getOrNull().orEmpty()) { install ->
                 SettingsRow(install.title, subtitle = "연결한 봇 · " + install.botCount)
             }

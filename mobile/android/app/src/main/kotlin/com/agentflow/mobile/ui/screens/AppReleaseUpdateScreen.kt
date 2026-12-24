@@ -59,6 +59,7 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTypeScale
+import com.agentflow.mobile.ui.components.ConnectionExpiredLine
 import com.agentflow.mobile.update.AppReleaseChannel
 import com.agentflow.mobile.update.AppReleaseLastKnownStatus
 import com.agentflow.mobile.update.AppReleasePhase
@@ -275,6 +276,7 @@ fun AppReleaseUpdateScreen(
     onToggleAlerts: () -> Unit,
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
+    onReconnectExpired: (() -> Unit)? = null,
 ) {
     val tokens = AgentFlowTokens.colors
 
@@ -287,6 +289,9 @@ fun AppReleaseUpdateScreen(
             .testTag("app-update-screen"),
     ) {
         AppReleaseHeader(onBack = onBack)
+        onReconnectExpired?.let {
+            ConnectionExpiredLine(it, Modifier.padding(horizontal = AgentFlowSpacing.s4u))
+        }
         Column(
             modifier = Modifier
                 .weight(1f)

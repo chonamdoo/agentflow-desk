@@ -136,6 +136,7 @@ struct WorkflowDirectory: View {
                     .toolbar {
                         ToolbarItem(placement: .cancellationAction) { Button("닫기") { page = nil } }
                     }
+                    .expiredLinkInSheet()
                 }
             }
     }

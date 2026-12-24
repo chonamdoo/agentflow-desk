@@ -66,8 +66,9 @@ fun ReferenceScreen(
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
     onCloseSettings: (() -> Unit)? = null,
+    onReconnectExpired: (() -> Unit)? = null,
 ) {
-    SettingsLayerList(onCloseSettings, modifier, onBack) {
+    SettingsLayerList(onCloseSettings, modifier, onBack, onReconnectExpired = onReconnectExpired) {
         when (page) {
             "capabilities" -> capabilities()
             "tabs" -> tabs(ongoingText)

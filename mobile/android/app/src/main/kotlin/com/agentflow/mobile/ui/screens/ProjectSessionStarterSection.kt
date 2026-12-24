@@ -642,7 +642,7 @@ private fun StarterUsageExamplesBlock(
                             color = tokens.fg2,
                         )
                     }
-                    if (lockReason != null) {
+                    if (lockReason != null && lockReason != ProjectSessionComposerLockReason.AUTH_EXPIRED) {
                         Text(
                             text = projectSessionBlockedText(lockReason),
                             style = MaterialTheme.typography.bodySmall,

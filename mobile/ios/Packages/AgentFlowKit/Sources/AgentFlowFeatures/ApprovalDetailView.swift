@@ -56,7 +56,7 @@ public struct ApprovalDetailView: View {
                     }
                     Button("다시 불러오기") { inbox.send(.load) }
                 }
-                if let message = state.decisionErrors[approvalId] {
+                if expiredLink == nil, let message = state.decisionErrors[approvalId] {
                     InlineNotice(tone: .failed, icon: "exclamationmark.triangle", title: "처리 상태를 확인하세요", detail: message)
                 }
             }
@@ -318,7 +318,7 @@ public struct ApprovalDetailView: View {
     private func canDeny(_ original: ApprovalRequest) -> Bool {
         let state = inbox.state
         let allowed = original.sessionTool == nil ? sessionScope != .readonly && !estopActive : sessionScope == .standard
-        return allowed && state.denialDraft(for: original).count <= 2000
+        return allowed && expiredLink == nil && state.denialDraft(for: original).count <= 2000
             && original == state.approvals.first(where: { $0.id == approvalId })
             && !state.pendingSubmissionIds.contains(approvalId) && state.acceptedMessages[approvalId] == nil
     }
