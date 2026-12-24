@@ -1144,7 +1144,8 @@ def messages():
 if "--version" in ARGS:
     print({"claude": "2.1.300 (Claude Code)", "codex": "codex-cli 0.179.0", "agy": "agy 1.6.1"}[NAME])
 elif NAME == "claude" and ARGS[:2] == ["auth", "status"]:
-    emit({"loggedIn": "canary" not in PLACES[0], "authMethod": "claude.ai", "apiProvider": "firstParty",
+    signed_out = os.path.exists(os.path.join(ROOT, f"signed-out-{ACCOUNT}"))
+    emit({"loggedIn": "canary" not in PLACES[0] and not signed_out, "authMethod": "claude.ai", "apiProvider": "firstParty",
           "email": f"{ACCOUNT}@example.com", "orgId": f"org-{ACCOUNT}", "configDirectory": PLACES[0],
           "subscriptionType": "max"})
 elif NAME == "claude" and ARGS[:1] == ["--print"]:
@@ -1157,6 +1158,9 @@ elif NAME == "claude" and ("-p" in ARGS or "--print" in ARGS):
     number = record(" ".join(ARGS) + ("" if typed else required(sys.stdin.read())))
     while os.path.exists(os.path.join(ROOT, "hold")):
         time.sleep(0.02)
+    if os.path.exists(os.path.join(ROOT, f"broken-{ACCOUNT}")):
+        sys.stderr.write("fake cli: broken\n")
+        sys.exit(1)
     if LOGGED_OUT:
         emit({"type": "assistant", "message": {"id": "m1", "model": "claude", "content": [],
                                                "usage": {"input_tokens": 0, "output_tokens": 0}}})
@@ -1188,6 +1192,9 @@ elif NAME == "codex" and ARGS[:1] == ["app-server"]:
                 "usedPercent": 1, "windowDurationMins": 300, "resetsAt": 4102444800}}})
 elif NAME == "codex" and "exec" in ARGS:
     number = record(" ".join(ARGS) + (required(sys.stdin.read()) if ARGS[-1] == "-" else ""))
+    if LOGGED_OUT:
+        sys.stderr.write("401 Unauthorized: not logged in\n")
+        sys.exit(1)
     emit({"type": "thread.started", "thread_id": f"codex-{number}"})
     emit({"type": "item.completed", "item": {"id": "m1", "type": "agent_message", "text": "answer"}})
     emit({"type": "turn.completed", "usage": {"input_tokens": 1, "cached_input_tokens": 0, "output_tokens": 1}})
@@ -1230,7 +1237,11 @@ const RECORDED_PROVIDERS: [&str; 3] = ["claude", "codex", "agy"];
 impl ServerFx {
     async fn start_recording(tag: &str, multi_account: bool) -> Self {
         let multi: &[(&str, &str)] = &[("AFDESK_MULTI_ACCOUNT_LOGIN_AVAILABLE", "1")];
-        let fx = Self::start(tag, if multi_account { multi } else { &[] }).await;
+        Self::start_recording_with(tag, if multi_account { multi } else { &[] }).await
+    }
+
+    async fn start_recording_with(tag: &str, env: &[(&str, &str)]) -> Self {
+        let fx = Self::start(tag, env).await;
         let script = RECORDING_CLI.replace("__ROOT__", &fx.root.display().to_string());
         for name in RECORDED_PROVIDERS {
             write_exec(&fx.sub("bin").join(name), &script);
@@ -1655,6 +1666,70 @@ async fn chat_that_never_got_an_answer_from_a_logged_out_host_uses_the_added_acc
     fx.create_account("acc-later", "claude", "Later").await;
     let answered = fx.send_and_wait(chat, "hello again").await;
     assert_eq!(answered["turns"][1]["status"], "completed", "{answered}");
+    assert_eq!(fx.received().last().expect("call")["account"], "acc-later");
+}
+
+#[tokio::test]
+async fn a_default_login_that_answered_before_the_update_stays_after_a_failed_login() {
+    let fx = ServerFx::start_recording("older-host", false).await;
+    let project = fx.create_project("Older", "proj-a").await;
+    let chat = fx.chat_with_earlier_text(&project, "codex").await;
+    let db = DeskDb::open(
+        &fx.sub("data").join("agentflow.db"),
+        Some(&af_desk_db::test_support::migrations_dir()),
+    )
+    .expect("open db");
+    db.with_conn(|conn| {
+        conn.execute(
+            "DELETE FROM desk_flags WHERE key = ?1",
+            [format!("session_login:{chat}:codex")],
+        )?;
+        Ok(())
+    })
+    .expect("leave the chat as an older server did");
+    db.clear_session_resume_token(&chat)
+        .expect("drop the resume record");
+
+    fs::write(fx.sub("logged-out-host"), "").expect("log out host");
+    let failed = fx.send_and_wait(&chat, "second question").await;
+    assert_eq!(
+        failed["turns"][1]["error"]["code"], "auth_required",
+        "{failed}"
+    );
+    fx.create_account("acc-later", "codex", "Later").await;
+    fx.send_and_wait(&chat, "third question").await;
+    let received = fx.received();
+    assert_eq!(received.len(), 3, "{received:?}");
+    assert!(
+        received.iter().all(|call| call["account"] == "host"),
+        "{received:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_login_that_never_answered_is_released_when_the_claude_login_check_fails() {
+    let env = [("AFDESK_CLAUDE_LIVE_PREFLIGHT", "1")];
+    let fx = ServerFx::start_recording_with("login-check", &env).await;
+    let project = fx.create_project("Check", "proj-a").await;
+    let made = fx.create_session(&project, "claude", None).await;
+    let chat = made["sessionId"].as_str().expect("chat");
+    fs::write(fx.sub("broken-host"), "").expect("break host");
+    let failed = fx.send_and_wait(chat, "hello").await;
+    assert_eq!(failed["turns"][0]["status"], "failed", "{failed}");
+    assert_ne!(
+        failed["turns"][0]["error"]["code"], "auth_required",
+        "{failed}"
+    );
+
+    fs::write(fx.sub("signed-out-host"), "").expect("sign out host");
+    fx.create_account("acc-later", "claude", "Later").await;
+    let refused = fx.send_and_wait(chat, "hello again").await;
+    assert_eq!(
+        refused["turns"][1]["error"]["code"], "account_login_required",
+        "{refused}"
+    );
+    let answered = fx.send_and_wait(chat, "and again").await;
+    assert_eq!(answered["turns"][2]["status"], "completed", "{answered}");
     assert_eq!(fx.received().last().expect("call")["account"], "acc-later");
 }
 

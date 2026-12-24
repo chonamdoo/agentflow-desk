@@ -1104,6 +1104,15 @@ pub(crate) fn session_login_on_conn(
     session_id: &str,
     provider: &str,
 ) -> Result<Option<Option<String>>, DbError> {
+    Ok(recorded_session_login_on_conn(conn, session_id, provider)?
+        .map(|login| login.filter(|account| !account.starts_with("default:"))))
+}
+
+fn recorded_session_login_on_conn(
+    conn: &Connection,
+    session_id: &str,
+    provider: &str,
+) -> Result<Option<Option<String>>, DbError> {
     let parse = |raw: String| serde_json::from_str::<Value>(&raw).ok();
     let account_of = |login: Value| login["accountId"].as_str().map(ToString::to_string);
     let flag = |key: String| {
@@ -5039,7 +5048,16 @@ impl DeskDb {
                 None => {
                     session_login_on_conn(tx, session_id, provider)?
                         .is_some_and(|used| used.as_deref() == account_id)
-                        && has_completed_turn_on_conn(tx, session_id)?
+                        && tx.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM turns t \
+                             WHERE t.session_id = ?1 AND t.status = 'completed' AND (\
+                             EXISTS(SELECT 1 FROM usage_ledger u WHERE u.session_id = ?1 \
+                             AND u.turn_id = t.id AND u.provider = ?2) \
+                             OR NOT EXISTS(SELECT 1 FROM usage_ledger u \
+                             WHERE u.session_id = ?1 AND u.turn_id = t.id)))",
+                            params![session_id, provider],
+                            |row| row.get(0),
+                        )?
                 }
             };
             let login = json!({ "accountId": account_id, "answered": answered });
@@ -8434,8 +8452,9 @@ mod tests {
                 )?;
                 conn.execute(
                     "INSERT INTO usage_ledger (session_id, turn_id, thread_id, provider, model, \
-                     role, source, ts, updated_at) \
-                     VALUES (?1, 'one', ?1, 'claude', 'm', 'agent', 'session', ?2, ?2)",
+                     role, source, ts, updated_at, account_id) \
+                     VALUES (?1, 'one', ?1, 'claude', 'm', 'agent', 'session', ?2, ?2, \
+                     'default:claude')",
                     params![sid, "2026-01-01T00:00:00Z"],
                 )?;
                 Ok(())
@@ -8462,6 +8481,46 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn an_answer_from_another_provider_does_not_keep_an_unanswered_login() {
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).unwrap();
+        let (session, _) = db
+            .create_session(
+                &json!({ "provider": "claude", "cwd": "/tmp/ws" }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
+            .expect("create session");
+        let sid = session.id.as_str();
+        db.with_conn(|conn| {
+            for (turn, provider, status) in
+                [("one", "codex", "completed"), ("two", "claude", "failed")]
+            {
+                conn.execute(
+                    "INSERT INTO turns (id, thread_id, session_id, status, started_at) \
+                     VALUES (?1, ?2, ?2, ?3, '2026-01-01T00:00:00Z')",
+                    params![turn, sid, status],
+                )?;
+                conn.execute(
+                    "INSERT INTO usage_ledger (session_id, turn_id, thread_id, provider, model, \
+                     role, source, ts, updated_at, account_id) \
+                     VALUES (?1, ?2, ?1, ?3, 'm', 'agent', 'session', ?4, ?4, ?5)",
+                    params![
+                        sid,
+                        turn,
+                        provider,
+                        "2026-01-01T00:00:00Z",
+                        format!("default:{provider}")
+                    ],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        db.set_session_login_in_use(sid, "claude", None).unwrap();
+        db.release_unproven_session_login(sid, "claude").unwrap();
+        assert_eq!(db.session_login_in_use(sid, "claude").unwrap(), None);
     }
 
     #[test]
