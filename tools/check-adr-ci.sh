@@ -300,6 +300,7 @@ SERVER_TEST_TARGETS=(
   "projection_hot_journal_e2e"
   "response_style_redelivery_e2e"
   "turn_error_retryable_e2e"
+  "chat_text_delivery_e2e"
   "setup_status_auth_invalidation_e2e"
   "mcp_filesystem_risk_tier_e2e"
   "git_dir_isolation"
@@ -404,6 +405,11 @@ SERVER_LIB_TEST_FILTERS=(
   "external_mcp_env_cannot_redirect_any_provider_profile_dir"
   "hard_deny_blocks_every_provider_credential_file_only"
   "protected_scope_blocks_every_registered_provider_settings_dir_under_home"
+  "providers::tests::chat_text::"
+  "headless_worker_receives_the_first_input"
+  "legacy_subagent_pass_sends_chat_text_as_written"
+  "role_scope_wrap_keeps_the_turn_input"
+  "claude_prompt_is_delivered_once_by_stdin"
 )
 
 G1_SERVER_PKGS=(
