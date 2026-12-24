@@ -93,8 +93,9 @@ describe("anchorComments", () => {
     for (const path of ["constructor", "__proto__", "toString", "hasOwnProperty"]) {
       const patch = `diff --git a/${path} b/${path}\n--- /dev/null\n+++ b/${path}\n@@ -0,0 +1 @@\n+x\n`;
       const written = captureRange(patch, { start: 1, side: "additions", end: 1 });
-      const anchors = anchorComments([{ id: "a", path, ...written }], [{ path, patch }]);
-      expect(anchors.byPath.get(path)).toEqual([
+      const file = { path, patch };
+      const anchors = anchorComments([{ id: "a", path, ...written }], [file]);
+      expect(anchors.byFile.get(file)).toEqual([
         { side: "additions", lineNumber: 1, metadata: ["a"] },
       ]);
       expect(anchors.outdated).toEqual([]);

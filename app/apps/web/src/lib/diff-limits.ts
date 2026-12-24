@@ -21,3 +21,12 @@ export function visibleFiles(
   if (files.length <= shown) return [...files];
   return files.filter((file, index) => index < shown || keep(file));
 }
+
+export function cardKeys(files: { path: string }[]): string[] {
+  const seen = new Map<string, number>();
+  return files.map(({ path }) => {
+    const nth = seen.get(path) ?? 0;
+    seen.set(path, nth + 1);
+    return `${nth}:${path}`;
+  });
+}
