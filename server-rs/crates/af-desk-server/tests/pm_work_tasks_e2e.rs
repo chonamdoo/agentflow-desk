@@ -56,7 +56,11 @@ for i, arg in enumerate(argv):
             servers.setdefault(name, {})["url"] = json.loads(value)
         if prop == "bearer_token_env_var":
             servers.setdefault(name, {})["headers"] = {"Authorization": "Bearer " + os.environ[json.loads(value)]}
-prompt = (sys.stdin.read() if argv[-1] == "-" else argv[-1]) if codex else argv[argv.index("-p") + 1]
+at = -1 if codex else argv.index("-p") + 1
+piped = argv[at] == "-" if codex else argv[at].startswith("--") and "--input-format" not in argv
+prompt = sys.stdin.read() if piped else argv[at]
+if not prompt:
+    sys.exit("fake cli: empty input")
 said = prompt.rsplit("\n[User Message]\n", 1)[-1]
 
 def rpc(name, method, params):
