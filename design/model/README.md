@@ -589,9 +589,10 @@ cargo run --release --manifest-path design/model/Cargo.toml --bin pm_work_tasks_
 | `W22` | 작업자는 사람 주체가 되지 않는다 | `MarkerInsteadOfAuthority` |
 | `W23` | 승인한 시작이 무인이라는 이유로 거절되지 않는다 | `ApprovedStaysUnattended` |
 | `W24` | 승인 없는 시작은 프로바이더가 허용할 때만 된다 | `UnattendedIgnoresProvider`, `OldCoreGetsAuthority` |
+| `W25` | 흐름 파일이 바뀌어 닫은 작업은 기다리는 작업도 함께 닫는다 | `RefusalKeepsDependents` |
 
 - **#2631이 요구한 변이 4개**: `UnapprovedCountsAsPerson`, `OldEpochCountsAsPerson`, `ApprovalStartsTwice`, `RevisedPlanKeepsApproval`. 바꾸기 전 계약의 반례는 `ApprovedStaysUnattended`로 남겼다.
-- **검증 결과 (`pm_work_tasks_output.txt`)**: 작업 세션 594,448상태·2,805,002전이, 도달 17/17, 변이 33/33. 시작 근거 1,408상태·3,138전이, 도달 6/6, 변이 9/9. 반례 0, 순환 0.
+- **검증 결과 (`pm_work_tasks_output.txt`)**: 작업 세션 687,088상태·3,295,812전이, 도달 17/17, 변이 34/34. 시작 근거 1,408상태·3,138전이, 도달 6/6, 변이 9/9. 반례 0, 순환 0.
 - **`swarm_board_model`과의 관계**: 17a의 승인 결속, 정지 재확인, `run` 하나 규칙은 그대로 쓴다. 17a는 이미 재기동 뒤 `APPROVED`를 남긴다. 그래서 17a의 전이를 바꾸지 않았다.
 - **모델이 말하지 않는 것**: `estop_epoch` 재확인과 `af start` 사이의 짧은 틈, 커넥터 상대편의 중복 처리, 자리 계산의 정확성(17b, #2579), `checks` 작업의 진행과 완료, 화면.
 

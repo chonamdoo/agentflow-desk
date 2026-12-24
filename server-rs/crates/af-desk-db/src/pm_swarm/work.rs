@@ -15,6 +15,7 @@ pub const PAUSED_BY_USER: &str = "user";
 pub const PAUSED_BY_RESTART: &str = "server_restarted";
 pub const PAUSED_BY_INTERRUPT: &str = "turn_interrupted";
 pub const START_FAILED: &str = "start_failed";
+pub const COMPOSITION_CHANGED: &str = "composition_changed";
 
 const CONTINUE_TEXT: &str = "멈췄던 작업을 이어서 진행해 주세요.";
 const STOPPED_BEFORE_SEND: &str = "비상 정지 때문에 보내지 않았어요.";
@@ -449,6 +450,35 @@ fn list_on_conn(conn: &Connection, parent_session_id: &str) -> Result<Vec<PmWork
         attach_session_facts(conn, task)?;
     }
     Ok(tasks)
+}
+
+fn withdraw_waiting_on_conn(conn: &Connection, refused: &PmWorkTask) -> Result<(), DbError> {
+    let siblings = list_on_conn(conn, &refused.parent_session_id)?;
+    let mut over = HashSet::from([refused.slice_ref.clone()]);
+    loop {
+        let next: Vec<&PmWorkTask> = siblings
+            .iter()
+            .filter(|other| {
+                other.slice.plan_id == refused.slice.plan_id
+                    && !over.contains(&other.slice_ref)
+                    && other.depends_on.iter().any(|needed| over.contains(needed))
+            })
+            .collect();
+        if next.is_empty() {
+            return Ok(());
+        }
+        for other in next {
+            over.insert(other.slice_ref.clone());
+            if other.slice.state == SliceState::Approved {
+                transition_slice_on_conn(
+                    conn,
+                    &other.slice.slice_id,
+                    SliceState::Approved,
+                    SliceState::Withdrawn,
+                )?;
+            }
+        }
+    }
 }
 
 fn check_parent_on_conn(
@@ -1203,6 +1233,24 @@ impl DeskDb {
         session_id: &str,
     ) -> Result<Option<PmWorkTask>, DbError> {
         self.with_conn(|conn| load_work_task(conn, "session_id", session_id))
+    }
+
+    pub fn refuse_pm_slice_start(&self, slice_id: &str) -> Result<(), DbError> {
+        self.with_write_tx(|conn| {
+            let slice = require_slice(conn, slice_id)?;
+            if !matches!(slice.state, SliceState::Approved | SliceState::Unknown) {
+                return Ok(());
+            }
+            transition_slice_on_conn(conn, slice_id, slice.state, SliceState::Withdrawn)?;
+            conn.execute(
+                "UPDATE pm_swarm_slices SET failure_code = ?2 WHERE slice_id = ?1",
+                params![slice_id, COMPOSITION_CHANGED],
+            )?;
+            match load_work_task(conn, "slice_id", slice_id)? {
+                Some(task) => withdraw_waiting_on_conn(conn, &task),
+                None => Ok(()),
+            }
+        })
     }
 
     pub fn claim_pm_work_run(

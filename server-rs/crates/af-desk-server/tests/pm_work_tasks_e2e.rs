@@ -140,6 +140,10 @@ case "${1:-}" in
   host) printf '%s\n' '0190a1b2-c3d4-7e5f-8a9b-00000000f00d' ;;
   state-root) exit 1 ;;
   start)
+    if [ -f "__ROOT__/full" ]; then
+      printf '%s\n' 'af: at_capacity' >&2
+      exit 2
+    fi
     if [ -f "__ROOT__/no-answer" ]; then exit 0; fi
     n=$(grep -c '^start ' "__ROOT__/af.log")
     printf '{"run":"run-%s","branch":"af/run-%s","worktree":"__ROOT__/wt"}\n' "$n" "$n"
@@ -151,6 +155,10 @@ case "${1:-}" in
     ;;
   project)
     if [ "${2:-}" = "add" ]; then cat "__ROOT__/project-add.json"; fi
+    ;;
+  --version) printf '%s\n' 'af 2.5.0' ;;
+  decl)
+    printf '%s\n' '{"ok":true,"expanded":{"nodes":[{"name":"work","kind":"agent_step"},{"name":"done","kind":"done","params":{"disposition":"pr"}}],"edges":[]},"errors":[]}'
     ;;
 esac
 "#;
@@ -2743,4 +2751,283 @@ async fn a_send_the_provider_does_not_confirm_is_never_repeated_by_itself() {
             assert_eq!(status, StatusCode::OK, "{reply}");
         }
     }
+}
+
+const AD_FLOW: &str = ".agent-flow/compositions/ad-copy.yaml";
+
+fn write_ad_flow(desk: &Desk, yaml: &str) {
+    fs::write(desk.dir.join(AD_FLOW), yaml).expect("flow");
+}
+
+fn add_ad_flow(desk: &mut Desk) {
+    let kit = desk.dir.join(".git/agent-flow/kit");
+    fs::create_dir_all(&kit).expect("kit dir");
+    let capabilities = json!({ "version": "2.5.0", "capabilities": ["afdesk/1", "afdesk/5"] });
+    fs::write(
+        kit.join("kit.json"),
+        json!({ "kit": capabilities }).to_string(),
+    )
+    .expect("kit");
+    fs::create_dir_all(desk.dir.join(".agent-flow/compositions")).expect("flows");
+    write_ad_flow(desk, "id: ad-copy\n");
+    git(&desk.dir, &["add", "-A"]);
+    git(&desk.dir, &["commit", "-q", "-m", "workflow"]);
+    desk.head = git(&desk.dir, &["rev-parse", "HEAD"]);
+}
+
+fn with_fields(mut base: Value, extra: Value) -> Value {
+    for (key, value) in extra.as_object().expect("extra") {
+        base[key] = value.clone();
+    }
+    base
+}
+
+fn flow_change(name: &str, provider: &str, extra: Value) -> Value {
+    let fields = json!({
+        "completion": "checks",
+        "ownedPaths": ["src/a.rs"],
+        "acceptanceCommand": "cargo test",
+        "composition": AD_FLOW,
+    });
+    slice(name, provider, with_fields(fields, extra))
+}
+
+fn approval_task(name: &str, extra: Value) -> Value {
+    let fields = json!({ "completion": "human_approval" });
+    slice(name, "claude", with_fields(fields, extra))
+}
+
+impl Fx {
+    async fn run_shown_plan(&self, desk: &Desk, slices: Value) -> Value {
+        let plan = self.plan(desk, slices).await;
+        let path = format!(
+            "/api/projects/{}/swarm/batches/{}/approve",
+            desk.project_id,
+            plan["data"]["plan_id"].as_str().expect("plan id")
+        );
+        let body = json!({ "planSha": plan["data"]["plan_sha"], "compositionsShown": true });
+        self.ok(Method::POST, &path, Some(body)).await;
+        plan
+    }
+}
+
+#[tokio::test]
+async fn a_task_without_checks_takes_no_workflow_in_a_plan_or_an_edit() {
+    let fx = Fx::start("noflow").await;
+    fx.turn_on().await;
+    let mut desk = fx.project("alpha").await;
+    add_ad_flow(&mut desk);
+    let batches = format!("/api/projects/{}/swarm/batches", desk.project_id);
+    for selector in [AD_FLOW, ".agent-flow/compositions/missing.yaml"] {
+        let slices = json!([
+            flow_change("copy", "codex", json!({})),
+            approval_task("post", json!({ "composition": selector })),
+        ]);
+        let refused = fx.plan(&desk, slices).await;
+        assert_eq!(refused["error"]["code"], "invalid_params", "{refused}");
+        let why = refused["error"]["message"].as_str().expect("message");
+        assert!(
+            why.contains("`post`") && why.contains("work session"),
+            "{why}"
+        );
+    }
+    let stored = fx.ok(Method::GET, &batches, None).await;
+    assert_eq!(
+        stored["batches"].as_array().map(Vec::len),
+        Some(0),
+        "{stored}"
+    );
+
+    let slices = json!([
+        flow_change("copy", "codex", json!({})),
+        approval_task("post", json!({})),
+    ]);
+    let plan = fx.plan(&desk, slices).await;
+    let path = format!(
+        "{batches}/{}",
+        plan["data"]["plan_id"].as_str().expect("plan id")
+    );
+    let edit = |composition: Value| {
+        json!({
+            "planSha": plan["data"]["plan_sha"],
+            "slices": [
+                {
+                    "ref": "copy", "task": "copy 작업을 해요", "ownedPaths": ["src/a.rs"],
+                    "acceptanceCommand": "cargo test", "provider": "codex", "model": "gpt-5.5",
+                },
+                {
+                    "ref": "post", "task": "post 작업을 해요", "ownedPaths": [],
+                    "acceptanceCommand": "", "provider": "claude", "model": "claude-sonnet-4-5",
+                    "composition": composition,
+                },
+            ],
+        })
+    };
+    let before = fx.ok(Method::GET, &batches, None).await["batches"][0]["slices"].clone();
+    let refused = fx
+        .refused(
+            Method::PATCH,
+            &path,
+            Some(edit(json!("bugfix"))),
+            (StatusCode::BAD_REQUEST, "invalid_params"),
+        )
+        .await;
+    let why = refused["error"]["message"].as_str().expect("message");
+    assert!(why.contains("`post`"), "{why}");
+    let after = fx.ok(Method::GET, &batches, None).await["batches"][0]["slices"].clone();
+    assert_eq!(after, before);
+    fx.ok(Method::PATCH, &path, Some(edit(Value::Null))).await;
+}
+
+#[tokio::test]
+async fn a_workflow_changed_before_a_task_starts_closes_it_and_the_tasks_behind_it() {
+    let fx = Fx::start("flow").await;
+    fx.turn_on().await;
+    let mut desk = fx.project("alpha").await;
+    add_ad_flow(&mut desk);
+    for when in ["# gate", "# other"] {
+        fx.rule(
+            when,
+            json!([work_tool(
+                "submit_result",
+                json!({ "title": "보세요", "content": "결과" })
+            )]),
+        );
+    }
+    let slices = json!([
+        approval_task("gate", json!({})),
+        flow_change("copy", "codex", json!({ "dependsOn": ["gate"] })),
+        approval_task("after", json!({ "dependsOn": ["copy"] })),
+        approval_task("chain", json!({ "dependsOn": ["after"] })),
+        approval_task("other", json!({})),
+    ]);
+    let plan = fx.run_shown_plan(&desk, slices).await;
+    let view = fx
+        .until_status(
+            &desk,
+            &[
+                ("gate", "needs_review", Some("result")),
+                ("other", "needs_review", Some("result")),
+            ],
+        )
+        .await;
+
+    write_ad_flow(&desk, "id: ad-copy\nchanged: yes\n");
+    let allow = json!({ "kind": "approval", "decision": "allow_once" });
+    let (status, answered) = fx.answer(&task(&view, "gate"), allow).await;
+    assert_eq!(status, StatusCode::OK, "{answered}");
+    let view = fx
+        .until_status(
+            &desk,
+            &[
+                ("gate", "done", None),
+                ("copy", "failed", Some("start_failed")),
+                ("after", "failed", Some("withdrawn")),
+                ("chain", "failed", Some("withdrawn")),
+                ("other", "needs_review", Some("result")),
+            ],
+        )
+        .await;
+    let why = task(&view, "copy")["activity"].to_string();
+    assert!(
+        why.contains("파일을 되돌리고") && why.contains("PM에게 다시"),
+        "{why}"
+    );
+    assert!(fx.af_calls("start").is_empty());
+
+    let retry = format!(
+        "/api/projects/{}/swarm/batches/{}/retry",
+        desk.project_id,
+        plan["data"]["plan_id"].as_str().expect("plan id")
+    );
+    let body = json!({ "planSha": plan["data"]["plan_sha"] });
+    let refused = fx
+        .refused(
+            Method::POST,
+            &retry,
+            Some(body.clone()),
+            (StatusCode::CONFLICT, "composition_changed"),
+        )
+        .await;
+    let why = refused["error"]["message"].as_str().expect("message");
+    assert!(
+        why.contains("restore the file") && why.contains("`start_session`"),
+        "{why}"
+    );
+
+    write_ad_flow(&desk, "id: ad-copy\n");
+    fx.ok(Method::POST, &retry, Some(body)).await;
+    fx.until_status(
+        &desk,
+        &[
+            ("copy", "running", None),
+            ("after", "waiting", Some("dependency")),
+            ("chain", "waiting", Some("dependency")),
+        ],
+    )
+    .await;
+    tokio::time::timeout(TIMEOUT, async {
+        while fx.af_calls("start").is_empty() {
+            tokio::time::sleep(POLL).await;
+        }
+    })
+    .await
+    .expect("the retried task calls af start");
+    let starts = fx.af_calls("start");
+    assert_eq!(starts.len(), 1, "{starts:?}");
+    assert!(
+        starts[0].contains(&format!("--composition {AD_FLOW}")),
+        "{starts:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_queued_start_is_not_called_again_after_its_workflow_changed() {
+    let fx = Fx::start("queued-flow").await;
+    fx.turn_on().await;
+    let mut desk = fx.project("alpha").await;
+    add_ad_flow(&mut desk);
+    fs::write(fx.root.join("full"), "").expect("fill the machine");
+    let slices = json!([
+        flow_change("copy", "claude", json!({})),
+        approval_task("after", json!({ "dependsOn": ["copy"] })),
+    ]);
+    fx.run_shown_plan(&desk, slices).await;
+    fx.until_status(&desk, &[("copy", "needs_review", Some("start_unknown"))])
+        .await;
+    let starts = fx.af_calls("start");
+    assert_eq!(starts.len(), 1, "{starts:?}");
+    let words: Vec<&str> = starts[0].split(' ').collect();
+    let value_of = |flag: &str| {
+        let at = words.iter().position(|word| *word == flag).expect(flag);
+        words[at + 1].to_string()
+    };
+
+    write_ad_flow(&desk, "id: ad-copy\nchanged: yes\n");
+    fs::remove_file(fx.root.join("full")).expect("free a slot");
+    fx.write_board(json!([{
+        "id": desk.project_id,
+        "path": desk.dir.display().to_string(),
+        "cards": [],
+        "runs": [],
+        "requests": [{
+            "request_id": value_of("--request-id"),
+            "origin": value_of("--origin"),
+            "host": value_of("--host"),
+            "start_args": ["--provider", "claude", "--composition", AD_FLOW, "copy 작업을 해요"],
+            "exec_args": [],
+            "state": "queued",
+            "refused": null,
+        }],
+    }]));
+    fx.until_status(
+        &desk,
+        &[
+            ("copy", "failed", Some("start_failed")),
+            ("after", "failed", Some("withdrawn")),
+        ],
+    )
+    .await;
+    let starts = fx.af_calls("start");
+    assert_eq!(starts.len(), 1, "{starts:?}");
 }

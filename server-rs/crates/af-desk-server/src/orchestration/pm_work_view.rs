@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 
 use af_desk_db::{
-    PAUSED_BY_INTERRUPT, PAUSED_BY_USER, PmAnswerSummary, PmWorkTask, SliceState, WorkCompletion,
-    WorkRequestPhase, WorkSessionNotes,
+    COMPOSITION_CHANGED, PAUSED_BY_INTERRUPT, PAUSED_BY_USER, PmAnswerSummary, PmWorkTask,
+    START_FAILED, SliceState, WorkCompletion, WorkRequestPhase, WorkSessionNotes,
 };
 use serde_json::{Value, json};
 
@@ -11,6 +11,7 @@ use crate::providers::live_progress::{NormalizedTodoStatus, parse_persisted_todo
 pub(crate) const WORK_TASKS_SCHEMA: &str = "desk-work-tasks/1";
 
 const MAX_ACTIVITY_CHARS: usize = 200;
+const WORKFLOW_REFUSED: &str = "작업 흐름 파일이 바뀌어 시작하지 않았어요. 파일을 되돌리고 다시 시도해 주세요. 바꾼 흐름을 쓰려면, 다시 할 작업이 둘 이상이면 PM이 새 계획을 내고 다시 승인하고, 하나면 PM에게 다시 시켜 주세요.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RunStatus {
@@ -192,7 +193,11 @@ impl WorkSnapshot {
 
     fn over_reason(&self, task: &PmWorkTask) -> Option<&'static str> {
         if task.slice.state == SliceState::Withdrawn {
-            return Some("withdrawn");
+            return Some(if was_refused(task) {
+                START_FAILED
+            } else {
+                "withdrawn"
+            });
         }
         self.run(task).and_then(|run| run.status.over_reason())
     }
@@ -294,6 +299,9 @@ impl WorkSnapshot {
                 .and_then(one_line);
         }
         if !task.runs_in_session() {
+            if was_refused(task) {
+                return one_line(WORKFLOW_REFUSED);
+            }
             return self
                 .run(task)
                 .and_then(|run| run.activity.as_deref())
@@ -492,6 +500,11 @@ fn set_elapsed(task: &mut Value, now: chrono::DateTime<chrono::Utc>) {
 
 fn revision_of(content: &Value) -> String {
     af_redact::sha256_hex(content.to_string().as_bytes())[..16].to_string()
+}
+
+fn was_refused(task: &PmWorkTask) -> bool {
+    task.slice.state == SliceState::Withdrawn
+        && task.failure_code.as_deref() == Some(COMPOSITION_CHANGED)
 }
 
 pub(crate) fn one_line(text: &str) -> Option<String> {

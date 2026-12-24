@@ -14,7 +14,7 @@ pub(crate) mod pm_work;
 pub mod pm_work_plan;
 pub(crate) mod pm_work_tools;
 pub(crate) mod pm_work_view;
-mod pm_workflow;
+pub(crate) mod pm_workflow;
 pub mod role_wake;
 pub mod run_start;
 pub mod scope_runtime;
