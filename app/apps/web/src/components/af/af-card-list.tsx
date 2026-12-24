@@ -598,7 +598,12 @@ export function AfCardList({
         }
         return result.code === 0;
       } catch (err) {
-        const description = err instanceof Error ? err.message : String(err);
+        const description =
+          op === "gc" && err instanceof ApiRequestError && err.code === "capability_unavailable"
+            ? t("project.gcUnsupported")
+            : err instanceof Error
+              ? err.message
+              : String(err);
         if (err instanceof ApiRequestError && err.status === 403) {
           setReadOnlyDenied(true);
         }
