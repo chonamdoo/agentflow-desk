@@ -9,6 +9,7 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use af_desk_db::DeskDb;
 use af_desk_server::config::{Config, HostMode};
 use af_desk_server::providers::drivers::TestProviderExecEnv;
 use af_desk_server::server::{RunningServer, spawn_server_with_isolated_discovery};
@@ -190,6 +191,7 @@ fn python3_path() -> String {
 #[derive(Default)]
 struct Outbox {
     bodies: Mutex<Vec<Value>>,
+    answer: Mutex<Option<(&'static str, &'static str)>>,
 }
 
 async fn spawn_fake_slack() -> (SocketAddr, Arc<Outbox>) {
@@ -217,11 +219,15 @@ async fn spawn_fake_slack() -> (SocketAddr, Arc<Outbox>) {
             if let Some(body) = body {
                 seen.bodies.lock().expect("bodies").push(body);
             }
-            let answer = r#"{"ok":true,"ts":"1733600000.000100"}"#;
+            let (status, answer) = seen
+                .answer
+                .lock()
+                .expect("answer")
+                .unwrap_or(("200 OK", r#"{"ok":true,"ts":"1733600000.000100"}"#));
             let _ = sock
                 .write_all(
                     format!(
-                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{answer}",
+                        "HTTP/1.1 {status}\r\nlocation: http://connector.test.example/api/moved\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{answer}",
                         answer.len()
                     )
                     .as_bytes(),
@@ -702,6 +708,46 @@ impl Fx {
             .iter()
             .find(|row| row["id"] == request_id)
             .cloned()
+    }
+
+    async fn send_approval_status(&self, db: &DeskDb, request_id: &str) -> String {
+        let listed = self
+            .ok(Method::GET, "/api/bots/publisher/approvals", None)
+            .await;
+        let approval_id = listed["approvals"]
+            .as_array()
+            .expect("approvals")
+            .iter()
+            .find(|row| row["runId"] == request_id)
+            .and_then(|row| row["approvalId"].as_str())
+            .unwrap_or_else(|| panic!("no approval for {request_id}: {listed}"));
+        db.load_outbound_send_approval(approval_id)
+            .expect("load approval")
+            .expect("send approval")
+            .send_status
+    }
+
+    async fn telegram_channel(&self) {
+        self.ok(
+            Method::POST,
+            "/api/connectors",
+            Some(json!({
+                "id": "team-telegram",
+                "kind": "telegram",
+                "label": "홍보 텔레그램",
+                "accountLabel": "홍보 텔레그램",
+                "apiBaseUrl": "http://connector.test.example/api",
+                "rememberSecrets": true,
+                "secrets": { "botToken": "123456789:synthetic-telegram-value" }
+            })),
+        )
+        .await;
+        self.ok(
+            Method::PUT,
+            "/api/connectors/bots/publisher/bindings/team-telegram",
+            Some(json!({ "mode": "send_with_approval", "ownerOnlyChat": true })),
+        )
+        .await;
     }
 
     async fn send_channel(&self) {
@@ -2340,4 +2386,153 @@ async fn a_run_of_a_removed_project_is_refused_before_the_core_resumes_it() {
     )
     .await;
     assert!(fx.af_calls("resume").is_empty());
+}
+
+enum SendVerdict {
+    Unknown,
+    NotSent(&'static str),
+    Sent,
+}
+
+#[tokio::test]
+async fn a_send_the_provider_does_not_confirm_is_never_repeated_by_itself() {
+    let fx = Fx::start("verdicts").await;
+    fx.turn_on().await;
+    fx.send_channel().await;
+    fx.telegram_channel().await;
+    let desk = fx.project("alpha").await;
+    let db = DeskDb::open(&fx.root.join("data/agentflow.db"), None).expect("server db");
+
+    let slack = ("team-channel", "C_PROMO", "channel");
+    let telegram = ("team-telegram", "-1001", "chat_id");
+    let cases = [
+        (
+            slack,
+            "하나",
+            "307 Temporary Redirect",
+            "{}",
+            SendVerdict::Unknown,
+        ),
+        (slack, "둘", "200 OK", "{}", SendVerdict::Unknown),
+        (
+            telegram,
+            "셋",
+            "200 OK",
+            r#"{"result":{"message_id":7}}"#,
+            SendVerdict::Unknown,
+        ),
+        (
+            slack,
+            "넷",
+            "200 OK",
+            r#"{"ok":false,"error":"internal_error"}"#,
+            SendVerdict::Unknown,
+        ),
+        (
+            slack,
+            "다섯",
+            "200 OK",
+            r#"{"ok":false}"#,
+            SendVerdict::Unknown,
+        ),
+        (
+            slack,
+            "여섯",
+            "200 OK",
+            r#"{"ok":false,"error":"channel_not_found"}"#,
+            SendVerdict::NotSent(
+                "발송하지 못했어요. 이유: delivery_failed: slack API error: channel_not_found\n다시 보내려면 승인을 새로 요청하세요.",
+            ),
+        ),
+        (
+            slack,
+            "여섯",
+            "200 OK",
+            r#"{"ok":true,"ts":"1733600000.000200"}"#,
+            SendVerdict::Sent,
+        ),
+    ];
+
+    let asks = |(connector, recipient, _): (&str, &str, &str), body: &str| {
+        json!([work_tool(
+            "request_send",
+            json!({ "connectorId": connector, "recipients": [recipient], "body": body })
+        )])
+    };
+    fx.rule("# post", asks(cases[0].0, cases[0].1));
+    let plan = fx
+        .plan(
+            &desk,
+            json!([slice(
+                "post",
+                "claude",
+                json!({ "kind": "ad", "completion": "human_approval" })
+            )]),
+        )
+        .await;
+    let (status, approved) = fx.approve(&desk, &plan).await;
+    assert_eq!(status, StatusCode::OK, "{approved}");
+
+    for (index, (channel, body, line, returned, verdict)) in cases.iter().enumerate() {
+        let waiting = fx
+            .until_status(&desk, &[("post", "needs_review", Some("send"))])
+            .await;
+        let post = task(&waiting, "post");
+        let detail = fx
+            .ok(
+                Method::GET,
+                &format!("{}/{}", desk.tasks_path(), post["id"].as_str().unwrap()),
+                None,
+            )
+            .await;
+        assert_eq!(detail["request"]["content"]["body"], *body, "{detail}");
+        assert_eq!(fx.outbox.bodies.lock().unwrap().len(), index, "{body}");
+
+        if let Some(next) = cases.get(index + 1) {
+            let woken_by = match verdict {
+                SendVerdict::NotSent(told) => *told,
+                _ => "사용자가 확인했어요. 발송은 되지 않았어요.",
+            };
+            fx.rule(woken_by, asks(next.0, next.1));
+        }
+        *fx.outbox.answer.lock().unwrap() = Some((*line, *returned));
+        let (status, reply) = fx
+            .answer(
+                &post,
+                json!({ "kind": "approval", "decision": "allow_once" }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+
+        let (standing, reason, approval) = match verdict {
+            SendVerdict::Unknown => ("needs_review", Some("send_check"), "void"),
+            SendVerdict::NotSent(_) => ("needs_review", Some("send"), "void"),
+            SendVerdict::Sent => ("done", None, "executed"),
+        };
+        let settled = fx.until_status(&desk, &[("post", standing, reason)]).await;
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        {
+            let arrived = fx.outbox.bodies.lock().unwrap();
+            assert_eq!(arrived.len(), index + 1, "{body}: {arrived:?}");
+            assert_eq!(
+                arrived[index],
+                json!({ (channel.2): channel.1, "text": body })
+            );
+        }
+        let request_id = post["request"]["id"].as_str().expect("request id");
+        assert_eq!(
+            fx.send_approval_status(&db, request_id).await,
+            approval,
+            "{body} {line} {returned}"
+        );
+        if matches!(verdict, SendVerdict::Unknown) {
+            let (status, reply) = fx
+                .answer(
+                    &task(&settled, "post"),
+                    json!({ "kind": "answer", "answers": { "choice": ["not_sent"] } }),
+                )
+                .await;
+            assert_eq!(status, StatusCode::OK, "{reply}");
+        }
+    }
 }
