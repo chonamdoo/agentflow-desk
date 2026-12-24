@@ -348,6 +348,18 @@ class ProjectSessionChoiceRenderTest {
     }
 
     @Test
+    fun aConversationThatIsGoneShowsNoAnswerInProgress() {
+        val messages = listOf(ProjectSessionMessage("u1", BotChatRole.USER, "질문"))
+        var state by mutableStateOf(screenState("running", messages))
+        setScreen({ state }, mutableListOf())
+        composeRule.onNodeWithText("응답을 생성하고 있습니다…").assertExists()
+        state = screenState("running", messages).copy(isUnavailable = true)
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("conversation-unavailable").assertExists()
+        composeRule.onNodeWithText("응답을 생성하고 있습니다…").assertDoesNotExist()
+    }
+
+    @Test
     fun screenSubmitsTheChosenNameFromTheLastAssistantCard() {
         val submitted = mutableListOf<String>()
         setScreen({ screenState("idle", listOf(assistantMessage()), draft = "내 초안") }, submitted)
