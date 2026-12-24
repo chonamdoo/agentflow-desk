@@ -74,7 +74,7 @@ export function NativeFolderField({
         className="px-0 text-[var(--ember,var(--primary))]"
         onClick={() => setBrowse(true)}
       >
-        Browse folders in AgentFlow instead
+        Browse folders in Nara instead
       </Button>
     </div>
   );

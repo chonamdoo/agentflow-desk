@@ -138,7 +138,7 @@ export const SOURCE_LABEL: Record<Automation["source"], string> = {
   builtin: "Built in",
   global_file: "From file",
   project_file: "From file",
-  database: "AgentFlow",
+  database: "Nara",
 };
 
 export const TRIGGER_TYPE_LABEL: Record<AutomationTrigger["type"], string> = {

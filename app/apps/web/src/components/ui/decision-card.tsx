@@ -13,7 +13,7 @@ type Labels = ReadonlyMap<string, string>;
 const MAX_UNVERIFIED_ITEMS = 24;
 const MAX_EVIDENCE_LINE = 1_000_000;
 const MAX_EVIDENCE_PATH_CHARS = 256;
-const FORBIDDEN_TITLE_PHRASES = ["agentflow 검증 요약", "actiondescriptor"] as const;
+const FORBIDDEN_TITLE_PHRASES = ["nara 검증 요약", "agentflow 검증 요약", "actiondescriptor"] as const;
 const KNOWN_TOP_KEYS = new Set(
   "impact pros cons recommendation unverified unverifiedOverflow triangulation groundingSkipped".split(
     " ",

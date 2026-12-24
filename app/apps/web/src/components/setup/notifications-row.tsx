@@ -6,7 +6,7 @@ import { platform } from "@/lib/platform";
 
 function blockedHelp(osIntegration: boolean): string {
   return osIntegration
-    ? "Turned off for AgentFlow in your system's notification settings. Turn them on there, then check again."
+    ? "Turned off for Nara in your system's notification settings. Turn them on there, then check again."
     : "Blocked for this site. To allow them, open the site settings (the icon left of the address bar), allow notifications, then check again.";
 }
 
@@ -32,7 +32,7 @@ export function NotificationsRow() {
           <div className="t-ui font-medium text-foreground">Browser notifications</div>
           <div className="t-2xs ink3 mt-0.5">
             {unavailable
-              ? "Browsers only allow notifications on secure pages, and this one is plain http. Open AgentFlow on the computer that runs it to get them."
+              ? "Browsers only allow notifications on secure pages, and this one is plain http. Open Nara on the computer that runs it to get them."
               : blocked
                 ? blockedHelp(platform.capabilities.osIntegration)
                 : "Know when an agent needs you, even in another tab."}
@@ -72,7 +72,7 @@ export function NotificationsRow() {
         >
           <Info className="mt-0.5 size-4 shrink-0 text-[var(--needs)]" aria-hidden="true" />
           <p className="t-2xs ink2 leading-relaxed">
-            AgentFlow cannot lift a browser or OS block automatically. While notifications stay off,
+            Nara cannot lift a browser or OS block automatically. While notifications stay off,
             the inbox counter and tray indicator still alert you.
           </p>
         </div>

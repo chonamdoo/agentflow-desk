@@ -107,7 +107,7 @@ const JSON_POINTER_RE = /^(?:\/(?:[^~/]|~[01])*)*$/;
 const SAFE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/;
 
 const FORBIDDEN_APPROVAL_WORDS = ["approve", "allow", "confirm", "승인", "허용", "확인"] as const;
-const FORBIDDEN_TITLE_MIMICRY = ["agentflow 검증 요약", "actiondescriptor"] as const;
+const FORBIDDEN_TITLE_MIMICRY = ["nara 검증 요약", "agentflow 검증 요약", "actiondescriptor"] as const;
 const SECRET_FIELD_RE =
   /password|passcode|passwd|비밀\s*번호|암호|패스워드|card\s*(number|no)|카드\s*번호|cvv|cvc|\botp\b|\bpin\b|secret|api[\s_-]*key|token|private\s*key|seed\s*phrase|주민\s*등록|\bssn\b|인증\s*번호|보안\s*코드/i;
 
@@ -1710,7 +1710,7 @@ export function validateAndClassifyA2UiSurface(raw: unknown): A2UiValidationResu
       return {
         ok: false,
         code: "rejected_catalog_component",
-        message: `A2UI component '${node.component}' is explicitly rejected by AgentFlow policy`,
+        message: `A2UI component '${node.component}' is explicitly rejected by Nara policy`,
         fallbackText,
       };
     }
@@ -1897,7 +1897,7 @@ export function validateAndClassifyA2UiSurface(raw: unknown): A2UiValidationResu
   return {
     ok: false,
     code: "invalid_composition",
-    message: "A2UI component tree does not match any of the 6 allowed AgentFlow compositions",
+    message: "A2UI component tree does not match any of the 6 allowed Nara compositions",
     fallbackText,
   };
 }

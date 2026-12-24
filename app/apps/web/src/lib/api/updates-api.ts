@@ -22,7 +22,7 @@ function parseUpdateStatus(value: unknown): UpdateStatus {
 
 function mockUpdatesUnavailable(): Promise<UpdateStatus> {
   return Promise.reject(
-    new Error("You're running AgentFlow from source: pull and rebuild to update."),
+    new Error("You're running Nara from source: pull and rebuild to update."),
   );
 }
 

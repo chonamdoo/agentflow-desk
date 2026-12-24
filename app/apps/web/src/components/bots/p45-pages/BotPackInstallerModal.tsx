@@ -119,7 +119,7 @@ export function BotPackInstallerModal({
           <div className="mt-2.5 flex flex-col gap-2">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <p className="text-[10px] font-bold tracking-[0.1em] text-muted-foreground uppercase">
-                AgentFlow 검증 매니페스트
+                Nara 검증 매니페스트
               </p>
               <button
                 type="button"

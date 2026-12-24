@@ -62,7 +62,7 @@ export function ArchiveProjectDialog({
           <AlertDialogTitle>프로젝트 제거</AlertDialogTitle>
           <AlertDialogDescription>
             이 작업은 <strong className="font-semibold text-foreground">{project.name}</strong>
-            을(를) AgentFlow에서 제거만 합니다. 파일은 디스크에 그대로 남아 있습니다.
+            을(를) Nara에서 제거만 합니다. 파일은 디스크에 그대로 남아 있습니다.
           </AlertDialogDescription>
         </AlertDialogHeader>
         {blockedByActiveSessions && (

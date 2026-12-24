@@ -219,7 +219,7 @@ export function DiffPanel({ sessionId }: { sessionId: string }) {
         <EmptyState icon={<FileDiff />} title="Not a git repository" className="h-full">
           No diff to show: this session runs in{" "}
           <code className="font-mono text-[12px] break-all">{session?.cwd ?? "its folder"}</code>,
-          which isn't a git repository, so AgentFlow can't track its changes.
+          which isn't a git repository, so Nara can't track its changes.
         </EmptyState>
       </div>
     );

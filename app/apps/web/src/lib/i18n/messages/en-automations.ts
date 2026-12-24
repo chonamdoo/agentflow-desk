@@ -103,7 +103,7 @@ export const enAutomations = {
   "automations.guards.quietTo": "to",
   "automations.guards.catchUp": "Catch up a missed run",
   "automations.guards.catchUpHelp":
-    "When AgentFlow was off or asleep at the scheduled time, run once when it is back.",
+    "When Nara was off or asleep at the scheduled time, run once when it is back.",
   "automations.schedule.howOften": "How often",
   "automations.schedule.kind.minutes": "Every few minutes",
   "automations.schedule.kind.hours": "Every few hours",

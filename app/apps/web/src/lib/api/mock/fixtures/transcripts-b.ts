@@ -63,7 +63,7 @@ export const webhooksTranscript = buildTranscript(
               question: "What should happen once retries are exhausted?",
               options: [
                 { label: "Dead-letter table", description: "Keep the payload for manual replay" },
-                { label: "Inbox alert", description: "Raise an AgentFlow inbox item" },
+                { label: "Inbox alert", description: "Raise a Nara inbox item" },
                 { label: "Email on-call" },
               ],
               multiSelect: true,

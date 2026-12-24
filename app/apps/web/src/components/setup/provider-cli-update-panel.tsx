@@ -46,7 +46,7 @@ export function ProviderCliUpdatePanel() {
     <div data-testid="provider-cli-updates-panel" className="space-y-[var(--s4u)]">
       <SettingsSection
         title="제공자 CLI 업데이트"
-        description="AgentFlow 앱 자체 업데이트와 별도로, 이 컴퓨터에 설치된 제공자 CLI 버전을 확인하고 갱신합니다. 같은 설치 경로에 계정이 여럿 있어도 설정은 하나만 적용됩니다."
+        description="Nara 앱 자체 업데이트와 별도로, 이 컴퓨터에 설치된 제공자 CLI 버전을 확인하고 갱신합니다. 같은 설치 경로에 계정이 여럿 있어도 설정은 하나만 적용됩니다."
         testId="provider-cli-updates-section"
       >
         <div className="space-y-[var(--s2u)] px-[var(--s4u)] py-[var(--s3u)]">

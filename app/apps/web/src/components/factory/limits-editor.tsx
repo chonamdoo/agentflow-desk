@@ -181,7 +181,7 @@ export function LimitsEditor({
       <Field
         label="Trusted authors"
         htmlFor={`${id}-authors`}
-        help={`GitHub logins, one per line. The factory only takes on issues they open${githubLogin ? `, plus @${githubLogin} (the account AgentFlow uses)` : " and the account AgentFlow uses"}. On a public repository anyone can open an issue: everyone else's are ignored until you let one in.`}
+        help={`GitHub logins, one per line. The factory only takes on issues they open${githubLogin ? `, plus @${githubLogin} (the account Nara uses)` : " and the account Nara uses"}. On a public repository anyone can open an issue: everyone else's are ignored until you let one in.`}
       >
         <Textarea
           id={`${id}-authors`}
@@ -212,7 +212,7 @@ export function LimitsEditor({
         <Field
           label="Auto-merges per day"
           htmlFor={`${id}-merges`}
-          hint="With auto-merge on, the most pull requests AgentFlow merges by itself in a day. Once it's reached, more work waits for tomorrow."
+          hint="With auto-merge on, the most pull requests Nara merges by itself in a day. Once it's reached, more work waits for tomorrow."
         >
           <NumberField
             id={`${id}-merges`}

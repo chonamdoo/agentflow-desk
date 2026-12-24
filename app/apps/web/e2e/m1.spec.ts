@@ -17,7 +17,7 @@ const terminalText = (page: Page) =>
 test("without the launch token the server stays locked", async ({ page }) => {
   const origin = new URL(launchUrl()).origin;
   await page.goto(origin);
-  await expect(page.getByRole("heading", { name: "AgentFlow is locked" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Nara is locked" })).toBeVisible();
   const res = await page.request.get(`${origin}/api/snapshot`);
   expect(res.status()).toBe(401);
 });
@@ -70,7 +70,7 @@ for (const language of ["ko", "en"]) {
           name:
             language === "ko"
               ? "호스트 접속 링크로 다시 연결하세요"
-              : "Open AgentFlow from the terminal link",
+              : "Open Nara from the terminal link",
           exact: true,
         }),
       ).toBeVisible();

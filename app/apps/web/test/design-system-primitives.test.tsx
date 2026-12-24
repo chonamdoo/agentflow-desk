@@ -60,7 +60,7 @@ import {
 const indexCssPath = resolve(import.meta.dirname, "../src/index.css");
 const generatedTokensCssPath = resolve(import.meta.dirname, "../src/styles/generated-tokens.css");
 
-describe("AgentFlow v2 CSS design tokens", () => {
+describe("Nara v2 CSS design tokens", () => {
   const css = readFileSync(indexCssPath, "utf8");
   const generatedTokensCss = readFileSync(generatedTokensCssPath, "utf8");
 
@@ -156,8 +156,8 @@ describe("BrandLogo and BrandWordmark", () => {
     expect(small?.getAttribute("alt")).toBe("");
     expect(screen.queryByRole("img")).toBeNull();
 
-    rerender(<BrandLogo size={32} variant="mono" label="AgentFlow" />);
-    const standard = screen.getByRole("img", { name: "AgentFlow" });
+    rerender(<BrandLogo size={32} variant="mono" label="Nara" />);
+    const standard = screen.getByRole("img", { name: "Nara" });
     expect(standard.getAttribute("src")).toBe("/favicon.svg");
     expect(standard.getAttribute("width")).toBe("32");
     expect(standard.getAttribute("height")).toBe("32");
@@ -174,7 +174,7 @@ describe("BrandLogo and BrandWordmark", () => {
       container.querySelectorAll('img[data-slot="brand-logo"][src="/favicon.svg"]'),
     ).toHaveLength(2);
     expect(container.querySelector('img[data-variant="tile"]')?.getAttribute("width")).toBe("40");
-    expect(screen.getByText("AgentFlow")).toBeTruthy();
+    expect(screen.getByText("Nara")).toBeTruthy();
   });
 });
 

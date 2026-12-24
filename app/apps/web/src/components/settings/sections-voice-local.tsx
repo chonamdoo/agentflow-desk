@@ -20,7 +20,7 @@ export function LocalWhisperRows() {
         help={
           local.error
             ? `Couldn't read the local engine: ${local.error.message}`
-            : `Models are downloaded once into ${local.data?.location ?? "the AgentFlow folder"} and run on this machine.`
+            : `Models are downloaded once into ${local.data?.location ?? "Nara's data folder"} and run on this machine.`
         }
         stacked
       >

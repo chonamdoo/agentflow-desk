@@ -106,7 +106,7 @@ export const koAutomations = {
   "automations.guards.quietTo": "~",
   "automations.guards.catchUp": "놓친 실행 따라잡기",
   "automations.guards.catchUpHelp":
-    "예약 시간에 AgentFlow가 꺼져 있었거나 잠자기 상태였으면, 다시 켜졌을 때 한 번 실행합니다.",
+    "예약 시간에 Nara가 꺼져 있었거나 잠자기 상태였으면, 다시 켜졌을 때 한 번 실행합니다.",
   "automations.schedule.howOften": "얼마나 자주",
   "automations.schedule.kind.minutes": "몇 분마다",
   "automations.schedule.kind.hours": "몇 시간마다",

@@ -28,7 +28,7 @@ export function SidebarBrand({ children }: { children?: ReactNode }) {
     >
       <Logo tile size={shellMetrics.sidebar.logo} />
       <span className="min-w-0 truncate text-[length:var(--t-h2)] font-bold tracking-[-0.04em] text-foreground">
-        AgentFlow
+        Nara
       </span>
 
       {children}

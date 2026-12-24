@@ -153,7 +153,7 @@ export const enSettings = {
   "settings.general.themeLight": "Light",
   "settings.general.themeSystem": "System",
   "settings.general.language": "Language",
-  "settings.general.languageHelp": "Display language for the AgentFlow interface.",
+  "settings.general.languageHelp": "Display language for the Nara interface.",
   "settings.general.languageEn": "English",
   "settings.general.languageKo": "한국어",
   "settings.general.followupsTitle": "Follow-up prompts",
@@ -162,13 +162,13 @@ export const enSettings = {
   "settings.general.followupsSend": "Send on click",
   "settings.general.followupsSendHelp": "Off: a click fills the composer so you can edit first.",
   "settings.general.sessionsTitle": "Agent sessions",
-  "settings.general.sessionsDesc": "What AgentFlow does by itself to keep agent sessions going.",
+  "settings.general.sessionsDesc": "What Nara does by itself to keep agent sessions going.",
   "settings.general.prFeedback": "Pass on pull request feedback",
   "settings.general.prFeedbackHelp":
     'When checks fail, a trusted reviewer requests changes or a merge conflict appears on a pull request from a session you started, adds an inbox item and triggers automations set to "A session\'s pull request needs a fix". Once per commit, up to three times per pull request. The session itself gets no message.',
   "settings.general.autoRetry": "Retry after passing failures",
   "settings.general.autoRetryHelp":
-    "When a turn fails because the API was overloaded or the connection dropped, continue after 20 s, 90 s and 5 min; after a usage limit, continue once it resets, on the account the conversation uses at that time, as long as AgentFlow keeps running. Conversations that already stopped, or whose reset time is unknown, are not resumed. Applies to every agent session.",
+    "When a turn fails because the API was overloaded or the connection dropped, continue after 20 s, 90 s and 5 min; after a usage limit, continue once it resets, on the account the conversation uses at that time, as long as Nara keeps running. Conversations that already stopped, or whose reset time is unknown, are not resumed. Applies to every agent session.",
   "settings.compaction.threshold": "Auto-compact threshold",
   "settings.compaction.thresholdHelp":
     "Compacts automatically when the context reaches {percent}%.",
@@ -317,7 +317,7 @@ export const enSettings = {
   "settings.tokenSaver.title": "Token saver",
   "settings.tokenSaver.noneLoaded": "none of the loaded providers",
   "settings.tokenSaver.desc":
-    "Adds a short note to each session's system prompt: answer tersely, write the least code, search narrowly. Exact technical terms and the words not, never, no and only are kept, and security warnings, irreversible steps and text that leaves the session stay in full sentences. Lite is the mildest; Full and Ultra cut more prose. It never relaxes AgentFlow's own rules. Sessions get it on providers whose system prompt holds for the whole conversation ({covered}), whoever started them: you, project managers, the orchestrator, the factory or automations. It applies to sessions started or resumed after a change. Projects can override it in their settings.",
+    "Adds a short note to each session's system prompt: answer tersely, write the least code, search narrowly. Exact technical terms and the words not, never, no and only are kept, and security warnings, irreversible steps and text that leaves the session stay in full sentences. Lite is the mildest; Full and Ultra cut more prose. It never relaxes Nara's own rules. Sessions get it on providers whose system prompt holds for the whole conversation ({covered}), whoever started them: you, project managers, the orchestrator, the factory or automations. It applies to sessions started or resumed after a change. Projects can override it in their settings.",
   "settings.tokenSaver.defaultLevel": "Default level",
   "settings.tokenSaver.default": "Default",
   "settings.tokenSaver.off": "Off",
@@ -371,7 +371,7 @@ export const enSettings = {
     "Use Check now to look for a new version in the configured update feed.",
   "settings.updates.sectionHeading": "App updates",
   "settings.updates.cardAria": "Update information",
-  "settings.updates.productWeb": "AgentFlow Web",
+  "settings.updates.productWeb": "Nara",
   "settings.updates.sourceWebBundle": "Web bundle",
   "settings.updates.sourceOfficial": "Official feed",
   "settings.updates.sourceSource": "Source build",
@@ -415,13 +415,13 @@ export const enSettings = {
   "settings.updates.guideStep1": "Save any in-progress edits and check running tasks.",
   "settings.updates.guideStep2": "Refresh this tab after the new version is deployed.",
   "settings.updates.guideFootnote":
-    "AgentFlow does not reload this tab automatically. Your unsaved drafts and attachments stay intact until you refresh manually.",
+    "Nara does not reload this tab automatically. Your unsaved drafts and attachments stay intact until you refresh manually.",
   "settings.updates.guideUnsavedWarning": "Unsaved drafts: {drafts} · Attachments: {attachments}",
   "settings.updates.guideConfirm": "OK",
   "settings.updates.guideClose": "Close",
   "settings.updates.sidebarNotice": "New version {version}",
   "settings.notifications.title": "Notifications",
-  "settings.notifications.desc": "How AgentFlow tells you something is waiting.",
+  "settings.notifications.desc": "How Nara tells you something is waiting.",
   "settings.notifications.toasts": "Toasts",
   "settings.notifications.toastsHelp":
     "In-app toasts for new inbox items in the categories below. Several at once become one toast.",
@@ -446,8 +446,8 @@ export const enSettings = {
   "settings.notifications.system": "System notifications",
   "settings.notifications.browser": "Browser notifications",
   "settings.notifications.blocked": "Blocked in your browser settings.",
-  "settings.notifications.windowUnfocused": "Shown when the AgentFlow window isn't focused.",
-  "settings.notifications.tabUnfocused": "Shown when the AgentFlow tab isn't focused.",
+  "settings.notifications.windowUnfocused": "Shown when the Nara window isn't focused.",
+  "settings.notifications.tabUnfocused": "Shown when the Nara tab isn't focused.",
   "settings.notifications.allow": "Allow",
   "settings.notifications.sendTest": "Send a test notification",
   "settings.notifications.testTitle": "Approval needed",
@@ -523,11 +523,11 @@ export const enSettings = {
   "settings.voice.browserUnavailableSetup":
     "Pick a cloud engine. Local (Whisper) needs setup first; select it to see how.",
   "settings.voice.localHelp":
-    "Runs Whisper on this machine through the AgentFlow server; audio never leaves it.",
+    "Runs Whisper on this machine through the Nara server; audio never leaves it.",
   "settings.voice.localSetup":
-    "Not ready yet. Install whisper-cli, give its path and SHA-256 in two environment variables, then restart AgentFlow. The README section on local dictation has the names and steps.",
+    "Not ready yet. Install whisper-cli, give its path and SHA-256 in two environment variables, then restart Nara. The README section on local dictation has the names and steps.",
   "settings.voice.cloudHelp":
-    "Transcribes each phrase through the AgentFlow server as you pause, so text appears while you speak.",
+    "Transcribes each phrase through the Nara server as you pause, so text appears while you speak.",
   "settings.voice.addKeyHelp": "Add the {provider} key below to use this engine.",
   "settings.voice.browser": "Browser",
   "settings.voice.browserUnavailable": "Browser (unavailable)",
@@ -572,14 +572,14 @@ export const enSettings = {
   "settings.voice.elevenKeyHelp":
     "Optional, for ElevenLabs voices and dictation. Stored in the OS keychain.",
   "settings.desktop.title": "App",
-  "settings.desktop.desc": "How AgentFlow behaves as an app on this computer.",
+  "settings.desktop.desc": "How Nara behaves as an app on this computer.",
   "settings.desktop.openAtLogin": "Open at login",
   "settings.desktop.openAtLoginHelp":
-    "Start AgentFlow in the tray when you log in, so agents and automations are ready.",
+    "Start Nara in the tray when you log in, so agents and automations are ready.",
   "settings.desktop.openAtLoginUnsupported": "Not available for this kind of install.",
   "settings.desktop.keepInTray": "Keep running in the tray",
   "settings.desktop.keepInTrayHelp":
-    "Closing the window leaves AgentFlow in the tray (menu bar on macOS). Quit from its menu.",
+    "Closing the window leaves Nara in the tray (menu bar on macOS). Quit from its menu.",
   "settings.desktop.keepAwake": "Keep the computer awake",
   "settings.desktop.keepAwakeHelp":
     "Prevent sleep while an agent is running. The display can still turn off.",
@@ -587,7 +587,7 @@ export const enSettings = {
   "settings.desktop.nativeBrowserHelp":
     "Show session browsers as real browser views in the panel: native scrolling, text selection and DevTools. Off uses the streamed view. Applies to browsers opened from now on.",
   "settings.network.title": "Network access",
-  "settings.network.desc": "How your phone and other devices reach AgentFlow.",
+  "settings.network.desc": "How your phone and other devices reach Nara.",
   "settings.network.allow": "Allow network access",
   "settings.network.allowOffHelp":
     "Password access is turned off. Connect your phone over Tailscale.",
@@ -606,7 +606,7 @@ export const enSettings = {
   "settings.network.pw.copied": "Copied",
   "settings.network.pw.copiedToast": "Password copied",
   "settings.network.pw.saveNow":
-    "Save it in your password manager now: AgentFlow keeps only a scrambled copy and can't show it again.",
+    "Save it in your password manager now: Nara keeps only a scrambled copy and can't show it again.",
   "settings.network.pw.saved": "I've saved it",
   "settings.network.pw.setToast": "Password set",
   "settings.network.pw.changedToast": "Password changed, every device signed out",
@@ -627,7 +627,7 @@ export const enSettings = {
   "settings.network.addressesOffDesc":
     "Right now only this computer can open these. Connect your phone over Tailscale.",
   "settings.network.vpnTip":
-    "A Tailscale address appears here by itself when Tailscale is on. Tip: on your phone, open AgentFlow and use 'Add to Home Screen'.",
+    "A Tailscale address appears here by itself when Tailscale is on. Tip: on your phone, open Nara and use 'Add to Home Screen'.",
   "settings.network.signedInDevices": "Signed-in devices",
   "settings.network.signedInDevicesDesc":
     "Each device stays signed in for 90 days, or until you sign it out.",
@@ -652,12 +652,12 @@ export const enSettings = {
   "settings.network.kindVpn": "VPN",
   "settings.network.tsTitle": "Tailscale mobile pairing",
   "settings.network.tsRemoteDesc":
-    "Pair AgentFlow Mobile over your private Tailscale HTTPS ingress.",
+    "Pair Nara over your private Tailscale HTTPS ingress.",
   "settings.network.tsRemoteBody": "Manage Tailscale pairing locally on the host machine.",
   "settings.network.tsDisabledBody":
     "Tailscale mobile pairing is disabled on this server. Start AgentFlow with AFDESK_TAILSCALE_MOBILE=1 or --tailscale-mobile to enable it.",
   "settings.network.tsDesc":
-    "Pair the AgentFlow Mobile app over Tailscale Serve HTTPS using a one-time QR code.",
+    "Pair the Nara app over Tailscale Serve HTTPS using a one-time QR code.",
   "settings.network.tsIngress": "Tailscale mobile ingress",
   "settings.network.tsServingAt": "Serving securely at {url}",
   "settings.network.tsOffHelp": "Off by default. Uses Tailscale Serve on your tailnet only.",
@@ -672,12 +672,12 @@ export const enSettings = {
   "settings.network.tsNotConnectedBadge": "Not connected",
   "settings.network.tsPairDevice": "Pair a mobile device",
   "settings.network.tsPairDeviceHelp":
-    "Scan the QR code in AgentFlow Mobile within 5 minutes. Each code can only be used once.",
+    "Scan the QR code in Nara within 5 minutes. Each code can only be used once.",
   "settings.network.tsScopeAria": "Pairing access scope",
   "settings.network.tsScopeStandard": "Standard access",
   "settings.network.tsScopeReadonly": "Read-only",
   "settings.network.tsGenerateQr": "Generate pairing QR",
-  "settings.network.tsScanHeading": "Scan with AgentFlow Mobile",
+  "settings.network.tsScanHeading": "Scan with Nara",
   "settings.network.tsHost": "Host",
   "settings.network.tsCopyUri": "Copy URI",
   "settings.network.tsCopyUriToast": "Pairing URI copied",
@@ -773,7 +773,7 @@ export const enSettings = {
   "settings.providerKeys.savedToast": "Saved {key}",
   "settings.providerKeys.saveError": "Could not save provider API key",
   "settings.providerKeys.keychainUnavailable": "OS keychain is unavailable on this machine.",
-  "settings.providerKeys.networkError": "Could not reach the AgentFlow server.",
+  "settings.providerKeys.networkError": "Could not reach the Nara server.",
   "settings.personalSuggestions.title": "Writing style suggestions",
   "settings.personalSuggestions.help":
     "Manage automatic writing style suggestions based on recent drafts.",

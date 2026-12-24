@@ -49,7 +49,7 @@ export interface PlatformBridge {
   onRemoteDisconnect(listener: (info: DesktopRemoteDisconnect | null) => void): () => void;
 }
 
-const baseTitle = typeof document !== "undefined" ? document.title : "AgentFlow";
+const baseTitle = typeof document !== "undefined" ? document.title : "Nara";
 
 type BadgeNavigator = Navigator & {
   setAppBadge?: (n: number) => Promise<void>;

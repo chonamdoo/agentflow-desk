@@ -96,7 +96,7 @@ for (const multiAccountLogin of [true, false]) {
 
       await say("안내문을 써 주세요");
       await expect(outlook).toContainText(
-        "AgentFlow를 켜 두면 보통 한도가 풀린 뒤 이 대화를 이어서 해요",
+        "Nara를 켜 두면 보통 한도가 풀린 뒤 이 대화를 이어서 해요",
       );
       await expect(outlook).toContainText(/(오늘|내일) \d\d:\d\d에 다시 쓸 수 있어요/);
       await expect(

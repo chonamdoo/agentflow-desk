@@ -209,7 +209,7 @@ export function ActionTicketsPanel({
           <h3 className="t-ui font-semibold text-fg">Ticket Inspection</h3>
           {selectedTicket ? (
             <div className="flex flex-col gap-3 text-xs" data-testid="ticket-detail-panel">
-              <AuthoritySummary heading="AgentFlow verified ticket · CAS single-use">
+              <AuthoritySummary heading="Nara verified ticket · CAS single-use">
                 <KeyValueList
                   items={[
                     { label: "Action ID", value: selectedTicket.actionId },

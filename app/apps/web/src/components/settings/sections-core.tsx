@@ -218,7 +218,7 @@ export function GeneralSettings() {
       </SettingsSection>
       <SettingsSection
         title="AgentFlow 상태 뿌리"
-        description="AgentFlow 작업 기록 및 상태가 저장되는 루트 디렉터리입니다."
+        description="Nara 작업 기록 및 상태가 저장되는 루트 디렉터리입니다."
       >
         {afState?.state_root_mismatch && (
           <div

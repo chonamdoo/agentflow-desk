@@ -66,7 +66,7 @@ describe("update banner on a phone (#296)", () => {
 
     renderWithClient(<UpdateBanner />, client);
     expect(await screen.findByText("You're on 0.7.1.")).toBeTruthy();
-    expect(screen.queryByText(/restarts AgentFlow/)).toBeNull();
+    expect(screen.queryByText(/restarts Nara/)).toBeNull();
     expect(screen.queryByRole("button", { name: "Update now" })).toBeNull();
   });
 
@@ -78,7 +78,7 @@ describe("update banner on a phone (#296)", () => {
     expect(stacksOnPhones(banner)).toBe(true);
     // The icon and the message share the top row; the actions are not in it.
     const iconRow = banner.querySelector("svg")?.parentElement;
-    expect(iconRow?.textContent).toContain("AgentFlow 0.7.2 is available.");
+    expect(iconRow?.textContent).toContain("Nara 0.7.2 is available.");
     expect(iconRow?.contains(screen.getByRole("button", { name: "Update now" }))).toBe(false);
   });
 

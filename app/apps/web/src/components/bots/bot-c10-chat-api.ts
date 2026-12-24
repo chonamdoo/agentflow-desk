@@ -27,7 +27,7 @@ export type BotToneDeleteResult =
   | { readonly ok: true; readonly removed: boolean }
   | { readonly ok: false; readonly error: string; readonly statusCode?: number };
 
-const UNREACHABLE_ERROR = "Failed to reach AgentFlow server";
+const UNREACHABLE_ERROR = "Failed to reach Nara server";
 
 async function readErrorMessage(res: Response, fallback: string): Promise<string> {
   const payload = (await res.json().catch(() => null)) as {

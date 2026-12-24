@@ -228,7 +228,7 @@ for (const width of [320, 390, 1440]) {
       try {
         await openFirst();
         await expect(
-          page.getByText("Failed to reach AgentFlow server", { exact: true }).first(),
+          page.getByText("Failed to reach Nara server", { exact: true }).first(),
         ).toBeVisible();
         await expect(viewer).toHaveCount(0);
       } finally {

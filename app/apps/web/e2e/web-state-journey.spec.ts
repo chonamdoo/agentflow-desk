@@ -1351,7 +1351,7 @@ async function executeWebJourneySequence(
                 .getByTestId("unauthorized")
                 .or(
                   attachPage.getByRole("heading", {
-                    name: /AgentFlow is locked|CodeDen is locked/i,
+                    name: /Nara is locked|CodeDen is locked/i,
                   }),
                 )
                 .first()

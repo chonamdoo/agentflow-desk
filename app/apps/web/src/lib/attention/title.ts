@@ -4,8 +4,8 @@
  * unread count stays in both. When flashing stops the usual title comes back.
  */
 
-export const APP_TITLE = "AgentFlow";
-export const WAITING_TITLE = "⏳ Waiting on you · AgentFlow";
+export const APP_TITLE = "Nara";
+export const WAITING_TITLE = "⏳ Waiting on you · Nara";
 export const TITLE_FLASH_MS = 1500;
 
 /** "(3) CodeDen", or the bare title with nothing open. */

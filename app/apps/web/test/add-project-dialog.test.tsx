@@ -328,7 +328,7 @@ describe("ProjectSourcePicker", () => {
       error: new ApiRequestError(
         409,
         "state_root_mismatch",
-        "Repository is registered under a different AgentFlow state root",
+        "Repository is registered under a different Nara state root",
       ),
       expectedCode: "state_root_mismatch",
       expectedCommand: "af project add --rebind",

@@ -16,15 +16,15 @@ export interface BotCreateSelectorsProps {
 function hostOutcomeHint(host: BotExecHost | undefined): string {
   if (!host) return "선택한 컴퓨터의 격리 환경에서 실행됩니다.";
   if (host.kind === "local") return "이 컴퓨터에서 즉시 실행하며 파일·로컬 도구를 바로 다룹니다.";
-  if (host.kind === "remote_agentflow") return "원격 AgentFlow 서버에서 작업을 분리 실행합니다.";
+  if (host.kind === "remote_agentflow") return "원격 Nara 서버에서 작업을 분리 실행합니다.";
   return "등록된 원격 호스트에서 명령을 실행합니다.";
 }
 
 function blockedHostReason(host: BotExecHost): { label: string; resolveHint: string } {
   if (host.state === "server_required") {
     return {
-      label: "AgentFlow 서버 필요",
-      resolveHint: "대상 컴퓨터에서 AgentFlow 서버를 시작한 뒤 다시 선택하세요.",
+      label: "Nara 서버 필요",
+      resolveHint: "대상 컴퓨터에서 Nara 서버를 시작한 뒤 다시 선택하세요.",
     };
   }
   return {
@@ -100,7 +100,7 @@ export function BotCreateSelectors({
             {hosts.map((host) => (
               <option key={host.hostId} value={host.hostId} disabled={!host.selectable}>
                 {host.label}
-                {host.state === "server_required" ? " (AgentFlow 서버 필요)" : ""}
+                {host.state === "server_required" ? " (Nara 서버 필요)" : ""}
                 {host.state === "unreachable" ? " (연결 불가)" : ""}
               </option>
             ))}
@@ -116,7 +116,7 @@ export function BotCreateSelectors({
                 onChange={(e) => setHostKind(e.target.value as "ssh" | "remote_agentflow")}
                 className={AF_INPUT_CLASS}
               >
-                <option value="remote_agentflow">원격 AgentFlow 서버</option>
+                <option value="remote_agentflow">원격 Nara 서버</option>
                 <option value="ssh">원격 SSH 호스트</option>
               </select>
               <input

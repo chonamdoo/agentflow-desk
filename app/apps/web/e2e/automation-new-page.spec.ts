@@ -52,7 +52,7 @@ test("the new automation page speaks the screen language and fits a narrow scree
         ].join("\n"),
       );
       const names =
-        /\{\{[\w.]+\}\}|\b(Markdown|AgentFlow|PM|PR|GitHub|[Cc]ron|Asia\/Seoul|UTC|[A-Z][a-z]+\/[A-Z][A-Za-z_]+|Claude|Codex|Antigravity|AGY)\b/g;
+        /\{\{[\w.]+\}\}|\b(Markdown|Nara|PM|PR|GitHub|[Cc]ron|Asia\/Seoul|UTC|[A-Z][a-z]+\/[A-Z][A-Za-z_]+|Claude|Codex|Antigravity|AGY)\b/g;
       return text.replace(names, "").match(/[A-Za-z]{2,}/g) ?? [];
     };
     expect(await english()).toEqual([]);

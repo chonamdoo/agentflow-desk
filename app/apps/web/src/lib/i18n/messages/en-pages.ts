@@ -95,7 +95,7 @@ export const enPages = {
   "home.addProject": "Add project",
   "home.kbdPalette": "Command palette",
   "home.kbdSkills": "Commands & skills",
-  "pm.start.welcome": "Hello! I’m the AgentFlow PM for {name}.",
+  "pm.start.welcome": "Hello! I’m the Nara PM for {name}.",
   "pm.start.guide": "Tell me what you need. Here are a few things I can help with.",
   "pm.start.status": "Check project status, including QA, open tasks, and active runs",
   "pm.start.plan": "Define the scope of a new task and plan the work",
@@ -522,9 +522,9 @@ export const enPages = {
   "project.modeRoles.manual": "Finds work: You · Merges: You",
   "project.modeRoles.assisted": "Finds work: You, the PM, automations · Merges: You",
   "project.modeRoles.software_factory":
-    "Finds work: You and trusted authors on GitHub · Merges: You (or AgentFlow, with auto-merge)",
+    "Finds work: You and trusted authors on GitHub · Merges: You (or Nara, with auto-merge)",
   "project.modeRoles.dark_factory":
-    "Finds work: The scout, you and trusted authors · Merges: You (or AgentFlow, with auto-merge)",
+    "Finds work: The scout, you and trusted authors · Merges: You (or Nara, with auto-merge)",
   "project.modeGitHub": "A GitHub project",
   "project.modeNoRemote":
     "— this folder has no GitHub remote, so there are no issues or PRs to merge",
@@ -641,7 +641,7 @@ export const enPages = {
   "af.attach.turns": "turns: {count}",
   "af.attach.other": "Couldn't connect",
   "agents.mcp.savedOnly":
-    "External MCP servers saved here are for reference. AgentFlow doesn't connect them to chats or bots automatically. Servers installed from the Marketplace are managed separately.",
+    "External MCP servers saved here are for reference. Nara doesn't connect them to chats or bots automatically. Servers installed from the Marketplace are managed separately.",
   "agents.mcp.empty": "Servers you add show up here.",
   "agents.mcp.subtab.marketplace": "Marketplace",
   "agents.mcp.subtab.manual": "Installed & Manual",
@@ -741,7 +741,7 @@ export const enPages = {
   "addProject.remoteFolderHint":
     "Local picker and remote directory browsing are disabled over SSH attach. Enter the absolute repository path on the remote machine.",
   "addProject.cloneTitle": "Clone from GitHub",
-  "addProject.cloneDesc": "Paste a repository URL and AgentFlow clones it.",
+  "addProject.cloneDesc": "Paste a repository URL and Nara clones it.",
   "addProject.info":
     "Adding a project does not start a run. It only registers the repository; work starts when you send your first message.",
   "addProject.refreshDelayed":
@@ -795,7 +795,7 @@ export const enPages = {
   "composer.placeholder.orchestrator":
     "Ask Home to check project progress, review status, or plan work…",
   "composer.placeholder.orchestratorEmpty":
-    "Ask Home to plan an idea or explain how AgentFlow works…",
+    "Ask Home to plan an idea or explain how Nara works…",
   "composer.placeholder.pm": "Message the project chat…",
   "composer.placeholder.agent": "Message the agent",
   "composer.placeholder.running": "Queue a follow-up, or steer the running turn…",
@@ -890,7 +890,7 @@ export const enPages = {
   "setup.step.tools": "Check your tools",
   "setup.step.extras": "Voice & notifications",
   "setup.step.project": "First project",
-  "setup.welcomeTitle": "Welcome to AgentFlow",
+  "setup.welcomeTitle": "Welcome to Nara",
   "setup.welcomeSubtitle":
     "Uses your Claude Code, Codex, or Antigravity (agy) subscription CLI first. If you are already signed in on this machine, nothing else is needed.",
   "setup.addProjectFinish": "Add project & finish",
@@ -940,7 +940,7 @@ export const enPages = {
   "limit.plainTitle": "Usage limit reached",
   "limit.windowTitle": "{account} reached its {window} limit",
   "limit.outlook.resumes":
-    "Available again {when}. Keep AgentFlow running and this conversation usually continues after the limit resets. If it does not, send your message again.",
+    "Available again {when}. Keep Nara running and this conversation usually continues after the limit resets. If it does not, send your message again.",
   "limit.outlook.manual":
     "Available again {when}. Send your message again after that. Turning the setting on now does not resume a conversation that already stopped.",
   "limit.outlook.unsure":
@@ -977,7 +977,7 @@ export const enPages = {
   "setup.brokenBadge": "Installed but broken",
   "setup.brokenShadowed": "Broken copies skipped earlier on PATH: {count}",
   "setup.brokenGuide":
-    "Reinstall it so the installer overwrites these files, or delete the leftover shims listed below. AgentFlow does not change them.",
+    "Reinstall it so the installer overwrites these files, or delete the leftover shims listed below. Nara does not change them.",
   "setup.brokenShadowedGuide":
     "A working copy is in use. You can delete these leftover files so they do not shadow it later.",
   "setup.brokenCode.dangling_link": "Dangling link",
@@ -995,12 +995,12 @@ export const enPages = {
   "setup.commandCopied": "Command copied",
   "setup.optionalProviders": "Optional providers (OpenCode, Cursor)",
   "setup.noProvidersBefore":
-    "No subscription CLI provider is ready yet. You can open AgentFlow now, and sign in to Claude Code, Codex, or Antigravity (agy) before starting a run. Use ",
+    "No subscription CLI provider is ready yet. You can open Nara now, and sign in to Claude Code, Codex, or Antigravity (agy) before starting a run. Use ",
   "setup.noProvidersAfter": " to enter now and return to First-run setup anytime from Settings.",
   "setup.terminalChip": "Terminal",
   "setup.copy": "Copy",
   "setup.recheckFootnote":
-    "AgentFlow reuses your existing CLI logins and does not store provider or GitHub credentials. At least one subscription CLI (Claude Code, Codex, or Antigravity (agy)) is required; GitHub CLI is recommended.",
+    "Nara reuses your existing CLI logins and does not store provider or GitHub credentials. At least one subscription CLI (Claude Code, Codex, or Antigravity (agy)) is required; GitHub CLI is recommended.",
   "setup.recheck": "Re-check",
   "setup.fixLoginDesc":
     "Runs the provider's official CLI sign-in command. Finish signing in via your browser, then close this window.",
@@ -1095,7 +1095,7 @@ export const enPages = {
   "bots.routing.err.botNotFound": "Bot was not found.",
   "bots.routing.err.keychainUnavailable": "OS keychain is unavailable on this machine.",
   "bots.routing.err.dbUnavailable": "Bot storage is temporarily unavailable.",
-  "bots.routing.err.network": "Could not reach the AgentFlow server.",
+  "bots.routing.err.network": "Could not reach the Nara server.",
   "bots.routing.err.saveStepsFailed": "Failed to save route steps.",
   "bots.gallery.title": "Recommended bot packs ({count})",
   "bots.gallery.subtitle": "Added in safe mode with scheduled routines paused at start.",
@@ -1569,7 +1569,7 @@ export const enPages = {
   "bots.forgotten.needsApproval": "It still needs approval after you restore it.",
   "bots.forgotten.expired": "It has expired, so the bot won't use it even if restored.",
   "bots.forgotten.localOnly":
-    "Only available when opened directly on the computer running AgentFlow.",
+    "Only available when opened directly on the computer running Nara.",
   "bots.forgotten.gone": "This memory was already restored or is no longer in the backup.",
   "bots.forgotten.full": "This bot's memory is full. Remove one, then try again.",
   "bots.forgotten.secret": "This memory contains a secret, so it can't be restored.",

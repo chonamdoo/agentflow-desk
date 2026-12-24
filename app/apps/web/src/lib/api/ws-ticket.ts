@@ -80,7 +80,7 @@ export async function fetchRawAuthStatus(
     });
   } catch (err) {
     if (signal?.aborted) throw err;
-    throw new ApiRequestError(0, "network", "Can't reach the AgentFlow server");
+    throw new ApiRequestError(0, "network", "Can't reach the Nara server");
   }
   if (!res.ok) {
     const payload = (await res.json().catch(() => null)) as {
@@ -113,7 +113,7 @@ export async function issueWsTicket(
     });
   } catch (err) {
     if (signal?.aborted) throw err;
-    throw new ApiRequestError(0, "network", "Can't reach the AgentFlow server");
+    throw new ApiRequestError(0, "network", "Can't reach the Nara server");
   }
   if (!res.ok) {
     const payload = (await res.json().catch(() => null)) as {

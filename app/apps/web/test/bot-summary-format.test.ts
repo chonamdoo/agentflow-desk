@@ -47,6 +47,12 @@ describe("sanitizeBotSummaryDisplay", () => {
     );
   });
 
+  it("shows the old product name as Nara and leaves folder names alone", () => {
+    expect(sanitizeBotSummaryDisplay("AgentFlow Desk가 ~/AgentFlow 폴더를 점검합니다.")).toBe(
+      "Nara가 ~/AgentFlow 폴더를 점검합니다.",
+    );
+  });
+
   it("leaves non-legacy summaries untouched", () => {
     const text = "PR #42 테스트 결과를 정리했습니다.";
     expect(sanitizeBotSummaryDisplay(text)).toBe(text);
