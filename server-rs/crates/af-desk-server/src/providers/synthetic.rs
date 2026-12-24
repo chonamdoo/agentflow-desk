@@ -15,9 +15,9 @@ use crate::providers::{
     DiscoveryContext, InstallHint, InstructionChannel, InstructionPolicy, LoginStoreSpec,
     LoginVerification, ModelDiscoverer, ModelPolicy, ModelRefreshPolicy, PermissionMapping,
     ProcessSpec, ProfileDirEnv, ProviderAdapter, ProviderDescriptor, QuotaProbe,
-    QuotaRefreshPolicy, ReadOnlySupport, ResolvedPermission, SetupProbe, SetupSpec, StartupTimeout,
-    StreamDialect, StructuredProgressSupport, TurnLauncher, TurnOutput, TurnRequest, TurnSpec,
-    TurnTransport, VisualDecisionSupport,
+    QuotaRefreshPolicy, ReadOnlySupport, ResolvedPermission, SetupProbe, SetupSpec, SkillSpec,
+    StartupTimeout, StreamDialect, StructuredProgressSupport, TurnLauncher, TurnOutput,
+    TurnRequest, TurnSpec, TurnTransport, VisualDecisionSupport,
 };
 use crate::session_runner::CliRateLimitWindow;
 use crate::setup_status::{
@@ -101,7 +101,7 @@ impl ProviderAdapter for SyntheticAdapter {
             bot_routing: BotRouting::ResponseTags,
             auto_fallback: false,
             auto_fallback_priority: None,
-            af_coding_delegation: false,
+            af_coding_delegation: true,
             text_only_one_shot: false,
             supports_isolated_bot_resume: false,
             read_only: ReadOnlySupport::Native,
@@ -115,6 +115,11 @@ impl ProviderAdapter for SyntheticAdapter {
             history_hide: false,
             hooks: false,
             skill_switches: false,
+        },
+        unrecorded_worker: false,
+        skills: SkillSpec {
+            project_dir: None,
+            override_store: None,
         },
         cli_update: CliUpdateSpec {
             managed_local_cli: REGISTRATION.managed_local_cli,
@@ -249,6 +254,7 @@ impl ProviderAdapter for SyntheticLocalAdapter {
             },
         },
         capabilities: Capabilities {
+            af_coding_delegation: false,
             usage_mode: LOCAL_REGISTRATION.usage_mode,
             usage_tokens: LOCAL_REGISTRATION.usage_tokens,
             ..WITH_LOGIN.capabilities

@@ -8,6 +8,7 @@ pub mod pricing;
 #[cfg(test)]
 mod tests;
 pub mod transport;
+pub(crate) mod turn;
 pub mod types;
 
 pub use activation::DirectApiRuntimeState;

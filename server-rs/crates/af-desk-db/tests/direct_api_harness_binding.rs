@@ -28,6 +28,10 @@ const LEGACY_HARNESSES: [&str; 10] = [
     "http-media",
 ];
 
+const REGISTRY_MIGRATION: &str = "_bot_binding_harness_registry";
+
+const MALFORMED_HARNESSES: [&str; 5] = ["OpenAI-Responses", "", "-codex", "code x", "codex_2"];
+
 struct TempDir(PathBuf);
 
 impl Drop for TempDir {
@@ -78,12 +82,12 @@ fn insert_binding(conn: &Connection, id: &str, harness: &str) -> rusqlite::Resul
     )
 }
 
-fn copy_migrations_without(skip_suffix: &str, dest: &Path) {
+fn copy_migrations_without(skip_suffixes: &[&str], dest: &Path) {
     let src = af_desk_db::test_support::migrations_dir();
     for entry in fs::read_dir(&src).expect("read migrations") {
         let entry = entry.expect("entry");
         let name = entry.file_name().to_string_lossy().to_string();
-        if name.ends_with(skip_suffix) || !entry.path().is_dir() {
+        if skip_suffixes.iter().any(|suffix| name.ends_with(suffix)) || !entry.path().is_dir() {
             continue;
         }
         let target = dest.join(&name);
@@ -135,7 +139,7 @@ fn write_function_refuses_direct_api_harness_and_writes_no_row() {
 }
 
 #[test]
-fn check_constraint_accepts_thirteen_harness_ids_and_rejects_others() {
+fn check_constraint_checks_only_the_shape_and_the_write_function_checks_the_name() {
     let db =
         DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir())).expect("open db");
     db.with_conn(|conn| {
@@ -143,9 +147,10 @@ fn check_constraint_accepts_thirteen_harness_ids_and_rejects_others() {
             insert_binding(conn, &format!("bind-{harness}"), harness)
                 .unwrap_or_else(|e| panic!("{harness} must satisfy CHECK: {e}"));
         }
-        for rejected in ["opencode", "omp", "pi", "anthropic", "OpenAI-Responses", ""] {
+        let too_long = "a".repeat(64);
+        for rejected in MALFORMED_HARNESSES.into_iter().chain([too_long.as_str()]) {
             let err = insert_binding(conn, "bind-rejected", rejected)
-                .expect_err("harness outside the 13 ids must violate CHECK");
+                .expect_err("a malformed harness name must violate CHECK");
             assert!(
                 err.to_string().contains("provider_bindings_harness_chk"),
                 "{rejected}: {err}"
@@ -154,6 +159,27 @@ fn check_constraint_accepts_thirteen_harness_ids_and_rejects_others() {
         Ok(())
     })
     .expect("with_conn");
+    for unlisted in ["opencode", "omp", "pi", "anthropic", "never-registered"]
+        .into_iter()
+        .chain(MALFORMED_HARNESSES)
+    {
+        let err = db
+            .upsert_provider_binding(
+                "bind-unlisted",
+                &json!({"harness": unlisted, "model": "m", "authMode": "none"}),
+            )
+            .expect_err("a name outside the registry and the fixed lists must be refused");
+        assert!(
+            matches!(
+                err,
+                DbError::InvalidInput {
+                    code: "unsupported_harness",
+                    ..
+                }
+            ),
+            "{unlisted}: {err:?}"
+        );
+    }
     assert_eq!(binding_count(&db), 13);
 }
 
@@ -191,7 +217,7 @@ fn migration_preserves_existing_bindings_references_and_account_links() {
     let root = unique_temp_dir("migration");
     let partial = root.join("partial");
     fs::create_dir_all(&partial).expect("mkdir partial");
-    copy_migrations_without("_direct_api_harness_ids", &partial);
+    copy_migrations_without(&["_direct_api_harness_ids", REGISTRY_MIGRATION], &partial);
     let db_path = root.join("agentflow.db");
 
     {
@@ -276,12 +302,210 @@ fn migration_preserves_existing_bindings_references_and_account_links() {
             insert_binding(conn, &format!("bind-{harness}"), harness)
                 .unwrap_or_else(|e| panic!("{harness} must be accepted after migration: {e}"));
         }
-        let rejected = insert_binding(conn, "bind-opencode", "opencode");
-        assert!(rejected.is_err());
+        for malformed in MALFORMED_HARNESSES {
+            let rejected = insert_binding(conn, "bind-malformed", malformed);
+            assert!(rejected.is_err(), "{malformed}");
+        }
         Ok(())
     })
     .expect("verify");
     db.close().expect("close");
+}
+
+type BindingRow = Vec<Option<String>>;
+
+fn binding_rows(db: &DeskDb) -> Vec<BindingRow> {
+    db.with_conn(|conn| {
+        let mut stmt = conn.prepare(
+            "SELECT binding_id, harness, model, auth_mode, vault_ref, endpoint, adapter, account_id \
+             FROM provider_bindings ORDER BY binding_id",
+        )?;
+        let rows = stmt
+            .query_map([], |r| (0..8).map(|i| r.get(i)).collect())?
+            .collect::<Result<Vec<BindingRow>, _>>()?;
+        Ok(rows)
+    })
+    .expect("read bindings")
+}
+
+fn bot_links(db: &DeskDb) -> (Option<String>, String, i64) {
+    db.with_conn(|conn| {
+        let bound = conn.query_row(
+            "SELECT binding_id FROM bots WHERE bot_id = 'keeper'",
+            [],
+            |r| r.get(0),
+        )?;
+        let step = conn.query_row(
+            "SELECT binding_id FROM bot_route_steps WHERE bot_id = 'keeper'",
+            [],
+            |r| r.get(0),
+        )?;
+        let broken = conn.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| {
+            r.get(0)
+        })?;
+        Ok((bound, step, broken))
+    })
+    .expect("read bot links")
+}
+
+fn old_install_with_every_fixed_name(root: &Path) -> (PathBuf, PathBuf) {
+    let old_migrations = root.join("old-migrations");
+    fs::create_dir_all(&old_migrations).expect("mkdir old migrations");
+    copy_migrations_without(&[REGISTRY_MIGRATION], &old_migrations);
+    let old_path = root.join("old.db");
+    let db = DeskDb::open(&old_path, Some(&old_migrations)).expect("open old install");
+    db.create_bot(&json!({"botId": "keeper", "slug": "keeper", "displayName": "Keeper"}))
+        .expect("create bot");
+    db.with_conn(|conn| {
+        for harness in LEGACY_HARNESSES.iter().chain(DIRECT_HARNESSES.iter()) {
+            insert_binding(conn, &format!("bind-{harness}"), harness)
+                .unwrap_or_else(|e| panic!("seed {harness}: {e}"));
+        }
+        let early = insert_binding(conn, "bind-brand-new", "brand-new")
+            .expect_err("the old install only knows the fixed names");
+        assert!(
+            early.to_string().contains("provider_bindings_harness_chk"),
+            "{early}"
+        );
+        conn.execute(
+            "INSERT INTO provider_accounts (id, provider_kind, label, auth_mode, profile_isolation, vault_secret_ref, created_at, updated_at) \
+             VALUES ('acc-keep', 'codex', 'Keep', 'api_key', 'host_default', 'vault:acc-keep', 't', 't')",
+            [],
+        )?;
+        conn.execute(
+            "UPDATE provider_bindings SET account_id = 'acc-keep', auth_mode = 'vault_ref', \
+             vault_ref = 'vault:keep' WHERE binding_id = 'bind-codex'",
+            [],
+        )?;
+        conn.execute(
+            "UPDATE bots SET binding_id = 'bind-agy' WHERE bot_id = 'keeper'",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO bot_route_steps (bot_id, seq, step_key, slot, binding_id, created_at, updated_at) \
+             VALUES ('keeper', 1, 'draft', 'bot_draft', 'bind-codex', 1, 1)",
+            [],
+        )?;
+        Ok(())
+    })
+    .expect("seed old install");
+    db.close().expect("close old install");
+    (old_path, old_migrations)
+}
+
+#[test]
+fn a_copy_of_an_old_database_keeps_every_binding_and_the_old_copy_still_opens() {
+    let root = unique_temp_dir("registry-upgrade");
+    let (old_path, old_migrations) = old_install_with_every_fixed_name(&root);
+    let copy_path = root.join("copy.db");
+    fs::copy(&old_path, &copy_path).expect("copy old database");
+
+    let old = DeskDb::open(&old_path, Some(&old_migrations)).expect("reopen old install");
+    let rows_before = binding_rows(&old);
+    let links_before = bot_links(&old);
+    old.close().expect("close old install");
+    assert_eq!(rows_before.len(), 13);
+    assert_eq!(
+        links_before,
+        (Some("bind-agy".to_string()), "bind-codex".to_string(), 0)
+    );
+
+    for opened in ["upgrade", "reopen"] {
+        let db = DeskDb::open(
+            &copy_path,
+            Some(&af_desk_db::test_support::migrations_dir()),
+        )
+        .unwrap_or_else(|e| panic!("{opened}: {e:?}"));
+        assert_eq!(binding_rows(&db), rows_before, "{opened}");
+        assert_eq!(bot_links(&db), links_before, "{opened}");
+        db.close().expect("close copy");
+    }
+
+    let upgraded = DeskDb::open(
+        &copy_path,
+        Some(&af_desk_db::test_support::migrations_dir()),
+    )
+    .expect("open upgraded copy");
+    upgraded
+        .with_conn(|conn| {
+            insert_binding(conn, "bind-brand-new", "brand-new")?;
+            Ok(())
+        })
+        .expect("the database accepts a new name without another migration");
+    upgraded.close().expect("close upgraded copy");
+
+    let refused = DeskDb::open(&copy_path, Some(&old_migrations));
+    assert!(
+        matches!(refused, Err(DbError::UnknownMigrations { .. })),
+        "an old build must not open the upgraded copy"
+    );
+    let old = DeskDb::open(&old_path, Some(&old_migrations)).expect("old build opens the old copy");
+    assert_eq!(binding_rows(&old), rows_before);
+    old.close().expect("close old copy");
+}
+
+#[test]
+fn restoring_the_fixed_names_stops_while_a_new_name_is_stored_and_loses_nothing() {
+    let root = unique_temp_dir("registry-rollback");
+    let (db_path, _) = old_install_with_every_fixed_name(&root);
+    let current = af_desk_db::test_support::migrations_dir();
+    let db = DeskDb::open(&db_path, Some(&current)).expect("upgrade");
+    db.with_conn(|conn| {
+        insert_binding(conn, "bind-brand-new", "brand-new")?;
+        Ok(())
+    })
+    .expect("store a new name");
+    let rows_with_new_name = binding_rows(&db);
+    db.close().expect("close upgraded");
+
+    let restoring = root.join("restoring-migrations");
+    fs::create_dir_all(&restoring).expect("mkdir restoring migrations");
+    copy_migrations_without(&[], &restoring);
+    let fixed_names =
+        fs::read_to_string(current.join("20261215090000_direct_api_harness_ids/migration.sql"))
+            .expect("read fixed-name migration");
+    let restore_dir = restoring.join("20991231000000_restore_fixed_harness_names");
+    fs::create_dir_all(&restore_dir).expect("mkdir restore migration");
+    fs::write(
+        restore_dir.join("migration.sql"),
+        format!("-- restore the fixed harness names\n{fixed_names}"),
+    )
+    .expect("write restore migration");
+
+    assert!(
+        DeskDb::open(&db_path, Some(&restoring)).is_err(),
+        "a stored new name must stop the restore"
+    );
+    let db = DeskDb::open(&db_path, Some(&current)).expect("reopen after the stopped restore");
+    assert_eq!(binding_rows(&db), rows_with_new_name);
+    db.with_conn(|conn| {
+        conn.execute(
+            "DELETE FROM provider_bindings WHERE binding_id = 'bind-brand-new'",
+            [],
+        )?;
+        Ok(())
+    })
+    .expect("remove the new name");
+    let rows_without_new_name = binding_rows(&db);
+    let links = bot_links(&db);
+    db.close().expect("close before restore");
+
+    let db = DeskDb::open(&db_path, Some(&restoring)).expect("restore the fixed names");
+    assert_eq!(binding_rows(&db), rows_without_new_name);
+    assert_eq!(bot_links(&db), links);
+    db.with_conn(|conn| {
+        let refused = insert_binding(conn, "bind-brand-new", "brand-new")
+            .expect_err("the fixed list is back");
+        assert!(
+            refused
+                .to_string()
+                .contains("provider_bindings_harness_chk"),
+            "{refused}"
+        );
+        Ok(())
+    })
+    .expect("verify restore");
+    db.close().expect("close restored");
 }
 
 fn stored_account(db: &DeskDb, binding_id: &str) -> Option<String> {
