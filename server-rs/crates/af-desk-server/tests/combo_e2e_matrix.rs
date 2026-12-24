@@ -69,6 +69,9 @@ async fn run_session_turn(
         .await
 }
 
+#[path = "combo_e2e_matrix/live_todo_list.rs"]
+mod live_todo_list;
+
 fn assert_domain_coverage<const K: usize>(
     domain: &str,
     sizes: [usize; K],
@@ -573,6 +576,9 @@ async fn assert_pid_reaped(pid: u32, label: &str) {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
+
+#[path = "combo_e2e_matrix/empty_project.rs"]
+mod empty_project;
 
 struct ChildSandbox {
     root: PathBuf,

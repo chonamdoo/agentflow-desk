@@ -66,6 +66,24 @@ function targetProject(board) {
   );
 }
 
+function merge(project, run) {
+  const pr = required(
+    project.board.prs?.find((row) => row.run === run),
+    "pull request",
+  );
+  const expected = required(flag("--expect"), "--expect");
+  const github = JSON.parse(readFileSync(join(stateRoot, "github-pr.json"), "utf8"));
+  if (github.head !== expected) {
+    process.stderr.write("af: sha_mismatch: the PR head is not the confirmed commit\n");
+    process.exit(2);
+  }
+  if (!github.confirmed) {
+    process.stderr.write("af: merge_unconfirmed: could not confirm the merge\n");
+    process.exit(4);
+  }
+  pr.merged = true;
+}
+
 function registerProject(board, projectPath) {
   const existing = board.projects.find((project) => project.path === projectPath);
   if (existing) return existing;
@@ -340,6 +358,9 @@ function applyCommand(board) {
       break;
     case "resume":
       transition(project, targetRun(project), "live", "IDLE");
+      break;
+    case "merge":
+      merge(project, targetRun(project).run);
       break;
     case "hold":
     case "unhold":
