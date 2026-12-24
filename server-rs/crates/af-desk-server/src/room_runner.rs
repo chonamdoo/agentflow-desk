@@ -24,9 +24,10 @@ use crate::agy_routing::{
 };
 use crate::bot_chat_runner::{
     bot_progress_label, build_bot_identity_prompt, build_deep_drill_pass1_role_prompt,
-    extract_rewritten_prompt, is_deep_drill_bot, is_mention_prefix_boundary, resolve_bot_provider,
-    resolve_bot_provider_target, strip_mention_boundary, strip_prefix_case_insensitive,
-    strip_rewritten_prompt_tags, tool_profile_for_bot,
+    extract_rewritten_prompt, is_deep_drill_bot, is_mention_prefix_boundary,
+    localize_answer_language, resolve_bot_provider, resolve_bot_provider_target,
+    strip_mention_boundary, strip_prefix_case_insensitive, strip_rewritten_prompt_tags,
+    tool_profile_for_bot,
 };
 use crate::chat_attachments::SavedChatAttachment;
 use crate::decision_evidence::{
@@ -47,7 +48,7 @@ use crate::session_runner::{
     resolve_agy_env_for_session,
 };
 
-const ROOM_RESPONSE_GUIDANCE: &str = "Answer in Korean unless the user asks otherwise. Refer to AgentFlow only as AgentFlow. Recommend only AgentFlow's own capabilities (bots, group rooms, workflows, and sessions). Whenever the question involves market trends, competitors, pricing, user reviews, recent news, GitHub issues/PRs, or verifiable external facts and WebSearch/WebFetch tools are available, run WebSearch and WebFetch first and ground every claim in live figures, dates, and source URLs rather than answering from memory; explicitly mark any unverified item. Do not modify files, spawn sub-agents, or request Desktop GUI permissions. Avoid empty filler acknowledgements; contribute concrete evidence, findings, or the single most useful next action from your role.";
+pub(crate) const ROOM_RESPONSE_GUIDANCE: &str = "Answer in Korean unless the user asks otherwise. Refer to AgentFlow only as AgentFlow. Recommend only AgentFlow's own capabilities (bots, group rooms, workflows, and sessions). Whenever the question involves market trends, competitors, pricing, user reviews, recent news, GitHub issues/PRs, or verifiable external facts and WebSearch/WebFetch tools are available, run WebSearch and WebFetch first and ground every claim in live figures, dates, and source URLs rather than answering from memory; explicitly mark any unverified item. Do not modify files, spawn sub-agents, or request Desktop GUI permissions. Avoid empty filler acknowledgements; contribute concrete evidence, findings, or the single most useful next action from your role.";
 const STOP_POLL_INTERVAL: Duration = Duration::from_millis(150);
 const MAX_TRANSCRIPT_MESSAGES: usize = 24;
 const MAX_TRANSCRIPT_BYTES: usize = 16_384;
@@ -3118,6 +3119,7 @@ async fn execute_single_room_bot_cli(
                 mode_contract,
                 tools_guidance: tools_guidance.as_deref(),
             });
+            role_prompt = localize_answer_language(role_prompt, &runtime.data_dir);
             let single_perm = crate::providers::resolve_bot_turn_permission(
                 crate::providers::BotTurnPermissionInput {
                     profile: tool_profile,
@@ -3186,15 +3188,18 @@ async fn execute_single_room_bot_cli(
         }
 
         let role = bot["role"].as_str().unwrap_or("assistant");
-        let identity = build_bot_identity_prompt(&display_name, role);
+        let identity = localize_answer_language(
+            build_bot_identity_prompt(&display_name, role),
+            &runtime.data_dir,
+        );
         let pass1_instructions = instructions
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty());
         let pass1_turn_instructions = TurnInstructions::compose(
-            Some(build_deep_drill_pass1_role_prompt(
-                &identity,
-                pass1_instructions,
+            Some(localize_answer_language(
+                build_deep_drill_pass1_role_prompt(&identity, pass1_instructions),
+                &runtime.data_dir,
             )),
             shared_instructions.clone(),
         );
@@ -3295,8 +3300,13 @@ async fn execute_single_room_bot_cli(
             mode_contract,
             tools_guidance: tools_guidance.as_deref(),
         });
-        let pass2_turn_instructions =
-            TurnInstructions::compose(Some(pass2_role_prompt), shared_instructions);
+        let pass2_turn_instructions = TurnInstructions::compose(
+            Some(localize_answer_language(
+                pass2_role_prompt,
+                &runtime.data_dir,
+            )),
+            shared_instructions,
+        );
         let pass2_prompt_with_budget = append_room_hop_budget_notice(&pass2_prompt, remaining_hops);
         let pass2_label = bot_progress_label(&display_name, "pass2");
         match run_room_cli_pass(
@@ -3817,7 +3827,10 @@ async fn run_room_deep_drill_entry_pass1(
     let extra_readable_dirs = collect_room_extra_readable_dirs(runtime, &snapshot.room_id, &[]);
     let display_name = sanitize_display_name(bot, &bot_id);
     let role = bot["role"].as_str().unwrap_or("assistant");
-    let identity = build_bot_identity_prompt(&display_name, role);
+    let identity = localize_answer_language(
+        build_bot_identity_prompt(&display_name, role),
+        &runtime.data_dir,
+    );
     let shared_instructions = EffectiveInstructions::load_for_bot(
         &runtime.data_dir,
         None,
@@ -3829,9 +3842,9 @@ async fn run_room_deep_drill_entry_pass1(
         .map(str::trim)
         .filter(|s| !s.is_empty());
     let pass1_turn_instructions = TurnInstructions::compose(
-        Some(build_deep_drill_pass1_role_prompt(
-            &identity,
-            pass1_instructions,
+        Some(localize_answer_language(
+            build_deep_drill_pass1_role_prompt(&identity, pass1_instructions),
+            &runtime.data_dir,
         )),
         shared_instructions,
     );
@@ -6176,7 +6189,7 @@ mod tests {
         {
             use std::os::unix::fs::PermissionsExt;
             let script = format!(
-                "#!/bin/sh\nset -eu\nprintf '%s\\n' \"$@\" > \"{}\"\nprintf '%s\\n' '{{\"type\":\"assistant\",\"parent_tool_use_id\":null,\"message\":{{\"id\":\"msg_1\",\"model\":\"claude-sonnet-5-5\",\"content\":[{{\"type\":\"text\",\"text\":\"ok\"}}]}}}}' '{{\"type\":\"result\",\"result\":\"Room review complete\"}}'\n",
+                "#!/bin/sh\nafm=; case \" $* \" in *\" exec \"*\" - \") afm=exec ;; \" -p \"*) afm=p; if [ \"$#\" -gt 1 ]; then case \"$2\" in --*) ;; *) afm= ;; esac; fi; for afa in \"$@\"; do case \"$afa\" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n \"$afm\" ]; then afi=$(/bin/cat); if [ -z \"$afi\" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ \"$afm\" = p ]; then shift; set -- -p \"$afi\" \"$@\"; else afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$afi\"; fi; fi\nset -eu\nprintf '%s\\n' \"$@\" > \"{}\"\nprintf '%s\\n' '{{\"type\":\"assistant\",\"parent_tool_use_id\":null,\"message\":{{\"id\":\"msg_1\",\"model\":\"claude-sonnet-5-5\",\"content\":[{{\"type\":\"text\",\"text\":\"ok\"}}]}}}}' '{{\"type\":\"result\",\"result\":\"Room review complete\"}}'\n",
                 captured_args_path.display()
             );
             std::fs::write(&mock_cli, script).expect("write mock");

@@ -5,7 +5,7 @@ import {
   type PersonalReplyStyle,
   PersonalStyleText,
 } from "@codeden/contracts";
-import { useCallback, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { isPersonalAccessLost } from "@/lib/api/personal-draft-style";
@@ -50,12 +50,15 @@ function PersonalReplySettings({ scope }: { scope: string }) {
     setConfirmed(null);
     setAccessCheck((n) => n + 1);
   }, []);
+  const accountId = confirmed?.owner.accountId;
+  const deviceId = confirmed?.owner.deviceId;
+  const ownerKey = useMemo(() => JSON.stringify([accountId, deviceId]), [accountId, deviceId]);
   return (
     <>
       {view !== null && <PersonalStyleEditor key={`${view}:${accessCheck}`} setOwner={setOwner} />}
       {confirmed && (
         <PersonalConfirmedFeatures
-          key={JSON.stringify([confirmed.owner.accountId, confirmed.owner.deviceId])}
+          key={ownerKey}
           owner={confirmed.owner}
           scope={scope}
           shown={view !== null && confirmed.view === view}

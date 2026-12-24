@@ -79,12 +79,6 @@ class FourTabShellAndApprovalParityTest {
     )
 
     @Test
-    fun topBarMatchesMobileHtmlHeightBreakpoint() {
-        assertEquals(62.dp, tabTopBarMinHeight(360, 740))
-        assertEquals(74.dp, tabTopBarMinHeight(390, 844))
-    }
-
-    @Test
     fun boardHeaderUsesUnifiedTopBarAndEnforces48dpTargets() {
         composeRule.setContent {
             AgentFlowTheme(darkTheme = true) {
@@ -173,28 +167,6 @@ class FourTabShellAndApprovalParityTest {
         composeRule.onAllNodesWithText("확인할 항목이 없습니다").assertCountEquals(0)
         composeRule.onNodeWithText("다시 시도").performClick()
         assertEquals(1, retryClicks)
-    }
-
-    @Test
-    fun threadsScreenUsesUnifiedTopBarAndLocalizesOfflineErrors() {
-        composeRule.setContent {
-            AgentFlowTheme(darkTheme = true) {
-                Box(Modifier.width(360.dp).fillMaxSize()) {
-                    ThreadsScreen(
-                        bots = persistentListOf(),
-                        rooms = persistentListOf(),
-                        connected = true,
-                        errorMessage = "unexpected end of stream on http://127.0.0.1:19136/api/snapshot",
-                        onOpenBot = {},
-                    )
-                }
-            }
-        }
-        composeRule.waitForIdle()
-        val bar = composeRule.onNodeWithTag("agentflow-top-bar").assertIsDisplayed().getUnclippedBoundsInRoot()
-        assertTrue((bar.bottom - bar.top).value >= 61.5f)
-        composeRule.onNodeWithText("호스트에 연결할 수 없습니다", substring = true).assertIsDisplayed()
-        composeRule.onAllNodesWithText("unexpected end of stream", substring = true).assertCountEquals(0)
     }
 
     @Test

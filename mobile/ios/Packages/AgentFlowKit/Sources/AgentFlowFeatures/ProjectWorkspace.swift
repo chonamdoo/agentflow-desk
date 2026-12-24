@@ -25,7 +25,8 @@ extension ProjectSummary {
         func belongs(_ item: ProjectSessionSummary) -> Bool {
             item.projectId == id && item.role == "pm" && !item.isArchived
         }
-        return sessions.first(where: belongs) ?? fallback.flatMap { belongs($0) ? $0 : nil }
+        let newest = sessions.filter(belongs).max { ($0.createdAt ?? "", $0.id) < ($1.createdAt ?? "", $1.id) }
+        return newest ?? fallback.flatMap { belongs($0) ? $0 : nil }
     }
 }
 

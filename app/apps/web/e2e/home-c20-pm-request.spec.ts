@@ -133,6 +133,7 @@ test.describe("C20 Home PM direct request provenance, isolation, sync, and guard
     expect(setupRes.ok(), await setupRes.text()).toBe(true);
 
     await page.goto(server.launchUrl, { waitUntil: "domcontentloaded" });
+    await page.goto(`${server.url}/home`, { waitUntil: "domcontentloaded" });
     await expect(page.getByTestId("orchestrator-readonly-badge")).toBeVisible();
     await expect(page.getByTestId("home-starter-writing")).toBeVisible();
 
@@ -355,7 +356,7 @@ test.describe("C20 Home PM direct request provenance, isolation, sync, and guard
     });
     try {
       const roPage = await readonlyContext.newPage();
-      await roPage.goto(`http://${readonlySession.boundHost}/`, {
+      await roPage.goto(`http://${readonlySession.boundHost}/home`, {
         waitUntil: "domcontentloaded",
       });
       await expect(roPage.getByTestId("home-starter-writing")).toBeVisible();
@@ -410,7 +411,7 @@ test.describe("C20 Home PM direct request provenance, isolation, sync, and guard
 
     expect(await fetchSessionTurnTexts(server, receiptA.sessionId)).toEqual([sameQuestion]);
 
-    await page.goto(`${new URL(server.launchUrl).origin}/`, { waitUntil: "domcontentloaded" });
+    await page.goto(`${new URL(server.launchUrl).origin}/home`, { waitUntil: "domcontentloaded" });
     const homeSelect = page.getByTestId("home-project-target-select");
     await expect(homeSelect).toBeVisible();
     await expect(homeSelect).toHaveValue(projectB.id);
@@ -569,6 +570,7 @@ test.describe("Home ambiguous_project_target server A2UI choice_list E2E (#2244)
       });
 
       await page.goto(isolatedServer.launchUrl, { waitUntil: "domcontentloaded" });
+      await page.goto(`${isolatedServer.url}/home`, { waitUntil: "domcontentloaded" });
       const box = page.locator("textarea").first();
       await expect(box).toBeVisible();
       await expect(box).toBeEnabled();
