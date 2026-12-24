@@ -27,7 +27,7 @@ use crate::routes_batch3::Batch3Context;
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 use crate::ssh_attach::SshAttachManager;
 
-const LOCAL: &str = "desktop_owner:local-human";
+pub const LOCAL: &str = "desktop_owner:local-human";
 
 #[derive(Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -101,8 +101,8 @@ pub(crate) struct PersonalAccess {
     listeners: Mutex<Vec<Listener>>,
     binding: Mutex<Option<String>>,
     feature: Mutex<Option<Uuid>>,
-    enabled: AtomicBool,
-    release: ReleaseGate,
+    pub enabled: AtomicBool,
+    pub release: ReleaseGate,
 }
 
 #[derive(Clone, Copy)]
@@ -116,8 +116,8 @@ pub struct PersonalAssistGrant {
     binding: String,
     feature: Uuid,
     connection: Option<PersonalConnection>,
-    b2: Arc<Batch2State>,
-    db: Arc<DeskDb>,
+    pub b2: Arc<Batch2State>,
+    pub db: Arc<DeskDb>,
 }
 
 tokio::task_local! {

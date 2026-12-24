@@ -1,6 +1,8 @@
 mod af_factory;
+mod bot_backups_onboarding;
 mod core;
 mod incidents;
+mod personal_access;
 mod providers;
 mod routes3;
 mod session_pr_feedback;
