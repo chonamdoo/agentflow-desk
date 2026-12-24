@@ -102,6 +102,8 @@ sh experiments/desk-gpui/scripts/bundle-macos-app.sh
 open experiments/desk-gpui/dist/AgentFlow.app
 ```
 
+웹 개발 서버(`pnpm -C app dev`)를 쓸 때는 따로 띄우는 `af-desk-server`에 `--allowed-origin http://localhost:5173`을 더해야 실시간 연결(`/ws`)이 됩니다.
+
 주요 테스트와 린트 명령은 다음과 같습니다.
 
 ```sh
