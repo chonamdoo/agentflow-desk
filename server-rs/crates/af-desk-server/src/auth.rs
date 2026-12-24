@@ -1039,7 +1039,7 @@ pub fn is_ssh_attach_denied_path(method: &Method, path: &str) -> bool {
         || matches_path_prefix(path, "/api/network/devices")
 }
 
-fn is_cds_denied_path(method: &Method, path: &str, scope: &str) -> bool {
+pub fn is_cds_denied_path(method: &Method, path: &str, scope: &str) -> bool {
     let is_read = *method == Method::GET || *method == Method::HEAD;
     if scope == "qa:node" {
         let allowed =
@@ -1283,6 +1283,13 @@ pub(crate) fn trim_http_header_bytes(bytes: &[u8]) -> &[u8] {
         .rposition(|b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
         .map_or(start, |idx| idx + 1);
     &bytes[start..end]
+}
+
+pub(crate) fn presented_bearer(parts: &Parts) -> Option<String> {
+    match extract_bearer_header(parts, false) {
+        BearerHeader::Present(bearer) => bearer,
+        BearerHeader::Absent => None,
+    }
 }
 
 fn extract_bearer_header(parts: &Parts, is_ws_upgrade: bool) -> BearerHeader {

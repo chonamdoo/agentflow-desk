@@ -50,10 +50,11 @@ static AF_INBOX_VERSION: OnceLock<AfInboxVersion> = OnceLock::new();
 pub fn versioned_af_inbox_with_dir(
     data_dir: Option<&Path>,
     supervisor: Option<&AfAttachSupervisor>,
+    pr_notices: &watch::Receiver<Vec<InboxItemRecord>>,
 ) -> (Vec<InboxItemRecord>, Value) {
     AF_INBOX_VERSION
         .get_or_init(AfInboxVersion::new)
-        .versioned(|| computed_af_inbox_with_dir(data_dir, supervisor))
+        .versioned(|| computed_af_inbox_with_dir(data_dir, supervisor, pr_notices))
 }
 
 pub fn is_af_inbox_id(id: &str) -> bool {
@@ -496,8 +497,9 @@ fn computed_board_inbox(data_dir: &Path) -> Vec<InboxItemRecord> {
 pub fn computed_af_inbox_with_dir(
     data_dir: Option<&Path>,
     supervisor: Option<&AfAttachSupervisor>,
+    pr_notices: &watch::Receiver<Vec<InboxItemRecord>>,
 ) -> Vec<InboxItemRecord> {
-    let mut items = Vec::new();
+    let mut items = pr_notices.borrow().clone();
     if let Some(dir) = data_dir {
         items.extend(computed_board_inbox(dir));
     }
@@ -518,13 +520,19 @@ pub fn computed_af_inbox_with_dir(
 pub struct AfAttachRead {
     supervisor: Option<Arc<AfAttachSupervisor>>,
     data_dir: Option<PathBuf>,
+    pr_notices: watch::Receiver<Vec<InboxItemRecord>>,
 }
 
 impl AfAttachRead {
-    pub fn new(supervisor: Option<Arc<AfAttachSupervisor>>, data_dir: Option<PathBuf>) -> Self {
+    pub fn new(
+        supervisor: Option<Arc<AfAttachSupervisor>>,
+        data_dir: Option<PathBuf>,
+        pr_notices: watch::Receiver<Vec<InboxItemRecord>>,
+    ) -> Self {
         Self {
             supervisor,
             data_dir,
+            pr_notices,
         }
     }
 }
@@ -535,14 +543,22 @@ impl AfAttachReadView for AfAttachRead {
     }
 
     fn computed_inbox(&self, project_id: Option<&str>) -> Vec<InboxItemRecord> {
-        computed_af_inbox_with_dir(self.data_dir.as_deref(), self.supervisor.as_deref())
-            .into_iter()
-            .filter(|item| project_id.is_none_or(|pid| item.project_id.as_deref() == Some(pid)))
-            .collect()
+        computed_af_inbox_with_dir(
+            self.data_dir.as_deref(),
+            self.supervisor.as_deref(),
+            &self.pr_notices,
+        )
+        .into_iter()
+        .filter(|item| project_id.is_none_or(|pid| item.project_id.as_deref() == Some(pid)))
+        .collect()
     }
 
     fn versioned_inbox(&self) -> (Vec<InboxItemRecord>, Value) {
-        versioned_af_inbox_with_dir(self.data_dir.as_deref(), self.supervisor.as_deref())
+        versioned_af_inbox_with_dir(
+            self.data_dir.as_deref(),
+            self.supervisor.as_deref(),
+            &self.pr_notices,
+        )
     }
 }
 
@@ -551,6 +567,7 @@ pub fn spawn_af_inbox_broadcaster(
     data_dir: PathBuf,
     db: Arc<DeskDb>,
     realtime: Arc<Batch4State>,
+    mut pr_notices: watch::Receiver<Vec<InboxItemRecord>>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     let mut changes = supervisor.subscribe_changes();
@@ -564,6 +581,11 @@ pub fn spawn_af_inbox_broadcaster(
                         break;
                     }
                 }
+                noticed = pr_notices.changed() => {
+                    if noticed.is_err() {
+                        break;
+                    }
+                }
                 _ = shutdown_rx.wait_for(|v| *v) => break,
             }
             let Some(supervisor) = weak.upgrade() else {
@@ -572,6 +594,7 @@ pub fn spawn_af_inbox_broadcaster(
             let peek = serde_json::to_value(computed_af_inbox_with_dir(
                 Some(&data_dir),
                 Some(&supervisor),
+                &pr_notices,
             ))
             .unwrap_or(Value::Null);
             drop(supervisor);
@@ -600,7 +623,7 @@ pub fn spawn_af_inbox_broadcaster(
                 break;
             };
             let (computed, version) =
-                versioned_af_inbox_with_dir(Some(&data_dir), Some(&supervisor));
+                versioned_af_inbox_with_dir(Some(&data_dir), Some(&supervisor), &pr_notices);
             drop(supervisor);
             last_sent = serde_json::to_value(&computed).unwrap_or(Value::Null);
             items.extend(computed);

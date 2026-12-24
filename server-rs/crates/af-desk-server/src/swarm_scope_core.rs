@@ -3,14 +3,22 @@ use std::fs;
 use std::io::Read as _;
 use std::path::Path;
 use std::process::Stdio;
+use std::sync::LazyLock;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::providers::{ProviderDescriptor, registered_descriptors};
+
 /// Top-level repository directories permanently blocked from swarm slice ownership.
-pub const PROTECTED_ROOT_DIRS: [&str; 5] = [".git", ".agent-flow", ".claude", ".codex", ".gemini"];
+pub static PROTECTED_ROOT_DIRS: LazyLock<Vec<&'static str>> = LazyLock::new(|| {
+    [".git", ".agent-flow"]
+        .into_iter()
+        .chain(registered_descriptors().flat_map(ProviderDescriptor::settings_dirs))
+        .collect()
+});
 
 /// Recommended default board-wide frozen paths (monorepo lockfiles, migrations, generated outputs, contracts).
 pub const DEFAULT_FROZEN_PATHS: [&str; 9] = [
@@ -564,7 +572,7 @@ pub fn find_protected_root_hit(pattern_or_path: &str) -> Option<&'static str> {
         .collect();
     let first = *parts.first()?;
 
-    for &protected in &PROTECTED_ROOT_DIRS {
+    for &protected in PROTECTED_ROOT_DIRS.iter() {
         if parts.iter().any(|seg| seg.eq_ignore_ascii_case(protected)) {
             return Some(protected);
         }
@@ -1022,7 +1030,7 @@ fn parse_porcelain_v1_z(bytes: &[u8]) -> BTreeSet<String> {
 
 fn protected_non_git_pathspecs() -> Vec<String> {
     let mut specs = Vec::new();
-    for &dir in &PROTECTED_ROOT_DIRS {
+    for &dir in PROTECTED_ROOT_DIRS.iter() {
         if dir == ".git" {
             continue;
         }
@@ -1602,6 +1610,45 @@ mod tests {
 
         assert!(validate_scope_pattern("crates/a/**", &frozen, &tracked).is_ok());
         assert!(validate_scope_pattern("crates/*/src/lib.rs", &frozen, &tracked).is_ok());
+    }
+
+    #[test]
+    fn every_provider_settings_dir_is_protected_and_lookalikes_stay_allowed() {
+        use crate::lsp_manager::path_guard::{
+            has_protected_pattern_segment, has_protected_segment,
+        };
+        for descriptor in registered_descriptors() {
+            for dir in descriptor.settings_dirs() {
+                for bad in [
+                    dir.to_string(),
+                    format!("{dir}/settings.json"),
+                    format!("{}/settings.json", dir.to_ascii_uppercase()),
+                    format!("sub/{dir}/**"),
+                    format!("**/{dir}*/**"),
+                ] {
+                    assert_eq!(
+                        validate_scope_pattern(&bad, &[], &[]),
+                        Err(ScopeRejectReason::ProtectedPath {
+                            pattern: bad.clone(),
+                            protected: dir.to_string(),
+                        }),
+                        "{}",
+                        descriptor.id
+                    );
+                }
+                let lookalike = format!("crates/{}/src/lib.rs", dir.trim_start_matches('.'));
+                assert!(has_protected_segment(Path::new(&format!("sub/{dir}/x"))));
+                assert!(has_protected_pattern_segment(&format!("**/{dir}*/x")));
+                assert!(!has_protected_segment(Path::new(&lookalike)));
+                assert!(!has_protected_pattern_segment(&lookalike));
+                assert_eq!(
+                    validate_scope_pattern(&lookalike, &[], &[]),
+                    Ok(lookalike.clone()),
+                    "{}",
+                    descriptor.id
+                );
+            }
+        }
     }
 
     #[test]

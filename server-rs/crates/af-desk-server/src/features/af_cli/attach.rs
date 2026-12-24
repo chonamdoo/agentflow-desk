@@ -395,6 +395,8 @@ pub fn build_headless_worker_argv_with_policy(
             provider_args.splice(exec_pos..exec_pos, exec_args.iter().cloned());
         }
         SupportedProvider::Agy => return Err("unsupported"),
+        #[cfg(feature = "synthetic-provider")]
+        _ => return Err("unsupported"),
     }
     let mut full = Vec::with_capacity(1 + provider_args.len());
     full.push(provider_bin.display().to_string());
