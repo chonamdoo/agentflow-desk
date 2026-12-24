@@ -1049,8 +1049,8 @@ test.describe("Task detail reopen & large Issues/PRs navigation (#1191)", () => 
       })
       .toEqual({ tab: "work", archived: null });
 
-    await page.getByTestId("sidebar-home").click();
-    await expect(page).toHaveURL(new RegExp(`^${origin}/?$`));
+    await page.getByTestId("sidebar-inbox").click();
+    await expect(page).toHaveURL(new RegExp(`^${origin}/inbox$`));
 
     await page.goBack();
     await expect(page.getByTestId("project-work-view")).toBeVisible({ timeout: 15_000 });
