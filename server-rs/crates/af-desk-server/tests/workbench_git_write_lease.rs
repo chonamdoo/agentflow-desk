@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 use std::fs;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -32,8 +32,7 @@ fn unique_temp_dir(label: &str) -> PathBuf {
 }
 
 fn write_executable(path: &Path, body: &str) {
-    fs::write(path, body).expect("write executable");
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod executable");
+    af_desk_server::test_support::write_fake_cli(path, body);
 }
 
 fn run_git_sync(dir: &Path, args: &[&str]) {

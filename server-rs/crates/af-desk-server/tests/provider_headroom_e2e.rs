@@ -3,7 +3,6 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -133,8 +132,7 @@ fn ts_offset(secs: i64) -> String {
 }
 
 fn write_fake_cli(path: &Path, script: &str) {
-    fs::write(path, script).expect("write fake cli");
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod fake cli");
+    af_desk_server::test_support::write_fake_cli(path, script);
 }
 
 fn verified_probe(

@@ -2,7 +2,6 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -56,10 +55,7 @@ fn build_pcm16_wav(sample_rate: u32, channels: u16, sample_count: usize) -> Vec<
 }
 
 fn write_exec_script(path: &Path, body: &str) {
-    fs::write(path, body.as_bytes()).expect("write script");
-    let mut perms = fs::metadata(path).expect("meta").permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(path, perms).expect("chmod");
+    af_desk_server::test_support::write_fake_cli(path, body);
 }
 
 struct VoiceFixture {

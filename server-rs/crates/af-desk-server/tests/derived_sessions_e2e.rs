@@ -162,8 +162,7 @@ esac
 printf '{{"type":"result","result":"%s","session_id":"claude-s-1","usage":{{"input_tokens":250,"output_tokens":60}}}}\n' "$reply"
 "#
         );
-        fs::write(&bin_path, script).expect("write fake cli");
-        fs::set_permissions(&bin_path, fs::Permissions::from_mode(0o755)).expect("chmod cli");
+        af_desk_server::test_support::write_fake_cli(&bin_path, &script);
     }
 
     fn server(&self) -> &RunningServer {
@@ -1539,8 +1538,7 @@ fi
 printf '{{"type":"result","result":"AGY_C56_OK"}}\n'
 "#
     );
-    fs::write(&bin_path, script).expect("write fake agy");
-    fs::set_permissions(&bin_path, fs::Permissions::from_mode(0o755)).expect("chmod fake agy");
+    af_desk_server::test_support::write_fake_cli(&bin_path, &script);
 }
 
 #[tokio::test]
@@ -2097,8 +2095,7 @@ case "$cmd" in
 esac
 "#
     );
-    fs::write(&fake_af, script).expect("write fake af");
-    fs::set_permissions(&fake_af, fs::Permissions::from_mode(0o755)).expect("chmod fake af");
+    af_desk_server::test_support::write_fake_cli(&fake_af, &script);
     fs::write(
         harness.data_dir.join("tools.lock.json"),
         serde_json::to_vec_pretty(&json!({ "schema": 1, "af": { "path": fake_af } }))

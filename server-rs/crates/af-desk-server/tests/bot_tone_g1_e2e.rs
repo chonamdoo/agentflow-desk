@@ -1,7 +1,6 @@
 #![forbid(unsafe_code)]
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -17,7 +16,7 @@ use tokio::net::TcpStream;
 const TOKEN: &str = "tone-g1-test-token-0123456789abcdef";
 
 fn write_fake_provider(path: &Path) {
-    fs::write(
+    af_desk_server::test_support::write_fake_cli(
         path,
         r#"#!/bin/sh
 if [ -p /dev/stdin ]; then case " $* " in *--input-format*) ;; " -p "*) shift; set -- -p "$(cat)" "$@" ;; *" exec "*" - ") afn=$#; for afa in "$@"; do shift; afn=$((afn - 1)); [ "$afn" -eq 0 ] || set -- "$@" "$afa"; done; set -- "$@" "$(cat)" ;; esac; fi
@@ -32,11 +31,7 @@ printf '%s\n' "$count" > "$root/count"
 printf '%s\n' "$@" > "$root/call-$count.argv"
 printf '%s\n' '{"type":"result","subtype":"success","result":"응답 완료"}'
 "#,
-    )
-    .expect("write fake provider");
-    let mut perms = fs::metadata(path).expect("stat").permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(path, perms).expect("chmod");
+    );
 }
 
 struct Fixture {

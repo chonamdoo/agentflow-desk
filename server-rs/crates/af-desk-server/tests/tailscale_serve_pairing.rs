@@ -64,10 +64,7 @@ fn test_config(data_dir: &Path, lock_dir: &Path) -> Config {
 }
 
 fn write_executable_script(path: &Path, script: &str) {
-    fs::write(path, script).expect("write stub script");
-    let mut perms = fs::metadata(path).expect("stat").permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(path, perms).expect("chmod");
+    af_desk_server::test_support::write_fake_cli(path, script);
 }
 
 fn write_stub_tailscale(

@@ -2640,14 +2640,7 @@ mod tests {
     }
 
     fn write_test_script(path: &Path, script: &str) {
-        fs::write(path, script).expect("write test script");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mut perms = fs::metadata(path).expect("stat script").permissions();
-            perms.set_mode(0o755);
-            fs::set_permissions(path, perms).expect("chmod script");
-        }
+        crate::test_support::write_fake_cli(path, script);
     }
 
     fn reserve_loopback_sockets() -> (tokio::net::TcpSocket, tokio::net::TcpSocket, u16) {

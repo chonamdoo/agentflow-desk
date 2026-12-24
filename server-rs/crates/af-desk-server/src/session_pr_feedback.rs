@@ -3256,15 +3256,13 @@ mod tests {
     }
 
     fn install_fake_claude_cli(root: &Path, state: &Batch3State) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
         let bin_dir = root.join("bin");
         let home_dir = root.join("home");
         fs::create_dir_all(&bin_dir).expect("bin dir");
         fs::create_dir_all(&home_dir).expect("home dir");
         let cli_path = bin_dir.join("claude");
         let script = "#!/bin/sh\nprintf '{\"type\":\"result\",\"result\":\"ok\",\"session_id\":\"fake-s-1\",\"usage\":{\"input_tokens\":10,\"output_tokens\":5}}\\n'\n";
-        fs::write(&cli_path, script).expect("write fake claude");
-        fs::set_permissions(&cli_path, fs::Permissions::from_mode(0o755)).expect("chmod");
+        crate::test_support::write_fake_cli(&cli_path, script);
         let mut child_env = BTreeMap::new();
         child_env.insert("PATH".to_string(), bin_dir.display().to_string());
         child_env.insert("HOME".to_string(), home_dir.display().to_string());

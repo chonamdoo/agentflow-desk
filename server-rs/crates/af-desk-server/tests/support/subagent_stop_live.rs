@@ -1,5 +1,4 @@
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -283,8 +282,7 @@ async fn connect_ws(
 }
 
 fn write_executable(path: &Path, body: &str) {
-    fs::write(path, body).expect("write script");
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).expect("chmod script");
+    af_desk_server::test_support::write_fake_cli(path, body);
 }
 
 async fn create_claude_session(server: &IsolatedServer, autonomy: &str, text: &str) -> String {

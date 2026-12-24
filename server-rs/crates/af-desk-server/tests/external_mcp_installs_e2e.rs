@@ -154,12 +154,7 @@ impl TestServer {
 
 fn write_executable_script(dir: &Path, name: &str, body: &str) -> PathBuf {
     let path = dir.join(name);
-    fs::write(&path, body).expect("write script");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod 755");
-    }
+    af_desk_server::test_support::write_fake_cli(&path, body);
     path
 }
 
@@ -1626,8 +1621,7 @@ mod c30_per_bot_mcp {
     }
 
     fn write_executable(path: &Path, body: &str) {
-        fs::write(path, body).expect("write script");
-        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod script");
+        af_desk_server::test_support::write_fake_cli(path, body);
     }
 
     fn write_toggleable_stdio_mcp(dir: &Path, name: &str, fail_flag: &Path) -> PathBuf {

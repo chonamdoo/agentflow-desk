@@ -1360,7 +1360,6 @@ mod broken_tests;
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::PermissionsExt;
     use std::sync::Arc;
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -1378,8 +1377,7 @@ mod tests {
 
     fn write_fake_bin(dir: &Path, name: &str, script: &str) {
         let path = dir.join(name);
-        fs::write(&path, script).expect("write script");
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod");
+        crate::test_support::write_fake_cli(&path, script);
     }
 
     #[test]

@@ -50,8 +50,7 @@ impl Drop for TempTestDir {
 }
 
 fn write_executable_script(path: &Path, body: &str) {
-    fs::write(path, body).expect("write script");
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod script");
+    crate::test_support::write_fake_cli(path, body);
 }
 
 fn install_fake_af(root: &Path, home_dir: &Path, script_body: &str) -> PathBuf {

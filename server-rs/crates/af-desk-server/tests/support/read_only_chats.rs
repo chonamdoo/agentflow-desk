@@ -1,5 +1,3 @@
-use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::time::Duration;
 
 use af_desk_db::write_sessions::SessionPolicyMetaPatch;
@@ -85,8 +83,7 @@ printf '{"type":"result","subtype":"success","result":"permission:%s","session_i
 impl DerivedHarness {
     fn install_cli_that_answers_with_its_permission(&self, provider: SupportedProvider) {
         let cli = self.bin_dir.join(provider.descriptor().binary_name);
-        fs::write(&cli, CLI_THAT_ANSWERS_WITH_ITS_PERMISSION).expect("write fake cli");
-        fs::set_permissions(&cli, fs::Permissions::from_mode(0o755)).expect("chmod fake cli");
+        af_desk_server::test_support::write_fake_cli(&cli, CLI_THAT_ANSWERS_WITH_ITS_PERMISSION);
     }
 
     async fn pair_phone(&self) -> String {

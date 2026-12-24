@@ -38,13 +38,10 @@ fn migrations_dir() -> PathBuf {
 
 #[cfg(unix)]
 fn write_fake_cli(path: &Path, script: &str) {
-    use std::os::unix::fs::PermissionsExt;
-
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).expect("create parent dirs");
     }
-    fs::write(path, script).expect("write fake cli");
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod fake cli");
+    af_desk_server::test_support::write_fake_cli(path, script);
 }
 
 async fn spawn_test_server(root: &Path, fake_cli: Option<PathBuf>) -> RunningServer {

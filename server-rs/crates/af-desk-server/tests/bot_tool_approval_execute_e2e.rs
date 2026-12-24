@@ -99,8 +99,7 @@ impl Drop for Fixture {
 }
 
 fn write_executable(path: &Path, content: &str) {
-    fs::write(path, content).unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    af_desk_server::test_support::write_fake_cli(path, content);
 }
 
 async fn request(

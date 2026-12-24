@@ -177,14 +177,7 @@ async fn fetch_raw(port: u16, token: &str, path: &str) -> (StatusCode, Vec<u8>) 
 }
 
 fn write_executable(path: &Path, body: &str) {
-    fs::write(path, body).expect("write script");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = fs::metadata(path).expect("meta").permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(path, perms).expect("chmod");
-    }
+    af_desk_server::test_support::write_fake_cli(path, body);
 }
 
 fn spawn_mock_image_http_server(expected_auth_header: &'static str) -> String {

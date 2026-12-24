@@ -2,7 +2,7 @@
 #![cfg(unix)]
 
 use std::fs;
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -375,8 +375,7 @@ esac
         log = log.display(),
         root = root.display(),
     );
-    fs::write(&bin, script).expect("fake af");
-    fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).expect("chmod fake af");
+    af_desk_server::test_support::write_fake_cli(&bin, &script);
     fs::write(
         data_dir.join("tools.lock.json"),
         json!({ "schema": 1, "af": { "path": bin } }).to_string(),

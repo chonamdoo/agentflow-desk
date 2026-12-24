@@ -51,13 +51,7 @@ fn write_fake_claude_sentinel(bin_dir: &Path, log_path: &Path) {
     let script_path = bin_dir.join("claude");
     let escaped_log = log_path.display().to_string().replace('\'', "'\\''");
     let script = format!("#!/bin/sh\nprintf 'invoked\\n' >> '{escaped_log}'\nexit 1\n");
-    fs::write(&script_path, script).expect("write fake claude");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755))
-            .expect("chmod fake claude");
-    }
+    af_desk_server::test_support::write_fake_cli(&script_path, &script);
 }
 
 fn count_sentinel_invocations(log_path: &Path) -> usize {

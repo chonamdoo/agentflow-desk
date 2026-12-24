@@ -41,8 +41,7 @@ fn migrations_dir() -> PathBuf {
 }
 
 fn write_executable(path: &Path, content: &str) {
-    fs::write(path, content).expect("write executable script");
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod executable");
+    af_desk_server::test_support::write_fake_cli(path, content);
 }
 
 impl ChildServerFixture {

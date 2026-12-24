@@ -134,12 +134,7 @@ impl TestServer {
 
 fn write_fake_stdio_mcp_script(dir: &Path, name: &str, body: &str) -> PathBuf {
     let path = dir.join(name);
-    fs::write(&path, body).expect("write script");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod 755");
-    }
+    af_desk_server::test_support::write_fake_cli(&path, body);
     path
 }
 

@@ -2948,12 +2948,7 @@ mod tests {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).expect("mkdir");
         }
-        fs::write(path, content).expect("write script");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod");
-        }
+        crate::test_support::write_fake_cli(path, content);
     }
 
     #[test]

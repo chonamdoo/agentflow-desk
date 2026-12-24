@@ -182,8 +182,7 @@ printf '{{"schema":"af-board/1","project":{{"id":"%s"}},"runs":[{{"run":"{AF_RUN
             watch_marker = root.join("watch-seen").display(),
             desired = self.board_desired
         );
-        fs::write(&path, script).expect("write fake af");
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod");
+        af_desk_server::test_support::write_fake_cli(&path, &script);
         fs::write(
             root.join("data").join("tools.lock.json"),
             serde_json::to_string_pretty(&json!({

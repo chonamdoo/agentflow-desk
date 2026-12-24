@@ -168,8 +168,7 @@ impl TestFixture {
         let af_bin = self
             .root
             .join(format!("fake-af-{}.sh", uuid::Uuid::new_v4()));
-        fs::write(&af_bin, script_body).expect("write fake af");
-        fs::set_permissions(&af_bin, fs::Permissions::from_mode(0o755)).expect("chmod fake af");
+        af_desk_server::test_support::write_fake_cli(&af_bin, script_body);
         let lock_payload = json!({
             "schema": 1,
             "af": {
@@ -292,8 +291,7 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":10,"output_tok
 "#,
         log = args_log.display()
     );
-    fs::write(script_path, body).expect("write fake provider");
-    fs::set_permissions(script_path, fs::Permissions::from_mode(0o755)).expect("chmod provider");
+    af_desk_server::test_support::write_fake_cli(script_path, &body);
 }
 
 const FAKE_HEAD_SHA: &str = "cb98b60d3e83165203ce66ab856d97a4c275c030";
@@ -2153,8 +2151,7 @@ impl SubmitRig {
     fn install_fake_af(&self) {
         let body = fake_af_script(&self.root, &self.cmd_log, &self.start_log);
         let af_bin = self.root.join(format!("fake-af-{}.sh", Uuid::new_v4()));
-        fs::write(&af_bin, body).expect("write fake af");
-        fs::set_permissions(&af_bin, fs::Permissions::from_mode(0o755)).expect("chmod fake af");
+        af_desk_server::test_support::write_fake_cli(&af_bin, &body);
         fs::write(
             self.data_dir.join("tools.lock.json"),
             json!({ "schema": 1, "af": { "path": af_bin.display().to_string() } }).to_string(),
