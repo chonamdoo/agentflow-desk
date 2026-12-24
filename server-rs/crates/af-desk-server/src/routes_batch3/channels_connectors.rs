@@ -26,6 +26,7 @@ use crate::routes_batch3::connectors_runtime::{
 use crate::routes_wave0::json_response_opts;
 use crate::send_execute;
 use crate::vault::{PersistenceMode, ServerVault};
+use crate::workflow_runtime::telegram_receive;
 
 const PAIRING_CODE_ALPHABET: &[u8; 32] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 const CHANNEL_TOKEN_PREFIX: &str = "cdc_";
@@ -90,6 +91,7 @@ fn build_messenger_adapter_status(
     provider: &str,
     rec: Option<&ConnectorRuntimeRecord>,
     vault: &ServerVault,
+    receiving: bool,
 ) -> Value {
     let webhook_path = format!("/api/channels/connectors/{provider}/webhook");
     let Some(rec) = rec else {
@@ -141,7 +143,10 @@ fn build_messenger_adapter_status(
             Value::String(CHANNEL_WEBHOOK_TIMESTAMP_HEADER.to_string()),
         );
         obj.insert("signatureVerified".to_string(), Value::Bool(false));
-        obj.insert("pollingActive".to_string(), Value::Bool(false));
+        obj.insert(
+            "pollingActive".to_string(),
+            Value::Bool(receiving && configured && rec.receives_on_its_own()),
+        );
     }
     status
 }
@@ -149,12 +154,13 @@ fn build_messenger_adapter_status(
 fn build_channel_connectors_list(
     list: &[ConnectorRuntimeRecord],
     vault: &ServerVault,
+    receiving: bool,
 ) -> Vec<Value> {
     MESSENGER_PROVIDERS
         .iter()
         .map(|provider| {
             let rec = select_messenger_record(list, vault, provider);
-            build_messenger_adapter_status(provider, rec, vault)
+            build_messenger_adapter_status(provider, rec, vault, receiving)
         })
         .collect()
 }
@@ -635,7 +641,11 @@ async fn handle_channels(
             .await;
             return Some(match res {
                 Ok(list) => {
-                    let adapters = build_channel_connectors_list(&list, &vault);
+                    let adapters = build_channel_connectors_list(
+                        &list,
+                        &vault,
+                        telegram_receive::is_on(ctx.state),
+                    );
                     json_response_opts(
                         StatusCode::OK,
                         &json!({ "connectors": adapters, "recentEvents": [] }),
@@ -1044,7 +1054,7 @@ async fn handle_channels(
                     Err((st, code, msg)) => return Some(ctx.err(st, code, &msg)),
                 };
                 let Some(target_id) = target_id else {
-                    let adapter = build_messenger_adapter_status(&provider, None, &vault);
+                    let adapter = build_messenger_adapter_status(&provider, None, &vault, false);
                     return Some(json_response_opts(
                         StatusCode::OK,
                         &json!({ "ok": false, "connector": adapter }),
@@ -1107,7 +1117,12 @@ async fn handle_channels(
                     Err(err) => return Some(db_error_response(err, &b1)),
                 };
                 let rec = select_messenger_record(&remaining, &vault, &provider);
-                let adapter = build_messenger_adapter_status(&provider, rec, &vault);
+                let adapter = build_messenger_adapter_status(
+                    &provider,
+                    rec,
+                    &vault,
+                    telegram_receive::is_on(ctx.state),
+                );
                 return Some(json_response_opts(
                     StatusCode::OK,
                     &json!({ "ok": deleted, "connector": adapter }),
@@ -1289,8 +1304,14 @@ async fn upsert_connector_with_vault(
             if drops_secrets {
                 delete_connector_secrets(&vault, &resolved_id);
             }
+            ctx.state.telegram_receive_notify.notify_one();
             let status_json = match channel_provider {
-                Some(provider) => build_messenger_adapter_status(provider, Some(&rec), &vault),
+                Some(provider) => build_messenger_adapter_status(
+                    provider,
+                    Some(&rec),
+                    &vault,
+                    telegram_receive::is_on(ctx.state),
+                ),
                 None => hydrate_connector_status(&vault, &rec),
             };
             let mut envelope = json!({
@@ -1466,6 +1487,7 @@ async fn handle_connectors(
             .await;
             return Some(match res {
                 Ok(v) => {
+                    ctx.state.telegram_receive_notify.notify_one();
                     let mut resp = v.clone();
                     if let Some(obj) = resp.as_object_mut() {
                         obj.insert("binding".to_string(), v);
@@ -1704,7 +1726,7 @@ mod tests {
     #[test]
     fn channel_connectors_list_always_emits_four_honest_messenger_adapters() {
         let vault = ServerVault::new_for_runtime(None);
-        let adapters = build_channel_connectors_list(&[], &vault);
+        let adapters = build_channel_connectors_list(&[], &vault, false);
         assert_eq!(adapters.len(), 4);
         let expected = [
             ("telegram", "polling"),

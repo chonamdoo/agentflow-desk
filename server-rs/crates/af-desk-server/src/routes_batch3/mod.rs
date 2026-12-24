@@ -164,6 +164,7 @@ pub struct Batch3State {
     pub workflow_notify: Arc<tokio::sync::Notify>,
     pub limit_resume_notify: Arc<tokio::sync::Notify>,
     pub webhook_wake_notify: Arc<tokio::sync::Notify>,
+    pub telegram_receive_notify: Arc<tokio::sync::Notify>,
     pub webhook_rate_limiter: Arc<crate::workflow_runtime::WebhookRateLimiter>,
     #[cfg(any(test, feature = "test-support"))]
     pub test_workflow_step_runner:
@@ -171,6 +172,8 @@ pub struct Batch3State {
     #[cfg(any(test, feature = "test-support"))]
     pub test_webhook_wake_runner:
         Mutex<Option<Arc<dyn crate::workflow_runtime::WebhookWakeRunner>>>,
+    #[cfg(any(test, feature = "test-support"))]
+    pub test_telegram_receive_interval: Mutex<Option<Duration>>,
     pub(crate) direct_api: Arc<crate::direct_api::DirectApiRuntimeState>,
 }
 
