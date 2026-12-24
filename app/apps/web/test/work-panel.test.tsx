@@ -96,6 +96,13 @@ async function startSplit(task = "봄밤 낭독회 모집") {
 }
 
 const panel = () => screen.queryByTestId("work-panel");
+const panelTabs = () =>
+  Array.from(
+    screen
+      .getByRole("tab", { name: t("work.tab") })
+      .closest('[role="tablist"]')
+      ?.querySelectorAll('[role="tab"]') ?? [],
+  ).map((tab) => tab.getAttribute("aria-label"));
 const row = (title: string) =>
   within(screen.getByTestId("work-panel")).getByRole("link", { name: new RegExp(`^${title}`) });
 
@@ -196,6 +203,30 @@ describe("work panel", () => {
     await waitFor(() => expect(router.state.location.pathname).toBe(`/projects/${projectId}/pm`));
     await waitFor(() => expect(screen.queryByTestId("work-unread")).toBeNull());
     expect(panel()).toBeTruthy();
+  });
+
+  it("keeps work items, issue or PR, details and side chat beside a task conversation", async () => {
+    const { router } = await openApp();
+    await startSplit();
+    fireEvent.click(row("신청 화면에 모집 기간 표시"));
+    await screen.findByTestId("work-assigned", undefined, { timeout: 10_000 });
+    expect(panelTabs()).toEqual([t("work.tab"), "Work Items", "Issue / PR", "Details"]);
+    fireEvent.click(screen.getByRole("tab", { name: "Details" }));
+    expect(await screen.findByTestId("details-panel")).toBeTruthy();
+    fireEvent.click(screen.getByRole("tab", { name: "Issue / PR" }));
+    await waitFor(() => expect(screen.queryByTestId("details-panel")).toBeNull());
+    expect(screen.getByRole("tab", { name: "Issue / PR" }).getAttribute("aria-selected")).toBe(
+      "true",
+    );
+    const taskSessionId = router.state.location.pathname.split("/")[2] ?? "";
+    act(() => useLayoutStore.getState().openSideChat(taskSessionId, "side-of-task"));
+    expect(panelTabs()[0]).toBe(t("sideChat.title"));
+  });
+
+  it("adds no session tabs to the PM conversation", async () => {
+    await openApp();
+    await startSplit();
+    expect(panelTabs()).toEqual([t("work.tab")]);
   });
 
   it("answers from the conversation and folds finished work away", async () => {

@@ -82,6 +82,8 @@ export const koWork = {
   "work.planBody": "시작하기 전에 확인해 주세요. 승인하면 바로 시작해요.",
   "work.planStart": "나눠서 동시에 시작",
   "work.planSingle": "나누지 않고 하기",
+  "work.planSingleRequest": "나누지 말고 이 대화에서 하나씩 해 주세요.",
+  "work.planSingleError": "PM에게 전하지 못했어요. 대화에 직접 말해 주세요.",
   "work.planRevise": "고칠 점 말하기",
   "work.planReviseDraft": "나눈 계획에서 고칠 점: ",
   "work.planAfter": "{names} 다음에 시작",
