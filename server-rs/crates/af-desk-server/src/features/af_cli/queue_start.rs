@@ -615,6 +615,7 @@ mod tests {
     use serde_json::json;
 
     const HOST: &str = "host-1";
+    const PLAN_SHA: &str = "plan-sha-1";
 
     struct TimedOutStart {
         called_as: String,
@@ -696,6 +697,20 @@ esac
             self.write("stderr", stderr);
         }
 
+        fn store_plan(&self, plan_id: &str) {
+            let body = json!({"baseOid": "base", "slices": [{
+                "ref": "ref-1",
+                "task": "task",
+                "ownedPaths": ["src/a.rs"],
+                "acceptanceCommand": "true",
+                "provider": "claude",
+                "model": "any-model",
+            }]});
+            self.db
+                .create_pm_plan("p1", plan_id, PLAN_SHA, &body.to_string())
+                .expect("plan");
+        }
+
         fn slice(&self, slice_id: &str, plan_id: Option<&str>, request_id: &str) {
             self.db
                 .create_pm_swarm_slice(NewPmSwarmSlice {
@@ -705,7 +720,7 @@ esac
                     provenance: SliceProvenance::User,
                     declared_owned_paths_json: "[\"src/a.rs\"]".to_string(),
                     plan_id: plan_id.map(str::to_string),
-                    plan_sha: None,
+                    plan_sha: plan_id.map(|_| PLAN_SHA.to_string()),
                     authorized_estop_epoch: 0,
                     request_id: request_id.to_string(),
                     pinned_provider: "claude".to_string(),
@@ -936,6 +951,7 @@ esac
             let desk = Desk::new();
             let id = format!("slice-{change}");
             let attempt = |number| plan_slice_request_id("plan-1", "ref-1", number);
+            desk.store_plan("plan-1");
             desk.slice(&id, Some("plan-1"), &attempt(1));
             desk.answer("2", "af: on_hold: held");
             desk.run(&queued_board(&id)).await;
