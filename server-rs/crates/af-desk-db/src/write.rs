@@ -2961,6 +2961,17 @@ impl DeskDb {
     }
 
     pub fn find_github_pr(&self, pr_ref: &str, project_id: Option<&str>) -> Result<Value, DbError> {
+        self.find_github_pr_scoped(pr_ref, project_id, |row_pid, eff_pid| {
+            eff_pid.is_none_or(|pid| row_pid == pid)
+        })
+    }
+
+    pub fn find_github_pr_scoped(
+        &self,
+        pr_ref: &str,
+        project_id: Option<&str>,
+        mut project_matches: impl FnMut(&str, Option<&str>) -> bool,
+    ) -> Result<Value, DbError> {
         let trimmed = pr_ref.trim().trim_matches('/');
         if trimmed.is_empty() {
             return Err(DbError::InvalidInput {
@@ -3018,7 +3029,9 @@ impl DeskDb {
                 .collect::<Result<Vec<_>, _>>()?
                 .into_iter()
                 .filter(|pr| {
-                    eff_pid.is_none_or(|pid| pr["projectId"].as_str() == Some(pid))
+                    pr["projectId"]
+                        .as_str()
+                        .is_some_and(|row_pid| project_matches(row_pid, eff_pid))
                         && suffix.as_deref().is_none_or(|sfx| {
                             pr["url"]
                                 .as_str()
@@ -4969,6 +4982,11 @@ fn apply_settings_patch_on_conn_with_reply_style(
     crate::settings::validate_account_failover_patch(patch)?;
     validate_account_failover_accounts_on_conn(tx, patch)?;
     let mut base = try_read_persisted_settings_json(data_dir)?;
+    crate::settings_names::validate_changed_settings(
+        patch,
+        &base,
+        &crate::settings::read_usage_settings_json(data_dir),
+    )?;
     let prev_disabled = disabled_providers_from_settings(&base);
     merge_settings_value(&mut base, patch);
     crate::settings::sync_patch_touched_aliases(&mut base, patch);
@@ -5093,7 +5111,7 @@ fn persist_settings_on_conn_with_reply_style(
     write_atomic_json_file(&data_dir.join("settings.json"), settings, true)
 }
 
-fn is_map_delete_container(path: &[&str]) -> bool {
+pub(crate) fn is_map_delete_container(path: &[&str]) -> bool {
     matches!(
         path,
         ["projects"]

@@ -1846,10 +1846,26 @@ fn validate_remote_catalog_entry(
     Ok(())
 }
 
+fn ensure_registry_host_allowed(url: &Url, allowed_hosts: &[String]) -> Result<(), RouteErr> {
+    let host = url.host_str().unwrap_or_default().trim_end_matches('.');
+    if allowed_hosts.is_empty() || allowed_hosts.iter().any(|allowed| allowed == host) {
+        return Ok(());
+    }
+    Err((
+        403,
+        "remote_registry_host_not_allowed",
+        format!(
+            "Remote catalog host '{host}' is not in the allowed list (mcp.remoteRegistryHosts). Allowed hosts: {}",
+            allowed_hosts.join(", ")
+        ),
+    ))
+}
+
 /// Fetches, digest-verifies, validates, and caches a remote MCP marketplace catalog (`P1-post`).
 pub async fn refresh_remote_catalog(
     cache: &McpRemoteCatalogCache,
     body: &Value,
+    allowed_hosts: &[String],
 ) -> Result<Value, RouteErr> {
     let Some(obj) = body.as_object() else {
         return Err((
@@ -1900,6 +1916,7 @@ pub async fn refresh_remote_catalog(
     };
 
     let url = validate_mcp_http_url(raw_url).map_err(|msg| (400, "invalid_url", msg))?;
+    ensure_registry_host_allowed(&url, allowed_hosts)?;
     let fetch_res = match url.scheme() {
         "https" => {
             exec_hardened_https_curl(
@@ -2623,17 +2640,10 @@ fn is_protected_external_env_key(key: &str) -> bool {
         return true;
     }
     let upper = key.trim().to_ascii_uppercase();
-    matches!(
-        upper.as_str(),
-        "PATH"
-            | "HOME"
-            | "TMPDIR"
-            | "TEMP"
-            | "TMP"
-            | "CLAUDE_CONFIG_DIR"
-            | "CODEX_HOME"
-            | "AGY_HOME"
-    ) || upper.starts_with("LD_")
+    matches!(upper.as_str(), "PATH" | "HOME" | "TMPDIR" | "TEMP" | "TMP")
+        || crate::providers::registered_descriptors()
+            .any(|descriptor| descriptor.account_env.profile_dir.env_var_name() == upper)
+        || upper.starts_with("LD_")
         || upper.starts_with("DYLD_")
         || upper.starts_with("AFDESK_")
         || upper.starts_with("AF_")
@@ -3063,6 +3073,17 @@ mod tests {
     use tokio::net::TcpListener;
 
     #[test]
+    fn external_mcp_env_cannot_redirect_any_provider_profile_dir() {
+        for descriptor in crate::providers::registered_descriptors() {
+            let key = descriptor.account_env.profile_dir.env_var_name();
+            assert!(is_protected_external_env_key(key), "{key}");
+            assert!(is_protected_external_env_key(&key.to_ascii_lowercase()));
+            assert!(!is_protected_external_env_key(&format!("MY_{key}")));
+        }
+        assert!(!is_protected_external_env_key("SERVICE_TOKEN"));
+    }
+
+    #[test]
     fn http_ssrf_blocks_ipv4_mapped_ipv6_trailing_dots_and_non_loopback_http() {
         let always_blocked = [
             "https://[::ffff:169.254.169.254]/mcp",
@@ -3193,6 +3214,31 @@ mod tests {
             ),
             Some("sess-42".to_string())
         );
+    }
+
+    #[test]
+    fn registry_hosts_match_exactly_and_an_empty_list_allows_every_host() {
+        let url = |raw: &str| Url::parse(raw).expect("url");
+        let listed = vec!["registry.example.com".to_string()];
+        for raw in [
+            "https://registry.example.com/catalog.json",
+            "https://REGISTRY.example.com:8443/catalog.json",
+            "https://registry.example.com./catalog.json",
+        ] {
+            assert_eq!(ensure_registry_host_allowed(&url(raw), &listed), Ok(()));
+        }
+        for raw in [
+            "https://other.example.com/catalog.json",
+            "https://a.registry.example.com/catalog.json",
+            "https://registry.example.com.evil.example/catalog.json",
+            "https://other.example.com/?next=registry.example.com",
+        ] {
+            assert_eq!(ensure_registry_host_allowed(&url(raw), &[]), Ok(()));
+            let (status, code, message) =
+                ensure_registry_host_allowed(&url(raw), &listed).expect_err(raw);
+            assert_eq!((status, code), (403, "remote_registry_host_not_allowed"));
+            assert!(message.contains("registry.example.com"), "{message}");
+        }
     }
 
     #[test]

@@ -1435,6 +1435,32 @@ pub fn read_http_endpoint_hosts(settings: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
+pub fn read_mcp_remote_registry_hosts(data_dir: &Path) -> Result<Vec<String>, DbError> {
+    let settings = try_read_persisted_settings_json(data_dir)?;
+    let invalid = || invalid_settings_patch("Saved mcp.remoteRegistryHosts is not a list of hosts");
+    let Some(mcp) = settings.get("mcp") else {
+        return Ok(Vec::new());
+    };
+    let Some(hosts) = mcp
+        .as_object()
+        .ok_or_else(invalid)?
+        .get("remoteRegistryHosts")
+    else {
+        return Ok(Vec::new());
+    };
+    hosts
+        .as_array()
+        .ok_or_else(invalid)?
+        .iter()
+        .map(|host| {
+            host.as_str()
+                .filter(|raw| is_valid_http_endpoint_host(raw))
+                .map(ToString::to_string)
+                .ok_or_else(invalid)
+        })
+        .collect()
+}
+
 /// Enforces `providers.httpEndpointHosts` on remote provider endpoint URLs when configured.
 pub fn check_endpoint_url_against_hosts(
     endpoint_url: &str,
@@ -3514,18 +3540,19 @@ mod tests {
         })
         .expect("set legacy project default_provider");
 
-        db.patch_settings_json(
-            &dir,
-            &json!({
+        fs::write(
+            dir.join("settings.json"),
+            json!({
                 "providers": {
                     "default": "opencode",
                     "roles": {
                         "agent": { "provider": "opencode" }
                     }
                 }
-            }),
+            })
+            .to_string(),
         )
-        .expect("patch legacy settings");
+        .expect("seed legacy settings");
 
         let resolved = resolve_session_body_with_enabled_provider(
             &db,
@@ -4227,6 +4254,12 @@ mod tests {
             }
         );
 
+        let file = dir.join("settings.json");
+        let mut saved: Value =
+            serde_json::from_slice(&fs::read(&file).expect("settings")).expect("json");
+        saved["af"]["attach"]["unknownExtra"] = json!("keep");
+        fs::write(&file, saved.to_string()).expect("seed unknown key");
+
         let legacy_large = db
             .patch_settings_json(
                 &dir,
@@ -4236,13 +4269,12 @@ mod tests {
                         "attach": {
                             "fastExitThresholdMs": 25_000,
                             "maxFastExits": 101,
-                            "backoffMs": 1_000_000,
-                            "unknownExtra": "keep"
+                            "backoffMs": 1_000_000
                         }
                     }
                 }),
             )
-            .expect("legacy keys have no 100 cap and unknown keys pass through");
+            .expect("legacy keys have no 100 cap and saved unknown keys are kept");
         assert_eq!(
             read_af_attach_settings(&legacy_large),
             AfAttachSettingsData {
@@ -4788,15 +4820,15 @@ mod tests {
                 "theme": "dark",
                 "models": {
                     "custom": {
-                        "local-1": [{ "id": "x", "label": "Local" }],
+                        "agy": [{ "id": "x", "label": "Local" }],
                         "codex": [{ "id": "x" }]
                     },
-                    "hidden": { "local-1": ["x"], "codex": [] },
+                    "hidden": { "agy": ["x"], "codex": [] },
                     "favorites": [
-                        { "provider": "local-1", "model": "x", "effort": "minimal", "accountId": "0:_-a" }
+                        { "provider": "agy", "model": "x", "effort": "minimal", "accountId": "0:_-a" }
                     ]
                 },
-                "utilityModel": { "provider": "local-1", "model": "m1", "jobs": { "followups": false } }
+                "utilityModel": { "provider": "agy", "model": "m1", "jobs": { "followups": false } }
             }),
         )
         .expect("valid baseline");

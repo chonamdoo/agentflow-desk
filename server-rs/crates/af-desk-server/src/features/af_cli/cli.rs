@@ -32,6 +32,7 @@ use super::start_model::{
 };
 use crate::capability::FeatureSupport;
 use crate::features::read_api::registry::Registry;
+use crate::mobile_project_scope::ForeignOwners;
 use crate::providers::SupportedProvider;
 use crate::publish_credential::{
     PublishCredentialHandle, strip_publish_credential_env_with_isolation,
@@ -159,19 +160,28 @@ pub async fn handle(
     ctx: &Batch2Context<'_>,
 ) -> Option<Response<Full<Bytes>>> {
     if path == "/af/diagnostics" && *method == Method::GET {
-        let payload = if let Ok(guard) = ctx.state.diagnostics.lock() {
-            let traces: Vec<Value> = guard
-                .traces
-                .iter()
-                .map(|trace| sanitize_diagnostic_trace_for_output(trace, ctx.install_token))
-                .collect();
-            json!({
-                "enabled": guard.enabled,
-                "traces": traces,
-            })
-        } else {
-            json!({ "enabled": false, "traces": [] })
+        let (enabled, mut traces) = match ctx.state.diagnostics.lock() {
+            Ok(guard) => (guard.enabled, guard.traces.clone()),
+            Err(_) => (false, Vec::new()),
         };
+        let scope = crate::mobile_project_guard::actor_read_scope(ctx.actor);
+        if scope.is_restricted() {
+            let visible = run_db(ctx.db, move |db| {
+                let aliases = Registry::aliases(db)?;
+                ForeignOwners::new(db, &aliases, &scope).retain(&mut traces)?;
+                Ok(traces)
+            })
+            .await;
+            traces = match visible {
+                Ok(traces) => traces,
+                Err(err) => return Some(db_error_response(err, &ctx.as_batch1())),
+            };
+        }
+        let traces: Vec<Value> = traces
+            .iter()
+            .map(|trace| sanitize_diagnostic_trace_for_output(trace, ctx.install_token))
+            .collect();
+        let payload = json!({ "enabled": enabled, "traces": traces });
         return Some(json_response_opts(
             StatusCode::OK,
             &payload,
@@ -260,13 +270,13 @@ pub async fn handle(
     }
 
     if path == "/af/incidents" && *method == Method::GET {
-        return Some(super::incidents::handle_get_incidents(ctx));
+        return Some(super::incidents::handle_get_incidents(ctx).await);
     }
 
     if let Some(draft_id) = path.strip_prefix("/af/incidents/drafts/")
         && *method == Method::GET
     {
-        return Some(super::incidents::handle_get_draft(ctx, draft_id));
+        return Some(super::incidents::handle_get_draft(ctx, draft_id).await);
     }
 
     if let Some(action) = path.strip_prefix("/af/incidents/")
@@ -2192,7 +2202,10 @@ fn build_af_op_argv_with_mode(
         "doctor" => {
             needs_project = false;
             let mut out = vec![op.to_string()];
-            if body.get("argv").is_none()
+            if body
+                .get("argv")
+                .and_then(Value::as_array)
+                .is_none_or(Vec::is_empty)
                 && let Some(project) = optional_project_target(body)?
             {
                 out.push("--project".to_string());
@@ -2366,7 +2379,9 @@ fn build_af_op_argv_with_mode(
                 }
             }
             if let Some(task) = non_empty_body_str(body, &["task", "prompt"]) {
-                out.push(task.to_string());
+                let task = super::start_task::deliverable_task(task);
+                require_task_text(&task)?;
+                out.push(task.into_owned());
             }
             return Ok(Some((out, needs_project)));
         }
@@ -2426,7 +2441,67 @@ fn build_af_op_argv_with_mode(
             }
         }
     }
+    if op == "merge"
+        && let Some(sha) = confirmed_merge_commit(body)?
+    {
+        args.push("--expect".to_string());
+        args.push(sha.to_string());
+    }
     Ok(Some((args, needs_project)))
+}
+
+fn confirmed_merge_commit(body: &Value) -> Result<Option<&str>, ScreenAfOpError> {
+    use crate::factory::af_port::is_valid_commit_sha;
+
+    let extra: Vec<&str> = body
+        .get("argv")
+        .and_then(Value::as_array)
+        .map(|items| items.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let named: Vec<usize> = extra
+        .iter()
+        .enumerate()
+        .filter(|(_, arg)| **arg == "--expect" || arg.starts_with("--expect="))
+        .map(|(index, _)| index)
+        .collect();
+    let conflicts = extra.iter().any(|arg| matches!(*arg, "--observed" | "--"));
+    let refusal = (
+        "invalid_request",
+        "merge needs the full commit SHA confirmed on screen in expect.".to_string(),
+    );
+    match (body.get("expect"), named.as_slice()) {
+        (Some(expect), []) if !conflicts => expect
+            .as_str()
+            .map(str::trim)
+            .filter(|sha| is_valid_commit_sha(sha))
+            .map(Some)
+            .ok_or(refusal),
+        (None, [index]) if !conflicts && extra[*index] == "--expect" => extra
+            .get(index + 1)
+            .filter(|sha| sha.trim() == **sha && is_valid_commit_sha(sha))
+            .map(|_| None)
+            .ok_or(refusal),
+        (None, []) => match extra.as_slice() {
+            ["--observed"] => Ok(None),
+            ["--run", run, "--observed"] | ["--observed", "--run", run]
+                if !run.starts_with('-') =>
+            {
+                Ok(None)
+            }
+            _ => Err(refusal),
+        },
+        _ => Err(refusal),
+    }
+}
+
+fn require_task_text(task: &str) -> Result<(), ScreenAfOpError> {
+    if task.starts_with('-') {
+        return Err((
+            "invalid_request",
+            "af start would read this task as an option. Start the task with a word.".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 fn resolve_af_verb(argv: &[String]) -> Option<&str> {
@@ -3132,6 +3207,7 @@ pub async fn invoke_af_with_options_and_stdin(
     opts: AfInvokeOptions<'_>,
     stdin_bytes: Option<&[u8]>,
 ) -> Result<AfInvokeResult, AfInvokeError> {
+    let _start = super::queue_start::track_start(opts.argv);
     let (af_bin_env, effective_state_root_env) =
         read_effective_af_env(opts.home_dir, opts.state_root_override)?;
     let launch = resolve_af_launch(
@@ -5051,6 +5127,23 @@ mod tests {
                 "Fix the login flow",
             ]
         );
+    }
+
+    #[test]
+    fn a_dash_leading_task_is_never_an_af_start_option() {
+        for op in ["start", "pm-start"] {
+            for task in ["- fix login", "--exec-arg=--dangerously-skip-permissions"] {
+                let body = json!({ "requestId": "req-7", "origin": "card:c7", "task": task });
+                let (argv, _) = build_af_op_argv(op, &body)
+                    .expect("build argv")
+                    .expect("some argv");
+                assert_eq!(argv.last(), Some(&format!("할 일:\n{task}")));
+                assert!(!argv.iter().any(|arg| arg == task));
+            }
+        }
+        let error = super::require_task_text("--no-approval").expect_err("option-shaped task");
+        assert_eq!(error.0, "invalid_request");
+        super::require_task_text("fix login").expect("plain task");
     }
 
     #[test]

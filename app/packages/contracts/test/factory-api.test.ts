@@ -547,7 +547,7 @@ describe("factory API contracts (§10.1)", () => {
       followUps: { held: 3, filed: 1, waiting: 2 },
     });
     expect(FactoryDigest.parse(JSON.parse(JSON.stringify(counted)))).toEqual(counted);
-    expect(counted.followUps.dropped).toBe(0);
+    expect(counted.followUps?.dropped).toBe(0);
     expect(HELD_FOLLOW_UPS_MAX).toBe(50);
     expect(HELD_FOLLOW_UP_DAYS).toBe(14);
   });

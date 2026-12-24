@@ -243,6 +243,7 @@ test("messages sent during a turn wait in the tray, can be edited or deleted, th
     const claudeProvider = snapshot.runner?.providers?.find((p) => p.id === model.provider);
     expect(claudeProvider?.capabilities?.steer).toBe(false);
 
+    let firstId = "";
     await test.step("send three messages while the turn waits", async () => {
       for (const text of [
         "Then run the tests AFX-TESTS",
@@ -261,37 +262,14 @@ test("messages sent during a turn wait in the tray, can be edited or deleted, th
       await expect(rows.nth(1)).toContainText("Then update the docs AFX-DOCS");
       await expect(rows.nth(2)).toContainText("3rd");
       await expect(rows.nth(2)).toContainText("Then open a PR AFX-PR");
-      await expect(tray(page).getByRole("button", { name: "Send now" })).toHaveCount(0);
+      await expect(tray(page).getByRole("button", { name: "Send now" })).toHaveCount(3);
       const listed = await api<{ messages: { id: string }[] }>(
         `/sessions/${started.sessionId}/queue`,
       );
       expect(listed.messages).toHaveLength(3);
-      const firstId = listed.messages[0]?.id;
-      expect(firstId).toEqual(expect.stringMatching(/\S/));
-      const sendNowRes = await page.request.fetch(
-        `${url}/api/sessions/${started.sessionId}/queue/${firstId}/send-now`,
-        {
-          method: "POST",
-          data: {},
-          headers: { authorization: `Bearer ${token}` },
-        },
-      );
-      expect(sendNowRes.status()).toBe(409);
-      expect(await sendNowRes.json()).toEqual(
-        expect.objectContaining({
-          error: expect.objectContaining({
-            code: expect.stringMatching(/\S/),
-            message: expect.stringMatching(/\S/),
-          }),
-        }),
-      );
-      await expect(rows).toHaveCount(3);
-      await expect(allow(page)).toBeEnabled();
+      firstId = listed.messages[0]?.id ?? "";
+      expect(firstId).toMatch(/\S/);
       expect(hits()).toEqual(["APPROVE"]);
-      const afterSendNow = await api<{ messages: { id: string }[] }>(
-        `/sessions/${started.sessionId}/queue`,
-      );
-      expect(afterSendNow.messages.map((m) => m.id)).toEqual(listed.messages.map((m) => m.id));
     });
 
     await test.step("edit the first and delete the second", async () => {
@@ -325,6 +303,12 @@ test("messages sent during a turn wait in the tray, can be edited or deleted, th
         `/sessions/${started.sessionId}/queue`,
       );
       expect(after.messages).toEqual([]);
+      const sentAlready = await page.request.fetch(
+        `${url}/api/sessions/${started.sessionId}/queue/${firstId}/send-now`,
+        { method: "POST", data: {}, headers: { authorization: `Bearer ${token}` } },
+      );
+      expect(sentAlready.status()).toBe(409);
+      expect(await sentAlready.json()).toMatchObject({ error: { code: "already_sent" } });
     });
   } finally {
     await close();
@@ -340,6 +324,111 @@ test("the orchestrator and PM chats show the tray too", async ({ page }) => {
     await trayInRoleChat(page, fixture, "/", "ORCH");
   } finally {
     await fixture.close();
+  }
+});
+
+test("send now stops the current answer and sends the chosen message first", async ({ page }) => {
+  test.setTimeout(90_000);
+  const { setup, api, model, url, hits, close } = await sessionFixture(page);
+  try {
+    const project = await setup();
+    const started = await api<{ status: string; sessionId: string }>("/sessions", {
+      projectId: project,
+      ...model,
+      role: "worker",
+      autonomy: "supervised",
+      workKey: `e2e:queued-send-now-${Date.now()}`,
+      purpose: "Send a waiting message now",
+      input: { text: "AFX-NOWHOLD" },
+    });
+    expect(started.status).toBe("started");
+    await page.goto(`${url}/sessions/${started.sessionId}`);
+    await expect.poll(hits, { timeout: 15_000 }).toEqual(["NOWHOLD"]);
+    await expect(stopButton(page)).toBeVisible();
+    for (const text of ["Later AFX-LATER", "Urgent AFX-URGENT"]) {
+      expect((await send(page, text)).status).toBe("queued");
+    }
+
+    const rows = tray(page).getByTestId("queued-message");
+    await expect(rows).toHaveCount(2);
+    await rows.nth(1).getByRole("button", { name: "Send now" }).click();
+    await expect(page.getByText("Sent now", { exact: true })).toBeVisible();
+
+    await expect.poll(hits, { timeout: 30_000 }).toEqual(["NOWHOLD", "URGENT", "LATER"]);
+    await expect(tray(page)).toHaveCount(0, { timeout: 30_000 });
+    await expect(stopButton(page)).toHaveCount(0, { timeout: 30_000 });
+    for (const text of ["reply URGENT", "reply LATER"]) {
+      await expect(page.getByText(text, { exact: true }).first()).toBeVisible({ timeout: 30_000 });
+    }
+    await expect(page.getByText("reply NOWHOLD", { exact: true })).toHaveCount(0);
+  } finally {
+    await close();
+  }
+});
+
+test("messages left by archiving are sent or deleted one at a time after unarchiving", async ({
+  page,
+}) => {
+  test.setTimeout(90_000);
+  const { setup, api, model, url, hits, close } = await sessionFixture(page);
+  try {
+    const project = await setup();
+    const started = await api<{ status: string; sessionId: string }>("/sessions", {
+      projectId: project,
+      ...model,
+      role: "worker",
+      autonomy: "supervised",
+      workKey: `e2e:queued-left-${Date.now()}`,
+      purpose: "Send a message left by archiving",
+      input: { text: "AFX-LEFTHOLD" },
+    });
+    expect(started.status).toBe("started");
+    const session = `/sessions/${started.sessionId}`;
+    await page.goto(`${url}${session}`);
+    await expect.poll(hits, { timeout: 15_000 }).toEqual(["LEFTHOLD"]);
+    for (const text of ["Drop AFX-DROPPED", "Send AFX-CHOSEN"]) {
+      expect((await send(page, text)).status).toBe("queued");
+    }
+
+    await api(`${session}/archive`, {});
+    await api(`${session}/unarchive`, {});
+    await page.reload();
+    await expect(stopButton(page)).toHaveCount(0, { timeout: 30_000 });
+    const rows = tray(page).getByTestId("queued-message");
+    await expect(rows).toHaveCount(2);
+    await expect(rows.getByRole("button", { name: "Send now" })).toHaveCount(2);
+    for (const [lang, width] of [
+      ["ko", 1440],
+      ["en", 390],
+    ] as const) {
+      if (!process.env.AF_EVIDENCE_DIR) break;
+      await api("/settings", { appearance: { language: lang } }, "PATCH");
+      await page.setViewportSize({ width, height: 900 });
+      await page.reload();
+      await expect(page.getByTestId("queued-message")).toHaveCount(2);
+      await page.screenshot({
+        path: join(process.env.AF_EVIDENCE_DIR, `left-messages-${lang}-${width}.png`),
+      });
+    }
+
+    await rows.nth(0).getByRole("button", { name: "Delete" }).click();
+    await expect(rows).toHaveCount(1);
+    await page.reload();
+    await expect(rows).toHaveCount(1);
+    await expect(rows.nth(0)).toContainText("AFX-CHOSEN");
+    expect(hits()).toEqual(["LEFTHOLD"]);
+
+    await rows.nth(0).getByRole("button", { name: "Send now" }).click();
+    await expect.poll(hits, { timeout: 30_000 }).toEqual(["LEFTHOLD", "CHOSEN"]);
+    await expect(tray(page)).toHaveCount(0, { timeout: 30_000 });
+    await expect(page.getByText("reply CHOSEN", { exact: true }).first()).toBeVisible({
+      timeout: 30_000,
+    });
+    await page.reload();
+    await expect(page.getByText("reply CHOSEN", { exact: true }).first()).toBeVisible();
+    await expect(tray(page)).toHaveCount(0);
+  } finally {
+    await close();
   }
 });
 

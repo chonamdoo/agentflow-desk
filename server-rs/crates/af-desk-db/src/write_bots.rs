@@ -10,6 +10,7 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
+use crate::bot_capability_switches::{apply_capability_list_on_tx, parse_capability_list};
 use crate::bot_policy::{
     ActionAmount, ActionClass, ActionTarget, AutonomyLevel, BotCapability, BotConnection, BotGuard,
     BotState, CredentialGrant, DecisionEffect, GENERAL_APPROVAL_TTL_SEC, GuardMode,
@@ -27,6 +28,7 @@ use crate::read_bots::{
 };
 use crate::settings::{is_known_provider_id, is_provider_disabled, normalize_provider_id};
 use crate::skill_release::{SkillReleaseBinding, lookup_reserved_host_tool};
+use crate::skill_script_approvals::{self, is_skill_script_action};
 use crate::tool_schema::{builtin_tool_input_schema, validate_args};
 use crate::types::{BotConversationResumeLease, BotMessagePhase, BotResumeRotation};
 use crate::write::{append_event_on_conn, new_uuid, now_millis, sha256_lower_hex, with_write_tx};
@@ -2482,6 +2484,20 @@ pub(crate) fn create_bot_approval_bound_on_tx(
     input: &CreateBotApprovalBoundInput<'_>,
     now: i64,
 ) -> Result<Value, DbError> {
+    if is_skill_script_action(input.action_id) {
+        return Err(DbError::Forbidden {
+            code: "reserved_approval_action",
+            message: "Skill script approvals are created by the server".to_string(),
+        });
+    }
+    insert_bot_approval_on_tx(tx, input, now)
+}
+
+pub(crate) fn insert_bot_approval_on_tx(
+    tx: &Connection,
+    input: &CreateBotApprovalBoundInput<'_>,
+    now: i64,
+) -> Result<Value, DbError> {
     if input
         .channel
         .is_some_and(|ch| ch.eq_ignore_ascii_case("email"))
@@ -2625,7 +2641,7 @@ pub(crate) fn create_bot_approval_bound_on_tx(
             ch
         ],
     )?;
-    if cls != "resume_run" {
+    if cls != "resume_run" && !is_skill_script_action(act_id) {
         let _ = tx.execute(
             "UPDATE bot_runs SET state = 'WAITING_APPROVAL', updated_at = ?2 WHERE run_id = ?1",
             params![rid, now],
@@ -3035,8 +3051,16 @@ impl DeskDb {
     }
 
     pub fn create_bot_with_actor(&self, input: &Value, actor: &str) -> Result<Value, DbError> {
-        let bot_id =
-            self.with_conn(|conn| with_write_tx(conn, |tx| create_bot_on_tx(tx, input, actor)))?;
+        let capabilities = parse_capability_list(input)?;
+        let bot_id = self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let bot_id = create_bot_on_tx(tx, input, actor)?;
+                if let Some(list) = &capabilities {
+                    apply_capability_list_on_tx(tx, &bot_id, list)?;
+                }
+                Ok(bot_id)
+            })
+        })?;
         self.get_bot(&bot_id)
     }
 
@@ -3052,6 +3076,7 @@ impl DeskDb {
         is_owner: bool,
     ) -> Result<Value, DbError> {
         let settings = BotChatSettingsPatch::parse(patch)?;
+        let capabilities = parse_capability_list(patch)?;
         let parsed_approval_level = parse_bot_approval_mode(patch)?;
         let avatar_seed_patch = parse_optional_clean_patch_text(
             patch,
@@ -3184,6 +3209,9 @@ impl DeskDb {
                     && let Some(ref host_id) = exec_host_id
                 {
                     validate_bot_exec_host_assignment_on_conn(tx, host_id)?;
+                }
+                if let Some(list) = &capabilities {
+                    apply_capability_list_on_tx(tx, &bid, list)?;
                 }
                 if wants_workspace_write {
                     let flag_locked: bool = tx
@@ -3765,6 +3793,16 @@ impl DeskDb {
                         },
                     )?;
                 }
+                if target_state == "FAILED"
+                    && let Some(routine_id) = row.routine_id.as_deref()
+                {
+                    crate::routine_failure_notice::notify_on_conn(
+                        tx,
+                        &row.bot_id,
+                        routine_id,
+                        sanitized_error.as_deref(),
+                    )?;
+                }
                 Ok(json!({
                     "runId": run_id,
                     "botId": row.bot_id,
@@ -4041,6 +4079,9 @@ impl DeskDb {
                 code: "bot_not_active",
                 message: format!("Bot {row_bot_id} is not active (state={bot_state})"),
             });
+        }
+        if is_skill_script_action(&row_action_id) {
+            return Ok(Ok(skill_script_approvals::decide_on_tx(tx, input, now)?));
         }
 
         if dec == "deny" {
@@ -7463,6 +7504,7 @@ impl DeskDb {
                     "DELETE FROM bot_watch_cursors WHERE bot_id = ?1 AND routine_id = ?2",
                     params![bid, resolved_id],
                 )?;
+                crate::routine_failure_notice::start_over_on_conn(tx, &bid, &resolved_id)?;
                 tx.execute(
                     "DELETE FROM trigger_routine_state WHERE routine_id = ?1 AND (bot_id = ?2 OR bot_id IS NULL)",
                     params![resolved_id, bid],
@@ -7617,6 +7659,12 @@ impl DeskDb {
                                 paused: None,
                                 estop: None,
                             },
+                        )?;
+                        crate::routine_failure_notice::notify_on_conn(
+                            tx,
+                            &bot_id,
+                            &routine_id,
+                            Some("서버가 다시 켜져서 실행이 끊겼어요."),
                         )?;
                     }
                 }
@@ -10006,6 +10054,8 @@ fn load_duplicate_bot_chat_turn_on_conn(
     })))
 }
 
+type PendingActionRow = (String, String, String, String, i64, String, i64, i64);
+
 fn load_and_verify_pending_action_on_tx(
     tx: &rusqlite::Connection,
     approval_id: &str,
@@ -10013,7 +10063,7 @@ fn load_and_verify_pending_action_on_tx(
     expected_payload_sha256: &str,
     expected_policy_epoch: i64,
 ) -> Result<Option<(String, String)>, DbError> {
-    let row: Option<(String, String, String, String, i64, String, i64, i64)> = tx
+    let row: Option<PendingActionRow> = tx
         .query_row(
             "SELECT tool_name, args_json, action_class, payload_sha256, policy_epoch, \
                     target_kind, created_at, updated_at \
@@ -10334,7 +10384,7 @@ fn normalize_routine_meta_fields(meta: &mut serde_json::Map<String, Value>) {
     }
 }
 
-fn load_routine_cursor_meta_on_conn(
+pub(crate) fn load_routine_cursor_meta_on_conn(
     conn: &Connection,
     bot_id: &str,
     routine_id: &str,

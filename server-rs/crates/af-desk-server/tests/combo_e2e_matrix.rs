@@ -27,6 +27,12 @@ use serde_json::{Value, json};
 use tokio::net::TcpStream;
 
 mod common;
+#[path = "combo_e2e_matrix/compact_keeps_waiting_messages.rs"]
+mod compact_keeps_waiting_messages;
+#[path = "support/fake_push.rs"]
+mod fake_push;
+#[path = "combo_e2e_matrix/phone_push_events.rs"]
+mod phone_push_events;
 
 use common::fake_provider::{FakeCliMode, FakeCliSpec, build_universal_fake_cli, write_executable};
 use common::matrix::{
@@ -43,6 +49,11 @@ use common::sandbox_env::{
     has_forbidden_env_prefix, is_allowed_child_env_key, populate_posix_allowlist_bin,
     validate_loopback_url,
 };
+
+#[path = "combo_e2e_matrix/retry_keeps_sender.rs"]
+mod retry_keeps_sender;
+#[path = "combo_e2e_matrix/send_waiting_message_now.rs"]
+mod send_waiting_message_now;
 
 async fn run_session_turn(
     harness: &SandboxHarness,
@@ -566,6 +577,9 @@ async fn assert_pid_reaped(pid: u32, label: &str) {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
+
+#[path = "combo_e2e_matrix/empty_project.rs"]
+mod empty_project;
 
 struct ChildSandbox {
     root: PathBuf,

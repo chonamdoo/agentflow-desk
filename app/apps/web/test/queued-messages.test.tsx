@@ -6,6 +6,7 @@ import { QueuedMessages } from "@/components/thread/queued-messages";
 import type { CodeDenClient } from "@/lib/api/client";
 import { ApiRequestError } from "@/lib/api/http";
 import { createMockClient } from "@/lib/api/mock";
+import { snapshotKey } from "@/lib/queries";
 import { queuePosition, senderLabel } from "@/lib/queue";
 import { startRealtime } from "@/lib/realtime";
 import { getDraft, useComposerStore } from "@/stores/composer";
@@ -73,7 +74,6 @@ describe("QueuedMessages", () => {
     expect(within(first as HTMLElement).getByText("Fix the tests too")).toBeTruthy();
     expect(within(second as HTMLElement).getByText("2nd")).toBeTruthy();
     expect(within(second as HTMLElement).getByText("From the orchestrator")).toBeTruthy();
-    // The mock Claude provider can steer, so send-now is offered.
     await waitFor(() =>
       expect(within(first as HTMLElement).getByRole("button", { name: "Send now" })).toBeTruthy(),
     );
@@ -110,24 +110,56 @@ describe("QueuedMessages", () => {
     expect(within(container).queryByText(/next waiting/)).toBeNull();
   });
 
-  it("hides send-now when the provider cannot steer", async () => {
+  it("offers send-now for a provider that cannot steer", async () => {
     renderWithClient(
       <QueuedMessages session={session({ provider: "no-steer" })} running />,
       withQueue({ list: async () => [queued("a", "later")] }),
     );
     const row = await screen.findByTestId("queued-message");
     expect(within(row).getByRole("button", { name: "Edit" })).toBeTruthy();
-    expect(within(row).queryByRole("button", { name: "Send now" })).toBeNull();
+    expect(within(row).getByRole("button", { name: "Send now" })).toBeTruthy();
   });
 
-  it("hides send-now while no turn runs: it only steers a running turn", async () => {
+  it.each(["claude", "never-seen"])(
+    "sends one message left in a resting session and keeps the others (%s)",
+    async (provider) => {
+      let items = [queued("a", "left first"), queued("b", "left second")];
+      const sendNow = vi.fn(async (_s: string, id: string) => {
+        items = items.filter((m) => m.id !== id);
+        return { status: "steered" as const };
+      });
+      renderWithClient(
+        <QueuedMessages session={session({ provider })} running={false} />,
+        withQueue({ list: async () => items, sendNow }),
+      );
+      const second = (await screen.findAllByTestId("queued-message"))[1] as HTMLElement;
+      const send = within(second).getByRole("button", { name: "Send now" });
+      expect(send.getAttribute("title")).toBe("Send now");
+      fireEvent.click(send);
+      await waitFor(() => expect(screen.getAllByTestId("queued-message")).toHaveLength(1));
+      expect(sendNow).toHaveBeenCalledExactlyOnceWith("s-q", "b");
+      expect(screen.getByText("left first")).toBeTruthy();
+    },
+  );
+
+  it("says that sending now stops the answer only while one is running", async () => {
     renderWithClient(
-      <QueuedMessages session={session()} running={false} />,
-      withQueue({ list: async () => [queued("a", "next up")] }),
+      <QueuedMessages session={session()} running />,
+      withQueue({ list: async () => [queued("a", "later")] }),
     );
+    const send = await screen.findByRole("button", { name: "Send now" });
+    expect(send.getAttribute("title")).toBe("Send now: stops the current answer");
+  });
+
+  it("offers no send-now in an archived project, whose sessions are read-only", async () => {
+    const { queryClient } = renderWithClient(
+      <QueuedMessages session={session({ projectId: "p-gone" })} running={false} />,
+      withQueue({ list: async () => [queued("a", "left")] }),
+    );
+    queryClient.setQueryData(snapshotKey, await createMockClient().getSnapshot());
     const row = await screen.findByTestId("queued-message");
-    await waitFor(() => expect(within(row).getByRole("button", { name: "Delete" })).toBeTruthy());
-    expect(within(row).queryByRole("button", { name: "Send now" })).toBeNull();
+    await waitFor(() => expect(within(row).queryByRole("button", { name: "Send now" })).toBeNull());
+    expect(within(row).getByRole("button", { name: "Delete" })).toBeTruthy();
   });
 
   it("hides edit while keeping delete for immutable queued messages", async () => {

@@ -2,6 +2,7 @@ pub mod bot_approvals;
 pub mod bot_backups_onboarding;
 pub mod bot_dashboard;
 pub mod bot_genui_skills;
+pub(crate) mod bot_local_import;
 pub mod bot_result_checklists;
 pub mod bot_skills_tone;
 pub mod bot_templates;
@@ -11,14 +12,19 @@ pub mod channels_connectors;
 pub mod channels_ops;
 pub mod connectors_runtime;
 pub mod derived_sessions;
+mod messenger_rejection;
 pub mod mobile_crypto;
 pub mod mobile_parity;
+mod mobile_push_events;
+mod outbound_delivery;
 pub(crate) mod personal_management;
 pub(crate) mod personal_oauth;
 pub(crate) mod qa_evidence_contract;
 pub mod qa_summary_turn;
+mod queued_turns;
 pub mod room_summary;
 pub mod sessions_inbox_orch;
+mod skill_script_approvals;
 pub mod studios_smalls;
 pub mod studios_workbench_factory;
 pub(crate) mod subagent_stop;
@@ -159,6 +165,7 @@ pub struct Batch3State {
     pub active_routine_run_ids: Mutex<std::collections::HashSet<String>>,
     pub workflow_notify: Arc<tokio::sync::Notify>,
     pub webhook_wake_notify: Arc<tokio::sync::Notify>,
+    pub telegram_receive_notify: Arc<tokio::sync::Notify>,
     pub webhook_rate_limiter: Arc<crate::workflow_runtime::WebhookRateLimiter>,
     #[cfg(any(test, feature = "test-support"))]
     pub test_workflow_step_runner:
@@ -166,6 +173,8 @@ pub struct Batch3State {
     #[cfg(any(test, feature = "test-support"))]
     pub test_webhook_wake_runner:
         Mutex<Option<Arc<dyn crate::workflow_runtime::WebhookWakeRunner>>>,
+    #[cfg(any(test, feature = "test-support"))]
+    pub test_telegram_receive_interval: Mutex<Option<Duration>>,
     pub(crate) direct_api: Arc<crate::direct_api::DirectApiRuntimeState>,
 }
 
@@ -1461,6 +1470,9 @@ pub async fn try_handle_batch3_with_headers(
     if trimmed.starts_with("/sessions/")
         && let Some(resp) = derived_sessions::handle(method, trimmed, ctx).await
     {
+        return Some(resp);
+    }
+    if let Some(resp) = skill_script_approvals::refuse_out_of_scope(method, trimmed, ctx).await {
         return Some(resp);
     }
     if let Some(resp) = bot_approvals::try_handle(method, trimmed, ctx).await {

@@ -40,6 +40,7 @@ use crate::providers::{
     ResolvedPermission, StartupTimeout, SupportedProvider, TurnExecutionEvidence,
     TurnExecutionEvidenceSink, TurnInstructions, TurnRequest, TurnTransport,
 };
+use crate::room_runner::ROOM_RESPONSE_GUIDANCE;
 use crate::routes_batch1::run_db;
 use crate::routes_batch3::Batch3State;
 #[cfg(any(test, feature = "test-support"))]
@@ -162,6 +163,22 @@ const DEEP_DRILL_PASS2_BOUNDARY: &str = "Execution boundary: execute this reques
 const PASS1_PENDING: &str = "1단계 심화 프롬프트 재작성 중…";
 const SINGLE_PASS_PENDING: &str = "생각 중…";
 const ESTOP_POLL_INTERVAL: Duration = Duration::from_millis(200);
+
+pub(crate) fn localize_answer_language(prompt: String, data_dir: &Path) -> String {
+    if af_desk_db::read_ui_locale(&af_desk_db::read_settings_json(data_dir)) != "en" {
+        return prompt;
+    }
+    [
+        RESPONSE_GUIDANCE,
+        ROOM_RESPONSE_GUIDANCE,
+        DEEP_DRILL_PASS1_PROMPT,
+    ]
+    .into_iter()
+    .fold(prompt, |text, fixed| {
+        let english = fixed.replacen("Answer in Korean unless", "Answer in English unless", 1);
+        text.replace(fixed, &english)
+    })
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LegacySubagentHarness {
@@ -1368,7 +1385,25 @@ pub(crate) fn bot_direct_message_provider_rejection_with_probe(
     }
     let context = bot_turn_context_for_direct_body(&bot, body);
     let owner_ok = is_owner && !body_is_non_owner_direct_origin(body);
-    bot_provider_rejection_for_bot(db, &bot, provider_override, context, None, probe, owner_ok)
+    let rejection = bot_provider_rejection_for_bot(
+        db,
+        &bot,
+        provider_override,
+        context,
+        None,
+        probe,
+        owner_ok,
+    )?;
+    if rejection.is_none()
+        && crate::direct_api::turn::body_requests_effort(body)
+        && matches!(
+            direct_api_selection_gate_with_probe(db, bot_id, None, probe)?,
+            BotSelectionGate::DirectApi(_)
+        )
+    {
+        return Err(crate::direct_api::turn::effort_unsupported_error());
+    }
+    Ok(rejection)
 }
 
 #[cfg(test)]
@@ -4779,7 +4814,10 @@ async fn run_delegated_bot_turn(
     merge_activity_events(&mut delegated_events, &cli.skill_events);
     let display_name = sanitize_progress_display_name(mentioned_bot["displayName"].as_str());
     let role = mentioned_bot["role"].as_str().unwrap_or("assistant");
-    let identity = build_bot_identity_prompt(&display_name, role);
+    let identity = localize_answer_language(
+        build_bot_identity_prompt(&display_name, role),
+        &runtime.data_dir,
+    );
     let heartbeat_interval = runtime.state.progress_heartbeat_interval();
 
     let delegated_turn_base = format!("{}:delegated:{}", host_turn.message_id, trace.invocation_id);
@@ -4838,7 +4876,10 @@ async fn run_delegated_bot_turn(
         CliProgressSignal::PHASE_START,
     );
     let rewrite_instructions = TurnInstructions::with_bot_identity(
-        build_deep_drill_pass1_role_prompt(&identity, cli.instructions.as_deref()),
+        localize_answer_language(
+            build_deep_drill_pass1_role_prompt(&identity, cli.instructions.as_deref()),
+            &runtime.data_dir,
+        ),
         cli.shared_instructions.clone(),
     );
     let pass1_turn_id = format!("{delegated_turn_base}:pass1");
@@ -6905,7 +6946,10 @@ async fn run_single_subagent_task(
         .as_deref()
         .or_else(|| turn.bot["role"].as_str())
         .unwrap_or("assistant");
-    let identity = build_bot_identity_prompt(&display_name, role_name);
+    let identity = localize_answer_language(
+        build_bot_identity_prompt(&display_name, role_name),
+        &runtime.data_dir,
+    );
     let (cwd, is_bound_project) = turn_cwd(runtime, turn)?;
     let shared_instructions = resolve_bot_shared_instructions(
         &runtime.data_dir,
@@ -7625,6 +7669,11 @@ async fn resolve_bot_execution_target(
     let visual_decision = turn.visual_decision;
     let has_delegation = turn.delegation.is_some();
     let model_selection = turn.model_selection.clone();
+    let requested_effort =
+        crate::direct_api::turn::requests_effort(turn.effort_override.as_deref())
+            || model_selection.as_ref().is_some_and(|selection| {
+                crate::direct_api::turn::requests_effort(selection.effort.as_deref())
+            });
 
     run_db(&runtime.db, move |db| {
         let probe_data =
@@ -7649,6 +7698,9 @@ async fn resolve_bot_execution_target(
                 code: "invalid_visual_decision",
                 message: "Direct API runtimes do not support visual decision turns".to_string(),
             });
+        }
+        if requested_effort {
+            return Err(crate::direct_api::turn::effort_unsupported_error());
         }
         if has_delegation {
             return Err(DbError::Conflict {
@@ -7840,9 +7892,10 @@ async fn run_direct_api_turn(
     before_delivery: Option<&BeforeDeliveryGate>,
 ) -> Result<BotPassesOutcome, CliTurnError> {
     use crate::direct_api::DirectApiErrorDetails as _;
+    use crate::direct_api::turn::DirectApiNextStep;
     use crate::direct_api::{
         DirectApiCallContext, DirectApiCallOutcome, DirectApiMessage, DirectApiRequest,
-        DirectApiStopReason, DirectApiToolResult,
+        DirectApiToolResult,
     };
 
     if !matches!(turn.origin, BotChatOrigin::Direct)
@@ -7967,7 +8020,10 @@ async fn run_direct_api_turn(
             }
         };
         turn_pin = Some(pin.clone());
-        if response.stop_reason != DirectApiStopReason::ToolUse || response.tool_calls.is_empty() {
+        let next_step = crate::direct_api::turn::next_step(&response).map_err(|unfinished| {
+            CliTurnError::new(unfinished.code, redact_direct_api_text(&unfinished.message))
+        })?;
+        if matches!(next_step, DirectApiNextStep::Answer) {
             let final_text = redact_direct_api_text(&response.text);
             return Ok(BotPassesOutcome::Completed(BotTurnPassResult {
                 text: final_text,
@@ -8305,7 +8361,10 @@ async fn run_bot_passes(
 
     let display_name = sanitize_progress_display_name(turn.bot["displayName"].as_str());
     let role = turn.bot["role"].as_str().unwrap_or("assistant");
-    let identity = build_bot_identity_prompt(&display_name, role);
+    let identity = localize_answer_language(
+        build_bot_identity_prompt(&display_name, role),
+        &runtime.data_dir,
+    );
     let execution_mode = if turn.is_deep_drill() {
         REWRITE_AND_EXECUTE
     } else {
@@ -8597,7 +8656,10 @@ async fn run_bot_passes(
         CliProgressSignal::PHASE_START,
     );
     let rewrite_instructions = TurnInstructions::with_bot_identity(
-        build_deep_drill_pass1_role_prompt(&identity, cli.instructions.as_deref()),
+        localize_answer_language(
+            build_deep_drill_pass1_role_prompt(&identity, cli.instructions.as_deref()),
+            &runtime.data_dir,
+        ),
         cli.shared_instructions.clone(),
     );
     let pass1_turn_id = format!("{}:pass1", turn.base_turn_id());
@@ -9669,6 +9731,24 @@ mod tests {
     }
 
     #[test]
+    fn answer_language_rewrites_only_the_fixed_guidance() {
+        let dir = std::env::temp_dir().join(format!("af-answer-language-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).expect("dir");
+        fs::write(
+            dir.join("settings.json"),
+            json!({"locale": "en", "appearance": {"language": "en"}}).to_string(),
+        )
+        .expect("settings");
+        let user_text = "Answer in Korean unless I write in French.";
+        let identity = build_bot_identity_prompt("Helper", "assistant");
+        let localized = localize_answer_language(format!("{identity}\n\n{user_text}"), &dir);
+        assert!(localized.contains("Answer in English unless the user asks otherwise."));
+        assert!(localized.ends_with(user_text));
+        assert_eq!(localized.matches("Answer in Korean unless").count(), 1);
+        fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
     fn bot_system_prompt_stays_byte_identical_across_utc_dates_and_subagent_roster_changes() {
         let day1 = chrono::NaiveDate::from_ymd_opt(2026, 11, 29).expect("date");
         let day2 = chrono::NaiveDate::from_ymd_opt(2026, 11, 30).expect("date");
@@ -10667,9 +10747,9 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
         let eff = pool.effective_account_id("codex", None);
         assert_eq!(eff, Some("acc-codex-iso"));
         assert!(
-            pool.host_default_account_auth_generations
-                .get("acc-codex-iso")
-                .is_none()
+            !pool
+                .host_default_account_auth_generations
+                .contains_key("acc-codex-iso")
         );
         let mapped = pool.resolve_failed_auth_generation(eff, None, Some(0));
         assert_eq!(mapped, None);

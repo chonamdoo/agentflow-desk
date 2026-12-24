@@ -81,6 +81,13 @@ impl VaultLoadReport {
     }
 }
 
+pub struct ForgottenSecret {
+    key: String,
+    value: Zeroizing<String>,
+    file_before: Option<Vec<u8>>,
+    file_after: Option<Vec<u8>>,
+}
+
 type StoredSecrets = BTreeMap<String, Zeroizing<String>>;
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
@@ -285,20 +292,7 @@ impl SecretVault {
         let previous_memory = guard.memory.get(key).cloned();
         let previous_disk = guard.persisted.get(key).cloned();
         let outcome = self.write_secret(&mut guard, key, secret_val, mode, file_key)?;
-        let disk = if guard.persisted.get(key) == previous_disk.as_ref() {
-            DiskBefore::Untouched
-        } else {
-            DiskBefore::Held(previous_disk)
-        };
-        guard.last_revision += 1;
-        let revision = guard.last_revision;
-        let undo = SecretUndo {
-            key: key.to_string(),
-            revision,
-            previous_revision: guard.revisions.insert(key.to_string(), revision),
-            previous_memory,
-            disk,
-        };
+        let undo = record_undo(&mut guard, key, previous_memory, previous_disk);
         Ok((outcome, undo))
     }
 
@@ -408,6 +402,98 @@ impl SecretVault {
                     warning: None,
                 })
             }
+        }
+    }
+
+    pub fn is_persisted(&self, key: &str) -> bool {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.persisted.contains_key(key)
+    }
+
+    pub fn update_persisted(&self, key: &str, value: &str) -> Result<SecretUndo, VaultError> {
+        if !is_valid_secret_key(key) {
+            return Err(VaultError::InvalidSecretKey);
+        }
+        let trimmed = value.trim();
+        if trimmed.is_empty() {
+            return Err(VaultError::EmptySecretValue);
+        }
+        let path = self
+            .vault_path
+            .as_ref()
+            .ok_or_else(|| VaultError::ProtectedStorageUnavailable("Missing directory".into()))?;
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !guard.persisted.contains_key(key) {
+            return Err(VaultError::InvalidSecretKey);
+        }
+        let master_key = match self.current_file_key(&mut guard)? {
+            Some((master_key, _)) => master_key,
+            None => self.resolver.load_existing()?.0,
+        };
+        let value = Zeroizing::new(trimmed.to_string());
+        let previous_memory = guard.memory.get(key).cloned();
+        let previous_disk = guard.persisted.get(key).cloned();
+        let mut next = guard.persisted.clone();
+        next.insert(key.to_string(), value.clone());
+        write_encrypted_map(path, &master_key, &next)?;
+        guard.persisted = next;
+        guard.memory.insert(key.to_string(), value);
+        Ok(record_undo(&mut guard, key, previous_memory, previous_disk))
+    }
+
+    pub fn replace_in_memory(&self, key: &str, value: &str) -> Result<SecretUndo, VaultError> {
+        if !is_valid_secret_key(key) {
+            return Err(VaultError::InvalidSecretKey);
+        }
+        let trimmed = value.trim();
+        if trimmed.is_empty() {
+            return Err(VaultError::EmptySecretValue);
+        }
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let previous_memory = guard.memory.get(key).cloned();
+        let previous_disk = guard.persisted.get(key).cloned();
+        guard
+            .memory
+            .insert(key.to_string(), Zeroizing::new(trimmed.to_string()));
+        Ok(record_undo(&mut guard, key, previous_memory, previous_disk))
+    }
+
+    pub fn forget_persisted(&self, key: &str) -> Result<Option<ForgottenSecret>, VaultError> {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut next = guard.persisted.clone();
+        let Some(value) = next.remove(key) else {
+            return Ok(None);
+        };
+        let mut file_before = None;
+        let mut file_after = None;
+        if let Some(ref path) = self.vault_path {
+            file_before = read_file_no_symlink(path)?;
+            self.flush_persisted_map(path, &next)?;
+            file_after = read_file_no_symlink(path).ok().flatten();
+        }
+        guard.persisted = next;
+        Ok(Some(ForgottenSecret {
+            key: key.to_string(),
+            value,
+            file_before,
+            file_after,
+        }))
+    }
+
+    pub fn restore_persisted(&self, forgotten: ForgottenSecret) -> Result<(), VaultError> {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.persisted.contains_key(&forgotten.key) {
+            return Ok(());
+        }
+        guard.persisted.insert(forgotten.key, forgotten.value);
+        let Some(ref path) = self.vault_path else {
+            return Ok(());
+        };
+        match forgotten.file_before {
+            Some(before) if read_file_no_symlink(path)? == forgotten.file_after => {
+                write_file_atomic_0600(path, &before)
+            }
+            _ => self.flush_persisted_map(path, &guard.persisted),
         }
     }
 
@@ -530,6 +616,28 @@ impl SecretVault {
             let (master_key, _) = self.resolver.load_existing()?;
             write_encrypted_map(path, &master_key, persisted)
         }
+    }
+}
+
+fn record_undo(
+    state: &mut VaultState,
+    key: &str,
+    previous_memory: Option<Zeroizing<String>>,
+    previous_disk: Option<Zeroizing<String>>,
+) -> SecretUndo {
+    let disk = if state.persisted.get(key) == previous_disk.as_ref() {
+        DiskBefore::Untouched
+    } else {
+        DiskBefore::Held(previous_disk)
+    };
+    state.last_revision += 1;
+    let revision = state.last_revision;
+    SecretUndo {
+        key: key.to_string(),
+        revision,
+        previous_revision: state.revisions.insert(key.to_string(), revision),
+        previous_memory,
+        disk,
     }
 }
 
