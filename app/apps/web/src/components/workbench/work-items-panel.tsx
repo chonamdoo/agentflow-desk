@@ -478,7 +478,7 @@ export function WorkItemsPanel({ sessionId }: { sessionId: string }) {
                     </div>
                   )}
                   <div className="text-2xs text-[var(--fg3,var(--muted-foreground))]">
-                    {ago(entry.createdAt)}
+                    {ago(entry.createdAt, lang)}
                   </div>
                 </Card>
               ))

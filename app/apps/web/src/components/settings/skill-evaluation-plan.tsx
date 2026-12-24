@@ -4,7 +4,7 @@ import {
   type SkillEvaluationState,
 } from "@codeden/contracts";
 import { Download, Upload } from "lucide-react";
-import { useRef, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { Button } from "@/components/ui/design-system";
 
 export function EvaluationPlan({
@@ -20,6 +20,10 @@ export function EvaluationPlan({
 }) {
   const fileInput = useRef<HTMLInputElement>(null);
   const [error, setError] = useState("");
+  const planHref = useMemo(
+    () => `data:application/json;charset=utf-8,${encodeURIComponent(JSON.stringify(plan))}`,
+    [plan],
+  );
   async function load(file: File) {
     if (atLimit) return;
     setError("");
@@ -46,10 +50,7 @@ export function EvaluationPlan({
       </p>
       <div className="flex flex-wrap gap-[var(--s2u)]">
         <Button size="sm" variant="outline" asChild>
-          <a
-            download="skill-evaluation.json"
-            href={`data:application/json;charset=utf-8,${encodeURIComponent(JSON.stringify(plan))}`}
-          >
+          <a download="skill-evaluation.json" href={planHref}>
             <Download />
             실측 계획 내보내기
           </a>
