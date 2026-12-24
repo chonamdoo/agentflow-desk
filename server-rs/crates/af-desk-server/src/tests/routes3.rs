@@ -44,8 +44,7 @@ async fn real_http_router_returns_503_by_default_without_writing() {
     .await
     .expect("spawn server");
     let port = server.local_addr.port();
-    let (status, snapshot) =
-        real_request(port, &Method::GET, "/api/snapshot", &Value::Null).await;
+    let (status, snapshot) = real_request(port, &Method::GET, "/api/snapshot", &Value::Null).await;
     assert_eq!(status, StatusCode::OK, "{snapshot}");
     assert_eq!(
         snapshot["capabilities"]["items"]["personal_assist.reply_style"],

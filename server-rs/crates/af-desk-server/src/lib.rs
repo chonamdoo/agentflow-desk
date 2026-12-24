@@ -144,5 +144,5 @@ pub use af_desk_routes::workflow_runtime;
 pub use af_desk_routes::workspace_isolation;
 pub use af_desk_routes::worktree_identity;
 #[cfg(test)]
-mod cross_layer_tests;
+mod tests;
 pub use af_desk_routes::worktree_retirement;

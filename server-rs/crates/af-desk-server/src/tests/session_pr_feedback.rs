@@ -3,12 +3,12 @@ use crate::github_gh::GhCli;
 use crate::github_remote::RepoRef;
 use crate::session_state::SessionRuntimeState;
 use crate::utility_model::UtilityModelExecutor;
+use af_desk_db::DeskDb;
 use af_desk_db::automation_guards_pr_feedback::{
     BindSessionPrLinkInput, SessionPrFeedbackCategory, SessionPrFeedbackInput,
     SessionPrFeedbackOutcome, SessionPrFeedbackStore,
 };
-use af_desk_db::DeskDb;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -379,9 +379,11 @@ async fn capabilities_pr_feedback_dedup_and_no_mutation() {
     assert_eq!(r_changed.unchanged, 2);
     assert_eq!(fake_util.calls.load(Ordering::SeqCst), 1);
     let events_after = runtime.db.list_events_after(0, 500).expect("events");
-    assert!(!events_after[events_before_len..]
-        .iter()
-        .any(|e| e.event_type == "session.pr_feedback"));
+    assert!(
+        !events_after[events_before_len..]
+            .iter()
+            .any(|e| e.event_type == "session.pr_feedback")
+    );
     for item in runtime.db.list_inbox(None, None, 100).unwrap() {
         assert_eq!(item.status, "resolved");
         assert_eq!(item.attempts, 1);
@@ -653,9 +655,11 @@ async fn pr_feedback_verified_git_ownership_discovery() {
     let bound = bind_verified_synced_project_prs(&runtime.db, &pid, &prs).expect("bind");
     assert_eq!(bound, 1);
     let links = runtime.db.list_active_session_pr_links(None).unwrap();
-    assert!(links
-        .iter()
-        .any(|l| l.session_id == owner_sess.id && l.pr_number == 105));
+    assert!(
+        links
+            .iter()
+            .any(|l| l.session_id == owner_sess.id && l.pr_number == 105)
+    );
     assert!(!links.iter().any(|l| l.pr_number == 106));
     assert!(!links.iter().any(|l| l.session_id == branch_only_sess.id));
 
@@ -1095,11 +1099,13 @@ async fn pr_feedback_stale_changes_requested_does_not_refire_or_exhaust_cap() {
         latest_trusted_changes_requested(Some("none"), std::slice::from_ref(&rev_cr)).len(),
         1
     );
-    assert!(latest_trusted_changes_requested(
-        Some("changes_requested"),
-        &[rev_cr.clone(), rev_dismissed]
-    )
-    .is_empty());
+    assert!(
+        latest_trusted_changes_requested(
+            Some("changes_requested"),
+            &[rev_cr.clone(), rev_dismissed]
+        )
+        .is_empty()
+    );
     assert!(
         latest_trusted_changes_requested(Some("approved"), std::slice::from_ref(&rev_cr))
             .is_empty()
@@ -1916,20 +1922,22 @@ fn pr_feedback_enrich_preserves_concurrent_dispatch_state() {
         "dispatched",
     )
     .expect("mark dispatched");
-    assert!(enrich_created_open_delivery_summary(
-        &runtime.db,
-        &sid,
-        "acme/demo",
-        66,
-        "sha-enrich-1",
-        &inbox_item_id,
-        &wrap_untrusted_block(
-            "Concise summary line",
-            "https://github.com/acme/demo/pull/66",
-            200,
-        ),
-    )
-    .expect("enrich"));
+    assert!(
+        enrich_created_open_delivery_summary(
+            &runtime.db,
+            &sid,
+            "acme/demo",
+            66,
+            "sha-enrich-1",
+            &inbox_item_id,
+            &wrap_untrusted_block(
+                "Concise summary line",
+                "https://github.com/acme/demo/pull/66",
+                200,
+            ),
+        )
+        .expect("enrich")
+    );
     let (dispatch_state, summary_field): (String, Option<String>) = runtime
         .db
         .with_conn(|c| {
@@ -1943,17 +1951,20 @@ fn pr_feedback_enrich_preserves_concurrent_dispatch_state() {
         })
         .unwrap();
     assert_eq!(dispatch_state, "dispatched");
-    assert!(summary_field
-        .as_deref()
-        .is_some_and(|s| s.contains("Concise summary line")));
+    assert!(
+        summary_field
+            .as_deref()
+            .is_some_and(|s| s.contains("Concise summary line"))
+    );
     let item = runtime
         .db
         .get_inbox_item(&inbox_item_id)
         .expect("inbox item");
-    assert!(item
-        .body
-        .as_deref()
-        .is_some_and(|b| b.contains("Concise summary line")));
+    assert!(
+        item.body
+            .as_deref()
+            .is_some_and(|b| b.contains("Concise summary line"))
+    );
     let _ = fs::remove_dir_all(&root);
 }
 
@@ -2139,8 +2150,10 @@ fn post_turn_reconcile_throttles_and_shares_rate_limit() {
     assert!(state.try_begin_project_reconcile("acme/demo", 10_000));
     assert!(!state.try_begin_project_reconcile("ACME/DEMO", 20_000));
     assert!(state.try_begin_project_reconcile("acme/other", 20_000));
-    assert!(state
-        .try_begin_project_reconcile("acme/demo", 10_000 + POST_TURN_RECONCILE_MIN_INTERVAL_MS));
+    assert!(
+        state
+            .try_begin_project_reconcile("acme/demo", 10_000 + POST_TURN_RECONCILE_MIN_INTERVAL_MS)
+    );
 
     state.record_rate_limit("acme/demo", 0, 120, 100_000);
     assert!(!state.is_due("acme/other", 5, 110_000));
