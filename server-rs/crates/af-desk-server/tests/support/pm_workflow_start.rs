@@ -401,6 +401,17 @@ async fn old_project_engine_refuses_user_made_workflows_before_anything_is_saved
     );
 }
 
+const ACP_BRANCH: &str = "if \"acp\" in argv:\n";
+const CLAUDE_MODEL_LIST: &str = r#"if "--print" in argv and "--input-format" in argv:
+    sys.stdin.readline()
+    models = [{"value": "claude-sonnet-4-5"}, {"value": "claude-haiku-4-5"}]
+    models.append({"value": "claude-opus-5-5", "supportedEffortLevels": ["high"]})
+    reply = {"subtype": "success", "request_id": "req_1", "response": {"models": models}}
+    emit({"type": "control_response", "response": reply})
+    sys.exit(0)
+
+"#;
+
 #[tokio::test]
 async fn policy_checks_the_worker_model_when_step_models_use_the_same_flag() {
     let (fx, seeded) = workflow_fixture("wf-policy", "claude").await;
@@ -464,6 +475,17 @@ async fn policy_checks_the_worker_model_when_step_models_use_the_same_flag() {
         "{}",
         starts[1]
     );
+
+    let claude = fx.sub("bin").join("claude");
+    let script = fs::read_to_string(&claude).expect("fake claude");
+    let listing = script.replacen(ACP_BRANCH, &format!("{CLAUDE_MODEL_LIST}{ACP_BRANCH}"), 1);
+    assert_ne!(listing, script);
+    write_exec(&claude, &listing);
+    let (status, body) = fx
+        .api(Method::POST, "/api/providers/claude/refresh-models", None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{}", redact_api_payload(&body));
+    assert_eq!(body["status"], "live", "{}", body["error"]);
 
     let af_script = fs::read_to_string(fx.sub("fake-af.sh")).expect("fake af");
     write_exec(&fx.sub("fake-af.sh"), &format!("{af_script}\n"));

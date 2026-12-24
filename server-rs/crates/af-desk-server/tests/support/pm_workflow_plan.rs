@@ -434,6 +434,26 @@ async fn workflow_changed_between_two_starts_stops_the_second_and_its_retry() {
     assert_eq!(stored_slices(&fx, &seeded), slices_before);
 
     fs::write(&flow_file, "id: ad-copy\n").expect("restore flow");
+    let worktree = fx.sub("wt").display().to_string();
+    git(
+        &fx.sub("alpha"),
+        &["worktree", "add", "-q", "--detach", &worktree],
+    );
+    let board_file = fx.sub("board-all.json");
+    let mut board: Value =
+        serde_json::from_str(&fs::read_to_string(&board_file).expect("board")).expect("board json");
+    assert_eq!(board["projects"][0]["id"], seeded.project_id, "{board}");
+    board["projects"][0]["runs"]
+        .as_array_mut()
+        .expect("runs")
+        .push(json!({
+            "run": "af-run-pm-1",
+            "desired": "live",
+            "card_state": "WORKING",
+            "waiting": {"kind": "none"},
+            "worktree": worktree,
+        }));
+    fs::write(&board_file, board.to_string()).expect("running task on the board");
     let (status, retried) = retry_b(&fx, &plan).await;
     assert_eq!(status, StatusCode::OK, "{retried}");
     let starts = fx.af_start_lines();
