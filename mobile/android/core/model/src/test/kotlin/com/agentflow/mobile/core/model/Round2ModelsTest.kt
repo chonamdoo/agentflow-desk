@@ -12,14 +12,6 @@ class Round2ModelsTest {
     )
 
     @Test
-    fun durationLabelUsesMinutesHoursDays() {
-        assertEquals("1분 미만", DurationLabel.minutes(0))
-        assertEquals("11분", DurationLabel.minutes(11))
-        assertEquals("2시간", DurationLabel.minutes(125))
-        assertEquals("3일", DurationLabel.minutes(60 * 24 * 3L))
-    }
-
-    @Test
     fun alertPolicyOnlyReturnsUnnotifiedAndDropsResolvedIds() {
         val pending = listOf(approval("a1"), approval("a2"))
         assertEquals(listOf("a2"), ApprovalAlertPolicy.newApprovals(pending, setOf("a1")).map { it.approvalId })

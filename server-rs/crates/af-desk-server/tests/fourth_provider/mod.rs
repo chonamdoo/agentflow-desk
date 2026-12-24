@@ -16,6 +16,7 @@ use tokio::net::TcpStream;
 
 mod bot_answer;
 mod bot_binding;
+mod chat_account;
 mod compaction;
 mod missing_features;
 mod unregistered;

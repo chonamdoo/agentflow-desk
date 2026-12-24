@@ -1578,7 +1578,11 @@ async fn run_handoff_or_review(
                 project_paused: false,
                 requested_provider: &req_provider,
                 requested_model: req_model.as_deref(),
-                requested_account: req_account.as_deref(),
+                requested_account: crate::policy_shadow::precheck_account(
+                    db,
+                    &req_provider,
+                    req_account.as_deref(),
+                ),
                 account_ready: true,
                 backup_accounts: Vec::new(),
                 write_targets,

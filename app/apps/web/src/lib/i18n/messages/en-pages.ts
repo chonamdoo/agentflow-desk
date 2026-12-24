@@ -1916,4 +1916,5 @@ export const enPages = {
   "now.idle.waiting": "Waiting for your answer in the inbox",
   "now.idle.starting": "Starting…",
   "now.idle.running": "Working…",
+  "diff.noChangedLines": "No changed lines to show",
 } as const;
