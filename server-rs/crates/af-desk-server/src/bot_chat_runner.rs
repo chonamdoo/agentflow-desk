@@ -1722,20 +1722,7 @@ pub fn compute_bot_resume_binding_hash(input: &BotResumeBindingInput<'_>) -> Str
     af_redact::sha256_hex(payload.as_bytes())
 }
 
-pub fn should_retry_bot_session_not_found(
-    evidence: &TurnExecutionEvidence,
-    error: &ProviderError,
-    cancelled: bool,
-    estop_active: bool,
-    attempt: u8,
-) -> bool {
-    evidence.resume_requested
-        && matches!(error, ProviderError::SessionNotFound { .. })
-        && evidence.is_side_effect_free()
-        && !cancelled
-        && !estop_active
-        && attempt == 0
-}
+pub use crate::providers::should_retry_bot_session_not_found;
 
 pub use crate::bot_shared::{
     compaction_token_threshold_for_window, model_context_window_for_id, should_reseed_bot_resume,

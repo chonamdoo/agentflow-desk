@@ -43,26 +43,15 @@ pub const AUTO_COMPACT_MIN_PREV_TOKENS: i64 = 10_000;
 /// Percentage ceiling (`current * 100 <= previous * 65`) used to detect a >= 35% context drop.
 pub const AUTO_COMPACT_DROP_PERCENT_CEILING: i64 = 65;
 
-/// MCP tool name for listing work items attached to a session.
-pub const MCP_TOOL_WORK_ITEMS_LIST: &str = "desk.session.work_items.list";
-/// MCP tool name for creating or updating a session work item.
-pub const MCP_TOOL_WORK_ITEMS_UPSERT: &str = "desk.session.work_items.upsert";
-/// MCP tool name for transitioning a session work item's status with completion evidence.
-pub const MCP_TOOL_WORK_ITEMS_TRANSITION: &str = "desk.session.work_items.transition";
-/// Canonical MCP server name exposed to general session turns for session-scoped work items.
-pub const SESSION_WORK_ITEMS_MCP_SERVER_NAME: &str = "afdesk_work_items";
-/// Environment variable name carrying the per-turn bearer token for Codex without exposing it in argv.
-pub const SESSION_WORK_ITEMS_TOKEN_ENV_VAR: &str = "AFDESK_WORK_ITEMS_TOKEN";
+pub use crate::mcp_contract::{
+    MCP_TOOL_WORK_ITEMS_LIST, MCP_TOOL_WORK_ITEMS_TRANSITION, MCP_TOOL_WORK_ITEMS_UPSERT,
+    SESSION_WORK_ITEMS_MCP_SERVER_NAME, SESSION_WORK_ITEMS_MCP_TOOLS,
+    SESSION_WORK_ITEMS_TOKEN_ENV_VAR,
+};
 /// Temporary `0600` Claude `--mcp-config` filename prefix for session-scoped work items.
 pub const SESSION_WORK_ITEMS_MCP_FILE_PREFIX: &str = "afdesk-work-items-mcp";
 /// Canonical `mcp_tokens.role` issued for per-turn session-scoped work-item MCP access.
 pub const MCP_ROLE_SESSION_WORK_ITEMS: &str = "session_work_items";
-/// Closed set of work-item MCP tools exposed to session-scoped tokens.
-pub const SESSION_WORK_ITEMS_MCP_TOOLS: [&str; 3] = [
-    MCP_TOOL_WORK_ITEMS_LIST,
-    MCP_TOOL_WORK_ITEMS_UPSERT,
-    MCP_TOOL_WORK_ITEMS_TRANSITION,
-];
 /// Deterministic error code returned when a scoped MCP token requests a different session's work items.
 pub const ERR_MCP_SESSION_SCOPE_MISMATCH: &str = "mcp_session_scope_mismatch";
 

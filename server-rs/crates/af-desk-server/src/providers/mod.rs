@@ -2738,6 +2738,21 @@ impl SupportedProvider {
     }
 }
 
+pub fn should_retry_bot_session_not_found(
+    evidence: &TurnExecutionEvidence,
+    error: &ProviderError,
+    cancelled: bool,
+    estop_active: bool,
+    attempt: u8,
+) -> bool {
+    evidence.resume_requested
+        && matches!(error, ProviderError::SessionNotFound { .. })
+        && evidence.is_side_effect_free()
+        && !cancelled
+        && !estop_active
+        && attempt == 0
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;

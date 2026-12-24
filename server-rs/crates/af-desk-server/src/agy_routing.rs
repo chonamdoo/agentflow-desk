@@ -1967,39 +1967,13 @@ impl RoutingShared {
     }
 }
 
-#[cfg(test)]
-mod tests {
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) mod test_client {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;
 
-    const READ_DEADLINE: Duration = Duration::from_secs(2);
-
-    fn room_spec(pipeline: bool) -> RoutingToolset {
-        RoutingToolset::Room(RoomRouteSpec {
-            enable_room_route: true,
-            handoff_targets: vec!["bot-b".to_string()],
-            allow_complete: pipeline,
-            allow_summary: pipeline,
-            allow_readonly_lookup: false,
-            allow_action_proposal: false,
-            grounding: None,
-        })
-    }
-
-    fn full_research_room_spec() -> RoutingToolset {
-        RoutingToolset::Room(RoomRouteSpec {
-            enable_room_route: true,
-            handoff_targets: vec!["bot-b".to_string()],
-            allow_complete: true,
-            allow_summary: true,
-            allow_readonly_lookup: true,
-            allow_action_proposal: true,
-            grounding: None,
-        })
-    }
-
-    async fn send(
+    pub(crate) async fn send(
         server: &RoutingMcpServer,
         headers: &[(&str, String)],
         method: &str,
@@ -2033,7 +2007,7 @@ mod tests {
         (status, payload)
     }
 
-    async fn post(
+    pub(crate) async fn post(
         server: &RoutingMcpServer,
         headers: &[(&str, String)],
         method: &str,
@@ -2042,7 +2016,7 @@ mod tests {
         send(server, headers, method, body.len(), body).await
     }
 
-    fn valid_headers(server: &RoutingMcpServer) -> Vec<(&'static str, String)> {
+    pub(crate) fn valid_headers(server: &RoutingMcpServer) -> Vec<(&'static str, String)> {
         vec![
             ("Host", format!("127.0.0.1:{}", server.shared.port)),
             ("Authorization", format!("Bearer {}", server.shared.token)),
@@ -2050,7 +2024,7 @@ mod tests {
         ]
     }
 
-    fn call_body(name: &str, arguments: &Value) -> String {
+    pub(crate) fn call_body(name: &str, arguments: &Value) -> String {
         json!({
             "jsonrpc": "2.0",
             "id": 1,
@@ -2060,11 +2034,49 @@ mod tests {
         .to_string()
     }
 
-    async fn call_named(server: &RoutingMcpServer, tool: &str, arguments: &Value) -> Value {
+    pub(crate) async fn call_named(
+        server: &RoutingMcpServer,
+        tool: &str,
+        arguments: &Value,
+    ) -> Value {
         let body = call_body(tool, arguments);
         let (status, reply) = post(server, &valid_headers(server), "POST", &body).await;
         assert_eq!(status, 200, "{reply}");
         reply
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_client::{call_body, call_named, post, send, valid_headers};
+    use super::*;
+    use tokio::io::AsyncReadExt;
+    use tokio::net::TcpStream;
+
+    const READ_DEADLINE: Duration = Duration::from_secs(2);
+
+    fn room_spec(pipeline: bool) -> RoutingToolset {
+        RoutingToolset::Room(RoomRouteSpec {
+            enable_room_route: true,
+            handoff_targets: vec!["bot-b".to_string()],
+            allow_complete: pipeline,
+            allow_summary: pipeline,
+            allow_readonly_lookup: false,
+            allow_action_proposal: false,
+            grounding: None,
+        })
+    }
+
+    fn full_research_room_spec() -> RoutingToolset {
+        RoutingToolset::Room(RoomRouteSpec {
+            enable_room_route: true,
+            handoff_targets: vec!["bot-b".to_string()],
+            allow_complete: true,
+            allow_summary: true,
+            allow_readonly_lookup: true,
+            allow_action_proposal: true,
+            grounding: None,
+        })
     }
 
     async fn call(server: &RoutingMcpServer, arguments: &Value) -> Value {
@@ -2737,107 +2749,6 @@ mod tests {
             }
             other => panic!("unexpected call: {other:?}"),
         }
-    }
-
-    #[tokio::test]
-    async fn r3_12_mcp_proposal_chains_through_the_room_pipeline_with_conversation_grounding() {
-        let db = std::sync::Arc::new(
-            af_desk_db::DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
-                .expect("db"),
-        );
-        let room_id = "room-r3-12";
-        af_desk_db::test_support::seed_room_bots(&db, &["bot-a"]);
-        db.create_or_upsert_p4_room(&json!({
-            "roomId": room_id,
-            "name": room_id,
-            "mode": "coordinator",
-            "memberBotIds": ["bot-a"],
-            "starterPrompt": "go"
-        }))
-        .expect("room");
-        db.with_conn(|conn| {
-            conn.execute(
-                "INSERT INTO p4_room_messages
-                    (msg_id, room_id, chain_id, origin_class, author_ref, taint, body_ref, body_text, body_sha256, envelope_xml, created_at, seq_order)
-                 VALUES ('owner-msg-1', ?1, NULL, 'owner', 'a', 0, 'ref', '모바일 먼저 출시합니다', 'sha', NULL, 1, 1)",
-                af_desk_db::rusqlite::params![room_id],
-            )?;
-            Ok(())
-        })
-        .expect("owner message");
-        let data_dir = std::env::temp_dir().join(format!("af-r3-12-{}", std::process::id()));
-        let scope = crate::decision_grounding::RoomGroundingScope::new(
-            std::sync::Arc::clone(&db),
-            data_dir,
-            room_id.to_string(),
-        );
-        let server = RoutingMcpServer::start(RoutingToolset::Room(RoomRouteSpec {
-            enable_room_route: true,
-            handoff_targets: vec!["bot-b".to_string()],
-            allow_complete: true,
-            allow_summary: true,
-            allow_readonly_lookup: false,
-            allow_action_proposal: true,
-            grounding: Some(scope.clone()),
-        }))
-        .await
-        .expect("start");
-        server.decision_gate().open();
-        let reply = call_named(
-            &server,
-            PROPOSE_NEXT_ACTIONS_TOOL,
-            &json!({
-                "reason": "R3-12 room MCP conversation grounding",
-                "options": [{
-                    "optionId": "opt-1",
-                    "actionKind": "dismiss",
-                    "label": "Hold",
-                    "pros": [{
-                        "text": "Owner said mobile first",
-                        "evidence": [{ "kind": "conversation_ref", "quote": "모바일 먼저 출시" }]
-                    }],
-                    "cons": [{
-                        "text": "Forged owner statement",
-                        "evidence": [{ "kind": "conversation_ref", "quote": "웹은 다음 분기에 출시합니다" }]
-                    }]
-                }]
-            }),
-        )
-        .await;
-        assert_eq!(reply["result"]["isError"], false, "{reply}");
-        let call = server.close_and_take().expect("recorded");
-        match &call {
-            RoutingCall::Room(route) => {
-                let proposal = route.action_proposal.as_ref().expect("proposal");
-                assert!(
-                    proposal.grounded,
-                    "the MCP handler must ground the proposal"
-                );
-                assert_eq!(
-                    proposal.options[0].pros[0].evidence[0]
-                        .message_id
-                        .as_deref(),
-                    Some("owner-msg-1")
-                );
-                assert!(proposal.options[0].cons.is_empty());
-                let ev = proposal.evidence.as_ref().expect("unverified evidence");
-                assert_eq!(ev.unverified[0].code.as_deref(), Some("quote_not_found"));
-            }
-            other => panic!("unexpected call: {other:?}"),
-        }
-        let (_, insert) =
-            crate::room_runner::parse_and_ground_room_response(&scope, "agy", "", Some(call)).await;
-        let insert = insert.expect("proposal insert");
-        let options: Value = serde_json::from_str(&insert.options_json).expect("options json");
-        let filled = &options[0]["pros"][0]["evidence"][0];
-        assert_eq!(filled["messageId"], "owner-msg-1");
-        assert_eq!(filled["quote"], "모바일 먼저 출시");
-        assert!(options[0].get("cons").is_none_or(|c| c == &json!([])));
-        let evidence: Value =
-            serde_json::from_str(insert.evidence_json.as_deref().expect("evidence json"))
-                .expect("evidence json");
-        assert_eq!(evidence["unverified"][0]["code"], "quote_not_found");
-        assert_eq!(evidence["unverified"][0]["origin"], "host");
     }
 
     #[test]

@@ -639,6 +639,23 @@ fn validate_strict_input_node(schema: &Value, path: &str, is_root: bool) -> Resu
     Ok(())
 }
 
+/// MCP tool name for listing work items attached to a session.
+pub const MCP_TOOL_WORK_ITEMS_LIST: &str = "desk.session.work_items.list";
+/// MCP tool name for creating or updating a session work item.
+pub const MCP_TOOL_WORK_ITEMS_UPSERT: &str = "desk.session.work_items.upsert";
+/// MCP tool name for transitioning a session work item's status with completion evidence.
+pub const MCP_TOOL_WORK_ITEMS_TRANSITION: &str = "desk.session.work_items.transition";
+/// Canonical MCP server name exposed to general session turns for session-scoped work items.
+pub const SESSION_WORK_ITEMS_MCP_SERVER_NAME: &str = "afdesk_work_items";
+/// Environment variable name carrying the per-turn bearer token for Codex without exposing it in argv.
+pub const SESSION_WORK_ITEMS_TOKEN_ENV_VAR: &str = "AFDESK_WORK_ITEMS_TOKEN";
+/// Closed set of work-item MCP tools exposed to session-scoped tokens.
+pub const SESSION_WORK_ITEMS_MCP_TOOLS: [&str; 3] = [
+    MCP_TOOL_WORK_ITEMS_LIST,
+    MCP_TOOL_WORK_ITEMS_UPSERT,
+    MCP_TOOL_WORK_ITEMS_TRANSITION,
+];
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
