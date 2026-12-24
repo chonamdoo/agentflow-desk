@@ -44,6 +44,14 @@ const SETTINGS: &[(&str, Rule)] = &[
     ("appearance.theme", Rule::Known),
     ("appearance.language", Rule::Known),
     ("compaction.autoCompactThresholdPercent", Rule::Known),
+    (
+        "compaction.idleCompactEnabled",
+        Rule::Value(boolean_or_null),
+    ),
+    (
+        "compaction.idleCompactMinUsedPercent",
+        Rule::Value(idle_percent_or_null),
+    ),
     ("followups.enabled", Rule::Known),
     ("followups.sendOnClick", Rule::Known),
     ("automations.enabled", Rule::Known),
@@ -182,6 +190,16 @@ fn boolean_or_null(value: &Value, label: &str) -> Result<(), String> {
         return Ok(());
     }
     Err(format!("{label} must be a boolean or null"))
+}
+
+fn idle_percent_or_null(value: &Value, label: &str) -> Result<(), String> {
+    match value.as_i64() {
+        Some(percent) if (40..=90).contains(&percent) => Ok(()),
+        None if value.is_null() => Ok(()),
+        _ => Err(format!(
+            "{label} must be an integer between 40 and 90, or null"
+        )),
+    }
 }
 
 fn text_or_null(value: &Value, label: &str) -> Result<(), String> {
@@ -586,4 +604,116 @@ pub(crate) fn validate_changed_settings(
     check_fields(fields, &saved, &names, &mut Vec::new())
         .and_then(|()| check_new_budget_ids(patch, &saved))
         .map_err(invalid_patch)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SETTINGS_SOURCE: &str =
+        include_str!("../../../../app/packages/contracts/src/settings.ts");
+    const TOKEN_SAVER_SOURCE: &str =
+        include_str!("../../../../app/packages/contracts/src/token-saver.ts");
+
+    fn without_block_comments(source: &str) -> String {
+        let mut parts = source.split("/*");
+        let mut code = parts.next().unwrap_or_default().to_string();
+        for part in parts {
+            code.push_str(part.split_once("*/").expect("closed comment").1);
+        }
+        code
+    }
+
+    fn declaration<'a>(sources: &'a [String], name: &str) -> Option<&'a str> {
+        let start = format!("const {name} = ");
+        sources
+            .iter()
+            .find_map(|source| source.split_once(&start).map(|(_, rest)| rest))
+    }
+
+    fn is_object(expression: &str) -> bool {
+        let compact: String = expression.split_whitespace().take(2).collect();
+        compact.starts_with("z.object(") || compact.starts_with("z.preprocess(")
+    }
+
+    fn entries(expression: &str) -> Vec<&str> {
+        let body = expression.split_once(".object(").expect("object schema").1;
+        let body = body.trim_start().strip_prefix('{').expect("object literal");
+        let mut depth = 0usize;
+        let mut start = 0;
+        let mut found = Vec::new();
+        for (index, character) in body.char_indices() {
+            match character {
+                '(' | '[' | '{' => depth += 1,
+                ')' | ']' | '}' if depth == 0 => {
+                    found.push(&body[start..index]);
+                    break;
+                }
+                ')' | ']' | '}' => depth -= 1,
+                ',' if depth == 0 => {
+                    found.push(&body[start..index]);
+                    start = index + 1;
+                }
+                _ => {}
+            }
+        }
+        found
+            .into_iter()
+            .map(str::trim)
+            .filter(|entry| !entry.is_empty())
+            .collect()
+    }
+
+    fn contract_names(sources: &[String], expression: &str, prefix: &str, names: &mut Vec<String>) {
+        for entry in entries(expression) {
+            let (key, value) = entry.split_once(':').expect("keyed entry");
+            let path = format!("{prefix}{}", key.trim());
+            let value = value.trim();
+            let head = value
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .next()
+                .unwrap_or_default();
+            let nested = if is_object(value) {
+                Some(value)
+            } else {
+                declaration(sources, head).filter(|schema| is_object(schema))
+            };
+            match nested {
+                Some(schema) => contract_names(sources, schema, &format!("{path}."), names),
+                None => names.push(path),
+            }
+        }
+    }
+
+    #[test]
+    fn every_contract_setting_name_is_registered() {
+        let sources = [SETTINGS_SOURCE, TOKEN_SAVER_SOURCE].map(without_block_comments);
+        let schema = declaration(&sources, "SettingsObject").expect("settings schema");
+        let mut contract = Vec::new();
+        contract_names(&sources, schema, "", &mut contract);
+        for expected in [
+            "providers.orchestrator.model",
+            "af.progress.maxRetries",
+            "tokenSaver.roles.pm",
+            "compaction.idleCompactEnabled",
+            "skills.autoLoad",
+        ] {
+            assert!(contract.iter().any(|name| name == expected), "{expected}");
+        }
+
+        let registered = known_settings();
+        let registered: Vec<(&str, Rule)> = registered
+            .iter()
+            .map(|(path, rule)| (path.as_str(), *rule))
+            .collect();
+        let missing: Vec<&String> = contract
+            .iter()
+            .filter(|name| {
+                name.split('.')
+                    .fold(registered.clone(), |names, part| names_below(&names, part))
+                    .is_empty()
+            })
+            .collect();
+        assert!(missing.is_empty(), "{missing:?}");
+    }
 }

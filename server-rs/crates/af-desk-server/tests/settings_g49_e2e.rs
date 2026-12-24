@@ -2275,6 +2275,10 @@ fn app_settings() -> Vec<Value> {
             "id": "b1", "projectId": null, "period": "monthly",
             "limitUsd": 20.0, "warnAtPercent": 80, "enabled": true
         }] } }),
+        json!({ "compaction": { "idleCompactEnabled": null, "idleCompactMinUsedPercent": null } }),
+        json!({ "compaction": { "idleCompactEnabled": false, "idleCompactMinUsedPercent": 40 } }),
+        json!({ "compaction": { "idleCompactEnabled": true } }),
+        json!({ "compaction": { "idleCompactMinUsedPercent": 90 } }),
     ]
 }
 
@@ -2354,6 +2358,26 @@ async fn unknown_names_and_out_of_range_values_are_refused_without_saving_anythi
             json!({ "skills": { "autoLoad": "yes" } }),
         ),
         (
+            "compaction.idleCompactEnabled",
+            json!({ "compaction": { "idleCompactEnabled": "yes" } }),
+        ),
+        (
+            "compaction.idleCompactMinUsedPercent",
+            json!({ "compaction": { "idleCompactMinUsedPercent": 39 } }),
+        ),
+        (
+            "compaction.idleCompactMinUsedPercent",
+            json!({ "compaction": { "idleCompactMinUsedPercent": 91 } }),
+        ),
+        (
+            "compaction.idleCompactMinUsedPercent",
+            json!({ "compaction": { "idleCompactMinUsedPercent": 50.5 } }),
+        ),
+        (
+            "compaction.idleCompactMinUsedPercent",
+            json!({ "compaction": { "idleCompactMinUsedPercent": "50" } }),
+        ),
+        (
             "usage.budgets[0].limitUsd",
             json!({ "usage": { "budgets": [budget("b1", -5.0, 80)] } }),
         ),
@@ -2408,6 +2432,11 @@ async fn every_setting_the_apps_send_is_accepted() {
     }
     let (status, whole) = http_req(port, Method::GET, "/api/settings", None).await;
     assert_eq!(status, StatusCode::OK, "{whole}");
+    assert_eq!(whole["compaction"]["idleCompactEnabled"], true, "{whole}");
+    assert_eq!(
+        whole["compaction"]["idleCompactMinUsedPercent"], 90,
+        "{whole}"
+    );
     for section in [
         "imageGeneration",
         "notifications",
