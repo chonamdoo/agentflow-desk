@@ -85,6 +85,8 @@ impl DbError {
     }
 }
 
+pub type ProtectedLoginDirs = fn(&Path, Option<&str>) -> Vec<String>;
+
 #[derive(Clone)]
 pub struct DeskDb {
     pub(crate) personal_assist_ready: bool,
@@ -93,6 +95,7 @@ pub struct DeskDb {
     pub(crate) path: Option<PathBuf>,
     pub(crate) migrations_dir: Option<PathBuf>,
     pub(crate) last_access_ms: Arc<AtomicI64>,
+    pub(crate) protected_login_dirs: Option<ProtectedLoginDirs>,
 }
 
 impl DeskDb {
@@ -117,6 +120,7 @@ impl DeskDb {
             path: Some(db_path.to_path_buf()),
             migrations_dir: migrations_dir.map(Path::to_path_buf),
             last_access_ms: Arc::new(AtomicI64::new(Utc::now().timestamp_millis())),
+            protected_login_dirs: None,
         })
     }
 
@@ -130,7 +134,12 @@ impl DeskDb {
             path: None,
             migrations_dir: migrations_dir.map(Path::to_path_buf),
             last_access_ms: Arc::new(AtomicI64::new(Utc::now().timestamp_millis())),
+            protected_login_dirs: None,
         })
+    }
+
+    pub fn set_protected_login_dirs(&mut self, resolve: ProtectedLoginDirs) {
+        self.protected_login_dirs = Some(resolve);
     }
 
     pub fn data_dir(&self) -> Option<&Path> {

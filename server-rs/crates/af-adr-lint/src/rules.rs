@@ -20,6 +20,7 @@ use crate::text::{first_added_in_span, is_word_end, is_word_start, split_top_lev
 mod doc_refs;
 mod g1_pending;
 mod gallery_pending;
+mod provider_names;
 mod unrun_tests;
 
 pub use doc_refs::{
@@ -30,6 +31,11 @@ pub use doc_refs::{
 };
 pub use g1_pending::check_g1_pending_list;
 pub use gallery_pending::check_gallery_pending_list;
+pub use provider_names::{
+    PROVIDER_NAMES_LIST, PROVIDER_NAMES_RULE, PROVIDER_NAMES_RULE_SOURCE, PROVIDER_REGISTRY_SOURCE,
+    check_provider_names_list_diff, check_provider_names_repo, render_provider_names_pending,
+    scan_provider_names,
+};
 pub use unrun_tests::{check_unrun_tests_list_diff, check_unrun_tests_repo};
 
 pub struct RuleContext {

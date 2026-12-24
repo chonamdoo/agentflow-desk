@@ -406,7 +406,7 @@ class AndroidWiringServerTest : WiringServerCase() {
 
         compose.onNodeWithTag("settings-host-remove-${firstHost.id}").performClick()
         compose.onNodeWithText("지우기").performClick()
-        await { vm.state.value.profiles.isEmpty() && vm.state.value.activeProfile == null }
+        await { vm.state.value.profiles.isEmpty() && vm.state.value.activeProfile == null && !vm.state.value.isBusy }
         assertEquals(null, runBlocking { store.readToken(firstHost.id) })
         assertEquals(null, title(firstSession))
     }
