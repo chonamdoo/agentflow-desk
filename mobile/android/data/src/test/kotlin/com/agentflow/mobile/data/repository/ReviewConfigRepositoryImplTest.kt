@@ -21,6 +21,7 @@ import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -78,6 +79,31 @@ class ReviewConfigRepositoryImplTest {
             listOf("floor 값이 없습니다", "required 값이 없습니다", "runnerMaxParallelCap 값이 없습니다", "effectiveMaxParallel 값이 없습니다", "maxRoundsCap 값이 없습니다"),
             status.parseIssues,
         )
+    }
+
+    @Test
+    fun updateRequestCarriesRevisionAndSnakeCasePolicyOnly() {
+        val draft = ReviewPolicyDraft(
+            revision = "rev-2",
+            parallel = false,
+            maxRounds = 1,
+            slots = listOf(ReviewPolicySlot(" s1 ", ReviewCandidate("claude", "acc-c1", "opus", " "), listOf(ReviewCandidate("codex", "default")))),
+        )
+        val body = ReviewConfigMapper.buildUpdateRequest("p1", draft)
+        assertEquals("p1", body["projectId"]!!.jsonPrimitive.content)
+        assertEquals("rev-2", body["revision"]!!.jsonPrimitive.content)
+        val policy = body["policy"]!!.jsonObject
+        assertEquals("rev-2", policy["revision"]!!.jsonPrimitive.content)
+        assertEquals("false", policy["parallel"]!!.jsonPrimitive.content)
+        assertEquals("1", policy["max_rounds"]!!.jsonPrimitive.content)
+        val slot = policy["slots"]!!.jsonArray.single().jsonObject
+        assertEquals("s1", slot["id"]!!.jsonPrimitive.content)
+        val primary = slot["primary"]!!.jsonObject
+        assertEquals(setOf("provider", "account_id", "model"), primary.keys)
+        assertEquals("codex", slot["backups"]!!.jsonArray.single().jsonObject["provider"]!!.jsonPrimitive.content)
+        val noRevision = ReviewConfigMapper.buildUpdateRequest("p1", draft.copy(revision = null))
+        assertFalse(noRevision.containsKey("revision"))
+        assertFalse(noRevision["policy"]!!.jsonObject.containsKey("revision"))
     }
 
     @Test

@@ -74,4 +74,15 @@ class PairingFlowReducerTest {
         assertNull(retried.state.pairingFailure?.retryPayload)
         assertTrue(retried.effects.isEmpty())
     }
+
+    @Test
+    fun retryWithoutASafePayloadDoesNothing() {
+        val failed = ConnectionUiState(
+            pairingStep = PairingStep.FAILED,
+            pairingFailure = PairingFailure(PairingFailureReason.RESPONSE_LOST, "lost"),
+        )
+        val retried = ConnectionReducer.reduce(failed, ConnectionUiIntent.RetryPairing(nowMs = 0L))
+        assertEquals(failed, retried.state)
+        assertTrue(retried.effects.isEmpty())
+    }
 }

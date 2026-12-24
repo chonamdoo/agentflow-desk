@@ -429,4 +429,75 @@ class UnifiedChatComposerLayoutTest {
         assertEquals(0, sends)
         assertEquals(2, interruptClicks)
     }
+
+    @Test
+    fun roomStoppingShowsStoppingIndicatorInsteadOfSendOrStopAt360dp() {
+        composeRule.mainClock.autoAdvance = false
+        val botA = sampleBot("bot-a", "Alpha")
+        val botB = sampleBot("bot-b", "Beta")
+        val room = RoomSummary(
+            roomId = "room-stopping",
+            name = "중단 점검실",
+            mode = "coordinator",
+            memberCount = 2,
+            turnSeq = 1,
+            state = "TURN_ACTIVE",
+            chainStatus = "running",
+            turnOwner = "bot-a",
+            hopCount = 1,
+            maxHops = 5,
+            members = listOf("bot-a", "bot-b"),
+        )
+        val stoppingState = RoomThreadUiState(
+            roomId = "room-stopping",
+            room = room,
+            isStopping = true,
+        )
+        var darkTheme by mutableStateOf(true)
+        var stopRoomClicks = 0
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = darkTheme) {
+                Box(modifier = Modifier.width(360.dp).height(760.dp)) {
+                    RoomThreadScreen(
+                        state = stoppingState,
+                        installedBots = persistentListOf(botA, botB),
+                        scope = MobileScope.MOBILE_STANDARD.wire,
+                        estopActive = false,
+                        hostMode = HostMode.NORMAL,
+                        nowMs = 12_000L,
+                        onEditInput = {},
+                        onInsertMention = {},
+                        onSendMessage = {},
+                        onRetryDelivery = { error("No pending delivery") },
+                        onDiscardDelivery = { error("No pending delivery") },
+                        onUpdateRoom = { _, _, _ -> },
+                        onStopRoom = { stopRoomClicks += 1 },
+                        onRetry = {},
+                        onBack = {},
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            }
+        }
+
+        for (isDark in listOf(true, false)) {
+            darkTheme = isDark
+            pumpFrames()
+            composeRule.onAllNodesWithContentDescription("보내기").assertCountEquals(0)
+            composeRule.onAllNodesWithContentDescription("멈추기").assertCountEquals(0)
+            composeRule.onAllNodesWithContentDescription("멈추는 중…").assertCountEquals(1)
+            val stoppingNode = composeRule.onNodeWithContentDescription("멈추는 중…")
+            stoppingNode.assertIsDisplayed()
+            val bounds = stoppingNode.getUnclippedBoundsInRoot()
+            println("LAYOUT_MEASURE room_composer_stopping dark=$isDark left=${bounds.left.value} right=${bounds.right.value} top=${bounds.top.value} bottom=${bounds.bottom.value} width=${(bounds.right - bounds.left).value} height=${(bounds.bottom - bounds.top).value}")
+            assertTrue(bounds.left.value >= 0f)
+            assertTrue(bounds.right.value <= 360.5f)
+            assertEquals(48f, (bounds.right - bounds.left).value, 0.5f)
+            assertEquals(48f, (bounds.bottom - bounds.top).value, 0.5f)
+            assertTrue(bounds.top.value > 500f)
+            stoppingNode.performClick()
+            pumpFrames()
+        }
+        assertEquals(0, stopRoomClicks)
+    }
 }

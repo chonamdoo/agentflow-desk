@@ -19,13 +19,18 @@ import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.model.ApprovalFeedState
 import com.agentflow.mobile.core.model.ApprovalReadFailureKind
+import com.agentflow.mobile.core.model.ApprovalScreenReadState
 import com.agentflow.mobile.core.model.DeskSnapshot
 import com.agentflow.mobile.core.model.EstopState
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.TailscaleTransportKind
 import com.agentflow.mobile.domain.mvi.HomeUiState
+import com.agentflow.mobile.domain.mvi.InboxUiState
+import com.agentflow.mobile.ui.screens.ApprovalScreen
 import com.agentflow.mobile.ui.screens.BoardScreen
+import com.agentflow.mobile.ui.screens.resolveApprovalDetailReadState
 import com.agentflow.mobile.ui.screens.titleKo
+import org.junit.Assert.assertEquals
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -114,5 +119,39 @@ class ApprovalEmptyErrorParityTest {
         phase.value = 3
         composeRule.onAllNodesWithText("저장된 승인 요청").assertCountEquals(0)
         composeRule.onNodeWithText("저장된 작업").performScrollTo().assertIsDisplayed()
+    }
+
+    @Test
+    fun approvalDetailPreservesMalformedResponseWithoutRawParserLeak() {
+        val malformed = ApprovalScreenReadState.Error(
+            kind = ApprovalReadFailureKind.MALFORMED_RESPONSE,
+            message = "스냅샷 응답 형식을 해석하지 못했습니다. 잠시 후 다시 시도하세요.",
+        )
+        val homeState = HomeUiState(
+            activeHost = host(),
+            errorMessage = "Unexpected JSON token at offset 0: Expected start of the object",
+        )
+        val resolved = resolveApprovalDetailReadState(malformed, homeState)
+        assertEquals(malformed, resolved)
+
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                Box(Modifier.width(360.dp).fillMaxSize()) {
+                    ApprovalScreen(
+                        item = null,
+                        inbox = InboxUiState(readState = malformed),
+                        nowMs = 1_765_000_000_000L,
+                        dispatch = {},
+                        onBack = {},
+                        readStateOverride = resolved,
+                        onRetry = {},
+                    )
+                }
+            }
+        }
+        composeRule.onNodeWithText("승인 요청 형식을 해석하지 못했습니다").assertIsDisplayed()
+        composeRule.onNodeWithText("스냅샷 응답 형식을 해석하지 못했습니다. 잠시 후 다시 시도하세요.").assertIsDisplayed()
+        composeRule.onAllNodesWithText("승인 서버에 연결할 수 없습니다").assertCountEquals(0)
+        composeRule.onAllNodesWithText("Unexpected JSON", substring = true).assertCountEquals(0)
     }
 }

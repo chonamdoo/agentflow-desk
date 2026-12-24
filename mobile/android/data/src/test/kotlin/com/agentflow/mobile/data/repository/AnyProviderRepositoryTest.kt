@@ -1,7 +1,9 @@
 package com.agentflow.mobile.data.repository
 
 import com.agentflow.mobile.core.model.AccountFailoverProjection
+import com.agentflow.mobile.core.model.CliInstallState
 import com.agentflow.mobile.core.model.HostProfile
+import com.agentflow.mobile.core.model.ProviderId
 import com.agentflow.mobile.core.model.TailscaleTransportKind
 import com.agentflow.mobile.core.network.dto.DeskSettingsDto
 import com.agentflow.mobile.core.network.dto.ProviderAccountDetailDto
@@ -9,11 +11,15 @@ import com.agentflow.mobile.core.network.dto.ProviderAccountEnvelopeDto
 import com.agentflow.mobile.core.network.dto.ProviderAccountsResponseDto
 import com.agentflow.mobile.core.network.dto.RateLimitWindowDto
 import com.agentflow.mobile.core.network.dto.RateLimitsDto
+import com.agentflow.mobile.core.network.dto.ServerUpdateStatusDto
+import com.agentflow.mobile.core.network.dto.SetupCheckDto
+import com.agentflow.mobile.core.network.dto.SetupStatusResponseDto
 import com.agentflow.mobile.core.network.dto.SnapshotResponseDto
 import com.agentflow.mobile.core.network.interceptor.HostBinding
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import retrofit2.Response
 
@@ -78,5 +84,38 @@ class AnyProviderRepositoryTest {
         )
         assertEquals(listOf("노바 로컬"), slices.filterNot { it.usesLogin }.map { it.providerName })
         assertEquals("정해지지 않음", loaded.providers.nameOf(null))
+    }
+
+    @Test
+    fun cliRowsFollowTheServerProviderList() = runTest {
+        val api = object : StubApiService() {
+            override suspend fun getSnapshot(): Response<SnapshotResponseDto> =
+                Response.success(SnapshotResponseDto(providers = newProviderDescriptors))
+
+            override suspend fun getServerUpdates(refresh: Int?): Response<ServerUpdateStatusDto> =
+                Response.success(ServerUpdateStatusDto(current = "0.7.14"))
+
+            override suspend fun getSetupStatus(refresh: Int?): Response<SetupStatusResponseDto> = Response.success(
+                SetupStatusResponseDto(
+                    checks = listOf(
+                        SetupCheckDto(id = "claude", label = "Claude Code", state = "ok", installed = true, version = "1.0.0"),
+                        SetupCheckDto(id = "aurora-cli", label = "오로라 CLI", state = "ok", installed = true, version = "3.2.1"),
+                        SetupCheckDto(id = "git", label = "Git", state = "ok", installed = true, version = "2.50.0"),
+                    ),
+                ),
+            )
+        }
+
+        val overview = UpdatesRepositoryImpl(hosts(), api).loadOverview(refresh = false).getOrThrow()
+        val tools = overview.providerCliTools.associateBy { it.provider }
+
+        assertEquals(listOf("claude", "codex", "agy", "aurora", "nova-local"), overview.providerCliTools.map { it.provider.wire })
+        assertEquals("오로라 CLI", tools.getValue(ProviderId("aurora")).label)
+        assertEquals("3.2.1", tools.getValue(ProviderId("aurora")).currentVersion)
+        assertEquals("노바 로컬 CLI", tools.getValue(ProviderId("nova-local")).label)
+        assertEquals(CliInstallState.UNKNOWN, tools.getValue(ProviderId("nova-local")).installState)
+        assertTrue(tools.getValue(ProviderId("nova-local")).setupMessage.contains("설치 정보를 보내지 않았습니다"))
+        assertEquals("", tools.getValue(ProviderId("claude")).setupMessage)
+        assertEquals(listOf("git"), overview.systemCliTools.map { it.id })
     }
 }

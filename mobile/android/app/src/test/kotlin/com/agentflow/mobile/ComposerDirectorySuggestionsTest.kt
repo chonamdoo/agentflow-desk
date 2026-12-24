@@ -453,6 +453,69 @@ class ComposerDirectorySuggestionsTest {
     }
 
     @Test
+    fun keyboardNavigationSelectsSuggestionWithoutAutoSend() {
+        var draft by mutableStateOf("")
+        var sends = 0
+        lateinit var inputModes: InputModeManager
+        val source = ComposerDirectorySource(
+            hostId = "host-1",
+            baseUrl = "https://desk.example",
+            pairedAt = 10L,
+        ) { _, skills ->
+            Result.success(
+                if (skills) listOf("review-pr", "deploy-check") else listOf("src/Main.kt"),
+            )
+        }
+
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = true) {
+                inputModes = LocalInputModeManager.current
+                CompositionLocalProvider(LocalComposerDirectory provides source) {
+                    UnifiedChatComposer(
+                        value = draft,
+                        placeholder = "메시지를 입력하세요",
+                        canSend = draft.isNotBlank(),
+                        isSending = false,
+                        onEdit = { draft = it },
+                        onSend = { sends += 1 },
+                        directoryTarget = ComposerDirectoryTarget.Session("sess-key"),
+                    )
+                }
+            }
+        }
+
+        val input = composeRule.onNodeWithTag("composer-input")
+        input.performClick()
+        input.performTextInput("/")
+        composeRule.waitForIdle()
+
+        suggestionNode("review-pr").assertIsDisplayed()
+        suggestionNode("deploy-check").assertIsDisplayed()
+
+        composeRule.runOnIdle { inputModes.requestInputMode(InputMode.Keyboard) }
+        composeRule.onNodeWithTag("composer-directory-dismiss")
+            .performSemanticsAction(SemanticsActions.RequestFocus)
+            .assertIsFocused()
+            .performKeyInput { pressKey(Key.Tab) }
+        composeRule.waitForIdle()
+
+        composeRule.onNodeWithTag("composer-directory-item-review-pr")
+            .assertIsFocused()
+            .performKeyInput { pressKey(Key.DirectionDown) }
+        composeRule.waitForIdle()
+
+        composeRule.onNodeWithTag("composer-directory-item-deploy-check")
+            .assertIsFocused()
+            .performKeyInput { pressKey(Key.Enter) }
+        composeRule.waitForIdle()
+
+        assertEquals("/skill:deploy-check ", draft)
+        assertEquals(0, sends)
+        suggestionNodes("review-pr").assertCountEquals(0)
+        suggestionNodes("deploy-check").assertCountEquals(0)
+    }
+
+    @Test
     fun escapeFromFocusedSuggestionDismissesPanelKeepingDraftWithoutSending() {
         var draft by mutableStateOf("")
         var sends = 0

@@ -17,7 +17,9 @@ import com.agentflow.mobile.domain.repository.BiometricKeyProvider
 import com.agentflow.mobile.domain.repository.PairingFailedException
 import com.agentflow.mobile.domain.repository.PairingFailureReason
 import com.agentflow.mobile.domain.usecase.ConnectRemoteHostUseCase
+import java.net.ConnectException
 import java.net.SocketTimeoutException
+import java.net.UnknownHostException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -155,6 +157,16 @@ class HostConnectionPairingTest {
     }
 
     @Test
+    fun dnsFailureOnTheProbeIsHostNotFoundAndNeverPostsTheCode() = runTest {
+        val api = ScriptedApi(environment = { throw UnknownHostException("Unable to resolve host \"macbookpro.tail64535c.ts.net\"") })
+        val failure = repository(api).pairFromPayload(payload, "Pixel").pairingFailure()
+
+        assertEquals(PairingFailureReason.HOST_NOT_FOUND, failure.reason)
+        assertFalse(failure.exchangeRequestSent)
+        assertTrue(api.exchangeRequests.isEmpty())
+    }
+
+    @Test
     fun bodyless2xxExchangeResponseIsResponseLostAndNotServerRejected() = runTest {
         val api = ScriptedApi(exchange = { Response.success(204, null as PairExchangeResponseDto?) })
         val failure = repository(api).pairFromPayload(payload, "Pixel").pairingFailure()
@@ -168,6 +180,14 @@ class HostConnectionPairingTest {
         val failure = repository(api).pairFromPayload(payload, "Pixel").pairingFailure()
         assertEquals(PairingFailureReason.RESPONSE_LOST, failure.reason)
         assertTrue(failure.exchangeRequestSent)
+    }
+
+    @Test
+    fun postThatNeverConnectedIsStillSafeToRetry() = runTest {
+        val api = ScriptedApi(exchange = { throw ConnectException("refused") })
+        val failure = repository(api).pairFromPayload(payload, "Pixel").pairingFailure()
+        assertEquals(PairingFailureReason.NOT_ON_TAILNET, failure.reason)
+        assertFalse(failure.exchangeRequestSent)
     }
 
     @Test
@@ -195,6 +215,19 @@ class HostConnectionPairingTest {
         assertEquals("env-probed", api.exchangeRequests.single().env)
         assertEquals(listOf("cds_session"), store.tokens.values.toList())
         assertFalse(store.tokens.values.any { it.startsWith("afp_") })
+    }
+
+    @Test
+    fun manualSessionTokenIsStillStoredDirectly() = runTest {
+        val api = ScriptedApi()
+        val store = MemoryStore()
+        val useCase = ConnectRemoteHostUseCase(repository(api, store))
+
+        val result = useCase.connectManual(displayName = "", rawEndpoint = "macbookpro.tail64535c.ts.net", bearerToken = "cds_direct")
+
+        assertTrue(result.isSuccess)
+        assertTrue(api.calls.isEmpty())
+        assertEquals(listOf("cds_direct"), store.tokens.values.toList())
     }
 
     @Test

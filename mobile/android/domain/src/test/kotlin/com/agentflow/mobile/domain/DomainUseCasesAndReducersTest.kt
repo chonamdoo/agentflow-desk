@@ -38,6 +38,7 @@ import com.agentflow.mobile.domain.repository.BiometricSigner
 import com.agentflow.mobile.domain.repository.EstopRepository
 import com.agentflow.mobile.domain.repository.HostConnectionRepository
 import com.agentflow.mobile.domain.usecase.ConnectRemoteHostUseCase
+import com.agentflow.mobile.domain.usecase.OrderApprovalsNarrowFirstUseCase
 import com.agentflow.mobile.domain.usecase.ResolveApprovalUseCase
 import com.agentflow.mobile.domain.usecase.ToggleGlobalHaltUseCase
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -75,6 +76,17 @@ class DomainUseCasesAndReducersTest {
         expiresAtEpochMs = expiresAt,
         cardId = "card-$id",
     )
+
+    @Test
+    fun ordersApprovalsNarrowFirstPuttingHighRiskAndIrreversibleFirst() {
+        val orderer = OrderApprovalsNarrowFirstUseCase()
+        val low = sampleApproval("a-send", ActionClass.SEND, reversible = true, expiresAt = 2_000L)
+        val high = sampleApproval("a-fin", ActionClass.FINANCIAL, reversible = false, expiresAt = 5_000L)
+        val irrev = sampleApproval("a-write", ActionClass.WRITE_EXTERNAL, reversible = false, expiresAt = 3_000L)
+
+        val ordered = orderer(listOf(low, irrev, high))
+        assertEquals(listOf("a-fin", "a-write", "a-send"), ordered.map { it.approvalId })
+    }
 
     @Test
     fun resolveApprovalRefusesAlwaysPromotionAndMissingBiometricForFinancialActions() = runTest {

@@ -6,9 +6,11 @@ import com.agentflow.mobile.core.model.RoomCardEvidenceState
 import com.agentflow.mobile.core.model.RoomCardRemoteSettledException
 import com.agentflow.mobile.core.model.RoomOwnerCardKind
 import com.agentflow.mobile.core.model.RoomOwnerCardStatus
+import com.agentflow.mobile.core.model.RoomReplyTarget
 import com.agentflow.mobile.core.model.RoomSendMode
 import com.agentflow.mobile.core.model.TriangulationIndependence
 import com.agentflow.mobile.core.model.TriangulationOutcome
+import com.agentflow.mobile.core.network.dto.BotDto
 import com.agentflow.mobile.core.network.dto.CommitRoomCardRequestDto
 import com.agentflow.mobile.core.network.dto.SendRoomMessageRequestDto
 import com.agentflow.mobile.core.network.dto.StopRoomRequestDto
@@ -351,6 +353,109 @@ class RoomOwnerCardsAndParityTest {
         assertEquals("room-1", event.roomId)
         assertEquals("HALTED_BUDGET", event.state)
         assertEquals("예산 초과", event.reason)
+    }
+
+    @Test
+    fun mapsWorkspaceDurationAfDelegationWriteModeAndSendsReplyTarget() = runTest {
+        val roomPayload = json.parseToJsonElement(
+            """
+            {
+              "roomId": "room-p2",
+              "name": "Phase2 룸",
+              "mode": "coordinator",
+              "state": "IDLE",
+              "workspacePath": "/Users/dev/agentflow/rooms/room-p2",
+              "workspaceLabel": "room-p2",
+              "members": ["bot-a", "bot-b"],
+              "messages": [
+                {
+                  "messageId": "m-dur",
+                  "roomId": "room-p2",
+                  "senderRole": "assistant",
+                  "senderBotId": "bot-a",
+                  "content": "검토 끝났습니다.",
+                  "durationMs": 3200
+                }
+              ]
+            }
+            """.trimIndent(),
+        ).jsonObject
+        val room = DeskMappers.decodeRoomPayload(roomPayload)
+        assertEquals("/Users/dev/agentflow/rooms/room-p2", room.workspacePath)
+        assertEquals("room-p2", room.workspaceLabel)
+        assertEquals(3200L, room.messages.single().durationMs)
+        assertEquals("3s 작업 완료", room.messages.single().durationBadgeKo)
+
+        val delegatedCommitPayload = json.parseToJsonElement(
+            """
+            {
+              "ok": true,
+              "delegated": true,
+              "afRunId": "af-run-777",
+              "execution": {
+                "actionKind": "start_coding_new_branch",
+                "requiresHumanConfirmation": false,
+                "delegated": true,
+                "afRunId": "af-run-777",
+                "prefill": {
+                  "projectId": "proj-1",
+                  "branchName": "feat/p2",
+                  "task": "그룹 룸 구현"
+                }
+              },
+              "room": {
+                "roomId": "room-p2",
+                "name": "Phase2 룸",
+                "mode": "coordinator",
+                "state": "COMPLETED",
+                "members": ["bot-a", "bot-b"]
+              }
+            }
+            """.trimIndent(),
+        ).jsonObject
+        val delegatedResult = DeskMappers.decodeRoomCardCommitResult(delegatedCommitPayload)!!
+        assertEquals(true, delegatedResult.delegated)
+        assertEquals("af-run-777", delegatedResult.afRunId)
+        assertEquals(true, delegatedResult.execution?.isAfDelegated)
+        assertTrue(delegatedResult.execution!!.settledFeedbackKo.contains("af-run-777"))
+
+        val mappedBot = DeskMappers.mapBot(BotDto(botId = "bot-w", displayName = "빌더", writeMode = "workspace_write"))
+        assertEquals("workspace_write", mappedBot.writeMode)
+        val mappedDefaultBot = DeskMappers.mapBot(BotDto(botId = "bot-r", displayName = "리서처"))
+        assertNull(mappedDefaultBot.writeMode)
+
+        val sentRequests = mutableListOf<SendRoomMessageRequestDto>()
+        val api = object : StubApiService() {
+            override suspend fun getRoom(roomId: String, binding: HostBinding): Response<JsonObject> = Response.success(
+                json.parseToJsonElement("""{"roomId":"$roomId","roomSendScope":"${"a".repeat(64)}"}""").jsonObject,
+            )
+            override suspend fun sendRoomMessage(
+                roomId: String,
+                request: SendRoomMessageRequestDto,
+                binding: HostBinding,
+            ): Response<JsonObject> {
+                sentRequests += request
+                val body = json.parseToJsonElement(
+                    """{"roomId":"$roomId","name":"Phase2 룸","mode":"coordinator","state":"TURN_ACTIVE","members":["bot-a","bot-b"]}""",
+                ).jsonObject
+                return Response.success(body)
+            }
+        }
+        val realtime = object : DeskRealtimeRepository {
+            override fun observeEvents(): Flow<DeskRealtimeEvent> = emptyFlow()
+        }
+        val repo = directory.roomRepository(FakeHostRepository(), api, realtime)
+
+        val delivery = requireNotNull(repo.openThread("room-p2").getOrThrow().context)
+        val target = RoomReplyTarget.Bot(botId = "bot-a", botName = "설계 봇")
+        repo.submit(delivery, RoomSubmission("특정 봇 호출", 1, replyTarget = target)).getOrThrow()
+        repo.submit(delivery, RoomSubmission("전체 호출", 2, replyTarget = RoomReplyTarget.All)).getOrThrow()
+        repo.submit(delivery, RoomSubmission("자동 호출", 3, replyTarget = RoomReplyTarget.Auto)).getOrThrow()
+        assertEquals("bot", sentRequests[0].replyTarget?.mode)
+        assertEquals("bot-a", sentRequests[0].replyTarget?.botId)
+        assertEquals("all", sentRequests[1].replyTarget?.mode)
+        assertNull(sentRequests[1].replyTarget?.botId)
+        assertNull(sentRequests[2].replyTarget)
     }
 
     @Test

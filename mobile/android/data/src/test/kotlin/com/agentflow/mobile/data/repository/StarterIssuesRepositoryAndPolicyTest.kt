@@ -589,4 +589,60 @@ class StarterIssuesRepositoryAndPolicyTest {
             assertEquals("unknown_status", controlRevalUnknown.errorCode)
         }
     }
+
+    @Test
+    fun http404DistinguishesProjectOrResourceNotFoundFromUnsupportedRouteForListAndRevalidation() = runBlocking(Dispatchers.Default) {
+        MockWebServer().use { server ->
+            server.enqueue(MockResponse().setResponseCode(404).setBody("""{"error":{"code":"project_not_found","message":"No project proj-1"}}"""))
+            server.enqueue(MockResponse().setResponseCode(404).setBody("""{"error":{"code":"not_found","message":"Missing"}}"""))
+            server.enqueue(MockResponse().setResponseCode(404).setBody("""{"error":{"code":"route_not_found","message":"Unknown route"}}"""))
+            server.enqueue(MockResponse().setResponseCode(404).setBody(""))
+            server.enqueue(MockResponse().setResponseCode(404).setBody("""{"error":{"code":"project_not_found","message":"No project proj-1"}}"""))
+            server.enqueue(MockResponse().setResponseCode(404).setBody("""{"error":{"code":"not_found","message":"Missing"}}"""))
+            server.enqueue(MockResponse().setResponseCode(404).setBody("""{"error":{"code":"route_not_found","message":"Unknown route"}}"""))
+            server.enqueue(MockResponse().setResponseCode(404).setBody(""))
+
+            val (repo, _, _) = buildRepo(server.url("/").toString().trimEnd('/'))
+
+            val listProjectNotFound = repo.listStarterIssues("proj-1")
+            assertEquals(StarterIssuesStatus.NOT_FOUND, listProjectNotFound.status)
+            assertEquals("project_not_found", listProjectNotFound.errorCode)
+            assertTrue(listProjectNotFound.safeItems.isEmpty())
+
+            val listNotFound = repo.listStarterIssues("proj-1")
+            assertEquals(StarterIssuesStatus.NOT_FOUND, listNotFound.status)
+            assertEquals("not_found", listNotFound.errorCode)
+            assertTrue(listNotFound.safeItems.isEmpty())
+
+            val listRouteNotFound = repo.listStarterIssues("proj-1")
+            assertEquals(StarterIssuesStatus.UNSUPPORTED, listRouteNotFound.status)
+            assertEquals("route_not_found", listRouteNotFound.errorCode)
+            assertTrue(listRouteNotFound.safeItems.isEmpty())
+
+            val listEmpty404 = repo.listStarterIssues("proj-1")
+            assertEquals(StarterIssuesStatus.UNSUPPORTED, listEmpty404.status)
+            assertEquals("http_404", listEmpty404.errorCode)
+            assertTrue(listEmpty404.safeItems.isEmpty())
+
+            val revalProjectNotFound = repo.revalidateStarterIssue("proj-1", 42L, expectedRepo = "org/app", forSend = true)
+            assertFalse(revalProjectNotFound.valid)
+            assertEquals(StarterIssueRevalidationStatus.NOT_FOUND, revalProjectNotFound.status)
+            assertEquals("project_not_found", revalProjectNotFound.errorCode)
+
+            val revalNotFound = repo.revalidateStarterIssue("proj-1", 42L, expectedRepo = "org/app", forSend = true)
+            assertFalse(revalNotFound.valid)
+            assertEquals(StarterIssueRevalidationStatus.NOT_FOUND, revalNotFound.status)
+            assertEquals("not_found", revalNotFound.errorCode)
+
+            val revalRouteNotFound = repo.revalidateStarterIssue("proj-1", 42L, expectedRepo = "org/app", forSend = true)
+            assertFalse(revalRouteNotFound.valid)
+            assertEquals(StarterIssueRevalidationStatus.UNSUPPORTED, revalRouteNotFound.status)
+            assertEquals("route_not_found", revalRouteNotFound.errorCode)
+
+            val revalEmpty404 = repo.revalidateStarterIssue("proj-1", 42L, expectedRepo = "org/app", forSend = true)
+            assertFalse(revalEmpty404.valid)
+            assertEquals(StarterIssueRevalidationStatus.UNSUPPORTED, revalEmpty404.status)
+            assertEquals("http_404", revalEmpty404.errorCode)
+        }
+    }
 }

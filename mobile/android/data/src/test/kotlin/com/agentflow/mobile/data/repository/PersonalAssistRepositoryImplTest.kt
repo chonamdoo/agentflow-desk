@@ -443,4 +443,24 @@ class PersonalAssistRepositoryImplTest {
         assertTrue(readonly is PersonalAssistResult.Forbidden)
         assertEquals(emptyList<String>(), readonlyRequests)
     }
+
+    @Test
+    fun reconcileReadsInconclusiveBodyAndSurfacesRefusal() {
+        val standard = MobileScope.MOBILE_STANDARD.wire
+        val reconcile: suspend (PersonalAssistRepositoryImpl) -> PersonalAssistResult<PersonalActionSummaryModel> =
+            { it.reconcilePersonalAction("act-1") }
+        val (pending, pendingRequests) = runActionRequests(
+            standard, "{}", 503, """{"reconciled":false,"action":${actionJson("outcome_uncertain")}}""", reconcile,
+        )
+        assertEquals(PersonalActionState.OUTCOME_UNCERTAIN, (pending as PersonalAssistResult.Success).value.effectiveState)
+        assertEquals(1, pendingRequests.size)
+        assertTrue(pendingRequests.single().startsWith("POST act-1/reconcile"))
+        val (refused, _) = runActionRequests(
+            standard, "{}", 409, """{"error":{"code":"estop_active","message":"stopped"}}""", reconcile,
+        )
+        assertEquals("estop_active", (refused as PersonalAssistResult.Forbidden).code)
+        val (readonly, readonlyRequests) = runActionRequests(MobileScope.MOBILE_READONLY.wire, "{}", 200, "{}", reconcile)
+        assertTrue(readonly is PersonalAssistResult.Forbidden)
+        assertEquals(emptyList<String>(), readonlyRequests)
+    }
 }

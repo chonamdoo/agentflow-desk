@@ -1,11 +1,18 @@
 package com.agentflow.mobile.core.model
 
+import kotlinx.collections.immutable.persistentListOf
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ReviewPolicyDraftsTest {
+    private val directory = ProviderDirectory(
+        persistentListOf(
+            ProviderEntry(ProviderId("claude"), "Claude", persistentListOf("claude-code")),
+            ProviderEntry(ProviderId("aurora"), "오로라", persistentListOf("aurora-cli")),
+        ),
+    )
     private val claude = ReviewUnit("claude", usable = true, accountCount = 2, accountIds = listOf("acc-c1", "acc-c2"), accountLabels = listOf("Claude 개인", "Claude 팀"))
     private val codex = ReviewUnit("codex", usable = true, accountCount = 1, accountIds = listOf("default"), accountLabels = emptyList())
     private val agy = ReviewUnit("agy", usable = false, reason = "not_pinned")
@@ -89,5 +96,20 @@ class ReviewPolicyDraftsTest {
         val missing = ReviewPolicyDrafts.lockReasons(status().copy(parseIssues = listOf("required 값이 없습니다")))
         assertTrue(missing.single().contains("required 값이 없습니다"))
         assertEquals("독립 제공자 미확인 / 정족수 미확인 (하한 미확인)", ReviewPolicyDrafts.quorumLabel(status().copy(floor = null, required = null, independentProviderCount = null)))
+    }
+
+    @Test
+    fun aNewProviderIsMatchedByTheAliasTheServerGives() {
+        val aurora = ReviewUnit("aurora", usable = true, accountCount = 2, accountIds = listOf("a1", "a2"))
+        val models = listOf(ReviewModelOption("north", "North", listOf("low"), "low"))
+        val bare = status(units = listOf(aurora, codex)).copy(availableModels = mapOf("aurora" to models), supportsEffort = mapOf("aurora" to true))
+        val known = bare.copy(providers = directory)
+        assertEquals(aurora, ReviewPolicyDrafts.unitFor(known, "Aurora-CLI"))
+        assertEquals(models, ReviewPolicyDrafts.modelsFor(known, "aurora-cli"))
+        assertEquals(null, ReviewPolicyDrafts.unitFor(bare, "aurora-cli"))
+        val lost = listOf(ReviewAccountState("a1", "aurora-cli", true, false, "needs_login"))
+        fun kinds(providers: ProviderDirectory) = ReviewPolicyDrafts.lifecycleBadges(aurora, lost, emptyList(), emptyList(), providers).map { it.kind }
+        assertEquals(listOf(ReviewLifecycleKind.AUTH_LOST), kinds(directory))
+        assertEquals(listOf(ReviewLifecycleKind.RESUME), kinds(ProviderDirectory()))
     }
 }
