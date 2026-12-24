@@ -321,7 +321,7 @@ test("the orchestrator and PM chats show the tray too", async ({ page }) => {
   try {
     const project = await fixture.setup();
     await trayInRoleChat(page, fixture, `/projects/${project}/pm`, "PM");
-    await trayInRoleChat(page, fixture, "/", "ORCH");
+    await trayInRoleChat(page, fixture, "/home", "ORCH");
   } finally {
     await fixture.close();
   }
