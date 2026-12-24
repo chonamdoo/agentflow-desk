@@ -52,6 +52,7 @@ use crate::routes_batch1::{db_error_response, parse_query_map, resolve_contained
 use crate::routes_batch3::Batch3Context;
 use crate::routes_batch3::bot_local_import;
 use crate::routes_batch3::qa_summary_turn::{gate_unbound_proposed_action, parse_proposed_action};
+use crate::routes_batch3::skill_script_approvals;
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 
 const FORBIDDEN_SKILL_PATH_SEGMENTS: &[&str] = &[".git", ".agent-flow", "agent-flow"];
@@ -8132,12 +8133,14 @@ async fn handle_bot_subroute(
                 Value::String(resolved_skill_dir.to_string_lossy().into_owned()),
             );
         }
+        let scope = skill_script_approvals::list_scope(ctx);
         let res = run_db(ctx.db, move |db| {
-            db.activate_bot_skill_for_run(&bot_id, &body)
+            let in_scope = skill_script_approvals::scripts_in_scope(db, scope, &bot_id)?;
+            db.activate_bot_skill_for_session(&bot_id, &body, in_scope)
         })
         .await;
         return Some(match res {
-            Ok(v) => json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp),
+            Ok(activation) => skill_script_approvals::activation_response(activation, ctx).await,
             Err(err) => db_error_response(err, &b1),
         });
     }
