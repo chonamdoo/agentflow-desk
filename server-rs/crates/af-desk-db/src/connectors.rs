@@ -9,6 +9,23 @@ use crate::channel_pairings::ct_eq_hex_64;
 use crate::migrate::{DbError, DeskDb};
 use crate::write::{append_event_on_conn, new_uuid, now_millis, sha256_lower_hex, with_write_tx};
 
+pub const CONNECTOR_PLAIN_FIELDS: [&str; 14] = [
+    "apiBaseUrl",
+    "webhookUrl",
+    "endpoint",
+    "url",
+    "baseUrl",
+    "oauthAuthorizeUrl",
+    "oauthTokenUrl",
+    "oauthClientId",
+    "imapHost",
+    "imapPort",
+    "smtpHost",
+    "smtpPort",
+    "phoneNumberId",
+    "username",
+];
+
 pub const EXTERNAL_CONNECTOR_KINDS: [&str; 9] = [
     "slack",
     "telegram",
@@ -171,6 +188,7 @@ pub struct ClaimOutboundSendInput {
     pub bot_id: String,
     pub run_id: String,
     pub policy_epoch: i64,
+    pub estop_epoch: Option<i64>,
     pub payload_sha256: String,
     pub effect_id: String,
 }
@@ -729,22 +747,7 @@ impl DeskDb {
                 if let Some(scopes) = requested_scopes {
                     merged_cfg.insert("scopes".to_string(), json!(scopes));
                 }
-                for nonsecret_field in [
-                    "apiBaseUrl",
-                    "webhookUrl",
-                    "endpoint",
-                    "url",
-                    "baseUrl",
-                    "oauthAuthorizeUrl",
-                    "oauthTokenUrl",
-                    "oauthClientId",
-                    "imapHost",
-                    "imapPort",
-                    "smtpHost",
-                    "smtpPort",
-                    "phoneNumberId",
-                    "username",
-                ] {
+                for nonsecret_field in CONNECTOR_PLAIN_FIELDS {
                     if let Some(val) = input.get(nonsecret_field)
                         && !val.is_null()
                     {
@@ -1058,6 +1061,14 @@ impl DeskDb {
                             .to_string(),
                     });
                 }
+                if let Some(approved) = input.estop_epoch
+                    && approved != crate::write_bots::estop_epoch_on_conn(tx)?
+                {
+                    return Err(DbError::Conflict {
+                        code: "estop_epoch_changed",
+                        message: "Desk was stopped after this send was approved".to_string(),
+                    });
+                }
                 let row = tx
                     .query_row(
                         "SELECT o.connector_id, o.payload_sha256, o.status, \
@@ -1228,6 +1239,26 @@ impl DeskDb {
                         "deliveredAt": delivered_at_iso,
                     }),
                 )?;
+                Ok(())
+            })
+        })
+    }
+
+    pub fn withdraw_unsent_outbound_approval(&self, approval_id: &str) -> Result<(), DbError> {
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let withdrawn = tx.execute(
+                    "UPDATE outbound_send_approvals SET status = 'void' \
+                     WHERE approval_id = ?1 AND status = 'pending'",
+                    [approval_id],
+                )?;
+                if withdrawn > 0 {
+                    tx.execute(
+                        "UPDATE bot_approvals SET status = 'void' \
+                         WHERE approval_id = ?1 AND status IN ('pending', 'approved')",
+                        [approval_id],
+                    )?;
+                }
                 Ok(())
             })
         })

@@ -147,7 +147,7 @@ test.describe("Unified #1080 + #1158 U07 pre-send drafts, attachments, goBack, a
     expect(resB.ok()).toBe(true);
     const { project: projectB } = (await resB.json()) as { project: { id: string } };
 
-    await page.goto(`${server.url}/`, { waitUntil: "networkidle" });
+    await page.goto(`${server.url}/home`, { waitUntil: "networkidle" });
     await expect(textarea).toBeEnabled();
     await expect(page.getByTestId("home-project-target-picker")).toHaveCount(0);
     await textarea.fill("/pm");

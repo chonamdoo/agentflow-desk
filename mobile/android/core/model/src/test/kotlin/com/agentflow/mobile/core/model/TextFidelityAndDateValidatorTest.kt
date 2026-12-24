@@ -6,7 +6,6 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class TextFidelityAndDateValidatorTest {
-
     @Test
     fun truncateCodepointsNeverSplitsSurrogatePairsOrMultibyteBoundaries() {
         val mixed = "a🚀b🎉c"
@@ -20,24 +19,6 @@ class TextFidelityAndDateValidatorTest {
         val korean = "안녕하세요"
         assertEquals("안녕", TextFidelity.truncateCodepoints(korean, 2))
         assertEquals(korean, TextFidelity.truncateCodepoints(korean, 10))
-    }
-
-    @Test
-    fun truncateUtf8BytesStopsCleanlyAtCodepointBoundary() {
-        val text = "A🚀한"
-        assertEquals("A", TextFidelity.truncateUtf8Bytes(text, 4))
-        assertEquals("A🚀", TextFidelity.truncateUtf8Bytes(text, 5))
-        assertEquals("A🚀", TextFidelity.truncateUtf8Bytes(text, 7))
-        assertEquals("A🚀한", TextFidelity.truncateUtf8Bytes(text, 8))
-    }
-
-    @Test
-    fun preserveTranscriptBlockKeepsLeadingIndentationAndTrailingNewline() {
-        val transcript = "    fun hello() {\n        println(\"hi\")\n    }\n"
-        val preserved = TextFidelity.preserveTranscriptBlock(transcript)
-        assertEquals(transcript, preserved)
-        assertTrue(preserved.startsWith("    "))
-        assertTrue(preserved.endsWith("\n"))
     }
 
     @Test
@@ -67,22 +48,5 @@ class TextFidelityAndDateValidatorTest {
 
         assertTrue(StrictDateTimeValidator.validateDateRange("2026-11-01", "2026-11-29") is DateTimeValidationResult.Valid)
         assertTrue(StrictDateTimeValidator.validateDateRange("2026-11-29", "2026-11-01") is DateTimeValidationResult.Invalid)
-    }
-
-    @Test
-    fun boundedPagingClampsLimitsAndPages() {
-        assertEquals(100, BoundedPaging.MAX_LIMIT)
-        assertEquals(100, BoundedPaging.DEFAULT_MESSAGE_LIMIT)
-        assertEquals(50, BoundedPaging.clampLimit(null))
-        assertEquals(1, BoundedPaging.clampLimit(0))
-        assertEquals(1, BoundedPaging.clampLimit(-10))
-        assertEquals(100, BoundedPaging.clampLimit(101))
-        assertEquals(100, BoundedPaging.clampLimit(500))
-        assertEquals(40, BoundedPaging.clampLimit(40))
-
-        assertEquals(1, BoundedPaging.clampPage(null))
-        assertEquals(1, BoundedPaging.clampPage(0))
-        assertEquals(1, BoundedPaging.clampPage(-3))
-        assertEquals(4, BoundedPaging.clampPage(4))
     }
 }

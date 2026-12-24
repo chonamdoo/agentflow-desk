@@ -28,7 +28,7 @@ import { useSnapshot } from "@/lib/queries";
 import { SettingRow, SettingsSection } from "./settings-ui";
 import { EvaluationPlan } from "./skill-evaluation-plan";
 
-const services = { claude: "Claude", codex: "Codex", agy: "AGY" } as const;
+const services = { claude: "Claude", codex: "Codex", agy: "Antigravity" } as const;
 const events = {
   onModel: "새 모델",
   onCli: "CLI 업데이트",

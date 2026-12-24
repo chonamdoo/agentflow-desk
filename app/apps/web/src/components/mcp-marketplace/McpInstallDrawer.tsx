@@ -486,7 +486,7 @@ export function McpInstallDrawer({
                   setSyncNativeFiles(e.target.checked);
                 }}
               />
-              <span>네이티브 설정 파일 동기화 (Claude / Codex / AGY)</span>
+              <span>네이티브 설정 파일 동기화 (Claude / Codex / Antigravity)</span>
             </label>
           </div>
         ) : (
