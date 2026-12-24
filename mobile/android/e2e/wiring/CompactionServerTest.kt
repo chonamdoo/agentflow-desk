@@ -4,12 +4,17 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.test.SemanticsNodeInteraction
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performSemanticsAction
 import com.agentflow.mobile.InMemoryHostRepository
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.model.HostProfile
@@ -54,6 +59,10 @@ class CompactionServerTest : WiringServerCase() {
         return Phone(host, workspace)
     }
 
+    private fun SemanticsNodeInteraction.pressInSheet() {
+        assertIsDisplayed().assertIsEnabled().performSemanticsAction(SemanticsActions.OnClick)
+    }
+
     @Test
     fun theRealServerSavesThePhonesCompactionSettingAndRefusesAReadonlyPhone() {
         val owner = phone(MobileScope.MOBILE_STANDARD)
@@ -70,8 +79,8 @@ class CompactionServerTest : WiringServerCase() {
         fun choose(level: String) {
             await { compose.onAllNodesWithText("모델에 맡겨요.", substring = true).fetchSemanticsNodes().isNotEmpty() }
             compose.onNodeWithTag("compaction-auto").performClick()
-            compose.onNodeWithText(level).performScrollTo().performClick()
-            compose.onNodeWithText("저장").performClick()
+            compose.onNodeWithText(level).performScrollTo().pressInSheet()
+            compose.onNodeWithText("저장").pressInSheet()
         }
         val before = saved()
         choose("75%")
