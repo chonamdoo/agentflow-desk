@@ -1,6 +1,9 @@
 use super::*;
+use crate::ProjectPicker;
 use crate::ui_components::home_project_request::{HomeProjectRequestUiState, HomeProjectTarget};
-use desk_protocol::{StartSessionOutcome, StartThinkSessionRequest, TranscriptSearchQuery};
+use desk_protocol::{
+    ResumableSessionEntry, StartSessionOutcome, StartThinkSessionRequest, TranscriptSearchQuery,
+};
 use gpui::EntityInputHandler;
 
 const LIMIT: Duration = Duration::from_secs(10);
@@ -201,6 +204,46 @@ async fn send_with_home_target(
     Ok(())
 }
 
+fn home_surfaces_stay_off(cx: &mut AsyncApp, win: &LiveGpuiWindow) -> Result<(), String> {
+    let (card, picker_open) = win
+        .app
+        .update(cx, |app, cx| {
+            let project = app
+                .active_project_id
+                .replace("visited-before-opening".to_owned());
+            let entries = std::mem::replace(
+                &mut app.resumable_sessions,
+                vec![ResumableSessionEntry {
+                    id: "interrupted-elsewhere".to_owned(),
+                    project_id: Some("visited-before-opening".to_owned()),
+                    status: "interrupted".to_owned(),
+                    ..Default::default()
+                }],
+            );
+            app.sync_thread_resumable_session(cx);
+            let card = app
+                .thread_pane
+                .read(cx)
+                .resumable_session_id()
+                .map(str::to_owned);
+            app.pick_project(ProjectPicker::Recipient, cx);
+            app.resumable_sessions = entries;
+            app.active_project_id = project;
+            app.sync_thread_resumable_session(cx);
+            (card, app.show_global_search_modal)
+        })
+        .map_err(|e| e.to_string())?;
+    if card.is_some() {
+        return Err(format!(
+            "the opened session shows the resume card of {card:?}"
+        ));
+    }
+    if picker_open {
+        return Err("the opened session offers a Home recipient picker".to_owned());
+    }
+    Ok(())
+}
+
 fn archive(h: &RealJourneyHarness, id: &str) -> Result<(), String> {
     let client = h.owner_client()?;
     h.runtime
@@ -247,6 +290,7 @@ pub(super) async fn run(cx: &mut AsyncApp, h: &RealJourneyHarness) -> Result<(),
         still_on_screen(cx, win, &fresh, "a server update after starting")?;
     }
 
+    home_surfaces_stay_off(cx, win)?;
     send_with_home_target(cx, h, &fresh).await?;
 
     let replaced = win

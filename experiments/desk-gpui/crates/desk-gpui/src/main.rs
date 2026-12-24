@@ -5930,13 +5930,14 @@ impl DeskApp {
     }
 
     fn sync_thread_resumable_session(&mut self, cx: &mut Context<Self>) {
+        let held = self.holds_opened_session();
         let active_sid = self.active_session_id.as_deref();
         let draft_pid = self.active_draft_project_id();
         let active_pid = self
             .active_project_id
             .as_deref()
             .or(draft_pid.as_deref())
-            .filter(|s| !s.is_empty());
+            .filter(|s| !s.is_empty() && !held);
         let candidate = active_sid
             .and_then(|sid| self.resumable_sessions.iter().find(|r| r.id == sid))
             .or_else(|| {
@@ -5947,7 +5948,7 @@ impl DeskApp {
                 })
             })
             .or_else(|| {
-                if self.center_mode == CenterMode::Home && !self.holds_opened_session() {
+                if self.center_mode == CenterMode::Home && !held {
                     self.resumable_sessions.first()
                 } else {
                     None
@@ -8361,6 +8362,9 @@ impl DeskApp {
     }
 
     fn pick_project(&mut self, picker: ProjectPicker, cx: &mut Context<Self>) {
+        if picker == ProjectPicker::Recipient && self.holds_opened_session() {
+            return;
+        }
         let entries = project_directory(&self.settings_pane.read(cx).projects, picker);
         let title = match picker {
             ProjectPicker::Recipient => "받는 곳 선택",
