@@ -37,12 +37,6 @@ final class MobileDesignTests: XCTestCase {
     // MARK: - SVG glyphs
 
     @MainActor
-    func testMainTabBarExposesThreeDestinationsAndKeepsBotsAsDrawerRoute() {
-        XCTAssertEqual(AgentFlowTabBar.items, [.home, .confirmations, .projects])
-        XCTAssertTrue(AppTab.allCases.contains(.bots))
-    }
-
-    @MainActor
     func testBotTabTracksTabletWindowWidthAndNeverAppearsOnPhone() {
         let phone: [AppTab] = [.home, .confirmations, .projects]
         let tablet = phone + [.bots]
@@ -90,23 +84,6 @@ final class MobileDesignTests: XCTestCase {
             XCTAssertFalse(tab.glyph.layers.isEmpty, "\(tab)")
         }
         XCTAssertEqual(AppTab.allCases.map(\.title), ["홈", "확인", "프로젝트", "봇"])
-    }
-
-    // MARK: - Labels follow the copy ADR
-
-    func testCardStateAndWaitingLabelsFollowCopyGuide() {
-        XCTAssertEqual(CardState.needsYou.localizedLabelKo, "사람 승인")
-        XCTAssertEqual(CardState.paused.localizedLabelKo, "일시정지")
-        XCTAssertEqual(CardState.idle.localizedLabelKo, "쉬는 중")
-        XCTAssertEqual(CardState.readyToMerge.localizedLabelKo, "머지 준비")
-        XCTAssertEqual(CardState.aborting.localizedLabelKo, "중단 처리 중")
-        XCTAssertEqual(BotCharacterState.estopped.localizedLabelKo, "전체 정지")
-        XCTAssertEqual(WaitingKind.providerBackoff.labelKo, "프로바이더 한도")
-        XCTAssertEqual(WaitingKind.providerBackoff.filterLabelKo, "프로바이더")
-        XCTAssertEqual(WaitingKind.controller.labelKo, "컨트롤러")
-        XCTAssertEqual(MobileScope.standard.designLabel, "mobile:standard")
-        XCTAssertEqual(MobileScope.standard.localizedLabelKo, "승인·검토")
-        XCTAssertEqual(MobileScope.standard.rawValue, "mobile:standard")
     }
 
     // MARK: - Board

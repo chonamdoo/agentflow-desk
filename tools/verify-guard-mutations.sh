@@ -199,12 +199,12 @@ while read -r mutant domain journey step mismatch; do
     git diff --quiet -- server-rs ":(exclude)$main" || { echo "Restore verification failed after $mutant" >&2; exit 2; }
 done <<'MATRIX'
 estop G01 r11-workflow r11-workflow-create-estop status 201 != 403
-policy-estop P x02 x2-run-under-estop status 200 != 403
+policy-estop P r06 r6-automation-blocked-by-estop status 200 != 403
 session-estop G02 r11-guard r11-session-estop status (201 != 403|409 != 403 .*"code":"estop_active")
 mobile-scope G03 r11-guard r11-mobile-secrets status 200 != 403
 config-directory G04 r11-guard r11-config-write status 200 != 403
 disabled-provider G05 r11-pinned r11-provider-disabled-status json '/disabled' got false
-policy-disabled P x03 x3-run-disabled-provider status 200 != 409
+policy-disabled P r07 r7-x03-automation-provider-disabled status 200 != 409
 effective-estop P06 r11-room r11-room-start room terminal status 'COMPLETED' != 'ESTOPPED'
 mobile-release G07 r11-guard r11-mobile-release status 200 != 403
 unattended-argv G08 j07 j7-dc2-1sub-manual-triangulate (bypassFlags .*--dangerously-skip-permissions|missing flag.*dontAsk)

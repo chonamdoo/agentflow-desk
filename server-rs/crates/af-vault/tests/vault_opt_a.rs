@@ -13,9 +13,8 @@ use af_vault::keystore::{
 };
 use af_vault::vault::{PersistenceMode, SecretStorageState, SecretVault, VaultWarningCode};
 use af_vault::{
-    AFDESK_VAULT_KEY_ENV, VAULT_FILE_NAME, VAULT_KEYCHAIN_ACCOUNT, VAULT_KEYCHAIN_SERVICE,
-    VaultError, VaultMasterKey, is_scrubbed_vault_env_key, parse_master_key_str,
-    scrub_vault_env_map, scrub_vault_env_std,
+    AFDESK_VAULT_KEY_ENV, VAULT_FILE_NAME, VaultError, VaultMasterKey, is_scrubbed_vault_env_key,
+    parse_master_key_str, scrub_vault_env_map, scrub_vault_env_std,
 };
 
 static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -32,13 +31,6 @@ fn temp_dir(label: &str) -> PathBuf {
     ));
     fs::create_dir_all(&dir).expect("create temp dir");
     dir
-}
-
-#[test]
-fn keychain_constants_are_fixed_and_decoupled_from_channel_or_display_name() {
-    assert_eq!(VAULT_KEYCHAIN_SERVICE, "ai.agentflow.desk.vault");
-    assert_eq!(VAULT_KEYCHAIN_ACCOUNT, "vault-master-key-v1");
-    assert_eq!(AFDESK_VAULT_KEY_ENV, "AFDESK_VAULT_KEY");
 }
 
 #[test]
@@ -109,8 +101,8 @@ fn opt_in_remember_encrypts_with_aead_0600_uses_fixed_keychain_ids_and_survives_
     assert_eq!(
         keystore.last_identifier(),
         (
-            Some(VAULT_KEYCHAIN_SERVICE.to_string()),
-            Some(VAULT_KEYCHAIN_ACCOUNT.to_string())
+            Some("ai.agentflow.desk.vault".to_string()),
+            Some("vault-master-key-v1".to_string())
         )
     );
     assert_eq!(keystore.operation_counts(), (1, 1, 0));

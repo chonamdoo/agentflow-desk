@@ -1598,8 +1598,11 @@ async fn git_status_real_server_expands_untracked_dirs_hides_sensitive_paths_and
     fs::create_dir_all(repo.join("dir-a/sub")).expect("mkdir dir-a");
     fs::write(repo.join("dir-a/sub/visible.txt"), "ok\n").expect("write visible");
     fs::write(repo.join("dir-a/.env"), "SECRET=1\n").expect("write env");
+    fs::write(repo.join("dir-a/server.pem"), "PEM\n").expect("write pem");
     fs::create_dir_all(repo.join(".ssh")).expect("mkdir ssh");
     fs::write(repo.join(".ssh/id_rsa"), "KEY\n").expect("write key");
+    fs::create_dir_all(repo.join(".agent-flow")).expect("mkdir af");
+    fs::write(repo.join(".agent-flow/state.json"), "{}\n").expect("write af state");
     fs::create_dir_all(repo.join("한글 폴더")).expect("mkdir korean");
     fs::write(repo.join("한글 폴더/파일 -> 이름 .txt"), "ko\n").expect("write korean");
     fs::write(repo.join(" leading-space.txt"), "lead\n").expect("write leading space");
@@ -1668,6 +1671,14 @@ async fn git_status_real_server_expands_untracked_dirs_hides_sensitive_paths_and
     assert!(paths.contains(&"report.md"), "{paths:?}");
     assert!(paths.contains(&"back/slash.txt"), "{paths:?}");
     assert!(paths.contains(&"renamed -> target.txt"), "{paths:?}");
+    let rename_entry = body["files"]
+        .as_array()
+        .expect("files array")
+        .iter()
+        .find(|f| f["path"] == "renamed -> target.txt")
+        .expect("rename entry");
+    assert_eq!(rename_entry["status"], "R ");
+    assert_eq!(rename_entry["origPath"], "orig.txt");
     #[cfg(unix)]
     {
         assert!(paths.contains(&"\"report.md\""), "{paths:?}");
@@ -1680,7 +1691,9 @@ async fn git_status_real_server_expands_untracked_dirs_hides_sensitive_paths_and
         assert!(paths.contains(&":(top)literal.txt"), "{paths:?}");
     }
     assert!(!paths.contains(&"dir-a/.env"), "{paths:?}");
+    assert!(!paths.contains(&"dir-a/server.pem"), "{paths:?}");
     assert!(!paths.contains(&".ssh/id_rsa"), "{paths:?}");
+    assert!(!paths.contains(&".agent-flow/state.json"), "{paths:?}");
     assert!(!paths.contains(&"ignored.log"), "{paths:?}");
 
     let (st_files, files_body) = http_req(

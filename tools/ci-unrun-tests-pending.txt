@@ -13,7 +13,6 @@ server-rs/crates/af-desk-server/tests/bot_runner_mcp_4axis.rs
 server-rs/crates/af-desk-server/tests/bot_skills_g4_e2e.rs
 server-rs/crates/af-desk-server/tests/bot_skills_g67_e2e.rs
 server-rs/crates/af-desk-server/tests/bot_subagents_e2e.rs
-server-rs/crates/af-desk-server/tests/bot_tone_g1_e2e.rs
 server-rs/crates/af-desk-server/tests/browser_core_w14.rs
 server-rs/crates/af-desk-server/tests/browser_live_e2e.rs
 server-rs/crates/af-desk-server/tests/capability_contract.rs
