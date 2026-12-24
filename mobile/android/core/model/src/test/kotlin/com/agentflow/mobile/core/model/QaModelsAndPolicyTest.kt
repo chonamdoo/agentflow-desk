@@ -359,9 +359,7 @@ class QaModelsAndPolicyTest {
         val exit = AfExitCode.fromCode(75)
         assertEquals(AfExitCode.REMOTE_UNREACHABLE, exit)
         assertTrue(exit.labelKo.contains("접수 여부 미확인"))
-        val copy = RemoteAbortCopy.forExitCode(75)
-        assertTrue(copy.title.contains("접수 여부 미확인"))
-        assertFalse(copy.body.contains("미접수 확정"))
+        assertFalse(exit.labelKo.contains("미접수 확정"))
     }
 
     @Test

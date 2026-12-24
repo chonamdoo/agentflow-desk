@@ -4,6 +4,7 @@ use af_review_gate::manifest::DiffIntegrity;
 use serde::{Deserialize, Serialize};
 
 use crate::checks::is_transient_start_code;
+use crate::regression::{HumanReason, PostMergeRecord, WatchOutcome, WatchResult};
 use crate::state::{
     GateReport, HeldPreviousStage, HeldReason, IssueRef, ItemStage, ItemState, PrRef,
     RejectedReason, SpecApprovalRecord, SpecApprovalState, StageData, Timestamp, TrustKind,
@@ -161,6 +162,18 @@ pub enum ItemEvent {
         watch_main_ci: bool,
         at: Timestamp,
     },
+    WatchStarted {
+        until: Timestamp,
+        #[serde(default)]
+        pr: Option<PrRef>,
+    },
+    WatchDecided {
+        outcome: WatchOutcome,
+        resume_seq: u64,
+    },
+    WatchNeedsHuman {
+        reason: HumanReason,
+    },
     WatchingCompleted,
     RevertedObserved {
         revert_pr: u64,
@@ -214,6 +227,9 @@ impl ItemEvent {
             Self::CiObserved { .. } => "ci_observed",
             Self::HeadMoved { .. } => "head_moved",
             Self::MergedObserved { .. } => "merged_observed",
+            Self::WatchStarted { .. } => "watch_started",
+            Self::WatchDecided { .. } => "watch_decided",
+            Self::WatchNeedsHuman { .. } => "watch_needs_human",
             Self::WatchingCompleted => "watching_completed",
             Self::RevertedObserved { .. } => "reverted_observed",
             Self::PrClosedObserved => "pr_closed_observed",
@@ -389,6 +405,12 @@ pub fn next(state: &ItemState, event: ItemEvent) -> Result<ItemState, Rejected> 
             watch_main_ci,
             at,
         } => handle_merged_observed(state, &sha, watch_main_ci, at),
+        ItemEvent::WatchStarted { until, pr } => handle_watch_started(state, until, pr),
+        ItemEvent::WatchDecided {
+            outcome,
+            resume_seq,
+        } => handle_watch_decided(state, outcome, resume_seq),
+        ItemEvent::WatchNeedsHuman { reason } => handle_watch_needs_human(state, reason),
         ItemEvent::WatchingCompleted => handle_watching_completed(state),
         ItemEvent::RevertedObserved { revert_pr } => handle_reverted_observed(state, revert_pr),
         ItemEvent::PrClosedObserved => handle_pr_closed(state),
@@ -987,18 +1009,91 @@ fn handle_merged_observed(
     Ok(next_state)
 }
 
+fn watch_result(state: &ItemState) -> Option<WatchResult> {
+    state
+        .post_merge
+        .as_ref()
+        .map(|record| record.outcome.result)
+}
+
+fn handle_watch_started(
+    state: &ItemState,
+    until: Timestamp,
+    pr: Option<PrRef>,
+) -> Result<ItemState, Rejected> {
+    match &state.data {
+        StageData::Watching { since, .. } if state.post_merge.is_none() => {
+            let mut next_state = state.clone();
+            next_state.post_merge = Some(PostMergeRecord::watching(*since, until, pr));
+            Ok(next_state)
+        }
+        _ => Err(Rejected::InvalidTransition {
+            stage: state.stage(),
+            event: "watch_started",
+        }),
+    }
+}
+
+fn handle_watch_decided(
+    state: &ItemState,
+    outcome: WatchOutcome,
+    resume_seq: u64,
+) -> Result<ItemState, Rejected> {
+    let mut next_state = state.clone();
+    match (&state.data, next_state.post_merge.as_mut()) {
+        (StageData::Watching { merge_sha, .. }, Some(record))
+            if record.outcome.result == WatchResult::Watching
+                && outcome.result != WatchResult::Watching =>
+        {
+            if outcome.result == WatchResult::Failed {
+                record.resume_seq = Some(resume_seq);
+            } else {
+                next_state.data = StageData::Merged {
+                    merge_sha: merge_sha.clone(),
+                };
+            }
+            record.outcome = outcome;
+            Ok(next_state)
+        }
+        _ => Err(Rejected::InvalidTransition {
+            stage: state.stage(),
+            event: "watch_decided",
+        }),
+    }
+}
+
+fn handle_watch_needs_human(state: &ItemState, reason: HumanReason) -> Result<ItemState, Rejected> {
+    let mut next_state = state.clone();
+    match (&state.data, next_state.post_merge.as_mut()) {
+        (StageData::Watching { .. }, Some(record))
+            if record.outcome.result == WatchResult::Failed && record.human_reason.is_none() =>
+        {
+            record.human_reason = Some(reason);
+            Ok(next_state)
+        }
+        _ => Err(Rejected::InvalidTransition {
+            stage: state.stage(),
+            event: "watch_needs_human",
+        }),
+    }
+}
+
 fn handle_watching_completed(state: &ItemState) -> Result<ItemState, Rejected> {
-    let StageData::Watching { merge_sha, .. } = &state.data else {
-        return Err(Rejected::InvalidTransition {
+    match &state.data {
+        StageData::Watching { merge_sha, .. }
+            if watch_result(state) != Some(WatchResult::Watching) =>
+        {
+            let mut next_state = state.clone();
+            next_state.data = StageData::Merged {
+                merge_sha: merge_sha.clone(),
+            };
+            Ok(next_state)
+        }
+        _ => Err(Rejected::InvalidTransition {
             stage: state.stage(),
             event: "watching_completed",
-        });
-    };
-    let mut next_state = state.clone();
-    next_state.data = StageData::Merged {
-        merge_sha: merge_sha.clone(),
-    };
-    Ok(next_state)
+        }),
+    }
 }
 
 fn handle_reverted_observed(state: &ItemState, revert_pr: u64) -> Result<ItemState, Rejected> {
