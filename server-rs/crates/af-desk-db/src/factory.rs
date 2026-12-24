@@ -1168,6 +1168,15 @@ impl DeskDb {
                     "UPDATE projects SET kill_switch = ?1, updated_at = ?2 WHERE id = ?3",
                     params![i64::from(active), now, pid],
                 )?;
+                if active {
+                    crate::completion_checks::record_stop_for_project_on_conn(
+                        tx,
+                        &pid,
+                        crate::completion_checks::STOP_PROJECT_PAUSED,
+                        Some(crate::completion_checks::STOP_PROJECT_PAUSED),
+                        &now,
+                    )?;
+                }
                 let existing_loop: Option<String> = tx
                     .query_row(
                         "SELECT loop FROM factory_loops WHERE project_id = ?1",

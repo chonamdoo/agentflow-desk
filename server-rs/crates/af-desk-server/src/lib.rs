@@ -21,6 +21,7 @@ pub(crate) mod budget_store;
 pub mod capability;
 pub mod chat_attachments;
 pub mod comment_policy;
+pub mod completion_checks;
 pub mod computer_use;
 pub mod config;
 pub mod conversation_grounding;
