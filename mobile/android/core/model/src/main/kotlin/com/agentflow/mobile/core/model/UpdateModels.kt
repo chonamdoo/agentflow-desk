@@ -4,21 +4,6 @@ import androidx.compose.runtime.Immutable
 import kotlinx.collections.immutable.ImmutableList
 import kotlinx.collections.immutable.persistentListOf
 
-enum class CliProviderId(val wire: String, val displayName: String) {
-    CLAUDE("claude", "Claude CLI"),
-    CODEX("codex", "Codex CLI"),
-    AGY("agy", "Antigravity CLI");
-
-    companion object {
-        fun fromWire(raw: String?): CliProviderId? = when (raw?.trim()?.lowercase()) {
-            "claude", "claude-code" -> CLAUDE
-            "codex" -> CODEX
-            "agy", "antigravity" -> AGY
-            else -> null
-        }
-    }
-}
-
 enum class CapabilityAvailability {
     AVAILABLE,
     UNAVAILABLE,
@@ -396,8 +381,9 @@ data class ProviderCliHealthyCache(
 
 @Immutable
 data class ProviderCliToolStatus(
-    val provider: CliProviderId,
-    val label: String = provider.displayName,
+    val provider: ProviderId,
+    val providerName: String = provider.wire,
+    val label: String = "$providerName CLI",
     val installState: CliInstallState = CliInstallState.UNKNOWN,
     val installed: Boolean = false,
     val currentVersion: String? = null,
@@ -505,6 +491,7 @@ data class HostUpdatesOverview(
     val capabilitiesError: String? = null,
     val hostMode: String? = null,
     val estopActive: Boolean? = null,
+    val providers: ProviderDirectory = ProviderDirectory(),
 ) {
     val hasServerHealthyCache: Boolean
         get() = serverHealthyCache != null
@@ -830,11 +817,7 @@ object UpdateAccessPolicy {
     ): String {
         if (tools.isEmpty()) return if (!setupError.isNullOrBlank()) "확인 실패" else "확인 불가"
         val body = tools.joinToString(" · ") { tool ->
-            val shortName = when (tool.provider) {
-                CliProviderId.CLAUDE -> "Claude"
-                CliProviderId.CODEX -> "Codex"
-                CliProviderId.AGY -> "Antigravity"
-            }
+            val shortName = tool.providerName
             val detail = when {
                 tool.installState == CliInstallState.BROKEN -> "깨진 설치"
                 tool.installState == CliInstallState.MISSING -> "미설치"

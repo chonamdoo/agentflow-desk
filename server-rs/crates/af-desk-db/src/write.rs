@@ -12,6 +12,7 @@ use uuid::Uuid;
 
 use crate::migrate::{DbError, DeskDb};
 use crate::models::{AutomationRecord, AutomationRunRecord, PROJECT_SLUG_LIMIT, ProjectRecord};
+use crate::post_merge_watch::{LimitsWriter, limits_to_store};
 use crate::qa_nodes_leases::{
     is_any_qa_node_online_for_request, now_mono_ms, sweep_expired_qa_leases_on_conn,
 };
@@ -443,7 +444,17 @@ impl DeskDb {
         })
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn update_project(&self, id: &str, patch: &Value) -> Result<ProjectRecord, DbError> {
+        self.update_project_as(id, patch, LimitsWriter::OWNER)
+    }
+
+    pub fn update_project_as(
+        &self,
+        id: &str,
+        patch: &Value,
+        writer: LimitsWriter,
+    ) -> Result<ProjectRecord, DbError> {
         let no_comment_policy =
             parse_optional_bool_field(patch, "noCommentPolicy", "invalid_no_comment_policy")?;
         let agent_ci_env = parse_optional_bool_field(patch, "agentCiEnv", "invalid_agent_ci_env")?;
@@ -470,6 +481,15 @@ impl DeskDb {
                         "UPDATE projects SET kill_switch = ?1, updated_at = ?2 WHERE id = ?3",
                         params![i64::from(ks), now, pid],
                     )?;
+                    if ks {
+                        let _ = crate::completion_checks::record_stop_for_project_on_conn(
+                            tx,
+                            &pid,
+                            crate::completion_checks::STOP_PROJECT_PAUSED,
+                            Some(crate::completion_checks::STOP_PROJECT_PAUSED),
+                            &now,
+                        )?;
+                    }
                 }
                 if let Some(ncp) = no_comment_policy {
                     tx.execute(
@@ -550,11 +570,11 @@ impl DeskDb {
                     });
                 }
                 if let Some(val) = patch_clone.get("factoryLimits") {
-                    let s = if val.is_null() {
-                        None
-                    } else {
-                        Some(serde_json::to_string(val)?)
-                    };
+                    let stored = get_project_on_conn(tx, &pid)?.factory_limits;
+                    let s = limits_to_store(stored.as_ref(), val, writer)?
+                        .as_ref()
+                        .map(serde_json::to_string)
+                        .transpose()?;
                     tx.execute(
                         "UPDATE projects SET factory_limits = ?1, updated_at = ?2 WHERE id = ?3",
                         params![s, now, pid],
@@ -931,23 +951,7 @@ impl DeskDb {
     }
 
     pub fn list_provider_accounts(&self) -> Result<Vec<Value>, DbError> {
-        self.with_conn(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT id, provider_kind, label, auth_mode, profile_isolation, profile_dir,
-                        vault_secret_ref, endpoint_url, enabled, priority, default_model,
-                        default_effort, created_at, updated_at, archived_at,
-                        default_display_number, display_alias, auth_generation
-                 FROM provider_accounts
-                 WHERE archived_at IS NULL
-                 ORDER BY priority ASC, created_at ASC",
-            )?;
-            let rows = stmt.query_map([], row_to_provider_account_json)?;
-            let mut out = Vec::new();
-            for row in rows {
-                out.push(row?);
-            }
-            Ok(out)
-        })
+        self.with_conn(list_provider_accounts_on_conn)
     }
 
     pub fn get_provider_account(&self, id: &str) -> Result<Value, DbError> {
@@ -2961,6 +2965,17 @@ impl DeskDb {
     }
 
     pub fn find_github_pr(&self, pr_ref: &str, project_id: Option<&str>) -> Result<Value, DbError> {
+        self.find_github_pr_scoped(pr_ref, project_id, |row_pid, eff_pid| {
+            eff_pid.is_none_or(|pid| row_pid == pid)
+        })
+    }
+
+    pub fn find_github_pr_scoped(
+        &self,
+        pr_ref: &str,
+        project_id: Option<&str>,
+        mut project_matches: impl FnMut(&str, Option<&str>) -> bool,
+    ) -> Result<Value, DbError> {
         let trimmed = pr_ref.trim().trim_matches('/');
         if trimmed.is_empty() {
             return Err(DbError::InvalidInput {
@@ -3018,7 +3033,9 @@ impl DeskDb {
                 .collect::<Result<Vec<_>, _>>()?
                 .into_iter()
                 .filter(|pr| {
-                    eff_pid.is_none_or(|pid| pr["projectId"].as_str() == Some(pid))
+                    pr["projectId"]
+                        .as_str()
+                        .is_some_and(|row_pid| project_matches(row_pid, eff_pid))
                         && suffix.as_deref().is_none_or(|sfx| {
                             pr["url"]
                                 .as_str()
@@ -3744,6 +3761,24 @@ impl DeskDb {
             })
         })
     }
+}
+
+pub(crate) fn list_provider_accounts_on_conn(conn: &Connection) -> Result<Vec<Value>, DbError> {
+    let mut stmt = conn.prepare(
+        "SELECT id, provider_kind, label, auth_mode, profile_isolation, profile_dir,
+                vault_secret_ref, endpoint_url, enabled, priority, default_model,
+                default_effort, created_at, updated_at, archived_at,
+                default_display_number, display_alias, auth_generation
+         FROM provider_accounts
+         WHERE archived_at IS NULL
+         ORDER BY priority ASC, created_at ASC",
+    )?;
+    let rows = stmt.query_map([], row_to_provider_account_json)?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
 }
 
 fn row_to_provider_account_json(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
@@ -4758,13 +4793,18 @@ fn ensure_initial_provider_policy_seeded_on_conn(
     announce: SeedAnnounce,
 ) -> Result<crate::settings::ProviderPolicySeed, DbError> {
     let mut base = try_read_persisted_settings_json(data_dir)?;
+    let disabled = disabled_providers_from_settings(&base);
     if crate::settings::read_provider_allowlist(&base).is_some() {
+        let (changed, truncated) =
+            enroll_new_providers_on_conn(tx, data_dir, &mut base, &disabled)?;
+        if changed {
+            persist_seeded_settings_on_conn(tx, data_dir, &base, announce)?;
+        }
         return Ok(crate::settings::ProviderPolicySeed {
             settings: base,
-            truncated: Vec::new(),
+            truncated,
         });
     }
-    let disabled = disabled_providers_from_settings(&base);
     let (models_by_provider, accounts_by_provider) =
         collect_seed_models_and_accounts_on_conn(tx, data_dir, &base);
     let mut groups = Vec::new();
@@ -4789,16 +4829,100 @@ fn ensure_initial_provider_policy_seeded_on_conn(
         providers.insert("allowlist".to_string(), val);
     }
     crate::settings::normalize_provider_policy_in_place(&mut base);
-    match announce {
-        SeedAnnounce::Event => persist_settings_on_conn(tx, data_dir, &base)?,
-        SeedAnnounce::Silent => {
-            write_atomic_json_file(&data_dir.join("settings.json"), &base, true)?;
-        }
-    }
+    write_allowlist_seed_record_on_conn(tx, crate::settings::TRANSIT_PROVIDER_IDS)?;
+    persist_seeded_settings_on_conn(tx, data_dir, &base, announce)?;
     Ok(crate::settings::ProviderPolicySeed {
         settings: base,
         truncated,
     })
+}
+
+fn persist_seeded_settings_on_conn(
+    tx: &Connection,
+    data_dir: &Path,
+    settings: &Value,
+    announce: SeedAnnounce,
+) -> Result<(), DbError> {
+    match announce {
+        SeedAnnounce::Event => persist_settings_on_conn(tx, data_dir, settings),
+        SeedAnnounce::Silent => {
+            write_atomic_json_file(&data_dir.join("settings.json"), settings, true)
+        }
+    }
+}
+
+const ALLOWLIST_SEED_RECORD_KEY: &str = "provider_allowlist_seeded";
+
+fn read_allowlist_seed_record_on_conn(conn: &Connection) -> Result<BTreeSet<String>, DbError> {
+    let stored: Option<String> = conn
+        .query_row(
+            "SELECT value FROM desk_flags WHERE key = ?1 LIMIT 1",
+            [ALLOWLIST_SEED_RECORD_KEY],
+            |r| r.get(0),
+        )
+        .optional()?;
+    match stored {
+        Some(raw) => Ok(serde_json::from_str(&raw)?),
+        None => Ok(af_protocol::providers::ALLOWLIST_PREDATES_SEED_RECORD_IDS
+            .iter()
+            .map(ToString::to_string)
+            .collect()),
+    }
+}
+
+fn write_allowlist_seed_record_on_conn<S: AsRef<str>>(
+    conn: &Connection,
+    providers: impl IntoIterator<Item = S>,
+) -> Result<(), DbError> {
+    let ids: BTreeSet<String> = providers
+        .into_iter()
+        .map(|id| id.as_ref().to_string())
+        .collect();
+    set_policy_flag_on_tx(
+        conn,
+        ALLOWLIST_SEED_RECORD_KEY,
+        &serde_json::to_string(&ids)?,
+        Utc::now().timestamp_millis(),
+    )
+}
+
+fn enroll_new_providers_on_conn(
+    tx: &Connection,
+    data_dir: &Path,
+    settings: &mut Value,
+    disabled: &[String],
+) -> Result<(bool, Vec<crate::settings::ProviderAllowlistTruncation>), DbError> {
+    let mut seeded = read_allowlist_seed_record_on_conn(tx)?;
+    let recorded = seeded.len();
+    let unseeded: Vec<&str> = crate::settings::TRANSIT_PROVIDER_IDS
+        .iter()
+        .copied()
+        .filter(|id| !seeded.contains(*id))
+        .collect();
+    if unseeded.is_empty() {
+        return Ok((false, Vec::new()));
+    }
+    let (models, accounts) = collect_seed_models_and_accounts_on_conn(tx, data_dir, settings);
+    let mut changed = false;
+    let mut truncated = Vec::new();
+    for id in unseeded {
+        if !crate::settings::is_provider_disabled(id, disabled) {
+            let group = provider_allowlist_group(id, &models[id], &accounts[id]);
+            let (added, cut) = append_allowlist_groups(settings, vec![group]);
+            changed |= added;
+            truncated.extend(cut);
+            let enrolled = crate::settings::read_provider_allowlist(settings)
+                .is_some_and(|entries| entries.iter().any(|entry| entry.provider == id));
+            if !enrolled {
+                continue;
+            }
+        }
+        seeded.insert(id.to_string());
+    }
+    if seeded.len() > recorded {
+        write_allowlist_seed_record_on_conn(tx, &seeded)?;
+    }
+    Ok((changed, truncated))
 }
 
 fn bump_provider_account_key_generation_on_conn(
@@ -4969,6 +5093,30 @@ fn apply_settings_patch_on_conn_with_reply_style(
     crate::settings::validate_account_failover_patch(patch)?;
     validate_account_failover_accounts_on_conn(tx, patch)?;
     let mut base = try_read_persisted_settings_json(data_dir)?;
+    crate::settings_names::validate_changed_settings(
+        patch,
+        &base,
+        &crate::settings::read_usage_settings_json(data_dir),
+    )?;
+    if let Some(patch_projects) = patch.get("projects").and_then(Value::as_object)
+        && let Some(base_projects) = base.get("projects").and_then(Value::as_object)
+    {
+        for (pid, val) in patch_projects {
+            if val.is_null()
+                && base_projects
+                    .get(pid)
+                    .and_then(Value::as_object)
+                    .is_some_and(|e| e.contains_key("completionChecks"))
+            {
+                return Err(DbError::InvalidInput {
+                    code: "invalid_settings_patch",
+                    message: format!(
+                        "projects.{pid}.completionChecks cannot be removed via PATCH /api/settings"
+                    ),
+                });
+            }
+        }
+    }
     let prev_disabled = disabled_providers_from_settings(&base);
     crate::idle_compaction::settle_idle_compaction_fields(&mut base, patch);
     merge_settings_value(&mut base, patch);
@@ -4993,6 +5141,11 @@ fn apply_settings_patch_on_conn_with_reply_style(
             tx,
             &next_disabled,
             &newly_disabled,
+        )?;
+        crate::completion_checks::record_stop_for_providers_on_conn(
+            tx,
+            &newly_disabled,
+            &now_iso(),
         )?;
     }
     let explicit_allowlist = patch
@@ -5023,6 +5176,9 @@ fn apply_settings_patch_on_conn_with_reply_style(
                 .into_iter()
                 .map(|p| provider_allowlist_group(p, &models[p], &accounts[p]))
                 .collect();
+            if crate::settings::read_provider_allowlist(&base).is_none() {
+                write_allowlist_seed_record_on_conn(tx, crate::settings::TRANSIT_PROVIDER_IDS)?;
+            }
             let (_, truncated) = append_allowlist_groups(&mut base, groups);
             log_allowlist_truncation("owner_provider_enable", &truncated);
         }
@@ -5064,7 +5220,7 @@ pub(crate) fn write_settings_file_best_effort(data_dir: &Path, settings: &Value)
     let _ = write_atomic_json_file(&data_dir.join("settings.json"), settings, true);
 }
 
-fn persist_settings_on_conn(
+pub(crate) fn persist_settings_on_conn(
     tx: &Connection,
     data_dir: &Path,
     settings: &Value,
@@ -5095,7 +5251,7 @@ fn persist_settings_on_conn_with_reply_style(
     write_atomic_json_file(&data_dir.join("settings.json"), settings, true)
 }
 
-fn is_map_delete_container(path: &[&str]) -> bool {
+pub(crate) fn is_map_delete_container(path: &[&str]) -> bool {
     matches!(
         path,
         ["projects"]

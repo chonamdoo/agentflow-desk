@@ -21,6 +21,7 @@ use af_desk_server::factory::github_gh::GhCli;
 use af_desk_server::features::af_cli::delegation::{
     AfDelegationPollContext, DelegationOrigin, poll_af_delegation_until_terminal,
 };
+use af_desk_server::providers::SupportedProvider;
 use af_desk_server::server::{RunningServer, spawn_server_with_isolated_discovery};
 use af_desk_server::session_runner::{extract_cli_error, retry_queue_drain_db};
 use http::{Method, StatusCode};
@@ -1386,6 +1387,7 @@ async fn p1_4_floating_session_account_switch_does_not_reuse_old_resume_token() 
     let fake_claude = root.join("fake-claude.sh");
     let script = format!(
         r#"#!/bin/sh
+afm=; case " $* " in *" exec "*" - ") afm=exec ;; " -p "*) afm=p; if [ "$#" -gt 1 ]; then case "$2" in --*) ;; *) afm= ;; esac; fi; for afa in "$@"; do case "$afa" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n "$afm" ]; then afi=$(/bin/cat); if [ -z "$afi" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ "$afm" = p ]; then shift; set -- -p "$afi" "$@"; else afn=$#; for afa in "$@"; do shift; afn=$((afn - 1)); [ "$afn" -eq 0 ] || set -- "$@" "$afa"; done; set -- "$@" "$afi"; fi; fi
 set -eu
 CALLS_DIR="{}"
 N=$(ls "$CALLS_DIR" 2>/dev/null | grep -c '^call-[0-9]\+\.args$' || true)
@@ -1489,7 +1491,27 @@ printf '{{"type":"result","subtype":"success","session_id":"%s","result":"reply-
 
     db.update_provider_account(&acct_a_id, &json!({ "enabled": false }))
         .expect("disable acct a");
-    let _ = acct_b_id;
+    let (st_refused, refused) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/messages"),
+        Some(json!({ "text": "SECOND_TURN_PROMPT" })),
+    )
+    .await;
+    assert_eq!(st_refused, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(refused["error"]["code"], "account_unavailable");
+    assert!(
+        !calls_dir.join("call-2.env").exists(),
+        "a disabled account must not hand the chat to acct-b by itself"
+    );
+    let (st_pick, picked) = http_req(
+        port,
+        Method::PATCH,
+        &format!("/api/sessions/{sid}"),
+        Some(json!({ "accountId": acct_b_id })),
+    )
+    .await;
+    assert_eq!(st_pick, StatusCode::OK, "{picked}");
 
     let (st_m2, _) = http_req(
         port,
@@ -1529,6 +1551,7 @@ async fn p2_3_handoff_caps_giant_assistant_and_preserves_latest_user_and_prior_t
     let fake_claude = root.join("fake-claude-handoff.sh");
     let script = format!(
         r#"#!/bin/sh
+afm=; case " $* " in *" exec "*" - ") afm=exec ;; " -p "*) afm=p; if [ "$#" -gt 1 ]; then case "$2" in --*) ;; *) afm= ;; esac; fi; for afa in "$@"; do case "$afa" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n "$afm" ]; then afi=$(/bin/cat); if [ -z "$afi" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ "$afm" = p ]; then shift; set -- -p "$afi" "$@"; else afn=$#; for afa in "$@"; do shift; afn=$((afn - 1)); [ "$afn" -eq 0 ] || set -- "$@" "$afa"; done; set -- "$@" "$afi"; fi; fi
 set -eu
 CALLS_DIR="{}"
 N=$(ls "$CALLS_DIR" 2>/dev/null | grep -c '^call-[0-9]\+\.args$' || true)
@@ -2796,6 +2819,25 @@ async fn manual_removal_error_precedence_and_safety_gates() {
     srv.shutdown().await;
 }
 
+const FAKE_BOT_CLI: &str = r#"#!/bin/sh
+afm=; case " $* " in *" exec "*" - ") afm=exec ;; " -p "*) afm=p; if [ "$#" -gt 1 ]; then case "$2" in --*) ;; *) afm= ;; esac; fi; for afa in "$@"; do case "$afa" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n "$afm" ]; then afi=$(/bin/cat); if [ -z "$afi" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ "$afm" = p ]; then shift; set -- -p "$afi" "$@"; else afn=$#; for afa in "$@"; do shift; afn=$((afn - 1)); [ "$afn" -eq 0 ] || set -- "$@" "$afa"; done; set -- "$@" "$afi"; fi; fi
+here=$(dirname "$0")
+case "$1" in
+  --version | app-server)
+    echo "codex-cli 1.0.0"
+    exit 0
+    ;;
+esac
+for arg do last=$arg; done
+case "$last" in
+  *cleanup-lab-direct*) pwd -P >> "$here/direct.cwd" ;;
+  *cleanup-lab-mention*) pwd -P >> "$here/mention.cwd" ;;
+esac
+printf '%s\n' '{"type":"thread.started","thread_id":"cleanup-lab"}'
+printf '%s\n' '{"type":"item.completed","item":{"id":"m1","type":"agent_message","text":"done"}}'
+printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
+"#;
+
 const FAKE_GH: &str = r#"#!/bin/sh
 here=$(dirname "$0")
 echo "$*" >> "$here/calls.log"
@@ -2803,9 +2845,17 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --repo) name=${2#*/} ;;
     --state) state=$2 ;;
+    --head) head=$2 ;;
   esac
   shift
 done
+if [ -f "$here/$name.during" ]; then
+  mv "$here/$name.during" "$here/$name.ran"
+  sh "$here/$name.ran" > /dev/null 2>&1
+fi
+if [ -n "$head" ] && [ -f "$here/$name.slow" ]; then
+  sleep 1.2
+fi
 exec cat "$here/$name.$state.json"
 "#;
 
@@ -2887,11 +2937,12 @@ impl CleanupLab {
         fs::write(file, pulls.to_string()).expect("fake gh answer");
     }
 
-    fn gh_calls(&self) -> usize {
+    fn gh_calls(&self, about: &str) -> usize {
         fs::read_to_string(self.tmp.path().join("gh/calls.log"))
             .map(|log| {
                 log.lines()
                     .filter(|call| call.contains("number,state,headRefName,headRefOid"))
+                    .filter(|call| call.contains(about))
                     .count()
             })
             .unwrap_or(0)
@@ -2935,29 +2986,88 @@ impl CleanupLab {
         }
     }
 
+    fn archive_all_ten_days_ago(&self) {
+        let ten_days_ago = (chrono::Utc::now() - chrono::Duration::days(10)).to_rfc3339();
+        self.db
+            .with_conn(|conn| {
+                conn.execute(
+                    "UPDATE sessions SET status = 'done', archived_at = ?1, updated_at = ?1",
+                    [&ten_days_ago],
+                )?;
+                Ok(())
+            })
+            .expect("age sessions");
+    }
+
+    async fn sweep(&self, github: GhCli) -> usize {
+        af_desk_server::schedule::run_worktree_cleanup_tick_with_github(
+            &self.db,
+            &self.data_dir(),
+            af_desk_db::write::now_millis(),
+            None,
+            None,
+            &github,
+        )
+        .await
+    }
+
+    fn forget_recorded_branches(&self) {
+        self.db
+            .with_conn(|conn| {
+                conn.execute("UPDATE sessions SET branch = NULL, base_branch = NULL", [])?;
+                Ok(())
+            })
+            .expect("forget branches");
+    }
+
+    fn install_bot_cli(&self) -> PathBuf {
+        let bin = self.tmp.path().join("bin");
+        fs::create_dir_all(&bin).expect("bot cli dir");
+        let cli = bin.join("codex");
+        fs::write(&cli, FAKE_BOT_CLI).expect("fake bot cli");
+        fs::set_permissions(&cli, fs::Permissions::from_mode(0o755)).expect("chmod bot cli");
+        fs::write(
+            self.data_dir().join("settings.json"),
+            r#"{"models":{"custom":{"codex":["gpt-6.2"]}}}"#,
+        )
+        .expect("model list");
+        cli
+    }
+
     async fn start_server(&self) -> CleanupServer {
+        self.start_server_with_cli(None).await
+    }
+
+    async fn start_server_with_cli(&self, cli: Option<&Path>) -> CleanupServer {
         let root = self.tmp.path();
         let token = root.join("token.txt");
         fs::write(&token, format!("{TEST_TOKEN}\n")).expect("token");
         fs::set_permissions(&token, fs::Permissions::from_mode(0o600)).expect("chmod token");
-        let mut child = af_desk_server::git_env::command_std_without_git_env(env!(
+        let mut command = af_desk_server::git_env::command_std_without_git_env(env!(
             "CARGO_BIN_EXE_af-desk-server"
-        ))
-        .env("AFDESK_MIGRATIONS_DIR", migrations_dir())
-        .env("AFDESK_TEST_GH_BIN", &self.gh)
-        .env("HOME", root.join("home"))
-        .env_remove("AFDESK_TEST_PROVIDER_BIN")
-        .args(["--host", "127.0.0.1", "--port", "0", "--token-file"])
-        .arg(&token)
-        .arg("--lock-home")
-        .arg(root.join("lock"))
-        .arg("--data-dir")
-        .arg(self.data_dir())
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(fs::File::create(root.join("server.stderr")).expect("server log"))
-        .spawn()
-        .expect("spawn server");
+        ));
+        command.env_remove("AFDESK_TEST_PROVIDER_BIN");
+        if let Some(cli) = cli {
+            let dir = cli.parent().expect("cli dir").display();
+            command
+                .env("PATH", format!("{dir}:/usr/bin:/bin"))
+                .env("AFDESK_TEST_PROVIDER_BIN", cli);
+        }
+        let mut child = command
+            .env("AFDESK_MIGRATIONS_DIR", migrations_dir())
+            .env("AFDESK_TEST_GH_BIN", &self.gh)
+            .env("HOME", root.join("home"))
+            .args(["--host", "127.0.0.1", "--port", "0", "--token-file"])
+            .arg(&token)
+            .arg("--lock-home")
+            .arg(root.join("lock"))
+            .arg("--data-dir")
+            .arg(self.data_dir())
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(fs::File::create(root.join("server.stderr")).expect("server log"))
+            .spawn()
+            .expect("spawn server");
         let mut stdout = std::io::BufReader::new(child.stdout.take().expect("stdout"));
         let mut line = String::new();
         std::io::BufRead::read_line(&mut stdout, &mut line).expect("ready line");
@@ -3053,7 +3163,20 @@ fn work_folders_to_keep(lab: &CleanupLab) -> Vec<(WorkFolder, &'static str, &'st
     lab.answer("after-merge", "all", &merged);
     after_merge.commit("newer than the merge");
 
+    let changed = lab.folder("changed");
+    changed.commit("pushed");
+    changed.push_to(&changed.branch);
+    lab.answer("changed", "open", &no_pulls);
+    lab.answer("changed", "all", &no_pulls);
+    let during = format!(
+        "cd '{}' && git checkout -b feat/late && git -c commit.gpgsign=false commit --allow-empty -m late && git checkout '{}'",
+        changed.path.display(),
+        changed.branch
+    );
+    fs::write(lab.tmp.path().join("gh/changed.during"), during).expect("late commit");
+
     vec![
+        (changed, "inspection_failed", "changed during the check"),
         (unpushed, "unsafe_worktree", "were not pushed"),
         (other_branch, "unsafe_worktree", "were not pushed"),
         (left_behind, "unsafe_worktree", "its own HEAD history"),
@@ -3087,11 +3210,31 @@ fn work_folders_to_remove(lab: &CleanupLab) -> Vec<WorkFolder> {
         lab.answer(&name, "all", &folder.pull(state, &folder.branch));
         folder
     });
-    vec![untouched, pushed, merged, closed]
+
+    let rebased = lab.folder("rebased");
+    fs::write(rebased.repo.join("main.txt"), "newer main").expect("write main");
+    run_git_sync(&rebased.repo, &["add", "main.txt"]);
+    run_git_sync(&rebased.repo, &["commit", "-m", "newer main"]);
+    run_git_sync(&rebased.repo, &["push", "origin", "main"]);
+    run_git_sync(&rebased.path, &["rebase", "main"]);
+    for neighbor in ["near-1", "near-2", "near-3"] {
+        run_git_sync(&rebased.repo, &["branch", neighbor, "main"]);
+    }
+    rebased.commit("reviewed");
+    rebased.push_to(&rebased.branch);
+    run_git_sync(
+        &rebased.path,
+        &["push", "origin", "--delete", &rebased.branch],
+    );
+    lab.answer("rebased", "open", &json!([]));
+    lab.answer("rebased", "all", &rebased.pull("MERGED", &rebased.branch));
+
+    vec![untouched, pushed, merged, closed, rebased]
 }
 
-async fn archive_checks_published_work(label: &str, provider: &'static str) {
-    let lab = CleanupLab::new(label, provider);
+#[tokio::test]
+async fn archive_keeps_unpublished_work_and_removes_published_work() {
+    let lab = CleanupLab::new("publish-archive", "first-seen");
     let to_keep = work_folders_to_keep(&lab);
     let to_remove = work_folders_to_remove(&lab);
     let server = lab.start_server().await;
@@ -3121,8 +3264,9 @@ async fn archive_checks_published_work(label: &str, provider: &'static str) {
         assert_eq!(kept_tip, tip);
     }
 
-    let calls = lab.gh_calls();
+    let calls = lab.gh_calls("");
     assert!(calls > 0);
+    assert_eq!(lab.gh_calls("acme/rebased"), 2);
     for (folder, _, _) in &to_keep {
         let path = format!("/api/sessions/{}/worktree-removal", folder.session_id);
         let (status, target) = http_req(server.port, Method::GET, &path, None).await;
@@ -3139,17 +3283,33 @@ async fn archive_checks_published_work(label: &str, provider: &'static str) {
         assert_eq!(body["worktree"]["status"], "removed", "{body}");
         assert!(!folder.path.exists());
     }
-    assert_eq!(lab.gh_calls(), calls);
+    assert_eq!(lab.gh_calls(""), calls);
 }
 
 #[tokio::test]
-async fn archive_keeps_unpublished_work_and_removes_published_work() {
-    archive_checks_published_work("publish-archive", "claude").await;
-}
-
-#[tokio::test]
-async fn archive_checks_published_work_for_a_provider_seen_for_the_first_time() {
-    archive_checks_published_work("publish-first-seen", "first-seen").await;
+async fn archive_checks_published_work_for_every_provider() {
+    let mut lab = CleanupLab::new("publish-providers", "first-seen");
+    let server = lab.start_server().await;
+    let registered = SupportedProvider::ALL.into_iter().map(|known| known.id());
+    for provider in registered.chain(["first-seen"]) {
+        lab.provider = provider;
+        for (kind, status) in [("open", "kept_changes"), ("done", "removed")] {
+            let name = format!("{kind}-{provider}");
+            let folder = lab.folder(&name);
+            folder.commit("pushed");
+            folder.push_to(&folder.branch);
+            let pulls = match kind {
+                "open" => folder.pull("OPEN", &folder.branch),
+                _ => json!([]),
+            };
+            lab.answer(&name, "open", &pulls);
+            let path = format!("/api/sessions/{}/archive", folder.session_id);
+            let (_, body) = http_req(server.port, Method::POST, &path, None).await;
+            assert_eq!(body["session"]["provider"], provider, "{body}");
+            assert_eq!(body["worktree"]["status"], status, "{body}");
+            assert_eq!(folder.path.exists(), kind == "open", "{body}");
+        }
+    }
 }
 
 #[tokio::test]
@@ -3162,6 +3322,8 @@ async fn archive_keeps_unpushed_commits_left_on_another_branch() {
     let (_, kept) = http_req(server.port, Method::POST, &archive, None).await;
     assert_eq!(kept["worktree"]["reason"], "unsafe_worktree", "{kept}");
     assert!(folder.path.join("README.md").exists());
+    assert_eq!(lab.gh_calls("--head feat/side"), 1);
+    assert_eq!(lab.gh_calls("--head"), 1);
 
     run_git_sync(&folder.repo, &["push", "origin", "feat/side"]);
     let (_, removed) = http_req(server.port, Method::POST, &archive, None).await;
@@ -3174,48 +3336,22 @@ async fn hourly_sweep_keeps_unpublished_work_with_default_settings_after_an_upgr
     let lab = CleanupLab::new("publish-sweep", "first-seen");
     let to_keep = work_folders_to_keep(&lab);
     let to_remove = work_folders_to_remove(&lab);
-    let ten_days_ago = (chrono::Utc::now() - chrono::Duration::days(10)).to_rfc3339();
-    let all = || {
-        to_keep
-            .iter()
-            .map(|(folder, _, _)| folder)
-            .chain(&to_remove)
-    };
-    for folder in all() {
-        lab.db
-            .set_session_archived(&folder.session_id, true)
-            .expect("archive");
-    }
-    let without_pr = lab
+    lab.archive_all_ten_days_ago();
+    let recorded_prs = lab
         .db
         .with_conn(|conn| {
-            conn.execute(
-                "UPDATE sessions SET status = 'done', updated_at = ?1",
-                [&ten_days_ago],
-            )?;
             Ok(conn.query_row(
-                "SELECT COUNT(*) FROM sessions WHERE pr IS NULL",
+                "SELECT COUNT(*) FROM sessions WHERE pr IS NOT NULL",
                 [],
                 |row| row.get::<_, u32>(0),
             )?)
         })
-        .expect("age sessions");
-    assert_eq!(without_pr as usize, all().count());
+        .expect("count recorded pull requests");
+    assert_eq!(recorded_prs, 0);
     assert!(!lab.data_dir().join("settings.json").exists());
 
-    let sweep = async |github: GhCli| {
-        af_desk_server::schedule::run_worktree_cleanup_tick_with_github(
-            &lab.db,
-            &lab.data_dir(),
-            af_desk_db::write::now_millis(),
-            None,
-            None,
-            &github,
-        )
-        .await
-    };
     assert_eq!(
-        sweep(GhCli::with_bin(lab.gh.clone())).await,
+        lab.sweep(GhCli::with_bin(lab.gh.clone())).await,
         to_remove.len()
     );
     for folder in &to_remove {
@@ -3231,10 +3367,144 @@ async fn hourly_sweep_keeps_unpublished_work_with_default_settings_after_an_upgr
     fs::write(&silent, "#!/bin/sh\nexec sleep 30\n").expect("silent gh");
     fs::set_permissions(&silent, fs::Permissions::from_mode(0o755)).expect("chmod silent gh");
     let silent = GhCli::with_bin(silent).with_timeout(Duration::from_millis(200));
-    assert_eq!(sweep(silent).await, 0);
+    assert_eq!(lab.sweep(silent).await, 0);
 
     for name in ["open-pull", "other-name", "linked", "no-answer"] {
         lab.answer(name, "open", &json!([]));
     }
-    assert_eq!(sweep(GhCli::with_bin(lab.gh.clone())).await, 4);
+    assert_eq!(lab.sweep(GhCli::with_bin(lab.gh.clone())).await, 4);
+}
+
+#[tokio::test]
+async fn hourly_sweep_keeps_a_folder_when_many_branch_lookups_exceed_the_time_limit() {
+    let lab = CleanupLab::new("publish-slow", "first-seen");
+    let folder = lab.folder("many-branches");
+    let mut merged = Vec::new();
+    for number in 1..=6 {
+        let branch = format!("side-{number}");
+        run_git_sync(&folder.path, &["checkout", "-b", &branch, "main"]);
+        folder.commit(&branch);
+        merged.push(json!({
+            "number": number, "state": "MERGED", "headRefName": branch, "headRefOid": folder.head()
+        }));
+    }
+    run_git_sync(&folder.path, &["checkout", &folder.branch]);
+    lab.answer("many-branches", "open", &json!([]));
+    lab.answer("many-branches", "all", &json!(merged));
+    lab.archive_all_ten_days_ago();
+
+    let slow = lab.tmp.path().join("gh/many-branches.slow");
+    fs::write(&slow, "").expect("slow answers");
+    let limited = GhCli::with_bin(lab.gh.clone()).with_timeout(Duration::from_secs(5));
+    assert_eq!(lab.sweep(limited).await, 0);
+    assert!(folder.path.join("README.md").exists());
+    assert!((1..6).contains(&lab.gh_calls("--head side-")));
+
+    fs::remove_file(&slow).expect("fast answers");
+    assert_eq!(lab.sweep(GhCli::with_bin(lab.gh.clone())).await, 1);
+    assert!(!folder.path.exists());
+}
+
+async fn folder_the_bot_ran_in(log: &Path) -> PathBuf {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if let Some(line) = fs::read_to_string(log)
+            .ok()
+            .and_then(|text| text.lines().next().map(str::to_string))
+        {
+            return PathBuf::from(line);
+        }
+        assert!(Instant::now() < deadline, "the bot never ran: {log:?}");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+}
+
+#[tokio::test]
+async fn cleanup_keeps_the_folder_a_mentioned_bot_works_in_while_its_pull_request_is_open() {
+    let lab = CleanupLab::new("publish-bot", "codex");
+    let folder = lab.folder("bot-work");
+    folder.commit("in review");
+    folder.push_to(&folder.branch);
+    lab.answer("bot-work", "open", &folder.pull("OPEN", &folder.branch));
+    lab.db
+        .create_bot(&json!({
+            "botId": "work-bot",
+            "slug": "work-bot",
+            "displayName": "Work Bot",
+            "agentHarness": "codex"
+        }))
+        .expect("create bot");
+    let cli = lab.install_bot_cli();
+    let server = lab.start_server_with_cli(Some(&cli)).await;
+
+    let messages = format!("/api/sessions/{}/messages", folder.session_id);
+    let (status, body) = http_req(
+        server.port,
+        Method::POST,
+        &messages,
+        Some(json!({ "text": "@work-bot cleanup-lab-mention" })),
+    )
+    .await;
+    assert!(status.is_success(), "{body}");
+    let session_folder = folder_the_bot_ran_in(&cli.with_file_name("mention.cwd")).await;
+    assert_eq!(
+        session_folder,
+        fs::canonicalize(&folder.path).expect("session folder")
+    );
+    wait_for_session_status(server.port, &folder.session_id, "idle").await;
+
+    let (status, body) = http_req(
+        server.port,
+        Method::POST,
+        "/api/bots/work-bot/messages",
+        Some(json!({ "content": "cleanup-lab-direct" })),
+    )
+    .await;
+    assert!(status.is_success(), "{body}");
+    let own_folder = folder_the_bot_ran_in(&cli.with_file_name("direct.cwd")).await;
+    assert!(own_folder.ends_with("bots/work-bot"), "{own_folder:?}");
+    let notes = own_folder.join("bot-notes.txt");
+    fs::write(&notes, "kept").expect("bot notes");
+
+    let archive = format!("/api/sessions/{}/archive", folder.session_id);
+    let (status, body) = http_req(server.port, Method::POST, &archive, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["worktree"]["reason"], "unsafe_worktree", "{body}");
+    let message = body["worktree"]["message"]
+        .as_str()
+        .expect("reason sentence");
+    assert!(message.contains("acme/bot-work#7"), "{body}");
+    assert!(folder.path.join("README.md").exists());
+    drop(server);
+
+    lab.archive_all_ten_days_ago();
+    assert_eq!(lab.sweep(GhCli::with_bin(lab.gh.clone())).await, 0);
+    assert!(folder.path.join("README.md").exists());
+
+    lab.answer("bot-work", "open", &json!([]));
+    assert_eq!(lab.sweep(GhCli::with_bin(lab.gh.clone())).await, 1);
+    assert!(!folder.path.exists());
+    assert_eq!(fs::read_to_string(&notes).expect("bot notes"), "kept");
+}
+
+#[tokio::test]
+async fn hourly_sweep_checks_published_work_when_a_session_recorded_no_branch() {
+    let lab = CleanupLab::new("publish-unrecorded", "first-seen");
+    let to_keep = work_folders_to_keep(&lab);
+    let to_remove = work_folders_to_remove(&lab);
+    lab.forget_recorded_branches();
+    lab.archive_all_ten_days_ago();
+
+    assert_eq!(
+        lab.sweep(GhCli::with_bin(lab.gh.clone())).await,
+        to_remove.len()
+    );
+    for folder in &to_remove {
+        assert!(!folder.path.exists(), "{}", folder.branch);
+    }
+    for (folder, _, sentence) in &to_keep {
+        assert!(folder.path.join("README.md").exists(), "{sentence}");
+        let session = lab.db.get_session(&folder.session_id).expect("session");
+        assert!(session.worktree_removed_at.is_none(), "{sentence}");
+    }
 }

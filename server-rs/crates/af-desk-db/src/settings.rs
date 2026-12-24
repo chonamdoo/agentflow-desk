@@ -2,28 +2,30 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
+use af_protocol::policy::AutonomyLevel;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::migrate::DbError;
 
+use af_protocol::providers::ProviderId;
+pub use af_protocol::providers::{
+    ACCOUNT_FAILOVER_PROVIDERS, CLI_AUTO_UPDATE_PROVIDERS, KNOWN_PROVIDER_IDS, TRANSIT_PROVIDER_IDS,
+};
 pub use af_protocol::settings::{
     AF_ATTACH_DEFAULT_BACKOFF_MS, AF_ATTACH_DEFAULT_FAST_EXIT_THRESHOLD_MS,
     AF_ATTACH_DEFAULT_MAX_FAST_EXITS, AF_ATTACH_DEFAULT_MAX_STALLED_TURNS,
     AF_ATTACH_MAX_STALLED_TURNS_LIMIT, AF_ATTACH_SAFE_INTEGER_MAX,
-    AfAttachBackoffSettings as AfAttachSettingsData, RESPONSE_STYLE_DEFAULT_PRESET,
+    AfAttachBackoffSettings as AfAttachSettingsData, AfProgressSettings as AfProgressSettingsData,
+    RESPONSE_STYLE_DEFAULT_PRESET,
     RESPONSE_STYLE_MAX_CUSTOM_CHARS as RESPONSE_STYLE_CUSTOM_TEXT_MAX_CHARS,
     RESPONSE_STYLE_PRESETS,
 };
 
-pub const KNOWN_PROVIDER_IDS: &[&str] = &["claude", "codex", "agy", "cursor", "gemini"];
-pub const ACCOUNT_FAILOVER_PROVIDERS: &[&str] = &["claude", "codex", "agy"];
-pub const CLI_AUTO_UPDATE_PROVIDERS: &[&str] = &["claude", "codex", "agy"];
 pub const ACCOUNT_FAILOVER_MAX_BACKUPS: usize = 16;
 pub const ACCOUNT_FAILOVER_MAX_FALLBACK_MODELS: usize = 8;
 pub const ACCOUNT_FAILOVER_MAX_MODEL_ID_LEN: usize = 128;
 pub const PROVIDER_ALLOWLIST_MAX_ENTRIES: usize = 2048;
-pub const TRANSIT_PROVIDER_IDS: &[&str] = &["claude", "codex", "agy", "cursor"];
 pub const CLI_DEFAULT_MODEL_TOKEN: &str = "default";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -503,6 +505,7 @@ pub(crate) const SESSIONS_BOOL_KEYS: &[&str] = &[
     "prFeedback",
     "conversationQuote",
     "approvedRecall",
+    "pmWorkTasks",
 ];
 pub(crate) const BOTS_OPT_IN_BOOL_KEYS: &[&str] = &["memoryRestoreReview"];
 pub(crate) const PROVIDERS_OPT_IN_BOOL_KEYS: &[&str] =
@@ -524,6 +527,7 @@ pub(crate) struct OptInSettingsPatchTouch {
     pub(crate) sessions_section_invalid: bool,
     pub(crate) sessions_conversation_quote: bool,
     pub(crate) sessions_approved_recall: bool,
+    pub(crate) sessions_pm_work_tasks: bool,
     pub(crate) bots_section_invalid: bool,
     pub(crate) bots_memory_restore_review: bool,
     pub(crate) providers_section_invalid: bool,
@@ -546,6 +550,7 @@ impl OptInSettingsPatchTouch {
         self.sessions_section_invalid
             || self.sessions_conversation_quote
             || self.sessions_approved_recall
+            || self.sessions_pm_work_tasks
             || self.providers_section_invalid
             || self.providers_multi_account_login
             || self.providers_agy_read_only_sandbox
@@ -569,6 +574,7 @@ pub(crate) fn inspect_opt_in_settings_patch(patch: &Value) -> OptInSettingsPatch
         Some(Value::Object(obj)) => {
             out.sessions_conversation_quote = obj.contains_key("conversationQuote");
             out.sessions_approved_recall = obj.contains_key("approvedRecall");
+            out.sessions_pm_work_tasks = obj.contains_key("pmWorkTasks");
         }
         Some(_) => out.sessions_section_invalid = true,
     }
@@ -941,6 +947,27 @@ pub fn read_af_attach_settings(settings: &Value) -> AfAttachSettingsData {
         max_fast_exits,
         backoff_ms,
         max_stalled_turns,
+    }
+}
+
+pub fn read_af_progress_settings(settings: &Value) -> AfProgressSettingsData {
+    let section = settings.pointer("/af/progress");
+    let read = |key: &str| {
+        section
+            .and_then(|progress| progress.get(key))
+            .and_then(Value::as_u64)
+            .filter(|value| *value <= AF_ATTACH_SAFE_INTEGER_MAX)
+    };
+    let defaults = AfProgressSettingsData::default();
+    AfProgressSettingsData {
+        provider_backoff_deadline_ms: read("providerBackoffDeadlineMs")
+            .unwrap_or(defaults.provider_backoff_deadline_ms),
+        ci_deadline_ms: read("ciDeadlineMs").unwrap_or(defaults.ci_deadline_ms),
+        worker_turn_deadline_ms: read("workerTurnDeadlineMs")
+            .unwrap_or(defaults.worker_turn_deadline_ms),
+        max_retries: read("maxRetries")
+            .and_then(|value| u32::try_from(value).ok())
+            .unwrap_or(defaults.max_retries),
     }
 }
 
@@ -1435,6 +1462,32 @@ pub fn read_http_endpoint_hosts(settings: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
+pub fn read_mcp_remote_registry_hosts(data_dir: &Path) -> Result<Vec<String>, DbError> {
+    let settings = try_read_persisted_settings_json(data_dir)?;
+    let invalid = || invalid_settings_patch("Saved mcp.remoteRegistryHosts is not a list of hosts");
+    let Some(mcp) = settings.get("mcp") else {
+        return Ok(Vec::new());
+    };
+    let Some(hosts) = mcp
+        .as_object()
+        .ok_or_else(invalid)?
+        .get("remoteRegistryHosts")
+    else {
+        return Ok(Vec::new());
+    };
+    hosts
+        .as_array()
+        .ok_or_else(invalid)?
+        .iter()
+        .map(|host| {
+            host.as_str()
+                .filter(|raw| is_valid_http_endpoint_host(raw))
+                .map(ToString::to_string)
+                .ok_or_else(invalid)
+        })
+        .collect()
+}
+
 /// Enforces `providers.httpEndpointHosts` on remote provider endpoint URLs when configured.
 pub fn check_endpoint_url_against_hosts(
     endpoint_url: &str,
@@ -1596,11 +1649,25 @@ fn normalize_projects_in_place(settings: &mut Value) {
     }
 }
 
-fn validate_project_override_entry(pid: &str, entry: &Value) -> Result<(), DbError> {
+fn validate_project_override_entry(
+    pid: &str,
+    entry: &Value,
+    is_patch: bool,
+) -> Result<(), DbError> {
     if entry.is_null() {
         return Ok(());
     }
     let obj = require_settings_object(entry, &format!("projects.{pid}"))?;
+    if let Some(cc) = obj.get("completionChecks") {
+        if is_patch {
+            return Err(invalid_settings_patch(format!(
+                "projects.{pid}.completionChecks cannot be modified via PATCH /api/settings"
+            )));
+        }
+        if !cc.is_null() {
+            crate::completion_checks::validate_completion_checks_setting(pid, cc)?;
+        }
+    }
     if let Some(autonomy) = obj.get("autonomy")
         && !autonomy.is_null()
         && autonomy
@@ -1831,21 +1898,14 @@ fn validate_runtime_settings_sections(patch: &Value) -> Result<(), DbError> {
     if let Some(projects) = patch.get("projects") {
         let map = require_settings_object(projects, "projects")?;
         for (pid, entry) in map {
-            validate_project_override_entry(pid, entry)?;
+            validate_project_override_entry(pid, entry, true)?;
         }
     }
     Ok(())
 }
 
 pub fn normalize_provider_id(id: &str) -> &str {
-    let trimmed = id.trim();
-    if trimmed.eq_ignore_ascii_case("claude-code") {
-        "claude"
-    } else if trimmed.eq_ignore_ascii_case("antigravity") {
-        "agy"
-    } else {
-        trimmed
-    }
+    af_protocol::providers::canonical_provider_id(id)
 }
 
 pub fn is_direct_api_runtime_id(id: &str) -> bool {
@@ -1856,6 +1916,10 @@ pub fn is_direct_api_runtime_id(id: &str) -> bool {
 
 pub fn is_known_provider_id(id: &str) -> bool {
     KNOWN_PROVIDER_IDS.contains(&id)
+}
+
+pub fn is_registered_provider_id(id: &str) -> bool {
+    ProviderId::ALL.iter().any(|provider| provider.id() == id)
 }
 
 pub fn is_provider_disabled(id: &str, disabled: &[String]) -> bool {
@@ -2010,50 +2074,8 @@ pub fn parse_session_auto_compact_override(start_meta: Option<&str>) -> SessionA
     SessionAutoCompactOverride::Inherit
 }
 
-pub fn resolve_known_model_context_window(provider: &str, model: Option<&str>) -> Option<i64> {
-    let raw = model?.trim();
-    if raw.is_empty() || raw.eq_ignore_ascii_case("default") {
-        return None;
-    }
-    let lower = raw.to_ascii_lowercase();
-    if lower.contains("[1m]") || lower.contains("-1m") || lower.contains("gemini") {
-        return Some(1_000_000);
-    }
-    if lower.starts_with("claude-")
-        || matches!(lower.as_str(), "fable" | "opus" | "sonnet" | "haiku")
-    {
-        return Some(200_000);
-    }
-    if lower.starts_with("gpt-6-astra-mini")
-        || lower.starts_with("gpt-6-nova")
-        || lower.starts_with("gpt-5.6-luna")
-        || lower.starts_with("gpt-5.4-mini")
-    {
-        return Some(272_000);
-    }
-    if lower.starts_with("gpt-5.5-terra") {
-        return Some(200_000);
-    }
-    if lower.starts_with("gpt-6")
-        || lower.starts_with("gpt-5.6")
-        || lower.starts_with("gpt-5.5")
-        || lower.starts_with("gpt-5.4")
-        || lower.starts_with("gpt-5.3")
-        || lower.starts_with("gpt-5.2")
-        || lower.starts_with("gpt-5.1")
-        || lower.starts_with("gpt-5")
-    {
-        return Some(400_000);
-    }
-    if lower.starts_with("gpt-4o")
-        || lower.starts_with("o1")
-        || lower.starts_with("o3")
-        || lower.starts_with("o4")
-    {
-        return Some(128_000);
-    }
-    let _ = provider;
-    None
+pub fn resolve_known_model_context_window(_provider: &str, model: Option<&str>) -> Option<i64> {
+    af_protocol::providers::model_traits(model?).context_window
 }
 
 pub fn resolve_effective_compaction_threshold(
@@ -2268,7 +2290,7 @@ pub(crate) fn validate_merged_settings(settings: &Value) -> Result<(), DbError> 
     if let Some(projects) = settings.get("projects") {
         let map = require_settings_object(projects, "projects")?;
         for (pid, entry) in map {
-            validate_project_override_entry(pid, entry)?;
+            validate_project_override_entry(pid, entry, false)?;
         }
     }
     crate::settings_contract::validate_merged_settings_contract(settings)
@@ -2393,7 +2415,7 @@ pub fn resolve_enabled_provider(
             continue;
         }
         let norm = normalize_provider_id(trimmed);
-        if !is_known_provider_id(norm) {
+        if !is_registered_provider_id(norm) {
             continue;
         }
         if is_provider_disabled(norm, disabled) {
@@ -2418,6 +2440,26 @@ pub fn normalize_autonomy_level(raw: Option<&str>) -> Option<&'static str> {
         Some("auto") => Some("auto"),
         Some("full") => Some("full"),
         _ => None,
+    }
+}
+
+pub fn requested_autonomy(body: &Value) -> Option<&'static str> {
+    AutonomyLevel::from_str_lossy(body.get("autonomy").and_then(Value::as_str))
+        .map(AutonomyLevel::as_str)
+}
+
+pub fn canonicalize_requested_autonomy(body: &mut Value) {
+    let requested = requested_autonomy(body);
+    let Some(obj) = body.as_object_mut() else {
+        return;
+    };
+    match requested {
+        Some(level) => {
+            obj.insert("autonomy".to_string(), Value::String(level.to_string()));
+        }
+        None => {
+            obj.remove("autonomy");
+        }
     }
 }
 
@@ -2524,6 +2566,13 @@ pub fn resolve_session_body_with_enabled_provider(
     )
 }
 
+pub fn requested_session_provider(body: &Value) -> Option<&str> {
+    body.get("provider")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
+}
+
 pub fn resolve_session_body_from_settings(
     db: &crate::DeskDb,
     settings: &Value,
@@ -2533,13 +2582,10 @@ pub fn resolve_session_body_from_settings(
     preferred_provider: Option<&str>,
     body: &Value,
 ) -> Result<Value, DbError> {
-    let requested = body.get("provider").and_then(Value::as_str);
-    if let Some(req) = requested
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
-    {
+    let requested = requested_session_provider(body);
+    if let Some(req) = requested {
         let norm = normalize_provider_id(req);
-        if !is_known_provider_id(norm) {
+        if !is_registered_provider_id(norm) {
             return Err(DbError::InvalidInput {
                 code: "unknown_provider",
                 message: format!("Unknown provider '{norm}'"),
@@ -2554,7 +2600,7 @@ pub fn resolve_session_body_from_settings(
             return;
         }
         let norm = normalize_provider_id(trimmed);
-        if is_known_provider_id(norm) && !fallback.iter().any(|existing| existing == norm) {
+        if is_registered_provider_id(norm) && !fallback.iter().any(|existing| existing == norm) {
             fallback.push(norm.to_string());
         }
     };
@@ -2615,10 +2661,12 @@ pub fn resolve_session_body_from_settings(
     {
         push_unique(role_prov);
     }
-    push_unique(&resolve_default_provider_for_kind(
-        DefaultProviderKind::Session,
-        settings,
-    ));
+    for source in [settings, &Value::Null] {
+        push_unique(&resolve_default_provider_for_kind(
+            DefaultProviderKind::Session,
+            source,
+        ));
+    }
     let fallback_refs: Vec<&str> = fallback.iter().map(String::as_str).collect();
     let chosen = resolve_enabled_provider(requested, disabled, &fallback_refs)?;
 
@@ -3520,18 +3568,19 @@ mod tests {
         })
         .expect("set legacy project default_provider");
 
-        db.patch_settings_json(
-            &dir,
-            &json!({
+        fs::write(
+            dir.join("settings.json"),
+            json!({
                 "providers": {
                     "default": "opencode",
                     "roles": {
                         "agent": { "provider": "opencode" }
                     }
                 }
-            }),
+            })
+            .to_string(),
         )
-        .expect("patch legacy settings");
+        .expect("seed legacy settings");
 
         let resolved = resolve_session_body_with_enabled_provider(
             &db,
@@ -3591,6 +3640,55 @@ mod tests {
                 ..
             }
         ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_registered_ids_start_a_session_and_a_stored_retired_default_is_kept_but_skipped() {
+        let dir = temp_dir("retired-provider-default");
+        let db = DeskDb::open(&dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db");
+        let resolve = |body: Value| {
+            resolve_session_body_with_enabled_provider(&db, &dir, "agent", None, None, &body)
+        };
+
+        for provider in ProviderId::ALL {
+            let resolved =
+                resolve(json!({ "provider": provider.id() })).expect("registered provider");
+            assert_eq!(resolved["provider"], provider.id());
+        }
+        for name in ["cursor", "gemini", "never-registered"] {
+            let refused = resolve(json!({ "provider": name })).expect_err(name);
+            assert!(
+                matches!(
+                    refused,
+                    DbError::InvalidInput {
+                        code: "unknown_provider",
+                        ..
+                    }
+                ),
+                "{name}: {refused:?}"
+            );
+        }
+        for retired in ["cursor", "gemini"] {
+            db.patch_settings_json(
+                &dir,
+                &json!({ "providers": {
+                    "default": retired,
+                    "roles": { "agent": { "provider": retired } }
+                } }),
+            )
+            .expect("store retired default");
+            let resolved = resolve(json!({})).expect("skip retired default");
+            assert_eq!(resolved["provider"], "claude", "{retired}");
+            let stored = read_settings_json(&dir);
+            assert_eq!(stored["providers"]["default"], retired);
+            assert_eq!(
+                resolve_default_provider_for_kind(DefaultProviderKind::Session, &stored),
+                retired
+            );
+            assert_eq!(stored["providers"]["roles"]["agent"]["provider"], retired);
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -4233,6 +4331,12 @@ mod tests {
             }
         );
 
+        let file = dir.join("settings.json");
+        let mut saved: Value =
+            serde_json::from_slice(&fs::read(&file).expect("settings")).expect("json");
+        saved["af"]["attach"]["unknownExtra"] = json!("keep");
+        fs::write(&file, saved.to_string()).expect("seed unknown key");
+
         let legacy_large = db
             .patch_settings_json(
                 &dir,
@@ -4242,13 +4346,12 @@ mod tests {
                         "attach": {
                             "fastExitThresholdMs": 25_000,
                             "maxFastExits": 101,
-                            "backoffMs": 1_000_000,
-                            "unknownExtra": "keep"
+                            "backoffMs": 1_000_000
                         }
                     }
                 }),
             )
-            .expect("legacy keys have no 100 cap and unknown keys pass through");
+            .expect("legacy keys have no 100 cap and saved unknown keys are kept");
         assert_eq!(
             read_af_attach_settings(&legacy_large),
             AfAttachSettingsData {
@@ -4794,15 +4897,15 @@ mod tests {
                 "theme": "dark",
                 "models": {
                     "custom": {
-                        "local-1": [{ "id": "x", "label": "Local" }],
+                        "agy": [{ "id": "x", "label": "Local" }],
                         "codex": [{ "id": "x" }]
                     },
-                    "hidden": { "local-1": ["x"], "codex": [] },
+                    "hidden": { "agy": ["x"], "codex": [] },
                     "favorites": [
-                        { "provider": "local-1", "model": "x", "effort": "minimal", "accountId": "0:_-a" }
+                        { "provider": "agy", "model": "x", "effort": "minimal", "accountId": "0:_-a" }
                     ]
                 },
-                "utilityModel": { "provider": "local-1", "model": "m1", "jobs": { "followups": false } }
+                "utilityModel": { "provider": "agy", "model": "m1", "jobs": { "followups": false } }
             }),
         )
         .expect("valid baseline");
@@ -5431,6 +5534,7 @@ mod tests {
             ("lsp", "directDownload"),
             ("sessions", "conversationQuote"),
             ("sessions", "approvedRecall"),
+            ("sessions", "pmWorkTasks"),
             ("bots", "memoryRestoreReview"),
             ("providers", "multiAccountLogin"),
             ("providers", "claudeForceLivePreflight"),
@@ -5564,6 +5668,7 @@ mod tests {
             ("lsp", "directDownload"),
             ("sessions", "conversationQuote"),
             ("sessions", "approvedRecall"),
+            ("sessions", "pmWorkTasks"),
             ("bots", "memoryRestoreReview"),
             ("providers", "multiAccountLogin"),
             ("providers", "agyReadOnlySandbox"),
@@ -5764,6 +5869,7 @@ mod tests {
         for (section, key) in [
             ("sessions", "conversationQuote"),
             ("sessions", "approvedRecall"),
+            ("sessions", "pmWorkTasks"),
             ("providers", "multiAccountLogin"),
             ("providers", "agyReadOnlySandbox"),
             ("providers", "claudeForceLivePreflight"),

@@ -67,6 +67,9 @@ function TurnFooter({
       }),
     );
   if (cost) parts.push(cost);
+  const unknownKind = turn.kind === "unknown" ? t("thread.turn.unknownKind") : null;
+  if (unknownKind) parts.push(unknownKind);
+  const unknownSuffix = unknownKind ? ` · ${unknownKind}` : "";
   return (
     <div className="group relative flex items-center gap-3 py-1 text-3xs text-muted-foreground/70">
       <div className="h-px flex-1 bg-border/70" />
@@ -77,10 +80,12 @@ function TurnFooter({
           <OctagonX className="size-3" />
           {t(turn.kind === "compact" ? "thread.turn.compactFailed" : "thread.turn.failed")}
           {turn.error ? ` · ${turn.error.message}` : ""}
+          {unknownSuffix}
         </span>
       ) : turn.status === "interrupted" ? (
         <span className="flex items-center gap-1">
           <CircleSlash className="size-3" /> {t("details.status.interrupted")}
+          {unknownSuffix}
         </span>
       ) : (
         <span>{parts.join(" · ") || t("details.status.completed")}</span>
@@ -120,6 +125,11 @@ export function TimelineRowView({
           timestamp={showTimestamps ? row.timestamp : undefined}
           sessionId={sessionId}
           current={currentAssistant}
+          menuTurnId={
+            !transcript?.rootThreadId || transcript.rootThreadId === threadId
+              ? row.turnId
+              : undefined
+          }
         />
       );
     case "work":

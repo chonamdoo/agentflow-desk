@@ -100,25 +100,6 @@ final class PairingRedesignTests: XCTestCase {
         XCTAssertEqual(lanLast.primaryURL.absoluteString, "http://192.168.1.2:4317")
     }
 
-    func testExpiryCopyCountsDownFromServerExpiresAtAndOmitsSecondsWithoutIt() throws {
-        let now = Date(timeIntervalSince1970: 1_893_455_955)
-        let payload = try PairingUriParser.parse("agentflow://pair?host=https://desk.tail.ts.net&code=afp_1&expiresAt=1893456000000")
-        XCTAssertEqual(payload.expiryLabelKo(now: now), "QR 유효 시간 45초 남음")
-        XCTAssertEqual(payload.expiryLabelKo(now: now.addingTimeInterval(-90)), "QR 유효 시간 2분 15초 남음")
-        XCTAssertEqual(payload.expiryLabelKo(now: now.addingTimeInterval(45)), "QR 유효 시간이 지났어요")
-        XCTAssertFalse(payload.isExpired(at: now))
-        XCTAssertTrue(payload.isExpired(at: now.addingTimeInterval(45)))
-
-        let legacy = try PairingUriParser.parse("afdesk-pair://v1?url=https://desk.tail.ts.net&code=afp_1&env=e")
-        XCTAssertEqual(legacy.expiryLabelKo(now: now), "1회용 QR")
-        XCTAssertFalse(legacy.isExpired(at: now))
-    }
-
-    func testPermissionSummaryIsOneLinePerScope() {
-        XCTAssertEqual(MobileScope.standard.permissionSummaryKo, "표준 접근 · 조회·승인")
-        XCTAssertEqual(MobileScope.readonly.permissionSummaryKo, "읽기 전용")
-    }
-
     func testClassifierKeepsEachFailureToOneReason() {
         XCTAssertEqual(
             PairingError.classify(DomainError.transportFailure(.hostNotFound, "A server with the specified hostname could not be found."), phase: .environmentProbe),

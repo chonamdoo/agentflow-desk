@@ -24,14 +24,7 @@ pub enum JournalError {
     Parse(String),
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct ProcessIdentity {
-    pub pgid: u32,
-    pub lstart: String,
-    pub exe: String,
-    pub boot_id: String,
-}
+pub use crate::process_identity::ProcessIdentity;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "state", rename_all = "snake_case")]

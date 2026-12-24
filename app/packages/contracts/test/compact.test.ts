@@ -53,7 +53,8 @@ describe("compaction contracts", () => {
     expect(roundTrip(AgentEvent, { ...started, kind: "compact" })).toMatchObject({
       kind: "compact",
     });
-    expect(AgentEvent.safeParse({ ...started, kind: "review" }).success).toBe(false);
+    expect(AgentEvent.parse({ ...started, kind: "review" })).toMatchObject({ kind: "unknown" });
+    expect(AgentEvent.safeParse({ ...started, kind: 3 }).success).toBe(false);
     const turn = {
       id: "u1",
       threadId: "t1",

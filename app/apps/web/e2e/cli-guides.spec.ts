@@ -1,13 +1,14 @@
 import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, test } from "@playwright/test";
-import { E2E_CLAUDE_MD, startE2eServer } from "./support/server";
+import { LOST_CONNECTION, startProxiedServer } from "./support/proxied-server";
+import { E2E_CLAUDE_MD } from "./support/server";
 
 test("the tools' global instructions go from different to same, and the original stays", async ({
   page,
 }) => {
   let userHome = "";
-  const server = await startE2eServer({
+  const server = await startProxiedServer({
     env: (base, env) => {
       userHome = join(base, "user-home");
       return env;
@@ -67,7 +68,7 @@ test("the tools' global instructions go from different to same, and the original
     await page.goto(`${server.url}/agents?tab=memory&project=global`);
 
     writeFileSync(claude, E2E_CLAUDE_MD);
-    await page.route("**/api/agent-config/diff", (route) => route.abort());
+    const restoreDiff = server.onPageRequest("/api/agent-config/diff", () => LOST_CONNECTION);
     await page.reload();
     await expect(guides).toContainText("도구의 지침을 확인하지 못했어요.", { timeout: 20_000 });
     await guides.getByRole("button", { name: "지침 맞추기" }).click();
@@ -78,7 +79,7 @@ test("the tools' global instructions go from different to same, and the original
     await dialog.getByRole("button", { name: "바꾸기" }).click();
     await expect(page.getByTestId("agent-config-sync-cli-outcomes")).toContainText("맞췄어요");
     expect(readFileSync(claude, "utf8")).toBe(readFileSync(codex, "utf8"));
-    await page.unroute("**/api/agent-config/diff");
+    restoreDiff();
 
     await api("PATCH", "/settings", { responseStyle: { preset: "none" } });
     await page.goto(`${server.url}/agents?tab=memory`);

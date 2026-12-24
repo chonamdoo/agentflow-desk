@@ -177,7 +177,7 @@ fn provider_received_text(
             .prompt
             .clone();
     }
-    inv.args.join("\n")
+    [inv.args.join("\n"), inv.input.clone().unwrap_or_default()].join("\n")
 }
 
 #[tokio::test]
@@ -539,12 +539,12 @@ async fn live_mock_turn_e2e_delivers_auto_skills_to_claude_codex_and_agy_with_em
 
         let script = match provider {
             "claude" => format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{cap}\"\n\
+                "#!/bin/sh\nafm=; case \" $* \" in *\" exec \"*\" - \") afm=exec ;; \" -p \"*) afm=p; if [ \"$#\" -gt 1 ]; then case \"$2\" in --*) ;; *) afm= ;; esac; fi; for afa in \"$@\"; do case \"$afa\" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n \"$afm\" ]; then afi=$(/bin/cat); if [ -z \"$afi\" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ \"$afm\" = p ]; then shift; set -- -p \"$afi\" \"$@\"; else afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$afi\"; fi; fi\nprintf '%s\\n' \"$@\" > \"{cap}\"\n\
                  echo '{{\"type\":\"result\",\"subtype\":\"success\",\"session_id\":\"cl-1\",\"result\":\"done\"}}'\n",
                 cap = capture_file.display()
             ),
             "codex" => format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{cap}\"\n\
+                "#!/bin/sh\nafm=; case \" $* \" in *\" exec \"*\" - \") afm=exec ;; \" -p \"*) afm=p; if [ \"$#\" -gt 1 ]; then case \"$2\" in --*) ;; *) afm= ;; esac; fi; for afa in \"$@\"; do case \"$afa\" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n \"$afm\" ]; then afi=$(/bin/cat); if [ -z \"$afi\" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ \"$afm\" = p ]; then shift; set -- -p \"$afi\" \"$@\"; else afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$afi\"; fi; fi\nprintf '%s\\n' \"$@\" > \"{cap}\"\n\
                  echo '{{\"type\":\"thread.started\",\"thread_id\":\"cx-1\"}}'\n\
                  echo '{{\"type\":\"item.completed\",\"item\":{{\"id\":\"m1\",\"type\":\"agent_message\",\"text\":\"done\"}}}}'\n",
                 cap = capture_file.display()
@@ -1794,6 +1794,7 @@ async fn claude_compact_boundary_and_manual_compact_reinject_full_skills_t_r3() 
     let fake_claude = env.root.join("fake-claude-tr3");
     let script = format!(
         r#"#!/bin/sh
+afm=; case " $* " in *" exec "*" - ") afm=exec ;; " -p "*) afm=p; if [ "$#" -gt 1 ]; then case "$2" in --*) ;; *) afm= ;; esac; fi; for afa in "$@"; do case "$afa" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n "$afm" ]; then afi=$(/bin/cat); if [ -z "$afi" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ "$afm" = p ]; then shift; set -- -p "$afi" "$@"; else afn=$#; for afa in "$@"; do shift; afn=$((afn - 1)); [ "$afn" -eq 0 ] || set -- "$@" "$afa"; done; set -- "$@" "$afi"; fi; fi
 set -eu
 CALLS_DIR="{calls_dir}"
 MODE_FILE="{mode_file}"
@@ -2776,7 +2777,7 @@ async fn real_server_afdesk_b_off_gates_pre_turn_skill_dump_on_rust_repo() {
         let capture_file = env.root.join("codex-capture.txt");
         let fake_codex = env.root.join("codex");
         let script = format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{cap}\"\n\
+            "#!/bin/sh\nafm=; case \" $* \" in *\" exec \"*\" - \") afm=exec ;; \" -p \"*) afm=p; if [ \"$#\" -gt 1 ]; then case \"$2\" in --*) ;; *) afm= ;; esac; fi; for afa in \"$@\"; do case \"$afa\" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n \"$afm\" ]; then afi=$(/bin/cat); if [ -z \"$afi\" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ \"$afm\" = p ]; then shift; set -- -p \"$afi\" \"$@\"; else afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$afi\"; fi; fi\nprintf '%s\\n' \"$@\" > \"{cap}\"\n\
              echo '{{\"type\":\"thread.started\",\"thread_id\":\"cx-boff-1\"}}'\n\
              echo '{{\"type\":\"item.completed\",\"item\":{{\"id\":\"m1\",\"type\":\"agent_message\",\"text\":\"done\"}}}}'\n",
             cap = capture_file.display()

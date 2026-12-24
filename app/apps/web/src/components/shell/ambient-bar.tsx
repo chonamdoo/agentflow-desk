@@ -11,7 +11,6 @@ import { useQueryClient } from "@tanstack/react-query";
 import { Link, useParams } from "@tanstack/react-router";
 import {
   Activity,
-  AlertCircle,
   AlertTriangle,
   ArrowUpDown,
   ChevronDown,
@@ -19,6 +18,7 @@ import {
   Monitor,
   Search,
   Shield,
+  ShieldCheck,
   Square,
 } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
@@ -49,6 +49,7 @@ import { cn } from "@/lib/utils";
 import { useConnectionStore } from "@/stores/connection";
 import { useUiStore } from "@/stores/ui";
 import { useBotsStatus } from "./bots-status";
+import { ProjectTitleMenu } from "./project-title-menu";
 import { resolveShellRouteTitle, useShellRoute } from "./shell-routes";
 import { useConfirmCount } from "./sidebar/sidebar-bots";
 
@@ -61,8 +62,8 @@ function useDisplayedSocket() {
 
 export function AmbientTopBar({ enableLiveEstopStatus }: { enableLiveEstopStatus?: boolean }) {
   const params = useParams({ strict: false }) as { sessionId?: string; projectId?: string };
-  const project = useProject(params.projectId);
   const routeSession = useSession(params.sessionId);
+  const project = useProject(params.projectId ?? routeSession?.projectId);
   const shellRoute = useShellRoute(routeSession);
   const { data: snapshot } = useSnapshot();
   const socket = useDisplayedSocket();
@@ -74,6 +75,7 @@ export function AmbientTopBar({ enableLiveEstopStatus }: { enableLiveEstopStatus
   const [actionsOpen, setActionsOpen] = useState(false);
 
   const routeTitle = resolveShellRouteTitle(shellRoute, t);
+  const showRouteTitle = !project || Boolean(routeSession);
 
   const botsStatus = useBotsStatus(enableLiveEstopStatus, 15_000);
 
@@ -108,24 +110,19 @@ export function AmbientTopBar({ enableLiveEstopStatus }: { enableLiveEstopStatus
       )}
     >
       <div className="flex min-w-0 flex-1 items-center gap-[var(--s3u)] overflow-hidden">
-        <span
-          data-testid="ambient-route-title"
-          className="min-w-0 truncate text-[length:var(--t-title)] font-bold tracking-[-0.02em] text-[var(--fg)]"
-          title={project && !routeSession ? project.name : routeTitle}
-        >
-          {project && !routeSession ? (
-            <Link
-              to="/projects/$projectId"
-              params={{ projectId: project.id }}
-              title={project.name}
-              className="hover:underline"
-            >
-              {project.name}
-            </Link>
-          ) : (
-            routeTitle
-          )}
-        </span>
+        {project ? <ProjectTitleMenu project={project} /> : null}
+        {showRouteTitle ? (
+          <span
+            data-testid="ambient-route-title"
+            className={cn(
+              "min-w-0 truncate text-[length:var(--t-title)] tracking-[-0.02em]",
+              project ? "font-medium text-[var(--fg2)]" : "font-bold text-[var(--fg)]",
+            )}
+            title={routeTitle}
+          >
+            {routeTitle}
+          </span>
+        ) : null}
         {estopActive ? (
           <span
             data-testid="ambient-estop-latched"
@@ -215,7 +212,7 @@ export function AmbientTopBar({ enableLiveEstopStatus }: { enableLiveEstopStatus
             data-testid="ambient-needs-you"
             className="ds-press inline-flex shrink-0 items-center gap-[var(--s1_5u)] rounded-[var(--r-pill)] border border-[var(--warn-line)] bg-[var(--warn-bg)] px-[var(--s2_5u)] py-[var(--s0_5u)] text-[length:var(--t-2xs)] font-semibold text-[var(--warn)] tabular-nums"
           >
-            <AlertCircle className="size-3 shrink-0" />
+            <ShieldCheck className="size-3 shrink-0" />
             <span>{t("ambient.needsYou", { count: confirmCount })}</span>
           </Link>
         )}
@@ -776,7 +773,7 @@ export function AmbientStatusFooter({
         )}
         style={openInboxCount > 0 ? { color: "var(--needs)" } : undefined}
       >
-        {openInboxCount > 0 && <AlertCircle className="size-3 shrink-0" />}
+        {openInboxCount > 0 && <ShieldCheck className="size-3 shrink-0" />}
         <span className="tabular-nums">
           {t("ambient.confirmCompact", { count: openInboxCount })}
         </span>

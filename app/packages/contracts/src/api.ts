@@ -823,24 +823,14 @@ export type InboxCounts = z.infer<typeof InboxCounts>;
  * A first-run check (§14): the agent CLIs (`claude`, `codex`, `agy`, `opencode`, `cursor`: the
  * Cursor CLI, `agent`), then `gh`, `git`, the browser and Node.js.
  */
-export const SetupToolId = z.enum([
-  "claude",
-  "codex",
-  "agy",
-  "opencode",
-  "cursor",
-  "gh",
-  "git",
-  "browser",
-  "node",
-]);
+export const SetupToolId = z.string().min(1);
 export type SetupToolId = z.infer<typeof SetupToolId>;
 
 /**
  * Setup checks whose sign-in command the UI can run in its embedded terminal (`cursor` runs
  * `agent login`; `agy` runs `agy acp --login`).
  */
-export const LoginToolId = z.enum(["claude", "codex", "agy", "opencode", "cursor", "gh"]);
+export const LoginToolId = z.string().min(1);
 export type LoginToolId = z.infer<typeof LoginToolId>;
 
 /** A command the UI runs in its embedded terminal to fix a check (§14 step 3). */
