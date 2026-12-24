@@ -2671,7 +2671,7 @@ async fn a_task_without_checks_takes_no_workflow_in_a_plan_or_an_edit() {
             Method::PATCH,
             &path,
             Some(edit(json!("bugfix"))),
-            (StatusCode::BAD_REQUEST, "invalid_request"),
+            (StatusCode::BAD_REQUEST, "invalid_params"),
         )
         .await;
     let why = refused["error"]["message"].as_str().expect("message");

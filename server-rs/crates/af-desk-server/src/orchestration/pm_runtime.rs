@@ -1625,7 +1625,7 @@ impl DeskPmBackend {
             if !slice.work.uses_checks() {
                 if matches!(chosen_workflows.get(&slice.slice_ref), Some(Some(_))) {
                     return Err(PmToolError::new(
-                        "invalid_request",
+                        "invalid_params",
                         pm_workflow::without_checks(&slice.slice_ref),
                     ));
                 }
