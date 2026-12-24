@@ -162,7 +162,7 @@ pub use factory::{
 pub use lsp_install_intents::{
     ConsumeLspInstallCasInput, LspInstallCasOutcome, StoredLspInstallIntent,
 };
-pub use migrate::{DbError, DeskDb};
+pub use migrate::{DbError, DeskDb, ProtectedLoginDirs};
 pub use models::*;
 pub use multi_account::{
     AccountAuditInput, AccountAuditRecord, AccountImpactAutomation, AccountImpactBlockingWork,
@@ -184,7 +184,7 @@ pub use projection::{
 };
 pub use projection_writer::{ProjectionApplyReport, ProjectionWriter};
 pub use read::DEFAULT_USAGE_PRICES_AS_OF;
-pub use read_bots::WorkflowDelegationProgress;
+pub use read_bots::{BotOwned, WorkflowDelegationProgress};
 pub use rusqlite;
 pub use session_tool_approvals::{
     ConsumeSessionToolApprovalInput, CreateSessionToolApprovalInput,
