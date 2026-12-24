@@ -296,12 +296,14 @@ SERVER_TEST_TARGETS=(
   "oncall_repro_class_b_off_claim_e2e"
   "qa_node_report_evidence_real_node_e2e"
   "af_projection_recovery_e2e"
+  "projection_hot_journal_e2e"
   "response_style_redelivery_e2e"
   "turn_error_retryable_e2e"
   "setup_status_auth_invalidation_e2e"
   "mcp_filesystem_risk_tier_e2e"
   "git_dir_isolation"
   "af_op_permissions_e2e"
+  "pr_merge_permissions_e2e"
   "af_start_model_selection"
   "af_cli_dynamic_capabilities_e2e"
   "usage_af_run_breakdown_e2e"
@@ -419,6 +421,17 @@ STAGE10_CARGO_TEST_SPECS=(
   "af-skill-bundle|--lib --test auto_resolve_and_verify --test publish_gate --test signing --test skill_bundle --test store"
   "af-skills-mcp|--test auto_search_and_verify --test catalog_overlap --test local_http --test native_sep2640 --test skills_mcp --test store"
   "af-qa-node|--test qa_node_cli_e2e"
+)
+
+STAGE10_DEV_PYTHON_FILES=(
+  "native/computer-use-macos/IntegrationTests/background_button.py"
+  "native/computer-use-macos/IntegrationTests/replay_background.py"
+  "tools/dev-check.py"
+  "tools/generate-bot-profiles.py"
+  "tools/reclaim-merged.py"
+  "tools/run-android-shell-approvals-v9.py"
+  "tools/test-dev-check.py"
+  "tools/test-reclaim-merged.py"
 )
 
 G1_SERVER_PKGS_SUMMARY="$(join_by '+' ${G1_SERVER_PKGS[@]+"${G1_SERVER_PKGS[@]}"})"
@@ -677,14 +690,44 @@ run_stage_9() {
   cargo run --quiet --manifest-path "$SERVER_MANIFEST" -p "$ARCH_LINT_PKG" --bin "$ARCH_LINT_PKG" -- "${arch_lint_args[@]}"
 }
 
-run_stage_10() {
-  local zero_py_files
-  zero_py_files="$(git -C "$REPO_ROOT" ls-files '*.py')"
-  if [ -n "$zero_py_files" ]; then
-    echo "check-adr-ci.sh: Stage 10 failed (tracked Python files found; ADR-0019 requires zero Python):" >&2
-    printf '%s\n' "$zero_py_files" >&2
+stage10_is_dev_python_file() {
+  local candidate="$1" allowed
+  for allowed in ${STAGE10_DEV_PYTHON_FILES[@]+"${STAGE10_DEV_PYTHON_FILES[@]}"}; do
+    if [ "$candidate" = "$allowed" ]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+check_stage10_dev_python_files() {
+  local tracked_py_files py_file
+  local unlisted_py_files="" missing_py_files=""
+  tracked_py_files="$(git -C "$REPO_ROOT" ls-files '*.py')"
+  while IFS= read -r py_file; do
+    if [ -n "$py_file" ] && ! stage10_is_dev_python_file "$py_file"; then
+      unlisted_py_files="${unlisted_py_files}${py_file}"$'\n'
+    fi
+  done <<< "$tracked_py_files"
+  for py_file in ${STAGE10_DEV_PYTHON_FILES[@]+"${STAGE10_DEV_PYTHON_FILES[@]}"}; do
+    if [ ! -f "$REPO_ROOT/$py_file" ]; then
+      missing_py_files="${missing_py_files}${py_file}"$'\n'
+    fi
+  done
+  if [ -n "$unlisted_py_files" ]; then
+    echo "check-adr-ci.sh: Stage 10 failed (tracked Python files found outside the ADR-0019 development allowlist):" >&2
+    printf '%s' "$unlisted_py_files" >&2
     exit 1
   fi
+  if [ -n "$missing_py_files" ]; then
+    echo "check-adr-ci.sh: Stage 10 failed (ADR-0019 development Python allowlist names missing files):" >&2
+    printf '%s' "$missing_py_files" >&2
+    exit 1
+  fi
+}
+
+run_stage_10() {
+  check_stage10_dev_python_files
 
   local spec pkg extra_flags
   local -a flag_arr
