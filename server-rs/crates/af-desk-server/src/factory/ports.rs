@@ -6,7 +6,7 @@ use std::pin::Pin;
 
 use af_factory_core::{
     AbortCause, BoardRunObs, CiSnapshot, InboxKind, InboxPriority, IssueRef, LocalDay, PrRef,
-    RunDesired, Timestamp, WaitingKind,
+    RunDesired, Timestamp, WaitingKind, WorkflowRun,
 };
 #[cfg(test)]
 use af_factory_core::{BoardRunCheck, PrObs};
@@ -671,12 +671,12 @@ pub trait GithubPort: Send + Sync {
         number: u64,
     ) -> PortFuture<'a, Result<PrSnapshot, PortError>>;
 
-    fn branch_ci<'a>(
+    fn commit_runs<'a>(
         &'a self,
         repo: &'a RepoRef,
-        branch: &'a str,
         sha: &'a str,
-    ) -> PortFuture<'a, Result<CiSnapshot, PortError>>;
+        limit: usize,
+    ) -> PortFuture<'a, Result<Vec<WorkflowRun>, PortError>>;
 }
 
 pub trait AfPort: Send + Sync {
@@ -797,7 +797,7 @@ mod fakes {
     use std::collections::{BTreeMap, VecDeque};
     use std::sync::Mutex;
 
-    use af_factory_core::{AbortCause, CiSnapshot, InboxKind, LocalDay, Timestamp};
+    use af_factory_core::{AbortCause, InboxKind, LocalDay, Timestamp, WorkflowRun};
     use chrono::{DateTime, FixedOffset, NaiveDate, Utc};
 
     use super::{
@@ -920,10 +920,10 @@ mod fakes {
             repo: RepoRef,
             number: u64,
         },
-        BranchCi {
+        CommitRuns {
             repo: RepoRef,
-            branch: String,
             sha: String,
+            limit: usize,
         },
     }
 
@@ -931,11 +931,11 @@ mod fakes {
         viewer_login: Result<String, PortError>,
         issues: BTreeMap<(String, u64), IssueSnapshot>,
         prs: BTreeMap<(String, u64), PrSnapshot>,
-        branch_ci: BTreeMap<(String, String, String), CiSnapshot>,
+        commit_runs: BTreeMap<(String, String), Vec<WorkflowRun>>,
         list_issues_error: Option<PortError>,
         issue_error: Option<PortError>,
         pr_status_error: Option<PortError>,
-        branch_ci_error: Option<PortError>,
+        commit_runs_error: Option<PortError>,
         calls: Vec<GithubCall>,
     }
 
@@ -950,11 +950,11 @@ mod fakes {
                     viewer_login: Ok(viewer_login.into()),
                     issues: BTreeMap::new(),
                     prs: BTreeMap::new(),
-                    branch_ci: BTreeMap::new(),
+                    commit_runs: BTreeMap::new(),
                     list_issues_error: None,
                     issue_error: None,
                     pr_status_error: None,
-                    branch_ci_error: None,
+                    commit_runs_error: None,
                     calls: Vec::new(),
                 }),
             }
@@ -990,20 +990,17 @@ mod fakes {
             guard.prs.insert((repo.slug(), pr.number), pr);
         }
 
-        pub fn set_branch_ci(
+        pub fn set_commit_runs(
             &self,
             repo: &RepoRef,
-            branch: impl Into<String>,
             sha: impl Into<String>,
-            ci: CiSnapshot,
+            runs: Vec<WorkflowRun>,
         ) {
             let mut guard = self
                 .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard
-                .branch_ci
-                .insert((repo.slug(), branch.into(), sha.into()), ci);
+            guard.commit_runs.insert((repo.slug(), sha.into()), runs);
         }
 
         pub fn set_list_issues_error(&self, err: Option<PortError>) {
@@ -1030,12 +1027,12 @@ mod fakes {
             guard.pr_status_error = err;
         }
 
-        pub fn set_branch_ci_error(&self, err: Option<PortError>) {
+        pub fn set_commit_runs_error(&self, err: Option<PortError>) {
             let mut guard = self
                 .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard.branch_ci_error = err;
+            guard.commit_runs_error = err;
         }
 
         pub fn calls(&self) -> Vec<GithubCall> {
@@ -1151,29 +1148,29 @@ mod fakes {
             })
         }
 
-        fn branch_ci<'a>(
+        fn commit_runs<'a>(
             &'a self,
             repo: &'a RepoRef,
-            branch: &'a str,
             sha: &'a str,
-        ) -> PortFuture<'a, Result<CiSnapshot, PortError>> {
+            limit: usize,
+        ) -> PortFuture<'a, Result<Vec<WorkflowRun>, PortError>> {
             Box::pin(async move {
                 repo.validate()?;
                 let mut guard = self
                     .state
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                guard.calls.push(GithubCall::BranchCi {
+                guard.calls.push(GithubCall::CommitRuns {
                     repo: repo.clone(),
-                    branch: branch.to_string(),
                     sha: sha.to_string(),
+                    limit,
                 });
-                if let Some(err) = &guard.branch_ci_error {
+                if let Some(err) = &guard.commit_runs_error {
                     return Err(err.clone());
                 }
                 Ok(guard
-                    .branch_ci
-                    .get(&(repo.slug(), branch.to_string(), sha.to_string()))
+                    .commit_runs
+                    .get(&(repo.slug(), sha.to_string()))
                     .cloned()
                     .unwrap_or_default())
             })

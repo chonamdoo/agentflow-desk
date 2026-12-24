@@ -1,7 +1,7 @@
 import { isSideChatSession, type Session } from "@codeden/contracts";
 import { Braces, Copy, Ellipsis, FileText, Hash, ListPlus, TextQuote } from "lucide-react";
 import { useRef } from "react";
-import { SideChatMenuItem } from "@/components/composer/side-chat-item";
+import { PastSideChats, SideChatMenuItem } from "@/components/composer/side-chat-item";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -15,6 +15,7 @@ import { useI18n } from "@/lib/i18n";
 import { useProjectArchived, useSession } from "@/lib/queries";
 import { quoteText } from "@/lib/quote";
 import { useSessionActions } from "@/lib/session-actions";
+import { shellMetrics } from "@/lib/shell-metrics";
 import { useSideChatEntry } from "@/lib/side-chat";
 import { useTellPm } from "@/lib/tell-pm";
 import { getDraft, useComposerStore } from "@/stores/composer";
@@ -55,7 +56,8 @@ export function AnswerMenu({
       </DropdownMenuTrigger>
       <DropdownMenuContent
         align="start"
-        className="w-auto min-w-56"
+        className="w-auto min-w-56 max-w-[min(20rem,var(--radix-dropdown-menu-content-available-width))]"
+        collisionPadding={shellMetrics.subscriptions.viewportInset}
         onCloseAutoFocus={(event) => {
           if (!quoted.current) return;
           quoted.current = false;
@@ -126,6 +128,9 @@ function AnswerMenuItems({
           </DropdownMenuItem>
           {sideChat.available && (
             <SideChatMenuItem entry={sideChat} turnId={turnId} label="sideChat.askAside" />
+          )}
+          {(session.role === "pm" || session.role === "orchestrator") && (
+            <PastSideChats parentId={session.id} />
           )}
           {delegable && (
             <DropdownMenuItem
