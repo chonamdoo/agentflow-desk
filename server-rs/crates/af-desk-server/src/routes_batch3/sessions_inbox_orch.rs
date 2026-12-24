@@ -3160,6 +3160,11 @@ pub async fn handle(
                     ));
                 }
             }
+            match account_change_in_patch(ctx, &sid, &body).await {
+                Ok(true) => return Some(handle_session_switch_account(ctx, sid, Some(body)).await),
+                Ok(false) => {}
+                Err(err) => return Some(db_error_response(err, &b1)),
+            }
             let touches_effort_or_target = body.get("effort").is_some()
                 || body.get("provider").is_some()
                 || body.get("model").is_some();
@@ -3426,7 +3431,7 @@ pub async fn handle(
                 return Some(resp);
             }
             if action == "switch-account" && *method == Method::POST {
-                return Some(handle_session_switch_account(ctx, sid).await);
+                return Some(handle_session_switch_account(ctx, sid, None).await);
             }
             if action == "resume-recovery" && *method == Method::POST {
                 let lock = ctx.state.session_lock(&sid);
@@ -4090,9 +4095,55 @@ fn account_switch_blocked_response(
     )
 }
 
+async fn account_change_in_patch(
+    ctx: &Batch3Context<'_>,
+    sid: &str,
+    body: &Value,
+) -> Result<bool, DbError> {
+    let requested = match body.get("accountId").or_else(|| body.get("account_id")) {
+        Some(Value::Null) => None,
+        Some(Value::String(raw)) => Some(raw.trim()).filter(|id| !id.is_empty()),
+        _ => return Ok(false),
+    };
+    if !crate::capability::misc::is_multi_account_login_available(None, Some(ctx.data_dir)) {
+        return Ok(false);
+    }
+    let next_provider = body
+        .get("provider")
+        .map(|raw| raw.as_str().and_then(normalize_session_provider_id));
+    if next_provider == Some(None) {
+        return Ok(false);
+    }
+    let sid = sid.to_string();
+    let current = run_db(ctx.db, move |db| db.get_session(&sid)).await?;
+    let provider_changes = next_provider
+        .flatten()
+        .is_some_and(|next| normalize_session_provider_id(&current.provider) != Some(next));
+    if provider_changes || requested == current.account_id.as_deref() {
+        return Ok(false);
+    }
+    let only_switch_fields = body.as_object().is_some_and(|fields| {
+        fields.keys().all(|key| {
+            matches!(
+                key.as_str(),
+                "accountId" | "account_id" | "provider" | "model" | "effort"
+            )
+        })
+    });
+    if only_switch_fields {
+        return Ok(true);
+    }
+    Err(DbError::Conflict {
+        code: "account_switch_new_session_required",
+        message: "Changing the account starts a new conversation; change other fields separately"
+            .to_string(),
+    })
+}
+
 async fn handle_session_switch_account(
     ctx: &Batch3Context<'_>,
     sid: String,
+    patch: Option<Value>,
 ) -> Response<Full<Bytes>> {
     let b1 = ctx.as_batch1();
     let verify_mobile = || {
@@ -4121,7 +4172,8 @@ async fn handle_session_switch_account(
     if let Err(response) = verify_mobile() {
         return *response;
     }
-    let body = match ctx.parse_json_or_empty() {
+    let from_patch = patch.is_some();
+    let body = match patch.map_or_else(|| ctx.parse_json_or_empty(), Ok) {
         Ok(v) => v,
         Err(r) => return *r,
     };
@@ -4438,6 +4490,7 @@ async fn handle_session_switch_account(
             provider_update_in_progress: updating,
             target_verification_state,
             target_isolation_unsupported,
+            accept_accounts_without_login: from_patch,
             initiator_kind,
         };
         if mobile_allowed_projects.is_some()
@@ -4501,6 +4554,9 @@ async fn handle_session_switch_account(
     sync_db_events_and_notify(ctx.db, ctx.realtime).await;
     drop(lock_guard);
 
+    if from_patch {
+        return json_response_opts(StatusCode::OK, &outcome.session, ctx.csp_host, ctx.skip_csp);
+    }
     let mut payload = json!({
         "session": outcome.session,
         "switchedFromAccountId": outcome.switched_from_account_id,
