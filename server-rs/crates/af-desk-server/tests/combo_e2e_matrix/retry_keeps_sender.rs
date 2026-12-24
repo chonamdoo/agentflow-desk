@@ -8,7 +8,7 @@ use af_desk_server::policy_shadow::{
     TurnProvenance, park_queued_turn_provenance_db, record_last_turn_provenance_db,
 };
 use af_desk_server::providers::SupportedProvider;
-use http::Method;
+use http::{Method, StatusCode};
 use serde_json::{Value, json};
 
 use super::send_waiting_message_now::{
@@ -152,6 +152,19 @@ impl Chat {
             .iter()
             .map(|run| !LIMITED_ACCESS.iter().any(|limit| run.contains(limit)))
             .collect()
+    }
+
+    async fn press(&self, token: &str, path: &str) -> bool {
+        let path = format!("{path}/send-now");
+        let (status, answered) =
+            call_as(&self.harness, token, Method::POST, &path, json!({})).await;
+        if status == StatusCode::OK {
+            assert_eq!(answered["status"], "steered", "{answered}");
+            return true;
+        }
+        assert_eq!(status, StatusCode::CONFLICT, "{answered}");
+        assert_eq!(answered["error"]["code"], "already_sent", "{answered}");
+        false
     }
 
     async fn send_now(&self, path: &str) -> Value {
@@ -386,19 +399,8 @@ async fn a_message_left_after_unarchiving_still_belongs_to_its_sender() {
                     .await;
             }
             let three = waiting_path(&chat.harness, &chat.sid, "three").await;
-            let (status, answered) = call_as(
-                &chat.harness,
-                &chat.phone,
-                Method::DELETE,
-                &three,
-                json!({}),
-            )
-            .await;
-            assert_eq!(status.is_success(), from_phone, "{case}: {answered}");
-            if !from_phone {
-                assert_eq!(answered["error"]["code"], "owner_required", "{case}");
-                chat.delete(SANDBOX_TOKEN, "three").await;
-            }
+            chat.call(&chat.phone, Method::DELETE, &three, json!({}))
+                .await;
             let two = waiting_path(&chat.harness, &chat.sid, "two").await;
             let sent = chat.send_now(&two).await;
             assert_eq!(sent["status"], "steered", "{case}: {sent}");
@@ -490,4 +492,248 @@ async fn a_retry_of_a_message_with_no_kept_sender_takes_the_last_sender_only_if_
         );
         chat.harness.shutdown().await;
     }
+}
+
+#[tokio::test]
+async fn a_message_left_after_unarchiving_goes_out_once_when_pressed_twice() {
+    for provider in SupportedProvider::ALL {
+        for (from_phone, on_phone) in [(true, true), (true, false), (false, true), (false, false)] {
+            let case = format!("{} from phone: {from_phone} on {on_phone}", provider.id());
+            let chat = Chat::open("pressed-twice", provider, Some("one")).await;
+            chat.queue(chat.senders(from_phone).0, "two").await;
+            for action in ["archive", "unarchive"] {
+                let path = format!("/api/sessions/{}/{action}", chat.sid);
+                chat.call(SANDBOX_TOKEN, Method::POST, &path, json!({}))
+                    .await;
+            }
+            let two = waiting_path(&chat.harness, &chat.sid, "two").await;
+            let token = chat.senders(on_phone).0;
+            let (first, second) = tokio::join!(chat.press(token, &two), chat.press(token, &two));
+            assert_ne!(first, second, "{case}");
+            assert_eq!(
+                chat.answers().await.get(1),
+                Some(&answer("two", "completed", "reply-2")),
+                "{case}"
+            );
+            assert!(!chat.press(token, &two).await, "{case}");
+            assert_eq!(
+                chat.full_access(),
+                [true, !from_phone && !on_phone],
+                "{case}"
+            );
+            chat.harness.shutdown().await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_message_pressed_on_several_devices_at_once_goes_out_once_with_the_winners_rights() {
+    for provider in SupportedProvider::ALL {
+        let chat = Chat::open("pressed-together", provider, Some("one")).await;
+        chat.queue(SANDBOX_TOKEN, "two").await;
+        chat.queue(SANDBOX_TOKEN, "three").await;
+        let two = waiting_path(&chat.harness, &chat.sid, "two").await;
+        let phone = chat.phone.as_str();
+        let (desk, handheld, desk_again, handheld_again) = tokio::join!(
+            chat.press(SANDBOX_TOKEN, &two),
+            chat.press(phone, &two),
+            chat.press(SANDBOX_TOKEN, &two),
+            chat.press(phone, &two),
+        );
+        let pressed = [desk, handheld, desk_again, handheld_again];
+        assert_eq!(
+            pressed.iter().filter(|sent| **sent).count(),
+            1,
+            "{}: {pressed:?}",
+            provider.id()
+        );
+        assert_eq!(
+            chat.answers().await,
+            [
+                answer("one", "interrupted", ""),
+                answer("two", "completed", "reply-2"),
+                answer("three", "completed", "reply-3"),
+            ],
+            "{}",
+            provider.id()
+        );
+        assert_eq!(
+            chat.full_access(),
+            [true, desk || desk_again, true],
+            "{}: {pressed:?}",
+            provider.id()
+        );
+        chat.harness.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn a_phone_handles_waiting_messages_only_in_conversations_and_only_from_people() {
+    let provider = SupportedProvider::ALL[0];
+    let chat = Chat::open("phone-kinds", provider, Some("one")).await;
+    chat.queue(SANDBOX_TOKEN, "two").await;
+    let person = waiting_path(&chat.harness, &chat.sid, "two").await;
+    let bot = chat.append("from a bot", TurnOrigin::Owner);
+    let bot_turn = bot["turnId"].as_str().expect("turn");
+    park_queued_turn_provenance_db(
+        &chat.db,
+        &chat.sid,
+        bot_turn,
+        TurnProvenance::for_actor("bot:helper"),
+    )
+    .expect("park");
+    let unsigned = chat.append("nobody signed", TurnOrigin::Owner);
+    let unsigned_turn = unsigned["turnId"].as_str().expect("turn");
+    let queue = format!("/api/sessions/{}/queue", chat.sid);
+    let bot = format!("{queue}/turn-{bot_turn}");
+    let unsigned = format!("{queue}/turn-{unsigned_turn}");
+    let become_kind = |role: &str, af_run: Option<&str>| {
+        chat.db
+            .with_conn(|conn| {
+                let changed = conn.execute(
+                    "UPDATE sessions SET role = ?2, af_run = ?3 WHERE id = ?1",
+                    (&chat.sid, role, af_run),
+                )?;
+                assert_eq!(changed, 1);
+                Ok(())
+            })
+            .expect("session kind");
+    };
+    let waiting = || async {
+        chat.call(SANDBOX_TOKEN, Method::GET, &queue, json!({}))
+            .await["messages"]
+            .clone()
+    };
+    let before = waiting().await;
+    assert_eq!(before.as_array().map(Vec::len), Some(3), "{before}");
+    for (role, af_run, path) in [
+        ("orchestrator", None, &person),
+        ("worker", Some("run-1"), &person),
+        ("worker", None, &bot),
+        ("worker", None, &unsigned),
+        ("pm", None, &bot),
+    ] {
+        become_kind(role, af_run);
+        for (method, path) in [
+            (Method::DELETE, path.clone()),
+            (Method::POST, format!("{path}/send-now")),
+        ] {
+            let case = format!("{role} {af_run:?} {method} {path}");
+            let (status, refused) =
+                call_as(&chat.harness, &chat.phone, method, &path, json!({})).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{case}: {refused}");
+            assert_eq!(refused["error"]["code"], "owner_required", "{case}");
+        }
+        assert_eq!(waiting().await, before, "{role}");
+    }
+    for role in ["pm", "agent", "worker"] {
+        become_kind("worker", None);
+        chat.queue(SANDBOX_TOKEN, role).await;
+        let path = waiting_path(&chat.harness, &chat.sid, role).await;
+        become_kind(role, None);
+        chat.call(&chat.phone, Method::DELETE, &path, json!({}))
+            .await;
+        assert_eq!(waiting().await, before, "{role}");
+    }
+    chat.harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_phone_waits_until_the_sender_of_a_new_message_is_recorded() {
+    let chat = Chat::open("phone-early", SupportedProvider::ALL[0], Some("one")).await;
+    let state = chat.harness.server().state();
+    let lock = state.batch3_state.session_lock(&chat.sid);
+    let held = Arc::clone(&lock).lock_owned().await;
+    let others = Arc::strong_count(&lock);
+    let queued = chat.append("two", TurnOrigin::Owner);
+    let turn = queued["turnId"].as_str().expect("turn");
+    let path = format!("/api/sessions/{}/queue/turn-{turn}", chat.sid);
+    tokio::join!(
+        chat.call(&chat.phone, Method::DELETE, &path, json!({})),
+        async {
+            until_waiting(&lock, others).await;
+            park_queued_turn_provenance_db(
+                &chat.db,
+                &chat.sid,
+                turn,
+                TurnProvenance::for_actor("desktop_owner:local"),
+            )
+            .expect("park");
+            drop(held);
+        },
+    );
+    chat.harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_phone_handles_waiting_messages_of_an_unseen_provider_the_same_way() {
+    let chat = Chat::open("phone-unseen", SupportedProvider::ALL[0], Some("one")).await;
+    chat.queue(SANDBOX_TOKEN, "two").await;
+    let two = waiting_path(&chat.harness, &chat.sid, "two").await;
+    chat.db
+        .with_conn(|conn| {
+            let changed = conn.execute(
+                "UPDATE sessions SET provider = 'unseen-local-llm' WHERE id = ?1",
+                [&chat.sid],
+            )?;
+            assert_eq!(changed, 1);
+            Ok(())
+        })
+        .expect("unseen provider");
+    let edit = json!({ "text": "edited" });
+    let (status, refused) = call_as(&chat.harness, &chat.phone, Method::PATCH, &two, edit).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
+    assert_eq!(refused["error"]["code"], "owner_required", "{refused}");
+    let deleted = chat
+        .call(&chat.phone, Method::DELETE, &two, json!({}))
+        .await;
+    assert_eq!(deleted["messages"], json!([]), "{deleted}");
+    chat.harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_phone_sends_what_the_computer_queued_in_a_pm_conversation() {
+    let mut sent = 0;
+    for provider in SupportedProvider::ALL {
+        let mut chat = Chat::open("phone-pm", provider, None).await;
+        chat.hold(1);
+        let body = json!({
+            "provider": provider.id(),
+            "role": "pm",
+            "text": "one",
+            "cwd": chat.harness.repo_dir.display().to_string(),
+        });
+        let (status, pm) = call_as(
+            &chat.harness,
+            SANDBOX_TOKEN,
+            Method::POST,
+            "/api/sessions",
+            body,
+        )
+        .await;
+        if status == StatusCode::SERVICE_UNAVAILABLE {
+            assert_eq!(pm["error"]["code"], "capability_unavailable", "{pm}");
+            chat.harness.shutdown().await;
+            continue;
+        }
+        assert_eq!(status, StatusCode::CREATED, "{pm}");
+        assert_eq!(pm["session"]["role"], "pm", "{pm}");
+        chat.sid = pm["sessionId"].as_str().expect("sid").to_string();
+        chat.until_held(1).await;
+        chat.queue(SANDBOX_TOKEN, "two").await;
+        let two = waiting_path(&chat.harness, &chat.sid, "two").await;
+        assert!(chat.press(&chat.phone, &two).await, "{}", provider.id());
+        assert_eq!(
+            chat.answers().await,
+            [
+                answer("one", "interrupted", ""),
+                answer("two", "completed", "reply-2"),
+            ],
+            "{}",
+            provider.id()
+        );
+        sent += 1;
+        chat.harness.shutdown().await;
+    }
+    assert!(sent > 0);
 }
