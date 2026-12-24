@@ -2,7 +2,7 @@ import { useRouterState } from "@tanstack/react-router";
 import type { MessageKey } from "@/lib/i18n";
 import { useViewport } from "@/lib/viewport";
 
-export type MobileTabId = "home" | "inbox" | "projects" | "bots";
+export type MobileTabId = "inbox" | "projects" | "bots";
 
 export type ShellBottomChrome = "desktop-footer" | "mobile-tabs" | "route-footer";
 
@@ -48,12 +48,12 @@ export function resolveShellRoute(
 ): ShellRouteInfo {
   const path = normalizePathname(pathname);
 
-  if (path === "/") {
+  if (path === "/home") {
     return {
       titleKey: "nav.home",
       customTitle: null,
       showMobileBottomNav: true,
-      mobileTab: "home",
+      mobileTab: null,
     };
   }
 
@@ -66,7 +66,7 @@ export function resolveShellRoute(
     };
   }
 
-  if (path === "/projects" || path.startsWith("/projects/")) {
+  if (path === "/" || path === "/projects" || path.startsWith("/projects/")) {
     return {
       titleKey: "nav.projects",
       customTitle: null,
@@ -204,7 +204,7 @@ export function resolveShellRoute(
   }
 
   return {
-    titleKey: "nav.home",
+    titleKey: "nav.projects",
     customTitle: null,
     showMobileBottomNav: true,
     mobileTab: null,

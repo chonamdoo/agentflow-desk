@@ -86,6 +86,9 @@ object AndroidStateJourneyRealServerRunner {
             this.profiles.value = profiles
         }
         override suspend fun readToken(profileId: String): String? = tokens[profileId]
+        override suspend fun forgetUnlistedTokens() {
+            tokens.keys.retainAll(profiles.value.map { it.id }.toSet())
+        }
         override suspend fun saveToken(profileId: String, token: String?) {
             if (token == null) tokens.remove(profileId) else tokens[profileId] = token
         }

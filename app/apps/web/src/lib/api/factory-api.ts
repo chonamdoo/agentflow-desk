@@ -1,7 +1,8 @@
 import {
   AutonomyMode,
   type FactoryAdmitRequest,
-  FactoryDigest,
+  FactoryDigestCreated,
+  type FactoryDigestSummary,
   type FactoryDismissRequest,
   type FactoryFileFollowUpRequest,
   FactoryFollowUp,
@@ -97,7 +98,7 @@ export interface FactoryApi {
    */
   runScout(projectId: string): Promise<FactoryStatus>;
   /** Today's digest, now (also raised in the inbox). */
-  digest(projectId: string): Promise<FactoryDigest>;
+  digest(projectId: string): Promise<FactoryDigestSummary>;
   /** Let an issue from an untrusted author in (it is never merged automatically). */
   admit(projectId: string, req: FactoryAdmitRequest): Promise<FactoryItem>;
   /** Move an item that hasn't started to another pipeline. */
@@ -292,7 +293,18 @@ function adaptRustWorkItem(entry: unknown): FactoryWorkItem | null {
 }
 
 function adaptFactoryItemResponse(raw: unknown): FactoryItemResponse {
-  const whole = FactoryItemResponse.safeParse(raw);
+  const whole = FactoryItemResponse.safeParse(
+    isRecord(raw) && isRecord(raw.item)
+      ? {
+          ...raw,
+          item: {
+            ...raw.item,
+            stage: mapRustItemStage(raw.item.stage),
+            specApproval: adaptSpecApproval(raw.item.specApproval, raw.updatedAt),
+          },
+        }
+      : raw,
+  );
   if (whole.success) return whole.data;
   const work = isRecord(raw) && typeof raw.id === "string" ? adaptRustWorkItem(raw) : null;
   if (!isRecord(raw) || !isRecord(raw.item) || !work) return FactoryItemResponse.parse(raw);
@@ -300,6 +312,7 @@ function adaptFactoryItemResponse(raw: unknown): FactoryItemResponse {
   const data = isRecord(state.data) ? state.data : {};
   const previous = isRecord(data.previous) ? data.previous : {};
   const openPr = data.pr ?? previous.pr;
+  const run = data.run ?? previous.run;
   const pr = GitHubPrRef.safeParse(isRecord(openPr) ? { ...openPr, state: "open" } : null);
   const type = WorkType.safeParse(state.work_type);
   const spotCheck = SpotCheck.safeParse(state.spotCheck);
@@ -313,7 +326,7 @@ function adaptFactoryItemResponse(raw: unknown): FactoryItemResponse {
       acceptanceCriteria: [],
       type: type.success ? type.data : null,
       specApproval: adaptSpecApproval(state.specApproval, raw.updatedAt),
-      runId: typeof data.run === "string" ? data.run : null,
+      runId: typeof run === "string" ? run : null,
       spotCheck: spotCheck.success ? spotCheck.data : null,
       followUps: followUps.success ? followUps.data : [],
       pr: pr.success ? pr.data : null,
@@ -374,6 +387,11 @@ function adaptRustSpotChecks(summary: unknown, percent: number) {
     pending: entries(source.pending).slice(0, SPOT_CHECK_PENDING_MAX),
     recent: entries(source.recent).slice(0, SPOT_CHECK_RECENT_MAX),
   };
+}
+
+function latestDigest(digests: unknown): FactoryDigestSummary | null {
+  const parsed = FactoryDigestCreated.safeParse(Array.isArray(digests) ? digests[0] : null);
+  return parsed.success ? parsed.data.digest : null;
 }
 
 function adaptAttachedFactoryProjectState(v: unknown): FactoryStatus | null {
@@ -463,7 +481,7 @@ function adaptAttachedFactoryProjectState(v: unknown): FactoryStatus | null {
     recent,
     ignored,
     visionExists: innerLoop?.pausedReason !== "vision_required",
-    lastDigest: null,
+    lastDigest: latestDigest(v.digests),
     lastTickAt:
       parseOptionalTimestamp(innerLoop?.lastPassAt) ??
       parseOptionalTimestamp(loopWrapper?.updatedAt),
@@ -663,7 +681,8 @@ export function httpFactoryApi(http: Fetcher): FactoryApi {
     tick: async (id) => adaptFactoryStatus(id, await post<unknown>(`${p(id)}/factory/tick`, {})),
     runScout: async (id) =>
       adaptFactoryStatus(id, await post<unknown>(`${p(id)}/factory/scout`, {})),
-    digest: (id) => post(`${p(id)}/factory/digest`, {}, (v) => FactoryDigest.parse(v)),
+    digest: (id) =>
+      post(`${p(id)}/factory/digest`, {}, (v) => FactoryDigestCreated.parse(v).digest),
     admit: (id, req) => post(`${p(id)}/factory/admit`, req, item),
     setType: (id, req) => post(`${p(id)}/factory/set-type`, req, item),
     retry: (id, itemId, opts) =>

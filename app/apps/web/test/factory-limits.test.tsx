@@ -125,6 +125,7 @@ describe("factory settings in the autonomy dialog", () => {
 
     const lines = (await screen.findByLabelText("Largest change (lines)")) as HTMLInputElement;
     await waitFor(() => expect(lines.value).toBe("1000"));
+    await screen.findByLabelText("Revise rounds");
     const files = screen.getByLabelText("Most files changed") as HTMLInputElement;
     expect(files.value).toBe("50");
     expect(files.placeholder).toBe("No limit");
