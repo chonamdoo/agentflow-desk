@@ -43,6 +43,7 @@ internal fun LazyListScope.workActions(
     attempt: WorkActionAttempt?,
     blockedReason: String?,
     onReread: () -> Unit,
+    showReason: Boolean = true,
     onAct: (AfActionRef, AfActionAnswer) -> Unit,
 ) {
     if (actions.isEmpty()) return
@@ -61,11 +62,13 @@ internal fun LazyListScope.workActions(
                 )
                 SecondaryActionButton("다시 확인", onReread, Modifier.fillMaxWidth().testTag("work-action-reread"))
             }
-            Text(
-                blockedReason ?: "모바일은 데스크톱이 허용한 조치만 그대로 실행합니다.",
-                style = MaterialTheme.typography.bodyMedium,
-                color = tokens.fg3,
-            )
+            if (showReason) {
+                Text(
+                    blockedReason ?: "모바일은 데스크톱이 허용한 조치만 그대로 실행합니다.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = tokens.fg3,
+                )
+            }
         }
     }
 }

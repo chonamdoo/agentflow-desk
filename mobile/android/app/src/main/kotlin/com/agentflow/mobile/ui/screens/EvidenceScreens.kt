@@ -355,7 +355,7 @@ fun EvidenceDetailScreen(
             is Loadable.Loaded -> evidenceBody(
                 detail.value, target.actions,
                 workActionsBlocked ?: onReconnectExpired?.let { workActionsBlockedReason(scope = "", offline = false, authExpired = true) },
-                state, onSetMode, onAct, onRereadWork, onLoadImage,
+                state, onSetMode, onAct, onRereadWork, onLoadImage, onReconnectExpired == null,
             )
         }
     }
@@ -370,6 +370,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.evidenceBody(
     onAct: (AfActionRef, AfActionAnswer) -> Unit,
     onRereadWork: () -> Unit,
     onLoadImage: (VisualEvidence) -> Unit,
+    showWorkReason: Boolean,
 ) {
     item {
         Row(horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u), verticalAlignment = Alignment.CenterVertically) {
@@ -438,7 +439,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.evidenceBody(
             )
         }
     }
-    workActions(actions, state.attempts[detail.target.runId], workActionsBlocked, onRereadWork, onAct)
+    workActions(actions, state.attempts[detail.target.runId], workActionsBlocked, onRereadWork, showWorkReason, onAct)
     item {
         val facts = detail.runDone
         CollapsibleDiagnosticsCard(
