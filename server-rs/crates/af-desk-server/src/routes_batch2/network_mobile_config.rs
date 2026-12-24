@@ -39,7 +39,10 @@ use crate::routes_wave0::{json_error_opts, json_response_opts};
 use crate::ssh_attach::DeviceExchangeInput;
 use crate::static_web::resolve_environment_id;
 use crate::tailscale_serve::{DEFAULT_TAILSCALE_SERVE_PORT, write_json_atomic_durable};
-use af_protocol::policy::{ConfigWriteRoot, is_allowed_home_config_relative_path};
+use af_protocol::policy::{
+    ConfigWriteRoot, is_allowed_home_config_relative_path, resolve_path_for_policy_strict,
+    usual_path_spelling,
+};
 
 pub async fn handle(
     method: &Method,
@@ -394,6 +397,7 @@ pub async fn handle(
     }
 
     if path == "/mcp/preview" && *method == Method::GET {
+        let scope = crate::mobile_project_guard::read_scope(&b1.recall_scope);
         let q = parse_query_map(ctx.raw_query);
         let project_id = q
             .get("projectId")
@@ -405,7 +409,31 @@ pub async fn handle(
             .filter(|s| !s.is_empty());
         let data_dir = ctx.data_dir.to_path_buf();
         let res = run_db(ctx.db, move |db| {
-            db.preview_mcp_servers(&data_dir, project_id.as_deref(), bot_id.as_deref())
+            if !scope.is_restricted() {
+                return db.preview_mcp_servers(&data_dir, project_id.as_deref(), bot_id.as_deref());
+            }
+            let aliases = crate::features::read_api::registry::Registry::aliases(db)?;
+            if let Some(pid) = project_id.as_deref()
+                && !scope.allows(Some(pid), &aliases)
+            {
+                return Err(af_desk_db::DbError::NotFound {
+                    code: "project_not_found",
+                    message: format!("No project {pid}"),
+                });
+            }
+            if let Some(bid) = bot_id.as_deref()
+                && !crate::mobile_project_scope::bot_in_scope(db, &aliases, &scope, bid)?
+            {
+                return Err(af_desk_db::DbError::NotFound {
+                    code: "bot_not_found",
+                    message: format!("Bot '{bid}' not found"),
+                });
+            }
+            let effective_pid = project_id.map(|mut id| {
+                aliases.storage_id(&mut id);
+                id
+            });
+            db.preview_mcp_servers(&data_dir, effective_pid.as_deref(), bot_id.as_deref())
         })
         .await;
         return Some(match res {
@@ -1199,7 +1227,7 @@ async fn handle_agent_config(
                     .map(String::as_str)
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .unwrap_or(SupportedProvider::Claude.id());
+                    .unwrap_or(SHARED_MCP_PROVIDER);
                 let scope_param = q
                     .get("scope")
                     .map(String::as_str)
@@ -1426,6 +1454,18 @@ async fn resolve_optional_project_dir(
     }
 }
 
+pub(super) fn forbidden_config_message<'a>(
+    base: &Path,
+    is_project_folder: bool,
+    forbidden_msg: &'a str,
+) -> &'a str {
+    if !is_project_folder || resolve_path_for_policy_strict(base).is_some() {
+        forbidden_msg
+    } else {
+        "이 프로젝트 폴더의 실제 위치를 확인할 수 없어요. 보통 경로로 프로젝트를 다시 추가해 주세요."
+    }
+}
+
 async fn resolve_agentflow_config_target(
     rel: &str,
     normalized_rel: String,
@@ -1445,7 +1485,17 @@ async fn resolve_agentflow_config_target(
         ));
     }
     let resolved_proj = resolve_optional_project_dir(project_id, ctx).await?;
+    let is_project_folder = resolved_proj.is_some();
     let (base_dir, target) = if let Some((_, proj_dir)) = resolved_proj {
+        if usual_path_spelling(&proj_dir).is_none() {
+            return Err(json_error_opts(
+                StatusCode::FORBIDDEN,
+                "forbidden_file",
+                forbidden_config_message(&proj_dir, true, forbidden_msg),
+                ctx.csp_host,
+                ctx.skip_csp,
+            ));
+        }
         if is_symlink_path_flag(&proj_dir) {
             return Err(json_error_opts(
                 StatusCode::BAD_REQUEST,
@@ -1601,7 +1651,7 @@ async fn resolve_agentflow_config_target(
         return Err(json_error_opts(
             StatusCode::FORBIDDEN,
             "forbidden_file",
-            forbidden_msg,
+            forbidden_config_message(&base_dir, is_project_folder, forbidden_msg),
             ctx.csp_host,
             ctx.skip_csp,
         ));
@@ -1750,13 +1800,8 @@ async fn resolve_agent_config_file_target(
             ));
         };
         (PathBuf::from(mem_dir), ConfigWriteRoot::AutoMemory)
-    } else if let Some((provider, cr)) = SupportedProvider::by_config_root(root_name) {
-        let root_enum = match provider {
-            SupportedProvider::Claude => ConfigWriteRoot::Claude,
-            SupportedProvider::Codex => ConfigWriteRoot::Codex,
-            SupportedProvider::Agy => ConfigWriteRoot::Agy,
-        };
-        (PathBuf::from(home).join(cr.dir), root_enum)
+    } else if let Some((_, cr)) = SupportedProvider::by_config_root(root_name) {
+        (PathBuf::from(home).join(cr.dir), cr.write_root)
     } else {
         return Err(json_error_opts(
             StatusCode::BAD_REQUEST,
@@ -1783,7 +1828,7 @@ async fn resolve_agent_config_file_target(
         return Err(json_error_opts(
             StatusCode::FORBIDDEN,
             "forbidden_file",
-            forbidden_msg,
+            forbidden_config_message(&base, root_name == "project", forbidden_msg),
             ctx.csp_host,
             ctx.skip_csp,
         ));
@@ -2104,6 +2149,7 @@ fn pretty_json_with_newline(val: &Value) -> String {
 }
 
 static AGENT_CONFIG_MCP_LOCK: Mutex<()> = Mutex::new(());
+const SHARED_MCP_PROVIDER: &str = SupportedProvider::Claude.id();
 const STORED_MCP_FILE_NAME: &str = "agent-config-mcp.json";
 
 fn validate_mcp_provider(raw: &str) -> Result<&'static str, String> {
@@ -2182,17 +2228,16 @@ fn read_all_stored_mcp_entries(doc: &Value) -> Vec<Value> {
     if let Some(servers_map) = doc.get("servers").and_then(Value::as_object) {
         let mut names: Vec<&String> = servers_map.keys().collect();
         names.sort();
-        let default_provider = SupportedProvider::Claude.id();
         for name in names {
             let Some(spec) = servers_map.get(name).filter(|v| v.is_object()) else {
                 continue;
             };
-            let key = mcp_entry_identity(default_provider, "user", None, name);
+            let key = mcp_entry_identity(SHARED_MCP_PROVIDER, "user", None, name);
             if !seen.insert(key) {
                 continue;
             }
             entries.push(json!({
-                "provider": default_provider,
+                "provider": SHARED_MCP_PROVIDER,
                 "scope": "user",
                 "name": name,
                 "spec": spec,
@@ -2236,6 +2281,54 @@ fn normalize_mcp_doc_root(old_val: &Value) -> Value {
     next_val
 }
 
+fn stored_mcp_slot_identity(slot: &Value) -> (String, String, Option<String>, String) {
+    mcp_entry_identity(
+        slot.get("provider").and_then(Value::as_str).unwrap_or(""),
+        slot.get("scope").and_then(Value::as_str).unwrap_or(""),
+        slot.get("projectId").and_then(Value::as_str),
+        slot.get("name").and_then(Value::as_str).unwrap_or(""),
+    )
+}
+
+fn edit_stored_mcp_entries(
+    old_val: &Value,
+    key: &(String, String, Option<String>, String),
+    edit: impl FnOnce(&mut Vec<Value>),
+) -> Value {
+    let mut next_val = normalize_mcp_doc_root(old_val);
+    let (provider, scope, _, name) = key;
+    let shared = next_val
+        .get_mut("servers")
+        .and_then(Value::as_object_mut)
+        .filter(|_| scope == "user")
+        .and_then(|servers| servers.remove(name));
+    if let Some(entries) = next_val.get_mut("entries").and_then(Value::as_array_mut) {
+        edit(entries);
+        if let Some(spec) = shared.filter(Value::is_object) {
+            let copies: Vec<Value> = SupportedProvider::ALL
+                .map(|other| mcp_entry_identity(other.id(), scope, None, name))
+                .into_iter()
+                .filter(|slot| {
+                    slot.0 != *provider
+                        && !entries.iter().any(|e| stored_mcp_slot_identity(e) == *slot)
+                })
+                .map(|slot| {
+                    json!({
+                        "provider": slot.0,
+                        "scope": slot.1,
+                        "name": slot.3,
+                        "spec": spec,
+                        "file": STORED_MCP_FILE_NAME,
+                        "projectId": Value::Null,
+                    })
+                })
+                .collect();
+            entries.splice(0..0, copies);
+        }
+    }
+    next_val
+}
+
 fn apply_scoped_mcp_upsert(
     old_val: &Value,
     body: &Value,
@@ -2274,8 +2367,6 @@ fn apply_scoped_mcp_upsert(
         return Err("Field `projectId` is required for local and project scopes".to_string());
     }
     let key = mcp_entry_identity(provider, scope, raw_pid, name);
-    let mut next_val = normalize_mcp_doc_root(old_val);
-    let mut next_entries = read_all_stored_mcp_entries(&next_val);
     let new_entry = json!({
         "provider": key.0,
         "scope": key.1,
@@ -2284,27 +2375,15 @@ fn apply_scoped_mcp_upsert(
         "file": STORED_MCP_FILE_NAME,
         "projectId": key.2,
     });
-    let mut replaced = false;
-    for slot in &mut next_entries {
-        let slot_key = mcp_entry_identity(
-            slot.get("provider").and_then(Value::as_str).unwrap_or(""),
-            slot.get("scope").and_then(Value::as_str).unwrap_or(""),
-            slot.get("projectId").and_then(Value::as_str),
-            slot.get("name").and_then(Value::as_str).unwrap_or(""),
-        );
-        if slot_key == key {
-            *slot = new_entry.clone();
-            replaced = true;
-            break;
+    let next_val = edit_stored_mcp_entries(old_val, &key, |entries| {
+        match entries
+            .iter_mut()
+            .find(|slot| stored_mcp_slot_identity(slot) == key)
+        {
+            Some(slot) => *slot = new_entry,
+            None => entries.push(new_entry),
         }
-    }
-    if !replaced {
-        next_entries.push(new_entry);
-    }
-    if let Some(root_obj) = next_val.as_object_mut() {
-        root_obj.insert("entries".to_string(), Value::Array(next_entries));
-        root_obj.insert("servers".to_string(), json!({}));
-    }
+    });
     Ok((next_val, key.2))
 }
 
@@ -2322,24 +2401,9 @@ fn apply_scoped_mcp_remove(
         return Err("Field `projectId` is required for local and project scopes".to_string());
     }
     let key = mcp_entry_identity(provider, scope, clean_pid, name);
-    let mut next_val = normalize_mcp_doc_root(old_val);
-    let next_entries: Vec<Value> = read_all_stored_mcp_entries(&next_val)
-        .into_iter()
-        .filter(|slot| {
-            let slot_key = mcp_entry_identity(
-                slot.get("provider").and_then(Value::as_str).unwrap_or(""),
-                slot.get("scope").and_then(Value::as_str).unwrap_or(""),
-                slot.get("projectId").and_then(Value::as_str),
-                slot.get("name").and_then(Value::as_str).unwrap_or(""),
-            );
-            slot_key != key
-        })
-        .collect();
-    if let Some(root_obj) = next_val.as_object_mut() {
-        root_obj.insert("entries".to_string(), Value::Array(next_entries));
-        root_obj.insert("servers".to_string(), json!({}));
-    }
-    Ok(next_val)
+    Ok(edit_stored_mcp_entries(old_val, &key, |entries| {
+        entries.retain(|slot| stored_mcp_slot_identity(slot) != key);
+    }))
 }
 
 fn read_stored_mcp_json(store_path: &Path) -> Result<(bool, Value), ConfigRouteError> {
@@ -2371,39 +2435,40 @@ fn build_mcp_diff_candidate(old_val: &Value, body: &Value) -> Result<Value, Stri
         }
         return Ok(body.clone());
     }
-    if body_obj.contains_key("provider") && body_obj.contains_key("scope") {
-        return match body_obj.get("spec") {
-            Some(spec) if !spec.is_null() => apply_scoped_mcp_upsert(old_val, body).map(|(v, _)| v),
-            _ => {
-                let provider = body_obj
-                    .get("provider")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| "Field `provider` is required".to_string())?;
-                let scope = body_obj
-                    .get("scope")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| "Field `scope` is required".to_string())?;
-                let name = body_obj
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| "Field `name` must be non-empty".to_string())?;
-                let pid = body_obj.get("projectId").and_then(Value::as_str);
-                apply_scoped_mcp_remove(old_val, provider, scope, pid, name)
-            }
-        };
-    }
-    let Some(name) = body_obj
-        .get("name")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    else {
+    let text = |field: &str| {
+        body_obj
+            .get(field)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    };
+    let Some(name) = text("name") else {
         return Err(
             "Expected `servers` object or non-empty `name` in MCP diff request".to_string(),
         );
     };
+    let Some(spec) = body_obj.get("spec").filter(|spec| !spec.is_null()) else {
+        if let Some(field) = ["provider", "scope"].into_iter().find(|field| {
+            body_obj
+                .get(*field)
+                .is_some_and(|value| !value.is_null() && !value.is_string())
+        }) {
+            return Err(format!("Field `{field}` must be a string"));
+        }
+        return apply_scoped_mcp_remove(
+            old_val,
+            text("provider").unwrap_or(SupportedProvider::Claude.id()),
+            text("scope").unwrap_or("user"),
+            text("projectId"),
+            name,
+        );
+    };
+    if body_obj.contains_key("provider") && body_obj.contains_key("scope") {
+        return apply_scoped_mcp_upsert(old_val, body).map(|(next, _)| next);
+    }
+    if !spec.is_object() {
+        return Err("Field `spec` must be a JSON object".to_string());
+    }
     let mut next_val = old_val.clone();
     if !next_val.is_object() {
         next_val = json!({ "servers": {} });
@@ -2418,17 +2483,7 @@ fn build_mcp_diff_candidate(old_val: &Value, body: &Value) -> Result<Value, Stri
         .get_mut("servers")
         .and_then(Value::as_object_mut)
         .ok_or_else(|| "MCP servers map must be an object".to_string())?;
-    match body_obj.get("spec") {
-        Some(spec) if !spec.is_null() => {
-            if !spec.is_object() {
-                return Err("Field `spec` must be a JSON object".to_string());
-            }
-            servers_map.insert(name.to_string(), spec.clone());
-        }
-        _ => {
-            servers_map.remove(name);
-        }
-    }
+    servers_map.insert(name.to_string(), spec.clone());
     Ok(next_val)
 }
 
@@ -2789,10 +2844,31 @@ async fn handle_mcp_marketplace(
             Ok(v) => v,
             Err(r) => return Some(*r),
         };
+        let allowed_hosts = match af_desk_db::read_mcp_remote_registry_hosts(ctx.data_dir) {
+            Ok(hosts) => hosts,
+            Err(err) => {
+                let message = match err {
+                    af_desk_db::DbError::InvalidInput { .. } => {
+                        "The saved allowed host list (mcp.remoteRegistryHosts) could not be read, so no remote catalog was fetched. Save the list again in settings."
+                    }
+                    _ => {
+                        "The settings file (settings.json) could not be read, so the allowed host list (mcp.remoteRegistryHosts) is unknown and no remote catalog was fetched. Repair the settings file, then try again."
+                    }
+                };
+                return Some(json_error_opts(
+                    StatusCode::CONFLICT,
+                    "remote_registry_hosts_unreadable",
+                    message,
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ));
+            }
+        };
         return Some(
             match crate::mcp_marketplace_runtime::refresh_remote_catalog(
                 &ctx.state.mcp_remote_catalog,
                 &body,
+                &allowed_hosts,
             )
             .await
             {
@@ -2808,7 +2884,30 @@ async fn handle_mcp_marketplace(
     }
 
     if path == "/mcp-marketplace/installs" && *method == Method::GET {
-        let res = run_db(ctx.db, |db| db.list_mcp_installs()).await;
+        let scope = crate::mobile_project_guard::read_scope(&b1.recall_scope);
+        let res = run_db(ctx.db, move |db| {
+            let mut installs = db.list_mcp_installs()?;
+            if scope.is_restricted() {
+                let aliases = crate::features::read_api::registry::Registry::aliases(db)?;
+                for install in &mut installs {
+                    if let Some(bots) = install
+                        .get_mut("targetBotIds")
+                        .and_then(Value::as_array_mut)
+                    {
+                        bots.retain(|bot| {
+                            bot.as_str().is_some_and(|bot_id| {
+                                crate::mobile_project_scope::bot_in_scope(
+                                    db, &aliases, &scope, bot_id,
+                                )
+                                .unwrap_or(false)
+                            })
+                        });
+                    }
+                }
+            }
+            Ok(installs)
+        })
+        .await;
         return Some(match res {
             Ok(installs) => json_response_opts(
                 StatusCode::OK,
@@ -5144,4 +5243,28 @@ fn agent_instructions_error_response(
         AgentInstructionsError::Io(_) => (StatusCode::INTERNAL_SERVER_ERROR, "file_read_failed"),
     };
     json_error_opts(status, code, &err.to_string(), ctx.csp_host, ctx.skip_csp)
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn config_refusals_explain_every_folder_without_a_known_location() {
+        let base = std::env::temp_dir().join(format!("af-config-lost-{}", uuid::Uuid::new_v4()));
+        let plain = base.join("plain");
+        std::fs::create_dir_all(&plain).expect("mkdir");
+        std::os::unix::fs::symlink(base.join("loop-b"), base.join("loop-a")).expect("link");
+        std::os::unix::fs::symlink(base.join("loop-a"), base.join("loop-b")).expect("link");
+        assert_eq!(
+            super::forbidden_config_message(&plain, true, "general"),
+            "general"
+        );
+        let message = super::forbidden_config_message(&base.join("loop-a"), true, "general");
+        assert!(message.contains("실제 위치"), "{message}");
+        assert_eq!(
+            super::forbidden_config_message(&base.join("loop-a"), false, "general"),
+            "general"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

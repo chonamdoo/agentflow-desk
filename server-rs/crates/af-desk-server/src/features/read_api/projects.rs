@@ -54,11 +54,18 @@ pub struct FolderFilesResponse {
 }
 
 pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full<Bytes>>> {
+    let scope = crate::mobile_project_guard::read_scope(&ctx.recall_scope);
     if path == "/projects" {
         let q = parse_query_map(ctx.raw_query);
         let include_archived = q.get("archived").is_some_and(|v| v == "true");
         let res = run_db(ctx.db, move |db| {
-            Ok(Registry::load(db, include_archived)?.projects)
+            let registry = Registry::load(db, include_archived)?;
+            let mut projects = registry.projects;
+            if scope.is_restricted() {
+                let aliases = Registry::aliases(db)?;
+                projects.retain(|project| scope.allows(Some(&project.id), &aliases));
+            }
+            Ok(projects)
         })
         .await;
         return Some(match res {
@@ -263,6 +270,7 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
 }
 
 pub async fn handle_global_commands(ctx: &Batch1Context<'_>) -> Response<Full<Bytes>> {
+    let scope = crate::mobile_project_guard::read_scope(&ctx.recall_scope);
     let q = parse_query_map(ctx.raw_query);
     let project_id = q
         .get("projectId")
@@ -271,7 +279,18 @@ pub async fn handle_global_commands(ctx: &Batch1Context<'_>) -> Response<Full<By
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
     let project_path = if let Some(pid) = project_id {
-        match run_db(ctx.db, move |db| Registry::project(db, &pid)).await {
+        match run_db(ctx.db, move |db| {
+            let aliases = Registry::aliases(db)?;
+            if scope.is_restricted() && !scope.allows(Some(&pid), &aliases) {
+                return Err(af_desk_db::DbError::NotFound {
+                    code: "project_not_found",
+                    message: format!("No project {pid}"),
+                });
+            }
+            Registry::project(db, &pid)
+        })
+        .await
+        {
             Ok(project) => Some(PathBuf::from(project.path)),
             Err(err) => return db_error_response(err, ctx),
         }

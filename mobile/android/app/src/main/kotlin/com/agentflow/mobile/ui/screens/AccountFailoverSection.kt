@@ -66,7 +66,7 @@ fun AccountFailoverSectionPanel(
         val isPicked = state.selectedNewChatAccounts[account.provider] == account.id
         AlertDialog(
             onDismissRequest = { selectedAccount = null },
-            title = { Text("${account.provider.displayName} · ${account.displayLabel}") },
+            title = { Text("${account.providerName} · ${account.displayLabel}") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
                     if (account.isApiKeyBilling) {
@@ -149,7 +149,7 @@ fun AccountFailoverSectionPanel(
                     } else {
                         issues.forEach { (acct, guide) ->
                             NoticeBox(
-                                title = "${acct.provider.displayName} · ${acct.displayLabel}: ${guide.title}",
+                                title = "${acct.providerName} · ${acct.displayLabel}: ${guide.title}",
                                 body = guide.detail,
                                 tone = NoticeTone.WARN,
                             )
@@ -206,13 +206,13 @@ private fun ProviderConnectedAccountsCard(
     val accounts = slice.allAccounts
     DsCard(modifier = modifier.testTag("connected-accounts-card-${slice.provider.wire}")) {
         SettingsRow(
-            title = "${slice.provider.displayName} (${accounts.size})",
+            title = "${slice.providerName} (${accounts.size})",
             subtitle = "호스트 연결 안내 · 모바일에서 등록/로그아웃 불가",
         )
         slice.errorMessage?.let { Text(text = it, style = MaterialTheme.typography.bodyMedium, color = tokens.failed) }
         HorizontalDivider(color = tokens.line)
         if (accounts.isEmpty()) {
-            Text("연결된 컴퓨터에 등록된 계정이 없습니다.", style = MaterialTheme.typography.bodyMedium, color = tokens.fg3)
+            Text(if (slice.usesLogin) "연결된 컴퓨터에 등록된 계정이 없습니다." else "이 프로바이더는 로그인 계정을 쓰지 않습니다.", style = MaterialTheme.typography.bodyMedium, color = tokens.fg3)
         } else {
             accounts.forEach { account ->
                 key(account.id) {
@@ -260,12 +260,13 @@ private fun ProviderConnectedAccountsCard(
 @Composable
 fun FailoverToastBanner(
     event: DeskRealtimeEvent.ProviderFailover,
+    providers: ProviderDirectory,
     onOpenSettings: () -> Unit,
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val tokens = AgentFlowTokens.colors
-    val providerName = AccountFailoverProvider.fromWire(event.fromProvider)?.displayName ?: event.fromProvider
+    val providerName = providers.nameOf(event.fromProvider)
     DsCard(modifier = modifier.testTag("account-limit-notice-banner"), borderColorOverride = tokens.needs.copy(alpha = 0.4f)) {
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
             Text("$providerName 계정 상태 안내", style = MaterialTheme.typography.titleMedium, color = tokens.fg, modifier = Modifier.weight(1f))
@@ -282,11 +283,12 @@ fun FailoverToastBanner(
 @Composable
 fun LimitNoticeDialog(
     notice: DeskRealtimeEvent.ProviderLimitReached,
+    providers: ProviderDirectory,
     onOpenSettings: () -> Unit,
     onDismiss: () -> Unit,
 ) {
     val tokens = AgentFlowTokens.colors
-    val providerDisplay = AccountFailoverProvider.fromWire(notice.provider)?.displayName ?: notice.provider
+    val providerDisplay = providers.nameOf(notice.provider)
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("$providerDisplay 구독 한도에 도달했습니다") },
