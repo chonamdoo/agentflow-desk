@@ -200,6 +200,9 @@ fun ProjectSessionScreen(
             },
         )
     }
+    val hasApprovalNotice = parityState.approvalNotice != null || parityState.approvalsError != null
+    val showsApprovalsAtEnd = parityState.toolApprovals.isNotEmpty() ||
+        (hasApprovalNotice && parityState.noticeQuestionId == state.lastQuestionId)
     val composerFocusRequester = remember(state.sessionId) { FocusRequester() }
     var lastFocusedRevision by rememberSaveable(state.sessionId) {
         mutableIntStateOf(state.starter.cursorToEndRevision)
@@ -277,7 +280,7 @@ fun ProjectSessionScreen(
                         actions = workItemsActions,
                     )
                 }
-                if (toolApprovalsSlot != null) {
+                if (toolApprovalsSlot != null && !showsApprovalsAtEnd) {
                     item(key = "session-tool-approvals") {
                         toolApprovalsSlot()
                     }
@@ -374,6 +377,11 @@ fun ProjectSessionScreen(
                     state.messages[index],
                     onChoiceSubmit = if (canSendRole && index == state.messages.lastIndex && state.canSubmitChoice) onChoiceSelected else null,
                 )
+            }
+            if (state.sessionId.isNotBlank() && toolApprovalsSlot != null && showsApprovalsAtEnd) {
+                item(key = "session-tool-approvals-waiting") {
+                    toolApprovalsSlot()
+                }
             }
             if (state.isSending) {
                 item(key = "uploading-turn-indicator") {
