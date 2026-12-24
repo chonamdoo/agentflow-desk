@@ -1,0 +1,123 @@
+import assert from "node:assert/strict";
+import { createRequire } from "node:module";
+
+const require = createRequire(new URL("../../../app/apps/web/package.json", import.meta.url));
+const { chromium } = require("@playwright/test");
+const page0 = new URL("index.html", import.meta.url).href;
+const devices = ["Mac", "웹", "iPhone", "Android"];
+const measure = ()=>{const L=c=>{const v=c.map(x=>{x/=255;return x<=.03928?x/12.92:((x+.055)/1.055)**2.4});return .2126*v[0]+.7152*v[1]+.0722*v[2]};
+const P=s=>{let m=s.match(/color\(srgb ([\d.]+) ([\d.]+) ([\d.]+)(?: \/ ([\d.]+))?/);if(m)return[m[1]*255,m[2]*255,m[3]*255,m[4]==null?1:+m[4]];m=s.match(/[\d.]+/g).map(Number);return[m[0],m[1],m[2],m[3]==null?1:m[3]]};
+const bg=e=>{const st=[];for(let x=e;x;x=x.parentElement){const c=P(getComputedStyle(x).backgroundColor);if(c[3]>0){st.push(c);if(c[3]>=1)break}}let r=[0,0,0];for(const c of st.reverse())r=r.map((v,i)=>v*(1-c[3])+c[i]*c[3]);return r};
+const o={con:[],hit:[],cut:[],left:[]},f=document.querySelector('.f'),ph=(f||(()=>{throw Error('빈 화면 '+location.search+' '+document.body.innerText.slice(0,80))})()).classList.contains('phone'),fr=f.getBoundingClientRect();
+for(const e of f.querySelectorAll('*')){const s=getComputedStyle(e),q=e.getBoundingClientRect();if(!q.width||!q.height||s.visibility=='hidden')continue;const txt=[...e.childNodes].filter(x=>x.nodeType==3).map(x=>x.data.trim()).join('');
+if(txt&&!e.closest('svg')){let op=1;for(let x=e;x&&x!=f;x=x.parentElement)op*=+getComputedStyle(x).opacity;const c=P(s.color),g=bg(e),a=c[3]*op,m=[0,1,2].map(i=>c[i]*a+g[i]*(1-a)),A=L(m),B=L(g),r=(Math.max(A,B)+.05)/(Math.min(A,B)+.05);if(r<4.5&&!e.closest('[disabled]'))o.con.push([(e.className&&e.className.baseVal==null?e.className:e.tagName)+'<'+(e.parentElement.className||e.parentElement.tagName),r.toFixed(2),txt.slice(0,14)]);
+if(e.scrollWidth>e.clientWidth+1&&s.display!='inline')o.cut.push([e.className||e.tagName,e.scrollWidth-e.clientWidth,txt.slice(0,20)])}
+if(e.tagName=='BUTTON'){const w=q.width,h=q.height;if(ph?(h<43.5||w<43.5):(h<28||w<28))o.hit.push([e.className+'<'+e.parentElement.className,Math.round(w)+'x'+Math.round(h),(e.textContent||e.getAttribute('aria-label')||'').slice(0,12)]);if(!e.textContent.trim()&&!e.getAttribute('aria-label')&&!e.querySelector('[aria-label],img[alt]'))o.hit.push(['이름없음 '+e.className,'',''])}
+if(e.closest('.log')&&(e.matches('.rt,.say0 .nm,.adn>span,.tl0,.log>.rws .tx,.nums>*:first-child')))o.left.push([e.className||e.tagName,Math.round(q.left-fr.left)])}
+return o};
+
+const browser = await chromium.launch({ headless: true });
+const open = async errors => {
+  const page = await browser.newPage({ viewport: { width: 1440, height: 960 }, offline: true });
+  page.on("pageerror", error => errors.push(error.message));
+  await page.goto(page0);
+  await page.addStyleTag({ content: "*{transition:none!important;animation:none!important}" });
+  return page;
+};
+
+const scenarios = async device => {
+  const errors = [];
+  const page = await open(errors);
+  const result = await page.evaluate(d => runAll(d), device);
+  const blocked = result.flatMap(c => c.L.filter(s => !s[2]).map(s => `${device} ${c.t}: ${s[0]} ${s[4]}`));
+  const depth = Math.max(...result.map(c => c.max));
+  await page.close();
+  assert.deepEqual(errors, []);
+  assert.deepEqual(blocked, []);
+  assert.ok(depth <= 3, `${device} 깊이 ${depth}`);
+  return `${device} 시나리오 ${result.length}개, 단계 ${result.reduce((n, c) => n + c.L.length, 0)}개, 깊이 ${depth}`;
+};
+
+const screens = async ([device, light]) => {
+  const errors = [];
+  const page = await open(errors);
+  const result = await page.evaluate(([d, l, source]) => {
+    const check = eval(`(${source})`);
+    const bad = [];
+    let count = 0;
+    const inspect = where => {
+      count += 1;
+      const found = check();
+      for (const kind of ["con", "hit", "cut"]) for (const x of found[kind]) bad.push(`${where} ${kind} ${x.join("|")}`);
+      const frame = document.querySelector(".f");
+      for (const e of frame.querySelectorAll("[data-a]")) {
+        const action = e.dataset.a;
+        if (!HD[action.split(":")[0]]) bad.push(`${where} 동작 없음 ${action}`);
+        const target = action.match(/^(?:go|view):(\w+)$/) || action.match(/^sheet:n_(\w+)$/);
+        if (target && target[1] !== "chat" && !X[target[1]]) bad.push(`${where} 없는 화면 ${action}`);
+      }
+      if (frame.querySelectorAll("[role=dialog],[role=alertdialog]").length > 1) bad.push(`${where} 창 겹침`);
+    };
+    S.x0 = 1;
+    const start = () => { reset(); S.dev = d; S.light = l; S.tab = "job"; S.job = "J05"; S.mo = 1; };
+    for (const id of Object.keys(X)) for (const state of X[id].sh ? [""] : ["", "empty", "load", "fail", "off"]) {
+      start(); S.cd = state; HD.view(id); draw(); inspect(`${id}/${state}`);
+    }
+    SIT.forEach((x, n) => { HD.sxgo(n); S.dev = d; S.light = l; draw(); inspect(x.t); });
+    for (const job in J) J[job].mo.forEach((_, n) => { start(); S.job = job; S.mo = n; draw(); inspect(`${job}.${n}`); });
+    return { count, bad: [...new Set(bad)] };
+  }, [device, light, measure.toString()]);
+  await page.close();
+  assert.deepEqual(errors, []);
+  assert.deepEqual(result.bad, [], `${device} ${light ? "라이트" : "다크"}`);
+  return result.count;
+};
+
+const suggestions = async () => {
+  const errors = [];
+  const page = await open(errors);
+  const show = device => page.evaluate(d => { HD.sxgo(SIT.findIndex(x => x.sg)); S.dev = d; draw(); }, device);
+  const value = () => page.inputValue("#msg");
+  await show("Mac");
+  const first = await page.innerText(".gh p");
+  await page.focus("#msg");
+  await page.keyboard.press("Enter");
+  assert.equal(await value(), "");
+  await page.keyboard.press("Space");
+  assert.equal(await value(), " ");
+  await page.keyboard.press("Backspace");
+  await page.keyboard.press("Tab");
+  assert.equal(await value(), first);
+  assert.equal(await page.evaluate(() => S.said[S.job]?.length || 0), 0);
+  await page.keyboard.press("Tab");
+  assert.notEqual(await page.evaluate(() => document.activeElement.id), "msg");
+  await page.reload();
+  await show("Mac");
+  await page.focus("#msg");
+  await page.keyboard.press("Escape");
+  assert.equal(await page.locator(".gh").count(), 0);
+  for (const device of ["iPhone", "Android"]) {
+    await page.reload();
+    await show(device);
+    const box = await page.locator(".ghk").boundingBox();
+    assert.ok(box.width >= 44 && box.height >= 44);
+    await page.click(".ghk");
+    assert.equal(await value(), first);
+  }
+  await page.close();
+  assert.deepEqual(errors, []);
+};
+
+try {
+  const themes = devices.flatMap(d => [[d, 0], [d, 1]]);
+  const [lines, counts] = await Promise.all([
+    Promise.all(devices.map(scenarios)),
+    Promise.all(themes.map(screens)),
+    suggestions(),
+  ]);
+  console.log(lines.join("\n"));
+  console.log(`화면 상태 ${counts.reduce((a, b) => a + b, 0)}개 통과`);
+  console.log("추천 문구 통과");
+} finally {
+  await browser.close();
+}
