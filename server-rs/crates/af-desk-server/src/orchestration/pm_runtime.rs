@@ -26,6 +26,7 @@ use super::pm_mcp::{
     PmStartRun, PmStartedRun, PmStatusQuery, PmStatusRow, PmToolError, SharedReadBudget,
     WORKER_DIGEST_LABEL, start_pm_mcp_server,
 };
+use super::pm_workflow;
 use super::role_wake::{RoleTarget, TurnWake};
 use super::scope_runtime::{
     active_leases_from_slices_excluding_runs, compute_project_scope_status_for_board,
@@ -42,6 +43,7 @@ use crate::features::af_cli::cli::{
     resolve_project_autonomy_for_af_start, role_scope_exec_argv, start_provider_from_argv,
     with_exec_args, with_host_arg, worker_pin_from_start_body,
 };
+use crate::features::af_cli::compositions::find_project;
 use crate::features::af_cli::delegation::parse_af_start_output;
 use crate::features::af_cli::grade_d_model_preset::is_class_b_off;
 use crate::providers::drivers::ProviderCli;
@@ -191,9 +193,9 @@ async fn release_ended_starts(
             })
         });
         if !is_live {
-            rt.fair
-                .with_scheduler(|scheduler| scheduler.release_reservation(&start.request_id));
-            released = true;
+            released |= rt.fair.with_scheduler(|scheduler| {
+                scheduler.release_ended_start(&start.project_id, &start.request_id)
+            });
         }
     }
     released
@@ -245,16 +247,24 @@ async fn admit_slice_start(
 /// Slot of a PM slice whose queued `af start` is being called again.
 pub struct QueuedSliceSlot {
     rt: OrchestrationRuntime,
+    project_id: String,
     request_id: String,
     _permit: Option<StartPermit>,
 }
 
 impl QueuedSliceSlot {
+    /// Records that the call of `af start` returned, whatever its answer was.
+    pub fn close_call(&self) {
+        self.rt.fair.with_scheduler(|scheduler| {
+            scheduler.close_start_call(&self.project_id, &self.request_id);
+        });
+    }
+
     /// Keeps the slot after the start ended, until the board shows its run or shows that no such run is live.
     pub fn settle(&self, run_id: Option<&str>) {
-        self.rt
-            .fair
-            .with_scheduler(|scheduler| scheduler.settle_start(&self.request_id, run_id));
+        self.rt.fair.with_scheduler(|scheduler| {
+            scheduler.settle_start(&self.project_id, &self.request_id, run_id);
+        });
     }
 }
 
@@ -274,10 +284,15 @@ pub async fn admit_queued_slice(
         return None;
     }
     rt.fair.with_scheduler(|scheduler| {
-        scheduler.link_start(&slice.request_id, af_request_id_for_slice(slice));
+        scheduler.open_start_call(
+            &slice.project_id,
+            &slice.request_id,
+            af_request_id_for_slice(slice),
+        );
     });
     Some(QueuedSliceSlot {
         rt: rt.clone(),
+        project_id: slice.project_id.clone(),
         request_id: start.request_id,
         _permit: permit,
     })
@@ -874,6 +889,12 @@ impl DeskPmBackend {
     }
 
     async fn collect_status(&self, query: PmStatusQuery) -> Result<Vec<PmStatusRow>, PmToolError> {
+        if pm_workflow::is_list_filter(query.filter.as_deref()) {
+            let project = find_project(&self.db, &self.data_dir, &self.project_id)
+                .await
+                .map_err(db_error)?;
+            return pm_workflow::rows(&self.data_dir, &project, query.card.as_deref()).await;
+        }
         let project_root = self.project_root().await?;
         let mut rows = self.fleet_rows();
         rows.extend(self.scope_rows(&project_root).await);
@@ -2112,7 +2133,7 @@ impl DeskPmBackend {
             .await
             .map_err(db_error)?;
         let id = slice.slice_id.clone();
-        match self.start_pinned_slice(slice, task).await {
+        match self.start_pinned_slice(slice, task, None).await {
             Ok(run) => run_db(&self.db, move |db| {
                 db.record_pm_swarm_slice_run(&id, &run.run_id)
             })
@@ -2133,10 +2154,11 @@ impl DeskPmBackend {
         &self,
         slice: &PmSwarmSlice,
         prompt: &str,
+        composition: Option<&str>,
     ) -> Result<PmStartedRun, PmToolError> {
         let project_root = self.project_root().await?;
         let cwd = resolve_af_project_cwd(&self.data_dir, &slice.project_id).unwrap_or(project_root);
-        let body = json!({
+        let mut body = json!({
             "requestId": af_request_id_for_slice(slice),
             "origin": format!("card:{}", slice.slice_id),
             "provider": slice.pinned_provider,
@@ -2144,6 +2166,7 @@ impl DeskPmBackend {
             "model": slice.pinned_model,
             "effort": slice.pinned_effort,
         });
+        pm_workflow::add_to_start_body(&mut body, composition);
         let (argv, _) = match build_af_op_argv("start", &body) {
             Ok(Some(pair)) => pair,
             Ok(None) => {
@@ -2154,6 +2177,15 @@ impl DeskPmBackend {
             }
             Err((code, message)) => return Err(PmToolError::new(code, message)),
         };
+        let worker_model = crate::policy_shadow::extract_explicit_worker_model(&argv);
+        let argv = pm_workflow::with_step_models(
+            &self.data_dir,
+            &cwd,
+            composition,
+            &slice.pinned_provider,
+            argv,
+        )
+        .await?;
         let Some(host_id) = desk_host_id(&self.data_dir, &cwd, None).await else {
             return Err(PmToolError::new(
                 "host_id_unavailable",
@@ -2176,7 +2208,7 @@ impl DeskPmBackend {
         let pm_explicit_provider =
             crate::policy_shadow::extract_explicit_flag_value(&argv, "--provider")
                 .map(ToString::to_string);
-        let pm_explicit_model = crate::policy_shadow::extract_explicit_worker_model(&argv);
+        let pm_explicit_model = worker_model.clone();
         run_db(&self.db, move |db| {
             if let Err(reason) = crate::policy_shadow::enforce_af_start_policy(
                 crate::policy_shadow::AfStartPolicyParams {
@@ -2204,7 +2236,7 @@ impl DeskPmBackend {
         let shadow_explicit_provider =
             crate::policy_shadow::extract_explicit_flag_value(&argv, "--provider")
                 .map(ToString::to_string);
-        let shadow_explicit_model = crate::policy_shadow::extract_explicit_worker_model(&argv);
+        let shadow_explicit_model = worker_model;
         crate::policy_shadow::spawn_shadow_task("af_start_pm_slice", move || {
             let _ = crate::policy_shadow::evaluate_af_start_site_shadow(
                 crate::policy_shadow::AfStartShadowParams {
@@ -2236,13 +2268,18 @@ impl DeskPmBackend {
         });
         let rt = self.state.orchestration();
         rt.fair.with_scheduler(|scheduler| {
-            scheduler.link_start(&slice.request_id, af_request_id_for_slice(slice));
+            scheduler.open_start_call(
+                &slice.project_id,
+                &slice.request_id,
+                af_request_id_for_slice(slice),
+            );
         });
         let settle = |run_id: Option<&str>| {
-            rt.fair
-                .with_scheduler(|scheduler| scheduler.settle_start(&slice.request_id, run_id));
+            rt.fair.with_scheduler(|scheduler| {
+                scheduler.settle_start(&slice.project_id, &slice.request_id, run_id);
+            });
         };
-        let out = invoke_af_with_options(AfInvokeOptions {
+        let result = invoke_af_with_options(AfInvokeOptions {
             home_dir: &self.data_dir,
             cwd: &cwd,
             argv: &argv,
@@ -2253,8 +2290,11 @@ impl DeskPmBackend {
             state_root_override: None,
             publish_credential: None,
         })
-        .await
-        .map_err(|err| PmToolError::new(err.code, err.message))?;
+        .await;
+        rt.fair.with_scheduler(|scheduler| {
+            scheduler.close_start_call(&slice.project_id, &slice.request_id);
+        });
+        let out = result.map_err(|err| PmToolError::new(err.code, err.message))?;
         if out.timed_out {
             settle(None);
             return Err(PmToolError::new(
@@ -2447,7 +2487,21 @@ impl PmMcpBackend for DeskPmBackend {
                 .await
                 .map_err(db_error)?
                 .ok_or_else(|| PmToolError::new("slice_not_found", "Claimed slice is missing"))?;
-            self.start_pinned_slice(&slice, &run.prompt).await
+            self.start_pinned_slice(&slice, &run.prompt, run.composition.as_deref())
+                .await
+        })
+    }
+
+    fn start_workflow_check(
+        &self,
+        composition: String,
+        worker_provider: String,
+    ) -> BoxBackendFuture<'_, Result<(), PmToolError>> {
+        Box::pin(async move {
+            let project = find_project(&self.db, &self.data_dir, &self.project_id)
+                .await
+                .map_err(db_error)?;
+            pm_workflow::check(&self.data_dir, &project, &composition, &worker_provider).await
         })
     }
 
@@ -3185,7 +3239,7 @@ mod tests {
     fn ended_start(rt: &OrchestrationRuntime) {
         let (_, permit) = start(rt, "p1", "q1", OTHER);
         rt.fair
-            .with_scheduler(|scheduler| scheduler.settle_start("q1", Some("r-1")));
+            .with_scheduler(|scheduler| scheduler.settle_start("p1", "q1", Some("r-1")));
         drop(permit);
     }
 
@@ -3342,6 +3396,87 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn start_dropped_during_its_call_holds_the_slot_until_the_board_answers() {
+        for provider in every_provider() {
+            for (read, blocked) in [
+                (board("p1", &[("r-1", "af-request")]), true),
+                (board("p1", &[]), false),
+            ] {
+                let rt = capped_runtime(1, 0, 0);
+                let (_, permit) = start(&rt, "p1", "q1", &provider);
+                rt.fair
+                    .with_scheduler(|s| s.open_start_call("p1", "q1", "af-request"));
+                drop(permit);
+                assert!(!start(&rt, "p2", "q2", &provider).0.is_allowed());
+                let fetcher = FixedBoard(Some(read));
+                release_ended_starts(&rt, &fetcher, Duration::from_secs(1)).await;
+                assert_eq!(start(&rt, "p2", "q2", &provider).0.is_allowed(), !blocked);
+            }
+
+            let rt = capped_runtime(1, 0, 0);
+            let (_, permit) = start(&rt, "p1", "q1", &provider);
+            rt.fair.with_scheduler(|s| {
+                s.open_start_call("p1", "q1", "af-request");
+                s.close_start_call("p1", "q1");
+            });
+            drop(permit);
+            assert!(start(&rt, "p2", "q2", &provider).0.is_allowed());
+        }
+    }
+
+    #[tokio::test]
+    async fn start_called_again_after_a_dropped_call_keeps_its_slot_while_it_runs() {
+        for provider in every_provider() {
+            let rt = capped_runtime(1, 0, 0);
+            let (_, dropped) = start(&rt, "p1", "q1", &provider);
+            rt.fair
+                .with_scheduler(|s| s.open_start_call("p1", "q1", "af-request"));
+            drop(dropped);
+
+            let (again, running) = start(&rt, "p1", "q1", &provider);
+            assert!(again.is_allowed());
+            let empty = FixedBoard(Some(board("p1", &[])));
+            assert!(!release_ended_starts(&rt, &empty, Duration::from_secs(1)).await);
+            assert!(
+                !rt.fair
+                    .with_scheduler(|s| s.release_ended_start("p1", "q1"))
+            );
+            assert!(!start(&rt, "p2", "q2", &provider).0.is_allowed());
+
+            drop(running);
+            assert!(release_ended_starts(&rt, &empty, Duration::from_secs(1)).await);
+            assert!(start(&rt, "p2", "q2", &provider).0.is_allowed());
+        }
+    }
+
+    #[test]
+    fn same_request_id_in_two_projects_takes_two_slots() {
+        for provider in every_provider() {
+            let rt = capped_runtime(1, 0, 0);
+            let (first, permit) = start(&rt, "p1", "same", &provider);
+            assert!(first.is_allowed());
+            assert!(!start(&rt, "p2", "same", &provider).0.is_allowed());
+            drop(permit);
+            assert!(start(&rt, "p2", "same", &provider).0.is_allowed());
+
+            let rt = capped_runtime(2, 0, 0);
+            let (_, first) = start(&rt, "p1", "same", &provider);
+            let (_, second) = start(&rt, "p2", "same", &provider);
+            assert!(!start(&rt, "p2", "other", &provider).0.is_allowed());
+            drop(first);
+            assert!(start(&rt, "p2", "other", &provider).0.is_allowed());
+            drop(second);
+
+            let rt = capped_runtime(3, 0, 0);
+            poll(&rt, "p1", &[("r-1", "same")]);
+            let (_, _held) = start(&rt, "p2", "same", &provider);
+            let boards = capacity_snapshots_from_fleet(&rt, &BTreeMap::new());
+            let summary = rt.fair.with_scheduler(|s| s.summarize(&boards));
+            assert_eq!((summary.active_reservations, summary.global_usage), (1, 2));
+        }
+    }
+
+    #[tokio::test]
     async fn queued_slice_passes_the_same_caps_as_a_first_start() {
         for provider in every_provider() {
             for (global, per_provider) in [(1, 0), (0, 1)] {
@@ -3358,6 +3493,7 @@ mod tests {
 
                 let slot = admit().await.expect("a slot is free");
                 assert!(!start(&rt, "p2", "q2", &provider).0.is_allowed());
+                slot.close_call();
                 drop(slot);
                 assert!(start(&rt, "p2", "q2", &provider).0.is_allowed());
 
@@ -3385,7 +3521,7 @@ mod tests {
             let rt = capped_runtime(2, 1, 0);
             let (_, permit) = start(&rt, "p1", "q1", &provider);
             rt.fair
-                .with_scheduler(|scheduler| scheduler.settle_start("q1", None));
+                .with_scheduler(|scheduler| scheduler.settle_start("p1", "q1", None));
             drop(permit);
             poll(&rt, "p1", &[("r-1", "q1")]);
             for _ in 0..2 {
@@ -3409,7 +3545,7 @@ mod tests {
         let rt = capped_runtime(2, 0, 0);
         let (_, _permit) = start(&rt, "p1", "q1", OTHER);
         rt.fair
-            .with_scheduler(|scheduler| scheduler.link_start("q1", "af-request"));
+            .with_scheduler(|scheduler| scheduler.open_start_call("p1", "q1", "af-request"));
         poll(&rt, "p1", &[("r-1", "af-request")]);
         assert!(start(&rt, "p2", "q2", OTHER).0.is_allowed());
 

@@ -862,6 +862,12 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "sideChat.plural": "잠깐 물어본 대화",
   "sideChat.readOnly": "읽기만 하고 파일은 바꾸지 않아요",
   "sideChat.openInMainView": "크게 열기",
+  "sideChat.closed": "잠깐 물어보기를 닫았어요",
+  "sideChat.closedKept": "물어본 내용은 이 대화의 기록에 남아요.",
+  "sideChat.reopen": "다시 열기",
+  "sideChat.untitled": "물어본 대화",
+  "sideChat.reopenPast": "물어본 대화",
+  "sideChat.showAll": "모두 보기",
   "sideChat.close": "잠깐 물어보기 닫기",
   "sideChat.loadError": "물어본 대화를 불러오지 못했어요",
   "sideChat.emptyBody":

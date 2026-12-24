@@ -1,10 +1,4 @@
-import {
-  type ForkOrigin,
-  isSideChatSession,
-  type Session,
-  type SessionChecks,
-  type StartedBy,
-} from "@codeden/contracts";
+import type { ForkOrigin, Session, SessionChecks, StartedBy } from "@codeden/contracts";
 import { Link } from "@tanstack/react-router";
 import { Brain, ChevronDown, MessageSquareText } from "lucide-react";
 import type { ReactNode } from "react";
@@ -18,7 +12,8 @@ import { useCapNote, useOwnerCap } from "@/lib/autonomy-cap";
 import { shownAutonomy } from "@/lib/fork-origin";
 import { ago, duration } from "@/lib/format";
 import { type MessageKey, useI18n } from "@/lib/i18n";
-import { useSession, useSnapshotData } from "@/lib/queries";
+import { useSession } from "@/lib/queries";
+import { useSideChats } from "@/lib/side-chat";
 import { useLayoutStore } from "@/stores/layout";
 import { useVoiceStore } from "@/stores/voice";
 import { LoadedConfig } from "./loaded-config";
@@ -155,18 +150,7 @@ export function DetailsPanel({ session }: { session: Session }) {
   const lowered = useCapNote(useOwnerCap())(shownAutonomy(session));
   const setMuted = useVoiceStore((s) => s.setMuted);
   const openSideChat = useLayoutStore((s) => s.openSideChat);
-  const sideChats = useSnapshotData(
-    (s) =>
-      s.sessions
-        .filter(
-          (candidate) =>
-            isSideChatSession(candidate) &&
-            candidate.forkedFrom?.sessionId === session.id &&
-            !candidate.archivedAt,
-        )
-        .sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
-    [],
-  );
+  const sideChats = useSideChats(session.id);
   const statusText = t(`details.status.${session.status}`);
 
   return (
