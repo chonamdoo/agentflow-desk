@@ -228,6 +228,8 @@ mod tests {
                 args: vec!["exec".into(), "--json".into()],
                 env: BTreeMap::new(),
                 env_remove: Vec::new(),
+                login_guard: Default::default(),
+                settings_at: None,
             },
             dialect,
             startup_timeout: StartupTimeout::Standard,
