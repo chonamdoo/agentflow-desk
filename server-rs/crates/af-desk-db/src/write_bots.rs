@@ -32,6 +32,7 @@ use crate::read_bots::{
 };
 use crate::settings::{is_known_provider_id, is_provider_disabled, normalize_provider_id};
 use crate::skill_release::{SkillReleaseBinding, lookup_reserved_host_tool};
+use crate::skill_script_approvals::{self, is_skill_script_action};
 use crate::tool_schema::{builtin_tool_input_schema, validate_args};
 use crate::types::{BotConversationResumeLease, BotMessagePhase, BotResumeRotation};
 use crate::write::{append_event_on_conn, new_uuid, now_millis, sha256_lower_hex, with_write_tx};
@@ -2492,6 +2493,20 @@ pub(crate) fn create_bot_approval_bound_on_tx(
     input: &CreateBotApprovalBoundInput<'_>,
     now: i64,
 ) -> Result<Value, DbError> {
+    if is_skill_script_action(input.action_id) {
+        return Err(DbError::Forbidden {
+            code: "reserved_approval_action",
+            message: "Skill script approvals are created by the server".to_string(),
+        });
+    }
+    insert_bot_approval_on_tx(tx, input, now)
+}
+
+pub(crate) fn insert_bot_approval_on_tx(
+    tx: &Connection,
+    input: &CreateBotApprovalBoundInput<'_>,
+    now: i64,
+) -> Result<Value, DbError> {
     if input
         .channel
         .is_some_and(|ch| ch.eq_ignore_ascii_case("email"))
@@ -2635,7 +2650,7 @@ pub(crate) fn create_bot_approval_bound_on_tx(
             ch
         ],
     )?;
-    if cls != "resume_run" {
+    if cls != "resume_run" && !is_skill_script_action(act_id) {
         let _ = tx.execute(
             "UPDATE bot_runs SET state = 'WAITING_APPROVAL', updated_at = ?2 WHERE run_id = ?1",
             params![rid, now],
@@ -4083,6 +4098,9 @@ impl DeskDb {
                 code: "bot_not_active",
                 message: format!("Bot {row_bot_id} is not active (state={bot_state})"),
             });
+        }
+        if is_skill_script_action(&row_action_id) {
+            return Ok(Ok(skill_script_approvals::decide_on_tx(tx, input, now)?));
         }
 
         if dec == "deny" {
