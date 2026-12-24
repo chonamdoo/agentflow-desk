@@ -65,7 +65,9 @@ use crate::providers::{
     TurnExecutionEvidenceSink, TurnInstructions, TurnRequest, TurnTransport, UsageMode,
 };
 use crate::routes_batch1::run_db;
-use crate::routes_batch2::providers_secrets::select_active_account_for_provider;
+use crate::routes_batch2::providers_secrets::{
+    account_matches_enabled_provider, select_active_account_for_provider,
+};
 use crate::routes_batch3::{ActiveTurnHandle, Batch3State};
 use crate::turn_files::FileEvidence;
 
@@ -3469,6 +3471,7 @@ fn match_session_account(
     accounts: &[Value],
     account_id: Option<&str>,
     subscription_only: bool,
+    login_in_use: Option<Option<String>>,
 ) -> Result<Option<Value>, CliTurnError> {
     let explicit_id = account_id
         .map(str::trim)
@@ -3513,11 +3516,27 @@ fn match_session_account(
     } else if subscription_only {
         Ok(None)
     } else {
-        Ok(select_active_account_for_provider(
-            accounts,
-            provider.id(),
-            account_id,
-        ))
+        let desc = provider.descriptor();
+        let first_enabled = select_active_account_for_provider(accounts, provider.id(), account_id);
+        let host_chosen = account_id.is_some_and(|id| desc.setup.matches_legacy_account_alias(id));
+        Ok(match login_in_use.filter(|_| !host_chosen) {
+            None => first_enabled,
+            Some(login) => login
+                .filter(|id| {
+                    !is_default_host_account_alias(id)
+                        && !desc.setup.matches_legacy_account_alias(id)
+                })
+                .and_then(|used| {
+                    accounts
+                        .iter()
+                        .find(|a| {
+                            a.get("id").and_then(Value::as_str) == Some(used.as_str())
+                                && account_matches_enabled_provider(a, provider.id())
+                        })
+                        .cloned()
+                        .or(first_enabled)
+                }),
+        })
     }
 }
 
@@ -3539,10 +3558,17 @@ fn account_identity(matched: Option<&Value>) -> (Option<String>, Option<i64>) {
 pub(crate) fn next_turn_account(
     session: &SessionRecord,
     accounts: &[Value],
+    login_in_use: Option<Option<String>>,
 ) -> Option<LimitResumeAccount> {
     let provider = SupportedProvider::from_id(&session.provider).ok()?;
-    let matched =
-        match_session_account(provider, accounts, session.account_id.as_deref(), false).ok()?;
+    let matched = match_session_account(
+        provider,
+        accounts,
+        session.account_id.as_deref(),
+        false,
+        login_in_use,
+    )
+    .ok()?;
     let (id, auth_generation) = account_identity(matched.as_ref());
     Some(LimitResumeAccount {
         id,
@@ -3571,12 +3597,16 @@ async fn resolve_session_account_isolation_with_agy_home(
     let desc = official.descriptor();
     let norm_provider = official.id().to_string();
     let turn = turn.map(|(sid, tid)| (sid.to_owned(), tid.to_owned()));
-    let (accounts, selected) = run_db(db, move |d| {
-        let selected = match turn {
-            Some((sid, tid)) => d.turn_subscription_model(&sid, &tid)?,
-            None => None,
+    let login_provider = norm_provider.clone();
+    let (accounts, selected, login_in_use) = run_db(db, move |d| {
+        let (selected, login_in_use) = match turn {
+            Some((sid, tid)) => (
+                d.turn_subscription_model(&sid, &tid)?,
+                d.session_login_in_use(&sid, &login_provider)?,
+            ),
+            None => (None, None),
         };
-        Ok((d.list_provider_accounts()?, selected))
+        Ok((d.list_provider_accounts()?, selected, login_in_use))
     })
     .await
     .map_err(|err| {
@@ -3597,7 +3627,13 @@ async fn resolve_session_account_isolation_with_agy_home(
             ));
         }
     }
-    let matched = match_session_account(official, &accounts, account_id, subscription_only)?;
+    let matched = match_session_account(
+        official,
+        &accounts,
+        account_id,
+        subscription_only,
+        login_in_use,
+    )?;
     let matched_endpoint = matched
         .as_ref()
         .and_then(|acc| acc.get("endpointUrl"))
@@ -7539,6 +7575,7 @@ async fn run_gated_session_turn_attempt(
                     initial_todos,
                 }),
                 subagent_control: subagent_control_rx,
+                chat_id: Some(ctx.session_id.to_string()),
             },
             |signal| {
                 let active_label = activity_for_progress.lock().ok().and_then(|g| g.clone());
@@ -9602,6 +9639,13 @@ pub fn spawn_session_turn_with_provenance(
                             ) {
                                 return;
                             }
+                            if pre_err.code == "account_login_required" {
+                                let sid = session.id.clone();
+                                let _ = run_db(&db, move |d| {
+                                    d.release_unproven_session_login(&sid, provider.id())
+                                })
+                                .await;
+                            }
                             fail_turn_and_notify(
                                 &db,
                                 &realtime,
@@ -9845,6 +9889,11 @@ pub fn spawn_session_turn_with_provenance(
         } else {
             None
         };
+        let (login_sid, login_used) = (session.id.clone(), resolved_account_id.clone());
+        let _ = run_db(&db, move |d| {
+            d.set_session_login_in_use(&login_sid, provider.id(), login_used.as_deref())
+        })
+        .await;
         let launch_session_turn = |launch_prompt: &str| {
             provider.try_launch_in(
                 Some(&data_dir),
@@ -10911,6 +10960,11 @@ pub fn spawn_session_turn_with_provenance(
                     output.usage.as_ref(),
                 )
                 .await;
+                let login_sid = session.id.clone();
+                let _ = run_db(&db, move |d| {
+                    d.confirm_session_login(&login_sid, provider.id())
+                })
+                .await;
                 let compact_boundary = output
                     .usage
                     .as_ref()
@@ -11311,6 +11365,13 @@ pub fn spawn_session_turn_with_provenance(
                     } else {
                         (error.code, error.message.clone())
                     };
+                if final_error_code == "auth_required" {
+                    let sid = session.id.clone();
+                    let _ = run_db(&db, move |d| {
+                        d.release_unproven_session_login(&sid, provider.id())
+                    })
+                    .await;
+                }
                 let has_limit_resume = final_error_code == USAGE_LIMIT_CODE;
                 let limit_resume = has_limit_resume.then(|| PendingLimitResume {
                     data_dir: data_dir.clone(),
@@ -11719,7 +11780,7 @@ async fn execute_session_failover_attempt(
             ctx.data_dir,
             ctx.provider.id(),
             account_id_override,
-            None,
+            (!is_account_failover).then_some((session.id.as_str(), ctx.turn_id)),
         )
         .await
         {
@@ -12120,6 +12181,7 @@ async fn execute_session_failover_attempt(
                         initial_todos,
                     }),
                     subagent_control: fo_subagent_control_rx,
+                    chat_id: Some(attempt_session.id.clone()),
                 },
                 |_| {}
             ));
@@ -13980,6 +14042,7 @@ done
                 tool_approval: None,
                 live_progress: None,
                 subagent_control: None,
+                chat_id: None,
             },
             &crate::providers::agy_usage_probe::AgyProvenanceUsageCache::default(),
             move |signal| signal_sink.lock().expect("signals").push(signal),
@@ -14114,6 +14177,7 @@ done
                 tool_approval: None,
                 live_progress: None,
                 subagent_control: None,
+                chat_id: None,
             },
             &crate::providers::agy_usage_probe::AgyProvenanceUsageCache::default(),
             |_| {},
@@ -16056,6 +16120,53 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         .expect_err("explicit disabled account must fail closed");
         assert_eq!(disabled_err.code, "account_unavailable");
 
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn chosen_host_login_wins_over_the_account_in_older_usage_records() {
+        let dir = std::env::temp_dir().join(format!(
+            "af-session-host-choice-{}-{}",
+            std::process::id(),
+            af_desk_db::write::now_millis()
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir temp");
+        let migrations = af_desk_db::test_support::migrations_dir();
+        let db = std::sync::Arc::new(
+            af_desk_db::DeskDb::open(&dir.join("agentflow.db"), Some(&migrations)).expect("db"),
+        );
+        db.create_provider_account(&json!({
+            "id": "acc-old",
+            "providerKind": "agy",
+            "label": "Old",
+            "authMode": "subscription_cli",
+            "profileIsolation": "isolated_dir",
+            "profileDir": "profiles/acc-old"
+        }))
+        .expect("account");
+        let (session, _) = db
+            .create_session(
+                &json!({ "provider": "agy", "accountId": "default:agy", "cwd": "/tmp/ws" }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
+            .expect("session");
+        db.set_session_login_in_use(&session.id, "agy", Some("acc-old"))
+            .expect("older login");
+
+        for (chosen, expected) in [(Some("default:agy"), None), (None, Some("acc-old"))] {
+            let (_, _, resolved, _) = super::resolve_session_account_isolation_with_agy_home(
+                &db,
+                &dir,
+                "agy",
+                chosen,
+                Some((session.id.as_str(), "turn")),
+                Some(dir.as_path()),
+            )
+            .await
+            .expect("resolve");
+            assert_eq!(resolved.as_deref(), expected);
+        }
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
