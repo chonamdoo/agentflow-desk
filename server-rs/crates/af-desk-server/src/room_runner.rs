@@ -48,7 +48,7 @@ use crate::session_runner::{
     resolve_agy_env_for_session,
 };
 
-pub(crate) const ROOM_RESPONSE_GUIDANCE: &str = "Answer in Korean unless the user asks otherwise. Refer to AgentFlow only as AgentFlow. Recommend only AgentFlow's own capabilities (bots, group rooms, workflows, and sessions). Whenever the question involves market trends, competitors, pricing, user reviews, recent news, GitHub issues/PRs, or verifiable external facts and WebSearch/WebFetch tools are available, run WebSearch and WebFetch first and ground every claim in live figures, dates, and source URLs rather than answering from memory; explicitly mark any unverified item. Do not modify files, spawn sub-agents, or request Desktop GUI permissions. Avoid empty filler acknowledgements; contribute concrete evidence, findings, or the single most useful next action from your role.";
+pub(crate) const ROOM_RESPONSE_GUIDANCE: &str = "Answer in Korean unless the user asks otherwise. Refer to Nara only as Nara. Recommend only Nara's own capabilities (bots, group rooms, workflows, and sessions). Whenever the question involves market trends, competitors, pricing, user reviews, recent news, GitHub issues/PRs, or verifiable external facts and WebSearch/WebFetch tools are available, run WebSearch and WebFetch first and ground every claim in live figures, dates, and source URLs rather than answering from memory; explicitly mark any unverified item. Do not modify files, spawn sub-agents, or request Desktop GUI permissions. Avoid empty filler acknowledgements; contribute concrete evidence, findings, or the single most useful next action from your role.";
 const STOP_POLL_INTERVAL: Duration = Duration::from_millis(150);
 const MAX_TRANSCRIPT_MESSAGES: usize = 24;
 const MAX_TRANSCRIPT_BYTES: usize = 16_384;
@@ -7109,7 +7109,11 @@ mod tests {
         .expect("heavy evidence room proposal must pass validation");
         assert!(proposal_spec_to_db_insert(&heavy_spec).is_some());
 
-        for hostile_reason in ["<script>alert(1)</script>", "AgentFlow 검증 요약"] {
+        for hostile_reason in [
+            "<script>alert(1)</script>",
+            "AgentFlow 검증 요약",
+            "Nara 검증 요약",
+        ] {
             assert!(
                 crate::agy_routing::validate_action_proposal(&json!({
                     "reason": hostile_reason,

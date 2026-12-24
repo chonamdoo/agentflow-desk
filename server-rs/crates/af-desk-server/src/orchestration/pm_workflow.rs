@@ -10,7 +10,7 @@ use crate::features::af_cli::compositions;
 const ROW_KIND: &str = "workflow";
 const PLAN_REFUSAL: &str = "`composition` is not supported in `plan_slices` yet: the approval card cannot show it. Omit it, or start one worker with `start_session`";
 const NEEDS_MANAGED: &str = "this workflow splits its work and runs only as a managed run (`--managed`, Linux); a PM start does not use managed runs";
-const KIT_TOO_OLD: &str = "this project's Agent Flow kit cannot run workflows made in the project (it needs `afdesk/5`); update the project engine in the start dialog first, or pick a built-in workflow";
+const KIT_TOO_OLD: &str = "this project's Nara kit cannot run workflows made in the project (it needs `afdesk/5`); update the project engine in the start dialog first, or pick a built-in workflow";
 
 #[derive(Debug, PartialEq, Eq)]
 enum Usable {

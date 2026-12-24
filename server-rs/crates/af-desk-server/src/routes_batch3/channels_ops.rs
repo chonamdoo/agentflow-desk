@@ -763,7 +763,7 @@ pub async fn handle_channel_connector_delivery(
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .unwrap_or("AgentFlow Desk test message");
+                .unwrap_or("Nara test message");
             let dry_run = match body.get("dryRun") {
                 None | Some(Value::Null) => true,
                 Some(Value::Bool(v)) => *v,

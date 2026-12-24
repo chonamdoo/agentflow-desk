@@ -70,7 +70,7 @@ Options:
   --migrations-dir <dir>         Migrations of the release to compare with <home>/agentflow.db (exit 78 when the database is newer)
   --mode-file <path>             Override host mode file path (default /run/afdesk/mode)
   --hostctl <path>               Override afdesk-hostctl binary path
-  --url <baseUrl>                Override local loopback AgentFlow server URL
+  --url <baseUrl>                Override local loopback Nara server URL
   --token-file <path>            Read local install token from file instead of <home>/install-token
   --lock-home <dir>              Override server lock directory (default AFDESK_LOCK_HOME or --home)
   --home <dir>                   Data directory
@@ -852,7 +852,7 @@ async fn host_status_command(home: &Path, parsed: &ParsedArgs, deps: &CliDeps) -
                 return CliOutput::err(
                     1,
                     format!(
-                        "Local AgentFlow server at {} is running but /api/host/status failed ({status_label}): {detail}",
+                        "Local Nara server at {} is running but /api/host/status failed ({status_label}): {detail}",
                         t.origin
                     ),
                 );
@@ -861,7 +861,7 @@ async fn host_status_command(home: &Path, parsed: &ParsedArgs, deps: &CliDeps) -
                 return CliOutput::err(
                     1,
                     format!(
-                        "Failed to reach local AgentFlow server at {}: {detail}",
+                        "Failed to reach local Nara server at {}: {detail}",
                         t.origin
                     ),
                 );
@@ -1618,7 +1618,7 @@ async fn session_issue_command(home: &Path, parsed: &ParsedArgs, deps: &CliDeps)
             return CliOutput::err(
                 1,
                 format!(
-                    "Local install token not found at \"{}\". Start or initialize the AgentFlow server first.",
+                    "Local install token not found at \"{}\". Start or initialize the Nara server first.",
                     path.display()
                 ),
             );
@@ -1653,7 +1653,7 @@ async fn session_issue_command(home: &Path, parsed: &ParsedArgs, deps: &CliDeps)
                 1,
                 scrub_secret(
                     &format!(
-                        "Failed to reach local AgentFlow server at {}: {detail}",
+                        "Failed to reach local Nara server at {}: {detail}",
                         target.origin
                     ),
                     Some(&install_token),
@@ -1674,7 +1674,7 @@ async fn session_issue_command(home: &Path, parsed: &ParsedArgs, deps: &CliDeps)
     let Some(issued) = parse_valid_device_issue_response(&reply.body) else {
         return CliOutput::err(
             1,
-            "Local AgentFlow server returned an invalid device issue response.",
+            "Local Nara server returned an invalid device issue response.",
         );
     };
 

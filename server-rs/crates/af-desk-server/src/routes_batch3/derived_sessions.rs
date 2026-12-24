@@ -288,7 +288,7 @@ pub(crate) async fn capture_git_checkpoint_for_turn(
     }
     .or(git_resolve_commit(&top, "HEAD").await);
 
-    let mut msg = format!("AgentFlow checkpoint {index}\n\nSession: {}\n", session.id);
+    let mut msg = format!("Nara checkpoint {index}\n\nSession: {}\n", session.id);
     if let Some(tid) = turn_id {
         msg.push_str(&format!("Turn: {tid}\n"));
     }
@@ -298,9 +298,9 @@ pub(crate) async fn capture_git_checkpoint_for_turn(
     }
     args.extend(["-F", "-"]);
     let envs = [
-        ("GIT_AUTHOR_NAME", "AgentFlow"),
+        ("GIT_AUTHOR_NAME", "Nara"),
         ("GIT_AUTHOR_EMAIL", "codeden@localhost"),
-        ("GIT_COMMITTER_NAME", "AgentFlow"),
+        ("GIT_COMMITTER_NAME", "Nara"),
         ("GIT_COMMITTER_EMAIL", "codeden@localhost"),
     ];
     let commit_out = run_isolated_git_env(&top, &args, &envs, Some(msg.as_bytes()))
@@ -690,11 +690,11 @@ fn build_derived_brief(p: DerivedBriefParams<'_>) -> String {
     let mut head_lines = vec![
         match kind {
             DerivedKind::Handoff => format!(
-                "You are taking over a coding task from another AgentFlow session, \"{}\" ({source_provider_name}{model_suffix}). You don't have its conversation: this brief is what it did.",
+                "You are taking over a coding task from another Nara session, \"{}\" ({source_provider_name}{model_suffix}). You don't have its conversation: this brief is what it did.",
                 one_line(title)
             ),
             DerivedKind::Review => format!(
-                "You are reviewing changes from another AgentFlow session, \"{}\" ({source_provider_name}{model_suffix}), with read-only permissions. You don't have its conversation: this brief is what it did.",
+                "You are reviewing changes from another Nara session, \"{}\" ({source_provider_name}{model_suffix}), with read-only permissions. You don't have its conversation: this brief is what it did.",
                 one_line(title)
             ),
         },

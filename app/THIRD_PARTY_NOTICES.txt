@@ -1,4 +1,4 @@
-AgentFlow Third-Party Notices
+Nara Third-Party Notices
 ==================================
 
 This distribution incorporates CodeDen (MIT), agentFlow (MIT), and open-source

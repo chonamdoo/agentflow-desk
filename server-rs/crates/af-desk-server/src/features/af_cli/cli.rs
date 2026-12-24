@@ -4778,7 +4778,7 @@ pub(crate) fn classify_project_add_refusal(
         )),
         Some("state_root_mismatch") => Some((
             "state_root_mismatch",
-            "Repository is registered under a different AgentFlow state root",
+            "Repository is registered under a different Nara state root",
             "af project add --rebind",
             Some("AGENT_FLOW_STATE_ROOT"),
             None,
@@ -4803,7 +4803,7 @@ pub(crate) fn classify_project_add_refusal(
             {
                 found = Some((
                     "state_root_mismatch",
-                    "Repository is registered under a different AgentFlow state root",
+                    "Repository is registered under a different Nara state root",
                     "af project add --rebind",
                     Some("AGENT_FLOW_STATE_ROOT"),
                     stderr_msg,

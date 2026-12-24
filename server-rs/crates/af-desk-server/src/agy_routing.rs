@@ -241,7 +241,7 @@ impl RoutingToolset {
             })],
             Self::Subagents { slot_count } => vec![json!({
                 "name": DELEGATE_SUBAGENTS_TOOL,
-                "description": "Ask AgentFlow to run up to three of the listed sub-agents in parallel. AgentFlow runs them after this turn ends and sends their results back in a new message.",
+                "description": "Ask Nara to run up to three of the listed sub-agents in parallel. Nara runs them after this turn ends and sends their results back in a new message.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -330,7 +330,7 @@ impl RoutingToolset {
         match call {
             RoutingCall::Boxing(_) => "Recorded. End the turn without further calls.".to_owned(),
             RoutingCall::Subagents(tasks) => format!(
-                "Accepted {} sub-agent task(s). End your turn now without further output; AgentFlow runs the sub-agents and sends you their results in a new message.",
+                "Accepted {} sub-agent task(s). End your turn now without further output; Nara runs the sub-agents and sends you their results in a new message.",
                 tasks.len()
             ),
             RoutingCall::Room(_) => {
@@ -394,7 +394,7 @@ fn room_route_tool_definition(spec: &RoomRouteSpec) -> Value {
     }
     json!({
         "name": ROOM_ROUTE_TOOL,
-        "description": "Tell AgentFlow how this group room continues after your reply.",
+        "description": "Tell Nara how this group room continues after your reply.",
         "inputSchema": schema,
         "outputSchema": {"type":"object","properties":{"message":{"type":"string"}},"required":["message"],"additionalProperties":false},
         "annotations": crate::mcp_contract::ToolAnnotations::local_write(false).to_json(),
@@ -1774,7 +1774,7 @@ impl RoutingShared {
             "capabilities": { "tools": { "listChanged": false } },
             "serverInfo": {
                 "name": ROUTING_SERVER_NAME,
-                "title": "AgentFlow Desk routing",
+                "title": "Nara routing",
                 "version": env!("CARGO_PKG_VERSION"),
             },
         })

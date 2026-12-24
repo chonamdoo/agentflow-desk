@@ -15,7 +15,7 @@ use crate::auth::with_csp_header;
 use crate::config::HostMode;
 use crate::routes_wave0::json_response_opts;
 
-const NOT_BUILT_HTML: &str = "<!doctype html><title>AgentFlow</title><p>The web UI is not built. Run <code>pnpm dev</code> or <code>pnpm build</code>.</p>";
+const NOT_BUILT_HTML: &str = "<!doctype html><title>Nara</title><p>The web UI is not built. Run <code>pnpm dev</code> or <code>pnpm build</code>.</p>";
 
 #[derive(Clone)]
 struct CachedIndex {
