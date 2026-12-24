@@ -232,6 +232,8 @@ export const enPages = {
   "inbox.routine.failed": "Couldn't start the routine",
   "inbox.caughtUpTitle": "You're all caught up",
   "inbox.caughtUpBody": "Questions, approvals, PRs ready for review and failed runs show up here.",
+  "inbox.botApprovalsSection": "Bot approvals · {count}",
+  "inbox.botDecisionDismiss": "Dismiss",
   "inbox.conflictsSection": "Conflicts · {count}",
   "inbox.recentlyResolved": "Recently resolved",
   "inbox.inspectorTitle": "Decision inspector",

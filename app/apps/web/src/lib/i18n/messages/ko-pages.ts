@@ -229,6 +229,8 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "inbox.routine.failed": "반복 작업을 시작하지 못했습니다",
   "inbox.caughtUpTitle": "확인이 필요한 항목이 없습니다",
   "inbox.caughtUpBody": "승인 요청이나 에이전트 알림이 도착하면 여기에 표시됩니다.",
+  "inbox.botApprovalsSection": "봇 승인 · {count}",
+  "inbox.botDecisionDismiss": "닫기",
   "inbox.conflictsSection": "충돌 · {count}",
   "inbox.recentlyResolved": "최근 해결됨",
   "inbox.inspectorTitle": "결정 검사기",
