@@ -1,8 +1,12 @@
-import type { Snapshot } from "@codeden/contracts";
+import type { InboxItem, Snapshot } from "@codeden/contracts";
 import { QueryClient } from "@tanstack/react-query";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { waitsForConfirmation } from "@/components/shell/sidebar/sidebar-bots";
 import { createHttpClient } from "@/lib/api/http-client";
 import { createMockClient } from "@/lib/api/mock";
+import { isBlockingKind } from "@/lib/attention/blocking";
+import { describeUpdates, notifiesFor } from "@/lib/attention/updates";
+import { groupInbox, inboxCounts, recentInboxItems, splitForDismiss } from "@/lib/inbox";
 import { snapshotKey } from "@/lib/queries";
 import { startRealtime } from "@/lib/realtime";
 import { inboxItem } from "./attention-fixtures";
@@ -85,5 +89,37 @@ describe("an inbox kind and notify this version does not know", () => {
     expect(ids(cached()?.inbox)).toEqual(expect.arrayContaining(["future-1", "known-after"]));
     expect(ids(cached()?.projects)).toEqual(ids(base.projects));
     expect(ids(cached()?.sessions)).toEqual(ids(base.sessions));
+  });
+
+  it("counts it once, never as a blocked agent, and toasts it with the needs-you setting", async () => {
+    const { base, cached } = await connect([fromNewerServer()]);
+    const items = cached()?.inbox ?? [];
+    const item = items.find((entry) => entry.id === "future-1") as InboxItem;
+    const before = inboxCounts(base.inbox, 0);
+    expect(inboxCounts(items, 0)).toEqual({
+      ...before,
+      all: before.all + 1,
+      reviews: before.reviews + 1,
+    });
+    expect(ids(groupInbox(items, "reviews").find((g) => g.id === "other")?.items)).toEqual([
+      "future-1",
+    ]);
+    expect(ids(recentInboxItems([{ ...item, status: "resolved" }], "reviews"))).toEqual([
+      "future-1",
+    ]);
+    expect(isBlockingKind(item)).toBe(false);
+    expect(waitsForConfirmation(item)).toBe(true);
+    expect(ids(splitForDismiss([item]).dismiss)).toEqual(["future-1"]);
+    const { notifications } = base.settings;
+    const withNeedsYou = (needs_you: boolean) => ({
+      ...notifications,
+      categories: { ...notifications.categories, needs_you },
+    });
+    expect(notifiesFor(item, withNeedsYou(true))).toBe(true);
+    expect(notifiesFor(item, withNeedsYou(false))).toBe(false);
+    expect(describeUpdates([item])).toMatchObject({
+      title: item.title,
+      target: { to: "/inbox", search: { item: "future-1" } },
+    });
   });
 });
