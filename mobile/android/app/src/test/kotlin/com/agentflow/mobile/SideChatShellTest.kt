@@ -260,6 +260,17 @@ class SideChatShellTest {
     }
 
     @Test
+    fun aViewOnlyPhoneSeesTheSideQuestionEntryLockedWithTheReason() {
+        launch(MobileScope.MOBILE_READONLY)
+        await("모집 기간을 넣었어요.")
+        composeRule.onNodeWithContentDescription("더 보기").performClick()
+        composeRule.onNodeWithText("하던 일은 두고 잠깐 물어보기")
+            .assertIsNotEnabled()
+            .assertTextContains("보기만 권한에서는 메시지를 보낼 수 없습니다.")
+        assertTrue(writes.none { it.first.startsWith("/api/sessions/") })
+    }
+
+    @Test
     fun aRefusedQuestionStaysInTheInputWithTheReason() {
         refusal = MockResponse().setResponseCode(409).setBody("""{"error":{"code":"session_archived","message":"Cannot start a side chat on an archived session"}}""")
         launch()
