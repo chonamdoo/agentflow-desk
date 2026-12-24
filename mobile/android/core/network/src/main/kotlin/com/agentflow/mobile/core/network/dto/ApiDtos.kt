@@ -96,8 +96,11 @@ data class BotsStatusDto(
     val estop: Boolean = false,
     val estopEpoch: Int = 0,
     val policyEpoch: Int = 1,
-    val guaranteeGrade: String = "D · seatbelt",
-)
+    @SerialName("guaranteeGrade")
+    val rawGuaranteeGrade: JsonElement? = null,
+) {
+    val guaranteeGrade: String? get() = (rawGuaranteeGrade as? JsonPrimitive)?.takeIf { it.isString }?.content
+}
 
 @Serializable
 data class ApprovalAmountDto(
@@ -460,9 +463,25 @@ data class AfProjectStateDto(
 )
 
 @Serializable
+data class AfAttachBlockedDto(
+    val project: String? = null,
+    val card: String? = null,
+    val run: String? = null,
+    val code: String? = null,
+    val until: String? = null,
+    val count: Int? = null,
+)
+
+@Serializable
+data class AfAttachDto(
+    val blocked: List<AfAttachBlockedDto> = emptyList(),
+)
+
+@Serializable
 data class AfStateDto(
     val projects: List<AfProjectStateDto> = emptyList(),
     val runs: List<AfRunDto> = emptyList(),
+    val attach: AfAttachDto? = null,
 )
 
 @Serializable
@@ -569,6 +588,14 @@ data class CapabilitiesSnapshotDto(
 )
 
 @Serializable
+data class ProviderDescriptorDto(
+    val id: String = "",
+    val displayName: String = "",
+    val aliases: List<String> = emptyList(),
+    val loginCommand: String? = null,
+)
+
+@Serializable
 data class SnapshotResponseDto(
     val seq: Long = 0L,
     val serverVersion: String = "",
@@ -581,6 +608,7 @@ data class SnapshotResponseDto(
     val af: AfStateDto? = null,
     val hostMode: String? = null,
     val capabilities: CapabilitiesSnapshotDto? = null,
+    val providers: List<ProviderDescriptorDto> = emptyList(),
 )
 
 @Serializable

@@ -191,12 +191,109 @@ async fn release_ended_starts(
             })
         });
         if !is_live {
-            rt.fair
-                .with_scheduler(|scheduler| scheduler.release_reservation(&start.request_id));
-            released = true;
+            released |= rt.fair.with_scheduler(|scheduler| {
+                scheduler.release_ended_start(&start.project_id, &start.request_id)
+            });
         }
     }
     released
+}
+
+async fn tracked_slice_runs(
+    rt: &OrchestrationRuntime,
+    db: &Arc<DeskDb>,
+    project_id: &str,
+) -> BTreeMap<String, BTreeMap<String, String>> {
+    let tracked: Vec<String> = rt.fleet.with_projector(|projector| {
+        projector.register_project(project_id.to_string(), Instant::now());
+        projector.projects().keys().cloned().collect()
+    });
+    let mut submitted = BTreeMap::new();
+    for project_id in tracked {
+        let lookup = project_id.clone();
+        if let Ok(slices) = run_db(db, move |db| db.list_pm_swarm_slices(&lookup)).await {
+            submitted.insert(project_id, submitted_slice_runs(&slices));
+        }
+    }
+    submitted
+}
+
+async fn admit_slice_start(
+    rt: &OrchestrationRuntime,
+    db: &Arc<DeskDb>,
+    data_dir: &Path,
+    project_id: &str,
+    start: &QueuedAdmission,
+) -> (AdmissionVerdict, Option<StartPermit>) {
+    let reserve = |submitted: &BTreeMap<String, BTreeMap<String, String>>| {
+        reserve_pm_start(rt, project_id, start, || {
+            capacity_snapshots_from_fleet(rt, submitted)
+        })
+    };
+    let first = reserve(&tracked_slice_runs(rt, db, project_id).await);
+    if !is_host_wide_full(&first.0) {
+        return first;
+    }
+    let timeout = rt.fleet.with_projector(|p| p.config().project_timeout);
+    let fetcher = AfBoardFetcher::new(Arc::clone(db), data_dir.to_path_buf(), timeout);
+    if !release_ended_starts(rt, &fetcher, timeout).await {
+        return first;
+    }
+    reserve(&tracked_slice_runs(rt, db, project_id).await)
+}
+
+/// Slot of a PM slice whose queued `af start` is being called again.
+pub struct QueuedSliceSlot {
+    rt: OrchestrationRuntime,
+    project_id: String,
+    request_id: String,
+    _permit: Option<StartPermit>,
+}
+
+impl QueuedSliceSlot {
+    /// Records that the call of `af start` returned, whatever its answer was.
+    pub fn close_call(&self) {
+        self.rt.fair.with_scheduler(|scheduler| {
+            scheduler.close_start_call(&self.project_id, &self.request_id);
+        });
+    }
+
+    /// Keeps the slot after the start ended, until the board shows its run or shows that no such run is live.
+    pub fn settle(&self, run_id: Option<&str>) {
+        self.rt.fair.with_scheduler(|scheduler| {
+            scheduler.settle_start(&self.project_id, &self.request_id, run_id);
+        });
+    }
+}
+
+/// Admits a queued PM slice under the same caps as its first start; `None` means that it has to wait for a slot.
+pub async fn admit_queued_slice(
+    rt: &OrchestrationRuntime,
+    db: &Arc<DeskDb>,
+    data_dir: &Path,
+    slice: &PmSwarmSlice,
+) -> Option<QueuedSliceSlot> {
+    let start = QueuedAdmission {
+        request_id: slice.request_id.clone(),
+        provider: slice.pinned_provider.clone(),
+    };
+    let (verdict, permit) = admit_slice_start(rt, db, data_dir, &slice.project_id, &start).await;
+    if !verdict.is_allowed() {
+        return None;
+    }
+    rt.fair.with_scheduler(|scheduler| {
+        scheduler.open_start_call(
+            &slice.project_id,
+            &slice.request_id,
+            af_request_id_for_slice(slice),
+        );
+    });
+    Some(QueuedSliceSlot {
+        rt: rt.clone(),
+        project_id: slice.project_id.clone(),
+        request_id: start.request_id,
+        _permit: permit,
+    })
 }
 
 fn deny_reason_text(reason: &GateDenyReason) -> String {
@@ -2152,13 +2249,18 @@ impl DeskPmBackend {
         });
         let rt = self.state.orchestration();
         rt.fair.with_scheduler(|scheduler| {
-            scheduler.link_start(&slice.request_id, af_request_id_for_slice(slice));
+            scheduler.open_start_call(
+                &slice.project_id,
+                &slice.request_id,
+                af_request_id_for_slice(slice),
+            );
         });
         let settle = |run_id: Option<&str>| {
-            rt.fair
-                .with_scheduler(|scheduler| scheduler.settle_start(&slice.request_id, run_id));
+            rt.fair.with_scheduler(|scheduler| {
+                scheduler.settle_start(&slice.project_id, &slice.request_id, run_id);
+            });
         };
-        let out = invoke_af_with_options(AfInvokeOptions {
+        let result = invoke_af_with_options(AfInvokeOptions {
             home_dir: &self.data_dir,
             cwd: &cwd,
             argv: &argv,
@@ -2169,8 +2271,11 @@ impl DeskPmBackend {
             state_root_override: None,
             publish_credential: None,
         })
-        .await
-        .map_err(|err| PmToolError::new(err.code, err.message))?;
+        .await;
+        rt.fair.with_scheduler(|scheduler| {
+            scheduler.close_start_call(&slice.project_id, &slice.request_id);
+        });
+        let out = result.map_err(|err| PmToolError::new(err.code, err.message))?;
         if out.timed_out {
             settle(None);
             return Err(PmToolError::new(
@@ -2201,28 +2306,6 @@ impl DeskPmBackend {
         Ok(PmStartedRun {
             run_id: meta.af_run_id,
         })
-    }
-
-    async fn tracked_slice_runs(
-        &self,
-        project_id: &str,
-    ) -> BTreeMap<String, BTreeMap<String, String>> {
-        let tracked: Vec<String> = self
-            .state
-            .orchestration()
-            .fleet
-            .with_projector(|projector| {
-                projector.register_project(project_id.to_string(), Instant::now());
-                projector.projects().keys().cloned().collect()
-            });
-        let mut submitted = BTreeMap::new();
-        for project_id in tracked {
-            let lookup = project_id.clone();
-            if let Ok(slices) = run_db(&self.db, move |db| db.list_pm_swarm_slices(&lookup)).await {
-                submitted.insert(project_id, submitted_slice_runs(&slices));
-            }
-        }
-        submitted
     }
 
     async fn deliver_message(&self, message: PmMessage) -> Result<PmMessageReceipt, PmToolError> {
@@ -2392,7 +2475,7 @@ impl PmMcpBackend for DeskPmBackend {
     fn admit(&self, request: PmAdmission) -> BoxBackendFuture<'_, PmAdmissionVerdict> {
         Box::pin(async move {
             let rt = self.state.orchestration();
-            let submitted = self.tracked_slice_runs(&request.project_id).await;
+            let submitted = tracked_slice_runs(rt, &self.db, &request.project_id).await;
             let snapshots = capacity_snapshots_from_fleet(rt, &submitted);
             admission_to_pm(admit_pm_slice(
                 rt,
@@ -2408,27 +2491,18 @@ impl PmMcpBackend for DeskPmBackend {
         request: PmAdmission,
     ) -> BoxBackendFuture<'_, (PmAdmissionVerdict, Option<StartPermit>)> {
         Box::pin(async move {
-            let rt = self.state.orchestration();
-            let mut submitted = self.tracked_slice_runs(&request.project_id).await;
             let start = QueuedAdmission {
                 request_id: request.request_id,
                 provider: request.provider,
             };
-            let reserve = |submitted: &BTreeMap<String, BTreeMap<String, String>>| {
-                reserve_pm_start(rt, &request.project_id, &start, || {
-                    capacity_snapshots_from_fleet(rt, submitted)
-                })
-            };
-            let (mut verdict, mut permit) = reserve(&submitted);
-            if is_host_wide_full(&verdict) {
-                let timeout = rt.fleet.with_projector(|p| p.config().project_timeout);
-                let fetcher =
-                    AfBoardFetcher::new(Arc::clone(&self.db), self.data_dir.clone(), timeout);
-                if release_ended_starts(rt, &fetcher, timeout).await {
-                    submitted = self.tracked_slice_runs(&request.project_id).await;
-                    (verdict, permit) = reserve(&submitted);
-                }
-            }
+            let (verdict, permit) = admit_slice_start(
+                self.state.orchestration(),
+                &self.db,
+                &self.data_dir,
+                &request.project_id,
+                &start,
+            )
+            .await;
             (admission_to_pm(verdict), permit)
         })
     }
@@ -3132,7 +3206,7 @@ mod tests {
     fn ended_start(rt: &OrchestrationRuntime) {
         let (_, permit) = start(rt, "p1", "q1", OTHER);
         rt.fair
-            .with_scheduler(|scheduler| scheduler.settle_start("q1", Some("r-1")));
+            .with_scheduler(|scheduler| scheduler.settle_start("p1", "q1", Some("r-1")));
         drop(permit);
     }
 
@@ -3288,6 +3362,116 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn start_dropped_during_its_call_holds_the_slot_until_the_board_answers() {
+        for provider in every_provider() {
+            for (read, blocked) in [
+                (board("p1", &[("r-1", "af-request")]), true),
+                (board("p1", &[]), false),
+            ] {
+                let rt = capped_runtime(1, 0, 0);
+                let (_, permit) = start(&rt, "p1", "q1", &provider);
+                rt.fair
+                    .with_scheduler(|s| s.open_start_call("p1", "q1", "af-request"));
+                drop(permit);
+                assert!(!start(&rt, "p2", "q2", &provider).0.is_allowed());
+                let fetcher = FixedBoard(Some(read));
+                release_ended_starts(&rt, &fetcher, Duration::from_secs(1)).await;
+                assert_eq!(start(&rt, "p2", "q2", &provider).0.is_allowed(), !blocked);
+            }
+
+            let rt = capped_runtime(1, 0, 0);
+            let (_, permit) = start(&rt, "p1", "q1", &provider);
+            rt.fair.with_scheduler(|s| {
+                s.open_start_call("p1", "q1", "af-request");
+                s.close_start_call("p1", "q1");
+            });
+            drop(permit);
+            assert!(start(&rt, "p2", "q2", &provider).0.is_allowed());
+        }
+    }
+
+    #[tokio::test]
+    async fn start_called_again_after_a_dropped_call_keeps_its_slot_while_it_runs() {
+        for provider in every_provider() {
+            let rt = capped_runtime(1, 0, 0);
+            let (_, dropped) = start(&rt, "p1", "q1", &provider);
+            rt.fair
+                .with_scheduler(|s| s.open_start_call("p1", "q1", "af-request"));
+            drop(dropped);
+
+            let (again, running) = start(&rt, "p1", "q1", &provider);
+            assert!(again.is_allowed());
+            let empty = FixedBoard(Some(board("p1", &[])));
+            assert!(!release_ended_starts(&rt, &empty, Duration::from_secs(1)).await);
+            assert!(
+                !rt.fair
+                    .with_scheduler(|s| s.release_ended_start("p1", "q1"))
+            );
+            assert!(!start(&rt, "p2", "q2", &provider).0.is_allowed());
+
+            drop(running);
+            assert!(release_ended_starts(&rt, &empty, Duration::from_secs(1)).await);
+            assert!(start(&rt, "p2", "q2", &provider).0.is_allowed());
+        }
+    }
+
+    #[test]
+    fn same_request_id_in_two_projects_takes_two_slots() {
+        for provider in every_provider() {
+            let rt = capped_runtime(1, 0, 0);
+            let (first, permit) = start(&rt, "p1", "same", &provider);
+            assert!(first.is_allowed());
+            assert!(!start(&rt, "p2", "same", &provider).0.is_allowed());
+            drop(permit);
+            assert!(start(&rt, "p2", "same", &provider).0.is_allowed());
+
+            let rt = capped_runtime(2, 0, 0);
+            let (_, first) = start(&rt, "p1", "same", &provider);
+            let (_, second) = start(&rt, "p2", "same", &provider);
+            assert!(!start(&rt, "p2", "other", &provider).0.is_allowed());
+            drop(first);
+            assert!(start(&rt, "p2", "other", &provider).0.is_allowed());
+            drop(second);
+
+            let rt = capped_runtime(3, 0, 0);
+            poll(&rt, "p1", &[("r-1", "same")]);
+            let (_, _held) = start(&rt, "p2", "same", &provider);
+            let boards = capacity_snapshots_from_fleet(&rt, &BTreeMap::new());
+            let summary = rt.fair.with_scheduler(|s| s.summarize(&boards));
+            assert_eq!((summary.active_reservations, summary.global_usage), (1, 2));
+        }
+    }
+
+    #[tokio::test]
+    async fn queued_slice_passes_the_same_caps_as_a_first_start() {
+        for provider in every_provider() {
+            for (global, per_provider) in [(1, 0), (0, 1)] {
+                let rt = capped_runtime(global, per_provider, 0);
+                let db = Arc::new(DeskDb::open_in_memory(None).expect("db"));
+                let mut slice = approved_plan_slice("queued");
+                slice.project_id = "p1".to_string();
+                slice.pinned_provider.clone_from(&provider);
+                let admit = || admit_queued_slice(&rt, &db, Path::new("/nonexistent"), &slice);
+
+                let (_, other) = start(&rt, "p2", "q2", &provider);
+                assert!(admit().await.is_none());
+                drop(other);
+
+                let slot = admit().await.expect("a slot is free");
+                assert!(!start(&rt, "p2", "q2", &provider).0.is_allowed());
+                slot.close_call();
+                drop(slot);
+                assert!(start(&rt, "p2", "q2", &provider).0.is_allowed());
+
+                let slot = admit().await.expect("the slot came back");
+                slot.settle(Some("r-queued"));
+                drop(slot);
+                assert!(!start(&rt, "p2", "q2", &provider).0.is_allowed());
+            }
+        }
+    }
+
     #[test]
     fn ended_start_shown_on_the_board_follows_the_board_from_then_on() {
         let rt = capped_runtime(1, 0, 0);
@@ -3304,7 +3488,7 @@ mod tests {
             let rt = capped_runtime(2, 1, 0);
             let (_, permit) = start(&rt, "p1", "q1", &provider);
             rt.fair
-                .with_scheduler(|scheduler| scheduler.settle_start("q1", None));
+                .with_scheduler(|scheduler| scheduler.settle_start("p1", "q1", None));
             drop(permit);
             poll(&rt, "p1", &[("r-1", "q1")]);
             for _ in 0..2 {
@@ -3328,7 +3512,7 @@ mod tests {
         let rt = capped_runtime(2, 0, 0);
         let (_, _permit) = start(&rt, "p1", "q1", OTHER);
         rt.fair
-            .with_scheduler(|scheduler| scheduler.link_start("q1", "af-request"));
+            .with_scheduler(|scheduler| scheduler.open_start_call("p1", "q1", "af-request"));
         poll(&rt, "p1", &[("r-1", "af-request")]);
         assert!(start(&rt, "p2", "q2", OTHER).0.is_allowed());
 

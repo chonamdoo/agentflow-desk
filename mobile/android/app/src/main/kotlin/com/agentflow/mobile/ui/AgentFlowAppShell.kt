@@ -39,6 +39,7 @@ import com.agentflow.mobile.core.model.BoardProjection
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.NotificationFilter
 import com.agentflow.mobile.core.model.NotificationProjection
+import com.agentflow.mobile.core.model.ProviderDirectory
 import com.agentflow.mobile.core.model.QaPlatform
 import com.agentflow.mobile.core.model.QaResumeAnchor
 import com.agentflow.mobile.domain.mvi.ConnectionUiEffect
@@ -87,7 +88,6 @@ import com.agentflow.mobile.ui.screens.RoomThreadScreen
 import com.agentflow.mobile.ui.screens.SchedulesScreen
 import com.agentflow.mobile.ui.screens.ScopeScreen
 import com.agentflow.mobile.ui.screens.SettingsScreen
-import com.agentflow.mobile.ui.screens.StopHandoffScreen
 import com.agentflow.mobile.ui.screens.ThreadsScreen
 import com.agentflow.mobile.ui.screens.TranscriptSearchScreen
 import com.agentflow.mobile.ui.screens.UsageScreen
@@ -559,6 +559,7 @@ fun AgentFlowAppShell(
                     }
                 },
                 com.agentflow.mobile.ui.components.LocalComposerDirectory provides composerDirectorySource,
+                com.agentflow.mobile.ui.components.LocalProviderDirectory provides (snapshot?.providers ?: ProviderDirectory()),
             ) {
             NavDisplay(
                 backStack = backStack,
@@ -1431,6 +1432,9 @@ fun AgentFlowAppShell(
                                     onRefresh = botParityViewModel::refreshAll,
                                     onOpenPage = botParityViewModel::openPageBundle,
                                     onClosePage = botParityViewModel::closePageBundle,
+                                    onPageExpired = botParityViewModel::expireOpenPage,
+                                    onRecheckPage = botParityViewModel::recheckOpenPage,
+                                    onPageVisible = botParityViewModel::pageVisible,
                                     onRevokePage = botParityViewModel::revokePage,
                                     onConfirmDashboard = { sha -> botParityViewModel.confirmDashboard(sha) },
                                     onEditMemoryDraft = botParityViewModel::editMemoryDraft,
@@ -1602,13 +1606,6 @@ fun AgentFlowAppShell(
                         },
                     )
                 }
-                entry<AppDestination.StopHandoff> { key ->
-                    StopHandoffScreen(
-                        runId = key.runId,
-                        exitCode = key.exitCode,
-                        onBack = ::pop,
-                    )
-                }
                 entry<AppDestination.AppUpdates> {
                     AppReleaseUpdateScreen(
                         state = appReleaseUpdateState,
@@ -1661,6 +1658,7 @@ fun AgentFlowAppShell(
             activeFailoverToast?.let { toastEvent ->
                 FailoverToastBanner(
                     event = toastEvent,
+                    providers = snapshot?.providers ?: ProviderDirectory(),
                     onOpenSettings = {
                         settingsViewModel.dismissFailoverToast()
                         push(AppDestination.Settings())
@@ -1677,6 +1675,7 @@ fun AgentFlowAppShell(
     activeLimitNotice?.let { limitNotice ->
         LimitNoticeDialog(
             notice = limitNotice,
+            providers = snapshot?.providers ?: ProviderDirectory(),
             onOpenSettings = {
                 settingsViewModel.dismissLimitNotice()
                 push(AppDestination.Settings())
