@@ -281,13 +281,16 @@ pub fn check_client_message_idempotency(
         crate::approved_recall::parse_exclude_memory_ids(existing.get("excludeMemoryIds"))?;
     let incoming_excludes =
         crate::approved_recall::parse_exclude_memory_ids(incoming_payload.get("excludeMemoryIds"))?;
+    let existing_material = crate::material_refs::MaterialRef::from_payload(&existing)?;
+    let incoming_material = crate::material_refs::MaterialRef::from_payload(incoming_payload)?;
     if existing_text != incoming_text
         || existing_quotes != incoming_quotes
         || existing_excludes != incoming_excludes
+        || existing_material != incoming_material
     {
         return Err(DbError::Conflict {
             code: ERR_IDEMPOTENCY_KEY_CONFLICT,
-            message: "clientMessageId was already used with different text, quote references, or memory exclusions."
+            message: "clientMessageId was already used with different text, quote references, memory exclusions, or project material."
                 .to_string(),
         });
     }

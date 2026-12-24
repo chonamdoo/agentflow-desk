@@ -1581,6 +1581,23 @@ fn seed_d2_recovery_rows(db_path: &Path, bot_id: &str, old_ts: i64) {
     .expect("insert bot_mcp_task");
 }
 
+type RestoredRoomRow = (
+    String,
+    i64,
+    Option<String>,
+    Option<i64>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    String,
+    i64,
+    String,
+);
+
 #[test]
 fn adopt_sanitizes_and_verifies_d2_tables_zero_replay_and_atomic_rollback() {
     let old_ts = 1_700_000_000_000i64;
@@ -1619,22 +1636,7 @@ fn adopt_sanitizes_and_verifies_d2_tables_zero_replay_and_atomic_rollback() {
         pending_pipeline_targets_json,
         pending_pipeline_index,
         ingress_queue_json,
-    ): (
-        String,
-        i64,
-        Option<String>,
-        Option<i64>,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        String,
-        i64,
-        String,
-    ) = verify
+    ): RestoredRoomRow = verify
         .query_row(
             "SELECT state, policy_epoch, turn_owner, turn_deadline, active_chain_id,
                     active_turn_body, active_turn_envelope_xml, pending_bot_id,

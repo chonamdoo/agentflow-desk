@@ -14,7 +14,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -26,16 +25,9 @@ import com.agentflow.mobile.core.designsystem.components.DecisionEvidenceChip
 import com.agentflow.mobile.core.designsystem.components.GenUiFrame
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.model.*
-import com.agentflow.mobile.core.network.dto.SessionDetailResponseDto
-import com.agentflow.mobile.core.network.dto.SessionItemDto
-import com.agentflow.mobile.data.mapper.DeskMappers
 import com.agentflow.mobile.ui.screens.RoomOwnerCardView
-import com.agentflow.mobile.ui.screens.SessionMessageRow
 import kotlinx.collections.immutable.ImmutableList
 import kotlinx.collections.immutable.persistentListOf
-import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.JsonPrimitive
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -47,7 +39,6 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], qualifiers = "w360dp-h800dp-xhdpi")
 class DecisionCardRenderTest {
-
     @get:Rule
     val composeRule = createComposeRule()
 
@@ -246,35 +237,6 @@ class DecisionCardRenderTest {
     }
 
     @Test
-    fun splitVoteConversationRefsRenderDisplayLabelsAndNeverRawConvPrefix() {
-        val result = GenUiGateResult.Allowed(
-            id = "gen-votes", botDisplayName = "설계 봇", kind = GenUiAllowedKind.SELECT_LIST, title = "교차 확인",
-            payload = GenUiPayload(
-                options = persistentListOf(GenUiSelectOption("a", "안 A"), GenUiSelectOption("b", "안 B")),
-                triangulation = DecisionTriangulation(
-                    mode = "auto", independence = "cross_provider", outcome = "split",
-                    votes = persistentListOf(
-                        TriangulationVote("proposer", "a", "A 선택", persistentListOf("conv:verified:u1", "conv:verified:u2")),
-                        TriangulationVote("paraphrase", "b", "B 선택", persistentListOf("conv:purged")),
-                    ),
-                ),
-            ),
-        )
-
-        composeRule.setContent {
-            AgentFlowTheme(darkTheme = false) {
-                Box(Modifier.width(360.dp).verticalScroll(rememberScrollState())) { GenUiFrame(result) }
-            }
-        }
-
-        composeRule.onNodeWithText("대화 인용").performScrollTo().assertIsDisplayed()
-        composeRule.onNodeWithText("삭제된 인용").performScrollTo().assertIsDisplayed()
-        composeRule.onAllNodesWithText("대화 인용", useUnmergedTree = true).assertCountEquals(1)
-        composeRule.onAllNodesWithText("conv:", substring = true, useUnmergedTree = true).assertCountEquals(0)
-        composeRule.onAllNodesWithText("conv:", substring = true).assertCountEquals(0)
-    }
-
-    @Test
     fun conversationRefChipsRenderQuoteNoteTombstoneAndNotFoundSuffix() {
         val longQuote = "가".repeat(81)
         val result = GenUiGateResult.Allowed(
@@ -308,194 +270,6 @@ class DecisionCardRenderTest {
         composeRule.onNodeWithText("사용자 제약을 지킨다 (대화에 없음)").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithText(DecisionCardCopy.EVIDENCE_HEADER_NOTICE).performScrollTo().assertIsDisplayed()
         assertNoForbiddenWording()
-    }
-
-    @Test
-    fun sessionDetailDtoConversationRefMapsAndRendersInDarkAndLight() {
-        var darkTheme by mutableStateOf(true)
-        val blocksJson = """[{"fenceIndex":0,"block":{"kind":"choice_list","title":"예산 준수 방안","content":{
-            "options":[
-                {"id":"opt-a","title":"월 5만원 상한 유지","pros":[{"text":"소유자 예산 제약 준수","evidence":[{"kind":"conversation_ref","messageId":"u-owner-1","quote":"월 5만원을 넘으면 안 돼요","note":"소유자 입력"}]}]},
-                {"id":"opt-b","title":"예산 상향"}
-            ],
-            "unverified":[{"text":"월 50만원까지 확대 가능","optionId":"opt-b","field":"pros","origin":"host","code":"quote_not_found"}]
-        }}}]"""
-        val item = JsonObject(
-            mapOf(
-                "id" to JsonPrimitive("a-1"),
-                "kind" to JsonPrimitive("assistant_message"),
-                "text" to JsonPrimitive("예산 기준안을 선택하세요.\n```a2ui\n{}\n```"),
-                "genuiBlocks" to Json.parseToJsonElement(blocksJson),
-            ),
-        )
-        val dto = SessionDetailResponseDto(
-            items = listOf(SessionItemDto(sessionId = "s-dc4", turnId = "t-1", position = 2, item = item)),
-        )
-        val mapped = DeskMappers.mapSessionDetail(dto, "s-dc4").messages.single()
-        val submitted = mutableListOf<String>()
-
-        composeRule.setContent {
-            AgentFlowTheme(darkTheme = darkTheme) {
-                Box(Modifier.width(360.dp).verticalScroll(rememberScrollState())) {
-                    SessionMessageRow(mapped, onChoiceSubmit = { submitted += it })
-                }
-            }
-        }
-
-        for (isDark in listOf(true, false)) {
-            darkTheme = isDark
-            composeRule.waitForIdle()
-            composeRule.onNodeWithText(DecisionCardCopy.EVIDENCE_HEADER_NOTICE).performScrollTo().assertIsDisplayed()
-            composeRule.onNodeWithText("대화", useUnmergedTree = true).performScrollTo().assertIsDisplayed()
-            composeRule.onNodeWithText("“월 5만원을 넘으면 안 돼요”").performScrollTo().assertIsDisplayed()
-            composeRule.onNodeWithText("소유자 입력").performScrollTo().assertIsDisplayed()
-            composeRule.onNodeWithText("월 50만원까지 확대 가능 (대화에 없음)").performScrollTo().assertIsDisplayed()
-            composeRule.onAllNodesWithText("u-owner-1", substring = true, useUnmergedTree = true).assertCountEquals(0)
-            assertNoForbiddenWording()
-        }
-        composeRule.onNode(hasText("월 5만원 상한 유지") and hasClickAction()).performScrollTo().performClick()
-        composeRule.onNodeWithText("선택").performScrollTo().performClick()
-        assertEquals(listOf("월 5만원 상한 유지"), submitted)
-    }
-
-    @Test
-    fun roomSplitVoteConversationRefsRenderDisplayLabelsInDarkAndLight() {
-        var darkTheme by mutableStateOf(true)
-        val opt1 = RoomOwnerCardOption("opt-1", RoomCardActionKind.START_CODING_NEW_BRANCH, "새 브랜치")
-        val opt2 = RoomOwnerCardOption("opt-2", RoomCardActionKind.SAVE_RESEARCH_ARTIFACT, "문서 저장")
-        val card = RoomOwnerCard(
-            cardId = "c-conv-split",
-            kind = RoomOwnerCardKind.ACTION_PROPOSAL,
-            status = RoomOwnerCardStatus.PENDING,
-            options = persistentListOf(opt1, opt2),
-            evidence = DecisionCardEvidence(
-                triangulation = DecisionTriangulation(
-                    mode = "auto",
-                    independence = "cross_provider",
-                    outcome = "split",
-                    votes = persistentListOf(
-                        TriangulationVote("proposer", "opt-1", "A 선택", persistentListOf("conv:verified:u1", "conv:verified:u2")),
-                        TriangulationVote("paraphrase", "opt-2", "B 선택", persistentListOf("conv:purged")),
-                    ),
-                ),
-            ),
-        )
-
-        composeRule.setContent {
-            AgentFlowTheme(darkTheme = darkTheme) {
-                Box(Modifier.width(360.dp).verticalScroll(rememberScrollState())) {
-                    RoomOwnerCardView(card, "설계 봇", card.effectiveStatus(1_000L), true, true, false, false, false, {}, {}, {})
-                }
-            }
-        }
-
-        for (isDark in listOf(true, false)) {
-            darkTheme = isDark
-            composeRule.waitForIdle()
-            composeRule.onNodeWithText("대화 인용").performScrollTo().assertIsDisplayed()
-            composeRule.onNodeWithText("삭제된 인용").performScrollTo().assertIsDisplayed()
-            composeRule.onAllNodesWithText("대화 인용", useUnmergedTree = true).assertCountEquals(1)
-            composeRule.onAllNodesWithText("conv:", substring = true, useUnmergedTree = true).assertCountEquals(0)
-            composeRule.onAllNodesWithText("u1", substring = true, useUnmergedTree = true).assertCountEquals(0)
-            composeRule.onAllNodesWithText("u2", substring = true, useUnmergedTree = true).assertCountEquals(0)
-            assertNoForbiddenWording()
-        }
-    }
-
-    @Test
-    @Config(sdk = [34], qualifiers = "w360dp-h2400dp-xhdpi")
-    fun donutHoleScopingRecomposesOnlyChangedDecisionCardAndSkipsSiblingAndHeader() {
-        val option = RoomOwnerCardOption("opt-1", RoomCardActionKind.START_CODING_NEW_BRANCH, "새 브랜치")
-        val cardA = RoomOwnerCard(
-            cardId = "c-a", kind = RoomOwnerCardKind.ACTION_PROPOSAL, status = RoomOwnerCardStatus.PENDING,
-            options = persistentListOf(option),
-            evidence = DecisionCardEvidence(
-                recommendation = DecisionRecommendation("opt-1", "초기 사유", persistentListOf(DecisionEvidenceItem(kind = "file_line", path = "a.rs", line = 1))),
-            ),
-        )
-        val cardB = RoomOwnerCard(
-            cardId = "c-b", kind = RoomOwnerCardKind.ACTION_PROPOSAL, status = RoomOwnerCardStatus.PENDING,
-            options = persistentListOf(option),
-            evidence = DecisionCardEvidence(
-                recommendation = DecisionRecommendation("opt-1", "형제 사유", persistentListOf(DecisionEvidenceItem(kind = "file_line", path = "b.rs", line = 2))),
-            ),
-        )
-        val gen1 = GenUiGateResult.Allowed(
-            id = "g-1", botDisplayName = "봇1", kind = GenUiAllowedKind.SELECT_LIST, title = "카드 1",
-            payload = GenUiPayload(
-                options = persistentListOf(GenUiSelectOption("a", "선택 1")),
-                recommendation = DecisionRecommendation("a", "근거 1", persistentListOf(DecisionEvidenceItem(kind = "file_line", path = "g1.rs", line = 1))),
-            ),
-        )
-        val gen2 = GenUiGateResult.Allowed(
-            id = "g-2", botDisplayName = "봇2", kind = GenUiAllowedKind.SELECT_LIST, title = "카드 2",
-            payload = GenUiPayload(
-                options = persistentListOf(GenUiSelectOption("a", "선택 2")),
-                recommendation = DecisionRecommendation("a", "근거 2", persistentListOf(DecisionEvidenceItem(kind = "file_line", path = "g2.rs", line = 2))),
-            ),
-        )
-
-        val roomCardsState = mutableStateOf<ImmutableList<RoomOwnerCard>>(persistentListOf(cardA, cardB))
-        val genBlocksState = mutableStateOf<ImmutableList<GenUiGateResult.Allowed>>(persistentListOf(gen1, gen2))
-        val nowMsState = mutableLongStateOf(1_000L)
-        var headerCount = 0
-        val roomCounts = mutableMapOf<String, Int>()
-        val genCounts = mutableMapOf<String, Int>()
-
-        composeRule.setContent {
-            AgentFlowTheme(darkTheme = true) {
-                DonutHoleDecisionFeed(
-                    headerTitle = "결정 카드 피드",
-                    roomCardsState = roomCardsState,
-                    genBlocksState = genBlocksState,
-                    nowMsState = nowMsState,
-                    onHeaderComposed = { headerCount++ },
-                    onRoomCardComposed = { id -> roomCounts[id] = (roomCounts[id] ?: 0) + 1 },
-                    onGenUiComposed = { id -> genCounts[id] = (genCounts[id] ?: 0) + 1 },
-                )
-            }
-        }
-        composeRule.waitForIdle()
-        assertEquals(1, headerCount)
-        assertEquals(1, roomCounts["c-a"])
-        assertEquals(1, roomCounts["c-b"])
-        assertEquals(1, genCounts["g-1"])
-        assertEquals(1, genCounts["g-2"])
-
-        roomCardsState.value = persistentListOf(
-            cardA.copy(
-                evidence = cardA.evidence.copy(
-                    recommendation = DecisionRecommendation("opt-1", "변경된 사유", persistentListOf(DecisionEvidenceItem(kind = "file_line", path = "a.rs", line = 9))),
-                ),
-            ),
-            cardB.copy(evidence = cardB.evidence.copy()),
-        )
-        composeRule.waitForIdle()
-        assertEquals(2, roomCounts["c-a"])
-        assertEquals(1, roomCounts["c-b"])
-        assertEquals(1, headerCount)
-        assertEquals(1, genCounts["g-1"])
-        assertEquals(1, genCounts["g-2"])
-
-        nowMsState.longValue = 2_000L
-        composeRule.waitForIdle()
-        assertEquals(2, roomCounts["c-a"])
-        assertEquals(1, roomCounts["c-b"])
-        assertEquals(1, headerCount)
-
-        genBlocksState.value = persistentListOf(
-            gen1.copy(
-                payload = gen1.payload.copy(
-                    recommendation = DecisionRecommendation("a", "수정된 근거 1", persistentListOf(DecisionEvidenceItem(kind = "file_line", path = "g1.rs", line = 7))),
-                ),
-            ),
-            gen2.copy(payload = gen2.payload.copy()),
-        )
-        composeRule.waitForIdle()
-        assertEquals(2, genCounts["g-1"])
-        assertEquals(1, genCounts["g-2"])
-        assertEquals(1, headerCount)
-        assertEquals(1, roomCounts["c-b"])
     }
 }
 

@@ -203,7 +203,7 @@ fn parse_retry_after_secs(message: &str) -> u64 {
     DEFAULT_RATE_LIMIT_RETRY_AFTER_SECS
 }
 
-fn map_gh_error(err: PortError) -> PrFeedbackFetchError {
+pub(crate) fn map_gh_error(err: PortError) -> PrFeedbackFetchError {
     match err {
         PortError::NotFound(msg) => PrFeedbackFetchError::NotFound(msg),
         PortError::TimedOut(msg) | PortError::Io(msg) => PrFeedbackFetchError::Transient(msg),
@@ -489,7 +489,7 @@ pub(crate) struct PrFeedbackPollerState {
     pr_locks: Mutex<PrLockMap>,
 }
 
-fn global_pr_feedback_poller_state() -> &'static Arc<Mutex<PrFeedbackPollerState>> {
+pub(crate) fn global_pr_feedback_poller_state() -> &'static Arc<Mutex<PrFeedbackPollerState>> {
     static STATE: std::sync::OnceLock<Arc<Mutex<PrFeedbackPollerState>>> =
         std::sync::OnceLock::new();
     STATE.get_or_init(|| Arc::new(Mutex::new(PrFeedbackPollerState::default())))

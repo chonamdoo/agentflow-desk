@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use af_desk_db::DeskDb;
 use af_desk_db::rusqlite::{Connection, OpenFlags, OptionalExtension};
+use af_desk_db::{DeskDb, NewPmSwarmSlice, SliceMode, SliceProvenance, SliceState};
 use af_desk_server::mcp_contract::validate_codemode_tool_descriptor;
 use bytes::Bytes;
 use http::{Method, Request, StatusCode};
@@ -17,6 +17,11 @@ use http_body_util::{BodyExt, Full};
 use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
+
+#[path = "support/pm_workflow_plan.rs"]
+mod workflow_plan;
+#[path = "support/pm_workflow_start.rs"]
+mod workflow_start;
 
 const TEST_TOKEN: &str = "pm-swarm-mcp-e2e-token-0123456789abcdef";
 const TIMEOUT: Duration = Duration::from_secs(25);
@@ -32,6 +37,8 @@ const RECORDING_PROVIDER: &str = r#"#!__PY__
 import json, os, sys, threading, time, urllib.request
 log = "__LOG__"
 argv = sys.argv[1:]
+if "-p" in argv and "--input-format" not in argv and "--" not in argv and all(a.startswith("--") for a in argv[argv.index("-p") + 1:][:1]):
+    argv.insert(argv.index("-p") + 1, (sys.stdin.read() or sys.exit('fake cli: empty input')))
 servers = {}
 def emit(obj):
     print(json.dumps(obj), flush=True)
@@ -113,7 +120,7 @@ for i, arg in enumerate(argv):
     if arg in ("--resume", "resume") and i + 1 < len(argv):
         resume_sid = argv[i + 1]
         break
-stdin_prompt = sys.stdin.read() if "acp" not in argv and "exec" in argv and "-" in argv else ""
+stdin_prompt = (sys.stdin.read() or sys.exit('fake cli: empty input')) if "acp" not in argv and "exec" in argv and "-" in argv else ""
 record = {
     "argv": argv,
     "servers": sorted(servers),
@@ -202,6 +209,17 @@ if "afdesk_pm" in servers:
             pm.append(["first", {}])
         else:
             pm.append(["start_queued", pm_tool("start_session", start_args("req-queued-1"))])
+    elif scenario == "calls":
+        for label, tool, args in json.load(open(os.path.join(log, "calls.json"))):
+            pm.append([label, pm_tool(tool, args)])
+    elif scenario == "handoff":
+        with open(os.path.join(log, "handoff.tmp"), "w") as f:
+            json.dump(servers["afdesk_pm"], f)
+        os.replace(os.path.join(log, "handoff.tmp"), os.path.join(log, "handoff.json"))
+        deadline = time.time() + 20
+        while not os.path.exists(os.path.join(log, "go")) and time.time() < deadline:
+            time.sleep(0.05)
+        pm.append(["handoff", {}])
     elif scenario == "budget":
         for i in range(7):
             pm.append(["status_%d" % i, pm_tool("get_project_status", {})])
@@ -283,6 +301,7 @@ case "$cmd" in
     exit 0
     ;;
   status)
+    if [ "${{2:-}}" = "--all" ]; then printf 'read\n' >> "{root}/board-all-reads.log"; fi
     if [ "${{2:-}}" = "--all" ] && [ -f "{root}/board-all.fail" ]; then exit 1; fi
     if [ "${{2:-}}" = "--all" ] && [ -f "{root}/board-all.json" ]; then
       cat "{root}/board-all.json"
@@ -1724,11 +1743,14 @@ async fn check_stage4_approval(provider: &str) {
         .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{err}");
     assert_eq!(err["error"]["code"], "plan_not_found", "{err}");
+    let elsewhere = fx
+        .create_project("Elsewhere", &fx.make_repo("elsewhere"))
+        .await;
     let (status, pair) = fx
         .api(
             Method::POST,
             "/api/network/mobile-pair",
-            Some(json!({"allowLoopback":true,"scope":"mobile:standard"})),
+            Some(json!({"allowLoopback":true,"scope":"mobile:standard","projectIds":[elsewhere]})),
         )
         .await;
     assert_eq!(status, StatusCode::OK);
@@ -1743,8 +1765,8 @@ async fn check_stage4_approval(provider: &str) {
         )
         .await
         .unwrap();
-    assert_eq!(status, StatusCode::FORBIDDEN, "{denial}");
-    assert_eq!(denial["error"]["code"], "owner_required", "{denial}");
+    assert_eq!(status, StatusCode::NOT_FOUND, "{denial}");
+    assert_eq!(denial["error"]["code"], "project_not_found", "{denial}");
     assert!(fx.af_start_lines().is_empty());
     let (first, second) = tokio::join!(
         fx.api(Method::POST, &path, Some(body.clone())),
@@ -1939,6 +1961,188 @@ async fn pm_start_failure_returns_the_last_slot_at_once() {
     let beta_result = fx.approve(&beta_path, beta_body).await;
     assert!(beta_result["dispatchError"].is_null(), "{beta_result}");
     assert_eq!(fx.af_start_lines().len(), 3);
+}
+
+struct WaitingSlice {
+    slice_id: String,
+    request_id: String,
+    board: Value,
+}
+
+impl Fx {
+    fn pm_slice(&self, project_id: &str, provider: &str) -> (String, String) {
+        let db = self.db();
+        let slice = db
+            .create_pm_swarm_slice(NewPmSwarmSlice {
+                slice_id: uuid::Uuid::new_v4().to_string(),
+                project_id: project_id.to_string(),
+                mode: SliceMode::Single,
+                provenance: SliceProvenance::User,
+                declared_owned_paths_json: json!(["src/a.rs"]).to_string(),
+                plan_id: None,
+                plan_sha: None,
+                authorized_estop_epoch: db.get_estop_epoch().expect("epoch"),
+                request_id: uuid::Uuid::new_v4().to_string(),
+                pinned_provider: provider.to_string(),
+                pinned_model: "any-model".to_string(),
+                pinned_effort: None,
+            })
+            .expect("slice");
+        for (from, to) in [
+            (SliceState::Draft, SliceState::Scoped),
+            (SliceState::Scoped, SliceState::Approved),
+        ] {
+            db.transition_pm_swarm_slice(&slice.slice_id, from, to)
+                .expect("approve the slice");
+        }
+        db.claim_pm_swarm_slice_slot(&slice.slice_id)
+            .expect("claim the slice");
+        (slice.slice_id, slice.request_id)
+    }
+
+    async fn running_slices(&self, dir: &str, runs: usize, provider: &str) {
+        self.write_board(dir, runs, "none");
+        let path = self.make_repo(dir);
+        let project_id = self.create_project(dir, &path).await;
+        for n in 1..=runs {
+            let (slice_id, _) = self.pm_slice(&project_id, provider);
+            self.db()
+                .record_pm_swarm_slice_run(&slice_id, &format!("{dir}-run-{n}"))
+                .expect("record the run");
+        }
+        self.wait_board_read(dir).await;
+    }
+
+    async fn waiting_slice(&self, dir: &str, provider: &str) -> WaitingSlice {
+        let path = self.make_repo(dir);
+        let project_id = self.create_project(dir, &path).await;
+        let (slice_id, request_id) = self.pm_slice(&project_id, provider);
+        self.db()
+            .transition_pm_swarm_slice(&slice_id, SliceState::Submitting, SliceState::Unknown)
+            .expect("the first start met a full project");
+        let board = json!({
+            "id": project_id,
+            "path": path.display().to_string(),
+            "cards": [],
+            "runs": [],
+            "requests": [{
+                "request_id": request_id,
+                "origin": format!("card:{slice_id}"),
+                "host": "0190a1b2-c3d4-7e5f-8a9b-00000000f00d",
+                "start_args": ["--provider", provider, "the task"],
+                "exec_args": [],
+                "state": "queued",
+                "refused": null,
+            }],
+        });
+        WaitingSlice {
+            slice_id,
+            request_id,
+            board,
+        }
+    }
+
+    fn write_queue(&self, waiting: &[&WaitingSlice]) {
+        let projects: Vec<&Value> = waiting.iter().map(|slice| &slice.board).collect();
+        fs::write(
+            self.sub("board-all.json"),
+            json!({"schema": "af-board/1", "projects": projects, "global": {}}).to_string(),
+        )
+        .expect("queue");
+    }
+
+    fn started_requests(&self) -> BTreeSet<String> {
+        self.af_start_lines()
+            .iter()
+            .filter_map(|line| line.split(' ').nth(2).map(str::to_string))
+            .collect()
+    }
+
+    async fn wait_submitted(&self, slice: &WaitingSlice) {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while self
+            .db()
+            .get_pm_swarm_slice(&slice.slice_id)
+            .expect("read the slice")
+            .is_none_or(|found| found.state != SliceState::Submitted)
+        {
+            assert!(Instant::now() < deadline, "the queued slice did not start");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    async fn wait_three_rounds(&self) {
+        let reads = || {
+            fs::read_to_string(self.sub("board-all-reads.log"))
+                .unwrap_or_default()
+                .lines()
+                .count()
+        };
+        let (before, deadline) = (reads(), Instant::now() + Duration::from_secs(60));
+        while reads() < before + 3 {
+            assert!(Instant::now() < deadline, "the queue was not read again");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
+#[tokio::test]
+async fn queued_pm_starts_of_several_projects_stop_at_the_global_cap_and_go_on_when_a_slot_frees() {
+    for provider in ["claude", "codex"] {
+        let fx = Fx::start(&format!("queue-global-{provider}"), &[]).await;
+        fx.install_fakes();
+        fx.fill_seven_slots().await;
+        let first = fx.waiting_slice("alpha", provider).await;
+        let second = fx.waiting_slice("beta", provider).await;
+        fs::write(fx.sub("show-started-run"), "").expect("show the started run");
+        fx.write_queue(&[&first, &second]);
+
+        fx.wait_submitted(&first).await;
+        fx.write_queue(&[&second]);
+        fx.wait_three_rounds().await;
+        assert_eq!(
+            fx.started_requests(),
+            BTreeSet::from([first.request_id.clone()])
+        );
+
+        fx.write_board("busy-4", 0, "none");
+        fx.wait_submitted(&second).await;
+        assert_eq!(
+            fx.started_requests(),
+            BTreeSet::from([first.request_id, second.request_id])
+        );
+    }
+}
+
+#[tokio::test]
+async fn queued_pm_start_waits_for_a_slot_of_its_provider_while_another_provider_starts() {
+    for (full, other) in [("claude", "codex"), ("codex", "claude")] {
+        let fx = Fx::start(&format!("queue-provider-{full}"), &[]).await;
+        fx.install_fakes();
+        for dir in ["busy-1", "busy-2", "busy-3"] {
+            fx.running_slices(dir, 2, full).await;
+        }
+        let blocked = fx.waiting_slice("alpha", full).await;
+        let open = fx.waiting_slice("beta", other).await;
+        fs::write(fx.sub("show-started-run"), "").expect("show the started run");
+        fx.write_queue(&[&blocked, &open]);
+
+        fx.wait_submitted(&open).await;
+        fx.write_queue(&[&blocked]);
+        fx.wait_three_rounds().await;
+        assert_eq!(
+            fx.started_requests(),
+            BTreeSet::from([open.request_id.clone()])
+        );
+
+        fx.write_board("busy-1", 1, "none");
+        fx.wait_submitted(&blocked).await;
+        assert_eq!(
+            fx.started_requests(),
+            BTreeSet::from([open.request_id, blocked.request_id])
+        );
+    }
 }
 
 #[tokio::test]

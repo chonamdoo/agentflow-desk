@@ -170,11 +170,22 @@ pub(crate) async fn authorize(
                 .to_string(),
         }));
     }
+    if handler_refuses_every_restricted_phone(&req) {
+        return pass(scope, false);
+    }
     let mut authorized = authorize_resource(&req, scope, policy, is_read).await?;
     if !is_read && let Some(missing) = refuse_foreign_write(&req, &authorized.scope).await? {
         authorized.missing = Some(missing);
     }
     Ok(authorized)
+}
+
+fn handler_refuses_every_restricted_phone(req: &GuardedRequest<'_>) -> bool {
+    req.parts.method == Method::POST
+        && matches!(
+            req.path,
+            "/api/projects" | "/api/projects/clone" | "/api/projects/empty"
+        )
 }
 
 async fn refuse_foreign_write(
@@ -265,11 +276,7 @@ async fn authorize_resource(
             message: "This session is not permitted to access this conversation.".to_string(),
         }
     } else if !is_read && is_session_git_path(req.path) {
-        Refusal {
-            status: StatusCode::FORBIDDEN,
-            code: "project_forbidden",
-            message: "This session is not permitted to access this project.".to_string(),
-        }
+        Refusal::project_forbidden()
     } else {
         resource.not_found()
     };

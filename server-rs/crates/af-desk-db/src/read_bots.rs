@@ -233,7 +233,7 @@ pub const SUBAGENT_MODE_MANUAL: &str = "manual";
 pub const SUBAGENT_DEFAULT_MAX_CONCURRENCY: u8 = 2;
 pub const SUBAGENT_MAX_SLOTS: usize = 3;
 
-#[derive(Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BotProviderPreference {
     pub harness: Option<String>,
@@ -507,8 +507,6 @@ pub(crate) fn get_bot_on_conn(conn: &Connection, bot_id: &str) -> Result<Value, 
     })
 }
 
-const BOT_CHAT_PROVIDERS: &[&str] = &["codex", "claude", "agy"];
-
 fn account_is_non_subscription_auth(auth_mode: Option<&str>) -> bool {
     matches!(auth_mode, Some("api_key" | "local_none"))
 }
@@ -584,7 +582,7 @@ fn primary_runtime_uses_subscription_on_conn(
     };
     let lower_harness = raw_harness.to_ascii_lowercase();
     let harness = normalize_provider_id(&lower_harness);
-    if !BOT_CHAT_PROVIDERS.contains(&harness) {
+    if af_protocol::providers::ProviderId::resolve(harness).is_none() {
         return Ok(true);
     }
     if is_provider_disabled(harness, disabled_providers) {
@@ -1077,6 +1075,8 @@ impl DeskDb {
                 "subagentConfig": bot["subagentConfig"].clone(),
                 "subagentConfigStatus": bot["subagentConfigStatus"].clone(),
                 "routines": routines,
+                "capabilities":
+                    crate::bot_capability_switches::granted_capabilities_on_conn(conn, id)?,
             }))
         })
     }
@@ -2987,6 +2987,7 @@ impl DeskDb {
                 && let Ok(val) = serde_json::from_str::<Value>(&raw)
             {
                 let mut entry_user_names = HashSet::new();
+                let mut listed_specs = HashSet::new();
                 if let Some(entries) = val.get("entries").and_then(Value::as_array) {
                     let user_only: Vec<Value> = entries
                         .iter()
@@ -2999,6 +3000,9 @@ impl DeskDb {
                                 .unwrap_or("claude");
                             let spec = item.get("spec").and_then(Value::as_object)?;
                             entry_user_names.insert(name.to_string());
+                            if !listed_specs.insert((name, item.get("spec")?.to_string())) {
+                                return None;
+                            }
                             let mut flat = spec.clone();
                             flat.insert(
                                 "id".to_string(),
@@ -3449,5 +3453,66 @@ mod bot_archive_tests {
             .expect("unarchive bot");
         assert_eq!(restored["state"], "active");
         assert_eq!(db.list_bots().expect("list after unarchive").len(), 2);
+    }
+
+    #[test]
+    fn primary_runtime_subscription_check_uses_registered_providers() {
+        let db =
+            DeskDb::open_in_memory(Some(&crate::test_support::migrations_dir())).expect("open db");
+        db.create_bot(&json!({
+            "botId": "bot-sub-reg",
+            "slug": "bot-sub-reg",
+            "displayName": "Registry Subscription Bot"
+        }))
+        .expect("create bot");
+
+        for provider in af_protocol::providers::ProviderId::ALL {
+            let pid = provider.id();
+            let account_id = format!("acc-api-{pid}");
+            db.with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO provider_accounts \
+                     (id, provider_kind, label, auth_mode, enabled, profile_isolation, vault_secret_ref, created_at, updated_at) \
+                     VALUES (?1, ?2, 'API', 'api_key', 1, 'host_default', 'vault:k', 't', 't')",
+                    rusqlite::params![&account_id, pid],
+                )?;
+                conn.execute(
+                    "INSERT OR REPLACE INTO desk_flags (key, value, updated_at) VALUES (?1, ?2, 1)",
+                    rusqlite::params![
+                        "bot_provider_pref:bot-sub-reg",
+                        json!({ "harness": pid, "accountId": &account_id }).to_string(),
+                    ],
+                )?;
+                assert!(
+                    !super::primary_runtime_uses_subscription_on_conn(conn, &[], "bot-sub-reg")?,
+                    "registered provider {pid} with verified api_key must not require subscription"
+                );
+                Ok(())
+            })
+            .expect("verify registered provider");
+        }
+
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO provider_accounts \
+                 (id, provider_kind, label, auth_mode, enabled, profile_isolation, vault_secret_ref, created_at, updated_at) \
+                 VALUES ('acc-api-unreg', 'unregistered-provider', 'API', 'api_key', 1, 'host_default', 'vault:k', 't', 't')",
+                [],
+            )?;
+            conn.execute(
+                "INSERT OR REPLACE INTO desk_flags (key, value, updated_at) VALUES (?1, ?2, 1)",
+                rusqlite::params![
+                    "bot_provider_pref:bot-sub-reg",
+                    json!({ "harness": "unregistered-provider", "accountId": "acc-api-unreg" }).to_string(),
+                ],
+            )?;
+            assert!(super::primary_runtime_uses_subscription_on_conn(
+                conn,
+                &[],
+                "bot-sub-reg"
+            )?);
+            Ok(())
+        })
+        .expect("verify unregistered provider fails closed");
     }
 }

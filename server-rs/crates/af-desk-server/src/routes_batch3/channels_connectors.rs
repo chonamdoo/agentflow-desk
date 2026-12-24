@@ -17,19 +17,22 @@ use crate::routes_batch1::{db_error_response, parse_query_map, run_db};
 use crate::routes_batch3::Batch3Context;
 use crate::routes_batch3::channels_ops;
 use crate::routes_batch3::connectors_runtime::{
-    self, build_connector_gate_state, check_opt_connector_urls, delete_connector_secrets,
-    hydrate_connector_status, oauth_configured_providers, parse_persistence_mode,
-    require_connector_gate_open, resolve_vault, store_connector_secrets,
+    self, build_connector_gate_state, check_opt_connector_urls, connector_is_remembered,
+    delete_connector_secrets, drop_values_sent_outside_secrets, forget_remembered_secrets,
+    hydrate_connector_status, merge_connector_secrets, oauth_configured_providers,
+    requested_persistence_mode, require_connector_gate_open, resave_connector_secrets,
+    resolve_vault, restore_remembered_secrets,
 };
 use crate::routes_wave0::json_response_opts;
 use crate::send_execute;
-use crate::vault::ServerVault;
+use crate::vault::{PersistenceMode, ServerVault};
 use crate::workflow_runtime::telegram_receive;
 
 const PAIRING_CODE_ALPHABET: &[u8; 32] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 const CHANNEL_TOKEN_PREFIX: &str = "cdc_";
 const MESSENGER_PROVIDERS: [&str; 4] = ["telegram", "slack", "discord", "whatsapp"];
 const CHANNEL_WEBHOOK_SIGNATURE_HEADER: &str = "x-agentflow-signature";
+const CHANNEL_WEBHOOK_TIMESTAMP_HEADER: &str = "x-agentflow-timestamp";
 const CHANNEL_WEBHOOK_SIGNATURE_ALGORITHM: &str = "HMAC-SHA256 (timestamp + rawBody)";
 const FLAT_CHANNEL_SECRET_KEYS: [&str; 9] = [
     "botToken",
@@ -101,6 +104,7 @@ fn build_messenger_adapter_status(
             "webhookPath": webhook_path,
             "signatureAlgorithm": CHANNEL_WEBHOOK_SIGNATURE_ALGORITHM,
             "signatureHeader": CHANNEL_WEBHOOK_SIGNATURE_HEADER,
+            "timestampHeader": CHANNEL_WEBHOOK_TIMESTAMP_HEADER,
             "signatureVerified": false,
             "hasCredentials": false,
             "credentialFingerprint": Value::Null,
@@ -133,6 +137,10 @@ fn build_messenger_adapter_status(
         obj.insert(
             "signatureHeader".to_string(),
             Value::String(CHANNEL_WEBHOOK_SIGNATURE_HEADER.to_string()),
+        );
+        obj.insert(
+            "timestampHeader".to_string(),
+            Value::String(CHANNEL_WEBHOOK_TIMESTAMP_HEADER.to_string()),
         );
         obj.insert("signatureVerified".to_string(), Value::Bool(false));
         obj.insert(
@@ -444,7 +452,10 @@ fn normalize_channel_connector_upsert_body(
         for key in FLAT_CHANNEL_SECRET_KEYS {
             if let Some(val) = obj.remove(key) {
                 saw_flat_secret_key = true;
-                if let Some(trimmed) = val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                if val.is_null() {
+                    secrets_map.insert(key.to_string(), Value::Null);
+                } else if let Some(trimmed) = val.as_str().map(str::trim).filter(|s| !s.is_empty())
+                {
                     secrets_map.insert(key.to_string(), Value::String(trimmed.to_string()));
                 }
             }
@@ -1176,7 +1187,7 @@ async fn upsert_connector_with_vault(
     {
         return ctx.err(StatusCode::FORBIDDEN, "ssrf_blocked", &msg);
     }
-    let persistence_mode = match parse_persistence_mode(&body) {
+    let requested_mode = match requested_persistence_mode(&body) {
         Ok(m) => m,
         Err(msg) => return ctx.err(StatusCode::BAD_REQUEST, "invalid_persistence_mode", &msg),
     };
@@ -1210,23 +1221,73 @@ async fn upsert_connector_with_vault(
     }
 
     let vault = resolve_vault(ctx);
+    let _ = vault.check_vault_file();
     let had_prior_secret = connectors_runtime::load_connector_secrets(&vault, &resolved_id);
+    let was_remembered = connector_is_remembered(&vault, &resolved_id);
+    let lookup_id = resolved_id.clone();
+    let existing = match run_db(ctx.db, move |db| {
+        db.get_connector_runtime_record(&lookup_id)
+    })
+    .await
+    {
+        Ok(existing) => existing,
+        Err(err) => return db_error_response(err, &b1),
+    };
+    let existing_kind = existing.map(|rec| rec.kind);
+    if body.get("kind").is_none_or(Value::is_null)
+        && let (Some(obj), Some(kind)) = (body.as_object_mut(), &existing_kind)
+    {
+        obj.insert("kind".to_string(), Value::String(kind.clone()));
+    }
+    let sent_kind = body.get("kind").and_then(Value::as_str).map(str::trim);
+    let same_connector = existing_kind.is_some() && existing_kind.as_deref() == sent_kind;
+    let changes_kind = existing_kind.is_some() && !same_connector;
+    let persistence_mode = requested_mode.unwrap_or(if same_connector && was_remembered {
+        PersistenceMode::Remember
+    } else {
+        PersistenceMode::MemoryOnly
+    });
     let mut vault_warning = None;
-    let (vault_ref, fingerprint, configured_keys) = match body.get("secrets") {
-        Some(secrets_val) if !secrets_val.is_null() => {
-            match store_connector_secrets(&vault, &resolved_id, secrets_val, persistence_mode) {
+    let mut secret_undo = None;
+    let mut saved = had_prior_secret
+        .filter(|_| same_connector)
+        .unwrap_or_default();
+    let replaced_outside = drop_values_sent_outside_secrets(&mut saved, &body);
+    let kept = match body.get("secrets") {
+        Some(sent) if !sent.is_null() => Some(merge_connector_secrets(&saved, sent)),
+        _ => (replaced_outside && !saved.is_empty()).then_some(Value::Object(saved)),
+    };
+    let leaves_disk = was_remembered
+        && persistence_mode == PersistenceMode::MemoryOnly
+        && (kept.is_some() || requested_mode.is_some());
+    let drops_secrets = changes_kind && kept.is_none();
+    let forgotten = if leaves_disk || (was_remembered && drops_secrets) {
+        match forget_remembered_secrets(&vault, &resolved_id) {
+            Ok(forgotten) => forgotten,
+            Err((st, code, msg)) => return ctx.err(st, code, &msg),
+        }
+    } else {
+        None
+    };
+    let (vault_ref, fingerprint, configured_keys) = match kept {
+        Some(kept) => {
+            match resave_connector_secrets(&vault, &resolved_id, &kept, persistence_mode) {
                 Ok(meta) => {
                     vault_warning = meta.warning;
+                    secret_undo = Some(meta.undo);
                     (
                         Some(meta.vault_ref),
                         Some(meta.fingerprint),
                         Some(meta.configured_keys),
                     )
                 }
-                Err((st, code, msg)) => return ctx.err(st, code, &msg),
+                Err((st, code, msg)) => {
+                    restore_remembered_secrets(&vault, forgotten);
+                    return ctx.err(st, code, &msg);
+                }
             }
         }
-        _ => (None, None, None),
+        None => (None, None, None),
     };
 
     let vref = vault_ref.clone();
@@ -1240,6 +1301,9 @@ async fn upsert_connector_with_vault(
     match res {
         Ok(rec) => {
             ctx.state.personal_reads.clear_connector(&rec.id);
+            if drops_secrets {
+                delete_connector_secrets(&vault, &resolved_id);
+            }
             ctx.state.telegram_receive_notify.notify_one();
             let status_json = match channel_provider {
                 Some(provider) => build_messenger_adapter_status(
@@ -1265,18 +1329,10 @@ async fn upsert_connector_with_vault(
             ))
         }
         Err(err) => {
-            if vault_ref.is_some() {
-                if let Some(prev) = had_prior_secret {
-                    let _ = store_connector_secrets(
-                        &vault,
-                        &resolved_id,
-                        &Value::Object(prev),
-                        persistence_mode,
-                    );
-                } else {
-                    delete_connector_secrets(&vault, &resolved_id);
-                }
+            if let Some(undo) = secret_undo {
+                vault.undo_write(undo);
             }
+            restore_remembered_secrets(&vault, forgotten);
             db_error_response(err, &b1)
         }
     }
@@ -1333,6 +1389,23 @@ async fn handle_connectors(
             let body = match ctx.parse_json() {
                 Ok(v) => v,
                 Err(r) => return Some(*r),
+            };
+            let named_id = body
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|id| !id.is_empty());
+            let conn_lock =
+                named_id.map(|id| ctx.state.card_commit_lock("connector_lifecycle", id));
+            let _conn_guard = match &conn_lock {
+                Some(lock) => {
+                    let guard = lock.lock().await;
+                    if let Err(resp) = require_connector_gate_open(ctx).await {
+                        return Some(resp);
+                    }
+                    Some(guard)
+                }
+                None => None,
             };
             return Some(upsert_connector_with_vault(body, StatusCode::CREATED, None, ctx).await);
         }

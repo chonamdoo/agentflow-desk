@@ -428,6 +428,7 @@ const EVENT_WRITERS: [(&str, usize); 5] = [
 
 const DYNAMIC_EVENT_SITES: &[(&str, &str)] = &[
     ("af-desk-db/src/bot_browser_db.rs", "event_type"),
+    ("af-desk-db/src/bot_capability_switches.rs", "event"),
     ("af-desk-db/src/bot_workflows.rs", "ev_n"),
     ("af-desk-db/src/channel_tickets.rs", "event_type"),
     ("af-desk-db/src/connectors.rs", "event_kind"),
@@ -504,6 +505,9 @@ const NAMES_THAT_ARE_NOT_EVENTS: &[&str] = &[
     "policy.review_rounds_max",
     "project.read",
     "provider.token",
+    "providers.allowlist",
+    "providers.default",
+    "providers.disabled",
     "providers.fallbacks",
     "providers.projects",
     "qa.read",
@@ -2037,6 +2041,11 @@ fn install_fake_board_af(root: &Path, data_dir: &Path) {
 async fn start_scope_fixture(label: &str) -> ScopeFixture {
     let (port, root, data_dir, state, server) =
         start_test_server_prepared(label, install_fake_board_af).await;
+    *state
+        .batch3_state
+        .test_provider_bin
+        .lock()
+        .expect("test provider bin") = Some(root.join("bin").join("claude"));
     let db = Arc::clone(state.db.as_ref().expect("db"));
     let charlie_dir = root.join("work-charlie");
     fs::create_dir_all(&charlie_dir).expect("mkdir charlie");
@@ -2200,8 +2209,8 @@ async fn start_scope_fixture(label: &str) -> ScopeFixture {
                     "pub-bravosecret": {"orchestrator": {"provider": "claude"}}
                 }},
                 "imageGeneration": {"projects": {
-                    "pub-alpha": {"dailyLimit": 3},
-                    "proj-bravosecret": {"dailyLimit": 4}
+                    "pub-alpha": {"dailyCap": 3},
+                    "proj-bravosecret": {"dailyCap": 4}
                 }},
                 "tokenSaver": {"projects": {
                     "proj-alpha": {"level": "lite"},
@@ -2387,7 +2396,7 @@ async fn scoped_phone_settings_and_runners_hide_foreign_projects() {
                 "{context}"
             );
             assert_eq!(
-                settings["imageGeneration"]["projects"]["pub-alpha"]["dailyLimit"], 3,
+                settings["imageGeneration"]["projects"]["pub-alpha"]["dailyCap"], 3,
                 "{context}"
             );
             assert_eq!(
@@ -2702,6 +2711,67 @@ async fn scoped_phone_client_reads_never_return_foreign_data_or_reveal_existence
             raw.contains("artifact-loose-alpha"),
             "{scope} {projects:?}: {raw}"
         );
+    }
+
+    let own_scope = r#"{"projectId":"proj-alpha"}"#;
+    let stored = [
+        ("fs.read", own_scope),
+        (
+            "notes.read",
+            r#"{"projectIds":["proj-alpha"],"rules":[{"projectId":"proj-bravosecret"},{"projectId":"proj-alpha"}]}"#,
+        ),
+        (
+            "project.read",
+            r#"{"projectIds":["proj-alpha","proj-bravosecret"]}"#,
+        ),
+        ("qa.read", r#"{"projectId":"proj-bravosecret"}"#),
+        ("session.read", r#"{"projectId":"proj-bravosecret""#),
+    ];
+    let db = Arc::clone(fx.state.db.as_ref().expect("db"));
+    db.with_conn(|conn| {
+        conn.execute_batch("PRAGMA ignore_check_constraints = ON")?;
+        for (capability, scope_json) in stored {
+            conn.execute(
+                "INSERT INTO bot_capabilities (bot_id, capability, scope_json) VALUES ('bot-alpha', ?1, ?2)",
+                [capability, scope_json],
+            )?;
+        }
+        conn.execute_batch("PRAGMA ignore_check_constraints = OFF")?;
+        Ok(())
+    })
+    .expect("seed bot capabilities");
+    for (token, scope, projects) in restricted_phones() {
+        let context = format!("{scope} {projects:?}");
+        let (status, detail, raw) = fx.get(token, "/api/bots/bot-alpha").await;
+        assert_eq!(status, StatusCode::OK, "{context}: {raw}");
+        fx.assert_no_foreign_data(&context, &raw);
+        let shown = detail["capabilities"].as_array().expect("capabilities");
+        let names: Vec<_> = shown.iter().map(|row| row["capability"].clone()).collect();
+        assert_eq!(names, ["fs.read", "notes.read"], "{context}: {raw}");
+        assert_eq!(shown[0]["scopeJson"], own_scope, "{context}: {raw}");
+        let notes: Value = serde_json::from_str(shown[1]["scopeJson"].as_str().expect("scopeJson"))
+            .expect("parse scopeJson");
+        assert_eq!(
+            notes,
+            json!({"projectIds": ["proj-alpha"], "rules": [{"projectId": "proj-alpha"}]}),
+            "{context}: {raw}"
+        );
+        let (status, listed, raw) = fx.get(token, "/api/bots/bot-alpha/capabilities").await;
+        assert_eq!(status, StatusCode::OK, "{context}: {raw}");
+        fx.assert_no_foreign_data(&context, &raw);
+        assert_eq!(
+            listed["capabilities"][1]["scope"], notes,
+            "{context}: {raw}"
+        );
+    }
+    let unchanged: Vec<Value> = stored
+        .iter()
+        .map(|(capability, scope_json)| json!({"capability": capability, "scopeJson": scope_json}))
+        .collect();
+    for token in [TEST_TOKEN, UNRESTRICTED_PHONE] {
+        let (status, detail, raw) = fx.get(token, "/api/bots/bot-alpha").await;
+        assert_eq!(status, StatusCode::OK, "{token}: {raw}");
+        assert_eq!(detail["capabilities"], json!(unchanged), "{token}: {raw}");
     }
     fx.stop().await;
 }
@@ -3223,7 +3293,6 @@ async fn scoped_phone_swarm_batches_stay_inside_the_allowed_project() {
             "proj-alpha",
             "pub-alpha",
         ] {
-            let foreign = project.ends_with("bravosecret");
             for (method, action, body) in [
                 ("PATCH", "", &revised),
                 ("POST", "/retry", &decision),
@@ -3237,7 +3306,7 @@ async fn scoped_phone_swarm_batches_stay_inside_the_allowed_project() {
                 let missing = format!("{batches}/missing-batch{action}");
                 let (missing_status, _, missing_raw) =
                     send_json(fx.port, token, method, &missing, Some(body)).await;
-                let expected = if foreign && scope == "mobile:standard" {
+                let expected = if scope == "mobile:standard" {
                     StatusCode::NOT_FOUND
                 } else {
                     StatusCode::FORBIDDEN
@@ -3245,6 +3314,23 @@ async fn scoped_phone_swarm_batches_stay_inside_the_allowed_project() {
                 assert_eq!(status, expected, "{context}: {raw}");
                 assert_eq!((status, &raw), (missing_status, &missing_raw), "{context}");
                 fx.assert_no_foreign_data(&context, &raw.replace(project, ""));
+                if project.ends_with("-alpha") {
+                    continue;
+                }
+                let absent = path.replace(project, "missing-2616");
+                for body in [body, &json!({})] {
+                    let (foreign_status, _, foreign_raw) =
+                        send_json(fx.port, token, method, &path, Some(body)).await;
+                    let (absent_status, _, absent_raw) =
+                        send_json(fx.port, token, method, &absent, Some(body)).await;
+                    assert_eq!(foreign_status, expected, "{context} {body}: {foreign_raw}");
+                    assert_eq!(absent_status, expected, "{context} {body}: {absent_raw}");
+                    assert_eq!(
+                        foreign_raw.replace(project, ""),
+                        absent_raw.replace("missing-2616", ""),
+                        "{context} {body}"
+                    );
+                }
             }
         }
     }
@@ -3643,6 +3729,576 @@ async fn scoped_phone_delete_leaves_a_foreign_project_and_its_ledgers_untouched(
     assert_eq!(status, StatusCode::OK, "{raw}");
     assert_ne!(project(), project_before);
     assert_eq!(removal_events(), 2);
+    fx.stop().await;
+}
+
+fn folder_names(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(dir)
+        .expect("read folder")
+        .map(|entry| {
+            entry
+                .expect("folder entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    names.sort();
+    names
+}
+
+#[tokio::test]
+async fn only_an_unrestricted_connection_can_make_a_new_project() {
+    let fx = start_scope_fixture("new-project").await;
+    let db = Arc::clone(fx.state.db.as_ref().expect("db"));
+    let source = fx.root.join("clone-source");
+    let status = af_desk_server::git_env::git_std_command()
+        .args(["init", "-q"])
+        .arg(&source)
+        .status()
+        .expect("run git init");
+    assert!(status.success());
+    let clones = fx.root.join("clones");
+    fs::create_dir_all(&clones).expect("mkdir clones");
+    let rows = || {
+        db.with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT (SELECT count(*) FROM projects), \
+                 (SELECT count(*) FROM events WHERE type LIKE 'project.%')",
+                [],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+            )?)
+        })
+        .expect("count projects")
+    };
+    let clone_body = |name: &str| {
+        json!({
+            "url": format!("file://{}", source.display()),
+            "parentDir": clones.join(name).to_string_lossy(),
+        })
+    };
+    let before = rows();
+
+    for (token, scope, projects) in restricted_phones() {
+        let context = format!("{scope} {projects:?}");
+        let (_, add, _) = send_json(
+            fx.port,
+            token,
+            "POST",
+            "/api/af/project-add",
+            Some(&json!({ "path": source.to_string_lossy() })),
+        )
+        .await;
+        let code = if scope == "mobile:standard" {
+            "project_add_restricted"
+        } else {
+            "forbidden"
+        };
+        assert_eq!(add["error"]["code"], code, "{context}: {add}");
+        for (path, body) in [
+            ("/api/projects/clone", clone_body("refused")),
+            ("/api/projects/empty", json!({ "name": "refused" })),
+            ("/api/projects", json!({ "path": source.to_string_lossy() })),
+            (
+                "/api/projects",
+                json!({ "path": fx.root.join("work-bravo").to_string_lossy() }),
+            ),
+            (
+                "/api/projects",
+                json!({ "path": fx.root.join("work-alpha").to_string_lossy() }),
+            ),
+            (
+                "/api/projects",
+                json!({ "path": fx.root.join("no-such-folder").to_string_lossy() }),
+            ),
+            (
+                "/api/projects",
+                json!({ "path": source.to_string_lossy(), "projectId": "proj-bravosecret" }),
+            ),
+            (
+                "/api/projects",
+                json!({ "path": source.to_string_lossy(), "projectId": "proj-missing" }),
+            ),
+            (
+                "/api/projects/clone",
+                json!({
+                    "url": format!("file://{}", source.display()),
+                    "parentDir": fx.root.join("work-bravo").to_string_lossy(),
+                }),
+            ),
+        ] {
+            let (status, answer, raw) = send_json(fx.port, token, "POST", path, Some(&body)).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{context} {path}: {raw}");
+            assert_eq!(answer["error"], add["error"], "{context} {path}");
+            fx.assert_no_foreign_data(&format!("{context} {path}"), &raw);
+        }
+    }
+    assert_eq!(rows(), before);
+    assert_eq!(folder_names(&clones), Vec::<String>::new());
+    assert_eq!(folder_names(&source), [".git"]);
+
+    for (name, token) in [("phone", UNRESTRICTED_PHONE), ("owner", TEST_TOKEN)] {
+        let (status, cloned, raw) = send_json(
+            fx.port,
+            token,
+            "POST",
+            "/api/projects/clone",
+            Some(&clone_body(name)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{name}: {raw}");
+        let (status, made, raw) = send_json(
+            fx.port,
+            token,
+            "POST",
+            "/api/projects",
+            Some(&json!({ "path": cloned["path"] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{name}: {raw}");
+        assert_eq!(made["created"], true, "{name}: {raw}");
+    }
+    assert_eq!(rows().0, before.0 + 2);
+    assert_eq!(folder_names(&clones), ["owner", "phone"]);
+    fx.stop().await;
+}
+
+#[tokio::test]
+async fn a_binding_preview_names_only_bots_from_the_phone_projects() {
+    async fn ask(
+        port: u16,
+        token: &str,
+        method: &str,
+        binding: &str,
+    ) -> (StatusCode, Value, String) {
+        let suffix = if method == "POST" { "/preview" } else { "" };
+        let path = format!("/api/bots/provider-bindings/{binding}{suffix}");
+        let change = json!({"harness": "codex", "model": "model-after"});
+        send_json(port, token, method, &path, Some(&change)).await
+    }
+    let fx = start_scope_fixture("binding-preview").await;
+    let db = Arc::clone(fx.state.db.as_ref().expect("db"));
+    for binding in ["bind-shared", "bind-routed", "bind-archived", "bind-own"] {
+        db.upsert_provider_binding(
+            binding,
+            &json!({"harness": "codex", "model": "model-before"}),
+        )
+        .expect("create binding");
+    }
+    let bots = [
+        ("bot-preview-alpha", "proj-alpha", "bind-shared"),
+        ("bot-preview-bravosecret", "proj-bravosecret", "bind-shared"),
+        (
+            "bot-archived-bravosecret",
+            "proj-bravosecret",
+            "bind-archived",
+        ),
+        ("bot-own-alpha", "proj-alpha", "bind-own"),
+    ];
+    for (bot, project, binding) in bots {
+        db.create_bot_with_actor(
+            &json!({"botId": bot, "slug": bot, "displayName": bot, "projectId": project, "bindingId": binding}),
+            "desktop_owner:local-human",
+        )
+        .expect("create bot");
+    }
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE bots SET state = 'archived' WHERE bot_id = 'bot-archived-bravosecret'",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO bot_route_steps (bot_id, seq, step_key, slot, binding_id, created_at, updated_at) \
+             VALUES ('bot-preview-bravosecret', 1, 'turn', 'bot_turn', 'bind-routed', 1, 1)",
+            [],
+        )?;
+        Ok(())
+    })
+    .expect("seed archived bot and route step");
+    let stored = || {
+        (
+            db.list_provider_bindings().expect("bindings"),
+            bots.map(|(bot, _, _)| db.get_bot(bot).expect("bot")),
+        )
+    };
+    let named = |rows: &Value| -> Vec<String> {
+        rows.as_array()
+            .expect("answer changes")
+            .iter()
+            .filter_map(|row| row["botId"].as_str().map(str::to_string))
+            .collect()
+    };
+
+    let before = stored();
+    for binding in [
+        "bind-shared",
+        "bind-shared%20",
+        "bind-routed",
+        "bind-archived",
+    ] {
+        for method in ["PUT", "POST"] {
+            let (status, answer, raw) = ask(fx.port, "cds_2616_alpha_std", method, binding).await;
+            let context = format!("{method} {binding}: {raw}");
+            assert_eq!(status, StatusCode::FORBIDDEN, "{context}");
+            assert_eq!(answer["error"]["code"], "project_forbidden", "{context}");
+            assert!(
+                !raw.contains("bravosecret") && !raw.contains("bot-"),
+                "{context}"
+            );
+        }
+    }
+    assert_eq!(stored(), before);
+
+    let (status, answer, raw) = ask(fx.port, "cds_2616_unrestricted", "POST", "bind-shared").await;
+    assert_eq!(status, StatusCode::OK, "{raw}");
+    assert_eq!(
+        named(&answer["answerChanges"]),
+        ["bot-preview-alpha", "bot-preview-bravosecret"],
+        "{raw}"
+    );
+
+    for (binding, bots_on_it) in [("bind-own", vec!["bot-own-alpha"]), ("bind-new", vec![])] {
+        let (status, answer, raw) = ask(fx.port, "cds_2616_alpha_std", "POST", binding).await;
+        assert_eq!(status, StatusCode::OK, "{raw}");
+        assert_eq!(named(&answer["answerChanges"]), bots_on_it, "{raw}");
+        let (status, answer, raw) = ask(fx.port, "cds_2616_alpha_std", "PUT", binding).await;
+        assert_eq!(status, StatusCode::OK, "{raw}");
+        assert_eq!(answer["model"], "model-after", "{raw}");
+        assert_eq!(answer["affectedBots"], json!(bots_on_it), "{raw}");
+    }
+    fx.stop().await;
+}
+
+async fn assert_a_project_named_like_the_path_word_keeps_the_refusal(
+    word: &str,
+    body: impl Fn(&Path) -> Value,
+) {
+    let fx = start_scope_fixture(&format!("{word}-word")).await;
+    let db = Arc::clone(fx.state.db.as_ref().expect("db"));
+    let route = format!("/api/projects/{word}");
+    let body = body(&fx.root);
+    for named_project_exists in [false, true] {
+        if named_project_exists {
+            let dir = fx.root.join(format!("work-{word}"));
+            fs::create_dir_all(&dir).expect("mkdir named project");
+            db.create_project(
+                &json!({"id": word, "name": "Word Hidden", "path": dir.to_string_lossy()}),
+            )
+            .expect("create project");
+        }
+        for (token, scope, projects) in restricted_phones() {
+            let context = format!("{word} {scope} {projects:?} exists={named_project_exists}");
+            let (status, answer, raw) =
+                send_json(fx.port, token, "POST", &route, Some(&body)).await;
+            let code = if scope == "mobile:standard" {
+                "project_add_restricted"
+            } else {
+                "forbidden"
+            };
+            assert_eq!(status, StatusCode::FORBIDDEN, "{context}: {raw}");
+            assert_eq!(answer["error"]["code"], code, "{context}: {raw}");
+        }
+    }
+    fx.stop().await;
+}
+
+#[tokio::test]
+async fn a_project_named_like_the_clone_path_does_not_change_the_refusal() {
+    assert_a_project_named_like_the_path_word_keeps_the_refusal("clone", |root| {
+        json!({
+            "url": format!("file://{}", root.join("clone-source").display()),
+            "parentDir": root.join("clones").to_string_lossy(),
+        })
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_project_named_like_the_empty_path_does_not_change_the_refusal() {
+    assert_a_project_named_like_the_path_word_keeps_the_refusal(
+        "empty",
+        |_| json!({ "name": "refused" }),
+    )
+    .await;
+}
+
+const PROJECT_ADD_AF: &str = r#"#!/bin/sh
+here="$(cd "$(dirname "$0")" && pwd)"
+if [ "${1:-}" = "project" ] && [ "${2:-}" = "add" ]; then
+  printf '%s\n' "$*" >> "$here/calls.log"
+  case "$3" in
+    */work-alpha) id=proj-alpha ;;
+    *) id=proj-added ;;
+  esac
+  printf '{"project":{"id":"%s","path":"%s"}}\n' "$id" "$3"
+  exit 0
+fi
+exec "$here/af-board" "$@"
+"#;
+
+fn answer_project_add(root: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let bin = root.join("bin");
+    fs::rename(bin.join("af"), bin.join("af-board")).expect("keep the board af");
+    fs::write(bin.join("af"), PROJECT_ADD_AF).expect("write fake af");
+    fs::set_permissions(bin.join("af"), fs::Permissions::from_mode(0o755)).expect("chmod fake af");
+}
+
+fn project_add_calls(root: &Path) -> Vec<String> {
+    fs::read_to_string(root.join("bin/calls.log"))
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| line.starts_with("project add"))
+        .map(ToString::to_string)
+        .collect()
+}
+
+#[tokio::test]
+async fn a_restricted_phone_cannot_register_a_new_project_by_promoting_a_session() {
+    let fx = start_scope_fixture("promote-register").await;
+    answer_project_add(&fx.root);
+    let db = Arc::clone(fx.state.db.as_ref().expect("db"));
+    let alpha = fx.root.join("work-alpha");
+    let session = everyday_session(&db);
+    let new_folder = fx.root.join("new-repo");
+    let inside_allowed = alpha.join("nested");
+    fs::create_dir_all(&new_folder).expect("mkdir new folder");
+    fs::create_dir_all(&inside_allowed).expect("mkdir nested folder");
+    let missing_folder = fx.root.join("no-such-folder");
+    let written = fx.root.join("data/everyday-workspace");
+    let rows = || {
+        db.with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT (SELECT count(*) FROM projects), \
+                 (SELECT count(*) FROM events WHERE type LIKE 'project.%')",
+                [],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+            )?)
+        })
+        .expect("count projects")
+    };
+    let promote = |token: &'static str, body: Value| {
+        let port = fx.port;
+        let path = format!("/api/sessions/{session}/promote");
+        async move { send_json(port, token, "POST", &path, Some(&body)).await }
+    };
+    let refusal_for = |token: &'static str| {
+        let port = fx.port;
+        let body = json!({ "path": new_folder.to_string_lossy() });
+        async move {
+            send_json(port, token, "POST", "/api/af/project-add", Some(&body))
+                .await
+                .1["error"]
+                .clone()
+        }
+    };
+    let before = rows();
+
+    for (token, scope, projects) in restricted_phones() {
+        let refusal = refusal_for(token).await;
+        let body = json!({ "target": "project", "path": fx.root.join("work-bravo") });
+        let (status, answer, raw) = promote(token, body).await;
+        let code = if scope == "mobile:standard" {
+            "project_not_found"
+        } else {
+            "forbidden"
+        };
+        assert_eq!(
+            answer["error"]["code"], code,
+            "{scope} {projects:?}: {status} {raw}"
+        );
+        fx.assert_no_foreign_data(&format!("{scope} {projects:?} other project"), &raw);
+        for path in [&new_folder, &inside_allowed, &missing_folder] {
+            let context = format!("{scope} {projects:?} {}", path.display());
+            let body = json!({ "target": "project", "path": path, "filename": "kept.md" });
+            let (status, answer, raw) = promote(token, body).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{context}: {raw}");
+            assert_eq!(answer["error"], refusal, "{context}: {raw}");
+            fx.assert_no_foreign_data(&context, &raw);
+        }
+    }
+    assert_eq!(rows(), before);
+    assert_eq!(project_add_calls(&fx.root), Vec::<String>::new());
+    assert!(!written.exists(), "a refused promote wrote a file");
+
+    let standard_phones = restricted_phones()
+        .into_iter()
+        .filter(|(_, scope, _)| *scope == "mobile:standard")
+        .collect::<Vec<_>>();
+    for (token, _, projects) in &standard_phones {
+        for body in [
+            json!({ "target": "note" }),
+            json!({ "target": "prd" }),
+            json!({ "target": "project", "projectId": "proj-alpha" }),
+            json!({ "target": "project", "path": alpha }),
+        ] {
+            let context = format!("{projects:?} {body}");
+            let target = body["target"].clone();
+            let (status, answer, raw) = promote(token, body).await;
+            assert_eq!(status, StatusCode::OK, "{context}: {raw}");
+            assert_eq!(answer["target"], target, "{context}: {raw}");
+            if target == "project" {
+                assert_eq!(answer["action"], "registered_project", "{context}: {raw}");
+            }
+        }
+    }
+    assert_eq!(rows(), before);
+    assert_eq!(
+        project_add_calls(&fx.root),
+        vec![format!("project add {}", alpha.display()); standard_phones.len()]
+    );
+
+    db.archive_project("proj-charlie").expect("archive charlie");
+    let (token, _, _) = MULTI_PHONE;
+    let body = json!({ "target": "project", "path": fx.root.join("work-charlie") });
+    let (_, answer, raw) = promote(token, body).await;
+    assert_eq!(answer["error"]["code"], "project_add_restricted", "{raw}");
+
+    for token in [UNRESTRICTED_PHONE, TEST_TOKEN] {
+        let body = json!({ "target": "project", "path": new_folder });
+        let (status, answer, raw) = promote(token, body).await;
+        assert_eq!(status, StatusCode::OK, "{raw}");
+        assert_eq!(answer["projectId"], "proj-added", "{raw}");
+    }
+    assert_eq!(rows().0, before.0 + 1);
+    fx.stop().await;
+}
+
+fn everyday_session(db: &af_desk_db::DeskDb) -> String {
+    db.create_session(
+        &json!({
+            "provider": "claude",
+            "sessionMode": "ideation",
+            "title": "Everyday Idea"
+        }),
+        af_desk_db::UsageInitiatorKind::Unknown,
+    )
+    .expect("create everyday session")
+    .0
+    .id
+}
+
+async fn promote_folder(
+    fx: &ScopeFixture,
+    session: &str,
+    token: &str,
+    folder: &Path,
+) -> (StatusCode, Value, String) {
+    let route = format!("/api/sessions/{session}/promote");
+    let body = json!({ "target": "project", "path": folder });
+    send_json(fx.port, token, "POST", &route, Some(&body)).await
+}
+
+fn standard_restricted_tokens() -> Vec<&'static str> {
+    restricted_phones()
+        .into_iter()
+        .filter(|(_, scope, _)| *scope == "mobile:standard")
+        .map(|(token, _, _)| token)
+        .collect()
+}
+
+#[tokio::test]
+async fn a_restricted_phone_reaches_its_project_under_any_spelling_of_the_folder() {
+    use std::os::unix::fs::symlink;
+
+    let fx = start_scope_fixture("promote-spelling").await;
+    answer_project_add(&fx.root);
+    let db = Arc::clone(fx.state.db.as_ref().expect("db"));
+    let session = everyday_session(&db);
+    let alpha = fx.root.join("work-alpha");
+    let link = fx.root.join("link-to-alpha");
+    symlink(&alpha, &link).expect("link alpha");
+    let resolved = fs::canonicalize(&alpha).expect("resolve alpha");
+
+    let tokens = standard_restricted_tokens();
+    for token in &tokens {
+        for folder in [&link, &resolved] {
+            let (status, answer, raw) = promote_folder(&fx, &session, token, folder).await;
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "{token} {}: {raw}",
+                folder.display()
+            );
+            assert_eq!(answer["action"], "registered_project", "{raw}");
+            assert_eq!(answer["projectId"], "proj-alpha", "{raw}");
+        }
+    }
+    assert_eq!(
+        project_add_calls(&fx.root),
+        vec![format!("project add {}", alpha.display()); tokens.len() * 2]
+    );
+
+    for token in [UNRESTRICTED_PHONE, TEST_TOKEN] {
+        fs::remove_file(fx.root.join("bin/calls.log")).expect("reset calls");
+        let (status, answer, raw) = promote_folder(&fx, &session, token, &link).await;
+        assert_eq!(status, StatusCode::OK, "{raw}");
+        assert_eq!(answer["action"], "registered_project", "{raw}");
+        assert_eq!(
+            project_add_calls(&fx.root),
+            [format!("project add {}", link.display())]
+        );
+    }
+    fx.stop().await;
+}
+
+#[tokio::test]
+async fn a_restricted_phone_cannot_use_another_projects_registration_of_a_folder() {
+    use std::os::unix::fs::symlink;
+
+    let fx = start_scope_fixture("promote-owner-of-folder").await;
+    answer_project_add(&fx.root);
+    let db = Arc::clone(fx.state.db.as_ref().expect("db"));
+    let session = everyday_session(&db);
+    let (token, _, _) = MULTI_PHONE;
+    let move_charlie = |folder: &Path| {
+        let folder = folder.to_string_lossy().into_owned();
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE projects SET path = ?1 WHERE id = 'proj-charlie'",
+                [&folder],
+            )?;
+            Ok(())
+        })
+        .expect("move charlie");
+    };
+    let own = fx.root.join("work-charlie/deep/er");
+    let inside_own = own.join("inside");
+    let elsewhere = fx.root.join("elsewhere");
+    fs::create_dir_all(&inside_own).expect("mkdir inside");
+    fs::create_dir_all(&elsewhere).expect("mkdir elsewhere");
+    move_charlie(&own);
+
+    let short = fx.root.join("short");
+    symlink(&inside_own, &short).expect("link into charlie");
+    db.create_project(&json!({"id": "proj-hidden", "path": short.to_string_lossy()}))
+        .expect("create hidden project");
+    let shared = fx.root.join("shared");
+    symlink(&elsewhere, &shared).expect("link elsewhere");
+    db.create_project(&json!({"id": "proj-shared", "path": shared.to_string_lossy()}))
+        .expect("create shared project");
+
+    let (status, _, raw) = promote_folder(&fx, &session, token, &own).await;
+    assert_eq!(status, StatusCode::OK, "{raw}");
+    fs::remove_file(fx.root.join("bin/calls.log")).expect("reset calls");
+
+    let refused = |folder: PathBuf| {
+        let fx = &fx;
+        let session = &session;
+        async move {
+            let (status, answer, raw) = promote_folder(fx, session, token, &folder).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{}: {raw}", folder.display());
+            assert_eq!(answer["error"]["code"], "project_add_restricted", "{raw}");
+        }
+    };
+    refused(short).await;
+    fs::remove_file(&shared).expect("unlink shared");
+    symlink(&own, &shared).expect("point shared at charlie");
+    refused(own.clone()).await;
+    move_charlie(&std::env::current_dir().expect("current dir"));
+    refused(PathBuf::from(".")).await;
+    assert_eq!(project_add_calls(&fx.root), Vec::<String>::new());
     fx.stop().await;
 }
 
@@ -6043,7 +6699,7 @@ async fn scoped_phone_writes_that_name_foreign_work_change_nothing() {
         "/api/projects".to_string(),
         json!({"path": foreign_folder}),
         String::new(),
-        "project_not_found",
+        "project_add_restricted",
     ));
     let automation_path = format!("/api/automations/{foreign_automation}");
     let not_found = "automation_not_found";
@@ -6142,10 +6798,10 @@ async fn scoped_phone_writes_that_name_foreign_work_change_nothing() {
         for (method, path, body, id, code) in &writes {
             let context = format!("{token} {method} {path} {body}");
             let (status, reply, raw) = send_json(fx.port, token, method, path, Some(body)).await;
-            let expected = if *code == "room_member_not_found" {
-                StatusCode::BAD_REQUEST
-            } else {
-                StatusCode::NOT_FOUND
+            let expected = match *code {
+                "room_member_not_found" => StatusCode::BAD_REQUEST,
+                "project_add_restricted" => StatusCode::FORBIDDEN,
+                _ => StatusCode::NOT_FOUND,
             };
             if status != expected || reply["error"]["code"] != *code {
                 problems.push(format!("{context}: {status} {raw:.300}"));
@@ -6185,6 +6841,18 @@ async fn scoped_phone_writes_that_name_foreign_work_change_nothing() {
     assert!(problems.is_empty(), "{}", problems.join("\n"));
     assert_eq!(stored_work(&fx), before);
 
+    for token in STANDARD_PHONES.into_iter().chain([UNRESTRICTED_PHONE]) {
+        let body = json!({"projectId": "pub-alpha"});
+        let path = "/api/bots/bot-alpha";
+        let (status, reply, raw) = send_json(fx.port, token, "PATCH", path, Some(&body)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{token}: {raw}");
+        assert_eq!(
+            reply["error"]["code"], "project_not_found",
+            "{token}: {raw}"
+        );
+        assert_eq!(stored_work(&fx), before, "{token}");
+    }
+
     let free_folder = fx.root.join("free-folder");
     fs::create_dir_all(&free_folder).expect("mkdir free folder");
     for token in STANDARD_PHONES.into_iter().chain([UNRESTRICTED_PHONE]) {
@@ -6222,7 +6890,7 @@ async fn scoped_phone_writes_that_name_foreign_work_change_nothing() {
             (
                 "PATCH",
                 "/api/bots/bot-alpha".to_string(),
-                json!({"projectId": "pub-alpha"}),
+                json!({"projectId": "proj-alpha"}),
             ),
         ];
         for (method, path, body) in allowed {
@@ -6371,6 +7039,15 @@ async fn scoped_phone_shared_writes_reach_only_allowed_projects() {
         assert_eq!(status, StatusCode::OK, "{token}: {raw}");
         assert_eq!(target(&name)["projectId"], "proj-alpha", "{token}: {raw}");
 
+        db.with_conn(|conn| {
+            Ok(conn.execute(
+                "UPDATE automation_runs SET status = 'completed', admission_state = 'released' \
+                 WHERE automation_id = ?1",
+                [shared.as_str()],
+            )?)
+        })
+        .expect("finish the earlier phone's runs");
+
         for (path, body) in [
             (
                 "/api/automations/events".to_string(),
@@ -6388,6 +7065,18 @@ async fn scoped_phone_shared_writes_reach_only_allowed_projects() {
             let run = reply["runs"].get(0).unwrap_or(&reply["run"]);
             assert_eq!(run["automationId"], shared.as_str(), "{context}: {raw}");
             assert_eq!(run["projectId"], "pub-alpha", "{context}: {raw}");
+            let session = run["sessionId"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{context} automation session id: {raw}"));
+            let (status, snapshot, raw) = fx.get(token, "/api/snapshot").await;
+            assert_eq!(status, StatusCode::OK, "{context}: {raw}");
+            let listed = snapshot["sessions"]
+                .as_array()
+                .expect("sessions")
+                .iter()
+                .any(|row| row["id"] == session);
+            assert!(listed, "{context} {session}: {raw}");
+            fx.assert_no_foreign_data(&format!("{context} snapshot"), &raw);
         }
 
         let budgets = json!({"budgets": [
@@ -6513,7 +7202,7 @@ async fn scoped_phone_cannot_tell_foreign_from_missing_work_when_starts_are_refu
         (
             HostMode::Normal,
             &starts[..2],
-            (StatusCode::FORBIDDEN, "owner_required"),
+            (StatusCode::BAD_REQUEST, "invalid_request"),
         ),
     ] {
         fx.state.host_state.mark_resumed(mode);
@@ -6540,7 +7229,12 @@ async fn scoped_phone_cannot_tell_foreign_from_missing_work_when_starts_are_refu
             }
             for id in [own, foreign, "missing-2616"] {
                 let phone = send(UNRESTRICTED_PHONE, path, body, id).await;
-                if refused(&phone) != expected {
+                let wanted = if mode == HostMode::Normal && id == "missing-2616" {
+                    (StatusCode::NOT_FOUND, not_found.to_string())
+                } else {
+                    expected.clone()
+                };
+                if refused(&phone) != wanted {
                     problems.push(format!(
                         "unlimited phone {mode:?} POST {path} {id}: {} {}",
                         phone.0, phone.2
@@ -6761,13 +7455,13 @@ async fn scoped_phone_budget_and_settings_writes_keep_what_the_phone_cannot_see(
         ]});
         let (status, reply, raw) = send_json(fx.port, token, "PUT", path, Some(&body)).await;
         assert_eq!(status, StatusCode::OK, "{token}: {raw}");
-        fx.assert_no_foreign_data(&format!("{token} taken budget id"), &raw);
-        let saved = reply["settings"]["budgets"].as_array().expect("budgets");
-        let saved_ids: Vec<&str> = saved.iter().filter_map(|row| row["id"].as_str()).collect();
         assert_eq!(
-            saved_ids,
-            ["budget-alpha", guesses[0], guesses[1]],
+            reply["settings"]["budgets"], body["budgets"],
             "{token}: a taken id must look like a free one"
+        );
+        fx.assert_no_foreign_data(
+            &format!("{token} taken budget id"),
+            &raw.replace(guesses[0], "budget-own"),
         );
         let kept = stored();
         let rows = kept.as_array().expect("stored budgets");
@@ -7266,4 +7960,199 @@ async fn an_ambiguous_project_registration_stops_only_limited_phones_from_saving
     }
     server.abort();
     let _ = fs::remove_dir_all(&root);
+}
+
+type PhoneSocket = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>;
+
+async fn deletion_socket(port: u16, token: &str, replay: bool) -> PhoneSocket {
+    let mut ws = connect_ws(&format!("ws://127.0.0.1:{port}/ws"), Some(token)).await;
+    let hello = ws.next().await.expect("hello").expect("hello ok");
+    let parsed: Value = serde_json::from_str(hello.to_text().expect("txt")).expect("json");
+    assert_eq!(parsed["type"], "hello");
+    if replay {
+        ws.send(Message::Text(
+            json!({ "type": "subscribe", "fromSeq": 0 })
+                .to_string()
+                .into(),
+        ))
+        .await
+        .expect("send replay subscribe");
+    }
+    ws
+}
+
+fn assert_deletions(label: &str, text: &str, told: &[&str], hidden: &[&str]) {
+    assert_eq!(
+        text.matches("\"session.deleted\"").count(),
+        told.len(),
+        "{label}: {text}"
+    );
+    for id in told {
+        assert!(text.contains(id), "{label} missing {id}: {text}");
+    }
+    for id in hidden {
+        assert!(!text.contains(id), "{label} leaked {id}: {text}");
+    }
+}
+
+#[tokio::test]
+async fn scoped_phone_hears_of_deletions_only_in_allowed_or_no_project_live_and_on_replay() {
+    let (port, root, _data_dir, state, srv_task) = start_test_server("ws-delete").await;
+    let db = state.db.as_ref().expect("db");
+    let new_session = |label: &str, project: Option<&str>| {
+        let dir = root.join(format!("work-{label}"));
+        fs::create_dir_all(&dir).expect("mkdir work");
+        let mut body = json!({ "provider": "claude", "cwd": dir.to_string_lossy() });
+        if let Some(id) = project {
+            db.create_project(&json!({ "id": id, "name": label, "path": dir.to_string_lossy() }))
+                .expect("create project");
+            body["projectId"] = json!(id);
+        }
+        db.create_session(&body, af_desk_db::UsageInitiatorKind::Unknown)
+            .expect("create session")
+            .0
+            .id
+    };
+    let allowed = new_session("alpha", Some("proj-alpha"));
+    let foreign = new_session("bravo", Some("proj-bravosecret"));
+    let loose = new_session("loose", None);
+
+    let mut open = [
+        ("owner", deletion_socket(port, TEST_TOKEN, false).await),
+        (
+            "unrestricted",
+            deletion_socket(port, "cds_2616_unrestricted", false).await,
+        ),
+    ];
+    let mut scoped = deletion_socket(port, "cds_2616_alpha_std", false).await;
+
+    for id in [&allowed, &foreign, &loose] {
+        let (status, body, _) = send_json(
+            port,
+            TEST_TOKEN,
+            "DELETE",
+            &format!("/api/sessions/{id}"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+
+    let everything = [allowed.as_str(), foreign.as_str(), loose.as_str()];
+    let kept = [allowed.as_str(), loose.as_str()];
+    let window = Duration::from_millis(800);
+    for (label, ws) in &mut open {
+        let live = collect_ws_texts(ws, window).await.join("\n");
+        assert_deletions(label, &live, &everything, &[]);
+    }
+    let live = collect_ws_texts(&mut scoped, window).await.join("\n");
+    assert_deletions("scoped live", &live, &kept, &[foreign.as_str()]);
+
+    for (token, told, hidden) in [
+        ("cds_2616_unrestricted", &everything[..], &[][..]),
+        ("cds_2616_alpha_std", &kept[..], &everything[1..2]),
+    ] {
+        let mut again = deletion_socket(port, token, true).await;
+        let replay = collect_ws_texts(&mut again, window).await.join("\n");
+        assert_deletions(token, &replay, told, hidden);
+    }
+
+    srv_task.abort();
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn scoped_phone_drops_a_deletion_event_that_records_no_project() {
+    let (port, root, _data_dir, state, srv_task) = start_test_server("ws-delete-keyless").await;
+    let db = state.db.as_ref().expect("db");
+    let mut owner = deletion_socket(port, TEST_TOKEN, false).await;
+    let mut scoped = deletion_socket(port, "cds_2616_alpha_std", false).await;
+
+    db.append_event(
+        None,
+        "session.deleted",
+        &json!({ "sessionId": "no-project-key" }),
+    )
+    .expect("keyless event");
+    db.append_event(
+        None,
+        "session.deleted",
+        &json!({ "sessionId": "odd-project-key", "projectId": 7 }),
+    )
+    .expect("odd event");
+    state.batch4_state.notify_db_changed();
+
+    let window = Duration::from_millis(800);
+    let hidden = ["no-project-key", "odd-project-key"];
+    let told = collect_ws_texts(&mut owner, window).await.join("\n");
+    assert_deletions("owner", &told, &hidden, &[]);
+    let text = collect_ws_texts(&mut scoped, window).await.join("\n");
+    assert_deletions("scoped", &text, &[], &hidden);
+
+    srv_task.abort();
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn scoped_phone_deletes_no_conversation_outside_its_projects() {
+    let fx = start_scope_fixture("delete-conversation").await;
+    let db = Arc::clone(fx.state.db.as_ref().expect("db"));
+    let plain = |project: &str, title: &str| {
+        db.create_session(
+            &json!({
+                "provider": "claude",
+                "projectId": project,
+                "cwd": fx.root.to_string_lossy(),
+                "title": title
+            }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
+        .expect("create session")
+        .0
+        .id
+    };
+    let foreign = plain("proj-bravosecret", "Bravo Secret Deletable");
+    let own = plain("proj-alpha", "Alpha Deletable");
+    let kept = |id: &str| {
+        db.with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT COALESCE(title, ''), \
+                 (SELECT COUNT(*) FROM history_purge WHERE owner_id = ?1) \
+                 FROM sessions WHERE id = ?1",
+                [id],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+            )?)
+        })
+        .expect("session row")
+    };
+
+    let path = format!("/api/sessions/{foreign}");
+    for (token, scope, projects) in restricted_phones() {
+        let context = format!("{scope} {projects:?}");
+        let (status, body, raw) = send_json(fx.port, token, "DELETE", &path, None).await;
+        let (missing_status, missing, _) =
+            send_json(fx.port, token, "DELETE", "/api/sessions/missing-2977", None).await;
+        let expected = if scope == "mobile:standard" {
+            StatusCode::NOT_FOUND
+        } else {
+            StatusCode::FORBIDDEN
+        };
+        assert_eq!(status, expected, "{context}: {raw}");
+        assert_eq!(status, missing_status, "{context}: {raw}");
+        assert_eq!(body["error"]["code"], missing["error"]["code"], "{context}");
+        assert!(!raw.contains("Bravo Secret"), "{context}: {raw}");
+    }
+    assert_eq!(kept(&foreign), ("Bravo Secret Deletable".to_string(), 0));
+
+    let (status, _, raw) = send_json(
+        fx.port,
+        "cds_2616_alpha_std",
+        "DELETE",
+        &format!("/api/sessions/{own}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{raw}");
+    assert_eq!(kept(&own), (String::new(), 1));
+    fx.stop().await;
 }
