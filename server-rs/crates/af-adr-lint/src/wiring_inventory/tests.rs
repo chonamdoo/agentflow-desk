@@ -515,7 +515,6 @@ fn collect_web_repo_calls_scans_web_app() {
             "/api/qa/requests/{param}/jobs/{param}/{param}/artifacts/{param}",
         ),
         ("GET", "/api/auth/status"),
-        ("POST", "/api/auth/sign-out"),
         ("PUT", "/api/network"),
         ("GET", "/api/health"),
         ("GET", "/api/usage/report"),

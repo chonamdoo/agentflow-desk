@@ -301,14 +301,16 @@ export function describeStudioError(error: unknown, t: Translate): string {
     : describeRequestError(error, t);
 }
 
-async function requestStudio<T>(path: string, schema: z.ZodType<T>, body?: object): Promise<T> {
+const JSON_HEADERS = { "content-type": "application/json" };
+
+async function requestStudio<T>(
+  path: string,
+  schema: z.ZodType<T>,
+  init?: RequestInit,
+): Promise<T> {
   const res = await fetch(`${serverOrigin}/api${path}`, {
     credentials: "include",
-    ...(body && {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify(body),
-    }),
+    ...init,
   }).catch((): never => {
     throw new ApiRequestError(0, "network", "network");
   });
@@ -337,7 +339,11 @@ export async function fetchOncallReproRuns(limit = 50): Promise<OncallReproRunsR
 }
 
 export async function createOncallReproPlan(input: CreateReproPlanInput): Promise<OncallReproPlan> {
-  const data = await requestStudio("/oncall/repro-plan", OncallReproPlanEnvelopeSchema, input);
+  const data = await requestStudio("/oncall/repro-plan", OncallReproPlanEnvelopeSchema, {
+    method: "POST",
+    headers: JSON_HEADERS,
+    body: JSON.stringify(input),
+  });
   return data.plan;
 }
 
@@ -350,8 +356,12 @@ export async function decideOncallReproRun(
     `/oncall/repro-runs/${encodeURIComponent(planId)}/decision`,
     OncallReproPlanEnvelopeSchema,
     {
-      decision,
-      ...(reason?.trim() ? { reason: reason.trim() } : {}),
+      method: "POST",
+      headers: JSON_HEADERS,
+      body: JSON.stringify({
+        decision,
+        ...(reason?.trim() ? { reason: reason.trim() } : {}),
+      }),
     },
   );
   return data.plan;
@@ -364,20 +374,7 @@ export function isReproAttemptOpen(plan: OncallReproPlan): boolean {
   );
 }
 
-async function postReproRun(
-  planId: string,
-  action: "lease" | "cleanup",
-  body: object,
-): Promise<OncallReproPlan> {
-  const data = await requestStudio(
-    `/oncall/repro-runs/${encodeURIComponent(planId)}/${action}`,
-    OncallReproPlanEnvelopeSchema,
-    body,
-  );
-  return data.plan;
-}
-
-export function startOncallReproRun(
+export async function startOncallReproRun(
   planId: string,
   input: {
     readonly nodeId: string;
@@ -385,11 +382,21 @@ export function startOncallReproRun(
     readonly forceReassign?: true;
   },
 ): Promise<OncallReproPlan> {
-  return postReproRun(planId, "lease", input);
+  const data = await requestStudio(
+    `/oncall/repro-runs/${encodeURIComponent(planId)}/lease`,
+    OncallReproPlanEnvelopeSchema,
+    { method: "POST", headers: JSON_HEADERS, body: JSON.stringify(input) },
+  );
+  return data.plan;
 }
 
-export function cleanupOncallReproRun(planId: string): Promise<OncallReproPlan> {
-  return postReproRun(planId, "cleanup", {});
+export async function cleanupOncallReproRun(planId: string): Promise<OncallReproPlan> {
+  const data = await requestStudio(
+    `/oncall/repro-runs/${encodeURIComponent(planId)}/cleanup`,
+    OncallReproPlanEnvelopeSchema,
+    { method: "POST", headers: JSON_HEADERS, body: JSON.stringify({}) },
+  );
+  return data.plan;
 }
 
 export async function fetchHillClimbRuns(limit = 50): Promise<HillClimbRunsResponse> {
@@ -399,5 +406,9 @@ export async function fetchHillClimbRuns(limit = 50): Promise<HillClimbRunsRespo
 export async function startHillClimbRun(
   input: StartHillClimbInput,
 ): Promise<StartHillClimbResponse> {
-  return requestStudio("/bots/hill-climb-runs", StartHillClimbResponseSchema, input);
+  return requestStudio("/bots/hill-climb-runs", StartHillClimbResponseSchema, {
+    method: "POST",
+    headers: JSON_HEADERS,
+    body: JSON.stringify(input),
+  });
 }
