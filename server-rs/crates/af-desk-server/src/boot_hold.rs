@@ -18,6 +18,7 @@ pub enum StartupStep {
     SpawnRoutineScheduler,
     SpawnSkillsSyncLoop,
     SpawnStorageMaintenance,
+    SpawnLimitResumeLoop,
     SpawnAfAttachLoop,
     SpawnFactoryLoop,
 }
@@ -37,6 +38,7 @@ pub const NORMAL_ONLY_STARTUP_STEPS: &[StartupStep] = &[
     #[cfg(feature = "skills-sync")]
     StartupStep::SpawnSkillsSyncLoop,
     StartupStep::SpawnStorageMaintenance,
+    StartupStep::SpawnLimitResumeLoop,
     StartupStep::SpawnAfAttachLoop,
     StartupStep::SpawnFactoryLoop,
 ];

@@ -73,6 +73,9 @@ async fn run_session_turn(
         .await
 }
 
+#[path = "combo_e2e_matrix/live_todo_list.rs"]
+mod live_todo_list;
+
 fn assert_domain_coverage<const K: usize>(
     domain: &str,
     sizes: [usize; K],
