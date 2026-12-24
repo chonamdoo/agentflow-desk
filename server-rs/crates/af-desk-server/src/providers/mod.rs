@@ -1,5 +1,6 @@
 #![deny(clippy::wildcard_enum_match_arm)]
 
+pub(crate) mod acp_todos;
 pub mod agy;
 pub mod agy_model_discovery;
 pub mod agy_sandbox_profile;
@@ -2586,6 +2587,7 @@ pub struct TurnRequest<'a> {
 /// Concrete arguments and environment overrides for spawning a provider child process.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcessSpec {
+    pub input: Option<String>,
     pub args: Vec<String>,
     pub env: BTreeMap<String, String>,
     pub env_remove: Vec<String>,
@@ -2750,6 +2752,9 @@ impl SupportedProvider {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    mod chat_text;
 
     pub(crate) static SYNTHETIC_DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
         id: "synthetic",
