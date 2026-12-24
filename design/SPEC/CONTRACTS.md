@@ -1182,9 +1182,6 @@ PM과 Orchestrator의 턴을 시작시키는 호스트 함수는 **하나**다(`
     - 호스트는 슬라이스를 만들기 전에 그 프로젝트의 목록과 같은 검사로 확인한다. 없으면 `composition_not_found`, 쓸 수 없으면 `composition_invalid`, 관리형 시작에서만 되는 흐름이면 `composition_needs_managed`이고 쓰기 0, 시작 0이다.
     - 고를 수 있는 목록은 `get_project_status`에 `filter: "workflow"`를 주어 읽는다. 도구 수 5개는 그대로다. 다른 조회의 결과는 바뀌지 않는다.
   - **계획을 결정하는 사람.** 계획의 수정·승인·거절·다시 시도는 데스크톱 소유자, SSH attach, 표준 휴대폰(`mobile:standard`)이 한다. 휴대폰의 `allowed_project_ids`가 비어 있지 않으면 그 안의 프로젝트만 결정할 수 있고, 밖이면 없는 프로젝트와 똑같이 `404 project_not_found`다. `mobile:readonly`는 `403 forbidden`이다. 봇, 역할 세션과 그 밖의 호출자는 `403 owner_required`다. 휴대폰에 생체 확인을 요구하지 않는다. `plan_sha` 대조, 한 번만 쓰는 승인, 호스트 모드 검사는 호출자와 관계없이 같다. 수정(`PATCH`)에서 `effort`를 보내지 않은 조각은 같은 `ref`·`provider`·`model`의 지금 값을 그대로 둔다. `null`은 값을 지운다.
-    - `plan_slices`가 받은 흐름은 `{selector, label, disposition, sha256}`으로 계획 본문에 저장하고 `plan_sha`에 포함한다. 승인 카드는 이 값을 표시한다. 승인할 때와 시작 직전에 파일의 `sha256`이 다르면 `composition_changed`이고 시작 0이다.
-    - 흐름이 든 계획은 승인 요청에 `compositionsShown: true`가 없으면 `composition_not_shown`이고 승인되지 않는다. 앱은 승인 카드에 그 계획의 흐름을 보여 줄 때만 이 값을 보낸다. 흐름이 없는 계획의 승인 요청은 전과 같다.
-    - 흐름은 조각마다 고른다. 고르지 않은 조각은 계획 본문에 `composition`이 없고 `plan_sha`가 전과 같다. 승인이 `409 composition_changed`면 계획은 승인되지 않고 남는다. 수정(`PATCH`)에서 `composition`을 보내지 않은 조각은 지금 값을 그대로 두고, `null`은 값을 지우고, `selector`는 지금 파일 내용으로 다시 묶는다. 다시 시도도 시작하기 전에 같은 `sha256`을 확인한다.
   - **정직한 4-힌트 `annotations`:** 읽기 2종(`get_project_status`, `read_worker_digest`)은 `readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false`, 쓰기 3종(`start_session`, `message_session`, `plan_slices`)은 `readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false`를 선언한다.
   - **단일 봉투 및 이중 응답:** 모든 도구 응답은 `{schema, ok, error, data}` 단일 봉투를 사용하며 `structuredContent`와 `content[0].text`를 함께 반환한다.
   - **Class A 호스트 브리지 7대 가드:** (1) `127.0.0.1` 루프백 전용 + 턴별 Bearer 토큰 상수 시간 대조·`Host` 검증·`Origin` 거절, (2) `accept()` 동시 연결 세마포어 상한 `>= 32` 및 요청 본문·읽기 기한 제한, (3) `provenance == user`와 `user_turn_id` 결속(단계 ③ `K=1` 단일 슬라이스 즉시 슬롯; 비사용자 턴 및 `message_pm` 연쇄 시작 차단), (4) 단계 ④(`K >= 2`) `plan_slices` 보호 경로·`frozen[]`·`ACTIVE` 임대 교집합 차단 및 사람 승인 CAS(`plan_sha`) 선행, (5) `start_attempted=1` 선영속 + `estop_epoch` 재확인 및 취소된 카드/origin 재기동·메시지(`409`) 차단, (6) `af` 호출은 §7.1 단일 호출기(`cli.rs`)만 경유하며 카드 고정 `(provider, model, effort)` 임의 대체 금지, (7) 출력 `af-redact` 마스킹 후 바이트 상한 `<= 4,096 B` 강제(`read_worker_digest`는 `[에이전트 보고(미검증)]` 표식 포함).
@@ -3551,7 +3548,7 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 - `GET /api/sessions/:id/worktree-removal`: 인증된 소유자에게 삭제 대상과 확인값(`sessionId`, `projectId`, `worktreePath`, `origin`: `"desk_created" | "external" | "unknown"`, `expectedFingerprint`)을 `200`으로 반환한다. 조회는 세션, 등록 지문, 기간 정리 상태와 제거 시각을 변경하지 않는다. `expectedFingerprint`는 `[sessionId, projectId, normalizedWorktreePath, registeredFingerprint]`(`normalizedWorktreePath`는 `normalize_worktree_path_key` 정규화 결과)의 UTF-8 JSON 직렬화 SHA-256 소문자 64자리 값이며, 전체 등록 지문 대신 대상 결속에만 사용한다. `GET`이 반환할 수 있는 오류는 `401`, `403 owner_required`, `404 session_not_found`, `404 worktree_missing`, `409 af_worktree_forbidden`, `409 session_not_archived`, `409 worktree_removed`, `409 worktree_identity_unavailable`, `503 worktree_inspection_failed`이다. 삭제 대상이 없으면 확인값을 반환하지 않는다.
 - `POST /api/sessions/:id/worktree-removal`: `{ sessionId, projectId, worktreePath, expectedFingerprint, confirm: true }`를 엄격히 검증하며(`force`, `owned`, `managed`, `origin` 등 추가 필드 거절), 저장된 대상과 확인값을 다시 비교하고 §49.4의 모든 검사를 적용한다. 성공 응답은 `200` `{ session, worktree: { status: "removed", reason: null, message } }`이며, `session.worktreeRemovedAt`은 실제 제거 시각을 담는다.
 
-삭제 요청은 활성 세션을 중지하거나 열린 터미널을 종료하지 않는다. 기존 보관 요청의 `force`는 수동 삭제 권한을 부여하지 않는다. 성공하면 해당 연결 워크트리 폴더와 그 연결 등록만 제거하며, 브랜치·세션·턴·메시지·체크포인트·실행 기록을 삭제하지 않는다.
+삭제 요청은 활성 세션을 중지하거나 열린 터미널을 종료하지 않는다. 기존 보관 요청의 `force`는 수동 삭제 권한을 부여하지 않는다. 성공하면 해당 연결 워크트리 폴더와 그 연결 등록만 제거하며, 브랜치·세션·턴·메시지·체크포인트·실행 기록을 삭제하지 않는다. 대화 삭제는 §54를 따른다.
 
 | HTTP | `error.code` | 조건 |
 |---:|---|---|
@@ -4349,6 +4346,24 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 
 ---
 
+## 54. 일반 Desk 대화 삭제 (`#2977`)
+
+> **승인됨(2026-12-23).** 소유자 결정(2026-12-23): 삭제는 바로 영구이고, 끝나지 않은 일이 있으면 거절하며, 프로바이더 폴더는 건드리지 않고, 백업을 되돌릴 때 지운 목록을 다시 적용한다.
+
+대화에는 보관과 삭제가 있다. 보관은 되돌릴 수 있다. 삭제는 되돌릴 수 없다.
+
+- `DELETE /api/sessions/:id`는 로컬 소유자와 `mobile:standard`(허용 프로젝트 안)만 부른다. `mobile:readonly`는 `403`이다. 허용 프로젝트 밖의 대화는 없는 대화와 같은 `404`다.
+- 답하는 중, 미결 승인, 대기 중인 말, 열린 터미널, 보관하지 않은 `af` 결속 대화, 남은 작업 대화가 있으면 `409`와 까닭을 돌려주고 아무것도 바꾸지 않는다. `af` 원장은 고치지 않는다.
+- 삭제가 받아들여진 때부터 그 대화는 목록, 검색, 조회, 보내기, 되돌리기에 없다.
+- 메시지, 첨부, 검색 색인, 대기 중인 말, 이어 쓰기 정보, 할 일을 지운다. 그 대화를 근거로 승인한 기억은 무효로 한다.
+- 사용량, 작업 원장, 실행 기록, PR, 커밋, 브랜치는 지우지 않는다.
+- 작업 폴더는 §49의 안전 검사와 올린 작업 검사를 모두 지날 때만 지운다. 폴더를 남기면 그 대화의 체크포인트도 남기고 까닭을 돌려준다.
+- 프로바이더 CLI가 자기 폴더에 남긴 기록은 지우지 않는다.
+- 서버가 중간에 멈추면 다시 켠 뒤 이어서 지운다. 백업을 되돌릴 때도 지운 목록을 다시 적용한다.
+- `capabilities`의 `sessions.delete`가 꺼지면 이 경로는 `503 capability_unavailable`이다. 이미 접수한 삭제의 배경 정리는 계속한다.
+
+---
+
 ## 변경 기록
 
 ### 2026-12-23 · #2882 이름만으로 빈 프로젝트 만들기
@@ -4412,10 +4427,6 @@ PM 병렬 계획의 수정·승인·거절·다시 시도를 데스크톱 소유
 ### 2026-12-23 · #2738 로그인 실패 뒤 새 대화로 보내는 이전 내용
 
 `§26.7`의 "동시 실행·외부 변경 차단"에 로그인 실패 뒤의 규칙을 더했다. 로그인이 한 번 실패하면 서버는 기존 대화를 재개하지 않는데, 이때 이전 내용까지 빠져 같은 계정으로 다시 로그인한 사용자도 맥락을 잃었다. 비교할 신원 값이 없으면 다른 계정으로 로그인했어도 이전 내용이 간다. 프로바이더가 신원 값을 주지 않는 경우는 소유자가 2026-12-23에 승인했고([기록](https://github.com/chonamdoo/agentflow-desk/issues/2738#issuecomment-7976440293)), 서버를 다시 켜서 기록이 없는 경우는 PM이 2026-12-23에 확인했다. 구현은 `#2886`이다. 계정 전환, 인용, 자동 압축, 봇이 실패한 뒤의 다음 말이 이전 내용을 보내는 동작은 이 결정에 들어가지 않는다. `retryPrompt`·`lastPrompt` 금지도 그대로다.
-
-### 2026-12-23 · #2874 PM의 병렬 계획에 작업 흐름을 담는 계약
-
-`§18.4`의 `plan_slices`에 조각마다 고르는 `composition`을 더했다. 근거는 PM 승인(2026-12-23)이다: PM이 작업 흐름을 고르고, 사용자가 만든 흐름도 포함한다. 고른 흐름은 파일의 `sha256`과 함께 계획 본문과 `plan_sha`에 들어가고, 웹과 Mac의 승인 카드가 그 이름을 보인다. 승인할 때와 각 작업을 시작하기 직전에 `sha256`을 다시 확인하고, 다르면 `composition_changed`로 시작하지 않는다. 흐름을 보여 주지 못하는 옛 앱은 흐름이 든 계획을 승인할 수 없다(소유자 승인, 2026-12-23): 승인 요청에 `compositionsShown: true`가 없으면 `composition_not_shown`이다. 흐름을 고르지 않은 계획의 본문, `plan_sha`, 승인 요청과 `af`로 가는 인자는 전과 같다. 도구 수, 권한, `af` 동사와 판은 바뀌지 않는다. 영향 범위는 `af-desk-server`, 웹과 Mac 앱이다.
 
 ### 2026-12-23 · #2874 PM이 작업을 시작할 때 작업 흐름을 고르는 계약
 

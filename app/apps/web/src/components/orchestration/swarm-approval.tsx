@@ -20,12 +20,6 @@ import {
   swarmBatchesQueryKey,
 } from "@/lib/swarm-batch-events";
 import { draftsLocked, useConnectionStore } from "@/stores/connection";
-import {
-  PlanWorkflow,
-  planRefusalToast,
-  type ShownWorkflows,
-  shownWorkflows,
-} from "./plan-workflow";
 
 const VISIBLE_BATCH_STATES = new Set<SwarmBatchState>([
   "proposed",
@@ -167,23 +161,22 @@ export function SwarmApproval({ projectId, updatedAt }: { projectId: string; upd
       batchId,
       planSha,
       action,
-      shown,
     }: {
       scopeProjectId: string;
       batchId: string;
       planSha: string;
       action: "approve" | "reject";
-      shown: ShownWorkflows;
     }) => {
       if (isClientDisconnected()) return Promise.reject(createOfflineApiError(lang));
-      return orchestration.decideBatch(scopeProjectId, batchId, planSha, action, ...shown);
+      return orchestration.decideBatch(scopeProjectId, batchId, planSha, action);
     },
     onSuccess: (result, { action }) => {
       if (result.dispatchError) {
-        const started = t("role.swarmStarted", {
-          count: result.slices.filter((s) => s.afRunId).length,
+        toast.error(result.dispatchError.message, {
+          description: t("role.swarmStarted", {
+            count: result.slices.filter((s) => s.afRunId).length,
+          }),
         });
-        toast.error(...planRefusalToast(result.dispatchError, t, started));
         return;
       }
       if (action === "reject") toast.success(t("role.swarmRejected"));
@@ -193,7 +186,7 @@ export function SwarmApproval({ projectId, updatedAt }: { projectId: string; upd
         );
       }
     },
-    onError: (error) => toast.error(...planRefusalToast(error, t)),
+    onError: (error) => toast.error(error.message),
     onSettled: (_data, _error, { scopeProjectId, batchId }) => settleBatch(scopeProjectId, batchId),
   });
 
@@ -221,12 +214,12 @@ export function SwarmApproval({ projectId, updatedAt }: { projectId: string; upd
         unknown: result.unknown.length,
       });
       if (result.dispatchError) {
-        toast.error(...planRefusalToast(result.dispatchError, t, summary));
+        toast.error(result.dispatchError.message, { description: summary });
         return;
       }
       toast.success(summary);
     },
-    onError: (error) => toast.error(...planRefusalToast(error, t)),
+    onError: (error) => toast.error(error.message),
     onSettled: (_data, _error, { scopeProjectId, batchId }) => settleBatch(scopeProjectId, batchId),
   });
 
@@ -240,12 +233,10 @@ export function SwarmApproval({ projectId, updatedAt }: { projectId: string; upd
 
   const canAct = () => !actionLocked && !isBusy && inFlightBatchesRef.current.size === 0;
 
-  const handleDecide = (batch: SwarmBatchDetail, action: "approve" | "reject") => {
+  const handleDecide = (batchId: string, planSha: string, action: "approve" | "reject") => {
     if (!canAct()) return;
-    const { batchId, planSha } = batch;
-    const shown: ShownWorkflows = action === "approve" ? shownWorkflows(batch.slices) : [];
     inFlightBatchesRef.current.add(batchId);
-    decide.mutate({ scopeProjectId: projectId, batchId, planSha, action, shown });
+    decide.mutate({ scopeProjectId: projectId, batchId, planSha, action });
   };
 
   const handleRetry = (batch: SwarmBatchDetail, sliceRefs: readonly string[]) => {
@@ -411,7 +402,6 @@ export function SwarmApproval({ projectId, updatedAt }: { projectId: string; upd
                     <p className="whitespace-pre-wrap">
                       {slice.task ?? t("role.swarmMissingTask")}
                     </p>
-                    <PlanWorkflow sliceRef={slice.ref} workflow={slice.composition} />
                     <div className="font-mono text-xs text-fg3">{slice.ownedPaths.join(", ")}</div>
                     <code className="font-mono text-xs">{slice.acceptanceCommand}</code>
 
@@ -447,7 +437,7 @@ export function SwarmApproval({ projectId, updatedAt }: { projectId: string; upd
                       actionLocked ||
                       (action === "approve" && batch.slices.some((s) => !s.task))
                     }
-                    onClick={() => handleDecide(batch, action)}
+                    onClick={() => handleDecide(batch.batchId, batch.planSha, action)}
                   >
                     {t(action === "approve" ? "role.swarmApprove" : "role.swarmReject")}
                   </Button>
