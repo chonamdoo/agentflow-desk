@@ -1,6 +1,9 @@
 package com.agentflow.mobile
 
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.test.SemanticsNodeInteraction
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.hasAnyAncestor
@@ -13,6 +16,7 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTextInput
 import androidx.test.core.app.ActivityScenario
 import com.agentflow.mobile.core.model.HostProfile
@@ -176,14 +180,18 @@ class SideChatShellTest {
 
     private fun openSideChat() {
         openTools()
-        composeRule.onNodeWithTag("composer-side-chat-option").performClick()
+        composeRule.onNodeWithTag("composer-side-chat-option").pressInSheet()
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("side-chat-sheet").assertIsDisplayed()
     }
 
     private fun ask(text: String) {
         composeRule.onNode(sideInput).performTextInput(text)
-        composeRule.onNode(sideSend).performClick()
+        composeRule.onNode(sideSend).pressInSheet()
+    }
+
+    private fun SemanticsNodeInteraction.pressInSheet() {
+        assertIsDisplayed().assertIsEnabled().performSemanticsAction(SemanticsActions.OnClick)
     }
 
     @Test
@@ -200,17 +208,17 @@ class SideChatShellTest {
             writes.map { it.first }.filter { it.startsWith("/api/sessions/") },
         )
         assertTrue("""{"question":"남은 자리는 어디에서 계산해?"}""" == writes.first { it.first.endsWith("/side-chat") }.second)
-        composeRule.onNodeWithTag("side-chat-close").performClick()
+        composeRule.onNodeWithTag("side-chat-close").pressInSheet()
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("side-chat-sheet").assertDoesNotExist()
         openSideChat()
         composeRule.onNodeWithText("답 2").assertIsDisplayed()
-        composeRule.onNodeWithTag("side-chat-new").performClick()
+        composeRule.onNodeWithTag("side-chat-new").pressInSheet()
         composeRule.waitUntil(30_000) {
             composeRule.waitForIdle()
             composeRule.onAllNodes(hasTestTag("side-chat-past-s-side")).fetchSemanticsNodes().isNotEmpty()
         }
-        composeRule.onNodeWithTag("side-chat-past-s-side").performClick()
+        composeRule.onNodeWithTag("side-chat-past-s-side").pressInSheet()
         await("답 1")
     }
 
@@ -221,8 +229,8 @@ class SideChatShellTest {
         openSideChat()
         ask("남은 자리는 어디에서 계산해?")
         await("어느 날짜를 볼까요?")
-        composeRule.onNodeWithTag("session-question-option-r1-q0_o1").performScrollTo().performClick()
-        composeRule.onNodeWithTag("session-question-submit-r1").performScrollTo().performClick()
+        composeRule.onNodeWithTag("session-question-option-r1-q0_o1").performScrollTo().pressInSheet()
+        composeRule.onNodeWithTag("session-question-submit-r1").performScrollTo().pressInSheet()
         composeRule.waitUntil(30_000) { questionStatus == "completed" }
         val (path, body) = writes.last { it.first.startsWith("/api/sessions/") }
         assertEquals("/api/sessions/s-side/respond", path)
@@ -253,7 +261,7 @@ class SideChatShellTest {
         composeRule.onNodeWithText("하던 일은 두고 잠깐 물어보기").performClick()
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("side-chat-sheet").assertIsDisplayed()
-        composeRule.onNodeWithTag("side-chat-close").performClick()
+        composeRule.onNodeWithTag("side-chat-close").pressInSheet()
         composeRule.waitForIdle()
         composeRule.onNode(hasSetTextAction()).assertTextContains("> 모집 기간을 넣었어요.", substring = true)
         assertTrue(writes.none { it.first.startsWith("/api/sessions/") })
