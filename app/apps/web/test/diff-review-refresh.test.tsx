@@ -141,7 +141,7 @@ function renderPanel(opts: { turnDiff?: Promise<void> } = {}) {
       expect(document.querySelector(`[data-row="${rowNowShown}"]`)).not.toBeNull(),
     );
   };
-  return { ...view, checkpoint, sendMessage };
+  return { ...view, checkpoint, sendMessage, patch };
 }
 
 /** Comment on a row with the diff's "+", type `text` and, unless `open`, save it. */
@@ -186,6 +186,22 @@ afterEach(() => {
 });
 
 describe("Diff review comments when the diff refreshes", () => {
+  it("keeps comments and an open draft in reach when the patch can't be drawn", async () => {
+    const { patch, queryClient } = renderPanel();
+    await commentOn("additions:2", "Return early when empty.");
+    await commentOn("additions:3", "Name it total.", { open: true });
+
+    patch.current = guarded + guarded.replaceAll(path, "src/other.ts");
+    await queryClient.invalidateQueries({ queryKey: ["diff", sid] });
+    await waitFor(() => expect(screen.queryByTestId("patch")).toBeNull());
+
+    expect(screen.getByText("Return early when empty.")).toBeTruthy();
+    const draft = screen.getByRole("textbox", { name: /^Comment on/ }) as HTMLTextAreaElement;
+    expect(draft.value).toBe("Name it total.");
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(sendButton().disabled).toBe(false);
+  });
+
   it("keeps a comment under its line when the agent adds lines above it", async () => {
     const { checkpoint, sendMessage } = renderPanel();
     await commentOn("additions:2", "Return early when empty.");

@@ -8,10 +8,12 @@ export function PlainPatch({
   file,
   wrap,
   actions,
+  children,
 }: {
   file: DiffFile;
   wrap: boolean;
   actions: ReactNode;
+  children: ReactNode;
 }) {
   const { t } = useI18n();
   const lines = changedLines(file.patch);
@@ -41,6 +43,7 @@ export function PlainPatch({
       ) : (
         <p className="px-3 py-1.5 text-xs text-muted-foreground">{t("diff.noChangedLines")}</p>
       )}
+      {children}
     </>
   );
 }

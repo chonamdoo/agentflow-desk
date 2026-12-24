@@ -501,7 +501,15 @@ function FilePatch({
       ) : !open ? (
         <CollapsedFile file={file} actions={actions} onOpen={() => setOpened(true)} />
       ) : patch === null ? (
-        <PlainPatch file={file} wrap={options.wrap} actions={actions} />
+        <PlainPatch file={file} wrap={options.wrap} actions={actions}>
+          {annotations.map((a) => (
+            <LineComments
+              key={`${a.side}:${a.lineNumber}`}
+              sessionId={sessionId}
+              ids={a.metadata}
+            />
+          ))}
+        </PlainPatch>
       ) : (
         <PatchDiff
           patch={patch}
