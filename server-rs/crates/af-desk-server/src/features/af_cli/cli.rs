@@ -430,6 +430,8 @@ pub async fn handle(
         } else {
             BTreeMap::new()
         };
+        let worker_model_before_step_models =
+            crate::policy_shadow::extract_explicit_worker_model(&argv);
         let worker_effort_is_max =
             (op == "start" || op == "pm-start") && requested_effort_is_max(&body, &argv);
         let stage_effort_is_max = stage_overrides
@@ -626,7 +628,7 @@ pub async fn handle(
                 .eq("start")
                 .then(|| requested_start_model(&body))
                 .flatten()
-                .or_else(|| crate::policy_shadow::extract_explicit_worker_model(&argv));
+                .or(worker_model_before_step_models);
             let start_explicit_model = requested_explicit_model.clone();
             let stage_policy_targets: Vec<(String, String)> = stage_overrides
                 .values()
@@ -1964,7 +1966,7 @@ fn build_reconcile_argv(body: &Value) -> Result<Option<ScreenAfOpTarget>, Screen
     Ok(Some((out, needs_project)))
 }
 
-pub(super) fn non_empty_body_str<'a>(body: &'a Value, keys: &[&str]) -> Option<&'a str> {
+pub(crate) fn non_empty_body_str<'a>(body: &'a Value, keys: &[&str]) -> Option<&'a str> {
     for key in keys {
         if let Some(s) = body
             .get(*key)

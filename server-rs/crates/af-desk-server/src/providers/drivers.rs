@@ -52,6 +52,8 @@ use crate::setup_status::{ProbeRules, probe_executable};
 use crate::turn_files::FileEvidence;
 
 const PGID_POLL_INTERVAL: Duration = Duration::from_millis(20);
+#[cfg(unix)]
+const KILLED_GROUP_WAIT: Duration = Duration::from_millis(250);
 const POST_EXIT_PIPE_DRAIN_GRACE: Duration = Duration::from_millis(100);
 const PIPE_READ_CHUNK_BYTES: usize = 8_192;
 pub(crate) const MAX_USAGE_LINE_BYTES: usize = 16 * 1024 * 1024;
@@ -2627,6 +2629,64 @@ pub(crate) async fn reap_process_group_async(pgid: u32, grace: Duration) {
     }
     let _ = signal_process_group(pgid, "TERM");
     finish_reap_process_group_async(pgid, grace).await;
+}
+
+#[cfg(unix)]
+async fn has_running_group_member(pgid: u32) -> bool {
+    let group = pgid.to_string();
+    for ps_bin in ["/bin/ps", "/usr/bin/ps"] {
+        let listed = tokio::process::Command::new(ps_bin)
+            .args(["-ax", "-o", "pgid=", "-o", "stat="])
+            .env("LC_ALL", "C")
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .await;
+        match listed {
+            Ok(out) if out.status.success() => {
+                return String::from_utf8_lossy(&out.stdout).lines().any(|line| {
+                    let mut columns = line.split_whitespace();
+                    columns.next() == Some(group.as_str())
+                        && columns.next().is_some_and(|stat| !stat.starts_with('Z'))
+                });
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => continue,
+            _ => return true,
+        }
+    }
+    true
+}
+
+#[cfg(unix)]
+async fn group_ends_within(pgid: u32, wait: Duration) -> bool {
+    let deadline = tokio::time::Instant::now() + wait;
+    while has_running_group_member(pgid).await {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        tokio::time::sleep(PGID_POLL_INTERVAL.min(deadline - now)).await;
+    }
+    true
+}
+
+pub(crate) async fn reap_held_process_group(
+    leader: &mut tokio::process::Child,
+    pgid: u32,
+    grace: Duration,
+) {
+    #[cfg(unix)]
+    if is_safe_child_pgid(pgid) {
+        for (signal, wait) in [("TERM", grace), ("KILL", KILLED_GROUP_WAIT)] {
+            let _ = signal_process_group(pgid, signal);
+            if group_ends_within(pgid, wait).await {
+                break;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (pgid, grace);
+    let _ = leader.wait().await;
 }
 
 pub(crate) async fn reap_child_process_group(pgid: Option<u32>, grace: Duration) {
