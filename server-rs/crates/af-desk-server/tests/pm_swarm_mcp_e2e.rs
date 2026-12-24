@@ -18,6 +18,8 @@ use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
 
+#[path = "support/pm_workflow_plan.rs"]
+mod workflow_plan;
 #[path = "support/pm_workflow_start.rs"]
 mod workflow_start;
 

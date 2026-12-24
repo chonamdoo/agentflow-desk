@@ -249,6 +249,7 @@ mod tests {
             provider: "claude".to_string(),
             model: "m".to_string(),
             effort: None,
+            composition: None,
             work: PmWorkFields {
                 completion,
                 depends_on: depends_on.iter().map(ToString::to_string).collect(),
