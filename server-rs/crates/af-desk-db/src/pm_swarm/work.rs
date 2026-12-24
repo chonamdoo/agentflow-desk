@@ -1396,11 +1396,29 @@ impl DeskDb {
 
     pub fn active_pm_work_sessions(&self) -> Result<Vec<(String, String)>, DbError> {
         self.with_conn(|conn| {
-            Ok(unfinished_session_tasks(conn)?
+            let mut stmt = conn.prepare("SELECT provider FROM sessions WHERE id = ?1")?;
+            unfinished_session_tasks(conn)?
                 .into_iter()
                 .filter(PmWorkTask::has_active_turn)
-                .filter_map(|task| Some((task.session_id?, task.slice.pinned_provider)))
-                .collect())
+                .filter_map(|task| task.session_id)
+                .map(|session_id| -> Result<(String, String), DbError> {
+                    let provider = stmt.query_row([&session_id], |r| r.get(0))?;
+                    Ok((session_id, provider))
+                })
+                .collect()
+        })
+    }
+
+    pub fn pm_work_session_provider(&self, slice_id: &str) -> Result<Option<String>, DbError> {
+        self.with_conn(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT s.provider FROM pm_swarm_slices p \
+                     JOIN sessions s ON s.id = p.session_id WHERE p.slice_id = ?1",
+                    [slice_id],
+                    |r| r.get(0),
+                )
+                .optional()?)
         })
     }
 }
