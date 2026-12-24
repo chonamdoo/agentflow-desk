@@ -174,7 +174,8 @@ async fn handle_af_retro_proposals_get(ctx: &Batch2Context<'_>) -> Response<Full
         .filter(|s| !s.is_empty());
 
     let scope = crate::mobile_project_guard::actor_read_scope(ctx.actor);
-    if scope.is_restricted() {
+    let is_scoped = scope.is_restricted();
+    if is_scoped {
         let Some(wanted) = project_id.clone() else {
             return json_error_opts(
                 StatusCode::FORBIDDEN,
@@ -239,8 +240,15 @@ async fn handle_af_retro_proposals_get(ctx: &Batch2Context<'_>) -> Response<Full
         };
     };
 
-    let pid_lookup = project_id.clone();
-    let project = match run_db(ctx.db, move |db| db.get_project(&pid_lookup)).await {
+    let mut pid_lookup = project_id.clone();
+    let project = match run_db(ctx.db, move |db| {
+        if is_scoped {
+            Registry::aliases(db)?.storage_id(&mut pid_lookup);
+        }
+        db.get_project(&pid_lookup)
+    })
+    .await
+    {
         Ok(proj) => proj,
         Err(_) => return project_not_found(ctx, &project_id),
     };

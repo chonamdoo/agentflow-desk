@@ -67,7 +67,7 @@ afterEach(() => {
 });
 
 describe("ADR-0005 Unified 4-Noun IA, Conversational Bot Chat & GenUI Alignment", () => {
-  it("renders strictly 1 <aside> in AppShell on /bots/$botId and preserves all 22 routes", async () => {
+  it("renders strictly 1 <aside> in AppShell on /bots/$botId and preserves all 23 routes", async () => {
     act(() => {
       useLocaleStore.getState().setLanguage("ko");
     });
@@ -124,7 +124,7 @@ describe("ADR-0005 Unified 4-Noun IA, Conversational Bot Chat & GenUI Alignment"
 
     await screen.findByTestId("bot-thread-view", {}, { timeout: 5000 });
     expect(container.querySelectorAll("aside")).toHaveLength(1);
-    expect(screen.getByTestId("sidebar-tree-root").textContent).toContain("홈");
+    expect(screen.getByTestId("sidebar-tree-root").textContent).not.toContain("홈");
     expect(screen.getByTestId("sidebar-tree-root").textContent).toContain("확인");
     expect(screen.getByTestId("sidebar-projects")).toBeTruthy();
     expect(screen.getByTestId("sidebar-bots-section")).toBeTruthy();
@@ -133,6 +133,7 @@ describe("ADR-0005 Unified 4-Noun IA, Conversational Bot Chat & GenUI Alignment"
 
     const routesToCheck = [
       "/",
+      "/home",
       "/think",
       "/inbox?item=ib-audit",
       "/search?q=audit",
@@ -436,7 +437,7 @@ describe("ADR-0005 Unified 4-Noun IA, Conversational Bot Chat & GenUI Alignment"
       { withRouter: true },
     );
 
-    await screen.findByTestId("sidebar-home");
+    await screen.findByTestId("sidebar-inbox");
     const primaryText = stripDiagnosticsText(container);
     expect(primaryText).not.toContain("no_git_sha");
     expect(primaryText).not.toMatch(FORBIDDEN_PRIMARY_COPY_RE);

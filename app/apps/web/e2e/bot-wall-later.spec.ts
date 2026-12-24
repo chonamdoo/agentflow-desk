@@ -1,12 +1,12 @@
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { expect, test } from "@playwright/test";
-import { startE2eServer } from "./support/server";
+import { LOST_CONNECTION, startProxiedServer } from "./support/proxied-server";
 
 test("Later leaves a paused bot run waiting, Stop cancels it and Finish completes it", async ({
   page,
 }) => {
-  const server = await startE2eServer();
+  const server = await startProxiedServer();
   const withDb = <T>(use: (db: DatabaseSync) => T): T => {
     const db = new DatabaseSync(join(server.home, "agentflow.db"));
     try {
@@ -66,7 +66,7 @@ test("Later leaves a paused bot run waiting, Stop cancels it and Finish complete
     expect(sent).toEqual([]);
 
     await openBot();
-    await page.route("**/browser/wall/resolve", (route) => route.abort(), { times: 1 });
+    server.onPageRequest(/\/browser\/wall\/resolve$/, () => LOST_CONNECTION, { times: 1 });
     await page.getByTestId("bot-browser-wall-abort-btn").click();
     await expect(page.getByTestId("bot-browser-wall-error")).toBeVisible();
     await expect(page.getByTestId("bot-browser-wall-card")).toBeVisible();

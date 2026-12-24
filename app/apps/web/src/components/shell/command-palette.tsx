@@ -4,11 +4,9 @@ import {
   Activity,
   AlertCircle,
   ArrowRightLeft,
-  Bot,
   Cpu,
   FolderPlus,
   GitFork,
-  Inbox,
   Keyboard,
   Languages,
   Layers,
@@ -21,6 +19,7 @@ import {
   Rocket,
   ScanSearch,
   Settings,
+  ShieldCheck,
   SlidersHorizontal,
   Square,
   TextSearch,
@@ -46,6 +45,7 @@ import { useI18n } from "@/lib/i18n";
 import { useSnapshot } from "@/lib/queries";
 import { canMakeAutomation, useSessionActions } from "@/lib/session-actions";
 import { formatCombo, type ShortcutId, shortcut } from "@/lib/shortcuts";
+import { useToggleRightPanel } from "@/lib/side-chat";
 import { useLayoutStore } from "@/stores/layout";
 import { useThemeStore } from "@/stores/theme";
 import { useUiStore } from "@/stores/ui";
@@ -210,6 +210,7 @@ export function CommandPalette() {
     : SETTINGS.filter((section) => section !== "utility");
   const navigate = useNavigate();
   const layout = useLayoutStore();
+  const togglePanel = useToggleRightPanel();
   const toggleTheme = useThemeStore((s) => s.toggle);
   const { lang, setLanguage, t } = useI18n();
   const { update } = useSettings();
@@ -271,7 +272,7 @@ export function CommandPalette() {
                 testId="palette-next-waiting"
                 icon={<AlertCircle className="text-[var(--needs,var(--status-waiting))]" />}
                 label={t("palette.nextWaiting")}
-                hint={`${oldestWaiting.title} · ${ago(oldestWaiting.createdAt)}`}
+                hint={`${oldestWaiting.title} · ${ago(oldestWaiting.createdAt, lang)}`}
                 value={`next item needing attention waiting inbox ${oldestWaiting.title}`}
                 keys="inbox"
                 onSelect={run(() => navigate({ to: "/inbox", search: { item: oldestWaiting.id } }))}
@@ -280,13 +281,7 @@ export function CommandPalette() {
           )}
           <CommandGroup heading={t("palette.groupGoTo")}>
             <Row
-              icon={<Bot className="text-[var(--ember,var(--primary))]" />}
-              label={t("nav.orchestrator")}
-              keys="orchestrator"
-              onSelect={run(() => navigate({ to: "/" }))}
-            />
-            <Row
-              icon={<Inbox />}
+              icon={<ShieldCheck />}
               label={t("nav.inbox")}
               keys="inbox"
               onSelect={run(() => navigate({ to: "/inbox" }))}
@@ -426,7 +421,7 @@ export function CommandPalette() {
               icon={<PanelRight />}
               label={t("palette.toggleRightPanel")}
               keys="rightPanel"
-              onSelect={run(() => layout.toggleRight())}
+              onSelect={run(() => togglePanel())}
             />
             <Row
               icon={<Moon />}

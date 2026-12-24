@@ -58,6 +58,11 @@ import { SwarmApproval } from "./swarm-approval";
 export const roleDraftKey = (role: OrchestrationRole, projectId: string | null) =>
   role === "orchestrator" ? "role:orchestrator" : `role:pm:${projectId}`;
 
+function newestCreatedFirst(a: Session, b: Session) {
+  if (a.createdAt !== b.createdAt) return a.createdAt < b.createdAt ? 1 : -1;
+  return a.id < b.id ? 1 : -1;
+}
+
 export function useRoleSession(
   role: OrchestrationRole,
   projectId: string | null,
@@ -71,9 +76,7 @@ export function useRoleSession(
       (role === "orchestrator" || item.projectId === projectId);
     const byRef = ref ? s.sessions.find((item) => item.id === ref && matches(item)) : undefined;
     if (byRef) return byRef;
-    return s.sessions
-      .filter(matches)
-      .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt))[0];
+    return s.sessions.filter(matches).sort(newestCreatedFirst)[0];
   }, undefined);
 }
 
@@ -99,12 +102,17 @@ function renderHomeTargetSelector(
     return undefined;
   }
   return (
-    <HomeProjectTargetPicker
-      projects={controller.projects}
-      selectedProjectId={controller.selectedProjectId}
-      disabled={disabled}
-      onSelect={controller.setSelectedProjectId}
-    />
+    <div
+      data-testid="home-target-bar"
+      className="flex shrink-0 items-center border-b border-[var(--line)] px-[var(--s4u)] py-[var(--s2u)]"
+    >
+      <HomeProjectTargetPicker
+        projects={controller.projects}
+        selectedProjectId={controller.selectedProjectId}
+        disabled={disabled}
+        onSelect={controller.setSelectedProjectId}
+      />
+    </div>
   );
 }
 
@@ -571,7 +579,6 @@ export function StartComposer({
         onCaret={setCaret}
         onOpenSuggestions={suggestions.reopen}
         textareaRef={ref}
-        aboveBox={renderHomeTargetSelector(activeHomeController, isBusy)}
         pinnedBanner={pinnedBanner}
         newConversation
         focusOnMount={(role === "orchestrator" || focusedStart) && !drawerNav}
@@ -746,6 +753,9 @@ export function RoleChat({
     <Fragment key={`${epoch}:${activeDraftKey}`}>{empty(activeDraftKey, composing)}</Fragment>
   );
   const isHome = role === "orchestrator";
+  const homeTargetBar = isHome
+    ? renderHomeTargetSelector(homeController, homeController.isBusy)
+    : undefined;
   const showHeader = !hideHeader && (!hideDesktopHeader || drawerNav);
   if (session) {
     return (
@@ -756,6 +766,7 @@ export function RoleChat({
       >
         <ThreadView
           sessionId={session.id}
+          hideProjectMenu={hideHeader}
           empty={starters}
           pinnedBanner={pinnedBanner}
           beforeSend={beforeSend}
@@ -772,9 +783,7 @@ export function RoleChat({
               <SwarmApproval projectId={projectId} updatedAt={session.updatedAt} />
             ) : undefined
           }
-          composerAboveBox={
-            isHome ? renderHomeTargetSelector(homeController, homeController.isBusy) : undefined
-          }
+          belowHeader={homeTargetBar}
           checkInterceptSend={isHome ? homeController.checkIntercept : undefined}
           onInterceptBlocked={isHome ? homeController.reportBlocked : undefined}
           onInterceptSend={isHome ? homeController.sendTargeted : undefined}
@@ -805,6 +814,7 @@ export function RoleChat({
           </span>
         </header>
       )}
+      {homeTargetBar}
       <div
         className="flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto scroll-py-3 scroll-thin sm:min-h-28"
         data-testid="role-chat-starters"
