@@ -196,15 +196,9 @@ fun ProjectSessionScreen(
             },
         )
     }
-    val lastQuestionId = state.messages.lastOrNull { it.role == BotChatRole.USER }?.messageId
-    val noticeQuestionId = remember(
-        parityState.approvalNotice,
-        parityState.approvalsError,
-        parityState.toolApprovals.isEmpty(),
-    ) { lastQuestionId }
     val hasApprovalNotice = parityState.approvalNotice != null || parityState.approvalsError != null
     val showsApprovalsAtEnd = parityState.toolApprovals.isNotEmpty() ||
-        (hasApprovalNotice && noticeQuestionId == lastQuestionId)
+        (hasApprovalNotice && parityState.noticeQuestionId == state.lastQuestionId)
     val composerFocusRequester = remember(state.sessionId) { FocusRequester() }
     var todoSheetOpen by rememberSaveable(state.sessionId) { mutableStateOf(false) }
     var lastFocusedRevision by rememberSaveable(state.sessionId) {
