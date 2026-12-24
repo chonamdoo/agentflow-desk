@@ -1873,6 +1873,36 @@ async fn a_stored_account_named_like_the_default_login_is_not_opened_by_the_defa
         assert_eq!(answered["turns"][1]["status"], "completed", "{answered}");
         assert_eq!(fx.received()[1]["account"], "host", "{provider}");
 
+        let (st, queued) = fx
+            .api(
+                Method::POST,
+                &format!("{host_path}/queue"),
+                Some(json!({ "text": "queued question" })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::CREATED, "{provider}: {queued}");
+        let queued_id = queued["message"]["id"].as_str().expect("queued id");
+        let (st, sent) = fx
+            .api(
+                Method::POST,
+                &format!("{host_path}/queue/{queued_id}/send-now"),
+                Some(json!({})),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "{provider}: {sent}");
+        tokio::time::timeout(TIMEOUT, async {
+            loop {
+                let (_, detail) = fx.api(Method::GET, &host_path, None).await;
+                if detail["turns"][2]["status"] == "completed" {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        })
+        .await
+        .expect("queued turn completes");
+        assert_eq!(fx.received()[2]["account"], "host", "{provider}");
+
         let made = fx.create_session(&project, provider, None).await;
         let waiting = made["sessionId"].as_str().expect("chat").to_string();
         fx.create_account(&named, provider, "Named").await;
