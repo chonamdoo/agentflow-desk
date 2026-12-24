@@ -524,7 +524,7 @@ CI_STAGE_INVENTORY=(
   "7|repo_guards|run_stage_7|Rust repo guards|${LINT_DIFF_REL}"
   "8|provider_conformance|run_stage_8|provider conformance + bot permission e2e suites|${SERVER_MANIFEST_REL}:${DESK_SERVER_PKG}::${SERVER_TEST_TARGETS_SUMMARY}::${SERVER_LIB_TEST_FILTERS_SUMMARY}"
   "9|af_arch_lint|run_stage_9|af-arch-lint architecture boundary & meta-policy gate|${SERVER_MANIFEST_REL}:${ARCH_LINT_PKG},${ARCH_RULES_REL}"
-  "10|desk_tools_and_zero_python|run_stage_10|af-desk-tools offline deterministic self-tests, contract parity, model drift & zero-python gate|git:zero-python,${SERVER_MANIFEST_REL}:${STAGE10_PKGS_SUMMARY},${SERVER_MANIFEST_REL}:${JOURNEY_RUNNER_PKG}::${STAGE10_JOURNEY_RUNNER_E2E_SUMMARY},${SERVER_MANIFEST_REL}:${DESK_SERVER_PKG}::${STAGE10_SERVER_ISOLATED_E2E_SUMMARY},${GPUI_MANIFEST_REL}:${DESK_PROTOCOL_PKG}::property_client+${STAGE10_DESK_PROTOCOL_UNIT_SUMMARY},app/apps/web/test/property-client.test.ts,app/apps/web/e2e/property-marketplace.journey.ts,${GENERATED_CONTRACTS_REL},${SPACING_TOKENS_SPEC_REL},${COLORS_TOKENS_SPEC_REL},${PRIMITIVES_TOKENS_SPEC_REL},${MODEL_MANIFEST_REL}:check_model_drift"
+  "10|desk_tools_and_zero_python|run_stage_10|af-desk-tools offline deterministic self-tests, contract parity, model drift & zero-python gate|git:zero-python,${SERVER_MANIFEST_REL}:${STAGE10_PKGS_SUMMARY},${SERVER_MANIFEST_REL}:${JOURNEY_RUNNER_PKG}::${STAGE10_JOURNEY_RUNNER_E2E_SUMMARY},${SERVER_MANIFEST_REL}:${DESK_SERVER_PKG}::${STAGE10_SERVER_ISOLATED_E2E_SUMMARY},${GPUI_MANIFEST_REL}:${DESK_PROTOCOL_PKG}::property_client+${STAGE10_DESK_PROTOCOL_UNIT_SUMMARY},app:vitest@codeden/web+@codeden/contracts,app/apps/web/e2e/property-marketplace.journey.ts,app/apps/web/e2e/bots-c55-memory-live.spec.ts,${GENERATED_CONTRACTS_REL},${SPACING_TOKENS_SPEC_REL},${COLORS_TOKENS_SPEC_REL},${PRIMITIVES_TOKENS_SPEC_REL},${MODEL_MANIFEST_REL}:check_model_drift"
   "11|release_wiring_ratchet|run_stage_11|Release wiring & audit ratchet (G1/G3/G5 --release) + desk-protocol real-server e2e|${SERVER_MANIFEST_REL}:${DESK_SERVER_PKG}::${G1_WIRING_TEST_TARGET}+${DESK_TOOLS_PKG},${GPUI_MANIFEST_REL}:${DESK_PROTOCOL_PKG}::lib+$(join_by '+' "${DESK_PROTOCOL_E2E_TEST_TARGETS[@]}")"
   "12|journeys_and_redlist|run_stage_12|Journeys (report-only) & red-list --expect-fail gate|${SERVER_MANIFEST_REL}:${JOURNEY_RUNNER_PKG}+${DESK_SERVER_PKG},tests/journeys,tests/journeys-redlist"
 )
@@ -774,7 +774,7 @@ run_stage_10() {
 
   cargo test --locked --manifest-path "$GPUI_MANIFEST" -p "$DESK_PROTOCOL_PKG" --test property_client || return 1
   cargo test --locked --manifest-path "$GPUI_MANIFEST" -p "$DESK_PROTOCOL_PKG" "${STAGE10_DESK_PROTOCOL_UNIT_ARGS[@]}" || return 1
-  pnpm --dir "$REPO_ROOT/app/apps/web" exec vitest run test/property-client.test.ts || return 1
+  pnpm --dir "$REPO_ROOT/app" exec vitest run --project @codeden/web --project @codeden/contracts || return 1
   cargo build --locked --manifest-path "$SERVER_MANIFEST" -p "$DESK_SERVER_PKG" --bin "$DESK_SERVER_PKG" || return 1
   local desk_server_bin="$(resolve_server_target_dir)/debug/$DESK_SERVER_PKG"
   if [ ! -x "$desk_server_bin" ]; then
@@ -783,6 +783,10 @@ run_stage_10() {
   fi
   AFDESK_SERVER_BIN="$desk_server_bin" \
     pnpm --dir "$REPO_ROOT/app/apps/web" exec tsx e2e/property-marketplace.journey.ts || return 1
+  pnpm --dir "$REPO_ROOT/app/apps/web" run build || return 1
+  pnpm --dir "$REPO_ROOT/app/apps/web" exec playwright install chromium || return 1
+  AFDESK_SERVER_BIN="$desk_server_bin" \
+    pnpm --dir "$REPO_ROOT/app/apps/web" exec playwright test e2e/bots-c55-memory-live.spec.ts || return 1
   AFDESK_SERVER_BIN="$desk_server_bin" \
     cargo test --locked --manifest-path "$SERVER_MANIFEST" -p "$JOURNEY_RUNNER_PKG" "${STAGE10_JOURNEY_RUNNER_E2E_ARGS[@]}" || return 1
   desk_server_test "${STAGE10_SERVER_ISOLATED_E2E_ARGS[@]}" || return 1
