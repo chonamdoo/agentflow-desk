@@ -5,8 +5,10 @@ import type { ReactNode } from "react";
 import { Button } from "@/components/ui/button";
 import { useClient } from "@/lib/api";
 import { formatBytes } from "@/lib/format";
+import { useI18n } from "@/lib/i18n";
 import type { WorkEntry } from "@/lib/transcript/timeline";
 import { cn } from "@/lib/utils";
+import { hidesWholeOutput } from "./tool-summary";
 
 /**
  * What the "output was cut" bar says. `shownBytes` is the transcript's copy and `liveBytes` all
@@ -40,6 +42,8 @@ export interface ShownOutput {
   text: string;
   /** The bar saying the output was cut, with Show full output; null when nothing was cut. */
   notice: ReactNode;
+  /** The server hid the whole output: `text` is empty and `notice` says why. */
+  hidden: boolean;
 }
 
 interface Target {
@@ -48,12 +52,33 @@ interface Target {
 }
 
 /**
- * A tool call's output as the transcript shows it. When its copy was cut (`truncated`), the
+ * A tool call's output as the transcript shows it, or why there is none to show when the server
+ * hid all of it. The cut bar stays under that reason, so the stored output can still be loaded.
+ */
+export function useShownOutput(sessionId: string, entry: WorkEntry): ShownOutput {
+  const { t } = useI18n();
+  const { text, notice } = useCutOutput(sessionId, entry);
+  const error = entry.kind === "tool_call" ? entry.error?.message : undefined;
+  if (!hidesWholeOutput(text, error)) return { text, notice, hidden: false };
+  return {
+    text: "",
+    hidden: true,
+    notice: (
+      <>
+        <p className="font-sans text-2xs text-muted-foreground">{t("thread.work.outputHidden")}</p>
+        {notice}
+      </>
+    ),
+  };
+}
+
+/**
+ * The transcript's copy of the output, or the stored one. When its copy was cut (`truncated`), the
  * notice says how much is shown and loads what the server stored on demand (§6). A load belongs
  * to the item it was made for: a result or a request still in flight for another item is never
  * shown. A load while the command still runs is a snapshot until "Back to live output".
  */
-export function useShownOutput(sessionId: string, entry: WorkEntry): ShownOutput {
+function useCutOutput(sessionId: string, entry: WorkEntry): Omit<ShownOutput, "hidden"> {
   const client = useClient();
   const load = useMutation({
     mutationFn: (t: Target) => client.getToolOutput(t.sessionId, t.itemId),

@@ -3,7 +3,8 @@ import { cn } from "@/lib/utils";
 
 /**
  * Live command output: monospace, capped height, pinned to the bottom while streaming.
- * `notice` (output was cut, see `useShownOutput`) sits between the command and its output.
+ * `notice` (output was cut or hidden, see `useShownOutput`) sits between the command and its
+ * output. A `hidden` output leaves only the notice.
  */
 export function CommandOutput({
   command,
@@ -12,6 +13,7 @@ export function CommandOutput({
   exitCode,
   cwd,
   notice,
+  hidden = false,
 }: {
   command: string;
   output: string;
@@ -19,6 +21,7 @@ export function CommandOutput({
   exitCode?: number | null;
   cwd?: string;
   notice?: ReactNode;
+  hidden?: boolean;
 }) {
   const ref = useRef<HTMLPreElement>(null);
   const pinned = useRef(true);
@@ -50,8 +53,12 @@ export function CommandOutput({
           </span>
         )}
       </div>
-      {notice && <div className="border-b border-border bg-muted/30 px-3 py-0.5">{notice}</div>}
-      {output ? (
+      {notice && (
+        <div className={cn("bg-muted/30 px-3 py-0.5", !hidden && "border-b border-border")}>
+          {notice}
+        </div>
+      )}
+      {hidden ? null : output ? (
         <pre
           ref={ref}
           onScroll={(e) => {
