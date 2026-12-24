@@ -70,7 +70,7 @@ fn is_still_open(status: &str) -> bool {
     )
 }
 
-fn is_steps_tool(update: &Value) -> bool {
+pub(super) fn is_steps_tool(update: &Value) -> bool {
     let text = |key: &str| update.get(key).and_then(Value::as_str).map(str::trim);
     match text("name") {
         Some(name) => name == STEPS_TOOL,
@@ -119,7 +119,9 @@ mod tests {
                     assert_eq!(status, NormalizedItemStatus::InProgress);
                     Value::Array(todos.iter().map(|todo| todo.to_wire_json()).collect())
                 }
-                NormalizedProgressEvent::Subagent { .. } => panic!("expected a to-do list"),
+                NormalizedProgressEvent::Subagent { .. } | NormalizedProgressEvent::ToolCall(_) => {
+                    panic!("expected a to-do list")
+                }
             })
             .collect()
     }
