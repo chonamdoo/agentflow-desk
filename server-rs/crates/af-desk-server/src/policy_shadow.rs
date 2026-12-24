@@ -201,7 +201,7 @@ impl TurnProvenance {
 
 pub fn elevation_grant_for_actor(actor: &str) -> ElevationGrant {
     let trimmed = actor.trim();
-    if crate::oncall_repro::is_owner_approval_actor(trimmed) {
+    if crate::http_primitives::is_owner_approval_actor(trimmed) {
         ElevationGrant::Owner
     } else if trimmed == "mobile:standard" || trimmed.starts_with("mobile:") {
         ElevationGrant::MobileStandard
@@ -2669,7 +2669,7 @@ pub async fn activate_estop_and_sweep(
     realtime: &Arc<crate::event_hub::Batch4State>,
 ) -> Result<Value, DbError> {
     let (res, expired_tool_approval_ids) =
-        crate::routes_batch1::run_db(db, |d| d.set_estop_with_expired_approvals(true)).await?;
+        crate::http_primitives::run_db(db, |d| d.set_estop_with_expired_approvals(true)).await?;
     for aid in &expired_tool_approval_ids {
         state.tool_approvals.notify_decided(aid);
     }
@@ -2693,7 +2693,7 @@ pub async fn activate_estop_and_sweep(
 
     state.sync_global_hold(db).await;
 
-    let sweep_result = crate::routes_batch1::run_db(db, move |d| {
+    let sweep_result = crate::http_primitives::run_db(db, move |d| {
         let mut first_err = None;
         let mut touched_ids = Vec::new();
         let mut open_ids = d.list_non_af_sessions_with_open_turns()?;

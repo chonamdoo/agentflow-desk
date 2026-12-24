@@ -21,18 +21,19 @@ use http_body_util::Full;
 use hyper::Response;
 use serde_json::{Value, json};
 
+use crate::batch1_context::db_error_response;
 use crate::bot_chat_runner::{
     BotChatOrigin, BotChatRuntime, apply_direct_turn_options, prepare_bot_chat_turn,
     prepare_direct_chat_turn, resolve_account_runtime_env, spawn_bot_chat_turn,
 };
 use crate::chat_attachments::PendingUploads;
 use crate::event_hub::sync_db_events_and_notify;
+use crate::http_primitives::run_db;
 use crate::providers::{
     AccountRuntimeEnv, EffectiveInstructions, IsolationScope, ResolvedPermission,
     SupportedProvider, TurnInstructions, TurnRequest,
     drivers::{ProviderCli, TurnHandles, run_turn},
 };
-use crate::routes_batch1::{db_error_response, run_db};
 use crate::routes_batch3::qa_summary_turn::{
     ModelOneShotRequest, ModelOneShotResponse, ProposedQaToolCall, QaSummaryTurnParams,
     TextOnlyModelExecutor, TextOnlyProviderTarget, execute_qa_summary_turn, is_non_chat_mode,

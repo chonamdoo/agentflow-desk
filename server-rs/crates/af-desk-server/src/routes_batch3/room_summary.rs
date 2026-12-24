@@ -7,12 +7,13 @@ use hyper::Response;
 use serde_json::{Value, json};
 
 use crate::auth::try_decode_uri_component;
+use crate::batch1_context::db_error_response;
 use crate::event_hub::sync_db_events_and_notify;
+use crate::http_primitives::run_db;
 use crate::room_runner::{
     RoomReplyTarget, RoomRunRequest, cancel_active_room_run, has_blocking_active_room_run,
     spawn_room_run,
 };
-use crate::routes_batch1::{db_error_response, run_db};
 use crate::routes_batch3::Batch3Context;
 use crate::routes_batch3::bots_platform::room_runner_runtime;
 use crate::routes_wave0::json_response_opts;

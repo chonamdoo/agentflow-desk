@@ -29,7 +29,6 @@ use tokio::sync::{Mutex as AsyncMutex, broadcast, watch};
 use tokio::time::timeout;
 use uuid::Uuid;
 
-use crate::approved_recall::RecallProjectScope;
 use crate::computer_use::helper_client::{
     DEFAULT_RPC_TIMEOUT, HelperClient, HelperClientError, HelperSpawnConfig, ManagedChildPid,
     current_platform_name, discover_helper_binary, open_permissions_pane, probe_helper_permissions,
@@ -48,8 +47,9 @@ use crate::computer_use::takeover::{
 use crate::computer_use::tree_diff::TreeDiffStore;
 use crate::event_hub::{Batch4State, sync_db_events_and_notify};
 use crate::features::read_api::registry::Registry;
+use crate::http_primitives::run_db;
 use crate::mobile_project_scope::bot_in_scope;
-use crate::routes_batch1::run_db;
+use crate::recall_scope::RecallProjectScope;
 
 const CIRCUIT_CRASH_WINDOW: Duration = Duration::from_secs(60);
 const CIRCUIT_CRASH_THRESHOLD: usize = 3;

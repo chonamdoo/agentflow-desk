@@ -39,7 +39,7 @@ enum ResolveConflictBody {
 }
 
 pub(super) fn owner(actor: &str) -> Result<(), DbError> {
-    if crate::oncall_repro::is_owner_approval_actor(actor) {
+    if crate::http_primitives::is_owner_approval_actor(actor) {
         Ok(())
     } else {
         Err(DbError::Forbidden {
@@ -208,10 +208,10 @@ mod tests {
         AuthConfig, AuthDecision, AuthVerifiers, IngressMode,
         authorize_request_with_verifiers_and_mode,
     };
+    use crate::batch2_state::Batch2State;
     use crate::config::HostMode;
     use crate::event_hub::Batch4State;
     use crate::model_discovery::ModelDiscoveryCache;
-    use crate::batch2_state::Batch2State;
     use crate::routes_batch3::{Batch3Context, Batch3State};
     use crate::routes_wave0::HostRuntimeState;
     use crate::ssh_attach::{DeviceExchangeInput, SshAttachManager};

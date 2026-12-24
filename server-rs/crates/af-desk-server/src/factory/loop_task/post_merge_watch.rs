@@ -17,7 +17,7 @@ use crate::capability::Reason;
 pub(crate) use crate::capability::misc::regression_watch_state as capability_state;
 use crate::event_hub::sync_db_events_and_notify;
 use crate::factory::ports::{InboxNotice, PortError, RepoRef};
-use crate::routes_batch1::run_db;
+use crate::http_primitives::run_db;
 
 pub const UNSHIP_TRIGGER: &str = "Remove the polling in factory/loop_task/post_merge_watch.rs (read_signals and its call to GithubPort::commit_runs) and the factory.regression_watch capability gate when the af core reports post-merge CI, deployment and health results as events. Keep the state transitions, the pause, the inbox notice and the manual resume in af-factory-core and af-desk-db. Behavior after removal must equal AFDESK_B_OFF=1: no new watch starts, a running watch closes as unknown without reading, and a confirmed failure stays paused until a person resumes the factory.";
 

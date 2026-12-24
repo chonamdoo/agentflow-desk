@@ -22,6 +22,7 @@ use af_skill_bundle::verify::LoadedSkillReceiptEntry;
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
+use crate::account_selection::select_active_account_for_provider;
 use crate::agent_instructions::{
     AutoSkillsPolicy, MAX_AUTO_SKILLS_PROMPT_BYTES, RepoInstructionFiles, SkillDeliveryMode,
     ensure_readonly_staged_skills_dir, format_resumed_turn_skill_reminder,
@@ -38,6 +39,7 @@ use crate::bot_chat_runner::{
 };
 use crate::cli_output::MAX_ERROR_MESSAGE_CHARS;
 use crate::event_hub::{Batch4State, sync_db_events_and_notify};
+use crate::http_primitives::run_db;
 use crate::prompt_compaction::{
     CompactionMessage, CompactionToolEvent, compact_structured_checkpoint,
     render_handoff_summary_block, render_handoff_summary_block_with_executor,
@@ -56,35 +58,30 @@ use crate::providers::{
     ResolvedPermission, StreamDialect, SupportedProvider, TurnExecutionEvidence,
     TurnExecutionEvidenceSink, TurnInstructions, TurnRequest, TurnTransport, UsageMode,
 };
-use crate::routes_batch1::run_db;
-use crate::routes_batch2::providers_secrets::select_active_account_for_provider;
 use crate::runtime_state::ActiveTurnHandle;
 use crate::session_state::SessionRuntimeState;
 use crate::turn_files::FileEvidence;
 
-#[cfg(test)]
-pub(crate) use crate::cli_output::validate_codex_startup_timeouts;
 pub use crate::cli_output::{
     CODEX_CLIENT_STARTUP_TIMEOUT, CODEX_SERVER_STARTUP_TIMEOUT, InvocationTrace,
     MAX_CLI_STDERR_BYTES, MAX_CLI_STDOUT_BYTES, tool_profile_for_session_role,
 };
 pub(crate) use crate::cli_output::{
-    MIN_PROGRESS_HEARTBEAT_INTERVAL, classify_cli_turn_error, codex_startup_timeout_duration,
-    collect_rate_limits_from_value, effective_permission_policy, effective_tool_profile_for_policy,
-    extract_claude_or_agy_tool_events, extract_codex_item_tool_event,
-    extract_preformatted_activity_events, format_auth_required_message, format_usage_limit_message,
-    inactivity_timeout_duration, parse_generic_rate_limits, push_activity_event,
-    summarize_tool_input, text_indicates_rate_limit, upsert_rate_limit_entry,
+    classify_cli_turn_error, extract_claude_or_agy_tool_events, push_activity_event,
 };
+#[cfg(test)]
+pub(crate) use crate::cli_output::{
+    collect_rate_limits_from_value, validate_codex_startup_timeouts,
+};
+#[cfg(test)]
+pub(crate) use crate::cli_turn_types::turn_timeout_duration;
 pub use crate::cli_turn_types::{
     CliCacheMetrics, CliRateLimitWindow, CliUsageSnapshot, ParsedCliOutput, SessionCostSpan,
     SessionCostTotal, ToolProfile, TurnPermissionPolicy,
 };
 pub(crate) use crate::cli_turn_types::{
     CliProgressSignal, CliTurnError, FileEvidenceSink, ProviderCliOutput, UsageSnapshotSink,
-    pgid_reap_grace_duration, turn_timeout_duration,
 };
-pub(crate) use crate::providers::drivers::append_capped_chunk;
 pub use crate::providers::drivers::{
     build_enriched_path, build_enriched_path_with_system_dirs, finalize_capped_stream_bytes,
     is_safe_child_pgid,
@@ -624,13 +621,11 @@ pub fn format_session_turn_context_for_date(
             "[Turn Context]\n{}",
             format_utc_date_instruction(utc_date)
         )),
-        "orchestrator" => Some(
-            crate::home_text::format_home_turn_context(
-                utc_date,
-                project_names,
-                fleet_counter,
-            ),
-        ),
+        "orchestrator" => Some(crate::home_text::format_home_turn_context(
+            utc_date,
+            project_names,
+            fleet_counter,
+        )),
         _ => None,
     }
 }
@@ -3045,8 +3040,7 @@ pub fn infer_session_auto_skills_policy(
 
     let mut pinned_skill_ids = Vec::new();
     let mut seen_pins = HashSet::new();
-    if let Some(slug) =
-        turn_prompt.and_then(crate::routes_batch3::qa_summary_turn::parse_leading_slash_skill)
+    if let Some(slug) = turn_prompt.and_then(crate::slash_skill::parse_leading_slash_skill)
         && seen_pins.insert(slug.to_string())
     {
         pinned_skill_ids.push(slug.to_string());
@@ -3573,8 +3567,7 @@ async fn prepare_session_turn_context_with_options(
         .await
     };
 
-    let explicit_slash_skill =
-        crate::routes_batch3::qa_summary_turn::parse_leading_slash_skill(prompt);
+    let explicit_slash_skill = crate::slash_skill::parse_leading_slash_skill(prompt);
     let skill_scan_dir = project_meta.skill_scan_dir.clone().or_else(|| {
         explicit_slash_skill.map(|_| {
             project_meta
@@ -4561,10 +4554,7 @@ struct ModelTelemetryParams<'a> {
 }
 
 #[cfg(any(test, feature = "test-support"))]
-pub fn capture_test_cli_stream(
-    provider: &str,
-    stdout: &str,
-) -> (ParsedCliOutput, Option<Value>) {
+pub fn capture_test_cli_stream(provider: &str, stdout: &str) -> (ParsedCliOutput, Option<Value>) {
     let sink = FileEvidenceSink::default();
     let dialect = SupportedProvider::from_id(provider).map(SupportedProvider::stream_dialect);
     let mut tracker = match dialect {
@@ -9910,9 +9900,7 @@ pub fn spawn_session_turn_with_provenance(
                                 rec.updated_snapshot.as_ref(),
                             )
                         {
-                            crate::routes_batch2::providers_secrets::persist_probe_entry(
-                                &data_dir, acct_id, snap,
-                            );
+                            crate::account_selection::persist_probe_entry(&data_dir, acct_id, snap);
                         }
                         (rec.code, rec.message)
                     } else {
@@ -16823,10 +16811,10 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                 af_desk_db::DeskDb::open_in_memory(Some(&migrations)).expect("db"),
             );
             let state = std::sync::Arc::new(crate::session_state::SessionRuntimeState::new(
-            std::sync::Arc::new(crate::runtime_state::BotRuntimeState::new(
-                std::sync::Arc::new(crate::runtime_state::ExecEnvState::default()),
-            )),
-        ));
+                std::sync::Arc::new(crate::runtime_state::BotRuntimeState::new(
+                    std::sync::Arc::new(crate::runtime_state::ExecEnvState::default()),
+                )),
+            ));
             *state.env.test_provider_bin.lock().expect("lock") = Some(claude_mock);
             let realtime = std::sync::Arc::new(crate::event_hub::Batch4State::default());
             let (proj, _) = db
@@ -17479,12 +17467,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         *state.test_utility_executor.lock().expect("lock") =
             Some(super::Arc::new(FixedExec("UTILITY_RESEED_SUMMARY_OK")));
         let (ctx_enabled, _) = super::resolve_handoff_context_for_session(
-            &db,
-            &state,
-            &data_dir,
-            &sess,
-            next_tid,
-            true,
+            &db, &state, &data_dir, &sess, next_tid, true,
         )
         .await
         .expect("reseed enabled");
@@ -17507,12 +17490,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         )
         .expect("write disabled settings");
         let (ctx_disabled, _) = super::resolve_handoff_context_for_session(
-            &db,
-            &state,
-            &data_dir,
-            &sess,
-            next_tid,
-            true,
+            &db, &state, &data_dir, &sess, next_tid, true,
         )
         .await
         .expect("reseed disabled");
@@ -17531,12 +17509,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         )
         .expect("write auto settings");
         let (ctx_auto, _) = super::resolve_handoff_context_for_session(
-            &db,
-            &state,
-            &data_dir,
-            &sess,
-            next_tid,
-            true,
+            &db, &state, &data_dir, &sess, next_tid, true,
         )
         .await
         .expect("reseed auto");

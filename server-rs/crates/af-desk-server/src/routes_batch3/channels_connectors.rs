@@ -13,7 +13,8 @@ use hyper::Response;
 use serde_json::{Map, Value, json};
 
 use crate::auth::IngressMode;
-use crate::routes_batch1::{db_error_response, parse_query_map, run_db};
+use crate::batch1_context::db_error_response;
+use crate::http_primitives::{parse_query_map, run_db};
 use crate::routes_batch3::Batch3Context;
 use crate::routes_batch3::channels_ops;
 use crate::routes_batch3::connectors_runtime::{

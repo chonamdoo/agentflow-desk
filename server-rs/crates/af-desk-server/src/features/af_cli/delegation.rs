@@ -29,8 +29,8 @@ use crate::features::af_cli::cli::{
 use crate::features::af_cli::completion_receipt::AfRunReceipt;
 use crate::features::af_cli::js_json::JsValue;
 use crate::features::af_cli::tamper_verdict_gate::{self, GitDiffError, TamperOutcome};
+use crate::http_primitives::run_db;
 use crate::providers::SupportedProvider;
-use crate::routes_batch1::run_db;
 
 const DEFAULT_DELEGATION_POLL_MS: u64 = 2_000;
 const MIN_DELEGATION_POLL_MS: u64 = 20;

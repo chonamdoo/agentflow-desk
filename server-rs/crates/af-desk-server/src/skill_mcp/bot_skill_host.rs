@@ -327,7 +327,7 @@ impl BotSkillContext {
                 "\n<loaded-skill name=\"{}\">\n{}\n</loaded-skill>\n",
                 pin.name, text
             ));
-            crate::session_runner::push_activity_event(
+            crate::cli_output::push_activity_event(
                 &mut self.events,
                 "skill",
                 &pin.name,

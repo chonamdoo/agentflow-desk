@@ -9,6 +9,7 @@ use af_protocol::policy::ConfigWriteRoot;
 use af_protocol::providers::{ProviderId, ProviderRegistration};
 use serde_json::{Value, json};
 
+use crate::cli_turn_types::CliRateLimitWindow;
 use crate::providers::drivers::frame_prompt;
 use crate::providers::{
     AccountEnvSpec, ApiKeyEnv, BotRouting, Capabilities, CliUpdateSpec, ConfigRootSpec,
@@ -19,7 +20,6 @@ use crate::providers::{
     StreamDialect, StructuredProgressSupport, TurnLauncher, TurnOutput, TurnRequest, TurnSpec,
     TurnTransport, VisualDecisionSupport,
 };
-use crate::session_runner::CliRateLimitWindow;
 use crate::setup_status::{
     SetupCheck, SetupProbeEnv, base_provider_check, elapsed_ms, locate_provider_binary,
 };

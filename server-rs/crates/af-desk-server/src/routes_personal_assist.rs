@@ -11,8 +11,8 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use crate::capability::{Capability, ProbeCtx, State, capability_state, unavailable_response};
+use crate::http_primitives::run_db;
 use crate::personal_access::{PersonalAssistContext, PersonalAssistGrant};
-use crate::routes_batch1::run_db;
 use crate::routes_batch3::Batch3Context;
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 
@@ -195,7 +195,7 @@ fn required_query(
     req: &PersonalAssistRequest<'_>,
     key: &str,
 ) -> Result<String, Box<Response<Full<Bytes>>>> {
-    crate::routes_batch1::parse_query_map(req.raw_query)
+    crate::http_primitives::parse_query_map(req.raw_query)
         .get(key)
         .cloned()
         .ok_or_else(|| {
@@ -306,7 +306,7 @@ async fn change_style<T: Send + 'static>(
 }
 
 pub(crate) fn retired_signal(actor: &str, host: Option<&str>, skip: bool) -> Response<Full<Bytes>> {
-    let (status, code) = if crate::oncall_repro::is_owner_approval_actor(actor) {
+    let (status, code) = if crate::http_primitives::is_owner_approval_actor(actor) {
         (StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed")
     } else {
         (StatusCode::FORBIDDEN, "owner_required")

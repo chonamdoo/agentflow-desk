@@ -7,6 +7,7 @@ use http_body_util::Full;
 use serde_json::{Value, json};
 
 use crate::artifact_security::with_sandboxed_artifact_headers;
+use crate::batch1_context::{Batch1Context, db_error_response};
 use crate::event_hub::sync_db_events_and_notify;
 use crate::features::browser_core::policy::{
     BotBrowserCapabilityConfig, BrowserTool, evaluate_tool_request, reject_credential_tool,
@@ -20,8 +21,8 @@ use crate::features::browser_core::wall::{
     WallDetection, WallDetectionInput, WallDetector, WallResolveAction, guard_browser_interaction,
     resolve_human_wall,
 };
+use crate::http_primitives::run_db;
 use crate::qa_browser::png_diff::{decode_png, encode_rgba_png_bytes};
-use crate::routes_batch1::{Batch1Context, db_error_response, run_db};
 use crate::routes_batch3::Batch3Context;
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 

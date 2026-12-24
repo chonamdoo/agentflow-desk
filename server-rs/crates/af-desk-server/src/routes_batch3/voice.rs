@@ -25,8 +25,8 @@ use sha2::{Digest, Sha256};
 use tokio::{io::AsyncWriteExt, process::Command, sync::watch};
 use url::Url;
 
+use crate::http_primitives::parse_query_map;
 use crate::http_primitives::{parse_json_body_opts, validate_ssrf_remote_image_url};
-use crate::routes_batch1::parse_query_map;
 use crate::routes_batch3::{Batch3Context, connectors_runtime::resolve_vault};
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 use crate::vault::scrub_child_command_env;

@@ -15,9 +15,10 @@ use hyper::Response;
 use serde_json::{Map, Value, json};
 
 use crate::auth::IngressMode;
+use crate::batch1_context::{Batch1Context, db_error_response};
 use crate::config::HostMode;
 use crate::event_hub::sync_db_events_and_notify;
-use crate::routes_batch1::{Batch1Context, db_error_response, run_db};
+use crate::http_primitives::run_db;
 use crate::routes_batch3::Batch3Context;
 use crate::routes_batch3::bot_templates::first_chat_proposal_for_template;
 use crate::routes_batch3::connectors_runtime::{

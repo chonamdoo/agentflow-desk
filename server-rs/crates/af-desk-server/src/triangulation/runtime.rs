@@ -22,6 +22,7 @@ use super::{
     extract_second_vote_from_turn_output, has_valid_proposer_recommendation,
     is_triangulation_disabled, is_triangulation_owner_actor, plan_triangulation, run_triangulation,
 };
+use crate::http_primitives::run_db;
 use crate::{
     agy_routing::{RoutingCall, RoutingToolset},
     decision_evidence::{CardEvidence, CardTriangulation, OptionClaims},
@@ -32,7 +33,6 @@ use crate::{
         SupportedProvider, TurnInstructions, TurnRequest, TurnTransport,
         drivers::{ProviderCli, TurnHandles, run_turn},
     },
-    routes_batch1::run_db,
     routes_wave0::json_response_opts,
     runtime_state::ExecEnvState,
     session_runner::{ToolProfile, TurnPermissionPolicy},
@@ -179,7 +179,7 @@ impl SecondVoteRunner for HostSecondVoteRunner {
             let tri_pid = pid.to_string();
             let tri_model = checker.default_model.clone();
             let tri_account = checker.account_id.clone();
-            let tri_policy = crate::routes_batch1::run_db(&self.db, move |db| {
+            let tri_policy = crate::http_primitives::run_db(&self.db, move |db| {
                 let tri_settings = af_desk_db::read_settings_json(&tri_data_dir);
                 let tri_autonomy = crate::policy_shadow::autonomy_input_for_kind(
                     crate::policy_shadow::ExecutionAutonomyKind::Triangulation,
@@ -991,12 +991,8 @@ mod tests {
         let c = pj(r#"{"prompt":"Q","optionsJson":"[{\"optionId\":\"a\",\"label\":\"A\"}]"}"#);
         let inp = extract_room_card_input(&c, None, None).expect("c");
         let san = sanitize_second_vote_input(&inp, "same_provider");
-        let runner = HostSecondVoteRunner::new(
-            db,
-            Arc::clone(&env),
-            data_dir.clone(),
-            data_dir.clone(),
-        );
+        let runner =
+            HostSecondVoteRunner::new(db, Arc::clone(&env), data_dir.clone(), data_dir.clone());
         let res = runner.request_vote(&cand(P::Claude), &san).await;
         assert_eq!(res.unwrap_err(), "isolated_cwd_required");
         let _ = std::fs::remove_dir_all(sibling_workspace_root(&data_dir));

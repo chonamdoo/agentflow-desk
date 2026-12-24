@@ -8,6 +8,11 @@ use serde_json::{Map, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 
+use crate::cli_output::extract_claude_or_agy_tool_events;
+use crate::cli_turn_types::{
+    CliUsageSnapshot, ParsedCliOutput, SessionCostSpan, SessionCostTotal, ToolProfile,
+    TurnPermissionPolicy,
+};
 use crate::model_discovery::{
     ChildDiscoveryEnv, DISCOVERY_TIMEOUT, apply_child_discovery_env, non_empty_str,
     read_json_line_matching, read_stderr_string, terminate_child,
@@ -25,10 +30,6 @@ use crate::providers::{
     ProviderDescriptor, ProviderError, QuotaProbe, QuotaRefreshPolicy, ResolvedPermission,
     SetupProbe, SetupSpec, StartupTimeout, StreamDialect, SupportedProvider, TurnLauncher,
     TurnOutput, TurnRequest, TurnSpec, TurnTransport, VisualDecisionSupport,
-};
-use crate::session_runner::{
-    CliUsageSnapshot, ParsedCliOutput, SessionCostSpan, SessionCostTotal, ToolProfile,
-    TurnPermissionPolicy, extract_claude_or_agy_tool_events,
 };
 use crate::setup_status::{
     LOGIN_EXPIRY_WARNING_DAYS, SetupCheck, SetupProbeEnv, base_provider_check, elapsed_ms,
@@ -1631,7 +1632,7 @@ impl ClaudeAdapter {
                         &ro.server_name,
                         &ro.allowed_tool_names,
                     );
-                    crate::orchestration::transport::claude::append_pm_swarm_mcp_args(
+                    crate::pm_swarm_argv::claude::append_pm_swarm_mcp_args(
                         &mut args,
                         ro.pm_swarm.as_ref(),
                     );
@@ -1889,7 +1890,7 @@ impl QuotaProbe for ClaudeAdapter {
         _home: &Path,
         _env_path: Option<&str>,
         _account: Option<&Value>,
-    ) -> Option<Vec<crate::session_runner::CliRateLimitWindow>> {
+    ) -> Option<Vec<crate::cli_turn_types::CliRateLimitWindow>> {
         None
     }
 }
@@ -2629,8 +2630,8 @@ mod tests {
 
     use serde_json::json;
 
-    use crate::providers::{ProcessSpec, StartupTimeout, StreamDialect, TurnTransport};
     use crate::cli_turn_types::CliUsageSnapshot;
+    use crate::providers::{ProcessSpec, StartupTimeout, StreamDialect, TurnTransport};
 
     use super::{
         CLAUDE_AUTO_MODE_REJECTION_TTL, ClaudeAutoModeRejectionCache,
@@ -3087,11 +3088,11 @@ mod tests {
 
     #[test]
     fn claude_launch_includes_partial_messages_for_deep_drill_and_session_turns() {
+        use crate::cli_turn_types::{ToolProfile, TurnPermissionPolicy};
         use crate::providers::{
             AccountRuntimeEnv, BotTurnContext, BotWriteMode, EffectiveInstructions, IsolationScope,
             ResolvedPermission, SupportedProvider, TurnInstructions, TurnLauncher, TurnRequest,
         };
-        use crate::cli_turn_types::{ToolProfile, TurnPermissionPolicy};
 
         let instructions =
             TurnInstructions::compose(None, EffectiveInstructions::empty_for_compat());
@@ -3176,11 +3177,11 @@ mod tests {
 
     #[test]
     fn claude_prompt_is_delivered_once_by_stdin_when_supervised_and_by_argv_otherwise() {
+        use crate::cli_turn_types::{ToolProfile, TurnPermissionPolicy};
         use crate::providers::{
             AccountRuntimeEnv, EffectiveInstructions, IsolationScope, ResolvedPermission,
             SupportedProvider, TurnInstructions, TurnRequest,
         };
-        use crate::cli_turn_types::{ToolProfile, TurnPermissionPolicy};
 
         let instructions =
             TurnInstructions::compose(None, EffectiveInstructions::empty_for_compat());
@@ -3405,11 +3406,11 @@ mod tests {
 
     #[test]
     fn claude_readonly_session_emits_dont_ask_and_scoped_read_grep_glob_for_cwd_and_extra_dirs() {
+        use crate::cli_turn_types::{ToolProfile, TurnPermissionPolicy};
         use crate::providers::{
             AccountRuntimeEnv, EffectiveInstructions, IsolationScope, ResolvedPermission,
             SupportedProvider, TurnInstructions, TurnRequest,
         };
-        use crate::cli_turn_types::{ToolProfile, TurnPermissionPolicy};
 
         let root = std::env::temp_dir().join(format!(
             "af-claude-ro-scope-{}",
@@ -3489,11 +3490,11 @@ mod tests {
 
     #[test]
     fn claude_supervised_extra_readable_dirs_unlocks_read_glob_only_never_edit_or_write() {
+        use crate::cli_turn_types::{ToolProfile, TurnPermissionPolicy};
         use crate::providers::{
             AccountRuntimeEnv, EffectiveInstructions, IsolationScope, ResolvedPermission,
             SupportedProvider, TurnInstructions, TurnRequest,
         };
-        use crate::cli_turn_types::{ToolProfile, TurnPermissionPolicy};
 
         let root = std::env::temp_dir().join(format!(
             "af-claude-staged-read-{}",

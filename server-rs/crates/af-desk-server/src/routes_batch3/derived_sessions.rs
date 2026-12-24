@@ -20,14 +20,15 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::auth::{IngressMode, try_decode_uri_component};
+use crate::batch1_context::db_error_response;
 use crate::event_hub::sync_db_events_and_notify;
 use crate::features::af_cli::cli::{
     AfCallKind, AfInvokeOptions, classify_project_add_refusal, invoke_af_with_options,
     parse_project_add_registration, project_add_invoke_error_payload,
 };
 use crate::git_checkpoint::{TempIndexDir, run_isolated_git_env, snapshot_tree};
+use crate::http_primitives::run_db;
 use crate::providers::SupportedProvider;
-use crate::routes_batch1::{db_error_response, run_db};
 use crate::routes_batch3::studios_workbench_factory::{
     is_safe_git_ref, is_safe_repo_rel_path, run_with_workspace_write_lease,
 };

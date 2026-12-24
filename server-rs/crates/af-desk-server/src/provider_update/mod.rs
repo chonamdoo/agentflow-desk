@@ -41,6 +41,8 @@ use crate::af_exec::{
     AfCallKind, AfInvokeError, AfInvokeOptions, default_xdg_af_state_root_if_locked_from,
     invoke_af_with_env, resolve_af_executable_with_default_xdg, resolve_af_executable_with_env,
 };
+use crate::cli_turn_types::pgid_reap_grace_duration;
+use crate::http_primitives::run_db;
 pub use crate::provider_update::lookup::{
     DEFAULT_LOOKUP_FAILURE_BACKOFF_BASE_MS, DEFAULT_LOOKUP_FAILURE_BACKOFF_MAX_MS,
     DEFAULT_LOOKUP_SUCCESS_TTL_MS, LatestVersionSnapshot, LookupCacheConfig, LookupCacheKey,
@@ -81,9 +83,7 @@ use crate::providers::drivers::{
 };
 use crate::providers::{CliUpdateSpec, SupportedProvider};
 use crate::publish_credential::{PublishCredentialHandle, strip_publish_credential_env};
-use crate::routes_batch1::run_db;
 use crate::routes_wave0::{json_error_opts, json_response_opts};
-use crate::session_runner::pgid_reap_grace_duration;
 use crate::setup_status::{SetupProbeEnv, SetupStatusCache, parse_version, run_cli_command};
 
 pub const PROVIDER_UPDATES_FILE_NAME: &str = "provider-updates.json";
@@ -1298,7 +1298,7 @@ impl ProviderUpdateManager {
         let provider_disabled = is_provider_disabled(provider.id(), &disabled_list);
         let estop_active = match db {
             Some(d) => run_db(d, |db_conn| {
-                Ok(crate::policy_shadow::read_estop_fail_closed(db_conn))
+                Ok(crate::stop_guard::read_estop_fail_closed(db_conn))
             })
             .await
             .unwrap_or(true),
@@ -1484,7 +1484,7 @@ impl ProviderUpdateManager {
         };
 
         let estop_active = run_db(req.db, |db| {
-            Ok(crate::policy_shadow::read_estop_fail_closed(db))
+            Ok(crate::stop_guard::read_estop_fail_closed(db))
         })
         .await
         .unwrap_or(true);
@@ -1680,7 +1680,7 @@ impl ProviderUpdateManager {
             };
         }
         let estop_active = run_db(req.db, |db| {
-            Ok(crate::policy_shadow::read_estop_fail_closed(db))
+            Ok(crate::stop_guard::read_estop_fail_closed(db))
         })
         .await
         .unwrap_or(true);
@@ -2046,7 +2046,7 @@ impl ProviderUpdateManager {
         if let Ok(reason) = stop_rx.try_recv() {
             return Some(reason);
         }
-        let estop_active = run_db(db, |d| Ok(crate::policy_shadow::read_estop_fail_closed(d)))
+        let estop_active = run_db(db, |d| Ok(crate::stop_guard::read_estop_fail_closed(d)))
             .await
             .unwrap_or(true);
         if estop_active {

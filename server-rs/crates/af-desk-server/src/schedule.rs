@@ -24,9 +24,9 @@ use crate::bot_chat_runner::{
 use crate::event_hub::{Batch4State, sync_db_events_and_notify};
 use crate::factory::github_gh::GhCli;
 use crate::http_primitives::RouteRequest;
+use crate::http_primitives::{parse_query_map, run_db};
 use crate::lsp_manager::LspManager;
 use crate::power_gate::{BeforeDeliveryGate, PowerGate};
-use crate::routes_batch1::{parse_query_map, run_db};
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 use crate::runtime_state::BotRuntimeState;
 use crate::worktree_identity::WorktreeIdentity;
@@ -6111,8 +6111,7 @@ mod tests {
         db.patch_bot_routine(&bot_id, "rt-pause-cancel", &json!({ "paused": true }))
             .expect("pause routine");
 
-        let guard1 =
-            ActiveRoutineRunGuard::try_register(&state, &r2_id).expect("register guard1");
+        let guard1 = ActiveRoutineRunGuard::try_register(&state, &r2_id).expect("register guard1");
         execute_dispatched_routine_run(
             DispatchedRoutineRun {
                 runtime: BotChatRuntime {
@@ -6162,8 +6161,7 @@ mod tests {
         assert_eq!(fake.stats().active_holds, 1);
         db.archive_bot(&bot_id).expect("archive bot");
 
-        let guard2 =
-            ActiveRoutineRunGuard::try_register(&state, &r3_id).expect("register guard2");
+        let guard2 = ActiveRoutineRunGuard::try_register(&state, &r3_id).expect("register guard2");
         let wait_fut = execute_dispatched_routine_run(
             DispatchedRoutineRun {
                 runtime: BotChatRuntime {

@@ -18,6 +18,9 @@ use crate::features::read_api::registry::Registry;
 use crate::providers::SupportedProvider;
 pub(crate) use crate::turn_control_wire::{
     ClaudeControlChannelReceiver, ClaudeStopTaskCommand, StopTaskWireOutcome,
+};
+#[cfg(test)]
+pub(crate) use crate::turn_control_wire::{
     build_claude_stop_task_request, parse_claude_control_response,
 };
 

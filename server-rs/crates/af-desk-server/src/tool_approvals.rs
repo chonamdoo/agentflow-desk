@@ -23,8 +23,8 @@ use crate::auth::try_decode_uri_component;
 use crate::event_hub::{Batch4State, sync_db_events_and_notify};
 use crate::http_primitives::RouteRequest;
 use crate::http_primitives::db_error_response_opts;
+use crate::http_primitives::{parse_query_map, run_db};
 use crate::providers::SupportedProvider;
-use crate::routes_batch1::{parse_query_map, run_db};
 use crate::routes_wave0::json_response_opts;
 pub use crate::turn_control_wire::{
     CLAUDE_ASK_USER_QUESTION_TOOL, CLAUDE_SUPERVISED_ASK_TOOLS, ClaudeCanUseToolRequest,
@@ -1527,7 +1527,7 @@ pub async fn handle_route(
     trimmed: &str,
     ctx: &RouteRequest<'_>,
     broker: &Arc<ToolApprovalBroker>,
-    read_scope: &(dyn Fn() -> crate::approved_recall::RecallProjectScope + Sync),
+    read_scope: &(dyn Fn() -> crate::recall_scope::RecallProjectScope + Sync),
 ) -> Option<Response<Full<Bytes>>> {
     if *method == Method::GET && trimmed == "/tool-approvals" {
         let scope = read_scope();
@@ -1730,12 +1730,12 @@ async fn handle_decision(
             if af_bound && host_mode == crate::config::HostMode::Normal {
                 return Ok(Ok(()));
             }
-            Ok(crate::policy_shadow::enforce_stop_policy(
+            Ok(crate::stop_guard::enforce_stop_policy(
                 d, host_mode, false, false,
             ))
         })
         .await;
-        if let Err(stop_err) = crate::policy_shadow::enforce_stop_run_db_result(stop_check) {
+        if let Err(stop_err) = crate::stop_guard::enforce_stop_run_db_result(stop_check) {
             return stop_err.http_response(ctx.csp_host, ctx.skip_csp);
         }
     }

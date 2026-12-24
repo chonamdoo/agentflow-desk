@@ -28,6 +28,7 @@ use crate::agent_instructions::RepoInstructionFiles;
 use crate::agy_routing::{RoutingCall, RoutingToolset};
 use crate::bot_shared::ROOM_RESPONSE_GUIDANCE;
 use crate::event_hub::{Batch4State, sync_db_events_and_notify};
+use crate::http_primitives::run_db;
 use crate::power_gate::{BeforeDeliveryGate, PowerGateDeferReason};
 use crate::providers::claude::ingest_claude_value;
 use crate::providers::drivers::{
@@ -42,7 +43,6 @@ use crate::providers::{
     ResolvedPermission, StartupTimeout, SupportedProvider, TurnExecutionEvidence,
     TurnExecutionEvidenceSink, TurnInstructions, TurnRequest, TurnTransport,
 };
-use crate::routes_batch1::run_db;
 use crate::runtime_state::BotRuntimeState;
 #[cfg(any(test, feature = "test-support"))]
 use crate::session_runner::{CliInvocation, CliTurnInvocationInput};

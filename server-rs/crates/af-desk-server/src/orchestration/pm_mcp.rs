@@ -25,6 +25,8 @@ use super::escalation::{
 };
 use super::pm_workflow;
 use super::role_wake::{HomeWakePort, RoleTarget, WakeGrant};
+use crate::http_primitives::run_db;
+use crate::mcp_caller::redact_mcp_output;
 use crate::mcp_contract::{
     ToolAnnotations, envelope_output_schema, err_tool_call_result, ok_tool_call_result,
 };
@@ -33,8 +35,6 @@ use crate::readonly_brief_mcp::{
     MCP_PATH, McpResponse, PROTOCOL_VERSIONS, TempMcpConfigFile, accept_connections,
     handle_mcp_request, random_bearer_token, respond_jsonrpc,
 };
-use crate::routes_batch1::run_db;
-use crate::routes_batch4::mcp_endpoint::redact_mcp_output;
 
 /// Canonical MCP server name for the per-turn PM board server.
 pub const PM_MCP_SERVER_NAME: &str = "afdesk_pm";

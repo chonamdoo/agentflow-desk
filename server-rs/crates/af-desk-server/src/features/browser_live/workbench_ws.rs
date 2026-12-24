@@ -11,7 +11,7 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::Role;
 use uuid::Uuid;
 
-use crate::routes_batch1::{parse_query_map, run_db};
+use crate::http_primitives::{parse_query_map, run_db};
 
 use super::cdp::ScreencastFrame;
 use super::{LiveBrowserManager, WorkbenchBroadcast, WorkbenchSessionSlot, is_safe_browser_id};

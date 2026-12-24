@@ -1,4 +1,4 @@
-use crate::providers::agy_sandbox_profile::{AgyPmSandboxSupport, AgyPmSandboxUnsupportedReason};
+use crate::agy_sandbox_support::{AgyPmSandboxSupport, AgyPmSandboxUnsupportedReason};
 
 use super::{
     Capability, ProbeCtx, Reason, Row, State, Verb, automations_power_gate, available, disabled,
@@ -25,12 +25,12 @@ pub fn agy_pm_sandbox_capability_state_for(support: AgyPmSandboxSupport) -> Stat
 #[cfg(test)]
 pub fn agy_pm_sandbox_capability_state() -> State {
     agy_pm_sandbox_capability_state_for(
-        crate::providers::agy_sandbox_profile::agy_pm_sandbox_effective_support(),
+        crate::agy_sandbox_support::agy_pm_sandbox_effective_support(),
     )
 }
 
 fn providers_agy_read_only(probe: &ProbeCtx<'_>) -> State {
-    use crate::providers::agy_sandbox_profile::{
+    use crate::agy_sandbox_support::{
         agy_pm_sandbox_support_for_desk, agy_pm_sandbox_support_for_settings,
     };
     agy_pm_sandbox_capability_state_for(match probe.settings {

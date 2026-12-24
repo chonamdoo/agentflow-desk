@@ -22,8 +22,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use url::Url;
 
+use crate::batch1_context::db_error_response;
+use crate::http_primitives::run_db;
 use crate::http_primitives::validate_ssrf_remote_image_url;
-use crate::routes_batch1::{db_error_response, run_db};
 use crate::routes_batch3::Batch3Context;
 use crate::routes_wave0::json_response_opts;
 use crate::vault::{

@@ -14,11 +14,12 @@ use hyper::Response;
 use serde_json::{Value, json};
 
 use crate::approved_recall::RecallProjectScope;
+use crate::batch1_context::Batch1Context;
 use crate::capability::{
     CAPABILITY_UNAVAILABLE_CODE, Capability, Reason, State, conversation_quote_state,
     conversation_quote_state_for_data_dir, unavailable_response,
 };
-use crate::routes_batch1::{Batch1Context, run_db};
+use crate::http_primitives::run_db;
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 
 pub use crate::recall_scope::RecallError;
@@ -247,7 +248,7 @@ pub async fn handle_list_recall_audit(ctx: &Batch1Context<'_>) -> Response<Full<
             ctx.skip_csp,
         );
     }
-    let q = crate::routes_batch1::parse_query_map(ctx.raw_query);
+    let q = crate::http_primitives::parse_query_map(ctx.raw_query);
     let limit = match q.get("limit") {
         None => 50usize,
         Some(raw) => match raw.trim().parse::<usize>() {

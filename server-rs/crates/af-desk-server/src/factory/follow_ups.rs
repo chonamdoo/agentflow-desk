@@ -14,7 +14,7 @@ use super::{Registry, project_response};
 use crate::factory::FactoryRouteContext;
 use crate::factory::github_gh::GhCli;
 use crate::factory::ports::{PortError, RepoRef};
-use crate::routes_batch1::run_db;
+use crate::http_primitives::run_db;
 
 const FOLLOW_UP_LABEL: &str = "codeden-follow-up";
 const MAX_SET_TYPE_REASON_CHARS: usize = 500;

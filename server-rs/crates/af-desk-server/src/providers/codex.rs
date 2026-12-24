@@ -10,6 +10,14 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 
 use crate::chat_attachments::{append_attachments_prompt_block, collect_attachment_parent_dirs};
+use crate::cli_output::{
+    extract_codex_item_tool_event, extract_preformatted_activity_events, parse_generic_rate_limits,
+    upsert_rate_limit_entry,
+};
+use crate::cli_turn_types::{
+    CliRateLimitWindow, CliUsageSnapshot, ParsedCliOutput, ToolProfile, TurnPermissionPolicy,
+};
+use crate::mcp_http::READONLY_BRIEF_TOKEN_ENV_VAR;
 use crate::model_discovery::{
     CODEX_MAX_PAGES, ChildDiscoveryEnv, DISCOVERY_TIMEOUT, apply_child_discovery_env,
     non_empty_str, read_json_line_matching, read_stderr_string, resolve_discovery_binary,
@@ -27,12 +35,6 @@ use crate::providers::{
     ProviderAdapter, ProviderDescriptor, QuotaProbe, QuotaRefreshPolicy, ResolvedPermission,
     SetupProbe, SetupSpec, StartupTimeout, StreamDialect, SupportedProvider, TurnLauncher,
     TurnOutput, TurnRequest, TurnSpec, TurnTransport, VisualDecisionSupport,
-};
-use crate::readonly_brief_mcp::READONLY_BRIEF_TOKEN_ENV_VAR;
-use crate::session_runner::{
-    CliRateLimitWindow, CliUsageSnapshot, ParsedCliOutput, ToolProfile, TurnPermissionPolicy,
-    extract_codex_item_tool_event, extract_preformatted_activity_events, parse_generic_rate_limits,
-    upsert_rate_limit_entry,
 };
 use crate::setup_status::{
     SetupCheck, SetupProbeEnv, base_provider_check, contains_ascii_ci, elapsed_ms, fix_cmd,
@@ -689,7 +691,7 @@ impl TurnLauncher for CodexAdapter {
                         &ro.token,
                         &ro.allowed_tool_names,
                     );
-                    crate::orchestration::transport::codex::append_pm_swarm_mcp_args(
+                    crate::pm_swarm_argv::codex::append_pm_swarm_mcp_args(
                         &mut args,
                         &mut env,
                         ro.pm_swarm.as_ref(),
@@ -881,7 +883,7 @@ impl QuotaProbe for CodexAdapter {
         home: &Path,
         env_path: Option<&str>,
         account: Option<&Value>,
-    ) -> Option<Vec<crate::session_runner::CliRateLimitWindow>> {
+    ) -> Option<Vec<crate::cli_turn_types::CliRateLimitWindow>> {
         let bin = resolve_discovery_binary(SupportedProvider::Codex, Some(home), env_path)?;
         let env = subscription_child_env(
             data_dir,
@@ -2009,11 +2011,11 @@ mod tests {
 
     #[test]
     fn codex_passes_fixed_skills_readonly_add_dir_on_turn1_and_preserves_resume_contract() {
+        use crate::cli_turn_types::{ToolProfile, TurnPermissionPolicy};
         use crate::providers::{
             AccountRuntimeEnv, EffectiveInstructions, IsolationScope, ResolvedPermission,
             SupportedProvider, TurnInstructions, TurnRequest,
         };
-        use crate::cli_turn_types::{ToolProfile, TurnPermissionPolicy};
 
         let root = std::env::temp_dir().join(format!(
             "af-codex-staged-dir-{}",
@@ -2149,11 +2151,11 @@ mod tests {
 
     #[test]
     fn codex_supervised_matrix_enforces_readonly_and_never_approval_for_fresh_and_resume() {
+        use crate::cli_turn_types::{ToolProfile, TurnPermissionPolicy};
         use crate::providers::{
             AccountRuntimeEnv, EffectiveInstructions, IsolationScope, ResolvedPermission,
             SupportedProvider, TurnInstructions, TurnRequest,
         };
-        use crate::cli_turn_types::{ToolProfile, TurnPermissionPolicy};
 
         let instructions =
             TurnInstructions::compose(None, EffectiveInstructions::empty_for_compat());
@@ -2239,12 +2241,12 @@ mod tests {
 
     #[test]
     fn codex_interactive_supervised_preserves_readonly_external_mcp_and_excludes_mutating() {
+        use crate::cli_turn_types::{ToolProfile, TurnPermissionPolicy};
         use crate::providers::{
             AccountRuntimeEnv, EffectiveInstructions, ExternalMcpAttachment, ExternalMcpHttpKind,
             ExternalMcpServer, ExternalMcpTransport, IsolationScope, ResolvedPermission,
             SupportedProvider, TurnInstructions, TurnRequest,
         };
-        use crate::cli_turn_types::{ToolProfile, TurnPermissionPolicy};
 
         let instructions =
             TurnInstructions::compose(None, EffectiveInstructions::empty_for_compat());

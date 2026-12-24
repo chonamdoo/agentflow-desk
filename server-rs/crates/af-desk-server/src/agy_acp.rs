@@ -24,19 +24,22 @@ use crate::agy_routing::{
 use crate::chat_attachments::{
     MAX_SINGLE_ATTACHMENT_BYTES, SavedChatAttachment, collect_attachment_parent_dirs, encode_base64,
 };
+use crate::cli_output::{
+    MAX_CLI_STDERR_BYTES, MAX_CLI_STDOUT_BYTES, MIN_PROGRESS_HEARTBEAT_INTERVAL,
+    format_auth_required_message, format_usage_limit_message, push_activity_event,
+    summarize_tool_input, text_indicates_rate_limit,
+};
+use crate::cli_turn_types::{
+    CliProgressSignal, CliTurnError, CliUsageSnapshot, FileEvidenceSink, ParsedCliOutput,
+    ProviderCliOutput, ToolProfile, TurnPermissionPolicy, UsageSnapshotSink,
+    pgid_reap_grace_duration, turn_timeout_duration,
+};
 use crate::providers::agy_usage_probe::AgyProvenanceUsageCache;
 use crate::providers::drivers::{ProcessGroupGuard, reap_child_process_group};
+use crate::providers::drivers::{append_capped_chunk, finalize_capped_stream_bytes};
 use crate::providers::{
     ExternalMcpAttachment, ProviderError, ReadOnlyMcpAttachment, SessionWorkItemsMcpAttachment,
     SkillMcpAttachment, SupportedProvider, TurnExecutionEvidence, TurnExecutionEvidenceSink,
-};
-use crate::session_runner::{
-    CliProgressSignal, CliTurnError, CliUsageSnapshot, FileEvidenceSink, MAX_CLI_STDERR_BYTES,
-    MAX_CLI_STDOUT_BYTES, MIN_PROGRESS_HEARTBEAT_INTERVAL, ParsedCliOutput, ProviderCliOutput,
-    ToolProfile, TurnPermissionPolicy, UsageSnapshotSink, append_capped_chunk,
-    finalize_capped_stream_bytes, format_auth_required_message, format_usage_limit_message,
-    pgid_reap_grace_duration, push_activity_event, summarize_tool_input, text_indicates_rate_limit,
-    turn_timeout_duration,
 };
 
 /// Arguments that start the agy agent as an ACP v1 stdio JSON-RPC server with one process per session.
@@ -3012,7 +3015,7 @@ impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> AcpConnection<W, R> {
         state: &mut TurnState<F>,
         on_match: impl FnOnce(&mut TurnState<F>),
     ) -> Result<Value, AcpFailure> {
-        let inactivity_limit = crate::session_runner::inactivity_timeout_duration();
+        let inactivity_limit = crate::cli_output::inactivity_timeout_duration();
         let mut last_activity = tokio::time::Instant::now();
         loop {
             let remaining = inactivity_limit.saturating_sub(last_activity.elapsed());

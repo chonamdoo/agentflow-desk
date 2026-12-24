@@ -10,10 +10,10 @@ use serde_json::json;
 
 use crate::approved_recall::{RecallProjectScope, RecallScope, recall_scope_for_bearer};
 use crate::auth::IngressMode;
-use crate::features::read_api::registry::Registry;
-use crate::providers::SupportedProvider;
-use crate::routes_batch1::run_db;
 use crate::batch2_state::Batch2State;
+use crate::features::read_api::registry::Registry;
+use crate::http_primitives::run_db;
+use crate::providers::SupportedProvider;
 use crate::routes_batch3::Batch3Context;
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 use crate::ssh_attach::SshAttachManager;
@@ -280,7 +280,7 @@ impl CallerCredentials {
                 writable: true,
             });
         }
-        if crate::oncall_repro::is_owner_approval_actor(&self.actor) {
+        if crate::http_primitives::is_owner_approval_actor(&self.actor) {
             return Ok(LiveCallerAuth {
                 principal: Some(PrincipalKey::Local),
                 scope,

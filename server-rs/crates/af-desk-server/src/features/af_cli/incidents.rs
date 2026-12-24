@@ -21,6 +21,7 @@ use super::cli::{is_canonical_uuid_str, is_diagnostic_user_input_key, sanitize_d
 use crate::boot_hold::boot_hold_response;
 use crate::config::HostMode;
 use crate::features::af_cli::context::AfHttpContext;
+use crate::http_primitives::is_owner_approval_actor;
 #[cfg(test)]
 use crate::incident_store::empty_incidents_store;
 use crate::incident_store::{
@@ -31,7 +32,7 @@ pub use crate::incident_store::{
     IncidentDispatchLedger, IncidentDispatchRecord, IncidentHttpError, IncidentPublishConfig,
     TargetPublishConfig,
 };
-use crate::oncall_repro::{is_oncall_repro_disabled, is_owner_approval_actor};
+use crate::oncall_repro_switch::is_oncall_repro_disabled;
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 
 static AF_INCIDENTS_LOCK: OnceLock<Mutex<()>> = OnceLock::new();

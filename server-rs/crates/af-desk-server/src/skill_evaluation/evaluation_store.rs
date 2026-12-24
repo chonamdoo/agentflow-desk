@@ -66,7 +66,7 @@ fn save(root: &Path, pid: &str, state: State) -> Outcome<()> {
     {
         return Err("storage_error");
     }
-    crate::tailscale_serve::write_json_atomic_durable(&location(root, pid), &record, true)
+    crate::durable_json::write_json_atomic_durable(&location(root, pid), &record, true)
         .map_err(|_| "storage_error")
 }
 

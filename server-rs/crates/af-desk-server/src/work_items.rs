@@ -21,13 +21,13 @@ use hyper::Response;
 use serde_json::{Value, json};
 
 use crate::event_hub::sync_db_events_and_notify;
-use crate::features::realtime::mcp_endpoint::McpCaller;
 use crate::http_primitives::RouteRequest;
+use crate::http_primitives::run_db;
+use crate::mcp_caller::McpCaller;
 use crate::mcp_contract::ToolAnnotations;
 use crate::prompt_compaction::LiveOpenItemRef;
 use crate::providers::{SessionWorkItemsMcpAttachment, SkillTransport, SupportedProvider};
 use crate::readonly_brief_mcp::TempMcpConfigFile;
-use crate::routes_batch1::run_db;
 use crate::routes_wave0::json_response_opts;
 use crate::session_runner::CliUsageSnapshot;
 use crate::session_state::SessionRuntimeState;
@@ -167,7 +167,7 @@ impl SessionMcpScope {
             SESSION_WORK_ITEMS_MCP_TOOLS.to_vec()
         };
         if self != Self::WorkItems && !crate::mcp_schema_compat::is_class_b_off() {
-            names.push(crate::self_improvement::REPORT_HARNESS_ISSUE);
+            names.push(crate::harness_issue_tool::REPORT_HARNESS_ISSUE);
         }
         names
     }

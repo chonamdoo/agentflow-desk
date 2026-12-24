@@ -14,7 +14,8 @@ use serde_json::{Value, json};
 
 use crate::approved_recall::RecallProjectScope;
 use crate::artifact_security::{safe_inline_content_type, with_sandboxed_artifact_headers};
-use crate::routes_batch1::{db_error_response, parse_query_map, run_db};
+use crate::batch1_context::db_error_response;
+use crate::http_primitives::{parse_query_map, run_db};
 use crate::routes_batch3::Batch3Context;
 use crate::routes_batch3::qa_evidence_contract::{
     QaArtifactRef, QaEvidenceListQuery, SegmentId, is_legacy_evidence_alias, legacy_evidence_alias,
@@ -2664,10 +2665,10 @@ mod workbench_subpath_tests {
     use serde_json::Value;
 
     use crate::auth::IngressMode;
+    use crate::batch2_state::Batch2State;
     use crate::config::HostMode;
     use crate::event_hub::Batch4State;
     use crate::model_discovery::ModelDiscoveryCache;
-    use crate::batch2_state::Batch2State;
     use crate::routes_batch3::{Batch3Context, Batch3State, try_handle_batch3};
     use crate::routes_wave0::HostRuntimeState;
 

@@ -767,7 +767,7 @@ impl LspManager {
     pub fn check_estop_active(&self) -> bool {
         self.db
             .as_deref()
-            .is_some_and(crate::policy_shadow::read_estop_fail_closed)
+            .is_some_and(crate::stop_guard::read_estop_fail_closed)
     }
 
     pub async fn status(&self) -> LspManagerStatus {

@@ -19,7 +19,7 @@ use crate::bot_chat_runner::{
     prepare_bot_chat_turn, register_active_bot_turn,
 };
 use crate::event_hub::{Batch4State, sync_db_events_and_notify};
-use crate::routes_batch1::run_db;
+use crate::http_primitives::run_db;
 use crate::routes_batch3::Batch3State;
 
 pub const CONNECTOR_WEBHOOK_RATE_LIMIT_PER_MIN: usize = 60;

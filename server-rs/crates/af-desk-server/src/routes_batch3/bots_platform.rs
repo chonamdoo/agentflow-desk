@@ -36,6 +36,7 @@ use crate::chat_attachments::{
     format_attachments_prompt_block, format_attachments_summary, prepare_room_uploads,
 };
 
+use crate::batch1_context::db_error_response;
 use crate::bot_chat_runner::{
     BotChatRuntime, apply_direct_turn_options, prepare_direct_chat_turn, spawn_bot_chat_turn,
 };
@@ -44,11 +45,11 @@ use crate::features::af_cli::delegation::{
     AfDelegationApprovalBinding, AfDelegationOutcome, AfDelegationParams, DelegationOrigin,
     abort_af_delegation_best_effort, start_af_delegation,
 };
+use crate::http_primitives::{parse_query_map, resolve_contained_path, run_db};
 use crate::room_runner::{
     RoomReplyTarget, RoomRunRequest, RoomRunnerRuntime, cancel_active_room_run,
     halt_active_room_run, has_active_room_run, spawn_room_run,
 };
-use crate::routes_batch1::{db_error_response, parse_query_map, resolve_contained_path, run_db};
 use crate::routes_batch3::Batch3Context;
 use crate::routes_batch3::bot_local_import;
 use crate::routes_batch3::qa_summary_turn::{gate_unbound_proposed_action, parse_proposed_action};
@@ -1307,7 +1308,7 @@ fn materialize_bundled_skill_files(
 }
 
 async fn handle_post_hill_climb_runs(ctx: &Batch3Context<'_>) -> Response<Full<Bytes>> {
-    if !crate::oncall_repro::is_owner_approval_actor(ctx.actor) {
+    if !crate::http_primitives::is_owner_approval_actor(ctx.actor) {
         return ctx.err(
             StatusCode::FORBIDDEN,
             "owner_approval_required",
@@ -1336,7 +1337,7 @@ async fn handle_post_hill_climb_runs(ctx: &Batch3Context<'_>) -> Response<Full<B
     }
 
     let max_rounds = match body.get("maxRounds") {
-        None | Some(Value::Null) => crate::hill_climb_runs::MAX_HILL_ROUNDS_CAP,
+        None | Some(Value::Null) => crate::hill_climb_value::MAX_HILL_ROUNDS_CAP,
         Some(v) => {
             let Some(n) = v.as_u64().and_then(|n| u32::try_from(n).ok()) else {
                 return ctx.err(
@@ -1345,7 +1346,7 @@ async fn handle_post_hill_climb_runs(ctx: &Batch3Context<'_>) -> Response<Full<B
                     "maxRounds must be an integer between 1 and 3.",
                 );
             };
-            if n == 0 || n > crate::hill_climb_runs::MAX_HILL_ROUNDS_CAP {
+            if n == 0 || n > crate::hill_climb_value::MAX_HILL_ROUNDS_CAP {
                 return ctx.err(
                     StatusCode::BAD_REQUEST,
                     "invalid_max_rounds",
@@ -1359,7 +1360,7 @@ async fn handle_post_hill_climb_runs(ctx: &Batch3Context<'_>) -> Response<Full<B
     let candidate_raws: Vec<String> = match body.get("candidatePaths") {
         None | Some(Value::Null) => Vec::new(),
         Some(Value::Array(arr)) => {
-            if arr.len() > crate::hill_climb_runs::MAX_HILL_ROUNDS_CAP as usize {
+            if arr.len() > crate::hill_climb_value::MAX_HILL_ROUNDS_CAP as usize {
                 return ctx.err(
                     StatusCode::BAD_REQUEST,
                     "invalid_candidates",
@@ -1690,13 +1691,13 @@ async fn handle_post_hill_climb_runs(ctx: &Batch3Context<'_>) -> Response<Full<B
             );
         }
         if let Some(summary) =
-            crate::hill_climb_runs::parse_hill_climb_run_value(&output_path, &val)
+            crate::hill_climb_value::parse_hill_climb_run_value(&output_path, &val)
         {
             let payload = json!({
                 "run": summary,
                 "exitCode": exit_code,
             });
-            let resp = crate::hill_climb_runs::encode_clean_hill_climb_json(
+            let resp = crate::hill_climb_value::encode_clean_hill_climb_json(
                 StatusCode::CREATED,
                 &payload,
                 ctx.csp_host,
@@ -1828,13 +1829,13 @@ async fn check_bot_agy_read_only(
     bot_id: &str,
     provider_override: Option<&str>,
     context: crate::providers::BotTurnContext,
-    b1: &crate::routes_batch1::Batch1Context<'_>,
+    b1: &crate::batch1_context::Batch1Context<'_>,
 ) -> Result<(), Response<Full<Bytes>>> {
     let bid = bot_id.to_string();
     let prov = provider_override.map(ToString::to_string);
     let direct_api = Arc::clone(&ctx.state.bot.direct_api);
     let data_dir = ctx.data_dir.to_path_buf();
-    let is_owner = crate::oncall_repro::is_owner_approval_actor(ctx.actor);
+    let is_owner = crate::http_primitives::is_owner_approval_actor(ctx.actor);
     match run_db(ctx.db, move |db| {
         let probe_data =
             direct_api.probe_snapshot(Some(db), Some(&data_dir), Some(direct_api.keystore()));
@@ -2545,7 +2546,7 @@ impl RoomSender {
 fn room_send_error_response(
     err: af_desk_db::DbError,
     ctx: &Batch3Context<'_>,
-    b1: &crate::routes_batch1::Batch1Context<'_>,
+    b1: &crate::batch1_context::Batch1Context<'_>,
 ) -> Response<Full<Bytes>> {
     match err {
         af_desk_db::DbError::Conflict { code, message }
@@ -4763,7 +4764,7 @@ pub async fn handle(
                 .or_else(|| body.get("estop"))
                 .and_then(Value::as_bool)
                 .unwrap_or(true);
-            if !enabled && !crate::oncall_repro::is_owner_approval_actor(ctx.actor) {
+            if !enabled && !crate::http_primitives::is_owner_approval_actor(ctx.actor) {
                 return Some(ctx.err(
                     StatusCode::FORBIDDEN,
                     "biometric_required",
@@ -5135,7 +5136,7 @@ pub async fn handle(
             .map(str::trim)
             .filter(|raw| crate::capability::Capability::for_direct_api_runtime(raw).is_some());
         if let Some(raw) = direct_harness {
-            if !crate::oncall_repro::is_owner_approval_actor(ctx.actor) {
+            if !crate::http_primitives::is_owner_approval_actor(ctx.actor) {
                 return Some(json_error_opts(
                     StatusCode::FORBIDDEN,
                     "owner_required",
@@ -5217,7 +5218,7 @@ pub async fn handle(
             });
         }
         let bid = binding_id.to_string();
-        let binding_actor = (!crate::oncall_repro::is_owner_approval_actor(ctx.actor))
+        let binding_actor = (!crate::http_primitives::is_owner_approval_actor(ctx.actor))
             .then(|| ctx.actor.trim().to_string());
         let res = run_db(ctx.db, move |db| {
             db.upsert_provider_binding_as(&bid, &body, binding_actor.as_deref())
@@ -5399,7 +5400,7 @@ pub async fn handle(
                 Err(r) => return Some(*r),
             };
             let patch_actor = ctx.actor.to_string();
-            let is_owner = crate::oncall_repro::is_owner_approval_actor(ctx.actor);
+            let is_owner = crate::http_primitives::is_owner_approval_actor(ctx.actor);
             let res = run_db(ctx.db, move |db| {
                 let updated = db.update_bot_with_actor(&bot_id, &body, &patch_actor, is_owner)?;
                 crate::bot_write_scope::with_effective_write_scope(db, updated)
@@ -5579,7 +5580,7 @@ async fn handle_bot_subroute(
         && *method == Method::POST
     {
         let approval_id = aid.to_string();
-        let approver_is_owner = crate::oncall_repro::is_owner_approval_actor(ctx.actor);
+        let approver_is_owner = crate::http_primitives::is_owner_approval_actor(ctx.actor);
         let actor = if ctx.actor.trim().is_empty() {
             "local-human".to_string()
         } else {
@@ -5651,7 +5652,7 @@ async fn handle_bot_subroute(
             .map(ToString::to_string);
         let expected_epoch = body.get("expectedPolicyEpoch").and_then(Value::as_i64);
         let approval_id = aid.to_string();
-        let approver_is_owner = crate::oncall_repro::is_owner_approval_actor(ctx.actor);
+        let approver_is_owner = crate::http_primitives::is_owner_approval_actor(ctx.actor);
         let actor = if ctx.actor.trim().is_empty() {
             "local-human".to_string()
         } else {
@@ -6108,7 +6109,7 @@ async fn handle_bot_subroute(
                 Err(err) => return Some(db_error_response(err, &b1)),
             };
             if let Some(mode) = body.get("visualDecision") {
-                if !crate::oncall_repro::is_owner_approval_actor(ctx.actor) {
+                if !crate::http_primitives::is_owner_approval_actor(ctx.actor) {
                     return Some(ctx.err(
                         StatusCode::FORBIDDEN,
                         "owner_required",
@@ -6140,7 +6141,7 @@ async fn handle_bot_subroute(
             let body_check = body.clone();
             let direct_api = Arc::clone(&ctx.state.bot.direct_api);
             let data_dir_check = ctx.data_dir.to_path_buf();
-            let is_owner = crate::oncall_repro::is_owner_approval_actor(ctx.actor);
+            let is_owner = crate::http_primitives::is_owner_approval_actor(ctx.actor);
             match run_db(ctx.db, move |db| {
                 let probe_data = direct_api.probe_snapshot(
                     Some(db),
@@ -6693,7 +6694,7 @@ async fn handle_bot_subroute(
     }
 
     if tail == "direct-api-budget" && matches!(*method, Method::GET | Method::PUT) {
-        if !crate::oncall_repro::is_owner_approval_actor(ctx.actor) {
+        if !crate::http_primitives::is_owner_approval_actor(ctx.actor) {
             return Some(json_no_store_response(json_error_opts(
                 StatusCode::FORBIDDEN,
                 "owner_required",
@@ -6775,7 +6776,7 @@ async fn handle_bot_subroute(
                 "bindingId and positive expectedBindingGeneration are required",
             ));
         }
-        let switch_actor = (!crate::oncall_repro::is_owner_approval_actor(ctx.actor))
+        let switch_actor = (!crate::http_primitives::is_owner_approval_actor(ctx.actor))
             .then(|| ctx.actor.trim().to_string());
         let res = run_db(ctx.db, move |db| {
             let bot = db.switch_bot_binding_as(
@@ -7332,7 +7333,7 @@ async fn handle_bot_subroute(
             });
         }
         if *method == Method::POST {
-            if !crate::oncall_repro::is_owner_approval_actor(ctx.actor) {
+            if !crate::http_primitives::is_owner_approval_actor(ctx.actor) {
                 return Some(ctx.err(
                     StatusCode::FORBIDDEN,
                     "owner_approval_required",
@@ -7427,7 +7428,7 @@ async fn handle_bot_subroute(
     }
 
     if tail == "skills/install-release" && *method == Method::POST {
-        if !crate::oncall_repro::is_owner_approval_actor(ctx.actor) {
+        if !crate::http_primitives::is_owner_approval_actor(ctx.actor) {
             return Some(ctx.err(
                 StatusCode::FORBIDDEN,
                 "owner_approval_required",
@@ -7724,7 +7725,7 @@ async fn handle_bot_subroute(
             let bid = bot_id.clone();
             let direct_api = Arc::clone(&ctx.state.bot.direct_api);
             let data_dir = ctx.data_dir.to_path_buf();
-            let is_owner = crate::oncall_repro::is_owner_approval_actor(ctx.actor);
+            let is_owner = crate::http_primitives::is_owner_approval_actor(ctx.actor);
             let res = run_db(ctx.db, move |db| {
                 let probe_data = direct_api.probe_snapshot(
                     Some(db),
@@ -8019,7 +8020,7 @@ async fn handle_bot_subroute(
     }
 
     if tail == "skills/promote" && *method == Method::POST {
-        if !crate::oncall_repro::is_owner_approval_actor(ctx.actor) {
+        if !crate::http_primitives::is_owner_approval_actor(ctx.actor) {
             return Some(ctx.err(
                 StatusCode::FORBIDDEN,
                 "owner_approval_required",
@@ -8304,10 +8305,10 @@ fn load_bot_memory_pack_prior_units(
 mod tests {
     use super::*;
     use crate::auth::IngressMode;
+    use crate::batch2_state::Batch2State;
     use crate::config::HostMode;
     use crate::event_hub::Batch4State;
     use crate::model_discovery::ModelDiscoveryCache;
-    use crate::batch2_state::Batch2State;
     use crate::routes_batch3::Batch3State;
     use crate::routes_wave0::HostRuntimeState;
     use af_desk_db::DeskDb;

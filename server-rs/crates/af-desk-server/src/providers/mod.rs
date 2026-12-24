@@ -31,11 +31,9 @@ use crate::agent_instructions::RepoInstructionFiles;
 use crate::agy_acp::{AGY_ACP_ARGS, AcpTurnPlan};
 use crate::agy_routing::RoutingToolset;
 use crate::chat_attachments::SavedChatAttachment;
+use crate::cli_output::{effective_permission_policy, effective_tool_profile_for_policy};
+use crate::cli_turn_types::{CliUsageSnapshot, ToolProfile, TurnPermissionPolicy};
 pub use crate::provider_kinds::IsolationScope;
-use crate::session_runner::{
-    CliUsageSnapshot, ToolProfile, TurnPermissionPolicy, effective_permission_policy,
-    effective_tool_profile_for_policy,
-};
 use crate::setup_status::{SetupCheck, SetupProbeEnv};
 
 use self::agy::AgyAdapter;
@@ -164,7 +162,7 @@ macro_rules! supported_providers {
                 home: &Path,
                 env_path: Option<&str>,
                 account: Option<&Value>,
-            ) -> Option<Vec<crate::session_runner::CliRateLimitWindow>> {
+            ) -> Option<Vec<crate::cli_turn_types::CliRateLimitWindow>> {
                 match self {
                     $(
                         $(#[$meta])*
@@ -460,7 +458,7 @@ pub fn is_read_only_or_pm_session_role(role: &str) -> bool {
     let key = role.trim();
     key.eq_ignore_ascii_case("pm")
         || matches!(
-            crate::session_runner::tool_profile_for_session_role(key),
+            crate::cli_output::tool_profile_for_session_role(key),
             ToolProfile::ReadOnlyExplorer | ToolProfile::NoTools
         )
 }
@@ -690,7 +688,7 @@ pub struct TurnExecutionEvidence {
     pub permission_requests: u64,
     pub output_text_bytes: u64,
     pub usage: CliUsageSnapshot,
-    pub readonly_mcp_calls: Vec<crate::readonly_brief_mcp::ReadOnlyMcpCallRecord>,
+    pub readonly_mcp_calls: Vec<crate::mcp_http::ReadOnlyMcpCallRecord>,
     pub claude_permission: crate::providers::claude::ClaudePermissionObservation,
 }
 
@@ -716,7 +714,7 @@ impl TurnExecutionEvidence {
 
     pub fn absorb_readonly_mcp_audit(
         &mut self,
-        records: &[crate::readonly_brief_mcp::ReadOnlyMcpCallRecord],
+        records: &[crate::mcp_http::ReadOnlyMcpCallRecord],
     ) {
         self.readonly_mcp_calls.extend(records.iter().cloned());
     }
@@ -1582,7 +1580,7 @@ pub trait QuotaProbe {
         home: &Path,
         env_path: Option<&str>,
         account: Option<&Value>,
-    ) -> impl Future<Output = Option<Vec<crate::session_runner::CliRateLimitWindow>>> + Send;
+    ) -> impl Future<Output = Option<Vec<crate::cli_turn_types::CliRateLimitWindow>>> + Send;
 }
 
 /// Combined adapter contract implemented by every variant of `SupportedProvider`.
@@ -1705,7 +1703,7 @@ impl ResolvedPermission {
         input: Option<&af_protocol::policy::AutonomyInput>,
     ) -> Self {
         use af_protocol::policy::{ApprovalAskPolicy, AutonomyLevel, ElevationGrant};
-        let base_profile = crate::session_runner::tool_profile_for_session_role(&session.role);
+        let base_profile = crate::cli_output::tool_profile_for_session_role(&session.role);
         let rejects_asks = ask == ApprovalAskPolicy::Reject;
         let mut perm = match base_profile {
             ToolProfile::ReadOnlyExplorer => Self::from_parts(
@@ -2271,7 +2269,7 @@ impl std::fmt::Debug for SessionWorkItemsMcpAttachment {
 
 impl SessionWorkItemsMcpAttachment {
     pub(crate) fn is_report_only(&self) -> bool {
-        self.allowed_tool_names == [crate::self_improvement::REPORT_HARNESS_ISSUE]
+        self.allowed_tool_names == [crate::harness_issue_tool::REPORT_HARNESS_ISSUE]
             && !crate::mcp_schema_compat::is_class_b_off()
     }
 
@@ -2622,7 +2620,7 @@ impl TurnTransport {
     }
 
     /// Attaches invocation trace environment variables to the spawned process specification.
-    pub fn with_trace(mut self, trace: &crate::session_runner::InvocationTrace) -> Self {
+    pub fn with_trace(mut self, trace: &crate::cli_output::InvocationTrace) -> Self {
         let env = match &mut self {
             Self::OneShotCli { spawn, .. } => &mut spawn.env,
             Self::AcpSession { spawn, .. } => &mut spawn.env,

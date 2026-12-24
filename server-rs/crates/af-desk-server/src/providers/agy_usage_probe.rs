@@ -15,9 +15,9 @@ use serde_json::Value;
 use crate::agy_account::{
     AGY_MIN_USAGE_FETCH_INTERVAL_SECS, AgyAcpSessionTracker, is_legacy_agy_alias,
 };
+use crate::cli_turn_types::CliRateLimitWindow;
 use crate::providers::ProviderDescriptor;
 use crate::providers::drivers::{json_f64, non_empty_trimmed};
-use crate::session_runner::CliRateLimitWindow;
 use crate::setup_status::{SetupCheck, fix_cmd, parse_version};
 
 /// Enables live `agy --version` and `agy usage --json` Class B probing by default.

@@ -19,12 +19,13 @@ use http_body_util::Full;
 use hyper::Response;
 use serde_json::{Map, Value, json};
 
+use crate::batch1_context::db_error_response;
 use crate::capability::FeatureSupport;
 use crate::features::af_cli::context::AfHttpContext;
 use crate::features::read_api::registry::Registry;
 use crate::http_primitives::parse_json_body_opts;
+use crate::http_primitives::{parse_query_map, run_db};
 use crate::providers::SupportedProvider;
-use crate::routes_batch1::{db_error_response, parse_query_map, run_db};
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 
 use super::cli::{

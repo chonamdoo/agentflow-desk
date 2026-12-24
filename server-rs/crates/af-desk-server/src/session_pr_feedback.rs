@@ -18,13 +18,14 @@ use serde_json::{Value, json};
 use tokio::sync::watch;
 
 use crate::event_hub::{Batch4State, sync_db_events_and_notify};
-use crate::factory::loop_task::{parse_github_remote_url, resolve_project_repo};
-use crate::factory::ports::{PortError, RepoRef};
 use crate::features::browser_core::sanitizer::{
     sanitize_untrusted_web_body, wrap_untrusted_web_content,
 };
+use crate::git_checkpoint::git_top_level;
 use crate::github_gh::GhCli;
-use crate::routes_batch3::derived_sessions::{git_resolve_commit, git_top_level, run_isolated_git};
+use crate::github_remote::{PortError, RepoRef};
+use crate::github_remote::{parse_github_remote_url, resolve_project_repo};
+use crate::isolated_git::{git_resolve_commit, run_isolated_git};
 use crate::session_state::SessionRuntimeState;
 use crate::utility_model::{
     UtilityModelExecutor, digest_hex, global_notice_dedup, make_utility_executor,

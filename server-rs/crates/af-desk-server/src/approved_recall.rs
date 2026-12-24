@@ -23,9 +23,9 @@ use crate::conversation_recall::{
     RecallError, actor_can_quote_recall, map_db_error_to_recall, map_db_error_to_recall_code,
 };
 use crate::features::read_api::registry::Registry;
+use crate::http_primitives::run_db;
 use crate::http_primitives::{RouteRequest, SCOPE_MOBILE_READONLY, SCOPE_QA_NODE};
 use crate::recall_scope::recall_error;
-use crate::routes_batch1::run_db;
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 
 const DIRECT_OWNER_BLOCKING_KEYS: &[&str] = &[
@@ -906,7 +906,7 @@ pub async fn handle_recall_memories(
         .collect();
     let resp = match (method, segments.as_slice()) {
         (&Method::GET, []) => {
-            let q = crate::routes_batch1::parse_query_map(ctx.raw_query);
+            let q = crate::http_primitives::parse_query_map(ctx.raw_query);
             let project_id = q
                 .get("projectId")
                 .map(|s| s.trim().to_string())
@@ -1579,10 +1579,8 @@ mod tests {
             )),
         ));
         *state.env.test_provider_bin.lock().expect("bin") = Some(cli);
-        *state
-            .session_auto_retry_delays
-            .lock()
-            .expect("delays") = Some(vec![std::time::Duration::from_millis(10)]);
+        *state.session_auto_retry_delays.lock().expect("delays") =
+            Some(vec![std::time::Duration::from_millis(10)]);
         crate::session_runner::spawn_session_turn(crate::session_runner::SpawnTurnParams {
             db: std::sync::Arc::clone(&db),
             state: std::sync::Arc::clone(&state),

@@ -17,7 +17,7 @@ use tokio::process::Command;
 
 use crate::features::af_cli::context::AfHttpContext;
 use crate::http_primitives::parse_json_body_opts;
-use crate::routes_batch1::{parse_query_map, run_db};
+use crate::http_primitives::{parse_query_map, run_db};
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 use crate::session_runner::resolve_workflow_models;
 
@@ -611,7 +611,7 @@ pub(super) async fn resolve_project_root(
     }
     find_project(ctx.db, ctx.data_dir, project_id)
         .await
-        .map_err(|err| crate::routes_batch1::db_error_response(err, &ctx.as_batch1()))
+        .map_err(|err| crate::batch1_context::db_error_response(err, &ctx.as_batch1()))
 }
 
 pub(crate) async fn find_project(

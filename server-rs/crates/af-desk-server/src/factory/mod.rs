@@ -49,8 +49,8 @@ use crate::factory::vision::{
 };
 use crate::features::read_api::registry::Registry;
 use crate::http_primitives::RouteRequest;
+use crate::http_primitives::{parse_query_map, run_db};
 use crate::publish_credential::strip_publish_credential_env;
-use crate::routes_batch1::{parse_query_map, run_db};
 use crate::routes_wave0::json_response_opts;
 
 pub trait FactoryHost: Send + Sync {
@@ -146,7 +146,7 @@ pub(crate) fn limits_writer(actor: &str, supervisor: Option<&FactorySupervisor>)
         },
     };
     LimitsWriter {
-        is_owner: crate::oncall_repro::is_owner_approval_actor(actor),
+        is_owner: crate::http_primitives::is_owner_approval_actor(actor),
         watch_unavailable,
     }
 }

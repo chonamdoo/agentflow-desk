@@ -18,8 +18,9 @@ use serde_json::{Value, json};
 use url::Url;
 
 use crate::auth::{IngressMode, try_decode_uri_component};
+use crate::batch1_context::{Batch1Context, db_error_response};
+use crate::http_primitives::{parse_query_map, run_db};
 use crate::qa_browser::policy::decode_base64;
-use crate::routes_batch1::{Batch1Context, db_error_response, parse_query_map, run_db};
 use crate::routes_batch3::Batch3Context;
 use crate::routes_batch3::bot_local_import;
 use crate::routes_batch3::bots_platform::{

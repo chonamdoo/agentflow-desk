@@ -42,16 +42,17 @@ use crate::af_exec::{
     resolve_explicit_state_root_with_env, run_af_with_launch, verify_locked_executable,
 };
 pub use crate::af_exec::{invoke_af_with_options, invoke_af_with_options_and_stdin};
+use crate::batch1_context::db_error_response;
 use crate::capability::FeatureSupport;
 use crate::features::af_cli::context::AfHttpContext;
 use crate::features::read_api::registry::Registry;
+use crate::http_primitives::run_db;
 use crate::http_primitives::{parse_json_body_opts, parse_json_body_or_empty_obj_opts};
 use crate::mobile_project_scope::ForeignOwners;
 use crate::providers::SupportedProvider;
 use crate::publish_credential::{
     PublishCredentialHandle, strip_publish_credential_env_with_isolation,
 };
-use crate::routes_batch1::{db_error_response, run_db};
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 
 static DESK_HOST_IDS: OnceLock<Mutex<HashMap<(PathBuf, PathBuf), String>>> = OnceLock::new();

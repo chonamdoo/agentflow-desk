@@ -503,14 +503,12 @@ impl RoomGroundingScope {
     }
 
     fn resolve_root(&self, project_id: Option<&str>) -> PathBuf {
-        crate::triangulation::runtime::registered_repo_root(&self.db, project_id).unwrap_or_else(
-            || {
-                crate::workspace_isolation::planned_room_workspace_dir(
-                    &self.data_dir,
-                    Some(&self.room_id),
-                )
-            },
-        )
+        crate::registered_repo::registered_repo_root(&self.db, project_id).unwrap_or_else(|| {
+            crate::workspace_isolation::planned_room_workspace_dir(
+                &self.data_dir,
+                Some(&self.room_id),
+            )
+        })
     }
 
     pub(crate) async fn ground(&self, spec: &mut ActionProposalSpec) -> GroundingSummary {

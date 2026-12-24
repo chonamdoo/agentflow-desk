@@ -16,7 +16,7 @@ use crate::auth::IngressMode;
 use crate::config::HostMode;
 use crate::disk_guard::DiskGuard;
 use crate::features::browser_live::LiveBrowserManager;
-use crate::routes_batch1::run_db;
+use crate::http_primitives::run_db;
 use crate::routes_batch3::Batch3Context;
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 use crate::vault::{KeystoreProbeStatus, ServerVault};

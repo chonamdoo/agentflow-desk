@@ -21,6 +21,7 @@ use hyper::Response;
 use serde_json::{Value, json};
 
 use crate::auth::try_decode_uri_component;
+use crate::batch1_context::db_error_response;
 use crate::chat_attachments::{
     AttachmentError, PendingUploads, SavedChatAttachment, ingest_chat_attachments,
     register_saved_attachments_as_artifacts_on_db, rehydrate_saved_attachments,
@@ -32,6 +33,7 @@ use crate::features::af_cli::attach_inbox::{
     AF_INBOX_READ_ONLY_CODE, af_inbox_read_only_message, is_af_inbox_id, split_af_inbox_ids,
 };
 use crate::features::read_api::registry::Registry;
+use crate::http_primitives::{parse_query_map, run_db};
 use crate::orchestration::home_binding::{
     AmbiguityReason, TargetCandidate, TargetResolution, ambiguous_target_card, message_text,
     raw_message_sha256, resolve_named_target,
@@ -41,7 +43,6 @@ use crate::orchestration::role_wake::{
     WakeOrigin, WakeProvenance, WakeRequest, authorize_role_wake_with_host_mode,
     authorize_session_turn_with_host_mode, relay_to_existing_pm, wake_role,
 };
-use crate::routes_batch1::{db_error_response, parse_query_map, run_db};
 use crate::routes_batch3::Batch3Context;
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 use crate::session_runner::{SpawnTurnParams, cancel_active_turn};
@@ -153,7 +154,7 @@ async fn handle_get_session_worktree_removal(
     ctx: &Batch3Context<'_>,
     sid: String,
 ) -> Response<Full<Bytes>> {
-    if !crate::oncall_repro::is_owner_approval_actor(ctx.actor) {
+    if !crate::http_primitives::is_owner_approval_actor(ctx.actor) {
         return json_error_opts(
             StatusCode::FORBIDDEN,
             "owner_required",
@@ -253,7 +254,7 @@ async fn handle_post_session_worktree_removal(
     ctx: &Batch3Context<'_>,
     sid: String,
 ) -> Response<Full<Bytes>> {
-    if !crate::oncall_repro::is_owner_approval_actor(ctx.actor) {
+    if !crate::http_primitives::is_owner_approval_actor(ctx.actor) {
         return json_error_opts(
             StatusCode::FORBIDDEN,
             "owner_required",
@@ -508,7 +509,7 @@ impl From<DbError> for SessionTurnDispatchError {
 fn session_turn_error_response(
     ctx: &Batch3Context<'_>,
     err: SessionTurnDispatchError,
-    b1: &crate::routes_batch1::Batch1Context<'_>,
+    b1: &crate::batch1_context::Batch1Context<'_>,
 ) -> Response<Full<Bytes>> {
     match err {
         SessionTurnDispatchError::Db(db_err) => db_error_response(db_err, b1),
@@ -1669,7 +1670,7 @@ fn user_wake(target: RoleTarget, body: Value) -> WakeRequest {
 
 async fn wake_response(
     ctx: &Batch3Context<'_>,
-    b1: &crate::routes_batch1::Batch1Context<'_>,
+    b1: &crate::batch1_context::Batch1Context<'_>,
     request: WakeRequest,
     registry: &Registry,
 ) -> Response<Full<Bytes>> {
@@ -1735,7 +1736,7 @@ enum HomeRequestPlan {
 
 async fn handle_home_project_request(
     ctx: &Batch3Context<'_>,
-    b1: &crate::routes_batch1::Batch1Context<'_>,
+    b1: &crate::batch1_context::Batch1Context<'_>,
 ) -> Response<Full<Bytes>> {
     let body = match ctx.parse_json_or_empty() {
         Ok(v) => v,
@@ -1847,7 +1848,7 @@ async fn handle_home_project_request(
 
 async fn handle_home_project_confirm(
     ctx: &Batch3Context<'_>,
-    b1: &crate::routes_batch1::Batch1Context<'_>,
+    b1: &crate::batch1_context::Batch1Context<'_>,
     binding_id: String,
 ) -> Response<Full<Bytes>> {
     let body = match ctx.parse_json_or_empty() {
@@ -1906,7 +1907,7 @@ async fn handle_home_project_confirm(
 
 async fn deliver_home_binding(
     ctx: &Batch3Context<'_>,
-    b1: &crate::routes_batch1::Batch1Context<'_>,
+    b1: &crate::batch1_context::Batch1Context<'_>,
     binding: HomeTargetBinding,
     project_id: String,
     public_id: String,
@@ -1953,7 +1954,7 @@ fn swarm_batch_decision_denial(
     owner_message: &'static str,
     require_normal_host_mode: bool,
 ) -> Option<(StatusCode, &'static str, &'static str)> {
-    if !crate::oncall_repro::is_owner_approval_actor(actor) {
+    if !crate::http_primitives::is_owner_approval_actor(actor) {
         return Some((StatusCode::FORBIDDEN, "owner_required", owner_message));
     }
     match mode {
@@ -5563,10 +5564,10 @@ mod tests {
         use serde_json::{Value, json};
 
         use crate::auth::IngressMode;
+        use crate::batch2_state::Batch2State;
         use crate::config::HostMode;
         use crate::event_hub::Batch4State;
         use crate::model_discovery::ModelDiscoveryCache;
-        use crate::batch2_state::Batch2State;
         use crate::routes_batch3::{Batch3Context, Batch3State};
         use crate::routes_wave0::HostRuntimeState;
 
@@ -5829,10 +5830,10 @@ mod tests {
         use serde_json::{Value, json};
 
         use crate::auth::IngressMode;
+        use crate::batch2_state::Batch2State;
         use crate::config::HostMode;
         use crate::event_hub::Batch4State;
         use crate::model_discovery::ModelDiscoveryCache;
-        use crate::batch2_state::Batch2State;
         use crate::routes_batch3::{Batch3Context, Batch3State};
         use crate::routes_wave0::HostRuntimeState;
 
@@ -6234,10 +6235,10 @@ mod tests {
     async fn mobile_token_revalidation_failure_terminates_messages_and_send_now_with_401_before_db_access()
      {
         use crate::auth::IngressMode;
+        use crate::batch2_state::Batch2State;
         use crate::config::HostMode;
         use crate::event_hub::Batch4State;
         use crate::model_discovery::ModelDiscoveryCache;
-        use crate::batch2_state::Batch2State;
         use crate::routes_batch3::{Batch3Context, Batch3State};
         use crate::routes_wave0::HostRuntimeState;
         use http::{Method, StatusCode};

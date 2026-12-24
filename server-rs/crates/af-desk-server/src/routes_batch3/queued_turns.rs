@@ -12,13 +12,14 @@ use serde_json::{Value, json};
 
 use super::Batch3Context;
 use super::sessions_inbox_orch::{agy_ro_conflict_err, session_violates_agy_read_only};
+use crate::batch1_context::db_error_response;
 use crate::chat_attachments::rehydrate_saved_attachments;
 use crate::config::HostMode;
 use crate::event_hub::sync_db_events_and_notify;
+use crate::http_primitives::run_db;
 use crate::orchestration::role_wake::authorize_session_turn_with_host_mode;
 use crate::policy_shadow::TurnProvenance;
 use crate::provider_update::ProviderUpdateManager;
-use crate::routes_batch1::{db_error_response, run_db};
 use crate::routes_wave0::json_response_opts;
 use crate::session_runner::{SpawnTurnParams, cancel_active_turn};
 
@@ -96,7 +97,7 @@ async fn refuse_other_senders(
     sid: &str,
     turn_id: &str,
 ) -> Option<Response<Full<Bytes>>> {
-    if crate::oncall_repro::is_owner_approval_actor(ctx.actor) {
+    if crate::http_primitives::is_owner_approval_actor(ctx.actor) {
         return None;
     }
     let owner_required = || {
@@ -269,7 +270,7 @@ pub(super) async fn change(
     if let Some(denied) = refuse_other_senders(ctx, &sid, turn_id).await {
         return denied;
     }
-    if *method == Method::PATCH && !crate::oncall_repro::is_owner_approval_actor(ctx.actor) {
+    if *method == Method::PATCH && !crate::http_primitives::is_owner_approval_actor(ctx.actor) {
         return ctx.err(
             StatusCode::FORBIDDEN,
             "owner_required",

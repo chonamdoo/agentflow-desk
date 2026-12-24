@@ -22,8 +22,8 @@ use tokio::task::{JoinError, JoinHandle};
 
 use crate::event_hub::{Batch4State, sync_db_events_and_notify};
 use crate::factory::github_gh::GhCli;
+use crate::http_primitives::run_db;
 use crate::lsp_manager::{LspManager, WorktreeRetirementFence};
-use crate::routes_batch1::run_db;
 use crate::worktree_identity::{DirectoryId, PathBinding, WorktreeIdentity, WorktreeProbe};
 
 mod published_work;

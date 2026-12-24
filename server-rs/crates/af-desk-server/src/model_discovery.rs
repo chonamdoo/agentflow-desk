@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, BufReader};
 use tokio::process::{ChildStdout, Command};
 
+use crate::account_selection::select_active_account_for_provider;
 use crate::agy_account::{resolve_agy_account_env, resolve_user_home_dir};
 use crate::providers::drivers::{
     build_enriched_path, probe_installed_provider_binary, resolve_account_env_for_spec,
@@ -22,7 +23,6 @@ use crate::providers::drivers::{
 use crate::providers::{
     DiscoveryContext, ModelRefreshPolicy, ProfileDirEnv, QuotaRefreshPolicy, SupportedProvider,
 };
-use crate::routes_batch2::providers_secrets::select_active_account_for_provider;
 
 pub use crate::providers::agy::parse_agy_models_output;
 pub use crate::providers::claude::parse_claude_control_models;
@@ -759,7 +759,7 @@ impl ModelDiscoveryCache {
                 let started = now_iso();
                 let key = account_id.clone();
                 let Ok(generation) =
-                    crate::routes_batch1::run_db(&db, move |d| d.begin_codex_quota_probe(&key))
+                    crate::http_primitives::run_db(&db, move |d| d.begin_codex_quota_probe(&key))
                         .await
                 else {
                     return;
@@ -792,7 +792,7 @@ impl ModelDiscoveryCache {
                 if let Ok(mut map) = cache.quota_probe_backoff.lock() {
                     map.insert(provider_id.to_owned(), (Instant::now(), 0));
                 }
-                let _ = crate::routes_batch1::run_db(&db, move |d| {
+                let _ = crate::http_primitives::run_db(&db, move |d| {
                     d.apply_codex_quota_probe_scoped(&scope, generation, &started, windows)
                 })
                 .await;
@@ -805,7 +805,7 @@ impl ModelDiscoveryCache {
         provider: SupportedProvider,
         data_dir: &Path,
         account: Option<&Value>,
-    ) -> Option<Vec<crate::session_runner::CliRateLimitWindow>> {
+    ) -> Option<Vec<crate::cli_turn_types::CliRateLimitWindow>> {
         if provider.descriptor().quota_refresh != QuotaRefreshPolicy::AutomaticProbe {
             return None;
         }

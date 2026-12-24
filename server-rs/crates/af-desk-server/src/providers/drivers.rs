@@ -20,6 +20,15 @@ use crate::agent_instructions::{
 };
 use crate::agy_account::resolve_user_home_dir;
 use crate::agy_acp::{AcpTurnRequest, run_agy_acp_turn};
+use crate::cli_output::{
+    MAX_CLI_STDERR_BYTES, MAX_CLI_STDOUT_BYTES, MIN_PROGRESS_HEARTBEAT_INTERVAL,
+    classify_cli_turn_error, codex_startup_timeout_duration, collect_rate_limits_from_value,
+    inactivity_timeout_duration,
+};
+use crate::cli_turn_types::{
+    CliProgressSignal, CliTurnError, CliUsageSnapshot, FileEvidenceSink, ParsedCliOutput,
+    ProviderCliOutput, UsageSnapshotSink, pgid_reap_grace_duration, turn_timeout_duration,
+};
 #[cfg(all(unix, test))]
 pub(crate) use crate::process_group::is_process_group_alive;
 pub use crate::process_group::is_safe_child_pgid;
@@ -48,13 +57,6 @@ use crate::providers::{
     TurnExecutionEvidenceSink, TurnTransport,
 };
 use crate::runtime_state::ExecEnvState;
-use crate::session_runner::{
-    CliProgressSignal, CliTurnError, CliUsageSnapshot, FileEvidenceSink, MAX_CLI_STDERR_BYTES,
-    MAX_CLI_STDOUT_BYTES, MIN_PROGRESS_HEARTBEAT_INTERVAL, ParsedCliOutput, ProviderCliOutput,
-    UsageSnapshotSink, classify_cli_turn_error, codex_startup_timeout_duration,
-    collect_rate_limits_from_value, inactivity_timeout_duration, pgid_reap_grace_duration,
-    turn_timeout_duration,
-};
 use crate::setup_status::{ProbeRules, probe_executable};
 use crate::turn_files::FileEvidence;
 
@@ -465,7 +467,7 @@ pub(crate) struct OneShotControlOptions<'a> {
     pub(crate) interactive_control: Option<&'a ClaudeControlStdioSpec>,
     pub(crate) tool_approval: Option<crate::tool_approvals::TurnToolApprovalContext>,
     pub(crate) live_progress: Option<LiveProgressStreamConfig>,
-    pub(crate) subagent_control: Option<crate::subagent_control::ClaudeControlChannelReceiver>,
+    pub(crate) subagent_control: Option<crate::turn_control_wire::ClaudeControlChannelReceiver>,
 }
 
 fn extract_codex_resume_token(args: &[String]) -> Option<&str> {
@@ -506,7 +508,7 @@ pub(crate) struct TurnExecutionControl {
     pub(crate) evidence_sink: Option<TurnExecutionEvidenceSink>,
     pub(crate) tool_approval: Option<crate::tool_approvals::TurnToolApprovalContext>,
     pub(crate) live_progress: Option<LiveProgressStreamConfig>,
-    pub(crate) subagent_control: Option<crate::subagent_control::ClaudeControlChannelReceiver>,
+    pub(crate) subagent_control: Option<crate::turn_control_wire::ClaudeControlChannelReceiver>,
 }
 
 pub(crate) async fn run_turn_with_live_progress<F>(
@@ -2758,8 +2760,8 @@ impl Drop for StdinAliveGuard {
 }
 
 async fn recv_stop_cmd_opt(
-    rx: &mut Option<tokio::sync::mpsc::Receiver<crate::subagent_control::ClaudeStopTaskCommand>>,
-) -> Option<crate::subagent_control::ClaudeStopTaskCommand> {
+    rx: &mut Option<tokio::sync::mpsc::Receiver<crate::turn_control_wire::ClaudeStopTaskCommand>>,
+) -> Option<crate::turn_control_wire::ClaudeStopTaskCommand> {
     match rx.as_mut() {
         Some(receiver) => receiver.recv().await,
         None => std::future::pending().await,
@@ -2843,7 +2845,7 @@ where
     let mut pending_stop_requests: std::collections::HashMap<
         String,
         (
-            oneshot::Sender<crate::subagent_control::StopTaskWireOutcome>,
+            oneshot::Sender<crate::turn_control_wire::StopTaskWireOutcome>,
             tokio::time::Instant,
         ),
     > = std::collections::HashMap::new();
@@ -2945,9 +2947,9 @@ where
                 pending_stop_requests.retain(|_, (tx, deadline)| !tx.is_closed() && *deadline > now);
                 if child_stdin.is_none() || exit_status.is_some() {
                     stdin_alive_guard.mark_dead();
-                    let _ = cmd.reply_tx.send(crate::subagent_control::StopTaskWireOutcome::Disconnected);
+                    let _ = cmd.reply_tx.send(crate::turn_control_wire::StopTaskWireOutcome::Disconnected);
                 } else {
-                    let request_line = crate::subagent_control::build_claude_stop_task_request(
+                    let request_line = crate::turn_control_wire::build_claude_stop_task_request(
                         &cmd.request_id,
                         &cmd.task_id,
                     );
@@ -2962,7 +2964,7 @@ where
                     } else {
                         child_stdin = None;
                         stdin_alive_guard.mark_dead();
-                        let _ = cmd.reply_tx.send(crate::subagent_control::StopTaskWireOutcome::Disconnected);
+                        let _ = cmd.reply_tx.send(crate::turn_control_wire::StopTaskWireOutcome::Disconnected);
                     }
                 }
             }
@@ -3015,7 +3017,7 @@ where
                                 let line_bytes: Vec<u8> = control_line_buf.drain(..=nl_pos).collect();
                                 if let Ok(val) = serde_json::from_slice::<Value>(&line_bytes) {
                                     if let Some((resp_req_id, outcome)) =
-                                        crate::subagent_control::parse_claude_control_response(&val)
+                                        crate::turn_control_wire::parse_claude_control_response(&val)
                                         && let Some((reply_tx, _)) = pending_stop_requests.remove(resp_req_id)
                                     {
                                         let _ = reply_tx.send(outcome);
@@ -3962,8 +3964,7 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":10,"output_tok
                 None
             );
         }
-        let (resolved_home, env_agy_home) =
-            resolve_provider_agy_home_and_env(&env, &other_dir);
+        let (resolved_home, env_agy_home) = resolve_provider_agy_home_and_env(&env, &other_dir);
         assert_eq!(resolved_home, dir);
         assert_eq!(env_agy_home, None);
         let _ = std::fs::remove_dir_all(&dir);

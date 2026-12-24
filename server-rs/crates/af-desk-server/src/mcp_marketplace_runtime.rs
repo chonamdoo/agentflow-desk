@@ -3019,7 +3019,7 @@ pub async fn maybe_prepare_external_mcp_installs_with_class_b_off(
     {
         return None;
     }
-    let installs = crate::routes_batch1::run_db(db, |d| d.list_mcp_installs())
+    let installs = crate::http_primitives::run_db(db, |d| d.list_mcp_installs())
         .await
         .ok()?;
     let mut servers = build_external_mcp_servers_from_installs_with_class_b_off(

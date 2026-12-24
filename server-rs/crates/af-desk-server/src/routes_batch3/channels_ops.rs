@@ -17,8 +17,9 @@ use sha2::{Digest, Sha256};
 
 use crate::approved_recall::RecallProjectScope;
 use crate::auth::IngressMode;
+use crate::batch1_context::db_error_response;
 use crate::features::read_api::registry::Registry;
-use crate::routes_batch1::{db_error_response, run_db};
+use crate::http_primitives::run_db;
 use crate::routes_batch3::Batch3Context;
 use crate::routes_batch3::connectors_runtime::{
     WEBHOOK_SIGNING_NAMES, hydrate_connector_status, load_connector_secrets,

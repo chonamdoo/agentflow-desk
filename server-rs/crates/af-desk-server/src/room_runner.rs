@@ -34,12 +34,12 @@ use crate::decision_evidence::{
     ROOM_MCP_PROPOSAL_EVIDENCE_GUIDANCE, ROOM_RESPONSE_DECISION_EVIDENCE_SENTENCE,
 };
 use crate::event_hub::{Batch4State, sync_db_events_and_notify};
+use crate::http_primitives::run_db;
 use crate::providers::drivers::{ProviderCli, TurnHandles, run_turn};
 use crate::providers::{
     AccountRuntimeEnv, BotTurnContext, BotWriteMode, EffectiveInstructions, IsolationScope,
     ProfileDirEnv, SupportedProvider, TurnInstructions, TurnRequest,
 };
-use crate::routes_batch1::run_db;
 use crate::runtime_state::{ActiveRoomRunHandle, BotRuntimeState};
 use crate::session_runner::{
     CliProgressSignal, CliTurnError, CliUsageSnapshot, FileEvidenceSink, ToolProfile,
@@ -1177,9 +1177,7 @@ pub(crate) fn format_shared_room_transcript_with_summary(
     let boundary = messages.iter().rposition(is_chain_summary_message);
     let room_summary_block = boundary
         .and_then(|ix| format_room_transcript_entry(&messages[ix], bots_by_id))
-        .map(|line| {
-            crate::routes_batch3::room_summary::bound_chain_summary(&line, ROOM_SUMMARY_MAX_BYTES)
-        });
+        .map(|line| crate::chain_summary::bound_chain_summary(&line, ROOM_SUMMARY_MAX_BYTES));
     let delta = boundary.map_or(messages, |ix| &messages[ix + 1..]);
     let entries: Vec<String> = delta
         .iter()
@@ -7629,9 +7627,10 @@ mod tests {
 
         let db2 = Arc::clone(&db);
         let bot2 = Arc::clone(&bot);
-        let handle = tokio::spawn(async move {
-            has_blocking_active_room_run(&db2, &bot2, "room-race-1").await
-        });
+        let handle =
+            tokio::spawn(
+                async move { has_blocking_active_room_run(&db2, &bot2, "room-race-1").await },
+            );
         tokio::task::yield_now().await;
         {
             let guard = ActiveRoomRunGuard {

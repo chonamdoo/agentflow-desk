@@ -16,13 +16,13 @@ use serde::Serialize;
 use serde_json::json;
 use uuid::Uuid;
 
-use crate::features::af_cli::cli::resolve_af_executable;
+use crate::af_exec::resolve_af_executable;
 use crate::providers::{
     ProviderDescriptor, SkillMcpAttachment, SkillTransport, SupportedProvider,
     registered_descriptors,
 };
 mod bot_skill_host;
-use crate::routes_batch1::run_db;
+use crate::http_primitives::run_db;
 pub(crate) use bot_skill_host::BotSkillContext;
 
 pub const SKILL_MCP_SERVER_NAME: &str = "af_skills";

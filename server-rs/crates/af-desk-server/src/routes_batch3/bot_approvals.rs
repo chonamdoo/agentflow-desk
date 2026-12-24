@@ -9,9 +9,10 @@ use hyper::Response;
 use serde_json::{Value, json};
 
 use crate::auth::try_decode_uri_component;
+use crate::batch1_context::db_error_response;
 use crate::event_hub::sync_db_events_and_notify;
 use crate::features::read_api::registry::Registry;
-use crate::routes_batch1::{db_error_response, parse_query_map, run_db};
+use crate::http_primitives::{parse_query_map, run_db};
 use crate::routes_batch3::Batch3Context;
 use crate::routes_wave0::json_response_opts;
 
