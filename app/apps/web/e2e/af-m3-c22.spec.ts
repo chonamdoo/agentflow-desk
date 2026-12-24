@@ -173,7 +173,7 @@ test.describe("M3 C22 UI: global hold and multi-project badges", () => {
 
     await openPage(page, "/");
 
-    await expect(page.getByTestId("sidebar-home")).toBeVisible();
+    await expect(page.getByTestId("sidebar-inbox")).toBeVisible();
     const stopTrigger = page.getByTestId("statusbar-stop-trigger");
     await expect(stopTrigger).not.toHaveAttribute("data-idle", "true");
     await stopTrigger.click();

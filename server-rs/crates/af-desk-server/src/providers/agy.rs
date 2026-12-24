@@ -114,6 +114,8 @@ impl ProviderAdapter for AgyAdapter {
             channel: InstructionChannel::FirstTurnPromptWithResumeFallback,
             handoff_on_resume: true,
             reports_compaction: false,
+            session_self_read_root_files: &["AGENTS.md", "GEMINI.md"],
+            bot_self_read_root_files: &["AGENTS.md", "GEMINI.md"],
         },
         models: ModelPolicy {
             refresh: ModelRefreshPolicy::ManualOnly,
@@ -355,6 +357,7 @@ impl TurnLauncher for AgyAdapter {
 
         TurnTransport::AcpSession {
             spawn: ProcessSpec {
+                input: None,
                 args,
                 env,
                 env_remove,
@@ -363,6 +366,7 @@ impl TurnLauncher for AgyAdapter {
                     request.isolation,
                     perm.sandbox,
                 ),
+                settings_at: None,
             },
             plan: Box::new(plan),
         }

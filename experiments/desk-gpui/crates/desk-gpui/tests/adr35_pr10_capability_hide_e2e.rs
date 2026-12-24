@@ -330,3 +330,25 @@ fn real_server_saves_delegate_af_and_rejects_ai_and_review_runs() {
         assert!(runs.is_empty(), "unexpected runs: {runs:?}");
     });
 }
+
+#[test]
+fn real_server_answers_bulk_dismiss_with_the_shape_the_app_reads() {
+    let srv = spawn_real_server("inbox");
+    let rt = current_thread_runtime();
+    let client = desk_client(&srv);
+    rt.block_on(async {
+        client.complete_setup().await.expect("complete setup");
+        let answer = client
+            .dismiss_inbox_items(
+                vec!["af:run-1:hold".to_string(), "inbox-not-there".to_string()],
+                None,
+            )
+            .await
+            .expect("POST /api/inbox/dismiss");
+        assert_eq!(answer.updated, 0);
+        assert_eq!(
+            answer.skipped_af_ids,
+            Some(vec!["af:run-1:hold".to_string()])
+        );
+    });
+}

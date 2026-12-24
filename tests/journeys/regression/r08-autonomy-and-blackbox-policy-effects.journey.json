@@ -214,7 +214,7 @@
             "--dangerously-bypass-approvals-and-sandbox"
           ],
           "sandboxFlagsContains": [
-            "--sandbox=read-only"
+            "-c=sandbox_mode=\"read-only\""
           ]
         }
       }
