@@ -354,6 +354,7 @@ impl TurnLauncher for AgyAdapter {
 
         TurnTransport::AcpSession {
             spawn: ProcessSpec {
+                input: None,
                 args,
                 env,
                 env_remove,

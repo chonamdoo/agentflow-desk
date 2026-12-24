@@ -211,6 +211,7 @@ fn write_executable(path: &Path, body: &str) {
 }
 
 const DEFAULT_FAKE_SCRIPT: &str = r#"#!/bin/sh
+afm=; case " $* " in *" exec "*" - ") afm=exec ;; " -p "*) afm=p; if [ "$#" -gt 1 ]; then case "$2" in --*) ;; *) afm= ;; esac; fi; for afa in "$@"; do case "$afa" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n "$afm" ]; then afi=$(/bin/cat); if [ -z "$afi" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ "$afm" = p ]; then shift; set -- -p "$afi" "$@"; else afn=$#; for afa in "$@"; do shift; afn=$((afn - 1)); [ "$afn" -eq 0 ] || set -- "$@" "$afa"; done; set -- "$@" "$afi"; fi; fi
 printf '%s\n' "$(printf '%s ' "$@" | tr '\n' ' ')" >> "__LOG__"
 case "$*" in
   *"--model unsupported-codex-model"*|*"-m unsupported-codex-model"*)
@@ -661,6 +662,7 @@ async fn p3_p4_p5_enforces_disabled_allowlist_default_model_no_fallback_and_owne
 }
 
 const FAILOVER_FAKE_SCRIPT: &str = r#"#!/bin/sh
+afm=; case " $* " in *" exec "*" - ") afm=exec ;; " -p "*) afm=p; if [ "$#" -gt 1 ]; then case "$2" in --*) ;; *) afm= ;; esac; fi; for afa in "$@"; do case "$afa" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n "$afm" ]; then afi=$(/bin/cat); if [ -z "$afi" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ "$afm" = p ]; then shift; set -- -p "$afi" "$@"; else afn=$#; for afa in "$@"; do shift; afn=$((afn - 1)); [ "$afn" -eq 0 ] || set -- "$@" "$afa"; done; set -- "$@" "$afi"; fi; fi
 printf 'dir=%s args=%s\n' "${CLAUDE_CONFIG_DIR:-default}" "$(printf '%s ' "$@" | tr '\n' ' ')" >> "__LOG__"
 case "${CLAUDE_CONFIG_DIR:-}" in
   *acc-m8-primary*)

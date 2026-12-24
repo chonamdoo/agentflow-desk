@@ -5,6 +5,33 @@ use crate::channel_pairings::ct_eq_hex_64;
 use crate::migrate::{DbError, DeskDb};
 use crate::write::{new_uuid, now_millis, with_write_tx};
 
+type InstallCommitApprovalRow = (
+    String,
+    String,
+    String,
+    i64,
+    String,
+    i64,
+    i64,
+    Option<i64>,
+    Option<i64>,
+    Option<String>,
+    Option<String>,
+);
+
+type InstallApprovalRow = (
+    String,
+    String,
+    i64,
+    String,
+    i64,
+    i64,
+    Option<i64>,
+    Option<i64>,
+    Option<String>,
+    Option<String>,
+);
+
 const INSTALL_INTENT_TTL_MS: i64 = 15 * 60 * 1000;
 const INSTALL_APPROVAL_TTL_MS: i64 = 10 * 60 * 1000;
 const DEFAULT_OWNER_ID: &str = "local";
@@ -440,18 +467,7 @@ impl DeskDb {
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
                 ensure_estop_inactive_on_conn(tx)?;
-                let row: Option<(
-                    String,
-                    String,
-                    i64,
-                    String,
-                    i64,
-                    i64,
-                    Option<i64>,
-                    Option<i64>,
-                    Option<String>,
-                    Option<String>,
-                )> = tx
+                let row: Option<InstallApprovalRow> = tx
                     .query_row(
                         "SELECT owner_id, intent_id, policy_epoch, status, created_at, expires_at, \
                                 approved_at, consumed_at, approved_by, channel \
@@ -613,19 +629,7 @@ impl DeskDb {
         let (bot_id, approved_template) = self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
                 ensure_estop_inactive_on_conn(tx)?;
-                let appr_row: Option<(
-                    String,
-                    String,
-                    String,
-                    i64,
-                    String,
-                    i64,
-                    i64,
-                    Option<i64>,
-                    Option<i64>,
-                    Option<String>,
-                    Option<String>,
-                )> = tx
+                let appr_row: Option<InstallCommitApprovalRow> = tx
                     .query_row(
                         "SELECT owner_id, intent_id, payload_sha256, policy_epoch, status, \
                                 created_at, expires_at, approved_at, consumed_at, approved_by, channel \

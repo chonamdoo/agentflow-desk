@@ -8556,6 +8556,7 @@ done
             &cli,
             &crate::providers::TurnTransport::AcpSession {
                 spawn: crate::providers::ProcessSpec {
+                    input: None,
                     args: Vec::new(),
                     env: BTreeMap::new(),
                     env_remove: Vec::new(),
