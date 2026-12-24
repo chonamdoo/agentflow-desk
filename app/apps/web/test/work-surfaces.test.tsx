@@ -8,6 +8,7 @@ import {
   WORK_TASKS_CAPABILITY,
 } from "@codeden/contracts";
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { useState } from "react";
 import { toast } from "sonner";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { InboxEntry } from "@/components/inbox/inbox-entry";
@@ -23,6 +24,7 @@ import { ApiRequestError } from "@/lib/api/http";
 import { createMockClient } from "@/lib/api/mock";
 import { httpWorkTasksApi } from "@/lib/api/work-tasks-api";
 import { type MessageParams, translate } from "@/lib/i18n";
+import { useWorkBoard } from "@/lib/work-tasks";
 import { useLocaleStore } from "@/stores/locale";
 import { renderWithClient } from "./utils";
 import { serverSample } from "./work-tasks-fixture";
@@ -54,6 +56,22 @@ function StartFreshProbe({ session }: { session: Session }) {
         open
       </button>
       {fresh.dialog}
+    </>
+  );
+}
+
+function BoardProbe({ session }: { session: Session }) {
+  return <p>{useWorkBoard(session).board ? "board read" : "board pending"}</p>;
+}
+
+function ReopenableBoard({ session }: { session: Session }) {
+  const [shown, setShown] = useState(true);
+  return (
+    <>
+      <button type="button" onClick={() => setShown((value) => !value)}>
+        toggle
+      </button>
+      {shown ? <BoardProbe session={session} /> : null}
     </>
   );
 }
@@ -252,6 +270,78 @@ describe("work tasks outside the panel", () => {
     );
     const row = await screen.findByTestId(`work-task-${first.id}`);
     expect(row.textContent).toContain(first.title);
+  });
+
+  it("asks the PM to do the work here when the split is turned down", async () => {
+    const client = createMockClient();
+    const pm = (await client.getSnapshot()).sessions.find((s) => s.role === "pm" && s.projectId);
+    if (!pm?.projectId) throw new Error("expected a PM conversation");
+    await client.orchestration.send(
+      "pm",
+      pm.projectId,
+      { text: `${t("work.splitRequest")}\n\nposter` },
+      "queue",
+    );
+    const sent = vi.spyOn(client.orchestration, "send");
+    renderWithClient(
+      <SwarmApproval projectId={pm.projectId} updatedAt="1" session={pm} />,
+      client,
+      { withRouter: true },
+    );
+    const single = await screen.findByRole("button", { name: t("work.planSingle") });
+    await waitFor(() => expect(single.hasAttribute("disabled")).toBe(false));
+    fireEvent.click(single);
+    await waitFor(() =>
+      expect(sent).toHaveBeenCalledWith(
+        "pm",
+        pm.projectId,
+        { text: t("work.planSingleRequest") },
+        "queue",
+      ),
+    );
+    expect(sent).toHaveBeenCalledTimes(1);
+  });
+
+  it("asks for the pull request checks of a task conversation too", async () => {
+    const { client, pm } = await splitClient();
+    const board = await client.workTasks?.board(pm.id);
+    const snapshot = await client.getSnapshot();
+    const task = snapshot.sessions.find(isWorkTaskSession);
+    if (!board || !task) throw new Error("expected a task session");
+    const pr = {
+      number: 7,
+      url: "https://github.com/hearth-co/storefront/pull/7",
+      state: "open" as const,
+    };
+    vi.spyOn(client, "getSnapshot").mockResolvedValue({
+      ...snapshot,
+      sessions: snapshot.sessions.map((s) => (s.id === task.id ? { ...s, pr } : s)),
+    });
+    const asked = vi.spyOn(client.github, "session");
+    renderWithClient(
+      <WorkPanel
+        work={{ ownerId: pm.id, board, failed: false, reload: vi.fn() }}
+        sessionId={pm.id}
+      />,
+      client,
+      { withRouter: true },
+    );
+    await waitFor(() => expect(asked).toHaveBeenCalledWith(task.id));
+  });
+
+  it("does not reread the list only because time passed and the view reopened", async () => {
+    const { client, pm } = await splitClient();
+    const api = client.workTasks;
+    if (!api) throw new Error("expected work tasks");
+    const read = vi.spyOn(api, "board");
+    renderWithClient(<ReopenableBoard session={pm} />, client);
+    await screen.findByText("board read");
+    const later = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 60_000);
+    fireEvent.click(screen.getByRole("button", { name: "toggle" }));
+    fireEvent.click(screen.getByRole("button", { name: "toggle" }));
+    await screen.findByText("board read");
+    expect(read).toHaveBeenCalledTimes(1);
+    later.mockRestore();
   });
 
   it("reloads the list instead of raising an error when the task is already done", async () => {

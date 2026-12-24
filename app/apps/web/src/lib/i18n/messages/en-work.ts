@@ -82,6 +82,8 @@ export const enWork = {
   "work.planBody": "Check the plan first. The tasks start as soon as you approve.",
   "work.planStart": "Split and start together",
   "work.planSingle": "Do it without splitting",
+  "work.planSingleRequest": "Don't split it. Do the tasks one by one in this conversation.",
+  "work.planSingleError": "Couldn't tell the PM. Say it in the conversation.",
   "work.planRevise": "Suggest changes",
   "work.planReviseDraft": "Changes to the split plan: ",
   "work.planAfter": "Starts after {names}",

@@ -62,7 +62,7 @@ export function useWorkBoard(session: Session | undefined): WorkBoardView {
       return api.board(ownerId);
     },
     enabled: ownerId !== null,
-    staleTime: 10_000,
+    staleTime: Number.POSITIVE_INFINITY,
     retry: (count, error) => !isMissingBoard(error) && count < 2,
   });
   const missing = query.isError && isMissingBoard(query.error);

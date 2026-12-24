@@ -148,7 +148,7 @@ function PrChecks({ session }: { session: Session }) {
   const { data } = useQuery({
     queryKey: ["github", "session", session.id],
     queryFn: () => client.github.session(session.id),
-    enabled: project?.kind === "github" && session.role === "agent",
+    enabled: project?.kind === "github",
     refetchInterval: 30_000,
   });
   return data?.pr ? <ChecksBadge checks={data.pr.checks} withCount={false} /> : null;
