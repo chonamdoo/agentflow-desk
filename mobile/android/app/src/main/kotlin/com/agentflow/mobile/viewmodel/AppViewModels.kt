@@ -1883,13 +1883,6 @@ class BotLiveViewModel @Inject constructor(
 
     fun resolveBrowserWall(botId: String, action: String, runId: String?, wallKey: String) {
         if (mutableState.value.isResolvingBrowserWall) return
-        if (action == "later") {
-            mutableState.value = BotLiveReducer.reduce(
-                mutableState.value,
-                BotLiveUiIntent.BrowserWallResolved(wallKey),
-            ).state
-            return
-        }
         mutableState.value = BotLiveReducer.reduce(
             mutableState.value,
             BotLiveUiIntent.BrowserWallResolveStarted,
@@ -1902,7 +1895,7 @@ class BotLiveViewModel @Inject constructor(
                         BotLiveUiIntent.BrowserWallResolved(wallKey),
                     ).state
                     submittedChannel.trySend("wall-$action")
-                    effectChannel.trySend("브라우저 작업을 마무리했습니다")
+                    effectChannel.trySend(if (action == "finish") "브라우저 작업을 마무리했습니다" else "브라우저 작업을 그만뒀어요")
                 }
                 .onFailure { error ->
                     val msg = error.message ?: "보안 확인 처리를 완료하지 못했습니다"
