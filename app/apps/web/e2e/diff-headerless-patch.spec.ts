@@ -94,6 +94,20 @@ test("a session whose recorded patches have no file headers opens and shows them
     await expect(card("notes.txt")).toContainText("notes.txt");
     await expect(card("notes.txt")).toContainText("+Call the venue.");
     await expect(card("empty.txt")).toContainText("표시할 바뀐 줄이 없어요");
+    const restores: string[] = [];
+    page.on("request", (request) => {
+      if (request.url().endsWith(`/api/sessions/${sessionId}/restore`))
+        restores.push(request.url());
+    });
+    const restore = card("notes.txt").getByRole("button", { name: "Restore notes.txt" });
+    await restore.focus();
+    await restore.press("Enter");
+    const dialog = page.getByRole("alertdialog", { name: "파일을 되돌릴까요?" });
+    await expect(dialog).toContainText("notes.txt");
+    await dialog.getByRole("button", { name: "취소" }).click();
+    await expect(dialog).toBeHidden();
+    expect(restores).toEqual([]);
+
     await expect(page.getByText("Something went wrong!")).toHaveCount(0);
     expect(failures).toEqual([]);
   } finally {
