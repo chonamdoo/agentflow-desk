@@ -228,6 +228,7 @@ mod tests {
     fn transport(dialect: StreamDialect) -> TurnTransport {
         TurnTransport::OneShotCli {
             spawn: ProcessSpec {
+                input: None,
                 args: vec!["exec".into(), "--json".into()],
                 env: BTreeMap::new(),
                 env_remove: Vec::new(),
