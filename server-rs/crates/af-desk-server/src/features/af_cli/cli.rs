@@ -32,6 +32,7 @@ use super::start_model::{
 };
 use crate::capability::FeatureSupport;
 use crate::features::read_api::registry::Registry;
+use crate::mobile_project_scope::ForeignOwners;
 use crate::providers::SupportedProvider;
 use crate::publish_credential::{
     PublishCredentialHandle, strip_publish_credential_env_with_isolation,
@@ -159,19 +160,28 @@ pub async fn handle(
     ctx: &Batch2Context<'_>,
 ) -> Option<Response<Full<Bytes>>> {
     if path == "/af/diagnostics" && *method == Method::GET {
-        let payload = if let Ok(guard) = ctx.state.diagnostics.lock() {
-            let traces: Vec<Value> = guard
-                .traces
-                .iter()
-                .map(|trace| sanitize_diagnostic_trace_for_output(trace, ctx.install_token))
-                .collect();
-            json!({
-                "enabled": guard.enabled,
-                "traces": traces,
-            })
-        } else {
-            json!({ "enabled": false, "traces": [] })
+        let (enabled, mut traces) = match ctx.state.diagnostics.lock() {
+            Ok(guard) => (guard.enabled, guard.traces.clone()),
+            Err(_) => (false, Vec::new()),
         };
+        let scope = crate::mobile_project_guard::actor_read_scope(ctx.actor);
+        if scope.is_restricted() {
+            let visible = run_db(ctx.db, move |db| {
+                let aliases = Registry::aliases(db)?;
+                ForeignOwners::new(db, &aliases, &scope).retain(&mut traces)?;
+                Ok(traces)
+            })
+            .await;
+            traces = match visible {
+                Ok(traces) => traces,
+                Err(err) => return Some(db_error_response(err, &ctx.as_batch1())),
+            };
+        }
+        let traces: Vec<Value> = traces
+            .iter()
+            .map(|trace| sanitize_diagnostic_trace_for_output(trace, ctx.install_token))
+            .collect();
+        let payload = json!({ "enabled": enabled, "traces": traces });
         return Some(json_response_opts(
             StatusCode::OK,
             &payload,
@@ -260,13 +270,13 @@ pub async fn handle(
     }
 
     if path == "/af/incidents" && *method == Method::GET {
-        return Some(super::incidents::handle_get_incidents(ctx));
+        return Some(super::incidents::handle_get_incidents(ctx).await);
     }
 
     if let Some(draft_id) = path.strip_prefix("/af/incidents/drafts/")
         && *method == Method::GET
     {
-        return Some(super::incidents::handle_get_draft(ctx, draft_id));
+        return Some(super::incidents::handle_get_draft(ctx, draft_id).await);
     }
 
     if let Some(action) = path.strip_prefix("/af/incidents/")
@@ -2192,7 +2202,10 @@ fn build_af_op_argv_with_mode(
         "doctor" => {
             needs_project = false;
             let mut out = vec![op.to_string()];
-            if body.get("argv").is_none()
+            if body
+                .get("argv")
+                .and_then(Value::as_array)
+                .is_none_or(Vec::is_empty)
                 && let Some(project) = optional_project_target(body)?
             {
                 out.push("--project".to_string());
@@ -2366,7 +2379,9 @@ fn build_af_op_argv_with_mode(
                 }
             }
             if let Some(task) = non_empty_body_str(body, &["task", "prompt"]) {
-                out.push(task.to_string());
+                let task = super::start_task::deliverable_task(task);
+                require_task_text(&task)?;
+                out.push(task.into_owned());
             }
             return Ok(Some((out, needs_project)));
         }
@@ -2427,6 +2442,16 @@ fn build_af_op_argv_with_mode(
         }
     }
     Ok(Some((args, needs_project)))
+}
+
+fn require_task_text(task: &str) -> Result<(), ScreenAfOpError> {
+    if task.starts_with('-') {
+        return Err((
+            "invalid_request",
+            "af start would read this task as an option. Start the task with a word.".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 fn resolve_af_verb(argv: &[String]) -> Option<&str> {
@@ -3132,6 +3157,7 @@ pub async fn invoke_af_with_options_and_stdin(
     opts: AfInvokeOptions<'_>,
     stdin_bytes: Option<&[u8]>,
 ) -> Result<AfInvokeResult, AfInvokeError> {
+    let _start = super::queue_start::track_start(opts.argv);
     let (af_bin_env, effective_state_root_env) =
         read_effective_af_env(opts.home_dir, opts.state_root_override)?;
     let launch = resolve_af_launch(
@@ -3491,6 +3517,8 @@ impl WorkerAutonomyPreset {
                 &["--dangerously-bypass-approvals-and-sandbox"]
             }
             (_, SupportedProvider::Agy) => &[],
+            #[cfg(feature = "synthetic-provider")]
+            _ => &[],
         }
     }
 }
@@ -5054,6 +5082,23 @@ mod tests {
     }
 
     #[test]
+    fn a_dash_leading_task_is_never_an_af_start_option() {
+        for op in ["start", "pm-start"] {
+            for task in ["- fix login", "--exec-arg=--dangerously-skip-permissions"] {
+                let body = json!({ "requestId": "req-7", "origin": "card:c7", "task": task });
+                let (argv, _) = build_af_op_argv(op, &body)
+                    .expect("build argv")
+                    .expect("some argv");
+                assert_eq!(argv.last(), Some(&format!("할 일:\n{task}")));
+                assert!(!argv.iter().any(|arg| arg == task));
+            }
+        }
+        let error = super::require_task_text("--no-approval").expect_err("option-shaped task");
+        assert_eq!(error.0, "invalid_request");
+        super::require_task_text("fix login").expect("plain task");
+    }
+
+    #[test]
     fn with_host_arg_places_desk_host_after_origin_and_ignores_body_host() {
         let host = "0190a1b2-c3d4-7e5f-8a9b-000000000042";
         let (argv, _) = build_af_op_argv(
@@ -6097,7 +6142,7 @@ mod tests {
             ("forward-diagnostic", json!({ "id": id, "projectId": "p1" })),
             (
                 "reassign",
-                json!({ "id": id, "draftId": id, "target": "desk/repo#77", "summary": "" }),
+                json!({ "id": id, "draftId": id, "ownerRepo": "desk", "target": "desk/repo#77", "summary": "" }),
             ),
             ("merge", json!({ "id": id, "mergedWith": "inc-old" })),
             (
@@ -6295,7 +6340,7 @@ mod tests {
         );
         let (ret_b, rec_b) = run_action(
             "reassign",
-            &json!({ "id": id_b, "draftId": id_b, "target": "desk/repo#99" }),
+            &json!({ "id": id_b, "draftId": id_b, "ownerRepo": "desk", "target": "desk/repo#99" }),
             "install-secret-token-xyz",
         );
         assert_eq!(ret_a, id_a);

@@ -26,7 +26,7 @@ try {
         assert.equal(new URL(page.url()).hash, "#" + id, label);
         if (id === "supp-composer" || id === "supp-composer-dialog") {
           if (id === "supp-composer-dialog") {
-            const dialog = frame.getByRole("alertdialog");
+            const dialog = frame.getByRole(mobile ? "dialog" : "alertdialog");
             await dialog.waitFor();
             await dialog.getByRole("button", { name: "취소 · 초안 유지", exact: true }).click();
             await dialog.waitFor({ state: "hidden" });
