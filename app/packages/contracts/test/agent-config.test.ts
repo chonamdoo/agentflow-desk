@@ -13,6 +13,7 @@ import {
   HookWriteResponse,
   isUnifiedInstructionsFile,
   LoadedAgentConfig,
+  McpServerListResponse,
   McpServerSpec,
   McpServerTestRequest,
   McpServerTestResult,
@@ -42,6 +43,21 @@ const file = {
 } as const;
 
 describe("agent configuration contracts", () => {
+  it.each(["claude", "codex", "agy", "local-llm", "brand-new-cli"])(
+    "keeps the MCP provider id %s as the server sent it",
+    (provider) => {
+      const spec = { type: "stdio", command: "node" } as const;
+      const target = { provider, scope: "user", name: "docs" } as const;
+      roundTrip(McpServerListResponse, {
+        servers: [{ ...target, spec, file: "agent-config-mcp.json", projectId: null }],
+      });
+      roundTrip(McpServerUpsertRequest, { ...target, spec });
+      expect(McpServerUpsertRequest.safeParse({ ...target, provider: "", spec }).success).toBe(
+        false,
+      );
+    },
+  );
+
   it("round-trips files, MCP specs and the loaded view", () => {
     roundTrip(AgentConfigFile, file);
     roundTrip(McpServerSpec, { type: "stdio", command: "npx", args: ["-y", "x"], env: { A: "1" } });
@@ -109,6 +125,12 @@ describe("agent configuration contracts", () => {
     roundTrip(LoadedAgentConfig, loaded);
     // Providers without native hooks report null, which is kept (not dropped).
     roundTrip(LoadedAgentConfig, { ...loaded, provider: "codex", hooks: null });
+    roundTrip(LoadedAgentConfig, {
+      ...loaded,
+      provider: "a-new-provider",
+      mcpServers: loaded.mcpServers.map((server) => ({ ...server, provider: "a-new-provider" })),
+      hooks: null,
+    });
     const { hooks: _, ...withoutHooks } = loaded;
     expect(LoadedAgentConfig.safeParse(withoutHooks).success).toBe(false);
   });

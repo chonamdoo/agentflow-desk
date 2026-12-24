@@ -2,6 +2,7 @@ import {
   CODEDEN_VERSION,
   HealthResponse,
   ReleaseNotes,
+  ServerDeployment,
   type UpdateInstallRequest,
   UpdateStatus,
 } from "@codeden/contracts";
@@ -41,6 +42,11 @@ export function restartSelfUpdate(api: UpdatesApi): Promise<UpdateStatus> {
 export function rollbackSelfUpdate(api: UpdatesApi): Promise<UpdateStatus> {
   if (!api.http) return mockUpdatesUnavailable();
   return api.http.post("/updates/rollback", {}, parseUpdateStatus);
+}
+
+export function fetchServerDeployment(api: UpdatesApi): Promise<ServerDeployment> {
+  if (!api.http) return Promise.reject(new Error("server deployment needs a Desk server"));
+  return api.http.get("/updates/deployment", (value) => ServerDeployment.parse(value));
 }
 
 export function httpUpdatesApi(http: Fetcher, origin: string): UpdatesApi {

@@ -33,7 +33,7 @@ try {
         await page.keyboard.press("Escape");
       }
       if (path === "4") {
-        assert.equal(await page.locator(".jf-card").count(), 34);
+        assert.equal(await page.locator(".jf-card").count(), 47);
         const stages = await page.locator(".jf-node[data-stage]").evaluateAll(nodes => [...new Set(nodes.map(n => n.dataset.stage))]);
         assert.equal(stages.length, screens.length + 15 + 8);
         assert.deepEqual(screens.map(s => s.id).filter(id => !stages.includes(id)), []);
@@ -171,7 +171,7 @@ try {
     const tablet = page.frameLocator("#viewport iframe").first();
     const tabs = tablet.locator(".mh-tabs:visible button");
     await tabs.last().waitFor();
-    assert.deepEqual((await tabs.allInnerTexts()).map(label => label.trim()), ["홈", "확인", "프로젝트", "봇"]);
+    assert.deepEqual((await tabs.allInnerTexts()).map(label => label.trim()), ["대화", "확인", "프로젝트", "봇"]);
     await tabs.last().click();
     await page.locator('#links [data-go="flow-bots"].on').waitFor({state:"attached"});
     await tablet.locator(".mh-tabs.mh-wide:visible").waitFor();
