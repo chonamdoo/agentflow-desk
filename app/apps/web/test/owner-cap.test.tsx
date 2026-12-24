@@ -116,7 +116,9 @@ describe("the owner's permission limit", () => {
     );
     expect(within(cards).getAllByText("recommended")).toHaveLength(1);
     expect(screen.getByText("Risky actions")).toBeTruthy();
-    expect(screen.getByText("Always ask")).toBeTruthy();
+    expect(screen.getByText("Asks only in Supervised")).toBeTruthy();
+    expect(screen.getByText(/do not ask, even for force pushes or deleting branches/)).toBeTruthy();
+    expect(screen.queryByText("Always ask")).toBeNull();
   });
 
   it("shows a session's saved level and lets a level above the limit be picked", async () => {
@@ -289,6 +291,17 @@ describe("changing every open session", () => {
     fireEvent.click(screen.getByTestId("apply-level"));
     fireEvent.click(await screen.findByRole("button", { name: /^Apply to 1/ }));
     await waitFor(() => expect(client.updateSession).toHaveBeenCalled());
+    expect(client.updateSession.mock.calls).toEqual([["s-0", { autonomy: "full" }]]);
+  });
+
+  it("moves a plain conversation that was set to read-only by hand", async () => {
+    const client = await setup("full", ["read_only"], "full");
+    renderWithClient(<AutonomySettings />, client);
+    const section = await screen.findByTestId("settings-open-sessions");
+    expect(section.textContent).toContain("Task 0");
+    fireEvent.click(within(section).getByRole("button", { name: "Change all" }));
+    fireEvent.click(within(section).getByRole("button", { name: "Change all 1" }));
+    await waitFor(() => expect(section.textContent).toContain("Changed to Full: 1"));
     expect(client.updateSession.mock.calls).toEqual([["s-0", { autonomy: "full" }]]);
   });
 

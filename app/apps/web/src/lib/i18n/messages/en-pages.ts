@@ -450,7 +450,8 @@ export const enPages = {
   "composer.levelHint.read_only": "Only reads files. Never edits or commits.",
   "composer.levelHint.supervised":
     "Asks before editing files or running commands. A provider that cannot ask does not edit files instead.",
-  "composer.levelHint.auto": "Works freely in its worktree and asks only for risky actions.",
+  "composer.levelHint.auto":
+    "Works on its own without asking. What it blocks depends on the provider.",
   "composer.levelHint.full": "Runs everything without asking.",
   "composer.levelHint.unattended":
     "Runs while nobody is watching, so it does not ask. It skips anything it would have to ask about.",
@@ -871,6 +872,12 @@ export const enPages = {
   "sideChat.plural": "Side chats",
   "sideChat.readOnly": "Read-only side chat",
   "sideChat.openInMainView": "Open in main view",
+  "sideChat.closed": "Closed the side chat",
+  "sideChat.closedKept": "What you asked stays in this chat's history.",
+  "sideChat.reopen": "Open again",
+  "sideChat.untitled": "Earlier side chat",
+  "sideChat.reopenPast": "Earlier side chats",
+  "sideChat.showAll": "Show all",
   "sideChat.close": "Close side chat",
   "sideChat.loadError": "Couldn't load side chat",
   "sideChat.emptyBody": "Ask a quick read-only question without altering the main conversation.",
@@ -1658,6 +1665,8 @@ export const enPages = {
   "thread.turn.filesChanged": "{count} files changed",
   "thread.turn.failed": "Turn failed",
   "thread.turn.compactFailed": "Compaction failed",
+  "thread.turn.unknownKind": "A kind of turn this app doesn't know",
+  "thread.item.unknown": "This app can't show this item yet",
   "status.subagent.in_progress": "Starting…",
   "status.subagent.completed": "Finished",
   "status.subagent.failed": "Failed",

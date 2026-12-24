@@ -38,7 +38,7 @@ const at = (part, said) => {
   const late = part === "오후" || part === "저녁" || (part === "낮" && (said < 6 || said === 12)) || (part === "밤" && said > 5 && said < 12);
   return String((said % 12) + (late ? 12 : 0)).padStart(2, "0") + ":00";
 };
-const refused = ["내일 9시에 알려 줘", "매주 9시에 정리", "매월 9시에 정리", "격주 월요일 9시", "2시간마다 확인", "매일 9시와 18시에 확인", "매일 25시에 확인", "0분마다 확인", "60분마다 확인", "90분마다 확인", "120분마다 확인", "매일 105시에 확인", "매일 9시 75분에 확인", "매월 32일 9시에 확인", "2월 30일부터 매일 9시에 확인", "오후 15시에 확인", "매일 오후 15시에 확인", "9시에 확인", "매일 9시에", "매일 9시에 18시까지 확인", ""];
+const refused = ["내일 9시에 알려 줘", "매주 9시에 정리", "매월 9시에 정리", "격주 월요일 9시", "2시간마다 확인", "매일 9시와 18시에 확인", "매일 25시에 확인", "0분마다 확인", "60분마다 확인", "90분마다 확인", "120분마다 확인", "매일 105시에 확인", "매일 9시 75분에 확인", "매월 32일 9시에 확인", "2월 30일부터 매일 9시에 확인", "0월 15일부터 매일 9시에 확인", "오후 15시에 확인", "매일 오후 15시에 확인", "9시에 확인", "매일 9시에", "매일 9시에 18시까지 확인", ""];
 
 async function escape(page, popup, name) {
   await page.keyboard.press("Escape");
@@ -119,6 +119,17 @@ const ownModel = device => async page => {
   checked++;
 };
 
+const stopRunning = device => async page => {
+  const frame = await screen(page, device, "flow-projects");
+  await frame.locator("[data-id=session-43]:visible").first().click();
+  const stop = frame.locator("[data-af-stop]:visible").first();
+  await stop.waitFor({ timeout: 4000 }).catch(() => assert.fail(`${device}: a running chat has no stop button`));
+  await stop.click();
+  await frame.getByText("요청을 멈췄어요").first().waitFor({ timeout: 4000 }).catch(() => assert.fail(`${device}: stopping did not show in the chat`));
+  assert.equal(await frame.locator("[data-af-stop]:visible").count(), 0, `${device} the stop button goes away`);
+  checked++;
+};
+
 const localModel = device => async page => {
   const frame = await screen(page, device, "base-pref1");
   const toggle = frame.getByRole("switch", { name: "로컬 모델 사용" });
@@ -183,7 +194,7 @@ const working = async page => {
 };
 
 try {
-  const jobs = [schedule, working, ...devices.flatMap(device => [approvals(device), localModel(device), ownModel(device)]), ...["Mac", "Web"].flatMap(device => [desktop(device), disconnect(device)]), ...phones.flatMap(device => [removal(device), archive(device)])];
+  const jobs = [schedule, working, ...devices.flatMap(device => [approvals(device), localModel(device), ownModel(device)]), ...["Mac", "Web"].flatMap(device => [desktop(device), disconnect(device)]), ...phones.flatMap(device => [removal(device), archive(device), stopRunning(device)])];
   await Promise.all([0, 1, 2, 3].map(async () => {
     const page = await browser.newPage({ offline: true, viewport: { width: 1440, height: 1100 }, reducedMotion: "reduce" });
     page.setDefaultTimeout(15000);
