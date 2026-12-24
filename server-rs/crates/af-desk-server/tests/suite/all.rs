@@ -47,6 +47,8 @@ mod batch3_sessions_bots;
 mod batch4_realtime_cutover;
 #[path = "../bot_approvals_g10_e2e.rs"]
 mod bot_approvals_g10_e2e;
+#[path = "../bot_browser_switch_e2e.rs"]
+mod bot_browser_switch_e2e;
 #[path = "../bot_channel_owner_only.rs"]
 mod bot_channel_owner_only;
 #[path = "../bot_compaction_source_e2e.rs"]
@@ -109,6 +111,8 @@ mod channel_pairings_security;
 mod channels_connectors_p3_e2e;
 #[path = "../channels_ops_tickets_inbound_g32_e2e.rs"]
 mod channels_ops_tickets_inbound_g32_e2e;
+#[path = "../chat_text_delivery_e2e.rs"]
+mod chat_text_delivery_e2e;
 #[path = "../claude_multi_login_e2e.rs"]
 mod claude_multi_login_e2e;
 #[path = "../claude_session_isolation.rs"]
@@ -183,6 +187,8 @@ mod host_cli;
 mod incidents_c36_e2e;
 #[path = "../leader_ro_pm_e2e.rs"]
 mod leader_ro_pm_e2e;
+#[path = "../login_dirs_read_deny_e2e.rs"]
+mod login_dirs_read_deny_e2e;
 #[path = "../lsp_manager_ls1_e2e.rs"]
 mod lsp_manager_ls1_e2e;
 #[path = "../lsp_manager_ls3_e2e.rs"]
