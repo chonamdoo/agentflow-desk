@@ -294,14 +294,19 @@ fn take_piped_text(argv: &mut Vec<String>) -> Result<()> {
     if argv.iter().any(|arg| arg == "--input-format") {
         return Ok(());
     }
-    let print = argv.iter().position(|arg| arg == "-p");
     let exec = argv.iter().any(|arg| arg == "exec") && argv.last().is_some_and(|arg| arg == "-");
+    let print = argv
+        .iter()
+        .position(|arg| arg == "-p")
+        .filter(|_| !exec && !argv.iter().any(|arg| arg == "--"))
+        .filter(|at| argv.get(at + 1).is_none_or(|next| next.starts_with("--")));
     if print.is_none() && !exec {
         return Ok(());
     }
     let text = io::read_to_string(io::stdin())?;
     if text.is_empty() {
-        return Ok(());
+        eprintln!("fake cli: empty input");
+        std::process::exit(97);
     }
     match print {
         Some(at) => argv.insert(at + 1, text),
