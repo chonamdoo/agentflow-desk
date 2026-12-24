@@ -4358,11 +4358,14 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 
 - 표지가 켜져 있으면 `plan_slices`의 항목은 `kind`(40자 이하), `title`(120자 이하), `completion`, `dependsOn`(같은 계획의 `ref` 목록)을 받는다. `completion`이 없으면 `checks`다. 표지가 꺼져 있으면 이 필드를 `invalid_params`로 거절한다.
 - `checks` 항목은 §18.4의 규칙을 그대로 지킨다. 다른 항목은 `ownedPaths`와 `acceptanceCommand`를 받지 않는다. 값이 있으면 `invalid_params`다.
+- `composition`(§18.4)은 `checks` 항목만 받는다. `human_choice`나 `human_approval` 항목에 `composition`이 있으면 `invalid_params`로 거절하고 쓰기 0이다. 이유에 그 항목의 `ref`와, 이 작업은 `af` run 없이 작업 세션에서 하므로 작업 흐름을 쓸 수 없다는 것을 적는다. 흐름 파일은 읽지 않는다. 계획을 수정할 때(`PATCH`)도 수정한 뒤의 항목에 같은 규칙을 적용한다.
 - `K`는 `completion`과 상관없이 항목 전체의 수다. `K >= 2`의 사람 승인은 그대로다. `checks`가 아닌 항목이 하나뿐인 계획은 `plan_needs_two_tasks`로 거절한다. 그 일은 지금 대화에서 한다.
 - `dependsOn`은 없는 `ref`, 자기 자신, 순환이면 `invalid_dependency`다. 겹치는 파일 등으로 거절된 항목을 기다리는 항목은 `dependency_rejected`로 함께 거절한다.
 - `baseOid`는 `checks` 항목이 하나라도 있을 때만 필수다.
 - 이 필드는 계획 본문에 들어가고 `plan_sha`에 포함된다. 승인 뒤 바뀌면 다시 승인받는다.
-- 승인한 계획의 작업은 앞 작업이 모두 완료됐고, 자리가 있고, 멈추지 않았을 때 시작한다. 그 전에는 `approved`로 기다린다. 하나가 실패하거나 멈춰도 나머지를 닫지 않는다.
+- 승인한 계획의 작업은 앞 작업이 모두 완료됐고, 자리가 있고, 멈추지 않았을 때 시작한다. 그 전에는 `approved`로 기다린다. 하나가 실패하거나 멈춰도 나머지를 닫지 않는다. `composition_changed`일 때는 예외(아래 항목).
+- 흐름이 든 `checks` 작업은 시작하기 직전에 흐름 파일의 `sha256`을 다시 확인한다. 다르면 `composition_changed`이고 `af start`는 0회다. 그 작업을 `failed`(`start_failed`)로 끝내고 스스로 다시 시작하지 않는다. 그 작업을 직접 또는 거쳐서 기다리는, 아직 시작하지 않은 작업도 함께 `failed`(`withdrawn`)로 끝내 파일 자리를 놓는다. 나머지 작업은 그대로 둔다.
+- 파일이 원래 내용으로 돌아오면 사람이 다시 시도할 수 있다. 바뀐 흐름으로 하려면, 다시 할 작업이 둘 이상이면 PM이 계획을 새로 내고 사람이 다시 승인한다. 하나면 사람이 PM에게 다시 시키고 PM이 `start_session`으로 시작한다. 이유에 이 두 가지 길을 적는다.
 
 ### 54.3 시작 근거
 
@@ -4517,6 +4520,10 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 ---
 
 ## 변경 기록
+
+### 2026-12-25 · #2874 작업 세션 계획의 작업 흐름
+
+`§54.2`에 `checks` 항목만 `composition`을 받는 규칙과, `composition_changed`일 때 그 작업과 기다리는 작업을 끝내는 규칙을 옮겼다. 소유자가 2026-12-25에 승인했다.
 
 ### 2026-12-23 · #2854 리뷰 대화와 옆 대화의 권한 올리기 거절과 포크 권한
 
