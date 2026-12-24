@@ -90,7 +90,7 @@ test("a comment keeps its entry and line when the same file is edited again", as
     await lines.press("End");
     await lines.press("Enter");
     await page.getByRole("textbox", { name: /^Comment on/ }).fill("Name the month.");
-    await page.getByRole("button", { name: "Comment", exact: true }).click();
+    await page.getByTestId("diff-comment").getByRole("button", { name: "Comment" }).click();
 
     await call("POST", `/sessions/${sessionId}/messages`, {
       input: { text: "Once more SECOND-EDIT", attachments: [] },
