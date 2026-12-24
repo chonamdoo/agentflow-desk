@@ -837,17 +837,26 @@ async fn a_script_approval_is_pushed_only_to_phones_that_may_see_it() {
         af_desk_db::bot_home_skills::compute_skill_tree_sha256(&skill_dir).expect("tree sha");
 
     let mut projects = Vec::new();
-    for bot in ["bot-allowed", "bot-other"] {
-        let repo = h.root().join(bot);
-        fs::create_dir_all(repo.join(".git")).expect("create repo");
-        let created = owner(
-            "POST",
-            "/api/projects",
-            json!({ "path": repo.to_string_lossy() }),
-            StatusCode::CREATED,
-        )
-        .await;
-        let project_id = created["project"]["id"].as_str().expect("project id");
+    for (bot, in_project) in [
+        ("bot-allowed", true),
+        ("bot-other", true),
+        ("bot-free", false),
+    ] {
+        let project_id = if in_project {
+            let repo = h.root().join(bot);
+            fs::create_dir_all(repo.join(".git")).expect("create repo");
+            let created = owner(
+                "POST",
+                "/api/projects",
+                json!({ "path": repo.to_string_lossy() }),
+                StatusCode::CREATED,
+            )
+            .await;
+            let id = created["project"]["id"].as_str().expect("project id");
+            Some(id.to_string())
+        } else {
+            None
+        };
         owner(
             "POST",
             "/api/bots",
@@ -874,7 +883,7 @@ async fn a_script_approval_is_pushed_only_to_phones_that_may_see_it() {
             StatusCode::CREATED,
         )
         .await;
-        projects.push(project_id.to_string());
+        projects.extend(project_id);
     }
 
     for (device, project_ids) in [("all", vec![]), ("limited", vec![projects[0].clone()])] {
@@ -911,6 +920,7 @@ async fn a_script_approval_is_pushed_only_to_phones_that_may_see_it() {
             "bot-allowed",
             vec!["/3/device/apns-all", "/3/device/apns-limited"],
         ),
+        ("bot-free", vec!["/3/device/apns-all"]),
     ] {
         captured.lock().expect("cap").clear();
         let run = owner(
