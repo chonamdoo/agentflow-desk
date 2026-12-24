@@ -206,6 +206,10 @@ impl Registry {
         }
     }
 
+    pub fn storage_ids(&self) -> &HashMap<String, String> {
+        &self.storage
+    }
+
     pub fn storage_id(&self, id: &mut String) {
         if let Some(stored) = self.storage.get(id) {
             id.clone_from(stored);
