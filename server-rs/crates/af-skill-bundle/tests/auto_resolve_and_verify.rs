@@ -13,10 +13,10 @@ use af_skill_bundle::auto_resolve::{
 use af_skill_bundle::registry::reviewed_releases;
 use af_skill_bundle::verify::{
     CHECK_DART_NO_IGNORE, CHECK_KOTLIN_CONCURRENCY, CHECK_LOADED_RECEIPT,
-    CHECK_NO_HARDCODED_SECRET, CHECK_NO_LINT_SUPPRESSION, CHECK_PYTHON_NO_BARE_EXCEPT,
-    CHECK_TEST_EVIDENCE, CHECK_TS_NO_EXPLICIT_ANY, CHECK_UNTRACKED_SCAN_COMPLETE, CheckStatus,
-    LoadedSkillReceiptEntry, VerifyOptions, VerifyVerdict, validate_git_base_ref, verify_diff_text,
-    verify_workspace_diff,
+    CHECK_NO_HARDCODED_SECRET, CHECK_NO_LINT_SUPPRESSION, CHECK_NO_LOW_VALUE_TEST_ANTIPATTERN,
+    CHECK_PYTHON_NO_BARE_EXCEPT, CHECK_TEST_EVIDENCE, CHECK_TS_NO_EXPLICIT_ANY,
+    CHECK_UNTRACKED_SCAN_COMPLETE, CheckStatus, LoadedSkillReceiptEntry, VerifyOptions,
+    VerifyVerdict, validate_git_base_ref, verify_diff_text, verify_workspace_diff,
 };
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -53,7 +53,7 @@ impl Drop for TempWorkspace {
 #[test]
 fn every_affinity_table_entry_matches_an_embedded_reviewed_release() {
     let releases = reviewed_releases().expect("reviewed releases");
-    assert_eq!(releases.len(), 93);
+    assert_eq!(releases.len(), 97);
     let embedded_ids: BTreeSet<&str> = releases.iter().map(|r| r.id.as_str()).collect();
     assert!(
         embedded_ids.contains(MANDATORY_CODING_PRINCIPLES_SKILL_ID),
@@ -1026,7 +1026,7 @@ fn coding_and_review_principles_is_mandatory_for_coding_and_review_but_excluded_
         .rev()
         .find(|r| r.id == MANDATORY_CODING_PRINCIPLES_SKILL_ID)
         .expect("embedded coding-and-review-principles release");
-    assert_eq!(embedded.release.version, "1.1.0");
+    assert_eq!(embedded.release.version, "1.2.0");
     let expected_pin = format!(
         "{MANDATORY_CODING_PRINCIPLES_SKILL_ID}@sha256:{}",
         embedded.release.tree.sha256
@@ -1039,6 +1039,12 @@ fn coding_and_review_principles_is_mandatory_for_coding_and_review_but_excluded_
             .contains("Single Responsibility Principle (SRP)")
     );
     assert!(embedded.parsed.instructions_md.contains("No-Comments"));
+    assert!(
+        embedded
+            .parsed
+            .instructions_md
+            .contains("No Over-Testing and Test Lifecycle")
+    );
     assert!(
         embedded
             .parsed
@@ -1690,4 +1696,118 @@ fn express_authoring_requires_an_a2ui_hint() {
             "{query}"
         );
     }
+}
+
+#[test]
+fn low_value_test_antipattern_check_blocks_mirrors_and_allows_behavioral_fixtures() {
+    let ws = TempWorkspace::new("no-over-testing");
+    ws.write(
+        "Cargo.toml",
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+    );
+    let resolution =
+        resolve_auto_skills(&ws.root, AutoSkillTaskKind::Coding, Some("tdd"), 4).expect("resolve");
+    let receipts: Vec<LoadedSkillReceiptEntry> = resolution
+        .skills
+        .iter()
+        .map(|s| LoadedSkillReceiptEntry::from_resolved(s, "host_pre_turn_injection"))
+        .collect();
+    let options = VerifyOptions {
+        loaded_receipt: receipts,
+        ..VerifyOptions::default()
+    };
+
+    let clean_diff = r##"diff --git a/tests/domain_contract.rs b/tests/domain_contract.rs
+--- /dev/null
++++ b/tests/domain_contract.rs
+@@ -0,0 +1,11 @@
++#[test]
++fn parses_fixtures_and_ignores_raw_strings() {
++    let json_raw = include_str!("fixtures/sample.json");
++    let rs_fixture = include_str!("fixtures/input.rs");
++    let diff_sample = r#"
++        let _x = include_str!("../src/lib.rs");
++        assert_eq!(API_ENDPOINT_PATH, "/api/v1");
++    "#;
++    assert!(!json_raw.is_empty() && !rs_fixture.is_empty() && !diff_sample.is_empty());
++}
+diff --git a/app/test/zero_check.test.ts b/app/test/zero_check.test.ts
+--- /dev/null
++++ b/app/test/zero_check.test.ts
+@@ -0,0 +1,2 @@
++expect(totalVarRefs).toBe(0);
++const ok = totalVarRefs === 0;
+diff --git a/.agent-flow/checks/fixtures/no-test-source-antipattern/negative/tests/sample.rs b/.agent-flow/checks/fixtures/no-test-source-antipattern/negative/tests/sample.rs
+--- /dev/null
++++ b/.agent-flow/checks/fixtures/no-test-source-antipattern/negative/tests/sample.rs
+@@ -0,0 +1,2 @@
++let _src = include_str!("../src/lib.rs");
++assert_eq!(API_ENDPOINT_PATH, "/api/v1");
+"##;
+    let clean = verify_diff_text("demo", &resolution, clean_diff, &options);
+    assert_eq!(clean.verdict, VerifyVerdict::Verified);
+    assert!(clean.compliance_checks.iter().any(|c| {
+        c.check_id == CHECK_NO_LOW_VALUE_TEST_ANTIPATTERN && c.status == CheckStatus::Passed
+    }));
+
+    let bad_diff = r#"diff --git a/tests/mirror_bad.rs b/tests/mirror_bad.rs
+--- /dev/null
++++ b/tests/mirror_bad.rs
+@@ -0,0 +1,11 @@
++#[test]
++fn mirrors_const_and_greps_source() {
++    let _q = '"';
++    let _bq = b'"';
++    let _src = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/lib.rs"));
++    assert_eq!(
++        crate::API_ENDPOINT_PATH,
++        "a, b",
++        "custom msg",
++    );
++}
+diff --git a/app/test/tokens.test.ts b/app/test/tokens.test.ts
+--- /dev/null
++++ b/app/test/tokens.test.ts
+@@ -0,0 +1,1 @@
++expect(totalVarRefs).toBe(252);
+"#;
+    let blocked = verify_diff_text("demo", &resolution, bad_diff, &options);
+    assert_eq!(blocked.verdict, VerifyVerdict::Blocked);
+    let check = blocked
+        .compliance_checks
+        .iter()
+        .find(|c| c.check_id == CHECK_NO_LOW_VALUE_TEST_ANTIPATTERN)
+        .expect("antipattern check present");
+    assert_eq!(check.status, CheckStatus::Failed);
+    assert_eq!(check.evidence.len(), 3, "evidence={:?}", check.evidence);
+
+    let mut review_res =
+        resolve_auto_skills(&ws.root, AutoSkillTaskKind::CodeReview, None, 4).expect("review");
+    review_res
+        .skills
+        .retain(|s| s.id != MANDATORY_CODING_PRINCIPLES_SKILL_ID);
+    assert!(
+        review_res.skills.iter().any(|s| s.id == "code-review"),
+        "expected code-review in CodeReview resolution"
+    );
+    let review_receipts: Vec<LoadedSkillReceiptEntry> = review_res
+        .skills
+        .iter()
+        .map(|s| LoadedSkillReceiptEntry::from_resolved(s, "host_pre_turn_injection"))
+        .collect();
+    let review_blocked = verify_diff_text(
+        "demo",
+        &review_res,
+        bad_diff,
+        &VerifyOptions {
+            loaded_receipt: review_receipts,
+            ..VerifyOptions::default()
+        },
+    );
+    assert_eq!(review_blocked.verdict, VerifyVerdict::Blocked);
+    assert!(review_blocked.compliance_checks.iter().any(|c| {
+        c.skill_slug == "code-review"
+            && c.check_id == CHECK_NO_LOW_VALUE_TEST_ANTIPATTERN
+            && c.status == CheckStatus::Failed
+    }));
 }

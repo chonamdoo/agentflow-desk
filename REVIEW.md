@@ -150,6 +150,18 @@ Every PR must satisfy [`docs/adr/0029-end-to-end-wiring-gates.md`](docs/adr/0029
   - Fill in every applicable section of [`.github/pull_request_template.md`](.github/pull_request_template.md) with exact executed commands and observed outputs (real-server journey test output, complementary UI/capability-gating proof, auxiliary unit/boundary checks, disable-to-fail mutation proof when introducing a gate/invariant, and local `sh tools/lint-diff.sh --staged` + `cargo run --locked --manifest-path server-rs/Cargo.toml -p af-arch-lint --bin af-arch-lint -- check --repo-root . --config .agent-flow/arch-rules.toml --base origin/main`).
   - Checks that could not run must be listed explicitly as unexecuted with reason (`NOT RUN (<reason>)` / `미실행(<사유>)`); unexecuted checks are never treated as passing.
   - Reviewers must raise a `BLOCKING` finding if a PR changing user-visible behavior submits only mocked-server unit tests or offline UI checks without a real-server + real-client journey test (or verified capability gating).
+- **No Over-Testing & Test Budget Gate (`ADR-0001`):**
+  - **Default path:** Feature PRs add 1–2 cases to an existing journey (`tests/journeys/`) or an existing domain integration suite rather than creating new unit tests or new top-level `server-rs/crates/af-desk-server/tests/*.rs` binaries.
+  - **Allowed new unit tests (require a one-line defect rationale in the PR description):**
+    1. Protecting one of the 7 domain invariants (idempotency, authorization, state transitions, scheduling/recovery, data preservation, concurrency, security).
+    2. Reproducing a real observed bug.
+    3. Verifying a pure algorithm, parser, or policy matrix `input -> output` contract.
+  - **Mandatory `BLOCKING` findings for low-value tests:** Reviewers must block any PR that adds:
+    - Generated token, CSS variable, or constant mirror assertions copied as literals.
+    - Mock/Fake echo tests that only re-assert configured stub return values.
+    - Source-file `include_str!` grep tests for rules that belong in `af-arch-lint` / `af-adr-lint`.
+    - Standalone per-issue test files (for example `g55`, `c14`, `ds6`) instead of adding cases to the owning feature or domain suite.
+    - Unretired temporary guard, mutation, or regression tests whose invariant has already been promoted to static types, linters, or property/model tests (`ADR-0002` §2.3).
 
 ## 9. Pre-Merge Regression Checklist (#1494)
 

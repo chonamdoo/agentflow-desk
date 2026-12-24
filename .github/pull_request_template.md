@@ -54,6 +54,7 @@
 순수 로직·경계값 검증이나 자체 서버를 모의한 단위 시험(`experiments/desk-gpui/crates/desk-protocol/tests/protocol_integration.rs`, `experiments/desk-gpui/crates/desk-gpui/tests/factory_incidents_layout.rs`, `mobile/android/app/src/test/`, `mobile/ios/Packages/AgentFlowKit/Tests/` 등)은 여기에 적는다. 기능 완료 수락 근거로 인정되지 않는다.
 
 - 명령 및 출력:
+- 새 단위 테스트 추가 시 1줄 결함 근거 (`REVIEW.md` §8 — 7대 불변식·버그 재현·순수 알고리즘/파서/정책 계약 외 추가 금지; 없으면 `해당 없음`):
 
 ## 변이 증명 (Disable-to-Fail, 관문·불변식 도입 시 필수)
 
