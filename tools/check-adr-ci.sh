@@ -300,6 +300,7 @@ SERVER_TEST_TARGETS=(
   "projection_hot_journal_e2e"
   "response_style_redelivery_e2e"
   "turn_error_retryable_e2e"
+  "chat_text_delivery_e2e"
   "setup_status_auth_invalidation_e2e"
   "mcp_filesystem_risk_tier_e2e"
   "git_dir_isolation"
