@@ -3778,6 +3778,16 @@ impl DeskDb {
                         },
                     )?;
                 }
+                if target_state == "FAILED"
+                    && let Some(routine_id) = row.routine_id.as_deref()
+                {
+                    crate::routine_failure_notice::notify_on_conn(
+                        tx,
+                        &row.bot_id,
+                        routine_id,
+                        sanitized_error.as_deref(),
+                    )?;
+                }
                 Ok(json!({
                     "runId": run_id,
                     "botId": row.bot_id,
@@ -7476,6 +7486,7 @@ impl DeskDb {
                     "DELETE FROM bot_watch_cursors WHERE bot_id = ?1 AND routine_id = ?2",
                     params![bid, resolved_id],
                 )?;
+                crate::routine_failure_notice::start_over_on_conn(tx, &bid, &resolved_id)?;
                 tx.execute(
                     "DELETE FROM trigger_routine_state WHERE routine_id = ?1 AND (bot_id = ?2 OR bot_id IS NULL)",
                     params![resolved_id, bid],
@@ -7630,6 +7641,12 @@ impl DeskDb {
                                 paused: None,
                                 estop: None,
                             },
+                        )?;
+                        crate::routine_failure_notice::notify_on_conn(
+                            tx,
+                            &bot_id,
+                            &routine_id,
+                            Some("서버가 다시 켜져서 실행이 끊겼어요."),
                         )?;
                     }
                 }
@@ -10349,7 +10366,7 @@ fn normalize_routine_meta_fields(meta: &mut serde_json::Map<String, Value>) {
     }
 }
 
-fn load_routine_cursor_meta_on_conn(
+pub(crate) fn load_routine_cursor_meta_on_conn(
     conn: &Connection,
     bot_id: &str,
     routine_id: &str,

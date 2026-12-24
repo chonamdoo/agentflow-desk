@@ -59,6 +59,7 @@ pub mod read_bots;
 mod role_sessions;
 pub mod room_summary;
 pub mod rooms;
+mod routine_failure_notice;
 pub mod self_improvement;
 pub mod session_lifecycle;
 pub mod session_tool_approvals;
