@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -53,6 +54,7 @@ private val PREVIEW_HEIGHT = 240.dp
 private const val LOCKED_POLICY =
     "default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; form-action 'none'; base-uri 'none'"
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun WorkDocumentView(document: WorkDocument, title: String) {
     if (document.format == WorkDocumentFormat.MARKDOWN) {
