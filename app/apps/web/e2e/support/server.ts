@@ -1,8 +1,9 @@
 import { type ChildProcess, execFileSync, spawn } from "node:child_process";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { delimiter, isAbsolute, join, resolve } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 import { sweepProcesses } from "./process-sweep";
+import { blockProviderClis, serverProviderClis } from "./provider-cli-block";
 
 export interface E2eServer {
   url: string;
@@ -47,16 +48,6 @@ export function makeTempRepo(parent: string, env?: NodeJS.ProcessEnv): string {
   }).trim();
   git("update-ref", "HEAD", initialCommit);
   return repo;
-}
-
-function blockedProviderPath(base: string): NodeJS.ProcessEnv {
-  if (process.platform === "win32") return {};
-  const dir = join(base, "blocked-provider-cli");
-  mkdirSync(dir);
-  for (const name of ["claude", "codex", "agy"]) {
-    writeFileSync(join(dir, name), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
-  }
-  return { PATH: [dir, process.env.PATH].filter(Boolean).join(delimiter) };
 }
 
 export interface E2eServerOptions {
@@ -118,13 +109,8 @@ exec ${script} "$@"
   writeFileSync(join(home, "tools.lock.json"), toolsLockJson);
   writeFileSync(join(afStateDir, "tools.lock.json"), toolsLockJson);
 
-  const noProviderCli = join(base, "no-provider-cli");
   const baseEnv = {
     ...process.env,
-    ...blockedProviderPath(base),
-    AFDESK_TEST_DISCOVERY_BIN_CLAUDE: noProviderCli,
-    AFDESK_TEST_DISCOVERY_BIN_CODEX: noProviderCli,
-    AFDESK_TEST_DISCOVERY_BIN_AGY: noProviderCli,
     CODEDEN_HOME: home,
     CODEDEN_UPDATE_CHECK: "0",
     AGENT_FLOW_STATE_ROOT: afStateDir,
@@ -135,7 +121,11 @@ exec ${script} "$@"
     XDG_STATE_HOME: join(base, "xdg", "state"),
     XDG_CACHE_HOME: join(base, "xdg", "cache"),
   };
-  const env = opts.env ? opts.env(base, baseEnv) : baseEnv;
+  const env = blockProviderClis(
+    base,
+    opts.env ? opts.env(base, baseEnv) : baseEnv,
+    serverProviderClis(join(repoRoot, "server-rs/crates/af-desk-server/src/providers")),
+  );
   const repo = makeTempRepo(base, seamBin ? env : undefined);
   async function boot(port: string) {
     const child: ChildProcess = spawn(
