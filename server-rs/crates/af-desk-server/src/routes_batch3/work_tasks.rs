@@ -895,7 +895,7 @@ mod tests {
         let expected = WorkSendOutcome::NotSent {
             reason: "egress_exec_failed: Failed to start outbound HTTP request".to_string(),
         };
-        let bench = Bench::new(vec![planned("one")]);
+        let bench = Bench::new(vec![planned("one"), planned("two")]);
         bench.connect_channels();
         bench.connect_slack_to("http://connector.test.example/api");
         bench.b3.set_connector_egress_override(
