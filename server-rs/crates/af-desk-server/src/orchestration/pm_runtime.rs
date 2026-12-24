@@ -30,9 +30,10 @@ use super::pm_work_plan::{PmWorkFields, check_dependencies, new_work_task, store
 use super::pm_work_view::{RunFacts, RunStatus};
 use super::pm_workflow;
 use super::role_wake::{RoleTarget, TurnWake};
+use super::run_start::run_start_commits;
 use super::scope_runtime::{
     active_leases_from_slices_excluding_runs, compute_project_scope_status_for_board,
-    live_dirty_leases, plan_slices_scope_check_for_project_at_oid,
+    live_dirty_leases, plan_slices_scope_check_for_project_at_oid, scan_run_changes,
 };
 use crate::event_hub::Batch4State;
 use crate::features::af_cli::attach_plan::{
@@ -57,8 +58,7 @@ use crate::routes_batch1::run_db;
 use crate::routes_batch3::Batch3State;
 use crate::routes_batch3::sessions_inbox_orch::deliver_user_message_to_session;
 use crate::swarm_scope_core::{
-    CandidateSliceScope, DEFAULT_STERILE_GIT_TIMEOUT, detect_worktree_dirty_paths_with_timeout,
-    resolve_fork_point_with_timeout, resolve_head_oid_with_timeout,
+    CandidateSliceScope, DEFAULT_STERILE_GIT_TIMEOUT, resolve_head_oid_with_timeout,
 };
 
 const UNATTRIBUTED_PROVIDER: &str = "unattributed";
@@ -725,15 +725,14 @@ fn lookup_card<'a>(board: &'a BoardSnapshot, project_id: &str, id: &str) -> Card
     CardLookup::Missing
 }
 
-fn diff_summary_lines(project_root: &Path, worktree: &Path) -> Result<Vec<String>, String> {
+pub(super) fn diff_summary_lines(
+    project_root: &Path,
+    worktree: &Path,
+    started_at: Option<&str>,
+) -> Result<Vec<String>, String> {
     let head = resolve_head_oid_with_timeout(project_root, DEFAULT_STERILE_GIT_TIMEOUT)
         .map_err(|err| err.to_string())?;
-    let fork = resolve_fork_point_with_timeout(worktree, &head, DEFAULT_STERILE_GIT_TIMEOUT)
-        .map_err(|err| err.to_string())?;
-    let dirty =
-        detect_worktree_dirty_paths_with_timeout(worktree, &fork, DEFAULT_STERILE_GIT_TIMEOUT)
-            .map_err(|err| err.to_string())?
-            .without_harness_runtime_paths();
+    let dirty = scan_run_changes(worktree, started_at, &head, None)?;
     let mut lines = vec![format!(
         "- {WORKER_DIGEST_LABEL} changed paths: {} committed, {} uncommitted, {} total",
         dirty.committed.len(),
@@ -868,6 +867,7 @@ pub(crate) async fn read_run_facts(
     let board = read_project_board(data_dir, &root).await?;
     let scope = compute_project_scope_status_for_board(
         db,
+        data_dir,
         project_id,
         &root,
         Some(&board),
@@ -1022,6 +1022,7 @@ impl DeskPmBackend {
         let excluded = BTreeSet::new();
         let status = match compute_project_scope_status_for_board(
             &self.db,
+            &self.data_dir,
             &self.project_id,
             project_root,
             board.as_ref(),
@@ -1158,7 +1159,16 @@ impl DeskPmBackend {
             if let Some(worktree) = run.worktree.as_deref().filter(|w| !w.is_empty()) {
                 let root = project_root.clone();
                 let tree = PathBuf::from(worktree);
-                match tokio::task::spawn_blocking(move || diff_summary_lines(&root, &tree)).await {
+                let started_at =
+                    run_start_commits(&self.data_dir, vec![(root.clone(), run.run.clone())])
+                        .await
+                        .into_values()
+                        .next();
+                match tokio::task::spawn_blocking(move || {
+                    diff_summary_lines(&root, &tree, started_at.as_deref())
+                })
+                .await
+                {
                     Ok(Ok(diff)) => lines.extend(diff),
                     Ok(Err(reason)) => {
                         lines.push(format!(
@@ -1227,6 +1237,7 @@ impl DeskPmBackend {
         let board = self.read_board(&root).await.ok();
         let scope_measure = compute_project_scope_status_for_board(
             &self.db,
+            &self.data_dir,
             &self.project_id,
             &root,
             board.as_ref(),
@@ -1652,6 +1663,7 @@ impl DeskPmBackend {
         let board = self.read_board(&root).await.ok();
         let scope_measure = compute_project_scope_status_for_board(
             &self.db,
+            &self.data_dir,
             &self.project_id,
             &root,
             board.as_ref(),
@@ -1859,6 +1871,7 @@ impl DeskPmBackend {
         }
         let scope_measure = compute_project_scope_status_for_board(
             &self.db,
+            &self.data_dir,
             &self.project_id,
             &root,
             board.as_ref(),
@@ -1984,6 +1997,7 @@ impl DeskPmBackend {
         };
         let scope_measure = compute_project_scope_status_for_board(
             &self.db,
+            &self.data_dir,
             &self.project_id,
             &root,
             board.as_ref(),
@@ -2199,6 +2213,7 @@ impl DeskPmBackend {
         }
         let scope_measure = compute_project_scope_status_for_board(
             &self.db,
+            &self.data_dir,
             &self.project_id,
             &root,
             Some(&board),
@@ -3182,7 +3197,7 @@ pub async fn start_pm_turn_mcp(
         }
     }
     .ok()?;
-    if provider == SupportedProvider::Claude {
+    if provider.skill_transport() == crate::providers::SkillTransport::StdioConfig {
         let dir = crate::workspace_isolation::ensure_isolated_mcp_tmp_dir().ok()?;
         handle.write_claude_mcp_config(&dir).ok()?;
     }
@@ -3299,8 +3314,10 @@ impl RoleScopeExec {
         )?;
         let mut wrapped_cli = cli.clone();
         wrapped_cli.binary = self.af_bin.clone();
+        let prefix = args.len() - spawn.args.len();
         let mut wrapped_spawn = spawn.clone();
         wrapped_spawn.args = args;
+        wrapped_spawn.settings_at = spawn.settings_at.map(|at| at + prefix);
         Some((
             wrapped_cli,
             TurnTransport::OneShotCli {
@@ -3387,6 +3404,48 @@ mod tests {
         assert!(RoleScopeExec::for_session(false, &dir, "pm", Some("p"), provider).is_none());
         assert!(RoleScopeExec::for_session(true, &dir, "worker", Some("p"), provider).is_none());
         assert!(RoleScopeExec::for_session(true, &dir, "pm", None, provider).is_none());
+    }
+
+    #[test]
+    fn role_scope_wrap_keeps_the_turn_input() {
+        let scope = RoleScopeExec {
+            af_bin: PathBuf::from("/bin/af"),
+            provider_bin: PathBuf::from("/bin/claude"),
+            role: ScopeExecRole::Pm,
+            project: "proj-1".to_string(),
+        };
+        let cli = ProviderCli {
+            binary: PathBuf::from("/bin/claude"),
+            path: String::new(),
+            cwd: std::env::temp_dir(),
+            sandbox_host: crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext::default(),
+            clear_inherited_env: false,
+            test_exec_env: None,
+        };
+        let transport = TurnTransport::OneShotCli {
+            spawn: crate::providers::ProcessSpec {
+                input: Some("  task\n".to_string()),
+                args: ["-p", "--settings", "{}"].map(str::to_string).to_vec(),
+                env: BTreeMap::new(),
+                env_remove: Vec::new(),
+                login_guard: Default::default(),
+                settings_at: Some(2),
+            },
+            dialect: crate::providers::StreamDialect::ClaudeStreamJson,
+            startup_timeout: crate::providers::StartupTimeout::Standard,
+            interactive_control: None,
+        };
+        let Some((wrapped_cli, TurnTransport::OneShotCli { spawn, .. })) =
+            scope.wrap(&cli, &transport)
+        else {
+            panic!("wrapped one-shot transport");
+        };
+        assert_eq!(wrapped_cli.binary, PathBuf::from("/bin/af"));
+        assert_eq!(spawn.input.as_deref(), Some("  task\n"));
+        assert_eq!(
+            spawn.settings_at.map(|at| spawn.args[at].as_str()),
+            Some("{}")
+        );
     }
 
     #[test]
@@ -4447,6 +4506,7 @@ mod tests {
     async fn an_unreadable_work_session_count_defers_every_start_without_af_start() {
         let data_dir = std::env::temp_dir().join(format!("af-count-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&data_dir).expect("data dir");
+        crate::orchestration::run_start::fake_retro::install(&data_dir);
         std::fs::write(
             data_dir.join("fake-af"),
             format!(

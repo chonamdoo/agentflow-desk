@@ -19,6 +19,7 @@ use af_desk_db::{
     normalize_provider_id, read_sessions_settings, read_settings_json,
     resolve_session_cwd_from_project, worktree_path_covers_cwd,
 };
+use af_protocol::policy::resolve_path_for_policy_strict;
 use af_redact::redact_sensitive_text_untruncated;
 use af_skill_bundle::auto_resolve::{
     AutoSkillTaskKind, DEFAULT_MAX_AUTO_SKILLS, MAX_AUTO_SKILLS_LIMIT, requests_behavior_qa,
@@ -43,6 +44,7 @@ use crate::bot_chat_runner::{
 };
 use crate::event_hub::{Batch4State, sync_db_events_and_notify};
 use crate::limit_resume::PendingLimitResume;
+use crate::project_materials::{TurnMaterial, prepend_turn_references};
 use crate::prompt_compaction::{
     CompactionMessage, CompactionToolEvent, compact_structured_checkpoint,
     render_handoff_summary_block, render_handoff_summary_block_with_executor,
@@ -297,6 +299,7 @@ impl InvocationTrace {
 /// Built CLI arguments and extra environment variables for a provider turn invocation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CliInvocation {
+    pub input: Option<String>,
     pub args: Vec<String>,
     pub env: BTreeMap<String, String>,
     pub env_remove: Vec<String>,
@@ -1746,12 +1749,14 @@ pub fn try_build_cli_turn_invocation(
     })?;
     Ok(match transport {
         TurnTransport::OneShotCli { spawn, .. } => CliInvocation {
+            input: spawn.input,
             args: spawn.args,
             env: spawn.env,
             env_remove: spawn.env_remove,
             acp_turn: None,
         },
         TurnTransport::AcpSession { spawn, plan } => CliInvocation {
+            input: spawn.input,
             args: spawn.args,
             env: spawn.env,
             env_remove: spawn.env_remove,
@@ -3693,12 +3698,45 @@ pub(crate) async fn resolve_agy_env_for_session(
 
 fn is_unsafe_unscoped_session_cwd(raw: &str) -> bool {
     let trimmed = raw.trim();
-    if is_placeholder_session_cwd(trimmed) || trimmed == "/" {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    is_placeholder_session_cwd(trimmed)
+        || is_home_or_root_folder(Path::new(trimmed), home.as_deref())
+}
+
+pub(crate) fn is_home_or_root_folder(folder: &Path, home: Option<&Path>) -> bool {
+    let Some(folder) = resolve_path_for_policy_strict(folder) else {
         return true;
+    };
+    folder == Path::new("/")
+        || home.and_then(resolve_path_for_policy_strict).as_ref() == Some(&folder)
+}
+
+async fn located_session_folder(
+    db: &Arc<DeskDb>,
+    session: &SessionRecord,
+    folder: String,
+) -> Result<String, (&'static str, String)> {
+    if resolve_path_for_policy_strict(Path::new(folder.trim())).is_none() {
+        let project = match session
+            .project_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+        {
+            Some(pid) => run_db(db, move |d| d.get_project(&pid)).await.ok(),
+            None => None,
+        };
+        let message = if project
+            .is_some_and(|project| normalized_session_path_eq(&folder, &project.path))
+        {
+            "이 프로젝트 폴더의 실제 위치를 확인할 수 없어요. 보통 경로로 프로젝트를 다시 추가해 주세요."
+        } else {
+            "이 세션 폴더의 실제 위치를 확인할 수 없어요. 보통 경로로 폴더를 다시 골라 주세요."
+        };
+        return Err(("invalid_session_cwd", message.to_string()));
     }
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .is_some_and(|home| Path::new(trimmed) == home.as_path())
+    Ok(folder)
 }
 
 fn normalize_session_path_str(raw: &str) -> &str {
@@ -3716,23 +3754,29 @@ fn normalized_session_path_eq(a: &str, b: &str) -> bool {
     !na.is_empty() && na == nb
 }
 
-fn real_project_folder(registered: &str) -> PathBuf {
+fn real_project_folder(registered: &str) -> Option<PathBuf> {
     let registered = PathBuf::from(registered.trim());
-    if !registered.is_absolute()
+    let folder = if !registered.is_absolute()
         || registered
             .components()
             .any(|part| part == Component::ParentDir)
         || verify_dir_no_symlinks_from_root(&registered)
     {
-        return registered;
-    }
-    std::fs::canonicalize(&registered).unwrap_or(registered)
+        registered
+    } else {
+        std::fs::canonicalize(&registered).unwrap_or(registered)
+    };
+    resolve_path_for_policy_strict(&folder)
+        .is_some()
+        .then_some(folder)
 }
 
 fn inside_real_project_folder(cwd: &str, registered: &str) -> String {
-    let real = real_project_folder(registered);
-    match Path::new(cwd).strip_prefix(registered.trim()) {
-        Ok(inside) if real != Path::new(registered.trim()) => real
+    match (
+        real_project_folder(registered),
+        Path::new(cwd).strip_prefix(registered.trim()),
+    ) {
+        (Some(real), Ok(inside)) if real != Path::new(registered.trim()) => real
             .components()
             .chain(inside.components())
             .collect::<PathBuf>()
@@ -3814,6 +3858,7 @@ async fn resolve_recorded_session_cwd(
                 format!("Project {pid} has no active workspace directory"),
             ));
         }
+        located_session_folder(db, session, project.path).await?;
         let leader_dir =
             crate::workspace_isolation::ensure_leader_project_workspace_dir(data_dir, &pid)
                 .map_err(|err| {
@@ -3833,11 +3878,12 @@ async fn resolve_recorded_session_cwd(
         && session.worktree_removed_at.is_none()
     {
         if Path::new(wt).is_dir() {
-            return Ok(resolve_session_cwd_from_project(
-                Some(wt),
-                &session.cwd,
-                None,
-            ));
+            return located_session_folder(
+                db,
+                session,
+                resolve_session_cwd_from_project(Some(wt), &session.cwd, None),
+            )
+            .await;
         }
         return Err((
             "worktree_missing",
@@ -3853,6 +3899,9 @@ async fn resolve_recorded_session_cwd(
         && raw_worktree.is_some_and(|wt| {
             worktree_path_covers_cwd(wt, &session.cwd) || !Path::new(session.cwd.trim()).is_dir()
         });
+    if !cwd_points_to_removed_worktree && !is_placeholder_session_cwd(&session.cwd) {
+        located_session_folder(db, session, session.cwd.clone()).await?;
+    }
     if !cwd_points_to_removed_worktree
         && ((has_project && !is_placeholder_session_cwd(&session.cwd))
             || (!has_project && !is_unsafe_unscoped_session_cwd(&session.cwd)))
@@ -3894,11 +3943,12 @@ async fn resolve_recorded_session_cwd(
             format!("Project {pid} has no active workspace directory"),
         ));
     }
-    Ok(resolve_session_cwd_from_project(
-        None,
-        "",
-        Some(&project.path),
-    ))
+    located_session_folder(
+        db,
+        session,
+        resolve_session_cwd_from_project(None, "", Some(&project.path)),
+    )
+    .await
 }
 
 pub(crate) async fn resolve_session_read_workspace_dir(
@@ -3924,7 +3974,7 @@ async fn resolve_recorded_read_workspace_dir(
         && session.worktree_removed_at.is_none()
     {
         if Path::new(wt).is_dir() {
-            return Ok(wt.to_string());
+            return located_session_folder(db, session, wt.to_string()).await;
         }
         return Err((
             "worktree_missing",
@@ -3954,11 +4004,12 @@ async fn resolve_recorded_read_workspace_dir(
                 format!("Project {pid} has no active workspace directory"),
             ));
         }
-        return Ok(resolve_session_cwd_from_project(
-            None,
-            "",
-            Some(&project.path),
-        ));
+        return located_session_folder(
+            db,
+            session,
+            resolve_session_cwd_from_project(None, "", Some(&project.path)),
+        )
+        .await;
     }
     resolve_recorded_session_cwd(db, data_dir, session).await
 }
@@ -4114,10 +4165,12 @@ async fn resolve_session_project_metadata(
         };
     };
     let proj_path = real_project_folder(&project.path);
-    let project_path = (project.archived_at.is_none()
-        && !is_placeholder_session_cwd(&project.path))
-    .then(|| proj_path.clone());
-    let clean_proj_root = normalize_non_traversing_path(&proj_path.to_string_lossy());
+    let project_path = proj_path
+        .clone()
+        .filter(|_| project.archived_at.is_none() && !is_placeholder_session_cwd(&project.path));
+    let clean_proj_root = proj_path
+        .as_deref()
+        .and_then(|dir| normalize_non_traversing_path(&dir.to_string_lossy()));
     let clean_worktree_root = worktree_path
         .and_then(normalize_non_traversing_path)
         .filter(|wt| verify_dir_no_symlinks_from_root(wt));
@@ -4129,16 +4182,19 @@ async fn resolve_session_project_metadata(
                 .as_deref()
                 .is_some_and(|root| verify_dir_within_allowed_root(dir, root))
     });
-    let instructions_dir = if project_instructions_path(&proj_path).is_file() {
-        Some(proj_path.clone())
+    let instructions_dir = if proj_path
+        .as_deref()
+        .is_some_and(|dir| project_instructions_path(dir).is_file())
+    {
+        proj_path.clone()
     } else if let Some(ref cwd_dir) = bounded_cwd_dir
         && project_instructions_path(cwd_dir).is_file()
     {
         Some(cwd_dir.clone())
     } else {
-        Some(proj_path.clone())
+        proj_path.clone()
     };
-    let skill_scan_dir = bounded_cwd_dir.or(Some(proj_path));
+    let skill_scan_dir = bounded_cwd_dir.or(proj_path);
     SessionProjectMetadata {
         project_name: Some(project.name),
         project_path,
@@ -4869,7 +4925,7 @@ async fn prepare_session_turn_context_with_options(
                     .await
                     .ok()
                     .filter(|p| p.archived_at.is_none() && !is_placeholder_session_cwd(&p.path))
-                    .map(|p| real_project_folder(&p.path))
+                    .and_then(|p| real_project_folder(&p.path))
             }
             None => None,
         };
@@ -6117,6 +6173,7 @@ mod file_stream_tests {
             (r#"{"type":"result","text":"nonzero exit"}"#, "17", None),
         ] {
             let spawn = crate::providers::ProcessSpec {
+                input: None,
                 args: [
                     "-c",
                     r#"printf '%s\n' "$1"; exit "$2""#,
@@ -6128,6 +6185,8 @@ mod file_stream_tests {
                 .into(),
                 env: Default::default(),
                 env_remove: Vec::new(),
+                login_guard: Default::default(),
+                settings_at: None,
             };
             let actual = crate::providers::drivers::run_one_shot(
                 &cli,
@@ -6454,6 +6513,7 @@ async fn run_session_bot_handoff(
     let handoff_attachment_context =
         crate::chat_attachments::format_attachments_prompt_block(&handoff_attachments);
     let (payload, bot_turn) = run_db(&runtime.db, move |db| {
+        let material = db.turn_material(&session_id, &turn_id)?;
         let selected = db.turn_subscription_model(&session_id, &turn_id)?;
         let turn_effort = db.turn_effort_patch(&session_id, &turn_id)?;
         let session_initiator = db
@@ -6481,6 +6541,7 @@ async fn run_session_bot_handoff(
         if let Some(turn) = &mut bot_turn {
             turn.attachments = handoff_attachments;
             turn.attachment_context = handoff_attachment_context;
+            turn.material = material;
             turn.elevation_grant = provenance.grant;
             turn.initiator_kind = session_initiator;
             if let Some(mut sel) = selected {
@@ -7012,7 +7073,9 @@ pub(crate) async fn persist_usage_snapshot(
     .await
     {
         eprintln!("Failed to persist turn usage: {err}");
+        return;
     }
+    crate::budget_alerts::check(db).await;
 }
 
 fn normalize_optional_model(raw: Option<&str>) -> Option<String> {
@@ -7314,6 +7377,7 @@ struct GatedSessionAttemptCtx<'a> {
     activity_sink: &'a crate::providers::drivers::ActivityLabelSink,
     tool_approval_ctx: &'a Option<crate::tool_approvals::TurnToolApprovalContext>,
     trace: &'a InvocationTrace,
+    material: Option<&'a TurnMaterial>,
 }
 
 enum GatedSessionAttemptOutcome {
@@ -7446,6 +7510,11 @@ async fn run_gated_session_turn_attempt(
     } else {
         None
     };
+    if let Some(material) = ctx.material
+        && let Err(err) = material.recheck(ctx.db, ctx.data_dir).await
+    {
+        return GatedSessionAttemptOutcome::Finished(Box::new(Err(err)));
+    }
     let (acp_cancel_tx, acp_cancel_rx) = oneshot::channel::<()>();
     let mut acp_cancel_tx = Some(acp_cancel_tx);
     let handles = TurnHandles {
@@ -7526,6 +7595,11 @@ async fn run_gated_session_turn_attempt(
     };
     let drain_report =
         drain_live_progress_consumer(live_progress_handle, LIVE_PROGRESS_DRAIN_TIMEOUT).await;
+    let answered =
+        matches!(&outcome, GatedSessionAttemptOutcome::Finished(result) if result.is_ok());
+    if !answered && let Some(material) = ctx.material {
+        material.withdraw_unused_start(ctx.db, evidence_sink).await;
+    }
     match outcome {
         GatedSessionAttemptOutcome::Finished(boxed) => match *boxed {
             Ok(output) => {
@@ -9343,6 +9417,20 @@ pub fn spawn_session_turn_with_provenance(
                 return;
             }
         };
+        let turn_material = match TurnMaterial::load(&db, &data_dir, &session.id, &turn_id).await {
+            Ok(material) => material,
+            Err(err) => {
+                let session_lock = state.session_lock(&session.id);
+                let _session_guard = session_lock.lock().await;
+                if finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
+                    return;
+                }
+                fail_turn_and_notify(&db, &realtime, &turn, err.code, &err.message, None, None)
+                    .await;
+                drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id).await;
+                return;
+            }
+        };
         let has_one_shot_quotes = initial_quote_block.is_some();
         if has_one_shot_quotes {
             resume_decision = SessionResumeDecision {
@@ -9485,12 +9573,11 @@ pub fn spawn_session_turn_with_provenance(
             }
         }
         let mut base_unquoted_effective_prompt = effective_prompt.clone();
-        if let Some(ref quote_block) = initial_quote_block {
-            effective_prompt = crate::conversation_recall::prepend_one_shot_quote_block(
-                &effective_prompt,
-                quote_block,
-            );
-        }
+        effective_prompt = prepend_turn_references(
+            &effective_prompt,
+            initial_quote_block.as_deref(),
+            turn_material.as_ref(),
+        );
 
         let runtime_account_env = AccountRuntimeEnv {
             env: account_env,
@@ -9861,7 +9948,7 @@ pub fn spawn_session_turn_with_provenance(
             crate::approved_recall::prepend_approved_memory_block(
                 &effective_prompt,
                 &memory_block,
-                has_one_shot_quotes,
+                has_one_shot_quotes || turn_material.is_some(),
             )
         });
         let launched_transport = match launch_session_turn(
@@ -9954,6 +10041,7 @@ pub fn spawn_session_turn_with_provenance(
             activity_sink: &activity_sink,
             tool_approval_ctx: &tool_approval_ctx,
             trace: &trace,
+            material: turn_material.as_ref(),
         };
         let mut policy_stop_reason: Option<crate::policy_shadow::StopEnforceError> = None;
         let mut maybe_outcome = {
@@ -10161,15 +10249,14 @@ pub fn spawn_session_turn_with_provenance(
                     )
                     .await
                     {
-                        Ok(Some(quote_block)) => {
-                            effective_prompt =
-                                crate::conversation_recall::prepend_one_shot_quote_block(
-                                    &effective_prompt,
-                                    &quote_block,
-                                );
+                        Ok(quote_block) => {
+                            effective_prompt = prepend_turn_references(
+                                &effective_prompt,
+                                quote_block.as_deref(),
+                                turn_material.as_ref(),
+                            );
                             true
                         }
-                        Ok(None) => true,
                         Err(err) => {
                             maybe_outcome = Some(Err(CliTurnError::new(err.code, err.message)));
                             false
@@ -10312,15 +10399,12 @@ pub fn spawn_session_turn_with_provenance(
                     )
                     .await
                     {
-                        Ok(Some(quote_block)) => {
-                            effective_prompt =
-                                crate::conversation_recall::prepend_one_shot_quote_block(
-                                    &base_unquoted_effective_prompt,
-                                    &quote_block,
-                                );
-                        }
-                        Ok(None) => {
-                            effective_prompt = base_unquoted_effective_prompt.clone();
+                        Ok(quote_block) => {
+                            effective_prompt = prepend_turn_references(
+                                &base_unquoted_effective_prompt,
+                                quote_block.as_deref(),
+                                turn_material.as_ref(),
+                            );
                         }
                         Err(err) => {
                             maybe_outcome = Some(Err(CliTurnError::new(err.code, err.message)));
@@ -11787,6 +11871,11 @@ async fn execute_session_failover_attempt(
             };
         }
     };
+    let failover_material =
+        match TurnMaterial::load(ctx.db, ctx.data_dir, &attempt_session.id, ctx.turn_id).await {
+            Ok(material) => material,
+            Err(err) => return FailoverAttemptOutcome::OtherError { err, files: None },
+        };
     let failover_reseed = reseed_context || failover_quote_block.is_some();
     let (work_items_block, backup_work_items_delivery) =
         crate::work_items::build_open_work_items_block(
@@ -11800,12 +11889,11 @@ async fn execute_session_failover_attempt(
         &prepared.effective_prompt,
         work_items_block.as_deref(),
     );
-    if let Some(ref quote_block) = failover_quote_block {
-        effective_prompt = crate::conversation_recall::prepend_one_shot_quote_block(
-            &effective_prompt,
-            quote_block,
-        );
-    }
+    effective_prompt = prepend_turn_references(
+        &effective_prompt,
+        failover_quote_block.as_deref(),
+        failover_material.as_ref(),
+    );
     let (handoff_context, handoff_floor_position) = resolve_handoff_context_for_session(
         ctx.db,
         ctx.state,
@@ -12006,6 +12094,14 @@ async fn execute_session_failover_attempt(
     } else {
         None
     };
+    if let Some(material) = &failover_material
+        && let Err(err) = material.recheck(ctx.db, ctx.data_dir).await
+    {
+        if let Some(m) = mcp {
+            m.close().await;
+        }
+        return FailoverAttemptOutcome::OtherError { err, files: None };
+    }
     let maybe_out = {
         let handles = TurnHandles {
             provider_label: ctx.provider.id(),
@@ -12086,6 +12182,13 @@ async fn execute_session_failover_attempt(
             other => other,
         }
     };
+    if !matches!(maybe_out, Some(Ok(_)))
+        && let Some(material) = &failover_material
+    {
+        material
+            .withdraw_unused_start(ctx.db, &backup_evidence_sink)
+            .await;
+    }
     drop(_lease);
     if let Some(m) = mcp {
         m.close().await;
@@ -12678,7 +12781,12 @@ mod tests {
     fn invocation_prompts(invocation: &CliInvocation) -> Vec<String> {
         match invocation.acp_turn.as_ref() {
             Some(plan) => vec![plan.prompt.clone()],
-            None => invocation.args.clone(),
+            None => invocation
+                .args
+                .iter()
+                .chain(invocation.input.iter())
+                .cloned()
+                .collect(),
         }
     }
 
@@ -12883,10 +12991,11 @@ mod tests {
                     "read-only",
                     "-c",
                     "approval_policy=\"never\"",
-                    "ship",
+                    "-",
                 ],
             )
         );
+        assert_eq!(codex_future_effort.input.as_deref(), Some("ship"));
 
         let codex_unsafe_effort = build_cli_invocation(
             "codex",
@@ -12908,10 +13017,11 @@ mod tests {
                     "read-only",
                     "-c",
                     "approval_policy=\"never\"",
-                    "ship",
+                    "-",
                 ],
             )
         );
+        assert_eq!(codex_unsafe_effort.input.as_deref(), Some("ship"));
     }
 
     #[test]
@@ -12966,10 +13076,11 @@ mod tests {
                     "read-only",
                     "-c",
                     "approval_policy=\"never\"",
-                    "fix",
+                    "-",
                 ],
             )
         );
+        assert_eq!(codex_default_effort.input.as_deref(), Some("fix"));
 
         let codex_explicit = build_cli_invocation(
             "codex",
@@ -12993,10 +13104,11 @@ mod tests {
                     "sandbox_mode=\"read-only\"",
                     "-c",
                     "approval_policy=\"never\"",
-                    "ship it",
+                    "-",
                 ],
             )
         );
+        assert_eq!(codex_explicit.input.as_deref(), Some("ship it"));
 
         let codex_ultra = build_cli_invocation(
             "codex",
@@ -13020,10 +13132,11 @@ mod tests {
                     "read-only",
                     "-c",
                     "approval_policy=\"never\"",
-                    "deep task",
+                    "-",
                 ],
             )
         );
+        assert_eq!(codex_ultra.input.as_deref(), Some("deep task"));
     }
 
     #[test]
@@ -13261,9 +13374,13 @@ mod tests {
                     "read-only",
                     "-c",
                     "approval_policy=\"never\"",
-                    expected_prefixed.as_str(),
+                    "-",
                 ],
             )
+        );
+        assert_eq!(
+            codex_fresh.input.as_deref(),
+            Some(expected_prefixed.as_str())
         );
 
         let codex_resume = build_cli_turn_invocation(&CliTurnInvocationInput {
@@ -13290,10 +13407,11 @@ mod tests {
                     "sandbox_mode=\"read-only\"",
                     "-c",
                     "approval_policy=\"never\"",
-                    "후속 질문",
+                    "-",
                 ],
             )
         );
+        assert_eq!(codex_resume.input.as_deref(), Some("후속 질문"));
 
         let agy_fresh = build_cli_turn_invocation(&CliTurnInvocationInput {
             provider: "agy",
@@ -13397,9 +13515,10 @@ mod tests {
                 "read-only",
                 "-c",
                 "approval_policy=\"never\"",
-                "inspect repo",
+                "-",
             ]
         );
+        assert_eq!(codex.input.as_deref(), Some("inspect repo"));
         assert!(!codex.args.iter().any(|arg| arg == "--ephemeral"));
 
         let expected_ask_settings = serde_json::json!({
@@ -13495,10 +13614,11 @@ mod tests {
                     "read-only",
                     "-c",
                     "approval_policy=\"never\"",
-                    "run work",
+                    "-",
                 ],
             )
         );
+        assert_eq!(work_inv.input.as_deref(), Some("run work"));
 
         let (survey_model, survey_inv) = resolve_workflow_step_invocation(
             &settings,
@@ -16194,7 +16314,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         std::fs::write(
             &cli,
             format!(
-                "#!/bin/sh\nset -eu\nfor a in \"$@\"; do printf '%s\\n' \"$a\" >> \"{}\"; done\nprintf '%s\\n' '{{\"type\":\"result\",\"result\":\"ok\"}}'\n",
+                "#!/bin/sh\nafm=; case \" $* \" in *\" exec \"*\" - \") afm=exec ;; \" -p \"*) afm=p; if [ \"$#\" -gt 1 ]; then case \"$2\" in --*) ;; *) afm= ;; esac; fi; for afa in \"$@\"; do case \"$afa\" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n \"$afm\" ]; then afi=$(/bin/cat); if [ -z \"$afi\" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ \"$afm\" = p ]; then shift; set -- -p \"$afi\" \"$@\"; else afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$afi\"; fi; fi\nset -eu\nfor a in \"$@\"; do printf '%s\\n' \"$a\" >> \"{}\"; done\nprintf '%s\\n' '{{\"type\":\"result\",\"result\":\"ok\"}}'\n",
                 argv_log.display()
             ),
         )
@@ -16786,7 +16906,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                 .any(|w| w == ["-c", "approval_policy=\"never\""])
         );
         assert!(!codex_auto.args.iter().any(|a| a == "--full-auto"));
-        assert_eq!(codex_auto.args.last().map(String::as_str), Some("edit"));
+        assert_eq!(codex_auto.input.as_deref(), Some("edit"));
 
         let codex_full = build_cli_turn_invocation(&CliTurnInvocationInput {
             provider: "codex",
@@ -16806,7 +16926,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                 .iter()
                 .any(|a| a == "--dangerously-bypass-approvals-and-sandbox")
         );
-        assert_eq!(codex_full.args.last().map(String::as_str), Some("edit"));
+        assert_eq!(codex_full.input.as_deref(), Some("edit"));
 
         let agy_full = build_cli_turn_invocation(&CliTurnInvocationInput {
             provider: "agy",
@@ -16943,8 +17063,8 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         });
         assert!(
             codex_inv
-                .args
-                .last()
+                .input
+                .as_deref()
                 .expect("prompt")
                 .contains("[Project Instructions]\nKeep changes strictly within project scope.")
         );
@@ -17671,7 +17791,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         let calls_log = dir.join("calls.log");
         let claude_mock = dir.join("fake-claude.sh");
         let v1_script = format!(
-            "#!/bin/sh\n\
+            "#!/bin/sh\nafm=; case \" $* \" in *\" exec \"*\" - \") afm=exec ;; \" -p \"*) afm=p; if [ \"$#\" -gt 1 ]; then case \"$2\" in --*) ;; *) afm= ;; esac; fi; for afa in \"$@\"; do case \"$afa\" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n \"$afm\" ]; then afi=$(/bin/cat); if [ -z \"$afi\" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ \"$afm\" = p ]; then shift; set -- -p \"$afi\" \"$@\"; else afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$afi\"; fi; fi\n\
              mode=\"\"\n\
              prev=\"\"\n\
              for arg in \"$@\"; do\n\
@@ -17767,7 +17887,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         );
 
         let v2_script = format!(
-            "#!/bin/sh\n\
+            "#!/bin/sh\nafm=; case \" $* \" in *\" exec \"*\" - \") afm=exec ;; \" -p \"*) afm=p; if [ \"$#\" -gt 1 ]; then case \"$2\" in --*) ;; *) afm= ;; esac; fi; for afa in \"$@\"; do case \"$afa\" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n \"$afm\" ]; then afi=$(/bin/cat); if [ -z \"$afi\" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ \"$afm\" = p ]; then shift; set -- -p \"$afi\" \"$@\"; else afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$afi\"; fi; fi\n\
              mode=\"\"\n\
              prev=\"\"\n\
              for arg in \"$@\"; do\n\
@@ -17853,7 +17973,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             let calls_log = dir.join("calls.log");
             let claude_mock = dir.join("fake-claude.sh");
             let script = format!(
-                "#!/bin/sh\n\
+                "#!/bin/sh\nafm=; case \" $* \" in *\" exec \"*\" - \") afm=exec ;; \" -p \"*) afm=p; if [ \"$#\" -gt 1 ]; then case \"$2\" in --*) ;; *) afm= ;; esac; fi; for afa in \"$@\"; do case \"$afa\" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n \"$afm\" ]; then afi=$(/bin/cat); if [ -z \"$afi\" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ \"$afm\" = p ]; then shift; set -- -p \"$afi\" \"$@\"; else afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$afi\"; fi; fi\n\
                  mode=\"\"\n\
                  prev=\"\"\n\
                  for arg in \"$@\"; do\n\
@@ -19417,8 +19537,8 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         }
         for registered in ["", ".", "app", "/af-no-such-folder/app"] {
             assert_eq!(
-                super::real_project_folder(registered),
-                std::path::Path::new(registered)
+                super::real_project_folder(registered).as_deref(),
+                Some(std::path::Path::new(registered))
             );
         }
 
@@ -19719,6 +19839,265 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn resolve_effective_session_cwd_explains_a_folder_it_cannot_locate() {
+        let base =
+            std::env::temp_dir().join(format!("af-runner-lost-{}", af_desk_db::write::new_uuid()));
+        let data_dir = base.join("data");
+        let plain = base.join("plain");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&plain).unwrap();
+        std::os::unix::fs::symlink(base.join("loop-b"), base.join("loop-a")).unwrap();
+        std::os::unix::fs::symlink(base.join("loop-a"), base.join("loop-b")).unwrap();
+        let db = std::sync::Arc::new(
+            af_desk_db::DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
+                .unwrap(),
+        );
+        let (mut session, _) = db
+            .create_session(
+                &json!({ "provider": "codex", "role": "worker", "cwd": plain }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
+            .unwrap();
+        assert_eq!(
+            super::resolve_effective_session_cwd(&db, &data_dir, &session).await,
+            Ok(plain.to_string_lossy().to_string())
+        );
+        let mut lost = vec![base.join("loop-a")];
+        if cfg!(target_os = "macos") {
+            use std::os::unix::fs::MetadataExt;
+            let meta = std::fs::metadata(&plain).unwrap();
+            lost.push(format!("/.vol/{}/{}", meta.dev(), meta.ino()).into());
+        }
+        for folder in lost {
+            session.cwd = folder.to_string_lossy().to_string();
+            let (code, message) = super::resolve_effective_session_cwd(&db, &data_dir, &session)
+                .await
+                .expect_err("a folder without a known location must not be replaced");
+            assert_eq!(code, "invalid_session_cwd");
+            assert!(message.contains("다시 골라"), "{message}");
+        }
+        assert!(!data_dir.join("scratch").exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn project_sessions_refuse_a_folder_without_a_known_location() {
+        let base = std::fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!(
+                "af-runner-lost-project-{}",
+                af_desk_db::write::new_uuid()
+            ));
+        let data_dir = base.join("data");
+        let plain = base.join("plain");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&plain).unwrap();
+        std::os::unix::fs::symlink(base.join("loop-b"), base.join("loop-a")).unwrap();
+        std::os::unix::fs::symlink(base.join("loop-a"), base.join("loop-b")).unwrap();
+        let mut lost = vec![base.join("loop-a")];
+        if cfg!(target_os = "macos") {
+            use std::os::unix::fs::MetadataExt;
+            let meta = std::fs::metadata(&plain).unwrap();
+            lost.push(format!("/.vol/{}/{}", meta.dev(), meta.ino()).into());
+        }
+        for folder in lost.iter().chain([&plain]) {
+            let db = std::sync::Arc::new(
+                af_desk_db::DeskDb::open_in_memory(Some(
+                    &af_desk_db::test_support::migrations_dir(),
+                ))
+                .unwrap(),
+            );
+            let (project, _) = db
+                .create_project(&json!({ "name": "located", "path": folder }))
+                .unwrap();
+            let (mut session, _) = db
+                .create_session(
+                    &json!({
+                        "projectId": project.id,
+                        "provider": "codex",
+                        "role": "worker",
+                        "cwd": plain
+                    }),
+                    af_desk_db::UsageInitiatorKind::Unknown,
+                )
+                .unwrap();
+            let mut folders = Vec::new();
+            for saved in [folder.to_string_lossy().to_string(), ".".to_string()] {
+                session.cwd = saved;
+                folders.push(super::resolve_effective_session_cwd(&db, &data_dir, &session).await);
+                folders.push(
+                    super::resolve_session_read_workspace_dir(&db, &data_dir, &session).await,
+                );
+            }
+            if folder.is_dir() {
+                session.worktree_path = Some(folder.to_string_lossy().to_string());
+                folders.push(super::resolve_effective_session_cwd(&db, &data_dir, &session).await);
+                folders.push(
+                    super::resolve_session_read_workspace_dir(&db, &data_dir, &session).await,
+                );
+                session.worktree_path = None;
+            }
+            session.role = "pm".to_string();
+            let leader = super::resolve_effective_session_cwd(&db, &data_dir, &session).await;
+            folders.push(super::resolve_session_read_workspace_dir(&db, &data_dir, &session).await);
+            let metadata = super::resolve_session_project_metadata(
+                &db,
+                &data_dir,
+                session.project_id.as_deref(),
+                None,
+                &plain.to_string_lossy(),
+            )
+            .await;
+            if folder == &plain {
+                let expected: Result<String, (&'static str, String)> =
+                    Ok(plain.to_string_lossy().to_string());
+                assert!(
+                    folders.iter().all(|found| *found == expected),
+                    "{folders:?}"
+                );
+                assert!(leader.is_ok(), "{leader:?}");
+                assert_eq!(metadata.project_path.as_ref(), Some(&plain));
+                assert_eq!(metadata.instructions_dir.as_ref(), Some(&plain));
+                assert_eq!(metadata.skill_scan_dir.as_ref(), Some(&plain));
+            } else {
+                folders.push(leader);
+                for found in folders {
+                    let (code, message) = found.expect_err("an unknown location must be refused");
+                    assert_eq!(code, "invalid_session_cwd", "{}", folder.display());
+                    assert!(message.contains("다시 추가"), "{message}");
+                }
+                assert_eq!(metadata.project_path, None, "{}", folder.display());
+                assert_eq!(metadata.instructions_dir, None, "{}", folder.display());
+                assert_eq!(metadata.skill_scan_dir, None, "{}", folder.display());
+            }
+            for role in ["orchestrator", "worker", "agent"] {
+                session.role = role.to_string();
+                let turn = super::prepare_session_turn_context(
+                    &db,
+                    &data_dir,
+                    &session,
+                    &plain.to_string_lossy(),
+                    "plan",
+                )
+                .await;
+                assert_eq!(
+                    turn.project_path.as_ref(),
+                    (folder == &plain).then_some(&plain),
+                    "{role} {}",
+                    folder.display()
+                );
+            }
+        }
+        let kept = base.join("kept");
+        std::fs::create_dir_all(&kept).unwrap();
+        let db = std::sync::Arc::new(
+            af_desk_db::DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
+                .unwrap(),
+        );
+        let (project, _) = db
+            .create_project(&json!({ "name": "kept", "path": kept }))
+            .unwrap();
+        let (mut session, _) = db
+            .create_session(
+                &json!({
+                    "projectId": project.id,
+                    "provider": "codex",
+                    "role": "worker",
+                    "cwd": kept
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
+            .unwrap();
+        for folder in &lost {
+            session.role = "worker".to_string();
+            session.cwd = folder.to_string_lossy().to_string();
+            session.worktree_path = None;
+            let mut picked = vec![
+                super::resolve_effective_session_cwd(&db, &data_dir, &session).await,
+                super::resolve_session_read_workspace_dir(&db, &data_dir, &session).await,
+            ];
+            if folder.is_dir() {
+                session.worktree_path = Some(folder.to_string_lossy().to_string());
+                picked.push(super::resolve_effective_session_cwd(&db, &data_dir, &session).await);
+                picked.push(
+                    super::resolve_session_read_workspace_dir(&db, &data_dir, &session).await,
+                );
+                session.role = "pm".to_string();
+                picked.push(
+                    super::resolve_session_read_workspace_dir(&db, &data_dir, &session).await,
+                );
+            }
+            for found in picked {
+                let (code, message) = found.expect_err("an unknown location must be refused");
+                assert_eq!(code, "invalid_session_cwd", "{}", folder.display());
+                assert!(message.contains("다시 골라"), "{message}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pm_sessions_start_as_before_when_the_project_folder_is_missing() {
+        let base = std::fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!(
+                "af-runner-missing-project-{}",
+                af_desk_db::write::new_uuid()
+            ));
+        let data_dir = base.join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::os::unix::fs::symlink(base.join("nowhere"), base.join("dangling")).unwrap();
+        for folder in [base.join("missing"), base.join("dangling")] {
+            let db = std::sync::Arc::new(
+                af_desk_db::DeskDb::open_in_memory(Some(
+                    &af_desk_db::test_support::migrations_dir(),
+                ))
+                .unwrap(),
+            );
+            let (project, _) = db
+                .create_project(&json!({ "name": "gone", "path": folder }))
+                .unwrap();
+            let (session, _) = db
+                .create_session(
+                    &json!({ "projectId": project.id, "provider": "codex", "role": "pm" }),
+                    af_desk_db::UsageInitiatorKind::Unknown,
+                )
+                .unwrap();
+            let leader = super::resolve_effective_session_cwd(&db, &data_dir, &session)
+                .await
+                .expect("a missing project folder must not stop the PM");
+            assert!(std::path::Path::new(&leader).is_dir(), "{leader}");
+            assert_eq!(
+                super::resolve_session_read_workspace_dir(&db, &data_dir, &session).await,
+                Ok(folder.to_string_lossy().to_string())
+            );
+            let metadata = super::resolve_session_project_metadata(
+                &db,
+                &data_dir,
+                session.project_id.as_deref(),
+                None,
+                &leader,
+            )
+            .await;
+            assert_eq!(metadata.project_path.as_ref(), Some(&folder));
+            assert_eq!(metadata.instructions_dir.as_ref(), Some(&folder));
+            assert_eq!(metadata.skill_scan_dir.as_ref(), Some(&folder));
+            for role in ["orchestrator", "worker", "agent"] {
+                let mut session = session.clone();
+                session.role = role.to_string();
+                let turn =
+                    super::prepare_session_turn_context(&db, &data_dir, &session, &leader, "plan")
+                        .await;
+                assert_eq!(turn.project_path.as_ref(), Some(&folder), "{role}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     #[tokio::test]
     async fn everyday_think_session_applies_mode_and_lens_system_prompt() {
         let base = std::env::temp_dir().join(format!(
@@ -19849,7 +20228,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         let argv_log = dir.join("argv.log");
         let cli = dir.join("fake-claude");
         let script = format!(
-            "#!/bin/sh\nfor arg in \"$@\"; do printf '%s\\n' \"$arg\" >> \"{}\"; done\nprintf '%s\\n' '---' >> \"{}\"\nprintf '%s\\n' '{{\"type\":\"result\",\"subtype\":\"success\",\"session_id\":\"cl-think-1\",\"result\":\"2x2 analysis\"}}'\n",
+            "#!/bin/sh\nafm=; case \" $* \" in *\" exec \"*\" - \") afm=exec ;; \" -p \"*) afm=p; if [ \"$#\" -gt 1 ]; then case \"$2\" in --*) ;; *) afm= ;; esac; fi; for afa in \"$@\"; do case \"$afa\" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n \"$afm\" ]; then afi=$(/bin/cat); if [ -z \"$afi\" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ \"$afm\" = p ]; then shift; set -- -p \"$afi\" \"$@\"; else afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$afi\"; fi; fi\nfor arg in \"$@\"; do printf '%s\\n' \"$arg\" >> \"{}\"; done\nprintf '%s\\n' '---' >> \"{}\"\nprintf '%s\\n' '{{\"type\":\"result\",\"subtype\":\"success\",\"session_id\":\"cl-think-1\",\"result\":\"2x2 analysis\"}}'\n",
             argv_log.display(),
             argv_log.display()
         );
@@ -20008,7 +20387,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         let argv_log = dir.join("argv.log");
         let cli = dir.join("fake-claude");
         let script = format!(
-            "#!/bin/sh\nfor arg in \"$@\"; do printf '%s\\n' \"$arg\" >> \"{}\"; done\nprintf '%s\\n' '---' >> \"{}\"\nprintf '%s\\n' '{{\"type\":\"result\",\"subtype\":\"success\",\"session_id\":\"cl-think-fo\",\"result\":\"backup ok\"}}'\n",
+            "#!/bin/sh\nafm=; case \" $* \" in *\" exec \"*\" - \") afm=exec ;; \" -p \"*) afm=p; if [ \"$#\" -gt 1 ]; then case \"$2\" in --*) ;; *) afm= ;; esac; fi; for afa in \"$@\"; do case \"$afa\" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n \"$afm\" ]; then afi=$(/bin/cat); if [ -z \"$afi\" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ \"$afm\" = p ]; then shift; set -- -p \"$afi\" \"$@\"; else afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$afi\"; fi; fi\nfor arg in \"$@\"; do printf '%s\\n' \"$arg\" >> \"{}\"; done\nprintf '%s\\n' '---' >> \"{}\"\nprintf '%s\\n' '{{\"type\":\"result\",\"subtype\":\"success\",\"session_id\":\"cl-think-fo\",\"result\":\"backup ok\"}}'\n",
             argv_log.display(),
             argv_log.display()
         );
@@ -20233,7 +20612,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         let argv_log = dir.join("codex-argv.log");
         let cli = dir.join("codex");
         let script = format!(
-            "#!/bin/sh\nprintf 'CALL:%s\\n' \"$1:$2:$3\" >> \"{}\"\ncase \"$*\" in\n  *\"resume dead-thread-1\"*)\n    echo 'Error: thread/resume: thread/resume failed: no rollout found for thread id dead-thread-1 (code -32600)' >&2\n    exit 1\n    ;;\n  *\"resume partial-dead-thread\"*)\n    echo '{{\"type\":\"item.completed\",\"item\":{{\"id\":\"msg-p\",\"type\":\"agent_message\",\"text\":\"partial\"}}}}'\n    echo 'Error: thread/resume: thread/resume failed: no rollout found for thread id partial-dead-thread (code -32600)' >&2\n    exit 1\n    ;;\n  *)\n    printf 'PROMPT:%s\\n' \"$*\" | tr '\\n' ' ' >> \"{}\"\n    printf '\\n' >> \"{}\"\n    echo '{{\"type\":\"thread.started\",\"thread_id\":\"fresh-thread-2\"}}'\n    echo '{{\"type\":\"item.completed\",\"item\":{{\"id\":\"msg-1\",\"type\":\"agent_message\",\"text\":\"reseeded ok\"}}}}'\n    echo '{{\"type\":\"turn.completed\",\"usage\":{{\"input_tokens\":10,\"output_tokens\":4}}}}'\n    exit 0\n    ;;\nesac\n",
+            "#!/bin/sh\nafm=; case \" $* \" in *\" exec \"*\" - \") afm=exec ;; \" -p \"*) afm=p; if [ \"$#\" -gt 1 ]; then case \"$2\" in --*) ;; *) afm= ;; esac; fi; for afa in \"$@\"; do case \"$afa\" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n \"$afm\" ]; then afi=$(/bin/cat); if [ -z \"$afi\" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ \"$afm\" = p ]; then shift; set -- -p \"$afi\" \"$@\"; else afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$afi\"; fi; fi\nprintf 'CALL:%s\\n' \"$1:$2:$3\" >> \"{}\"\ncase \"$*\" in\n  *\"resume dead-thread-1\"*)\n    echo 'Error: thread/resume: thread/resume failed: no rollout found for thread id dead-thread-1 (code -32600)' >&2\n    exit 1\n    ;;\n  *\"resume partial-dead-thread\"*)\n    echo '{{\"type\":\"item.completed\",\"item\":{{\"id\":\"msg-p\",\"type\":\"agent_message\",\"text\":\"partial\"}}}}'\n    echo 'Error: thread/resume: thread/resume failed: no rollout found for thread id partial-dead-thread (code -32600)' >&2\n    exit 1\n    ;;\n  *)\n    printf 'PROMPT:%s\\n' \"$*\" | tr '\\n' ' ' >> \"{}\"\n    printf '\\n' >> \"{}\"\n    echo '{{\"type\":\"thread.started\",\"thread_id\":\"fresh-thread-2\"}}'\n    echo '{{\"type\":\"item.completed\",\"item\":{{\"id\":\"msg-1\",\"type\":\"agent_message\",\"text\":\"reseeded ok\"}}}}'\n    echo '{{\"type\":\"turn.completed\",\"usage\":{{\"input_tokens\":10,\"output_tokens\":4}}}}'\n    exit 0\n    ;;\nesac\n",
             argv_log.display(),
             argv_log.display(),
             argv_log.display()

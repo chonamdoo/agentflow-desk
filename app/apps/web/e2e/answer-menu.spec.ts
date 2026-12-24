@@ -29,7 +29,12 @@ test("an answer can be quoted or asked about on the side while the chat stays as
       bin = join(base, "scripted-cli");
       mkdirSync(bin);
       writeFileSync(join(bin, "claude"), SCRIPTED_CLI, { mode: 0o755 });
-      return { ...env, AFDESK_ISOLATED_BIN_DIR: bin };
+      writeFileSync(join(base, "af-state", "cost.json"), JSON.stringify({ usd: 0 }));
+      return {
+        ...env,
+        AFDESK_ISOLATED_BIN_DIR: bin,
+        AF_STUB_HOST_ID: "0190a1b2-c3d4-7e5f-8a9b-0000000000aa",
+      };
     },
   });
   try {
@@ -243,8 +248,118 @@ test("an answer can be quoted or asked about on the side while the chat stays as
     await page.goto(`${server.url}/projects/${project.id}`);
     await openAnswerMenu();
     await past.first().click();
-    await expect(page).toHaveURL(new RegExp(`/sessions/${pm.id}$`));
     await expect(side).toBeVisible();
+    await expect(page).toHaveURL(`${server.url}/projects/${project.id}`);
+
+    const { sessionId: quiet } = await api("POST", `/sessions/${pm.id}/side-chat`, {});
+    await api("PATCH", `/sessions/${quiet}`, { title: "이름만 바꾼 대화" });
+    await page.goto(`${server.url}/projects/${project.id}/pm`);
+    await openAnswerMenu();
+    await page.getByRole("menuitem", { name: "모두 보기" }).click();
+    await expect.poll(() => listed.count()).toBeGreaterThan(12);
+    await expect(page.getByRole("menuitem", { name: /이름만 바꾼 대화/ })).toHaveCount(0);
+
+    const closedNote = page.getByText("물어본 내용은 이 대화의 기록에 남아요.");
+    await past.first().click();
+    await expect(side).toBeVisible();
+    await page.getByRole("button", { name: "Close panel" }).click();
+    await expect(side).toHaveCount(0);
+    await expect(closedNote).toBeVisible();
+    await page.getByRole("button", { name: "다시 열기", exact: true }).click();
+    await expect(side).toBeVisible();
+    await expect(closedNote).toHaveCount(0);
+    await page.setViewportSize({ width: 390, height: 844 });
+    await expect(page.getByRole("dialog").getByTestId("side-chat-panel")).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(side).toHaveCount(0);
+    await expect(closedNote).toBeVisible();
+    await page.screenshot({ path: info.outputPath("side-closed-narrow.png") });
+
+    await page.setViewportSize({ width: 1280, height: 800 });
+    const answered = page.getByText("정원에서 신청한 사람 수를 빼요.", { exact: true });
+    const panelTabs = page.locator("aside").filter({ has: side }).getByRole("tab");
+    const openScreen = async (path: string) => {
+      await page.goto(`${server.url}${path}`);
+      await expect(answered.first()).toBeVisible();
+      await expect(side).toHaveCount(0);
+      return turnCount(pm.id);
+    };
+    const stayedBeside = async (path: string, turns: number) => {
+      await expect(side).toBeVisible();
+      await expect(page).toHaveURL(`${server.url}${path}`);
+      await expect(panelTabs).toHaveCount(1);
+      expect(await turnCount(pm.id)).toBe(turns);
+    };
+    const askAsideFrom = async (path: string) => {
+      const turns = await openScreen(path);
+      await answered.last().hover();
+      await page.getByRole("button", { name: "답변 더 보기" }).last().click();
+      await askAside.click();
+      await stayedBeside(path, turns);
+      await side.getByRole("button", { name: "잠깐 물어보기 닫기" }).click();
+      await expect(side).toHaveCount(0);
+
+      const ask = page.getByRole("combobox", { name: "메시지" });
+      await ask.fill("/btw 남은 일은?");
+      await ask.press("Enter");
+      await stayedBeside(path, turns);
+      await expect(side.getByText("남은 일은?").first()).toBeVisible();
+      await page.screenshot({ path: info.outputPath(`beside-${path.split("/").length}.png`) });
+      await page.getByRole("button", { name: "Close panel" }).click();
+      await expect(side).toHaveCount(0);
+      await expect(closedNote).toHaveCount(1);
+      await page.getByRole("button", { name: "다시 열기", exact: true }).click();
+      await stayedBeside(path, turns);
+    };
+    await askAsideFrom(`/projects/${project.id}`);
+    await page.goto(`${server.url}/projects/${project.id}?tab=work`);
+    await expect(
+      page
+        .getByRole("main")
+        .getByText(titles[0] as string)
+        .first(),
+    ).toBeVisible();
+    await expect(side).toHaveCount(0);
+    await api("PATCH", "/settings", { factory: { enabled: true } });
+    await api("PUT", `/projects/${project.id}/vision`, {
+      vision: "# Vision\n- Keep seats right\n",
+    });
+    await api("PUT", `/projects/${project.id}/autonomy`, {
+      mode: "software_factory",
+      limits: { dailyBudgetUsd: 25 },
+    });
+    await expect
+      .poll(async () => {
+        await api("POST", `/projects/${project.id}/factory/tick`, {});
+        return (await api("GET", `/projects/${project.id}/factory`)).worker;
+      })
+      .toMatchObject({ attached: true });
+    const factoryView = `/projects/${project.id}/factory/view`;
+    await askAsideFrom(factoryView);
+    await page.goto(`${server.url}/projects/${project.id}?tab=work`);
+    await page.getByTestId("open-factory-view").first().click();
+    await expect(page).toHaveURL(`${server.url}${factoryView}`);
+    await expect(answered.first()).toBeVisible();
+    const movedTurns = await turnCount(pm.id);
+    const movedAsk = page.getByRole("combobox", { name: "메시지" });
+    await movedAsk.fill("/btw 옮겨 와서도 남은 일은?");
+    await movedAsk.press("Enter");
+    await stayedBeside(factoryView, movedTurns);
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto(`${server.url}${factoryView}`);
+    await page.getByTestId("factory-view-chat-open").click();
+    const narrowAsk = page.getByRole("combobox", { name: "메시지" });
+    await narrowAsk.fill("/btw 좁은 화면에서도 남은 일은?");
+    await narrowAsk.press("Enter");
+    await expect(page.getByRole("dialog").getByTestId("side-chat-panel")).toBeVisible();
+    await expect(page).toHaveURL(`${server.url}${factoryView}`);
+    await page.screenshot({
+      path: info.outputPath("beside-factory-narrow.png"),
+      animations: "disabled",
+    });
+    await page.keyboard.press("Escape");
+    await expect(side).toHaveCount(0);
+    await expect(closedNote).toBeVisible();
   } finally {
     if (existsSync(join(bin, "calls")))
       appendFileSync(info.outputPath("calls.txt"), readFileSync(join(bin, "calls")));

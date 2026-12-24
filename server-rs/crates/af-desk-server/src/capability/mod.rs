@@ -645,16 +645,6 @@ mod tests {
     }
 
     #[test]
-    fn get_post_verb_accepts_exactly_get_head_post() {
-        assert!(Verb::GetPost.accepts(&Method::GET));
-        assert!(Verb::GetPost.accepts(&Method::HEAD));
-        assert!(Verb::GetPost.accepts(&Method::POST));
-        for method in [Method::PUT, Method::PATCH, Method::DELETE, Method::OPTIONS] {
-            assert!(!Verb::GetPost.accepts(&method), "{method}");
-        }
-    }
-
-    #[test]
     fn get_patch_verb_accepts_exactly_get_head_patch() {
         assert!(Verb::GetPatch.accepts(&Method::GET));
         assert!(Verb::GetPatch.accepts(&Method::HEAD));

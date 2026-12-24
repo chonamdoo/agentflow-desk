@@ -1,7 +1,7 @@
 import type { DesktopRemoteDisconnect, Snapshot } from "@codeden/contracts";
 import { Link, Outlet, useNavigate, useParams, useRouterState } from "@tanstack/react-router";
 import { PanelRight } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { AfHoldBanner, AfUnregisteredScopesBanner } from "@/components/af/af-hold-banner";
 import { useNow } from "@/components/factory-view/hooks";
 import { usePmWorkspace, useRoleSession } from "@/components/orchestration/role-chat";
@@ -21,6 +21,7 @@ import { useClientDisconnected } from "@/lib/offline-guard";
 import { useProject, useSession, useSnapshot } from "@/lib/queries";
 import { hasRightPanel } from "@/lib/session-workspace";
 import { isSetupCompleted } from "@/lib/setup-compat";
+import { useToggleRightPanel } from "@/lib/side-chat";
 import { cn } from "@/lib/utils";
 import { useViewport, useWindowWidth } from "@/lib/viewport";
 import {
@@ -127,24 +128,32 @@ function Workspace({ remoteDisconnect }: { remoteDisconnect: DesktopRemoteDiscon
   const currentSession = useSession(sessionId);
   const shellChrome = useShellChromeMode(currentSession);
   const hasWorkbench = hasRightPanel(currentSession);
-  const hasSideChat = Boolean(sessionId && layout.sideChat?.parentSessionId === sessionId);
+  const togglePanel = useToggleRightPanel();
   const tab = useRouterState({
     select: (s) => {
       const search = s.location.search as { tab?: string; archived?: boolean };
       return search.tab ?? (search.archived ? "work" : undefined);
     },
   });
+  const projectChatId =
+    (tab ?? "chat") === "chat" && pathname.replace(/\/$/, "") === `/projects/${params.projectId}`
+      ? params.projectId
+      : undefined;
+  const projectChat = useRoleSession("pm", projectChatId ?? null);
+  const sideChatParentId = sessionId ?? (projectChatId ? projectChat?.id : undefined);
+  const hasSideChat = Boolean(
+    sideChatParentId && layout.sideChat?.parentSessionId === sideChatParentId,
+  );
   const routeProject = useProject(params.projectId);
   const routeSession = params.sessionId ? currentSession : undefined;
   useEffect(() => {
-    layout.setActiveRightSessionId(sessionId ?? null);
-    layout.setShellSessionId(sessionId ?? null);
+    layout.setActiveRightSessionId(sideChatParentId ?? null);
+    layout.setShellSessionId(sideChatParentId ?? null);
     layout.rememberConversation((last) =>
       visitedConversation({ pathname, tab, project: routeProject, session: routeSession, last }),
     );
-    return () => layout.setShellSessionId(null);
   }, [
-    sessionId,
+    sideChatParentId,
     pathname,
     tab,
     routeProject,
@@ -153,6 +162,13 @@ function Workspace({ remoteDisconnect }: { remoteDisconnect: DesktopRemoteDiscon
     layout.setShellSessionId,
     layout.rememberConversation,
   ]);
+  const releaseShell = useCallback(
+    (node: HTMLDivElement | null) => {
+      if (!node) return;
+      return () => layout.setShellSessionId(null);
+    },
+    [layout.setShellSessionId],
+  );
   useRightPanelAutoOpen(sessionId, hasWorkbench);
   useGlobalShortcuts();
   const inlineSidebar = !viewport.drawerNav && !isSettingsRoute;
@@ -167,7 +183,7 @@ function Workspace({ remoteDisconnect }: { remoteDisconnect: DesktopRemoteDiscon
     sheetPanels: viewport.sheetPanels,
   });
   const useSheetPanel = rightPanelLayout.mode === "sheet";
-  const panel = sessionId && (hasWorkbench || hasSideChat) ? sessionId : null;
+  const panel = sideChatParentId && (hasWorkbench || hasSideChat) ? sideChatParentId : null;
   const isDisconnected = Boolean(remoteDisconnect);
 
   const effectiveBottomChrome =
@@ -175,6 +191,7 @@ function Workspace({ remoteDisconnect }: { remoteDisconnect: DesktopRemoteDiscon
 
   return (
     <div
+      ref={releaseShell}
       data-e810-shell="true"
       data-shell-chrome={effectiveBottomChrome}
       data-settings-shell={isSettingsRoute ? "true" : undefined}
@@ -274,10 +291,7 @@ function Workspace({ remoteDisconnect }: { remoteDisconnect: DesktopRemoteDiscon
         </main>
 
         {panel && useSheetPanel && (
-          <Sheet
-            open={layout.rightSheetOpen}
-            onOpenChange={(open) => layout.toggleRight(open, panel)}
-          >
+          <Sheet open={layout.rightSheetOpen} onOpenChange={(open) => togglePanel(open, panel)}>
             <SheetContent
               side="right"
               showCloseButton={false}

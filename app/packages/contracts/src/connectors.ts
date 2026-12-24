@@ -153,6 +153,11 @@ export const OutboundSendPreviewSchema = OutboundSendPreviewInputSchema.extend({
 }).strict();
 export type OutboundSendPreview = z.infer<typeof OutboundSendPreviewSchema>;
 
+export const OutboundSendDeliverySchema = z.object({
+  state: z.enum(["sent", "not_sent", "unknown"]),
+});
+export type OutboundSendDelivery = z.infer<typeof OutboundSendDeliverySchema>;
+
 export function computeOutboundSendPayloadSha256(input: OutboundSendPreviewInput): string {
   const canonical = JSON.stringify([
     input.connectorId,

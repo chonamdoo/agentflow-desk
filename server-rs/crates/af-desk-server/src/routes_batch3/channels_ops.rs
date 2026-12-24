@@ -21,8 +21,8 @@ use crate::features::read_api::registry::Registry;
 use crate::routes_batch1::{db_error_response, run_db};
 use crate::routes_batch3::Batch3Context;
 use crate::routes_batch3::connectors_runtime::{
-    hydrate_connector_status, load_connector_secrets, require_connector_gate_open, resolve_vault,
-    safe_connector_http_request,
+    WEBHOOK_SIGNING_NAMES, hydrate_connector_status, load_connector_secrets,
+    require_connector_gate_open, resolve_vault, safe_connector_http_request,
 };
 use crate::routes_wave0::json_response_opts;
 
@@ -114,6 +114,7 @@ fn build_ingress_payload(
         "supportedProviders": MESSENGER_PROVIDERS,
         "configuredProviders": configured_providers,
         "signatureHeader": "x-agentflow-signature",
+        "timestampHeader": "x-agentflow-timestamp",
         "signatureAlgorithm": "hmac-sha256",
         "maxBodyBytes": MAX_INBOUND_BODY_BYTES,
         "maxReplaySkewSeconds": MAX_WEBHOOK_REPLAY_SKEW_SECS,
@@ -1403,7 +1404,7 @@ async fn prepare_messenger_delivery_target_by_id(
     Ok(target)
 }
 
-fn is_pre_send_certain_failure(code: &str) -> bool {
+pub(crate) fn is_pre_send_certain_failure(code: &str) -> bool {
     matches!(
         code,
         "invalid_header_value"
@@ -1583,10 +1584,9 @@ async fn handle_signed_webhook(
         .filter(|c| c.state != "paused")
         .filter_map(|c| {
             let secrets = load_connector_secrets(&vault, &c.id)?;
-            let sec = secrets
-                .get("webhookSecret")
-                .or_else(|| secrets.get("signingSecret"))
-                .or_else(|| secrets.get("appSecret"))
+            let sec = WEBHOOK_SIGNING_NAMES
+                .iter()
+                .find_map(|name| secrets.get(*name))
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
@@ -1975,10 +1975,11 @@ async fn handle_signed_webhook(
             }
         }
     }
-    if !any_fresh && !any_dup {
-        if let Some(err) = last_err {
-            return db_error_response(err, &b1);
-        }
+    if !any_fresh
+        && !any_dup
+        && let Some(err) = last_err
+    {
+        return db_error_response(err, &b1);
     }
     if any_fresh {
         ctx.state.webhook_wake_notify.notify_one();
