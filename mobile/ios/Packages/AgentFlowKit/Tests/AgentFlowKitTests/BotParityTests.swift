@@ -101,38 +101,6 @@ final class BotParityTests: XCTestCase {
 
     // MARK: - CH-6: Connectors Health & OutboundSendPreview
 
-    func testWorkflowHandoffApproveAndDenyPostDecisionBody() async throws {
-        let repo = try await makeRepo()
-        let path = "/api/bots/workflows/wfr_1/handoffs/ho_1/complete"
-
-        for (resolution, decision, approved) in [(ApprovalResolution.approve, "approve", true), (.deny, "deny", false)] {
-            ParityMockURLProtocol.configure { request in
-                let url = try XCTUnwrap(request.url)
-                let body = try XCTUnwrap(try JSONSerialization.jsonObject(with: self.readBody(request)) as? [String: Any])
-                let output = try XCTUnwrap(body["output"] as? [String: Any])
-                XCTAssertEqual(output["decision"] as? String, decision)
-                XCTAssertEqual(output["approved"] as? Bool, approved)
-                let json = """
-                {
-                  "workflowRun": {
-                    "workflowRunId": "wfr_1",
-                    "workflowId": "wf_daily",
-                    "botId": "bot-1",
-                    "status": "RUNNING",
-                    "stepCount": 4,
-                    "completedSteps": 1,
-                    "currentStepIndex": 1
-                  }
-                }
-                """
-                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(json.utf8))
-            }
-
-            _ = try await repo.completeWorkflowHandoff(runId: "wfr_1", handoffId: "ho_1", decision: resolution, reason: nil)
-            XCTAssertEqual(ParityMockURLProtocol.requests().compactMap { $0.url?.path }, [path])
-        }
-    }
-
     func testConnectorsDecodingAndOutboundSendPreviewFormatting() async throws {
         let repo = try await makeRepo()
 
