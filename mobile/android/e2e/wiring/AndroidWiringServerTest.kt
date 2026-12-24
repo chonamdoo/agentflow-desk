@@ -11,7 +11,6 @@ import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasScrollToNodeAction
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
-import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
@@ -19,7 +18,6 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToNode
-import com.agentflow.mobile.InMemoryHostRepository
 import com.agentflow.mobile.SoftwareAndroidKeyStore
 import com.agentflow.mobile.core.designsystem.components.WorkingCopy
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
@@ -41,18 +39,11 @@ import com.agentflow.mobile.core.model.TailscaleTransportKind
 import com.agentflow.mobile.core.network.di.NetworkModule
 import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
 import com.agentflow.mobile.core.network.interceptor.DynamicHostInterceptor
-import com.agentflow.mobile.core.network.realtime.DeskRealtimeClient
 import com.agentflow.mobile.core.network.storage.EncryptedHostProfileStore
 import com.agentflow.mobile.core.network.storage.KeystoreTokenCipher
 import com.agentflow.mobile.core.network.vpn.AndroidVpnTransportMonitor
-import com.agentflow.mobile.data.repository.DeskRealtimeRepositoryImpl
-import com.agentflow.mobile.data.repository.DeskSnapshotRepositoryImpl
 import com.agentflow.mobile.data.repository.HostConnectionRepositoryImpl
-import com.agentflow.mobile.data.repository.PersonalAssistRepositoryImpl
 import com.agentflow.mobile.data.repository.ProjectSessionRepositoryImpl
-import com.agentflow.mobile.data.repository.RoomOutbox
-import com.agentflow.mobile.data.repository.RoomRepositoryImpl
-import com.agentflow.mobile.data.repository.SessionParityRepositoryImpl
 import com.agentflow.mobile.domain.repository.BiometricKeyProvider
 import com.agentflow.mobile.domain.repository.PersonalAssistResult
 import com.agentflow.mobile.domain.repository.SessionExpiry
@@ -72,23 +63,12 @@ import com.agentflow.mobile.viewmodel.ProjectSessionUiState
 import com.agentflow.mobile.viewmodel.RoomThreadViewModel
 import com.agentflow.mobile.viewmodel.SessionParityViewModel
 import java.io.File
-import java.nio.file.Files
 import java.security.Security
-import java.util.concurrent.TimeUnit
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.coroutines.runBlocking
-import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
-import okhttp3.MediaType.Companion.toMediaType
-import okhttp3.OkHttpClient
-import okhttp3.Request
-import okhttp3.RequestBody.Companion.toRequestBody
-import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
-import org.junit.Before
-import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -97,182 +77,16 @@ import org.robolectric.annotation.Config
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], qualifiers = "w360dp-h1400dp-xhdpi")
-class AndroidWiringServerTest {
-    @get:Rule
-    val compose = createComposeRule()
-
-    private val json = NetworkModule.provideJson()
-    private val admin = OkHttpClient()
-    private val installToken = "af2559_android_live_token_0123456789abcdef0123456789"
-    private val desks = mutableListOf<LiveDesk>()
-    private val root get() = desks.first().root
-    private val baseUrl get() = desks.first().baseUrl
-
-    private class LiveDesk(val root: File, val process: Process, val baseUrl: String)
-
-    private inner class Device(token: String, profileScope: String) {
-        val host = HostProfile(
-            id = "live-2559",
-            displayName = "Live Desk",
-            baseUrl = baseUrl,
-            scope = profileScope,
-            transportKind = TailscaleTransportKind.LAN_FALLBACK,
-            isActive = true,
-            pairedAtEpochMs = System.currentTimeMillis(),
-        )
-        val hosts = InMemoryHostRepository(listOf(host), token)
-        private val expiry = SessionExpiry()
-        private val registry = ActiveHostRegistry().apply { update(baseUrl, token, host.id, host.pairedAtEpochMs) }
-        private val http = NetworkModule.provideOkHttpClient(DynamicHostInterceptor(registry))
-        private val retrofit = NetworkModule.provideRetrofit(http, json)
-        private val api = NetworkModule.provideApiService(retrofit)
-        val snapshots = DeskSnapshotRepositoryImpl(hosts, api)
-        val sessions = ProjectSessionRepositoryImpl(hosts, api)
-        val parity = SessionParityRepositoryImpl(hosts, registry, NetworkModule.provideBotParityApi(retrofit), expiry, json)
-        val personal = PersonalAssistRepositoryImpl(hosts, registry, expiry, NetworkModule.providePersonalAssistApi(retrofit))
-        val rooms = RoomRepositoryImpl(
-            hosts,
-            api,
-            DeskRealtimeRepositoryImpl(hosts, DeskRealtimeClient(http), registry, expiry),
-            registry,
-            RoomOutbox(RuntimeEnvironment.getApplication(), json),
-            expiry,
-        )
-    }
-
-    private fun migrationsDir(): File =
-        generateSequence(File(System.getProperty("user.dir") ?: ".").canonicalFile) { it.parentFile }
-            .map { File(it, "server-rs/crates/af-desk-db/migrations") }
-            .first { it.isDirectory }
-
-    private fun call(
-        method: String,
-        path: String,
-        body: String? = null,
-        token: String? = installToken,
-        desk: LiveDesk = desks.first(),
-    ): JsonObject {
-        val request = Request.Builder().url(desk.baseUrl.trimEnd('/') + path)
-            .method(method, body?.toRequestBody("application/json".toMediaType()))
-        token?.let { request.header("Authorization", "Bearer $it") }
-        admin.newCall(request.build()).execute().use { response ->
-            val raw = response.body?.string().orEmpty()
-            require(response.isSuccessful) { "$method $path failed (${response.code}): $raw" }
-            return json.parseToJsonElement(raw).jsonObject
-        }
-    }
-
-    private fun JsonObject.text(key: String) = getValue(key).jsonPrimitive.content
-
-    private fun pairedToken(scope: MobileScope): String {
-        val issued = call("POST", "/api/network/mobile-pair", """{"scope":"${scope.wire}","allowLoopback":true}""")
-        return call(
-            "POST",
-            "/api/auth/pair/exchange",
-            """{"code":"${issued.text("code")}","deviceName":"wiring","platform":"android","scope":"${scope.wire}","env":"${issued.text("environmentId")}"}""",
-            token = null,
-        ).text("sessionToken")
-    }
-
-    private fun await(condition: () -> Boolean) = compose.waitUntil(30_000) {
-        compose.waitForIdle()
-        condition()
-    }
-
-    private fun waitForFile(name: String) {
-        val file = File(root, name)
-        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(20)
-        while (!file.exists()) {
-            check(System.nanoTime() < deadline) { "$name was never written" }
-            Thread.sleep(50)
-        }
-    }
-
-    @Before
-    fun startServer() {
-        startDesk()
-    }
-
-    private fun startDesk(): LiveDesk {
-        val bin = File(requireNotNull(System.getenv("AF_DESK_SERVER_BIN")) { "Missing required env var: AF_DESK_SERVER_BIN" })
-        require(bin.canExecute()) { "Executable af-desk-server not found at $bin" }
-        val root = Files.createTempDirectory("af-2559-android-server-").toFile()
-        listOf("lock", "data", "state", "home", "bin", "work").forEach { File(root, it).mkdirs() }
-        File(root, "bin/claude").apply {
-            writeText(
-                listOf(
-                    "#!/bin/sh",
-                    "root=\${0%/bin/*}",
-                    "IFS= read -r first || first=",
-                    "case \"\$* \$first\" in",
-                    "  *ROOM_WAIT*) : > \"\$root/room.started\"; exec /bin/sleep 60 ;;",
-                    "  *--no-session-persistence*) exit 0 ;;",
-                    "esac",
-                    "printf '%s\\n' '{\"type\":\"control_request\",\"request_id\":\"req-1\",\"request\":{\"subtype\":\"can_use_tool\",\"tool_name\":\"AskUserQuestion\",\"input\":{\"questions\":[{\"header\":\"배포\",\"question\":\"어디에 배포할까요?\",\"options\":[{\"label\":\"개발\",\"description\":\"시험용\"},{\"label\":\"운영\",\"description\":\"실제 사용자\"}],\"multiSelect\":false,\"allowFreeText\":false}]}}}'",
-                    "IFS= read -r reply",
-                    "printf '%s\\n' \"\$reply\" >> \"\$root/replies.log\"",
-                    "printf '%s\\n' '{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"done\",\"session_id\":\"cl-1\"}'",
-                ).joinToString("\n", postfix = "\n"),
-            )
-            setExecutable(true)
-        }
-        val process = ProcessBuilder(
-            bin.absolutePath,
-            "--host", "127.0.0.1",
-            "--port", "0",
-            "--attach-port", "0",
-            "--lock-home", File(root, "lock").absolutePath,
-            "--data-dir", File(root, "data").absolutePath,
-            "--migrations-dir", migrationsDir().absolutePath,
-        ).apply {
-            redirectError(File(root, "server.stderr.log"))
-            environment().keys.removeAll(setOf("AF_BIN", "AGY_HOME", "CLAUDE_CONFIG_DIR", "AFDESK_TEST_PROVIDER_BIN"))
-            environment() += mapOf(
-                "AFDESK_TOKEN" to installToken,
-                "AFDESK_HOME" to root.absolutePath,
-                "AFDESK_LOCK_HOME" to File(root, "lock").absolutePath,
-                "AGENT_FLOW_STATE_ROOT" to File(root, "state").absolutePath,
-                "HOME" to File(root, "home").absolutePath,
-                "AFDESK_TEST" to "1",
-                "AFDESK_ISOLATED_BIN_DIR" to File(root, "bin").absolutePath,
-            )
-        }.start()
-        val ready = process.inputStream.bufferedReader().readLine()
-            ?: error("af-desk-server exited early: ${File(root, "server.stderr.log").readText()}")
-        return LiveDesk(root, process, json.parseToJsonElement(ready).jsonObject.text("url")).also { desks += it }
-    }
-
-    @After
-    fun stopServer() {
-        Security.removeProvider(SoftwareAndroidKeyStore.name)
-        desks.forEach { desk ->
-            desk.process.destroy()
-            if (!desk.process.waitFor(10, TimeUnit.SECONDS)) desk.process.destroyForcibly().waitFor()
-            desk.root.deleteRecursively()
-        }
-    }
-
-    private fun createSession(title: String, desk: LiveDesk = desks.first()): String = call(
-        "POST",
-        "/api/sessions",
-        """{"provider":"claude","role":"worker","autonomy":"supervised","cwd":"${File(desk.root, "work").absolutePath}","title":"$title"}""",
-        desk = desk,
-    ).text("sessionId")
-
-    private fun seedPersonalConnection() {
-        val sql = """
-            .timeout 10000
+class AndroidWiringServerTest : WiringServerCase() {
+    private fun seedPersonalConnection() = sqlite(
+        """
             INSERT INTO personal_assist_install_owner(singleton, account_id) VALUES (1, 'owner-2559') ON CONFLICT(singleton) DO NOTHING;
             INSERT INTO personal_connections(id, owner, binding, connector, account, status)
               SELECT 'pc-2559', account_id, binding_id, 'slack-2559', 'team-2559', 'active' FROM personal_assist_install_owner;
             INSERT INTO personal_connection_display(connection_id) VALUES ('pc-2559');
             INSERT INTO bot_conversations(conversation_id, bot_id, title, created_at, updated_at) VALUES ('conv-2559', 'bot-a', '개인 대화', 1, 1);
-        """.trimIndent()
-        val sqlite = ProcessBuilder("sqlite3", "-bail", File(root, "data/agentflow.db").absolutePath).redirectErrorStream(true).start()
-        sqlite.outputStream.bufferedWriter().use { it.write(sql) }
-        val output = sqlite.inputStream.bufferedReader().readText()
-        check(sqlite.waitFor() == 0) { output }
-    }
+        """.trimIndent(),
+    )
 
     @Test
     fun aRealSessionQuestionIsRefusedForReadonlyThenAnsweredOnceFromTheScreen() {
@@ -592,7 +406,7 @@ class AndroidWiringServerTest {
 
         compose.onNodeWithTag("settings-host-remove-${firstHost.id}").performClick()
         compose.onNodeWithText("지우기").performClick()
-        await { vm.state.value.profiles.isEmpty() && vm.state.value.activeProfile == null }
+        await { vm.state.value.profiles.isEmpty() && vm.state.value.activeProfile == null && !vm.state.value.isBusy }
         assertEquals(null, runBlocking { store.readToken(firstHost.id) })
         assertEquals(null, title(firstSession))
     }

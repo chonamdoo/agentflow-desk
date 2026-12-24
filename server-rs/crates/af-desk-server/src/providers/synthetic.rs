@@ -60,6 +60,8 @@ impl ProviderAdapter for SyntheticAdapter {
             channel: InstructionChannel::FirstTurnPrompt,
             handoff_on_resume: false,
             reports_compaction: false,
+            session_self_read_root_files: &[],
+            bot_self_read_root_files: &[],
         },
         models: ModelPolicy {
             refresh: ModelRefreshPolicy::BackgroundStale,
@@ -134,14 +136,12 @@ impl PermissionMapping for SyntheticAdapter {
 
 impl TurnLauncher for SyntheticAdapter {
     fn launch(&self, request: &TurnRequest<'_>) -> TurnTransport {
-        let mut args = vec![
-            "-p".to_string(),
-            frame_prompt(
-                request.prompt,
-                request.instructions.as_deref(),
-                request.handoff_context,
-            ),
-        ];
+        let input = frame_prompt(
+            request.prompt,
+            request.instructions.as_deref(),
+            request.handoff_context,
+        );
+        let mut args = vec!["-p".to_string()];
         args.extend(SYNTHETIC_ISOLATION_ARGS.iter().map(ToString::to_string));
         if let Some(token) = request.resume_token {
             args.extend(["--resume".to_string(), token.to_string()]);
@@ -151,6 +151,7 @@ impl TurnLauncher for SyntheticAdapter {
         }
         TurnTransport::OneShotCli {
             spawn: ProcessSpec {
+                input: Some(input),
                 args,
                 env: BTreeMap::new(),
                 env_remove: Vec::new(),

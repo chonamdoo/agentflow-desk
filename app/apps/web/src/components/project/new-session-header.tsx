@@ -2,12 +2,14 @@ import type { Project } from "@codeden/contracts";
 import { Link } from "@tanstack/react-router";
 import { KeyRound, MoreHorizontal, X } from "lucide-react";
 import { MobileNavButton } from "@/components/shell/mobile-nav";
+import { ProjectTitleMenu } from "@/components/shell/project-title-menu";
 import { ProjectTile } from "@/components/shell/sidebar/project-group";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { useI18n } from "@/lib/i18n";
+import { useViewport } from "@/lib/viewport";
 
 /**
  * Top bar of the New session draft, laid out like a session's: the project, "New session", and
@@ -25,28 +27,33 @@ export function NewSessionHeader({
 }) {
   const key = workKey.trim();
   const { t } = useI18n();
+  const { phone } = useViewport();
   return (
     <header
       data-project-id={project.id}
-      className="ph @container h-[52px] shrink-0 bg-[color-mix(in_oklch,var(--bg)_82%,transparent)] px-4 backdrop-blur-md sm:px-6"
+      className="ph @container h-[52px] shrink-0 bg-[var(--bg)] px-4 sm:px-6"
     >
       <MobileNavButton />
       <span className="pi shrink-0">
         <ProjectTile project={project} />
       </span>
       <div className="flex min-w-0 flex-1 items-baseline gap-1.5 overflow-hidden">
-        <Link
-          to="/projects/$projectId"
-          params={{ projectId: project.id }}
-          data-testid="new-session-project-name"
-          data-project-id={project.id}
-          className="inline-flex min-w-0 max-w-[60%] items-baseline gap-1 truncate text-[13px] font-medium text-[var(--fg)] hover:underline sm:max-w-none sm:shrink-0"
-        >
-          <span className="truncate">{project.name}</span>
-          <span aria-hidden className="shrink-0 text-[var(--fg4)]">
-            /
-          </span>
-        </Link>
+        {phone ? (
+          <ProjectTitleMenu project={project} className="max-w-[60%]" />
+        ) : (
+          <Link
+            to="/projects/$projectId"
+            params={{ projectId: project.id }}
+            data-testid="new-session-project-name"
+            data-project-id={project.id}
+            className="inline-flex min-w-0 max-w-[60%] items-baseline gap-1 truncate text-[length:var(--t-ui)] font-medium text-[var(--fg)] hover:underline sm:max-w-none sm:shrink-0"
+          >
+            <span className="truncate">{project.name}</span>
+            <span aria-hidden className="shrink-0 text-[var(--fg4)]">
+              /
+            </span>
+          </Link>
+        )}
         <h1 className="t min-w-0 shrink-0 truncate text-[var(--fg2)]">{t("newSession.title")}</h1>
         <span className="m hidden shrink-0 @[30rem]:inline">{t("role.notStarted")}</span>
       </div>
