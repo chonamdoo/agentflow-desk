@@ -1,0 +1,525 @@
+use std::collections::HashMap;
+
+use af_desk_db::{
+    COMPOSITION_CHANGED, PAUSED_BY_INTERRUPT, PAUSED_BY_USER, PmAnswerSummary, PmWorkTask,
+    START_FAILED, SliceState, WorkCompletion, WorkRequestPhase, WorkSessionNotes,
+};
+use serde_json::{Value, json};
+
+use crate::providers::live_progress::{NormalizedTodoStatus, parse_persisted_todo_entries};
+
+pub(crate) const WORK_TASKS_SCHEMA: &str = "desk-work-tasks/1";
+
+const MAX_ACTIVITY_CHARS: usize = 200;
+const WORKFLOW_REFUSED: &str = "작업 흐름 파일이 바뀌어 시작하지 않았어요. 파일을 되돌리고 다시 시도해 주세요. 바꾼 흐름을 쓰려면, 다시 할 작업이 둘 이상이면 PM이 새 계획을 내고 다시 승인하고, 하나면 PM에게 다시 시켜 주세요.";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RunStatus {
+    Running,
+    NeedsYou,
+    Blocked,
+    Unknown,
+    Failed,
+    Refused,
+    Cancelled,
+    Done,
+}
+
+impl RunStatus {
+    fn over_reason(self) -> Option<&'static str> {
+        match self {
+            Self::Failed => Some("run_failed"),
+            Self::Refused => Some("start_failed"),
+            Self::Cancelled => Some("cancelled"),
+            Self::Running | Self::NeedsYou | Self::Blocked | Self::Unknown | Self::Done => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RunFacts {
+    pub status: RunStatus,
+    pub run_id: Option<String>,
+    pub changed_files: Option<usize>,
+    pub activity: Option<String>,
+    pub ended_at: Option<String>,
+}
+
+pub(crate) struct WorkSnapshot {
+    pub session_id: String,
+    pub project_id: String,
+    pub tasks: Vec<PmWorkTask>,
+    pub notes: HashMap<String, WorkSessionNotes>,
+    pub runs: HashMap<String, RunFacts>,
+    pub answers: PmAnswerSummary,
+    pub estop: bool,
+    pub estop_epoch: i64,
+    pub host_hold: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WorkStatus {
+    NotStarted,
+    Waiting,
+    Running,
+    NeedsReview,
+    Paused,
+    Failed,
+    Done,
+}
+
+impl WorkStatus {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::NotStarted => "not_started",
+            Self::Waiting => "waiting",
+            Self::Running => "running",
+            Self::NeedsReview => "needs_review",
+            Self::Paused => "paused",
+            Self::Failed => "failed",
+            Self::Done => "done",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DeleteHold {
+    Answer,
+    Run,
+}
+
+struct Standing {
+    status: WorkStatus,
+    reason: Option<String>,
+}
+
+impl Standing {
+    fn new(status: WorkStatus, reason: &str) -> Self {
+        Self {
+            status,
+            reason: Some(reason.to_string()),
+        }
+    }
+
+    fn plain(status: WorkStatus) -> Self {
+        Self {
+            status,
+            reason: None,
+        }
+    }
+
+    fn is(&self, status: WorkStatus, reason: &str) -> bool {
+        self.status == status && self.reason.as_deref() == Some(reason)
+    }
+}
+
+impl WorkSnapshot {
+    fn run(&self, task: &PmWorkTask) -> Option<&RunFacts> {
+        self.runs.get(&task.slice.slice_id)
+    }
+
+    pub(crate) fn is_done(&self, task: &PmWorkTask) -> bool {
+        if task.runs_in_session() {
+            task.is_accepted()
+        } else {
+            self.run(task)
+                .is_some_and(|run| run.status == RunStatus::Done)
+        }
+    }
+
+    pub(crate) fn done_checks(&self) -> Vec<String> {
+        self.tasks
+            .iter()
+            .filter(|task| !task.runs_in_session() && self.is_done(task))
+            .map(|task| task.slice.slice_id.clone())
+            .collect()
+    }
+
+    pub(crate) fn waiting_for<'a>(&'a self, task: &'a PmWorkTask) -> Vec<&'a PmWorkTask> {
+        self.tasks
+            .iter()
+            .filter(|other| {
+                other.slice.plan_id == task.slice.plan_id
+                    && task.depends_on.contains(&other.slice_ref)
+                    && !self.is_done(other)
+            })
+            .collect()
+    }
+
+    pub(crate) fn for_delete(
+        tasks: Vec<PmWorkTask>,
+        runs: HashMap<String, RunFacts>,
+        estop: bool,
+        estop_epoch: i64,
+    ) -> Self {
+        Self {
+            session_id: String::new(),
+            project_id: String::new(),
+            tasks,
+            notes: HashMap::new(),
+            runs,
+            answers: PmAnswerSummary::default(),
+            estop,
+            estop_epoch,
+            host_hold: false,
+        }
+    }
+
+    pub(crate) fn delete_hold(&self, own_task: Option<&str>) -> Option<DeleteHold> {
+        let mut holding = self.tasks.iter().filter(|task| {
+            own_task.is_none_or(|own| own == task.slice.slice_id) && self.is_unfinished(task)
+        });
+        let first = holding.next()?;
+        let answers = |task: &PmWorkTask| {
+            task.runs_in_session() || self.standing(task).status == WorkStatus::Paused
+        };
+        if answers(first) || holding.any(answers) {
+            Some(DeleteHold::Answer)
+        } else {
+            Some(DeleteHold::Run)
+        }
+    }
+
+    pub(crate) fn is_unfinished(&self, task: &PmWorkTask) -> bool {
+        !matches!(
+            self.standing(task).status,
+            WorkStatus::Done | WorkStatus::NotStarted
+        ) && !self.is_over(task)
+    }
+
+    fn is_over(&self, task: &PmWorkTask) -> bool {
+        self.over_reason(task).is_some()
+    }
+
+    fn over_reason(&self, task: &PmWorkTask) -> Option<&'static str> {
+        if task.slice.state == SliceState::Withdrawn {
+            return Some(if was_refused(task) {
+                START_FAILED
+            } else {
+                "withdrawn"
+            });
+        }
+        self.run(task).and_then(|run| run.status.over_reason())
+    }
+
+    pub(crate) fn holds_epoch(&self, task: &PmWorkTask) -> bool {
+        !self.estop && task.slice.authorized_estop_epoch == self.estop_epoch
+    }
+
+    fn standing(&self, task: &PmWorkTask) -> Standing {
+        if self.is_done(task) {
+            return Standing::plain(WorkStatus::Done);
+        }
+        if let Some(reason) = self.over_reason(task) {
+            return Standing::new(WorkStatus::Failed, reason);
+        }
+        if !task.plan_approved {
+            return Standing::new(WorkStatus::NotStarted, "plan_not_approved");
+        }
+        if let Some(request) = task.open_request() {
+            return Standing::new(WorkStatus::NeedsReview, request.request_type.as_str());
+        }
+        if let Some(paused) = self.paused(task) {
+            return paused;
+        }
+        if task.runs_in_session() {
+            self.session_standing(task)
+        } else {
+            self.run_standing(task)
+        }
+    }
+
+    fn paused(&self, task: &PmWorkTask) -> Option<Standing> {
+        let pause = task.pause();
+        if pause == Some(PAUSED_BY_USER) {
+            return Some(Standing::new(WorkStatus::Paused, PAUSED_BY_USER));
+        }
+        let waits_for_host = task.runs_in_session() || task.slice.state == SliceState::Approved;
+        if self.estop || (waits_for_host && !task.has_active_turn() && !self.holds_epoch(task)) {
+            return Some(Standing::new(WorkStatus::Paused, "estop"));
+        }
+        pause.map(|reason| Standing::new(WorkStatus::Paused, reason))
+    }
+
+    fn queued(&self, task: &PmWorkTask) -> Standing {
+        if task.slice.state == SliceState::Approved && !self.waiting_for(task).is_empty() {
+            Standing::new(WorkStatus::Waiting, "dependency")
+        } else if self.host_hold {
+            Standing::new(WorkStatus::Waiting, "host_hold")
+        } else {
+            Standing::new(WorkStatus::Waiting, "slot")
+        }
+    }
+
+    fn session_standing(&self, task: &PmWorkTask) -> Standing {
+        let sending = task
+            .request
+            .as_ref()
+            .is_some_and(|request| request.phase != WorkRequestPhase::Open);
+        if task.has_active_turn() || sending {
+            return Standing::plain(WorkStatus::Running);
+        }
+        if let (false, Some(code)) = (task.outbox.is_empty(), task.failure_code.as_deref()) {
+            return Standing::new(WorkStatus::Failed, code);
+        }
+        if task.session_id.is_none() || !task.outbox.is_empty() {
+            return self.queued(task);
+        }
+        match task.turn.as_ref().map(|turn| turn.status.as_str()) {
+            Some("completed") => Standing::new(WorkStatus::NeedsReview, "no_result"),
+            Some("interrupted") => Standing::new(WorkStatus::Paused, PAUSED_BY_INTERRUPT),
+            Some(_) => Standing::new(WorkStatus::Failed, "turn_failed"),
+            None => self.queued(task),
+        }
+    }
+
+    fn run_standing(&self, task: &PmWorkTask) -> Standing {
+        match (task.slice.state, self.run(task).map(|run| run.status)) {
+            (SliceState::Approved, _) => self.queued(task),
+            (_, Some(RunStatus::NeedsYou)) => {
+                Standing::new(WorkStatus::NeedsReview, "run_needs_you")
+            }
+            (_, Some(RunStatus::Blocked)) => Standing::new(WorkStatus::NeedsReview, "run_blocked"),
+            (_, Some(RunStatus::Unknown)) | (SliceState::Unknown, None) => {
+                Standing::new(WorkStatus::NeedsReview, "start_unknown")
+            }
+            _ => Standing::plain(WorkStatus::Running),
+        }
+    }
+
+    fn activity(&self, task: &PmWorkTask, standing: &Standing) -> Option<String> {
+        if let Some(request) = &task.request {
+            return one_line(&request.title);
+        }
+        if let Some(result) = &task.result {
+            return result
+                .pointer("/choice/title")
+                .or_else(|| result.get("title"))
+                .and_then(Value::as_str)
+                .and_then(one_line);
+        }
+        if !task.runs_in_session() {
+            if was_refused(task) {
+                return one_line(WORKFLOW_REFUSED);
+            }
+            return self
+                .run(task)
+                .and_then(|run| run.activity.as_deref())
+                .and_then(one_line);
+        }
+        let notes = self.notes.get(task.session_id.as_deref()?)?;
+        if standing.is(WorkStatus::Failed, "turn_failed") {
+            return notes.last_error.as_deref().and_then(one_line);
+        }
+        let current_todo = (standing.status == WorkStatus::Running)
+            .then(|| {
+                parse_persisted_todo_entries(notes.todo_list.as_ref()?)
+                    .into_iter()
+                    .find(|entry| entry.status == NormalizedTodoStatus::InProgress)
+                    .and_then(|entry| one_line(&entry.text))
+            })
+            .flatten();
+        current_todo.or_else(|| notes.last_text.as_deref().and_then(one_line))
+    }
+
+    fn todo(&self, task: &PmWorkTask) -> Value {
+        let entries = task
+            .session_id
+            .as_ref()
+            .and_then(|id| self.notes.get(id))
+            .and_then(|notes| notes.todo_list.as_ref())
+            .map(parse_persisted_todo_entries)
+            .unwrap_or_default();
+        if entries.is_empty() {
+            return Value::Null;
+        }
+        let done = entries
+            .iter()
+            .filter(|entry| entry.status == NormalizedTodoStatus::Completed)
+            .count();
+        json!({ "done": done, "total": entries.len() })
+    }
+
+    fn times(&self, task: &PmWorkTask, standing: &Standing) -> (Option<String>, Option<String>) {
+        if !task.runs_in_session() {
+            return (
+                task.started_at.clone(),
+                self.run(task).and_then(|run| run.ended_at.clone()),
+            );
+        }
+        let started = task.turn.as_ref().map(|turn| turn.first_started_at.clone());
+        let ended = match standing.status {
+            WorkStatus::Done => task.accepted_at.clone(),
+            WorkStatus::Failed => task
+                .turn
+                .as_ref()
+                .and_then(|turn| turn.completed_at.clone()),
+            _ => None,
+        };
+        (started, ended)
+    }
+
+    fn task_json(&self, task: &PmWorkTask) -> Value {
+        let standing = self.standing(task);
+        let (started_at, ended_at) = self.times(task, &standing);
+        let unfinished = self.is_unfinished(task);
+        let can_pause = unfinished
+            && !matches!(standing.status, WorkStatus::Paused | WorkStatus::Failed)
+            && !standing.is(WorkStatus::NeedsReview, "no_result")
+            && !standing.is(WorkStatus::NeedsReview, "start_unknown")
+            && !standing.is(WorkStatus::NeedsReview, "run_blocked");
+        let can_resume = unfinished
+            && !self.estop
+            && (matches!(standing.status, WorkStatus::Paused | WorkStatus::Failed)
+                || standing.is(WorkStatus::NeedsReview, "no_result"));
+        json!({
+            "id": task.slice.slice_id,
+            "ref": task.slice_ref,
+            "batchId": task.slice.plan_id,
+            "kind": task.kind,
+            "title": task.title.as_deref().unwrap_or(&task.slice_ref),
+            "status": standing.status.as_str(),
+            "reason": standing.reason,
+            "activity": self.activity(task, &standing),
+            "completion": task.completion,
+            "waitingFor": self
+                .waiting_for(task)
+                .iter()
+                .map(|other| json!({
+                    "ref": other.slice_ref,
+                    "title": other.title.as_deref().unwrap_or(&other.slice_ref),
+                }))
+                .collect::<Vec<_>>(),
+            "todo": self.todo(task),
+            "provider": task.slice.pinned_provider,
+            "model": task.slice.pinned_model,
+            "effort": task.slice.pinned_effort,
+            "attempt": task.attempt + 1,
+            "sessionId": task.session_id,
+            "runId": self
+                .run(task)
+                .and_then(|run| run.run_id.clone())
+                .or_else(|| task.slice.af_run_id.clone()),
+            "changedFiles": match task.completion {
+                WorkCompletion::Checks => self.run(task).and_then(|run| run.changed_files),
+                WorkCompletion::HumanChoice | WorkCompletion::HumanApproval => Some(0),
+            },
+            "startedAt": started_at,
+            "endedAt": ended_at,
+            "canPause": can_pause,
+            "canResume": can_resume,
+            "request": task.open_request().map(|request| json!({
+                "id": request.id,
+                "type": request.request_type,
+                "sessionId": task.session_id,
+                "title": request.title,
+                "options": request.options,
+                "createdAt": request.created_at,
+            })),
+        })
+    }
+
+    pub(crate) fn to_json(&self, now: chrono::DateTime<chrono::Utc>) -> Value {
+        let mut tasks: Vec<Value> = self.tasks.iter().map(|task| self.task_json(task)).collect();
+        let pm = json!({
+            "answerCount": self.answers.count,
+            "latestAnswerAt": self.answers.latest_at,
+        });
+        let revision = revision_of(&json!([self.session_id, self.project_id, pm, tasks]));
+        for task in &mut tasks {
+            set_elapsed(task, now);
+        }
+        json!({
+            "schema": WORK_TASKS_SCHEMA,
+            "sessionId": self.session_id,
+            "projectId": self.project_id,
+            "revision": revision,
+            "pm": pm,
+            "tasks": tasks,
+        })
+    }
+
+    pub(crate) fn one_task_json(
+        &self,
+        task_id: &str,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Option<Value> {
+        let task = self
+            .tasks
+            .iter()
+            .find(|task| task.slice.slice_id == task_id)?;
+        let mut value = self.task_json(task);
+        set_elapsed(&mut value, now);
+        Some(value)
+    }
+
+    pub(crate) fn digest(&self) -> Vec<String> {
+        self.tasks
+            .iter()
+            .map(|task| {
+                let standing = self.standing(task);
+                let mut line = format!(
+                    "- {} [{}] status={}",
+                    one_line(task.title.as_deref().unwrap_or(&task.slice_ref)).unwrap_or_default(),
+                    task.slice_ref,
+                    standing.status.as_str()
+                );
+                if let Some(reason) = &standing.reason {
+                    line.push_str(&format!(" reason={reason}"));
+                }
+                if let Some(activity) = self.activity(task, &standing) {
+                    line.push_str(&format!(" now=\"{activity}\""));
+                }
+                if let Some(said) = task
+                    .owner_message
+                    .as_ref()
+                    .and_then(|message| one_line(&message.text))
+                {
+                    line.push_str(&format!(" owner_said_in_task=\"{said}\""));
+                }
+                line
+            })
+            .collect()
+    }
+}
+
+fn set_elapsed(task: &mut Value, now: chrono::DateTime<chrono::Utc>) {
+    let at = |key: &str| {
+        task[key]
+            .as_str()
+            .and_then(|raw| chrono::DateTime::parse_from_rfc3339(raw).ok())
+            .map(|at| at.with_timezone(&chrono::Utc))
+    };
+    let elapsed = at("startedAt").map(|started| {
+        (at("endedAt").unwrap_or(now) - started)
+            .num_milliseconds()
+            .max(0)
+    });
+    task["elapsedMs"] = json!(elapsed);
+}
+
+fn revision_of(content: &Value) -> String {
+    af_redact::sha256_hex(content.to_string().as_bytes())[..16].to_string()
+}
+
+fn was_refused(task: &PmWorkTask) -> bool {
+    task.slice.state == SliceState::Withdrawn
+        && task.failure_code.as_deref() == Some(COMPOSITION_CHANGED)
+}
+
+pub(crate) fn one_line(text: &str) -> Option<String> {
+    let clean = af_redact::redact_sensitive_text_untruncated(text);
+    let line = clean
+        .lines()
+        .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+        .find(|line| !line.is_empty())?;
+    if line.chars().count() <= MAX_ACTIVITY_CHARS {
+        return Some(line);
+    }
+    let short: String = line.chars().take(MAX_ACTIVITY_CHARS - 1).collect();
+    Some(format!("{short}…"))
+}
+
+#[cfg(test)]
+#[path = "pm_work_view_tests.rs"]
+mod tests;

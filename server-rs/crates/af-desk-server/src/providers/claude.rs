@@ -1141,6 +1141,7 @@ impl ProviderAdapter for ClaudeAdapter {
             af_coding_delegation: true,
             text_only_one_shot: true,
             supports_isolated_bot_resume: false,
+            supports_session_continuation: true,
             read_only: crate::providers::ReadOnlySupport::Native,
             usage_mode: REGISTRATION.usage_mode,
             usage_tokens: REGISTRATION.usage_tokens,
@@ -1683,7 +1684,8 @@ impl ClaudeAdapter {
             IsolationScope::AfWorker => {}
             IsolationScope::Session => {
                 if let Some(wi) = &request.session_work_items_mcp
-                    && (wi.is_report_only() || request.permission.allows_session_work_items_mcp())
+                    && (wi.allowed_when_read_only()
+                        || request.permission.allows_session_work_items_mcp())
                     && let Some(config_path) = &wi.mcp_config_path
                 {
                     append_claude_mcp_attachment(

@@ -3,18 +3,21 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use af_desk_db::DeskDb;
 use af_desk_db::storage_maintenance::{
     EVENTS_MIN_RETAIN_DAYS, IDLE_SHRINK_MS, INCREMENTAL_VACUUM_PAGES, MAINTENANCE_BATCH_ROWS,
 };
+use af_desk_db::{DbError, DeskDb};
 use chrono::{Duration as ChronoDuration, Utc};
 use tokio::sync::watch;
 
 use crate::disk_guard::{DiskGuard, StorageGate};
 use crate::event_hub::Batch4State;
 use crate::routes_batch1::run_db;
+use crate::routes_batch3::session_delete::remove_deleted_session_files;
 
 const STORAGE_MAINTENANCE_INTERVAL: Duration = Duration::from_secs(60);
+const SESSION_PURGE_BACKOFF: Duration = Duration::from_millis(10);
+const SESSION_PURGE_SLOW_WAIT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StorageMaintenanceTickReport {
@@ -48,6 +51,11 @@ pub async fn run_storage_maintenance_tick(
         .unwrap_or(false);
     report.estop_active = estop_active;
 
+    if let Ok(sessions) = run_db(db, |d| d.pending_session_purges()).await {
+        for session_id in sessions {
+            remove_deleted_session_files(data_dir, &session_id);
+        }
+    }
     if let Ok(purge) = run_db(db, |d| d.run_history_purge_batch(MAINTENANCE_BATCH_ROWS)).await {
         report.purged_rows = purge.deleted_rows;
     }
@@ -106,6 +114,12 @@ pub fn spawn_storage_maintenance(
     data_dir: PathBuf,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
+    spawn_session_purge(
+        Arc::clone(&db),
+        Arc::clone(&storage_gate),
+        data_dir.clone(),
+        shutdown_rx.clone(),
+    );
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(STORAGE_MAINTENANCE_INTERVAL);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -134,4 +148,104 @@ pub fn spawn_storage_maintenance(
             }
         }
     });
+}
+
+fn spawn_session_purge(
+    db: Arc<DeskDb>,
+    storage_gate: Arc<StorageGate>,
+    data_dir: PathBuf,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(STORAGE_MAINTENANCE_INTERVAL);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        while !stop_requested(&shutdown_rx) {
+            tokio::select! {
+                _ = ticker.tick() => {
+                    drain_session_purges(&db, &storage_gate, &data_dir, &shutdown_rx).await;
+                }
+                _ = shutdown_rx.changed() => {}
+            }
+        }
+    });
+}
+
+fn stop_requested(shutdown_rx: &watch::Receiver<bool>) -> bool {
+    *shutdown_rx.borrow() || shutdown_rx.has_changed().is_err()
+}
+
+async fn drain_session_purges(
+    db: &Arc<DeskDb>,
+    storage_gate: &StorageGate,
+    data_dir: &Path,
+    shutdown_rx: &watch::Receiver<bool>,
+) {
+    let listed = when_database_free(db, storage_gate, shutdown_rx, |d: &DeskDb| {
+        d.try_pending_session_purges()
+    })
+    .await;
+    let session_ids = match listed {
+        Some(Ok(session_ids)) => session_ids,
+        Some(Err(error)) => {
+            eprintln!("session purge: could not list accepted deletes: {error}");
+            return;
+        }
+        None => return,
+    };
+    for session_id in session_ids {
+        remove_deleted_session_files(data_dir, &session_id);
+        loop {
+            let id = session_id.clone();
+            let batch = when_database_free(db, storage_gate, shutdown_rx, move |d: &DeskDb| {
+                d.try_run_session_purge_batch(&id, MAINTENANCE_BATCH_ROWS)
+            })
+            .await;
+            match batch {
+                Some(Ok((_, true))) => break,
+                Some(Ok((deleted, false))) if deleted > 0 => {
+                    tokio::time::sleep(SESSION_PURGE_BACKOFF).await;
+                }
+                Some(Ok(_)) => {
+                    eprintln!("session purge: {session_id} made no progress, retrying later");
+                    break;
+                }
+                Some(Err(error)) => {
+                    eprintln!("session purge: {session_id} failed, retrying later: {error}");
+                    break;
+                }
+                None => {
+                    eprintln!("session purge: stopped for shutdown, continuing at next start");
+                    return;
+                }
+            }
+        }
+    }
+}
+
+async fn when_database_free<T, F>(
+    db: &Arc<DeskDb>,
+    storage_gate: &StorageGate,
+    shutdown_rx: &watch::Receiver<bool>,
+    step: F,
+) -> Option<Result<T, DbError>>
+where
+    T: Send + 'static,
+    F: Fn(&DeskDb) -> Result<Option<T>, DbError> + Clone + Send + 'static,
+{
+    let mut waited = Duration::ZERO;
+    while !stop_requested(shutdown_rx) {
+        if let Some(_shared_gate) = storage_gate.try_read() {
+            match run_db(db, step.clone()).await {
+                Ok(Some(value)) => return Some(Ok(value)),
+                Ok(None) => {}
+                Err(error) => return Some(Err(error)),
+            }
+        }
+        tokio::time::sleep(SESSION_PURGE_BACKOFF).await;
+        waited += SESSION_PURGE_BACKOFF;
+        if waited == SESSION_PURGE_SLOW_WAIT {
+            eprintln!("session purge: still waiting for the database");
+        }
+    }
+    None
 }

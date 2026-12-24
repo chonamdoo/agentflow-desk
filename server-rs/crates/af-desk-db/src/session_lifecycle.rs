@@ -6,6 +6,7 @@ use crate::models::{
     InboxItemRecord, SessionRecord, serialize_session_record_value, validate_session_role,
 };
 use crate::read::{SESSION_SELECT, get_inbox_item_on_conn, get_session_on_conn, row_to_session};
+use crate::tool_call_items::cancel_open_tool_calls_on_conn;
 use crate::write::{append_event_on_conn, now_iso, with_write_tx};
 use crate::write_sessions::{create_session_on_conn, finalize_aborted_subagents_on_conn};
 use crate::write_usage::UsageInitiatorKind;
@@ -940,6 +941,8 @@ impl DeskDb {
 
                 if next_turn_status != "completed" {
                     finalize_aborted_subagents_on_conn(tx, Some(session_id), &now)?;
+                } else {
+                    cancel_open_tool_calls_on_conn(tx, Some(session_id), &now)?;
                 }
 
                 let updated = get_session_on_conn(tx, session_id)?;

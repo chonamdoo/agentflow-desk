@@ -20,6 +20,7 @@ use crate::read::{
 };
 use crate::role_sessions::open_role_session_ids_newest_first;
 use crate::settings::{is_known_provider_id, is_registered_provider_id, normalize_provider_id};
+use crate::tool_call_items::cancel_open_tool_calls_on_conn;
 use crate::worktree_claims::{
     CreatedWorktree, SessionWorktreeBinding, ensure_paths_not_retiring,
     ensure_session_worktree_available_on_conn, record_worktree_identity_on_conn,
@@ -402,7 +403,7 @@ fn upsert_item_search_on_conn(
     upsert_item_search_text_on_conn(conn, session_id, item_id, &text)
 }
 
-fn sync_item_search_by_id_on_conn(
+pub fn sync_item_search_by_id_on_conn(
     conn: &Connection,
     session_id: &str,
     item_id: &str,
@@ -1249,7 +1250,8 @@ fn ensure_session_mutable(
 ) -> Result<MutableSessionRow, DbError> {
     let mut stmt = conn.prepare(
         "SELECT role, root_thread_id, title, status, provider, account_id, model, effort, \
-         autonomy, progress, plan_mode, archived_at, start_meta FROM sessions WHERE id = ?1 LIMIT 1",
+         autonomy, progress, plan_mode, archived_at, start_meta FROM sessions \
+         WHERE id = ?1 AND deleted_at IS NULL LIMIT 1",
     )?;
     let row = stmt
         .query_row([session_id], |r| {
@@ -1351,7 +1353,7 @@ pub(crate) fn load_queued_messages_on_conn(
     Ok(rows)
 }
 
-fn record_delivered_input(
+pub(crate) fn record_delivered_input(
     tx: &Connection,
     sid: &str,
     thread_id: &str,
@@ -1669,7 +1671,7 @@ pub(crate) fn finalize_aborted_subagents_on_conn(
             }),
         )?;
     }
-    Ok(())
+    cancel_open_tool_calls_on_conn(conn, session_id, now)
 }
 
 /// Transitions orphaned `'running'`/`'starting'` turns to `'interrupted'` and active sessions to `'idle'` on startup.
@@ -2549,7 +2551,11 @@ fn create_session_on_conn_with_git_refs(
         "INSERT OR IGNORE INTO threads (session_id, id, created_at) VALUES (?1, ?2, ?3)",
         params![id, root_thread_id, now],
     )?;
-    let created = get_session_on_conn(tx, &id)?;
+    let created = crate::completion_checks::start_session_checks_on_conn(
+        tx,
+        get_session_on_conn(tx, &id)?,
+        input,
+    )?;
     let created_val = serialize_session_record_value(&created)?;
     let seq = append_event_on_conn(
         tx,
@@ -2564,6 +2570,7 @@ pub(crate) const COMPAT_STALE_WORKTREES_SQL: &str = "SELECT s.id, s.project_id, 
      FROM sessions AS s \
      WHERE s.worktree_origin = 'desk_created' \
        AND s.archived_at IS NOT NULL \
+       AND s.deleted_at IS NULL \
        AND s.worktree_removed_at IS NULL \
        AND s.worktree_retire_state = 'idle' \
        AND s.project_id IS NOT NULL \
@@ -2998,7 +3005,11 @@ impl DeskDb {
                         params![reseed_key, now],
                     )?;
                 }
-                let updated = get_session_on_conn(tx, &sid)?;
+                let updated = crate::completion_checks::store_session_checks_input_on_conn(
+                    tx,
+                    get_session_on_conn(tx, &sid)?,
+                    &patch_clone,
+                )?;
                 let updated_val = serialize_session_record_value(&updated)?;
                 append_event_on_conn(
                     tx,
@@ -3176,6 +3187,14 @@ impl DeskDb {
                     &json!({ "session": updated_val, "archived": archived }),
                 )?;
                 if archived {
+                    crate::completion_checks::record_stop_for_session_on_conn(
+                        tx,
+                        &sid,
+                        crate::completion_checks::STOP_CANCEL,
+                        Some(crate::completion_checks::STOP_CANCEL),
+                        true,
+                        &now,
+                    )?;
                     return append_session_archived_on_conn(tx, &updated);
                 }
                 Ok(seq)
@@ -3685,6 +3704,14 @@ impl DeskDb {
                         params![sid, now, interrupt_error_json],
                     )?;
                     finalize_aborted_subagents_on_conn(tx, Some(&sid), &now)?;
+                    crate::completion_checks::record_stop_for_session_on_conn(
+                        tx,
+                        &sid,
+                        crate::completion_checks::STOP_CANCEL,
+                        Some(crate::completion_checks::STOP_CANCEL),
+                        true,
+                        &now,
+                    )?;
                     let new_status = if act == "stop" { "stopped" } else { "idle" };
                     tx.execute(
                         "UPDATE sessions SET status = ?2, updated_at = ?3 WHERE id = ?1",
@@ -3755,6 +3782,14 @@ impl DeskDb {
 
                 if act == "compact" {
                     let last_open_turn = interrupt_running_turn_on_tx(tx, &sid, &now)?;
+                    crate::completion_checks::record_stop_for_session_on_conn(
+                        tx,
+                        &sid,
+                        crate::completion_checks::STOP_CANCEL,
+                        Some(crate::completion_checks::STOP_CANCEL),
+                        true,
+                        &now,
+                    )?;
                     tx.execute(
                         "UPDATE sessions SET \
                          status = CASE \
@@ -3854,6 +3889,15 @@ impl DeskDb {
                         conflicts::check_initial_turn(tx, &sid, None, None)?;
                     }
                 }
+
+                crate::completion_checks::record_stop_for_session_on_conn(
+                    tx,
+                    &sid,
+                    crate::completion_checks::STOP_USER_MESSAGE,
+                    Some(crate::completion_checks::STOP_USER_MESSAGE),
+                    false,
+                    &now,
+                )?;
 
                 let (should_queue, interrupt_queued) = match act.as_str() {
                     "messages" => {
@@ -4236,9 +4280,14 @@ impl DeskDb {
                      FROM turns t \
                      WHERE t.session_id = ?1 AND t.status = 'queued' \
                      AND (?2 IS NULL OR t.id = ?2) \
+                     AND COALESCE(t.kind, '') <> ?3 \
                      ORDER BY t.started_at ASC, t.rowid ASC \
                      LIMIT 1",
-                    params![session_id, only],
+                    params![
+                        session_id,
+                        only,
+                        crate::completion_checks::COMPLETION_CHECK_TURN_KIND
+                    ],
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
                 .optional()?;
@@ -4316,8 +4365,13 @@ impl DeskDb {
             with_write_tx(conn, |tx| {
                 let changed = tx.execute(
                     "UPDATE turns SET status = 'running' \
-                     WHERE session_id = ?1 AND id = ?2 AND status = 'queued'",
-                    params![sid, trid],
+                     WHERE session_id = ?1 AND id = ?2 AND status = 'queued' \
+                       AND COALESCE(kind, '') <> ?3",
+                    params![
+                        sid,
+                        trid,
+                        crate::completion_checks::COMPLETION_CHECK_TURN_KIND
+                    ],
                 )?;
                 if changed == 0 {
                     return Ok(false);
@@ -4553,6 +4607,7 @@ impl DeskDb {
                      WHERE session_id = ?1 AND id = ?2",
                     params![sid, trid, now],
                 )?;
+                cancel_open_tool_calls_on_conn(tx, Some(&sid), &now)?;
                 clear_home_bound_turn_flag_on_tx(tx, &sid, &trid)?;
                 tx.execute(
                     "UPDATE sessions SET \
@@ -5827,6 +5882,7 @@ impl DeskDb {
         resolution: Option<&Value>,
         allowed_project_ids: Option<&[String]>,
     ) -> Result<usize, DbError> {
+        crate::pm_swarm::work::refuse_direct_inbox_change(ids.iter().map(String::as_str))?;
         let owned_ids = ids.to_vec();
         let target_status = status.to_string();
         let current_status = current.map(str::to_string);
@@ -5880,6 +5936,7 @@ impl DeskDb {
         id: &str,
         allowed_project_ids: Option<&[String]>,
     ) -> Result<InboxItemRecord, DbError> {
+        crate::pm_swarm::work::refuse_direct_inbox_change([id])?;
         let iid = id.to_string();
         let now = now_iso();
         let allowed = crate::read::allowed_projects_param(allowed_project_ids);

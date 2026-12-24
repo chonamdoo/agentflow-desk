@@ -1,6 +1,6 @@
-import { createHash } from "node:crypto";
 import { z } from "zod";
 import { Sha256HexSchema } from "./bots/schemas";
+import { sha256HexUtf8 } from "./evidence-sha256";
 
 export const EXTERNAL_CONNECTOR_KINDS = [
   "slack",
@@ -153,6 +153,11 @@ export const OutboundSendPreviewSchema = OutboundSendPreviewInputSchema.extend({
 }).strict();
 export type OutboundSendPreview = z.infer<typeof OutboundSendPreviewSchema>;
 
+export const OutboundSendDeliverySchema = z.object({
+  state: z.enum(["sent", "not_sent", "unknown"]),
+});
+export type OutboundSendDelivery = z.infer<typeof OutboundSendDeliverySchema>;
+
 export function computeOutboundSendPayloadSha256(input: OutboundSendPreviewInput): string {
   const canonical = JSON.stringify([
     input.connectorId,
@@ -164,7 +169,7 @@ export function computeOutboundSendPayloadSha256(input: OutboundSendPreviewInput
     input.attachmentSha256s,
     input.threadId ?? null,
   ]);
-  return createHash("sha256").update(canonical, "utf8").digest("hex");
+  return sha256HexUtf8(canonical);
 }
 
 export function buildOutboundSendPreview(input: OutboundSendPreviewInput): OutboundSendPreview {

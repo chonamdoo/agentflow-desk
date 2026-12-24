@@ -25,6 +25,7 @@ use crate::chat_attachments::{
     MAX_SINGLE_ATTACHMENT_BYTES, SavedChatAttachment, collect_attachment_parent_dirs, encode_base64,
 };
 use crate::providers::acp_todos::AcpTodoReader;
+use crate::providers::acp_tool_calls::AcpToolCallReader;
 use crate::providers::agy_usage_probe::AgyProvenanceUsageCache;
 use crate::providers::drivers::{ProcessGroupGuard, reap_child_process_group};
 use crate::providers::login_dirs::LoginDirs;
@@ -2042,6 +2043,7 @@ struct TurnState<F> {
     file_sink: Option<FileEvidenceSink>,
     evidence_sink: Option<TurnExecutionEvidenceSink>,
     todo_reader: Option<AcpTodoReader>,
+    tool_call_reader: Option<AcpToolCallReader>,
     seen_tool_calls: HashSet<String>,
     tool_event_index_by_id: HashMap<String, usize>,
     usage: CliUsageSnapshot,
@@ -2103,6 +2105,7 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
             file_sink: None,
             evidence_sink: None,
             todo_reader: None,
+            tool_call_reader: None,
             seen_tool_calls: HashSet::new(),
             tool_event_index_by_id: HashMap::new(),
             usage: CliUsageSnapshot::default(),
@@ -2270,7 +2273,7 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
 
     fn is_session_work_items_mcp_permission(&self, params: &Value) -> bool {
         self.session_work_items_mcp.as_ref().is_some_and(|wi| {
-            (wi.is_report_only()
+            (wi.allowed_when_read_only()
                 || (self.tool_profile != ToolProfile::NoTools
                     && self.permission_policy != TurnPermissionPolicy::UnattendedReject))
                 && self.matches_allowed_mcp_tool(params, &wi.server_name, &wi.allowed_tool_names)
@@ -2415,7 +2418,7 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
         }
         if let Some(wi) = &self.session_work_items_mcp
             && http_supported
-            && (wi.is_report_only()
+            && (wi.allowed_when_read_only()
                 || (self.tool_profile != ToolProfile::NoTools
                     && self.permission_policy != TurnPermissionPolicy::UnattendedReject))
         {
@@ -2681,6 +2684,7 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
         {
             todos.observe(update);
         }
+        self.observe_tool_call(update);
         match update.get("sessionUpdate").and_then(Value::as_str) {
             Some("current_mode_update" | "config_option_update") => {
                 self.sync_setup(update);
@@ -2708,6 +2712,20 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
                 }
             }
             _ => {}
+        }
+    }
+
+    fn observe_tool_call(&mut self, update: &Value) {
+        if !self.capture_updates || self.cancelling || self.loading_history {
+            return;
+        }
+        let shown_as_another_item = is_interaction_tool_call(update)
+            || self
+                .routing
+                .as_ref()
+                .is_some_and(|routing| is_any_routing_tool_call(update, &routing.hidden_tools));
+        if let Some(calls) = &mut self.tool_call_reader {
+            calls.observe(update, shown_as_another_item);
         }
     }
 
@@ -2951,7 +2969,7 @@ fn is_replay_notification(params: &Value, update: &Value) -> bool {
         == Some(true)
 }
 
-fn extract_tool_call_exit_code(update: &Value) -> Option<i64> {
+pub(crate) fn extract_tool_call_exit_code(update: &Value) -> Option<i64> {
     update
         .get("exitCode")
         .or_else(|| update.get("exit_code"))
@@ -4744,7 +4762,7 @@ where
             }
         }
         if let Some(wi) = request.plan.session_work_items_mcp.as_deref()
-            && (wi.is_report_only()
+            && (wi.allowed_when_read_only()
                 || (request.plan.tool_profile != ToolProfile::NoTools
                     && request.plan.permission_policy != TurnPermissionPolicy::UnattendedReject))
             && let Some(port) =
@@ -4899,9 +4917,10 @@ where
     state.has_web_url = request.plan.web_url;
     state.file_sink = request.file_sink;
     state.evidence_sink = request.evidence_sink;
-    state.todo_reader = request
-        .live_progress
-        .map(|live| AcpTodoReader::new(live.tx));
+    if let Some(live) = request.live_progress {
+        state.tool_call_reader = Some(AcpToolCallReader::new(live.tx.clone()));
+        state.todo_reader = Some(AcpTodoReader::new(live.tx));
+    }
     state.routing = routing_server.as_ref().map(RoutingAttachment::new);
     state.readonly_mcp = request.plan.readonly_mcp.as_deref().cloned();
     if let Some(ro) = &mut state.readonly_mcp {
@@ -6059,6 +6078,55 @@ mod tests {
     }
 
     #[test]
+    fn tool_calls_are_shown_only_for_the_live_turn_and_questions_stay_out() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut state = TurnState::new(
+            ToolProfile::WriteWorker,
+            UsageSnapshotSink::default(),
+            Duration::from_secs(1),
+            |_| {},
+        );
+        state.session_id = Some("s-tool".to_string());
+        state.tool_call_reader = Some(AcpToolCallReader::new(tx));
+        let call = |session: &str, id: &str, replay: bool| {
+            json!({
+                "sessionId": session,
+                "_meta": { "isReplay": replay },
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": id,
+                    "title": "ls",
+                    "kind": "execute",
+                    "status": "in_progress",
+                    "rawInput": { "command": "ls" }
+                }
+            })
+        };
+
+        state.handle_notification("session/update", &call("s-tool", "before-prompt", false));
+        state.capture_updates = true;
+        state.loading_history = true;
+        state.handle_notification("session/update", &call("s-tool", "old-history", false));
+        state.loading_history = false;
+        state.handle_notification("session/update", &call("s-tool", "replayed", true));
+        state.handle_notification("session/update", &call("s-other", "other-session", false));
+        state.handle_notification("session/update", &call("s-tool", "interaction_ask", false));
+        state.cancelling = true;
+        state.handle_notification("session/update", &call("s-tool", "after-cancel", false));
+        state.cancelling = false;
+        assert!(rx.try_recv().is_err());
+
+        state.handle_notification("session/update", &call("s-tool", "live", false));
+        let event = rx.try_recv().expect("live tool call");
+        assert!(matches!(
+            event,
+            crate::providers::live_progress::NormalizedProgressEvent::ToolCall(call)
+                if call.call_id == "live" && call.title == "Run ls"
+        ));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
     fn effective_model_falls_back_to_config_options_current_value() {
         let setup = json!({
             "configOptions": [
@@ -6574,6 +6642,115 @@ mod tests {
             assert_eq!(evidence["files"][0]["path"], "observed.rs");
             assert_eq!(evidence["files"][0]["state"], "applied");
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn project_ci_env_reaches_an_acp_turn_and_its_sandbox_wrapper() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("af-acp-ci-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let log = dir.join("ci.log");
+        let script = dir.join("brand-new-llm");
+        std::fs::write(
+            &script,
+            format!(
+                r#"#!/bin/sh
+printf '%s' "${{CI-__UNSET__}}" > '{}'
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/^{{"jsonrpc":"2.0","id":\([0-9]*\),.*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":1}}}}\n' "$id" ;;
+    *'"method":"session/new"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"ci-1"}}}}\n' "$id" ;;
+    *'"method":"session/prompt"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn"}}}}\n' "$id"
+      exit 0 ;;
+    *)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "$id" ;;
+  esac
+done
+"#,
+                log.display()
+            ),
+        )
+        .expect("write ci mock");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod ci mock");
+        let cli = crate::providers::drivers::ProviderCli {
+            binary: script,
+            path: "/usr/bin:/bin".to_string(),
+            cwd: dir.clone(),
+            sandbox_host: crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext::default(),
+            clear_inherited_env: true,
+            project_ci_env: true,
+            test_exec_env: Some(crate::providers::drivers::TestProviderExecEnv {
+                bin_dir: dir.clone(),
+                home_dir: dir.clone(),
+                child_env: BTreeMap::new(),
+                stripped_env_prefixes: Vec::new(),
+            }),
+        };
+        let spec = crate::providers::ProcessSpec {
+            input: None,
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            env_remove: Vec::new(),
+            login_guard: Default::default(),
+            settings_at: None,
+        };
+
+        let _ = run_agy_acp_turn(
+            cli.command_from_spec(&spec),
+            AcpTurnRequest {
+                plan: &plan(ToolProfile::WriteWorker),
+                cwd: &dir,
+                heartbeat_interval: Duration::from_secs(5),
+                usage_sink: None,
+                file_sink: None,
+                evidence_sink: None,
+                launch_gate: None,
+                cancel_rx: None,
+                tool_approval: None,
+                live_progress: None,
+                chat_id: None,
+                sandbox_host: None,
+                clear_inherited_env: true,
+                auth_records: &AgyProvenanceUsageCache::default(),
+            },
+            |_| {},
+        )
+        .await;
+        assert_eq!(std::fs::read_to_string(&log).expect("ci log"), "true");
+
+        let turn_inputs = crate::providers::agy_sandbox_profile::AgyPmSandboxTurnInputs {
+            denied_home_dirs: crate::providers::private_home_dirs_of_other_providers(
+                SupportedProvider::Agy,
+            )
+            .collect(),
+            ..Default::default()
+        };
+        let (wrapped, _session) =
+            crate::providers::agy_sandbox_profile::prepare_agy_pm_sandbox_command(
+                cli.command_from_spec(&spec),
+                &dir,
+                Some(&turn_inputs),
+                None,
+                None,
+                crate::providers::agy_sandbox_profile::AgyPmSandboxSupport::Supported,
+                true,
+            )
+            .expect("wrap");
+        assert!(
+            wrapped
+                .as_std()
+                .get_envs()
+                .any(|(key, value)| key == "CI" && value == Some(std::ffi::OsStr::new("true"))),
+            "the sandbox wrapper must keep CI"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
@@ -8547,8 +8724,8 @@ done
                 launch_gate: None,
                 cancel_rx: None,
                 tool_approval: None,
-                sandbox_host: None,
                 live_progress: None,
+                sandbox_host: None,
                 clear_inherited_env: false,
                 auth_records,
                 chat_id: None,
@@ -8690,6 +8867,7 @@ done
             cwd: dir.to_path_buf(),
             sandbox_host: crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext::default(),
             clear_inherited_env: false,
+            project_ci_env: false,
             test_exec_env: None,
         };
         let result = crate::providers::drivers::run_turn_with_auth_records(
