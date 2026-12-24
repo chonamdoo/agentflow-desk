@@ -62,8 +62,12 @@ internal interface TestProjectSessionRepository : ProjectSessionRepository {
         quoteRefs: List<QuoteRef>,
         excludeMemoryIds: List<String>,
         clientMessageId: String?,
-    ): Result<String> =
-        error("Unexpected recall sendMessage($sessionId)")
+    ): Result<String> {
+        if (quoteRefs.isNotEmpty() || excludeMemoryIds.isNotEmpty()) {
+            error("Unexpected recall sendMessage($sessionId)")
+        }
+        return sendMessage(sessionId, text, selection, attachments)
+    }
 
     override suspend fun interruptSession(sessionId: String): Result<String> =
         error("Unexpected interruptSession($sessionId)")
