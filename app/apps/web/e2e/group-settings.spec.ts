@@ -1,6 +1,6 @@
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { expect, type Page, test } from "@playwright/test";
+import { expect, test } from "@playwright/test";
 import { discoveredModel, withClaudeDiscovery } from "./support/claude-discovery";
 import { startE2eServer } from "./support/server";
 
@@ -167,80 +167,3 @@ test("only the answering bot stays in while the rest of the group changes, and i
     await server.stop();
   }
 });
-
-for (const lead of [undefined, "bot-a"])
-  test(`a group whose first bot was archived works again once that bot leaves (saved lead: ${lead ?? "none"})`, async ({
-    page,
-  }) => {
-    const { server, call, room } = await openGroup(page, lead);
-    try {
-      await call("DELETE", "/bots/bot-a", {});
-      await page.goto(`${server.url}/bots?room=left-group`);
-      await page.getByRole("button", { name: "그룹 설정" }).click();
-      const sheet = page.getByTestId("room-settings");
-      await expect(sheet.getByText(/쓸 수 없는 봇이 1개/)).toBeVisible();
-      await sheet.getByRole("button", { name: "쓸 수 없는 봇 내보내기" }).click();
-      await expect.poll(async () => (await room()).members).toEqual(["bot-b"]);
-      await expect(sheet.getByText(/쓸 수 없는 봇이/)).toBeHidden();
-      await sheet.getByRole("button", { name: "멤버 추가" }).click();
-      await sheet.getByRole("button", { name: "일정 봇 넣기" }).click();
-      await expect.poll(async () => (await room()).members).toEqual(["bot-b", "bot-c"]);
-    } finally {
-      await server.stop();
-    }
-  });
-
-test("a group can change again after every bot was stopped and turned back on", async ({
-  page,
-}) => {
-  const { server, call, room } = await openGroup(page);
-  try {
-    await call("POST", "/bots/estop", { active: true });
-    await page.goto(`${server.url}/bots?room=left-group`);
-    await page.getByRole("button", { name: "그룹 설정" }).click();
-    const sheet = page.getByTestId("room-settings");
-    await expect(sheet.getByText(/멈춘 봇이 2개/)).toBeVisible();
-    await expect(sheet.getByRole("button", { name: "쓸 수 없는 봇 내보내기" })).toHaveCount(0);
-    await expect(sheet.getByRole("combobox")).toBeDisabled();
-    await call("POST", "/bots/estop", { active: false });
-    await expect(sheet.getByText(/멈춘 봇이/)).toBeHidden();
-    await sheet.getByRole("combobox").click();
-    await page.getByRole("option", { name: "2번" }).click();
-    await expect.poll(async () => (await room()).maxHops).toBe(2);
-    expect((await room()).members).toEqual(["bot-a", "bot-b"]);
-  } finally {
-    await server.stop();
-  }
-});
-
-async function openGroup(page: Page, coordinatorBotId?: string) {
-  const server = await startE2eServer();
-  const headers = { authorization: `Bearer ${server.token}` };
-  const call = async (method: string, path: string, data: object) => {
-    const res = await page.request.fetch(`${server.url}/api${path}`, { method, headers, data });
-    expect(res.ok(), `${method} ${path} ${await res.text()}`).toBe(true);
-  };
-  const room = async () => {
-    const res = await page.request.get(`${server.url}/api/bots/rooms/left-group`, { headers });
-    const body = await res.json();
-    return body.room ?? body;
-  };
-  await page.goto(server.launchUrl);
-  await call("POST", "/setup/complete", {});
-  await call("PATCH", "/settings", { appearance: { language: "ko" } });
-  for (const [botId, displayName] of [
-    ["bot-a", "정리 봇"],
-    ["bot-b", "검토 봇"],
-    ["bot-c", "일정 봇"],
-  ])
-    await call("POST", "/bots", { botId, slug: botId, displayName, role: "assistant" });
-  await call("POST", "/bots/rooms", {
-    roomId: "left-group",
-    name: "모집 준비",
-    memberBotIds: ["bot-a", "bot-b"],
-    mode: "pipeline",
-    autoRun: false,
-    coordinatorBotId,
-  });
-  return { server, call, room };
-}

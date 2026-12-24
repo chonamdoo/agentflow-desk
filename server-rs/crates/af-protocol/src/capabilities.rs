@@ -31,6 +31,7 @@ define_capability_ids!(
     SessionsHandoff => "sessions.handoff",
     SessionsPromote => "sessions.promote",
     SessionsCheckpoints => "sessions.checkpoints",
+    SessionsDelete => "sessions.delete",
     WorkbenchBrowser => "workbench.browser",
     VoiceSpeech => "voice.speech",
     VoiceLocalStt => "voice.local_stt",
@@ -112,6 +113,7 @@ define_capability_ids!(
     ProvidersMultiAccountLogin => "providers.multi_account_login",
     SkillsSync => "skills.sync",
     SessionsPmWorkTasks => "sessions.pm_work_tasks",
+    SessionsCompletionChecks => "sessions.completion_checks",
 );
 
 impl CapabilityId {

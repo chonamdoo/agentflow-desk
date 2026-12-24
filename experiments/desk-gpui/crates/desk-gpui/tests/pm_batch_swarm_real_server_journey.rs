@@ -913,8 +913,7 @@ fn init_temp_git_repo(repo_dir: &Path) -> String {
         .expect("write storage");
     std::fs::write(repo_dir.join("src/q_auth/mod.rs"), "pub fn q_auth() {}\n")
         .expect("write q_auth");
-    std::fs::write(repo_dir.join("src/q_api/mod.rs"), "pub fn q_api() {}\n")
-        .expect("write q_api");
+    std::fs::write(repo_dir.join("src/q_api/mod.rs"), "pub fn q_api() {}\n").expect("write q_api");
     std::fs::write(repo_dir.join("src/q_config/mod.rs"), "pub fn q_cfg() {}\n")
         .expect("write q_cfg");
     for name in ["w1", "w2"] {
@@ -1168,14 +1167,6 @@ fn bind_project_pm_claude(base_url: &str, token: &str, project_id: &str) {
     assert_eq!(role["session"]["provider"], "claude", "pm role: {role}");
 }
 
-fn create_mobile_standard_client(base_url: &str, owner_token: &str) -> DeskClient {
-    pair_mobile_client(
-        base_url,
-        owner_token,
-        &json!({ "allowLoopback": true, "scope": "mobile:standard" }),
-    )
-}
-
 fn create_project_mobile_client(base_url: &str, owner_token: &str, project: &str) -> DeskClient {
     pair_mobile_client(
         base_url,
@@ -1279,12 +1270,8 @@ fn format_plan_envelope_error(response: &Value) -> String {
         .get("transport_error")
         .and_then(Value::as_str)
         .unwrap_or("none");
-    let rpc_err_code = response
-        .pointer("/error/code")
-        .and_then(Value::as_i64);
-    let is_error = response
-        .pointer("/result/isError")
-        .and_then(Value::as_bool);
+    let rpc_err_code = response.pointer("/error/code").and_then(Value::as_i64);
+    let is_error = response.pointer("/result/isError").and_then(Value::as_bool);
     let env = &response["result"]["structuredContent"];
     let ok = env.get("ok").and_then(Value::as_bool);
     let schema = env.get("schema").and_then(Value::as_str).unwrap_or("none");
@@ -1730,11 +1717,8 @@ fn format_drift_entry(d: &Value) -> String {
 fn format_batch_diagnostics(detail: &SwarmBatchDetail) -> String {
     let scope_summary = match detail.scope.as_ref() {
         Some(scope) => {
-            let drift_entries: Vec<String> = scope
-                .scope_drift
-                .iter()
-                .map(format_drift_entry)
-                .collect();
+            let drift_entries: Vec<String> =
+                scope.scope_drift.iter().map(format_drift_entry).collect();
             format!(
                 "completion_withheld={}, degraded={:?}, conflicts={}, scope_drift={}({drift_entries:?})",
                 scope.completion_withheld,
@@ -1792,7 +1776,9 @@ async fn wait_for_board_question_in_inbox(
         }
     })
     .await
-    .unwrap_or_else(|_| panic!("timed out waiting for producer-generated inbox question {expected_id}"))
+    .unwrap_or_else(|_| {
+        panic!("timed out waiting for producer-generated inbox question {expected_id}")
+    })
 }
 
 async fn wait_for_ui<F>(cx: &mut gpui::AsyncApp, label: &str, mut predicate: F)
@@ -1808,7 +1794,9 @@ where
             deadline.elapsed() < TIMEOUT,
             "timed out waiting for {label}"
         );
-        cx.background_executor().timer(Duration::from_millis(15)).await;
+        cx.background_executor()
+            .timer(Duration::from_millis(15))
+            .await;
     }
 }
 
@@ -1830,7 +1818,9 @@ async fn wait_for_ui_with_diag<F, D>(
             let details = diag(cx);
             panic!("timed out waiting for {label}: {details}");
         }
-        cx.background_executor().timer(Duration::from_millis(15)).await;
+        cx.background_executor()
+            .timer(Duration::from_millis(15))
+            .await;
     }
 }
 
@@ -1995,9 +1985,9 @@ async fn wait_for_open_af_decision_in_inbox(
         let tok_bg = spec.token.to_string();
         let (status, body) = cx
             .background_executor()
-            .spawn(async move {
-                http_json(&url_bg, "GET", "/api/inbox?status=open", &tok_bg, None)
-            })
+            .spawn(
+                async move { http_json(&url_bg, "GET", "/api/inbox?status=open", &tok_bg, None) },
+            )
             .await;
         if status == 200
             && let Some(items) = body.as_array()
@@ -2046,9 +2036,9 @@ async fn wait_for_af_decision_cleared_in_inbox(
         let tok_bg = token.to_string();
         let (status, body) = cx
             .background_executor()
-            .spawn(async move {
-                http_json(&url_bg, "GET", "/api/inbox?status=open", &tok_bg, None)
-            })
+            .spawn(
+                async move { http_json(&url_bg, "GET", "/api/inbox?status=open", &tok_bg, None) },
+            )
             .await;
         if status == 200
             && let Some(items) = body.as_array()
@@ -2085,9 +2075,9 @@ async fn wait_for_open_inbox_question(
         let tok_bg = token.to_string();
         let (status, body) = cx
             .background_executor()
-            .spawn(async move {
-                http_json(&url_bg, "GET", "/api/inbox?status=open", &tok_bg, None)
-            })
+            .spawn(
+                async move { http_json(&url_bg, "GET", "/api/inbox?status=open", &tok_bg, None) },
+            )
             .await;
         if status == 200
             && let Some(items) = body.as_array()
@@ -2364,11 +2354,9 @@ fn verify_swarm_question_card_controls(
                 );
                 assert!(
                     presentations.iter().all(|p| {
-                        p.slices.iter().all(|s| {
-                            s.linked_questions
-                                .iter()
-                                .all(|q| q.meta.request_id != *rid)
-                        })
+                        p.slices
+                            .iter()
+                            .all(|s| s.linked_questions.iter().all(|q| q.meta.request_id != *rid))
                     }),
                     "forbidden request_id leaked into linked_questions: {rid}"
                 );
@@ -3001,8 +2989,7 @@ async fn run_swarm_third_task_question_journey(
     let q_run_s1_wt = ensure_af_run_worktree(&ctx.repo_a, &ctx.af_worktrees_dir, &q_run_s1);
     let q_run_s2_wt = ensure_af_run_worktree(&ctx.repo_a, &ctx.af_worktrees_dir, &q_run_s2);
     let q_run_s3_wt = ensure_af_run_worktree(&ctx.repo_a, &ctx.af_worktrees_dir, &q_run_s3);
-    let proj_b_run_wt =
-        ensure_af_run_worktree(&ctx.repo_b, &ctx.af_worktrees_dir, proj_b_run_id);
+    let proj_b_run_wt = ensure_af_run_worktree(&ctx.repo_b, &ctx.af_worktrees_dir, proj_b_run_id);
 
     let write_q_board = |q_s3_actions: Vec<Value>, q_s3_request_id: &str| {
         let mut cards_a = vec![json!({
@@ -3616,21 +3603,25 @@ async fn run_swarm_third_task_question_journey(
     )
     .await;
     trigger_inspect_swarm_batch(cx, &ctx.app_entity, &plan_q_id);
-    wait_for_ui(cx, "ambiguous duplicate AF decisions hydrated in GPUI", |cx| {
-        ctx.app_entity
-            .read_with(cx, |app, _| {
-                app.swarm_inbox_snapshot
-                    .iter()
-                    .filter(|it| {
-                        SwarmDecision::from_inbox(it).is_some_and(|d| {
-                            d.run_id == q_run_s3 && d.action_key == ambiguous_action_key
+    wait_for_ui(
+        cx,
+        "ambiguous duplicate AF decisions hydrated in GPUI",
+        |cx| {
+            ctx.app_entity
+                .read_with(cx, |app, _| {
+                    app.swarm_inbox_snapshot
+                        .iter()
+                        .filter(|it| {
+                            SwarmDecision::from_inbox(it).is_some_and(|d| {
+                                d.run_id == q_run_s3 && d.action_key == ambiguous_action_key
+                            })
                         })
-                    })
-                    .count()
-                    == 2
-            })
-            .unwrap_or(false)
-    })
+                        .count()
+                        == 2
+                })
+                .unwrap_or(false)
+        },
+    )
     .await;
 
     ctx.app_entity
@@ -3819,17 +3810,14 @@ async fn run_swarm_third_task_question_journey(
         .spawn(async move {
             let mut answers = BTreeMap::new();
             answers.insert("decision".to_string(), vec!["choice-0".to_string()]);
-            rt_mob.block_on(mob_client.answer_swarm_decision(
-                &keep_dec_mob,
-                &RuntimeResponse::Answer { answers },
-            ))
+            rt_mob.block_on(
+                mob_client
+                    .answer_swarm_decision(&keep_dec_mob, &RuntimeResponse::Answer { answers }),
+            )
         })
         .await
         .expect_err("a phone limited to another project must be forbidden on /api/af/act");
-    assert!(matches!(
-        mob_err,
-        DeskError::HttpStatus { status: 403, .. }
-    ));
+    assert!(matches!(mob_err, DeskError::HttpStatus { status: 403, .. }));
     assert_eq!(read_act_records(&ctx.act_log).len(), 1);
 
     verify_swarm_question_card_controls(
@@ -4218,13 +4206,18 @@ async fn run_swarm_third_task_question_journey(
         })
         .expect("select 변경 and submit via GPUI keyboard routing");
 
-    wait_for_ui(cx, "cfg-change settled and cleared from swarm panel", |cx| {
-        ctx.app_entity
-            .read_with(cx, |app, _| {
-                find_linked_swarm_question_meta(app, &plan_q_id, 2, &change_action_key).is_none()
-            })
-            .unwrap_or(false)
-    })
+    wait_for_ui(
+        cx,
+        "cfg-change settled and cleared from swarm panel",
+        |cx| {
+            ctx.app_entity
+                .read_with(cx, |app, _| {
+                    find_linked_swarm_question_meta(app, &plan_q_id, 2, &change_action_key)
+                        .is_none()
+                })
+                .unwrap_or(false)
+        },
+    )
     .await;
     wait_for_af_decision_cleared_in_inbox(
         cx,
@@ -4249,8 +4242,7 @@ async fn run_swarm_third_task_question_journey(
     );
 
     let custom_decision_id = "cfg-custom";
-    let custom_expected_argv =
-        make_text_decision_argv(&q_run_s3_wt, &q_run_s3, custom_decision_id);
+    let custom_expected_argv = make_text_decision_argv(&q_run_s3_wt, &q_run_s3, custom_decision_id);
     let custom_action_key = af_text_action_key(custom_decision_id, &custom_expected_argv);
     assert!(
         custom_action_key.len() > 256 && custom_action_key.len() <= MAX_SWARM_ACTION_KEY_LEN,
@@ -4360,7 +4352,12 @@ async fn run_swarm_third_task_question_journey(
     ctx.any_win
         .update(cx, |_, win, cx| {
             win.blur();
-            focus_handle_via_tab(win, &narrow_custom_input, "narrow cfg-custom text input", cx);
+            focus_handle_via_tab(
+                win,
+                &narrow_custom_input,
+                "narrow cfg-custom text input",
+                cx,
+            );
             settle_and_assert_narrow_focus(
                 win,
                 &ctx.app_entity,
@@ -4381,7 +4378,9 @@ async fn run_swarm_third_task_question_journey(
                 cx,
             );
         })
-        .expect("verify narrow 520x700 tab routing and focus settlement for custom input and submit");
+        .expect(
+            "verify narrow 520x700 tab routing and focus settlement for custom input and submit",
+        );
     resize_window_and_draw(
         cx,
         ctx.any_win,
@@ -4681,13 +4680,18 @@ async fn run_swarm_third_task_question_journey(
         })
         .expect("submit retained multiline Korean custom answer via Cmd+Enter");
 
-    wait_for_ui(cx, "cfg-custom settled and cleared from swarm panel", |cx| {
-        ctx.app_entity
-            .read_with(cx, |app, _| {
-                find_linked_swarm_question_meta(app, &plan_q_id, 2, &custom_action_key).is_none()
-            })
-            .unwrap_or(false)
-    })
+    wait_for_ui(
+        cx,
+        "cfg-custom settled and cleared from swarm panel",
+        |cx| {
+            ctx.app_entity
+                .read_with(cx, |app, _| {
+                    find_linked_swarm_question_meta(app, &plan_q_id, 2, &custom_action_key)
+                        .is_none()
+                })
+                .unwrap_or(false)
+        },
+    )
     .await;
     wait_for_af_decision_cleared_in_inbox(
         cx,
@@ -4917,20 +4921,12 @@ async fn run_swarm_third_task_question_journey(
         |cx| {
             ctx.app_entity
                 .read_with(cx, |app, _| {
-                    let b_gone = find_linked_swarm_question_meta(
-                        app,
-                        &plan_q_id,
-                        2,
-                        &multi_b_action_key,
-                    )
-                    .is_none();
-                    let a_open = find_linked_swarm_question_meta(
-                        app,
-                        &plan_q_id,
-                        2,
-                        &multi_a_action_key,
-                    )
-                    .is_some();
+                    let b_gone =
+                        find_linked_swarm_question_meta(app, &plan_q_id, 2, &multi_b_action_key)
+                            .is_none();
+                    let a_open =
+                        find_linked_swarm_question_meta(app, &plan_q_id, 2, &multi_a_action_key)
+                            .is_some();
                     let guard = live_swarm_guard(app);
                     let presentations = app
                         .swarm_batches_state
@@ -4986,20 +4982,24 @@ async fn run_swarm_third_task_question_journey(
         })
         .expect("switch to proj_b while cfg-multi-a is open");
 
-    wait_for_ui(cx, "proj_b active with no leaked swarm question cards", |cx| {
-        ctx.app_entity
-            .read_with(cx, |app, _| {
-                app.active_project_id.as_deref() == Some(ctx.proj_b.as_str())
-                    && app.swarm_batches_state.active_project_id() == Some(ctx.proj_b.as_str())
-                    && !app.swarm_batches_state.is_loading()
-                    && app.swarm_batches_state.batches().is_empty()
-                    && app
-                        .swarm_batches_state
-                        .selected_decisions(&app.swarm_inbox_snapshot)
-                        .is_empty()
-            })
-            .unwrap_or(false)
-    })
+    wait_for_ui(
+        cx,
+        "proj_b active with no leaked swarm question cards",
+        |cx| {
+            ctx.app_entity
+                .read_with(cx, |app, _| {
+                    app.active_project_id.as_deref() == Some(ctx.proj_b.as_str())
+                        && app.swarm_batches_state.active_project_id() == Some(ctx.proj_b.as_str())
+                        && !app.swarm_batches_state.is_loading()
+                        && app.swarm_batches_state.batches().is_empty()
+                        && app
+                            .swarm_batches_state
+                            .selected_decisions(&app.swarm_inbox_snapshot)
+                            .is_empty()
+                })
+                .unwrap_or(false)
+        },
+    )
     .await;
 
     ctx.any_win
@@ -5085,10 +5085,7 @@ async fn run_swarm_third_task_question_journey(
         .read_with(cx, |app, _| {
             assert_eq!(app.center_mode, CenterMode::Project);
             assert_eq!(app.project_tab, ProjectTab::Chat);
-            assert_eq!(
-                app.active_project_id.as_deref(),
-                Some(ctx.proj_a.as_str())
-            );
+            assert_eq!(app.active_project_id.as_deref(), Some(ctx.proj_a.as_str()));
             assert!(!app.new_task_draft_mode);
             assert_eq!(
                 app.swarm_batches_state.active_project_id(),
@@ -5226,13 +5223,9 @@ async fn run_swarm_third_task_question_journey(
         |cx| {
             ctx.app_entity
                 .read_with(cx, |app, _| {
-                    let a_gone = find_linked_swarm_question_meta(
-                        app,
-                        &plan_q_id,
-                        2,
-                        &multi_a_action_key,
-                    )
-                    .is_none();
+                    let a_gone =
+                        find_linked_swarm_question_meta(app, &plan_q_id, 2, &multi_a_action_key)
+                            .is_none();
                     let guard = live_swarm_guard(app);
                     let presentations = app
                         .swarm_batches_state
@@ -6091,21 +6084,24 @@ pub fn run() {
             SwarmBatchDecisionAction::Approve,
         ))
         .expect_err("stale planSha must be rejected");
-    assert!(matches!(stale_err, DeskError::HttpStatus { status: 409, .. }));
+    assert!(matches!(
+        stale_err,
+        DeskError::HttpStatus { status: 409, .. }
+    ));
     assert_eq!(read_log_lines(&start_log).len(), 0);
 
-    let mobile_client = create_mobile_standard_client(&base_url, &token);
-    let non_owner_err = runtime
+    let mobile_client = create_project_mobile_client(&base_url, &token, &proj_b);
+    let other_project_err = runtime
         .block_on(mobile_client.decide_swarm_batch(
             &proj_a,
             &plan_approve_id,
             &sha_approve,
             SwarmBatchDecisionAction::Approve,
         ))
-        .expect_err("non-owner mobile token must be forbidden");
+        .expect_err("a phone limited to another project must not decide this plan");
     assert!(matches!(
-        non_owner_err,
-        DeskError::HttpStatus { status: 403, .. }
+        &other_project_err,
+        DeskError::HttpStatus { status: 404, message } if message.contains("project_not_found")
     ));
     assert_eq!(read_log_lines(&start_log).len(), 0);
 
@@ -6481,12 +6477,9 @@ pub fn run() {
             batches: vec![active_detail.clone()],
         }),
     ));
-    let mut active_presentations =
-        trusted_s3_state.present_visible_batches(&real_inbox, guard_ok);
+    let mut active_presentations = trusted_s3_state.present_visible_batches(&real_inbox, guard_ok);
     assert_eq!(active_presentations.len(), 1);
-    let active_pres = active_presentations
-        .pop()
-        .expect("active presentation");
+    let active_pres = active_presentations.pop().expect("active presentation");
     assert_ne!(active_pres.state, SwarmBatchState::Completed);
     assert!(!active_pres.integration_ready);
     assert_eq!(active_pres.unlinked_open_project_questions, 0);

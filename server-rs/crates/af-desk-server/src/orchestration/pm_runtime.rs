@@ -1576,6 +1576,7 @@ impl DeskPmBackend {
         base_oid_override: Option<String>,
         mut slices: Vec<PmPlanSlice>,
         chosen_workflows: BTreeMap<String, Option<String>>,
+        effort_not_sent: BTreeSet<String>,
     ) -> Result<serde_json::Value, PmToolError> {
         if slices.len() < 2 || slices.len() > 16 {
             return Err(PmToolError::new(
@@ -1583,12 +1584,18 @@ impl DeskPmBackend {
                 "A revised batch requires 2..=16 slices",
             ));
         }
+        let lookup = plan_id.clone();
+        let existing = run_db(&self.db, move |db| db.get_pm_plan(&lookup))
+            .await
+            .map_err(db_error)?
+            .filter(|plan| plan.project_id == self.project_id)
+            .ok_or_else(|| PmToolError::new("plan_not_found", "PM plan not found"))?;
         let work_parent = self.work_plan_parent(&plan_id).await?;
         if work_parent.is_some() {
             if !self.work_tasks_enabled() {
                 return Err(work_tasks_disabled());
             }
-            self.keep_work_fields(&plan_id, &mut slices).await?;
+            Self::keep_work_fields(&existing.body_json, &mut slices)?;
         }
         let mut seen_refs = BTreeSet::new();
         for slice in &mut slices {
@@ -1691,12 +1698,6 @@ impl DeskPmBackend {
         }
         check_dependencies(&slices)?;
         let needs_scope = slices.iter().any(|slice| slice.work.uses_checks());
-        let lookup = plan_id.clone();
-        let existing = run_db(&self.db, move |db| db.get_pm_plan(&lookup))
-            .await
-            .map_err(db_error)?
-            .filter(|plan| plan.project_id == self.project_id)
-            .ok_or_else(|| PmToolError::new("plan_not_found", "PM plan not found"))?;
         if existing.consumed_at.is_some() {
             return Err(PmToolError::new(
                 "plan_already_consumed",
@@ -1718,6 +1719,17 @@ impl DeskPmBackend {
                     .find(|stored| stored.slice_ref == slice.slice_ref)
                     .and_then(|stored| stored.composition.clone()),
             };
+            if effort_not_sent.contains(&slice.slice_ref) {
+                slice.effort = existing_body
+                    .slices
+                    .iter()
+                    .find(|stored| {
+                        stored.slice_ref == slice.slice_ref
+                            && stored.provider == slice.provider
+                            && stored.model == slice.model
+                    })
+                    .and_then(|stored| stored.effort.clone());
+            }
         }
         let base_oid = match base_oid_override {
             Some(raw) => {
@@ -1902,19 +1914,9 @@ impl DeskPmBackend {
         }))
     }
 
-    async fn keep_work_fields(
-        &self,
-        plan_id: &str,
-        slices: &mut [PmPlanSlice],
-    ) -> Result<(), PmToolError> {
-        let id = plan_id.to_string();
-        let stored: Option<StoredPlanBody> = run_db(&self.db, move |db| db.get_pm_plan(&id))
-            .await
-            .map_err(db_error)?
-            .and_then(|plan| serde_json::from_str(&plan.body_json).ok());
-        let Some(stored) = stored else {
-            return Err(PmToolError::new("invalid_plan", "Stored plan is invalid"));
-        };
+    fn keep_work_fields(body_json: &str, slices: &mut [PmPlanSlice]) -> Result<(), PmToolError> {
+        let stored: StoredPlanBody = serde_json::from_str(body_json)
+            .map_err(|_| PmToolError::new("invalid_plan", "Stored plan is invalid"))?;
         for slice in slices {
             slice.work = stored
                 .slices
@@ -4787,7 +4789,11 @@ mod tests {
             std::fs::create_dir_all(&work_dir).expect("work dir");
             std::fs::write(
                 data_dir.join("settings.json"),
-                json!({ "providers": { "agyReadOnlySandbox": true } }).to_string(),
+                json!({
+                    "providers": { "agyReadOnlySandbox": true },
+                    "sessions": { "pmWorkTasks": true },
+                })
+                .to_string(),
             )
             .expect("settings");
             let hold = work_dir.join("hold");
@@ -4927,10 +4933,69 @@ mod tests {
             desk.runtime.db.pause_pm_work_task("work-0").expect("pause");
 
             assert_eq!(desk.view(&session)["reason"], "stopped", "{provider}");
-            let next = desk.runtime.db.next_limit_resume().expect("next");
+            let next = desk.runtime.db.next_limit_resume_except(&[]).expect("next");
             assert_eq!(next, None, "{provider}");
             desk.resume_once().await;
             assert_eq!(desk.turns(&session), 1, "{provider}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_work_task_that_is_over_starts_no_turn_after_a_limit() {
+        type Change = fn(&LimitDesk);
+        fn set_task(desk: &LimitDesk, sql: &str) {
+            desk.runtime
+                .db
+                .with_conn(|conn| {
+                    assert_eq!(conn.execute(sql, [])?, 1);
+                    Ok(())
+                })
+                .expect("change task");
+        }
+        let cases: [(&str, Change); 4] = [
+            ("setting off", |desk| {
+                std::fs::write(
+                    desk.runtime.data_dir.join("settings.json"),
+                    json!({ "sessions": { "pmWorkTasks": false } }).to_string(),
+                )
+                .expect("settings");
+            }),
+            ("project removed", |desk| {
+                desk.runtime.db.archive_project("p1").expect("remove");
+            }),
+            ("accepted", |desk| {
+                set_task(
+                    desk,
+                    "UPDATE pm_swarm_slices SET accepted_at = updated_at WHERE slice_id = 'work-0'",
+                );
+            }),
+            ("withdrawn", |desk| {
+                set_task(
+                    desk,
+                    "UPDATE pm_swarm_slices SET state = 'withdrawn' WHERE slice_id = 'work-0'",
+                );
+            }),
+        ];
+        for provider in SupportedProvider::ALL
+            .into_iter()
+            .map(SupportedProvider::id)
+        {
+            for (label, change) in cases {
+                let mut desk = LimitDesk::new(provider, 1, RETRY_SOON);
+                let session = desk.work[0].clone();
+                desk.hit_limit(&session, 1);
+                let state = desk.view(&session)["state"].clone();
+                assert_eq!(state, "scheduled", "{provider} {label}");
+
+                change(&desk);
+                desk.resume_once().await;
+
+                assert_eq!(desk.turns(&session), 1, "{provider} {label}");
+                let next = desk.runtime.db.next_limit_resume_except(&[]).expect("next");
+                assert_eq!(next, None, "{provider} {label}");
+                let reason = desk.view(&session)["reason"].clone();
+                assert_eq!(reason, "stopped", "{provider} {label}");
+            }
         }
     }
 
@@ -4944,7 +5009,7 @@ mod tests {
             let session = desk.work[0].clone();
             desk.runtime.db.pause_pm_work_task("work-0").expect("pause");
             desk.hit_limit(&session, 1);
-            let next = desk.runtime.db.next_limit_resume().expect("next");
+            let next = desk.runtime.db.next_limit_resume_except(&[]).expect("next");
             assert!(next.is_some(), "{provider}: the pause came first");
 
             desk.resume_once().await;

@@ -82,6 +82,12 @@ impl WorkStatus {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DeleteHold {
+    Answer,
+    Run,
+}
+
 struct Standing {
     status: WorkStatus,
     reason: Option<String>,
@@ -138,6 +144,40 @@ impl WorkSnapshot {
                     && !self.is_done(other)
             })
             .collect()
+    }
+
+    pub(crate) fn for_delete(
+        tasks: Vec<PmWorkTask>,
+        runs: HashMap<String, RunFacts>,
+        estop: bool,
+        estop_epoch: i64,
+    ) -> Self {
+        Self {
+            session_id: String::new(),
+            project_id: String::new(),
+            tasks,
+            notes: HashMap::new(),
+            runs,
+            answers: PmAnswerSummary::default(),
+            estop,
+            estop_epoch,
+            host_hold: false,
+        }
+    }
+
+    pub(crate) fn delete_hold(&self, own_task: Option<&str>) -> Option<DeleteHold> {
+        let mut holding = self.tasks.iter().filter(|task| {
+            own_task.is_none_or(|own| own == task.slice.slice_id) && self.is_unfinished(task)
+        });
+        let first = holding.next()?;
+        let answers = |task: &PmWorkTask| {
+            task.runs_in_session() || self.standing(task).status == WorkStatus::Paused
+        };
+        if answers(first) || holding.any(answers) {
+            Some(DeleteHold::Answer)
+        } else {
+            Some(DeleteHold::Run)
+        }
     }
 
     pub(crate) fn is_unfinished(&self, task: &PmWorkTask) -> bool {

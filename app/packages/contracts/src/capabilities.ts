@@ -9,6 +9,7 @@ export const CapabilityId = z.enum([
   "sessions.handoff",
   "sessions.promote",
   "sessions.checkpoints",
+  "sessions.delete",
   "workbench.browser",
   "voice.speech",
   "voice.local_stt",
@@ -90,6 +91,7 @@ export const CapabilityId = z.enum([
   "providers.multi_account_login",
   "skills.sync",
   "sessions.pm_work_tasks",
+  "sessions.completion_checks",
 ]);
 export type CapabilityId = z.infer<typeof CapabilityId>;
 
