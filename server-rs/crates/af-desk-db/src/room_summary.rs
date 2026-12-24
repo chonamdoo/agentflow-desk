@@ -282,7 +282,7 @@ fn delete_queue_attachments_tx(
         }
         set_room_meta_tx(tx, room_id, &key, None)?;
     }
-    Ok(())
+    crate::material_refs::delete_room_material_tx(tx, room_id, queue_id)
 }
 
 fn move_queue_files(
@@ -291,11 +291,12 @@ fn move_queue_files(
     queue_id: &str,
     msg: &Value,
 ) -> Result<(), DbError> {
+    let message_id = msg["messageId"]
+        .as_str()
+        .ok_or_else(|| std::io::Error::other("missing room message id"))?;
+    crate::material_refs::move_room_material_tx(tx, room_id, queue_id, message_id)?;
     let key = format!("attachments:{queue_id}");
     if let Some(ids) = load_room_meta(tx, room_id, &key)? {
-        let message_id = msg["messageId"]
-            .as_str()
-            .ok_or_else(|| std::io::Error::other("missing room message id"))?;
         set_room_meta_tx(
             tx,
             room_id,

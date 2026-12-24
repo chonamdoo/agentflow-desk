@@ -5,6 +5,7 @@ use af_desk_db::write_sessions::conflicts::CheckedStart;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use af_desk_db::material_refs::MATERIAL_REF_KEY;
 use af_desk_db::pm_swarm::{HomeTargetBinding, NewHomeTargetBinding, RoleTurnGuard};
 use af_desk_db::write::new_uuid;
 use af_desk_db::write_sessions::{
@@ -40,6 +41,7 @@ use crate::orchestration::role_wake::{
     RoleTarget, RoleWakePort, TurnWake, WakeGrant, WakeOrigin, WakeProvenance, WakeRequest,
     authorize_role_wake_with_host_mode, authorize_session_turn_with_host_mode, wake_role,
 };
+use crate::project_materials::MaterialSendTarget;
 use crate::routes_batch1::{db_error_response, parse_query_map, run_db};
 use crate::routes_batch3::{Batch3Context, Batch3State};
 use crate::routes_wave0::{json_error_opts, json_response_opts};
@@ -530,7 +532,7 @@ fn session_turn_error_response(
 pub(super) fn agy_ro_conflict_err() -> DbError {
     DbError::Conflict {
         code: crate::providers::CAPABILITY_UNAVAILABLE_CODE,
-        message: crate::providers::AGY_READ_ONLY_UNAVAILABLE_MESSAGE.to_string(),
+        message: crate::providers::agy_read_only_unavailable_message(),
     }
 }
 
@@ -816,7 +818,7 @@ pub(crate) fn dispatch_error_pair(err: SessionTurnDispatchError) -> (String, Str
         SessionTurnDispatchError::Attachment(att) => (att.code.to_string(), att.message),
         SessionTurnDispatchError::CapabilityUnavailable => (
             crate::providers::CAPABILITY_UNAVAILABLE_CODE.to_string(),
-            crate::providers::AGY_READ_ONLY_UNAVAILABLE_MESSAGE.to_string(),
+            crate::providers::agy_read_only_unavailable_message(),
         ),
         SessionTurnDispatchError::Recall(recall_err) => {
             (recall_err.code.to_string(), recall_err.message)
@@ -1674,11 +1676,38 @@ enum HomeRequestPlan {
     Card(Value),
 }
 
+async fn accept_material(
+    ctx: &Batch3Context<'_>,
+    body: &mut Value,
+    target: MaterialSendTarget<'_>,
+) -> Result<(), Box<Response<Full<Bytes>>>> {
+    let guard = ctx.as_material_guard();
+    match crate::project_materials::verify_material_ref_for_send(&guard, body, target).await? {
+        Some(verified) => verified
+            .apply(body)
+            .map_err(|err| Box::new(db_error_response(err, &ctx.as_batch1()))),
+        None => Ok(()),
+    }
+}
+
+async fn accept_session_material(
+    ctx: &Batch3Context<'_>,
+    body: &mut Value,
+    session_id: &str,
+) -> Result<(), Box<Response<Full<Bytes>>>> {
+    let body_project_id = body_str(body, "projectId").map(str::to_string);
+    let target = MaterialSendTarget::SessionMessage {
+        session_id,
+        body_project_id: body_project_id.as_deref(),
+    };
+    accept_material(ctx, body, target).await
+}
+
 async fn handle_home_project_request(
     ctx: &Batch3Context<'_>,
     b1: &crate::routes_batch1::Batch1Context<'_>,
 ) -> Response<Full<Bytes>> {
-    let body = match ctx.parse_json_or_empty() {
+    let mut body = match ctx.parse_json_or_empty() {
         Ok(v) => v,
         Err(r) => return *r,
     };
@@ -1699,17 +1728,11 @@ async fn handle_home_project_request(
             "targetProjectId or projectName is required",
         );
     }
-    let guard_ctx = ctx.as_material_guard();
-    if let Err(resp) = crate::project_materials::verify_material_ref_for_send(
-        &guard_ctx,
-        &body,
-        crate::project_materials::MaterialSendTarget::HomeProjectRequest {
-            target_project_id: target_project_id.as_deref(),
-            project_name: project_name.as_deref(),
-        },
-    )
-    .await
-    {
+    let material_target = MaterialSendTarget::HomeProjectRequest {
+        target_project_id: target_project_id.as_deref(),
+        project_name: project_name.as_deref(),
+    };
+    if let Err(resp) = accept_material(ctx, &mut body, material_target).await {
         return *resp;
     }
     let target_epoch = body_str(&body, "targetEpoch").map(str::to_string);
@@ -1791,7 +1814,7 @@ async fn handle_home_project_confirm(
     b1: &crate::routes_batch1::Batch1Context<'_>,
     binding_id: String,
 ) -> Response<Full<Bytes>> {
-    let body = match ctx.parse_json_or_empty() {
+    let mut body = match ctx.parse_json_or_empty() {
         Ok(v) => v,
         Err(r) => return *r,
     };
@@ -1810,6 +1833,13 @@ async fn handle_home_project_confirm(
             "targetProjectId is required",
         );
     };
+    let material_target = MaterialSendTarget::HomeProjectRequest {
+        target_project_id: Some(&project_id),
+        project_name: None,
+    };
+    if let Err(resp) = accept_material(ctx, &mut body, material_target).await {
+        return *resp;
+    }
     let target_epoch = body_str(&body, "targetEpoch").map(str::to_string);
     let sha = raw_sha256.clone();
     let host_mode_confirm = ctx.host_state.current_mode();
@@ -2338,7 +2368,7 @@ pub async fn handle(
         } else {
             None
         };
-        let (body, force) = if let Some(id) = resolution_id {
+        let (mut body, force) = if let Some(id) = resolution_id {
             let id = id.to_owned();
             let actor = ctx.actor.to_owned();
             match run_db(ctx.db, move |db| conflicts::decide(db, &id, &actor, body)).await {
@@ -2372,14 +2402,28 @@ pub async fn handle(
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        if let Err(resp) = crate::project_materials::verify_material_ref_for_send(
+        let verified_material = match crate::project_materials::verify_material_ref_for_send(
             &guard_ctx,
             &body,
-            crate::project_materials::MaterialSendTarget::SessionCreate { target_project_id },
+            MaterialSendTarget::SessionCreate { target_project_id },
         )
         .await
         {
-            return Some(*resp);
+            Ok(verified) => verified,
+            Err(resp) => return Some(*resp),
+        };
+        let has_initial_attachments = body
+            .get("input")
+            .and_then(|v| v.get("attachments"))
+            .or_else(|| body.get("attachments"))
+            .and_then(Value::as_array)
+            .is_some_and(|arr| !arr.is_empty());
+        let has_initial_turn = extract_prompt_text(&body).is_some() || has_initial_attachments;
+        if has_initial_turn
+            && let Some(verified) = verified_material
+            && let Err(err) = verified.apply(&mut body)
+        {
+            return Some(db_error_response(err, &b1));
         }
         if body
             .get("id")
@@ -2394,13 +2438,6 @@ pub async fn handle(
         }
         let data_dir = ctx.data_dir.to_path_buf();
         let mut body_create = body.clone();
-        let has_initial_attachments = body
-            .get("input")
-            .and_then(|v| v.get("attachments"))
-            .or_else(|| body.get("attachments"))
-            .and_then(Value::as_array)
-            .is_some_and(|arr| !arr.is_empty());
-        let has_initial_turn = extract_prompt_text(&body).is_some() || has_initial_attachments;
         let host_mode_create = ctx.host_state.current_mode();
         let create_actor_grant = crate::policy_shadow::elevation_grant_for_actor(ctx.actor);
         let is_conflict_resolution = resolution_id.is_some();
@@ -3155,6 +3192,7 @@ pub async fn handle(
                 let current = db.get_session(&sid)?;
                 current.validate_wire_role()?;
                 let mut patch_body = body;
+                af_desk_db::settings::canonicalize_requested_autonomy(&mut patch_body);
                 if crate::policy_shadow::raises_read_only_chat(
                     &current,
                     patch_body.get("autonomy").and_then(Value::as_str),
@@ -3539,29 +3577,16 @@ pub async fn handle(
                     Ok(scope) => scope,
                     Err(err) => return Some(err.into_response(ctx.csp_host, ctx.skip_csp)),
                 };
-                let body = match ctx.parse_json_or_empty() {
+                let mut body = match ctx.parse_json_or_empty() {
                     Ok(v) => v,
                     Err(r) => return Some(*r),
                 };
-                if action == "messages" {
-                    let guard_ctx = ctx.as_material_guard();
-                    let body_project_id = body
-                        .get("projectId")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty());
-                    if let Err(resp) = crate::project_materials::verify_material_ref_for_send(
-                        &guard_ctx,
-                        &body,
-                        crate::project_materials::MaterialSendTarget::SessionMessage {
-                            session_id: &sid,
-                            body_project_id,
-                        },
-                    )
-                    .await
-                    {
+                if matches!(action, "messages" | "steer") {
+                    if let Err(resp) = accept_session_material(ctx, &mut body, &sid).await {
                         return Some(*resp);
                     }
+                } else if let Some(fields) = body.as_object_mut() {
+                    fields.remove(MATERIAL_REF_KEY);
                 }
                 return Some(
                     match dispatch_session_turn_action(
@@ -3593,6 +3618,7 @@ pub async fn handle(
                         body.get("startMeta").or_else(|| body.get("start_meta")),
                     );
                 crate::policy_shadow::strip_client_policy_start_meta(&mut body);
+                af_desk_db::settings::canonicalize_requested_autonomy(&mut body);
                 let res = run_db(ctx.db, move |db| {
                     let source = db.get_session(&sid)?;
                     source.validate_wire_role()?;
@@ -4630,6 +4656,18 @@ async fn handle_session_side_chat(ctx: &Batch3Context<'_>, sid: String) -> Respo
     )
 }
 
+fn queued_input(body: Value) -> Value {
+    let Some(mut input) = body.get("input").cloned() else {
+        return body;
+    };
+    if let (Some(fields), Some(material)) = (input.as_object_mut(), body.get(MATERIAL_REF_KEY)) {
+        fields
+            .entry(MATERIAL_REF_KEY)
+            .or_insert_with(|| material.clone());
+    }
+    input
+}
+
 async fn handle_queue(
     method: &Method,
     sid: String,
@@ -4663,9 +4701,12 @@ async fn handle_queue(
             .get("clientMessageId")
             .or_else(|| body.get("client_message_id"))
             .cloned();
-        let mut raw_input = body.get("input").cloned().unwrap_or(body);
+        let mut raw_input = queued_input(body);
         if let (Some(cmid), Some(obj)) = (top_client_message_id, raw_input.as_object_mut()) {
             obj.entry("clientMessageId".to_string()).or_insert(cmid);
+        }
+        if let Err(resp) = accept_session_material(ctx, &mut raw_input, &sid).await {
+            return Some(*resp);
         }
         let data_dir = ctx.data_dir.to_path_buf();
         let sid_att = sid.clone();
@@ -4766,7 +4807,11 @@ async fn handle_queue(
             }
             Err(err) => return Some(db_error_response(err, &b1)),
         };
-        let steer_body = json!({ "input": peeked.input });
+        let queued_material = peeked.input.get(MATERIAL_REF_KEY).cloned();
+        let mut steer_body = json!({ "input": peeked.input });
+        if let Some(material) = queued_material {
+            steer_body[MATERIAL_REF_KEY] = material;
+        }
         let effort_patch = if steer_body.get("effort").is_some()
             || steer_body
                 .get("input")
@@ -4856,7 +4901,10 @@ async fn handle_queue(
                 Ok(v) => v,
                 Err(r) => return Some(*r),
             };
-            let raw_input = body.get("input").cloned().unwrap_or(body);
+            let mut raw_input = queued_input(body);
+            if let Err(resp) = accept_session_material(ctx, &mut raw_input, &sid).await {
+                return Some(*resp);
+            }
             let data_dir = ctx.data_dir.to_path_buf();
             let sid_att = sid.clone();
             let ingest_res = tokio::task::spawn_blocking(move || {
@@ -5014,10 +5062,16 @@ async fn handle_orchestration(
         });
     }
     if *method == Method::POST && sub == "/orchestrator/messages" {
-        let body = match ctx.parse_json_or_empty() {
+        let mut body = match ctx.parse_json_or_empty() {
             Ok(v) => v,
             Err(r) => return Some(*r),
         };
+        let material_target = MaterialSendTarget::SessionCreate {
+            target_project_id: None,
+        };
+        if let Err(resp) = accept_material(ctx, &mut body, material_target).await {
+            return Some(*resp);
+        }
         return Some(
             wake_response(
                 ctx,
@@ -5130,10 +5184,17 @@ async fn handle_orchestration(
             });
         }
         if tail == "pm/messages" && *method == Method::POST {
-            let body = match ctx.parse_json_or_empty() {
+            let mut body = match ctx.parse_json_or_empty() {
                 Ok(v) => v,
                 Err(r) => return Some(*r),
             };
+            let material_target = MaterialSendTarget::HomeProjectRequest {
+                target_project_id: Some(&project_id),
+                project_name: None,
+            };
+            if let Err(resp) = accept_material(ctx, &mut body, material_target).await {
+                return Some(*resp);
+            }
             return Some(
                 wake_response(
                     ctx,
