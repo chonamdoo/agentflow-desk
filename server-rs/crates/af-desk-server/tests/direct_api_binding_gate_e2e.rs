@@ -646,6 +646,74 @@ async fn direct_api_bound_bot_routes_report_provider_disabled_before_the_flag() 
     srv.shutdown();
 }
 
+#[tokio::test]
+async fn a_bot_is_told_why_a_direct_api_binding_could_not_answer() {
+    for (settings, code) in [
+        (None, "capability_unavailable"),
+        (
+            Some(json!({"providers": {"disabled": ["openai-responses"]}})),
+            "provider_disabled",
+        ),
+    ] {
+        let srv = TestServer::start("answer-reason", |data_dir| {
+            seed_selection(data_dir, settings)
+                .close()
+                .expect("close seed db");
+        })
+        .await;
+        for (clear_bot_model, provider, blocked) in [
+            (true, "openai-responses", code),
+            (false, "codex", "binding_selection_conflict"),
+        ] {
+            let (status, told) = srv
+                .send(
+                    "POST",
+                    "/api/bots/b-installed/binding/preview",
+                    Some(&json!({
+                        "bindingId": "bind-direct",
+                        "expectedBindingGeneration": 1,
+                        "clearBotModel": clear_bot_model,
+                    })),
+                )
+                .await;
+            assert_eq!(status, StatusCode::OK, "{told}");
+            let change = &told["answerChanges"][0];
+            assert_eq!(change["before"]["provider"], "codex", "{told}");
+            assert_eq!(change["after"]["provider"], provider, "{told}");
+            assert_eq!(change["blocked"]["code"], blocked, "{told}");
+        }
+        for (bot_id, expected) in [
+            ("b-empty-direct", code),
+            ("b-direct-pref", code),
+            ("b-installed-pref", "binding_selection_conflict"),
+        ] {
+            let (status, stored) = srv.send("GET", &format!("/api/bots/{bot_id}"), None).await;
+            assert_eq!(status, StatusCode::OK, "{stored}");
+            assert_eq!(
+                stored["bot"]["answeredBy"]["error"]["code"], expected,
+                "{bot_id}: {stored}"
+            );
+        }
+        srv.state.direct_api.set_test_runtime_enabled(
+            af_desk_server::direct_api::DirectApiRuntime::OpenaiResponses,
+            true,
+        );
+        srv.state.direct_api.set_test_vault_accessible(Some(true));
+        let (status, stored) = srv.send("GET", "/api/bots/b-empty-direct", None).await;
+        assert_eq!(status, StatusCode::OK, "{stored}");
+        let expected = if code == "capability_unavailable" {
+            "direct_api_host_not_allowed"
+        } else {
+            code
+        };
+        assert_eq!(
+            stored["bot"]["answeredBy"]["error"]["code"], expected,
+            "the view must follow the runtime the server really has: {stored}"
+        );
+        srv.shutdown();
+    }
+}
+
 use af_desk_db::{DirectApiCallId, DirectApiCallLedger, DirectApiCallStatus, DirectApiTokenRates};
 use af_desk_server::direct_api::{
     DirectApiRuntime, LoopbackDirectApiTransport, LoopbackTransportBuilder,
@@ -659,6 +727,12 @@ use std::sync::Mutex;
 use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::sync::Notify;
+
+const RUNTIMES: [DirectApiRuntime; 3] = [
+    DirectApiRuntime::AnthropicMessages,
+    DirectApiRuntime::OpenaiResponses,
+    DirectApiRuntime::GoogleGenerateContent,
+];
 
 fn runtime_id(runtime: DirectApiRuntime) -> &'static str {
     match runtime {
@@ -829,6 +903,56 @@ fn final_text_payload(runtime: DirectApiRuntime, text: &str) -> Value {
                 "content": {
                     "role": "model",
                     "parts": [{ "text": text }]
+                }
+            }],
+            "usageMetadata": {
+                "promptTokenCount": 120,
+                "candidatesTokenCount": 30
+            }
+        }),
+    }
+}
+
+fn unfinished_payload(runtime: DirectApiRuntime, refused: bool) -> Value {
+    match runtime {
+        DirectApiRuntime::AnthropicMessages => json!({
+            "id": "msg_cut",
+            "type": "message",
+            "role": "assistant",
+            "stop_reason": if refused { "refusal" } else { "max_tokens" },
+            "content": [{ "type": "text", "text": "half-an-answer" }],
+            "usage": {
+                "input_tokens": 120,
+                "output_tokens": 30,
+                "cache_read_input_tokens": 0,
+                "cache_creation_input_tokens": 0
+            }
+        }),
+        DirectApiRuntime::OpenaiResponses => json!({
+            "id": "resp_cut",
+            "status": if refused { "completed" } else { "incomplete" },
+            "incomplete_details": if refused {
+                Value::Null
+            } else {
+                json!({ "reason": "max_output_tokens" })
+            },
+            "output": [{
+                "type": "message",
+                "role": "assistant",
+                "content": [if refused {
+                    json!({ "type": "refusal", "refusal": "half-an-answer" })
+                } else {
+                    json!({ "type": "output_text", "text": "half-an-answer" })
+                }]
+            }],
+            "usage": { "input_tokens": 120, "output_tokens": 30 }
+        }),
+        DirectApiRuntime::GoogleGenerateContent => json!({
+            "candidates": [{
+                "finishReason": if refused { "SAFETY" } else { "MAX_TOKENS" },
+                "content": {
+                    "role": "model",
+                    "parts": [{ "text": "half-an-answer" }]
                 }
             }],
             "usageMetadata": {
@@ -1403,26 +1527,415 @@ async fn direct_api_full_journey_all_three_runtimes() {
 
 #[tokio::test]
 async fn direct_api_mid_turn_refusals_stop_with_zero_follow_up_http() {
+    for runtime in RUNTIMES {
+        let kind = runtime_id(runtime);
+        let model = runtime_model(runtime);
+        let host = runtime_host(runtime);
+
+        let cases = [
+            "key_rotation",
+            "account_delete",
+            "same_id_reregister",
+            "switch_binding_installed",
+            "estop_on",
+            "estop_on_off",
+            "host_removed",
+            "model_removed",
+            "runtime_disabled",
+            "budget_exceeded",
+            "vault_failed",
+        ];
+
+        for case in cases {
+            let entered = Arc::new(Notify::new());
+            let proceed = Arc::new(Notify::new());
+            let fake = FakeProviderServer::start(vec![
+                FakeStep::GatedJson {
+                    body: tool_call_payload(runtime, "call-1", "bot_status"),
+                    entered: Arc::clone(&entered),
+                    proceed: Arc::clone(&proceed),
+                },
+                FakeStep::Json(final_text_payload(runtime, "must-never-arrive")),
+            ])
+            .await;
+            let root_dir = temp_dir(&format!("refuse-{case}"));
+            let srv = TestServer::start_at_root(root_dir, case).await;
+            configure_loopback_runtime(&srv, runtime, model, fake.addr, false);
+            let slug = case.replace('_', "-");
+            let bot_id = format!("bot-r-{slug}");
+            let account_id = format!("acc-r-{slug}");
+            let binding_id = format!("bind-r-{slug}");
+            let (_, _, binding_gen) =
+                setup_direct_bot(&srv, runtime, 1_000_000, &bot_id, &account_id, &binding_id).await;
+
+            let (status, sent) = srv
+                .send(
+                    "POST",
+                    &format!("/api/bots/{bot_id}/messages"),
+                    Some(
+                        &json!({ "content": "run tool", "clientMessageId": format!("cm-{case}") }),
+                    ),
+                )
+                .await;
+            assert_eq!(status, StatusCode::CREATED, "{case}: {sent}");
+            let msg_id = sent["assistantMessage"]["messageId"]
+                .as_str()
+                .expect("msg id")
+                .to_string();
+
+            entered.notified().await;
+            match case {
+                "key_rotation" => {
+                    let (st, r) = srv
+                        .send(
+                            "PATCH",
+                            &format!("/api/provider-accounts/{account_id}"),
+                            Some(&json!({ "apiKey": "sk-rotated-key" })),
+                        )
+                        .await;
+                    assert_eq!(st, StatusCode::OK, "{case}: {r}");
+                }
+                "account_delete" => {
+                    let (st, r) = srv
+                        .send(
+                            "DELETE",
+                            &format!("/api/provider-accounts/{account_id}"),
+                            None,
+                        )
+                        .await;
+                    assert_ne!(
+                        st,
+                        StatusCode::OK,
+                        "bound account delete must not succeed silently: {r}"
+                    );
+                    let (st, r) = srv
+                        .send(
+                            "PUT",
+                            "/api/bots/provider-bindings/bind-inst-del",
+                            Some(&json!({
+                                "harness": "codex",
+                                "model": "gpt-5",
+                                "authMode": "host_cli_login"
+                            })),
+                        )
+                        .await;
+                    assert_eq!(st, StatusCode::OK, "{case}: {r}");
+                    let (st, r) = srv
+                        .send(
+                            "PUT",
+                            &format!("/api/bots/{bot_id}/binding"),
+                            Some(&json!({
+                                "bindingId": "bind-inst-del",
+                                "expectedBindingGeneration": binding_gen
+                            })),
+                        )
+                        .await;
+                    assert_eq!(st, StatusCode::OK, "{case}: {r}");
+                    srv.db()
+                        .with_conn(|conn| {
+                            conn.execute(
+                                "DELETE FROM provider_bindings WHERE binding_id = ?1",
+                                [&binding_id],
+                            )?;
+                            Ok(())
+                        })
+                        .expect("remove binding row");
+                    let (st, r) = srv
+                        .send(
+                            "DELETE",
+                            &format!("/api/provider-accounts/{account_id}"),
+                            None,
+                        )
+                        .await;
+                    assert_eq!(st, StatusCode::OK, "{case}: {r}");
+                }
+                "same_id_reregister" => {
+                    let (st, r) = srv
+                        .send(
+                            "PUT",
+                            "/api/bots/provider-bindings/bind-inst-rereg",
+                            Some(&json!({
+                                "harness": "codex",
+                                "model": "gpt-5",
+                                "authMode": "host_cli_login"
+                            })),
+                        )
+                        .await;
+                    assert_eq!(st, StatusCode::OK, "{case}: {r}");
+                    let (st, r) = srv
+                        .send(
+                            "PUT",
+                            &format!("/api/bots/{bot_id}/binding"),
+                            Some(&json!({
+                                "bindingId": "bind-inst-rereg",
+                                "expectedBindingGeneration": binding_gen
+                            })),
+                        )
+                        .await;
+                    assert_eq!(st, StatusCode::OK, "{case}: {r}");
+                    let next_gen = r["bot"]["bindingGeneration"].as_i64().expect("next gen");
+                    srv.db()
+                        .with_conn(|conn| {
+                            conn.execute(
+                                "DELETE FROM provider_bindings WHERE binding_id = ?1",
+                                [&binding_id],
+                            )?;
+                            Ok(())
+                        })
+                        .expect("remove binding row");
+                    let (st, r) = srv
+                        .send(
+                            "DELETE",
+                            &format!("/api/provider-accounts/{account_id}"),
+                            None,
+                        )
+                        .await;
+                    assert_eq!(st, StatusCode::OK, "{case}: {r}");
+                    let (st, r) = srv
+                        .send(
+                            "POST",
+                            "/api/provider-accounts",
+                            Some(&json!({
+                                "id": account_id,
+                                "providerKind": kind,
+                                "label": "Rereg",
+                                "authMode": "api_key",
+                                "apiKey": "sk-reregistered"
+                            })),
+                        )
+                        .await;
+                    assert_eq!(st, StatusCode::CREATED, "{case}: {r}");
+                    let (st, r) = srv
+                        .send(
+                            "PUT",
+                            &format!("/api/bots/provider-bindings/{binding_id}"),
+                            Some(&json!({
+                                "harness": kind,
+                                "accountId": account_id,
+                                "model": model,
+                                "authMode": "vault_ref"
+                            })),
+                        )
+                        .await;
+                    assert_eq!(st, StatusCode::OK, "{case}: {r}");
+                    let (st, r) = srv
+                        .send(
+                            "PUT",
+                            &format!("/api/bots/{bot_id}/binding"),
+                            Some(&json!({
+                                "bindingId": binding_id,
+                                "expectedBindingGeneration": next_gen
+                            })),
+                        )
+                        .await;
+                    assert_eq!(st, StatusCode::OK, "{case}: {r}");
+                }
+                "switch_binding_installed" => {
+                    let (st, r) = srv
+                        .send(
+                            "PUT",
+                            "/api/bots/provider-bindings/bind-inst-switch",
+                            Some(&json!({
+                                "harness": "codex",
+                                "model": "gpt-5",
+                                "authMode": "host_cli_login"
+                            })),
+                        )
+                        .await;
+                    assert_eq!(st, StatusCode::OK, "{case}: {r}");
+                    let (st, r) = srv
+                        .send(
+                            "PUT",
+                            &format!("/api/bots/{bot_id}/binding"),
+                            Some(&json!({
+                                "bindingId": "bind-inst-switch",
+                                "expectedBindingGeneration": binding_gen
+                            })),
+                        )
+                        .await;
+                    assert_eq!(st, StatusCode::OK, "{case}: {r}");
+                }
+                "estop_on" => {
+                    let (st, r) = srv
+                        .send("POST", "/api/bots/estop", Some(&json!({ "active": true })))
+                        .await;
+                    assert_eq!(st, StatusCode::OK, "{case}: {r}");
+                }
+                "estop_on_off" => {
+                    let (st, r) = srv
+                        .send("POST", "/api/bots/estop", Some(&json!({ "active": true })))
+                        .await;
+                    assert_eq!(st, StatusCode::OK, "{case}: {r}");
+                    let (st, r) = srv
+                        .send("POST", "/api/bots/estop", Some(&json!({ "active": false })))
+                        .await;
+                    assert_eq!(st, StatusCode::OK, "{case}: {r}");
+                }
+                "host_removed" => {
+                    let (st, r) = srv
+                        .send(
+                            "PATCH",
+                            "/api/settings",
+                            Some(&json!({ "providers": { "httpEndpointHosts": [] } })),
+                        )
+                        .await;
+                    assert_eq!(st, StatusCode::OK, "{case}: {r}");
+                }
+                "model_removed" => {
+                    let (st, r) = srv
+                        .send(
+                            "PATCH",
+                            "/api/settings",
+                            Some(&json!({
+                                "providers": {
+                                    "httpEndpointHosts": [host],
+                                    "allowlist": [{
+                                        "provider": kind,
+                                        "model": "other-model-only",
+                                        "account": account_id
+                                    }]
+                                }
+                            })),
+                        )
+                        .await;
+                    assert_eq!(st, StatusCode::OK, "{case}: {r}");
+                }
+                "runtime_disabled" => {
+                    let (st, r) = srv
+                        .send(
+                            "PATCH",
+                            "/api/settings",
+                            Some(&json!({ "providers": { "disabled": [kind] } })),
+                        )
+                        .await;
+                    assert_eq!(st, StatusCode::OK, "{case}: {r}");
+                }
+                "budget_exceeded" => {
+                    let (st, r) = srv
+                        .send(
+                            "PUT",
+                            &format!("/api/bots/{bot_id}/direct-api-budget"),
+                            Some(&json!({
+                                "capMicroUsd": 4000,
+                                "active": true,
+                                "expectedRevision": 1
+                            })),
+                        )
+                        .await;
+                    assert_eq!(st, StatusCode::OK, "{case}: {r}");
+                }
+                "vault_failed" => {
+                    srv.state.direct_api.set_test_vault_accessible(Some(false));
+                }
+                _ => unreachable!(),
+            }
+            proceed.notify_one();
+
+            let (phase, _content, reason, _) =
+                wait_for_assistant_terminal(&srv.db(), &msg_id).await;
+            assert_eq!(phase, "failed", "{case} must fail");
+            let reason_str = reason.unwrap_or_default();
+            let expected_codes: &[&str] = match case {
+                "key_rotation" => &["binding_changed"],
+                "account_delete" | "same_id_reregister" | "switch_binding_installed" => {
+                    &["binding_changed", "bot_not_active"]
+                }
+                "estop_on" => &["estop_active", "direct_api_cancelled"],
+                "estop_on_off" => &["estop_active", "binding_changed", "direct_api_cancelled"],
+                "host_removed" => &["direct_api_host_not_allowed"],
+                "model_removed" => &["model_not_allowed"],
+                "runtime_disabled" => &["provider_disabled"],
+                "budget_exceeded" => &["direct_api_budget_exceeded"],
+                "vault_failed" => &["capability_unavailable"],
+                _ => unreachable!(),
+            };
+            assert!(
+                expected_codes.contains(&reason_str.as_str()),
+                "{case}: got reason '{reason_str}', expected one of {expected_codes:?}"
+            );
+            assert_eq!(
+                fake.hits(),
+                1,
+                "{case}: must send 0 follow-up HTTP requests"
+            );
+            srv.shutdown();
+        }
+
+        let non_owner_fake =
+            FakeProviderServer::start(vec![FakeStep::Json(final_text_payload(runtime, "never"))])
+                .await;
+        let srv = TestServer::start_at_root(temp_dir("refuse-non-owner"), "non-owner").await;
+        configure_loopback_runtime(&srv, runtime, model, non_owner_fake.addr, false);
+        let mobile = srv.pair("mobile:standard").await;
+        let (bot_id, account_id, binding_id) = ("bot-non-owner", "acc-non-owner", "bind-non-owner");
+        setup_direct_bot(&srv, runtime, 1_000_000, bot_id, account_id, binding_id).await;
+        let (st, resp) = srv
+            .send_with(
+                &mobile,
+                "POST",
+                &format!("/api/bots/{bot_id}/messages"),
+                Some(&json!({ "content": "hi" })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{resp}");
+        assert_eq!(resp["error"]["code"], "direct_api_owner_only_required");
+        let (st, resp) = srv
+            .send(
+                "POST",
+                &format!("/api/bots/{bot_id}/messages"),
+                Some(&json!({ "content": "auto", "originClass": "automation" })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{resp}");
+        assert_eq!(resp["error"]["code"], "direct_api_owner_only_required");
+        assert_eq!(non_owner_fake.hits(), 0);
+        srv.shutdown();
+
+        let drop_fake = FakeProviderServer::start(vec![FakeStep::DropConnection]).await;
+        let srv = TestServer::start_at_root(temp_dir("refuse-drop"), "drop").await;
+        configure_loopback_runtime(&srv, runtime, model, drop_fake.addr, false);
+        let (bot_id, account_id, binding_id) = ("bot-drop", "acc-drop", "bind-drop");
+        setup_direct_bot(&srv, runtime, 1_000_000, bot_id, account_id, binding_id).await;
+        let (st, sent) = srv
+            .send(
+                "POST",
+                &format!("/api/bots/{bot_id}/messages"),
+                Some(&json!({ "content": "drop me", "clientMessageId": "cm-drop" })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::CREATED, "{sent}");
+        let msg_id = sent["assistantMessage"]["messageId"]
+            .as_str()
+            .expect("msg id")
+            .to_string();
+        let (phase, _, reason, _) = wait_for_assistant_terminal(&srv.db(), &msg_id).await;
+        assert_eq!(phase, "failed");
+        assert_eq!(reason.as_deref(), Some("direct_api_transport_error"));
+        let rec = srv
+            .db()
+            .direct_api_call(&DirectApiCallId {
+                bot_id: bot_id.to_string(),
+                turn_id: msg_id,
+                call_index: 0,
+            })
+            .expect("load call")
+            .expect("call row");
+        assert_eq!(rec.status, DirectApiCallStatus::UnknownOutcome);
+        assert_eq!(drop_fake.hits(), 1);
+        srv.shutdown();
+    }
+}
+
+#[tokio::test]
+async fn direct_api_stop_watch_reason_reaches_the_failed_turn() {
     let runtime = DirectApiRuntime::OpenaiResponses;
-    let kind = runtime_id(runtime);
     let model = runtime_model(runtime);
-    let host = runtime_host(runtime);
 
-    let cases = [
-        "key_rotation",
-        "account_delete",
-        "same_id_reregister",
-        "switch_binding_installed",
-        "estop_on",
-        "estop_on_off",
-        "host_removed",
-        "model_removed",
-        "runtime_disabled",
-        "budget_exceeded",
-        "vault_failed",
-    ];
-
-    for case in cases {
+    for (case, expected) in [
+        ("switch_binding_installed", "bot_not_active"),
+        ("estop_on", "estop_active"),
+        ("owner_stop", "direct_api_cancelled"),
+    ] {
         let entered = Arc::new(Notify::new());
         let proceed = Arc::new(Notify::new());
         let fake = FakeProviderServer::start(vec![
@@ -1434,13 +1947,12 @@ async fn direct_api_mid_turn_refusals_stop_with_zero_follow_up_http() {
             FakeStep::Json(final_text_payload(runtime, "must-never-arrive")),
         ])
         .await;
-        let root_dir = temp_dir(&format!("refuse-{case}"));
-        let srv = TestServer::start_at_root(root_dir, case).await;
+        let srv = TestServer::start_at_root(temp_dir(&format!("watch-{case}")), case).await;
         configure_loopback_runtime(&srv, runtime, model, fake.addr, false);
         let slug = case.replace('_', "-");
-        let bot_id = format!("bot-r-{slug}");
-        let account_id = format!("acc-r-{slug}");
-        let binding_id = format!("bind-r-{slug}");
+        let bot_id = format!("bot-w-{slug}");
+        let account_id = format!("acc-w-{slug}");
+        let binding_id = format!("bind-w-{slug}");
         let (_, _, binding_gen) =
             setup_direct_bot(&srv, runtime, 1_000_000, &bot_id, &account_id, &binding_id).await;
 
@@ -1459,156 +1971,11 @@ async fn direct_api_mid_turn_refusals_stop_with_zero_follow_up_http() {
 
         entered.notified().await;
         match case {
-            "key_rotation" => {
-                let (st, r) = srv
-                    .send(
-                        "PATCH",
-                        &format!("/api/provider-accounts/{account_id}"),
-                        Some(&json!({ "apiKey": "sk-rotated-key" })),
-                    )
-                    .await;
-                assert_eq!(st, StatusCode::OK, "{case}: {r}");
-            }
-            "account_delete" => {
-                let (st, r) = srv
-                    .send(
-                        "DELETE",
-                        &format!("/api/provider-accounts/{account_id}"),
-                        None,
-                    )
-                    .await;
-                assert_ne!(
-                    st,
-                    StatusCode::OK,
-                    "bound account delete must not succeed silently: {r}"
-                );
-                let (st, r) = srv
-                    .send(
-                        "PUT",
-                        "/api/bots/provider-bindings/bind-inst-del",
-                        Some(&json!({
-                            "harness": "codex",
-                            "model": "gpt-5",
-                            "authMode": "host_cli_login"
-                        })),
-                    )
-                    .await;
-                assert_eq!(st, StatusCode::OK, "{case}: {r}");
-                let (st, r) = srv
-                    .send(
-                        "PUT",
-                        &format!("/api/bots/{bot_id}/binding"),
-                        Some(&json!({
-                            "bindingId": "bind-inst-del",
-                            "expectedBindingGeneration": binding_gen
-                        })),
-                    )
-                    .await;
-                assert_eq!(st, StatusCode::OK, "{case}: {r}");
-                srv.db()
-                    .with_conn(|conn| {
-                        conn.execute(
-                            "DELETE FROM provider_bindings WHERE binding_id = ?1",
-                            [&binding_id],
-                        )?;
-                        Ok(())
-                    })
-                    .expect("remove binding row");
-                let (st, r) = srv
-                    .send(
-                        "DELETE",
-                        &format!("/api/provider-accounts/{account_id}"),
-                        None,
-                    )
-                    .await;
-                assert_eq!(st, StatusCode::OK, "{case}: {r}");
-            }
-            "same_id_reregister" => {
-                let (st, r) = srv
-                    .send(
-                        "PUT",
-                        "/api/bots/provider-bindings/bind-inst-rereg",
-                        Some(&json!({
-                            "harness": "codex",
-                            "model": "gpt-5",
-                            "authMode": "host_cli_login"
-                        })),
-                    )
-                    .await;
-                assert_eq!(st, StatusCode::OK, "{case}: {r}");
-                let (st, r) = srv
-                    .send(
-                        "PUT",
-                        &format!("/api/bots/{bot_id}/binding"),
-                        Some(&json!({
-                            "bindingId": "bind-inst-rereg",
-                            "expectedBindingGeneration": binding_gen
-                        })),
-                    )
-                    .await;
-                assert_eq!(st, StatusCode::OK, "{case}: {r}");
-                let next_gen = r["bot"]["bindingGeneration"].as_i64().expect("next gen");
-                srv.db()
-                    .with_conn(|conn| {
-                        conn.execute(
-                            "DELETE FROM provider_bindings WHERE binding_id = ?1",
-                            [&binding_id],
-                        )?;
-                        Ok(())
-                    })
-                    .expect("remove binding row");
-                let (st, r) = srv
-                    .send(
-                        "DELETE",
-                        &format!("/api/provider-accounts/{account_id}"),
-                        None,
-                    )
-                    .await;
-                assert_eq!(st, StatusCode::OK, "{case}: {r}");
-                let (st, r) = srv
-                    .send(
-                        "POST",
-                        "/api/provider-accounts",
-                        Some(&json!({
-                            "id": account_id,
-                            "providerKind": kind,
-                            "label": "Rereg",
-                            "authMode": "api_key",
-                            "apiKey": "sk-reregistered"
-                        })),
-                    )
-                    .await;
-                assert_eq!(st, StatusCode::CREATED, "{case}: {r}");
-                let (st, r) = srv
-                    .send(
-                        "PUT",
-                        &format!("/api/bots/provider-bindings/{binding_id}"),
-                        Some(&json!({
-                            "harness": kind,
-                            "accountId": account_id,
-                            "model": model,
-                            "authMode": "vault_ref"
-                        })),
-                    )
-                    .await;
-                assert_eq!(st, StatusCode::OK, "{case}: {r}");
-                let (st, r) = srv
-                    .send(
-                        "PUT",
-                        &format!("/api/bots/{bot_id}/binding"),
-                        Some(&json!({
-                            "bindingId": binding_id,
-                            "expectedBindingGeneration": next_gen
-                        })),
-                    )
-                    .await;
-                assert_eq!(st, StatusCode::OK, "{case}: {r}");
-            }
             "switch_binding_installed" => {
                 let (st, r) = srv
                     .send(
                         "PUT",
-                        "/api/bots/provider-bindings/bind-inst-switch",
+                        "/api/bots/provider-bindings/bind-inst-watch",
                         Some(&json!({
                             "harness": "codex",
                             "model": "gpt-5",
@@ -1622,7 +1989,7 @@ async fn direct_api_mid_turn_refusals_stop_with_zero_follow_up_http() {
                         "PUT",
                         &format!("/api/bots/{bot_id}/binding"),
                         Some(&json!({
-                            "bindingId": "bind-inst-switch",
+                            "bindingId": "bind-inst-watch",
                             "expectedBindingGeneration": binding_gen
                         })),
                     )
@@ -1635,212 +2002,181 @@ async fn direct_api_mid_turn_refusals_stop_with_zero_follow_up_http() {
                     .await;
                 assert_eq!(st, StatusCode::OK, "{case}: {r}");
             }
-            "estop_on_off" => {
-                let (st, r) = srv
-                    .send("POST", "/api/bots/estop", Some(&json!({ "active": true })))
-                    .await;
-                assert_eq!(st, StatusCode::OK, "{case}: {r}");
-                let (st, r) = srv
-                    .send("POST", "/api/bots/estop", Some(&json!({ "active": false })))
-                    .await;
-                assert_eq!(st, StatusCode::OK, "{case}: {r}");
-            }
-            "host_removed" => {
+            "owner_stop" => {
+                let conversation_id: String = srv
+                    .db()
+                    .with_conn(|conn| {
+                        Ok(conn.query_row(
+                            "SELECT conversation_id FROM bot_chat_messages WHERE message_id = ?1",
+                            [&msg_id],
+                            |row| row.get(0),
+                        )?)
+                    })
+                    .expect("conversation id");
                 let (st, r) = srv
                     .send(
-                        "PATCH",
-                        "/api/settings",
-                        Some(&json!({ "providers": { "httpEndpointHosts": [] } })),
+                        "POST",
+                        &format!("/api/bots/{bot_id}/conversations/{conversation_id}/stop"),
+                        None,
                     )
                     .await;
                 assert_eq!(st, StatusCode::OK, "{case}: {r}");
-            }
-            "model_removed" => {
-                let (st, r) = srv
-                    .send(
-                        "PATCH",
-                        "/api/settings",
-                        Some(&json!({
-                            "providers": {
-                                "httpEndpointHosts": [host],
-                                "allowlist": [{
-                                    "provider": kind,
-                                    "model": "other-model-only",
-                                    "account": account_id
-                                }]
-                            }
-                        })),
-                    )
-                    .await;
-                assert_eq!(st, StatusCode::OK, "{case}: {r}");
-            }
-            "runtime_disabled" => {
-                let (st, r) = srv
-                    .send(
-                        "PATCH",
-                        "/api/settings",
-                        Some(&json!({ "providers": { "disabled": [kind] } })),
-                    )
-                    .await;
-                assert_eq!(st, StatusCode::OK, "{case}: {r}");
-            }
-            "budget_exceeded" => {
-                let (st, r) = srv
-                    .send(
-                        "PUT",
-                        &format!("/api/bots/{bot_id}/direct-api-budget"),
-                        Some(&json!({
-                            "capMicroUsd": 4000,
-                            "active": true,
-                            "expectedRevision": 1
-                        })),
-                    )
-                    .await;
-                assert_eq!(st, StatusCode::OK, "{case}: {r}");
-            }
-            "vault_failed" => {
-                srv.state.direct_api.set_test_vault_accessible(Some(false));
             }
             _ => unreachable!(),
         }
-        proceed.notify_one();
 
         let (phase, _content, reason, _) = wait_for_assistant_terminal(&srv.db(), &msg_id).await;
         assert_eq!(phase, "failed", "{case} must fail");
-        let reason_str = reason.unwrap_or_default();
-        let expected_codes: &[&str] = match case {
-            "key_rotation" => &["binding_changed"],
-            "account_delete" | "same_id_reregister" | "switch_binding_installed" => {
-                &["binding_changed", "bot_not_active"]
-            }
-            "estop_on" => &["estop_active", "direct_api_cancelled"],
-            "estop_on_off" => &["estop_active", "binding_changed", "direct_api_cancelled"],
-            "host_removed" => &["direct_api_host_not_allowed"],
-            "model_removed" => &["model_not_allowed"],
-            "runtime_disabled" => &["provider_disabled"],
-            "budget_exceeded" => &["direct_api_budget_exceeded"],
-            "vault_failed" => &["capability_unavailable"],
-            _ => unreachable!(),
-        };
-        assert!(
-            expected_codes.contains(&reason_str.as_str()),
-            "{case}: got reason '{reason_str}', expected one of {expected_codes:?}"
-        );
+        assert_eq!(reason.as_deref(), Some(expected), "{case}");
         assert_eq!(
             fake.hits(),
             1,
             "{case}: must send 0 follow-up HTTP requests"
         );
+        proceed.notify_one();
         srv.shutdown();
     }
-
-    let non_owner_fake =
-        FakeProviderServer::start(vec![FakeStep::Json(final_text_payload(runtime, "never"))]).await;
-    let srv = TestServer::start_at_root(temp_dir("refuse-non-owner"), "non-owner").await;
-    configure_loopback_runtime(&srv, runtime, model, non_owner_fake.addr, false);
-    let mobile = srv.pair("mobile:standard").await;
-    let (bot_id, account_id, binding_id) = ("bot-non-owner", "acc-non-owner", "bind-non-owner");
-    setup_direct_bot(&srv, runtime, 1_000_000, bot_id, account_id, binding_id).await;
-    let (st, resp) = srv
-        .send_with(
-            &mobile,
-            "POST",
-            &format!("/api/bots/{bot_id}/messages"),
-            Some(&json!({ "content": "hi" })),
-        )
-        .await;
-    assert_eq!(st, StatusCode::FORBIDDEN, "{resp}");
-    assert_eq!(resp["error"]["code"], "direct_api_owner_only_required");
-    let (st, resp) = srv
-        .send(
-            "POST",
-            &format!("/api/bots/{bot_id}/messages"),
-            Some(&json!({ "content": "auto", "originClass": "automation" })),
-        )
-        .await;
-    assert_eq!(st, StatusCode::FORBIDDEN, "{resp}");
-    assert_eq!(resp["error"]["code"], "direct_api_owner_only_required");
-    assert_eq!(non_owner_fake.hits(), 0);
-    srv.shutdown();
-
-    let drop_fake = FakeProviderServer::start(vec![FakeStep::DropConnection]).await;
-    let srv = TestServer::start_at_root(temp_dir("refuse-drop"), "drop").await;
-    configure_loopback_runtime(&srv, runtime, model, drop_fake.addr, false);
-    let (bot_id, account_id, binding_id) = ("bot-drop", "acc-drop", "bind-drop");
-    setup_direct_bot(&srv, runtime, 1_000_000, bot_id, account_id, binding_id).await;
-    let (st, sent) = srv
-        .send(
-            "POST",
-            &format!("/api/bots/{bot_id}/messages"),
-            Some(&json!({ "content": "drop me", "clientMessageId": "cm-drop" })),
-        )
-        .await;
-    assert_eq!(st, StatusCode::CREATED, "{sent}");
-    let msg_id = sent["assistantMessage"]["messageId"]
-        .as_str()
-        .expect("msg id")
-        .to_string();
-    let (phase, _, reason, _) = wait_for_assistant_terminal(&srv.db(), &msg_id).await;
-    assert_eq!(phase, "failed");
-    assert_eq!(reason.as_deref(), Some("direct_api_transport_error"));
-    let rec = srv
-        .db()
-        .direct_api_call(&DirectApiCallId {
-            bot_id: bot_id.to_string(),
-            turn_id: msg_id,
-            call_index: 0,
-        })
-        .expect("load call")
-        .expect("call row");
-    assert_eq!(rec.status, DirectApiCallStatus::UnknownOutcome);
-    assert_eq!(drop_fake.hits(), 1);
-    srv.shutdown();
 }
 
 #[tokio::test]
 async fn direct_api_rejects_unknown_and_duplicate_tool_calls_without_follow_up_http() {
-    let runtime = DirectApiRuntime::AnthropicMessages;
-    let model = runtime_model(runtime);
-    for (label, payload, expected_code) in [
-        (
-            "unknown",
-            tool_call_payload(runtime, "tc-u", "shell_exec"),
-            "unknown_tool",
-        ),
-        (
-            "dup",
-            duplicate_tool_call_payload(runtime, "tc-dup"),
-            "duplicate_tool_call_id",
-        ),
-    ] {
-        let fake = FakeProviderServer::start(vec![
-            FakeStep::Json(payload),
-            FakeStep::Json(final_text_payload(runtime, "never")),
-        ])
-        .await;
-        let srv = TestServer::start_at_root(temp_dir(&format!("tool-{label}")), label).await;
-        configure_loopback_runtime(&srv, runtime, model, fake.addr, false);
-        let bot_id = format!("bot-t-{label}");
-        let account_id = format!("acc-t-{label}");
-        let binding_id = format!("bind-t-{label}");
-        setup_direct_bot(&srv, runtime, 1_000_000, &bot_id, &account_id, &binding_id).await;
+    for runtime in RUNTIMES {
+        let model = runtime_model(runtime);
+        for (label, payload, expected_code) in [
+            (
+                "unknown",
+                tool_call_payload(runtime, "tc-u", "shell_exec"),
+                "unknown_tool",
+            ),
+            (
+                "dup",
+                duplicate_tool_call_payload(runtime, "tc-dup"),
+                "duplicate_tool_call_id",
+            ),
+        ] {
+            let fake = FakeProviderServer::start(vec![
+                FakeStep::Json(payload),
+                FakeStep::Json(final_text_payload(runtime, "never")),
+            ])
+            .await;
+            let srv = TestServer::start_at_root(temp_dir(&format!("tool-{label}")), label).await;
+            configure_loopback_runtime(&srv, runtime, model, fake.addr, false);
+            let bot_id = format!("bot-t-{label}");
+            let account_id = format!("acc-t-{label}");
+            let binding_id = format!("bind-t-{label}");
+            setup_direct_bot(&srv, runtime, 1_000_000, &bot_id, &account_id, &binding_id).await;
+            let (st, sent) = srv
+                .send(
+                    "POST",
+                    &format!("/api/bots/{bot_id}/messages"),
+                    Some(&json!({ "content": "tool", "clientMessageId": format!("cm-t-{label}") })),
+                )
+                .await;
+            assert_eq!(st, StatusCode::CREATED, "{sent}");
+            let msg_id = sent["assistantMessage"]["messageId"]
+                .as_str()
+                .expect("msg id")
+                .to_string();
+            let (phase, _, reason, _) = wait_for_assistant_terminal(&srv.db(), &msg_id).await;
+            assert_eq!(phase, "failed");
+            assert_eq!(reason.as_deref(), Some(expected_code));
+            assert_eq!(fake.hits(), 1);
+            assert!(!fake.recorded().is_empty());
+            srv.shutdown();
+        }
+    }
+}
+
+#[tokio::test]
+async fn direct_api_truncated_or_refused_responses_are_not_saved_as_answers() {
+    for runtime in RUNTIMES {
+        let kind = runtime_id(runtime);
+        for (label, refused, expected_code) in [
+            ("cut", false, "direct_api_response_incomplete"),
+            ("refused", true, "direct_api_response_refused"),
+        ] {
+            let fake = FakeProviderServer::start(vec![
+                FakeStep::Json(unfinished_payload(runtime, refused)),
+                FakeStep::Json(final_text_payload(runtime, "never")),
+            ])
+            .await;
+            let srv =
+                TestServer::start_at_root(temp_dir(&format!("unfinished-{label}")), label).await;
+            configure_loopback_runtime(&srv, runtime, runtime_model(runtime), fake.addr, false);
+            let bot_id = format!("bot-u-{label}");
+            let account_id = format!("acc-u-{label}");
+            let binding_id = format!("bind-u-{label}");
+            setup_direct_bot(&srv, runtime, 1_000_000, &bot_id, &account_id, &binding_id).await;
+            let (st, sent) = srv
+                .send(
+                    "POST",
+                    &format!("/api/bots/{bot_id}/messages"),
+                    Some(&json!({ "content": "hi", "clientMessageId": format!("cm-u-{label}") })),
+                )
+                .await;
+            assert_eq!(st, StatusCode::CREATED, "{kind} {label}: {sent}");
+            let msg_id = sent["assistantMessage"]["messageId"]
+                .as_str()
+                .expect("msg id")
+                .to_string();
+            let (phase, content, reason, _) = wait_for_assistant_terminal(&srv.db(), &msg_id).await;
+            assert_eq!(phase, "failed", "{kind} {label}");
+            assert_eq!(reason.as_deref(), Some(expected_code), "{kind} {label}");
+            assert!(
+                !content.contains("half-an-answer"),
+                "{kind} {label}: {content}"
+            );
+            assert_eq!(fake.hits(), 1, "{kind} {label}");
+            srv.shutdown();
+        }
+    }
+}
+
+#[tokio::test]
+async fn direct_api_effort_is_rejected_with_a_reason_before_anything_is_saved() {
+    for runtime in RUNTIMES {
+        let kind = runtime_id(runtime);
+        let fake =
+            FakeProviderServer::start(vec![FakeStep::Json(final_text_payload(runtime, "answer"))])
+                .await;
+        let srv = TestServer::start_at_root(temp_dir("effort"), "effort").await;
+        configure_loopback_runtime(&srv, runtime, runtime_model(runtime), fake.addr, false);
+        let (bot_id, account_id, binding_id) = ("bot-effort", "acc-effort", "bind-effort");
+        setup_direct_bot(&srv, runtime, 1_000_000, bot_id, account_id, binding_id).await;
+        let (st, resp) = srv
+            .send(
+                "POST",
+                &format!("/api/bots/{bot_id}/messages"),
+                Some(&json!({ "content": "hi", "effort": "high", "clientMessageId": "cm-effort" })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{kind}: {resp}");
+        assert_eq!(
+            resp["error"]["code"], "direct_api_effort_unsupported",
+            "{kind}: {resp}"
+        );
+        let saved: i64 = srv
+            .db()
+            .with_conn(|conn| {
+                Ok(conn.query_row("SELECT COUNT(*) FROM bot_chat_messages", [], |r| r.get(0))?)
+            })
+            .expect("count messages");
+        assert_eq!(saved, 0, "{kind}");
+        assert_eq!(fake.hits(), 0, "{kind}");
         let (st, sent) = srv
             .send(
                 "POST",
                 &format!("/api/bots/{bot_id}/messages"),
-                Some(&json!({ "content": "tool", "clientMessageId": format!("cm-t-{label}") })),
+                Some(&json!({ "content": "hi", "effort": null, "clientMessageId": "cm-plain" })),
             )
             .await;
-        assert_eq!(st, StatusCode::CREATED, "{sent}");
+        assert_eq!(st, StatusCode::CREATED, "{kind}: {sent}");
         let msg_id = sent["assistantMessage"]["messageId"]
             .as_str()
             .expect("msg id")
             .to_string();
-        let (phase, _, reason, _) = wait_for_assistant_terminal(&srv.db(), &msg_id).await;
-        assert_eq!(phase, "failed");
-        assert_eq!(reason.as_deref(), Some(expected_code));
-        assert_eq!(fake.hits(), 1);
-        assert!(!fake.recorded().is_empty());
+        let (phase, ..) = wait_for_assistant_terminal(&srv.db(), &msg_id).await;
+        assert_eq!(phase, "done", "{kind}");
         srv.shutdown();
     }
 }
@@ -2427,7 +2763,7 @@ async fn direct_api_binding_policy_snapshot_and_execution_agree_on_pricing() {
         .send(
             "POST",
             &format!("/api/bots/{bot_id}/messages"),
-            Some(&json!({ "content": "should fail pricing", "effort": "low", "clientMessageId": "cm-pa-exec" })),
+            Some(&json!({ "content": "should fail pricing", "clientMessageId": "cm-pa-exec" })),
         )
         .await;
     assert_eq!(st, StatusCode::CREATED, "{sent}");

@@ -85,6 +85,9 @@ type WorkbenchApi = Pick<
   | "remoteImageUrl"
   | "listProviderBindings"
   | "upsertProviderBinding"
+  | "previewProviderBinding"
+  | "previewBotBinding"
+  | "switchBotBinding"
   | "listBotRouteSteps"
   | "setBotRouteSteps"
 >;
@@ -368,6 +371,9 @@ export function workbenchApi(world: MockWorld): WorkbenchApi {
       providerBindings.set(bindingId, stored);
       return delay(stored, 40);
     },
+    previewProviderBinding: () => delay([], 40),
+    previewBotBinding: () => delay([], 40),
+    switchBotBinding: () => delay(undefined, 40),
     listBotRouteSteps: (botId, routineKey) =>
       delay(botRouteSteps.get(routeKey(botId, routineKey)) ?? [], 40),
     async setBotRouteSteps(botId, body) {
