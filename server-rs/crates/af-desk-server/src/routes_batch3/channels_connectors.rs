@@ -21,7 +21,7 @@ use crate::routes_batch3::connectors_runtime::{
     delete_connector_secrets, drop_values_sent_outside_secrets, forget_remembered_secrets,
     hydrate_connector_status, merge_connector_secrets, oauth_configured_providers,
     requested_persistence_mode, require_connector_gate_open, resave_connector_secrets,
-    resolve_vault, restore_remembered_secrets, store_connector_secrets,
+    resolve_vault, restore_remembered_secrets,
 };
 use crate::routes_wave0::json_response_opts;
 use crate::vault::{PersistenceMode, ServerVault};
@@ -1205,6 +1205,7 @@ async fn upsert_connector_with_vault(
     }
 
     let vault = resolve_vault(ctx);
+    let _ = vault.check_vault_file();
     let had_prior_secret = connectors_runtime::load_connector_secrets(&vault, &resolved_id);
     let was_remembered = connector_is_remembered(&vault, &resolved_id);
     let lookup_id = resolved_id.clone();
@@ -1231,8 +1232,8 @@ async fn upsert_connector_with_vault(
         PersistenceMode::MemoryOnly
     });
     let mut vault_warning = None;
+    let mut secret_undo = None;
     let mut saved = had_prior_secret
-        .clone()
         .filter(|_| same_connector)
         .unwrap_or_default();
     let replaced_outside = drop_values_sent_outside_secrets(&mut saved, &body);
@@ -1257,6 +1258,7 @@ async fn upsert_connector_with_vault(
             match resave_connector_secrets(&vault, &resolved_id, &kept, persistence_mode) {
                 Ok(meta) => {
                     vault_warning = meta.warning;
+                    secret_undo = Some(meta.undo);
                     (
                         Some(meta.vault_ref),
                         Some(meta.fingerprint),
@@ -1305,21 +1307,8 @@ async fn upsert_connector_with_vault(
             ))
         }
         Err(err) => {
-            if vault_ref.is_some() {
-                if let Some(prev) = had_prior_secret.map(Value::Object) {
-                    let _ = if was_remembered {
-                        resave_connector_secrets(&vault, &resolved_id, &prev, persistence_mode)
-                    } else {
-                        store_connector_secrets(
-                            &vault,
-                            &resolved_id,
-                            &prev,
-                            PersistenceMode::MemoryOnly,
-                        )
-                    };
-                } else {
-                    delete_connector_secrets(&vault, &resolved_id);
-                }
+            if let Some(undo) = secret_undo {
+                vault.undo_write(undo);
             }
             restore_remembered_secrets(&vault, forgotten);
             db_error_response(err, &b1)
