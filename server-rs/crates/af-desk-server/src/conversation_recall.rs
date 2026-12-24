@@ -6,6 +6,7 @@ use af_desk_db::conversation_recall::{
     ResolvedOneShotQuote, canonicalize_quote_refs, check_client_message_idempotency,
     parse_and_validate_quote_refs,
 };
+use af_desk_db::material_refs::MATERIAL_REF_KEY;
 use af_desk_db::{DbError, DeskDb, SessionRecord};
 use bytes::Bytes;
 use http::StatusCode;
@@ -215,7 +216,12 @@ pub async fn handle_owner_transcript_search(
             req.cursor,
             |project_id| {
                 !scope.is_restricted()
-                    || scope.allows_requested(requested_project.as_deref(), project_id, &aliases)
+                    || (scope.allows(project_id, &aliases)
+                        && scope.allows_requested(
+                            requested_project.as_deref(),
+                            project_id,
+                            &aliases,
+                        ))
             },
         )?;
         for hit in &mut resp.hits {
@@ -284,7 +290,7 @@ pub async fn handle_list_recall_audit(ctx: &Batch1Context<'_>) -> Response<Full<
     };
     let actor = ctx.actor.to_string();
     let res = run_db(ctx.db, move |db| {
-        db.list_recall_audit_in_projects(scope.allowed_in(db)?.as_deref(), limit)
+        db.list_recall_audit_in_projects(scope.owned_in(db)?.as_deref(), limit)
             .map(|rows| crate::approved_recall::visible_recall_audit_rows(db, &actor, &scope, rows))
     })
     .await;
@@ -511,6 +517,9 @@ fn idempotency_check_payload(canonical_refs: &[QuoteRef], body: &Value) -> Value
     let mut payload = json!({ "quoteRefs": canonical_refs });
     if let Some(excludes) = body.get("excludeMemoryIds") {
         payload["excludeMemoryIds"] = excludes.clone();
+    }
+    if let Some(material) = body.get(MATERIAL_REF_KEY) {
+        payload[MATERIAL_REF_KEY] = material.clone();
     }
     payload
 }
@@ -850,7 +859,7 @@ pub async fn maybe_reject_room_quote_promotion(
     ))
 }
 
-fn escape_xml_text(raw: &str) -> String {
+pub(crate) fn escape_xml_text(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for ch in raw.chars() {
         match ch {
@@ -863,7 +872,7 @@ fn escape_xml_text(raw: &str) -> String {
     out
 }
 
-fn escape_xml_attr(raw: &str) -> String {
+pub(crate) fn escape_xml_attr(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for ch in raw.chars() {
         match ch {

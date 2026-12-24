@@ -1063,6 +1063,7 @@ pub fn is_cds_denied_path(method: &Method, path: &str, scope: &str) -> bool {
         || matches_path_prefix(path, "/api/bots/backups")
         || matches_path_prefix(path, "/api/studios/backup")
         || matches_path_prefix(path, "/api/lsp")
+        || matches_path_prefix(path, "/api/updates/deployment")
         || is_provider_update_path(path)
     {
         return true;
@@ -1080,6 +1081,7 @@ pub fn is_cds_denied_path(method: &Method, path: &str, scope: &str) -> bool {
         return true;
     }
     if !is_read
+        && !crate::phone_send::phone_may_send(method, path, scope)
         && (matches_path_prefix(path, "/api/connectors")
             || matches_path_prefix(path, "/api/channels/connectors")
             || matches_path_prefix(path, "/api/channels/tickets")
@@ -2083,7 +2085,6 @@ mod cds_denied_path_tests {
                 (Method::POST, "/api/connectors/gmail-1/oauth/start"),
                 (Method::POST, "/api/connectors/gmail-1/oauth/complete"),
                 (Method::POST, "/api/connectors/slack-1/send-request"),
-                (Method::POST, "/api/connectors/slack-1/send-execute"),
                 (Method::PUT, "/api/connectors/bots/bot-1/bindings/slack-1"),
                 (
                     Method::DELETE,
@@ -2105,7 +2106,20 @@ mod cds_denied_path_tests {
                 );
             }
         }
+        assert!(is_cds_denied_path(
+            &Method::POST,
+            "/api/connectors/slack-1/send-execute",
+            "mobile:readonly"
+        ));
+        for method in [Method::PUT, Method::DELETE, Method::PATCH] {
+            assert!(is_cds_denied_path(
+                &method,
+                "/api/connectors/slack-1/send-execute",
+                "mobile:standard"
+            ));
+        }
         for (method, path) in [
+            (Method::POST, "/api/connectors/slack-1/send-execute"),
             (Method::GET, "/api/channels/tickets"),
             (Method::GET, "/api/channels/ingress"),
             (Method::GET, "/api/channels/status"),
@@ -2186,6 +2200,26 @@ mod cds_denied_path_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn server_deployment_is_denied_to_mobile_and_qa_node_but_other_update_reads_stay() {
+        for method in [Method::GET, Method::HEAD] {
+            for scope in ["mobile:standard", "mobile:readonly", "qa:node"] {
+                assert!(is_cds_denied_path(
+                    &method,
+                    "/api/updates/deployment",
+                    scope
+                ));
+            }
+            for scope in ["mobile:standard", "mobile:readonly"] {
+                assert!(!is_cds_denied_path(&method, "/api/updates", scope));
+            }
+        }
+        assert!(!is_ssh_attach_denied_path(
+            &Method::GET,
+            "/api/updates/deployment"
+        ));
     }
 
     #[test]

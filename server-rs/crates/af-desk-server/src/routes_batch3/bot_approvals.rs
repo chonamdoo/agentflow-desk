@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 
 use crate::auth::try_decode_uri_component;
 use crate::event_hub::sync_db_events_and_notify;
+use crate::features::read_api::registry::Registry;
 use crate::routes_batch1::{db_error_response, parse_query_map, run_db};
 use crate::routes_batch3::Batch3Context;
 use crate::routes_wave0::json_response_opts;
@@ -413,28 +414,25 @@ async fn handle_session_runtime_respond(
             "This session is not permitted to respond to session requests",
         );
     }
-    let allowed_projects: Option<Vec<String>> =
-        if let Some(bearer) = ctx.bearer_token.filter(|tok| tok.starts_with("cds_")) {
-            let Some(verified) = ctx.b2.verify_cds_token(bearer) else {
-                return ctx.err(
-                    StatusCode::UNAUTHORIZED,
-                    "unauthorized",
-                    "Missing or invalid token",
-                );
-            };
-            if verified.scope == crate::routes_batch2::SCOPE_QA_NODE
-                || verified.scope == crate::routes_batch2::SCOPE_MOBILE_READONLY
-            {
-                return ctx.err(
-                    StatusCode::FORBIDDEN,
-                    "forbidden",
-                    "This session is not permitted to respond to session requests",
-                );
-            }
-            (!verified.allowed_project_ids.is_empty()).then_some(verified.allowed_project_ids)
-        } else {
-            None
+    if let Some(bearer) = ctx.bearer_token.filter(|tok| tok.starts_with("cds_")) {
+        let Some(verified) = ctx.b2.verify_cds_token(bearer) else {
+            return ctx.err(
+                StatusCode::UNAUTHORIZED,
+                "unauthorized",
+                "Missing or invalid token",
+            );
         };
+        if verified.scope == crate::routes_batch2::SCOPE_QA_NODE
+            || verified.scope == crate::routes_batch2::SCOPE_MOBILE_READONLY
+        {
+            return ctx.err(
+                StatusCode::FORBIDDEN,
+                "forbidden",
+                "This session is not permitted to respond to session requests",
+            );
+        }
+    }
+    let scope = crate::mobile_project_guard::request_read_scope(ctx);
     let b1 = ctx.as_batch1();
     let req_id = body
         .get("requestId")
@@ -462,13 +460,10 @@ async fn handle_session_runtime_respond(
     let sid_notify = sid.clone();
     let req_id_notify = request_id.clone();
     let res = run_db(ctx.db, move |db| {
-        if let Some(ref allowed) = allowed_projects {
+        if scope.is_restricted() {
             let session = db.get_session(&sid)?;
-            if !session
-                .project_id
-                .as_deref()
-                .is_some_and(|pid| allowed.iter().any(|a| a == pid))
-            {
+            let aliases = Registry::aliases(db)?;
+            if !scope.allows_or_projectless(session.project_id.as_deref(), &aliases) {
                 return Err(DbError::Forbidden {
                     code: "project_forbidden",
                     message: "This session is not permitted to access this project.".to_string(),

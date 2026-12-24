@@ -32,11 +32,12 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
             let mut computed = computed;
             if scope.is_restricted() {
                 computed.retain(|item| {
-                    scope.allows_requested(
-                        project_id.as_deref(),
-                        item.project_id.as_deref(),
-                        &registry,
-                    )
+                    item.project_id.is_some()
+                        && scope.allows_requested(
+                            project_id.as_deref(),
+                            item.project_id.as_deref(),
+                            &registry,
+                        )
                 });
             }
             let db_project_filter = if scope.is_restricted() {
@@ -147,7 +148,9 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
         let res = run_db(ctx.db, move |db| {
             let aliases = Registry::aliases(db)?;
             let mut item = db.get_inbox_item(&item_id)?;
-            if scope.is_restricted() && !scope.allows(item.project_id.as_deref(), &aliases) {
+            if scope.is_restricted()
+                && !crate::mobile_project_scope::inbox_item_in_scope(db, &aliases, &scope, &item)?
+            {
                 return Err(af_desk_db::DbError::NotFound {
                     code: "inbox_not_found",
                     message: format!("No inbox item {item_id}"),

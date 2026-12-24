@@ -99,12 +99,9 @@ pub async fn serve_workbench_browser_ws(
     let sid_check = session_id.clone();
     let scope_check = project_scope.clone();
     let allowed = run_db(&db, move |d| {
-        let session = d.get_session(&sid_check)?;
-        if !scope_check.is_restricted() {
-            return Ok(true);
-        }
+        d.get_session(&sid_check)?;
         let aliases = crate::features::read_api::registry::Registry::aliases(d)?;
-        Ok(scope_check.allows(session.project_id.as_deref(), &aliases))
+        crate::mobile_project_scope::session_in_scope(d, &aliases, &scope_check, &sid_check)
     })
     .await
     .unwrap_or(false);

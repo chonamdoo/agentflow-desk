@@ -10,6 +10,7 @@ import {
 import { join } from "node:path";
 import { expect, type Page, test } from "@playwright/test";
 
+import { requestedAfWrites } from "./support/af-calls";
 import { type E2eServer, startE2eServer } from "./support/server";
 
 let server: E2eServer;
@@ -248,7 +249,7 @@ test.describe("M1 C13 Web UI & Server Assembly", () => {
     await expect(runPanel).toContainText("stale-dir");
 
     const authHeaders = { authorization: `Bearer ${server.token}` };
-    const writesBeforeMissingReconcile = readAfCalls().filter((c) => c.kind === "write").length;
+    const writesBeforeMissingReconcile = requestedAfWrites(readAfCalls()).length;
     for (const invalidBody of [
       { project: "proj-c13", argv: ["--project", "proj-c13-other", "--all"] },
       { project: "proj-c13", argv: ["--project=proj-c13-other", "--all"] },
@@ -279,9 +280,7 @@ test.describe("M1 C13 Web UI & Server Assembly", () => {
         error: { code: "project_not_found" },
       });
     }
-    expect(readAfCalls().filter((c) => c.kind === "write")).toHaveLength(
-      writesBeforeMissingReconcile,
-    );
+    expect(requestedAfWrites(readAfCalls())).toHaveLength(writesBeforeMissingReconcile);
 
     const scopedAllReconcile = await page.request.post(`${server.url}/api/af/reconcile`, {
       headers: authHeaders,
@@ -690,16 +689,14 @@ test.describe("M1 C13 Web UI & Server Assembly", () => {
     await expect(approveBtn).toBeVisible();
     await expect(approveBtn).toHaveText("작업 승인하기");
 
-    const writesBeforeMismatch = readAfCalls().filter((call) => call.kind === "write").length;
+    const writesBeforeMismatch = requestedAfWrites(readAfCalls()).length;
     const [mismatchRes] = await Promise.all([
       page.waitForResponse((res) => new URL(res.url()).pathname === "/api/af/act"),
       approveBtn.click(),
     ]);
     expect(mismatchRes.status()).toBe(409);
     expect(await mismatchRes.json()).toMatchObject({ error: { code: "action_unavailable" } });
-    expect(readAfCalls().filter((call) => call.kind === "write")).toHaveLength(
-      writesBeforeMismatch,
-    );
+    expect(requestedAfWrites(readAfCalls())).toHaveLength(writesBeforeMismatch);
     await expect(inboxEntry).toBeVisible();
 
     seedE2eSnapshot(buildInboxSnapshot(server.afStateDir));
