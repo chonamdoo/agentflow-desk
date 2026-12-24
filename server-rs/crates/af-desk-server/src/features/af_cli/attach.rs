@@ -829,16 +829,7 @@ pub fn attach_contract_json(supervisor: Option<&AfAttachSupervisor>) -> Value {
     })
 }
 
-pub fn resolve_attach_project_no_comment_policy(
-    projects: &[ProjectRecord],
-    project_id: &str,
-    project_path: Option<&str>,
-) -> bool {
-    find_attach_project(projects, project_id, project_path)
-        .is_some_and(|proj| proj.no_comment_policy)
-}
-
-fn find_attach_project<'a>(
+pub fn find_attach_project<'a>(
     projects: &'a [ProjectRecord],
     project_id: &str,
     project_path: Option<&str>,

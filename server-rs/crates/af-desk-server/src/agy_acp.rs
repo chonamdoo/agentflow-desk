@@ -6642,11 +6642,18 @@ done
         .await;
         assert_eq!(std::fs::read_to_string(&log).expect("ci log"), "true");
 
+        let turn_inputs = crate::providers::agy_sandbox_profile::AgyPmSandboxTurnInputs {
+            denied_home_dirs: crate::providers::private_home_dirs_of_other_providers(
+                SupportedProvider::Agy,
+            )
+            .collect(),
+            ..Default::default()
+        };
         let (wrapped, _session) =
             crate::providers::agy_sandbox_profile::prepare_agy_pm_sandbox_command(
                 cli.command_from_spec(&spec),
                 &dir,
-                None,
+                Some(&turn_inputs),
                 None,
                 None,
                 crate::providers::agy_sandbox_profile::AgyPmSandboxSupport::Supported,

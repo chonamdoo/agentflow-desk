@@ -2474,15 +2474,16 @@ async fn attach_worker_gets_ci_only_while_the_board_project_keeps_it_on() {
         &script,
     )
     .await;
-    let repo = fx.create_git_repo("ci-repo");
+    let board_path = fx.af.state.display().to_string();
     let (status, body) = fx
         .request(
             Method::POST,
             "/api/projects",
-            json!({ "id": "fake", "name": "Board Repo", "path": repo.display().to_string() }),
+            json!({ "id": "fake", "name": "Board Repo", "path": board_path }),
         )
         .await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["project"]["id"], "fake", "{body}");
 
     let owner = std::env::var("CI").ok();
     let cases = [
