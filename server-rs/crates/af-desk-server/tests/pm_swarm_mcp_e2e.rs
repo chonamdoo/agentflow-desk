@@ -309,8 +309,7 @@ esac
 }
 
 fn write_exec(path: &Path, body: &str) {
-    fs::write(path, body).expect("write executable");
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod executable");
+    af_desk_db::test_support::write_fake_script(path, body).expect("write executable");
 }
 
 fn python3_path() -> String {
@@ -634,23 +633,20 @@ impl Fx {
 
     fn install_fakes(&self) {
         let logs = self.sub("logs");
-        write_exec(
-            &self.sub("bin").join("claude"),
-            &RECORDING_PROVIDER
-                .replace("__PY__", &python3_path())
-                .replace("__LOG__", &logs.display().to_string()),
-        );
-        fs::copy(
-            self.sub("bin").join("claude"),
-            self.sub("bin").join("codex"),
-        )
-        .unwrap();
-        write_exec(
-            &self.sub("bin").join("agy"),
-            &RECORDING_PROVIDER
+        let provider = RECORDING_PROVIDER
+            .replace("__PY__", &python3_path())
+            .replace("__LOG__", &logs.display().to_string());
+        write_exec(&self.sub("bin").join("claude"), &provider);
+        write_exec(&self.sub("bin").join("codex"), &provider);
+        let agy = self.sub("bin").join("agy");
+        fs::write(
+            &agy,
+            RECORDING_PROVIDER
                 .replace("__PY__", "/usr/bin/python3")
                 .replace("__LOG__", &logs.display().to_string()),
-        );
+        )
+        .expect("write sandboxed agy");
+        fs::set_permissions(&agy, fs::Permissions::from_mode(0o755)).expect("chmod sandboxed agy");
         let af_bin = self.sub("fake-af.sh");
         write_exec(&af_bin, &fake_af_script(&self.root));
         fs::write(

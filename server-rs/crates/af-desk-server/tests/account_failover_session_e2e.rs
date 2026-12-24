@@ -34,8 +34,7 @@ impl Drop for ChildFixture {
 }
 
 fn write_exec(path: &Path, body: &str) {
-    fs::write(path, body).unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    af_desk_db::test_support::write_fake_script(path, body).expect("write executable");
 }
 
 fn snapshot_tree(root: &Path) -> BTreeMap<String, Vec<u8>> {

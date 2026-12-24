@@ -6,8 +6,6 @@ mod child_server;
 mod prebuilt_bin;
 
 use std::fs;
-#[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -77,9 +75,7 @@ fn qa_node_bin() -> PathBuf {
 }
 
 fn write_executable(path: &Path, body: &str) {
-    fs::write(path, body).expect("write executable");
-    #[cfg(unix)]
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod executable");
+    af_desk_db::test_support::write_fake_script(path, body).expect("write executable");
 }
 
 struct NodeHost {

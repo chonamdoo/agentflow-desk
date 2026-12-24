@@ -142,8 +142,7 @@ impl FakeAf {
     fn install(dir: &Path) -> Self {
         fs::create_dir_all(dir).expect("create fake af dir");
         let bin = dir.join("af");
-        fs::write(&bin, FAKE_AF_SOURCE).expect("write fake af");
-        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).expect("chmod fake af");
+        af_desk_db::test_support::write_fake_script(&bin, FAKE_AF_SOURCE).expect("write fake af");
         let state = dir.join("fake-af-state");
         fs::create_dir_all(state.join("runs")).expect("create fake af state");
         Self { bin, state }
@@ -1431,8 +1430,8 @@ fn invoker_fake_af_call_records_stay_whole_under_concurrency() {
 fn install_fake_provider(dir: &Path, name: &str, body: &str) -> PathBuf {
     fs::create_dir_all(dir).expect("create fake provider dir");
     let path = dir.join(name);
-    fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("write fake provider");
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod fake provider");
+    af_desk_db::test_support::write_fake_script(&path, &format!("#!/bin/sh\n{body}\n"))
+        .expect("write fake provider");
     path
 }
 
