@@ -139,7 +139,8 @@ describe("M3 C22 UI: 3-tier tree, per-project INBOX badges, global hold, and unr
       withRouter: true,
     });
 
-    expect(await screen.findByTestId("sidebar-home")).toBeTruthy();
+    expect(await screen.findByTestId("sidebar-inbox")).toBeTruthy();
+    expect(screen.queryByRole("link", { name: /^(Home|홈)$/ })).toBeNull();
     expect((await screen.findByTestId("sidebar-inbox-total-badge")).textContent).toBe("1");
 
     const projects = screen.getByTestId("sidebar-projects");

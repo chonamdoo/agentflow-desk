@@ -1,5 +1,6 @@
 #![deny(clippy::wildcard_enum_match_arm)]
 
+pub(crate) mod acp_todos;
 pub mod agy;
 pub mod agy_model_discovery;
 pub mod agy_sandbox_profile;
@@ -27,6 +28,7 @@ use af_protocol::providers::{LimitScope, ProviderId, UsageTokenOverlap};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::agent_instructions::RepoInstructionFiles;
 use crate::agy_acp::{AGY_ACP_ARGS, AcpTurnPlan};
 use crate::agy_routing::RoutingToolset;
 use crate::chat_attachments::SavedChatAttachment;
@@ -835,6 +837,7 @@ impl ProviderDescriptor {
                     .copied(),
             )
             .chain(self.account_env.api_key.always_clear_vars.iter().copied())
+            .filter(|key| !key.is_empty())
     }
 
     /// Converts this static descriptor and live enabled flag into the `/api/snapshot` wire DTO.
@@ -1029,6 +1032,8 @@ pub struct InstructionPolicy {
     pub channel: InstructionChannel,
     pub handoff_on_resume: bool,
     pub reports_compaction: bool,
+    pub session_self_read_root_files: &'static [&'static str],
+    pub bot_self_read_root_files: &'static [&'static str],
 }
 
 /// What Desk last delivered as the response style for a resumed conversation.
@@ -2038,7 +2043,7 @@ impl EffectiveInstructions {
             data_dir,
             project_dir,
             None,
-            outside_checkout,
+            &RepoInstructionFiles::outside_checkout(outside_checkout),
             include_response_style,
         )
     }
@@ -2047,14 +2052,14 @@ impl EffectiveInstructions {
         data_dir: &Path,
         project_dir: Option<&Path>,
         project_id: Option<&str>,
-        outside_checkout: bool,
+        repo_instruction_files: &RepoInstructionFiles,
         include_response_style: bool,
     ) -> Self {
         let loaded = crate::agent_instructions::load_effective_instructions_structured_for_bot(
             data_dir,
             project_dir,
             project_id,
-            outside_checkout,
+            repo_instruction_files,
             include_response_style,
         );
         Self {
@@ -2067,7 +2072,7 @@ impl EffectiveInstructions {
         data_dir: &Path,
         project_dir: Option<&Path>,
         no_comment_policy: bool,
-        outside_checkout: bool,
+        repo_instruction_files: &RepoInstructionFiles,
         role: &str,
         project_id: Option<&str>,
     ) -> Self {
@@ -2075,7 +2080,7 @@ impl EffectiveInstructions {
             data_dir,
             project_dir,
             no_comment_policy,
-            outside_checkout,
+            repo_instruction_files,
             role,
             project_id,
         );
@@ -2583,6 +2588,7 @@ pub struct TurnRequest<'a> {
 /// Concrete arguments and environment overrides for spawning a provider child process.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcessSpec {
+    pub input: Option<String>,
     pub args: Vec<String>,
     pub env: BTreeMap<String, String>,
     pub env_remove: Vec<String>,
@@ -2754,6 +2760,9 @@ impl SupportedProvider {
 pub(crate) mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    mod chat_text;
+
     pub(crate) static SYNTHETIC_DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
         id: "synthetic",
         aliases: &[],
@@ -2820,11 +2829,13 @@ pub(crate) mod tests {
                 descriptor.id
             );
             let env_vars: Vec<&str> = descriptor.credential_env_vars().collect();
-            assert!(
+            assert_eq!(
                 env_vars.contains(&descriptor.account_env.api_key.api_key_var),
+                !is_local,
                 "{}",
                 descriptor.id
             );
+            assert!(!env_vars.contains(&""), "{}", descriptor.id);
             for key in descriptor.account_env.isolated_only_subscription_removals {
                 assert!(env_vars.contains(key), "{} {key}", descriptor.id);
             }
@@ -2972,15 +2983,25 @@ pub(crate) mod tests {
                 descriptor.models.visual_decision
             );
 
-            for model in ["opus", "sonnet", "claude-opus-4-6", "gpt-5.4", "never-seen"] {
-                let window = crate::account_failover::model_window_id_for(provider.id(), model);
-                let scope = window.and_then(|id| descriptor.limit_scope.model_scope(id));
-                assert_eq!(
-                    window.is_some(),
-                    scope.is_some_and(|scope| model.contains(scope)),
-                    "{} {model}",
-                    provider.id()
-                );
+            for model in [
+                "opus",
+                "sonnet",
+                "claude-haiku-5-5",
+                "gpt-5.4",
+                "never-seen",
+            ] {
+                for window in ["weekly-opus", "seven_day_haiku", "5h", "model:never-seen"] {
+                    let scope = window
+                        .strip_prefix("model:")
+                        .filter(|_| descriptor.limit_scope != LimitScope::Account)
+                        .or_else(|| descriptor.limit_scope.model_scope(window));
+                    assert_eq!(
+                        af_protocol::providers::window_covers_model(provider.id(), window, model),
+                        scope.is_some_and(|scope| model.contains(scope)),
+                        "{} {window} {model}",
+                        provider.id()
+                    );
+                }
                 assert_eq!(
                     af_desk_db::resolve_known_model_context_window(provider.id(), Some(model)),
                     af_protocol::providers::model_traits(model).context_window,
@@ -2990,7 +3011,10 @@ pub(crate) mod tests {
             }
             for window in ["weekly", "5h", "weekly-opus", "weekly-sonnet"] {
                 if descriptor.limit_scope.model_scope(window).is_some() {
-                    assert!(!crate::account_failover::is_account_wide_window_id(window));
+                    assert!(!crate::account_failover::is_account_wide_window_id(
+                        provider.id(),
+                        window
+                    ));
                 }
             }
             for model in ["gemini-4-neon", "claude-opus-4-6", "never-seen"] {
@@ -3312,6 +3336,8 @@ pub(crate) mod tests {
             channel: InstructionChannel::FirstTurnPrompt,
             handoff_on_resume: false,
             reports_compaction: true,
+            session_self_read_root_files: &[],
+            bot_self_read_root_files: &[],
         };
         for (index, (delivered, current_sha256, compacted)) in states.into_iter().enumerate() {
             let got = reporting.response_style_delivery(ResponseStyleTurnInput {
