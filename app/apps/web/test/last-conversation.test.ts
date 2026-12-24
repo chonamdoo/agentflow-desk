@@ -101,6 +101,16 @@ describe("the last conversation", () => {
     expect(visit({ pathname: "/inbox" })).toBe(last);
   });
 
+  it("still remembers an automation's conversation that was opened by hand", () => {
+    expect(
+      visitedConversation({
+        pathname: "/sessions/b-auto",
+        session: session("b-auto", "b", 1, { role: "worker" }),
+        last: { projectId: "a", sessionId: "a1" },
+      }),
+    ).toEqual({ projectId: "b", sessionId: "b-auto" });
+  });
+
   it("neither remembers nor reopens a split work task's conversation", () => {
     const task = session("a-task", "a", 55, {
       role: "worker",
