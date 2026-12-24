@@ -53,33 +53,6 @@ function kindTone(kind: string): DsStatusTone {
   }
 }
 
-function kindLabel(kind: string): string {
-  switch (kind) {
-    case "approval":
-      return "승인 요청";
-    case "question":
-      return "질문 / 결정";
-    case "spec_approval":
-      return "규격 승인";
-    case "run_failed":
-      return "실행 실패";
-    case "pr_review":
-      return "PR 준비됨";
-    case "cleanup_failed":
-      return "정리 실패";
-    case "setup_change":
-      return "설정 변경";
-    case "attach_failed":
-      return "세션 연결 실패";
-    case "attach_stalled":
-      return "워커 연결 멈춤";
-    case "conflict":
-      return "파일 충돌";
-    default:
-      return kind;
-  }
-}
-
 export function AfInboxCard({ item }: { item: InboxItem }) {
   const client = useClient();
   const queryClient = useQueryClient();
@@ -184,17 +157,20 @@ export function AfInboxCard({ item }: { item: InboxItem }) {
 
   const known = isKnownInboxItemKind(item.kind);
   const tone = known ? kindTone(item.kind) : "idle";
+  const kindName = isKnownInboxItemKind(item.kind)
+    ? t(`inbox.kindName.${item.kind}`)
+    : t("inbox.badgeNotice");
   const summaryItems: KeyValueItem[] = [
     {
       key: "kind",
-      label: "Kind",
-      value: known ? <span className="mono">{item.kind}</span> : t("inbox.badgeNotice"),
+      label: t("inbox.afKind"),
+      value: kindName,
     },
     ...(op
       ? [
           {
             key: "op",
-            label: "Action",
+            label: t("inbox.afAction"),
             value: (
               <span className="mono">
                 {op}
@@ -208,16 +184,22 @@ export function AfInboxCard({ item }: { item: InboxItem }) {
       ? [
           {
             key: "grade",
-            label: "Scope",
-            value: <span className="mono">Grade {projectGrade}</span>,
+            label: t("inbox.afScope"),
+            value: <span className="mono">{t("inbox.afScopeGrade", { grade: projectGrade })}</span>,
           },
         ]
       : []),
     ...(runSummary
-      ? [{ key: "run", label: "Run", value: <span className="mono">{runSummary}</span> }]
+      ? [{ key: "run", label: t("inbox.afRun"), value: <span className="mono">{runSummary}</span> }]
       : []),
     ...(cardSummary
-      ? [{ key: "card", label: "Card", value: <span className="mono">{cardSummary}</span> }]
+      ? [
+          {
+            key: "card",
+            label: t("inbox.afCard"),
+            value: <span className="mono">{cardSummary}</span>,
+          },
+        ]
       : []),
   ];
 
@@ -238,7 +220,7 @@ export function AfInboxCard({ item }: { item: InboxItem }) {
       }
     >
       <div className="flex flex-wrap items-center gap-2">
-        <Badge tone={tone}>{known ? kindLabel(item.kind) : t("inbox.badgeNotice")}</Badge>
+        <Badge tone={tone}>{kindName}</Badge>
         <h3 className="min-w-0 flex-1 text-sm font-semibold text-[var(--fg,var(--foreground))]">
           {item.title}
         </h3>
@@ -272,7 +254,7 @@ export function AfInboxCard({ item }: { item: InboxItem }) {
 
       {item.body && (
         <div className="bot-prose" data-slot="bot-prose" data-authority="untrusted-bot-text">
-          <span className="bh">Bot text (reference only · not verified input)</span>
+          <span className="bh">{t("inbox.afBotText")}</span>
           <p className="m-0 whitespace-pre-wrap break-words">{item.body}</p>
         </div>
       )}

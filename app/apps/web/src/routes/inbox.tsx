@@ -273,8 +273,8 @@ function InboxInspector({
           { key: "created", label: t("inbox.kvOpened"), value: ago(item.createdAt, lang) },
           ...(spec.known
             ? [
-                { key: "opens", label: t("inbox.kvOpensOn"), value: spec.opensOn },
-                { key: "resolves", label: t("inbox.kvResolvesVia"), value: spec.resolvesVia },
+                { key: "opens", label: t("inbox.kvOpensOn"), value: t(spec.opensOn) },
+                { key: "resolves", label: t("inbox.kvResolvesVia"), value: t(spec.resolvesVia) },
               ]
             : []),
           ...(op
