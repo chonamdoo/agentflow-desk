@@ -170,6 +170,15 @@ export function DiffPanel({ sessionId }: { sessionId: string }) {
   const commentPolicyError =
     data?.commentPolicyError ??
     (commentPolicyBoundary.status === "error" ? commentPolicyBoundary.error : undefined);
+  const removedByRestore = useMemo(() => {
+    const first = new Map<string, DiffFile["change"]>();
+    for (const f of files) if (!first.has(f.path)) first.set(f.path, f.change);
+    return new Set(
+      [...first].flatMap(([path, change]) =>
+        change === "add" || change === "rename" ? [path] : [],
+      ),
+    );
+  }, [files]);
   const add = files.reduce((n, f) => n + f.additions, 0);
   const del = files.reduce((n, f) => n + f.deletions, 0);
   // A comparison says why it couldn't run (e.g. the other session has no checkpoints yet).
@@ -406,6 +415,7 @@ export function DiffPanel({ sessionId }: { sessionId: string }) {
                 ranges={anchors.ranges}
                 options={{ theme, split, wrap }}
                 commentable={!comparing}
+                removedByRestore={removedByRestore.has(f.path)}
                 onRestore={canRestore ? () => restore.mutate([f.path]) : undefined}
               />
             ))}
@@ -431,6 +441,7 @@ function FilePatch({
   ranges,
   options,
   commentable,
+  removedByRestore,
   onRestore,
 }: {
   sessionId: string;
@@ -443,6 +454,7 @@ function FilePatch({
   options: { theme: "dark" | "light"; split: boolean; wrap: boolean };
   /** Whether lines can be picked and commented on (not in a comparison). */
   commentable: boolean;
+  removedByRestore: boolean;
   onRestore?: () => void;
 }) {
   const card = useCommentButtonLabels();
@@ -498,8 +510,8 @@ function FilePatch({
                 <AlertDialogTitle>{t("diff.restoreFileTitle")}</AlertDialogTitle>
                 <AlertDialogDescription className="break-all">
                   {file.path}
-                  {file.change === "add" && (
-                    <span className="block">{t("diff.restoreFileRemovesAdded")}</span>
+                  {removedByRestore && (
+                    <span className="block">{t("diff.restoreFileRemoves")}</span>
                   )}
                 </AlertDialogDescription>
               </AlertDialogHeader>

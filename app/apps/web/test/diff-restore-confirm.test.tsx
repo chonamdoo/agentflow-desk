@@ -21,11 +21,13 @@ const file = (path: string, change: DiffFile["change"]): DiffFile => ({
   patch: `diff --git a/${path} b/${path}\n@@ -1,1 +1,2 @@\n+line\n`,
 });
 
-const files = [file("src/kept.ts", "modify"), file("src/new.ts", "add")];
+const recorded = [file("src/kept.ts", "modify"), file("src/new.ts", "add")];
+let files = recorded;
 
-const sessions = ["s-one", "s-two"].map(
-  (id) => ({ id, role: "agent", status: "idle", provider: "claude", title: id }) as Session,
-);
+const sessions = [
+  ["s-one", "claude"],
+  ["s-two", "unknown-local-llm"],
+].map(([id, provider]) => ({ id, role: "agent", status: "idle", provider, title: id }) as Session);
 
 function TwoSessions() {
   const [id, setId] = useState("s-two");
@@ -68,6 +70,7 @@ const restoreButton = (path: string) =>
   screen.findByRole("button", { name: `Restore ${path}`, hidden: true });
 
 beforeEach(() => {
+  files = recorded;
   useLocaleStore.getState().setLanguage("ko");
 });
 
@@ -81,7 +84,7 @@ describe("restoring one file from the diff", () => {
 
     fireEvent.click(await restoreButton("src/kept.ts"));
     const first = await screen.findByRole("alertdialog", { name: "파일을 되돌릴까요?" });
-    expect(within(first).queryByText("새로 만든 파일이라 지워져요.")).toBeNull();
+    expect(within(first).queryByText("되돌리면 이 파일이 지워져요.")).toBeNull();
     fireEvent.click(within(first).getByRole("button", { name: "취소" }));
     await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
     expect(restoreFiles).not.toHaveBeenCalled();
@@ -93,11 +96,27 @@ describe("restoring one file from the diff", () => {
     expect(restoreFiles).toHaveBeenCalledWith("s-two", { index: 0, paths: ["src/kept.ts"] });
   });
 
-  it("says a new file is deleted", async () => {
+  it.each([
+    ["a new file", "add"],
+    ["a renamed file", "rename"],
+  ] as const)("says restoring deletes %s", async (_name, change) => {
+    files = [file("src/gone.ts", change)];
     renderPanel();
-    fireEvent.click(await restoreButton("src/new.ts"));
+    fireEvent.click(await restoreButton("src/gone.ts"));
     const dialog = await screen.findByRole("alertdialog");
-    expect(within(dialog).getByText("새로 만든 파일이라 지워져요.")).toBeTruthy();
+    expect(within(dialog).getByText("되돌리면 이 파일이 지워져요.")).toBeTruthy();
+  });
+
+  it("says restoring deletes a new file on the card of a later edit too", async () => {
+    files = [file("src/new.ts", "add"), file("src/new.ts", "modify")];
+    renderPanel();
+    await waitFor(() =>
+      expect(screen.getAllByRole("button", { name: "Restore src/new.ts" })).toHaveLength(2),
+    );
+    const [, later] = screen.getAllByRole("button", { name: "Restore src/new.ts" });
+    fireEvent.click(later as HTMLElement);
+    const dialog = await screen.findByRole("alertdialog");
+    expect(within(dialog).getByText("되돌리면 이 파일이 지워져요.")).toBeTruthy();
   });
 
   it("drops the question when the panel moves to another session", async () => {

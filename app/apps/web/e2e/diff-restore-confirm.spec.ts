@@ -3,11 +3,36 @@ import { join } from "node:path";
 import { expect, test } from "@playwright/test";
 import { startE2eServer } from "./support/server";
 
+const CHANGES = [
+  { path: "README.md", kind: "update", diff: "@@ -3 +3,2 @@\n tests.\n+Applications close.\n" },
+  { path: "notes.txt", kind: "add", diff: "@@ -0,0 +1 @@\n+Call the venue.\n" },
+];
+
+function recordingProvider(base: string, env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const script = join(base, "provider.mjs");
+  const events = [
+    { type: "thread.started", thread_id: "restore-confirm" },
+    {
+      type: "item.completed",
+      item: { id: "f1", type: "file_change", status: "completed", changes: CHANGES },
+    },
+    { type: "item.completed", item: { id: "m1", type: "agent_message", text: "Edited." } },
+    { type: "turn.completed", usage: { input_tokens: 1, output_tokens: 1 } },
+  ];
+  writeFileSync(
+    script,
+    `for (const event of ${JSON.stringify(events)}) console.log(JSON.stringify(event));\n`,
+  );
+  const bin = join(base, "af-bin", "recording-provider");
+  writeFileSync(bin, `#!/bin/sh\nexec '${process.execPath}' '${script}' "$@"\n`, { mode: 0o755 });
+  return { ...env, AFDESK_TEST_PROVIDER_BIN: bin };
+}
+
 test("Restore file asks first, keeps the file on No and restores only that file on Yes", async ({
   page,
 }) => {
   test.setTimeout(90_000);
-  const server = await startE2eServer({ legacyFixture: true });
+  const server = await startE2eServer({ env: recordingProvider });
   try {
     const call = async <T>(method: "GET" | "POST" | "PATCH", path: string, data?: object) => {
       const response = await page.request.fetch(`${server.url}/api${path}`, {
@@ -15,37 +40,45 @@ test("Restore file asks first, keeps the file on No and restores only that file 
         headers: { authorization: `Bearer ${server.token}` },
         data,
       });
-      expect(response.ok(), `${path} ${response.status()}`).toBe(true);
+      expect(response.ok(), `${method} ${path} ${response.status()} ${await response.text()}`).toBe(
+        true,
+      );
       return (await response.json()) as T;
     };
     await page.goto(server.launchUrl);
     await call("POST", "/setup/complete", {});
     await call("PATCH", "/settings", { appearance: { language: "ko" } });
     const { project } = await call<{ project: { id: string } }>("POST", "/projects", {
-      name: "Restore confirm",
-      path: server.repo,
-      defaultBranch: "main",
+      source: { type: "local", path: server.repo },
     });
     const { sessionId } = await call<{ sessionId: string }>("POST", "/sessions", {
       projectId: project.id,
-      provider: "fake",
+      provider: "codex",
+      role: "agent",
       purpose: "Restore confirm",
-      workKey: "e2e:restore-confirm",
-      input: { text: "Say hello" },
+      input: { text: "Add the closing date" },
     });
-    await page.goto(`${server.url}/sessions/${sessionId}`);
-    await expect(page.getByText("Echo: Say hello")).toBeVisible({ timeout: 30_000 });
-
-    const { sessions } = await call<{ sessions: { id: string; cwd: string }[] }>(
-      "GET",
-      "/snapshot",
-    );
-    const cwd = sessions.find((session) => session.id === sessionId)?.cwd ?? "";
+    const session = async () => {
+      const { sessions } = await call<{ sessions: { id: string; cwd: string; status: string }[] }>(
+        "GET",
+        "/snapshot",
+      );
+      return sessions.find((s) => s.id === sessionId);
+    };
+    await expect
+      .poll(
+        async () => JSON.stringify(await call<object>("GET", `/sessions/${sessionId}/snapshot`)),
+        { timeout: 30_000 },
+      )
+      .toContain("Edited.");
+    await expect.poll(async () => (await session())?.status, { timeout: 30_000 }).toBe("idle");
+    const cwd = (await session())?.cwd ?? "";
     expect(cwd).not.toBe("");
+
     const readme = join(cwd, "README.md");
     const notes = join(cwd, "notes.txt");
     const original = readFileSync(readme, "utf8");
-    appendFileSync(readme, "\nApplications close on the 20th.\n");
+    appendFileSync(readme, "Applications close.\n");
     writeFileSync(notes, "Call the venue.\n");
     const changed = readFileSync(readme, "utf8");
 
@@ -56,13 +89,11 @@ test("Restore file asks first, keeps the file on No and restores only that file 
       }
     });
 
+    await page.goto(`${server.url}/sessions/${sessionId}`);
     await page.keyboard.press("Alt+1");
     const changes = page.getByTestId("diff-panel");
     const restore = changes.getByRole("button", { name: "Restore README.md" });
-    await expect(async () => {
-      await changes.getByRole("button", { name: "Refresh diff" }).click();
-      await expect(restore).toBeAttached({ timeout: 2_000 });
-    }).toPass({ timeout: 30_000 });
+    await expect(restore).toBeAttached();
 
     const dialog = page.getByRole("alertdialog", { name: "파일을 되돌릴까요?" });
     await restore.focus();

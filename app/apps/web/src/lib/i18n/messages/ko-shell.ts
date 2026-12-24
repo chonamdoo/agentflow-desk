@@ -328,7 +328,7 @@ export const koShell: Record<keyof typeof enShell, string> = {
   "approval.decidedBy": "{actor} 처리",
   "approval.sendFailed": "승인 결정을 전송하지 못했습니다",
   "diff.restoreFileTitle": "파일을 되돌릴까요?",
-  "diff.restoreFileRemovesAdded": "새로 만든 파일이라 지워져요.",
+  "diff.restoreFileRemoves": "되돌리면 이 파일이 지워져요.",
   "diff.restoreFileConfirm": "되돌리기",
   "transcript.latest": "최신으로",
 };
