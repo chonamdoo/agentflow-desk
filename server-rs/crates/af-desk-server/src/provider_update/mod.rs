@@ -36,11 +36,11 @@ use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio::sync::oneshot;
 
+use crate::af_exec::invoke_af_with_options;
 use crate::af_exec::{
     AfCallKind, AfInvokeError, AfInvokeOptions, default_xdg_af_state_root_if_locked_from,
     invoke_af_with_env, resolve_af_executable_with_default_xdg, resolve_af_executable_with_env,
 };
-use crate::features::af_cli::cli::invoke_af_with_options;
 pub use crate::provider_update::lookup::{
     DEFAULT_LOOKUP_FAILURE_BACKOFF_BASE_MS, DEFAULT_LOOKUP_FAILURE_BACKOFF_MAX_MS,
     DEFAULT_LOOKUP_SUCCESS_TTL_MS, LatestVersionSnapshot, LookupCacheConfig, LookupCacheKey,

@@ -43,7 +43,11 @@ pub struct Batch4State {
     publish_lock: Mutex<()>,
     ws_reconcile_interval: std::sync::Mutex<Option<Duration>>,
     host_mode: std::sync::Mutex<Option<crate::routes_wave0::HostModeHandle>>,
-    setup_status_cache: std::sync::Mutex<Option<Arc<crate::setup_status::SetupStatusCache>>>,
+    setup_status_cache: std::sync::Mutex<Option<Arc<dyn ProviderLoginStatusCache>>>,
+}
+
+pub trait ProviderLoginStatusCache: Send + Sync {
+    fn invalidate_provider(&self, provider_id: &str);
 }
 
 impl Default for Batch4State {
@@ -84,10 +88,7 @@ impl Batch4State {
             .and_then(|guard| *guard)
     }
 
-    pub fn set_setup_status_cache(
-        &self,
-        cache: Option<Arc<crate::setup_status::SetupStatusCache>>,
-    ) {
+    pub fn set_setup_status_cache(&self, cache: Option<Arc<dyn ProviderLoginStatusCache>>) {
         if let Ok(mut guard) = self.setup_status_cache.lock() {
             *guard = cache;
         }

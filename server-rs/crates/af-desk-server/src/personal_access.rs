@@ -230,10 +230,17 @@ impl PersonalAssistGrant {
     }
 }
 
-pub(crate) fn is_install_owner(ctx: &crate::routes_batch2::Batch2Context<'_>) -> bool {
-    match Principal::from_session(ctx.state, ctx.ingress_mode, ctx.actor, None, None) {
+pub(crate) trait InstallOwnerContext {
+    fn personal_state(&self) -> &Arc<Batch2State>;
+    fn ingress_mode(&self) -> &crate::auth::IngressMode;
+    fn actor(&self) -> &str;
+}
+
+pub(crate) fn is_install_owner(ctx: &impl InstallOwnerContext) -> bool {
+    let state = ctx.personal_state();
+    match Principal::from_session(state, ctx.ingress_mode(), ctx.actor(), None, None) {
         Some(Principal::Local) => true,
-        Some(principal @ Principal::Attach(_)) => principal.generation(ctx.state, "").is_some(),
+        Some(principal @ Principal::Attach(_)) => principal.generation(state, "").is_some(),
         _ => false,
     }
 }

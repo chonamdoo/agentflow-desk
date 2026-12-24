@@ -1,6 +1,6 @@
 use super::*;
 use crate::orchestration::fleet_projector::{FLEET_TRIAGE_SCHEMA, TriagePageRequest};
-use crate::routes_batch3::sessions_inbox_orch::{EnvRoleWakePort, dispatch_error_pair};
+use crate::orchestration::role_wake::HomeWakePort;
 
 pub(super) const TOOLS: [&str; 2] = ["get_all_status", "message_pm"];
 pub(super) const MESSAGE_SCHEMA: &str = "afdesk.home-message-pm/1";
@@ -47,7 +47,7 @@ pub(super) fn definitions() -> Vec<Value> {
 
 pub(super) async fn call(
     shared: &PmShared,
-    port: &EnvRoleWakePort,
+    port: &dyn HomeWakePort,
     name: &str,
     args: &Map<String, Value>,
 ) -> Result<Value, PmToolError> {
@@ -60,11 +60,9 @@ pub(super) async fn call(
             max_bytes: PM_MCP_OUTPUT_LIMIT_BYTES - 512,
             ..Default::default()
         };
-        let page = crate::orchestration::fleet_runtime::home_triage_page(
-            port.state.orchestration(),
-            &request,
-        )
-        .map_err(|err| PmToolError::invalid(err.to_string()))?;
+        let page =
+            crate::orchestration::fleet_runtime::home_triage_page(port.orchestration(), &request)
+                .map_err(|err| PmToolError::invalid(err.to_string()))?;
         let rows: Vec<_> = page.rows.into_iter().map(|row| json!({
             "project_id":row.project_id,"run_id":redact_field(row.run_id),"category":row.category,"summary":redact_field(row.summary),"truncated":row.truncated,
         })).collect();
@@ -85,10 +83,9 @@ pub(super) async fn call(
         grant: shared.turn.grant.clone(),
         user_turn_id: shared.turn.user_turn_id.clone(),
     };
-    let lock = port.state.session_lock(&shared.turn.session_id);
+    let lock = port.session_lock(&shared.turn.session_id);
     let _guard = lock.lock().await;
     if port
-        .state
         .orchestration()
         .fleet
         .with_projector(|p| p.hold_gate().is_active())
@@ -98,18 +95,14 @@ pub(super) async fn call(
             "Global hold is active",
         ));
     }
-    let wake = crate::orchestration::role_wake::relay_to_existing_pm(
-        port,
-        &port.db,
-        &parent,
-        shared.turn.session_id.clone(),
-        project_id,
-        message.to_owned(),
-    )
-    .await
-    .map_err(|err| {
-        let (code, msg) = dispatch_error_pair(err);
-        PmToolError::new(code, msg)
-    })?;
+    let wake = port
+        .relay_to_pm(
+            &parent,
+            shared.turn.session_id.clone(),
+            project_id,
+            message.to_owned(),
+        )
+        .await
+        .map_err(|(code, msg)| PmToolError::new(code, msg))?;
     Ok(json!({"sessionId":wake.session_id, "noSpawn":true, "turnNo":wake.grant.turn_index()}))
 }

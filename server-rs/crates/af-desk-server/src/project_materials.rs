@@ -23,9 +23,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+use crate::features::af_cli::context::AfHttpContext;
 use crate::policy_shadow::{LoginGuard, is_forbidden_config_filename};
 use crate::routes_batch1::{db_error_response, run_db};
-use crate::routes_batch2::{Batch2Context, Batch2State, SCOPE_MOBILE_READONLY, SCOPE_QA_NODE};
+use crate::routes_batch2::{Batch2State, SCOPE_MOBILE_READONLY, SCOPE_QA_NODE};
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 
 pub const DEFAULT_MATERIALS_LIMIT: usize = 20;
@@ -364,7 +365,7 @@ fn with_no_store(mut resp: Response<Full<Bytes>>) -> Response<Full<Bytes>> {
     resp
 }
 
-fn bad_request(message: &str, ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
+fn bad_request(message: &str, ctx: &AfHttpContext<'_>) -> Response<Full<Bytes>> {
     json_error_opts(
         StatusCode::BAD_REQUEST,
         "invalid_request",
@@ -981,7 +982,7 @@ fn list_project_materials_on_disk(
 
 fn decode_project_id(
     raw: &str,
-    ctx: &Batch2Context<'_>,
+    ctx: &AfHttpContext<'_>,
 ) -> Result<String, Box<Response<Full<Bytes>>>> {
     let decoded = crate::auth::decode_uri_component_strict(raw.as_bytes())
         .map_err(|()| Box::new(bad_request("Invalid percent-encoding in project id", ctx)))?;
@@ -1000,7 +1001,7 @@ fn decode_project_id(
 
 fn match_materials_route(
     trimmed: &str,
-    ctx: &Batch2Context<'_>,
+    ctx: &AfHttpContext<'_>,
 ) -> Option<Result<MaterialsRoute, Box<Response<Full<Bytes>>>>> {
     let rest = trimmed.strip_prefix("/projects/")?;
     let (raw_pid, tail) = rest.split_once('/')?;
@@ -1031,7 +1032,7 @@ fn query_param(raw_query: Option<&str>, key: &str) -> Option<String> {
 
 fn parse_limit_param(
     raw_query: Option<&str>,
-    ctx: &Batch2Context<'_>,
+    ctx: &AfHttpContext<'_>,
 ) -> Result<usize, Box<Response<Full<Bytes>>>> {
     let Some(raw) = query_param(raw_query, "limit") else {
         return Ok(DEFAULT_MATERIALS_LIMIT);
@@ -1059,7 +1060,7 @@ fn parse_limit_param(
 fn parse_bool_param(
     raw_query: Option<&str>,
     key: &str,
-    ctx: &Batch2Context<'_>,
+    ctx: &AfHttpContext<'_>,
 ) -> Result<bool, Box<Response<Full<Bytes>>>> {
     let Some(raw) = query_param(raw_query, key) else {
         return Ok(false);
@@ -1077,10 +1078,10 @@ fn parse_bool_param(
 fn enforce_project_materials_access(
     project_id: &str,
     for_send: bool,
-    ctx: &Batch2Context<'_>,
+    ctx: &AfHttpContext<'_>,
 ) -> Result<(), Box<Response<Full<Bytes>>>> {
     if let Some(bearer) = ctx.bearer_token.filter(|tok| tok.starts_with("cds_")) {
-        let Some(verified) = ctx.state.verify_cds_token(bearer) else {
+        let Some(verified) = ctx.mobile_tokens.verify_cds_token(bearer) else {
             return Err(Box::new(json_error_opts(
                 StatusCode::UNAUTHORIZED,
                 "unauthorized",
@@ -1139,7 +1140,7 @@ fn enforce_project_materials_access(
 pub async fn handle(
     method: &Method,
     trimmed: &str,
-    ctx: &Batch2Context<'_>,
+    ctx: &AfHttpContext<'_>,
 ) -> Option<Response<Full<Bytes>>> {
     let matched = match_materials_route(trimmed, ctx)?;
     if !matches!(*method, Method::GET | Method::HEAD) {

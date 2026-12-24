@@ -181,22 +181,6 @@ pub(crate) fn halt_active_room_run(
     )
 }
 
-pub fn cancel_all_active_room_runs(state: &Batch3State) -> usize {
-    let handles: Vec<ActiveRoomRunHandle> = {
-        let mut guard = state
-            .bot
-            .active_room_runs
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.drain().map(|(_, handle)| handle).collect()
-    };
-    let count = handles.len();
-    for handle in handles {
-        let _ = handle.cancel_tx.send(());
-    }
-    count
-}
-
 /// Registers cancellation tracking synchronously and spawns the multi-bot room runner task.
 pub fn spawn_room_run(runtime: RoomRunnerRuntime, req: RoomRunRequest) {
     spawn_room_run_with_queue(runtime, req, None);

@@ -83,7 +83,7 @@ impl Drop for NewFolder {
 }
 
 pub(super) async fn create(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
-    if let Some(refusal) = access::refuse(&Method::POST, PROJECT_ADD, ctx).await {
+    if let Some(refusal) = access::refuse(&Method::POST, PROJECT_ADD, &ctx.as_af()).await {
         return refusal;
     }
     let body = match parse_json_body(ctx.body, ctx) {
@@ -232,7 +232,7 @@ async fn register(mut folder: NewFolder, ctx: &Batch2Context<'_>) -> Response<Fu
         ..*ctx
     };
     folder.keep = true;
-    let response = af_cli::handle(&Method::POST, PROJECT_ADD, &add)
+    let response = af_cli::handle(&Method::POST, PROJECT_ADD, &add.as_af())
         .await
         .unwrap_or_else(|| {
             json_error_opts(

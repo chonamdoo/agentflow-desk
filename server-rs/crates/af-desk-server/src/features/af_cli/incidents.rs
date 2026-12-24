@@ -20,6 +20,7 @@ use serde_json::{Map, Value, json};
 use super::cli::{is_canonical_uuid_str, is_diagnostic_user_input_key, sanitize_diagnostic_str};
 use crate::boot_hold::boot_hold_response;
 use crate::config::HostMode;
+use crate::features::af_cli::context::AfHttpContext;
 #[cfg(test)]
 use crate::incident_store::empty_incidents_store;
 use crate::incident_store::{
@@ -31,7 +32,6 @@ pub use crate::incident_store::{
     TargetPublishConfig,
 };
 use crate::oncall_repro::{is_oncall_repro_disabled, is_owner_approval_actor};
-use crate::routes_batch2::Batch2Context;
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 
 static AF_INCIDENTS_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -61,7 +61,7 @@ impl IncidentHttpError {
         }
     }
 
-    fn into_response(self, ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
+    fn into_response(self, ctx: &AfHttpContext<'_>) -> Response<Full<Bytes>> {
         if let Some(extra) = self.extra {
             let mut body = json!({
                 "ok": false,
@@ -1275,7 +1275,7 @@ fn remove_incidents(store: &mut Value, ids: &BTreeSet<String>) {
     store["dispatchLedger"] = json!(ledger);
 }
 
-async fn load_visible_incidents_store(ctx: &Batch2Context<'_>) -> Result<Value, IncidentHttpError> {
+async fn load_visible_incidents_store(ctx: &AfHttpContext<'_>) -> Result<Value, IncidentHttpError> {
     let mut store = load_incidents_store_strict(ctx.data_dir)?;
     let scope = crate::mobile_project_guard::actor_read_scope(ctx.actor);
     let hidden = foreign_incident_ids(ctx.db, scope, store.clone()).await?;
@@ -4012,7 +4012,7 @@ fn next_valid_split_id(base_id: &str, store: &Value) -> String {
     format!("{prefix}-sp-{suffix}")
 }
 
-pub async fn handle_get_incidents(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
+pub async fn handle_get_incidents(ctx: &AfHttpContext<'_>) -> Response<Full<Bytes>> {
     match load_visible_incidents_store(ctx).await {
         Ok(store) => {
             let mut overview = build_incidents_overview_from_store(&store);
@@ -4023,7 +4023,7 @@ pub async fn handle_get_incidents(ctx: &Batch2Context<'_>) -> Response<Full<Byte
     }
 }
 
-pub async fn handle_get_draft(ctx: &Batch2Context<'_>, draft_id: &str) -> Response<Full<Bytes>> {
+pub async fn handle_get_draft(ctx: &AfHttpContext<'_>, draft_id: &str) -> Response<Full<Bytes>> {
     if !is_valid_incident_id(draft_id) {
         return json_error_opts(
             StatusCode::BAD_REQUEST,
@@ -4064,7 +4064,7 @@ pub async fn handle_get_draft(ctx: &Batch2Context<'_>, draft_id: &str) -> Respon
 }
 
 pub fn handle_post_incident_action(
-    ctx: &Batch2Context<'_>,
+    ctx: &AfHttpContext<'_>,
     action: &str,
     body: &Value,
 ) -> Response<Full<Bytes>> {

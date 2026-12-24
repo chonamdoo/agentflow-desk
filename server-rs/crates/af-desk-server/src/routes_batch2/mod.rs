@@ -1,5 +1,7 @@
 pub use crate::features::af_cli::cli as af_cli;
 pub use crate::features::af_cli::compositions as af_compositions;
+pub use crate::features::af_cli::context::DiagnosticsState;
+use crate::features::af_cli::context::{AfHttpContext, AttachViewSource, MobileTokenVerifier};
 pub mod automations_github_qa;
 mod empty_project;
 pub mod network_mobile_config;
@@ -29,7 +31,6 @@ use tokio::sync::watch;
 use uuid::Uuid;
 
 use crate::auth::SessionSubscription;
-use crate::capability::ProbeCtx;
 use crate::model_discovery::ModelDiscoveryCache;
 use crate::routes_batch1::Batch1Context;
 use crate::routes_wave0::{HostRuntimeState, json_error_opts};
@@ -44,12 +45,6 @@ pub use crate::http_primitives::{
     SCOPE_MOBILE_READONLY, SCOPE_MOBILE_STANDARD, SCOPE_QA_NODE, VerifiedMobileSession,
     is_valid_mobile_scope,
 };
-
-#[derive(Default)]
-pub struct DiagnosticsState {
-    pub enabled: bool,
-    pub traces: Vec<Value>,
-}
 
 struct PairCodeGrant {
     code_digest: [u8; 32],
@@ -1256,32 +1251,61 @@ pub struct Batch2Context<'a> {
 
 impl<'a> Batch2Context<'a> {
     pub fn as_batch1(&self) -> Batch1Context<'a> {
-        Batch1Context {
-            grant: crate::policy_shadow::elevation_grant_for_actor(self.actor),
-            actor: self.actor,
+        self.as_af().as_batch1()
+    }
+
+    pub fn as_af(&self) -> AfHttpContext<'a> {
+        let server = self.server_state.as_ref();
+        AfHttpContext {
             db: self.db,
-            af_attach: self
-                .server_state
-                .as_ref()
-                .map(|state| state.af_attach_read_view()),
+            actor: self.actor,
+            bearer_token: self.bearer_token,
             data_dir: self.data_dir,
             version: self.version,
-            started_at: Instant::now(),
+            install_token: self.install_token,
             host_state: self.host_state,
             model_discovery: self.model_discovery,
-            usage_cache: Some(&self.state.usage_cache),
+            usage_cache: &self.state.usage_cache,
+            setup_status_cache: &self.state.setup_status_cache,
+            provider_update: &self.state.provider_update,
+            diagnostics: &self.state.diagnostics,
+            mobile_tokens: self.state.as_ref(),
+            attach_view: server.map(|state| Arc::clone(state) as Arc<dyn AttachViewSource>),
+            af_attach: server.and_then(|state| state.af_attach.clone()),
+            af_projector: server.and_then(|state| state.af_projector.clone()),
+            af_cli_probe: server.map(|state| Arc::clone(&state.af_cli_probe)),
+            publish_credential: server.and_then(|state| state.publish_credential.clone()),
             csp_host: self.csp_host,
             skip_csp: self.skip_csp,
-            host_mode: self.host_state.current_mode(),
             raw_query: self.raw_query,
-            capability_probe: ProbeCtx::default(),
-            recall_scope: crate::approved_recall::recall_scope_for_bearer(
-                self.actor,
-                self.bearer_token,
-                |token| self.state.verify_cds_token(token),
-            ),
-            subagent_control: None,
+            body: self.body,
         }
+    }
+}
+
+impl crate::personal_access::InstallOwnerContext for Batch2Context<'_> {
+    fn personal_state(&self) -> &Arc<Batch2State> {
+        self.state
+    }
+
+    fn ingress_mode(&self) -> &crate::auth::IngressMode {
+        self.ingress_mode
+    }
+
+    fn actor(&self) -> &str {
+        self.actor
+    }
+}
+
+impl MobileTokenVerifier for Batch2State {
+    fn verify_cds_token(&self, token: &str) -> Option<VerifiedMobileSession> {
+        Batch2State::verify_cds_token(self, token)
+    }
+}
+
+impl AttachViewSource for crate::server::ServerState {
+    fn af_attach_read_view(&self) -> Arc<dyn crate::http_primitives::AfAttachReadView> {
+        crate::server::ServerState::af_attach_read_view(self)
     }
 }
 
@@ -1398,23 +1422,28 @@ pub async fn try_handle_batch2(
         return Some(evaluate_policy(ctx).await);
     }
     if trimmed.starts_with("/af/")
-        && let Some(refusal) = crate::features::af_cli::access::refuse(method, trimmed, ctx).await
+        && let Some(refusal) =
+            crate::features::af_cli::access::refuse(method, trimmed, &ctx.as_af()).await
     {
         return Some(refusal);
     }
     if trimmed == "/af/review" || trimmed.starts_with("/af/review/") {
-        return crate::features::af_cli::review::handle(method, trimmed, ctx).await;
+        return crate::features::af_cli::review::handle(method, trimmed, &ctx.as_af()).await;
     }
     if trimmed == "/af/start" && *method == Method::POST {
-        let preflight = crate::features::af_cli::review::collect_start_preflight_for_ctx(ctx).await;
-        let mut resp = af_cli::handle(method, trimmed, ctx).await?;
+        let preflight =
+            crate::features::af_cli::review::collect_start_preflight_for_ctx(&ctx.as_af()).await;
+        let mut resp = af_cli::handle(method, trimmed, &ctx.as_af()).await?;
         if let Some(pf) = preflight {
             crate::features::af_cli::review::attach_start_preflight_value(pf, &mut resp).await;
         }
         return Some(resp);
     }
+    if trimmed == "/af/retro/proposals" || trimmed == "/af/retro/incident-cohort" {
+        return crate::self_improvement::handle_af_retro_route(method, trimmed, &ctx.as_af()).await;
+    }
     if trimmed.starts_with("/af/") || trimmed == "/af" {
-        return af_cli::handle(method, trimmed, ctx).await;
+        return af_cli::handle(method, trimmed, &ctx.as_af()).await;
     }
     if let Some(resp) = smalls::handle(method, trimmed, ctx).await {
         return Some(resp);
@@ -1428,7 +1457,7 @@ pub async fn try_handle_batch2(
     if let Some(resp) = crate::starter_issues::handle(method, trimmed, ctx).await {
         return Some(resp);
     }
-    if let Some(resp) = crate::project_materials::handle(method, trimmed, ctx).await {
+    if let Some(resp) = crate::project_materials::handle(method, trimmed, &ctx.as_af()).await {
         return Some(resp);
     }
     if trimmed == "/projects/empty" && *method == Method::POST {

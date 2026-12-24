@@ -2107,23 +2107,7 @@ pub fn evaluate_protected_path_shadow(
     }
 }
 
-pub fn extract_explicit_flag_value<'a>(argv: &'a [String], flag: &str) -> Option<&'a str> {
-    let prefix = format!("{flag}=");
-    let mut iter = argv.iter();
-    while let Some(arg) = iter.next() {
-        if arg == "--exec-arg" && flag != "--exec-arg" {
-            let _ = iter.next();
-            continue;
-        }
-        if arg == flag {
-            return iter.next().map(String::as_str);
-        }
-        if let Some(rest) = arg.strip_prefix(&prefix) {
-            return Some(rest);
-        }
-    }
-    None
-}
+pub use crate::af_exec::extract_explicit_flag_value;
 
 fn extract_exec_arg_values(argv: &[String]) -> Vec<&str> {
     let mut values = Vec::new();
@@ -2665,6 +2649,10 @@ pub async fn await_cancelled_turn_exits(
     unfinished
 }
 
+pub(crate) trait GlobalHoldSync {
+    fn sync_global_hold(&self, db: &Arc<DeskDb>) -> impl Future<Output = ()> + Send;
+}
+
 pub async fn activate_estop_and_sweep(
     db: &Arc<DeskDb>,
     state: &crate::routes_batch3::Batch3State,
@@ -2679,7 +2667,7 @@ pub async fn activate_estop_and_sweep(
     let (cancelled_session_ids, done_waiters) =
         crate::session_runner::cancel_non_af_active_turns_on_estop(state);
     crate::bot_chat_runner::cancel_all_active_bot_turns(state);
-    crate::room_runner::cancel_all_active_room_runs(state);
+    state.bot.cancel_all_active_room_runs();
     realtime.computer_use.terminate_all_helpers().await;
     state
         .env
@@ -2693,11 +2681,7 @@ pub async fn activate_estop_and_sweep(
         );
     }
 
-    crate::orchestration::fleet_runtime::sync_global_hold_with_estop(
-        db,
-        &state.orchestration().fleet,
-    )
-    .await;
+    state.sync_global_hold(db).await;
 
     let sweep_result = crate::routes_batch1::run_db(db, move |d| {
         let mut first_err = None;

@@ -1,6 +1,5 @@
-use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::sync::Arc;
 
 use af_desk_db::DeskDb;
 use af_desk_db::pm_swarm::{PmSwarmSlice, SliceState};
@@ -9,6 +8,9 @@ use tokio::sync::{Notify, watch};
 
 use super::cli::{AfCallKind, AfInvokeOptions, AfInvokeResult, invoke_af_with_options};
 use super::delegation::parse_af_start_output;
+use crate::af_exec::is_start_in_flight as is_in_flight;
+#[cfg(test)]
+use crate::af_exec::track_start;
 use crate::config::HostMode;
 use crate::factory::af_port::classify_start_result;
 use crate::factory::ports::StartOutcome as FactoryStartOutcome;
@@ -21,46 +23,6 @@ use crate::publish_credential::PublishCredentialHandle;
 use crate::routes_wave0::HostModeHandle;
 
 const SELF_MANAGED_ORIGIN_PREFIXES: [&str; 2] = ["issue:", "bot:"];
-
-static STARTS_IN_FLIGHT: LazyLock<Mutex<BTreeMap<String, usize>>> = LazyLock::new(Mutex::default);
-
-/// Marks one `af start` of this process as running until it is dropped.
-pub struct StartInFlight(String);
-
-impl Drop for StartInFlight {
-    fn drop(&mut self) {
-        let mut starts = STARTS_IN_FLIGHT
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if let Some(calls) = starts.get_mut(&self.0) {
-            *calls -= 1;
-            if *calls == 0 {
-                starts.remove(&self.0);
-            }
-        }
-    }
-}
-
-/// Records an `af start` call by its request id so the queue does not call the same request at the same time.
-pub fn track_start(argv: &[String]) -> Option<StartInFlight> {
-    if argv.first().map(String::as_str) != Some("start") {
-        return None;
-    }
-    let request_id = extract_explicit_flag_value(argv, "--request-id")?.to_string();
-    *STARTS_IN_FLIGHT
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .entry(request_id.clone())
-        .or_default() += 1;
-    Some(StartInFlight(request_id))
-}
-
-fn is_in_flight(request_id: &str) -> bool {
-    STARTS_IN_FLIGHT
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .contains_key(request_id)
-}
 
 /// One queued request exactly as the control ledger recorded it.
 #[derive(Debug, Clone, PartialEq, Eq)]

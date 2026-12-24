@@ -37,8 +37,9 @@ use crate::orchestration::home_binding::{
     raw_message_sha256, resolve_named_target,
 };
 use crate::orchestration::role_wake::{
-    RoleTarget, RoleWakePort, TurnWake, WakeGrant, WakeOrigin, WakeProvenance, WakeRequest,
-    authorize_role_wake_with_host_mode, authorize_session_turn_with_host_mode, wake_role,
+    HomeRelayFuture, HomeWakePort, RoleTarget, RoleWakePort, SessionInboxHost, TurnWake, WakeGrant,
+    WakeOrigin, WakeProvenance, WakeRequest, authorize_role_wake_with_host_mode,
+    authorize_session_turn_with_host_mode, relay_to_existing_pm, wake_role,
 };
 use crate::routes_batch1::{db_error_response, parse_query_map, run_db};
 use crate::routes_batch3::{Batch3Context, Batch3State};
@@ -1511,6 +1512,61 @@ pub(crate) struct EnvRoleWakePort {
     pub state: Arc<Batch3State>,
     pub realtime: Arc<Batch4State>,
     pub data_dir: PathBuf,
+}
+
+impl HomeWakePort for EnvRoleWakePort {
+    fn db(&self) -> &Arc<DeskDb> {
+        &self.db
+    }
+
+    fn orchestration(&self) -> &crate::orchestration::fleet_runtime::OrchestrationRuntime {
+        self.state.orchestration()
+    }
+
+    fn session_lock(&self, session_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        self.state.session_lock(session_id)
+    }
+
+    fn relay_to_pm<'a>(
+        &'a self,
+        parent: &'a TurnWake,
+        home_session: String,
+        project_id: String,
+        message: String,
+    ) -> HomeRelayFuture<'a> {
+        Box::pin(async move {
+            relay_to_existing_pm(self, &self.db, parent, home_session, project_id, message)
+                .await
+                .map_err(dispatch_error_pair)
+        })
+    }
+}
+
+impl SessionInboxHost for Arc<Batch3State> {
+    fn home_wake_port(
+        &self,
+        db: &Arc<DeskDb>,
+        realtime: &Arc<Batch4State>,
+        data_dir: &Path,
+    ) -> Box<dyn HomeWakePort> {
+        Box::new(EnvRoleWakePort {
+            db: Arc::clone(db),
+            state: Arc::clone(self),
+            realtime: Arc::clone(realtime),
+            data_dir: data_dir.to_owned(),
+        })
+    }
+
+    async fn deliver_user_message(
+        &self,
+        db: &Arc<DeskDb>,
+        realtime: &Arc<Batch4State>,
+        data_dir: &Path,
+        session_id: &str,
+        message: &str,
+    ) -> Result<Value, (String, String)> {
+        deliver_user_message_to_session(db, self, realtime, data_dir, session_id, message).await
+    }
 }
 
 impl RoleWakePort for EnvRoleWakePort {

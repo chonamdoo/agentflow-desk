@@ -41,7 +41,9 @@ use crate::af_exec::{
     read_effective_af_env, read_env_var_opt, redact_error_message, resolve_af_launch,
     resolve_explicit_state_root_with_env, run_af_with_launch, verify_locked_executable,
 };
+pub use crate::af_exec::{invoke_af_with_options, invoke_af_with_options_and_stdin};
 use crate::capability::FeatureSupport;
+use crate::features::af_cli::context::AfHttpContext;
 use crate::features::read_api::registry::Registry;
 use crate::http_primitives::{parse_json_body_opts, parse_json_body_or_empty_obj_opts};
 use crate::mobile_project_scope::ForeignOwners;
@@ -50,12 +52,11 @@ use crate::publish_credential::{
     PublishCredentialHandle, strip_publish_credential_env_with_isolation,
 };
 use crate::routes_batch1::{db_error_response, run_db};
-use crate::routes_batch2::Batch2Context;
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 
 static DESK_HOST_IDS: OnceLock<Mutex<HashMap<(PathBuf, PathBuf), String>>> = OnceLock::new();
 
-fn handle_attach_retry(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
+fn handle_attach_retry(ctx: &AfHttpContext<'_>) -> Response<Full<Bytes>> {
     let body = match parse_json_body_or_empty_obj_opts(ctx.body, ctx.csp_host, ctx.skip_csp) {
         Ok(v) => v,
         Err(r) => return *r,
@@ -77,9 +78,8 @@ fn handle_attach_retry(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
         );
     };
     let attach = ctx
-        .server_state
-        .as_deref()
-        .and_then(|state| state.af_attach.clone())
+        .af_attach
+        .clone()
         .filter(|attach| attach.attach_status().running);
     let Some(attach) = attach else {
         return json_error_opts(
@@ -104,20 +104,18 @@ fn handle_attach_retry(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
 }
 
 pub(super) fn ctx_publish_credential<'a>(
-    ctx: &'a Batch2Context<'_>,
+    ctx: &'a AfHttpContext<'_>,
 ) -> Option<&'a PublishCredentialHandle> {
-    ctx.server_state
-        .as_deref()
-        .and_then(|state| state.publish_credential.as_deref())
+    ctx.publish_credential.as_deref()
 }
 
 pub async fn handle(
     method: &Method,
     path: &str,
-    ctx: &Batch2Context<'_>,
+    ctx: &AfHttpContext<'_>,
 ) -> Option<Response<Full<Bytes>>> {
     if path == "/af/diagnostics" && *method == Method::GET {
-        let (enabled, mut traces) = match ctx.state.diagnostics.lock() {
+        let (enabled, mut traces) = match ctx.diagnostics.lock() {
             Ok(guard) => (guard.enabled, guard.traces.clone()),
             Err(_) => (false, Vec::new()),
         };
@@ -156,7 +154,7 @@ pub async fn handle(
             .get("enabled")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        if let Ok(mut guard) = ctx.state.diagnostics.lock() {
+        if let Ok(mut guard) = ctx.diagnostics.lock() {
             guard.enabled = enabled;
         }
         return Some(json_response_opts(
@@ -178,7 +176,7 @@ pub async fn handle(
             "ts": now_iso(),
             "payload": sanitized_body,
         });
-        if let Ok(mut guard) = ctx.state.diagnostics.lock() {
+        if let Ok(mut guard) = ctx.diagnostics.lock() {
             if guard.traces.len() >= 200 {
                 guard.traces.remove(0);
             }
@@ -260,10 +258,6 @@ pub async fn handle(
         return Some(super::incidents::handle_post_incident_action(
             ctx, action, &body,
         ));
-    }
-
-    if path == "/af/retro/proposals" || path == "/af/retro/incident-cohort" {
-        return crate::self_improvement::handle_af_retro_route(method, path, ctx).await;
     }
 
     if let Some(op) = path.strip_prefix("/af/")
@@ -420,10 +414,9 @@ pub async fn handle(
                         ));
                     }
                 };
-                let caps = match ctx.server_state.as_deref() {
-                    Some(state) => {
-                        state
-                            .af_cli_probe
+                let caps = match ctx.af_cli_probe.as_deref() {
+                    Some(probe) => {
+                        probe
                             .probe_or_cached_with_launch(
                                 ctx.data_dir,
                                 &cwd,
@@ -712,16 +705,14 @@ pub async fn handle(
             let root = crate::policy_shadow::extract_explicit_flag_value(&argv, "--root")
                 .map(ToString::to_string)
                 .unwrap_or_else(|| cwd.display().to_string());
-            ctx.state
-                .provider_update
+            ctx.provider_update
                 .record_af_install_success(ctx.data_dir, &root);
         }
         if op == "start"
             && let Ok(ref out) = res
             && !out.timed_out
             && out.code == Some(0)
-            && let Some(state) = ctx.server_state.as_deref()
-            && let Some(attach) = state.af_attach.as_deref()
+            && let Some(attach) = ctx.af_attach.as_deref()
         {
             attach.notify_start(Some(&cwd), started_host_id.as_deref());
         }
@@ -774,10 +765,7 @@ pub async fn handle(
             ("start", Ok(out)) => af_start_result_response(&out, ctx),
             (_, result) => af_result_response(result, ctx),
         };
-        if mutated
-            && let Some(state) = &ctx.server_state
-            && let Some(projector) = &state.af_projector
-        {
+        if mutated && let Some(projector) = &ctx.af_projector {
             projector.notify_refresh();
         }
         return Some(response);
@@ -1313,7 +1301,7 @@ fn resolve_validated_act_command(
     }
 }
 
-async fn handle_af_act(ctx: &Batch2Context<'_>, body: &Value) -> Response<Full<Bytes>> {
+async fn handle_af_act(ctx: &AfHttpContext<'_>, body: &Value) -> Response<Full<Bytes>> {
     if body.get("argv").is_some() {
         return json_error_opts(
             StatusCode::BAD_REQUEST,
@@ -1506,10 +1494,7 @@ async fn handle_af_act(ctx: &Batch2Context<'_>, body: &Value) -> Response<Full<B
         .as_ref()
         .is_ok_and(|out| !out.timed_out && out.code == Some(0));
     let response = af_result_response(res, ctx);
-    if mutated
-        && let Some(state) = &ctx.server_state
-        && let Some(projector) = &state.af_projector
-    {
+    if mutated && let Some(projector) = &ctx.af_projector {
         projector.notify_refresh();
     }
     response
@@ -1641,7 +1626,7 @@ fn classify_project_remove_error(
 
 fn project_remove_result_response(
     out: &AfInvokeResult,
-    ctx: &Batch2Context<'_>,
+    ctx: &AfHttpContext<'_>,
 ) -> Response<Full<Bytes>> {
     let status = if out.timed_out {
         StatusCode::GATEWAY_TIMEOUT
@@ -2549,31 +2534,6 @@ pub async fn resolve_locked_provider_executable_for_cwd(
         provider,
     )
     .await
-}
-
-pub async fn invoke_af_with_options(
-    opts: AfInvokeOptions<'_>,
-) -> Result<AfInvokeResult, AfInvokeError> {
-    invoke_af_with_options_and_stdin(opts, None).await
-}
-
-pub async fn invoke_af_with_options_and_stdin(
-    opts: AfInvokeOptions<'_>,
-    stdin_bytes: Option<&[u8]>,
-) -> Result<AfInvokeResult, AfInvokeError> {
-    let _start = super::queue_start::track_start(opts.argv);
-    let (af_bin_env, effective_state_root_env) =
-        read_effective_af_env(opts.home_dir, opts.state_root_override)?;
-    let launch = resolve_af_launch(
-        opts.home_dir,
-        opts.cwd,
-        opts.state_root_override,
-        af_bin_env.as_deref(),
-        effective_state_root_env.as_deref(),
-        opts.publish_credential.is_some(),
-    )
-    .await?;
-    run_af_with_launch(opts, launch, stdin_bytes).await
 }
 
 pub struct AfStreamChild {
@@ -3567,7 +3527,7 @@ pub async fn spawn_af_supervised(
 fn af_result_response_with_extra(
     out: &AfInvokeResult,
     registration: Option<&Value>,
-    ctx: &Batch2Context<'_>,
+    ctx: &AfHttpContext<'_>,
 ) -> Response<Full<Bytes>> {
     let status = if out.timed_out {
         StatusCode::GATEWAY_TIMEOUT
@@ -3715,7 +3675,7 @@ fn af_start_result_payload(out: &AfInvokeResult) -> (StatusCode, Value) {
 
 fn af_start_result_response(
     out: &AfInvokeResult,
-    ctx: &Batch2Context<'_>,
+    ctx: &AfHttpContext<'_>,
 ) -> Response<Full<Bytes>> {
     let (status, payload) = af_start_result_payload(out);
     json_response_opts(status, &payload, ctx.csp_host, ctx.skip_csp)
@@ -3723,7 +3683,7 @@ fn af_start_result_response(
 
 fn af_result_response(
     res: Result<AfInvokeResult, AfInvokeError>,
-    ctx: &Batch2Context<'_>,
+    ctx: &AfHttpContext<'_>,
 ) -> Response<Full<Bytes>> {
     match res {
         Ok(out) => af_result_response_with_extra(&out, None, ctx),
@@ -3901,7 +3861,7 @@ pub(crate) fn classify_project_add_refusal(
 
 async fn project_add_result_response(
     res: Result<AfInvokeResult, AfInvokeError>,
-    ctx: &Batch2Context<'_>,
+    ctx: &AfHttpContext<'_>,
 ) -> Response<Full<Bytes>> {
     match res {
         Ok(out) => {

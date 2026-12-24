@@ -6,9 +6,17 @@ use std::time::Instant;
 use serde_json::{Value, json};
 
 use crate::providers::drivers::ProviderCli;
-use crate::providers::{PmSwarmMcpAttachment, TurnTransport};
+use crate::providers::{PmSwarmMcpAttachment, SupportedProvider, TurnTransport};
 use crate::readonly_brief_mcp::{MAX_READONLY_CALLS_PER_TURN, TurnReadOnlyCallBudget};
-use crate::turn_wake::RoleScopeExec;
+use crate::turn_wake::{RoleScopeExec, TurnWake};
+
+/// Per-turn inputs for starting `afdesk_pm` on a PM role session.
+pub struct PmTurnSpec<'a> {
+    pub session: &'a af_desk_db::SessionRecord,
+    pub turn_wake: Option<&'a TurnWake>,
+    pub provider: SupportedProvider,
+    pub read_budget: SharedReadBudget,
+}
 
 /// Default per-turn call cap shared by `afdesk_ro` and the `afdesk_pm` read tools.
 pub const MAX_SHARED_READS_PER_TURN: usize = 12;

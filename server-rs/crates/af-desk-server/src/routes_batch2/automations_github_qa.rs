@@ -2799,8 +2799,11 @@ async fn handle_github(
             };
             if let Some(requested) = project_id_opt.as_deref()
                 && let Some(refusal) =
-                    crate::features::af_cli::access::refuse_phone_outside_project(requested, ctx)
-                        .await
+                    crate::features::af_cli::access::refuse_phone_outside_project(
+                        requested,
+                        &ctx.as_af(),
+                    )
+                    .await
             {
                 return Some(refusal);
             }
@@ -2810,7 +2813,9 @@ async fn handle_github(
                     Err(resp)
                         if scope.is_restricted() && resp.status() == StatusCode::NOT_FOUND =>
                     {
-                        return Some(*crate::features::af_cli::access::project_forbidden(ctx));
+                        return Some(*crate::features::af_cli::access::project_forbidden(
+                            &ctx.as_af(),
+                        ));
                     }
                     Err(resp) => return Some(*resp),
                 };
@@ -2822,9 +2827,11 @@ async fn handle_github(
                     ctx,
                 ));
             };
-            if let Some(refusal) =
-                crate::features::af_cli::access::refuse_phone_outside_project(&project.id, ctx)
-                    .await
+            if let Some(refusal) = crate::features::af_cli::access::refuse_phone_outside_project(
+                &project.id,
+                &ctx.as_af(),
+            )
+            .await
             {
                 return Some(refusal);
             }

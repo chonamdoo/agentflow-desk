@@ -245,6 +245,21 @@ pub struct SpawnTurnParams {
     pub turn_wake: Option<crate::turn_wake::TurnWake>,
 }
 
+pub(crate) trait PmTurnHandle: Send + Sync {
+    fn pm_swarm_attachment(&self) -> crate::providers::PmSwarmMcpAttachment;
+}
+
+pub(crate) trait SessionTurnHost {
+    fn home_counter_line(&self) -> Option<String>;
+    fn start_pm_turn(
+        &self,
+        db: &Arc<DeskDb>,
+        realtime: &Arc<Batch4State>,
+        data_dir: &Path,
+        spec: crate::role_turn_types::PmTurnSpec<'_>,
+    ) -> impl Future<Output = Option<Box<dyn PmTurnHandle>>> + Send;
+}
+
 /// Probes an installed provider CLI binary in enriched `PATH` directories without reading `AFDESK_TEST_PROVIDER_BIN`.
 pub fn probe_installed_provider_binary(
     provider: &str,
@@ -3632,7 +3647,8 @@ async fn prepare_session_turn_context_with_options(
     );
     let turn_context = if !has_resume
         && let Some(pid) = session.project_id.as_deref()
-        && let Some(block) = crate::self_improvement::project_learnings(db, data_dir, pid).await
+        && let Some(block) =
+            crate::self_improvement_learnings::project_learnings(db, data_dir, pid).await
     {
         Some(match turn_context {
             Some(context) => format!("{context}\n\n{block}"),
@@ -5259,7 +5275,7 @@ async fn route_session_bot_mention(
             if committed && identity_matches {
                 let settings = read_settings_json(&runtime.data_dir);
                 crate::utility_model::spawn_post_turn_utility_jobs(
-                    crate::automation_engine::AutomationRuntime {
+                    crate::utility_model::PostTurnRuntime {
                         db: Arc::clone(&runtime.db),
                         state: Arc::clone(&runtime.state),
                         realtime: Arc::clone(&runtime.realtime),
@@ -8065,7 +8081,7 @@ pub fn spawn_session_turn_with_provenance(
             &preferred_cwd,
             &prompt,
             permission,
-            crate::orchestration::fleet_runtime::home_counter_line(state.orchestration()),
+            state.home_counter_line(),
         )
         .await;
         let prepared_project_path = prepared_turn.project_path.clone();
@@ -8274,25 +8290,23 @@ pub fn spawn_session_turn_with_provenance(
             None
         };
         let pm_turn_mcp = if session_readonly_mcp.is_some() {
-            crate::orchestration::pm_runtime::start_pm_turn_mcp(
-                &db,
-                &state,
-                &realtime,
-                &data_dir,
-                crate::orchestration::pm_runtime::PmTurnSpec {
-                    session: &session,
-                    turn_wake: turn_wake.as_ref(),
-                    provider,
-                    read_budget: pm_read_budget.clone(),
-                },
-            )
-            .await
+            state
+                .start_pm_turn(
+                    &db,
+                    &realtime,
+                    &data_dir,
+                    crate::role_turn_types::PmTurnSpec {
+                        session: &session,
+                        turn_wake: turn_wake.as_ref(),
+                        provider,
+                        read_budget: pm_read_budget.clone(),
+                    },
+                )
+                .await
         } else {
             None
         };
-        let pm_swarm_attachment = pm_turn_mcp
-            .as_ref()
-            .map(crate::orchestration::pm_runtime::PmTurnMcp::attachment);
+        let pm_swarm_attachment = pm_turn_mcp.as_ref().map(|turn| turn.pm_swarm_attachment());
         if let Some(active) = session_readonly_mcp.as_mut() {
             active.attachment.pm_swarm = pm_swarm_attachment.clone();
         }
@@ -8762,7 +8776,7 @@ pub fn spawn_session_turn_with_provenance(
                     &preferred_cwd,
                     &prompt,
                     permission,
-                    crate::orchestration::fleet_runtime::home_counter_line(state.orchestration()),
+                    state.home_counter_line(),
                 )
                 .await;
                 instructions = reseed_prepared.instructions;
@@ -9673,7 +9687,7 @@ pub fn spawn_session_turn_with_provenance(
                         if committed && identity_matches {
                             let utility_settings = read_settings_json(&data_dir);
                             crate::utility_model::spawn_post_turn_utility_jobs(
-                                crate::automation_engine::AutomationRuntime {
+                                crate::utility_model::PostTurnRuntime {
                                     db: Arc::clone(&db),
                                     state: Arc::clone(&state),
                                     realtime: Arc::clone(&realtime),
@@ -10668,7 +10682,7 @@ async fn execute_session_failover_attempt(
         ctx.preferred_cwd,
         ctx.prompt,
         attempt_permission,
-        crate::orchestration::fleet_runtime::home_counter_line(ctx.state.orchestration()),
+        ctx.state.home_counter_line(),
     )
     .await;
     let backup_skill_mcp = prepared.skill_mcp.clone();

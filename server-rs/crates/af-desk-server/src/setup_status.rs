@@ -245,6 +245,12 @@ pub struct SetupStatusCache {
     refresh_lock: tokio::sync::Mutex<()>,
 }
 
+impl crate::event_hub::ProviderLoginStatusCache for SetupStatusCache {
+    fn invalidate_provider(&self, provider_id: &str) {
+        SetupStatusCache::invalidate_provider(self, provider_id);
+    }
+}
+
 impl SetupStatusCache {
     pub fn configure_for_test(&self, env: Option<SetupProbeEnv>, ttl: Option<Duration>) {
         let mut guard = self

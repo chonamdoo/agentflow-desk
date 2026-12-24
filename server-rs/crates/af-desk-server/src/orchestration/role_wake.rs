@@ -1,9 +1,13 @@
+use std::path::Path;
+use std::pin::Pin;
 use std::sync::Arc;
 
 use af_desk_db::pm_swarm::RoleTurnGuard;
 use af_desk_db::{DbError, DeskDb};
 use serde_json::{Value, json};
 
+use crate::event_hub::Batch4State;
+use crate::orchestration::fleet_runtime::OrchestrationRuntime;
 use crate::routes_batch1::run_db;
 
 pub const MAX_TURNS_PER_USER_MESSAGE: i64 = 3;
@@ -132,6 +136,39 @@ pub fn authorize_session_turn_with_host_mode(
         estop_epoch: current_estop_epoch(db, host_mode)?,
         binding: None,
     }))
+}
+
+pub(crate) type HomeRelayFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<WakeOutcome, (String, String)>> + Send + 'a>>;
+
+pub(crate) trait HomeWakePort: Send + Sync {
+    fn db(&self) -> &Arc<DeskDb>;
+    fn orchestration(&self) -> &OrchestrationRuntime;
+    fn session_lock(&self, session_id: &str) -> Arc<tokio::sync::Mutex<()>>;
+    fn relay_to_pm<'a>(
+        &'a self,
+        parent: &'a TurnWake,
+        home_session: String,
+        project_id: String,
+        message: String,
+    ) -> HomeRelayFuture<'a>;
+}
+
+pub(crate) trait SessionInboxHost {
+    fn home_wake_port(
+        &self,
+        db: &Arc<DeskDb>,
+        realtime: &Arc<Batch4State>,
+        data_dir: &Path,
+    ) -> Box<dyn HomeWakePort>;
+    fn deliver_user_message(
+        &self,
+        db: &Arc<DeskDb>,
+        realtime: &Arc<Batch4State>,
+        data_dir: &Path,
+        session_id: &str,
+        message: &str,
+    ) -> impl Future<Output = Result<Value, (String, String)>> + Send;
 }
 
 pub trait RoleWakePort {

@@ -1,9 +1,9 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{LazyLock, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use af_redact::{
@@ -859,6 +859,89 @@ pub(crate) fn redact_error_message(
         Some(cred) => cred.redact(&message),
         None => message,
     }
+}
+
+pub async fn invoke_af_with_options(
+    opts: AfInvokeOptions<'_>,
+) -> Result<AfInvokeResult, AfInvokeError> {
+    invoke_af_with_options_and_stdin(opts, None).await
+}
+
+pub async fn invoke_af_with_options_and_stdin(
+    opts: AfInvokeOptions<'_>,
+    stdin_bytes: Option<&[u8]>,
+) -> Result<AfInvokeResult, AfInvokeError> {
+    let _start = track_start(opts.argv);
+    let (af_bin_env, effective_state_root_env) =
+        read_effective_af_env(opts.home_dir, opts.state_root_override)?;
+    let launch = resolve_af_launch(
+        opts.home_dir,
+        opts.cwd,
+        opts.state_root_override,
+        af_bin_env.as_deref(),
+        effective_state_root_env.as_deref(),
+        opts.publish_credential.is_some(),
+    )
+    .await?;
+    run_af_with_launch(opts, launch, stdin_bytes).await
+}
+
+pub fn extract_explicit_flag_value<'a>(argv: &'a [String], flag: &str) -> Option<&'a str> {
+    let prefix = format!("{flag}=");
+    let mut iter = argv.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--exec-arg" && flag != "--exec-arg" {
+            let _ = iter.next();
+            continue;
+        }
+        if arg == flag {
+            return iter.next().map(String::as_str);
+        }
+        if let Some(rest) = arg.strip_prefix(&prefix) {
+            return Some(rest);
+        }
+    }
+    None
+}
+
+static STARTS_IN_FLIGHT: LazyLock<Mutex<BTreeMap<String, usize>>> = LazyLock::new(Mutex::default);
+
+/// Marks one `af start` of this process as running until it is dropped.
+pub struct StartInFlight(String);
+
+impl Drop for StartInFlight {
+    fn drop(&mut self) {
+        let mut starts = STARTS_IN_FLIGHT
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(calls) = starts.get_mut(&self.0) {
+            *calls -= 1;
+            if *calls == 0 {
+                starts.remove(&self.0);
+            }
+        }
+    }
+}
+
+/// Records an `af start` call by its request id so the queue does not call the same request at the same time.
+pub fn track_start(argv: &[String]) -> Option<StartInFlight> {
+    if argv.first().map(String::as_str) != Some("start") {
+        return None;
+    }
+    let request_id = extract_explicit_flag_value(argv, "--request-id")?.to_string();
+    *STARTS_IN_FLIGHT
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .entry(request_id.clone())
+        .or_default() += 1;
+    Some(StartInFlight(request_id))
+}
+
+pub(crate) fn is_start_in_flight(request_id: &str) -> bool {
+    STARTS_IN_FLIGHT
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .contains_key(request_id)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

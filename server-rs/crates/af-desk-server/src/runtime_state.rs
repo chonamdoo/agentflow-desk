@@ -178,6 +178,21 @@ pub struct BotRuntimeState {
 }
 
 impl BotRuntimeState {
+    pub fn cancel_all_active_room_runs(&self) -> usize {
+        let handles: Vec<ActiveRoomRunHandle> = {
+            let mut guard = self
+                .active_room_runs
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.drain().map(|(_, handle)| handle).collect()
+        };
+        let count = handles.len();
+        for handle in handles {
+            let _ = handle.cancel_tx.send(());
+        }
+        count
+    }
+
     pub(crate) fn new(env: Arc<ExecEnvState>) -> Self {
         let room_devices: Weak<dyn RoomDeviceRoster> = Weak::<NoRoomDevices>::new();
         Self {

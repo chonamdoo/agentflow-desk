@@ -3,6 +3,7 @@ use std::sync::{Arc, Mutex};
 #[cfg(any(test, feature = "test-support"))]
 use std::time::Duration;
 
+use crate::event_hub::Batch4State;
 use crate::runtime_state::{ActiveTurnHandle, BotRuntimeState, ExecEnvState};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -18,6 +19,12 @@ pub enum AccountTurnReserveError {
     LogoutInProgress,
 }
 
+pub(crate) struct ReportMcpHost {
+    pub(crate) realtime: Arc<Batch4State>,
+    pub(crate) install_token: String,
+    pub(crate) version: String,
+}
+
 pub struct SessionRuntimeState {
     pub env: Arc<ExecEnvState>,
     pub bot: Arc<BotRuntimeState>,
@@ -31,7 +38,7 @@ pub struct SessionRuntimeState {
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) test_utility_executor:
         Mutex<Option<Arc<dyn crate::utility_model::UtilityModelExecutor>>>,
-    pub(crate) report_mcp_host: Option<Arc<crate::self_improvement::report_mcp::ReportMcpHost>>,
+    pub(crate) report_mcp_host: Option<Arc<ReportMcpHost>>,
     pub local_mcp_endpoint: Mutex<Option<String>>,
     pub tool_approvals: Arc<crate::tool_approvals::ToolApprovalBroker>,
     pub subagent_control: Arc<crate::subagent_control::SubagentControlCoordinator>,

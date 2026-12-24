@@ -754,7 +754,7 @@ impl ServerState {
         bot.direct_api = Arc::clone(&direct_api);
         let mut session = crate::session_state::SessionRuntimeState::new(Arc::new(bot));
         session.report_mcp_host = local_mcp_active.then(|| {
-            Arc::new(crate::self_improvement::report_mcp::ReportMcpHost {
+            Arc::new(crate::session_state::ReportMcpHost {
                 realtime: Arc::clone(&batch4_state),
                 install_token: auth.token.clone(),
                 version: config.version.clone(),
@@ -808,7 +808,7 @@ impl ServerState {
             )));
         }
         batch4_state.set_host_mode(Some(host_state.mode_handle()));
-        batch4_state.set_setup_status_cache(Some(Arc::clone(&batch2_state.setup_status_cache)));
+        batch4_state.set_setup_status_cache(Some(batch2_state.setup_status_cache.clone()));
         let computer_use = Arc::clone(&batch4_state.computer_use);
         let model_discovery = Arc::new(match isolated_discovery {
             Some((home, bin_dir, disable_live)) => ModelDiscoveryCache::new_with_isolation(
@@ -1024,10 +1024,12 @@ impl ServerState {
                     && std::env::var("AFDESK_DISABLE_PR_FEEDBACK_POLL").as_deref() != Ok("1")
                 {
                     crate::session_pr_feedback::spawn_session_pr_feedback_poller(
-                        Arc::clone(sched_db),
-                        Arc::clone(&batch3_state),
-                        Arc::clone(&batch4_state),
-                        dir.clone(),
+                        crate::automation_engine::AutomationRuntime {
+                            db: Arc::clone(sched_db),
+                            state: Arc::clone(&batch3_state),
+                            realtime: Arc::clone(&batch4_state),
+                            data_dir: dir.clone(),
+                        },
                         shutdown_tx.subscribe(),
                     );
                 }

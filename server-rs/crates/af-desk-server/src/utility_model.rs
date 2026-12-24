@@ -14,9 +14,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::automation_engine::AutomationRuntime;
 use crate::bot_chat_runner::resolve_account_runtime_env;
-use crate::event_hub::sync_db_events_and_notify;
+use crate::event_hub::{Batch4State, sync_db_events_and_notify};
 use crate::providers::contract::{
     ContractFeature, ProviderContractAction, ProviderContractRejection,
     evaluate_provider_contract_action,
@@ -874,14 +873,21 @@ fn update_automatic_session_title(
     Ok(updated)
 }
 
+pub(crate) struct PostTurnRuntime {
+    pub db: Arc<DeskDb>,
+    pub state: Arc<Batch3State>,
+    pub realtime: Arc<Batch4State>,
+    pub data_dir: PathBuf,
+}
+
 pub(crate) fn spawn_post_turn_utility_jobs(
-    runtime: AutomationRuntime,
+    runtime: PostTurnRuntime,
     session: &SessionRecord,
     turn_id: &str,
     assistant_text: &str,
     settings: Value,
 ) {
-    let AutomationRuntime {
+    let PostTurnRuntime {
         db,
         state,
         realtime,

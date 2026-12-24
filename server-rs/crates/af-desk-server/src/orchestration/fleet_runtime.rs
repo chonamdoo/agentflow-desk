@@ -521,6 +521,12 @@ where
     delivered
 }
 
+impl crate::policy_shadow::GlobalHoldSync for crate::routes_batch3::Batch3State {
+    async fn sync_global_hold(&self, db: &Arc<DeskDb>) {
+        sync_global_hold_with_estop(db, &self.orchestration().fleet).await;
+    }
+}
+
 /// Mirrors the persisted E-STOP flag onto the Class A global hold gate as a `pause` hold.
 pub async fn sync_global_hold_with_estop(db: &Arc<DeskDb>, fleet: &SharedFleetProjector) {
     let (active, _, epoch) = match run_db(db, |db| db.get_estop_state()).await {

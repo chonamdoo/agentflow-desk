@@ -29,7 +29,6 @@ use crate::readonly_brief_mcp::TempMcpConfigFile;
 use crate::routes_batch1::{db_error_response, run_db};
 use crate::routes_batch3::{Batch3Context, Batch3State};
 use crate::routes_wave0::json_response_opts;
-use crate::self_improvement::report_mcp::ReportMcpServer;
 use crate::session_runner::CliUsageSnapshot;
 
 /// Environment variable disabling Class B work-item auto-reinjection while keeping Class A API/DB/UI active.
@@ -71,6 +70,16 @@ pub fn is_mcp_work_items_tool(tool: &str) -> bool {
     SESSION_WORK_ITEMS_MCP_TOOLS.contains(&tool)
 }
 
+pub(crate) type ReportServerGuard = Box<dyn std::any::Any + Send + Sync>;
+
+pub(crate) trait ReportServerHost {
+    fn start_report_server(
+        &self,
+        db: Arc<DeskDb>,
+        token: &str,
+    ) -> impl Future<Output = Option<(String, ReportServerGuard)>> + Send;
+}
+
 /// Active per-turn session-scoped work-items MCP credentials and optional Claude config file guard.
 pub struct ActiveSessionWorkItemsMcp {
     db: Arc<DeskDb>,
@@ -78,7 +87,7 @@ pub struct ActiveSessionWorkItemsMcp {
     revoked: bool,
     pub attachment: SessionWorkItemsMcpAttachment,
     _claude_config_guard: Option<TempMcpConfigFile>,
-    _report_server: Option<ReportMcpServer>,
+    _report_server: Option<ReportServerGuard>,
 }
 
 impl ActiveSessionWorkItemsMcp {
@@ -184,15 +193,8 @@ pub(crate) async fn maybe_prepare_session_work_items_mcp(
     let token = random_session_mcp_token().ok()?;
     let (url, server_name, report_server) = match scope {
         SessionMcpScope::Report => {
-            let server = ReportMcpServer::start(
-                Arc::clone(db),
-                Arc::clone(state),
-                Arc::clone(state.session.report_mcp_host.as_ref()?),
-                &token,
-            )
-            .await
-            .ok()?;
-            (server.url.clone(), "afdesk_harness", Some(server))
+            let (url, server) = state.start_report_server(Arc::clone(db), &token).await?;
+            (url, "afdesk_harness", Some(server))
         }
         SessionMcpScope::WorkItems | SessionMcpScope::WorkItemsAndReport => {
             let endpoint = state.local_mcp_endpoint()?;

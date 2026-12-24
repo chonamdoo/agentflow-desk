@@ -55,6 +55,36 @@ pub struct AutomationRuntime {
     pub data_dir: PathBuf,
 }
 
+impl crate::session_pr_feedback::PrFeedbackRuntime for AutomationRuntime {
+    fn db(&self) -> &Arc<DeskDb> {
+        &self.db
+    }
+
+    fn state(&self) -> &Arc<Batch3State> {
+        &self.state
+    }
+
+    fn realtime(&self) -> &Arc<Batch4State> {
+        &self.realtime
+    }
+
+    fn data_dir(&self) -> &std::path::Path {
+        &self.data_dir
+    }
+
+    async fn dispatch_event_deferred(
+        &self,
+        event_type: &str,
+        project_id: Option<&str>,
+        payload: &Value,
+        scope: &RecallProjectScope,
+    ) -> bool {
+        dispatch_automation_event_with_outcome(self, event_type, project_id, payload, scope)
+            .await
+            .1
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct AutomationSchedulerState {
     pub last_checked_ms: i64,

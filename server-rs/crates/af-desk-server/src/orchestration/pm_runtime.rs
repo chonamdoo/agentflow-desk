@@ -19,14 +19,16 @@ use super::fleet_projector::{ProjectBoardSnapshot, ProjectSnapshotFetcher, Proje
 use super::fleet_runtime::{
     AdmissionVerdict, AfBoardFetcher, OrchestrationRuntime, admit_pm_slice, reserve_pm_start,
 };
+#[cfg(test)]
+use super::pm_mcp::SharedReadBudget;
 use super::pm_mcp::{
     PmAdmission, PmAdmissionVerdict, PmDigestQuery, PmMcpBackend, PmMcpHandle, PmMcpTurn,
     PmMessage, PmMessageReceipt, PmMessageTarget, PmPlanCheck, PmPlanSlice, PmSliceVerdict,
-    PmStartRun, PmStartedRun, PmStatusQuery, PmStatusRow, PmToolError, SharedReadBudget,
-    WORKER_DIGEST_LABEL, start_pm_mcp_server,
+    PmStartRun, PmStartedRun, PmStatusQuery, PmStatusRow, PmToolError, WORKER_DIGEST_LABEL,
+    start_pm_mcp_server,
 };
 use super::pm_workflow;
-use super::role_wake::{RoleTarget, TurnWake};
+use super::role_wake::{RoleTarget, SessionInboxHost, TurnWake};
 use super::run_start::run_start_commits;
 use super::scope_runtime::{
     active_leases_from_slices_excluding_runs, compute_project_scope_status_for_board,
@@ -49,7 +51,7 @@ use crate::providers::{PmSwarmMcpAttachment, SupportedProvider};
 use crate::readonly_brief_mcp::BoxBackendFuture;
 use crate::routes_batch1::run_db;
 use crate::routes_batch3::Batch3State;
-use crate::routes_batch3::sessions_inbox_orch::deliver_user_message_to_session;
+use crate::session_runner::{PmTurnHandle, SessionTurnHost};
 use crate::swarm_scope_core::{
     CandidateSliceScope, DEFAULT_STERILE_GIT_TIMEOUT, resolve_head_oid_with_timeout,
 };
@@ -2346,16 +2348,16 @@ impl DeskPmBackend {
                         "a PM turn cannot message its own session",
                     ));
                 }
-                deliver_user_message_to_session(
-                    &self.db,
-                    &self.state,
-                    &self.realtime,
-                    &self.data_dir,
-                    &session_id,
-                    &message.message,
-                )
-                .await
-                .map_err(|(code, text)| PmToolError::new(code, text))?;
+                self.state
+                    .deliver_user_message(
+                        &self.db,
+                        &self.realtime,
+                        &self.data_dir,
+                        &session_id,
+                        &message.message,
+                    )
+                    .await
+                    .map_err(|(code, text)| PmToolError::new(code, text))?;
                 Ok(PmMessageReceipt {
                     delivered: true,
                     detail: None,
@@ -2757,12 +2759,30 @@ impl PmTurnMcp {
     }
 }
 
-/// Per-turn inputs for starting `afdesk_pm` on a PM role session.
-pub struct PmTurnSpec<'a> {
-    pub session: &'a af_desk_db::SessionRecord,
-    pub turn_wake: Option<&'a TurnWake>,
-    pub provider: SupportedProvider,
-    pub read_budget: SharedReadBudget,
+pub use crate::role_turn_types::PmTurnSpec;
+
+impl PmTurnHandle for PmTurnMcp {
+    fn pm_swarm_attachment(&self) -> PmSwarmMcpAttachment {
+        self.attachment()
+    }
+}
+
+impl SessionTurnHost for Arc<Batch3State> {
+    fn home_counter_line(&self) -> Option<String> {
+        crate::orchestration::fleet_runtime::home_counter_line(self.orchestration())
+    }
+
+    async fn start_pm_turn(
+        &self,
+        db: &Arc<DeskDb>,
+        realtime: &Arc<Batch4State>,
+        data_dir: &Path,
+        spec: PmTurnSpec<'_>,
+    ) -> Option<Box<dyn PmTurnHandle>> {
+        start_pm_turn_mcp(db, self, realtime, data_dir, spec)
+            .await
+            .map(|turn| Box::new(turn) as Box<dyn PmTurnHandle>)
+    }
 }
 
 pub async fn start_pm_turn_mcp(
@@ -2813,16 +2833,8 @@ pub async fn start_pm_turn_mcp(
     let handle = match target {
         RoleTarget::Pm(_) => start_pm_mcp_server(turn).await,
         RoleTarget::Orchestrator => {
-            super::pm_mcp::start_home_mcp_server(
-                turn,
-                crate::routes_batch3::sessions_inbox_orch::EnvRoleWakePort {
-                    db: Arc::clone(db),
-                    state: Arc::clone(state),
-                    realtime: Arc::clone(realtime),
-                    data_dir: data_dir.to_owned(),
-                },
-            )
-            .await
+            super::pm_mcp::start_home_mcp_server(turn, state.home_wake_port(db, realtime, data_dir))
+                .await
         }
     }
     .ok()?;

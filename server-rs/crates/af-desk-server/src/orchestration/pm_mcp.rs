@@ -1,7 +1,6 @@
 mod home;
 
 use super::fair_limits::StartPermit;
-use crate::routes_batch3::sessions_inbox_orch::EnvRoleWakePort;
 use std::convert::Infallible;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
@@ -25,7 +24,7 @@ use super::escalation::{
     EscalationDecision, EscalationSignals, EscalationStage, decide, record_escalation_decided,
 };
 use super::pm_workflow;
-use super::role_wake::{RoleTarget, WakeGrant};
+use super::role_wake::{HomeWakePort, RoleTarget, WakeGrant};
 use crate::mcp_contract::{
     ToolAnnotations, envelope_output_schema, err_tool_call_result, ok_tool_call_result,
 };
@@ -335,7 +334,7 @@ impl std::fmt::Debug for PmMcpAttachment {
 }
 
 struct PmShared {
-    home: Option<EnvRoleWakePort>,
+    home: Option<Box<dyn HomeWakePort>>,
     token: String,
     port: u16,
     turn: PmMcpTurn,
@@ -427,7 +426,7 @@ pub async fn start_pm_mcp_server(turn: PmMcpTurn) -> std::io::Result<PmMcpHandle
 
 pub(super) async fn start_home_mcp_server(
     turn: PmMcpTurn,
-    port: EnvRoleWakePort,
+    port: Box<dyn HomeWakePort>,
 ) -> std::io::Result<PmMcpHandle> {
     start_server(
         turn,
@@ -440,7 +439,7 @@ pub(super) async fn start_home_mcp_server(
 
 async fn start_server(
     turn: PmMcpTurn,
-    home: Option<EnvRoleWakePort>,
+    home: Option<Box<dyn HomeWakePort>>,
     #[cfg(test)] after_claim_hook: Option<Arc<dyn Fn() + Send + Sync>>,
 ) -> std::io::Result<PmMcpHandle> {
     let grant_project = match turn.grant.target() {
@@ -1061,7 +1060,7 @@ impl PmShared {
 
     async fn run_tool(&self, name: &str, args: &Map<String, Value>) -> Result<Value, PmToolError> {
         if let Some(port) = &self.home {
-            return home::call(self, port, name, args).await;
+            return home::call(self, port.as_ref(), name, args).await;
         }
         match name {
             PM_TOOL_GET_PROJECT_STATUS => self.get_project_status(args).await,
