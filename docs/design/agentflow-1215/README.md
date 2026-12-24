@@ -34,6 +34,8 @@ node docs/design/agentflow-1215/generate-tokens.mjs
 - 선택된 프로젝트는 배경으로 구분합니다. 키보드 포커스는 표시합니다. 실제 앱의 동작은 [리뷰 기준](../../../REVIEW.md)에 따라 별도로 검증합니다.
 - `node docs/design/agentflow-1215/check-preview-colors.mjs`로 업데이트 6개 상태를 네 플랫폼의 양쪽 테마에서 확인합니다. 시안 폴더를 내려받으면 오프라인에서도 열 수 있습니다.
 - `node docs/design/agentflow-1215/check-gallery.mjs`로 갤러리와 홈 D안의 실제 연결, 테마, 입력 후보를 확인합니다.
+- `node docs/design/agentflow-1215/check-popup-close.mjs`로 승인과 삭제 팝업을 `Escape`와 바깥 누르기로 닫는 규칙, 로컬 모델 스위치, 말로 적은 일정을 확인합니다.
+- `node docs/design/agentflow-1215/check-screen-states.mjs`로 단계별 모델의 로그인과 파일 수정 가능 여부, 실행 위치의 도구 목록, 배운 점 고치기와 빼기, 봇 목표, 올리지 않기, 판정 저장, 계정 화면의 처음 보는 도구와 로그인 없는 도구를 네 기기에서 확인합니다.
 - `node docs/design/agentflow-1215/check-wireframe-theme.mjs`로 화면 유형별 테마 전환과 로고를 확인합니다.
 - [홈 D안](../../../design/ui/agentflow/index.html?device=Mac&theme=light#d-start)을 직접 열 수 있습니다. `?embed&device=Web&theme=dark&screen=d-start`는 갤러리 바깥에 넣는 미리보기 주소입니다. `node docs/design/agentflow-1215/check-final-composer.mjs`로 입력창과 좁은 화면의 사용량 메뉴를 확인합니다.
 - `node docs/design/agentflow-1215/check-subscription-navigation.mjs`로 서비스별 구독과 좁은 사이드바의 더보기, 리포트 연결, 휴대폰 메뉴를 닫은 뒤 초안 복구를 확인합니다.
@@ -45,10 +47,10 @@ node docs/design/agentflow-1215/generate-tokens.mjs
 
 | 구분 | 화면 ID 수 | 기기·테마 조합 수 |
 | --- | ---: | ---: |
-| 정적 시안 | 278 | 1,678 |
+| 정적 시안 | 357 | 2,184 |
 | 첫 설정과 오류 복구 | 12 | 78 |
 | 프로젝트 대화·그룹 대화·전송 결과 확인 | 3 | 24 |
-| 합계 | 293 | 1,780 |
+| 합계 | 372 | 2,286 |
 
 기기, 화면 ID, 테마, 표시 내용, 배경색, 글자색, 포커스 색, 화면 크기와 가로 넘침을 검사합니다. 첫 설정은 `#af-first-run`의 Shadow DOM에서 단계별 요소가 보이는지 확인합니다. 설치·로그인·로그인 실패는 Mac 전용입니다. 다른 기기에서 Mac으로 전환되는 경우는 합계에 넣지 않습니다.
 
