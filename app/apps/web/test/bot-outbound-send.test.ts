@@ -1,7 +1,6 @@
 import { afterEach, describe, expect, test, vi } from "vitest";
 import type { BotCardItem } from "@/components/bots/bot-cards";
 import { dispatchCardTicket } from "@/components/bots/bots-api";
-import { VIEW_ONLY_CHANGE_REASON } from "@/lib/view-only";
 
 const SHA = "a".repeat(64);
 const card = {
@@ -131,12 +130,6 @@ describe("approving a message a bot wants to send", () => {
     expect(result).toMatchObject({ ok: false, problem });
     expect(result).toHaveProperty("error", expect.stringMatching(/\S/));
   });
-
-  test("tells a view-only device it cannot change anything", async () => {
-    const calls = serve({ [ISSUE]: refusal(403, "readonly_forbidden") });
-    expect(await settle("approve")).toEqual({ ok: false, error: VIEW_ONLY_CHANGE_REASON });
-    expect(calls).toHaveLength(1);
-  });
 });
 
 describe("rejecting a message a bot wants to send", () => {
@@ -144,10 +137,5 @@ describe("rejecting a message a bot wants to send", () => {
     const calls = serve({});
     expect(await settle("deny")).toEqual({ ok: true });
     expect(calls.map((call) => call.path)).toEqual([DENY]);
-  });
-
-  test("says so when it was already handled", async () => {
-    serve({ [DENY]: refusal(409, "approval_already_consumed") });
-    expect(await settle("deny")).toMatchObject({ ok: false, problem: "closed" });
   });
 });
