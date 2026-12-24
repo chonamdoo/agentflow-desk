@@ -846,6 +846,8 @@ card_state(req, run):
 
 §26.1의 봇 워크플로 조건식 오류는 Desk DB/HTTP 실행 기록에만 적용한다. 정의 검증 실패는 HTTP `400 invalid_workflow_definition`으로 거절하고 실행이나 인계 소비를 진행하지 않는다. 실행 중 `check`의 거짓 결과는 `E_WORKFLOW_CHECK_FAILED`다. 실행 중 조건식 입력 오류(`PredicateError`)는 `E_WORKFLOW_PREDICATE_INVALID`, `E_WORKFLOW_PREDICATE_STATE_MISSING`, `E_WORKFLOW_PREDICATE_STATE_NOT_NUMBER`로 구분해 해당 단계와 실행을 `failed`/`FAILED`로 기록한다. 기존 CLI 종료 코드는 유지한다.
 
+장애 `link`·`merge`·`reassign`·`tracking`은 필요한 값이 없으면 `400 invalid_request`로 거절하고 아무것도 바꾸지 않는다. `tracking`에서 `assigned`의 `false`와, `coreTrack`·`deskTrack`·트랙 안 `issueRef`·`independentReview`의 `reviewer`·`reviewedSha`의 `null`은 지우는 값으로 받는다. 그 밖의 칸의 `null`은 바꿀 값으로 치지 않는다. 지우기도 기존 기록 보호와 리뷰 판정 검사를 통과해야 한다. 병합된 트랙을 통째로 지우면 `409 immutable_merge_history`(트랙 안 `issueRef`의 `null`은 병합 뒤에도 받는다), 판정에 필요한 리뷰어나 SHA를 비우면 `400 reviewer_required`·`400 review_sha_required`로 거절한다.
+
 ---
 
 ## 12. 기한
@@ -1170,12 +1172,16 @@ PM과 Orchestrator의 턴을 시작시키는 호스트 함수는 **하나**다(`
 - **`afdesk_pm` 5-도구 루프백 MCP 계약 (`M2`/`M3`, `HD-3 (가)`, 2026-12-09).**
   - 프로젝트 PM 세션의 루프백 MCP 서버(`afdesk_pm`)는 `M2` C16 상위 호환 5개 도구(`get_project_status`, `start_session`, `message_session`, `plan_slices`, `read_worker_digest`)만 노출한다. 기존 외부 터미널 `stdio` 브리지 `af-leader-mcp`(`ADR-0030`)는 2026-12-09 소유자 승인(`HD-3 (가)`)에 따라 선제 Unship(삭제)하며, 본 `afdesk_pm` 계약과 후속 서버 구현으로 대체한다. 1단계에서 `C-2` `af` 코딩 워커 프로바이더(`--provider claude | codex`)는 변경하지 않는다(`HD-2 (나)`는 `agentFlow` `afdesk/7` 이후 2단계 범위).
   - 단계 ④의 `plan_slices`는 각 슬라이스의 작업 지시 `task`를 필수로 받는다. 앞뒤 공백을 제거한 값은 1~8,000바이트다. `af start`의 위치 인자로 전달할 수 있도록 첫 글자 `-`와 NUL 문자를 거절한다. 호스트는 이 값을 계획 본문에 저장하고 `plan_sha`에 포함한다. 승인 카드는 이 값을 표시하고, 호스트는 승인 뒤 같은 값을 `af start`의 작업 인자로 전달한다.
+  - **작업 흐름 고르기 (#2874, 2026-12-23).** `start_session`은 `composition`을 선택으로 받는다. 값은 `GET /api/af/compositions`가 주는 `selector`이고, 내장 흐름과 사용자가 만든 흐름을 똑같이 다룬다. 값이 없으면 지금과 같은 인자로 시작한다.
+    - 호스트는 슬라이스를 만들기 전에 그 프로젝트의 목록과 같은 검사로 확인한다. 없으면 `composition_not_found`, 쓸 수 없으면 `composition_invalid`, 관리형 시작에서만 되는 흐름이면 `composition_needs_managed`이고 쓰기 0, 시작 0이다.
+    - 고를 수 있는 목록은 `get_project_status`에 `filter: "workflow"`를 주어 읽는다. 도구 수 5개는 그대로다. 다른 조회의 결과는 바뀌지 않는다.
   - **정직한 4-힌트 `annotations`:** 읽기 2종(`get_project_status`, `read_worker_digest`)은 `readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false`, 쓰기 3종(`start_session`, `message_session`, `plan_slices`)은 `readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false`를 선언한다.
   - **단일 봉투 및 이중 응답:** 모든 도구 응답은 `{schema, ok, error, data}` 단일 봉투를 사용하며 `structuredContent`와 `content[0].text`를 함께 반환한다.
   - **Class A 호스트 브리지 7대 가드:** (1) `127.0.0.1` 루프백 전용 + 턴별 Bearer 토큰 상수 시간 대조·`Host` 검증·`Origin` 거절, (2) `accept()` 동시 연결 세마포어 상한 `>= 32` 및 요청 본문·읽기 기한 제한, (3) `provenance == user`와 `user_turn_id` 결속(단계 ③ `K=1` 단일 슬라이스 즉시 슬롯; 비사용자 턴 및 `message_pm` 연쇄 시작 차단), (4) 단계 ④(`K >= 2`) `plan_slices` 보호 경로·`frozen[]`·`ACTIVE` 임대 교집합 차단 및 사람 승인 CAS(`plan_sha`) 선행, (5) `start_attempted=1` 선영속 + `estop_epoch` 재확인 및 취소된 카드/origin 재기동·메시지(`409`) 차단, (6) `af` 호출은 §7.1 단일 호출기(`cli.rs`)만 경유하며 카드 고정 `(provider, model, effort)` 임의 대체 금지, (7) 출력 `af-redact` 마스킹 후 바이트 상한 `<= 4,096 B` 강제(`read_worker_digest`는 `[에이전트 보고(미검증)]` 표식 포함).
 - **다중 프로젝트 트리아지 바이트 예산 페이지네이션 (`afdesk.fleet-triage/1`, `M3`, `HD-3 (가)`, 2026-12-09).**
   - `get_all_status` / `afdesk.fleet-triage/1`은 예외 우선 순위(`conflict`/`blocked` > `needs_you` > `ready_to_merge` > `stale`/`lock_stuck`)로 정렬하고, 직렬화 페이지 크기를 바이트 예산 `<= 4,096 B`(보조 행 상한 `max_rows = 20`) 안으로 제한한다.
   - 결정론적 keyset `cursor`(필터 해시 + 정렬 키 결속; 손상·필터 불일치 커서는 거절)를 반환하며, 단일 행이 예산을 넘더라도 UTF-8 안전 절단(`truncated: true`)으로 페이지당 최소 1행 전진(forward progress)을 보장한다.
+- **PM 대화 열기의 응답.** `POST /api/orchestration/projects/:id/pm`의 응답 `seq`는 PM 대화를 새로 만들었으면 0보다 크고, 이미 있던 대화를 돌려주면 0이다.
 
 ## 19. `af-board/1`에 더하는 필드 (M1, M2)
 
@@ -1258,7 +1264,7 @@ CREATE TABLE meta  (k TEXT PRIMARY KEY, v TEXT);
 
 ### 20.3 서버 메모리의 계산 INBOX (A/B)
 
-- af 출처의 INBOX 항목은 서버 DB에 행을 만들지 않고 읽을 때 계산해 합친다(`M1.md` C12). id는 `af:`로 시작하고, 서버는 `af:`로 시작하는 id의 DB 행을 만들지 않는다. Rust 서버가 계산하는 항목은 최신 보드 안정 필드 `actions[]`(및 `actions[]`가 비고 `waiting.kind == "human"`일 때의 대체 안내, 비안정 `waiting_on` 미사용)에서 유도하는 Class A 세 종류(`approval`, `question`, `spec_approval` — `AFDESK_B_OFF=1`에서도 유지, DB 미저장), 붙이기 루프의 Class B 두 종류(`attach_failed`, `attach_stalled` — `AFDESK_B_OFF=1`이면 0건), 실행 중 sterile-git 경로 겹침의 Class A 한 종류(`conflict` — `AFDESK_B_OFF=1`에서도 유지)다.
+- af 출처의 INBOX 항목은 서버 DB에 행을 만들지 않고 읽을 때 계산해 합친다(`M1.md` C12). id는 `af:`로 시작하고, 서버는 `af:`로 시작하는 id의 DB 행을 만들지 않는다. Rust 서버가 계산하는 항목은 최신 보드 안정 필드 `actions[]`(및 `actions[]`가 비고 `waiting.kind == "human"`일 때의 대체 안내, 비안정 `waiting_on` 미사용)에서 유도하는 Class A 세 종류(`approval`, `question`, `spec_approval` — `AFDESK_B_OFF=1`에서도 유지, DB 미저장), 붙이기 루프의 Class B 두 종류(`attach_failed`, `attach_stalled` — `AFDESK_B_OFF=1`이면 0건), PR 관측의 Class B 두 항목(종류는 기존 `run_failed`, id 끝 `merge_mismatch`·`pr_unreachable` — `AFDESK_B_OFF=1`이면 0건), 실행 중 sterile-git 경로 겹침의 Class A 한 종류(`conflict` — `AFDESK_B_OFF=1`에서도 유지)다.
 
   | `kind` | `id` | 보이는 동안 | `notify` | `resolution.af` |
   |---|---|---|---|---|
@@ -1267,9 +1273,11 @@ CREATE TABLE meta  (k TEXT PRIMARY KEY, v TEXT);
   | `spec_approval` | `af:<project>:<card key>:spec_approval:<i>` | 최신 보드에서 `card_state == "NEEDS_YOU"`이고 해당 run의 `actions[i].op`이 `spec_approve` 또는 `spec_confirm`인 동안 (Class A) | `needs_you` | `{op: "act", endpoint: "/api/af/act", body: {project, run, op, index, action_key}, project, cardKey, run, action, argv}` |
   | `attach_failed` | `af:<project>:<card key>:attach_failed` | 그 카드가 되풀이 제한으로 쉬는 동안 (Class B) | `failure` | `{project, cardKey, run, exitCode, stderrTail, backoffUntil}` |
   | `attach_stalled` | `af:<project>:<card key>:attach_stalled` | 그 카드가 정체 상한으로 멈춘 동안 (Class B) | `needs_you` | `{project, cardKey, run, attempt, waitingKind, cardState, turns}` |
+  | `run_failed` | `af:<project>:<card key>:<run>:merge_mismatch` | 카드가 `PR_OPEN`이고, GitHub에서 병합된 그 PR을 `af merge --observed`가 `sha_mismatch`로 거절한 동안 (Class B) | `failure` | `{project, cardKey, run, pr, reason}` |
+  | `run_failed` | `af:<project>:<card key>:<run>:pr_unreachable` | 카드가 `PR_OPEN`이고, 그 PR 읽기 실패가 10분 이상 이어진 때부터 다음 읽기 성공까지 (Class B). GitHub 제한으로 기다린 시간은 10분에서 뺀다 | `failure` | `{project, cardKey, run, pr, reason}` |
   | `conflict` | `af:<project>:<card key>:conflict` | 실행 중 sterile-git(`base_oid..HEAD` ∪ `status --porcelain=v1 -z -uall`) 경로 겹침이 미해소인 동안 (Class A) | `needs_you` | `{project, cardKey, run, overlappingRuns[], overlappingPaths[]}` |
 
-  `attach_failed`·`attach_stalled`는 `status: "open"`, `priority: "high"`이고, 가장 최근 board에서 그 카드가 `IDLE`, 같은 run, 호스트가 자기일 때만 보인다. `stderrTail`은 `af-redact`를 지난 로그의 끝 2,000자 이하다. `conflict`는 `status: "open"`, `priority: "high"`이며 실행 중 sterile-git 경로 겹침이 감지될 때 발행한다: 임의 동결(freeze)이나 자동 `af abort`를 수행하지 않고 겹치는 신규 대기 슬라이스 입장만 보류하며, 충돌이 해소될 때까지 보드의 완료 표시(`done` 판정)를 비워 둔다(`design/model/src/bin/swarm_board_model.rs` `B2`/`B3`; `af` 원장의 `run.done` 진실 자체는 직접 수정하지 않는다).
+  `attach_failed`·`attach_stalled`는 `status: "open"`, `priority: "high"`이고, 가장 최근 board에서 그 카드가 `IDLE`, 같은 run, 호스트가 자기일 때만 보인다. PR 관측의 두 `run_failed` 항목도 `status: "open"`, `priority: "high"`이고 관측 회차(1분)마다 board와 다시 맞춘다. `pr`은 `{number, url}`, `reason`은 `af-redact`를 지난 300자 이하의 `af`·`gh` 응답이다. `stderrTail`은 `af-redact`를 지난 로그의 끝 2,000자 이하다. `conflict`는 `status: "open"`, `priority: "high"`이며 실행 중 sterile-git 경로 겹침이 감지될 때 발행한다: 임의 동결(freeze)이나 자동 `af abort`를 수행하지 않고 겹치는 신규 대기 슬라이스 입장만 보류하며, 충돌이 해소될 때까지 보드의 완료 표시(`done` 판정)를 비워 둔다(`design/model/src/bin/swarm_board_model.rs` `B2`/`B3`; `af` 원장의 `run.done` 진실 자체는 직접 수정하지 않는다).
 - **읽기.** `GET /api/inbox`(`status`가 없거나 `open`일 때. `projectId`가 있으면 그 프로젝트의 것만), `GET /api/inbox/counts`, `GET /api/inbox/:id`, `GET /api/snapshot`의 `inbox`에 합친다. DB 항목 뒤에 계산 항목을 id 오름차순으로 붙인다.
 - **알림.** 계산 항목이 생기거나 바뀌거나 없어지면 WS로 `{"type":"inbox","items":[…],"afInboxVersion":{"serverId","revision"}}`를 보낸다. `items`는 스냅숏의 `inbox`와 같은 전체 목록이다. `serverId`는 서버 프로세스가 뜰 때 만든 값이고 `revision`은 계산 조각을 내보낼 때마다(스냅숏 응답 포함) 1씩 는다. 사건 로그에 적지 않는다.
 - **바꾸는 요청.** id가 `af:`로 시작하면 `POST /api/inbox/:id/resolve`와 `retry`는 409 `af_inbox_read_only`이고 문구에 쓸 조작을 적는다(붙이기 항목은 §7.3의 "다시 붙이기", `conflict` 항목은 겹치는 워킹트리·슬라이스 경로 해소 및 사람 조정 안내). `POST /api/inbox/dismiss`와 `restore`는 그 id를 건너뛰고 응답의 `skippedAfIds`에 적는다.
@@ -1835,7 +1843,7 @@ gates:
     | `expectedVersion` 지정 후 불일치 | 낙관적 동시성 위반 차단 | `409 account_switch_blocked`, `blockReason: "switch_conflict"` |
     | 실행 중 턴 / 승인 대기 / CLI 갱신 중 | `#1983`부터 기존 `409 turn_running`을 `account_switch_blocked` + `blockReason`으로 통합(§28 `reason`과 미중복) | `409 account_switch_blocked`, `blockReason: "turn_running" \| "approval_pending" \| "provider_update_in_progress"` |
 
-  - **동시 실행·외부 변경 차단:** 서로 다른 프로젝트 A·B가 같은 프로바이더의 서로 다른 격리 계정으로 동시 실행·역순 완료할 때 실행 환경·모델·권한·초안·승인 대상·캐시·기록·사용량 귀속이 섞이지 않아야 하며, 동시 다중 계정 실행을 지원하지 않는 조합(`concurrentMultiAccount: false`)은 두 번째 실행 전에 `409 account_concurrent_unsupported`로 중단한다. 실행 직전·앱 복귀·설정 진입 때 외부 로그인 변경이나 권한 세대 불일치가 감지되면 입력을 보존하고 `409 account_identity_unverified`로 재확인을 요청한다.
+  - **동시 실행·외부 변경 차단:** 서로 다른 프로젝트 A·B가 같은 프로바이더의 서로 다른 격리 계정으로 동시 실행·역순 완료할 때 실행 환경·모델·권한·초안·승인 대상·캐시·기록·사용량 귀속이 섞이지 않아야 하며, 동시 다중 계정 실행을 지원하지 않는 조합(`concurrentMultiAccount: false`)은 두 번째 실행 전에 `409 account_concurrent_unsupported`로 중단한다. 실행 직전·앱 복귀·설정 진입 때 외부 로그인 변경이나 권한 세대 불일치가 감지되면 입력을 보존하고 `409 account_identity_unverified`로 재확인을 요청한다. 로그인 실패 뒤 기존 대화를 재개하지 않고 새 대화를 열 때는, 신원이 같거나 비교할 신원 값이 없으면(프로바이더가 주지 않거나, 서버를 다시 켜서 기록이 없을 때) Desk에 저장된 그 대화의 이전 내용을 새 대화로 보내고, 신원이 다르다고 확인되거나 기억하는 신원이 있는데 확인하지 못하면 보내지 않는다(`#2738`). 한 번 보내지 않기로 한 대화와 거기서 이어진 새 대화에는, 서버를 다시 켤 때까지 신원이 같아도 보내지 않는다. 이 규칙은 로그인 실패 때문에 새로 여는 대화에만 적용하고, 계정 전환, 인용, 자동 압축, 봇이 실패한 뒤의 다음 말이 이전 내용을 보내는 동작은 정하지 않는다.
 - **개별 로그아웃 · 앱 연결 해제 · 기기 연결 해제 분리 (`#1982`).**
   - **공식 개별 로그아웃 (소유자·호스트 전용, `POST /api/provider-accounts/:id/logout`):** 제공자 능력 표에서 `individualLogout == true`가 확인된 조합에서만 해당 격리 프로필에 공식 로그아웃을 실행한다. 공식 개별 로그아웃이 불가능하면 **전체 로그아웃을 대신 실행하지 않고** `409 account_logout_unsupported`로 거절한다. 대상 계정에 실행 중 작업·승인 대기가 있으면 해당 요청만 `409 account_switch_blocked`(`blockReason: "turn_running" | "approval_pending"`)로 보류하며, 다른 계정 B가 실행 중이어도 유휴 계정 A만 격리 로그아웃할 수 있어야 한다.
   - **이 앱의 연결 해제 (소유자 전용, 기존 `DELETE /api/provider-accounts/:id`):** Desk의 계정 등록·프로젝트 기본 지정·캐시만 해제한다(호스트 OS 자격 증명 파일 삭제나 전체 로그아웃 미실행). 대상 계정에 실행 중인 턴이나 미결 승인 대기가 있으면 개별 로그아웃과 동일하게 `409 account_switch_blocked`(`blockReason: "turn_running" | "approval_pending"`)로 거절하고 진행 중 작업을 강제 종료하지 않는다. 유휴 상태에서 해제가 성공하면 같은 트랜잭션에서 해당 계정이 지정된 프로젝트 기본값(`projects.defaultAccounts`)을 `null`로 비우고 권한·캐시를 무효화하며, 이 계정을 명시 지정한 루틴·자동화의 다음 실행은 자동 대체 없이 §30.2 순서 6의 `account_unavailable`로 실패 종결한다. 다른 계정의 CLI와 기존 대화·계정별 사용량 기록은 보존하고 지연 응답을 재표시하지 않는다.
@@ -2817,6 +2825,7 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
    - 배포와 복귀는 §23.1의 호스트 명령으로만 한다. `app.self_update`는 계속 `disabled`이고 `POST /api/updates/{install,restart,rollback}`은 계속 `503`이다. `canRollback`도 `false`를 유지한다. 웹에 설치와 되돌리기 버튼을 만들지 않는다.
    - 결과는 새 읽기 전용 경로 `GET /api/updates/deployment`가 준다. 결정 1의 `GET /api/updates` 21개 키는 바꾸지 않는다. 소유자 세션만 읽는다. 모바일과 `qa:node` 토큰은 `403 forbidden`이다.
    - 표지 `updates.server_deployment`로 이 경로를 닫는다(§28의 정적 라우트 게이트). `#2577`이 기본 `disabled`(`503 capability_unavailable`)로 등록하고, `#2578`이 실제 VM의 기록부터 화면까지 이어진 것을 확인한 뒤 연다. 그 전에는 화면에서 숨긴다.
+   - 서버는 환경변수 `AFDESK_SERVER_DEPLOYMENT_ROOT`가 절대 경로일 때만 이 표지를 켠다. 값은 §23.1의 경로(`/opt/afdesk`, `/var/lib/afdesk` 등) 앞에 붙는 뿌리이고 운영 값은 `/`다. 값이 없거나 상대 경로면 `disabled`(`503 capability_unavailable`)다. 이 경로는 응답에 넣지 않는다.
    - 응답은 `{ "state", "kind", "currentRelease", "previousRelease", "targetRelease", "reason", "verified", "finishedAt" }`이다. 호스트 경로, 볼륨 일련번호, 구조 지문, 백업 정보는 넣지 않는다.
 
    | `state` | 배포 기록 | 화면의 뜻 |
@@ -4268,10 +4277,28 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 ### 2026-12-23 · #3150 끝나지 않은 `projection.db` 쓰기를 기동 때 되돌리기
 
 `§20.1`에 기동 때의 복구를 적고 `boot-hold`의 켜 두는 경로 목록에 더했다. 되돌리는 것은 끝나지 않은 쓰기뿐이라 내용은 마지막으로 끝난 쓰기와 같다. 스냅숏 갱신 규칙은 그대로다. 근거: 소유자 승인(12-23 22:18)과 #3150.
+### 2026-12-23 · #2705 (#2691) PM 대화 열기 응답의 `seq`
+
+`§18.4`에 `POST /api/orchestration/projects/:id/pm`의 응답 `seq` 뜻을 적었다. 서버 동작은 바꾸지 않았다. 휴대폰 앱은 이 값으로 새 대화와 있던 대화를 가른다.
 
 ### 2026-12-23 · #2715 휴대폰에서도 `af` 승인·결정에 답하기
 
 `§19`의 `POST /api/af/act`를 표준 휴대폰(`mobile:standard`)에도 열었다. 프로젝트가 제한된 휴대폰은 허용된 프로젝트에만 답한다. 실행 직전의 보드 대조, `body.argv` 금지, 보기 전용 거절은 그대로다. 소유자가 2026-12-23에 정했다: "병렬도 왜 맥에서만 승인야 폰 사용자는?"
+### 2026-12-23 · #2577 배포 기록을 읽는 위치
+
+§38의 5번에 환경변수 `AFDESK_SERVER_DEPLOYMENT_ROOT`를 적었다. 값이 없으면 표지 `updates.server_deployment`는 전처럼 꺼져 있다. 실제 배포와 권한은 바뀌지 않는다. 영향 범위는 `af-desk-server`다.
+
+### 2026-12-23 · #2738 로그인 실패 뒤 새 대화로 보내는 이전 내용
+
+`§26.7`의 "동시 실행·외부 변경 차단"에 로그인 실패 뒤의 규칙을 더했다. 로그인이 한 번 실패하면 서버는 기존 대화를 재개하지 않는데, 이때 이전 내용까지 빠져 같은 계정으로 다시 로그인한 사용자도 맥락을 잃었다. 비교할 신원 값이 없으면 다른 계정으로 로그인했어도 이전 내용이 간다. 프로바이더가 신원 값을 주지 않는 경우는 소유자가 2026-12-23에 승인했고([기록](https://github.com/chonamdoo/agentflow-desk/issues/2738#issuecomment-7976440293)), 서버를 다시 켜서 기록이 없는 경우는 PM이 2026-12-23에 확인했다. 구현은 `#2886`이다. 계정 전환, 인용, 자동 압축, 봇의 일반적인 다음 말이 이전 내용을 보내는 동작은 이 결정에 들어가지 않는다. `retryPrompt`·`lastPrompt` 금지도 그대로다.
+
+### 2026-12-23 · #2874 PM이 작업을 시작할 때 작업 흐름을 고르는 계약
+
+`§18.4`의 `afdesk_pm` 계약에 `start_session`의 선택 인자 `composition`과 거절 코드 3개, `get_project_status`의 `filter: "workflow"` 목록을 더했다. 근거는 PM 승인(2026-12-23)이다: PM이 작업 흐름을 고르고, 사용자가 만든 흐름도 포함한다. 프로젝트의 kit가 `afdesk/5`를 지원하지 않으면 사용자가 만든 흐름은 화면과 똑같이 쓸 수 없는 흐름이고 `composition_invalid`다. 흐름을 고르지 않은 시작은 `af`로 가는 인자가 전과 같다. `plan_slices`는 전처럼 `composition`을 받지 않는다. 계획 본문, `plan_sha`, 승인 화면을 함께 바꾸는 것은 다음 PR의 몫이다. 도구 수, 권한, `af` 동사와 판은 바뀌지 않는다. 영향 범위는 `af-desk-server`다.
+
+### 2026-12-23 · #2661 밖에서 병합한 PR의 문제를 확인함에 표시
+
+소유자 승인(2026-12-23)에 따라 `§20.3`의 계산 INBOX에 PR 관측 항목 두 줄(`merge_mismatch`, `pr_unreachable`)을 더했다. 새 `kind`와 `notify` 값을 만들지 않고 기존 `run_failed`·`failure`를 쓴다. 서버 DB에 저장하지 않으며, 서버를 다시 켜면 `merge_mismatch`는 첫 관측에서 다시 생기고 `pr_unreachable`은 10분을 다시 센다. 닿는 곳은 `server-rs/crates/af-desk-server`다.
 
 ### 2026-12-22 · #2587 (#2586) 프로바이더 설명자 필드와 새 프로바이더의 한 번 채움
 

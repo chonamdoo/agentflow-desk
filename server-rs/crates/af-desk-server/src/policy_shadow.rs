@@ -1311,11 +1311,26 @@ fn registered_provider_home_env_vars() -> Vec<(&'static str, bool)> {
             descriptor.account_env.profile_dir.env_var_name(),
             descriptor.login_store.is_none(),
         );
-        if !env_vars.contains(&entry) {
+        if !entry.0.is_empty() && !env_vars.contains(&entry) {
             env_vars.push(entry);
         }
     }
     env_vars
+}
+
+fn is_macos_private_path(folded: &str) -> bool {
+    cfg!(target_os = "macos")
+        && ["/etc", "/tmp", "/var"]
+            .iter()
+            .any(|root| path_equals_or_under_folded(folded, root))
+}
+
+fn login_name_key(path: &Path) -> String {
+    let folded = fold_path_case(&normalize_lexical_path(path));
+    match folded.strip_prefix("/private") {
+        Some(rest) if is_macos_private_path(rest) => rest.to_string(),
+        _ => folded,
+    }
 }
 
 pub(crate) struct LoginGuard {
@@ -1357,11 +1372,16 @@ impl LoginGuard {
                 resolved_dirs.push(dir);
             }
         }
+        let base_home_keys: Vec<String> = base_home_dirs
+            .iter()
+            .map(|dir| login_name_key(Path::new(dir)))
+            .collect();
         let covered_by_base_home = |candidate: &String| {
-            let prefix = format!("{candidate}/");
-            base_home_dirs
+            let key = login_name_key(Path::new(candidate));
+            let prefix = format!("{key}/");
+            base_home_keys
                 .iter()
-                .any(|existing| existing == candidate || existing.starts_with(&prefix))
+                .any(|existing| *existing == key || existing.starts_with(&prefix))
         };
         let mut login_store_names: Vec<String> = provider_home_env_values
             .iter()
@@ -1375,9 +1395,10 @@ impl LoginGuard {
                 PathBuf::from(resolve_path_for_policy(&home_path)),
                 PathBuf::from(normalize_lexical_path(&home_path)),
             ];
+            let home_key = login_name_key(&home_path);
             login_store_names.retain(|name| {
-                !Path::new(name)
-                    .strip_prefix(&home_names[1])
+                !Path::new(&login_name_key(Path::new(name)))
+                    .strip_prefix(&home_key)
                     .is_ok_and(|rel| {
                         let name = home_names[0].join(rel);
                         covered_by_base_home(&normalize_slash_path(&name.to_string_lossy()))
@@ -1425,17 +1446,22 @@ impl LoginGuard {
     }
 
     pub(crate) fn blocks_by_name(&self, path: &Path) -> bool {
-        let target = fold_path_case(&normalize_lexical_path(path));
+        let target = login_name_key(path);
         self.login_store_names
             .iter()
-            .any(|dir| path_equals_or_under_folded(&target, &fold_path_case(dir)))
+            .any(|dir| path_equals_or_under_folded(&target, &login_name_key(Path::new(dir))))
     }
 
     pub(crate) fn into_dirs(self) -> Vec<String> {
         let mut dirs = self.resolved_dirs;
-        for dir in self.login_store_names {
-            if !dirs.contains(&dir) {
-                dirs.push(dir);
+        for name in self.login_store_names {
+            let key = login_name_key(Path::new(&name));
+            let private_names =
+                is_macos_private_path(&key).then(|| [format!("/private{key}"), key]);
+            for dir in private_names.into_iter().flatten().chain([name]) {
+                if !dirs.contains(&dir) {
+                    dirs.push(dir);
+                }
             }
         }
         dirs
@@ -3468,8 +3494,9 @@ mod tests {
         let env_vars = registered_provider_home_env_vars();
         for descriptor in crate::providers::registered_descriptors() {
             let env_key = descriptor.account_env.profile_dir.env_var_name();
-            assert!(
+            assert_eq!(
                 env_vars.iter().any(|(key, _)| *key == env_key),
+                !env_key.is_empty(),
                 "{} {env_key}: {env_vars:?}",
                 descriptor.id
             );
@@ -3548,7 +3575,6 @@ mod tests {
                 ("CODEX_HOME", true),
                 ("AGY_HOME", false),
                 ("SYNTHETIC_HOME", false),
-                ("", true),
             ]
         );
     }
