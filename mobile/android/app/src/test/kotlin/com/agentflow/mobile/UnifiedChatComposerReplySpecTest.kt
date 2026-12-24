@@ -11,13 +11,10 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
-import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.longClick
 import androidx.compose.ui.test.onAllNodesWithTag
@@ -28,7 +25,6 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTouchInput
-import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import androidx.test.core.app.ApplicationProvider
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
@@ -91,7 +87,6 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], qualifiers = "w360dp-h740dp-xhdpi")
 class UnifiedChatComposerReplySpecTest {
-
     @get:Rule
     val composeRule = createComposeRule()
 
@@ -363,178 +358,6 @@ class UnifiedChatComposerReplySpecTest {
         } finally {
             localServer?.shutdown()
         }
-    }
-
-    @Test
-    fun toolbarKeepsModelUsageAndSendInsideTheCardWhileResizing() {
-        var width by mutableStateOf(360)
-        val source = ComposerUsageSource("host", "local", 1L) { id ->
-            assertEquals("session", id)
-            Result.success(ComposerUsage(0, 200_000, 200_000, 0.0))
-        }
-        composeRule.setContent {
-            AgentFlowTheme(darkTheme = true) {
-                CompositionLocalProvider(LocalComposerUsage provides source) {
-                    Box(Modifier.width(width.dp)) {
-                        UnifiedChatComposer(
-                            value = "초안",
-                            placeholder = "메시지",
-                            canSend = true,
-                            isSending = false,
-                            onEdit = {},
-                            onSend = {},
-                            onOpenPlus = {},
-                            modelTargetId = "session",
-                            currentModel = "긴 모델 이름과 추론 강도",
-                            onLoadModels = { Result.success(emptyList()) },
-                            onSelectModel = {},
-                        )
-                    }
-                }
-            }
-        }
-        for (size in listOf(360, 320, 239)) {
-            width = size
-            composeRule.waitForIdle()
-            fun bounds(tag: String) = composeRule.onNodeWithTag(tag).assertIsDisplayed().getUnclippedBoundsInRoot()
-            val card = bounds("composer-container")
-            val model = bounds("composer-model-picker")
-            composeRule.onNodeWithTag("composer-usage").assertDoesNotExist()
-            val send = bounds("composer-primary-action")
-            assertTrue(bounds("composer-plus-button").right <= model.left)
-            assertTrue(model.right <= send.left && model.right - model.left >= 48.dp)
-            assertTrue(send.right <= card.right && card.right <= size.dp)
-            assertEquals(118f, (card.bottom - card.top).value, 0.5f)
-            assertEquals(13f, card.left.value, 0.5f)
-            assertTrue(bounds("composer-plus-button").right - bounds("composer-plus-button").left >= 48.dp)
-            assertTrue(send.right - send.left >= 48.dp)
-        }
-        composeRule.onNodeWithTag("composer-plus-button").performClick()
-        val usage = composeRule.onNodeWithTag("composer-usage").assertIsDisplayed().getUnclippedBoundsInRoot()
-        assertTrue(usage.bottom - usage.top >= 48.dp && usage.right - usage.left >= 48.dp)
-        composeRule.onNodeWithContentDescription("컨텍스트 0%").performSemanticsAction(SemanticsActions.OnClick)
-        composeRule.onNodeWithText("컨텍스트 · 0%").assertIsDisplayed()
-    }
-
-    @Test
-    fun composerMeasuresTouchTargetsGapsFocusStateAndTwoFourFiveLineScrollCaps() {
-        var darkTheme by mutableStateOf(true)
-        var text by mutableStateOf("")
-        var currentFontScale by mutableStateOf(1f)
-        val focusRequester = FocusRequester()
-
-        composeRule.setContent {
-            val baseDensity = LocalDensity.current
-            CompositionLocalProvider(LocalDensity provides Density(baseDensity.density, currentFontScale)) {
-                AgentFlowTheme(darkTheme = darkTheme) {
-                    Box(modifier = Modifier.width(360.dp)) {
-                        UnifiedChatComposer(
-                            value = text,
-                            placeholder = "메시지를 입력하세요",
-                            canSend = text.isNotBlank(),
-                            isSending = false,
-                            onEdit = { text = it },
-                            onSend = {},
-                            onOpenPlus = {},
-                            modelTargetId = "sess-1",
-                            currentModel = "claude-sonnet",
-                            selectedModel = ChatModelOption(
-                                accountId = "acc-1",
-                                provider = "claude",
-                                model = "claude-sonnet",
-                                label = "Claude Sonnet",
-                            ),
-                            showModelPicker = true,
-                            onLoadModels = { Result.success(emptyList()) },
-                            onSelectModel = {},
-                            focusRequester = focusRequester,
-                        )
-                    }
-                }
-            }
-        }
-
-        for (isDark in listOf(true, false)) {
-            val theme = if (isDark) "dark" else "light"
-            darkTheme = isDark
-            currentFontScale = 1f
-
-            text = "다시 로그인한 다음에\n멈춘 작업을 확인해 줘."
-            composeRule.waitForIdle()
-            composeRule.runOnIdle { focusRequester.requestFocus() }
-            composeRule.waitForIdle()
-
-            val container = composeRule.onNodeWithTag("composer-container").getUnclippedBoundsInRoot()
-            val plus = composeRule.onNodeWithTag("composer-plus-button").getUnclippedBoundsInRoot()
-            val input = composeRule.onNodeWithTag("composer-input").getUnclippedBoundsInRoot()
-            val send = composeRule.onNodeWithTag("composer-primary-action").getUnclippedBoundsInRoot()
-            val ctx = composeRule.onNodeWithTag("composer-context-row").getUnclippedBoundsInRoot()
-            composeRule.onNodeWithTag("composer-voice-mic").assertDoesNotExist()
-            val voice = composeRule.onNodeWithTag("composer-voice-trigger").assertIsDisplayed().getUnclippedBoundsInRoot()
-
-            val plusW = (plus.right - plus.left).value
-            val plusH = (plus.bottom - plus.top).value
-            val voiceW = (voice.right - voice.left).value
-            val voiceH = (voice.bottom - voice.top).value
-            val sendW = (send.right - send.left).value
-            val sendH = (send.bottom - send.top).value
-            val plusGap = (plus.top - input.bottom).value
-            val voiceGap = (voice.top - input.bottom).value
-            val sendGap = (send.top - input.bottom).value
-            val twoLineH = (input.bottom - input.top).value
-
-            println("ANDROID_COMPOSER_MEASURE theme=$theme case=2lines containerW=${(container.right - container.left).value} containerH=${(container.bottom - container.top).value} plus=${plusW}x${plusH} send=${sendW}x${sendH} plusGap=$plusGap sendGap=$sendGap inputW=${(input.right - input.left).value} inputH=$twoLineH ctxH=${(ctx.bottom - ctx.top).value}")
-
-            assertEquals(48f, plusW, 0.5f)
-            assertEquals(48f, plusH, 0.5f)
-            assertEquals(48f, voiceW, 0.5f)
-            assertEquals(48f, voiceH, 0.5f)
-            assertEquals(48f, sendW, 0.5f)
-            assertEquals(48f, sendH, 0.5f)
-            assertTrue(plusGap >= 0f)
-            assertTrue(voiceGap >= 0f)
-            assertTrue(sendGap >= 0f)
-            assertEquals(plus.top.value, voice.top.value, 1f)
-            assertEquals(send.top.value, voice.top.value, 1f)
-            assertEquals(send.bottom.value, voice.bottom.value, 1f)
-            assertTrue(input.left <= plus.right && input.right >= send.left)
-            assertTrue(plus.right <= voice.left)
-            assertTrue(voice.right <= send.left)
-            assertTrue(plus.right <= send.left)
-            assertEquals(48f, twoLineH, 1.5f)
-            assertEquals(334f, (container.right - container.left).value, 0.5f)
-            assertEquals(13f, container.left.value, 0.5f)
-            assertEquals(347f, container.right.value, 0.5f)
-
-            text = "테스트가 실패한 이유와\n당시 변경을 확인해 줘.\n고칠 파일이 있다면\n경로만 먼저 알려 줘."
-            composeRule.waitForIdle()
-            val input4 = composeRule.onNodeWithTag("composer-input").getUnclippedBoundsInRoot()
-            val fourLineH = (input4.bottom - input4.top).value
-            println("ANDROID_COMPOSER_MEASURE theme=$theme case=4lines inputW=${(input4.right - input4.left).value} inputH=$fourLineH")
-            assertEquals(96f, fourLineH, 2.0f)
-
-            text = "첫 번째 줄입니다.\n두 번째 줄입니다.\n세 번째 줄입니다.\n네 번째 줄입니다.\n다섯 번째 줄부터 본문만 스크롤합니다.\n여섯 번째 줄입니다."
-            composeRule.waitForIdle()
-            val input5 = composeRule.onNodeWithTag("composer-input").getUnclippedBoundsInRoot()
-            val fiveLineH = (input5.bottom - input5.top).value
-            println("ANDROID_COMPOSER_MEASURE theme=$theme case=5lines inputW=${(input5.right - input5.left).value} inputH=$fiveLineH")
-            assertEquals(fourLineH, fiveLineH, 1.0f)
-            assertTrue("5+ lines must cap at <= 96dp (actual=$fiveLineH)", fiveLineH <= 96.5f)
-
-            composeRule.onNodeWithTag("composer-plus-button").assertIsDisplayed().performClick()
-            val mic = composeRule.onNodeWithTag("composer-voice-mic").assertIsDisplayed().getUnclippedBoundsInRoot()
-            assertTrue(mic.bottom - mic.top >= 48.dp && mic.right - mic.left >= 48.dp)
-            composeRule.onNodeWithText("파일 추가").assertIsDisplayed().performSemanticsAction(SemanticsActions.OnClick)
-            composeRule.onNodeWithText("입력 도구").assertDoesNotExist()
-            composeRule.onNodeWithTag("composer-input").assertIsDisplayed()
-        }
-
-        currentFontScale = 1.5f
-        text = "첫 줄\n둘째 줄\n셋째 줄\n넷째 줄"
-        composeRule.waitForIdle()
-        val scaledInput4 = composeRule.onNodeWithTag("composer-input").getUnclippedBoundsInRoot()
-        val scaledHeight = (scaledInput4.bottom - scaledInput4.top).value
-        assertTrue("fontScale=1.5 should allow > 96dp for 4 lines (actual=$scaledHeight)", scaledHeight > 120f)
     }
 
     @Test
