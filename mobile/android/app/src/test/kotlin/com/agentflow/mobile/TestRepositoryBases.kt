@@ -12,6 +12,7 @@ import com.agentflow.mobile.core.model.ConnectorHealthSummary
 import com.agentflow.mobile.core.model.DeskRealtimeEvent
 import com.agentflow.mobile.core.model.HomeProjectRequestInput
 import com.agentflow.mobile.core.model.HomeProjectRequestResult
+import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.McpInstallSummary
 import com.agentflow.mobile.core.model.ParsedScheduleDraft
 import com.agentflow.mobile.core.model.QuoteRef
@@ -19,6 +20,7 @@ import com.agentflow.mobile.core.model.RoutineWriteSpec
 import com.agentflow.mobile.core.model.ScheduleCalendarSnapshot
 import com.agentflow.mobile.core.model.SubagentStopResult
 import com.agentflow.mobile.core.model.WorkflowRunSummary
+import com.agentflow.mobile.domain.repository.AnswerTone
 import com.agentflow.mobile.domain.repository.BotBrowserRepository
 import com.agentflow.mobile.domain.repository.BotChatRepository
 import com.agentflow.mobile.domain.repository.BotOperationsRepository
@@ -26,6 +28,7 @@ import com.agentflow.mobile.domain.repository.DeskRealtimeRepository
 import com.agentflow.mobile.domain.repository.ProjectSessionRepository
 import com.agentflow.mobile.domain.repository.NewChatAccount
 import com.agentflow.mobile.domain.repository.QuickInstructionRepository
+import com.agentflow.mobile.domain.repository.Workspace
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emptyFlow
 
@@ -61,6 +64,13 @@ internal interface TestQuickInstructionRepository : QuickInstructionRepository {
         input: ConfirmHomeProjectRequestInput,
     ): Result<HomeProjectRequestResult> =
         error("Unexpected confirmHomeProjectRequest($bindingId, $input)")
+}
+
+internal interface TestWorkspace : Workspace {
+    override suspend fun answerTone(host: HostProfile): Result<AnswerTone?> = Result.success(null)
+
+    override suspend fun changeAnswerTone(host: HostProfile, tone: AnswerTone): Result<AnswerTone> =
+        error("Unexpected changeAnswerTone($tone)")
 }
 
 internal interface TestProjectSessionRepository : ProjectSessionRepository {

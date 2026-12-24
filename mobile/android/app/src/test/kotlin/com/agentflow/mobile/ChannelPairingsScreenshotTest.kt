@@ -25,6 +25,7 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performScrollToIndex
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.unit.dp
+import com.agentflow.mobile.TestWorkspace
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowDarkColors
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowLightColors
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
@@ -47,7 +48,6 @@ import com.agentflow.mobile.domain.repository.InstalledTool
 import com.agentflow.mobile.domain.repository.ProjectQuery
 import com.agentflow.mobile.domain.repository.ProjectRecord
 import com.agentflow.mobile.domain.repository.TranscriptHit
-import com.agentflow.mobile.domain.repository.Workspace
 import com.agentflow.mobile.domain.repository.WorkspaceEdit
 import com.agentflow.mobile.domain.repository.WorkspacePage
 import com.agentflow.mobile.prefs.DevicePrefs
@@ -76,7 +76,7 @@ class ChannelPairingsScreenshotTest {
 
     private class StaticWorkspace(
         private val overview: ChannelPairingsOverview,
-    ) : Workspace {
+    ) : TestWorkspace {
         override suspend fun channelPairings(host: HostProfile): Result<ChannelPairingsOverview> =
             Result.success(overview)
 

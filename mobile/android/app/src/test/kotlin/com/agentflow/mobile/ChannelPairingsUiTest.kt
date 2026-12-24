@@ -21,6 +21,7 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.unit.dp
+import com.agentflow.mobile.TestWorkspace
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.ConnectorHealthSummary
@@ -45,7 +46,6 @@ import com.agentflow.mobile.domain.repository.ProjectQuery
 import com.agentflow.mobile.domain.repository.ProjectRecord
 import com.agentflow.mobile.domain.repository.TranscriptHit
 import com.agentflow.mobile.domain.repository.UnauthorizedSessionException
-import com.agentflow.mobile.domain.repository.Workspace
 import com.agentflow.mobile.domain.repository.WorkspaceEdit
 import com.agentflow.mobile.domain.repository.WorkspacePage
 import com.agentflow.mobile.prefs.DevicePrefs
@@ -71,7 +71,7 @@ class ChannelPairingsUiTest {
         var pairingsLoader: suspend (HostProfile) -> Result<ChannelPairingsOverview> = {
             Result.success(ChannelPairingsOverview())
         },
-    ) : Workspace {
+    ) : TestWorkspace {
         val loadedHosts = mutableListOf<HostProfile>()
         var editCalls = 0
 

@@ -242,6 +242,9 @@ fun SettingsScreen(
                 SettingsRow("후속 제안 표시", subtitle = "답변 아래에 다음 질문을 표시합니다.",
                     trailing = { DsSwitch(prefs.followUps, onFollowUps) })
                 SettingsRow("앱 정보", onClick = { page = SettingsPage.ABOUT })
+                if (host != null) {
+                    AnswerToneSettings(host, workspace, writable, reachable)
+                }
                 if (host != null && writable && reachable) {
                     ReplyStyleSettings(host)
                 }

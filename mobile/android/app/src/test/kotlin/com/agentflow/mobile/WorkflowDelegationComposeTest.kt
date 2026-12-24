@@ -7,6 +7,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import com.agentflow.mobile.TestWorkspace
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.model.AgentHueSlot
 import com.agentflow.mobile.core.model.BotCharacterState
@@ -28,7 +29,6 @@ import com.agentflow.mobile.domain.repository.InstalledTool
 import com.agentflow.mobile.domain.repository.ProjectQuery
 import com.agentflow.mobile.domain.repository.ProjectRecord
 import com.agentflow.mobile.domain.repository.TranscriptHit
-import com.agentflow.mobile.domain.repository.Workspace
 import com.agentflow.mobile.domain.repository.WorkspaceEdit
 import com.agentflow.mobile.domain.repository.WorkspacePage
 import com.agentflow.mobile.prefs.DevicePrefs
@@ -48,7 +48,7 @@ class WorkflowDelegationComposeTest {
 
     private class FakeWorkspace(
         private val runs: List<WorkflowRunSummary>,
-    ) : Workspace {
+    ) : TestWorkspace {
         override suspend fun flowRuns(host: HostProfile): Result<List<WorkflowRunSummary>> = Result.success(runs)
         override suspend fun record(host: HostProfile, project: String, query: ProjectQuery): Result<ProjectRecord> =
             Result.failure(UnsupportedOperationException())
