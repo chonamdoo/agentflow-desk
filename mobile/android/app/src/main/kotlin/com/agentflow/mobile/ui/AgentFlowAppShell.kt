@@ -114,8 +114,11 @@ import com.agentflow.mobile.viewmodel.AfParityViewModel
 import com.agentflow.mobile.viewmodel.BotParityViewModel
 import com.agentflow.mobile.viewmodel.SessionParityViewModel
 import com.agentflow.mobile.ui.screens.BotParitySection
+import com.agentflow.mobile.ui.screens.FollowSessionToolApprovals
 import com.agentflow.mobile.ui.screens.SessionCompactAction
 import com.agentflow.mobile.ui.screens.SessionToolApprovalsSection
+import com.agentflow.mobile.ui.screens.lastQuestionId
+import com.agentflow.mobile.ui.screens.workActionsBlockedReason
 import com.agentflow.mobile.viewmodel.PersonalAssistantViewModel
 import com.agentflow.mobile.viewmodel.ProjectSessionViewModel
 import com.agentflow.mobile.viewmodel.QaAndHostViewModel
@@ -252,7 +255,7 @@ fun AgentFlowAppShell(
         if (snapshot != null) {
             inboxViewModel.setApprovals(snapshot.approvals)
             haltViewModel.syncFromSnapshot(snapshot.estop)
-            evidenceViewModel.onSnapshot()
+            evidenceViewModel.onSnapshot(snapshot.evidence)
         }
     }
 
@@ -360,6 +363,9 @@ fun AgentFlowAppShell(
                 )
             }
         }
+    }
+    LaunchedEffect(evidenceViewModel) {
+        evidenceViewModel.rereads.collect { homeViewModel.refresh() }
     }
     LaunchedEffect(evidenceViewModel) {
         evidenceViewModel.messages.collect { snackbarHostState.showAgentFlowSnackbar(it) }
@@ -822,9 +828,13 @@ fun AgentFlowAppShell(
                             cachedSession = cachedMatch?.second,
                         )
                     }
-                    LaunchedEffect(homeState.activeHost, key.sessionId) {
-                        sessionParityViewModel.bind(homeState.activeHost, key.sessionId)
-                    }
+                    FollowSessionToolApprovals(
+                        homeState.activeHost,
+                        key.sessionId,
+                        projectSessionState.takeIf { it.sessionId == key.sessionId }?.lastQuestionId,
+                        projectSessionViewModel.toolApprovalChanges,
+                        sessionParityViewModel,
+                    )
                     DisposableEffect(lifecycle, key.sessionId) {
                         val observer = LifecycleEventObserver { _, event ->
                             when (event) {
@@ -899,6 +909,8 @@ fun AgentFlowAppShell(
                                     onDecide = { approval, decision ->
                                         sessionParityViewModel.decideToolApproval(approval, decision)
                                     },
+                                    offline = sessionOffline,
+                                    authExpired = homeState.authExpired,
                                 )
                             }
                         } else {
@@ -1214,9 +1226,11 @@ fun AgentFlowAppShell(
                         state = evidenceState,
                         onUnlock = ::requestUnlock,
                         onSetMode = evidenceViewModel::setMode,
-                        onAct = { action -> target?.let { evidenceViewModel.act(it, action) } },
+                        onAct = { action, answer -> target?.let { evidenceViewModel.act(it, action, answer) } },
+                        workActionsBlocked = workActionsBlockedReason(actionScope, homeState.isHostOffline, homeState.authExpired),
                         onLoadImage = evidenceViewModel::loadImage,
                         onRetry = { target?.let(evidenceViewModel::load) },
+                        onRereadWork = { evidenceViewModel.reread(key.runId) },
                         onBack = ::pop,
                     )
                 }
@@ -1404,6 +1418,7 @@ fun AgentFlowAppShell(
                                     onPageVisible = botParityViewModel::pageVisible,
                                     onRevokePage = botParityViewModel::revokePage,
                                     onConfirmDashboard = { sha -> botParityViewModel.confirmDashboard(sha) },
+                                    onConfirmDecision = botParityViewModel::confirmDecision,
                                     onEditMemoryDraft = botParityViewModel::editMemoryDraft,
                                     onSaveMemoryDraft = botParityViewModel::saveMemoryDraft,
                                     onApproveMemory = botParityViewModel::approveMemoryProposal,

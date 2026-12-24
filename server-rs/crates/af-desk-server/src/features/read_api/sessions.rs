@@ -31,6 +31,7 @@ fn with_limit_resume(
 }
 
 pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full<Bytes>>> {
+    let scope = crate::mobile_project_guard::read_scope(&ctx.recall_scope);
     if path == "/sessions" {
         let q = parse_query_map(ctx.raw_query);
         let project_id = q.get("projectId").cloned();
@@ -39,16 +40,29 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
         let include_archived = q.get("archived").is_some_and(|v| v == "true");
         let res = run_db(ctx.db, move |db| {
             let registry = Registry::aliases(db)?;
-            let mut project_id = project_id;
-            if let Some(id) = &mut project_id {
-                registry.storage_id(id);
-            }
+            let db_project_filter = if scope.is_restricted() {
+                None
+            } else {
+                project_id.clone().map(|mut id| {
+                    registry.storage_id(&mut id);
+                    id
+                })
+            };
             let mut sessions = db.list_visible_sessions(
-                project_id.as_deref(),
+                db_project_filter.as_deref(),
                 role.as_deref(),
                 status.as_deref(),
                 include_archived,
             )?;
+            if scope.is_restricted() {
+                sessions.retain(|session| {
+                    scope.allows_requested(
+                        project_id.as_deref(),
+                        session.project_id.as_deref(),
+                        &registry,
+                    )
+                });
+            }
             for session in &mut sessions {
                 registry.session(session);
             }
@@ -62,9 +76,10 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
     }
 
     if path == "/sessions/resumable" {
-        let res = run_db(ctx.db, |db| {
-            let mut sessions = db.list_resumable_sessions()?;
+        let res = run_db(ctx.db, move |db| {
             let registry = Registry::aliases(db)?;
+            let mut sessions =
+                db.list_resumable_sessions(scope.allowed_ids(None, &registry).as_deref())?;
             for session in &mut sessions {
                 if let Some(id) = &mut session.project_id {
                     registry.public_id(id);

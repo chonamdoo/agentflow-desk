@@ -251,6 +251,11 @@ object DeskRealtimeEventParser {
                 }
             }
 
+            "session.tool_approval.requested", "session.tool_approval.resolved" ->
+                (payload.optionalString("sessionId") ?: envelopeSessionId)?.let {
+                    DeskRealtimeEvent.SessionToolApprovalsChanged(it, timestampMs)
+                }
+
             "bot.page_updated" -> {
                 val botId = payload.optionalString("botId") ?: return null
                 val pageId = payload.optionalString("pageId") ?: return null

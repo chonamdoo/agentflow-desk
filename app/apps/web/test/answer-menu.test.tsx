@@ -310,6 +310,98 @@ describe("answer menu while things are slow or old", () => {
   });
 });
 
+describe("past side chats in the answer menu", () => {
+  async function asked(
+    role: Session["role"],
+    count: number,
+    archived = 0,
+    each: Partial<Session> = {},
+  ) {
+    const { client, session } = await setup();
+    const { sessionId } = await client.startSideChat(session.id, { question: "마감일은?" });
+    const first = (await client.getSnapshot()).sessions.find((s) => s.id === sessionId) as Session;
+    const chats = Array.from({ length: count }, (_, i) => ({
+      ...first,
+      id: `side-${i}`,
+      title: `물음 ${i}`,
+      createdAt: new Date(Date.UTC(2026, 11, 23, 0, i)).toISOString(),
+      archivedAt: i < archived ? "2026-12-23T01:00:00.000Z" : null,
+      ...each,
+    }));
+    const shown: CodeDenClient = {
+      ...client,
+      getSnapshot: async () => {
+        const next = await client.getSnapshot();
+        const others = next.sessions.filter((s) => s.id !== sessionId);
+        return {
+          ...next,
+          sessions: [...others.map((s) => (s.id === session.id ? { ...s, role } : s)), ...chats],
+        };
+      },
+    };
+    renderWithClient(answer(session, "turn-1"), shown, { withRouter: true });
+    await openMenu("답변 더 보기");
+    await item("이 답변");
+    return { client: shown, session };
+  }
+  const listedChats = () => screen.queryAllByRole("menuitem", { name: /^물음 / });
+
+  it.each(["pm", "orchestrator"] as const)(
+    "shows the five newest of a %s chat under asking on the side, then all of them, and opens one",
+    async (role) => {
+      const { client, session } = await asked(role, 30);
+      const start = vi.spyOn(client, "startSideChat");
+      const heading = await screen.findByText("물어본 대화");
+      const ask = await item("하던 일은 두고 잠깐 물어보기");
+      expect(ask.compareDocumentPosition(heading)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+      expect(listedChats().map((row) => row.textContent?.slice(0, 5))).toEqual(
+        [29, 28, 27, 26, 25].map((i) => `물음 ${i}`),
+      );
+      fireEvent.click(await item("모두 보기"));
+      const rows = listedChats();
+      expect(rows).toHaveLength(30);
+      expect(rows[29]?.textContent).toContain("물음 0");
+      expect(document.activeElement).toBe(rows[5]);
+      expect(screen.queryByRole("menuitem", { name: "모두 보기" })).toBeNull();
+      fireEvent.click(rows[26] as HTMLElement);
+      expect(useLayoutStore.getState().sideChat).toEqual({
+        parentSessionId: session.id,
+        sessionId: "side-3",
+      });
+      expect(start).not.toHaveBeenCalled();
+    },
+  );
+
+  it("shows five without a button to see more", async () => {
+    await asked("pm", 5);
+    await screen.findByText("물어본 대화");
+    expect(listedChats()).toHaveLength(5);
+    expect(screen.queryByRole("menuitem", { name: "모두 보기" })).toBeNull();
+  });
+
+  it("leaves out one that nothing was asked on", async () => {
+    const at = "2026-12-23T00:00:00.000Z";
+    await asked("pm", 2, 0, { title: "Side chat", createdAt: at, updatedAt: at });
+    expect(screen.queryByText("물어본 대화")).toBeNull();
+  });
+
+  it("leaves out an archived one", async () => {
+    await asked("pm", 3, 1);
+    await screen.findByText("물어본 대화");
+    expect(listedChats()).toHaveLength(2);
+    expect(screen.queryByRole("menuitem", { name: /^물음 0/ })).toBeNull();
+  });
+
+  it.each([
+    ["pm", 0],
+    ["agent", 3],
+  ] as const)("adds no heading to a %s chat with %s side chats", async (role, count) => {
+    await asked(role, count);
+    expect(screen.queryByText("물어본 대화")).toBeNull();
+    expect(listedChats()).toHaveLength(0);
+  });
+});
+
 describe("asking on the side from the input tools", () => {
   it.each([
     ["the AI has no read-only mode", false, ["turn-1"], "이 AI는 읽기만 하는 대화를 열 수 없어요."],

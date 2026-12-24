@@ -17,7 +17,10 @@ use serde_json::json;
 use uuid::Uuid;
 
 use crate::features::af_cli::cli::resolve_af_executable;
-use crate::providers::{SkillMcpAttachment, SkillTransport, SupportedProvider};
+use crate::providers::{
+    ProviderDescriptor, SkillMcpAttachment, SkillTransport, SupportedProvider,
+    registered_descriptors,
+};
 mod bot_skill_host;
 use crate::routes_batch1::run_db;
 pub(crate) use bot_skill_host::BotSkillContext;
@@ -248,14 +251,10 @@ fn run_af_skill_mcp_probe(af_bin: &Path) -> bool {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    for sensitive in [
-        "AFDESK_TOKEN",
-        "AFDESK_VAULT_KEY",
-        "ANTHROPIC_API_KEY",
-        "OPENAI_API_KEY",
-        "GEMINI_API_KEY",
-        "CLAUDE_CODE_OAUTH_TOKEN",
-    ] {
+    for sensitive in ["AFDESK_TOKEN", "AFDESK_VAULT_KEY"]
+        .into_iter()
+        .chain(registered_descriptors().flat_map(ProviderDescriptor::credential_env_vars))
+    {
         cmd.env_remove(sensitive);
     }
     let Ok(mut child) = cmd.spawn() else {
@@ -750,4 +749,66 @@ async fn prepare_bot_catalog(
     }
     let af_bin = resolve_af_executable(&data_dir, None).ok()?;
     prepare_pins(db, data_dir, bot_id, af_bin, transport, query).await
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    const CHILD_AF_BIN_ENV: &str = "SKILL_PROBE_CHILD_AF_BIN";
+    const KEPT_ENV: &str = "SKILL_PROBE_KEPT";
+
+    #[test]
+    fn skill_probe_child_keeps_plain_env_and_drops_every_provider_credential() {
+        if let Some(af_bin) = std::env::var_os(CHILD_AF_BIN_ENV) {
+            assert!(run_af_skill_mcp_probe(Path::new(&af_bin)));
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("af-skill-probe-env-{}", Uuid::new_v4()));
+        fs::create_dir_all(&root).expect("create probe dir");
+        let af_bin = root.join("af");
+        let env_dump = root.join("env.txt");
+        fs::write(
+            &af_bin,
+            format!(
+                "#!/bin/sh\n/usr/bin/env >> '{}'\necho '--pin-manifest'\n",
+                env_dump.display()
+            ),
+        )
+        .expect("write fake af");
+        fs::set_permissions(&af_bin, fs::Permissions::from_mode(0o755)).expect("chmod fake af");
+
+        let secrets: Vec<&str> = ["AFDESK_TOKEN", "AFDESK_VAULT_KEY"]
+            .into_iter()
+            .chain(registered_descriptors().flat_map(ProviderDescriptor::credential_env_vars))
+            .collect();
+        let output = Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--exact",
+                "skill_mcp::tests::skill_probe_child_keeps_plain_env_and_drops_every_provider_credential",
+                "--nocapture",
+            ])
+            .env(CHILD_AF_BIN_ENV, &af_bin)
+            .env(KEPT_ENV, "kept")
+            .envs(secrets.iter().map(|key| (*key, "canary-secret")))
+            .output()
+            .expect("run probe child");
+        let dump = fs::read_to_string(&env_dump).unwrap_or_default();
+        let _ = fs::remove_dir_all(&root);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let keys: Vec<&str> = dump
+            .lines()
+            .filter_map(|line| line.split_once('=').map(|(key, _)| key))
+            .collect();
+        assert_eq!(keys.iter().filter(|key| **key == KEPT_ENV).count(), 1);
+        for secret in secrets {
+            assert!(!keys.contains(&secret), "{secret} reached the probe child");
+        }
+        assert!(!dump.contains("canary-secret"));
+    }
 }
