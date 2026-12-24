@@ -25,6 +25,7 @@ use tokio::process::Command;
 
 use crate::auth::{IngressMode, try_decode_uri_component};
 use crate::event_hub::sync_db_events_and_notify;
+use crate::features::af_cli::access;
 use crate::features::af_cli::cli::{
     AfCallKind, AfInvokeOptions, classify_project_add_refusal, invoke_af_with_options,
     parse_project_add_registration, project_add_invoke_error_payload,
@@ -1958,6 +1959,18 @@ fn build_promote_project_payload(
     })
 }
 
+async fn is_registered_project_path(ctx: &Batch3Context<'_>, path: &str) -> Result<bool, RouteErr> {
+    let path = PathBuf::from(path);
+    run_db(ctx.db, move |db| {
+        Ok(db
+            .list_projects(false)?
+            .iter()
+            .any(|project| Path::new(&project.path) == path))
+    })
+    .await
+    .map_err(|e| RouteErr::db(e, ctx))
+}
+
 async fn run_promote(
     ctx: &Batch3Context<'_>,
     sid: &str,
@@ -1984,6 +1997,13 @@ async fn run_promote(
             "mobile_scope_denied",
             "Registering a new host project path is restricted to the local machine.",
         ));
+    }
+    if target == "project"
+        && let Some(path) = req_path.as_deref()
+        && let Some(refusal) = access::refuse_new_project(&ctx.as_batch2()).await
+        && !is_registered_project_path(ctx, path).await?
+    {
+        return Err(RouteErr::Raw(Box::new(refusal)));
     }
     let explicit_filename = parse_optional_str(&body, "filename", Some(160), false)?;
     let explicit_title = parse_optional_str(&body, "title", Some(TITLE_MAX), false)?;

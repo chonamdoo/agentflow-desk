@@ -3716,6 +3716,7 @@ async fn only_an_unrestricted_connection_can_make_a_new_project() {
         assert_eq!(add["error"]["code"], code, "{context}: {add}");
         for (path, body) in [
             ("/api/projects/clone", clone_body("refused")),
+            ("/api/projects/empty", json!({ "name": "refused" })),
             ("/api/projects", json!({ "path": source.to_string_lossy() })),
             (
                 "/api/projects",
@@ -3781,27 +3782,27 @@ async fn only_an_unrestricted_connection_can_make_a_new_project() {
     fx.stop().await;
 }
 
-#[tokio::test]
-async fn a_project_named_like_the_clone_path_does_not_change_the_refusal() {
-    let fx = start_scope_fixture("clone-word").await;
+async fn assert_a_project_named_like_the_path_word_keeps_the_refusal(
+    word: &str,
+    body: impl Fn(&Path) -> Value,
+) {
+    let fx = start_scope_fixture(&format!("{word}-word")).await;
     let db = Arc::clone(fx.state.db.as_ref().expect("db"));
-    let body = json!({
-        "url": format!("file://{}", fx.root.join("clone-source").display()),
-        "parentDir": fx.root.join("clones").to_string_lossy(),
-    });
+    let route = format!("/api/projects/{word}");
+    let body = body(&fx.root);
     for named_project_exists in [false, true] {
         if named_project_exists {
-            let dir = fx.root.join("work-clone");
-            fs::create_dir_all(&dir).expect("mkdir clone project");
+            let dir = fx.root.join(format!("work-{word}"));
+            fs::create_dir_all(&dir).expect("mkdir named project");
             db.create_project(
-                &json!({"id": "clone", "name": "Clone Hidden", "path": dir.to_string_lossy()}),
+                &json!({"id": word, "name": "Word Hidden", "path": dir.to_string_lossy()}),
             )
             .expect("create project");
         }
         for (token, scope, projects) in restricted_phones() {
-            let context = format!("{scope} {projects:?} exists={named_project_exists}");
+            let context = format!("{word} {scope} {projects:?} exists={named_project_exists}");
             let (status, answer, raw) =
-                send_json(fx.port, token, "POST", "/api/projects/clone", Some(&body)).await;
+                send_json(fx.port, token, "POST", &route, Some(&body)).await;
             let code = if scope == "mobile:standard" {
                 "project_add_restricted"
             } else {
@@ -3811,6 +3812,180 @@ async fn a_project_named_like_the_clone_path_does_not_change_the_refusal() {
             assert_eq!(answer["error"]["code"], code, "{context}: {raw}");
         }
     }
+    fx.stop().await;
+}
+
+#[tokio::test]
+async fn a_project_named_like_the_clone_path_does_not_change_the_refusal() {
+    assert_a_project_named_like_the_path_word_keeps_the_refusal("clone", |root| {
+        json!({
+            "url": format!("file://{}", root.join("clone-source").display()),
+            "parentDir": root.join("clones").to_string_lossy(),
+        })
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_project_named_like_the_empty_path_does_not_change_the_refusal() {
+    assert_a_project_named_like_the_path_word_keeps_the_refusal(
+        "empty",
+        |_| json!({ "name": "refused" }),
+    )
+    .await;
+}
+
+const PROJECT_ADD_AF: &str = r#"#!/bin/sh
+here="$(cd "$(dirname "$0")" && pwd)"
+if [ "${1:-}" = "project" ] && [ "${2:-}" = "add" ]; then
+  printf '%s\n' "$*" >> "$here/calls.log"
+  case "$3" in
+    */work-alpha) id=proj-alpha ;;
+    *) id=proj-added ;;
+  esac
+  printf '{"project":{"id":"%s","path":"%s"}}\n' "$id" "$3"
+  exit 0
+fi
+exec "$here/af-board" "$@"
+"#;
+
+fn answer_project_add(root: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let bin = root.join("bin");
+    fs::rename(bin.join("af"), bin.join("af-board")).expect("keep the board af");
+    fs::write(bin.join("af"), PROJECT_ADD_AF).expect("write fake af");
+    fs::set_permissions(bin.join("af"), fs::Permissions::from_mode(0o755)).expect("chmod fake af");
+}
+
+fn project_add_calls(root: &Path) -> Vec<String> {
+    fs::read_to_string(root.join("bin/calls.log"))
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| line.starts_with("project add"))
+        .map(ToString::to_string)
+        .collect()
+}
+
+#[tokio::test]
+async fn a_restricted_phone_cannot_register_a_new_project_by_promoting_a_session() {
+    let fx = start_scope_fixture("promote-register").await;
+    answer_project_add(&fx.root);
+    let db = Arc::clone(fx.state.db.as_ref().expect("db"));
+    let alpha = fx.root.join("work-alpha");
+    let session = db
+        .create_session(
+            &json!({
+                "provider": "claude",
+                "sessionMode": "ideation",
+                "title": "Everyday Idea"
+            }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
+        .expect("create everyday session")
+        .0
+        .id;
+    let new_folder = fx.root.join("new-repo");
+    let inside_allowed = alpha.join("nested");
+    fs::create_dir_all(&new_folder).expect("mkdir new folder");
+    fs::create_dir_all(&inside_allowed).expect("mkdir nested folder");
+    let missing_folder = fx.root.join("no-such-folder");
+    let written = fx.root.join("data/everyday-workspace");
+    let rows = || {
+        db.with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT (SELECT count(*) FROM projects), \
+                 (SELECT count(*) FROM events WHERE type LIKE 'project.%')",
+                [],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+            )?)
+        })
+        .expect("count projects")
+    };
+    let promote = |token: &'static str, body: Value| {
+        let port = fx.port;
+        let path = format!("/api/sessions/{session}/promote");
+        async move { send_json(port, token, "POST", &path, Some(&body)).await }
+    };
+    let refusal_for = |token: &'static str| {
+        let port = fx.port;
+        let body = json!({ "path": new_folder.to_string_lossy() });
+        async move {
+            send_json(port, token, "POST", "/api/af/project-add", Some(&body))
+                .await
+                .1["error"]
+                .clone()
+        }
+    };
+    let before = rows();
+
+    for (token, scope, projects) in restricted_phones() {
+        let refusal = refusal_for(token).await;
+        let body = json!({ "target": "project", "path": fx.root.join("work-bravo") });
+        let (status, answer, raw) = promote(token, body).await;
+        let code = if scope == "mobile:standard" {
+            "project_not_found"
+        } else {
+            "forbidden"
+        };
+        assert_eq!(
+            answer["error"]["code"], code,
+            "{scope} {projects:?}: {status} {raw}"
+        );
+        fx.assert_no_foreign_data(&format!("{scope} {projects:?} other project"), &raw);
+        for path in [&new_folder, &inside_allowed, &missing_folder] {
+            let context = format!("{scope} {projects:?} {}", path.display());
+            let body = json!({ "target": "project", "path": path, "filename": "kept.md" });
+            let (status, answer, raw) = promote(token, body).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{context}: {raw}");
+            assert_eq!(answer["error"], refusal, "{context}: {raw}");
+            fx.assert_no_foreign_data(&context, &raw);
+        }
+    }
+    assert_eq!(rows(), before);
+    assert_eq!(project_add_calls(&fx.root), Vec::<String>::new());
+    assert!(!written.exists(), "a refused promote wrote a file");
+
+    let standard_phones = restricted_phones()
+        .into_iter()
+        .filter(|(_, scope, _)| *scope == "mobile:standard")
+        .collect::<Vec<_>>();
+    for (token, _, projects) in &standard_phones {
+        for body in [
+            json!({ "target": "note" }),
+            json!({ "target": "prd" }),
+            json!({ "target": "project", "projectId": "proj-alpha" }),
+            json!({ "target": "project", "path": alpha }),
+        ] {
+            let context = format!("{projects:?} {body}");
+            let target = body["target"].clone();
+            let (status, answer, raw) = promote(token, body).await;
+            assert_eq!(status, StatusCode::OK, "{context}: {raw}");
+            assert_eq!(answer["target"], target, "{context}: {raw}");
+            if target == "project" {
+                assert_eq!(answer["action"], "registered_project", "{context}: {raw}");
+            }
+        }
+    }
+    assert_eq!(rows(), before);
+    assert_eq!(
+        project_add_calls(&fx.root),
+        vec![format!("project add {}", alpha.display()); standard_phones.len()]
+    );
+
+    db.archive_project("proj-charlie").expect("archive charlie");
+    let (token, _, _) = MULTI_PHONE;
+    let body = json!({ "target": "project", "path": fx.root.join("work-charlie") });
+    let (_, answer, raw) = promote(token, body).await;
+    assert_eq!(answer["error"]["code"], "project_add_restricted", "{raw}");
+
+    for token in [UNRESTRICTED_PHONE, TEST_TOKEN] {
+        let body = json!({ "target": "project", "path": new_folder });
+        let (status, answer, raw) = promote(token, body).await;
+        assert_eq!(status, StatusCode::OK, "{raw}");
+        assert_eq!(answer["projectId"], "proj-added", "{raw}");
+    }
+    assert_eq!(rows().0, before.0 + 1);
     fx.stop().await;
 }
 

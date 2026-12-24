@@ -364,6 +364,37 @@ impl TailscaleFixture {
 }
 
 #[tokio::test]
+async fn only_the_main_entry_counts_as_local_for_a_new_project_path() {
+    let fx = TailscaleFixture::start("entry-mode").await;
+    let body = json!({ "target": "project", "path": fx.root.join("new-repo").to_string_lossy() });
+    let route = "/api/sessions/no-such-session/promote";
+
+    let (status, served) = send_json(
+        fx.ingress_port,
+        "POST",
+        route,
+        Some(TS_HOST),
+        Some(&fx.cds_token),
+        Some(&body),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{served}");
+    assert_eq!(served["error"]["code"], "mobile_scope_denied", "{served}");
+
+    let (status, local) = send_json(
+        fx.main_port,
+        "POST",
+        route,
+        None,
+        Some(TEST_TOKEN),
+        Some(&body),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{local}");
+    fx.finish().await;
+}
+
+#[tokio::test]
 async fn tailscale_mobile_bot_chat_contract_sse_and_ws_e2e() {
     let fx = TailscaleFixture::start("full").await;
     let bot_id = "b01a7f01-0003-4000-8000-af0000000003";
