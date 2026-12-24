@@ -1,10 +1,10 @@
 import { expect, test } from "@playwright/test";
-import { startE2eServer } from "./support/server";
+import { startProxiedServer } from "./support/proxied-server";
 
 test("missing sessions lead to unfiltered transcript search, including archived sessions", async ({
   page,
 }, info) => {
-  const server = await startE2eServer({ useAfStub: true });
+  const server = await startProxiedServer({ useAfStub: true });
   const headers = { authorization: `Bearer ${server.token}` };
   try {
     await page.goto(server.launchUrl);
@@ -96,8 +96,10 @@ test("missing sessions lead to unfiltered transcript search, including archived 
         });
       }
     }
-    await page.route("**/api/sessions?ids=lookup-failed", (route) =>
-      route.fulfill({ status: 503, json: { error: "temporarily unavailable" } }),
+    server.onPageRequest("/api/sessions", ({ searchParams }) =>
+      searchParams.get("ids") === "lookup-failed"
+        ? { status: 503, json: { error: "temporarily unavailable" } }
+        : undefined,
     );
     await page.goto(`${server.url}/sessions/lookup-failed`);
     await expect(page.getByText("Could not load this session.", { exact: true })).toBeVisible();

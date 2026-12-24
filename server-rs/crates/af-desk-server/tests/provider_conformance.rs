@@ -31,6 +31,8 @@ use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
 
+#[path = "support/archived_turns.rs"]
+mod archived_turns;
 #[path = "common/fake_provider.rs"]
 mod fake_provider;
 
@@ -1563,7 +1565,7 @@ async fn descriptor_snapshot_setup_ids_are_consistent() {
         assert_eq!(
             dto["loginDeferredToSession"],
             match desc.setup.login_verification {
-                LoginVerification::CliStatusCommand => false,
+                LoginVerification::CliStatusCommand | LoginVerification::NotRequired => false,
                 LoginVerification::DeferredToSession => true,
             }
         );
@@ -1609,7 +1611,7 @@ async fn descriptor_snapshot_setup_ids_are_consistent() {
         assert_eq!(
             check["loginDeferredToSession"],
             match desc.setup.login_verification {
-                LoginVerification::CliStatusCommand => false,
+                LoginVerification::CliStatusCommand | LoginVerification::NotRequired => false,
                 LoginVerification::DeferredToSession => true,
             }
         );

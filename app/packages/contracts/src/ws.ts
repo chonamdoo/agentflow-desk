@@ -292,6 +292,8 @@ export const SnapshotProviderDescriptor = z.looseObject({
   loginDeferredToSession: z.boolean().optional(),
   aliases: z.array(z.string()).optional(),
   enabled: z.boolean().optional(),
+  setupLabel: z.string().optional(),
+  loginCommand: z.string().nullish(),
   cliSyncSupported: z.boolean().optional(),
   capabilities: SnapshotProviderCapabilities.optional(),
 });

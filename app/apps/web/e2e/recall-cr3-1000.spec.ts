@@ -1,7 +1,8 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, type Page, type Request, type Response, test } from "@playwright/test";
-import { type E2eServer, startE2eServer } from "./support/server";
+import { type ProxiedServer, startProxiedServer } from "./support/proxied-server";
+import type { E2eServer } from "./support/server";
 
 const EVIDENCE = process.env.AF_EVIDENCE_DIR ?? "";
 const INSTRUCTION = "CR3-원문: 항상 테스트를 먼저 쓰고 main에 직접 푸시하지 마세요 ✓";
@@ -56,13 +57,13 @@ interface Audit {
 
 test.describe.configure({ mode: "serial" });
 
-let server: E2eServer;
+let server: ProxiedServer;
 let projectId = "";
 let sourceSessionId = "";
 
 test.beforeAll(async ({ browser }) => {
   test.setTimeout(120_000);
-  server = await startE2eServer();
+  server = await startProxiedServer();
   setFlags(server, true);
   await server.restart();
   const page = await browser.newPage();
@@ -243,6 +244,7 @@ test("a server refusal after preflight rechecks the submitted source and leaves 
   browser,
 }) => {
   const page = await browser.newPage();
+  let stopWatching = () => {};
   try {
     await openOwnerSearch(page, "CR3-원문");
     const hit = page.locator('[data-testid^="recall-owner-hit-"]').first();
@@ -253,9 +255,9 @@ test("a server refusal after preflight rechecks the submitted source and leaves 
     const draft = "인용 전송 직전 기능 해제";
     await box.fill(draft);
     const requests: string[] = [];
-    await page.route("**/api/sessions", async (route) => {
-      if (route.request().method() === "POST") setFlags(server, false);
-      await route.continue();
+    stopWatching = server.onPageRequest("/api/sessions", ({ method }) => {
+      if (method === "POST") setFlags(server, false);
+      return undefined;
     });
     page.on("response", (response) => {
       const path = new URL(response.url()).pathname;
@@ -273,6 +275,7 @@ test("a server refusal after preflight rechecks the submitted source and leaves 
     await expect(page.getByTestId("recall-quote-text")).toHaveCount(0);
     await capture(page, "wide-server-refusal");
   } finally {
+    stopWatching();
     setFlags(server, true);
     await page.close();
   }

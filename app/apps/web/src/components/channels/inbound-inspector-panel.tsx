@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -58,6 +58,10 @@ export function InboundInspectorPanel({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(false);
   const [result, setResult] = useState<InboundSimulationResponse | null>(null);
+  const parsedCommand = useMemo(
+    () => result && JSON.stringify(result.parsedCommand, null, 2),
+    [result],
+  );
   const events = recentEvents.filter((event) => event.direction === "inbound");
   const configured = connectors.some((item) => item.configured && item.mode === "webhook");
   const ready = Boolean(senderId.trim() && channelId.trim() && text.trim());
@@ -290,9 +294,7 @@ export function InboundInspectorPanel({
                 {!result.senderPaired && ` · ${t("channels.inbound.unpaired")}`}
               </summary>
               <p>{t("channels.inbound.source", { source: result.taggedMessage.source })}</p>
-              <pre className="whitespace-pre-wrap [overflow-wrap:anywhere]">
-                {JSON.stringify(result.parsedCommand, null, 2)}
-              </pre>
+              <pre className="whitespace-pre-wrap [overflow-wrap:anywhere]">{parsedCommand}</pre>
             </details>
           ) : (
             t("channels.inbound.note")
