@@ -208,6 +208,21 @@ internal fun rememberChatAttachmentPicker(
 
 internal class AskAside(val blockedReason: String?, val onOpen: () -> Unit)
 
+@Composable
+internal fun AskAsideOption(askAside: AskAside, onDismiss: () -> Unit) {
+    AttachmentSheetOption(
+        icon = Icons.Rounded.QuestionAnswer,
+        title = "잠깐 물어보기",
+        subtitle = askAside.blockedReason ?: "하던 대화를 건드리지 않고 따로 물어봅니다",
+        enabled = askAside.blockedReason == null,
+        modifier = Modifier.testTag("composer-side-chat-option"),
+        onClick = {
+            onDismiss()
+            askAside.onOpen()
+        },
+    )
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun ChatAttachmentSheet(
@@ -216,7 +231,6 @@ internal fun ChatAttachmentSheet(
     onPickPhoto: () -> Unit,
     onPickFile: () -> Unit,
     onOpenRecallQuote: (() -> Unit)? = null,
-    askAside: AskAside? = null,
 ) {
     val tokens = AgentFlowTokens.colors
     ModalBottomSheet(
@@ -273,19 +287,6 @@ internal fun ChatAttachmentSheet(
                     onClick = {
                         onDismiss()
                         onOpenRecallQuote()
-                    },
-                )
-            }
-            if (askAside != null) {
-                AttachmentSheetOption(
-                    icon = Icons.Rounded.QuestionAnswer,
-                    title = "잠깐 물어보기",
-                    subtitle = askAside.blockedReason ?: "하던 대화를 건드리지 않고 따로 물어봅니다",
-                    enabled = askAside.blockedReason == null,
-                    modifier = Modifier.testTag("composer-side-chat-option"),
-                    onClick = {
-                        onDismiss()
-                        askAside.onOpen()
                     },
                 )
             }

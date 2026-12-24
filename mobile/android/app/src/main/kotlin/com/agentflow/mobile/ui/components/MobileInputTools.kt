@@ -152,7 +152,7 @@ internal fun ComposerTools(
                 ) { dismiss(); voice() }
             }
             HorizontalDivider(color = AgentFlowTokens.colors.line)
-            if (source != null && reading != null) {
+            if (source != null && reading?.reading != null) {
                 ComposerContextButton(source, sessionId, busy, state = reading)
             } else {
                 compact?.invoke()
