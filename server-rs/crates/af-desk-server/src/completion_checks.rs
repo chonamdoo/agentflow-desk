@@ -47,8 +47,9 @@ use crate::git_env::git_tokio_command;
 use crate::oncall_repro::is_owner_approval_actor;
 use crate::policy_shadow::{
     TurnProvenance, build_session_autonomy_input, elevation_grant_as_str, elevation_grant_from_str,
-    enforce_provider_policy_with_stop, narrow_elevation_grant, provider_contract_input_on_db,
-    resolve_session_write_targets_on_db, seed_provider_policy_logged,
+    enforce_provider_policy_with_stop, narrow_elevation_grant, precheck_account,
+    provider_contract_input_on_db, resolve_session_write_targets_on_db,
+    seed_provider_policy_logged,
 };
 use crate::providers::SupportedProvider;
 use crate::providers::drivers::reap_held_process_group;
@@ -1185,7 +1186,11 @@ fn evaluate_auto_turn_decision(ctx: PolicyCheckCtx<'_>) -> StartDecision {
         data_dir: ctx.data_dir,
         requested_provider: &ctx.session.provider,
         requested_model: ctx.session.model.as_deref(),
-        requested_account: ctx.session.account_id.as_deref(),
+        requested_account: precheck_account(
+            ctx.db,
+            &ctx.session.provider,
+            ctx.session.account_id.as_deref(),
+        ),
         account_ready: true,
         backup_accounts: Vec::new(),
         write_targets,
