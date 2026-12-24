@@ -119,6 +119,7 @@ fn infer_stage_after_event(event: &ItemEvent, prev_stage: &str) -> &'static str 
             }
         }
         ItemEvent::WatchStarted { .. }
+        | ItemEvent::HealthChecked { .. }
         | ItemEvent::WatchNeedsHuman { .. }
         | ItemEvent::RevertIntended
         | ItemEvent::RevertCalled

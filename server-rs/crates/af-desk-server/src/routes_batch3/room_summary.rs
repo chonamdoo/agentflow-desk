@@ -453,10 +453,15 @@ async fn handle_room_queue(
             if let Err(stop_err) = crate::policy_shadow::enforce_stop_run_db_result(stop_check) {
                 return Some(stop_err.http_response(ctx.csp_host, ctx.skip_csp));
             }
-            let body = match ctx.parse_json() {
+            let mut body = match ctx.parse_json() {
                 Ok(v) => v,
                 Err(r) => return Some(*r),
             };
+            if let Err(resp) =
+                super::bots_platform::accept_room_material(ctx, room_id, &mut body).await
+            {
+                return Some(*resp);
+            }
             if [body.get("attachments"), body.pointer("/input/attachments")]
                 .into_iter()
                 .flatten()

@@ -903,7 +903,7 @@ printf '%s\n' '{{"result":"profile ok","session_id":"prof-sess","thread_id":"pro
     assert!(call1.contains(&today_line));
 
     let call2 = fs::read_to_string(log_dir.join("call-2.argv")).expect("call 2");
-    assert!(call2.contains("ARG:--sandbox\nARG:read-only\n"));
+    assert!(call2.contains("ARG:-c\nARG:sandbox_mode=\"read-only\"\n"));
     assert!(call2.contains(&today_line));
 
     let call3 = fs::read_to_string(log_dir.join("call-3.argv")).expect("call 3");
