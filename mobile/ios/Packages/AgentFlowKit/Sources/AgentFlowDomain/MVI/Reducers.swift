@@ -3085,12 +3085,6 @@ public struct ProjectSessionState: Sendable, Equatable {
             || (liveProgressLabel?.isEmpty == false)
     }
 
-    public func acceptsQuestionInput(_ question: SessionUserQuestion) -> Bool {
-        question.status == .pending
-            && session?.isArchived != true
-            && (questionPhases[question.requestId]?.acceptsInput ?? true)
-    }
-
     public func canStopSubagent(
         _ child: SessionObservedSubagent,
         sessionScope: MobileScope?,
@@ -3372,10 +3366,7 @@ public struct ProjectSessionReducer: MviReducer {
             }
             next.messages = detail.messages
             next.reportedTodoLists = detail.reportedTodoLists
-            next.userQuestions = detail.userQuestions
-            let pendingRequestIds = Set(detail.userQuestions.filter { $0.status == .pending }.map(\.requestId))
-            next.questionDrafts = next.questionDrafts.filter { pendingRequestIds.contains($0.key) }
-            next.questionPhases = next.questionPhases.filter { pendingRequestIds.contains($0.key) }
+            next.replaceQuestions(with: detail.userQuestions)
             Self.reconcileObservedSubagents(in: &next, incoming: detail.observedSubagents, sessionId: detail.session.id)
             if next.session?.isActiveTurn == true {
                 next.isAwaitingReply = false
@@ -3860,51 +3851,9 @@ public struct ProjectSessionReducer: MviReducer {
                 return Self.scheduleSubagentResync(in: next)
             }
 
-        case .toggleQuestionOption(let requestId, let questionId, let optionId):
-            guard let question = Self.editableQuestion(in: next, requestId: requestId, questionId: questionId) else {
-                return ReduceResult(state: next)
-            }
-            next.questionDrafts[requestId, default: SessionQuestionDraft()].toggle(optionId: optionId, in: question)
-            return ReduceResult(state: next)
-
-        case .updateQuestionText(let requestId, let questionId, let text):
-            guard let question = Self.editableQuestion(in: next, requestId: requestId, questionId: questionId) else {
-                return ReduceResult(state: next)
-            }
-            next.questionDrafts[requestId, default: SessionQuestionDraft()].setText(text, in: question)
-            return ReduceResult(state: next)
-
-        case .answerQuestion(let requestId):
-            guard let item = next.userQuestions.first(where: { $0.requestId == requestId }),
-                  next.acceptsQuestionInput(item),
-                  let answers = next.questionDrafts[requestId]?.answers(for: item.questions) else {
-                return ReduceResult(state: next)
-            }
-            return Self.sendQuestionResponse(.answer(answers), requestId: requestId, in: next)
-
-        case .dismissQuestion(let requestId):
-            guard let item = next.userQuestions.first(where: { $0.requestId == requestId }),
-                  item.mcpServer != nil,
-                  next.acceptsQuestionInput(item) else {
-                return ReduceResult(state: next)
-            }
-            return Self.sendQuestionResponse(.cancel, requestId: requestId, in: next)
-
-        case .questionSettled(let settledSessionId, let requestId):
-            guard next.sessionId == settledSessionId, next.questionPhases[requestId] == .sending else {
-                return ReduceResult(state: next)
-            }
-            next.isOffline = false
-            next.questionPhases[requestId] = .sent
-            return Self.scheduleSubagentResync(in: next)
-
-        case .questionFailed(let failedSessionId, let requestId, let code, let message):
-            guard next.sessionId == failedSessionId, next.questionPhases[requestId] == .sending else {
-                return ReduceResult(state: next)
-            }
-            let phase = SessionQuestionPhase.refusal(code: code, message: message)
-            next.questionPhases[requestId] = phase
-            return phase.acceptsInput ? ReduceResult(state: next) : Self.scheduleSubagentResync(in: next)
+        case .toggleQuestionOption, .updateQuestionText, .answerQuestion, .dismissQuestion,
+             .questionSettled, .questionFailed:
+            return Self.reduceQuestion(intent, in: next)
 
         case .realtimeSubagentUpdated(let eventSessionId, let incoming):
             guard !next.sessionId.isEmpty, next.sessionId == eventSessionId else {
@@ -3973,31 +3922,6 @@ public struct ProjectSessionReducer: MviReducer {
         case .resetForConnectionChange:
             return ReduceResult(state: ProjectSessionState(), effects: [.clearRealtimeConnectionId])
         }
-    }
-
-    private static func editableQuestion(
-        in state: ProjectSessionState,
-        requestId: String,
-        questionId: String
-    ) -> SessionQuestion? {
-        guard let item = state.userQuestions.first(where: { $0.requestId == requestId }),
-              state.acceptsQuestionInput(item) else {
-            return nil
-        }
-        return item.questions.first { $0.id == questionId }
-    }
-
-    private static func sendQuestionResponse(
-        _ response: SessionQuestionResponse,
-        requestId: String,
-        in state: ProjectSessionState
-    ) -> ReduceResult<ProjectSessionState, ProjectSessionEffect> {
-        var next = state
-        next.questionPhases[requestId] = .sending
-        return ReduceResult(
-            state: next,
-            effects: [.postQuestionResponse(sessionId: next.sessionId, requestId: requestId, response: response)]
-        )
     }
 
     @discardableResult
@@ -4125,7 +4049,7 @@ public struct ProjectSessionReducer: MviReducer {
         state.observedSubagents = sanitized.map { applyControlEligibility(to: $0, in: state) }
     }
 
-    private static func scheduleSubagentResync(
+    static func scheduleSubagentResync(
         in state: ProjectSessionState
     ) -> ReduceResult<ProjectSessionState, ProjectSessionEffect> {
         var next = state

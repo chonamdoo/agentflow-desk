@@ -64,7 +64,6 @@ export function Composer({
   options,
   hasOverflowOptions = false,
   contextSession,
-  aboveBox,
   pinnedBanner,
   footer,
   focusOnMount,
@@ -83,7 +82,6 @@ export function Composer({
   options: ReactNode;
   hasOverflowOptions?: boolean;
   contextSession?: Session;
-  aboveBox?: ReactNode;
   pinnedBanner?: ReactNode;
   footer?: ReactNode;
   focusOnMount?: boolean;
@@ -177,7 +175,6 @@ export function Composer({
         open: suggestions.open,
         activeId: activeItem && suggestionOptionId(listId, activeItem),
       }}
-      aboveBox={aboveBox}
       pinnedBanner={pinnedBanner}
       footer={footer}
       menu={
@@ -257,15 +254,6 @@ export function Composer({
                 : t("composer.queueMessage")
               : t("role.send")
           }
-          icon={
-            running ? (
-              mode === "steer" && canSteer ? (
-                <Zap aria-hidden="true" />
-              ) : (
-                <ListPlus aria-hidden="true" />
-              )
-            ) : undefined
-          }
         />
       )}
     </ComposerBox>
@@ -319,7 +307,6 @@ export function SessionComposer({
   session,
   running,
   checking = false,
-  aboveBox,
   pinnedBanner,
   extraOptions,
   allowSideChat,
@@ -338,7 +325,6 @@ export function SessionComposer({
   session: Session;
   running: boolean;
   checking?: boolean;
-  aboveBox?: ReactNode;
   pinnedBanner?: ReactNode;
   extraOptions?: ReactNode;
   allowSideChat?: boolean;
@@ -735,7 +721,6 @@ export function SessionComposer({
         contextSession={
           !compact && session.role !== "orchestrator" && session.role !== "pm" ? session : undefined
         }
-        aboveBox={compact ? undefined : aboveBox}
         pinnedBanner={
           missingContext ? (
             <div role="alert" className="px-[var(--s3u)] py-[var(--s2u)] text-sm">
