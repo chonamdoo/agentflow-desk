@@ -1331,9 +1331,9 @@ async fn changing_the_provider_by_message_keeps_each_providers_own_login() {
 #[tokio::test]
 async fn a_logged_out_host_is_not_kept_after_another_provider_answered() {
     let fx = ServerFx::start_recording("logged-out-second", false).await;
-    fs::write(fx.sub("logged-out-host"), "").expect("log out host");
     let project = fx.create_project("Second", "proj-a").await;
     let chat = fx.chat_with_earlier_text(&project, "codex").await;
+    fs::write(fx.sub("logged-out-host"), "").expect("log out host");
     let choose = json!({ "provider": "claude", "model": "default" });
     let failed = fx
         .post_and_wait(&chat, json!({ "text": "hello", "modelSelection": choose }))
