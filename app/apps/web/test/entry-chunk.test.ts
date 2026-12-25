@@ -32,6 +32,11 @@ const HEAVY: { name: string; matches: (dep: string) => boolean }[] = [
       d.startsWith("src/components/factory-view/scene/") ||
       d.startsWith("src/components/factory-view/floor/"),
   },
+  {
+    name: "the Factory guide and its text",
+    matches: (d) =>
+      d === "src/components/factory/factory-guide.tsx" || d === "src/lib/factory-guide.ts",
+  },
   { name: "the 3D factory floor (three)", matches: (d) => isPackage(d, "three") },
 ];
 

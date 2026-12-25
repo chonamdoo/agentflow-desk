@@ -30,6 +30,7 @@ import {
   sessionWorkItemsHistoryKey,
   sessionWorkItemsKey,
 } from "@/components/workbench/work-items-api";
+import { invalidateGithubQueries } from "@/lib/github-checks";
 import { useBotConversationStopStore } from "@/stores/bot-conversation-stop";
 import { purgePersistedComposerDrafts } from "@/stores/composer";
 import {
@@ -256,7 +257,7 @@ function invalidateWorkbench(queryClient: QueryClient, env: EventEnvelope): void
     env.type === "session.deleted"
   )
     void queryClient.invalidateQueries({ queryKey: ["project-status"] });
-  if (GITHUB_EVENTS.has(env.type)) void queryClient.invalidateQueries({ queryKey: ["github"] });
+  if (GITHUB_EVENTS.has(env.type)) void invalidateGithubQueries(queryClient);
   if (env.type === "qa.result") void queryClient.invalidateQueries({ queryKey: ["qa"] });
   if (env.type === "message.queued" || env.type === "message.dequeued") {
     const id =
