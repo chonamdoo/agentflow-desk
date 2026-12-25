@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use af_desk_db::{DbError, PmAnswerSummary, PmWorkTask, SliceState};
+use af_desk_db::{DbError, PmWorkTask, SliceState};
 use serde_json::{Value, json};
 
 use crate::orchestration::pm_runtime::read_run_facts;
@@ -16,17 +16,7 @@ fn attempt_json(
     now: chrono::DateTime<chrono::Utc>,
 ) -> Option<Value> {
     let task_id = task.slice.slice_id.clone();
-    let attempt_snapshot = WorkSnapshot {
-        session_id: snapshot.session_id.clone(),
-        project_id: snapshot.project_id.clone(),
-        tasks: vec![task],
-        notes: HashMap::new(),
-        runs: runs.clone(),
-        answers: PmAnswerSummary::default(),
-        estop: snapshot.estop,
-        estop_epoch: snapshot.estop_epoch,
-        host_hold: snapshot.host_hold,
-    };
+    let attempt_snapshot = snapshot.for_past_attempt(task, runs.clone());
     let view = attempt_snapshot.one_task_json(&task_id, now)?;
     let session_id = if session_visible {
         view["sessionId"].clone()

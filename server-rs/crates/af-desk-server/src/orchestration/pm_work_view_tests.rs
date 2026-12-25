@@ -478,3 +478,24 @@ fn one_line_is_short_and_hides_secrets() {
             .contains(&token)
     );
 }
+
+#[test]
+fn a_past_attempt_keeps_its_own_ending_whatever_the_host_does_now() {
+    let providers = crate::providers::registered_descriptors()
+        .iter()
+        .map(|descriptor| descriptor.id.to_string())
+        .chain(["brand-new-local".to_string()]);
+    for provider in providers {
+        let past = with(session_task(Some("failed")), |task| {
+            task.slice.pinned_provider.clone_from(&provider);
+        });
+        let mut now = snapshot(Vec::new());
+        now.estop = true;
+        now.estop_epoch = 3;
+        now.host_hold = true;
+        let view = first(&now.for_past_attempt(past, HashMap::new()));
+        assert_eq!(view["status"], "failed", "{provider}");
+        assert_eq!(view["reason"], "turn_failed", "{provider}");
+        assert_eq!(view["endedAt"], LATER, "{provider}");
+    }
+}
