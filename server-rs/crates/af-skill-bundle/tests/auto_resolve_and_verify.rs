@@ -13,9 +13,10 @@ use af_skill_bundle::auto_resolve::{
 use af_skill_bundle::registry::reviewed_releases;
 use af_skill_bundle::verify::{
     CHECK_DART_NO_IGNORE, CHECK_KOTLIN_CONCURRENCY, CHECK_LOADED_RECEIPT,
-    CHECK_NO_HARDCODED_SECRET, CHECK_NO_LINT_SUPPRESSION, CHECK_PYTHON_NO_BARE_EXCEPT,
-    CHECK_TEST_EVIDENCE, CHECK_TS_NO_EXPLICIT_ANY, CHECK_UNTRACKED_SCAN_COMPLETE, CheckStatus,
-    LoadedSkillReceiptEntry, VerifyOptions, VerifyVerdict, validate_git_base_ref, verify_diff_text,
+    CHECK_NO_HARDCODED_SECRET, CHECK_NO_LINT_SUPPRESSION, CHECK_NO_LOW_VALUE_TEST_ANTIPATTERN,
+    CHECK_PYTHON_NO_BARE_EXCEPT, CHECK_TEST_EVIDENCE, CHECK_TS_NO_EXPLICIT_ANY,
+    CHECK_UNTRACKED_SCAN_COMPLETE, CheckStatus, LoadedSkillReceiptEntry, SkillComplianceCheck,
+    SkillVerifyReport, VerifyOptions, VerifyVerdict, validate_git_base_ref, verify_diff_text,
     verify_workspace_diff,
 };
 
@@ -53,7 +54,7 @@ impl Drop for TempWorkspace {
 #[test]
 fn every_affinity_table_entry_matches_an_embedded_reviewed_release() {
     let releases = reviewed_releases().expect("reviewed releases");
-    assert_eq!(releases.len(), 93);
+    assert_eq!(releases.len(), 97);
     let embedded_ids: BTreeSet<&str> = releases.iter().map(|r| r.id.as_str()).collect();
     assert!(
         embedded_ids.contains(MANDATORY_CODING_PRINCIPLES_SKILL_ID),
@@ -1026,7 +1027,7 @@ fn coding_and_review_principles_is_mandatory_for_coding_and_review_but_excluded_
         .rev()
         .find(|r| r.id == MANDATORY_CODING_PRINCIPLES_SKILL_ID)
         .expect("embedded coding-and-review-principles release");
-    assert_eq!(embedded.release.version, "1.1.0");
+    assert_eq!(embedded.release.version, "1.2.0");
     let expected_pin = format!(
         "{MANDATORY_CODING_PRINCIPLES_SKILL_ID}@sha256:{}",
         embedded.release.tree.sha256
@@ -1039,6 +1040,12 @@ fn coding_and_review_principles_is_mandatory_for_coding_and_review_but_excluded_
             .contains("Single Responsibility Principle (SRP)")
     );
     assert!(embedded.parsed.instructions_md.contains("No-Comments"));
+    assert!(
+        embedded
+            .parsed
+            .instructions_md
+            .contains("No Over-Testing and Test Lifecycle")
+    );
     assert!(
         embedded
             .parsed
@@ -1690,4 +1697,166 @@ fn express_authoring_requires_an_a2ui_hint() {
             "{query}"
         );
     }
+}
+
+fn committed_crate_in_repo_subdir(label: &str) -> (TempWorkspace, PathBuf) {
+    let ws = TempWorkspace::new(label);
+    ws.write(
+        "pkg/Cargo.toml",
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+    );
+    ws.write(
+        "pkg/src/lib.rs",
+        "pub const API_ENDPOINT_PATH: &str = \"a\";\n",
+    );
+    ws.write("pkg/tests/existing.rs", "const SAMPLE: &str = r#\"\n\"#;\n");
+    ws.write(
+        "pkg/.agent-flow/fixtures/rule/negative/tests/sample.rs",
+        "\n",
+    );
+    for args in [
+        &["init"][..],
+        &["add", "."][..],
+        &["commit", "-m", "init"][..],
+    ] {
+        let out = std::process::Command::new("git")
+            .current_dir(&ws.root)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "T")
+            .env("GIT_AUTHOR_EMAIL", "t@t")
+            .env("GIT_COMMITTER_NAME", "T")
+            .env("GIT_COMMITTER_EMAIL", "t@t")
+            .output()
+            .expect("git");
+        assert!(out.status.success());
+    }
+    let pkg = ws.root.join("pkg");
+    (ws, pkg)
+}
+
+fn verify_pkg(pkg: &std::path::Path) -> SkillVerifyReport {
+    let resolution =
+        resolve_auto_skills(pkg, AutoSkillTaskKind::Coding, Some("tdd"), 4).expect("resolve");
+    let options = VerifyOptions {
+        loaded_receipt: resolution
+            .skills
+            .iter()
+            .map(|s| LoadedSkillReceiptEntry::from_resolved(s, "host_pre_turn_injection"))
+            .collect(),
+        max_skills: Some(4),
+        ..VerifyOptions::default()
+    };
+    verify_workspace_diff(pkg, AutoSkillTaskKind::Coding, None, Some("tdd"), &options)
+        .expect("verify workspace")
+}
+
+fn low_value_check(report: &SkillVerifyReport) -> &SkillComplianceCheck {
+    report
+        .compliance_checks
+        .iter()
+        .find(|c| c.check_id == CHECK_NO_LOW_VALUE_TEST_ANTIPATTERN)
+        .expect("antipattern check present")
+}
+
+#[test]
+fn low_value_test_antipattern_check_warns_on_mirrors_and_allows_behavioral_fixtures() {
+    let (ws, pkg) = committed_crate_in_repo_subdir("no-over-testing");
+    ws.write(
+        "pkg/tests/existing.rs",
+        "const SAMPLE: &str = r#\"\nlet _s = include_str!(\"../src/lib.rs\");\n\"#;\n",
+    );
+    ws.write("pkg/tests/data/sample.py", "print(1)\n");
+    ws.write("pkg/tests/cases/input.ts", "export {};\n");
+    ws.write("pkg/tests/fixtures/input.rs", "fn main() {}\n");
+    ws.write(
+        "pkg/tests/fixtures/mod.rs",
+        "pub const INPUT: &str = include_str!(\"input.rs\");\n",
+    );
+    ws.write(
+        "pkg/tests/reads_data.rs",
+        "const A: &str = include_str!(\"data/sample.py\");\nconst B: &str = include_str!(\"cases/input.ts\");\nconst C: &str = include_str!(concat!(env!(\"OUT_DIR\"), \"/src/lib.rs\"));\n",
+    );
+    ws.write(
+        "pkg/.agent-flow/fixtures/rule/negative/tests/sample.rs",
+        "const S: &str = include_str!(\"../../../../../src/lib.rs\");\n",
+    );
+    ws.write(
+        "pkg/app/test/tokens.test.ts",
+        "expect(totalVarRefs).toBe(3);\n",
+    );
+    let clean = verify_pkg(&pkg);
+    let check = low_value_check(&clean);
+    assert_eq!(check.status, CheckStatus::Passed, "{:?}", check.evidence);
+    assert_eq!(
+        clean.verdict,
+        VerifyVerdict::Verified,
+        "{:?}",
+        clean.compliance_checks
+    );
+
+    ws.write(
+        "pkg/tests/mirror_bad.rs",
+        r##"fn mirrors() {
+    let _q = ('"', b'"', cr#"a "b"#);
+    let _a = include_str!["../src/lib.rs"];
+    let _b = include_str! {"../src/lib.rs"};
+    let _c = include_str!("fixtures/../../src/lib.rs");
+    let _d = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/lib.rs"));
+    assert_eq![
+        crate::API_ENDPOINT_PATH,
+        "a, b",
+        "custom msg",
+    ];
+}
+"##,
+    );
+    let warned = verify_pkg(&pkg);
+    assert_eq!(warned.verdict, VerifyVerdict::AdvisoryOnly);
+    assert_eq!(warned.exit_code, 0);
+    let check = low_value_check(&warned);
+    assert_eq!(check.status, CheckStatus::AdvisoryOnly);
+    assert_eq!(check.evidence.len(), 5, "evidence={:?}", check.evidence);
+
+    ws.write("pkg/src/suppressed.rs", "#[allow(dead_code)]\nfn x() {}\n");
+    assert_eq!(verify_pkg(&pkg).verdict, VerifyVerdict::Blocked);
+
+    let mut review_res =
+        resolve_auto_skills(&pkg, AutoSkillTaskKind::CodeReview, None, 4).expect("review");
+    review_res
+        .skills
+        .retain(|s| s.id != MANDATORY_CODING_PRINCIPLES_SKILL_ID);
+    let diff_only = verify_diff_text(
+        "demo",
+        &review_res,
+        "+++ b/tests/x.rs\n@@ -0,0 +1 @@\n+assert_eq!(API_PATH, \"a\");\n",
+        &VerifyOptions::default(),
+    );
+    let check = low_value_check(&diff_only);
+    assert_eq!(check.skill_slug, "code-review");
+    assert_eq!(check.status, CheckStatus::AdvisoryOnly);
+}
+
+#[test]
+fn class_b_off_skips_the_low_value_test_check() {
+    if std::env::var("AFDESK_B_OFF").as_deref() != Ok("1") {
+        let out = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args(["--exact", "class_b_off_skips_the_low_value_test_check"])
+            .env("AFDESK_B_OFF", "1")
+            .output()
+            .expect("rerun with Class B off");
+        assert!(
+            out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"),
+            "{}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        return;
+    }
+    let (ws, pkg) = committed_crate_in_repo_subdir("class-b-off");
+    ws.write(
+        "pkg/tests/mirror_bad.rs",
+        "const S: &str = include_str!(\"../src/lib.rs\");\n",
+    );
+    let report = verify_pkg(&pkg);
+    assert_eq!(low_value_check(&report).status, CheckStatus::Disabled);
+    assert_eq!(report.verdict, VerifyVerdict::AdvisoryOnly);
 }

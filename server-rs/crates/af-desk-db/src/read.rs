@@ -2991,6 +2991,11 @@ impl DeskDb {
                     )
                 })
                 .transpose()?;
+            let session_latest_model = collected_rows
+                .iter()
+                .map(|row| row.model.trim())
+                .find(|m| !m.is_empty() && !m.eq_ignore_ascii_case("default"))
+                .map(ToString::to_string);
             for row in collected_rows {
                 if range.has_bounds() {
                     let Some(dt_utc) = parse_ledger_ts_utc(&row.ts) else {
@@ -3244,6 +3249,7 @@ impl DeskDb {
                         desk_compact_count: counts.desk_compact_count,
                         provider_compact_count: counts.provider_compact_count,
                         count_status: Some(count_status.to_string()),
+                        idle: None,
                     },
                 }
             } else {
@@ -3263,12 +3269,12 @@ impl DeskDb {
                             None,
                         )
                     });
-                let eff_model = session_model
+                let explicit_model = session_model
                     .as_deref()
                     .map(str::trim)
                     .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("default"))
-                    .map(ToString::to_string)
-                    .or(latest_turn_model);
+                    .map(ToString::to_string);
+                let eff_model = explicit_model.clone().or(latest_turn_model);
                 let context_window_tokens =
                     resolve_known_model_context_window(&eff_provider, eff_model.as_deref());
                 let remaining_tokens = match (context_window_tokens, latest_turn_used_tokens) {
@@ -3294,6 +3300,37 @@ impl DeskDb {
                     _ => None,
                 };
                 let counts = read_session_compaction_counts_on_conn(conn, session_id)?;
+                let idle = match crate::idle_compaction::read_idle_compaction_policy(self.data_dir()) {
+                    Some(policy) => {
+                        let session_window = resolve_known_model_context_window(
+                            &eff_provider,
+                            explicit_model.or(session_latest_model).as_deref(),
+                        );
+                        let session_threshold = resolve_effective_compaction_threshold(
+                            &eff_role,
+                            session_window,
+                            session_override,
+                            global_pct,
+                        );
+                        Some(
+                            crate::idle_compaction::evaluate_idle_compaction_on_conn(
+                                conn,
+                                policy,
+                                crate::idle_compaction::IdleCompactionQuery {
+                                    session_id,
+                                    exclude_turn_id: None,
+                                    context_window_tokens: session_window,
+                                    now_ms: chrono::Utc::now().timestamp_millis(),
+                                },
+                            )?
+                            .into_summary(
+                                session_threshold.threshold_tokens,
+                                counts.idle_compact_count,
+                            ),
+                        )
+                    }
+                    None => None,
+                };
                 let split_sum = counts
                     .desk_compact_count
                     .saturating_add(counts.provider_compact_count);
@@ -3331,6 +3368,7 @@ impl DeskDb {
                         desk_compact_count: counts.desk_compact_count,
                         provider_compact_count: counts.provider_compact_count,
                         count_status: Some(session_count_status.to_string()),
+                        idle,
                     },
                 }
             };

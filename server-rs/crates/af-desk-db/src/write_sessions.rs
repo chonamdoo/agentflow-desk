@@ -42,6 +42,8 @@ pub struct SessionCompactionCounts {
     pub desk_compact_count: u64,
     #[serde(default)]
     pub provider_compact_count: u64,
+    #[serde(default, skip_serializing_if = "is_zero_count")]
+    pub idle_compact_count: u64,
     #[serde(default)]
     pub has_unrecorded_history: bool,
     #[serde(default)]
@@ -56,6 +58,10 @@ pub struct SessionCompactionCounts {
     pub last_threshold_tokens: Option<i64>,
     #[serde(default)]
     pub last_context_tokens: Option<i64>,
+}
+
+const fn is_zero_count(count: &u64) -> bool {
+    *count == 0
 }
 
 pub(crate) fn bot_conv_compact_counts_key(bot_id: &str, conversation_id: &str) -> String {
@@ -1171,7 +1177,7 @@ fn recorded_session_login_on_conn(
     Ok(last_used)
 }
 
-fn turn_model_on_conn(
+pub(crate) fn turn_model_on_conn(
     conn: &Connection,
     session_id: &str,
     turn_id: &str,
@@ -3005,6 +3011,9 @@ impl DeskDb {
                         reason_str.to_ascii_lowercase().as_str(),
                         "compact_boundary" | "context_token_drop" | "intra_turn_context_drop"
                     );
+                    if reason_str == crate::idle_compaction::IDLE_COMPACTION_REASON {
+                        counts.idle_compact_count = counts.idle_compact_count.saturating_add(1);
+                    }
                     if is_desk_reseed {
                         counts.desk_compact_count = counts.desk_compact_count.saturating_add(1);
                     } else if is_provider_signal || owner_str.eq_ignore_ascii_case("provider") {
