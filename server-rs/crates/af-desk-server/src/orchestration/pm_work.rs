@@ -219,7 +219,17 @@ pub(crate) fn spawn_work_supervisor(supervisor: WorkSupervisor) {
                 return;
             }
             let wait = if supervisor.advance().await {
-                BUSY_INTERVAL
+                #[cfg(any(test, feature = "test-support"))]
+                {
+                    supervisor
+                        .state
+                        .pm_work_busy_interval()
+                        .unwrap_or(BUSY_INTERVAL)
+                }
+                #[cfg(not(any(test, feature = "test-support")))]
+                {
+                    BUSY_INTERVAL
+                }
             } else {
                 IDLE_INTERVAL
             };

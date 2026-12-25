@@ -1931,7 +1931,11 @@ where
 }
 
 async fn check_waiting_case(waiting: &'static str, starts: usize) {
-    let fx = Fx::start(&format!("start-{waiting}"), &[]).await;
+    let fx = Fx::start(
+        &format!("start-{waiting}"),
+        &[("AFDESK_TEST_FLEET_POLL_TICK_MS", "50")],
+    )
+    .await;
     fx.write_board("alpha", 2, waiting);
     let seeded = fx.seed().await;
     let (path, body) = proposed_batch(&fx, &seeded).await;
@@ -1954,7 +1958,11 @@ async fn pm_start_skips_runs_waiting_for_a_person_and_defers_when_the_project_is
 }
 
 async fn check_global_limit_case(provider: &'static str) {
-    let fx = Fx::start(&format!("start-ninth-{provider}"), &[]).await;
+    let fx = Fx::start(
+        &format!("start-ninth-{provider}"),
+        &[("AFDESK_TEST_FLEET_POLL_TICK_MS", "50")],
+    )
+    .await;
     let seeded = fx.seed_provider(provider).await;
     fx.fill_seven_slots().await;
     let (path, body) = proposed_batch(&fx, &seeded).await;
@@ -1981,7 +1989,7 @@ async fn pm_start_does_not_pass_the_global_limit_before_the_next_board_read() {
 
 #[tokio::test]
 async fn pm_start_in_progress_holds_the_last_slot_and_an_ended_run_gives_it_back() {
-    let fx = Fx::start("start-race", &[]).await;
+    let fx = Fx::start("start-race", &[("AFDESK_TEST_FLEET_POLL_TICK_MS", "50")]).await;
     let alpha = fx.seed().await;
     fx.fill_seven_slots().await;
     let (alpha_path, alpha_body) = proposed_batch(&fx, &alpha).await;
@@ -2020,7 +2028,7 @@ async fn pm_start_in_progress_holds_the_last_slot_and_an_ended_run_gives_it_back
 
 #[tokio::test]
 async fn pm_start_failure_returns_the_last_slot_at_once() {
-    let fx = Fx::start("start-failed", &[]).await;
+    let fx = Fx::start("start-failed", &[("AFDESK_TEST_FLEET_POLL_TICK_MS", "50")]).await;
     let alpha = fx.seed().await;
     fx.fill_seven_slots().await;
     let (alpha_path, alpha_body) = proposed_batch(&fx, &alpha).await;
@@ -2160,7 +2168,14 @@ impl Fx {
 }
 
 async fn check_queued_global_cap_case(provider: &'static str) {
-    let fx = Fx::start(&format!("queue-global-{provider}"), &[]).await;
+    let fx = Fx::start(
+        &format!("queue-global-{provider}"),
+        &[
+            ("AFDESK_TEST_PROJECTION_POLL_MS", "50"),
+            ("AFDESK_TEST_FLEET_POLL_TICK_MS", "50"),
+        ],
+    )
+    .await;
     fx.install_fakes();
     fx.fill_seven_slots().await;
     let first = fx.waiting_slice("alpha", provider).await;
@@ -2194,7 +2209,14 @@ async fn queued_pm_starts_of_several_projects_stop_at_the_global_cap_and_go_on_w
 }
 
 async fn check_queued_provider_case(full: &'static str, other: &'static str) {
-    let fx = Fx::start(&format!("queue-provider-{full}"), &[]).await;
+    let fx = Fx::start(
+        &format!("queue-provider-{full}"),
+        &[
+            ("AFDESK_TEST_PROJECTION_POLL_MS", "50"),
+            ("AFDESK_TEST_FLEET_POLL_TICK_MS", "50"),
+        ],
+    )
+    .await;
     fx.install_fakes();
     fx.running_slices_batch(&["busy-1", "busy-2", "busy-3"], 2, full)
         .await;

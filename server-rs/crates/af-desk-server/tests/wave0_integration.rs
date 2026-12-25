@@ -8280,6 +8280,7 @@ impl RunningDesk {
         .env_remove("AF_BIN")
         .env_remove("AGENT_FLOW_STATE_ROOT")
         .env_remove("AFDESK_HEADLESS_HOST")
+        .env("AFDESK_TEST_RECONCILE_INTERVAL_MS", "50")
         .args(["--port", "0", "--host", "127.0.0.1", "--token-file"])
         .arg(&token_path)
         .arg("--lock-home")
