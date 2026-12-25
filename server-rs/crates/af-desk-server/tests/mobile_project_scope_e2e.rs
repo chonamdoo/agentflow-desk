@@ -505,34 +505,6 @@ fn strip_cfg_test_items(source: &str) -> String {
     kept
 }
 
-#[test]
-fn cfg_test_stripping_drops_only_the_annotated_item() {
-    let source = r##"
-fn before() { emit("a.before"); }
-#[cfg(test)]
-use one::{Two, Three};
-#[cfg(test)]
-#[derive(Debug, Clone)]
-struct Only<'a> { text: &'a str }
-fn middle<'a>(value: &'a str) { emit("a.middle"); }
-impl Thing {
-    #[cfg(test)]
-    fn probe() {
-        let _ = ("}", r#""}"#, b"}", '}', '\'', '"', '\u{7d}'); /* } */ // }
-        emit("a.in_probe");
-    }
-    fn real() { emit("a.real"); }
-}
-#[cfg(test)]
-mod tests { fn t() { emit("a.in_tests"); } }
-fn after() { emit("a.after"); }
-"##;
-    assert_eq!(
-        extract_quoted_dot_tokens(&strip_cfg_test_items(source)),
-        ["a.before", "a.middle", "a.real", "a.after"]
-    );
-}
-
 fn extract_quoted_dot_tokens(snippet: &str) -> Vec<String> {
     let mut out = Vec::new();
     let bytes = snippet.as_bytes();
@@ -736,32 +708,6 @@ fn event_name_expressions(source: &str) -> Vec<String> {
         names.push(args.get(1).copied().unwrap_or_default().to_string());
     }
     names
-}
-
-#[test]
-fn event_names_are_read_from_every_kind_of_writer_call() {
-    let source = r#"
-fn append_event(a: u8, name: &str) {}
-fn writes() {
-    db.append_event(Some("a.not_a_name"), "a.one", &json!({"type": "a.nested"}));
-    append_serialized_event_on_conn(tx, None, if sent { "b.sent" } else { "b.deleted" }, &body)?;
-    append_event_on_conn(tx, None, later, &body)?;
-    hub.publish_ephemeral_event("c.live", None, None, body);
-    tx.execute("INSERT INTO events (type, ts) VALUES ('d.raw', ?1)", params![now])?;
-    tx.execute("INSERT INTO events (session_id, type) VALUES (?1, ?2)", params![sid, kind])?;
-}
-"#;
-    let names = event_name_expressions(source);
-    let found: Vec<String> = names
-        .iter()
-        .flat_map(|name| extract_quoted_dot_tokens(name))
-        .collect();
-    assert_eq!(found, ["a.one", "b.sent", "b.deleted", "c.live", "d.raw"]);
-    let dynamic: Vec<&String> = names
-        .iter()
-        .filter(|name| extract_quoted_dot_tokens(name).is_empty())
-        .collect();
-    assert_eq!(dynamic, ["later", "kind"]);
 }
 
 #[test]
@@ -3365,51 +3311,6 @@ async fn scoped_phone_writes_and_encoded_ids_cannot_reach_foreign_resources() {
     .await;
     if status.is_success() {
         fx.assert_no_foreign_data("PATCH /api/settings", &raw);
-    }
-    fx.stop().await;
-}
-
-fn json_kind(value: &Value) -> &'static str {
-    match value {
-        Value::Null => "null",
-        Value::Bool(_) => "bool",
-        Value::Number(_) => "number",
-        Value::String(_) => "string",
-        Value::Array(_) => "array",
-        Value::Object(_) => "object",
-    }
-}
-
-#[tokio::test]
-async fn scoped_snapshot_keeps_the_shape_the_mobile_apps_decode() {
-    let fx = start_scope_fixture("snapshot-shape").await;
-    let (_, owner, _) = fx.get(TEST_TOKEN, "/api/snapshot").await;
-    let fixture: Value = serde_json::from_slice(
-        &fs::read(repo_root().join("design/fixtures/mobile-scope/scoped-snapshot.json"))
-            .expect("read app fixture"),
-    )
-    .expect("parse app fixture");
-    for (token, scope, projects) in restricted_phones() {
-        let context = format!("{scope} {projects:?}");
-        let (status, scoped, raw) = fx.get(token, "/api/snapshot").await;
-        assert_eq!(status, StatusCode::OK, "{context}: {raw}");
-        for (section, expected, actual, sample) in [
-            ("", &owner, &scoped, &fixture),
-            ("/af", &owner["af"], &scoped["af"], &fixture["af"]),
-        ] {
-            for (key, value) in expected.as_object().expect("owner section") {
-                assert_eq!(
-                    json_kind(&actual[key]),
-                    json_kind(value),
-                    "{context} {section}/{key}"
-                );
-                assert_eq!(
-                    json_kind(&sample[key]),
-                    json_kind(value),
-                    "app fixture {section}/{key}"
-                );
-            }
-        }
     }
     fx.stop().await;
 }

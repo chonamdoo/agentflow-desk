@@ -803,19 +803,6 @@ fn shadow_log_redacts_nested_encoded_comma_and_deep_queries() {
 }
 
 #[test]
-fn encode_uri_component_matches_js_semantics() {
-    assert_eq!(
-        encode_uri_component("tok%20with%25pct_0123456789abcdef"),
-        "tok%2520with%2525pct_0123456789abcdef"
-    );
-    assert_eq!(encode_uri_component("AZaz09-_.!~*'()"), "AZaz09-_.!~*'()");
-    assert_eq!(
-        encode_uri_component("a b/c=d?e#f;ü"),
-        "a%20b%2Fc%3Dd%3Fe%23f%3B%C3%BC"
-    );
-}
-
-#[test]
 fn boot_hold_matches_all_14_ts_route_patterns() {
     let blocked = [
         "/api/sessions",

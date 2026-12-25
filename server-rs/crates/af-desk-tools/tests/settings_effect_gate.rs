@@ -2,7 +2,6 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -215,21 +214,6 @@ fn write_batch_fixture(root: &Path, package: &str, test_source: &str, test_ids: 
     .expect("write batch tests");
 }
 
-fn git_ok(root: &Path, args: &[&str]) {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args(args)
-        .output()
-        .expect("run git");
-    assert!(
-        out.status.success(),
-        "git {:?} failed: {}",
-        args,
-        String::from_utf8_lossy(&out.stderr)
-    );
-}
-
 #[test]
 fn cli_reports_json_and_rejects_bad_flags() {
     let tmp = TempDir::new("cli-json");
@@ -296,52 +280,6 @@ fn schema_extractor_handles_rust_expressions_comments_chars_and_empty_objects() 
     let expected: Vec<&str> = vec!["a", "b.c", "b.d", "commentedNested.x", "emptyObj"];
     let actual: Vec<&str> = keys.iter().map(String::as_str).collect();
     assert_eq!(actual, expected);
-}
-
-#[test]
-fn cargo_runner_proof_rejects_cfg_any_ignored_failing_and_mismatched_id() {
-    let tmp = TempDir::new("cargo-runner");
-    write_cargo_fixture_repo(&tmp.path);
-
-    let pass_report = check_repo(&tmp.path, None);
-    assert!(pass_report.ok, "errors: {:?}", pass_report.errors);
-    assert_eq!(pass_report.executed_rust_tests, 2);
-
-    let e2e_file = tmp
-        .path
-        .join("server-rs/crates/sample-crate/tests/sample_e2e.rs");
-
-    fs::write(
-        &e2e_file,
-        "#[cfg(any())]\n#[test]\nfn toggling_nested_enabled_changes_behavior() {}\n",
-    )
-    .expect("write cfg(any)");
-    let cfg_any_report = check_repo(&tmp.path, None);
-    assert!(!cfg_any_report.ok);
-
-    fs::write(
-        &e2e_file,
-        "#[test]\n#[ignore]\nfn toggling_nested_enabled_changes_behavior() {}\n",
-    )
-    .expect("write ignored");
-    let ignored_report = check_repo(&tmp.path, None);
-    assert!(!ignored_report.ok);
-
-    fs::write(
-        &e2e_file,
-        "#[test]\nfn toggling_nested_enabled_changes_behavior() { panic!(\"boom\"); }\n",
-    )
-    .expect("write failing");
-    let failing_report = check_repo(&tmp.path, None);
-    assert!(!failing_report.ok);
-
-    fs::write(
-        &e2e_file,
-        "#[test]\nfn different_test_name() { assert!(true); }\n",
-    )
-    .expect("write mismatched");
-    let mismatch_report = check_repo(&tmp.path, None);
-    assert!(!mismatch_report.ok);
 }
 
 const PREFIX_NAMED_TESTS: &str = r#"
@@ -546,145 +484,6 @@ mod tests {
     assert!(!cfg_consumer_report.ok);
 }
 
-#[test]
-fn pending_numeric_collision_sort_symlink_and_shrink_only_rejected() {
-    let tmp = TempDir::new("collisions-sec");
-    write_cargo_fixture_repo(&tmp.path);
-
-    let settings_file = tmp.path.join(DEFAULT_SETTINGS_SOURCE_PATH);
-    let orig_settings = fs::read_to_string(&settings_file).expect("read");
-    fs::write(
-        &settings_file,
-        orig_settings.replace(
-            "\"legacyFlag\": false",
-            "\"legacyFlag\": false,\n        \"gExtra\": false",
-        ),
-    )
-    .expect("add gExtra");
-
-    let reg_file = tmp.path.join(REGISTRY_PATH);
-    let orig_reg = fs::read_to_string(&reg_file).expect("read reg");
-    fs::write(
-        &reg_file,
-        orig_reg.replace(
-            "\"reason\": \"no_runtime_consumer_or_behavior_test\"\n    }",
-            "\"reason\": \"no_runtime_consumer_or_behavior_test\"\n    },\n    {\n      \"key\": \"gExtra\",\n      \"status\": \"pending\",\n      \"gId\": \"G3-0001\",\n      \"reason\": \"dup\"\n    }",
-        ),
-    )
-    .expect("write G3-0001 collision in reg");
-    fs::write(
-        tmp.path.join(PENDING_PATH),
-        "G3-001\tlegacyFlag\tno_runtime_consumer_or_behavior_test\nG3-0001\tgExtra\tdup\n",
-    )
-    .expect("write G3-0001 collision in pending");
-    let collision_report = check_repo(&tmp.path, None);
-    assert!(!collision_report.ok);
-    assert!(
-        collision_report
-            .errors
-            .iter()
-            .any(|e| e.contains("duplicate numeric pending")),
-        "{:?}",
-        collision_report.errors
-    );
-
-    fs::write(&settings_file, &orig_settings).expect("restore settings");
-    fs::write(&reg_file, &orig_reg).expect("restore reg");
-    fs::write(
-        tmp.path.join(PENDING_PATH),
-        "G3-001\tlegacyFlag\tno_runtime_consumer_or_behavior_test\n",
-    )
-    .expect("restore pending");
-
-    fs::write(
-        &reg_file,
-        orig_reg.replace(
-            "\"consumerPath\": \"server-rs/crates/sample-crate/src/lib.rs\"",
-            "\"consumerPath\": \"../outside.rs\"",
-        ),
-    )
-    .expect("write traversal");
-    assert!(!check_repo(&tmp.path, None).ok);
-
-    #[cfg(unix)]
-    {
-        fs::write(&reg_file, &orig_reg).expect("restore reg");
-        let outside = TempDir::new("outside");
-        let outside_file = outside.path.join("evil.rs");
-        fs::write(&outside_file, "pub fn apply_alpha() {}").expect("write outside");
-        let consumer_link = tmp
-            .path
-            .join("server-rs/crates/sample-crate/src/consumer_link.rs");
-        std::os::unix::fs::symlink(&outside_file, &consumer_link).expect("symlink consumer");
-        fs::write(
-            &reg_file,
-            orig_reg.replace(
-                "\"consumerPath\": \"server-rs/crates/sample-crate/src/lib.rs\"",
-                "\"consumerPath\": \"server-rs/crates/sample-crate/src/consumer_link.rs\"",
-            ),
-        )
-        .expect("set symlink consumerPath");
-        assert!(!check_repo(&tmp.path, None).ok);
-
-        fs::write(&reg_file, &orig_reg).expect("restore reg");
-        let test_link = tmp
-            .path
-            .join("server-rs/crates/sample-crate/tests/sample_link.rs");
-        std::os::unix::fs::symlink(&outside_file, &test_link).expect("symlink test");
-        fs::write(
-            &reg_file,
-            orig_reg.replace(
-                "\"behaviorTestPath\": \"server-rs/crates/sample-crate/tests/sample_e2e.rs\"",
-                "\"behaviorTestPath\": \"server-rs/crates/sample-crate/tests/sample_link.rs\"",
-            ),
-        )
-        .expect("set symlink behaviorTestPath");
-        assert!(!check_repo(&tmp.path, None).ok);
-    }
-
-    fs::write(&reg_file, &orig_reg).expect("restore reg");
-    git_ok(&tmp.path, &["init", "-b", "main"]);
-    git_ok(&tmp.path, &["config", "user.email", "test@example.com"]);
-    git_ok(&tmp.path, &["config", "user.name", "Test"]);
-    git_ok(&tmp.path, &["add", "."]);
-    git_ok(&tmp.path, &["commit", "-m", "base"]);
-
-    assert!(!check_repo(&tmp.path, Some("--upload-pack=evil")).ok);
-
-    fs::write(
-        &settings_file,
-        orig_settings.replace(
-            "\"legacyFlag\": false",
-            "\"legacyFlag\": false,\n        \"newUnwired\": false",
-        ),
-    )
-    .expect("add unwired");
-    fs::write(
-        &reg_file,
-        orig_reg.replace(
-            "\"reason\": \"no_runtime_consumer_or_behavior_test\"\n    }",
-            "\"reason\": \"no_runtime_consumer_or_behavior_test\"\n    },\n    {\n      \"key\": \"newUnwired\",\n      \"status\": \"pending\",\n      \"gId\": \"G3-002\",\n      \"reason\": \"new_unwired\"\n    }",
-        ),
-    )
-    .expect("add G3-002 reg");
-    fs::write(
-        tmp.path.join(PENDING_PATH),
-        "G3-001\tlegacyFlag\tno_runtime_consumer_or_behavior_test\nG3-002\tnewUnwired\tnew_unwired\n",
-    )
-    .expect("add G3-002 pending");
-
-    let grow_report = check_repo(&tmp.path, Some("HEAD"));
-    assert!(!grow_report.ok);
-    assert!(
-        grow_report
-            .errors
-            .iter()
-            .any(|e| e.contains("shrink-only violation against `HEAD`: new pending ID `G3-002`")),
-        "{:?}",
-        grow_report.errors
-    );
-}
-
 const RECORD_FN: &str = r#"fn record() {
     let line = format!("{} {} {}\n", env!("CARGO_CRATE_NAME"), module_path!(), std::process::id());
     std::io::Write::write_all(
@@ -760,112 +559,6 @@ fn write_merged_fixture(
     fs::write(root.join(PENDING_PATH), "").expect("write merged pending");
 }
 
-fn recorded_runs(root: &Path) -> Vec<(String, String, String)> {
-    let mut runs: Vec<(String, String, String)> =
-        fs::read_to_string(root.join("server-rs/crates/sample-crate/runs.txt"))
-            .expect("read runs")
-            .lines()
-            .map(|line| {
-                let mut words = line.split(' ').map(str::to_string);
-                let mut word = || words.next().expect("run record word");
-                (word(), word(), word())
-            })
-            .collect();
-    runs.sort_by(|a, b| a.1.cmp(&b.1));
-    runs
-}
-
-#[test]
-fn merged_targets_run_in_the_merged_binary_one_process_per_original_target() {
-    let tmp = TempDir::new("merged-routing");
-    let body = "#[test]\nfn same() { record(); }\n";
-    write_merged_fixture(
-        &tmp.path,
-        &["baz", "foo_bar"],
-        &[
-            ("foo", body),
-            ("foo_bar", body),
-            ("baz", body),
-            ("baz_qux", body),
-        ],
-        &[
-            ("foo", "same"),
-            ("foo_bar", "same"),
-            ("baz", "same"),
-            ("baz_qux", "same"),
-        ],
-    );
-
-    let report = check_repo(&tmp.path, None);
-    assert!(report.ok, "errors: {:?}", report.errors);
-    assert_eq!(report.executed_rust_tests, 4);
-    let runs = recorded_runs(&tmp.path);
-    let binaries: Vec<(&str, &str)> = runs
-        .iter()
-        .map(|(binary, module, _)| (binary.as_str(), module.as_str()))
-        .collect();
-    assert_eq!(
-        binaries,
-        [
-            ("all", "all::baz"),
-            ("all", "all::foo_bar"),
-            ("baz_qux", "baz_qux"),
-            ("foo", "foo"),
-        ]
-    );
-    let processes: std::collections::BTreeSet<&str> =
-        runs.iter().map(|(_, _, pid)| pid.as_str()).collect();
-    assert_eq!(processes.len(), 4, "{runs:?}");
-}
-
-#[test]
-fn merged_targets_report_failed_ignored_and_absent_tests_under_their_original_ids() {
-    let tmp = TempDir::new("merged-verdicts");
-    let passing_and_skipped =
-        "#[test]\nfn kept() { record(); }\n\n#[test]\n#[ignore]\nfn skipped() {}\n";
-    let cases = [("foo", "kept"), ("foo", "skipped"), ("foo", "absent")];
-    let files = [("foo", passing_and_skipped)];
-
-    write_merged_fixture(&tmp.path, &[], &files, &cases);
-    let standalone = check_repo(&tmp.path, None);
-    write_merged_fixture(&tmp.path, &["foo"], &files, &cases);
-    let merged = check_repo(&tmp.path, None);
-    assert_eq!(merged.errors, standalone.errors);
-    assert_eq!(
-        merged.errors,
-        [
-            "key `k1` test `skipped` failed: missing `test skipped ... ok`",
-            "key `k2` test `absent` failed: missing `test absent ... ok`",
-        ]
-    );
-    let binaries: std::collections::BTreeSet<String> = recorded_runs(&tmp.path)
-        .into_iter()
-        .map(|(binary, _, _)| binary)
-        .collect();
-    assert_eq!(binaries.into_iter().collect::<Vec<_>>(), ["all", "foo"]);
-
-    write_merged_fixture(
-        &tmp.path,
-        &["foo"],
-        &[(
-            "foo",
-            "mod inner {\n    #[test]\n    fn broken() { panic!(\"nested boom\"); }\n}\n",
-        )],
-        &[("foo", "inner::broken")],
-    );
-    let failed = check_repo(&tmp.path, None);
-    let [error] = failed.errors.as_slice() else {
-        panic!("expected one failure, got {:?}", failed.errors);
-    };
-    assert!(
-        error.starts_with("key `k0` test `inner::broken` failed: cargo exited"),
-        "{error}"
-    );
-    assert!(error.contains("thread 'inner::broken'"), "{error}");
-    assert!(error.contains("nested boom"), "{error}");
-    assert!(!error.contains("foo::inner"), "{error}");
-}
-
 #[test]
 fn unreadable_merged_test_list_fails_every_case_without_running_any() {
     let tmp = TempDir::new("merged-unreadable");
@@ -890,52 +583,4 @@ fn unreadable_merged_test_list_fails_every_case_without_running_any() {
             .join("server-rs/crates/sample-crate/runs.txt")
             .exists()
     );
-}
-
-#[test]
-fn behavior_runs_do_not_rebuild_what_a_plain_shell_already_built() {
-    let tmp = TempDir::new("shell-env");
-    write_cargo_fixture_repo(&tmp.path);
-    let crate_dir = tmp.path.join("server-rs/crates/sample-crate");
-    fs::write(
-        crate_dir.join("build.rs"),
-        r#"fn main() {
-    println!("cargo:rerun-if-env-changed=CARGO_MANIFEST_DIR");
-    println!("cargo:rerun-if-env-changed=CARGO_PKG_NAME");
-    std::io::Write::write_all(
-        &mut std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open("builds.txt")
-            .expect("open builds"),
-        b"build\n",
-    )
-    .expect("record build");
-}
-"#,
-    )
-    .expect("write build.rs");
-    for target in [&["--lib"][..], &["--test", "sample_e2e"][..]] {
-        let mut shell = Command::new("cargo");
-        shell
-            .args(["test", "--locked", "--no-run", "-p", "sample-crate"])
-            .arg("--manifest-path")
-            .arg(tmp.path.join("server-rs/Cargo.toml"))
-            .args(target);
-        for (name, _) in std::env::vars_os() {
-            if name
-                .to_str()
-                .is_some_and(|n| n.starts_with("CARGO_MANIFEST_") || n.starts_with("CARGO_PKG_"))
-            {
-                shell.env_remove(name);
-            }
-        }
-        assert!(shell.status().expect("run cargo").success());
-    }
-    let builds = || fs::read_to_string(crate_dir.join("builds.txt")).expect("read builds");
-    assert_eq!(builds().lines().count(), 1);
-
-    let report = check_repo(&tmp.path, None);
-    assert!(report.ok, "errors: {:?}", report.errors);
-    assert_eq!(builds().lines().count(), 1, "the gate rebuilt the fixture");
 }

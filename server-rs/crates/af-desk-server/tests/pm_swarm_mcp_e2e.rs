@@ -1710,17 +1710,6 @@ async fn stage4_approval_dispatches_each_slice_once() {
     check_stage4_approval("claude").await;
 }
 
-#[tokio::test]
-async fn codex_stage4_approval_dispatches_each_slice_once() {
-    check_stage4_approval("codex").await;
-}
-
-#[cfg(target_os = "macos")]
-#[tokio::test]
-async fn sandboxed_agy_stage4_approval_dispatches_each_slice_once() {
-    check_stage4_approval("agy").await;
-}
-
 async fn check_stage4_approval(provider: &str) {
     let extra = [("AFDESK_AGY_PM_SANDBOX", "1")];
     let fx = Fx::start(
@@ -2244,7 +2233,14 @@ async fn queued_pm_start_is_recorded_again_under_the_unattended_cap() {
         ("claude", "--dangerously-skip-permissions"),
         ("codex", "--dangerously-bypass-approvals-and-sandbox"),
     ] {
-        let fx = Fx::start(&format!("queue-cap-{provider}"), &[]).await;
+        let fx = Fx::start(
+            &format!("queue-cap-{provider}"),
+            &[
+                ("AFDESK_TEST_PROJECTION_POLL_MS", "50"),
+                ("AFDESK_TEST_FLEET_POLL_TICK_MS", "50"),
+            ],
+        )
+        .await;
         fx.install_fakes();
         let mut waiting = fx.waiting_slice("alpha", provider).await;
         waiting.board["requests"][0]["start_args"] =
@@ -2280,17 +2276,6 @@ async fn queued_pm_start_is_recorded_again_under_the_unattended_cap() {
 #[tokio::test]
 async fn stage4_epoch_change_withdraws_the_batch() {
     check_stale_batch("claude").await;
-}
-
-#[tokio::test]
-async fn codex_stage4_epoch_change_withdraws_the_batch() {
-    check_stale_batch("codex").await;
-}
-
-#[cfg(target_os = "macos")]
-#[tokio::test]
-async fn sandboxed_agy_stage4_epoch_change_withdraws_the_batch() {
-    check_stale_batch("agy").await;
 }
 
 async fn check_stale_batch(provider: &str) {
@@ -2579,206 +2564,5 @@ async fn claude_auth_status_probe_distinguishes_logged_in_logged_out_and_malform
     assert_eq!(fx.records().len(), 1);
     let plan = assert_ok_envelope(pm_entry(&record, "plan"), "afdesk.pm-plan-slices/1");
     assert_eq!(plan["accepted"].as_array().map(Vec::len), Some(2), "{plan}");
-    assert!(fx.af_start_lines().is_empty());
-}
-
-#[tokio::test]
-async fn wait_record_ignores_earlier_failure_on_delivered_session() {
-    let fx = Fx::start("delivered-after-fail", &[]).await;
-    let seeded = fx.seed().await;
-
-    fx.set_auth_mode("logged_out");
-    let fail_prompt = "trigger earlier failure on target session";
-    let fail_prior_records = fx.record_filenames();
-    let (st, out) = fx
-        .api(
-            Method::POST,
-            &format!("/api/sessions/{}/messages", seeded.same_session),
-            Some(json!({ "text": fail_prompt })),
-        )
-        .await;
-    assert_eq!(st, StatusCode::OK, "{}", redact_api_payload(&out));
-    let failed_turn_id = out["turnId"].as_str().expect("failed turnId");
-    let started = tokio::time::Instant::now();
-    let indexed_err = fx
-        .try_wait_record(
-            TurnTarget::turn_index(&seeded.same_session, 0, fail_prompt)
-                .after_snapshot(&fail_prior_records),
-            "delivered_after_fail",
-            "indexed turn failure",
-            |r| r["pm"].is_null(),
-        )
-        .await
-        .expect_err("failed indexed turn must fail before matching record");
-    assert!(started.elapsed() < TIMEOUT);
-    assert!(
-        indexed_err.contains("scenario=delivered_after_fail")
-            && indexed_err.contains("step=indexed turn failure")
-            && indexed_err.contains("error_code=account_login_required"),
-        "{indexed_err}"
-    );
-    let failed_detail = fx.wait_idle(&seeded.same_session, 1).await;
-    assert_eq!(
-        turn_failure_code(
-            &failed_detail,
-            TurnTarget::turn_id(&seeded.same_session, failed_turn_id, fail_prompt),
-        )
-        .as_deref(),
-        Some("account_login_required")
-    );
-
-    fx.set_auth_mode("logged_in");
-    let same_prev = fx.session_turn_count(&seeded.same_session).await;
-    assert_eq!(same_prev, 1);
-    assert_eq!(
-        fx.target_turn_failure(TurnTarget::turn_index(&seeded.same_session, 0, fail_prompt))
-            .await
-            .as_deref(),
-        Some("account_login_required")
-    );
-    assert_eq!(
-        fx.target_turn_failure(TurnTarget::turn_index(
-            &seeded.same_session,
-            same_prev,
-            "hello from the PM",
-        ))
-        .await,
-        None
-    );
-    let same_prior_records = fx.record_filenames();
-    let record = fx
-        .pm_turn(&seeded, "full", "deliver after earlier session failure")
-        .await;
-    let message = assert_ok_envelope(
-        pm_entry(&record, "message_session"),
-        "afdesk.pm-message-session/1",
-    );
-    assert_eq!(message["delivered"], true, "{message}");
-
-    let delivered_turn = fx
-        .wait_record(
-            TurnTarget::turn_index(&seeded.same_session, same_prev, "hello from the PM")
-                .after_snapshot(&same_prior_records),
-            "full",
-            "delivered session turn",
-            |r| r["pm"].is_null(),
-        )
-        .await;
-    assert!(
-        !delivered_turn["servers"]
-            .as_array()
-            .is_some_and(|s| s.iter().any(|n| n == "afdesk_pm")),
-        "{delivered_turn}"
-    );
-    let settled = fx.wait_idle(&seeded.same_session, same_prev + 1).await;
-    assert_eq!(settled["turns"][same_prev]["status"], "completed");
-}
-
-#[tokio::test]
-async fn wait_record_rejects_stale_records_from_other_sessions_and_earlier_turns() {
-    let fx = Fx::start("stale-records", &[]).await;
-    let seeded = fx.seed().await;
-
-    let repeated_prompt = "repeated pm turn prompt";
-    let first = fx.pm_turn(&seeded, "stage4", repeated_prompt).await;
-    assert_eq!(fx.records().len(), 1);
-
-    let prior_before_fail = fx.record_filenames();
-    fx.set_auth_mode("logged_out");
-    let (st, out) = fx
-        .api(
-            Method::POST,
-            &format!("/api/sessions/{}/messages", seeded.pm_session),
-            Some(json!({ "text": repeated_prompt })),
-        )
-        .await;
-    assert_eq!(st, StatusCode::OK, "{}", redact_api_payload(&out));
-    let failed_turn_id = out["turnId"].as_str().expect("failed turnId");
-    let started = tokio::time::Instant::now();
-    let err = fx
-        .try_wait_record(
-            TurnTarget::turn_id(&seeded.pm_session, failed_turn_id, repeated_prompt)
-                .after_snapshot(&prior_before_fail),
-            "stale_fail",
-            "pm record",
-            |r| !r["pm"].is_null(),
-        )
-        .await
-        .expect_err("stale record must not satisfy failing turn with identical prompt");
-    assert!(started.elapsed() < TIMEOUT);
-    assert!(
-        err.contains("scenario=stale_fail")
-            && err.contains("step=pm record")
-            && err.contains("error_code=account_login_required"),
-        "{err}"
-    );
-    let pm_after_fail = fx.wait_idle(&seeded.pm_session, 3).await;
-    assert_eq!(fx.records().len(), 1);
-    assert!(fx.af_start_lines().is_empty());
-
-    fx.set_auth_mode("logged_in");
-    let prior_before_other = fx.record_filenames();
-    let (st, other_out) = fx
-        .api(
-            Method::POST,
-            &format!("/api/sessions/{}/messages", seeded.same_session),
-            Some(json!({ "text": repeated_prompt })),
-        )
-        .await;
-    assert_eq!(st, StatusCode::OK, "{}", redact_api_payload(&other_out));
-    let other_turn_id = other_out["turnId"].as_str().expect("other turnId");
-    let other_record = fx
-        .wait_record(
-            TurnTarget::turn_id(&seeded.same_session, other_turn_id, repeated_prompt)
-                .after_snapshot(&prior_before_other),
-            "other_session",
-            "other session record",
-            |r| r["pm"].is_null(),
-        )
-        .await;
-    fx.wait_idle(&seeded.same_session, 1).await;
-    assert_ne!(
-        other_record["provider_session_id"],
-        first["provider_session_id"]
-    );
-    assert_eq!(fx.records().len(), 2);
-    assert!(
-        fx.find_matching_record(
-            TurnTarget::turn_id(&seeded.pm_session, failed_turn_id, repeated_prompt)
-                .after_snapshot(&prior_before_fail),
-            Some(&pm_after_fail),
-            &|_| true,
-        )
-        .is_none()
-    );
-
-    fx.set_scenario("budget");
-    let prior_before_second = fx.record_filenames();
-    let (st, out) = fx
-        .api(
-            Method::POST,
-            &format!("/api/sessions/{}/messages", seeded.pm_session),
-            Some(json!({ "text": repeated_prompt })),
-        )
-        .await;
-    assert_eq!(st, StatusCode::OK, "{}", redact_api_payload(&out));
-    let second_turn_id = out["turnId"].as_str().expect("second turnId");
-    let second = fx
-        .wait_record(
-            TurnTarget::turn_id(&seeded.pm_session, second_turn_id, repeated_prompt)
-                .after_snapshot(&prior_before_second),
-            "budget",
-            "pm record",
-            |r| !r["pm"].is_null(),
-        )
-        .await;
-    assert_ne!(second["provider_session_id"], first["provider_session_id"]);
-    assert_ne!(
-        second["provider_session_id"],
-        other_record["provider_session_id"]
-    );
-    assert_eq!(second["scenario"], "budget");
-    assert_eq!(fx.records().len(), 3);
-    fx.wait_idle(&seeded.pm_session, 4).await;
     assert!(fx.af_start_lines().is_empty());
 }

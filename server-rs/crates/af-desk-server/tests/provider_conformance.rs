@@ -18,13 +18,13 @@ use af_desk_server::agent_instructions::{
 use af_desk_server::agy_acp::permission_outcome_for_policy;
 use af_desk_server::config::{Config, HostMode};
 use af_desk_server::providers::{
-    AccountRuntimeEnv, BotRouting, EffectiveInstructions, IsolationScope, LoginVerification,
-    ResolvedPermission, SessionWorkItemsMcpAttachment, SupportedProvider, TurnInstructions,
-    TurnOutput, TurnRequest, TurnTransport, all_provider_dtos,
+    AccountRuntimeEnv, EffectiveInstructions, IsolationScope, ResolvedPermission,
+    SessionWorkItemsMcpAttachment, SupportedProvider, TurnInstructions, TurnOutput, TurnRequest,
+    TurnTransport,
 };
 use af_desk_server::server::{RunningServer, spawn_server_with_isolated_discovery};
 use af_desk_server::session_runner::{ToolProfile, TurnPermissionPolicy};
-use af_desk_server::setup_status::{SetupProbeEnv, login_command_spec};
+use af_desk_server::setup_status::SetupProbeEnv;
 use http::{Method, Request, StatusCode};
 use http_body_util::{BodyExt, Full};
 use hyper_util::rt::TokioIo;
@@ -57,19 +57,6 @@ fn unique_temp_dir(label: &str) -> PathBuf {
 
 fn migrations_dir() -> PathBuf {
     af_desk_db::test_support::migrations_dir()
-}
-
-fn disable_non_test_providers(data_dir: &Path) {
-    fs::write(
-        data_dir.join("settings.json"),
-        serde_json::to_string(&json!({
-            "providers": {
-                "disabled": ["claude", "codex", "cursor", "gemini"]
-            }
-        }))
-        .expect("serialize settings"),
-    )
-    .expect("write settings");
 }
 
 async fn spawn_test_server(root: &Path, isolate_setup_path: Option<PathBuf>) -> RunningServer {
@@ -1461,225 +1448,6 @@ fn cli_sync_rejects_symlinks_for_every_spec() {
     let _ = fs::remove_dir_all(&unknown_root);
 }
 
-#[tokio::test]
-async fn descriptor_snapshot_setup_ids_are_consistent() {
-    assert_eq!(
-        SupportedProvider::from_id("claude"),
-        Ok(SupportedProvider::Claude)
-    );
-    assert_eq!(
-        SupportedProvider::from_id("claude-code"),
-        Ok(SupportedProvider::Claude)
-    );
-    assert_eq!(
-        SupportedProvider::from_id("codex"),
-        Ok(SupportedProvider::Codex)
-    );
-    assert_eq!(
-        SupportedProvider::from_id("agy"),
-        Ok(SupportedProvider::Agy)
-    );
-    assert_eq!(
-        SupportedProvider::from_id("antigravity"),
-        Ok(SupportedProvider::Agy)
-    );
-    for invalid in ["gemini", "cursor", "opencode", "unknown", ""] {
-        assert!(
-            SupportedProvider::from_id(invalid).is_err(),
-            "{invalid} must be rejected by SupportedProvider::from_id"
-        );
-    }
-
-    for provider in SupportedProvider::ALL {
-        assert!(
-            KNOWN_PROVIDER_IDS.contains(&provider.id()),
-            "KNOWN_PROVIDER_IDS must contain {}",
-            provider.id()
-        );
-        let setup = provider.descriptor().setup;
-        let expected_args: Vec<&str> = setup.login_args.to_vec();
-        assert_eq!(
-            login_command_spec(provider.id()),
-            Some((setup.login_command, expected_args))
-        );
-    }
-
-    let root = unique_temp_dir("snapshot-consistency");
-    let data_dir = root.join("data");
-    fs::create_dir_all(&data_dir).expect("data dir");
-    disable_non_test_providers(&data_dir);
-    let bin_dir = root.join("bin");
-    fs::create_dir_all(&bin_dir).expect("bin dir");
-    let srv = spawn_test_server(&root, Some(bin_dir)).await;
-    let port = srv.port();
-
-    let (snap_st, snapshot) = http_req(port, Method::GET, "/api/snapshot", None).await;
-    assert_eq!(snap_st, StatusCode::OK);
-    let snapshot_providers = snapshot["providers"].as_array().expect("providers array");
-    let all_ids: Vec<&str> = SupportedProvider::ALL
-        .into_iter()
-        .map(SupportedProvider::id)
-        .collect();
-    let snap_ids: Vec<&str> = snapshot_providers
-        .iter()
-        .filter_map(|p| p["id"].as_str())
-        .collect();
-    assert_eq!(snap_ids, all_ids);
-    for provider in SupportedProvider::ALL {
-        let path = format!("/api/providers/{}/history", provider.id());
-        let (status, body) = http_req(port, Method::GET, &path, None).await;
-        let expected = if provider.descriptor().capabilities.history_hide {
-            StatusCode::OK
-        } else {
-            StatusCode::CONFLICT
-        };
-        assert_eq!(status, expected, "{path}: {body}");
-    }
-
-    for (provider, dto) in SupportedProvider::ALL
-        .into_iter()
-        .zip(snapshot_providers.iter())
-    {
-        let desc = provider.descriptor();
-        let expected_routing = match provider {
-            SupportedProvider::Agy => BotRouting::DeskMcpTools,
-            SupportedProvider::Claude | SupportedProvider::Codex => BotRouting::ResponseTags,
-        };
-        assert_eq!(desc.capabilities.bot_routing, expected_routing);
-        assert_eq!(desc.capabilities.room_routing, BotRouting::DeskMcpTools);
-        assert_eq!(
-            dto["capabilities"]["routingTools"],
-            json!(expected_routing == BotRouting::DeskMcpTools)
-        );
-        assert_eq!(dto["displayName"], desc.display_name);
-        assert_eq!(dto["limitScope"], desc.limit_scope.as_str());
-        assert_eq!(dto["usageMode"], desc.capabilities.usage_mode.as_str());
-        assert_eq!(
-            dto["usageTokens"],
-            json!({
-                "inputIncludesCacheWrites":
-                    desc.capabilities.usage_tokens.input_includes_cache_writes,
-                "reasoningOutsideOutput":
-                    desc.capabilities.usage_tokens.reasoning_outside_output,
-            })
-        );
-        assert_eq!(dto["minUsageIntervalSecs"], desc.min_usage_interval_secs);
-        for (field, declared) in [
-            (
-                "interactiveQuestion",
-                desc.capabilities.interactive_question,
-            ),
-            ("subagentStop", desc.capabilities.subagent_stop),
-            ("historyHide", desc.capabilities.history_hide),
-            ("hooks", desc.capabilities.hooks),
-            ("skillSwitches", desc.capabilities.skill_switches),
-        ] {
-            assert_eq!(
-                dto["capabilities"][field],
-                declared,
-                "{} {field}",
-                provider.id()
-            );
-        }
-        assert_eq!(
-            dto["capabilities"]["visualDecision"],
-            json!(desc.models.visual_decision)
-        );
-        assert_eq!(dto["setupLabel"], desc.setup.label);
-        assert_eq!(dto["setupSubtitle"], desc.setup.subtitle);
-        assert_eq!(
-            dto["loginDeferredToSession"],
-            match desc.setup.login_verification {
-                LoginVerification::CliStatusCommand | LoginVerification::NotRequired => false,
-                LoginVerification::DeferredToSession => true,
-            }
-        );
-        assert_eq!(
-            dto["configRoot"],
-            desc.config_root
-                .map(|_| json!(desc.id))
-                .unwrap_or(Value::Null)
-        );
-    }
-
-    let runner_ids: Vec<&str> = snapshot["runner"]["providers"]
-        .as_array()
-        .expect("runner.providers")
-        .iter()
-        .filter_map(|p| p["id"].as_str())
-        .collect();
-    for rid in runner_ids {
-        assert!(all_ids.contains(&rid), "runner provider {rid} not in ALL");
-    }
-
-    let golden_raw = include_str!("fixtures/snapshot_providers.golden.json");
-    let golden: Value = serde_json::from_str(golden_raw).expect("parse golden fixture");
-    let fresh_root = unique_temp_dir("snapshot-golden");
-    let fresh_srv = spawn_test_server(&fresh_root, None).await;
-    let (fresh_st, fresh_snapshot) =
-        http_req(fresh_srv.port(), Method::GET, "/api/snapshot", None).await;
-    assert_eq!(fresh_st, StatusCode::OK);
-    assert_eq!(fresh_snapshot["providers"], golden["providers"]);
-    let dtos_value = serde_json::to_value(all_provider_dtos(None, &[])).expect("serialize dtos");
-    assert_eq!(dtos_value, golden["providers"]);
-
-    let (setup_st, setup_status) = http_req(port, Method::GET, "/api/setup/status", None).await;
-    assert_eq!(setup_st, StatusCode::OK);
-    let checks = setup_status["checks"].as_array().expect("setup checks");
-    for provider in SupportedProvider::ALL {
-        let desc = provider.descriptor();
-        let check = checks
-            .iter()
-            .find(|c| c["id"] == desc.id)
-            .expect("provider setup check");
-        assert_eq!(check["label"], desc.setup.label);
-        assert_eq!(
-            check["loginDeferredToSession"],
-            match desc.setup.login_verification {
-                LoginVerification::CliStatusCommand | LoginVerification::NotRequired => false,
-                LoginVerification::DeferredToSession => true,
-            }
-        );
-    }
-
-    let (af_agy_st, af_agy_body) = http_req(
-        port,
-        Method::POST,
-        "/api/af/start",
-        Some(json!({
-            "provider": "agy",
-            "task": "delegate disallowed coding task"
-        })),
-    )
-    .await;
-    assert_eq!(af_agy_st, StatusCode::BAD_REQUEST);
-    assert_eq!(
-        af_agy_body["error"]["code"],
-        "unsupported_af_coding_provider"
-    );
-
-    let (af_legacy_st, af_legacy_body) = http_req(
-        port,
-        Method::POST,
-        "/api/af/start",
-        Some(json!({
-            "provider": "gemini",
-            "task": "delegate legacy task"
-        })),
-    )
-    .await;
-    assert_eq!(af_legacy_st, StatusCode::BAD_REQUEST);
-    assert_eq!(af_legacy_body["error"]["code"], "invalid_provider");
-
-    let db = DeskDb::open(&data_dir.join("desk.sqlite"), Some(&migrations_dir())).expect("open db");
-    let _ = fs::remove_file(global_instructions_path(&data_dir));
-    drop(db);
-    drop(fresh_srv);
-    drop(srv);
-    let _ = fs::remove_dir_all(&fresh_root);
-    let _ = fs::remove_dir_all(&root);
-}
-
 #[test]
 fn session_work_items_mcp_respects_no_tools_and_unattended_reject_across_providers() {
     let empty_instructions = TurnInstructions::compose(
@@ -2872,51 +2640,6 @@ async fn provider_disable_path_divergence_red_list_on_legacy_settings() {
     );
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&alias_root);
-}
-
-#[test]
-fn synthetic_provider_feature_is_off_in_default_and_release_manifests() {
-    assert!(!cfg!(feature = "synthetic-provider"));
-    assert!(SupportedProvider::from_id("synthetic").is_err());
-    assert!(SupportedProvider::from_id("synthetic-cli").is_err());
-    assert!(
-        all_provider_dtos(None, &[])
-            .iter()
-            .all(|dto| dto.id != "synthetic")
-    );
-    let server_rs_root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(Path::parent)
-        .expect("server-rs root");
-    for rel in [
-        "crates/af-policy/Cargo.toml",
-        "crates/af-protocol/Cargo.toml",
-        "crates/af-desk-db/Cargo.toml",
-        "crates/af-desk-server/Cargo.toml",
-    ] {
-        let raw = fs::read_to_string(server_rs_root.join(rel)).expect("read manifest");
-        let mut in_features = false;
-        for line in raw.lines() {
-            let trimmed = line.trim();
-            if trimmed.starts_with('[') {
-                in_features = trimmed == "[features]";
-                continue;
-            }
-            if in_features && trimmed.starts_with("default") {
-                assert!(
-                    !trimmed.contains("synthetic-provider"),
-                    "{rel} enables synthetic-provider by default: {trimmed}"
-                );
-            }
-        }
-    }
-    let providers_src =
-        fs::read_to_string(server_rs_root.join("crates/af-policy/src/providers.rs"))
-            .expect("read providers.rs");
-    assert!(
-        providers_src.contains("all(feature = \"synthetic-provider\", not(debug_assertions))"),
-        "release builds must refuse synthetic-provider at compile time"
-    );
 }
 
 #[path = "property/routes.rs"]

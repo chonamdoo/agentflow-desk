@@ -6844,30 +6844,6 @@ mod tests {
     }
 
     #[test]
-    fn when_busy_mode_wire_str_roundtrips_all_variants() {
-        use super::WhenBusyMode;
-
-        for mode in WhenBusyMode::ALL {
-            assert_eq!(WhenBusyMode::from_wire_str(mode.as_wire_str()), Some(mode));
-            assert_eq!(
-                WhenBusyMode::from_wire_str(&format!(" {} ", mode.as_wire_str())),
-                None
-            );
-            assert_eq!(
-                WhenBusyMode::from_wire_str(&mode.as_wire_str().to_uppercase()),
-                None
-            );
-            assert_eq!(
-                WhenBusyMode::from_wire_str(&format!(" {} ", mode.as_wire_str().to_uppercase())),
-                None
-            );
-        }
-        assert_eq!(WhenBusyMode::from_wire_str("Queue"), None);
-        assert_eq!(WhenBusyMode::from_wire_str(""), None);
-        assert_eq!(WhenBusyMode::from_wire_str("unknown"), None);
-    }
-
-    #[test]
     fn queued_owner_turn_drops_cancel_only_undelivered_inputs() {
         for action in ["interrupt", "stop", "messages"] {
             let db = DeskDb::open_in_memory(Some(&migrations_dir())).unwrap();

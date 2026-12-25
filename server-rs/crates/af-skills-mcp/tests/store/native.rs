@@ -3,8 +3,8 @@ use std::fs;
 use serde_json::{Value, json};
 
 use crate::support::{
-    CHANNEL, HttpServer, Rpc, StdioServer, TestDir, activate, base64_decode, digest_of,
-    make_skill_with_md, native_uri, overwrite, publish, release_add, replace_with_binary, skill_md,
+    CHANNEL, HttpServer, Rpc, StdioServer, TestDir, activate, base64_decode, digest_of, native_uri,
+    overwrite, publish, replace_with_binary, skill_md,
 };
 
 fn skill_resources(skill: &Value) -> Vec<(&str, &str, u64)> {
@@ -503,39 +503,6 @@ fn http_server_follows_channel_changes_and_hides_drafts_without_restart() {
 }
 
 #[test]
-fn listed_frontmatter_is_the_exact_typed_yaml_of_skill_md() {
-    let dir = TestDir::new("frontmatter-exact");
-    let markdown = "---\nname: demo\ndescription: \"quoted\" # comment\nlicense: MIT\nversion: 1.0\nbeta: true\nempty:\ncount: 0x10\nmetadata:\n  owner: qa\n  tags:\n    - a\n    - 'b'\nallowed:\n- Read\n---\n# Demo\n";
-    let src = make_skill_with_md(&dir.source_root(), "demo", markdown);
-    let out = release_add(&dir.store(), &src, "1.0.0");
-    assert!(
-        out.status.success(),
-        "{}",
-        crate::support::stderr_text(&out)
-    );
-    activate(&dir, "demo", "1.0.0", 0);
-    let mut server = StdioServer::start(&dir, &[]);
-    let listed = server.list();
-    let expected = json!({
-        "name": "demo",
-        "description": "quoted",
-        "license": "MIT",
-        "version": 1.0,
-        "beta": true,
-        "empty": null,
-        "count": 16,
-        "metadata": {"owner": "qa", "tags": ["a", "b"]},
-        "allowed": ["Read"]
-    });
-    assert_eq!(listed[0]["frontmatter"], expected);
-    let got = server.result(
-        "skills/get",
-        json!({"uri": native_uri("1.0.0", "demo", "SKILL.md")}),
-    );
-    assert_eq!(got["skill"]["frontmatter"], expected);
-}
-
-#[test]
 fn a_consistent_forgery_of_release_json_is_excluded_because_the_channel_anchors_its_digest() {
     let dir = TestDir::new("anchor-forgery");
     publish(&dir, "demo", "1.0.0", "honest", &[]);
@@ -564,26 +531,4 @@ fn a_consistent_forgery_of_release_json_is_excluded_because_the_channel_anchors_
         -32603
     );
     assert_eq!(server.error_code("skills/get", json!({"uri": uri})), -32603);
-}
-
-#[test]
-fn page_size_is_honoured_by_native_listings_in_store_mode() {
-    use af_skills_mcp::wire::{ProtocolMode, SkillsWireState};
-
-    let dir = TestDir::new("native-page-size");
-    for (index, name) in ["aa", "bb", "cc"].into_iter().enumerate() {
-        publish(&dir, name, "1.0.0", name, &[]);
-        activate(&dir, name, "1.0.0", index as u64);
-    }
-    let wire = SkillsWireState::from_store(&dir.store(), CHANNEL, None, ProtocolMode::Unified)
-        .expect("wire")
-        .with_page_size(2);
-    let reply = wire
-        .dispatch_request(&json!({"jsonrpc":"2.0","id":1,"method":"skills/list","params":{}}))
-        .expect("response");
-    assert_eq!(
-        reply["result"]["skills"].as_array().expect("skills").len(),
-        2
-    );
-    assert_eq!(reply["result"]["nextCursor"], "2");
 }

@@ -175,6 +175,34 @@ mod tests {
     use serde_json::{Value, json};
     use std::path::Path;
 
+    struct TempDbDir(std::path::PathBuf);
+
+    impl TempDbDir {
+        fn new() -> Self {
+            let dir = std::env::temp_dir().join(format!("af-tref-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).expect("create temp db dir");
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDbDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn with_temp_db<R>(f: impl FnOnce(Arc<DeskDb>) -> R) -> R {
+        let dir = TempDbDir::new();
+        let db = Arc::new(
+            DeskDb::open(
+                &dir.0.join("desk.db"),
+                Some(&af_desk_db::test_support::migrations_dir()),
+            )
+            .expect("open db"),
+        );
+        f(db)
+    }
+
     fn open_db() -> Arc<DeskDb> {
         Arc::new(
             DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
@@ -299,116 +327,122 @@ mod tests {
 
     fn run_fixture_case(case: &Value) {
         let id = case["id"].as_str().expect("id");
-        let db = open_db();
-        let scope = &case["scope"];
-        let rows = expand_corpus(case["corpus"].as_array().expect("corpus"));
-        let kind = scope["kind"].as_str().expect("kind");
-        if kind == "bot" {
-            seed_bot_conversations(&db);
-        }
-        if kind == "room" {
-            af_desk_db::test_support::seed_room_bots(&db, &["bot-a"]);
-            db.create_or_upsert_p4_room(&json!({
-                "roomId": "r1", "name": "r1", "mode": "coordinator",
-                "memberBotIds": ["bot-a"], "starterPrompt": "go"
-            }))
-            .expect("room");
-        }
-        for (n, (row, text)) in rows.iter().enumerate() {
-            let seq = n as i64 + 1;
-            match kind {
-                "session" => {
-                    let marked = row["ownerMarker"].as_bool().unwrap_or(true);
-                    let item_kind = if row["role"] == "assistant" {
-                        "assistant_message"
-                    } else {
-                        "user_message"
-                    };
-                    insert_session_item(
-                        &db,
-                        row["id"].as_str().expect("id"),
-                        seq,
-                        item_kind,
-                        text,
-                        marked,
-                    );
+        with_temp_db(|db| {
+            let scope = &case["scope"];
+            let rows = expand_corpus(case["corpus"].as_array().expect("corpus"));
+            let kind = scope["kind"].as_str().expect("kind");
+            if kind == "bot" {
+                seed_bot_conversations(&db);
+            }
+            if kind == "room" {
+                af_desk_db::test_support::seed_room_bots(&db, &["bot-a"]);
+                db.create_or_upsert_p4_room(&json!({
+                    "roomId": "r1", "name": "r1", "mode": "coordinator",
+                    "memberBotIds": ["bot-a"], "starterPrompt": "go"
+                }))
+                .expect("room");
+            }
+            for (n, (row, text)) in rows.iter().enumerate() {
+                let seq = n as i64 + 1;
+                match kind {
+                    "session" => {
+                        let marked = row["ownerMarker"].as_bool().unwrap_or(true);
+                        let item_kind = if row["role"] == "assistant" {
+                            "assistant_message"
+                        } else {
+                            "user_message"
+                        };
+                        insert_session_item(
+                            &db,
+                            row["id"].as_str().expect("id"),
+                            seq,
+                            item_kind,
+                            text,
+                            marked,
+                        );
+                    }
+                    "bot" => insert_bot_message(&db, seq, row, text),
+                    _ => insert_room_message(&db, seq, row, text),
                 }
-                "bot" => insert_bot_message(&db, seq, row, text),
-                _ => insert_room_message(&db, seq, row, text),
             }
-        }
-        if scope["purging"] == true {
-            match kind {
-                "room" => db.enqueue_history_purge("room", "r1").expect("purge"),
-                _ => db
-                    .enqueue_bot_conversation_purge("b1", "c1")
-                    .expect("purge"),
+            if scope["purging"] == true {
+                match kind {
+                    "room" => db.enqueue_history_purge("room", "r1").expect("purge"),
+                    _ => db
+                        .enqueue_bot_conversation_purge("b1", "c1")
+                        .expect("purge"),
+                }
             }
-        }
-        let conversation = match kind {
-            "session" => scope["sessionId"]
-                .as_str()
-                .map(|sid| ConversationScope::session(Arc::clone(&db), sid)),
-            "bot" => Some(ConversationScope::bot(
-                Arc::clone(&db),
-                "b1",
-                scope["conversationId"].as_str(),
-            )),
-            _ => Some(ConversationScope::room(Arc::clone(&db), "r1")),
-        };
-        let class_b_off = if case["classBOff"] == true {
-            is_class_b_disabled_values(Some("1"), None)
-        } else {
-            is_class_b_disabled_values(None, None)
-        };
-        let mut grounder = FileLineGrounder::new(None).with_conversation(
-            ConversationRefVerifier::with_class_b(conversation, class_b_off),
-        );
-        let mut block = case["card"].clone();
-        let normalization = normalize_genui_block_agent_input(&mut block, &redact_clean_text);
-        let grounding = grounder.ground_genui_block(&mut block);
+            let conversation = match kind {
+                "session" => scope["sessionId"]
+                    .as_str()
+                    .map(|sid| ConversationScope::session(Arc::clone(&db), sid)),
+                "bot" => Some(ConversationScope::bot(
+                    Arc::clone(&db),
+                    "b1",
+                    scope["conversationId"].as_str(),
+                )),
+                _ => Some(ConversationScope::room(Arc::clone(&db), "r1")),
+            };
+            let class_b_off = if case["classBOff"] == true {
+                is_class_b_disabled_values(Some("1"), None)
+            } else {
+                is_class_b_disabled_values(None, None)
+            };
+            let mut grounder = FileLineGrounder::new(None).with_conversation(
+                ConversationRefVerifier::with_class_b(conversation, class_b_off),
+            );
+            let mut block = case["card"].clone();
+            let normalization = normalize_genui_block_agent_input(&mut block, &redact_clean_text);
+            let grounding = grounder.ground_genui_block(&mut block);
 
-        let expected = &case["expected"];
-        if let Some(evidence) = expected.get("evidence") {
+            let expected = &case["expected"];
+            if let Some(evidence) = expected.get("evidence") {
+                assert_eq!(
+                    &block["options"][0]["impact"][0]["evidence"], evidence,
+                    "{id}: surviving evidence"
+                );
+            } else {
+                assert!(
+                    block["options"][0].get("impact").is_none(),
+                    "{id}: claim must leave impact: {block}"
+                );
+            }
+            match expected.get("unverified") {
+                Some(unverified) => {
+                    assert_eq!(&block["unverified"], unverified, "{id}: unverified")
+                }
+                None => assert!(
+                    block.get("unverified").is_none(),
+                    "{id}: no unverified: {block}"
+                ),
+            }
+            if expected.get("recommendation") == Some(&Value::Null) {
+                assert!(
+                    block.get("recommendation").is_none(),
+                    "{id}: recommendation removed"
+                );
+            }
+            let metrics = crate::decision_metrics::CardMetrics::from_block(
+                &block,
+                &normalization,
+                &grounding,
+            )
+            .expect("decision block metrics");
             assert_eq!(
-                &block["options"][0]["impact"][0]["evidence"], evidence,
-                "{id}: surviving evidence"
+                json!({
+                    "claimsTotal": metrics.claims_total,
+                    "claimsGrounded": metrics.claims_grounded,
+                    "unverifiedCount": metrics.unverified_count,
+                    "codes": metrics.codes,
+                    "evidenceDropped": metrics.evidence_dropped,
+                    "kinds": metrics.kinds,
+                    "recommendationState": metrics.recommendation_state,
+                }),
+                expected["metrics"],
+                "{id}: metrics"
             );
-        } else {
-            assert!(
-                block["options"][0].get("impact").is_none(),
-                "{id}: claim must leave impact: {block}"
-            );
-        }
-        match expected.get("unverified") {
-            Some(unverified) => assert_eq!(&block["unverified"], unverified, "{id}: unverified"),
-            None => assert!(
-                block.get("unverified").is_none(),
-                "{id}: no unverified: {block}"
-            ),
-        }
-        if expected.get("recommendation") == Some(&Value::Null) {
-            assert!(
-                block.get("recommendation").is_none(),
-                "{id}: recommendation removed"
-            );
-        }
-        let metrics =
-            crate::decision_metrics::CardMetrics::from_block(&block, &normalization, &grounding)
-                .expect("decision block metrics");
-        assert_eq!(
-            json!({
-                "claimsTotal": metrics.claims_total,
-                "claimsGrounded": metrics.claims_grounded,
-                "unverifiedCount": metrics.unverified_count,
-                "codes": metrics.codes,
-                "evidenceDropped": metrics.evidence_dropped,
-                "kinds": metrics.kinds,
-                "recommendationState": metrics.recommendation_state,
-            }),
-            expected["metrics"],
-            "{id}: metrics"
-        );
+        });
     }
 
     #[test]

@@ -1697,7 +1697,7 @@ async fn a_bot_call_with_a_picked_default_login_keeps_the_chosen_account() {
 
 #[tokio::test]
 async fn a_bot_call_is_tracked_under_the_account_the_bot_runs_with() {
-    for provider in ["claude", "codex"] {
+    join_all(["claude", "codex"].into_iter().map(|provider| async move {
         let fx = ServerFx::start_recording("bot-runs", true).await;
         let project = fx.create_project("Runs", "proj-a").await;
         fx.verify_account("acc-used", provider).await;
@@ -1795,7 +1795,8 @@ async fn a_bot_call_is_tracked_under_the_account_the_bot_runs_with() {
             "{provider}: {unused}"
         );
         fs::remove_file(fx.sub("hold")).expect("release the bot turn");
-    }
+    }))
+    .await;
 }
 
 #[tokio::test]
@@ -2220,7 +2221,7 @@ async fn patching_to_an_api_key_account_starts_a_new_chat_and_checks_the_provide
 
 #[tokio::test]
 async fn patching_to_the_default_login_id_stays_refused_while_multi_account_is_on() {
-    for provider in RECORDED_PROVIDERS {
+    join_all(RECORDED_PROVIDERS.into_iter().map(|provider| async move {
         let fx = ServerFx::start_recording("patch-default", true).await;
         let project = fx.create_project("Default", "proj-a").await;
         let chat = fx.chat_with_earlier_text(&project, provider).await;
@@ -2241,7 +2242,8 @@ async fn patching_to_the_default_login_id_stays_refused_while_multi_account_is_o
             "{provider}: {after}"
         );
         assert_eq!(after["turns"], before["turns"]);
-    }
+    }))
+    .await;
 }
 
 impl ServerFx {

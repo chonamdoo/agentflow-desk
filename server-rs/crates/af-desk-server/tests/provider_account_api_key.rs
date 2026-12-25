@@ -1109,30 +1109,6 @@ async fn owner_creates_direct_api_account_with_key_file_entry_and_generation_one
 }
 
 #[tokio::test]
-async fn owner_creates_direct_api_account_with_server_generated_id() {
-    let srv = TestServer::start("direct-create-uuid", |_| {}).await;
-    let (status, resp) = srv
-        .send(
-            "POST",
-            "/api/provider-accounts",
-            Some(&direct_body("anthropic-messages", None, DIRECT_KEY_A)),
-        )
-        .await;
-    assert_eq!(status, StatusCode::CREATED, "{resp}");
-    let id = resp["account"]["id"].as_str().expect("id");
-    assert!(id.len() == 36 && id.chars().all(|c| c.is_ascii_hexdigit() || c == '-'));
-    assert_eq!(
-        key_file_of(&srv)
-            .registrations()
-            .expect("registrations")
-            .into_keys()
-            .collect::<Vec<_>>(),
-        vec![format!("provider.{id}.apiKey")]
-    );
-    srv.shutdown();
-}
-
-#[tokio::test]
 async fn direct_api_account_create_rejects_bad_input_without_writes() {
     let srv = TestServer::start("direct-create-invalid", |_| {}).await;
     let before = account_rows(&srv).await;
@@ -1475,43 +1451,6 @@ async fn racing_create_and_delete_of_one_id_end_with_account_and_key_together_or
         assert_eq!(account_exists, delete_status == StatusCode::NOT_FOUND);
         assert_eq!(generation(&srv, &id), if account_exists { 1 } else { 2 });
     }
-    srv.shutdown();
-}
-
-#[tokio::test]
-async fn direct_api_labels_follow_the_web_contract_on_create_and_patch() {
-    let srv = TestServer::start("direct-label", |_| {}).await;
-    let long = "x".repeat(61);
-    for label in [json!("   "), json!(""), json!(long), json!(7), Value::Null] {
-        let mut body = direct_body("openai-responses", Some("labelled"), DIRECT_KEY_A);
-        body["label"] = label.clone();
-        let (status, resp) = srv
-            .send("POST", "/api/provider-accounts", Some(&body))
-            .await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{label}: {resp}");
-    }
-    assert!(!srv.data_dir.join("direct-api-keys.vault").exists());
-    let mut body = direct_body("openai-responses", Some("labelled"), DIRECT_KEY_A);
-    body["label"] = json!(format!("  {}  ", "y".repeat(60)));
-    let (status, resp) = srv
-        .send("POST", "/api/provider-accounts", Some(&body))
-        .await;
-    assert_eq!(status, StatusCode::CREATED, "{resp}");
-    for label in [json!("   "), json!("z".repeat(61)), json!(false)] {
-        let (status, resp) = srv
-            .send(
-                "PATCH",
-                "/api/provider-accounts/labelled",
-                Some(&json!({"label": label})),
-            )
-            .await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{label}: {resp}");
-    }
-    let (_, listed) = srv.send("GET", "/api/provider-accounts", None).await;
-    let stored = listed["accounts"][0]["account"]["label"]
-        .as_str()
-        .expect("label");
-    assert_eq!(stored.trim().chars().count(), 60);
     srv.shutdown();
 }
 

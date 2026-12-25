@@ -5,7 +5,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use af_desk_db::test_support::migrations_dir;
 use af_desk_server::config::{Config, HostMode};
 use af_desk_server::features::af_cli::attach::AfAttachConfig;
-use af_desk_server::server::{RunningServer, spawn_server_with_attach_config};
+use af_desk_server::server::{RunningServer, spawn_server_with_attach_and_projection_poll};
 use bytes::Bytes;
 use futures_util::StreamExt;
 use http::{Method, Request, StatusCode};
@@ -133,7 +133,7 @@ impl Fixture {
             host_mode: HostMode::Normal,
             resume_cmd: None,
         };
-        spawn_server_with_attach_config(
+        spawn_server_with_attach_and_projection_poll(
             config,
             None,
             Some(AfAttachConfig {
@@ -141,6 +141,7 @@ impl Fixture {
                 class_b_off_override: Some(class_b_off),
                 ..AfAttachConfig::default()
             }),
+            Duration::from_millis(50),
         )
         .await
         .expect("spawn server")

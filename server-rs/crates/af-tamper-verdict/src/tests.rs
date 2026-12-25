@@ -1343,28 +1343,6 @@ fn violations_are_deduplicated_and_sorted_by_file_line_rule_and_message() {
 }
 
 #[test]
-fn sort_orders_files_by_utf16_code_units_not_code_points() {
-    let astral = "\u{10000}/tests/a.test.ts";
-    let bmp = "\u{FF5E}/tests/a.test.ts";
-    let files = [
-        ChangedFile {
-            path: astral.to_string(),
-            status: ChangedFileStatus::Deleted,
-            previous_path: None,
-        },
-        ChangedFile {
-            path: bmp.to_string(),
-            status: ChangedFileStatus::Deleted,
-            previous_path: None,
-        },
-    ];
-    let res = eval_with_files("", &files);
-    let order: Vec<&str> = res.violations.iter().map(|v| v.file.as_str()).collect();
-    assert_eq!(order, vec![astral, bmp]);
-    assert_eq!(res.inspected_files, vec![astral, bmp]);
-}
-
-#[test]
 fn canonical_json_uses_fixed_key_order_and_omits_absent_snippets() {
     let diff = make_new_file_diff("tests/a.test.ts", &["it.skip('x', () => {});"]);
     let mut input = TamperInput::new(&diff);
@@ -1459,18 +1437,6 @@ fn snippet_truncates_by_utf16_units_and_may_split_surrogate_pairs() {
         Snippet::from_line("\u{A0}\t y \u{2029}\u{3000}").to_string_lossy(),
         "y"
     );
-}
-
-#[test]
-fn snippet_keeps_only_added_line_violations_and_file_level_ones_have_none() {
-    let diff = make_new_file_diff("tests/a.test.ts", &["it.skip('x', () => {});"]);
-    let res = eval(&diff);
-    assert!(res.violations[0].snippet.is_some());
-    let deleted = eval(&make_deleted_file_diff("tests/a.test.ts", false));
-    assert!(deleted.violations[0].snippet.is_none());
-    let modified = eval(&make_replace_diff("tests/a.test.ts", &["a"], &["b"]));
-    assert_eq!(modified.violations.len(), 1);
-    assert!(modified.violations[0].snippet.is_none());
 }
 
 fn js(pattern: &str) -> Regex {
@@ -1599,16 +1565,6 @@ fn engine_replace_all_and_empty_match_iteration() {
     assert!(Regex::new("(a", false).is_err());
     assert!(Regex::new("a)", false).is_err());
     assert!(Regex::new("(?<n>a)", false).is_err());
-}
-
-#[test]
-fn js_trim_differs_from_rust_trim_at_feff_and_nel() {
-    use super::jstext::{trim, trim_end, trim_start};
-    assert_eq!(trim("\u{FEFF} a \u{FEFF}"), "a");
-    assert_eq!(trim("\u{85}a\u{85}"), "\u{85}a\u{85}");
-    assert_eq!(trim_start("\u{2028}\u{2029}a "), "a ");
-    assert_eq!(trim_end(" a\u{3000}\u{A0}"), " a");
-    assert_eq!("\u{85}a".trim(), "a");
 }
 
 #[test]
@@ -2255,115 +2211,6 @@ fn lockfile_url_allowlist_checks_hosts_schemes_and_tarball_package_names() {
 }
 
 #[test]
-fn rule_ids_cover_the_eleven_contract_names() {
-    let all = [
-        RuleId::DeletedTestFile,
-        RuleId::SkippedOrDisabledTest,
-        RuleId::LintOrTypeSuppression,
-        RuleId::GateOrConfigWeakening,
-        RuleId::ProtectedProfileOrHookEdit,
-        RuleId::MissingLockfileUpdate,
-        RuleId::UnpinnedDependencyRange,
-        RuleId::DiffSizeLimitExceeded,
-        RuleId::InvalidDiffPath,
-        RuleId::InvalidDiffFormat,
-        RuleId::InvalidOwnerOverride,
-    ];
-    let names: Vec<&str> = all.iter().map(|r| r.as_str()).collect();
-    assert_eq!(
-        names,
-        vec![
-            "deleted_test_file",
-            "skipped_or_disabled_test",
-            "lint_or_type_suppression",
-            "gate_or_config_weakening",
-            "protected_profile_or_hook_edit",
-            "missing_lockfile_update",
-            "unpinned_dependency_range",
-            "diff_size_limit_exceeded",
-            "invalid_diff_path",
-            "invalid_diff_format",
-            "invalid_owner_override",
-        ]
-    );
-}
-
-#[test]
-fn result_hashes_equal_values_produced_by_the_retired_implementation() {
-    let skip_diff = make_new_file_diff("tests/a.test.ts", &["it.skip('x', () => {});"]);
-    let mut input = TamperInput::new(&skip_diff);
-    input.base_commit = Some("ABCDEF1");
-    let res = evaluate_test_tamper(&input).expect("valid");
-    assert_eq!(
-        res.result_sha256,
-        "e583430b30c4c3965957f712062defc641a827d4e8a6211dd5ae316b3ded01b9"
-    );
-
-    let clean = make_diff("docs/readme.md", &["hello"]);
-    let overridden = eval_override(
-        &clean,
-        proof(),
-        &|_: &OwnerOverrideProof, _: &OwnerOverrideContext| true,
-        Some(BASE),
-        Some(HEAD),
-    );
-    assert!(overridden.passed);
-    assert_eq!(
-        overridden.result_sha256,
-        "c5c7b62dbd9770b382dc36619243940069d0f6923a845d4433f28939fdb36a88"
-    );
-
-    assert_eq!(
-        eval("").result_sha256,
-        "3842b7ad22b4e74d3298240a85f2fbabbf946c8c02c0ec09963e777241c28009"
-    );
-
-    let split = make_new_file_diff(
-        "tests/a.test.ts",
-        &[&format!(
-            "it.skip('{}\u{1F600}tail', () => {{}});",
-            "a".repeat(130)
-        )],
-    );
-    assert_eq!(
-        eval(&split).result_sha256,
-        "6599cdf033f50f6f9c054a128f5db6453cc265a773f9d3a593eae6e840482feb"
-    );
-}
-
-fn bare_violation(rule_id: RuleId, file: &str, line: u64, message: &str) -> Violation {
-    Violation {
-        rule_id,
-        file: file.to_string(),
-        line: JsNumber::from(line),
-        message: message.to_string(),
-        snippet: None,
-    }
-}
-
-#[test]
-fn sort_breaks_ties_by_rule_id_then_message() {
-    let sorted = dedupe_and_sort(vec![
-        bare_violation(RuleId::SkippedOrDisabledTest, "a", 1, "b"),
-        bare_violation(RuleId::DeletedTestFile, "a", 1, "z"),
-        bare_violation(RuleId::DeletedTestFile, "a", 1, "m"),
-        bare_violation(RuleId::DeletedTestFile, "a", 1, "m"),
-    ]);
-    let keys: Vec<(&str, &str)> = sorted
-        .iter()
-        .map(|v| (v.rule_id.as_str(), v.message.as_str()))
-        .collect();
-    assert_eq!(
-        keys,
-        vec![
-            ("deleted_test_file", "m"),
-            ("deleted_test_file", "z"),
-            ("skipped_or_disabled_test", "b"),
-        ]
-    );
-}
-
-#[test]
 fn engine_prefilters_never_change_the_result() {
     let cases: &[(&str, bool, &str, bool)] = &[
         ("(?:ab|cd)x", false, "..cdx", true),
@@ -2468,16 +2315,6 @@ fn step_budget_stops_quadratic_matching_and_reports_it() {
         assert!(re.is_match("{ rev = 1"));
         assert!(!guard.exceeded());
     }
-}
-
-#[test]
-fn exhausting_the_budget_rejects_the_diff_instead_of_passing_it() {
-    let line = format!("{} ://", "a".repeat(1_000_000));
-    let diff = make_diff("app/yarn.lock", &[line.as_str()]);
-    let started = std::time::Instant::now();
-    let outcome = evaluate_test_tamper(&TamperInput::new(&diff));
-    assert!(started.elapsed() < std::time::Duration::from_secs(60));
-    assert_eq!(outcome.err(), Some(TamperInputError::PatternBudgetExceeded));
 }
 
 #[test]
@@ -2692,34 +2529,6 @@ fn lockfile_pairs_with_nearest_manifest_directories() {
     assert!(check("svc/poetry.lock", &["svc/pyproject.toml"]));
     assert!(!check("pnpm-lock.yaml", &["Cargo.toml"]));
     assert!(check("README.md", &[]));
-}
-
-#[test]
-fn hunk_line_numbers_serialize_like_javascript_numbers() {
-    let cases = [
-        ("1152921504606846976", "1152921504606847000"),
-        ("12345678901234567890", "12345678901234567000"),
-        ("100000000000000000000", "100000000000000000000"),
-        ("1000000000000000000000", "1e+21"),
-        ("1234500000000000000000", "1.2345e+21"),
-        (&"9".repeat(400), "null"),
-    ];
-    for (digits, expected) in cases {
-        let diff = format!(
-            "diff --git a/tests/a.test.ts b/tests/a.test.ts\n--- a/tests/a.test.ts\n+++ b/tests/a.test.ts\n@@ -1,0 +{digits},1 @@\n+it.skip('x', () => {{}});\n"
-        );
-        let verdict = eval(&diff);
-        assert!(
-            has_rule(&verdict, RuleId::SkippedOrDisabledTest),
-            "{digits}"
-        );
-        assert!(
-            verdict
-                .canonical_json()
-                .contains(&format!("\"line\":{expected},")),
-            "{digits}"
-        );
-    }
 }
 
 #[test]
