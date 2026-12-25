@@ -879,6 +879,10 @@ impl ServerState {
                 Arc::clone(&batch4_state),
             )));
             if config.host_mode == HostMode::Normal {
+                crate::session_cli_process::reconcile_orphaned_session_cli_processes_on_boot(
+                    notify_db,
+                )
+                .await;
                 crate::routes_batch3::mobile_parity::spawn_push_dispatcher(
                     Arc::clone(notify_db),
                     Arc::clone(&batch2_state),
@@ -886,6 +890,12 @@ impl ServerState {
                     Arc::clone(&batch3_state.mobile_parity),
                     shutdown_tx.subscribe(),
                 );
+            } else {
+                crate::session_cli_process::spawn_boot_reconcile_when_normal(
+                    Arc::clone(notify_db),
+                    Arc::clone(&batch3_state),
+                )
+                .await;
             }
             if config.host_mode == HostMode::Normal
                 && let Some(dir) = &data_dir

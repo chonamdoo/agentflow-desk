@@ -93,6 +93,7 @@ pub mod self_improvement;
 mod send_execute;
 pub mod server;
 pub mod server_deployment;
+pub mod session_cli_process;
 pub mod session_genui;
 pub mod session_pr_feedback;
 pub mod session_runner;

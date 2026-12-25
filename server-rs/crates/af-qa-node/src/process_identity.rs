@@ -25,6 +25,15 @@ pub struct RestartCheckIdentity {
     pub restore_generation: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct VerifiedCliProcessIdentity {
+    pub pid: u32,
+    pub pgid: u32,
+    pub start_time: Option<String>,
+    pub boot_id: Option<String>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReapOutcome {
     Reaped,
@@ -58,8 +67,16 @@ enum IdentityFormat {
 }
 
 #[cfg(unix)]
+fn cached_boot_id() -> Option<&'static str> {
+    static BOOT_ID: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    BOOT_ID
+        .get_or_init(|| read_boot_id(IdentityFormat::Current))
+        .as_deref()
+}
+
+#[cfg(unix)]
 pub fn current_boot_id() -> Option<String> {
-    read_boot_id(IdentityFormat::Current)
+    cached_boot_id().map(ToString::to_string)
 }
 
 #[cfg(unix)]
@@ -154,6 +171,95 @@ fn read_leader_lstart(pgid: u32, format: IdentityFormat) -> Option<String> {
 #[cfg(not(unix))]
 pub fn capture_leader_lstart(_pgid: u32) -> Option<String> {
     None
+}
+
+#[cfg(unix)]
+struct LiveCliProcessPs {
+    pgid: u32,
+    lstart: String,
+}
+
+#[cfg(unix)]
+fn capture_cli_ps(pid: u32) -> Option<LiveCliProcessPs> {
+    if !is_safe_child_pgid(pid) {
+        return None;
+    }
+    let pid_arg = pid.to_string();
+    for ps_bin in ["/bin/ps", "/usr/bin/ps", "ps"] {
+        let Ok(out) = std::process::Command::new(ps_bin)
+            .args([
+                "-p",
+                pid_arg.as_str(),
+                "-o",
+                "stat=",
+                "-o",
+                "pgid=",
+                "-o",
+                "lstart=",
+            ])
+            .env("TZ", "UTC")
+            .env("LC_ALL", "C")
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+        else {
+            continue;
+        };
+        if !out.status.success() {
+            return None;
+        }
+        let raw = String::from_utf8_lossy(&out.stdout);
+        let line = raw.trim();
+        let (stat, rest) = line.split_once(char::is_whitespace)?;
+        if stat.is_empty() || stat.starts_with('Z') || stat.starts_with('z') {
+            return None;
+        }
+        let (pgid_str, rest) = rest.trim_start().split_once(char::is_whitespace)?;
+        let pgid = pgid_str.parse::<u32>().ok()?;
+        let lstart = rest.trim();
+        if lstart.is_empty() {
+            return None;
+        }
+        return Some(LiveCliProcessPs {
+            pgid,
+            lstart: lstart.to_string(),
+        });
+    }
+    None
+}
+
+#[cfg(unix)]
+pub fn capture_verified_cli_process_identity(pid: u32) -> Option<VerifiedCliProcessIdentity> {
+    if !is_safe_child_pgid(pid) {
+        return None;
+    }
+    let live = capture_cli_ps(pid);
+    let pgid = live
+        .as_ref()
+        .map(|info| info.pgid)
+        .filter(|&pgid| is_safe_child_pgid(pgid))
+        .unwrap_or(pid);
+    let start_time = live.map(|info| info.lstart);
+    let boot_id = current_boot_id();
+    Some(VerifiedCliProcessIdentity {
+        pid,
+        pgid,
+        start_time,
+        boot_id,
+    })
+}
+
+#[cfg(not(unix))]
+pub fn capture_verified_cli_process_identity(pid: u32) -> Option<VerifiedCliProcessIdentity> {
+    if !is_safe_child_pgid(pid) {
+        return None;
+    }
+    Some(VerifiedCliProcessIdentity {
+        pid,
+        pgid: pid,
+        start_time: None,
+        boot_id: None,
+    })
 }
 
 #[cfg(unix)]
@@ -516,6 +622,169 @@ pub async fn reap_restart_process_group_async(
 pub async fn reap_restart_process_group_async(
     _expected: &RestartCheckIdentity,
     _current_restore_generation: &str,
+    _grace: Duration,
+) -> RestartReapOutcome {
+    RestartReapOutcome::UnprovableAlive
+}
+
+#[cfg(unix)]
+fn probe_pid(pid: u32) -> ProcessGroupProbe {
+    if pid <= 1 || pid > i32::MAX as u32 {
+        return ProcessGroupProbe::Unknown;
+    }
+    let target = pid.to_string();
+    for kill_bin in ["/bin/kill", "/usr/bin/kill"] {
+        match std::process::Command::new(kill_bin)
+            .args(["-0", "--", target.as_str()])
+            .env("LC_ALL", "C")
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .output()
+        {
+            Ok(out) => {
+                if out.status.success() {
+                    return ProcessGroupProbe::Alive;
+                }
+                let stderr = String::from_utf8_lossy(&out.stderr).to_ascii_lowercase();
+                if stderr.contains("operation not permitted") || stderr.contains("eperm") {
+                    return ProcessGroupProbe::Alive;
+                }
+                if stderr.contains("no such process") || stderr.contains("esrch") {
+                    return ProcessGroupProbe::Gone;
+                }
+                return ProcessGroupProbe::Unknown;
+            }
+            Err(err) => {
+                if err.kind() == ErrorKind::NotFound {
+                    continue;
+                }
+                return ProcessGroupProbe::Unknown;
+            }
+        }
+    }
+    ProcessGroupProbe::Unknown
+}
+
+#[cfg(unix)]
+fn check_cli_process_identity_state(
+    expected: &VerifiedCliProcessIdentity,
+    current_boot: Option<&str>,
+) -> Option<RestartReapOutcome> {
+    let expected_boot = expected
+        .boot_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let (Some(exp_boot), Some(live_boot)) = (expected_boot, current_boot)
+        && live_boot != exp_boot
+    {
+        return Some(RestartReapOutcome::ClearMismatch);
+    }
+    if expected.pid <= 1
+        || expected.pid > i32::MAX as u32
+        || expected.pgid <= 1
+        || expected.pgid > i32::MAX as u32
+    {
+        return Some(RestartReapOutcome::ClearMismatch);
+    }
+    let self_pid = std::process::id();
+    if expected.pid == self_pid {
+        return Some(RestartReapOutcome::ClearMismatch);
+    }
+    if probe_pid(expected.pid) == ProcessGroupProbe::Gone {
+        return Some(RestartReapOutcome::AlreadyGone);
+    }
+    let (Some(_), Some(_)) = (expected_boot, current_boot) else {
+        return Some(RestartReapOutcome::UnprovableAlive);
+    };
+    let Some(expected_start) = expected
+        .start_time
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Some(RestartReapOutcome::UnprovableAlive);
+    };
+    let Some(live) = capture_cli_ps(expected.pid) else {
+        if probe_pid(expected.pid) == ProcessGroupProbe::Gone {
+            return Some(RestartReapOutcome::AlreadyGone);
+        }
+        return Some(RestartReapOutcome::UnprovableAlive);
+    };
+    if live.lstart != expected_start {
+        return Some(RestartReapOutcome::ClearMismatch);
+    }
+    if expected.pgid == self_pid || expected.pid != expected.pgid || live.pgid != expected.pgid {
+        return Some(RestartReapOutcome::UnprovableAlive);
+    }
+    None
+}
+
+#[cfg(unix)]
+pub fn probe_verified_cli_process_state(
+    expected: &VerifiedCliProcessIdentity,
+) -> RestartReapOutcome {
+    check_cli_process_identity_state(expected, cached_boot_id())
+        .unwrap_or(RestartReapOutcome::UnprovableAlive)
+}
+
+#[cfg(not(unix))]
+pub fn probe_verified_cli_process_state(
+    _expected: &VerifiedCliProcessIdentity,
+) -> RestartReapOutcome {
+    RestartReapOutcome::UnprovableAlive
+}
+
+#[cfg(unix)]
+pub async fn reap_verified_cli_process_group_async(
+    expected: &VerifiedCliProcessIdentity,
+    grace: Duration,
+) -> RestartReapOutcome {
+    let current_boot = cached_boot_id();
+    if let Some(outcome) = check_cli_process_identity_state(expected, current_boot) {
+        return outcome;
+    }
+    let pgid = expected.pgid;
+    let _ = signal_process_group(pgid, "TERM");
+    let deadline = tokio::time::Instant::now() + grace;
+    loop {
+        if matches!(probe_process_group(pgid), ProcessGroupProbe::Gone) {
+            return RestartReapOutcome::Reaped;
+        }
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            break;
+        }
+        tokio::time::sleep(PGID_POLL_INTERVAL.min(deadline - now)).await;
+    }
+    if let Some(outcome) = check_cli_process_identity_state(expected, current_boot) {
+        return if outcome == RestartReapOutcome::AlreadyGone {
+            RestartReapOutcome::Reaped
+        } else {
+            outcome
+        };
+    }
+    let _ = signal_process_group(pgid, "KILL");
+    let kill_deadline = tokio::time::Instant::now() + Duration::from_millis(250);
+    loop {
+        if matches!(probe_process_group(pgid), ProcessGroupProbe::Gone) {
+            return RestartReapOutcome::Reaped;
+        }
+        let now = tokio::time::Instant::now();
+        if now >= kill_deadline {
+            return if matches!(probe_pid(expected.pid), ProcessGroupProbe::Gone) {
+                RestartReapOutcome::Reaped
+            } else {
+                RestartReapOutcome::UnprovableAlive
+            };
+        }
+        tokio::time::sleep(PGID_POLL_INTERVAL.min(kill_deadline - now)).await;
+    }
+}
+
+#[cfg(not(unix))]
+pub async fn reap_verified_cli_process_group_async(
+    _expected: &VerifiedCliProcessIdentity,
     _grace: Duration,
 ) -> RestartReapOutcome {
     RestartReapOutcome::UnprovableAlive

@@ -336,3 +336,87 @@ async fn a_fourth_provider_can_be_saved_as_a_workflow_default() {
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&install.root);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn fourth_provider_orphan_cli_is_reaped_on_restart() {
+    use std::process::Stdio;
+    use std::time::Duration;
+
+    use af_desk_db::session_cli_processes::RecordSessionCliProcessInput;
+    use af_qa_node::process_identity::{
+        capture_verified_cli_process_identity, is_process_group_alive,
+    };
+
+    let install = Install::existing_before_the_provider_was_registered(NEW, "orphan-cli");
+    let srv = install.boot().await;
+    let snap = install
+        .first_turn(srv.port(), NEW.id())
+        .await
+        .expect("first turn");
+    let sid = snap["session"]["id"].as_str().expect("sid").to_string();
+    srv.shutdown().await;
+
+    let db = install.open_db();
+    assert!(
+        db.list_session_cli_processes(Some(&sid))
+            .expect("list after clean turn")
+            .is_empty()
+    );
+    let mut matching_child = tokio::process::Command::new("/bin/sh")
+        .args(["-c", "sleep 30"])
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn matching fourth cli");
+    let matching_pid = matching_child.id().expect("matching pid");
+
+    let cap_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let ident = loop {
+        if let Some(ident) = capture_verified_cli_process_identity(matching_pid)
+            && ident.start_time.is_some()
+            && ident.boot_id.is_some()
+        {
+            break ident;
+        }
+        assert!(
+            tokio::time::Instant::now() < cap_deadline,
+            "timed out capturing matching identity"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    db.record_session_cli_process(&RecordSessionCliProcessInput {
+        session_id: &sid,
+        turn_id: "orphan-matching",
+        cli_pid: ident.pid,
+        cli_pgid: ident.pgid,
+        cli_start_time: ident.start_time.as_deref(),
+        cli_boot_id: ident.boot_id.as_deref(),
+    })
+    .expect("record matching");
+    drop(db);
+
+    let reap_waiter = tokio::spawn(async move {
+        let _ = matching_child.wait().await;
+    });
+    let srv = install.boot().await;
+    let _ = tokio::time::timeout(Duration::from_secs(5), reap_waiter).await;
+
+    assert!(
+        !is_process_group_alive(matching_pid),
+        "matching orphan CLI for fourth provider must be reaped on restart"
+    );
+    let (st, ok_msg) = call(
+        srv.port(),
+        Method::POST,
+        &format!("/api/sessions/{sid}/messages"),
+        json!({ "text": "next fourth turn" }),
+    )
+    .await;
+    assert!(st.is_success(), "{st} {ok_msg}");
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&install.root);
+}
