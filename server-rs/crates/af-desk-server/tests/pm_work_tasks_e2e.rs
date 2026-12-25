@@ -3041,13 +3041,16 @@ async fn a_queued_start_is_not_called_again_after_its_workflow_changed() {
 #[tokio::test]
 async fn a_task_status_notice_wakes_only_the_pm_conversation_that_created_it() {
     let fx = Fx::start("notice-parent").await;
-    let state = fx.server.as_ref().expect("server").state();
-    state.orchestration().coalescer.with_coalescer(|coalescer| {
-        *coalescer = WakeCoalescer::new(WakeCoalesceConfig {
-            window: Duration::from_secs(1),
-            ..WakeCoalesceConfig::default()
+    let server = fx.server.as_ref().expect("server");
+    server
+        .orchestration()
+        .coalescer
+        .with_coalescer(|coalescer| {
+            *coalescer = WakeCoalescer::new(WakeCoalesceConfig {
+                window: Duration::from_secs(1),
+                ..WakeCoalesceConfig::default()
+            });
         });
-    });
     fx.turn_on().await;
     let desk = fx.project("alpha").await;
     fx.rule("# copy", json!([{ "hold": "copy" }]));
