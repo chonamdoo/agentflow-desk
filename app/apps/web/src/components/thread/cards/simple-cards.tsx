@@ -11,6 +11,7 @@ import {
   AlertTriangle,
   CheckCircle2,
   Circle,
+  CircleDot,
   ClipboardList,
   Info,
   ListTodo,
@@ -31,6 +32,7 @@ import {
   offlineActionErrorMessage,
 } from "@/lib/offline-guard";
 import { useProjectArchived, useSession, useSetupStatus, useSnapshotData } from "@/lib/queries";
+import type { TranscriptState } from "@/lib/transcript/reducer";
 import { cn } from "@/lib/utils";
 import { useConnectionStore } from "@/stores/connection";
 import { useSetupFixStore } from "@/stores/setup-fix";
@@ -76,8 +78,69 @@ export function PlanCard({ item }: { item: ItemOf<"plan"> }) {
   );
 }
 
+export function isTodoListActive(
+  item: ItemOf<"todo_list">,
+  transcript: TranscriptState | undefined,
+): boolean {
+  if (item.status === "failed" || item.status === "cancelled") return false;
+  if (!transcript) return false;
+  const entry = transcript.items[item.id];
+  if (!entry) return false;
+  return transcript.turns[entry.turnId]?.status === "running";
+}
+
+export function TodoRow({
+  todo,
+  active,
+}: {
+  todo: ItemOf<"todo_list">["todos"][number];
+  active: boolean;
+}) {
+  const running = todo.status === "in_progress" && active;
+  return (
+    <li className="flex min-w-0 items-start gap-[var(--s2u)] text-[length:var(--t-ui)]">
+      {todo.status === "completed" ? (
+        <CheckCircle2
+          data-todo-icon="completed"
+          className="mt-[var(--s0_5u)] size-[var(--sz-icon-sm)] shrink-0 text-[var(--done,var(--status-done))]"
+        />
+      ) : running ? (
+        <Loader2
+          data-todo-icon="running"
+          className="mt-[var(--s0_5u)] size-[var(--sz-icon-sm)] shrink-0 animate-spin text-[var(--running,var(--status-running))]"
+        />
+      ) : todo.status === "in_progress" ? (
+        <CircleDot
+          data-todo-icon="stopped"
+          className="mt-[var(--s0_5u)] size-[var(--sz-icon-sm)] shrink-0 text-[var(--fg3,var(--muted-foreground))]"
+        />
+      ) : (
+        <Circle
+          data-todo-icon="pending"
+          className="mt-[var(--s0_5u)] size-[var(--sz-icon-sm)] shrink-0 text-[var(--fg3,var(--muted-foreground))]/50"
+        />
+      )}
+      <span
+        className={cn(
+          "min-w-0 flex-1 wrap-anywhere",
+          todo.status === "completed" &&
+            "text-[var(--fg3,var(--muted-foreground))] line-through decoration-[var(--fg3,var(--muted-foreground))]/40",
+        )}
+      >
+        {todo.text}
+      </span>
+    </li>
+  );
+}
+
 /** The agent's todo list with progress. */
-export function TodoCard({ item }: { item: ItemOf<"todo_list"> }) {
+export function TodoCard({
+  item,
+  active = false,
+}: {
+  item: ItemOf<"todo_list">;
+  active?: boolean;
+}) {
   const done = item.todos.filter((t) => t.status === "completed").length;
   const pct = item.todos.length ? (done / item.todos.length) * 100 : 0;
   return (
@@ -95,26 +158,9 @@ export function TodoCard({ item }: { item: ItemOf<"todo_list"> }) {
           style={{ width: `${pct}%` }}
         />
       </div>
-      <ul className="space-y-1">
+      <ul className="space-y-[var(--s1u)]">
         {item.todos.map((t, i) => (
-          <li key={t.id ?? i} className="flex items-start gap-2 text-[13px]">
-            {t.status === "completed" ? (
-              <CheckCircle2 className="mt-0.5 size-3.5 shrink-0 text-status-done" />
-            ) : t.status === "in_progress" ? (
-              <Loader2 className="mt-0.5 size-3.5 shrink-0 animate-spin text-status-running" />
-            ) : (
-              <Circle className="mt-0.5 size-3.5 shrink-0 text-muted-foreground/50" />
-            )}
-            <span
-              className={cn(
-                "min-w-0 wrap-break-word",
-                t.status === "completed" &&
-                  "text-muted-foreground line-through decoration-muted-foreground/40",
-              )}
-            >
-              {t.text}
-            </span>
-          </li>
+          <TodoRow key={t.id ?? i} todo={t} active={active} />
         ))}
       </ul>
     </div>

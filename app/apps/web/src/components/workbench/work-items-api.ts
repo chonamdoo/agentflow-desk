@@ -11,6 +11,7 @@ import {
 } from "@codeden/contracts";
 import { z } from "zod";
 import { serverOrigin } from "@/lib/api";
+import { translate } from "@/lib/i18n";
 import { useConnectionStore } from "@/stores/connection";
 
 export type {
@@ -50,6 +51,13 @@ export function sessionWorkItemsHistoryKey(sessionId: string) {
   return ["session-work-items-history", sessionId] as const;
 }
 
+export function createWorkItemIdempotencyKey(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return `web-create-${crypto.randomUUID()}`;
+  }
+  return `web-create-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
 export function formatWorkItemError(
   error: unknown,
   isKo: boolean,
@@ -58,32 +66,48 @@ export function formatWorkItemError(
   code: string;
   message: string;
 } {
+  const lang = isKo ? "ko" : "en";
   if (error instanceof WorkItemApiError) {
     if (error.status === 403 || error.code === "forbidden") {
       return {
         status: error.status,
         code: error.code,
-        message: isKo
-          ? "읽기 전용 권한에서는 작업 항목을 추가하거나 변경할 수 없습니다."
-          : "Read-only permission cannot create or modify work items.",
+        message: translate(lang, "workItems.error.readOnly"),
       };
     }
     if (error.status === 409) {
+      if (error.code === "work_item_revision_conflict") {
+        return {
+          status: error.status,
+          code: error.code,
+          message: translate(lang, "workItems.error.revisionConflict", { code: error.code }),
+        };
+      }
+      if (error.code === "work_item_unmet_dependencies") {
+        return {
+          status: error.status,
+          code: error.code,
+          message: translate(lang, "workItems.error.unmetDependencies", { code: error.code }),
+        };
+      }
+      if (error.code === "work_item_terminal_revival_blocked") {
+        return {
+          status: error.status,
+          code: error.code,
+          message: translate(lang, "workItems.error.terminalRevivalBlocked", { code: error.code }),
+        };
+      }
       if (error.code.includes("duplicate")) {
         return {
           status: error.status,
           code: error.code,
-          message: isKo
-            ? `중복된 작업 항목 요청이 거절되었습니다 (${error.code}).`
-            : `Duplicate work item request rejected (${error.code}).`,
+          message: translate(lang, "workItems.error.duplicate", { code: error.code }),
         };
       }
       return {
         status: error.status,
         code: error.code,
-        message: isKo
-          ? `버전 충돌(409)이 감지되어 최신 목록을 다시 불러왔습니다 (${error.code}).`
-          : `Revision conflict (409) detected; list refreshed (${error.code}).`,
+        message: translate(lang, "workItems.error.conflictOther", { code: error.code }),
       };
     }
     return { status: error.status, code: error.code, message: error.message };

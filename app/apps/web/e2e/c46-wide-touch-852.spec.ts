@@ -184,7 +184,7 @@ test("back navigation keeps a read-only device read-only with no side effects (#
     const attemptCreate = async (label: string) => {
       await page.getByRole("button", { name: TOGGLE_PANEL }).tap();
       const sheet = page.getByTestId("right-sheet");
-      await sheet.getByRole("tab", { name: /^(작업 항목|Work Items)$/ }).tap();
+      await sheet.getByRole("tab", { name: /^(할 일|To-do)$/ }).tap();
       await sheet.getByTestId("work-item-title-input").fill(label);
       const [res] = await Promise.all([
         page.waitForResponse(
