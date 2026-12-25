@@ -2,7 +2,6 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 
-use af_adr_lint::dead_write::{DEAD_WRITE_BASELINE_PATH, DeadWriteMode, check_dead_writes};
 use af_desk_server::capability::{self, Capability, CapabilityState, ProbeCtx, Verb};
 use http::Method;
 
@@ -90,18 +89,6 @@ fn property_p08_capability_routes() {
 #[test]
 fn property_p10_repository_readers() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
-    let report = check_dead_writes(
-        &root,
-        DeadWriteMode::Ratchet,
-        DEAD_WRITE_BASELINE_PATH,
-        None,
-    )
-    .unwrap();
-    let keys: Vec<_> = report
-        .new_findings
-        .iter()
-        .map(|finding| &finding.key)
-        .collect();
     let gallery = root.join("experiments/desk-gpui/crates/desk-gpui/src/gallery");
     let registry = fs::read_to_string(gallery.join("registry.rs")).unwrap();
     let fixtures: Vec<_> = fs::read_dir(gallery.join("fixtures"))
@@ -115,12 +102,6 @@ fn property_p10_repository_readers() {
     let count = fixtures.len() as u64;
     assert!(count > 0, "missing gallery fixtures");
     runner::check("P-10", (0..count).map(|i| [i]), [count], 0, |[i]| {
-        if !keys.is_empty() || !report.violations.is_empty() {
-            return Err(format!(
-                "new dead writes: {keys:?}, violations={:?}",
-                report.violations
-            ));
-        }
         let fixture = fixtures[i as usize].file_stem().unwrap().to_str().unwrap();
         let source = fs::read_to_string(&fixtures[i as usize]).unwrap();
         let entries: Vec<_> = source

@@ -440,10 +440,12 @@ add_line() {
 }
 
 load_ssot() {
-  local ssot kind manifest pkg spec
+  local ssot kind manifest pkg spec explicit
   ssot="$(bash tools/check-adr-ci.sh --print-ssot)" || die "--print-ssot 가 실패했습니다."
+  explicit=" $(awk -F '|' '$1 == "EXPLICIT_STAGE" { sub(/.*::/, "", $3); printf "%s ", $3 }' <<< "$ssot")"
   while IFS='|' read -r kind manifest pkg spec; do
     [ "$kind" = "TEST" ] && [ "$manifest" = "$MANIFEST" ] || continue
+    [[ "$explicit" != *" ${spec##*+--test+} "* ]] || continue
     add_line "$pkg" "$spec"
   done <<< "$ssot"
   [ -n "$SERVER_EXPR" ] || die "SSOT에 $SERVER_PKG 시험 줄이 0건입니다."

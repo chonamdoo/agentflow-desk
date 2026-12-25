@@ -267,8 +267,6 @@ mod personal_reply_send;
 mod personal_slack_read;
 #[path = "../personal_workflow_read.rs"]
 mod personal_workflow_read;
-#[path = "../pinned_af_capability_contract.rs"]
-mod pinned_af_capability_contract;
 #[path = "../pm_session_perf_and_display.rs"]
 mod pm_session_perf_and_display;
 #[path = "../pm_swarm_home_routing_e2e.rs"]

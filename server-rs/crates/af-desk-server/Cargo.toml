@@ -12,6 +12,7 @@ workspace = true
 test-support = ["af-test-support-guard/enabled-by-af-desk-server"]
 synthetic-provider = ["af-desk-db/synthetic-provider", "af-protocol/synthetic-provider"]
 skills-sync = ["dep:af-skills-sync"]
+pinned-af = []
 
 [dependencies]
 af-journey-runner = { path = "../af-journey-runner" }
@@ -69,6 +70,10 @@ required-features = ["skills-sync"]
 [[test]]
 name = "fourth_provider_e2e"
 required-features = ["synthetic-provider"]
+
+[[test]]
+name = "pinned_af_capability_contract"
+required-features = ["pinned-af"]
 
 [[test]]
 name = "all"

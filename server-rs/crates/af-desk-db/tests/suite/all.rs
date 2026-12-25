@@ -1,3 +1,5 @@
+#[path = "../bot_answer_source.rs"]
+mod bot_answer_source;
 #[path = "../af_delegate_tool_gate.rs"]
 mod af_delegate_tool_gate;
 #[path = "../bot_genui_db.rs"]

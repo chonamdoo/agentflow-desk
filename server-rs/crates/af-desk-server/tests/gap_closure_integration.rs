@@ -1472,6 +1472,7 @@ printf '%s\n' '{"result":"Fixture bot reply"}'
     )
     .await;
     assert_eq!(st, StatusCode::OK, "{pending_item}");
+    eprintln!("TICKDBG {tick_spec}");
     assert_eq!(pending_item["stage"], "building", "{pending_item}");
     assert_eq!(
         pending_item["item"]["specApproval"]["state"], "pending",

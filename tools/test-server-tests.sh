@@ -2246,8 +2246,12 @@ af-desk-db rooms rooms_test' ] || fail "database list differs"
   run_ok "${run[@]}" run
   [ "$(grep -cE '( |::)live_test$' "$RAN")" = "$total" ] || fail "live server tests lost or run twice"
   [ "$(grep -cE '( |::)live_db_test$' "$RAN")" = "$db_total" ] || fail "live database tests lost or run twice"
-  awk -F '|' '$1 == "TEST" && $2 == "server-rs/Cargo.toml" {
+  awk -F '|' '$1 == "EXPLICIT_STAGE" { target = $3; sub(/.*::/, "", target); explicit[target] = 1 }
+  $1 == "TEST" && $2 == "server-rs/Cargo.toml" {
     spec = substr($4, 7)
+    last = spec
+    sub(/.*[+]--test[+]/, "", last)
+    if (last in explicit) next
     count = split(spec, flag, "+")
     for (i = 1; i < count; i++)
       if (flag[i] == "--features" && ($3 != "af-desk-server" || flag[i + 1] != "test-support")) {

@@ -120,6 +120,7 @@ DESK_PROTOCOL_PKG="desk-protocol"
 DESK_SERVER_PKG="af-desk-server"
 DESK_SERVER_TEST_FEATURES=(--features test-support)
 PINNED_AF_TEST_TARGET="pinned_af_capability_contract"
+PINNED_AF_TEST_ARGS=(--features pinned-af --test "$PINNED_AF_TEST_TARGET")
 G1_WIRING_TEST_TARGET="g1_wiring_gate"
 ARCH_LINT_PKG="af-arch-lint"
 DESK_TOOLS_PKG="af-desk-tools"
@@ -503,7 +504,7 @@ build_ci_test_args() {
   ci_test_run "$SERVER_MANIFEST_REL" "$DESK_SERVER_PKG" "${SERVER_TEST_ARGS[@]}"
   ci_test_run "$SERVER_MANIFEST_REL" "$DESK_SERVER_PKG" "${SERVER_LIB_TEST_ARGS[@]}"
   ci_test_run "$SERVER_MANIFEST_REL" "$DESK_SERVER_PKG" "${FOURTH_PROVIDER_TEST_ARGS[@]}"
-  ci_test_run "$SERVER_MANIFEST_REL" "$DESK_SERVER_PKG" --test "$PINNED_AF_TEST_TARGET"
+  ci_test_run "$SERVER_MANIFEST_REL" "$DESK_SERVER_PKG" "${PINNED_AF_TEST_ARGS[@]}"
   for spec in "${STAGE10_CARGO_TEST_SPECS[@]}"; do
     IFS='|' read -r pkg extra_flags <<< "$spec"
     flag_arr=()
@@ -1138,7 +1139,7 @@ main() {
 
   if [ "$ONLY_STAGE" = "pinned-af" ]; then
     echo "[pinned-af] Verifying the pinned host binary"
-    desk_server_test --test "$PINNED_AF_TEST_TARGET"
+    desk_server_test "${PINNED_AF_TEST_ARGS[@]}"
     return
   fi
 
