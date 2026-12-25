@@ -33,7 +33,7 @@ fn test_poll_interval_from_env() -> Option<Duration> {
 
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) fn test_skips_host_default_af(data_dir: &Path) -> bool {
-    if !std::env::var_os("AFDESK_TEST_DB_TEMPLATE_DIR").is_some_and(|v| !v.is_empty()) {
+    if std::env::var_os("AFDESK_TEST_DB_TEMPLATE_DIR").is_none_or(|v| v.is_empty()) {
         return false;
     }
     fs::symlink_metadata(data_dir.join("tools.lock.json")).is_err()
