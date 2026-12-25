@@ -1,4 +1,5 @@
 import type { OutboundSendPreview } from "@codeden/contracts";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ApprovalSendPreviewCard } from "@/components/bots/approval-send-preview-card";
@@ -10,7 +11,10 @@ import type {
 } from "@/components/channels/channels-api";
 import { ConnectWizardModal } from "@/components/channels/connect-wizard-modal";
 import { EmailSocialCards } from "@/components/channels/email-social-cards";
-import { renderWithClient } from "./utils";
+import { ClientProvider } from "@/lib/api";
+import { startRealtime } from "@/lib/realtime";
+import { liveClient } from "./support/realtime";
+import { ClientWrapper, renderWithClient } from "./utils";
 
 function makeConnector(overrides: Partial<ExternalConnectorStatus> = {}): ExternalConnectorStatus {
   return {
@@ -319,7 +323,9 @@ describe("Channels Wizard, Email/Social Gate, Bindings & Outbound Send Preview",
       }),
     );
 
-    const view = render(<BotConnectorBindings botId="bot-1" connectors={[makeConnector()]} />);
+    const view = render(<BotConnectorBindings botId="bot-1" connectors={[makeConnector()]} />, {
+      wrapper: ClientWrapper,
+    });
     view.rerender(<BotConnectorBindings botId="bot-2" connectors={[makeConnector()]} />);
     await screen.findByText("of-bot-2");
 
@@ -363,7 +369,9 @@ describe("Channels Wizard, Email/Social Gate, Bindings & Outbound Send Preview",
       }),
     );
 
-    render(<BotConnectorBindings botId="bot-1" connectors={[makeConnector()]} />);
+    render(<BotConnectorBindings botId="bot-1" connectors={[makeConnector()]} />, {
+      wrapper: ClientWrapper,
+    });
     await waitFor(() => expect(listCalls).toBe(1));
     fireEvent.click(screen.getByTestId("binding-save-btn"));
     await screen.findByText("saved-link");
@@ -450,5 +458,111 @@ describe("Channels Wizard, Email/Social Gate, Bindings & Outbound Send Preview",
       });
     });
     expect(openSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("refetches bindings on bot.channel_binding.* and connector.* events while keeping draft inputs", async () => {
+    let bindings: BotChannelBinding[] = [
+      {
+        botId: "bot-1",
+        connectorId: "slack-primary",
+        mode: "read_only",
+        ownerOnlyChat: true,
+        allowlist: { allowlistedSenders: [], allowlistedChannels: [], ownerOnlyChat: true },
+        createdAt: "2026-11-26T10:00:00.000Z",
+        updatedAt: "2026-11-26T10:00:00.000Z",
+      },
+    ];
+    let listCalls = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => {
+        listCalls += 1;
+        return new Response(JSON.stringify({ bindings }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }),
+    );
+
+    const { snapshot, client, push } = await liveClient();
+    let subscribed = false;
+    const origSubscribe = client.subscribe;
+    client.subscribe = (fromSeq, onMessage) => {
+      subscribed = true;
+      return origSubscribe(fromSeq, onMessage);
+    };
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const stop = startRealtime(client, queryClient);
+    try {
+      await waitFor(() => expect(subscribed).toBe(true));
+      render(
+        <ClientProvider client={client}>
+          <QueryClientProvider client={queryClient}>
+            <BotConnectorBindings botId="bot-1" connectors={[makeConnector()]} />
+          </QueryClientProvider>
+        </ClientProvider>,
+      );
+
+      expect(await screen.findByText("slack-primary")).toBeTruthy();
+      const modeSelect = screen.getByTestId("binding-mode-select") as HTMLSelectElement;
+      const ownerToggle = screen.getByTestId("binding-owner-only-toggle") as HTMLInputElement;
+      fireEvent.change(modeSelect, { target: { value: "draft_only" } });
+      fireEvent.click(ownerToggle);
+      expect(modeSelect.value).toBe("draft_only");
+      expect(ownerToggle.checked).toBe(false);
+
+      const callsBeforeDelete = listCalls;
+      bindings = [];
+      push({
+        type: "events",
+        events: [
+          {
+            seq: snapshot.seq + 1,
+            sessionId: null,
+            ts: snapshot.generatedAt,
+            type: "bot.channel_binding.deleted",
+            payload: { botId: "bot-1", connectorId: "slack-primary" },
+          },
+        ],
+      });
+      await waitFor(() => {
+        expect(listCalls).toBeGreaterThan(callsBeforeDelete);
+        expect(screen.queryByText("slack-primary")).toBeNull();
+      });
+      expect(modeSelect.value).toBe("draft_only");
+      expect(ownerToggle.checked).toBe(false);
+
+      const callsBeforeUpsert = listCalls;
+      bindings = [
+        {
+          botId: "bot-1",
+          connectorId: "slack-secondary",
+          mode: "owner_chat",
+          ownerOnlyChat: true,
+          allowlist: { allowlistedSenders: [], allowlistedChannels: [], ownerOnlyChat: true },
+          createdAt: "2026-11-26T10:01:00.000Z",
+          updatedAt: "2026-11-26T10:01:00.000Z",
+        },
+      ];
+      push({
+        type: "events",
+        events: [
+          {
+            seq: snapshot.seq + 2,
+            sessionId: null,
+            ts: snapshot.generatedAt,
+            type: "connector.upserted",
+            payload: { id: "slack-secondary", kind: "slack", state: "connected" },
+          },
+        ],
+      });
+      expect(await screen.findByText("slack-secondary")).toBeTruthy();
+      expect(listCalls).toBeGreaterThan(callsBeforeUpsert);
+      expect(modeSelect.value).toBe("draft_only");
+      expect(ownerToggle.checked).toBe(false);
+    } finally {
+      stop();
+      vi.unstubAllGlobals();
+    }
   });
 });

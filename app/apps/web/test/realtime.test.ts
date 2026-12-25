@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { providerCliUpdateKey } from "@/components/setup/provider-cli-update-row";
 import { usageKeys } from "@/components/usage/api";
 import { archivedSessionsKey } from "@/lib/archived-sessions";
+import { automationKeys } from "@/lib/automations";
 import { setupKey, snapshotKey } from "@/lib/queries";
 import {
   onChannelEvent,
@@ -12,6 +13,7 @@ import {
   onWorkflowLifecycleEvent,
   startRealtime,
 } from "@/lib/realtime";
+import { scheduleCalendarKey } from "@/lib/schedule-calendar";
 import { snapshotQuery } from "@/lib/snapshot-query";
 import { applyDomainEvent } from "@/lib/snapshot-reducer";
 import { useConnectionStore } from "@/stores/connection";
@@ -1093,6 +1095,78 @@ describe("realtime runner status", () => {
       offCh();
       offLive();
       offRp();
+    }
+  });
+
+  it("invalidates schedule calendar on schedule.updated and bot.routine.updated without over-invalidating on automation.deleted", async () => {
+    const { snapshot, client, push } = await liveClient();
+    const queryClient = new QueryClient();
+    const invalidateSpy = vi.spyOn(queryClient, "invalidateQueries");
+    try {
+      stop = startRealtime(client, queryClient);
+      await expect
+        .poll(() => queryClient.getQueryData<Snapshot>(snapshotKey)?.seq)
+        .toBe(snapshot.seq);
+      const calendarKeyStr = JSON.stringify(scheduleCalendarKey());
+      const automationKeyStr = JSON.stringify(automationKeys.all);
+      const countKey = (keyStr: string) =>
+        invalidateSpy.mock.calls.filter(
+          (args) =>
+            JSON.stringify((args[0] as { queryKey?: unknown } | undefined)?.queryKey) === keyStr,
+        ).length;
+
+      invalidateSpy.mockClear();
+      push({
+        type: "events",
+        events: [
+          {
+            seq: snapshot.seq + 1,
+            sessionId: null,
+            ts: snapshot.generatedAt,
+            type: "schedule.updated",
+            payload: { action: "routine_updated", botId: "bot-1", routineId: "rt-1" },
+          },
+        ],
+      });
+      await expect.poll(() => useConnectionStore.getState().seq).toBe(snapshot.seq + 1);
+      expect(countKey(calendarKeyStr)).toBe(1);
+
+      invalidateSpy.mockClear();
+      push({
+        type: "events",
+        events: [
+          {
+            seq: snapshot.seq + 2,
+            sessionId: null,
+            ts: snapshot.generatedAt,
+            type: "bot.routine.updated",
+            payload: { botId: "bot-1", routineId: "rt-1", paused: true },
+          },
+        ],
+      });
+      await expect.poll(() => useConnectionStore.getState().seq).toBe(snapshot.seq + 2);
+      expect(countKey(calendarKeyStr)).toBe(1);
+      expect(countKey(automationKeyStr)).toBe(0);
+
+      invalidateSpy.mockClear();
+      push({
+        type: "events",
+        events: [
+          {
+            seq: snapshot.seq + 3,
+            sessionId: null,
+            ts: snapshot.generatedAt,
+            type: "automation.deleted",
+            payload: { automationId: "auto-1" },
+          },
+        ],
+      });
+      await expect.poll(() => useConnectionStore.getState().seq).toBe(snapshot.seq + 3);
+      expect(countKey(automationKeyStr)).toBe(1);
+      expect(countKey(calendarKeyStr)).toBe(0);
+    } finally {
+      stop?.();
+      stop = undefined;
     }
   });
 
