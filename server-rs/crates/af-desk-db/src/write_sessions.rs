@@ -1633,17 +1633,13 @@ pub fn repair_empty_waiting_sessions_on_conn(conn: &Connection) -> Result<usize,
     conn.execute(&sql, [])
 }
 
-pub(crate) fn finalize_aborted_subagents_on_conn(
-    conn: &Connection,
-    session_id: Option<&str>,
-    now: &str,
-) -> Result<(), DbError> {
-    let scope = if session_id.is_some() {
+pub(crate) fn finalize_aborted_subagents_sql(scoped: bool) -> String {
+    let scope = if scoped {
         "AND items.session_id = ?2"
     } else {
         ""
     };
-    let mut statement = conn.prepare(&format!(
+    format!(
         "UPDATE items
          SET status = parent.child_status, data = json_set(data, '$.status', parent.child_status), updated_at = ?1
          FROM (
@@ -1655,7 +1651,15 @@ pub(crate) fn finalize_aborted_subagents_on_conn(
            AND items.kind = 'subagent' AND items.status = 'in_progress' AND json_valid(items.data)
            {scope}
          RETURNING session_id, thread_id, turn_id, data"
-    ))?;
+    )
+}
+
+pub(crate) fn finalize_aborted_subagents_on_conn(
+    conn: &Connection,
+    session_id: Option<&str>,
+    now: &str,
+) -> Result<(), DbError> {
+    let mut statement = conn.prepare(&finalize_aborted_subagents_sql(session_id.is_some()))?;
     let mut rows = statement.query(rusqlite::params_from_iter(
         std::iter::once(now).chain(session_id),
     ))?;

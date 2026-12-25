@@ -368,6 +368,7 @@ fn finish_schema(conn: &Connection) -> Result<(), DbError> {
     ensure_qa_and_room_schema(conn)?;
     ensure_usage_ledger_schema(conn)?;
     ensure_session_initiator_schema(conn)?;
+    ensure_items_in_progress_index(conn);
     crate::self_improvement::ensure_self_improvement_schema(conn)?;
     crate::work_items::ensure_work_items_schema(conn)?;
     crate::factory::ensure_factory_spot_check_schema(conn)?;
@@ -817,6 +818,26 @@ fn ensure_session_initiator_schema(conn: &Connection) -> Result<(), DbError> {
         "TEXT NOT NULL DEFAULT 'unknown'",
     )?;
     Ok(())
+}
+
+fn ensure_items_in_progress_index(conn: &Connection) {
+    let result: Result<(), DbError> = (|| {
+        if has_table(conn, "items")? {
+            conn.execute_batch(
+                "CREATE INDEX IF NOT EXISTS items_in_progress ON items (session_id, turn_id) WHERE status = 'in_progress';",
+            )?;
+        }
+        Ok(())
+    })();
+    if let Err(err) = result {
+        match err {
+            DbError::Sqlite(err) => eprintln!(
+                "items_in_progress index unavailable: sqlite code {:?}",
+                err.sqlite_error_code()
+            ),
+            _ => eprintln!("items_in_progress index unavailable: initialization failed"),
+        }
+    }
 }
 
 fn ensure_p4_rooms_schema(conn: &Connection) -> Result<(), DbError> {
