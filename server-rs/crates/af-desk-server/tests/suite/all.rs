@@ -9,8 +9,6 @@ mod account_failover_session_e2e;
 mod af_abort_target;
 #[path = "../af_delegation_and_room_reply_target_e2e.rs"]
 mod af_delegation_and_room_reply_target_e2e;
-#[path = "../af_delegation_completion_seal.rs"]
-mod af_delegation_completion_seal;
 #[path = "../af_projection_recovery_e2e.rs"]
 mod af_projection_recovery_e2e;
 #[path = "../af_review_q2_e2e.rs"]
@@ -75,14 +73,8 @@ mod bots_library_integrity;
 mod browser_core_w14;
 #[path = "../browser_live_e2e.rs"]
 mod browser_live_e2e;
-#[path = "../c37_usage_unknown_vs_zero_e2e.rs"]
-mod c37_usage_unknown_vs_zero_e2e;
 #[path = "../c48_project_agents_hooks_compaction_e2e.rs"]
 mod c48_project_agents_hooks_compaction_e2e;
-#[path = "../c51_todo_subagent_lifecycle.rs"]
-mod c51_todo_subagent_lifecycle;
-#[path = "../c53_swarm_parallel_retry_e2e.rs"]
-mod c53_swarm_parallel_retry_e2e;
 #[path = "../capability_contract.rs"]
 mod capability_contract;
 #[path = "../channel_pairings_security.rs"]
@@ -91,12 +83,8 @@ mod channel_pairings_security;
 mod channels_connectors_p3_e2e;
 #[path = "../channels_ops_tickets_inbound_g32_e2e.rs"]
 mod channels_ops_tickets_inbound_g32_e2e;
-#[path = "../claude_multi_login_e2e.rs"]
-mod claude_multi_login_e2e;
 #[path = "../claude_session_isolation.rs"]
 mod claude_session_isolation;
-#[path = "../cli_auto_update_e2e.rs"]
-mod cli_auto_update_e2e;
 #[path = "../codebase_gardener_bot_e2e.rs"]
 mod codebase_gardener_bot_e2e;
 #[path = "../codeden_678_685_http.rs"]
@@ -105,8 +93,6 @@ mod codeden_678_685_http;
 mod codeden_679_provider_disable;
 #[path = "../codeden_684_project_config_http.rs"]
 mod codeden_684_project_config_http;
-#[path = "../codex_multi_login_e2e.rs"]
-mod codex_multi_login_e2e;
 #[path = "../conversation_recall_cr1_e2e.rs"]
 mod conversation_recall_cr1_e2e;
 #[path = "../dark_factory_integration.rs"]
@@ -123,8 +109,6 @@ mod deep_drill_bot_e2e;
 mod desk_doctor_cli;
 #[path = "../desk_ux_reliability_wave_b.rs"]
 mod desk_ux_reliability_wave_b;
-#[path = "../direct_api_binding_gate_e2e.rs"]
-mod direct_api_binding_gate_e2e;
 #[path = "../everyday_think_sessions.rs"]
 mod everyday_think_sessions;
 #[path = "../external_mcp_installs_e2e.rs"]
@@ -141,8 +125,6 @@ mod fix_rust_agy_codex_audit;
 mod fix_rust_effort_validation;
 #[path = "../fix_rust_sessions_audit.rs"]
 mod fix_rust_sessions_audit;
-#[path = "../fork_started_by_contract_e2e.rs"]
-mod fork_started_by_contract_e2e;
 #[path = "../g1_wiring_gate.rs"]
 mod g1_wiring_gate;
 #[path = "../gap_closure_integration.rs"]
@@ -157,20 +139,12 @@ mod host_boot_hold_and_adopt;
 mod host_cli;
 #[path = "../idle_compaction_e2e.rs"]
 mod idle_compaction_e2e;
-#[path = "../incidents_c36_e2e.rs"]
-mod incidents_c36_e2e;
 #[path = "../leader_ro_pm_e2e.rs"]
 mod leader_ro_pm_e2e;
 #[path = "../login_dirs_read_deny_e2e.rs"]
 mod login_dirs_read_deny_e2e;
-#[path = "../lsp_manager_ls1_e2e.rs"]
-mod lsp_manager_ls1_e2e;
-#[path = "../lsp_manager_ls3_e2e.rs"]
-mod lsp_manager_ls3_e2e;
 #[path = "../lsp_manager_ls4_e2e.rs"]
 mod lsp_manager_ls4_e2e;
-#[path = "../lsp_manager_ls7_e2e.rs"]
-mod lsp_manager_ls7_e2e;
 #[path = "../market_research_skill_e2e.rs"]
 mod market_research_skill_e2e;
 #[path = "../mcp_codemode_contract_e2e.rs"]
@@ -193,8 +167,6 @@ mod mobile_bot_chat_tailscale_e2e;
 mod mobile_pair_e2e;
 #[path = "../mobile_parity_e2e.rs"]
 mod mobile_parity_e2e;
-#[path = "../mobile_project_scope_e2e.rs"]
-mod mobile_project_scope_e2e;
 #[path = "../mobile_qa_contract.rs"]
 mod mobile_qa_contract;
 #[path = "../model_switch_and_realtime_fixes.rs"]
@@ -203,24 +175,12 @@ mod model_switch_and_realtime_fixes;
 mod multi_account_session_retention_e2e;
 #[path = "../no_comment_policy_e2e.rs"]
 mod no_comment_policy_e2e;
-#[path = "../oncall_repro_class_b_off_claim_e2e.rs"]
-mod oncall_repro_class_b_off_claim_e2e;
 #[path = "../oncall_repro_e2e.rs"]
 mod oncall_repro_e2e;
 #[path = "../personal_action_approval.rs"]
 mod personal_action_approval;
-#[path = "../personal_assist_release_e2e.rs"]
-mod personal_assist_release_e2e;
-#[path = "../personal_assistant_e2e.rs"]
-mod personal_assistant_e2e;
-#[path = "../personal_browser_handoff.rs"]
-mod personal_browser_handoff;
-#[path = "../personal_browser_read.rs"]
-mod personal_browser_read;
 #[path = "../personal_calendar_availability.rs"]
 mod personal_calendar_availability;
-#[path = "../personal_calendar_create.rs"]
-mod personal_calendar_create;
 #[path = "../personal_chat_read.rs"]
 mod personal_chat_read;
 #[path = "../personal_connector_read.rs"]
@@ -237,8 +197,6 @@ mod personal_imap_read;
 mod personal_management;
 #[path = "../personal_oauth_lifecycle.rs"]
 mod personal_oauth_lifecycle;
-#[path = "../personal_reply_send.rs"]
-mod personal_reply_send;
 #[path = "../personal_slack_read.rs"]
 mod personal_slack_read;
 #[path = "../personal_workflow_read.rs"]
@@ -255,8 +213,6 @@ mod policy_api_e2e;
 mod policy_autonomy_enforce_e2e;
 #[path = "../policy_provider_model_enforce_e2e.rs"]
 mod policy_provider_model_enforce_e2e;
-#[path = "../policy_reject_and_protected_path_e2e.rs"]
-mod policy_reject_and_protected_path_e2e;
 #[path = "../policy_stop_enforce_e2e.rs"]
 mod policy_stop_enforce_e2e;
 #[path = "../pr_merge_permissions_e2e.rs"]
@@ -281,12 +237,8 @@ mod property_suite;
 mod provider_account_api_key;
 #[path = "../provider_account_probe_e2e.rs"]
 mod provider_account_probe_e2e;
-#[path = "../provider_cli_update_e2e.rs"]
-mod provider_cli_update_e2e;
 #[path = "../provider_conformance.rs"]
 mod provider_conformance;
-#[path = "../provider_contract_n02_e2e.rs"]
-mod provider_contract_n02_e2e;
 #[path = "../qa_browser_cdp.rs"]
 mod qa_browser_cdp;
 #[path = "../qa_build_binding_regression.rs"]
@@ -319,16 +271,14 @@ mod room_skill_mcp_e2e;
 mod room_summary_e2e;
 #[path = "../s8_bundle_1.rs"]
 mod s8_bundle_1;
+#[path = "../s8_bundle_2.rs"]
+mod s8_bundle_2;
 #[path = "../schedule_calendar.rs"]
 mod schedule_calendar;
 #[path = "../security_fs_cors_repairing.rs"]
 mod security_fs_cors_repairing;
 #[path = "../session_chat_runner.rs"]
 mod session_chat_runner;
-#[path = "../session_git_permissions_e2e.rs"]
-mod session_git_permissions_e2e;
-#[path = "../session_role_policy_e2e.rs"]
-mod session_role_policy_e2e;
 #[path = "../session_tool_approval_e2e.rs"]
 mod session_tool_approval_e2e;
 #[path = "../settings_g48_e2e.rs"]
@@ -347,8 +297,6 @@ mod slash_commands_g54_e2e;
 mod smalls_parity_e2e;
 #[path = "../ssh_attach_security.rs"]
 mod ssh_attach_security;
-#[path = "../starter_issues_e2e.rs"]
-mod starter_issues_e2e;
 #[path = "../stream_drain_resilience.rs"]
 mod stream_drain_resilience;
 #[path = "../tailscale_desired.rs"]
