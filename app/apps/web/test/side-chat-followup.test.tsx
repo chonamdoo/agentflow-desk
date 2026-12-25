@@ -13,6 +13,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { SessionComposer } from "@/components/composer/composer";
 import { PastSideChats } from "@/components/composer/side-chat-item";
 import { AppShell } from "@/components/shell/app-shell";
+import { AssistantMessage } from "@/components/thread/messages";
 import { ThreadHeader } from "@/components/thread/thread-header";
 import { DropdownMenu, DropdownMenuContent } from "@/components/ui/dropdown-menu";
 import { TooltipProvider } from "@/components/ui/tooltip";
@@ -25,6 +26,7 @@ import { useSideChatClosedNote } from "@/lib/side-chat";
 import { FactoryViewPage } from "@/routes/factory-view";
 import { ProjectPage } from "@/routes/project";
 import { useComposerStore } from "@/stores/composer";
+import { useConnectionStore } from "@/stores/connection";
 import { useLayoutStore } from "@/stores/layout";
 import { useLocaleStore } from "@/stores/locale";
 import { useTranscriptsStore } from "@/stores/transcripts";
@@ -182,6 +184,7 @@ beforeEach(() => {
   localStorage.clear();
   act(() => useLocaleStore.getState().setLanguage("ko"));
   useComposerStore.setState({ drafts: {}, pendingFocus: null });
+  useConnectionStore.setState({ viewOnly: false });
   useLayoutStore.setState({
     sidebarWidth: null,
     sidebarCollapsed: false,
@@ -201,6 +204,7 @@ afterEach(() => {
   toast.mockReset();
   act(() => useUiStore.getState().setPaletteOpen(false));
   useTranscriptsStore.setState({ byId: {} });
+  useConnectionStore.setState({ viewOnly: false });
   for (const history of histories.splice(0)) history.destroy();
   window.history.replaceState(null, "", "/");
   vi.restoreAllMocks();
@@ -940,4 +944,23 @@ describe("screens that already had a side chat", () => {
     await showSideChat(parent.id);
     expect(panel()).toBeTruthy();
   });
+});
+
+it("still opens past side chats from the answer menu on a view-only connection", async () => {
+  const { client, parent } = await world(askedChat);
+  useConnectionStore.setState({ viewOnly: true });
+  renderWithClient(
+    <AssistantMessage
+      item={{ id: "a1", kind: "assistant_message", status: "completed", text: "답" }}
+      streaming={false}
+      sessionId={parent.id}
+      menuTurnId="turn-1"
+    />,
+    client,
+    { withRouter: true },
+  );
+  fireEvent.keyDown(await screen.findByRole("button", { name: "답변 더 보기" }), { key: "Enter" });
+  expect(screen.queryByRole("menuitem", { name: "하던 일은 두고 잠깐 물어보기" })).toBeNull();
+  fireEvent.click(await screen.findByRole("menuitem", { name: new RegExp(QUESTION.slice(0, 3)) }));
+  expect(useLayoutStore.getState().sideChat?.sessionId).toBe(SIDE);
 });

@@ -632,4 +632,47 @@ describe("Approval Review Phase 1 (#1192 / #1299 R1-R6)", () => {
     });
     expect(feedback.value).toBe("keep draft feedback");
   });
+
+  it.each([
+    ["a file change", makeFileApprovalItem()],
+    ["a plan", makeFileApprovalItem({ requestId: "req-plan-2", action: "plan", title: "Plan" })],
+  ])("blocks %s while the browser is offline even if the caller says connected", (_name, item) => {
+    const client = createMockClient();
+    const respondSpy = vi.spyOn(client, "respond").mockResolvedValue();
+    vi.spyOn(navigator, "onLine", "get").mockReturnValue(false);
+    renderWithClient(
+      <ApprovalCard
+        item={item}
+        sessionId="sess-off"
+        confirmedFileVersion="rev-9"
+        disconnected={false}
+      />,
+      client,
+    );
+    const buttons = screen.getAllByRole("button") as HTMLButtonElement[];
+    const approve = buttons.filter((b) =>
+      /approve|allow|deny|keep planning/i.test(b.textContent ?? ""),
+    );
+    expect(approve.length).toBeGreaterThan(1);
+    for (const button of approve) {
+      expect(button.disabled).toBe(true);
+      fireEvent.click(button);
+    }
+    expect(respondSpy).not.toHaveBeenCalled();
+    expect(document.body.textContent).toMatch(/You are offline|오프라인 상태/);
+  });
+
+  it("blocks a plan when only the caller knows the connection is lost", () => {
+    renderWithClient(
+      <ApprovalCard
+        item={makeFileApprovalItem({ action: "plan", title: "Plan" })}
+        sessionId="sess-off"
+        disconnected
+      />,
+      createMockClient(),
+    );
+    expect(
+      (screen.getByRole("button", { name: "Approve plan" }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+  });
 });

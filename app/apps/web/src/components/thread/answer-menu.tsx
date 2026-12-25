@@ -100,7 +100,11 @@ function AnswerMenuItems({
   const delegable = pm.available && session.role === "agent" && !isSideChatSession(session);
   const projectArchived = useProjectArchived(session.projectId);
   const viewOnly = useConnectionStore((s) => s.viewOnly);
-  const writable = !session.archivedAt && !projectArchived && !viewOnly;
+  const active = !session.archivedAt && !projectArchived;
+  const writable = active && !viewOnly;
+  const pastSideChats = active && (session.role === "pm" || session.role === "orchestrator") && (
+    <PastSideChats parentId={session.id} />
+  );
   const composerOnScreen = useTranscriptsStore((s) =>
     Boolean(turnId && s.byId[session.id]?.turns[turnId]),
   );
@@ -121,6 +125,7 @@ function AnswerMenuItems({
           <div role="status" className="px-2 py-1.5 text-2xs text-muted-foreground">
             {t("connection.viewOnlyReadonly")}
           </div>
+          {pastSideChats}
           <DropdownMenuSeparator />
         </>
       )}
@@ -139,9 +144,7 @@ function AnswerMenuItems({
           {sideChat.available && (
             <SideChatMenuItem entry={sideChat} turnId={turnId} label="sideChat.askAside" />
           )}
-          {(session.role === "pm" || session.role === "orchestrator") && (
-            <PastSideChats parentId={session.id} />
-          )}
+          {pastSideChats}
           {delegable && (
             <DropdownMenuItem
               disabled={pm.pending}
