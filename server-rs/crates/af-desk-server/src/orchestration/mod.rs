@@ -10,7 +10,13 @@ pub(crate) mod hold_gate_scalars;
 pub mod home_binding;
 pub mod pm_mcp;
 pub mod pm_runtime;
+pub(crate) mod pm_work;
+pub mod pm_work_plan;
+pub(crate) mod pm_work_tools;
+pub(crate) mod pm_work_view;
+pub(crate) mod pm_workflow;
 pub mod role_wake;
+pub mod run_start;
 pub mod scope_runtime;
 pub mod transport;
 

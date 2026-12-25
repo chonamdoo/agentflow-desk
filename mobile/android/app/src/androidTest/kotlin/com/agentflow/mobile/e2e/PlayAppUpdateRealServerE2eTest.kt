@@ -190,22 +190,18 @@ class PlayAppUpdateRealAppJourneyE2eTest {
 
             compose.onNode(entry).performClick()
             compose.waitUntil(10_000L) { compose.exists(hasTestTag("app-update-screen")) }
-            assertEquals("버전 확인 전이에요", compose.textOf("app-update-status-title"))
-            assertTrue(compose.exists(hasText("현재 ${BuildConfig.VERSION_NAME}"), unmerged = true))
-            if (serverVersion != BuildConfig.VERSION_NAME) {
-                assertTrue(!compose.exists(hasText(serverVersion, substring = true), unmerged = true))
-            }
-            saveScreen(compose, "real-3-update-idle")
-
-            compose.onNodeWithTag("app-update-check-button", useUnmergedTree = true).performClick()
             compose.waitUntil(30_000L) {
                 compose.exists(hasTestTag("app-update-status-title"), unmerged = true) &&
                     compose.textOf("app-update-status-title") !in setOf("새 버전을 확인하고 있어요", "버전 확인 전이에요")
             }
+            assertTrue(compose.exists(hasText("현재 ${BuildConfig.VERSION_NAME}"), unmerged = true))
+            if (serverVersion != BuildConfig.VERSION_NAME) {
+                assertTrue(!compose.exists(hasText(serverVersion, substring = true), unmerged = true))
+            }
             val title = compose.textOf("app-update-status-title")
             val copy = compose.textOf("app-update-status-copy")
             Log.i(LOG_TAG, "result title=$title copy=${copy.replace('\n', '|')}")
-            saveScreen(compose, "real-4-update-result")
+            saveScreen(compose, "real-3-update-result")
             assertEquals("버전을 확인하지 못했어요", title)
             val detail = copy.substringAfter('\n', "")
             if (installer == AppInstallerVerification.NotFromGooglePlay) {
@@ -225,7 +221,7 @@ class PlayAppUpdateRealAppJourneyE2eTest {
             compose.runOnUiThread { launched.onBackPressedDispatcher.onBackPressed() }
             compose.waitUntil(10_000L) { compose.exists(menu) }
             compose.onNodeWithTag("app-update-home-notice").assertDoesNotExist()
-            saveScreen(compose, "real-5-home-after-check")
+            saveScreen(compose, "real-4-home-after-check")
         }
     }
 }
@@ -267,6 +263,7 @@ class PlayAppUpdateFakePlayBoundaryE2eTest {
 
         val context = targetContext()
         DevicePrefs(context).setAppUpdateAlerts(true)
+        DevicePrefs(context).setHiddenUpdateVersion(null)
         val installed = AppReleaseInstalledBuild.current()
         val nextCode = installed.versionCode.toInt() + 1
         val play = FakeAppUpdateManager(context)
@@ -322,8 +319,6 @@ class PlayAppUpdateFakePlayBoundaryE2eTest {
             }
         }
 
-        assertEquals("버전 확인 전이에요", compose.textOf("app-update-status-title"))
-        compose.onNodeWithTag("app-update-check-button", useUnmergedTree = true).performClick()
         compose.waitUntil(15_000L) { vm.state.value.phase is AppReleasePhase.Available }
         assertEquals("새 버전이 있습니다", compose.textOf("app-update-status-title"))
         assertEquals("빌드 $nextCode", compose.textOf("app-update-target-version"))

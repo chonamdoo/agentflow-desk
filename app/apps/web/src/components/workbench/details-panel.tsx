@@ -1,10 +1,4 @@
-import {
-  type ForkOrigin,
-  isSideChatSession,
-  type Session,
-  type SessionChecks,
-  type StartedBy,
-} from "@codeden/contracts";
+import type { ForkOrigin, Session, SessionChecks, StartedBy } from "@codeden/contracts";
 import { Link } from "@tanstack/react-router";
 import { Brain, ChevronDown, MessageSquareText } from "lucide-react";
 import type { ReactNode } from "react";
@@ -14,9 +8,12 @@ import { ContextWindow } from "@/components/composer/context-window";
 import { AutonomyBadge } from "@/components/thread/autonomy";
 import { AuthoritySummary } from "@/components/ui/design-system";
 import { Switch } from "@/components/ui/switch";
+import { useCapNote, useOwnerCap } from "@/lib/autonomy-cap";
+import { shownAutonomy } from "@/lib/fork-origin";
 import { ago, duration } from "@/lib/format";
 import { type MessageKey, useI18n } from "@/lib/i18n";
-import { useSession, useSnapshotData } from "@/lib/queries";
+import { useSession } from "@/lib/queries";
+import { useSideChats } from "@/lib/side-chat";
 import { useLayoutStore } from "@/stores/layout";
 import { useVoiceStore } from "@/stores/voice";
 import { LoadedConfig } from "./loaded-config";
@@ -150,20 +147,10 @@ function ForkedFromRow({ origin }: { origin: ForkOrigin }) {
 export function DetailsPanel({ session }: { session: Session }) {
   const { t, lang } = useI18n();
   const muted = useVoiceStore((s) => Boolean(s.muted[session.id]));
+  const lowered = useCapNote(useOwnerCap())(shownAutonomy(session));
   const setMuted = useVoiceStore((s) => s.setMuted);
   const openSideChat = useLayoutStore((s) => s.openSideChat);
-  const sideChats = useSnapshotData(
-    (s) =>
-      s.sessions
-        .filter(
-          (candidate) =>
-            isSideChatSession(candidate) &&
-            candidate.forkedFrom?.sessionId === session.id &&
-            !candidate.archivedAt,
-        )
-        .sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
-    [],
-  );
+  const sideChats = useSideChats(session.id);
   const statusText = t(`details.status.${session.status}`);
 
   return (
@@ -187,7 +174,7 @@ export function DetailsPanel({ session }: { session: Session }) {
           {
             key: "autonomy",
             label: t("details.field.autonomy"),
-            value: <AutonomyBadge level={session.autonomy} />,
+            value: <AutonomyBadge level={shownAutonomy(session)} />,
           },
           ...(session.checks && session.checks.commands.length > 0
             ? [
@@ -239,7 +226,8 @@ export function DetailsPanel({ session }: { session: Session }) {
           </span>
         </Row>
         <Row label={t("details.field.autonomy")}>
-          <AutonomyBadge level={session.autonomy} />
+          <AutonomyBadge level={shownAutonomy(session)} />
+          {lowered && <span className="block text-2xs text-muted-foreground">{lowered}</span>}
         </Row>
         {session.checks && session.checks.commands.length > 0 && (
           <ChecksRow checks={session.checks} />
@@ -300,7 +288,9 @@ export function DetailsPanel({ session }: { session: Session }) {
                   className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[13px] transition-colors hover:bg-[var(--s2,var(--accent))]"
                 >
                   <StatusDot status={sc.status} />
-                  <span className="min-w-0 flex-1 truncate">{sc.title ?? sc.purpose}</span>
+                  <span className="min-w-0 flex-1 truncate">
+                    {sc.title === "Side chat" ? t("sideChat.ask") : (sc.title ?? sc.purpose)}
+                  </span>
                   <span className="shrink-0 text-3xs text-muted-foreground">
                     {ago(sc.updatedAt, lang)}
                   </span>

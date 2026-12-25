@@ -29,12 +29,24 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 const REAPER_INTERVAL: Duration = Duration::from_secs(60);
 
 type SessionHandle = Arc<Mutex<Option<Session>>>;
+pub(crate) type AllowedProjects<'a> = Option<&'a [String]>;
+
+struct SessionEntry {
+    project_id: String,
+    handle: SessionHandle,
+}
+
+impl SessionEntry {
+    fn is_visible(&self, allowed: AllowedProjects<'_>) -> bool {
+        allowed.is_none_or(|ids| ids.contains(&self.project_id))
+    }
+}
 pub(crate) type QaResult<T> = Result<T, QaError>;
 
 pub(crate) struct QaBrowserManager {
     profiles: PathBuf,
     browser: RwLock<Option<PathBuf>>,
-    sessions: Mutex<BTreeMap<Uuid, SessionHandle>>,
+    sessions: Mutex<BTreeMap<Uuid, SessionEntry>>,
     mobile_baselines: Mutex<mobile::BaselineStore>,
     protected_ports: Arc<std::sync::RwLock<BTreeSet<u16>>>,
     lifecycle: RwLock<()>,
@@ -72,8 +84,15 @@ impl QaBrowserManager {
         *self.browser.write().await = Some(binary);
     }
 
-    async fn list(&self) -> Value {
-        let handles: Vec<_> = self.sessions.lock().await.values().cloned().collect();
+    async fn list(&self, allowed: AllowedProjects<'_>) -> Value {
+        let handles: Vec<_> = self
+            .sessions
+            .lock()
+            .await
+            .values()
+            .filter(|entry| entry.is_visible(allowed))
+            .map(|entry| Arc::clone(&entry.handle))
+            .collect();
         let mut summaries = Vec::with_capacity(handles.len());
         for handle in handles {
             if let Some(session) = handle.lock().await.as_ref() {
@@ -84,14 +103,24 @@ impl QaBrowserManager {
         json!({"browserAvailable": browser.is_some(), "browserPath": *browser, "sessions": summaries})
     }
 
-    async fn create(self: &Arc<Self>, viewport: Viewport, url: Option<Url>) -> QaResult<Value> {
+    async fn create(
+        self: &Arc<Self>,
+        viewport: Viewport,
+        url: Option<Url>,
+        project_id: String,
+    ) -> QaResult<Value> {
         let manager = Arc::clone(self);
-        tokio::spawn(async move { manager.create_session(viewport, url).await })
+        tokio::spawn(async move { manager.create_session(viewport, url, project_id).await })
             .await
             .map_err(|_| QaError::browser("Browser session task failed"))?
     }
 
-    async fn create_session(&self, viewport: Viewport, url: Option<Url>) -> QaResult<Value> {
+    async fn create_session(
+        &self,
+        viewport: Viewport,
+        url: Option<Url>,
+        project_id: String,
+    ) -> QaResult<Value> {
         let _lifecycle = self.lifecycle.read().await;
         if *self.shutdown.borrow() {
             return Err(QaError::shutting_down());
@@ -115,33 +144,43 @@ impl QaBrowserManager {
             return Err(QaError::shutting_down());
         }
         let summary = session.summary().await;
-        self.sessions
-            .lock()
-            .await
-            .insert(id, Arc::new(Mutex::new(Some(session))));
+        self.sessions.lock().await.insert(
+            id,
+            SessionEntry {
+                project_id,
+                handle: Arc::new(Mutex::new(Some(session))),
+            },
+        );
         Ok(summary)
     }
 
-    async fn get(&self, id: Uuid) -> QaResult<SessionHandle> {
+    async fn get(&self, id: Uuid, allowed: AllowedProjects<'_>) -> QaResult<SessionHandle> {
         self.sessions
             .lock()
             .await
             .get(&id)
-            .cloned()
+            .filter(|entry| entry.is_visible(allowed))
+            .map(|entry| Arc::clone(&entry.handle))
             .ok_or_else(QaError::not_found)
     }
 
-    async fn close(self: &Arc<Self>, id: Uuid) -> QaResult<()> {
+    async fn close(self: &Arc<Self>, id: Uuid, allowed: AllowedProjects<'_>) -> QaResult<()> {
+        self.get(id, allowed).await?;
         let manager = Arc::clone(self);
         tokio::spawn(async move {
             let _lifecycle = manager.lifecycle.read().await;
-            let handle = manager
+            let entry = manager
                 .sessions
                 .lock()
                 .await
                 .remove(&id)
                 .ok_or_else(QaError::not_found)?;
-            let session = handle.lock().await.take().ok_or_else(QaError::not_found)?;
+            let session = entry
+                .handle
+                .lock()
+                .await
+                .take()
+                .ok_or_else(QaError::not_found)?;
             session.close().await
         })
         .await
@@ -168,8 +207,8 @@ impl QaBrowserManager {
     async fn reap_idle(&self) {
         let _lifecycle = self.lifecycle.read().await;
         let mut expired = Vec::new();
-        self.sessions.lock().await.retain(|_, handle| {
-            let Ok(mut guard) = handle.try_lock() else {
+        self.sessions.lock().await.retain(|_, entry| {
+            let Ok(mut guard) = entry.handle.try_lock() else {
                 return true;
             };
             let Some(session) = guard.as_ref() else {
@@ -188,8 +227,8 @@ impl QaBrowserManager {
         let _lifecycle = self.lifecycle.write().await;
         self.mobile_baselines.lock().await.clear();
         let handles = std::mem::take(&mut *self.sessions.lock().await);
-        futures_util::future::join_all(handles.into_values().map(|handle| async move {
-            let session = handle.lock().await.take();
+        futures_util::future::join_all(handles.into_values().map(|entry| async move {
+            let session = entry.handle.lock().await.take();
             if let Some(session) = session {
                 let _ = session.close().await;
             }
@@ -256,6 +295,14 @@ impl QaError {
             StatusCode::NOT_FOUND,
             "qa_session_not_found",
             "Browser session does not exist",
+        )
+    }
+
+    fn project_not_found(project_id: &str) -> Self {
+        Self::new(
+            StatusCode::NOT_FOUND,
+            "project_not_found",
+            format!("No project {project_id}"),
         )
     }
 

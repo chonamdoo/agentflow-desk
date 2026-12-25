@@ -94,8 +94,7 @@ function parseSingleBotCallEvent(
   }
   const modeLabel = mapBotCallModeLabel(obj.mode);
   const peer =
-    readStringField(obj, ["peerBotName", "peer_bot_name", "targetName", "senderName"]) ||
-    "다른 봇";
+    readStringField(obj, ["peerBotName", "peer_bot_name", "targetName", "senderName"]) || "다른 봇";
   const promptPreview = readStringField(obj, ["promptPreview", "prompt_preview", "preview"]);
   const replyPreview = readStringField(obj, ["replyPreview", "reply_preview"]);
   const id = `${kind}-${index}-${peer}`;
@@ -321,30 +320,32 @@ export interface MentionHighlightedTextProps {
   readonly className?: string;
 }
 
-export function MentionHighlightedText({
-  text,
-  botNames,
-  className,
-}: MentionHighlightedTextProps) {
+export function MentionHighlightedText({ text, botNames, className }: MentionHighlightedTextProps) {
   const parts = splitMentionParts(text, botNames);
   const hasMention = parts.some((p) => p.kind === "mention");
   if (!hasMention) {
     return <span className={className}>{text}</span>;
   }
+  let end = 0;
+  const placed = parts.map((part) => {
+    const start = end;
+    end += part.value.length;
+    return { ...part, start };
+  });
 
   return (
     <span className={cn("whitespace-pre-wrap", className)}>
-      {parts.map((part, idx) =>
+      {placed.map((part) =>
         part.kind === "mention" ? (
           <span
-            key={`${idx}-${part.value}`}
+            key={part.start}
             data-testid="mention-pill"
             className="mx-0.5 inline-flex items-center rounded-full border border-[color-mix(in_oklch,var(--ember,var(--primary))_38%,transparent)] bg-[color-mix(in_oklch,var(--ember,var(--primary))_14%,transparent)] px-2 py-0.5 text-[12px] font-semibold text-[var(--ember,var(--primary))]"
           >
             {part.value}
           </span>
         ) : (
-          <Fragment key={`${idx}-text`}>{part.value}</Fragment>
+          <Fragment key={part.start}>{part.value}</Fragment>
         ),
       )}
     </span>

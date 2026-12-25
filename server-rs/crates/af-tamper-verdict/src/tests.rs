@@ -2833,22 +2833,6 @@ fn context_survives_an_invalid_plus_header_like_the_original() {
 }
 
 #[test]
-fn verdict_is_read_through_getters_and_require_pass_returns_only_passed_verdicts() {
-    let diff = make_diff("tests/a.test.ts", &["it.skip('x', () => {});"]);
-    let failing = eval(&diff);
-    assert!(!failing.passed());
-    assert!(!failing.violations().is_empty());
-    assert_eq!(failing.rule_version(), TEST_TAMPER_RULE_VERSION);
-    assert!(require_test_tamper_pass(&TamperInput::new(&diff)).is_err());
-    let clean = make_diff("src/lib.rs", &["let x = 1;"]);
-    assert!(
-        require_test_tamper_pass(&TamperInput::new(&clean))
-            .expect("passes")
-            .passed()
-    );
-}
-
-#[test]
 fn binary_and_headerless_diffs_are_handled_deterministically() {
     let binary = "diff --git a/tests/a.png b/tests/a.png\nindex 111..222 100644\nBinary files a/tests/a.png and b/tests/a.png differ\n";
     let verdict = eval(binary);

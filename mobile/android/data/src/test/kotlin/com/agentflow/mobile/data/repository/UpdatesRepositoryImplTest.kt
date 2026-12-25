@@ -4,10 +4,10 @@ import com.agentflow.mobile.core.model.CapabilityAvailability
 import com.agentflow.mobile.core.model.CapabilityDecision
 import com.agentflow.mobile.core.model.CliInstallState
 import com.agentflow.mobile.core.model.CliPostUpdateCheckStatus
-import com.agentflow.mobile.core.model.CliProviderId
 import com.agentflow.mobile.core.model.CliUpdateCheckStatus
 import com.agentflow.mobile.core.model.CliUpdateOutcome
 import com.agentflow.mobile.core.model.HostProfile
+import com.agentflow.mobile.core.model.ProviderId
 import com.agentflow.mobile.core.model.RemoteUpdateAccess
 import com.agentflow.mobile.core.model.TailscaleTransportKind
 import com.agentflow.mobile.core.model.UpdateActionException
@@ -62,6 +62,7 @@ class UpdatesRepositoryImplTest {
     ): SnapshotResponseDto = SnapshotResponseDto(
         serverVersion = "0.7.14",
         hostMode = hostMode,
+        providers = testProviderDescriptors,
         capabilities = CapabilitiesSnapshotDto(
             schema = schema,
             items = mapOf(
@@ -180,7 +181,7 @@ class UpdatesRepositoryImplTest {
         assertEquals(3, overview.providerCliTools.size)
         assertEquals(1, overview.systemCliTools.size)
 
-        val claude = overview.providerCliTools.first { it.provider == CliProviderId.CLAUDE }
+        val claude = overview.providerCliTools.first { it.provider == ProviderId("claude") }
         assertEquals(CliInstallState.READY, claude.installState)
         assertTrue(claude.isCurrentlyRunnable)
         assertEquals("1.0.21", claude.currentVersion)
@@ -191,7 +192,7 @@ class UpdatesRepositoryImplTest {
         assertNull(claude.probeHttpStatus)
         assertNull(claude.probeError)
 
-        val codex = overview.providerCliTools.first { it.provider == CliProviderId.CODEX }
+        val codex = overview.providerCliTools.first { it.provider == ProviderId("codex") }
         assertEquals(CliInstallState.BROKEN, codex.installState)
         assertFalse(codex.isCurrentlyRunnable)
         assertTrue(codex.isConfirmedUnrunnable)
@@ -200,7 +201,7 @@ class UpdatesRepositoryImplTest {
         assertEquals(1, codex.brokenExecutables.size)
         assertEquals("dangling_link", codex.brokenExecutables.first().code)
 
-        val agy = overview.providerCliTools.first { it.provider == CliProviderId.AGY }
+        val agy = overview.providerCliTools.first { it.provider == ProviderId("agy") }
         assertEquals(CliInstallState.MISSING, agy.installState)
         assertFalse(agy.isCurrentlyRunnable)
         assertTrue(agy.isConfirmedUnrunnable)
@@ -305,7 +306,8 @@ class UpdatesRepositoryImplTest {
         }
 
         val claude = UpdatesMapper.mapProviderCliTool(
-            provider = CliProviderId.CLAUDE,
+            provider = ProviderId("claude"),
+            providerName = "Claude",
             scope = "desktop:owner",
             cliUpdateCapability = CapabilityDecision(CapabilityAvailability.AVAILABLE),
             setupCheck = SetupCheckDto(id = "claude", label = "Claude CLI", state = "ok", installed = true, version = "1.0.21"),
@@ -336,7 +338,8 @@ class UpdatesRepositoryImplTest {
         assertNull(claude.preservedVersionAfterFailure)
 
         val codex = UpdatesMapper.mapProviderCliTool(
-            provider = CliProviderId.CODEX,
+            provider = ProviderId("codex"),
+            providerName = "Codex",
             scope = "desktop:owner",
             cliUpdateCapability = CapabilityDecision(CapabilityAvailability.AVAILABLE),
             setupCheck = SetupCheckDto(id = "codex", label = "Codex CLI", state = "ok", installed = true, version = "0.42.0"),
@@ -364,7 +367,8 @@ class UpdatesRepositoryImplTest {
         assertNull(codex.preservedVersionAfterFailure)
 
         val agy = UpdatesMapper.mapProviderCliTool(
-            provider = CliProviderId.AGY,
+            provider = ProviderId("agy"),
+            providerName = "Antigravity",
             scope = "desktop:owner",
             cliUpdateCapability = CapabilityDecision(CapabilityAvailability.AVAILABLE),
             setupCheck = SetupCheckDto(id = "agy", label = "Antigravity CLI", state = "ok", installed = true, version = "0.9.0"),
@@ -451,11 +455,11 @@ class UpdatesRepositoryImplTest {
 
         val readOnlyOverview = UpdatesRepositoryImpl(hostRepo("mobile:readonly"), api).loadOverview(refresh = true).getOrThrow()
         assertNull(seenUpdatesRefreshParam)
-        val roClaude = readOnlyOverview.providerCliTools.first { it.provider == CliProviderId.CLAUDE }
+        val roClaude = readOnlyOverview.providerCliTools.first { it.provider == ProviderId("claude") }
         assertEquals(RemoteUpdateAccess.READ_ONLY_BLOCKED, roClaude.remoteUpdateAccess)
         assertEquals(CliUpdateCheckStatus.CHECK_ON_HOST, roClaude.checkStatus)
         assertNull(roClaude.probeError)
-        val roCodex = readOnlyOverview.providerCliTools.first { it.provider == CliProviderId.CODEX }
+        val roCodex = readOnlyOverview.providerCliTools.first { it.provider == ProviderId("codex") }
         assertEquals(RemoteUpdateAccess.READ_ONLY_BLOCKED, roCodex.remoteUpdateAccess)
         assertNull(roCodex.probeHttpStatus)
 
@@ -604,7 +608,7 @@ class UpdatesRepositoryImplTest {
         val r1 = repo.installServerUpdate()
         val r2 = repo.restartServerUpdate()
         val r3 = repo.rollbackServerUpdate()
-        val r4 = repo.triggerProviderCliUpdate(CliProviderId.CLAUDE)
+        val r4 = repo.triggerProviderCliUpdate(ProviderId("claude"))
 
         assertEquals(0, mutationCalls)
         listOf(r1, r2, r3, r4).forEach { result ->
@@ -681,13 +685,14 @@ class UpdatesRepositoryImplTest {
         val overview = repo.loadOverview(refresh = false).getOrThrow()
         assertEquals("0.7.14", overview.serverUpdate?.preservedVersionAfterFailure)
 
-        val triggerBlocked = repo.triggerProviderCliUpdate(CliProviderId.CLAUDE).exceptionOrNull() as? UpdateActionException
+        val triggerBlocked = repo.triggerProviderCliUpdate(ProviderId("claude")).exceptionOrNull() as? UpdateActionException
         assertEquals(UpdateActionFailureKind.FORBIDDEN_MOBILE_SCOPE, triggerBlocked?.kind)
         assertEquals(403, triggerBlocked?.httpStatus)
         assertEquals(0, triggerCall)
 
         val mappedClaude = UpdatesMapper.mapProviderCliTool(
-            provider = CliProviderId.CLAUDE,
+            provider = ProviderId("claude"),
+            providerName = "Claude",
             scope = "desktop:owner",
             cliUpdateCapability = CapabilityDecision(CapabilityAvailability.AVAILABLE),
             setupCheck = SetupCheckDto(id = "claude", label = "Claude CLI", state = "ok", installed = true, version = "1.0.21"),
@@ -853,7 +858,7 @@ class UpdatesRepositoryImplTest {
 
         val overview = UpdatesRepositoryImpl(hostRepo("mobile:standard"), api).loadOverview(refresh = false).getOrThrow()
 
-        val claude = overview.providerCliTools.first { it.provider == CliProviderId.CLAUDE }
+        val claude = overview.providerCliTools.first { it.provider == ProviderId("claude") }
         assertEquals(CliInstallState.WARNING, claude.installState)
         assertTrue(claude.installed)
         assertTrue(claude.isCurrentlyRunnable)
@@ -866,7 +871,7 @@ class UpdatesRepositoryImplTest {
         assertNull(claude.lastHealthyCache)
         assertEquals(RemoteUpdateAccess.MOBILE_POLICY_BLOCKED, claude.remoteUpdateAccess)
 
-        val codex = overview.providerCliTools.first { it.provider == CliProviderId.CODEX }
+        val codex = overview.providerCliTools.first { it.provider == ProviderId("codex") }
         assertEquals(CliInstallState.MISSING, codex.installState)
         assertFalse(codex.installed)
         assertTrue(codex.isConfirmedUnrunnable)
@@ -875,7 +880,7 @@ class UpdatesRepositoryImplTest {
         assertNull(codex.probeHttpStatus)
         assertEquals(RemoteUpdateAccess.MOBILE_POLICY_BLOCKED, codex.remoteUpdateAccess)
 
-        val agy = overview.providerCliTools.first { it.provider == CliProviderId.AGY }
+        val agy = overview.providerCliTools.first { it.provider == ProviderId("agy") }
         assertEquals(CliInstallState.BROKEN, agy.installState)
         assertFalse(agy.installed)
         assertTrue(agy.isConfirmedUnrunnable)
@@ -891,7 +896,8 @@ class UpdatesRepositoryImplTest {
         assertEquals("GitHub CLI 로그인이 필요합니다", gh.message)
 
         val conflictTool = UpdatesMapper.mapProviderCliTool(
-            provider = CliProviderId.CLAUDE,
+            provider = ProviderId("claude"),
+            providerName = "Claude",
             scope = "desktop:owner",
             cliUpdateCapability = CapabilityDecision(CapabilityAvailability.AVAILABLE),
             setupCheck = SetupCheckDto(
@@ -916,7 +922,8 @@ class UpdatesRepositoryImplTest {
     @Test
     fun mapsExtendedReadOnlyCliUpdateStatusWithRedactedMobileNulls() {
         val mapped = UpdatesMapper.mapProviderCliTool(
-            provider = CliProviderId.CODEX,
+            provider = ProviderId("codex"),
+            providerName = "Codex",
             scope = "mobile:standard",
             cliUpdateCapability = CapabilityDecision(CapabilityAvailability.AVAILABLE),
             setupCheck = null,
@@ -1035,14 +1042,14 @@ class UpdatesRepositoryImplTest {
         val overview = repo.loadOverview(refresh = false).getOrThrow()
 
         assertEquals(0, providerUpdateCalls)
-        val codex = overview.providerCliTools.first { it.provider == CliProviderId.CODEX }
+        val codex = overview.providerCliTools.first { it.provider == ProviderId("codex") }
         assertEquals("0.179.0", codex.currentVersion)
         assertEquals("0.180.0", codex.latestVersion)
         assertEquals(CliUpdateCheckStatus.UPDATE_AVAILABLE, codex.checkStatus)
         assertEquals(RemoteUpdateAccess.MOBILE_POLICY_BLOCKED, codex.remoteUpdateAccess)
         assertNull(codex.executablePath)
 
-        val triggerRes = repo.triggerProviderCliUpdate(CliProviderId.CODEX)
+        val triggerRes = repo.triggerProviderCliUpdate(ProviderId("codex"))
         assertTrue(triggerRes.isFailure)
         val triggerErr = triggerRes.exceptionOrNull() as? UpdateActionException
         assertEquals(UpdateActionFailureKind.FORBIDDEN_MOBILE_SCOPE, triggerErr?.kind)
@@ -1088,12 +1095,12 @@ class UpdatesRepositoryImplTest {
         }
 
         val overview = UpdatesRepositoryImpl(hostRepo("mobile:standard"), api).loadOverview(refresh = false).getOrThrow()
-        val claude = overview.providerCliTools.first { it.provider == CliProviderId.CLAUDE }
+        val claude = overview.providerCliTools.first { it.provider == ProviderId("claude") }
         assertEquals(CliUpdateCheckStatus.UNAVAILABLE, claude.checkStatus)
-        val codex = overview.providerCliTools.first { it.provider == CliProviderId.CODEX }
+        val codex = overview.providerCliTools.first { it.provider == ProviderId("codex") }
         assertEquals(CliUpdateCheckStatus.CHECK_ON_HOST, codex.checkStatus)
         assertEquals("컴퓨터에서 확인", codex.checkStatus.labelKo)
-        val agy = overview.providerCliTools.first { it.provider == CliProviderId.AGY }
+        val agy = overview.providerCliTools.first { it.provider == ProviderId("agy") }
         assertEquals(CliUpdateCheckStatus.CHECK_ON_HOST, agy.checkStatus)
     }
 }
