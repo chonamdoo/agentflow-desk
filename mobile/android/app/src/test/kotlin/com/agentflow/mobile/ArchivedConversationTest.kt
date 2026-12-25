@@ -1,9 +1,7 @@
 package com.agentflow.mobile
 
-import androidx.compose.ui.semantics.SemanticsActions
-import androidx.compose.ui.test.assertIsDisplayed
-import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isSelectable
 import androidx.compose.ui.test.junit4.v2.createEmptyComposeRule
@@ -13,7 +11,6 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
-import androidx.compose.ui.test.performSemanticsAction
 import androidx.test.core.app.ActivityScenario
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.MobileScope
@@ -41,8 +38,10 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
 
 @RunWith(RobolectricTestRunner::class)
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
 @Config(sdk = [34], qualifiers = "w360dp-h1400dp-xhdpi")
 class ArchivedConversationTest {
     @get:Rule
@@ -157,11 +156,7 @@ class ArchivedConversationTest {
 
     private fun showArchiveOf(project: String) {
         awaitShown("project-$project", true)
-        composeRule.onNodeWithTag("project-$project")
-            .assertIsDisplayed()
-            .assertIsEnabled()
-            .performSemanticsAction(SemanticsActions.OnClick)
-        awaitShown("project-manage-toggle", true)
+        composeRule.onNodeWithTag("project-$project").performClick()
         composeRule.onNodeWithTag("project-manage-toggle").performScrollTo().performClick()
         composeRule.onNodeWithText("보관함").performScrollTo().performClick()
     }
@@ -236,6 +231,7 @@ class ArchivedConversationTest {
         listProviders = true
         openArchive(first = "s-claude")
         providers.forEach { provider ->
+            awaitShown("archived-open-s-$provider", true)
             composeRule.onNodeWithTag("archived-open-s-$provider").performScrollTo().performClick()
             awaitText("$provider 답이에요.")
             composeRule.onNodeWithText("보관한 대화라 읽기만 할 수 있어요. 이어서 쓰려면 보관을 해제하세요.").assertIsDisplayed()

@@ -59,9 +59,11 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
 import org.robolectric.shadows.ShadowTextToSpeech
 
 @RunWith(RobolectricTestRunner::class)
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
 @Config(sdk = [34], qualifiers = "w360dp-h1400dp-xhdpi")
 class ChatStartShellTest {
     @get:Rule
@@ -356,10 +358,7 @@ class ChatStartShellTest {
         sendFromANewConversationAndHoldTheAnswer()
         tab("프로젝트")
         composeRule.waitForIdle()
-        composeRule.onNodeWithTag("project-p-alpha")
-            .assertIsDisplayed()
-            .assertIsEnabled()
-            .performSemanticsAction(SemanticsActions.OnClick)
+        composeRule.onNodeWithTag("project-p-alpha").performClick()
         composeRule.waitForIdle()
         composeRule.onNodeWithText("담당 PM에게 요청").performScrollTo().assertIsNotEnabled()
         composeRule.onNodeWithText(WAITS_FOR_SEND).performScrollTo().assertIsDisplayed()
@@ -372,15 +371,13 @@ class ChatStartShellTest {
     }
 
     @Test
+    @Config(qualifiers = "w320dp-h900dp-xhdpi")
     fun theNewTaskWindowNamesTheAiThatStartsIt() {
         launch(LastChat("p-beta", "s-beta"))
         awaitChat("Beta", "Beta 최신 대화")
         tab("프로젝트")
         composeRule.waitForIdle()
-        composeRule.onNodeWithTag("project-p-alpha")
-            .assertIsDisplayed()
-            .assertIsEnabled()
-            .performSemanticsAction(SemanticsActions.OnClick)
+        composeRule.onNodeWithTag("project-p-alpha").performClick()
         composeRule.waitForIdle()
         composeRule.onNodeWithText("새 작업").performScrollTo().performClick()
         composeRule.waitForIdle()
