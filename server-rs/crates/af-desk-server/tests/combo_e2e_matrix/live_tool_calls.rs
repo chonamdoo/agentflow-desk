@@ -637,7 +637,8 @@ async fn a_secret_split_in_two_pieces_reaches_nobody_and_the_text_around_it_stay
 async fn a_secret_the_server_knows_reaches_nobody_even_when_it_looks_like_a_word() {
     let secret = "violetharborlanternbreeze";
     let stored = json!({ "botToken": secret }).to_string();
-    assert_a_split_secret_reaches_nobody("known", secret, Some(&stored)).await;
+    assert_a_split_secret_reaches_nobody("known", secret, Some(&stored), &SupportedProvider::ALL)
+        .await;
 }
 
 #[tokio::test]

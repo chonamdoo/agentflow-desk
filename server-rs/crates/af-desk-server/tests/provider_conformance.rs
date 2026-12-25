@@ -18,13 +18,13 @@ use af_desk_server::agent_instructions::{
 use af_desk_server::agy_acp::permission_outcome_for_policy;
 use af_desk_server::config::{Config, HostMode};
 use af_desk_server::providers::{
-    AccountRuntimeEnv, BotRouting, EffectiveInstructions, IsolationScope, LoginVerification,
-    ResolvedPermission, SessionWorkItemsMcpAttachment, SupportedProvider, TurnInstructions,
-    TurnOutput, TurnRequest, TurnTransport, all_provider_dtos,
+    AccountRuntimeEnv, EffectiveInstructions, IsolationScope, ResolvedPermission,
+    SessionWorkItemsMcpAttachment, SupportedProvider, TurnInstructions, TurnOutput, TurnRequest,
+    TurnTransport, all_provider_dtos,
 };
 use af_desk_server::server::{RunningServer, spawn_server_with_isolated_discovery};
 use af_desk_server::session_runner::{ToolProfile, TurnPermissionPolicy};
-use af_desk_server::setup_status::{SetupProbeEnv, login_command_spec};
+use af_desk_server::setup_status::SetupProbeEnv;
 use http::{Method, Request, StatusCode};
 use http_body_util::{BodyExt, Full};
 use hyper_util::rt::TokioIo;

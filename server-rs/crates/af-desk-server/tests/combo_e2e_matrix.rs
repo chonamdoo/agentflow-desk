@@ -76,33 +76,6 @@ mod live_todo_list;
 #[path = "combo_e2e_matrix/live_tool_calls.rs"]
 mod live_tool_calls;
 
-fn assert_domain_coverage<const K: usize>(
-    domain: &str,
-    sizes: [usize; K],
-    rows: &[[usize; K]],
-    expected_rows: usize,
-    expected_pairs: usize,
-) -> usize {
-    assert_eq!(rows.len(), expected_rows, "{domain} row count");
-    let report = check_pairwise_coverage(sizes, rows);
-    assert_eq!(report.expected_pairs, expected_pairs);
-    assert!(report.is_complete(), "{domain} incomplete: {report:?}");
-    report.covered_pairs
-}
-
-fn assert_row_removal_breaks<const K: usize>(domain: &str, sizes: [usize; K], rows: &[[usize; K]]) {
-    for i in 0..rows.len() {
-        let mut reduced = Vec::with_capacity(rows.len() - 1);
-        reduced.extend_from_slice(&rows[..i]);
-        reduced.extend_from_slice(&rows[(i + 1)..]);
-        let report = check_pairwise_coverage(sizes, &reduced);
-        assert!(
-            !report.is_complete() && report.missing_pairs >= 1,
-            "{domain} row {i} removal must drop coverage: {report:?}"
-        );
-    }
-}
-
 #[tokio::test]
 async fn harness_rejects_unstubbed_binary() {
     assert!(

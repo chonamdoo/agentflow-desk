@@ -3,7 +3,7 @@ use std::fs;
 use serde_json::{Value, json};
 
 use crate::support::{
-    CHANNEL, HttpServer, Rpc, StdioServer, TestDir, activate, base64_decode, digest_of, native_uri,
+    HttpServer, Rpc, StdioServer, TestDir, activate, base64_decode, digest_of, native_uri,
     overwrite, publish, replace_with_binary, skill_md,
 };
 
