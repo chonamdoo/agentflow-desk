@@ -19,10 +19,10 @@ import {
   type ExternalConnectorKind,
   type ExternalConnectorState,
   type ExternalConnectorStatus,
-  fetchUnifiedConnectors,
   MESSENGER_PROVIDER_LABELS,
 } from "@/components/channels/channels-api";
 import { ConnectWizardModal } from "@/components/channels/connect-wizard-modal";
+import { unifiedConnectorsQuery } from "@/components/channels/unified-connectors";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { useClient } from "@/lib/api";
@@ -211,10 +211,7 @@ export function McpMarketplaceView({
     queryFn: () => client.mcpMarketplace.installs(),
   });
 
-  const connectorsQuery = useQuery({
-    queryKey: ["unified-connectors"],
-    queryFn: () => fetchUnifiedConnectors().catch(() => null),
-  });
+  const connectorsQuery = useQuery(unifiedConnectorsQuery);
 
   const refreshAll = async () => {
     await Promise.all([catalogQuery.refetch(), installsQuery.refetch(), connectorsQuery.refetch()]);

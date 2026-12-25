@@ -12,7 +12,7 @@ import {
   type WorkBoardSnapshot,
   type WorkBoardStreamMessage,
 } from "@codeden/contracts";
-import { QueryClient, QueryClientContext, useQueries } from "@tanstack/react-query";
+import { QueryClient, QueryClientContext, useQueries, useQuery } from "@tanstack/react-query";
 import { useRouter } from "@tanstack/react-router";
 import { ChevronDown, Square, X } from "lucide-react";
 import {
@@ -92,7 +92,7 @@ import {
   toWireMaterialRef,
 } from "@/lib/project-materials";
 import { useOptionalSnapshotData } from "@/lib/queries";
-import { onBotEvent, onChannelEvent, onLiveEvent } from "@/lib/realtime";
+import { onBotEvent, onLiveEvent } from "@/lib/realtime";
 import { isViewOnlyReason, VIEW_ONLY_CHANGE_REASON, VIEW_ONLY_SEND_REASON } from "@/lib/view-only";
 import { useBotConversationSendStore, useBotSendPending } from "@/stores/bot-conversation-send";
 import {
@@ -109,7 +109,7 @@ import { draftsLocked, useConnectionStore } from "@/stores/connection";
 import { useNewSessionStore } from "@/stores/new-session";
 import { type BotPinnedSkillsState, fetchBotPinnedSkills } from "../agents/skill-sync-api";
 import { BotConnectorBindings } from "../channels/bot-connector-bindings";
-import { type ExternalConnectorStatus, fetchUnifiedConnectors } from "../channels/channels-api";
+import { unifiedConnectorsQuery } from "../channels/unified-connectors";
 import {
   AttachmentStrip,
   filesToAttachments,
@@ -1501,7 +1501,6 @@ export function BotWorkspace({
     readonly kind: "status" | "skills";
     readonly botId: string;
   } | null>(null);
-  const [availableConnectors, setAvailableConnectors] = useState<ExternalConnectorStatus[]>([]);
   const [browserStateByBotId, setBrowserStateByBotId] = useState<
     Record<string, BotBrowserActivityState>
   >({});
@@ -2340,6 +2339,7 @@ export function BotWorkspace({
   const materialsCopy = useMemo(() => getProjectMaterialsCopy(lang), [lang]);
   const ambientQueryClient = useContext(QueryClientContext);
   const checklistQueryClient = ambientQueryClient ?? fallbackChecklistQueryClient;
+  const connectorsQuery = useQuery(unifiedConnectorsQuery, checklistQueryClient);
 
   type ChecklistBlockState = {
     readonly items: Record<string, boolean>;
@@ -3304,91 +3304,6 @@ export function BotWorkspace({
       botSkillsAbortRef.current = null;
     };
   }, [selectedView, activeBotId, refreshBotSkills]);
-
-  useEffect(() => {
-    const requestedBotId = selectedView === "bot" ? activeBotId : null;
-    let disposed = false;
-    let generation = 0;
-    let inFlight = false;
-    let refreshPending = false;
-    let refreshQueued = false;
-    let activeController: AbortController | null = null;
-
-    const loadConnectors = () => {
-      if (disposed) return;
-      if (inFlight) {
-        refreshPending = true;
-        return;
-      }
-      inFlight = true;
-      const myGen = ++generation;
-      const controller = new AbortController();
-      activeController = controller;
-      fetchUnifiedConnectors(controller.signal)
-        .then((res) => {
-          if (
-            disposed ||
-            controller.signal.aborted ||
-            generation !== myGen ||
-            activeBotIdRef.current !== requestedBotId
-          ) {
-            return;
-          }
-          if (Array.isArray(res.connectors)) {
-            setAvailableConnectors(res.connectors);
-          }
-        })
-        .catch(() => undefined)
-        .finally(() => {
-          if (activeController === controller) {
-            activeController = null;
-          }
-          if (generation === myGen) {
-            inFlight = false;
-          }
-          if (!disposed && refreshPending) {
-            refreshPending = false;
-            loadConnectors();
-          }
-        });
-    };
-
-    const scheduleRefresh = () => {
-      if (disposed || refreshQueued) return;
-      refreshQueued = true;
-      queueMicrotask(() => {
-        refreshQueued = false;
-        loadConnectors();
-      });
-    };
-
-    loadConnectors();
-    const stopChannelEvents = onChannelEvent((event) => {
-      if (event.type.startsWith("connector.") || event.type === "bot.channel_binding.deleted") {
-        scheduleRefresh();
-      }
-    });
-    let lastConnectionPeriod = useConnectionStore.getState().connectionPeriod;
-    const stopConnection = useConnectionStore.subscribe((next, prev) => {
-      const socketRecovered =
-        next.socket === "open" &&
-        prev.socket !== "open" &&
-        next.connectionPeriod > lastConnectionPeriod;
-      const healthRecovered = prev.disconnected && !next.disconnected;
-      if (socketRecovered || healthRecovered) {
-        lastConnectionPeriod = next.connectionPeriod;
-        scheduleRefresh();
-      }
-    });
-    return () => {
-      disposed = true;
-      generation += 1;
-      activeController?.abort();
-      activeController = null;
-      stopChannelEvents();
-      stopConnection();
-    };
-  }, [activeBotId, selectedView]);
 
   const slashTrigger = useMemo(() => {
     const detected = detectTrigger(runPrompt, runPromptCaret);
@@ -6944,7 +6859,7 @@ export function BotWorkspace({
                 <BotConnectorBindings
                   key={`connector-bindings-${activeBot.botId}`}
                   botId={activeBot.botId}
-                  connectors={availableConnectors}
+                  connectors={connectorsQuery.data?.connectors ?? []}
                 />
 
                 <details
