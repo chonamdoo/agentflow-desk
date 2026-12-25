@@ -7835,12 +7835,23 @@ mod tests {
             .copied()
             .chain(["acme-local"]);
         for provider in providers {
+            let stand_in = match super::new_session_provider_id(provider) {
+                Ok(_) => provider,
+                Err(_) => "claude",
+            };
             let (chat, _) = db
                 .create_session(
-                    &json!({ "provider": provider, "autonomy": "full", "cwd": "/tmp" }),
+                    &json!({ "provider": stand_in, "autonomy": "full", "cwd": "/tmp" }),
                     crate::write_usage::UsageInitiatorKind::Unknown,
                 )
                 .expect("create chat");
+            db.with_conn(|conn| {
+                Ok(conn.execute(
+                    "UPDATE sessions SET provider = ?2 WHERE id = ?1",
+                    rusqlite::params![chat.id, provider],
+                )?)
+            })
+            .expect("store provider");
             for (written, saved) in [
                 (json!("not-a-level"), "full"),
                 (json!(""), "full"),

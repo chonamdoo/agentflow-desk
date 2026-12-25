@@ -540,14 +540,28 @@ mod tests {
         }
 
         fn chat(&self, provider: &str) -> String {
-            self.db
+            let stand_in = match crate::write_sessions::new_session_provider_id(provider) {
+                Ok(_) => provider,
+                Err(_) => "claude",
+            };
+            let id = self
+                .db
                 .create_session(
-                    &json!({ "provider": provider, "cwd": "/tmp" }),
+                    &json!({ "provider": stand_in, "cwd": "/tmp" }),
                     UsageInitiatorKind::Unknown,
                 )
                 .expect("create chat")
                 .0
-                .id
+                .id;
+            self.db
+                .with_conn(|conn| {
+                    Ok(conn.execute(
+                        "UPDATE sessions SET provider = ?1 WHERE id = ?2",
+                        [provider, id.as_str()],
+                    )?)
+                })
+                .expect("store provider");
+            id
         }
 
         fn send(&self, sid: &str) -> (String, String) {

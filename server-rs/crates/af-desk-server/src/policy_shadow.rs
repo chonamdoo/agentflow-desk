@@ -3834,26 +3834,28 @@ mod tests {
         let mut different = Vec::new();
         for provider in providers {
             for saved in ["read_only", "supervised", "auto", "full"] {
-                let (source, _) = db
-                    .create_session(
-                        &json!({
-                            "provider": provider,
-                            "role": "agent",
-                            "cwd": "/tmp",
-                            "autonomy": saved,
-                            "startMeta": { "autonomyExplicit": true },
-                        }),
-                        af_desk_db::UsageInitiatorKind::Unknown,
-                    )
-                    .expect("create source");
+                let source = create_stored_session(
+                    &db,
+                    &json!({
+                        "provider": provider,
+                        "role": "agent",
+                        "cwd": "/tmp",
+                        "autonomy": saved,
+                        "startMeta": { "autonomyExplicit": true },
+                    }),
+                );
                 for body in [
                     json!({}),
                     json!({ "autonomy": "supervised" }),
                     json!({ "autonomy": "not-a-level" }),
                     json!({ "autonomy": "workspace_auto" }),
                 ] {
+                    let mut forked = body.clone();
+                    if crate::providers::SupportedProvider::from_id(provider).is_err() {
+                        forked["provider"] = json!("claude");
+                    }
                     let (fork, _) = db
-                        .fork_session(&source.id, &body, af_desk_db::UsageInitiatorKind::Unknown)
+                        .fork_session(&source.id, &forked, af_desk_db::UsageInitiatorKind::Unknown)
                         .expect("fork");
                     let stored = AutonomyLevel::from_str_lossy(Some(&fork.autonomy));
                     for actor in actors {
@@ -3883,18 +3885,16 @@ mod tests {
             .chain(["acme-local"]);
         for provider in providers {
             for stored in ["absent", "mobile_standard", "bot_or_session_token"] {
-                let (chat, _) = db
-                    .create_session(
-                        &json!({
-                            "provider": provider,
-                            "role": "agent",
-                            "cwd": "/tmp",
-                            "autonomy": "full",
-                            "startMeta": { "autonomyExplicit": true, "elevationGrant": stored },
-                        }),
-                        af_desk_db::UsageInitiatorKind::Unknown,
-                    )
-                    .expect("create chat");
+                let chat = create_stored_session(
+                    &db,
+                    &json!({
+                        "provider": provider,
+                        "role": "agent",
+                        "cwd": "/tmp",
+                        "autonomy": "full",
+                        "startMeta": { "autonomyExplicit": true, "elevationGrant": stored },
+                    }),
+                );
                 for actor in [
                     ElevationGrant::Absent,
                     ElevationGrant::RequestBody,
