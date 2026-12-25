@@ -441,7 +441,7 @@ export const ErrorItem = z.object({
 });
 
 /** Every item kind in a turn (§7.3). Discriminated on `kind` (tool calls also on `toolKind`). */
-export const Item = z.discriminatedUnion("kind", [
+const KnownItem = z.discriminatedUnion("kind", [
   UserMessageItem,
   AssistantMessageItem,
   ReasoningItem,
@@ -456,6 +456,38 @@ export const Item = z.discriminatedUnion("kind", [
   HookRunItem,
   ErrorItem,
 ]);
+
+const KNOWN_ITEM_KINDS: ReadonlySet<string> = new Set(
+  KnownItem.options.flatMap((option) =>
+    "options" in option ? option.options.map((o) => o.shape.kind.value) : option.shape.kind.value,
+  ),
+);
+
+export const UNKNOWN_ITEM_NOTICE = "unknown_item";
+
+const UnknownKindItem = z.object({
+  id: Id,
+  kind: z
+    .string()
+    .min(1)
+    .refine((kind) => !KNOWN_ITEM_KINDS.has(kind)),
+  status: z.unknown(),
+});
+
+export const Item = z.preprocess((value) => {
+  const unknown = UnknownKindItem.safeParse(value);
+  if (!unknown.success) return value;
+  const { id, kind, status } = unknown.data;
+  return {
+    id,
+    kind: "notice",
+    status: ItemStatus.safeParse(status).data ?? "completed",
+    level: "warning",
+    code: UNKNOWN_ITEM_NOTICE,
+    message: `Unsupported item (${kind})`,
+    data: { kind },
+  };
+}, KnownItem);
 export type Item = z.infer<typeof Item>;
 export type ItemKind = Item["kind"];
 /** Narrow `Item` to one kind: `ItemOf<"subagent">`. */

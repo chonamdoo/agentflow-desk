@@ -44,6 +44,7 @@ private val SERVER_ERROR_REASONS_KO = mapOf(
     "turn_running" to "이미 답변을 만드는 중입니다. 끝난 뒤 다시 시도해 주세요.",
     "turn_timeout" to "정해진 시간 안에 끝나지 않아 멈췄습니다.",
     "turn_cancelled" to "실행이 취소되었습니다.",
+    "run_state_not_waiting_human_wall" to "이미 끝났거나 기다리는 작업이 없어서 처리하지 못했어요.",
     "approval_already_decided" to SETTLED_KO,
     "approval_not_pending" to SETTLED_KO,
     "ticket_already_consumed" to SETTLED_KO,
@@ -58,6 +59,7 @@ private val SERVER_ERROR_REASONS_KO = mapOf(
     "payload_too_large" to "보낸 내용이 너무 큽니다. 크기를 줄여 다시 보내 주세요.",
     "attachment_too_large" to "첨부 파일이 너무 큽니다. 크기를 줄여 다시 보내 주세요.",
     "unsupported_attachment_type" to "지원하지 않는 첨부 파일입니다.",
+    "symlink_rejected" to "보안을 위해 심볼릭 링크 경로는 허용되지 않습니다.",
     "shutting_down" to "컴퓨터의 서버가 꺼지는 중입니다. 잠시 후 다시 시도해 주세요.",
 )
 

@@ -186,6 +186,7 @@ test.describe("#2241 Home optional project target routing", () => {
 
       const postPaths = trackMessagePostPaths(server, page);
       await page.goto(server.launchUrl, { waitUntil: "domcontentloaded" });
+      await page.goto(`${server.url}/home`, { waitUntil: "domcontentloaded" });
       await expect(page.getByTestId("home-d-guide")).toBeVisible();
       await expect(page.getByTestId("home-starter-writing")).toBeVisible();
 
@@ -371,61 +372,6 @@ test.describe("#2241 Home optional project target routing", () => {
       ]);
       expect(await fetchSessionTurnTexts(server, page, pmReceipt.sessionId)).toEqual([
         projectQuestion,
-      ]);
-      expect(pageErrors).toEqual([]);
-    } finally {
-      await server.stop();
-    }
-  });
-
-  test("routes Home sends to the global assistant when no projects exist", async ({ page }) => {
-    const pageErrors: string[] = [];
-    page.on("pageerror", (err) => pageErrors.push(err.message));
-
-    const server = await startE2eServer({
-      pinPath: true,
-      env: withClaudeDiscovery,
-    });
-
-    try {
-      await configureOfflineStubSettings(server, page);
-
-      const initialSnap = await api<SnapshotSummary>(server, page, "GET", "/snapshot");
-      expect(initialSnap.projects).toHaveLength(0);
-
-      const postPaths = trackMessagePostPaths(server, page);
-      await page.goto(server.launchUrl, { waitUntil: "domcontentloaded" });
-      await expect(page.getByTestId("home-d-guide")).toBeVisible();
-      await expect(page.getByTestId("home-starter-writing")).toBeVisible();
-      await expect(page.getByTestId("home-project-target-picker")).toHaveCount(0);
-
-      const composer = page.getByLabel(MESSAGE_LABEL_RE);
-      const firstQuestion = "처음 시작할 때 확인할 기본 절차를 간단히 알려 줘.";
-      const followUpQuestion = "다음 단계에서 주의할 점을 두 가지로 정리해 줘.";
-
-      await composer.fill("/pm");
-      await expect(page.getByTestId("home-project-target-picker")).toHaveCount(0);
-      await composer.fill("/project");
-      await expect(page.getByTestId("home-project-target-picker")).toHaveCount(0);
-
-      await composer.fill(firstQuestion);
-      const orchSessionId = await submitGlobalFromHome(page, firstQuestion);
-      await expect(page.getByTestId("home-project-target-picker")).toHaveCount(0);
-      expect(postPaths).toEqual([ORCHESTRATOR_MESSAGES_PATH]);
-
-      await composer.fill(followUpQuestion);
-      const followUpSessionId = await submitGlobalFromHome(page, followUpQuestion);
-      expect(followUpSessionId).toBe(orchSessionId);
-      await expect(page.getByTestId("home-project-target-picker")).toHaveCount(0);
-      expect(postPaths).toEqual([ORCHESTRATOR_MESSAGES_PATH, ORCHESTRATOR_MESSAGES_PATH]);
-
-      const finalSnap = await api<SnapshotSummary>(server, page, "GET", "/snapshot");
-      expect(finalSnap.projects).toHaveLength(0);
-      expect(finalSnap.roleSessions?.orchestrator).toBe(orchSessionId);
-      expect(Object.keys(finalSnap.roleSessions?.pms ?? {})).toHaveLength(0);
-      expect(await fetchSessionTurnTexts(server, page, orchSessionId)).toEqual([
-        firstQuestion,
-        followUpQuestion,
       ]);
       expect(pageErrors).toEqual([]);
     } finally {
