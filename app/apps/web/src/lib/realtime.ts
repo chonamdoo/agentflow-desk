@@ -42,7 +42,7 @@ import { recordAfSnapshotCards } from "./af-diagnostics";
 import type { CodeDenClient } from "./api/client";
 import { ApiRequestError, normalizeConnectionId } from "./api/http";
 import { providerAccountsKey } from "./api/provider-accounts-api";
-import { syncSessionQueries } from "./archived-sessions";
+import { syncSessionQueries, withSnapshotProjectId } from "./archived-sessions";
 import { invalidateAutomations, isAutomationEvent } from "./automations";
 import { isCapabilityAvailable } from "./capabilities";
 import { applyRoomCardRealtimeEvent, decisionKeys } from "./decision-queries";
@@ -626,7 +626,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
       }
       return;
     }
-    const env = parsed.data;
+    const env = withSnapshotProjectId(queryClient, parsed.data);
     if (env.type === "bot.chat.done") {
       recordBotChatTerminal(
         env.payload.botId,

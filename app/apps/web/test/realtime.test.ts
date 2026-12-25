@@ -3,6 +3,7 @@ import { QueryClient } from "@tanstack/react-query";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { providerCliUpdateKey } from "@/components/setup/provider-cli-update-row";
 import { usageKeys } from "@/components/usage/api";
+import { archivedSessionsKey } from "@/lib/archived-sessions";
 import { setupKey, snapshotKey } from "@/lib/queries";
 import {
   onChannelEvent,
@@ -709,6 +710,60 @@ describe("realtime runner status", () => {
         JSON.stringify(["session", sid]),
     );
     expect(sessionInvalidations).toHaveLength(2);
+  });
+
+  it("keeps the registered project id when archive and delete events carry the stored one", async () => {
+    const { snapshot, client, push } = await liveClient();
+    const queryClient = new QueryClient();
+    const agent = snapshot.sessions.find((s) => s.role === "agent" && !s.archivedAt);
+    const registered = agent?.projectId;
+    if (!agent || !registered) throw new Error("Missing active agent session");
+    const seedSnap: Snapshot = { ...snapshot, archivedSessionCounts: { [registered]: 2 } };
+    client.getSnapshot = async () => seedSnap;
+    const listKey = archivedSessionsKey(registered);
+    const loadList = () => queryClient.setQueryData(listKey, { pages: [], pageParams: [] });
+    const listStale = () => queryClient.getQueryState(listKey)?.isInvalidated;
+    const current = () => queryClient.getQueryData<Snapshot>(snapshotKey);
+    const deletedProjects: Array<string | null | undefined> = [];
+    const offLive = onLiveEvent((e) => {
+      if (e.type === "session.deleted") deletedProjects.push(e.payload.projectId);
+    });
+    const ts = seedSnap.generatedAt;
+    const event = (offset: number, type: string, payload: object) => ({
+      type: "events",
+      events: [{ seq: seedSnap.seq + offset, sessionId: null, ts, type, payload }],
+    });
+    const archived = { ...agent, status: "stopped", archivedAt: ts };
+    const stored = { sessionId: agent.id, projectId: "stored" };
+
+    try {
+      stop = startRealtime(client, queryClient);
+      await expect.poll(() => current()?.seq).toBe(seedSnap.seq);
+      push(event(1, "session.updated", { session: archived }));
+      push(
+        event(2, "session.archived", { ...stored, session: { ...archived, projectId: "stored" } }),
+      );
+      await expect.poll(() => current()?.seq).toBe(seedSnap.seq + 2);
+      expect(current()?.sessions.find((s) => s.id === agent.id)?.projectId).toBe(registered);
+      expect(current()?.archivedSessionCounts).toEqual({ [registered]: 3 });
+
+      loadList();
+      push(event(3, "session.deleted", stored));
+      await expect.poll(() => current()?.seq).toBe(seedSnap.seq + 3);
+      expect(current()?.archivedSessionCounts).toEqual({ [registered]: 2 });
+      expect(listStale()).toBe(true);
+
+      loadList();
+      push(
+        event(4, "session.deleted", { sessionId: "sess-archived-long-ago", projectId: "stored" }),
+      );
+      await expect.poll(() => useConnectionStore.getState().seq).toBe(seedSnap.seq + 4);
+      expect(listStale()).toBe(true);
+      expect(queryClient.getQueryState(snapshotKey)?.isInvalidated).toBe(true);
+      expect(deletedProjects).toEqual([registered, null]);
+    } finally {
+      offLive();
+    }
   });
 
   it("handles session.deleted, session.archived, agent.turn.cancelled, settings/usage invalidations, workflow/channel/room/dashboard events", async () => {

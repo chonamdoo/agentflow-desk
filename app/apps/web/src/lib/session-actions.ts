@@ -336,9 +336,13 @@ export function useSessionActions(session: Session) {
       const pathname = router?.state.location.pathname;
       if (pathname && isViewingSession(pathname, session.id)) {
         if (session.projectId) {
-          void navigate({ to: "/projects/$projectId", params: { projectId: session.projectId } });
+          void navigate({
+            to: "/projects/$projectId",
+            params: { projectId: session.projectId },
+            replace: true,
+          });
         } else {
-          void navigate({ to: "/" });
+          void navigate({ to: "/", replace: true });
         }
       }
     },
