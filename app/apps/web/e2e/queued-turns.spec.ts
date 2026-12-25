@@ -318,7 +318,7 @@ test("Home-bound queued PM turn hides Edit, rejects PATCH, and keeps Delete", as
     const row = page.getByTestId("queued-message");
     await expect(row).toHaveCount(1);
     await expect(row).toContainText("AFX-BOUNDNEXT");
-    await expect(row.getByRole("button", { name: "Edit" })).toHaveCount(0);
+    await expect(row.getByRole("button", { name: /^(Edit|수정)$/ })).toHaveCount(0);
     await expect(row.getByRole("button", { name: /^(Delete|삭제)$/ })).toHaveCount(1);
     await page.screenshot({ path: info.outputPath("home-bound-queued-light.png") });
     await page.evaluate(() => document.documentElement.classList.add("dark"));

@@ -2252,6 +2252,7 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "inbox.runFailed.retryOff": "다시 시도할 수 없어요: {reason}.",
   "inbox.runFailed.fixWith": "해결 명령:",
   "inbox.runFailed.itsProvider": "해당 프로바이더",
+  "inbox.runFailed.blocked": "{name}: {reason}",
   "inbox.runFailed.notReady": "준비되지 않음",
   "session.created": "세션을 만들었어요",
   "sessionMenu.rename": "이름 바꾸기",

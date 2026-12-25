@@ -2273,6 +2273,7 @@ export const enPages = {
   "inbox.runFailed.retryOff": "Retry is off: {reason}.",
   "inbox.runFailed.fixWith": "Fix it with",
   "inbox.runFailed.itsProvider": "Its provider",
+  "inbox.runFailed.blocked": "{name} is {reason}",
   "inbox.runFailed.notReady": "Not ready",
   "session.created": "Session created",
   "sessionMenu.rename": "Rename",

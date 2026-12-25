@@ -137,7 +137,7 @@ fi
       release.resolve();
       await (await response).finished();
       await expect.poll(() => readFileSync(calls, "utf8")).toContain(a.model);
-      await expect(page.getByText("Session created", { exact: true })).toBeVisible();
+      await expect(page.getByText("세션을 만들었어요", { exact: true })).toBeVisible();
       await check(lateAt === "B" ? b : a);
       await expect(input).toHaveValue(text);
       await expect(send).toBeEnabled();

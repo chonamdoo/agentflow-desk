@@ -23,7 +23,10 @@ function retryBlocked(
 ): { text: string; detail: string | null; command: string | null } | null {
   if (!availability || availability.ready) return null;
   return {
-    text: `${name} is ${lowerFirst(availability.reason ?? translateCurrent("inbox.runFailed.notReady"))}`,
+    text: translateCurrent("inbox.runFailed.blocked", {
+      name,
+      reason: lowerFirst(availability.reason ?? translateCurrent("inbox.runFailed.notReady")),
+    }),
     detail: availability.detail,
     command: availability.command,
   };
