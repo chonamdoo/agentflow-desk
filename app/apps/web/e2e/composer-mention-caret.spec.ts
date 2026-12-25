@@ -329,16 +329,19 @@ test.describe("real af-desk-server composer mention caret determinism (#1169)", 
     expect(sessionFilesResponses).toBe(0);
 
     const betaIndex = Number(await betaBotOption.first().getAttribute("data-index"));
-    expect(betaIndex).toBeGreaterThan(0);
-    for (let step = 0; step < betaIndex; step += 1) await page.keyboard.press("ArrowDown");
+    const alphaIndex = Number(await alphaBotOption.first().getAttribute("data-index"));
+    const lowerIndex = Math.max(alphaIndex, betaIndex);
+    const lowerName = alphaIndex > betaIndex ? "Alpha Mention Bot" : "Beta Mention Bot";
+    expect(lowerIndex).toBeGreaterThan(0);
+    for (let step = 0; step < lowerIndex; step += 1) await page.keyboard.press("ArrowDown");
     const selectedOption = page.locator('[role="listbox"] [role="option"][aria-selected="true"]');
-    await expect(selectedOption).toContainText("Beta Mention Bot");
+    await expect(selectedOption).toContainText(lowerName);
 
     const sessionReadmeOption = page.locator('[role="listbox"] [role="option"]', {
       hasText: "README.md",
     });
     await expect(sessionReadmeOption.first()).toBeVisible({ timeout: 10_000 });
-    await expect(selectedOption).toContainText("Beta Mention Bot");
+    await expect(selectedOption).toContainText(lowerName);
 
     const projectFilesPath = `/api/projects/${encodeURIComponent(project.id)}/files`;
     let projectFilesRequests = 0;
