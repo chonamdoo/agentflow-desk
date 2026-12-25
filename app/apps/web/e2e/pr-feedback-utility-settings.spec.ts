@@ -52,6 +52,13 @@ test("PR feedback and utility model settings open, save and survive a server res
     await test.step("switch PR feedback off", async () => {
       await page.goto(`${server.url}/settings/general`);
       await expect(prSwitch).toBeChecked();
+      await expect(page.getByTestId("settings-followups-auto-help")).toContainText(
+        /Only created when you pick a utility model|보조 모델을 직접 고른 때만 만들어요/,
+      );
+      await expect(page.getByTestId("settings-followups-utility-link")).toHaveAttribute(
+        "href",
+        "/settings/utility",
+      );
       await shot("settings-pr-feedback.png");
       await prSwitch.click();
       await expect
@@ -60,7 +67,8 @@ test("PR feedback and utility model settings open, save and survive a server res
     });
 
     await test.step("switch one utility job off", async () => {
-      await page.goto(`${server.url}/settings/utility`);
+      await page.getByTestId("settings-followups-utility-link").click();
+      await expect(page).toHaveURL(/\/settings\/utility$/);
       await expect(page.getByTestId("settings-utility-model-section")).toContainText(
         /On Auto no model runs|자동에서는 모델을 부르지 않고/,
       );
