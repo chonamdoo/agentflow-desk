@@ -33,7 +33,6 @@ import {
   isLoadingOlderBotMessages,
   resetBotTranscriptOnReconnect,
   shouldReleaseBotStream,
-  switchBotTranscript,
   upsertLocalBotMessages,
 } from "@/components/bots/bot-chat-state";
 import { BotCreateModal, type CreateBotFormValues } from "@/components/bots/bot-create-modal";
@@ -270,16 +269,16 @@ function ScopedBotsPage({
   const [afProjects, setAfProjects] = useState<WorkspaceLinkItem[]>(initialAfProjects);
   const [packs, setPacks] = useState<ScenarioPackV1[]>(initialPacks);
   const initialSelectedBotId = routeBotId ?? initialBots[0]?.botId ?? "";
-  const [scopedLibrary, setScopedLibrary] = useState<{
-    readonly botId: string;
-    readonly entries: readonly BotLibraryEntry[];
-  } | null>(() =>
+  const [scopedLibraryByBotId, setScopedLibraryByBotId] = useState<
+    Record<string, readonly BotLibraryEntry[]>
+  >(() =>
     initialSelectedBotId && initialLibrary.length > 0
       ? {
-          botId: initialSelectedBotId,
-          entries: initialLibrary.filter((entry) => entry.botId === initialSelectedBotId),
+          [initialSelectedBotId]: initialLibrary.filter(
+            (entry) => entry.botId === initialSelectedBotId,
+          ),
         }
-      : null,
+      : {},
   );
   const [unscopedLibrary, setUnscopedLibrary] =
     useState<readonly BotLibraryEntry[]>(initialLibrary);
@@ -525,9 +524,7 @@ function ScopedBotsPage({
   const activeBotSendError = useBotDraftSendError(selectedRoomId ? null : effectiveSelectedBotId);
   const displayedDispatchError = dispatchError ?? activeBotSendError;
   const libraryEntries = effectiveSelectedBotId
-    ? scopedLibrary?.botId === effectiveSelectedBotId
-      ? scopedLibrary.entries
-      : []
+    ? (scopedLibraryByBotId[effectiveSelectedBotId] ?? [])
     : unscopedLibrary;
   const {
     bundle: activeBundle,
@@ -591,8 +588,26 @@ function ScopedBotsPage({
 
   useEffect(() => {
     mountedRef.current = true;
+    const unsubscribeScope = useConnectionStore.subscribe((current, previous) => {
+      if (
+        (current.auth === "unauthorized" && previous.auth !== "unauthorized") ||
+        (previous.hostInstanceId !== null && current.hostInstanceId !== previous.hostInstanceId) ||
+        (previous.accountScope !== null && current.accountScope !== previous.accountScope) ||
+        (previous.draftScope !== null &&
+          (!current.draftScope || !sameDraftScope(previous.draftScope, current.draftScope)))
+      ) {
+        botScopeSeqRef.current += 1;
+        botTranscriptsRef.current = {};
+        setBotTranscriptsByBotId({});
+        setScopedLibraryByBotId({});
+        setBotRunsByBotId({});
+        setGenUiBlocksByBotId({});
+        setStreamingMessageByBotId({});
+      }
+    });
     return () => {
       mountedRef.current = false;
+      unsubscribeScope();
       releaseRoomCreate.current?.();
       releaseRoomCreate.current = null;
       hydrationAbortRef.current?.abort();
@@ -782,12 +797,8 @@ function ScopedBotsPage({
         });
       }
       if (scoped.library !== null) {
-        setScopedLibrary({
-          botId,
-          entries: scoped.library.filter((entry) => entry.botId === botId),
-        });
-      } else {
-        setScopedLibrary((prev) => (prev?.botId === botId ? prev : null));
+        const entries = scoped.library.filter((entry) => entry.botId === botId);
+        setScopedLibraryByBotId((prev) => ({ ...prev, [botId]: entries }));
       }
       if (runs !== null) {
         setBotRunsByBotId((prev) => ({ ...prev, [botId]: runs }));
@@ -1243,18 +1254,16 @@ function ScopedBotsPage({
     prevSelectedBotIdRef.current = effectiveSelectedBotId;
     if (prevBotId && prevBotId !== effectiveSelectedBotId) {
       botScopeSeqRef.current += 1;
-      setScopedLibrary(null);
       closePage();
       const leaving = botTranscriptsRef.current[prevBotId];
       if (leaving) {
-        commitTranscript(prevBotId, switchBotTranscript(leaving, prevBotId, null));
+        commitTranscript(prevBotId, resetBotTranscriptOnReconnect(leaving));
       }
       if (effectiveSelectedBotId) {
         const entering = botTranscriptsRef.current[effectiveSelectedBotId];
-        commitTranscript(
-          effectiveSelectedBotId,
-          switchBotTranscript(entering, effectiveSelectedBotId, null),
-        );
+        if (entering) {
+          commitTranscript(effectiveSelectedBotId, resetBotTranscriptOnReconnect(entering));
+        }
       }
     }
     if (!effectiveSelectedBotId) return;

@@ -421,7 +421,7 @@ export function ProviderSettings({
       <ProviderSecretKeysSettings />
       <ProviderHistorySettings />
       <ProviderFeatureControls />
-      <ProviderDiagnosticsSection />
+      <ProviderDiagnosticsSection defaultExpanded={false} />
     </>
   );
 }
