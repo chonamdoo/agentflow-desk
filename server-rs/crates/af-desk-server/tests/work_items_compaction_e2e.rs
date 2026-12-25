@@ -3324,3 +3324,487 @@ printf '{{"type":"result","subtype":"success","result":"%s","usage":{{"input_tok
     drop(srv2);
     let _ = fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn done_report_e2e_through_mcp_scoped_token_and_rest_across_unseen_provider() {
+    let root = unique_temp_dir("done-report-e2e");
+    let cwd = root.join("repo");
+    fs::create_dir_all(&cwd).expect("create cwd");
+    let srv = spawn_server_subprocess(&root, &root.join("no-real-provider-cli"), false).await;
+
+    let (st_a, created_a) = http_req(
+        srv.port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "provider": "claude",
+            "role": "worker",
+            "cwd": cwd.to_str().unwrap(),
+            "title": "Done report session"
+        })),
+    )
+    .await
+    .expect("create session a");
+    assert_eq!(st_a, StatusCode::CREATED, "resp={created_a}");
+    let sid_a = created_a["sessionId"].as_str().unwrap().to_string();
+
+    let (st_u, created_u) = http_req(
+        srv.port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "provider": "claude",
+            "role": "worker",
+            "cwd": cwd.to_str().unwrap(),
+            "title": "Unseen provider session"
+        })),
+    )
+    .await
+    .expect("create unseen provider session");
+    assert_eq!(st_u, StatusCode::CREATED, "resp={created_u}");
+    let sid_u = created_u["sessionId"].as_str().unwrap().to_string();
+
+    let db = af_desk_db::DeskDb::open(&root.join("data/agentflow.db"), Some(&migrations_dir()))
+        .expect("open server db");
+    let tok_a = "wi-done-report-tok-a-0123456789";
+    let tok_u = "wi-done-report-tok-u-0123456789";
+    db.issue_mcp_token(
+        tok_a,
+        af_desk_server::work_items::MCP_ROLE_SESSION_WORK_ITEMS,
+        &sid_a,
+        None,
+    )
+    .expect("issue token a");
+    db.issue_mcp_token(
+        tok_u,
+        af_desk_server::work_items::MCP_ROLE_SESSION_WORK_ITEMS,
+        &sid_u,
+        None,
+    )
+    .expect("issue token u");
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE sessions SET provider = 'unseen_future_provider_xyz' WHERE id = ?1",
+            [&sid_u],
+        )
+        .map_err(af_desk_db::DbError::from)
+    })
+    .expect("set unseen provider name");
+
+    let (_, upsert_reject) = http_req_with_bearer(
+        srv.port,
+        Method::POST,
+        "/mcp",
+        tok_a,
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "desk.session.work_items.upsert",
+                "arguments": {
+                    "id": "wi-dr-1",
+                    "title": "Task with report",
+                    "status": "in_progress",
+                    "doneEvidence": "should be rejected"
+                }
+            }
+        })),
+    )
+    .await
+    .expect("upsert with doneEvidence rejected");
+    assert_eq!(
+        upsert_reject["error"]["data"]["code"].as_str(),
+        Some("unknown_mcp_argument"),
+        "resp={upsert_reject}"
+    );
+
+    let (_, upsert_batch_reject) = http_req_with_bearer(
+        srv.port,
+        Method::POST,
+        "/mcp",
+        tok_a,
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "desk.session.work_items.upsert",
+                "arguments": {
+                    "items": [{
+                        "id": "wi-dr-1",
+                        "title": "Task with report",
+                        "doneEvidence": "should be rejected"
+                    }]
+                }
+            }
+        })),
+    )
+    .await
+    .expect("batch upsert with doneEvidence rejected");
+    assert_eq!(
+        upsert_batch_reject["error"]["data"]["code"].as_str(),
+        Some("unknown_mcp_argument"),
+        "resp={upsert_batch_reject}"
+    );
+
+    let (st_up, up_resp) = http_req_with_bearer(
+        srv.port,
+        Method::POST,
+        "/mcp",
+        tok_a,
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "desk.session.work_items.upsert",
+                "arguments": {
+                    "id": "wi-dr-1",
+                    "title": "Task with report",
+                    "status": "in_progress"
+                }
+            }
+        })),
+    )
+    .await
+    .expect("upsert wi-dr-1");
+    assert_eq!(st_up, StatusCode::OK, "resp={up_resp}");
+    assert_eq!(
+        up_resp["result"]["structuredContent"]["workItem"]["doneReport"],
+        json!(null),
+        "resp={up_resp}"
+    );
+
+    let bad_cases = [
+        (
+            "in_progress",
+            json!("   "),
+            -32602,
+            "evidence_required_for_completion",
+        ),
+        (
+            "in_progress",
+            json!("x".repeat(2_001)),
+            -32602,
+            "invalid_work_item_evidence_too_long",
+        ),
+        (
+            "in_progress",
+            json!("user_confirmed"),
+            -32003,
+            "mcp_user_confirmed_forbidden",
+        ),
+        (
+            "in_progress",
+            json!("todo_list:1"),
+            -32602,
+            "provider_checklist_not_completion_evidence",
+        ),
+        (
+            "open",
+            json!("cargo test PASS"),
+            -32602,
+            "invalid_work_item_evidence",
+        ),
+        (
+            "verified_done",
+            json!("cargo test PASS"),
+            -32003,
+            "mcp_user_only_status",
+        ),
+    ];
+    for (idx, (status, ev, rpc_code, err_code)) in bad_cases.into_iter().enumerate() {
+        let (_, resp) = http_req_with_bearer(
+            srv.port,
+            Method::POST,
+            "/mcp",
+            tok_a,
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": 100 + idx,
+                "method": "tools/call",
+                "params": {
+                    "name": "desk.session.work_items.transition",
+                    "arguments": {
+                        "itemId": "wi-dr-1",
+                        "status": status,
+                        "doneEvidence": ev
+                    }
+                }
+            })),
+        )
+        .await
+        .expect("reject invalid doneEvidence");
+        assert!(resp.get("result").is_none(), "resp={resp}");
+        assert_eq!(resp["error"]["code"], rpc_code, "resp={resp}");
+        assert_eq!(
+            resp["error"]["data"]["code"].as_str(),
+            Some(err_code),
+            "resp={resp}"
+        );
+    }
+
+    let (st_rest_patch, rest_patch) = http_req(
+        srv.port,
+        Method::PATCH,
+        &format!("/api/sessions/{sid_a}/work-items/wi-dr-1"),
+        Some(json!({
+            "status": "in_progress",
+            "doneEvidence": "rest cannot set"
+        })),
+    )
+    .await
+    .expect("rest patch ignores doneEvidence");
+    assert_eq!(st_rest_patch, StatusCode::OK, "resp={rest_patch}");
+    assert_eq!(
+        rest_patch["workItem"]["doneReport"],
+        json!(null),
+        "resp={rest_patch}"
+    );
+
+    let events_before: i64 = db
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT COUNT(*) FROM events WHERE session_id = ?1 AND type = 'session.work_items.updated'",
+                [&sid_a],
+                |r| r.get(0),
+            )
+            .map_err(af_desk_db::DbError::from)
+        })
+        .expect("count events before report");
+
+    let secret = "sk-proj-canary1234567890abcdef";
+    let (_, report_resp) = http_req_with_bearer(
+        srv.port,
+        Method::POST,
+        "/mcp",
+        tok_a,
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": 200,
+            "method": "tools/call",
+            "params": {
+                "name": "desk.session.work_items.transition",
+                "arguments": {
+                    "itemId": "wi-dr-1",
+                    "status": "in_progress",
+                    "doneEvidence": format!("unit tests ok token={secret}")
+                }
+            }
+        })),
+    )
+    .await
+    .expect("report doneEvidence via mcp");
+    assert_eq!(
+        report_resp["result"]["isError"],
+        json!(false),
+        "resp={report_resp}"
+    );
+    let reported_item = &report_resp["result"]["structuredContent"]["workItem"];
+    assert_eq!(reported_item["status"], json!("in_progress"));
+    assert_eq!(reported_item["evidenceRef"], json!(null));
+    let ev_text = reported_item["doneReport"]["evidence"]
+        .as_str()
+        .expect("doneReport.evidence");
+    assert!(ev_text.contains("unit tests ok"), "ev={ev_text}");
+    assert!(!ev_text.contains(secret), "secret leaked: {ev_text}");
+    assert_eq!(
+        reported_item["doneReport"]["reportedAt"],
+        reported_item["updatedAt"]
+    );
+
+    let events_after: i64 = db
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT COUNT(*) FROM events WHERE session_id = ?1 AND type = 'session.work_items.updated'",
+                [&sid_a],
+                |r| r.get(0),
+            )
+            .map_err(af_desk_db::DbError::from)
+        })
+        .expect("count events after report");
+    assert_eq!(events_after, events_before + 1);
+
+    let (st_list, rest_list) = http_req(
+        srv.port,
+        Method::GET,
+        &format!("/api/sessions/{sid_a}/work-items"),
+        None,
+    )
+    .await
+    .expect("rest list work items");
+    assert_eq!(st_list, StatusCode::OK, "resp={rest_list}");
+    assert_eq!(rest_list["isRunDoneTruth"], json!(false));
+    assert_eq!(
+        rest_list["workItems"][0]["doneReport"],
+        reported_item["doneReport"]
+    );
+
+    let (st_snap, snap) = http_req(
+        srv.port,
+        Method::GET,
+        &format!("/api/sessions/{sid_a}/snapshot"),
+        None,
+    )
+    .await
+    .expect("get snapshot");
+    assert_eq!(st_snap, StatusCode::OK, "resp={snap}");
+    assert_eq!(
+        snap["workItems"][0]["doneReport"],
+        reported_item["doneReport"]
+    );
+
+    let (st_verify_no_ev, verify_no_ev) = http_req(
+        srv.port,
+        Method::PATCH,
+        &format!("/api/sessions/{sid_a}/work-items/wi-dr-1"),
+        Some(json!({ "status": "verified_done" })),
+    )
+    .await
+    .expect("human verify without evidenceRef must fail");
+    assert_eq!(
+        st_verify_no_ev,
+        StatusCode::BAD_REQUEST,
+        "resp={verify_no_ev}"
+    );
+    assert_eq!(
+        verify_no_ev["error"]["code"].as_str(),
+        Some("evidence_required_for_completion")
+    );
+
+    let (_, clear_resp) = http_req_with_bearer(
+        srv.port,
+        Method::POST,
+        "/mcp",
+        tok_a,
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": 201,
+            "method": "tools/call",
+            "params": {
+                "name": "desk.session.work_items.transition",
+                "arguments": {
+                    "itemId": "wi-dr-1",
+                    "status": "blocked"
+                }
+            }
+        })),
+    )
+    .await
+    .expect("status change clears doneReport");
+    assert_eq!(
+        clear_resp["result"]["structuredContent"]["workItem"]["doneReport"],
+        json!(null),
+        "resp={clear_resp}"
+    );
+
+    let (st_after_clear, list_after_clear) = http_req(
+        srv.port,
+        Method::GET,
+        &format!("/api/sessions/{sid_a}/work-items"),
+        None,
+    )
+    .await
+    .expect("rest list after clear");
+    assert_eq!(st_after_clear, StatusCode::OK, "resp={list_after_clear}");
+    assert_eq!(list_after_clear["workItems"][0]["doneReport"], json!(null));
+
+    let (_, u_up) = http_req_with_bearer(
+        srv.port,
+        Method::POST,
+        "/mcp",
+        tok_u,
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": 300,
+            "method": "tools/call",
+            "params": {
+                "name": "desk.session.work_items.upsert",
+                "arguments": {
+                    "id": "wi-u-1",
+                    "title": "Unseen provider task",
+                    "status": "in_progress"
+                }
+            }
+        })),
+    )
+    .await
+    .expect("upsert unseen provider item");
+    assert_eq!(u_up["result"]["isError"], json!(false), "resp={u_up}");
+
+    let (_, u_rep) = http_req_with_bearer(
+        srv.port,
+        Method::POST,
+        "/mcp",
+        tok_u,
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": 301,
+            "method": "tools/call",
+            "params": {
+                "name": "desk.session.work_items.transition",
+                "arguments": {
+                    "itemId": "wi-u-1",
+                    "status": "in_progress",
+                    "doneEvidence": "unseen provider proof"
+                }
+            }
+        })),
+    )
+    .await
+    .expect("report unseen provider item");
+    assert_eq!(
+        u_rep["result"]["structuredContent"]["workItem"]["status"],
+        json!("in_progress"),
+        "resp={u_rep}"
+    );
+    assert_eq!(
+        u_rep["result"]["structuredContent"]["workItem"]["doneReport"]["evidence"],
+        json!("unseen provider proof")
+    );
+
+    let (st_u_list, u_list) = http_req(
+        srv.port,
+        Method::GET,
+        &format!("/api/sessions/{sid_u}/work-items"),
+        None,
+    )
+    .await
+    .expect("rest list unseen provider");
+    assert_eq!(st_u_list, StatusCode::OK, "resp={u_list}");
+    assert_eq!(
+        u_list["workItems"][0]["doneReport"]["evidence"],
+        json!("unseen provider proof")
+    );
+
+    let (_, u_clear) = http_req_with_bearer(
+        srv.port,
+        Method::POST,
+        "/mcp",
+        tok_u,
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": 302,
+            "method": "tools/call",
+            "params": {
+                "name": "desk.session.work_items.upsert",
+                "arguments": {
+                    "id": "wi-u-1",
+                    "title": "Unseen provider task renamed",
+                    "status": "in_progress"
+                }
+            }
+        })),
+    )
+    .await
+    .expect("title change clears the report");
+    assert_eq!(
+        u_clear["result"]["structuredContent"]["workItem"]["doneReport"],
+        json!(null),
+        "resp={u_clear}"
+    );
+
+    drop(srv);
+    let _ = fs::remove_dir_all(&root);
+}

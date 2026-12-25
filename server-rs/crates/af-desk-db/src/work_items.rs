@@ -84,6 +84,7 @@ const MAX_ASSIGNEE_CHARS: usize = 128;
 const MAX_DEPENDS_ON_ITEMS: usize = 32;
 const MAX_VERBATIM_CONSTRAINT_CHARS: usize = 2_000;
 const MAX_EVIDENCE_REF_CHARS: usize = 1_000;
+const MAX_DONE_EVIDENCE_CHARS: usize = 2_000;
 const MAX_WORK_ITEM_ID_CHARS: usize = 128;
 const MAX_IDEMPOTENCY_KEY_CHARS: usize = 128;
 
@@ -109,6 +110,13 @@ impl WorkItemActor {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionWorkItemDoneReport {
+    pub evidence: String,
+    pub reported_at: String,
+}
+
 /// Persistent Class A work-item ledger entry anchored to a session and origin turn sequence.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -125,6 +133,8 @@ pub struct SessionWorkItemRecord {
     pub verbatim_constraint: Option<String>,
     pub status: String,
     pub evidence_ref: Option<String>,
+    #[serde(default)]
+    pub done_report: Option<SessionWorkItemDoneReport>,
     #[serde(default = "default_work_item_revision")]
     pub revision: i64,
     pub created_at: String,
@@ -190,6 +200,7 @@ pub struct UpsertSessionWorkItemInput {
 pub struct TransitionSessionWorkItemInput {
     pub status: Option<String>,
     pub evidence_ref: Option<Option<String>>,
+    pub done_evidence: Option<String>,
     pub title: Option<String>,
     pub assignee: Option<Option<String>>,
     pub depends_on: Option<Vec<String>>,
@@ -266,6 +277,8 @@ pub(crate) fn ensure_work_items_schema(conn: &Connection) -> Result<(), DbError>
             verbatim_constraint TEXT,
             status TEXT NOT NULL,
             evidence_ref TEXT,
+            done_report_evidence TEXT,
+            done_report_at TEXT,
             revision INTEGER NOT NULL DEFAULT 1,
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL,
@@ -295,6 +308,16 @@ pub(crate) fn ensure_work_items_schema(conn: &Connection) -> Result<(), DbError>
         } else {
             "1"
         };
+        let done_report_evidence_expr = if legacy_cols.contains("done_report_evidence") {
+            "done_report_evidence"
+        } else {
+            "NULL"
+        };
+        let done_report_at_expr = if legacy_cols.contains("done_report_at") {
+            "done_report_at"
+        } else {
+            "NULL"
+        };
         let migrate_sql = format!(
             "ALTER TABLE session_work_items RENAME TO session_work_items_legacy;
             CREATE TABLE session_work_items (
@@ -308,6 +331,8 @@ pub(crate) fn ensure_work_items_schema(conn: &Connection) -> Result<(), DbError>
                 verbatim_constraint TEXT,
                 status TEXT NOT NULL,
                 evidence_ref TEXT,
+                done_report_evidence TEXT,
+                done_report_at TEXT,
                 revision INTEGER NOT NULL DEFAULT 1,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL,
@@ -317,8 +342,8 @@ pub(crate) fn ensure_work_items_schema(conn: &Connection) -> Result<(), DbError>
                 CHECK (revision >= 1)
             );
             INSERT INTO session_work_items
-                (id, session_id, project_id, origin_turn_seq, title, assignee, depends_on_json, verbatim_constraint, status, evidence_ref, revision, created_at, updated_at)
-            SELECT id, session_id, project_id, origin_turn_seq, title, {assignee_expr}, {depends_expr}, verbatim_constraint, status, evidence_ref, {revision_expr}, created_at, updated_at
+                (id, session_id, project_id, origin_turn_seq, title, assignee, depends_on_json, verbatim_constraint, status, evidence_ref, done_report_evidence, done_report_at, revision, created_at, updated_at)
+            SELECT id, session_id, project_id, origin_turn_seq, title, {assignee_expr}, {depends_expr}, verbatim_constraint, status, evidence_ref, {done_report_evidence_expr}, {done_report_at_expr}, {revision_expr}, created_at, updated_at
             FROM session_work_items_legacy;
             DROP TABLE session_work_items_legacy;"
         );
@@ -343,6 +368,12 @@ pub(crate) fn ensure_work_items_schema(conn: &Connection) -> Result<(), DbError>
         conn.execute_batch(
             "ALTER TABLE session_work_items ADD COLUMN revision INTEGER NOT NULL DEFAULT 1 CHECK (revision >= 1);",
         )?;
+    }
+    if !existing_cols.contains("done_report_evidence") {
+        conn.execute_batch("ALTER TABLE session_work_items ADD COLUMN done_report_evidence TEXT;")?;
+    }
+    if !existing_cols.contains("done_report_at") {
+        conn.execute_batch("ALTER TABLE session_work_items ADD COLUMN done_report_at TEXT;")?;
     }
     conn.execute_batch(
         "CREATE INDEX IF NOT EXISTS idx_session_work_items_session_order
@@ -648,9 +679,47 @@ fn resolve_next_evidence(
     Ok(candidate)
 }
 
+fn normalize_done_evidence_input(raw: &str) -> Result<String, DbError> {
+    let trimmed_raw = raw.trim();
+    if trimmed_raw.is_empty() {
+        return Err(DbError::InvalidInput {
+            code: ERR_EVIDENCE_REQUIRED_FOR_COMPLETION,
+            message: "doneEvidence must be a non-empty string".to_string(),
+        });
+    }
+    let redacted = redact_sensitive_text_untruncated(trimmed_raw);
+    let trimmed = redacted.trim();
+    if trimmed.is_empty() {
+        return Err(DbError::InvalidInput {
+            code: ERR_EVIDENCE_REQUIRED_FOR_COMPLETION,
+            message: "doneEvidence must be a non-empty string".to_string(),
+        });
+    }
+    if trimmed.chars().count() > MAX_DONE_EVIDENCE_CHARS {
+        return Err(DbError::InvalidInput {
+            code: ERR_WORK_ITEM_EVIDENCE_TOO_LONG,
+            message: format!("doneEvidence must be at most {MAX_DONE_EVIDENCE_CHARS} characters"),
+        });
+    }
+    Ok(trimmed.to_string())
+}
+
 fn row_to_work_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionWorkItemRecord> {
     let depends_raw: Option<String> = row.get(6)?;
     let revision: i64 = row.get(10)?;
+    let done_report_evidence: Option<String> = row.get(13)?;
+    let done_report_at: Option<String> = row.get(14)?;
+    let done_report = match (done_report_evidence, done_report_at) {
+        (Some(evidence), Some(reported_at))
+            if !evidence.trim().is_empty() && !reported_at.trim().is_empty() =>
+        {
+            Some(SessionWorkItemDoneReport {
+                evidence,
+                reported_at,
+            })
+        }
+        _ => None,
+    };
     Ok(SessionWorkItemRecord {
         id: row.get(0)?,
         session_id: row.get(1)?,
@@ -662,6 +731,7 @@ fn row_to_work_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionWorkItem
         verbatim_constraint: row.get(7)?,
         status: row.get(8)?,
         evidence_ref: row.get(9)?,
+        done_report,
         revision: revision.max(1),
         created_at: row.get(11)?,
         updated_at: row.get(12)?,
@@ -689,7 +759,7 @@ fn row_to_history_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionWork
     })
 }
 
-const WORK_ITEM_SELECT_COLUMNS: &str = "id, session_id, project_id, origin_turn_seq, title, assignee, depends_on_json, verbatim_constraint, status, evidence_ref, revision, created_at, updated_at";
+const WORK_ITEM_SELECT_COLUMNS: &str = "id, session_id, project_id, origin_turn_seq, title, assignee, depends_on_json, verbatim_constraint, status, evidence_ref, revision, created_at, updated_at, done_report_evidence, done_report_at";
 
 const WORK_ITEM_PRIORITY_ORDER_SQL: &str = "CASE status \
     WHEN 'in_progress' THEN 0 \
@@ -1260,6 +1330,13 @@ fn upsert_session_work_item_on_tx(
             .or(existing.project_id.clone())
             .or(session.project_id.clone());
 
+        let next_done_report =
+            if next_status != existing.status || validated.title != existing.title {
+                None
+            } else {
+                existing.done_report.clone()
+            };
+
         if next_project_id == existing.project_id
             && next_origin_seq == existing.origin_turn_seq
             && validated.title == existing.title
@@ -1268,6 +1345,7 @@ fn upsert_session_work_item_on_tx(
             && next_constraint == existing.verbatim_constraint
             && next_status == existing.status
             && next_evidence == existing.evidence_ref
+            && next_done_report == existing.done_report
         {
             let seq = current_head_seq_on_conn(tx)?;
             return Ok(UpsertSessionWorkItemOutcome {
@@ -1279,6 +1357,8 @@ fn upsert_session_work_item_on_tx(
         }
 
         let next_depends_json = encode_depends_on_json(&next_depends_on);
+        let next_done_report_evidence = next_done_report.as_ref().map(|r| r.evidence.as_str());
+        let next_done_report_at = next_done_report.as_ref().map(|r| r.reported_at.as_str());
         tx.execute(
             "UPDATE session_work_items
              SET project_id = ?2,
@@ -1289,9 +1369,11 @@ fn upsert_session_work_item_on_tx(
                  verbatim_constraint = ?7,
                  status = ?8,
                  evidence_ref = ?9,
+                 done_report_evidence = ?10,
+                 done_report_at = ?11,
                  revision = revision + 1,
-                 updated_at = ?10
-             WHERE session_id = ?11 AND id = ?1",
+                 updated_at = ?12
+             WHERE session_id = ?13 AND id = ?1",
             params![
                 item_id,
                 next_project_id,
@@ -1302,6 +1384,8 @@ fn upsert_session_work_item_on_tx(
                 next_constraint,
                 next_status,
                 next_evidence,
+                next_done_report_evidence,
+                next_done_report_at,
                 now,
                 session_id,
             ],
@@ -1390,8 +1474,8 @@ fn upsert_session_work_item_on_tx(
 
     tx.execute(
         "INSERT INTO session_work_items
-         (id, session_id, project_id, origin_turn_seq, title, assignee, depends_on_json, verbatim_constraint, status, evidence_ref, revision, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 1, ?11, ?12)",
+         (id, session_id, project_id, origin_turn_seq, title, assignee, depends_on_json, verbatim_constraint, status, evidence_ref, done_report_evidence, done_report_at, revision, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, NULL, 1, ?11, ?12)",
         params![
             id,
             session_id,
@@ -1738,6 +1822,19 @@ impl DeskDb {
             )?),
             None => None,
         };
+        let provided_done_evidence = match input.done_evidence.as_deref() {
+            Some(raw) => {
+                if input.actor != WorkItemActor::AgentMcp {
+                    return Err(DbError::InvalidInput {
+                        code: "invalid_work_item_evidence",
+                        message: "doneEvidence is only accepted on agent MCP transitions"
+                            .to_string(),
+                    });
+                }
+                Some(normalize_done_evidence_input(raw)?)
+            }
+            None => None,
+        };
         let provided_constraint = match &input.verbatim_constraint {
             Some(explicit) => Some(normalize_optional_text(
                 explicit.as_deref(),
@@ -1749,22 +1846,22 @@ impl DeskDb {
         };
         let expected_revision = validate_expected_revision(input.expected_revision, 1)?;
         let idempotency_key = normalize_optional_idempotency_key(input.idempotency_key.as_deref())?;
-        let fingerprint = sha256_hex(
-            json!({
-                "itemId": item_id,
-                "status": requested_status,
-                "title": requested_title,
-                "assignee": encode_optional_nullable_for_fingerprint(&provided_assignee),
-                "dependsOn": provided_depends_on,
-                "evidenceRef": encode_optional_nullable_for_fingerprint(&provided_evidence),
-                "verbatimConstraint": encode_optional_nullable_for_fingerprint(&provided_constraint),
-                "expectedRevision": expected_revision,
-                "allowReopen": input.allow_reopen,
-                "actor": input.actor.as_str(),
-            })
-            .to_string()
-            .as_bytes(),
-        );
+        let mut request = json!({
+            "itemId": item_id,
+            "status": requested_status,
+            "title": requested_title,
+            "assignee": encode_optional_nullable_for_fingerprint(&provided_assignee),
+            "dependsOn": provided_depends_on,
+            "evidenceRef": encode_optional_nullable_for_fingerprint(&provided_evidence),
+            "verbatimConstraint": encode_optional_nullable_for_fingerprint(&provided_constraint),
+            "expectedRevision": expected_revision,
+            "allowReopen": input.allow_reopen,
+            "actor": input.actor.as_str(),
+        });
+        if let Some(ref evidence) = provided_done_evidence {
+            request["doneEvidence"] = json!(evidence);
+        }
+        let fingerprint = sha256_hex(request.to_string().as_bytes());
 
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
@@ -1827,6 +1924,27 @@ impl DeskDb {
                     next_status,
                     raw_provided_evidence,
                 )?;
+                if let Some(ref done_ev) = provided_done_evidence {
+                    enforce_actor_status_and_evidence_policy(
+                        input.actor,
+                        next_status,
+                        Some(done_ev.as_str()),
+                    )?;
+                    if next_status != WORK_ITEM_STATUS_IN_PROGRESS {
+                        return Err(DbError::InvalidInput {
+                            code: "invalid_work_item_evidence",
+                            message: "doneEvidence is only allowed when status is in_progress"
+                                .to_string(),
+                        });
+                    }
+                    if is_provider_checklist_evidence_ref(done_ev) {
+                        return Err(DbError::InvalidInput {
+                            code: ERR_PROVIDER_CHECKLIST_NOT_EVIDENCE,
+                            message: "Provider checklist output (todo_list / TodoWrite) is not verified completion evidence and does not grant run.done."
+                                .to_string(),
+                        });
+                    }
+                }
                 let next_evidence =
                     resolve_next_evidence(Some(&existing), next_status, provided_evidence.clone())?;
 
@@ -1855,12 +1973,21 @@ impl DeskDb {
                     None => existing.verbatim_constraint.clone(),
                 };
 
+                let now = now_iso();
+                let next_done_report = provided_done_evidence.as_ref().map(|evidence| {
+                    SessionWorkItemDoneReport {
+                        evidence: evidence.clone(),
+                        reported_at: now.clone(),
+                    }
+                });
+
                 if next_title == existing.title
                     && next_assignee == existing.assignee
                     && next_depends_on == existing.depends_on
                     && next_constraint == existing.verbatim_constraint
                     && next_status == existing.status
                     && next_evidence == existing.evidence_ref
+                    && next_done_report == existing.done_report
                 {
                     let seq = current_head_seq_on_conn(tx)?;
                     let outcome = TransitionSessionWorkItemOutcome {
@@ -1869,7 +1996,6 @@ impl DeskDb {
                         deduplicated: true,
                     };
                     if let Some(ref key) = idempotency_key {
-                        let now = now_iso();
                         store_mutation_receipt_on_tx(
                             tx,
                             MutationReceiptRecord {
@@ -1887,8 +2013,11 @@ impl DeskDb {
                     return Ok(outcome);
                 }
 
-                let now = now_iso();
                 let next_depends_json = encode_depends_on_json(&next_depends_on);
+                let next_done_report_evidence =
+                    next_done_report.as_ref().map(|r| r.evidence.as_str());
+                let next_done_report_at =
+                    next_done_report.as_ref().map(|r| r.reported_at.as_str());
 
                 tx.execute(
                     "UPDATE session_work_items
@@ -1898,9 +2027,11 @@ impl DeskDb {
                          verbatim_constraint = ?5,
                          status = ?6,
                          evidence_ref = ?7,
+                         done_report_evidence = ?8,
+                         done_report_at = ?9,
                          revision = revision + 1,
-                         updated_at = ?8
-                     WHERE session_id = ?9 AND id = ?1",
+                         updated_at = ?10
+                     WHERE session_id = ?11 AND id = ?1",
                     params![
                         item_id,
                         next_title,
@@ -1909,6 +2040,8 @@ impl DeskDb {
                         next_constraint,
                         next_status,
                         next_evidence,
+                        next_done_report_evidence,
+                        next_done_report_at,
                         now,
                         session_id,
                     ],
