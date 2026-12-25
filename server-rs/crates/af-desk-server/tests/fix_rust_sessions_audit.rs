@@ -3531,6 +3531,31 @@ async fn manual_removal_keeps_head_history_only_commits_until_preserved_by_a_ref
     let reset_sha = reset_on_branch.head();
     run_git_sync(&reset_on_branch.path, &["reset", "--hard", "HEAD~1"]);
 
+    let rebased_twice = lab.folder("rebased-twice");
+    rebased_twice.commit("first feature commit");
+    rebased_twice.commit("second feature commit");
+    fs::write(rebased_twice.repo.join("main-1.txt"), "main 1\n").expect("write main-1");
+    run_git_sync(&rebased_twice.repo, &["add", "main-1.txt"]);
+    run_git_sync(&rebased_twice.repo, &["commit", "-m", "main 1"]);
+    run_git_sync(&rebased_twice.path, &["rebase", "main"]);
+    let middle_rebased_sha = git_stdout_sync(&rebased_twice.path, &["rev-parse", "HEAD~1"]);
+    let tip_rebased_sha = rebased_twice.head();
+    fs::write(rebased_twice.repo.join("main-2.txt"), "main 2\n").expect("write main-2");
+    run_git_sync(&rebased_twice.repo, &["add", "main-2.txt"]);
+    run_git_sync(&rebased_twice.repo, &["commit", "-m", "main 2"]);
+    run_git_sync(&rebased_twice.path, &["rebase", "main"]);
+    let head_reflog = git_stdout_sync(
+        &rebased_twice.path,
+        &["log", "-g", "--format=%H", "HEAD", "--"],
+    );
+    assert!(head_reflog.lines().any(|sha| sha == middle_rebased_sha));
+    let branch_reflog = git_stdout_sync(
+        &rebased_twice.repo,
+        &["log", "-g", "--format=%H", "--branches", "--"],
+    );
+    assert!(!branch_reflog.lines().any(|sha| sha == middle_rebased_sha));
+    assert!(branch_reflog.lines().any(|sha| sha == tip_rebased_sha));
+
     lab.archive_all_ten_days_ago();
     let server = lab.start_server().await;
     let remove = async |folder: &WorkFolder| {
@@ -3564,6 +3589,22 @@ async fn manual_removal_keeps_head_history_only_commits_until_preserved_by_a_ref
     assert!(!reset_on_branch.path.exists());
     assert_eq!(
         git_stdout_sync(&reset_on_branch.repo, &["cat-file", "-t", &reset_sha]),
+        "commit"
+    );
+
+    let (status, body) = remove(&rebased_twice).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["worktree"]["status"], "removed", "{body}");
+    assert!(!rebased_twice.path.exists());
+    assert_eq!(
+        git_stdout_sync(
+            &rebased_twice.repo,
+            &["cat-file", "-t", &middle_rebased_sha]
+        ),
+        "commit"
+    );
+    assert_eq!(
+        git_stdout_sync(&rebased_twice.repo, &["cat-file", "-t", &tip_rebased_sha]),
         "commit"
     );
 
