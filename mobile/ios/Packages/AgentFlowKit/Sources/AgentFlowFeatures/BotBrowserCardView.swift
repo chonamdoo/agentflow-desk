@@ -177,7 +177,9 @@ public struct BotBrowserCardView: View {
             }
         }
         .onChange(of: wallRequest?.failureMessage) { _, failure in
-            if failure != nil {
+            if failure != nil,
+               let wall = activity.wallAlert,
+               wallRequest?.answers(runId: wall.runId, wallAt: wall.at) == true {
                 wallPostponed = false
             }
         }
@@ -260,7 +262,7 @@ public struct BotBrowserCardView: View {
             }
             .padding(.horizontal, AgentFlowSpace.u3)
             .padding(.vertical, AgentFlowSpace.u2)
-            .frame(minHeight: 44)
+            .frame(minHeight: AgentFlowLayout.controlMinHeight)
             .background(shape.fill(palette.s1))
             .overlay(shape.strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
             .contentShape(shape)
