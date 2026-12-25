@@ -562,14 +562,36 @@ pub fn scan_dead_writes(repo_root: &Path) -> Result<Vec<DeadWriteFinding>, Strin
         }
         for path in walk_files(&root_dir, &["rs"]) {
             let rel = to_rel_posix(&path, repo_root);
+            let is_test_file = is_rust_test_path(&rel);
             let src =
                 fs::read_to_string(&path).map_err(|err| format!("failed to read {rel}: {err}"))?;
             let ast = syn::parse_file(&src)
                 .map_err(|err| format!("failed to parse Rust file {rel}: {err}"))?;
+            let is_target_crate = (rel.starts_with("server-rs/crates/af-desk-server/src/")
+                || rel.starts_with("server-rs/crates/af-desk-db/src/"))
+                && !is_test_file;
+            let mut part = AstPartitioner::new(&rel, is_target_crate);
+            part.visit_items(&ast.items, is_test_file);
+            let local_consts = if !is_test_file
+                && rel.starts_with("server-rs/crates/")
+                && !rel.starts_with("server-rs/crates/af-adr-lint/")
+                && part.prod.string_literals.iter().any(|(_, s)| s.contains('{'))
+            {
+                collect_local_str_consts(&ast.items)
+            } else {
+                BTreeMap::new()
+            };
+            let keep_ast = !is_test_file
+                && (rel == "server-rs/crates/af-desk-db/src/settings.rs"
+                    || rel == "experiments/desk-gpui/crates/desk-gpui/src/settings_pane.rs");
             parsed_files.push(ParsedRustFile {
                 rel,
-                is_test_file: is_rust_test_path(&to_rel_posix(&path, repo_root)),
-                ast,
+                is_test_file,
+                ast: keep_ast.then_some(ast),
+                decls: part.decls,
+                prod: part.prod,
+                test_refs: part.test.refs,
+                local_consts,
             });
         }
     }
@@ -587,7 +609,11 @@ pub fn scan_dead_writes(repo_root: &Path) -> Result<Vec<DeadWriteFinding>, Strin
 struct ParsedRustFile {
     rel: String,
     is_test_file: bool,
-    ast: syn::File,
+    ast: Option<syn::File>,
+    decls: Vec<PubFnDecl>,
+    prod: RefCollector,
+    test_refs: BTreeSet<String>,
+    local_consts: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone)]
@@ -909,15 +935,10 @@ fn collect_test_only_pub_fns(files: &[ParsedRustFile], findings: &mut Vec<DeadWr
     let mut test_refs = BTreeSet::new();
 
     for file in files {
-        let is_target_crate = (file.rel.starts_with("server-rs/crates/af-desk-server/src/")
-            || file.rel.starts_with("server-rs/crates/af-desk-db/src/"))
-            && !file.is_test_file;
-        let mut part = AstPartitioner::new(&file.rel, is_target_crate);
-        part.visit_items(&file.ast.items, file.is_test_file);
-        all_decls.extend(part.decls);
+        all_decls.extend(file.decls.iter().cloned());
         if !file.rel.starts_with("server-rs/crates/af-adr-lint/") {
-            prod_refs.extend(part.prod.refs);
-            test_refs.extend(part.test.refs);
+            prod_refs.extend(file.prod.refs.iter().cloned());
+            test_refs.extend(file.test_refs.iter().cloned());
         }
     }
 
@@ -962,15 +983,12 @@ fn collect_dead_db_columns(
         if file.rel.starts_with("server-rs/crates/af-adr-lint/") {
             continue;
         }
-        let local_consts = collect_local_str_consts(&file.ast.items);
-        let mut part = AstPartitioner::new(&file.rel, false);
-        part.visit_items(&file.ast.items, false);
-        for (line, lit) in part.prod.string_literals {
-            let expanded = expand_local_str_consts(&lit, &local_consts);
+        for (line, lit) in &file.prod.string_literals {
+            let expanded = expand_local_str_consts(lit, &file.local_consts);
             if file.rel.starts_with("server-rs/crates/af-desk-db/src/") {
                 parse_sql_schema(&expanded, &mut tables);
             }
-            prod_sql_literals.push((file.rel.clone(), line, expanded));
+            prod_sql_literals.push((file.rel.clone(), *line, expanded));
         }
     }
 
@@ -1645,10 +1663,12 @@ fn collect_dead_setting_keys(
         if file.is_test_file {
             continue;
         }
-        if file.rel == "server-rs/crates/af-desk-db/src/settings.rs" {
+        if file.rel == "server-rs/crates/af-desk-db/src/settings.rs"
+            && let Some(ast) = &file.ast
+        {
             analyze_settings_rs(
                 &file.rel,
-                &file.ast.items,
+                &ast.items,
                 &mut candidates,
                 &mut mapped_struct_fields,
                 &mut settings_reader_literals,
@@ -1656,24 +1676,24 @@ fn collect_dead_setting_keys(
             );
             continue;
         }
-        if file.rel == "experiments/desk-gpui/crates/desk-gpui/src/settings_pane.rs" {
-            extract_gpui_settings_writes(&file.rel, &file.ast.items, &mut candidates);
+        if file.rel == "experiments/desk-gpui/crates/desk-gpui/src/settings_pane.rs"
+            && let Some(ast) = &file.ast
+        {
+            extract_gpui_settings_writes(&file.rel, &ast.items, &mut candidates);
             continue;
         }
         if file.rel.starts_with("server-rs/crates/af-desk-server/src/")
             || file.rel.starts_with("server-rs/crates/af-desk-db/src/")
         {
-            let mut part = AstPartitioner::new(&file.rel, false);
-            part.visit_items(&file.ast.items, false);
-            let file_strings: BTreeSet<String> = part
+            let file_strings: BTreeSet<String> = file
                 .prod
                 .string_literals
-                .into_iter()
-                .map(|(_, s)| s)
+                .iter()
+                .map(|(_, s)| s.clone())
                 .collect();
             external_strings_by_file.push(file_strings);
-            external_field_accesses.extend(part.prod.field_accesses);
-            external_fn_refs.extend(part.prod.refs);
+            external_field_accesses.extend(file.prod.field_accesses.iter().cloned());
+            external_fn_refs.extend(file.prod.refs.iter().cloned());
         }
     }
 
