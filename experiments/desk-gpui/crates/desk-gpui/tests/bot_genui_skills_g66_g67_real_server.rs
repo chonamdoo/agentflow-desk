@@ -134,7 +134,7 @@ fn write_fake_codex_and_af(bin_dir: &Path, data_dir: &Path, prompt_log: &Path) -
     std::fs::write(
         &codex_bin,
         format!(
-            "#!/bin/sh\nset -eu\nfor arg do last=$arg; done\nprintf '%s\\n---TURN---\\n' \"$last\" >> \"{}\"\nprintf '%s\\n' '{{\"type\":\"thread.started\",\"thread_id\":\"gpui-real-thread\"}}'\n{reply_cases}printf '%s\\n' '{{\"type\":\"item.completed\",\"item\":{{\"id\":\"m1\",\"type\":\"agent_message\",\"text\":\"GPUI 실서버 턴 완료\"}}}}'\n",
+            "#!/bin/sh\nset -eu\nlast=\"\"\nfor arg do last=$arg; done\nif [ \"$last\" = \"-\" ]; then last=$(/bin/cat); fi\nprintf '%s\\n---TURN---\\n' \"$last\" >> \"{}\"\nprintf '%s\\n' '{{\"type\":\"thread.started\",\"thread_id\":\"gpui-real-thread\"}}'\n{reply_cases}printf '%s\\n' '{{\"type\":\"item.completed\",\"item\":{{\"id\":\"m1\",\"type\":\"agent_message\",\"text\":\"GPUI 실서버 턴 완료\"}}}}'\n",
             prompt_log.display()
         ),
     )

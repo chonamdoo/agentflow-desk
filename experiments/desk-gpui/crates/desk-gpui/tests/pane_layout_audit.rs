@@ -4833,7 +4833,7 @@ fn measure_settings_computer_control(
         let content = pane.update(cx, |p, cx| {
             p.render_pane_content(ThemePalette::for_mode(theme), true, true, cx)
         });
-        let measured = div().w_full().max_w(px(760.0)).child(content);
+        let measured = div().w_full().max_w(px(760.0)).min_w_0().child(content);
         let wrapper = div()
             .w(px(container_w))
             .px(px(24.0))
@@ -5943,7 +5943,7 @@ fn measure_settings_all_tabs(
         let content = pane.update(cx, |p, cx| {
             p.render_pane_content(ThemePalette::for_mode(theme), true, true, cx)
         });
-        let measured = div().w_full().max_w(px(760.0)).child(content);
+        let measured = div().w_full().max_w(px(760.0)).min_w_0().child(content);
         let wrapper = div()
             .w(px(container_w))
             .px(px(24.0))

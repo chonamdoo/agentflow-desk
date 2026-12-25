@@ -2256,7 +2256,6 @@ impl SettingsPane {
             .child(
                 div()
                     .flex_shrink_0()
-                    .min_w_0()
                     .max_w_full()
                     .flex()
                     .flex_wrap()
@@ -2590,6 +2589,7 @@ impl SettingsPane {
         {
             let notice = div()
                 .w_full()
+                .max_w_full()
                 .flex_shrink_0()
                 .px(px(space::S3U))
                 .py(px(space::S2U))
@@ -2603,7 +2603,7 @@ impl SettingsPane {
                 .child(COMPUTER_ADHOC_SIGNING_NOTICE);
             card = card.child(self.probe_children(
                 "computer-control-signing-notice",
-                div().w_full().flex_shrink_0().child(notice),
+                div().w_full().max_w_full().flex_shrink_0().child(notice),
             ));
         }
 
@@ -2619,6 +2619,7 @@ impl SettingsPane {
             };
             let banner = div()
                 .w_full()
+                .max_w_full()
                 .flex_shrink_0()
                 .px(px(space::S3U))
                 .py(px(space::S2U))
@@ -2632,7 +2633,7 @@ impl SettingsPane {
                 .child(feedback.clone());
             card = card.child(self.probe_children(
                 "computer-control-feedback",
-                div().w_full().flex_shrink_0().child(banner),
+                div().w_full().max_w_full().flex_shrink_0().child(banner),
             ));
         }
 
@@ -2642,6 +2643,7 @@ impl SettingsPane {
 
         let actions = div()
             .w_full()
+            .max_w_full()
             .flex_shrink_0()
             .flex()
             .flex_wrap()
@@ -2788,7 +2790,11 @@ impl SettingsPane {
         let probed_card = self.probe_children("computer-control-card-children", card);
         self.probe_children(
             "computer-control-card",
-            div().w_full().flex_shrink_0().child(probed_card),
+            div()
+                .w_full()
+                .max_w_full()
+                .flex_shrink_0()
+                .child(probed_card),
         )
     }
 
@@ -2964,7 +2970,7 @@ impl SettingsPane {
 
         self.probe_children(
             "response-style-card",
-            div().w_full().flex_shrink_0().child(card),
+            div().w_full().max_w_full().flex_shrink_0().child(card),
         )
     }
 
