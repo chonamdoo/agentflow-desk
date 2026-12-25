@@ -120,9 +120,8 @@ pub(crate) async fn start_queued_turn_or_hold(
         let expired_changed = flush_expired_mobile_devices_from_batch3(d, &state_check)?;
         let connected = connected_standard_mobile_device_ids(&state_check);
         let calls = crate::session_runner::calls_a_bot(d, &json!({ "text": &prompt }))?;
-        let (outcome, changed) = d.start_queued_session_turn_checked(
-            &sid, &tid, &trid, calls, &connected, allow_held,
-        )?;
+        let (outcome, changed) =
+            d.start_queued_session_turn_checked(&sid, &tid, &trid, calls, &connected, allow_held)?;
         if outcome == PreStartTurnOutcome::Ready {
             crate::policy_shadow::take_queued_turn_provenance_db(d, &sid, &trid);
         }
@@ -171,11 +170,7 @@ pub(crate) fn park_queued_turn(
     }
 }
 
-pub(crate) fn remove_queued_turn_wakes(
-    state: &Batch3State,
-    session_id: &str,
-    turn_ids: &[String],
-) {
+pub(crate) fn remove_queued_turn_wakes(state: &Batch3State, session_id: &str, turn_ids: &[String]) {
     for turn_id in turn_ids {
         state.take_queued_turn_wake(session_id, turn_id);
     }

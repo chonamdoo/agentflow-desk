@@ -4898,8 +4898,7 @@ async fn handle_sign_out(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
         };
         if host_matches {
             let sid = verified.session_id;
-            if let Err(err) =
-                revoke_devices_and_hold_atomic(ctx, std::slice::from_ref(&sid)).await
+            if let Err(err) = revoke_devices_and_hold_atomic(ctx, std::slice::from_ref(&sid)).await
             {
                 return with_no_store(json_error_opts(
                     StatusCode::INTERNAL_SERVER_ERROR,

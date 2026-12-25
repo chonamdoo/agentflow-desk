@@ -364,7 +364,12 @@ pub(crate) fn guard_send_now_owner_turn_on_tx(
     is_owner: bool,
 ) -> Result<bool, DbError> {
     let pos = queued_turn_position_on_conn(tx, sid, turn_id)?;
-    if !is_owner && matches!(pos, QueuedTurnPosition::Held | QueuedTurnPosition::BehindHeld) {
+    if !is_owner
+        && matches!(
+            pos,
+            QueuedTurnPosition::Held | QueuedTurnPosition::BehindHeld
+        )
+    {
         let message = if pos == QueuedTurnPosition::Held {
             OWNER_REQUIRED_HELD_MESSAGE
         } else {
@@ -809,9 +814,8 @@ impl DeskDb {
 
     pub fn list_revoked_mobile_device_ids(&self) -> Result<HashSet<String>, DbError> {
         self.with_conn(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT device_id FROM mobile_device_state WHERE state = 'revoked'",
-            )?;
+            let mut stmt =
+                conn.prepare("SELECT device_id FROM mobile_device_state WHERE state = 'revoked'")?;
             let rows = stmt
                 .query_map([], |r| r.get::<_, String>(0))?
                 .collect::<Result<HashSet<_>, _>>()?;
@@ -1047,9 +1051,7 @@ impl DeskDb {
         role: &str,
         project_id: Option<&str>,
     ) -> Result<(), DbError> {
-        self.with_conn(|conn| {
-            ensure_role_sessions_archivable_no_held_on_tx(conn, role, project_id)
-        })
+        self.with_conn(|conn| ensure_role_sessions_archivable_no_held_on_tx(conn, role, project_id))
     }
 
     pub fn ensure_project_archivable_no_held(&self, project_id: &str) -> Result<(), DbError> {
@@ -1098,7 +1100,10 @@ impl DeskDb {
         })
     }
 
-    pub fn clear_non_held_queued_turn_provenance(&self, session_id: &str) -> Result<usize, DbError> {
+    pub fn clear_non_held_queued_turn_provenance(
+        &self,
+        session_id: &str,
+    ) -> Result<usize, DbError> {
         let prefix = format!("{QUEUED_TURN_PROVENANCE_PREFIX}{session_id}:");
         let upper = prefix_upper_bound(&prefix);
         self.with_conn(|conn| {

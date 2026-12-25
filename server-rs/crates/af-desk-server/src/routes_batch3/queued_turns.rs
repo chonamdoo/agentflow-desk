@@ -111,13 +111,7 @@ async fn refuse_unless_owner_or_phone(
             "이 작업은 읽기 전용 휴대폰에서 할 수 없어요.",
         ));
     }
-    let owner_required = |msg: &str| {
-        Some(ctx.err(
-            StatusCode::FORBIDDEN,
-            "owner_required",
-            msg,
-        ))
-    };
+    let owner_required = |msg: &str| Some(ctx.err(StatusCode::FORBIDDEN, "owner_required", msg));
     if ctx.actor != crate::routes_batch2::SCOPE_MOBILE_STANDARD {
         return owner_required("Only the owner can change this queued message");
     }

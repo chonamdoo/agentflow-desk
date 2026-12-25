@@ -94,18 +94,18 @@ async fn call_as_actor(
         .await
         .expect("batch3 queue route");
     let status = resp.status();
-    let raw = resp
-        .into_body()
-        .collect()
-        .await
-        .expect("body")
-        .to_bytes();
+    let raw = resp.into_body().collect().await.expect("body").to_bytes();
     (status, serde_json::from_slice(&raw).unwrap_or(Value::Null))
 }
 
 fn assert_no_device_id_leak(value: &Value, secret_ids: &[&str], label: &str) {
     let rendered = value.to_string();
-    for forbidden in ["deviceId", "senderDeviceId", "device_id", "sender_device_id"] {
+    for forbidden in [
+        "deviceId",
+        "senderDeviceId",
+        "device_id",
+        "sender_device_id",
+    ] {
         assert!(
             !rendered.contains(forbidden),
             "{label} leaked key {forbidden}: {rendered}"
@@ -314,9 +314,7 @@ async fn phone_disconnect_holds_queued_message_until_owner_sends_it() {
     let held_queued_event = after_revoke_events
         .iter()
         .find(|(t, p)| {
-            t == "message.queued"
-                && p["message"]["id"] == msg_id
-                && p["message"]["state"] == "held"
+            t == "message.queued" && p["message"]["id"] == msg_id && p["message"]["state"] == "held"
         })
         .map(|(_, p)| p)
         .expect("re-emitted message.queued");
@@ -357,7 +355,8 @@ async fn phone_disconnect_holds_queued_message_until_owner_sends_it() {
     tokio::time::timeout(TIMEOUT, async {
         loop {
             let snap = snapshot(&harness, &sid).await;
-            if snap["turns"][0]["status"] == "completed" && harness.server().active_turn_count() == 0
+            if snap["turns"][0]["status"] == "completed"
+                && harness.server().active_turn_count() == 0
             {
                 break;
             }
@@ -427,7 +426,11 @@ async fn phone_disconnect_holds_queued_message_until_owner_sends_it() {
             json!({ "text": "forbidden" }),
         )
         .await;
-        assert_eq!(st, StatusCode::FORBIDDEN, "repaired {method} {path}: {denied}");
+        assert_eq!(
+            st,
+            StatusCode::FORBIDDEN,
+            "repaired {method} {path}: {denied}"
+        );
         assert_eq!(denied["error"]["code"], "owner_required", "{denied}");
 
         let (bot_st, bot_denied) = call_as_actor(
@@ -438,8 +441,15 @@ async fn phone_disconnect_holds_queued_message_until_owner_sends_it() {
             json!({ "text": "forbidden" }),
         )
         .await;
-        assert_eq!(bot_st, StatusCode::FORBIDDEN, "bot {method} {path}: {bot_denied}");
-        assert_eq!(bot_denied["error"]["code"], "owner_required", "{bot_denied}");
+        assert_eq!(
+            bot_st,
+            StatusCode::FORBIDDEN,
+            "bot {method} {path}: {bot_denied}"
+        );
+        assert_eq!(
+            bot_denied["error"]["code"], "owner_required",
+            "{bot_denied}"
+        );
     }
     let (other_st, other_denied) = call_as(
         &harness,
@@ -450,7 +460,10 @@ async fn phone_disconnect_holds_queued_message_until_owner_sends_it() {
     )
     .await;
     assert_eq!(other_st, StatusCode::FORBIDDEN, "{other_denied}");
-    assert_eq!(other_denied["error"]["code"], "owner_required", "{other_denied}");
+    assert_eq!(
+        other_denied["error"]["code"], "owner_required",
+        "{other_denied}"
+    );
 
     let (arch_st, arch_err) = harness
         .request(
@@ -460,7 +473,10 @@ async fn phone_disconnect_holds_queued_message_until_owner_sends_it() {
         )
         .await;
     assert_eq!(arch_st, StatusCode::CONFLICT, "{arch_err}");
-    assert_eq!(arch_err["error"]["code"], "held_messages_pending", "{arch_err}");
+    assert_eq!(
+        arch_err["error"]["code"], "held_messages_pending",
+        "{arch_err}"
+    );
     let (detail_st, detail_after_arch) = harness
         .request(Method::GET, &format!("/api/sessions/{sid}"), None)
         .await;

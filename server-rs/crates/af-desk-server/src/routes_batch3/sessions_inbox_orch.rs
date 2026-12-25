@@ -5308,7 +5308,8 @@ async fn handle_queue(
             let data_dir_for_db = ctx.data_dir.to_path_buf();
             let edited_id = mid_owned.clone();
             let res = run_db(ctx.db, move |db| {
-                let result = db.update_queued_message_checked(&sid, &mid_owned, &input, is_owner)?;
+                let result =
+                    db.update_queued_message_checked(&sid, &mid_owned, &input, is_owner)?;
                 if !saved_attachments.is_empty() {
                     let project_id = db.get_session(&sid).ok().and_then(|s| s.project_id);
                     register_saved_attachments_as_artifacts_on_db(

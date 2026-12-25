@@ -1534,9 +1534,8 @@ impl DeskDb {
         is_owner: bool,
     ) -> Result<QueuedSessionTurnWithAttachments, DbError> {
         self.with_write_tx(|tx| {
-            let is_held = crate::held_queue::guard_send_now_owner_turn_on_tx(
-                tx, sid, turn_id, is_owner,
-            )?;
+            let is_held =
+                crate::held_queue::guard_send_now_owner_turn_on_tx(tx, sid, turn_id, is_owner)?;
             ensure_session_worktree_available_on_conn(tx, sid)?;
             let now = now_iso();
             if is_owner && is_held {
