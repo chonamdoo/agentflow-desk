@@ -1739,6 +1739,7 @@ function ScopedBotsPage({
       if ((!trimmed && !upload?.attachments.length) || runBusyByBotIdRef.current[botId])
         return false;
       setBotRunBusy(botId, true);
+      setDispatchError(null);
       setDispatchError(null, botErrorScope(botId));
       const authEpoch = getComposerDraftAuthEpoch();
       const clientMessageId =
@@ -1875,21 +1876,15 @@ function ScopedBotsPage({
             ),
           );
           if (effectiveSelectedBotIdRef.current !== evt.botId) return;
-          setStatus((prev) => ({
-            estop: typeof evt.estop === "boolean" ? evt.estop : (prev?.estop ?? false),
-            ...(prev?.updatedAt !== undefined ? { updatedAt: prev.updatedAt } : {}),
-            ...(prev?.estopEpoch !== undefined ? { estopEpoch: prev.estopEpoch } : {}),
-            ...(prev?.policyEpoch !== undefined ? { policyEpoch: prev.policyEpoch } : {}),
-            ...(prev?.guaranteeGrade !== undefined ? { guaranteeGrade: prev.guaranteeGrade } : {}),
-            runDriverRunning: prev?.runDriverRunning ?? false,
-            classBEnabled: prev?.classBEnabled ?? false,
-            arbiterOwner: evt.arbiterOwner ?? prev?.arbiterOwner ?? null,
-            takeoverState: evt.takeoverState ?? prev?.takeoverState ?? null,
-            ...(prev?.activeBrokerGrants !== undefined
-              ? { activeBrokerGrants: prev.activeBrokerGrants }
-              : {}),
-            ...(prev?.afBridgeReady !== undefined ? { afBridgeReady: prev.afBridgeReady } : {}),
-          }));
+          setStatus((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  arbiterOwner: evt.arbiterOwner ?? prev.arbiterOwner ?? null,
+                  takeoverState: evt.takeoverState ?? prev.takeoverState ?? null,
+                }
+              : prev,
+          );
           setLiveComputerFrame((prev) => ({
             botId: evt.botId,
             timestamp: evt.at ?? Date.now(),

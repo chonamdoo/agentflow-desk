@@ -96,7 +96,7 @@ function ActiveBrowserPanel({ sessionId }: { sessionId: string }) {
         <EmptyState
           icon={<Globe />}
           title={
-            browser.fatalError.code === "unauthorized"
+            browser.fatalError.code === "unauthorized" || browser.fatalError.status === 401
               ? lang === "ko"
                 ? "다시 로그인한 뒤 브라우저 화면을 열어 주세요"
                 : "Sign in again to open the session browser"
