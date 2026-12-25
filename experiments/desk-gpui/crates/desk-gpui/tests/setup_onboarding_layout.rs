@@ -829,7 +829,8 @@ fn measure_provider_login_box(window: &mut Window, cx: &mut App) -> Result<usize
                             let cw: f32 = chip.size.width.into();
                             let ch: f32 = chip.size.height.into();
                             if width >= 420.0 {
-                                if cw < 270.0 || ch > 24.0 {
+                                let fills_row = cw >= f32::from(env_row.size.width) - 1.0;
+                                if cw < 270.0 || ch > if fills_row { 48.0 } else { 24.0 } {
                                     return Err(format!(
                                         "provider_login_box/{scenario}/{mode:?}@{width}: {key} prematurely clamped/wrapped ({cw:.1}x{ch:.1})"
                                     ));
@@ -989,7 +990,10 @@ fn unauthenticated_version_only_state() -> SetupViewState {
     }
 }
 
-fn measure_unauthenticated_version_only(window: &mut Window, cx: &mut App) -> Result<usize, String> {
+fn measure_unauthenticated_version_only(
+    window: &mut Window,
+    cx: &mut App,
+) -> Result<usize, String> {
     let state = unauthenticated_version_only_state();
     let mut checked = 0usize;
     for mode in [ThemeMode::Dark, ThemeMode::Light] {

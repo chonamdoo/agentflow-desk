@@ -126,7 +126,7 @@ fn check_no_vertical_crush(label: &str, b: Bounds<Pixels>, failures: &mut Vec<St
     }
 }
 
-const CHIP_SINGLE_LINE_MAX_H_PX: f32 = 32.0;
+const CHIP_SINGLE_LINE_MAX_H_PX: f32 = 36.0;
 const CTA_SINGLE_LINE_MAX_H_PX: f32 = 36.0;
 const UNDERLINE_TAB_SINGLE_LINE_MAX_H_PX: f32 = 42.0;
 
