@@ -139,7 +139,7 @@ impl Server {
         ] {
             self.request("/api/mcp-marketplace/install",Some(json!({
                 "installId":install,"catalogId":"custom","name":name,"publisher":"test","trustTier":"community_pinned",
-                "category":"dev_code","transport":"stdio","riskTier":"read_only","pinnedVersion":"1.0.0","enabled":enabled,
+                "category":"dev_code","transport":"stdio","riskTier":"read_only","pinnedVersion":"1.0.0","enabled":enabled,"confirmedByOwner":true,
                 "specWithoutSecrets":{"type":"stdio","command":"/usr/bin/true","args":[]},
                 "secrets":{},"targetProviders":["claude"],"targetBotIds":[id]
             })),Some(201)).await?;

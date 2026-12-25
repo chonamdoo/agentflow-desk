@@ -677,6 +677,7 @@ async fn direct_install_and_remote_catalog_cannot_downgrade_filesystem_to_read_o
                 "riskTier": "read_only",
                 "pinnedVersion": "2025.3.28",
                 "enabled": true,
+                "confirmedByOwner": true,
                 "specWithoutSecrets": {
                     "type": "stdio",
                     "command": "npx",

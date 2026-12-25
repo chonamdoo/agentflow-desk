@@ -1727,6 +1727,46 @@ impl DeskDb {
                         required_secrets_json = excluded.required_secrets_json,
                         target_providers_json = excluded.target_providers_json,
                         target_bot_ids_json = excluded.target_bot_ids_json,
+                        last_test_ok = CASE
+                            WHEN mcp_marketplace_installs.catalog_id != excluded.catalog_id
+                              OR mcp_marketplace_installs.transport != excluded.transport
+                              OR mcp_marketplace_installs.spec_without_secrets_json != excluded.spec_without_secrets_json
+                              OR mcp_marketplace_installs.vault_refs_json != excluded.vault_refs_json
+                            THEN NULL
+                            ELSE mcp_marketplace_installs.last_test_ok
+                        END,
+                        last_test_error = CASE
+                            WHEN mcp_marketplace_installs.catalog_id != excluded.catalog_id
+                              OR mcp_marketplace_installs.transport != excluded.transport
+                              OR mcp_marketplace_installs.spec_without_secrets_json != excluded.spec_without_secrets_json
+                              OR mcp_marketplace_installs.vault_refs_json != excluded.vault_refs_json
+                            THEN NULL
+                            ELSE mcp_marketplace_installs.last_test_error
+                        END,
+                        last_tool_count = CASE
+                            WHEN mcp_marketplace_installs.catalog_id != excluded.catalog_id
+                              OR mcp_marketplace_installs.transport != excluded.transport
+                              OR mcp_marketplace_installs.spec_without_secrets_json != excluded.spec_without_secrets_json
+                              OR mcp_marketplace_installs.vault_refs_json != excluded.vault_refs_json
+                            THEN NULL
+                            ELSE mcp_marketplace_installs.last_tool_count
+                        END,
+                        tool_manifest_sha256 = CASE
+                            WHEN mcp_marketplace_installs.catalog_id != excluded.catalog_id
+                              OR mcp_marketplace_installs.transport != excluded.transport
+                              OR mcp_marketplace_installs.spec_without_secrets_json != excluded.spec_without_secrets_json
+                              OR mcp_marketplace_installs.vault_refs_json != excluded.vault_refs_json
+                            THEN NULL
+                            ELSE mcp_marketplace_installs.tool_manifest_sha256
+                        END,
+                        discovered_tools_json = CASE
+                            WHEN mcp_marketplace_installs.catalog_id != excluded.catalog_id
+                              OR mcp_marketplace_installs.transport != excluded.transport
+                              OR mcp_marketplace_installs.spec_without_secrets_json != excluded.spec_without_secrets_json
+                              OR mcp_marketplace_installs.vault_refs_json != excluded.vault_refs_json
+                            THEN '[]'
+                            ELSE mcp_marketplace_installs.discovered_tools_json
+                        END,
                         updated_at = excluded.updated_at",
                     params![
                         iid,
