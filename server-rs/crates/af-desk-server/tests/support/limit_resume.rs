@@ -821,9 +821,7 @@ async fn a_chat_on_the_stored_default_sign_in_resumes_under_a_default_only_allow
 async fn a_chat_whose_sign_in_is_gone_resumes_on_no_other_sign_in() {
     let mut cases = Vec::new();
     for change in ["off", "removed"] {
-        for provider in [SupportedProvider::ALL[0]] {
-            cases.push((change, provider));
-        }
+        cases.push((change, SupportedProvider::ALL[0]));
     }
     futures_util::future::join_all(cases.into_iter().map(|(change, provider)| async move {
         let id = provider.id();
