@@ -27,6 +27,8 @@ pub const ENTRIES: &[GalleryEntry] = &[
             super::sv(&[
                 "id:settings-pr-feedback-row",
                 "PR 검사 실패 · 리뷰 자동 전달",
+                "보조 모델을 직접 고른 때만 만들어요. 고르면 답이 끝날 때마다 그 모델을 한 번 더 불러요.",
+                "id:settings-followups-open-utility-model",
             ])
         }),
         min_nodes: None,
@@ -47,6 +49,8 @@ pub const ENTRIES: &[GalleryEntry] = &[
             super::sv(&[
                 "!id:settings-pr-feedback-row",
                 "!text:PR 검사 실패 · 리뷰 자동 전달",
+                "보조 모델을 직접 고른 때만 만들어요. 고르면 답이 끝날 때마다 그 모델을 한 번 더 불러요.",
+                "!id:settings-followups-open-utility-model",
             ])
         }),
         min_nodes: None,
