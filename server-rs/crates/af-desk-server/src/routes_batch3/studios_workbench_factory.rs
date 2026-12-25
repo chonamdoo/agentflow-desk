@@ -788,12 +788,14 @@ fn git_subcommand_label<'a>(args: &'a [&'a str]) -> &'a str {
     "command"
 }
 
-async fn reap_git_child_on_timeout(child: &mut tokio::process::Child) {
+async fn reap_git_child_on_timeout(child: &mut tokio::process::Child, saved_pgid: Option<u32>) {
     #[cfg(unix)]
-    if let Some(pgid) = child.id() {
+    if let Some(pgid) = child.id().or(saved_pgid) {
         crate::process_group::reap_held_process_group(child, pgid, GIT_TIMEOUT_GRACE).await;
         return;
     }
+    #[cfg(not(unix))]
+    let _ = saved_pgid;
     let _ = child.kill().await;
     let _ = child.wait().await;
 }
@@ -827,6 +829,7 @@ async fn run_git_with_timeout_and_stdin(
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("Failed to spawn git: {e}"))?;
+    let child_pid = child.id();
     let writer_guard = match (stdin_bytes, child.stdin.take()) {
         (Some(payload), Some(mut pipe)) => AbortOnDrop(Some(tokio::spawn(async move {
             let _ = pipe.write_all(&payload).await;
@@ -871,7 +874,7 @@ async fn run_git_with_timeout_and_stdin(
             drop(writer_guard);
             drop(stdout);
             drop(stderr);
-            reap_git_child_on_timeout(&mut child).await;
+            reap_git_child_on_timeout(&mut child, child_pid).await;
             Err(format!(
                 "git {} timed out after {}s",
                 git_subcommand_label(args),
@@ -1040,8 +1043,15 @@ fn parse_nul_utf8_paths(raw: &[u8]) -> Vec<String> {
         .collect()
 }
 
-fn parse_unmerged_stage_masks_z(raw: &[u8]) -> std::collections::BTreeMap<String, u8> {
-    let mut map = std::collections::BTreeMap::new();
+#[derive(Default)]
+struct UnmergedEntry {
+    stage_mask: u8,
+    stages: Vec<(String, String)>,
+}
+
+fn parse_unmerged_entries_z(raw: &[u8]) -> std::collections::BTreeMap<String, UnmergedEntry> {
+    let mut map: std::collections::BTreeMap<String, UnmergedEntry> =
+        std::collections::BTreeMap::new();
     for entry in raw.split(|&b| b == 0) {
         if entry.is_empty() {
             continue;
@@ -1050,7 +1060,10 @@ fn parse_unmerged_stage_masks_z(raw: &[u8]) -> std::collections::BTreeMap<String
             continue;
         };
         let meta = std::str::from_utf8(&entry[..tab_idx]).unwrap_or("");
-        let stage_mask = match meta.split_whitespace().nth(2) {
+        let mut fields = meta.split_whitespace();
+        let mode = fields.next().unwrap_or("").to_string();
+        let oid = fields.next().unwrap_or("").to_ascii_lowercase();
+        let stage_mask = match fields.next() {
             Some("1") => 1u8 << 1,
             Some("2") => 1u8 << 2,
             Some("3") => 1u8 << 3,
@@ -1061,7 +1074,11 @@ fn parse_unmerged_stage_masks_z(raw: &[u8]) -> std::collections::BTreeMap<String
             .ok()
             .and_then(normalize_git_repo_rel_path)
             .unwrap_or_else(|| String::from_utf8_lossy(path_bytes).into_owned());
-        *map.entry(key).or_insert(0) |= stage_mask;
+        let record = map.entry(key).or_default();
+        record.stage_mask |= stage_mask;
+        if stage_mask != 0 {
+            record.stages.push((mode, oid));
+        }
     }
     map
 }
@@ -1123,12 +1140,252 @@ fn parse_batch_blob_header(header: &str) -> Option<(&str, u64)> {
     Some((oid, size))
 }
 
+enum BlobInspection {
+    OversizedOrInvalid,
+    Bytes(Vec<u8>),
+}
+
+async fn fetch_cat_file_blobs(
+    repo_root: &Path,
+    oids: &std::collections::BTreeSet<String>,
+) -> Result<std::collections::BTreeMap<String, BlobInspection>, GitRefusal> {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+    let mut result = std::collections::BTreeMap::new();
+    if oids.is_empty() {
+        return Ok(result);
+    }
+
+    let mut check_stdin = Vec::new();
+    for oid in oids {
+        check_stdin.extend_from_slice(oid.as_bytes());
+        check_stdin.push(b'\n');
+    }
+    let check_out = run_git_with_timeout_and_stdin(
+        repo_root,
+        &[
+            "cat-file",
+            "--batch-check=%(objectname) %(objecttype) %(objectsize)",
+        ],
+        true,
+        GIT_COMMAND_TIMEOUT,
+        Some(check_stdin),
+    )
+    .await
+    .map_err(|msg| (StatusCode::INTERNAL_SERVER_ERROR, "git_commit_failed", msg))?;
+    if !check_out.status.success() {
+        return Err(git_commit_output_error(&check_out));
+    }
+
+    let mut eligible_oids = Vec::new();
+    for line in String::from_utf8_lossy(&check_out.stdout).lines() {
+        if let Some((oid, size)) = parse_batch_blob_header(line)
+            && size <= MAX_CONFLICT_SCAN_BYTES
+            && oids.contains(oid)
+        {
+            eligible_oids.push(oid.to_string());
+        }
+    }
+    for oid in oids {
+        if !eligible_oids.contains(oid) {
+            result.insert(oid.clone(), BlobInspection::OversizedOrInvalid);
+        }
+    }
+    if eligible_oids.is_empty() {
+        return Ok(result);
+    }
+
+    let mut batch_stdin = Vec::new();
+    for oid in &eligible_oids {
+        batch_stdin.extend_from_slice(oid.as_bytes());
+        batch_stdin.push(b'\n');
+    }
+    let mut cmd = crate::git_env::git_tokio_command();
+    crate::publish_credential::strip_publish_credential_env(&mut cmd);
+    cmd.env("GIT_OPTIONAL_LOCKS", "0")
+        .args(["cat-file", "--batch"])
+        .current_dir(repo_root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
+    let mut child = cmd.spawn().map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "git_commit_failed",
+            format!("Failed to spawn git: {e}"),
+        )
+    })?;
+    let child_pid = child.id();
+    let writer_guard = child.stdin.take().map(|mut pipe| {
+        AbortOnDrop(Some(tokio::spawn(async move {
+            let _ = pipe.write_all(&batch_stdin).await;
+            let _ = pipe.shutdown().await;
+        })))
+    });
+    let mut reader = child.stdout.take().map(BufReader::new);
+    let mut stderr = child.stderr.take();
+    let scan_fut = async {
+        let mut blobs = std::collections::BTreeMap::new();
+        let mut err_buf = Vec::new();
+        let read_stderr = async {
+            if let Some(ref mut pipe) = stderr {
+                let _ = pipe.take(8192).read_to_end(&mut err_buf).await;
+            }
+            Ok::<(), std::io::Error>(())
+        };
+        let scan_stdout = async {
+            let Some(ref mut buf_reader) = reader else {
+                return Err(std::io::Error::other("missing git cat-file stdout"));
+            };
+            let mut header = String::new();
+            for expected_oid in &eligible_oids {
+                header.clear();
+                let n = buf_reader.read_line(&mut header).await?;
+                if n == 0 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "truncated git cat-file response",
+                    ));
+                }
+                let Some((actual_oid, size)) = parse_batch_blob_header(&header) else {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "unexpected git cat-file header",
+                    ));
+                };
+                if actual_oid != expected_oid.as_str() || size > MAX_CONFLICT_SCAN_BYTES {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "mismatched git cat-file blob",
+                    ));
+                }
+                let mut blob = vec![0u8; size as usize];
+                buf_reader.read_exact(&mut blob).await?;
+                let mut nl = [0u8; 1];
+                buf_reader.read_exact(&mut nl).await?;
+                blobs.insert(expected_oid.clone(), BlobInspection::Bytes(blob));
+            }
+            Ok::<(), std::io::Error>(())
+        };
+        let (status, _, _) = tokio::try_join!(child.wait(), scan_stdout, read_stderr)?;
+        Ok::<
+            (
+                std::process::ExitStatus,
+                std::collections::BTreeMap<String, BlobInspection>,
+                Vec<u8>,
+            ),
+            std::io::Error,
+        >((status, blobs, err_buf))
+    };
+    match tokio::time::timeout(GIT_COMMAND_TIMEOUT, scan_fut).await {
+        Ok(Ok((status, blobs, err_buf))) => {
+            drop(writer_guard);
+            if !status.success() {
+                return Err((
+                    StatusCode::CONFLICT,
+                    "git_commit_failed",
+                    String::from_utf8_lossy(&err_buf).into_owned(),
+                ));
+            }
+            result.extend(blobs);
+            Ok(result)
+        }
+        Ok(Err(e)) => {
+            drop(writer_guard);
+            drop(reader);
+            drop(stderr);
+            reap_git_child_on_timeout(&mut child, child_pid).await;
+            Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "git_commit_failed",
+                format!("Failed running git cat-file: {e}"),
+            ))
+        }
+        Err(_) => {
+            drop(writer_guard);
+            drop(reader);
+            drop(stderr);
+            reap_git_child_on_timeout(&mut child, child_pid).await;
+            Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "git_commit_failed",
+                format!(
+                    "git cat-file timed out after {}s",
+                    GIT_COMMAND_TIMEOUT.as_secs()
+                ),
+            ))
+        }
+    }
+}
+
+async fn find_unmerged_paths_with_unsafe_attrs(
+    repo_root: &Path,
+    paths: &[String],
+) -> Result<std::collections::BTreeSet<String>, GitRefusal> {
+    let mut unsafe_paths = std::collections::BTreeSet::new();
+    if paths.is_empty() {
+        return Ok(unsafe_paths);
+    }
+    let mut stdin_bytes = Vec::new();
+    for path in paths {
+        stdin_bytes.extend_from_slice(path.as_bytes());
+        stdin_bytes.push(0);
+    }
+    let out = run_git_with_timeout_and_stdin(
+        repo_root,
+        &[
+            "check-attr",
+            "-z",
+            "--stdin",
+            "merge",
+            "binary",
+            "conflict-marker-size",
+        ],
+        true,
+        GIT_COMMAND_TIMEOUT,
+        Some(stdin_bytes),
+    )
+    .await
+    .map_err(|msg| (StatusCode::INTERNAL_SERVER_ERROR, "git_commit_failed", msg))?;
+    if !out.status.success() {
+        return Err(git_commit_output_error(&out));
+    }
+    let tokens: Vec<&[u8]> = out
+        .stdout
+        .split(|&b| b == 0)
+        .filter(|t| !t.is_empty())
+        .collect();
+    if !tokens.len().is_multiple_of(3) {
+        return Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "git_commit_failed",
+            "Unexpected git check-attr output".to_string(),
+        ));
+    }
+    for chunk in tokens.chunks_exact(3) {
+        let path = String::from_utf8_lossy(chunk[0]).into_owned();
+        let attr = String::from_utf8_lossy(chunk[1]);
+        let value = String::from_utf8_lossy(chunk[2]);
+        let forbidden = match attr.as_ref() {
+            "merge" => value != "unspecified",
+            "binary" => value == "set",
+            "conflict-marker-size" => value != "unspecified" && value != "7",
+            _ => false,
+        };
+        if forbidden {
+            unsafe_paths.insert(path);
+        }
+    }
+    Ok(unsafe_paths)
+}
+
 async fn find_staged_blobs_with_conflict_markers(
     repo_root: &Path,
     paths: &[String],
 ) -> Result<Vec<String>, GitRefusal> {
-    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-
     let target_set: std::collections::BTreeSet<&str> = paths.iter().map(String::as_str).collect();
     let stage_out = run_git_readonly(repo_root, &["ls-files", "--stage", "-z"])
         .await
@@ -1173,161 +1430,18 @@ async fn find_staged_blobs_with_conflict_markers(
         return Ok(Vec::new());
     }
 
-    let mut check_stdin = Vec::new();
-    for oid in oid_to_paths.keys() {
-        check_stdin.extend_from_slice(oid.as_bytes());
-        check_stdin.push(b'\n');
-    }
-    let check_out = run_git_with_timeout_and_stdin(
-        repo_root,
-        &[
-            "cat-file",
-            "--batch-check=%(objectname) %(objecttype) %(objectsize)",
-        ],
-        true,
-        GIT_COMMAND_TIMEOUT,
-        Some(check_stdin),
-    )
-    .await
-    .map_err(|msg| (StatusCode::INTERNAL_SERVER_ERROR, "git_commit_failed", msg))?;
-    if !check_out.status.success() {
-        return Err(git_commit_output_error(&check_out));
-    }
-
-    let mut eligible_oids = Vec::new();
-    for line in String::from_utf8_lossy(&check_out.stdout).lines() {
-        if let Some((oid, size)) = parse_batch_blob_header(line)
-            && size <= MAX_CONFLICT_SCAN_BYTES
-            && oid_to_paths.contains_key(oid)
+    let oid_set: std::collections::BTreeSet<String> = oid_to_paths.keys().cloned().collect();
+    let inspected = fetch_cat_file_blobs(repo_root, &oid_set).await?;
+    let mut conflicted = Vec::new();
+    for (oid, blob_state) in inspected {
+        if let BlobInspection::Bytes(blob) = blob_state
+            && bytes_have_conflict_markers(&blob)
+            && let Some(matched) = oid_to_paths.get(&oid)
         {
-            eligible_oids.push(oid.to_string());
+            conflicted.extend(matched.iter().cloned());
         }
     }
-    if eligible_oids.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    let mut batch_stdin = Vec::new();
-    for oid in &eligible_oids {
-        batch_stdin.extend_from_slice(oid.as_bytes());
-        batch_stdin.push(b'\n');
-    }
-    let mut cmd = crate::git_env::git_tokio_command();
-    crate::publish_credential::strip_publish_credential_env(&mut cmd);
-    cmd.env("GIT_OPTIONAL_LOCKS", "0")
-        .args(["cat-file", "--batch"])
-        .current_dir(repo_root)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    #[cfg(unix)]
-    cmd.process_group(0);
-    let mut child = cmd.spawn().map_err(|e| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "git_commit_failed",
-            format!("Failed to spawn git: {e}"),
-        )
-    })?;
-    let writer_guard = child.stdin.take().map(|mut pipe| {
-        AbortOnDrop(Some(tokio::spawn(async move {
-            let _ = pipe.write_all(&batch_stdin).await;
-            let _ = pipe.shutdown().await;
-        })))
-    });
-    let mut reader = child.stdout.take().map(BufReader::new);
-    let mut stderr = child.stderr.take();
-    let scan_fut = async {
-        let mut conflicted = Vec::new();
-        let mut err_buf = Vec::new();
-        let read_stderr = async {
-            if let Some(ref mut pipe) = stderr {
-                let _ = pipe.take(8192).read_to_end(&mut err_buf).await;
-            }
-            Ok::<(), std::io::Error>(())
-        };
-        let scan_stdout = async {
-            let Some(ref mut buf_reader) = reader else {
-                return Err(std::io::Error::other("missing git cat-file stdout"));
-            };
-            let mut header = String::new();
-            for expected_oid in &eligible_oids {
-                header.clear();
-                let n = buf_reader.read_line(&mut header).await?;
-                if n == 0 {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::UnexpectedEof,
-                        "truncated git cat-file response",
-                    ));
-                }
-                let Some((actual_oid, size)) = parse_batch_blob_header(&header) else {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        "unexpected git cat-file header",
-                    ));
-                };
-                if actual_oid != expected_oid.as_str() || size > MAX_CONFLICT_SCAN_BYTES {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        "mismatched git cat-file blob",
-                    ));
-                }
-                let mut blob = vec![0u8; size as usize];
-                buf_reader.read_exact(&mut blob).await?;
-                let mut nl = [0u8; 1];
-                buf_reader.read_exact(&mut nl).await?;
-                if bytes_have_conflict_markers(&blob)
-                    && let Some(matched) = oid_to_paths.get(actual_oid)
-                {
-                    conflicted.extend(matched.iter().cloned());
-                }
-            }
-            Ok::<(), std::io::Error>(())
-        };
-        let (status, _, _) = tokio::try_join!(child.wait(), scan_stdout, read_stderr)?;
-        Ok::<(std::process::ExitStatus, Vec<String>, Vec<u8>), std::io::Error>((
-            status, conflicted, err_buf,
-        ))
-    };
-    match tokio::time::timeout(GIT_COMMAND_TIMEOUT, scan_fut).await {
-        Ok(Ok((status, conflicted, err_buf))) => {
-            drop(writer_guard);
-            if !status.success() {
-                return Err((
-                    StatusCode::CONFLICT,
-                    "git_commit_failed",
-                    String::from_utf8_lossy(&err_buf).into_owned(),
-                ));
-            }
-            Ok(conflicted)
-        }
-        Ok(Err(e)) => {
-            drop(writer_guard);
-            drop(reader);
-            drop(stderr);
-            reap_git_child_on_timeout(&mut child).await;
-            Err((
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "git_commit_failed",
-                format!("Failed running git cat-file: {e}"),
-            ))
-        }
-        Err(_) => {
-            drop(writer_guard);
-            drop(reader);
-            drop(stderr);
-            reap_git_child_on_timeout(&mut child).await;
-            Err((
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "git_commit_failed",
-                format!(
-                    "git cat-file timed out after {}s",
-                    GIT_COMMAND_TIMEOUT.as_secs()
-                ),
-            ))
-        }
-    }
+    Ok(conflicted)
 }
 
 async fn resolve_repo_root_and_prefix(workdir: &Path) -> Result<(PathBuf, PathBuf), GitRefusal> {
@@ -1439,12 +1553,19 @@ async fn ensure_no_unresolved_conflicts(
         return Err(git_commit_output_error(&unmerged_out));
     }
     if !unmerged_out.stdout.is_empty() {
-        let unmerged_masks = parse_unmerged_stage_masks_z(&unmerged_out.stdout);
+        let unmerged_entries = parse_unmerged_entries_z(&unmerged_out.stdout);
         let mut unresolved_unmerged = Vec::new();
-        for (rel, mask) in &unmerged_masks {
+        let mut candidate_paths = Vec::new();
+        let mut candidate_oids = std::collections::BTreeSet::new();
+        for (rel, entry) in &unmerged_entries {
             let will_stage = path_will_be_restaged(rel, repo_paths, stage_all);
-            let has_both_sides = (mask & (1u8 << 2)) != 0 && (mask & (1u8 << 3)) != 0;
-            if !will_stage || !has_both_sides {
+            let has_both_sides =
+                (entry.stage_mask & (1u8 << 2)) != 0 && (entry.stage_mask & (1u8 << 3)) != 0;
+            let all_regular_modes = !entry.stages.is_empty()
+                && entry.stages.iter().all(|(mode, oid)| {
+                    matches!(mode.as_str(), "100644" | "100755") && is_valid_hex_oid(oid)
+                });
+            if !will_stage || !has_both_sides || !all_regular_modes {
                 unresolved_unmerged.push(rel.clone());
                 continue;
             }
@@ -1453,6 +1574,41 @@ async fn ensure_no_unresolved_conflicts(
                 continue;
             };
             if is_binary_buffer(&bytes) || bytes_have_conflict_markers(&bytes) {
+                unresolved_unmerged.push(rel.clone());
+                continue;
+            }
+            candidate_paths.push(rel.clone());
+            for (_, oid) in &entry.stages {
+                candidate_oids.insert(oid.clone());
+            }
+        }
+        if !unresolved_unmerged.is_empty() {
+            return Err(format_conflict_error(
+                "Unresolved merge conflicts remain in index",
+                &unresolved_unmerged,
+            ));
+        }
+        let unsafe_attrs =
+            find_unmerged_paths_with_unsafe_attrs(repo_root, &candidate_paths).await?;
+        if !unsafe_attrs.is_empty() {
+            let files: Vec<String> = unsafe_attrs.into_iter().collect();
+            return Err(format_conflict_error(
+                "Unresolved merge conflicts remain in index",
+                &files,
+            ));
+        }
+        let stage_blobs = fetch_cat_file_blobs(repo_root, &candidate_oids).await?;
+        for rel in &candidate_paths {
+            let Some(entry) = unmerged_entries.get(rel) else {
+                continue;
+            };
+            let has_non_text_stage = entry.stages.iter().any(|(_, oid)| {
+                !matches!(
+                    stage_blobs.get(oid),
+                    Some(BlobInspection::Bytes(bytes)) if !is_binary_buffer(bytes)
+                )
+            });
+            if has_non_text_stage {
                 unresolved_unmerged.push(rel.clone());
             }
         }
@@ -2733,8 +2889,8 @@ async fn workbench_git_commit(
                 };
                 parse_nul_utf8_paths(&untracked_out)
                     .into_iter()
-                    .filter(|p| !is_sensitive_untracked_git_status_path(p))
                     .filter_map(|p| join_repo_rel_path(&workdir_prefix, &p))
+                    .filter(|p| !is_sensitive_untracked_git_status_path(p))
                     .collect()
             } else {
                 Vec::new()
@@ -4411,6 +4567,83 @@ mod workbench_conflict_commit_tests {
         assert_eq!(st, StatusCode::OK, "{body}");
         assert_eq!(body["ok"], true, "{body}");
         assert_eq!(tr.commit_count(), before_count + 1);
+    }
+
+    #[tokio::test]
+    async fn workbench_git_commit_rejects_unmarked_unmerged_binary_and_gitattribute_conflicts() {
+        let cases = [
+            (
+                "text_vs_bin",
+                None,
+                "data.dat",
+                b"text\n".as_slice(),
+                b"bin\0\x01\x02".as_slice(),
+            ),
+            (
+                "attr_nomerge",
+                Some("*.lock -merge\n"),
+                "app.lock",
+                b"ours\n".as_slice(),
+                b"theirs\n".as_slice(),
+            ),
+            (
+                "attr_binary",
+                Some("*.lock binary\n"),
+                "app.lock",
+                b"ours\n".as_slice(),
+                b"theirs\n".as_slice(),
+            ),
+            (
+                "attr_marker_size_20",
+                Some("* conflict-marker-size=20\n"),
+                "note.txt",
+                b"ours\n".as_slice(),
+                b"theirs\n".as_slice(),
+            ),
+        ];
+
+        for (label, gitattributes, filename, main_bytes, side_bytes) in cases {
+            let tr = TempRepo::new(&format!("wb-unmarked-{label}"));
+            let harness = TestHarness::for_repo(&tr.repo, &tr.base);
+            if let Some(attrs) = gitattributes {
+                fs::write(tr.repo.join(".gitattributes"), attrs).expect("write gitattributes");
+            }
+            fs::write(tr.repo.join(filename), b"seed\n").expect("write seed");
+            tr.git_ok(&["add", "."]);
+            tr.git_ok(&["commit", "-m", "seed"]);
+
+            tr.git_ok(&["checkout", "-b", "side"]);
+            fs::write(tr.repo.join(filename), side_bytes).expect("write side");
+            tr.git_ok(&["add", filename]);
+            tr.git_ok(&["commit", "-m", "side"]);
+
+            tr.git_ok(&["checkout", "main"]);
+            fs::write(tr.repo.join(filename), main_bytes).expect("write main");
+            tr.git_ok(&["add", filename]);
+            tr.git_ok(&["commit", "-m", "main"]);
+
+            let merge_out = tr.git_raw(&["merge", "--no-commit", "side"]);
+            assert!(!merge_out.status.success(), "{label}: expected conflict");
+            assert!(
+                !tr.unmerged_output().is_empty(),
+                "{label}: expected unmerged"
+            );
+            let before_count = tr.commit_count();
+
+            let (st, body) = harness
+                .post_commit(json!({ "message": "try commit", "stageAll": true }))
+                .await;
+            assert_eq!(st, StatusCode::CONFLICT, "{label}: {body}");
+            assert_eq!(
+                body["error"]["code"], "git_unresolved_conflict",
+                "{label}: {body}"
+            );
+            assert_eq!(tr.commit_count(), before_count, "{label}");
+            assert!(
+                !tr.unmerged_output().is_empty(),
+                "{label}: index must stay unmerged"
+            );
+        }
     }
 
     #[cfg(unix)]
