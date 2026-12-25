@@ -2278,45 +2278,6 @@ async fn queued_pm_start_is_recorded_again_under_the_unattended_cap() {
 }
 
 #[tokio::test]
-async fn queued_pm_start_is_recorded_again_under_the_unattended_cap() {
-    for (provider, permission) in [
-        ("claude", "--dangerously-skip-permissions"),
-        ("codex", "--dangerously-bypass-approvals-and-sandbox"),
-    ] {
-        let fx = Fx::start(&format!("queue-cap-{provider}"), &[]).await;
-        fx.install_fakes();
-        let mut waiting = fx.waiting_slice("alpha", provider).await;
-        waiting.board["requests"][0]["start_args"] =
-            json!(["--provider", provider, "--exec-arg", permission, "the task"]);
-        fs::write(fx.sub("queued-alpha.json"), waiting.board.to_string()).expect("queued board");
-        let (status, patched) = fx
-            .api(
-                Method::PATCH,
-                "/api/settings",
-                Some(json!({"autonomy": {"ownerCap": "full", "unattendedCap": "supervised"}})),
-            )
-            .await;
-        assert_eq!(status, StatusCode::OK, "{patched}");
-        fs::write(fx.sub("show-started-run"), "").expect("show the started run");
-        fx.write_queue(&[&waiting]);
-        fx.wait_submitted(&waiting).await;
-
-        let starts = fx.af_start_lines();
-        assert!(!starts.is_empty(), "the queued slice was not called again");
-        assert!(!starts[0].contains("--exec-arg"), "{starts:?}");
-        assert!(!starts[0].contains(&waiting.request_id), "{starts:?}");
-        assert!(
-            starts[0].contains(&format!("--origin card:{}", waiting.slice_id)),
-            "{starts:?}"
-        );
-        assert_eq!(
-            fs::read_to_string(fx.sub("af-abort.log")).expect("abort log"),
-            format!("abort --request {}\n", waiting.request_id)
-        );
-    }
-}
-
-#[tokio::test]
 async fn stage4_epoch_change_withdraws_the_batch() {
     check_stale_batch("claude").await;
 }
