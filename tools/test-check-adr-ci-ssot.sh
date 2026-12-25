@@ -12,12 +12,47 @@ fi
 
 RAW_TMP_BASE="${TMPDIR:-/tmp}"
 TMP_DIR="$(CDPATH= cd -- "$(mktemp -d "${RAW_TMP_BASE%/}/af-check-adr-ci-ssot.XXXXXX")" && pwd -P)"
+kill_tree() {
+  local root_pid="$1"
+  local pids pid
+  pids="$(ps -ax -o pid= -o ppid= 2>/dev/null | awk -v root="$root_pid" '
+    {
+      if ($2 == "" || $1 == "") next
+      if (children[$2] == "") {
+        children[$2] = $1
+      } else {
+        children[$2] = children[$2] " " $1
+      }
+    }
+    END {
+      q[0] = root
+      head = 0
+      tail = 1
+      while (head < tail) {
+        cur = q[head++]
+        if (cur in children) {
+          n = split(children[cur], arr, " ")
+          for (i = 1; i <= n; i++) {
+            q[tail++] = arr[i]
+          }
+        }
+      }
+      for (i = tail - 1; i >= 0; i--) {
+        print q[i]
+      }
+    }
+  ' || true)"
+  for pid in $pids; do
+    kill -TERM "$pid" 2>/dev/null || true
+  done
+}
+
 WORKER_PIDS=()
 cleanup() {
   local pid
   if [ "${#WORKER_PIDS[@]}" -gt 0 ]; then
     for pid in "${WORKER_PIDS[@]}"; do
-      kill "$pid" 2>/dev/null || true
+      kill -TERM "$pid" 2>/dev/null || true
     done
     for pid in "${WORKER_PIDS[@]}"; do
       wait "$pid" 2>/dev/null || true
@@ -27,20 +62,28 @@ cleanup() {
   rm -rf "$TMP_DIR"
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 mkdir "$TMP_DIR/tmpdir"
 export TMPDIR="$TMP_DIR/tmpdir"
 
 detect_jobs() {
-  local ncpu=4
-  if command -v sysctl >/dev/null 2>&1; then
-    ncpu="$(sysctl -n hw.ncpu 2>/dev/null || echo 4)"
-  elif command -v nproc >/dev/null 2>&1; then
-    ncpu="$(nproc 2>/dev/null || echo 4)"
+  local ncpu=""
+  if command -v nproc >/dev/null 2>&1; then
+    ncpu="$(nproc 2>/dev/null || true)"
   fi
   case "$ncpu" in
-    ""|*[!0-9]*|0) ncpu=4 ;;
+    ""|*[!0-9]*|0*)
+      ncpu=""
+      if command -v sysctl >/dev/null 2>&1; then
+        ncpu="$(sysctl -n hw.ncpu 2>/dev/null || true)"
+      fi
+      ;;
   esac
-  if [ "$ncpu" -gt 8 ]; then
+  case "$ncpu" in
+    ""|*[!0-9]*|0*) ncpu=4 ;;
+  esac
+  if [ "${#ncpu}" -gt 4 ] || [ "$ncpu" -gt 8 ]; then
     echo 8
   else
     echo "$ncpu"
@@ -49,11 +92,15 @@ detect_jobs() {
 
 SSOT_TEST_JOBS="${SSOT_TEST_JOBS:-$(detect_jobs)}"
 case "$SSOT_TEST_JOBS" in
-  ""|*[!0-9]*|0)
-    echo "FAIL: SSOT_TEST_JOBS must be a positive integer, got '$SSOT_TEST_JOBS'" >&2
+  ""|*[!0-9]*|0*)
+    echo "FAIL: SSOT_TEST_JOBS must be a positive integer (1..1024), got '$SSOT_TEST_JOBS'" >&2
     exit 1
     ;;
 esac
+if [ "${#SSOT_TEST_JOBS}" -gt 4 ] || [ "$SSOT_TEST_JOBS" -gt 1024 ]; then
+  echo "FAIL: SSOT_TEST_JOBS must be a positive integer (1..1024), got '$SSOT_TEST_JOBS'" >&2
+  exit 1
+fi
 
 USE_CP_CLONE=0
 mkdir "$TMP_DIR/.clone-src"
@@ -74,12 +121,26 @@ copy_tree() {
   fi
 }
 
+worker_stop() {
+  local sig_rc="$1"
+  set +e
+  if [ "${active_child_pid:-}" != "" ]; then
+    kill_tree "$active_child_pid"
+    wait "$active_child_pid" 2>/dev/null || true
+    active_child_pid=""
+  fi
+  exit "$sig_rc"
+}
+
 worker_loop() {
   local claim_dir="$1"
   local pool_dir="$2"
   local total="$3"
   local worker_fn="$4"
   local i rc
+  local active_child_pid=""
+  trap 'worker_stop 130' INT
+  trap 'worker_stop 143' TERM
   i=0
   while [ "$i" -lt "$total" ]; do
     if mkdir "$claim_dir/$i" 2>/dev/null; then
@@ -87,8 +148,11 @@ worker_loop() {
       (
         set -euo pipefail
         "$worker_fn" "$i" "$pool_dir/$i"
-      ) >"$pool_dir/$i.out" 2>&1
+      ) >"$pool_dir/$i.out" 2>&1 &
+      active_child_pid=$!
+      wait "$active_child_pid"
       rc=$?
+      active_child_pid=""
       set -e
       printf '%s\n' "$rc" > "$pool_dir/$i.rc"
     fi
@@ -112,21 +176,17 @@ run_job_pool() {
     workers="$total"
   fi
 
-  if [ "$workers" -le 1 ]; then
-    worker_loop "$claim_dir" "$pool_dir" "$total" "$worker_fn"
-  else
-    WORKER_PIDS=()
-    w=0
-    while [ "$w" -lt "$workers" ]; do
-      worker_loop "$claim_dir" "$pool_dir" "$total" "$worker_fn" &
-      WORKER_PIDS+=("$!")
-      w=$((w + 1))
-    done
-    for pid in "${WORKER_PIDS[@]}"; do
-      wait "$pid" || true
-    done
-    WORKER_PIDS=()
-  fi
+  WORKER_PIDS=()
+  w=0
+  while [ "$w" -lt "$workers" ]; do
+    worker_loop "$claim_dir" "$pool_dir" "$total" "$worker_fn" &
+    WORKER_PIDS+=("$!")
+    w=$((w + 1))
+  done
+  for pid in "${WORKER_PIDS[@]}"; do
+    wait "$pid" || true
+  done
+  WORKER_PIDS=()
 
   fail_count=0
   pass_count=0
