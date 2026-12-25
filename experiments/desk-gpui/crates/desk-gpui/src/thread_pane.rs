@@ -17,7 +17,9 @@ use crate::ui_components::{
 };
 use chat_send::{Chat, Origin, SendContent, SendFailure, SendIntent, SendOutbox};
 
-use std::collections::{HashMap, HashSet};
+use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -7124,9 +7126,27 @@ struct CachedStreamingHead {
     blocks: Vec<MessageBlock>,
 }
 
+#[derive(Debug, Clone)]
+struct CachedParsedBlocks {
+    body_len: usize,
+    blocks: Arc<Vec<MessageBlock>>,
+}
+
+const STREAMING_MD_CACHE_CAP: usize = 64;
+const PARSED_MD_CACHE_CAP: usize = 128;
+
+fn hash_markdown_body(text: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    text.hash(&mut hasher);
+    hasher.finish()
+}
+
 #[derive(Debug, Clone, Default)]
 pub(crate) struct StreamingMarkdownCache {
     entries: HashMap<String, CachedStreamingHead>,
+    lru_order: VecDeque<String>,
+    parsed_entries: HashMap<(String, u64), CachedParsedBlocks>,
+    parsed_lru: VecDeque<(String, u64)>,
     pub(crate) head_reparse_count: usize,
     pub(crate) head_cache_hits: usize,
 }
@@ -7144,13 +7164,25 @@ impl StreamingMarkdownCache {
             && entry.head == head
         {
             self.head_cache_hits += 1;
+            self.lru_order.retain(|k| k != msg_key);
+            self.lru_order.push_back(msg_key.to_string());
             entry.blocks.clone()
         } else {
             let parsed = parse_message_blocks(head);
             self.head_reparse_count += 1;
-            if self.entries.len() >= 64 && !self.entries.contains_key(msg_key) {
-                self.entries.clear();
+            if self.entries.contains_key(msg_key) {
+                self.lru_order.retain(|k| k != msg_key);
+            } else if self.entries.len() >= STREAMING_MD_CACHE_CAP {
+                while self.entries.len() >= STREAMING_MD_CACHE_CAP {
+                    if let Some(oldest) = self.lru_order.pop_front() {
+                        self.entries.remove(&oldest);
+                    } else {
+                        self.entries.clear();
+                        break;
+                    }
+                }
             }
+            self.lru_order.push_back(msg_key.to_string());
             self.entries.insert(
                 msg_key.to_string(),
                 CachedStreamingHead {
@@ -7167,8 +7199,49 @@ impl StreamingMarkdownCache {
         blocks
     }
 
+    pub(crate) fn parse_cached_blocks(
+        &mut self,
+        msg_key: &str,
+        text: &str,
+    ) -> Arc<Vec<MessageBlock>> {
+        let body_hash = hash_markdown_body(text);
+        let key = (msg_key.to_string(), body_hash);
+        if let Some(entry) = self.parsed_entries.get(&key)
+            && entry.body_len == text.len()
+        {
+            self.parsed_lru.retain(|k| k != &key);
+            self.parsed_lru.push_back(key);
+            return Arc::clone(&entry.blocks);
+        }
+        let parsed = Arc::new(parse_message_blocks(text));
+        if self.parsed_entries.contains_key(&key) {
+            self.parsed_lru.retain(|k| k != &key);
+        } else if self.parsed_entries.len() >= PARSED_MD_CACHE_CAP {
+            while self.parsed_entries.len() >= PARSED_MD_CACHE_CAP {
+                if let Some(oldest) = self.parsed_lru.pop_front() {
+                    self.parsed_entries.remove(&oldest);
+                } else {
+                    self.parsed_entries.clear();
+                    break;
+                }
+            }
+        }
+        self.parsed_lru.push_back(key.clone());
+        self.parsed_entries.insert(
+            key,
+            CachedParsedBlocks {
+                body_len: text.len(),
+                blocks: Arc::clone(&parsed),
+            },
+        );
+        parsed
+    }
+
     pub(crate) fn clear(&mut self) {
         self.entries.clear();
+        self.lru_order.clear();
+        self.parsed_entries.clear();
+        self.parsed_lru.clear();
     }
 }
 
@@ -9342,13 +9415,18 @@ fn render_assistant_message(
     evidence_row: Option<Div>,
 ) -> AnyElement {
     let is_streaming_item = item.meta.as_deref() == Some("작성 중…");
-    let blocks = if is_streaming_item {
+    let blocks: Arc<Vec<MessageBlock>> = if is_streaming_item {
+        Arc::new(
+            streaming_md_cache
+                .lock()
+                .map(|mut cache| cache.parse_streaming_blocks(&item.id, &item.body))
+                .unwrap_or_else(|_| parse_streaming_message_blocks(&item.body)),
+        )
+    } else {
         streaming_md_cache
             .lock()
-            .map(|mut cache| cache.parse_streaming_blocks(&item.id, &item.body))
-            .unwrap_or_else(|_| parse_streaming_message_blocks(&item.body))
-    } else {
-        parse_message_blocks(&item.body)
+            .map(|mut cache| cache.parse_cached_blocks(&item.id, &item.body))
+            .unwrap_or_else(|_| Arc::new(parse_message_blocks(&item.body)))
     };
     let mut content = div()
         .w_full()
@@ -9386,11 +9464,11 @@ fn render_assistant_message(
     let legacy_fence_count = count_legacy_a2ui_fences(&blocks);
     let mut a2ui_fence_seen = 0usize;
     let mut a2ui_sentinel_seen = 0usize;
-    for (b_ix, block) in blocks.into_iter().enumerate() {
+    for (b_ix, block) in blocks.iter().enumerate() {
         match block {
             MessageBlock::Prose(prose) => {
                 let (styled, links) = render_inline_markdown_with_links(
-                    &prose,
+                    prose,
                     palette,
                     rgb(palette.fg),
                     md_style.code_bg,
@@ -9417,23 +9495,23 @@ fn render_assistant_message(
             }
             MessageBlock::Heading { level, text } => {
                 content = content.child(render_markdown_heading_block(
-                    level,
-                    &text,
+                    *level,
+                    text,
                     md_style,
                     Some(&md_ctx),
                 ));
             }
             MessageBlock::BulletList { ordered, items } => {
                 content = content.child(render_markdown_list_block(
-                    ordered,
-                    &items,
+                    *ordered,
+                    items,
                     md_style,
                     Some(&md_ctx),
                 ));
             }
             MessageBlock::Blockquote(quote) => {
                 content = content.child(render_markdown_blockquote_block(
-                    &quote,
+                    quote,
                     md_style,
                     Some(&md_ctx),
                 ));
@@ -9441,8 +9519,8 @@ fn render_assistant_message(
             MessageBlock::Table { headers, rows } => {
                 content = content.child(render_markdown_table_block(
                     ("thread-md-table", ix * 1000 + b_ix),
-                    &headers,
-                    &rows,
+                    headers,
+                    rows,
                     md_style,
                     Some(&md_ctx),
                 ));
@@ -9457,7 +9535,7 @@ fn render_assistant_message(
                     let fence_index = a2ui_fence_seen;
                     a2ui_fence_seen += 1;
                     let block_id = inline_a2ui_block_id(&item.id, fence_index);
-                    if is_streaming_item && !closed {
+                    if is_streaming_item && !*closed {
                         let card_state = resolve_inline_card_fallback_state(
                             true, false, false, false, false, false,
                         );
@@ -9531,7 +9609,7 @@ fn render_assistant_message(
                         continue;
                     }
                     if let Some(resolved) =
-                        resolve_inline_a2ui_block(&block_id, &code, core_genui_blocks, fence_index)
+                        resolve_inline_a2ui_block(&block_id, code, core_genui_blocks, fence_index)
                     {
                         let ResolvedInlineA2UiBlock {
                             block: a2ui_block,
@@ -9626,7 +9704,7 @@ fn render_assistant_message(
                     }
                     if is_streaming_item {
                         let card_state = resolve_inline_card_fallback_state(
-                            true, closed, false, false, false, false,
+                            true, *closed, false, false, false, false,
                         );
                         content =
                             content.child(render_note_panel(palette).child(card_state.label_ko()));
@@ -9655,14 +9733,14 @@ fn render_assistant_message(
                             .font_family(crate::theme::MONO_FONT_FAMILY)
                             .text_size(px(type_scale::XS2))
                             .text_color(rgb(palette.fg4))
-                            .child(language),
+                            .child(language.clone()),
                     );
                 }
 
                 let display_code = if code.is_empty() {
                     " ".to_string()
                 } else {
-                    code
+                    code.clone()
                 };
                 let block_id = md_ctx.next_block_id();
                 let code_lines = div()
@@ -9690,7 +9768,7 @@ fn render_assistant_message(
                 let fence_index = legacy_fence_count + a2ui_sentinel_seen;
                 a2ui_sentinel_seen += 1;
                 let block_id = inline_a2ui_block_id(&item.id, fence_index);
-                if is_streaming_item && !closed {
+                if is_streaming_item && !*closed {
                     let card_state =
                         resolve_inline_card_fallback_state(true, false, false, false, false, false);
                     content =
@@ -9698,7 +9776,7 @@ fn render_assistant_message(
                     continue;
                 }
                 if let Some((resolved, mode)) = resolve_session_sentinel_card(
-                    closed,
+                    *closed,
                     core_genui_blocks,
                     fence_index,
                     a2ui_ctx.can_answer(),
@@ -9842,14 +9920,14 @@ fn render_assistant_message(
                 }
                 if is_streaming_item {
                     let card_state = resolve_inline_card_fallback_state(
-                        true, closed, false, false, false, false,
+                        true, *closed, false, false, false, false,
                     );
                     content =
                         content.child(render_note_panel(palette).child(card_state.label_ko()));
                     continue;
                 }
                 let (styled, links) = render_inline_markdown_with_links(
-                    &raw,
+                    raw,
                     palette,
                     rgb(palette.fg),
                     md_style.code_bg,
