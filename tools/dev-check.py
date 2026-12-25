@@ -81,8 +81,17 @@ TOOLCHAINS = {
 }
 
 VOLATILE_ENV = {"PWD", "OLDPWD", "SHLVL", "_", "COLUMNS", "LINES", "WINDOWID", "AF_DESK_CHECK_ACTIVE",
-                "CARGO_INCREMENTAL"}
+                "CARGO_INCREMENTAL", "SCCACHE_DIR", "SCCACHE_CACHE_SIZE", "SCCACHE_IDLE_TIMEOUT",
+                "SCCACHE_LOG", "SCCACHE_ERROR_LOG", "SCCACHE_SERVER_PORT"}
 VOLATILE_ENV_PREFIXES = ("TERM", "SSH_", "TMUX")
+
+SCCACHE_TASKS = ("server", "server-check", "gpui", "build")
+CLASS_B_ENV = "AFDESK_B_OFF"
+CLASS_B_ALT_ENV = "AF_B_OFF"
+UNSHIP_TRIGGER = (
+    "Remove sccache wrapper when Cargo shares content-addressed artifacts "
+    "for external crates across worktrees natively while keeping member incremental builds."
+)
 
 STATE_TASKS = ("server", "gpui")
 
@@ -223,6 +232,21 @@ def git(*args, feed=b""):
     except OSError:
         return 127, b""
     return done.returncode, done.stdout
+
+
+def class_b_disabled(env, flag):
+    return env.get(flag) == "1" or env.get(CLASS_B_ENV) == "1" or env.get(CLASS_B_ALT_ENV) == "1"
+
+
+def configure_sccache(task, env):
+    if task not in SCCACHE_TASKS or class_b_disabled(env, "AF_SCCACHE_OFF") or "RUSTC_WRAPPER" in env:
+        return False
+    wrapper = shutil.which("sccache", path=env.get("PATH"))
+    if not wrapper:
+        return False
+    env["RUSTC_WRAPPER"] = wrapper
+    env.setdefault("SCCACHE_ALLOW_INCREMENTAL", "1")
+    return True
 
 
 def linked_worktrees():
@@ -1391,9 +1415,11 @@ def run(task, args, wait, parallel, folder=Path("/tmp"), force=False, spent=None
         raise ValueError("nested dev-check is not supported")
     lane, directory, command = TASKS[task]
     env = dict(os.environ, AF_DESK_CHECK_ACTIVE=lane)
+    sccache_enabled = False
     if lane == "rust":
         env.setdefault("CARGO_BUILD_JOBS", "6")
         env.pop("CARGO_INCREMENTAL", None)
+        sccache_enabled = configure_sccache(task, env)
     start = time.monotonic()
     tools = toolchain(task) if cacheable(task, args) else None
     with ExitStack() as stack:
@@ -1437,9 +1463,10 @@ def run(task, args, wait, parallel, folder=Path("/tmp"), force=False, spent=None
                 code = 1
         if record and code == 0 and fingerprint(task, args, tools, require_passed=require_passed) == key:
             mark(record)
+    extra_report = {"sccache": sccache_enabled} if lane == "rust" else {}
     report(task=task, lane=lane, cached=False, shared=shared, pressure=level, exit=code,
            wait_s=round(admitted - start, 3), run_s=round(time.monotonic() - admitted, 3),
-           cpu_s=cpu, max_rss_bytes=rss)
+           cpu_s=cpu, max_rss_bytes=rss, **extra_report)
     if lane == "rust":
         start_sweep()
     return code
