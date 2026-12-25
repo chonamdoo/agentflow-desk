@@ -707,6 +707,7 @@ describe("ProjectSourcePicker", () => {
     expect(description).toContain(
       "터미널에서 아래 명령으로 tools.lock.json을 생성하거나 AF_BIN 환경 변수를 설정한 뒤 다시 시도해 주세요.",
     );
+    expect(description).toContain("af tools resolve");
   });
 
   it("maps empty project errors to Korean guidance, keeps the typed name, and reveals an existing project on conflict", async () => {

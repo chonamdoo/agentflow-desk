@@ -1301,4 +1301,29 @@ describe("WorkItemsPanel (#856 C52)", () => {
     expect((screen.getByTestId("work-item-title-input") as HTMLInputElement).value).toBe("");
     expect((screen.getByTestId("work-item-constraint-input") as HTMLInputElement).value).toBe("");
   });
+
+  it.each([
+    ["the sign-in is refused", () => useConnectionStore.getState().setAuth("unauthorized")],
+    ["the account changes", () => useConnectionStore.getState().setAccountScope("account-b")],
+    [
+      "the computer changes",
+      () => {
+        useConnectionStore.setState({ hostInstanceId: "host-a" });
+        useConnectionStore.setState({ hostInstanceId: "host-b" });
+      },
+    ],
+  ])("drops the draft when %s", async (_name, change) => {
+    const client = await makeHttpTestClient([AGENT_SESSION]);
+    renderWithClient(<WorkItemsPanel sessionId={AGENT_SESSION.id} />, client);
+    const title = (await screen.findByTestId("work-item-title-input")) as HTMLInputElement;
+    const constraint = screen.getByTestId("work-item-constraint-input") as HTMLInputElement;
+    fireEvent.change(title, { target: { value: "앞사람의 할 일" } });
+    fireEvent.change(constraint, { target: { value: "앞사람의 조건" } });
+    expect(title.value).toBe("앞사람의 할 일");
+
+    act(change);
+
+    expect(title.value).toBe("");
+    expect(constraint.value).toBe("");
+  });
 });
