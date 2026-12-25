@@ -2757,56 +2757,8 @@ pub fn should_retry_bot_session_not_found(
 }
 
 #[cfg(any(test, feature = "test-support"))]
-pub mod test_descriptors {
-    use super::*;
-
-    pub(crate) static SYNTHETIC_DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
-        id: "synthetic",
-        aliases: &[],
-        cli_sync: None,
-        config_root: Some(ConfigRootSpec {
-            dir: ".synthetic",
-            blocked_files: &["synthetic-login.json"],
-            write_root: ConfigWriteRoot::Home,
-        }),
-        login_store: Some(LoginStoreSpec {
-            home_dirs: &[".synthetic-store", ".config/synthetic"],
-            files: &["synthetic-store.json"],
-        }),
-        account_env: AccountEnvSpec {
-            profile_dir: ProfileDirEnv::Custom("SYNTHETIC_HOME"),
-            subscription_env_removals: &["SYNTHETIC_OAUTH_TOKEN"],
-            isolated_only_subscription_removals: &["SYNTHETIC_ISOLATED_TOKEN"],
-            api_key: ApiKeyEnv {
-                api_key_var: "SYNTHETIC_API_KEY",
-                base_url_var: Some("SYNTHETIC_BASE_URL"),
-                clear_vars_without_endpoint: &["SYNTHETIC_API_BASE"],
-                always_clear_vars: &["SYNTHETIC_ALT_KEY"],
-            },
-        },
-        ..<CodexAdapter as ProviderAdapter>::DESCRIPTOR
-    };
-
-    pub static LOCAL_DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
-        id: "synthetic-local",
-        aliases: &[],
-        cli_sync: None,
-        config_root: None,
-        login_store: None,
-        account_env: AccountEnvSpec {
-            profile_dir: ProfileDirEnv::Custom(""),
-            subscription_env_removals: &[],
-            isolated_only_subscription_removals: &[],
-            api_key: ApiKeyEnv {
-                api_key_var: "",
-                base_url_var: None,
-                clear_vars_without_endpoint: &[],
-                always_clear_vars: &[],
-            },
-        },
-        ..<CodexAdapter as ProviderAdapter>::DESCRIPTOR
-    };
-}
+#[path = "test_descriptors_tests.rs"]
+pub mod test_descriptors;
 
 #[cfg(test)]
 pub(crate) mod tests {
