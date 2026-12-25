@@ -402,13 +402,6 @@ fn resolve_default_app_root(cwd: &Path, runner: &dyn ToolRunner) -> PathBuf {
     cwd.join("app")
 }
 
-pub fn collect_third_party_notices(opts: &CollectOptions) -> Result<String, String> {
-    let cwd =
-        env::current_dir().map_err(|err| format!("failed to read current directory: {err}"))?;
-    let env_core_dir = env::var_os(AGENTFLOW_CORE_DIR_ENV);
-    collect_third_party_notices_with(opts, &cwd, env_core_dir.as_deref(), &SystemToolRunner)
-}
-
 pub fn collect_third_party_notices_with(
     opts: &CollectOptions,
     cwd: &Path,

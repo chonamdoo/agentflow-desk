@@ -568,11 +568,6 @@ mod auto_mode_fallback {
         }
     }
 
-    pub fn record_claude_subagent_stop_version_output(bin_path: &Path, raw_output: &str) {
-        let fingerprint = binary_fingerprint(bin_path);
-        record_claude_subagent_stop_version_for_fingerprint(&fingerprint, raw_output);
-    }
-
     fn cached_claude_subagent_stop_support_for_fingerprint(fingerprint: &str) -> Option<bool> {
         if let Some(cache) = CLAUDE_SUBAGENT_STOP_VERSION_CACHE.get()
             && let Ok(guard) = cache.lock()
@@ -1052,7 +1047,7 @@ pub use auto_mode_fallback::{
     claude_version_supports_subagent_stop, clear_claude_auto_mode_rejection,
     maybe_fallback_after_claude_auto_rejection, probe_claude_subagent_stop_support,
     probe_claude_subagent_stop_support_for_fingerprint, record_claude_cli_version,
-    record_claude_subagent_stop_version_output, transport_with_claude_accept_edits_fallback,
+    transport_with_claude_accept_edits_fallback,
 };
 #[cfg(test)]
 pub use auto_mode_fallback::{

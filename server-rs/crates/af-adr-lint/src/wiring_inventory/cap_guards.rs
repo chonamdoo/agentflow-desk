@@ -341,17 +341,6 @@ impl ClientGuardInventory {
             .collect()
     }
 
-    pub fn guard_bindings_for(
-        &self,
-        client: &str,
-        method: &str,
-        path: &str,
-        cap_id: &str,
-    ) -> Vec<CapabilityGuardBinding> {
-        self.audit_endpoint(client, method, path, cap_id)
-            .guard_bindings()
-    }
-
     pub fn audit_endpoint(
         &self,
         client: &str,
@@ -438,18 +427,6 @@ impl ClientGuardInventory {
         Err(format!(
             "unguarded capability {cap_id} for {client} {method} {path}: {details}"
         ))
-    }
-
-    pub fn check_all(&self, reqs: &[(&str, &str, &str, &str)]) -> Result<(), String> {
-        let errs: Vec<_> = reqs
-            .iter()
-            .filter_map(|&(c, m, p, cap)| self.verify_guarded(c, m, p, cap).err())
-            .collect();
-        if errs.is_empty() {
-            Ok(())
-        } else {
-            Err(errs.join("\n"))
-        }
     }
 
     fn resolve_paths(
