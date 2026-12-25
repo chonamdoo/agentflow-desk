@@ -2253,6 +2253,27 @@ af-desk-db rooms rooms_test' ] || fail "database list differs"
   run_ok "${run[@]}" verify
   has "$OUT" "cargo 19건, 추가 1건"
 
+  CASE="verify splits merged database tests from cargo test all target"
+  db_fixtures
+  printf 'TEST|server-rs/Cargo.toml|af-desk-db|flags:--lib+--test+all\n' > "$FAKE_DIR/ssot.next"
+  grep -v '|af-desk-db|' "$FAKE_DIR/ssot" >> "$FAKE_DIR/ssot.next"
+  mv "$FAKE_DIR/ssot.next" "$FAKE_DIR/ssot"
+  drop_tests '^af-desk-db test (ledger|lonely|rooms) '
+  jq -c 'map(if .name == "af-desk-db" then .targets = [{kind: ["test"], name: "all"}] else . end)' \
+    "$FAKE_DIR/packages" > "$FAKE_DIR/packages.next"
+  mv "$FAKE_DIR/packages.next" "$FAKE_DIR/packages"
+  {
+    artifact lib af_desk_db af_desk_db-30
+    artifact test all all-31
+    printf '     Running unittests src/lib.rs (t/debug/deps/af_desk_db-30)\ndb_lib_test: test\n'
+    printf '     Running tests/suite/all.rs (t/debug/deps/all-31)\nledger::ledger_test: test\nrooms::rooms_test: test\n'
+  } > "$FAKE_DIR/cargo-af-desk-db"
+  run_ok "${run[@]}" verify
+  has "$OUT" "cargo 18건, 추가 1건"
+  drop_tests 'ledger::ledger_test'
+  run_blocked "${run[@]}" verify
+  has "$OUT" "af-desk-db ledger ledger_test"
+
   CASE="a merged database test that is not built is a difference"
   db_fixtures
   drop_tests 'ledger::ledger_test'

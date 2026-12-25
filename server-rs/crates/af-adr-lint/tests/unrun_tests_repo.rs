@@ -270,3 +270,78 @@ fn a_test_target_with_test_false_in_the_manifest_must_be_listed() {
     assert_eq!(hits.len(), 1, "{hits:?}");
     assert!(hits[0].message.contains("tests/alpha.rs"));
 }
+
+#[test]
+fn autotests_false_catches_plain_orphan_test_file() {
+    let repo = TempRepo::new();
+    repo.write(
+        "server-rs/crates/af-x/Cargo.toml",
+        "[package]\nname = \"af-x\"\nversion = \"0.1.0\"\nedition = \"2024\"\nautotests = false\n\n[[test]]\nname = \"all\"\npath = \"tests/suite/all.rs\"\n",
+    );
+    repo.write(
+        "server-rs/crates/af-x/tests/suite/all.rs",
+        "#[path = \"../alpha.rs\"]\nmod alpha;\n",
+    );
+    repo.write(
+        "server-rs/crates/af-x/tests/new_orphan.rs",
+        "#[test]\nfn orphan() {}\n",
+    );
+    repo.write(
+        SCRIPT,
+        "#!/bin/sh\necho 'TEST|server-rs/Cargo.toml|af-x|flags:--test+all'\n",
+    );
+    let hits = repo.pending_zero();
+    assert_eq!(hits.len(), 1, "{hits:?}");
+    assert_eq!(hits[0].rule, RULE);
+    assert!(hits[0].path.ends_with("tests/new_orphan.rs"));
+    assert!(hits[0].message.contains("autotests = false"));
+}
+
+#[test]
+fn autotests_false_catches_exact_reexec_orphan_test_file() {
+    let repo = TempRepo::new();
+    repo.write(
+        "server-rs/crates/af-x/Cargo.toml",
+        "[package]\nname = \"af-x\"\nversion = \"0.1.0\"\nedition = \"2024\"\nautotests = false\n\n[[test]]\nname = \"all\"\npath = \"tests/suite/all.rs\"\n",
+    );
+    repo.write(
+        "server-rs/crates/af-x/tests/suite/all.rs",
+        "#[path = \"../alpha.rs\"]\nmod alpha;\n",
+    );
+    repo.write(
+        "server-rs/crates/af-x/tests/exact_orphan.rs",
+        "#[test]\nfn self_exec() { let _ = [\"--exact\", \"self_exec\"]; }\n",
+    );
+    repo.write(
+        SCRIPT,
+        "#!/bin/sh\necho 'TEST|server-rs/Cargo.toml|af-x|flags:--test+all'\n",
+    );
+    let hits = repo.pending_zero();
+    assert_eq!(hits.len(), 1, "{hits:?}");
+    assert_eq!(hits[0].rule, RULE);
+    assert!(hits[0].path.ends_with("tests/exact_orphan.rs"));
+    assert!(hits[0].message.contains("autotests = false"));
+}
+
+#[test]
+fn autotests_false_allows_file_included_in_ci_run_suite_all() {
+    let repo = TempRepo::new();
+    repo.write(
+        "server-rs/crates/af-x/Cargo.toml",
+        "[package]\nname = \"af-x\"\nversion = \"0.1.0\"\nedition = \"2024\"\nautotests = false\n\n[[test]]\nname = \"all\"\npath = \"tests/suite/all.rs\"\n",
+    );
+    repo.write(
+        "server-rs/crates/af-x/tests/suite/all.rs",
+        "#[path = \"../alpha.rs\"]\nmod alpha;\n#[path = \"../beta.rs\"]\nmod beta;\n",
+    );
+    repo.write(
+        "server-rs/crates/af-x/tests/beta.rs",
+        "#[test]\nfn included() {}\n",
+    );
+    repo.write(
+        SCRIPT,
+        "#!/bin/sh\necho 'TEST|server-rs/Cargo.toml|af-x|flags:--test+all'\n",
+    );
+    let hits = repo.pending_zero();
+    assert!(hits.is_empty(), "{hits:?}");
+}

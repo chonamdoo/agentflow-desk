@@ -514,13 +514,17 @@ class ChangeSelection(unittest.TestCase):
             (db / "src").mkdir(parents=True)
             (db / "tests/suite").mkdir(parents=True)
             (db / "Cargo.toml").write_text(
-                '[package]\nname = "af-desk-db"\n[[test]]\nname = "all"\npath = "tests/suite/all.rs"\ntest = false\n'
+                '[package]\nname = "af-desk-db"\nautotests = false\n'
+                '[[test]]\nname = "all"\npath = "tests/suite/all.rs"\n'
+                '[[test]]\nname = "explicit_only"\npath = "tests/explicit_only.rs"\n'
             )
             (db / "src/lib.rs").write_text("pub mod bot_templates;\npub mod work_items;\n")
             (db / "src/bot_templates.rs").write_text("pub fn load() {}\n")
             (db / "src/work_items.rs").write_text("#[cfg(test)]\nmod tests {\n    #[test]\n    fn ok() {}\n}\n")
             (db / "tests/suite/all.rs").write_text('#[path = "../bot_templates_db.rs"]\nmod bot_templates_db;\n')
             (db / "tests/bot_templates_db.rs").write_text("#[test]\nfn ok() {}\n")
+            (db / "tests/explicit_only.rs").write_text("#[test]\nfn ok() {}\n")
+            (db / "tests/unlisted_orphan.rs").write_text("#[test]\nfn ok() {}\n")
             srv = root / "server-rs/crates/af-desk-server"
             (srv / "src/routes_batch3").mkdir(parents=True)
             (srv / "tests/suite").mkdir(parents=True)
@@ -562,6 +566,26 @@ class ChangeSelection(unittest.TestCase):
                     ("server", ["-p", "af-desk-db", "--test", "all", "--", "bot_templates_db::"]),
                     ("server", ["-p", "af-desk-server", "--test", "all", "--", "bot_templates_g15_e2e::"]),
                 ])
+
+                explicit_steps, explicit_srv = API["select_changed"](
+                    ["server-rs/crates/af-desk-db/tests/explicit_only.rs"]
+                )
+                self.assertEqual(explicit_steps, [
+                    ("server-check", ["-p", "af-desk-db", "-p", "af-desk-server"]),
+                    ("server", ["-p", "af-desk-db", "--test", "explicit_only"]),
+                ])
+                self.assertEqual(explicit_srv["unmatched"], [])
+
+                orphan_steps, orphan_srv = API["select_changed"](
+                    ["server-rs/crates/af-desk-db/tests/unlisted_orphan.rs"]
+                )
+                self.assertEqual(orphan_steps, [
+                    ("server-check", ["-p", "af-desk-db", "-p", "af-desk-server"]),
+                ])
+                self.assertEqual(
+                    orphan_srv["unmatched"],
+                    ["server-rs/crates/af-desk-db/tests/unlisted_orphan.rs"],
+                )
 
                 feat_steps, _ = API["select_changed"](["server-rs/crates/af-desk-server/tests/skills_sync_e2e.rs"])
                 self.assertEqual(feat_steps, [
