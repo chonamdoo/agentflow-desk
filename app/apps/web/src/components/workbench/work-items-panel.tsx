@@ -114,6 +114,7 @@ function latestRootTodoList(
 interface WorkItemDraft {
   title: string;
   constraint: string;
+  pendingCreate?: { fingerprint: string; key: string } | undefined;
 }
 
 const emptyWorkItemDraft: WorkItemDraft = { title: "", constraint: "" };
@@ -142,6 +143,7 @@ const useWorkItemDraftStore = create<{
 }));
 
 subscribeBotConversationAuthAndScope({
+  keepAcrossServerRestart: true,
   purgeAll: () => useWorkItemDraftStore.getState().clearAll(),
 });
 
@@ -165,7 +167,6 @@ export function WorkItemsPanel({ sessionId }: { sessionId: string }) {
   const [errorBanner, setErrorBanner] = useState<{ code: string; message: string } | null>(null);
   const activeSessionRef = useRef(sessionId);
   activeSessionRef.current = sessionId;
-  const pendingCreateRef = useRef<{ fingerprint: string; key: string } | null>(null);
   const createInFlightRef = useRef(false);
   const transitionInFlightRef = useRef(false);
 
@@ -216,9 +217,6 @@ export function WorkItemsPanel({ sessionId }: { sessionId: string }) {
       });
     },
     onSuccess: (res, vars) => {
-      if (pendingCreateRef.current?.key === vars.idempotencyKey) {
-        pendingCreateRef.current = null;
-      }
       const targetKey = sessionWorkItemsKey(res.sessionId);
       const nextPayload: SessionWorkItemsListResponse = {
         sessionId: res.sessionId,
@@ -238,13 +236,17 @@ export function WorkItemsPanel({ sessionId }: { sessionId: string }) {
       void queryClient.invalidateQueries({
         queryKey: sessionWorkItemsHistoryKey(res.sessionId),
       });
-      const current = useWorkItemDraftStore.getState().drafts[vars.targetSessionId];
+      const { drafts, setDraft, clearDraft } = useWorkItemDraftStore.getState();
+      const current = drafts[vars.targetSessionId];
+      if (current?.pendingCreate?.key === vars.idempotencyKey) {
+        setDraft(vars.targetSessionId, { pendingCreate: undefined });
+      }
       if (
         current &&
         current.title.trim() === vars.title &&
         current.constraint.trim() === (vars.verbatimConstraint ?? "")
       ) {
-        useWorkItemDraftStore.getState().clearDraft(vars.targetSessionId);
+        clearDraft(vars.targetSessionId);
       }
       if (activeSessionRef.current !== vars.targetSessionId) return;
       setErrorBanner(null);
@@ -513,10 +515,12 @@ export function WorkItemsPanel({ sessionId }: { sessionId: string }) {
                       trimmedConstraint,
                     ]);
                     const idempotencyKey =
-                      pendingCreateRef.current?.fingerprint === fingerprint
-                        ? pendingCreateRef.current.key
+                      draft.pendingCreate?.fingerprint === fingerprint
+                        ? draft.pendingCreate.key
                         : createWorkItemIdempotencyKey();
-                    pendingCreateRef.current = { fingerprint, key: idempotencyKey };
+                    useWorkItemDraftStore.getState().setDraft(sessionId, {
+                      pendingCreate: { fingerprint, key: idempotencyKey },
+                    });
                     createInFlightRef.current = true;
                     createMutation.mutate({
                       targetSessionId: sessionId,

@@ -61,6 +61,12 @@ function jsonResponse(body: unknown, status = 200): Response {
   });
 }
 
+const DRAFT_SCOPE = {
+  origin: "http://localhost",
+  hostEnvironmentId: "env-a",
+  accountScope: "account-a",
+  deviceId: null,
+};
 const INITIAL_CONNECTION = useConnectionStore.getInitialState();
 
 describe("WorkItemsPanel (#856 C52)", () => {
@@ -1191,6 +1197,7 @@ describe("WorkItemsPanel (#856 C52)", () => {
     window.localStorage.clear();
     clearScopedComposerDraftStorage();
     let shouldFail = true;
+    const createKeys: unknown[] = [];
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const url = typeof input === "string" ? input : input.toString();
       const method = init?.method ?? "GET";
@@ -1204,6 +1211,7 @@ describe("WorkItemsPanel (#856 C52)", () => {
         });
       }
       if (url.endsWith("/work-items") && method === "POST") {
+        createKeys.push(JSON.parse(String(init?.body ?? "{}")).idempotencyKey);
         if (shouldFail) {
           return jsonResponse({ error: { code: "server_error", message: "save failed" } }, 500);
         }
@@ -1270,7 +1278,7 @@ describe("WorkItemsPanel (#856 C52)", () => {
     expect((screen.getByTestId("work-item-constraint-input") as HTMLInputElement).value).toBe("");
     second.unmount();
 
-    renderWithClient(
+    const failed = renderWithClient(
       <WorkItemsPanel key={AGENT_SESSION.id} sessionId={AGENT_SESSION.id} />,
       client,
     );
@@ -1291,9 +1299,18 @@ describe("WorkItemsPanel (#856 C52)", () => {
       "제약 유지",
     );
 
+    failed.unmount();
+    renderWithClient(
+      <WorkItemsPanel key={AGENT_SESSION.id} sessionId={AGENT_SESSION.id} />,
+      client,
+    );
+    await screen.findByTestId("work-items-empty");
     shouldFail = false;
     fireEvent.click(screen.getByTestId("work-item-create-btn"));
     await screen.findByTestId("work-item-row-wi-draft-saved");
+    expect(createKeys).toHaveLength(2);
+    expect(createKeys[0]).toBeTruthy();
+    expect(createKeys[1]).toBe(createKeys[0]);
     expect((screen.getByTestId("work-item-title-input") as HTMLInputElement).value).toBe("");
     expect((screen.getByTestId("work-item-constraint-input") as HTMLInputElement).value).toBe("");
   });
@@ -1301,14 +1318,21 @@ describe("WorkItemsPanel (#856 C52)", () => {
   it.each([
     ["the sign-in is refused", () => useConnectionStore.getState().setAuth("unauthorized")],
     ["the account changes", () => useConnectionStore.getState().setAccountScope("account-b")],
-    ["the computer changes", () => useConnectionStore.setState({ hostInstanceId: "host-b" })],
+    [
+      "the computer changes",
+      () =>
+        useConnectionStore.setState({
+          hostInstanceId: "host-b",
+          draftScope: { ...DRAFT_SCOPE, hostEnvironmentId: "env-b" },
+        }),
+    ],
   ])("drops the draft when %s", async (_name, change) => {
     act(() => {
       useConnectionStore.setState({
         auth: "ok",
         accountScope: "account-a",
         hostInstanceId: "host-a",
-        draftScope: null,
+        draftScope: DRAFT_SCOPE,
         checkingDrafts: false,
       });
     });
@@ -1319,6 +1343,10 @@ describe("WorkItemsPanel (#856 C52)", () => {
     fireEvent.change(title, { target: { value: "앞사람의 할 일" } });
     fireEvent.change(constraint, { target: { value: "앞사람의 조건" } });
     expect(title.value).toBe("앞사람의 할 일");
+
+    act(() => useConnectionStore.setState({ hostInstanceId: "host-a-restarted" }));
+    expect(title.value).toBe("앞사람의 할 일");
+    expect(constraint.value).toBe("앞사람의 조건");
 
     act(change);
 
