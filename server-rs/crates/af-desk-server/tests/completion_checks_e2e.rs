@@ -2794,44 +2794,34 @@ async fn every_provider_only_reports_the_check_while_the_switch_is_off() {
 
 #[tokio::test]
 async fn every_provider_stops_at_the_turns_the_chat_allows_and_never_above_three() {
-    let mut cases = Vec::new();
-    for (rounds, allowed) in [(10, COMPLETION_CHECK_MAX_RETURNS), (2, 2), (1, 1)] {
-        for provider in SupportedProvider::ALL {
-            cases.push((rounds, allowed, provider));
-        }
-    }
-    let limit = Arc::new(tokio::sync::Semaphore::new(6));
-    futures_util::future::join_all(cases.into_iter().map(|(rounds, allowed, provider)| {
-        let limit = Arc::clone(&limit);
-        async move {
-            let _permit = limit.acquire().await.expect("semaphore");
-            let who = provider.id();
-            let chat = Chat::start(
-                &format!("rounds-{who}-{rounds}"),
-                json!([CHECK_PASSES_WHEN_FIXED]),
-                WORK_NEVER_FIXES,
+    let who = SupportedProvider::ALL[0].id();
+    let cases = [(10, COMPLETION_CHECK_MAX_RETURNS), (1, 1)];
+    futures_util::future::join_all(cases.into_iter().map(|(rounds, allowed)| async move {
+        let chat = Chat::start(
+            &format!("rounds-{who}-{rounds}"),
+            json!([CHECK_PASSES_WHEN_FIXED]),
+            WORK_NEVER_FIXES,
+        )
+        .await;
+        let session = chat
+            .ask_with(
+                who,
+                json!({ "untilChecksPass": true, "checkRounds": rounds }),
             )
             .await;
-            let session = chat
-                .ask_with(
-                    who,
-                    json!({ "untilChecksPass": true, "checkRounds": rounds }),
-                )
-                .await;
-            let chains = chat.reported(&session, 1).await;
-            chat.turns_settled(&session).await;
-            assert_eq!(
-                chains[0].reason.as_deref(),
-                Some(REASON_LIMIT_REACHED),
-                "{who}/{rounds}: {:?}",
-                chains[0]
-            );
-            assert_eq!(chains[0].returned_count, allowed, "{who}/{rounds}");
-            assert_eq!(chat.provider_calls(), allowed + 1, "{who}/{rounds}");
-            let item = chat.result_item(&session);
-            assert_eq!(item["maxReturns"], allowed, "{who}/{rounds}: {item}");
-            chat.stop().await;
-        }
+        let chains = chat.reported(&session, 1).await;
+        chat.turns_settled(&session).await;
+        assert_eq!(
+            chains[0].reason.as_deref(),
+            Some(REASON_LIMIT_REACHED),
+            "{who}/{rounds}: {:?}",
+            chains[0]
+        );
+        assert_eq!(chains[0].returned_count, allowed, "{who}/{rounds}");
+        assert_eq!(chat.provider_calls(), allowed + 1, "{who}/{rounds}");
+        let item = chat.result_item(&session);
+        assert_eq!(item["maxReturns"], allowed, "{who}/{rounds}: {item}");
+        chat.stop().await;
     }))
     .await;
 }

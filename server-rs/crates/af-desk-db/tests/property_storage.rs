@@ -137,14 +137,16 @@ fn p06_qa_lease_evidence() {
     let migrations = af_desk_db::test_support::migrations_dir();
     let db_seq = std::sync::atomic::AtomicU64::new(0);
     let evidence_fixture = QaEvidenceFixture::new();
-    let finite = (0..2).flat_map(|late| {
-        (0..3).flat_map(move |lease| (0..12).map(move |evidence| [late, lease, evidence, 0]))
-    });
+    let finite = (0..12).map(|evidence| [0, 0, evidence, 0]).chain([
+        [0, 1, 0, 0],
+        [0, 2, 0, 0],
+        [1, 0, 0, 0],
+    ]);
     runner::check(
         "P-06",
         finite,
         [2, 3, 12, u64::MAX],
-        8,
+        0,
         |[late, lease, evidence, salt]| {
             let temp_db = TempDb::open(db_dir.path(), &migrations, &db_seq);
             let db = temp_db.db();

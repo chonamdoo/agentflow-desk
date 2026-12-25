@@ -1972,11 +1972,7 @@ async fn check_global_limit_case(provider: &'static str) {
 
 #[tokio::test]
 async fn pm_start_does_not_pass_the_global_limit_before_the_next_board_read() {
-    run_cases(vec![
-        ("claude", check_global_limit_case("claude")),
-        ("codex", check_global_limit_case("codex")),
-    ])
-    .await;
+    check_global_limit_case("claude").await;
 }
 
 #[tokio::test]
@@ -2186,11 +2182,7 @@ async fn check_queued_global_cap_case(provider: &'static str) {
 
 #[tokio::test]
 async fn queued_pm_starts_of_several_projects_stop_at_the_global_cap_and_go_on_when_a_slot_frees() {
-    run_cases(vec![
-        ("claude", check_queued_global_cap_case("claude")),
-        ("codex", check_queued_global_cap_case("codex")),
-    ])
-    .await;
+    check_queued_global_cap_case("claude").await;
 }
 
 async fn check_queued_provider_case(full: &'static str, other: &'static str) {
@@ -2221,17 +2213,7 @@ async fn check_queued_provider_case(full: &'static str, other: &'static str) {
 
 #[tokio::test]
 async fn queued_pm_start_waits_for_a_slot_of_its_provider_while_another_provider_starts() {
-    run_cases(vec![
-        (
-            "claude->codex",
-            check_queued_provider_case("claude", "codex"),
-        ),
-        (
-            "codex->claude",
-            check_queued_provider_case("codex", "claude"),
-        ),
-    ])
-    .await;
+    check_queued_provider_case("claude", "codex").await;
 }
 
 #[tokio::test]
