@@ -28,7 +28,10 @@ import {
 } from "@/components/workbench/work-items-api";
 import { useBotConversationStopStore } from "@/stores/bot-conversation-stop";
 import { purgePersistedComposerDrafts } from "@/stores/composer";
-import { getComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
+import {
+  getComposerDraftAuthEpoch,
+  useComposerDraftAuthEpoch,
+} from "@/stores/composer-draft-storage";
 import { useConnectionStore } from "@/stores/connection";
 import { useSessionLimitsStore } from "@/stores/session-limits";
 import { useTranscriptsStore } from "@/stores/transcripts";
@@ -338,8 +341,25 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
       refreshPersonalAssistCapability(refetchEpoch);
     },
   );
+  const clearSuggestionQueries = () => {
+    queryClient.removeQueries({ queryKey: ["composer-bots"] });
+    queryClient.removeQueries({ queryKey: ["mentions"] });
+    queryClient.removeQueries({ queryKey: ["commands"] });
+  };
+  const offSuggestionAuthEpoch = useComposerDraftAuthEpoch.subscribe(() => {
+    if (!stopped) clearSuggestionQueries();
+  });
   const offPersonalConnection = useConnectionStore.subscribe((next, prev) => {
     if (stopped) return;
+    const prevAccount = prev.draftScope?.accountScope ?? prev.accountScope ?? null;
+    const nextAccount = next.draftScope?.accountScope ?? next.accountScope ?? null;
+    if (
+      (next.auth === "unauthorized" && prev.auth !== "unauthorized") ||
+      prev.accountScope !== next.accountScope ||
+      prevAccount !== nextAccount
+    ) {
+      clearSuggestionQueries();
+    }
     const hostInstanceChanged =
       prev.hostInstanceId !== null &&
       next.hostInstanceId !== null &&
@@ -838,6 +858,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
     stopped = true;
     identityRequest?.abort();
     offIdentity();
+    offSuggestionAuthEpoch();
     offPersonalConnection();
     unregisterPersonalAssistRefetcher();
     clearTimeout(snapshotRetry);
