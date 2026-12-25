@@ -1,3 +1,4 @@
+import type { Project } from "@codeden/contracts";
 import { useQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { AlertCircle, Bot, Calendar, FolderKanban, RefreshCw } from "lucide-react";
@@ -7,16 +8,17 @@ import { Button } from "@/components/ui/button";
 import { useClient } from "@/lib/api";
 import { automationKeys } from "@/lib/automations";
 import { useI18n } from "@/lib/i18n";
-import { useSnapshot } from "@/lib/queries";
+import { useSnapshotData } from "@/lib/queries";
 import { fetchScheduleCalendar, scheduleCalendarKey } from "@/lib/schedule-calendar";
 import { PageHeader } from "./page-header";
 import { ScheduleCalendar } from "./schedule-calendar";
 
+const EMPTY_PROJECTS: Project[] = [];
+
 export function SchedulesPage() {
   const client = useClient();
-  const { data: snapshot } = useSnapshot();
+  const projects = useSnapshotData((s) => s.projects, EMPTY_PROJECTS);
   const { lang, t } = useI18n();
-  const projects = snapshot?.projects ?? [];
   const projectById = new Map(projects.map((p) => [p.id, p]));
 
   const upcomingQuery = useQuery({

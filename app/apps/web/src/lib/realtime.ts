@@ -24,6 +24,7 @@ import {
   resetBotChatProgressStore,
 } from "@/components/bots/bot-chat-progress";
 import { isBotChatRowTerminal } from "@/components/bots/bot-chat-state";
+import { unifiedConnectorsQuery } from "@/components/channels/unified-connectors";
 import { usageKeys } from "@/components/usage/api";
 import {
   sessionWorkItemsHistoryKey,
@@ -73,7 +74,7 @@ import {
   onSwarmBatchFrame,
   refreshActiveSwarmBatches,
 } from "./swarm-batch-events";
-import { invalidatePendingToolApprovals, sessionToolApprovalsKey } from "./tool-approvals";
+import { invalidatePendingToolApprovals, invalidateSessionToolApprovals } from "./tool-approvals";
 import { recordTurnProgress, resetTurnProgress } from "./turn-progress";
 import { updatesKey } from "./updates";
 
@@ -247,9 +248,7 @@ function invalidateWorkbench(queryClient: QueryClient, env: EventEnvelope): void
     env.type === "session.tool_approval.resolved"
   ) {
     const id = env.payload.sessionId || env.sessionId;
-    if (id) {
-      void queryClient.invalidateQueries({ queryKey: sessionToolApprovalsKey(id) });
-    }
+    if (id) invalidateSessionToolApprovals(queryClient, id);
     invalidatePendingToolApprovals(queryClient);
   }
 }
@@ -597,6 +596,9 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
         raw.payload && typeof raw.payload === "object"
           ? (raw.payload as Record<string, unknown>)
           : undefined;
+      if (raw.type.startsWith("connector.") || raw.type === "bot.channel_binding.deleted") {
+        void queryClient.invalidateQueries({ queryKey: unifiedConnectorsQuery.queryKey });
+      }
       for (const listener of channelListeners) {
         listener({
           type: raw.type,

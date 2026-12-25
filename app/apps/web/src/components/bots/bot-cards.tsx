@@ -299,7 +299,7 @@ export function BotCardView({
             className="border-t border-[var(--line,var(--border))] pt-[var(--s1_5u)] text-[length:var(--t-3xs)] text-muted-foreground"
           >
             <summary className="cursor-pointer select-none font-medium hover:text-foreground">
-              검증 세부 정보
+              {t("bots.card.verificationDetails")}
             </summary>
             <dl className="kv mt-[var(--s1_5u)] text-[length:var(--t-3xs)]">
               <dt className="font-semibold text-muted-foreground">skillId</dt>
@@ -314,7 +314,7 @@ export function BotCardView({
               </dd>
               <dt className="font-semibold text-muted-foreground">policy_epoch</dt>
               <dd className="break-all font-mono text-foreground">
-                {card.policyEpoch} · 만료 {card.expiresAt}
+                {card.policyEpoch} · {t("bots.card.expiresAt", { time: card.expiresAt })}
               </dd>
             </dl>
           </details>
@@ -459,7 +459,7 @@ export function BotCardView({
           className="mt-2 border-t border-[var(--line,var(--border))] pt-1.5 text-[10.5px] text-muted-foreground"
         >
           <summary className="cursor-pointer select-none font-medium hover:text-foreground">
-            검증 세부 정보
+            {t("bots.card.verificationDetails")}
           </summary>
           <dl className="kv mt-1.5 text-[10.5px]">
             <dt className="font-semibold text-muted-foreground">payload sha256</dt>
@@ -468,7 +468,7 @@ export function BotCardView({
             </dd>
             <dt className="font-semibold text-muted-foreground">policy_epoch</dt>
             <dd className="font-mono break-all text-foreground">
-              {card.policyEpoch} · 만료 {card.expiresAt}
+              {card.policyEpoch} · {t("bots.card.expiresAt", { time: card.expiresAt })}
             </dd>
           </dl>
         </details>

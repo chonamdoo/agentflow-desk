@@ -37,6 +37,8 @@ export const enPages = {
   "bots.skillScript.approve": "Approve and use",
   "bots.skillScript.deny": "Don't use",
   "bots.skillScript.filesHeading": "Included scripts",
+  "bots.card.verificationDetails": "Verification details",
+  "bots.card.expiresAt": "Expires {time}",
   "bots.group.settings": "Group settings",
   "bots.group.about": "Choose who is in {name} and how they talk.",
   "bots.group.members": "Members {count}",
