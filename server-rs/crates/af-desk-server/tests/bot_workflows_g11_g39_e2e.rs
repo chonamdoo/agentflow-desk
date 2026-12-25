@@ -97,6 +97,7 @@ impl TestHarness {
         )
         .await
         .expect("spawn server");
+        server.set_test_delegation_poll_interval(Some(Duration::from_millis(20)));
         Self {
             server,
             data_dir,

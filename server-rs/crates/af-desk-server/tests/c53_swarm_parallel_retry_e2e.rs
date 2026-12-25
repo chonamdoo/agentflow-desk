@@ -191,6 +191,22 @@ struct Seeded {
     head: String,
 }
 
+fn make_repo_at(dir: PathBuf) -> PathBuf {
+    fs::create_dir_all(dir.join("src")).expect("repo dir");
+    git(&dir, &["init", "-q", "-b", "main"]);
+    for file in ["a.rs", "b.rs", "c.rs", "d.rs"] {
+        fs::write(
+            dir.join("src").join(file),
+            format!("pub fn f_{}() {{}}\n", &file[..1]),
+        )
+        .expect("seed file");
+    }
+    fs::write(dir.join("Cargo.lock"), "# lock\n").expect("seed lock");
+    git(&dir, &["add", "-A"]);
+    git(&dir, &["commit", "-q", "-m", "seed"]);
+    dir
+}
+
 impl Fx {
     fn sub(&self, name: &str) -> PathBuf {
         self.root.join(name)
@@ -262,7 +278,7 @@ impl Fx {
             {
                 return;
             }
-            tokio::time::sleep(Duration::from_millis(30)).await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
         panic!("server did not become healthy");
     }
@@ -390,23 +406,6 @@ impl Fx {
         .expect("tools lock");
     }
 
-    fn make_repo(&self, name: &str) -> PathBuf {
-        let dir = self.sub(name);
-        fs::create_dir_all(dir.join("src")).expect("repo dir");
-        git(&dir, &["init", "-q", "-b", "main"]);
-        for file in ["a.rs", "b.rs", "c.rs", "d.rs"] {
-            fs::write(
-                dir.join("src").join(file),
-                format!("pub fn f_{}() {{}}\n", &file[..1]),
-            )
-            .expect("seed file");
-        }
-        fs::write(dir.join("Cargo.lock"), "# lock\n").expect("seed lock");
-        git(&dir, &["add", "-A"]);
-        git(&dir, &["commit", "-q", "-m", "seed"]);
-        dir
-    }
-
     fn add_worktree(&self, repo_dir: &Path, name: &str, base_oid: &str) -> PathBuf {
         let wt = self.sub(name);
         git(
@@ -430,8 +429,16 @@ impl Fx {
 
     async fn seed(&self) -> Seeded {
         self.install_fakes();
-        let repo_dir = self.make_repo("alpha");
-        let beta_dir = self.make_repo("beta");
+        let alpha_path = self.sub("alpha");
+        let beta_path = self.sub("beta");
+        let (repo_dir, beta_dir) = std::thread::scope(|scope| {
+            let alpha = scope.spawn(|| make_repo_at(alpha_path));
+            let beta = scope.spawn(|| make_repo_at(beta_path));
+            (
+                alpha.join().expect("alpha repo"),
+                beta.join().expect("beta repo"),
+            )
+        });
         let (st, out) = self
             .api(
                 Method::POST,
@@ -514,7 +521,7 @@ impl Fx {
                 if turns >= min_turns && detail["session"]["status"] != "running" {
                     return detail;
                 }
-                tokio::time::sleep(Duration::from_millis(30)).await;
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await
@@ -566,7 +573,7 @@ impl Fx {
                 if let Some(found) = self.records().into_iter().find(|r| !r["pm"].is_null()) {
                     return found;
                 }
-                tokio::time::sleep(Duration::from_millis(30)).await;
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await

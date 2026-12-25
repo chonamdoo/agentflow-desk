@@ -42,6 +42,8 @@ pub struct Batch4State {
     pub pty_sessions: Arc<PtySessionRegistry>,
     publish_lock: Mutex<()>,
     ws_reconcile_interval: std::sync::Mutex<Option<Duration>>,
+    #[cfg(any(test, feature = "test-support"))]
+    delegation_poll_interval: std::sync::Mutex<Option<Duration>>,
     host_mode: std::sync::Mutex<Option<crate::routes_wave0::HostModeHandle>>,
     setup_status_cache: std::sync::Mutex<Option<Arc<crate::setup_status::SetupStatusCache>>>,
 }
@@ -64,6 +66,8 @@ impl Default for Batch4State {
             pty_sessions: Arc::new(PtySessionRegistry::new()),
             publish_lock: Mutex::new(()),
             ws_reconcile_interval: std::sync::Mutex::new(None),
+            #[cfg(any(test, feature = "test-support"))]
+            delegation_poll_interval: std::sync::Mutex::new(None),
             host_mode: std::sync::Mutex::new(None),
             setup_status_cache: std::sync::Mutex::new(None),
         }
@@ -79,6 +83,21 @@ impl Batch4State {
 
     pub fn ws_reconcile_interval(&self) -> Option<Duration> {
         self.ws_reconcile_interval
+            .lock()
+            .ok()
+            .and_then(|guard| *guard)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn set_delegation_poll_interval(&self, interval: Option<Duration>) {
+        if let Ok(mut guard) = self.delegation_poll_interval.lock() {
+            *guard = interval;
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn delegation_poll_interval(&self) -> Option<Duration> {
+        self.delegation_poll_interval
             .lock()
             .ok()
             .and_then(|guard| *guard)

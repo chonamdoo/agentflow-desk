@@ -19,6 +19,7 @@ use af_protocol::capabilities::{
     CapabilityUnavailableErrorBody, CapabilityUnavailableReason,
 };
 use af_protocol::host_mode::HostStatusResponse;
+use futures_util::stream::{self, StreamExt};
 use http_body_util::BodyExt;
 use hyper::{Method, Request, StatusCode};
 use hyper_util::rt::TokioIo;
@@ -1320,7 +1321,7 @@ async fn wait_session_idle(port: u16, session_id: &str) {
             tokio::time::Instant::now() < deadline,
             "timed out waiting for session {session_id} to settle: {body}"
         );
-        tokio::time::sleep(Duration::from_millis(25)).await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
     }
 }
 
@@ -1625,21 +1626,34 @@ async fn g1_client_server_wiring_and_capability_gate() {
         .map(|c| (c.method.clone(), c.path.clone()))
         .collect();
     let mut responses: BTreeMap<(String, String), ProbeResponse> = BTreeMap::new();
+    let mut parallel_endpoints: Vec<(String, String)> = Vec::new();
+    let mut deferred_estop: Vec<(String, String)> = Vec::new();
     let mut deferred_shutdown: Vec<(String, String)> = Vec::new();
     for (method, path) in unique_endpoints {
         if path == "/api/shutdown" {
             deferred_shutdown.push((method, path));
-            continue;
+        } else if path == "/api/bots/estop" {
+            deferred_estop.push((method, path));
+        } else {
+            parallel_endpoints.push((method, path));
         }
-        let resp = send_probe(harness.port(), &method, &path)
-            .await
-            .expect("probe request");
-        responses.insert((method, path), resp);
     }
-    for (method, path) in deferred_shutdown {
-        let resp = send_probe(harness.port(), &method, &path)
+    let port = harness.port();
+    let parallel_responses: Vec<_> = stream::iter(parallel_endpoints)
+        .map(|(method, path)| async move {
+            let resp = send_probe(port, &method, &path)
+                .await
+                .unwrap_or_else(|e| panic!("probe request failed for {method} {path}: {e}"));
+            ((method, path), resp)
+        })
+        .buffer_unordered(6)
+        .collect()
+        .await;
+    responses.extend(parallel_responses);
+    for (method, path) in deferred_estop.into_iter().chain(deferred_shutdown) {
+        let resp = send_probe(port, &method, &path)
             .await
-            .expect("shutdown probe request");
+            .unwrap_or_else(|e| panic!("probe request failed for {method} {path}: {e}"));
         responses.insert((method, path), resp);
     }
 
