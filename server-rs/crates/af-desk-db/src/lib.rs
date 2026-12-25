@@ -35,6 +35,7 @@ pub mod doctor_probe;
 pub mod factory;
 pub mod factory_duration;
 pub mod history_paging;
+pub mod idle_compaction;
 pub mod limit_resume;
 pub mod lsp_install_intents;
 pub mod material_refs;
