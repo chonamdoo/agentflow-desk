@@ -7391,7 +7391,7 @@ mod tests {
                         "id": "pm:alpha",
                         "provider": "claude",
                         "cwd": "/tmp/colon-proj",
-                        "role": "pm",
+                        "role": "agent",
                         "projectId": project.id
                     }),
                     crate::write_usage::UsageInitiatorKind::Unknown,
