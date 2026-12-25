@@ -1,9 +1,11 @@
 package com.agentflow.mobile.ui.screens
 
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
@@ -32,6 +34,7 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.BotChatRole
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.ParityPermissionPolicy
+import com.agentflow.mobile.core.model.SessionQueuedMessage
 import com.agentflow.mobile.core.model.SessionToolApproval
 import com.agentflow.mobile.core.model.StatusTone
 import com.agentflow.mobile.core.model.ToolApprovalRiskLevel
@@ -48,7 +51,9 @@ fun SessionCompactAction(
     errorMessage: String?,
     onCompact: () -> Unit,
     modifier: Modifier = Modifier,
+    blockedReason: String? = null,
 ) {
+    val tokens = AgentFlowTokens.colors
     var confirming by remember { mutableStateOf(false) }
     Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u)) {
         SecondaryActionButton(
@@ -57,6 +62,13 @@ fun SessionCompactAction(
             enabled = enabled && !isCompacting,
             modifier = Modifier.testTag("project-session-compact-button"),
         )
+        if (!enabled && !blockedReason.isNullOrBlank()) {
+            Text(
+                text = blockedReason,
+                style = MaterialTheme.typography.bodySmall,
+                color = tokens.fg3,
+            )
+        }
         noticeMessage?.let { msg ->
             NoticeBox("세션 압축 완료", msg, emphasized = false)
         }
@@ -215,6 +227,223 @@ fun SessionToolApprovalsSection(
                     modifier = Modifier.verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
                 ) {
+                    KeyValueRow("도구", approval.toolName)
+                    KeyValueRow("제공자", approval.provider)
+                    KeyValueRow("위험 등급", approval.riskLevel.wire)
+                    Text(
+                        inputText,
+                        style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                        color = tokens.fg2,
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    pendingDecision = null
+                    onDecide(approval, decision)
+                }) { Text(if (isApprove) "승인 실행" else "거절 실행") }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDecision = null }) { Text("취소") }
+            },
+        )
+    }
+}
+
+@Composable
+fun SessionQueuedMessagesSection(
+    messages: List<SessionQueuedMessage>,
+    busyIds: Set<String>,
+    canEdit: Boolean,
+    blockedReason: String?,
+    noticeMessage: String?,
+    errorMessage: String?,
+    onSendNow: (String) -> Unit,
+    onDelete: (String) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val tokens = AgentFlowTokens.colors
+    var pendingDelete by remember { mutableStateOf<SessionQueuedMessage?>(null) }
+    if (messages.isEmpty() && noticeMessage == null && errorMessage == null) return
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(horizontal = AgentFlowSpacing.s3_5u, vertical = AgentFlowSpacing.s2u)
+            .testTag("session-queued-messages-section"),
+        verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+    ) {
+        if (messages.isNotEmpty()) {
+            SectionLabel("대기 중인 메시지 ${messages.size}개")
+        }
+        noticeMessage?.let { msg ->
+            NoticeBox("대기열 처리", msg, emphasized = false)
+        }
+        errorMessage?.let { err ->
+            NoticeBox("대기 메시지 안내", err, tone = NoticeTone.DANGER)
+        }
+        if (!canEdit && !blockedReason.isNullOrBlank() && messages.isNotEmpty()) {
+            Text(blockedReason, style = MaterialTheme.typography.bodySmall, color = tokens.fg3)
+        }
+        messages.forEach { queued ->
+            val busy = queued.id in busyIds
+            val senderLabel = when (queued.sender?.lowercase()) {
+                null, "user", "owner" -> "나"
+                "pm" -> "PM"
+                "orchestrator" -> "홈"
+                else -> queued.sender
+            }
+            DsCard(Modifier.testTag("queued-message-${queued.id}")) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(senderLabel, style = MaterialTheme.typography.labelMedium, color = tokens.fg3)
+                    StatusPill("대기 중", StatusTone.NEEDS)
+                }
+                Text(queued.text, style = MaterialTheme.typography.bodyMedium, color = tokens.fg)
+                Row(horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
+                    PrimaryActionButton(
+                        label = if (busy) "처리 중…" else "지금 보내기",
+                        onClick = { onSendNow(queued.id) },
+                        enabled = canEdit && !busy,
+                        modifier = Modifier.testTag("queued-send-now-${queued.id}"),
+                    )
+                    SecondaryActionButton(
+                        label = "삭제",
+                        onClick = { pendingDelete = queued },
+                        enabled = canEdit && !busy,
+                        modifier = Modifier.testTag("queued-delete-${queued.id}"),
+                    )
+                }
+            }
+        }
+    }
+    pendingDelete?.takeIf { asked -> messages.any { it.id == asked.id } }?.let { target ->
+        AlertDialog(
+            onDismissRequest = { pendingDelete = null },
+            title = { Text("이 대기 메시지를 삭제할까요?") },
+            text = { Text(target.text) },
+            confirmButton = {
+                TextButton(onClick = {
+                    pendingDelete = null
+                    onDelete(target.id)
+                }) { Text("삭제", color = tokens.failed) }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDelete = null }) { Text("취소") }
+            },
+        )
+    }
+}
+
+@Composable
+fun GlobalToolApprovalsSection(
+    approvals: List<SessionToolApproval>,
+    loading: Boolean,
+    busyIds: Set<String>,
+    scope: String,
+    nowMs: Long,
+    errorMessage: String?,
+    noticeMessage: String?,
+    offline: Boolean,
+    authExpired: Boolean,
+    onRefresh: () -> Unit,
+    onDecide: (SessionToolApproval, String) -> Unit,
+    onOpenSession: ((String) -> Unit)? = null,
+    modifier: Modifier = Modifier,
+) {
+    val tokens = AgentFlowTokens.colors
+    var pendingDecision by remember { mutableStateOf<Pair<SessionToolApproval, String>?>(null) }
+    if (approvals.isEmpty() && errorMessage == null && noticeMessage == null) return
+    Column(
+        modifier = modifier.fillMaxWidth().testTag("global-tool-approvals-section"),
+        verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            SectionLabel("도구 승인 대기 ${approvals.size}건")
+            TextButton(onClick = onRefresh, enabled = !loading) {
+                Text(if (loading) "불러오는 중" else "새로고침")
+            }
+        }
+        noticeMessage?.let { msg ->
+            NoticeBox("처리 결과", msg, emphasized = false)
+        }
+        errorMessage?.let { err ->
+            NoticeBox("도구 승인 알림", err, tone = NoticeTone.DANGER)
+        }
+        approvals.forEach { approval ->
+            val busy = approval.approvalId in busyIds
+            val canApprove = !offline && !authExpired && ParityPermissionPolicy.canApproveTool(scope, approval, nowMs)
+            val canDeny = !offline && !authExpired && ParityPermissionPolicy.canDenyTool(scope, approval, nowMs)
+            val tone = when (approval.riskLevel) {
+                ToolApprovalRiskLevel.LOW -> StatusTone.DONE
+                ToolApprovalRiskLevel.MEDIUM -> StatusTone.NEEDS
+                ToolApprovalRiskLevel.HIGH,
+                ToolApprovalRiskLevel.CRITICAL,
+                ToolApprovalRiskLevel.UNKNOWN,
+                -> StatusTone.FAILED
+            }
+            DsCard(Modifier.testTag("global-tool-approval-${approval.approvalId}")) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(approval.toolName, style = MaterialTheme.typography.titleSmall, color = tokens.fg)
+                    StatusPill("위험: ${approval.riskLevel.wire}", tone)
+                }
+                KeyValueRow("제공자", approval.provider)
+                KeyValueRow("대화", approval.sessionId)
+                val inputSummary = approval.toolInput?.toString()?.takeIf { it.isNotBlank() } ?: "입력 없음"
+                Text(
+                    inputSummary,
+                    style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                    color = tokens.fg2,
+                )
+                if (!canApprove) {
+                    Text(
+                        toolApprovalBlockedReason(approval, scope, offline, nowMs, authExpired),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = tokens.fg3,
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+                ) {
+                    PrimaryActionButton(
+                        label = "승인",
+                        onClick = { pendingDecision = approval to "approve" },
+                        enabled = canApprove && !busy,
+                    )
+                    SecondaryActionButton(
+                        label = "거절",
+                        onClick = { pendingDecision = approval to "deny" },
+                        enabled = canDeny && !busy,
+                    )
+                    if (onOpenSession != null) {
+                        TextButton(onClick = { onOpenSession(approval.sessionId) }) {
+                            Text("대화 열기")
+                        }
+                    }
+                }
+            }
+        }
+    }
+    pendingDecision?.takeIf { (asked, _) -> approvals.any { it.approvalId == asked.approvalId } }?.let { (approval, decision) ->
+        val isApprove = decision == "approve"
+        val inputText = approval.toolInput?.toString()?.takeIf { it.isNotBlank() } ?: "입력 없음"
+        AlertDialog(
+            onDismissRequest = { pendingDecision = null },
+            title = { Text(if (isApprove) "도구 실행을 승인할까요?" else "도구 실행을 거절할까요?") },
+            text = {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
+                ) {
+                    KeyValueRow("대화", approval.sessionId)
                     KeyValueRow("도구", approval.toolName)
                     KeyValueRow("제공자", approval.provider)
                     KeyValueRow("위험 등급", approval.riskLevel.wire)

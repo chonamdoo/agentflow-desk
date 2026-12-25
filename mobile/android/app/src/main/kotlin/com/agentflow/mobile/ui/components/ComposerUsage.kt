@@ -2,6 +2,7 @@ package com.agentflow.mobile.ui.components
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -12,10 +13,14 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -32,6 +37,10 @@ import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import com.agentflow.mobile.core.designsystem.components.AgentFlowModalBottomSheet
+import com.agentflow.mobile.core.designsystem.components.FilterPill
+import com.agentflow.mobile.core.designsystem.components.NoticeBox
+import com.agentflow.mobile.core.designsystem.components.NoticeTone
+import com.agentflow.mobile.core.designsystem.components.PrimaryActionButton
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
@@ -39,6 +48,17 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.ComposerUsage
 import java.text.NumberFormat
 import kotlin.math.roundToInt
+
+internal data class CompactionPolicyUiAction(
+    val canEdit: Boolean,
+    val blockedReason: String?,
+    val isSaving: Boolean,
+    val noticeMessage: String?,
+    val errorMessage: String?,
+    val onSave: (mode: String, thresholdPercent: Int?) -> Unit,
+)
+
+internal val LocalCompactionPolicyAction = compositionLocalOf<CompactionPolicyUiAction?> { null }
 
 internal data class ComposerUsageSource(
     val hostId: String,
@@ -123,18 +143,132 @@ internal fun ComposerContextButton(
                     .align(Alignment.CenterHorizontally)
                     .widthIn(max = AgentFlowComponentSize.composerPanel)
                     .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
                     .navigationBarsPadding()
                     .padding(AgentFlowSpacing.s4u),
                 verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
             ) {
                 val format = NumberFormat.getIntegerInstance()
+                val compaction = current.compaction
                 Text("컨텍스트 · $label", style = MaterialTheme.typography.titleMedium, color = colors.fg)
                 if (reading.stale) Text("새로고침하지 못해 이전 사용량을 표시합니다.", color = colors.fg2)
                 Text("사용한 토큰  " + (current.used?.let(format::format) ?: "—"), color = colors.fg2)
                 Text("남은 토큰  " + (current.remaining?.let(format::format) ?: "—"), color = colors.fg2)
                 Text("전체 토큰  " + (current.capacity?.let(format::format) ?: "—"), color = colors.fg2)
                 Text("모델  " + (current.model ?: "미확인"), color = colors.fg2)
-                Text("조기 압축 주체  " + compactionOwnerLabel(current.compactionOwner), color = colors.fg2)
+                Text("조기 압축 주체  " + compactionOwnerLabel(compaction?.owner ?: current.compactionOwner), color = colors.fg2)
+                if (compaction != null) {
+                    Text(
+                        "압축 횟수  전체 ${compaction.totalCompactCount}회 (자동 ${compaction.autoCompactCount} · 수동 ${compaction.manualCompactCount})",
+                        color = colors.fg2,
+                    )
+                    val splitStatus = when (compaction.countStatus?.lowercase()) {
+                        "exact" -> ""
+                        "partial" -> " · 일부만 집계됨"
+                        "unknown" -> " · 세부 구분 미확인"
+                        else -> ""
+                    }
+                    Text(
+                        "자동 압축 구분  Desk ${compaction.deskCompactCount} · 프로바이더 ${compaction.providerCompactCount}$splitStatus",
+                        color = colors.fg3,
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    val thresholdText = when {
+                        compaction.thresholdPercent != null && compaction.thresholdTokens != null ->
+                            "${compaction.thresholdPercent}% (${format.format(compaction.thresholdTokens)} 토큰)"
+                        compaction.thresholdPercent != null -> "${compaction.thresholdPercent}%"
+                        compaction.thresholdTokens != null -> "${format.format(compaction.thresholdTokens)} 토큰"
+                        else -> "미설정"
+                    }
+                    Text("자동 압축 임계치  $thresholdText", color = colors.fg2)
+                    Text(
+                        "적용 출처  ${compactionSourceLabel(compaction.source)}" +
+                            (compaction.inheritedFrom?.let { " (상속: $it)" } ?: ""),
+                        color = colors.fg3,
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    compaction.wouldTrigger?.let { trigger ->
+                        Text(
+                            if (trigger) "지금 자동 압축 기준을 넘었어요." else "아직 자동 압축 기준 아래예요.",
+                            color = if (trigger) colors.needs else colors.fg3,
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
+                    compaction.idle?.let { idle ->
+                        Text(
+                            "쉬는 시간 압축  최소 ${idle.minUsedPercent}% · 실행 ${idle.idleCompactCount}회" +
+                                (idle.blockedReason?.let { " · 보류: $it" } ?: ""),
+                            color = colors.fg3,
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
+                }
+                LocalCompactionPolicyAction.current?.let { policyAction ->
+                    HorizontalDivider(color = colors.line)
+                    val initialMode = when (compaction?.source?.lowercase()) {
+                        "session_override", "custom" -> "custom"
+                        "provider", "provider_default" -> "provider"
+                        else -> if (compaction?.owner == "provider") "provider" else "inherit"
+                    }
+                    var selectedMode by remember(state, initialMode) { mutableStateOf(initialMode) }
+                    var thresholdInput by remember(state, compaction?.thresholdPercent) {
+                        mutableStateOf(compaction?.thresholdPercent?.toString() ?: "75")
+                    }
+                    val parsedThreshold = thresholdInput.trim().toIntOrNull()
+                    val thresholdValid = selectedMode != "custom" || (parsedThreshold != null && parsedThreshold in 1..100)
+                    Text("자동 압축 정책", style = MaterialTheme.typography.titleSmall, color = colors.fg)
+                    Row(
+                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+                    ) {
+                        FilterPill(
+                            label = "기본값",
+                            selected = selectedMode == "inherit",
+                            onClick = { if (policyAction.canEdit) selectedMode = "inherit" },
+                        )
+                        FilterPill(
+                            label = "프로바이더",
+                            selected = selectedMode == "provider",
+                            onClick = { if (policyAction.canEdit) selectedMode = "provider" },
+                        )
+                        FilterPill(
+                            label = "직접 지정",
+                            selected = selectedMode == "custom",
+                            onClick = { if (policyAction.canEdit) selectedMode = "custom" },
+                        )
+                    }
+                    if (selectedMode == "custom") {
+                        OutlinedTextField(
+                            value = thresholdInput,
+                            onValueChange = { raw -> thresholdInput = raw.filter(Char::isDigit).take(3) },
+                            label = { Text("임계치 (1~100%)") },
+                            singleLine = true,
+                            enabled = policyAction.canEdit && !policyAction.isSaving,
+                            isError = !thresholdValid,
+                            modifier = Modifier.fillMaxWidth().testTag("compaction-threshold-input"),
+                        )
+                    }
+                    policyAction.blockedReason?.let { reason ->
+                        Text(reason, style = MaterialTheme.typography.bodySmall, color = colors.fg3)
+                    }
+                    policyAction.noticeMessage?.let { msg ->
+                        NoticeBox("저장됨", msg, emphasized = false)
+                    }
+                    policyAction.errorMessage?.let { err ->
+                        NoticeBox("저장 실패", err, tone = NoticeTone.DANGER)
+                    }
+                    PrimaryActionButton(
+                        label = if (policyAction.isSaving) "저장 중…" else "압축 정책 저장",
+                        onClick = {
+                            policyAction.onSave(
+                                selectedMode,
+                                if (selectedMode == "custom") parsedThreshold else null,
+                            )
+                        },
+                        enabled = policyAction.canEdit && !policyAction.isSaving && thresholdValid,
+                        modifier = Modifier.fillMaxWidth().testTag("compaction-policy-save-button"),
+                    )
+                }
             }
         }
     }
@@ -147,4 +281,14 @@ private fun compactionOwnerLabel(owner: String?): String = when (owner?.lowercas
     "desk" -> "Desk 직접 관리"
     "provider" -> "제공자 기본 정책"
     else -> owner
+}
+
+private fun compactionSourceLabel(source: String?): String = when (source?.lowercase()) {
+    null -> "미확인"
+    "session_override", "custom" -> "이 세션 직접 지정"
+    "global", "user" -> "전역 설정"
+    "provider", "provider_default" -> "프로바이더 기본"
+    "default", "role_default" -> "기본 정책"
+    "bot" -> "봇 대화 기본"
+    else -> source
 }

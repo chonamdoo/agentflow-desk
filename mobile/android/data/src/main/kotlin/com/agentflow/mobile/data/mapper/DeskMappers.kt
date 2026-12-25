@@ -51,6 +51,7 @@ import com.agentflow.mobile.core.model.ProjectSessionDetail
 import com.agentflow.mobile.core.model.ProjectSessionMessage
 import com.agentflow.mobile.core.model.ProjectSessionSummary
 import com.agentflow.mobile.core.model.SessionQuestion
+import com.agentflow.mobile.core.model.SessionQueuedMessage
 import com.agentflow.mobile.core.model.SessionQuestionOption
 import com.agentflow.mobile.core.model.SessionUserQuestion
 import com.agentflow.mobile.core.model.SubagentControlPolicy
@@ -118,6 +119,7 @@ import com.agentflow.mobile.core.network.dto.BudgetsDto
 import com.agentflow.mobile.core.network.dto.ExternalConnectorStatusDto
 import com.agentflow.mobile.core.network.dto.HostResumeResponseDto
 import com.agentflow.mobile.core.network.dto.HostStatusDto
+import com.agentflow.mobile.core.network.dto.QueuedMessageDto
 import com.agentflow.mobile.core.network.dto.IncidentsOverviewDto
 import com.agentflow.mobile.core.network.dto.InboxItemDto
 import com.agentflow.mobile.core.network.dto.McpPreviewServerDto
@@ -990,6 +992,7 @@ object DeskMappers {
             updatedAtEpochMs = updatedAtEpochMs,
             afRun = resolvedAfRun,
             linkedCardState = resolvedAfRun?.let { afRunCardStates[it] },
+            isSideChat = dto.forkedFrom?.kind.equals("side_chat", ignoreCase = true),
         )
     }
 
@@ -1014,7 +1017,10 @@ object DeskMappers {
         val afRunCardStates = mapAfRunCardStates(af)
         val activeProjects = projects.filter { it.archivedAt.isNullOrBlank() }
         val activeSessions = sessions.filter {
-            it.archivedAt.isNullOrBlank() && !it.status.equals("archived", ignoreCase = true) && !it.projectId.isNullOrBlank()
+            it.archivedAt.isNullOrBlank() &&
+                !it.status.equals("archived", ignoreCase = true) &&
+                !it.projectId.isNullOrBlank() &&
+                !it.forkedFrom?.kind.equals("side_chat", ignoreCase = true)
         }
         val sessionsByProject = activeSessions.groupBy { it.projectId!!.trim() }
         return activeProjects.map { project ->
@@ -1044,9 +1050,40 @@ object DeskMappers {
         }
     }
 
+    fun mapQueuedMessage(dto: QueuedMessageDto, fallbackSessionId: String = ""): SessionQueuedMessage? {
+        val cleanId = dto.id.trim()
+        if (cleanId.isEmpty()) return null
+        val inputObj = dto.input as? JsonObject
+        val text = firstNonBlank(
+            inputObj?.get("text").primitiveContentOrNull(),
+            dto.input.primitiveContentOrNull(),
+        )
+        val content = formatSessionMessageContent(
+            text = text,
+            attachmentsElement = inputObj?.get("attachments"),
+        ) ?: return null
+        return SessionQueuedMessage(
+            id = cleanId,
+            sessionId = dto.sessionId.trim().ifBlank { fallbackSessionId },
+            text = content,
+            sender = dto.sender?.trim()?.takeIf { it.isNotEmpty() },
+            createdAt = dto.createdAt,
+            editable = dto.editable,
+        )
+    }
+
     fun mapSessionDetail(dto: SessionDetailResponseDto, fallbackSessionId: String): ProjectSessionDetail {
         val sessionDto = dto.session ?: SessionDto(id = fallbackSessionId)
         val session = mapProjectSession(sessionDto)
+        val turnStatusById = dto.turns
+            .filter { it.id.isNotBlank() }
+            .associate { it.id to it.status.trim().lowercase() }
+        val queuedMessages = dto.queuedMessages
+            .mapNotNull { mapQueuedMessage(it, session.sessionId) }
+            .toImmutableList()
+        val queuedTurnIds = queuedMessages
+            .mapNotNull { q -> q.id.removePrefix("turn-").takeIf { q.id.startsWith("turn-") && it.isNotBlank() } }
+            .toSet()
         val sortedItems = dto.items
             .sortedWith(
                 compareBy<SessionItemDto>(
@@ -1058,13 +1095,24 @@ object DeskMappers {
         val seenIds = mutableSetOf<String>()
         val messages = sortedItems
             .mapIndexedNotNull { index, item ->
+                val turnStatus = turnStatusById[item.turnId]
+                val obj = item.item as? JsonObject
+                val kind = obj?.get("kind").primitiveContentOrNull()?.trim()?.lowercase()
+                if (kind == "user_message" && turnStatus == "queued" && item.turnId in queuedTurnIds) {
+                    return@mapIndexedNotNull null
+                }
                 mapSessionItem(item)?.let { mapped ->
                     val uniqueId = if (seenIds.add(mapped.messageId)) {
                         mapped.messageId
                     } else {
                         "${mapped.messageId}#$index"
                     }
-                    if (uniqueId == mapped.messageId) mapped else mapped.copy(messageId = uniqueId)
+                    val withTurnMeta = mapped.copy(
+                        messageId = uniqueId,
+                        turnId = item.turnId.takeIf { it.isNotBlank() },
+                        turnStatus = turnStatus?.takeIf { it.isNotBlank() },
+                    )
+                    withTurnMeta
                 }
             }
             .toImmutableList()
@@ -1105,6 +1153,7 @@ object DeskMappers {
             messages = messages,
             subagents = validatedSubagents,
             reportedTodo = reportedTodo,
+            queuedMessages = queuedMessages,
         )
     }
 

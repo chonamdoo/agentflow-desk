@@ -13,6 +13,36 @@ data class SubscriptionLimit(
     val windowId: String?,
 )
 
+data class SessionIdleCompactionInfo(
+    val owner: String? = null,
+    val source: String? = null,
+    val minUsedPercent: Int? = null,
+    val minUsedTokens: Long? = null,
+    val cacheLifetimeMs: Long? = null,
+    val wouldTrigger: Boolean? = null,
+    val blockedReason: String? = null,
+    val idleCompactCount: Long = 0L,
+)
+
+data class SessionCompactionInfo(
+    val owner: String? = null,
+    val source: String? = null,
+    val inheritedFrom: String? = null,
+    val thresholdPercent: Int? = null,
+    val thresholdTokens: Long? = null,
+    val wouldTrigger: Boolean? = null,
+    val recentMessagesWindow: Int? = null,
+    val scope: String? = null,
+    val conversationId: String? = null,
+    val autoCompactCount: Long = 0L,
+    val manualCompactCount: Long = 0L,
+    val totalCompactCount: Long = 0L,
+    val deskCompactCount: Long = 0L,
+    val providerCompactCount: Long = 0L,
+    val countStatus: String? = null,
+    val idle: SessionIdleCompactionInfo? = null,
+)
+
 data class ComposerUsage(
     val used: Long?,
     val remaining: Long?,
@@ -20,6 +50,7 @@ data class ComposerUsage(
     val percent: Double?,
     val model: String? = null,
     val compactionOwner: String? = null,
+    val compaction: SessionCompactionInfo? = null,
 )
 
 sealed interface ComposerDirectoryTarget {

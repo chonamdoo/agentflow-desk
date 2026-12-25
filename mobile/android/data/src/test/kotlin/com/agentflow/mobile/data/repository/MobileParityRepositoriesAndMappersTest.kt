@@ -37,6 +37,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import com.agentflow.mobile.core.network.interceptor.HostBinding
+import com.agentflow.mobile.domain.repository.RoomDeliveryDeferred
 import com.agentflow.mobile.domain.repository.RoomSubmission
 import org.junit.Rule
 import org.junit.rules.TemporaryFolder
@@ -526,6 +527,78 @@ class MobileParityRepositoriesAndMappersTest {
         assertEquals(BotMessagePhase.UNKNOWN, unknown.phase)
         assertEquals(true, unknown.isFinal)
         assertFalse(unknown.isFinalPhase)
+    }
+
+    @Test
+    fun roomRetryChecksDeliveryStatusKeepsUncertainRetryableAndSendsTurnSeq() = runTest {
+        var sendAttempts = 0
+        var deliveryStatusChecks = 0
+        var patchedTurnSeq: Int? = null
+        val scope = "a".repeat(64)
+        var deliveryStatusReply = "unknown"
+        val api = object : StubApiService() {
+            override suspend fun getRoom(roomId: String, binding: HostBinding): Response<JsonObject> =
+                Response.success(
+                    json.parseToJsonElement(
+                        """{"room":{"roomId":"$roomId","name":"R","mode":"coordinator","state":"IDLE","turnSeq":7,"members":["b1","b2"],"roomSendScope":"$scope"}}""",
+                    ).jsonObject,
+                )
+
+            override suspend fun updateRoom(roomId: String, request: PatchRoomRequestDto): Response<JsonObject> {
+                patchedTurnSeq = request.turnSeq
+                return Response.success(
+                    json.parseToJsonElement(
+                        """{"roomId":"$roomId","name":"R","mode":"coordinator","state":"IDLE","turnSeq":8,"members":["b1","b2"]}""",
+                    ).jsonObject,
+                )
+            }
+
+            override suspend fun sendRoomMessage(
+                roomId: String,
+                request: SendRoomMessageRequestDto,
+                binding: HostBinding,
+            ): Response<JsonObject> {
+                sendAttempts += 1
+                return Response.error(
+                    409,
+                    """{"error":{"code":"room_queue_launch_uncertain","message":"uncertain"}}"""
+                        .toResponseBody("application/json".toMediaType()),
+                )
+            }
+
+            override suspend fun roomDeliveryStatus(
+                roomId: String,
+                request: Map<String, String>,
+                binding: HostBinding,
+            ): Response<JsonObject> {
+                deliveryStatusChecks += 1
+                return Response.success(
+                    json.parseToJsonElement("""{"status":"$deliveryStatusReply"}""").jsonObject,
+                )
+            }
+        }
+        val realtime = object : DeskRealtimeRepository {
+            override fun observeEvents(): Flow<DeskRealtimeEvent> = emptyFlow()
+        }
+        val repo = directory.roomRepository(FakeHostRepository(), api, realtime)
+        repo.updateRoom(roomId = "room-1", name = "Renamed", turnSeq = 7).getOrThrow()
+        assertEquals(7, patchedTurnSeq)
+
+        val thread = repo.openThread("room-1").getOrThrow()
+        val ctx = requireNotNull(thread.context)
+        val firstErr = repo.submit(ctx, RoomSubmission(content = "안녕", turnSeq = 7)).exceptionOrNull()
+        assertTrue(firstErr is RoomDeliveryDeferred)
+        val pending = (firstErr as RoomDeliveryDeferred).pending
+        assertTrue(pending.canRetry)
+        assertNull(pending.refusal)
+        assertEquals(1, sendAttempts)
+
+        deliveryStatusReply = "accepted"
+        val resolved = repo.retry(ctx, pending).getOrThrow()
+        assertEquals(1, deliveryStatusChecks)
+        assertEquals(1, sendAttempts)
+        assertEquals("room-1", resolved.room?.roomId)
+        assertNull(repo.openThread("room-1").getOrThrow().pending)
     }
 
     private class ReadonlyHostRepository : com.agentflow.mobile.domain.repository.HostConnectionRepository {
