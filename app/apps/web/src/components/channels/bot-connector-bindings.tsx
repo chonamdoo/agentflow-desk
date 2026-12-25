@@ -39,13 +39,14 @@ export function BotConnectorBindings({ botId, connectors }: BotConnectorBindings
   const [ownerOnlyChat, setOwnerOnlyChat] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<{ key: MessageKey } | { text: string } | null>(null);
-  const shownBot = useRef(botId);
+  const latestList = useRef(0);
 
   const reload = useCallback(async () => {
     if (!botId.trim()) return;
+    const mine = ++latestList.current;
     try {
       const res = await fetchBotChannelBindings(botId.trim());
-      if (shownBot.current !== botId) return;
+      if (mine !== latestList.current) return;
       setBindings(Array.isArray(res?.bindings) ? res.bindings : []);
     } catch (err) {
       console.warn("Failed to load bot channel bindings", err);
@@ -53,9 +54,8 @@ export function BotConnectorBindings({ botId, connectors }: BotConnectorBindings
   }, [botId]);
 
   useEffect(() => {
-    shownBot.current = botId;
     void reload();
-  }, [botId, reload]);
+  }, [reload]);
 
   const handleSave = async () => {
     const targetId = selectedConnectorId.trim() || connectors[0]?.id || "";
