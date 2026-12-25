@@ -196,6 +196,7 @@ fun BriefingScreen(
     onOpenProjectSession: (projectId: String, projectName: String, sessionId: String) -> Unit = { _, _, _ -> },
     onRecentSessionLogin: suspend (HostProfile, ProjectSessionSummary) -> RecentSessionLogin? = { _, _ -> null },
     onReadMaterial: suspend (HostProfile, String) -> RecentProjectMaterial? = { _, _ -> null },
+    onCachedMaterial: (HostProfile, String) -> RecentProjectMaterial? = { _, _ -> null },
     modifier: Modifier = Modifier,
 ) {
     val tokens = AgentFlowTokens.colors
@@ -416,6 +417,7 @@ fun BriefingScreen(
                     canReadMaterials = !hostOffline && contentState is HomeContentState.Loaded && home.snapshot?.projectMaterialsAvailable == true,
                     snapshotTime = home.snapshot?.generatedAt,
                     onReadMaterial = onReadMaterial,
+                    onCachedMaterial = onCachedMaterial,
                     onClickHeroPill = { heroStatusPill?.let { handlePillAction(it.action) } },
                     onSelectStarter = handleStarterSelected,
                 )
@@ -921,6 +923,7 @@ private fun HomeIdleCanvas(
     canReadMaterials: Boolean,
     snapshotTime: String?,
     onReadMaterial: suspend (HostProfile, String) -> RecentProjectMaterial?,
+    onCachedMaterial: (HostProfile, String) -> RecentProjectMaterial?,
     onClickHeroPill: () -> Unit,
     onSelectStarter: (HomeStarterItem, FocusRequester) -> Unit,
     modifier: Modifier = Modifier,
@@ -1164,16 +1167,38 @@ private fun HomeIdleCanvas(
 
             val projectId = selectedProject?.projectId
             val canLoad = activeHost != null && projectId != null && canReadMaterials
-            val recent = remember(activeHost, projectId, canLoad) {
-                mutableStateOf<RecentProjectMaterial?>(null)
+            val initialMaterial = remember(activeHost, projectId, canLoad) {
+                if (canLoad) onCachedMaterial(activeHost!!, projectId!!) else null
             }
-            var awaitingMaterial by remember(recent, snapshotTime) { mutableStateOf(canLoad) }
+            val recent = remember(activeHost, projectId) {
+                mutableStateOf(initialMaterial)
+            }
+            var hasLoadedMaterial by remember(activeHost, projectId) {
+                mutableStateOf(initialMaterial != null)
+            }
+            var awaitingMaterial by remember(activeHost, projectId) {
+                mutableStateOf(canLoad && initialMaterial == null)
+            }
             val latestOnReadMaterial by rememberUpdatedState(onReadMaterial)
-            LaunchedEffect(recent, snapshotTime) {
+            val latestOnCachedMaterial by rememberUpdatedState(onCachedMaterial)
+            LaunchedEffect(activeHost, projectId, canLoad, snapshotTime) {
                 if (activeHost != null && projectId != null && canReadMaterials) {
+                    val cached = latestOnCachedMaterial(activeHost, projectId)
+                    if (recent.value == null && cached != null) {
+                        recent.value = cached
+                        hasLoadedMaterial = true
+                    }
+                    if (recent.value == null && !hasLoadedMaterial) {
+                        awaitingMaterial = true
+                    }
                     val material = latestOnReadMaterial(activeHost, projectId)
                     ensureActive()
                     recent.value = material
+                    hasLoadedMaterial = true
+                    awaitingMaterial = false
+                } else if (activeHost == null || projectId == null) {
+                    recent.value = null
+                    hasLoadedMaterial = false
                     awaitingMaterial = false
                 }
             }

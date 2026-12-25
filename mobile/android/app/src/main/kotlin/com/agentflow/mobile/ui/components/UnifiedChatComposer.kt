@@ -248,7 +248,14 @@ internal fun UnifiedChatComposer(
     var directoryDismissed by remember(baseDirectoryScope) { mutableStateOf(false) }
     val activeDirectoryScope = if (directoryDismissed) null else baseDirectoryScope
     val activeDirectoryQuery = if (activeDirectoryScope != null) rawDirectoryQuery else null
-    val directoryState = remember(activeDirectoryScope) { activeDirectoryScope?.let(::ComposerDirectoryState) }
+    val directoryState = remember(activeDirectoryScope) {
+        activeDirectoryScope?.let { scope ->
+            ComposerDirectoryState(
+                scope = scope,
+                initialItems = directorySource?.cached?.invoke(scope.target, scope.skills).orEmpty(),
+            )
+        }
+    }
     var directoryRetryToken by remember(activeDirectoryScope) { mutableIntStateOf(0) }
     val currentValue by rememberUpdatedState(value)
     val currentEnabled by rememberUpdatedState(enabled)

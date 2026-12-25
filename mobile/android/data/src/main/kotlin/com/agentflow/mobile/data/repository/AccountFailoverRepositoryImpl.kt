@@ -13,6 +13,8 @@ import javax.inject.Singleton
 import kotlin.math.roundToInt
 import kotlinx.collections.immutable.*
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.serialization.json.*
 
 @Singleton
@@ -31,19 +33,24 @@ class AccountFailoverRepositoryImpl @Inject constructor(
 
     override suspend fun load(): Result<AccountFailoverSnapshot> = runCatching {
         val activeHost = hostRepository.activeProfile.value ?: throw HostNotConnectedException()
-        val snapRes = api.getSnapshot()
-        if (snapRes.code() == 401) checkUnauthorizedForCurrentHost(activeHost.id, activeHost.pairedAtEpochMs)
-        val providers = mapProviderDirectory(snapRes.body()?.providers.orEmpty())
-        val settingsDto = snapRes.body()?.settings ?: run {
-            val res = api.getSettings()
-            if (res.code() == 401) checkUnauthorizedForCurrentHost(activeHost.id, activeHost.pairedAtEpochMs)
-            if (!res.isSuccessful) throw IllegalStateException(parseApiError(res.errorBody()?.string())?.message ?: "설정을 불러오지 못했습니다 (HTTP ${res.code()})")
-            res.body() ?: DeskSettingsDto()
+        val (snapRes, settingsDto, accountsRes, limits) = coroutineScope {
+            val snapDeferred = async { api.getSnapshot() }
+            val accountsDeferred = async { api.getProviderAccounts() }
+            val limitsDeferred = async { runSuspendCatching { api.getUsageLimits() }.getOrNull()?.body()?.windows.orEmpty() }
+            val snap = snapDeferred.await()
+            if (snap.code() == 401) checkUnauthorizedForCurrentHost(activeHost.id, activeHost.pairedAtEpochMs)
+            val resolvedSettings = snap.body()?.settings ?: run {
+                val res = api.getSettings()
+                if (res.code() == 401) checkUnauthorizedForCurrentHost(activeHost.id, activeHost.pairedAtEpochMs)
+                if (!res.isSuccessful) throw IllegalStateException(parseApiError(res.errorBody()?.string())?.message ?: "설정을 불러오지 못했습니다 (HTTP ${res.code()})")
+                res.body() ?: DeskSettingsDto()
+            }
+            val accounts = accountsDeferred.await()
+            if (accounts.code() == 401) checkUnauthorizedForCurrentHost(activeHost.id, activeHost.pairedAtEpochMs)
+            if (!accounts.isSuccessful) throw IllegalStateException(parseApiError(accounts.errorBody()?.string())?.message ?: "프로바이더 계정을 불러오지 못했습니다 (HTTP ${accounts.code()})")
+            FailoverReads(snap, resolvedSettings, accounts, limitsDeferred.await())
         }
-        val accountsRes = api.getProviderAccounts()
-        if (accountsRes.code() == 401) checkUnauthorizedForCurrentHost(activeHost.id, activeHost.pairedAtEpochMs)
-        if (!accountsRes.isSuccessful) throw IllegalStateException(parseApiError(accountsRes.errorBody()?.string())?.message ?: "프로바이더 계정을 불러오지 못했습니다 (HTTP ${accountsRes.code()})")
-        val limits = runCatching { api.getUsageLimits() }.getOrNull()?.body()?.windows.orEmpty()
+        val providers = mapProviderDirectory(snapRes.body()?.providers.orEmpty())
         val accounts = accountsRes.body()?.accounts.orEmpty().mapNotNull { envelope ->
             val d = envelope.account
             if (d.archivedAt != null) return@mapNotNull null
@@ -95,6 +102,13 @@ class AccountFailoverRepositoryImpl @Inject constructor(
         backupAccountIds: List<String>?,
     ): Result<ImmutableMap<ProviderId, ProviderFailoverPolicyData>> = Result.failure(
         IllegalStateException("구독 계정 자동 전환은 지원하지 않습니다. 계정 관리는 연결된 컴퓨터에서 수행하세요."),
+    )
+
+    private data class FailoverReads(
+        val snapRes: retrofit2.Response<com.agentflow.mobile.core.network.dto.SnapshotResponseDto>,
+        val settingsDto: DeskSettingsDto,
+        val accountsRes: retrofit2.Response<com.agentflow.mobile.core.network.dto.ProviderAccountsResponseDto>,
+        val limits: List<RateLimitWindowDto>,
     )
 
     private data class AccountQuotaResult(
