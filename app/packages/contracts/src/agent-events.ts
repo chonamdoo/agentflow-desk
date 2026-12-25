@@ -199,8 +199,6 @@ export const AgentEvent = z.discriminatedUnion("type", [
 ]);
 export type AgentEvent = z.infer<typeof AgentEvent>;
 export type AgentEventType = AgentEvent["type"];
-/** Narrow `AgentEvent` by type: `AgentEventOf<"item.delta">`. */
-export type AgentEventOf<T extends AgentEventType> = Extract<AgentEvent, { type: T }>;
 
 /** All agent event type names, useful for filters. */
 export const AGENT_EVENT_TYPES = AgentEvent.options.map(
