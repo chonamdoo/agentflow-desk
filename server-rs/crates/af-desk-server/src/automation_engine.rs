@@ -3766,6 +3766,61 @@ pub(crate) async fn dispatch_automation_event_with_outcome(
     (dispatched, deferred)
 }
 
+async fn handle_automation_event(
+    runtime: &AutomationRuntime,
+    session_id: Option<String>,
+    event_type: &str,
+    payload: &Value,
+) -> Vec<AutomationRunRecord> {
+    if event_type == "session.pr_feedback" {
+        return Vec::new();
+    }
+    if let Some(sid) = session_id
+        && run_db_err(&runtime.db, move |db| db.is_automation_run_session(&sid))
+            .await
+            .unwrap_or(false)
+    {
+        return Vec::new();
+    }
+    dispatch_automation_event(
+        runtime,
+        event_type,
+        payload.get("projectId").and_then(Value::as_str),
+        payload,
+    )
+    .await
+}
+
+pub async fn replay_automation_events_from_cursor(
+    runtime: &AutomationRuntime,
+    last_event_seq: &mut i64,
+) -> Result<usize, DbError> {
+    const BATCH_LIMIT: usize = 200;
+    const MAX_BATCHES: usize = 50;
+    let mut dispatched = 0usize;
+    for _ in 0..MAX_BATCHES {
+        let after_seq = *last_event_seq;
+        let events = run_db_err(&runtime.db, move |db| {
+            db.list_events_in_range(after_seq, i64::MAX, BATCH_LIMIT)
+        })
+        .await?;
+        let count = events.len();
+        for ev in events {
+            if ev.seq > *last_event_seq {
+                *last_event_seq = ev.seq;
+            }
+            dispatched +=
+                handle_automation_event(runtime, ev.session_id, &ev.event_type, &ev.payload)
+                    .await
+                    .len();
+        }
+        if count < BATCH_LIMIT {
+            break;
+        }
+    }
+    Ok(dispatched)
+}
+
 pub fn spawn_automation_scheduler(
     db: Arc<DeskDb>,
     state: Arc<Batch3State>,
@@ -3792,6 +3847,9 @@ pub fn spawn_automation_scheduler(
             );
         })
         .await;
+        let mut last_event_seq = run_db_err(&runtime.db, |db| db.head_seq())
+            .await
+            .unwrap_or(0);
         let mut sched_state = AutomationSchedulerState::new(boot_ms);
         let mut ticker = tokio::time::interval(Duration::from_secs(AUTOMATION_SCHEDULER_TICK_SECS));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -3807,17 +3865,27 @@ pub fn spawn_automation_scheduler(
                     if *shutdown_rx.borrow() { break; }
                     match ev_res {
                         Ok(ev) => {
-                            if ev.event_type == "session.pr_feedback" {
-                                continue;
+                            if ev.seq > 0 {
+                                if ev.seq <= last_event_seq {
+                                    continue;
+                                }
+                                last_event_seq = ev.seq;
                             }
-                            if let Some(sid) = ev.session_id.clone()
-                                && run_db_err(&runtime.db, move |db| db.is_automation_run_session(&sid)).await.unwrap_or(false)
-                            {
-                                continue;
-                            }
-                            let _ = dispatch_automation_event(&runtime, &ev.event_type, ev.payload.get("projectId").and_then(Value::as_str), &ev.payload).await;
+                            let _ = handle_automation_event(
+                                &runtime,
+                                ev.session_id,
+                                &ev.event_type,
+                                &ev.payload,
+                            )
+                            .await;
                         }
-                        Err(broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(broadcast::error::RecvError::Lagged(_)) => {
+                            let _ = replay_automation_events_from_cursor(
+                                &runtime,
+                                &mut last_event_seq,
+                            )
+                            .await;
+                        }
                         Err(broadcast::error::RecvError::Closed) => events_open = false,
                     }
                 }
@@ -5767,6 +5835,147 @@ mod tests {
         assert_eq!(a_runs.len(), 1);
         assert_eq!(a_runs[0].status, "skipped");
         assert_eq!(a_runs[0].skip_reason.as_deref(), Some("overlap"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn project_settings_watch_disable_lag_replay_and_archived_routine_patch() {
+        let (root, runtime, pid) = test_db_runtime("3381-7");
+
+        let before_settings_seq = runtime.db.head_seq().expect("head seq");
+        runtime
+            .db
+            .set_project_automation_settings(&pid, false)
+            .expect("disable project automations");
+        let settings_events = runtime
+            .db
+            .list_events_in_range(before_settings_seq, i64::MAX, 20)
+            .expect("list settings events");
+        assert!(
+            settings_events.iter().any(|ev| {
+                ev.event_type == "schedule.updated"
+                    && ev.payload.get("action").and_then(Value::as_str)
+                        == Some("project_automation_settings_updated")
+                    && ev.payload.get("projectId").and_then(Value::as_str) == Some(pid.as_str())
+                    && ev.payload.get("enabled").and_then(Value::as_bool) == Some(false)
+            }),
+            "set_project_automation_settings must record schedule.updated: {settings_events:?}"
+        );
+        runtime
+            .db
+            .set_project_automation_settings(&pid, true)
+            .expect("re-enable project automations");
+
+        let bot = runtime
+            .db
+            .create_bot(&json!({
+                "displayName": "Watch Bot",
+                "role": "ops",
+                "agentHarness": "codex"
+            }))
+            .expect("create bot");
+        let bot_id = bot["botId"].as_str().expect("botId").to_string();
+        runtime
+            .db
+            .create_bot_routine(
+                &bot_id,
+                &json!({
+                    "routineId": "rt-watch-7",
+                    "title": "Routine 7",
+                    "scheduleMode": "daily",
+                    "timeOfDay": "09:00"
+                }),
+            )
+            .expect("create routine");
+        runtime
+            .db
+            .upsert_bot_watch_cursor(&json!({
+                "botId": bot_id,
+                "watchId": "watch-3381-7",
+                "routineId": "rt-watch-7"
+            }))
+            .expect("create watch");
+        let before_disable_seq = runtime.db.head_seq().expect("head seq before disable");
+        runtime
+            .db
+            .upsert_bot_watch_cursor(&json!({
+                "action": "set_disabled",
+                "watchId": "watch-3381-7",
+                "disabled": true
+            }))
+            .expect("disable watch");
+        let watch_events = runtime
+            .db
+            .list_events_in_range(before_disable_seq, i64::MAX, 20)
+            .expect("list watch events");
+        assert!(
+            watch_events.iter().any(|ev| {
+                ev.event_type == "bot.watch.upserted"
+                    && ev.payload.get("watchId").and_then(Value::as_str) == Some("watch-3381-7")
+                    && ev.payload.get("botId").and_then(Value::as_str) == Some(bot_id.as_str())
+                    && ev.payload.get("watchDisabled").and_then(Value::as_bool) == Some(true)
+            }),
+            "set_disabled must record bot.watch.upserted: {watch_events:?}"
+        );
+
+        runtime.db.archive_bot(&bot_id).expect("archive bot");
+        let patch_err = runtime
+            .db
+            .patch_bot_routine(&bot_id, "rt-watch-7", &json!({ "title": "Blocked" }))
+            .expect_err("archived bot routine patch must be rejected");
+        assert!(
+            matches!(
+                patch_err,
+                DbError::Conflict {
+                    code: "bot_archived",
+                    ..
+                }
+            ),
+            "expected bot_archived conflict, got {patch_err:?}"
+        );
+
+        let auto = runtime
+            .db
+            .create_automation(&json!({
+                "name": "Lag Replay Auto",
+                "enabled": true,
+                "trigger": { "type": "event", "event": "session.finished" },
+                "action": {
+                    "type": "start_session",
+                    "prompt": "replay check",
+                    "provider": "never-registered"
+                },
+                "target": { "type": "project", "projectId": pid }
+            }))
+            .expect("create event automation");
+        let initial_seq = runtime.db.head_seq().expect("head seq before lagged event");
+        let mut cursor = initial_seq;
+        runtime
+            .db
+            .with_conn(|conn| {
+                let _ = af_desk_db::write::append_event_on_conn(
+                    conn,
+                    None,
+                    "session.finished",
+                    &json!({ "projectId": pid }),
+                )?;
+                Ok(())
+            })
+            .expect("append missed event directly to db");
+
+        let replayed = replay_automation_events_from_cursor(&runtime, &mut cursor)
+            .await
+            .expect("replay after lag");
+        assert_eq!(replayed, 1);
+        assert!(cursor > initial_seq);
+        assert_eq!(stored_run_statuses(&runtime, &auto.id).len(), 1);
+
+        let replayed_again = replay_automation_events_from_cursor(&runtime, &mut cursor)
+            .await
+            .expect("second replay must be idempotent");
+        assert_eq!(replayed_again, 0);
+        assert_eq!(stored_run_statuses(&runtime, &auto.id).len(), 1);
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }

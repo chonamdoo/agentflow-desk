@@ -317,6 +317,14 @@ pub trait RoutineWakeCursorStore {
         &self,
         input: &ClaimRoutineWakeSlotInput,
     ) -> Result<RoutineWakeClaimOutcome, DbError>;
+
+    fn advance_routine_cursor_evaluated_through(
+        &self,
+        bot_id: &str,
+        routine_id: &str,
+        schedule_version: i64,
+        evaluated_through_ms: i64,
+    ) -> Result<(), DbError>;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1882,6 +1890,36 @@ impl RoutineWakeCursorStore for DeskDb {
                     run_id,
                     cursor: claimed,
                 })
+            })
+        })
+    }
+
+    fn advance_routine_cursor_evaluated_through(
+        &self,
+        bot_id: &str,
+        routine_id: &str,
+        schedule_version: i64,
+        evaluated_through_ms: i64,
+    ) -> Result<(), DbError> {
+        let bot_id = require_non_empty(bot_id, "invalid_routine_cursor", "bot_id")?;
+        let routine_id = require_non_empty(routine_id, "invalid_routine_cursor", "routine_id")?;
+        if schedule_version < 1 || evaluated_through_ms < 0 {
+            return Err(invalid_arg(
+                "invalid_routine_cursor",
+                "schedule_version must be >= 1 and evaluated_through_ms must be >= 0",
+            ));
+        }
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                tx.execute(
+                    "UPDATE routine_wake_cursors \
+                     SET evaluated_through_ms = MAX(evaluated_through_ms, ?4), \
+                         updated_at = MAX(updated_at, ?4) \
+                     WHERE bot_id = ?1 AND routine_id = ?2 AND schedule_version = ?3 \
+                       AND status = 'idle'",
+                    params![bot_id, routine_id, schedule_version, evaluated_through_ms],
+                )?;
+                Ok(())
             })
         })
     }

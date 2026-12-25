@@ -5410,3 +5410,223 @@ async fn workflow_expired_unclaimed_handoff_transitions_to_needs_you() {
     drop(db);
     h.shutdown().await;
 }
+
+#[tokio::test]
+async fn workflow_cancel_interrupts_active_ai_step_notifies_realtime_and_aborts_delegate_af() {
+    struct DropNotify(Option<tokio::sync::oneshot::Sender<()>>);
+    impl Drop for DropNotify {
+        fn drop(&mut self) {
+            if let Some(tx) = self.0.take() {
+                let _ = tx.send(());
+            }
+        }
+    }
+
+    struct BlockingWorkflowRunner {
+        started: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+        dropped: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    }
+
+    impl af_desk_server::workflow_runtime::WorkflowStepRunner for BlockingWorkflowRunner {
+        fn execute_step<'a>(
+            &'a self,
+            _request: &'a af_desk_server::workflow_runtime::WorkflowStepExecutionRequest,
+        ) -> af_desk_server::workflow_runtime::types::WorkflowStepFuture<'a> {
+            let started = self
+                .started
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .take();
+            let dropped = self
+                .dropped
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .take();
+            Box::pin(async move {
+                let _drop_guard = DropNotify(dropped);
+                if let Some(tx) = started {
+                    let _ = tx.send(());
+                }
+                std::future::pending().await
+            })
+        }
+    }
+
+    let h = TestHarness::start("wf-cancel-runtime", HostMode::Normal).await;
+    let bot_id = create_test_bot(&h, "bot-wf-cancel-rt").await;
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let (dropped_tx, dropped_rx) = tokio::sync::oneshot::channel();
+    h.server
+        .set_test_workflow_step_runner(Some(std::sync::Arc::new(BlockingWorkflowRunner {
+            started: std::sync::Mutex::new(Some(started_tx)),
+            dropped: std::sync::Mutex::new(Some(dropped_tx)),
+        })));
+
+    let ai_wf_id = create_delegate_workflow(
+        &h,
+        &bot_id,
+        json!([
+            { "kind": "ai", "stepName": "analyze", "goalPrompt": "Hold until cancelled", "outputKey": "out" }
+        ]),
+    )
+    .await;
+    let mut rt_rx = h.server.subscribe_realtime_events();
+    let (st, ai_started) = h
+        .req(
+            Method::POST,
+            &format!("/api/bots/{bot_id}/workflows/{ai_wf_id}/run"),
+            Some(json!({ "dryRun": false })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{ai_started}");
+    let ai_run_id = ai_started["workflowRun"]["workflowRunId"]
+        .as_str()
+        .expect("ai run id")
+        .to_string();
+    h.server.notify_workflow_runtime();
+    tokio::time::timeout(Duration::from_secs(5), started_rx)
+        .await
+        .expect("ai step must start")
+        .expect("started sender");
+
+    let (st, ai_cancelled) = h
+        .req(
+            Method::POST,
+            &format!("/api/bots/workflows/{ai_run_id}/cancel"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{ai_cancelled}");
+    assert_eq!(ai_cancelled["workflowRun"]["status"], "CANCELLED");
+
+    tokio::time::timeout(Duration::from_secs(5), dropped_rx)
+        .await
+        .expect("cancel must immediately interrupt running AI step")
+        .expect("dropped sender");
+
+    let mut saw_cancel_event = false;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_millis(500), rt_rx.recv()).await {
+            Ok(Ok(ev))
+                if ev.event_type == "workflow.run.cancelled"
+                    && ev.payload.get("workflowRunId").and_then(Value::as_str)
+                        == Some(ai_run_id.as_str()) =>
+            {
+                saw_cancel_event = true;
+                break;
+            }
+            Ok(Ok(_)) => continue,
+            _ => break,
+        }
+    }
+    assert!(
+        saw_cancel_event,
+        "cancel handler must broadcast workflow.run.cancelled via sync_db_events_and_notify"
+    );
+
+    h.server.set_test_workflow_step_runner(None);
+    let (repo, head) = h.init_git_repo("repo-cancel-abort");
+    h.register_project("proj-wf-cancel-abort", "WF Cancel Abort", &repo)
+        .await;
+    let fake_af = format!(
+        r#"#!/bin/sh
+set -eu
+ROOT="{root}"
+cmd="${{1:-}}"
+shift || true
+if [ "$cmd" = "host" ] && [ "${{1:-}}" = "id" ]; then
+  printf '%s\n' '0190a1b2-c3d4-7e5f-8a9b-00000000f00d'
+  exit 0
+fi
+if [ "$cmd" = "state-root" ]; then
+  exit 1
+fi
+if [ "$cmd" = "start" ]; then
+  printf '{{"run":"af-run-cancel-abort","branch":"af/af-run-cancel-abort","worktree":"{root}/wt-cancel-abort"}}\n'
+  exit 0
+fi
+if [ "$cmd" = "abort" ]; then
+  printf '%s\n' "$*" >> "$ROOT/af-abort.log"
+  exit 0
+fi
+if [ "$cmd" = "status" ]; then
+  printf '{{"schema":"af-board/1","project":{{"id":"proj-wf-cancel-abort"}},"runs":[{{"run":"af-run-cancel-abort","desired":"live","card_state":"RUNNING","branch":"af/af-run-cancel-abort","worktree":"{root}/wt-cancel-abort"}}]}}\n'
+  exit 0
+fi
+exit 0
+"#,
+        root = h.root.display()
+    );
+    let _ = head;
+    h.install_fake_af(&fake_af);
+
+    let del_wf_id = create_delegate_workflow(
+        &h,
+        &bot_id,
+        json!([{
+            "kind": "delegate_af",
+            "stepName": "implement",
+            "repoId": "proj-wf-cancel-abort",
+            "taskSummary": "Abort on cancel",
+            "outputKey": "af_out"
+        }]),
+    )
+    .await;
+    let (st, del_started) = h
+        .req(
+            Method::POST,
+            &format!("/api/bots/{bot_id}/workflows/{del_wf_id}/run"),
+            Some(json!({ "dryRun": false })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{del_started}");
+    let del_run_id = del_started["workflowRun"]["workflowRunId"]
+        .as_str()
+        .expect("del run id")
+        .to_string();
+    let hid = del_started["outcome"]["pendingHandoff"]["handoffId"]
+        .as_str()
+        .expect("handoff id")
+        .to_string();
+    let (st, approved) = h
+        .req(
+            Method::POST,
+            &format!("/api/bots/workflows/{del_run_id}/handoffs/{hid}/complete"),
+            Some(json!({ "approved": true, "generation": 1 })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{approved}");
+
+    let (st, del_cancelled) = h
+        .req(
+            Method::POST,
+            &format!("/api/bots/workflows/{del_run_id}/cancel"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{del_cancelled}");
+    assert_eq!(del_cancelled["workflowRun"]["status"], "CANCELLED");
+
+    let abort_log = fs::read_to_string(h.root.join("af-abort.log"))
+        .expect("workflow cancel must invoke af abort for linked delegate_af run");
+    assert!(
+        abort_log.contains("--run af-run-cancel-abort") && abort_log.contains("--cause user"),
+        "unexpected af abort args: {abort_log}"
+    );
+    let db = h.open_db();
+    let dels = db
+        .list_af_delegations(Some("proj-wf-cancel-abort"), Some(&bot_id))
+        .expect("list dels");
+    assert_eq!(dels.len(), 1);
+    assert_eq!(dels[0].status, "CANCELLED");
+    assert_eq!(
+        dels[0]
+            .receipt_json
+            .as_ref()
+            .and_then(|v| v.get("afAbort"))
+            .and_then(Value::as_str),
+        Some("ok")
+    );
+    h.shutdown().await;
+}

@@ -1912,6 +1912,7 @@ pub async fn abort_af_delegation_best_effort(
         .and_then(|v| v.as_object().cloned())
         .unwrap_or_default();
     receipt_obj.insert("afRunId".to_string(), Value::String(af_run_id.to_string()));
+    receipt_obj.insert("verificationPending".to_string(), Value::Bool(false));
     receipt_obj.insert(
         "terminalStatus".to_string(),
         Value::String("cancelled".to_string()),
@@ -3083,16 +3084,29 @@ pub async fn poll_af_delegation_until_terminal(
                 wf_status.as_deref(),
                 Some("CANCELLED" | "FAILED" | "SUCCEEDED")
             ) {
-                close_orphaned_workflow_delegation(
-                    &ctx.db,
-                    &ctx.realtime,
-                    &ctx.delegation_id,
-                    Some(&ctx.af_run_id),
-                    AF_DELEGATION_STATUS_CANCELLED,
-                    &ctx.origin,
-                    "workflow_terminal",
-                )
-                .await;
+                if wf_status.as_deref() == Some("CANCELLED") {
+                    abort_af_delegation_best_effort(
+                        &ctx.db,
+                        &ctx.realtime,
+                        &ctx.data_dir,
+                        &ctx.project_path,
+                        &ctx.delegation_id,
+                        &ctx.af_run_id,
+                        "workflow_cancelled",
+                    )
+                    .await;
+                } else {
+                    close_orphaned_workflow_delegation(
+                        &ctx.db,
+                        &ctx.realtime,
+                        &ctx.delegation_id,
+                        Some(&ctx.af_run_id),
+                        AF_DELEGATION_STATUS_CANCELLED,
+                        &ctx.origin,
+                        "workflow_terminal",
+                    )
+                    .await;
+                }
                 return;
             }
         }

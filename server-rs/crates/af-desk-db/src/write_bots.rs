@@ -6886,16 +6886,34 @@ impl DeskDb {
             self.with_conn(|conn| {
                 with_write_tx(conn, |tx| {
                     ensure_not_estopped_on_conn(tx)?;
-                    let changed = tx.execute(
-                        "UPDATE bot_watch_cursors SET watch_disabled = ?2, updated_at = ?3 WHERE watch_id = ?1",
-                        params![watch_id, i64::from(disabled), now],
-                    )?;
-                    if changed == 0 {
+                    let row: Option<(String, String)> = tx
+                        .query_row(
+                            "SELECT bot_id, routine_id FROM bot_watch_cursors WHERE watch_id = ?1 LIMIT 1",
+                            [&watch_id],
+                            |r| Ok((r.get(0)?, r.get(1)?)),
+                        )
+                        .optional()?;
+                    let Some((bid, routine_id)) = row else {
                         return Err(DbError::NotFound {
                             code: "watch_not_found",
                             message: format!("Watch cursor {watch_id} not found"),
                         });
-                    }
+                    };
+                    tx.execute(
+                        "UPDATE bot_watch_cursors SET watch_disabled = ?2, updated_at = ?3 WHERE watch_id = ?1",
+                        params![watch_id, i64::from(disabled), now],
+                    )?;
+                    append_event_on_conn(
+                        tx,
+                        None,
+                        "bot.watch.upserted",
+                        &json!({
+                            "watchId": watch_id,
+                            "botId": bid,
+                            "routineId": routine_id,
+                            "watchDisabled": disabled,
+                        }),
+                    )?;
                     Ok(())
                 })
             })?;
@@ -7314,6 +7332,12 @@ impl DeskDb {
             .and_then(Value::as_str)
             .unwrap_or(bot_id)
             .to_string();
+        if bot.get("state").and_then(Value::as_str) == Some("archived") {
+            return Err(DbError::Conflict {
+                code: "bot_archived",
+                message: format!("Bot {bid} is archived"),
+            });
+        }
         let scoped_alt = if routine_id.starts_with(&format!("{bid}:")) {
             routine_id.to_string()
         } else {
@@ -7607,7 +7631,7 @@ impl DeskDb {
                 let mut stmt = tx.prepare(
                     "SELECT run_id, bot_id, routine_id FROM bot_runs \
                      WHERE routine_id IS NOT NULL AND finished_at IS NULL \
-                       AND state IN ('RUNNING', 'WAITING_APPROVAL')",
+                       AND state IN ('RUNNING', 'WAITING_APPROVAL', 'WAITING_HUMAN_WALL')",
                 )?;
                 let orphaned: Vec<(String, String, String)> = stmt
                     .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
