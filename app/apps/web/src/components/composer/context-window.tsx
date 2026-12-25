@@ -26,7 +26,14 @@ import {
   useLiveSessionUsage,
 } from "@/components/usage/session-cost";
 import { useClient } from "@/lib/api";
-import { COMPACTION_SETTINGS_ANCHOR, useCompactSession } from "@/lib/compact-session";
+import {
+  COMPACTION_SETTINGS_ANCHOR,
+  COMPACTION_THRESHOLD_MAX,
+  COMPACTION_THRESHOLD_MIN,
+  formatCompactionThresholdError,
+  parseCompactionPercent,
+  useCompactSession,
+} from "@/lib/compact-session";
 import { compact } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
 import { useTranscriptsStore } from "@/stores/transcripts";
@@ -39,9 +46,18 @@ function CompactNow({ session }: { session: Session }) {
   const reasonId = useId();
   const action = useCompactSession(session);
   if (!action.supported) return null;
-  const info = isKo
-    ? "다음 답변부터 대화 문맥을 다시 구성합니다. 필요한 세부 내용은 다시 알려 주세요."
-    : "Rebuild the conversation context for the next reply. You may need to repeat details from the original messages.";
+  const info =
+    session.status === "running"
+      ? isKo
+        ? "실행 중인 답변을 멈추고 문맥을 압축해요. 대기 중인 메시지는 지우지 않고 압축이 끝나면 차례로 보내요."
+        : "Stop the running turn and compact the conversation. Waiting messages stay queued and go out in order after compaction."
+      : session.status === "queued"
+        ? isKo
+          ? "대기 중인 메시지는 지우지 않고 그대로 둬요. 압축을 마쳐도 바로 보내지 않아요."
+          : "Compact the conversation while keeping waiting messages as they are. Compaction does not send them."
+        : isKo
+          ? "다음 답변부터 대화 문맥을 다시 구성합니다. 필요한 세부 내용은 다시 알려 주세요."
+          : "Rebuild the conversation context for the next reply. You may need to repeat details from the original messages.";
   return (
     <Dialog open={open} onOpenChange={setOpen}>
       <DialogTrigger asChild>
@@ -139,14 +155,6 @@ function compactionCountsText(compaction: SessionCompactionPolicy, isKo: boolean
     : `Compactions · Auto ${compaction.autoCompactCount} · Manual ${compaction.manualCompactCount} · Total ${compaction.totalCompactCount}`;
 }
 
-function parseCompactionThresholdPercent(raw: string): number | null {
-  const trimmed = raw.trim();
-  if (!/^\d+$/.test(trimmed)) return null;
-  const value = Number(trimmed);
-  if (!Number.isSafeInteger(value) || value < 1 || value > 100) return null;
-  return value;
-}
-
 function SessionCompactionControls({
   session,
   compaction,
@@ -176,12 +184,18 @@ function SessionCompactionControls({
     },
     onError: (err) => {
       toast.error(isKo ? "압축 정책을 저장하지 못했습니다" : "Could not update compaction policy", {
-        description: err instanceof Error ? err.message : String(err),
+        description:
+          formatCompactionThresholdError(err, lang) ??
+          (err instanceof Error ? err.message : String(err)),
       });
     },
   });
 
-  const parsedPct = parseCompactionThresholdPercent(draftPct);
+  const parsedPct = parseCompactionPercent(
+    draftPct,
+    COMPACTION_THRESHOLD_MIN,
+    COMPACTION_THRESHOLD_MAX,
+  );
   const validPct = parsedPct !== null;
   const hasSessionOverride =
     compaction.source === "session_override" || compaction.source === "session_provider_delegation";
@@ -193,8 +207,8 @@ function SessionCompactionControls({
     >
       <Input
         type="number"
-        min={1}
-        max={100}
+        min={COMPACTION_THRESHOLD_MIN}
+        max={COMPACTION_THRESHOLD_MAX}
         step={1}
         aria-label={isKo ? "세션 자동 압축 임계값(%)" : "Session auto-compact threshold (%)"}
         data-testid="compaction-threshold-input"
@@ -396,7 +410,7 @@ export function ComposerContextToolsButton({
                 />
               ),
               content: <ContextPanel usage={usage} />,
-              onOpen: !usage.session ? () => void usage.refetch() : undefined,
+              onOpen: () => void usage.refetch(),
             }
           : undefined
       }

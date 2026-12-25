@@ -266,6 +266,20 @@ export const ArchiveSessionResponse = z.object({
 });
 export type ArchiveSessionResponse = z.infer<typeof ArchiveSessionResponse>;
 
+export const DeleteSessionResponse = z.object({
+  ok: z.boolean(),
+  sessionId: Id,
+  purgeQueued: z.boolean().optional(),
+  worktree: z
+    .object({
+      removed: z.boolean(),
+      reason: z.string().nullable().optional(),
+      path: z.string().nullable().optional(),
+    })
+    .optional(),
+});
+export type DeleteSessionResponse = z.infer<typeof DeleteSessionResponse>;
+
 export const WorktreeRemovalTarget = z.object({
   sessionId: Id,
   projectId: Id,

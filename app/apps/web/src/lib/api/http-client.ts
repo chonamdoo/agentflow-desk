@@ -1,18 +1,14 @@
 import {
   AfAttachRetryRequest,
   AfAttachRetryResponse,
-  AfCompareDiagnosticsResponse,
-  AfDiagnosticsStateResponse,
-  AfDiagnosticsToggle,
   AfOperationResult,
   AfStartReceipt,
-  type AfState,
   ApproveRecallMemoryRequest,
   ApproveRecallMemoryResponse,
   ArchivedSessionsPage,
-  BotResultChecklistResponse,
   CloneProjectResponse,
   CompactSessionResponse,
+  type CreateEmptyProjectRequest,
   CreateProjectResponse,
   DiffResult,
   DisconnectGithubResponse,
@@ -33,7 +29,6 @@ import {
   InboxItem,
   OwnerItemSource,
   OwnerTranscriptSearchResponse,
-  PatchBotResultChecklistItemRequest,
   Project,
   ProjectChecksResponse,
   ProjectMaterialPreviewResponse,
@@ -85,14 +80,22 @@ import {
   parseSetupCompleteResponse,
   parseSetupStatus,
 } from "@/lib/setup-compat";
+import { getComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
 import { useConnectionStore } from "@/stores/connection";
 import { useTranscriptsStore } from "@/stores/transcripts";
 import { httpAutomationsApi } from "./automations-api";
+import { httpBotBackupsApi } from "./bot-backups-api";
 import type { BotRouteStepRecord, CodeDenClient, SendMode } from "./client";
 import { httpDecisionMetricsApi } from "./decision-metrics-api";
 import { httpDiagnosticsApi } from "./diagnostics-api";
 import { httpFactoryApi } from "./factory-api";
-import { ApiRequestError, capabilityDetails, createFetcher, type Fetcher } from "./http";
+import {
+  ApiRequestError,
+  capabilityDetails,
+  createFetcher,
+  type Fetcher,
+  throwIfAfResultFailed,
+} from "./http";
 import {
   httpAfCompositionsApi,
   httpAgentConfigApi,
@@ -110,6 +113,7 @@ import { providerBindingRequestBody } from "./provider-binding-body";
 import { httpQaApi } from "./qa-api";
 import { httpQueueApi } from "./queue-api";
 import { RealtimeSocket } from "./realtime-socket";
+import { httpSelfImprovementApi } from "./self-improvement-api";
 import { httpStudiosApi } from "./studios-api";
 import { openTerminalSocket } from "./terminal-channel";
 import type { MentionCandidate } from "./types";
@@ -205,10 +209,15 @@ function withoutSkipped(ids: readonly string[], skipped: readonly string[]): str
 
 export function createHttpClient(origin: string, opts: HttpClientOptions = {}): CodeDenClient {
   let socket: RealtimeSocket | undefined;
+  const fileCache = new Map<
+    string,
+    { at: number; epoch: number; accountScope: string | null; list: SessionFileList }
+  >();
   const http = createFetcher(origin, {
     onUnauthorized: opts.onUnauthorized,
     getConnectionId: () => socket?.getConnectionId() ?? null,
     onAuthLoss: () => {
+      fileCache.clear();
       socket?.clearConnectionId();
       useTranscriptsStore.getState().clearSubagentControls();
     },
@@ -217,6 +226,7 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
   const wsBase = origin.replace(/^http/, "ws");
   socket = new RealtimeSocket(`${wsBase}/ws`, {
     onAuthRevoked: (reason) => {
+      fileCache.clear();
       useTranscriptsStore.getState().clearSubagentControls();
       if (opts.onUnauthorized) {
         opts.onUnauthorized(reason);
@@ -249,12 +259,32 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
     }
     return SessionFileList.parse(raw);
   };
-  const fileCache = new Map<string, { at: number; list: SessionFileList }>();
-  const mentionsFrom = async (path: string, query: string) => {
+  const mentionsFrom = async (path: string, query: string, signal?: AbortSignal) => {
+    const epoch = getComposerDraftAuthEpoch();
+    const conn = useConnectionStore.getState();
+    const accountScope = conn.draftScope?.accountScope ?? conn.accountScope ?? null;
     const cached = fileCache.get(path);
-    const list =
-      cached && Date.now() - cached.at < 30_000 ? cached.list : await get(path, parseFileList);
-    fileCache.set(path, { at: cached?.list === list ? cached.at : Date.now(), list });
+    const cacheHit =
+      cached &&
+      cached.epoch === epoch &&
+      cached.accountScope === accountScope &&
+      Date.now() - cached.at < 30_000;
+    const list = cacheHit ? cached.list : await get(path, parseFileList, signal ? { signal } : {});
+    const latestConn = useConnectionStore.getState();
+    const latestAccountScope =
+      latestConn.draftScope?.accountScope ?? latestConn.accountScope ?? null;
+    if (
+      epoch === getComposerDraftAuthEpoch() &&
+      accountScope === latestAccountScope &&
+      latestConn.auth !== "unauthorized"
+    ) {
+      fileCache.set(path, {
+        at: cacheHit ? cached.at : Date.now(),
+        epoch,
+        accountScope,
+        list,
+      });
+    }
     return rankMentions(list, query);
   };
 
@@ -297,6 +327,7 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
         whenBusy: whenBusy[mode],
         clientMessageId: resolveClientMessageId(opts?.clientMessageId),
         ...(opts?.materialRef ? { materialRef: opts.materialRef } : {}),
+        ...(opts?.clientMessageId ? { clientMessageId: opts.clientMessageId } : {}),
       };
       await post(`/sessions/${enc(id)}/messages`, body);
     },
@@ -417,19 +448,6 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
           RevokeRecallMemoryResponse.parse(v),
         ),
     },
-    botResultChecklists: {
-      get: (botId, blockId) =>
-        get(`/bots/${enc(botId)}/result-checklists/${enc(blockId)}`, (v) =>
-          BotResultChecklistResponse.parse(v),
-        ),
-      patchItem: (botId, blockId, itemId, body) =>
-        call(
-          "PATCH",
-          `/bots/${enc(botId)}/result-checklists/${enc(blockId)}/items/${enc(itemId)}`,
-          PatchBotResultChecklistItemRequest.parse(body),
-          (v) => BotResultChecklistResponse.parse(v),
-        ),
-    },
     async stopSession(id) {
       const response = await http.raw("POST", `/sessions/${enc(id)}/stop`);
       return response.status === 202 ? "pending" : undefined;
@@ -478,6 +496,15 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
       }),
 
     createProject: (input) => post("/projects", input, (v) => CreateProjectResponse.parse(v)),
+    createEmptyProject: async (input) => {
+      const body: CreateEmptyProjectRequest =
+        input.parentDir !== undefined
+          ? { name: input.name, parentDir: input.parentDir }
+          : { name: input.name };
+      const res = await post("/projects/empty", body, AfOperationResult.parse);
+      throwIfAfResultFailed("project-add", res);
+      return res;
+    },
     cloneProject: (input) => post("/projects/clone", input, (v) => CloneProjectResponse.parse(v)),
     updateProject: (id, patch) =>
       call("PATCH", `/projects/${enc(id)}`, patch, (v) => Project.parse(v)),
@@ -575,17 +602,27 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
       get(`/sessions/${enc(id)}/files/content?path=${enc(path)}`, (v) =>
         SessionFileContent.parse(v),
       ),
-    searchMentions: (id, query) => mentionsFrom(`/sessions/${enc(id)}/files`, query),
-    listSlashCommands: (id) =>
-      get(`/sessions/${enc(id)}/commands`, (v) => SlashCommandList.parse(v)),
-    searchProjectMentions: (id, query) => mentionsFrom(`/projects/${enc(id)}/files`, query),
-    listProjectSlashCommands: (id, provider) =>
-      get(`/projects/${enc(id)}/commands?provider=${enc(provider)}`, (v) =>
-        SlashCommandList.parse(v),
+    searchMentions: (id, query, signal) =>
+      mentionsFrom(`/sessions/${enc(id)}/files`, query, signal),
+    listSlashCommands: (id, signal) =>
+      get(
+        `/sessions/${enc(id)}/commands`,
+        (v) => SlashCommandList.parse(v),
+        signal ? { signal } : {},
       ),
-    listGlobalSlashCommands: (provider) =>
-      get(`/commands${provider ? `?provider=${enc(provider)}` : ""}`, (v) =>
-        SlashCommandList.parse(v),
+    searchProjectMentions: (id, query, signal) =>
+      mentionsFrom(`/projects/${enc(id)}/files`, query, signal),
+    listProjectSlashCommands: (id, provider, signal) =>
+      get(
+        `/projects/${enc(id)}/commands?provider=${enc(provider)}`,
+        (v) => SlashCommandList.parse(v),
+        signal ? { signal } : {},
+      ),
+    listGlobalSlashCommands: (provider, signal) =>
+      get(
+        `/commands${provider ? `?provider=${enc(provider)}` : ""}`,
+        (v) => SlashCommandList.parse(v),
+        signal ? { signal } : {},
       ),
     getProjectReviewOutcomes: (id, signal) =>
       get(
@@ -605,14 +642,6 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
       post("/utility/speech-summary", { text }, (v) => SpeechSummaryResponse.parse(v)),
     afOp: async (op, body) => {
       const res = await post(`/af/${enc(op)}`, body ?? {}, AfOperationResult.parse);
-      if (res.timedOut) {
-        throw new ApiRequestError(200, "af_timeout", `af ${op} timed out`, {
-          exitCode: res.code,
-          stdout: res.stdout,
-          stderr: res.stderr,
-          timedOut: true,
-        });
-      }
       const reportsPartial = [
         "abort",
         "abort-run",
@@ -623,22 +652,7 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
         "close",
         "merge",
       ].includes(op);
-      if (res.code !== 0 && !(res.code === 4 && reportsPartial)) {
-        const detail = (res.stderr || res.stdout).trim();
-        throw new ApiRequestError(
-          200,
-          "af_failed",
-          detail
-            ? `af ${op} failed (exit ${res.code}): ${detail}`
-            : `af ${op} failed with exit code ${res.code}`,
-          {
-            exitCode: res.code,
-            stdout: res.stdout,
-            stderr: res.stderr,
-            timedOut: false,
-          },
-        );
-      }
+      throwIfAfResultFailed(op, res, reportsPartial);
       if (op === "start") {
         const receipt = readStartReceipt(res);
         const card = (body as { card?: unknown } | null | undefined)?.card;
@@ -659,19 +673,12 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
     getHealth: () => get("/health", HealthResponse.parse),
     getHostStatus: () => get("/host/status", HostStatusResponse.parse),
     resumeHost: () => post("/host/resume", {}, HostResumeResponse.parse),
-    getAfState: () => get("/af/state", (v) => v as AfState),
-    getAfDiagnostics: () => get("/af/diagnostics", AfDiagnosticsStateResponse.parse),
-    compareAfDiagnostics: (input) =>
-      post("/af/diagnostics/compare", input, AfCompareDiagnosticsResponse.parse),
-    reportAfRender: async (input) => {
-      await post("/af/diagnostics/render", input, (v) => v);
-    },
-    toggleAfDiagnostics: (enabled) =>
-      post("/af/diagnostics/toggle", { enabled }, AfDiagnosticsToggle.parse),
     incidents: httpIncidentsApi(http),
     qa: httpQaApi(http, origin),
     studios: httpStudiosApi(http),
     decisionMetrics: httpDecisionMetricsApi(http),
+    botBackups: httpBotBackupsApi(http),
+    selfImprovement: httpSelfImprovementApi(http),
     diagnostics: httpDiagnosticsApi(
       http,
       origin,
@@ -679,6 +686,7 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
       {
         onUnauthorized: opts.onUnauthorized,
         onAuthLoss: () => {
+          fileCache.clear();
           liveSocket.clearConnectionId();
           useTranscriptsStore.getState().clearSubagentControls();
         },

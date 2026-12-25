@@ -8,6 +8,7 @@ import {
   Link2,
   Pencil,
   Square,
+  Trash2,
 } from "lucide-react";
 import { t } from "@/lib/i18n";
 import { EXPORT_HINT, type SessionActions } from "@/lib/session-actions";
@@ -15,11 +16,12 @@ import type { RowMenuEntry } from "./row-menu";
 
 /**
  * A session row's menu: open, rename, copy link, copy or download as Markdown, stop (while
- * working), archive or unarchive.
+ * working), archive or unarchive, and delete permanently when supported.
  */
 export function sessionMenuEntries(
   actions: SessionActions,
   startRename: () => void,
+  onRequestDelete?: () => void,
 ): RowMenuEntry[] {
   const entries: RowMenuEntry[] = [
     { label: t("stopAll.open"), icon: <ExternalLink />, onSelect: actions.open },
@@ -59,5 +61,15 @@ export function sessionMenuEntries(
       ? { label: t("sessionMenu.unarchive"), icon: <ArchiveRestore />, onSelect: actions.unarchive }
       : { label: t("sessionMenu.archive"), icon: <Archive />, onSelect: actions.archive },
   );
+  if (actions.canDelete && onRequestDelete) {
+    entries.push({
+      label: t("sessionMenu.delete"),
+      hint: actions.deleteBlocked ?? undefined,
+      icon: <Trash2 />,
+      onSelect: onRequestDelete,
+      disabled: actions.deleteBlocked !== null,
+      variant: "destructive",
+    });
+  }
   return entries;
 }

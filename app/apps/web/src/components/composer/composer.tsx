@@ -190,6 +190,7 @@ export function Composer({
       onKeyDown={onKeyDown}
       onCaret={setCaret}
       onOpenSuggestions={suggestions.reopen}
+      onPrefetchSuggestions={suggestions.prefetch}
       textareaRef={ref}
       focusOnMount={focusOnMount}
       newConversation={newConversation}
@@ -208,6 +209,7 @@ export function Composer({
               title={suggestions.title}
               items={suggestions.items}
               active={suggestions.active}
+              loading={suggestions.loading}
               isSlash={suggestions.trigger?.kind === "command"}
               onHover={suggestions.setActive}
               onPick={(s) => {

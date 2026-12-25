@@ -1,6 +1,7 @@
 import {
   ArchiveSessionResponse,
   ConflictRecord,
+  DeleteSessionResponse,
   GithubConnection,
   GithubIssueDetails,
   GithubIssuesResponse,
@@ -9,11 +10,8 @@ import {
   GithubPrsResponse,
   GithubSyncStatus,
   MergePrResponse,
-  Notice,
-  Overview,
   PlannedWorkflow,
   ProjectStatusResponse,
-  ProposedSwarmBatches,
   RemoveSessionWorktreeRequest,
   RemoveSessionWorktreeResponse,
   ResolveConflictResponse,
@@ -311,8 +309,6 @@ export function confirmHomeProjectRequest(
 export function httpOrchestrationApi(http: Fetcher): OrchestrationApi {
   const { get, post } = http;
   return {
-    proposedBatches: (projectId) =>
-      get(`/projects/${enc(projectId)}/swarm/batches`, (v) => ProposedSwarmBatches.parse(v)),
     listBatches: (projectId, opts = {}) =>
       get(
         `/projects/${enc(projectId)}/swarm/batches${qs({ state: opts.state ?? "all", limit: opts.limit })}`,
@@ -359,8 +355,6 @@ export function httpOrchestrationApi(http: Fetcher): OrchestrationApi {
       ),
     projectStatus: (id) =>
       get(`/orchestration/projects/${enc(id)}/status`, (v) => ProjectStatusResponse.parse(v)),
-    overview: () => get("/orchestration/overview", (v) => Overview.parse(v)),
-    notices: (q = {}) => get(`/orchestration/notices${qs(q)}`, (v) => Notice.array().parse(v)),
   };
 }
 
@@ -391,6 +385,7 @@ type SessionAndConflictApi = Pick<
   | "setSessionAccount"
   | "archiveSession"
   | "unarchiveSession"
+  | "deleteSession"
   | "getSessionWorktreeRemoval"
   | "removeSessionWorktree"
   | "listConflicts"
@@ -436,6 +431,8 @@ export function httpSessionConflictApi(http: Fetcher): SessionAndConflictApi {
       http.post(`/sessions/${enc(id)}/archive`, opts ?? {}, (v) => ArchiveSessionResponse.parse(v)),
     unarchiveSession: (id) =>
       http.post(`/sessions/${enc(id)}/unarchive`, {}, (v) => UnarchiveSessionResponse.parse(v)),
+    deleteSession: (id) =>
+      http.call("DELETE", `/sessions/${enc(id)}`, undefined, (v) => DeleteSessionResponse.parse(v)),
     getSessionWorktreeRemoval: (id) =>
       http.get(`/sessions/${enc(id)}/worktree-removal`, (v) => WorktreeRemovalTarget.parse(v)),
     removeSessionWorktree: (id, request) =>

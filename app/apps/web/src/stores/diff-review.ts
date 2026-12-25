@@ -1,8 +1,5 @@
 import { create } from "zustand";
-import {
-  createClientMessageId,
-  shouldPreserveClientMessageIdOnError,
-} from "@/lib/client-message-id";
+import { shouldPreserveClientMessageIdOnError } from "@/lib/client-message-id";
 import {
   type FileEntry,
   formatReviewMessage,
@@ -49,6 +46,7 @@ interface DiffReviewState {
   comments: Record<string, ReviewComment[]>;
   /** The review in flight per session, if any. Lives here so leaving the panel keeps it. */
   sending: Record<string, SendingReview>;
+  pendingKeys: Record<string, { text: string; id: string }>;
   /** Start a comment with its editor open. */
   start: (sessionId: string, comment: Omit<ReviewComment, "id" | "body" | "draft">) => void;
   setDraft: (sessionId: string, id: string, text: string) => void;
@@ -83,6 +81,10 @@ interface DiffReviewState {
 
 let n = 0;
 const nextId = () => `rc-${Date.now().toString(36)}-${n++}`;
+const nextClientMessageId = () =>
+  typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+    ? `review-${crypto.randomUUID()}`
+    : `review-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}-${n++}`;
 
 const none: ReviewComment[] = [];
 
@@ -141,17 +143,13 @@ function without<T>(record: Record<string, T>, key: string): Record<string, T> {
   return rest;
 }
 
-const failedReviewSends = new Map<string, { text: string; clientMessageId: string }>();
-
 /**
  * Draft line comments for each session's Diff panel. Held in memory like composer drafts, so
  * they survive switching panel tabs and sessions, and are cleared once sent or discarded.
  */
 export const useDiffReviewStore = create<DiffReviewState>()((set, get) => {
-  const change = (sessionId: string, fn: (list: ReviewComment[]) => ReviewComment[]) => {
-    failedReviewSends.delete(sessionId);
+  const change = (sessionId: string, fn: (list: ReviewComment[]) => ReviewComment[]) =>
     set((s) => ({ comments: { ...s.comments, [sessionId]: fn(sessionComments(s, sessionId)) } }));
-  };
   // Comments in the review in flight are left as they are.
   const patch = (sessionId: string, id: string, fn: (c: ReviewComment) => ReviewComment | null) => {
     if (isSending(get(), sessionId, id)) return;
@@ -166,6 +164,7 @@ export const useDiffReviewStore = create<DiffReviewState>()((set, get) => {
   return {
     comments: {},
     sending: {},
+    pendingKeys: {},
     start: (sessionId, comment) =>
       change(sessionId, (list) => [...list, { ...comment, id: nextId(), body: "", draft: "" }]),
     setDraft: (sessionId, id, text) => patch(sessionId, id, (c) => ({ ...c, draft: text })),
@@ -204,7 +203,13 @@ export const useDiffReviewStore = create<DiffReviewState>()((set, get) => {
       );
     },
     clear: (sessionId) =>
-      change(sessionId, (list) => list.filter((c) => isSending(get(), sessionId, c.id))),
+      set((s) => ({
+        comments: {
+          ...s.comments,
+          [sessionId]: sessionComments(s, sessionId).filter((c) => isSending(s, sessionId, c.id)),
+        },
+        pendingKeys: s.sending[sessionId] ? s.pendingKeys : without(s.pendingKeys, sessionId),
+      })),
     sendReview: async (sessionId, deliver) => {
       const state = get();
       if (state.sending[sessionId]) return "busy";
@@ -216,27 +221,28 @@ export const useDiffReviewStore = create<DiffReviewState>()((set, get) => {
         sent: Object.fromEntries(saved.map((c) => [c.id, c.body])),
         empty: list.filter(isBlank).map((c) => c.id),
       };
-      const epoch = getComposerDraftAuthEpoch();
       const text = formatReviewMessage(saved.map((c) => ({ ...c, range: currentRange(c) })));
-      const previous = failedReviewSends.get(sessionId);
-      const clientMessageId =
-        previous?.text === text ? previous.clientMessageId : createClientMessageId();
-      failedReviewSends.delete(sessionId);
-      set((s) => ({ sending: { ...s.sending, [sessionId]: review } }));
+      const epoch = getComposerDraftAuthEpoch();
+      const existingKey = state.pendingKeys[sessionId];
+      const clientMessageId = existingKey?.text === text ? existingKey.id : nextClientMessageId();
+      set((s) => ({
+        sending: { ...s.sending, [sessionId]: review },
+        pendingKeys: { ...s.pendingKeys, [sessionId]: { text, id: clientMessageId } },
+      }));
       try {
         await deliver(text, clientMessageId);
       } catch (error) {
-        if (epoch === getComposerDraftAuthEpoch() && shouldPreserveClientMessageIdOnError(error)) {
-          failedReviewSends.set(sessionId, { text, clientMessageId });
-        } else {
-          failedReviewSends.delete(sessionId);
-        }
-        set((s) => ({ sending: without(s.sending, sessionId) }));
+        const keep =
+          epoch === getComposerDraftAuthEpoch() && shouldPreserveClientMessageIdOnError(error);
+        set((s) => ({
+          sending: without(s.sending, sessionId),
+          pendingKeys: keep ? s.pendingKeys : without(s.pendingKeys, sessionId),
+        }));
         throw error;
       }
-      failedReviewSends.delete(sessionId);
       set((s) => ({
         sending: without(s.sending, sessionId),
+        pendingKeys: without(s.pendingKeys, sessionId),
         comments: {
           ...s.comments,
           [sessionId]: sessionComments(s, sessionId).filter((c) => !landed(c, review)),
@@ -247,15 +253,6 @@ export const useDiffReviewStore = create<DiffReviewState>()((set, get) => {
   };
 });
 
-useDiffReviewStore.subscribe((next, prev) => {
-  if (next.comments === prev.comments) return;
-  for (const sessionId of failedReviewSends.keys()) {
-    if (next.comments[sessionId] !== prev.comments[sessionId]) {
-      failedReviewSends.delete(sessionId);
-    }
-  }
-});
-
 useComposerDraftAuthEpoch.subscribe(() => {
-  failedReviewSends.clear();
+  useDiffReviewStore.setState({ pendingKeys: {} });
 });

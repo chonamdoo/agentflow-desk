@@ -66,3 +66,9 @@ export type DisconnectGithubResponse = z.infer<typeof DisconnectGithubResponse>;
  */
 export const ProjectChecksResponse = z.object({ checks: z.array(ProjectCheck) });
 export type ProjectChecksResponse = z.infer<typeof ProjectChecksResponse>;
+
+export const CreateEmptyProjectRequest = z.object({
+  name: z.string().min(1),
+  parentDir: z.string().nullable().optional(),
+});
+export type CreateEmptyProjectRequest = z.infer<typeof CreateEmptyProjectRequest>;
