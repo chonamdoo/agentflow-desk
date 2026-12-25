@@ -12,12 +12,160 @@ fi
 
 RAW_TMP_BASE="${TMPDIR:-/tmp}"
 TMP_DIR="$(CDPATH= cd -- "$(mktemp -d "${RAW_TMP_BASE%/}/af-check-adr-ci-ssot.XXXXXX")" && pwd -P)"
+WORKER_PIDS=()
 cleanup() {
+  local pid
+  if [ "${#WORKER_PIDS[@]}" -gt 0 ]; then
+    for pid in "${WORKER_PIDS[@]}"; do
+      kill "$pid" 2>/dev/null || true
+    done
+    for pid in "${WORKER_PIDS[@]}"; do
+      wait "$pid" 2>/dev/null || true
+    done
+    WORKER_PIDS=()
+  fi
   rm -rf "$TMP_DIR"
 }
 trap cleanup EXIT
 mkdir "$TMP_DIR/tmpdir"
 export TMPDIR="$TMP_DIR/tmpdir"
+
+detect_jobs() {
+  local ncpu=4
+  if command -v sysctl >/dev/null 2>&1; then
+    ncpu="$(sysctl -n hw.ncpu 2>/dev/null || echo 4)"
+  elif command -v nproc >/dev/null 2>&1; then
+    ncpu="$(nproc 2>/dev/null || echo 4)"
+  fi
+  case "$ncpu" in
+    ""|*[!0-9]*|0) ncpu=4 ;;
+  esac
+  if [ "$ncpu" -gt 8 ]; then
+    echo 8
+  else
+    echo "$ncpu"
+  fi
+}
+
+SSOT_TEST_JOBS="${SSOT_TEST_JOBS:-$(detect_jobs)}"
+case "$SSOT_TEST_JOBS" in
+  ""|*[!0-9]*|0)
+    echo "FAIL: SSOT_TEST_JOBS must be a positive integer, got '$SSOT_TEST_JOBS'" >&2
+    exit 1
+    ;;
+esac
+
+USE_CP_CLONE=0
+mkdir "$TMP_DIR/.clone-src"
+printf 'ok\n' > "$TMP_DIR/.clone-src/f"
+if cp -cR "$TMP_DIR/.clone-src" "$TMP_DIR/.clone-dst" 2>/dev/null; then
+  USE_CP_CLONE=1
+fi
+rm -rf "$TMP_DIR/.clone-src" "$TMP_DIR/.clone-dst"
+
+copy_tree() {
+  local src="$1"
+  local dst="$2"
+  rm -rf "$dst"
+  if [ "$USE_CP_CLONE" -eq 1 ]; then
+    cp -cR "$src" "$dst"
+  else
+    cp -R "$src" "$dst"
+  fi
+}
+
+worker_loop() {
+  local claim_dir="$1"
+  local pool_dir="$2"
+  local total="$3"
+  local worker_fn="$4"
+  local i rc
+  i=0
+  while [ "$i" -lt "$total" ]; do
+    if mkdir "$claim_dir/$i" 2>/dev/null; then
+      set +e
+      (
+        set -euo pipefail
+        "$worker_fn" "$i" "$pool_dir/$i"
+      ) >"$pool_dir/$i.out" 2>&1
+      rc=$?
+      set -e
+      printf '%s\n' "$rc" > "$pool_dir/$i.rc"
+    fi
+    i=$((i + 1))
+  done
+}
+
+run_job_pool() {
+  local pool_name="$1"
+  local total="$2"
+  local worker_fn="$3"
+  local pool_dir="$TMP_DIR/pool-${pool_name}"
+  local claim_dir="$pool_dir/claims"
+  local workers="$SSOT_TEST_JOBS"
+  local i w pid rc label fail_count pass_count
+
+  rm -rf "$pool_dir"
+  mkdir -p "$claim_dir"
+
+  if [ "$workers" -gt "$total" ]; then
+    workers="$total"
+  fi
+
+  if [ "$workers" -le 1 ]; then
+    worker_loop "$claim_dir" "$pool_dir" "$total" "$worker_fn"
+  else
+    WORKER_PIDS=()
+    w=0
+    while [ "$w" -lt "$workers" ]; do
+      worker_loop "$claim_dir" "$pool_dir" "$total" "$worker_fn" &
+      WORKER_PIDS+=("$!")
+      w=$((w + 1))
+    done
+    for pid in "${WORKER_PIDS[@]}"; do
+      wait "$pid" || true
+    done
+    WORKER_PIDS=()
+  fi
+
+  fail_count=0
+  pass_count=0
+  i=0
+  while [ "$i" -lt "$total" ]; do
+    label="case_${i}"
+    if [ -f "$pool_dir/$i.label" ]; then
+      label="$(cat "$pool_dir/$i.label")"
+    fi
+    if [ ! -f "$pool_dir/$i.rc" ]; then
+      echo "FAIL ($label): worker exited without recording status" >&2
+      if [ -f "$pool_dir/$i.out" ]; then
+        cat "$pool_dir/$i.out" >&2
+      fi
+      fail_count=$((fail_count + 1))
+    else
+      rc="$(cat "$pool_dir/$i.rc")"
+      if [ "$rc" -ne 0 ]; then
+        echo "FAIL ($label): exit=$rc" >&2
+        if [ -f "$pool_dir/$i.out" ]; then
+          cat "$pool_dir/$i.out" >&2
+        fi
+        fail_count=$((fail_count + 1))
+      elif [ ! -f "$pool_dir/$i.pass" ]; then
+        echo "FAIL ($label): worker exited 0 without recording pass marker" >&2
+        fail_count=$((fail_count + 1))
+      else
+        pass_count=$((pass_count + 1))
+      fi
+    fi
+    i=$((i + 1))
+  done
+
+  if [ "$fail_count" -ne 0 ]; then
+    echo "FAIL: ${pool_name} failed (${fail_count}/${total} cases)" >&2
+    exit 1
+  fi
+  POOL_PASS_COUNT="$pass_count"
+}
 
 shells=(bash)
 if ! [ "$(command -v bash)" -ef /bin/bash ]; then
@@ -674,8 +822,10 @@ EOF
 }
 
 echo "==> [2/4] Full 12-stage mocked positive execution"
+TEMPLATE_BOX="$TMP_DIR/template"
+build_sandbox "$TEMPLATE_BOX"
 POS_BOX="$TMP_DIR/pos"
-build_sandbox "$POS_BOX"
+copy_tree "$TEMPLATE_BOX" "$POS_BOX"
 for shell_bin in "${shells[@]}"; do
   POS_LOG="$TMP_DIR/pos.log"
   : > "$POS_LOG"
@@ -984,18 +1134,20 @@ NEG_COUNT=0
 assert_fails() {
   local label="$1"
   local box="$2"
-  local fail_stage="$3"
-  local reached_stage="$4"
-  local stop_before_stage="$5"
-  local expected_substr="$6"
-  shift 6
+  local log="$3"
+  local case_tmpdir="$4"
+  local fail_stage="$5"
+  local reached_stage="$6"
+  local stop_before_stage="$7"
+  local expected_substr="$8"
+  shift 8
 
-  local log="$TMP_DIR/${label}.log"
   : > "$log"
   set +e
   local out
   out="$(
     PATH="$box/bin:/usr/bin:/bin" \
+    TMPDIR="$case_tmpdir" \
     CI=true \
     MOCK_LOG="$log" \
     MOCK_FAIL_STAGE="$fail_stage" \
@@ -1046,177 +1198,223 @@ assert_fails() {
         ;;
     esac
   fi
-  NEG_COUNT=$((NEG_COUNT + 1))
 }
 
-MUT_BOX="$TMP_DIR/mut"
+apply_neg_mutation() {
+  local mut_kind="$1"
+  local box="$2"
+  local arr
+  case "$mut_kind" in
+    none)
+      ;;
+    removed_stage_entry)
+      grep -v '"8|provider_conformance|' "$box/tools/check-adr-ci.sh" > "$box/tools/check-adr-ci.sh.tmp"
+      mv "$box/tools/check-adr-ci.sh.tmp" "$box/tools/check-adr-ci.sh"
+      ;;
+    duplicate_stage_entry)
+      awk '{ print } /"1\|af_adr_lint\|/ { print }' "$box/tools/check-adr-ci.sh" > "$box/tools/check-adr-ci.sh.tmp"
+      mv "$box/tools/check-adr-ci.sh.tmp" "$box/tools/check-adr-ci.sh"
+      ;;
+    orphan_stage_fn_with_broken_awk)
+      awk '/^main "\$@"$/ { print "run_stage_13() {\n  :\n}" } { print }' "$box/tools/check-adr-ci.sh" > "$box/tools/check-adr-ci.sh.tmp"
+      mv "$box/tools/check-adr-ci.sh.tmp" "$box/tools/check-adr-ci.sh"
+      printf '#!/bin/sh\nexit 127\n' > "$box/bin/awk"
+      chmod +x "$box/bin/awk"
+      ;;
+    missing_runner_fn)
+      sed 's/|run_stage_5|/|run_stage_missing|/' "$box/tools/check-adr-ci.sh" > "$box/tools/check-adr-ci.sh.tmp"
+      mv "$box/tools/check-adr-ci.sh.tmp" "$box/tools/check-adr-ci.sh"
+      ;;
+    non_prefix_runner_fn)
+      sed 's/|run_stage_5|/|custom_stage_5|/' "$box/tools/check-adr-ci.sh" > "$box/tools/check-adr-ci.sh.tmp"
+      mv "$box/tools/check-adr-ci.sh.tmp" "$box/tools/check-adr-ci.sh"
+      ;;
+    empty_list:*)
+      arr="${mut_kind#empty_list:}"
+      awk -v arr="$arr" '
+        $0 ~ "^" arr "=\\(" { in_arr=1; print arr "=()"; next }
+        in_arr && /^\)/ { in_arr=0; next }
+        !in_arr { print }
+      ' "$box/tools/check-adr-ci.sh" > "$box/tools/check-adr-ci.sh.tmp"
+      mv "$box/tools/check-adr-ci.sh.tmp" "$box/tools/check-adr-ci.sh"
+      ;;
+    removed_stage10_spec)
+      grep -v 'JOURNEY_RUNNER_PKG|--lib --bins' "$box/tools/check-adr-ci.sh" > "$box/tools/check-adr-ci.sh.tmp"
+      mv "$box/tools/check-adr-ci.sh.tmp" "$box/tools/check-adr-ci.sh"
+      ;;
+    empty_stage10_pkg)
+      sed 's/"\$JOURNEY_RUNNER_PKG|--lib --bins"/"|--lib --bins"/' "$box/tools/check-adr-ci.sh" > "$box/tools/check-adr-ci.sh.tmp"
+      mv "$box/tools/check-adr-ci.sh.tmp" "$box/tools/check-adr-ci.sh"
+      ;;
+    whitespace_stage10_flags)
+      sed 's/"\$DESK_TOOLS_PKG|"/"\$DESK_TOOLS_PKG|   "/' "$box/tools/check-adr-ci.sh" > "$box/tools/check-adr-ci.sh.tmp"
+      mv "$box/tools/check-adr-ci.sh.tmp" "$box/tools/check-adr-ci.sh"
+      ;;
+    missing_lint_diff)
+      rm -f "$box/tools/lint-diff.sh"
+      ;;
+    missing_server_bin)
+      rm -f "$box/server-rs/target/dist/af-desk-server"
+      ;;
+    missing_gate_bin)
+      rm -f "$box/server-rs/target/release/af-desk-tools"
+      ;;
+    missing_journey_runner_bin)
+      rm -f "$box/server-rs/target/release/af-journey-runner"
+      ;;
+    python_listed_file_missing)
+      rm "$box/tools/dev-check.py"
+      grep -vx 'tools/dev-check.py' "$box/tracked-py.txt" > "$box/tracked-py.txt.tmp"
+      mv "$box/tracked-py.txt.tmp" "$box/tracked-py.txt"
+      ;;
+    python_listed_file_untracked)
+      grep -vx 'tools/dev-check.py' "$box/tracked-py.txt" > "$box/tracked-py.txt.tmp"
+      mv "$box/tracked-py.txt.tmp" "$box/tracked-py.txt"
+      ;;
+    *)
+      echo "FAIL: unknown negative control mutation '$mut_kind'" >&2
+      exit 1
+      ;;
+  esac
+}
 
-build_sandbox "$MUT_BOX"
-grep -v '"8|provider_conformance|' "$MUT_BOX/tools/check-adr-ci.sh" > "$MUT_BOX/tools/check-adr-ci.sh.tmp"
-mv "$MUT_BOX/tools/check-adr-ci.sh.tmp" "$MUT_BOX/tools/check-adr-ci.sh"
-assert_fails "neg_removed_stage_entry" "$MUT_BOX" "" "" "1" "expected stage 8, got 9" --print-ssot
+run_neg_spec() {
+  local spec="$1"
+  local prefix="$2"
+  local label mut_kind fail_stage reached_stage stop_before_stage expected_substr raw_args
+  local case_dir case_box case_log case_tmpdir mut_ssot_out
+  local -a cli_args
 
-build_sandbox "$MUT_BOX"
-awk '{ print } /"1\|af_adr_lint\|/ { print }' "$MUT_BOX/tools/check-adr-ci.sh" > "$MUT_BOX/tools/check-adr-ci.sh.tmp"
-mv "$MUT_BOX/tools/check-adr-ci.sh.tmp" "$MUT_BOX/tools/check-adr-ci.sh"
-assert_fails "neg_duplicate_stage_entry" "$MUT_BOX" "" "" "1" "expected stage 2, got 1" --print-ssot
+  IFS='|' read -r label mut_kind fail_stage reached_stage stop_before_stage expected_substr raw_args <<< "$spec"
+  printf '%s\n' "$label" > "${prefix}.label"
 
-build_sandbox "$MUT_BOX"
-awk '/^main "\$@"$/ { print "run_stage_13() {\n  :\n}" } { print }' "$MUT_BOX/tools/check-adr-ci.sh" > "$MUT_BOX/tools/check-adr-ci.sh.tmp"
-mv "$MUT_BOX/tools/check-adr-ci.sh.tmp" "$MUT_BOX/tools/check-adr-ci.sh"
-printf '#!/bin/sh\nexit 127\n' > "$MUT_BOX/bin/awk"
-chmod +x "$MUT_BOX/bin/awk"
-assert_fails "neg_orphan_stage_fn_with_broken_awk" "$MUT_BOX" "" "" "1" "orphan stage function not in CI_STAGE_INVENTORY: run_stage_13" --print-ssot
+  case_dir="${prefix}.work"
+  case_box="$case_dir/box"
+  case_log="$case_dir/mock.log"
+  case_tmpdir="$case_dir/tmpdir"
+  mkdir -p "$case_tmpdir"
+  copy_tree "$TEMPLATE_BOX" "$case_box"
+  apply_neg_mutation "$mut_kind" "$case_box"
 
-build_sandbox "$MUT_BOX"
-sed 's/|run_stage_5|/|run_stage_missing|/' "$MUT_BOX/tools/check-adr-ci.sh" > "$MUT_BOX/tools/check-adr-ci.sh.tmp"
-mv "$MUT_BOX/tools/check-adr-ci.sh.tmp" "$MUT_BOX/tools/check-adr-ci.sh"
-assert_fails "neg_missing_runner_fn" "$MUT_BOX" "" "" "1" "missing runner function: run_stage_missing" --print-ssot
+  if [ "$mut_kind" = "removed_stage10_spec" ]; then
+    mut_ssot_out="$(TMPDIR="$case_tmpdir" /bin/bash "$case_box/tools/check-adr-ci.sh" --print-ssot)"
+    if [ "$mut_ssot_out" = "$EXPECTED_SSOT" ]; then
+      echo "FAIL ($label): --print-ssot still matched canonical SSOT after dropping Stage 10 target" >&2
+      rm -rf "$case_dir"
+      exit 1
+    fi
+  else
+    read -r -a cli_args <<< "$raw_args"
+    assert_fails "$label" "$case_box" "$case_log" "$case_tmpdir" "$fail_stage" "$reached_stage" "$stop_before_stage" "$expected_substr" "${cli_args[@]}"
+  fi
 
-build_sandbox "$MUT_BOX"
-sed 's/|run_stage_5|/|custom_stage_5|/' "$MUT_BOX/tools/check-adr-ci.sh" > "$MUT_BOX/tools/check-adr-ci.sh.tmp"
-mv "$MUT_BOX/tools/check-adr-ci.sh.tmp" "$MUT_BOX/tools/check-adr-ci.sh"
-assert_fails "neg_non_prefix_runner_fn" "$MUT_BOX" "" "" "1" "runner_fn must start with run_stage_: custom_stage_5" --print-ssot
+  rm -rf "$case_dir"
+  printf 'ok\n' > "${prefix}.pass"
+}
 
-build_sandbox "$MUT_BOX"
-awk '
-  /^G1_SERVER_PKGS=\(/ { in_arr=1; print "G1_SERVER_PKGS=()"; next }
-  in_arr && /^\)/ { in_arr=0; next }
-  !in_arr { print }
-' "$MUT_BOX/tools/check-adr-ci.sh" > "$MUT_BOX/tools/check-adr-ci.sh.tmp"
-mv "$MUT_BOX/tools/check-adr-ci.sh.tmp" "$MUT_BOX/tools/check-adr-ci.sh"
-assert_fails "neg_empty_g1_pkgs" "$MUT_BOX" "" "" "1" "SSOT validation failed (empty list: G1_SERVER_PKGS)" --print-ssot
+run_neg_s3_case() {
+  run_neg_spec "${NEG_S3_SPECS[$1]}" "$2"
+}
 
-build_sandbox "$MUT_BOX"
-awk '
-  /^STAGE10_CARGO_TEST_SPECS=\(/ { in_arr=1; print "STAGE10_CARGO_TEST_SPECS=()"; next }
-  in_arr && /^\)/ { in_arr=0; next }
-  !in_arr { print }
-' "$MUT_BOX/tools/check-adr-ci.sh" > "$MUT_BOX/tools/check-adr-ci.sh.tmp"
-mv "$MUT_BOX/tools/check-adr-ci.sh.tmp" "$MUT_BOX/tools/check-adr-ci.sh"
-assert_fails "neg_empty_stage10_specs" "$MUT_BOX" "" "" "1" "SSOT validation failed (empty list: STAGE10_CARGO_TEST_SPECS)" --print-ssot
+run_neg_s4_case() {
+  run_neg_spec "${NEG_S4_SPECS[$1]}" "$2"
+}
 
-build_sandbox "$MUT_BOX"
-grep -v 'JOURNEY_RUNNER_PKG|--lib --bins' "$MUT_BOX/tools/check-adr-ci.sh" > "$MUT_BOX/tools/check-adr-ci.sh.tmp"
-mv "$MUT_BOX/tools/check-adr-ci.sh.tmp" "$MUT_BOX/tools/check-adr-ci.sh"
-MUT_SSOT_OUT="$(/bin/bash "$MUT_BOX/tools/check-adr-ci.sh" --print-ssot)"
-if [ "$MUT_SSOT_OUT" = "$EXPECTED_SSOT" ]; then
-  echo "FAIL (neg_removed_stage10_spec): --print-ssot still matched canonical SSOT after dropping Stage 10 target" >&2
-  exit 1
-fi
-NEG_COUNT=$((NEG_COUNT + 1))
-
-build_sandbox "$MUT_BOX"
-sed 's/"\$JOURNEY_RUNNER_PKG|--lib --bins"/"|--lib --bins"/' "$MUT_BOX/tools/check-adr-ci.sh" > "$MUT_BOX/tools/check-adr-ci.sh.tmp"
-mv "$MUT_BOX/tools/check-adr-ci.sh.tmp" "$MUT_BOX/tools/check-adr-ci.sh"
-assert_fails "neg_empty_stage10_pkg" "$MUT_BOX" "" "" "1" "invalid Stage 10 package" --print-ssot
-
-build_sandbox "$MUT_BOX"
-sed 's/"\$DESK_TOOLS_PKG|"/"\$DESK_TOOLS_PKG|   "/' "$MUT_BOX/tools/check-adr-ci.sh" > "$MUT_BOX/tools/check-adr-ci.sh.tmp"
-mv "$MUT_BOX/tools/check-adr-ci.sh.tmp" "$MUT_BOX/tools/check-adr-ci.sh"
-assert_fails "neg_whitespace_stage10_flags" "$MUT_BOX" "" "" "1" "whitespace-only flags" --print-ssot
-
-build_sandbox "$MUT_BOX"
-rm -f "$MUT_BOX/tools/lint-diff.sh"
-assert_fails "neg_missing_lint_diff" "$MUT_BOX" "" "2" "3" "Stage 2 failed (missing" --base main
-
-build_sandbox "$MUT_BOX"
-rm -f "$MUT_BOX/server-rs/target/dist/af-desk-server"
-assert_fails "neg_missing_server_bin" "$MUT_BOX" "" "11" "" "Stage 11 failed (missing executable" --base main
-
+NEG_S3_SPECS=(
+  "neg_removed_stage_entry|removed_stage_entry|||1|expected stage 8, got 9|--print-ssot"
+  "neg_duplicate_stage_entry|duplicate_stage_entry|||1|expected stage 2, got 1|--print-ssot"
+  "neg_orphan_stage_fn_with_broken_awk|orphan_stage_fn_with_broken_awk|||1|orphan stage function not in CI_STAGE_INVENTORY: run_stage_13|--print-ssot"
+  "neg_missing_runner_fn|missing_runner_fn|||1|missing runner function: run_stage_missing|--print-ssot"
+  "neg_non_prefix_runner_fn|non_prefix_runner_fn|||1|runner_fn must start with run_stage_: custom_stage_5|--print-ssot"
+  "neg_empty_g1_pkgs|empty_list:G1_SERVER_PKGS|||1|SSOT validation failed (empty list: G1_SERVER_PKGS)|--print-ssot"
+  "neg_empty_stage10_specs|empty_list:STAGE10_CARGO_TEST_SPECS|||1|SSOT validation failed (empty list: STAGE10_CARGO_TEST_SPECS)|--print-ssot"
+  "neg_removed_stage10_spec|removed_stage10_spec|||||--print-ssot"
+  "neg_empty_stage10_pkg|empty_stage10_pkg|||1|invalid Stage 10 package|--print-ssot"
+  "neg_whitespace_stage10_flags|whitespace_stage10_flags|||1|whitespace-only flags|--print-ssot"
+  "neg_missing_lint_diff|missing_lint_diff||2|3|Stage 2 failed (missing|--base main"
+  "neg_missing_server_bin|missing_server_bin||11||Stage 11 failed (missing executable|--base main"
+)
 for arr in SERVER_TEST_TARGETS SERVER_LIB_TEST_FILTERS STAGE10_JOURNEY_RUNNER_E2E_TARGETS STAGE10_DESK_PROTOCOL_UNIT_TARGETS STAGE10_SERVER_ISOLATED_E2E_TARGETS; do
-  build_sandbox "$MUT_BOX"
-  awk -v arr="$arr" '
-    $0 ~ "^" arr "=\\(" { in_arr=1; print arr "=()"; next }
-    in_arr && /^\)/ { in_arr=0; next }
-    !in_arr { print }
-  ' "$MUT_BOX/tools/check-adr-ci.sh" > "$MUT_BOX/tools/check-adr-ci.sh.tmp"
-  mv "$MUT_BOX/tools/check-adr-ci.sh.tmp" "$MUT_BOX/tools/check-adr-ci.sh"
-  assert_fails "neg_empty_$arr" "$MUT_BOX" "" "" "1" "SSOT validation failed (empty list: $arr)" --print-ssot
+  NEG_S3_SPECS+=("neg_empty_${arr}|empty_list:${arr}|||1|SSOT validation failed (empty list: ${arr})|--print-ssot")
 done
+NEG_S3_SPECS+=(
+  "neg_missing_gate_bin|missing_gate_bin||6|7|Stage 6 failed (missing executable|--base main"
+  "neg_missing_journey_runner_bin|missing_journey_runner_bin||12||Stage 12 failed (missing executable|--base main"
+  "neg_unknown_stage_selector|none|||1|unknown stage selector: nonexistent|--stage nonexistent"
+  "neg_unknown_stage10_substep|none|||1|unknown stage 10 substep: bogus|--stage 10 --stage10-substeps bogus"
+)
 
-build_sandbox "$MUT_BOX"
-rm -f "$MUT_BOX/server-rs/target/release/af-desk-tools"
-assert_fails "neg_missing_gate_bin" "$MUT_BOX" "" "6" "7" "Stage 6 failed (missing executable" --base main
-
-build_sandbox "$MUT_BOX"
-rm -f "$MUT_BOX/server-rs/target/release/af-journey-runner"
-assert_fails "neg_missing_journey_runner_bin" "$MUT_BOX" "" "12" "" "Stage 12 failed (missing executable" --base main
-
-build_sandbox "$MUT_BOX"
-assert_fails "neg_unknown_stage_selector" "$MUT_BOX" "" "" "1" "unknown stage selector: nonexistent" --stage nonexistent
-assert_fails "neg_unknown_stage10_substep" "$MUT_BOX" "" "" "1" "unknown stage 10 substep: bogus" --stage 10 --stage10-substeps bogus
+run_job_pool "neg_s3" "${#NEG_S3_SPECS[@]}" run_neg_s3_case
+NEG_COUNT=$((NEG_COUNT + POOL_PASS_COUNT))
 
 echo "==> [4/4] Negative controls: per-stage failure propagation (stages 1..12)"
-build_sandbox "$MUT_BOX"
-assert_fails "neg_stage_1" "$MUT_BOX" "1" "1" "2" "[stage 1/12]" --base main
-assert_fails "neg_stage_2" "$MUT_BOX" "2" "2" "3" "[stage 2/12]" --base main
-assert_fails "neg_stage_3" "$MUT_BOX" "3" "3" "4" "Diff in sample.rs at line 1:" --base main
-assert_fails "neg_stage_4" "$MUT_BOX" "4" "4" "5" "[stage 4/12]" --base main
-assert_fails "neg_stage_5" "$MUT_BOX" "5" "5" "6" "[stage 5/12]" --base main
-assert_fails "neg_stage_6_gate" "$MUT_BOX" "6" "6" "7" "[stage 6/12]" --base main
-assert_fails "neg_stage_7_guards" "$MUT_BOX" "7_guards" "7" "8" "[stage 7/12]" --base main
+NEG_S4_SPECS=(
+  "neg_stage_1|none|1|1|2|[stage 1/12]|--base main"
+  "neg_stage_2|none|2|2|3|[stage 2/12]|--base main"
+  "neg_stage_3|none|3|3|4|Diff in sample.rs at line 1:|--base main"
+  "neg_stage_4|none|4|4|5|[stage 4/12]|--base main"
+  "neg_stage_5|none|5|5|6|[stage 5/12]|--base main"
+  "neg_stage_6_gate|none|6|6|7|[stage 6/12]|--base main"
+  "neg_stage_7_guards|none|7_guards|7|8|[stage 7/12]|--base main"
+)
 for t in "${STAGE8_SERVER_TEST_TARGETS[0]}" "${STAGE8_SERVER_TEST_TARGETS[${#STAGE8_SERVER_TEST_TARGETS[@]}-1]}"; do
-  assert_fails "neg_stage_8_$t" "$MUT_BOX" "8_$t" "8" "9" "[stage 8/12]" --base main
+  NEG_S4_SPECS+=("neg_stage_8_${t}|none|8_${t}|8|9|[stage 8/12]|--base main")
 done
-assert_fails "neg_pinned_af" "$MUT_BOX" "pinned-af" "" "" "[pinned-af]" --stage pinned-af
-assert_fails "neg_stage_8_lib" "$MUT_BOX" "8_lib" "8" "9" "[stage 8/12]" --base main
-assert_fails "neg_stage_8_fourth_provider" "$MUT_BOX" "8_fourth_provider" "8" "9" "[stage 8/12]" --base main
-assert_fails "neg_stage_8_empty_list" "$MUT_BOX" "8_empty_list" "8" "9" "lib test filter matches no test" --base main
-assert_fails "neg_stage_9" "$MUT_BOX" "9" "9" "10" "[stage 9/12]" --base main
-assert_fails "neg_stage_9_badref" "$MUT_BOX" "9_badref" "9" "10" "Stage 9 failed (invalid --base ref" --base main
-assert_fails "neg_stage_10_contracts" "$MUT_BOX" "10" "10" "11" "generated TS contracts drifted" --base main
-assert_fails "neg_stage_10_spacing" "$MUT_BOX" "10_spacing" "10" "11" "generated spacing tokens drifted" --base main
-assert_fails "neg_stage_10_design_tokens" "$MUT_BOX" "10_design_tokens" "10" "11" "generated design tokens drifted" --base main
-assert_fails "neg_stage_10_desk_tools" "$MUT_BOX" "10_desk_tools" "10" "11" "[stage 10/12]" --base main
-assert_fails "neg_stage_10_journey" "$MUT_BOX" "10_journey" "10" "11" "[stage 10/12]" --base main
-assert_fails "neg_stage_10_journey_e2e" "$MUT_BOX" "10_journey_e2e" "10" "11" "[stage 10/12]" --base main
-assert_fails "neg_stage_10_server_isolated_e2e" "$MUT_BOX" "10_server_isolated_e2e" "10" "11" "[stage 10/12]" --base main
-assert_fails "neg_stage_10_qa_node" "$MUT_BOX" "10_qa_node" "10" "11" "[stage 10/12]" --base main
-assert_fails "neg_stage_10_policy" "$MUT_BOX" "10_policy" "10" "11" "[stage 10/12]" --base main
-assert_fails "neg_stage_10_protocol" "$MUT_BOX" "10_protocol" "10" "11" "[stage 10/12]" --base main
-assert_fails "neg_stage_10_server_build" "$MUT_BOX" "10_server_build" "10" "11" "[stage 10/12]" --base main
-assert_fails "neg_stage_10_web_journey" "$MUT_BOX" "10_web_journey" "10" "11" "[stage 10/12]" --base main
-assert_fails "neg_stage_10_web_unit" "$MUT_BOX" "10_web_unit" "10" "11" "[stage 10/12]" --base main
-assert_fails "neg_stage_10_web_build" "$MUT_BOX" "10_web_build" "10" "11" "[stage 10/12]" --base main
-assert_fails "neg_stage_10_web_browser" "$MUT_BOX" "10_web_browser" "10" "11" "[stage 10/12]" --base main
-assert_fails "neg_stage_10_web_e2e" "$MUT_BOX" "10_web_e2e" "10" "11" "[stage 10/12]" --base main
-assert_fails "neg_stage_10_desk_db" "$MUT_BOX" "10_desk_db" "10" "11" "[stage 10/12]" --base main
-assert_fails "neg_stage_10_vault" "$MUT_BOX" "10_vault" "10" "11" "[stage 10/12]" --base main
-assert_fails "neg_stage_10_tamper" "$MUT_BOX" "10_tamper" "10" "11" "[stage 10/12]" --base main
-assert_fails "neg_stage_10_arch_lint" "$MUT_BOX" "10_arch_lint" "10" "11" "[stage 10/12]" --base main
-assert_fails "neg_stage_10_review_gate" "$MUT_BOX" "10_review_gate" "10" "11" "[stage 10/12]" --base main
-assert_fails "neg_stage_10_factory_core" "$MUT_BOX" "10_factory_core" "10" "11" "[stage 10/12]" --base main
-assert_fails "neg_stage_10_redact" "$MUT_BOX" "10_redact" "10" "11" "[stage 10/12]" --base main
-assert_fails "neg_stage_10_skills_sync" "$MUT_BOX" "10_skills_sync" "10" "11" "[stage 10/12]" --base main
-assert_fails "neg_stage_10_factory_eval" "$MUT_BOX" "10_factory_eval" "10" "11" "[stage 10/12]" --base main
-assert_fails "neg_stage_10_shadow_verifier" "$MUT_BOX" "10_shadow_verifier" "10" "11" "[stage 10/12]" --base main
-assert_fails "neg_stage_10_skill_bundle" "$MUT_BOX" "10_skill_bundle" "10" "11" "[stage 10/12]" --base main
-assert_fails "neg_stage_10_skills_mcp" "$MUT_BOX" "10_skills_mcp" "10" "11" "[stage 10/12]" --base main
-assert_fails "neg_stage_10_desk_protocol_unit" "$MUT_BOX" "10_desk_protocol_unit" "10" "11" "[stage 10/12]" --base main
-assert_fails "neg_stage_10_parity" "$MUT_BOX" "10_parity" "10" "11" "[stage 10/12]" --base main
-assert_fails "neg_stage_10_completion_report" "$MUT_BOX" "10_completion_report" "10" "11" "completion-report generation failed" --base main
-assert_fails "neg_stage_10_feature_map" "$MUT_BOX" "10_feature_map" "10" "11" "[stage 10/12]" --base main
-assert_fails "neg_stage_10_drift" "$MUT_BOX" "10_drift" "10" "11" "[stage 10/12]" --base main
-assert_fails "neg_stage_10_python" "$MUT_BOX" "10_py" "10" "11" "tracked Python files found" --base main
-build_sandbox "$MUT_BOX"
-rm "$MUT_BOX/tools/dev-check.py"
-grep -vx 'tools/dev-check.py' "$MUT_BOX/tracked-py.txt" > "$MUT_BOX/tracked-py.txt.tmp"
-mv "$MUT_BOX/tracked-py.txt.tmp" "$MUT_BOX/tracked-py.txt"
-assert_fails "neg_stage_10_python_listed_file_missing" "$MUT_BOX" "" "10" "11" "allowlist names missing files" --base main
-build_sandbox "$MUT_BOX"
-grep -vx 'tools/dev-check.py' "$MUT_BOX/tracked-py.txt" > "$MUT_BOX/tracked-py.txt.tmp"
-mv "$MUT_BOX/tracked-py.txt.tmp" "$MUT_BOX/tracked-py.txt"
-assert_fails "neg_stage_10_python_listed_file_untracked" "$MUT_BOX" "" "10" "11" "allowlist names missing files" --base main
-build_sandbox "$MUT_BOX"
-assert_fails "neg_stage_10_untracked" "$MUT_BOX" "10_untracked" "10" "11" "untracked generated contract files detected" --base main
-assert_fails "neg_stage_11_g1" "$MUT_BOX" "11_g1" "11" "12" "[stage 11/12]" --base main
-assert_fails "neg_stage_11_g3" "$MUT_BOX" "11_g3" "11" "12" "[stage 11/12]" --base main
-assert_fails "neg_stage_11_g5" "$MUT_BOX" "11_g5" "11" "12" "[stage 11/12]" --base main
-assert_fails "neg_stage_11_e2e" "$MUT_BOX" "11_e2e" "11" "12" "[stage 11/12]" --base main
-assert_fails "neg_stage_12_redlist_pass" "$MUT_BOX" "12_redlist_pass" "12" "" "red-list unexpected pass" --base main
-assert_fails "neg_stage_12_redlist_harness" "$MUT_BOX" "12_redlist_harness" "12" "" "red-list harness error" --base main
-assert_fails "neg_stage_12_regression_fail" "$MUT_BOX" "12_regression" "12" "" "regression journey floor failure" --base main
+NEG_S4_SPECS+=(
+  "neg_pinned_af|none|pinned-af|||[pinned-af]|--stage pinned-af"
+  "neg_stage_8_lib|none|8_lib|8|9|[stage 8/12]|--base main"
+  "neg_stage_8_fourth_provider|none|8_fourth_provider|8|9|[stage 8/12]|--base main"
+  "neg_stage_8_empty_list|none|8_empty_list|8|9|lib test filter matches no test|--base main"
+  "neg_stage_9|none|9|9|10|[stage 9/12]|--base main"
+  "neg_stage_9_badref|none|9_badref|9|10|Stage 9 failed (invalid --base ref|--base main"
+  "neg_stage_10_contracts|none|10|10|11|generated TS contracts drifted|--base main"
+  "neg_stage_10_spacing|none|10_spacing|10|11|generated spacing tokens drifted|--base main"
+  "neg_stage_10_design_tokens|none|10_design_tokens|10|11|generated design tokens drifted|--base main"
+  "neg_stage_10_desk_tools|none|10_desk_tools|10|11|[stage 10/12]|--base main"
+  "neg_stage_10_journey|none|10_journey|10|11|[stage 10/12]|--base main"
+  "neg_stage_10_journey_e2e|none|10_journey_e2e|10|11|[stage 10/12]|--base main"
+  "neg_stage_10_server_isolated_e2e|none|10_server_isolated_e2e|10|11|[stage 10/12]|--base main"
+  "neg_stage_10_qa_node|none|10_qa_node|10|11|[stage 10/12]|--base main"
+  "neg_stage_10_policy|none|10_policy|10|11|[stage 10/12]|--base main"
+  "neg_stage_10_protocol|none|10_protocol|10|11|[stage 10/12]|--base main"
+  "neg_stage_10_server_build|none|10_server_build|10|11|[stage 10/12]|--base main"
+  "neg_stage_10_web_journey|none|10_web_journey|10|11|[stage 10/12]|--base main"
+  "neg_stage_10_web_unit|none|10_web_unit|10|11|[stage 10/12]|--base main"
+  "neg_stage_10_web_build|none|10_web_build|10|11|[stage 10/12]|--base main"
+  "neg_stage_10_web_browser|none|10_web_browser|10|11|[stage 10/12]|--base main"
+  "neg_stage_10_web_e2e|none|10_web_e2e|10|11|[stage 10/12]|--base main"
+  "neg_stage_10_desk_db|none|10_desk_db|10|11|[stage 10/12]|--base main"
+  "neg_stage_10_vault|none|10_vault|10|11|[stage 10/12]|--base main"
+  "neg_stage_10_tamper|none|10_tamper|10|11|[stage 10/12]|--base main"
+  "neg_stage_10_arch_lint|none|10_arch_lint|10|11|[stage 10/12]|--base main"
+  "neg_stage_10_review_gate|none|10_review_gate|10|11|[stage 10/12]|--base main"
+  "neg_stage_10_factory_core|none|10_factory_core|10|11|[stage 10/12]|--base main"
+  "neg_stage_10_redact|none|10_redact|10|11|[stage 10/12]|--base main"
+  "neg_stage_10_skills_sync|none|10_skills_sync|10|11|[stage 10/12]|--base main"
+  "neg_stage_10_factory_eval|none|10_factory_eval|10|11|[stage 10/12]|--base main"
+  "neg_stage_10_shadow_verifier|none|10_shadow_verifier|10|11|[stage 10/12]|--base main"
+  "neg_stage_10_skill_bundle|none|10_skill_bundle|10|11|[stage 10/12]|--base main"
+  "neg_stage_10_skills_mcp|none|10_skills_mcp|10|11|[stage 10/12]|--base main"
+  "neg_stage_10_desk_protocol_unit|none|10_desk_protocol_unit|10|11|[stage 10/12]|--base main"
+  "neg_stage_10_parity|none|10_parity|10|11|[stage 10/12]|--base main"
+  "neg_stage_10_completion_report|none|10_completion_report|10|11|completion-report generation failed|--base main"
+  "neg_stage_10_feature_map|none|10_feature_map|10|11|[stage 10/12]|--base main"
+  "neg_stage_10_drift|none|10_drift|10|11|[stage 10/12]|--base main"
+  "neg_stage_10_python|none|10_py|10|11|tracked Python files found|--base main"
+  "neg_stage_10_python_listed_file_missing|python_listed_file_missing||10|11|allowlist names missing files|--base main"
+  "neg_stage_10_python_listed_file_untracked|python_listed_file_untracked||10|11|allowlist names missing files|--base main"
+  "neg_stage_10_untracked|none|10_untracked|10|11|untracked generated contract files detected|--base main"
+  "neg_stage_11_g1|none|11_g1|11|12|[stage 11/12]|--base main"
+  "neg_stage_11_g3|none|11_g3|11|12|[stage 11/12]|--base main"
+  "neg_stage_11_g5|none|11_g5|11|12|[stage 11/12]|--base main"
+  "neg_stage_11_e2e|none|11_e2e|11|12|[stage 11/12]|--base main"
+  "neg_stage_12_redlist_pass|none|12_redlist_pass|12||red-list unexpected pass|--base main"
+  "neg_stage_12_redlist_harness|none|12_redlist_harness|12||red-list harness error|--base main"
+  "neg_stage_12_regression_fail|none|12_regression|12||regression journey floor failure|--base main"
+)
+
+run_job_pool "neg_s4" "${#NEG_S4_SPECS[@]}" run_neg_s4_case
+NEG_COUNT=$((NEG_COUNT + POOL_PASS_COUNT))
 
 echo "==> [5/5] Workflow SSOT stage union & changed-only planner regression check"
 PLAN_JSON="$("$CI_SCRIPT" --print-plan)"
@@ -1382,106 +1580,136 @@ assert_plan_field() {
   fi
 }
 
-reset_plan_box() {
-  git -C "$PLAN_BOX" reset --hard -q HEAD
-  git -C "$PLAN_BOX" clean -fdx -q
+run_plan_case() {
+  local idx="$1"
+  local prefix="$2"
+  local spec="${PLAN_SPECS[$idx]}"
+  local case_dir case_box case_tmpdir plan fallback_path
+  case_dir="${prefix}.work"
+  case_box="$case_dir/plan-box"
+  case_tmpdir="$case_dir/tmpdir"
+  mkdir -p "$case_tmpdir"
+  copy_tree "$PLAN_TEMPLATE" "$case_box"
+
+  case "$spec" in
+    docs_only)
+      printf '%s\n' "docs_only" > "${prefix}.label"
+      echo "change" >> "$case_box/docs/handoff/isolated-note-zz.md"
+      plan="$(TMPDIR="$case_tmpdir" bash "$case_box/tools/check-adr-ci.sh" --base main --changed-only --print-plan)"
+      assert_plan_field "docs_only" "$plan" "full_run" "false"
+      assert_plan_field "docs_only" "$plan" "categories" "docs"
+      assert_plan_field "docs_only" "$plan" "stages" "2,7,9,10"
+      assert_plan_field "docs_only" "$plan" "static_stage10_substeps" "zero_python,fixture_list"
+      assert_plan_field "docs_only" "$plan" "run_feature_map" "false"
+      assert_plan_field "docs_only" "$plan" "run_release_journeys" "false"
+      assert_plan_field "docs_only" "$plan" "run_rust_test_build" "false"
+      assert_plan_field "docs_only" "$plan" "run_rust_test_shard" "false"
+      assert_plan_field "docs_only" "$plan" "run_web_e2e" "false"
+      assert_plan_field "docs_only" "$plan" "run_clippy_gpui" "false"
+      assert_plan_field "docs_only" "$plan" "run_rust_crates" "false"
+      ;;
+    web_only)
+      printf '%s\n' "web_only" > "${prefix}.label"
+      echo "change" >> "$case_box/app/apps/web/src/components/IsolatedZz.tsx"
+      plan="$(TMPDIR="$case_tmpdir" bash "$case_box/tools/check-adr-ci.sh" --base main --changed-only --print-plan)"
+      assert_plan_field "web_only" "$plan" "full_run" "false"
+      assert_plan_field "web_only" "$plan" "categories" "web"
+      assert_plan_field "web_only" "$plan" "stages" "1,2,6,7,8,9,10,11"
+      assert_plan_field "web_only" "$plan" "run_feature_map" "true"
+      assert_plan_field "web_only" "$plan" "run_web_e2e" "true"
+      assert_plan_field "web_only" "$plan" "run_stage8" "true"
+      assert_plan_field "web_only" "$plan" "run_stage10_e2e" "false"
+      assert_plan_field "web_only" "$plan" "run_stage12" "false"
+      ;;
+    mobile_only)
+      printf '%s\n' "mobile_only" > "${prefix}.label"
+      echo "change" >> "$case_box/mobile/android/app/IsolatedZz.kt"
+      plan="$(TMPDIR="$case_tmpdir" bash "$case_box/tools/check-adr-ci.sh" --base main --changed-only --print-plan)"
+      assert_plan_field "mobile_only" "$plan" "full_run" "false"
+      assert_plan_field "mobile_only" "$plan" "categories" "mobile"
+      assert_plan_field "mobile_only" "$plan" "stages" "2,6,7,9,10,11"
+      assert_plan_field "mobile_only" "$plan" "run_feature_map" "true"
+      assert_plan_field "mobile_only" "$plan" "run_release_journeys" "true"
+      assert_plan_field "mobile_only" "$plan" "run_web_e2e" "false"
+      assert_plan_field "mobile_only" "$plan" "run_rust_test_build" "false"
+      ;;
+    web_ts)
+      printf '%s\n' "web_ts" > "${prefix}.label"
+      mkdir -p "$case_box/app/apps/web/src/components"
+      echo "export const x = 1;" > "$case_box/app/apps/web/src/components/example.ts"
+      git -C "$case_box" add app/apps/web/src/components/example.ts
+      plan="$(TMPDIR="$case_tmpdir" bash "$case_box/tools/check-adr-ci.sh" --base main --changed-only --print-plan)"
+      assert_plan_field "web_ts" "$plan" "full_run" "false"
+      assert_plan_field "web_ts" "$plan" "categories" "web"
+      ;;
+    fallback:*)
+      fallback_path="${spec#fallback:}"
+      printf '%s\n' "fallback_${fallback_path}" > "${prefix}.label"
+      if [ -f "$case_box/$fallback_path" ]; then
+        echo "change" >> "$case_box/$fallback_path"
+      else
+        mkdir -p "$(dirname "$case_box/$fallback_path")"
+        echo "new" > "$case_box/$fallback_path"
+        git -C "$case_box" add "$fallback_path"
+      fi
+      plan="$(TMPDIR="$case_tmpdir" bash "$case_box/tools/check-adr-ci.sh" --base main --changed-only --print-plan)"
+      assert_plan_field "fallback_${fallback_path}" "$plan" "full_run" "true"
+      ;;
+    fallback_delete)
+      printf '%s\n' "fallback_delete" > "${prefix}.label"
+      git -C "$case_box" rm -q docs/handoff/isolated-note-zz.md
+      plan="$(TMPDIR="$case_tmpdir" bash "$case_box/tools/check-adr-ci.sh" --base main --changed-only --print-plan)"
+      assert_plan_field "fallback_delete" "$plan" "full_run" "true"
+      ;;
+    fallback_rename_to_tools)
+      printf '%s\n' "fallback_rename_to_tools" > "${prefix}.label"
+      git -C "$case_box" mv docs/handoff/isolated-note-zz.md tools/moved-note-zz.md
+      plan="$(TMPDIR="$case_tmpdir" bash "$case_box/tools/check-adr-ci.sh" --base main --changed-only --print-plan)"
+      assert_plan_field "fallback_rename_to_tools" "$plan" "full_run" "true"
+      ;;
+    fallback_rename_referenced_doc)
+      printf '%s\n' "fallback_rename_referenced_doc" > "${prefix}.label"
+      git -C "$case_box" mv docs/handoff/ref-note-zz.md docs/handoff/moved-ref-note-zz.md
+      plan="$(TMPDIR="$case_tmpdir" bash "$case_box/tools/check-adr-ci.sh" --base main --changed-only --print-plan)"
+      assert_plan_field "fallback_rename_referenced_doc" "$plan" "full_run" "true"
+      ;;
+    *)
+      echo "FAIL: unknown plan case '$spec'" >&2
+      rm -rf "$case_dir"
+      exit 1
+      ;;
+  esac
+
+  rm -rf "$case_dir"
+  printf 'ok\n' > "${prefix}.pass"
 }
 
-PLAN_CASES=0
-reset_plan_box
-echo "change" >> "$PLAN_BOX/docs/handoff/isolated-note-zz.md"
-DOCS_PLAN="$(bash "$PLAN_BOX/tools/check-adr-ci.sh" --base main --changed-only --print-plan)"
-assert_plan_field "docs_only" "$DOCS_PLAN" "full_run" "false"
-assert_plan_field "docs_only" "$DOCS_PLAN" "categories" "docs"
-assert_plan_field "docs_only" "$DOCS_PLAN" "stages" "2,7,9,10"
-assert_plan_field "docs_only" "$DOCS_PLAN" "static_stage10_substeps" "zero_python,fixture_list"
-assert_plan_field "docs_only" "$DOCS_PLAN" "run_feature_map" "false"
-assert_plan_field "docs_only" "$DOCS_PLAN" "run_release_journeys" "false"
-assert_plan_field "docs_only" "$DOCS_PLAN" "run_rust_test_build" "false"
-assert_plan_field "docs_only" "$DOCS_PLAN" "run_rust_test_shard" "false"
-assert_plan_field "docs_only" "$DOCS_PLAN" "run_web_e2e" "false"
-assert_plan_field "docs_only" "$DOCS_PLAN" "run_clippy_gpui" "false"
-assert_plan_field "docs_only" "$DOCS_PLAN" "run_rust_crates" "false"
-PLAN_CASES=$((PLAN_CASES + 1))
+PLAN_TEMPLATE="$PLAN_BOX"
+PLAN_SPECS=(
+  "docs_only"
+  "web_only"
+  "mobile_only"
+  "web_ts"
+  "fallback:tools/helper.sh"
+  "fallback:.github/workflows/adr-dev-guide-ci.yml"
+  "fallback:docs/design/sample.md"
+  "fallback:docs/design/a/b.mjs"
+  "fallback:docs/sub/script.ts"
+  "fallback:docs/handoff/new.mjs"
+  "fallback:docs/handoff/new.js"
+  "fallback:docs/handoff/new.ts"
+  "fallback:docs/handoff/new.sh"
+  "fallback:docs/handoff/new.py"
+  "fallback:docs/handoff/new.json"
+  "fallback:docs/handoff/new.toml"
+  "fallback:docs/handoff/new.yml"
+  "fallback:docs/handoff/new.yaml"
+  "fallback_delete"
+  "fallback_rename_to_tools"
+  "fallback_rename_referenced_doc"
+)
 
-reset_plan_box
-echo "change" >> "$PLAN_BOX/app/apps/web/src/components/IsolatedZz.tsx"
-WEB_PLAN="$(bash "$PLAN_BOX/tools/check-adr-ci.sh" --base main --changed-only --print-plan)"
-assert_plan_field "web_only" "$WEB_PLAN" "full_run" "false"
-assert_plan_field "web_only" "$WEB_PLAN" "categories" "web"
-assert_plan_field "web_only" "$WEB_PLAN" "stages" "1,2,6,7,8,9,10,11"
-assert_plan_field "web_only" "$WEB_PLAN" "run_feature_map" "true"
-assert_plan_field "web_only" "$WEB_PLAN" "run_web_e2e" "true"
-assert_plan_field "web_only" "$WEB_PLAN" "run_stage8" "true"
-assert_plan_field "web_only" "$WEB_PLAN" "run_stage10_e2e" "false"
-assert_plan_field "web_only" "$WEB_PLAN" "run_stage12" "false"
-PLAN_CASES=$((PLAN_CASES + 1))
-
-reset_plan_box
-echo "change" >> "$PLAN_BOX/mobile/android/app/IsolatedZz.kt"
-MOBILE_PLAN="$(bash "$PLAN_BOX/tools/check-adr-ci.sh" --base main --changed-only --print-plan)"
-assert_plan_field "mobile_only" "$MOBILE_PLAN" "full_run" "false"
-assert_plan_field "mobile_only" "$MOBILE_PLAN" "categories" "mobile"
-assert_plan_field "mobile_only" "$MOBILE_PLAN" "stages" "2,6,7,9,10,11"
-assert_plan_field "mobile_only" "$MOBILE_PLAN" "run_feature_map" "true"
-assert_plan_field "mobile_only" "$MOBILE_PLAN" "run_release_journeys" "true"
-assert_plan_field "mobile_only" "$MOBILE_PLAN" "run_web_e2e" "false"
-assert_plan_field "mobile_only" "$MOBILE_PLAN" "run_rust_test_build" "false"
-PLAN_CASES=$((PLAN_CASES + 1))
-
-reset_plan_box
-mkdir -p "$PLAN_BOX/app/apps/web/src/components"
-echo "export const x = 1;" > "$PLAN_BOX/app/apps/web/src/components/example.ts"
-git -C "$PLAN_BOX" add app/apps/web/src/components/example.ts
-WEB_TS_PLAN="$(bash "$PLAN_BOX/tools/check-adr-ci.sh" --base main --changed-only --print-plan)"
-assert_plan_field "web_ts" "$WEB_TS_PLAN" "full_run" "false"
-assert_plan_field "web_ts" "$WEB_TS_PLAN" "categories" "web"
-PLAN_CASES=$((PLAN_CASES + 1))
-
-for fallback_path in \
-  "tools/helper.sh" \
-  ".github/workflows/adr-dev-guide-ci.yml" \
-  "docs/design/sample.md" \
-  "docs/design/a/b.mjs" \
-  "docs/sub/script.ts" \
-  "docs/handoff/new.mjs" \
-  "docs/handoff/new.js" \
-  "docs/handoff/new.ts" \
-  "docs/handoff/new.sh" \
-  "docs/handoff/new.py" \
-  "docs/handoff/new.json" \
-  "docs/handoff/new.toml" \
-  "docs/handoff/new.yml" \
-  "docs/handoff/new.yaml"; do
-  reset_plan_box
-  if [ -f "$PLAN_BOX/$fallback_path" ]; then
-    echo "change" >> "$PLAN_BOX/$fallback_path"
-  else
-    mkdir -p "$(dirname "$PLAN_BOX/$fallback_path")"
-    echo "new" > "$PLAN_BOX/$fallback_path"
-    git -C "$PLAN_BOX" add "$fallback_path"
-  fi
-  FB_PLAN="$(bash "$PLAN_BOX/tools/check-adr-ci.sh" --base main --changed-only --print-plan)"
-  assert_plan_field "fallback_${fallback_path}" "$FB_PLAN" "full_run" "true"
-  PLAN_CASES=$((PLAN_CASES + 1))
-done
-
-reset_plan_box
-git -C "$PLAN_BOX" rm -q docs/handoff/isolated-note-zz.md
-DEL_PLAN="$(bash "$PLAN_BOX/tools/check-adr-ci.sh" --base main --changed-only --print-plan)"
-assert_plan_field "fallback_delete" "$DEL_PLAN" "full_run" "true"
-PLAN_CASES=$((PLAN_CASES + 1))
-
-reset_plan_box
-git -C "$PLAN_BOX" mv docs/handoff/isolated-note-zz.md tools/moved-note-zz.md
-MV_TOOLS_PLAN="$(bash "$PLAN_BOX/tools/check-adr-ci.sh" --base main --changed-only --print-plan)"
-assert_plan_field "fallback_rename_to_tools" "$MV_TOOLS_PLAN" "full_run" "true"
-PLAN_CASES=$((PLAN_CASES + 1))
-
-reset_plan_box
-git -C "$PLAN_BOX" mv docs/handoff/ref-note-zz.md docs/handoff/moved-ref-note-zz.md
-MV_REF_PLAN="$(bash "$PLAN_BOX/tools/check-adr-ci.sh" --base main --changed-only --print-plan)"
-assert_plan_field "fallback_rename_referenced_doc" "$MV_REF_PLAN" "full_run" "true"
-PLAN_CASES=$((PLAN_CASES + 1))
+run_job_pool "plan_cases" "${#PLAN_SPECS[@]}" run_plan_case
+PLAN_CASES="$POOL_PASS_COUNT"
 
 echo "check-adr-ci-ssot-test PASS: parity=12/12 positive=ok negative_controls=${NEG_COUNT} changed_only_cases=${PLAN_CASES}"
