@@ -54,8 +54,10 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
 
 @RunWith(RobolectricTestRunner::class)
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
 @Config(sdk = [34], qualifiers = "w360dp-h1400dp-xhdpi")
 class ChatStartShellTest {
     @get:Rule
@@ -257,6 +259,7 @@ class ChatStartShellTest {
     }
 
     @Test
+    @Config(qualifiers = "w320dp-h900dp-xhdpi")
     fun theNewTaskWindowNamesTheAiThatStartsIt() {
         launch(LastChat("p-beta", "s-beta"))
         awaitChat("Beta", "Beta 최신 대화")
