@@ -777,32 +777,35 @@ test.describe("M1 C13 Web UI & Server Assembly", () => {
   test("INBOX shows its loading state while the conflicts list is pending", async ({ page }) => {
     seedE2eSnapshot({ schema: "af-board/1", state_root: server.afStateDir, projects: [] });
     const traffic = await proxyPageTraffic(() => server.url);
-    await page.goto(traffic.proxy.rewriteUrl(server.launchUrl));
-    const setup = await page.request.post(`${traffic.proxy.origin}/api/setup/complete`, {
-      data: {},
-    });
-    expect(setup.ok()).toBe(true);
-    const conflictsGate = Promise.withResolvers<void>();
-    const request = page.waitForRequest("**/api/conflicts");
-    const response = page.waitForResponse("**/api/conflicts");
-    traffic.onPageRequest("/api/conflicts", async () => {
-      await conflictsGate.promise;
-      return undefined;
-    });
-    const loading = page.getByRole("status", {
-      name: /^(확인 항목 불러오는 중|Loading confirmations)$/,
-    });
     try {
-      await page.goto(new URL("/inbox", traffic.proxy.origin).href);
-      await request;
-      await expect(page.getByTestId("initial-connection")).toHaveCount(0);
-      await expect(loading).toBeVisible();
-      await expect(loading).toHaveAttribute("aria-busy", "true");
+      await page.goto(traffic.proxy.rewriteUrl(server.launchUrl));
+      const setup = await page.request.post(`${traffic.proxy.origin}/api/setup/complete`, {
+        data: {},
+      });
+      expect(setup.ok()).toBe(true);
+      const conflictsGate = Promise.withResolvers<void>();
+      const request = page.waitForRequest("**/api/conflicts");
+      const response = page.waitForResponse("**/api/conflicts");
+      traffic.onPageRequest("/api/conflicts", async () => {
+        await conflictsGate.promise;
+        return undefined;
+      });
+      const loading = page.getByRole("status", {
+        name: /^(확인 항목 불러오는 중|Loading confirmations)$/,
+      });
+      try {
+        await page.goto(new URL("/inbox", traffic.proxy.origin).href);
+        await request;
+        await expect(page.getByTestId("initial-connection")).toHaveCount(0);
+        await expect(loading).toBeVisible();
+        await expect(loading).toHaveAttribute("aria-busy", "true");
+      } finally {
+        conflictsGate.resolve();
+      }
+      expect((await response).status()).toBe(200);
+      await expect(loading).toHaveCount(0);
     } finally {
-      conflictsGate.resolve();
+      await traffic.proxy.close();
     }
-    expect((await response).status()).toBe(200);
-    await expect(loading).toHaveCount(0);
-    await traffic.proxy.close();
   });
 });

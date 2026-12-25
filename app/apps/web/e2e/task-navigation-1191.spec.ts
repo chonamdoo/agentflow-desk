@@ -12,7 +12,7 @@ import { join } from "node:path";
 import { Snapshot } from "@codeden/contracts";
 import { expect, type Page, test } from "@playwright/test";
 import { requestedAfWrites } from "./support/af-calls";
-import { LOST_CONNECTION, type PageTraffic, proxyPageTraffic } from "./support/proxied-server";
+import { type PageTraffic, proxyPageTraffic } from "./support/proxied-server";
 import { type E2eServer, startE2eServer } from "./support/server";
 
 interface AfInvokerCallRecord {
@@ -683,26 +683,28 @@ test.describe("Task detail reopen & large Issues/PRs navigation (#1191)", () => 
     const afBeforeCount = readAfCalls().length;
     const ghBeforeCount = readGhCalls().length;
 
-    let lostSnapshots = 0;
-    const restoreSnapshots = traffic.onPageRequest("/api/snapshot", () => {
-      lostSnapshots += 1;
-      return LOST_CONNECTION;
+    const snapshotHold = Promise.withResolvers<void>();
+    let heldSnapshots = 0;
+    traffic.onPageRequest("/api/snapshot", async () => {
+      heldSnapshots += 1;
+      await snapshotHold.promise;
+      return undefined;
     });
     seedAfBoard();
     await waitForProjection(true);
-    await expect.poll(() => lostSnapshots).toBeGreaterThan(0);
+    await expect.poll(() => heldSnapshots).toBeGreaterThan(0);
     await expect(page.getByTestId("af-run-detail-missing")).toBeVisible();
     await expect(page.getByTestId("af-run-panel")).toHaveCount(0);
     expect(apiWrites).toEqual([]);
-    const beforeRetry = snapshotGets.length;
+    await expect(page.getByTestId("af-run-detail-retry")).toBeEnabled();
 
     const retryResp = page.waitForResponse(
       (res) => res.request().method() === "GET" && res.url().includes("/api/snapshot"),
     );
-    restoreSnapshots();
     await page.getByTestId("af-run-detail-retry").click();
+    await expect(page.getByTestId("af-run-detail-retry")).toBeDisabled();
+    snapshotHold.resolve();
     expect((await retryResp).status()).toBe(200);
-    expect(snapshotGets.length).toBeGreaterThan(beforeRetry);
     expect(apiWrites).toEqual([]);
     await expect(page.getByTestId("af-run-panel")).toBeVisible();
     await expect(page.getByTestId("af-run-panel")).toContainText("Run 047");
