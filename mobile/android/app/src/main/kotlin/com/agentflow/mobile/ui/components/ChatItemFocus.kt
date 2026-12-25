@@ -29,11 +29,24 @@ internal fun ChatFocusEffect(
         if (!followed) follow.onUserScroll()
         if (!shown) {
             withFrameNanos { }
-            val index = snapshotFlow {
-                latest?.let { state.layoutInfo.totalItemsCount - 1 - it.itemsBelow } ?: -1
-            }.first { it >= 0 }
-            state.scrollToItem(index)
-            shown = true
+            var attempts = 0
+            while (attempts < 4) {
+                val (index, count, below) = snapshotFlow {
+                    val target = latest
+                    val total = state.layoutInfo.totalItemsCount
+                    Triple(
+                        if (target == null) -1 else total - 1 - target.itemsBelow,
+                        total,
+                        target?.itemsBelow ?: -1,
+                    )
+                }.first { it.first >= 0 }
+                state.scrollToItem(index)
+                withFrameNanos { }
+                val after = latest ?: break
+                if (state.layoutInfo.totalItemsCount == count && after.itemsBelow == below) break
+                attempts += 1
+            }
+            if (latest != null) shown = true
         }
         snapshotFlow { follow.followLatest }.collect { followed = it }
     }

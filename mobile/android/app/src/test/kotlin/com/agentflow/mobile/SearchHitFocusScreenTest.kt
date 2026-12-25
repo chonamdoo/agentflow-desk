@@ -17,12 +17,16 @@ import com.agentflow.mobile.core.model.HostMode
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.ProjectSessionMessage
 import com.agentflow.mobile.core.model.ProjectSessionSummary
+import com.agentflow.mobile.core.model.ReportedTodoEntry
+import com.agentflow.mobile.core.model.ReportedTodoList
+import com.agentflow.mobile.core.model.ReportedTodoStatus
 import com.agentflow.mobile.ui.components.ChatFocus
 import com.agentflow.mobile.ui.components.ChatScreenList
 import com.agentflow.mobile.ui.screens.ProjectSessionScreen
 import com.agentflow.mobile.ui.screens.searchHitFocus
 import com.agentflow.mobile.ui.screens.searchHitMissing
 import com.agentflow.mobile.viewmodel.ProjectSessionUiState
+import kotlinx.collections.immutable.persistentListOf
 import kotlinx.collections.immutable.toImmutableList
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -188,8 +192,16 @@ class SearchHitFocusScreenTest {
 
     @Test
     fun theFocusCountsWhatSitsBelowTheHit() {
+        val todo = ReportedTodoList("todo-1", persistentListOf(ReportedTodoEntry("할 일", ReportedTodoStatus.PENDING)))
+        val emptyTodo = ReportedTodoList("todo-2", persistentListOf())
         assertEquals(ChatFocus("m2", 38), searchHitFocus(conversation(), "m2", indicatorShown = false))
         assertEquals(ChatFocus("m2", 39), searchHitFocus(conversation(), "m2", indicatorShown = true))
+        assertEquals(ChatFocus("m2", 39), searchHitFocus(conversation().copy(reportedTodo = todo), "m2", indicatorShown = false))
+        assertEquals(ChatFocus("m2", 38), searchHitFocus(conversation().copy(reportedTodo = emptyTodo), "m2", indicatorShown = false))
+        assertEquals(
+            ChatFocus("m2", 41),
+            searchHitFocus(conversation().copy(reportedTodo = todo), "m2", indicatorShown = true, approvalsAtEndShown = true),
+        )
         assertNull(searchHitFocus(conversation(), "gone", indicatorShown = false))
         assertNull(searchHitFocus(conversation(), null, indicatorShown = false))
         assertEquals(false, searchHitMissing(conversation().copy(errorMessage = "거절"), "gone"))

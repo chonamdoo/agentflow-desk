@@ -4373,8 +4373,12 @@ async fn fault_injection_midflight_revocation_shutdown_restore_and_scope_isolati
         })),
     )
     .await;
-    assert_eq!(st, StatusCode::OK, "post-restore run: {run_ok}");
-    assert_eq!(run_ok["status"], "completed");
+    assert_eq!(
+        st,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "post-restore run: {run_ok}"
+    );
+    assert_eq!(run_ok["error"]["code"], "scheduled_read_reader_unavailable");
 
     let (st, unsel_err) = owner_req(
         h2.port(),

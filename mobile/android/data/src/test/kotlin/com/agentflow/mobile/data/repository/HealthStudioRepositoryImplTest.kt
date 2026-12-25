@@ -34,13 +34,6 @@ import org.junit.Test
 import retrofit2.Response
 
 class HealthStudioRepositoryImplTest {
-
-    private fun jsonError(status: Int, code: String, message: String = "error"): Response<Nothing> =
-        Response.error(
-            status,
-            """{"error":{"code":"$code","message":"$message"}}""".toResponseBody("application/json".toMediaType()),
-        )
-
     @Test
     fun fetchBotSkillHealthSummaryClampsDaysAndSanitizesNumbers() = runTest {
         var requestedDays = -1
