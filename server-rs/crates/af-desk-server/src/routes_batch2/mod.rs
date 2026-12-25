@@ -12,7 +12,7 @@ pub mod smalls_history;
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use af_desk_db::DeskDb;
@@ -177,6 +177,7 @@ pub struct Batch2State {
     pub active_account_turns: Arc<Mutex<HashMap<String, HashMap<String, String>>>>,
     pub logging_out_accounts: Arc<Mutex<std::collections::HashSet<String>>>,
     account_op_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    composition_locks: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
     pub power_gate: Mutex<Option<Arc<crate::power_gate::PowerGate>>>,
     pair_codes: Mutex<HashMap<String, PairCodeGrant>>,
     mobile_sessions: Mutex<HashMap<String, MobileSessionRecord>>,
@@ -229,6 +230,20 @@ impl Batch2State {
                 .entry(account_id.to_string())
                 .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
         )
+    }
+
+    pub(crate) fn composition_lock(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut guard = self
+            .composition_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.retain(|_, weak| weak.strong_count() > 0);
+        if let Some(existing) = guard.get(key).and_then(Weak::upgrade) {
+            return existing;
+        }
+        let created = Arc::new(tokio::sync::Mutex::new(()));
+        guard.insert(key.to_string(), Arc::downgrade(&created));
+        created
     }
 
     pub(crate) fn direct_api_keystore(&self) -> Arc<dyn af_vault::keystore::MasterKeyStore> {

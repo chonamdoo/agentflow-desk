@@ -102,6 +102,7 @@ fn snapshot(tasks: Vec<PmWorkTask>) -> WorkSnapshot {
 fn run(status: RunStatus) -> RunFacts {
     RunFacts {
         status,
+        board_paused: None,
         run_id: Some("run-1".to_string()),
         changed_files: None,
         activity: None,

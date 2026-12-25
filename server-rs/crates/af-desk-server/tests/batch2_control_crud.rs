@@ -1493,3 +1493,189 @@ fn remote_image_url_guard_blocks_reserved_ranges() {
         );
     }
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn composition_put_rechecks_sha256_after_validation_and_delete_enforces_expected_sha256() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = temp_dir("comp-cas");
+    let data_dir = root.join("data");
+    let lock_dir = root.join("lock");
+    let repo_dir = root.join("repo");
+    fs::create_dir_all(&data_dir).expect("mkdir data");
+    fs::create_dir_all(repo_dir.join(".git")).expect("mkdir git");
+
+    let started_path = root.join("check.started");
+    let release_fifo = root.join("check.release");
+    let mkfifo_status = std::process::Command::new("mkfifo")
+        .arg(&release_fifo)
+        .status()
+        .expect("mkfifo");
+    assert!(mkfifo_status.success(), "mkfifo must succeed");
+
+    let af_bin_dir = repo_dir.join(".agent-flow").join("bin");
+    fs::create_dir_all(&af_bin_dir).expect("mkdir .agent-flow/bin");
+    let af_mock = af_bin_dir.join("af");
+    let script = format!(
+        "#!/bin/sh\n\
+         file=\"$4\"\n\
+         if grep -q 'SLOW_CHECK' \"$file\"; then\n\
+           printf '1\\n' > '{}'\n\
+           read _ < '{}'\n\
+         fi\n\
+         echo '{{\"ok\":true,\"digest_expanded\":\"exp1\",\"fuel_bound\":4,\"expanded\":{{\"id\":\"race-comp\",\"version\":1,\"entry\":\"spec\",\"nodes\":[{{\"name\":\"spec\",\"kind\":\"spec\",\"phase\":\"spec_pending\",\"scope\":\"run\",\"collector\":false,\"params\":{{}}}},{{\"name\":\"done\",\"kind\":\"done\",\"phase\":null,\"scope\":\"run\",\"collector\":false,\"params\":{{\"disposition\":\"pr\"}}}}],\"edges\":[{{\"from\":\"spec\",\"key\":\"baselined\",\"to\":\"done\",\"class\":\"forward\",\"collector\":null,\"generated\":false}}]}},\"errors\":[]}}'\n",
+        started_path.display(),
+        release_fifo.display(),
+    );
+    fs::write(&af_mock, script).expect("write mock af");
+    fs::set_permissions(&af_mock, fs::Permissions::from_mode(0o755)).expect("chmod mock af");
+
+    let kit_dir = repo_dir.join(".git").join("agent-flow").join("kit");
+    fs::create_dir_all(&kit_dir).expect("mkdir kit");
+    fs::write(
+        kit_dir.join("kit.json"),
+        json!({ "version": "2.5.0", "capabilities": ["afdesk/5"] }).to_string(),
+    )
+    .expect("write kit.json");
+
+    let cfg = Config {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        token: TEST_TOKEN.to_string(),
+        version: "0.7.10-b2".to_string(),
+        host_mode: HostMode::Normal,
+        attach_port: None,
+        headless_host: true,
+        instance_id: "inst-b2-cas".to_string(),
+        legacy_upstream: None,
+        shadow_log: None,
+        allowed_origins: Vec::new(),
+        resume_cmd: None,
+        lock_home: lock_dir,
+        data_dir: Some(data_dir),
+        web_dir: None,
+        migrations_dir: Some(migrations_dir()),
+    };
+    let server = af_desk_server::server::spawn_server_with_isolated_discovery(
+        cfg,
+        root.join("discovery-home"),
+        root.join("bin"),
+        true,
+    )
+    .await
+    .expect("spawn server");
+    let port = server.port();
+
+    let (st, created_proj) = send_req(
+        port,
+        "POST",
+        "/api/projects",
+        Some(&json!({ "path": repo_dir.display().to_string(), "name": "CompCasProj" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let pid = created_proj["project"]["id"]
+        .as_str()
+        .expect("pid")
+        .to_string();
+
+    let yaml_v1 = "id: race-comp\nversion: 1\n";
+    let (st, created) = send_req(
+        port,
+        "PUT",
+        "/api/af/compositions/race-comp",
+        Some(&json!({ "project": pid, "yaml": yaml_v1, "expectedSha256": Value::Null })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let sha_v1 = created["sha256"].as_str().expect("sha_v1").to_string();
+
+    let slow_body = json!({
+        "project": pid,
+        "yaml": "id: race-comp\nversion: 1\nsummary: SLOW_CHECK\n",
+        "expectedSha256": sha_v1,
+    });
+    let slow_put = tokio::spawn(async move {
+        send_req(
+            port,
+            "PUT",
+            "/api/af/compositions/race-comp",
+            Some(&slow_body),
+        )
+        .await
+    });
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !started_path.exists() {
+        assert!(
+            !slow_put.is_finished(),
+            "slow PUT exited before reaching af validation"
+        );
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for slow PUT validation"
+        );
+        tokio::task::yield_now().await;
+    }
+
+    let yaml_v2 = "id: race-comp\nversion: 1\nkind: graph\n";
+    let (st, fast_put) = send_req(
+        port,
+        "PUT",
+        "/api/af/compositions/race-comp",
+        Some(&json!({ "project": pid, "yaml": yaml_v2, "expectedSha256": sha_v1 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let sha_v2 = fast_put["sha256"].as_str().expect("sha_v2").to_string();
+    assert_ne!(sha_v2, sha_v1);
+
+    let (st, stale_delete) = send_req(
+        port,
+        "DELETE",
+        &format!("/api/af/compositions/race-comp?project={pid}&expectedSha256={sha_v1}"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(stale_delete["error"]["code"], "composition_conflict");
+    assert_eq!(stale_delete["currentSha256"], sha_v2);
+
+    tokio::fs::write(&release_fifo, "go\n")
+        .await
+        .expect("release slow PUT");
+    let (st, slow_resp) = slow_put.await.expect("join slow PUT");
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(slow_resp["error"]["code"], "composition_conflict");
+    assert_eq!(slow_resp["currentSha256"], sha_v2);
+
+    let disk_yaml = fs::read_to_string(
+        repo_dir
+            .join(".agent-flow")
+            .join("compositions")
+            .join("race-comp.yaml"),
+    )
+    .expect("read composition after conflict");
+    assert_eq!(disk_yaml, yaml_v2);
+
+    let (st, matched_delete) = send_req(
+        port,
+        "DELETE",
+        &format!("/api/af/compositions/race-comp?project={pid}&expectedSha256={sha_v2}"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(matched_delete["deleted"], true);
+    assert!(
+        !repo_dir
+            .join(".agent-flow")
+            .join("compositions")
+            .join("race-comp.yaml")
+            .exists()
+    );
+
+    server.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}

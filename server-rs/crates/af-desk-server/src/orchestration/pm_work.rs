@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use af_desk_db::{
@@ -53,6 +53,7 @@ pub(crate) struct WorkTasks {
     finished: Mutex<HashMap<String, RunFacts>>,
     published: Mutex<HashMap<String, String>>,
     running: Mutex<JoinSet<()>>,
+    pause_locks: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
 }
 
 pub(crate) fn holds_work_tasks(session: &SessionRecord) -> bool {
@@ -62,6 +63,32 @@ pub(crate) fn holds_work_tasks(session: &SessionRecord) -> bool {
 impl WorkTasks {
     pub(crate) fn nudge(&self) {
         self.wake.notify_one();
+    }
+
+    pub(crate) fn pause_lock(&self, task_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut guard = self
+            .pause_locks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard.retain(|_, weak| weak.strong_count() > 0);
+        if let Some(existing) = guard.get(task_id).and_then(Weak::upgrade) {
+            return existing;
+        }
+        let created = Arc::new(tokio::sync::Mutex::new(()));
+        guard.insert(task_id.to_string(), Arc::downgrade(&created));
+        created
+    }
+
+    pub(crate) fn is_run_done(&self, task_id: &str) -> bool {
+        self.finished
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(task_id)
+            .is_some_and(|facts| facts.status == RunStatus::Done)
+    }
+
+    pub(crate) async fn invalidate_board(&self, project_id: &str) {
+        self.boards.lock().await.remove(project_id);
     }
 
     fn track(&self, job: impl Future<Output = ()> + Send + 'static) {
@@ -266,7 +293,7 @@ impl WorkSupervisor {
         )
     }
 
-    async fn advance(&self) -> bool {
+    pub(crate) async fn advance(&self) -> bool {
         if !self.enabled() {
             return false;
         }
@@ -297,12 +324,16 @@ impl WorkSupervisor {
             return false;
         };
         let mut moved = false;
-        if !host_hold && !snapshot.estop {
+        if !host_hold {
             for task in &snapshot.tasks {
                 if self.is_stopping() {
                     break;
                 }
-                moved |= self.advance_task(task, &snapshot).await;
+                if snapshot.estop {
+                    moved |= self.reconcile_paused_check_run(task, &snapshot).await;
+                } else {
+                    moved |= self.advance_task(task, &snapshot).await;
+                }
             }
         }
         let busy = snapshot
@@ -346,9 +377,61 @@ impl WorkSupervisor {
             .publish_frame(updated_frame(snapshot, revision, now));
     }
 
-    async fn advance_task(&self, task: &PmWorkTask, snapshot: &WorkSnapshot) -> bool {
-        if !task.plan_approved || task.is_accepted() || task.pause().is_some() {
+    async fn reconcile_paused_check_run(&self, task: &PmWorkTask, snapshot: &WorkSnapshot) -> bool {
+        if task.runs_in_session()
+            || task.slice.state != SliceState::Submitted
+            || task.slice.af_run_id.is_none()
+            || !task.is_paused_by_user()
+            || snapshot.is_done(task)
+            || snapshot.is_over(task)
+        {
             return false;
+        }
+        let board_live = snapshot
+            .runs
+            .get(&task.slice.slice_id)
+            .is_some_and(|run| run.board_paused == Some(false));
+        if !board_live {
+            return false;
+        }
+        let task_lock = self.state.work_tasks().pause_lock(&task.slice.slice_id);
+        let Ok(_guard) = task_lock.try_lock() else {
+            return false;
+        };
+        let task_id = task.slice.slice_id.clone();
+        let Ok(Some(current)) = run_db(&self.db, move |db| db.get_pm_work_task(&task_id)).await
+        else {
+            return false;
+        };
+        if current.runs_in_session()
+            || current.slice.state != SliceState::Submitted
+            || current.slice.af_run_id.is_none()
+            || !current.is_paused_by_user()
+            || self.state.work_tasks().is_run_done(&current.slice.slice_id)
+        {
+            return false;
+        }
+        let paused = crate::routes_batch3::work_tasks::change_run_pause(
+            &self.db,
+            &self.data_dir,
+            &current,
+            true,
+        )
+        .await
+        .is_ok();
+        self.state
+            .work_tasks()
+            .invalidate_board(&current.slice.project_id)
+            .await;
+        paused
+    }
+
+    async fn advance_task(&self, task: &PmWorkTask, snapshot: &WorkSnapshot) -> bool {
+        if !task.plan_approved || task.is_accepted() {
+            return false;
+        }
+        if task.pause().is_some() {
+            return self.reconcile_paused_check_run(task, snapshot).await;
         }
         if task
             .request

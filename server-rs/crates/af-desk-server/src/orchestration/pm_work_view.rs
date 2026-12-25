@@ -39,6 +39,7 @@ impl RunStatus {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RunFacts {
     pub status: RunStatus,
+    pub board_paused: Option<bool>,
     pub run_id: Option<String>,
     pub changed_files: Option<usize>,
     pub activity: Option<String>,
@@ -187,7 +188,7 @@ impl WorkSnapshot {
         ) && !self.is_over(task)
     }
 
-    fn is_over(&self, task: &PmWorkTask) -> bool {
+    pub(crate) fn is_over(&self, task: &PmWorkTask) -> bool {
         self.over_reason(task).is_some()
     }
 
@@ -238,7 +239,14 @@ impl WorkSnapshot {
         if self.estop || (waits_for_host && !task.has_active_turn() && !self.holds_epoch(task)) {
             return Some(Standing::new(WorkStatus::Paused, "estop"));
         }
-        pause.map(|reason| Standing::new(WorkStatus::Paused, reason))
+        if let Some(reason) = pause {
+            return Some(Standing::new(WorkStatus::Paused, reason));
+        }
+        (!task.runs_in_session()
+            && self
+                .run(task)
+                .is_some_and(|run| run.board_paused == Some(true)))
+        .then(|| Standing::new(WorkStatus::Paused, PAUSED_BY_USER))
     }
 
     fn queued(&self, task: &PmWorkTask) -> Standing {
