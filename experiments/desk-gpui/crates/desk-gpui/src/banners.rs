@@ -1004,7 +1004,7 @@ fn contains_korean(text: &str) -> bool {
 }
 
 fn is_local_server_startup_diagnostic(lower: &str) -> bool {
-    lower.contains("local desk server") || lower.contains("af-desk-server binary")
+    lower.contains("local nara server") || lower.contains("af-desk-server binary")
 }
 
 fn has_raw_tech_marker(lower: &str) -> bool {
@@ -1104,7 +1104,7 @@ fn classify_connection_error_ko(raw: &str) -> Option<&'static str> {
         );
     }
     if lower == "offline"
-        || lower.contains("not connected to desk server")
+        || lower.contains("not connected to nara server")
         || lower.contains("not connected")
     {
         return Some("Nara 서버에 연결되지 않았습니다. 서버를 실행한 뒤 다시 연결해 주세요.");
