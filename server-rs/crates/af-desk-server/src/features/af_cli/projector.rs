@@ -23,6 +23,13 @@ use crate::publish_credential::PublishCredentialHandle;
 
 pub const DEFAULT_PROJECTION_POLL_INTERVAL: Duration = Duration::from_secs(10);
 const DEFAULT_BOARD_TIMEOUT: Duration = Duration::from_secs(15);
+
+#[cfg(any(test, feature = "test-support"))]
+fn test_poll_interval_from_env() -> Option<Duration> {
+    let raw = std::env::var("AFDESK_TEST_PROJECTION_POLL_MS").ok()?;
+    let ms = raw.trim().parse::<u64>().ok()?;
+    Some(Duration::from_millis(ms.max(20)))
+}
 const WATCH_BACKOFF_BASE: Duration = Duration::from_secs(2);
 const WATCH_BACKOFF_MAX: Duration = Duration::from_secs(30);
 const WATCH_NO_PROGRESS_BACKOFF_BASE: Duration = Duration::from_millis(1000);
@@ -225,9 +232,14 @@ impl AfProjector {
             realtime,
             signature: None,
         });
+        #[cfg(any(test, feature = "test-support"))]
+        let poll_interval =
+            test_poll_interval_from_env().unwrap_or(DEFAULT_PROJECTION_POLL_INTERVAL);
+        #[cfg(not(any(test, feature = "test-support")))]
+        let poll_interval = DEFAULT_PROJECTION_POLL_INTERVAL;
         Arc::new(Self {
             data_dir,
-            poll_interval: DEFAULT_PROJECTION_POLL_INTERVAL,
+            poll_interval,
             publish_credential,
             shutdown_rx,
             local_stop_tx,
@@ -238,6 +250,24 @@ impl AfProjector {
             refresh_lock: Arc::new(Mutex::new(updates)),
             tasks: StdMutex::new(Vec::new()),
         })
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn new_with_realtime_and_poll_interval(
+        data_dir: PathBuf,
+        publish_credential: Option<Arc<PublishCredentialHandle>>,
+        shutdown_rx: watch::Receiver<bool>,
+        services: Option<(Arc<DeskDb>, Arc<Batch4State>)>,
+        poll_interval: Option<Duration>,
+    ) -> Arc<Self> {
+        let mut projector =
+            Self::new_with_realtime(data_dir, publish_credential, shutdown_rx, services);
+        if let Some(interval) = poll_interval
+            && let Some(inner) = Arc::get_mut(&mut projector)
+        {
+            inner.poll_interval = interval.max(Duration::from_millis(20));
+        }
+        projector
     }
 
     pub fn start(self: &Arc<Self>) {

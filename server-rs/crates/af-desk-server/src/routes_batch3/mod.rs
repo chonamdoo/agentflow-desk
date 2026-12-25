@@ -80,6 +80,10 @@ pub struct Batch3State {
     pub card_commit_locks: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
     #[cfg(any(test, feature = "test-support"))]
     pub workspace_write_lease_timeout: Mutex<Option<Duration>>,
+    #[cfg(any(test, feature = "test-support"))]
+    pub outbound_prepare_limit: Mutex<Option<Duration>>,
+    #[cfg(any(test, feature = "test-support"))]
+    pub outbound_container_check_pause: Mutex<Option<Duration>>,
     pub model_discovery: Mutex<Option<Arc<crate::model_discovery::ModelDiscoveryCache>>>,
     pub factory_supervisor: Mutex<Option<Arc<crate::factory::loop_task::FactorySupervisor>>>,
     pub oauth_sessions:
@@ -150,6 +154,10 @@ impl Batch3State {
             card_commit_locks: Default::default(),
             #[cfg(any(test, feature = "test-support"))]
             workspace_write_lease_timeout: Default::default(),
+            #[cfg(any(test, feature = "test-support"))]
+            outbound_prepare_limit: Default::default(),
+            #[cfg(any(test, feature = "test-support"))]
+            outbound_container_check_pause: Default::default(),
             model_discovery: Default::default(),
             factory_supervisor: Default::default(),
             oauth_sessions: Default::default(),
@@ -426,6 +434,22 @@ impl Batch3State {
         if let Ok(mut guard) = self.workspace_write_lease_timeout.lock() {
             *guard = timeout;
         }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn outbound_prepare_limit(&self) -> Option<Duration> {
+        self.outbound_prepare_limit
+            .lock()
+            .ok()
+            .and_then(|guard| *guard)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn outbound_container_check_pause(&self) -> Option<Duration> {
+        self.outbound_container_check_pause
+            .lock()
+            .ok()
+            .and_then(|guard| *guard)
     }
 
     /// Returns the active progress heartbeat interval, falling back to the 5-second default.

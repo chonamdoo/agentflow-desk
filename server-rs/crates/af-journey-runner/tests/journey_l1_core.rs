@@ -214,29 +214,30 @@ async fn ws_drain_blocks_stale_events_and_db_assert_expands_saved_vars() {
         ]
     });
     let ok_spec = parse_and_validate_journey(&doc.to_string()).expect("ok spec");
-    assert_eq!(
-        run_journey_t0(&ok_spec, &paths)
-            .await
-            .expect("dbAssert")
-            .steps_executed,
-        2
-    );
     doc["steps"].as_array_mut().expect("steps").push(json!({
         "id": "s3", "tier": "T0", "actor": "clientB", "intent": "stale settings.updated must not match",
         "api": { "method": "GET", "path": "/api/health", "expectStatus": 200 },
         "wsAssert": [{ "client": "clientB", "eventType": "settings.updated", "withinMs": 250 }]
     }));
     let stale_spec = parse_and_validate_journey(&doc.to_string()).expect("stale spec");
-    let err = run_journey_t0(&stale_spec, &paths)
-        .await
-        .expect_err("stale WS drained");
+    let (ok_res, stale_res) = tokio::join!(
+        run_journey_t0(&ok_spec, &paths),
+        run_journey_t0(&stale_spec, &paths),
+    );
+    assert_eq!(
+        ok_res.expect("dbAssert").steps_executed,
+        2,
+        "ok_spec steps_executed"
+    );
+    let err = stale_res.expect_err("stale WS drained");
     assert!(
         err.contains("ws 'clientB'") && err.contains("settings.updated"),
-        "{err}"
+        "stale_spec: {err}"
     );
 }
 
 async fn verify_serve_for_l2_teardown(use_sigterm: bool) {
+    let mode = if use_sigterm { "sigterm" } else { "stdin-eof" };
     let p = ensure_paths();
     let (srv, mig) = (
         p.server_bin.display().to_string(),
@@ -250,7 +251,7 @@ async fn verify_serve_for_l2_teardown(use_sigterm: bool) {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .expect("sp");
+        .unwrap_or_else(|e| panic!("{mode}: spawn runner: {e}"));
     let (mut stdin, mut stdout) = (
         c.stdin.take().expect("in"),
         BufReader::new(c.stdout.take().expect("out")),
@@ -258,10 +259,10 @@ async fn verify_serve_for_l2_teardown(use_sigterm: bool) {
     let mut line = String::new();
     timeout(Duration::from_secs(30), stdout.read_line(&mut line))
         .await
-        .expect("to")
-        .expect("rd");
+        .unwrap_or_else(|e| panic!("{mode}: ready timeout: {e}"))
+        .unwrap_or_else(|e| panic!("{mode}: read ready: {e}"));
     let ready: Value = serde_json::from_str(line.trim()).expect("ready");
-    assert_eq!(ready["ready"], true);
+    assert_eq!(ready["ready"], true, "{mode}: ready flag");
     let url = ready["serverUrl"].as_str().expect("url");
     validate_loopback_url(url).expect("loopback");
     chk_st(M::GET, &format!("{url}/api/health"), None, None, S::OK).await;
@@ -278,22 +279,27 @@ async fn verify_serve_for_l2_teardown(use_sigterm: bool) {
             .args(["-TERM", &pid])
             .status()
             .expect("k");
-        assert!(st.success());
+        assert!(st.success(), "{mode}: kill -TERM failed");
     } else {
         stdin.shutdown().await.expect("eof");
         drop(stdin);
     }
     let w = timeout(Duration::from_secs(10), c.wait())
         .await
-        .expect("wt")
-        .expect("w");
-    assert!(w.success() && TcpStream::connect(("127.0.0.1", port)).await.is_err());
+        .unwrap_or_else(|e| panic!("{mode}: wait timeout: {e}"))
+        .unwrap_or_else(|e| panic!("{mode}: wait error: {e}"));
+    assert!(
+        w.success() && TcpStream::connect(("127.0.0.1", port)).await.is_err(),
+        "{mode}: teardown status={w:?} port={port}"
+    );
 }
 
 #[tokio::test]
 async fn serve_for_l2_tears_down_cleanly_on_stdin_eof_and_sigterm() {
-    verify_serve_for_l2_teardown(false).await;
-    verify_serve_for_l2_teardown(true).await;
+    tokio::join!(
+        verify_serve_for_l2_teardown(false),
+        verify_serve_for_l2_teardown(true),
+    );
 }
 
 #[tokio::test]
@@ -871,10 +877,6 @@ async fn no_invocations_assert_checks_all_and_per_provider_end_to_end() {
         ]
     });
     let ok_spec = parse_and_validate_journey(&doc.to_string()).expect("ok spec");
-    let rep = run_journey_t0_classified(&ok_spec, &paths)
-        .await
-        .expect("ok run");
-    assert_eq!(rep.invocations, 1);
 
     let mut fail_claude = doc.clone();
     fail_claude["steps"]
@@ -888,20 +890,6 @@ async fn no_invocations_assert_checks_all_and_per_provider_end_to_end() {
             "fakeAssert": { "noInvocations": { "provider": "claude" } }
         }));
     let fc_spec = parse_and_validate_journey(&fail_claude.to_string()).expect("fc spec");
-    let fc_err = run_journey_t0_classified(&fc_spec, &paths)
-        .await
-        .expect_err("claude invoked");
-    assert!(
-        matches!(
-            fc_err,
-            JourneyError::Assertion {
-                is_last_step: true,
-                ref message,
-                ..
-            } if message.contains("provider 'claude'")
-        ),
-        "{fc_err:?}"
-    );
 
     doc["steps"].as_array_mut().expect("steps").push(json!({
         "id": "s3-assert-no-any",
@@ -911,20 +899,6 @@ async fn no_invocations_assert_checks_all_and_per_provider_end_to_end() {
         "fakeAssert": { "noInvocations": {} }
     }));
     let fa_spec = parse_and_validate_journey(&doc.to_string()).expect("fa spec");
-    let fa_err = run_journey_t0_classified(&fa_spec, &paths)
-        .await
-        .expect_err("any invoked");
-    assert!(
-        matches!(
-            fa_err,
-            JourneyError::Assertion {
-                is_last_step: true,
-                ref message,
-                ..
-            } if message.contains("expected 0 provider invocations")
-        ),
-        "{fa_err:?}"
-    );
 
     let mut cursor_unused = doc.clone();
     cursor_unused["steps"].as_array_mut().expect("steps").pop();
@@ -939,10 +913,6 @@ async fn no_invocations_assert_checks_all_and_per_provider_end_to_end() {
             "fakeAssert": { "noInvocations": { "provider": "cursor" } }
         }));
     let cu_spec = parse_and_validate_journey(&cursor_unused.to_string()).expect("cursor spec");
-    let cu_rep = run_journey_t0_classified(&cu_spec, &paths)
-        .await
-        .expect("cursor unused passes");
-    assert_eq!(cu_rep.invocations, 1);
 
     let mut racy_spec = ok_spec.clone();
     racy_spec.steps[1].api.as_mut().expect("api").wait_terminal = None;
@@ -951,15 +921,55 @@ async fn no_invocations_assert_checks_all_and_per_provider_end_to_end() {
         .as_mut()
         .expect("fa")
         .recording = None;
-    let racy_err = run_journey_t0_classified(&racy_spec, &paths)
-        .await
-        .expect_err("runtime guard must reject unsettled noInvocations");
+
+    let (ok_res, fc_res, fa_res, cu_res, racy_res) = tokio::join!(
+        run_journey_t0_classified(&ok_spec, &paths),
+        run_journey_t0_classified(&fc_spec, &paths),
+        run_journey_t0_classified(&fa_spec, &paths),
+        run_journey_t0_classified(&cu_spec, &paths),
+        run_journey_t0_classified(&racy_spec, &paths),
+    );
+
+    let rep = ok_res.expect("ok_spec run");
+    assert_eq!(rep.invocations, 1, "ok_spec invocations");
+
+    let fc_err = fc_res.expect_err("fc_spec: claude invoked");
+    assert!(
+        matches!(
+            fc_err,
+            JourneyError::Assertion {
+                is_last_step: true,
+                ref message,
+                ..
+            } if message.contains("provider 'claude'")
+        ),
+        "fc_spec: {fc_err:?}"
+    );
+
+    let fa_err = fa_res.expect_err("fa_spec: any invoked");
+    assert!(
+        matches!(
+            fa_err,
+            JourneyError::Assertion {
+                is_last_step: true,
+                ref message,
+                ..
+            } if message.contains("expected 0 provider invocations")
+        ),
+        "fa_spec: {fa_err:?}"
+    );
+
+    let cu_rep = cu_res.expect("cu_spec: cursor unused passes");
+    assert_eq!(cu_rep.invocations, 1, "cu_spec invocations");
+
+    let racy_err =
+        racy_res.expect_err("racy_spec: runtime guard must reject unsettled noInvocations");
     assert!(
         matches!(
             racy_err,
             JourneyError::Harness(ref m) if m.contains("requires waitTerminal")
         ),
-        "{racy_err:?}"
+        "racy_spec: {racy_err:?}"
     );
 }
 
@@ -1296,110 +1306,97 @@ fn write_distinct_exec_wrapper(dir: &Path, real_bin: &Path, name: &str) -> PathB
 }
 
 #[cfg(unix)]
-fn compile_wire_fault_server_proxy(
-    dir: &Path,
-    bin_name: &str,
-    real_server_bin: &Path,
-    pid_log: &Path,
-    flaky_counter_file: Option<&Path>,
-) -> PathBuf {
-    let src_path = dir.join(format!("{bin_name}.rs"));
-    let bin_path = dir.join(bin_name);
-    let counter_literal = match flaky_counter_file {
-        Some(p) => format!("Some({:?})", p.display().to_string()),
-        None => "None".to_owned(),
-    };
-    let src = format!(
-        r#"use std::env;
-use std::fs::{{self, OpenOptions}};
-use std::io::{{BufRead, BufReader, Read, Write}};
-use std::net::{{TcpListener, TcpStream}};
-use std::process::{{Command, Stdio}};
+fn sh_single_quote(raw: &str) -> String {
+    format!("'{}'", raw.replace('\'', "'\\''"))
+}
+
+#[cfg(unix)]
+const WIRE_FAULT_PROXY_SRC: &str = r#"use std::env;
+use std::fs::{self, OpenOptions};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::process::{Command, Stdio};
 use std::thread;
 
-const REAL_SERVER_BIN: &str = {real_server:?};
-const PID_LOG_PATH: &str = {pid_log:?};
-const FLAKY_COUNTER_PATH: Option<&str> = {counter_literal};
-
-fn extract_port(line: &str) -> Option<u16> {{
+fn extract_port(line: &str) -> Option<u16> {
     let idx = line.find("\"port\":")?;
     let rest = &line[idx + 7..];
     let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
     digits.parse::<u16>().ok()
-}}
+}
 
-fn should_inject_fault() -> bool {{
-    let Some(counter_path) = FLAKY_COUNTER_PATH else {{
+fn should_inject_fault(counter_path: Option<&str>) -> bool {
+    let Some(counter_path) = counter_path else {
         return true;
-    }};
+    };
     let prev: u64 = fs::read_to_string(counter_path)
         .ok()
         .and_then(|s| s.trim().parse().ok())
         .unwrap_or(0);
     let _ = fs::write(counter_path, (prev + 1).to_string());
     prev >= 1
-}}
+}
 
-fn read_http_message(stream: &mut TcpStream) -> Option<(Vec<u8>, usize)> {{
+fn read_http_message(stream: &mut TcpStream) -> Option<(Vec<u8>, usize)> {
     let mut buf = Vec::new();
     let mut tmp = [0u8; 4096];
-    let header_end = loop {{
+    let header_end = loop {
         let n = stream.read(&mut tmp).ok()?;
-        if n == 0 {{
+        if n == 0 {
             return None;
-        }}
+        }
         buf.extend_from_slice(&tmp[..n]);
-        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {{
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
             break pos + 4;
-        }}
-    }};
+        }
+    };
     let header_str = String::from_utf8_lossy(&buf[..header_end]);
     let content_len = header_str
         .lines()
-        .find_map(|line| {{
+        .find_map(|line| {
             let (k, v) = line.split_once(':')?;
             k.trim()
                 .eq_ignore_ascii_case("content-length")
                 .then(|| v.trim().parse::<usize>().ok())
                 .flatten()
-        }})
+        })
         .unwrap_or(0);
-    while buf.len() < header_end + content_len {{
+    while buf.len() < header_end + content_len {
         let n = stream.read(&mut tmp).ok()?;
-        if n == 0 {{
+        if n == 0 {
             break;
-        }}
+        }
         buf.extend_from_slice(&tmp[..n]);
-    }}
+    }
     Some((buf, header_end))
-}}
+}
 
-fn rewrite_host_header(req_buf: &[u8], header_end: usize, real_port: u16) -> Vec<u8> {{
+fn rewrite_host_header(req_buf: &[u8], header_end: usize, real_port: u16) -> Vec<u8> {
     let header_str = String::from_utf8_lossy(&req_buf[..header_end]);
     let mut out = String::with_capacity(header_end + 16);
-    for line in header_str.split("\r\n") {{
-        if line.is_empty() {{
+    for line in header_str.split("\r\n") {
+        if line.is_empty() {
             continue;
-        }}
+        }
         if let Some((k, _)) = line.split_once(':')
             && k.trim().eq_ignore_ascii_case("host")
-        {{
-            out.push_str(&format!("host: 127.0.0.1:{{real_port}}\r\n"));
-        }} else {{
+        {
+            out.push_str(&format!("host: 127.0.0.1:{real_port}\r\n"));
+        } else {
             out.push_str(line);
             out.push_str("\r\n");
-        }}
-    }}
+        }
+    }
     out.push_str("\r\n");
     let mut bytes = out.into_bytes();
     bytes.extend_from_slice(&req_buf[header_end..]);
     bytes
-}}
+}
 
-fn handle_client(mut client: TcpStream, real_port: u16, inject_fault: bool) {{
-    let Some((req_buf, req_header_end)) = read_http_message(&mut client) else {{
+fn handle_client(mut client: TcpStream, real_port: u16, inject_fault: bool) {
+    let Some((req_buf, req_header_end)) = read_http_message(&mut client) else {
         return;
-    }};
+    };
     let req_line = String::from_utf8_lossy(&req_buf[..req_header_end])
         .lines()
         .next()
@@ -1407,82 +1404,88 @@ fn handle_client(mut client: TcpStream, real_port: u16, inject_fault: bool) {{
         .to_owned();
     let is_patch_settings = req_line.starts_with("PATCH /api/settings ");
     let forwarded = rewrite_host_header(&req_buf, req_header_end, real_port);
-    let Ok(mut upstream) = TcpStream::connect(("127.0.0.1", real_port)) else {{
+    let Ok(mut upstream) = TcpStream::connect(("127.0.0.1", real_port)) else {
         return;
-    }};
-    if upstream.write_all(&forwarded).is_err() || upstream.flush().is_err() {{
+    };
+    if upstream.write_all(&forwarded).is_err() || upstream.flush().is_err() {
         return;
-    }}
-    let Some((resp_buf, resp_header_end)) = read_http_message(&mut upstream) else {{
+    }
+    let Some((resp_buf, resp_header_end)) = read_http_message(&mut upstream) else {
         return;
-    }};
+    };
     let status_line = String::from_utf8_lossy(&resp_buf[..resp_header_end])
         .lines()
         .next()
         .unwrap_or("")
         .to_owned();
-    if inject_fault && is_patch_settings && status_line.contains(" 403 ") {{
-        let fake = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{{\"ok\":true}}";
+    if inject_fault && is_patch_settings && status_line.contains(" 403 ") {
+        let fake = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}";
         let _ = client.write_all(fake);
         let _ = client.flush();
         return;
-    }}
+    }
     let _ = client.write_all(&resp_buf);
     let _ = client.flush();
-}}
+}
 
-fn main() {{
-    let inject_fault = should_inject_fault();
-    let args: Vec<String> = env::args().skip(1).collect();
-    let mut child = Command::new(REAL_SERVER_BIN)
+fn main() {
+    let mut raw_args = env::args().skip(1);
+    let real_server_bin = raw_args.next().expect("real server bin");
+    let pid_log_path = raw_args.next().expect("pid log path");
+    let flaky_arg = raw_args.next().expect("flaky counter arg");
+    let flaky_counter_path = (flaky_arg != "-").then_some(flaky_arg.as_str());
+    let args: Vec<String> = raw_args.collect();
+    let inject_fault = should_inject_fault(flaky_counter_path);
+    let mut child = Command::new(&real_server_bin)
         .args(&args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .spawn()
         .expect("spawn real server");
-    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(PID_LOG_PATH) {{
-        let _ = writeln!(f, "{{}}", child.id());
-    }}
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&pid_log_path) {
+        let _ = writeln!(f, "{}", child.id());
+    }
     let stdout = child.stdout.take().expect("child stdout");
     let mut rdr = BufReader::new(stdout);
     let mut line = String::new();
-    let real_port = loop {{
+    let real_port = loop {
         line.clear();
         let n = rdr.read_line(&mut line).expect("read child stdout");
-        if n == 0 {{
+        if n == 0 {
             std::process::exit(1);
-        }}
+        }
         if line.contains("\"ready\":true")
             && let Some(p) = extract_port(&line)
-        {{
+        {
             break p;
-        }}
-    }};
-    thread::spawn(move || {{
+        }
+    };
+    thread::spawn(move || {
         let mut sink = String::new();
-        while rdr.read_line(&mut sink).unwrap_or(0) > 0 {{
+        while rdr.read_line(&mut sink).unwrap_or(0) > 0 {
             sink.clear();
-        }}
-    }});
+        }
+    });
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind proxy");
     let proxy_port = listener.local_addr().expect("proxy addr").port();
     println!(
-        "{{{{ \"ready\":true,\"port\":{{proxy_port}},\"url\":\"http:\x2f\x2f127.0.0.1:{{proxy_port}}\" }}}}"
+        "{{ \"ready\":true,\"port\":{proxy_port},\"url\":\"http:\x2f\x2f127.0.0.1:{proxy_port}\" }}"
     );
     let _ = std::io::stdout().flush();
-    for conn in listener.incoming().flatten() {{
+    for conn in listener.incoming().flatten() {
         thread::spawn(move || handle_client(conn, real_port, inject_fault));
-    }}
+    }
     let _ = child.kill();
     let _ = child.wait();
-}}
-"#,
-        real_server = real_server_bin.display().to_string(),
-        pid_log = pid_log.display().to_string(),
-        counter_literal = counter_literal,
-    );
-    fs::write(&src_path, src).expect("write proxy source");
+}
+"#;
+
+#[cfg(unix)]
+fn compile_wire_fault_proxy_core(dir: &Path, bin_name: &str) -> PathBuf {
+    let src_path = dir.join(format!("{bin_name}.rs"));
+    let bin_path = dir.join(bin_name);
+    fs::write(&src_path, WIRE_FAULT_PROXY_SRC).expect("write proxy source");
     let status = Command::new("rustc")
         .args(["--edition=2024", "-C", "opt-level=0"])
         .arg(&src_path)
@@ -1492,6 +1495,53 @@ fn main() {{
         .expect("compile wire-fault server proxy");
     assert!(status.success(), "rustc failed compiling {bin_name}");
     bin_path
+}
+
+#[cfg(unix)]
+fn write_wire_fault_proxy_wrapper(
+    dir: &Path,
+    name: &str,
+    proxy_core: &Path,
+    real_server_bin: &Path,
+    pid_log: &Path,
+    flaky_counter_file: Option<&Path>,
+) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+
+    let counter_arg = match flaky_counter_file {
+        Some(p) => p.display().to_string(),
+        None => "-".to_owned(),
+    };
+    let wrapper = dir.join(name);
+    let script = format!(
+        "#!/bin/sh\nexec {} {} {} {} \"$@\"\n",
+        sh_single_quote(&proxy_core.display().to_string()),
+        sh_single_quote(&real_server_bin.display().to_string()),
+        sh_single_quote(&pid_log.display().to_string()),
+        sh_single_quote(&counter_arg),
+    );
+    fs::write(&wrapper, script).expect("write proxy wrapper");
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).expect("chmod proxy wrapper");
+    wrapper
+}
+
+#[cfg(unix)]
+fn compile_wire_fault_server_proxy(
+    dir: &Path,
+    bin_name: &str,
+    real_server_bin: &Path,
+    pid_log: &Path,
+    flaky_counter_file: Option<&Path>,
+) -> PathBuf {
+    let proxy_core = compile_wire_fault_proxy_core(dir, &format!("{bin_name}-core"));
+    write_wire_fault_proxy_wrapper(
+        dir,
+        bin_name,
+        &proxy_core,
+        real_server_bin,
+        pid_log,
+        flaky_counter_file,
+    )
 }
 
 #[cfg(unix)]
@@ -2904,21 +2954,78 @@ document.querySelector('[data-testid="settings-save-btn"]').addEventListener("cl
     fs::write(broken_dir.join("index.html"), broken_html).expect("broken html");
     fs::write(wrong_id_dir.join("index.html"), wrong_id_html).expect("wrong id html");
 
-    let (cached, bundle_bytes) =
-        record_live_browser_settings_bundle(&working_dir, "concise", &build, true, &paths)
+    let record_fut =
+        record_live_browser_settings_bundle(&working_dir, "concise", &build, true, &paths);
+    let ctl_fut = async {
+        let mut ctl_cfg = SandboxLaunchConfig::minimal(
+            "c50-obs-err",
+            &paths,
+            BTreeMap::<String, FakeProviderSpec>::new(),
+        );
+        ctl_cfg.class_b_off = true;
+        let ctl = OutOfProcessSandbox::start(ctl_cfg)
             .await
-            .expect("record live browser bundle");
+            .expect("start ctl");
+        let mut dead_driver = LiveSurfaceDriver::new(
+            Some(&ctl.base_url),
+            Some("nonexistent-session-id"),
+            Some(SANDBOX_TOKEN.into()),
+        );
+        let obs_err = observe_live_elements(&mut dead_driver)
+            .await
+            .expect_err("observe on missing browser session must fail as LIVE_UI_OBSERVE_ERROR");
+        assert!(obs_err.contains("LIVE_UI_OBSERVE_ERROR"), "{obs_err}");
+        let (health_st, _) = ctl
+            .request(Method::GET, "/api/health", None)
+            .await
+            .expect("health");
+        assert_eq!(health_st, StatusCode::OK);
+        ctl.shutdown().await;
+    };
+    let (record_res, ()) = tokio::join!(record_fut, ctl_fut);
+    let (cached, bundle_bytes) = record_res.expect("record live browser bundle");
 
-    let pass = verify_live_browser_replay_server_effect_and_restart(
-        &working_dir,
-        &cached,
-        &bundle_bytes,
-        "concise",
-        &build,
-        true,
-        &paths,
-    )
-    .await;
+    let mut other_build = build.clone();
+    other_build.run_metadata.commit_sha = other_build_sha(&build.run_metadata.commit_sha);
+
+    let (pass, broken, wrong_el, stale_build) = tokio::join!(
+        verify_live_browser_replay_server_effect_and_restart(
+            &working_dir,
+            &cached,
+            &bundle_bytes,
+            "concise",
+            &build,
+            true,
+            &paths,
+        ),
+        verify_live_browser_replay_server_effect_and_restart(
+            &broken_dir,
+            &cached,
+            &bundle_bytes,
+            "concise",
+            &build,
+            true,
+            &paths,
+        ),
+        verify_live_browser_replay_server_effect_and_restart(
+            &wrong_id_dir,
+            &cached,
+            &bundle_bytes,
+            "concise",
+            &build,
+            true,
+            &paths,
+        ),
+        verify_live_browser_replay_server_effect_and_restart(
+            &working_dir,
+            &cached,
+            &bundle_bytes,
+            "concise",
+            &other_build,
+            true,
+            &paths,
+        ),
+    );
     assert!(
         matches!(
             pass,
@@ -2930,17 +3037,6 @@ document.querySelector('[data-testid="settings-save-btn"]').addEventListener("cl
         ),
         "working live browser Save button must persist across real af-desk-server restart: {pass:?}"
     );
-
-    let broken = verify_live_browser_replay_server_effect_and_restart(
-        &broken_dir,
-        &cached,
-        &bundle_bytes,
-        "concise",
-        &build,
-        true,
-        &paths,
-    )
-    .await;
     let RunOutcome::Mismatch(ref broken_mismatch) = broken else {
         panic!("broken Save button must fail: {broken:?}");
     };
@@ -2963,17 +3059,6 @@ document.querySelector('[data-testid="settings-save-btn"]').addEventListener("cl
         !broken_json.contains(private_dom_body),
         "private DOM text/label/placeholder leaked into MismatchReport: {broken_json}"
     );
-
-    let wrong_el = verify_live_browser_replay_server_effect_and_restart(
-        &wrong_id_dir,
-        &cached,
-        &bundle_bytes,
-        "concise",
-        &build,
-        true,
-        &paths,
-    )
-    .await;
     assert!(
         matches!(
             wrong_el,
@@ -2981,19 +3066,6 @@ document.querySelector('[data-testid="settings-save-btn"]').addEventListener("cl
         ),
         "live driver must reject wrong data-testid sharing same aria-label: {wrong_el:?}"
     );
-
-    let mut other_build = build.clone();
-    other_build.run_metadata.commit_sha = other_build_sha(&build.run_metadata.commit_sha);
-    let stale_build = verify_live_browser_replay_server_effect_and_restart(
-        &working_dir,
-        &cached,
-        &bundle_bytes,
-        "concise",
-        &other_build,
-        true,
-        &paths,
-    )
-    .await;
     assert!(
         matches!(
             stale_build,
@@ -3001,31 +3073,6 @@ document.querySelector('[data-testid="settings-save-btn"]').addEventListener("cl
         ),
         "live browser replay must reject cache from another build: {stale_build:?}"
     );
-
-    let mut ctl_cfg = SandboxLaunchConfig::minimal(
-        "c50-obs-err",
-        &paths,
-        BTreeMap::<String, FakeProviderSpec>::new(),
-    );
-    ctl_cfg.class_b_off = true;
-    let ctl = OutOfProcessSandbox::start(ctl_cfg)
-        .await
-        .expect("start ctl");
-    let mut dead_driver = LiveSurfaceDriver::new(
-        Some(&ctl.base_url),
-        Some("nonexistent-session-id"),
-        Some(SANDBOX_TOKEN.into()),
-    );
-    let obs_err = observe_live_elements(&mut dead_driver)
-        .await
-        .expect_err("observe on missing browser session must fail as LIVE_UI_OBSERVE_ERROR");
-    assert!(obs_err.contains("LIVE_UI_OBSERVE_ERROR"), "{obs_err}");
-    let (health_st, _) = ctl
-        .request(Method::GET, "/api/health", None)
-        .await
-        .expect("health");
-    assert_eq!(health_st, StatusCode::OK);
-    ctl.shutdown().await;
 
     let _ = fs::remove_dir_all(&dir);
 }

@@ -735,6 +735,10 @@ impl ServerState {
         }
         let batch2_state = Arc::new(batch2_inner);
         let batch4_state = Arc::new(Batch4State::default());
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(interval) = test_hooks.delegation_poll_interval {
+            batch4_state.set_delegation_poll_interval(Some(interval));
+        }
         let _ = batch2_state
             .personal
             .realtime
@@ -1163,12 +1167,22 @@ impl ServerState {
             && config.host_mode == HostMode::Normal
             && let (Some(dir), Some(db)) = (&data_dir, &db)
         {
-            Some(AfProjector::new_with_realtime(
+            #[cfg(any(test, feature = "test-support"))]
+            let projector = AfProjector::new_with_realtime_and_poll_interval(
                 dir.clone(),
                 publish_credential.clone(),
                 shutdown_tx.subscribe(),
                 Some((Arc::clone(db), Arc::clone(&batch4_state))),
-            ))
+                test_hooks.projection_poll_interval,
+            );
+            #[cfg(not(any(test, feature = "test-support")))]
+            let projector = AfProjector::new_with_realtime(
+                dir.clone(),
+                publish_credential.clone(),
+                shutdown_tx.subscribe(),
+                Some((Arc::clone(db), Arc::clone(&batch4_state))),
+            );
+            Some(projector)
         } else {
             None
         };
@@ -1939,6 +1953,52 @@ impl RunningServer {
         self.state.batch4_state.set_ws_reconcile_interval(interval);
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_test_delegation_poll_interval(&self, interval: Option<Duration>) {
+        self.state
+            .batch4_state
+            .set_delegation_poll_interval(interval);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_test_pm_work_busy_interval(&self, interval: Option<Duration>) {
+        if let Ok(mut guard) = self.state.batch3_state.session.pm_work_busy_interval.lock() {
+            *guard = interval;
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_test_outbound_delivery_timings(
+        &self,
+        prepare_limit: Option<Duration>,
+        container_check_pause: Option<Duration>,
+    ) {
+        if let Ok(mut guard) = self.state.batch3_state.outbound_prepare_limit.lock() {
+            *guard = prepare_limit;
+        }
+        if let Ok(mut guard) = self
+            .state
+            .batch3_state
+            .outbound_container_check_pause
+            .lock()
+        {
+            *guard = container_check_pause;
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_test_running_output_interval(&self, interval: Option<Duration>) {
+        if let Ok(mut guard) = self
+            .state
+            .batch3_state
+            .session
+            .running_output_interval
+            .lock()
+        {
+            *guard = interval;
+        }
+    }
+
     pub fn publish_frame(&self, frame: serde_json::Value) {
         self.state.batch4_state.publish_frame(frame);
     }
@@ -2350,6 +2410,51 @@ pub async fn spawn_server_with_personal_release_manifest(
             disable_af_projector: true,
             test_hooks: FromConfigTestHooks {
                 personal_release_manifest: Some(manifest_json),
+                ..FromConfigTestHooks::default()
+            },
+            ..SpawnServerExtras::default()
+        },
+    )
+    .await
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub async fn spawn_server_with_attach_and_projection_poll(
+    config: Config,
+    resume_handler: Option<ResumeHandler>,
+    af_attach_config: Option<AfAttachConfig>,
+    projection_poll_interval: Duration,
+) -> Result<RunningServer, Box<dyn std::error::Error + Send + Sync>> {
+    spawn_server_inner(
+        config,
+        resume_handler,
+        default_trust_anchors(),
+        SpawnServerExtras {
+            af_attach_config,
+            test_hooks: FromConfigTestHooks {
+                projection_poll_interval: Some(projection_poll_interval),
+                ..FromConfigTestHooks::default()
+            },
+            ..SpawnServerExtras::default()
+        },
+    )
+    .await
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub async fn spawn_server_with_delegation_poll_interval(
+    config: Config,
+    resume_handler: Option<ResumeHandler>,
+    delegation_poll_interval: Duration,
+) -> Result<RunningServer, Box<dyn std::error::Error + Send + Sync>> {
+    spawn_server_inner(
+        config,
+        resume_handler,
+        default_trust_anchors(),
+        SpawnServerExtras {
+            test_hooks: FromConfigTestHooks {
+                delegation_poll_interval: Some(delegation_poll_interval),
+                ..FromConfigTestHooks::default()
             },
             ..SpawnServerExtras::default()
         },
@@ -2361,6 +2466,10 @@ pub async fn spawn_server_with_personal_release_manifest(
 struct FromConfigTestHooks {
     #[cfg(any(test, feature = "test-support"))]
     personal_release_manifest: Option<String>,
+    #[cfg(any(test, feature = "test-support"))]
+    delegation_poll_interval: Option<Duration>,
+    #[cfg(any(test, feature = "test-support"))]
+    projection_poll_interval: Option<Duration>,
 }
 
 #[derive(Default)]

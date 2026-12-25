@@ -41,6 +41,13 @@ pub use crate::session_extensions::{
 const FLEET_POLL_TICK: Duration = Duration::from_secs(1);
 const EXCEPTION_SUMMARY_MAX_BYTES: usize = 120;
 
+#[cfg(any(test, feature = "test-support"))]
+fn test_fleet_poll_tick_from_env() -> Option<Duration> {
+    let raw = std::env::var("AFDESK_TEST_FLEET_POLL_TICK_MS").ok()?;
+    let ms = raw.trim().parse::<u64>().ok()?;
+    Some(Duration::from_millis(ms.max(20)))
+}
+
 /// Outcome of a PM slice admission check.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AdmissionVerdict {
@@ -458,7 +465,11 @@ pub fn spawn_fleet_poll_loop<P>(
     let fetcher = AfBoardFetcher::new(Arc::clone(&db), home_dir, timeout);
     tokio::spawn(async move {
         let mut detector = TransitionDetector::default();
-        let mut ticker = tokio::time::interval(FLEET_POLL_TICK);
+        #[cfg(any(test, feature = "test-support"))]
+        let tick_interval = test_fleet_poll_tick_from_env().unwrap_or(FLEET_POLL_TICK);
+        #[cfg(not(any(test, feature = "test-support")))]
+        let tick_interval = FLEET_POLL_TICK;
+        let mut ticker = tokio::time::interval(tick_interval);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {

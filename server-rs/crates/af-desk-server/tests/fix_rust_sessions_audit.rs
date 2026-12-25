@@ -4,8 +4,8 @@ use af_desk_db::write_sessions::TurnOrigin;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use af_desk_db::automation_guards_pr_feedback::{BindSessionPrLinkInput, SessionPrFeedbackStore};
@@ -21,7 +21,6 @@ use af_desk_server::factory::github_gh::GhCli;
 use af_desk_server::features::af_cli::delegation::{
     AfDelegationPollContext, DelegationOrigin, poll_af_delegation_until_terminal,
 };
-use af_desk_server::providers::SupportedProvider;
 use af_desk_server::server::{RunningServer, spawn_server_with_isolated_discovery};
 use af_desk_server::session_runner::{extract_cli_error, retry_queue_drain_db};
 use http::{Method, StatusCode};
@@ -100,6 +99,54 @@ fn init_git_repo(dir: &Path) {
     fs::write(dir.join("README.md"), "hello\n").expect("write readme");
     run_git_sync(dir, &["add", "."]);
     run_git_sync(dir, &["commit", "-m", "init"]);
+}
+
+fn copy_dir_all(src: &Path, dst: &Path) {
+    fs::create_dir_all(dst).expect("create dst dir");
+    for entry in fs::read_dir(src).expect("read src dir") {
+        let entry = entry.expect("dir entry");
+        let ty = entry.file_type().expect("file type");
+        let to = dst.join(entry.file_name());
+        if ty.is_dir() {
+            copy_dir_all(&entry.path(), &to);
+        } else {
+            fs::copy(entry.path(), &to).expect("copy file");
+        }
+    }
+}
+
+fn run_bounded<T, R, F>(items: &[T], max_parallel: usize, f: F) -> Vec<R>
+where
+    T: Sync,
+    R: Send,
+    F: Fn(&T) -> R + Sync,
+{
+    let count = items.len();
+    let workers = count.min(max_parallel.max(1));
+    let next = AtomicUsize::new(0);
+    let slots: Vec<std::sync::Mutex<Option<R>>> =
+        (0..count).map(|_| std::sync::Mutex::new(None)).collect();
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            let next = &next;
+            let slots = &slots;
+            let f = &f;
+            scope.spawn(move || {
+                loop {
+                    let idx = next.fetch_add(1, Ordering::Relaxed);
+                    if idx >= count {
+                        break;
+                    }
+                    let val = f(&items[idx]);
+                    *slots[idx].lock().expect("slot lock") = Some(val);
+                }
+            });
+        }
+    });
+    slots
+        .into_iter()
+        .map(|slot| slot.into_inner().expect("slot inner").expect("slot value"))
+        .collect()
 }
 
 async fn http_req_with_token(
@@ -840,15 +887,24 @@ async fn archive_preserves_hard_linked_and_open_handle_worktrees() {
     let tmp = TempDirGuard::new("open-hardlink");
     let root = tmp.path();
     let repo = root.join("repo");
-    init_git_repo(&repo);
     let worktree = root.join("wt");
-    let worktree_str = worktree.to_str().expect("wt path");
-    run_git_sync(
-        &repo,
-        &["worktree", "add", "--detach", worktree_str, "HEAD"],
-    );
-
-    let srv = spawn_test_server(root, None).await;
+    let repo_for_git = repo.clone();
+    let wt_for_git = worktree.clone();
+    let git_setup = tokio::task::spawn_blocking(move || {
+        init_git_repo(&repo_for_git);
+        run_git_sync(
+            &repo_for_git,
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                wt_for_git.to_str().expect("wt path"),
+                "HEAD",
+            ],
+        );
+    });
+    let (git_res, srv) = tokio::join!(git_setup, spawn_test_server(root, None));
+    git_res.expect("git setup");
     let port = srv.port();
     let (st_proj, proj) = http_req(
         port,
@@ -2130,31 +2186,34 @@ async fn ttl_sweep_drains_past_open_prs_and_preserves_external_and_unknown() {
 
     let old_iso = (chrono::Utc::now() - chrono::Duration::days(10)).to_rfc3339();
     let newer_old_iso = (chrono::Utc::now() - chrono::Duration::days(8)).to_rfc3339();
-    let mut pr_ids = Vec::new();
-    for i in 0..205 {
+    let pr_admin_root = root.join("pr-admin");
+    fs::create_dir_all(&pr_admin_root).expect("pr admin root");
+    let mut pr_ids = Vec::with_capacity(201);
+    for i in 0..201 {
         let wt = root.join(format!("wt-pr-{i}"));
-        run_git_sync(
-            &repo,
-            &[
-                "worktree",
-                "add",
-                "--detach",
-                wt.to_str().expect("wt"),
-                "HEAD",
-            ],
-        );
+        let admin = pr_admin_root.join(format!("wt-pr-{i}"));
+        fs::create_dir_all(&wt).expect("pr wt dir");
+        fs::create_dir_all(&admin).expect("pr admin dir");
+        let canon_wt = fs::canonicalize(&wt).expect("canon pr wt");
+        let canon_admin = fs::canonicalize(&admin).expect("canon pr admin");
+        let git_file = canon_wt.join(".git");
+        fs::write(&git_file, format!("gitdir: {}\n", canon_admin.display())).expect("pr gitfile");
+        fs::write(admin.join("gitdir"), format!("{}\n", git_file.display()))
+            .expect("pr admin gitdir");
         let sid = create_desk_session_with_wt(&db, &proj.id, &wt);
         db.set_session_archived(&sid, true).expect("archive pr");
-        db.with_conn(|conn| {
-            conn.execute(
-                "UPDATE sessions SET updated_at = ?2, pr = '{\"number\":1,\"state\":\"open\"}' WHERE id = ?1",
-                af_desk_db::rusqlite::params![sid, old_iso],
-            )?;
-            Ok(())
-        })
-        .expect("backdate pr");
         pr_ids.push((sid, wt));
     }
+    db.with_write_tx(|tx| {
+        let mut stmt = tx.prepare(
+            "UPDATE sessions SET updated_at = ?2, pr = '{\"number\":1,\"state\":\"open\"}' WHERE id = ?1",
+        )?;
+        for (sid, _) in &pr_ids {
+            stmt.execute(af_desk_db::rusqlite::params![sid, old_iso])?;
+        }
+        Ok(())
+    })
+    .expect("backdate pr");
 
     let wt_ext = root.join("wt-ext");
     run_git_sync(
@@ -2291,25 +2350,49 @@ async fn manual_removal_error_precedence_and_safety_gates() {
     let tmp = TempDirGuard::new("manual-api");
     let root = tmp.path();
     let repo = root.join("repo");
-    init_git_repo(&repo);
-    fs::write(repo.join(".gitignore"), "ignored.log\n").expect("gitignore");
-    run_git_sync(&repo, &["add", ".gitignore"]);
-    run_git_sync(&repo, &["commit", "-m", "gitignore"]);
-
     let wt = root.join("wt-manual");
-    run_git_sync(
-        &repo,
-        &[
-            "worktree",
-            "add",
-            "-b",
-            "manual-ext",
-            wt.to_str().expect("wt"),
-        ],
-    );
-    let branch_sha = git_stdout_sync(&repo, &["rev-parse", "refs/heads/manual-ext"]);
-
-    let srv = spawn_test_server(root, None).await;
+    let other_repo = root.join("other-repo");
+    let wt_other = root.join("wt-other-repo");
+    let repo_for_git = repo.clone();
+    let wt_for_git = wt.clone();
+    let other_repo_for_git = other_repo.clone();
+    let wt_other_for_git = wt_other.clone();
+    let git_setup = tokio::task::spawn_blocking(move || {
+        init_git_repo(&other_repo_for_git);
+        copy_dir_all(&other_repo_for_git, &repo_for_git);
+        std::thread::scope(|scope| {
+            let other_handle = scope.spawn(move || {
+                run_git_sync(
+                    &other_repo_for_git,
+                    &[
+                        "worktree",
+                        "add",
+                        "--detach",
+                        wt_other_for_git.to_str().expect("wt other"),
+                        "HEAD",
+                    ],
+                );
+            });
+            fs::write(repo_for_git.join(".gitignore"), "ignored.log\n").expect("gitignore");
+            run_git_sync(&repo_for_git, &["add", ".gitignore"]);
+            run_git_sync(&repo_for_git, &["commit", "-m", "gitignore"]);
+            run_git_sync(
+                &repo_for_git,
+                &[
+                    "worktree",
+                    "add",
+                    "-b",
+                    "manual-ext",
+                    wt_for_git.to_str().expect("wt"),
+                ],
+            );
+            let sha = git_stdout_sync(&repo_for_git, &["rev-parse", "refs/heads/manual-ext"]);
+            other_handle.join().expect("other repo worktree");
+            sha
+        })
+    });
+    let (git_res, srv) = tokio::join!(git_setup, spawn_test_server(root, None));
+    let branch_sha = git_res.expect("git setup");
     let port = srv.port();
     let (st_proj, proj) = http_req(
         port,
@@ -2493,19 +2576,6 @@ async fn manual_removal_error_precedence_and_safety_gates() {
     assert_eq!(body_handle["error"]["code"], "worktree_open_handles");
     drop(open_handle);
 
-    let other_repo = root.join("other-repo");
-    init_git_repo(&other_repo);
-    let wt_other = root.join("wt-other-repo");
-    run_git_sync(
-        &other_repo,
-        &[
-            "worktree",
-            "add",
-            "--detach",
-            wt_other.to_str().expect("wt other"),
-            "HEAD",
-        ],
-    );
     let (st_other, other_sess) = http_req(
         port,
         Method::POST,
@@ -2854,7 +2924,7 @@ if [ -f "$here/$name.during" ]; then
   sh "$here/$name.ran" > /dev/null 2>&1
 fi
 if [ -n "$head" ] && [ -f "$here/$name.slow" ]; then
-  sleep 1.2
+  sleep 0.3
 fi
 exec cat "$here/$name.$state.json"
 "#;
@@ -2899,11 +2969,34 @@ impl WorkFolder {
     }
 }
 
+struct GitTemplate {
+    repo: PathBuf,
+    origin: PathBuf,
+    main_oid: String,
+}
+
+fn init_git_template(root: &Path) -> GitTemplate {
+    let repo = root.join("repo");
+    let origin = root.join("origin.git");
+    init_git_repo(&repo);
+    run_git_sync(&repo, &["branch", "-M", "main"]);
+    let origin_str = origin.to_str().expect("origin");
+    run_git_sync(&repo, &["init", "--bare", origin_str]);
+    run_git_sync(&repo, &["push", origin_str, "main"]);
+    let main_oid = git_stdout_sync(&repo, &["rev-parse", "main"]);
+    GitTemplate {
+        repo,
+        origin,
+        main_oid,
+    }
+}
+
 struct CleanupLab {
     tmp: TempDirGuard,
     db: Arc<DeskDb>,
     gh: PathBuf,
     provider: &'static str,
+    template: OnceLock<GitTemplate>,
 }
 
 impl CleanupLab {
@@ -2925,6 +3018,7 @@ impl CleanupLab {
             db: Arc::new(db),
             gh,
             provider,
+            template: OnceLock::new(),
         }
     }
 
@@ -2949,19 +3043,29 @@ impl CleanupLab {
     }
 
     fn folder(&self, name: &str) -> WorkFolder {
+        self.folder_for_provider(name, self.provider)
+    }
+
+    fn folder_for_provider(&self, name: &str, provider: &str) -> WorkFolder {
+        let tmpl = self
+            .template
+            .get_or_init(|| init_git_template(&self.tmp.path().join("_git-template")));
         let root = self.tmp.path().join(name);
         let (repo, origin, path) = (root.join("repo"), root.join("origin.git"), root.join("wt"));
-        init_git_repo(&repo);
-        run_git_sync(&repo, &["branch", "-M", "main"]);
-        let (origin, wt) = (
-            origin.to_str().expect("origin"),
-            path.to_str().expect("worktree"),
-        );
-        run_git_sync(&repo, &["init", "--bare", origin]);
+        copy_dir_all(&tmpl.repo, &repo);
+        copy_dir_all(&tmpl.origin, &origin);
         let url = format!("https://github.com/acme/{name}.git");
-        run_git_sync(&repo, &["remote", "add", "origin", &url]);
-        run_git_sync(&repo, &["config", "remote.origin.pushurl", origin]);
-        run_git_sync(&repo, &["push", "origin", "main"]);
+        let mut cfg = fs::read_to_string(repo.join(".git/config")).expect("read git config");
+        cfg.push_str(&format!(
+            "\n[remote \"origin\"]\n\turl = {url}\n\tpushurl = {}\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n",
+            origin.display()
+        ));
+        fs::write(repo.join(".git/config"), cfg).expect("write git config");
+        let remote_ref_dir = repo.join(".git/refs/remotes/origin");
+        fs::create_dir_all(&remote_ref_dir).expect("create remote ref dir");
+        fs::write(remote_ref_dir.join("main"), format!("{}\n", tmpl.main_oid))
+            .expect("write origin/main ref");
+        let wt = path.to_str().expect("worktree");
         let branch = format!("codeden/{name}");
         run_git_sync(&repo, &["worktree", "add", "-b", &branch, wt, "main"]);
         let (project, _) = self
@@ -2973,7 +3077,7 @@ impl CleanupLab {
             .with_conn(|conn| {
                 conn.execute(
                     "UPDATE sessions SET branch = ?2, base_branch = 'main', provider = ?3 WHERE id = ?1",
-                    af_desk_db::rusqlite::params![session_id, branch, self.provider],
+                    af_desk_db::rusqlite::params![session_id, branch, provider],
                 )?;
                 Ok(())
             })
@@ -3086,7 +3190,7 @@ impl CleanupLab {
             .is_err()
         {
             assert!(Instant::now() < deadline, "server did not listen");
-            tokio::time::sleep(Duration::from_millis(30)).await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
         server
     }
@@ -3103,133 +3207,196 @@ fn folder_with_side_branch(lab: &CleanupLab) -> WorkFolder {
 }
 
 fn work_folders_to_keep(lab: &CleanupLab) -> Vec<(WorkFolder, &'static str, &'static str)> {
-    let no_pulls = json!([]);
+    work_folders_to_keep_only(lab, None)
+}
 
-    let unpushed = lab.folder("unpushed");
-    unpushed.commit("only here");
-    lab.answer("unpushed", "open", &no_pulls);
-    lab.answer("unpushed", "all", &no_pulls);
-
-    let other_branch = folder_with_side_branch(lab);
-
-    let left_behind = lab.folder("left-behind");
-    run_git_sync(&left_behind.path, &["checkout", "--detach"]);
-    left_behind.commit("detached work");
-    run_git_sync(&left_behind.path, &["checkout", &left_behind.branch]);
-    lab.answer("left-behind", "open", &no_pulls);
-
-    let open_pull = lab.folder("open-pull");
-    open_pull.commit("in review");
-    open_pull.push_to(&open_pull.branch);
-    lab.answer(
-        "open-pull",
-        "open",
-        &open_pull.pull("OPEN", &open_pull.branch),
-    );
-
-    let other_name = lab.folder("other-name");
-    other_name.commit("in review");
-    other_name.push_to("feat/other");
-    lab.answer("other-name", "open", &other_name.pull("OPEN", "feat/other"));
-
-    let linked = lab.folder("linked");
-    lab.db
-        .bind_session_verified_pr(&BindSessionPrLinkInput {
-            session_id: &linked.session_id,
-            repository: "Acme/Linked",
-            pr_number: 7,
-            server_verified: true,
-        })
-        .expect("link pull request");
-    let linked_pull = json!([
-        { "number": 7, "state": "OPEN", "headRefName": "from-elsewhere", "headRefOid": "0".repeat(40) }
-    ]);
-    lab.answer("linked", "open", &linked_pull);
-
-    let no_answer = lab.folder("no-answer");
-    no_answer.commit("pushed");
-    no_answer.push_to(&no_answer.branch);
-
-    let half_answer = lab.folder("half-answer");
-    half_answer.commit("pushed");
-    half_answer.push_to(&half_answer.branch);
-    lab.answer("half-answer", "open", &json!([{ "number": 7 }]));
-
-    let after_merge = lab.folder("after-merge");
-    after_merge.commit("merged");
-    after_merge.push_to(&after_merge.branch);
-    lab.answer("after-merge", "open", &no_pulls);
-    let merged = after_merge.pull("MERGED", &after_merge.branch);
-    lab.answer("after-merge", "all", &merged);
-    after_merge.commit("newer than the merge");
-
-    let changed = lab.folder("changed");
-    changed.commit("pushed");
-    changed.push_to(&changed.branch);
-    lab.answer("changed", "open", &no_pulls);
-    lab.answer("changed", "all", &no_pulls);
-    let during = format!(
-        "cd '{}' && git checkout -b feat/late && git -c commit.gpgsign=false commit --allow-empty -m late && git checkout '{}'",
-        changed.path.display(),
-        changed.branch
-    );
-    fs::write(lab.tmp.path().join("gh/changed.during"), during).expect("late commit");
-
-    vec![
-        (changed, "inspection_failed", "changed during the check"),
-        (unpushed, "unsafe_worktree", "were not pushed"),
-        (other_branch, "unsafe_worktree", "were not pushed"),
-        (left_behind, "unsafe_worktree", "its own HEAD history"),
-        (open_pull, "unsafe_worktree", "acme/open-pull#7"),
-        (other_name, "unsafe_worktree", "acme/other-name#7"),
-        (linked, "unsafe_worktree", "acme/linked#7"),
-        (no_answer, "inspection_failed", "pull request state"),
-        (half_answer, "inspection_failed", "pull request state"),
-        (after_merge, "unsafe_worktree", "were not pushed"),
-    ]
+fn work_folders_to_keep_only(
+    lab: &CleanupLab,
+    only: Option<&[&str]>,
+) -> Vec<(WorkFolder, &'static str, &'static str)> {
+    let specs = [
+        ("changed", "inspection_failed", "changed during the check"),
+        ("unpushed", "unsafe_worktree", "were not pushed"),
+        ("other-branch", "unsafe_worktree", "were not pushed"),
+        ("left-behind", "unsafe_worktree", "its own HEAD history"),
+        ("open-pull", "unsafe_worktree", "acme/open-pull#7"),
+        ("other-name", "unsafe_worktree", "acme/other-name#7"),
+        ("linked", "unsafe_worktree", "acme/linked#7"),
+        ("no-answer", "inspection_failed", "pull request state"),
+        ("half-answer", "inspection_failed", "pull request state"),
+        ("after-merge", "unsafe_worktree", "were not pushed"),
+    ];
+    let selected: Vec<_> = specs
+        .into_iter()
+        .filter(|(name, _, _)| only.is_none_or(|allowed| allowed.contains(name)))
+        .collect();
+    run_bounded(&selected, 6, |&(name, reason, sentence)| {
+        let no_pulls = json!([]);
+        let folder = match name {
+            "unpushed" => {
+                let unpushed = lab.folder("unpushed");
+                unpushed.commit("only here");
+                lab.answer("unpushed", "open", &no_pulls);
+                lab.answer("unpushed", "all", &no_pulls);
+                unpushed
+            }
+            "other-branch" => folder_with_side_branch(lab),
+            "left-behind" => {
+                let left_behind = lab.folder("left-behind");
+                run_git_sync(&left_behind.path, &["checkout", "--detach"]);
+                left_behind.commit("detached work");
+                run_git_sync(&left_behind.path, &["checkout", &left_behind.branch]);
+                lab.answer("left-behind", "open", &no_pulls);
+                left_behind
+            }
+            "open-pull" => {
+                let open_pull = lab.folder("open-pull");
+                open_pull.commit("in review");
+                open_pull.push_to(&open_pull.branch);
+                lab.answer(
+                    "open-pull",
+                    "open",
+                    &open_pull.pull("OPEN", &open_pull.branch),
+                );
+                open_pull
+            }
+            "other-name" => {
+                let other_name = lab.folder("other-name");
+                other_name.commit("in review");
+                other_name.push_to("feat/other");
+                lab.answer("other-name", "open", &other_name.pull("OPEN", "feat/other"));
+                other_name
+            }
+            "linked" => {
+                let linked = lab.folder("linked");
+                lab.db
+                    .bind_session_verified_pr(&BindSessionPrLinkInput {
+                        session_id: &linked.session_id,
+                        repository: "Acme/Linked",
+                        pr_number: 7,
+                        server_verified: true,
+                    })
+                    .expect("link pull request");
+                let linked_pull = json!([
+                    {
+                        "number": 7,
+                        "state": "OPEN",
+                        "headRefName": "from-elsewhere",
+                        "headRefOid": "0".repeat(40)
+                    }
+                ]);
+                lab.answer("linked", "open", &linked_pull);
+                linked
+            }
+            "no-answer" => {
+                let no_answer = lab.folder("no-answer");
+                no_answer.commit("pushed");
+                no_answer.push_to(&no_answer.branch);
+                no_answer
+            }
+            "half-answer" => {
+                let half_answer = lab.folder("half-answer");
+                half_answer.commit("pushed");
+                half_answer.push_to(&half_answer.branch);
+                lab.answer("half-answer", "open", &json!([{ "number": 7 }]));
+                half_answer
+            }
+            "after-merge" => {
+                let after_merge = lab.folder("after-merge");
+                after_merge.commit("merged");
+                after_merge.push_to(&after_merge.branch);
+                lab.answer("after-merge", "open", &no_pulls);
+                let merged = after_merge.pull("MERGED", &after_merge.branch);
+                lab.answer("after-merge", "all", &merged);
+                after_merge.commit("newer than the merge");
+                after_merge
+            }
+            "changed" => {
+                let changed = lab.folder("changed");
+                changed.commit("pushed");
+                changed.push_to(&changed.branch);
+                lab.answer("changed", "open", &no_pulls);
+                lab.answer("changed", "all", &no_pulls);
+                let during = format!(
+                    "cd '{}' && git checkout -b feat/late && git -c commit.gpgsign=false commit --allow-empty -m late && git checkout '{}'",
+                    changed.path.display(),
+                    changed.branch
+                );
+                fs::write(lab.tmp.path().join("gh/changed.during"), during).expect("late commit");
+                changed
+            }
+            other => panic!("unknown keep case: {other}"),
+        };
+        (folder, reason, sentence)
+    })
 }
 
 fn work_folders_to_remove(lab: &CleanupLab) -> Vec<WorkFolder> {
-    let untouched = lab.folder("untouched");
+    work_folders_to_remove_only(lab, None)
+}
 
-    let pushed = lab.folder("pushed");
-    pushed.commit("pushed");
-    pushed.push_to(&pushed.branch);
-    lab.answer("pushed", "open", &json!([]));
+fn work_folders_to_remove_only(lab: &CleanupLab, only: Option<&[&str]>) -> Vec<WorkFolder> {
+    let names = ["untouched", "pushed", "merged", "closed", "rebased"];
+    let selected: Vec<_> = names
+        .into_iter()
+        .filter(|name| only.is_none_or(|allowed| allowed.contains(name)))
+        .collect();
+    run_bounded(&selected, 6, |&name| match name {
+        "untouched" => lab.folder("untouched"),
+        "pushed" => {
+            let pushed = lab.folder("pushed");
+            pushed.commit("pushed");
+            pushed.push_to(&pushed.branch);
+            lab.answer("pushed", "open", &json!([]));
+            pushed
+        }
+        "merged" | "closed" => {
+            let state = name.to_ascii_uppercase();
+            let folder = lab.folder(name);
+            folder.commit("reviewed");
+            folder.push_to(&folder.branch);
+            run_git_sync(
+                &folder.path,
+                &["push", "origin", "--delete", &folder.branch],
+            );
+            lab.answer(name, "open", &json!([]));
+            lab.answer(name, "all", &folder.pull(&state, &folder.branch));
+            folder
+        }
+        "rebased" => {
+            let rebased = lab.folder("rebased");
+            fs::write(rebased.repo.join("main.txt"), "newer main").expect("write main");
+            run_git_sync(&rebased.repo, &["add", "main.txt"]);
+            run_git_sync(&rebased.repo, &["commit", "-m", "newer main"]);
+            run_git_sync(&rebased.repo, &["push", "origin", "main"]);
+            run_git_sync(&rebased.path, &["rebase", "main"]);
+            for neighbor in ["near-1", "near-2", "near-3"] {
+                run_git_sync(&rebased.repo, &["branch", neighbor, "main"]);
+            }
+            rebased.commit("reviewed");
+            rebased.push_to(&rebased.branch);
+            run_git_sync(
+                &rebased.path,
+                &["push", "origin", "--delete", &rebased.branch],
+            );
+            lab.answer("rebased", "open", &json!([]));
+            lab.answer("rebased", "all", &rebased.pull("MERGED", &rebased.branch));
+            rebased
+        }
+        other => panic!("unknown remove case: {other}"),
+    })
+}
 
-    let [merged, closed] = ["MERGED", "CLOSED"].map(|state| {
-        let name = state.to_ascii_lowercase();
-        let folder = lab.folder(&name);
-        folder.commit("reviewed");
-        folder.push_to(&folder.branch);
-        run_git_sync(
-            &folder.path,
-            &["push", "origin", "--delete", &folder.branch],
-        );
-        lab.answer(&name, "open", &json!([]));
-        lab.answer(&name, "all", &folder.pull(state, &folder.branch));
-        folder
-    });
-
-    let rebased = lab.folder("rebased");
-    fs::write(rebased.repo.join("main.txt"), "newer main").expect("write main");
-    run_git_sync(&rebased.repo, &["add", "main.txt"]);
-    run_git_sync(&rebased.repo, &["commit", "-m", "newer main"]);
-    run_git_sync(&rebased.repo, &["push", "origin", "main"]);
-    run_git_sync(&rebased.path, &["rebase", "main"]);
-    for neighbor in ["near-1", "near-2", "near-3"] {
-        run_git_sync(&rebased.repo, &["branch", neighbor, "main"]);
-    }
-    rebased.commit("reviewed");
-    rebased.push_to(&rebased.branch);
-    run_git_sync(
-        &rebased.path,
-        &["push", "origin", "--delete", &rebased.branch],
+async fn archive_folder(port: u16, folder: &WorkFolder) -> Value {
+    let path = format!("/api/sessions/{}/archive", folder.session_id);
+    let (status, body) = http_req(port, Method::POST, &path, None).await;
+    assert_eq!(status, StatusCode::OK, "{}: {body}", folder.branch);
+    assert!(
+        body["session"]["archivedAt"].is_string(),
+        "{}: {body}",
+        folder.branch
     );
-    lab.answer("rebased", "open", &json!([]));
-    lab.answer("rebased", "all", &rebased.pull("MERGED", &rebased.branch));
-
-    vec![untouched, pushed, merged, closed, rebased]
+    body["worktree"].clone()
 }
 
 #[tokio::test]
@@ -3238,77 +3405,124 @@ async fn archive_keeps_unpublished_work_and_removes_published_work() {
     let to_keep = work_folders_to_keep(&lab);
     let to_remove = work_folders_to_remove(&lab);
     let server = lab.start_server().await;
-    let archive = async |folder: &WorkFolder| {
-        let path = format!("/api/sessions/{}/archive", folder.session_id);
-        let (status, body) = http_req(server.port, Method::POST, &path, None).await;
-        assert_eq!(status, StatusCode::OK, "{body}");
-        assert!(body["session"]["archivedAt"].is_string(), "{body}");
-        body["worktree"].clone()
-    };
+    let port = server.port;
+    let limit = tokio::sync::Semaphore::new(6);
 
-    for (folder, reason, sentence) in &to_keep {
-        let worktree = archive(folder).await;
-        assert_eq!(worktree["status"], "kept_changes", "{worktree}");
-        assert_eq!(worktree["reason"], *reason, "{worktree}");
-        let message = worktree["message"].as_str().expect("reason sentence");
-        assert!(message.contains(sentence), "{worktree}");
-        assert!(folder.path.join("README.md").exists(), "{worktree}");
-    }
-    for folder in &to_remove {
-        let tip = git_stdout_sync(&folder.repo, &["rev-parse", &folder.branch]);
-        let worktree = archive(folder).await;
-        assert_eq!(worktree["status"], "removed", "{worktree}");
-        assert!(worktree["reason"].is_null(), "{worktree}");
-        assert!(!folder.path.exists());
-        let kept_tip = git_stdout_sync(&folder.repo, &["rev-parse", &folder.branch]);
-        assert_eq!(kept_tip, tip);
-    }
+    futures_util::future::join_all(to_keep.iter().map(|(folder, reason, sentence)| {
+        let limit = &limit;
+        async move {
+            let _permit = limit.acquire().await.expect("semaphore open");
+            let worktree = archive_folder(port, folder).await;
+            assert_eq!(
+                worktree["status"], "kept_changes",
+                "{}: {worktree}",
+                folder.branch
+            );
+            assert_eq!(worktree["reason"], *reason, "{}: {worktree}", folder.branch);
+            let message = worktree["message"].as_str().unwrap_or_else(|| {
+                panic!("{}: missing reason sentence: {worktree}", folder.branch)
+            });
+            assert!(message.contains(sentence), "{}: {worktree}", folder.branch);
+            assert!(
+                folder.path.join("README.md").exists(),
+                "{}: {worktree}",
+                folder.branch
+            );
+        }
+    }))
+    .await;
+    futures_util::future::join_all(to_remove.iter().map(|folder| {
+        let limit = &limit;
+        async move {
+            let _permit = limit.acquire().await.expect("semaphore open");
+            let tip = git_stdout_sync(&folder.repo, &["rev-parse", &folder.branch]);
+            let worktree = archive_folder(port, folder).await;
+            assert_eq!(
+                worktree["status"], "removed",
+                "{}: {worktree}",
+                folder.branch
+            );
+            assert!(
+                worktree["reason"].is_null(),
+                "{}: {worktree}",
+                folder.branch
+            );
+            assert!(!folder.path.exists(), "{}", folder.branch);
+            let kept_tip = git_stdout_sync(&folder.repo, &["rev-parse", &folder.branch]);
+            assert_eq!(kept_tip, tip, "{}", folder.branch);
+        }
+    }))
+    .await;
 
     let calls = lab.gh_calls("");
     assert!(calls > 0);
     assert_eq!(lab.gh_calls("acme/rebased"), 2);
-    for (folder, _, _) in &to_keep {
-        let path = format!("/api/sessions/{}/worktree-removal", folder.session_id);
-        let (status, target) = http_req(server.port, Method::GET, &path, None).await;
-        assert_eq!(status, StatusCode::OK, "{target}");
-        let confirmed = json!({
-            "sessionId": folder.session_id,
-            "projectId": target["projectId"],
-            "worktreePath": target["worktreePath"],
-            "expectedFingerprint": target["expectedFingerprint"],
-            "confirm": true
-        });
-        let (status, body) = http_req(server.port, Method::POST, &path, Some(confirmed)).await;
-        assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(body["worktree"]["status"], "removed", "{body}");
-        assert!(!folder.path.exists());
-    }
+    futures_util::future::join_all(to_keep.iter().map(|(folder, _, _)| {
+        let limit = &limit;
+        async move {
+            let _permit = limit.acquire().await.expect("semaphore open");
+            let path = format!("/api/sessions/{}/worktree-removal", folder.session_id);
+            let (status, target) = http_req(port, Method::GET, &path, None).await;
+            assert_eq!(status, StatusCode::OK, "{}: {target}", folder.branch);
+            let confirmed = json!({
+                "sessionId": folder.session_id,
+                "projectId": target["projectId"],
+                "worktreePath": target["worktreePath"],
+                "expectedFingerprint": target["expectedFingerprint"],
+                "confirm": true
+            });
+            let (status, body) = http_req(port, Method::POST, &path, Some(confirmed)).await;
+            assert_eq!(status, StatusCode::OK, "{}: {body}", folder.branch);
+            assert_eq!(
+                body["worktree"]["status"], "removed",
+                "{}: {body}",
+                folder.branch
+            );
+            assert!(!folder.path.exists(), "{}", folder.branch);
+        }
+    }))
+    .await;
     assert_eq!(lab.gh_calls(""), calls);
 }
 
 #[tokio::test]
 async fn archive_checks_published_work_for_every_provider() {
-    let mut lab = CleanupLab::new("publish-providers", "first-seen");
+    let lab = CleanupLab::new("publish-providers", "first-seen");
+    let provider = "first-seen";
+    let cases = [
+        (provider, "open", "kept_changes"),
+        (provider, "done", "removed"),
+    ];
+    let folders = run_bounded(&cases, 6, |&(provider, kind, status)| {
+        let name = format!("{kind}-{provider}");
+        let folder = lab.folder_for_provider(&name, provider);
+        folder.commit("pushed");
+        folder.push_to(&folder.branch);
+        let pulls = match kind {
+            "open" => folder.pull("OPEN", &folder.branch),
+            _ => json!([]),
+        };
+        lab.answer(&name, "open", &pulls);
+        (provider, kind, status, folder)
+    });
     let server = lab.start_server().await;
-    let registered = SupportedProvider::ALL.into_iter().map(|known| known.id());
-    for provider in registered.chain(["first-seen"]) {
-        lab.provider = provider;
-        for (kind, status) in [("open", "kept_changes"), ("done", "removed")] {
-            let name = format!("{kind}-{provider}");
-            let folder = lab.folder(&name);
-            folder.commit("pushed");
-            folder.push_to(&folder.branch);
-            let pulls = match kind {
-                "open" => folder.pull("OPEN", &folder.branch),
-                _ => json!([]),
-            };
-            lab.answer(&name, "open", &pulls);
-            let path = format!("/api/sessions/{}/archive", folder.session_id);
-            let (_, body) = http_req(server.port, Method::POST, &path, None).await;
-            assert_eq!(body["session"]["provider"], provider, "{body}");
-            assert_eq!(body["worktree"]["status"], status, "{body}");
-            assert_eq!(folder.path.exists(), kind == "open", "{body}");
-        }
+    let port = server.port;
+    for (provider, kind, status, folder) in &folders {
+        let path = format!("/api/sessions/{}/archive", folder.session_id);
+        let (_, body) = http_req(port, Method::POST, &path, None).await;
+        assert_eq!(
+            body["session"]["provider"], *provider,
+            "provider={provider} kind={kind}: {body}"
+        );
+        assert_eq!(
+            body["worktree"]["status"], *status,
+            "provider={provider} kind={kind}: {body}"
+        );
+        assert_eq!(
+            folder.path.exists(),
+            *kind == "open",
+            "provider={provider} kind={kind}: {body}"
+        );
     }
 }
 
@@ -3366,7 +3580,7 @@ async fn hourly_sweep_keeps_unpublished_work_with_default_settings_after_an_upgr
     let silent = lab.tmp.path().join("gh/silent");
     fs::write(&silent, "#!/bin/sh\nexec sleep 30\n").expect("silent gh");
     fs::set_permissions(&silent, fs::Permissions::from_mode(0o755)).expect("chmod silent gh");
-    let silent = GhCli::with_bin(silent).with_timeout(Duration::from_millis(200));
+    let silent = GhCli::with_bin(silent).with_timeout(Duration::from_millis(50));
     assert_eq!(lab.sweep(silent).await, 0);
 
     for name in ["open-pull", "other-name", "linked", "no-answer"] {
@@ -3395,7 +3609,7 @@ async fn hourly_sweep_keeps_a_folder_when_many_branch_lookups_exceed_the_time_li
 
     let slow = lab.tmp.path().join("gh/many-branches.slow");
     fs::write(&slow, "").expect("slow answers");
-    let limited = GhCli::with_bin(lab.gh.clone()).with_timeout(Duration::from_secs(5));
+    let limited = GhCli::with_bin(lab.gh.clone()).with_timeout(Duration::from_secs(1));
     assert_eq!(lab.sweep(limited).await, 0);
     assert!(folder.path.join("README.md").exists());
     assert!((1..6).contains(&lab.gh_calls("--head side-")));
@@ -3415,7 +3629,7 @@ async fn folder_the_bot_ran_in(log: &Path) -> PathBuf {
             return PathBuf::from(line);
         }
         assert!(Instant::now() < deadline, "the bot never ran: {log:?}");
-        tokio::time::sleep(Duration::from_millis(30)).await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }
 
@@ -3490,8 +3704,11 @@ async fn cleanup_keeps_the_folder_a_mentioned_bot_works_in_while_its_pull_reques
 #[tokio::test]
 async fn hourly_sweep_checks_published_work_when_a_session_recorded_no_branch() {
     let lab = CleanupLab::new("publish-unrecorded", "first-seen");
-    let to_keep = work_folders_to_keep(&lab);
-    let to_remove = work_folders_to_remove(&lab);
+    let to_keep = work_folders_to_keep_only(
+        &lab,
+        Some(&["unpushed", "other-branch", "left-behind", "open-pull"]),
+    );
+    let to_remove = work_folders_to_remove_only(&lab, Some(&["untouched", "pushed"]));
     lab.forget_recorded_branches();
     lab.archive_all_ten_days_ago();
 

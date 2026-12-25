@@ -352,6 +352,7 @@ impl Fx {
         let _ = vault.load_persisted();
         server.replace_test_vault(vault);
         server.set_connector_egress_override("connector.test.example:80", self.slack);
+        server.set_test_pm_work_busy_interval(Some(Duration::from_millis(50)));
         self.server = Some(server);
     }
 

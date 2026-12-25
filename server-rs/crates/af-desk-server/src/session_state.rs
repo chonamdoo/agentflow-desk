@@ -68,6 +68,10 @@ pub struct SessionRuntimeState {
     #[cfg(any(test, feature = "test-support"))]
     pub session_auto_retry_delays: Mutex<Option<Vec<Duration>>>,
     #[cfg(any(test, feature = "test-support"))]
+    pub pm_work_busy_interval: Mutex<Option<Duration>>,
+    #[cfg(any(test, feature = "test-support"))]
+    pub running_output_interval: Mutex<Option<Duration>>,
+    #[cfg(any(test, feature = "test-support"))]
     pub test_utility_executor: Mutex<Option<Arc<dyn crate::utility_model::UtilityModelExecutor>>>,
     pub report_mcp_host: Option<Arc<dyn ReportServerStarter>>,
     pub server_token: Option<String>,
@@ -97,6 +101,10 @@ impl SessionRuntimeState {
             shutdown_rx: Mutex::default(),
             #[cfg(any(test, feature = "test-support"))]
             session_auto_retry_delays: Mutex::default(),
+            #[cfg(any(test, feature = "test-support"))]
+            pm_work_busy_interval: Mutex::default(),
+            #[cfg(any(test, feature = "test-support"))]
+            running_output_interval: Mutex::default(),
             #[cfg(any(test, feature = "test-support"))]
             test_utility_executor: Mutex::default(),
             report_mcp_host: None,
@@ -129,6 +137,22 @@ impl SessionRuntimeState {
 
     pub fn progress_heartbeat_interval(&self) -> Duration {
         self.env.progress_heartbeat_interval()
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn pm_work_busy_interval(&self) -> Option<Duration> {
+        self.pm_work_busy_interval
+            .lock()
+            .ok()
+            .and_then(|guard| *guard)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn running_output_interval(&self) -> Option<Duration> {
+        self.running_output_interval
+            .lock()
+            .ok()
+            .and_then(|guard| *guard)
     }
 
     pub fn notify_estop_sweep(&self) {
