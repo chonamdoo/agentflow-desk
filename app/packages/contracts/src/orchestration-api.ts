@@ -70,6 +70,7 @@ export const RoleMessageRequest = z.object({
   whenBusy: z.enum(["queue", "steer", "reject"]).default("queue"),
   targetProjectId: Id.optional(),
   requestId: z.string().min(1).max(128).optional(),
+  clientMessageId: z.string().trim().min(1).max(256).optional(),
 });
 export type RoleMessageRequest = z.infer<typeof RoleMessageRequest>;
 export type RoleMessageRequestInit = z.input<typeof RoleMessageRequest>;

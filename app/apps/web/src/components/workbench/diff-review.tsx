@@ -288,7 +288,9 @@ export function ReviewBar({
     const busy = busyStatuses.includes(session.status);
     useDiffReviewStore
       .getState()
-      .sendReview(session.id, (text) => sendToSession(client, session, { text }, "queue"))
+      .sendReview(session.id, (text, clientMessageId) =>
+        sendToSession(client, session, { text }, "queue", { clientMessageId }),
+      )
       .then((result) => {
         if (result !== "sent") return;
         if (busy) toast("Review queued", { description: "It's sent when the current turn ends." });

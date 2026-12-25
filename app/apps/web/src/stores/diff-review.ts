@@ -1,5 +1,9 @@
 import { create } from "zustand";
 import {
+  createClientMessageId,
+  shouldPreserveClientMessageIdOnError,
+} from "@/lib/client-message-id";
+import {
   type FileEntry,
   formatReviewMessage,
   type ReviewRange,
@@ -72,7 +76,7 @@ interface DiffReviewState {
    */
   sendReview: (
     sessionId: string,
-    deliver: (text: string) => Promise<void>,
+    deliver: (text: string, clientMessageId: string) => Promise<void>,
   ) => Promise<SendReviewResult>;
 }
 
@@ -136,13 +140,17 @@ function without<T>(record: Record<string, T>, key: string): Record<string, T> {
   return rest;
 }
 
+const failedReviewSends = new Map<string, { text: string; clientMessageId: string }>();
+
 /**
  * Draft line comments for each session's Diff panel. Held in memory like composer drafts, so
  * they survive switching panel tabs and sessions, and are cleared once sent or discarded.
  */
 export const useDiffReviewStore = create<DiffReviewState>()((set, get) => {
-  const change = (sessionId: string, fn: (list: ReviewComment[]) => ReviewComment[]) =>
+  const change = (sessionId: string, fn: (list: ReviewComment[]) => ReviewComment[]) => {
+    failedReviewSends.delete(sessionId);
     set((s) => ({ comments: { ...s.comments, [sessionId]: fn(sessionComments(s, sessionId)) } }));
+  };
   // Comments in the review in flight are left as they are.
   const patch = (sessionId: string, id: string, fn: (c: ReviewComment) => ReviewComment | null) => {
     if (isSending(get(), sessionId, id)) return;
@@ -207,13 +215,24 @@ export const useDiffReviewStore = create<DiffReviewState>()((set, get) => {
         sent: Object.fromEntries(saved.map((c) => [c.id, c.body])),
         empty: list.filter(isBlank).map((c) => c.id),
       };
+      const text = formatReviewMessage(saved.map((c) => ({ ...c, range: currentRange(c) })));
+      const previous = failedReviewSends.get(sessionId);
+      const clientMessageId =
+        previous?.text === text ? previous.clientMessageId : createClientMessageId();
+      failedReviewSends.delete(sessionId);
       set((s) => ({ sending: { ...s.sending, [sessionId]: review } }));
       try {
-        await deliver(formatReviewMessage(saved.map((c) => ({ ...c, range: currentRange(c) }))));
+        await deliver(text, clientMessageId);
       } catch (error) {
+        if (shouldPreserveClientMessageIdOnError(error)) {
+          failedReviewSends.set(sessionId, { text, clientMessageId });
+        } else {
+          failedReviewSends.delete(sessionId);
+        }
         set((s) => ({ sending: without(s.sending, sessionId) }));
         throw error;
       }
+      failedReviewSends.delete(sessionId);
       set((s) => ({
         sending: without(s.sending, sessionId),
         comments: {
@@ -224,4 +243,13 @@ export const useDiffReviewStore = create<DiffReviewState>()((set, get) => {
       return "sent";
     },
   };
+});
+
+useDiffReviewStore.subscribe((next, prev) => {
+  if (next.comments === prev.comments) return;
+  for (const sessionId of failedReviewSends.keys()) {
+    if (next.comments[sessionId] !== prev.comments[sessionId]) {
+      failedReviewSends.delete(sessionId);
+    }
+  }
 });
