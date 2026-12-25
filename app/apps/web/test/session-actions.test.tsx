@@ -433,11 +433,12 @@ describe("useSessionActions", () => {
 
     expect(compactBlocked(idle)).toBeNull();
     expect(compactBlocked({ ...idle, status: "stopped" })).toBeNull();
-    expect(compactBlocked({ ...idle, status: "running" })).toMatch(/running turn/);
+    expect(compactBlocked({ ...idle, status: "running" })).toBeNull();
+    expect(compactBlocked({ ...idle, status: "queued" })).toBeNull();
     expect(compactBlocked({ ...idle, status: "waiting" })).toMatch(/waiting on/);
-    expect(compactBlocked({ ...idle, status: "queued" })).toMatch(/hasn't started/);
+    expect(compactBlocked({ ...idle, status: "created" })).toMatch(/hasn't started/);
+    expect(compactBlocked({ ...idle, status: "starting" })).toMatch(/hasn't started/);
     expect(compactBlocked({ ...idle, resumeToken: null })).toMatch(/No conversation/);
-    // The project's checks running after the last turn (#412).
     expect(compactBlocked(idle, true)).toMatch(/checks to finish/);
   });
 

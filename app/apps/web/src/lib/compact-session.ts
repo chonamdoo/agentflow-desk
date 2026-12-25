@@ -53,7 +53,7 @@ export function formatCompactionThresholdError(error: unknown, lang?: UiLanguage
   return say("settings.compaction.invalidError");
 }
 
-const NOT_STARTED = new Set<Session["status"]>(["created", "queued", "starting"]);
+const NOT_STARTED = new Set<Session["status"]>(["created", "starting"]);
 
 /**
  * Whether "Compact now" applies to a session at all: its provider reports `capabilities.compact`
@@ -76,8 +76,6 @@ export function compactBlocked(
 ): string | null {
   if (session.status === "waiting")
     return isKo ? "대기 중인 질문에 먼저 답해 주세요" : "Answer what it's waiting on first";
-  if (session.status === "running")
-    return isKo ? "답변을 마친 뒤 압축할 수 있습니다" : "Wait for the running turn to finish";
   if (NOT_STARTED.has(session.status))
     return isKo ? "대화가 아직 시작되지 않았습니다" : "The session hasn't started yet";
   if (!session.resumeToken)

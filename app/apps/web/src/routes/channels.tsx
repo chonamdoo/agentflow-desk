@@ -271,8 +271,9 @@ export function ChannelsPage({ initialTab = "connectors" }: ChannelsPageProps = 
             pairings={pairings}
             pending={pending}
             onRequestPairing={async (input) => {
-              await requestChannelPairing(input);
+              const created = await requestChannelPairing(input);
               await reloadAll();
+              return created;
             }}
             onConfirmPairing={async (input) => {
               const confirmed = await confirmChannelPairing(input);

@@ -703,6 +703,69 @@ describe("BotDashboardPanel and dashboard API", () => {
     expect(delDirect.state).toBe("deleted");
     expect(calls).toContain("DELETE /api/bots/bot-1/dashboard");
   });
+
+  it("blocks dashboard preview submission until a milestone is entered", async () => {
+    const previewBodies: Array<Record<string, unknown>> = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = new URL(String(input), "http://localhost");
+      if (init?.method === "POST" && url.pathname === "/api/bots/bot-1/dashboard/preview") {
+        const body = JSON.parse(String(init.body ?? "{}")) as Record<string, unknown>;
+        previewBodies.push(body);
+        return jsonResp({
+          botId: "bot-1",
+          preview: {
+            goal: body.goal,
+            milestones: [
+              {
+                milestoneId: "m-1",
+                title: "Beta",
+                status: "planned",
+                evidenceLinks: [],
+                codingComplete: false,
+                completionTruth: "bot_milestone",
+              },
+            ],
+            widgets: [],
+            staleAfterSec: 3600,
+            starterQuestions: [],
+            previewSha256: "f".repeat(64),
+            generatedAt: 1700000001000,
+            previewOnly: true,
+            confirmed: false,
+            countsAsApproval: false,
+          },
+          confirmedVersion: 0,
+          requiresExplicitConfirm: true,
+          runCreated: false,
+        });
+      }
+      return jsonResp(makeEmptyDashboard("bot-1"));
+    });
+
+    renderWithClient(<BotDashboardPanel botId="bot-1" />, createMockClient());
+    await screen.findByTestId("bot-dashboard-empty");
+
+    fireEvent.change(screen.getByTestId("bot-dashboard-goal-input"), {
+      target: { value: "Ship v2" },
+    });
+    const previewBtn = screen.getByTestId("bot-dashboard-preview-btn") as HTMLButtonElement;
+    expect(previewBtn.disabled).toBe(true);
+    expect(screen.getByTestId("bot-dashboard-milestone-hint")).toBeTruthy();
+    fireEvent.submit(screen.getByTestId("bot-dashboard-preview-form"));
+    expect(previewBodies).toHaveLength(0);
+
+    fireEvent.change(screen.getByTestId("bot-dashboard-milestone-input"), {
+      target: { value: "Beta" },
+    });
+    expect(previewBtn.disabled).toBe(false);
+    expect(screen.queryByTestId("bot-dashboard-milestone-hint")).toBeNull();
+    fireEvent.click(previewBtn);
+    await waitFor(() => expect(previewBodies).toHaveLength(1));
+    expect(previewBodies[0]).toEqual({
+      goal: "Ship v2",
+      milestones: [{ title: "Beta", status: "planned" }],
+    });
+  });
 });
 
 describe("BotMemoryPanel and memory API", () => {
@@ -946,5 +1009,79 @@ describe("BotMemoryPanel and memory API", () => {
 
     expect(await screen.findByText("Kept note")).toBeTruthy();
     expect(screen.queryByText("Revoked note")).toBeNull();
+  });
+
+  it("preserves scopeRef, sourceRef, and expiresAt when editing and syncs latest metadata after conflict confirm", async () => {
+    let notes = [
+      makeNote({
+        noteId: "meta-1",
+        rev: 1,
+        title: "Scoped note",
+        body: "Initial body",
+        scopeRef: "project:alpha",
+        sourceRef: "run:42",
+        expiresAt: 1800000000000,
+      }),
+    ];
+    const patches: Array<Record<string, unknown>> = [];
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = new URL(String(input), "http://127.0.0.1:4317");
+      const method = init?.method ?? "GET";
+      if (method === "GET" && url.pathname === "/api/bots/bot-1/memory") {
+        return jsonResp({ botId: "bot-1", notes, items: notes });
+      }
+      if (method === "PATCH" && url.pathname === "/api/bots/bot-1/memory/meta-1") {
+        const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        patches.push(body);
+        if (body.expectedRev !== 2) {
+          notes = [
+            makeNote({
+              ...notes[0],
+              rev: 2,
+              body: "Remote update",
+              scopeRef: "project:beta",
+              sourceRef: "run:99",
+              expiresAt: 1900000000000,
+            }),
+          ];
+          return jsonResp(
+            { error: { code: "memory_revision_conflict", message: "Revision conflict" } },
+            409,
+          );
+        }
+        notes = [makeNote({ ...notes[0], rev: 3, ...body })];
+        return jsonResp({ note: notes[0], memoryGeneration: 3 });
+      }
+      return jsonResp({ error: { code: "not_found" } }, 404);
+    });
+
+    renderWithClient(<BotMemoryPanel botId="bot-1" />, createMockClient());
+    await screen.findByTestId("bot-memory-item-meta-1");
+
+    fireEvent.click(screen.getByTestId("bot-memory-edit-btn-meta-1"));
+    fireEvent.change(screen.getByTestId("bot-memory-edit-body-input"), {
+      target: { value: "Edited body" },
+    });
+    fireEvent.click(screen.getByTestId("bot-memory-save-btn"));
+    await screen.findByTestId("bot-memory-conflict-box");
+    expect(patches[0]).toMatchObject({
+      expectedRev: 1,
+      body: "Edited body",
+      scopeRef: "project:alpha",
+      sourceRef: "run:42",
+      expiresAt: 1800000000000,
+    });
+
+    fireEvent.click(screen.getByTestId("bot-memory-conflict-confirm-btn"));
+    fireEvent.click(screen.getByTestId("bot-memory-save-btn"));
+    await waitFor(() => expect(patches).toHaveLength(2));
+    expect(patches[1]).toMatchObject({
+      expectedRev: 2,
+      body: "Edited body",
+      scopeRef: "project:beta",
+      sourceRef: "run:99",
+      expiresAt: 1900000000000,
+    });
   });
 });

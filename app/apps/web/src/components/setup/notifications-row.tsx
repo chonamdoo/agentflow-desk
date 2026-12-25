@@ -1,6 +1,7 @@
 import { BellRing, Check, Info, RotateCw } from "lucide-react";
 import { useState } from "react";
 import { toast } from "sonner";
+import { useSettings } from "@/components/settings/settings-ui";
 import { Button } from "@/components/ui/button";
 import { platform } from "@/lib/platform";
 
@@ -11,7 +12,9 @@ function blockedHelp(osIntegration: boolean): string {
 }
 
 export function NotificationsRow() {
+  const { updateAsync } = useSettings();
   const [permission, setPermission] = useState(platform.notificationPermission());
+  const [requesting, setRequesting] = useState(false);
   const insecure = typeof window !== "undefined" && window.isSecureContext === false;
   const unavailable = permission !== "granted" && insecure && !platform.capabilities.osIntegration;
   const blocked = !unavailable && permission === "denied";
@@ -55,8 +58,20 @@ export function NotificationsRow() {
           <Button
             size="sm"
             variant="outline"
-            disabled={permission === "unsupported"}
-            onClick={async () => setPermission(await platform.requestNotificationPermission())}
+            disabled={permission === "unsupported" || requesting}
+            onClick={async () => {
+              if (requesting) return;
+              setRequesting(true);
+              try {
+                const next = await platform.requestNotificationPermission();
+                setPermission(next);
+                if (next === "granted") {
+                  await updateAsync({ notifications: { browser: true } }).catch(() => undefined);
+                }
+              } finally {
+                setRequesting(false);
+              }
+            }}
           >
             Allow
           </Button>

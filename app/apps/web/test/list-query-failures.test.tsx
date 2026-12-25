@@ -3,7 +3,7 @@ import {
   SessionToolApprovalRecordSchema,
   type Snapshot,
 } from "@codeden/contracts";
-import { act, fireEvent, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { SessionToolApprovalsList } from "@/components/thread/session-tool-approvals";
 import { createMockClient } from "@/lib/api/mock";
@@ -119,6 +119,48 @@ describe("pending tool approvals in the inbox (#1042 D4)", () => {
     });
     expect(await screen.findByTestId("inbox-approvals-error")).toBeTruthy();
     expect(approvalEntry()).toBeTruthy();
+  });
+
+  it("renders inline approve and deny controls inside the inbox list entry for tool-approval items", async () => {
+    const { client } = await emptyInboxClient();
+    const sent: Array<{ url: string; body: Record<string, unknown> }> = [];
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === PENDING_PATH) return listed([approval]);
+      if (
+        url ===
+          `/api/sessions/${approval.sessionId}/tool-approvals/${approval.approvalId}/decision` &&
+        init?.method === "POST"
+      ) {
+        const body = JSON.parse(String(init.body ?? "{}")) as Record<string, unknown>;
+        sent.push({ url, body });
+        return new Response(
+          JSON.stringify({
+            approval: {
+              ...approval,
+              status: "denied",
+              decision: "deny",
+              decidedAt: "2026-12-14T10:00:05Z",
+              decidedBy: "user",
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return listed([]);
+    });
+
+    renderWithClient(<InboxPage />, client, { withRouter: true });
+    await waitFor(() => expect(approvalEntry()).toBeTruthy());
+    const entry = approvalEntry();
+    if (!entry) throw new Error("expected tool-approval inbox entry");
+    expect(within(entry).getByTestId("approval-allow-once-btn")).toBeTruthy();
+    fireEvent.click(within(entry).getByTestId("approval-deny-btn"));
+    await waitFor(() => expect(sent).toHaveLength(1));
+    expect(sent[0]).toEqual({
+      url: `/api/sessions/${approval.sessionId}/tool-approvals/${approval.approvalId}/decision`,
+      body: { decision: "deny", actionHash: approval.actionHash },
+    });
   });
 });
 

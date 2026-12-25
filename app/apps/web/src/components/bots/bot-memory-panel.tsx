@@ -87,6 +87,9 @@ export function BotMemoryPanel({
   const [editPinned, setEditPinned] = useState(false);
   const [editPriority, setEditPriority] = useState(0);
   const [editExpectedRev, setEditExpectedRev] = useState(0);
+  const [editScopeRef, setEditScopeRef] = useState<string | null>(null);
+  const [editSourceRef, setEditSourceRef] = useState<string | null>(null);
+  const [editExpiresAt, setEditExpiresAt] = useState<number | null>(null);
   const [conflictNoteId, setConflictNoteId] = useState<string | null>(null);
   const [confirmForgetId, setConfirmForgetId] = useState<string | null>(null);
   const [pack, setPack] = useState<BotMemoryPack | null>(null);
@@ -132,6 +135,9 @@ export function BotMemoryPanel({
         body: editBody.trim(),
         pinned: editPinned,
         priority: editPriority,
+        scopeRef: editScopeRef,
+        sourceRef: editSourceRef,
+        expiresAt: editExpiresAt,
       }),
     onSuccess: async () => {
       setEditingNoteId(null);
@@ -231,6 +237,9 @@ export function BotMemoryPanel({
     setEditPinned(note.pinned);
     setEditPriority(note.priority);
     setEditExpectedRev(note.rev);
+    setEditScopeRef(note.scopeRef ?? null);
+    setEditSourceRef(note.sourceRef ?? null);
+    setEditExpiresAt(note.expiresAt ?? null);
     setConflictNoteId(null);
     setConfirmForgetId(null);
     setNotice(null);
@@ -370,6 +379,9 @@ export function BotMemoryPanel({
                             disabled={busy}
                             onClick={() => {
                               setEditExpectedRev(note.rev);
+                              setEditScopeRef(note.scopeRef ?? null);
+                              setEditSourceRef(note.sourceRef ?? null);
+                              setEditExpiresAt(note.expiresAt ?? null);
                               setConflictNoteId(null);
                               setNotice(null);
                             }}
