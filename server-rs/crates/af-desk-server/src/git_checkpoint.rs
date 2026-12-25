@@ -2,13 +2,18 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::time::Duration;
 
+pub use af_desk_db::session_purge::{
+    checkpoint_ref_component as ref_component, legacy_ref_component,
+};
 use af_desk_db::write::new_uuid;
 use tokio::io::AsyncWriteExt;
 
 pub use crate::isolated_git::{configure_isolated_git_cmd, run_isolated_git};
 
 const CHECKPOINT_ROOT: &str = "refs/codeden/checkpoints";
+const CHECKPOINT_CLEANUP_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub struct TempIndexDir(pub PathBuf);
 
@@ -36,24 +41,6 @@ impl Drop for TempIndexDir {
     }
 }
 
-pub fn ref_component(session_id: &str) -> String {
-    let cleaned: String = session_id
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    if cleaned.is_empty() {
-        "_".to_string()
-    } else {
-        cleaned
-    }
-}
-
 pub fn checkpoint_ref(session_id: &str, index: i64) -> String {
     format!("{CHECKPOINT_ROOT}/{}/{index}", ref_component(session_id))
 }
@@ -62,14 +49,48 @@ pub fn session_checkpoint_prefix(session_id: &str) -> String {
     format!("{CHECKPOINT_ROOT}/{}/", ref_component(session_id))
 }
 
+fn legacy_session_checkpoint_prefix(session_id: &str) -> String {
+    format!("{CHECKPOINT_ROOT}/{}/", legacy_ref_component(session_id))
+}
+
+fn has_valid_checkpoint_suffix(prefix: &str, ref_name: &str) -> bool {
+    ref_name
+        .strip_prefix(prefix)
+        .is_some_and(|suffix| !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()))
+}
+
 pub fn is_session_checkpoint_ref(session_id: &str, ref_name: &str) -> bool {
     if session_id.trim().is_empty() {
         return false;
     }
+    has_valid_checkpoint_suffix(&session_checkpoint_prefix(session_id), ref_name)
+}
+
+fn is_legacy_session_checkpoint_ref(session_id: &str, ref_name: &str) -> bool {
+    if session_id.trim().is_empty() {
+        return false;
+    }
+    has_valid_checkpoint_suffix(&legacy_session_checkpoint_prefix(session_id), ref_name)
+}
+
+pub async fn max_session_checkpoint_ref_index(top: &Path, session_id: &str) -> Option<i64> {
+    if session_id.trim().is_empty() {
+        return None;
+    }
+    let pattern = format!("{CHECKPOINT_ROOT}/{}", ref_component(session_id));
     let prefix = session_checkpoint_prefix(session_id);
-    ref_name
-        .strip_prefix(&prefix)
-        .is_some_and(|suffix| !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()))
+    let out = run_isolated_git(top, &["for-each-ref", "--format=%(refname)", &pattern])
+        .await
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix(&prefix))
+        .filter(|suffix| !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()))
+        .filter_map(|suffix| suffix.parse::<i64>().ok())
+        .max()
 }
 
 pub fn is_valid_oid(oid: &str) -> bool {
@@ -147,23 +168,42 @@ async fn resolve_repo_common_dir(top: &Path) -> PathBuf {
             if p.is_relative() { top.join(p) } else { p }
         })
         .unwrap_or_else(|| top.to_path_buf());
-    fs::canonicalize(&resolved).unwrap_or(resolved)
+    tokio::fs::canonicalize(&resolved).await.unwrap_or(resolved)
+}
+
+async fn commit_belongs_to_session(top: &Path, target: &str, session_id: &str) -> bool {
+    let expected_line = format!("Session: {session_id}");
+    let out = run_isolated_git(top, &["log", "-1", "--format=%B", target]).await;
+    match out {
+        Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .any(|line| line.trim_end_matches('\r') == expected_line),
+        _ => false,
+    }
 }
 
 pub async fn cleanup_session_checkpoint_refs(
     repo_candidates: &[PathBuf],
     session_id: &str,
     recorded_refs: &[String],
+    verify_commit_owner: bool,
 ) -> CheckpointCleanupReport {
     let mut report = CheckpointCleanupReport::default();
     if session_id.trim().is_empty() {
         return report;
     }
+    let current_prefix = session_checkpoint_prefix(session_id);
+    let legacy_prefix = legacy_session_checkpoint_prefix(session_id);
+    let has_distinct_legacy = legacy_prefix != current_prefix;
     let pattern = format!("{CHECKPOINT_ROOT}/{}", ref_component(session_id));
     let mut seen_common_dirs = HashSet::new();
 
     for candidate in repo_candidates {
-        if candidate.as_os_str().is_empty() || !candidate.is_dir() {
+        if candidate.as_os_str().is_empty()
+            || !tokio::fs::metadata(candidate)
+                .await
+                .is_ok_and(|meta| meta.is_dir())
+        {
             report.skipped_repos += 1;
             continue;
         }
@@ -199,6 +239,12 @@ pub async fn cleanup_session_checkpoint_refs(
                         continue;
                     }
                     let expected = oid.filter(|s| is_valid_oid(s)).map(ToString::to_string);
+                    let owner_target = expected.as_deref().unwrap_or(ref_name);
+                    if verify_commit_owner
+                        && !commit_belongs_to_session(&top, owner_target, session_id).await
+                    {
+                        continue;
+                    }
                     targets.insert(ref_name.to_string(), expected);
                 }
             }
@@ -206,6 +252,8 @@ pub async fn cleanup_session_checkpoint_refs(
                 for ref_name in recorded_refs {
                     if is_session_checkpoint_ref(session_id, ref_name)
                         && ref_exists(&top, ref_name).await
+                        && (!verify_commit_owner
+                            || commit_belongs_to_session(&top, ref_name, session_id).await)
                     {
                         targets.entry(ref_name.clone()).or_insert(None);
                     }
@@ -213,17 +261,61 @@ pub async fn cleanup_session_checkpoint_refs(
             }
         }
 
-        for (ref_name, expected_oid) in targets {
-            if !is_session_checkpoint_ref(session_id, &ref_name) {
+        if has_distinct_legacy {
+            for ref_name in recorded_refs {
+                if !is_legacy_session_checkpoint_ref(session_id, ref_name) {
+                    continue;
+                }
+                let oid = run_isolated_git(&top, &["rev-parse", "--verify", "--quiet", ref_name])
+                    .await
+                    .ok()
+                    .filter(|out| out.status.success())
+                    .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
+                    .filter(|s| is_valid_oid(s));
+                let Some(oid) = oid else {
+                    continue;
+                };
+                if commit_belongs_to_session(&top, &oid, session_id).await {
+                    targets.entry(ref_name.clone()).or_insert(Some(oid));
+                }
+            }
+        }
+
+        if targets.is_empty() {
+            continue;
+        }
+        let mut stdin_buf = String::new();
+        for (ref_name, expected_oid) in &targets {
+            if ref_name
+                .bytes()
+                .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+            {
                 continue;
             }
-            let deleted = match expected_oid.as_deref() {
-                Some(oid) => run_isolated_git(&top, &["update-ref", "-d", &ref_name, oid]).await,
-                None => run_isolated_git(&top, &["update-ref", "-d", &ref_name]).await,
-            };
-            match deleted {
-                Ok(out) if out.status.success() => report.deleted_refs.push(ref_name),
-                _ => report.failed_refs += 1,
+            match expected_oid.as_deref() {
+                Some(oid) => stdin_buf.push_str(&format!("delete {ref_name} {oid}\n")),
+                None => stdin_buf.push_str(&format!("delete {ref_name}\n")),
+            }
+        }
+        if stdin_buf.is_empty() {
+            continue;
+        }
+        let deleted = tokio::time::timeout(
+            CHECKPOINT_CLEANUP_TIMEOUT,
+            run_isolated_git_env(
+                &top,
+                &["update-ref", "--stdin"],
+                &[],
+                Some(stdin_buf.as_bytes()),
+            ),
+        )
+        .await;
+        match deleted {
+            Ok(Ok(out)) if out.status.success() => {
+                report.deleted_refs.extend(targets.into_keys());
+            }
+            _ => {
+                report.failed_refs += targets.len();
             }
         }
     }
@@ -441,6 +533,7 @@ mod tests {
             &[wt_dir.clone(), repo.clone()],
             "s-del",
             &tampered_recorded,
+            false,
         )
         .await;
         assert_eq!(
@@ -458,7 +551,7 @@ mod tests {
         assert_eq!(git_ok(&repo, &["rev-parse", same_name_branch]).await, sha1);
 
         let missing = repo.join("does-not-exist");
-        let missing_report = cleanup_session_checkpoint_refs(&[missing], "s-del", &[]).await;
+        let missing_report = cleanup_session_checkpoint_refs(&[missing], "s-del", &[], false).await;
         assert_eq!(missing_report.skipped_repos, 1);
         assert_eq!(missing_report.failed_refs, 0);
 
@@ -468,6 +561,92 @@ mod tests {
         )
         .await;
         let _ = fs::remove_dir_all(&wt_dir);
+        let _ = fs::remove_dir_all(&repo);
+    }
+
+    #[tokio::test]
+    async fn ref_component_is_injective_and_protects_underscore_session_and_legacy_commits() {
+        let (repo, sha1, _sha2) = init_temp_repo("injective").await;
+        assert_ne!(ref_component("s.1"), ref_component("s_1"));
+        assert_ne!(ref_component("s.1"), ref_component("s/1"));
+        assert_ne!(
+            ref_component("s_1--x0000000000000000"),
+            ref_component("s.1")
+        );
+        assert_eq!(ref_component("s_1"), "s_1");
+        assert_eq!(ref_component("s-1"), "s-1");
+
+        let dot_ref = checkpoint_ref("s.1", 0);
+        let under_ref = checkpoint_ref("s_1", 0);
+        assert_ne!(dot_ref, under_ref);
+
+        let tree = git_ok(&repo, &["rev-parse", "HEAD^{tree}"]).await;
+        let envs = [
+            ("GIT_AUTHOR_NAME", "Test"),
+            ("GIT_AUTHOR_EMAIL", "test@localhost"),
+            ("GIT_COMMITTER_NAME", "Test"),
+            ("GIT_COMMITTER_EMAIL", "test@localhost"),
+        ];
+        let mk_commit = |session_id: &str| {
+            let repo = repo.clone();
+            let tree = tree.clone();
+            let msg = format!("AgentFlow checkpoint 0\n\nSession: {session_id}\n");
+            async move {
+                let out = run_isolated_git_env(
+                    &repo,
+                    &["commit-tree", &tree, "-F", "-"],
+                    &envs,
+                    Some(msg.as_bytes()),
+                )
+                .await
+                .expect("commit-tree");
+                assert!(out.status.success());
+                String::from_utf8_lossy(&out.stdout).trim().to_string()
+            }
+        };
+        let dot_commit = mk_commit("s.1").await;
+        let under_commit = mk_commit("s_1").await;
+
+        update_checkpoint_ref_cas(&repo, "s.1", &dot_ref, &dot_commit, None, "cp")
+            .await
+            .expect("dot ref");
+        update_checkpoint_ref_cas(&repo, "s_1", &under_ref, &under_commit, None, "cp")
+            .await
+            .expect("under ref");
+
+        let report = cleanup_session_checkpoint_refs(
+            std::slice::from_ref(&repo),
+            "s.1",
+            &[under_ref.clone()],
+            true,
+        )
+        .await;
+        assert_eq!(report.deleted_refs, vec![dot_ref.clone()]);
+        assert_eq!(report.failed_refs, 0);
+        assert!(!ref_exists(&repo, &dot_ref).await);
+        assert_eq!(
+            git_ok(&repo, &["rev-parse", &under_ref]).await,
+            under_commit
+        );
+
+        let legacy_dot_ref = "refs/codeden/checkpoints/s_1/1".to_string();
+        let legacy_dot_commit = mk_commit("s.1").await;
+        git_ok(&repo, &["update-ref", &legacy_dot_ref, &legacy_dot_commit]).await;
+        let legacy_report = cleanup_session_checkpoint_refs(
+            std::slice::from_ref(&repo),
+            "s.1",
+            &[under_ref.clone(), legacy_dot_ref.clone()],
+            true,
+        )
+        .await;
+        assert_eq!(legacy_report.deleted_refs, vec![legacy_dot_ref.clone()]);
+        assert!(!ref_exists(&repo, &legacy_dot_ref).await);
+        assert_eq!(
+            git_ok(&repo, &["rev-parse", &under_ref]).await,
+            under_commit
+        );
+
+        assert!(is_valid_oid(&sha1));
         let _ = fs::remove_dir_all(&repo);
     }
 }

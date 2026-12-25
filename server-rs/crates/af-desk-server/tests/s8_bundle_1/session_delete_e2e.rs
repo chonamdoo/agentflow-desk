@@ -731,6 +731,159 @@ async fn deletion_cleans_only_session_checkpoint_refs_and_ignores_missing_repo()
 }
 
 #[tokio::test]
+async fn deletion_of_removed_worktree_cleans_shared_repo_checkpoint_refs() {
+    let root = temp_root("wt-removed-cp");
+    let server = start(&root).await;
+    seed_conversation(&root, "s-wt");
+
+    let main_repo = root.join("main-repo");
+    fs::create_dir_all(&main_repo).expect("main repo dir");
+    git(&main_repo, &["init", "-q", "-b", "main"]);
+    fs::write(main_repo.join("f.txt"), "base").expect("write base");
+    git(&main_repo, &["add", "f.txt"]);
+    git(&main_repo, &["commit", "-q", "-m", "base"]);
+    let sha = git(&main_repo, &["rev-parse", "HEAD"]).trim().to_string();
+
+    let wt_dir = root.join("wt-session");
+    git(
+        &main_repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "wt-branch",
+            &wt_dir.to_string_lossy(),
+        ],
+    );
+    let wt_ref = af_desk_server::routes_batch3::derived_sessions::checkpoint_ref("s-wt", 0);
+    let other_ref = af_desk_server::routes_batch3::derived_sessions::checkpoint_ref("s-keep", 0);
+    git(&wt_dir, &["update-ref", &wt_ref, &sha]);
+    git(&wt_dir, &["update-ref", &other_ref, &sha]);
+    git(
+        &main_repo,
+        &["worktree", "remove", "--force", &wt_dir.to_string_lossy()],
+    );
+    assert!(!wt_dir.exists());
+
+    change(
+        &root,
+        &format!(
+            "INSERT INTO projects (id, kind, name, slug, path, created_at, updated_at)
+                 VALUES ('p-wt', 'repo', 'wt-proj', 'wt-proj', '{main_repo}',
+                         '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');
+             UPDATE sessions
+                 SET project_id = 'p-wt', cwd = '{wt_dir}', worktree_path = '{wt_dir}'
+                 WHERE id = 's-wt';
+             INSERT INTO checkpoints (session_id, idx, ref, commit_sha, turn_id, created_at)
+                 VALUES ('s-wt', 0, '{wt_ref}', '{sha}', 'turn-1', '2026-12-01T00:00:00Z');",
+            main_repo = main_repo.display(),
+            wt_dir = wt_dir.display()
+        ),
+    );
+
+    let (status, body) = delete(server.port(), "s-wt").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let refs = git(
+        &main_repo,
+        &["for-each-ref", "--format=%(refname) %(objectname)"],
+    );
+    assert!(
+        !refs.contains(&format!("{wt_ref} ")),
+        "wt ref leaked: {refs}"
+    );
+    assert!(
+        refs.contains(&format!("{other_ref} {sha}")),
+        "other ref disturbed: {refs}"
+    );
+    assert!(
+        refs.contains(&format!("refs/heads/main {sha}")),
+        "main branch disturbed: {refs}"
+    );
+    assert!(
+        refs.contains(&format!("refs/heads/wt-branch {sha}")),
+        "wt branch disturbed: {refs}"
+    );
+
+    server.shutdown().await;
+    let _ = fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn deletion_of_dot_session_preserves_underscore_session_checkpoint_refs() {
+    let root = temp_root("dot-vs-under");
+    let server = start(&root).await;
+    seed_conversation(&root, "s.1");
+    seed_conversation(&root, "s_1");
+
+    let repo = root.join("repo");
+    fs::create_dir_all(&repo).expect("repo dir");
+    git(&repo, &["init", "-q", "-b", "main"]);
+    fs::write(repo.join("f.txt"), "base").expect("write base");
+    git(&repo, &["add", "f.txt"]);
+    git(&repo, &["commit", "-q", "-m", "base"]);
+
+    let dot_ref = af_desk_server::routes_batch3::derived_sessions::checkpoint_ref("s.1", 0);
+    let under_ref = af_desk_server::routes_batch3::derived_sessions::checkpoint_ref("s_1", 0);
+    assert_ne!(dot_ref, under_ref);
+    let dot_sha = git(
+        &repo,
+        &[
+            "commit-tree",
+            "HEAD^{tree}",
+            "-m",
+            "AgentFlow checkpoint 0\n\nSession: s.1\n",
+        ],
+    )
+    .trim()
+    .to_string();
+    let under_sha = git(
+        &repo,
+        &[
+            "commit-tree",
+            "HEAD^{tree}",
+            "-m",
+            "AgentFlow checkpoint 0\n\nSession: s_1\n",
+        ],
+    )
+    .trim()
+    .to_string();
+    git(&repo, &["update-ref", &dot_ref, &dot_sha]);
+    git(&repo, &["update-ref", &under_ref, &under_sha]);
+
+    change(
+        &root,
+        &format!(
+            "UPDATE sessions SET cwd = '{repo}', worktree_path = NULL WHERE id IN ('s.1', 's_1');
+             INSERT INTO checkpoints (session_id, idx, ref, commit_sha, turn_id, created_at)
+                 VALUES
+                 ('s.1', 0, '{dot_ref}', '{dot_sha}', 'turn-1', '2026-12-01T00:00:00Z'),
+                 ('s_1', 0, '{under_ref}', '{under_sha}', 'turn-1', '2026-12-01T00:00:00Z');",
+            repo = repo.display()
+        ),
+    );
+
+    let (status, body) = delete(server.port(), "s.1").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let refs = git(
+        &repo,
+        &["for-each-ref", "--format=%(refname) %(objectname)"],
+    );
+    assert!(
+        !refs.contains(&format!("{dot_ref} ")),
+        "dot ref leaked: {refs}"
+    );
+    assert!(
+        refs.contains(&format!("{under_ref} {under_sha}")),
+        "underscore ref disturbed: {refs}"
+    );
+
+    server.shutdown().await;
+    let _ = fs::remove_dir_all(root);
+}
+
+#[tokio::test]
 async fn conversation_bound_to_a_run_is_deleted_only_when_the_run_is_over() {
     let root = temp_root("bound-run");
     let server = start(&root).await;

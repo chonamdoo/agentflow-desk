@@ -87,12 +87,24 @@ pub(super) async fn handle_delete_session(
             if !deleted.cwd.trim().is_empty() {
                 repo_candidates.push(PathBuf::from(&deleted.cwd));
             }
-            let _ = crate::git_checkpoint::cleanup_session_checkpoint_refs(
+            if let Some(ref proj) = deleted.project_path
+                && !proj.trim().is_empty()
+            {
+                repo_candidates.push(PathBuf::from(proj));
+            }
+            let report = crate::git_checkpoint::cleanup_session_checkpoint_refs(
                 &repo_candidates,
                 &deleted.id,
                 &deleted.checkpoint_refs,
+                deleted.has_shared_ref_component,
             )
             .await;
+            if report.failed_refs > 0 {
+                eprintln!(
+                    "session delete: failed to clean {} checkpoint ref(s) for {}",
+                    report.failed_refs, deleted.id
+                );
+            }
             sync_db_events_and_notify(ctx.db, ctx.realtime).await;
             json_response_opts(
                 StatusCode::OK,
