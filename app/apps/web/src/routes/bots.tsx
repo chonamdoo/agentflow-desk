@@ -588,6 +588,7 @@ function ScopedBotsPage({
   const recentBotEventsRef = useRef(new Map<string, number>());
   const liveRefreshQueuedRef = useRef(false);
   const hydrationSeqRef = useRef(0);
+  const estopEventsRef = useRef(0);
   const writeModeSeqRef = useRef(new Map<string, number>());
   const hydrationAbortRef = useRef<AbortController | null>(null);
   const botScopeSeqRef = useRef(0);
@@ -686,6 +687,7 @@ function ScopedBotsPage({
     async (signal?: AbortSignal) => {
       const seq = ++hydrationSeqRef.current;
       const roomIdAtStart = selectedRoomIdRef.current;
+      const estopEventsAtStart = estopEventsRef.current;
       hydrationAbortRef.current?.abort();
       const localController = new AbortController();
       hydrationAbortRef.current = localController;
@@ -710,7 +712,7 @@ function ScopedBotsPage({
         const loaded = hydrated.status;
         if (loaded) {
           setStatus((prev) =>
-            prev && (prev.estopEpoch ?? 0) > (loaded.estopEpoch ?? 0)
+            prev && estopEventsRef.current !== estopEventsAtStart
               ? { ...loaded, estop: prev.estop, estopEpoch: prev.estopEpoch }
               : loaded,
           );
@@ -1032,6 +1034,7 @@ function ScopedBotsPage({
 
       switch (event.type) {
         case "bot.estop_changed":
+          estopEventsRef.current += 1;
           setStatus((prev) => ({
             estop: event.payload.active,
             estopEpoch: event.payload.estopEpoch,

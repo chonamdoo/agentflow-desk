@@ -1320,6 +1320,7 @@ describe("Track 2A BotsPage Live Hydration, Tickets, Callbacks, E-Stop, Packs & 
 
   it("keeps global estop off when one bot computer stream reports estop while keeping user_takeover redaction", async () => {
     vi.stubGlobal("EventSource", FakeEventSource);
+    let globalEstop = false;
     vi.spyOn(URL, "createObjectURL").mockImplementation(() => "blob:live/single-estop");
     vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
 
@@ -1341,8 +1342,8 @@ describe("Track 2A BotsPage Live Hydration, Tickets, Callbacks, E-Stop, Packs & 
       const path = new URL(String(input), "http://127.0.0.1:4317").pathname;
       if (path === "/api/bots/status") {
         return jsonResponse({
-          estop: false,
-          estopEpoch: 1,
+          estop: globalEstop,
+          estopEpoch: globalEstop ? 2 : 1,
           runDriverRunning: true,
           classBEnabled: true,
           arbiterOwner: "bot",
@@ -1482,6 +1483,7 @@ describe("Track 2A BotsPage Live Hydration, Tickets, Callbacks, E-Stop, Packs & 
       expect(statusBar.textContent).toContain("정상 동작 중");
       expect(statusBar.textContent).not.toContain("전체 봇 멈춤 활성");
 
+      globalEstop = true;
       act(() => {
         wsListener?.({
           type: "bot_event",
