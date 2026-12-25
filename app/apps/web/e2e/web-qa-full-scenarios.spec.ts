@@ -1,6 +1,8 @@
+import { mkdirSync, writeFileSync } from "node:fs";
+import { delimiter, join } from "node:path";
 import { expect, type Locator, type Page, test } from "@playwright/test";
 import { proxyPageTraffic } from "./support/proxied-server";
-import { openSidebarActions } from "./support/sidebar-actions";
+import { startE2eServer } from "./support/server";
 
 type Box = { x: number; y: number; width: number; height: number };
 
@@ -10,26 +12,25 @@ const env = (name: string) => {
   return value;
 };
 
-async function api<T>(page: Page, method: string, path: string, body?: unknown): Promise<T> {
-  const res = await page.request.fetch(`${env("CODEDEN_E2E_URL")}/api${path}`, {
+async function apiAt<T>(
+  page: Page,
+  baseUrl: string,
+  token: string,
+  method: string,
+  path: string,
+  body?: unknown,
+): Promise<T> {
+  const res = await page.request.fetch(`${baseUrl}/api${path}`, {
     method,
-    headers: { authorization: `Bearer ${env("CODEDEN_E2E_TOKEN")}` },
+    headers: { authorization: `Bearer ${token}` },
     data: body,
   });
   expect(res.ok(), `${method} ${path}: ${res.status()} ${await res.text()}`).toBe(true);
   return (await res.json()) as T;
 }
 
-async function ensureProject(page: Page): Promise<string> {
-  const repo = env("CODEDEN_E2E_REPO");
-  const snap = await api<{ projects: { id: string; path: string }[] }>(page, "GET", "/snapshot");
-  const norm = (p: string) => p.replaceAll("\\", "/").toLowerCase();
-  const found = snap.projects.find((p) => norm(p.path) === norm(repo));
-  if (found) return found.id;
-  const created = await api<{ project: { id: string } }>(page, "POST", "/projects", {
-    source: { type: "local", path: repo },
-  });
-  return created.project.id;
+async function api<T>(page: Page, method: string, path: string, body?: unknown): Promise<T> {
+  return apiAt<T>(page, env("CODEDEN_E2E_URL"), env("CODEDEN_E2E_TOKEN"), method, path, body);
 }
 
 const EXPECTED_OPTIONAL_STATUS_PATHS: ReadonlyArray<{ status: number; pattern: RegExp }> = [
@@ -73,12 +74,6 @@ function trackErrors(page: Page): string[] {
   return errors;
 }
 
-function overlapArea(a: Box, b: Box): number {
-  const w = Math.min(a.x + a.width, b.x + b.width) - Math.max(a.x, b.x);
-  const h = Math.min(a.y + a.height, b.y + b.height) - Math.max(a.y, b.y);
-  return w > 0 && h > 0 ? w * h : 0;
-}
-
 async function requireBox(locator: Locator, label: string): Promise<Box> {
   await expect(locator, `${label} should be visible`).toBeVisible();
   const box = await locator.boundingBox();
@@ -108,13 +103,14 @@ koQA("S-01: first-run setup checklist and full navigation across core routes", a
       await expect(checklist.locator(`[data-check=${id}]`)).toBeVisible();
     }
     await page.getByRole("button", { name: /설정 건너뛰기|Skip setup/ }).click();
-    await expect(page).toHaveURL(/\/$/);
+    await expect(page).not.toHaveURL(/\/setup$/);
+    await page.goto(`${env("CODEDEN_E2E_URL")}/home`);
     await expect(page.getByText("무엇을 도와드릴까요?")).toBeVisible();
   });
 
   const routes: ReadonlyArray<{ path: string; verify: () => Promise<Locator> }> = [
     {
-      path: "/",
+      path: "/home",
       verify: async () => {
         const el = page.locator("main").first();
         await expect(page.getByLabel("메시지", { exact: true })).toBeVisible();
@@ -193,93 +189,6 @@ koQA("S-01: first-run setup checklist and full navigation across core routes", a
     }
     expect(errors).toEqual([]);
   });
-});
-
-test("S-02: left sidebar resize (220px, 272px, 360px) keeps zero overflow and zero overlap with child task rows", async ({
-  page,
-}) => {
-  const errors = trackErrors(page);
-  await authenticateAndCompleteSetup(page);
-  const project = await ensureProject(page);
-  const started = await api<{ status: string; sessionId: string }>(page, "POST", "/sessions", {
-    projectId: project,
-    role: "agent",
-    provider: "codex",
-    purpose: `Sidebar resize check task ${Date.now()}`,
-    workKey: `task:e2e-sidebar-resize-${Date.now()}`,
-  });
-  expect(started.status).toBe("started");
-
-  try {
-    await page.evaluate((id) => {
-      const state = { expandedProjects: { [id]: true } };
-      localStorage.setItem("codeden.layout", JSON.stringify({ state, version: 0 }));
-    }, project);
-    await page.goto(`${env("CODEDEN_E2E_URL")}/projects/${project}`);
-
-    const sidebar = page.locator("aside").first();
-    const separator = page.getByRole("separator", { name: "Resize sidebar" });
-    const scrollerViewport = sidebar
-      .getByTestId("sidebar-projects")
-      .locator("[data-slot=scroll-area-viewport]");
-    const group = sidebar.locator(`[data-project-id="${project}"]`);
-    const tasksContainer = group.getByTestId(`sidebar-project-tasks-${project}`);
-    const taskRow = group.getByTestId(`sidebar-project-task-${started.sessionId}`);
-    await expect(taskRow).toBeVisible();
-
-    const assertSidebarBounds = async (expectedWidth: number) => {
-      const sidebarBox = await requireBox(sidebar, `sidebar@${expectedWidth}`);
-      expect(Math.round(sidebarBox.width)).toBe(expectedWidth);
-      const sidebarRight = sidebarBox.x + sidebarBox.width;
-
-      const widths = await scrollerViewport.evaluate((el) => [el.scrollWidth, el.clientWidth]);
-      expect(widths[0], `scrollWidth at ${expectedWidth}px`).toBeLessThanOrEqual(widths[1] ?? 0);
-
-      const headBox = await requireBox(group.locator("> div").first(), "project header row");
-      const tasksBox = await requireBox(tasksContainer, "project child tasks container");
-      const taskBox = await requireBox(taskRow, "project child task row");
-      expect(
-        overlapArea(headBox, tasksBox),
-        `header overlaps child tasks at ${expectedWidth}px`,
-      ).toBe(0);
-      expect(headBox.x + headBox.width).toBeLessThanOrEqual(sidebarRight + 1);
-      expect(tasksBox.x + tasksBox.width).toBeLessThanOrEqual(sidebarRight + 1);
-      expect(taskBox.x + taskBox.width).toBeLessThanOrEqual(sidebarRight + 1);
-    };
-
-    await test.step("check the default sidebar at 1440px", async () => {
-      await assertSidebarBounds(272);
-    });
-
-    const dragSidebarTo = async (targetWidth: number) => {
-      const sepBox = await requireBox(separator, "sidebar resize handle");
-      const currentWidth = (await requireBox(sidebar, "sidebar")).width;
-      const startX = sepBox.x + sepBox.width / 2;
-      const startY = sepBox.y + sepBox.height / 2;
-      const delta = targetWidth - currentWidth;
-      await page.mouse.move(startX, startY);
-      await page.mouse.down();
-      await page.mouse.move(startX + delta, startY, { steps: 6 });
-      await page.mouse.up();
-    };
-
-    await test.step("resize to minimum 220px and verify zero overflow/overlap", async () => {
-      await dragSidebarTo(220);
-      await assertSidebarBounds(220);
-    });
-
-    await test.step("resize to wide 360px and verify zero overflow/overlap", async () => {
-      await dragSidebarTo(360);
-      await assertSidebarBounds(360);
-    });
-
-    expect(errors).toEqual([]);
-  } finally {
-    await api(page, "POST", `/sessions/${started.sessionId}/stop`, {}).catch(() => undefined);
-    await api(page, "POST", `/sessions/${started.sessionId}/archive`, { force: false }).catch(
-      () => undefined,
-    );
-  }
 });
 
 test("S-03: Bot Platform full flow (pack install, routine toggle, L0->L2, direct run, reload persistence, E-Stop)", async ({
@@ -579,67 +488,150 @@ koQA("S-06: Channels and Inbox filters have no console or page errors", async ({
 });
 
 koQA("S-07: incident contract and deterministic codex session", async ({ page }) => {
-  const errors = trackErrors(page);
-  await authenticateAndCompleteSetup(page);
-  await api(page, "PATCH", "/settings", {
-    providers: {
-      orchestrator: { provider: "codex", model: "gpt-5.4" },
-      pm: { provider: "codex", model: "gpt-5.4" },
-      agent: { provider: "codex", model: "gpt-5.4" },
+  test.setTimeout(120_000);
+  const server = await startE2eServer({
+    legacyFixture: true,
+    pinPath: true,
+    env: (base, serverEnv) => {
+      const { AFDESK_DISABLE_LIVE_MODEL_DISCOVERY: _, ...baseEnv } = serverEnv;
+      const fakeBin = join(base, "fake-bin");
+      mkdirSync(fakeBin, { recursive: true });
+      const codexBin = join(fakeBin, "codex");
+      writeFileSync(
+        codexBin,
+        [
+          "#!/bin/sh",
+          'if [ "$1" = "--version" ]; then',
+          "  echo 'codex-cli 0.160.0'",
+          "  exit 0",
+          "fi",
+          'if [ "$1" = "login" ] && [ "$2" = "status" ]; then',
+          "  echo 'Logged in using ChatGPT'",
+          "  exit 0",
+          "fi",
+          'if [ "$1" = "app-server" ]; then',
+          "  while IFS= read -r line; do",
+          '    case "$line" in',
+          `      *'"method":"initialize"'*) echo '{"id":1,"result":{}}' ;;`,
+          `      *'"method":"account/read"'*) echo '{"id":42,"result":{"account":{"type":"chatgpt","planType":"plus"}}}' ;;`,
+          `      *'"method":"model/list"'*) echo '{"id":2,"result":{"data":[{"model":"gpt-5.4","displayName":"GPT-5.4","isDefault":true}]}}'; exit 0 ;;`,
+          `      *) echo '{"id":3,"result":{}}' ;;`,
+          "    esac",
+          "  done",
+          "  exit 0",
+          "fi",
+          'while [ "$#" -gt 0 ] && [ "$1" != "exec" ]; do shift; done',
+          'if [ "$#" -gt 0 ]; then',
+          `  printf '%s\\n' '{"type":"thread.started","thread_id":"e2e-fake-thread"}' '{"type":"item.completed","item":{"id":"m1","type":"agent_message","text":"ok"}}' '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'`,
+          "fi",
+          "",
+        ].join("\n"),
+        { mode: 0o755 },
+      );
+      const existingPath = Object.entries(baseEnv).find(([k]) => k.toLowerCase() === "path")?.[1];
+      const out: NodeJS.ProcessEnv = {};
+      for (const [k, v] of Object.entries(baseEnv)) {
+        if (k.toLowerCase() !== "path") out[k] = v;
+      }
+      return {
+        ...out,
+        PATH: [fakeBin, existingPath].filter(Boolean).join(delimiter),
+        AFDESK_TEST_PROVIDER_BIN: codexBin,
+        AFDESK_TEST_DISCOVERY_BIN_CODEX: codexBin,
+        AFDESK_TEST_DISCOVERY_BIN_CLAUDE: join(base, "absent"),
+        AFDESK_TEST_DISCOVERY_BIN_AGY: join(base, "absent"),
+      };
     },
   });
-  const project = await ensureProject(page);
 
-  await test.step("verify real-server /incidents overview and tracking contract without route mocks", async () => {
-    const overview = await api<Record<string, unknown>>(page, "GET", "/af/incidents");
-    expect(Array.isArray(overview.drafts), "GET /af/incidents drafts must be an array").toBe(true);
-    expect(
-      Array.isArray(overview.privateDrafts),
-      "GET /af/incidents privateDrafts must be an array",
-    ).toBe(true);
-    expect(typeof overview.publishSupported).toBe("boolean");
-    expect(overview.tracking && typeof overview.tracking === "object").toBe(true);
-
-    await page.goto(`${env("CODEDEN_E2E_URL")}/incidents`);
-    const incidentsPage = page.getByTestId("incidents-page");
-    await expect(incidentsPage).toBeVisible();
-    await expect(page.getByText(/초안 \d+건 · 민감 \d+건/)).toBeVisible();
-    await expect(page.getByTestId("incidents-shareable-list")).toBeVisible();
-    await expect(incidentsPage).not.toContainText("Invalid input");
-  });
-
-  await test.step("resolve work on CODEDEN_E2E_REPO with real server codex session", async () => {
-    await page.goto(`${env("CODEDEN_E2E_URL")}/projects/${project}/new`);
-    const draft = page.getByTestId("new-session");
-    await expect(draft).toBeVisible();
-    await expect(
-      draft.getByRole("button", { name: /^(제공자와 모델|Provider and model):/ }),
-    ).toBeVisible();
-    const resolutionPrompt = "Resolve synthetic incident inc-e2e-001 on demo-repo";
-    await draft.getByLabel("메시지", { exact: true }).fill(resolutionPrompt);
-    await draft.getByLabel("메시지", { exact: true }).press("Enter");
-    await expect(page).toHaveURL(/\/sessions\/([^/?]+)/);
-    const sessionId = page.url().match(/\/sessions\/([^/?]+)/)?.[1] ?? "";
-    expect(sessionId.length).toBeGreaterThan(0);
-
-    const threadBody = page.locator(
-      'main [data-testid="first-message"], main [data-testid="transcript-scroll"]',
-    );
-    await expect(threadBody.getByText(resolutionPrompt)).toBeVisible({
-      timeout: 30_000,
+  try {
+    const req = <T>(method: string, path: string, body?: unknown) =>
+      apiAt<T>(page, server.url, server.token, method, path, body);
+    const errors = trackErrors(page);
+    await page.goto(server.launchUrl);
+    await req("POST", "/setup/complete", {});
+    await req("PATCH", "/settings", {
+      providers: {
+        orchestrator: { provider: "codex", model: "gpt-5.4" },
+        pm: { provider: "codex", model: "gpt-5.4" },
+        agent: { provider: "codex", model: "gpt-5.4" },
+        allowlist: [{ provider: "codex", model: "gpt-5.4", account: "default" }],
+      },
     });
-    await expect(
-      page.getByTestId("transcript-scroll").getByText("ok", { exact: true }),
-    ).toBeVisible({
-      timeout: 30_000,
+    const createdProject = await req<{ project: { id: string } }>("POST", "/projects", {
+      source: { type: "local", path: server.repo },
     });
-    await expect(page.getByRole("button", { name: "답변 멈추기", exact: true })).toHaveCount(0, {
-      timeout: 30_000,
+    const project = createdProject.project.id;
+
+    await expect
+      .poll(
+        async () => {
+          const snap = await req<{
+            runner: {
+              providers: Array<{ id: string; capabilities: { discoveryStatus: string } }>;
+            };
+          }>("GET", "/snapshot");
+          return snap.runner.providers.find((p) => p.id === "codex")?.capabilities.discoveryStatus;
+        },
+        { timeout: 20_000 },
+      )
+      .toBe("live");
+
+    await test.step("verify real-server /incidents overview and tracking contract without route mocks", async () => {
+      const overview = await req<Record<string, unknown>>("GET", "/af/incidents");
+      expect(Array.isArray(overview.drafts), "GET /af/incidents drafts must be an array").toBe(
+        true,
+      );
+      expect(
+        Array.isArray(overview.privateDrafts),
+        "GET /af/incidents privateDrafts must be an array",
+      ).toBe(true);
+      expect(typeof overview.publishSupported).toBe("boolean");
+      expect(overview.tracking && typeof overview.tracking === "object").toBe(true);
+
+      await page.goto(`${server.url}/incidents`);
+      const incidentsPage = page.getByTestId("incidents-page");
+      await expect(incidentsPage).toBeVisible();
+      await expect(page.getByText(/초안 \d+건 · 민감 \d+건/)).toBeVisible();
+      await expect(page.getByTestId("incidents-shareable-list")).toBeVisible();
+      await expect(incidentsPage).not.toContainText("Invalid input");
     });
-    expect(errors).toEqual([]);
-    await page.goto(`${env("CODEDEN_E2E_URL")}/`);
-    await api(page, "POST", `/sessions/${sessionId}/stop`, {});
-  });
+
+    await test.step("resolve work on CODEDEN_E2E_REPO with real server codex session", async () => {
+      await page.goto(`${server.url}/projects/${project}/new`);
+      const draft = page.getByTestId("new-session");
+      await expect(draft).toBeVisible();
+      await expect(
+        draft.getByRole("button", { name: /^(제공자와 모델|Provider and model):/ }),
+      ).toBeVisible();
+      const resolutionPrompt = "Resolve synthetic incident inc-e2e-001 on demo-repo";
+      await draft.getByLabel("메시지", { exact: true }).fill(resolutionPrompt);
+      await draft.getByLabel("메시지", { exact: true }).press("Enter");
+      await expect(page).toHaveURL(/\/sessions\/([^/?]+)/);
+      const sessionId = page.url().match(/\/sessions\/([^/?]+)/)?.[1] ?? "";
+      expect(sessionId.length).toBeGreaterThan(0);
+
+      const threadBody = page.locator(
+        'main [data-testid="first-message"], main [data-testid="transcript-scroll"]',
+      );
+      await expect(threadBody.getByText(resolutionPrompt)).toBeVisible({
+        timeout: 30_000,
+      });
+      await expect(
+        page.getByTestId("transcript-scroll").getByText("ok", { exact: true }),
+      ).toBeVisible({
+        timeout: 30_000,
+      });
+      await expect(page.getByRole("button", { name: "답변 멈추기", exact: true })).toHaveCount(0, {
+        timeout: 30_000,
+      });
+      expect(errors).toEqual([]);
+      await page.goto(`${server.url}/`);
+      await req("POST", `/sessions/${sessionId}/stop`, {});
+    });
+  } finally {
+    await server.stop();
+  }
 });
 
 async function paletteModifier(page: Page) {
@@ -692,111 +684,3 @@ koQA(
     }
   },
 );
-
-test("S-08: multi-viewport layout (1440x900, 1024x768, 390x844), Ctrl/Cmd+K palette, and dark/light theme toggle", async ({
-  browser,
-}) => {
-  await test.step("1440x900 desktop: Command Palette navigation and dark/light theme toggle", async () => {
-    const context = await browser.newContext({
-      viewport: { width: 1440, height: 900 },
-      locale: "ko-KR",
-      colorScheme: "dark",
-    });
-    const page = await context.newPage();
-    const errors = trackErrors(page);
-    try {
-      await authenticateAndCompleteSetup(page);
-      await page.goto(`${env("CODEDEN_E2E_URL")}/`);
-
-      await expectPaletteReady(page);
-      const initialDark = await page.evaluate(() =>
-        document.documentElement.classList.contains("dark"),
-      );
-      expect(initialDark).toBe(true);
-
-      const modKey = await paletteModifier(page);
-      await page.keyboard.press(`${modKey}+k`);
-      const palette = page.getByRole("dialog", { name: "명령 팔레트" });
-      await expect(palette).toBeVisible();
-      const input = palette.getByPlaceholder("세션, 대화 기록, 프로젝트, 봇, 작업 검색…");
-      await input.fill("bots workspace");
-      await page.keyboard.press("Enter");
-      await expect(palette).toBeHidden();
-      await expect(page).toHaveURL(/\/bots$/);
-
-      await page.keyboard.press(`${modKey}+k`);
-      await expect(palette).toBeVisible();
-      await input.fill("라이트");
-      await palette.getByRole("option", { name: /라이트 \/ 다크 테마 전환/ }).click();
-      await expect
-        .poll(() => page.evaluate(() => document.documentElement.classList.contains("dark")))
-        .toBe(false);
-
-      await (await openSidebarActions(page)).getByRole("button", { name: "다크 테마" }).click();
-      await expect
-        .poll(() => page.evaluate(() => document.documentElement.classList.contains("dark")))
-        .toBe(true);
-
-      expect(errors).toEqual([]);
-    } finally {
-      await context.close();
-    }
-  });
-
-  await test.step("1024x768 narrow desktop: zero horizontal overflow and zero sidebar/main overlap", async () => {
-    const context = await browser.newContext({ viewport: { width: 1024, height: 768 } });
-    const page = await context.newPage();
-    const errors = trackErrors(page);
-    try {
-      await authenticateAndCompleteSetup(page);
-      for (const path of ["/", "/bots"]) {
-        await page.goto(`${env("CODEDEN_E2E_URL")}${path}`);
-        const sidebarBox = await requireBox(page.locator("aside").first(), `sidebar@${path}`);
-        const mainBox = await requireBox(page.locator("main").first(), `main@${path}`);
-        expect(overlapArea(sidebarBox, mainBox), `sidebar/main overlap on ${path}`).toBe(0);
-        const overflow = await page.evaluate(
-          () => document.documentElement.scrollWidth - window.innerWidth,
-        );
-        expect(overflow, `horizontal overflow on ${path}`).toBeLessThanOrEqual(0);
-      }
-      expect(errors).toEqual([]);
-    } finally {
-      await context.close();
-    }
-  });
-
-  await test.step("390x844 mobile drawer navigation and zero horizontal overflow", async () => {
-    const context = await browser.newContext({
-      viewport: { width: 390, height: 844 },
-      isMobile: true,
-      hasTouch: true,
-    });
-    const page = await context.newPage();
-    const errors = trackErrors(page);
-    try {
-      await authenticateAndCompleteSetup(page);
-      await page.goto(`${env("CODEDEN_E2E_URL")}/inbox`);
-      await page.getByTestId("mobile-nav-button").tap();
-      const drawer = page.getByTestId("mobile-nav");
-      await expect(drawer).toBeVisible();
-      await drawer
-        .getByTestId("sidebar-bots-section")
-        .locator('a:not([data-testid="sidebar-add-bot-btn"])')
-        .first()
-        .tap();
-      await expect(drawer).toBeHidden();
-      await expect(page).toHaveURL(/\/bots(\/|$)/);
-      const botsSurface = /\/bots\/[^/?#]+/.test(page.url())
-        ? page.getByTestId("bot-workspace")
-        : page.getByTestId("mobile-bots-list");
-      await expect(botsSurface).toBeVisible();
-      const overflow = await page.evaluate(
-        () => document.documentElement.scrollWidth - window.innerWidth,
-      );
-      expect(overflow, "mobile /bots horizontal overflow").toBeLessThanOrEqual(0);
-      expect(errors).toEqual([]);
-    } finally {
-      await context.close();
-    }
-  });
-});

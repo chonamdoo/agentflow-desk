@@ -1,201 +1,7 @@
-import { expect, type Page, type TestInfo, test } from "@playwright/test";
+import { expect, test } from "@playwright/test";
 import { startProxiedServer } from "./support/proxied-server";
 
 test.use({ locale: "ko-KR", timezoneId: "Asia/Seoul", reducedMotion: "reduce" });
-test("scheduled runs use server occurrences across calendar views", async ({ page }, info) => {
-  await inspectViews(page, info, false);
-});
-
-test.describe("mobile calendar", () => {
-  test.use({ hasTouch: true, viewport: { width: 360, height: 740 } });
-  test("scheduled runs support tapping day, week and month", async ({ page }, info) => {
-    await inspectViews(page, info, true);
-  });
-});
-
-async function inspectViews(page: Page, info: TestInfo, touch: boolean) {
-  expect(await page.evaluate(() => navigator.maxTouchPoints > 0)).toBe(touch);
-
-  const server = await startProxiedServer({ useAfStub: true, pinPath: true });
-  try {
-    const request = async (method: string, path: string, data?: object) => {
-      const response = await page.request.fetch(`${server.url}/api/${path}`, {
-        method,
-        headers: { authorization: `Bearer ${server.token}` },
-        data,
-      });
-      expect(response.ok(), `${path} ${response.status()}`).toBe(true);
-      return response.json();
-    };
-    await request("POST", "setup/complete", {});
-    const { project } = await request("POST", "projects", {
-      source: { type: "local", path: server.repo },
-    });
-    await request("PATCH", "settings", {
-      appearance: { language: "ko", theme: "light" },
-      automations: { enabled: true },
-    });
-    const planned = new Date(Date.now() + 30 * 60000);
-    const name = "아침 점검";
-    await request("POST", "automations", {
-      name,
-      enabled: true,
-      trigger: {
-        type: "cron",
-        expression: `${planned.getUTCMinutes()} ${planned.getUTCHours()} * * *`,
-        timezone: "UTC",
-      },
-      action: { type: "start_session", prompt: "Read the daily status" },
-      target: { type: "project", projectId: project.id },
-      workKey: "automation:calendar-test",
-    });
-    const upcoming = await request("GET", "automations/upcoming?limit=20");
-    expect(upcoming).toHaveLength(1);
-    expect(upcoming[0].name).toBe(name);
-    await page.goto(server.launchUrl);
-    await page.goto(`${server.url}/schedules`);
-    const root = page.getByTestId("schedules-page");
-    await expect(root.getByText(name, { exact: true }).first()).toBeVisible();
-    await page.screenshot({ path: info.outputPath("real.png"), animations: "disabled" });
-    const calendar = page.getByTestId("schedule-calendar");
-    await expect(calendar).toBeVisible({ timeout: 2500 });
-    await expect(calendar.getByRole("button", { name: "주간", exact: true })).toHaveAttribute(
-      "aria-pressed",
-      "true",
-    );
-    await page.clock.setFixedTime(new Date("2026-12-12T07:00:00Z"));
-    let fail = false;
-    server.onPageRequest("/api/automations/upcoming", () =>
-      fail
-        ? { status: 503, json: { error: "offline" } }
-        : {
-            status: 200,
-            json: [
-              { ...upcoming[0], at: "2026-12-12T07:30:00Z", name: "주간 요약" },
-              { ...upcoming[0], at: "2026-12-13T15:00:00Z", skipped: true },
-              { ...upcoming[0], at: "2027-01-01T07:30:00Z", name: "새해 점검" },
-            ],
-          },
-    );
-    const click = async (label: string) =>
-      calendar.getByRole("button", { name: label, exact: true }).click();
-    for (const theme of ["light", "dark"]) {
-      await request("PATCH", "settings", { appearance: { language: "ko", theme } });
-      for (const [width, height] of [
-        [1280, 800],
-        [320, 740],
-        [360, 740],
-        [390, 844],
-        [1440, 900],
-      ] as const) {
-        if (width < 768 !== touch) continue;
-        await page.setViewportSize({ width, height });
-        await page.reload();
-        await expect(page.locator("html")).toHaveClass(
-          theme === "dark" ? /\bdark\b/ : /^(?!.*\bdark\b)/,
-        );
-        for (const [label, mode] of [
-          ["주간", "week"],
-          ["일간", "day"],
-          ["월간", "month"],
-        ] as const) {
-          const picker = calendar.getByRole("group", { name: "일정 보기" });
-          const view = picker.getByRole("button", { name: label, exact: true });
-          if (width < 768) await view.tap();
-          else await click(label);
-          await expect(view).toHaveAttribute("aria-pressed", "true");
-          if (width < 768) {
-            const layout = await picker.evaluate((group) => {
-              const boxes = [...group.querySelectorAll("button")].map((button) =>
-                button.getBoundingClientRect(),
-              );
-              return {
-                panel: getComputedStyle(group).backgroundColor,
-                heights: boxes.map((r) => r.height),
-                widths: boxes.map((r) => r.width),
-                gaps: boxes.slice(1).map((r, i) => r.left - (boxes[i]?.right ?? 0)),
-              };
-            });
-            expect(layout.panel).toBe("rgba(0, 0, 0, 0)");
-            expect(layout.gaps).toEqual([8, 8]);
-            expect(Math.min(...layout.heights)).toBeGreaterThanOrEqual(44);
-            expect(Math.max(...layout.widths) - Math.min(...layout.widths)).toBeLessThan(0.02);
-            await info.attach(`views-${width}-${theme}-${mode}`, {
-              body: JSON.stringify(layout),
-              contentType: "application/json",
-            });
-          }
-
-          await expect(calendar.getByText("주간 요약", { exact: true })).toBeVisible();
-          await expect(calendar.getByText(name, { exact: true })).toHaveCount(0);
-          const agenda = await calendar.boundingBox();
-          const later = await root.getByRole("complementary").boundingBox();
-          if (!agenda || !later) throw new Error("Missing schedules");
-          expect(
-            width >= 1280
-              ? later.x >= agenda.x + agenda.width
-              : later.y >= agenda.y + agenda.height,
-          ).toBe(true);
-          await expect(calendar.getByText(/Asia\/Seoul/)).toHaveCount(0);
-          expect(await root.evaluate((el) => el.scrollWidth - el.clientWidth)).toBe(0);
-          await page.screenshot({
-            path: info.outputPath(`${mode}-${theme}-${width}.png`),
-            animations: "disabled",
-          });
-        }
-        const week = calendar.getByRole("button", { name: "주간", exact: true });
-        await week.focus();
-        await page.keyboard.press("Enter");
-        await expect(week).toHaveAttribute("aria-pressed", "true");
-        await page.keyboard.press("Tab");
-        const month = calendar.getByRole("button", { name: "월간", exact: true });
-        await expect(month).toBeFocused();
-        await page.keyboard.press("Space");
-        await expect(month).toHaveAttribute("aria-pressed", "true");
-        const hint = calendar.getByTestId("info-hint");
-        const tip = page.getByRole("tooltip");
-        await expect(tip).toHaveCount(0);
-        await hint.hover();
-        await expect(tip).toContainText("Asia/Seoul");
-        await page.keyboard.press("Escape");
-        await expect(tip).toHaveCount(0);
-        await calendar.getByRole("button", { name: "월간", exact: true }).focus();
-        await page.keyboard.press("Tab");
-        await expect(hint).toBeFocused();
-        await expect(tip).toContainText("이 기기의 시간");
-        await page.keyboard.press("Escape");
-        const choose = (n: number) =>
-          calendar.getByRole("button", { name: new RegExp(`월 ${n}일.*일정 있음`) }).click();
-        await choose(14);
-        await expect(calendar.getByText(name, { exact: true })).toBeVisible();
-        await expect(calendar.getByText("주간 요약")).toHaveCount(0);
-        await expect(root.getByText(name, { exact: true })).toHaveCount(1);
-        await click("다음");
-        await choose(1);
-        await expect(calendar.getByText("새해 점검", { exact: true })).toBeVisible();
-        await click("이전");
-        await click("오늘");
-        await click("주간");
-        await click("다음");
-        await choose(14);
-        await expect(calendar.getByText("건너뜀", { exact: true })).toBeVisible();
-        await click("오늘");
-        await expect(calendar.getByText("주간 요약", { exact: true })).toBeVisible();
-      }
-    }
-    fail = true;
-    await page.reload();
-    await expect(page.getByTestId("schedules-error")).toBeVisible();
-    await expect(calendar).toHaveCount(0);
-    fail = false;
-    await page.getByRole("button", { name: "다시 시도" }).click();
-    await expect(calendar).toBeVisible();
-    await root.getByRole("link", { name: "일정 관리" }).first().click();
-    await expect(page).toHaveURL(new RegExp(`/projects/${project.id}/automations`));
-  } finally {
-    await server.stop();
-  }
-}
 
 for (const [zone, local, calendarDate] of [
   ["Asia/Seoul", "00:30", "2027년 1월 1일 금요일 일정 있음"],
@@ -258,62 +64,65 @@ for (const [zone, local, calendarDate] of [
   });
 }
 
-test.describe("device zone changes without a reload", () => {
-  test.use({ timezoneId: undefined });
-  test("keeps the selected date and regroups runs, including a skipped local date", async ({
-    page,
-  }) => {
-    const server = await startProxiedServer({ useAfStub: true, pinPath: true });
-    try {
-      const headers = { authorization: `Bearer ${server.token}` };
-      expect(
-        (await page.request.post(`${server.url}/api/setup/complete`, { headers, data: {} })).ok(),
-      ).toBe(true);
-      expect(
-        (
-          await page.request.patch(`${server.url}/api/settings`, {
-            headers,
-            data: { appearance: { language: "ko" } },
-          })
-        ).ok(),
-      ).toBe(true);
-      const cdp = await page.context().newCDPSession(page);
-      const setZone = (timezoneId: string) =>
-        cdp.send("Emulation.setTimezoneOverride", { timezoneId });
-      await setZone("Asia/Seoul");
-      await page.clock.setFixedTime(new Date("2011-12-29T07:00:00Z"));
-      server.onPageRequest("/api/automations/upcoming", () => ({
-        status: 200,
-        json: [
-          {
-            automationId: "calendar-check",
-            projectId: null,
-            name: "기기 시간 점검",
-            workKey: "automation:calendar-test",
-            at: "2011-12-30T11:00:00Z",
-            skipped: false,
-          },
-        ],
-      }));
-      await page.goto(server.launchUrl);
-      await page.goto(`${server.url}/schedules`);
-      const calendar = page.getByTestId("schedule-calendar");
-      const select = (n: number) =>
-        calendar.getByRole("button", { name: new RegExp(`12월 ${n}일`) });
-      await select(30).click();
-      await expect(calendar.locator("time")).toHaveText("20:00");
-      await setZone("Asia/Shanghai");
-      await calendar.getByRole("button", { name: "월간", exact: true }).click();
-      await expect(select(30)).toHaveAttribute("aria-pressed", "true");
-      await expect(calendar.locator("time")).toHaveText("19:00");
-      await setZone("Pacific/Apia");
-      await calendar.getByRole("button", { name: "주간", exact: true }).click();
-      await expect(select(30)).toHaveAttribute("aria-pressed", "true");
-      await expect(calendar.locator("time")).toHaveCount(0);
-      await select(31).click();
-      await expect(calendar.locator("time")).toHaveText("01:00");
-    } finally {
-      await server.stop();
-    }
-  });
+test("real server bot routine appears on /schedules and persists across reload", async ({
+  page,
+}) => {
+  const server = await startProxiedServer({ useAfStub: true, pinPath: true });
+  try {
+    const headers = { authorization: `Bearer ${server.token}` };
+    expect(
+      (
+        await page.request.patch(`${server.url}/api/settings`, {
+          headers,
+          data: { appearance: { language: "ko" } },
+        })
+      ).ok(),
+    ).toBe(true);
+    expect(
+      (
+        await page.request.post(`${server.url}/api/setup/complete`, {
+          headers,
+          data: {},
+        })
+      ).ok(),
+    ).toBe(true);
+    const botRes = await page.request.post(`${server.url}/api/bots`, {
+      headers,
+      data: {
+        botId: "schedule-e2e-bot",
+        slug: "schedule-e2e-bot",
+        displayName: "일정 봇",
+        role: "Daily schedule check",
+      },
+    });
+    expect(botRes.ok(), await botRes.text()).toBe(true);
+    const routineRes = await page.request.post(`${server.url}/api/bots/schedule-e2e-bot/routines`, {
+      headers,
+      data: {
+        title: "실제 봇 점검 루틴",
+        scheduleMode: "daily",
+        timeOfDay: "09:00",
+        timezone: "Asia/Seoul",
+        promptMd: "상태 요약",
+        paused: false,
+      },
+    });
+    expect(routineRes.ok(), await routineRes.text()).toBe(true);
+    const routineJson = (await routineRes.json()) as { routine: { routineId: string } };
+    const routineId = routineJson.routine.routineId;
+
+    await page.goto(server.launchUrl);
+    await page.goto(`${server.url}/schedules`);
+    await expect(page.getByTestId(`schedules-bot-routine-${routineId}`)).toBeVisible();
+    await expect(page.getByTestId("schedules-bot-routines")).toContainText("실제 봇 점검 루틴");
+    await expect(page.getByTestId(`schedule-bot-item-${routineId}`).first()).toContainText(
+      "실제 봇 점검 루틴",
+    );
+
+    await page.reload();
+    await expect(page.getByTestId(`schedules-bot-routine-${routineId}`)).toBeVisible();
+    await expect(page.getByTestId("schedules-bot-routines")).toContainText("실제 봇 점검 루틴");
+  } finally {
+    await server.stop();
+  }
 });

@@ -95,6 +95,7 @@ final class RealAfDeskServerHandle {
 
     static func start(
         serverBinPath: String, migrationsDir: URL, providerScriptOverride: String? = nil,
+        extraEnvironment: [String: String] = [:],
         prepare: (@Sendable (URL, URL) throws -> Void)? = nil
     ) throws -> sending RealAfDeskServerHandle {
         let fm = FileManager.default
@@ -196,11 +197,13 @@ final class RealAfDeskServerHandle {
         env["AFDESK_TEST"] = "1"
         env["AFDESK_TEST_POWER_STATE_FILE"] = powerStateFile.path
         env["AFDESK_TEST_PROVIDER_BIN"] = providerBin.path
+        env["AFDESK_DISABLE_LIVE_MODEL_DISCOVERY"] = "1"
         env["XDG_DATA_HOME"] = rootDir.appendingPathComponent("xdg-data").path
         env["XDG_CONFIG_HOME"] = rootDir.appendingPathComponent("xdg-config").path
         env["XDG_STATE_HOME"] = rootDir.appendingPathComponent("xdg-state").path
         env["XDG_CACHE_HOME"] = rootDir.appendingPathComponent("xdg-cache").path
         env.removeValue(forKey: "AF_BIN")
+        env.merge(extraEnvironment) { _, added in added }
         do {
             try prepare?(rootDir, homeDir)
         } catch {

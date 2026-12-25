@@ -17,9 +17,11 @@ import {
   PanelRight,
   RotateCcw,
   ScanSearch,
+  Trash2,
   Workflow,
   X,
 } from "lucide-react";
+import { useState } from "react";
 import { StatusDot } from "@/components/common/status-dot";
 import { RoleBadge } from "@/components/orchestration/role-badge";
 import { useStartFresh } from "@/components/orchestration/start-fresh";
@@ -42,9 +44,11 @@ import { useProject, useSession } from "@/lib/queries";
 import { EXPORT_HINT, useSessionActions } from "@/lib/session-actions";
 import { hasRightPanel } from "@/lib/session-workspace";
 import { formatCombo, shortcut } from "@/lib/shortcuts";
+import { useToggleRightPanel } from "@/lib/side-chat";
 import { cn } from "@/lib/utils";
 import { useViewport, useWindowWidth } from "@/lib/viewport";
 import { resolveRightPanelLayout, useLayoutStore } from "@/stores/layout";
+import { DeleteSessionDialog } from "./delete-session-dialog";
 import { EverydayPromoteMenu } from "./promote-everyday";
 import { SessionGithubBadges } from "./session-github-badges";
 
@@ -134,10 +138,12 @@ export function ThreadHeader({
     sheetPanels: viewport.sheetPanels,
   });
   const panelOpen = rightPanelLayout.mode === "sheet" ? layout.rightSheetOpen : layout.rightOpen;
+  const togglePanel = useToggleRightPanel();
   // Stop, archive and unarchive are shared with the sidebar's session row menu.
   const actions = useSessionActions(session);
   // The orchestrator and the PMs start over instead of being archived (§8.1).
   const fresh = useStartFresh(session, running);
+  const [deleteOpen, setDeleteOpen] = useState(false);
 
   const everyday = isEverydaySession(session);
   const projectMenu =
@@ -232,7 +238,7 @@ export function ThreadHeader({
                 variant="ghost"
                 size="icon-sm"
                 className={cn("text-muted-foreground", panelOpen && "bg-accent text-foreground")}
-                onClick={() => layout.toggleRight(!panelOpen, session.id)}
+                onClick={() => togglePanel(!panelOpen, session.id)}
                 aria-label={t("thread.toggleRightPanel")}
               >
                 <PanelRight />
@@ -386,8 +392,38 @@ export function ThreadHeader({
                 )}
               </>
             )}
+            {actions.canDelete && (
+              <>
+                {session.role !== "agent" && <DropdownMenuSeparator />}
+                <DropdownMenuItem
+                  variant="destructive"
+                  disabled={actions.deleteBlocked !== null}
+                  title={actions.deleteBlocked ?? undefined}
+                  data-testid="thread-delete-session"
+                  onSelect={() => setDeleteOpen(true)}
+                >
+                  <Trash2 />
+                  <span className="flex min-w-0 flex-col">
+                    {t("sessionMenu.delete")}
+                    {actions.deleteBlocked && (
+                      <span className="text-2xs text-muted-foreground">
+                        {actions.deleteBlocked}
+                      </span>
+                    )}
+                  </span>
+                </DropdownMenuItem>
+              </>
+            )}
           </DropdownMenuContent>
         </DropdownMenu>
+        {deleteOpen ? (
+          <DeleteSessionDialog
+            session={session}
+            title={session.title ?? session.purpose}
+            actions={actions}
+            onClose={() => setDeleteOpen(false)}
+          />
+        ) : null}
         {fresh.dialog}
       </div>
     </header>

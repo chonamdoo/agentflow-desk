@@ -50,6 +50,15 @@ impl Harness {
             std::process::id(),
             SEQ.fetch_add(1, Ordering::Relaxed)
         ));
+        Self::boot(root).await
+    }
+
+    async fn restart(self) -> Self {
+        self.server.shutdown().await;
+        Self::boot(self.root).await
+    }
+
+    async fn boot(root: PathBuf) -> Self {
         let lock_home = root.join("home");
         let data_dir = root.join("data");
         let discovery_home = root.join("discovery-home");
@@ -236,6 +245,287 @@ fn spawn_mock_image_http_server(expected_auth_header: &'static str) -> String {
         }
     });
     format!("http://{addr}")
+}
+
+fn spawn_recording_image_server() -> (String, std::sync::mpsc::Receiver<Value>) {
+    let listener = StdTcpListener::bind("127.0.0.1:0").expect("bind recording http");
+    let addr = listener.local_addr().expect("addr");
+    let png_b64 = encode_base64(ONE_BY_ONE_PNG);
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 8192];
+            let body = loop {
+                let Ok(n) = stream.read(&mut buf) else {
+                    break None;
+                };
+                if n == 0 {
+                    break None;
+                }
+                raw.extend_from_slice(&buf[..n]);
+                let Some(head_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+                    continue;
+                };
+                if let Ok(body) = serde_json::from_slice::<Value>(&raw[head_end + 4..]) {
+                    break Some(body);
+                }
+            };
+            let Some(body) = body else {
+                continue;
+            };
+            let reply = if body.get("contents").is_some() {
+                json!({ "candidates": [{ "content": { "parts": [{
+                    "inlineData": { "mimeType": "image/png", "data": png_b64 }
+                }] } }] })
+            } else {
+                json!({ "data": [{ "b64_json": png_b64 }] })
+            }
+            .to_string();
+            let _ = tx.send(body);
+            let _ = stream.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                    reply.len()
+                )
+                .as_bytes(),
+            );
+        }
+    });
+    (format!("http://{addr}"), rx)
+}
+
+#[tokio::test]
+async fn images_test_asks_for_the_saved_size_and_quality() {
+    let h = Harness::start("img-output").await;
+    let (api, requests) = spawn_recording_image_server();
+    h.server
+        .state()
+        .batch2_state
+        .set_test_image_api_bases(Some(format!("{api}/v1")), Some(api));
+    for key in ["openai.apiKey", "gemini.apiKey"] {
+        let (status, body) = send_req(
+            h.port(),
+            TOKEN,
+            "PUT",
+            &format!("/api/secrets/{key}"),
+            Some(r#"{"value":"test-key"}"#),
+        )
+        .await;
+        assert!(status.is_success(), "save {key}: {body}");
+    }
+    let saved = json!({
+        "defaultSize": "1536x1024",
+        "quality": "high",
+        "projects": { "proj-a": { "defaultSize": "1024x1536", "quality": "medium" } }
+    });
+    let unknown = json!({ "defaultSize": "9x9" });
+    for (settings, request, size, quality, aspect_ratio) in [
+        (json!({}), json!({}), "1024x1024", "low", "1:1"),
+        (
+            json!({ "quality": "auto" }),
+            json!({}),
+            "1024x1024",
+            "low",
+            "1:1",
+        ),
+        (
+            json!({ "quality": "auto", "qualityChosen": true }),
+            json!({}),
+            "1024x1024",
+            "auto",
+            "1:1",
+        ),
+        (
+            json!({ "quality": "auto", "qualityChosen": "true" }),
+            json!({}),
+            "1024x1024",
+            "low",
+            "1:1",
+        ),
+        (saved.clone(), json!({}), "1536x1024", "high", "3:2"),
+        (
+            saved,
+            json!({ "projectId": "proj-a" }),
+            "1024x1536",
+            "medium",
+            "2:3",
+        ),
+        (unknown, json!({}), "1024x1024", "low", "1:1"),
+    ] {
+        fs::write(
+            h.data_dir.join("settings.json"),
+            json!({ "imageGeneration": settings }).to_string(),
+        )
+        .expect("settings");
+        for engine in ["openai", "gemini"] {
+            let mut body = request.clone();
+            body["engine"] = json!(engine);
+            body["generate"] = json!(true);
+            let (status, reply) = send_req(
+                h.port(),
+                TOKEN,
+                "POST",
+                "/api/images/test",
+                Some(&body.to_string()),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{engine}: {reply}");
+            assert_eq!(reply["ok"], true, "{engine}: {reply}");
+            let sent = requests
+                .recv_timeout(Duration::from_secs(5))
+                .expect("image request");
+            if engine == "openai" {
+                assert_eq!(sent["size"], size);
+                assert_eq!(sent["quality"], quality);
+            } else {
+                assert_eq!(
+                    sent["generationConfig"]["imageConfig"]["aspectRatio"],
+                    aspect_ratio
+                );
+            }
+        }
+    }
+}
+
+async fn record_image_requests(h: &Harness) -> std::sync::mpsc::Receiver<Value> {
+    let (api, requests) = spawn_recording_image_server();
+    h.server
+        .state()
+        .batch2_state
+        .set_test_image_api_bases(Some(format!("{api}/v1")), Some(api));
+    let (status, body) = send_req(
+        h.port(),
+        TOKEN,
+        "PUT",
+        "/api/secrets/openai.apiKey",
+        Some(r#"{"value":"test-key"}"#),
+    )
+    .await;
+    assert!(status.is_success(), "save key: {body}");
+    requests
+}
+
+async fn assert_shown_and_sent_quality(
+    h: &Harness,
+    requests: &std::sync::mpsc::Receiver<Value>,
+    project: Option<&str>,
+    want: &str,
+) {
+    let (status, settings) = send_req(h.port(), TOKEN, "GET", "/api/settings", None).await;
+    assert_eq!(status, StatusCode::OK, "{settings}");
+    let images = &settings["imageGeneration"];
+    let shown = match project {
+        Some(id) => &images["projects"][id]["quality"],
+        None => &images["quality"],
+    };
+    assert_eq!(*shown, want, "shown for {project:?}: {images}");
+    assert!(
+        !images.to_string().contains("qualityChosen"),
+        "the mark stays in the server: {images}"
+    );
+
+    let mut body = json!({ "engine": "openai", "generate": true });
+    if let Some(id) = project {
+        body["projectId"] = json!(id);
+    }
+    let (status, reply) = send_req(
+        h.port(),
+        TOKEN,
+        "POST",
+        "/api/images/test",
+        Some(&body.to_string()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["ok"], true, "{reply}");
+    let sent = requests
+        .recv_timeout(Duration::from_secs(5))
+        .expect("image request");
+    assert_eq!(sent["quality"], want, "sent for {project:?}");
+}
+
+fn stored_images(h: &Harness) -> Value {
+    let raw = fs::read_to_string(h.data_dir.join("settings.json")).expect("settings");
+    let settings: Value = serde_json::from_str(&raw).expect("settings json");
+    settings["imageGeneration"].clone()
+}
+
+async fn patch_images(h: &Harness, images: Value) {
+    let patch = json!({ "imageGeneration": images }).to_string();
+    let (status, body) = send_req(h.port(), TOKEN, "PATCH", "/api/settings", Some(&patch)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+#[tokio::test]
+async fn images_quality_auto_counts_only_when_picked_and_saved_by_this_server() {
+    let h = Harness::start("img-auto").await;
+    let old = json!({
+        "imageGeneration": {
+            "quality": "auto",
+            "projects": { "proj-a": { "quality": "auto" } }
+        }
+    })
+    .to_string();
+    fs::write(h.data_dir.join("settings.json"), &old).expect("old settings");
+    let requests = record_image_requests(&h).await;
+    assert_shown_and_sent_quality(&h, &requests, None, "low").await;
+    assert_shown_and_sent_quality(&h, &requests, Some("proj-a"), "low").await;
+    assert_eq!(
+        fs::read_to_string(h.data_dir.join("settings.json")).expect("settings"),
+        old,
+        "reading must not rewrite the old file"
+    );
+
+    patch_images(&h, json!({ "dailyCap": 40 })).await;
+    assert_shown_and_sent_quality(&h, &requests, None, "low").await;
+    assert_eq!(stored_images(&h)["quality"], "auto");
+    assert!(!stored_images(&h).to_string().contains("qualityChosen"));
+
+    patch_images(
+        &h,
+        json!({ "projects": { "proj-a": { "dailyCap": 7, "quality": "low" } } }),
+    )
+    .await;
+    assert_shown_and_sent_quality(&h, &requests, Some("proj-a"), "low").await;
+    assert!(!stored_images(&h).to_string().contains("qualityChosen"));
+
+    patch_images(&h, json!({ "quality": "auto" })).await;
+    assert_shown_and_sent_quality(&h, &requests, None, "auto").await;
+    assert_shown_and_sent_quality(&h, &requests, Some("proj-a"), "low").await;
+
+    patch_images(
+        &h,
+        json!({ "projects": { "proj-a": { "quality": "auto" } } }),
+    )
+    .await;
+    assert_shown_and_sent_quality(&h, &requests, Some("proj-a"), "auto").await;
+
+    let h = h.restart().await;
+    let requests = record_image_requests(&h).await;
+    assert_shown_and_sent_quality(&h, &requests, None, "auto").await;
+    assert_shown_and_sent_quality(&h, &requests, Some("proj-a"), "auto").await;
+
+    for quality in ["low", "medium", "high"] {
+        patch_images(&h, json!({ "quality": quality })).await;
+        assert_shown_and_sent_quality(&h, &requests, None, quality).await;
+    }
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn images_test_without_saved_settings_shows_and_sends_low_quality() {
+    let h = Harness::start("img-unsaved").await;
+    let requests = record_image_requests(&h).await;
+    assert_shown_and_sent_quality(&h, &requests, None, "low").await;
+    patch_images(&h, json!({ "dailyCap": 9 })).await;
+    let stored = stored_images(&h);
+    assert!(
+        stored.get("quality").is_none(),
+        "a filled-in value must not be saved: {stored}"
+    );
+    assert_shown_and_sent_quality(&h, &requests, None, "low").await;
+    h.shutdown().await;
 }
 
 #[tokio::test]
@@ -649,6 +939,7 @@ async fn providers_history_e2e_covers_preview_hide_and_guards() {
     let hidden_flag = h.root.join("th-owned-idle.archived");
     let codex_script = format!(
         r#"#!/bin/sh
+afm=; case " $* " in *" exec "*" - ") afm=exec ;; " -p "*) afm=p; if [ "$#" -gt 1 ]; then case "$2" in --*) ;; *) afm= ;; esac; fi; for afa in "$@"; do case "$afa" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n "$afm" ]; then afi=$(/bin/cat); if [ -z "$afi" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ "$afm" = p ]; then shift; set -- -p "$afi" "$@"; else afn=$#; for afa in "$@"; do shift; afn=$((afn - 1)); [ "$afn" -eq 0 ] || set -- "$@" "$afa"; done; set -- "$@" "$afi"; fi; fi
 PATH="$PATH:/usr/bin:/bin"
 if [ "$1" = "app-server" ]; then
   while IFS= read -r line; do

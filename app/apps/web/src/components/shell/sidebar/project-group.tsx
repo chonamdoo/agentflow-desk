@@ -17,10 +17,11 @@ import {
   Plus,
   Trash2,
 } from "lucide-react";
-import { type CSSProperties, useCallback, useRef, useState } from "react";
+import { type CSSProperties, memo, useCallback, useRef, useState } from "react";
 import { toast } from "sonner";
 import { resolveAuthoritativeCardState } from "@/components/af/af-run-truth";
 import { StatusDot } from "@/components/common/status-dot";
+import { DeleteSessionDialog } from "@/components/thread/delete-session-dialog";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -47,7 +48,12 @@ import { ProjectAutomations } from "./project-automations";
 import { type GroupPosition, useProjectMenu } from "./project-menu";
 import { RowMenu, RowMenuButton, useRowMenu } from "./row-menu";
 import { sessionMenuEntries } from "./session-menu";
-import { waitsForConfirmation } from "./sidebar-bots";
+import {
+  countWaiting,
+  useOpenConflicts,
+  usePendingToolApprovals,
+  withToolApprovals,
+} from "./sidebar-bots";
 
 const COMPACT_PROJECT_LIMIT = 4;
 
@@ -203,14 +209,19 @@ function SessionTaskMenuRow({
   const actions = useSessionActions(session);
   const menu = useRowMenu();
   const [renaming, setRenaming] = useState(false);
+  const [deleteOpen, setDeleteOpen] = useState(false);
   const renameDoneRef = useRef(false);
   const renameFocusedRef = useRef(false);
   const rowRef = useRef<HTMLDivElement>(null);
-  const entries = sessionMenuEntries(actions, () => {
-    renameDoneRef.current = false;
-    renameFocusedRef.current = false;
-    setRenaming(true);
-  });
+  const entries = sessionMenuEntries(
+    actions,
+    () => {
+      renameDoneRef.current = false;
+      renameFocusedRef.current = false;
+      setRenaming(true);
+    },
+    () => setDeleteOpen(true),
+  );
 
   const finishRename = (next: string | null, byKey: boolean) => {
     if (renameDoneRef.current) return;
@@ -300,9 +311,19 @@ function SessionTaskMenuRow({
   );
 
   return (
-    <RowMenu menu={menu} entries={entries}>
-      {content}
-    </RowMenu>
+    <>
+      <RowMenu menu={menu} entries={entries}>
+        {content}
+      </RowMenu>
+      {deleteOpen ? (
+        <DeleteSessionDialog
+          session={session}
+          title={task.title}
+          actions={actions}
+          onClose={() => setDeleteOpen(false)}
+        />
+      ) : null}
+    </>
   );
 }
 
@@ -343,11 +364,18 @@ export function ChildTaskRow({ task }: { task: SidebarTaskItem }) {
         void queryClient.invalidateQueries({ queryKey: snapshotKey });
         setConfirming(false);
         const { worktree } = archived;
-        const description =
-          worktree.status === "skipped_external" ||
-          (worktree.status === "kept_changes" && !worktree.unpushed)
+        const kept =
+          worktree.status === "skipped_external" || worktree.status === "kept_changes"
             ? describeWorktreePreservationReason(worktree.status, worktree.reason, t)
             : undefined;
+        const detail = worktree.message?.trim();
+        let description = kept;
+        if (kept && detail && !worktree.reason) description = detail;
+        const unnamed =
+          worktree.reason === "unsafe_worktree" || worktree.reason === "unapproved_repository";
+        if (kept && detail && unnamed) {
+          description = `${kept} ${detail}`;
+        }
         toast.success(t("sidebar.archiveChatDone"), {
           description,
           action: {
@@ -496,17 +524,35 @@ export interface ProjectDrag {
   isDragging: boolean;
 }
 
-export function ProjectGroup({
-  project,
-  sessions,
-  drag,
-  position,
-}: {
+interface ProjectGroupProps {
   project: Project;
   sessions: Session[];
+  waitingCount?: number;
   drag?: ProjectDrag;
   position: GroupPosition;
-}) {
+}
+
+function sameProjectGroupProps(a: ProjectGroupProps, b: ProjectGroupProps): boolean {
+  return (
+    a.project === b.project &&
+    a.sessions === b.sessions &&
+    a.waitingCount === b.waitingCount &&
+    a.position.index === b.position.index &&
+    a.position.count === b.position.count &&
+    Boolean(a.drag) === Boolean(b.drag) &&
+    a.drag?.isDragging === b.drag?.isDragging &&
+    a.drag?.style.transform === b.drag?.style.transform &&
+    a.drag?.style.transition === b.drag?.style.transition
+  );
+}
+
+export const ProjectGroup = memo(function ProjectGroup({
+  project,
+  sessions,
+  waitingCount: waitingCountProp,
+  drag,
+  position,
+}: ProjectGroupProps) {
   const { t } = useI18n();
   const navigate = useNavigate();
   const active = useIsActive(`/projects/${project.id}`, false);
@@ -524,10 +570,9 @@ export function ProjectGroup({
   const automationsEnabled = useSnapshotData((s) => s.features?.automations ?? false, false);
   const afProject = afState?.projects?.find((p) => p.id === project.id) ?? null;
   const projectHold = Boolean(afProject && (afProject as { hold?: unknown }).hold);
-  const actionableInbox = useSnapshotData(
-    (s) => s.inbox.filter((item) => item.projectId === project.id && waitsForConfirmation(item)),
-    [],
-  );
+  const inbox = useSnapshotData((s) => s.inbox, []);
+  const toolApprovals = usePendingToolApprovals().data ?? [];
+  const conflicts = useOpenConflicts().data ?? [];
 
   const runs = new Map<string, AfRun>();
   for (const run of afProject?.runs ?? []) {
@@ -548,7 +593,16 @@ export function ProjectGroup({
   const hasChildTasks = childTasks.length > 0;
   const waitingSessions = agents.filter((s) => s.status === "waiting").length;
   const needsCardCount = afCards.filter((c) => c.card_state === "NEEDS_YOU").length;
-  const needsCount = Math.max(actionableInbox.length, needsCardCount, waitingSessions);
+  const waitingCount =
+    waitingCountProp ??
+    countWaiting(
+      withToolApprovals(inbox, toolApprovals, sessions).filter(
+        (item) => item.projectId === project.id,
+      ),
+      conflicts.filter((c) => c.projectId === project.id),
+      0,
+    );
+  const needsCount = Math.max(waitingCount, needsCardCount, waitingSessions);
   const readyToMerge = afCards.some((c) => c.card_state === "READY_TO_MERGE");
   const workingCardCount = afCards.filter((c) => c.card_state === "WORKING").length;
   const runningSessions = agents.filter((s) => statusTone[s.status] === "running").length;
@@ -750,4 +804,4 @@ export function ProjectGroup({
       />
     </div>
   );
-}
+}, sameProjectGroupProps);

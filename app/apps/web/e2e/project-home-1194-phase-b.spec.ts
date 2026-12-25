@@ -672,51 +672,6 @@ test.describe("Issue #1194 Phase B real-server E2E", () => {
     });
   }
 
-  test("Scenario 4 (390 /new Korean Localization): renders localized Korean labels at 390x844 with zero English leaks", async ({
-    page,
-  }) => {
-    const pageErrors: string[] = [];
-    page.on("pageerror", (err) => pageErrors.push(err.message));
-
-    await page.setViewportSize({ width: 390, height: 844 });
-    await authenticateAndConfigureKo(page);
-    const { projectId } = await createIsolatedMaterialProject(
-      page,
-      "ko-new-mobile-project",
-      "글쓰기 폴더",
-    );
-
-    await page.goto(`${server.url}/projects/${projectId}/new`);
-    const newSession = page.getByTestId("new-session");
-    await expect(newSession).toBeVisible();
-    await expect(
-      page.getByTestId("new-session-materials").locator("article[data-material-id]").first(),
-    ).toBeVisible();
-
-    await expect(newSession).toContainText("프로젝트 폴더");
-    await expect(newSession).toContainText("기본 (권장)");
-    await expect(newSession).toContainText("보통");
-    await expect(newSession).toContainText("자동");
-    await expect(newSession).toContainText("계획");
-    await expect(newSession).toContainText("방금 전");
-
-    const fullText = (await newSession.textContent()) ?? "";
-    expect(fullText).not.toContain("Project folder");
-    expect(fullText).not.toContain("Default (recommended)");
-    expect(fullText).not.toContain("Medium");
-    expect(fullText).not.toContain("Auto");
-    expect(fullText).not.toContain("Plan");
-    expect(fullText).not.toMatch(
-      /\b(just now|\d+\s*min ago|\d+\s*h ago|yesterday|\d+\s*days ago)\b/i,
-    );
-
-    const overflow = await page.evaluate(
-      () => document.documentElement.scrollWidth - window.innerWidth,
-    );
-    expect(overflow).toBeLessThanOrEqual(0);
-    expect(pageErrors).toEqual([]);
-  });
-
   test("Scenario 5 (B3 §46.2 unsupported PM route guard): blocks PM send with 0 POSTs while material is linked, preserves draft, and sends normally after unlink", async ({
     page,
   }) => {

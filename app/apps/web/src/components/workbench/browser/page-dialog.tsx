@@ -2,6 +2,7 @@ import { type BrowserDialog, type BrowserTab, DIALOG_TIMEOUT_MS } from "@codeden
 import { type FormEvent, type KeyboardEvent, useEffect, useId, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { useI18n } from "@/lib/i18n";
 
 const minutes = Math.round(DIALOG_TIMEOUT_MS / 60_000);
 
@@ -73,6 +74,7 @@ export function PageDialog({
   /** False when the answer could not be sent (the card stays answerable). */
   onAnswer(accept: boolean, promptText?: string): boolean;
 }) {
+  const { t } = useI18n();
   const ids = useId();
   const box = useRef<HTMLDivElement>(null);
   const field = useRef<HTMLInputElement>(null);
@@ -143,7 +145,7 @@ export function PageDialog({
         <div className="mt-4 flex justify-end gap-2">
           {dialog.type !== "alert" && (
             <Button type="button" variant="outline" disabled={sent} onClick={() => answer(false)}>
-              {leave ? "Stay" : "Cancel"}
+              {leave ? "Stay" : t("ambient.cancel")}
             </Button>
           )}
           <Button type="submit" disabled={sent} ref={ok}>

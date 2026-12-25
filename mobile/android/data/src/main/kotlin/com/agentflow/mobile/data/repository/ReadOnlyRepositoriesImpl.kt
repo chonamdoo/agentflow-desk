@@ -2,7 +2,6 @@ package com.agentflow.mobile.data.repository
 
 import com.agentflow.mobile.domain.repository.RecentProjectMaterial
 import android.content.Context
-import com.agentflow.mobile.core.model.AfActionRef
 import com.agentflow.mobile.core.model.ApprovalOutcome
 import com.agentflow.mobile.core.model.AfExitCode
 import com.agentflow.mobile.core.model.ConfirmHomeProjectRequestInput
@@ -35,7 +34,6 @@ import com.agentflow.mobile.core.model.UsageSnapshot
 import com.agentflow.mobile.core.model.VisualEvidence
 import com.agentflow.mobile.core.model.ChatModelOption
 import com.agentflow.mobile.core.network.api.AgentFlowApiService
-import com.agentflow.mobile.core.network.dto.AfActRequestDto
 import com.agentflow.mobile.core.network.dto.ConfirmHomeProjectRequestDto
 import com.agentflow.mobile.core.network.dto.DiffRequestDto
 import com.agentflow.mobile.core.network.dto.EmptyJsonBodyDto
@@ -48,7 +46,6 @@ import com.agentflow.mobile.core.network.dto.SendMessageResponseDto
 import com.agentflow.mobile.core.network.dto.StopSubagentRequestDto
 import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
 import com.agentflow.mobile.data.mapper.DeskMappers
-import com.agentflow.mobile.domain.repository.AfActionRepository
 import com.agentflow.mobile.domain.repository.EvidenceRepository
 import com.agentflow.mobile.domain.repository.HomeInstructionReceipt
 import com.agentflow.mobile.domain.repository.HostConnectionRepository
@@ -74,7 +71,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 
-private fun HostConnectionRepository.requireHost() {
+internal fun HostConnectionRepository.requireHost() {
     if (activeProfile.value == null) throw HostNotConnectedException()
 }
 
@@ -115,30 +112,6 @@ class EvidenceRepositoryImpl @Inject constructor(
                     .map { VisualEvidence(record.evidenceId, it.artifactId, it.kind, it.sha256, it.capturedAt) }
             }
         EvidenceDetail(target, files, unavailable, visual, runDone)
-    }
-}
-
-@Singleton
-class AfActionRepositoryImpl @Inject constructor(
-    private val hostRepository: HostConnectionRepository,
-    private val api: AgentFlowApiService,
-) : AfActionRepository {
-
-    override suspend fun act(target: EvidenceTarget, action: AfActionRef): Result<ApprovalOutcome> = runCatching {
-        hostRepository.requireHost()
-        val response = api.actOnRun(AfActRequestDto(target.projectId, target.runId, action.op, action.index))
-        val body = response.body()
-        when {
-            response.isSuccessful && body != null -> DeskMappers.mapAfExit(target.runId, body.code, body.timedOut)
-            response.code() == 403 -> ApprovalOutcome(
-                target.runId, false, AfExitCode.REFUSED, false,
-                "거부 — 이 세션 권한으로는 실행할 수 없습니다 (HTTP 403)",
-            )
-            else -> ApprovalOutcome(
-                target.runId, false, AfExitCode.IO_OR_CORRUPT, false,
-                "전송 오류 (HTTP ${response.code()})",
-            )
-        }
     }
 }
 
@@ -901,7 +874,7 @@ private suspend fun dispatchSessionTurn(
     if (response.code() == 401) throw UnauthorizedSessionException()
     if (!response.isSuccessful) {
         val err = parseApiError(response.errorBody()?.string())
-        if (classifyRecallSend &&
+        if ((classifyRecallSend || err?.code == "idempotency_key_conflict") &&
             com.agentflow.mobile.core.model.ConversationRecallPolicy.isRecallSpecificErrorCode(
                 code = err?.code,
                 capability = err?.capability,

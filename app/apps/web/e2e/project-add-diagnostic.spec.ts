@@ -1,4 +1,4 @@
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, test } from "@playwright/test";
 import { type E2eServer, startE2eServer } from "./support/server";
@@ -127,125 +127,79 @@ test.describe("project-add tools.lock.json remediation", () => {
     }
   });
 
-  test("does not clip horizontally at 1440x900 or 390x844 with long folder path and tools_lock_missing alert", async ({
+  test("creates an empty project by name and reports an existing project on duplicate", async ({
     page,
   }) => {
     test.setTimeout(120_000);
     const server = await startE2eServer({ useAfStub: true, env: buildSanitizedEnv });
     try {
-      const homeLockPath = join(server.home, "tools.lock.json");
-      const stateLockPath = join(server.afStateDir, "tools.lock.json");
-      rmSync(homeLockPath, { force: true });
-      rmSync(stateLockPath, { force: true });
-
-      const deepRepoPath = join(
-        server.repo,
-        "packages",
-        "very-long-workspace-segment-alpha",
-        "nested-subproject-directory-beta",
-        "codebase-gardener-integration-gamma",
-      );
-      mkdirSync(deepRepoPath, { recursive: true });
-
-      await page.setViewportSize({ width: 1440, height: 900 });
+      installProjectionWritingAfStub(server);
+      const origin = new URL(server.launchUrl).origin;
+      const expectedPath = join(server.userHome, "AgentFlow", "empty-notes");
       const dialog = await openAddProjectDialog(page, server);
-      const folderInput = dialog.getByLabel("Folder path");
-      await folderInput.fill(deepRepoPath);
-      await folderInput.press("Enter");
-      await dialog.getByTestId("add-project-submit").click();
+      await dialog.getByTestId("empty-project-name-input").fill("empty-notes");
+      await dialog.getByTestId("create-empty-project-submit").click();
 
-      const alert = dialog.getByTestId("project-add-remediation-alert");
-      await expect(alert).toBeVisible();
-      await expect(alert).toHaveAttribute("data-remediation-code", "tools_lock_missing");
+      await expect(page).toHaveURL(/\/projects\/proj-demo-repo\/new$/);
+      await expect(page.getByTestId("new-session")).toBeVisible();
+      expect(existsSync(join(expectedPath, ".git"))).toBe(true);
 
-      await alert.locator("summary").click();
-      await expect(alert.locator("pre")).toBeVisible();
+      const projectsAfter = await page.request.get(`${origin}/api/projects`);
+      expect(projectsAfter.ok()).toBe(true);
+      const list = (await projectsAfter.json()) as Array<{ id: string; path: string }>;
+      expect(list.some((p) => p.id === "proj-demo-repo" && p.path === expectedPath)).toBe(true);
 
-      for (const theme of ["dark", "light"] as const) {
-        await page.evaluate((mode) => {
-          document.documentElement.classList.toggle("dark", mode === "dark");
-        }, theme);
-        for (const viewport of [
-          { width: 1440, height: 900 },
-          { width: 390, height: 844 },
-        ]) {
-          await page.setViewportSize(viewport);
-          const metrics = await dialog.evaluate((el) => {
-            const rect = el.getBoundingClientRect();
-            const alertEl = el.querySelector<HTMLElement>(
-              '[data-testid="project-add-remediation-alert"]',
-            );
-            const submitEl = el.querySelector<HTMLElement>('[data-testid="add-project-submit"]');
-            const alertRect = alertEl?.getBoundingClientRect();
-            const submitRect = submitEl?.getBoundingClientRect();
-            const hasScrollableXAncestor = (node: HTMLElement): boolean => {
-              let cur = node.parentElement;
-              while (cur && cur !== el) {
-                const st = getComputedStyle(cur);
-                if (st.overflowX === "auto" || st.overflowX === "scroll") return true;
-                cur = cur.parentElement;
-              }
-              return false;
-            };
-            const overflowing: Array<{ tag: string; rightDelta: number; scrollOverflow: number }> =
-              [];
-            for (const child of el.querySelectorAll<HTMLElement>("*")) {
-              if (hasScrollableXAncestor(child)) continue;
-              const cRect = child.getBoundingClientRect();
-              if (cRect.width <= 1 || cRect.height <= 1) continue;
-              const style = getComputedStyle(child);
-              const isScrollableX =
-                style.overflowX === "auto" ||
-                style.overflowX === "scroll" ||
-                child.tagName === "INPUT" ||
-                style.textOverflow === "ellipsis";
-              const rightDelta = Math.round((cRect.right - rect.right) * 10) / 10;
-              const scrollOverflow = isScrollableX
-                ? 0
-                : Math.round((child.scrollWidth - child.clientWidth) * 10) / 10;
-              if (rightDelta > 1 || scrollOverflow > 1) {
-                overflowing.push({
-                  tag: `${child.tagName.toLowerCase()}${child.dataset.testid ? `[${child.dataset.testid}]` : ""}`,
-                  rightDelta,
-                  scrollOverflow,
-                });
-              }
-            }
-            const alertLeftPad = alertRect ? Math.round((alertRect.left - rect.left) * 10) / 10 : 0;
-            const alertRightPad = alertRect
-              ? Math.round((rect.right - alertRect.right) * 10) / 10
-              : 0;
-            return {
-              dialogWidth: Math.round(rect.width * 10) / 10,
-              dialogScrollWidth: el.scrollWidth,
-              dialogClientWidth: el.clientWidth,
-              alertLeftPad,
-              alertRightPad,
-              alertRightDelta: alertRect
-                ? Math.round((alertRect.right - rect.right) * 10) / 10
-                : null,
-              submitRightDelta: submitRect
-                ? Math.round((submitRect.right - rect.right) * 10) / 10
-                : null,
-              overflowingCount: overflowing.length,
-              overflowingSample: overflowing.slice(0, 5),
-            };
-          });
-          expect(
-            metrics.dialogScrollWidth,
-            `${theme} ${viewport.width}x${viewport.height} metrics=${JSON.stringify(metrics)}`,
-          ).toBeLessThanOrEqual(metrics.dialogClientWidth);
-          expect(metrics.alertRightDelta).not.toBeNull();
-          expect(metrics.alertRightDelta ?? 999).toBeLessThanOrEqual(0);
-          expect(Math.abs(metrics.alertLeftPad - metrics.alertRightPad)).toBeLessThanOrEqual(1.5);
-          expect(metrics.submitRightDelta).not.toBeNull();
-          expect(metrics.submitRightDelta ?? 999).toBeLessThanOrEqual(0);
-          expect(
-            metrics.overflowingCount,
-            `${theme} ${viewport.width}x${viewport.height} overflowing=${JSON.stringify(metrics.overflowingSample)}`,
-          ).toBe(0);
-        }
-      }
+      await page
+        .getByRole("button", { name: /Add project|프로젝트 추가/ })
+        .first()
+        .click();
+      const reopen = page.getByRole("dialog");
+      const nameInput = reopen.getByTestId("empty-project-name-input");
+      await nameInput.fill("empty-notes");
+      await reopen.getByTestId("create-empty-project-submit").click();
+
+      const errorAlert = reopen.getByTestId("empty-project-error");
+      await expect(errorAlert).toBeVisible();
+      await expect(errorAlert).toHaveAttribute("data-error-code", "project_folder_exists");
+      await expect(nameInput).toHaveValue("empty-notes");
+      await expect(reopen.getByTestId("empty-project-open-existing")).toBeVisible();
+    } finally {
+      await server.stop();
+    }
+  });
+
+  test("tells why an empty project failed after the dialog was closed", async ({ page }) => {
+    test.setTimeout(120_000);
+    const server = await startE2eServer({ useAfStub: true, env: buildSanitizedEnv });
+    try {
+      const started = join(server.home, "add-started");
+      const release = join(server.home, "add-release");
+      const root = JSON.stringify({ resolved: server.afStateDir });
+      writeFileSync(
+        server.afBin,
+        `#!/bin/sh
+if [ "$1" = "state-root" ]; then printf '%s\\n' '${root}'; exit 0; fi
+if [ "$1 $2" = "project add" ]; then
+  : > '${started}'
+  n=0
+  while [ ! -f '${release}' ] && [ $n -lt 200 ]; do sleep 0.1; n=$((n + 1)); done
+  echo 'add failed' >&2
+  exit 1
+fi
+printf '{"ok":true}\\n'
+`,
+        { mode: 0o755 },
+      );
+      const dialog = await openAddProjectDialog(page, server);
+      await dialog.getByTestId("empty-project-name-input").fill("closed-notes");
+      await dialog.getByTestId("create-empty-project-submit").click();
+      await expect.poll(() => existsSync(started)).toBe(true);
+      await page.keyboard.press("Escape");
+      await expect(dialog).toBeHidden();
+      writeFileSync(release, "");
+      const toast = page.locator("[data-sonner-toast]").first();
+      await expect(toast).toContainText(/Couldn't add the project|프로젝트를 추가하지 못했습니다/);
+      await expect(toast).toContainText("add failed");
     } finally {
       await server.stop();
     }

@@ -10,6 +10,14 @@ import { ConflictRecord, NoticeTarget } from "./orchestration";
 import { MaterialRef } from "./project-materials";
 import { ConflictDecision } from "./work";
 
+export const PlannedWorkflow = z.object({
+  selector: z.string().min(1),
+  label: z.string().min(1),
+  disposition: z.string().nullable(),
+  sha256: z.string().min(1),
+});
+export type PlannedWorkflow = z.infer<typeof PlannedWorkflow>;
+
 export const ProposedSwarmBatches = z.object({
   batches: z.array(
     z.object({
@@ -26,6 +34,7 @@ export const ProposedSwarmBatches = z.object({
           model: z.string(),
           effort: z.string().nullable(),
           acceptanceCommand: z.string(),
+          composition: PlannedWorkflow.nullable().optional(),
         }),
       ),
     }),
@@ -241,6 +250,20 @@ export const ArchiveSessionResponse = z.object({
   seq: z.number().int().optional(),
 });
 export type ArchiveSessionResponse = z.infer<typeof ArchiveSessionResponse>;
+
+export const DeleteSessionResponse = z.object({
+  ok: z.boolean(),
+  sessionId: Id,
+  purgeQueued: z.boolean().optional(),
+  worktree: z
+    .object({
+      removed: z.boolean(),
+      reason: z.string().nullable().optional(),
+      path: z.string().nullable().optional(),
+    })
+    .optional(),
+});
+export type DeleteSessionResponse = z.infer<typeof DeleteSessionResponse>;
 
 export const WorktreeRemovalTarget = z.object({
   sessionId: Id,

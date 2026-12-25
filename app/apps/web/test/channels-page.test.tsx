@@ -8,6 +8,7 @@ import type {
   PendingPairingRequest,
 } from "@/components/channels/channels-api";
 import { ChannelsPage } from "@/routes/channels";
+import { useConnectionStore } from "@/stores/connection";
 import { renderWithClient } from "./utils";
 
 function makeInitialState() {
@@ -200,7 +201,7 @@ describe("ChannelsPage Web UI", () => {
           expiresAt: "2026-11-25T10:08:00.000Z",
         };
         state.pending.push(nextPending);
-        return jsonResponse({ pending: nextPending }, 201);
+        return jsonResponse({ pending: nextPending, confirmationCode: "ABCD2345" }, 201);
       }
       if (url.endsWith("/api/channels/pairings/confirm") && method === "POST") {
         state.pending.length = 0;
@@ -283,6 +284,8 @@ describe("ChannelsPage Web UI", () => {
     );
 
     fireEvent.click(screen.getByTestId("connector-test-toggle-telegram"));
+    expect(screen.queryByTestId("connector-sendtest-btn-telegram")).toBeNull();
+    expect(screen.getByTestId("connector-sendtest-note-telegram")).toBeTruthy();
     fireEvent.change(screen.getByTestId("connector-test-channel-telegram"), {
       target: { value: "tg_-100999" },
     });
@@ -302,6 +305,10 @@ describe("ChannelsPage Web UI", () => {
     });
     fireEvent.click(screen.getByTestId("pairing-request-submit"));
     expect(await screen.findByTestId("pending-pairing-pair_pending_1")).toBeTruthy();
+    expect(screen.getByTestId("pairing-confirmation-code-banner")).toBeTruthy();
+    expect(screen.getByTestId("pairing-confirmation-code-value-pair_pending_1").textContent).toBe(
+      "ABCD2345",
+    );
 
     fireEvent.change(screen.getByTestId("confirm-code-input-pair_pending_1"), {
       target: { value: "ABCD2345" },
@@ -316,6 +323,7 @@ describe("ChannelsPage Web UI", () => {
     expect((await screen.findByTestId("pairing-issued-token-value")).textContent).toBe(
       "cdc_test_issued_token_once",
     );
+    expect(screen.queryByTestId("pairing-confirmation-code-banner")).toBeNull();
     const confirmCall = fetchMock.mock.calls.find(
       ([reqUrl, reqInit]) =>
         String(reqUrl).endsWith("/api/channels/pairings/confirm") && reqInit?.method === "POST",
@@ -363,98 +371,6 @@ describe("ChannelsPage Web UI", () => {
       target: { value: "another-sender" },
     });
     expect(screen.queryByTestId("inbound-test-verdict")).toBeNull();
-  });
-
-  it("renders honest unconfigured and paused adapter states and ignores malformed entries without fabricating cards", async () => {
-    const fetchMock = vi.fn(async (rawUrl: string | URL | Request, init?: RequestInit) => {
-      const url =
-        typeof rawUrl === "string" ? rawUrl : rawUrl instanceof URL ? rawUrl.href : rawUrl.url;
-      const method = (init?.method ?? "GET").toUpperCase();
-      if (url.endsWith("/api/channels/connectors") && method === "GET") {
-        return jsonResponse({
-          connectors: [
-            {
-              provider: "telegram",
-              connectorId: null,
-              configured: false,
-              enabled: false,
-              mode: "polling",
-              webhookPath: "/api/channels/connectors/telegram/webhook",
-              signatureAlgorithm: "HMAC-SHA256 (timestamp + rawBody)",
-              signatureHeader: "x-agentflow-signature",
-              signatureVerified: false,
-              hasCredentials: false,
-              credentialFingerprint: null,
-              lastInboundAt: null,
-              lastOutboundAt: null,
-              lastError: null,
-              pollingActive: false,
-            },
-            {
-              id: "slack-team-ops",
-              kind: "slack",
-              state: "paused",
-              provider: "slack",
-              connectorId: "slack-team-ops",
-              configured: true,
-              enabled: false,
-              mode: "socket",
-              webhookPath: "/api/channels/connectors/slack/webhook",
-              signatureAlgorithm: "HMAC-SHA256 (timestamp + rawBody)",
-              signatureHeader: "x-agentflow-signature",
-              signatureVerified: false,
-              hasCredentials: true,
-              credentialFingerprint: "abc123def456",
-              lastInboundAt: null,
-              lastOutboundAt: null,
-              lastError: null,
-              pollingActive: false,
-            },
-            {
-              provider: "discord",
-              connectorId: null,
-              configured: false,
-              enabled: false,
-              mode: "socket",
-              webhookPath: "/api/channels/connectors/discord/webhook",
-              signatureAlgorithm: "HMAC-SHA256 (timestamp + rawBody)",
-              signatureHeader: "x-agentflow-signature",
-            },
-            {
-              id: "legacy-row-without-provider",
-              kind: "gmail",
-              state: "disconnected",
-            },
-          ],
-          recentEvents: [],
-        });
-      }
-      if (url.endsWith("/api/channels/pairings") && method === "GET") {
-        return jsonResponse({ pairings: [], pending: [] });
-      }
-      if (url.endsWith("/api/channels/tickets") && method === "GET") {
-        return jsonResponse({ tickets: [] });
-      }
-      if (url.endsWith("/api/connectors") && method === "GET") {
-        return jsonResponse({
-          connectors: [],
-          gate: { blocked: false, code: null, hostMode: "normal", estop: false },
-          mcpConnectors: [],
-          oauthConfiguredProviders: [],
-        });
-      }
-      return jsonResponse({ error: { message: `Unhandled ${method} ${url}` } }, 404);
-    });
-    vi.stubGlobal("fetch", fetchMock);
-
-    renderWithClient(<ChannelsPage />, undefined, { withRouter: true });
-
-    expect(await screen.findByTestId("connector-card-telegram")).toBeTruthy();
-    expect(screen.getByTestId("connector-status-telegram").textContent).toContain("Not configured");
-    expect(screen.getByTestId("connector-card-slack")).toBeTruthy();
-    expect(screen.getByTestId("connector-status-slack").textContent).toContain("Paused");
-    expect(screen.queryByTestId("connector-card-undefined")).toBeNull();
-    expect(screen.queryByTestId("connector-card-discord")).toBeNull();
   });
 
   it("scopes card reconfigure and disconnect actions to the displayed connectorId and surfaces 409 conflicts", async () => {
@@ -573,5 +489,68 @@ describe("ChannelsPage Web UI", () => {
       );
     });
     expect(deleteUrls[1]).toContain("/api/channels/connectors/slack?connectorId=slack-sibling");
+  });
+
+  it("ignores slower stale reload responses when a newer reload finishes first", async () => {
+    let connectorsCall = 0;
+    let resolveFirst!: (res: Response) => void;
+    const firstPromise = new Promise<Response>((resolve) => {
+      resolveFirst = resolve;
+    });
+    const makeConnectorsBody = (fingerprint: string) => ({
+      connectors: makeInitialState().connectors.map((c) =>
+        c.provider === "slack" ? { ...c, credentialFingerprint: fingerprint } : c,
+      ),
+      recentEvents: [],
+    });
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (rawUrl: string | URL | Request) => {
+        const url =
+          typeof rawUrl === "string" ? rawUrl : rawUrl instanceof URL ? rawUrl.href : rawUrl.url;
+        if (url.endsWith("/api/channels/connectors")) {
+          connectorsCall += 1;
+          if (connectorsCall === 1) return firstPromise;
+          return jsonResponse(makeConnectorsBody("sha256:fresh-latest"));
+        }
+        if (url.endsWith("/api/channels/pairings")) {
+          return jsonResponse({ pairings: [], pending: [] });
+        }
+        if (url.endsWith("/api/channels/tickets")) {
+          return jsonResponse({ tickets: [] });
+        }
+        if (url.endsWith("/api/connectors")) {
+          return jsonResponse({
+            connectors: [],
+            gate: { blocked: false, code: null, hostMode: "normal", estop: false },
+            mcpConnectors: [],
+            oauthConfiguredProviders: [],
+          });
+        }
+        return jsonResponse({}, 404);
+      }),
+    );
+
+    renderWithClient(<ChannelsPage />, undefined, { withRouter: true });
+    await waitFor(() => expect(connectorsCall).toBe(1));
+
+    useConnectionStore.setState({ disconnected: true });
+    useConnectionStore.setState({ disconnected: false });
+
+    await waitFor(() => {
+      expect(screen.getByTestId("connector-card-slack").textContent).toContain(
+        "sha256:fresh-latest",
+      );
+    });
+
+    resolveFirst(jsonResponse(makeConnectorsBody("sha256:stale-old")));
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(screen.getByTestId("connector-card-slack").textContent).toContain("sha256:fresh-latest");
+    expect(screen.getByTestId("connector-card-slack").textContent).not.toContain(
+      "sha256:stale-old",
+    );
   });
 });

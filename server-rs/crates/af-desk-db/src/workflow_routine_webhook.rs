@@ -1,5 +1,4 @@
 use std::collections::BTreeSet;
-use std::path::Path;
 
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
@@ -18,7 +17,7 @@ use crate::migrate::{DbError, DeskDb};
 use crate::read_bots::{get_bot_on_conn, row_to_workflow_run_json};
 use crate::write::{append_event_on_conn, new_uuid, sha256_lower_hex, with_write_tx};
 
-const MAX_WEBHOOK_PAYLOAD_BYTES: usize = 262_144;
+pub const MAX_WEBHOOK_PAYLOAD_BYTES: usize = 262_144;
 const MIN_CLAIM_LEASE_TTL_MS: i64 = 1_000;
 const MAX_CLAIM_LEASE_TTL_MS: i64 = 3_600_000;
 const MAX_DEDUP_KEY_BYTES: usize = 256;
@@ -502,22 +501,26 @@ fn load_model_handoff_claim_on_conn(
     })
 }
 
+type ReviewOwnerApprovalRow = (String, String, String, String, String, String, i64, i64);
+
 fn consume_review_owner_approval_on_tx(
     tx: &Connection,
     bot_id: &str,
     workflow_run_id: &str,
     handoff_id: &str,
-    approval_id: Option<&str>,
-    expected_payload_sha256: Option<&str>,
+    input: &ClaimWorkflowModelHandoffInput,
     bot_epoch: i64,
-    now_ms: i64,
 ) -> Result<String, DbError> {
-    let raw = approval_id.ok_or_else(|| DbError::Forbidden {
-        code: "review_owner_approval_required",
-        message: "Review handoff requires an approved owner approval_id".into(),
-    })?;
+    let now_ms = input.now_ms;
+    let raw = input
+        .owner_approval_id
+        .as_deref()
+        .ok_or_else(|| DbError::Forbidden {
+            code: "review_owner_approval_required",
+            message: "Review handoff requires an approved owner approval_id".into(),
+        })?;
     let aid = require_non_empty(raw, "review_owner_approval_required", "owner_approval_id")?;
-    let row: Option<(String, String, String, String, String, String, i64, i64)> = tx
+    let row: Option<ReviewOwnerApprovalRow> = tx
         .query_row(
             "SELECT bot_id, run_id, action_id, action_class, payload_sha256, status, policy_epoch, expires_at \
              FROM bot_approvals WHERE approval_id = ?1 LIMIT 1",
@@ -554,7 +557,7 @@ fn consume_review_owner_approval_on_tx(
             message: format!("Owner approval {aid} action_class '{a_class}' is invalid for review"),
         });
     }
-    if let Some(exp_sha) = expected_payload_sha256 {
+    if let Some(exp_sha) = input.review_payload_sha256.as_deref() {
         if !ct_eq_hex_64(&a_sha, exp_sha) {
             return Err(DbError::Forbidden {
                 code: "review_owner_approval_payload_mismatch",
@@ -860,10 +863,8 @@ impl BotWorkflowModelHandoffStore for DeskDb {
                         &rs.bot_id,
                         wf_run_id,
                         handoff_id,
-                        input.owner_approval_id.as_deref(),
-                        input.review_payload_sha256.as_deref(),
+                        input,
                         bot_epoch,
-                        input.now_ms,
                     )?)
                 } else {
                     input
@@ -983,7 +984,7 @@ impl BotWorkflowModelHandoffStore for DeskDb {
                 "summary exceeds maximum allowed bytes",
             ));
         }
-        let dir = self.data_dir().map(Path::to_path_buf);
+        let files = self.file_step_scope();
         let (capped_findings, _, _) =
             cap_value(Value::Array(input.findings.clone()), MAX_FINDINGS_BYTES);
         let (mut capped_output, _, _) = cap_value(input.output.clone(), MAX_HANDED_INPUT_BYTES);
@@ -1230,7 +1231,7 @@ impl BotWorkflowModelHandoffStore for DeskDb {
                 if !done {
                     execute_steps(
                         tx,
-                        dir.as_deref(),
+                        files.as_ref(),
                         &claim.workflow_run_id,
                         &steps,
                         completed_at,

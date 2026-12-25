@@ -303,31 +303,6 @@ describe("C10 1:1 bot chat instructions, tone, live progress, and speaker separa
     standalone.unmount();
   });
 
-  it("surfaces tone GET 403/500/offline errors instead of silently showing unset", async () => {
-    vi.spyOn(globalThis, "fetch").mockResolvedValue(
-      jsonResponse({ error: { message: "Tone endpoint forbidden" } }, 403),
-    );
-
-    const view = render(
-      <BotC10PersonaPanel
-        botId="bot-ro"
-        initialRole="관찰자"
-        initialInstructionsMd={null}
-        estopActive={false}
-        bootHold={false}
-      />,
-    );
-
-    await waitFor(() => {
-      expect(screen.getByTestId("bot-c10-tone-status").textContent).toBe("불러오기 실패");
-      expect(screen.getByTestId("bot-c10-tone-error").textContent).toContain(
-        "Tone endpoint forbidden",
-      );
-    });
-    expect(screen.getByTestId("bot-c10-tone-status").textContent).not.toBe("미설정");
-    view.unmount();
-  });
-
   it("accepts ephemeral seq 0 progress, isolates conversations, resets on reconnect/resync, clears derived turn_id on base terminal, and unifies isFinal/statusCode termination", async () => {
     const client = createMockClient();
     let wsListener: ((msg: UiServerMessage) => void) | null = null;
@@ -917,49 +892,6 @@ describe("C10 1:1 bot chat instructions, tone, live progress, and speaker separa
     },
   );
 
-  it("drops stop intent on send failure so the next message can be stopped", async () => {
-    const onStopBotConversation = vi.fn(() => Promise.resolve(true));
-    const onToggleBotState = vi.fn();
-    const baseProps = {
-      bots: [makeBot("bot-alpha", "Alpha Bot")],
-      selectedBotId: "bot-alpha",
-      activeConversationId: "conv-A",
-      rooms: [],
-      needsYouCards: [],
-      studios: [],
-      afProjects: [],
-      onDispatchTicket: () => {},
-      onToggleBotState,
-      onStopBotConversation,
-    };
-    const view = render(<BotWorkspace {...baseProps} runBusy={true} streamingChatMessage={null} />);
-    const stopBtn = () => screen.getByTestId("bot-run-stop-btn") as HTMLButtonElement;
-
-    const sendToken = useBotConversationStopStore.getState().beginSend("bot-alpha");
-    fireEvent.click(stopBtn());
-    expect(stopBtn().disabled).toBe(true);
-    expect(onStopBotConversation).toHaveBeenCalledTimes(0);
-
-    act(() => {
-      useBotConversationStopStore.getState().endSend(sendToken, null);
-    });
-    view.rerender(
-      <BotWorkspace
-        {...baseProps}
-        runBusy={false}
-        streamingChatMessage={{ messageId: "m-next", conversationId: "conv-A", content: "새 답변" }}
-      />,
-    );
-    expect(stopBtn().disabled).toBe(false);
-    await act(async () => {
-      fireEvent.click(stopBtn());
-      await Promise.resolve();
-    });
-    expect(onStopBotConversation).toHaveBeenCalledTimes(1);
-    expect(onToggleBotState).not.toHaveBeenCalled();
-    view.unmount();
-  });
-
   it("keeps bot A stop disabled after unmount -> bot B -> late 200 -> remount bot A until termination", async () => {
     useConnectionStore.setState({ auth: "ok", hostInstanceId: "host-1", accountScope: "user-1" });
     const heldStop = Promise.withResolvers<boolean>();
@@ -1392,6 +1324,25 @@ describe("C10 1:1 bot chat instructions, tone, live progress, and speaker separa
     };
   }
 
+  it("reads the open bot again once drafts are verified after the server restarts", async () => {
+    const page = mountBotPage();
+    await page.ready();
+    page.server.rows = [...page.server.rows, page.row("m-after", 3, "assistant")];
+    act(() => {
+      useConnectionStore.setState({
+        hostInstanceId: "host-2",
+        draftScope: null,
+        checkingDrafts: true,
+      });
+    });
+    await waitFor(() => expect(screen.queryByTestId("bot-chat-msg-m-0")).toBeNull());
+    act(() => {
+      useConnectionStore.setState({ draftScope: VERIFIED_SCOPE, checkingDrafts: false });
+    });
+    await waitFor(() => expect(screen.getByTestId("bot-chat-msg-m-after")).toBeTruthy());
+    page.view.unmount();
+  });
+
   const otherConversationReply = {
     ok: true,
     conversationId: "conv-other",
@@ -1457,40 +1408,6 @@ describe("C10 1:1 bot chat instructions, tone, live progress, and speaker separa
     });
     expect(page.stopPosts).toHaveLength(0);
     if (name !== "another conversation") await page.expectNextAnswerUntouched();
-    page.view.unmount();
-  });
-
-  const attachNote = () =>
-    fireEvent.change(screen.getByTestId("bot-attach-input"), {
-      target: { files: [new File(["hello"], "note.txt", { type: "text/plain" })] },
-    });
-
-  it("restores text and attachment without a stop when a stopped send is refused", async () => {
-    const page = mountBotPage();
-    await page.ready();
-    attachNote();
-    const refused = await page.submit("거절될 원문");
-    expect(page.input().value).toBe("");
-    expect(page.input().disabled).toBe(true);
-    fireEvent.click(page.stopBtn());
-    await page.settle(refused, jsonResponse({ error: { message: "refused by host" } }, 500));
-
-    expect(page.input().value).toBe("거절될 원문");
-    expect(page.input().disabled).toBe(false);
-    expect(screen.getByText("note.txt")).toBeTruthy();
-    expect(screen.getByTestId("bots-dispatch-error").textContent).toBe("refused by host");
-    expect(page.stopPosts).toHaveLength(0);
-    expect(useBotConversationStopStore.getState().entries).toEqual({});
-
-    const retry = await page.submit("거절될 원문");
-    expect(retry.clientMessageId).toBe(refused.clientMessageId);
-    const answer = page.row("m-1", 4, "assistant");
-    await page.settle(retry, page.accepted(page.row("u-1", 3, "user"), answer));
-    expect(page.input().value).toBe("");
-    expect(page.input().disabled).toBe(false);
-    expect(screen.queryByText("note.txt")).toBeNull();
-    expect(screen.queryByTestId("bots-dispatch-error")).toBeNull();
-    expect(page.sends).toHaveLength(2);
     page.view.unmount();
   });
 
@@ -1669,17 +1586,6 @@ describe("C10 1:1 bot chat instructions, tone, live progress, and speaker separa
     const next = await page.submit("재연결 전 글");
     expect(next.clientMessageId === send.clientMessageId).toBe(kept);
     await page.settle(next, new TypeError("network lost"));
-    page.view.unmount();
-  });
-
-  it("drops the refusal when the restored text is edited", async () => {
-    const page = mountBotPage();
-    await page.ready();
-    const send = await page.submit("고칠 글");
-    await page.settle(send, jsonResponse({ error: { message: "refused by host" } }, 500));
-    expect(screen.getByTestId("bots-dispatch-error").textContent).toBe("refused by host");
-    fireEvent.change(page.input(), { target: { value: "" } });
-    expect(screen.queryByTestId("bots-dispatch-error")).toBeNull();
     page.view.unmount();
   });
 

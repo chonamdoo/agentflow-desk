@@ -13,6 +13,15 @@ NESTED_CARGO_BINARIES=(release_audit_gate settings_effect_gate prebuilt_test_bin
 FALLBACK_CPUS=4
 COUNT_PATTERN='^[1-9][0-9]*$'
 HASH_PATTERN='^[0-9a-f]{40}$'
+MEMORY_DISK_NAME="afm"
+MEMORY_DISK_DIR=/var/tmp
+MEMORY_DISK_MIN_GB=5
+MEMORY_DISK_MAX_GB=6
+MEMORY_DISK_DEVICE_PATTERN='^/dev/disk[0-9]+$'
+VOLUMES_DIR=/Volumes
+MEMORY_VOLUME_PATTERN='^/dev/disk[0-9]+s[0-9]+$'
+GIT_SHIM=/usr/bin/git
+XCRUN_BIN=/usr/bin/xcrun
 NEXTEST_EXTRA_TESTS=(
   "af-protocol lib feature_discovery::tests::ts_gen_declarations_emit_expected_types"
 )
@@ -52,7 +61,7 @@ case "$TARGET_DIR" in
 esac
 PLAIN_TARGET_DIR="$TARGET_DIR/plain"
 NESTED_TARGET_DIR="$TARGET_DIR/nested"
-JOBS=(prepare plain server_build server_warm other_build other_warm server other nested)
+JOBS=(prepare plain server_build server_warm other_build other_warm feature_build server other nested)
 for job in "${JOBS[@]}"; do
   printf -v "STATE_$job" '%s' pending
   printf -v "GROUP_$job" '%s' ""
@@ -77,7 +86,8 @@ signal_groups() {
 cleanup() {
   local waited=0 limit="${SERVER_TESTS_STOP_SECONDS:-30}" job group
   local -a groups=()
-  trap '' INT TERM HUP
+  trap '' INT TERM HUP PIPE
+  echo > /dev/null
   for group in $(jobs -p); do
     groups+=("$group")
   done
@@ -94,14 +104,132 @@ cleanup() {
     sleep 0.2
     waited=$((waited + 1))
   done
+  drop_memory_disk
   rm -rf "$WORK_DIR"
 }
 
+drop_memory_disk() {
+  if [ -n "$MEMORY_DISK" ]; then
+    hdiutil detach "$MEMORY_DISK" -force > /dev/null 2>&1 \
+      || echo "경고: 메모리 디스크를 떼지 못했습니다. 직접 떼려면: hdiutil detach $MEMORY_DISK -force" >&2 \
+      || true
+    MEMORY_DISK=""
+  fi
+  [ -z "$MEMORY_POINT" ] || rmdir "$MEMORY_POINT" 2>/dev/null || true
+  [ -z "$MEMORY_ROOT" ] || rmdir "$MEMORY_ROOT" 2>/dev/null || true
+  MEMORY_POINT=""
+}
+
+mounted_device() {
+  mount | awk -v want="$1" '
+    { point = $0; sub(/^[^ ]+ on /, "", point); sub(/ \([^()]*\)$/, "", point) }
+    point == want && !found { print $1; found = 1 }
+  '
+}
+
+process_gone() {
+  local message
+  message="$(LC_ALL=C kill -0 "$1" 2>&1)" && return 1
+  case "$message" in *"No such process"*) return 0 ;; esac
+  return 1
+}
+
+claim_memory_root() {
+  [ ! -L "$1" ] || return 1
+  [ -d "$1" ] || mkdir -m 700 "$1" 2>/dev/null || return 1
+  [ ! -L "$1" ] && [ -d "$1" ] && [ -O "$1" ] && [ "$(ls -ld "$1" | cut -c1-10)" = drwx------ ]
+}
+
+drop_left_memory_disks() {
+  local root="$1" point pid physical device
+  for point in "$root"/*; do
+    pid="${point#"$root/"}"
+    [ -d "$point" ] && [ ! -L "$point" ] && [ -O "$point" ] && [[ "$pid" =~ $COUNT_PATTERN ]] || continue
+    [ "$pid" = "$$" ] || process_gone "$pid" || continue
+    physical="$(cd "$point" && pwd -P)" || continue
+    device="$(mounted_device "$physical")" || continue
+    [ -n "$device" ] || device="$(mounted_device "$VOLUMES_DIR/$MEMORY_DISK_NAME-$pid")" || continue
+    [ -z "$device" ] || hdiutil detach "$device" -force > /dev/null 2>&1 || continue
+    rmdir "$point" 2>/dev/null || true
+  done
+}
+
+mount_memory_disk() {
+  local size="$1" name="$2" point="$3" volume taken
+  [ ! -e "$VOLUMES_DIR/$name" ] || return 1
+  taken="$(mounted_device "$VOLUMES_DIR/$name")" && [ -z "$taken" ] || return 1
+  MEMORY_DISK="$(hdiutil attach -nomount "ram://$((size * 2097152))" 2>/dev/null | awk 'NR == 1 { print $1 }')" \
+    || MEMORY_DISK=""
+  if ! [[ "$MEMORY_DISK" =~ $MEMORY_DISK_DEVICE_PATTERN ]]; then
+    MEMORY_DISK=""
+    return 1
+  fi
+  diskutil eraseDisk APFS "$name" "$MEMORY_DISK" > /dev/null 2>&1 || return 1
+  volume="$(mounted_device "$VOLUMES_DIR/$name")" || return 1
+  [[ "$volume" =~ $MEMORY_VOLUME_PATTERN ]] || return 1
+  diskutil unmount "$volume" > /dev/null 2>&1 || return 1
+  diskutil mount nobrowse -mountPoint "$point" "$volume" > /dev/null 2>&1 || return 1
+  MEMORY_DISK="$volume"
+  chmod 700 "$point" && : > "$point/.metadata_never_index"
+}
+
+use_memory_disk() {
+  local limit="${SERVER_TESTS_MEMORY_DISK_GB:-$MEMORY_DISK_MAX_GB}" root="$MEMORY_DISK_DIR/$MEMORY_DISK_NAME-$UID" bytes size name point
+  TEST_TMP_DIR=""
+  if [ "$(uname -s)" = Darwin ]; then
+    [ "$limit" = 0 ] || [[ "$limit" =~ $COUNT_PATTERN ]] \
+      || die "SERVER_TESTS_MEMORY_DISK_GB 는 0 이상의 정수여야 합니다: '$limit'"
+    if claim_memory_root "$root"; then
+      MEMORY_ROOT="$root"
+      drop_left_memory_disks "$root"
+    fi
+  fi
+  if [ "$(uname -s)" = Darwin ] && [ "$limit" != 0 ]; then
+    bytes="$(sysctl -n hw.memsize 2>/dev/null)" || bytes=0
+    size=$((bytes / 1073741824 / 4))
+    [ "$size" -le "$limit" ] || size="$limit"
+    name="$MEMORY_DISK_NAME-$$"
+    point="$root/$$"
+    if [ -n "$MEMORY_ROOT" ] && [ "$size" -ge "$MEMORY_DISK_MIN_GB" ] && mkdir -m 700 "$point" 2>/dev/null; then
+      MEMORY_POINT="$point"
+      if mount_memory_disk "$size" "$name" "$point"; then
+        TEST_TMP_DIR="$point"
+        echo "==> [+${SECONDS}s] 시험 임시 폴더: ${size}GB 메모리 디스크 $TEST_TMP_DIR"
+      fi
+    fi
+    if [ -z "$TEST_TMP_DIR" ]; then
+      drop_memory_disk
+      echo "경고: 메모리 디스크를 만들지 못해 디스크를 씁니다." >&2
+    fi
+  fi
+  [ -n "$TEST_TMP_DIR" ] || echo "==> [+${SECONDS}s] 시험 임시 폴더: 보통 디스크"
+}
+
+use_direct_git() {
+  local real linked direct
+  [ "$(command -v git)" = "$GIT_SHIM" ] && [ -x "$XCRUN_BIN" ] || return 0
+  real="$("$XCRUN_BIN" -f git 2>/dev/null)" || return 0
+  [ "$real" != "$GIT_SHIM" ] && [ -x "$real" ] || return 0
+  mkdir -m 700 "$WORK_DIR/git-bin"
+  ln -s "$real" "$WORK_DIR/git-bin/git"
+  if linked="$("$WORK_DIR/git-bin/git" --exec-path 2>/dev/null)" \
+    && direct="$("$real" --exec-path 2>/dev/null)" \
+    && [ "$linked" = "$direct" ]; then
+    export PATH="$WORK_DIR/git-bin:$PATH"
+  else
+    rm -rf "$WORK_DIR/git-bin"
+  fi
+}
+
+MEMORY_DISK=""
+MEMORY_POINT=""
+MEMORY_ROOT=""
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/af-server-tests.XXXXXX")"
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 trap 'exit 129' HUP
+trap 'trap "" PIPE; exit 141' PIPE
 
 LINE_PKGS=()
 LINE_CARGO_FLAGS=()
@@ -572,6 +700,7 @@ run_once() {
 
 test_group() {
   local group="$1" built="$2" threads="$3" rc=0 report="$TARGET_DIR/nextest"
+  [ -z "$TEST_TMP_DIR" ] || local -x TMPDIR="$TEST_TMP_DIR"
   cargo nextest run --cargo-metadata "$WORK_DIR/cargo.json" \
     --binaries-metadata "$WORK_DIR/$built.binaries.json" -E "$(group_expr "$group")" \
     --profile "$group" --retries 0 --no-tests fail --test-threads "$threads" || rc=$?
@@ -599,7 +728,11 @@ job_server_build() {
 }
 
 job_server_warm() {
-  warm_group server "$(group_expr server)"
+  local rc=0
+  run_once "$TARGET_DIR/debug/$SERVER_PKG" &
+  warm_group server "$(group_expr server)" || rc=$?
+  wait
+  return "$rc"
 }
 
 job_server() {
@@ -611,9 +744,12 @@ job_other_build() {
 }
 
 job_other_warm() {
+  warm_group other "($OTHER_EXPR)"
+}
+
+job_feature_build() {
   local index=0
   local -a args=()
-  warm_group other "($OTHER_EXPR)"
   while [ "$index" -lt "${#FEATURE_PKGS[@]}" ]; do
     read -r -a args <<< "${FEATURE_FLAGS[$index]}"
     CARGO_TARGET_DIR="$NESTED_TARGET_DIR" cargo test --locked --manifest-path "$MANIFEST" \
@@ -696,7 +832,7 @@ job_gate() {
         fail | skipped) GATE=skip ;;
       esac
       ;;
-    other_warm)
+    other_warm | feature_build)
       case "$STATE_other_build" in
         ok) GATE=start ;;
         fail | skipped) GATE=skip ;;
@@ -713,7 +849,14 @@ job_gate() {
       ;;
     other | nested)
       case "$STATE_other_build" in
-        ok) if first_runs_done; then GATE=start; fi ;;
+        ok)
+          first_runs_done || return 0
+          if [ "$1" = other ] && [ "$STATE_plain" != fail ]; then
+            GATE=start
+          else
+            case "$STATE_feature_build" in ok | fail) GATE=start ;; esac
+          fi
+          ;;
         fail | skipped) GATE=skip ;;
       esac
       ;;
@@ -842,8 +985,10 @@ run_all() {
   for group in server other nested; do
     rm -f "$report/$group/junit.xml" "$report/default/junit-$group.xml"
   done
-  mkdir -m 700 "$WORK_DIR/db-template"
-  export AFDESK_TEST_DB_TEMPLATE_DIR="$WORK_DIR/db-template"
+  use_memory_disk
+  mkdir -m 700 "${TEST_TMP_DIR:-$WORK_DIR}/db-template"
+  export AFDESK_TEST_DB_TEMPLATE_DIR="${TEST_TMP_DIR:-$WORK_DIR}/db-template"
+  use_direct_git
   [ -z "${AFDESK_SERVER_BIN:-${AF_DESK_SERVER_BIN:-}}" ] || STATE_plain=given
 
   while :; do

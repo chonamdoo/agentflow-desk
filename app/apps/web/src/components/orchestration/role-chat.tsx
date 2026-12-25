@@ -58,6 +58,11 @@ import { SwarmApproval } from "./swarm-approval";
 export const roleDraftKey = (role: OrchestrationRole, projectId: string | null) =>
   role === "orchestrator" ? "role:orchestrator" : `role:pm:${projectId}`;
 
+function newestCreatedFirst(a: Session, b: Session) {
+  if (a.createdAt !== b.createdAt) return a.createdAt < b.createdAt ? 1 : -1;
+  return a.id < b.id ? 1 : -1;
+}
+
 export function useRoleSession(
   role: OrchestrationRole,
   projectId: string | null,
@@ -71,9 +76,7 @@ export function useRoleSession(
       (role === "orchestrator" || item.projectId === projectId);
     const byRef = ref ? s.sessions.find((item) => item.id === ref && matches(item)) : undefined;
     if (byRef) return byRef;
-    return s.sessions
-      .filter(matches)
-      .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt))[0];
+    return s.sessions.filter(matches).sort(newestCreatedFirst)[0];
   }, undefined);
 }
 
@@ -575,6 +578,7 @@ export function StartComposer({
         onKeyDown={onKeyDown}
         onCaret={setCaret}
         onOpenSuggestions={suggestions.reopen}
+        onPrefetchSuggestions={suggestions.prefetch}
         textareaRef={ref}
         pinnedBanner={pinnedBanner}
         newConversation
@@ -596,6 +600,7 @@ export function StartComposer({
                 title={suggestions.title}
                 items={suggestions.items}
                 active={suggestions.active}
+                loading={suggestions.loading}
                 isSlash={suggestions.trigger?.kind === "command"}
                 onHover={suggestions.setActive}
                 onPick={(s) => {

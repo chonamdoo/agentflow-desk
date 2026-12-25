@@ -5,7 +5,7 @@ import {
   type Session,
   type UserInputInit,
 } from "@codeden/contracts";
-import { useIsMutating, useMutation } from "@tanstack/react-query";
+import { useIsMutating, useMutation, useQueryClient } from "@tanstack/react-query";
 import { Archive, FolderTree, GitBranch, ListPlus, Shield, Square, Zap } from "lucide-react";
 import { type KeyboardEvent, type ReactNode, useCallback, useId, useRef, useState } from "react";
 import { toast } from "sonner";
@@ -26,7 +26,7 @@ import {
 import { useProjectArchived, useSnapshotData } from "@/lib/queries";
 import { sendToSession } from "@/lib/send-to-session";
 import { matchesCombo, shortcut } from "@/lib/shortcuts";
-import { useSideChatEntry } from "@/lib/side-chat";
+import { useOpenSideChat, useSideChatEntry } from "@/lib/side-chat";
 import { cn } from "@/lib/utils";
 import { type Draft, draftActionAllowed, getDraft, useComposerStore } from "@/stores/composer";
 import {
@@ -35,6 +35,12 @@ import {
 } from "@/stores/composer-draft-storage";
 import { draftsLocked, useConnectionStore } from "@/stores/connection";
 import { useLayoutStore } from "@/stores/layout";
+import { useUiStore } from "@/stores/ui";
+import {
+  AccountUnavailableNotice,
+  reportAccountUnavailable,
+  useAccountBlocked,
+} from "./account-unavailable";
 import {
   ComposerBox,
   canSendDraft,
@@ -170,6 +176,7 @@ export function Composer({
       onKeyDown={onKeyDown}
       onCaret={setCaret}
       onOpenSuggestions={suggestions.reopen}
+      onPrefetchSuggestions={suggestions.prefetch}
       textareaRef={ref}
       focusOnMount={focusOnMount}
       newConversation={newConversation}
@@ -188,6 +195,7 @@ export function Composer({
               title={suggestions.title}
               items={suggestions.items}
               active={suggestions.active}
+              loading={suggestions.loading}
               isSlash={suggestions.trigger?.kind === "command"}
               onHover={suggestions.setActive}
               onPick={(s) => {
@@ -345,6 +353,7 @@ export function SessionComposer({
   deferClearOnIntercept?: boolean;
 }) {
   const client = useClient();
+  const queryClient = useQueryClient();
   const { lang, t } = useI18n();
   const providers = useSnapshotData((s) => s.runner.providers, []);
   const projects = useSnapshotData((s) => s.projects, []);
@@ -355,6 +364,8 @@ export function SessionComposer({
   const updatingOptions = useIsMutating({ mutationKey: ["session-options", session.id] }) > 0;
   const recovery = useAccountRecovery(session.id);
   const accountLocked = switchingAccount || recovery.data === true;
+  const setAccountBlocked = useUiStore((s) => s.setAccountBlocked);
+  const accountGone = useAccountBlocked(session);
   const homeMentions = useComposerStore(
     (s) => session.role === "orchestrator" && !getDraft(s, session.id).recipient,
   );
@@ -369,7 +380,7 @@ export function SessionComposer({
     useConnectionStore((s) => draftsLocked(s) || s.hostMode !== "normal") ||
     !!missingContext ||
     projects.some((p) => p.id === session.projectId && (p.killSwitch || p.archivedAt));
-  const openSideChat = useLayoutStore((s) => s.openSideChat);
+  const goToSideChat = useOpenSideChat();
   const sideChatEntry = useSideChatEntry(session);
   const [sideChatPending, setSideChatPending] = useState(false);
   const [validatingSession, setValidatingSession] = useState<{
@@ -442,16 +453,21 @@ export function SessionComposer({
       },
     ) => {
       if (epoch !== getComposerDraftAuthEpoch()) return;
+      setAccountBlocked(targetSessionId, undefined);
       if (deferClear) {
         clearSubmittedDraft(targetSessionId, submittedDraft, epoch);
       }
       if (sendMode === "steer") toast(t("composer.sentToRunningTurn"));
       delivered?.(targetProjectId);
     },
-    onError: (e, { epoch, deferClear }, restore) => {
+    onError: (e, { epoch, deferClear, sessionId: targetSessionId, targetSession }, restore) => {
       if (epoch !== getComposerDraftAuthEpoch()) return;
       if (!deferClear) restore?.(e);
       onSendErrorRef.current?.(e);
+      if (
+        reportAccountUnavailable(queryClient, targetSessionId, targetSession.accountId ?? null, e)
+      )
+        return;
       toast.error(t("role.sendError"), { description: e.message });
     },
     onSettled: (_d, _e, { sessionId: targetSessionId }) => {
@@ -567,10 +583,14 @@ export function SessionComposer({
       inFlightSendSessionsRef.current.add(targetSessionId);
       const restore = clearSubmittedDraft(targetSessionId, submittedDraft, epoch);
       setSideChatPending(true);
+      const askedFrom = window.location.pathname + window.location.search;
       void client
         .startSideChat(targetSessionId, parsed.question ? { question: parsed.question } : {})
         .then((res) => {
-          if (epoch === getComposerDraftAuthEpoch()) openSideChat(targetSessionId, res.sessionId);
+          if (epoch !== getComposerDraftAuthEpoch()) return;
+          const onThatChat = useLayoutStore.getState().shellSessionId === targetSessionId;
+          if (onThatChat || window.location.pathname + window.location.search === askedFrom)
+            goToSideChat(targetSessionId, res.sessionId);
         })
         .catch((e: Error) => {
           if (epoch !== getComposerDraftAuthEpoch()) return;
@@ -750,6 +770,11 @@ export function SessionComposer({
                   계정 다시 확인
                 </Button>
               </div>
+            </>
+          ) : accountGone ? (
+            <>
+              {pinnedBanner}
+              <AccountUnavailableNotice sessionId={session.id} />
             </>
           ) : (
             pinnedBanner

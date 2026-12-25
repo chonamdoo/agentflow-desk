@@ -5,6 +5,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.agentflow.mobile.core.model.BotChecklistSnapshot
 import com.agentflow.mobile.core.model.BotDashboardDecisionDraft
+import com.agentflow.mobile.core.model.BotDashboardDecisionItem
 import com.agentflow.mobile.core.model.BotDashboardMilestoneDraft
 import com.agentflow.mobile.core.model.BotDashboardSnapshot
 import com.agentflow.mobile.core.model.BotMemoryDraft
@@ -87,6 +88,7 @@ class BotParityViewModel private constructor(
     private var boundBotId: String? = null
     private var bindingGeneration: Long = 0L
     private var loadGeneration: Long = 0L
+    private var dashboardEdits: Long = 0L
     private var loadJob: Job? = null
     private var checklistLoadGeneration: Long = 0L
     private var checklistLoadJob: Job? = null
@@ -160,6 +162,7 @@ class BotParityViewModel private constructor(
         val botId = boundBotId ?: return
         val expectedBinding = bindingGeneration
         val expectedLoad = ++loadGeneration
+        val editsBefore = dashboardEdits
         loadJob?.cancel()
         val checklistBlockId = _state.value.checklistBlockId
         _state.update {
@@ -193,7 +196,7 @@ class BotParityViewModel private constructor(
 
                 val dashRes = repository.loadDashboard(host, botId)
                 if (!isCurrentLoad(expectedBinding, expectedLoad, host, botId)) return@launch
-                dashRes.onSuccess { dash ->
+                if (dashboardEdits == editsBefore) dashRes.onSuccess { dash ->
                     _state.update {
                         it.copy(dashboard = dash, dashboardError = null, dashboardRevoked = false)
                     }
@@ -453,32 +456,88 @@ class BotParityViewModel private constructor(
         }
     }
 
-    fun updateDecisions(items: List<BotDashboardDecisionDraft>) {
+    fun confirmDecision(shown: BotDashboardDecisionItem) {
         val host = boundHost ?: return
         val botId = boundBotId ?: return
         if (!_state.value.writable || _state.value.mutatingDashboard) return
         val expectedBinding = bindingGeneration
-        _state.update { it.copy(mutatingDashboard = true, dashboardError = null) }
+        dashboardEdits++
+        _state.update { it.copy(mutatingDashboard = true, dashboardError = null, noticeMessage = null) }
         viewModelScope.launch {
             try {
-                repository.updateDecisions(host, botId, items).onSuccess { updated ->
-                    if (isCurrentBinding(expectedBinding, host, botId)) {
-                        _state.update { current ->
-                            val nextDash = (current.dashboard as? BotDashboardSnapshot.Active)
-                                ?.copy(decisionItems = updated) ?: current.dashboard
-                            current.copy(dashboard = nextDash, dashboardError = null)
-                        }
-                    }
-                }.onFailure { err ->
-                    if (isCurrentBinding(expectedBinding, host, botId)) {
-                        _state.update { it.copy(dashboardError = err.message) }
+                val latest = repository.loadDashboard(host, botId).getOrElse { err ->
+                    showDashboardFailure(expectedBinding, host, botId, err)
+                    return@launch
+                }
+                if (!isCurrentBinding(expectedBinding, host, botId)) return@launch
+                _state.update { it.copy(dashboard = latest) }
+                val items = (latest as? BotDashboardSnapshot.Active)?.decisionItems.orEmpty()
+                val position = items.indices.filter { items[it].looksLike(shown) }.singleOrNull()
+                if (position == null || shown.status != "open") {
+                    _state.update { it.copy(dashboardError = whyDecisionCannotBeConfirmed(shown, items)) }
+                    return@launch
+                }
+                val updated = repository.updateDecisions(
+                    host,
+                    botId,
+                    items.mapIndexed { index, item ->
+                        BotDashboardDecisionDraft(
+                            itemId = item.itemId,
+                            title = item.title,
+                            reason = item.reason,
+                            status = if (index == position) "resolved" else item.status,
+                            evidenceLinks = item.evidenceLinks,
+                        )
+                    },
+                ).getOrElse { err ->
+                    showDashboardFailure(expectedBinding, host, botId, err)
+                    return@launch
+                }
+                if (isCurrentBinding(expectedBinding, host, botId)) {
+                    _state.update { current ->
+                        val active = current.dashboard as? BotDashboardSnapshot.Active
+                        current.copy(dashboard = active?.copy(decisionItems = updated) ?: current.dashboard)
                     }
                 }
             } finally {
                 if (isCurrentBinding(expectedBinding, host, botId)) {
+                    dashboardEdits++
                     _state.update { it.copy(mutatingDashboard = false) }
                 }
             }
+        }
+    }
+
+    private fun BotDashboardDecisionItem.looksLike(shown: BotDashboardDecisionItem): Boolean =
+        status == shown.status && hasSameContent(shown)
+
+    private fun BotDashboardDecisionItem.hasSameContent(shown: BotDashboardDecisionItem): Boolean =
+        itemId == shown.itemId && title == shown.title && reason == shown.reason && evidenceLinks == shown.evidenceLinks
+
+    private fun whyDecisionCannotBeConfirmed(
+        shown: BotDashboardDecisionItem,
+        latest: List<BotDashboardDecisionItem>,
+    ): String {
+        val sameNumber = latest.filter { it.itemId == shown.itemId }
+        return when {
+            sameNumber.isEmpty() -> "그 사이 없어진 항목이에요. 목록을 새로 불러왔어요."
+            shown.status == "open" && sameNumber.any { it.looksLike(shown) } ->
+                "내용까지 똑같은 항목이 둘 이상이라 어느 것인지 알 수 없어 바꾸지 않았어요. 컴퓨터에서 제목을 다르게 적어 새로 더하면 그 항목은 정할 수 있어요."
+            sameNumber.any { it.hasSameContent(shown) } || sameNumber.all { it.status != shown.status } ->
+                "그 사이 정해졌거나 상태가 바뀐 항목이에요. 목록을 새로 불러왔어요."
+            else -> "그 사이 내용이 바뀐 항목이에요. 새 내용을 보고 다시 눌러 주세요."
+        }
+    }
+
+    private fun showDashboardFailure(expectedBinding: Long, host: HostProfile, botId: String, err: Throwable) {
+        if (!isCurrentBinding(expectedBinding, host, botId)) return
+        val gone = (err as? ParityFailureException)?.isGone == true
+        _state.update {
+            it.copy(
+                dashboard = if (gone) null else it.dashboard,
+                dashboardRevoked = gone,
+                dashboardError = err.message,
+            )
         }
     }
 

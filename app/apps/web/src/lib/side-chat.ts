@@ -1,8 +1,10 @@
-import { isSideChatSession, type Session } from "@codeden/contracts";
-import { useIsMutating, useMutation } from "@tanstack/react-query";
+import { isSideChatSession, type Session, type SessionSnapshot } from "@codeden/contracts";
+import { useIsMutating, useMutation, useQueries, useQueryClient } from "@tanstack/react-query";
+import { useNavigate } from "@tanstack/react-router";
 import { toast } from "sonner";
 import { hasCompletedAssistantReply } from "@/components/composer/side-chat-command";
 import { supportsReadOnly } from "@/components/thread/autonomy";
+import { useComposerStore } from "@/stores/composer";
 import { getComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
 import { useLayoutStore } from "@/stores/layout";
 import { useTranscriptsStore } from "@/stores/transcripts";
@@ -10,7 +12,24 @@ import { useClient } from "./api";
 import { isCapabilityAvailable, useCapabilities } from "./capabilities";
 import { useI18n } from "./i18n";
 import { createOfflineApiError, isClientDisconnected } from "./offline-guard";
-import { useProjectArchived, useSnapshotData } from "./queries";
+import { useProjectArchived, useSessionLookup, useSnapshotData } from "./queries";
+
+let parentAfterSheet: string | null = null;
+
+export function returnToParentComposer(parentId: string, from: HTMLElement) {
+  const inSheet = from.closest('[data-slot="sheet-content"]') !== null;
+  parentAfterSheet = inSheet ? parentId : null;
+  useLayoutStore.setState({ rightSheetOpen: false });
+  if (!inSheet) useComposerStore.getState().requestPendingFocus(parentId, "side_chat");
+}
+
+export function focusParentAfterSheet(event: Event) {
+  const parentId = parentAfterSheet;
+  parentAfterSheet = null;
+  if (!parentId) return;
+  event.preventDefault();
+  useComposerStore.getState().requestPendingFocus(parentId, "side_chat");
+}
 
 function useSideChatBlock(session: Session): string | null {
   const { t } = useI18n();
@@ -23,10 +42,116 @@ function useSideChatBlock(session: Session): string | null {
   return replied ? null : t("composer.sideChatNeedsReply");
 }
 
-const isUnused = (session: Session) => {
-  const transcript = useTranscriptsStore.getState().byId[session.id];
-  return transcript !== undefined && Object.keys(transcript.turns).length === 0;
+const loadedTurns = (sessionId: string) => {
+  const transcript = useTranscriptsStore.getState().byId[sessionId];
+  return transcript && Object.keys(transcript.turns).length;
 };
+
+const isUnused = (sessionId: string) => loadedTurns(sessionId) === 0;
+
+const UNTITLED = "Side chat";
+const OPENED_EMPTY_PURPOSE = "Side chat: ";
+
+const openedEmpty = (chat: Session) => chat.purpose.startsWith(OPENED_EMPTY_PURPOSE);
+const changedSinceOpened = (chat: Session) => chat.updatedAt !== chat.createdAt;
+
+function wasAsked(chat: Session) {
+  if (!openedEmpty(chat)) return true;
+  const turns = loadedTurns(chat.id);
+  return turns === undefined ? changedSinceOpened(chat) : turns > 0;
+}
+
+export function useSideChats(parentId: string): Session[] {
+  return useSnapshotData(
+    (s) =>
+      s.sessions
+        .filter(
+          (other) =>
+            isSideChatSession(other) &&
+            other.forkedFrom?.sessionId === parentId &&
+            !other.archivedAt,
+        )
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
+    [],
+  );
+}
+
+export function useAskedSideChats(parentId: string): Session[] {
+  const client = useClient();
+  const queryClient = useQueryClient();
+  const chats = useSideChats(parentId);
+  const unread = chats.filter(
+    (chat) => openedEmpty(chat) && changedSinceOpened(chat) && loadedTurns(chat.id) === undefined,
+  );
+  const reads = useQueries({
+    queries: unread.map((chat) => ({
+      queryKey: ["side-chat-asked", chat.id, chat.updatedAt],
+      queryFn: () => client.getSessionSnapshot(chat.id, { turns: 1, countEarlier: false }),
+      placeholderData: () =>
+        queryClient
+          .getQueriesData<SessionSnapshot>({ queryKey: ["side-chat-asked", chat.id] })
+          .map(([, read]) => read)
+          .find((read) => read && read.turns.length > 0),
+      staleTime: Number.POSITIVE_INFINITY,
+      retry: false,
+      networkMode: "always" as const,
+    })),
+  });
+  return chats.filter((chat) => {
+    const read = reads[unread.indexOf(chat)];
+    if (!read) return wasAsked(chat);
+    return read.data ? read.data.turns.length > 0 : read.isError;
+  });
+}
+
+export function useSideChatTitle(
+  untitled: "sideChat.title" | "sideChat.untitled" = "sideChat.title",
+) {
+  const { t } = useI18n();
+  return (session: Session | undefined) =>
+    session?.title && session.title !== UNTITLED ? session.title : t(untitled);
+}
+
+export function useOpenSideChat() {
+  const navigate = useNavigate();
+  return (parentId: string, sessionId: string) => {
+    const { shellSessionId, openSideChat } = useLayoutStore.getState();
+    openSideChat(parentId, sessionId);
+    if (shellSessionId !== parentId)
+      void navigate({ to: "/sessions/$sessionId", params: { sessionId: parentId } });
+  };
+}
+
+export function useSideChatClosedNote() {
+  const open = useOpenSideChat();
+  const { t } = useI18n();
+  return (parentId: string, chat: Session | undefined) => {
+    if (!chat || !wasAsked(chat)) return;
+    toast(t("sideChat.closed"), {
+      description: t("sideChat.closedKept"),
+      action: { label: t("sideChat.reopen"), onClick: () => open(parentId, chat.id) },
+      className: "pointer-events-auto",
+    });
+  };
+}
+
+export function keepOpenOnToast(event: { target: EventTarget | null; preventDefault: () => void }) {
+  const target = event.target;
+  if (target instanceof Element && target.closest("[data-sonner-toaster]")) event.preventDefault();
+}
+
+export function useToggleRightPanel() {
+  const noteClosed = useSideChatClosedNote();
+  const sideChatId = useLayoutStore((s) => s.sideChat?.sessionId);
+  const { session: chat } = useSessionLookup(sideChatId);
+  return (open?: boolean, sessionId?: string) => {
+    const layout = useLayoutStore.getState();
+    const closing = (layout.rightOpen || layout.rightSheetOpen) && !(open ?? !layout.rightOpen);
+    const hidden = closing && layout.sideChatOnScreen ? layout.sideChat : null;
+    layout.toggleRight(open, sessionId);
+    if (hidden) noteClosed(hidden.parentSessionId, chat);
+  };
+}
 
 const isShowing = (sessionId: string) => (layout: ReturnType<typeof useLayoutStore.getState>) =>
   layout.activeRightSessionId === sessionId ||
@@ -46,18 +171,9 @@ export function useSideChatEntry(session: Session): SideChatEntry {
   const capable = isCapabilityAvailable(useCapabilities(), "sessions.side_chat");
   const projectArchived = useProjectArchived(session.projectId);
   const onScreen = useLayoutStore(isShowing(session.id));
-  const openSideChat = useLayoutStore((s) => s.openSideChat);
+  const openSideChat = useOpenSideChat();
   const reason = useSideChatBlock(session);
-  const siblings = useSnapshotData(
-    (s) =>
-      s.sessions.filter(
-        (other) =>
-          isSideChatSession(other) &&
-          other.forkedFrom?.sessionId === session.id &&
-          !other.archivedAt,
-      ),
-    [],
-  );
+  const siblings = useSideChats(session.id);
   const mutationKey = ["side-chat", session.id];
   const pending = useIsMutating({ mutationKey }) > 0;
   const start = useMutation({
@@ -69,7 +185,7 @@ export function useSideChatEntry(session: Session): SideChatEntry {
       const epoch = getComposerDraftAuthEpoch();
       const askedFrom = window.location.pathname;
       const unused = siblings.find(
-        (other) => (other.forkedFrom?.turnId ?? undefined) === turnId && isUnused(other),
+        (other) => (other.forkedFrom?.turnId ?? undefined) === turnId && isUnused(other.id),
       );
       const sessionId =
         unused?.id ?? (await client.startSideChat(session.id, turnId ? { turnId } : {})).sessionId;

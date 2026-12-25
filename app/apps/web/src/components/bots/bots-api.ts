@@ -29,7 +29,8 @@ import type { BotEffectiveWriteScope } from "@/generated/contracts";
 import { serverOrigin } from "@/lib/api";
 import { parseRoomOwnerCardsBoundary, RoomOwnerCardWireSchema } from "@/lib/decision-queries";
 import { explainDeviceRefusal, botFetch as fetch } from "@/lib/view-only";
-import type { BotCardItem, CardTicketDispatch } from "./bot-cards";
+import { answerModelLabel, readBotAnswer } from "./bot-answer";
+import { type BotCardItem, type CardTicketDispatch, isStoppedRunCard } from "./bot-cards";
 import type { CreateBotFormValues } from "./bot-create-modal";
 import type {
   BotRoomSummary,
@@ -186,6 +187,8 @@ export interface BotApiSummaryRow {
   readonly effectiveWriteScope?: BotEffectiveWriteScope;
   readonly execTier: number;
   readonly bindingId?: string | null;
+  readonly bindingGeneration?: number;
+  readonly answeredBy?: unknown;
   readonly policyEpoch: number;
   readonly state: string;
   readonly execHostId?: string;
@@ -299,6 +302,7 @@ export interface BotDetailPayload {
   }>;
   readonly capabilities?: ReadonlyArray<{
     readonly capability: string;
+    readonly scopeJson?: string;
   }>;
   readonly routines?: ReadonlyArray<{
     readonly routineId: string;
@@ -475,6 +479,34 @@ export function normalizeBotWriteMode(value: unknown): BotWriteMode {
   return value === "workspace_write" ? "workspace_write" : "read_only";
 }
 
+export function normalizeBotComputerState(
+  computerState: string | null | undefined,
+  takeoverState?: string | null,
+): "idle" | "bot_control" | "wall_wait" | "human_control" {
+  const primary = typeof computerState === "string" ? computerState.trim() : "";
+  const takeover = typeof takeoverState === "string" ? takeoverState.trim() : "";
+  if (
+    primary === "human_control" ||
+    primary === "user_takeover" ||
+    takeover === "user_takeover" ||
+    takeover === "human_control"
+  ) {
+    return "human_control";
+  }
+  if (
+    primary === "wall_wait" ||
+    primary === "waiting_approval" ||
+    takeover === "waiting_approval" ||
+    takeover === "wall_wait"
+  ) {
+    return "wall_wait";
+  }
+  if (primary === "bot_control" || takeover === "bot_control") {
+    return "bot_control";
+  }
+  return "idle";
+}
+
 export function isArchivedBotState(state: string | null | undefined): boolean {
   return typeof state === "string" && state.trim().toLowerCase() === "archived";
 }
@@ -507,6 +539,7 @@ function mapReceiptStatus(state: string): "sealed" | "pending_signoff" | "failed
 }
 
 export function mapApiBotToRosterItem(row: BotApiSummaryRow): BotRosterItem {
+  const answer = readBotAnswer(row);
   return {
     botId: row.botId,
     name: row.displayName,
@@ -526,7 +559,8 @@ export function mapApiBotToRosterItem(row: BotApiSummaryRow): BotRosterItem {
     ...(row.subagentConfigStatus !== undefined
       ? { subagentConfigStatus: row.subagentConfigStatus }
       : {}),
-    modelLabel: "default",
+    answer,
+    modelLabel: answer ? answerModelLabel(answer) : "default",
     harnessLabel: `tier-${row.execTier ?? 0}`,
     currentRunId: null,
     ephemeralSessions: [],
@@ -541,10 +575,6 @@ export function mapApiBotToRosterItem(row: BotApiSummaryRow): BotRosterItem {
   };
 }
 
-export function mapApiBotsToRosterItems(rows: readonly BotApiSummaryRow[]): BotRosterItem[] {
-  return filterActiveApiBots(rows).map(mapApiBotToRosterItem);
-}
-
 export function mergeBotDetailIntoRosterItem(
   base: BotRosterItem,
   detail: BotDetailPayload,
@@ -554,6 +584,7 @@ export function mergeBotDetailIntoRosterItem(
     bot.writeMode !== undefined
       ? normalizeBotWriteMode(bot.writeMode)
       : (base.writeMode ?? "read_only");
+  const answer = readBotAnswer(bot) ?? base.answer;
   return {
     ...base,
     avatarSeed: bot.avatarSeed === undefined ? base.avatarSeed : bot.avatarSeed,
@@ -576,8 +607,10 @@ export function mergeBotDetailIntoRosterItem(
             detail.subagentConfigStatus ?? bot.subagentConfigStatus ?? base.subagentConfigStatus,
         }
       : {}),
-    modelLabel:
-      detail.providerBinding?.model ?? detail.providerPreference?.model ?? base.modelLabel,
+    answer,
+    modelLabel: answer
+      ? answerModelLabel(answer)
+      : (detail.providerBinding?.model ?? detail.providerPreference?.model ?? base.modelLabel),
     harnessLabel:
       detail.providerBinding?.harness ??
       detail.providerPreference?.harness ??
@@ -590,7 +623,10 @@ export function mergeBotDetailIntoRosterItem(
       : {}),
     ...(detail.instructionsMd !== undefined ? { instructionsMd: detail.instructionsMd } : {}),
     currentRunId: detail.currentRunId ?? null,
-    computerState: detail.computerState ?? base.computerState,
+    computerState:
+      detail.computerState !== undefined
+        ? normalizeBotComputerState(detail.computerState)
+        : base.computerState,
     ephemeralSessions: (detail.ephemeralSessions ?? []).map((sess) => ({
       sessionId: sess.botId,
       title: sess.displayName,
@@ -618,6 +654,7 @@ export function mergeBotDetailIntoRosterItem(
     })),
     capabilities: (detail.capabilities ?? []).map((c) => ({
       capability: c.capability,
+      ...(typeof c.scopeJson === "string" ? { scopeJson: c.scopeJson } : {}),
       granted: true,
     })),
     routines: (detail.routines ?? []).map((r) => ({
@@ -955,8 +992,12 @@ export async function patchBot(
     writeMode?: BotWriteMode;
     state?: "active" | "paused";
     capabilities?: ReadonlyArray<{ readonly capability: string; readonly scopeJson?: string }>;
+    expectedCapabilities?: ReadonlyArray<{
+      readonly capability: string;
+      readonly scopeJson: string;
+    }> | null;
   },
-): Promise<{ ok: true; bot?: BotApiSummaryRow } | { ok: false; error: string }> {
+): Promise<{ ok: true; bot?: BotApiSummaryRow } | { ok: false; error: string; code?: string }> {
   try {
     const res = await fetch(`${serverOrigin}/api/bots/${encodeURIComponent(botId)}`, {
       method: "PATCH",
@@ -965,7 +1006,12 @@ export async function patchBot(
       body: JSON.stringify(patch),
     });
     if (!res.ok) {
-      return { ok: false, error: await readApiErrorMessage(res, "Update bot failed") };
+      const parsedErr = await readApiErrorDetails(res, "Update bot failed");
+      return {
+        ok: false,
+        error: parsedErr.message,
+        ...(parsedErr.code === "bot_capabilities_changed" ? { code: parsedErr.code } : {}),
+      };
     }
     const payload = (await res.json().catch(() => ({}))) as { bot?: BotApiSummaryRow };
     return { ok: true, bot: payload.bot };
@@ -1530,7 +1576,9 @@ export async function dispatchCardTicket(
     return postControlHandoff(ticket.action, sourceCard?.descriptor.target);
   }
 
-  if (ticket.action === "answer") {
+  const cancelsStoppedRun =
+    ticket.action === "deny" && sourceCard !== undefined && isStoppedRunCard(sourceCard);
+  if (ticket.action === "answer" || cancelsStoppedRun) {
     try {
       const res = await fetch(`${serverOrigin}/api/bots/tickets/dispatch`, {
         method: "POST",
@@ -1542,7 +1590,7 @@ export async function dispatchCardTicket(
           approvalId: ticket.approvalId,
           botId: sourceCard?.botId ?? "",
           runId: sourceCard?.runId ?? "",
-          selectedOption: ticket.selectedOption ?? "",
+          selectedOption: cancelsStoppedRun ? "cancel" : (ticket.selectedOption ?? ""),
           payloadSha256: ticket.payloadSha256,
           policyEpoch: ticket.policyEpoch,
         }),
@@ -1791,9 +1839,30 @@ export function subscribeBotComputerStream(params: {
   const handleStatus = (evt: Event) => {
     const messageEvent = evt as MessageEvent<string>;
     try {
-      const parsed = JSON.parse(messageEvent.data) as ComputerStreamStatusEvent;
-      if (parsed && parsed.type === "status") {
-        params.onStatus(parsed);
+      const parsed = JSON.parse(messageEvent.data) as Partial<
+        Omit<ComputerStreamStatusEvent, "computerState" | "at">
+      > & {
+        type?: unknown;
+        botId?: unknown;
+        at?: unknown;
+        computerState?: string | null;
+        takeoverState?: string | null;
+      };
+      if (parsed && parsed.type === "status" && typeof parsed.botId === "string") {
+        const takeoverState =
+          typeof parsed.takeoverState === "string" ? parsed.takeoverState : null;
+        params.onStatus({
+          type: "status",
+          botId: parsed.botId,
+          at: typeof parsed.at === "number" ? parsed.at : Date.now(),
+          computerState: normalizeBotComputerState(parsed.computerState, takeoverState),
+          arbiterOwner: typeof parsed.arbiterOwner === "string" ? parsed.arbiterOwner : null,
+          takeoverState,
+          estop: Boolean(parsed.estop),
+          ...(typeof parsed.blockedReason === "string"
+            ? { blockedReason: parsed.blockedReason }
+            : {}),
+        });
       }
     } catch {
       return;
@@ -1803,10 +1872,15 @@ export function subscribeBotComputerStream(params: {
   const handleFrame = (evt: Event) => {
     const messageEvent = evt as MessageEvent<string>;
     try {
-      const parsed = JSON.parse(messageEvent.data) as ComputerStreamFrameEvent;
+      const parsed = JSON.parse(messageEvent.data) as Omit<
+        ComputerStreamFrameEvent,
+        "computerState"
+      > & { computerState?: string | null };
       if (parsed && parsed.type === "frame") {
+        const normalizedState = normalizeBotComputerState(parsed.computerState);
+        const redacted = Boolean(parsed.redacted) || normalizedState === "human_control";
         const blob =
-          !parsed.redacted && parsed.dataBase64
+          !redacted && parsed.dataBase64
             ? decodeBase64ToBlob(parsed.dataBase64, parsed.mimeType)
             : null;
         params.onFrame(
@@ -1818,7 +1892,7 @@ export function subscribeBotComputerStream(params: {
             mimeType: parsed.mimeType,
             width: parsed.width,
             height: parsed.height,
-            redacted: parsed.redacted,
+            redacted,
           },
           blob,
         );

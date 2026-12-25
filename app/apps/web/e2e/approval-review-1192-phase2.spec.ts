@@ -327,7 +327,7 @@ test("#1192 Phase 2: Home approval priority, Inbox ApprovalReviewDetail, revisio
     });
     const narrowPage = await narrowCtx.newPage();
 
-    await widePage.goto(`${server.url}/`, { waitUntil: "domcontentloaded" });
+    await widePage.goto(`${server.url}/home`, { waitUntil: "domcontentloaded" });
     await assertUnlocked(widePage);
     const homePending = widePage.getByTestId("home-pending-approvals");
     await expect(homePending).toBeVisible({ timeout: 15_000 });
@@ -451,6 +451,9 @@ test("#1192 Phase 2: Home approval priority, Inbox ApprovalReviewDetail, revisio
     });
     const bashInboxOpenBtn = narrowPage.getByTestId(`inbox-open-detail-${bashInboxId}`);
     await expect(bashInboxOpenBtn).toBeVisible({ timeout: 15_000 });
+    await expect(narrowPage.locator(`[id="inbox-item-${bashInboxId}"]`)).toContainText(
+      "git status --short",
+    );
     await bashInboxOpenBtn.tap();
     const narrowBashDetail = narrowPage.getByTestId("approval-review-detail");
     await expect(narrowBashDetail).toBeVisible({ timeout: 15_000 });

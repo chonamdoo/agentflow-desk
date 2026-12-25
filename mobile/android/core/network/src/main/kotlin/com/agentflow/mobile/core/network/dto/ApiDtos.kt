@@ -378,13 +378,6 @@ data class AfWaitingDto(
 )
 
 @Serializable
-data class AfActionDto(
-    val op: String = "",
-    val label: String? = null,
-    val decision: String? = null,
-)
-
-@Serializable
 data class AfBoardRunReviewSlotDto(
     val id: String? = null,
     @SerialName("slot_id") val slotId: String? = null,
@@ -425,7 +418,7 @@ data class AfRunDto(
     val desired: String? = null,
     @SerialName("card_state") val cardState: String = "IDLE",
     val attempt: AfAttemptDto? = null,
-    val actions: List<AfActionDto> = emptyList(),
+    val actions: List<JsonElement> = emptyList(),
     val waiting: AfWaitingDto? = null,
     val review: AfBoardRunReviewDto? = null,
 )
@@ -1134,6 +1127,10 @@ data class AfActRequestDto(
     val run: String,
     val op: String,
     val index: Int,
+    @SerialName("action_key") val actionKey: String,
+    val choice: String? = null,
+    @SerialName("choice_key") val choiceKey: String? = null,
+    val text: String? = null,
 )
 
 @Serializable

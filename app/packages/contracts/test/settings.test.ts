@@ -163,6 +163,9 @@ describe("Settings.sessions", () => {
     expect(Settings.parse(JSON.parse(JSON.stringify(off)))).toEqual(off);
     expect(off.sessions.prFeedback).toBe(false);
     expect(Settings.safeParse({ sessions: { prFeedback: "yes" } }).success).toBe(false);
+    expect(Settings.parse({ sessions: { pmWorkTasks: true } }).sessions.pmWorkTasks).toBe(true);
+    expect(Settings.parse({}).sessions.pmWorkTasks).toBeUndefined();
+    expect(Settings.safeParse({ sessions: { pmWorkTasks: "yes" } }).success).toBe(false);
   });
 });
 
@@ -536,5 +539,28 @@ describe("Settings §50.1 opt-in feature preferences", () => {
       expect(Settings.safeParse({ sessions: badParent }).success).toBe(false);
       expect(Settings.safeParse({ providers: badParent }).success).toBe(false);
     }
+  });
+});
+
+describe("desktop settings", () => {
+  it("defaults to close-to-tray and keep-awake, not launch at login", () => {
+    expect(defaultSettings().desktop).toEqual({
+      launchAtLogin: false,
+      closeToTray: true,
+      keepAwake: true,
+      nativeBrowser: true,
+    });
+  });
+
+  it("keeps older settings files valid and round-trips changes", () => {
+    const parsed = Settings.parse({ desktop: { launchAtLogin: true } });
+    expect(parsed.desktop).toEqual({
+      launchAtLogin: true,
+      closeToTray: true,
+      keepAwake: true,
+      nativeBrowser: true,
+    });
+    expect(Settings.parse({ desktop: { nativeBrowser: false } }).desktop.nativeBrowser).toBe(false);
+    expect(Settings.parse(JSON.parse(JSON.stringify(parsed)))).toEqual(parsed);
   });
 });

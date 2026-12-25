@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use af_desk_db::write::{new_uuid, sha256_lower_hex};
 use af_desk_db::write_sessions::RegisterArtifactParams;
 use af_desk_db::{is_provider_disabled, read_disabled_providers, read_settings_json};
+use af_protocol::image_engines::ImageEngine as ImageEngineKind;
 use bytes::Bytes;
 use chrono::Local;
 use http::{Method, StatusCode};
@@ -58,38 +59,6 @@ struct ImageTestParsedRequest {
     project_id: Option<String>,
     generate: bool,
     prompt: String,
-}
-
-enum ImageEngineKind {
-    Codex,
-    Gemini,
-    OpenAi,
-}
-
-impl ImageEngineKind {
-    fn id(&self) -> &'static str {
-        match self {
-            Self::Codex => SupportedProvider::Codex.id(),
-            Self::Gemini => "gemini",
-            Self::OpenAi => "openai",
-        }
-    }
-
-    fn label(&self) -> &'static str {
-        match self {
-            Self::Codex => "Codex",
-            Self::Gemini => "Gemini",
-            Self::OpenAi => "OpenAI Images",
-        }
-    }
-
-    fn default_model(&self) -> &'static str {
-        match self {
-            Self::Codex => "gpt-image-1",
-            Self::Gemini => "gemini-2.5-flash-image",
-            Self::OpenAi => "gpt-image-1",
-        }
-    }
 }
 
 /// Handles `/images/test` and `/setup/claude-sdk*` routes.
@@ -187,15 +156,15 @@ fn parse_image_test_request(
         None | Some(Value::Null) => None,
         Some(Value::String(raw)) => {
             let trimmed = raw.trim();
-            if trimmed != "auto"
-                && trimmed != SupportedProvider::Codex.id()
-                && !matches!(trimmed, "gemini" | "openai")
-            {
+            if trimmed != "auto" && ImageEngineKind::from_id(trimmed).is_none() {
                 return Err(Box::new(b2_err(
                     ctx,
                     StatusCode::BAD_REQUEST,
                     "invalid_image_engine",
-                    "engine must be one of: auto, codex, gemini, openai",
+                    &format!(
+                        "engine must be one of: auto, {}",
+                        ImageEngineKind::ALL.map(ImageEngineKind::id).join(", ")
+                    ),
                 )));
             }
             Some(trimmed.to_string())
@@ -369,6 +338,43 @@ fn pick_image_engine(
         ));
     }
     Err(reasons.join(" "))
+}
+
+#[derive(Clone, Copy)]
+struct ImageOutput {
+    size: &'static str,
+    aspect_ratio: &'static str,
+    quality: &'static str,
+}
+
+impl ImageOutput {
+    fn from_settings(
+        global: Option<&serde_json::Map<String, Value>>,
+        project: Option<&serde_json::Map<String, Value>>,
+    ) -> Self {
+        let stored = |key: &str| {
+            [project, global]
+                .into_iter()
+                .flatten()
+                .find_map(|settings| settings.get(key).and_then(Value::as_str))
+        };
+        let (size, aspect_ratio) = match stored("defaultSize") {
+            Some("1536x1024") => ("1536x1024", "3:2"),
+            Some("1024x1536") => ("1024x1536", "2:3"),
+            _ => ("1024x1024", "1:1"),
+        };
+        let quality = match stored("quality") {
+            Some("auto") => "auto",
+            Some("medium") => "medium",
+            Some("high") => "high",
+            _ => "low",
+        };
+        Self {
+            size,
+            aspect_ratio,
+            quality,
+        }
+    }
 }
 
 async fn handle_images_test(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
@@ -552,9 +558,10 @@ async fn handle_images_test(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
         }
     };
 
+    let output = ImageOutput::from_settings(ig, proj_ig);
     let generated = match engine {
-        ImageEngineKind::OpenAi => generate_openai_test_image(ctx, &req.prompt).await,
-        ImageEngineKind::Gemini => generate_gemini_test_image(ctx, &req.prompt).await,
+        ImageEngineKind::OpenAi => generate_openai_test_image(ctx, &req.prompt, output).await,
+        ImageEngineKind::Gemini => generate_gemini_test_image(ctx, &req.prompt, output).await,
         ImageEngineKind::Codex => {
             let _update_turn_guard = match ctx
                 .state
@@ -616,6 +623,7 @@ async fn handle_images_test(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
             generate_codex_test_image(
                 &probe_env,
                 &req.prompt,
+                output,
                 codex_resolved_model.as_deref(),
                 estop_rx,
             )
@@ -784,6 +792,7 @@ async fn post_json_via_curl_with_secret(
 async fn generate_openai_test_image(
     ctx: &Batch2Context<'_>,
     prompt: &str,
+    output: ImageOutput,
 ) -> Result<(Vec<u8>, String, String), (String, String)> {
     let api_key = read_secret_first(ctx.data_dir, &["openai.apiKey", "OPENAI_API_KEY"])
         .ok_or_else(|| {
@@ -799,8 +808,8 @@ async fn generate_openai_test_image(
         "model": model,
         "prompt": prompt,
         "n": 1,
-        "size": "1024x1024",
-        "quality": "low",
+        "size": output.size,
+        "quality": output.quality,
         "output_format": "png",
     });
     let auth_header = format!("Authorization: Bearer {api_key}");
@@ -835,6 +844,7 @@ async fn generate_openai_test_image(
 async fn generate_gemini_test_image(
     ctx: &Batch2Context<'_>,
     prompt: &str,
+    output: ImageOutput,
 ) -> Result<(Vec<u8>, String, String), (String, String)> {
     let api_key = read_secret_first(
         ctx.data_dir,
@@ -856,7 +866,7 @@ async fn generate_gemini_test_image(
         "contents": [{ "role": "user", "parts": [{ "text": prompt }] }],
         "generationConfig": {
             "responseModalities": ["IMAGE"],
-            "imageConfig": { "aspectRatio": "1:1" }
+            "imageConfig": { "aspectRatio": output.aspect_ratio }
         }
     });
     let key_header = format!("x-goog-api-key: {api_key}");
@@ -913,6 +923,7 @@ async fn generate_gemini_test_image(
 async fn generate_codex_test_image(
     probe_env: &SetupProbeEnv,
     prompt: &str,
+    output: ImageOutput,
     resolved_model: Option<&str>,
     mut estop_rx: Option<tokio::sync::watch::Receiver<u64>>,
 ) -> Result<(Vec<u8>, String, String), (String, String)> {
@@ -1008,7 +1019,8 @@ async fn generate_codex_test_image(
             .to_string();
 
         let prompt_body = format!(
-            "Generate one image with your built-in image generation tool.\nDo not run commands or use any other tool.\n\nImage description:\n{prompt}"
+            "Generate one image with your built-in image generation tool.\nDo not run commands or use any other tool.\nImage size: {}. Image quality: {}.\n\nImage description:\n{prompt}",
+            output.size, output.quality
         );
         let turn_req = json!({
             "jsonrpc": "2.0",

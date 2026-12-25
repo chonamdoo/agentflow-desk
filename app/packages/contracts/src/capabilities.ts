@@ -9,6 +9,7 @@ export const CapabilityId = z.enum([
   "sessions.handoff",
   "sessions.promote",
   "sessions.checkpoints",
+  "sessions.delete",
   "workbench.browser",
   "voice.speech",
   "voice.local_stt",
@@ -30,6 +31,7 @@ export const CapabilityId = z.enum([
   "github.pr_merge",
   "factory.set_type",
   "factory.follow_ups",
+  "factory.regression_watch",
   "images.remote_fetch",
   "images.connection_test",
   "app.self_update",
@@ -88,6 +90,8 @@ export const CapabilityId = z.enum([
   "personal_assist.reply_style",
   "providers.multi_account_login",
   "skills.sync",
+  "sessions.pm_work_tasks",
+  "sessions.completion_checks",
 ]);
 export type CapabilityId = z.infer<typeof CapabilityId>;
 

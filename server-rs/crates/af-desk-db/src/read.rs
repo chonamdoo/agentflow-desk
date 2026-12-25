@@ -1,13 +1,15 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::Path;
 
+use af_protocol::providers::{PRICE_CATALOGS, ProviderId, usage_token_overlap};
 use af_redact::redact_sensitive_text_untruncated;
-use chrono::{DateTime, Datelike, Duration, FixedOffset, NaiveDate, NaiveDateTime, TimeZone, Utc};
+use chrono::{DateTime, Duration, FixedOffset, NaiveDate, NaiveDateTime, TimeZone, Utc};
 use rusqlite::{
     Connection, OptionalExtension, Row, params, params_from_iter, types::Value as SqlValue,
 };
 use serde_json::{Value, json};
 
+use crate::budget_periods::BudgetPeriods;
 use crate::migrate::{DbError, DeskDb};
 #[cfg(any(test, feature = "test-support"))]
 use crate::models::EventRecord;
@@ -17,12 +19,13 @@ use crate::models::{
     AutomationSpendRecord, InboxCounts, InboxItemRecord, ItemRecord, ProjectExecution,
     ProjectRecord, QueuedMessageRecord, RateLimitWindowRecord, RateLimitsResponse,
     ResumableSessionItem, RunnerRecord, SessionCompactionPolicySummary, SessionContextUsageSummary,
-    SessionRecord, SessionSnapshotResponse, ThreadItemsPage, ThreadRecord, TokenCountsSummary,
-    TranscriptPage, TranscriptSearchHit, TranscriptSearchResponse, TurnRecord,
+    SessionDetail, SessionRecord, SessionSnapshotResponse, ThreadItemsPage, ThreadRecord,
+    TokenCountsSummary, TranscriptPage, TranscriptSearchHit, TranscriptSearchResponse, TurnRecord,
     UsageAutomationsSummary, UsageAveragesSummary, UsageBucket, UsageBudgetsResponse,
     UsageProjectSummary, UsageQueryEcho, UsageReportResponse, UsageSeriesRecord,
     UsageSessionRowRecord, UsageSessionSummary, UsageSettingsResponse,
 };
+use crate::role_sessions::open_role_sessions_newest_first;
 use crate::settings::{
     DefaultProviderKind, normalize_provider_id, parse_session_auto_compact_override,
     read_global_auto_compact_threshold_percent, read_settings_json, read_usage_settings_json,
@@ -44,7 +47,7 @@ const PROJECT_ARCHIVED_WIRE_ROLE_SQL: &str = "TRIM(role) IN ('agent', 'pm', 'wor
 
 pub(crate) const PROJECT_SELECT: &str = "SELECT id, kind, name, slug, path, is_git_repo, default_branch, default_provider, default_model, default_effort, autonomy, autonomy_mode, vision_path, factory_limits, kill_switch, timezone, agent_ci_env, execution_backend, pinned, sort_order, github, remote_warning, created_at, updated_at, archived_at, no_comment_policy, default_accounts_json FROM projects";
 
-pub(crate) const SESSION_SELECT: &str = "SELECT id, project_id, role, parent_session_id, started_by, purpose, work_key, scope, progress, title, provider, account_id, model, effort, autonomy, plan_mode, checks, status, cwd, worktree_path, branch, base_branch, issue, pr, resume_token, runner_id, automation_run_id, root_thread_id, created_at, updated_at, ended_at, archived_at, worktree_removed_at, forked_from, start_meta, af_run, af_task, af_attempt, result, start_error, mcp_servers FROM sessions";
+pub(crate) const SESSION_SELECT: &str = "SELECT id, project_id, role, parent_session_id, started_by, purpose, work_key, scope, progress, title, provider, account_id, model, effort, autonomy, plan_mode, checks, status, cwd, worktree_path, branch, base_branch, issue, pr, resume_token, runner_id, automation_run_id, root_thread_id, created_at, updated_at, ended_at, archived_at, worktree_removed_at, forked_from, start_meta, af_run, af_task, af_attempt, result, start_error, mcp_servers FROM (SELECT rowid, * FROM sessions WHERE deleted_at IS NULL) AS sessions";
 
 pub struct SnapshotQuery<'a> {
     pub turns: usize,
@@ -78,7 +81,7 @@ fn parse_started_by(raw: String) -> Value {
     crate::write_sessions::normalize_started_by_value(&parsed)
 }
 
-fn parse_forked_from(raw: Option<String>) -> Option<Value> {
+pub(crate) fn parse_forked_from(raw: Option<String>) -> Option<Value> {
     let raw = raw?;
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -213,7 +216,7 @@ pub(crate) fn row_to_session(row: &Row<'_>) -> rusqlite::Result<SessionRecord> {
         effort: row.get(13)?,
         autonomy: row.get(14)?,
         plan_mode: row.get::<_, i64>(15)? != 0,
-        checks: parse_json_opt(row.get(16)?),
+        checks: crate::completion_checks::read_session_checks(row.get(16)?),
         status: row.get(17)?,
         cwd: row.get(18)?,
         worktree_path: row.get(19)?,
@@ -376,6 +379,15 @@ pub(crate) fn row_to_inbox(row: &Row<'_>) -> rusqlite::Result<InboxItemRecord> {
 
 pub(crate) fn hydrate_inbox_questions_on_conn(conn: &Connection, item: &mut InboxItemRecord) {
     if item.kind != "question" || item.status != "open" || item.id.starts_with("af:") {
+        return;
+    }
+    if item.id.starts_with(crate::WORK_REQUEST_PREFIX) {
+        item.questions = crate::pm_swarm::work::work_request_questions_on_conn(conn, &item.id)
+            .ok()
+            .flatten()
+            .and_then(|questions| {
+                crate::bot_approvals::canonicalize_hydrated_questions(&questions, None)
+            });
         return;
     }
     let (Some(sid), Some(item_id), Some(req_id)) = (
@@ -577,21 +589,43 @@ impl DeskDb {
         self.with_conn(|conn| get_session_on_conn(conn, id))
     }
 
+    pub fn get_session_for_permission_cap(&self, id: &str) -> Result<SessionRecord, DbError> {
+        let any_session = SESSION_SELECT.replacen(" WHERE deleted_at IS NULL", "", 1);
+        let sql = format!("{any_session} WHERE id = ?1 LIMIT 1");
+        self.with_conn(|conn| Ok(conn.query_row(&sql, [id], row_to_session)?))
+    }
+
     pub fn snapshot_sessions(&self) -> Result<Vec<SessionRecord>, DbError> {
+        self.snapshot_sessions_in_projects(None)
+    }
+
+    pub fn snapshot_sessions_in_projects(
+        &self,
+        allowed_project_ids: Option<&[String]>,
+    ) -> Result<Vec<SessionRecord>, DbError> {
         self.with_conn(|conn| {
             let since = (Utc::now() - Duration::days(SNAPSHOT_ARCHIVED_DAYS)).to_rfc3339();
+            let in_projects = in_allowed_projects("project_id", 3);
             let sql = format!(
                 "{SESSION_SELECT}
-                 WHERE archived_at IS NULL
+                 WHERE {in_projects} AND (archived_at IS NULL
                     OR id IN (
                       SELECT id FROM sessions
-                      WHERE archived_at IS NOT NULL AND archived_at >= ?1 AND {CANONICAL_WIRE_ROLE_SQL}
+                      WHERE archived_at IS NOT NULL AND deleted_at IS NULL AND archived_at >= ?1 AND {CANONICAL_WIRE_ROLE_SQL}
+                        AND {in_projects}
                       ORDER BY archived_at DESC LIMIT ?2
-                    )
+                    ))
                  ORDER BY created_at ASC"
             );
             let mut stmt = conn.prepare(&sql)?;
-            let rows = stmt.query_map(params![since, SNAPSHOT_ARCHIVED_MAX], row_to_session)?;
+            let rows = stmt.query_map(
+                params![
+                    since,
+                    SNAPSHOT_ARCHIVED_MAX,
+                    allowed_projects_param(allowed_project_ids)
+                ],
+                row_to_session,
+            )?;
             let mut out = Vec::new();
             for row in rows {
                 let session = row?;
@@ -607,7 +641,7 @@ impl DeskDb {
         self.with_conn(|conn| {
             let sql = format!(
                 "SELECT project_id, COUNT(*) FROM sessions
-                 WHERE {PROJECT_ARCHIVED_WIRE_ROLE_SQL} AND archived_at IS NOT NULL AND project_id IS NOT NULL
+                 WHERE {PROJECT_ARCHIVED_WIRE_ROLE_SQL} AND archived_at IS NOT NULL AND deleted_at IS NULL AND project_id IS NOT NULL
                  GROUP BY project_id"
             );
             let mut stmt = conn.prepare(&sql)?;
@@ -663,7 +697,7 @@ impl DeskDb {
             let limit_param = args.len();
             let sql = format!(
                 "{SESSION_SELECT}
-                 WHERE project_id = ?1 AND {PROJECT_ARCHIVED_WIRE_ROLE_SQL} AND archived_at IS NOT NULL{cursor_clause}
+                 WHERE project_id = ?1 AND {PROJECT_ARCHIVED_WIRE_ROLE_SQL} AND archived_at IS NOT NULL AND deleted_at IS NULL{cursor_clause}
                  ORDER BY archived_at DESC, id DESC LIMIT ?{limit_param}"
             );
             let mut stmt = conn.prepare(&sql)?;
@@ -692,14 +726,19 @@ impl DeskDb {
         })
     }
 
-    pub fn list_resumable_sessions(&self) -> Result<Vec<ResumableSessionItem>, DbError> {
+    pub fn list_resumable_sessions(
+        &self,
+        allowed_project_ids: Option<&[String]>,
+    ) -> Result<Vec<ResumableSessionItem>, DbError> {
         self.with_conn(|conn| {
+            let in_projects = in_allowed_projects("project_id", 1);
             let sql = format!(
                 "SELECT id, project_id, title, role, status, provider, account_id, updated_at
                  FROM sessions
                  WHERE archived_at IS NULL
                    AND status != 'archived'
                    AND {CANONICAL_WIRE_ROLE_SQL}
+                   AND {in_projects}
                    AND (
                        status IN ('interrupted', 'stalled')
                        OR (
@@ -715,7 +754,7 @@ impl DeskDb {
                  LIMIT 200"
             );
             let mut stmt = conn.prepare(&sql)?;
-            let rows = stmt.query_map([], |r| {
+            let rows = stmt.query_map([allowed_projects_param(allowed_project_ids)], |r| {
                 let status: String = r.get(4)?;
                 let reason = if status == "interrupted" {
                     "interrupted".to_string()
@@ -747,26 +786,13 @@ impl DeskDb {
 
     pub fn role_session_refs(&self) -> Result<(Option<String>, BTreeMap<String, String>), DbError> {
         self.with_conn(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT id, role, project_id FROM sessions
-                 WHERE role IN ('orchestrator', 'pm') AND archived_at IS NULL
-                 ORDER BY created_at ASC",
-            )?;
-            let rows = stmt.query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, Option<String>>(2)?,
-                ))
-            })?;
             let mut orchestrator = None;
             let mut pms = BTreeMap::new();
-            for row in rows {
-                let (id, role, project_id) = row?;
-                if role == "orchestrator" {
-                    orchestrator = Some(id);
-                } else if let Some(pid) = project_id {
-                    pms.insert(pid, id);
+            for session in open_role_sessions_newest_first(conn)? {
+                if session.role == "orchestrator" {
+                    orchestrator.get_or_insert(session.id);
+                } else if let Some(project_id) = session.project_id {
+                    pms.entry(project_id).or_insert(session.id);
                 }
             }
             Ok((orchestrator, pms))
@@ -795,7 +821,7 @@ impl DeskDb {
     ) -> Result<Option<Value>, DbError> {
         self.with_conn(|conn| {
             let exists: bool = conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM sessions s WHERE s.id = ?1 AND
+                "SELECT EXISTS(SELECT 1 FROM sessions s WHERE s.id = ?1 AND s.deleted_at IS NULL AND
                      (?2 IS NULL OR EXISTS(SELECT 1 FROM turns t WHERE t.session_id = s.id AND t.id = ?2)))",
                 params![session_id, turn_id],
                 |row| row.get(0),
@@ -863,6 +889,23 @@ impl DeskDb {
 
     pub fn list_items(&self, session_id: &str) -> Result<Vec<ItemRecord>, DbError> {
         self.with_conn(|conn| list_items_on_conn(conn, session_id))
+    }
+
+    pub fn session_detail(&self, session_id: &str) -> Result<SessionDetail, DbError> {
+        self.with_conn(|conn| {
+            let read = conn.unchecked_transaction()?;
+            let session = get_session_on_conn(&read, session_id)?;
+            session.validate_wire_role()?;
+            Ok(SessionDetail {
+                session,
+                threads: list_threads_on_conn(&read, session_id)?,
+                turns: list_turns_on_conn(&read, session_id)?,
+                items: list_items_on_conn(&read, session_id)?,
+                queued_messages: crate::write_sessions::load_queued_messages_on_conn(
+                    &read, session_id,
+                )?,
+            })
+        })
     }
 
     pub fn session_snapshot(
@@ -1071,7 +1114,7 @@ impl DeskDb {
         project_id: Option<&str>,
         limit: usize,
     ) -> Result<Vec<InboxItemRecord>, DbError> {
-        self.list_inbox_for_session(status, project_id, None, limit)
+        self.list_inbox_for_session(status, project_id, None, None, limit)
     }
 
     pub fn list_inbox_for_session(
@@ -1079,6 +1122,7 @@ impl DeskDb {
         status: Option<&str>,
         project_id: Option<&str>,
         session_id: Option<&str>,
+        allowed_project_ids: Option<&[String]>,
         limit: usize,
     ) -> Result<Vec<InboxItemRecord>, DbError> {
         let clamped = crate::validation::clamp_page_limit(limit);
@@ -1096,6 +1140,10 @@ impl DeskDb {
             if let Some(sid) = session_id {
                 args.push(SqlValue::Text(sid.to_string()));
                 clauses.push(format!("session_id = ?{}", args.len()));
+            }
+            if let Some(allowed) = allowed_projects_param(allowed_project_ids) {
+                args.push(SqlValue::Text(allowed));
+                clauses.push(inbox_in_allowed_projects(args.len()));
             }
             let where_sql = if clauses.is_empty() {
                 String::new()
@@ -1121,14 +1169,24 @@ impl DeskDb {
     }
 
     pub fn inbox_counts(&self) -> Result<InboxCounts, DbError> {
+        self.inbox_counts_in_projects(None)
+    }
+
+    pub fn inbox_counts_in_projects(
+        &self,
+        allowed_project_ids: Option<&[String]>,
+    ) -> Result<InboxCounts, DbError> {
         self.with_conn(|conn| {
             let (open, needs_you, total): (i64, i64, i64) = conn.query_row(
-                "SELECT
-                    COALESCE(SUM(CASE WHEN status = 'open' THEN 1 ELSE 0 END), 0),
-                    COALESCE(SUM(CASE WHEN status = 'open' AND notify = 'needs_you' THEN 1 ELSE 0 END), 0),
-                    COUNT(*)
-                 FROM inbox_items",
-                [],
+                &format!(
+                    "SELECT
+                        COALESCE(SUM(CASE WHEN status = 'open' THEN 1 ELSE 0 END), 0),
+                        COALESCE(SUM(CASE WHEN status = 'open' AND notify = 'needs_you' THEN 1 ELSE 0 END), 0),
+                        COUNT(*)
+                     FROM inbox_items WHERE {}",
+                    inbox_in_allowed_projects(1)
+                ),
+                [allowed_projects_param(allowed_project_ids)],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )?;
             Ok(InboxCounts {
@@ -1186,6 +1244,7 @@ impl DeskDb {
         project_id: Option<&str>,
         automation_id: Option<&str>,
         status: Option<&str>,
+        allowed_project_ids: Option<&[String]>,
         limit: usize,
     ) -> Result<Vec<AutomationRunRecord>, DbError> {
         let clamped = crate::validation::clamp_page_limit(limit) as i64;
@@ -1203,6 +1262,10 @@ impl DeskDb {
             if let Some(st) = status {
                 args.push(SqlValue::Text(st.to_string()));
                 clauses.push(format!("status = ?{}", args.len()));
+            }
+            if let Some(allowed) = allowed_projects_param(allowed_project_ids) {
+                args.push(SqlValue::Text(allowed));
+                clauses.push(automation_run_in_allowed_projects(args.len()));
             }
             args.push(SqlValue::Integer(clamped));
             let limit_param = args.len();
@@ -1241,6 +1304,22 @@ impl DeskDb {
                 out.push(row?);
             }
             Ok(out)
+        })
+    }
+
+    pub fn automation_run_project_ids(&self, run_id: &str) -> Result<Option<Vec<String>>, DbError> {
+        self.with_conn(|conn| {
+            let owners = conn
+                .query_row(
+                    &format!(
+                        "SELECT (SELECT json_group_array(id) FROM ({AUTOMATION_RUN_PROJECTS_SQL}))
+                         FROM automation_runs WHERE automation_runs.id = ?1"
+                    ),
+                    [run_id],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?;
+            Ok(owners.map(|ids| serde_json::from_str(&ids).unwrap_or_default()))
         })
     }
 
@@ -1336,21 +1415,25 @@ impl DeskDb {
     pub fn list_recorded_provider_sessions(
         &self,
         provider_id: &str,
+        allowed_project_ids: Option<&[String]>,
         limit: usize,
     ) -> Result<Vec<RecordedProviderSession>, DbError> {
         let normalized = normalize_provider_id(provider_id);
         let max_rows = i64::try_from(limit.max(1)).unwrap_or(500);
         self.with_conn(|conn| {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare(&format!(
                 "SELECT id, title, resume_token, status
                  FROM sessions
                  WHERE LOWER(provider) = LOWER(?1)
                    AND resume_token IS NOT NULL
                    AND TRIM(resume_token) != ''
+                   AND {}
                  ORDER BY created_at DESC
                  LIMIT ?2",
-            )?;
-            let rows = stmt.query_map(params![normalized, max_rows], |row| {
+                in_allowed_projects("project_id", 3)
+            ))?;
+            let allowed = allowed_projects_param(allowed_project_ids);
+            let rows = stmt.query_map(params![normalized, max_rows, allowed], |row| {
                 Ok(RecordedProviderSession {
                     session_id: row.get(0)?,
                     title: row.get(1)?,
@@ -1398,21 +1481,56 @@ impl DeskDb {
     }
 
     pub fn activity_summary(&self) -> Result<ActivitySummary, DbError> {
+        self.activity_summary_scoped(|_| true, |_| true)
+    }
+
+    pub fn activity_summary_scoped(
+        &self,
+        mut project_visible: impl FnMut(Option<&str>) -> bool,
+        mut budget_alert_visible: impl FnMut(Option<&str>) -> bool,
+    ) -> Result<ActivitySummary, DbError> {
         self.with_conn(|conn| {
-            let (starting, running, waiting): (i64, i64, i64) = conn.query_row(
-                "SELECT
-                    COALESCE(SUM(CASE WHEN status = 'starting' THEN 1 ELSE 0 END), 0),
-                    COALESCE(SUM(CASE WHEN status = 'running' THEN 1 ELSE 0 END), 0),
-                    COALESCE(SUM(CASE WHEN status = 'waiting' THEN 1 ELSE 0 END), 0)
-                 FROM sessions WHERE archived_at IS NULL",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            let mut starting = 0i64;
+            let mut running = 0i64;
+            let mut waiting = 0i64;
+            let mut stmt = conn.prepare(
+                "SELECT status, project_id FROM sessions \
+                 WHERE archived_at IS NULL AND status IN ('starting', 'running', 'waiting')",
             )?;
-            let inbox: i64 = conn.query_row(
-                "SELECT COUNT(*) FROM inbox_items WHERE status = 'open'",
-                [],
-                |r| r.get(0),
-            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+            })?;
+            for row in rows {
+                let (status, project_id) = row?;
+                if !project_visible(project_id.as_deref()) {
+                    continue;
+                }
+                match status.as_str() {
+                    "starting" => starting += 1,
+                    "running" => running += 1,
+                    "waiting" => waiting += 1,
+                    _ => {}
+                }
+            }
+            let mut inbox = 0i64;
+            let mut inbox_stmt = conn.prepare(&format!(
+                "SELECT {}, {BUDGET_ALERT_SQL} FROM inbox_items WHERE status = 'open'",
+                row_or_session_project("inbox_items")
+            ))?;
+            let inbox_rows = inbox_stmt.query_map([], |r| {
+                Ok((r.get::<_, Option<String>>(0)?, r.get::<_, bool>(1)?))
+            })?;
+            for row in inbox_rows {
+                let (project_id, budget_alert) = row?;
+                let visible = if budget_alert {
+                    budget_alert_visible(project_id.as_deref())
+                } else {
+                    project_visible(project_id.as_deref())
+                };
+                if visible {
+                    inbox += 1;
+                }
+            }
             Ok(ActivitySummary {
                 active: starting + running + waiting,
                 running: starting + running,
@@ -1429,6 +1547,17 @@ impl DeskDb {
         limit: usize,
         cursor: Option<i64>,
     ) -> Result<TranscriptSearchResponse, DbError> {
+        self.search_transcripts_scoped(query, scope, limit, cursor, |_| true)
+    }
+
+    pub fn search_transcripts_scoped(
+        &self,
+        query: &str,
+        scope: crate::models::TranscriptSearchScope<'_>,
+        limit: usize,
+        cursor: Option<i64>,
+        mut project_visible: impl FnMut(Option<&str>) -> bool,
+    ) -> Result<TranscriptSearchResponse, DbError> {
         let q = query.trim().to_string();
         let clamped = crate::validation::clamp_page_limit(limit);
         let matcher = crate::validation::SearchQueryMatcher::new(&q);
@@ -1441,8 +1570,10 @@ impl DeskDb {
         }
 
         self.with_conn(|conn| {
-            let mut clauses =
-                vec!["TRIM(s.role) IN ('orchestrator', 'pm', 'agent', 'worker')".to_string()];
+            let mut clauses = vec![
+                "TRIM(s.role) IN ('orchestrator', 'pm', 'agent', 'worker')".to_string(),
+                "s.deleted_at IS NULL".to_string(),
+            ];
             let mut args: Vec<SqlValue> = Vec::new();
             if scope.exclude_archived {
                 clauses.push("s.archived_at IS NULL".to_string());
@@ -1469,7 +1600,7 @@ impl DeskDb {
 
             let sql = format!(
                 "SELECT i.rowid, i.session_id, i.id, isrc.text, i.data, i.thread_id, i.kind,
-                        json_extract(i.data, '$.toolKind'), i.created_at, s.root_thread_id
+                        json_extract(i.data, '$.toolKind'), i.created_at, s.root_thread_id, s.project_id
                  FROM items i
                  JOIN sessions s ON s.id = i.session_id
                  LEFT JOIN item_search isrc
@@ -1494,6 +1625,7 @@ impl DeskDb {
                     r.get::<_, Option<String>>(7)?,
                     r.get::<_, String>(8)?,
                     r.get::<_, Option<String>>(9)?,
+                    r.get::<_, Option<String>>(10)?,
                 ))
             })?;
             for row in rows {
@@ -1508,7 +1640,11 @@ impl DeskDb {
                     tool_kind,
                     created_at,
                     root,
+                    project_id,
                 ) = row?;
+                if !project_visible(project_id.as_deref()) {
+                    continue;
+                }
                 let text = match indexed_text {
                     Some(t) => t,
                     None => extract_item_search_text_from_raw(&kind, &raw_data),
@@ -1613,6 +1749,7 @@ impl DeskDb {
         let overrides = load_price_overrides(self.data_dir());
         let effective_filters = UsageReportFilters {
             project_id: filters.project_id.map(str::trim).filter(|s| !s.is_empty()),
+            allowed_project_ids: filters.allowed_project_ids,
             provider: filters.provider.map(str::trim).filter(|s| !s.is_empty()),
             model: filters.model.map(str::trim).filter(|s| !s.is_empty()),
             role: parse_usage_role_filter(filters.role),
@@ -1870,7 +2007,11 @@ impl DeskDb {
 
             finalize_summary(&mut totals, total_sessions.len());
             let by_day = map_session_buckets(day_map, None);
-            let by_provider = map_session_buckets(provider_map, None);
+            let provider_names: HashMap<String, String> = provider_map
+                .keys()
+                .map(|id| (id.clone(), usage_provider_label(id).to_string()))
+                .collect();
+            let by_provider = map_session_buckets(provider_map, Some(&provider_names));
             let by_model = map_session_buckets(model_map, None);
             let by_project = map_session_buckets(project_map, Some(&project_names));
             let by_initiator_kind = map_session_buckets(initiator_map, None);
@@ -2107,6 +2248,7 @@ impl DeskDb {
         let overrides = load_price_overrides(self.data_dir());
         let effective_filters = UsageReportFilters {
             project_id: filters.project_id.map(str::trim).filter(|s| !s.is_empty()),
+            allowed_project_ids: filters.allowed_project_ids,
             provider: filters.provider.map(str::trim).filter(|s| !s.is_empty()),
             model: filters.model.map(str::trim).filter(|s| !s.is_empty()),
             role: parse_usage_role_filter(filters.role),
@@ -2139,7 +2281,11 @@ impl DeskDb {
             }
 
             let (where_sql, args) =
-                build_af_run_usage_where(&range, effective_filters.project_id);
+                build_af_run_usage_where(
+                    &range,
+                    effective_filters.project_id,
+                    effective_filters.allowed_project_ids,
+                );
             let sql = format!(
                 "SELECT u.session_id, u.provider, u.model, COALESCE(NULLIF(TRIM(u.project_id), ''), NULLIF(TRIM(s.project_id), '')), u.role, u.source, u.automation_id, u.input_tokens, u.output_tokens, u.cache_read_tokens, u.cache_write_tokens, u.reasoning_tokens, u.reported_cost_usd, u.ts, u.cache_write_5m_tokens, u.cache_write_1h_tokens, {AF_RUN_SQL_EXPR}, {AF_TASK_SQL_EXPR}
                  FROM usage_ledger u
@@ -2428,6 +2574,17 @@ impl DeskDb {
         project_id: Option<&str>,
         tz_offset_minutes: i32,
     ) -> Result<String, DbError> {
+        self.usage_csv_for_projects(from, to, project_id, None, tz_offset_minutes)
+    }
+
+    pub fn usage_csv_for_projects(
+        &self,
+        from: &str,
+        to: &str,
+        project_id: Option<&str>,
+        allowed_project_ids: Option<&[String]>,
+        tz_offset_minutes: i32,
+    ) -> Result<String, DbError> {
         struct UsageCsvRow {
             ts: String,
             session_id: String,
@@ -2457,7 +2614,7 @@ impl DeskDb {
 
         let range = resolve_usage_date_range(from, to, tz_offset_minutes)?;
         self.with_conn(|conn| {
-            let (where_sql, args) = build_usage_where(&range, project_id);
+            let (where_sql, args) = build_usage_where(&range, project_id, allowed_project_ids);
             let sql = format!(
                 "SELECT ts, session_id, turn_id, project_id, provider, model, role, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, reported_cost_usd, source, thread_id, turn_kind, api_request_count, last_context_tokens, cache_write_5m_tokens, cache_write_1h_tokens, idle_gap_ms, prefix_sha256, peak_context_tokens, started_at
                  FROM usage_ledger{where_sql} ORDER BY ts ASC"
@@ -2795,6 +2952,11 @@ impl DeskDb {
                     )
                 })
                 .transpose()?;
+            let session_latest_model = collected_rows
+                .iter()
+                .map(|row| row.model.trim())
+                .find(|m| !m.is_empty() && !m.eq_ignore_ascii_case("default"))
+                .map(ToString::to_string);
             for row in collected_rows {
                 if range.has_bounds() {
                     let Some(dt_utc) = parse_ledger_ts_utc(&row.ts) else {
@@ -2881,7 +3043,7 @@ impl DeskDb {
             finalize_summary(&mut totals, usize::from(turns > 0));
             let context_usage = if let Some((canonical_bot_id, bot_row)) = bot_context {
                 let pref = if table_exists_on_conn(conn, "desk_flags")? {
-                    crate::read_bots::bot_provider_preference_on_conn(conn, &canonical_bot_id)?
+                    crate::bot_answer_source::configured_runtime_on_conn(conn, &canonical_bot_id)?
                 } else {
                     None
                 };
@@ -3048,6 +3210,7 @@ impl DeskDb {
                         desk_compact_count: counts.desk_compact_count,
                         provider_compact_count: counts.provider_compact_count,
                         count_status: Some(count_status.to_string()),
+                        idle: None,
                     },
                 }
             } else {
@@ -3067,12 +3230,12 @@ impl DeskDb {
                             None,
                         )
                     });
-                let eff_model = session_model
+                let explicit_model = session_model
                     .as_deref()
                     .map(str::trim)
                     .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("default"))
-                    .map(ToString::to_string)
-                    .or(latest_turn_model);
+                    .map(ToString::to_string);
+                let eff_model = explicit_model.clone().or(latest_turn_model);
                 let context_window_tokens =
                     resolve_known_model_context_window(&eff_provider, eff_model.as_deref());
                 let remaining_tokens = match (context_window_tokens, latest_turn_used_tokens) {
@@ -3098,6 +3261,37 @@ impl DeskDb {
                     _ => None,
                 };
                 let counts = read_session_compaction_counts_on_conn(conn, session_id)?;
+                let idle = match crate::idle_compaction::read_idle_compaction_policy(self.data_dir()) {
+                    Some(policy) => {
+                        let session_window = resolve_known_model_context_window(
+                            &eff_provider,
+                            explicit_model.or(session_latest_model).as_deref(),
+                        );
+                        let session_threshold = resolve_effective_compaction_threshold(
+                            &eff_role,
+                            session_window,
+                            session_override,
+                            global_pct,
+                        );
+                        Some(
+                            crate::idle_compaction::evaluate_idle_compaction_on_conn(
+                                conn,
+                                policy,
+                                crate::idle_compaction::IdleCompactionQuery {
+                                    session_id,
+                                    exclude_turn_id: None,
+                                    context_window_tokens: session_window,
+                                    now_ms: chrono::Utc::now().timestamp_millis(),
+                                },
+                            )?
+                            .into_summary(
+                                session_threshold.threshold_tokens,
+                                counts.idle_compact_count,
+                            ),
+                        )
+                    }
+                    None => None,
+                };
                 let split_sum = counts
                     .desk_compact_count
                     .saturating_add(counts.provider_compact_count);
@@ -3135,29 +3329,43 @@ impl DeskDb {
                         desk_compact_count: counts.desk_compact_count,
                         provider_compact_count: counts.provider_compact_count,
                         count_status: Some(session_count_status.to_string()),
+                        idle,
                     },
                 }
             };
+            let completion_checks = crate::completion_checks::session_check_usage_on_conn(
+                conn, session_id, &range, &overrides,
+            )?;
             Ok(UsageSessionSummary {
                 session_id: session_id.to_string(),
                 totals,
                 turns,
                 latest_turn_context_tokens,
                 context_usage: Some(context_usage),
+                completion_checks,
             })
         })
     }
 
     pub fn usage_project(&self, project_id: &str) -> Result<UsageProjectSummary, DbError> {
+        self.usage_project_with_ids(project_id, &[project_id.to_string()])
+    }
+
+    pub fn usage_project_with_ids(
+        &self,
+        project_id: &str,
+        ledger_project_ids: &[String],
+    ) -> Result<UsageProjectSummary, DbError> {
+        let ledger_project_ids = json!(ledger_project_ids).to_string();
         self.with_conn(|conn| {
             let overrides = load_price_overrides(self.data_dir());
             let mut totals = empty_totals();
             let mut sessions = HashSet::new();
             let mut stmt = conn.prepare(
                 "SELECT session_id, provider, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, reported_cost_usd, cache_write_5m_tokens, cache_write_1h_tokens
-                 FROM usage_ledger WHERE project_id = ?1",
+                 FROM usage_ledger WHERE project_id IN (SELECT value FROM json_each(?1))",
             )?;
-            let rows = stmt.query_map([project_id], |r| {
+            let rows = stmt.query_map([ledger_project_ids], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
@@ -3332,8 +3540,20 @@ impl DeskDb {
         &self,
         data_dir: Option<&Path>,
         tz_offset_minutes: i32,
+        storage_ids: &HashMap<String, String>,
     ) -> Result<UsageBudgetsResponse, DbError> {
-        let offset = parse_tz_offset(tz_offset_minutes)?;
+        let periods = BudgetPeriods::at(&parse_tz_offset(tz_offset_minutes)?, Utc::now())?;
+        self.usage_budgets_in(data_dir, &periods, storage_ids)
+    }
+
+    /// Budgets with what they spent in `periods`. `storage_ids` maps a registered project id to the
+    /// id its usage is stored under.
+    pub fn usage_budgets_in(
+        &self,
+        data_dir: Option<&Path>,
+        periods: &BudgetPeriods,
+        storage_ids: &HashMap<String, String>,
+    ) -> Result<UsageBudgetsResponse, DbError> {
         let settings = data_dir
             .map(read_usage_settings_json)
             .unwrap_or_else(|| json!({ "budgets": [] }));
@@ -3348,16 +3568,12 @@ impl DeskDb {
             });
         }
 
-        let today_local = Utc::now().with_timezone(&offset).date_naive();
-        let tomorrow_local = today_local + Duration::days(1);
-        let month_start_local = NaiveDate::from_ymd_opt(today_local.year(), today_local.month(), 1)
-            .unwrap_or(today_local);
-        let daily_start_str = today_local.format("%Y-%m-%d").to_string();
-        let monthly_start_str = month_start_local.format("%Y-%m-%d").to_string();
+        let daily_start_str = periods.day.format("%Y-%m-%d").to_string();
+        let monthly_start_str = periods.month.format("%Y-%m-%d").to_string();
 
-        let daily_start_utc = local_midnight_utc(today_local, offset)?;
-        let monthly_start_utc = local_midnight_utc(month_start_local, offset)?;
-        let tomorrow_start_utc = local_midnight_utc(tomorrow_local, offset)?;
+        let daily_start_utc = periods.day_start;
+        let monthly_start_utc = periods.month_start;
+        let tomorrow_start_utc = periods.next_day_start;
         let prefilter_from = (monthly_start_utc - Duration::days(1))
             .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
         let prefilter_to = (tomorrow_start_utc + Duration::days(1))
@@ -3458,7 +3674,7 @@ impl DeskDb {
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .map(ToString::to_string);
+                    .map(|id| storage_ids.get(id).map_or(id, String::as_str).to_string());
                 let limit_usd = budget_obj
                     .get("limitUsd")
                     .and_then(Value::as_f64)
@@ -4414,6 +4630,7 @@ pub(crate) fn extract_item_search_text_from_raw(kind: &str, raw_data: &str) -> S
 #[derive(Debug, Clone, Default)]
 pub struct UsageReportFilters<'a> {
     pub project_id: Option<&'a str>,
+    pub allowed_project_ids: Option<&'a [String]>,
     pub provider: Option<&'a str>,
     pub model: Option<&'a str>,
     pub role: Option<&'a str>,
@@ -4542,7 +4759,7 @@ struct SessionReportMetadata {
     pr: Option<Value>,
 }
 
-fn empty_totals() -> TokenCountsSummary {
+pub(crate) fn empty_totals() -> TokenCountsSummary {
     TokenCountsSummary {
         input_tokens: 0,
         output_tokens: 0,
@@ -4563,7 +4780,7 @@ fn empty_totals() -> TokenCountsSummary {
 }
 
 pub(crate) fn uncached_ledger_input(provider: &str, input: i64, cache_writes: i64) -> i64 {
-    if provider == "codex" {
+    if usage_token_overlap(provider).input_includes_cache_writes {
         input.saturating_sub(cache_writes).max(0)
     } else {
         input
@@ -4571,21 +4788,22 @@ pub(crate) fn uncached_ledger_input(provider: &str, input: i64, cache_writes: i6
 }
 
 fn additive_reasoning_tokens(provider: &str, reasoning_tokens: i64) -> i64 {
-    match crate::settings::normalize_provider_id(&provider.trim().to_ascii_lowercase()) {
-        "agy" | "gemini" => reasoning_tokens.max(0),
-        _ => 0,
+    if usage_token_overlap(provider).reasoning_outside_output {
+        reasoning_tokens.max(0)
+    } else {
+        0
     }
 }
 
-struct UsageSample<'a> {
-    provider: &'a str,
-    inp: i64,
-    outp: i64,
-    cr: i64,
-    cw: i64,
-    reas: i64,
-    cost: Option<f64>,
-    cost_source: &'static str,
+pub(crate) struct UsageSample<'a> {
+    pub(crate) provider: &'a str,
+    pub(crate) inp: i64,
+    pub(crate) outp: i64,
+    pub(crate) cr: i64,
+    pub(crate) cw: i64,
+    pub(crate) reas: i64,
+    pub(crate) cost: Option<f64>,
+    pub(crate) cost_source: &'static str,
 }
 
 fn sample_total_tokens(sample: &UsageSample<'_>) -> i64 {
@@ -4596,7 +4814,7 @@ fn sample_total_tokens(sample: &UsageSample<'_>) -> i64 {
         + additive_reasoning_tokens(sample.provider, sample.reas)
 }
 
-fn add_usage(target: &mut TokenCountsSummary, sample: &UsageSample<'_>) {
+pub(crate) fn add_usage(target: &mut TokenCountsSummary, sample: &UsageSample<'_>) {
     target.input_tokens += sample.inp;
     target.output_tokens += sample.outp;
     target.cache_read_tokens += sample.cr;
@@ -4633,7 +4851,7 @@ fn round_usd(value: f64) -> f64 {
     }
 }
 
-fn finalize_summary(totals: &mut TokenCountsSummary, session_count: usize) {
+pub(crate) fn finalize_summary(totals: &mut TokenCountsSummary, session_count: usize) {
     totals.cost_usd = round_usd(totals.cost_usd);
     totals.estimated_cost_usd = round_usd(totals.estimated_cost_usd);
     let has_estimated = totals.cost_status == "estimated" || totals.estimated_cost_usd > 0.0;
@@ -4729,7 +4947,7 @@ fn usage_provider_label(provider: &str) -> &str {
         "claude" => "Claude",
         "codex" => "Codex",
         "gemini" => "Gemini",
-        "agy" => "AGY",
+        "agy" => "Antigravity",
         _ => provider,
     }
 }
@@ -4994,7 +5212,8 @@ fn load_ledger_report_rows(
     range: &UsageDateRange,
     filters: &UsageReportFilters<'_>,
 ) -> Result<Vec<LedgerReportRow>, DbError> {
-    let (where_sql, args) = build_usage_where(range, filters.project_id);
+    let (where_sql, args) =
+        build_usage_where(range, filters.project_id, filters.allowed_project_ids);
     let sql = format!(
         "SELECT session_id, provider, model, project_id, role, source, automation_id, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, reported_cost_usd, ts, cache_write_5m_tokens, cache_write_1h_tokens, initiator_kind
          FROM usage_ledger{where_sql} ORDER BY ts ASC"
@@ -5265,18 +5484,18 @@ fn load_automation_names(conn: &Connection) -> Result<HashMap<String, String>, D
     Ok(out)
 }
 
-struct UsageDateRange {
+pub(crate) struct UsageDateRange {
     start_utc: Option<DateTime<Utc>>,
     end_utc: Option<(DateTime<Utc>, bool)>,
     offset: FixedOffset,
 }
 
 impl UsageDateRange {
-    fn has_bounds(&self) -> bool {
+    pub(crate) fn has_bounds(&self) -> bool {
         self.start_utc.is_some() || self.end_utc.is_some()
     }
 
-    fn contains(&self, dt_utc: DateTime<Utc>) -> bool {
+    pub(crate) fn contains(&self, dt_utc: DateTime<Utc>) -> bool {
         if let Some(start) = self.start_utc
             && dt_utc < start
         {
@@ -5417,7 +5636,112 @@ pub(crate) fn parse_ledger_ts_utc(raw: &str) -> Option<DateTime<Utc>> {
     None
 }
 
-fn build_usage_where(range: &UsageDateRange, project_id: Option<&str>) -> (String, Vec<SqlValue>) {
+const AUTOMATION_RUN_PROJECTS_SQL: &str = "\
+    SELECT TRIM(owner.id) AS id FROM (
+      SELECT automation_runs.project_id AS id
+      UNION ALL
+      SELECT CASE WHEN json_valid(target) THEN json_extract(target, '$.projectId') END
+      FROM automations WHERE automations.id = automation_runs.automation_id
+      UNION ALL
+      SELECT sessions.project_id FROM sessions WHERE sessions.id = automation_runs.session_id
+    ) owner WHERE TRIM(owner.id) != ''";
+
+pub(crate) fn allowed_projects_param(allowed_project_ids: Option<&[String]>) -> Option<String> {
+    allowed_project_ids.map(|ids| json!(ids).to_string())
+}
+
+fn listed_in_param(project_expr: &str, param: usize) -> String {
+    format!("(?{param} IS NULL OR {project_expr} IN (SELECT value FROM json_each(?{param})))")
+}
+
+pub(crate) fn in_allowed_projects(project_expr: &str, param: usize) -> String {
+    listed_in_param(&format!("COALESCE(TRIM({project_expr}), '')"), param)
+}
+
+fn row_or_session_project(table: &str) -> String {
+    format!(
+        "COALESCE(NULLIF(TRIM({table}.project_id), ''), \
+         (SELECT project_id FROM sessions WHERE sessions.id = {table}.session_id))"
+    )
+}
+
+pub(crate) fn row_or_session_in_allowed_projects(table: &str, param: usize) -> String {
+    in_allowed_projects(&row_or_session_project(table), param)
+}
+
+const BUDGET_ALERT_SQL: &str = "inbox_items.id LIKE 'budget:%'";
+
+pub(crate) fn inbox_in_allowed_projects(param: usize) -> String {
+    format!(
+        "{} AND (?{param} IS NULL OR NOT ({BUDGET_ALERT_SQL}) \
+         OR COALESCE(TRIM(inbox_items.project_id), '') != '')",
+        row_or_session_in_allowed_projects("inbox_items", param)
+    )
+}
+
+pub(crate) fn bot_in_allowed_projects(bot_expr: &str, param: usize) -> String {
+    in_allowed_projects(
+        &format!("(SELECT value FROM desk_flags WHERE key = 'bot_project_id:' || {bot_expr})"),
+        param,
+    )
+}
+
+pub(crate) fn session_in_allowed_projects(session_expr: &str, param: usize) -> String {
+    listed_in_param(
+        &format!(
+            "(SELECT COALESCE(TRIM(project_id), '') FROM sessions WHERE sessions.id = {session_expr})"
+        ),
+        param,
+    )
+}
+
+fn usage_owner_project(ledger: &str, allowed_param: usize) -> String {
+    format!(
+        "COALESCE(\
+           NULLIF(NULLIF(TRIM({ledger}.project_id), ''), 'unassigned'), \
+           (SELECT NULLIF(TRIM(owner.project_id), '') FROM sessions owner \
+            WHERE owner.id = {ledger}.session_id), \
+           (SELECT flag.value FROM p4_room_members member \
+            JOIN desk_flags flag ON flag.key = 'bot_project_id:' || member.bot_id \
+            WHERE {ledger}.session_id = 'room:' || member.room_id \
+              AND flag.value NOT IN (SELECT value FROM json_each(?{allowed_param})) LIMIT 1), \
+           (SELECT value FROM desk_flags WHERE key = 'bot_project_id:' || CASE \
+              WHEN {ledger}.role LIKE 'bot:%' \
+                THEN substr({ledger}.role, 5, instr(substr({ledger}.role, 5) || ':', ':') - 1) \
+              WHEN {ledger}.session_id LIKE 'bot:%' \
+                THEN substr({ledger}.session_id, 5, instr(substr({ledger}.session_id, 5) || ':', ':') - 1) \
+              END))"
+    )
+}
+
+fn automation_run_in_allowed_projects(param: usize) -> String {
+    format!(
+        "(EXISTS (SELECT 1 FROM ({AUTOMATION_RUN_PROJECTS_SQL}))
+           OR '' IN (SELECT value FROM json_each(?{param})))
+         AND NOT EXISTS (
+           SELECT 1 FROM ({AUTOMATION_RUN_PROJECTS_SQL})
+           WHERE id NOT IN (SELECT value FROM json_each(?{param}))
+         )"
+    )
+}
+
+fn push_allowed_projects_clause(
+    clauses: &mut Vec<String>,
+    args: &mut Vec<SqlValue>,
+    project_expr: impl FnOnce(usize) -> String,
+    allowed_project_ids: Option<&[String]>,
+) {
+    if let Some(allowed) = allowed_projects_param(allowed_project_ids) {
+        args.push(SqlValue::Text(allowed));
+        clauses.push(in_allowed_projects(&project_expr(args.len()), args.len()));
+    }
+}
+
+fn build_usage_where(
+    range: &UsageDateRange,
+    project_id: Option<&str>,
+    allowed_project_ids: Option<&[String]>,
+) -> (String, Vec<SqlValue>) {
     let mut clauses = Vec::new();
     let mut args: Vec<SqlValue> = Vec::new();
     if let Some(start) = range.start_utc {
@@ -5441,6 +5765,12 @@ fn build_usage_where(range: &UsageDateRange, project_id: Option<&str>) -> (Strin
             clauses.push(format!("project_id = ?{}", args.len()));
         }
     }
+    push_allowed_projects_clause(
+        &mut clauses,
+        &mut args,
+        |param| usage_owner_project("usage_ledger", param),
+        allowed_project_ids,
+    );
     let where_sql = if clauses.is_empty() {
         String::new()
     } else {
@@ -5505,6 +5835,7 @@ fn usage_row_matches_filters(
 fn build_af_run_usage_where(
     range: &UsageDateRange,
     project_id: Option<&str>,
+    allowed_project_ids: Option<&[String]>,
 ) -> (String, Vec<SqlValue>) {
     let mut clauses = vec![format!("({AF_RUN_SQL_EXPR}) IS NOT NULL")];
     let mut args: Vec<SqlValue> = Vec::new();
@@ -5532,6 +5863,12 @@ fn build_af_run_usage_where(
             ));
         }
     }
+    push_allowed_projects_clause(
+        &mut clauses,
+        &mut args,
+        |param| usage_owner_project("u", param),
+        allowed_project_ids,
+    );
     (format!("WHERE {}", clauses.join(" AND ")), args)
 }
 
@@ -5559,303 +5896,6 @@ pub(crate) struct ModelPriceRate {
     cache_read_per_m_tok: f64,
     cache_write_per_m_tok: f64,
 }
-
-const BUNDLED_MODEL_PRICES: &[(&str, &str, &str, f64, f64, f64, f64)] = &[
-    (
-        "claude",
-        "claude-fable-5-2",
-        "Fable 5.2",
-        8.0,
-        40.0,
-        0.2,
-        10.0,
-    ),
-    (
-        "claude",
-        "claude-fable-5-1",
-        "Fable 5.1",
-        10.0,
-        50.0,
-        0.25,
-        12.5,
-    ),
-    ("claude", "claude-fable-5", "Fable 5", 10.0, 50.0, 1.0, 12.5),
-    ("claude", "claude-opus-5-5", "Opus 5.5", 4.0, 20.0, 0.2, 5.0),
-    ("claude", "claude-opus-5", "Opus 5", 5.0, 25.0, 0.5, 6.25),
-    (
-        "claude",
-        "claude-opus-4-8",
-        "Opus 4.8",
-        5.0,
-        25.0,
-        0.5,
-        6.25,
-    ),
-    (
-        "claude",
-        "claude-opus-4-7",
-        "Opus 4.7",
-        5.0,
-        25.0,
-        0.5,
-        6.25,
-    ),
-    (
-        "claude",
-        "claude-opus-4-6",
-        "Opus 4.6",
-        5.0,
-        25.0,
-        0.5,
-        6.25,
-    ),
-    (
-        "claude",
-        "claude-opus-4-5",
-        "Opus 4.5",
-        5.0,
-        25.0,
-        0.5,
-        6.25,
-    ),
-    (
-        "claude",
-        "claude-opus-4-1",
-        "Opus 4.1",
-        15.0,
-        75.0,
-        1.5,
-        18.75,
-    ),
-    ("claude", "claude-opus-4", "Opus 4", 15.0, 75.0, 1.5, 18.75),
-    (
-        "claude",
-        "claude-sonnet-5-5",
-        "Sonnet 5.5",
-        2.0,
-        10.0,
-        0.1,
-        2.5,
-    ),
-    ("claude", "claude-sonnet-5", "Sonnet 5", 2.0, 10.0, 0.2, 2.5),
-    (
-        "claude",
-        "claude-sonnet-4-6",
-        "Sonnet 4.6",
-        3.0,
-        15.0,
-        0.3,
-        3.75,
-    ),
-    (
-        "claude",
-        "claude-sonnet-4-5",
-        "Sonnet 4.5",
-        3.0,
-        15.0,
-        0.3,
-        3.75,
-    ),
-    (
-        "claude",
-        "claude-haiku-5-5",
-        "Haiku 5.5",
-        0.1,
-        0.5,
-        0.01,
-        0.125,
-    ),
-    (
-        "claude",
-        "claude-haiku-4-5",
-        "Haiku 4.5",
-        1.0,
-        5.0,
-        0.1,
-        1.25,
-    ),
-    ("claude", "fable", "Fable (latest)", 8.0, 40.0, 0.2, 10.0),
-    ("claude", "opus", "Opus (latest)", 4.0, 20.0, 0.2, 5.0),
-    ("claude", "sonnet", "Sonnet (latest)", 2.0, 10.0, 0.1, 2.5),
-    ("claude", "haiku", "Haiku (latest)", 0.1, 0.5, 0.01, 0.125),
-    (
-        "codex",
-        "gpt-6.2-astra",
-        "GPT-6.2 Astra",
-        8.0,
-        40.0,
-        0.4,
-        10.0,
-    ),
-    ("codex", "gpt-6.2-sol", "GPT-6.2 Sol", 2.0, 10.0, 0.1, 2.5),
-    ("codex", "gpt-6.1-sol", "GPT-6.1 Sol", 2.0, 10.0, 0.1, 2.5),
-    (
-        "codex",
-        "gpt-6.1-terra",
-        "GPT-6.1 Terra",
-        1.0,
-        5.0,
-        0.05,
-        1.25,
-    ),
-    ("codex", "gpt-6-sol", "GPT-6 Sol", 2.0, 10.0, 0.2, 2.5),
-    ("codex", "gpt-6-astra", "GPT-6 Astra", 10.0, 50.0, 1.0, 12.5),
-    ("codex", "gpt-6-luna", "GPT-6 Luna", 0.1, 0.5, 0.01, 0.125),
-    ("codex", "gpt-5.6-sol", "GPT-5.6 Sol", 4.0, 20.0, 0.4, 5.0),
-    (
-        "codex",
-        "gpt-5.6-terra",
-        "GPT-5.6 Terra",
-        2.0,
-        12.0,
-        0.2,
-        2.5,
-    ),
-    (
-        "codex",
-        "gpt-5.6-luna",
-        "GPT-5.6 Luna",
-        0.2,
-        1.2,
-        0.02,
-        0.25,
-    ),
-    ("codex", "gpt-5.5", "GPT-5.5", 5.0, 30.0, 0.5, 5.0),
-    ("codex", "gpt-5.4", "GPT-5.4", 2.5, 15.0, 0.25, 2.5),
-    (
-        "codex",
-        "gpt-5.4-mini",
-        "GPT-5.4 mini",
-        0.75,
-        4.5,
-        0.075,
-        0.75,
-    ),
-    (
-        "codex",
-        "gpt-5.3-codex",
-        "GPT-5.3 Codex",
-        1.75,
-        14.0,
-        0.175,
-        1.75,
-    ),
-    (
-        "codex",
-        "gpt-5.2-codex",
-        "GPT-5.2 Codex",
-        1.75,
-        14.0,
-        0.175,
-        1.75,
-    ),
-    ("codex", "gpt-5.2", "GPT-5.2", 1.75, 14.0, 0.175, 1.75),
-    (
-        "codex",
-        "gpt-5.1-codex-max",
-        "GPT-5.1 Codex Max",
-        1.25,
-        10.0,
-        0.125,
-        1.25,
-    ),
-    (
-        "codex",
-        "gpt-5.1-codex-mini",
-        "GPT-5.1 Codex mini",
-        0.25,
-        2.0,
-        0.025,
-        0.25,
-    ),
-    (
-        "codex",
-        "gpt-5.1-codex",
-        "GPT-5.1 Codex",
-        1.25,
-        10.0,
-        0.125,
-        1.25,
-    ),
-    ("codex", "gpt-5.1", "GPT-5.1", 1.25, 10.0, 0.125, 1.25),
-    (
-        "codex",
-        "gpt-5-codex",
-        "GPT-5 Codex",
-        1.25,
-        10.0,
-        0.125,
-        1.25,
-    ),
-    ("codex", "gpt-5-mini", "GPT-5 mini", 0.25, 2.0, 0.025, 0.25),
-    ("codex", "gpt-5", "GPT-5", 1.25, 10.0, 0.125, 1.25),
-    ("codex", "o3", "o3", 2.0, 8.0, 0.5, 2.0),
-    ("codex", "o4-mini", "o4-mini", 1.1, 4.4, 0.275, 1.1),
-    (
-        "gemini",
-        "gemini-5-pro",
-        "Gemini 5 Pro",
-        1.25,
-        10.0,
-        0.125,
-        0.0,
-    ),
-    (
-        "gemini",
-        "gemini-4-neon",
-        "Gemini 4 Neon",
-        1.25,
-        10.0,
-        0.125,
-        0.0,
-    ),
-    (
-        "gemini",
-        "gemini-4-flash",
-        "Gemini 4 Flash",
-        0.3,
-        2.5,
-        0.03,
-        0.0,
-    ),
-    (
-        "gemini",
-        "gemini-4-draft",
-        "Gemini 4 Draft",
-        0.3,
-        2.5,
-        0.03,
-        0.0,
-    ),
-    ("gemini", "gemini-4", "Gemini 4", 1.25, 10.0, 0.125, 0.0),
-    (
-        "gemini",
-        "gemini-3.8-flash",
-        "Gemini 3.8 Flash",
-        0.3,
-        2.5,
-        0.03,
-        0.0,
-    ),
-    (
-        "gemini",
-        "gemini-2.5-pro",
-        "Gemini 2.5 Pro",
-        1.25,
-        10.0,
-        0.125,
-        0.0,
-    ),
-    (
-        "gemini",
-        "gemini-2.5-flash",
-        "Gemini 2.5 Flash",
-        0.3,
-        2.5,
-        0.03,
-        0.0,
-    ),
-];
 
 pub(crate) fn load_price_overrides(data_dir: Option<&Path>) -> Vec<ModelPriceRate> {
     let Some(dir) = data_dir else {
@@ -5890,7 +5930,13 @@ pub(crate) fn load_price_overrides(data_dir: Option<&Path>) -> Vec<ModelPriceRat
                 .get("cacheWritePerMTok")
                 .and_then(Value::as_f64)
                 .filter(|v| v.is_finite() && *v >= 0.0)
-                .unwrap_or(if provider == "codex" { input } else { 0.0 });
+                .unwrap_or(
+                    if usage_token_overlap(&provider).input_includes_cache_writes {
+                        input
+                    } else {
+                        0.0
+                    },
+                );
             Some(ModelPriceRate {
                 provider,
                 model: model.to_string(),
@@ -5952,23 +5998,34 @@ fn match_price_in_list(
     })
 }
 
+fn price_lookup_keys(provider: &str) -> Vec<&str> {
+    let mut keys = vec![provider];
+    if let Some(known) = ProviderId::resolve(provider) {
+        for catalog in known.registration().price_catalogs {
+            if !keys.contains(&catalog.key) {
+                keys.push(catalog.key);
+            }
+        }
+    }
+    keys
+}
+
 pub(crate) fn bundled_price_models_for_provider(provider: &str) -> Vec<String> {
     let norm = normalize_provider_id(&provider.trim().to_ascii_lowercase()).to_string();
+    let keys = price_lookup_keys(&norm);
+    let suffixes =
+        ProviderId::resolve(&norm).map_or(&[][..], |known| known.registration().effort_suffixes);
     let mut out = Vec::new();
-    for (entry_provider, model, _, _, _, _, _) in BUNDLED_MODEL_PRICES {
-        let matches = match norm.as_str() {
-            "agy" => matches!(*entry_provider, "gemini" | "claude"),
-            other => *entry_provider == other,
-        };
-        if !matches {
+    for catalog in PRICE_CATALOGS {
+        if !keys.contains(&catalog.key) {
             continue;
         }
-        let m = (*model).to_string();
-        if !out.contains(&m) {
-            out.push(m.clone());
-        }
-        if norm == "agy" {
-            for suffix in ["low", "medium", "high", "xhigh"] {
+        for price in catalog.models {
+            let m = price.model.to_string();
+            if !out.contains(&m) {
+                out.push(m.clone());
+            }
+            for suffix in suffixes {
                 let combined = format!("{m}-{suffix}");
                 if !out.contains(&combined) {
                     out.push(combined);
@@ -5980,18 +6037,18 @@ pub(crate) fn bundled_price_models_for_provider(provider: &str) -> Vec<String> {
 }
 
 fn bundled_price_rates() -> Vec<ModelPriceRate> {
-    BUNDLED_MODEL_PRICES
+    PRICE_CATALOGS
         .iter()
-        .map(
-            |(provider, model, _, inp, outp, read, write)| ModelPriceRate {
-                provider: (*provider).to_string(),
-                model: (*model).to_string(),
-                input_per_m_tok: *inp,
-                output_per_m_tok: *outp,
-                cache_read_per_m_tok: *read,
-                cache_write_per_m_tok: *write,
-            },
-        )
+        .flat_map(|catalog| {
+            catalog.models.iter().map(|price| ModelPriceRate {
+                provider: catalog.key.to_string(),
+                model: price.model.to_string(),
+                input_per_m_tok: price.input_per_m_tok,
+                output_per_m_tok: price.output_per_m_tok,
+                cache_read_per_m_tok: price.cache_read_per_m_tok,
+                cache_write_per_m_tok: price.cache_write_per_m_tok,
+            })
+        })
         .collect()
 }
 
@@ -6003,31 +6060,24 @@ fn find_price_rate(
     let norm_provider = normalize_provider_id(&provider.trim().to_ascii_lowercase()).to_string();
     let norm_model = normalize_price_model(model);
     let bundled = bundled_price_rates();
+    let keys = price_lookup_keys(&norm_provider);
 
     for list in [overrides, bundled.as_slice()] {
-        if let Some(found) = match_price_in_list(&norm_provider, &norm_model, list) {
-            return Some(found);
-        }
-        if norm_provider == "agy" {
-            for alias_provider in ["gemini", "claude"] {
-                if let Some(found) = match_price_in_list(alias_provider, &norm_model, list) {
-                    return Some(found);
-                }
+        for key in &keys {
+            if let Some(found) = match_price_in_list(key, &norm_model, list) {
+                return Some(found);
             }
         }
     }
 
     if let Some((vendor, rest)) = model.split_once('/') {
-        let mapped = match vendor.trim().to_ascii_lowercase().as_str() {
-            "anthropic" => Some("claude"),
-            "openai" => Some("codex"),
-            "google" => Some("gemini"),
-            _ => None,
-        };
-        if let Some(target_provider) = mapped
-            && target_provider != norm_provider
+        let vendor = vendor.trim();
+        if let Some(catalog) = PRICE_CATALOGS
+            .iter()
+            .find(|catalog| catalog.vendor.eq_ignore_ascii_case(vendor))
+            && catalog.key != norm_provider
         {
-            return find_price_rate(target_provider, rest, overrides);
+            return find_price_rate(catalog.key, rest, overrides);
         }
     }
 
@@ -6191,18 +6241,20 @@ pub(crate) fn sum_project_effective_cost_since_breakdown(
 }
 
 fn bundled_prices_json() -> Vec<Value> {
-    BUNDLED_MODEL_PRICES
+    PRICE_CATALOGS
         .iter()
-        .map(|(provider, model, label, inp, outp, read, write)| {
-            json!({
-                "provider": provider,
-                "model": model,
-                "label": label,
-                "inputPerMTok": inp,
-                "outputPerMTok": outp,
-                "cacheReadPerMTok": read,
-                "cacheWritePerMTok": write,
-                "asOf": DEFAULT_USAGE_PRICES_AS_OF
+        .flat_map(|catalog| {
+            catalog.models.iter().map(|price| {
+                json!({
+                    "provider": catalog.key,
+                    "model": price.model,
+                    "label": price.label,
+                    "inputPerMTok": price.input_per_m_tok,
+                    "outputPerMTok": price.output_per_m_tok,
+                    "cacheReadPerMTok": price.cache_read_per_m_tok,
+                    "cacheWritePerMTok": price.cache_write_per_m_tok,
+                    "asOf": DEFAULT_USAGE_PRICES_AS_OF
+                })
             })
         })
         .collect()
@@ -6213,7 +6265,7 @@ mod tests {
     use std::fs;
     use std::path::PathBuf;
 
-    use chrono::Duration;
+    use chrono::{Datelike, Duration};
 
     use super::*;
     use crate::write_usage::{RecordRateLimitWindowInput, RecordTurnUsageInput};
@@ -6426,7 +6478,9 @@ mod tests {
         )
         .expect("write settings");
 
-        let resp = db.usage_budgets_with_tz(Some(&dir), 0).expect("budgets");
+        let resp = db
+            .usage_budgets_with_tz(Some(&dir), 0, &HashMap::new())
+            .expect("budgets");
         assert_eq!(resp.budgets.len(), 4);
         assert_eq!(resp.budgets[0]["periodStart"], today);
         assert_eq!(resp.budgets[0]["spentUsd"], 2.5);
@@ -6612,7 +6666,7 @@ mod tests {
     #[test]
     fn default_model_without_reported_cost_is_unpriced_and_zero_estimated() {
         let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("db");
-        for (idx, provider) in ["claude", "codex", "agy", "gemini"].iter().enumerate() {
+        for (idx, provider) in ProviderId::ALL.iter().map(|p| p.id()).enumerate() {
             let details = resolve_turn_cost_details(
                 &TurnCostInput {
                     provider,
@@ -6636,7 +6690,7 @@ mod tests {
                 turn_id: format!("t-{idx}"),
                 thread_id: format!("th-{idx}"),
                 project_id: None,
-                provider: (*provider).to_string(),
+                provider: provider.to_string(),
                 account_id: None,
                 model: "default".to_string(),
                 role: "agent".to_string(),
@@ -6715,14 +6769,10 @@ mod tests {
     #[test]
     fn unpriced_default_and_unknown_model_turns_have_null_cost_and_count_once() {
         let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("db");
-        let cases = [
-            ("claude", "default"),
-            ("codex", "default"),
-            ("agy", "default"),
-            ("codex", "mystery-model-9"),
-            ("claude", "mystery-model-9"),
-            ("agy", "mystery-model-9"),
-        ];
+        let cases: Vec<(&str, &str)> = ["default", "mystery-model-9"]
+            .into_iter()
+            .flat_map(|model| ProviderId::ALL.iter().map(move |p| (p.id(), model)))
+            .collect();
         for (idx, (provider, model)) in cases.iter().enumerate() {
             let sid = format!("s-unpriced-{idx}");
             let tid = format!("t-unpriced-{idx}");
@@ -8758,5 +8808,63 @@ mod tests {
         assert_eq!(focused_threads, vec!["th-m", "me-a"]);
         assert!(me_focused.items.iter().any(|i| i.item["id"] == "me-a-msg"));
         assert!(!me_focused.items.iter().any(|i| i.item["id"] == "me-c-msg"));
+    }
+
+    #[test]
+    fn every_provider_prices_its_catalogs_and_a_new_one_needs_an_override() {
+        let cost = |provider: &str, model: &str, overrides: &[ModelPriceRate]| {
+            resolve_turn_cost_details(
+                &TurnCostInput {
+                    provider,
+                    model,
+                    input_tokens: 1_000_000,
+                    output_tokens: 0,
+                    cache_read_tokens: 0,
+                    cache_write_tokens: 0,
+                    cache_write_5m_tokens: 0,
+                    cache_write_1h_tokens: 0,
+                    reasoning_tokens: 0,
+                    reported_cost_usd: None,
+                },
+                overrides,
+            )
+        };
+        for provider in ProviderId::ALL {
+            let registration = provider.registration();
+            for catalog in registration.price_catalogs {
+                for price in catalog.models {
+                    assert_eq!(
+                        cost(registration.id, price.model, &[]),
+                        (Some(price.input_per_m_tok), "estimated"),
+                        "{} {}",
+                        registration.id,
+                        price.model
+                    );
+                    assert!(
+                        bundled_price_models_for_provider(registration.id)
+                            .iter()
+                            .any(|model| model == price.model)
+                    );
+                }
+            }
+        }
+
+        assert_eq!(cost("newcli", "opus", &[]), (None, "unpriced"));
+        assert!(bundled_price_models_for_provider("newcli").is_empty());
+        assert_eq!(cost("newcli", "anthropic/opus", &[]).1, "estimated");
+        let own = [ModelPriceRate {
+            provider: "newcli".to_string(),
+            model: "alpha-large".to_string(),
+            input_per_m_tok: 7.0,
+            output_per_m_tok: 0.0,
+            cache_read_per_m_tok: 0.0,
+            cache_write_per_m_tok: 0.0,
+        }];
+        assert_eq!(
+            cost("newcli", "alpha-large", &own),
+            (Some(7.0), "estimated")
+        );
+        assert_eq!(uncached_ledger_input("newcli", 100, 30), 100);
+        assert_eq!(additive_reasoning_tokens("newcli", 5), 0);
     }
 }

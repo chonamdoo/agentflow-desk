@@ -19,6 +19,7 @@ import {
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { useClient } from "@/lib/api";
+import { useI18n } from "@/lib/i18n";
 import { PROVIDER_LABELS } from "./agent-config-labels";
 import {
   CONFIG_NAME,
@@ -41,6 +42,7 @@ export function NewConfigFileDialog({
   onOpenChange: (open: boolean) => void;
   onCreated: (file: AgentConfigFileContent) => void;
 }) {
+  const { t } = useI18n();
   const client = useClient();
   const [provider, setProvider] = useState<AgentConfigProvider>("claude");
   const [scope, setScope] = useState<"user" | "project">(projectId ? "project" : "user");
@@ -131,7 +133,7 @@ export function NewConfigFileDialog({
         </div>
         <DialogFooter>
           <Button variant="ghost" onClick={() => onOpenChange(false)}>
-            Cancel
+            {t("ambient.cancel")}
           </Button>
           <Button disabled={!valid || create.isPending} onClick={() => create.mutate()}>
             {create.isPending ? "Creating…" : `Create ${noun}`}

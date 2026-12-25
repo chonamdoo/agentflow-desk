@@ -458,6 +458,10 @@ final class StateJourneyRealServerUITests: XCTestCase {
         app.open(qaDeepLink)
         XCTAssertTrue(app.wait(for: .runningForeground, timeout: 10))
 
+        let qaResult = app.navigationBars["QA 결과"]
+        XCTAssertTrue(qaResult.waitForExistence(timeout: 10))
+        qaResult.buttons.element(boundBy: 0).tap()
+
         app.openBotsFromHomeDrawer()
         XCTAssertTrue(app.staticTexts["EI-895-Sim-Bot"].firstMatch.waitForExistence(timeout: 12))
     }

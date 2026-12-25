@@ -158,6 +158,7 @@ fn fake_claude_script(log_dir: &Path) -> String {
     let dir = log_dir.display();
     format!(
         r#"#!/bin/sh
+afm=; case " $* " in *" exec "*" - ") afm=exec ;; " -p "*) afm=p; if [ "$#" -gt 1 ]; then case "$2" in --*) ;; *) afm= ;; esac; fi; for afa in "$@"; do case "$afa" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n "$afm" ]; then afi=$(/bin/cat); if [ -z "$afi" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ "$afm" = p ]; then shift; set -- -p "$afi" "$@"; else afn=$#; for afa in "$@"; do shift; afn=$((afn - 1)); [ "$afn" -eq 0 ] || set -- "$@" "$afa"; done; set -- "$@" "$afi"; fi; fi
 count_file="{dir}/count"
 n=0
 if [ -f "$count_file" ]; then
@@ -217,7 +218,7 @@ async fn bot_20_message_window_global_settings_and_cached_checkpoint_reuse_e2e()
         .request(
             Method::PATCH,
             "/api/settings",
-            Some(json!({ "compaction": { "autoCompactThresholdPercent": 50 } })),
+            Some(json!({ "compaction": { "autoCompactThresholdPercent": 50, "idleCompactEnabled": true } })),
         )
         .await;
     assert_eq!(st, StatusCode::OK);
@@ -276,6 +277,10 @@ async fn bot_20_message_window_global_settings_and_cached_checkpoint_reuse_e2e()
     assert_eq!(st, StatusCode::OK, "{reg_usage}");
     assert_eq!(reg_usage["contextUsage"]["compaction"]["owner"], "user");
     assert_eq!(
+        reg_usage["contextUsage"]["compaction"]["idle"]["source"],
+        "user_idle_setting"
+    );
+    assert_eq!(
         reg_usage["contextUsage"]["compaction"]["source"],
         "user_setting"
     );
@@ -297,6 +302,11 @@ async fn bot_20_message_window_global_settings_and_cached_checkpoint_reuse_e2e()
         .await;
     assert_eq!(st, StatusCode::OK, "{codex_usage}");
     assert_eq!(codex_usage["contextUsage"]["compaction"]["owner"], "desk");
+    assert!(
+        codex_usage["contextUsage"]["compaction"]
+            .get("idle")
+            .is_none()
+    );
     assert_eq!(
         codex_usage["contextUsage"]["compaction"]["source"],
         "desk_bot_window"
@@ -342,6 +352,7 @@ async fn bot_20_message_window_global_settings_and_cached_checkpoint_reuse_e2e()
     assert_eq!(st, StatusCode::OK, "{usage_at_11}");
     assert_eq!(usage_at_11["contextUsage"]["usedTokens"], 150_000);
     let c11 = &usage_at_11["contextUsage"]["compaction"];
+    assert!(c11.get("idle").is_none(), "{c11}");
     assert_eq!(c11["owner"], "desk");
     assert_eq!(c11["source"], "desk_bot_window");
     assert!(c11["inheritedFrom"].is_null());

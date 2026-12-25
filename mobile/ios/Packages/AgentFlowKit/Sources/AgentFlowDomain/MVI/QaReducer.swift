@@ -165,6 +165,7 @@ public struct QaState: Sendable, Equatable {
 
 public enum QaIntent: Sendable, Equatable {
     case updateScope(MobileScope?)
+    case resetForConnectionChange
     case setNodeOnline(Bool)
     case loadNodes
     case nodesLoaded(QaNodesSnapshot)
@@ -191,6 +192,7 @@ public enum QaIntent: Sendable, Equatable {
 public enum QaEffect: Sendable, Equatable {
     case restoreResumeAnchor
     case persistResumeAnchor(QaResumeAnchor)
+    case clearResumeAnchor
     case fetchQaNodes
     case fetchQaRequests(projectId: String?, afRun: String?)
     case fetchQaRequest(requestId: String)
@@ -212,6 +214,9 @@ public struct QaReducer: MviReducer {
         case .updateScope(let scope):
             next.sessionScope = scope
             return ReduceResult(state: next)
+
+        case .resetForConnectionChange:
+            return ReduceResult(state: QaState(sessionScope: next.sessionScope), effects: [.clearResumeAnchor])
 
         case .setNodeOnline(let online):
             next.nodeOnline = online

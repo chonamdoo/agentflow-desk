@@ -1,4 +1,7 @@
-use af_desk_db::{AfRunUsageRow, AfTaskUsageRow, DbError, TokenCountsSummary, UsageBucket};
+use af_desk_db::{
+    AfRunUsageRow, AfTaskUsageRow, DbError, DeskDb, TokenCountsSummary, UsageBucket,
+    UsageReportResponse,
+};
 use bytes::Bytes;
 use chrono::{Duration, FixedOffset, Utc};
 use http::StatusCode;
@@ -7,7 +10,10 @@ use http_body_util::Full;
 use hyper::Response;
 use serde_json::{Value, json};
 
+use super::registry::Registry;
+use crate::approved_recall::RecallProjectScope;
 use crate::artifact_security::with_sandboxed_artifact_headers;
+use crate::budget_alerts::{budget_periods_in, budget_storage_ids};
 use crate::routes_batch1::{Batch1Context, db_error_response, parse_query_map, run_db};
 use crate::routes_wave0::json_response_opts;
 
@@ -17,6 +23,7 @@ pub async fn handle(
     setup: &std::sync::Arc<crate::setup_status::SetupStatusCache>,
 ) -> Option<Response<Full<Bytes>>> {
     if path == "/usage/report" {
+        let scope = crate::mobile_project_guard::read_scope(&ctx.recall_scope);
         let q = parse_query_map(ctx.raw_query);
         let tz_offset = match parse_tz_offset_query(&q) {
             Ok(v) => v,
@@ -49,18 +56,25 @@ pub async fn handle(
             .filter(|s| !s.is_empty())
             .map(ToString::to_string);
         let res = run_db(ctx.db, move |db| {
-            db.usage_report_with_filters(
+            let projects = ScopedUsageProjects::resolve(db, &scope, project_id.as_deref())?;
+            let mut report = db.usage_report_with_filters(
                 &from,
                 &to,
                 tz_offset,
                 af_desk_db::read::UsageReportFilters {
-                    project_id: project_id.as_deref(),
+                    project_id: projects.requested.as_deref(),
+                    allowed_project_ids: projects.allowed.as_deref(),
                     provider: provider.as_deref(),
                     model: model.as_deref(),
                     role: role.as_deref(),
                     source: source.as_deref(),
                 },
-            )
+            )?;
+            projects.publish_report(&mut report);
+            if report.query.project_id.is_some() {
+                report.query.project_id = project_id;
+            }
+            Ok(report)
         })
         .await;
         return Some(match res {
@@ -103,6 +117,7 @@ pub async fn handle(
     }
 
     if path == "/usage/export.csv" {
+        let scope = crate::mobile_project_guard::read_scope(&ctx.recall_scope);
         let q = parse_query_map(ctx.raw_query);
         let tz_offset = match parse_tz_offset_query(&q) {
             Ok(v) => v,
@@ -117,7 +132,14 @@ pub async fn handle(
         let from_disp = from.clone();
         let to_disp = to.clone();
         let res = run_db(ctx.db, move |db| {
-            db.usage_csv_with_tz(&from, &to, project_id.as_deref(), tz_offset)
+            let projects = ScopedUsageProjects::resolve(db, &scope, project_id.as_deref())?;
+            db.usage_csv_for_projects(
+                &from,
+                &to,
+                projects.requested.as_deref(),
+                projects.allowed.as_deref(),
+                tz_offset,
+            )
         })
         .await;
         return Some(match res {
@@ -166,14 +188,31 @@ pub async fn handle(
             .filter(|s| !s.is_empty())
             .map(ToString::to_string);
         let sid = session_id.to_string();
+        let data_dir = ctx.data_dir.to_path_buf();
         let res = run_db(ctx.db, move |db| {
-            db.usage_session_in_range_for_conversation(
+            let mut summary = db.usage_session_in_range_for_conversation(
                 &sid,
                 conversation_id.as_deref(),
                 from.as_deref(),
                 to.as_deref(),
                 tz_offset,
-            )
+            )?;
+            if let Some(context) = summary.context_usage.as_mut() {
+                if crate::mcp_schema_compat::is_class_b_off() {
+                    context.compaction.idle = None;
+                }
+                if let Some(idle) = context.compaction.idle.as_mut() {
+                    af_desk_db::idle_compaction::defer_idle_summary_to_account_change(
+                        idle,
+                        || {
+                            crate::session_runner::next_message_reseeds_for_account_change(
+                                db, &data_dir, &sid,
+                            )
+                        },
+                    )?;
+                }
+            }
+            Ok(summary)
         })
         .await;
         return Some(match res {
@@ -186,8 +225,18 @@ pub async fn handle(
         if project_id.is_empty() || project_id.contains('/') {
             return None;
         }
+        let scope = crate::mobile_project_guard::read_scope(&ctx.recall_scope);
         let pid = project_id.to_string();
-        let res = run_db(ctx.db, move |db| db.usage_project(&pid)).await;
+        let res = run_db(ctx.db, move |db| {
+            let projects = ScopedUsageProjects::resolve(db, &scope, Some(&pid))?;
+            if let Some(ids) = projects.allowed {
+                return db.usage_project_with_ids(&pid, &ids);
+            }
+            let mut summary = db.usage_project(projects.requested.as_deref().unwrap_or(&pid))?;
+            summary.project_id = pid;
+            Ok(summary)
+        })
+        .await;
         return Some(match res {
             Ok(summary) => json_response_opts(StatusCode::OK, &summary, ctx.csp_host, ctx.skip_csp),
             Err(err) => db_error_response(err, ctx),
@@ -222,7 +271,7 @@ pub async fn handle(
                 .map(ToString::to_string);
             let data_dir_db = ctx.data_dir.to_owned();
             let res = run_db(ctx.db, move |db| {
-                let aliases = super::registry::Registry::aliases(db)?;
+                let aliases = Registry::aliases(db)?;
                 let storage_project_id = req_project_id.map(|mut id| {
                     aliases.storage_id(&mut id);
                     id
@@ -340,9 +389,26 @@ pub async fn handle(
             Ok(v) => v,
             Err(err) => return Some(db_error_response(err, ctx)),
         };
+        let scope = crate::mobile_project_guard::read_scope(&ctx.recall_scope);
+        let asked = q
+            .get("tzOffsetMinutes")
+            .is_some_and(|raw| !raw.trim().is_empty());
         let data_dir = ctx.data_dir.to_path_buf();
         let res = run_db(ctx.db, move |db| {
-            db.usage_budgets_with_tz(Some(&data_dir), tz_offset)
+            let storage_ids = budget_storage_ids(db, &data_dir)?;
+            let mut report = if asked {
+                db.usage_budgets_with_tz(Some(&data_dir), tz_offset, &storage_ids)?
+            } else {
+                let periods = budget_periods_in(&data_dir, Utc::now())?;
+                db.usage_budgets_in(Some(&data_dir), &periods, &storage_ids)?
+            };
+            if scope.is_restricted() {
+                let aliases = Registry::aliases(db)?;
+                report.budgets.retain(|entry| {
+                    scope.allows_or_projectless(entry["budget"]["projectId"].as_str(), &aliases)
+                });
+            }
+            Ok(report)
         })
         .await;
         return Some(match res {
@@ -352,8 +418,21 @@ pub async fn handle(
     }
 
     if path == "/usage/settings" {
+        let scope = crate::mobile_project_guard::read_scope(&ctx.recall_scope);
         let data_dir = ctx.data_dir.to_path_buf();
-        let res = run_db(ctx.db, move |db| Ok(db.usage_settings(Some(&data_dir)))).await;
+        let res = run_db(ctx.db, move |db| {
+            let mut usage = db.usage_settings(Some(&data_dir));
+            if scope.is_restricted() {
+                let aliases = Registry::aliases(db)?;
+                crate::mobile_project_scope::filter_settings_value(
+                    &aliases,
+                    &scope,
+                    &mut usage.settings,
+                );
+            }
+            Ok(usage)
+        })
+        .await;
         return Some(match res {
             Ok(settings) => {
                 json_response_opts(StatusCode::OK, &settings, ctx.csp_host, ctx.skip_csp)
@@ -377,10 +456,65 @@ pub(crate) struct UsageBreakdownParams {
     pub tz_offset: i32,
 }
 
+struct ScopedUsageProjects {
+    requested: Option<String>,
+    allowed: Option<Vec<String>>,
+    aliases: Registry,
+}
+
+impl ScopedUsageProjects {
+    fn resolve(
+        db: &DeskDb,
+        scope: &RecallProjectScope,
+        requested: Option<&str>,
+    ) -> Result<Self, DbError> {
+        let names_a_project = requested
+            .map(str::trim)
+            .is_some_and(|id| !id.is_empty() && id != "unassigned");
+        let aliases = if !names_a_project && !scope.is_restricted() {
+            Registry::aliases(db).unwrap_or_default()
+        } else {
+            Registry::aliases(db)?
+        };
+        if scope.is_restricted() {
+            return Ok(Self {
+                requested: None,
+                allowed: scope.allowed_ids(requested, &aliases),
+                aliases,
+            });
+        }
+        Ok(Self {
+            requested: requested.map(|id| {
+                let mut stored = id.to_string();
+                aliases.storage_id(&mut stored);
+                stored
+            }),
+            allowed: None,
+            aliases,
+        })
+    }
+
+    fn publish_report(&self, report: &mut UsageReportResponse) {
+        self.aliases
+            .public_ids(report.by_project.iter_mut().map(|bucket| &mut bucket.key));
+        if let Some(projects) = report.series.get_mut("project") {
+            self.aliases
+                .public_ids(projects.iter_mut().map(|series| &mut series.key));
+        }
+        self.aliases.public_ids(
+            report
+                .top_sessions
+                .iter_mut()
+                .filter_map(|session| session.project_id.as_mut()),
+        );
+    }
+}
+
 pub(crate) async fn handle_usage_breakdown(
     ctx: &Batch1Context<'_>,
     params: UsageBreakdownParams,
 ) -> Response<Full<Bytes>> {
+    let scope = crate::mobile_project_guard::read_scope(&ctx.recall_scope);
     let UsageBreakdownParams {
         group_by,
         from,
@@ -393,15 +527,18 @@ pub(crate) async fn handle_usage_breakdown(
         tz_offset,
     } = params;
     let res = run_db(ctx.db, move |db| {
+        let projects = ScopedUsageProjects::resolve(db, &scope, project_id.as_deref())?;
         let filters = af_desk_db::read::UsageReportFilters {
-            project_id: project_id.as_deref(),
+            project_id: projects.requested.as_deref(),
+            allowed_project_ids: projects.allowed.as_deref(),
             provider: provider.as_deref(),
             model: model.as_deref(),
             role: role.as_deref(),
             source: source.as_deref(),
         };
-        let report = db.usage_report_with_filters(&from, &to, tz_offset, filters.clone())?;
+        let mut report = db.usage_report_with_filters(&from, &to, tz_offset, filters.clone())?;
         let af = db.usage_af_run_breakdown_with_filters(&from, &to, tz_offset, filters)?;
+        projects.publish_report(&mut report);
         Ok((report, af))
     })
     .await;

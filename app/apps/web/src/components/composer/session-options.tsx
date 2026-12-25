@@ -9,6 +9,7 @@ import { useNavigate } from "@tanstack/react-router";
 import { toast } from "sonner";
 import { supportsReadOnly } from "@/components/thread/autonomy";
 import { useClient } from "@/lib/api";
+import { isReadOnlyChat, isReadOnlyRefusal, shownAutonomy } from "@/lib/fork-origin";
 import { t } from "@/lib/i18n";
 import { sessionRecordKey, snapshotKey, useEnabledProviders } from "@/lib/queries";
 import { NOT_A_REPO_ACTION_REASON, useHandoffBlocked } from "@/lib/session-actions";
@@ -78,8 +79,12 @@ export function SessionOptions({
   const providerInfo = providers.find((p) => p.id === session.provider);
   const liveAutonomy = providerInfo?.capabilities.liveAutonomy ?? false;
   const setHandoff = useUiStore((s) => s.setHandoff);
+  const pickerRequest = useUiStore((s) =>
+    s.accountPickerRequest?.sessionId === session.id ? s.accountPickerRequest.n : 0,
+  );
   const handoffBlocked = useHandoffBlocked(session);
   const role = session.role;
+  const autonomy = shownAutonomy(session);
   const roleChat = role === "orchestrator" || role === "pm";
   const scope = { id: `session-options-${session.id}` };
   const account = useMutation({
@@ -99,8 +104,10 @@ export function SessionOptions({
           .getQueryData<Snapshot>(snapshotKey)
           ?.sessions.find((x) => x.id === session.id) ??
         queryClient.getQueryData<Session>(sessionRecordKey(session.id));
-      if (current?.accountId === id) toast.success("이 세션의 계정을 변경했습니다.");
-      else toast.warning("다른 변경이 있습니다. 전송 전에 현재 계정을 확인해 주세요.");
+      if (current?.accountId === id) {
+        useUiStore.getState().setAccountBlocked(session.id, undefined);
+        toast.success("이 세션의 계정을 변경했습니다.");
+      } else toast.warning("다른 변경이 있습니다. 전송 전에 현재 계정을 확인해 주세요.");
     },
     onError: (e) => {
       toast.error("전송 전에 세션 계정을 다시 확인해 주세요.", { description: e.message });
@@ -117,7 +124,10 @@ export function SessionOptions({
         description: appliesFrom(patch, running, liveAutonomy),
       });
     },
-    onError: (e) => toast.error("Couldn't change the session", { description: e.message }),
+    onError: (e) =>
+      toast.error("Couldn't change the session", {
+        description: isReadOnlyRefusal(e) ? t("composer.readOnlyChat") : e.message,
+      }),
   });
   const save = (patch: UpdateSessionRequest) => update.mutate(patch);
 
@@ -126,10 +136,11 @@ export function SessionOptions({
       {session.role === "agent" && (
         <div className="message-settings">
           <AutonomyPicker
-            value={session.autonomy}
+            value={autonomy}
             readOnlySupported={supportsReadOnly(providerInfo)}
-            onChange={(autonomy) => {
-              if (autonomy !== session.autonomy) save({ autonomy });
+            lockedReason={isReadOnlyChat(session) ? t("composer.readOnlyChat") : undefined}
+            onChange={(next) => {
+              if (next !== autonomy) save({ autonomy: next });
             }}
           />
           {providerInfo && (
@@ -143,17 +154,15 @@ export function SessionOptions({
               onChange={(planMode) => save({ planMode })}
             />
           )}
-          {session.checks &&
-            session.checks.commands.length > 0 &&
-            session.autonomy !== "read_only" && (
-              <ChecksToggle
-                checks={session.checks.commands}
-                value={session.checks}
-                onChange={(next) =>
-                  save({ untilChecksPass: next.untilPass, checkRounds: next.maxRounds })
-                }
-              />
-            )}
+          {session.checks && session.checks.commands.length > 0 && autonomy !== "read_only" && (
+            <ChecksToggle
+              checks={session.checks.commands}
+              value={session.checks}
+              onChange={(next) =>
+                save({ untilChecksPass: next.untilPass, checkRounds: next.maxRounds })
+              }
+            />
+          )}
         </div>
       )}
       <ModelPicker
@@ -216,6 +225,7 @@ export function SessionOptions({
           },
         }}
         shortcut
+        openRequest={pickerRequest}
         onChange={(next) => {
           const patch: UpdateSessionRequest = {};
           if (next.model !== session.model) patch.model = next.model;

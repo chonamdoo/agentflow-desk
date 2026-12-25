@@ -5,7 +5,7 @@ Based on Anthropic's ["How the Claude Code team does code review"](https://claud
 ## 1. Hard 3-Round Convergence Cap (`MAX_REVIEW_ROUNDS = 3`)
 
 - Every review loop is capped at **3 total rounds**: 1 initial review + at most 2 re-reviews (`MAX_FACTORY_FIX_ATTEMPTS = 2`).
-- **Never run round 4+.**
+- **Never run round 4+.** The only exception is the single extra review in §11.
 - If **round 3** still has `BLOCKING` or `MAJOR` issues, **stop** requesting incremental patch loops. Instruct the author to **step back and reconsider the approach** and escalate to a human decision.
 
 ### Local reviewer execution budget
@@ -150,6 +150,18 @@ Every PR must satisfy [`docs/adr/0029-end-to-end-wiring-gates.md`](docs/adr/0029
   - Fill in every applicable section of [`.github/pull_request_template.md`](.github/pull_request_template.md) with exact executed commands and observed outputs (real-server journey test output, complementary UI/capability-gating proof, auxiliary unit/boundary checks, disable-to-fail mutation proof when introducing a gate/invariant, and local `sh tools/lint-diff.sh --staged` + `cargo run --locked --manifest-path server-rs/Cargo.toml -p af-arch-lint --bin af-arch-lint -- check --repo-root . --config .agent-flow/arch-rules.toml --base origin/main`).
   - Checks that could not run must be listed explicitly as unexecuted with reason (`NOT RUN (<reason>)` / `미실행(<사유>)`); unexecuted checks are never treated as passing.
   - Reviewers must raise a `BLOCKING` finding if a PR changing user-visible behavior submits only mocked-server unit tests or offline UI checks without a real-server + real-client journey test (or verified capability gating).
+- **No Over-Testing & Test Budget Gate (`ADR-0001`):**
+  - **Default path:** Feature PRs add 1–2 cases to an existing journey (`tests/journeys/`) or an existing domain integration suite rather than creating new unit tests or new top-level `server-rs/crates/af-desk-server/tests/*.rs` binaries.
+  - **Allowed new unit tests (require a one-line defect rationale in the PR description):**
+    1. Protecting one of the 7 domain invariants (idempotency, authorization, state transitions, scheduling/recovery, data preservation, concurrency, security).
+    2. Reproducing a real observed bug.
+    3. Verifying a pure algorithm, parser, or policy matrix `input -> output` contract.
+  - **Mandatory `BLOCKING` findings for low-value tests:** Reviewers must block any PR that adds:
+    - Generated token, CSS variable, or constant mirror assertions copied as literals.
+    - Mock/Fake echo tests that only re-assert configured stub return values.
+    - Source-file `include_str!` grep tests for rules that belong in `af-arch-lint` / `af-adr-lint`.
+    - Standalone per-issue test files (for example `g55`, `c14`, `ds6`) instead of adding cases to the owning feature or domain suite.
+    - Unretired temporary guard, mutation, or regression tests whose invariant has already been promoted to static types, linters, or property/model tests (`ADR-0002` §2.3).
 
 ## 9. Pre-Merge Regression Checklist (#1494)
 
@@ -188,3 +200,15 @@ This section applies only when the merge coordinator merges a PR by hand after t
 - Record each cleared finding on the PR as `MINOR` with the reason and the head SHA. When every such finding is cleared, that head may merge. A new head needs new reviews.
 - The three-round limit does not change.
 - Removal condition: measure again, then keep or delete this section, when either reviewer model or the review prompt changes.
+
+## 11. One Extra Review When Only Merge Order Changed an Approved PR
+
+This section applies only when the merge coordinator merges a PR by hand after the dual review in `AGENTS.md` item 9. It does not change `MAX_REVIEW_ROUNDS`, `tools/local-verification/verify.mjs`, signed readiness, or `docs/qa/factory-readiness.md`.
+
+- A PR may get one extra review when both reviewers approved its round 3 head and it changed afterwards only because other PRs merged first.
+- The change may contain only merge commits, lines that resolve a conflict, and lines that make the merged code compile. Any other change, including a fix found on the way, disqualifies the PR.
+- Compile the merged head and pass its required tests before the review starts.
+- The author lists every line written by hand after the approved head in the PR, with both SHAs. The approved head must be a first-parent ancestor of the new head, so a rebased or amended branch does not qualify. The merge coordinator, never the author, checks the list against `git log --first-parent --remerge-diff <approved>..<head>`, which shows every merge and every other commit in between.
+- Record the result on the PR as the extra review after round 3. Do not submit it to `af-review-gate`, whose `round` stays `1..=3`.
+- Each PR gets this review once. The §10 exception does not apply. If either reviewer requests changes, stop without fixing anything and escalate to a human decision.
+- Removal condition: delete this section when PRs no longer wait behind other PRs after round 3, or when a problem that this review approved reaches `main`.
