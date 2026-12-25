@@ -4988,3 +4988,90 @@ async fn gate_stale_lease_with_cancel_requested_reaps_the_child_and_acks_the_can
     );
     assert_eq!((run.recovered_after, run.requests_after_recovery), (0, 0));
 }
+
+#[cfg(unix)]
+mod verified_cli_process {
+    use super::*;
+    use af_qa_node::process_identity::{
+        RestartReapOutcome, VerifiedCliProcessIdentity, capture_verified_cli_process_identity,
+        probe_verified_cli_process_state,
+    };
+    use std::io::Read;
+
+    struct WaitChildReap(std::process::Child);
+
+    impl Drop for WaitChildReap {
+        fn drop(&mut self) {
+            drop(self.0.stdin.take());
+            if self.0.try_wait().ok().flatten().is_none() {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+    }
+
+    fn process_stat(pid: u32) -> String {
+        let output = StdCommand::new("/bin/ps")
+            .args(["-o", "stat=", "-p", &pid.to_string()])
+            .output()
+            .expect("run ps");
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    }
+
+    fn spawn_wait_child() -> (WaitChildReap, VerifiedCliProcessIdentity) {
+        let mut child = WaitChildReap(
+            StdCommand::new("/bin/sh")
+                .args(["-c", "printf r; IFS= read -r _"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .process_group(0)
+                .spawn()
+                .expect("spawn child"),
+        );
+        let mut ready = [0u8; 1];
+        child
+            .0
+            .stdout
+            .as_mut()
+            .expect("stdout")
+            .read_exact(&mut ready)
+            .expect("read ready");
+        let pid = child.0.id();
+        let ident =
+            capture_verified_cli_process_identity(pid).expect("capture child process identity");
+        assert!(
+            ident.start_time.is_some(),
+            "live child must capture start_time"
+        );
+        assert!(ident.boot_id.is_some(), "live child must capture boot_id");
+        (child, ident)
+    }
+
+    #[test]
+    fn probe_verified_cli_distinguishes_unreaped_zombie_from_live_child() {
+        let (mut zombie, zombie_ident) = spawn_wait_child();
+        let (_live, live_ident) = spawn_wait_child();
+
+        drop(zombie.0.stdin.take());
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let mut saw_zombie = false;
+        while std::time::Instant::now() < deadline {
+            if process_stat(zombie_ident.pid).starts_with('Z') {
+                saw_zombie = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(saw_zombie, "child must become zombie before wait");
+        assert_eq!(
+            probe_verified_cli_process_state(&zombie_ident),
+            RestartReapOutcome::AlreadyGone
+        );
+        assert_eq!(
+            probe_verified_cli_process_state(&live_ident),
+            RestartReapOutcome::UnprovableAlive
+        );
+        let _ = zombie.0.wait();
+    }
+}
