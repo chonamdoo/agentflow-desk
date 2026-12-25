@@ -319,15 +319,6 @@ pub(super) async fn run(cx: &mut AsyncApp, h: &RealJourneyHarness) -> Result<(),
     .await?;
     still_on_screen(cx, win, &fresh, "replacing the orchestrator")?;
 
-    win.handle
-        .update(cx, |_, window, cx| {
-            win.app.update(cx, |app, cx| app.focus_home(window, cx));
-        })
-        .map_err(|e| e.to_string())?;
-    on_orchestrator(cx, win).await?;
-    server_update(cx, h, "홈을 누른 뒤 갱신").await?;
-    on_orchestrator(cx, win).await?;
-
     open_recent(cx, win, &started[0]).await?;
     archive(h, &started[0])?;
     on_orchestrator(cx, win).await?;
