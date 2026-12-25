@@ -407,6 +407,13 @@ impl AfCliCapabilityProbe {
                     isolation_active,
                 )
                 .await;
+            *self
+                .last_primary_key
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(CacheKey {
+                executable_path: exe_path,
+                state_root,
+            });
         } else {
             let _ = self
                 .probe_or_cached(data_dir, data_dir, isolation_active)
@@ -1283,6 +1290,41 @@ mod tests {
             timed_out: false,
             truncated: false,
         }
+    }
+
+    #[tokio::test]
+    async fn refresh_answers_for_the_installed_core_after_another_project_was_probed() {
+        let dir = temp_dir("refresh-installed");
+        let _exe = write_locked_fake_af(&dir, "#!/bin/sh\necho ok\n");
+        let other = temp_dir("refresh-other-project");
+        let other_exe = write_locked_fake_af(&other, "#!/bin/sh\necho ok\n");
+        let runner = Arc::new(FakeRunner {
+            calls: Arc::new(AtomicUsize::new(0)),
+            caps_calls: Arc::new(AtomicUsize::new(0)),
+            caps_delay: Duration::ZERO,
+            handler: Arc::new(|args| match args {
+                ["--version"] => ok_out("af 2.9.0\n"),
+                _ => ok_out(""),
+            }),
+        });
+        let probe = AfCliCapabilityProbe::with_runner(Some(dir.clone()), runner);
+        let current = || {
+            probe
+                .cached_capabilities()
+                .expect("cached capabilities")
+                .executable_path
+        };
+
+        probe.refresh().await;
+        let installed = current();
+        probe
+            .probe_or_cached_with_launch(&other, &other, &other_exe, None, false)
+            .await;
+        assert_ne!(current(), installed);
+        probe.refresh().await;
+        assert_eq!(current(), installed);
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&other);
     }
 
     #[tokio::test]

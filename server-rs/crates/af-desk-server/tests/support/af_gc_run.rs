@@ -1,11 +1,14 @@
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use af_desk_db::rusqlite::{Connection, params};
 use af_desk_db::{DeskDb, UsageInitiatorKind};
+use af_desk_server::git_env::git_std_command;
+use futures_util::StreamExt;
 use hyper::{Method, StatusCode};
 use serde_json::{Value, json};
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
 use super::{ChildGuard, http_req, spawn_test_server_with_env, unique_temp_dir, write_fake_gh};
 
@@ -15,6 +18,30 @@ const REMOTE: &str = "https://github.com/acme/demo.git";
 const HELP_WITH_RUN: &str =
     "usage: af status --board | af gc [--apply] | af gc --run <uuidv7> | af doctor";
 const HELP_WITHOUT_RUN: &str = "usage: af status --board | af gc [--apply] | af doctor";
+
+type Terminal =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = git_std_command()
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+        .args([
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+        ])
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .expect("run git");
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
 
 struct Rig {
     root: PathBuf,
@@ -28,7 +55,10 @@ impl Rig {
     fn start(label: &str, help: &str) -> Self {
         let root = unique_temp_dir(label);
         let project = root.join("repo");
-        fs::create_dir_all(project.join(".git/agent-flow/kit")).expect("project");
+        fs::create_dir_all(&project).expect("project");
+        git(&project, &["init", "-q", "-b", "main"]);
+        git(&project, &["commit", "-q", "--allow-empty", "-m", "start"]);
+        fs::create_dir_all(project.join(".git/agent-flow/kit")).expect("kit folder");
         let home = root.display();
         let fake_af = write_fake_gh(
             &root,
@@ -150,8 +180,41 @@ fi
 
     fn folder(&self, name: &str) -> String {
         let path = self.root.join("worktrees").join(name);
-        fs::create_dir_all(&path).expect("folder");
-        path.to_str().expect("utf8").to_string()
+        let text = path.to_str().expect("utf8").to_string();
+        if !path.exists() {
+            git(&self.project, &["worktree", "add", "-q", "-b", name, &text]);
+        }
+        text
+    }
+
+    async fn terminal_in(&self, folder: &str) -> Terminal {
+        let cwd: String = url::form_urlencoded::byte_serialize(folder.as_bytes()).collect();
+        let mut request = format!(
+            "ws://127.0.0.1:{}/ws/pty?cols=80&rows=24&command=cat&cwd={cwd}",
+            self.port
+        )
+        .into_client_request()
+        .expect("terminal request");
+        request.headers_mut().insert(
+            "authorization",
+            format!("Bearer {TOKEN}").parse().expect("header"),
+        );
+        let (mut socket, _) = tokio_tungstenite::connect_async(request)
+            .await
+            .expect("connect terminal");
+        loop {
+            let message = tokio::time::timeout(Duration::from_secs(30), socket.next())
+                .await
+                .expect("terminal answer")
+                .expect("terminal stream")
+                .expect("terminal frame");
+            if message
+                .to_text()
+                .is_ok_and(|text| text.starts_with('\u{0000}') && text.contains("\"opened\""))
+            {
+                return socket;
+            }
+        }
     }
 
     fn pull_request_state(&self, state: &str) {
@@ -203,6 +266,7 @@ fi
     }
 
     fn session_in(&self, folder: &str) -> String {
+        self.folder(folder);
         let holder = self.root.join("holder");
         let cwd = self.root.join("worktrees").join(folder).join("app");
         fs::create_dir_all(&holder).expect("holder");
@@ -428,6 +492,20 @@ async fn gc_run_keeps_a_folder_that_a_session_or_another_run_uses_under_any_name
         "worktree_active_session",
     )
     .await;
+    let alias = rig.root.join("alias");
+    std::os::unix::fs::symlink(&shared, &alias).expect("alias");
+    rig.raw_db()
+        .execute(
+            "UPDATE sessions SET cwd = ?1 WHERE id = ?2",
+            params![alias.join("gone").to_str().expect("utf8"), session],
+        )
+        .expect("point the session through the alias");
+    rig.refused(
+        "session in a missing folder behind a link",
+        conflict,
+        "worktree_active_session",
+    )
+    .await;
     rig.raw_db()
         .execute(
             "UPDATE sessions SET archived_at = '2026-12-02T00:00:00Z' WHERE id = ?1",
@@ -500,6 +578,18 @@ async fn gc_run_reads_the_shared_git_folder_of_a_linked_worktree_project() {
     let admin = common.join("worktrees/repo");
     fs::create_dir_all(&admin).expect("admin folder");
     fs::write(admin.join("commondir"), "../..\n").expect("commondir");
+    fs::write(admin.join("HEAD"), "ref: refs/heads/main\n").expect("admin head");
+    fs::write(
+        PathBuf::from(rig.folder(&format!("int-{RUN}"))).join(".git"),
+        format!(
+            "gitdir: {}\n",
+            common
+                .join("worktrees")
+                .join(format!("int-{RUN}"))
+                .display()
+        ),
+    )
+    .expect("point the run folder at the moved git folder");
     fs::write(
         rig.project.join(".git"),
         format!("gitdir: {}\n", admin.display()),
@@ -608,4 +698,121 @@ async fn gc_run_calls_the_core_once_for_an_ended_run_and_passes_its_answer_on() 
         "{body}"
     );
     assert_eq!(rig.removals().len(), 2);
+}
+
+#[tokio::test]
+async fn gc_run_keeps_a_folder_with_an_open_terminal() {
+    let rig = Rig::start("gc-terminal", HELP_WITH_RUN);
+    rig.wait_until_the_core_is_probed().await;
+    let _terminal = rig.terminal_in(&rig.folder(&format!("int-{RUN}"))).await;
+    rig.refused(
+        "open terminal",
+        StatusCode::CONFLICT,
+        "worktree_active_session",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn gc_run_keeps_a_folder_whose_checked_out_branch_has_an_open_pull_request() {
+    let rig = Rig::start("gc-head", HELP_WITH_RUN);
+    rig.wait_until_the_core_is_probed().await;
+    let folder = PathBuf::from(rig.folder(&format!("int-{RUN}")));
+    git(&folder, &["switch", "-q", "-c", "feat/handoff"]);
+    rig.put("open-pr", "feat/handoff");
+    rig.refused(
+        "open PR of the checked out branch",
+        StatusCode::CONFLICT,
+        "pull_request_open",
+    )
+    .await;
+    let extra = rig.project.join(".git/extra");
+    fs::write(&extra, format!("[Remote \"other\"]\n\tURL = {REMOTE}\n")).expect("extra");
+    rig.remote(None);
+    let config = rig.project.join(".git/config");
+    let mut included = fs::read_to_string(&config).expect("config");
+    included.push_str("[include]\n\tpath = extra\n");
+    fs::write(&config, included).expect("include the remote");
+    rig.refused(
+        "open PR on a remote from an included file",
+        StatusCode::CONFLICT,
+        "pull_request_open",
+    )
+    .await;
+    rig.drop_file("open-pr");
+    git(&folder, &["switch", "-q", "--detach"]);
+    let (status, body) = rig.remove(RUN).await;
+    assert_eq!(status, StatusCode::OK, "detached: {body}");
+    fs::remove_dir_all(&folder).expect("remove the folder");
+    let (status, body) = rig.remove(RUN).await;
+    assert_eq!(status, StatusCode::OK, "missing folder: {body}");
+}
+
+#[tokio::test]
+async fn gc_run_keeps_a_folder_whose_branch_cannot_be_asked_about() {
+    let rig = Rig::start("gc-unreadable-head", HELP_WITH_RUN);
+    rig.wait_until_the_core_is_probed().await;
+    let folder = PathBuf::from(rig.folder(&format!("int-{RUN}")));
+    git(&folder, &["update-ref", "refs/heads/-x", "HEAD"]);
+    git(&folder, &["symbolic-ref", "HEAD", "refs/heads/-x"]);
+    rig.refused(
+        "branch that gh would read as an option",
+        StatusCode::CONFLICT,
+        "cleanup_unverified",
+    )
+    .await;
+    assert!(
+        !rig.lines("gh-calls")
+            .iter()
+            .any(|line| line.contains("--head -x")),
+        "{:?}",
+        rig.lines("gh-calls")
+    );
+    fs::write(folder.join(".git"), "gitdir: /nonexistent\n").expect("break the git file");
+    rig.refused(
+        "folder that git cannot read",
+        StatusCode::CONFLICT,
+        "cleanup_unverified",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn gc_run_keeps_a_folder_for_the_open_pull_request_of_a_run_that_shares_it() {
+    let rig = Rig::start("gc-shared-pr", HELP_WITH_RUN);
+    rig.wait_until_the_core_is_probed().await;
+    let other = "019a1b2c-3d4e-7f80-9123-0123456789ab";
+    let shared = rig.folder("feat-login");
+    rig.board_rows(
+        json!([
+            run_row(RUN, "done", Some(&shared)),
+            run_row(other, "done", Some(&shared))
+        ]),
+        json!([]),
+    );
+    for branch in [format!("af/{other}"), format!("int-{other}")] {
+        rig.put("open-pr", &branch);
+        rig.refused(&branch, StatusCode::CONFLICT, "pull_request_open")
+            .await;
+    }
+}
+
+#[tokio::test]
+async fn gc_run_keeps_a_folder_with_commits_that_only_its_head_history_holds() {
+    let rig = Rig::start("gc-history", HELP_WITH_RUN);
+    rig.wait_until_the_core_is_probed().await;
+    let folder = PathBuf::from(rig.folder(&format!("int-{RUN}")));
+    git(&folder, &["switch", "-q", "--detach"]);
+    git(&folder, &["commit", "-q", "--allow-empty", "-m", "aside"]);
+    let aside = git(&folder, &["rev-parse", "HEAD"]);
+    git(&folder, &["switch", "-q", &format!("int-{RUN}")]);
+    rig.refused(
+        "commit only in the HEAD history",
+        StatusCode::CONFLICT,
+        "cleanup_unverified",
+    )
+    .await;
+    git(&folder, &["branch", "kept", &aside]);
+    let (status, body) = rig.remove(RUN).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
 }

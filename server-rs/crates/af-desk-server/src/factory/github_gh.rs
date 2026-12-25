@@ -649,9 +649,10 @@ impl GhCli {
         repo: &RepoRef,
         branch: &str,
     ) -> Result<Option<u64>, PortError> {
+        let branch = validate_safe_cli_value(branch, "branch")?;
         let slug = repo.slug();
         let args = [
-            "pr", "list", "--repo", &slug, "--state", "open", "--head", branch, "--limit", "1",
+            "pr", "list", "--repo", &slug, "--state", "open", "--head", &branch, "--limit", "1",
             "--json", "number",
         ];
         let raw = self.run_gh_json(&args, "gh pr list").await?;

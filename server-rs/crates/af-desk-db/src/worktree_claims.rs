@@ -887,7 +887,7 @@ impl DeskDb {
     ) -> Result<bool, DbError> {
         let name = format!("int-{run}");
         let folder = Path::new(folder);
-        let real_folder = fs::canonicalize(folder).ok();
+        let real_folder = resolve_existing_prefix_canonical(folder);
         let named = |path: &Path| {
             path.components()
                 .any(|part| part.as_os_str() == name.as_str())
@@ -905,7 +905,9 @@ impl DeskDb {
             while let Some(row) = rows.next()? {
                 for path in paths_in_use(row.get(0)?, row.get(1)?, row.get(2)?) {
                     let path = Path::new(path.trim());
-                    if named(path) || fs::canonicalize(path).is_ok_and(|real| named(&real)) {
+                    if named(path)
+                        || resolve_existing_prefix_canonical(path).is_some_and(|real| named(&real))
+                    {
                         return Ok(true);
                     }
                 }

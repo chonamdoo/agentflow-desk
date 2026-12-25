@@ -23,6 +23,7 @@ use crate::factory::ports::{
 use crate::routes_batch1::run_db;
 use crate::routes_batch2::Batch2Context;
 use crate::routes_wave0::json_error_opts;
+use crate::worktree_retirement::{git_stdout, has_history_only_commits};
 
 pub(crate) const GC_RUN_KIT_CAPABILITY: &str = "afdesk/11";
 
@@ -100,7 +101,7 @@ pub(super) async fn handle(ctx: &Batch2Context<'_>, body: &Value) -> Response<Fu
             ctx.skip_csp,
         );
     }
-    if let Err(refusal) = check(ctx, &root, &git_dir, run).await {
+    if let Err(refusal) = check(ctx, &root, run).await {
         return refuse(refusal, ctx.csp_host, ctx.skip_csp);
     }
     let argv = ["gc", "--run", run].map(str::to_string);
@@ -177,12 +178,7 @@ fn common_git_dir(root: &Path) -> std::io::Result<PathBuf> {
     }
 }
 
-async fn check(
-    ctx: &Batch2Context<'_>,
-    root: &Path,
-    git_dir: &Path,
-    run: &str,
-) -> Result<(), Refusal> {
+async fn check(ctx: &Batch2Context<'_>, root: &Path, run: &str) -> Result<(), Refusal> {
     let (board, folders) = read_board(ctx, root).await?;
     let Some(entry) = board.find_run(Some(&RunId::new(run)), None, None) else {
         return Err(Refusal {
@@ -225,9 +221,37 @@ async fn check(
         .map(|(other, _)| other)
         .chain([run.to_string()])
         .collect();
+    let branch = inspect_folder(&folder).await?;
+    match blocking_pull_request(root, &board, &users, branch.as_deref()).await {
+        Ok(None) => {}
+        Ok(Some(Block::Open(number))) => {
+            return Err(conflict(
+                "pull_request_open",
+                format!("열린 PR #{number} 이 있어 워크트리를 지우지 않았습니다."),
+            ));
+        }
+        Ok(Some(Block::ClosedUnsaved(number))) => {
+            return Err(conflict(
+                "cleanup_unverified",
+                format!(
+                    "병합 없이 닫힌 PR #{number} 의 커밋을 원격 브랜치에서 확인하지 못해 워크트리를 지우지 않았습니다."
+                ),
+            ));
+        }
+        Err(err) => return Err(unknown("열린 PR이 있는지", err)),
+    }
+    refuse_if_in_use(ctx, run, folder).await
+}
+
+async fn refuse_if_in_use(
+    ctx: &Batch2Context<'_>,
+    run: &str,
+    folder: String,
+) -> Result<(), Refusal> {
     let target = run.to_string();
+    let workspace = folder.clone();
     if run_db(ctx.db, move |db| {
-        db.has_open_session_in_run_workspace(&target, &folder)
+        db.has_open_session_in_run_workspace(&target, &workspace)
     })
     .await
     .map_err(|err| unknown("이 폴더를 쓰는 세션이 있는지", err))?
@@ -237,20 +261,62 @@ async fn check(
             "이 폴더를 쓰는 세션이 있어 지우지 않았습니다. 세션을 보관한 뒤 다시 시도해 주세요.",
         ));
     }
-    match blocking_pull_request(git_dir, &board, run, &users).await {
-        Ok(None) => Ok(()),
-        Ok(Some(Block::Open(number))) => Err(conflict(
-            "pull_request_open",
-            format!("열린 PR #{number} 이 있어 워크트리를 지우지 않았습니다."),
+    let live_terminal = ctx.server_state.as_deref().map(|state| {
+        state
+            .batch4_state
+            .pty_sessions
+            .has_live_terminal_under(Path::new(&folder))
+    });
+    match live_terminal {
+        Some(false) => Ok(()),
+        Some(true) => Err(conflict(
+            "worktree_active_session",
+            "이 폴더에 열린 터미널이 있어 지우지 않았습니다. 터미널을 닫은 뒤 다시 시도해 주세요.",
         )),
-        Ok(Some(Block::ClosedUnsaved(number))) => Err(conflict(
-            "cleanup_unverified",
-            format!(
-                "병합 없이 닫힌 PR #{number} 의 커밋을 원격 브랜치에서 확인하지 못해 워크트리를 지우지 않았습니다."
-            ),
+        None => Err(unknown(
+            "이 폴더에 열린 터미널이 있는지",
+            "서버 상태가 없습니다",
         )),
-        Err(err) => Err(unknown("열린 PR이 있는지", err)),
     }
+}
+
+async fn git_text(dir: &Path, args: &[&str]) -> Option<String> {
+    let raw = git_stdout(dir, args).await.ok().flatten()?;
+    String::from_utf8(raw).ok()
+}
+
+async fn inspect_folder(folder: &str) -> Result<Option<String>, Refusal> {
+    let path = Path::new(folder);
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(unknown("지울 폴더를", err)),
+    }
+    let unreadable = || {
+        unknown(
+            "체크아웃한 브랜치를",
+            "git이 이 폴더를 작업 폴더로 읽지 못했습니다",
+        )
+    };
+    let top = git_text(path, &["rev-parse", "--show-toplevel"])
+        .await
+        .ok_or_else(unreadable)?;
+    if std::fs::canonicalize(top.trim_end_matches('\n')).ok() != std::fs::canonicalize(path).ok() {
+        return Err(unreadable());
+    }
+    let history_only = has_history_only_commits(path)
+        .await
+        .ok_or_else(|| unknown("이 폴더의 HEAD 기록을", "git이 기록을 읽지 못했습니다"))?;
+    if history_only {
+        return Err(conflict(
+            "cleanup_unverified",
+            "이 폴더의 HEAD 기록에만 남은 커밋이 있어 워크트리를 지우지 않았습니다.",
+        ));
+    }
+    let branch = git_text(path, &["branch", "--show-current"])
+        .await
+        .ok_or_else(unreadable)?;
+    Ok(Some(branch.trim().to_string()).filter(|branch| !branch.is_empty()))
 }
 
 async fn read_board(
@@ -301,12 +367,12 @@ enum Block {
 }
 
 async fn blocking_pull_request(
-    git_dir: &Path,
+    root: &Path,
     board: &BoardSnapshot,
-    run: &str,
     users: &BTreeSet<String>,
+    checked_out: Option<&str>,
 ) -> Result<Option<Block>, PortError> {
-    let remotes = github_remotes(git_dir)?;
+    let remotes = github_remotes(root).await?;
     let gh = GhCli::new();
     for pr in board
         .prs
@@ -327,9 +393,14 @@ async fn blocking_pull_request(
             PrState::Closed | PrState::Merged => {}
         }
     }
+    let branches: BTreeSet<String> = users
+        .iter()
+        .flat_map(|user| [format!("af/{user}"), format!("int-{user}")])
+        .chain(checked_out.map(str::to_string))
+        .collect();
     for repo in &remotes {
-        for branch in [format!("af/{run}"), format!("int-{run}")] {
-            if let Some(number) = gh.open_pr_from_branch(repo, &branch).await? {
+        for branch in &branches {
+            if let Some(number) = gh.open_pr_from_branch(repo, branch).await? {
                 return Ok(Some(Block::Open(number)));
             }
         }
@@ -337,24 +408,32 @@ async fn blocking_pull_request(
     Ok(None)
 }
 
-fn github_remotes(git_dir: &Path) -> Result<Vec<RepoRef>, PortError> {
-    let config = std::fs::read_to_string(git_dir.join("config"))
-        .map_err(|err| PortError::Io(format!(".git/config: {err}")))?;
+async fn github_remotes(root: &Path) -> Result<Vec<RepoRef>, PortError> {
+    let unreadable = || PortError::Io("git이 원격 저장소 설정을 읽지 못했습니다".to_string());
+    let config = git_text(root, &["config", "--null", "--list"])
+        .await
+        .ok_or_else(unreadable)?;
+    let names: BTreeSet<&str> = config
+        .split('\0')
+        .filter_map(|entry| {
+            let key = entry.split('\n').next()?.strip_prefix("remote.")?;
+            key.strip_suffix(".url")
+                .or_else(|| key.strip_suffix(".pushurl"))
+        })
+        .collect();
     let mut urls = BTreeSet::new();
-    let mut in_remote = false;
-    for line in config.lines().map(str::trim) {
-        if line.starts_with('[') {
-            in_remote = line.starts_with("[remote \"");
-        } else if in_remote
-            && let Some((key, value)) = line.split_once('=')
-            && matches!(key.trim().to_ascii_lowercase().as_str(), "url" | "pushurl")
-        {
-            urls.insert(value.trim());
+    for name in names {
+        for args in [
+            &["remote", "get-url", "--all", "--", name][..],
+            &["remote", "get-url", "--push", "--all", "--", name][..],
+        ] {
+            let listed = git_text(root, args).await.ok_or_else(unreadable)?;
+            urls.extend(listed.lines().map(str::to_string));
         }
     }
-    urls.into_iter()
+    urls.iter()
         .map(|url| {
-            parse_github_remote_url(url).ok_or_else(|| {
+            parse_github_remote_url(url.trim()).ok_or_else(|| {
                 PortError::InvalidInput("원격 저장소가 GitHub가 아닙니다".to_string())
             })
         })
