@@ -30,9 +30,11 @@ use super::start_model::{
     StartModelArgs, codex_managed_start_refusal, is_valid_managed_worker_model_name,
     requested_start_model, select_start_model,
 };
+use super::worker_autonomy::capped_worker_preset;
 use crate::capability::FeatureSupport;
 use crate::features::read_api::registry::Registry;
 use crate::mobile_project_scope::ForeignOwners;
+use crate::policy_shadow::TurnProvenance;
 use crate::providers::SupportedProvider;
 use crate::publish_credential::{
     PublishCredentialHandle, strip_publish_credential_env_with_isolation,
@@ -579,7 +581,12 @@ pub async fn handle(
             let project_arg = body.get("project").and_then(Value::as_str).unwrap_or("");
             let project_autonomy =
                 resolve_project_autonomy_for_af_start(ctx.db, project_arg, &cwd).await;
-            let preset = WorkerAutonomyPreset::from_project_autonomy(project_autonomy.as_deref());
+            let preset = capped_worker_preset(
+                ctx.data_dir,
+                WorkerAutonomyPreset::from_project_autonomy(project_autonomy.as_deref()),
+                TurnProvenance::for_actor(ctx.actor).attended,
+            )
+            .await;
             let provider = start_provider_from_argv(&argv);
             argv = with_exec_args(argv, preset.exec_args(provider));
             let pin = worker_pin_from_start_body(&body, &argv);
