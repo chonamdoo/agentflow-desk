@@ -258,13 +258,6 @@ pub fn score_fixture_dir(dir: &Path) -> Result<EvalScoreReport, String> {
     })
 }
 
-pub fn validate_live_run_args(
-    args: &[String],
-    ci_env: Option<&str>,
-) -> Result<LiveRunArgs, String> {
-    validate_live_run_args_with_gha(args, ci_env, None)
-}
-
 pub fn validate_live_run_args_with_gha(
     args: &[String],
     ci_env: Option<&str>,

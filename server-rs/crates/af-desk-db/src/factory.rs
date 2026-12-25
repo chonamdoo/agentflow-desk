@@ -330,11 +330,6 @@ pub fn normalize_factory_autonomy_mode(raw: &str) -> Option<&'static str> {
     }
 }
 
-/// Returns `true` when `raw` matches one of the four Dark Factory project autonomy modes.
-pub fn is_factory_autonomy_mode(raw: &str) -> bool {
-    normalize_factory_autonomy_mode(raw).is_some()
-}
-
 fn is_closed_unmerged_pr_entry(entry: &Value) -> bool {
     let Some(obj) = entry.as_object() else {
         return false;

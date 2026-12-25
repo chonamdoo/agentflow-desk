@@ -104,10 +104,6 @@ impl WorktreeRemovalOutcome {
         Self::new("failed", None, Some(message.into()))
     }
 
-    pub fn failed_with_reason(reason: &'static str, message: impl Into<String>) -> Self {
-        Self::new("failed", Some(reason), Some(message.into()))
-    }
-
     pub fn skipped_with_reason(reason: &'static str, message: impl Into<String>) -> Self {
         Self::new("skipped_external", Some(reason), Some(message.into()))
     }

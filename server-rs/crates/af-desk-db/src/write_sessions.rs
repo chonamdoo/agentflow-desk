@@ -29,8 +29,6 @@ use crate::worktree_claims::{
 use crate::write::{append_event_on_conn, new_uuid, now_iso, with_write_tx};
 use crate::write_usage::UsageInitiatorKind;
 
-type StaleWorktreeRow = (String, Option<String>, String, String, Option<String>);
-
 const MAX_RECORDED_PROVIDER_TURN_IDS: usize = 256;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -572,27 +570,6 @@ fn worktree_path_matches_with_symlink_aliases(
         return false;
     }
     std::fs::canonicalize(candidate_path).is_ok_and(|cc| cc == canon_target)
-}
-
-fn worktree_path_matches_precomputed(
-    candidate: &str,
-    norm_target: &str,
-    target_canon: Option<&std::path::Path>,
-    target_basename: Option<&std::ffi::OsStr>,
-) -> bool {
-    let Some(kc) = normalize_worktree_path_key(candidate) else {
-        return false;
-    };
-    if kc == norm_target {
-        return true;
-    }
-    let Some(canon_target) = target_canon else {
-        return false;
-    };
-    if target_basename.is_some() && std::path::Path::new(&kc).file_name() != target_basename {
-        return false;
-    }
-    std::fs::canonicalize(&kc).is_ok_and(|cc| cc == canon_target)
 }
 
 fn normalize_lexical_path(raw: &str) -> Option<PathBuf> {
@@ -2578,29 +2555,6 @@ fn create_session_on_conn_with_git_refs(
     Ok((created, seq))
 }
 
-pub(crate) const COMPAT_STALE_WORKTREES_SQL: &str = "SELECT s.id, s.project_id, s.worktree_path, s.updated_at, s.pr \
-     FROM sessions AS s \
-     WHERE s.worktree_origin = 'desk_created' \
-       AND s.archived_at IS NOT NULL \
-       AND s.deleted_at IS NULL \
-       AND s.worktree_removed_at IS NULL \
-       AND s.worktree_retire_state = 'idle' \
-       AND s.project_id IS NOT NULL \
-       AND TRIM(COALESCE(s.project_id, '')) <> '' \
-       AND TRIM(COALESCE(s.worktree_path, '')) <> '' \
-       AND TRIM(COALESCE(s.af_run, '')) = '' \
-       AND s.id NOT GLOB 'af:*' \
-       AND s.updated_at <= ?1 \
-       AND LOWER(s.status) NOT IN ('running', 'queued', 'starting', 'waiting') \
-       AND NOT EXISTS ( \
-           SELECT 1 FROM turns AS t \
-           WHERE t.session_id = s.id \
-             AND LOWER(t.status) IN ('running', 'queued', 'starting', 'waiting') \
-       ) \
-       AND (?2 IS NULL OR (s.updated_at, s.id) > (?2, ?3)) \
-     ORDER BY s.updated_at ASC, s.id ASC \
-     LIMIT 200";
-
 pub(crate) fn has_open_pull_request(raw: Option<&str>) -> bool {
     raw.and_then(|raw| serde_json::from_str::<Value>(raw).ok())
         .is_some_and(|pr| {
@@ -3218,62 +3172,6 @@ impl DeskDb {
         Ok((self.get_session(id)?, seq))
     }
 
-    /// Lists non-removed session worktrees inactive since `cutoff_iso` without open pull requests.
-    pub fn list_stale_inactive_session_worktrees(
-        &self,
-        cutoff_iso: &str,
-    ) -> Result<Vec<(String, Option<String>, String)>, DbError> {
-        const PAGE_SIZE: usize = 200;
-        self.with_conn(|conn| {
-            let mut stmt = conn.prepare(COMPAT_STALE_WORKTREES_SQL)?;
-            let mut candidates = Vec::new();
-            let mut last_updated: Option<String> = None;
-            let mut last_id: Option<String> = None;
-            while candidates.len() < PAGE_SIZE {
-                let page: Vec<StaleWorktreeRow> = stmt
-                    .query_map(
-                        params![cutoff_iso, last_updated.as_deref(), last_id.as_deref()],
-                        |r| {
-                            Ok((
-                                r.get::<_, String>(0)?,
-                                r.get::<_, Option<String>>(1)?,
-                                r.get::<_, String>(2)?,
-                                r.get::<_, String>(3)?,
-                                r.get::<_, Option<String>>(4)?,
-                            ))
-                        },
-                    )?
-                    .collect::<Result<Vec<_>, _>>()?;
-                let fetched = page.len();
-                let Some((_, _, _, page_last_updated, page_last_id)) = page.last().map(|r| {
-                    (
-                        r.0.clone(),
-                        r.1.clone(),
-                        r.2.clone(),
-                        r.3.clone(),
-                        r.0.clone(),
-                    )
-                }) else {
-                    break;
-                };
-                for (id, project_id, wt_path, _updated_at, pr_raw) in page {
-                    if !has_open_pull_request(pr_raw.as_deref()) {
-                        candidates.push((id, project_id, wt_path));
-                        if candidates.len() >= PAGE_SIZE {
-                            break;
-                        }
-                    }
-                }
-                if fetched < PAGE_SIZE {
-                    break;
-                }
-                last_updated = Some(page_last_updated);
-                last_id = Some(page_last_id);
-            }
-            Ok(candidates)
-        })
-    }
-
     /// Marks a session's linked worktree as removed on disk.
     #[cfg(any(test, feature = "test-support"))]
     pub fn mark_session_worktree_removed(&self, id: &str) -> Result<SessionRecord, DbError> {
@@ -3328,100 +3226,6 @@ impl DeskDb {
                 }
             }
             Ok(peer_ids)
-        })
-    }
-
-    /// Marks `worktree_removed_at` on `session_id`, any pre-resolved peer session IDs, and any other sessions lexically referencing `worktree_path`.
-    pub fn mark_worktree_removed_for_path(
-        &self,
-        session_id: &str,
-        worktree_path: &str,
-        pre_resolved_peer_ids: &[String],
-    ) -> Result<SessionRecord, DbError> {
-        let sid = session_id.to_string();
-        let target = normalize_worktree_path_key(worktree_path);
-        let target_canon = target
-            .as_deref()
-            .and_then(|t| std::fs::canonicalize(t).ok());
-        let target_basename = target
-            .as_deref()
-            .and_then(|t| std::path::Path::new(t).file_name().map(ToOwned::to_owned));
-        let pre_resolved = pre_resolved_peer_ids.to_vec();
-        let now = now_iso();
-        self.with_conn(|conn| {
-            with_write_tx(conn, |tx| {
-                let current = get_session_on_conn(tx, &sid)?;
-                current.validate_wire_role()?;
-                tx.execute(
-                    "UPDATE sessions SET worktree_removed_at = COALESCE(worktree_removed_at, ?2), \
-                     updated_at = ?2 WHERE id = ?1",
-                    params![sid, now],
-                )?;
-                let mut peer_ids: Vec<String> = Vec::new();
-                for pid in &pre_resolved {
-                    if pid != &sid && !peer_ids.contains(pid) {
-                        peer_ids.push(pid.clone());
-                    }
-                }
-                if let Some(ref norm_target) = target {
-                    let mut stmt = tx.prepare(
-                        "SELECT id, worktree_path, cwd FROM sessions \
-                         WHERE id != ?1 \
-                           AND worktree_removed_at IS NULL \
-                           AND (TRIM(COALESCE(worktree_path, '')) != '' OR TRIM(COALESCE(cwd, '')) != '')",
-                    )?;
-                    let mut rows = stmt.query([&sid])?;
-                    while let Some(row) = rows.next()? {
-                        let peer_id: String = row.get(0)?;
-                        let wt_col: Option<String> = row.get(1)?;
-                        let cwd_col: String = row.get(2)?;
-                        let matched = wt_col.as_deref().is_some_and(|p| {
-                            worktree_path_matches_precomputed(
-                                p,
-                                norm_target,
-                                target_canon.as_deref(),
-                                target_basename.as_deref(),
-                            )
-                        }) || worktree_path_matches_precomputed(
-                            &cwd_col,
-                            norm_target,
-                            target_canon.as_deref(),
-                            target_basename.as_deref(),
-                        );
-                        if matched && !peer_ids.contains(&peer_id) {
-                            peer_ids.push(peer_id);
-                        }
-                    }
-                }
-                for peer_id in peer_ids {
-                    let updated_peer = tx.execute(
-                        "UPDATE sessions SET worktree_removed_at = COALESCE(worktree_removed_at, ?2), \
-                         updated_at = ?2 WHERE id = ?1 AND worktree_removed_at IS NULL",
-                        params![peer_id, now],
-                    )?;
-                    if updated_peer > 0 {
-                        let peer_updated = get_session_on_conn(tx, &peer_id)?;
-                        if peer_updated.validate_wire_role().is_ok() {
-                            let peer_updated_val = serialize_session_record_value(&peer_updated)?;
-                            append_event_on_conn(
-                                tx,
-                                Some(&peer_id),
-                                "session.updated",
-                                &json!({ "session": peer_updated_val }),
-                            )?;
-                        }
-                    }
-                }
-                let updated = get_session_on_conn(tx, &sid)?;
-                let updated_val = serialize_session_record_value(&updated)?;
-                append_event_on_conn(
-                    tx,
-                    Some(&sid),
-                    "session.updated",
-                    &json!({ "session": updated_val }),
-                )?;
-                Ok(updated)
-            })
         })
     }
 
@@ -7799,20 +7603,6 @@ mod tests {
         assert!(
             !db.has_other_live_session_in_worktree(&s1.id, "/tmp/wt-shared")
                 .expect("archived peer should not block removal by last live session")
-        );
-        db.mark_worktree_removed_for_path(&s1.id, "/tmp/wt-shared", &[])
-            .expect("mark worktree removed across co-owners");
-        assert!(
-            db.get_session(&s1.id)
-                .expect("s1")
-                .worktree_removed_at
-                .is_some()
-        );
-        assert!(
-            db.get_session(&s2.id)
-                .expect("s2")
-                .worktree_removed_at
-                .is_some()
         );
     }
 

@@ -1527,8 +1527,6 @@ pub fn check_endpoint_url_against_hosts(
 }
 
 pub const SETTINGS_SCHEMA_VERSION: u64 = 1;
-pub const VALID_THEME_MODES: &[&str] = &["system", "dark", "light"];
-pub const VALID_UI_LOCALES: &[&str] = &["ko", "en"];
 
 pub fn read_settings_schema_version(settings: &Value) -> Result<u64, DbError> {
     match settings.get("version") {

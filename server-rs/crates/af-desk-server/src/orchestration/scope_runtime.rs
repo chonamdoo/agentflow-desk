@@ -2,14 +2,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::Duration;
 
 use af_desk_db::{DbError, DeskDb, PmSwarmSlice, SliceState, slice_ref_for_plan};
 use serde::Serialize;
 
 use super::run_start::{ProjectRun, run_start_commits};
-use crate::features::af_cli::attach_plan::{BoardProject, BoardSnapshot, parse_all_board_snapshot};
-use crate::features::af_cli::cli::{AfCallKind, AfInvokeOptions, invoke_af_with_options};
+use crate::features::af_cli::attach_plan::{BoardProject, BoardSnapshot};
 use crate::routes_batch1::run_db;
 use crate::swarm_scope_core::{
     ActiveLease, ActiveRunScopeSnapshot, CandidateSliceScope, DEFAULT_FROZEN_PATHS,
@@ -20,7 +18,6 @@ use crate::swarm_scope_core::{
     resolve_origin_default_oid_with_timeout, resolve_run_fork_points_with_timeout,
 };
 
-const AF_BOARD_TIMEOUT: Duration = Duration::from_secs(20);
 const WHOLE_TREE_LEASE: &str = "**";
 const OS_METADATA_FILES: [&str; 3] = [".DS_Store", "Thumbs.db", "desktop.ini"];
 
@@ -31,60 +28,6 @@ pub type RunWorktreeFuture<'a> =
 /// Resolves `af` run ids to their worktree directories through `af` verbs only.
 pub trait RunWorktreeResolver: Send + Sync {
     fn run_worktrees<'a>(&'a self, project_root: &'a Path) -> RunWorktreeFuture<'a>;
-}
-
-/// Resolver backed by the read-only `af status --all --board` verb.
-#[derive(Debug, Clone)]
-pub struct AfBoardRunWorktrees {
-    home_dir: PathBuf,
-}
-
-impl AfBoardRunWorktrees {
-    pub fn new(home_dir: PathBuf) -> Self {
-        Self { home_dir }
-    }
-}
-
-impl RunWorktreeResolver for AfBoardRunWorktrees {
-    fn run_worktrees<'a>(&'a self, project_root: &'a Path) -> RunWorktreeFuture<'a> {
-        Box::pin(async move {
-            let argv = vec![
-                "status".to_string(),
-                "--all".to_string(),
-                "--board".to_string(),
-            ];
-            let out = invoke_af_with_options(AfInvokeOptions {
-                home_dir: &self.home_dir,
-                cwd: project_root,
-                argv: &argv,
-                kind: AfCallKind::Read,
-                human: false,
-                timeout_override: Some(AF_BOARD_TIMEOUT),
-                kill_grace_override: None,
-                state_root_override: None,
-                publish_credential: None,
-            })
-            .await
-            .map_err(|err| format!("af_board_unavailable:{}", err.code))?;
-            if out.timed_out || out.code != Some(0) {
-                return Err("af_board_failed".to_string());
-            }
-            let board = parse_all_board_snapshot(&out.stdout)
-                .map_err(|_| "af_board_unparseable".to_string())?;
-            let mut map = BTreeMap::new();
-            for project in &board.projects {
-                for run in &project.runs {
-                    if run.releases_lease() {
-                        continue;
-                    }
-                    if let Some(worktree) = run.worktree.as_deref().filter(|w| !w.is_empty()) {
-                        map.insert(run.run.clone(), PathBuf::from(worktree));
-                    }
-                }
-            }
-            Ok(map)
-        })
-    }
 }
 
 /// Runtime scope drift and computed conflicts for one project; observation only, never freezes or aborts a run.

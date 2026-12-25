@@ -16,7 +16,6 @@ pub const EVENTS_MIN_RETAIN_DAYS: i64 = 7;
 pub const IDLE_SHRINK_MS: i64 = 30_000;
 pub const INCREMENTAL_VACUUM_PAGES: i64 = 128;
 pub const TEMP_ATTACHMENT_TTL_MS: i64 = 24 * 60 * 60 * 1000;
-pub const UPLOAD_PART_TTL_MS: i64 = 60 * 60 * 1000;
 pub const BOT_SCREENSHOT_TTL_MS: i64 = 14 * 24 * 60 * 60 * 1000;
 const ALLOWED_TEMP_ROOTS: [&str; 3] = ["chat-attachments", "uploads", "bots"];
 
