@@ -13,6 +13,7 @@ import {
 } from "@/components/ui/dialog";
 import { useClient } from "@/lib/api";
 import { ago } from "@/lib/format";
+import { useI18n } from "@/lib/i18n";
 import { useSnapshotData } from "@/lib/queries";
 import { SettingRow, SettingsSection } from "./settings-ui";
 
@@ -56,6 +57,7 @@ function HideHistoryRow({ provider }: { provider: ProviderInfo }) {
 }
 
 function HideHistoryDialog({ provider, onClose }: { provider: ProviderInfo; onClose: () => void }) {
+  const { lang } = useI18n();
   const client = useClient();
   const app = `the ${provider.displayName} app`;
   const preview = useQuery({
@@ -124,7 +126,7 @@ function HideHistoryDialog({ provider, onClose }: { provider: ProviderInfo; onCl
                     </span>
                     {e.updatedAt && (
                       <span className="shrink-0 text-3xs text-muted-foreground">
-                        {ago(e.updatedAt)}
+                        {ago(e.updatedAt, lang)}
                       </span>
                     )}
                   </div>

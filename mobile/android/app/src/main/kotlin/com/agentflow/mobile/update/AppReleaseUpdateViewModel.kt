@@ -10,6 +10,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.flow.updateAndGet
 import kotlinx.coroutines.launch
 import javax.inject.Inject
 
@@ -17,7 +18,9 @@ import javax.inject.Inject
 class AppReleaseUpdateViewModel internal constructor(
     private val updateSource: AppReleaseUpdateSource,
     private val persistAlertsEnabled: (Boolean) -> Unit,
+    private val persistHiddenVersion: (String?) -> Unit,
     initialAlertsEnabled: Boolean,
+    initialHiddenVersion: String?,
     alertsFlow: StateFlow<Boolean>?,
 ) : ViewModel() {
 
@@ -28,9 +31,12 @@ class AppReleaseUpdateViewModel internal constructor(
     ) : this(
         updateSource = updateSource,
         persistAlertsEnabled = devicePrefs::setAppUpdateAlerts,
+        persistHiddenVersion = devicePrefs::setHiddenUpdateVersion,
         initialAlertsEnabled = devicePrefs.state.value.appUpdateAlertsEnabled,
+        initialHiddenVersion = devicePrefs.hiddenUpdateVersion(),
         alertsFlow = null,
     ) {
+        if (devicePrefs.state.value.appUpdateAlertsEnabled) checkForUpdates()
         viewModelScope.launch {
             devicePrefs.state.collect { prefs ->
                 mutableState.update { AppReleaseUpdateReducer.setAlertsEnabled(it, prefs.appUpdateAlertsEnabled) }
@@ -42,6 +48,7 @@ class AppReleaseUpdateViewModel internal constructor(
         AppReleaseUpdateUiState(
             installedBuild = updateSource.installedBuild(),
             alertsEnabled = initialAlertsEnabled,
+            deferredVersion = initialHiddenVersion,
         ),
     )
     val state: StateFlow<AppReleaseUpdateUiState> = mutableState.asStateFlow()
@@ -80,9 +87,10 @@ class AppReleaseUpdateViewModel internal constructor(
             } catch (error: Throwable) {
                 AppReleaseCheckOutcome.Unavailable(error.message)
             }
-            mutableState.update { current ->
+            val applied = mutableState.updateAndGet { current ->
                 AppReleaseUpdateReducer.applyCheckOutcome(current, requestId, outcome)
             }
+            if (outcome is AppReleaseCheckOutcome.Available && applied.deferredVersion == null) persistHiddenVersion(null)
         }
     }
 
@@ -105,6 +113,7 @@ class AppReleaseUpdateViewModel internal constructor(
             didDefer = deferredNow
             next
         }
+        if (mutableState.value.availableRelease != null) persistHiddenVersion(mutableState.value.deferredVersion)
         return didDefer
     }
 

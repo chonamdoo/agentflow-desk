@@ -4556,3 +4556,15 @@ fn location_agreement_does_not_decide_reproduction() {
         (false, Outcome::Inconclusive)
     );
 }
+
+#[test]
+fn a_short_alias_is_the_same_reviewer_family_as_the_full_model_name() {
+    use af_review_gate::submission::normalize_model_family;
+    for alias in ["fable", "opus", "sonnet", "haiku"] {
+        assert_eq!(
+            normalize_model_family(alias),
+            normalize_model_family("claude-opus-5-5"),
+            "{alias}"
+        );
+    }
+}
