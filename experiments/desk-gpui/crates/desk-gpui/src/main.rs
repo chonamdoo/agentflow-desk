@@ -14131,6 +14131,17 @@ impl DeskApp {
             BackendMsg::BotsActionResult(result) => {
                 self.apply_bots_action_result(result, false, cx);
             }
+            BackendMsg::BotBrowserWallResolved {
+                bot_id,
+                run_id,
+                resolved,
+                result,
+            } => {
+                self.bots_pane.update(cx, |pane, cx| {
+                    pane.finish_browser_wall_resolve(&bot_id, run_id.as_deref(), resolved, cx);
+                });
+                self.apply_bots_action_result(result, false, cx);
+            }
             BackendMsg::BotSendReadOnly => {
                 self.bots_pane
                     .update(cx, |pane, cx| pane.lock_read_only_send(cx));
