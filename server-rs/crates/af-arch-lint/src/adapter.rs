@@ -1,10 +1,12 @@
 use std::fs;
 use std::io::Read;
+use std::num::NonZeroUsize;
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, PoisonError, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -18,6 +20,8 @@ use crate::schema::{
 
 const MAX_ADAPTER_STDOUT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_ADAPTER_STDERR_BYTES: usize = 64 * 1024;
+const MAX_CONCURRENT_ADAPTERS: usize = 4;
+static SPAWN_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -359,7 +363,37 @@ pub fn deterministic_violation_fingerprint(rule_id: &str, path: &str, detail: &s
     format!("fp_{}", &digest[..16])
 }
 
-fn run_contained_adapter(inv: &AdapterInvocation<'_>) -> Result<String, AdapterError> {
+pub(crate) fn map_concurrently<T: Sync, R: Send>(
+    items: &[T],
+    run: impl Fn(&T) -> R + Sync,
+) -> Vec<R> {
+    let limit = thread::available_parallelism()
+        .map_or(1, NonZeroUsize::get)
+        .min(MAX_CONCURRENT_ADAPTERS);
+    let next = AtomicUsize::new(0);
+    let done = Mutex::new(Vec::new());
+    let work = || {
+        std::iter::from_fn(|| {
+            let index = next.fetch_add(1, Ordering::Relaxed);
+            items.get(index).map(|item| (index, run(item)))
+        })
+        .for_each(|entry| {
+            done.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(entry)
+        });
+    };
+    thread::scope(|scope| {
+        for _ in 0..limit {
+            scope.spawn(work);
+        }
+    });
+    let mut done = done.into_inner().unwrap_or_else(PoisonError::into_inner);
+    done.sort_unstable_by_key(|&(index, _)| index);
+    done.into_iter().map(|(_, result)| result).collect()
+}
+
+pub(crate) fn run_contained_adapter(inv: &AdapterInvocation<'_>) -> Result<String, AdapterError> {
     let Some(program_rel) = inv.command.first() else {
         return Err(AdapterError::new(
             "unsupported_without_adapter_command",
@@ -426,7 +460,11 @@ fn run_contained_adapter(inv: &AdapterInvocation<'_>) -> Result<String, AdapterE
         cmd.env("AF_ARCH_LINT_BIN", bin);
     }
 
-    let mut child = cmd.spawn().map_err(|err| {
+    let spawned = {
+        let _guard = SPAWN_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        cmd.spawn()
+    };
+    let mut child = spawned.map_err(|err| {
         AdapterError::new(
             "adapter_spawn_failed",
             format!(

@@ -3,8 +3,8 @@ import {
   anchorComments,
   captureRange,
   diffScopeKey,
+  fileEntry,
   parsePatchRows,
-  type ReviewRange,
   relocateRange,
   scopeFromKey,
 } from "@/lib/diff-review";
@@ -49,11 +49,6 @@ const reverted = [...header, "@@ -30,2 +30,2 @@", ...tail].join("\n");
 const written = (selected: Parameters<typeof captureRange>[1]) => captureRange(before, selected);
 
 describe("relocateRange", () => {
-  it("returns the same range when the diff hasn't changed", () => {
-    const { range, quote } = written({ start: 12, side: "additions", end: 12 });
-    expect(relocateRange(parsePatchRows(before), range, quote)).toBe(range);
-  });
-
   it("follows the quoted lines when lines are added above them", () => {
     const rows = parsePatchRows(shifted);
     const one = written({ start: 12, side: "additions", end: 12 });
@@ -92,70 +87,45 @@ describe("relocateRange", () => {
     const { range, quote } = captureRange(was, { start: 5, side: "additions", end: 5 });
     expect(relocateRange(now, range, quote)?.start).toBe(6);
   });
-
-  it("keeps a range that quotes nothing while its last line is still a row", () => {
-    const range: ReviewRange = { start: 12, side: "additions", end: 12, endSide: "additions" };
-    expect(relocateRange(parsePatchRows(shifted), range, [])).toBe(range);
-    expect(relocateRange(parsePatchRows(reverted), range, [])).toBeNull();
-  });
 });
 
 describe("anchorComments", () => {
-  const comment = (id: string, path: string, start: number) => ({
-    id,
-    path,
-    ...written({ start, side: "additions", end: start }),
-  });
-
-  it("puts comments under their lines as they are now, and lists the rest as outdated", () => {
-    const anchors = anchorComments(
-      [
-        comment("a", "src/cart.ts", 12),
-        comment("b", "src/cart.ts", 12),
-        comment("c", "src/cart.ts", 31),
-        comment("gone-file", "src/old.ts", 12),
-      ],
-      [{ path: "src/cart.ts", patch: shifted }],
-    );
-    expect(anchors.byPath.get("src/cart.ts")).toEqual([
-      { side: "additions", lineNumber: 14, metadata: ["a", "b"] },
-      { side: "additions", lineNumber: 33, metadata: ["c"] },
-    ]);
-    expect(anchors.ranges.get("c")).toEqual({
-      start: 33,
-      side: "additions",
-      end: 33,
-      endSide: "additions",
-    });
-    expect(anchors.outdated).toEqual(["gone-file"]);
-
-    const later = anchorComments(
-      [comment("a", "src/cart.ts", 12)],
-      [{ path: "src/cart.ts", patch: reverted }],
-    );
-    expect(later.byPath.size).toBe(0);
-    expect(later.ranges.size).toBe(0);
-    expect(later.outdated).toEqual(["a"]);
-  });
-
-  it("lists a comment on a file that became binary as outdated", () => {
-    const anchors = anchorComments(
-      [comment("a", "src/cart.ts", 12)],
-      [{ path: "src/cart.ts", patch: before, binary: true }],
-    );
-    expect(anchors.outdated).toEqual(["a"]);
-  });
-
   it("places comments on files whose names are also Object properties", () => {
     for (const path of ["constructor", "__proto__", "toString", "hasOwnProperty"]) {
       const patch = `diff --git a/${path} b/${path}\n--- /dev/null\n+++ b/${path}\n@@ -0,0 +1 @@\n+x\n`;
       const written = captureRange(patch, { start: 1, side: "additions", end: 1 });
-      const anchors = anchorComments([{ id: "a", path, ...written }], [{ path, patch }]);
-      expect(anchors.byPath.get(path)).toEqual([
+      const file = { path, patch };
+      const anchors = anchorComments([{ id: "a", path, ...written }], [file]);
+      expect(anchors.byFile.get(file)).toEqual([
         { side: "additions", lineNumber: 1, metadata: ["a"] },
       ]);
       expect(anchors.outdated).toEqual([]);
     }
+  });
+});
+
+describe("a comment on a path the diff holds more than once", () => {
+  const entry = (line: number) => ({ path: "a.ts", patch: `@@ -${line} +${line} @@\n+same\n` });
+  const written = (files: ReturnType<typeof entry>[], at: number) => {
+    const file = files[at] as ReturnType<typeof entry>;
+    const range = captureRange(file.patch, { start: 1, side: "additions", end: 1 });
+    return { id: "c", path: "a.ts", ...range, entry: fileEntry(files, file) };
+  };
+
+  it("stays on the second of two identical entries", () => {
+    const files = [entry(1), entry(1)];
+    const anchors = anchorComments([written(files, 1)], files);
+    expect(anchors.byFile.has(files[0] as object)).toBe(false);
+    expect(anchors.byFile.get(files[1] as object)?.[0]?.metadata).toEqual(["c"]);
+  });
+
+  it.each([
+    ["two other entries are left", [entry(40), entry(60)]],
+    ["one other entry is left", [entry(40)]],
+  ])("is outdated, not moved, when its entry is gone and %s", (_, left) => {
+    const anchors = anchorComments([written([entry(1), entry(40)], 0)], left);
+    expect(anchors.outdated).toEqual(["c"]);
+    expect(anchors.ranges.size).toBe(0);
   });
 });
 

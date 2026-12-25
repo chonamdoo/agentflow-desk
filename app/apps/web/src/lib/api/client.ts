@@ -102,7 +102,7 @@ import type {
   UserInputInit,
   WorktreeRemovalTarget,
 } from "@codeden/contracts";
-import type { ProviderBinding } from "@codeden/contracts/bots";
+import type { BotAnswerChange, ProviderBinding } from "@codeden/contracts/bots";
 import type { CommentPolicyReport } from "@/components/ui/decision-card";
 import type { DraftScope } from "@/stores/connection";
 import type { AutomationsApi } from "./automations-api";
@@ -188,6 +188,12 @@ export interface UpsertProviderBindingBody {
   readonly vaultRef?: string | null;
   readonly endpoint?: string | null;
   readonly adapter?: string | null;
+}
+
+export interface SwitchBotBindingBody {
+  readonly bindingId: string;
+  readonly expectedBindingGeneration: number;
+  readonly clearBotModel: boolean;
 }
 
 export interface SetBotRouteStepInput {
@@ -276,8 +282,8 @@ export interface CodeDenClient extends AfCompositionsApi {
   interrupt(sessionId: string): Promise<void>;
   stopSubagent(sessionId: string, body: StopSubagentRequest): Promise<StopSubagentResponse>;
   /**
-   * "Compact now": the provider compacts the conversation as a turn of its own
-   * (`ProviderCapabilities.compact`). Rejects with 409 while a turn runs or messages wait.
+   * "Compact now": the next turn starts from a handoff of the conversation. A running turn is
+   * interrupted and the waiting messages then go out in order. Rejects with 409 when archived.
    */
   compactSession(sessionId: string): Promise<CompactSessionResponse>;
   respond(sessionId: string, requestId: string, response: RuntimeResponse): Promise<void>;
@@ -535,6 +541,12 @@ export interface CodeDenClient extends AfCompositionsApi {
     bindingId: string,
     body: UpsertProviderBindingBody,
   ): Promise<ProviderBinding>;
+  previewProviderBinding(
+    bindingId: string,
+    body: UpsertProviderBindingBody,
+  ): Promise<BotAnswerChange[]>;
+  previewBotBinding(botId: string, body: SwitchBotBindingBody): Promise<BotAnswerChange[]>;
+  switchBotBinding(botId: string, body: SwitchBotBindingBody): Promise<void>;
   listBotRouteSteps(botId: string, routineKey?: string): Promise<BotRouteStepRecord[]>;
   setBotRouteSteps(botId: string, body: SetBotRouteStepsBody): Promise<BotRouteStepRecord[]>;
   readonly providerAccounts: ProviderAccountsApi;

@@ -5,7 +5,6 @@ import com.agentflow.mobile.core.model.CapabilityAvailability
 import com.agentflow.mobile.core.model.CapabilityDecision
 import com.agentflow.mobile.core.model.CliInstallState
 import com.agentflow.mobile.core.model.CliPostUpdateCheckStatus
-import com.agentflow.mobile.core.model.CliProviderId
 import com.agentflow.mobile.core.model.CliUpdateCheckStatus
 import com.agentflow.mobile.core.model.CliUpdateOutcome
 import com.agentflow.mobile.core.model.CliUpdatePhase
@@ -14,6 +13,8 @@ import com.agentflow.mobile.core.model.ProviderCliAutoUpdateReadOnly
 import com.agentflow.mobile.core.model.ProviderCliLastUpdate
 import com.agentflow.mobile.core.model.ProviderCliPostUpdateCheckSummary
 import com.agentflow.mobile.core.model.ProviderCliToolStatus
+import com.agentflow.mobile.core.model.ProviderDirectory
+import com.agentflow.mobile.core.model.ProviderId
 import com.agentflow.mobile.core.model.RemoteUpdateAccess
 import com.agentflow.mobile.core.model.ServerDeskUpdateStatus
 import com.agentflow.mobile.core.model.ServerInstallSource
@@ -35,12 +36,14 @@ import com.agentflow.mobile.core.network.dto.ProviderCliUpdateStatusDto
 import com.agentflow.mobile.core.network.dto.ServerUpdateInstallRequestDto
 import com.agentflow.mobile.core.network.dto.ServerUpdateStatusDto
 import com.agentflow.mobile.core.network.dto.SetupCheckDto
+import com.agentflow.mobile.data.mapper.mapProviderDirectory
 import com.agentflow.mobile.domain.repository.HostConnectionRepository
 import com.agentflow.mobile.domain.repository.HostNotConnectedException
 import com.agentflow.mobile.domain.repository.UnauthorizedSessionException
 import com.agentflow.mobile.domain.repository.UpdatesRepository
 import java.io.IOException
 import javax.inject.Inject
+import java.util.concurrent.ConcurrentHashMap
 import javax.inject.Singleton
 import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.collections.immutable.toImmutableList
@@ -161,7 +164,8 @@ internal object UpdatesMapper {
     }
 
     fun mapProviderCliTool(
-        provider: CliProviderId,
+        provider: ProviderId,
+        providerName: String,
         scope: String?,
         cliUpdateCapability: CapabilityDecision,
         setupCheck: SetupCheckDto?,
@@ -222,7 +226,8 @@ internal object UpdatesMapper {
         )
         val baseStatus = ProviderCliToolStatus(
             provider = provider,
-            label = setupCheck?.label?.trim()?.takeIf { it.isNotEmpty() } ?: provider.displayName,
+            providerName = providerName,
+            label = setupCheck?.label?.trim()?.takeIf { it.isNotEmpty() } ?: "$providerName CLI",
             installState = installState,
             installed = installed,
             currentVersion = resolvedCurrentVersion,
@@ -382,6 +387,8 @@ class UpdatesRepositoryImpl @Inject constructor(
     private val api: AgentFlowApiService,
 ) : UpdatesRepository {
 
+    private val lastProviders = ConcurrentHashMap<String, ProviderDirectory>()
+
     override suspend fun loadOverview(refresh: Boolean): Result<HostUpdatesOverview> = executeGuarded { host ->
         val scope = host.scope
         val updatesRefreshParam = if (refresh && !UpdateAccessPolicy.isReadOnlyScope(scope)) 1 else null
@@ -390,6 +397,7 @@ class UpdatesRepositoryImpl @Inject constructor(
         var appSelfUpdateCap = CapabilityDecision()
         var providersCliUpdateCap = CapabilityDecision()
         var capabilitiesError: String? = null
+        var providers = lastProviders[host.id] ?: ProviderDirectory()
         var hostMode: String? = null
         var estopActive: Boolean? = null
         var snapshotSucceeded = false
@@ -401,6 +409,7 @@ class UpdatesRepositoryImpl @Inject constructor(
             val body = snapRes.body()
             if (snapRes.isSuccessful && body != null) {
                 snapshotSucceeded = true
+                providers = mapProviderDirectory(body.providers).also { lastProviders[host.id] = it }
                 hostMode = body.hostMode?.trim()?.takeIf { it.isNotEmpty() }
                 appSelfUpdateCap = UpdatesMapper.parseCapability(
                     body.capabilities,
@@ -489,11 +498,15 @@ class UpdatesRepositoryImpl @Inject constructor(
             serverUpdateError = "서버 업데이트 응답 형식이 올바르지 않습니다."
         }
 
+        val knownProviders = (
+            providers.entries.map { it.id } + serverCliSummary.orEmpty().mapNotNull { providers.idOf(it.provider) }
+            ).distinct()
+
         var setupCheckedAt: String? = null
         var setupReady: Boolean? = null
         var setupError: String? = null
         var setupSucceeded = false
-        val setupByProvider = mutableMapOf<CliProviderId, SetupCheckDto>()
+        val setupByProvider = mutableMapOf<ProviderId, SetupCheckDto>()
         val systemTools = mutableListOf<SystemCliToolStatus>()
         val setupWarnings = mutableListOf<String>()
 
@@ -506,7 +519,7 @@ class UpdatesRepositoryImpl @Inject constructor(
                 setupCheckedAt = body.checkedAt.trim().takeIf { it.isNotEmpty() }
                 setupReady = body.ready
                 body.checks.forEach { check ->
-                    val provider = CliProviderId.fromWire(check.id)
+                    val provider = knownProviders.firstOrNull { it == providers.idOf(check.id) }
                     if (provider != null) {
                         setupByProvider[provider] = check
                     } else if (check.id.isNotBlank()) {
@@ -552,13 +565,13 @@ class UpdatesRepositoryImpl @Inject constructor(
 
         val summaryByProvider = serverCliSummary
             ?.mapNotNull { item ->
-                val provider = CliProviderId.fromWire(item.provider) ?: return@mapNotNull null
+                val provider = providers.idOf(item.provider) ?: return@mapNotNull null
                 provider to item
             }
             ?.toMap()
             .orEmpty()
 
-        val providerTools = CliProviderId.entries.map { provider ->
+        val providerTools = knownProviders.map { provider ->
             val summaryItem = summaryByProvider[provider]
             if (summaryItem != null) {
                 val cleanCurrent = summaryItem.currentVersion?.trim()?.takeIf { it.isNotEmpty() }
@@ -581,8 +594,9 @@ class UpdatesRepositoryImpl @Inject constructor(
                 )
                 ProviderCliToolStatus(
                     provider = provider,
+                    providerName = providers.nameOf(provider),
                     label = setupByProvider[provider]?.label?.trim()?.takeIf { it.isNotEmpty() }
-                        ?: provider.displayName,
+                        ?: "${providers.nameOf(provider)} CLI",
                     installState = if (cleanCurrent != null) CliInstallState.READY else CliInstallState.UNKNOWN,
                     installed = cleanCurrent != null,
                     currentVersion = cleanCurrent,
@@ -601,6 +615,7 @@ class UpdatesRepositoryImpl @Inject constructor(
             } else {
                 val base = UpdatesMapper.mapProviderCliTool(
                     provider = provider,
+                    providerName = providers.nameOf(provider),
                     scope = scope,
                     cliUpdateCapability = providersCliUpdateCap,
                     setupCheck = setupByProvider[provider],
@@ -617,6 +632,9 @@ class UpdatesRepositoryImpl @Inject constructor(
                     setupCheckedAt = setupCheckedAt,
                 )
                 base.copy(
+                    setupMessage = base.setupMessage.ifEmpty {
+                        if (setupSucceeded && setupByProvider[provider] == null) MISSING_SETUP_CHECK else ""
+                    },
                     executablePath = null,
                     checkStatus = CliUpdateCheckStatus.CHECK_ON_HOST,
                 )
@@ -640,6 +658,7 @@ class UpdatesRepositoryImpl @Inject constructor(
             capabilitiesError = capabilitiesError,
             hostMode = hostMode,
             estopActive = estopActive,
+            providers = providers,
         )
     }
 
@@ -682,7 +701,7 @@ class UpdatesRepositoryImpl @Inject constructor(
     }
 
     override suspend fun triggerProviderCliUpdate(
-        provider: CliProviderId,
+        provider: ProviderId,
     ): Result<ProviderCliToolStatus> = executeGuarded { host ->
         guardWritableScope(host.scope)
         throw UpdateActionException(
@@ -691,6 +710,10 @@ class UpdatesRepositoryImpl @Inject constructor(
             httpStatus = 403,
             message = "모바일에서는 제공자 CLI 업데이트를 실행할 수 없습니다. 데스크톱에서 진행하세요.",
         )
+    }
+
+    private companion object {
+        const val MISSING_SETUP_CHECK = "연결된 컴퓨터가 이 프로바이더의 설치 정보를 보내지 않았습니다."
     }
 
     private fun guardWritableScope(scope: String?) {

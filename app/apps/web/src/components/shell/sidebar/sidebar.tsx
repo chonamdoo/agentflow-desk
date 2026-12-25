@@ -40,6 +40,7 @@ import {
   LIVE_BOTS,
   SIDEBAR_BOTS_QUERY_KEY,
   sidebarBotStatus,
+  useBotApprovals,
   useConfirmCount,
   useSidebarBots,
 } from "./sidebar-bots";
@@ -210,7 +211,7 @@ export function Sidebar({
     (id) => void patchSidebarBot(id, { state: "paused" }),
   );
   const rooms = botsQuery.data?.rooms ?? [];
-  const waitingBotIds = botsQuery.data?.waitingBotIds ?? [];
+  const waitingBotIds = (useBotApprovals(enableLiveBots).data ?? []).map((card) => card.botId);
   const answering = useAnsweringBotIds();
   const compact = others.length > 5 && !term;
   const folded = compact && !showProjects;
