@@ -14021,7 +14021,7 @@ impl BotsPane {
                                     .bots
                                     .iter()
                                     .find(|b| b.bot_id == rep_id)
-                                    .map(|b| b.display_name.clone())
+                                    .map(|b| b.name.clone())
                                     .unwrap_or(rep_id);
                                 d.child(
                                     div()

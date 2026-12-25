@@ -4986,6 +4986,7 @@ impl FactoryIncidentsPane {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(ToString::to_string);
+                let is_sample = item.item.get("spotCheck").is_some_and(Value::is_object);
                 let can_set_type =
                     !is_sample && matches!(item.stage.as_str(), "candidate" | "backlog" | "queued");
                 let current_work_type = item
@@ -5027,7 +5028,6 @@ impl FactoryIncidentsPane {
                 let id_dismiss = item.id.clone();
                 let id_spec_ok = item.id.clone();
                 let id_spec_req = item.id.clone();
-                let is_sample = item.item.get("spotCheck").is_some_and(Value::is_object);
                 let sample = item.pending_spot_check_at();
                 let editing = self
                     .spot_check_target

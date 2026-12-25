@@ -51,7 +51,7 @@ use crate::ui_components::{
 };
 
 #[path = "settings_reply_style.rs"]
-mod settings_reply_style;
+pub(crate) mod settings_reply_style;
 
 actions!(desk_settings_pane, [SettingsPanePaste]);
 
@@ -4482,7 +4482,7 @@ impl SettingsPane {
             .child(Self::render_setting_row(
                 palette,
                 "시스템 알림 (창 비활성 시)",
-                Some("웹과 모바일에 저장되며 이 Mac 앱에서는 OS 알림을 띄우지 않아요."),
+                Some("웹과 모바일에 저장되며 이 Mac 앱에서는 OS 알림을 띄우지 않아요.".to_string()),
                 Self::render_toggle_button(
                     "settings-notif-browser",
                     notif.browser,
@@ -4503,7 +4503,9 @@ impl SettingsPane {
             .child(Self::render_setting_row(
                 palette,
                 "알림음",
-                Some("웹과 모바일에 저장되며 이 Mac 앱에서는 알림음을 재생하지 않아요."),
+                Some(
+                    "웹과 모바일에 저장되며 이 Mac 앱에서는 알림음을 재생하지 않아요.".to_string(),
+                ),
                 Self::render_toggle_button(
                     "settings-notif-sound",
                     notif.sound,
