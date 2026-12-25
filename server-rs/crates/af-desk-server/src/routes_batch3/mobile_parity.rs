@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use af_desk_db::DeskDb;
-use af_desk_db::mobile_push::MobilePushTokenRecord;
+use af_desk_db::mobile_push::{MobilePushQuietHours, MobilePushTokenRecord};
 use af_desk_db::personal_connections::actions::{
     PERSONAL_APPROVAL_ID_PREFIX, PersonalActionActor, PersonalActionActorKind, device_scope_allows,
 };
@@ -50,6 +50,7 @@ const APNS_JWT_TTL: Duration = Duration::from_secs(50 * 60);
 const FCM_SCOPE: &str = "https://www.googleapis.com/auth/firebase.messaging";
 const FCM_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 const FCM_TOKEN_SKEW: Duration = Duration::from_secs(60);
+const FCM_SILENT_CHANNEL_ID: &str = "agentflow_approvals_silent";
 const BOT_NAME_MAX_CHARS: usize = 40;
 
 #[derive(Debug, Clone)]
@@ -515,6 +516,59 @@ impl Default for PushDispatcher {
     }
 }
 
+fn is_quiet_hours_now(quiet: Option<&MobilePushQuietHours>, now_ms: i64) -> bool {
+    let Some(quiet) = quiet.filter(|q| q.enabled) else {
+        return false;
+    };
+    let value = json!({
+        "start": quiet.start,
+        "end": quiet.end,
+        "timezone": quiet.timezone,
+    });
+    crate::schedule::is_in_quiet_hours_tz(now_ms, &value, None).unwrap_or(false)
+}
+
+fn parse_push_quiet_hours(body: &Value) -> Result<Option<MobilePushQuietHours>, String> {
+    let Some(quiet) = body.get("quietHours").filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    crate::schedule::validate_quiet_hours_config(quiet)?;
+    let obj = quiet
+        .as_object()
+        .ok_or_else(|| "quietHours must be an object or null".to_string())?;
+    let enabled = obj
+        .get("enabled")
+        .and_then(Value::as_bool)
+        .ok_or_else(|| "quietHours.enabled must be a boolean".to_string())?;
+    let start = obj
+        .get("start")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "quietHours.start must be HH:MM".to_string())?
+        .to_string();
+    let end = obj
+        .get("end")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "quietHours.end must be HH:MM".to_string())?
+        .to_string();
+    let timezone = obj
+        .get("timezone")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "quietHours.timezone must be a non-empty IANA string".to_string())?
+        .to_string();
+    Ok(Some(MobilePushQuietHours {
+        enabled,
+        start,
+        end,
+        timezone,
+    }))
+}
+
 impl PushDispatcher {
     pub fn new(http: Arc<dyn PushHttpClient>) -> Self {
         Self {
@@ -528,6 +582,7 @@ impl PushDispatcher {
         cfg: &ApnsConfig,
         token: &str,
         push: &PushMessage,
+        silent: bool,
     ) -> PushSendOutcome {
         let Ok(bearer) = self.cache.apns_bearer(cfg).await else {
             return PushSendOutcome::Failed;
@@ -542,11 +597,18 @@ impl PushDispatcher {
             origin.trim_end_matches('/'),
             encode_uri_component(token)
         );
-        let mut payload = json!({
-            "aps": {
+        let aps = if silent {
+            json!({
+                "alert": { "body": push.body },
+            })
+        } else {
+            json!({
                 "alert": { "body": push.body },
                 "sound": "default",
-            },
+            })
+        };
+        let mut payload = json!({
+            "aps": aps,
         });
         for (key, value) in &push.data {
             payload[*key] = json!(value);
@@ -592,6 +654,7 @@ impl PushDispatcher {
         cfg: &FcmConfig,
         token: &str,
         push: &PushMessage,
+        silent: bool,
     ) -> PushSendOutcome {
         let Ok((project_id, access_token)) =
             self.cache.fcm_access_token(cfg, self.http.as_ref()).await
@@ -607,12 +670,22 @@ impl PushDispatcher {
             .iter()
             .map(|(key, value)| ((*key).to_string(), json!(value)))
             .collect();
+        let android = if silent {
+            json!({
+                "priority": "HIGH",
+                "notification": {
+                    "channel_id": FCM_SILENT_CHANNEL_ID,
+                },
+            })
+        } else {
+            json!({ "priority": "HIGH" })
+        };
         let payload = json!({
             "message": {
                 "token": token,
                 "notification": { "body": push.body },
                 "data": data,
-                "android": { "priority": "HIGH" },
+                "android": android,
             }
         })
         .to_string();
@@ -692,15 +765,28 @@ impl PushDispatcher {
         targets: Vec<MobilePushTokenRecord>,
         push: &PushMessage,
     ) -> usize {
+        self.deliver_at(db, cfg, targets, push, Utc::now().timestamp_millis())
+            .await
+    }
+
+    async fn deliver_at(
+        &self,
+        db: &Arc<DeskDb>,
+        cfg: &PushConfig,
+        targets: Vec<MobilePushTokenRecord>,
+        push: &PushMessage,
+        now_ms: i64,
+    ) -> usize {
         let mut sent = 0usize;
         for entry in targets {
+            let silent = is_quiet_hours_now(entry.quiet_hours.as_ref(), now_ms);
             let outcome = match entry.platform.as_str() {
                 "apns" => match cfg.apns.as_ref() {
-                    Some(apns_cfg) => self.send_apns(apns_cfg, &entry.token, push).await,
+                    Some(apns_cfg) => self.send_apns(apns_cfg, &entry.token, push, silent).await,
                     None => continue,
                 },
                 "fcm" => match cfg.fcm.as_ref() {
-                    Some(fcm_cfg) => self.send_fcm(fcm_cfg, &entry.token, push).await,
+                    Some(fcm_cfg) => self.send_fcm(fcm_cfg, &entry.token, push, silent).await,
                     None => continue,
                 },
                 _ => continue,
@@ -1048,11 +1134,15 @@ async fn handle_mobile_push_token(
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .unwrap_or("");
+            let quiet_hours = match parse_push_quiet_hours(&body) {
+                Ok(q) => q,
+                Err(msg) => return ctx.err(StatusCode::BAD_REQUEST, "invalid_quiet_hours", &msg),
+            };
             let did = device_id;
             let plat = platform.to_string();
             let tok = token.to_string();
             let res = run_db(ctx.db, move |db| {
-                db.upsert_mobile_push_token(&did, &plat, &tok)
+                db.upsert_mobile_push_token_with_quiet_hours(&did, &plat, &tok, quiet_hours)
             })
             .await;
             match res {
@@ -1675,5 +1765,422 @@ mod tests {
                 .expect_err("owner without deviceId must fail");
         assert_eq!(owner_missing.0, StatusCode::BAD_REQUEST);
         assert_eq!(owner_missing.1, "device_id_required");
+    }
+
+    struct RecordingPushHttp {
+        captured: Arc<Mutex<Vec<(String, Value)>>>,
+    }
+
+    impl PushHttpClient for RecordingPushHttp {
+        fn post<'a>(
+            &'a self,
+            url: &'a str,
+            _headers: &'a [(&'a str, String)],
+            body: &'a [u8],
+            _use_http2: bool,
+        ) -> PushHttpFuture<'a> {
+            let url = url.to_string();
+            let body = body.to_vec();
+            let captured = Arc::clone(&self.captured);
+            Box::pin(async move {
+                if url.ends_with("/oauth/token") {
+                    return Ok((
+                        200,
+                        r#"{"access_token":"mock-fcm-access-token","expires_in":3600}"#.to_string(),
+                    ));
+                }
+                let parsed = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                captured
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push((url, parsed));
+                Ok((200, "{}".to_string()))
+            })
+        }
+    }
+
+    struct FakePushFixture {
+        dir: std::path::PathBuf,
+        cfg: PushConfig,
+        captured: Arc<Mutex<Vec<(String, Value)>>>,
+        dispatcher: PushDispatcher,
+    }
+
+    impl Drop for FakePushFixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    impl FakePushFixture {
+        fn new() -> Self {
+            let dir = std::env::temp_dir().join(format!("af-quiet-push-{}", Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).expect("create temp dir");
+            let ec_raw = dir.join("apns_raw.pem");
+            let ec_p8 = dir.join("apns.p8");
+            let rsa = dir.join("fcm_rsa.pem");
+            let run = |args: &[&str]| {
+                let status = std::process::Command::new("openssl")
+                    .args(args)
+                    .status()
+                    .expect("openssl");
+                assert!(status.success(), "openssl {args:?}");
+            };
+            run(&[
+                "ecparam",
+                "-name",
+                "prime256v1",
+                "-genkey",
+                "-noout",
+                "-out",
+                &ec_raw.to_string_lossy(),
+            ]);
+            run(&[
+                "pkcs8",
+                "-topk8",
+                "-nocrypt",
+                "-in",
+                &ec_raw.to_string_lossy(),
+                "-out",
+                &ec_p8.to_string_lossy(),
+            ]);
+            run(&[
+                "genpkey",
+                "-algorithm",
+                "RSA",
+                "-pkeyopt",
+                "rsa_keygen_bits:2048",
+                "-out",
+                &rsa.to_string_lossy(),
+            ]);
+            let service_account = dir.join("fcm-sa.json");
+            std::fs::write(
+                &service_account,
+                json!({
+                    "client_email": "push@agentflow.iam.gserviceaccount.com",
+                    "private_key": std::fs::read_to_string(&rsa).expect("rsa pem"),
+                    "project_id": "agentflow-push-test",
+                })
+                .to_string(),
+            )
+            .expect("write service account");
+            let cfg = PushConfig {
+                apns: Some(ApnsConfig {
+                    key_path: ec_p8.to_string_lossy().into_owned(),
+                    key_id: "APNSKEY1".to_string(),
+                    team_id: "TEAMID1".to_string(),
+                    topic: "ai.agentflow.ios".to_string(),
+                    sandbox: false,
+                    base_url_override: Some("http://127.0.0.1:9".to_string()),
+                }),
+                fcm: Some(FcmConfig {
+                    service_account_path: service_account.to_string_lossy().into_owned(),
+                    token_url_override: Some("http://127.0.0.1:9/oauth/token".to_string()),
+                    send_url_override: Some("http://127.0.0.1:9/fcm/send".to_string()),
+                }),
+            };
+            let captured = Arc::new(Mutex::new(Vec::new()));
+            let dispatcher = PushDispatcher::new(Arc::new(RecordingPushHttp {
+                captured: Arc::clone(&captured),
+            }));
+            Self {
+                dir,
+                cfg,
+                captured,
+                dispatcher,
+            }
+        }
+
+        fn take_captured(&self) -> Vec<(String, Value)> {
+            std::mem::take(
+                &mut *self
+                    .captured
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            )
+        }
+    }
+
+    fn ts_ms(rfc3339: &str) -> i64 {
+        chrono::DateTime::parse_from_rfc3339(rfc3339)
+            .expect("rfc3339")
+            .timestamp_millis()
+    }
+
+    #[tokio::test]
+    async fn quiet_hours_window_inside_outside_and_midnight_crossing() {
+        let midnight = parse_push_quiet_hours(&json!({
+            "quietHours": {
+                "enabled": true,
+                "start": "22:00",
+                "end": "07:00",
+                "timezone": "Asia/Seoul",
+            }
+        }))
+        .expect("valid midnight range")
+        .expect("present");
+        let empty = parse_push_quiet_hours(&json!({
+            "quietHours": {
+                "enabled": true,
+                "start": "22:00",
+                "end": "22:00",
+                "timezone": "Asia/Seoul",
+            }
+        }))
+        .expect("valid empty range")
+        .expect("present");
+        assert!(
+            parse_push_quiet_hours(&json!({
+                "quietHours": {
+                    "enabled": true,
+                    "start": "22:00",
+                    "end": "07:00",
+                    "timezone": "No/Such_Zone",
+                }
+            }))
+            .is_err()
+        );
+        assert!(
+            parse_push_quiet_hours(&json!({
+                "quietHours": {
+                    "enabled": true,
+                    "start": "22:00",
+                    "end": "07:00",
+                }
+            }))
+            .is_err()
+        );
+        assert!(
+            parse_push_quiet_hours(&json!({ "quietHours": null }))
+                .expect("null clears")
+                .is_none()
+        );
+        assert!(
+            parse_push_quiet_hours(&json!({}))
+                .expect("missing clears")
+                .is_none()
+        );
+
+        let fixture = FakePushFixture::new();
+        let db = Arc::new(
+            DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
+                .expect("open db"),
+        );
+        let msg = PushMessage {
+            body: "봇: 보내기 승인 필요".to_string(),
+            data: vec![("cardId", "apr:qh-1".to_string())],
+        };
+        let targets = vec![
+            MobilePushTokenRecord {
+                device_id: "ios-mid".to_string(),
+                platform: "apns".to_string(),
+                token: "apns-mid".to_string(),
+                updated_at: 1,
+                quiet_hours: Some(midnight.clone()),
+            },
+            MobilePushTokenRecord {
+                device_id: "and-mid".to_string(),
+                platform: "fcm".to_string(),
+                token: "fcm-mid".to_string(),
+                updated_at: 1,
+                quiet_hours: Some(midnight),
+            },
+            MobilePushTokenRecord {
+                device_id: "ios-empty".to_string(),
+                platform: "apns".to_string(),
+                token: "apns-empty".to_string(),
+                updated_at: 1,
+                quiet_hours: Some(empty),
+            },
+            MobilePushTokenRecord {
+                device_id: "ios-bad-tz".to_string(),
+                platform: "apns".to_string(),
+                token: "apns-bad-tz".to_string(),
+                updated_at: 1,
+                quiet_hours: Some(MobilePushQuietHours {
+                    enabled: true,
+                    start: "22:00".to_string(),
+                    end: "07:00".to_string(),
+                    timezone: "No/Such_Zone".to_string(),
+                }),
+            },
+        ];
+
+        for inside in ["2026-01-15T22:00:00+09:00", "2026-01-16T06:59:00+09:00"] {
+            assert_eq!(
+                fixture
+                    .dispatcher
+                    .deliver_at(&db, &fixture.cfg, targets.clone(), &msg, ts_ms(inside))
+                    .await,
+                4
+            );
+            let sent = fixture.take_captured();
+            let apns_mid = sent
+                .iter()
+                .find(|(u, _)| u.ends_with("/3/device/apns-mid"))
+                .expect("apns-mid");
+            assert_eq!(apns_mid.1["aps"]["alert"]["body"], msg.body.as_str());
+            assert_eq!(apns_mid.1["cardId"], "apr:qh-1");
+            assert!(apns_mid.1["aps"].get("sound").is_none());
+
+            let fcm_mid = sent
+                .iter()
+                .find(|(u, _)| u.ends_with("/fcm/send"))
+                .expect("fcm-mid");
+            assert_eq!(
+                fcm_mid.1["message"]["notification"]["body"],
+                msg.body.as_str()
+            );
+            assert_eq!(fcm_mid.1["message"]["data"]["cardId"], "apr:qh-1");
+            assert_eq!(fcm_mid.1["message"]["android"]["priority"], "HIGH");
+            assert_eq!(
+                fcm_mid.1["message"]["android"]["notification"]["channel_id"],
+                FCM_SILENT_CHANNEL_ID
+            );
+
+            let apns_empty = sent
+                .iter()
+                .find(|(u, _)| u.ends_with("/3/device/apns-empty"))
+                .expect("apns-empty");
+            assert_eq!(apns_empty.1["aps"]["sound"], "default");
+
+            let apns_bad_tz = sent
+                .iter()
+                .find(|(u, _)| u.ends_with("/3/device/apns-bad-tz"))
+                .expect("apns-bad-tz");
+            assert_eq!(apns_bad_tz.1["aps"]["sound"], "default");
+        }
+
+        for outside in ["2026-01-15T21:59:00+09:00", "2026-01-16T07:00:00+09:00"] {
+            assert_eq!(
+                fixture
+                    .dispatcher
+                    .deliver_at(&db, &fixture.cfg, targets.clone(), &msg, ts_ms(outside))
+                    .await,
+                4
+            );
+            let sent = fixture.take_captured();
+            let apns_mid = sent
+                .iter()
+                .find(|(u, _)| u.ends_with("/3/device/apns-mid"))
+                .expect("apns-mid");
+            assert_eq!(apns_mid.1["aps"]["sound"], "default");
+
+            let fcm_mid = sent
+                .iter()
+                .find(|(u, _)| u.ends_with("/fcm/send"))
+                .expect("fcm-mid");
+            assert_eq!(fcm_mid.1["message"]["android"]["priority"], "HIGH");
+            assert!(
+                fcm_mid.1["message"]["android"]
+                    .get("notification")
+                    .is_none()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn quiet_hours_per_device_db_and_legacy_app_compatibility() {
+        let fixture = FakePushFixture::new();
+        let db = Arc::new(
+            DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
+                .expect("open db"),
+        );
+        db.upsert_mobile_push_token_with_quiet_hours(
+            "dev-seoul",
+            "apns",
+            "apns-seoul",
+            Some(MobilePushQuietHours {
+                enabled: true,
+                start: "22:00".to_string(),
+                end: "07:00".to_string(),
+                timezone: "Asia/Seoul".to_string(),
+            }),
+        )
+        .expect("register seoul");
+        db.upsert_mobile_push_token_with_quiet_hours(
+            "dev-ny",
+            "fcm",
+            "fcm-ny",
+            Some(MobilePushQuietHours {
+                enabled: true,
+                start: "22:00".to_string(),
+                end: "07:00".to_string(),
+                timezone: "America/New_York".to_string(),
+            }),
+        )
+        .expect("register ny");
+        db.upsert_mobile_push_token_with_quiet_hours(
+            "dev-disabled",
+            "apns",
+            "apns-disabled",
+            Some(MobilePushQuietHours {
+                enabled: false,
+                start: "22:00".to_string(),
+                end: "07:00".to_string(),
+                timezone: "Asia/Seoul".to_string(),
+            }),
+        )
+        .expect("register disabled");
+        db.upsert_mobile_push_token("dev-legacy", "apns", "apns-legacy")
+            .expect("register legacy");
+
+        let now_ms = ts_ms("2026-01-15T14:30:00Z");
+        let msg = PushMessage {
+            body: "봇: 보내기 승인 필요".to_string(),
+            data: vec![("cardId", "apr:qh-2".to_string())],
+        };
+        let tokens = db.list_mobile_push_tokens().expect("list tokens");
+        assert_eq!(
+            fixture
+                .dispatcher
+                .deliver_at(&db, &fixture.cfg, tokens, &msg, now_ms)
+                .await,
+            4
+        );
+        let sent = fixture.take_captured();
+        let seoul = sent
+            .iter()
+            .find(|(u, _)| u.ends_with("/3/device/apns-seoul"))
+            .expect("seoul");
+        assert!(seoul.1["aps"].get("sound").is_none());
+        let ny = sent
+            .iter()
+            .find(|(u, _)| u.ends_with("/fcm/send"))
+            .expect("ny");
+        assert_eq!(ny.1["message"]["token"], "fcm-ny");
+        assert!(ny.1["message"]["android"].get("notification").is_none());
+        let disabled = sent
+            .iter()
+            .find(|(u, _)| u.ends_with("/3/device/apns-disabled"))
+            .expect("disabled");
+        assert_eq!(disabled.1["aps"]["sound"], "default");
+        let legacy = sent
+            .iter()
+            .find(|(u, _)| u.ends_with("/3/device/apns-legacy"))
+            .expect("legacy");
+        assert_eq!(legacy.1["aps"]["sound"], "default");
+
+        db.upsert_mobile_push_token_with_quiet_hours("dev-seoul", "apns", "apns-seoul", None)
+            .expect("clear seoul quiet hours");
+        let tokens_after = db.list_mobile_push_tokens().expect("list tokens after");
+        let seoul_row = tokens_after
+            .iter()
+            .find(|t| t.device_id == "dev-seoul")
+            .expect("seoul row");
+        assert!(seoul_row.quiet_hours.is_none());
+        assert_eq!(
+            fixture
+                .dispatcher
+                .deliver_at(&db, &fixture.cfg, tokens_after, &msg, now_ms)
+                .await,
+            4
+        );
+        let sent_after = fixture.take_captured();
+        let seoul_after = sent_after
+            .iter()
+            .find(|(u, _)| u.ends_with("/3/device/apns-seoul"))
+            .expect("seoul after");
+        assert_eq!(seoul_after.1["aps"]["sound"], "default");
     }
 }
