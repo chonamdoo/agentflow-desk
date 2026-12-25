@@ -137,7 +137,7 @@ export function SetupChecklist() {
   const queryClient = useQueryClient();
   const [fixing, setFixing] = useState<SetupCheck | null>(null);
   const [rechecking, setRechecking] = useState(false);
-  const { data, isError } = useSetupStatus();
+  const { data, isError } = useSetupStatus({ staleTime: 60_000 });
   const unavailable = isError && !data && !rechecking;
   const providers = useSnapshotData((s) => s.runner.providers, []);
   const registered = useSnapshotData((s) => s.providers, undefined) ?? [];
@@ -189,12 +189,12 @@ export function SetupChecklist() {
     label: string;
     check?: SetupCheck;
   }) => {
-    const state: RowState = unavailable ? "unknown" : !c || rechecking ? "checking" : c.state;
-    const neutral = !rechecking && isNeutralSetupCheck(c);
+    const state: RowState = unavailable ? "unknown" : !c ? "checking" : c.state;
+    const neutral = isNeutralSetupCheck(c);
     const needsAttention = state !== "ok" && state !== "checking" && !neutral;
     const neutralBadgeText = t("setup.verifyOnSessionStart");
-    const brokenInstall = !rechecking && isBrokenInstall(c);
-    const shadowedBroken = !rechecking && c?.installed === true ? brokenCopies(c).length : 0;
+    const brokenInstall = isBrokenInstall(c);
+    const shadowedBroken = c?.installed === true ? brokenCopies(c).length : 0;
     const subtitle =
       state === "checking"
         ? t("setup.checking")
@@ -233,6 +233,18 @@ export function SetupChecklist() {
                 <Badge tone="failed" icon="warn" data-testid="setup-broken-badge">
                   {t("setup.brokenBadge")}
                 </Badge>
+              ) : null}
+              {rechecking && c ? (
+                <span
+                  className="inline-flex items-center gap-1"
+                  data-testid="setup-rechecking-badge"
+                >
+                  <Loader2
+                    className="size-3 animate-spin text-muted-foreground"
+                    aria-hidden="true"
+                  />
+                  <Badge tone="idle">{t("setup.checking")}</Badge>
+                </span>
               ) : null}
             </div>
             <div

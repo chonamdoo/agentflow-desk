@@ -50,7 +50,7 @@ test("automation precheck validates args and triage report deduplicates issue wo
 
     await page.goto(server.launchUrl);
     await page.goto(`${server.url}/projects/${project.id}/automations/new`);
-    await page.getByRole("textbox", { name: "Name" }).fill("E2E Precheck Automation");
+    await page.getByRole("textbox", { name: "이름", exact: true }).fill("E2E Precheck Automation");
     const promptEditor = page.locator('[contenteditable="true"]').first();
     await promptEditor.click();
     await page.keyboard.type("Run deterministic check.");
@@ -59,7 +59,7 @@ test("automation precheck validates args and triage report deduplicates issue wo
         new URL(res.url()).pathname === "/api/automations/precheck/validate-args" &&
         res.request().method() === "POST",
     );
-    await page.getByRole("button", { name: /^Save$/i }).click();
+    await page.getByRole("button", { name: "저장", exact: true }).click();
     const precheckResponse = await precheckResponsePromise;
     expect(precheckResponse.status()).toBe(200);
 
