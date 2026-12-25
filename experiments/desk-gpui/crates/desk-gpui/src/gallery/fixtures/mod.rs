@@ -51,6 +51,7 @@ pub mod task_pane;
 pub mod theme;
 pub mod thread_composer;
 pub mod thread_working_card;
+pub mod todo_list;
 pub mod turn_diff;
 pub mod workbench_git_pane;
 pub mod workflow_modal;
