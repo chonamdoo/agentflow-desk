@@ -2,7 +2,6 @@ import type { BrokenExecutableCode, SetupCheck, SetupStatus } from "@codeden/con
 import { useQueryClient } from "@tanstack/react-query";
 import {
   Check,
-  ChevronRight,
   Copy,
   Download,
   Loader2,
@@ -30,11 +29,9 @@ type MarkResult = "ok" | "no" | "warn" | "idle" | "skip";
 
 const PENDING_TOOLS: { id: string; label: string }[] = [
   { id: "gh", label: "GitHub CLI" },
-  { id: "git", label: "git identity" },
-  { id: "browser", label: "Browser for agents" },
+  { id: "git", label: "git" },
+  { id: "node", label: "Node.js" },
 ];
-
-const OPTIONAL_PROVIDER_IDS = new Set(["opencode", "cursor"]);
 
 function markResult(state: RowState): MarkResult {
   if (state === "checking" || state === "unknown") return "idle";
@@ -176,13 +173,7 @@ export function SetupChecklist() {
         ...PENDING_TOOLS,
       ];
 
-  const isPrimaryRow = (row: { id: string; check?: SetupCheck }): boolean => {
-    if (OPTIONAL_PROVIDER_IDS.has(row.id)) return row.check?.state === "ok";
-    return true;
-  };
-
-  const primaryRows = sortPrimaryRows(rows.filter(isPrimaryRow), registeredIds);
-  const optionalRows = rows.filter((row) => !isPrimaryRow(row));
+  const primaryRows = sortPrimaryRows(rows, registeredIds);
   const primaryFixableChecks = primaryRows
     .map((row) => row.check)
     .filter((check): check is SetupCheck =>
@@ -336,24 +327,6 @@ export function SetupChecklist() {
       <div className="wlist ds-card-enter" data-testid="setup-checklist">
         {primaryRows.map(renderRow)}
       </div>
-      {optionalRows.length > 0 ? (
-        <details className="wlist ds-card-enter group mt-3" data-testid="setup-optional-providers">
-          <summary className="wrow cursor-pointer list-none select-none text-muted-foreground transition-colors hover:bg-[var(--s2)]/40 hover:text-foreground [&::-webkit-details-marker]:hidden">
-            <ChevronRight
-              className="ic size-4 shrink-0 transition-transform duration-[var(--dur-2)] ease-[var(--e-spring)] group-open:rotate-90"
-              aria-hidden="true"
-            />
-            <span className="t-ui font-medium text-foreground">{t("setup.optionalProviders")}</span>
-            <Chip
-              className="t-3xs py-px px-2 tabular-nums"
-              data-testid="setup-optional-providers-count"
-            >
-              {optionalRows.length}
-            </Chip>
-          </summary>
-          <div className="border-t border-[var(--line)]">{optionalRows.map(renderRow)}</div>
-        </details>
-      ) : null}
       {data && !data.ready ? (
         <Card
           className="mt-4 p-4"

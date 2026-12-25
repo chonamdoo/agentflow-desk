@@ -104,6 +104,7 @@ export function ProjectSettings({ project }: { project: Project }) {
         stacked
       >
         <Segmented<AutonomyLevel | typeof SETTINGS_DEFAULT>
+          wrap
           value={project.autonomy ?? SETTINGS_DEFAULT}
           onChange={(v) =>
             void setSessionDefaults(project, { autonomy: v === SETTINGS_DEFAULT ? null : v })
