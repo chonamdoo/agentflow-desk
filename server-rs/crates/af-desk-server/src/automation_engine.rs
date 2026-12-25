@@ -79,6 +79,7 @@ impl AutomationSchedulerState {
     }
 }
 
+#[derive(Debug)]
 pub enum AutomationExecuteError {
     PolicyDenied(af_protocol::policy::PolicyDenyReason),
     ProviderUpdateInProgress,
