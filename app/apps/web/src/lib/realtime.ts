@@ -96,7 +96,9 @@ function providerViews(): readonly QueryKey[] {
   return [snapshotKey, setupKey, providerAccountsKey, usageKeys.limits];
 }
 
-const SERVER_STATE_VIEWS: readonly QueryKey[] = [setupKey, ["server-deployment"]];
+function serverStateViews(): readonly QueryKey[] {
+  return [setupKey, ["server-deployment"]];
+}
 
 const listeners = new Set<EnvelopeListener>();
 const botListeners = new Set<BotEventListener>();
@@ -389,7 +391,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
       prev.accountScope !== next.accountScope ||
       (prev.auth === "unauthorized" && next.auth === "ok")
     ) {
-      for (const queryKey of SERVER_STATE_VIEWS) void queryClient.invalidateQueries({ queryKey });
+      for (const queryKey of serverStateViews()) void queryClient.invalidateQueries({ queryKey });
     }
     if (
       (prev.auth === "ok" && next.auth !== "ok") ||
