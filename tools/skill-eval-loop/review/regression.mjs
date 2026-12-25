@@ -39,8 +39,8 @@ export const checks = [
   {
     id: "auth", title: "인증 만료",
     expect: "인증 오류가 난 공급자의 로그인 상태만 새로 확인합니다.",
-    target: "setup_status_auth_invalidation_e2e",
-    tests: ["auth_required_turn_refreshes_only_that_providers_cached_login_status"],
+    target: "s8_bundle_1",
+    tests: ["setup_status_auth_invalidation_e2e::auth_required_turn_refreshes_only_that_providers_cached_login_status"],
   },
   {
     id: "skills", title: "도구 권한과 스킬 선택",

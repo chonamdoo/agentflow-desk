@@ -7,7 +7,9 @@ use af_redact::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-use crate::agy_routing::{bounded_trimmed_text, reject_unknown_keys, validate_readonly_web_url};
+pub use crate::agy_routing::{
+    bounded_trimmed_text, reject_unknown_keys, validate_readonly_web_url,
+};
 use crate::decision_grounding::GroundingSummary;
 
 pub const MAX_CLAIMS_PER_LIST: usize = 3;
@@ -30,7 +32,7 @@ pub const MAX_OPTIONS_JSON_BYTES: usize = 32 * 1024;
 pub const MAX_EVIDENCE_JSON_BYTES: usize = 16 * 1024;
 pub const MAX_BLOCK_EVIDENCE_BYTES: usize = 32 * 1024;
 pub const MAX_BLOCK_CLAIMS: usize = 54;
-pub(crate) const GENUI_CONTAINER_PATHS: [&[&str]; 4] =
+pub const GENUI_CONTAINER_PATHS: [&[&str]; 4] =
     [&["content", "payload"], &["content"], &["payload"], &[]];
 pub const EVIDENCE_OUTPUT_DISPLAY_LINES: usize = 6;
 
@@ -89,7 +91,7 @@ const EVIDENCE_TOP_LEVEL_KEYS: [&str; 7] = [
     "triangulation",
 ];
 
-fn is_zero(value: &u32) -> bool {
+pub fn is_zero(value: &u32) -> bool {
     *value == 0
 }
 
@@ -1168,7 +1170,7 @@ pub(crate) fn non_empty_str_field<'a>(obj: &'a Map<String, Value>, key: &str) ->
         .filter(|s| !s.is_empty())
 }
 
-pub(crate) fn genui_block_kind(root: &Map<String, Value>) -> Option<String> {
+pub fn genui_block_kind(root: &Map<String, Value>) -> Option<String> {
     let content = root.get("content").and_then(Value::as_object);
     let payload = root.get("payload").and_then(Value::as_object);
     [Some(root), content, payload]

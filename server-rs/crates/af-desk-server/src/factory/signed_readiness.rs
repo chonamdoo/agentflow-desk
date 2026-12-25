@@ -1,4 +1,4 @@
-use crate::routes_batch3::mobile_crypto::verify_p256_der_signature;
+use crate::p256_verify::verify_p256_der_signature;
 use af_review_gate::{
     readiness::{Target, private_directory},
     sha256_hex,
@@ -1470,7 +1470,7 @@ mod tests {
     }
 
     impl TempEnv {
-        fn new(label: &str) -> Self {
+        pub fn new(label: &str) -> Self {
             let unique = format!(
                 "af-sr-{label}-{}-{}",
                 std::process::id(),

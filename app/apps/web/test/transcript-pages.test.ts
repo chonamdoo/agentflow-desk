@@ -2,7 +2,7 @@ import type { ItemRecord, SessionSnapshot, Turn } from "@codeden/contracts";
 import { beforeEach, describe, expect, it } from "vitest";
 import { MockWorld } from "@/lib/api/mock/world";
 import { applyTranscriptMessage } from "@/lib/transcript/apply-transcript";
-import { mergeTranscripts } from "@/lib/transcript/merge";
+import { coversTranscript, mergeTranscripts } from "@/lib/transcript/merge";
 import { transcriptFromSnapshot } from "@/lib/transcript/reducer";
 import { buildTimeline, latestFollowups } from "@/lib/transcript/timeline";
 import { useTranscriptsStore } from "@/stores/transcripts";
@@ -144,5 +144,30 @@ describe("transcripts store", () => {
     expect(rootTurns(loaded())).toEqual(["u6", "u7", "u8", "u9", "u10"]);
     expect(loaded().items["in-1"]).toBeUndefined();
     expect(rootItems(loaded())?.at(-1)).toBe("out-10");
+  });
+
+  it("adopts a changed limitResume at the same seq", () => {
+    const { load } = useTranscriptsStore.getState();
+    const scheduled = {
+      state: "scheduled" as const,
+      failedTurnId: "u9",
+      resumeAt: at(30),
+      reason: null,
+    };
+    const stopped = {
+      state: "not_scheduled" as const,
+      failedTurnId: "u9",
+      resumeAt: null,
+      reason: "setting_off",
+    };
+    const basePage = page(10, 6, 9);
+    load({ ...basePage, session: { ...basePage.session, limitResume: scheduled } });
+    const next: SessionSnapshot = {
+      ...basePage,
+      session: { ...basePage.session, limitResume: stopped },
+    };
+    expect(coversTranscript(loaded(), transcriptFromSnapshot(next))).toBe(false);
+    load(next);
+    expect(loaded().limitResume).toEqual(stopped);
   });
 });

@@ -199,7 +199,7 @@ pub(crate) struct WorkbenchSessionSlot {
 }
 
 impl WorkbenchSessionSlot {
-    fn new() -> Self {
+    pub fn new() -> Self {
         let (broadcast, _) = broadcast::channel(64);
         Self {
             running: Mutex::new(None),
@@ -800,7 +800,7 @@ impl LiveBrowserManager {
     }
 
     #[cfg(feature = "test-support")]
-    pub(crate) fn allow_test_bot_fixture_port(&self, port: u16) {
+    pub fn allow_fixture_port(&self, port: u16) {
         if port != 0
             && let Ok(mut guard) = self.allowed_test_bot_ports.write()
         {

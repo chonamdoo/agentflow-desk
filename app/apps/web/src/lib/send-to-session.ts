@@ -19,10 +19,12 @@ export async function sendToSession(
       "Verified material references are not supported on this route",
     );
   }
-  await client.orchestration.send(
-    session.role,
-    session.projectId,
-    input,
-    mode === "steer" ? "steer" : "queue",
-  );
+  const whenBusy = mode === "steer" ? "steer" : "queue";
+  if (opts?.clientMessageId) {
+    await client.orchestration.send(session.role, session.projectId, input, whenBusy, {
+      clientMessageId: opts.clientMessageId,
+    });
+  } else {
+    await client.orchestration.send(session.role, session.projectId, input, whenBusy);
+  }
 }

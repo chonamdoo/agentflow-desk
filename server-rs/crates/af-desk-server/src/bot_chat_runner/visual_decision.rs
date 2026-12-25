@@ -31,14 +31,14 @@ impl Drop for DecisionFormat {
     }
 }
 
-pub(crate) fn supported_subscription(model: &ChatTurnModel) -> bool {
+pub fn supported_subscription(model: &ChatTurnModel) -> bool {
     model.subscription_only
         && SupportedProvider::from_id(&model.provider)
             .is_ok_and(|provider| provider.supports_visual_decision(&model.model))
 }
 
 impl DecisionFormat {
-    fn new(provider: &str, dir: &Path) -> Result<Self, CliTurnError> {
+    pub fn new(provider: &str, dir: &Path) -> Result<Self, CliTurnError> {
         let provider = SupportedProvider::from_id(provider).map_err(|_| unsupported())?;
         Self::for_output(
             provider.descriptor().models.visual_decision,

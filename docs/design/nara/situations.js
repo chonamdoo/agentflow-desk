@@ -209,6 +209,22 @@ si(g11,'askph','어느 달력에서 읽을지 고를 때',()=>AQ('어느 달력�
 si(g1,'new','이슈를 골라 시작할 때',()=>G('함께 보내는 이슈',[['issue','#118 설정 화면의 회색 글자','','빼기',T('이슈를 뺐어요')]]))
 si(g5,'chat','Threads에 못 올렸을 때',()=>Bbad('올리지 못했어요','글은 남아 있어요.','다시 하기',T('올렸어요')))
 si(g10,'st_pair','접속 비밀번호가 틀렸을 때',()=>Bbad('비밀번호가 달라요','다시 적어 주세요.','다시 적기','go:st_pair'),'only')
+const PRI=(n,t,k='go',s='')=>[k=='bad'?'bad':k=='go'?'on':k=='run'?'':'dn0','pr',`#${n} ${t}`,{go:'머지 가능',dr:'초안',run:'검사 중',bad:'실패'}[k],'go:pr1',s,'stt '+(k=='bad'?'wn':k)]
+const ISI=(n,t)=>['on','issue',`#${n} ${t}`,'열림','go:issue1','','stt']
+const OVD={
+out:{v:'6',n:2,L:[['','card','저장 실패 원인.md','14:20','sheet:n_rs_1'],['','img','고친 뒤 화면.png','13:41','sheet:n_rs_2'],['','play','저장 30번 반복.mp4','13:38','pan:out'],['','list','기기별 결과표','13:30','pan:out'],['','chart','앱이 죽는 비율','13:12','pan:num'],['','card','배포 안내 초안','12:58','pan:out']]},
+todo:{v:'7/12',L:[['','run','걸음 수 기록 바로잡기',who('codex'),'pan:todo'],['','ring','실제 기기에서 저장 확인',who('나'),'pan:todo'],['','ring','고친 버전 다시 배포',who('claude'),'pan:todo'],['','ring','잘못 적힌 기록 1,400건 정리',who('codex'),'pan:todo'],['','ring','사용자에게 알리는 글',who('claude'),'pan:todo'],...['원인 찾기','저장 방식 고치기','리뷰','되돌리는 방법 정하기','저장 30번 반복','PR 만들기','5%에게 배포'].map((t,n)=>['dn0','ok',t,who(['claude','codex','agy','claude','own','codex','나'][n]),'pan:todo'])]},
+diff:{v:'+1,284 −306'},
+links:{v:'18',L:[PRI(482,'저장 방식 고침','go','검사 14개 통과'),PRI(491,'걸음 수가 두 배로 적히는 문제','run'),PRI(490,'저장에 실패하면 다시 시도','go'),PRI(488,'새 OS에서 파일 여는 방식을 하나로','dr'),PRI(487,'저장 테스트를 기기마다 반복','go'),PRI(486,'오류 보고에 OS 버전 넣기','bad'),PRI(485,'기록 화면의 빈 줄','go'),PRI(484,'운동 종류 고르기를 빠르게','dr'),PRI(483,'심박수 단위 표시','dr'),PRI(478,'배포 비율을 서버에서 정하기','go'),PRI(476,'알림 글자가 잘리는 문제','go'),PRI(475,'쓰지 않는 저장 코드 지우기','dr'),PRI(471,'기록 내보내기','dr'),PRI(469,'어두운 화면의 버튼 색','go'),PRI(466,'목록을 다시 그리는 횟수 줄이기','dr'),ISI(479,'새 OS에서 저장 실패'),ISI(480,'걸음 수가 두 배로 적힘'),ISI(474,'저장 버튼이 늦게 눌림')]},
+files:{v:'4',L:[['','folder','오류 보고 3,180건','','pan:files'],['','img','사용자가 보낸 화면.png','','pan:files'],['','card','지난 배포 기록.txt','','pan:files'],['','card','기기 목록.csv','','pan:files']]},
+live:{v:'2'},
+side:{v:'3',L:[['','say','저장 실패를 막는 다른 방법','','pan:side'],['','say','1,400건을 되돌려도 되나','','pan:side'],['','say','iPhone에도 같은 문제가 있나','','pan:side']]},
+num:{v:'0.1%'},hist:{v:'31'}}
+const ovc=(full,t,x)=>{const set={ov:2,px:0,pm:0,open:{ov_links:1},...x};SIT.push({g:'오른쪽 목록',k:'chat',t,full,set,b:()=>'',v:()=>{const k={...S};Object.assign(S,structuredClone(set),{job:'J05',at:'chat',pan:'',cd:''});const h=`<div class="ovp" inert>${rstk(1,1)}</div>`;Object.assign(S,k);return h}})}
+ovc('가득 참','오른쪽 목록이 끝까지 찼을 때',{mo:3})
+ovc('가득 참 + Pixel 10','목록이 가득 차고 Android 에뮬레이터가 떠 있을 때',{mo:4,lv:'and'})
+ovc('가득 참 + iPhone 17','목록이 가득 차고 iOS 시뮬레이터가 떠 있을 때',{mo:4,lv:'ios'})
+ovc('작은 화면 접음','떠 있는 작은 화면을 접었을 때',{mo:4,lv:'and',pm:1})
 const SG=[...new Set(SIT.map(x=>x.g))]
 const qa0=(t,b)=>SIT.push({g:g12,k:'qme',t,b,nol:1})
 qa0('확인 목록이 아직 없을 때',()=>AQ('직접 볼 것을 정리할까요?','AI가 이 대화에서 고친 것을 보고 확인할 것을 적어요. AI가 한 번 더 답하는 만큼 사용량이 늘어요.',[],act(T('확인 목록을 부탁했어요'),'확인 목록 만들기','p')))

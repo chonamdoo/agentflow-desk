@@ -21,7 +21,7 @@ use crate::bot_chat_runner::{
     resolve_bot_provider_target,
 };
 use crate::event_hub::{Batch4State, sync_db_events_and_notify};
-use crate::routes_batch1::run_db;
+use crate::http_primitives::run_db;
 use crate::routes_batch3::Batch3State;
 use crate::workflow_runtime::skills::{
     build_workflow_skill_audit_records, format_workflow_step_prompt,
@@ -833,7 +833,7 @@ pub fn spawn_workflow_runtime(
     let make_real_runner = || {
         Arc::new(RealBotWorkflowStepRunner::new(BotChatRuntime {
             db: Arc::clone(&db),
-            state: Arc::clone(&state),
+            state: Arc::clone(&state.bot),
             realtime: Arc::clone(&realtime),
             data_dir: data_dir.clone(),
         })) as Arc<dyn WorkflowStepRunner>
@@ -881,7 +881,7 @@ pub fn spawn_workflow_runtime(
         runner,
         format!("wf-exec-{}", new_uuid()),
     ));
-    let notify = Arc::clone(&state.workflow_notify);
+    let notify = Arc::clone(&state.bot.workflow_notify);
     let mut event_rx = realtime.subscribe();
     let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_WORKFLOW_STEPS));
     let in_flight: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));

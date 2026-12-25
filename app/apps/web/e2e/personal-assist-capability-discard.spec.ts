@@ -298,10 +298,7 @@ async function startRealServerRelay(upstreamUrl: string, token: string) {
           res.end(payload);
           return;
         }
-        if (
-          url.pathname === "/api/personal-assist/suggestions/evaluate" &&
-          req.method === "POST"
-        ) {
+        if (url.pathname === "/api/personal-assist/suggestions/evaluate" && req.method === "POST") {
           control.suggestionsEvaluated = true;
           const payload = Buffer.from(
             JSON.stringify({

@@ -1,3 +1,4 @@
+import type { Project } from "@codeden/contracts";
 import { Link, useParams, useRouterState } from "@tanstack/react-router";
 import { Folder, Menu, MessagesSquare, ShieldCheck } from "lucide-react";
 import { useEffect, useRef } from "react";
@@ -5,7 +6,7 @@ import { Button } from "@/components/ui/button";
 import { Sheet, SheetContent, SheetDescription, SheetTitle } from "@/components/ui/sheet";
 import { TooltipDisabledProvider } from "@/components/ui/tooltip";
 import { useI18n } from "@/lib/i18n";
-import { useSnapshot } from "@/lib/queries";
+import { useSnapshotData } from "@/lib/queries";
 import { cn } from "@/lib/utils";
 import { useViewport } from "@/lib/viewport";
 import { useLayoutStore } from "@/stores/layout";
@@ -71,6 +72,8 @@ export function MobileNavDrawer() {
   );
 }
 
+const EMPTY_PROJECTS: Project[] = [];
+
 export function MobileBottomNav({
   activeTab,
   showBots,
@@ -78,13 +81,12 @@ export function MobileBottomNav({
   activeTab: MobileTabId | null;
   showBots: boolean;
 }) {
-  const { data: snapshot } = useSnapshot();
+  const projects = useSnapshotData((s) => s.projects, EMPTY_PROJECTS);
   const params = useParams({ strict: false }) as { projectId?: string };
   const setNavOpen = useUiStore((s) => s.setNavOpen);
   const { t } = useI18n();
   const confirmCount = useConfirmCount();
 
-  const projects = snapshot?.projects ?? [];
   const lastProjectId = useLayoutStore((s) => s.lastConversation?.projectId);
   const open = projects.filter((project) => !project.archivedAt);
   const activeProject =

@@ -2,7 +2,6 @@ import {
   type FactorySpotChecks,
   SPOT_CHECK_WINDOW_DAYS,
   type SpotCheckReason,
-  type SpotCheckState,
   spotCheckProblemPercent,
 } from "@codeden/contracts";
 
@@ -31,13 +30,6 @@ export const SPOT_CHECK_REASON: Record<SpotCheckReason, { label: string; title: 
     label: "Large change",
     title: "It was allowed past the size limit: always checked",
   },
-};
-
-/** What a person found. */
-export const SPOT_CHECK_STATE: Record<SpotCheckState, string> = {
-  pending: "Waiting for a look",
-  looks_good: "Looks good",
-  problem: "Found a problem",
 };
 
 /** "10% of automatic merges, plus untrusted-author work and large changes", or that it is off. */

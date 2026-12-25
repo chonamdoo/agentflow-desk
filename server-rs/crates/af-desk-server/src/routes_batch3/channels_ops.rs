@@ -17,8 +17,9 @@ use sha2::{Digest, Sha256};
 
 use crate::approved_recall::RecallProjectScope;
 use crate::auth::IngressMode;
+use crate::batch1_context::db_error_response;
 use crate::features::read_api::registry::Registry;
-use crate::routes_batch1::{db_error_response, run_db};
+use crate::http_primitives::run_db;
 use crate::routes_batch3::Batch3Context;
 use crate::routes_batch3::connectors_runtime::{
     WEBHOOK_SIGNING_NAMES, hydrate_connector_status, load_connector_secrets, messenger_account,
@@ -203,7 +204,7 @@ fn visible_channel_tickets(
 pub async fn handle_channel_ingress_or_status(ctx: &Batch3Context<'_>) -> Response<Full<Bytes>> {
     let b1 = ctx.as_batch1();
     let vault = resolve_vault(ctx);
-    let scope = crate::mobile_project_guard::request_read_scope(ctx);
+    let scope = crate::routes_batch3::request_read_scope(ctx);
     let res = run_db(ctx.db, move |db| {
         let connectors = visible_connectors(db, &scope)?;
         let pairings = visible_channel_pairings(db, &scope)?;
@@ -242,7 +243,7 @@ pub async fn handle_channel_tickets(
     let b1 = ctx.as_batch1();
     if sub == "/tickets" || sub == "/tickets/" {
         if *method == Method::GET {
-            let scope = crate::mobile_project_guard::request_read_scope(ctx);
+            let scope = crate::routes_batch3::request_read_scope(ctx);
             let res = run_db(ctx.db, move |db| visible_channel_tickets(db, &scope)).await;
             return Some(match res {
                 Ok(tickets) => json_response_opts(
@@ -567,7 +568,7 @@ pub(crate) async fn hand_over_channel_text(
     })
     .await;
     if matches!(handoff, Ok(ChannelHandoff::Queued(_))) {
-        ctx.state.webhook_wake_notify.notify_one();
+        ctx.state.bot.webhook_wake_notify.notify_one();
     }
     handoff
 }
@@ -2104,7 +2105,7 @@ async fn handle_signed_webhook(
         return db_error_response(err, &b1);
     }
     if any_fresh {
-        ctx.state.webhook_wake_notify.notify_one();
+        ctx.state.bot.webhook_wake_notify.notify_one();
     }
     let status = if failed_bots.is_empty() {
         StatusCode::OK
