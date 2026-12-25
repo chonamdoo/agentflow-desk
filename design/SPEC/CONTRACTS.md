@@ -685,11 +685,31 @@ export function scopeExecArgv(run: string, task: string, attempt: number, status
 
 메시지, steer, interrupt, 도구 승인 질문의 응답, 메시지 큐는 CodeDen 그대로다. af를 부르지 않는다. 일반 Desk 세션의 워크트리 등록·보관·기간 정리·수동 삭제는 §49를 따른다.
 
-- **손으로 압축 (`#2831`).** `POST /api/sessions/:id/compact`는 도는 턴만 멈춘다. 줄 선 말은 지우지 않고 압축한 뒤 차례로 보낸다. 쉬는 대화를 압축하면 남아 있던 말은 그대로 두고, 압축 때문에 보내지 않는다. 응답 `status`는 압축 전 상태가 `idle`이 아니고 줄 선 말이 남으면 `queued`, 나머지는 `idle`이다. 자동 압축도 줄 선 말을 건드리지 않는다. `stop`과 `interrupt`는 이전처럼 줄 선 말을 취소한다.
+- **손으로 압축 (`#2831`).** `POST /api/sessions/:id/compact`는 도는 턴만 멈춘다. 줄 선 말은 지우지 않고 압축한 뒤 차례로 보낸다. 쉬는 대화를 압축하면 남아 있던 말은 그대로 두고, 압축 때문에 보내지 않는다. 응답 `status`는 압축 전 상태가 `idle`이 아니고 줄 선 말이 남으면 `queued`, 나머지는 `idle`이다. 자동 압축도 줄 선 말을 건드리지 않는다. `stop`과 `interrupt`는 이전처럼 줄 선 말을 취소한다. 멈춘 말(`#3192`)은 누가 부르든 취소하지 않는다.
 
 - **프로젝트 주석 금지 정책 diff 결과 (`commentPolicy`).** `POST /api/sessions/:id/diff` 응답의 선택적 읽기 전용 필드다. 해당 프로젝트의 `noCommentPolicy`가 `true`일 때만 `af-adr-lint` 주석 검사기로 diff 추가 줄(Rust, TS/JS, Kotlin, Swift, Python)을 검사해 `{"checked":true,"violations":[{"file","line","kind","rule","message"}],"totalCount":N,"truncated":bool,"partialContext":bool}` 형식으로 싣는다. `noCommentPolicy`가 `false`이거나 부재하면 검사하지 않고 키를 생략한다. `truncated`는 `violations` 목록이 상한(200건)으로 잘렸거나, 입력 diff가 상한으로 잘려 검사하지 못한 추가 줄이 있거나, 워크트리 전체 본문 읽기 상한(2 MiB/파일·누적 16 MiB·256파일)을 초과한 경우 `true`다. `partialContext`는 전체 파일 본문 대신 diff 변경 구간(`synthesize_content`)만으로 검사한 지원 언어 파일이 1개 이상 있을 때(과거 기록 diff, 본문 읽기 상한 초과, 심볼릭 링크·비정규 파일·디스크 부재·본문 불일치 폴백) `true`다. 표시 전용이며 `af`를 부르지 않고 `run.done`을 막지 않는다.
 
-- **줄 선 말 (`#2828`).** 답변 중에 보낸 말은 줄을 서고 앞 턴이 끝나면 차례로 나간다. `POST /api/sessions/:id/queue/:messageId/send-now`는 도는 턴을 멈추고 고른 말을 다음 턴으로 보낸다. 나머지 말은 순서를 지킨다. 어느 프로바이더든 같다(`capabilities.steer`를 보지 않는다). 도는 턴이 없어도 고른 말을 보낸다. 이미 나갔거나 지운 말은 `409 already_sent`다. 그 턴의 권한은 보낸 쪽과 누른 쪽 가운데 좁은 쪽이다. 소유자는 모든 말을 고치고(`PATCH`) 지우고(`DELETE`) 지금 보낼 수 있다. `mobile:standard`는 허용된 프로젝트의 일반 대화와 PM 대화에서 사람이 보낸 말을 지우고 지금 보낼 수 있다(§7.6). 내용은 소유자만 고친다. 휴대폰의 고치기, 홈 대화와 `af` 작업에 줄 선 말, 봇이나 서버가 넣은 말, 보낸 쪽이 적히지 않은 말은 `403 owner_required`, 다른 프로젝트는 없는 대화와 같은 `404 session_not_found`, `mobile:readonly`는 `403 forbidden`이고 모두 쓰기 0이다.
+- **줄 선 말 (`#2828`).** 답변 중에 보낸 말은 줄을 서고 앞 턴이 끝나면 차례로 나간다. 멈춘 말(`#3192`)과 그 뒤에 선 말은 소유자가 멈춘 말을 보내거나 지울 때까지 기다린다. 소유자의 지금 보내기와 바로 보내기는 예외다. `POST /api/sessions/:id/queue/:messageId/send-now`는 도는 턴을 멈추고 고른 말을 다음 턴으로 보낸다. 나머지 말은 순서를 지킨다. 어느 프로바이더든 같다(`capabilities.steer`를 보지 않는다). 도는 턴이 없어도 고른 말을 보낸다. 이미 나갔거나 지운 말은 `409 already_sent`다. 그 턴의 권한은 보낸 쪽과 누른 쪽 가운데 좁은 쪽이다. 소유자는 모든 말을 고치고(`PATCH`) 지우고(`DELETE`) 지금 보낼 수 있다. `mobile:standard`는 허용된 프로젝트의 일반 대화와 PM 대화에서 사람이 보낸 말을 지우고 지금 보낼 수 있다(§7.6). 멈춘 말은 예외이며 소유자만 지우고 보낸다. 내용은 소유자만 고친다. 휴대폰의 고치기, 홈 대화와 `af` 작업에 줄 선 말, 봇이나 서버가 넣은 말, 보낸 쪽이 적히지 않은 말은 `403 owner_required`, 다른 프로젝트는 없는 대화와 같은 `404 session_not_found`, `mobile:readonly`는 `403 forbidden`이고 모두 쓰기 0이다.
+- **멈춘 말 (`#3192`).** 휴대폰 연결을 끊으면 그 휴대폰이 보낸 줄 선 말을 멈춘 말(`held`)로 바꾼다. 끊음은 소유자의 기기 하나 해제와 전체 해제, 휴대폰의 연결 해제와 로그아웃, 키가 바뀌어 서버가 한 해제, 연결 기한 만료를 말한다. 휴대폰 권한은 끊고 다시 연결해 줄이므로 권한 줄이기도 같은 규칙을 따른다.
+  - 서버는 줄 선 말마다 로그인 정보에서 확인한 보낸 휴대폰을 저장한다. 요청 본문이 적은 값은 쓰지 않는다.
+  - 서버는 줄 선 말을 시작하기 직전에도 보낸 휴대폰이 아직 연결돼 있는지 확인한다. 연결이 없으면 시작하지 않고 멈춘 말로 바꾼다. 서버를 다시 켜도 같다.
+  - 같은 휴대폰을 다시 연결해도 멈춘 말은 풀리지 않는다.
+  - 멈춘 말 뒤에 선 말은 보낸 사람과 관계없이 기다린다. 멈춘 뒤에 새로 보낸 말도 뒤에 줄을 선다.
+  - 멈춘 말은 `send-now`와 `DELETE`로만 없어진다. 소유자만 부를 수 있다. 내용 고치기(`PATCH`)도 소유자만 한다. 자동으로 보내기, 대화 복구, 다시 시작을 비롯한 다른 길은 멈춘 말을 시작하지 않는다.
+  - `stop`, `interrupt`, 바로 보내기(`message`·`send`·`respond`, `whenBusy: "interrupt"`)는 멈춘 말을 취소하지 않는다. 뒤에 선 평소의 줄 선 말은 지금처럼 취소한다.
+  - 소유자의 바로 보내기는 새 말을 바로 보내고 멈춘 말은 그 자리에 남는다. 소유자가 아닌 호출자의 바로 보내기는 멈춘 말 뒤에 줄을 선다.
+  - 소유자가 멈춘 말을 보내거나 지우면 뒤의 말은 자동으로 차례로 나간다. 뒤의 말 가운데 끊긴 휴대폰의 말은 다시 멈춘 말이 된다.
+  - 휴대폰은 멈춘 말 뒤에 선 말을 지금 보내 순서를 앞지를 수 없다(`403 owner_required`). 지우기는 지금 규칙대로 한다.
+  - 소유자가 보낸 멈춘 말의 권한은 지금 규칙대로 보낸 쪽과 누른 쪽 가운데 좁은 쪽이다.
+  - 턴 상태는 `queued` 그대로다. 멈춘 말과 그 뒤의 말만 남고 도는 턴이 없으면 대화 상태는 `idle`이다(압축 응답의 `status`도 같다). `stop` 뒤에는 지금처럼 `stopped`다.
+  - 이미 도는 턴은 이 항목이 바꾸지 않는다.
+  - 멈춘 말이 있는 대화는 보관할 수 없다. `POST /api/sessions/:id/archive`는 호출자와 `force`에 관계없이 `409 held_messages_pending`으로 거절하고, `message`로 멈춘 말을 먼저 보내거나 지우라고 알린다. 거절하면 아무것도 바꾸지 않는다. 도는 턴, 터미널, 줄 선 말, 워크트리는 그대로다.
+  - 새 대화 시작(`start-fresh`)이 보관할 PM·오케스트레이터 대화에 멈춘 말이 있으면 같은 코드로 거절한다. 대화를 보관하지도 새로 만들지도 않는다. 자동으로 하는 보관은 멈춘 말이 있는 대화를 건너뛴다.
+  - 프로젝트에 멈춘 말이 있는 대화가 하나라도 있으면 프로젝트 보관(`DELETE /api/projects/:id`와 `af project remove`를 부르는 길)을 같은 `409 held_messages_pending`으로 거절한다. `af`를 실행하기 전에 확인하고, 거절하면 아무것도 바꾸지 않는다.
+  - `stop`한 대화(`stopped`)에서도 소유자는 멈춘 말을 `send-now`로 보낼 수 있다.
+  - 이미 보관한 대화에 멈춘 말이 있으면 소유자가 보관을 풀고 보내거나 지운다. 보관을 풀지 않아도 소유자의 `DELETE`는 멈춘 말에 한해 된다(`409 session_archived`·`409 role_session_archived`의 예외). `send-now`와 `PATCH`는 지금처럼 거절한다. 지운 뒤에도 보관한 대화에서는 뒤의 말을 시작하지 않는다.
+  - **업그레이드.** 이 규칙 전에 줄 선 말 가운데 휴대폰 권한(`mobile:standard`)으로 적힌 말은 보낸 기기를 알 수 없으므로 모두 멈춘 말로 바꾼다. 보낸 쪽 기록이 없는 말도 멈춘다. 서버는 새 판으로 처음 켤 때, 줄 선 말을 하나라도 시작하기 전에 바꾸고 확인함 행도 만든다. 두 번 켜도 결과는 같다. 기기 이름은 `null`이다.
+  - **응답과 사건.** 줄 선 말에 선택 필드 `state`(`"held"`만, 없으면 평소의 줄 선 말), `heldReason`(`"phone_access_changed"`), `deviceName`(문자열 또는 `null`)을 더한다. `deviceName`은 소유자 응답에만 싣는다. `GET /api/sessions/:id/queue`, 대화 읽기, 지우기·보내기 응답의 `messages`가 같은 값을 싣는다. 말이 멈추면 같은 `id`로 `message.queued`를 다시 보내고 `session.updated`를 보낸다. 새 사건 이름과 `message.dequeued`의 새 이유는 더하지 않는다. 기기 번호는 앱에 보내지 않는다.
 
 ---
 
@@ -726,7 +746,7 @@ export function scopeExecArgv(run: string, task: string, attempt: number, status
 - **개인 OAuth 복귀(#2031).** 로컬 설치 소유자가 개인 연결 로그인을 시작한 동안에만 별도 `127.0.0.1:0` 수신기를 연다. 서버가 정한 포트와 경로에 도착한 GET에서 정확한 Host, 단 하나의 상태값과 코드, 유효 기한을 확인한다. Host와 상태값을 모두 확인한 오류·취소, 기한 만료, 첫 유효 응답 뒤에만 닫는다. 잘못된 오류·취소는 거절하고 계속 기다린다. 쿠키, 설치 토큰, API, 정적 파일은 제공하지 않는다. 코드를 화면·로그·URL 재전송에 남기지 않는다. 기존 Desk 리스너와 원격 세션에는 인증 예외를 추가하지 않는다. 복귀 수신만으로 계정을 연결하지 않는다.
 - **개인 계정(#1999).** §26.10의 기기 조회는 연결된 소유자와 `mobile:standard`의 명시적 동의 범위로 제한한다. 이 절의 기존 거절 경로와 설치 토큰 경계를 유지한다. 모바일과 원격 브라우저에는 인증 화면의 제어권을 넘기지 않는다.
 - **일반 세션 워크트리 수동 삭제(#2324).** `GET /api/sessions/:id/worktree-removal`과 `POST /api/sessions/:id/worktree-removal`은 소유자(`desktop_owner` 또는 `ssh_attach`, §49.5)만 호출할 수 있다. 모바일·봇·세션 주체는 `403 owner_required`로 거절한다.
-- **휴대폰의 줄 선 말(#2817).** `mobile:standard`는 허용된 프로젝트의 일반 대화와 PM 대화에서 사람이 보낸 줄 선 말을 지우고(`DELETE /api/sessions/:id/queue/:messageId`) 보낼(`POST /api/sessions/:id/queue/:messageId/send-now`) 수 있다. 어느 기기에서 보낸 말인지는 가리지 않는다. 입력창에서 온 줄 선 말의 내용은 소유자만 고친다(`403 owner_required`). 보낸 말은 처음 보낸 쪽과 보내기를 누른 쪽 중 낮은 권한으로 실행한다. `mobile:readonly`는 `403 forbidden`이다. 허용되지 않은 프로젝트의 대화는 없는 대화와 똑같이 `404 session_not_found`로 답한다.
+- **휴대폰의 줄 선 말(#2817).** `mobile:standard`는 허용된 프로젝트의 일반 대화와 PM 대화에서 사람이 보낸 줄 선 말을 지우고(`DELETE /api/sessions/:id/queue/:messageId`) 보낼(`POST /api/sessions/:id/queue/:messageId/send-now`) 수 있다. 어느 기기에서 보낸 말인지는 가리지 않는다. 다만 멈춘 말(§7.4, `#3192`)은 어느 휴대폰도 지우거나 보낼 수 없다. 입력창에서 온 줄 선 말의 내용은 소유자만 고친다(`403 owner_required`). 보낸 말은 처음 보낸 쪽과 보내기를 누른 쪽 중 낮은 권한으로 실행한다. `mobile:readonly`는 `403 forbidden`이다. 허용되지 않은 프로젝트의 대화는 없는 대화와 똑같이 `404 session_not_found`로 답한다. 멈춘 말을 지우거나 보내려는 호출은 `403 owner_required`이고 쓰기 0이다.
 - **승인한 메시지 보내기(#2877).** `mobile:standard`는 이미 승인된 외부 전송 한 건을 내보내는 `POST /api/connectors/:id/send-execute`만 호출할 수 있다. 서버는 승인, 내용, 받는 곳, 정책 번호를 다시 검사하고, 프로젝트가 제한된 세션은 다른 프로젝트의 봇을 보낼 수 없다. `mobile:readonly`와 그 밖의 `/api/connectors` 쓰기는 `403`으로 거절한다. 실패하거나 같은 승인으로 다시 부르면 응답의 `delivery.state`가 `sent`, `not_sent`, `unknown` 가운데 하나를 알린다. 서버는 스스로 다시 보내지 않으며, `requestAgainOnFailure`는 나가지 않은 것이 확실할 때만 같은 내용의 새 승인을 만든다. 비상 정지 중이거나 봇이 멈췄으면 만들지 않는다.
 - `/ws/pty`는 모바일 세션(`mobile:standard`·`mobile:readonly`, 프로젝트 제한 여부와 무관)이 열 수 없다. 서버는 연결을 올리기 전에 `403 forbidden`으로 거절하고 셸을 시작하지 않는다. 소유자 연결과 SSH 연결의 권한은 바꾸지 않는다.
 
@@ -1272,6 +1292,7 @@ CREATE TABLE meta  (k TEXT PRIMARY KEY, v TEXT);
 - **일반 Desk 세션 워크트리 생성 출처 (`sessions.worktree_origin`).** 일반 Desk 세션의 `sessions.worktree_origin TEXT NOT NULL DEFAULT 'unknown'`은 §49의 생성 출처다(`desk_created` | `external` | `unknown`). 같은 세션의 `session_worktree_identity:<sessionId>`와 함께 검증한다. 이 열은 Desk의 파일 삭제 권한에만 사용한다.
 - **예산 알림 (`inbox_items`, #2651).** 사용량 기록, `PUT /api/usage/settings`, `usage`를 담은 `PATCH /api/settings` 뒤에 예산의 아는 지출이 `warnAtPercent` 또는 한도에 닿으면 기존 종류 `message`(`notify: needs_you`, `priority: normal`)로 행 하나를 만든다. `id`는 `budget:<budgetId>:<periodStart>:<warn|exceeded>@<기준 금액>`이고(기준 금액은 그 알림이 생기는 USD 금액, 예: 한도 50, 80%면 `warn@40`과 `exceeded@50`) 같은 `id`는 처리하거나 치운 뒤에도 다시 만들지 않는다. 예산마다 열린 알림은 하나이며, 새 알림이 생기거나 기준 금액이 바뀌거나 예산을 지우거나 끄면 앞의 알림을 `resolved`로 바꾼다. 기간이 끝났다는 까닭만으로 바꾸지 않는다. `projectId`는 예산의 프로젝트이고 전체 예산은 `null`이다. 예산에 적힌 등록 id와 저장 id는 같은 프로젝트로 보며, 예산 금액과 알림이 같은 방법으로 찾는다. 제목에 기간, 프로젝트, 아는 금액과 한도를 적고, 가격을 모르는 사용량이 있으면 그 사실도 적는다. 아는 지출만으로 기준에 닿지 않으면 만들지 않는다. 알리기만 하고 실행은 멈추지 않는다.
 - **예산의 하루와 한 달 (#2651).** 예산 알림과 `tzOffsetMinutes`를 보내지 않은 `GET /api/usage/budgets`는 같은 함수로 기간을 센다. 시간대는 `usage-settings.json`의 `timezone`이고, `null`이면 서버 컴퓨터의 시간대다. `tzOffsetMinutes`를 보낸 요청은 그 값을 쓴다.
+- **멈춘 말 알림 (`inbox_items`, `#3192`).** 대화에 멈춘 말이 하나라도 있으면 기존 종류 `message`(`notify: needs_you`, `priority: high`)의 행을 대화마다 하나 둔다. `id`는 `held:<sessionId>`이고 `sessionId`·`projectId`는 그 대화의 값이다. 제목은 `멈춘 말이 있어요 · <대화 제목>`이고 `body`는 `null`이다. 말의 내용은 싣지 않는다. 행을 만들거나 닫힌 행을 다시 열 때 `inbox.created`를 남긴다. 이미 열려 있으면 더 만들지 않는다. 그 대화의 멈춘 말이 모두 없어지면 같은 트랜잭션에서 행을 `resolved`(`resolution: {"by":"codeden","note":"…"}`)로 바꾸고 `inbox.updated`를 남긴다. 소유자가 행을 치워도 멈춘 말은 남으며, 새로 멈춘 말이 생기면 행을 다시 연다. 소유자가 아닌 호출자는 이 행을 `resolve`·`dismiss`할 수 없다(`403 owner_required`, 묶음 `dismiss`는 이 행을 건너뛴다).
 
 ### 20.3 서버 메모리의 계산 INBOX (A/B)
 
@@ -5285,3 +5306,7 @@ PA03이 브라우저의 복귀 응답을 놓치지 않도록 §7.6과 §26.10에
 | 2 | §26 결정 카드 5항에 `file_not_found`·`line_out_of_range` 코드를, 10항에 세 경로의 `file_line` 실재 검증·세션 `genuiBlocks`·A2UI 템플릿을 더했다(`dc3`, #616, 2026-12-09) | 세션 인라인 결정 블록이 코어 정규화를 거치지 않았고(`w7c_tier1_e2e.rs:1181-1213`) `file_line`은 형식만 검사했다(`decision_evidence.rs:478`). 소유자가 생성 시 검증안과 A2UI 선택 화면을 승인했다 | `dc3-core`, `dc3-gpui`, `dc3-web`, `dc3-android`, `dc3-ios` |
 | 3 | §26.8 2항에 근거 종류 `conversation_ref`를, 5항에 `quote_not_found` 코드를, 11항에 대화 인용 원문 대조 규칙(사람이 쓴 메시지만, 형식 규칙, 순서, Class B 끔, 퍼지 묘비, 고정 안내 문구)을, 12항에 선택 지표 저장을 더했다(`dc4`, #618, 2026-12-09) | 결정 카드 근거가 대화 맥락(사용자가 말한 요구·제약)을 가리킬 방법이 없었고, 형식만 확인하는 근거로는 위조 인용을 막을 수 없었다. 소유자가 `messageId` 선택(D2), 안내 문구 변경, 기준선 대기 없는 지침 변경(G-a)을 확정했다(2026-12-09). 지침 변경(G-a)과 회귀 세트는 코드·시험 변경이라 이 문서의 계약 항목에는 없고 `dc4` 노트 §3·§6에 있다 | `dc4-db`, `dc4-core-ref`, `dc4-core-metrics`, `dc4-gpui`, `dc4-web`, `dc4-android`, `dc4-ios` |
 | 4 | §26.8 11항의 저장 규칙(호스트 저장 모드 검증과 클라이언트 공통)을 "`quote`가 비어 있지 않으면"에서 "정리한 `quote`가 비어 있지 않으면"으로 좁혔다. 정리는 Cc와 `is_bidi_or_invisible_control` 목록(U+061C, U+200B–U+200F, U+2028–U+202E, U+2060, U+2066–U+2069, U+FEFF, U+E0000–U+E007F)을 지운 뒤 앞뒤 `White_Space`를 trim하는 순서이며 호스트 저장 유효 인용과 묘비에서는 항등이다. 칩은 정리한 문자열을 보인다. 교차 확인 `conv:` 참조는 `대화 인용`·`삭제된 인용`으로 표시한다(표시 문자열 기준 중복 제거, `dc4`, #618, 2026-12-09) | 클라이언트 구현 리뷰에서 숨김 문자만 든 인용(U+200B·U+FEFF·BEL·RLO)의 판정이 네 클라이언트마다 갈렸고(웹 `trim`, iOS `whitespacesAndNewlines`, Rust `trim`, Android `cleanText`) 유효로 남은 인용이 빈 칩으로 그려졌다. 서버 저장 검증기는 `conversation_ref`를 무조건 통과시켰다(`_ => true`). 공용 픽스처 `03`에 24건을 두어 고정했다 | `dc4-core-ref`, `dc4-gpui`, `dc4-web`, `dc4-android`, `dc4-ios`, `dc4-e2e-gpui`, `dc4-e2e-web`, `dc4-e2e-ios`, `dc4-e2e-android` |
+
+### 2026-12-25 · #3192 끊긴 휴대폰의 줄 선 말 멈추기
+
+§7.4와 §7.6에 멈춘 말(`held`)을 더하고 §20.2에 확인함 알림을 더했다. 휴대폰 연결을 끊거나 권한을 줄였을 때 그 휴대폰의 남은 예약을 어떻게 할지 정해져 있지 않았다. 이제 멈춰 두고 소유자만 보내거나 지우며, 확인함에 대화마다 한 줄을 올린다. 멈춘 말이 있는 대화와 그 프로젝트는 보관을 막는다. 소유자가 2026-12-25에 정했다(`#3192`).
