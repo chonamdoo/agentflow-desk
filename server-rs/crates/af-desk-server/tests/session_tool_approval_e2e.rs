@@ -540,7 +540,6 @@ async fn claude_supervised_stdio_approve_executes_and_deny_blocks_with_permissio
         }))
         .unwrap();
     assert!(applied.is_complete());
-    fs::rename(&fx.workspace, fx.root.join("moved")).unwrap();
     fx.send_message(&sid, "run two tools").await;
 
     let edit_card = fx.wait_pending_approval(&sid, "Edit").await;
@@ -556,7 +555,7 @@ async fn claude_supervised_stdio_approve_executes_and_deny_blocks_with_permissio
     let process: Value = serde_json::from_slice(&fs::read(&argv_log).unwrap()).unwrap();
     let effective_cwd = fs::canonicalize(edit_card["executionCwd"].as_str().unwrap()).unwrap();
     assert_eq!(effective_cwd, Path::new(process["cwd"].as_str().unwrap()));
-    assert_ne!(effective_cwd, fx.workspace);
+    assert_eq!(effective_cwd, fs::canonicalize(&fx.workspace).unwrap());
     let edit_aid = edit_card["approvalId"].as_str().unwrap();
     let edit_hash = edit_card["actionHash"].as_str().unwrap();
     assert_eq!(edit_hash.len(), 64);

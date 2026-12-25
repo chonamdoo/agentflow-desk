@@ -1302,12 +1302,12 @@ async fn posted(port: u16, path: &str, body: Value) -> (StatusCode, Value) {
     (status, serde_json::from_str(&reply).expect("reply json"))
 }
 
-fn assert_refused_folder(error: &Value, context: &str) {
+fn assert_refused_folder(error: &Value, context: &str, advice: &str) {
     assert_eq!(error["code"], "invalid_session_cwd", "{context}: {error}");
     assert!(
         error["message"]
             .as_str()
-            .is_some_and(|message| message.contains("다시 추가")),
+            .is_some_and(|message| message.contains(advice)),
         "{context}: {error}"
     );
 }
@@ -1330,13 +1330,16 @@ async fn probe_absent_session_folder(root: &Path) {
         forget_runs(root);
 
         let start = json!({ "provider": provider, "role": "worker", "projectId": project_id, "text": "go" });
-        for body in [
-            start.clone(),
-            json!({ "provider": provider, "role": "worker", "cwd": folder, "text": "go" }),
+        for (body, advice) in [
+            (start.clone(), "다시 추가"),
+            (
+                json!({ "provider": provider, "role": "worker", "cwd": folder, "text": "go" }),
+                "다시 골라",
+            ),
         ] {
             let (status, refused) = posted(port, "/api/sessions", body).await;
             assert_eq!(status, StatusCode::CONFLICT, "{provider}: {refused}");
-            assert_refused_folder(&refused["error"], provider);
+            assert_refused_folder(&refused["error"], provider, advice);
         }
         let (_, listed) = call(port, Method::GET, "/api/sessions", None).await;
         assert!(!listed.contains(project_id), "{provider}: {listed}");
@@ -1356,7 +1359,7 @@ async fn probe_absent_session_folder(root: &Path) {
         fs::remove_dir_all(&folder).expect("folder goes away");
         forget_runs(root);
         let turns = say(port, session_id, 1).await;
-        assert_refused_folder(&turns[1]["error"], provider);
+        assert_refused_folder(&turns[1]["error"], provider, "다시 추가");
         assert_eq!(turns[0], first[0], "{provider}");
         if supported.descriptor().capabilities.read_only == ReadOnlySupport::Native {
             let side_path = format!("/api/sessions/{session_id}/side-chat");
@@ -1364,7 +1367,7 @@ async fn probe_absent_session_folder(root: &Path) {
             assert_eq!(status, StatusCode::CREATED, "{provider}: {side}");
             let side_id = side["sessionId"].as_str().expect("side session id");
             let side_turns = settled_turns(port, side_id, 1).await;
-            assert_refused_folder(&side_turns[0]["error"], provider);
+            assert_refused_folder(&side_turns[0]["error"], provider, "다시 추가");
         }
         assert_eq!(folders_run_in(root), Vec::<PathBuf>::new(), "{provider}");
 

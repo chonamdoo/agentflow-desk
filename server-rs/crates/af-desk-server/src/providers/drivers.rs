@@ -307,6 +307,8 @@ pub struct ProviderCli {
 
 pub(crate) const UNLOCATED_PROJECT_FOLDER_MESSAGE: &str =
     "이 프로젝트 폴더의 실제 위치를 확인할 수 없어요. 보통 경로로 프로젝트를 다시 추가해 주세요.";
+pub(crate) const UNLOCATED_SESSION_FOLDER_MESSAGE: &str =
+    "이 세션 폴더의 실제 위치를 확인할 수 없어요. 보통 경로로 폴더를 다시 골라 주세요.";
 
 pub(crate) fn require_working_folder(folder: &Path) -> Result<(), CliTurnError> {
     if folder.is_absolute() && folder.is_dir() {
@@ -314,7 +316,7 @@ pub(crate) fn require_working_folder(folder: &Path) -> Result<(), CliTurnError> 
     }
     Err(CliTurnError::new(
         "invalid_session_cwd",
-        UNLOCATED_PROJECT_FOLDER_MESSAGE,
+        UNLOCATED_SESSION_FOLDER_MESSAGE,
     ))
 }
 

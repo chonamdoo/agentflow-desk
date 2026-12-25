@@ -3804,28 +3804,35 @@ pub(crate) fn is_home_or_root_folder(folder: &Path, home: Option<&Path>) -> bool
         || home.and_then(resolve_path_for_policy_strict).as_ref() == Some(&folder)
 }
 
+async fn unlocated_folder_message(
+    db: &Arc<DeskDb>,
+    session: &SessionRecord,
+    folder: &str,
+) -> &'static str {
+    let project = match session
+        .project_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+    {
+        Some(pid) => run_db(db, move |d| d.get_project(&pid)).await.ok(),
+        None => None,
+    };
+    if project.is_some_and(|project| normalized_session_path_eq(folder, &project.path)) {
+        crate::providers::drivers::UNLOCATED_PROJECT_FOLDER_MESSAGE
+    } else {
+        crate::providers::drivers::UNLOCATED_SESSION_FOLDER_MESSAGE
+    }
+}
+
 async fn located_session_folder(
     db: &Arc<DeskDb>,
     session: &SessionRecord,
     folder: String,
 ) -> Result<String, (&'static str, String)> {
     if resolve_path_for_policy_strict(Path::new(folder.trim())).is_none() {
-        let project = match session
-            .project_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string)
-        {
-            Some(pid) => run_db(db, move |d| d.get_project(&pid)).await.ok(),
-            None => None,
-        };
-        let message =
-            if project.is_some_and(|project| normalized_session_path_eq(&folder, &project.path)) {
-                crate::providers::drivers::UNLOCATED_PROJECT_FOLDER_MESSAGE
-            } else {
-                "이 세션 폴더의 실제 위치를 확인할 수 없어요. 보통 경로로 폴더를 다시 골라 주세요."
-            };
+        let message = unlocated_folder_message(db, session, &folder).await;
         return Err(("invalid_session_cwd", message.to_string()));
     }
     Ok(folder)
@@ -3842,22 +3849,32 @@ pub(crate) fn require_start_folder(db: &DeskDb, role: &str, input: &Value) -> Re
     if role.eq_ignore_ascii_case("pm") || text("worktreePath").is_some() {
         return Ok(());
     }
-    let folder = match text("cwd").filter(|cwd| !is_placeholder_session_cwd(cwd)) {
-        Some(cwd) => cwd.to_string(),
-        None => {
-            let Some(project) = text("projectId").and_then(|id| db.get_project(id).ok()) else {
-                return Ok(());
-            };
-            if is_placeholder_session_cwd(&project.path) {
-                return Ok(());
+    let (folder, is_project_folder) =
+        match text("cwd").filter(|cwd| !is_placeholder_session_cwd(cwd)) {
+            Some(cwd) => {
+                let is_project_folder = text("projectId")
+                    .and_then(|id| db.get_project(id).ok())
+                    .is_some_and(|project| normalized_session_path_eq(cwd, &project.path));
+                (cwd.to_string(), is_project_folder)
             }
-            project.path
-        }
-    };
+            None => {
+                let Some(project) = text("projectId").and_then(|id| db.get_project(id).ok()) else {
+                    return Ok(());
+                };
+                if is_placeholder_session_cwd(&project.path) {
+                    return Ok(());
+                }
+                (project.path, true)
+            }
+        };
     crate::providers::drivers::require_working_folder(Path::new(&folder)).map_err(|err| {
         DbError::Conflict {
             code: err.code,
-            message: err.message,
+            message: if is_project_folder {
+                crate::providers::drivers::UNLOCATED_PROJECT_FOLDER_MESSAGE.to_string()
+            } else {
+                err.message
+            },
         }
     })
 }
@@ -6748,7 +6765,15 @@ async fn run_session_bot_handoff(
     let (text, files) = match bot_turn {
         Some(bot_turn) => {
             let file_sink = Arc::clone(&bot_turn.file_sink);
-            let text = Box::pin(execute_bot_turn(runtime, &bot_turn, Some(cancel))).await?;
+            let text = match Box::pin(execute_bot_turn(runtime, &bot_turn, Some(cancel))).await {
+                Ok(text) => text,
+                Err(error) if error.code == "invalid_session_cwd" => {
+                    let message =
+                        unlocated_folder_message(&runtime.db, turn.session, &cwd_str).await;
+                    return Err(CliTurnError::new(error.code, message));
+                }
+                Err(error) => return Err(error),
+            };
             let files = std::mem::take(&mut *file_sink.lock().unwrap_or_else(|e| e.into_inner()))
                 .finish(false);
             (text, files)
@@ -9587,19 +9612,18 @@ pub fn spawn_session_turn_with_provenance(
                     .await
             }
             Err(error) => {
+                let message = if error.code == "invalid_session_cwd" {
+                    unlocated_folder_message(&db, &session, &preferred_cwd)
+                        .await
+                        .to_string()
+                } else {
+                    error.message
+                };
                 let session_lock = state.session_lock(&session.id);
                 let _session_guard = session_lock.lock().await;
                 if !finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
-                    fail_turn_and_notify(
-                        &db,
-                        &realtime,
-                        &turn,
-                        error.code,
-                        &error.message,
-                        None,
-                        None,
-                    )
-                    .await;
+                    fail_turn_and_notify(&db, &realtime, &turn, error.code, &message, None, None)
+                        .await;
                     drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id).await;
                 }
                 return;
