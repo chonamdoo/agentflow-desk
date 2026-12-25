@@ -241,7 +241,7 @@ test.describe("C23 web board against real af-desk-server with external af-stub e
       data: { providers: { disabled: ["claude", "codex", "agy"] } },
     });
     expect(disableAllPatch.ok(), await disableAllPatch.text()).toBe(true);
-    await page.goto(`${new URL(server.launchUrl).origin}/projects/${afProjectId}?tab=work`);
+    await page.goto(`${traffic.proxy.origin}/projects/${afProjectId}?tab=work`);
     await page.getByTestId("af-action-new-task").click();
     await expect(page.getByTestId("af-task-provider-select")).toHaveValue("");
     await expect(page.getByTestId("af-start-provider-blocked")).toHaveAttribute(
@@ -257,7 +257,7 @@ test.describe("C23 web board against real af-desk-server with external af-stub e
     });
     expect(enablePatch.ok(), await enablePatch.text()).toBe(true);
 
-    await page.goto(`${new URL(server.launchUrl).origin}/projects/${afProjectId}?tab=work`);
+    await page.goto(`${traffic.proxy.origin}/projects/${afProjectId}?tab=work`);
     await page.getByTestId("af-action-new-task").click();
     await expect(page.getByTestId("af-start-dialog")).toBeVisible();
     await expect(page.getByTestId("af-start-flow-chip-bugfix")).toBeVisible();
@@ -366,7 +366,7 @@ test.describe("C23 web board against real af-desk-server with external af-stub e
     });
     expect(claudeProjPatch.ok(), await claudeProjPatch.text()).toBe(true);
 
-    await page.goto(`${new URL(server.launchUrl).origin}/projects/${afProjectId}?tab=work`);
+    await page.goto(`${traffic.proxy.origin}/projects/${afProjectId}?tab=work`);
     await page.getByTestId("af-action-new-task").click();
     await expect(page.getByTestId("af-task-provider-select")).toHaveValue("claude");
     await page.getByTestId("af-start-flow-chip-bugfix").click();
@@ -412,7 +412,7 @@ test.describe("C23 web board against real af-desk-server with external af-stub e
     });
     expect(codexProjPatch.ok(), await codexProjPatch.text()).toBe(true);
 
-    await page.goto(`${new URL(server.launchUrl).origin}/projects/${afProjectId}?tab=work`);
+    await page.goto(`${traffic.proxy.origin}/projects/${afProjectId}?tab=work`);
     await page.getByTestId("af-action-new-task").click();
     await expect(page.getByTestId("af-task-provider-select")).toHaveValue("codex");
     await expect(page.getByTestId("af-start-codex-model-hidden")).toBeVisible();

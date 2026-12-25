@@ -778,19 +778,17 @@ test.describe("M1 C13 Web UI & Server Assembly", () => {
     seedE2eSnapshot({ schema: "af-board/1", state_root: server.afStateDir, projects: [] });
     const traffic = await proxyPageTraffic(() => server.url);
     await page.goto(traffic.proxy.rewriteUrl(server.launchUrl));
-    const setup = await page.request.post(`${server.url}/api/setup/complete`, { data: {} });
+    const setup = await page.request.post(`${traffic.proxy.origin}/api/setup/complete`, {
+      data: {},
+    });
     expect(setup.ok()).toBe(true);
     const conflictsGate = Promise.withResolvers<void>();
     const request = page.waitForRequest("**/api/conflicts");
     const response = page.waitForResponse("**/api/conflicts");
-    traffic.onPageRequest(
-      "/api/conflicts",
-      async () => {
-        await conflictsGate.promise;
-        return undefined;
-      },
-      { times: 1 },
-    );
+    traffic.onPageRequest("/api/conflicts", async () => {
+      await conflictsGate.promise;
+      return undefined;
+    });
     const loading = page.getByRole("status", {
       name: /^(확인 항목 불러오는 중|Loading confirmations)$/,
     });
