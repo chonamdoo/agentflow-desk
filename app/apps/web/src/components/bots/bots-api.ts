@@ -29,7 +29,8 @@ import type { BotEffectiveWriteScope } from "@/generated/contracts";
 import { serverOrigin } from "@/lib/api";
 import { parseRoomOwnerCardsBoundary, RoomOwnerCardWireSchema } from "@/lib/decision-queries";
 import { explainDeviceRefusal, botFetch as fetch } from "@/lib/view-only";
-import type { BotCardItem, CardTicketDispatch } from "./bot-cards";
+import { answerModelLabel, readBotAnswer } from "./bot-answer";
+import { type BotCardItem, type CardTicketDispatch, isStoppedRunCard } from "./bot-cards";
 import type { CreateBotFormValues } from "./bot-create-modal";
 import type {
   BotRoomSummary,
@@ -186,6 +187,8 @@ export interface BotApiSummaryRow {
   readonly effectiveWriteScope?: BotEffectiveWriteScope;
   readonly execTier: number;
   readonly bindingId?: string | null;
+  readonly bindingGeneration?: number;
+  readonly answeredBy?: unknown;
   readonly policyEpoch: number;
   readonly state: string;
   readonly execHostId?: string;
@@ -305,7 +308,6 @@ export interface BotDetailPayload {
     readonly triggerKind: string;
     readonly state: string;
     readonly watchDisabled?: boolean;
-    readonly lastTickResult?: string | null;
     readonly title?: string | null;
     readonly promptMd?: string | null;
     readonly cron?: string | null;
@@ -507,17 +509,8 @@ function mapReceiptStatus(state: string): "sealed" | "pending_signoff" | "failed
   return "pending_signoff";
 }
 
-function mapPrecheckStatus(
-  state: string,
-  watchDisabled?: boolean,
-): "ok" | "quiet" | "failed" | "paused" {
-  if (watchDisabled || state === "paused") return "paused";
-  if (state === "failed" || state === "error") return "failed";
-  if (state === "quiet" || state === "quiet_skip") return "quiet";
-  return "ok";
-}
-
 export function mapApiBotToRosterItem(row: BotApiSummaryRow): BotRosterItem {
+  const answer = readBotAnswer(row);
   return {
     botId: row.botId,
     name: row.displayName,
@@ -537,7 +530,8 @@ export function mapApiBotToRosterItem(row: BotApiSummaryRow): BotRosterItem {
     ...(row.subagentConfigStatus !== undefined
       ? { subagentConfigStatus: row.subagentConfigStatus }
       : {}),
-    modelLabel: "default",
+    answer,
+    modelLabel: answer ? answerModelLabel(answer) : "default",
     harnessLabel: `tier-${row.execTier ?? 0}`,
     currentRunId: null,
     ephemeralSessions: [],
@@ -565,6 +559,7 @@ export function mergeBotDetailIntoRosterItem(
     bot.writeMode !== undefined
       ? normalizeBotWriteMode(bot.writeMode)
       : (base.writeMode ?? "read_only");
+  const answer = readBotAnswer(bot) ?? base.answer;
   return {
     ...base,
     avatarSeed: bot.avatarSeed === undefined ? base.avatarSeed : bot.avatarSeed,
@@ -587,8 +582,10 @@ export function mergeBotDetailIntoRosterItem(
             detail.subagentConfigStatus ?? bot.subagentConfigStatus ?? base.subagentConfigStatus,
         }
       : {}),
-    modelLabel:
-      detail.providerBinding?.model ?? detail.providerPreference?.model ?? base.modelLabel,
+    answer,
+    modelLabel: answer
+      ? answerModelLabel(answer)
+      : (detail.providerBinding?.model ?? detail.providerPreference?.model ?? base.modelLabel),
     harnessLabel:
       detail.providerBinding?.harness ??
       detail.providerPreference?.harness ??
@@ -635,8 +632,7 @@ export function mergeBotDetailIntoRosterItem(
       routineId: r.routineId,
       name: r.title?.trim() || r.routineId,
       triggerKind: r.triggerKind,
-      precheckStatus: mapPrecheckStatus(r.state, r.watchDisabled),
-      lastTickResult: r.lastTickResult ?? r.state,
+      paused: r.watchDisabled === true || r.state === "paused",
       ...(r.promptMd ? { promptMd: r.promptMd } : {}),
       ...(r.scheduleMode ? { scheduleMode: r.scheduleMode } : {}),
       ...(r.timezone ? { timezone: r.timezone } : {}),
@@ -1542,7 +1538,9 @@ export async function dispatchCardTicket(
     return postControlHandoff(ticket.action, sourceCard?.descriptor.target);
   }
 
-  if (ticket.action === "answer") {
+  const cancelsStoppedRun =
+    ticket.action === "deny" && sourceCard !== undefined && isStoppedRunCard(sourceCard);
+  if (ticket.action === "answer" || cancelsStoppedRun) {
     try {
       const res = await fetch(`${serverOrigin}/api/bots/tickets/dispatch`, {
         method: "POST",
@@ -1554,7 +1552,7 @@ export async function dispatchCardTicket(
           approvalId: ticket.approvalId,
           botId: sourceCard?.botId ?? "",
           runId: sourceCard?.runId ?? "",
-          selectedOption: ticket.selectedOption ?? "",
+          selectedOption: cancelsStoppedRun ? "cancel" : (ticket.selectedOption ?? ""),
           payloadSha256: ticket.payloadSha256,
           policyEpoch: ticket.policyEpoch,
         }),

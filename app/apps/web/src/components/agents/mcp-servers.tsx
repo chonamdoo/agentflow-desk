@@ -8,7 +8,9 @@ import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useClient } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
+import { useSnapshotData } from "@/lib/queries";
 import { cn } from "@/lib/utils";
+import { providerName } from "./agent-config-labels";
 import { specSummary } from "./mcp-form";
 import { McpServerDialog } from "./mcp-server-dialog";
 import { McpTestResultView, useMcpTest } from "./mcp-test-result";
@@ -18,7 +20,7 @@ const scopeChip = "chip px-2 py-px text-3xs capitalize";
 const providerLabel = { claude: "Claude Code", codex: "Codex", codeden: "AgentFlow" };
 const fullProviderLabel: Record<McpServerEntry["provider"], string> = {
   ...providerLabel,
-  agy: "AGY",
+  agy: "Antigravity",
 };
 
 const entryKey = (s: McpServerEntry) => `${s.provider}:${s.scope}:${s.projectId ?? ""}:${s.name}`;
@@ -37,7 +39,7 @@ export function McpServers({ projectId }: { projectId: string | null }) {
   const [diffError, setDiffError] = useState<string | null>(null);
 
   const target = (s: McpServerEntry): McpServerTarget => ({
-    provider: s.provider === "codex" ? "codex" : s.provider === "agy" ? "agy" : "claude",
+    provider: s.provider,
     scope: s.scope,
     name: s.name,
     ...(s.projectId ? { projectId: s.projectId } : {}),
@@ -132,6 +134,7 @@ function McpServerRow({
   onRemove: () => void;
 }) {
   const test = useMcpTest();
+  const providers = useSnapshotData((s) => s.providers, undefined) ?? [];
   const running = test.state?.status === "running";
   return (
     <div
@@ -161,7 +164,9 @@ function McpServerRow({
         </div>
         <span className="flex items-center gap-1.5 text-2xs text-fg3">
           <ProviderMark provider={s.provider} className="size-5" />
-          <span className="hidden lg:inline">{fullProviderLabel[s.provider]}</span>
+          <span className="hidden lg:inline">
+            {providerName(providers, s.provider, fullProviderLabel)}
+          </span>
         </span>
         {s.provider !== "codeden" && (
           <div className="flex gap-1">

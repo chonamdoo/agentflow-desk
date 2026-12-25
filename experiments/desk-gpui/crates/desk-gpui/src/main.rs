@@ -6567,6 +6567,31 @@ impl DeskApp {
         }
     }
 
+    fn decide_swarm_plan(
+        &mut self,
+        batch_id: &str,
+        plan_sha: &str,
+        action: desk_protocol::orchestration::SwarmBatchDecisionAction,
+        cx: &mut Context<Self>,
+    ) {
+        let guard = self.swarm_action_guard();
+        if let Ok(req) = self
+            .swarm_batches_state
+            .begin_decision(batch_id, plan_sha, action, guard)
+        {
+            self.sync_swarm_submit_guard();
+            self.backend.decide_swarm_batch(
+                req.project_id,
+                req.batch_id,
+                req.plan_sha,
+                req.action,
+                req.generation,
+                req.compositions_shown,
+            );
+            cx.notify();
+        }
+    }
+
     fn reconcile_swarm_decision_tracking(&mut self) {
         let active_pid = self.swarm_batches_state.active_project_id();
         let locked_pairs = {
@@ -9667,7 +9692,7 @@ impl DeskApp {
                     }
                     CenterMode::Automations => {
                         self.automations_pane.update(cx, |pane, cx| {
-                            pane.reload(cx);
+                            pane.refresh(cx);
                         });
                     }
                     CenterMode::Connections => {
@@ -9855,7 +9880,7 @@ impl DeskApp {
             BackendMsg::AutomationsChanged => {
                 if self.center_mode == CenterMode::Automations {
                     self.automations_pane.update(cx, |pane, cx| {
-                        pane.reload(cx);
+                        pane.refresh(cx);
                     });
                 }
                 if self.center_mode == CenterMode::Schedule {
@@ -20370,21 +20395,7 @@ impl DeskApp {
                                 }),
                                 on_decide: Arc::new(move |batch_id, plan_sha, action, _, cx| {
                                     app_swarm_decide.update(cx, |this, cx| {
-                                        let guard = this.swarm_action_guard();
-                                        if let Ok(req) = this
-                                            .swarm_batches_state
-                                            .begin_decision(&batch_id, &plan_sha, action, guard)
-                                        {
-                                            this.sync_swarm_submit_guard();
-                                            this.backend.decide_swarm_batch(
-                                                req.project_id,
-                                                req.batch_id,
-                                                req.plan_sha,
-                                                req.action,
-                                                req.generation,
-                                            );
-                                            cx.notify();
-                                        }
+                                        this.decide_swarm_plan(&batch_id, &plan_sha, action, cx);
                                     });
                                 }),
                                 on_toggle_retry_ref: Arc::new(move |batch_id, slice_ref, _, cx| {
@@ -30982,6 +30993,7 @@ mod tests {
                 observed_model: None,
                 model_observation_status: None,
                 effort: Some("medium".to_string()),
+                composition: None,
                 af_run_id: Some(run_id.to_string()),
                 board_provider: None,
                 board_card_state: None,

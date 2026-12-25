@@ -11,7 +11,7 @@ use crate::af_delegations::{
     af_delegate_payload_sha256, submit_af_delegation_on_conn,
 };
 use crate::bot_policy::{AutonomyLevel, DecisionEffect};
-use crate::migrate::{DbError, DeskDb};
+use crate::migrate::{DbError, DeskDb, ProtectedLoginDirs};
 use crate::read_bots::{
     attach_workflow_delegation_progress_on_conn, get_bot_on_conn, row_to_workflow_run_json,
 };
@@ -1647,17 +1647,22 @@ pub(crate) fn cap_value(value: Value, max_bytes: usize) -> (Value, usize, bool) 
     (env, len, true)
 }
 
+pub(crate) struct FileStepScope {
+    data_dir: PathBuf,
+    protected_login_dirs: ProtectedLoginDirs,
+}
+
 fn exec_file_step(
-    dir: Option<&Path>,
+    scope: Option<&FileStepScope>,
     step: &Value,
     rs: &mut RunState,
 ) -> Result<Value, (String, &'static str)> {
     let home = std::env::var("HOME").ok();
-    exec_file_step_with_home(dir, home.as_deref(), step, rs)
+    exec_file_step_with_home(scope, home.as_deref(), step, rs)
 }
 
 fn exec_file_step_with_home(
-    dir: Option<&Path>,
+    scope: Option<&FileStepScope>,
     home: Option<&str>,
     step: &Value,
     rs: &mut RunState,
@@ -1666,10 +1671,14 @@ fn exec_file_step_with_home(
     if mode == "write" && (rs.taint == 1 || rs.ceil <= 1) {
         return Err(("E_POLICY_ASK_CEILING".into(), "NEEDS_YOU"));
     }
-    let root = dir.ok_or_else(|| sf("E_WF_WORKSPACE_UNAVAILABLE"))?;
+    let scope = scope.ok_or_else(|| sf("E_WF_WORKSPACE_UNAVAILABLE"))?;
     let rel =
         valid_rel_path(jstr(step, "relPath"), "relPath").map_err(|_| sf("E_WF_UNSAFE_PATH"))?;
-    let workspace_root: PathBuf = root.join("bots").join(&rs.bot_id).join("workspace");
+    let workspace_root: PathBuf = scope
+        .data_dir
+        .join("bots")
+        .join(&rs.bot_id)
+        .join("workspace");
     let mut target: PathBuf = workspace_root.clone();
     for c in Path::new(&rel).components() {
         match c {
@@ -1682,20 +1691,17 @@ fn exec_file_step_with_home(
     else {
         return Err(sf("E_WF_UNSAFE_PATH"));
     };
+    let login_dirs = (scope.protected_login_dirs)(&scope.data_dir, home);
+    if af_protocol::policy::is_protected_write_target(&target.to_string_lossy(), &login_dirs) {
+        return Err(sf("E_WF_UNSAFE_PATH"));
+    }
     let Some(resolved_target) = af_protocol::policy::resolve_path_for_policy_strict(&target) else {
         return Err(sf("E_WF_UNSAFE_PATH"));
     };
-    let login_dirs = af_protocol::policy::collect_protected_login_dirs_from_env(
-        Some(root),
-        home,
-        af_protocol::policy::STANDARD_PROVIDER_HOME_ENV_VARS,
-    );
-    if af_protocol::policy::is_protected_write_target(&target.to_string_lossy(), &login_dirs)
-        || af_protocol::policy::is_protected_write_target(
-            &resolved_target.to_string_lossy(),
-            &login_dirs,
-        )
-        || !resolved_target.starts_with(&resolved_workspace)
+    if af_protocol::policy::is_protected_write_target(
+        &resolved_target.to_string_lossy(),
+        &login_dirs,
+    ) || !resolved_target.starts_with(&resolved_workspace)
     {
         return Err(sf("E_WF_UNSAFE_PATH"));
     }
@@ -1907,7 +1913,7 @@ impl RunState {
 
 pub(crate) fn execute_steps(
     c: &Connection,
-    dir: Option<&Path>,
+    files: Option<&FileStepScope>,
     rid: &str,
     steps: &[Value],
     now: i64,
@@ -2007,7 +2013,7 @@ pub(crate) fn execute_steps(
                 }
                 Err(c) => Err(sf(c)),
             },
-            "file" => exec_file_step(dir, step, &mut rs),
+            "file" => exec_file_step(files, step, &mut rs),
             "connector_read" => Err(sf("E_WF_CONNECTOR_CONTEXT_REQUIRED")),
             "code" if rs.taint == 1 || rs.ceil <= 1 => {
                 Err(("E_POLICY_ASK_CEILING".into(), "NEEDS_YOU"))
@@ -2307,6 +2313,13 @@ impl DeskDb {
         )
     }
 
+    pub(crate) fn file_step_scope(&self) -> Option<FileStepScope> {
+        Some(FileStepScope {
+            data_dir: self.data_dir()?.to_path_buf(),
+            protected_login_dirs: self.protected_login_dirs?,
+        })
+    }
+
     pub fn start_bot_workflow_run(
         &self,
         bot_id: &str,
@@ -2369,7 +2382,7 @@ impl DeskDb {
             )?,
             None => format!("wfr_{}", &new_uuid().replace('-', "")[..12]),
         };
-        let dir = self.data_dir().map(Path::to_path_buf);
+        let files = self.file_step_scope();
         self.with_conn(|c| with_write_tx(c, |tx| {
             let now = now_millis();
             check_estop(tx)?;
@@ -2387,7 +2400,7 @@ impl DeskDb {
             let (ver, sha, ish, sc) = (def["version"].as_i64().unwrap_or(1), jstr(&def, "definitionSha256"), sha256_lower_hex(is.as_bytes()), steps.len() as i64);
             let q = "INSERT INTO workflow_runs (workflow_run_id,workflow_id,definition_version,definition_sha256,bot_id,status,step_count,completed_steps,current_step_index,state_seq,state_json,state_sha256,taint,authority_ceiling,policy_epoch,created_at,updated_at) VALUES (?1,?2,?3,?4,?5,'PENDING',?6,0,0,0,?7,?8,?9,?10,?11,?12,?12)";
             tx.execute(q, params![rid, wf_id, ver, sha, bid, sc, is, ish, taint, ceil, ep, now])?;
-            let (rj, pending, fail_code) = execute_steps(tx, dir.as_deref(), &rid, &steps, now, allow_delegate_af_handoff)?;
+            let (rj, pending, fail_code) = execute_steps(tx, files.as_ref(), &rid, &steps, now, allow_delegate_af_handoff)?;
             let llm: i64 = tx.query_row("SELECT COALESCE(SUM(llm_calls),0) FROM workflow_step_executions WHERE workflow_run_id=?1", [&rid], |r| r.get(0))?;
             let ev = json!({ "workflowRunId": rid, "botId": bid, "workflowId": wf_id, "status": rj["status"] });
             append_event_on_conn(tx, None, "workflow.run.created", &ev)?;
@@ -2404,12 +2417,12 @@ impl DeskDb {
         handoff_id: &str,
         output: &Value,
     ) -> Result<Value, DbError> {
-        let dir = self.data_dir().map(Path::to_path_buf);
+        let files = self.file_step_scope();
         self.complete_workflow_handoff_with_now(
             run_id,
             handoff_id,
             output,
-            dir.as_deref(),
+            files.as_ref(),
             now_millis,
             false,
         )
@@ -2421,12 +2434,12 @@ impl DeskDb {
         handoff_id: &str,
         output: &Value,
     ) -> Result<Value, DbError> {
-        let dir = self.data_dir().map(Path::to_path_buf);
+        let files = self.file_step_scope();
         self.complete_workflow_handoff_with_now(
             run_id,
             handoff_id,
             output,
-            dir.as_deref(),
+            files.as_ref(),
             now_millis,
             true,
         )
@@ -2437,7 +2450,7 @@ impl DeskDb {
         run_id: &str,
         handoff_id: &str,
         output: &Value,
-        dir: Option<&Path>,
+        files: Option<&FileStepScope>,
         now_fn: F,
         allow_delegate_af_handoff: bool,
     ) -> Result<Value, DbError> {
@@ -2632,7 +2645,7 @@ impl DeskDb {
                 let done = ni >= steps.len() && nc == steps.len();
                 rs.save(tx, if done { "SUCCEEDED" } else { "RUNNING" }, nc, ni, now)?;
                 if !done {
-                    execute_steps(tx, dir, run_id, &steps, now, allow_delegate_af_handoff)?;
+                    execute_steps(tx, files, run_id, &steps, now, allow_delegate_af_handoff)?;
                 }
             }
             let ev = json!({
@@ -2985,7 +2998,7 @@ impl DeskDb {
         workflow_run_id: &str,
         expected_state_seq: i64,
     ) -> Result<Value, DbError> {
-        let dir = self.data_dir().map(Path::to_path_buf);
+        let files = self.file_step_scope();
         self.with_conn(|c| {
             with_write_tx(c, |tx| {
                 let now = now_millis();
@@ -3067,7 +3080,7 @@ impl DeskDb {
                     ));
                 }
                 let steps = load_pinned_workflow_steps_on_conn(tx, &run, &rs)?;
-                execute_steps(tx, dir.as_deref(), workflow_run_id, &steps, now, true)?;
+                execute_steps(tx, files.as_ref(), workflow_run_id, &steps, now, true)?;
                 Ok(())
             })
         })?;
@@ -3146,6 +3159,56 @@ mod exec_file_step_tests {
         }
     }
 
+    fn descriptor_login_dirs(data_dir: &Path, home: Option<&str>) -> Vec<String> {
+        let mut dirs =
+            af_protocol::policy::collect_protected_login_dirs_with_env(Some(data_dir), home, &[]);
+        dirs.extend(home.map(|home| {
+            af_protocol::policy::resolve_path_for_policy(&Path::new(home).join(".synthetic"))
+        }));
+        dirs
+    }
+
+    #[test]
+    fn file_step_uses_injected_login_dirs_and_fails_closed_without_them() {
+        let root = std::env::temp_dir().join(format!("af-db-login-dirs-{}", new_uuid()));
+        let data_dir = root.join("data");
+        let bot_id = "bot-login-dirs";
+        let workspace = data_dir.join("bots").join(bot_id).join("workspace");
+        let home = workspace.join("home");
+        fs::create_dir_all(&home).expect("home");
+        let scope = FileStepScope {
+            data_dir,
+            protected_login_dirs: descriptor_login_dirs,
+        };
+        let write = |scope: Option<&FileStepScope>, rel: &str| {
+            let step = json!({
+                "mode": "write",
+                "relPath": rel,
+                "contentFromStateKey": "body",
+                "outputKey": "out"
+            });
+            exec_file_step_with_home(scope, home.to_str(), &step, &mut test_run_state(bot_id))
+        };
+
+        let denied = write(Some(&scope), "home/.synthetic/login.json").expect_err("login dir");
+        assert_eq!(denied.0, "E_WF_UNSAFE_PATH");
+        assert!(!home.join(".synthetic").exists());
+
+        write(Some(&scope), "home/.synthetic-notes/login.json").expect("sibling dir");
+        assert!(home.join(".synthetic-notes/login.json").exists());
+
+        let unwired = write(None, "home/notes.txt").expect_err("missing login dirs");
+        assert_eq!(unwired.0, "E_WF_WORKSPACE_UNAVAILABLE");
+        assert!(!home.join("notes.txt").exists());
+
+        let mut db = DeskDb::open(&root.join("scope.db"), None).expect("open db");
+        assert!(db.file_step_scope().is_none());
+        db.set_protected_login_dirs(descriptor_login_dirs);
+        assert!(db.file_step_scope().is_some());
+        drop(db);
+        let _ = fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn exec_file_step_blocks_nested_symlinks_into_git_and_login_dirs() {
         let root = std::env::temp_dir().join(format!("af-db-p8-file-step-{}", new_uuid()));
@@ -3158,6 +3221,10 @@ mod exec_file_step_tests {
         fs::create_dir_all(&workspace).expect("workspace");
         fs::create_dir_all(&fake_git).expect("fake git");
         fs::create_dir_all(&fake_claude).expect("fake claude");
+        let scope = FileStepScope {
+            data_dir,
+            protected_login_dirs: descriptor_login_dirs,
+        };
 
         symlink(&fake_git, workspace.join("gl")).expect("symlink gl");
         symlink(&fake_claude, workspace.join("cl")).expect("symlink cl");
@@ -3172,7 +3239,7 @@ mod exec_file_step_tests {
                 "contentFromStateKey": "body",
                 "outputKey": "out"
             });
-            let err = exec_file_step_with_home(Some(&data_dir), fake_home.to_str(), &step, &mut rs)
+            let err = exec_file_step_with_home(Some(&scope), fake_home.to_str(), &step, &mut rs)
                 .expect_err(&format!("expected E_WF_UNSAFE_PATH for {rel}"));
             assert_eq!(err.0, "E_WF_UNSAFE_PATH", "rel={rel}");
         }
@@ -3192,7 +3259,7 @@ mod exec_file_step_tests {
             "outputKey": "out"
         });
         let err_in_ws = exec_file_step_with_home(
-            Some(&data_dir),
+            Some(&scope),
             in_ws_home.to_str(),
             &in_ws_step,
             &mut rs_in_ws,
@@ -3208,7 +3275,7 @@ mod exec_file_step_tests {
             "contentFromStateKey": "body",
             "outputKey": "out"
         });
-        exec_file_step_with_home(Some(&data_dir), fake_home.to_str(), &ok_step, &mut rs)
+        exec_file_step_with_home(Some(&scope), fake_home.to_str(), &ok_step, &mut rs)
             .expect("normal workspace write should succeed");
         assert_eq!(
             fs::read_to_string(workspace.join("notes/ok.txt")).expect("read ok"),
@@ -3226,11 +3293,14 @@ mod handoff_guard_tests {
         let root = std::env::temp_dir().join(format!("af-db-wf-c14-{label}-{}", new_uuid()));
         let data_dir = root.join("data");
         fs::create_dir_all(&data_dir).expect("mkdir data");
-        let db = DeskDb::open(
+        let mut db = DeskDb::open(
             &data_dir.join("agentflow.db"),
             Some(&crate::test_support::migrations_dir()),
         )
         .expect("open db");
+        db.set_protected_login_dirs(|data_dir, home| {
+            af_protocol::policy::collect_protected_login_dirs_with_env(Some(data_dir), home, &[])
+        });
         (root, db)
     }
 
@@ -3780,13 +3850,13 @@ mod handoff_guard_tests {
             Ok(())
         })
         .expect("set exact deadline");
-        let dir = db.data_dir().map(Path::to_path_buf);
+        let files = db.file_step_scope();
         let err_eq = db
             .complete_workflow_handoff_with_now(
                 "c14-dl-zero",
                 &hid_zero,
                 &json!({ "approved": true }),
-                dir.as_deref(),
+                files.as_ref(),
                 || exact_dl,
                 false,
             )
@@ -4372,7 +4442,6 @@ mod handoff_guard_tests {
                 &format!("{key}-dr"),
                 &format!("{key}-st"),
                 "repo-1",
-                "Fix bug",
             ))
             .expect("approve delegation");
         let delegation_id = started.delegation.delegation_id;
@@ -6140,7 +6209,6 @@ mod handoff_guard_tests {
         del_run_id: &str,
         step_id: &str,
         repo_id: &str,
-        task: &str,
     ) -> WorkflowAfDelegationInput {
         WorkflowAfDelegationInput {
             workflow_run_id: wf_run_id.to_string(),
@@ -6154,7 +6222,7 @@ mod handoff_guard_tests {
                 run_id: del_run_id.to_string(),
                 step_id: step_id.to_string(),
                 repo_id: repo_id.to_string(),
-                task: task.to_string(),
+                task: "Fix bug".to_string(),
                 taint: false,
                 af_run_id: None,
                 status: AF_DELEGATION_STATUS_PENDING.to_string(),
@@ -6359,7 +6427,6 @@ mod handoff_guard_tests {
             "delrun-app-1",
             "step-app-1",
             "repo-1",
-            "Fix bug",
         );
         let started = db
             .approve_workflow_af_delegation(&input)
@@ -6409,7 +6476,6 @@ mod handoff_guard_tests {
             "delrun-dup-1",
             "step-dup-1",
             "repo-1",
-            "Fix bug",
         );
         let input2 = make_delegation_input(
             "d1-dup-run",
@@ -6419,7 +6485,6 @@ mod handoff_guard_tests {
             "delrun-dup-2",
             "step-dup-2",
             "repo-1",
-            "Fix bug",
         );
         db.approve_workflow_af_delegation(&input1)
             .expect("first approval");
@@ -6481,7 +6546,6 @@ mod handoff_guard_tests {
             "delrun-rb-1",
             "step-rb-1",
             "repo-1",
-            "Fix bug",
         );
         assert!(db.approve_workflow_af_delegation(&input).is_err());
         db.with_conn(|c| {
@@ -6535,7 +6599,6 @@ mod handoff_guard_tests {
             "delrun-vo-1",
             "step-vo-1",
             "repo-1",
-            "Fix bug",
         );
         let started = db.approve_workflow_af_delegation(&input).expect("approve");
         let bypass_err = db
@@ -6631,7 +6694,6 @@ mod handoff_guard_tests {
                 "delrun-mr-1",
                 "step-mr-1",
                 "repo-1",
-                "Fix bug",
             ))
             .expect("approve");
         bind_delegation_running(&db, &started.delegation.delegation_id, "af-mr-1");
@@ -6703,7 +6765,6 @@ mod handoff_guard_tests {
                 "delrun-fg-1",
                 "step-fg-1",
                 "repo-1",
-                "Fix bug",
             ))
             .expect("approve");
         bind_delegation_running(&db, &started.delegation.delegation_id, "af-fg-owned");
@@ -6790,7 +6851,6 @@ mod handoff_guard_tests {
                 "delrun-mr2-1",
                 "step-mr2-1",
                 "repo-1",
-                "Fix bug",
             ))
             .expect("approve");
         let ev = build_valid_evidence(
@@ -6846,7 +6906,6 @@ mod handoff_guard_tests {
                 "delrun-bs-1",
                 "step-bs-1",
                 "repo-1",
-                "Fix bug",
             ))
             .expect("approve");
         bind_delegation_running(&db, &started.delegation.delegation_id, "af-bs-1");
@@ -6912,7 +6971,6 @@ mod handoff_guard_tests {
                     "delrun-tp-1",
                     "step-tp-1",
                     "repo-1",
-                    "Fix bug",
                 ))
                 .expect("approve");
             bind_delegation_running(&db, &started.delegation.delegation_id, "af-tp-1");
@@ -7069,7 +7127,6 @@ mod handoff_guard_tests {
                 "delrun-ld-1",
                 "step-ld-1",
                 "repo-1",
-                "Fix bug",
             ))
             .expect("approve");
         bind_delegation_running(&db, &started.delegation.delegation_id, "af-ld-1");
@@ -7126,7 +7183,6 @@ mod handoff_guard_tests {
                 "delrun-dc-1",
                 "step-dc-1",
                 "repo-1",
-                "Fix bug",
             ))
             .expect("approve");
         bind_delegation_running(&db, &started.delegation.delegation_id, "af-dc-1");
@@ -7195,7 +7251,6 @@ mod handoff_guard_tests {
                 "delrun-cs-1",
                 "step-cs-1",
                 "repo-1",
-                "Fix bug",
             ))
             .expect("approve");
         bind_delegation_running(&db, &started.delegation.delegation_id, "af-cs-1");
@@ -7307,7 +7362,6 @@ mod handoff_guard_tests {
                 del_run,
                 step_id,
                 "repo-1",
-                "Fix bug",
             ))
             .expect("approve");
         }
@@ -7361,7 +7415,6 @@ mod handoff_guard_tests {
                 "delrun-pr-1",
                 "step-pr-1",
                 "repo-1",
-                "Fix bug",
             ))
             .expect("approve");
         db.update_af_delegation_status(&crate::af_delegations::UpdateAfDelegationStatusInput {
@@ -7423,7 +7476,6 @@ mod handoff_guard_tests {
                 "delrun-pg-1",
                 "step-pg-1",
                 "repo-1",
-                "Fix bug",
             ))
             .expect("approve");
         db.update_af_delegation_status(&crate::af_delegations::UpdateAfDelegationStatusInput {
@@ -7614,7 +7666,6 @@ mod handoff_guard_tests {
                 del_run,
                 step_id,
                 "repo-1",
-                "Fix bug",
             ))
             .expect("approve");
         }
@@ -7701,7 +7752,6 @@ mod handoff_guard_tests {
                 "delrun-ua-1",
                 "step-ua-1",
                 "repo-1",
-                "Fix bug",
             ))
             .expect("approve");
         db.with_conn(|c| {
@@ -7783,7 +7833,6 @@ mod handoff_guard_tests {
                     del_run,
                     step_id,
                     "repo-1",
-                    "Fix bug",
                 ))
                 .expect("approve");
             bind_delegation_running(&db, &started.delegation.delegation_id, &format!("af-{run}"));

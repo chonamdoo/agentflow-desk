@@ -373,6 +373,14 @@ export const SessionContextUsage = z
   });
 export type SessionContextUsage = z.infer<typeof SessionContextUsage>;
 
+export const SessionCheckUsage = z.object({
+  turns: z.int().nonnegative(),
+  unknownTurns: z.int().nonnegative(),
+  usageStatus: z.enum(["observed", "partial", "unknown"]),
+  totals: UsageTotals.nullable(),
+});
+export type SessionCheckUsage = z.infer<typeof SessionCheckUsage>;
+
 export const SessionUsage = z.object({
   sessionId: Id,
   totals: UsageTotals,
@@ -383,6 +391,7 @@ export const SessionUsage = z.object({
   subagents: z.array(SubagentCost).default([]),
   latestTurnContextTokens: z.int().nonnegative().optional(),
   contextUsage: SessionContextUsage.optional(),
+  completionChecks: SessionCheckUsage.optional(),
 });
 export type SessionUsage = z.infer<typeof SessionUsage>;
 
@@ -836,27 +845,13 @@ export const BudgetStatus = z.object({
   spentUsd: z.number().nonnegative(),
   percent: z.number().nonnegative(),
   state: z.enum(["ok", "warning", "exceeded"]),
+  costStatus: UsageCostStatus.optional(),
 });
 export type BudgetStatus = z.infer<typeof BudgetStatus>;
 
 /** `GET /api/usage/budgets`. */
 export const BudgetsResponse = z.object({ budgets: z.array(BudgetStatus) });
 export type BudgetsResponse = z.infer<typeof BudgetsResponse>;
-
-/** `GET /api/usage/projects/:id`: the project home spend card. */
-export const ProjectSpend = z.object({
-  projectId: Id,
-  todayUsd: z.number().nonnegative(),
-  last7Usd: z.number().nonnegative(),
-  monthUsd: z.number().nonnegative(),
-  estimated: z.boolean(),
-  /** Last 14 local days, oldest first. */
-  dailyUsd: z.array(z.number().nonnegative()),
-  topModel: z.string().nullable(),
-  budgets: z.array(BudgetStatus),
-  billing: z.record(ProviderId, BillingMode),
-});
-export type ProjectSpend = z.infer<typeof ProjectSpend>;
 
 export const AfRunUsageRow = z.object({
   afRun: z.string(),

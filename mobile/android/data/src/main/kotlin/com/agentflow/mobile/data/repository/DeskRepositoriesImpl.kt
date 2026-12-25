@@ -30,6 +30,7 @@ import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
 import com.agentflow.mobile.core.network.interceptor.HostBinding
 import com.agentflow.mobile.data.mapper.DeskMappers
 import com.agentflow.mobile.data.mapper.ParallelReviewMapper
+import com.agentflow.mobile.data.mapper.mapProviderDirectory
 import com.agentflow.mobile.domain.approval.ApprovalDispatchLedger
 import com.agentflow.mobile.domain.approval.ApprovalFeedStateStore
 import com.agentflow.mobile.domain.repository.ApprovalRepository
@@ -185,7 +186,7 @@ class DeskSnapshotRepositoryImpl @Inject constructor(
                     generatedAt = snapBody.generatedAt,
                     estop = EstopState(
                         active = estopActive,
-                        containmentGrade = status?.guaranteeGrade ?: "D · seatbelt",
+                        containmentGrade = status?.guaranteeGrade?.takeIf { it.isNotBlank() },
                         updatedAtEpochMs = System.currentTimeMillis(),
                     ),
                     bots = bots,
@@ -212,6 +213,7 @@ class DeskSnapshotRepositoryImpl @Inject constructor(
                     parallelReviewAvailable = parallelReviewAvailable,
                     projectMaterialsAvailable = snapBody.capabilities?.takeIf { it.schema == 1 }
                         ?.items?.get("projects.materials")?.state == "available",
+                    providers = mapProviderDirectory(snapBody.providers),
                 ),
             )
         } catch (ce: CancellationException) {
