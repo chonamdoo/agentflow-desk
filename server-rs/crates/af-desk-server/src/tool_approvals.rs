@@ -1841,7 +1841,9 @@ async fn handle_decision(
         ctx.actor.to_string(),
         Utc::now().to_rfc3339(),
     );
+    let sid_prior = existing.session_id.clone();
     let decided = match run_db(ctx.db, move |d| {
+        crate::routes_batch3::prior_work_attempt::reject_if_prior_attempt_on_db(d, &sid_prior)?;
         let updated = d.decide_session_tool_approval(&DecideSessionToolApprovalInput {
             approval_id: &aid_u,
             expected_session_id: sid_u.as_deref(),
