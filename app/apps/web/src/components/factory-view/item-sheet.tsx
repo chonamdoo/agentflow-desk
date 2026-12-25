@@ -158,7 +158,7 @@ function Body({ projectId, card }: { projectId: string; card: ViewCard }) {
             <CostValue cost={cost} />
           </Fact>
           {cap && <Fact label="Spend cap">{cap}</Fact>}
-          <Fact label="In this step">{ago(card.since)}</Fact>
+          <Fact label="In this step">{ago(card.since, "en")}</Fact>
         </dl>
       </section>
       <section>

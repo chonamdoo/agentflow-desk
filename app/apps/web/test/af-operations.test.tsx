@@ -649,6 +649,16 @@ describe("AgentFlow UI operations", () => {
       expectedParts: ["143", "lock wait timed out"],
     },
     {
+      label: "timeout 504 of a stopped af, which has no exit code",
+      status: 504,
+      body: { code: null, stdout: "", stderr: "Timed out", timedOut: true },
+      expectedCode: "af_timeout",
+      expectedExitCode: undefined,
+      expectedTimedOut: true,
+      expectedStderr: "Timed out",
+      expectedParts: ["Timed out"],
+    },
+    {
       label: "exit 0 missing confirmation line 502 with stderr",
       status: 502,
       body: {
@@ -725,6 +735,7 @@ describe("AgentFlow UI operations", () => {
         for (const part of expectedParts) {
           expect(apiErr.message).toContain(part);
         }
+        if (expectedExitCode === undefined) expect(apiErr.message).not.toContain("exit");
       }
     },
   );

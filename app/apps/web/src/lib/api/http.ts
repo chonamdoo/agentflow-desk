@@ -82,14 +82,14 @@ export class ApiRequestError extends Error {
 
 function formatAfErrorMessage(
   base: string,
-  code: number,
+  code: number | null,
   stderr: string,
   stdout: string,
   timedOut: boolean,
 ): string {
   const detail = (code !== 0 || timedOut ? stderr || stdout : stderr).trim();
   const hasExit = new RegExp(`\\bexit(?:\\s+code)?\\s+${code}\\b`, "i").test(base);
-  const withExit = hasExit ? base : `${base} (exit ${code})`;
+  const withExit = code === null || hasExit ? base : `${base} (exit ${code})`;
   if (!detail || withExit.includes(detail)) return withExit;
   return `${withExit}: ${detail}`;
 }
@@ -226,7 +226,7 @@ export function createFetcher(
               botId?: string;
             };
         feature?: string;
-        code?: number;
+        code?: number | null;
         stdout?: string;
         stderr?: string;
         timedOut?: boolean;
@@ -280,7 +280,8 @@ export function createFetcher(
             : payload.error
           : payload?.error?.message;
       const hasAfResult =
-        typeof payload?.code === "number" && typeof payload?.timedOut === "boolean";
+        (typeof payload?.code === "number" || payload?.code === null) &&
+        typeof payload.timedOut === "boolean";
       const fallbackCode = hasAfResult
         ? payload.timedOut
           ? "af_timeout"
@@ -290,7 +291,7 @@ export function createFetcher(
           : "http_error";
       const afDetails: ApiRequestErrorDetails | undefined = hasAfResult
         ? {
-            exitCode: payload.code,
+            exitCode: payload.code ?? undefined,
             stdout: typeof payload.stdout === "string" ? payload.stdout : "",
             stderr: typeof payload.stderr === "string" ? payload.stderr : "",
             timedOut: payload.timedOut,
@@ -321,7 +322,7 @@ export function createFetcher(
           ? formatAfErrorMessage(
               errMessage ??
                 (afDetails.timedOut ? `${method} ${path} timed out` : `${method} ${path} failed`),
-              afDetails.exitCode ?? 0,
+              afDetails.exitCode ?? null,
               afDetails.stderr ?? "",
               afDetails.stdout ?? "",
               afDetails.timedOut ?? false,

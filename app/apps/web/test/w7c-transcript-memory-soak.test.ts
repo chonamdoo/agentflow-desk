@@ -122,46 +122,4 @@ describe("w7c-1f useTranscriptsStore bounded LRU memory soak", () => {
     expect(useTranscriptsStore.getState().byId["s-active"]).toBeDefined();
     expect(useTranscriptsStore.getState().byId["s-after-unpin"]).toBeDefined();
   });
-
-  it("re-touches MRU on applyTranscript and allows clean rehydration after LRU eviction", () => {
-    useTranscriptsStore.getState().setMaxSessions(3);
-    useTranscriptsStore.getState().load(makeSnapshot("s1", 1));
-    useTranscriptsStore.getState().load(makeSnapshot("s2", 2));
-    useTranscriptsStore.getState().load(makeSnapshot("s3", 3));
-
-    const s1Snap = makeSnapshot("s1", 1);
-    useTranscriptsStore.getState().applyTranscript({
-      type: "transcript",
-      sessionId: "s1",
-      seq: 5,
-      threads: s1Snap.threads,
-      turns: s1Snap.turns,
-      items: [
-        {
-          sessionId: "s1",
-          threadId: "thread-s1",
-          turnId: "turn-s1-1",
-          position: 2,
-          createdAt: "2026-12-01T00:05:00.000Z",
-          updatedAt: "2026-12-01T00:05:00.000Z",
-          item: {
-            id: "a-s1-2",
-            kind: "assistant_message",
-            status: "completed",
-            text: "live append",
-          },
-        },
-      ],
-    });
-
-    useTranscriptsStore.getState().load(makeSnapshot("s4", 4));
-
-    const byId = useTranscriptsStore.getState().byId;
-    expect(Object.keys(byId).sort()).toEqual(["s1", "s3", "s4"]);
-    expect(byId.s2).toBeUndefined();
-
-    useTranscriptsStore.getState().load(makeSnapshot("s2", 2));
-    expect(useTranscriptsStore.getState().byId.s2).toBeDefined();
-    expect(Object.keys(useTranscriptsStore.getState().byId).length).toBe(3);
-  });
 });

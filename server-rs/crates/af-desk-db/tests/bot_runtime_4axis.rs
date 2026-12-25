@@ -124,6 +124,7 @@ fn model_swap_preserves_identity_and_enforces_binding_generation_cas_and_harness
             "kind": "specialist",
             "role": "research",
             "autonomyLevel": 2,
+            "agentHarness": "codex",
             "bindingId": "bind-a"
         }))
         .expect("create bot");
@@ -137,6 +138,7 @@ fn model_swap_preserves_identity_and_enforces_binding_generation_cas_and_harness
             "displayName": "Archived Bot",
             "kind": "specialist",
             "role": "ops",
+            "agentHarness": "codex",
             "bindingId": "bind-b"
         }))
         .expect("create archived bot");
