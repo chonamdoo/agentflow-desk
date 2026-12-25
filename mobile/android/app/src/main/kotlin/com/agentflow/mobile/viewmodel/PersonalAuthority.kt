@@ -228,10 +228,12 @@ internal class PersonalAuthority(
                 dropStyle()
                 requestRefresh()
             }
-            is DeskRealtimeEvent.Reconnected -> synchronized(lock) {
-                disconnected = false
-                cover()
-                requestRefresh()
+            is DeskRealtimeEvent.Reconnected -> if (!event.sameConnection || event.reason != "projection_updated") {
+                synchronized(lock) {
+                    disconnected = false
+                    cover()
+                    requestRefresh()
+                }
             }
             else -> Unit
         }

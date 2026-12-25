@@ -601,6 +601,10 @@ class DeskRealtimeEventParserTest {
                     collected.map { (it as? DeskRealtimeEvent.Reconnected)?.reason },
                 )
                 assertEquals(
+                    listOf(true, null, false, null),
+                    collected.map { (it as? DeskRealtimeEvent.Reconnected)?.sameConnection },
+                )
+                assertEquals(
                     listOf("""{"type":"subscribe","fromSeq":100}""", """{"type":"subscribe","fromSeq":${serverSeq + 1}}"""),
                     subscribeFrames.toList(),
                 )
@@ -628,6 +632,10 @@ class DeskRealtimeEventParserTest {
             assertEquals(
                 listOf("projection_updated", "ws_reconnected", null),
                 collected.map { (it as? DeskRealtimeEvent.Reconnected)?.reason },
+            )
+            assertEquals(
+                listOf(true, false, null),
+                collected.map { (it as? DeskRealtimeEvent.Reconnected)?.sameConnection },
             )
             assertEquals(
                 listOf("""{"type":"subscribe","fromSeq":100}""", """{"type":"subscribe","fromSeq":100}"""),
