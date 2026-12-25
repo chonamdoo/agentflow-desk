@@ -103,7 +103,7 @@ function hasSessionLimitResume(data: unknown): boolean {
   );
 }
 
-function invalidateLimitResumeSessions(queryClient: QueryClient): void {
+export function invalidateLimitResumeSessions(queryClient: QueryClient): void {
   const transcripts = useTranscriptsStore.getState().byId;
   void queryClient.invalidateQueries({
     predicate: (query) => {

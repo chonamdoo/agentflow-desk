@@ -68,6 +68,7 @@ import {
 import { isCapabilityAvailable } from "@/lib/capabilities";
 import { useI18n } from "@/lib/i18n";
 import { snapshotKey, useOptionalSnapshotData } from "@/lib/queries";
+import { invalidateLimitResumeSessions } from "@/lib/realtime";
 import { AddAccountDialog } from "./add-account-dialog";
 import { SettingRow, SettingsSection, useSettings } from "./settings-ui";
 
@@ -577,6 +578,7 @@ export function ProviderAccountsSettings({
     void queryClient.invalidateQueries({ queryKey: failoverSettingsKey });
     void queryClient.invalidateQueries({ queryKey: usageKeys.limits });
     void queryClient.invalidateQueries({ queryKey: snapshotKey });
+    invalidateLimitResumeSessions(queryClient);
   };
 
   const handleToggle = async (item: ProviderAccountWithStatus, enabled: boolean) => {

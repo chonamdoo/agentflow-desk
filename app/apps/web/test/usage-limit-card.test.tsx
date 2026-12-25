@@ -326,15 +326,26 @@ describe("usage limit card", () => {
     name: string;
     limitResume: LimitResume | null;
     resetsAt: string | null;
+    text?: string;
+    skipLive?: boolean;
     expected: string;
-    hidesRetry: boolean;
+    showsRetry: boolean;
   }>([
     {
       name: "scheduled",
       limitResume: { state: "scheduled", failedTurnId: "t1", resumeAt, reason: null },
       resetsAt: resetAt,
       expected: `AgentFlow를 켜 두면 ${limitResetLabel(resumeAt, "ko")}에 저절로 이어서 해요.`,
-      hidesRetry: true,
+      showsRetry: false,
+    },
+    {
+      name: "scheduled with @file mention after reload",
+      limitResume: { state: "scheduled", failedTurnId: "t1", resumeAt, reason: null },
+      resetsAt: resetAt,
+      text: "@src/app.ts를 고쳐 주세요",
+      skipLive: true,
+      expected: `AgentFlow를 켜 두면 ${limitResetLabel(resumeAt, "ko")}에 저절로 이어서 해요.`,
+      showsRetry: false,
     },
     {
       name: "setting_off",
@@ -346,7 +357,7 @@ describe("usage limit card", () => {
       },
       resetsAt: resetAt,
       expected: `${usableAt} 자동 이어 하기가 꺼져 있어요. 직접 다시 보내 주세요.`,
-      hidesRetry: false,
+      showsRetry: false,
     },
     {
       name: "reset_unknown",
@@ -358,7 +369,7 @@ describe("usage limit card", () => {
       },
       resetsAt: null,
       expected: "언제 풀리는지 몰라서 이어 하지 않아요. 직접 다시 보내 주세요.",
-      hidesRetry: false,
+      showsRetry: true,
     },
     {
       name: "attempts_exhausted",
@@ -370,7 +381,7 @@ describe("usage limit card", () => {
       },
       resetsAt: resetAt,
       expected: `${usableAt} 연속으로 한도에 닿아 이어 하지 않아요. 직접 다시 보내 주세요.`,
-      hidesRetry: false,
+      showsRetry: false,
     },
     {
       name: "stopped",
@@ -382,7 +393,7 @@ describe("usage limit card", () => {
       },
       resetsAt: resetAt,
       expected: `${usableAt} 대화가 멈추거나 보관돼서 이어 하지 않아요. 직접 다시 보내 주세요.`,
-      hidesRetry: false,
+      showsRetry: false,
     },
     {
       name: "expired",
@@ -394,7 +405,7 @@ describe("usage limit card", () => {
       },
       resetsAt: pastResetAt,
       expected: "보낼 시각이 너무 지나 이어 하지 않아요. 직접 다시 보내 주세요.",
-      hidesRetry: false,
+      showsRetry: true,
     },
     {
       name: "account_changed",
@@ -405,8 +416,8 @@ describe("usage limit card", () => {
         reason: "account_changed",
       },
       resetsAt: resetAt,
-      expected: `${usableAt} 계정이나 로그인, 모델이 바뀌어 이어 하지 않아요. 직접 다시 보내 주세요.`,
-      hidesRetry: false,
+      expected: "계정이나 로그인, 모델이 바뀌어 이어 하지 않아요. 직접 다시 보내 주세요.",
+      showsRetry: true,
     },
     {
       name: "policy_denied",
@@ -418,7 +429,7 @@ describe("usage limit card", () => {
       },
       resetsAt: resetAt,
       expected: `${usableAt} 현재 권한이나 설정으로 이어 할 수 없어요. 직접 다시 보내 주세요.`,
-      hidesRetry: false,
+      showsRetry: false,
     },
     {
       name: "future unknown reason",
@@ -430,32 +441,34 @@ describe("usage limit card", () => {
       },
       resetsAt: resetAt,
       expected: `${usableAt} 저절로 이어 하지 않아요. 직접 다시 보내 주세요.`,
-      hidesRetry: false,
+      showsRetry: false,
     },
     {
       name: "null without leaking quota window reset",
       limitResume: null,
       resetsAt: null,
       expected: "언제 다시 쓸 수 있는지 알 수 없어요. 나중에 직접 다시 보내 주세요.",
-      hidesRetry: false,
+      showsRetry: true,
     },
     {
       name: "mismatched failedTurnId",
       limitResume: { state: "scheduled", failedTurnId: "other-turn", resumeAt, reason: null },
       resetsAt: null,
       expected: "언제 다시 쓸 수 있는지 알 수 없어요. 나중에 직접 다시 보내 주세요.",
-      hidesRetry: false,
+      showsRetry: true,
     },
   ])(
     "shows exact server limitResume state: $name",
-    ({ limitResume, resetsAt, expected, hidesRetry }) => {
-      setTurns(["t1"], "안내문을 써 주세요", limitResume);
-      useSessionLimitsStore.getState().record(reached(resetAt), { autoRetry: true, turnId: "t1" });
+    ({ limitResume, resetsAt, text, skipLive, expected, showsRetry }) => {
+      setTurns(["t1"], text ?? "안내문을 써 주세요", limitResume);
+      if (!skipLive) {
+        useSessionLimitsStore
+          .getState()
+          .record(reached(resetAt), { autoRetry: true, turnId: "t1" });
+      }
       show(true, { ...item, error: { ...item.error, resetsAt } });
       expect(outlook()).toBe(expected);
-      if (hidesRetry) {
-        expect(screen.queryByRole("button", { name: "다시 시도하기" })).toBeNull();
-      }
+      expect(screen.queryByRole("button", { name: "다시 시도하기" }) !== null).toBe(showsRetry);
     },
   );
 

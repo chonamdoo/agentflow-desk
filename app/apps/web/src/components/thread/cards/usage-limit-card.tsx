@@ -86,13 +86,16 @@ export function UsageLimitCard({
     const limit = s.byId[sessionId];
     return latestTurnId && limit?.turnId === latestTurnId ? limit : undefined;
   });
+  const transcriptResume = useTranscriptsStore((s) => s.byId[sessionId]?.limitResume);
+  const limitResume = transcriptResume !== undefined ? transcriptResume : session?.limitResume;
+  const matchedResume =
+    limitResume && latestTurnId && limitResume.failedTurnId === latestTurnId ? limitResume : null;
   const calledBot = useTranscriptsStore((s) => mayCallBot(s.byId[sessionId], latestTurnId));
-  const own = Boolean(live) || !calledBot;
+  const own = Boolean(live) || matchedResume?.state === "scheduled" || !calledBot;
   const switchedTurn = useSessionLimitsStore((s) => s.switchedTurn[sessionId]);
   const switching = useIsMutating({ mutationKey: ["session-account", sessionId] }) > 0;
   const unconfirmed = useAccountRecovery(sessionId).data === true;
   const streak = useTranscriptsStore((s) => limitStreak(s.byId[sessionId]));
-  const transcriptResume = useTranscriptsStore((s) => s.byId[sessionId]?.limitResume);
   const providers = useEnabledProviders(session?.provider);
   const active = Boolean(latestTurnId && session && !archived && !session.archivedAt);
   const accounts = useProviderAccountsList({ enabled: active }).data?.accounts ?? [];
@@ -157,11 +160,11 @@ export function UsageLimitCard({
         ? t("limit.windowTitle", { account, window: quotaWindowPeriod(windowId, lang) })
         : t("limit.title", { account });
 
-  const limitResume = transcriptResume !== undefined ? transcriptResume : session?.limitResume;
-  const matchedResume =
-    limitResume && latestTurnId && limitResume.failedTurnId === latestTurnId ? limitResume : null;
-  const resetsAt =
-    item.error.resetsAt !== undefined
+  const isAccountChanged =
+    matchedResume?.state === "not_scheduled" && matchedResume.reason === "account_changed";
+  const resetsAt = isAccountChanged
+    ? null
+    : item.error.resetsAt !== undefined
       ? item.error.resetsAt
       : limitResume !== undefined
         ? (live?.resetsAt ?? null)

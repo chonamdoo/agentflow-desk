@@ -141,9 +141,12 @@ for (const multiAccountLogin of [true, false]) {
 
       await api("PATCH", "/settings", { sessions: { autoRetry: false } });
       await expect(outlook).toContainText(expectedManual);
+      if (!multiAccountLogin) {
+        await api("PATCH", "/settings", { sessions: { autoRetry: true } });
+      }
       await say("다시 해 주세요");
       await expect(page.getByTestId("usage-limit-card")).toHaveCount(2);
-      await expect(outlook).toContainText(expectedManual);
+      await expect(outlook).toContainText(multiAccountLogin ? expectedManual : expectedResume);
       await expect(page.getByTestId("usage-limit-outlook")).toHaveCount(1);
       await page.setViewportSize({ width: 390, height: 844 });
       await page.screenshot({ path: info.outputPath("limit-narrow.png") });
@@ -165,6 +168,12 @@ for (const multiAccountLogin of [true, false]) {
       if (!multiAccountLogin) {
         await expect(outlook).toContainText("계정을 바꿨어요: Claude · 밤 계정");
         await expect(outlook).not.toContainText("이어서 해요");
+        await page.reload();
+        await expect(outlook).toHaveText(
+          "계정이나 로그인, 모델이 바뀌어 이어 하지 않아요. 직접 다시 보내 주세요.",
+        );
+        await expect(outlook).not.toContainText(expectedResetClock);
+        await expect(card.getByRole("button", { name: "다시 시도하기" })).toBeVisible();
         await expect(page).toHaveURL(new RegExp(session.id));
         await page.screenshot({ path: info.outputPath("limit-switched.png") });
         const same = await api("GET", `/sessions/${session.id}`);
