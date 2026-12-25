@@ -582,23 +582,21 @@ async fn collect_pty_output_until(
             !remaining.is_zero(),
             "stage={stage}: timed out after {timeout:?} waiting for {needle:?} in PTY output: {acc:?}"
         );
-        let frame = tokio::time::timeout(remaining, ws.next())
+        let Some(message) = tokio::time::timeout(remaining, ws.next())
             .await
             .unwrap_or_else(|err| {
                 panic!(
                     "stage={stage}: pty frame timeout after {timeout:?} waiting for {needle:?}: {err}; output={acc:?}"
                 )
             })
-            .unwrap_or_else(|| {
-                panic!(
+        else {
+            panic!(
                     "stage={stage}: pty frame stream ended waiting for {needle:?}; output={acc:?}"
-                )
-            })
-            .unwrap_or_else(|err| {
-                panic!(
-                    "stage={stage}: pty frame error waiting for {needle:?}: {err}; output={acc:?}"
-                )
-            });
+            );
+        };
+        let frame = message.unwrap_or_else(|err| {
+            panic!("stage={stage}: pty frame error waiting for {needle:?}: {err}; output={acc:?}")
+        });
         let txt = frame.to_text().expect("pty output text");
         assert!(
             !txt.starts_with('\u{0000}'),
@@ -627,19 +625,19 @@ async fn wait_for_pty_exited(
             !remaining.is_zero(),
             "stage={stage}: timed out after {timeout:?} waiting for exited control frame for {expected_pty_id:?}; seen={seen:?}"
         );
-        let frame = tokio::time::timeout(remaining, ws.next())
+        let Some(message) = tokio::time::timeout(remaining, ws.next())
             .await
             .unwrap_or_else(|err| {
                 panic!(
                     "stage={stage}: pty exit timeout after {timeout:?} waiting for {expected_pty_id:?}: {err}; seen={seen:?}"
                 )
             })
-            .unwrap_or_else(|| {
-                panic!(
+        else {
+            panic!(
                     "stage={stage}: pty exit stream ended waiting for {expected_pty_id:?}; seen={seen:?}"
-                )
-            })
-            .unwrap_or_else(|err| {
+            );
+        };
+        let frame = message.unwrap_or_else(|err| {
                 panic!(
                     "stage={stage}: pty exit error waiting for {expected_pty_id:?}: {err}; seen={seen:?}"
                 )
