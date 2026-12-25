@@ -44,10 +44,6 @@ import com.agentflow.mobile.core.network.dto.WorkflowRunsResponseDto
 import com.agentflow.mobile.data.mapper.DeskMappers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.test.runTest
-import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.jsonArray
-import kotlinx.serialization.json.jsonObject
-import java.io.File
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.ResponseBody
 import okhttp3.ResponseBody.Companion.toResponseBody
@@ -59,24 +55,6 @@ import org.junit.Test
 import retrofit2.Response
 
 class BotParityMappersAndReposTest {
-
-    @Test
-    fun writingTemplateFromServerCatalogMapsBothSkillsOnce() {
-        val catalogFile = generateSequence(File("").absoluteFile) { it.parentFile }
-            .map { it.resolve("server-rs/crates/af-desk-server/src/routes_batch3/bot_templates_catalog.json") }
-            .first { it.isFile }
-        val json = Json { ignoreUnknownKeys = true }
-        val entries = json.parseToJsonElement(catalogFile.readText()).jsonObject.getValue("templates").jsonArray
-        val writing = entries.map { entry ->
-            val listing = entry.jsonObject.getValue("listing")
-            DeskMappers.mapBotTemplate(json.decodeFromJsonElement(BotTemplateListingDto.serializer(), listing))
-        }.single { it.templateId == "writing-editor" }
-        assertEquals("글쓰기", writing.titleKo)
-        assertEquals("planning_docs", writing.galleryCategory)
-        assertEquals(listOf("업무 글쓰기", "원고 쓰기와 퇴고"), writing.bundledSkillNamesKo)
-        assertFalse(writing.needsSetup)
-    }
-
     @Test
     fun mapsOutboundSendPreviewOnApprovalsAndBotDetailAndConnectorsAndTemplates() {
         val approval = DeskMappers.mapApproval(

@@ -13,6 +13,7 @@ import { copyWithFeedback } from "@/lib/copy";
 import { messageTimestamp } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
 import { foldDigest } from "@/lib/orchestration";
+import { AnswerMenu } from "./answer-menu";
 import { DigestDisclosure, WakeLine } from "./digest-fold";
 import { Markdown } from "./markdown";
 import { SenderMessage } from "./sender-message";
@@ -283,12 +284,14 @@ export function AssistantMessage({
   timestamp,
   sessionId,
   current = false,
+  menuTurnId,
 }: {
   item: ItemOf<"assistant_message">;
   streaming: boolean;
   timestamp?: string;
   sessionId?: string;
   current?: boolean;
+  menuTurnId?: string;
 }) {
   const { lang } = useI18n();
   const formatted = timestamp ? messageTimestamp(timestamp, lang) : "";
@@ -296,9 +299,10 @@ export function AssistantMessage({
     () => (sessionId ? renderableDecisionEntries(item.genuiBlocks) : []),
     [sessionId, item.genuiBlocks],
   );
+  const shown = stripRenderedA2UiFences(item.text, rendered);
   return (
     <div className="group relative">
-      <Markdown streaming={streaming}>{stripRenderedA2UiFences(item.text, rendered)}</Markdown>
+      <Markdown streaming={streaming}>{shown}</Markdown>
       {sessionId && rendered.length > 0 && (
         <SessionDecisionSurfaces
           sessionId={sessionId}
@@ -326,6 +330,9 @@ export function AssistantMessage({
             >
               <Copy className="size-3" /> Copy
             </button>
+          )}
+          {item.text && sessionId && menuTurnId && (
+            <AnswerMenu sessionId={sessionId} turnId={menuTurnId} text={item.text} shown={shown} />
           )}
         </div>
       )}
