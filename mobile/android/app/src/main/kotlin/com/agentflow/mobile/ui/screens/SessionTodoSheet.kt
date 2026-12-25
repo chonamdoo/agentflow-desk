@@ -31,6 +31,7 @@ import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -124,6 +125,7 @@ private fun SessionTodoContent(
 ) {
     val tokens = AgentFlowTokens.colors
     var adding by rememberSaveable(sessionId) { mutableStateOf(false) }
+    val addFormState = rememberSaveableStateHolder()
     var expandedId by rememberSaveable(sessionId) { mutableStateOf<String?>(null) }
     val evidenceDrafts = remember(sessionId) { mutableStateMapOf<String, String>() }
     var handledCreateSeq by remember(sessionId) { mutableLongStateOf(state.createSuccessSeq) }
@@ -132,7 +134,10 @@ private fun SessionTodoContent(
     LaunchedEffect(sessionId, state.createSuccessSeq) {
         if (state.createSuccessSeq > handledCreateSeq) {
             handledCreateSeq = state.createSuccessSeq
-            adding = false
+            if (state.createSuccessFromTodoSheet) {
+                adding = false
+                addFormState.removeState(sessionId)
+            }
         }
     }
     LaunchedEffect(sessionId, state.transitionSuccessSeq) {
@@ -155,7 +160,10 @@ private fun SessionTodoContent(
         if (canEdit) {
             TodoLinkButton(
                 label = if (adding) "닫기" else "추가",
-                onClick = { adding = !adding },
+                onClick = {
+                    adding = !adding
+                    if (!adding) addFormState.removeState(sessionId)
+                },
                 leadingIcon = if (adding) DsIcons.Close else DsIcons.Plus,
                 modifier = Modifier.testTag("session_todo_add_btn"),
             )
@@ -186,7 +194,9 @@ private fun SessionTodoContent(
     }
 
     if (canEdit && adding) {
-        SessionTodoAddForm(sessionId, state.isMutating, actions.onCreateItem)
+        addFormState.SaveableStateProvider(sessionId) {
+            SessionTodoAddForm(sessionId, state.isMutating, actions.onCreateTodoSheetItem)
+        }
     }
 
     if (state.items.isEmpty()) {

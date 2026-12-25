@@ -98,6 +98,7 @@ data class SessionWorkItemsUiState(
     val errorMessage: String? = null,
     val isLoadedOnce: Boolean = false,
     val createSuccessSeq: Long = 0L,
+    val createSuccessFromTodoSheet: Boolean = false,
     val transitionSuccessSeq: Long = 0L,
     val lastTransitionedItemId: String? = null,
 )
@@ -106,6 +107,7 @@ data class SessionWorkItemsUiState(
 data class SessionWorkItemsActions(
     val onRefresh: () -> Unit = {},
     val onCreateItem: (title: String, assignee: String?, constraint: String?) -> Unit = { _, _, _ -> },
+    val onCreateTodoSheetItem: (title: String, assignee: String?, constraint: String?) -> Unit = { _, _, _ -> },
     val onTransitionItem: (itemId: String, targetStatus: SessionWorkItemStatus, evidenceRef: String?) -> Unit = { _, _, _ -> },
     val onToggleHistory: (itemId: String?) -> Unit = {},
     val onDismissNotice: () -> Unit = {},
@@ -313,6 +315,9 @@ class ProjectSessionViewModel internal constructor(
     val workItemsActions: SessionWorkItemsActions = SessionWorkItemsActions(
         onRefresh = ::refreshWorkItems,
         onCreateItem = ::createWorkItem,
+        onCreateTodoSheetItem = { title, assignee, constraint ->
+            createWorkItem(title, assignee, constraint, fromTodoSheet = true)
+        },
         onTransitionItem = ::transitionWorkItem,
         onToggleHistory = ::toggleWorkItemHistory,
         onDismissNotice = ::dismissWorkItemsNotice,
@@ -1142,6 +1147,7 @@ class ProjectSessionViewModel internal constructor(
         title: String,
         assignee: String? = null,
         verbatimConstraint: String? = null,
+        fromTodoSheet: Boolean = false,
     ) {
         val repo = workItemsRepository ?: return
         val current = mutableState.value
@@ -1209,6 +1215,7 @@ class ProjectSessionViewModel internal constructor(
                         errorMessage = null,
                         noticeMessage = if (snapshot.deduplicated) "이미 반영된 작업 항목입니다 (중복 방지)" else null,
                         createSuccessSeq = latest.workItems.createSuccessSeq + 1L,
+                        createSuccessFromTodoSheet = fromTodoSheet,
                     ),
                 )
                 if (latest.workItems.showHistory) {
