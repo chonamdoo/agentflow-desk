@@ -1082,7 +1082,7 @@ describe("Issue #1193 Phase A Web: Project Start (PM + NewSession) & GitHub star
     fireEvent.keyDown(box, { key: "Enter" });
     await waitFor(() => expect(startSession).toHaveBeenCalledTimes(1));
 
-    const waitBtn = await screen.findByRole("button", { name: /^Wait$/i });
+    const waitBtn = await screen.findByRole("button", { name: /^기다리기$/ });
     fireEvent.click(waitBtn);
     await waitFor(() => expect(revalidate).toHaveBeenCalledTimes(2));
 

@@ -23,6 +23,7 @@ import { canSendDraft, draftInput } from "@/components/composer/composer-box";
 import { ApiRequestError, type CodeDenClient, useClient } from "@/lib/api";
 import { classifyStartSessionError, type StartSessionErrorKind } from "@/lib/api/http-client";
 import { isCapabilityAvailable } from "@/lib/capabilities";
+import { translate } from "@/lib/i18n";
 import {
   buildStartRequest,
   draftPurpose,
@@ -596,7 +597,7 @@ export function useStartDraft(
   const keyChanged = Boolean(conflict) && (conflict?.request.workKey ?? "") !== workKey.trim();
 
   const decide = async (decision: ConflictDecision): Promise<StartSessionResponse> => {
-    if (!conflict) throw new Error("No conflict to resolve");
+    if (!conflict) throw new Error(translate(language, "conflict.card.noConflict"));
     if (!isCurrent(visit) || isClientDisconnected()) throw createOfflineApiError();
     const { record } = conflict;
     const skip = decision.resolution === "skip";
@@ -604,9 +605,11 @@ export function useStartDraft(
     const attempt = { submitted, origin: visit };
     let request = conflict.request;
     if (!skip) {
-      if (keyChanged) throw new Error("The work key changed: send the draft again");
+      if (keyChanged) throw new Error(translate(language, "conflict.card.workKeyChangedError"));
       if (policy.message) throw new Error(policy.message);
-      if (!canSendDraft(submitted.draft)) throw new Error("Write the task in the composer first");
+      if (!canSendDraft(submitted.draft)) {
+        throw new Error(translate(language, "conflict.card.writeTaskFirst"));
+      }
       if (!stillAllowed(attempt) || submitted.options !== options) {
         throw new StaleConflictAttemptError();
       }
@@ -719,7 +722,7 @@ export function useStartDraft(
       request: {
         ...conflict.record.request,
         purpose: canStart
-          ? (draftPurpose(draft.text) ?? "New session")
+          ? (draftPurpose(draft.text) ?? translate(language, "newSession.title"))
           : conflict.record.request.purpose,
       },
     };
@@ -778,9 +781,9 @@ export function useStartDraft(
         : blockKind
           ? getStarterCopy(language).blockNotices[blockKind]
           : !canStart
-            ? "The composer is empty: write the task to start it, or skip"
+            ? translate(language, "conflict.card.emptyDraft")
             : keyChanged
-              ? "The work key changed: send the draft again to check it"
+              ? translate(language, "conflict.card.workKeyChanged")
               : null),
     decide,
     onConflictResolved,

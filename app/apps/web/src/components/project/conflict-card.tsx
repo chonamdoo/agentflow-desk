@@ -3,35 +3,88 @@ import type {
   ConflictRecord,
   StartSessionRequestInit,
   StartSessionResponse,
+  UiLanguage,
 } from "@codeden/contracts";
 import { useIsMutating, useMutation, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate } from "@tanstack/react-router";
 import { AlertTriangle, Clock, GitMerge, ListPlus, SkipForward, Zap } from "lucide-react";
-import { type CSSProperties, useLayoutEffect, useRef, useState } from "react";
+import { type CSSProperties, type ReactNode, useLayoutEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import { StatusDot } from "@/components/common/status-dot";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { type CodeDenClient, useClient } from "@/lib/api";
 import { ago } from "@/lib/format";
-import { useI18n } from "@/lib/i18n";
+import { type MessageKey, useI18n } from "@/lib/i18n";
 import { LOCAL_CONFLICT_PREFIX } from "@/lib/new-session";
 
 export class StaleConflictAttemptError extends Error {}
 
-const startedBy = {
-  user: "You",
-  orchestrator: "The orchestrator",
-  pm: "The PM",
-  automation: "An automation",
+const STARTED_BY_KEYS: Record<ConflictRecord["request"]["startedBy"]["kind"], MessageKey> = {
+  user: "details.startedBy.user",
+  orchestrator: "conflict.card.startedBy.orchestrator",
+  pm: "conflict.card.startedBy.pm",
+  automation: "conflict.card.startedBy.automation",
 };
 
-const doneText: Record<ConflictDecision["resolution"], string> = {
-  wait: "Queued behind the running work",
-  skip: "Skipped",
-  join: "Sent to the running session",
-  force: "Started anyway",
+const DONE_TEXT_KEYS: Record<ConflictDecision["resolution"], MessageKey> = {
+  wait: "conflict.card.done.wait",
+  skip: "automations.run.skipped",
+  join: "automations.run.joined",
+  force: "conflict.card.done.force",
 };
+
+const ACTION_KEYS: Record<ConflictDecision["resolution"], MessageKey> = {
+  wait: "conflict.card.action.wait",
+  join: "conflict.card.action.join",
+  skip: "conflict.card.action.skip",
+  force: "conflict.card.action.force",
+};
+
+const WORK_STATUS_KEYS: Record<string, MessageKey> = {
+  created: "details.status.created",
+  queued: "details.status.queued",
+  starting: "details.status.starting",
+  running: "details.status.running",
+  waiting: "details.status.waiting",
+  idle: "details.status.idle",
+  interrupted: "details.status.interrupted",
+  completed: "details.status.completed",
+  failed: "details.status.failed",
+  stopped: "details.status.stopped",
+  skipped: "status.run.skipped",
+  cancelled: "status.run.cancelled",
+};
+
+function formatWorkStatus(
+  status: string,
+  lang: UiLanguage,
+  t: (key: MessageKey) => string,
+): string {
+  if (lang !== "ko") return status;
+  const key = WORK_STATUS_KEYS[status];
+  return key ? t(key) : status;
+}
+
+function renderRequestSummary(template: string, who: string, purpose: string): ReactNode[] {
+  return template.split(/(\{who\}|“\{purpose\}”)/).map((part) => {
+    if (part === "{who}") {
+      return (
+        <strong key="who" className="font-semibold text-[var(--fg)]">
+          {who}
+        </strong>
+      );
+    }
+    if (part === "“{purpose}”") {
+      return (
+        <strong key="purpose" className="font-semibold text-[var(--fg)]">
+          “{purpose}”
+        </strong>
+      );
+    }
+    return part;
+  });
+}
 
 async function decide(
   client: CodeDenClient,
@@ -73,12 +126,12 @@ export function ConflictCard({
   startBlocked?: string | null;
 }) {
   const client = useClient();
-  const { lang } = useI18n();
+  const { lang, t } = useI18n();
   const supports = (action: ConflictDecision["resolution"]) =>
     conflict.supportedResolutions?.includes(action) ?? true;
   const unavailable = (["wait", "join", "skip", "force"] as const)
     .filter((action) => !supports(action))
-    .map((action) => action.charAt(0).toUpperCase() + action.slice(1))
+    .map((action) => t(ACTION_KEYS[action]))
     .join(", ");
   const queryClient = useQueryClient();
   const navigate = useNavigate();
@@ -105,7 +158,7 @@ export function ConflictCard({
       const current = active.current === origin.id;
       origin.onResolved?.(result);
       if (!current) return;
-      toast.success(doneText[decision.resolution]);
+      toast.success(t(DONE_TEXT_KEYS[decision.resolution]));
       if (!replace && result.sessionId && ["started", "joined", "queued"].includes(result.status)) {
         void navigate({
           to: "/sessions/$sessionId",
@@ -116,7 +169,7 @@ export function ConflictCard({
     },
     onError: (error, _decision, origin) => {
       if (error instanceof StaleConflictAttemptError || active.current !== origin?.id) return;
-      toast.error("Couldn't resolve the conflict", { description: error.message });
+      toast.error(t("conflict.card.resolveError"), { description: error.message });
     },
   });
   const choose = (decision: ConflictDecision) => {
@@ -132,19 +185,18 @@ export function ConflictCard({
       <div className="mb-3 flex flex-wrap items-center gap-2.5">
         <span className="badge" style={{ "--tone": "var(--needs)" } as CSSProperties}>
           <AlertTriangle className="size-3.5 shrink-0" />
-          <span>Already running</span>
+          <span>{t("automations.triage.alreadyRunning")}</span>
         </span>
-        <span className="t-3xs ink4">{ago(conflict.createdAt, "en")}</span>
+        <span className="t-3xs ink4">{ago(conflict.createdAt, lang)}</span>
         <code className="chip t-3xs ml-auto py-0.5 font-mono">{conflict.request.workKey}</code>
       </div>
       <div className="space-y-3">
         <p className="text-2xs leading-relaxed text-[var(--fg2)]">
-          <strong className="font-semibold text-[var(--fg)]">
-            {startedBy[conflict.request.startedBy.kind]}
-          </strong>{" "}
-          asked to{" "}
-          <strong className="font-semibold text-[var(--fg)]">“{conflict.request.purpose}”</strong>,
-          but matching work is already in progress:
+          {renderRequestSummary(
+            t("conflict.card.requestSummary"),
+            t(STARTED_BY_KEYS[conflict.request.startedBy.kind]),
+            conflict.request.purpose,
+          )}
         </p>
         <div className="lst">
           {conflict.existing.map((work) => (
@@ -155,7 +207,8 @@ export function ConflictCard({
               <div className="min-w-0">
                 <div className="truncate t-ui text-[var(--fg)]">{work.purpose}</div>
                 <div className="mt-0.5 font-mono text-3xs text-[var(--fg4)]">
-                  {startedBy[work.startedBy.kind]} · {work.status} · {ago(work.startedAt, "en")}
+                  {t(STARTED_BY_KEYS[work.startedBy.kind])} ·{" "}
+                  {formatWorkStatus(work.status, lang, t)} · {ago(work.startedAt, lang)}
                   {work.progress && ` · ${work.progress.text}`}
                 </div>
               </div>
@@ -165,7 +218,7 @@ export function ConflictCard({
                   params={{ sessionId: work.sessionId }}
                   className="shrink-0 text-3xs font-medium text-[var(--ember)] hover:underline"
                 >
-                  Open
+                  {t("stopAll.open")}
                 </Link>
               )}
             </div>
@@ -177,8 +230,8 @@ export function ConflictCard({
               autoFocus
               value={reason}
               onChange={(e) => setReason(e.target.value)}
-              placeholder="Why start a duplicate? (recorded)"
-              aria-label="Reason to start anyway"
+              placeholder={t("conflict.card.forcePlaceholder")}
+              aria-label={t("conflict.card.forceReasonAria")}
               className="h-8 min-w-[200px] flex-1 text-[13px]"
             />
             <Button
@@ -187,10 +240,10 @@ export function ConflictCard({
               disabled={!reason.trim() || blocked || !supports("force")}
               onClick={() => choose({ resolution: "force", reason: reason.trim() })}
             >
-              Start anyway
+              {t("conflict.card.startAnyway")}
             </Button>
             <Button size="sm" variant="ghost" onClick={() => setForcing(false)}>
-              Cancel
+              {t("project.modeCancel")}
             </Button>
           </div>
         ) : (
@@ -202,7 +255,7 @@ export function ConflictCard({
                 onClick={() => choose({ resolution: "wait", behindId: existing?.id })}
                 disabled={blocked || !supports("wait")}
               >
-                <Clock /> Wait
+                <Clock /> {t("conflict.card.action.wait")}
               </Button>
               <Button
                 size="sm"
@@ -213,7 +266,7 @@ export function ConflictCard({
                   choose({ resolution: "join", sessionId: existing.sessionId })
                 }
               >
-                <GitMerge /> Join
+                <GitMerge /> {t("conflict.card.action.join")}
               </Button>
               <Button
                 size="sm"
@@ -221,7 +274,7 @@ export function ConflictCard({
                 onClick={() => choose({ resolution: "skip" })}
                 disabled={busy || !supports("skip")}
               >
-                <SkipForward /> Skip
+                <SkipForward /> {t("conflict.card.action.skip")}
               </Button>
               <Button
                 size="sm"
@@ -230,21 +283,18 @@ export function ConflictCard({
                 disabled={blocked || !supports("force")}
                 onClick={() => setForcing(true)}
               >
-                <Zap /> Force…
+                <Zap /> {t("conflict.card.action.force")}…
               </Button>
             </div>
             {startBlocked && <p className="text-3xs text-[var(--needs)]">{startBlocked}</p>}
             {unavailable ? (
               <p className="text-3xs text-[var(--needs)]">
-                {lang === "ko"
-                  ? `이 서버는 이 요청에서 ${unavailable} 작업을 지원하지 않습니다.`
-                  : `This server does not support ${unavailable} for this request.`}
+                {t("conflict.card.unsupportedActions", { actions: unavailable })}
               </p>
             ) : (
               !startBlocked && (
                 <p className="flex items-center gap-1.5 text-3xs text-[var(--fg4)]">
-                  <ListPlus className="size-3 shrink-0" /> Wait queues it to start when the current
-                  run finishes
+                  <ListPlus className="size-3 shrink-0" /> {t("conflict.card.waitHint")}
                 </p>
               )
             )}

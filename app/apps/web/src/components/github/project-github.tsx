@@ -595,7 +595,7 @@ function IssueStartDialog({
   });
 
   const decideConflict = async (decision: ConflictDecision): Promise<StartSessionResponse> => {
-    if (!activeConflict) throw new Error("No conflict to resolve");
+    if (!activeConflict) throw new Error(t("conflict.card.noConflict"));
     if (!activeConflict.record.id.startsWith(LOCAL_CONFLICT_PREFIX)) {
       const replacement = decision.resolution === "skip" ? {} : { start: issueRequest };
       return (
@@ -610,7 +610,7 @@ function IssueStartDialog({
       return probe;
     }
     if (!probe.conflictId) {
-      throw new Error("Server did not return a conflict id to resolve");
+      throw new Error(t("conflict.card.missingConflictId"));
     }
     const seenIds = new Set(activeConflict.record.existing.map((entry) => entry.id));
     if (probe.existing.some((entry) => !seenIds.has(entry.id))) {
@@ -621,9 +621,7 @@ function IssueStartDialog({
       if (!persisted) updated.id = probe.conflictId;
       setServerConflict({ record: updated, request: issueRequest });
       void queryClient.invalidateQueries({ queryKey: ["conflicts"] });
-      throw new Error(
-        "New running work matched this key; review the updated conflict and confirm again",
-      );
+      throw new Error(t("conflict.card.updatedConflict"));
     }
     return (await client.resolveConflict(probe.conflictId, { ...decision, start: issueRequest }))
       .result;

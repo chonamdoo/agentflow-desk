@@ -3,6 +3,7 @@ import { X } from "lucide-react";
 import { ConflictCard } from "@/components/project/conflict-card";
 import { Button } from "@/components/ui/button";
 import { useClient } from "@/lib/api";
+import { useI18n } from "@/lib/i18n";
 import type { RunConflict } from "./use-automation-actions";
 
 /**
@@ -19,11 +20,12 @@ export function RunConflictCard({
   onClose: () => void;
 }) {
   const client = useClient();
+  const { t } = useI18n();
   const record: ConflictRecord = {
     id: `run:${conflict.automationId}`,
     projectId,
     request: {
-      purpose: `Run ${conflict.name} now`,
+      purpose: t("conflict.card.runNowPurpose", { name: conflict.name }),
       workKey: conflict.workKey,
       startedBy: { kind: "user" },
     },
@@ -49,7 +51,7 @@ export function RunConflictCard({
             projectId,
             conflict: decision,
           });
-          if (res.status === "conflict") throw new Error("Matching work is still running");
+          if (res.status === "conflict") throw new Error(t("conflict.card.stillRunning"));
           return { status: res.status, sessionId: "sessionId" in res ? res.sessionId : null };
         }}
         onResolved={onClose}
@@ -58,10 +60,10 @@ export function RunConflictCard({
         size="xs"
         variant="ghost"
         className="text-muted-foreground"
-        aria-label="Dismiss conflict"
+        aria-label={t("conflict.card.dismissConflictAria")}
         onClick={onClose}
       >
-        <X /> Not now
+        <X /> {t("conflict.card.notNow")}
       </Button>
     </div>
   );

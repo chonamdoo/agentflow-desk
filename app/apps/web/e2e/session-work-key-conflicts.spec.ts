@@ -177,7 +177,23 @@ test("a held work key blocks a duplicate, skips inline and forces once from inbo
     await page.goto(`${server.url}/inbox`);
     const card = page.getByTestId("conflict-card").filter({ hasText: workKey });
     await expect(card).toBeVisible();
-    await card.getByRole("button", { name: /Force/ }).click();
+    const toKo = await api("/settings", { appearance: { language: "ko" } }, "PATCH");
+    expect(toKo.status()).toBe(200);
+    await expect(card).toContainText("이미 진행 중입니다");
+    await expect(card.getByRole("button", { name: "기다리기" })).toBeVisible();
+    await expect(card.getByRole("button", { name: "합치기" })).toBeVisible();
+    await expect(card.getByRole("button", { name: "건너뛰기" })).toBeVisible();
+    await expect(card.getByRole("button", { name: /강제 시작/ })).toBeVisible();
+    await card.getByRole("button", { name: /강제 시작/ }).click();
+    await expect(
+      card.getByPlaceholder("중복으로 시작하는 까닭을 적어 주세요 (기록됨)"),
+    ).toBeVisible();
+    await expect(card.getByLabel("그대로 시작하는 까닭")).toBeVisible();
+    await expect(card.getByRole("button", { name: "그대로 시작" })).toBeVisible();
+    await expect(card.getByRole("button", { name: "취소" })).toBeVisible();
+    const toEn = await api("/settings", { appearance: { language: "en" } }, "PATCH");
+    expect(toEn.status()).toBe(200);
+    await expect(card.getByLabel("Reason to start anyway")).toBeVisible();
     await card.getByLabel("Reason to start anyway").fill(force.reason);
     const answer = page.waitForResponse(
       (r) => r.url().endsWith(resolve) && r.request().method() === "POST",
