@@ -31,6 +31,8 @@ TASKS = {
 
 GPUI_OBSERVE_SCRIPT = "tools/gallery/apply-gpui-observe.sh"
 GPUI_OBSERVE_PATCH = "tools/gallery/gpui-observe.patch"
+GPUI_OBSERVE_TARGET = "experiments/desk-gpui/target"
+GPUI_OBSERVE_NAME = "dev-check-gpui-observe"
 
 READS = {
     "web": ("app", "design", "docs"),
@@ -95,7 +97,26 @@ def rust_slots(cpus, memory):
     return max(2, min(cpus // RUST_SLOT_CPUS, (memory - SYSTEM_BYTES) // RUST_SLOT_BYTES))
 
 
-LANE_SLOTS = {"rust": rust_slots(os.cpu_count() or 1, os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES"))}
+LANE_SLOTS = {
+    "rust": rust_slots(os.cpu_count() or 1, os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")),
+    "client": 2,
+}
+
+
+def client_platform(task):
+    return "web" if task in ("web", "web-shared") else task
+
+
+def client_scope(task):
+    if TASKS[task][0] != "client":
+        return None
+    return os.path.realpath(ROOT), client_platform(task)
+
+
+def client_scope_lock_path(folder, scope):
+    root, platform = scope
+    digest = hashlib.sha256(f"{os.path.realpath(root)}\0{platform}".encode()).hexdigest()[:16]
+    return folder / f"af-desk-{os.getuid()}-client-{platform}-{digest}.lock"
 
 
 def pressure():
@@ -156,8 +177,12 @@ def acquire_any(handles, reason, deadline):
         time.sleep(min(delay, 0.25))
 
 
-def admit(stack, folder, lane, parallel, deadline):
+def admit(stack, folder, lane, parallel, deadline, scope=None):
     prefix = folder / f"af-desk-{os.getuid()}"
+    if lane == "client" and scope is not None:
+        _, platform = scope
+        scope_handle = stack.enter_context(lock_file(client_scope_lock_path(folder, scope)))
+        acquire_blocking(scope_handle, fcntl.LOCK_EX, f"client-{platform}", deadline)
     legacy = stack.enter_context(lock_file(folder / "af-heavy.lock"))
     slots = LANE_SLOTS.get(lane, 1) if parallel else 1
     names = [f"{prefix}-{lane}.lock"] + [f"{prefix}-{lane}-{n}.lock" for n in range(2, slots + 1)]
@@ -730,14 +755,58 @@ def gpui_observe_inputs():
     return inputs
 
 
-def gpui_observe_args(stack, env):
+def gpui_observe_dest():
+    parent = Path(os.path.realpath(ROOT))
+    for part in Path(GPUI_OBSERVE_TARGET).parts:
+        parent = parent / part
+        if parent.is_symlink():
+            raise ValueError(f"unsafe gpui-observe directory: {parent}")
+        parent.mkdir(exist_ok=True)
+    return parent / GPUI_OBSERVE_NAME
+
+
+def same_tree(left, right):
+    try:
+        a, b = left.lstat(), right.lstat()
+        if stat.S_IFMT(a.st_mode) != stat.S_IFMT(b.st_mode):
+            return False
+        if stat.S_ISLNK(a.st_mode):
+            return os.readlink(left) == os.readlink(right)
+        if stat.S_ISREG(a.st_mode):
+            if a.st_size != b.st_size:
+                return False
+            with left.open("rb") as fa, right.open("rb") as fb:
+                while chunk := fa.read(65536):
+                    if chunk != fb.read(65536):
+                        return False
+                return not fb.read(1)
+        if stat.S_ISDIR(a.st_mode):
+            names = sorted(os.listdir(left))
+            return names == sorted(os.listdir(right)) and all(same_tree(left / n, right / n) for n in names)
+        return False
+    except OSError:
+        return False
+
+
+def gpui_observe_args(dest, env):
+    if dest.is_symlink():
+        raise ValueError(f"unsafe gpui-observe directory: {dest}")
     script = ROOT / GPUI_OBSERVE_SCRIPT
-    dest = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="af-gpui-observe-"))).resolve() / "gpui-observe"
-    done = subprocess.run(["sh", str(script), str(dest)], cwd=ROOT, env=env,
-                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, text=True)
-    if done.returncode != 0 or not (dest / "Cargo.toml").is_file():
-        detail = (done.stderr or done.stdout).strip()
-        raise ValueError(f"gpui-observe setup failed: {detail or f'exit {done.returncode}'}")
+    with tempfile.TemporaryDirectory(prefix=f".{dest.name}.tmp-", dir=dest.parent) as tmp:
+        stage = Path(tmp) / dest.name
+        done = subprocess.run(["sh", str(script), str(stage)], cwd=ROOT, env=env,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, text=True)
+        if done.returncode != 0 or stage.is_symlink() or not (stage / "Cargo.toml").is_file():
+            detail = (done.stderr or done.stdout).strip()
+            raise ValueError(f"gpui-observe setup failed: {detail or f'exit {done.returncode}'}")
+        if not same_tree(dest, stage):
+            if dest.is_symlink():
+                raise ValueError(f"unsafe gpui-observe directory: {dest}")
+            if dest.is_dir():
+                shutil.rmtree(dest)
+            elif os.path.lexists(dest):
+                dest.unlink()
+            os.rename(stage, dest)
     return ["--features", "desk-gpui/gallery-observe", "--config", f"paths=[{json.dumps(str(dest))}]"]
 
 
@@ -936,7 +1005,12 @@ def run(task, args, wait, parallel, folder=Path("/tmp"), force=False, spent=None
                     spent.append(waited)
                 report(task=task, lane=lane, cached=True, exit=0, wait_s=waited)
                 return 0
-            level, shared = admit(stack, folder, lane, parallel, start + wait)
+            level, shared = admit(stack, folder, lane, parallel, start + wait, scope=client_scope(task))
+            observe_dest = None
+            if gpui_observe_required(task, args):
+                observe_dest = gpui_observe_dest()
+                lock = stack.enter_context(lock_file(observe_dest.with_name(f"{observe_dest.name}.lock")))
+                acquire_blocking(lock, fcntl.LOCK_EX, "gpui-observe", start + wait)
         except TimeoutError as exc:
             report(task=task, waiting_for=str(exc), wait_s=round(time.monotonic() - start, 3), exit=75)
             return 75
@@ -945,7 +1019,7 @@ def run(task, args, wait, parallel, folder=Path("/tmp"), force=False, spent=None
             spent.append(admitted - start)
         if record and fingerprint(task, args, tools) != key:
             record = None
-        extra = gpui_observe_args(stack, env) if gpui_observe_required(task, args) else server_test_features(task, args)
+        extra = gpui_observe_args(observe_dest, env) if observe_dest is not None else server_test_features(task, args)
         code, rss, cpu = execute(command + extra + args, ROOT / directory if directory else None, env)
         if record and code == 0 and fingerprint(task, args, tools) == key:
             mark(record)
@@ -976,9 +1050,10 @@ def run_changed(args, wait, force):
         "full_test_reasons": server["full_reasons"],
         "merge_command": MERGE_COMMAND,
     }), file=sys.stderr, flush=True)
+    client_only = bool(steps) and all(TASKS[task][0] == "client" for task, _ in steps)
     spent = []
     for task, step_args in steps:
-        code = run(task, step_args, max(0, wait - sum(spent)), False, force=force, spent=spent)
+        code = run(task, step_args, max(0, wait - sum(spent)), client_only, force=force, spent=spent)
         if code:
             return code
     return 0
