@@ -160,7 +160,13 @@ if [ -n "$ARG_ERR" ]; then
   emit_release "$ARG_ERR"
 fi
 
-SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+SCRIPT_PATH="$0"
+case "$SCRIPT_PATH" in
+  */*) SCRIPT_DIR_RAW="${SCRIPT_PATH%/*}" ;;
+  *) SCRIPT_DIR_RAW="." ;;
+esac
+[ -n "$SCRIPT_DIR_RAW" ] || SCRIPT_DIR_RAW="/"
+SCRIPT_DIR=$(CDPATH= cd -- "$SCRIPT_DIR_RAW" && pwd)
 if [ -n "$REPO_ROOT_ARG" ]; then
   REPO_ROOT=$(CDPATH= cd -- "$REPO_ROOT_ARG" 2>/dev/null && pwd) || emit_release "invalid --repo-root path: $REPO_ROOT_ARG"
 else
@@ -169,6 +175,7 @@ fi
 
 DIAG_TMP=""
 COMPLETE_TMP=""
+DIFF_TMP=""
 if command -v mktemp >/dev/null 2>&1; then
   DIAG_TMP=$(mktemp "${TMPDIR:-/tmp}/af-stop-diag.XXXXXX" 2>/dev/null || true)
 fi
@@ -182,6 +189,9 @@ cleanup_diag() {
   fi
   if [ -n "$COMPLETE_TMP" ]; then
     rm -f "$COMPLETE_TMP" 2>/dev/null || true
+  fi
+  if [ -n "$DIFF_TMP" ]; then
+    rm -f "$DIFF_TMP" 2>/dev/null || true
   fi
 }
 trap cleanup_diag EXIT
@@ -310,13 +320,43 @@ EOF
   fi
 }
 
-resolve_state_paths() {
+resolve_git_dir() {
+  if [ -d "$REPO_ROOT/.git" ]; then
+    GIT_DIR_ABS="$REPO_ROOT/.git"
+    return 0
+  fi
+  if [ -f "$REPO_ROOT/.git" ] && IFS= read -r gitdir_line < "$REPO_ROOT/.git"; then
+    case "$gitdir_line" in
+      "gitdir: "*)
+        GIT_DIR_RAW="${gitdir_line#gitdir: }"
+        case "$GIT_DIR_RAW" in
+          /*) GIT_DIR_ABS="$GIT_DIR_RAW" ;;
+          *) GIT_DIR_ABS="$REPO_ROOT/$GIT_DIR_RAW" ;;
+        esac
+        [ -d "$GIT_DIR_ABS" ] && return 0
+        ;;
+    esac
+  fi
   GIT_DIR_RAW=$(git -C "$REPO_ROOT" rev-parse --git-dir 2>/dev/null) || return 1
   [ -n "$GIT_DIR_RAW" ] || return 1
   case "$GIT_DIR_RAW" in
     /*) GIT_DIR_ABS="$GIT_DIR_RAW" ;;
     *) GIT_DIR_ABS="$REPO_ROOT/$GIT_DIR_RAW" ;;
   esac
+}
+
+has_any_state_file() {
+  resolve_git_dir || return 1
+  sdir="$GIT_DIR_ABS/af-dev-stop-hook"
+  [ -d "$sdir" ] || return 1
+  for sf in "$sdir/${PROVIDER}-"*.state; do
+    [ -e "$sf" ] && return 0
+  done
+  return 1
+}
+
+resolve_state_paths() {
+  resolve_git_dir || return 1
   STATE_KEY=$(printf '%s\0%s' "$PROVIDER" "$SESSION_ID" | hash_stdin) || return 1
   STATE_DIR="$GIT_DIR_ABS/af-dev-stop-hook"
   STATE_FILE="$STATE_DIR/${PROVIDER}-${STATE_KEY}.state"
@@ -360,6 +400,18 @@ read_state() {
   fi
 }
 
+hash_untracked_files() {
+  untracked_list=$(git -C "$REPO_ROOT" -c core.quotepath=false ls-files --others --exclude-standard 2>/dev/null || true)
+  [ -n "$untracked_list" ] || return 0
+  printf '%s\n' "$untracked_list"
+  if ! printf '%s\n' "$untracked_list" | git -C "$REPO_ROOT" hash-object --stdin-paths 2>/dev/null; then
+    printf '%s\n' "$untracked_list" | while IFS= read -r rel; do
+      [ -n "$rel" ] || continue
+      git -C "$REPO_ROOT" hash-object -- "$rel" 2>/dev/null || printf '%s\n' 'unreadable'
+    done
+  fi
+}
+
 compute_state_hash() {
   HEAD_SHA=$(git -C "$REPO_ROOT" rev-parse --verify HEAD 2>/dev/null || printf '%s' 'no-head')
   {
@@ -370,11 +422,7 @@ compute_state_hash() {
     printf '\0'
     git -C "$REPO_ROOT" diff --binary 2>/dev/null || true
     printf '\0'
-    git -C "$REPO_ROOT" -c core.quotepath=false ls-files --others --exclude-standard 2>/dev/null | while IFS= read -r rel; do
-      [ -n "$rel" ] || continue
-      printf '%s\0' "$rel"
-      git -C "$REPO_ROOT" hash-object -- "$rel" 2>/dev/null || printf '%s\n' 'unreadable'
-    done
+    hash_untracked_files
   } | hash_stdin
 }
 
@@ -434,7 +482,91 @@ mark_unfixable() {
   fi
 }
 
-if [ "${AF_DESK_DEV_HOOKS:-0}" = "1" ]; then
+pick_newest_exec() {
+  cache_dir="$1"
+  [ -d "$cache_dir" ] || return 1
+  set -- "$cache_dir"/af-adr-lint-*
+  [ -e "$1" ] || [ -L "$1" ] || return 1
+  if [ "$#" -eq 1 ]; then
+    [ -f "$1" ] && [ -x "$1" ] || return 1
+    printf '%s' "$1"
+    return 0
+  fi
+  best=$(
+    ls -1t -- "$@" 2>/dev/null | while IFS= read -r cand; do
+      if [ -f "$cand" ] && [ -x "$cand" ]; then
+        printf '%s\n' "$cand"
+        break
+      fi
+    done
+  )
+  [ -n "$best" ] || return 1
+  printf '%s' "$best"
+}
+
+resolve_af_adr_lint_bin() {
+  LINT_BIN=""
+  LINT_BIN_STATE="missing"
+  if [ -n "${AF_ADR_LINT_BIN+x}" ] && [ -n "$AF_ADR_LINT_BIN" ]; then
+    if [ -f "$AF_ADR_LINT_BIN" ] && [ -x "$AF_ADR_LINT_BIN" ]; then
+      LINT_BIN="$AF_ADR_LINT_BIN"
+      LINT_BIN_STATE="found"
+      return 0
+    fi
+    LINT_BIN_STATE="missing_explicit"
+    return 1
+  fi
+  if [ -n "${XDG_CACHE_HOME:-}" ]; then
+    cache_base="$XDG_CACHE_HOME"
+  elif [ -n "${HOME:-}" ]; then
+    cache_base="$HOME/.cache"
+  else
+    cache_base=""
+  fi
+  if [ -n "$cache_base" ]; then
+    if cand=$(pick_newest_exec "$cache_base/agentflow-desk/af-adr-lint/bin") && [ -n "$cand" ]; then
+      LINT_BIN="$cand"
+      LINT_BIN_STATE="found"
+      return 0
+    fi
+  fi
+  if [ -n "${CARGO_TARGET_DIR:-}" ]; then
+    if cand=$(pick_newest_exec "$CARGO_TARGET_DIR/af-adr-lint-cache/bin") && [ -n "$cand" ]; then
+      LINT_BIN="$cand"
+      LINT_BIN_STATE="found"
+      return 0
+    fi
+  fi
+  if [ -n "$cache_base" ]; then
+    if cand=$(pick_newest_exec "$cache_base/af-desk-lint-target/.af-adr-lint-cache/bin") && [ -n "$cand" ]; then
+      LINT_BIN="$cand"
+      LINT_BIN_STATE="found"
+      return 0
+    fi
+  fi
+  for target_dir in "${CARGO_TARGET_DIR:-}" "$REPO_ROOT/server-rs/target"; do
+    [ -n "$target_dir" ] || continue
+    for profile in release debug; do
+      cand="$target_dir/$profile/af-adr-lint"
+      if [ -f "$cand" ] && [ -x "$cand" ]; then
+        LINT_BIN="$cand"
+        LINT_BIN_STATE="found"
+        return 0
+      fi
+    done
+  done
+  return 1
+}
+
+is_lint_bin_stale() {
+  lint_bin="$1"
+  src_dir="$REPO_ROOT/server-rs/crates/af-adr-lint/src"
+  [ -d "$src_dir" ] || return 1
+  newer=$(find "$src_dir" -type f -newer "$lint_bin" 2>/dev/null | head -n 1 || true)
+  [ -n "$newer" ]
+}
+
+run_legacy_staged_lint() {
   LINTER="$REPO_ROOT/tools/lint-diff.sh"
   if ! STAGED=$(git -C "$REPO_ROOT" diff --cached --name-only 2>>"$DIAG_TMP"); then
     mark_unfixable "cannot read staged files; staged lint did not run"
@@ -446,10 +578,66 @@ if [ "${AF_DESK_DEV_HOOKS:-0}" = "1" ]; then
       add_reason "staged_lint" "staged lint-diff reported violations" "sh tools/lint-diff.sh --staged"
     fi
   fi
+}
 
+run_fast_diff_lint() {
+  if [ "${AFDESK_B_OFF:-0}" = "1" ] || [ "${AF_STOP_HOOK_FAST_OFF:-0}" = "1" ] || [ "${AF_STOP_HOOK_STRICT_LINT:-0}" = "1" ]; then
+    run_legacy_staged_lint
+    return 0
+  fi
+  if [ -z "${AF_ADR_LINT_BIN:-}" ] && [ ! -d "$REPO_ROOT/server-rs/crates/af-adr-lint/src" ]; then
+    run_legacy_staged_lint
+    return 0
+  fi
+  if ! resolve_af_adr_lint_bin; then
+    if [ "$LINT_BIN_STATE" = "missing_explicit" ]; then
+      echo "dev-stop-hook: advisory: AF_ADR_LINT_BIN ($AF_ADR_LINT_BIN) is missing or not executable; skipping fast lint. Run 'sh tools/lint-diff.sh --staged' before commit." >&2
+      return 0
+    fi
+    echo "dev-stop-hook: advisory: no cached af-adr-lint binary found; skipping fast lint. Run 'sh tools/lint-diff.sh --staged' before commit." >&2
+    return 0
+  fi
+  if is_lint_bin_stale "$LINT_BIN"; then
+    echo "dev-stop-hook: advisory: cached af-adr-lint ($LINT_BIN) is older than server-rs/crates/af-adr-lint/src; skipping fast lint. Run 'sh tools/lint-diff.sh --staged' before commit." >&2
+    return 0
+  fi
+  if command -v mktemp >/dev/null 2>&1; then
+    DIFF_TMP=$(mktemp "${TMPDIR:-/tmp}/af-stop-diff.XXXXXX" 2>/dev/null || true)
+  fi
+  if [ -z "$DIFF_TMP" ]; then
+    DIFF_TMP="${TMPDIR:-/tmp}/af-stop-diff.$$"
+    : > "$DIFF_TMP" 2>/dev/null || true
+  fi
+  if ! git -C "$REPO_ROOT" -c core.quotepath=false diff --unified=3 --no-ext-diff --no-color HEAD >"$DIFF_TMP" 2>/dev/null; then
+    if ! git -C "$REPO_ROOT" rev-parse --verify HEAD >/dev/null 2>&1; then
+      if ! git -C "$REPO_ROOT" -c core.quotepath=false diff --unified=3 --no-ext-diff --no-color --cached >"$DIFF_TMP" 2>>"$DIAG_TMP"; then
+        mark_unfixable "cannot read staged diff; fast lint did not run"
+        rm -f "$DIFF_TMP" 2>/dev/null || true
+        DIFF_TMP=""
+        return 0
+      fi
+    else
+      mark_unfixable "cannot read working tree diff; fast lint did not run"
+      rm -f "$DIFF_TMP" 2>/dev/null || true
+      DIFF_TMP=""
+      return 0
+    fi
+  fi
+  if [ -s "$DIFF_TMP" ]; then
+    if ! "$LINT_BIN" --repo-root "$REPO_ROOT" --diff-file "$DIFF_TMP" </dev/null >>"$DIAG_TMP" 2>&1; then
+      printf '%s\n' "dev-stop-hook: staged/unstaged lint-diff reported violations; fix them and run 'sh tools/lint-diff.sh --staged'." >>"$DIAG_TMP"
+      add_reason "staged_lint" "staged/unstaged lint-diff reported violations" "sh tools/lint-diff.sh --staged"
+    fi
+  fi
+  rm -f "$DIFF_TMP" 2>/dev/null || true
+  DIFF_TMP=""
+}
+
+if [ "${AF_DESK_DEV_HOOKS:-0}" = "1" ]; then
   if ! PORCELAIN=$(git -C "$REPO_ROOT" status --porcelain 2>>"$DIAG_TMP"); then
     mark_unfixable "cannot read the working tree status"
   elif [ -n "$PORCELAIN" ]; then
+    run_fast_diff_lint
     CHECKED=""
     for area in server-rs app experiments/desk-gpui mobile; do
       if printf '%s\n' "$PORCELAIN" | grep -q -E "^.. (\"?${area}/|.* -> \"?${area}/)" && [ -f "$REPO_ROOT/$area/AGENTS.md" ]; then
@@ -503,9 +691,11 @@ if [ "$UNFIXABLE" -eq 1 ]; then
 fi
 
 if [ "$BLOCKED" -eq 0 ]; then
-  parse_event
-  if [ "$EVENT_OK" = "ok" ] && resolve_state_paths 2>/dev/null; then
-    rm -f "$STATE_FILE" 2>/dev/null || true
+  if has_any_state_file; then
+    parse_event
+    if [ "$EVENT_OK" = "ok" ] && resolve_state_paths 2>/dev/null; then
+      rm -f "$STATE_FILE" 2>/dev/null || true
+    fi
   fi
   emit_pass
 fi

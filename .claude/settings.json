@@ -13,7 +13,11 @@
       "Read(./mobile/android/.gradle/**)",
       "Read(./mobile/ios/.build/**)",
       "Read(./mobile/ios/DerivedData/**)",
-      "Read(./native/computer-use-macos/.build/**)"
+      "Read(./native/computer-use-macos/.build/**)",
+      "Read(./.env)",
+      "Read(./.env.*)",
+      "Read(./**/.env)",
+      "Read(./**/.env.*)"
     ]
   },
   "hooks": {
