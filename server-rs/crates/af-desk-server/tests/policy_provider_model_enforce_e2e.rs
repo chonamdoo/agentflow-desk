@@ -2633,3 +2633,496 @@ async fn session_patch_target_check_holds_under_concurrency_and_skips_title_only
     assert_eq!(fx.invocation_lines().len(), 0);
     fx.shutdown().await;
 }
+
+const ALL_PROVIDERS_FAKE_SCRIPT: &str = r#"#!/bin/sh
+afm=; case " $* " in *" exec "*" - ") afm=exec ;; " -p "*) afm=p; if [ "$#" -gt 1 ]; then case "$2" in --*) ;; *) afm= ;; esac; fi; for afa in "$@"; do case "$afa" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n "$afm" ]; then afi=$(/bin/cat); if [ -z "$afi" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ "$afm" = p ]; then shift; set -- -p "$afi" "$@"; else afn=$#; for afa in "$@"; do shift; afn=$((afn - 1)); [ "$afn" -eq 0 ] || set -- "$@" "$afa"; done; set -- "$@" "$afi"; fi; fi
+printf '%s\n' "$(printf '%s ' "$@" | tr '\n' ' ')" >> "__LOG__"
+case "$1" in
+  acp)
+    while IFS= read -r line; do
+      id=$(printf '%s' "$line" | sed -n 's/^{"jsonrpc":"2.0","id":\([0-9]*\),.*/\1/p')
+      case "$line" in
+        *'"method":"initialize"'*)
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id" ;;
+        *'"method":"session/new"'*)
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"agy-p4-1"}}\n' "$id" ;;
+        *'"method":"session/prompt"'*)
+          printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy-p4-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"agy ok"}}}}\n'
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id" ;;
+        *'"method":"session/close"'*)
+          printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+          exit 0 ;;
+        *)
+          if [ -n "$id" ]; then
+            printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+          fi ;;
+      esac
+    done
+    exit 0
+    ;;
+esac
+case "$*" in
+  *"exec"*)
+    printf '%s\n' '{"type":"thread.started","thread_id":"codex-th-1"}'
+    printf '%s\n' '{"type":"item.completed","item":{"id":"item_1","type":"agent_message","text":"codex ok"}}'
+    printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
+    ;;
+  *)
+    printf '%s\n' '{"type":"result","result":"ok","session_id":"cli-s-1"}'
+    ;;
+esac
+exit 0
+"#;
+
+#[tokio::test]
+async fn account_readiness_rejects_unavailable_accounts_and_db_errors() {
+    use af_desk_server::policy_shadow::{
+        ProviderPolicyParams, WriteTargetsInput, enforce_provider_policy,
+        is_requested_account_ready_on_db, provider_contract_input_on_db,
+    };
+    use af_desk_server::providers::SupportedProvider;
+    use af_policy::{
+        AccountCandidate, AllowlistEntry, AutonomyInput, AutonomyLevel, ElevationGrant,
+        ModelResolutionInput, PolicyDecision, PolicyDenyReason, PolicyInput, PolicyModelTarget,
+        StopInput,
+    };
+
+    let fx = ProviderPolicyFx::start(ALL_PROVIDERS_FAKE_SCRIPT).await;
+    fx.db()
+        .ensure_initial_provider_policy_seeded(&fx.root.join("data"))
+        .expect("seed allowlist");
+    let providers = SupportedProvider::ALL;
+
+    for provider in providers {
+        let pid = provider.id();
+        for prefix in ["acc-p4-ready", "acc-p4-del", "acc-p4-off", "acc-p4-arch"] {
+            let id = format!("{prefix}-{pid}");
+            let (st, created) = fx
+                .req(
+                    Method::POST,
+                    "/api/provider-accounts",
+                    Some(json!({
+                        "id": id,
+                        "providerKind": pid,
+                        "label": id,
+                        "authMode": "subscription_cli"
+                    })),
+                )
+                .await;
+            assert_eq!(st, StatusCode::CREATED, "{pid}: {created}");
+        }
+        let (st, deleted) = fx
+            .req(
+                Method::DELETE,
+                &format!("/api/provider-accounts/acc-p4-del-{pid}"),
+                None,
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "{pid}: {deleted}");
+        let (st, disabled) = fx
+            .req(
+                Method::PATCH,
+                &format!("/api/provider-accounts/acc-p4-off-{pid}"),
+                Some(json!({ "enabled": false })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "{pid}: {disabled}");
+        let arch_id = format!("acc-p4-arch-{pid}");
+        fx.db()
+            .with_conn(|conn| {
+                conn.execute(
+                    "UPDATE provider_accounts SET archived_at = '2026-01-01T00:00:00Z' WHERE id = ?1",
+                    [arch_id.as_str()],
+                )?;
+                Ok(())
+            })
+            .expect("archive account");
+    }
+
+    let mut allowlist = Vec::new();
+    for (idx, provider) in providers.iter().enumerate() {
+        let pid = provider.id();
+        let other_pid = providers[(idx + 1) % providers.len()].id();
+        for account in [
+            "default".to_string(),
+            format!("acc-p4-ready-{pid}"),
+            format!("acc-p4-del-{pid}"),
+            format!("acc-p4-off-{pid}"),
+            format!("acc-p4-arch-{pid}"),
+            format!("acc-p4-ready-{other_pid}"),
+        ] {
+            allowlist.push(json!({
+                "provider": pid,
+                "model": "default",
+                "account": account
+            }));
+        }
+    }
+    let (st, patched) = fx
+        .req(
+            Method::PATCH,
+            "/api/settings",
+            Some(json!({ "providers": { "allowlist": allowlist } })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{patched}");
+
+    for (idx, provider) in providers.iter().enumerate() {
+        let pid = provider.id();
+        let other_pid = providers[(idx + 1) % providers.len()].id();
+        for acc in [
+            format!("acc-p4-del-{pid}"),
+            format!("acc-p4-off-{pid}"),
+            format!("acc-p4-arch-{pid}"),
+        ] {
+            let (st, resp) = fx
+                .req(
+                    Method::POST,
+                    "/api/sessions",
+                    Some(json!({
+                        "provider": pid,
+                        "accountId": acc,
+                        "text": "P4_UNAVAILABLE_BLOCKED",
+                        "cwd": fx.repo.display().to_string()
+                    })),
+                )
+                .await;
+            assert_eq!(st, StatusCode::CONFLICT, "{pid} {acc}: {resp}");
+            assert_eq!(
+                resp["error"]["code"], "account_unavailable",
+                "{pid} {acc}: {resp}"
+            );
+
+            let (st, eval) = fx
+                .req(
+                    Method::POST,
+                    "/api/policy/evaluate",
+                    Some(json!({
+                        "provider": pid,
+                        "surface": "session",
+                        "accountId": acc
+                    })),
+                )
+                .await;
+            assert_eq!(st, StatusCode::OK, "{pid} {acc}: {eval}");
+            assert_eq!(eval["allowed"], false, "{pid} {acc}: {eval}");
+            assert_eq!(eval["code"], "account_unavailable", "{pid} {acc}: {eval}");
+        }
+
+        let foreign = format!("acc-p4-ready-{other_pid}");
+        let (st, resp) = fx
+            .req(
+                Method::POST,
+                "/api/sessions",
+                Some(json!({
+                    "provider": pid,
+                    "accountId": foreign,
+                    "text": "P4_FOREIGN_BLOCKED",
+                    "cwd": fx.repo.display().to_string()
+                })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{pid} {foreign}: {resp}");
+        assert_eq!(
+            resp["error"]["code"], "credential_forwarding_forbidden",
+            "{pid} {foreign}: {resp}"
+        );
+
+        let (st, eval) = fx
+            .req(
+                Method::POST,
+                "/api/policy/evaluate",
+                Some(json!({
+                    "provider": pid,
+                    "surface": "session",
+                    "accountId": foreign
+                })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "{pid} {foreign}: {eval}");
+        assert_eq!(eval["allowed"], false, "{pid} {foreign}: {eval}");
+        assert_eq!(
+            eval["code"], "credential_forwarding_forbidden",
+            "{pid} {foreign}: {eval}"
+        );
+    }
+
+    assert!(
+        fx.invocation_lines().is_empty(),
+        "cli must not run on denied accounts: {:?}",
+        fx.invocation_lines()
+    );
+
+    let db = fx.db();
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO provider_accounts \
+             (id, provider_kind, label, auth_mode, enabled, profile_isolation, \
+              profile_dir, created_at, updated_at, archived_at) \
+             VALUES ('acc-acme-off', 'acme-local', 'Off', 'subscription_cli', 0, 'host_default', \
+                     NULL, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', NULL)",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO provider_accounts \
+             (id, provider_kind, label, auth_mode, enabled, profile_isolation, \
+              profile_dir, created_at, updated_at, archived_at) \
+             VALUES ('acc-acme-arch', 'acme-local', 'Arch', 'subscription_cli', 1, 'host_default', \
+                     NULL, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+            [],
+        )?;
+        Ok(())
+    })
+    .expect("seed unseen provider accounts");
+
+    let autonomy = AutonomyInput {
+        requested: AutonomyLevel::WorkspaceAuto,
+        owner_cap: AutonomyLevel::Full,
+        unattended_cap: AutonomyLevel::Full,
+        shape_cap: AutonomyLevel::Full,
+        parent_cap: AutonomyLevel::Full,
+        grant: ElevationGrant::Owner,
+        attended: true,
+        is_blackbox: false,
+    };
+    let foreign_for_unseen = format!("acc-p4-ready-{}", providers[0].id());
+    for acc in [
+        "acc-acme-deleted",
+        "acc-acme-off",
+        "acc-acme-arch",
+        foreign_for_unseen.as_str(),
+    ] {
+        let ready =
+            is_requested_account_ready_on_db(&db, "acme-local", Some(acc)).expect("read db");
+        assert!(!ready, "acme-local {acc}");
+        let decision = af_policy::effective_policy(&PolicyInput {
+            stop: StopInput::default(),
+            disabled_providers: Vec::new(),
+            target: PolicyModelTarget::Provider(ModelResolutionInput {
+                provider: "acme-local".into(),
+                requested_model: None,
+                default_model: Some("default".into()),
+                requested_account: AccountCandidate {
+                    account: acc.into(),
+                    ready,
+                },
+                allowlist: vec![AllowlistEntry {
+                    provider: "acme-local".into(),
+                    model: "default".into(),
+                    account: acc.into(),
+                }],
+                backup_accounts: Vec::new(),
+                backup_switch_enabled: false,
+            }),
+            protected_paths: Default::default(),
+            autonomy,
+            provider_contract: provider_contract_input_on_db(&db, "acme-local", Some(acc)),
+        });
+        assert_eq!(
+            decision,
+            PolicyDecision::Deny(PolicyDenyReason::AccountUnavailable),
+            "acme-local {acc}"
+        );
+    }
+
+    let migrations = af_desk_db::test_support::migrations_dir();
+    let err_db =
+        DeskDb::open(&fx.root.join("data/db-err.db"), Some(&migrations)).expect("open error db");
+    err_db
+        .with_conn(|conn| {
+            conn.execute_batch("DROP TABLE provider_accounts;")?;
+            Ok(())
+        })
+        .expect("drop provider_accounts");
+    let first_pid = providers[0].id();
+    let ready_first = format!("acc-p4-ready-{first_pid}");
+    let data_dir = fx.root.join("data");
+    for pid in [first_pid, "acme-local"] {
+        assert!(
+            is_requested_account_ready_on_db(&err_db, pid, Some(ready_first.as_str())).is_err(),
+            "{pid} must not pass when db fails"
+        );
+        for default_acc in [None, Some(""), Some("default")] {
+            assert!(
+                is_requested_account_ready_on_db(&err_db, pid, default_acc)
+                    .expect("default skips db"),
+                "{pid} {default_acc:?}"
+            );
+        }
+    }
+    assert!(
+        enforce_provider_policy(ProviderPolicyParams {
+            db: &err_db,
+            data_dir: &data_dir,
+            host_mode: HostMode::Normal,
+            scope_paused: false,
+            project_paused: false,
+            requested_provider: first_pid,
+            requested_model: None,
+            requested_account: Some(ready_first.as_str()),
+            account_ready: true,
+            backup_accounts: Vec::new(),
+            write_targets: WriteTargetsInput::empty(),
+            autonomy,
+        })
+        .is_err()
+    );
+    for default_acc in [None, Some(""), Some("default")] {
+        assert!(
+            enforce_provider_policy(ProviderPolicyParams {
+                db: &err_db,
+                data_dir: &data_dir,
+                host_mode: HostMode::Normal,
+                scope_paused: false,
+                project_paused: false,
+                requested_provider: first_pid,
+                requested_model: None,
+                requested_account: default_acc,
+                account_ready: true,
+                backup_accounts: Vec::new(),
+                write_targets: WriteTargetsInput::empty(),
+                autonomy,
+            })
+            .is_ok(),
+            "{default_acc:?}"
+        );
+    }
+
+    fx.shutdown().await;
+}
+
+#[tokio::test]
+async fn default_login_and_ready_accounts_start_without_blocking() {
+    use af_desk_server::policy_shadow::is_requested_account_ready_on_db;
+    use af_desk_server::providers::SupportedProvider;
+
+    let fx = ProviderPolicyFx::start(ALL_PROVIDERS_FAKE_SCRIPT).await;
+    fx.db()
+        .ensure_initial_provider_policy_seeded(&fx.root.join("data"))
+        .expect("seed allowlist");
+    let providers = SupportedProvider::ALL;
+    let mut expected_invocations = 0usize;
+
+    for provider in providers {
+        let pid = provider.id();
+        for eval_account in [Value::Null, json!(""), json!("default")] {
+            let mut body = json!({
+                "provider": pid,
+                "surface": "session"
+            });
+            if !eval_account.is_null() {
+                body["accountId"] = eval_account.clone();
+            }
+            let (st, eval) = fx
+                .req(Method::POST, "/api/policy/evaluate", Some(body))
+                .await;
+            assert_eq!(st, StatusCode::OK, "{pid} {eval_account}: {eval}");
+            assert_eq!(eval["allowed"], true, "{pid} {eval_account}: {eval}");
+        }
+
+        let default_alias = format!("default:{pid}");
+        for session_account in [None, Some(""), Some(default_alias.as_str())] {
+            let mut body = json!({
+                "provider": pid,
+                "text": "P4_DEFAULT_START_OK",
+                "cwd": fx.repo.display().to_string()
+            });
+            if let Some(acc) = session_account {
+                body["accountId"] = json!(acc);
+            }
+            let (st, sess) = fx.req(Method::POST, "/api/sessions", Some(body)).await;
+            assert_eq!(st, StatusCode::CREATED, "{pid} {session_account:?}: {sess}");
+            let sid = sess["sessionId"].as_str().expect("sid").to_string();
+            let settled = fx.wait_session_terminal(&sid).await;
+            assert_eq!(
+                settled["turns"][0]["status"], "completed",
+                "{pid} {session_account:?}: {settled}"
+            );
+            expected_invocations += 1;
+        }
+    }
+
+    for provider in providers {
+        let pid = provider.id();
+        let ready_id = format!("acc-p4-ok-{pid}");
+        let (st, created) = fx
+            .req(
+                Method::POST,
+                "/api/provider-accounts",
+                Some(json!({
+                    "id": ready_id,
+                    "providerKind": pid,
+                    "label": format!("Ready {pid}"),
+                    "authMode": "subscription_cli"
+                })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::CREATED, "{pid}: {created}");
+
+        let (st, eval) = fx
+            .req(
+                Method::POST,
+                "/api/policy/evaluate",
+                Some(json!({
+                    "provider": pid,
+                    "surface": "session",
+                    "accountId": ready_id
+                })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "{pid}: {eval}");
+        assert_eq!(eval["allowed"], true, "{pid}: {eval}");
+
+        let (st, sess) = fx
+            .req(
+                Method::POST,
+                "/api/sessions",
+                Some(json!({
+                    "provider": pid,
+                    "accountId": ready_id,
+                    "text": "P4_READY_ACCOUNT_OK",
+                    "cwd": fx.repo.display().to_string()
+                })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::CREATED, "{pid}: {sess}");
+        let sid = sess["sessionId"].as_str().expect("sid").to_string();
+        let settled = fx.wait_session_terminal(&sid).await;
+        assert_eq!(
+            settled["turns"][0]["status"], "completed",
+            "{pid}: {settled}"
+        );
+        expected_invocations += 1;
+    }
+
+    assert_eq!(fx.invocation_lines().len(), expected_invocations);
+
+    let db = fx.db();
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO provider_accounts \
+             (id, provider_kind, label, auth_mode, enabled, profile_isolation, \
+              profile_dir, created_at, updated_at, archived_at) \
+             VALUES ('acc-acme-ready', 'acme-local', 'Ready', 'subscription_cli', 1, 'host_default', \
+                     NULL, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', NULL)",
+            [],
+        )?;
+        Ok(())
+    })
+    .expect("seed ready unseen provider account");
+
+    for account in [
+        None,
+        Some(""),
+        Some("default"),
+        Some("default:acme-local"),
+        Some("acc-acme-ready"),
+    ] {
+        assert!(
+            is_requested_account_ready_on_db(&db, "acme-local", account).expect("ready"),
+            "acme-local {account:?}"
+        );
+    }
+
+    fx.shutdown().await;
+}

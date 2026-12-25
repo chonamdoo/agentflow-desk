@@ -7680,6 +7680,11 @@ async fn run_gated_session_turn_attempt(
                 &fresh_session,
                 gate_provenance,
             );
+        let account_ready = crate::policy_shadow::is_requested_account_ready_on_db(
+            d,
+            &gate_provider,
+            gate_account.as_deref(),
+        )?;
         Ok(crate::policy_shadow::enforce_provider_policy_with_stop(
             crate::policy_shadow::ProviderPolicyStopParams {
                 stop: af_protocol::policy::StopInput {
@@ -7697,7 +7702,7 @@ async fn run_gated_session_turn_attempt(
                 requested_provider: &gate_provider,
                 requested_model: gate_model.as_deref(),
                 requested_account: gate_account.as_deref(),
-                account_ready: true,
+                account_ready,
                 backup_accounts: Vec::new(),
                 write_targets,
                 autonomy: fresh_autonomy,
@@ -9469,6 +9474,16 @@ pub fn spawn_session_turn_with_provenance(
                     &policy_session,
                     provenance,
                 );
+            let requested_account = crate::policy_shadow::precheck_account(
+                d,
+                &policy_provider,
+                policy_session.account_id.as_deref(),
+            );
+            let account_ready = crate::policy_shadow::is_requested_account_ready_on_db(
+                d,
+                &policy_provider,
+                requested_account,
+            )?;
             let enforced = crate::policy_shadow::enforce_provider_policy_with_stop(
                 crate::policy_shadow::ProviderPolicyStopParams {
                     stop: af_protocol::policy::StopInput {
@@ -9485,12 +9500,8 @@ pub fn spawn_session_turn_with_provenance(
                     ),
                     requested_provider: &policy_provider,
                     requested_model: policy_session.model.as_deref(),
-                    requested_account: crate::policy_shadow::precheck_account(
-                        d,
-                        &policy_provider,
-                        policy_session.account_id.as_deref(),
-                    ),
-                    account_ready: true,
+                    requested_account,
+                    account_ready,
                     backup_accounts: Vec::new(),
                     write_targets,
                     autonomy: autonomy_input,
