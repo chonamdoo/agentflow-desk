@@ -16,9 +16,9 @@ for a in "$@"; do
   record="${record}ARG ${a}
 "
 done
-until mkdir "$st/calls.lock" 2>/dev/null; do sleep 0.01; done
-printf '%sEND\n' "$record" >> "$st/calls.log"
-rmdir "$st/calls.lock"
+printf '%sEND\n' "$record" > "$st/calls.tmp.$$"
+cat "$st/calls.tmp.$$" >> "$st/calls.log"
+rm -f "$st/calls.tmp.$$"
 
 read_file() {
   if [ -f "$1" ]; then
