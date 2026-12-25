@@ -416,7 +416,7 @@ test("surfaces visible cumulative tokens on 390px and 1280px, offers compact-now
       expect(wideChipText).toContain(target.expectedTok);
       expect(wideChipText).toContain("$");
       expect(wideCheck.detailsInViewport).toBe(true);
-      expect(wideDetailsText).toContain(`${target.expectedTok} · 2 turns`);
+      expect(wideDetailsText).toContain(`${target.expectedTok} · 2 턴`);
       expect(wideCheck.compactNowCount).toBe(1);
       await wideCtx.close();
 
@@ -484,7 +484,7 @@ test("surfaces visible cumulative tokens on 390px and 1280px, offers compact-now
       expect(touchDetails.costVisible).toBe(true);
       expect(touchCostVisibleText).toContain("$");
       expect(touchDetails.totVisible).toBe(true);
-      expect(touchTotalVisibleText).toContain(`${target.expectedTok} · 2 turns`);
+      expect(touchTotalVisibleText).toContain(`${target.expectedTok} · 2 턴`);
 
       const themeChecks: Record<string, unknown> = {};
       for (const theme of ["dark", "light"] as const) {
