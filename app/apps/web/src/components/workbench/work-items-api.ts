@@ -12,6 +12,7 @@ import {
 import { z } from "zod";
 import { serverOrigin } from "@/lib/api";
 import { translate } from "@/lib/i18n";
+import { explainDeviceRefusal, botFetch as fetch } from "@/lib/view-only";
 import { useConnectionStore } from "@/stores/connection";
 
 export type {
@@ -134,6 +135,7 @@ async function parseWorkItemResponse<T>(res: Response, schema: z.ZodType<T>): Pr
       parsedErr.success && parsedErr.data.error?.message
         ? parsedErr.data.error.message
         : `Request failed with HTTP ${res.status}`;
+    explainDeviceRefusal(res, code, message);
     throw new WorkItemApiError(res.status, code, message);
   }
   const parsed = schema.safeParse(raw);
