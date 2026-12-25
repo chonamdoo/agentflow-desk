@@ -702,19 +702,28 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "agents.tab.skills": "스킬",
   "agents.tab.subagents": "서브에이전트",
   "agents.tab.mcp": "MCP 서버",
-  "af.attach.noScope":
-    "실행 범위가 없어 워커를 붙일 수 없습니다. 실행 범위를 초기화한 뒤 새로 시작해 주세요.",
-  "af.attach.unsupported": "자동 연결을 지원하지 않는 프로바이더입니다.",
-  "af.attach.needsPerson": "비대화형 권한 방식이 없어 대화형 세션이 필요합니다.",
+  "af.attach.noScope": "격리 설정 없이 시작한 작업이라 AI가 이어서 하지 못해요.",
+  "af.attach.noScopeNext":
+    "다음에 할 일: 컴퓨터에서 af scope init을 실행한 뒤 작업을 새로 시작해 주세요.",
+  "af.attach.unsupported": "이 프로바이더는 작업을 자동으로 이어서 하지 못해요.",
+  "af.attach.unsupportedNext":
+    "다음에 할 일: 컴퓨터에서 직접 이어서 하거나 다른 프로바이더로 새로 시작해 주세요.",
+  "af.attach.needsPerson": "지금 권한으로는 AI가 혼자 이어서 하지 못해요.",
   "af.attach.needsPersonNext":
-    "다음에 할 일: 컴퓨터에서 이 작업을 직접 이어 하거나, 작업을 맡긴 프로젝트나 봇의 권한을 확인해 주세요. 바꾼 권한은 새로 시작한 작업부터 적용됩니다.",
-  "af.attach.providerNotLocked": "프로바이더 잠금 목록에 없어 워커를 붙일 수 없습니다.",
-  "af.attach.backedOff": "빠른 종료가 반복되어 잠시 쉬는 중입니다",
+    "다음에 할 일: 컴퓨터에서 직접 이어서 하거나, 작업을 맡긴 프로젝트나 봇의 권한을 확인해 주세요. 바꾼 권한은 새로 시작한 작업부터 적용돼요.",
+  "af.attach.providerNotLocked": "이 프로바이더의 실행 파일을 확인하지 못해 시작하지 못했어요.",
+  "af.attach.providerNotLockedNext":
+    "다음에 할 일: 컴퓨터에서 프로바이더가 설치돼 있는지 확인해 주세요.",
+  "af.attach.backedOff": "시작하자마자 꺼지는 일이 되풀이돼 잠시 쉬고 있어요",
+  "af.attach.backedOffNext":
+    "다음에 할 일: 기다리면 자동으로 다시 시도해요. 계속되면 컴퓨터에서 이 작업을 확인해 주세요.",
   "af.attach.exits": "{count}회",
-  "af.attach.retryAt": "재시도 예정: {time}",
-  "af.attach.stalled": "진전 없는 턴이 이어져 연결이 멈췄습니다",
+  "af.attach.retryAt": "{time}에 다시 시도",
+  "af.attach.stalled": "진행이 없어서 멈췄어요",
+  "af.attach.stalledNext": "다음에 할 일: 컴퓨터에서 작업을 확인한 뒤 다시 붙이기를 눌러 주세요.",
   "af.attach.turns": "{count}턴",
   "af.attach.other": "붙이지 못함",
+  "af.attach.otherNext": "다음에 할 일: 컴퓨터에서 이 작업의 상태를 확인해 주세요.",
   "agents.mcp.savedOnly":
     "여기에 저장한 외부 MCP 서버는 참고용이에요. AgentFlow의 대화와 봇에는 자동으로 연결되지 않아요. 마켓플레이스에서 설치한 서버는 따로 관리해요.",
   "agents.mcp.empty": "추가한 서버가 여기에 보여요.",
