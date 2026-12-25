@@ -5704,7 +5704,11 @@ async fn resolve_session_resume_decision(
             threshold_tokens: resolved.threshold_tokens,
             context_tokens: observed_compaction_tokens,
         });
-        Ok((decision, prev_last_context_tokens, pending_compaction))
+        let prev_tokens_for_drop = decision
+            .effective_resume_token
+            .as_ref()
+            .and(prev_last_context_tokens);
+        Ok((decision, prev_tokens_for_drop, pending_compaction))
     })
     .await
 }
