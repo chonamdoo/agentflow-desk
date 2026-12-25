@@ -1516,6 +1516,129 @@ fn typed_triggers_select_server_skill_and_room_member_without_starting_a_run() {
 }
 
 #[test]
+fn refused_new_session_shows_the_words_the_server_sent() {
+    use crate::backend::{BackendController, BackendMsg};
+    use crate::new_session_modal::NewSessionSubmit;
+    use crate::thread_pane::chat_send::{Chat, Origin, SendContent, SendFailure, SendOutbox};
+
+    let (root, data, home) = isolated_workspace();
+    let token = "l09-refused-start-token-0123456789abcdef";
+    let (base_url, _server) = start_local_desk_server(&root.0, &data, &home, token);
+    let client = DeskClient::new(DeskConfig::new(&base_url, token).expect("local server config"))
+        .expect("desktop client");
+    let runtime = Arc::new(tokio::runtime::Runtime::new().expect("runtime"));
+    let request = desk_protocol::StartSessionRequest {
+        provider: Some("claude".into()),
+        text: Some("refused while stopped".into()),
+        ..Default::default()
+    };
+    let (existing_session_id, error) = runtime.block_on(async {
+        let existing_session_id = match client
+            .start_session(&desk_protocol::StartSessionRequest {
+                provider: Some("claude".into()),
+                ..Default::default()
+            })
+            .await
+            .expect("create session before stop")
+        {
+            desk_protocol::StartSessionOutcome::Started { session_id, .. } => session_id,
+            other => panic!("expected started session: {other:?}"),
+        };
+        client.set_bots_estop(true).await.expect("stop the server");
+        let error = client
+            .start_session(&request)
+            .await
+            .expect_err("a stopped server refuses a new session");
+        (existing_session_id, error)
+    });
+    let desk_protocol::DeskError::HttpStatus {
+        status: 403,
+        message,
+    } = &error
+    else {
+        panic!("expected a 403 refusal: {error:?}");
+    };
+    let sent: Value = serde_json::from_str(message).expect("refusal body");
+    let words = sent["error"]["message"]
+        .as_str()
+        .expect("refusal words")
+        .to_string();
+
+    let (tx, rx) = async_channel::unbounded();
+    let backend = Arc::new(BackendController::new(runtime.clone(), tx));
+    backend.connect_client(client.clone());
+    backend.start_session(NewSessionSubmit {
+        project_id: None,
+        provider: Some("claude".into()),
+        model: None,
+        effort: None,
+        account_id: None,
+        text: "refused while stopped".into(),
+        attachments: Vec::new(),
+    });
+    let shown = runtime.block_on(async {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                if let BackendMsg::SessionStarted(result) =
+                    rx.recv().await.expect("backend message")
+                {
+                    break result.expect_err("refused start");
+                }
+            }
+        })
+        .await
+        .expect("start result")
+    });
+    assert_eq!(shown, words);
+
+    let generation = backend.connection_generation();
+    let server = backend
+        .draft_connection_scope(generation)
+        .expect("draft connection scope");
+    let mut outbox = SendOutbox {
+        generation,
+        active: Some(Origin {
+            server,
+            chat: Chat::New(1),
+        }),
+        ..Default::default()
+    };
+    for (chat, start) in [
+        (Chat::New(1), Some(request)),
+        (Chat::Existing(Arc::from(existing_session_id)), None),
+    ] {
+        outbox.active.as_mut().expect("active origin").chat = chat;
+        let intent = outbox
+            .capture(Arc::new(SendContent {
+                text: gpui::SharedString::new("refused while stopped"),
+                files: Vec::new(),
+                start,
+                model_selection: None,
+            }))
+            .expect("captured send intent");
+        backend.send_chat(intent.clone());
+        let failure = runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(15), async {
+                loop {
+                    if let BackendMsg::ChatSendFinished {
+                        request: req_id,
+                        result,
+                    } = rx.recv().await.expect("backend message")
+                        && req_id == intent.id
+                    {
+                        break result.expect_err("refused send");
+                    }
+                }
+            })
+            .await
+            .expect("send result")
+        });
+        assert_eq!(failure, SendFailure::Rejected(words.clone()));
+        outbox.finish(intent.id, Some(failure));
+    }
+}
+
+#[test]
 fn settings_stop_and_release_preserve_individual_pause_without_new_runs() {
     use crate::backend::{BackendController, BackendMsg};
 

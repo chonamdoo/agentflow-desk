@@ -1835,3 +1835,38 @@ mod wave2_2368_protocol {
         );
     }
 }
+
+#[test]
+fn refusal_message_returns_only_the_words_a_403_sent() {
+    let refusal = |status: u16, body: &str| {
+        desk_protocol::DeskError::HttpStatus {
+            status,
+            message: body.to_string(),
+        }
+        .refusal_message()
+    };
+    assert_eq!(
+        refusal(
+            403,
+            r#"{"error":{"code":"brand_new_refusal","message":" 새 거절 까닭 "}}"#
+        ),
+        Some("새 거절 까닭".to_string())
+    );
+    for body in [
+        "",
+        "{}",
+        "not json",
+        r#"{"error":{"code":"protected_path"}}"#,
+        r#"{"error":{"code":"protected_path","message":" "}}"#,
+        r#"{"error":{"code":"forbidden","message":"This endpoint is not permitted for this mobile session."}}"#,
+    ] {
+        assert_eq!(refusal(403, body), None, "{body}");
+    }
+    assert_eq!(
+        refusal(
+            409,
+            r#"{"error":{"code":"estop_active","message":"stopped"}}"#
+        ),
+        None
+    );
+}

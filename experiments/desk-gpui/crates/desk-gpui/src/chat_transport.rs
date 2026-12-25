@@ -154,7 +154,9 @@ impl BackendController {
                 if matches!(intent.origin.chat, Chat::New(_))
                     && intent.recall.as_ref().is_some_and(|r| r.has_quotes())
                 {
-                    return Err(SendFailure::Rejected("기존 대화를 연 뒤 발화를 인용하세요.".into()));
+                    return Err(SendFailure::Rejected(
+                        "기존 대화를 연 뒤 발화를 인용하세요.".into(),
+                    ));
                 }
                 match &intent.origin.chat {
                     Chat::Existing(sid) => {
@@ -261,6 +263,9 @@ impl BackendController {
 fn classify_send_error(error: DeskError) -> SendFailure {
     if let Some(reason) = crate::global_search_modal::recall::rejection(&error) {
         return SendFailure::Rejected(reason.into());
+    }
+    if let Some(reason) = error.refusal_message() {
+        return SendFailure::Rejected(reason);
     }
     match error {
         DeskError::InvalidConfig(_) | DeskError::SessionRevoked => SendFailure::ConnectionChanged,
