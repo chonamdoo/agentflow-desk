@@ -263,18 +263,24 @@ const rightStack = async ([width, light]) => {
   return count;
 };
 
+const gray = c => {
+  const m = c.match(/rgba?\((\d+), (\d+), (\d+)/)?.slice(1).map(Number);
+  return !!m && Math.max(...m) - Math.min(...m) <= 8;
+};
+
 const listStates = async light => {
   const errors = [];
   const page = await open(errors);
-  const contrast = await page.evaluate(([l, source]) => {
+  const contrast = await page.evaluate(([l, source, tone]) => {
     S.dev = "Mac"; S.light = l; S.mo = 4; draw();
     window.CHECK = eval(`(${source})`);
+    window.gray = eval(`(${tone})`);
     return CHECK().con;
-  }, [light, measure.toString()]);
+  }, [light, measure.toString(), gray.toString()]);
   assert.deepEqual(contrast, []);
   const read = q => page.locator(q).first().evaluate(e => {
     const [s, t] = [getComputedStyle(e), getComputedStyle(e.querySelector("b,span") || e)];
-    return { surface: s.backgroundColor, text: t.color, line: s.outlineStyle, inset: parseFloat(s.outlineOffset) + parseFloat(s.outlineWidth) };
+    return { surface: s.backgroundColor, text: t.color, line: s.outlineStyle, color: s.outlineColor, inset: parseFloat(s.outlineOffset) + parseFloat(s.outlineWidth) };
   });
   const clear = "rgba(0, 0, 0, 0)";
   for (const q of ['.sdm .rw[data-a="go:find"]', '.sdm [data-a="job:J06"]', ".sdm button.pj", '.bts [data-a="job:J21"]', '.sdf [data-a="go:use"]']) {
@@ -296,6 +302,7 @@ const listStates = async light => {
     await page.keyboard.press("Tab");
     const at = await read(":focus");
     assert.ok(at.line === "solid" && at.inset <= 0, `키보드 초점 선이 밖으로 나감 ${JSON.stringify(at)}`);
+    assert.ok(gray(at.color), `키보드 초점 선에 색이 있음 ${at.color}`);
   }
   await page.focus('.side [data-a="job:J06"]');
   await page.keyboard.press("Enter");
@@ -314,7 +321,10 @@ const listStates = async light => {
         const s = getComputedStyle(e);
         if (s.outlineStyle !== "none" && parseFloat(s.outlineOffset) + parseFloat(s.outlineWidth) > 0) bad.push(`${part} 강조 선이 밖으로 나감`);
         if (s.backgroundImage === "none") bad.push(`${part} 강조 면 없음`);
+        else if (!gray(s.backgroundImage)) bad.push(`${part} 강조 면에 색이 있음 ${s.backgroundImage}`);
+        if (s.outlineStyle !== "none" && !gray(s.outlineColor)) bad.push(`${part} 강조 선에 색이 있음 ${s.outlineColor}`);
       }
+      for (const e of document.querySelectorAll("#tools [aria-pressed=true]")) if (!gray(getComputedStyle(e).backgroundColor)) bad.push(`${part} 도구줄에 색이 있음 ${e.textContent}`);
       for (const x of CHECK().con) bad.push(`${part} 강조 대비 ${x.join("|")}`);
       press("mark:");
       if (S.mark || document.querySelector(".f .hit")) bad.push(`${part} 강조가 남음`);
