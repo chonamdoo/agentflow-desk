@@ -7668,13 +7668,19 @@ async fn run_gated_session_turn_attempt(
             ctx.turn_id,
             session_project_id,
         );
+    let tool_calls = LiveToolCalls::new(cli.cwd.clone(), known_secrets);
+    #[cfg(any(test, feature = "test-support"))]
+    let tool_calls = match ctx.state.running_output_interval() {
+        Some(interval) => tool_calls.with_running_output_interval(interval),
+        None => tool_calls,
+    };
     let (live_progress_tx, live_progress_handle, handled) = spawn_live_progress_consumer(
         Arc::clone(ctx.db),
         Arc::clone(ctx.realtime),
         ctx.session_id.to_string(),
         ctx.thread_id.to_string(),
         ctx.turn_id.to_string(),
-        LiveToolCalls::new(cli.cwd.clone(), known_secrets),
+        tool_calls,
         live_subagent_control,
     );
     let outcome = {
@@ -12457,13 +12463,19 @@ async fn execute_session_failover_attempt(
                 ctx.turn_id,
                 attempt_session.project_id.clone(),
             );
+        let tool_calls = LiveToolCalls::new(fut_cli.cwd.clone(), known_secrets);
+        #[cfg(any(test, feature = "test-support"))]
+        let tool_calls = match ctx.state.running_output_interval() {
+            Some(interval) => tool_calls.with_running_output_interval(interval),
+            None => tool_calls,
+        };
         let (live_progress_tx, live_progress_handle, handled) = spawn_live_progress_consumer(
             Arc::clone(ctx.db),
             Arc::clone(ctx.realtime),
             attempt_session.id.clone(),
             ctx.thread_id.to_string(),
             ctx.turn_id.to_string(),
-            LiveToolCalls::new(fut_cli.cwd.clone(), known_secrets),
+            tool_calls,
             fo_subagent_control,
         );
         let outcome = {

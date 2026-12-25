@@ -37,6 +37,7 @@ const MAX_ROWS_PER_NOTICE: usize = 32;
 pub(super) struct LiveToolCalls {
     cwd: PathBuf,
     known_secrets: Arc<KnownSecrets>,
+    running_output_interval: Duration,
     rows: HashMap<String, ToolCallRow>,
     turn_closed: bool,
     rows_to_announce: usize,
@@ -60,11 +61,11 @@ struct QueuedToolCall {
 }
 
 impl ToolCallRow {
-    fn holds_back(&self, call: &NormalizedToolCall) -> bool {
+    fn holds_back(&self, call: &NormalizedToolCall, interval: Duration) -> bool {
         self.sent
             .as_deref()
             .is_some_and(|sent| call.only_adds_output_to(sent))
-            && self.sent_at.elapsed() < RUNNING_OUTPUT_INTERVAL
+            && self.sent_at.elapsed() < interval
     }
 }
 
@@ -93,24 +94,33 @@ impl LiveToolCalls {
         Self {
             cwd,
             known_secrets: Arc::new(known_secrets),
+            running_output_interval: RUNNING_OUTPUT_INTERVAL,
             rows: HashMap::new(),
             turn_closed: false,
             rows_to_announce: 0,
         }
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) fn with_running_output_interval(mut self, interval: Duration) -> Self {
+        self.running_output_interval = interval;
+        self
+    }
+
     pub(super) fn next_output_at(&self) -> Option<Instant> {
         self.rows
             .values()
             .filter(|row| row.waiting.is_some())
-            .map(|row| row.sent_at + RUNNING_OUTPUT_INTERVAL)
+            .map(|row| row.sent_at + self.running_output_interval)
             .min()
     }
 
     fn writes_now(&self, call: &NormalizedToolCall) -> bool {
         !self.turn_closed
             && self.rows.get(&call.call_id).is_none_or(|row| {
-                !row.closed && row.sent.as_deref() != Some(call) && !row.holds_back(call)
+                !row.closed
+                    && row.sent.as_deref() != Some(call)
+                    && !row.holds_back(call, self.running_output_interval)
             })
     }
 }
@@ -130,7 +140,7 @@ impl LiveTurnProgressProjector {
             if row.closed || row.sent.as_ref() == Some(&call) {
                 return;
             }
-            if row.holds_back(&call) {
+            if row.holds_back(&call, self.tool_calls.running_output_interval) {
                 row.waiting = Some(call);
                 return;
             }
