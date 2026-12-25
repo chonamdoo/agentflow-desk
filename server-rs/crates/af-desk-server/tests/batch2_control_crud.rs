@@ -1580,6 +1580,23 @@ async fn composition_put_rechecks_sha256_after_validation_and_delete_enforces_ex
         .expect("pid")
         .to_string();
 
+    for (path, body, code) in [
+        (
+            "/api/af/compositions/Bad_Id",
+            json!({ "project": pid, "yaml": "id: race-comp\n" }),
+            "invalid_composition_id",
+        ),
+        (
+            "/api/af/compositions/race-comp",
+            json!({ "project": pid }),
+            "invalid_composition_yaml",
+        ),
+    ] {
+        let (st, refused) = send_req(port, "PUT", path, Some(&body)).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{refused}");
+        assert_eq!(refused["error"]["code"], code);
+    }
+
     let yaml_v1 = "id: race-comp\nversion: 1\n";
     let (st, created) = send_req(
         port,
