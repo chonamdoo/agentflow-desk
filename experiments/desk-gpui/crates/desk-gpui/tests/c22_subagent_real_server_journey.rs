@@ -918,12 +918,7 @@ fn press_and_release(win: &mut gpui::Window, cx: &mut gpui::App, position: Point
 }
 
 #[cfg(feature = "gallery-observe")]
-async fn click_selector(
-    cx: &mut AsyncApp,
-    window: gpui::AnyWindowHandle,
-    id: &str,
-    label: &str,
-) {
+async fn click_selector(cx: &mut AsyncApp, window: gpui::AnyWindowHandle, id: &str, label: &str) {
     let center = wait_for_visible_node_center(cx, window, id, label).await;
     window
         .update(cx, |_, win, cx| {
@@ -1265,8 +1260,7 @@ async fn step_mcp_progress_complete_and_reject_revert(
         mcp_transition_work_item(base_url, token, sid, human_item_id, "open", 3);
     assert_eq!(st_revert, 200, "MCP revert HTTP {st_revert}: {revert_resp}");
     assert_eq!(
-        revert_resp["error"]["data"]["code"],
-        "mcp_terminal_status_locked",
+        revert_resp["error"]["data"]["code"], "mcp_terminal_status_locked",
         "unexpected MCP revert response: {revert_resp}"
     );
     let server_still_done = find_server_work_item(base_url, token, sid, human_item_id)
@@ -1279,8 +1273,10 @@ async fn step_mcp_progress_complete_and_reject_revert(
         "closed work items toggle enabled",
         Duration::from_secs(10),
         |cx| {
-            app.read_with(cx, |app, cx| app.thread_pane.read(cx).work_items_show_closed)
-                .unwrap_or(false)
+            app.read_with(cx, |app, cx| {
+                app.thread_pane.read(cx).work_items_show_closed
+            })
+            .unwrap_or(false)
         },
     )
     .await;
