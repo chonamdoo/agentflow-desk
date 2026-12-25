@@ -125,7 +125,7 @@ pub(crate) mod fake_retro {
         fs::write(
             &exe,
             format!(
-                "#!/bin/sh\n[ \"$1\" = retro ] || exit 1\necho \"$*\" >> '{dir}/retro-calls'\n. '{dir}/retro-answer'\n"
+                "#!/bin/sh\nif [ \"$1\" = state-root ]; then\n  printf '{{\"resolved\":\"{dir}/state-root\",\"source\":\"env\"}}\\n'\n  exit 0\nfi\n[ \"$1\" = retro ] || exit 1\necho \"$*\" >> '{dir}/retro-calls'\n. '{dir}/retro-answer'\n"
             ),
         )
         .expect("write fake af");

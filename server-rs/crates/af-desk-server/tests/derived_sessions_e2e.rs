@@ -1350,14 +1350,21 @@ async fn everyday_promote_and_guards_real_server_journey() {
     init_git_repo(&project_target);
 
     let fake_af = harness.bin_dir.join("af");
-    let fake_af_body = r#"#!/bin/sh
+    let fake_af_body = format!(
+        r#"#!/bin/sh
 set -eu
-if [ "${1:-}" = "project" ] && [ "${2:-}" = "add" ]; then
-  printf '{"project":{"id":"proj-promoted-1","path":"%s"}}\n' "$3"
+if [ "${{1:-}}" = "state-root" ]; then
+  printf '{{"resolved":"{state_root}","source":"env"}}\n'
+  exit 0
+fi
+if [ "${{1:-}}" = "project" ] && [ "${{2:-}}" = "add" ]; then
+  printf '{{"project":{{"id":"proj-promoted-1","path":"%s"}}}}\n' "$3"
   exit 0
 fi
 exit 1
-"#;
+"#,
+        state_root = harness.root.join("state-root").display(),
+    );
     fs::write(&fake_af, fake_af_body).expect("write fake af");
     fs::set_permissions(&fake_af, fs::Permissions::from_mode(0o755)).expect("chmod fake af");
     let lock_json = json!({
@@ -2380,7 +2387,8 @@ case "$cmd" in
     exit 0
     ;;
   state-root)
-    exit 1
+    printf '{{"resolved":"{root_str}/state-root","source":"env"}}\n'
+    exit 0
     ;;
   abort)
     printf '%s\n' "$*" >> "$ROOT/af-abort-calls"

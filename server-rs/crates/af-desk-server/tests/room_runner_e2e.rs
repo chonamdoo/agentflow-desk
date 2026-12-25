@@ -5337,7 +5337,8 @@ case "$cmd" in
     exit 0
     ;;
   state-root)
-    exit 1
+    printf '{{"resolved":"{state_root}","source":"env"}}\n'
+    exit 0
     ;;
   start)
     printf '%s\n' '{{"run":"af-run-1ae-1","branch":"af/1ae-fix","worktree":"{wt}"}}'
@@ -5353,7 +5354,8 @@ case "$cmd" in
 esac
 "#,
         log = af_log.display(),
-        wt = wt_dir.display()
+        wt = wt_dir.display(),
+        state_root = fixture.root.join("state-root").display()
     );
     fs::write(&af_bin, af_script).expect("write fake af");
     fs::set_permissions(&af_bin, fs::Permissions::from_mode(0o755)).expect("chmod fake af");

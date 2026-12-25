@@ -1170,8 +1170,9 @@ mod tests {
         std::fs::write(
             &af,
             format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexit 1\n",
-                log.display()
+                "#!/bin/sh\nif [ \"${{1:-}}\" = \"state-root\" ]; then\n  printf '{{\"resolved\":\"{state_root}\",\"source\":\"env\"}}\\n'\n  exit 0\nfi\nprintf '%s\\n' \"$*\" >> '{log}'\nexit 1\n",
+                state_root = bench.dir.join("state-root").display(),
+                log = log.display()
             ),
         )
         .expect("fake af");

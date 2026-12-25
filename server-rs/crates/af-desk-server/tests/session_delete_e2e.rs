@@ -976,7 +976,7 @@ fn install_fake_af(root: &Path) {
     fs::write(
         &script,
         format!(
-            "#!/bin/sh\ncase \"${{1:-}}\" in\n  state-root) exit 1 ;;\n  status) cat \"{}/board.json\" ;;\nesac\n",
+            "#!/bin/sh\ncase \"${{1:-}}\" in\n  state-root) printf '{{\"resolved\":\"{0}/state-root\",\"source\":\"env\"}}\\n' ;;\n  status) cat \"{0}/board.json\" ;;\nesac\n",
             root.display()
         ),
     )

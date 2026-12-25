@@ -279,7 +279,8 @@ case "$cmd" in
     exit 0
     ;;
   state-root)
-    exit 1
+    printf '{{"resolved":"{root}/state-root","source":"env"}}\n'
+    exit 0
     ;;
   start)
     if [ "$2" != "--request-id" ] || [ "${{#3}}" != 36 ] || ! printf '%s' "$3" | grep -Eq '^[[:xdigit:]]{{8}}(-[[:xdigit:]]{{4}}){{3}}-[[:xdigit:]]{{12}}$'; then
