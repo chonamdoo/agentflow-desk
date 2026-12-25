@@ -1047,6 +1047,13 @@ final class ConversationRecallTests: XCTestCase {
         XCTAssertEqual(failedState.attachedQuotes.count, 7)
         XCTAssertEqual(failedState.recallSendRefusal, .sourceRevisionMismatch)
 
+        let retryResult = reducer.reduce(state: failedState, intent: .sendMessage)
+        guard case .postMessageWithRecall(_, _, _, _, _, _, _, let retryCmid) = retryResult.effects.first else {
+            XCTFail("Expected retry postMessageWithRecall effect")
+            return
+        }
+        XCTAssertEqual(retryCmid, cmid)
+
         let sentState = reducer.reduce(
             state: state,
             intent: .messageSent(sessionId: "sess-target", sentText: text, sendToken: sendToken)
@@ -1175,12 +1182,13 @@ final class ConversationRecallTests: XCTestCase {
             state: allRemovedState,
             intent: .sendMessageWithVerifiedQuotes([verifiedSource.quoteRef, secondVerifiedSource.quoteRef])
         )
-        guard case .postMessage(let plainSessionId, let plainText, _, _, _) = plainSend.effects.first else {
+        guard case .postMessage(let plainSessionId, let plainText, _, _, _, let plainClientMessageId) = plainSend.effects.first else {
             XCTFail("Expected plain postMessage when all quotes were removed mid-verification")
             return
         }
         XCTAssertEqual(plainSessionId, "sess-target")
         XCTAssertEqual(plainText, "철회된 인용 제외")
+        XCTAssertFalse(plainClientMessageId.isEmpty)
     }
 
     @MainActor
