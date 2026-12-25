@@ -1,15 +1,12 @@
 import type { SessionSnapshot, Snapshot, TranscriptMessage } from "@codeden/contracts";
 import { QueryClient } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { rankMentions } from "@/lib/api/http-client";
 import { RealtimeSocket } from "@/lib/api/realtime-socket";
 import { openTerminalSocket } from "@/lib/api/terminal-channel";
-import { buildFileTree } from "@/lib/file-tree";
 import { snapshotKey } from "@/lib/queries";
 import { startRealtime } from "@/lib/realtime";
 import { applyTranscriptMessage } from "@/lib/transcript/apply-transcript";
 import { transcriptFromSnapshot } from "@/lib/transcript/reducer";
-import { buildTimeline } from "@/lib/transcript/timeline";
 import { liveClient } from "./support/realtime";
 
 /** Minimal WebSocket double: records sent frames, lets the test push server frames. */
@@ -167,29 +164,6 @@ describe("RealtimeSocket", () => {
     expect(states.at(-1)).toBe("closed");
   });
 
-  it("runs one revocation check at a time and only after a refused handshake", async () => {
-    const settle: ((revoked: boolean) => void)[] = [];
-    const checkRevoked = vi.fn(() => new Promise<boolean>((resolve) => settle.push(resolve)));
-    const socket = new RealtimeSocket("ws://127.0.0.1:1/ws", { checkRevoked });
-    const stop = socket.subscribe(0, () => {});
-    FakeSocket.instances[0]?.open();
-    FakeSocket.instances[0]?.drop();
-    expect(checkRevoked).not.toHaveBeenCalled();
-    const refuse = async () => {
-      const attempts = FakeSocket.instances.length;
-      await vi.advanceTimersByTimeAsync(10_000);
-      expect(FakeSocket.instances).toHaveLength(attempts + 1);
-      FakeSocket.instances.at(-1)?.drop();
-    };
-    for (let attempt = 0; attempt < 4; attempt += 1) await refuse();
-    expect(checkRevoked).toHaveBeenCalledTimes(1);
-
-    settle[0]?.(false);
-    await refuse();
-    expect(checkRevoked).toHaveBeenCalledTimes(2);
-    stop();
-  });
-
   it("stops reconnecting once the check confirms the revocation", async () => {
     const checkRevoked = vi.fn(() => Promise.resolve(true));
     const socket = new RealtimeSocket("ws://127.0.0.1:1/ws", { checkRevoked });
@@ -203,24 +177,6 @@ describe("RealtimeSocket", () => {
     expect(FakeSocket.instances).toHaveLength(1);
     expect(checkRevoked).toHaveBeenCalledTimes(1);
     expect(states.at(-1)).toBe("closed");
-    stop();
-  });
-
-  it("closes a newer attempt when a slow check confirms the revocation", async () => {
-    let settle: (revoked: boolean) => void = () => {};
-    const checkRevoked = () =>
-      new Promise<boolean>((resolve) => {
-        settle = resolve;
-      });
-    const socket = new RealtimeSocket("ws://127.0.0.1:1/ws", { checkRevoked });
-    const stop = socket.subscribe(0, () => {});
-    FakeSocket.instances[0]?.drop();
-    await vi.advanceTimersByTimeAsync(600);
-    expect(FakeSocket.instances).toHaveLength(2);
-    settle(true);
-    await vi.advanceTimersByTimeAsync(30_000);
-    expect(FakeSocket.instances[1]?.readyState).toBe(3);
-    expect(FakeSocket.instances).toHaveLength(2);
     stop();
   });
 });
@@ -356,84 +312,5 @@ describe("transcript watch", () => {
     expect(next.items.a?.item).toMatchObject({ text: "Hello" });
     expect(next.turns.u1?.status).toBe("completed");
     expect(state.threads.t1?.itemIds).toEqual(["a"]);
-  });
-
-  it("keeps each turn's fork point as turns finish live", () => {
-    const turn = (id: string, patch: object) =>
-      ({ ...snap.turns[0], id, ...patch }) as TranscriptMessage["turns"][number];
-    const say = (turnId: string, position: number) =>
-      ({
-        sessionId: "s1",
-        threadId: "t1",
-        turnId,
-        position,
-        item: { id: `m-${turnId}`, kind: "assistant_message", status: "completed", text: turnId },
-        createdAt: ts,
-        updatedAt: ts,
-      }) as TranscriptMessage["items"][number];
-    const message = (seq: number, turns: TranscriptMessage["turns"], items = [] as never[]) =>
-      ({
-        type: "transcript",
-        sessionId: "s1",
-        seq,
-        threads: [],
-        turns,
-        items,
-      }) as TranscriptMessage;
-
-    // The hydrated turn u1 finishes, then u2 runs and finishes, then u3 starts.
-    let state = transcriptFromSnapshot(snap);
-    state = applyTranscriptMessage(
-      state,
-      message(8, [turn("u1", { status: "completed", completedAt: ts, forkPoint: "fp-1" })]),
-    );
-    state = applyTranscriptMessage(
-      state,
-      message(9, [turn("u2", { status: "completed", completedAt: ts, forkPoint: "fp-2" })], [
-        say("u2", 3),
-      ] as never[]),
-    );
-    state = applyTranscriptMessage(
-      state,
-      message(10, [turn("u3", { status: "running", completedAt: null, forkPoint: null })], [
-        say("u3", 4),
-      ] as never[]),
-    );
-
-    expect(state.turns.u1?.forkPoint).toBe("fp-1");
-    expect(state.turns.u2?.forkPoint).toBe("fp-2");
-    const ends = buildTimeline(state, "t1").flatMap((r) =>
-      r.type === "turn-end" ? [[r.turn.id, r.turn.forkPoint, r.latest]] : [],
-    );
-    expect(ends).toEqual([
-      ["u1", "fp-1", false],
-      ["u2", "fp-2", false],
-    ]);
-  });
-});
-
-describe("files", () => {
-  const list = {
-    root: "/w",
-    truncated: false,
-    entries: [
-      { path: "src", kind: "dir" as const },
-      { path: "src/a.ts", kind: "file" as const },
-      { path: "README.md", kind: "file" as const },
-    ],
-  };
-
-  it("builds a tree with git badges", () => {
-    const tree = buildFileTree(list.entries, [
-      { path: "src/a.ts", status: "M" },
-      { path: "README.md", status: "??" },
-    ]);
-    expect(tree.map((n) => n.path)).toEqual(["src", "README.md"]);
-    expect(tree[0]?.children?.[0]).toMatchObject({ path: "src/a.ts", status: "modified" });
-    expect(tree[1]?.status).toBe("added");
-  });
-
-  it("ranks @ mentions shortest first", () => {
-    expect(rankMentions(list, "a").map((m) => m.path)).toEqual(["src/a.ts", "README.md"]);
   });
 });

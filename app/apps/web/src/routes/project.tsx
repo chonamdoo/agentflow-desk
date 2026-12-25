@@ -561,7 +561,7 @@ export function ProjectPage({
           className="flex-1"
           action={
             <Button size="sm" variant="outline" asChild>
-              <Link to="/">{t("nav.home")}</Link>
+              <Link to="/">{t("nav.lastConversation")}</Link>
             </Button>
           }
         >

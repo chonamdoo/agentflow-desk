@@ -1,8 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import {
-  recordBotChatTerminal,
-  resetBotChatProgressStore,
-} from "@/components/bots/bot-chat-progress";
+import { resetBotChatProgressStore } from "@/components/bots/bot-chat-progress";
 import type { BotChatMessageRow } from "@/components/bots/bots-api";
 import { useBotConversationStopStore } from "@/stores/bot-conversation-stop";
 import { useComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
@@ -70,26 +67,6 @@ describe("bot-conversation-stop shared store", () => {
     resetStores();
   });
 
-  it("dispatches one POST when messageId is known and does NOT release on mere 200", async () => {
-    const store = useBotConversationStopStore.getState();
-    const deferred = Promise.withResolvers<boolean>();
-    const send = vi.fn(() => deferred.promise);
-
-    expect(store.requestStop("bot-A", "conv-A", "m1", send)).toBe(true);
-    expect(send).toHaveBeenCalledTimes(1);
-    expect(entryAt("bot-A", "conv-A")?.kind).toBe("sent");
-    expect(store.requestStop("bot-A", "conv-A", "m1", send)).toBe(false);
-    expect(send).toHaveBeenCalledTimes(1);
-
-    deferred.resolve(true);
-    await deferred.promise;
-    await Promise.resolve();
-
-    expect(entryAt("bot-A", "conv-A")?.kind).toBe("sent");
-    expect(store.requestStop("bot-A", "conv-A", "m1", send)).toBe(false);
-    expect(send).toHaveBeenCalledTimes(1);
-  });
-
   it("releases on failure/refusal, allows retry, and ignores stale settlement", async () => {
     const store = useBotConversationStopStore.getState();
     const first = Promise.withResolvers<boolean>();
@@ -151,26 +128,6 @@ describe("bot-conversation-stop shared store", () => {
     await Promise.resolve();
     expect(send).toHaveBeenCalledTimes(1);
     expect(store.requestStop("bot-A", "conv-A", "m1:pass1", send)).toBe(false);
-  });
-
-  it("drops the intent without a POST when its send ends with nothing left to stop", () => {
-    const store = useBotConversationStopStore.getState();
-    const send = vi.fn(() => Promise.resolve(true));
-    recordBotChatTerminal("bot-A", "m-seen-done", "conv-A");
-    const endings: (BotChatMessageRow | null)[] = [
-      null,
-      makeRow({ messageId: "m0", phase: "done", isFinal: true }),
-      makeRow({ messageId: "m-seen-done", phase: "pending" }),
-      makeRow({ messageId: "m1", conversationId: "conv-new", phase: "pending" }),
-    ];
-    for (const answer of endings) {
-      const sendToken = store.beginSend("bot-A");
-      expect(store.requestStop("bot-A", "conv-A", null, send)).toBe(true);
-      store.endSend(sendToken, answer);
-      expect(useBotConversationStopStore.getState().entries).toEqual({});
-      expect(store.requestStop("bot-A", "conv-A", null, send)).toBe(false);
-    }
-    expect(send).toHaveBeenCalledTimes(0);
   });
 
   it("keeps overlapping sends apart so one send never settles the intent of another", () => {

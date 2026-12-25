@@ -95,7 +95,7 @@ fn write_stateful_stub_tailscale(dir: &Path, state_file: &Path) -> PathBuf {
 fn write_overlapping_turn_provider(dir: &Path, gate_file: &Path) -> PathBuf {
     let script_path = dir.join("fake-claude-provider.sh");
     let script = format!(
-        "#!/bin/sh\n\
+        "#!/bin/sh\nafm=; case \" $* \" in *\" exec \"*\" - \") afm=exec ;; \" -p \"*) afm=p; if [ \"$#\" -gt 1 ]; then case \"$2\" in --*) ;; *) afm= ;; esac; fi; for afa in \"$@\"; do case \"$afa\" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n \"$afm\" ]; then afi=$(/bin/cat); if [ -z \"$afi\" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ \"$afm\" = p ]; then shift; set -- -p \"$afi\" \"$@\"; else afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$afi\"; fi; fi\n\
          prompt=\"\"\n\
          for arg in \"$@\"; do\n\
            prompt=\"$arg\"\n\
@@ -361,6 +361,37 @@ impl TailscaleFixture {
         self.server.shutdown().await;
         let _ = fs::remove_dir_all(&self.root);
     }
+}
+
+#[tokio::test]
+async fn only_the_main_entry_counts_as_local_for_a_new_project_path() {
+    let fx = TailscaleFixture::start("entry-mode").await;
+    let body = json!({ "target": "project", "path": fx.root.join("new-repo").to_string_lossy() });
+    let route = "/api/sessions/no-such-session/promote";
+
+    let (status, served) = send_json(
+        fx.ingress_port,
+        "POST",
+        route,
+        Some(TS_HOST),
+        Some(&fx.cds_token),
+        Some(&body),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{served}");
+    assert_eq!(served["error"]["code"], "mobile_scope_denied", "{served}");
+
+    let (status, local) = send_json(
+        fx.main_port,
+        "POST",
+        route,
+        None,
+        Some(TEST_TOKEN),
+        Some(&body),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{local}");
+    fx.finish().await;
 }
 
 #[tokio::test]

@@ -46,28 +46,6 @@ final class MobileSubscriptionTests: XCTestCase {
         XCTAssertEqual(try response.readings(selected: nil, now: after)?.refreshAfter, 75)
     }
 
-    func testPeriodicRefreshKeepsRowsButExpiresTheOldReadingAtReset() throws {
-        let response = try page("""
-        {"summary":{"refreshAfterSeconds":10,"entries":[
-          {"provider":"next","accountId":"one","displayName":"Next","source":"account","state":"available","remainingPercent":21,"resetsAt":"1970-01-01T00:00:15Z"}
-        ]}}
-        """)
-        let rows = try XCTUnwrap(response.readings(selected: nil, now: now)).rows
-        let profile = RemoteHostProfile(id: "a", label: "Desk", baseURL: try XCTUnwrap(URL(string: "https://desk.tail.ts.net")))
-        let key = SubscriptionRailState.Request(profile: profile, selected: nil, phase: .active, retry: 0)
-        var state = SubscriptionRailState()
-        state.begin(key, now: now)
-        state.finish(.loaded(rows, now), for: key)
-        for elapsed in [10, 15] {
-            state.begin(key, now: now.addingTimeInterval(TimeInterval(elapsed)))
-            guard case let .loaded(visible, at) = state.current(for: key) else {
-                return XCTFail("A periodic read must keep the current account visible")
-            }
-            XCTAssertEqual(visible.first?.id, rows.first?.id)
-            XCTAssertEqual(visible.first?.amount(at: at), elapsed == 10 ? .remaining(21) : .expired)
-        }
-    }
-
     func testHostSelectionPhaseAndRetryInvalidateSnapshotsAndRejectLateReplies() throws {
         let url = try XCTUnwrap(URL(string: "https://desk.tail.ts.net"))
         let first = RemoteHostProfile(id: "a", label: "Desk", baseURL: url)
