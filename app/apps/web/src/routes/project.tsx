@@ -56,6 +56,7 @@ import { NowNext } from "@/components/project/now-next";
 import { ProjectExecution } from "@/components/project/project-execution";
 import { ProjectSettings } from "@/components/project/project-settings";
 import { useHostControlLocks } from "@/components/shell/host-mode-banner";
+import { ProjectTitleMenu } from "@/components/shell/project-title-menu";
 import { ProjectTile } from "@/components/shell/sidebar/project-group";
 import { Button } from "@/components/ui/button";
 import { ProjectSpendCard } from "@/components/usage/project-spend-card";
@@ -73,6 +74,7 @@ import {
 import { snapshotKey, useSnapshot } from "@/lib/queries";
 import { activeSessions, type SessionView, sessionCounts } from "@/lib/session-filter";
 import { cn } from "@/lib/utils";
+import { useViewport } from "@/lib/viewport";
 import { PageHeader } from "./page-header";
 import { PmPage } from "./pm";
 
@@ -127,6 +129,7 @@ export function ProjectPage({
   const queryClient = useQueryClient();
   const navigate = useNavigate();
   const { t, lang } = useI18n();
+  const { phone } = useViewport();
   const isKo = lang === "ko";
   const { work } = useProjectStatus(projectId);
   const { disconnected, mutationsLocked } = useHostControlLocks();
@@ -558,7 +561,7 @@ export function ProjectPage({
           className="flex-1"
           action={
             <Button size="sm" variant="outline" asChild>
-              <Link to="/">{t("nav.home")}</Link>
+              <Link to="/">{t("nav.lastConversation")}</Link>
             </Button>
           }
         >
@@ -645,9 +648,13 @@ export function ProjectPage({
       <PageHeader
         icon={<ProjectTile project={project} className="size-5 text-2xs" />}
         title={
-          <span className="block truncate" title={project.name}>
-            {project.name}
-          </span>
+          phone ? (
+            <ProjectTitleMenu project={project} className="max-w-full" />
+          ) : (
+            <span className="block truncate" title={project.name}>
+              {project.name}
+            </span>
+          )
         }
         badges={
           <>
@@ -961,9 +968,9 @@ export function ProjectPage({
                   setGithubTabState(projectId, effectiveWorkSection, { scrollTop: top });
                 }
               }}
-              className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto scroll-pb-14 scroll-thin"
+              className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto scroll-pb-[calc(var(--s8u)+var(--s2u))] scroll-thin"
             >
-              <div className="mx-auto w-full max-w-[1120px] space-y-6 px-4 pt-3 pb-14 md:px-6 md:pt-4">
+              <div className="mx-auto w-full max-w-[1120px] space-y-6 px-4 pt-3 pb-[calc(var(--s8u)+var(--s2u))] md:px-6 md:pt-4">
                 <AfHoldBanner projectId={effectiveAfProjId} />
 
                 {effectiveWorkSection === "tasks" ? (

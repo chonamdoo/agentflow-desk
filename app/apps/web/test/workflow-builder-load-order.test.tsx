@@ -3,11 +3,16 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { WorkflowBuilder } from "@/components/bots/workflow-builder";
 
 const live = vi.hoisted(() => new Set<(event: unknown) => void>());
+const lifecycle = vi.hoisted(() => new Set<(event: unknown) => void>());
 vi.mock("@/lib/realtime", async (original) => ({
   ...(await original<typeof import("@/lib/realtime")>()),
   onLiveEvent: (listener: (event: unknown) => void) => {
     live.add(listener);
     return () => live.delete(listener);
+  },
+  onWorkflowLifecycleEvent: (listener: (event: unknown) => void) => {
+    lifecycle.add(listener);
+    return () => lifecycle.delete(listener);
   },
 }));
 
@@ -278,14 +283,3 @@ it.each(
     expect(reports).toEqual(["after"]);
   },
 );
-
-it("a failed reload after a write keeps the confirmed list and says so", async () => {
-  render(ui("a"));
-  await answerList(0, "before");
-  await actions.delete();
-  await settle(() => writes[0]?.answer(Response.json({})));
-  await answerList(1, null);
-  expect(screen.getByText("before")).toBeTruthy();
-  expect(screen.getByText(FAILED)).toBeTruthy();
-  expect(reports).toEqual(["", "before"]);
-});

@@ -1,5 +1,6 @@
 import { expect, test } from "@playwright/test";
 import { openFactoryProject, startFactoryServer } from "./support/factory-server";
+import { proxyServer } from "./support/proxied-server";
 
 const issue = (number: number, title: string) => {
   const at = new Date(Date.now() + 60_000).toISOString();
@@ -19,11 +20,13 @@ const issue = (number: number, title: string) => {
 test("a spec approved or sent back from the inbox is saved and the card changes", async ({
   page,
 }) => {
-  const server = await startFactoryServer([
-    issue(11, "feat: export the tasks"),
-    issue(12, "feat: import the tasks"),
-    issue(13, "feat: share the tasks"),
-  ]);
+  const server = await proxyServer(
+    await startFactoryServer([
+      issue(11, "feat: export the tasks"),
+      issue(12, "feat: import the tasks"),
+      issue(13, "feat: share the tasks"),
+    ]),
+  );
   try {
     const headers = { authorization: `Bearer ${server.token}` };
     const project = await openFactoryProject(server, page, true);
@@ -76,10 +79,36 @@ test("a spec approved or sent back from the inbox is saved and the card changes"
     await expect(page.getByTestId("spec-approval")).toContainText(saved);
     await page.getByTestId("factory-retry").click();
     await expect(page.getByTestId("factory-retry")).toHaveCount(0);
+    await expect(page.getByTestId("spec-approval")).toContainText(
+      "If spec approval is off by then, it starts right away.",
+    );
     await send("POST", "/factory/tick", {});
     expect(await spec(11)).toMatchObject({ state: "pending", feedback: "Also offer JSON" });
     await page.goto(`${server.url}/inbox`);
     await expect(card(11).getByRole("button", { name: "Approve spec" })).toBeEnabled();
+
+    await page.goto(`${server.url}/projects/${project.id}/factory/${item11}`);
+    await page.getByRole("button", { name: "Request changes" }).click();
+    const words = page.getByLabel("What to change in the spec");
+    await words.fill("Also offer CSV");
+    let refused = 0;
+    const read = `/api/projects/${encodeURIComponent(project.id)}/factory/items/${item11}`;
+    const allowRead = server.onPageRequest(read, () => {
+      refused += 1;
+      return { status: 503, body: "{}" };
+    });
+    await expect
+      .poll(
+        async () => {
+          await page.evaluate(() => window.dispatchEvent(new Event("visibilitychange")));
+          return refused;
+        },
+        { timeout: 40_000 },
+      )
+      .toBeGreaterThanOrEqual(3);
+    await page.waitForLoadState("networkidle");
+    await expect(words).toHaveValue("Also offer CSV");
+    allowRead();
 
     await page.goto(`${server.url}/projects/${project.id}/factory/${itemId(12)}`);
     await expect(page.getByTestId("spec-approval")).toContainText("Approved by you");

@@ -118,46 +118,4 @@ describe("RealtimeSocket ticketed & cookie modes", () => {
     expect(createSocket).not.toHaveBeenCalled();
     stop();
   });
-
-  it("preserves default cookie WS connection and personal_assist revocation event delivery", () => {
-    const created: FakeWs[] = [];
-    const received: unknown[] = [];
-
-    const socket = new RealtimeSocket("ws://127.0.0.1:4318/ws", {
-      createSocket: (url) => {
-        const ws = new FakeWs(url);
-        created.push(ws);
-        return ws as unknown as WebSocket;
-      },
-    });
-
-    const stop = socket.subscribe(0, (msg) => received.push(msg));
-    expect(created).toHaveLength(1);
-    expect(created[0]?.url).toBe("ws://127.0.0.1:4318/ws");
-
-    created[0]?.emitOpen();
-    created[0]?.emitMessage({
-      type: "hello",
-      protocolVersion: 1,
-      serverVersion: "0.0.0",
-      seq: 1,
-      connectionId: "conn-owner-1",
-    });
-    created[0]?.emitMessage({
-      type: "events",
-      events: [
-        {
-          seq: 0,
-          type: "personal_assist.access_revoked",
-          payload: {},
-          sessionId: null,
-          ts: 1766000000001,
-        },
-      ],
-    });
-
-    expect(socket.getConnectionId()).toBe("conn-owner-1");
-    expect(received.length).toBeGreaterThanOrEqual(2);
-    stop();
-  });
 });

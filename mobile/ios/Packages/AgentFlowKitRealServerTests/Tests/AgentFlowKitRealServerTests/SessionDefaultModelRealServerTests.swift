@@ -12,7 +12,7 @@ final class SessionDefaultModelRealServerTests: XCTestCase {
         return url
     }
 
-    private static func postJSON(
+    static func postJSON(
         url: URL,
         token: String,
         body: [String: Any]
@@ -35,7 +35,7 @@ final class SessionDefaultModelRealServerTests: XCTestCase {
         return (try JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
     }
 
-    private static func startIsolatedServer(
+    static func startIsolatedServer(
         serverBinPath: String,
         migrationsDir: URL,
         logFile: URL
@@ -168,7 +168,7 @@ final class SessionDefaultModelRealServerTests: XCTestCase {
     }
 
     @MainActor
-    private static func waitUntil(
+    static func waitUntil(
         timeout: TimeInterval = 20,
         description: String,
         condition: () async throws -> Bool

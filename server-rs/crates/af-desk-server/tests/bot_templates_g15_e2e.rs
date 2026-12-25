@@ -968,6 +968,234 @@ async fn g15_link_bundle_local_previews_blockers_and_draft() {
     h.shutdown().await;
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn local_folder_import_lists_previews_and_installs_without_secrets() {
+    let h = Harness::start("local-folder").await;
+    let p = h.port();
+
+    let (st, options) = req_json(p, "GET", "/api/bots/create-options", None).await;
+    assert_eq!(st, StatusCode::OK, "{options}");
+    assert_eq!(
+        options["importCandidates"],
+        json!([{ "sourceId": "local_markdown", "label": "로컬 마크다운 봇", "detected": false }])
+    );
+    assert_eq!(
+        options["hosts"],
+        json!([{
+            "hostId": "local",
+            "kind": "local",
+            "label": "로컬 Mac (macOS)",
+            "address": "127.0.0.1",
+            "state": "ready",
+            "selectable": true
+        }])
+    );
+    let (st, host) = req_json(
+        p,
+        "POST",
+        "/api/bots/hosts",
+        Some(json!({ "kind": "ssh", "label": "빌드 머신", "address": "build.local" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{host}");
+    assert_eq!(host["host"]["label"], "빌드 머신", "{host}");
+    assert_eq!(host["host"]["selectable"], false);
+    let (st, options) = req_json(p, "GET", "/api/bots/create-options", None).await;
+    assert_eq!(st, StatusCode::OK, "{options}");
+    assert_eq!(
+        options["hosts"].as_array().map(Vec::len),
+        Some(2),
+        "{options}"
+    );
+    assert_eq!(options["hosts"][1]["label"], "빌드 머신");
+    assert_eq!(options["hosts"][1]["state"], "server_required");
+    assert_eq!(options["hosts"][1]["selectable"], false);
+    let source = json!({ "sourceId": "local_markdown" });
+    let (st, absent) = req_json(
+        p,
+        "POST",
+        "/api/bots/import/local/preview",
+        Some(source.clone()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{absent}");
+    assert_eq!(absent["code"], "source_not_found");
+
+    let dir = h.root.join("data").join("bot-imports");
+    fs::create_dir_all(dir.join("skills/review")).expect("skills");
+    fs::create_dir_all(dir.join("skills/vault")).expect("denied skill");
+    fs::create_dir_all(dir.join("sessions")).expect("other dir");
+    let secret = format!("ghp_{}", "a1B2".repeat(9));
+    fs::write(
+        dir.join("soul.md"),
+        format!(
+            "# 정리 도우미\n{}출력 예시: {{\"ok\": true}}\n{{\"ok\": true}}\n토큰: {secret}\n",
+            "짧게 요약해요.\n".repeat(2000)
+        ),
+    )
+    .expect("soul");
+    let hidden = format!("ghp_{}", "z9Y8".repeat(9));
+    let metadata = json!({
+        "description": "",
+        "role": "회의 메모를 정리해요",
+        "instructions": format!("키는 {hidden}")
+    });
+    fs::write(
+        dir.join("metadata.json"),
+        serde_json::to_string_pretty(&metadata).expect("encode"),
+    )
+    .expect("metadata");
+    fs::write(
+        dir.join("skills/review/SKILL.md"),
+        "# 검토\n두 번 읽어요.\n",
+    )
+    .expect("skill");
+    fs::write(dir.join("skills/vault/SKILL.md"), "# 금고\n").expect("denied");
+    fs::write(dir.join("auth.json"), "{}").expect("auth");
+    fs::write(dir.join("recipe.json"), "{ 깨진 글").expect("broken");
+    fs::write(h.root.join("outside.md"), "# 바깥\n").expect("outside");
+    std::os::unix::fs::symlink(h.root.join("outside.md"), dir.join("persona.md")).expect("link");
+
+    let (st, options) = req_json(p, "GET", "/api/bots/create-options", None).await;
+    assert_eq!(st, StatusCode::OK, "{options}");
+    assert_eq!(options["importCandidates"][0]["detected"], true);
+
+    let (st, preview) = req_json(
+        p,
+        "POST",
+        "/api/bots/import/local/preview",
+        Some(source.clone()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{preview}");
+    assert_eq!(preview["ok"], true);
+    assert_eq!(
+        preview["importedFiles"],
+        json!(["metadata.json", "soul.md", "skills/review/SKILL.md"])
+    );
+    assert_eq!(
+        preview["skippedPaths"],
+        json!([
+            "auth.json",
+            "persona.md",
+            "sessions/",
+            "skills/vault/SKILL.md",
+            "recipe.json"
+        ])
+    );
+    assert_eq!(preview["suggestedName"], "정리 도우미");
+    assert!(
+        preview["suggestedInstructionsMd"]
+            .as_str()
+            .is_some_and(
+                |md| md.contains("출력 예시: {\"ok\": true}") && md.contains("두 번 읽어요.")
+            ),
+        "{preview}"
+    );
+    assert_eq!(preview["suggestedSummary"], "회의 메모를 정리해요");
+    assert_eq!(preview["installPreview"]["hasBlockers"], false);
+    let text = preview.to_string();
+    assert!(!text.contains(&secret), "{text}");
+    assert!(!text.contains(&hidden), "{text}");
+    assert!(!text.contains("바깥"), "{text}");
+
+    let intent = preview["intentId"].clone();
+    let sha = preview["previewSha256"].clone();
+    let (st, approval) = req_json(
+        p,
+        "POST",
+        "/api/bots/packs/install-approvals",
+        Some(json!({ "intentId": intent, "payloadSha256": sha })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{approval}");
+    let approval_id = approval["approval"]["approvalId"]
+        .as_str()
+        .expect("approvalId");
+    let (st, approved) = req_json(
+        p,
+        "POST",
+        &format!("/api/bots/packs/install-approvals/{approval_id}/approve"),
+        Some(json!({})),
+    )
+    .await;
+    assert!(st.is_success(), "{approved}");
+    let (st, committed) = req_json(
+        p,
+        "POST",
+        "/api/bots/packs/commit",
+        Some(json!({
+            "intentId": intent,
+            "previewSha256": sha,
+            "approvalId": approval_id,
+            "files": preview["files"],
+        })),
+    )
+    .await;
+    assert!(st.is_success(), "{committed}");
+
+    fs::write(
+        dir.join("bot.md"),
+        "---\nname: 번역 봇\n---\n짧게 번역해요.\n",
+    )
+    .expect("header");
+    let (st, renamed) = req_json(
+        p,
+        "POST",
+        "/api/bots/import/local/preview",
+        Some(source.clone()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{renamed}");
+    assert_eq!(renamed["suggestedName"], "번역 봇");
+    assert!(
+        !renamed["suggestedInstructionsMd"]
+            .to_string()
+            .contains("name:")
+    );
+
+    let body_line = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSj";
+    fs::write(
+        dir.join("readme.md"),
+        format!("-----BEGIN PRIVATE KEY-----\n{body_line}\n-----END PRIVATE KEY-----\n"),
+    )
+    .expect("key");
+    let (st, blocked) = req_json(
+        p,
+        "POST",
+        "/api/bots/import/local/preview",
+        Some(source.clone()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{blocked}");
+    assert_eq!(blocked["ok"], false);
+    assert_eq!(blocked["code"], "security_blockers_detected");
+    assert!(!blocked.to_string().contains(body_line), "{blocked}");
+
+    fs::remove_file(dir.join("readme.md")).expect("remove key");
+    let escaped = format!(
+        "{{\"instructions\":\"-----BEGIN\\u0020PRIVATE KEY-----\\n{body_line}\\n-----END PRIVATE KEY-----\"}}"
+    );
+    fs::write(dir.join("recipe.json"), escaped).expect("escaped key");
+    let (st, escaped) = req_json(p, "POST", "/api/bots/import/local/preview", Some(source)).await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{escaped}");
+    assert_eq!(escaped["code"], "security_blockers_detected");
+    assert!(!escaped.to_string().contains(body_line), "{escaped}");
+
+    let (st, unknown) = req_json(
+        p,
+        "POST",
+        "/api/bots/import/local/preview",
+        Some(json!({ "sourceId": "custom_dir" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{unknown}");
+    assert_eq!(unknown["error"]["code"], "invalid_source");
+
+    h.shutdown().await;
+}
+
 #[tokio::test]
 async fn bot_pack_approved_content_integrity() {
     let h = Harness::start("pack-integrity").await;

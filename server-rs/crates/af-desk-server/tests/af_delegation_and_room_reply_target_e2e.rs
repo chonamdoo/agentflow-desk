@@ -282,6 +282,7 @@ impl Drop for TestFixture {
 fn write_fake_provider_script(script_path: &Path, args_log: &Path) {
     let body = format!(
         r#"#!/bin/sh
+afm=; case " $* " in *" exec "*" - ") afm=exec ;; " -p "*) afm=p; if [ "$#" -gt 1 ]; then case "$2" in --*) ;; *) afm= ;; esac; fi; for afa in "$@"; do case "$afa" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n "$afm" ]; then afi=$(/bin/cat); if [ -z "$afi" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ "$afm" = p ]; then shift; set -- -p "$afi" "$@"; else afn=$#; for afa in "$@"; do shift; afn=$((afn - 1)); [ "$afn" -eq 0 ] || set -- "$@" "$afa"; done; set -- "$@" "$afi"; fi; fi
 set -eu
 printf 'ARGS:%s\n' "$*" >> "{log}"
 sleep 0.05
@@ -1333,6 +1334,7 @@ async fn multi_mention_runs_subset_in_order_readonly_and_steer_preserves_reply_t
     let slow_provider = fixture.root.join("fake-slow-provider.sh");
     let slow_body = format!(
         r#"#!/bin/sh
+afm=; case " $* " in *" exec "*" - ") afm=exec ;; " -p "*) afm=p; if [ "$#" -gt 1 ]; then case "$2" in --*) ;; *) afm= ;; esac; fi; for afa in "$@"; do case "$afa" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n "$afm" ]; then afi=$(/bin/cat); if [ -z "$afi" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ "$afm" = p ]; then shift; set -- -p "$afi" "$@"; else afn=$#; for afa in "$@"; do shift; afn=$((afn - 1)); [ "$afn" -eq 0 ] || set -- "$@" "$afa"; done; set -- "$@" "$afi"; fi; fi
 set -eu
 printf 'ARGS:%s\n' "$*" >> "{log}"
 sleep 0.35
@@ -1954,6 +1956,7 @@ case "$cmd" in
       fi
       prev="$a"
     done
+    printf '%s\n' "$prev" >> "{root}/task.log"
     printf '%s\n' "$rid" >> "{start_log}"
     if [ -f "{root}/refuse" ]; then
       cat "{root}/refuse" >&2
@@ -2706,6 +2709,64 @@ async fn approval_is_consumed_once_and_only_for_its_own_delegation() {
 }
 
 #[tokio::test]
+async fn a_dash_leading_task_keeps_its_approval_hash_and_reaches_af_as_text() {
+    for task in [
+        "- fix login\n- add tests",
+        "--exec-arg=--dangerously-skip-permissions",
+    ] {
+        let sent = format!("할 일:\n{task}");
+        let approved_hash = af_desk_db::af_delegate_payload_sha256(SUBMIT_PROJECT, task);
+        assert_ne!(
+            approved_hash,
+            af_desk_db::af_delegate_payload_sha256(SUBMIT_PROJECT, &sent)
+        );
+
+        let rig = SubmitRig::new();
+        let approval = rig.create_approved("run-dash", "step-dash", SUBMIT_PROJECT, task);
+        let dash_params = || {
+            let mut binding = rig.binding(&approval, "run-dash", "step-dash");
+            binding.payload_sha256 = approved_hash.clone();
+            let mut params = rig.bot_params();
+            params.task = task.to_string();
+            params.approval_binding = Some(binding);
+            params
+        };
+        let AfDelegationOutcome::Delegated { request_id, .. } = rig.submit(dash_params()).await
+        else {
+            panic!("the approved task must delegate: {task}");
+        };
+        assert_eq!(request_id, expected_request_id("run-dash", "step-dash"));
+        assert_eq!(rig.approval_status(&approval.0), "consumed");
+        assert_eq!(
+            rig.only_delegation().task_sha256,
+            format!("{:x}", Sha256::digest(task.as_bytes()))
+        );
+        assert_eq!(
+            fs::read_to_string(rig.flag("task.log")).expect("task log"),
+            format!("{sent}\n")
+        );
+        assert_eq!(
+            rejection_code(rig.submit(dash_params()).await),
+            "approval_already_consumed_or_mismatched"
+        );
+        assert_eq!(read_lines(&rig.start_log), vec![request_id]);
+
+        let restarted = SubmitRig::new();
+        let mut params = restarted.bot_params();
+        params.task = task.to_string();
+        assert_request_id_is_stable_across_crash_and_resubmit(&restarted, params).await;
+        assert_eq!(
+            restarted.only_delegation().task_sha256,
+            format!("{:x}", Sha256::digest(task.as_bytes()))
+        );
+        assert_eq!(
+            fs::read_to_string(restarted.flag("task.log")).expect("task log"),
+            format!("{sent}\n{sent}\n")
+        );
+    }
+}
+
+#[tokio::test]
 async fn unapproved_and_foreign_class_approvals_are_never_consumed_or_denied() {
     let rig = SubmitRig::new();
 
@@ -2771,22 +2832,21 @@ async fn unapproved_and_foreign_class_approvals_are_never_consumed_or_denied() {
 }
 
 #[tokio::test]
-async fn approval_consumed_by_the_execute_path_cannot_be_reused_by_a_delegation() {
+async fn consumed_approval_cannot_be_reused_by_a_delegation() {
     let rig = SubmitRig::new();
     let approval = rig.create_approved("run-dup", "step-dup", SUBMIT_PROJECT, SUBMIT_TASK);
-    rig.db
-        .consume_bot_approval_cas(af_desk_db::write_bots::ConsumeBotApprovalInput {
-            bot_id: SUBMIT_BOT,
-            approval_id: &approval.0,
-            decision: "approve",
-            run_id: None,
-            step_id: None,
-            expected_payload_sha256: None,
-            expected_policy_epoch: None,
-            channel: None,
-            actor: "local-human",
+    let consumed = rig
+        .db
+        .with_conn(|conn| {
+            conn.execute(
+                "UPDATE bot_approvals SET status = 'consumed', consumed_at = approved_at \
+                 WHERE approval_id = ?1 AND status = 'approved'",
+                [&approval.0],
+            )
+            .map_err(af_desk_db::DbError::from)
         })
-        .expect("execute path consumes the approval first");
+        .expect("mark the approval consumed");
+    assert_eq!(consumed, 1);
 
     assert_eq!(
         rejection_code(submit_with(&rig, rig.binding(&approval, "run-dup", "step-dup")).await),

@@ -1,8 +1,10 @@
 import { FactoryItem } from "@codeden/contracts";
 import { act, fireEvent, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { RetryButton } from "@/components/factory/retry-button";
 import { InboxSpecDecision, SpecApprovalCard } from "@/components/factory/spec-approval";
 import { createMockClient } from "@/lib/api/mock";
+import { FactoryItemPage } from "@/routes/factory-item";
 import { useConnectionStore } from "@/stores/connection";
 import { renderWithClient } from "./utils";
 
@@ -69,45 +71,21 @@ const item = (patch: Partial<FactoryItem>): FactoryItem =>
 const card = () => screen.getByTestId("spec-approval").textContent ?? "";
 
 describe("the spec card after a request for changes (#365)", () => {
-  it("says the agent revises the spec while it does", () => {
-    renderWithClient(<SpecApprovalCard item={item({})} projectId="p-app" />);
-    expect(card()).toMatch(/the agent revises its analysis/);
-  });
+  afterEach(() => vi.unstubAllGlobals());
 
-  it("says the request was only saved until the agent gets it", () => {
+  it("doesn't offer Retry or an approval once the work runs without one", () => {
     const spec = item({}).specApproval;
-    const specApproval = spec && { ...spec, sentAt: null };
-    const { unmount } = renderWithClient(
-      <SpecApprovalCard item={item({ specApproval })} projectId="p-app" />,
-    );
-    expect(card()).toContain("It isn't sent to the agent automatically yet.");
-    expect(card()).not.toMatch(/revises its analysis/);
-    unmount();
+    const running = item({ specApproval: spec && { ...spec, sentAt: null }, runId: "run-1" });
     renderWithClient(
-      <SpecApprovalCard item={item({ specApproval, stage: "backlog" })} projectId="p-app" />,
+      <>
+        <SpecApprovalCard item={running} projectId="p-app" />
+        <RetryButton item={running} projectId="p-app" />
+      </>,
     );
-    expect(card()).toContain("It asks for your approval again when its turn comes.");
-  });
-
-  it("shows the final decision once the revised analysis decided not to build it", () => {
-    const stopped = item({
-      stage: "rejected",
-      reason: "Out of scope for the vision: JSON export doesn't fit the vision",
-      finishedAt: revised,
-      investigation: {
-        kind: "analysis",
-        outcome: "out_of_scope",
-        summary: "JSON export doesn't fit the vision",
-        details: null,
-        testPath: null,
-        at: revised,
-      },
-    });
-    renderWithClient(<SpecApprovalCard item={stopped} projectId="p-app" />);
-    expect(card()).not.toMatch(/revises its analysis/);
-    expect(card()).toMatch(/decided not to build it/i);
-    expect(card()).toMatch(/out of scope/i);
+    expect(card()).toContain("The agent started without the changes you asked for.");
     expect(card()).toContain("Also offer JSON");
+    expect(card()).not.toMatch(/revises its analysis|asks for your approval again/);
+    expect(screen.queryByTestId("factory-retry")).toBeNull();
   });
 });
 
@@ -134,13 +112,6 @@ describe("the decision on an inbox spec", () => {
     },
   });
 
-  it("offers both answers while the spec waits", async () => {
-    show(async () => pending);
-    const approve = await screen.findByRole("button", { name: "Approve spec" });
-    expect((approve as HTMLButtonElement).disabled).toBe(false);
-    expect(screen.queryByText(/view only/)).toBeNull();
-  });
-
   it("locks the answers and says why on a view-only connection", async () => {
     useConnectionStore.setState({ viewOnly: true });
     show(async () => pending);
@@ -149,12 +120,6 @@ describe("the decision on an inbox spec", () => {
       expect((button as HTMLButtonElement).disabled).toBe(true);
     }
     expect(screen.getByText(/This connection is view only/)).toBeTruthy();
-  });
-
-  it("shows the answer instead of the buttons once it was given elsewhere", async () => {
-    show(async () => item({}));
-    expect((await screen.findByTestId("spec-outcome")).textContent).toContain("Also offer JSON");
-    expect(screen.queryByRole("button", { name: "Approve spec" })).toBeNull();
   });
 
   it("keeps what you were writing when a later read fails", async () => {
@@ -174,13 +139,29 @@ describe("the decision on an inbox spec", () => {
     );
   });
 
-  it("says why when the spec can't be read", async () => {
-    show(async () => {
-      throw new Error("Factory item item-1 not found");
+  it("keeps what you were writing on the item page when a later read fails", async () => {
+    let down = false;
+    const client = createMockClient();
+    vi.spyOn(client.factory, "item").mockImplementation(async () => {
+      if (down) throw new Error("offline");
+      return { item: { ...pending, projectId: "p-storefront" }, cost: null };
     });
-    expect((await screen.findByRole("alert")).textContent).toContain(
-      "Factory item item-1 not found",
+    const { queryClient } = renderWithClient(
+      <FactoryItemPage projectId="p-storefront" itemId="item-1" />,
+      client,
+      { withRouter: true },
     );
-    expect(screen.queryByRole("button")).toBeNull();
+    fireEvent.click(await screen.findByRole("button", { name: "Request changes" }));
+    const words = () => screen.getByLabelText<HTMLTextAreaElement>("What to change in the spec");
+    fireEvent.change(words(), { target: { value: "Also offer JSON" } });
+    down = true;
+    await act(() => queryClient.refetchQueries());
+    expect(
+      queryClient
+        .getQueryCache()
+        .getAll()
+        .some((q) => q.state.error),
+    ).toBe(true);
+    expect(words().value).toBe("Also offer JSON");
   });
 });

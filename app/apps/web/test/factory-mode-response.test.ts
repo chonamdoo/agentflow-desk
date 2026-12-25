@@ -44,15 +44,6 @@ describe("project mode acknowledgement", () => {
     });
   });
 
-  it("accepts a switch before limits have been set", async () => {
-    await expect(save(Response.json(saved))).resolves.toMatchObject({
-      projectId: "p1",
-      mode: "manual",
-      experimental: false,
-      limits: { autoMerge: false, dailyBudget: {} },
-    });
-  });
-
   it("keeps saved budget, concurrency, approval and path limits on downgrade", async () => {
     const factoryLimits = {
       dailyBudgetUsd: 20,
@@ -76,15 +67,16 @@ describe("project mode acknowledgement", () => {
     });
   });
 
-  it("preserves the normalized response and nested limits", async () => {
-    const response = {
-      projectId: "p1",
-      mode: "manual",
-      limits: { dailyBudget: { tokens: 125 }, allowDeploys: true },
-      experimental: false,
-    };
-    await expect(save(Response.json(response))).resolves.toMatchObject(response);
-    await expect(save(Response.json({ ...response, projectId: "p2" }))).rejects.toThrow();
+  it("returns the limits no field shows as the server sent them", async () => {
+    const unshown = { intakeBatchLimit: 0, ciGraceSeconds: 900, mainCiWatchSeconds: 3600 };
+    const send = vi.fn(async (_url: string, _init?: RequestInit) =>
+      Response.json({ ...saved, factoryLimits: unshown }),
+    );
+    vi.stubGlobal("fetch", send);
+    const { limits } = await api.setMode("p1", { mode: "manual" });
+    expect(limits).toMatchObject(unshown);
+    await api.setMode("p1", { mode: "manual", limits });
+    expect(JSON.parse(String(send.mock.calls[1]?.[1]?.body)).limits).toMatchObject(unshown);
   });
 
   it.each([
@@ -144,27 +136,6 @@ describe("a work item as the server sends it", () => {
     updatedAt: "2026-12-23T00:42:10.482913+00:00",
   };
 
-  it("reads the item page and a spec decision", async () => {
-    vi.stubGlobal(
-      "fetch",
-      vi.fn().mockImplementation(async () => Response.json(sent)),
-    );
-    const expected = {
-      id: "item-1",
-      projectId: "p1",
-      title: "feat: import the tasks",
-      stage: "building",
-      type: "feature",
-      issue: { number: 12, url: "https://github.com/acme/app/issues/12" },
-      author: "owner",
-      specApproval: { state: "approved", by: "user", rounds: 0 },
-    };
-    await expect(api.item("p1", "item-1")).resolves.toMatchObject({ item: expected });
-    await expect(api.decideSpec("p1", "item-1", { decision: "approve" })).resolves.toMatchObject(
-      expected,
-    );
-  });
-
   it("keeps the follow-ups the server sends", async () => {
     const issue = { number: 42, url: "https://github.com/acme/app/issues/42" };
     const followUps = [{ title: "Add a test", severity: "low", issue }];
@@ -177,8 +148,71 @@ describe("a work item as the server sends it", () => {
     });
   });
 
-  it("rejects an answer without an item", async () => {
-    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(Response.json({ ok: true })));
-    await expect(api.item("p1", "item-1")).rejects.toThrow();
+  it("keeps everything of an item saved whole by an earlier server", async () => {
+    const at = "2026-11-14T08:00:00.000Z";
+    const whole = {
+      id: "item-1",
+      projectId: "p1",
+      workKey: "issue:170",
+      title: "Add CSV export",
+      summary: "Export the tasks",
+      source: "issue",
+      area: null,
+      acceptanceCriteria: ["Downloads a CSV"],
+      score: null,
+      stage: "merged",
+      issue: null,
+      pr: { number: 7, url: "https://github.com/acme/app/pull/7", state: "merged" },
+      builderSessionId: "s-1",
+      builderProvider: "claude",
+      reviewerSessionId: null,
+      reviewerProvider: null,
+      reviewerNote: null,
+      review: null,
+      checks: [{ name: "ci", state: "pass", detail: null, at }],
+      attempts: 2,
+      reason: null,
+      note: null,
+      mergeSha: "abc",
+      revertOf: null,
+      triageRequestedAt: null,
+      createdAt: at,
+      updatedAt: at,
+      mergedAt: at,
+      finishedAt: at,
+    };
+    vi.stubGlobal(
+      "fetch",
+      vi
+        .fn()
+        .mockResolvedValue(
+          Response.json({ id: "item-1", projectId: "p1", stage: "merged", item: whole }),
+        ),
+    );
+    await expect(api.item("p1", "item-1")).resolves.toMatchObject({ item: whole });
+
+    const decided = {
+      state: "approved",
+      requestedAt: at,
+      decidedAt: at,
+      by: "desktop_owner:local-human",
+      feedback: null,
+      rounds: 0,
+      sentAt: null,
+    };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(
+        Response.json({
+          id: "item-1",
+          projectId: "p1",
+          stage: "queued",
+          item: { ...whole, stage: "queued", specApproval: decided },
+        }),
+      ),
+    );
+    await expect(api.item("p1", "item-1")).resolves.toMatchObject({
+      item: { ...whole, stage: "backlog", specApproval: { ...decided, by: "user" } },
+    });
   });
 });
