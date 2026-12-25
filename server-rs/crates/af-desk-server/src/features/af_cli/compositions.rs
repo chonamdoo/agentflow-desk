@@ -1696,10 +1696,7 @@ fn parse_delete_expected_sha256(
     let body_val = if ctx.body.iter().all(u8::is_ascii_whitespace) {
         None
     } else {
-        let body = match parse_json_body_or_empty_obj(ctx.body, ctx) {
-            Ok(v) => v,
-            Err(r) => return Err(r),
-        };
+        let body = parse_json_body_or_empty_obj(ctx.body, ctx)?;
         match body.get("expectedSha256") {
             None => None,
             Some(Value::String(exp)) if !exp.trim().is_empty() => Some(exp.trim().to_string()),
@@ -1725,11 +1722,13 @@ fn parse_delete_expected_sha256(
     }
 }
 
+type TargetFile = (PathBuf, PathBuf, Option<String>);
+
 fn read_target_sha256(
     real_root: &Path,
     id: &str,
     ctx: &Batch2Context<'_>,
-) -> Result<(PathBuf, PathBuf, Option<String>), Box<Response<Full<Bytes>>>> {
+) -> Result<TargetFile, Box<Response<Full<Bytes>>>> {
     let af_dir = real_root.join(".agent-flow");
     if let Err((code, msg)) = check_dir_not_symlink(&af_dir) {
         return Err(Box::new(comp_error(
