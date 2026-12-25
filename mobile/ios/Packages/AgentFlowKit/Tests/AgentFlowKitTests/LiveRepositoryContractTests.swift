@@ -1150,6 +1150,26 @@ final class LiveRepositoryContractTests: XCTestCase {
         XCTAssertFalse(paths.contains("/api/harness-progress/qa-evidence"))
     }
 
+    func testFetchEvidenceShowsTheStateTheServerHasNow() async throws {
+        let surface = try await makeSurface()
+        for (raw, expected) in [("WORKING", CardState.working), ("needs_you", .needsYou), ("SOMETHING_NEW", .idle)] {
+            MockDeskURLProtocol.configure { request in
+                let url = try XCTUnwrap(request.url)
+                let body: String
+                switch url.path {
+                case "/api/af/state": body = #"{"projects":[{"id":"p1","runs":[{"run":"r1","card_state":"\#(raw)"}]}]}"#
+                case "/api/snapshot": body = #"{"sessions":[]}"#
+                default: body = #"{"records":[]}"#
+                }
+                return (try self.response(url), Data(body.utf8))
+            }
+            let evidence = try await surface.fetchEvidence(
+                project: "p1", run: "r1", state: .readyToMerge, title: "t", pullRequests: []
+            )
+            XCTAssertEqual(evidence.cardState, expected, raw)
+        }
+    }
+
     func testFetchProjectsDecodesRegisteredProjectsAndNonArchivedSessionsWithoutAfRuns() async throws {
         let (repo, _) = try await makeRepository()
 
