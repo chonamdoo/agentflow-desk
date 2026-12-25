@@ -48,7 +48,7 @@ export interface SessionBrowser {
   fatalError: BrowserFatalError | null;
   tabs: BrowserTab[];
   activeTab: BrowserTab | undefined;
-  /** What backs the open browser: native views in the desktop app, or the runner's Chromium. */
+  /** What backs the open browser, as the server reports it. */
   engine: BrowserEngine | null;
   /** The page's viewport, and whether it follows this panel (`mine`). Null until known. */
   viewport: AppliedViewport | null;
@@ -77,10 +77,8 @@ export function isBrowserNotOpen(error: unknown): boolean {
 /**
  * Live state of a session's browser (§12.2): one `/ws/browser` viewer socket for frames,
  * tabs and open/close state, plus the REST commands, with `409 browser_not_open` handled.
- * `native`: this panel can show native views (the desktop app, §17 Phase 2), so opens prefer
- * them and frames only come for a browser on the runner's Chromium.
  */
-export function useSessionBrowser(sessionId: string, native = false): SessionBrowser {
+export function useSessionBrowser(sessionId: string): SessionBrowser {
   const client = useClient();
   const [channel, setChannel] = useState<BrowserChannel | null>(null);
   const [connection, setConnection] = useState<BrowserConnection>("connecting");
@@ -103,10 +101,9 @@ export function useSessionBrowser(sessionId: string, native = false): SessionBro
     };
   }, []);
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: `generation` reconnects after close.
   useEffect(() => {
-    // Frame size and quality follow the panel's viewport (runner defaults).
-    const ch = client.browser.openChannel(sessionId, native ? { native } : undefined);
+    void generation;
+    const ch = client.browser.openChannel(sessionId);
     setChannel(ch);
     setOpen(null);
     setFatalError(null);
@@ -185,7 +182,7 @@ export function useSessionBrowser(sessionId: string, native = false): SessionBro
       ch.close();
       setChannel(null);
     };
-  }, [client, sessionId, generation, native]);
+  }, [client, sessionId, generation]);
 
   return useMemo(() => {
     const run = async <T>(label: string, action: () => Promise<T>): Promise<T | undefined> => {
@@ -218,7 +215,7 @@ export function useSessionBrowser(sessionId: string, native = false): SessionBro
         // Over the viewer socket, so opening and watching happen together server-side.
         if (channel) return channel.open(url);
         const res = await run("Couldn't open the browser", () =>
-          client.browser.open(sessionId, url, native || undefined),
+          client.browser.open(sessionId, url),
         );
         if (res) setTabs(res.tabs);
       },
@@ -235,7 +232,6 @@ export function useSessionBrowser(sessionId: string, native = false): SessionBro
   }, [
     client,
     sessionId,
-    native,
     channel,
     connection,
     open,

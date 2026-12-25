@@ -575,10 +575,6 @@ export function mapApiBotToRosterItem(row: BotApiSummaryRow): BotRosterItem {
   };
 }
 
-export function mapApiBotsToRosterItems(rows: readonly BotApiSummaryRow[]): BotRosterItem[] {
-  return filterActiveApiBots(rows).map(mapApiBotToRosterItem);
-}
-
 export function mergeBotDetailIntoRosterItem(
   base: BotRosterItem,
   detail: BotDetailPayload,
