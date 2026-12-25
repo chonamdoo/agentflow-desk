@@ -964,30 +964,56 @@ async fn dispatch_session_turn_action_locked(
                         req_provider,
                         req_account,
                     )?;
-            let skip_chat_account_policy = chat_account_unavailable
+            let policy_account =
+                crate::policy_shadow::precheck_account(db, req_provider, req_account);
+            let skip_chat_account_readiness = chat_account_unavailable
+                && !crate::policy_shadow::account_belongs_to_other_provider_on_db(
+                    db,
+                    req_provider,
+                    policy_account,
+                )
                 && (db.session_has_client_message(&sid_c, &body)?
                     || crate::session_runner::calls_a_bot(db, &body)?);
-            let policy_account = if skip_chat_account_policy {
-                None
+            let account_ready = if skip_chat_account_readiness {
+                true
             } else {
-                crate::policy_shadow::precheck_account(db, req_provider, req_account)
-            };
-            if let Err(reason) = crate::policy_shadow::enforce_provider_policy_for_parent(
-                crate::policy_shadow::ProviderPolicyParams {
+                crate::policy_shadow::is_requested_account_ready_on_db(
                     db,
+                    req_provider,
+                    policy_account,
+                )
+                .unwrap_or(false)
+            };
+            crate::policy_shadow::seed_provider_policy_logged(
+                db,
+                &data_dir_for_db,
+                "provider_policy",
+            );
+            let provider_contract =
+                crate::policy_shadow::provider_contract_input_for_accounts_on_db(
+                    db,
+                    req_provider,
+                    &[policy_account],
+                    cross_parent_control,
+                );
+            if let Err(reason) = crate::policy_shadow::enforce_provider_policy_with_stop(
+                crate::policy_shadow::ProviderPolicyStopParams {
+                    provider_contract,
+                    stop: af_protocol::policy::StopInput {
+                        host_mode,
+                        estop: crate::policy_shadow::read_estop_fail_closed(db),
+                        scope_paused: false,
+                        project_paused: false,
+                    },
                     data_dir: &data_dir_for_db,
-                    host_mode,
-                    scope_paused: false,
-                    project_paused: false,
                     requested_provider: req_provider,
                     requested_model: req_model,
                     requested_account: policy_account,
-                    account_ready: true,
+                    account_ready,
                     backup_accounts: Vec::new(),
                     write_targets,
                     autonomy,
                 },
-                cross_parent_control,
             ) {
                 return Err(crate::policy_shadow::stop_deny_db_error(reason));
             }
@@ -996,7 +1022,7 @@ async fn dispatch_session_turn_action_locked(
             {
                 return Err(crate::provider_update::provider_update_in_progress_db_error());
             }
-            if chat_account_unavailable && !skip_chat_account_policy {
+            if chat_account_unavailable && !skip_chat_account_readiness {
                 return Err(DbError::Conflict {
                     code: "account_unavailable",
                     message: crate::session_runner::CHAT_ACCOUNT_UNAVAILABLE.to_string(),

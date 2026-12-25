@@ -108,7 +108,7 @@ impl ProviderAdapter for AgyAdapter {
             login_command: "agy acp --login",
             login_args: &["acp", "--login"],
             login_verification: LoginVerification::DeferredToSession,
-            legacy_account_aliases: &["default:agy", "legacy:agy"],
+            legacy_account_aliases: REGISTRATION.legacy_account_aliases,
         },
         instructions: InstructionPolicy {
             channel: InstructionChannel::FirstTurnPromptWithResumeFallback,

@@ -2774,6 +2774,8 @@ async fn account_readiness_rejects_unavailable_accounts_and_db_errors() {
             format!("acc-p4-del-{pid}"),
             format!("acc-p4-off-{pid}"),
             format!("acc-p4-arch-{pid}"),
+            format!("default:{other_pid}"),
+            "legacy:deleted-1".to_string(),
         ] {
             let (st, resp) = fx
                 .req(
@@ -2853,13 +2855,68 @@ async fn account_readiness_rejects_unavailable_accounts_and_db_errors() {
         fx.invocation_lines()
     );
 
+    let first_pid = providers[0].id();
+    let stored_default_alias = format!("default:{first_pid}");
+    fx.db()
+        .create_provider_account(&json!({
+            "id": stored_default_alias,
+            "providerKind": first_pid,
+            "label": "Disabled Default Alias",
+            "authMode": "subscription_cli",
+            "enabled": false
+        }))
+        .expect("create disabled stored default alias");
+    let (st, resp) = fx
+        .req(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "provider": first_pid,
+                "accountId": stored_default_alias,
+                "text": "P4_DISABLED_ALIAS_BLOCKED",
+                "cwd": fx.repo.display().to_string()
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{resp}");
+    assert_eq!(resp["error"]["code"], "account_unavailable", "{resp}");
+
+    fx.db()
+        .with_conn(|conn| {
+            conn.execute(
+                "UPDATE provider_accounts SET enabled = 1, archived_at = '2026-01-01T00:00:00Z' WHERE id = ?1",
+                [stored_default_alias.as_str()],
+            )?;
+            Ok(())
+        })
+        .expect("archive stored default alias");
+    let (st, resp) = fx
+        .req(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "provider": first_pid,
+                "accountId": stored_default_alias,
+                "text": "P4_ARCHIVED_ALIAS_BLOCKED",
+                "cwd": fx.repo.display().to_string()
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{resp}");
+    assert_eq!(resp["error"]["code"], "account_unavailable", "{resp}");
+    assert!(
+        fx.invocation_lines().is_empty(),
+        "cli must not run on disabled or archived stored alias: {:?}",
+        fx.invocation_lines()
+    );
+
     let db = fx.db();
     db.with_conn(|conn| {
         conn.execute(
             "INSERT INTO provider_accounts \
              (id, provider_kind, label, auth_mode, enabled, profile_isolation, \
               profile_dir, created_at, updated_at, archived_at) \
-             VALUES ('acc-acme-off', 'acme-local', 'Off', 'subscription_cli', 0, 'host_default', \
+             VALUES ('acc-acme-off', 'acme-local', 'Off', 'local_none', 0, 'host_default', \
                      NULL, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', NULL)",
             [],
         )?;
@@ -2867,7 +2924,7 @@ async fn account_readiness_rejects_unavailable_accounts_and_db_errors() {
             "INSERT INTO provider_accounts \
              (id, provider_kind, label, auth_mode, enabled, profile_isolation, \
               profile_dir, created_at, updated_at, archived_at) \
-             VALUES ('acc-acme-arch', 'acme-local', 'Arch', 'subscription_cli', 1, 'host_default', \
+             VALUES ('acc-acme-arch', 'acme-local', 'Arch', 'local_none', 1, 'host_default', \
                      NULL, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
             [],
         )?;
@@ -3003,8 +3060,9 @@ async fn default_login_and_ready_accounts_start_without_blocking() {
     let providers = SupportedProvider::ALL;
     let mut expected_invocations = 0usize;
 
-    for provider in providers {
+    for (idx, provider) in providers.iter().enumerate() {
         let pid = provider.id();
+        let other_pid = providers[(idx + 1) % providers.len()].id();
         for eval_account in [Value::Null, json!(""), json!("default")] {
             let mut body = json!({
                 "provider": pid,
@@ -3021,6 +3079,48 @@ async fn default_login_and_ready_accounts_start_without_blocking() {
         }
 
         let default_alias = format!("default:{pid}");
+        let (st, eval_auto) = fx
+            .req(
+                Method::POST,
+                "/api/policy/evaluate",
+                Some(json!({
+                    "provider": pid,
+                    "surface": "automation",
+                    "accountId": default_alias
+                })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "{pid} automation alias: {eval_auto}");
+        assert_eq!(
+            eval_auto["allowed"], true,
+            "{pid} automation alias: {eval_auto}"
+        );
+
+        let foreign_alias = format!("default:{other_pid}");
+        let (st, eval_auto_foreign) = fx
+            .req(
+                Method::POST,
+                "/api/policy/evaluate",
+                Some(json!({
+                    "provider": pid,
+                    "surface": "automation",
+                    "accountId": foreign_alias
+                })),
+            )
+            .await;
+        assert_eq!(
+            st,
+            StatusCode::OK,
+            "{pid} automation foreign alias: {eval_auto_foreign}"
+        );
+        assert_eq!(
+            eval_auto_foreign["allowed"], false,
+            "{pid} automation foreign alias: {eval_auto_foreign}"
+        );
+        assert_eq!(
+            eval_auto_foreign["code"], "account_unavailable",
+            "{pid} automation foreign alias: {eval_auto_foreign}"
+        );
         for session_account in [None, Some(""), Some(default_alias.as_str())] {
             let mut body = json!({
                 "provider": pid,
@@ -3103,7 +3203,7 @@ async fn default_login_and_ready_accounts_start_without_blocking() {
             "INSERT INTO provider_accounts \
              (id, provider_kind, label, auth_mode, enabled, profile_isolation, \
               profile_dir, created_at, updated_at, archived_at) \
-             VALUES ('acc-acme-ready', 'acme-local', 'Ready', 'subscription_cli', 1, 'host_default', \
+             VALUES ('acc-acme-ready', 'acme-local', 'Ready', 'local_none', 1, 'host_default', \
                      NULL, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', NULL)",
             [],
         )?;
@@ -3123,6 +3223,189 @@ async fn default_login_and_ready_accounts_start_without_blocking() {
             "acme-local {account:?}"
         );
     }
+
+    fx.shutdown().await;
+}
+
+#[tokio::test]
+async fn unavailable_chat_account_keeps_policy_account_for_bot_and_resend() {
+    let fx = ProviderPolicyFx::start(ALL_PROVIDERS_FAKE_SCRIPT).await;
+    fx.db()
+        .ensure_initial_provider_policy_seeded(&fx.root.join("data"))
+        .expect("seed allowlist");
+
+    let (st, bot) = fx
+        .req(
+            Method::POST,
+            "/api/bots",
+            Some(json!({
+                "botId": "bot-helper",
+                "slug": "helper",
+                "displayName": "Helper",
+                "role": "assistant",
+                "agentHarness": "codex",
+                "subagentConfig": { "mode": "off" }
+            })),
+        )
+        .await;
+    assert!(st.is_success(), "{bot}");
+
+    for (id, kind) in [("acc-work", "claude"), ("acc-codex-1", "codex")] {
+        let (st, created) = fx
+            .req(
+                Method::POST,
+                "/api/provider-accounts",
+                Some(json!({
+                    "id": id,
+                    "providerKind": kind,
+                    "label": id,
+                    "authMode": "subscription_cli"
+                })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::CREATED, "{created}");
+    }
+
+    let (st, patched) = fx
+        .req(
+            Method::PATCH,
+            "/api/settings",
+            Some(json!({
+                "providers": {
+                    "allowlist": [
+                        { "provider": "claude", "model": "default", "account": "acc-work" },
+                        { "provider": "codex", "model": "default", "account": "default" },
+                        { "provider": "codex", "model": "default", "account": "acc-codex-1" }
+                    ]
+                }
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{patched}");
+
+    let (st, sess) = fx
+        .req(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "provider": "claude",
+                "accountId": "acc-work",
+                "cwd": fx.repo.display().to_string()
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{sess}");
+    let sid = sess["sessionId"].as_str().expect("sid").to_string();
+    let msg_path = format!("/api/sessions/{sid}/messages");
+
+    let first_msg = json!({ "text": "first turn", "clientMessageId": "msg-keep-1" });
+    let (st, sent) = fx
+        .req(Method::POST, &msg_path, Some(first_msg.clone()))
+        .await;
+    assert_eq!(st, StatusCode::OK, "{sent}");
+    let settled = fx.wait_session_terminal(&sid).await;
+    assert_eq!(settled["turns"][0]["status"], "completed", "{settled}");
+    let first_turn_id = settled["turns"][0]["id"]
+        .as_str()
+        .expect("turn id")
+        .to_string();
+
+    let (st, disabled) = fx
+        .req(
+            Method::PATCH,
+            "/api/provider-accounts/acc-work",
+            Some(json!({ "enabled": false })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{disabled}");
+
+    let (st, blocked) = fx
+        .req(
+            Method::POST,
+            &msg_path,
+            Some(json!({ "text": "next turn" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{blocked}");
+    assert_eq!(blocked["error"]["code"], "account_unavailable", "{blocked}");
+
+    let (st, dup) = fx
+        .req(Method::POST, &msg_path, Some(first_msg.clone()))
+        .await;
+    assert_eq!(st, StatusCode::OK, "{dup}");
+    assert_eq!(dup["duplicate"], true, "{dup}");
+    assert_eq!(dup["turnId"], first_turn_id, "{dup}");
+
+    let (st, bot_call) = fx
+        .req(
+            Method::POST,
+            &msg_path,
+            Some(json!({ "text": "@helper check this" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{bot_call}");
+    let deadline = Instant::now() + POLL_TIMEOUT;
+    let bot_settled = loop {
+        let (st, detail) = fx
+            .req(Method::GET, &format!("/api/sessions/{sid}"), None)
+            .await;
+        if st == StatusCode::OK
+            && let Some(turns) = detail.get("turns").and_then(Value::as_array)
+            && turns.len() >= 2
+            && matches!(
+                turns[1]["status"].as_str(),
+                Some("completed" | "failed" | "interrupted")
+            )
+        {
+            break detail;
+        }
+        assert!(Instant::now() < deadline, "bot mention turn did not settle");
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    };
+    assert_eq!(
+        bot_settled["turns"][1]["status"], "completed",
+        "{bot_settled}"
+    );
+
+    let (st, deleted) = fx
+        .req(Method::DELETE, "/api/provider-accounts/acc-work", None)
+        .await;
+    assert_eq!(st, StatusCode::OK, "{deleted}");
+    let (st, dup_after_delete) = fx
+        .req(Method::POST, &msg_path, Some(first_msg.clone()))
+        .await;
+    assert_eq!(st, StatusCode::OK, "{dup_after_delete}");
+    assert_eq!(dup_after_delete["duplicate"], true, "{dup_after_delete}");
+
+    fx.db()
+        .with_conn(|conn| {
+            conn.execute(
+                "UPDATE sessions SET account_id = 'acc-codex-1' WHERE id = ?1",
+                [sid.as_str()],
+            )?;
+            Ok(())
+        })
+        .expect("set cross-provider account");
+
+    let (st, foreign_dup) = fx.req(Method::POST, &msg_path, Some(first_msg)).await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{foreign_dup}");
+    assert_eq!(
+        foreign_dup["error"]["code"], "credential_forwarding_forbidden",
+        "{foreign_dup}"
+    );
+
+    let (st, foreign_bot) = fx
+        .req(
+            Method::POST,
+            &msg_path,
+            Some(json!({ "text": "@helper check this" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{foreign_bot}");
+    assert_eq!(
+        foreign_bot["error"]["code"], "credential_forwarding_forbidden",
+        "{foreign_bot}"
+    );
 
     fx.shutdown().await;
 }

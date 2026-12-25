@@ -2803,9 +2803,21 @@ pub fn resolve_session_body_from_settings(
     Ok(out)
 }
 
-fn is_host_default_account_alias(req_id: &str) -> bool {
-    let lower = req_id.trim().to_ascii_lowercase();
-    lower == "default" || lower.starts_with("default:") || lower.starts_with("legacy:")
+fn is_host_default_account_alias(req_id: &str, norm_provider: &str) -> bool {
+    let trimmed = req_id.trim();
+    if trimmed.eq_ignore_ascii_case("default") {
+        return true;
+    }
+    let provider_lc = norm_provider.to_ascii_lowercase();
+    if provider_lc.is_empty() || is_direct_api_runtime_id(&provider_lc) {
+        return false;
+    }
+    trimmed.strip_prefix("default:") == Some(provider_lc.as_str())
+        || ProviderId::resolve(&provider_lc).is_some_and(|provider| {
+            provider
+                .registration()
+                .matches_legacy_account_alias(trimmed)
+        })
 }
 
 fn resolve_session_account_id(
@@ -2820,8 +2832,9 @@ fn resolve_session_account_id(
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty());
+    let requested = explicit.or(default_account_id);
     let Ok(accounts) = db.list_provider_accounts() else {
-        return explicit.map(ToString::to_string);
+        return requested.map(ToString::to_string);
     };
     let matching_enabled: Vec<&Value> = accounts
         .iter()
@@ -2837,44 +2850,18 @@ fn resolve_session_account_id(
         .first()
         .and_then(|acc| acc.get("id").and_then(Value::as_str))
         .map(ToString::to_string);
-    if let Some(req_id) = explicit {
-        let owner_kind = match accounts
-            .iter()
-            .find(|acc| acc.get("id").and_then(Value::as_str) == Some(req_id))
-        {
-            Some(acc) => Some(
-                acc.get("providerKind")
-                    .and_then(Value::as_str)
-                    .map(ToString::to_string),
-            ),
-            None => match db.get_provider_account(req_id) {
-                Ok(acc) => Some(
-                    acc.get("providerKind")
-                        .and_then(Value::as_str)
-                        .map(ToString::to_string),
-                ),
-                Err(crate::DbError::NotFound { .. }) => None,
-                Err(_) => Some(None),
-            },
-        };
-        if let Some(kind) = owner_kind
-            && kind
-                .as_deref()
-                .map(str::trim)
-                .filter(|pk| !pk.is_empty())
-                .is_none_or(|pk| !normalize_provider_id(pk).eq_ignore_ascii_case(norm_provider))
-        {
-            return Some(req_id.to_string());
-        }
-    }
-    let requested = explicit.or(default_account_id);
     match requested {
         Some(req_id) => {
-            if is_host_default_account_alias(req_id)
-                && !matching_enabled
+            let is_alias = is_host_default_account_alias(req_id, norm_provider);
+            let has_stored_row = is_alias
+                && (accounts
                     .iter()
                     .any(|acc| acc.get("id").and_then(Value::as_str) == Some(req_id))
-            {
+                    || !matches!(
+                        db.get_provider_account(req_id),
+                        Err(crate::DbError::NotFound { .. })
+                    ));
+            if is_alias && !has_stored_row {
                 highest_priority
             } else {
                 Some(req_id.to_string())
@@ -3537,6 +3524,136 @@ mod tests {
         )
         .expect("case-variant same provider account is kept");
         assert_eq!(upper_same["accountId"], "claude-acc-upper");
+
+        let own_legacy_agy = resolve_session_body_with_enabled_provider(
+            &db,
+            &dir,
+            "agent",
+            None,
+            None,
+            &json!({ "provider": "agy", "accountId": "legacy:agy" }),
+        )
+        .expect("own agy legacy alias falls back to highest priority");
+        assert_eq!(own_legacy_agy["accountId"], "agy-acc-high");
+
+        for foreign_or_unknown in ["default:codex", "legacy:agy", "legacy:deleted-1"] {
+            let kept = resolve_session_body_with_enabled_provider(
+                &db,
+                &dir,
+                "agent",
+                None,
+                None,
+                &json!({ "provider": "claude", "accountId": foreign_or_unknown }),
+            )
+            .expect("foreign or unknown alias must stay explicit");
+            assert_eq!(kept["accountId"], foreign_or_unknown);
+        }
+
+        db.create_provider_account(&json!({
+            "id": "default:claude",
+            "providerKind": "claude",
+            "label": "Disabled Default Alias",
+            "enabled": false
+        }))
+        .expect("create disabled default alias row");
+        let disabled_alias_row = resolve_session_body_with_enabled_provider(
+            &db,
+            &dir,
+            "agent",
+            None,
+            None,
+            &json!({ "provider": "claude", "accountId": "default:claude" }),
+        )
+        .expect("disabled stored alias row must not be replaced");
+        assert_eq!(disabled_alias_row["accountId"], "default:claude");
+
+        db.create_provider_account(&json!({
+            "id": "default:codex",
+            "providerKind": "codex",
+            "label": "Archived Default Alias",
+            "enabled": true
+        }))
+        .expect("create archived default alias row");
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE provider_accounts SET archived_at = '2026-01-01T00:00:00Z' WHERE id = ?1",
+                ["default:codex"],
+            )?;
+            Ok(())
+        })
+        .expect("archive default:codex row");
+        let archived_alias_row = resolve_session_body_with_enabled_provider(
+            &db,
+            &dir,
+            "agent",
+            None,
+            None,
+            &json!({ "provider": "codex", "accountId": "default:codex" }),
+        )
+        .expect("archived stored alias row must not be replaced");
+        assert_eq!(archived_alias_row["accountId"], "default:codex");
+
+        assert_eq!(
+            resolve_session_account_id(
+                &db,
+                "acme-local",
+                &json!({ "accountId": "default:acme-local" }),
+                None,
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_session_account_id(
+                &db,
+                "acme-local",
+                &json!({ "accountId": "default:codex" }),
+                None,
+            )
+            .as_deref(),
+            Some("default:codex")
+        );
+        assert_eq!(
+            resolve_session_account_id(
+                &db,
+                "acme-local",
+                &json!({ "accountId": "legacy:acme-local" }),
+                None,
+            )
+            .as_deref(),
+            Some("legacy:acme-local")
+        );
+
+        let err_dir = temp_dir("db-err-default-account");
+        let err_db = DeskDb::open(&err_dir.join("agentflow.db"), Some(&migrations_dir()))
+            .expect("open err db");
+        err_db
+            .with_conn(|conn| {
+                conn.execute_batch("DROP TABLE provider_accounts;")?;
+                Ok(())
+            })
+            .expect("drop provider_accounts");
+        let settings_with_role_default = json!({
+            "providers": {
+                "roles": {
+                    "agent": {
+                        "provider": "claude",
+                        "accountId": "acc-role-default"
+                    }
+                }
+            }
+        });
+        let db_err_resolved = resolve_session_body_from_settings(
+            &err_db,
+            &settings_with_role_default,
+            &[],
+            "agent",
+            None,
+            None,
+            &json!({ "provider": "claude" }),
+        )
+        .expect("resolve with db error keeps configured default account");
+        assert_eq!(db_err_resolved["accountId"], "acc-role-default");
+        let _ = fs::remove_dir_all(&err_dir);
 
         let _ = fs::remove_dir_all(&dir);
     }

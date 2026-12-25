@@ -3424,19 +3424,24 @@ pub(crate) fn chat_account_is_unavailable(
     provider: &str,
     chosen_account: Option<&str>,
 ) -> Result<bool, DbError> {
-    let Ok(provider) = SupportedProvider::from_id(provider) else {
+    let norm_provider = af_protocol::policy::normalize_provider_key(provider);
+    if norm_provider.is_empty() {
         return Ok(false);
-    };
+    }
     let used = match chosen_account.map(str::trim).filter(|id| !id.is_empty()) {
         Some(id) => Some(id.to_string()),
         None => db
-            .session_login_in_use(session_id, provider.id())?
+            .session_login_in_use(session_id, &norm_provider)?
             .flatten(),
     };
-    let Some(used) = used.filter(|id| !names_host_login(provider, id)) else {
+    let Some(used) = used else {
         return Ok(false);
     };
-    Ok(usable_account(&db.list_provider_accounts()?, provider, &used).is_none())
+    Ok(!crate::policy_shadow::is_requested_account_ready_on_db(
+        db,
+        &norm_provider,
+        Some(&used),
+    )?)
 }
 
 #[cfg(test)]
@@ -16544,6 +16549,92 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                 expected
             );
         }
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chat_account_unavailable_applies_to_unseen_local_provider() {
+        let dir =
+            std::env::temp_dir().join(format!("af-chat-unseen-local-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("mkdir temp");
+        let migrations = af_desk_db::test_support::migrations_dir();
+        let db = af_desk_db::DeskDb::open(&dir.join("agentflow.db"), Some(&migrations))
+            .expect("open db");
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO provider_accounts \
+                 (id, provider_kind, label, auth_mode, enabled, profile_isolation, \
+                  profile_dir, created_at, updated_at, archived_at) \
+                 VALUES ('acc-acme-ready', 'acme-local', 'Ready', 'local_none', 1, 'host_default', \
+                         NULL, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', NULL)",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO provider_accounts \
+                 (id, provider_kind, label, auth_mode, enabled, profile_isolation, \
+                  profile_dir, created_at, updated_at, archived_at) \
+                 VALUES ('acc-acme-off', 'acme-local', 'Off', 'local_none', 0, 'host_default', \
+                         NULL, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', NULL)",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO provider_accounts \
+                 (id, provider_kind, label, auth_mode, enabled, profile_isolation, \
+                  profile_dir, created_at, updated_at, archived_at) \
+                 VALUES ('acc-acme-arch', 'acme-local', 'Arch', 'local_none', 1, 'host_default', \
+                         NULL, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                [],
+            )?;
+            Ok(())
+        })
+        .expect("seed unseen local accounts");
+
+        assert!(
+            !super::chat_account_is_unavailable(&db, "sid-acme", "acme-local", None)
+                .expect("default host login")
+        );
+        assert!(
+            !super::chat_account_is_unavailable(
+                &db,
+                "sid-acme",
+                "acme-local",
+                Some("default:acme-local"),
+            )
+            .expect("own default alias")
+        );
+        assert!(
+            !super::chat_account_is_unavailable(
+                &db,
+                "sid-acme",
+                "acme-local",
+                Some("acc-acme-ready"),
+            )
+            .expect("ready local_none account")
+        );
+        for unavailable in [
+            "acc-acme-off",
+            "acc-acme-arch",
+            "acc-acme-deleted",
+            "default:codex",
+        ] {
+            assert!(
+                super::chat_account_is_unavailable(
+                    &db,
+                    "sid-acme",
+                    "acme-local",
+                    Some(unavailable),
+                )
+                .expect("unavailable account"),
+                "expected unavailable for {unavailable}"
+            );
+        }
+        db.set_session_login_in_use("sid-acme", "acme-local", Some("acc-acme-off"))
+            .expect("record login in use");
+        assert!(
+            super::chat_account_is_unavailable(&db, "sid-acme", "acme-local", None)
+                .expect("unavailable from login in use")
+        );
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }

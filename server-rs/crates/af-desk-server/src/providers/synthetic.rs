@@ -54,7 +54,7 @@ impl ProviderAdapter for SyntheticAdapter {
             login_command: "synthetic-cli login",
             login_args: &["login"],
             login_verification: LoginVerification::DeferredToSession,
-            legacy_account_aliases: &[],
+            legacy_account_aliases: REGISTRATION.legacy_account_aliases,
         },
         instructions: InstructionPolicy {
             channel: InstructionChannel::FirstTurnPrompt,
@@ -246,7 +246,7 @@ impl ProviderAdapter for SyntheticLocalAdapter {
             login_command: "",
             login_args: &[],
             login_verification: LoginVerification::NotRequired,
-            legacy_account_aliases: &[],
+            legacy_account_aliases: LOCAL_REGISTRATION.legacy_account_aliases,
         },
         limit_scope: LOCAL_REGISTRATION.limit_scope,
         config_root: None,

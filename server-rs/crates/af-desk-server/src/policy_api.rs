@@ -262,11 +262,17 @@ impl Context<'_> {
             ..self.stop
         };
         let model_target = runtime.model_target(&self.read_only_support);
+        let requested_account = match runtime {
+            Runtime::Installed(_) => {
+                policy_shadow::precheck_account(self.db, runtime.id(), body["accountId"].as_str())
+            }
+            Runtime::DirectApi(_) => body["accountId"].as_str(),
+        };
         let account_ready = match runtime {
             Runtime::Installed(_) => policy_shadow::is_requested_account_ready_on_db(
                 self.db,
                 runtime.id(),
-                body["accountId"].as_str(),
+                requested_account,
             )?,
             Runtime::DirectApi(_) => self.direct_api.account_ready,
         };
@@ -279,7 +285,7 @@ impl Context<'_> {
                 data_dir: self.data_dir,
                 requested_provider: runtime.id(),
                 requested_model: body["model"].as_str(),
-                requested_account: body["accountId"].as_str(),
+                requested_account,
                 account_ready,
                 backup_accounts: Vec::new(),
                 write_targets,

@@ -2574,6 +2574,21 @@ pub fn provider_contract_input_on_db(
     provider_contract_input_for_accounts_on_db(db, requested_provider, &[requested_account], false)
 }
 
+pub(crate) fn account_belongs_to_other_provider_on_db(
+    db: &DeskDb,
+    requested_provider: &str,
+    requested_account: Option<&str>,
+) -> bool {
+    let norm_provider = normalize_provider_key(requested_provider);
+    match account_provider_kind_on_db(db, requested_account) {
+        AccountKindOnDb::Absent => false,
+        AccountKindOnDb::Unreadable => true,
+        AccountKindOnDb::Known(kind) => {
+            norm_provider.is_empty() || normalize_provider_key(&kind) != norm_provider
+        }
+    }
+}
+
 pub fn is_requested_account_ready_on_db(
     db: &DeskDb,
     requested_provider: &str,
@@ -3174,6 +3189,59 @@ mod tests {
         assert!(!super::claimed_parent_differs(Some("p1"), Some(" p1 ")));
         assert!(super::claimed_parent_differs(Some("p2"), Some("p1")));
         assert!(super::claimed_parent_differs(Some("p2"), None));
+    }
+
+    #[test]
+    fn account_belongs_to_other_provider_checks_registered_and_unseen_providers() {
+        let dir = tempfile_dir::TempDir::new("other-provider-check");
+        let migrations = af_desk_db::test_support::migrations_dir();
+        let db = DeskDb::open(&dir.path.join("agentflow.db"), Some(&migrations)).expect("open db");
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO provider_accounts \
+                 (id, provider_kind, label, auth_mode, enabled, profile_isolation, \
+                  profile_dir, created_at, updated_at, archived_at) \
+                 VALUES ('acc-codex', 'codex', 'Codex', 'subscription_cli', 1, 'host_default', \
+                         NULL, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', NULL)",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO provider_accounts \
+                 (id, provider_kind, label, auth_mode, enabled, profile_isolation, \
+                  profile_dir, created_at, updated_at, archived_at) \
+                 VALUES ('acc-acme-off', 'acme-local', 'Acme', 'local_none', 0, 'host_default', \
+                         NULL, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', NULL)",
+                [],
+            )?;
+            Ok(())
+        })
+        .expect("seed accounts");
+
+        assert!(super::account_belongs_to_other_provider_on_db(
+            &db,
+            "claude",
+            Some("acc-codex")
+        ));
+        assert!(super::account_belongs_to_other_provider_on_db(
+            &db,
+            "acme-local",
+            Some("acc-codex")
+        ));
+        assert!(!super::account_belongs_to_other_provider_on_db(
+            &db,
+            "acme-local",
+            Some("acc-acme-off")
+        ));
+        assert!(!super::account_belongs_to_other_provider_on_db(
+            &db,
+            "acme-local",
+            Some("acc-deleted")
+        ));
+        assert!(!super::account_belongs_to_other_provider_on_db(
+            &db,
+            "claude",
+            Some("default")
+        ));
     }
 
     #[test]
