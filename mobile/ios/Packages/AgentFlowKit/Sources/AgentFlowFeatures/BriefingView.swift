@@ -47,6 +47,10 @@ public struct BriefingView: View {
         case openConnections
     }
 
+    private struct PendingProjectSwitch {
+        let project: ProjectSummary?
+    }
+
     @FocusState private var composerFocused: Bool
     @AccessibilityFocusState private var targetButtonFocused: Bool
     @State private var quickAccessPresented = false
@@ -54,6 +58,7 @@ public struct BriefingView: View {
     @State private var pendingDeviceUpdateAction: PendingDeviceUpdateAction?
     @State private var choosingTarget = false
     @State private var choosingFromTitle = false
+    @State private var pendingProjectSwitch: PendingProjectSwitch?
     @State private var browsingMaterials = false
     @State private var focusComposerAfterDraftSheetDismiss = false
     @State private var searching = false
@@ -185,6 +190,7 @@ public struct BriefingView: View {
                 onTapPill: { handlePillAction(topPill.action) },
                 onChooseProject: isConnected && projects != nil ? {
                     composerFocused = false
+                    pendingProjectSwitch = nil
                     choosingFromTitle = true
                     choosingTarget = true
                 } : nil,
@@ -236,10 +242,7 @@ public struct BriefingView: View {
                 if isConnected, let projects {
                     Color.clear
                         .frame(width: .zero, height: .zero)
-                        .sheet(isPresented: $choosingTarget, onDismiss: {
-                            choosingFromTitle = false
-                            targetButtonFocused = true
-                        }) {
+                        .sheet(isPresented: $choosingTarget, onDismiss: executePendingProjectSwitch) {
                             ProjectChooser(
                                 store: projects,
                                 connection: connection,
@@ -397,6 +400,8 @@ public struct BriefingView: View {
             deviceUpdateMenuPresented = false
             pendingDeviceUpdateAction = nil
             choosingTarget = false
+            choosingFromTitle = false
+            pendingProjectSwitch = nil
             browsingMaterials = false
             focusComposerAfterDraftSheetDismiss = false
             searching = false
@@ -709,11 +714,27 @@ public struct BriefingView: View {
     }
 
     private func chooseProject(_ project: ProjectSummary?) {
-        if choosingFromTitle, let onSwitchProject {
-            onSwitchProject(project)
+        if choosingFromTitle, onSwitchProject != nil {
+            pendingProjectSwitch = PendingProjectSwitch(project: project)
         } else {
             target(project)
         }
+    }
+
+    private func executePendingProjectSwitch() {
+        choosingFromTitle = false
+        guard let pending = pendingProjectSwitch else {
+            targetButtonFocused = true
+            return
+        }
+        pendingProjectSwitch = nil
+        guard connection.state.activeProfile != nil,
+              !ChatStart.waitsForSend(pending.project, orchestrator.state) else { return }
+        if let project = pending.project,
+           projects?.state.projects.contains(where: { $0.id == project.id }) != true {
+            return
+        }
+        onSwitchProject?(pending.project)
     }
 
     private func target(_ project: ProjectSummary?) {
