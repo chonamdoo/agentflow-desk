@@ -50,7 +50,7 @@
 ## 제품과 다른 점
 
 - 시안의 값은 [ui.css](ui.css)에 있습니다. 앱을 바꿀 때는 [design/tokens](../../../design/tokens)를 먼저 바꾸고 앱은 토큰만 씁니다([ADR-0008](../../adr/0008-design-system-ssot-and-shared-components.md)).
-- 계약이 아직 없는 것: AI가 만든 결과물을 대화에 묶기, 사람이 확인한 QA 결과 저장, A2UI를 자유롭게 짜 맞추기, 끊은 휴대폰이 보낸 말을 멈춰 두기([#3192](https://github.com/chonamdoo/agentflow-desk/issues/3192)). 계약 문장을 먼저 정합니다.
+- 계약 문장은 정했고 아직 만들지 않은 것: 끊은 휴대폰이 보낸 말 멈춰 두기([#3192](https://github.com/chonamdoo/agentflow-desk/issues/3192)), 직접 확인한 결과 저장([#3223](https://github.com/chonamdoo/agentflow-desk/issues/3223)), AI가 만든 결과물을 대화에 묶기([#3224](https://github.com/chonamdoo/agentflow-desk/issues/3224)), 서버가 꺼진 뒤 남은 AI 확인하기([#3258](https://github.com/chonamdoo/agentflow-desk/issues/3258)), 지난 시도 보기([#3289](https://github.com/chonamdoo/agentflow-desk/issues/3289)), AI 카드(A2UI)를 자유롭게 짜 맞추기([#3226](https://github.com/chonamdoo/agentflow-desk/issues/3226)). 서버가 들어간 뒤에 앱을 만듭니다.
 - 사람이 써 보는 테스트는 하지 않았습니다.
 
 ## 검사
