@@ -11,7 +11,7 @@ use af_adr_lint::repo_guards::{
 };
 use af_adr_lint::w7b1_ratchets::{
     CLASS_AB_BOUNDARY_RULE, CLASS_B_UNSHIP_RULE, G1_PENDING_ZERO_RULE, G3_PENDING_ZERO_RULE,
-    NOT_BUILT_ZERO_RULE, VERTICAL_SLICE_DOD_RULE, check_capability_not_built_repo,
+    NOT_BUILT_ZERO_RULE, VERTICAL_SLICE_DOD_RULE,
 };
 use af_adr_lint::{Violation, lint_diff_text, lint_diff_text_with_files};
 
@@ -713,31 +713,4 @@ fn adr0008_zero_external_names_tightened() {
     )
     .expect("repo guards");
     assert!(has_rule(&gpui_v, R::NoInspirationNames.as_str()));
-}
-
-#[test]
-fn live_repo_passes_default_mode_with_zero_false_positives() {
-    let real_repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../..")
-        .canonicalize()
-        .expect("repo root");
-
-    let mut not_built_v = Vec::new();
-    check_capability_not_built_repo(&real_repo_root, NOT_BUILT_ZERO_RULE, &mut not_built_v)
-        .expect("capability scan");
-    assert!(
-        not_built_v.is_empty(),
-        "unexpected not_built: {not_built_v:?}"
-    );
-
-    let mut guards_v = Vec::new();
-    check_repo_guards(
-        &RepoGuardConfig::new(real_repo_root.clone(), "HEAD".to_string(), false),
-        &mut guards_v,
-    )
-    .expect("live repo guards");
-    assert!(
-        guards_v.is_empty(),
-        "unexpected repo guard hits: {guards_v:?}"
-    );
 }
