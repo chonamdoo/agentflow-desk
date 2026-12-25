@@ -236,8 +236,8 @@ export function NewSessionStarters({
   const starterIssuesQuery = useQuery({
     queryKey: starterIssuesKey,
     enabled: () => shouldQueryStarterIssues && hasDraftAccessNow(),
-    staleTime: (query) => (query.state.data === null ? 0 : 30_000),
-    gcTime: 60_000,
+    staleTime: 0,
+    gcTime: 0,
     retry: false,
     networkMode: "always",
     queryFn: async () => {

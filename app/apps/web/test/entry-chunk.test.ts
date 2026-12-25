@@ -34,7 +34,8 @@ const HEAVY: { name: string; matches: (dep: string) => boolean }[] = [
   },
   {
     name: "the Factory guide and its text",
-    matches: (d) => d === "src/components/factory/factory-guide.tsx",
+    matches: (d) =>
+      d === "src/components/factory/factory-guide.tsx" || d === "src/lib/factory-guide.ts",
   },
   { name: "the 3D factory floor (three)", matches: (d) => isPackage(d, "three") },
 ];

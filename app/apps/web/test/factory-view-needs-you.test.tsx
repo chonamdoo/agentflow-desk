@@ -13,7 +13,7 @@ import { PipelineBoard } from "@/components/factory-view/pipeline-board";
 import { repairBay } from "@/components/factory-view/scene/repair-bay";
 import { viewPipeline } from "@/components/factory-view/stages";
 import { createMockClient } from "@/lib/api/mock";
-import { GUIDE_ANCHOR } from "@/lib/factory-guide";
+import { GUIDE_ANCHOR } from "@/lib/factory-guide-anchors";
 import { useFactoryGuideStore } from "@/stores/factory-guide";
 import { renderWithClient } from "./utils";
 

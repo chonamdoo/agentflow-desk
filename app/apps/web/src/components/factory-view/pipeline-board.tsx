@@ -4,7 +4,7 @@ import { ChevronDown, ChevronRight, UserRound } from "lucide-react";
 import { type CSSProperties, type ReactNode, useEffect, useId, useRef, useState } from "react";
 import { InfoHint } from "@/components/common/info-hint";
 import { FactoryGuideLink } from "@/components/factory/factory-guide-triggers";
-import { GUIDE_ANCHOR } from "@/lib/factory-guide";
+import { GUIDE_ANCHOR } from "@/lib/factory-guide-anchors";
 import { cn } from "@/lib/utils";
 import { useWide } from "./hooks";
 import { NeedsYouCard } from "./need-actions";
