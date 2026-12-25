@@ -3,6 +3,7 @@ import { AlertTriangle, Copy, Terminal, X } from "lucide-react";
 import { useEffect, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { copyWithFeedback } from "@/lib/copy";
+import { useI18n } from "@/lib/i18n";
 import { platform } from "@/lib/platform";
 import { cn } from "@/lib/utils";
 
@@ -27,6 +28,7 @@ function writeDismissedPathHint(pathExportLine: string): void {
 }
 
 export function FirstRunAfBanner({ className }: { className?: string }) {
+  const { t } = useI18n();
   const [notice, setNotice] = useState<DesktopFirstRunAfNotice | null>(null);
   const [sessionDismissed, setSessionDismissed] = useState(false);
   const [dismissedPathHint, setDismissedPathHint] = useState<string | null>(() =>
@@ -102,7 +104,7 @@ export function FirstRunAfBanner({ className }: { className?: string }) {
                     }
                   >
                     <Copy className="size-3" />
-                    Copy
+                    {t("setup.copy")}
                   </Button>
                 </div>
               )}

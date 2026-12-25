@@ -338,4 +338,8 @@ export const enShell = {
   "workItems.error.duplicate": "Duplicate to-do request was rejected. ({code})",
   "workItems.error.conflictOther":
     "Can't apply this change right now. Loaded the latest list. ({code})",
+  "common.close": "Close",
+  "common.delete": "Delete",
+  "common.edit": "Edit",
+  "common.save": "Save",
 } as const;

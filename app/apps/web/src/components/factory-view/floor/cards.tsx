@@ -3,6 +3,7 @@ import { Link } from "@tanstack/react-router";
 import type { CSSProperties, ReactNode } from "react";
 import { useRetryItem } from "@/components/factory/use-retry-item";
 import { Button } from "@/components/ui/button";
+import { useI18n } from "@/lib/i18n";
 import { platform } from "@/lib/platform";
 import { cn } from "@/lib/utils";
 import type { AgentCardModel } from "../scene/agent-card";
@@ -153,6 +154,7 @@ export function AgentCardView({
 }
 
 function RetryAction({ projectId, item }: { projectId: string; item: FactoryWorkItem }) {
+  const { t } = useI18n();
   const retry = useRetryItem(projectId, item.id);
   return (
     <Button
@@ -161,7 +163,7 @@ function RetryAction({ projectId, item }: { projectId: string; item: FactoryWork
       onClick={() => retry.mutate()}
       aria-label={`Retry ${cardNumber(item)}`}
     >
-      Retry
+      {t("update.retry")}
     </Button>
   );
 }

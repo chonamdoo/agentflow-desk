@@ -13,7 +13,7 @@ import {
   summaryLabel,
   summaryState,
 } from "@/lib/github-checks";
-import { useI18n } from "@/lib/i18n";
+import { type MessageKey, useI18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import { CheckGlyph, checkToneClass } from "./check-glyph";
 
@@ -99,15 +99,17 @@ export function CheckLabel({ status, conclusion }: { status: string; conclusion:
   );
 }
 
-const decisionText: Record<ReviewDecision, string> = {
-  none: "",
-  review_required: "Review required",
-  approved: "Approved",
-  changes_requested: "Changes requested",
+const decisionKey: Record<ReviewDecision, MessageKey | null> = {
+  none: null,
+  review_required: "github.review.required",
+  approved: "github.review.approved",
+  changes_requested: "github.review.changesRequested",
 };
 
 export function ReviewDecisionBadge({ decision }: { decision: ReviewDecision }) {
-  if (decision === "none") return null;
+  const { t } = useI18n();
+  const key = decisionKey[decision];
+  if (!key) return null;
   return (
     <span
       className={cn(
@@ -117,7 +119,7 @@ export function ReviewDecisionBadge({ decision }: { decision: ReviewDecision }) 
         decision === "review_required" && "border-border text-muted-foreground",
       )}
     >
-      {decisionText[decision]}
+      {t(key)}
     </span>
   );
 }
@@ -131,10 +133,18 @@ const stateTone: Record<GitHubPrRef["state"], string> = {
     "border-[color-mix(in_oklch,var(--refusal)_34%,transparent)] bg-[color-mix(in_oklch,var(--refusal)_12%,transparent)] text-[var(--refusal)]",
 };
 
+const stateKey: Record<GitHubPrRef["state"], MessageKey> = {
+  draft: "github.prState.draft",
+  open: "github.prState.open",
+  merged: "github.prState.merged",
+  closed: "github.prState.closed",
+};
+
 export function PrStateBadge({ state }: { state: GitHubPrRef["state"] }) {
+  const { t } = useI18n();
   return (
     <span className={cn("rounded-full border px-2 py-px text-3xs capitalize", stateTone[state])}>
-      {state}
+      {t(stateKey[state])}
     </span>
   );
 }
@@ -154,10 +164,11 @@ export function GithubUnavailable({
   className?: string;
   action?: ReactNode;
 }) {
-  const title = localOnly ? "Local-only project" : "GitHub is not connected";
+  const { t } = useI18n();
+  const title = t(localOnly ? "github.localOnlyTitle" : "github.notConnectedTitle");
   const body = localOnly
-    ? "This project has no GitHub remote. Sessions, worktrees, diffs and automations work; issues, pull requests and evidence need a GitHub repository."
-    : (connection?.message ?? "Run `gh auth login` in a terminal, then refresh.");
+    ? t("github.localOnlyBody")
+    : (connection?.message ?? t("github.notConnectedBody"));
   return (
     <div
       className={cn(

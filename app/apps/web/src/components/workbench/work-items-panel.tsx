@@ -15,7 +15,7 @@ import { isTodoListActive, TodoRow } from "@/components/thread/cards/simple-card
 import { Button, Card, Chip, type DsStatusTone, Input } from "@/components/ui/design-system";
 import { useClient } from "@/lib/api";
 import { ago } from "@/lib/format";
-import { useI18n } from "@/lib/i18n";
+import { t as translateCurrent, useI18n } from "@/lib/i18n";
 import { isClientDisconnected, offlineActionErrorMessage } from "@/lib/offline-guard";
 import { useProjectArchived, useSession } from "@/lib/queries";
 import type { TranscriptState } from "@/lib/transcript/reducer";
@@ -71,7 +71,7 @@ function statusTone(status: SessionWorkItemStatus): DsStatusTone {
 function statusLabel(status: SessionWorkItemStatus, isKo: boolean): string {
   switch (status) {
     case "open":
-      return isKo ? "열림" : "Open";
+      return translateCurrent("status.issue.open");
     case "in_progress":
       return isKo ? "진행 중" : "In progress";
     case "blocked":
@@ -514,7 +514,7 @@ export function WorkItemsPanel({ sessionId }: { sessionId: string }) {
 
               {listQuery.isLoading ? (
                 <div className="py-[var(--s4u)] text-center text-xs text-[var(--fg3,var(--muted-foreground))]">
-                  {isKo ? "할 일을 불러오는 중이에요..." : "Loading to-dos..."}
+                  {t("workItems.loadingItems")}
                 </div>
               ) : listQuery.error ? (
                 <div className="wrap-anywhere py-[var(--s4u)] text-center text-xs text-destructive">
@@ -588,7 +588,7 @@ export function WorkItemsPanel({ sessionId }: { sessionId: string }) {
           <div data-testid="work-items-history-list" className="space-y-[var(--s2u)]">
             {historyQuery.isLoading ? (
               <div className="py-[var(--s4u)] text-center text-xs text-[var(--fg3,var(--muted-foreground))]">
-                {isKo ? "이력을 불러오는 중..." : "Loading history..."}
+                {t("workItems.loadingHistory")}
               </div>
             ) : historyQuery.error ? (
               <div className="wrap-anywhere py-[var(--s4u)] text-center text-xs text-destructive">

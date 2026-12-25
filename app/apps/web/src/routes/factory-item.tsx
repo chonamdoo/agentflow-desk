@@ -37,6 +37,7 @@ import { ItemStageDurationsSection } from "@/components/factory/stage-durations"
 import { Skeleton } from "@/components/ui/skeleton";
 import { useFactoryItem } from "@/lib/factory";
 import { ago } from "@/lib/format";
+import { useI18n } from "@/lib/i18n";
 import { platform } from "@/lib/platform";
 import { useProject } from "@/lib/queries";
 import { PageHeader } from "./page-header";
@@ -123,6 +124,7 @@ function Verdict({ review, item }: { review: ReviewVerdict; item: FactoryItem })
 }
 
 export function FactoryItemPage({ projectId, itemId }: { projectId: string; itemId: string }) {
+  useI18n();
   const project = useProject(projectId);
   const { data, error } = useFactoryItem(projectId, itemId);
   if (!data && error) return <div className="p-8 text-sm text-fg3">{error.message}</div>;

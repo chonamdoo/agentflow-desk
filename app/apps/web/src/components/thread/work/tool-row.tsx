@@ -31,6 +31,7 @@ export function formatToolInput(value: unknown): string | null {
 }
 
 function Details({ sessionId, entry }: { sessionId: string; entry: WorkEntry }) {
+  const { t } = useI18n();
   const openTab = useLayoutStore((s) => s.openRightTab);
   const shown = useShownOutput(sessionId, entry);
   const rawInput =
@@ -103,7 +104,7 @@ function Details({ sessionId, entry }: { sessionId: string; entry: WorkEntry }) 
             onClick={() => openTab("diff")}
             className="flex w-full items-center gap-1.5 bg-muted/40 px-3 py-1.5 text-2xs text-muted-foreground hover:text-foreground"
           >
-            <FileDiff className="size-3.5" /> Open in diff panel
+            <FileDiff className="size-3.5" /> {t("thread.work.openInDiff")}
           </button>
         </div>
       );

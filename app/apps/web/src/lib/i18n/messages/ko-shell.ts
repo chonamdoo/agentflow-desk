@@ -343,4 +343,8 @@ export const koShell: Record<keyof typeof enShell, string> = {
     "이미 끝난 할 일이라 바꿀 수 없어요. 새 목록을 불러왔어요. ({code})",
   "workItems.error.duplicate": "중복된 할 일 요청이 거절됐어요. ({code})",
   "workItems.error.conflictOther": "지금 상태에서는 바꿀 수 없어요. 새 목록을 불러왔어요. ({code})",
+  "common.close": "닫기",
+  "common.delete": "삭제",
+  "common.edit": "수정",
+  "common.save": "저장",
 };
