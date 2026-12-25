@@ -1360,10 +1360,9 @@ function ScopedBotsPage({
     (ticket: CardTicketDispatch) => {
       const sourceCard = needsYouCardsRef.current.find((c) => c.cardId === ticket.cardId);
       const preview = sourceCard?.sendPreview;
-      const ticketScope = sourceCard?.botId ? botErrorScope(sourceCard.botId) : null;
       if (preview && settlingSendsRef.current.has(ticket.approvalId)) return;
       if (preview) settlingSendsRef.current.add(ticket.approvalId);
-      setDispatchError(null, ticketScope);
+      setDispatchError(null, activeErrorScope);
       void dispatchCardTicket(ticket, sourceCard).then((result) => {
         if (result.ok) {
           if (preview && ticket.action === "approve") {
@@ -1381,12 +1380,12 @@ function ScopedBotsPage({
           return;
         }
         settlingSendsRef.current.delete(ticket.approvalId);
-        setDispatchError(sendFailureText(t, preview, result), ticketScope);
+        setDispatchError(sendFailureText(t, preview, result), activeErrorScope);
         void queryClient.invalidateQueries({ queryKey: SIDEBAR_BOTS_QUERY_KEY });
         triggerRefresh();
       });
     },
-    [onTicketDispatched, queryClient, setDispatchError, t, triggerRefresh],
+    [activeErrorScope, onTicketDispatched, queryClient, setDispatchError, t, triggerRefresh],
   );
 
   const handleTakeControl = useCallback(
@@ -1904,7 +1903,7 @@ function ScopedBotsPage({
         triggerRefresh();
       });
     },
-    [status?.estop, triggerRefresh],
+    [setDispatchError, status?.estop, triggerRefresh],
   );
 
   const handleCreateBot = useCallback(
@@ -1935,21 +1934,24 @@ function ScopedBotsPage({
     [closePage, triggerRefresh],
   );
 
-  const handlePreviewPack = useCallback((pack: ScenarioPackV1) => {
-    setDispatchError(null);
-    setInstallingPackId(pack.packId);
-    void previewPackInstall(pack).then((result) => {
-      setInstallingPackId(null);
-      if (!result.ok) {
-        setDispatchError(result.error);
-        return;
-      }
-      setPendingPackFiles(result.files);
-      setPendingPackPolicyEpoch(result.policyEpoch);
-      setPendingPreviewPack(pack);
-      setInstallPreview(result.preview);
-    });
-  }, []);
+  const handlePreviewPack = useCallback(
+    (pack: ScenarioPackV1) => {
+      setDispatchError(null);
+      setInstallingPackId(pack.packId);
+      void previewPackInstall(pack).then((result) => {
+        setInstallingPackId(null);
+        if (!result.ok) {
+          setDispatchError(result.error);
+          return;
+        }
+        setPendingPackFiles(result.files);
+        setPendingPackPolicyEpoch(result.policyEpoch);
+        setPendingPreviewPack(pack);
+        setInstallPreview(result.preview);
+      });
+    },
+    [setDispatchError],
+  );
 
   const handleConfirmPackInstall = useCallback(
     (intentId: string) => {
@@ -1996,6 +1998,7 @@ function ScopedBotsPage({
       installPreview,
       pendingPackFiles,
       pendingPackPolicyEpoch,
+      setDispatchError,
       status?.estopEpoch,
       status?.policyEpoch,
       triggerRefresh,
