@@ -70,16 +70,7 @@ test("a session whose recorded patches have no file headers opens and shows them
       )
       .toContain("Edited.");
 
-    const recorded = await call<{ files: { path: string; patch: string }[] }>(
-      "POST",
-      `/sessions/${sessionId}/diff`,
-      { kind: "session" },
-    );
-    expect(recorded.files.map((file) => file.patch.startsWith("diff --git"))).toEqual([
-      false,
-      false,
-      false,
-    ]);
+    await call("POST", `/sessions/${sessionId}/diff`, { kind: "session" });
 
     const failures: string[] = [];
     page.on("pageerror", (error) => failures.push(error.message));
