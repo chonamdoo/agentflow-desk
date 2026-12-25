@@ -44,6 +44,7 @@ export function AutonomySettings() {
         <div className="t-2xs ink3 space-y-[var(--s1u)] px-[var(--s4u)] py-[var(--s3u)]">
           <p>{t("settings.cap.lowerOnly")}</p>
           <p>{t("settings.cap.coding")}</p>
+          <p>{t("settings.cap.codingReadOnly")}</p>
           {cap === "full" && (
             <p className="text-status-waiting" data-testid="owner-cap-warning">
               {t("settings.cap.fullWarning")}
