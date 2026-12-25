@@ -338,8 +338,47 @@ fn is_sha256_hex(raw: &str) -> bool {
 }
 
 pub fn file_sha256_hex(path: &Path) -> Result<String, String> {
-    let bytes = fs::read(path).map_err(|e| format!("read binary '{}': {e}", path.display()))?;
-    Ok(af_redact::sha256_hex(&bytes))
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        use std::sync::{Mutex, OnceLock};
+
+        type CacheKey = (PathBuf, u64, u64, u64, i64, i64, i64, i64);
+        static CACHE: OnceLock<Mutex<BTreeMap<CacheKey, String>>> = OnceLock::new();
+
+        let canonical =
+            fs::canonicalize(path).map_err(|e| format!("read binary '{}': {e}", path.display()))?;
+        let meta = fs::metadata(&canonical)
+            .map_err(|e| format!("read binary '{}': {e}", path.display()))?;
+        let key = (
+            canonical.clone(),
+            meta.dev(),
+            meta.ino(),
+            meta.len(),
+            meta.mtime(),
+            meta.mtime_nsec(),
+            meta.ctime(),
+            meta.ctime_nsec(),
+        );
+        let cache = CACHE.get_or_init(|| Mutex::new(BTreeMap::new()));
+        if let Ok(guard) = cache.lock()
+            && let Some(hit) = guard.get(&key)
+        {
+            return Ok(hit.clone());
+        }
+        let bytes =
+            fs::read(&canonical).map_err(|e| format!("read binary '{}': {e}", path.display()))?;
+        let hex = af_redact::sha256_hex(&bytes);
+        if let Ok(mut guard) = cache.lock() {
+            guard.insert(key, hex.clone());
+        }
+        Ok(hex)
+    }
+    #[cfg(not(unix))]
+    {
+        let bytes = fs::read(path).map_err(|e| format!("read binary '{}': {e}", path.display()))?;
+        Ok(af_redact::sha256_hex(&bytes))
+    }
 }
 
 fn resolve_git_head_sha() -> Result<String, String> {
