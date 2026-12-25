@@ -2360,20 +2360,23 @@ async fn execute_automation_run_inner(
         if let Some(ref pid) = eff_pid {
             session_input["projectId"] = json!(pid);
         }
+        let fail_run = |run_id: &str, session_id: Option<&str>, message: String| {
+            let _ = bind_admitted_run_session(
+                &db,
+                run_id,
+                session_id,
+                "failed",
+                true,
+                Some(&json!({ "message": message })),
+            );
+        };
         let existing_session = if is_wait_promote {
             match db.get_automation_run(&admitted_run_id) {
                 Ok(run_rec) => run_rec
                     .session_id
                     .and_then(|sid| db.get_session(&sid).ok()),
                 Err(err) => {
-                    let _ = bind_admitted_run_session(
-                        &db,
-                        &admitted_run_id,
-                        None,
-                        "failed",
-                        true,
-                        Some(&json!({ "message": err.to_string() })),
-                    );
+                    fail_run(&admitted_run_id, None, err.to_string());
                     return Err(err.into());
                 }
             }
@@ -2391,14 +2394,7 @@ async fn execute_automation_run_inner(
             ) {
                 Ok(pair) => pair,
                 Err(err) => {
-                    let _ = bind_admitted_run_session(
-                        &db,
-                        &admitted_run_id,
-                        None,
-                        "failed",
-                        true,
-                        Some(&json!({ "message": err.to_string() })),
-                    );
+                    fail_run(&admitted_run_id, None, err.to_string());
                     return Err(err.into());
                 }
             };
@@ -2420,13 +2416,10 @@ async fn execute_automation_run_inner(
         ) {
             Ok(run) => run,
             Err(err) => {
-                let _ = bind_admitted_run_session(
-                    &db,
+                fail_run(
                     &admitted_run_id,
                     session_opt.as_ref().map(|s| s.id.as_str()),
-                    "failed",
-                    true,
-                    Some(&json!({ "message": err.to_string() })),
+                    err.to_string(),
                 );
                 return Err(err.into());
             }
@@ -3125,11 +3118,7 @@ pub async fn run_automation_scheduler_tick(
                 project_paused,
             )
             .is_err();
-            if !eff_precheck.effective_auto_enabled
-                || !eff_precheck.project_enabled
-                || eff_precheck.paused
-                || stopped
-            {
+            let advance_cursor = |catch_up_missed, claim_slot_ms| {
                 let _ =
                     runtime
                         .db
@@ -3139,10 +3128,17 @@ pub async fn run_automation_scheduler_tick(
                             schedule_version: &sched_ver,
                             now_ms,
                             missed_slots_ms: &[],
-                            catch_up_missed: false,
-                            claim_slot_ms: None,
+                            catch_up_missed,
+                            claim_slot_ms,
                             clear_pending: true,
                         });
+            };
+            if !eff_precheck.effective_auto_enabled
+                || !eff_precheck.project_enabled
+                || eff_precheck.paused
+                || stopped
+            {
+                advance_cursor(false, None);
                 continue;
             }
             let Ok(guards_cfg) = parse_and_validate_guards(&auto.guards) else {
@@ -3390,35 +3386,11 @@ pub async fn run_automation_scheduler_tick(
             })
             .await
             else {
-                let _ =
-                    runtime
-                        .db
-                        .load_or_advance_automation_cursor(&AdvanceAutomationCursorRequest {
-                            automation_id: &auto.id,
-                            project_scope_key: scope_key,
-                            schedule_version: &sched_ver,
-                            now_ms,
-                            missed_slots_ms: &[],
-                            catch_up_missed: guards_cfg.catch_up_missed,
-                            claim_slot_ms: Some(latest_due),
-                            clear_pending: true,
-                        });
+                advance_cursor(guards_cfg.catch_up_missed, Some(latest_due));
                 continue;
             };
             if let Some(skipped) = skipped {
-                let _ =
-                    runtime
-                        .db
-                        .load_or_advance_automation_cursor(&AdvanceAutomationCursorRequest {
-                            automation_id: &auto.id,
-                            project_scope_key: scope_key,
-                            schedule_version: &sched_ver,
-                            now_ms,
-                            missed_slots_ms: &[],
-                            catch_up_missed: guards_cfg.catch_up_missed,
-                            claim_slot_ms: Some(latest_due),
-                            clear_pending: true,
-                        });
+                advance_cursor(guards_cfg.catch_up_missed, Some(latest_due));
                 dispatched.push(skipped);
                 continue;
             }
@@ -3468,19 +3440,7 @@ pub async fn run_automation_scheduler_tick(
                 {
                     dispatched.push(skipped_run);
                 }
-                let _ =
-                    runtime
-                        .db
-                        .load_or_advance_automation_cursor(&AdvanceAutomationCursorRequest {
-                            automation_id: &auto.id,
-                            project_scope_key: scope_key,
-                            schedule_version: &sched_ver,
-                            now_ms,
-                            missed_slots_ms: &[],
-                            catch_up_missed: false,
-                            claim_slot_ms: Some(latest_due),
-                            clear_pending: true,
-                        });
+                advance_cursor(false, Some(latest_due));
                 continue;
             }
             match execute_automation_run_at(
@@ -3502,18 +3462,7 @@ pub async fn run_automation_scheduler_tick(
                             Some("concurrency" | "quiet_hours")
                         );
                     if !defer_pending {
-                        let _ = runtime.db.load_or_advance_automation_cursor(
-                            &AdvanceAutomationCursorRequest {
-                                automation_id: &auto.id,
-                                project_scope_key: scope_key,
-                                schedule_version: &sched_ver,
-                                now_ms,
-                                missed_slots_ms: &[],
-                                catch_up_missed: guards_cfg.catch_up_missed,
-                                claim_slot_ms: Some(latest_due),
-                                clear_pending: true,
-                            },
-                        );
+                        advance_cursor(guards_cfg.catch_up_missed, Some(latest_due));
                     }
                     dispatched.push(run);
                 }
@@ -3522,18 +3471,7 @@ pub async fn run_automation_scheduler_tick(
                     ..
                 })) if guards_cfg.catch_up_missed => {}
                 Err(_) => {
-                    let _ = runtime.db.load_or_advance_automation_cursor(
-                        &AdvanceAutomationCursorRequest {
-                            automation_id: &auto.id,
-                            project_scope_key: scope_key,
-                            schedule_version: &sched_ver,
-                            now_ms,
-                            missed_slots_ms: &[],
-                            catch_up_missed: guards_cfg.catch_up_missed,
-                            claim_slot_ms: Some(latest_due),
-                            clear_pending: true,
-                        },
-                    );
+                    advance_cursor(guards_cfg.catch_up_missed, Some(latest_due));
                 }
             }
         }

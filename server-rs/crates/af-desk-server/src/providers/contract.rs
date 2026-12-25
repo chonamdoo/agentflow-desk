@@ -190,272 +190,83 @@ pub struct ProviderContractAction<'a> {
     pub claims_coding_done_from_provider_signal: bool,
 }
 
+const fn external_local_provider_contract(
+    id: &'static str,
+    aliases: &'static [&'static str],
+    class: ProviderClass,
+    allows_unauthenticated_local: bool,
+) -> ProviderContractSpec {
+    ProviderContractSpec {
+        id,
+        aliases,
+        class,
+        supports_chat_turns: false,
+        read_only_support: None,
+        bot_routing: None,
+        auth: ProviderAuthContract {
+            allows_cli_login: false,
+            allows_api_key: true,
+            allows_unauthenticated_local,
+            allows_credential_forwarding: false,
+            requires_tls_for_remote_credentials: true,
+            forbids_tcp_only_probe: true,
+        },
+        model_effort: ModelEffortContract {
+            supports_reasoning_effort: false,
+            forbids_implicit_substitution: true,
+        },
+        context: ContextContract {
+            supports_compaction_reporting: false,
+            supports_response_style_presets: false,
+            unknown_usage_distinct_from_zero: true,
+        },
+        events: EventContract {
+            supports_turn_stream: false,
+            forbids_completion_spoofing: true,
+        },
+        checklist: ChecklistContract {
+            live_todo_stream: StructuredProgressSupport::Unsupported,
+            checklist_is_completion_truth: false,
+        },
+        delegation: DelegationContract {
+            af_coding_delegation: false,
+            live_subagent_stream: StructuredProgressSupport::Unsupported,
+            parent_ownership_enforced: true,
+            child_cannot_escalate_parent: true,
+        },
+        cancel_recovery: CancelRecoveryContract {
+            supports_turn_cancel: false,
+            supports_isolated_resume: false,
+            disabled_provider_forbids_resume: true,
+        },
+        usage: UsageContract {
+            usage_mode: None,
+            unknown_distinct_from_zero: true,
+            deduplicates_replayed_events: true,
+        },
+        skill_delivery: SkillDeliveryContract {
+            transport: SkillTransport::Host,
+            host_body_and_event_verified: false,
+        },
+    }
+}
+
 const EXTERNAL_LOCAL_PROVIDER_CONTRACTS: &[ProviderContractSpec] = &[
-    ProviderContractSpec {
-        id: "ollama",
-        aliases: &[],
-        class: ProviderClass::LocalHttp,
-        supports_chat_turns: false,
-        read_only_support: None,
-        bot_routing: None,
-        auth: ProviderAuthContract {
-            allows_cli_login: false,
-            allows_api_key: true,
-            allows_unauthenticated_local: true,
-            allows_credential_forwarding: false,
-            requires_tls_for_remote_credentials: true,
-            forbids_tcp_only_probe: true,
-        },
-        model_effort: ModelEffortContract {
-            supports_reasoning_effort: false,
-            forbids_implicit_substitution: true,
-        },
-        context: ContextContract {
-            supports_compaction_reporting: false,
-            supports_response_style_presets: false,
-            unknown_usage_distinct_from_zero: true,
-        },
-        events: EventContract {
-            supports_turn_stream: false,
-            forbids_completion_spoofing: true,
-        },
-        checklist: ChecklistContract {
-            live_todo_stream: StructuredProgressSupport::Unsupported,
-            checklist_is_completion_truth: false,
-        },
-        delegation: DelegationContract {
-            af_coding_delegation: false,
-            live_subagent_stream: StructuredProgressSupport::Unsupported,
-            parent_ownership_enforced: true,
-            child_cannot_escalate_parent: true,
-        },
-        cancel_recovery: CancelRecoveryContract {
-            supports_turn_cancel: false,
-            supports_isolated_resume: false,
-            disabled_provider_forbids_resume: true,
-        },
-        usage: UsageContract {
-            usage_mode: None,
-            unknown_distinct_from_zero: true,
-            deduplicates_replayed_events: true,
-        },
-        skill_delivery: SkillDeliveryContract {
-            transport: SkillTransport::Host,
-            host_body_and_event_verified: false,
-        },
-    },
-    ProviderContractSpec {
-        id: "lmstudio",
-        aliases: &[],
-        class: ProviderClass::LocalHttp,
-        supports_chat_turns: false,
-        read_only_support: None,
-        bot_routing: None,
-        auth: ProviderAuthContract {
-            allows_cli_login: false,
-            allows_api_key: true,
-            allows_unauthenticated_local: true,
-            allows_credential_forwarding: false,
-            requires_tls_for_remote_credentials: true,
-            forbids_tcp_only_probe: true,
-        },
-        model_effort: ModelEffortContract {
-            supports_reasoning_effort: false,
-            forbids_implicit_substitution: true,
-        },
-        context: ContextContract {
-            supports_compaction_reporting: false,
-            supports_response_style_presets: false,
-            unknown_usage_distinct_from_zero: true,
-        },
-        events: EventContract {
-            supports_turn_stream: false,
-            forbids_completion_spoofing: true,
-        },
-        checklist: ChecklistContract {
-            live_todo_stream: StructuredProgressSupport::Unsupported,
-            checklist_is_completion_truth: false,
-        },
-        delegation: DelegationContract {
-            af_coding_delegation: false,
-            live_subagent_stream: StructuredProgressSupport::Unsupported,
-            parent_ownership_enforced: true,
-            child_cannot_escalate_parent: true,
-        },
-        cancel_recovery: CancelRecoveryContract {
-            supports_turn_cancel: false,
-            supports_isolated_resume: false,
-            disabled_provider_forbids_resume: true,
-        },
-        usage: UsageContract {
-            usage_mode: None,
-            unknown_distinct_from_zero: true,
-            deduplicates_replayed_events: true,
-        },
-        skill_delivery: SkillDeliveryContract {
-            transport: SkillTransport::Host,
-            host_body_and_event_verified: false,
-        },
-    },
-    ProviderContractSpec {
-        id: "openai-compat",
-        aliases: &["openai_compat"],
-        class: ProviderClass::ExternalHttp,
-        supports_chat_turns: false,
-        read_only_support: None,
-        bot_routing: None,
-        auth: ProviderAuthContract {
-            allows_cli_login: false,
-            allows_api_key: true,
-            allows_unauthenticated_local: false,
-            allows_credential_forwarding: false,
-            requires_tls_for_remote_credentials: true,
-            forbids_tcp_only_probe: true,
-        },
-        model_effort: ModelEffortContract {
-            supports_reasoning_effort: false,
-            forbids_implicit_substitution: true,
-        },
-        context: ContextContract {
-            supports_compaction_reporting: false,
-            supports_response_style_presets: false,
-            unknown_usage_distinct_from_zero: true,
-        },
-        events: EventContract {
-            supports_turn_stream: false,
-            forbids_completion_spoofing: true,
-        },
-        checklist: ChecklistContract {
-            live_todo_stream: StructuredProgressSupport::Unsupported,
-            checklist_is_completion_truth: false,
-        },
-        delegation: DelegationContract {
-            af_coding_delegation: false,
-            live_subagent_stream: StructuredProgressSupport::Unsupported,
-            parent_ownership_enforced: true,
-            child_cannot_escalate_parent: true,
-        },
-        cancel_recovery: CancelRecoveryContract {
-            supports_turn_cancel: false,
-            supports_isolated_resume: false,
-            disabled_provider_forbids_resume: true,
-        },
-        usage: UsageContract {
-            usage_mode: None,
-            unknown_distinct_from_zero: true,
-            deduplicates_replayed_events: true,
-        },
-        skill_delivery: SkillDeliveryContract {
-            transport: SkillTransport::Host,
-            host_body_and_event_verified: false,
-        },
-    },
-    ProviderContractSpec {
-        id: "http-media",
-        aliases: &["http_media"],
-        class: ProviderClass::ExternalHttp,
-        supports_chat_turns: false,
-        read_only_support: None,
-        bot_routing: None,
-        auth: ProviderAuthContract {
-            allows_cli_login: false,
-            allows_api_key: true,
-            allows_unauthenticated_local: false,
-            allows_credential_forwarding: false,
-            requires_tls_for_remote_credentials: true,
-            forbids_tcp_only_probe: true,
-        },
-        model_effort: ModelEffortContract {
-            supports_reasoning_effort: false,
-            forbids_implicit_substitution: true,
-        },
-        context: ContextContract {
-            supports_compaction_reporting: false,
-            supports_response_style_presets: false,
-            unknown_usage_distinct_from_zero: true,
-        },
-        events: EventContract {
-            supports_turn_stream: false,
-            forbids_completion_spoofing: true,
-        },
-        checklist: ChecklistContract {
-            live_todo_stream: StructuredProgressSupport::Unsupported,
-            checklist_is_completion_truth: false,
-        },
-        delegation: DelegationContract {
-            af_coding_delegation: false,
-            live_subagent_stream: StructuredProgressSupport::Unsupported,
-            parent_ownership_enforced: true,
-            child_cannot_escalate_parent: true,
-        },
-        cancel_recovery: CancelRecoveryContract {
-            supports_turn_cancel: false,
-            supports_isolated_resume: false,
-            disabled_provider_forbids_resume: true,
-        },
-        usage: UsageContract {
-            usage_mode: None,
-            unknown_distinct_from_zero: true,
-            deduplicates_replayed_events: true,
-        },
-        skill_delivery: SkillDeliveryContract {
-            transport: SkillTransport::Host,
-            host_body_and_event_verified: false,
-        },
-    },
-    ProviderContractSpec {
-        id: "acp",
-        aliases: &[],
-        class: ProviderClass::ExternalBridge,
-        supports_chat_turns: false,
-        read_only_support: None,
-        bot_routing: None,
-        auth: ProviderAuthContract {
-            allows_cli_login: false,
-            allows_api_key: true,
-            allows_unauthenticated_local: true,
-            allows_credential_forwarding: false,
-            requires_tls_for_remote_credentials: true,
-            forbids_tcp_only_probe: true,
-        },
-        model_effort: ModelEffortContract {
-            supports_reasoning_effort: false,
-            forbids_implicit_substitution: true,
-        },
-        context: ContextContract {
-            supports_compaction_reporting: false,
-            supports_response_style_presets: false,
-            unknown_usage_distinct_from_zero: true,
-        },
-        events: EventContract {
-            supports_turn_stream: false,
-            forbids_completion_spoofing: true,
-        },
-        checklist: ChecklistContract {
-            live_todo_stream: StructuredProgressSupport::Unsupported,
-            checklist_is_completion_truth: false,
-        },
-        delegation: DelegationContract {
-            af_coding_delegation: false,
-            live_subagent_stream: StructuredProgressSupport::Unsupported,
-            parent_ownership_enforced: true,
-            child_cannot_escalate_parent: true,
-        },
-        cancel_recovery: CancelRecoveryContract {
-            supports_turn_cancel: false,
-            supports_isolated_resume: false,
-            disabled_provider_forbids_resume: true,
-        },
-        usage: UsageContract {
-            usage_mode: None,
-            unknown_distinct_from_zero: true,
-            deduplicates_replayed_events: true,
-        },
-        skill_delivery: SkillDeliveryContract {
-            transport: SkillTransport::Host,
-            host_body_and_event_verified: false,
-        },
-    },
+    external_local_provider_contract("ollama", &[], ProviderClass::LocalHttp, true),
+    external_local_provider_contract("lmstudio", &[], ProviderClass::LocalHttp, true),
+    external_local_provider_contract(
+        "openai-compat",
+        &["openai_compat"],
+        ProviderClass::ExternalHttp,
+        false,
+    ),
+    external_local_provider_contract(
+        "http-media",
+        &["http_media"],
+        ProviderClass::ExternalHttp,
+        false,
+    ),
+    external_local_provider_contract("acp", &[], ProviderClass::ExternalBridge, true),
 ];
 
 pub fn contract_for_official_provider(provider: SupportedProvider) -> ProviderContractSpec {

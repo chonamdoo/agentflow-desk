@@ -283,54 +283,59 @@ fn infer_text_ext_from_name(raw_name: &str) -> Option<&'static str> {
         .map(|(_, e)| e)?
         .trim()
         .to_ascii_lowercase();
+    const TEXT_EXTS: &[&str] = &[
+        "rs",
+        "ts",
+        "tsx",
+        "js",
+        "jsx",
+        "mjs",
+        "cjs",
+        "py",
+        "go",
+        "java",
+        "kt",
+        "kts",
+        "swift",
+        "c",
+        "cc",
+        "cpp",
+        "h",
+        "hpp",
+        "cs",
+        "rb",
+        "php",
+        "sh",
+        "bash",
+        "zsh",
+        "sql",
+        "toml",
+        "yaml",
+        "yml",
+        "xml",
+        "html",
+        "css",
+        "svg",
+        "json",
+        "jsonl",
+        "md",
+        "csv",
+        "tsv",
+        "ini",
+        "diff",
+        "patch",
+        "proto",
+        "graphql",
+        "gradle",
+        "dockerfile",
+        "log",
+        "txt",
+    ];
     match ext.as_str() {
-        "rs" => Some("rs"),
-        "ts" => Some("ts"),
-        "tsx" => Some("tsx"),
-        "js" => Some("js"),
-        "jsx" => Some("jsx"),
-        "mjs" => Some("mjs"),
-        "cjs" => Some("cjs"),
-        "py" => Some("py"),
-        "go" => Some("go"),
-        "java" => Some("java"),
-        "kt" => Some("kt"),
-        "kts" => Some("kts"),
-        "swift" => Some("swift"),
-        "c" => Some("c"),
-        "cc" => Some("cc"),
-        "cpp" | "cxx" => Some("cpp"),
-        "h" => Some("h"),
-        "hpp" => Some("hpp"),
-        "cs" => Some("cs"),
-        "rb" => Some("rb"),
-        "php" => Some("php"),
-        "sh" => Some("sh"),
-        "bash" => Some("bash"),
-        "zsh" => Some("zsh"),
-        "sql" => Some("sql"),
-        "toml" => Some("toml"),
-        "yaml" => Some("yaml"),
-        "yml" => Some("yml"),
-        "xml" => Some("xml"),
-        "html" | "htm" => Some("html"),
-        "css" => Some("css"),
-        "svg" => Some("svg"),
-        "json" => Some("json"),
-        "jsonl" => Some("jsonl"),
-        "md" | "markdown" => Some("md"),
-        "csv" => Some("csv"),
-        "tsv" => Some("tsv"),
-        "ini" => Some("ini"),
-        "diff" => Some("diff"),
-        "patch" => Some("patch"),
-        "proto" => Some("proto"),
-        "graphql" => Some("graphql"),
-        "gradle" => Some("gradle"),
-        "dockerfile" => Some("dockerfile"),
-        "log" => Some("log"),
-        "txt" => Some("txt"),
-        _ => None,
+        "cxx" => Some("cpp"),
+        "htm" => Some("html"),
+        "markdown" => Some("md"),
+        other => TEXT_EXTS.iter().copied().find(|&e| e == other),
     }
 }
 
@@ -2164,28 +2169,7 @@ pub fn rehydrate_saved_attachments_from_body(
     rehydrate_saved_attachments(items, data_dir, db)
 }
 
-pub fn encode_base64(input: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    for chunk in input.chunks(3) {
-        let b0 = chunk[0];
-        let b1 = *chunk.get(1).unwrap_or(&0);
-        let b2 = *chunk.get(2).unwrap_or(&0);
-        out.push(TABLE[(b0 >> 2) as usize] as char);
-        out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
-        if chunk.len() > 1 {
-            out.push(TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
-        } else {
-            out.push('=');
-        }
-        if chunk.len() > 2 {
-            out.push(TABLE[(b2 & 0x3f) as usize] as char);
-        } else {
-            out.push('=');
-        }
-    }
-    out
-}
+pub use af_redact::encode_base64;
 
 fn split_data_url_prefix(raw: &str) -> (Option<&str>, &str) {
     let Some(rest) = raw.strip_prefix("data:") else {

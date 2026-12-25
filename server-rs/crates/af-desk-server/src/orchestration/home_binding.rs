@@ -10,16 +10,7 @@ pub const AMBIGUOUS_PROJECT_TARGET_KIND: &str = "ambiguous_project_target";
 pub const AMBIGUOUS_CANDIDATE_OPTION_PREFIX: &str = "cand_";
 const AMBIGUOUS_CANDIDATES_MAX: usize = 20;
 
-pub fn truncate_utf8(text: &str, max_bytes: usize) -> &str {
-    if text.len() <= max_bytes {
-        return text;
-    }
-    let mut end = max_bytes;
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    &text[..end]
-}
+pub use af_desk_db::validation::truncate_utf8_bytes as truncate_utf8;
 
 fn sanitize_name(raw: &str) -> String {
     raw.chars()

@@ -1121,30 +1121,31 @@ impl LspManager {
         let cap_op = LspCapabilityOp::from_read_query_kind(req.operation);
 
         let result: Result<LspReadResponse, LspError> = async {
+            let base_response = |supported, advertised_capabilities| LspReadResponse {
+                source: LSP_EVIDENCE_SOURCE,
+                language: req.language,
+                worktree_root: root.path().display().to_string(),
+                operation: req.operation,
+                supported,
+                advertised_capabilities,
+                position_encoding: instance.connection.position_encoding(),
+                pid: instance.pid,
+                locations: Vec::new(),
+                symbols: Vec::new(),
+                diagnostics: Vec::new(),
+                hover: None,
+                diagnostics_generation: None,
+                diagnostics_state: None,
+                document_version: None,
+                impact: None,
+            };
             if !matches!(req.operation, ReadQueryKind::Diagnostics)
                 && !initial_caps.supports(cap_op)
             {
                 if let Some(raw_path) = req.path.as_deref() {
                     let _ = root.resolve_document(raw_path)?;
                 }
-                return Ok(LspReadResponse {
-                    source: LSP_EVIDENCE_SOURCE,
-                    language: req.language,
-                    worktree_root: root.path().display().to_string(),
-                    operation: req.operation,
-                    supported: false,
-                    advertised_capabilities: initial_caps,
-                    position_encoding: instance.connection.position_encoding(),
-                    pid: instance.pid,
-                    locations: Vec::new(),
-                    symbols: Vec::new(),
-                    diagnostics: Vec::new(),
-                    hover: None,
-                    diagnostics_generation: None,
-                    diagnostics_state: None,
-                    document_version: None,
-                    impact: None,
-                });
+                return Ok(base_response(false, initial_caps));
             }
             match req.operation {
                 ReadQueryKind::Definition => {
@@ -1168,22 +1169,8 @@ impl LspManager {
                         })
                         .await?;
                     Ok(LspReadResponse {
-                        source: LSP_EVIDENCE_SOURCE,
-                        language: req.language,
-                        worktree_root: root.path().display().to_string(),
-                        operation: req.operation,
-                        supported: true,
-                        advertised_capabilities: instance.connection.effective_capabilities(),
-                        position_encoding: instance.connection.position_encoding(),
-                        pid: instance.pid,
                         locations,
-                        symbols: Vec::new(),
-                        diagnostics: Vec::new(),
-                        hover: None,
-                        diagnostics_generation: None,
-                        diagnostics_state: None,
-                        document_version: None,
-                        impact: None,
+                        ..base_response(true, instance.connection.effective_capabilities())
                     })
                 }
                 ReadQueryKind::References => {
@@ -1210,22 +1197,8 @@ impl LspManager {
                         )
                         .await?;
                     Ok(LspReadResponse {
-                        source: LSP_EVIDENCE_SOURCE,
-                        language: req.language,
-                        worktree_root: root.path().display().to_string(),
-                        operation: req.operation,
-                        supported: true,
-                        advertised_capabilities: instance.connection.effective_capabilities(),
-                        position_encoding: instance.connection.position_encoding(),
-                        pid: instance.pid,
                         locations,
-                        symbols: Vec::new(),
-                        diagnostics: Vec::new(),
-                        hover: None,
-                        diagnostics_generation: None,
-                        diagnostics_state: None,
-                        document_version: None,
-                        impact: None,
+                        ..base_response(true, instance.connection.effective_capabilities())
                     })
                 }
                 ReadQueryKind::TypeDefinition => {
@@ -1249,22 +1222,8 @@ impl LspManager {
                         })
                         .await?;
                     Ok(LspReadResponse {
-                        source: LSP_EVIDENCE_SOURCE,
-                        language: req.language,
-                        worktree_root: root.path().display().to_string(),
-                        operation: req.operation,
-                        supported: true,
-                        advertised_capabilities: instance.connection.effective_capabilities(),
-                        position_encoding: instance.connection.position_encoding(),
-                        pid: instance.pid,
                         locations,
-                        symbols: Vec::new(),
-                        diagnostics: Vec::new(),
-                        hover: None,
-                        diagnostics_generation: None,
-                        diagnostics_state: None,
-                        document_version: None,
-                        impact: None,
+                        ..base_response(true, instance.connection.effective_capabilities())
                     })
                 }
                 ReadQueryKind::Impact => {
@@ -1319,22 +1278,9 @@ impl LspManager {
                         references: &references,
                     });
                     Ok(LspReadResponse {
-                        source: LSP_EVIDENCE_SOURCE,
-                        language: req.language,
-                        worktree_root: root.path().display().to_string(),
-                        operation: req.operation,
-                        supported: true,
-                        advertised_capabilities: instance.connection.effective_capabilities(),
-                        position_encoding: instance.connection.position_encoding(),
-                        pid: instance.pid,
                         locations: references,
-                        symbols: Vec::new(),
-                        diagnostics: Vec::new(),
-                        hover: None,
-                        diagnostics_generation: None,
-                        diagnostics_state: None,
-                        document_version: None,
                         impact: Some(impact),
+                        ..base_response(true, instance.connection.effective_capabilities())
                     })
                 }
                 ReadQueryKind::Hover => {
@@ -1358,22 +1304,8 @@ impl LspManager {
                         })
                         .await?;
                     Ok(LspReadResponse {
-                        source: LSP_EVIDENCE_SOURCE,
-                        language: req.language,
-                        worktree_root: root.path().display().to_string(),
-                        operation: req.operation,
-                        supported: true,
-                        advertised_capabilities: instance.connection.effective_capabilities(),
-                        position_encoding: instance.connection.position_encoding(),
-                        pid: instance.pid,
-                        locations: Vec::new(),
-                        symbols: Vec::new(),
-                        diagnostics: Vec::new(),
                         hover,
-                        diagnostics_generation: None,
-                        diagnostics_state: None,
-                        document_version: None,
-                        impact: None,
+                        ..base_response(true, instance.connection.effective_capabilities())
                     })
                 }
                 ReadQueryKind::DocumentSymbols => {
@@ -1390,22 +1322,8 @@ impl LspManager {
                         .document_symbols(&doc, lang_id, req.buffer_text.as_deref(), timeout)
                         .await?;
                     Ok(LspReadResponse {
-                        source: LSP_EVIDENCE_SOURCE,
-                        language: req.language,
-                        worktree_root: root.path().display().to_string(),
-                        operation: req.operation,
-                        supported: true,
-                        advertised_capabilities: instance.connection.effective_capabilities(),
-                        position_encoding: instance.connection.position_encoding(),
-                        pid: instance.pid,
-                        locations: Vec::new(),
                         symbols,
-                        diagnostics: Vec::new(),
-                        hover: None,
-                        diagnostics_generation: None,
-                        diagnostics_state: None,
-                        document_version: None,
-                        impact: None,
+                        ..base_response(true, instance.connection.effective_capabilities())
                     })
                 }
                 ReadQueryKind::WorkspaceSymbols => {
@@ -1415,22 +1333,8 @@ impl LspManager {
                         .workspace_symbols(query, timeout)
                         .await?;
                     Ok(LspReadResponse {
-                        source: LSP_EVIDENCE_SOURCE,
-                        language: req.language,
-                        worktree_root: root.path().display().to_string(),
-                        operation: req.operation,
-                        supported: true,
-                        advertised_capabilities: instance.connection.effective_capabilities(),
-                        position_encoding: instance.connection.position_encoding(),
-                        pid: instance.pid,
-                        locations: Vec::new(),
                         symbols,
-                        diagnostics: Vec::new(),
-                        hover: None,
-                        diagnostics_generation: None,
-                        diagnostics_state: None,
-                        document_version: None,
-                        impact: None,
+                        ..base_response(true, instance.connection.effective_capabilities())
                     })
                 }
                 ReadQueryKind::Diagnostics => {
@@ -1453,22 +1357,11 @@ impl LspManager {
                         .await?;
                     let eff_caps = instance.connection.effective_capabilities();
                     Ok(LspReadResponse {
-                        source: LSP_EVIDENCE_SOURCE,
-                        language: req.language,
-                        worktree_root: root.path().display().to_string(),
-                        operation: req.operation,
-                        supported: eff_caps.diagnostics,
-                        advertised_capabilities: eff_caps,
-                        position_encoding: instance.connection.position_encoding(),
-                        pid: instance.pid,
-                        locations: Vec::new(),
-                        symbols: Vec::new(),
                         diagnostics: report.items,
-                        hover: None,
                         diagnostics_generation: report.generation,
                         diagnostics_state: Some(report.state),
                         document_version: report.document_version,
-                        impact: None,
+                        ..base_response(eff_caps.diagnostics, eff_caps)
                     })
                 }
             }

@@ -501,23 +501,7 @@ fn format_latest_by_run_summary(
     truncate_utf8_with_ellipsis(&out, max_bytes)
 }
 
-fn truncate_utf8_with_ellipsis(input: &str, max_bytes: usize) -> String {
-    if input.len() <= max_bytes {
-        return input.to_string();
-    }
-    if max_bytes <= 3 {
-        let mut end = max_bytes;
-        while end > 0 && !input.is_char_boundary(end) {
-            end -= 1;
-        }
-        return input[..end].to_string();
-    }
-    let mut end = max_bytes - 3;
-    while end > 0 && !input.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}...", &input[..end])
-}
+use super::fleet_projector::truncate_utf8_with_ellipsis;
 
 #[cfg(test)]
 mod tests {

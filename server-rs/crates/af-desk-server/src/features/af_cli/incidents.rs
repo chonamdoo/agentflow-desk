@@ -1212,6 +1212,15 @@ fn upsert_incident_list_entry(incidents: &mut Vec<Value>, id: &str, record: &Val
     }
 }
 
+fn upsert_draft_and_incident(store: &mut Value, id: &str, record: &Value) {
+    if let Some(drafts) = store.get_mut("drafts").and_then(Value::as_object_mut) {
+        drafts.insert(id.to_string(), record.clone());
+    }
+    if let Some(incidents) = store.get_mut("incidents").and_then(Value::as_array_mut) {
+        upsert_incident_list_entry(incidents, id, record);
+    }
+}
+
 fn read_json_object_file_strict(
     path: &Path,
     error_code: &'static str,
@@ -3307,12 +3316,7 @@ fn execute_incident_action_inner(
                 &now,
                 install_token,
             );
-            if let Some(drafts) = store.get_mut("drafts").and_then(Value::as_object_mut) {
-                drafts.insert(id.clone(), record.clone());
-            }
-            if let Some(incidents) = store.get_mut("incidents").and_then(Value::as_array_mut) {
-                upsert_incident_list_entry(incidents, &id, &record);
-            }
+            upsert_draft_and_incident(&mut store, &id, &record);
             store_tracking_record(&mut store, &id, &tracking);
             if let Some(signal_key) = extract_signal_dedup_key(body) {
                 store_signal_entry(
@@ -3383,12 +3387,7 @@ fn execute_incident_action_inner(
                 &now,
                 install_token,
             );
-            if let Some(drafts) = store.get_mut("drafts").and_then(Value::as_object_mut) {
-                drafts.insert(id.clone(), record.clone());
-            }
-            if let Some(incidents) = store.get_mut("incidents").and_then(Value::as_array_mut) {
-                upsert_incident_list_entry(incidents, &id, &record);
-            }
+            upsert_draft_and_incident(&mut store, &id, &record);
             store_tracking_record(&mut store, &id, &tracking);
             persist_store_with_token(data_dir, &mut store, install_token)?;
             persist_tracking_mirror(data_dir, &id, &tracking, &record)?;
@@ -3429,12 +3428,7 @@ fn execute_incident_action_inner(
             for rec in approvals.values() {
                 store_approval(&mut store, rec);
             }
-            if let Some(drafts) = store.get_mut("drafts").and_then(Value::as_object_mut) {
-                drafts.insert(id.clone(), record.clone());
-            }
-            if let Some(incidents) = store.get_mut("incidents").and_then(Value::as_array_mut) {
-                upsert_incident_list_entry(incidents, &id, &record);
-            }
+            upsert_draft_and_incident(&mut store, &id, &record);
             store_tracking_record(&mut store, &id, &updated_tracking);
             persist_store_with_token(data_dir, &mut store, install_token)?;
             persist_tracking_mirror(data_dir, &id, &updated_tracking, &record)?;
@@ -3463,12 +3457,7 @@ fn execute_incident_action_inner(
                 &now,
                 install_token,
             );
-            if let Some(drafts) = store.get_mut("drafts").and_then(Value::as_object_mut) {
-                drafts.insert(id.clone(), record.clone());
-            }
-            if let Some(incidents) = store.get_mut("incidents").and_then(Value::as_array_mut) {
-                upsert_incident_list_entry(incidents, &id, &record);
-            }
+            upsert_draft_and_incident(&mut store, &id, &record);
             store_tracking_record(&mut store, &id, &tracking);
             persist_store_with_token(data_dir, &mut store, install_token)?;
             persist_tracking_mirror(data_dir, &id, &tracking, &record)?;
@@ -3560,12 +3549,7 @@ fn execute_incident_action_inner(
                 &now,
                 install_token,
             );
-            if let Some(drafts) = store.get_mut("drafts").and_then(Value::as_object_mut) {
-                drafts.insert(id.clone(), record.clone());
-            }
-            if let Some(incidents) = store.get_mut("incidents").and_then(Value::as_array_mut) {
-                upsert_incident_list_entry(incidents, &id, &record);
-            }
+            upsert_draft_and_incident(&mut store, &id, &record);
             persist_store_with_token(data_dir, &mut store, install_token)?;
             let appr_val = serde_json::to_value(&approval).unwrap_or_else(|_| json!({}));
             let payload = merge_extra_fields(
@@ -3977,12 +3961,7 @@ fn execute_incident_action_inner(
                 &now,
                 install_token,
             );
-            if let Some(drafts) = store.get_mut("drafts").and_then(Value::as_object_mut) {
-                drafts.insert(id.clone(), record.clone());
-            }
-            if let Some(incidents) = store.get_mut("incidents").and_then(Value::as_array_mut) {
-                upsert_incident_list_entry(incidents, &id, &record);
-            }
+            upsert_draft_and_incident(&mut store, &id, &record);
             persist_store_with_token(data_dir, &mut store, install_token)?;
             let payload = merge_extra_fields(
                 record.clone(),

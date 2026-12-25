@@ -737,12 +737,35 @@ fn extract_bounded_snippet(
     (out, truncated)
 }
 
-fn build_bounded_location_evidence_with_cache(
+fn extract_budgeted_snippet(
+    ctx: &EvidenceBuildContext<'_>,
+    file: &CachedFileEvidence,
+    range: &NormalizedRange,
+    snippet_bytes_used: &mut usize,
+) -> (String, bool) {
+    let budget_left = ctx
+        .limits
+        .max_total_snippet_bytes
+        .saturating_sub(*snippet_bytes_used);
+    let item_budget = ctx.limits.max_snippet_bytes.min(budget_left);
+    let (snippet, snippet_truncated) = extract_bounded_snippet(
+        &file.lines,
+        range,
+        ctx.limits.max_snippet_lines,
+        item_budget,
+    );
+    *snippet_bytes_used = snippet_bytes_used.saturating_add(snippet.len());
+    (snippet, snippet_truncated)
+}
+
+fn build_bounded_evidence_with_cache<T, U>(
     ctx: &EvidenceBuildContext<'_>,
     operation: LspCapabilityOp,
-    locations: &[NormalizedLocation],
+    entries: &[T],
     cache: &mut ScopedEvidenceFileCache<'_>,
-) -> LspEvidenceEnvelope<BoundedLocationEvidence> {
+    path_of: impl Fn(&T) -> &str,
+    mut build_item: impl FnMut(&T, &CachedFileEvidence, &mut usize) -> U,
+) -> LspEvidenceEnvelope<U> {
     match evaluate_lsp_read_gate(ctx.disabled, ctx.caps, operation) {
         LspEvidenceStatus::DisabledFallback => {
             return LspEvidenceEnvelope::disabled_fallback(operation);
@@ -756,8 +779,8 @@ fn build_bounded_location_evidence_with_cache(
     let mut valid_total = 0usize;
     let mut snippet_bytes_used = 0usize;
 
-    for loc in locations {
-        let Some(validated) = cache.validate(&loc.path) else {
+    for entry in entries {
+        let Some(validated) = cache.validate(path_of(entry)) else {
             rejected += 1;
             continue;
         };
@@ -772,25 +795,7 @@ fn build_bounded_location_evidence_with_cache(
             continue;
         };
         valid_total += 1;
-        let budget_left = ctx
-            .limits
-            .max_total_snippet_bytes
-            .saturating_sub(snippet_bytes_used);
-        let item_budget = ctx.limits.max_snippet_bytes.min(budget_left);
-        let (snippet, snippet_truncated) = extract_bounded_snippet(
-            &file.lines,
-            &loc.range,
-            ctx.limits.max_snippet_lines,
-            item_budget,
-        );
-        snippet_bytes_used = snippet_bytes_used.saturating_add(snippet.len());
-        items.push(BoundedLocationEvidence {
-            relative_path: file.relative_path.clone(),
-            file_sha256: file.sha256.clone(),
-            range: loc.range.clone(),
-            snippet,
-            snippet_truncated,
-        });
+        items.push(build_item(entry, file, &mut snippet_bytes_used));
     }
 
     let omitted_count = valid_total.saturating_sub(items.len());
@@ -805,6 +810,32 @@ fn build_bounded_location_evidence_with_cache(
         rejected_out_of_scope_count: rejected,
         fallback_tools: Vec::new(),
     }
+}
+
+fn build_bounded_location_evidence_with_cache(
+    ctx: &EvidenceBuildContext<'_>,
+    operation: LspCapabilityOp,
+    locations: &[NormalizedLocation],
+    cache: &mut ScopedEvidenceFileCache<'_>,
+) -> LspEvidenceEnvelope<BoundedLocationEvidence> {
+    build_bounded_evidence_with_cache(
+        ctx,
+        operation,
+        locations,
+        cache,
+        |loc| loc.path.as_str(),
+        |loc, file, snippet_bytes_used| {
+            let (snippet, snippet_truncated) =
+                extract_budgeted_snippet(ctx, file, &loc.range, snippet_bytes_used);
+            BoundedLocationEvidence {
+                relative_path: file.relative_path.clone(),
+                file_sha256: file.sha256.clone(),
+                range: loc.range.clone(),
+                snippet,
+                snippet_truncated,
+            }
+        },
+    )
 }
 
 pub fn build_bounded_location_evidence(
@@ -822,71 +853,27 @@ fn build_bounded_symbol_evidence_with_cache(
     symbols: &[NormalizedSymbol],
     cache: &mut ScopedEvidenceFileCache<'_>,
 ) -> LspEvidenceEnvelope<BoundedSymbolEvidence> {
-    match evaluate_lsp_read_gate(ctx.disabled, ctx.caps, operation) {
-        LspEvidenceStatus::DisabledFallback => {
-            return LspEvidenceEnvelope::disabled_fallback(operation);
-        }
-        LspEvidenceStatus::Unsupported => return LspEvidenceEnvelope::unsupported(operation),
-        LspEvidenceStatus::Ok => {}
-    }
-
-    let mut items = Vec::new();
-    let mut rejected = 0usize;
-    let mut valid_total = 0usize;
-    let mut snippet_bytes_used = 0usize;
-
-    for sym in symbols {
-        let Some(validated) = cache.validate(&sym.path) else {
-            rejected += 1;
-            continue;
-        };
-        if items.len() >= ctx.limits.max_items {
-            valid_total += 1;
-            continue;
-        }
-        let resolved_path = validated.resolved_path.clone();
-        let relative_path = validated.relative_path.clone();
-        let Some(file) = cache.materialize(&resolved_path, &relative_path) else {
-            rejected += 1;
-            continue;
-        };
-        valid_total += 1;
-        let budget_left = ctx
-            .limits
-            .max_total_snippet_bytes
-            .saturating_sub(snippet_bytes_used);
-        let item_budget = ctx.limits.max_snippet_bytes.min(budget_left);
-        let (snippet, snippet_truncated) = extract_bounded_snippet(
-            &file.lines,
-            &sym.range,
-            ctx.limits.max_snippet_lines,
-            item_budget,
-        );
-        snippet_bytes_used = snippet_bytes_used.saturating_add(snippet.len());
-        items.push(BoundedSymbolEvidence {
-            name: sym.name.clone(),
-            kind: sym.kind,
-            container_name: sym.container_name.clone(),
-            relative_path: file.relative_path.clone(),
-            file_sha256: file.sha256.clone(),
-            range: sym.range.clone(),
-            snippet,
-            snippet_truncated,
-        });
-    }
-
-    let omitted_count = valid_total.saturating_sub(items.len());
-    LspEvidenceEnvelope {
-        source: LSP_EVIDENCE_SOURCE.to_string(),
-        status: LspEvidenceStatus::Ok,
+    build_bounded_evidence_with_cache(
+        ctx,
         operation,
-        items,
-        total_count: valid_total,
-        truncated: omitted_count > 0,
-        omitted_count,
-        rejected_out_of_scope_count: rejected,
-        fallback_tools: Vec::new(),
-    }
+        symbols,
+        cache,
+        |sym| sym.path.as_str(),
+        |sym, file, snippet_bytes_used| {
+            let (snippet, snippet_truncated) =
+                extract_budgeted_snippet(ctx, file, &sym.range, snippet_bytes_used);
+            BoundedSymbolEvidence {
+                name: sym.name.clone(),
+                kind: sym.kind,
+                container_name: sym.container_name.clone(),
+                relative_path: file.relative_path.clone(),
+                file_sha256: file.sha256.clone(),
+                range: sym.range.clone(),
+                snippet,
+                snippet_truncated,
+            }
+        },
+    )
 }
 
 pub fn build_bounded_symbol_evidence(
@@ -903,60 +890,26 @@ fn build_bounded_diagnostic_evidence_with_cache(
     diagnostics: &[NormalizedDiagnostic],
     cache: &mut ScopedEvidenceFileCache<'_>,
 ) -> LspEvidenceEnvelope<BoundedDiagnosticEvidence> {
-    let operation = LspCapabilityOp::Diagnostics;
-    match evaluate_lsp_read_gate(ctx.disabled, ctx.caps, operation) {
-        LspEvidenceStatus::DisabledFallback => {
-            return LspEvidenceEnvelope::disabled_fallback(operation);
-        }
-        LspEvidenceStatus::Unsupported => return LspEvidenceEnvelope::unsupported(operation),
-        LspEvidenceStatus::Ok => {}
-    }
-
-    let mut items = Vec::new();
-    let mut rejected = 0usize;
-    let mut valid_total = 0usize;
-
-    for diag in diagnostics {
-        let Some(validated) = cache.validate(&diag.path) else {
-            rejected += 1;
-            continue;
-        };
-        if items.len() >= ctx.limits.max_items {
-            valid_total += 1;
-            continue;
-        }
-        let resolved_path = validated.resolved_path.clone();
-        let relative_path = validated.relative_path.clone();
-        let Some(file) = cache.materialize(&resolved_path, &relative_path) else {
-            rejected += 1;
-            continue;
-        };
-        valid_total += 1;
-        let redacted_msg = redact_sensitive_text_untruncated(&diag.message);
-        let (message, _) = truncate_utf8(&redacted_msg, ctx.limits.max_snippet_bytes);
-        items.push(BoundedDiagnosticEvidence {
-            relative_path: file.relative_path.clone(),
-            file_sha256: file.sha256.clone(),
-            severity: diag.severity,
-            code: diag.code.clone(),
-            diagnostic_source: diag.source.clone(),
-            message,
-            range: diag.range.clone(),
-        });
-    }
-
-    let omitted_count = valid_total.saturating_sub(items.len());
-    LspEvidenceEnvelope {
-        source: LSP_EVIDENCE_SOURCE.to_string(),
-        status: LspEvidenceStatus::Ok,
-        operation,
-        items,
-        total_count: valid_total,
-        truncated: omitted_count > 0,
-        omitted_count,
-        rejected_out_of_scope_count: rejected,
-        fallback_tools: Vec::new(),
-    }
+    build_bounded_evidence_with_cache(
+        ctx,
+        LspCapabilityOp::Diagnostics,
+        diagnostics,
+        cache,
+        |diag| diag.path.as_str(),
+        |diag, file, _| {
+            let redacted_msg = redact_sensitive_text_untruncated(&diag.message);
+            let (message, _) = truncate_utf8(&redacted_msg, ctx.limits.max_snippet_bytes);
+            BoundedDiagnosticEvidence {
+                relative_path: file.relative_path.clone(),
+                file_sha256: file.sha256.clone(),
+                severity: diag.severity,
+                code: diag.code.clone(),
+                diagnostic_source: diag.source.clone(),
+                message,
+                range: diag.range.clone(),
+            }
+        },
+    )
 }
 
 pub fn build_bounded_diagnostic_evidence(

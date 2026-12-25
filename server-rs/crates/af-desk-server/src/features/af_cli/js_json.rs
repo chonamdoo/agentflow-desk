@@ -12,133 +12,83 @@ pub enum JsValue {
     Object(Vec<(String, JsValue)>),
 }
 
-impl<'de> Deserialize<'de> for JsValue {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct ValueVisitor;
+struct ParsedJsValue<const STRICT: bool>(JsValue);
 
-        impl<'de> Visitor<'de> for ValueVisitor {
-            type Value = JsValue;
+impl<'de, const STRICT: bool> Deserialize<'de> for ParsedJsValue<STRICT> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ValueVisitor<const STRICT: bool>;
+
+        impl<'de, const STRICT: bool> Visitor<'de> for ValueVisitor<STRICT> {
+            type Value = ParsedJsValue<STRICT>;
 
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("any JSON value")
+                if STRICT {
+                    f.write_str("any JSON value without duplicate object keys")
+                } else {
+                    f.write_str("any JSON value")
+                }
             }
 
-            fn visit_unit<E: de::Error>(self) -> Result<JsValue, E> {
-                Ok(JsValue::Null)
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(ParsedJsValue(JsValue::Null))
             }
 
-            fn visit_bool<E: de::Error>(self, v: bool) -> Result<JsValue, E> {
-                Ok(JsValue::Bool(v))
+            fn visit_bool<E: de::Error>(self, v: bool) -> Result<Self::Value, E> {
+                Ok(ParsedJsValue(JsValue::Bool(v)))
             }
 
-            fn visit_i64<E: de::Error>(self, v: i64) -> Result<JsValue, E> {
-                Ok(JsValue::Number(v as f64))
+            fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(ParsedJsValue(JsValue::Number(v as f64)))
             }
 
-            fn visit_u64<E: de::Error>(self, v: u64) -> Result<JsValue, E> {
-                Ok(JsValue::Number(v as f64))
+            fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(ParsedJsValue(JsValue::Number(v as f64)))
             }
 
-            fn visit_f64<E: de::Error>(self, v: f64) -> Result<JsValue, E> {
-                Ok(JsValue::Number(v))
+            fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
+                Ok(ParsedJsValue(JsValue::Number(v)))
             }
 
-            fn visit_str<E: de::Error>(self, v: &str) -> Result<JsValue, E> {
-                Ok(JsValue::String(v.to_string()))
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(ParsedJsValue(JsValue::String(v.to_string())))
             }
 
-            fn visit_string<E: de::Error>(self, v: String) -> Result<JsValue, E> {
-                Ok(JsValue::String(v))
+            fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(ParsedJsValue(JsValue::String(v)))
             }
 
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<JsValue, A::Error> {
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
                 let mut items = Vec::new();
-                while let Some(item) = seq.next_element()? {
+                while let Some(ParsedJsValue(item)) = seq.next_element::<ParsedJsValue<STRICT>>()? {
                     items.push(item);
                 }
-                Ok(JsValue::Array(items))
+                Ok(ParsedJsValue(JsValue::Array(items)))
             }
 
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<JsValue, A::Error> {
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
                 let mut entries: Vec<(String, JsValue)> = Vec::new();
-                while let Some((key, value)) = map.next_entry::<String, JsValue>()? {
+                while let Some((key, ParsedJsValue(value))) =
+                    map.next_entry::<String, ParsedJsValue<STRICT>>()?
+                {
                     match entries.iter_mut().find(|(k, _)| *k == key) {
+                        Some(_) if STRICT => {
+                            return Err(de::Error::custom("duplicate object key"));
+                        }
                         Some(slot) => slot.1 = value,
                         None => entries.push((key, value)),
                     }
                 }
-                Ok(JsValue::Object(entries))
+                Ok(ParsedJsValue(JsValue::Object(entries)))
             }
         }
 
-        deserializer.deserialize_any(ValueVisitor)
+        deserializer.deserialize_any(ValueVisitor::<STRICT>)
     }
 }
 
-struct StrictJsValue(JsValue);
-
-impl<'de> Deserialize<'de> for StrictJsValue {
+impl<'de> Deserialize<'de> for JsValue {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct StrictVisitor;
-
-        impl<'de> Visitor<'de> for StrictVisitor {
-            type Value = StrictJsValue;
-
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("any JSON value without duplicate object keys")
-            }
-
-            fn visit_unit<E: de::Error>(self) -> Result<StrictJsValue, E> {
-                Ok(StrictJsValue(JsValue::Null))
-            }
-
-            fn visit_bool<E: de::Error>(self, v: bool) -> Result<StrictJsValue, E> {
-                Ok(StrictJsValue(JsValue::Bool(v)))
-            }
-
-            fn visit_i64<E: de::Error>(self, v: i64) -> Result<StrictJsValue, E> {
-                Ok(StrictJsValue(JsValue::Number(v as f64)))
-            }
-
-            fn visit_u64<E: de::Error>(self, v: u64) -> Result<StrictJsValue, E> {
-                Ok(StrictJsValue(JsValue::Number(v as f64)))
-            }
-
-            fn visit_f64<E: de::Error>(self, v: f64) -> Result<StrictJsValue, E> {
-                Ok(StrictJsValue(JsValue::Number(v)))
-            }
-
-            fn visit_str<E: de::Error>(self, v: &str) -> Result<StrictJsValue, E> {
-                Ok(StrictJsValue(JsValue::String(v.to_string())))
-            }
-
-            fn visit_string<E: de::Error>(self, v: String) -> Result<StrictJsValue, E> {
-                Ok(StrictJsValue(JsValue::String(v)))
-            }
-
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<StrictJsValue, A::Error> {
-                let mut items = Vec::new();
-                while let Some(StrictJsValue(item)) = seq.next_element::<StrictJsValue>()? {
-                    items.push(item);
-                }
-                Ok(StrictJsValue(JsValue::Array(items)))
-            }
-
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<StrictJsValue, A::Error> {
-                let mut entries: Vec<(String, JsValue)> = Vec::new();
-                while let Some((key, StrictJsValue(value))) =
-                    map.next_entry::<String, StrictJsValue>()?
-                {
-                    if entries.iter().any(|(k, _)| *k == key) {
-                        return Err(de::Error::custom("duplicate object key"));
-                    }
-                    entries.push((key, value));
-                }
-                Ok(StrictJsValue(JsValue::Object(entries)))
-            }
-        }
-
-        deserializer.deserialize_any(StrictVisitor)
+        ParsedJsValue::<false>::deserialize(deserializer).map(|v| v.0)
     }
 }
 
@@ -148,7 +98,7 @@ impl JsValue {
     }
 
     pub fn parse_strict(text: &str) -> Option<Self> {
-        serde_json::from_str::<StrictJsValue>(text)
+        serde_json::from_str::<ParsedJsValue<true>>(text)
             .ok()
             .map(|v| v.0)
     }

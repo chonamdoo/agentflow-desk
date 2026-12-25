@@ -20,6 +20,7 @@ use url::Url;
 use crate::auth::IngressMode;
 use crate::config::HostMode;
 use crate::server::{MAX_CONCURRENT_CONNECTIONS, ServerState, serve_ingress_listener};
+use crate::setup_status::is_executable_file;
 
 pub const DEFAULT_TAILSCALE_SERVE_PORT: u16 = 443;
 pub const DEFAULT_RESTORE_RETRY_DELAYS: &[Duration] = &[
@@ -1907,24 +1908,6 @@ fn is_error_resolved_by_probe(code: &str, probe: &TailscaleProbeResult) -> bool 
         "tailscale_magicdns_missing" => probe.running && probe.dns_name.is_some(),
         "tailscale_https_disabled" => probe.running && probe.https_serve_enabled,
         _ => false,
-    }
-}
-
-fn is_executable_file(path: &Path) -> bool {
-    let Ok(meta) = std::fs::metadata(path) else {
-        return false;
-    };
-    if !meta.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        (meta.permissions().mode() & 0o111) != 0
-    }
-    #[cfg(not(unix))]
-    {
-        true
     }
 }
 

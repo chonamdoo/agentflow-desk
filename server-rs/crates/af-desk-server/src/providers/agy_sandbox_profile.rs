@@ -224,24 +224,6 @@ pub fn is_agy_pm_sandbox_opted_in_value(raw: Option<&str>) -> bool {
     raw.is_some_and(|val| val.trim() == "1")
 }
 
-fn is_executable_file(path: &Path) -> bool {
-    let Ok(meta) = fs::metadata(path) else {
-        return false;
-    };
-    if !meta.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & 0o111 != 0
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
-}
-
 pub fn probe_agy_pm_sandbox_support_with(
     is_macos: bool,
     sandbox_exec_path: &Path,
@@ -256,7 +238,7 @@ pub fn probe_agy_pm_sandbox_support_with(
             AgyPmSandboxUnsupportedReason::UnsupportedPlatform,
         );
     }
-    if !is_executable_file(sandbox_exec_path) {
+    if !crate::setup_status::is_executable_file(sandbox_exec_path) {
         return AgyPmSandboxSupport::Unsupported(AgyPmSandboxUnsupportedReason::SandboxExecMissing);
     }
     AgyPmSandboxSupport::Supported

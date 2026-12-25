@@ -979,14 +979,18 @@ fn strip_prefix_ascii_ci<'a>(token: &'a str, prefixes: &[&str]) -> Option<&'a st
 }
 
 #[cfg(unix)]
-fn has_exec_bit(meta: &fs::Metadata) -> bool {
+pub fn has_exec_bit(meta: &fs::Metadata) -> bool {
     use std::os::unix::fs::PermissionsExt;
     meta.permissions().mode() & 0o111 != 0
 }
 
 #[cfg(not(unix))]
-fn has_exec_bit(_meta: &fs::Metadata) -> bool {
+pub fn has_exec_bit(_meta: &fs::Metadata) -> bool {
     true
+}
+
+pub fn is_executable_file(path: &Path) -> bool {
+    fs::metadata(path).is_ok_and(|meta| meta.is_file() && has_exec_bit(&meta))
 }
 
 #[cfg(unix)]
@@ -1007,24 +1011,7 @@ pub(crate) struct CommandRun {
     pub(crate) spawn_error: Option<String>,
 }
 
-pub(crate) async fn run_cli_command(
-    program: &Path,
-    args: &[&str],
-    env: &SetupProbeEnv,
-) -> CommandRun {
-    let mut cmd = Command::new(program);
-    if crate::providers::drivers::isolated_bin_dir_from_env().is_some() {
-        crate::providers::drivers::apply_isolated_env_clear(&mut cmd);
-    }
-    crate::publish_credential::strip_publish_credential_env(&mut cmd);
-    cmd.args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .env("PATH", env.effective_search_path())
-        .env("HOME", &env.home);
-
+async fn execute_command_run(mut cmd: Command, timeout: Duration) -> CommandRun {
     let child = match cmd.spawn() {
         Ok(child) => child,
         Err(err) => {
@@ -1038,7 +1025,7 @@ pub(crate) async fn run_cli_command(
         }
     };
 
-    match tokio::time::timeout(env.command_timeout, child.wait_with_output()).await {
+    match tokio::time::timeout(timeout, child.wait_with_output()).await {
         Ok(Ok(output)) => CommandRun {
             code: output.status.code(),
             stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
@@ -1061,6 +1048,27 @@ pub(crate) async fn run_cli_command(
             spawn_error: None,
         },
     }
+}
+
+pub(crate) async fn run_cli_command(
+    program: &Path,
+    args: &[&str],
+    env: &SetupProbeEnv,
+) -> CommandRun {
+    let mut cmd = Command::new(program);
+    if crate::providers::drivers::isolated_bin_dir_from_env().is_some() {
+        crate::providers::drivers::apply_isolated_env_clear(&mut cmd);
+    }
+    crate::publish_credential::strip_publish_credential_env(&mut cmd);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .env("PATH", env.effective_search_path())
+        .env("HOME", &env.home);
+
+    execute_command_run(cmd, env.command_timeout).await
 }
 
 pub(crate) async fn run_account_cli_command(
@@ -1094,42 +1102,7 @@ pub(crate) async fn run_account_cli_command(
         .env("HOME", &env.home)
         .envs(extra_env);
 
-    let child = match cmd.spawn() {
-        Ok(child) => child,
-        Err(err) => {
-            return CommandRun {
-                code: None,
-                stdout: String::new(),
-                stderr: String::new(),
-                timed_out: false,
-                spawn_error: Some(err.to_string()),
-            };
-        }
-    };
-
-    match tokio::time::timeout(env.command_timeout, child.wait_with_output()).await {
-        Ok(Ok(output)) => CommandRun {
-            code: output.status.code(),
-            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-            timed_out: false,
-            spawn_error: None,
-        },
-        Ok(Err(err)) => CommandRun {
-            code: None,
-            stdout: String::new(),
-            stderr: String::new(),
-            timed_out: false,
-            spawn_error: Some(err.to_string()),
-        },
-        Err(_) => CommandRun {
-            code: None,
-            stdout: String::new(),
-            stderr: String::new(),
-            timed_out: true,
-            spawn_error: None,
-        },
-    }
+    execute_command_run(cmd, env.command_timeout).await
 }
 
 pub(crate) fn format_run_detail(label: &str, run: &CommandRun) -> String {
