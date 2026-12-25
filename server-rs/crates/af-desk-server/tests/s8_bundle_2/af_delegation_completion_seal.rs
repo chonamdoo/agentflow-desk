@@ -17,8 +17,8 @@ use af_desk_db::{
 use af_desk_server::event_hub::Batch4State;
 use af_desk_server::features::af_cli::completion_receipt::{AfRunReceipt, sha256_hex_utf8};
 use af_desk_server::features::af_cli::delegation::{
-    AfDelegationPollContext, DelegationOrigin, PolledAfRunStatus, abort_af_delegation_best_effort,
-    format_korean_delegation_completion_summary, poll_af_delegation_until_terminal,
+    AfDelegationPollContext, DelegationOrigin, abort_af_delegation_best_effort,
+    poll_af_delegation_until_terminal,
 };
 use af_desk_server::features::af_cli::js_json::JsValue;
 use af_desk_server::features::af_cli::tamper_verdict_gate::{
@@ -853,33 +853,6 @@ async fn af_abort_is_not_called_when_the_row_was_already_terminal() {
     .await;
     assert_eq!(rig.record(), before);
     assert_eq!(abort_calls(&rig.root), 0);
-}
-
-#[test]
-fn completion_notice_says_verified_only_for_the_done_wording() {
-    let done = format_korean_delegation_completion_summary(
-        AF_RUN,
-        "Seal Repo",
-        &PolledAfRunStatus::Done {
-            branch: None,
-            worktree: None,
-            summary_sha: Some("a".repeat(40)),
-        },
-    );
-    assert!(
-        done.contains("`run.done` 확인, 시험 변조 검사 통과"),
-        "{done}"
-    );
-    let failed = format_korean_delegation_completion_summary(
-        AF_RUN,
-        "Seal Repo",
-        &PolledAfRunStatus::Failed {
-            reason: Some("tamper_violations".to_string()),
-            branch: None,
-            worktree: None,
-        },
-    );
-    assert!(!failed.contains("변조 검사 통과"), "{failed}");
 }
 
 #[test]

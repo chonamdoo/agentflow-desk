@@ -507,7 +507,7 @@ fn inactivity_limit_ends_a_turn_that_stops_reading_its_input() {
             ))
             .args(["--exact", "--test-threads=1"])
             .env(CHILD, "1")
-            .env("AFDESK_INACTIVITY_TIMEOUT_SECS", "2")
+            .env("AFDESK_INACTIVITY_TIMEOUT_SECS", "1")
             .output()
             .expect("child test");
         let stdout = String::from_utf8_lossy(&output.stdout);

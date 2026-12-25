@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 use std::fs;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
 
@@ -119,19 +119,45 @@ fn refs(dir: &Path) -> String {
     git(dir, &["for-each-ref", format, "refs/heads", "refs/tags"]).replace('\n', " ")
 }
 
+fn git_update_refs(dir: &Path, script: &str) {
+    let mut child = command_std_without_git_env("git")
+        .current_dir(dir)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .args(["update-ref", "--stdin"])
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn git update-ref");
+    child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(script.as_bytes())
+        .expect("write update-ref stdin");
+    let output = child.wait_with_output().expect("wait git update-ref");
+    assert!(
+        output.status.success(),
+        "git update-ref --stdin: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 fn set_branches(dir: &Path, wanted: &[(&str, &str)]) {
     let current = git(
         dir,
         &["for-each-ref", "--format=%(refname:short)", "refs/heads"],
     );
+    let mut script = String::new();
     for name in current.lines() {
         if wanted.iter().all(|(keep, _)| *keep != name) {
-            git(dir, &["update-ref", "-d", &format!("refs/heads/{name}")]);
+            script.push_str(&format!("delete refs/heads/{name}\n"));
         }
     }
     for (name, commit) in wanted {
-        git(dir, &["update-ref", &format!("refs/heads/{name}"), commit]);
+        script.push_str(&format!("update refs/heads/{name} {commit}\n"));
     }
+    git_update_refs(dir, &script);
 }
 
 impl Desk {
@@ -343,7 +369,6 @@ impl Desk {
             &self.work,
             &["checkout", "-q", "-f", "-B", "feat", &self.ahead],
         );
-        git(&self.work, &["update-ref", "refs/heads/main", &self.base]);
         git(&self.work, &["config", "push.default", "simple"]);
         git(
             &self.work,
@@ -356,10 +381,11 @@ impl Desk {
         ];
         set_branches(&self.root.join("origin.git"), &remote);
         set_branches(&self.root.join("second.git"), &[("main", &self.base)]);
+        let mut work_refs = format!("update refs/heads/main {}\n", self.base);
         for (name, commit) in remote {
-            let tracking = format!("refs/remotes/origin/{name}");
-            git(&self.work, &["update-ref", &tracking, commit]);
+            work_refs.push_str(&format!("update refs/remotes/origin/{name} {commit}\n"));
         }
+        git_update_refs(&self.work, &work_refs);
         fs::write(self.work.join("tracked.txt"), "edited\n").expect("edit tracked file");
     }
 

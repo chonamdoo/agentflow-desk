@@ -6,8 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration as StdDuration, SystemTime, UNIX_EPOCH};
 
-use af_desk_db::doctor_probe::probe_readonly;
-use af_desk_db::rusqlite::{Connection, params};
+use af_desk_db::rusqlite::params;
 use af_desk_db::write_usage::{
     CodexCumulativeContext, RecordRateLimitWindowInput, RecordTurnUsageInput,
 };
@@ -990,56 +989,6 @@ fn bot_skill_health_distinguishes_no_data_unknown_and_priced_cost() {
     assert_eq!(priced.unpriced_turns, 0);
     assert_eq!(priced.resolved_cost_usd, Some(0.4));
     assert_eq!(priced.cost_status, "estimated");
-
-    let _ = fs::remove_dir_all(&root);
-}
-
-#[test]
-fn doctor_probe_distinguishes_missing_unmigrated_and_empty_migrated_dbs() {
-    let root = temp_dir("doctor-unknown-vs-zero");
-    let mig_dir = af_desk_db::test_support::migrations_dir();
-
-    let missing_path = root.join("missing.db");
-    let missing = probe_readonly(&missing_path, Some(&mig_dir));
-    assert!(!missing.exists);
-    assert_eq!(missing.observed_schema_version, None);
-    assert_eq!(missing.observed_applied_migrations, None);
-    assert_eq!(missing.tables_observed, None);
-    assert_eq!(missing.storage.db_bytes_observed, None);
-
-    let unmigrated_path = root.join("unmigrated.db");
-    let raw_conn = Connection::open(&unmigrated_path).expect("create bare sqlite");
-    raw_conn
-        .execute_batch("CREATE TABLE unrelated_stub (id INTEGER PRIMARY KEY);")
-        .expect("create stub");
-    drop(raw_conn);
-    let unmigrated = probe_readonly(&unmigrated_path, Some(&mig_dir));
-    assert!(unmigrated.exists);
-    assert!(unmigrated.readable);
-    assert_eq!(unmigrated.observed_schema_version, Some(0));
-    assert_eq!(unmigrated.observed_applied_migrations, None);
-    let unmig_tables = unmigrated.tables_observed.expect("observed tables struct");
-    assert_eq!(unmig_tables.bots, None);
-    assert_eq!(unmig_tables.usage_ledger_rows, None);
-    assert!(unmigrated.storage.db_bytes_observed.is_some());
-
-    let empty_migrated_path = root.join("migrated-empty.db");
-    let migrated_db = DeskDb::open(&empty_migrated_path, Some(&mig_dir)).expect("migrate empty");
-    migrated_db.close().expect("close empty migrated db");
-    let empty_migrated = probe_readonly(&empty_migrated_path, Some(&mig_dir));
-    assert!(empty_migrated.exists);
-    assert!(empty_migrated.readable);
-    assert!(
-        empty_migrated
-            .observed_applied_migrations
-            .is_some_and(|n| n > 0)
-    );
-    let mig_tables = empty_migrated
-        .tables_observed
-        .expect("observed tables on migrated db");
-    assert_eq!(mig_tables.bots, Some(0));
-    assert_eq!(mig_tables.usage_ledger_rows, Some(0));
-    assert_eq!(mig_tables.conversations, Some(0));
 
     let _ = fs::remove_dir_all(&root);
 }

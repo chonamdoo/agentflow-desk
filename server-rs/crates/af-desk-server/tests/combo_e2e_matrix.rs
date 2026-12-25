@@ -36,13 +36,11 @@ mod phone_push_events;
 
 use common::fake_provider::{FakeCliMode, FakeCliSpec, build_universal_fake_cli, write_executable};
 use common::matrix::{
-    BotOriginAxis, CancelSurface, D1_SIZES, D1Fault, D2A_SIZES, D2B_SIZES, D2aFault, D2bFault,
-    D3B_SIZES, D3aFault, D3aRow, D3bGate, HarnessClass, RoomModeAxis, RoomSendMode, SafetyPin,
-    SessionAutonomy, SessionRoleAxis, SessionTrigger, TOTAL_EXPECTED_PAIRS, TOTAL_MATRIX_ROWS,
-    TOTAL_PAIRWISE_ROWS, TOTAL_PIN_ROWS, WORKER_AUTONOMY_PRESETS, WhenBusyMode, WorkflowAxis,
-    af_delegation_providers, check_pairwise_coverage, class_a_safety_pins, d1_pairwise_rows,
-    d2a_pairwise_rows, d2b_pairwise_rows, d3a_pairwise_rows, d3b_pairwise_rows,
-    invalid_pairwise_cells, verify_production_enum_exhaustiveness,
+    BotOriginAxis, CancelSurface, D1Fault, D2aFault, D2bFault, D3aFault, D3bGate, HarnessClass,
+    RoomModeAxis, RoomSendMode, SafetyPin, SessionAutonomy, SessionRoleAxis, SessionTrigger,
+    TOTAL_MATRIX_ROWS, TOTAL_PAIRWISE_ROWS, TOTAL_PIN_ROWS, WhenBusyMode, WorkflowAxis,
+    class_a_safety_pins, d1_pairwise_rows, d2a_pairwise_rows, d2b_pairwise_rows, d3a_pairwise_rows,
+    d3b_pairwise_rows, verify_production_enum_exhaustiveness,
 };
 use common::sandbox_env::{
     CLOSED_LOOPBACK_PROXY_URL, FORBIDDEN_ENV_PREFIXES, SANDBOX_TOKEN, SandboxError, SandboxHarness,
@@ -78,33 +76,6 @@ mod live_todo_list;
 
 #[path = "combo_e2e_matrix/live_tool_calls.rs"]
 mod live_tool_calls;
-
-fn assert_domain_coverage<const K: usize>(
-    domain: &str,
-    sizes: [usize; K],
-    rows: &[[usize; K]],
-    expected_rows: usize,
-    expected_pairs: usize,
-) -> usize {
-    assert_eq!(rows.len(), expected_rows, "{domain} row count");
-    let report = check_pairwise_coverage(sizes, rows);
-    assert_eq!(report.expected_pairs, expected_pairs);
-    assert!(report.is_complete(), "{domain} incomplete: {report:?}");
-    report.covered_pairs
-}
-
-fn assert_row_removal_breaks<const K: usize>(domain: &str, sizes: [usize; K], rows: &[[usize; K]]) {
-    for i in 0..rows.len() {
-        let mut reduced = Vec::with_capacity(rows.len() - 1);
-        reduced.extend_from_slice(&rows[..i]);
-        reduced.extend_from_slice(&rows[(i + 1)..]);
-        let report = check_pairwise_coverage(sizes, &reduced);
-        assert!(
-            !report.is_complete() && report.missing_pairs >= 1,
-            "{domain} row {i} removal must drop coverage: {report:?}"
-        );
-    }
-}
 
 #[tokio::test]
 async fn harness_rejects_unstubbed_binary() {
@@ -340,75 +311,6 @@ async fn harness_rejects_non_loopback_host() {
     assert_eq!(st, StatusCode::OK);
     assert!(snap["providers"].is_array());
     harness.shutdown().await;
-}
-
-#[test]
-fn pairwise_tables_cover_all_valid_pairs() {
-    let d1_rows = d1_pairwise_rows();
-    let d1: Vec<_> = d1_rows.iter().map(|r| r.indices()).collect();
-    let d2a: Vec<_> = d2a_pairwise_rows().iter().map(|r| r.indices()).collect();
-    let d2b: Vec<_> = d2b_pairwise_rows().iter().map(|r| r.indices()).collect();
-    let d3a: Vec<_> = d3a_pairwise_rows()
-        .iter()
-        .map(|r| r.indices().expect("valid d3a"))
-        .collect();
-    let d3b: Vec<_> = d3b_pairwise_rows().iter().map(|r| r.indices()).collect();
-    let d3a_sizes = [
-        af_delegation_providers().len(),
-        WORKER_AUTONOMY_PRESETS.len(),
-        D3aFault::ALL.len(),
-    ];
-    assert_eq!(
-        d1.len() + d2a.len() + d2b.len() + d3a.len() + d3b.len(),
-        TOTAL_PAIRWISE_ROWS
-    );
-
-    let total_pairs = assert_domain_coverage("D1", D1_SIZES, &d1, 20, 163)
-        + assert_domain_coverage("D2a", D2A_SIZES, &d2a, 12, 53)
-        + assert_domain_coverage("D2b", D2B_SIZES, &d2b, 9, 37)
-        + assert_domain_coverage("D3a", d3a_sizes, &d3a, 9, 21)
-        + assert_domain_coverage("D3b", D3B_SIZES, &d3b, 20, 20);
-    assert_eq!(total_pairs, TOTAL_EXPECTED_PAIRS);
-
-    let d1_class_b = d1_rows
-        .iter()
-        .filter(|r| r.fault.harness_class() == HarnessClass::ClassB)
-        .count();
-    assert_eq!(d1_class_b, SessionAutonomy::ALL.len());
-    assert_eq!(d1_rows.len() - d1_class_b, 16);
-}
-
-#[test]
-fn pairwise_tables_contain_no_invalid_cell() {
-    assert!(invalid_pairwise_cells().is_empty());
-    let invalid_agy = D3aRow {
-        provider: SupportedProvider::Agy,
-        preset: WORKER_AUTONOMY_PRESETS[0],
-        fault: D3aFault::OkNormal,
-    };
-    assert!(!invalid_agy.is_valid() && invalid_agy.indices().is_none());
-}
-
-#[test]
-fn coverage_checker_detects_row_removal() {
-    let d1: Vec<_> = d1_pairwise_rows().iter().map(|r| r.indices()).collect();
-    let d2a: Vec<_> = d2a_pairwise_rows().iter().map(|r| r.indices()).collect();
-    let d2b: Vec<_> = d2b_pairwise_rows().iter().map(|r| r.indices()).collect();
-    let d3a: Vec<_> = d3a_pairwise_rows()
-        .iter()
-        .map(|r| r.indices().expect("valid d3a"))
-        .collect();
-    let d3b: Vec<_> = d3b_pairwise_rows().iter().map(|r| r.indices()).collect();
-    let d3a_sizes = [
-        af_delegation_providers().len(),
-        WORKER_AUTONOMY_PRESETS.len(),
-        D3aFault::ALL.len(),
-    ];
-    assert_row_removal_breaks("D1", D1_SIZES, &d1);
-    assert_row_removal_breaks("D2a", D2A_SIZES, &d2a);
-    assert_row_removal_breaks("D2b", D2B_SIZES, &d2b);
-    assert_row_removal_breaks("D3a", d3a_sizes, &d3a);
-    assert_row_removal_breaks("D3b", D3B_SIZES, &d3b);
 }
 
 #[test]

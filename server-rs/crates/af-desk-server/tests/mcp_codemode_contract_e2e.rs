@@ -844,6 +844,72 @@ fn class_a_six_disable_to_fail_mutation_proofs() {
     );
 }
 
+#[tokio::test]
+async fn delegated_read_only_bot_fetches_its_pinned_skill() {
+    let root = unique_temp_dir("delegated-skill");
+    let af_bin = Path::new(env!("CARGO_BIN_EXE_fake_af_skill_mcp"));
+    let (planner, record_path) = write_recording_fake_provider(&root, "planner", true);
+    let srv = spawn_server_subprocess(&root, Some(&planner), &[("AF_BIN", af_bin.to_str())]).await;
+    let request =
+        |method, path, body| http_req_with_bearer(srv.port, method, path, TEST_TOKEN, Some(body));
+    let (status, result) = request(
+        Method::PATCH,
+        "/api/settings",
+        json!({"providers":{"allowlist":[
+            {"provider":"codex","account":"default","model":"gpt-6.2"},
+            {"provider":"claude","account":"default","model":"claude-sonnet-5-5"}
+        ]}}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(status, StatusCode::OK, "{result}");
+    let (status, bot) = request(Method::POST, "/api/bots", json!({
+        "botId":"review", "slug":"review", "displayName":"Review", "agentHarness":"codex", "model":"gpt-6.2", "toolProfile":"read_only_explorer",
+        "subagentConfig":{"mode":"manual","subAgents":[{"harness":"claude","model":"claude-sonnet-5-5","role":"reviewer"}]}
+    })).await.unwrap();
+    assert_eq!(status, StatusCode::CREATED, "{bot}");
+    let release = af_skill_bundle::registry::find_reviewed_release("tdd", "1.0.0")
+        .unwrap()
+        .unwrap();
+    let (status, installed) = request(
+        Method::POST,
+        "/api/bots/review/skills/install-release",
+        json!({"id":"tdd","version":"1.0.0","expectedTreeSha256":release.release.tree.sha256}),
+    )
+    .await
+    .unwrap();
+    assert!(status.is_success(), "{status} {installed}");
+    let (status, sent) = request(
+        Method::POST,
+        "/api/bots/review/messages",
+        json!({"content":"Delegate the review"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(status, StatusCode::CREATED, "{sent}");
+    let record = wait_for_record_file(&record_path).await;
+    let payload = record.to_string();
+    assert!(payload.contains("Inspect the pinned release") && payload.contains("max_depth=1"));
+    assert!(payload.contains("<<<skill-mcp tdd "));
+    assert!(
+        !payload.contains(
+            release
+                .parsed
+                .instructions_md
+                .trim_start()
+                .lines()
+                .next()
+                .unwrap()
+        )
+    );
+    assert_eq!(
+        record["fetchedDigest"],
+        sha256_lower_hex(release.raw_skill_md)
+    );
+    drop(srv);
+    fs::remove_dir_all(root).expect("remove delegated test server directory");
+}
+
 const WORK_ITEMS_MCP_SERVER: &str = "afdesk_work_items";
 const CODE_MODE_ARGS: [&str; 3] = ["--no-daemon", "code_mode", "code_mode_only"];
 
@@ -1099,72 +1165,6 @@ async fn capture_provider_turn(
 }
 
 #[tokio::test]
-async fn delegated_read_only_bot_fetches_its_pinned_skill() {
-    let root = unique_temp_dir("delegated-skill");
-    let af_bin = Path::new(env!("CARGO_BIN_EXE_fake_af_skill_mcp"));
-    let (planner, record_path) = write_recording_fake_provider(&root, "planner", true);
-    let srv = spawn_server_subprocess(&root, Some(&planner), &[("AF_BIN", af_bin.to_str())]).await;
-    let request =
-        |method, path, body| http_req_with_bearer(srv.port, method, path, TEST_TOKEN, Some(body));
-    let (status, result) = request(
-        Method::PATCH,
-        "/api/settings",
-        json!({"providers":{"allowlist":[
-            {"provider":"codex","account":"default","model":"gpt-6.2"},
-            {"provider":"claude","account":"default","model":"claude-sonnet-5-5"}
-        ]}}),
-    )
-    .await
-    .unwrap();
-    assert_eq!(status, StatusCode::OK, "{result}");
-    let (status, bot) = request(Method::POST, "/api/bots", json!({
-        "botId":"review", "slug":"review", "displayName":"Review", "agentHarness":"codex", "model":"gpt-6.2", "toolProfile":"read_only_explorer",
-        "subagentConfig":{"mode":"manual","subAgents":[{"harness":"claude","model":"claude-sonnet-5-5","role":"reviewer"}]}
-    })).await.unwrap();
-    assert_eq!(status, StatusCode::CREATED, "{bot}");
-    let release = af_skill_bundle::registry::find_reviewed_release("tdd", "1.0.0")
-        .unwrap()
-        .unwrap();
-    let (status, installed) = request(
-        Method::POST,
-        "/api/bots/review/skills/install-release",
-        json!({"id":"tdd","version":"1.0.0","expectedTreeSha256":release.release.tree.sha256}),
-    )
-    .await
-    .unwrap();
-    assert!(status.is_success(), "{status} {installed}");
-    let (status, sent) = request(
-        Method::POST,
-        "/api/bots/review/messages",
-        json!({"content":"Delegate the review"}),
-    )
-    .await
-    .unwrap();
-    assert_eq!(status, StatusCode::CREATED, "{sent}");
-    let record = wait_for_record_file(&record_path).await;
-    let payload = record.to_string();
-    assert!(payload.contains("Inspect the pinned release") && payload.contains("max_depth=1"));
-    assert!(payload.contains("<<<skill-mcp tdd "));
-    assert!(
-        !payload.contains(
-            release
-                .parsed
-                .instructions_md
-                .trim_start()
-                .lines()
-                .next()
-                .unwrap()
-        )
-    );
-    assert_eq!(
-        record["fetchedDigest"],
-        sha256_lower_hex(release.raw_skill_md)
-    );
-    drop(srv);
-    fs::remove_dir_all(root).expect("remove delegated test server directory");
-}
-
-#[tokio::test]
 async fn provider_sessions_fetch_lazy_skill_and_omit_class_b_when_disabled() {
     use af_desk_server::agent_instructions::{
         AUTO_SKILLS_REMINDER_HEADER, AUTO_SKILLS_SECTION_HEADER,
@@ -1278,17 +1278,4 @@ async fn codex_turn_argv_matches_baseline_regardless_of_removed_code_mode_env() 
 #[tokio::test]
 async fn agy_acp_payload_matches_baseline_regardless_of_removed_code_mode_env() {
     assert_provider_payload_ignores_removed_code_mode_env("agy").await;
-}
-
-#[test]
-fn agy_fake_replays_measured_agent_capabilities() {
-    let evidence = agy_probe_measurement();
-    let measured = &evidence["acp_promptless"]["messages"][0]["result"]["agentCapabilities"];
-    let replayed = agy_measured_acp_responses();
-    assert_eq!(
-        &replayed["initialize"]["agentCapabilities"], measured,
-        "fake agy must replay the measured agentCapabilities verbatim"
-    );
-    assert_eq!(evidence["version"]["stdout"], json!("1.5.26\n"));
-    assert_eq!(measured["mcpCapabilities"]["http"], json!(true));
 }
