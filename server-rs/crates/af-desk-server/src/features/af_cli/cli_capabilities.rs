@@ -502,15 +502,24 @@ impl AfCliCapabilityProbe {
                 .filter(|s| !s.is_empty())
                 .map(PathBuf::from)
         });
-        self.probe_resolved_executable(
-            req.home_dir,
-            req.cwd,
-            &exe_path,
+        let caps = self
+            .probe_resolved_executable(
+                req.home_dir,
+                req.cwd,
+                &exe_path,
+                state_root.clone(),
+                req.isolation_active,
+                req.force_refresh,
+            )
+            .await;
+        *self
+            .last_primary_key
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(CacheKey {
+            executable_path: exe_path,
             state_root,
-            req.isolation_active,
-            req.force_refresh,
-        )
-        .await
+        });
+        caps
     }
 
     async fn probe_resolved_executable(
