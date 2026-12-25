@@ -69,11 +69,11 @@ public enum UserFacingCopy {
         guard let trimmed = rawReason?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
             return nil
         }
-        let normalized = trimmed.lowercased()
-        if isManualHaltReason(normalized) {
+        let code = trimmed.prefix(while: { $0 != ":" }).lowercased()
+        if isManualHaltReason(code) {
             return "사용자가 대화를 멈췄습니다."
         }
-        switch normalized {
+        switch code {
         case "estop", "estop_active", "e_estop":
             return "전체 봇 멈춤으로 중단되었습니다."
         case "loop_detected", "max_hops", "hop_limit", "halted_loop":
@@ -82,6 +82,28 @@ public enum UserFacingCopy {
             return "토큰 예산 한도에 도달해 중단되었습니다."
         case "timeout", "turn_timeout":
             return "응답 시간을 초과해 중단되었습니다."
+        case "owner_stopped":
+            return "사용자가 대화를 멈췄습니다."
+        case "owner_deleted":
+            return "사용자가 대화를 삭제해 중단되었습니다."
+        case "max_hops_exceeded":
+            return "봇끼리 주고받을 수 있는 횟수를 넘어 멈췄습니다."
+        case "duplicate_edge", "duplicate_brief":
+            return "같은 전달이 되풀이되어 멈췄습니다."
+        case "max_bot_visits_exceeded":
+            return "한 봇에게 전달이 너무 많이 몰려 멈췄습니다."
+        case "room_member_unavailable":
+            return "대화의 봇을 사용할 수 없어 중단되었습니다."
+        case "room_attachment_unavailable":
+            return "첨부 파일이나 자료를 불러오지 못해 중단되었습니다."
+        case "room_target_unavailable":
+            return "답장할 대상 봇을 사용할 수 없어 중단되었습니다."
+        case "room_admission_failed":
+            return "봇 실행을 시작하지 못해 중단되었습니다."
+        case "room_queue_launch_uncertain":
+            return "대기열 실행 상태를 확인하지 못해 중단되었습니다."
+        case "invalid_reply_target":
+            return "답장 대상 설정이 올바르지 않아 중단되었습니다."
         default:
             if containsHangul(trimmed) { return trimmed }
             return "실행이 중단되었습니다."
