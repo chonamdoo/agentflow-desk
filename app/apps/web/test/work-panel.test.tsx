@@ -176,7 +176,7 @@ describe("work panel", () => {
     await startSplit();
     fireEvent.click(row("신청 화면에 모집 기간 표시"));
     await screen.findByTestId("work-assigned", undefined, { timeout: 10_000 });
-    expect(panelTabs()).toEqual([t("work.tab"), "Work Items", "Issue / PR", "Details"]);
+    expect(panelTabs()).toEqual([t("work.tab"), "To-do", "Issue / PR", "Details"]);
     fireEvent.click(screen.getByRole("tab", { name: "Details" }));
     expect(await screen.findByTestId("details-panel")).toBeTruthy();
     fireEvent.click(screen.getByRole("tab", { name: "Issue / PR" }));

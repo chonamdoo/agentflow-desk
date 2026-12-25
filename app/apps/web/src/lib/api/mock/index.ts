@@ -1,11 +1,7 @@
 import {
-  AF_CANCELLATION_STAGE_LABEL,
-  AF_DIAGNOSIS_VERDICT_LABEL,
   AF_INBOX_READ_ONLY_CODE,
   AfAttachRetryRequest,
   type AfAttachRetryResponse,
-  type AfState,
-  DEFAULT_UI_REFLECT_DEADLINE_MS,
   FeatureStatusResponseSchema,
   type MessageSender,
   Settings,
@@ -13,6 +9,7 @@ import {
   utf8ByteLength,
 } from "@codeden/contracts";
 import { providerAvailability } from "@/components/composer/model-picker/logic";
+import { mockBotBackupsApi } from "../bot-backups-api";
 import type { CodeDenClient } from "../client";
 import { mockDecisionMetricsApi } from "../decision-metrics-api";
 import { mockDiagnosticsApi } from "../diagnostics-api";
@@ -20,6 +17,7 @@ import { ApiRequestError } from "../http";
 import { mockIncidentsApi } from "../incidents-api";
 import { createMockProviderAccountsApi } from "../provider-accounts-api";
 import { mockQaApi } from "../qa-api";
+import { mockSelfImprovementApi } from "../self-improvement-api";
 import { mockStudiosApi } from "../studios-api";
 import { mockAfCompositionsApi } from "./af-compositions";
 import { startAmbient } from "./ambient";
@@ -834,73 +832,13 @@ export function createMockClient(opts: MockClientOptions = {}): CodeDenClient {
         restarting: true as const,
       };
     },
-    async getAfState(): Promise<AfState> {
-      return (
-        world.snapshot.af ?? {
-          state_root: null,
-          host_state_root: null,
-          state_root_mismatch: false,
-          state_root_warning: null,
-          hold: null,
-          projects: [],
-          cards: [],
-          runs: [],
-        }
-      );
-    },
-    async getAfDiagnostics() {
-      return {
-        enabled: true,
-        defaultUiDeadlineMs: DEFAULT_UI_REFLECT_DEADLINE_MS,
-        traces: [],
-        drafts: [],
-        summary: { deskDrafts: 0, coreDrafts: 0 as const },
-      };
-    },
-    async compareAfDiagnostics(input) {
-      return {
-        enabled: true,
-        targetKey: `${input.projectId}:mock`,
-        triggerSource: input.triggerSource ?? "terminal",
-        stage: "unknown" as const,
-        stageLabel: AF_CANCELLATION_STAGE_LABEL.unknown,
-        verdict: "insufficient_evidence" as const,
-        verdictLabel: AF_DIAGNOSIS_VERDICT_LABEL.insufficient_evidence,
-        reasonCode: "mock_mode",
-        coreCardState: null,
-        uiCardState: input.uiCardState,
-        timings: {
-          buttonToAfResponseMs: null,
-          afResponseToBoardSnapshotMs: null,
-          watchNotifiedAtObserved: false,
-          watchToBoardSnapshotMs: null,
-          boardSnapshotToUiRenderMs: null,
-          elapsedSinceBoardSnapshotMs: null,
-          observationSource: null,
-        },
-        uiDeadlineMs: input.uiDeadlineMs ?? DEFAULT_UI_REFLECT_DEADLINE_MS,
-        deskDraftsCreated: 0,
-        coreDraftsCreated: 0 as const,
-        draft: null,
-        coreEvidence: {
-          found: false,
-          coreCardState: null,
-          desired: null,
-          intentPending: null,
-          cleanupPendingCount: null,
-          requestState: null,
-        },
-      };
-    },
-    async reportAfRender() {},
-    async toggleAfDiagnostics(enabled) {
-      return { enabled };
-    },
     incidents: mockIncidentsApi(),
     qa: mockQaApi(),
     studios: mockStudiosApi(),
     decisionMetrics: mockDecisionMetricsApi(),
     diagnostics: mockDiagnosticsApi(),
+    botBackups: mockBotBackupsApi(),
+    selfImprovement: mockSelfImprovementApi(),
     ...workbenchApi(world),
     ...mockFeatureApis(world),
     ...mockAfCompositionsApi(world),

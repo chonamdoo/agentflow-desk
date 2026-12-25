@@ -191,6 +191,10 @@ export const enShell = {
   "ambient.cancel": "Cancel",
   "ambient.connecting": "Connecting",
   "ambient.offline": "Offline",
+  "request.offline": "Couldn't reach the server. Check the connection and try again.",
+  "request.retry": "Try again",
+  "request.failed": "The request didn't go through. Try again.",
+  "request.ownerOnly": "Only the owner can do this. Use the owner's desktop session.",
   "ambient.gradeTitle": "Containment grade for active scopes",
   "ambient.quotaUsedTitle": "Showing used quota — click to switch to remaining %",
   "ambient.quotaRemainingTitle": "Showing remaining quota — click to switch to used %",
@@ -315,6 +319,19 @@ export const enShell = {
   "diff.restoreFileRemoves": "Restoring deletes this file.",
   "diff.restoreFileConfirm": "Restore",
   "transcript.latest": "Latest",
+  "workItems.aiTodos.title": "AI to-do {done}/{total}",
+  "workItems.myTodos.title": "My to-dos",
+  "workItems.reopen": "Reopen",
+  "workItems.error.readOnly": "You can't add or change to-dos in read-only mode.",
+  "workItems.error.revisionConflict":
+    "This to-do was changed somewhere else first. Loaded the latest list. ({code})",
+  "workItems.error.unmetDependencies":
+    "Prerequisite to-dos are still open. Loaded the latest list. ({code})",
+  "workItems.error.terminalRevivalBlocked":
+    "This to-do is already finished and can't be changed. Loaded the latest list. ({code})",
+  "workItems.error.duplicate": "Duplicate to-do request was rejected. ({code})",
+  "workItems.error.conflictOther":
+    "Can't apply this change right now. Loaded the latest list. ({code})",
   "common.close": "Close",
   "common.delete": "Delete",
   "common.edit": "Edit",

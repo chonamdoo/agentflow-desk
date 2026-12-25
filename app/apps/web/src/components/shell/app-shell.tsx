@@ -1,4 +1,4 @@
-import type { DesktopRemoteDisconnect, Snapshot } from "@codeden/contracts";
+import type { Snapshot } from "@codeden/contracts";
 import { Link, Outlet, useNavigate, useParams, useRouterState } from "@tanstack/react-router";
 import { PanelRight } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
@@ -21,8 +21,7 @@ import { useClientDisconnected } from "@/lib/offline-guard";
 import { useProject, useSession, useSnapshot } from "@/lib/queries";
 import { hasRightPanel } from "@/lib/session-workspace";
 import { isSetupCompleted } from "@/lib/setup-compat";
-import { keepOpenOnToast, useToggleRightPanel } from "@/lib/side-chat";
-import { cn } from "@/lib/utils";
+import { focusParentAfterSheet, keepOpenOnToast, useToggleRightPanel } from "@/lib/side-chat";
 import { useViewport, useWindowWidth } from "@/lib/viewport";
 import { hasStartedTasks, useWorkBoard } from "@/lib/work-tasks";
 import {
@@ -36,12 +35,10 @@ import { useUiStore } from "@/stores/ui";
 import { useWorkSeenStore } from "@/stores/work-seen";
 import { AmbientStatusFooter, AmbientTopBar } from "./ambient-bar";
 import { CommandPalette } from "./command-palette";
-import { FirstRunAfBanner } from "./first-run-af-banner";
 import { HostDisconnectBanner, HostModeBanner } from "./host-mode-banner";
 import { LiveEffects } from "./live-effects";
 import { MobileBottomNav, MobileNavButton, MobileNavDrawer } from "./mobile-nav";
 import { ProjectTitleMenu } from "./project-title-menu";
-import { RemoteDisconnectBanner, useRemoteDisconnect } from "./remote-disconnect-banner";
 import { ResizeHandle } from "./resize-handle";
 import { useShellChromeMode } from "./shell-routes";
 import { ShortcutsDialog, useGlobalShortcuts } from "./shortcuts";
@@ -88,10 +85,8 @@ function InitialConnection() {
 export function AppShell() {
   const { data, isLoading, failureCount, errorUpdatedAt } = useSnapshot();
   const offline = useClientDisconnected();
-  const remoteDisconnect = useRemoteDisconnect();
   useFirstRunRedirect(data);
-  const waiting =
-    isLoading && failureCount === 0 && errorUpdatedAt === 0 && !offline && !remoteDisconnect;
+  const waiting = isLoading && failureCount === 0 && errorUpdatedAt === 0 && !offline;
   const [entered, setEntered] = useState(!waiting);
   if (!waiting && !entered) setEntered(true);
   return (
@@ -101,7 +96,7 @@ export function AppShell() {
         <InitialConnection />
       ) : (
         <DecisionMetricsProvider>
-          <Workspace remoteDisconnect={remoteDisconnect} />
+          <Workspace />
         </DecisionMetricsProvider>
       )}
     </>
@@ -113,7 +108,7 @@ export function AppShell() {
  * (§13). On phones and portrait tablets the sidebar is a drawer and the right panel a
  * full-screen sheet; touch tablets in landscape keep the icon rail and an overlay panel.
  */
-function Workspace({ remoteDisconnect }: { remoteDisconnect: DesktopRemoteDisconnect | null }) {
+function Workspace() {
   const layout = useLayoutStore();
   const viewport = useViewport();
   const viewportWidth = useWindowWidth();
@@ -218,7 +213,6 @@ function Workspace({ remoteDisconnect }: { remoteDisconnect: DesktopRemoteDiscon
     sideChatParentId && (hasWorkbench || hasSideChat || hasChild || workOwnerId)
       ? sideChatParentId
       : null;
-  const isDisconnected = Boolean(remoteDisconnect);
 
   const effectiveBottomChrome =
     isSettingsRoute && !shellChrome.isPhone ? "route-footer" : shellChrome.bottomChrome;
@@ -232,12 +226,7 @@ function Workspace({ remoteDisconnect }: { remoteDisconnect: DesktopRemoteDiscon
       className="flex h-dvh overflow-hidden bg-[var(--bg)] text-[var(--fg)]"
     >
       {inlineSidebar ? (
-        <div
-          key="shell-sidebar"
-          inert={isDisconnected || undefined}
-          aria-disabled={isDisconnected || undefined}
-          className={cn("flex shrink-0", isDisconnected && "pointer-events-none opacity-60")}
-        >
+        <div key="shell-sidebar" className="flex shrink-0">
           {collapsed ? (
             <SidebarRail onExpand={viewport.railNav ? () => setNavOpen(true) : undefined} />
           ) : (
@@ -265,16 +254,7 @@ function Workspace({ remoteDisconnect }: { remoteDisconnect: DesktopRemoteDiscon
           key="shell-main"
           className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
         >
-          <RemoteDisconnectBanner disconnect={remoteDisconnect} />
-          <div
-            inert={isDisconnected || undefined}
-            aria-disabled={isDisconnected || undefined}
-            data-testid={isDisconnected ? "remote-disconnected-surface" : undefined}
-            className={cn(
-              "flex min-h-0 flex-1 flex-col",
-              isDisconnected && "pointer-events-none opacity-60",
-            )}
-          >
+          <div className="flex min-h-0 flex-1 flex-col">
             {pmProject ? (
               <div className="pm-start-bar">
                 {shellChrome.isPhone ? (
@@ -301,7 +281,6 @@ function Workspace({ remoteDisconnect }: { remoteDisconnect: DesktopRemoteDiscon
             )}
             <HostDisconnectBanner />
             <HostModeBanner />
-            <FirstRunAfBanner />
             <UpdateBanner />
             <AfHoldBanner globalOnly />
             <AfUnregisteredScopesBanner />
@@ -333,20 +312,14 @@ function Workspace({ remoteDisconnect }: { remoteDisconnect: DesktopRemoteDiscon
             <SheetContent
               side="right"
               showCloseButton={false}
+              onCloseAutoFocus={focusParentAfterSheet}
               className="gap-0 p-0 data-[side=right]:w-full data-[side=right]:sm:max-w-none md:data-[side=right]:w-[min(42rem,85vw)]"
               data-testid="right-sheet"
               onInteractOutside={keepOpenOnToast}
             >
               <SheetTitle className="sr-only">Session panel</SheetTitle>
               <SheetDescription className="sr-only">Diff, files, browser and more</SheetDescription>
-              <div
-                inert={isDisconnected || undefined}
-                aria-disabled={isDisconnected || undefined}
-                className={cn(
-                  "flex min-h-0 flex-1 flex-col",
-                  isDisconnected && "pointer-events-none opacity-60",
-                )}
-              >
+              <div className="flex min-h-0 flex-1 flex-col">
                 <RightPanel sessionId={panel} width="100%" />
               </div>
             </SheetContent>
@@ -363,9 +336,7 @@ function Workspace({ remoteDisconnect }: { remoteDisconnect: DesktopRemoteDiscon
               className="-mr-[var(--shell-stroke)]"
             />
             <div
-              inert={isDisconnected || undefined}
-              aria-disabled={isDisconnected || undefined}
-              className={cn("flex shrink-0", isDisconnected && "pointer-events-none opacity-60")}
+              className="flex shrink-0"
               style={
                 layout.rightWidth === null
                   ? {
@@ -381,13 +352,13 @@ function Workspace({ remoteDisconnect }: { remoteDisconnect: DesktopRemoteDiscon
           </>
         )}
       </div>
-      {!isDisconnected && (viewport.drawerNav || viewport.railNav) && <MobileNavDrawer />}
-      {!isDisconnected && <CommandPalette />}
-      {!isDisconnected && <AddProjectDialog />}
-      {!isDisconnected && <HandoffDialog />}
-      {!isDisconnected && <ReviewDialog />}
-      {!isDisconnected && <WorktreeRemovalDialog />}
-      {!isDisconnected && <StopAllDialog />}
+      {(viewport.drawerNav || viewport.railNav) && <MobileNavDrawer />}
+      <CommandPalette />
+      <AddProjectDialog />
+      <HandoffDialog />
+      <ReviewDialog />
+      <WorktreeRemovalDialog />
+      <StopAllDialog />
       <ShortcutsDialog />
       <SetupFixDialogHost />
     </div>

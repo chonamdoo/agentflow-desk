@@ -919,13 +919,12 @@ export function createMockProviderAccountsApi(): ProviderAccountsApi {
       );
     },
     async reorder(accountIds) {
-      const byId = new Map(items.map((entry) => [entry.account.id, entry]));
-      items = accountIds
-        .map((id, idx) => {
-          const hit = byId.get(id);
-          return hit ? { ...hit, account: { ...hit.account, priority: idx } } : undefined;
+      items = items
+        .map((entry) => {
+          const priority = accountIds.indexOf(entry.account.id);
+          return priority < 0 ? entry : { ...entry, account: { ...entry.account, priority } };
         })
-        .filter((x): x is ProviderAccountWithStatus => x !== undefined);
+        .sort((x, y) => x.account.priority - y.account.priority);
       return items;
     },
     async probe(id) {

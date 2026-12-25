@@ -19,7 +19,6 @@ import type {
   BrowserScreencastSettings,
   BrowserServerMessage,
   BrowserTabResponse,
-  BrowserTabsResponse,
   BrowserViewportSize,
   DevServersResponse,
   GithubConnection,
@@ -56,11 +55,8 @@ import type {
   McpServerWriteResponse,
   MergePrRequest,
   MergePrResponse,
-  Notice,
-  Overview,
   PlannedWorkflow,
   ProjectStatusResponse,
-  ProposedSwarmBatches,
   RoleMessageResponse,
   SecretsStatus,
   Session,
@@ -127,7 +123,6 @@ export interface BrowserApi {
   /** `native`: the desktop window asks (prefer native views for a browser not open yet). */
   open(sessionId: string, url?: string, native?: boolean): Promise<BrowserOpenResponse>;
   close(sessionId: string): Promise<void>;
-  tabs(sessionId: string): Promise<BrowserTabsResponse>;
   newTab(sessionId: string, url?: string): Promise<BrowserTabResponse>;
   closeTab(sessionId: string, tabId: string): Promise<void>;
   activateTab(sessionId: string, tabId: string): Promise<void>;
@@ -137,7 +132,6 @@ export interface BrowserApi {
     action: BrowserHistoryRequest["action"],
     tabId?: string,
   ): Promise<{ url: string }>;
-  viewport(sessionId: string, width: number, height: number): Promise<void>;
   openDevServer(sessionId: string, port: number, path?: string): Promise<BrowserTabResponse>;
   devServers(probe?: number[]): Promise<DevServersResponse>;
 }
@@ -378,7 +372,6 @@ export interface SwarmBatchRetryResponse {
 
 /** `/api/orchestration/*`: the orchestrator and PM chats, digests and notices. */
 export interface OrchestrationApi {
-  proposedBatches(projectId: string): Promise<ProposedSwarmBatches>;
   listBatches(
     projectId: string,
     opts?: { state?: SwarmBatchListFilter; limit?: number },
@@ -422,12 +415,6 @@ export interface OrchestrationApi {
     workTasks?: WorkTasksArchiveChoice,
   ): Promise<StartFreshRoleResponse>;
   projectStatus(projectId: string): Promise<ProjectStatusResponse>;
-  overview(): Promise<Overview>;
-  notices(query?: {
-    projectId?: string;
-    target?: OrchestrationRole;
-    limit?: number;
-  }): Promise<Notice[]>;
 }
 
 export type GithubState = GithubListQuery["state"];

@@ -38,7 +38,6 @@ import {
   BotMemoryListSchema,
   type BotMemoryPack,
   BotMemoryPackSchema,
-  BotMemoryProposeResponseSchema,
   type BotMemoryReceipt,
   BotMemoryReceiptSchema,
 } from "./dashboard-memory-schemas";
@@ -292,13 +291,6 @@ export function deleteBotDashboard(botId: string, signal?: AbortSignal) {
   });
 }
 
-export function deleteBotDashboardResource(botId: string, signal?: AbortSignal) {
-  return requestJson(botPath(botId, "dashboard"), BotDashboardDeleteResponseSchema, {
-    method: "DELETE",
-    signal,
-  });
-}
-
 export function restoreBotDashboard(botId: string, signal?: AbortSignal) {
   return requestJson(botPath(botId, "dashboard/restore"), BotDashboardRestoreResponseSchema, {
     method: "POST",
@@ -366,28 +358,6 @@ export function createBotMemoryNote(
   signal?: AbortSignal,
 ): Promise<BotMemoryReceipt> {
   return requestJson(botPath(botId, "memory"), BotMemoryReceiptSchema, {
-    method: "POST",
-    body: input,
-    signal,
-  });
-}
-
-export interface ProposeBotMemoryNoteInput {
-  noteId?: string;
-  sourceRunId: string;
-  title: string;
-  body: string;
-  sourceTaint?: number;
-  sourceRef?: string | null;
-  scopeRef?: string | null;
-}
-
-export function proposeBotMemoryNote(
-  botId: string,
-  input: ProposeBotMemoryNoteInput,
-  signal?: AbortSignal,
-) {
-  return requestJson(botPath(botId, "memory/propose"), BotMemoryProposeResponseSchema, {
     method: "POST",
     body: input,
     signal,

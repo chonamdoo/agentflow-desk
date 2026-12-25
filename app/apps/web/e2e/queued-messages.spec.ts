@@ -20,8 +20,16 @@ const argTags = [...args.join(" ").matchAll(/AFX-([A-Z0-9]+)/g)];
 let input;
 const readInput = () =>
   (input ??= createInterface({input: process.stdin, crlfDelay: Infinity})[Symbol.asyncIterator]());
-const firstLine = argTags.length > 0 ? "" : ((await readInput().next()).value ?? "");
-const tags = argTags.length > 0 ? argTags : [...firstLine.matchAll(/AFX-([A-Z0-9]+)/g)];
+const streamInput = args.some((a, i) => a === "--input-format" && args[i + 1] === "stream-json");
+let stdinText = "";
+if (argTags.length === 0) {
+  if (streamInput) {
+    stdinText = (await readInput().next()).value ?? "";
+  } else {
+    for await (const line of readInput()) stdinText += line + "\n";
+  }
+}
+const tags = argTags.length > 0 ? argTags : [...stdinText.matchAll(/AFX-([A-Z0-9]+)/g)];
 const tag = tags.at(-1)?.[1] ?? "NONE";
 const dir = dirname(process.argv[1]);
 const mark = (msg) => appendFileSync(join(dir, "hits"), msg + "\n");

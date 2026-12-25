@@ -285,7 +285,7 @@ export function ComposerBox({
     }
     if (!shouldFocus) return;
     const field = ref.current;
-    if (!isSafelyFocusable(field) || hasOpenModalDialog()) return;
+    if (!isSafelyFocusable(field) || hasOpenModalDialog(field)) return;
     field.focus();
     const end = field.value.length;
     field.setSelectionRange(end, end);
