@@ -104,6 +104,7 @@ import { useI18n } from "@/lib/i18n";
 import { onBotChatMessageEvent, onBotEvent, onLiveEvent } from "@/lib/realtime";
 import { isViewOnlyReason } from "@/lib/view-only";
 import { useViewport } from "@/lib/viewport";
+import { subscribeBotConversationAuthAndScope } from "@/stores/bot-conversation-scope";
 import { useBotConversationSendStore } from "@/stores/bot-conversation-send";
 import { useBotConversationStopStore } from "@/stores/bot-conversation-stop";
 import { useBotDraftSendError } from "@/stores/bot-drafts";
@@ -351,6 +352,9 @@ function ScopedBotsPage({
   const loadRoomDetailRef = useRef<(roomId: string, signal?: AbortSignal) => Promise<void>>(
     async () => undefined,
   );
+  const loadBotScopeRef = useRef<(botId: string, signal?: AbortSignal) => Promise<void>>(
+    async () => undefined,
+  );
 
   useEffect(() => {
     if (routeBotId) {
@@ -588,14 +592,8 @@ function ScopedBotsPage({
 
   useEffect(() => {
     mountedRef.current = true;
-    const unsubscribeScope = useConnectionStore.subscribe((current, previous) => {
-      if (
-        (current.auth === "unauthorized" && previous.auth !== "unauthorized") ||
-        (previous.hostInstanceId !== null && current.hostInstanceId !== previous.hostInstanceId) ||
-        (previous.accountScope !== null && current.accountScope !== previous.accountScope) ||
-        (previous.draftScope !== null &&
-          (!current.draftScope || !sameDraftScope(previous.draftScope, current.draftScope)))
-      ) {
+    const unsubscribeScope = subscribeBotConversationAuthAndScope({
+      purgeAll: () => {
         botScopeSeqRef.current += 1;
         botTranscriptsRef.current = {};
         setBotTranscriptsByBotId({});
@@ -603,7 +601,21 @@ function ScopedBotsPage({
         setBotRunsByBotId({});
         setGenUiBlocksByBotId({});
         setStreamingMessageByBotId({});
-      }
+        queueMicrotask(() => {
+          const conn = useConnectionStore.getState();
+          const currentBotId = effectiveSelectedBotIdRef.current;
+          if (
+            !mountedRef.current ||
+            !currentBotId ||
+            conn.auth !== "ok" ||
+            conn.disconnected ||
+            conn.checkingDrafts
+          ) {
+            return;
+          }
+          void loadBotScopeRef.current(currentBotId);
+        });
+      },
     });
     return () => {
       mountedRef.current = false;
@@ -823,6 +835,7 @@ function ScopedBotsPage({
     },
     [commitTranscript],
   );
+  loadBotScopeRef.current = loadBotScope;
 
   const handleLoadOlderMessages = useCallback(async () => {
     const botId = effectiveSelectedBotIdRef.current;
@@ -1820,6 +1833,7 @@ function ScopedBotsPage({
         hydrationAbortRef.current?.abort();
         const createdItem = mapApiBotToRosterItem(result.bot);
         botScopeSeqRef.current += 1;
+        setScopedLibraryByBotId({});
         closePage();
         setBots((prev) => [...prev, createdItem]);
         setSelectedBotId(createdItem.botId);
@@ -1878,6 +1892,7 @@ function ScopedBotsPage({
         if (result.botId) {
           if (result.botId !== effectiveSelectedBotIdRef.current) {
             botScopeSeqRef.current += 1;
+            setScopedLibraryByBotId({});
             closePage();
           }
           setSelectedBotId(result.botId);
@@ -2349,6 +2364,7 @@ function ScopedBotsPage({
             if (botId) {
               if (botId !== effectiveSelectedBotIdRef.current) {
                 botScopeSeqRef.current += 1;
+                setScopedLibraryByBotId({});
                 closePage();
               }
               setSelectedBotId(botId);
