@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt::{self, Write as _};
 use std::future::pending;
@@ -633,18 +634,32 @@ pub fn resolve_bot_provider(
     })
 }
 
+pub(crate) use crate::bot_shared::read_bot_settings_or_empty;
 pub use crate::bot_shared::resolve_bot_provider_target;
 pub use crate::bot_shared::resolve_bot_provider_target_with;
+pub use crate::bot_shared::resolve_bot_provider_target_with_settings;
+
+pub fn resolve_bot_provider_with_settings<'a>(
+    db: &DeskDb,
+    pref: BotProviderPreference,
+    disabled: &[String],
+    read_settings: impl FnOnce() -> Cow<'a, Value>,
+) -> Result<(String, Option<String>, Option<String>), DbError> {
+    let (provider_id, model, account_id) =
+        resolve_bot_provider_target_with_settings(db, pref, read_settings)?;
+    af_protocol::policy::provider_decision(&provider_id, disabled)
+        .map_err(crate::policy_shadow::stop_deny_db_error)?;
+    Ok((provider_id, model, account_id))
+}
 
 pub fn resolve_bot_provider_with(
     db: &DeskDb,
     pref: BotProviderPreference,
     disabled: &[String],
 ) -> Result<(String, Option<String>, Option<String>), DbError> {
-    let (provider_id, model, account_id) = resolve_bot_provider_target_with(db, pref)?;
-    af_protocol::policy::provider_decision(&provider_id, disabled)
-        .map_err(crate::policy_shadow::stop_deny_db_error)?;
-    Ok((provider_id, model, account_id))
+    resolve_bot_provider_with_settings(db, pref, disabled, || {
+        Cow::Owned(read_bot_settings_or_empty(db))
+    })
 }
 
 pub fn bot_turn_context_for_direct_body(bot: &Value, body: &Value) -> BotTurnContext {
