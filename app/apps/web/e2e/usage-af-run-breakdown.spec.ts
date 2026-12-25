@@ -379,6 +379,12 @@ esac
     });
 
     await page.setViewportSize({ width: 1600, height: 900 });
+    await page.evaluate(() =>
+      localStorage.setItem(
+        "codeden.layout",
+        JSON.stringify({ state: { rightOpen: false }, version: 0 }),
+      ),
+    );
     await page.goto(`${liveServer.url}/sessions/${archivedId}`);
     await expect(
       page.getByTestId("session-github-badges").locator('[data-checks="success"]'),
