@@ -21,6 +21,7 @@ import { type CSSProperties, memo, useCallback, useRef, useState } from "react";
 import { toast } from "sonner";
 import { resolveAuthoritativeCardState } from "@/components/af/af-run-truth";
 import { StatusDot } from "@/components/common/status-dot";
+import { DeleteSessionDialog } from "@/components/thread/delete-session-dialog";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -208,14 +209,19 @@ function SessionTaskMenuRow({
   const actions = useSessionActions(session);
   const menu = useRowMenu();
   const [renaming, setRenaming] = useState(false);
+  const [deleteOpen, setDeleteOpen] = useState(false);
   const renameDoneRef = useRef(false);
   const renameFocusedRef = useRef(false);
   const rowRef = useRef<HTMLDivElement>(null);
-  const entries = sessionMenuEntries(actions, () => {
-    renameDoneRef.current = false;
-    renameFocusedRef.current = false;
-    setRenaming(true);
-  });
+  const entries = sessionMenuEntries(
+    actions,
+    () => {
+      renameDoneRef.current = false;
+      renameFocusedRef.current = false;
+      setRenaming(true);
+    },
+    () => setDeleteOpen(true),
+  );
 
   const finishRename = (next: string | null, byKey: boolean) => {
     if (renameDoneRef.current) return;
@@ -305,9 +311,19 @@ function SessionTaskMenuRow({
   );
 
   return (
-    <RowMenu menu={menu} entries={entries}>
-      {content}
-    </RowMenu>
+    <>
+      <RowMenu menu={menu} entries={entries}>
+        {content}
+      </RowMenu>
+      {deleteOpen ? (
+        <DeleteSessionDialog
+          session={session}
+          title={task.title}
+          actions={actions}
+          onClose={() => setDeleteOpen(false)}
+        />
+      ) : null}
+    </>
   );
 }
 

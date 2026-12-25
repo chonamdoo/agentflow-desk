@@ -210,7 +210,7 @@ public struct RemoteAliveCardView: View {
                                     Text(approval.title)
                                         .font(AgentFlowFont.ui.weight(.semibold))
                                         .foregroundStyle(palette.fg)
-                                    Text(approval.botName)
+                                    Text(approval.requesterName)
                                         .font(AgentFlowFont.xxxs)
                                         .foregroundStyle(palette.fg3)
                                 }
@@ -360,7 +360,7 @@ public struct HostModeResumeDetailView: View {
                             tone: .refusal,
                             icon: "eye",
                             title: "보기 전용 프로필에서는 재개할 수 없습니다",
-                            detail: "소유자 권한(mobile:standard)으로 연결된 기기나 데스크톱에서만 재개할 수 있습니다."
+                            detail: "보기 전용이 아닌 기기나 데스크톱에서만 재개할 수 있습니다."
                         )
                     }
 

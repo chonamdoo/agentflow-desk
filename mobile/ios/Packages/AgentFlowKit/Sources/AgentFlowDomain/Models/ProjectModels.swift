@@ -573,19 +573,22 @@ public struct ProjectSessionDetail: Codable, Sendable, Equatable, Hashable {
     public let hasResolvedCardState: Bool
     public let reportedTodoLists: [SessionReportedTodoList]
     public let observedSubagents: [SessionObservedSubagent]
+    public let userQuestions: [SessionUserQuestion]
 
     public init(
         session: ProjectSessionSummary,
         messages: [ProjectSessionMessage] = [],
         hasResolvedCardState: Bool = false,
         reportedTodoLists: [SessionReportedTodoList] = [],
-        observedSubagents: [SessionObservedSubagent] = []
+        observedSubagents: [SessionObservedSubagent] = [],
+        userQuestions: [SessionUserQuestion] = []
     ) {
         self.session = session
         self.messages = messages
         self.hasResolvedCardState = hasResolvedCardState
         self.reportedTodoLists = reportedTodoLists
         self.observedSubagents = observedSubagents
+        self.userQuestions = userQuestions
     }
 }
 

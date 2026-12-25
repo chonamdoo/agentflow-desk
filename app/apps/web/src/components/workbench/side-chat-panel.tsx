@@ -1,5 +1,4 @@
-import { Link } from "@tanstack/react-router";
-import { ArrowUpRight, Lock, MessageSquareText, X } from "lucide-react";
+import { Lock, MessageSquareText, X } from "lucide-react";
 import { EmptyState } from "@/components/common/bits";
 import { StatusDot } from "@/components/common/status-dot";
 import { SessionComposer } from "@/components/composer/composer";
@@ -11,7 +10,7 @@ import { useEarlierTurns, useSessionLookup, useTranscript } from "@/lib/queries"
 import { useSideChatTitle } from "@/lib/side-chat";
 import { activeTurn } from "@/lib/transcript/reducer";
 import { useLayoutStore } from "@/stores/layout";
-import { SideChatTellPm } from "./side-chat-tell-pm";
+import { SideChatActions } from "./side-chat-actions";
 
 function markOnScreen(node: HTMLDivElement | null) {
   if (!node) return;
@@ -52,17 +51,6 @@ export function SideChatPanel({ sessionId, onClose }: { sessionId: string; onClo
             {session && <span>· {t(`details.status.${session.status}`)}</span>}
           </div>
         </div>
-        <Button
-          asChild
-          variant="ghost"
-          size="xs"
-          className="shrink-0 gap-1 text-2xs text-muted-foreground"
-        >
-          <Link to="/sessions/$sessionId" params={{ sessionId }}>
-            {t("sideChat.openInMainView")}
-            <ArrowUpRight className="size-3" />
-          </Link>
-        </Button>
         <Button
           variant="ghost"
           size="icon-xs"
@@ -106,11 +94,7 @@ export function SideChatPanel({ sessionId, onClose }: { sessionId: string; onClo
 
       {session && (
         <div className="border-t border-border pt-2">
-          {transcript && !running && (
-            <div className="flex justify-end px-3 empty:hidden">
-              <SideChatTellPm key={session.id} session={session} transcript={transcript} />
-            </div>
-          )}
+          <SideChatActions session={session} transcript={running ? undefined : transcript} />
           <SessionComposer session={session} running={running} allowSideChat={false} compact />
         </div>
       )}
