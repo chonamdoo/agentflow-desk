@@ -4501,7 +4501,7 @@ fn assess_session_reseed(
     })
 }
 
-pub(crate) fn next_message_reseeds_for_account_change(
+pub fn next_message_reseeds_for_account_change(
     d: &DeskDb,
     data_dir: &Path,
     session_id: &str,
