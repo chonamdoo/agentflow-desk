@@ -51,7 +51,6 @@ pub use crate::cli_output::MAX_ERROR_MESSAGE_CHARS;
 use crate::event_hub::{Batch4State, sync_db_events_and_notify};
 use crate::http_primitives::run_db;
 use crate::project_materials::{TurnMaterial, prepend_turn_references};
-use crate::session_extensions::PendingLimitResume;
 use crate::prompt_compaction::{
     CompactionMessage, CompactionToolEvent, compact_structured_checkpoint,
     render_handoff_summary_block, render_handoff_summary_block_with_executor,
@@ -71,6 +70,7 @@ use crate::providers::{
     TurnExecutionEvidenceSink, TurnInstructions, TurnRequest, TurnTransport, UsageMode,
 };
 use crate::runtime_state::ActiveTurnHandle;
+use crate::session_extensions::PendingLimitResume;
 use crate::session_state::SessionRuntimeState;
 pub use crate::turn_files::FileEvidence;
 
@@ -3922,10 +3922,7 @@ async fn prepare_session_turn_context_with_options(
                     })
                     .map(|role| {
                         if crate::capability::pm_work_tasks_enabled_for_data_dir(Some(data_dir)) {
-                            format!(
-                                "{role} {}",
-                                crate::role_turn_types::PM_WORK_TASKS_GUIDANCE
-                            )
+                            format!("{role} {}", crate::role_turn_types::PM_WORK_TASKS_GUIDANCE)
                         } else {
                             role
                         }
@@ -5278,6 +5275,7 @@ async fn complete_turn_and_notify(
 
 async fn run_session_bot_handoff(
     runtime: &BotChatRuntime,
+    state: &Arc<SessionRuntimeState>,
     turn: &SessionTurn<'_>,
     bot: &Value,
     task: String,
@@ -5470,7 +5468,7 @@ async fn run_session_bot_handoff(
     .await
     .map_err(crate::bot_chat_runner::bot_db_error)?;
     if let Some((provider, account_id)) = &bot_login {
-        runtime.state.rebind_active_account_turn(
+        state.rebind_active_account_turn(
             provider,
             &turn.session.id,
             turn.turn_id,
@@ -5516,7 +5514,7 @@ async fn route_session_bot_mention(
     let result = match run_db(&runtime.db, DeskDb::list_bots).await {
         Ok(bots) => {
             if let Some((bot, task)) = resolve_mentioned_bot(turn.prompt, &bots) {
-                run_session_bot_handoff(runtime, turn, bot, task, provenance, cancel).await
+                run_session_bot_handoff(runtime, state, turn, bot, task, provenance, cancel).await
             } else if mentions_estopped_bot(turn.prompt, &bots) {
                 Err(CliTurnError::new(
                     "estop_active",
@@ -10390,8 +10388,10 @@ pub fn spawn_session_turn_with_provenance(
                     fallback.as_ref(),
                 )
                 .await;
-                let limit_reset =
-                    crate::session_extensions::known_reset(error.resets_at.as_deref(), &error.message);
+                let limit_reset = crate::session_extensions::known_reset(
+                    error.resets_at.as_deref(),
+                    &error.message,
+                );
                 let (final_error_code, final_error_message) =
                     if provider == SupportedProvider::Codex {
                         let rec = crate::providers::codex_auth::reconcile_codex_turn_error(
