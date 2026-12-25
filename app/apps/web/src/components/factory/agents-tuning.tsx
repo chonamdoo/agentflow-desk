@@ -47,9 +47,11 @@ const SELECT =
 export function AgentsTuning({
   value,
   onChange,
+  disabled,
 }: {
   value: AgentsDraft;
   onChange: (next: AgentsDraft) => void;
+  disabled?: boolean;
 }) {
   const id = useId();
   return (
@@ -68,6 +70,7 @@ export function AgentsTuning({
           label="Builder"
           provider={value.builderProvider}
           model={value.builderModel}
+          disabled={disabled}
           meanwhile="builders start on another available provider"
           onChange={(builderProvider, builderModel) =>
             onChange({ ...value, builderProvider, builderModel })
@@ -78,6 +81,7 @@ export function AgentsTuning({
           label="Docs builder"
           provider={value.docsBuilderProvider ?? ""}
           model={value.docsBuilderModel}
+          disabled={disabled}
           autoValue=""
           autoLabel="Same as builders"
           hint="Builds of docs items (READMEs, guides, comments). Same as builders: they build on the builder's provider and model. Feature and bug builds always use the builder's."
@@ -91,6 +95,7 @@ export function AgentsTuning({
           label="Reviewer"
           provider={value.reviewerProvider}
           model={value.reviewerModel}
+          disabled={disabled}
           autoLabel="Automatic (a different provider from the builder)"
           meanwhile={REVIEWS_MEANWHILE[value.reviewerFallback]}
           onChange={(reviewerProvider, reviewerModel) =>
@@ -101,6 +106,7 @@ export function AgentsTuning({
       <Field
         label="When the reviewer's provider is unavailable"
         htmlFor={`${id}-fb`}
+        disabled={disabled}
         hint="Unavailable means not installed, not signed in, at its usage limit, or failing to start. With no provider available at all, the review waits."
       >
         <select
@@ -131,6 +137,7 @@ export function AgentPicker({
   label,
   provider,
   model,
+  disabled,
   autoValue = "auto",
   autoLabel,
   hint,
@@ -142,6 +149,7 @@ export function AgentPicker({
   label: string;
   provider: string;
   model: string | null;
+  disabled?: boolean;
   /** The value of the first option, which keeps the default ("auto"). */
   autoValue?: string;
   autoLabel?: string;
@@ -160,6 +168,7 @@ export function AgentPicker({
         providers={providers}
         checks={checks}
         value={provider}
+        disabled={disabled}
         autoValue={autoValue}
         autoLabel={autoLabel}
         hint={hint}
@@ -171,6 +180,7 @@ export function AgentPicker({
         label={`${label} model`}
         provider={providers.find((p) => p.id === provider)}
         value={model}
+        disabled={disabled}
         onChange={(next) => onChange(provider, next)}
       />
     </>
@@ -183,6 +193,7 @@ function ProviderSelect({
   providers,
   checks,
   value,
+  disabled,
   autoValue = "auto",
   autoLabel = "Automatic",
   hint,
@@ -194,6 +205,7 @@ function ProviderSelect({
   providers: ProviderInfo[];
   checks: readonly SetupCheck[] | undefined;
   value: string;
+  disabled?: boolean;
   autoValue?: string;
   autoLabel?: string;
   hint?: string;
@@ -224,7 +236,7 @@ function ProviderSelect({
     );
   }
   return (
-    <Field label={label} htmlFor={id} hint={hint} help={help}>
+    <Field label={label} htmlFor={id} disabled={disabled} hint={hint} help={help}>
       <select id={id} className={SELECT} value={value} onChange={(e) => onChange(e.target.value)}>
         <option value={autoValue}>{autoLabel}</option>
         {providers.map((p) => (
@@ -243,18 +255,20 @@ function ModelSelect({
   label,
   provider,
   value,
+  disabled,
   onChange,
 }: {
   id: string;
   label: string;
   provider: ProviderInfo | undefined;
   value: string | null;
+  disabled?: boolean;
   onChange: (model: string | null) => void;
 }) {
   const models = provider?.models ?? [];
   const known = value === null || models.some((m) => m.id === value);
   return (
-    <Field label={label} htmlFor={id}>
+    <Field label={label} htmlFor={id} disabled={disabled}>
       <select
         id={id}
         className={SELECT}

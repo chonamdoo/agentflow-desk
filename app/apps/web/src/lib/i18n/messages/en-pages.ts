@@ -1396,6 +1396,8 @@ export const enPages = {
     "Check recent CSV and token usage patterns for savings opportunities.",
   "factory.notConnected.title": "The factory isn't connected on this server yet",
   "factory.notConnected.back": "Back to the project",
+  "factory.settings.autoMergeUnavailable": "Auto-merge is not available in this factory.",
+  "factory.settings.serverUnsupported": "The server does not save or apply this setting yet.",
   "details.summary.heading": "Verified session summary",
   "details.stable.aria": "Stable session fields",
   "details.stable.heading": "Stable fields",

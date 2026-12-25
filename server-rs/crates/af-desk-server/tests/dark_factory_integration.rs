@@ -1631,6 +1631,138 @@ async fn factory_settings_reject_unknown_keys_and_auto_merge_across_routes() {
         json!({ "dailyBudgetUsd": 25.0 })
     );
 
+    for (unreadable, new_bad) in [
+        (
+            json!({ "enabled": true, "later": 1 }),
+            json!({ "enabled": true, "later": 2 }),
+        ),
+        (Value::Null, json!("bad")),
+        (json!("on"), json!("off")),
+    ] {
+        let seeded_limits = json!({
+            "dailyBudgetUsd": 25.0,
+            "postMergeWatch": unreadable
+        });
+        {
+            let db = af_desk_db::DeskDb::open(
+                &root.join("data").join("agentflow.db"),
+                Some(&migrations_dir()),
+            )
+            .expect("open db");
+            db.set_project_factory_mode(&pid, "software_factory", Some(&seeded_limits))
+                .expect("seed unreadable postMergeWatch");
+        }
+        let (st, proj_get) = http_req(
+            port,
+            token,
+            Method::GET,
+            &format!("/api/projects/{pid}"),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{proj_get}");
+        assert_eq!(
+            proj_get["factoryLimits"], seeded_limits,
+            "unreadable={unreadable}"
+        );
+        let (st, factory_get) = http_req(
+            port,
+            token,
+            Method::GET,
+            &format!("/api/projects/{pid}/factory"),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{factory_get}");
+        assert_eq!(
+            factory_get["loop"]["loop"]["limits"], seeded_limits,
+            "unreadable={unreadable}"
+        );
+
+        let round_trip_limits = proj_get["factoryLimits"].clone();
+        let (st, put_ok) = http_req(
+            port,
+            token,
+            Method::PUT,
+            &format!("/api/projects/{pid}/autonomy"),
+            Some(json!({ "mode": "software_factory", "limits": round_trip_limits })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "unreadable={unreadable} put={put_ok}");
+        assert_eq!(
+            put_ok["factoryLimits"], seeded_limits,
+            "unreadable={unreadable}"
+        );
+
+        let (st, patch_ok) = http_req(
+            port,
+            token,
+            Method::PATCH,
+            &format!("/api/projects/{pid}"),
+            Some(json!({ "factoryLimits": round_trip_limits })),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::OK,
+            "unreadable={unreadable} patch={patch_ok}"
+        );
+        assert_eq!(
+            patch_ok["factoryLimits"], seeded_limits,
+            "unreadable={unreadable}"
+        );
+
+        let bad_limits = json!({
+            "dailyBudgetUsd": 25.0,
+            "postMergeWatch": new_bad
+        });
+        for (method, path, payload) in [
+            (
+                Method::PUT,
+                format!("/api/projects/{pid}/autonomy"),
+                json!({ "mode": "software_factory", "limits": bad_limits }),
+            ),
+            (
+                Method::PUT,
+                format!("/api/projects/{pid}/autonomy"),
+                json!({
+                    "mode": "software_factory",
+                    "limits": round_trip_limits,
+                    "factoryLimits": bad_limits
+                }),
+            ),
+            (
+                Method::PATCH,
+                format!("/api/projects/{pid}"),
+                json!({ "factoryLimits": bad_limits }),
+            ),
+        ] {
+            let (st, err) = http_req(port, token, method, &path, Some(payload)).await;
+            assert_eq!(
+                st,
+                StatusCode::BAD_REQUEST,
+                "unreadable={unreadable} err={err}"
+            );
+            assert_eq!(
+                err["error"]["code"], "invalid_request",
+                "unreadable={unreadable} err={err}"
+            );
+        }
+        let (st, after_watch_reject) = http_req(
+            port,
+            token,
+            Method::GET,
+            &format!("/api/projects/{pid}"),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{after_watch_reject}");
+        assert_eq!(
+            after_watch_reject["factoryLimits"], seeded_limits,
+            "unreadable={unreadable}"
+        );
+    }
+
     let (st, downgrade) = http_req(
         port,
         token,

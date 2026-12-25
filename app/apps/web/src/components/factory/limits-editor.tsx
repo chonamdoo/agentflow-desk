@@ -11,7 +11,7 @@ import { NumberField } from "@/components/common/number-field";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
-import { AUTO_MERGE_UNAVAILABLE_REASON, SERVER_UNSUPPORTED_SETTING_REASON } from "@/lib/factory";
+import { useI18n } from "@/lib/i18n";
 import { type AgentsDraft, AgentsTuning } from "./agents-tuning";
 import { BudgetFields } from "./budget-fields";
 import { WIP_HELP } from "./meta";
@@ -118,6 +118,7 @@ export function LimitsEditor({
   dark?: boolean;
 }) {
   const id = useId();
+  const { t } = useI18n();
   const [authors, setAuthors] = useState(() => limits.trustedAuthors.join("\n"));
   return (
     <div className="space-y-4" data-testid="limits-editor">
@@ -136,7 +137,7 @@ export function LimitsEditor({
             Work let in from an untrusted author always waits for you.
           </span>
           <span className="block text-3xs text-muted-foreground">
-            {AUTO_MERGE_UNAVAILABLE_REASON}
+            {t("factory.settings.autoMergeUnavailable")}
           </span>
         </span>
       </div>
@@ -157,7 +158,7 @@ export function LimitsEditor({
             <option value="fast">Fast: merge on its own CI unless GitHub reports a conflict</option>
             <option value="strict">Strict: always re-test against the default branch</option>
           </select>
-          <p className="text-3xs text-muted-foreground">{SERVER_UNSUPPORTED_SETTING_REASON}</p>
+          <p className="text-3xs text-muted-foreground">{t("factory.settings.serverUnsupported")}</p>
         </Field>
       )}
       {tuning && onTuningChange && (
@@ -228,7 +229,7 @@ export function LimitsEditor({
             onChange={(maxMergesPerDay) => onChange({ ...limits, maxMergesPerDay })}
             className="text-[13px]"
           />
-          <p className="text-3xs text-muted-foreground">{SERVER_UNSUPPORTED_SETTING_REASON}</p>
+          <p className="text-3xs text-muted-foreground">{t("factory.settings.serverUnsupported")}</p>
         </Field>
         <Field
           label="Pause after failures"
@@ -298,15 +299,15 @@ export function LimitsEditor({
             Off: workflows, Dockerfiles and hosting configs count as protected.
           </span>
           <span className="block text-3xs text-muted-foreground">
-            {SERVER_UNSUPPORTED_SETTING_REASON}
+            {t("factory.settings.serverUnsupported")}
           </span>
         </span>
       </div>
       {dark && tuning && onTuningChange && (
-        <fieldset disabled className="m-0 min-w-0 space-y-2 border-0 p-0">
-          <ScoutTuning tuning={tuning} onChange={onTuningChange} />
-          <p className="text-3xs text-muted-foreground">{SERVER_UNSUPPORTED_SETTING_REASON}</p>
-        </fieldset>
+        <div className="space-y-2">
+          <ScoutTuning disabled tuning={tuning} onChange={onTuningChange} />
+          <p className="text-3xs text-muted-foreground">{t("factory.settings.serverUnsupported")}</p>
+        </div>
       )}
       <div className="space-y-3 border-t border-border pt-4" data-testid="merge-check-tuning">
         <div>
@@ -357,46 +358,52 @@ export function LimitsEditor({
           A pull request over either number stops and waits for you.
         </p>
       </div>
+      <div className="grid gap-3 sm:grid-cols-2">
+        {tuning && onTuningChange && (
+          <Field
+            label="Revise rounds"
+            htmlFor={`${id}-fixes`}
+            hint="The factory doesn't send a pull request back to its builder to revise it, even when a reviewer asks for changes, so this number has no effect now. When CI or a merge check fails, the item stops and waits for you."
+          >
+            <NumberField
+              id={`${id}-fixes`}
+              disabled
+              min={0}
+              max={MAX_FACTORY_FIX_ATTEMPTS}
+              value={tuning.maxFixAttempts}
+              onChange={(maxFixAttempts) => onTuningChange({ ...tuning, maxFixAttempts })}
+              className="text-[13px]"
+            />
+            <p className="text-3xs text-muted-foreground">
+              {t("factory.settings.serverUnsupported")}
+            </p>
+          </Field>
+        )}
+        <Field
+          label="Watch main CI (minutes)"
+          htmlFor={`${id}-watch`}
+          hint="After an automatic merge, how long the factory watches CI on the default branch. A failure while it watches reverts the merge; CI still running after this long counts as done."
+        >
+          <NumberField
+            id={`${id}-watch`}
+            min={1}
+            value={
+              limits.mainCiWatchSeconds !== undefined && limits.mainCiWatchSeconds > 0
+                ? Math.max(1, Math.round(limits.mainCiWatchSeconds / 60))
+                : (tuning?.watchTimeoutMin ?? 120)
+            }
+            onChange={(watchTimeoutMin) => {
+              onChange({ ...limits, mainCiWatchSeconds: watchTimeoutMin * 60 });
+              if (tuning && onTuningChange) {
+                onTuningChange({ ...tuning, watchTimeoutMin });
+              }
+            }}
+            className="text-[13px]"
+          />
+        </Field>
+      </div>
       {tuning && onTuningChange && (
         <div className="space-y-3">
-          <div className="grid gap-3 sm:grid-cols-2">
-            <Field
-              label="Revise rounds"
-              htmlFor={`${id}-fixes`}
-              hint="The factory doesn't send a pull request back to its builder to revise it, even when a reviewer asks for changes, so this number has no effect now. When CI or a merge check fails, the item stops and waits for you."
-            >
-              <NumberField
-                id={`${id}-fixes`}
-                disabled
-                min={0}
-                max={MAX_FACTORY_FIX_ATTEMPTS}
-                value={tuning.maxFixAttempts}
-                onChange={(maxFixAttempts) => onTuningChange({ ...tuning, maxFixAttempts })}
-                className="text-[13px]"
-              />
-              <p className="text-3xs text-muted-foreground">{SERVER_UNSUPPORTED_SETTING_REASON}</p>
-            </Field>
-            <Field
-              label="Watch main CI (minutes)"
-              htmlFor={`${id}-watch`}
-              hint="After an automatic merge, how long the factory watches CI on the default branch. A failure while it watches reverts the merge; CI still running after this long counts as done."
-            >
-              <NumberField
-                id={`${id}-watch`}
-                min={1}
-                value={
-                  limits.mainCiWatchSeconds !== undefined && limits.mainCiWatchSeconds > 0
-                    ? Math.max(1, Math.round(limits.mainCiWatchSeconds / 60))
-                    : tuning.watchTimeoutMin
-                }
-                onChange={(watchTimeoutMin) => {
-                  onChange({ ...limits, mainCiWatchSeconds: watchTimeoutMin * 60 });
-                  onTuningChange({ ...tuning, watchTimeoutMin });
-                }}
-                className="text-[13px]"
-              />
-            </Field>
-          </div>
           <div className="flex items-start gap-2.5 text-xs">
             <Switch
               checked={tuning.requireCi}
@@ -410,7 +417,7 @@ export function LimitsEditor({
                 Off: a repository without CI can still merge automatically.
               </span>
               <span className="block text-3xs text-muted-foreground">
-                {SERVER_UNSUPPORTED_SETTING_REASON}
+                {t("factory.settings.serverUnsupported")}
               </span>
             </span>
           </div>
@@ -430,7 +437,7 @@ export function LimitsEditor({
                 briefs. Off: none are asked for, kept or briefed.
               </span>
               <span className="block text-3xs text-muted-foreground">
-                {SERVER_UNSUPPORTED_SETTING_REASON}
+                {t("factory.settings.serverUnsupported")}
               </span>
             </span>
           </div>
@@ -449,15 +456,21 @@ export function LimitsEditor({
               }
               className="font-mono text-[12.5px]"
             />
-            <p className="text-3xs text-muted-foreground">{SERVER_UNSUPPORTED_SETTING_REASON}</p>
+            <p className="text-3xs text-muted-foreground">
+              {t("factory.settings.serverUnsupported")}
+            </p>
           </Field>
         </div>
       )}
       {tuning && onTuningChange && (
-        <fieldset disabled className="m-0 min-w-0 space-y-2 border-0 p-0">
-          <AgentsTuning value={tuning} onChange={(a) => onTuningChange({ ...tuning, ...a })} />
-          <p className="text-3xs text-muted-foreground">{SERVER_UNSUPPORTED_SETTING_REASON}</p>
-        </fieldset>
+        <div className="space-y-2">
+          <AgentsTuning
+            disabled
+            value={tuning}
+            onChange={(a) => onTuningChange({ ...tuning, ...a })}
+          />
+          <p className="text-3xs text-muted-foreground">{t("factory.settings.serverUnsupported")}</p>
+        </div>
       )}
     </div>
   );

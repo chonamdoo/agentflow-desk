@@ -3,7 +3,7 @@ import { useId } from "react";
 import { Field } from "@/components/automations/form-bits";
 import { NumberField } from "@/components/common/number-field";
 import { Switch } from "@/components/ui/switch";
-import { SERVER_UNSUPPORTED_SETTING_REASON } from "@/lib/factory";
+import { useI18n } from "@/lib/i18n";
 
 type Budget = FactoryLimits["dailyBudget"];
 
@@ -33,6 +33,7 @@ function BudgetPair({
   tokensPlaceholder: string;
 }) {
   const id = useId();
+  const { t } = useI18n();
   return (
     <div className="grid gap-3 sm:grid-cols-2">
       <Field label={`${label} (USD)`} htmlFor={`${id}-usd`} help={usdHelp}>
@@ -58,7 +59,7 @@ function BudgetPair({
           onChange={(tokens) => onChange(setBudget(budget, { tokens: tokens || undefined }))}
           className="text-[13px]"
         />
-        <p className="text-3xs text-muted-foreground">{SERVER_UNSUPPORTED_SETTING_REASON}</p>
+        <p className="text-3xs text-muted-foreground">{t("factory.settings.serverUnsupported")}</p>
       </Field>
     </div>
   );
@@ -75,6 +76,7 @@ export function BudgetFields({
   limits: FactoryLimits;
   onChange: (l: FactoryLimits) => void;
 }) {
+  const { t } = useI18n();
   return (
     <>
       <BudgetPair
@@ -102,7 +104,7 @@ export function BudgetFields({
             Off: only the factory's own sessions (builders, reviewers, the scout, reverts) count.
           </span>
           <span className="block text-3xs text-muted-foreground">
-            {SERVER_UNSUPPORTED_SETTING_REASON}
+            {t("factory.settings.serverUnsupported")}
           </span>
         </span>
       </div>

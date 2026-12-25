@@ -27,8 +27,8 @@ use af_desk_db::settings::try_read_settings_json;
 use af_desk_db::write::{GlobalFactoryCommand, new_uuid, now_iso};
 use af_factory_core::{
     AUTO_MERGE_UNAVAILABLE_MESSAGE, BoardRunCheck, FactoryLimits, FactoryLimitsInputError,
-    IssueRef, ItemEvent, ItemStage, LimitValidationError, LoopPhase, Rejected, RevertCommit,
-    SpecDecision, Timestamp, WorkType, admit_issue, classify_by_labels,
+    IssueRef, ItemEvent, ItemStage, LimitValidationError, LoopPhase, PostMergeWatch, Rejected,
+    RevertCommit, SpecDecision, Timestamp, WorkType, admit_issue, classify_by_labels,
     merge_protected_paths_into_limits, next as next_factory_item_state,
     parse_reverted_shas_from_commit_message, parse_vision_protected_paths,
     validate_factory_limits_json, validate_limits_for_mode,
@@ -545,9 +545,10 @@ async fn handle_project_autonomy_put(
         .get("limits")
         .or_else(|| body.get("factoryLimits"))
         .cloned();
-    if let Some(extra_limits) = body
+    let extra_limits = body
         .get("factoryLimits")
-        .filter(|_| body.get("limits").is_some())
+        .filter(|_| body.get("limits").is_some());
+    if let Some(extra_limits) = extra_limits
         && let Err((status, code, msg)) = validate_factory_settings_write(Some(extra_limits), None)
     {
         return ctx.err(status, code, &msg);
@@ -577,6 +578,29 @@ async fn handle_project_autonomy_put(
         Ok(proj) => proj,
         Err(err) => return db_error_response(err, &b1),
     };
+
+    if let Some(watch) = extra_limits.and_then(|v| v.get("postMergeWatch"))
+        && project
+            .factory_limits
+            .as_ref()
+            .and_then(|v| v.get("postMergeWatch"))
+            != Some(watch)
+    {
+        if !watch.is_object() {
+            return ctx.err(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "limits.postMergeWatch must be an object",
+            );
+        }
+        if let Err(err) = serde_json::from_value::<PostMergeWatch>(watch.clone()) {
+            return ctx.err(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                &format!("Invalid limits.postMergeWatch: {err}"),
+            );
+        }
+    }
 
     let vision_protected_paths = if requires_autonomous_gate {
         match resolve_project_effective_limits(

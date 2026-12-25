@@ -9,6 +9,7 @@ export function Field({
   htmlFor,
   help,
   hint,
+  disabled,
   children,
   className,
 }: {
@@ -17,6 +18,7 @@ export function Field({
   help?: ReactNode;
   /** A sentence or two explaining the field, shown from a "?" next to the label. */
   hint?: ReactNode;
+  disabled?: boolean;
   children: ReactNode;
   className?: string;
 }) {
@@ -34,7 +36,13 @@ export function Field({
           {label}
         </Label>
       )}
-      {children}
+      {disabled ? (
+        <fieldset disabled className="m-0 min-w-0 space-y-1.5 border-0 p-0">
+          {children}
+        </fieldset>
+      ) : (
+        children
+      )}
       {help && <p className="text-3xs leading-relaxed text-muted-foreground">{help}</p>}
     </div>
   );

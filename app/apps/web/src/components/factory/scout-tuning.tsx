@@ -33,9 +33,11 @@ function queueLow(minBacklog: number): string {
 export function ScoutTuning<T extends ScoutDraft>({
   tuning,
   onChange,
+  disabled,
 }: {
   tuning: T;
   onChange: (t: T) => void;
+  disabled?: boolean;
 }) {
   const id = useId();
   return (
@@ -58,6 +60,7 @@ export function ScoutTuning<T extends ScoutDraft>({
         <Field
           label="Review when fewer than"
           htmlFor={`${id}-backlog`}
+          disabled={disabled}
           hint={backlogHelp(tuning.minBacklog)}
           help={
             tuning.minBacklog === 0
@@ -76,6 +79,7 @@ export function ScoutTuning<T extends ScoutDraft>({
         <Field
           label="Every (hours)"
           htmlFor={`${id}-every`}
+          disabled={disabled}
           hint={`How often the scout runs a review round: it plans what to look at, its area reviewers review, and it files issues. ${tuning.minBacklog === 0 ? "Scheduled rounds are off while the threshold is 0." : `It also waits until ${queueLow(tuning.minBacklog)}.`}`}
         >
           <NumberField
@@ -86,7 +90,12 @@ export function ScoutTuning<T extends ScoutDraft>({
             className="text-[13px]"
           />
         </Field>
-        <Field label="Review areas per round" htmlFor={`${id}-areas`} hint={REVIEW_AREAS_HELP}>
+        <Field
+          label="Review areas per round"
+          htmlFor={`${id}-areas`}
+          disabled={disabled}
+          hint={REVIEW_AREAS_HELP}
+        >
           <NumberField
             id={`${id}-areas`}
             min={0}
@@ -99,6 +108,7 @@ export function ScoutTuning<T extends ScoutDraft>({
         <Field
           label="Issues per round"
           htmlFor={`${id}-issues`}
+          disabled={disabled}
           hint="The most issues the scout files from one round. It files only what is most worth doing, so a round can file fewer or none."
         >
           <NumberField
@@ -114,6 +124,7 @@ export function ScoutTuning<T extends ScoutDraft>({
           label="Scout"
           provider={tuning.scoutProvider}
           model={tuning.scoutModel}
+          disabled={disabled}
           hint="Runs the scout and its area reviewers, long-lived agents that read a lot of code each round. Automatic: the project's provider. A scout or area reviewer on another provider or model starts afresh at its next round."
           meanwhile="the scout starts on another available provider"
           onChange={(scoutProvider, scoutModel) =>

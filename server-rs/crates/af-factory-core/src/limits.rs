@@ -246,16 +246,6 @@ pub fn validate_factory_limits_json(
             )));
         }
     }
-    if let Some(watch) = map.get("postMergeWatch") {
-        if !watch.is_object() {
-            return Err(FactoryLimitsInputError::InvalidRequest(
-                "limits.postMergeWatch must be an object".to_string(),
-            ));
-        }
-        serde_json::from_value::<PostMergeWatch>(watch.clone()).map_err(|err| {
-            FactoryLimitsInputError::InvalidRequest(format!("Invalid limits.postMergeWatch: {err}"))
-        })?;
-    }
     let parsed = serde_json::from_value::<FactoryLimits>(raw.clone()).map_err(|err| {
         FactoryLimitsInputError::InvalidRequest(format!("Invalid factory limits: {err}"))
     })?;

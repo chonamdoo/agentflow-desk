@@ -2812,7 +2812,7 @@ pub fn run() {
                         &scout_pid,
                         &json!({
                             "mode": "dark_factory",
-                            "limits": { "dailyBudgetUsd": 40.0, "maxConcurrent": 1 }
+                            "limits": { "dailyBudgetUsd": 40.0, "maxConcurrentBuilds": 1 }
                         }),
                     )
                     .await
