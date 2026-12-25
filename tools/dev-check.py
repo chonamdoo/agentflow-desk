@@ -81,9 +81,15 @@ TOOLCHAINS = {
 }
 
 VOLATILE_ENV = {"PWD", "OLDPWD", "SHLVL", "_", "COLUMNS", "LINES", "WINDOWID", "AF_DESK_CHECK_ACTIVE",
-                "CARGO_INCREMENTAL", "SCCACHE_DIR", "SCCACHE_CACHE_SIZE", "SCCACHE_IDLE_TIMEOUT",
-                "SCCACHE_LOG", "SCCACHE_ERROR_LOG", "SCCACHE_SERVER_PORT"}
-VOLATILE_ENV_PREFIXES = ("TERM", "SSH_", "TMUX")
+                "CARGO_INCREMENTAL", "CARGO_TARGET_DIR", "SCCACHE_DIR", "SCCACHE_CACHE_SIZE",
+                "SCCACHE_IDLE_TIMEOUT", "SCCACHE_LOG", "SCCACHE_ERROR_LOG", "SCCACHE_SERVER_PORT"}
+VOLATILE_ENV_PREFIXES = ("TERM", "SSH_", "TMUX", "CLAUDE_", "CODEX_", "T3_", "ANTIGRAVITY_",
+                         "OTEL_", "VSCODE_", "ITERM_", "XPC_")
+KEYED_ENV = {"CODEX_HOME", "CLAUDE_CONFIG_DIR"}
+GIT_SHIM = "/usr/bin/git"
+XCRUN_BIN = "/usr/bin/xcrun"
+_DIRECT_GIT_UNSET = object()
+_DIRECT_GIT = _DIRECT_GIT_UNSET
 
 SCCACHE_TASKS = ("server", "server-check", "gpui", "build")
 CLASS_B_ENV = "AFDESK_B_OFF"
@@ -224,9 +230,61 @@ def admit(stack, folder, lane, parallel, deadline, scope=None):
         return level, False
 
 
+def cargo_build_jobs(parallel, cpus=None, slots=None):
+    if not parallel:
+        return "6"
+    total_cpus = os.cpu_count() or 1 if cpus is None else cpus
+    slot_count = LANE_SLOTS.get("rust", 1) if slots is None else slots
+    return str(max(2, total_cpus // max(1, slot_count)))
+
+
+def parallel_eligible(task, args):
+    lane = TASKS[task][0]
+    if lane == "client":
+        if task == "android":
+            return all(arg.startswith("-") or "connected" not in arg.lower() for arg in args)
+        return True
+    flags = args[:args.index("--")] if "--" in args else args
+    if {"--workspace", "--all", "--all-targets"}.intersection(flags):
+        return False
+    if task in ("server", "gpui"):
+        return any(flag in ("--test", "--lib") or flag.startswith("--test=") for flag in flags)
+    if task == "server-check":
+        return any(flag in ("-p", "--package") or flag.startswith("--package=") or (flag.startswith("-p") and len(flag) > 2)
+                   for flag in flags)
+    return False
+
+
+def is_volatile_env(name):
+    if name in KEYED_ENV:
+        return False
+    return name in VOLATILE_ENV or name.startswith(VOLATILE_ENV_PREFIXES)
+
+
+def resolve_git():
+    global _DIRECT_GIT
+    if shutil.which("git") != GIT_SHIM or sys.platform != "darwin":
+        return "git"
+    if _DIRECT_GIT is _DIRECT_GIT_UNSET:
+        resolved = None
+        if os.access(XCRUN_BIN, os.X_OK):
+            try:
+                done = subprocess.run([XCRUN_BIN, "-f", "git"], stdout=subprocess.PIPE,
+                                      stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
+                                      timeout=5, text=True)
+                candidate = done.stdout.strip()
+                if (done.returncode == 0 and candidate and candidate != GIT_SHIM
+                        and os.path.isfile(candidate) and os.access(candidate, os.X_OK)):
+                    resolved = candidate
+            except (OSError, subprocess.SubprocessError):
+                resolved = None
+        _DIRECT_GIT = resolved
+    return _DIRECT_GIT or "git"
+
+
 def git(*args, feed=b""):
     try:
-        done = subprocess.run(["git", "-C", str(ROOT), "--no-optional-locks", "-c", "core.quotepath=off",
+        done = subprocess.run([resolve_git(), "-C", str(ROOT), "--no-optional-locks", "-c", "core.quotepath=off",
                                "-c", "core.fileMode=true", *args],
                               input=feed, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     except OSError:
@@ -1155,8 +1213,7 @@ def binary_path(folder, value):
 
 
 def surroundings(task):
-    variables = sorted((name, value) for name, value in os.environ.items()
-                       if name not in VOLATILE_ENV and not name.startswith(VOLATILE_ENV_PREFIXES))
+    variables = sorted((name, value) for name, value in os.environ.items() if not is_volatile_env(name))
     folder = ROOT / TASKS[task][1] if TASKS[task][1] else ROOT
     binaries = [[name, shape(binary_path(folder, value))]
                 for name, value in variables if name.endswith("_BIN") and value]
@@ -1550,7 +1607,7 @@ def run(task, args, wait, parallel, folder=Path("/tmp"), force=False, spent=None
     env = dict(os.environ, AF_DESK_CHECK_ACTIVE=lane)
     sccache_enabled = False
     if lane == "rust":
-        env.setdefault("CARGO_BUILD_JOBS", "6")
+        env.setdefault("CARGO_BUILD_JOBS", cargo_build_jobs(parallel))
         env.pop("CARGO_INCREMENTAL", None)
         sccache_enabled = configure_sccache(task, env)
     start = time.monotonic()
@@ -1625,7 +1682,6 @@ def run_changed(args, wait, force):
         "tool_tests": server["tool_tests"],
         "merge_command": MERGE_COMMAND,
     }), file=sys.stderr, flush=True)
-    client_only = bool(steps) and all(TASKS[task][0] == "client" for task, _ in steps)
     if files and not steps and not all(is_doc_file(path) for path in files):
         print(f"dev-check: no checks ran for changed files (확인한 것이 없음); run {MERGE_COMMAND}",
               file=sys.stderr, flush=True)
@@ -1633,7 +1689,8 @@ def run_changed(args, wait, force):
     spent = []
     for task, step_args in steps:
         extra = {"require_passed": True} if task == "server" else {}
-        code = run(task, step_args, max(0, wait - sum(spent)), client_only, force=force, spent=spent, **extra)
+        parallel = parallel_eligible(task, step_args)
+        code = run(task, step_args, max(0, wait - sum(spent)), parallel, force=force, spent=spent, **extra)
         if code:
             return code
     return 0
@@ -1690,11 +1747,8 @@ def main():
         except (OSError, ValueError) as exc:
             print(f"dev-check: {exc}", file=sys.stderr)
             return 1
-    flags = args[:args.index("--")] if "--" in args else args
-    if opts.parallel and task in ("server", "gpui"):
-        scoped = any(flag in ("--test", "--lib") or flag.startswith("--test=") for flag in flags)
-        if not scoped or {"--workspace", "--all", "--all-targets"}.intersection(flags):
-            parser.error("parallel Rust tests require --test or --lib without --workspace, --all or --all-targets")
+    if opts.parallel and task in ("server", "gpui") and not parallel_eligible(task, args):
+        parser.error("parallel Rust tests require --test or --lib without --workspace, --all or --all-targets")
     try:
         return run(task, args, opts.wait, opts.parallel, force=opts.force)
     except (OSError, ValueError) as exc:
