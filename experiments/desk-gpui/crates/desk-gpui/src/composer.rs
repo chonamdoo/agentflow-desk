@@ -1773,9 +1773,11 @@ pub fn encode_base64(bytes: &[u8]) -> String {
 }
 
 pub fn decode_base64(text: &str) -> Option<Vec<u8>> {
+    let body = text.trim_end_matches('=');
+    let padding = text.len() - body.len();
     let mut out = Vec::with_capacity(text.len() / 4 * 3);
-    let (mut held, mut bits) = (0u32, 0u32);
-    for byte in text.trim_end_matches('=').bytes() {
+    let (mut held, mut bits) = (0u32, 0usize);
+    for byte in body.bytes() {
         let value = match byte {
             b'A'..=b'Z' => byte - b'A',
             b'a'..=b'z' => byte - b'a' + 26,
@@ -1792,7 +1794,8 @@ pub fn decode_base64(text: &str) -> Option<Vec<u8>> {
             held &= (1 << bits) - 1;
         }
     }
-    (text.len().is_multiple_of(4) && held == 0).then_some(out)
+    (padding <= 2 && text.len().is_multiple_of(4) && bits == padding * 2 && held == 0)
+        .then_some(out)
 }
 
 pub fn build_protocol_attachments(

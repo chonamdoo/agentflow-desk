@@ -1557,7 +1557,11 @@ impl AutomationsPane {
                     pane.busy = false;
                     match res {
                         Ok(saved) => {
-                            pane.status_message = Some(saved.notice());
+                            if saved.count == 0 && !saved.skipped.is_empty() {
+                                pane.error_message = Some(saved.notice());
+                            } else {
+                                pane.status_message = Some(saved.notice());
+                            }
                             pane.exported = Some(saved);
                         }
                         Err(err) => pane.error_message = Some(err),
@@ -2919,6 +2923,7 @@ impl AutomationsPane {
                     .child(
                         div()
                             .w_full()
+                            .min_h_0()
                             .max_h(px(dim::legacy::D160))
                             .p(px(space::S2_5U))
                             .rounded(px(radius::MD))
@@ -2932,7 +2937,11 @@ impl AutomationsPane {
                             .gap(px(space::S1U))
                             .text_size(px(type_scale::XS2))
                             .text_color(rgb(palette.fg2))
-                            .children(lines.into_iter().map(|line| div().child(line))),
+                            .children(
+                                lines
+                                    .into_iter()
+                                    .map(|line| div().w_full().min_w_0().child(line)),
+                            ),
                     ),
             )
             .child(

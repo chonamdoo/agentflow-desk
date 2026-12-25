@@ -190,6 +190,7 @@ mod tests {
     fn a_file_that_cannot_be_saved_is_not_a_success() {
         let folder = folder("refused");
         assert!(save_automations(&folder, export(1, "not base64")).is_err());
+        assert!(save_automations(&folder, export(1, "AAAB====")).is_err());
         assert!(save_automations(&folder.join("missing"), export(1, "UEsFBg==")).is_err());
         let nothing = save_automations(&folder, export(0, "UEsFBg==")).expect("nothing");
         assert_eq!(nothing.path, None);
