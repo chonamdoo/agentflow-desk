@@ -8260,14 +8260,6 @@ impl DeskDb {
         &self,
         input: UpdateMemoryNoteInput<'_>,
     ) -> Result<Value, DbError> {
-        self.update_bot_memory_note_with_source(input, None)
-    }
-
-    pub fn update_bot_memory_note_with_source(
-        &self,
-        input: UpdateMemoryNoteInput<'_>,
-        source_ref: Option<&str>,
-    ) -> Result<Value, DbError> {
         self.patch_bot_memory_note(UpdateMemoryNotePatch {
             bot_id: input.bot_id,
             note_id: input.note_id,
@@ -8277,7 +8269,7 @@ impl DeskDb {
             pinned: Some(input.pinned),
             priority: Some(input.priority),
             expires_at: Some(input.expires_at),
-            source_ref: Some(source_ref),
+            source_ref: Some(None),
             scope_ref: Some(input.scope_ref),
         })
     }
@@ -8403,7 +8395,9 @@ impl DeskDb {
                 let next_scope_ref = scope_ref.unwrap_or(cur_scope_ref);
                 let next_pinned = input.pinned.map(i64::from).unwrap_or(cur_pinned);
                 let next_priority = input.priority.unwrap_or(cur_priority);
-                let next_expires_at = input.expires_at.unwrap_or(cur_expires_at);
+                let next_expires_at = input
+                    .expires_at
+                    .unwrap_or_else(|| cur_expires_at.filter(|ts| *ts > now));
                 let changed = tx.execute(
                     "UPDATE p4_bot_memory_notes \
                      SET rev = rev + 1, title = ?4, body = ?5, body_sha256 = ?6, \

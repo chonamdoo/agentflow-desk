@@ -3007,5 +3007,47 @@ async fn patch_memory_note_preserves_omitted_clears_null_and_rejects_wrong_types
     assert_eq!(cleared["note"]["sourceRef"], Value::Null);
     assert_eq!(cleared["note"]["scopeRef"], Value::Null);
 
+    let (st, expired, _) = fixture
+        .request(
+            Method::PATCH,
+            &format!("/api/bots/{bot_id}/memory/{note_id}"),
+            json!({
+                "expectedRev": 3,
+                "title": "Expired Title",
+                "body": "Expired Body",
+                "expiresAt": 1_000
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{expired}");
+    let paths = [
+        format!("/api/bots/{bot_id}/memory"),
+        format!("/api/bots/{bot_id}/memory/pack"),
+    ];
+    for path in &paths {
+        let (st, _, raw) = fixture.request(Method::GET, path, Value::Null).await;
+        assert_eq!(st, StatusCode::OK, "{path}: {raw}");
+        assert!(!raw.contains("Expired Body"), "{path}: {raw}");
+    }
+
+    let (st, revived, _) = fixture
+        .request(
+            Method::PATCH,
+            &format!("/api/bots/{bot_id}/memory/{note_id}"),
+            json!({
+                "expectedRev": 4,
+                "title": "Revived Title",
+                "body": "Revived Body"
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{revived}");
+    assert_eq!(revived["note"]["expiresAt"], Value::Null);
+    for path in &paths {
+        let (st, _, raw) = fixture.request(Method::GET, path, Value::Null).await;
+        assert_eq!(st, StatusCode::OK, "{path}: {raw}");
+        assert!(raw.contains("Revived Body"), "{path}: {raw}");
+    }
+
     fixture.finish().await;
 }
