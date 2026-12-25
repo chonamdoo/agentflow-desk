@@ -81,9 +81,16 @@ TOOLCHAINS = {
 }
 
 VOLATILE_ENV = {"PWD", "OLDPWD", "SHLVL", "_", "COLUMNS", "LINES", "WINDOWID", "AF_DESK_CHECK_ACTIVE",
-                "CARGO_INCREMENTAL", "SCCACHE_DIR", "SCCACHE_CACHE_SIZE", "SCCACHE_IDLE_TIMEOUT",
+                "CARGO_INCREMENTAL", "CARGO_BUILD_JOBS", "CARGO_TARGET_DIR",
+                "CLAUDE_CODE_SESSION_ID", "CLAUDE_PID", "CLAUDE_CODE_MESSAGING_SOCKET",
+                "CODEX_THREAD_ID", "ANTIGRAVITY_CONVERSATION_ID", "ANTIGRAVITY_SESSION_ID",
+                "SCCACHE_DIR", "SCCACHE_CACHE_SIZE", "SCCACHE_IDLE_TIMEOUT",
                 "SCCACHE_LOG", "SCCACHE_ERROR_LOG", "SCCACHE_SERVER_PORT"}
-VOLATILE_ENV_PREFIXES = ("TERM", "SSH_", "TMUX")
+VOLATILE_ENV_PREFIXES = ("TERM", "SSH_", "TMUX", "T3_", "T3CODE_", "OTEL_", "VSCODE_", "ITERM_", "XPC_")
+GIT_SHIM = "/usr/bin/git"
+XCRUN_BIN = "/usr/bin/xcrun"
+_DIRECT_GIT_UNSET = object()
+_DIRECT_GIT = _DIRECT_GIT_UNSET
 
 SCCACHE_TASKS = ("server", "server-check", "gpui", "build")
 CLASS_B_ENV = "AFDESK_B_OFF"
@@ -141,6 +148,27 @@ def client_scope_lock_path(folder, scope):
     root, platform = scope
     digest = hashlib.sha256(f"{os.path.realpath(root)}\0{platform}".encode()).hexdigest()[:16]
     return folder / f"af-desk-{os.getuid()}-client-{platform}-{digest}.lock"
+
+
+def rust_target_scope(task, env=None):
+    if TASKS[task][0] != "rust":
+        return None
+    directory = TASKS[task][1]
+    base = ROOT / directory if directory else ROOT
+    source = os.environ if env is None else env
+    explicit = source.get("CARGO_TARGET_DIR", "").strip()
+    target = Path(explicit) if explicit else base / "target"
+    if not target.is_absolute():
+        target = base / target
+    return os.path.realpath(target), "rust-target"
+
+
+def scope_lock_path(folder, lane, scope):
+    if lane == "client":
+        return client_scope_lock_path(folder, scope)
+    target, label = scope
+    digest = hashlib.sha256(os.path.realpath(target).encode()).hexdigest()[:16]
+    return folder / f"af-desk-{os.getuid()}-{label}-{digest}.lock"
 
 
 def pressure():
@@ -203,10 +231,11 @@ def acquire_any(handles, reason, deadline):
 
 def admit(stack, folder, lane, parallel, deadline, scope=None):
     prefix = folder / f"af-desk-{os.getuid()}"
-    if lane == "client" and scope is not None:
-        _, platform = scope
-        scope_handle = stack.enter_context(lock_file(client_scope_lock_path(folder, scope)))
-        acquire_blocking(scope_handle, fcntl.LOCK_EX, f"client-{platform}", deadline)
+    if scope is not None:
+        _, label = scope
+        reason = f"client-{label}" if lane == "client" else label
+        scope_handle = stack.enter_context(lock_file(scope_lock_path(folder, lane, scope)))
+        acquire_blocking(scope_handle, fcntl.LOCK_EX, reason, deadline)
     legacy = stack.enter_context(lock_file(folder / "af-heavy.lock"))
     slots = LANE_SLOTS.get(lane, 1) if parallel else 1
     names = [f"{prefix}-{lane}.lock"] + [f"{prefix}-{lane}-{n}.lock" for n in range(2, slots + 1)]
@@ -224,9 +253,119 @@ def admit(stack, folder, lane, parallel, deadline, scope=None):
         return level, False
 
 
+def cargo_build_jobs(parallel, cpus=None, slots=None):
+    if not parallel:
+        return "6"
+    total_cpus = os.cpu_count() or 1 if cpus is None else cpus
+    slot_count = LANE_SLOTS.get("rust", 1) if slots is None else slots
+    return str(min(6, max(2, total_cpus // max(1, slot_count))))
+
+
+def has_glob(value):
+    return any(ch in value for ch in "*?[")
+
+
+def android_exclusive_arg(arg):
+    lower = arg.lower()
+    if any(token in lower for token in ("connected", "devicecheck", "alldevicescheck", "install", "uninstall")):
+        return True
+    return lower == "cat" or lower.endswith(":cat")
+
+
+def parallel_eligible(task, args, in_changed=False):
+    lane = TASKS[task][0]
+    if lane == "client":
+        if task == "android":
+            it = iter(args)
+            for arg in it:
+                if arg == "--tests":
+                    next(it, None)
+                    continue
+                if not arg.startswith("-") and android_exclusive_arg(arg):
+                    return False
+        return True
+    flags = args[:args.index("--")] if "--" in args else args
+    if {"--workspace", "--all", "--all-targets"}.intersection(flags):
+        return False
+    skip_values = {"-p", "--package", "--exclude", "--manifest-path", "--bin", "--example", "--bench",
+                   "--features", "--target", "--profile"}
+    if task in ("server", "gpui"):
+        if {"--tests", "--bins", "--examples", "--benches"}.intersection(flags):
+            return False
+        has_lib = False
+        test_names = []
+        it = iter(flags)
+        for flag in it:
+            if flag == "--lib":
+                has_lib = True
+            elif flag == "--test":
+                value = next(it, "")
+                if not value or has_glob(value):
+                    return False
+                test_names.append(value)
+            elif flag.startswith("--test="):
+                value = flag.split("=", 1)[1]
+                if not value or has_glob(value):
+                    return False
+                test_names.append(value)
+            elif flag in skip_values:
+                next(it, None)
+        if in_changed and task == "server" and test_names:
+            return False
+        return has_lib or bool(test_names)
+    if task == "server-check":
+        packages = []
+        it = iter(flags)
+        for flag in it:
+            if flag in ("-p", "--package"):
+                value = next(it, "")
+                if not value or has_glob(value):
+                    return False
+                packages.append(value)
+            elif flag.startswith("--package="):
+                value = flag.split("=", 1)[1]
+                if not value or has_glob(value):
+                    return False
+                packages.append(value)
+            elif flag.startswith("-p") and len(flag) > 2:
+                value = flag[2:]
+                if has_glob(value):
+                    return False
+                packages.append(value)
+            elif flag in skip_values:
+                next(it, None)
+        return bool(packages)
+    return False
+
+
+def is_volatile_env(name):
+    return name in VOLATILE_ENV or name.startswith(VOLATILE_ENV_PREFIXES)
+
+
+def resolve_git():
+    global _DIRECT_GIT
+    if shutil.which("git") != GIT_SHIM or sys.platform != "darwin":
+        return "git"
+    if _DIRECT_GIT is _DIRECT_GIT_UNSET:
+        resolved = None
+        if os.access(XCRUN_BIN, os.X_OK):
+            try:
+                done = subprocess.run([XCRUN_BIN, "-f", "git"], stdout=subprocess.PIPE,
+                                      stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
+                                      timeout=5, text=True)
+                candidate = done.stdout.strip()
+                if (done.returncode == 0 and candidate and candidate != GIT_SHIM
+                        and os.path.isfile(candidate) and os.access(candidate, os.X_OK)):
+                    resolved = candidate
+            except (OSError, subprocess.SubprocessError):
+                resolved = None
+        _DIRECT_GIT = resolved
+    return _DIRECT_GIT or "git"
+
+
 def git(*args, feed=b""):
     try:
-        done = subprocess.run(["git", "-C", str(ROOT), "--no-optional-locks", "-c", "core.quotepath=off",
+        done = subprocess.run([resolve_git(), "-C", str(ROOT), "--no-optional-locks", "-c", "core.quotepath=off",
                                "-c", "core.fileMode=true", *args],
                               input=feed, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     except OSError:
@@ -1155,8 +1294,7 @@ def binary_path(folder, value):
 
 
 def surroundings(task):
-    variables = sorted((name, value) for name, value in os.environ.items()
-                       if name not in VOLATILE_ENV and not name.startswith(VOLATILE_ENV_PREFIXES))
+    variables = sorted((name, value) for name, value in os.environ.items() if not is_volatile_env(name))
     folder = ROOT / TASKS[task][1] if TASKS[task][1] else ROOT
     binaries = [[name, shape(binary_path(folder, value))]
                 for name, value in variables if name.endswith("_BIN") and value]
@@ -1550,7 +1688,7 @@ def run(task, args, wait, parallel, folder=Path("/tmp"), force=False, spent=None
     env = dict(os.environ, AF_DESK_CHECK_ACTIVE=lane)
     sccache_enabled = False
     if lane == "rust":
-        env.setdefault("CARGO_BUILD_JOBS", "6")
+        env.setdefault("CARGO_BUILD_JOBS", cargo_build_jobs(parallel))
         env.pop("CARGO_INCREMENTAL", None)
         sccache_enabled = configure_sccache(task, env)
     start = time.monotonic()
@@ -1571,7 +1709,8 @@ def run(task, args, wait, parallel, folder=Path("/tmp"), force=False, spent=None
                 observe_dest = gpui_observe_dest()
                 lock = stack.enter_context(lock_file(observe_dest.with_name(f"{observe_dest.name}.lock")))
                 acquire_blocking(lock, fcntl.LOCK_EX, "gpui-observe", start + wait)
-            level, shared = admit(stack, folder, lane, parallel, start + wait, scope=client_scope(task))
+            scope = client_scope(task) if lane == "client" else rust_target_scope(task, env)
+            level, shared = admit(stack, folder, lane, parallel, start + wait, scope=scope)
         except TimeoutError as exc:
             report(task=task, waiting_for=str(exc), wait_s=round(time.monotonic() - start, 3), exit=75)
             return 75
@@ -1625,7 +1764,6 @@ def run_changed(args, wait, force):
         "tool_tests": server["tool_tests"],
         "merge_command": MERGE_COMMAND,
     }), file=sys.stderr, flush=True)
-    client_only = bool(steps) and all(TASKS[task][0] == "client" for task, _ in steps)
     if files and not steps and not all(is_doc_file(path) for path in files):
         print(f"dev-check: no checks ran for changed files (확인한 것이 없음); run {MERGE_COMMAND}",
               file=sys.stderr, flush=True)
@@ -1633,7 +1771,8 @@ def run_changed(args, wait, force):
     spent = []
     for task, step_args in steps:
         extra = {"require_passed": True} if task == "server" else {}
-        code = run(task, step_args, max(0, wait - sum(spent)), client_only, force=force, spent=spent, **extra)
+        parallel = parallel_eligible(task, step_args, in_changed=True)
+        code = run(task, step_args, max(0, wait - sum(spent)), parallel, force=force, spent=spent, **extra)
         if code:
             return code
     return 0
@@ -1690,11 +1829,15 @@ def main():
         except (OSError, ValueError) as exc:
             print(f"dev-check: {exc}", file=sys.stderr)
             return 1
-    flags = args[:args.index("--")] if "--" in args else args
-    if opts.parallel and task in ("server", "gpui"):
-        scoped = any(flag in ("--test", "--lib") or flag.startswith("--test=") for flag in flags)
-        if not scoped or {"--workspace", "--all", "--all-targets"}.intersection(flags):
-            parser.error("parallel Rust tests require --test or --lib without --workspace, --all or --all-targets")
+    if opts.parallel and not parallel_eligible(task, args):
+        if task in ("server", "gpui"):
+            parser.error(
+                "parallel Rust tests require --test or --lib without --workspace, --all, --all-targets, "
+                "--tests, --bins, --examples, --benches, or glob --test patterns"
+            )
+        if task == "server-check":
+            parser.error("parallel server-check requires explicit -p/--package without globs, --workspace, --all, or --all-targets")
+        parser.error(f"{task} cannot run with --parallel for these arguments")
     try:
         return run(task, args, opts.wait, opts.parallel, force=opts.force)
     except (OSError, ValueError) as exc:
