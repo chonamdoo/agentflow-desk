@@ -2828,24 +2828,103 @@ fn upsert_github_issue_tx(
     Ok(())
 }
 
+fn upsert_github_pr_tx(
+    conn: &rusqlite::Connection,
+    pid: &str,
+    pr: &Value,
+    now: &str,
+) -> Result<(), DbError> {
+    let (Some(n), Some(t), Some(u)) = (
+        pr["number"].as_i64().filter(|&n| n > 0),
+        str_f(pr, "title"),
+        str_f(pr, "url"),
+    ) else {
+        return Ok(());
+    };
+    let state =
+        normalize_github_pr_state(str_f(pr, "state"), pr["isDraft"].as_bool().unwrap_or(false));
+    let head_sha = str_f(pr, "headSha").or_else(|| str_f(pr, "headRefOid"));
+    let checks = serde_json::to_string(&normalize_github_checks_summary(pr.get("checks")))?;
+    let reviewers = pr
+        .get("requestedReviewers")
+        .filter(|v| !v.is_null())
+        .map(serde_json::to_string)
+        .transpose()?;
+    conn.execute(
+        "INSERT INTO github_prs (project_id, number, title, state, url, head_branch, base_branch, head_sha, checks, session_id, author, review_decision, reviews, mergeable, linked_issues, requested_reviewers, commits, created_at, updated_at, merged_at, closed_at, synced_at)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22)
+         ON CONFLICT(project_id, number) DO UPDATE SET title=excluded.title, state=excluded.state, url=excluded.url, head_branch=excluded.head_branch, base_branch=excluded.base_branch,
+         head_sha=COALESCE(excluded.head_sha, github_prs.head_sha), checks=excluded.checks, session_id=COALESCE(excluded.session_id, github_prs.session_id),
+         author=excluded.author, review_decision=excluded.review_decision, reviews=excluded.reviews, mergeable=excluded.mergeable, linked_issues=excluded.linked_issues,
+         requested_reviewers=COALESCE(excluded.requested_reviewers, github_prs.requested_reviewers), commits=excluded.commits, created_at=COALESCE(excluded.created_at, github_prs.created_at),
+         updated_at=excluded.updated_at, merged_at=excluded.merged_at, closed_at=excluded.closed_at, synced_at=excluded.synced_at",
+        params![
+            pid,
+            n,
+            t,
+            state,
+            u,
+            pr["headBranch"].as_str().unwrap_or(""),
+            pr["baseBranch"].as_str().unwrap_or(""),
+            head_sha,
+            checks,
+            pr["sessionId"].as_str(),
+            pr["author"].as_str(),
+            normalize_github_review_decision(str_f(pr, "reviewDecision")),
+            serde_json::to_string(pr.get("reviews").unwrap_or(&json!([])))?,
+            normalize_github_mergeable(str_f(pr, "mergeable")),
+            serde_json::to_string(pr.get("linkedIssues").unwrap_or(&json!([])))?,
+            reviewers,
+            serde_json::to_string(pr.get("commits").unwrap_or(&json!([])))?,
+            pr["createdAt"].as_str(),
+            pr["updatedAt"].as_str().unwrap_or(now),
+            pr["mergedAt"].as_str(),
+            pr["closedAt"].as_str(),
+            now
+        ],
+    )?;
+    Ok(())
+}
+
 impl DeskDb {
     pub fn list_github_issues(&self, project_id: &str) -> Result<Vec<Value>, DbError> {
         self.with_conn(|conn| {
+            let mut issue_sessions: BTreeMap<i64, Vec<String>> = BTreeMap::new();
+            let mut sstmt = conn.prepare(
+                "SELECT id, issue FROM sessions \
+                 WHERE project_id = ?1 AND archived_at IS NULL AND deleted_at IS NULL AND status != 'archived' AND issue IS NOT NULL \
+                 ORDER BY created_at DESC, id DESC",
+            )?;
+            let srows = sstmt.query_map([project_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?;
+            for row in srows {
+                let (sid, raw_issue) = row?;
+                if let Some(num) = serde_json::from_str::<Value>(&raw_issue)
+                    .ok()
+                    .and_then(|v| v.get("number").and_then(Value::as_i64))
+                    .filter(|&n| n > 0)
+                {
+                    issue_sessions.entry(num).or_default().push(sid);
+                }
+            }
             let mut stmt = conn.prepare(
                 "SELECT project_id, number, title, state, url, labels, author, body, comments, created_at, updated_at, closed_at, state_reason, synced_at
                  FROM github_issues WHERE project_id = ?1 ORDER BY number DESC",
             )?;
             let rows = stmt.query_map([project_id], |r| {
+                let number = r.get::<_, i64>(1)?;
+                let session_ids = issue_sessions.get(&number).cloned().unwrap_or_default();
                 let raw_labels: Option<Value> = serde_json::from_str(&r.get::<_, String>(5)?).ok();
                 let state = if r.get::<_, String>(3)?.trim().eq_ignore_ascii_case("closed") { "closed" } else { "open" };
                 Ok(json!({
-                    "projectId": r.get::<_, String>(0)?, "number": r.get::<_, i64>(1)?, "title": r.get::<_, String>(2)?,
+                    "projectId": r.get::<_, String>(0)?, "number": number, "title": r.get::<_, String>(2)?,
                     "state": state, "url": r.get::<_, String>(4)?, "labels": normalize_github_labels(raw_labels.as_ref()),
                     "author": r.get::<_, Option<String>>(6)?, "body": r.get::<_, Option<String>>(7)?,
                     "comments": r.get::<_, i64>(8)?.max(0), "createdAt": r.get::<_, Option<String>>(9)?,
                     "updatedAt": r.get::<_, String>(10)?, "closedAt": r.get::<_, Option<String>>(11)?,
                     "stateReason": normalize_github_issue_state_reason(r.get::<_, Option<String>>(12)?.as_deref()),
-                    "sessionIds": [], "syncedAt": r.get::<_, String>(13)?,
+                    "sessionIds": session_ids, "syncedAt": r.get::<_, String>(13)?,
                 }))
             })?;
             rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
@@ -2913,6 +2992,21 @@ impl DeskDb {
         }))
     }
 
+    pub fn upsert_github_prs(&self, project_id: &str, prs: &[Value]) -> Result<(), DbError> {
+        if prs.is_empty() {
+            return Ok(());
+        }
+        let now = now_iso();
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                for pr in prs {
+                    upsert_github_pr_tx(tx, project_id, pr, &now)?;
+                }
+                Ok(())
+            })
+        })
+    }
+
     pub fn sync_github_cache(
         &self,
         project_id: &str,
@@ -2926,30 +3020,7 @@ impl DeskDb {
                 upsert_github_issue_tx(tx, project_id, n, t, u, issue, &now)?;
             }
             for pr in prs {
-                let (Some(n), Some(t), Some(u)) = (pr["number"].as_i64().filter(|&n| n > 0), str_f(pr, "title"), str_f(pr, "url")) else { continue; };
-                let state = normalize_github_pr_state(str_f(pr, "state"), pr["isDraft"].as_bool().unwrap_or(false));
-                let head_sha = str_f(pr, "headSha").or_else(|| str_f(pr, "headRefOid"));
-                let checks = serde_json::to_string(&normalize_github_checks_summary(pr.get("checks")))?;
-                let reviewers = pr.get("requestedReviewers").filter(|v| !v.is_null()).map(serde_json::to_string).transpose()?;
-                tx.execute(
-                    "INSERT INTO github_prs (project_id, number, title, state, url, head_branch, base_branch, head_sha, checks, session_id, author, review_decision, reviews, mergeable, linked_issues, requested_reviewers, commits, created_at, updated_at, merged_at, closed_at, synced_at)
-                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22)
-                     ON CONFLICT(project_id, number) DO UPDATE SET title=excluded.title, state=excluded.state, url=excluded.url, head_branch=excluded.head_branch, base_branch=excluded.base_branch,
-                     head_sha=COALESCE(excluded.head_sha, github_prs.head_sha), checks=excluded.checks, session_id=COALESCE(excluded.session_id, github_prs.session_id),
-                     author=excluded.author, review_decision=excluded.review_decision, reviews=excluded.reviews, mergeable=excluded.mergeable, linked_issues=excluded.linked_issues,
-                     requested_reviewers=COALESCE(excluded.requested_reviewers, github_prs.requested_reviewers), commits=excluded.commits, created_at=COALESCE(excluded.created_at, github_prs.created_at),
-                     updated_at=excluded.updated_at, merged_at=excluded.merged_at, closed_at=excluded.closed_at, synced_at=excluded.synced_at",
-                    params![
-                        project_id, n, t, state, u, pr["headBranch"].as_str().unwrap_or(""), pr["baseBranch"].as_str().unwrap_or(""),
-                        head_sha, checks, pr["sessionId"].as_str(), pr["author"].as_str(),
-                        normalize_github_review_decision(str_f(pr, "reviewDecision")),
-                        serde_json::to_string(pr.get("reviews").unwrap_or(&json!([])))?,
-                        normalize_github_mergeable(str_f(pr, "mergeable")),
-                        serde_json::to_string(pr.get("linkedIssues").unwrap_or(&json!([])))?, reviewers,
-                        serde_json::to_string(pr.get("commits").unwrap_or(&json!([])))?,
-                        pr["createdAt"].as_str(), pr["updatedAt"].as_str().unwrap_or(&now), pr["mergedAt"].as_str(), pr["closedAt"].as_str(), now
-                    ],
-                )?;
+                upsert_github_pr_tx(tx, project_id, pr, &now)?;
             }
             tx.execute(
                 "INSERT INTO github_sync_state (project_id, last_sync_at, last_error, updated_at) VALUES (?1,?2,NULL,?2)
@@ -5917,5 +5988,153 @@ mod automation_actor_tests {
         for req in FILESYSTEM_MCP_EXPECTED_TOOLS {
             assert!(tools.iter().any(|v| v.as_str() == Some(req)));
         }
+    }
+
+    #[test]
+    fn list_and_get_github_issues_include_only_active_project_session_ids() {
+        let db = DeskDb::open_in_memory(Some(&crate::test_support::migrations_dir()))
+            .expect("open in-memory db");
+        let p1_path = std::env::temp_dir().join(format!("af-gh-issue-p1-{}", Uuid::new_v4()));
+        let p2_path = std::env::temp_dir().join(format!("af-gh-issue-p2-{}", Uuid::new_v4()));
+        fs::create_dir_all(&p1_path).expect("p1 dir");
+        fs::create_dir_all(&p2_path).expect("p2 dir");
+        let p1_str = p1_path.to_string_lossy().into_owned();
+        let p2_str = p2_path.to_string_lossy().into_owned();
+
+        let (p1, _) = db
+            .create_project(&json!({ "id": "p1", "path": p1_str, "kind": "github", "name": "p1" }))
+            .expect("create p1");
+        let (p2, _) = db
+            .create_project(&json!({ "id": "p2", "path": p2_str, "kind": "github", "name": "p2" }))
+            .expect("create p2");
+        db.upsert_github_issue(
+            &p1.id,
+            &json!({
+                "number": 42,
+                "title": "Linked issue",
+                "state": "open",
+                "url": "https://github.com/acme/demo/issues/42"
+            }),
+        )
+        .expect("insert issue");
+
+        let issue_ref = json!({
+            "number": 42,
+            "url": "https://github.com/acme/demo/issues/42"
+        });
+        let (s_active, _) = db
+            .create_session(
+                &json!({ "projectId": p1.id, "cwd": p1_str, "issue": issue_ref }),
+                crate::UsageInitiatorKind::Unknown,
+            )
+            .expect("create active session");
+        let (s_archived, _) = db
+            .create_session(
+                &json!({ "projectId": p1.id, "cwd": p1_str, "issue": issue_ref }),
+                crate::UsageInitiatorKind::Unknown,
+            )
+            .expect("create archived session");
+        db.set_session_archived(&s_archived.id, true)
+            .expect("archive session");
+        let (s_deleted, _) = db
+            .create_session(
+                &json!({ "projectId": p1.id, "cwd": p1_str, "issue": issue_ref }),
+                crate::UsageInitiatorKind::Unknown,
+            )
+            .expect("create deleted session");
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE sessions SET deleted_at = '2026-01-01T00:00:00Z' WHERE id = ?1",
+                params![s_deleted.id],
+            )?;
+            Ok(())
+        })
+        .expect("soft delete session");
+        let (_s_other_project, _) = db
+            .create_session(
+                &json!({ "projectId": p2.id, "cwd": p2_str, "issue": issue_ref }),
+                crate::UsageInitiatorKind::Unknown,
+            )
+            .expect("create other project session");
+
+        let expected = json!([s_active.id]);
+        let listed = db.list_github_issues(&p1.id).expect("list issues");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0]["sessionIds"], expected);
+        let detail = db.get_github_issue(&p1.id, 42).expect("get issue");
+        assert_eq!(detail["sessionIds"], expected);
+
+        let _ = fs::remove_dir_all(&p1_path);
+        let _ = fs::remove_dir_all(&p2_path);
+    }
+
+    #[test]
+    fn upsert_github_prs_saves_pr_without_advancing_issue_sync_timestamp() {
+        let db = DeskDb::open_in_memory(Some(&crate::test_support::migrations_dir()))
+            .expect("open in-memory db");
+        let p_path = std::env::temp_dir().join(format!("af-gh-pr-upsert-{}", Uuid::new_v4()));
+        fs::create_dir_all(&p_path).expect("project dir");
+        let (proj, _) = db
+            .create_project(&json!({
+                "id": "p-sync",
+                "path": p_path.to_string_lossy().into_owned(),
+                "kind": "github",
+                "name": "p-sync"
+            }))
+            .expect("create project");
+        db.sync_github_cache(
+            &proj.id,
+            &[json!({
+                "number": 7,
+                "title": "Existing issue",
+                "state": "open",
+                "url": "https://github.com/acme/demo/issues/7"
+            })],
+            &[],
+        )
+        .expect("initial sync");
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE github_sync_state SET last_sync_at = '2026-01-01T00:00:00Z' WHERE project_id = ?1",
+                params![proj.id],
+            )?;
+            Ok(())
+        })
+        .expect("age last sync");
+        let before = db
+            .get_github_sync_status(&proj.id)
+            .expect("sync status")
+            .expect("present");
+        let before_sync_at = before["lastSyncAt"]
+            .as_str()
+            .expect("lastSyncAt")
+            .to_string();
+
+        db.upsert_github_prs(
+            &proj.id,
+            &[json!({
+                "number": 19,
+                "title": "Opened PR",
+                "state": "open",
+                "url": "https://github.com/acme/demo/pull/19",
+                "headBranch": "feat/opened-pr",
+                "baseBranch": "main",
+                "headSha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "sessionId": "sess-19"
+            })],
+        )
+        .expect("upsert pr");
+
+        let prs = db.list_github_prs(&proj.id).expect("list prs");
+        assert_eq!(prs.len(), 1);
+        assert_eq!(prs[0]["number"], json!(19));
+        assert_eq!(prs[0]["sessionId"], json!("sess-19"));
+        let after = db
+            .get_github_sync_status(&proj.id)
+            .expect("sync status after")
+            .expect("present after");
+        assert_eq!(after["lastSyncAt"].as_str(), Some(before_sync_at.as_str()));
+
+        let _ = fs::remove_dir_all(&p_path);
     }
 }
