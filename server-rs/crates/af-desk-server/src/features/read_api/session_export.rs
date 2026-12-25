@@ -315,6 +315,7 @@ mod tests {
             model: Some("claude-sonnet-4-5".to_string()),
             effort: None,
             autonomy: "supervised".to_string(),
+            effective_autonomy: None,
             plan_mode: false,
             checks: None,
             status: "idle".to_string(),

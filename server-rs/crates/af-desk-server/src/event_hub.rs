@@ -44,6 +44,7 @@ pub struct Batch4State {
     ws_reconcile_interval: std::sync::Mutex<Option<Duration>>,
     host_mode: std::sync::Mutex<Option<crate::routes_wave0::HostModeHandle>>,
     setup_status_cache: std::sync::Mutex<Option<Arc<crate::setup_status::SetupStatusCache>>>,
+    data_dir: std::sync::Mutex<Option<std::path::PathBuf>>,
 }
 
 impl Default for Batch4State {
@@ -66,6 +67,7 @@ impl Default for Batch4State {
             ws_reconcile_interval: std::sync::Mutex::new(None),
             host_mode: std::sync::Mutex::new(None),
             setup_status_cache: std::sync::Mutex::new(None),
+            data_dir: std::sync::Mutex::new(None),
         }
     }
 }
@@ -102,6 +104,16 @@ impl Batch4State {
         if let Some(cache) = cache {
             cache.invalidate_provider(provider_id);
         }
+    }
+
+    pub fn set_data_dir(&self, data_dir: Option<std::path::PathBuf>) {
+        if let Ok(mut guard) = self.data_dir.lock() {
+            *guard = data_dir;
+        }
+    }
+
+    pub fn data_dir(&self) -> Option<std::path::PathBuf> {
+        self.data_dir.lock().ok().and_then(|guard| guard.clone())
     }
 
     pub fn set_host_mode(&self, handle: Option<crate::routes_wave0::HostModeHandle>) {
@@ -197,8 +209,13 @@ pub async fn sync_db_events_and_notify(db: &Arc<DeskDb>, realtime: &Arc<Batch4St
     let mut scan = realtime.last_broadcast_seq.load(Ordering::Acquire);
     while scan < target {
         let page_from = scan;
+        let data_dir = realtime.data_dir();
         let Ok(events) = run_db(db, move |d| {
-            d.list_events_in_range(page_from, target, EVENT_DRAIN_PAGE_SIZE)
+            let mut events = d.list_events_in_range(page_from, target, EVENT_DRAIN_PAGE_SIZE)?;
+            if let Some(dir) = data_dir.as_deref() {
+                crate::policy_shadow::enrich_session_events_effective_autonomy(d, dir, &mut events);
+            }
+            Ok(events)
         })
         .await
         else {

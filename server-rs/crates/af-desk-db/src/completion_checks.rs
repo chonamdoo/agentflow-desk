@@ -849,7 +849,7 @@ pub(crate) fn session_check_usage_on_conn(
     }))
 }
 
-fn table_ready(conn: &Connection) -> Result<bool, DbError> {
+pub(crate) fn table_ready(conn: &Connection) -> Result<bool, DbError> {
     let exists: Option<i64> = conn
         .query_row(
             "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'completion_check_chains' LIMIT 1",

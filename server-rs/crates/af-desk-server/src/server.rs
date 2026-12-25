@@ -808,6 +808,7 @@ impl ServerState {
             )));
         }
         batch4_state.set_host_mode(Some(host_state.mode_handle()));
+        batch4_state.set_data_dir(data_dir.clone());
         batch4_state.set_setup_status_cache(Some(Arc::clone(&batch2_state.setup_status_cache)));
         let computer_use = Arc::clone(&batch4_state.computer_use);
         let model_discovery = Arc::new(match isolated_discovery {

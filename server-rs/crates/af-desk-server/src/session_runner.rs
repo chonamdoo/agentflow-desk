@@ -4298,6 +4298,23 @@ async fn resolve_session_project_metadata(
     }
 }
 
+pub(crate) fn resolve_raw_session_autonomy_with(
+    project: Option<&af_desk_db::ProjectRecord>,
+    settings: &Value,
+    session: &SessionRecord,
+) -> String {
+    let settings_autonomy = settings
+        .get("autonomy")
+        .and_then(|a| a.get("default"))
+        .and_then(Value::as_str);
+    resolve_effective_session_autonomy(
+        session,
+        project.and_then(|p| p.autonomy.as_deref()),
+        project.map(|p| p.autonomy_mode.as_str()),
+        settings_autonomy,
+    )
+}
+
 pub(crate) fn resolve_raw_session_autonomy_on_db(
     db: &DeskDb,
     settings: &Value,
@@ -4307,16 +4324,7 @@ pub(crate) fn resolve_raw_session_autonomy_on_db(
         .project_id
         .as_deref()
         .and_then(|pid| db.get_project(pid).ok());
-    let settings_autonomy = settings
-        .get("autonomy")
-        .and_then(|a| a.get("default"))
-        .and_then(Value::as_str);
-    resolve_effective_session_autonomy(
-        session,
-        project.as_ref().and_then(|p| p.autonomy.as_deref()),
-        project.as_ref().map(|p| p.autonomy_mode.as_str()),
-        settings_autonomy,
-    )
+    resolve_raw_session_autonomy_with(project.as_ref(), settings, session)
 }
 
 pub(crate) fn effective_session_autonomy_on_db(

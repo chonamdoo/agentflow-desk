@@ -141,6 +141,11 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                 };
 
                 let mut registry = super::registry::Registry::snapshot(db, af_state.as_ref())?;
+                crate::policy_shadow::populate_sessions_effective_autonomy_on_db(
+                    db,
+                    &data_dir,
+                    &mut sessions,
+                );
                 for session in &mut sessions {
                     registry.session(session);
                 }
