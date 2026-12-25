@@ -871,7 +871,7 @@ async fn account_change_is_not_reported_as_idle_compaction() {
         [marked_row, switched_row, kept_row, over_threshold_row],
         [
             json!([false, "account_changed", 0, 0]),
-            json!([false, "account_changed", 0, 0]),
+            json!([false, "no_resume_session", 0, 0]),
             json!([true, null, 1, 1]),
             json!([false, "threshold_applies", 0, 1]),
         ]
