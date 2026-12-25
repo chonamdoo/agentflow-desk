@@ -43,7 +43,6 @@ export function DeleteSessionDialog({
             <strong className="line-clamp-2 wrap-anywhere font-semibold text-foreground">
               {title}
             </strong>
-            {" — "}
             {t("sessionMenu.deleteBody")}
           </AlertDialogDescription>
         </AlertDialogHeader>
@@ -55,6 +54,7 @@ export function DeleteSessionDialog({
         <AlertDialogFooter>
           <AlertDialogCancel disabled={actions.deleting}>{t("ambient.cancel")}</AlertDialogCancel>
           <AlertDialogAction
+            variant="destructive"
             data-testid="confirm-permanent-delete-btn"
             disabled={actions.deleteBlocked !== null}
             onClick={(event) => {
