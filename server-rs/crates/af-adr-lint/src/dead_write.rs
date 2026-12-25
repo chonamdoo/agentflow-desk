@@ -572,10 +572,13 @@ pub fn scan_dead_writes(repo_root: &Path) -> Result<Vec<DeadWriteFinding>, Strin
                 && !is_test_file;
             let mut part = AstPartitioner::new(&rel, is_target_crate);
             part.visit_items(&ast.items, is_test_file);
+            let AstPartitioner {
+                decls, prod, test, ..
+            } = part;
             let local_consts = if !is_test_file
                 && rel.starts_with("server-rs/crates/")
                 && !rel.starts_with("server-rs/crates/af-adr-lint/")
-                && part.prod.string_literals.iter().any(|(_, s)| s.contains('{'))
+                && prod.string_literals.iter().any(|(_, s)| s.contains('{'))
             {
                 collect_local_str_consts(&ast.items)
             } else {
@@ -588,9 +591,9 @@ pub fn scan_dead_writes(repo_root: &Path) -> Result<Vec<DeadWriteFinding>, Strin
                 rel,
                 is_test_file,
                 ast: keep_ast.then_some(ast),
-                decls: part.decls,
-                prod: part.prod,
-                test_refs: part.test.refs,
+                decls,
+                prod,
+                test_refs: test.refs,
                 local_consts,
             });
         }
