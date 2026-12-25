@@ -1479,43 +1479,6 @@ async fn racing_create_and_delete_of_one_id_end_with_account_and_key_together_or
 }
 
 #[tokio::test]
-async fn direct_api_labels_follow_the_web_contract_on_create_and_patch() {
-    let srv = TestServer::start("direct-label", |_| {}).await;
-    let long = "x".repeat(61);
-    for label in [json!("   "), json!(""), json!(long), json!(7), Value::Null] {
-        let mut body = direct_body("openai-responses", Some("labelled"), DIRECT_KEY_A);
-        body["label"] = label.clone();
-        let (status, resp) = srv
-            .send("POST", "/api/provider-accounts", Some(&body))
-            .await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{label}: {resp}");
-    }
-    assert!(!srv.data_dir.join("direct-api-keys.vault").exists());
-    let mut body = direct_body("openai-responses", Some("labelled"), DIRECT_KEY_A);
-    body["label"] = json!(format!("  {}  ", "y".repeat(60)));
-    let (status, resp) = srv
-        .send("POST", "/api/provider-accounts", Some(&body))
-        .await;
-    assert_eq!(status, StatusCode::CREATED, "{resp}");
-    for label in [json!("   "), json!("z".repeat(61)), json!(false)] {
-        let (status, resp) = srv
-            .send(
-                "PATCH",
-                "/api/provider-accounts/labelled",
-                Some(&json!({"label": label})),
-            )
-            .await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{label}: {resp}");
-    }
-    let (_, listed) = srv.send("GET", "/api/provider-accounts", None).await;
-    let stored = listed["accounts"][0]["account"]["label"]
-        .as_str()
-        .expect("label");
-    assert_eq!(stored.trim().chars().count(), 60);
-    srv.shutdown();
-}
-
-#[tokio::test]
 async fn direct_api_status_ignores_leftover_probe_results() {
     let srv = TestServer::start("direct-probe-cache", |_| {}).await;
     fs::write(

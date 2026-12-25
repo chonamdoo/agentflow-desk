@@ -1823,7 +1823,7 @@ case "$1 $2" in
   "issue list") echo '[]' ;;
   "pr list") printf '['; cat "{dir}/github/104.json"; printf ']' ;;
   "pr view")
-    [ -f "{dir}/slow" ] && sleep 3
+    [ -f "{dir}/slow" ] && sleep 1.2
     [ -f "{dir}/github/$3.json" ] || {{ echo "HTTP 502: bad gateway" >&2; exit 1; }}
     cat "{dir}/github/$3.json"
     ;;
