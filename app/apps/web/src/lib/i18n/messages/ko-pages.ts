@@ -36,6 +36,8 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "bots.skillScript.approve": "승인하고 쓰기",
   "bots.skillScript.deny": "쓰지 않기",
   "bots.skillScript.filesHeading": "들어 있는 스크립트",
+  "bots.card.verificationDetails": "검증 세부 정보",
+  "bots.card.expiresAt": "만료 {time}",
   "bots.group.settings": "그룹 설정",
   "bots.group.about": "{name} 그룹의 멤버와 대화 방식을 정해요.",
   "bots.group.members": "멤버 {count}",

@@ -1752,7 +1752,7 @@ function ScopedBotsPage({
           const redacted =
             nextComputerState === "human_control" || evt.takeoverState === "user_takeover";
           setStatus((prev) => ({
-            estop: typeof evt.estop === "boolean" ? evt.estop : (prev?.estop ?? false),
+            estop: prev?.estop ?? false,
             ...(prev?.updatedAt !== undefined ? { updatedAt: prev.updatedAt } : {}),
             ...(prev?.estopEpoch !== undefined ? { estopEpoch: prev.estopEpoch } : {}),
             ...(prev?.policyEpoch !== undefined ? { policyEpoch: prev.policyEpoch } : {}),

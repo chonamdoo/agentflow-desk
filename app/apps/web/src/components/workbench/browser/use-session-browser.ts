@@ -9,7 +9,9 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 import { ApiRequestError, useClient } from "@/lib/api";
-import type { BrowserChannel, BrowserConnection } from "@/lib/api/feature-apis";
+import type { BrowserChannel, BrowserConnection, BrowserFatalError } from "@/lib/api/feature-apis";
+
+export type { BrowserFatalError };
 
 export type FrameMessage = Extract<BrowserServerMessage, { type: "frame" }>;
 export type AppliedViewport = Omit<Extract<BrowserServerMessage, { type: "viewport" }>, "type">;
@@ -38,11 +40,6 @@ const PERMANENT_BROWSER_ERROR_CODES = new Set([
   "invalid_session_id",
   "connection_refused",
 ]);
-
-export interface BrowserFatalError {
-  code: string;
-  message: string;
-}
 
 export interface SessionBrowser {
   connection: BrowserConnection;
@@ -120,9 +117,14 @@ export function useSessionBrowser(sessionId: string, native = false): SessionBro
     lastFrame.current = null;
     let activePage: string | undefined;
     let refresh: ReturnType<typeof setTimeout> | undefined;
+    let fatalSeen = false;
     const offConn = ch.onConnection((state) => {
       if (state !== "open") clearTimeout(refresh);
       setConnection(state);
+    });
+    const offFatal = ch.onFatalError?.((err) => {
+      fatalSeen = true;
+      setFatalError(err);
     });
     const offMsg = ch.onMessage((msg) => {
       if (msg.type === "state" || msg.type === "tabs") {
@@ -170,14 +172,15 @@ export function useSessionBrowser(sessionId: string, native = false): SessionBro
       } else if (msg.type === "error" && msg.code === "browser_not_open") {
         setOpen(false);
       } else if (msg.type === "error" && PERMANENT_BROWSER_ERROR_CODES.has(msg.code)) {
-        setFatalError({ code: msg.code, message: msg.message });
+        setFatalError((prev) => prev ?? { code: msg.code, message: msg.message });
       } else if (msg.type === "error") {
-        toast.error("Browser", { description: msg.message });
+        if (!fatalSeen) toast.error("Browser", { description: msg.message });
       }
     });
     return () => {
       clearTimeout(refresh);
       offConn();
+      offFatal?.();
       offMsg();
       ch.close();
       setChannel(null);
