@@ -267,6 +267,7 @@ final class SearchJumpTests: XCTestCase {
         XCTAssertEqual(usual.state.composerText, "모레까지")
         XCTAssertEqual(usual.state.attachments, [file])
 
+        await waitForScreen("대화 읽기") { !search.state.isFetching && !search.state.messages.isEmpty }
         desk.server.reply(send, status: 500, #"{"error":{"code":"internal","message":"실패"}}"#)
         search.send(.sendMessage)
         await waitForScreen("보내기 실패") { !search.state.isSending }
