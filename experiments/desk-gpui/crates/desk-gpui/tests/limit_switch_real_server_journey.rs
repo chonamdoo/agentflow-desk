@@ -215,7 +215,8 @@ impl Screen<'_> {
         let app = self.app.clone();
         wait_for(self.cx, "the helper settings of the bot", WAIT, |cx| {
             app.read_with(cx, |app, cx| {
-                app.bots_pane.read(cx).bot_subagent_config(id).is_some()
+                let pane = app.bots_pane.read(cx);
+                pane.has_bot(id) && pane.bot_subagent_config(id).is_some()
             })
             .map_err(|err| err.to_string())
         })
@@ -278,6 +279,35 @@ async fn another_change(screen: &mut Screen<'_>, bots: &Bots) -> Result<(), Stri
 async fn a_press(screen: &mut Screen<'_>, bots: &Bots) -> Result<(), String> {
     for (id, (kind, on)) in bots.ids.iter().zip(KINDS) {
         screen.open_helpers(id).await?;
+        let nodes = super::project_home_layout_real_server_journey::observe_frame(
+            screen.cx,
+            screen.window,
+        );
+        let switch_index = nodes
+            .iter()
+            .position(|node| node.id.as_deref() == Some("bots-insp-subagent-failover"))
+            .ok_or_else(|| format!("{kind}: missing bots-insp-subagent-failover"))?;
+        let switch_node = &nodes[switch_index];
+        let switch_has_check = switch_node
+            .text
+            .as_ref()
+            .is_some_and(|t| t.text.contains('✓'))
+            || nodes
+                .iter()
+                .skip(switch_index + 1)
+                .take_while(|node| node.depth > switch_node.depth)
+                .any(|node| node.text.as_ref().is_some_and(|t| t.text.contains('✓')));
+        if switch_has_check {
+            return Err(format!("{kind}: limit switch showed a check mark"));
+        }
+        let reason = crate::ui_components::LIMIT_SWITCH_REASON;
+        if !nodes.iter().any(|node| {
+            node.text
+                .as_ref()
+                .is_some_and(|t| t.text.contains(reason) && t.shown == t.text)
+        }) {
+            return Err(format!("{kind}: missing or truncated reason text"));
+        }
         super::project_home_layout_real_server_journey::click_node(
             screen.cx,
             screen.window,

@@ -510,7 +510,7 @@ fn assert_product_header(nodes: &[gpui::observe::ObservedNode], stage: &str, wid
 }
 
 #[cfg(feature = "gallery-observe")]
-fn observe_frame(
+pub(crate) fn observe_frame(
     cx: &mut gpui::AsyncApp,
     window: AnyWindowHandle,
 ) -> Vec<gpui::observe::ObservedNode> {
