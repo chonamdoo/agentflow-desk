@@ -1571,9 +1571,24 @@ node -e '
     console.error("FAIL: rust-crates missing components: rustfmt");
     process.exit(1);
   }
-  if (!cratesSection.includes("pnpm install --frozen-lockfile")) {
-    console.error("FAIL: rust-crates missing pnpm install --frozen-lockfile");
-    process.exit(1);
+  const webSection = adrYml.split("web-and-e2e:")[1]?.split("release-and-journeys:")[0] || "";
+  for (const [name, sec] of [["rust-crates", cratesSection], ["web-and-e2e", webSection]]) {
+    if (!sec.includes("pnpm install --frozen-lockfile")) {
+      console.error(`FAIL: ${name} missing pnpm install --frozen-lockfile`);
+      process.exit(1);
+    }
+    if (!sec.includes("shell: bash\n        run: |\n          attempt=1")) {
+      console.error(`FAIL: ${name} missing shell: bash retry loop for pnpm install`);
+      process.exit(1);
+    }
+    if (!sec.includes("pnpm --dir app store path --silent") || !sec.includes("sleep $((attempt * 5))") || !sec.includes("[ \"$attempt\" -ge 3 ]")) {
+      console.error(`FAIL: ${name} missing bounded retry safeguards`);
+      process.exit(1);
+    }
+    if ((sec.match(/sleep \$\(\(attempt \* 5\)\)/g) || []).length < 2) {
+      console.error(`FAIL: ${name} missing retry backoff for both pnpm store path and install`);
+      process.exit(1);
+    }
   }
   const shardSection = adrYml.split("rust-test-shard:")[1]?.split("web-and-e2e:")[0] || "";
   if (!shardSection.includes("dtolnay/rust-toolchain@")) {
@@ -1592,7 +1607,24 @@ node -e '
     console.error("FAIL: skills-overlap-ci.yml missing skillevaluator --version guard");
     process.exit(1);
   }
-' "$EXPECTED_SSOT" "$PLAN_JSON" "$WORKFLOW_ADR" "$WORKFLOW_SKILLS"
+  if (!skillsYml.includes("curl -fsSL --retry 3 --retry-delay 2 --retry-all-errors --connect-timeout 15 --max-time 120")) {
+    console.error("FAIL: skills-overlap-ci.yml missing curl retry flags for gitleaks download");
+    process.exit(1);
+  }
+  if (!skillsYml.includes("sha256sum -c -")) {
+    console.error("FAIL: skills-overlap-ci.yml missing gitleaks sha256sum verification");
+    process.exit(1);
+  }
+  if (!skillsYml.includes("uv tool install --python 3.13 --force \"skillevaluator==1.2.1\"") || !skillsYml.includes("sleep $((attempt * 5))") || !skillsYml.includes("[ \"$attempt\" -ge 3 ]")) {
+    console.error("FAIL: skills-overlap-ci.yml missing bounded retry for skillevaluator install");
+    process.exit(1);
+  }
+  const ciSh = fs.readFileSync(process.argv[5], "utf8");
+  if (!ciSh.includes("playwright install chromium") || !ciSh.includes("sleep $((pw_attempt * 5))") || !ciSh.includes("[ \"$pw_attempt\" -ge 3 ]")) {
+    console.error("FAIL: check-adr-ci.sh missing bounded retry for playwright install chromium");
+    process.exit(1);
+  }
+' "$EXPECTED_SSOT" "$PLAN_JSON" "$WORKFLOW_ADR" "$WORKFLOW_SKILLS" "$CI_SCRIPT"
 
 PLAN_BOX="$TMP_DIR/plan-box"
 mkdir -p \
