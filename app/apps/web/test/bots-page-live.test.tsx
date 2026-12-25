@@ -556,7 +556,7 @@ describe("Track 2A BotsPage Live Hydration, Tickets, Callbacks, E-Stop, Packs & 
     });
 
     expect(screen.getByTestId("desk-action-summary-card-appr-1").textContent).toContain(
-      "AgentFlow 검증 요약",
+      "Nara verified summary",
     );
     expect(screen.getByTestId("desk-action-summary-card-appr-1").textContent).not.toContain("Desk");
 

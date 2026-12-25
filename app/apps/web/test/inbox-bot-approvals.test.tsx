@@ -67,6 +67,8 @@ it("says why a decision failed inside that card only, and sends it once", async 
   vi.stubGlobal("fetch", fetchMock);
   renderWithClient(<Approvals cards={[card("one"), card("two")]} />);
   const [first, second] = screen.getAllByRole("article") as [HTMLElement, HTMLElement];
+  expect(within(first).getByText("publish_post").closest("details")).toBeNull();
+  expect(within(first).getByText("post-one").closest("details")).toBeNull();
   const approve = within(first).getByRole("button", { name: "Approve" });
   fireEvent.click(approve);
   fireEvent.click(approve);
@@ -112,6 +114,9 @@ it.each([
   renderWithClient(<Approvals cards={[waitingRun("needs_you:run-1")]} />);
   const stopped = screen.getByRole("article");
   expect(within(stopped).getByText(notice)).toBeTruthy();
+  expect(
+    within(stopped).getByText("needs_you:run-1", { exact: false }).closest("details")?.open,
+  ).toBe(false);
   expect(within(stopped).getAllByRole("button")).toHaveLength(1);
   fireEvent.click(within(stopped).getByRole("button", { name: label }));
   await waitFor(() => expect(sent).toHaveLength(1));

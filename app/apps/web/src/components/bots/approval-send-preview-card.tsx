@@ -1,7 +1,7 @@
 import type { OutboundSendPreview } from "@codeden/contracts";
 import { Send } from "lucide-react";
 import type { OutboundSendProblem } from "@/components/bots/outbound-send";
-import type { useI18n } from "@/lib/i18n";
+import { useI18n } from "@/lib/i18n";
 
 export interface ApprovalSendPreviewCardProps {
   readonly preview: OutboundSendPreview;
@@ -38,6 +38,7 @@ export function sendFailureText(
 }
 
 export function ApprovalSendPreviewCard({ preview, cardId }: ApprovalSendPreviewCardProps) {
+  const { t } = useI18n();
   return (
     <div
       data-testid={`send-preview-${cardId}`}
@@ -49,21 +50,21 @@ export function ApprovalSendPreviewCard({ preview, cardId }: ApprovalSendPreview
     >
       <p className="mb-2 flex items-center gap-1.5 text-[10px] leading-[13px] font-bold tracking-[0.1em] text-foreground/85 uppercase">
         <Send className="size-3.5 shrink-0" />
-        <span>외부 전송 미리보기 (내용 보고 승인하기)</span>
+        <span>{t("bots.send.previewTitle")}</span>
       </p>
       <dl className="kv grid grid-cols-[84px_1fr] gap-x-2 gap-y-1 text-[11px] leading-[15px]">
-        <dt className="font-semibold text-muted-foreground">전송 대상</dt>
+        <dt className="font-semibold text-muted-foreground">{t("bots.send.previewTarget")}</dt>
         <dd
           className="font-mono break-all text-foreground"
           data-testid={`send-preview-target-${cardId}`}
         >
           [{sendChannelName(preview)}] {preview.recipientsOrTarget.join(", ")}
         </dd>
-        <dt className="font-semibold text-muted-foreground">계정</dt>
+        <dt className="font-semibold text-muted-foreground">{t("bots.send.previewAccount")}</dt>
         <dd className="font-mono break-all text-foreground">{preview.accountLabel}</dd>
         {preview.subject ? (
           <>
-            <dt className="font-semibold text-muted-foreground">제목</dt>
+            <dt className="font-semibold text-muted-foreground">{t("bots.send.previewSubject")}</dt>
             <dd
               className="font-medium break-all text-foreground"
               data-testid={`send-preview-subject-${cardId}`}
@@ -72,9 +73,9 @@ export function ApprovalSendPreviewCard({ preview, cardId }: ApprovalSendPreview
             </dd>
           </>
         ) : null}
-        <dt className="font-semibold text-muted-foreground">첨부</dt>
+        <dt className="font-semibold text-muted-foreground">{t("bots.send.previewAttachments")}</dt>
         <dd className="font-mono text-foreground">
-          {preview.attachmentCount}건
+          {t("bots.send.previewAttachmentCount", { count: preview.attachmentCount })}
           {preview.attachmentSha256s.length > 0
             ? ` (${preview.attachmentSha256s.map((h) => h.slice(0, 8)).join(", ")})`
             : ""}

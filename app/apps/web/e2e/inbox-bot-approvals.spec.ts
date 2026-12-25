@@ -98,7 +98,11 @@ test("the confirm list shows every waiting bot approval its count includes", asy
     const cards = page.getByTestId("inbox-bot-approvals").getByRole("article");
     await expect(cards).toHaveCount(3);
     for (const step of ["first", "second", "third"]) {
-      await expect(cards.filter({ hasText: `post ${step}` })).toHaveCount(1);
+      const card = cards.filter({ hasText: `post ${step}` });
+      await expect(card).toHaveCount(1);
+      await expect(card).toContainText("publish_post", { useInnerText: true });
+      await expect(card).toContainText(`post ${step}`, { useInnerText: true });
+      await expect(card).not.toContainText("run-ask", { useInnerText: true });
     }
 
     const filters = page.getByTestId("inbox-filter-bar");
@@ -157,9 +161,20 @@ test("a run stopped by a move can only be cancelled", async ({ page }, info) => 
           await expect(cards).toHaveCount(1);
           await expect(cards).toContainText(notice);
           await expect(cards.getByRole("button")).toHaveText([label]);
+          await expect(cards).toContainText(language === "en" ? "Stopped" : "멈춤");
+          await expect(cards).not.toContainText("질문");
+          if (language === "en") await expect(cards).not.toContainText(/[가-힣]/);
+          const ids = /needs_you:|run-ask|resume_run/;
+          await expect(cards).not.toContainText(ids, { useInnerText: true });
           expect(await cards.evaluate((el) => el.scrollWidth - el.clientWidth)).toBe(0);
-          const name = `stopped-run-${language}-${theme}-${width}.png`;
-          await page.screenshot({ path: info.outputPath(name), fullPage: true });
+          const name = `stopped-run-${language}-${theme}-${width}`;
+          await page.screenshot({ path: info.outputPath(`${name}.png`), fullPage: true });
+          await cards.locator("summary").click();
+          for (const id of ["needs_you:run-ask", "resume_run"]) {
+            await expect(cards).toContainText(id, { useInnerText: true });
+          }
+          expect(await cards.evaluate((el) => el.scrollWidth - el.clientWidth)).toBe(0);
+          await page.screenshot({ path: info.outputPath(`${name}-open.png`), fullPage: true });
         }
       }
     }

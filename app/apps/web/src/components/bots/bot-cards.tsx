@@ -1,6 +1,6 @@
 import type { OutboundSendPreview } from "@codeden/contracts";
 import { useState } from "react";
-import { useI18n } from "@/lib/i18n";
+import { type MessageKey, useI18n } from "@/lib/i18n";
 import { useConnectionStore } from "@/stores/connection";
 import { ApprovalSendPreviewCard } from "./approval-send-preview-card";
 import { BotCharacter, type BotCharacterState } from "./bot-character";
@@ -87,21 +87,24 @@ export interface CardTicketDispatch {
   confirmedHuman?: boolean;
 }
 
-export function formatActionDescriptorSummary(descriptor: DeskActionDescriptor): string {
+export function formatActionDescriptorSummary(
+  descriptor: DeskActionDescriptor,
+  t: ReturnType<typeof useI18n>["t"],
+): string {
   const parts: string[] = [
     `${descriptor.tool} (${descriptor.actionClass}) -> ${descriptor.target}`,
   ];
   if (descriptor.recipientCount !== undefined) {
-    parts.push(`${descriptor.recipientCount}명`);
+    parts.push(t("bots.card.recipients", { count: descriptor.recipientCount }));
   }
   if (descriptor.amountLabel) {
     parts.push(descriptor.amountLabel);
   }
   if (descriptor.artifactFilename) {
-    parts.push(`산출물: ${descriptor.artifactFilename}`);
+    parts.push(t("bots.card.summaryArtifact", { name: descriptor.artifactFilename }));
   }
   if (descriptor.wallKind) {
-    parts.push(`검사: ${descriptor.wallKind}`);
+    parts.push(t("bots.card.summaryCheck", { name: descriptor.wallKind }));
   }
   return parts.join(" · ");
 }
@@ -110,47 +113,53 @@ export function isStoppedRunCard(card: BotCardItem): boolean {
   return card.source === "needs_you_run" && card.descriptor.actionClass === "resume_run";
 }
 
-const CARD_KIND_META: Record<
-  BotCardKind,
-  {
-    label: string;
-    tone: ToneKey;
-    glyph: StatusGlyphKind;
-    characterState: BotCharacterState;
-  }
-> = {
+interface CardKindMeta {
+  label: MessageKey;
+  tone: ToneKey;
+  glyph: StatusGlyphKind;
+  characterState: BotCharacterState;
+}
+
+const STOPPED_RUN_META: CardKindMeta = {
+  label: "bots.card.kind.stopped",
+  tone: "needs",
+  glyph: "paused",
+  characterState: "NEEDS_YOU",
+};
+
+const CARD_KIND_META: Record<BotCardKind, CardKindMeta> = {
   approval: {
-    label: "확인 필요",
+    label: "bots.card.kind.approval",
     tone: "needs",
     glyph: "needs",
     characterState: "NEEDS_YOU",
   },
   question: {
-    label: "질문",
+    label: "bots.card.kind.question",
     tone: "running",
     glyph: "working",
     characterState: "NEEDS_YOU",
   },
   takeover: {
-    label: "직접 제어 필요",
+    label: "bots.card.kind.takeover",
     tone: "human",
     glyph: "lock",
     characterState: "HUMAN_CONTROL",
   },
   signoff: {
-    label: "산출물 검수",
+    label: "bots.card.kind.signoff",
     tone: "sealed",
     glyph: "done",
     characterState: "READY_TO_MERGE",
   },
   delegation: {
-    label: "작업 맡기기",
+    label: "bots.card.kind.delegation",
     tone: "human",
     glyph: "branch",
     characterState: "WORKING",
   },
   governance: {
-    label: "비용·반복 점검",
+    label: "bots.card.kind.governance",
     tone: "needs",
     glyph: "alert",
     characterState: "NEEDS_YOU",
@@ -192,13 +201,13 @@ export function BotCardView({
   const actions: BotCardActionSpec[] = stoppedRun
     ? [{ id: "deny", action: "deny", label: t("bots.cancelStoppedRun"), variant: "danger" }]
     : (card.actions ?? []);
-  const verifiedSummary = formatActionDescriptorSummary(card.descriptor);
+  const verifiedSummary = formatActionDescriptorSummary(card.descriptor, t);
   const isAfReadOnlyLink =
     card.isAfItem === true || card.source === "af_workflow" || card.kind === "delegation";
   const resolvedKind: BotCardKind = Object.hasOwn(CARD_KIND_META, card.kind)
     ? card.kind
     : "approval";
-  const meta = CARD_KIND_META[resolvedKind];
+  const meta = stoppedRun ? STOPPED_RUN_META : CARD_KIND_META[resolvedKind];
   const isHighRisk =
     card.descriptor.actionClass === "financial" || card.descriptor.actionClass === "destructive";
   const needsHighlight =
@@ -218,6 +227,43 @@ export function BotCardView({
       ...(card.kind === "signoff" ? { confirmedHuman } : {}),
     });
   };
+
+  const facts = (
+    <>
+      <dt className="font-semibold text-muted-foreground">{t("bots.card.action")}</dt>
+      <dd className="font-mono break-all text-foreground">
+        {card.descriptor.tool}{" "}
+        <span className="text-muted-foreground">({card.descriptor.actionClass})</span>
+      </dd>
+      <dt className="font-semibold text-muted-foreground">{t("bots.card.target")}</dt>
+      <dd className="font-mono break-all text-foreground">
+        {card.descriptor.target}
+        {card.descriptor.recipientCount !== undefined
+          ? ` · ${t("bots.card.recipients", { count: card.descriptor.recipientCount })}`
+          : ""}
+      </dd>
+      {card.descriptor.amountLabel ? (
+        <>
+          <dt className="font-semibold text-muted-foreground">{t("bots.card.amount")}</dt>
+          <dd className="font-mono break-all text-foreground">{card.descriptor.amountLabel}</dd>
+        </>
+      ) : null}
+      {card.descriptor.artifactFilename ? (
+        <>
+          <dt className="font-semibold text-muted-foreground">{t("bots.card.artifact")}</dt>
+          <dd className="font-mono break-all text-foreground">
+            {card.descriptor.artifactFilename}
+          </dd>
+        </>
+      ) : null}
+      {card.descriptor.wallKind ? (
+        <>
+          <dt className="font-semibold text-muted-foreground">{t("bots.card.checkStep")}</dt>
+          <dd className="font-mono break-all text-foreground">{card.descriptor.wallKind}</dd>
+        </>
+      ) : null}
+    </>
+  );
 
   return (
     <article
@@ -248,19 +294,22 @@ export function BotCardView({
           <div className="truncate text-[12.5px] leading-[18px] font-semibold text-foreground">
             {card.botName}
           </div>
-          <div className="truncate font-mono text-[10px] leading-[13px] text-muted-foreground">
-            {card.approvalId} · {card.runId}
-          </div>
         </div>
         <ToneBadge tone={meta.tone} glyph={meta.glyph}>
-          {meta.label}
+          {t(meta.label)}
         </ToneBadge>
         {isHighRisk ? (
           <ToneBadge tone="failed" glyph="lock">
-            생체 필수
+            {t("bots.card.biometricBadge")}
           </ToneBadge>
         ) : null}
       </header>
+
+      {stoppedRun ? (
+        <p className="text-[length:var(--t-ui)] break-keep text-foreground">
+          {t("bots.stoppedRun")}
+        </p>
+      ) : null}
 
       <div
         data-testid={`desk-action-summary-${card.cardId}`}
@@ -270,62 +319,40 @@ export function BotCardView({
             "inset 0 1px 0 var(--hl), inset 0 0 0 1px color-mix(in oklch, var(--fg) 20%, transparent)",
         }}
       >
-        <p className="mb-2 flex items-center gap-1.5 text-[10px] leading-[13px] font-bold tracking-[0.1em] text-foreground/80 uppercase">
-          <StatusGlyph kind="shield" className="size-3.5 shrink-0" />
-          <span>AgentFlow 검증 요약</span>
-        </p>
-        <div className="mb-2 break-keep text-[13px] leading-[19px] font-medium text-foreground">
-          {verifiedSummary}
-        </div>
-        <dl className="kv text-[11px] leading-[15px]">
-          <dt className="font-semibold text-muted-foreground">작업</dt>
-          <dd className="font-mono break-all text-foreground">
-            {card.descriptor.tool}{" "}
-            <span className="text-muted-foreground">({card.descriptor.actionClass})</span>
-          </dd>
-          <dt className="font-semibold text-muted-foreground">대상</dt>
-          <dd className="font-mono break-all text-foreground">
-            {card.descriptor.target}
-            {card.descriptor.recipientCount !== undefined
-              ? ` · ${card.descriptor.recipientCount}명`
-              : ""}
-          </dd>
-          {card.descriptor.amountLabel ? (
-            <>
-              <dt className="font-semibold text-muted-foreground">금액</dt>
-              <dd className="font-mono break-all text-foreground">{card.descriptor.amountLabel}</dd>
-            </>
-          ) : null}
-          {card.descriptor.artifactFilename ? (
-            <>
-              <dt className="font-semibold text-muted-foreground">산출물</dt>
-              <dd className="font-mono break-all text-foreground">
-                {card.descriptor.artifactFilename}
-              </dd>
-            </>
-          ) : null}
-          {card.descriptor.wallKind ? (
-            <>
-              <dt className="font-semibold text-muted-foreground">확인 단계</dt>
-              <dd className="font-mono break-all text-foreground">{card.descriptor.wallKind}</dd>
-            </>
-          ) : null}
-        </dl>
+        {stoppedRun ? null : (
+          <>
+            <p className="mb-2 flex items-center gap-1.5 text-3xs leading-[var(--lh-3xs)] font-bold tracking-[0.1em] text-foreground/80 uppercase">
+              <StatusGlyph kind="shield" className="size-3.5 shrink-0" />
+              <span>{t("bots.card.summaryTitle")}</span>
+            </p>
+            <div className="mb-2 break-keep text-[length:var(--t-ui)] leading-[var(--lh-ui)] font-medium text-foreground">
+              {verifiedSummary}
+            </div>
+            <dl className="kv text-2xs leading-[var(--lh-2xs)]">{facts}</dl>
+          </>
+        )}
         <details
           data-diagnostics-drawer="true"
-          className="mt-2 border-t border-[var(--line,var(--border))] pt-1.5 text-[10.5px] text-muted-foreground"
+          className={`text-2xs text-muted-foreground ${
+            stoppedRun ? "" : "mt-2 border-t border-[var(--line,var(--border))] pt-1.5"
+          }`}
         >
           <summary className="cursor-pointer select-none font-medium hover:text-foreground">
-            검증 세부 정보
+            {t("bots.card.details")}
           </summary>
           <dl className="kv mt-1.5 text-[10.5px]">
+            {stoppedRun ? facts : null}
+            <dt className="font-semibold text-muted-foreground">{t("bots.card.approvalId")}</dt>
+            <dd className="font-mono break-all text-foreground">{card.approvalId}</dd>
+            <dt className="font-semibold text-muted-foreground">{t("bots.card.runId")}</dt>
+            <dd className="font-mono break-all text-foreground">{card.runId}</dd>
             <dt className="font-semibold text-muted-foreground">payload sha256</dt>
             <dd className="font-mono break-all text-foreground">
               {(card.payloadSha256 ?? "").slice(0, 12)}
             </dd>
             <dt className="font-semibold text-muted-foreground">policy_epoch</dt>
             <dd className="font-mono break-all text-foreground">
-              {card.policyEpoch} · 만료 {card.expiresAt}
+              {card.policyEpoch} · {t("bots.card.expires", { at: card.expiresAt })}
             </dd>
           </dl>
         </details>
@@ -341,7 +368,7 @@ export function BotCardView({
           className="bot-prose rounded-[12px] border border-dashed border-foreground/25 bg-foreground/[0.04] p-3 font-mono text-[11px] leading-[1.65] whitespace-pre-wrap text-muted-foreground"
         >
           <span className="mb-1.5 block font-sans text-[10px] leading-[13px] font-bold tracking-[0.1em] text-muted-foreground/80 uppercase">
-            봇이 쓴 글 (참고용, 판정 입력 아님)
+            {t("bots.card.botText")}
           </span>
           {sanitizeBotSummaryDisplay(card.botExplanation)}
         </div>
@@ -353,7 +380,7 @@ export function BotCardView({
           style={{ color: TONE_VARS.failed }}
         >
           <StatusGlyph kind="lock" className="size-3.5 shrink-0" />
-          <span>생체 인증 필수 — financial / destructive (자동 실행 불가 (매번 확인 필수))</span>
+          <span>{t("bots.card.biometricNotice")}</span>
         </p>
       ) : null}
 
@@ -362,7 +389,10 @@ export function BotCardView({
       card.kind === "question" &&
       card.questionOptions &&
       card.questionOptions.length > 0 ? (
-        <fieldset className="flex flex-wrap gap-1.5 border-0 p-0" aria-label="질문 선택지">
+        <fieldset
+          className="flex flex-wrap gap-1.5 border-0 p-0"
+          aria-label={t("bots.card.options")}
+        >
           {(() => {
             const seen = new Map<string, number>();
             return card.questionOptions.map((opt) => {
@@ -400,14 +430,8 @@ export function BotCardView({
             checked={confirmedHuman}
             onChange={(event) => setConfirmedHuman(event.target.checked)}
           />
-          <span>산출물 내용·라이선스·수치를 사람이 직접 확인했습니다</span>
+          <span>{t("bots.card.confirmHuman")}</span>
         </label>
-      ) : null}
-
-      {stoppedRun ? (
-        <p className="text-[length:var(--t-ui)] break-keep text-foreground">
-          {t("bots.stoppedRun")}
-        </p>
       ) : null}
 
       <div className="flex flex-wrap items-center gap-2 pt-0.5">
@@ -419,10 +443,10 @@ export function BotCardView({
               className="inline-flex items-center gap-1 text-xs font-semibold underline underline-offset-2"
               style={{ color: TONE_VARS.human }}
             >
-              <span>프로젝트에서 승인 열기</span>
+              <span>{t("bots.card.openInProject")}</span>
             </a>
             <span className="font-mono text-[10px] text-muted-foreground">
-              여기에는 승인·머지 실행 버튼이 없습니다.
+              {t("bots.card.noRunButtons")}
             </span>
           </div>
         ) : (
