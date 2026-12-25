@@ -5608,25 +5608,38 @@ exit 0
     assert_eq!(st, StatusCode::OK, "{del_cancelled}");
     assert_eq!(del_cancelled["workflowRun"]["status"], "CANCELLED");
 
+    let db = h.open_db();
+    let abort_deadline = Instant::now() + Duration::from_secs(10);
+    let delegation = loop {
+        let mut dels = db
+            .list_af_delegations(Some("proj-wf-cancel-abort"), Some(&bot_id))
+            .expect("list dels");
+        assert_eq!(dels.len(), 1);
+        let delegation = dels.remove(0);
+        let abort = delegation
+            .receipt_json
+            .as_ref()
+            .and_then(|receipt| receipt.get("afAbort"))
+            .and_then(Value::as_str);
+        if abort.is_some_and(|state| state != "pending") {
+            break delegation;
+        }
+        assert!(
+            Instant::now() < abort_deadline,
+            "workflow cancel must record the af abort result: {delegation:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(delegation.status, "CANCELLED");
+    assert_eq!(
+        delegation.receipt_json.as_ref().expect("receipt")["afAbort"],
+        "ok"
+    );
     let abort_log = fs::read_to_string(h.root.join("af-abort.log"))
         .expect("workflow cancel must invoke af abort for linked delegate_af run");
     assert!(
         abort_log.contains("--run af-run-cancel-abort") && abort_log.contains("--cause user"),
         "unexpected af abort args: {abort_log}"
-    );
-    let db = h.open_db();
-    let dels = db
-        .list_af_delegations(Some("proj-wf-cancel-abort"), Some(&bot_id))
-        .expect("list dels");
-    assert_eq!(dels.len(), 1);
-    assert_eq!(dels[0].status, "CANCELLED");
-    assert_eq!(
-        dels[0]
-            .receipt_json
-            .as_ref()
-            .and_then(|v| v.get("afAbort"))
-            .and_then(Value::as_str),
-        Some("ok")
     );
     h.shutdown().await;
 }

@@ -3375,6 +3375,7 @@ mod workbench_subpath_tests {
         let (s1, _) = db
             .create_session(
                 &serde_json::json!({
+                    "role": "agent",
                     "projectId": proj_a.id,
                     "cwd": repo.display().to_string()
                 }),
@@ -3384,6 +3385,7 @@ mod workbench_subpath_tests {
         let (s2, _) = db
             .create_session(
                 &serde_json::json!({
+                    "role": "agent",
                     "projectId": proj_a.id,
                     "cwd": repo.display().to_string()
                 }),
@@ -3393,6 +3395,7 @@ mod workbench_subpath_tests {
         let (s_other, _) = db
             .create_session(
                 &serde_json::json!({
+                    "role": "agent",
                     "projectId": proj_b.id,
                     "cwd": repo_b.display().to_string()
                 }),
