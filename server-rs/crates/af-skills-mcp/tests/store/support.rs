@@ -86,6 +86,15 @@ pub fn make_skill(root: &Path, name: &str, body: &str, extra: &[(&str, &[u8])]) 
 }
 
 #[cfg(feature = "sep2640-beta")]
+pub fn make_skill_with_md(root: &Path, name: &str, markdown: &str) -> PathBuf {
+    let dir = root.join(name);
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("skill dir");
+    fs::write(dir.join("SKILL.md"), markdown).expect("SKILL.md");
+    dir
+}
+
+#[cfg(feature = "sep2640-beta")]
 pub fn replace_with_binary(dir: &TestDir, name: &str, version: &str, rel: &str, bytes: &[u8]) {
     let base = dir.store().join(format!("releases/{name}/{version}"));
     overwrite(base.join("files").join(rel), bytes).expect("write binary file");
