@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use chrono::Utc;
 use rusqlite::config::DbConfig;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
@@ -93,6 +93,7 @@ pub struct DeskDb {
     pub(crate) personal_assist_ready: bool,
     pub(crate) personal_boot_cleanup_done: bool,
     pub(crate) conn: Arc<Mutex<Connection>>,
+    pub(crate) search_gate: Arc<Mutex<()>>,
     pub(crate) path: Option<PathBuf>,
     pub(crate) migrations_dir: Option<PathBuf>,
     pub(crate) last_access_ms: Arc<AtomicI64>,
@@ -118,6 +119,7 @@ impl DeskDb {
             personal_assist_ready,
             personal_boot_cleanup_done: false,
             conn: Arc::new(Mutex::new(conn)),
+            search_gate: Arc::new(Mutex::new(())),
             path: Some(db_path.to_path_buf()),
             migrations_dir: migrations_dir.map(Path::to_path_buf),
             last_access_ms: Arc::new(AtomicI64::new(Utc::now().timestamp_millis())),
@@ -132,6 +134,7 @@ impl DeskDb {
             personal_assist_ready,
             personal_boot_cleanup_done: false,
             conn: Arc::new(Mutex::new(conn)),
+            search_gate: Arc::new(Mutex::new(())),
             path: None,
             migrations_dir: migrations_dir.map(Path::to_path_buf),
             last_access_ms: Arc::new(AtomicI64::new(Utc::now().timestamp_millis())),
@@ -168,6 +171,22 @@ impl DeskDb {
         let guard = self.conn.lock().map_err(|_| DbError::Poisoned)?;
         self.touch_access_time();
         f(&guard)
+    }
+
+    pub(crate) fn with_search_conn<T>(
+        &self,
+        f: impl FnOnce(&Connection) -> Result<T, DbError>,
+    ) -> Result<T, DbError> {
+        let Some(path) = self.path.as_deref() else {
+            return self.with_conn(f);
+        };
+        let _gate = self.search_gate.lock().map_err(|_| DbError::Poisoned)?;
+        let Ok(conn) = open_search_connection(path) else {
+            return self.with_conn(f);
+        };
+        self.touch_access_time();
+        let tx = conn.unchecked_transaction()?;
+        f(&tx)
     }
 
     pub fn try_with_conn_maintenance<T>(
@@ -253,6 +272,18 @@ pub(crate) fn init_connection(
     configure_connection(conn)?;
     migrate_directory(conn, migrations_dir)?;
     finish_connection(conn, data_dir)
+}
+
+fn open_search_connection(path: &Path) -> Result<Connection, rusqlite::Error> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = Connection::open_with_flags(path, flags)?;
+    conn.execute_batch(
+        "PRAGMA busy_timeout = 5000;
+         PRAGMA cache_size = -2000;
+         PRAGMA mmap_size = 0;
+         PRAGMA temp_store = FILE;",
+    )?;
+    Ok(conn)
 }
 
 fn configure_connection(conn: &Connection) -> Result<(), DbError> {
