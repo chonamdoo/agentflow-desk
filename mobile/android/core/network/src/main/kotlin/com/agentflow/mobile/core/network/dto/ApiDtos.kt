@@ -1141,7 +1141,7 @@ data class AfOperationRequestDto(
 
 @Serializable
 data class AfOperationResponseDto(
-    val code: Int = 0,
+    val code: Int? = null,
     val stdout: String = "",
     val stderr: String = "",
     val timedOut: Boolean = false,
