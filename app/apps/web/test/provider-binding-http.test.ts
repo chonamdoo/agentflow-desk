@@ -49,6 +49,45 @@ describe("provider binding list over HTTP", () => {
   });
 });
 
+describe("asking which bots answer with another model", () => {
+  const answeredBy = {
+    source: "binding",
+    provider: "never-heard-of",
+    providerLabel: "Never Heard Of",
+    model: null,
+    accountId: null,
+  };
+  const change = {
+    botId: "bot-a",
+    displayName: "Bot A",
+    before: null,
+    after: answeredBy,
+    blocked: { code: "read_only_unsupported", message: "no read-only run" },
+  };
+
+  it("asks the preview paths, not the save paths, and sends the same body as the save", async () => {
+    const calls = stubPut({ answerChanges: [change] });
+    const client = createHttpClient("http://desk");
+    const body = { harness: "codex", model: "gpt-6.3", authMode: "host_cli_login" } as const;
+    expect(await client.previewProviderBinding("team codex", body)).toEqual([change]);
+    const attach = { bindingId: "b1", expectedBindingGeneration: 2, clearBotModel: true };
+    expect(await client.previewBotBinding("bot-a", attach)).toEqual([change]);
+    await client.switchBotBinding("bot-a", attach);
+    expect(calls.map((call) => new URL(call.url).pathname)).toEqual([
+      "/api/bots/provider-bindings/team%20codex/preview",
+      "/api/bots/bot-a/binding/preview",
+      "/api/bots/bot-a/binding",
+    ]);
+    expect(calls[0]?.body).toEqual({
+      ...body,
+      bindingId: "team codex",
+      vaultRef: null,
+      endpoint: null,
+    });
+    expect(calls.slice(1).map((call) => call.body)).toEqual([attach, attach]);
+  });
+});
+
 describe("provider binding save over HTTP", () => {
   it("parses the server's flat save response and drops affectedBots", async () => {
     stubPut({

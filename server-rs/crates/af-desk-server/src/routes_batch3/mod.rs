@@ -1,5 +1,6 @@
 pub mod bot_approvals;
 pub mod bot_backups_onboarding;
+mod bot_binding;
 pub mod bot_dashboard;
 pub mod bot_genui_skills;
 pub(crate) mod bot_local_import;
@@ -25,6 +26,7 @@ mod queued_turns;
 pub mod room_summary;
 pub(crate) mod session_delete;
 pub mod sessions_inbox_orch;
+mod skill_script_approvals;
 pub mod studios_smalls;
 pub mod studios_workbench_factory;
 pub(crate) mod subagent_stop;
@@ -330,6 +332,29 @@ impl Batch3State {
             for sessions in guard.values_mut() {
                 sessions.remove(session_id);
             }
+        }
+    }
+
+    pub fn rebind_active_account_turn(
+        &self,
+        provider: &str,
+        session_id: &str,
+        turn_id: &str,
+        account_id: Option<&str>,
+    ) {
+        let turns = self
+            .active_turns
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if turns
+            .get(session_id)
+            .is_none_or(|handle| handle.turn_id != turn_id)
+        {
+            return;
+        }
+        self.unregister_active_account_turn(session_id);
+        if let Some(account_id) = account_id {
+            self.register_active_account_turn(provider, session_id, account_id);
         }
     }
 
@@ -1435,6 +1460,9 @@ pub async fn try_handle_batch3_with_headers(
     if trimmed.starts_with("/sessions/")
         && let Some(resp) = derived_sessions::handle(method, trimmed, ctx).await
     {
+        return Some(resp);
+    }
+    if let Some(resp) = skill_script_approvals::refuse_out_of_scope(method, trimmed, ctx).await {
         return Some(resp);
     }
     if let Some(resp) = bot_approvals::try_handle(method, trimmed, ctx).await {
