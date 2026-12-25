@@ -665,6 +665,39 @@ describe("ProjectSourcePicker", () => {
     await waitFor(() => expect(onCreated).toHaveBeenCalledExactlyOnceWith(createdProj.id));
   });
 
+  it("says why an empty project failed after the dialog was closed", async () => {
+    let fail: (error: Error) => void = () => undefined;
+    const client: CodeDenClient = {
+      ...createMockClient(),
+      kind: "http",
+      createEmptyProject: () =>
+        new Promise((_, reject) => {
+          fail = reject;
+        }),
+    };
+    act(() => {
+      useLocaleStore.getState().setLanguage("ko");
+      useUiStore.getState().setAddProjectOpen(true);
+    });
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <ClientProvider client={client}>
+          <AddProjectDialog />
+        </ClientProvider>
+      </QueryClientProvider>,
+    );
+    fireEvent.change(await screen.findByTestId("empty-project-name-input"), {
+      target: { value: "notes" },
+    });
+    fireEvent.click(screen.getByTestId("create-empty-project-submit"));
+    await screen.findByText("만드는 중…");
+    act(() => useUiStore.getState().setAddProjectOpen(false));
+    await waitFor(() => expect(screen.queryByTestId("create-empty-project-submit")).toBeNull());
+    await act(async () => fail(new ApiRequestError(503, "git_not_found", "no git")));
+    expect(toast.error).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(toast.error).mock.calls[0]?.[1]?.description).toContain("Git");
+  });
+
   it("maps empty project errors to Korean guidance, keeps the typed name, and reveals an existing project on conflict", async () => {
     const mockClient = createMockClient();
     const baseSnapshot = await mockClient.getSnapshot();
