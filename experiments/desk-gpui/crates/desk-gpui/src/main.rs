@@ -19893,7 +19893,10 @@ impl DeskApp {
                         ))
                         .child(format!(
                             "실행 권한 · {}",
-                            p.autonomy.as_deref().unwrap_or("기본값")
+                            p.autonomy
+                                .as_deref()
+                                .map(settings_pane::autonomy_label_ko)
+                                .unwrap_or("기본값")
                         ))
                         .child(
                             ui_components::render_secondary_button(
