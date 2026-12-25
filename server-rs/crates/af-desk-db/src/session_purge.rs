@@ -399,11 +399,24 @@ pub(crate) fn purge_session_batch_on_conn(
     if indexed > 0 {
         return Ok((indexed, false));
     }
-    let deleted = conn.execute(
+    let mut stmt = conn.prepare(
         "DELETE FROM items
-         WHERE rowid IN (SELECT rowid FROM items WHERE session_id = ?1 LIMIT ?2)",
-        params![session_id, cap as i64],
+         WHERE rowid IN (SELECT rowid FROM items WHERE session_id = ?1 LIMIT ?2)
+         RETURNING id",
     )?;
+    let deleted_ids = stmt
+        .query_map(params![session_id, cap as i64], |r| r.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(stmt);
+    let deleted = deleted_ids.len();
+    for item_id in &deleted_ids {
+        conn.execute(
+            "DELETE FROM tool_output_blobs
+             WHERE owner_kind = 'item' AND owner_id = ?1
+               AND NOT EXISTS (SELECT 1 FROM items WHERE id = ?1)",
+            [item_id],
+        )?;
+    }
     let remaining: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM items WHERE session_id = ?1)",
         [session_id],
@@ -858,5 +871,77 @@ mod tests {
 
         let totals = db.usage_session("s-gone").expect("usage").totals;
         assert_eq!((totals.input_tokens, totals.output_tokens), (200, 60));
+    }
+
+    #[test]
+    fn purging_session_deletes_owned_item_tool_output_blobs_and_preserves_shared_or_other_owners() {
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open desk db");
+        let (gone_blob_id, shared_blob_id, keep_blob_id) = db
+            .with_conn(|conn| {
+                conn.execute_batch(
+                    "INSERT INTO sessions
+                         (id, role, started_by, purpose, work_key, scope, provider, autonomy, status,
+                          cwd, created_at, updated_at)
+                     VALUES
+                         ('s-blob-gone', 'worker', 'user', 'purpose', 'key-1', 'write',
+                          'never-seen-provider', 'standard', 'idle', '/tmp',
+                          '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'),
+                         ('s-blob-keep', 'worker', 'user', 'purpose', 'key-2', 'write',
+                          'never-seen-provider', 'standard', 'idle', '/tmp',
+                          '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+                     INSERT INTO threads (session_id, id, created_at)
+                     VALUES
+                         ('s-blob-gone', 'main', '2026-01-01T00:00:00Z'),
+                         ('s-blob-keep', 'main', '2026-01-01T00:00:00Z');
+                     INSERT INTO turns (session_id, id, thread_id, status, started_at)
+                     VALUES
+                         ('s-blob-gone', 'turn-1', 'main', 'completed', '2026-01-01T00:00:00Z'),
+                         ('s-blob-keep', 'turn-1', 'main', 'completed', '2026-01-01T00:00:00Z');
+                     INSERT INTO items
+                         (session_id, id, thread_id, turn_id, position, kind, status, data,
+                          created_at, updated_at)
+                     VALUES
+                         ('s-blob-gone', 'item-only', 'main', 'turn-1', 1, 'tool_call', 'completed',
+                          '{}', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'),
+                         ('s-blob-gone', 'item-shared', 'main', 'turn-1', 2, 'tool_call', 'completed',
+                          '{}', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'),
+                         ('s-blob-keep', 'item-shared', 'main', 'turn-1', 1, 'tool_call', 'completed',
+                          '{}', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'),
+                         ('s-blob-keep', 'item-keep', 'main', 'turn-1', 2, 'tool_call', 'completed',
+                          '{}', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');",
+                )?;
+                let gone = crate::history_paging::store_tool_output_blob_on_conn(
+                    conn,
+                    "item",
+                    "item-only",
+                    "only output",
+                )?;
+                let shared = crate::history_paging::store_tool_output_blob_on_conn(
+                    conn,
+                    "item",
+                    "item-shared",
+                    "shared output",
+                )?;
+                let keep = crate::history_paging::store_tool_output_blob_on_conn(
+                    conn,
+                    "item",
+                    "item-keep",
+                    "keep output",
+                )?;
+                Ok((gone.blob_id, shared.blob_id, keep.blob_id))
+            })
+            .expect("seed item blobs");
+
+        db.delete_session("s-blob-gone", |_| None)
+            .expect("delete session");
+        let (_, finished) = db
+            .try_run_session_purge_batch("s-blob-gone", 50)
+            .expect("purge batch")
+            .expect("database free");
+        assert!(finished);
+
+        assert!(db.get_tool_output_blob(&gone_blob_id).is_err());
+        assert!(db.get_tool_output_blob(&shared_blob_id).is_ok());
+        assert!(db.get_tool_output_blob(&keep_blob_id).is_ok());
     }
 }

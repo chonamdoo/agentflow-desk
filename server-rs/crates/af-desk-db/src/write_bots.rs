@@ -1145,6 +1145,7 @@ struct UpdatedBotMessageMeta {
     saved_phase: BotMessagePhase,
     status_code: Option<String>,
     reason_code: Option<String>,
+    tool_events: Vec<Value>,
 }
 
 fn update_bot_chat_message_on_conn(
@@ -1153,7 +1154,7 @@ fn update_bot_chat_message_on_conn(
     content: &str,
     phase: BotMessagePhase,
     reason_code: Option<&str>,
-    tool_events_json: Option<&str>,
+    tool_events: &[Value],
 ) -> Result<UpdatedBotMessageMeta, DbError> {
     check_secret_verdict(inspect_chat_markdown_for_persistence(content))?;
     let conv_id: String = conn
@@ -1178,26 +1179,19 @@ fn update_bot_chat_message_on_conn(
             message: "Conversation is queued for purge".to_string(),
         });
     }
-    let spilled_tools_json = match tool_events_json {
-        Some(raw_tools) => {
-            let final_json = if let Ok(mut parsed) = serde_json::from_str::<Vec<Value>>(raw_tools) {
-                if crate::history_paging::spill_oversized_tool_events_on_conn(
-                    conn,
-                    "bot_chat_message",
-                    message_id,
-                    &mut parsed,
-                )? {
-                    serde_json::to_string(&parsed)?
-                } else {
-                    raw_tools.to_string()
-                }
-            } else {
-                raw_tools.to_string()
-            };
-            inspect_json_str_clean(&final_json)?;
-            Some(final_json)
-        }
-        None => None,
+    let (spilled_tool_events, spilled_tools_json) = if tool_events.is_empty() {
+        (Vec::new(), None)
+    } else {
+        let mut parsed = tool_events.to_vec();
+        crate::history_paging::spill_oversized_tool_events_on_conn(
+            conn,
+            "bot_chat_message",
+            message_id,
+            &mut parsed,
+        )?;
+        let final_json = serde_json::to_string(&parsed)?;
+        inspect_json_str_clean(&final_json)?;
+        (parsed, Some(final_json))
     };
     let target_rank = i64::from(phase.rank());
     let updated: Option<UpdatedBotMessageMeta> = conn
@@ -1230,11 +1224,12 @@ fn update_bot_chat_message_on_conn(
                     saved_phase: BotMessagePhase::parse(&saved_phase_raw).unwrap_or(phase),
                     status_code: row.get(4)?,
                     reason_code: row.get(5)?,
+                    tool_events: Vec::new(),
                 })
             },
         )
         .optional()?;
-    let Some(meta) = updated else {
+    let Some(mut meta) = updated else {
         return Err(DbError::Conflict {
             code: "bot_message_phase_conflict",
             message: format!(
@@ -1243,6 +1238,7 @@ fn update_bot_chat_message_on_conn(
             ),
         });
     };
+    meta.tool_events = spilled_tool_events;
     Ok(meta)
 }
 
@@ -4807,8 +4803,7 @@ impl DeskDb {
         phase: BotMessagePhase,
     ) -> Result<(), DbError> {
         self.with_conn(|conn| {
-            update_bot_chat_message_on_conn(conn, message_id, content, phase, None, None)
-                .map(|_| ())
+            update_bot_chat_message_on_conn(conn, message_id, content, phase, None, &[]).map(|_| ())
         })
     }
 
@@ -4853,9 +4848,6 @@ impl DeskDb {
         reason_code: Option<&str>,
         tool_events: &[Value],
     ) -> Result<(), DbError> {
-        let tool_events_json = (!tool_events.is_empty())
-            .then(|| serde_json::to_string(tool_events))
-            .transpose()?;
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
                 if phase != BotMessagePhase::Failed {
@@ -4867,7 +4859,7 @@ impl DeskDb {
                     content,
                     phase,
                     reason_code,
-                    tool_events_json.as_deref(),
+                    tool_events,
                 )?;
                 let mut ev_payload = json!({
                     "botId": meta.bot_id,
@@ -4876,7 +4868,7 @@ impl DeskDb {
                     "phase": meta.saved_phase.as_str(),
                     "isFinal": meta.saved_phase.is_final(),
                     "contentRevision": meta.content_revision,
-                    "toolEvents": tool_events,
+                    "toolEvents": meta.tool_events,
                 });
                 if (meta.saved_phase == BotMessagePhase::Failed
                     || meta.status_code.is_some()
@@ -4978,9 +4970,6 @@ impl DeskDb {
         rotation: Option<BotResumeRotation<'_>>,
         expected_estop_epoch: i64,
     ) -> Result<bool, DbError> {
-        let tool_events_json = (!tool_events.is_empty())
-            .then(|| serde_json::to_string(tool_events))
-            .transpose()?;
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
                 ensure_estop_epoch_unchanged_on_conn(tx, expected_estop_epoch)?;
@@ -4990,13 +4979,14 @@ impl DeskDb {
                     content,
                     BotMessagePhase::Done,
                     None,
-                    tool_events_json.as_deref(),
+                    tool_events,
                 )?;
-                let (bot_id, conversation_id, content_revision, saved_phase) = (
+                let (bot_id, conversation_id, content_revision, saved_phase, spilled_tool_events) = (
                     meta.bot_id,
                     meta.conversation_id,
                     meta.content_revision,
                     meta.saved_phase,
+                    meta.tool_events,
                 );
                 let mut rotated = false;
                 if let Some(rot) = rotation
@@ -5034,7 +5024,7 @@ impl DeskDb {
                         "phase": saved_phase.as_str(),
                         "isFinal": saved_phase.is_final(),
                         "contentRevision": content_revision,
-                        "toolEvents": tool_events,
+                        "toolEvents": spilled_tool_events,
                     }),
                 )?;
                 Ok(rotated)
@@ -12128,6 +12118,148 @@ mod bot_name_dedup_tests {
                 ..
             }
         ));
+
+        drop(db);
+        fs::remove_dir_all(dir).expect("cleanup temp dir");
+    }
+
+    #[test]
+    fn bot_chat_message_events_emit_spilled_tool_events_and_preserve_small_ones() {
+        let dir =
+            std::env::temp_dir().join(format!("af-bot-spill-ev-{}", crate::write::new_uuid()));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let db = DeskDb::open(
+            &dir.join("desk.db"),
+            Some(&crate::test_support::migrations_dir()),
+        )
+        .expect("open db");
+        let bot = db
+            .create_bot(&json!({
+                "displayName": "Spill Event Bot",
+                "role": "researcher"
+            }))
+            .expect("create bot");
+        let bot_id = bot["botId"].as_str().expect("bot id");
+
+        let read_stored_and_event = |message_id: &str| -> (Value, Value, i64) {
+            db.with_conn(|conn| {
+                let tools_raw: String = conn.query_row(
+                    "SELECT tool_events_json FROM bot_chat_messages WHERE message_id = ?1",
+                    [message_id],
+                    |r| r.get(0),
+                )?;
+                let event_raw: String = conn.query_row(
+                    "SELECT payload FROM events
+                     WHERE type = 'bot.chat.message'
+                       AND json_extract(payload, '$.messageId') = ?1
+                     ORDER BY seq DESC LIMIT 1",
+                    [message_id],
+                    |r| r.get(0),
+                )?;
+                let blob_count: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM tool_output_blobs
+                     WHERE owner_kind = 'bot_chat_message' AND owner_id = ?1",
+                    [message_id],
+                    |r| r.get(0),
+                )?;
+                let stored: Value = serde_json::from_str(&tools_raw)?;
+                let event_payload: Value = serde_json::from_str(&event_raw)?;
+                Ok((stored, event_payload["toolEvents"].clone(), blob_count))
+            })
+            .expect("read stored message and event")
+        };
+
+        let turn1 = db
+            .upsert_checked_bot_chat_turn(
+                bot_id,
+                &json!({ "conversationId": "conv-spill-1", "content": "first" }),
+                None,
+                Ok(()),
+            )
+            .expect("turn1");
+        let mid1 = turn1["assistantMessage"]["messageId"]
+            .as_str()
+            .expect("mid1");
+        let oversized_output = format!(
+            "prefix sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789ABCDEF {}",
+            "X".repeat(crate::history_paging::TOOL_OUTPUT_PREVIEW_MAX_BYTES + 10_000)
+        );
+        db.update_bot_chat_message_with_phase_reason_and_tool_events(
+            mid1,
+            "done",
+            crate::types::BotMessagePhase::Done,
+            None,
+            &[json!({ "tool": "shell", "output": oversized_output })],
+        )
+        .expect("update with oversized tool output");
+        let (stored1, event1, blobs1) = read_stored_and_event(mid1);
+        assert_eq!(blobs1, 1);
+        assert_eq!(event1, stored1);
+        assert_eq!(event1[0]["truncated"], true);
+        assert!(event1[0]["toolOutputBlobId"].as_str().is_some());
+        let preview1 = event1[0]["output"].as_str().expect("preview1");
+        assert_eq!(
+            preview1.len(),
+            crate::history_paging::TOOL_OUTPUT_PREVIEW_MAX_BYTES
+        );
+        assert!(!preview1.contains("sk-ant-api03"));
+
+        let turn2 = db
+            .upsert_checked_bot_chat_turn(
+                bot_id,
+                &json!({ "conversationId": "conv-spill-2", "content": "second" }),
+                None,
+                Ok(()),
+            )
+            .expect("turn2");
+        let mid2 = turn2["assistantMessage"]["messageId"]
+            .as_str()
+            .expect("mid2");
+        let oversized_stdout =
+            "Y".repeat(crate::history_paging::TOOL_OUTPUT_PREVIEW_MAX_BYTES + 4096);
+        let estop_epoch = db.get_estop_epoch().expect("estop epoch");
+        db.complete_bot_chat_message_and_rotate_resume(
+            mid2,
+            "done",
+            &[json!({ "tool": "shell", "stdout": oversized_stdout })],
+            None,
+            estop_epoch,
+        )
+        .expect("complete with oversized stdout");
+        let (stored2, event2, blobs2) = read_stored_and_event(mid2);
+        assert_eq!(blobs2, 1);
+        assert_eq!(event2, stored2);
+        assert_eq!(event2[0]["truncated"], true);
+        assert!(event2[0]["toolOutputBlobId"].as_str().is_some());
+        assert_eq!(
+            event2[0]["stdout"].as_str().expect("stdout2").len(),
+            crate::history_paging::TOOL_OUTPUT_PREVIEW_MAX_BYTES
+        );
+
+        let turn3 = db
+            .upsert_checked_bot_chat_turn(
+                bot_id,
+                &json!({ "conversationId": "conv-small", "content": "third" }),
+                None,
+                Ok(()),
+            )
+            .expect("turn3");
+        let mid3 = turn3["assistantMessage"]["messageId"]
+            .as_str()
+            .expect("mid3");
+        let small = vec![json!({ "tool": "shell", "output": "short ok" })];
+        db.update_bot_chat_message_with_phase_reason_and_tool_events(
+            mid3,
+            "done",
+            crate::types::BotMessagePhase::Done,
+            None,
+            &small,
+        )
+        .expect("update with small tool output");
+        let (stored3, event3, blobs3) = read_stored_and_event(mid3);
+        assert_eq!(blobs3, 0);
+        assert_eq!(event3, Value::Array(small.clone()));
+        assert_eq!(stored3, Value::Array(small));
 
         drop(db);
         fs::remove_dir_all(dir).expect("cleanup temp dir");
