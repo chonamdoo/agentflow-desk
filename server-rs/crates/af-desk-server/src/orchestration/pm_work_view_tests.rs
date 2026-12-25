@@ -482,7 +482,6 @@ fn one_line_is_short_and_hides_secrets() {
 #[test]
 fn a_past_attempt_keeps_its_own_ending_whatever_the_host_does_now() {
     let providers = crate::providers::registered_descriptors()
-        .iter()
         .map(|descriptor| descriptor.id.to_string())
         .chain(["brand-new-local".to_string()]);
     for provider in providers {
