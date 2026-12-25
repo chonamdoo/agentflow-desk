@@ -1958,12 +1958,19 @@ pub fn evaluate_provider_site_shadow(params: ProviderShadowParams<'_>) -> Option
             &contract_accounts,
             false,
         );
+        let account_ready = params.account_ready
+            && is_requested_account_ready_on_db(
+                params.db,
+                &norm_provider,
+                params.requested_account,
+            )
+            .unwrap_or(false);
         let model_input = build_model_resolution_input(
             &settings,
             &norm_provider,
             params.requested_model,
             params.requested_account,
-            params.account_ready,
+            account_ready,
             params.backup_accounts,
         );
         let protected_paths = build_protected_path_input(
@@ -2498,6 +2505,9 @@ fn account_provider_kind_on_db(db: &DeskDb, account_id: Option<&str>) -> Account
     let Some(id) = account_id.map(str::trim).filter(|s| !s.is_empty()) else {
         return AccountKindOnDb::Absent;
     };
+    if id.eq_ignore_ascii_case("default") || id.eq_ignore_ascii_case(IMPLICIT_DEFAULT_ACCOUNT) {
+        return AccountKindOnDb::Absent;
+    }
     match db.get_provider_account(id) {
         Ok(account) => account
             .get("providerKind")
@@ -2562,6 +2572,37 @@ pub fn provider_contract_input_on_db(
     requested_account: Option<&str>,
 ) -> ProviderContractInput {
     provider_contract_input_for_accounts_on_db(db, requested_provider, &[requested_account], false)
+}
+
+pub fn is_requested_account_ready_on_db(
+    db: &DeskDb,
+    requested_provider: &str,
+    requested_account: Option<&str>,
+) -> Result<bool, DbError> {
+    let Some(id) = requested_account.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(true);
+    };
+    if id.eq_ignore_ascii_case("default") || id.eq_ignore_ascii_case(IMPLICIT_DEFAULT_ACCOUNT) {
+        return Ok(true);
+    }
+    let norm_provider = normalize_provider_key(requested_provider);
+    if norm_provider.is_empty() {
+        return Ok(false);
+    }
+    match db.get_provider_account(id) {
+        Ok(account) => {
+            Ok(crate::bot_account_gate::usable_account(Some(&account), id, &norm_provider).is_ok())
+        }
+        Err(DbError::NotFound { .. }) => {
+            let is_host_login_alias =
+                crate::capability::Capability::for_direct_api_runtime(&norm_provider).is_none()
+                    && (id.strip_prefix("default:") == Some(norm_provider.as_str())
+                        || crate::providers::SupportedProvider::from_id(&norm_provider)
+                            .is_ok_and(|p| p.descriptor().setup.matches_legacy_account_alias(id)));
+            Ok(is_host_login_alias)
+        }
+        Err(err) => Err(err),
+    }
 }
 
 pub(crate) fn account_row_exists(db: &DeskDb, account_id: &str) -> bool {
@@ -2634,6 +2675,13 @@ pub fn enforce_provider_policy_for_parent(
         &accounts,
         cross_parent_control,
     );
+    let account_ready = params.account_ready
+        && is_requested_account_ready_on_db(
+            params.db,
+            params.requested_provider,
+            params.requested_account,
+        )
+        .unwrap_or(false);
     enforce_provider_policy_with_stop(ProviderPolicyStopParams {
         provider_contract,
         stop: StopInput {
@@ -2646,7 +2694,7 @@ pub fn enforce_provider_policy_for_parent(
         requested_provider: params.requested_provider,
         requested_model: params.requested_model,
         requested_account: params.requested_account,
-        account_ready: params.account_ready,
+        account_ready,
         backup_accounts: params.backup_accounts,
         write_targets: params.write_targets,
         autonomy: params.autonomy,
