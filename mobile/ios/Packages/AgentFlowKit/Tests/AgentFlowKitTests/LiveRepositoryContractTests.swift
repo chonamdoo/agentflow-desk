@@ -1209,7 +1209,7 @@ final class LiveRepositoryContractTests: XCTestCase {
             case "/api/af/state":
                 return (try self.response(url), Data(#"{"projects":[],"runs":[]}"#.utf8))
             case "/api/snapshot":
-                return (try self.response(url), Data(#"{"sessions":[{"id":"sess-no-files","projectId":"proj-1","title":"s","status":"idle","afRun":"run-no-files"}]}"#.utf8))
+                return (try self.response(url), Data(#"{"sessions":[{"id":"sess-no-files","projectId":"proj-1","title":"s","status":"idle","afRun":"run-no-files","af_run":"run-no-files"}]}"#.utf8))
             case "/api/sessions/sess-no-files/diff":
                 if diffStatus == 409 {
                     return (
@@ -2687,11 +2687,7 @@ extension LiveRepositoryContractTests {
                 let existing = try await repo.fetchPendingApprovalsWithWarning()
                 XCTAssertFalse([401, 403].contains(status))
                 XCTAssertEqual(existing.approvals.map(\.title), ["Review"])
-                if status == 200 {
-                    XCTAssertNil(existing.toolApprovalsWarning)
-                } else {
-                    XCTAssertNotNil(existing.toolApprovalsWarning)
-                }
+                XCTAssertNotNil(existing.toolApprovalsWarning)
             } catch DomainError.unauthorized {
                 XCTAssertEqual(status, 401)
             } catch DomainError.serverRefused(let code, _) {
