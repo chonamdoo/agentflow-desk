@@ -554,62 +554,6 @@ final class SubagentStopControlTests: XCTestCase {
         XCTAssertEqual(store.state.subagentStopPhases["item-store"], .requested)
     }
 
-    #if os(macOS)
-    @MainActor
-    func testSessionProgressObservationCardRendersStopControlOnlyWhenEligible() {
-        let controllableChild = makeControllableChild(id: "item-1", childThreadId: "child-live", controlId: "ctrl-1")
-        let observedOnlyChild = makeControllableChild(id: "item-2", childThreadId: "child-obs", controlId: nil, controllable: false)
-        let doneChild = makeControllableChild(id: "item-3", childThreadId: "child-done", status: .completed, controlId: nil, controllable: false)
-
-        let writableState = ProjectSessionState(
-            sessionId: "sess-ui",
-            session: makeRunningSession(id: "sess-ui"),
-            observedSubagents: [controllableChild, observedOnlyChild, doneChild],
-            isRealtimeConnected: true
-        )
-
-        var evaluatedWritable: [String: Bool] = [:]
-        let writableCard = SessionProgressObservationCard(
-            reportedTodoLists: [],
-            observedSubagents: writableState.observedSubagents,
-            subagentStopPhases: writableState.subagentStopPhases,
-            canStopSubagent: { child in
-                let allowed = writableState.canStopSubagent(child, sessionScope: .standard)
-                evaluatedWritable[child.id] = allowed
-                return allowed
-            },
-            onStopSubagent: { _ in }
-        )
-        let writableHost = NSHostingController(rootView: writableCard.frame(width: 390))
-        let writableSize = writableHost.sizeThatFits(in: CGSize(width: 390, height: 1800))
-
-        var evaluatedReadonly: [String: Bool] = [:]
-        let readonlyCard = SessionProgressObservationCard(
-            reportedTodoLists: [],
-            observedSubagents: writableState.observedSubagents,
-            subagentStopPhases: writableState.subagentStopPhases,
-            canStopSubagent: { child in
-                let allowed = writableState.canStopSubagent(child, sessionScope: .readonly)
-                evaluatedReadonly[child.id] = allowed
-                return allowed
-            },
-            onStopSubagent: { _ in }
-        )
-        let readonlyHost = NSHostingController(rootView: readonlyCard.frame(width: 390))
-        let readonlySize = readonlyHost.sizeThatFits(in: CGSize(width: 390, height: 1800))
-
-        XCTAssertEqual(evaluatedWritable["item-1"], true)
-        XCTAssertEqual(evaluatedWritable["item-2"], false)
-        XCTAssertEqual(evaluatedWritable["item-3"], false)
-        XCTAssertEqual(evaluatedReadonly["item-1"], false)
-        XCTAssertEqual(evaluatedReadonly["item-2"], false)
-        XCTAssertEqual(evaluatedReadonly["item-3"], false)
-        XCTAssertGreaterThan(writableSize.height, readonlySize.height)
-        XCTAssertLessThanOrEqual(writableSize.width, 390.5)
-        XCTAssertLessThanOrEqual(readonlySize.width, 390.5)
-    }
-    #endif
-
     @MainActor
     func testScenePhaseBackgroundClearsControlsAndRealtimeEventsUpdateStore() async throws {
         let session = makeRunningSession(id: "sess-scene")

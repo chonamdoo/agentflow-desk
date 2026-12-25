@@ -441,6 +441,25 @@ export const enPages = {
   "channels.inbound.note": "No messages are sent externally.",
   "channels.inbound.history": "Recent incoming events",
   "channels.inbound.empty": "No incoming events yet.",
+  "channels.binding.title": "Channel and account links per bot",
+  "channels.binding.connector": "Connector",
+  "channels.binding.noConnector": "No connected connector",
+  "channels.binding.scope": "Allowed scope",
+  "channels.binding.mode.readOnly": "Read only",
+  "channels.binding.mode.draftOnly": "Drafts only",
+  "channels.binding.mode.ownerChat": "Chat and replies",
+  "channels.binding.mode.sendWithApproval": "Send after approval",
+  "channels.binding.ownerOnly": "Only I can message the bot",
+  "channels.binding.connect": "Connect",
+  "channels.binding.onlyMe": "Only I can message",
+  "channels.binding.others": "Others can message too",
+  "channels.binding.unknown": "Not confirmed",
+  "channels.binding.empty": "No channel is linked to this bot.",
+  "channels.binding.error.directApi":
+    "A bot that uses a direct API cannot turn off “Only I can message the bot”.",
+  "channels.binding.error.subscription":
+    "A bot that uses a subscription login cannot turn off “Only I can message the bot”.",
+  "channels.binding.error.save": "Could not save the link.",
   "search.dialogTitle": "Search all conversations",
   "search.dialogLabel": "Conversations · Tools · Commands · Files",
   "search.dialogPlaceholder": "Search conversations, tools, commands and files…",
@@ -690,21 +709,28 @@ export const enPages = {
   "agents.tab.skills": "Skills",
   "agents.tab.subagents": "Subagents",
   "agents.tab.mcp": "MCP servers",
-  "af.attach.noScope":
-    "This task has no run scope, so no worker can join it. Reset the run scope, then start it again.",
-  "af.attach.unsupported": "This provider can't be connected automatically.",
-  "af.attach.needsPerson":
-    "This task has no permission to run on its own, so it needs an interactive session.",
+  "af.attach.noScope": "This task started without an isolation setup, so the AI can't continue it.",
+  "af.attach.noScopeNext": "Next: run af scope init on the computer, then start the task again.",
+  "af.attach.unsupported": "This provider can't continue a task automatically.",
+  "af.attach.unsupportedNext":
+    "Next: continue it yourself on the computer, or start again with another provider.",
+  "af.attach.needsPerson": "With the current permission, the AI can't continue on its own.",
   "af.attach.needsPersonNext":
-    "Next: continue this task yourself on the computer, or check the permission of the project or bot that started it. A changed permission applies to tasks you start after that.",
+    "Next: continue it yourself on the computer, or check the permission of the project or bot that started it. A changed permission applies to tasks you start after that.",
   "af.attach.providerNotLocked":
-    "This provider isn't in the provider lock list, so no worker can join.",
-  "af.attach.backedOff": "Resting after repeated quick exits",
+    "Couldn't start because this provider's program could not be verified.",
+  "af.attach.providerNotLockedNext": "Next: check on the computer that the provider is installed.",
+  "af.attach.backedOff": "It keeps closing right after it starts, so it is resting for a while",
+  "af.attach.backedOffNext":
+    "Next: if you wait, it tries again on its own. If this keeps happening, check this task on the computer.",
   "af.attach.exits": "exits: {count}",
-  "af.attach.retryAt": "retry: {time}",
-  "af.attach.stalled": "The connection stopped after turns without progress",
+  "af.attach.retryAt": "next try: {time}",
+  "af.attach.stalled": "Stopped because there was no progress",
+  "af.attach.stalledNext":
+    "Next: check the task on the computer, then press 다시 붙이기 (reattach).",
   "af.attach.turns": "turns: {count}",
   "af.attach.other": "Couldn't connect",
+  "af.attach.otherNext": "Next: check the state of this task on the computer.",
   "agents.mcp.savedOnly":
     "External MCP servers saved here are for reference. AgentFlow doesn't connect them to chats or bots automatically. Servers installed from the Marketplace are managed separately.",
   "agents.mcp.empty": "Servers you add show up here.",
@@ -1086,6 +1112,51 @@ export const enPages = {
   "setup.claudeSupportRetry": "Retry",
   "setup.claudeSupportInstallNow": "Install now",
   "bots.roomAudienceLabel": "Visible to: {members}",
+  "bots.answer.heading": "Model answering now",
+  "bots.answer.none": "No model can answer",
+  "bots.answer.defaultModel": "default model",
+  "bots.answer.account": "account {accountId}",
+  "bots.answer.fromBotModel": "Chosen for this bot. It is used before any binding.",
+  "bots.answer.fromBinding": "From the binding this bot uses ({bindingId}).",
+  "bots.answer.fromDefault": "No bot model or binding is chosen, so the default answers.",
+  "bots.answer.use": "Answer with this binding",
+  "bots.answer.useNamed": "Answer with binding {bindingId}",
+  "bots.answer.inUse": "In use",
+  "bots.answer.attachTitle": "Answer with binding {bindingId}?",
+  "bots.answer.saveTitle": "Save binding {bindingId}?",
+  "bots.answer.changesIntro": "The answering model changes for {count} bot(s).",
+  "bots.answer.noChange": "The answering model stays the same.",
+  "bots.answer.change": "{before} → {after}",
+  "bots.answer.cannotAnswerAfter": "After this change the bot cannot answer. {reason}",
+  "bots.answer.blocked.readOnly": "This provider cannot run read-only. Choose another provider.",
+  "bots.answer.blocked.modelNotAllowed":
+    "This model is not on the allowlist. Turn it on in provider settings.",
+  "bots.answer.blocked.providerDisabled":
+    "This provider is turned off. Turn it on in provider settings.",
+  "bots.answer.blocked.noChat":
+    "This harness cannot answer in chat. Save the binding with another harness or use another binding.",
+  "bots.answer.blocked.keyNeedsAccount":
+    "A vault key alone cannot answer in chat. Save the binding with another auth mode. host_cli_login uses the CLI login on the server computer.",
+  "bots.answer.blocked.accountMismatch":
+    "The binding uses another provider's account. Save it under a new binding ID or use another binding.",
+  "bots.answer.blocked.accountUnavailable":
+    "The account is turned off, archived, or missing. Turn it on in account settings or use another binding.",
+  "bots.answer.blocked.selectionConflict":
+    "The bot model and the direct API binding do not match. Make them the same.",
+  "bots.answer.blocked.directApiOff":
+    "Answering through a direct API is turned off on this server.",
+  "bots.answer.blocked.hostNotAllowed":
+    "The direct API address is not on the allowlist. Allow the host in settings.",
+  "bots.answer.blocked.botModelUnreadable":
+    "The saved bot model cannot be read. Select “Answer with this binding” on a binding to clear it and answer with that binding.",
+  "bots.answer.blocked.other": "The server says this model cannot answer (code: {code}).",
+  "bots.answer.cannotAnswerNow": "The bot cannot answer right now. {reason}",
+  "bots.answer.clearsBotModel": "The model chosen for this bot is cleared.",
+  "bots.answer.voidsApprovals": "Pending approval requests become invalid.",
+  "bots.answer.confirmAnyway": "Change anyway",
+  "bots.answer.attached": "This bot now uses binding {bindingId}.",
+  "bots.answer.attachFailed": "Could not change this bot's binding.",
+  "bots.answer.refused": "The server refused this binding. {message}",
   "bots.helpers.title": "Helpers",
   "bots.helpers.loading": "Loading helper settings…",
   "bots.helpers.loadFailed": "Could not load helper settings.",
@@ -1134,6 +1205,7 @@ export const enPages = {
   "bots.routing.bindingSaved": "Binding saved",
   "bots.routing.stepsHeading": "Multi-step route",
   "bots.routing.noSteps": "No custom route steps configured (uses default single-turn routing).",
+  "bots.routing.stepsUnused": "Not used for answers yet.",
   "bots.routing.addStep": "Add step",
   "bots.routing.removeStep": "Remove",
   "bots.routing.stepKey": "Step key",
@@ -1190,6 +1262,10 @@ export const enPages = {
   "bots.routing.err.mcpUnsupported":
     "Selected harness does not support the mcp capability required by this step.",
   "bots.routing.err.bindingNotFound": "Referenced provider binding was not found.",
+  "bots.routing.err.changedElsewhere":
+    "It was changed somewhere else first. Check the refreshed values and try again.",
+  "bots.routing.err.ownerOnlyChat":
+    "This provider only works in owner-only channels. Make every channel of this bot owner-only, then try again.",
   "bots.routing.err.botNotFound": "Bot was not found.",
   "bots.routing.err.keychainUnavailable": "OS keychain is unavailable on this machine.",
   "bots.routing.err.dbUnavailable": "Bot storage is temporarily unavailable.",

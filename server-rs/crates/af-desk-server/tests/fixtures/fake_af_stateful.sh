@@ -143,8 +143,12 @@ request_json() {
   q="$st/queue/$1"
   refused=null
   [ -f "$q/refused" ] && refused="\"$(cat "$q/refused")\""
-  printf '{"request_id":"%s","origin":"%s","run":"pending-%s","host":"%s","start_args":%s,"exec_args":[],"state":"%s","refused":%s,"card_state":"QUEUED"}' \
-    "$1" "$(cat "$q/origin")" "$1" "$(cat "$q/host")" "$(cat "$q/start_args")" "$(read_file "$q/state" queued)" "$refused"
+  state=$(read_file "$q/state" queued)
+  card_state=QUEUED
+  [ "$state" = cancelled ] && card_state=CANCELLED
+  [ "${all:-0}" -eq 0 ] && [ -f "$st/project_board_running" ] && state=running
+  printf '{"request_id":"%s","origin":"%s","run":"pending-%s","host":"%s","start_args":%s,"exec_args":[],"state":"%s","refused":%s,"card_state":"%s"}' \
+    "$1" "$(cat "$q/origin")" "$1" "$(cat "$q/host")" "$(cat "$q/start_args")" "$state" "$refused" "$card_state"
 }
 
 counted_runs() {
@@ -253,8 +257,16 @@ case "$cmd" in
         fi
       done
       if [ -d "$st/queue/$request" ]; then
+        [ "$(read_file "$st/queue/$request/state" queued)" = cancelled ] && refuse_start start_cancelled 2
         [ "$(cat "$st/queue/$request/start_args")" = "$args_json" ] || refuse_start conflict_state 2
         [ -f "$st/start_busy" ] && refuse_start busy 3
+      else
+        for q in $(queued_requests); do
+          if [ "$(read_file "$st/queue/$q/origin" "")" = "$origin" ] && [ "$(read_file "$st/queue/$q/state" queued)" != cancelled ] && [ ! -f "$st/queue/$q/refused" ]; then
+            refuse_start conflict_state 2
+          fi
+        done
+        [ -f "$st/start_busy_unrecorded" ] && refuse_start busy 3
       fi
       if [ "$(read_file "$st/max_live_runs" 0)" -gt 0 ] && [ "$(counted_runs)" -ge "$(cat "$st/max_live_runs")" ]; then
         if [ ! -d "$st/queue/$request" ]; then
@@ -294,10 +306,11 @@ case "$cmd" in
     exit 0
     ;;
   status)
-    all=0; run=""; summary=0; watch=0; project=""
+    all=0; run=""; summary=0; watch=0; project=""; board=0
     while [ $# -gt 0 ]; do
       case "$1" in
         --all) all=1; shift ;;
+        --board) board=1; shift ;;
         --run) run="$2"; shift 2 ;;
         --project) project="$2"; shift 2 ;;
         --after-seq) shift 2 ;;
@@ -316,6 +329,13 @@ case "$cmd" in
       printf '{"schema":"af-board/1","projects":[{"id":"fake","path":"%s","board":{"runs":[%s],"cards":[%s],"requests":[%s]%s}}%s],"global":{}}\n' \
         "$st" "$(join_json run_json "$runs")" "$(join_json card_json "$runs")" \
         "$(join_json request_json "$(queued_requests)")" "$(board_extra)" "$broken"
+      exit 0
+    fi
+    if [ -z "$run" ] && [ "$board" -eq 1 ]; then
+      runs=$(all_runs)
+      printf '{"schema":"af-board/1","runs":[%s],"cards":[%s],"requests":[%s]%s}\n' \
+        "$(join_json run_json "$runs")" "$(join_json card_json "$runs")" \
+        "$(join_json request_json "$(queued_requests)")" "$(board_extra)"
       exit 0
     fi
     if [ -z "$run" ] || [ ! -d "$st/runs/$run" ]; then
@@ -345,13 +365,25 @@ case "$cmd" in
     exit 0
     ;;
   abort)
-    run=""
+    run=""; request=""
     while [ $# -gt 0 ]; do
       case "$1" in
         --run) run="$2"; shift 2 ;;
+        --request) request="$2"; shift 2 ;;
         *) shift ;;
       esac
     done
+    if [ -n "$request" ]; then
+      for r in $(all_runs); do
+        [ "$(read_file "$st/runs/$r/request" "")" = "$request" ] && run="$r"
+      done
+      if [ -z "$run" ]; then
+        [ -d "$st/queue/$request" ] || refuse_start request_not_found 2
+        write_atomic "$st/queue/$request/state" cancelled
+        printf '{"aborted_request":"%s","converged":true,"tombstoned":true}\n' "$request"
+        exit 0
+      fi
+    fi
     if [ -n "$run" ] && [ -d "$st/runs/$run" ]; then
       write_atomic "$st/runs/$run/desired" "aborted"
       if [ -f "$st/runs/$run/worker_pid" ]; then
