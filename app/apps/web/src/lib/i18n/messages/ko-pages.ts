@@ -1496,6 +1496,8 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "bots.routing.err.mcpUnsupported":
     "선택한 하네스는 이 단계에 필요한 mcp 기능을 지원하지 않습니다.",
   "bots.routing.err.bindingNotFound": "지정한 프로바이더 바인딩을 찾을 수 없습니다.",
+  "bots.routing.err.sharedOutOfScope":
+    "다른 프로젝트의 봇도 쓰는 연결이라 이 기기에서는 바꿀 수 없어요. 서버가 있는 컴퓨터에서 바꿔 주세요.",
   "bots.routing.err.changedElsewhere":
     "다른 곳에서 먼저 바꿨습니다. 새로 불러온 내용을 보고 다시 시도하세요.",
   "bots.routing.err.ownerOnlyChat":
