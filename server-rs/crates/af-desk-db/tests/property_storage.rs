@@ -52,7 +52,7 @@ impl QaEvidenceFixture {
                 request_id: "req",
                 platform: "android",
                 attempt: 1,
-                artifact_id: *artifact_id,
+                artifact_id,
                 rel_path: rel,
                 sha256,
                 bytes: *bytes,
