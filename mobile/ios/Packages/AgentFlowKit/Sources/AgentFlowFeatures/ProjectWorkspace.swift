@@ -413,7 +413,7 @@ private struct ProjectVision: View {
                 HStack {
                     Button("되돌리기") { text = original }.disabled(action.busy || text == original)
                     Spacer()
-                    Button("저장") {
+                    Button(action.busy ? "저장 중…" : "저장") {
                         let draft = text
                         let id = project.id
                         action.run(connection) { client in
