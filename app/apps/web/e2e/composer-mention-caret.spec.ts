@@ -328,7 +328,9 @@ test.describe("real af-desk-server composer mention caret determinism (#1169)", 
     await expect(betaBotOption.first()).toBeVisible({ timeout: 5_000 });
     expect(sessionFilesResponses).toBe(0);
 
-    await page.keyboard.press("ArrowDown");
+    const betaIndex = Number(await betaBotOption.first().getAttribute("data-index"));
+    expect(betaIndex).toBeGreaterThan(0);
+    for (let step = 0; step < betaIndex; step += 1) await page.keyboard.press("ArrowDown");
     const selectedOption = page.locator('[role="listbox"] [role="option"][aria-selected="true"]');
     await expect(selectedOption).toContainText("Beta Mention Bot");
 
