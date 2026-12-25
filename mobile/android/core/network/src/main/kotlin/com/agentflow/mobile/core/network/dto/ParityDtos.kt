@@ -176,6 +176,7 @@ data class DashboardResponseDto(
     val confirmedBy: String? = null,
     val metrics: List<DashboardMetricDto>? = null,
     val decisionItems: List<DashboardDecisionDto>? = null,
+    val decisionsVersion: String? = null,
     val pendingApprovalsCount: Long? = null,
     val staleAfterSec: Long? = null,
     val lastDataUpdatedAt: Long? = null,
@@ -247,12 +248,14 @@ data class DashboardEvidenceInputDto(
 @Serializable
 data class DashboardDecisionsRequestDto(
     val decisionItems: List<DashboardDecisionInputDto>,
+    val expectedDecisionsVersion: String? = null,
 )
 
 @Serializable
 data class DashboardDecisionsResponseDto(
     val botId: String? = null,
     val decisionItems: List<DashboardDecisionDto>? = null,
+    val decisionsVersion: String? = null,
 )
 
 @Serializable

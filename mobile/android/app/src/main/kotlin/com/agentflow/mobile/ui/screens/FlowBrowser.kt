@@ -33,6 +33,7 @@ import com.agentflow.mobile.core.designsystem.components.SecondaryActionButton
 import com.agentflow.mobile.core.designsystem.components.SectionLabel
 import com.agentflow.mobile.core.designsystem.components.SettingsRow
 import com.agentflow.mobile.core.model.BotSummary
+import com.agentflow.mobile.core.model.DeskRealtimeEvent
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.RegisteredProject
 import com.agentflow.mobile.core.model.WorkflowRunStatus
@@ -41,6 +42,7 @@ import com.agentflow.mobile.core.model.WorkflowStepKindRecord
 import com.agentflow.mobile.domain.repository.BotFlow
 import com.agentflow.mobile.domain.repository.InstalledTool
 import com.agentflow.mobile.viewmodel.WorkspaceViewModel
+import kotlinx.coroutines.flow.Flow
 import kotlinx.serialization.json.JsonPrimitive
 
 internal fun workflowRunProgressLabel(
@@ -145,6 +147,7 @@ internal fun FlowBrowser(
     newTask: () -> Unit,
     modifier: Modifier,
     onCloseSettings: (() -> Unit)? = null,
+    realtimeEvents: Flow<DeskRealtimeEvent>? = null,
 ) {
     var tab by remember { mutableStateOf("코딩 작업 흐름") }
     var draft by remember { mutableStateOf(FlowDraft()) }
@@ -158,6 +161,25 @@ internal fun FlowBrowser(
     LaunchedEffect(tab, bot?.botId, retry) {
         if (tab == "실행 기록") runs = workspace.flowRuns(host)
         if (tab == "봇 작업 흐름" && bot != null) flows = workspace.flows(host, bot.botId)
+    }
+    LaunchedEffect(realtimeEvents, tab, bot?.botId, host) {
+        realtimeEvents?.collect { event ->
+            val relevant = when (event) {
+                is DeskRealtimeEvent.Reconnected -> event.reason != "ws_connected"
+                is DeskRealtimeEvent.WorkflowChanged ->
+                    tab == "실행 기록" ||
+                        (tab == "봇 작업 흐름" && bot != null && (event.botId == null || event.botId == bot.botId))
+                else -> false
+            }
+            if (!relevant) return@collect
+            if (tab == "실행 기록") {
+                val next = workspace.flowRuns(host)
+                if (runs?.isSuccess != true || next.isSuccess) runs = next
+            } else if (tab == "봇 작업 흐름" && bot != null) {
+                val next = workspace.flows(host, bot.botId)
+                if (flows?.isSuccess != true || next.isSuccess) flows = next
+            }
+        }
     }
     BackHandler(bot != null && tab == "봇 작업 흐름") { active = null }
     key(tab, bot?.botId) {
