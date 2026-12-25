@@ -12,7 +12,6 @@ use std::time::{Duration, Instant};
 
 use af_desk_db::{DeskDb, InboxItemRecord};
 use bytes::{Buf, Bytes};
-use futures_util::{FutureExt, StreamExt};
 use http::header::{
     AUTHORIZATION, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, HOST, ORIGIN, SET_COOKIE,
     TRANSFER_ENCODING,
@@ -4118,6 +4117,7 @@ async fn handle_http_request(
         }
         if let Some(db) = state.db.as_ref()
             && let Some((resp, fut_opt)) = try_handle_batch4_ws(Batch4WsParams {
+                session: ws_subscription,
                 personal: (auth_parts.decoded_path == "/ws")
                     .then(|| {
                         crate::personal_access::PersonalSocket::register(
@@ -4157,14 +4157,6 @@ async fn handle_http_request(
             })
         {
             if let Some(fut) = fut_opt {
-                let fut: NativeWsFuture = match ws_subscription {
-                    Some(session) => Box::pin(async move {
-                        let guarded = session.guard(fut.into_stream());
-                        tokio::pin!(guarded);
-                        let _ = guarded.next().await;
-                    }),
-                    None => fut,
-                };
                 let _ = ctx.native_ws_tx.send(fut);
                 return Ok(resp);
             }

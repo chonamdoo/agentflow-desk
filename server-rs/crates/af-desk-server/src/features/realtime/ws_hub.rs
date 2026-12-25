@@ -11,7 +11,6 @@ use serde_json::{Map, Value, json};
 use tokio::sync::broadcast::error::RecvError;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::tungstenite::protocol::Role;
 
 use crate::agy_account::{resolve_agy_account_env, resolve_user_home_dir};
 use crate::event_hub::{Batch4State, EVENT_DRAIN_PAGE_SIZE};
@@ -147,20 +146,19 @@ pub struct SocketContext {
 
 pub async fn serve_socket(
     path: String,
-    upgraded: Upgraded,
+    ws: &mut WebSocketStream<TokioIo<Upgraded>>,
     db: Arc<DeskDb>,
     realtime: Arc<Batch4State>,
     server_version: String,
     raw_query: Option<String>,
     socket: SocketContext,
 ) {
-    let mut ws = WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Server, None).await;
     match path.as_str() {
         "/ws" => {
-            run_main_ws(&mut ws, db, realtime, server_version, socket).await;
+            run_main_ws(ws, db, realtime, server_version, socket).await;
         }
         "/ws/pty" => {
-            super::pty_session::run_pty_ws(&mut ws, db, realtime, raw_query, socket.data_dir).await
+            super::pty_session::run_pty_ws(ws, db, realtime, raw_query, socket.data_dir).await
         }
         _ => {
             let _ = ws.close(None).await;

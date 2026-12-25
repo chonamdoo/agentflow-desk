@@ -156,6 +156,17 @@ impl SessionSubscription {
         *self.active.borrow() && self.expires_at > Instant::now()
     }
 
+    pub(crate) async fn ended(&mut self) {
+        if !self.is_active() {
+            return;
+        }
+        let deadline = tokio::time::Instant::from_std(self.expires_at);
+        tokio::select! {
+            _ = self.active.wait_for(|active| !*active) => {}
+            _ = tokio::time::sleep_until(deadline) => {}
+        }
+    }
+
     pub(crate) fn guard<S: Stream + Unpin>(self, mut stream: S) -> impl Stream<Item = S::Item> {
         let mut revoked = self.active.clone();
         let deadline = tokio::time::Instant::from_std(self.expires_at);
