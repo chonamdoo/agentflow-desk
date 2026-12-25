@@ -1454,6 +1454,16 @@ async fn handle_factory_item_action(
     ctx: &Batch3Context<'_>,
 ) -> Option<Response<Full<Bytes>>> {
     let b1 = ctx.as_batch1();
+    let pid = project_id.clone();
+    match run_db(ctx.db, move |db| db.get_project(&pid)).await {
+        Ok(project) => {
+            if let Some(resp) = ensure_project_not_archived(&project, ctx) {
+                return Some(resp);
+            }
+        }
+        Err(DbError::NotFound { .. }) => {}
+        Err(err) => return Some(db_error_response(err, &b1)),
+    }
     match action {
         "retry" => {
             let body = match ctx.parse_json_or_empty() {

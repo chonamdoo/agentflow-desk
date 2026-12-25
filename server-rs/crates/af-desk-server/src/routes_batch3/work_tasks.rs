@@ -1307,7 +1307,7 @@ mod tests {
 
         let mut checks = planned("checks");
         checks.completion = WorkCompletion::Checks;
-        let bench = Arc::new(Bench::new(vec![checks]));
+        let bench = Arc::new(Bench::new(vec![checks, planned("copy")]));
         bench
             .db
             .claim_pm_work_run("slice-checks", &[])
