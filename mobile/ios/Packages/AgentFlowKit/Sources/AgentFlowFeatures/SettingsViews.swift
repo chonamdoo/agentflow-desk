@@ -475,7 +475,7 @@ private struct SettingsThisDeviceSectionView: View, Equatable {
     }
 }
 
-private struct SettingsThisDeviceSectionContent: View {
+struct SettingsThisDeviceSectionContent: View {
     @Environment(\.colorScheme) private var colorScheme
     #if DEBUG
     @Environment(\.settingsBodyObserver) private var bodyObserver
@@ -488,6 +488,10 @@ private struct SettingsThisDeviceSectionContent: View {
     @AppStorage(DevicePreferences.quietStartKey) private var quietStart = QuietHours.defaultStartMinute
     @AppStorage(DevicePreferences.quietEndKey) private var quietEnd = QuietHours.defaultEndMinute
     @State private var editingQuietHours = false
+
+    init(slice: SettingsThisDeviceSlice) {
+        self.slice = slice
+    }
 
     var body: some View {
         #if DEBUG
@@ -577,7 +581,7 @@ private struct SettingsThisDeviceSectionContent: View {
         )
     }
 
-    private var quietHoursSheet: some View {
+    var quietHoursSheet: some View {
         NavigationStack {
             Form {
                 Toggle("조용한 시간 사용", isOn: $quietEnabled)
@@ -585,7 +589,7 @@ private struct SettingsThisDeviceSectionContent: View {
                     .disabled(!quietEnabled)
                 DatePicker("끝", selection: timeBinding($quietEnd), displayedComponents: .hourAndMinute)
                     .disabled(!quietEnabled)
-                Section(footer: Text("이 시간에 생긴 승인 요청은 알림을 울리지 않고 대기함에만 쌓입니다.")) { EmptyView() }
+                Section(footer: QuietHoursFootnote()) { EmptyView() }
             }
             .contentMargins(.bottom, AgentFlowSpace.u6, for: .scrollContent)
             .navigationTitle("조용한 시간")
