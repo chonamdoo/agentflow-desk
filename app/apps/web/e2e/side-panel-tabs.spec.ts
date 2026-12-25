@@ -234,7 +234,7 @@ test.describe("touch at 390px", () => {
       await page.getByRole("button", { name: "다시 열기", exact: true }).tap();
       await expect(side).toBeVisible();
       await page.waitForTimeout(1_000);
-      await expect(page.getByRole("dialog")).toHaveCount(2);
+      await expect(page.locator('[role="dialog"]')).toHaveCount(2);
       await expect(side).toBeVisible();
       await page.screenshot({
         path: info.outputPath("factory-reopened-390.png"),
