@@ -173,7 +173,7 @@ public final class AppStores {
     let composerModelRepository: any ComposerModelRepository & ComposerUsageRepository & SessionCompactionPolicyRepository
     let botRepo: any BotRepository
     private let evidenceRepo: any EvidenceRepository
-    private let pushRepo: any PushRegistrationRepository
+    private let pushSync: PushRegistrationCoordinator
     private let qaRepo: any QaRepository
     private let clearRealtimeConnectionId: @Sendable () -> Void
     private var connectionBoundary = ConnectionBoundaryTracker()
@@ -366,7 +366,8 @@ public final class AppStores {
         self.composerModelRepository = container.liveRepository()
         self.botRepo = botRepo
         self.evidenceRepo = evidenceRepo
-        self.pushRepo = pushRepo
+        let pushSync = PushRegistrationCoordinator(pushRepo: pushRepo)
+        self.pushSync = pushSync
         self.qaRepo = qaRepo
         self.appUpdates = AppUpdateStoreFactory.make()
         self.networkReachability = NetworkReachabilityObserver()
@@ -386,7 +387,8 @@ public final class AppStores {
             deviceRepo: deviceRepo,
             pushRepo: pushRepo,
             signer: signer,
-            pairRemoteHost: pairRemoteHost
+            pairRemoteHost: pairRemoteHost,
+            pushSync: pushSync
         )
         self.connection = connection
         self.inboxBoundary = InboxBoundaryTracker(connection.state)
@@ -1577,6 +1579,7 @@ public final class AppStores {
         if shouldReset {
             clearRealtimeConnectionId()
             checklistConnection.current += 1
+            pushSync.reset()
             Self.resetStoresForConnectionBoundary(
                 bots: bots,
                 orchestrator: orchestrator,
@@ -1644,10 +1647,10 @@ public final class AppStores {
     }
 
     public func refreshAll() {
-        if let token = PushTokenCenter.shared.currentToken { registerPush(token: token) }
         connection.send(.load)
         syncConnectionBoundary()
         syncSessionScope()
+        syncPushRegistration()
         board.send(.load)
         inbox.send(.load)
         bots.send(.load)
@@ -1767,9 +1770,18 @@ public final class AppStores {
 
     private func pushTokenArrived(_ result: Result<String, DomainError>) {
         switch result {
-        case .success(let token): registerPush(token: token)
+        case .success: syncPushRegistration()
         case .failure(let error): connection.send(.pushRegistration(.failed(error.localizedDescription)))
         }
+    }
+
+    public func syncPushRegistration() {
+        pushSync.sync(
+            connectionState: connection.state,
+            onRegistered: { [connection] in connection.send(.pushRegistration(.registered)) },
+            onUnauthorized: { [connection] in connection.send(.sessionUnauthorized) },
+            onFailed: { [connection] message in connection.send(.pushRegistration(.failed(message))) }
+        )
     }
 
     public static func shouldAutoRegisterBiometricKey(
@@ -1965,10 +1977,29 @@ public final class AppStores {
         signer: any BiometricSigner,
         pairRemoteHost: PairRemoteHostUseCase
     ) -> ConnectionStore {
+        makeConnectionStore(
+            connectionRepo: connectionRepo,
+            deviceRepo: deviceRepo,
+            pushRepo: pushRepo,
+            signer: signer,
+            pairRemoteHost: pairRemoteHost,
+            pushSync: nil
+        )
+    }
+
+    static func makeConnectionStore(
+        connectionRepo: any ConnectionRepository,
+        deviceRepo: any DeviceRepository,
+        pushRepo: any PushRegistrationRepository,
+        signer: any BiometricSigner,
+        pairRemoteHost: PairRemoteHostUseCase,
+        pushSync: PushRegistrationCoordinator?
+    ) -> ConnectionStore {
         @MainActor final class ConnectionRef {
             weak var store: ConnectionStore?
         }
         let connectionRef = ConnectionRef()
+        let resolvedPushSync = pushSync ?? PushRegistrationCoordinator(pushRepo: pushRepo)
         let connection = ConnectionStore(initialState: ConnectionState(), reducer: ConnectionReducer()) { effect, dispatch in
             Task {
                 switch effect {
@@ -1997,6 +2028,7 @@ public final class AppStores {
                 case .activateProfile(let id):
                     do {
                         let profile = try await connectionRepo.selectProfile(id: id)
+                        resolvedPushSync.reset()
                         do {
                             dispatch(.healthChecked(try await connectionRepo.checkHealth(profile: profile)))
                         } catch DomainError.unauthorized {
@@ -2042,26 +2074,21 @@ public final class AppStores {
                         dispatch(.hostEnvironmentFailed(PairingError.classify(error, phase: .environmentProbe), attemptId: attemptId))
                     }
                 case .registerPendingPush:
-                    if let token = PushTokenCenter.shared.currentToken {
-                        do {
-                            try await pushRepo.registerApnsToken(token)
-                            dispatch(.pushRegistration(.registered))
-                        } catch DomainError.noActiveProfile {
-                            break
-                        } catch DomainError.unauthorized {
-                            dispatch(.sessionUnauthorized)
-                        } catch {
-                            dispatch(.pushRegistration(.failed(error.localizedDescription)))
-                        }
-                    } else if await NotificationPermission.isAuthorized() {
-                        await MainActor.run {
-                            PushTokenCenter.requestRemoteRegistration()
-                        }
+                    if let state = connectionRef.store?.state, PushTokenCenter.shared.currentToken != nil {
+                        resolvedPushSync.sync(
+                            connectionState: state,
+                            onRegistered: { dispatch(.pushRegistration(.registered)) },
+                            onUnauthorized: { dispatch(.sessionUnauthorized) },
+                            onFailed: { message in dispatch(.pushRegistration(.failed(message))) }
+                        )
+                    } else if PushTokenCenter.shared.currentToken == nil, await NotificationPermission.isAuthorized() {
+                        PushTokenCenter.requestRemoteRegistration()
                     }
                 case .disconnectCurrent(let profileId):
                     do {
                         try await deviceRepo.revokeCurrentDevice()
                         try await connectionRepo.deleteProfile(id: profileId)
+                        resolvedPushSync.reset()
                         dispatch(.disconnected(profileId))
                     } catch {
                         dispatch(.devicesFailed("연결을 해제하지 못했습니다: \(error.localizedDescription)"))
@@ -2080,6 +2107,7 @@ public final class AppStores {
                             )
                         }
                         try await connectionRepo.deleteProfile(id: profileId)
+                        resolvedPushSync.reset()
                         dispatch(.disconnected(profileId))
                     } catch {
                         dispatch(.signOutFailed("로그아웃하지 못했습니다: \(error.localizedDescription)"))
@@ -2117,20 +2145,144 @@ public final class AppStores {
             }
         }
     }
+}
 
-    /// Hands the APNs token to the connected Desk. Without a connection the token stays held and
-    /// goes out after pairing; the status is `.registered` only after the Desk accepted it.
-    private func registerPush(token: String) {
-        Task { [connection, pushRepo] in
-            do {
-                try await pushRepo.registerApnsToken(token)
-                connection.send(.pushRegistration(.registered))
-            } catch DomainError.noActiveProfile {
-                return
-            } catch DomainError.unauthorized {
-                connection.send(.sessionUnauthorized)
-            } catch {
-                connection.send(.pushRegistration(.failed(error.localizedDescription)))
+struct PushSyncKey: Sendable, Equatable {
+    let profileId: String
+    let environmentId: String?
+    let pairedGeneration: UInt64
+    let token: String
+    let quietHours: QuietHoursSchedule
+}
+
+@MainActor
+final class PushRegistrationCoordinator {
+    private let pushRepo: any PushRegistrationRepository
+    private let defaults: UserDefaults
+    private let tokenProvider: () -> String?
+    private let timeZoneProvider: () -> String
+    private var epoch: UInt64 = 0
+    private var lastSyncedKey: PushSyncKey?
+    private var inFlightKey: PushSyncKey?
+    private var pendingKey: PushSyncKey?
+    private var activeTask: Task<Void, Never>?
+
+    init(
+        pushRepo: any PushRegistrationRepository,
+        defaults: UserDefaults = .standard,
+        tokenProvider: @escaping () -> String? = { PushTokenCenter.shared.currentToken },
+        timeZoneProvider: @escaping () -> String = { TimeZone.autoupdatingCurrent.identifier }
+    ) {
+        self.pushRepo = pushRepo
+        self.defaults = defaults
+        self.tokenProvider = tokenProvider
+        self.timeZoneProvider = timeZoneProvider
+    }
+
+    var lastSentKey: PushSyncKey? { lastSyncedKey }
+
+    func reset() {
+        epoch &+= 1
+        activeTask?.cancel()
+        activeTask = nil
+        lastSyncedKey = nil
+        inFlightKey = nil
+        pendingKey = nil
+    }
+
+    func sync(
+        connectionState: ConnectionState,
+        onRegistered: @escaping @MainActor () -> Void,
+        onUnauthorized: @escaping @MainActor () -> Void,
+        onFailed: @escaping @MainActor (String) -> Void
+    ) {
+        guard !connectionState.requiresRepair,
+              let profile = connectionState.activeProfile,
+              let token = tokenProvider() else {
+            return
+        }
+        let key = PushSyncKey(
+            profileId: profile.id,
+            environmentId: profile.environmentId,
+            pairedGeneration: connectionState.pairedGeneration,
+            token: token,
+            quietHours: DevicePreferences.quietHoursSchedule(defaults, timeZoneIdentifier: timeZoneProvider())
+        )
+        if inFlightKey != nil {
+            pendingKey = (inFlightKey == key) ? nil : key
+            return
+        }
+        if lastSyncedKey == key {
+            return
+        }
+        start(
+            key: key,
+            onRegistered: onRegistered,
+            onUnauthorized: onUnauthorized,
+            onFailed: onFailed
+        )
+    }
+
+    private func start(
+        key: PushSyncKey,
+        onRegistered: @escaping @MainActor () -> Void,
+        onUnauthorized: @escaping @MainActor () -> Void,
+        onFailed: @escaping @MainActor (String) -> Void
+    ) {
+        let requestEpoch = epoch
+        inFlightKey = key
+        activeTask = Task { @MainActor [weak self, pushRepo] in
+            guard let self else { return }
+            var currentKey = key
+            while true {
+                guard self.epoch == requestEpoch, !Task.isCancelled else { return }
+                self.inFlightKey = currentKey
+                do {
+                    try await pushRepo.registerApnsToken(currentKey.token, quietHours: currentKey.quietHours)
+                    guard self.epoch == requestEpoch, !Task.isCancelled else { return }
+                    self.lastSyncedKey = currentKey
+                    self.inFlightKey = nil
+                    if let next = self.pendingKey {
+                        self.pendingKey = nil
+                        if next != self.lastSyncedKey {
+                            currentKey = next
+                            continue
+                        }
+                    }
+                    self.activeTask = nil
+                    onRegistered()
+                    return
+                } catch is CancellationError {
+                    return
+                } catch DomainError.noActiveProfile {
+                    guard self.epoch == requestEpoch else { return }
+                    self.inFlightKey = nil
+                    self.pendingKey = nil
+                    self.activeTask = nil
+                    return
+                } catch DomainError.unauthorized {
+                    guard self.epoch == requestEpoch else { return }
+                    self.reset()
+                    onUnauthorized()
+                    return
+                } catch {
+                    guard self.epoch == requestEpoch, !Task.isCancelled else { return }
+                    self.inFlightKey = nil
+                    if let next = self.pendingKey, next != currentKey {
+                        self.pendingKey = nil
+                        if next == self.lastSyncedKey {
+                            self.activeTask = nil
+                            onRegistered()
+                            return
+                        }
+                        currentKey = next
+                        continue
+                    }
+                    self.pendingKey = nil
+                    self.activeTask = nil
+                    onFailed(error.localizedDescription)
+                    return
+                }
             }
         }
     }

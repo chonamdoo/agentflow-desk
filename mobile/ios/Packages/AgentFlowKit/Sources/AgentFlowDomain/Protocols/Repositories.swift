@@ -898,7 +898,13 @@ public protocol DeviceRepository: Sendable {
 
 public protocol PushRegistrationRepository: Sendable {
     /// Registers this device's APNs token with the connected Desk.
-    func registerApnsToken(_ token: String) async throws
+    func registerApnsToken(_ token: String, quietHours: QuietHoursSchedule?) async throws
+}
+
+public extension PushRegistrationRepository {
+    func registerApnsToken(_ token: String) async throws {
+        try await registerApnsToken(token, quietHours: nil)
+    }
 }
 
 public protocol HostModeRepository: Sendable {

@@ -210,6 +210,7 @@ public struct SettingsView: View {
     private let connectorsError: String?
     private let onOpenQa: (() -> Void)?
     private let onOpenHealthStudio: (() -> Void)?
+    private let onQuietHoursChanged: (() -> Void)?
     private let onOpenUsage: () -> Void
     private let onOpenIncidents: () -> Void
     private let onOpenCapabilities: () -> Void
@@ -250,6 +251,7 @@ public struct SettingsView: View {
         connectorsError: String? = nil,
         onOpenQa: (() -> Void)? = nil,
         onOpenHealthStudio: (() -> Void)? = nil,
+        onQuietHoursChanged: (() -> Void)? = nil,
         onOpenUsage: @escaping () -> Void,
         onOpenIncidents: @escaping () -> Void,
         onOpenCapabilities: @escaping () -> Void,
@@ -269,6 +271,7 @@ public struct SettingsView: View {
         self.connectorsError = connectorsError
         self.onOpenQa = onOpenQa
         self.onOpenHealthStudio = onOpenHealthStudio
+        self.onQuietHoursChanged = onQuietHoursChanged
         self.onOpenUsage = onOpenUsage
         self.onOpenIncidents = onOpenIncidents
         self.onOpenCapabilities = onOpenCapabilities
@@ -279,6 +282,7 @@ public struct SettingsView: View {
             initialValue: SettingsActionRelay(
                 onOpenQa: onOpenQa,
                 onOpenHealthStudio: onOpenHealthStudio,
+                onQuietHoursChanged: onQuietHoursChanged,
                 onOpenUsage: onOpenUsage,
                 onOpenIncidents: onOpenIncidents,
                 onOpenCapabilities: onOpenCapabilities,
@@ -306,6 +310,7 @@ public struct SettingsView: View {
         let _ = {
             actionRelay.onOpenQa = onOpenQa
             actionRelay.onOpenHealthStudio = onOpenHealthStudio
+            actionRelay.onQuietHoursChanged = onQuietHoursChanged
             actionRelay.onOpenUsage = onOpenUsage
             actionRelay.onOpenIncidents = onOpenIncidents
             actionRelay.onOpenCapabilities = onOpenCapabilities
@@ -322,7 +327,7 @@ public struct SettingsView: View {
                     ReplyStyleSettingsView(client: client).id(DirectoryScope(connection.state))
                 }
                 if page == nil || page == .notifications {
-                    SettingsThisDeviceContainer(connection: connection)
+                    SettingsThisDeviceContainer(connection: connection, actions: actionRelay)
                 }
                 if page == nil || page == .device {
                     SettingsConnectionSectionHeaderView().equatable().id("settings-connection-header")
@@ -425,6 +430,7 @@ public struct SettingsView: View {
 private final class SettingsActionRelay {
     var onOpenQa: (() -> Void)?
     var onOpenHealthStudio: (() -> Void)?
+    var onQuietHoursChanged: (() -> Void)?
     var onOpenUsage: () -> Void
     var onOpenIncidents: () -> Void
     var onOpenCapabilities: () -> Void
@@ -435,6 +441,7 @@ private final class SettingsActionRelay {
     init(
         onOpenQa: (() -> Void)?,
         onOpenHealthStudio: (() -> Void)?,
+        onQuietHoursChanged: (() -> Void)? = nil,
         onOpenUsage: @escaping () -> Void,
         onOpenIncidents: @escaping () -> Void,
         onOpenCapabilities: @escaping () -> Void,
@@ -444,6 +451,7 @@ private final class SettingsActionRelay {
     ) {
         self.onOpenQa = onOpenQa
         self.onOpenHealthStudio = onOpenHealthStudio
+        self.onQuietHoursChanged = onQuietHoursChanged
         self.onOpenUsage = onOpenUsage
         self.onOpenIncidents = onOpenIncidents
         self.onOpenCapabilities = onOpenCapabilities
@@ -455,9 +463,10 @@ private final class SettingsActionRelay {
 
 private struct SettingsThisDeviceContainer: View {
     let connection: ConnectionStore
+    let actions: SettingsActionRelay
 
     var body: some View {
-        SettingsThisDeviceSectionView(slice: SettingsThisDeviceSlice(state: connection.state))
+        SettingsThisDeviceSectionView(slice: SettingsThisDeviceSlice(state: connection.state), actions: actions)
             .equatable()
             .id("settings-this-device")
     }
@@ -465,13 +474,14 @@ private struct SettingsThisDeviceContainer: View {
 
 private struct SettingsThisDeviceSectionView: View, Equatable {
     let slice: SettingsThisDeviceSlice
+    let actions: SettingsActionRelay
 
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.slice == rhs.slice
+        lhs.slice == rhs.slice && ObjectIdentifier(lhs.actions) == ObjectIdentifier(rhs.actions)
     }
 
     var body: some View {
-        SettingsThisDeviceSectionContent(slice: slice)
+        SettingsThisDeviceSectionContent(slice: slice, actions: actions)
     }
 }
 
@@ -481,6 +491,7 @@ private struct SettingsThisDeviceSectionContent: View {
     @Environment(\.settingsBodyObserver) private var bodyObserver
     #endif
     let slice: SettingsThisDeviceSlice
+    let actions: SettingsActionRelay
     @State private var notificationsAuthorized: Bool?
     @State private var faceIdAvailable = false
     @AppStorage(DevicePreferences.readAloudKey) private var readAloud = false
@@ -488,6 +499,7 @@ private struct SettingsThisDeviceSectionContent: View {
     @AppStorage(DevicePreferences.quietStartKey) private var quietStart = QuietHours.defaultStartMinute
     @AppStorage(DevicePreferences.quietEndKey) private var quietEnd = QuietHours.defaultEndMinute
     @State private var editingQuietHours = false
+    @State private var quietHoursDirtyInSheet = false
 
     var body: some View {
         #if DEBUG
@@ -552,6 +564,29 @@ private struct SettingsThisDeviceSectionContent: View {
             .agentFlowCard()
         }
         .sheet(isPresented: $editingQuietHours) { quietHoursSheet }
+        .onChange(of: quietEnabled) { _, _ in
+            actions.onQuietHoursChanged?()
+        }
+        .onChange(of: quietStart) { _, _ in
+            if editingQuietHours {
+                quietHoursDirtyInSheet = true
+            } else {
+                actions.onQuietHoursChanged?()
+            }
+        }
+        .onChange(of: quietEnd) { _, _ in
+            if editingQuietHours {
+                quietHoursDirtyInSheet = true
+            } else {
+                actions.onQuietHoursChanged?()
+            }
+        }
+        .onChange(of: editingQuietHours) { wasEditing, isEditing in
+            if wasEditing, !isEditing, quietHoursDirtyInSheet {
+                quietHoursDirtyInSheet = false
+                actions.onQuietHoursChanged?()
+            }
+        }
         .task {
             if Bundle.main.bundleURL.pathExtension == "app" {
                 notificationsAuthorized = await NotificationPermission.isAuthorized()
