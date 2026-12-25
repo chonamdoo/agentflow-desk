@@ -35,8 +35,21 @@ debug = "line-tables-only"
 [profile.test]
 debug = "line-tables-only"
 
+[profile.dev.package."*"]
+opt-level = 2
+debug = false
+
 [profile.dev.package.sha2]
 opt-level = 3
+
+[profile.dev.package.af-adr-lint]
+opt-level = 1
+
+[profile.dev.package.af-arch-lint]
+opt-level = 1
+
+[profile.dev.package.af-journey-runner]
+opt-level = 1
 
 [profile.dev.package.libsqlite3-sys]
 opt-level = 3
