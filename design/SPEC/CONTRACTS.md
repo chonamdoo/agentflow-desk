@@ -4583,6 +4583,10 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 
 새로 등록한 프로바이더를 봇에 연결할 수 없던 문제를 막는다. §26.6의 하네스 이름을 고정 13종에서 등록부 이름, 등록부 밖 고정 7종, 직접 API 3종의 세 묶음으로 바꿨다. DB CHECK `provider_bindings_harness_chk`와 `HarnessIdSchema`는 이름의 모양만 검사하고, 목록 판정은 서버의 쓰기 함수가 맡는다. 거절 코드 `400 unsupported_harness`와 제외 대상(`opencode`·`omp`·`pi`)은 그대로다. 적용 대상은 `af-policy`(등록부), `af-desk-db`(`bot_turn_context.rs`, 이관 `20261223020000_bot_binding_harness_registry`), `@codeden/contracts/bots`, 웹의 봇 연결 화면이다. 소유자 결정(2026-12-23)은 `#2586`에 있다.
 
+### 2026-12-25 · #2653 휴대폰 푸시의 조용한 시간 (`§7.6`)
+
+소유자 승인(2026-12-25)에 따라 기기마다 조용한 시간을 저장하고 그 시간에는 소리만 끄는 규칙과, 잘못된 값의 오류 코드와 Android 채널 이름을 적었다. 밤에도 승인 알림을 놓치지 않으면서 소리는 나지 않게 하기 위함이다. 적용 대상은 `af-desk-db`, `af-desk-server`, 휴대폰 앱이다.
+
 ### 2026-12-23 · #2526 대화별 자동 턴 스위치와 자동 턴 사용량 (`§51.4.1`, `§51.5`)
 
 소유자 결정(2026-12-23)에 따라 "통과할 때까지 계속 진행" 스위치를 실제 동작에 이었다. `POST /api/sessions`와 `PATCH /api/sessions/:id`가 `untilChecksPass`와 `checkRounds`를 받는다. 횟수 상한 3과 권한 상한은 그대로다. `stopDetail`에 `"auto_retry_off"`를 더했고 `maxReturns`는 대화의 상한(1–3)이 됐다. `GET /api/usage/sessions/:sessionId`에 선택 필드 `completionChecks`를 더했다. 이 필드를 모르는 앱의 동작은 바뀌지 않는다. 표와 열은 늘지 않았다(`sessions.checks`는 이미 있던 열이다). `completion_check_model`은 바꾸지 않는다. 스위치 꺼짐은 모델의 "무인 쓰기 불가"와 같은 관문과 같은 결과이고, 낮춘 상한은 모델의 상한 3 안에 있다. 영향 범위는 `af-desk-db`, `af-desk-server`, `app/packages/contracts`다.
