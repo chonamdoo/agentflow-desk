@@ -153,6 +153,7 @@ data class BotApprovalItem(
     val cardId: String = "",
     val summary: ApprovalSummary? = null,
     val sendPreview: OutboundSendPreview? = null,
+    val stoppedRun: Boolean = false,
 )
 
 @Serializable
@@ -474,6 +475,7 @@ data class ApprovalDecision(
     val policyEpoch: Int = 0,
     /** Approving financial or destructive work needs a server challenge signed by the biometric-bound key before dispatch. */
     val needsBiometricChallenge: Boolean = false,
+    val stoppedRun: StoppedRunTarget? = null,
 )
 
 @Serializable

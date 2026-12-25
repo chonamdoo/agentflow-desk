@@ -29,6 +29,7 @@ import com.agentflow.mobile.core.network.dto.SignedTicketDispatchRequestDto
 import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
 import com.agentflow.mobile.core.network.interceptor.HostBinding
 import com.agentflow.mobile.data.mapper.DeskMappers
+import com.agentflow.mobile.data.mapper.approvalsWithStoppedRuns
 import com.agentflow.mobile.data.mapper.ParallelReviewMapper
 import com.agentflow.mobile.data.mapper.mapProviderDirectory
 import com.agentflow.mobile.domain.approval.ApprovalDispatchLedger
@@ -311,9 +312,7 @@ class DeskSnapshotRepositoryImpl @Inject constructor(
                 httpStatus = httpCode,
             ) to null
         }
-        val cardsById = body.cards.associateBy { it.approvalId }
-        val items = body.approvals.map { dto -> DeskMappers.mapApproval(dto, cardsById[dto.approvalId]) }
-        return ApprovalFeedState.Loaded(items) to body
+        return ApprovalFeedState.Loaded(approvalsWithStoppedRuns(body)) to body
     }
 }
 
@@ -371,6 +370,7 @@ class ApprovalRepositoryImpl @Inject constructor(
                 ),
             )
         }
+        decision.stoppedRun?.let { return cancelStoppedRun(apiService, dispatchLedger, decision, it) }
         val normalizedDigest = decision.payloadSha256.trim().lowercase()
         if (!SHA256_HEX_REGEX.matches(normalizedDigest) || decision.policyEpoch < 1) {
             dispatchLedger.recordBlockedBeforeDispatch(

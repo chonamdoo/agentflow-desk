@@ -36,6 +36,7 @@ import com.agentflow.mobile.core.network.dto.AfOperationRequestDto
 import com.agentflow.mobile.core.network.dto.AfOperationResponseDto
 import com.agentflow.mobile.core.network.dto.AuthStatusDto
 import com.agentflow.mobile.core.network.dto.BotApprovalsResponseDto
+import com.agentflow.mobile.core.network.dto.CancelStoppedRunRequestDto
 import com.agentflow.mobile.core.network.dto.BotGenUiBlocksResponseDto
 import com.agentflow.mobile.core.network.dto.ChatModelsResponseDto
 import com.agentflow.mobile.core.network.dto.BotChatMessagesResponseDto
@@ -136,6 +137,8 @@ open class StubApiService : AgentFlowApiService {
     override suspend fun getBotsStatus(): Response<BotsStatusDto> = Response.success(BotsStatusDto())
     override suspend fun getBotApprovals(): Response<BotApprovalsResponseDto> =
         Response.success(BotApprovalsResponseDto(approvals = emptyList()))
+    override suspend fun cancelStoppedRun(request: CancelStoppedRunRequestDto): Response<TicketDispatchResponseDto> =
+        unused()
     override suspend fun issueBotTicket(request: IssueBotTicketRequestDto): Response<IssueBotTicketResponseDto> =
         Response.success(IssueBotTicketResponseDto(ticket = null))
     override suspend fun dispatchBotTicket(request: SignedTicketDispatchRequestDto): Response<TicketDispatchResponseDto> =
