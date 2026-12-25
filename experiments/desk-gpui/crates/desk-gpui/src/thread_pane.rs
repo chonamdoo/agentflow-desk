@@ -2,6 +2,8 @@
 pub mod chat_send;
 #[path = "dictation.rs"]
 mod dictation;
+#[path = "login_again.rs"]
+pub(crate) mod login_again;
 #[path = "send_recovery.rs"]
 mod send_recovery;
 #[path = "slash_commands.rs"]
@@ -2015,6 +2017,8 @@ pub struct ThreadPane {
     on_dismiss_recovery: Option<Arc<dyn Fn(String) + Send + Sync>>,
     pub on_refresh_models: Option<Arc<dyn Fn(String) + Send + Sync>>,
     pub on_connect_provider: Option<Arc<dyn Fn(String) + Send + Sync>>,
+    pub on_sign_in_again: Option<Arc<dyn Fn(String) + Send + Sync>>,
+    login_again: login_again::LoginAgain,
     pub on_open_image_preview: Option<OpenImagePreviewHandler>,
     pub on_open_loopback_url: Option<OpenLoopbackUrlHandler>,
     pub workspace_root: Option<PathBuf>,
@@ -2221,6 +2225,8 @@ impl ThreadPane {
             on_dismiss_recovery: None,
             on_refresh_models: None,
             on_connect_provider: None,
+            on_sign_in_again: None,
+            login_again: Default::default(),
             on_open_image_preview: None,
             on_open_loopback_url: None,
             workspace_root: None,
@@ -3186,6 +3192,7 @@ impl ThreadPane {
         self.displayed_session_id = None;
         self.items.clear();
         self.list_state.reset(0);
+        self.login_again.clear_sessions();
         self.reset_working_tracking();
     }
 
@@ -5379,6 +5386,9 @@ impl ThreadPane {
     }
 
     fn dispatch_send(&mut self, intent: Arc<SendIntent>, cx: &mut Context<Self>) {
+        if let Some(session_id) = self.session_id.clone() {
+            self.login_again.expired(&session_id);
+        }
         let now = Instant::now();
         self.error_message = None;
         self.working_started_at = Some(now);
@@ -7895,8 +7905,16 @@ impl Render for ThreadPane {
         } else {
             (None, root.child(body))
         };
-        if let Some(working_card) = self.build_working_card_data(Instant::now()) {
-            let callbacks = Self::build_working_card_callbacks(cx.entity().clone());
+        if let Some(mut working_card) = self.build_working_card_data(Instant::now()) {
+            let mut callbacks = Self::build_working_card_callbacks(cx.entity().clone());
+            let login = self.login_again_view(&working_card);
+            if let Some(view) = &login {
+                working_card.note = None;
+                if view.signed_in {
+                    callbacks.on_retry = None;
+                }
+            }
+            let login = login.map(|view| self.render_login_again(view, palette, cx));
             root = root.child(
                 div()
                     .w_full()
@@ -7909,7 +7927,8 @@ impl Render for ThreadPane {
                         &callbacks,
                         palette,
                         false,
-                    ))),
+                    )))
+                    .children(login.map(centered_reading_row)),
             );
         }
         if let Some(detail) = selected_detail {

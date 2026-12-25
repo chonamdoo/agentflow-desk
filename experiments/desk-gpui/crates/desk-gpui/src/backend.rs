@@ -1046,6 +1046,7 @@ pub enum BackendMsg {
     },
     OpenSetupView,
     OpenProviderConnect(String),
+    OpenSessionLogin(String),
     SetupUiAction(crate::setup_view::SetupAction),
     CopyProviderLoginCommand(String),
     OpenProviderLoginCommandInTerminal(AccountLoginCommandResponse),
