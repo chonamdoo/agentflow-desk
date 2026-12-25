@@ -11,6 +11,7 @@ import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { useClient } from "@/lib/api";
 import { ApiRequestError } from "@/lib/api/http";
+import { formatCompactionThresholdError } from "@/lib/compact-session";
 import { t } from "@/lib/i18n";
 import { snapshotKey, useSnapshotData } from "@/lib/queries";
 import { cn } from "@/lib/utils";
@@ -31,6 +32,10 @@ export function useFeatureStatus(opts: { enabled?: boolean } = {}) {
 }
 
 function formatSettingsSaveError(e: unknown): string {
+  const compactionError = formatCompactionThresholdError(e);
+  if (compactionError !== null) {
+    return compactionError;
+  }
   if (
     e instanceof ApiRequestError &&
     e.code === "capability_unavailable" &&
