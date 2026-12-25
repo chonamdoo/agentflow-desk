@@ -207,6 +207,8 @@ pub(super) const ROWS: &[Row] = &[
         capability: Capability::SessionsResults,
         routes: &[],
         state: disabled,
+    },
+    Row {
         capability: Capability::SessionsHumanChecks,
         routes: &[route(Verb::Post, "/api/sessions/*/human-checks")],
         state: human_checks_state,
