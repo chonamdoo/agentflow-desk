@@ -25094,6 +25094,9 @@ pub fn run() -> Result<()> {
     if let Some(code) = gallery::dispatch(&std::env::args().skip(1).collect::<Vec<_>>()) {
         std::process::exit(code);
     }
+    if let Some(home) = server_host::leftover::watched_home(std::env::args_os()) {
+        return server_host::leftover::watch(&home);
+    }
     let app_started_at = Instant::now();
     let mut args = Args::parse();
     args.validate_mode()?;
@@ -25277,12 +25280,14 @@ pub fn run() -> Result<()> {
             cx.on_window_closed(move |cx| {
                 if cx.windows().is_empty() {
                     bench_close.lock().expect("bench").flush();
-                    backend_close.shutdown_managed_server();
+                    backend_close.leave_managed_server_running();
                     backend_close.shutdown();
                     cx.quit();
                 }
             })
             .detach();
+            #[cfg(all(unix, feature = "test-support"))]
+            scenarios::keep_work_on_close_real_server_journey::follow_commands(cx);
 
             let bounds = Bounds::centered(
                 None,

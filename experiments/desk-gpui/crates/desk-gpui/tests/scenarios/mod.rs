@@ -61,6 +61,9 @@ pub mod limit_switch_real_server_journey;
 #[path = "../last_conversation_real_server_journey.rs"]
 pub mod last_conversation_real_server_journey;
 #[cfg(unix)]
+#[path = "../keep_work_on_close_real_server_journey.rs"]
+pub mod keep_work_on_close_real_server_journey;
+#[cfg(unix)]
 #[path = "../mac_app_update_real_server_journey.rs"]
 pub mod mac_app_update_real_server_journey;
 #[path = "../media_preview_layout.rs"]

@@ -2,7 +2,7 @@
 mod chat_transport;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, bail};
@@ -72,6 +72,7 @@ use crate::features::workflows::af_workflow_modal::AfWorkflowSave;
 use crate::inbox_pane::InboxItemView;
 use crate::new_session_modal::{NewSessionSubmit, StarterIssueRevalidationRequest};
 use crate::remote_attach::{ManagedSshTunnel, RemoteAttachOptions, connect_remote_desk};
+use crate::server_host::leftover::keep_or_replace;
 use crate::server_host::{
     ManagedDeskServer, ServerLaunchOptions, UnknownDatabaseRefused, ensure_local_desk_running,
 };
@@ -2647,6 +2648,15 @@ impl BackendController {
         }
     }
 
+    pub(crate) fn leave_managed_server_running(&self) {
+        self.stop_managed_server_supervisor();
+        if let Ok(mut slot) = self.managed_server_slot.lock()
+            && let Some(server) = slot.take()
+        {
+            server.leave_running();
+        }
+    }
+
     pub fn current_base_url(&self) -> Option<String> {
         let guard = self.client_slot.lock().expect("client slot");
         let client = guard.as_ref()?;
@@ -2982,12 +2992,14 @@ impl BackendController {
                     return;
                 }
             };
+            let mut found_pid = None;
             let resolved = if let (Some(url), Some(token)) = (&args.url, &explicit_token) {
                 explicit_local_connection(url, token).await
             } else {
                 let launch_opts = launch_options_from_args(&args);
                 match ensure_local_desk_running(&launch_opts).await {
                     Ok((discovered, managed_server)) => {
+                        found_pid = Some(discovered.server_pid);
                         build_from_discovered(&args, explicit_token, discovered, managed_server)
                     }
                     Err(err) => Err(err),
@@ -3006,14 +3018,17 @@ impl BackendController {
                         auto_discovered,
                         managed_server,
                         remote_tunnel: _,
-                        connection_mode,
+                        mut connection_mode,
                         initial_host_mode,
                     } = *conn;
-                    let has_managed = managed_server.is_some();
-                    let prev_managed = {
-                        let mut guard = managed_slot.lock().expect("managed server slot");
-                        std::mem::replace(&mut *guard, managed_server)
+                    let (has_managed, prev_managed) = {
+                        let mut guard = managed_slot.lock().unwrap_or_else(PoisonError::into_inner);
+                        let replaced = keep_or_replace(&mut guard, managed_server, found_pid);
+                        (guard.is_some(), replaced)
                     };
+                    if let ConnectionMode::Local { is_standalone, .. } = &mut connection_mode {
+                        *is_standalone = has_managed;
+                    }
                     if let Some(mut old) = prev_managed {
                         let _ = tokio::task::spawn_blocking(move || old.shutdown()).await;
                     }
