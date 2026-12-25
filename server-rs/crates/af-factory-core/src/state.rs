@@ -1,7 +1,7 @@
 use af_review_gate::manifest::DiffIntegrity;
 use serde::{Deserialize, Serialize};
 
-use crate::regression::PostMergeRecord;
+use crate::regression::{PostMergeRecord, WatchResult};
 
 pub type Timestamp = i64;
 
@@ -402,6 +402,12 @@ impl ItemState {
             },
             _ => None,
         }
+    }
+
+    pub fn has_failed_after_merge(&self) -> bool {
+        self.post_merge
+            .as_ref()
+            .is_some_and(|record| record.outcome.result == WatchResult::Failed)
     }
 
     pub fn is_auto_merge_eligible(&self) -> bool {

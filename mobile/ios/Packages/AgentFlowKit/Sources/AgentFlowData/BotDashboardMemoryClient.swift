@@ -128,7 +128,8 @@ public final class LiveBotDashboardMemoryClient: BotDashboardMemoryClientProtoco
 
     public func updateDecisions(
         botId: String,
-        items: [BotDashboardDecisionItem]
+        items: [BotDashboardDecisionItem],
+        expectedVersion: String?
     ) async throws -> [BotDashboardDecisionItem] {
         struct DecisionInput: Encodable, Sendable {
             let itemId: String
@@ -138,6 +139,7 @@ public final class LiveBotDashboardMemoryClient: BotDashboardMemoryClientProtoco
             let evidenceLinks: [BotDashboardEvidenceLink]
         }
         struct RequestBody: Encodable, Sendable {
+            let expectedDecisionsVersion: String?
             let decisionItems: [DecisionInput]
         }
         struct ResponseBody: Decodable, Sendable {
@@ -145,6 +147,7 @@ public final class LiveBotDashboardMemoryClient: BotDashboardMemoryClientProtoco
         }
         let encodedBot = try segment(botId, field: "botId")
         let body = RequestBody(
+            expectedDecisionsVersion: expectedVersion,
             decisionItems: items.map {
                 DecisionInput(
                     itemId: $0.itemId,

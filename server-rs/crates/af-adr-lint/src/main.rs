@@ -9,7 +9,10 @@ use af_adr_lint::dead_write::{
     render_dead_write_baseline, scan_dead_writes,
 };
 use af_adr_lint::diff::DiffSource;
-use af_adr_lint::rules::{collect_doc_ref_findings, render_doc_ref_pending, tracked_files};
+use af_adr_lint::rules::{
+    collect_doc_ref_findings, render_doc_ref_pending, render_provider_names_pending,
+    scan_provider_names, tracked_files,
+};
 use af_adr_lint::token_baseline::{Snapshot, count_tree, nonzero_counts, render_baseline};
 use af_adr_lint::{LintConfig, run_lint};
 
@@ -17,6 +20,7 @@ enum CliAction {
     Help,
     PrintDesignTokenBaseline(PathBuf),
     PrintDocRefPending(PathBuf),
+    PrintProviderNamePending(PathBuf),
     PrintDeadWriteBaseline(PathBuf),
     CheckDeadWritesStandalone {
         repo_root: PathBuf,
@@ -61,6 +65,18 @@ fn main() -> ExitCode {
                 Ok(tracked) => {
                     let findings = collect_doc_ref_findings(&repo_root, &tracked);
                     print!("{}", render_doc_ref_pending(&findings));
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("af-adr-lint: {err}");
+                    ExitCode::from(2)
+                }
+            };
+        }
+        CliAction::PrintProviderNamePending(repo_root) => {
+            return match scan_provider_names(&repo_root) {
+                Ok(uses) => {
+                    print!("{}", render_provider_names_pending(&uses));
                     ExitCode::SUCCESS
                 }
                 Err(err) => {
@@ -142,6 +158,7 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
     let mut repo_guards_base: Option<String> = None;
     let mut print_design_token_baseline = false;
     let mut print_doc_ref_pending = false;
+    let mut print_provider_name_pending = false;
     let mut print_dead_write_baseline = false;
     let mut allow_legacy_ts = env::var("ADR_ALLOW_LEGACY_TS").as_deref() == Ok("1");
     let mut check_pending_zero = false;
@@ -194,6 +211,9 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
             "--print-doc-ref-pending" => {
                 print_doc_ref_pending = true;
             }
+            "--print-provider-name-pending" => {
+                print_provider_name_pending = true;
+            }
             "--print-dead-write-baseline" => {
                 print_dead_write_baseline = true;
             }
@@ -240,6 +260,7 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
         && !check_dead_writes
         && !print_design_token_baseline
         && !print_doc_ref_pending
+        && !print_provider_name_pending
         && !print_dead_write_baseline
     {
         return Err("missing mode flag".to_string());
@@ -261,6 +282,20 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
 
     if dead_write_base.is_some() && (!check_dead_writes || other_modes) {
         return Err("--dead-write-base requires standalone --check-dead-writes".to_string());
+    }
+
+    if print_provider_name_pending {
+        if other_modes
+            || print_design_token_baseline
+            || print_doc_ref_pending
+            || print_dead_write_baseline
+            || check_dead_writes
+        {
+            return Err(
+                "--print-provider-name-pending cannot be combined with other modes".to_string(),
+            );
+        }
+        return Ok(CliAction::PrintProviderNamePending(resolved_root));
     }
 
     if print_doc_ref_pending {
@@ -339,5 +374,5 @@ fn take_value(args: &[String], index: &mut usize, flag: &str) -> Result<String, 
 }
 
 fn usage() -> &'static str {
-    "Usage: af-adr-lint [--staged | --base <git-ref> | --diff <range> | --diff-file <path>] [--repo-root <dir>] [--check-manifests] [--check-design-tokens] [--check-repo-guards] [--repo-guards-base <git-ref>] [--check-pending-zero] [--check-vertical-slice] [--check-dead-writes] [--dead-write-mode count|ratchet] [--dead-write-format text|json] [--dead-write-baseline <path>] [--allow-legacy-ts]\n       af-adr-lint --check-dead-writes [--dead-write-base <git-ref>] [--dead-write-mode count|ratchet] [--dead-write-format text|json] [--dead-write-baseline <path>] [--repo-root <dir>]\n       af-adr-lint --print-design-token-baseline [--repo-root <dir>]\n       af-adr-lint --print-doc-ref-pending [--repo-root <dir>]\n       af-adr-lint --print-dead-write-baseline [--repo-root <dir>]"
+    "Usage: af-adr-lint [--staged | --base <git-ref> | --diff <range> | --diff-file <path>] [--repo-root <dir>] [--check-manifests] [--check-design-tokens] [--check-repo-guards] [--repo-guards-base <git-ref>] [--check-pending-zero] [--check-vertical-slice] [--check-dead-writes] [--dead-write-mode count|ratchet] [--dead-write-format text|json] [--dead-write-baseline <path>] [--allow-legacy-ts]\n       af-adr-lint --check-dead-writes [--dead-write-base <git-ref>] [--dead-write-mode count|ratchet] [--dead-write-format text|json] [--dead-write-baseline <path>] [--repo-root <dir>]\n       af-adr-lint --print-design-token-baseline [--repo-root <dir>]\n       af-adr-lint --print-doc-ref-pending [--repo-root <dir>]\n       af-adr-lint --print-provider-name-pending [--repo-root <dir>]\n       af-adr-lint --print-dead-write-baseline [--repo-root <dir>]"
 }
