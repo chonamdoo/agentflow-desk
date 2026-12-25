@@ -593,7 +593,7 @@ final class HomeProjectStartPhaseATests: XCTestCase {
         state = reducer.reduce(state: state, intent: .updateComposer("세션 1 전송")).state
         state = reducer.reduce(state: state, intent: .updateAttachments([att1])).state
         let send1 = reducer.reduce(state: state, intent: .sendMessage)
-        guard case .postMessage(_, _, let token1, _, _)? = send1.effects.first else {
+        guard case .postMessage(_, _, let token1, _, _, _)? = send1.effects.first else {
             return XCTFail("Expected postMessage effect for s-1")
         }
 
@@ -621,7 +621,7 @@ final class HomeProjectStartPhaseATests: XCTestCase {
         state = reducer.reduce(state: state, intent: .updateComposer("첫 요청")).state
         state = reducer.reduce(state: state, intent: .updateAttachments([att1])).state
         let send2 = reducer.reduce(state: state, intent: .sendMessage)
-        guard case .postMessage(_, _, let token2, _, _)? = send2.effects.first else {
+        guard case .postMessage(_, _, let token2, _, _, _)? = send2.effects.first else {
             return XCTFail("Expected second postMessage effect for s-1")
         }
         state = reducer.reduce(state: send2.state, intent: .updateComposer("후속 메모")).state
@@ -645,7 +645,7 @@ final class HomeProjectStartPhaseATests: XCTestCase {
         XCTAssertEqual(state.attachments, [att2])
 
         let send3 = reducer.reduce(state: state, intent: .sendMessage)
-        guard case .postMessage(_, _, let token3, _, _)? = send3.effects.first else {
+        guard case .postMessage(_, _, let token3, _, _, _)? = send3.effects.first else {
             return XCTFail("Expected third postMessage effect for s-1")
         }
         state = reducer.reduce(
@@ -665,7 +665,7 @@ final class HomeProjectStartPhaseATests: XCTestCase {
             intent: .open(sessionId: "s-1", projectName: "Alpha", cachedSession: nil)
         ).state
         let send4 = reducer.reduce(state: state, intent: .sendMessage)
-        guard case .postMessage(_, _, let token4, _, _)? = send4.effects.first else {
+        guard case .postMessage(_, _, let token4, _, _, _)? = send4.effects.first else {
             return XCTFail("Expected fourth postMessage effect for s-1")
         }
         state = reducer.reduce(
