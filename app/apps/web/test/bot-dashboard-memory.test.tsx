@@ -271,9 +271,7 @@ describe("BotDashboardPanel and dashboard API", () => {
           title: "Reply in Korean",
           reason: "Local applicants",
           status: "open",
-          evidenceLinks: [
-            { kind: "bot_page", targetId: "pg-1", label: "Guide", verified: false },
-          ],
+          evidenceLinks: [{ kind: "bot_page", targetId: "pg-1", label: "Guide", verified: false }],
         },
       ],
     });

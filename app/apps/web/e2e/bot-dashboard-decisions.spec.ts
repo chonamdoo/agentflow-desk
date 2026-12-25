@@ -138,7 +138,9 @@ test("confirming a decision keeps concurrent items and evidence links and blocks
     const section = page.getByTestId("bot-dashboard-decisions-section");
     await expect(section.getByTestId("bot-dashboard-decision-status-deadline")).toHaveText("확정");
     await expect(section.getByTestId("bot-dashboard-decision-status-skipped")).toHaveText("닫음");
-    await expect(section.getByTestId("bot-dashboard-decision-confirm-phone")).toHaveText("확정하기");
+    await expect(section.getByTestId("bot-dashboard-decision-confirm-phone")).toHaveText(
+      "확정하기",
+    );
 
     const added = {
       itemId: "followup",
