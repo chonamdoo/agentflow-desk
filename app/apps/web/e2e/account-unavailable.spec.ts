@@ -74,7 +74,11 @@ async function chat(page: Page, provider: string) {
   };
 }
 
-for (const provider of ["claude", "codex", "agy"]) {
+for (const { provider, botBindingHarness } of [
+  { provider: "claude", botBindingHarness: "claude-code" },
+  { provider: "codex", botBindingHarness: "codex" },
+  { provider: "agy", botBindingHarness: null },
+]) {
   test(`${provider}: a waiting message whose account was turned off asks for another account`, async ({
     page,
   }) => {
@@ -94,6 +98,38 @@ for (const provider of ["claude", "codex", "agy"]) {
       await page.getByRole("button", { name: PICK }).click();
       await page.getByLabel("프로바이더 계정 선택").selectOption(run.other);
       await expect.poll(async () => (await run.detail()).session.accountId).toBe(run.other);
+      await expect(page.getByRole("alert")).toHaveCount(0);
+      await expect(page.getByRole("button", { name: PICK })).toHaveCount(0);
+      await page.keyboard.press("Escape");
+
+      if (botBindingHarness) {
+        const { bot } = await run.api("POST", "/bots", {
+          displayName: "Off Bot",
+          slug: "offbot",
+          role: "engineer",
+          writeMode: "workspace_write",
+        });
+        await run.api("PUT", "/bots/provider-bindings/bot-off", {
+          harness: botBindingHarness,
+          model: "default",
+          authMode: "host_cli_login",
+          accountId: run.used,
+        });
+        await run.api("PUT", `/bots/${bot.botId}/binding`, {
+          bindingId: "bot-off",
+          expectedBindingGeneration: 1,
+        });
+        await run.api("POST", `${run.path}/messages`, { text: "@offbot 확인해 줘" });
+        await expect.poll(async () => (await run.detail()).turns).toHaveLength(3);
+        await expect
+          .poll(async () => (await run.detail()).turns.at(-1)?.error?.code)
+          .toBe("account_unavailable");
+        await expect(
+          page.getByText(`선택한 계정(${run.used})이 비활성화되었거나 보관되었습니다.`).first(),
+        ).toBeVisible();
+        await expect(page.getByRole("alert")).toHaveCount(0);
+        await expect(page.getByRole("button", { name: PICK })).toHaveCount(0);
+      }
     } finally {
       run.release();
       await run.server.stop();

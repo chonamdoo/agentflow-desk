@@ -165,11 +165,15 @@ export function buildTimeline(state: TranscriptState, threadId: string): Timelin
         ...(timestamp ? { timestamp } : {}),
       });
     } else if (item.kind === "error" && OWN_CARD_ERRORS.has(item.error.code ?? "")) {
+      const latest =
+        state.rootThreadId === threadId && state.threads[threadId]?.turnIds.at(-1) === turnId;
+      if (item.error.code === "account_unavailable" && !latest) {
+        rows.push({ key: item.id, type: "card", item });
+        continue;
+      }
       if (cardTurn === turnId) continue;
       cardTurn = turnId;
       cardCode = item.error.code;
-      const latest =
-        state.rootThreadId === threadId && state.threads[threadId]?.turnIds.at(-1) === turnId;
       rows.push({ key: item.id, type: "card", item, retryTurnId: latest ? turnId : null });
     } else if (CARD_KINDS.has(item.kind)) rows.push({ key: item.id, type: "card", item });
   }

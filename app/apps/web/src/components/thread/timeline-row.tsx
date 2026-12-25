@@ -1,5 +1,6 @@
 import { CircleSlash, OctagonX } from "lucide-react";
 import { useMemo } from "react";
+import { useChatAccountUnavailableForTurn } from "@/components/composer/account-unavailable";
 import { useTurnCostText } from "@/components/usage/session-cost";
 import { duration } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
@@ -96,6 +97,25 @@ function TurnFooter({
   );
 }
 
+function AccountUnavailableTurnFooter({
+  row,
+  sessionId,
+}: {
+  row: Extract<Row, { type: "turn-end" }>;
+  sessionId: string;
+}) {
+  const showOwnCard = useChatAccountUnavailableForTurn(
+    sessionId,
+    row.latest ? row.turn.id : null,
+  );
+  return (
+    <TurnFooter
+      row={showOwnCard ? row : { ...row, cardErrorCode: undefined }}
+      sessionId={sessionId}
+    />
+  );
+}
+
 /** Render one timeline row; `focusItemId` is the search hit it was opened for, if any. */
 export function TimelineRowView({
   row,
@@ -153,7 +173,11 @@ export function TimelineRowView({
         />
       );
     case "turn-end":
-      return <TurnFooter row={row} sessionId={sessionId} />;
+      return row.cardErrorCode === "account_unavailable" ? (
+        <AccountUnavailableTurnFooter row={row} sessionId={sessionId} />
+      ) : (
+        <TurnFooter row={row} sessionId={sessionId} />
+      );
     case "card": {
       const item = row.item;
       switch (item.kind) {

@@ -20,7 +20,11 @@ import {
 } from "lucide-react";
 import { useRef, useState } from "react";
 import { toast } from "sonner";
-import { AccountUnavailableNotice } from "@/components/composer/account-unavailable";
+import {
+  AccountUnavailableNotice,
+  reportAccountUnavailable,
+  useChatAccountUnavailableForTurn,
+} from "@/components/composer/account-unavailable";
 import { Button } from "@/components/ui/button";
 import { useClient } from "@/lib/api";
 import { effectiveAccountDisplayName, providerAccountsKey } from "@/lib/api/provider-accounts-api";
@@ -35,6 +39,7 @@ import { useProjectArchived, useSession, useSetupStatus, useSnapshotData } from 
 import { cn } from "@/lib/utils";
 import { useConnectionStore } from "@/stores/connection";
 import { useSetupFixStore } from "@/stores/setup-fix";
+import { useUiStore } from "@/stores/ui";
 import { Markdown } from "../markdown";
 import { UsageLimitCard } from "./usage-limit-card";
 
@@ -264,8 +269,13 @@ function AuthenticationCard({ sessionId, item, retryTurnId }: ErrorCardProps) {
       if (isClientDisconnected()) throw createOfflineApiError(lang);
       await client.sendMessage(sessionId, { text, attachments }, "send");
     },
+    onSuccess: () => useUiStore.getState().setAccountBlocked(sessionId, undefined),
     onError: (error) => {
       sending.current = false;
+      if (
+        reportAccountUnavailable(queryClient, sessionId, verifiedSession?.accountId ?? null, error)
+      )
+        return;
       toast.error(t("role.sendError"), { description: error.message });
     },
   });
@@ -407,17 +417,18 @@ function PlainErrorCard({
 function AccountUnavailableCard({
   item,
   sessionId,
+  retryTurnId,
   pending,
   onRetry,
 }: {
   item: ItemOf<"error">;
   sessionId: string;
+  retryTurnId: string;
   pending: boolean;
   onRetry: () => void;
 }) {
-  const session = useSession(sessionId);
-  const archived = useProjectArchived(session?.projectId);
-  if (!session || archived || session.archivedAt) {
+  const unavailable = useChatAccountUnavailableForTurn(sessionId, retryTurnId);
+  if (!unavailable) {
     return <PlainErrorCard item={item} pending={pending} onRetry={onRetry} />;
   }
   return (
@@ -430,6 +441,8 @@ function AccountUnavailableCard({
 /** Inline error with a retry when the provider says it may succeed. */
 export function ErrorCard({ item, sessionId, retryTurnId }: ErrorCardProps) {
   const client = useClient();
+  const queryClient = useQueryClient();
+  const session = useSession(sessionId);
   const { lang, t } = useI18n();
   const retryInFlightRef = useRef(false);
   const retry = useMutation({
@@ -441,7 +454,11 @@ export function ErrorCard({ item, sessionId, retryTurnId }: ErrorCardProps) {
       }
       return client.sendMessage(sessionId, { text: "Please retry the last step." }, "send");
     },
-    onError: (e) => toast.error(t("role.sendError"), { description: e.message }),
+    onSuccess: () => useUiStore.getState().setAccountBlocked(sessionId, undefined),
+    onError: (e) => {
+      if (reportAccountUnavailable(queryClient, sessionId, session?.accountId ?? null, e)) return;
+      toast.error(t("role.sendError"), { description: e.message });
+    },
     onSettled: () => {
       retryInFlightRef.current = false;
     },
@@ -470,6 +487,7 @@ export function ErrorCard({ item, sessionId, retryTurnId }: ErrorCardProps) {
       <AccountUnavailableCard
         item={item}
         sessionId={sessionId}
+        retryTurnId={retryTurnId}
         pending={retry.isPending}
         onRetry={handleRetry}
       />
