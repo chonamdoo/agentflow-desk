@@ -60,7 +60,15 @@ function MirroredFallback({ item }: { item: InboxItem }) {
   );
 }
 
-function MirroredToolApproval({ item, approvalId }: { item: InboxItem; approvalId: string }) {
+function MirroredToolApproval({
+  item,
+  approvalId,
+  onOpenDetail,
+}: {
+  item: InboxItem;
+  approvalId: string;
+  onOpenDetail?: () => void;
+}) {
   const router = useRouter({ warn: false });
   const queryClient = useQueryClient();
   const approvalsQuery = usePendingToolApprovals();
@@ -76,6 +84,7 @@ function MirroredToolApproval({ item, approvalId }: { item: InboxItem; approvalI
         compact
         requireConfirmDialog
         scopeRevision={item.updatedAt}
+        onOpenDetail={onOpenDetail}
         onDecide={(decision) => submitSessionToolApprovalDecision(queryClient, matched, decision)}
         onRevisionDraftReady={(targetSessionId) => {
           void router?.navigate({
@@ -92,7 +101,13 @@ function MirroredToolApproval({ item, approvalId }: { item: InboxItem; approvalI
   return <MirroredFallback item={item} />;
 }
 
-function MirroredTranscriptRequest({ item }: { item: InboxItem }) {
+function MirroredTranscriptRequest({
+  item,
+  onOpenDetail,
+}: {
+  item: InboxItem;
+  onOpenDetail?: () => void;
+}) {
   const router = useRouter({ warn: false });
   const { transcript, focusedTranscript } = useTranscript(item.sessionId ?? undefined, {
     turns: 1,
@@ -117,6 +132,7 @@ function MirroredTranscriptRequest({ item }: { item: InboxItem }) {
         compact
         plan={plan}
         scopeRevision={item.updatedAt}
+        onOpenDetail={onOpenDetail}
         onRevisionDraftReady={(targetSessionId) => {
           void router?.navigate({
             to: "/sessions/$sessionId",
@@ -131,12 +147,12 @@ function MirroredTranscriptRequest({ item }: { item: InboxItem }) {
   return <MirroredFallback item={item} />;
 }
 
-function MirroredRequest({ item }: { item: InboxItem }) {
+function MirroredRequest({ item, onOpenDetail }: { item: InboxItem; onOpenDetail?: () => void }) {
   const approvalId = item.kind === "approval" ? extractToolApprovalId(item.id) : null;
   if (approvalId !== null) {
-    return <MirroredToolApproval item={item} approvalId={approvalId} />;
+    return <MirroredToolApproval item={item} approvalId={approvalId} onOpenDetail={onOpenDetail} />;
   }
-  return <MirroredTranscriptRequest item={item} />;
+  return <MirroredTranscriptRequest item={item} onOpenDetail={onOpenDetail} />;
 }
 
 export function inboxEntryId(itemId: string): string {
@@ -433,7 +449,7 @@ export function InboxEntry({
       {isAfItem && !resolved ? (
         <AfInboxCard item={item} />
       ) : mirrors && !resolved ? (
-        <MirroredRequest item={item} />
+        <MirroredRequest item={item} onOpenDetail={onOpenDetail} />
       ) : item.kind === "triage" ? (
         <TriageCard item={item} />
       ) : factoryInboxKind(item) ? (

@@ -1084,4 +1084,71 @@ describe("BotMemoryPanel and memory API", () => {
       expiresAt: 1900000000000,
     });
   });
+
+  it("omits an expired expiresAt on edit while preserving a future expiresAt", async () => {
+    const now = Date.now();
+    const pastExpiresAt = now - 60_000;
+    const futureExpiresAt = now + 3_600_000;
+    let notes = [
+      makeNote({
+        noteId: "expired-1",
+        rev: 1,
+        title: "Expired note",
+        body: "Old body",
+        status: "expired",
+        expiresAt: pastExpiresAt,
+      }),
+      makeNote({
+        noteId: "active-1",
+        rev: 1,
+        title: "Active expiring note",
+        body: "Keep ttl",
+        status: "active",
+        expiresAt: futureExpiresAt,
+      }),
+    ];
+    const patches: Array<{ path: string; body: Record<string, unknown> }> = [];
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = new URL(String(input), "http://127.0.0.1:4317");
+      const method = init?.method ?? "GET";
+      if (method === "GET" && url.pathname === "/api/bots/bot-1/memory") {
+        return jsonResp({ botId: "bot-1", notes, items: notes });
+      }
+      if (method === "PATCH") {
+        const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        patches.push({ path: url.pathname, body });
+        const noteId = url.pathname.split("/").pop() ?? "";
+        const updated = makeNote({
+          ...notes.find((n) => n.noteId === noteId),
+          rev: 2,
+          title: String(body.title),
+          body: String(body.body),
+          expiresAt: "expiresAt" in body ? body.expiresAt : null,
+        });
+        notes = notes.map((n) => (n.noteId === noteId ? updated : n));
+        return jsonResp({ note: updated, memoryGeneration: patches.length + 1 });
+      }
+      return jsonResp({ error: { code: "not_found" } }, 404);
+    });
+
+    renderWithClient(<BotMemoryPanel botId="bot-1" />, createMockClient());
+    await screen.findByTestId("bot-memory-item-expired-1");
+
+    fireEvent.click(screen.getByTestId("bot-memory-edit-btn-expired-1"));
+    fireEvent.change(screen.getByTestId("bot-memory-edit-body-input"), {
+      target: { value: "Revived body" },
+    });
+    fireEvent.click(screen.getByTestId("bot-memory-save-btn"));
+    await waitFor(() => expect(patches).toHaveLength(1));
+    expect("expiresAt" in (patches[0]?.body ?? {})).toBe(false);
+
+    fireEvent.click(screen.getByTestId("bot-memory-edit-btn-active-1"));
+    fireEvent.change(screen.getByTestId("bot-memory-edit-body-input"), {
+      target: { value: "Updated ttl body" },
+    });
+    fireEvent.click(screen.getByTestId("bot-memory-save-btn"));
+    await waitFor(() => expect(patches).toHaveLength(2));
+    expect(patches[1]?.body.expiresAt).toBe(futureExpiresAt);
+  });
 });

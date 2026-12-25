@@ -128,8 +128,9 @@ export function BotMemoryPanel({
   });
 
   const updateMutation = useMutation({
-    mutationFn: (noteId: string) =>
-      updateBotMemoryNote(botId, noteId, {
+    mutationFn: (noteId: string) => {
+      const keepExpiresAt = editExpiresAt !== null && editExpiresAt > Date.now();
+      return updateBotMemoryNote(botId, noteId, {
         expectedRev: editExpectedRev,
         title: editTitle.trim(),
         body: editBody.trim(),
@@ -137,8 +138,9 @@ export function BotMemoryPanel({
         priority: editPriority,
         scopeRef: editScopeRef,
         sourceRef: editSourceRef,
-        expiresAt: editExpiresAt,
-      }),
+        ...(keepExpiresAt ? { expiresAt: editExpiresAt } : {}),
+      });
+    },
     onSuccess: async () => {
       setEditingNoteId(null);
       setConflictNoteId(null);

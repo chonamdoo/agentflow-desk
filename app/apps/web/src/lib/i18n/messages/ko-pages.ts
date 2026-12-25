@@ -1814,6 +1814,8 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "bots.workflows.delegation.repoLabel": "대상 프로젝트",
   "bots.workflows.delegation.taskPlaceholder": "코딩 작업 요약",
   "bots.workflows.delegation.unsupportedStepBlocked": "미지원 단계가 포함되어 실행할 수 없습니다.",
+  "bots.workflows.skills.unpinnedNote": "고정돼 있지 않아 실행되지 않아요. 눌러서 빼 주세요.",
+  "bots.workflows.skills.unpinnedBadge": "미고정",
   "thread.turn.worked": "{duration} 동안 작업했어요",
   "thread.turn.fileChanged": "파일 {count}개 변경",
   "thread.turn.filesChanged": "파일 {count}개 변경",

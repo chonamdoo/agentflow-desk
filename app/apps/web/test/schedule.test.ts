@@ -3,6 +3,7 @@ import { createElement } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ApiRequestError } from "@/lib/api/http";
 import { createMockClient } from "@/lib/api/mock";
+import { t } from "@/lib/i18n";
 import { fromCron, type ScheduleChoice, schedulePreview, toCron } from "@/lib/schedule";
 import { fetchScheduleCalendar } from "@/lib/schedule-calendar";
 import { SchedulesPage } from "@/routes/schedules";
@@ -175,5 +176,59 @@ describe("SchedulesPage bot routine calendar", () => {
       message: "Failed to load bot schedules (401)",
     });
     expect(useConnectionStore.getState().auth).toBe("unauthorized");
+  });
+
+  it("hides empty state and zero count while one query fails or is still loading", async () => {
+    const client = createMockClient();
+    vi.spyOn(client.automations, "upcoming").mockResolvedValue([]);
+    let resolveCalendar: (res: Response) => void = () => undefined;
+    let mode: "error" | "pending" = "error";
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: RequestInfo | URL) => {
+        if (String(input).includes("/api/schedules/calendar")) {
+          if (mode === "error") {
+            return Promise.resolve(
+              new Response(JSON.stringify({ error: { message: "calendar down" } }), {
+                status: 503,
+                headers: { "content-type": "application/json" },
+              }),
+            );
+          }
+          return new Promise<Response>((resolve) => {
+            resolveCalendar = resolve;
+          });
+        }
+        return Promise.resolve(new Response("{}", { status: 404 }));
+      }),
+    );
+
+    const errView = renderWithClient(createElement(SchedulesPage), client, { withRouter: true });
+    expect(await screen.findByTestId("schedules-bot-error")).toBeTruthy();
+    expect(screen.getByText(t("schedules.loadFailed"))).toBeTruthy();
+    expect(screen.queryByText(t("schedules.emptyTitle"))).toBeNull();
+    expect(screen.queryByText(t("schedules.upcomingCount", { count: 0 }))).toBeNull();
+    errView.unmount();
+
+    mode = "pending";
+    renderWithClient(createElement(SchedulesPage), client, { withRouter: true });
+    expect(await screen.findByTestId("schedules-partial-loading")).toBeTruthy();
+    expect(screen.queryByText(t("schedules.emptyTitle"))).toBeNull();
+    expect(screen.queryByText(t("schedules.upcomingCount", { count: 0 }))).toBeNull();
+    resolveCalendar(
+      new Response(
+        JSON.stringify({
+          timezone: "UTC",
+          startMs: Date.now() - 86_400_000,
+          endMs: Date.now() + 7 * 86_400_000,
+          routines: [],
+          occurrences: [],
+          upcoming: [],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      ),
+    );
+    expect(await screen.findByText(t("schedules.emptyTitle"))).toBeTruthy();
+    expect(screen.getByText(t("schedules.upcomingCount", { count: 0 }))).toBeTruthy();
   });
 });

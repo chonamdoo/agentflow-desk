@@ -1,6 +1,7 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { type BotRosterItem, BotWorkspace } from "@/components/bots/bot-workspace";
+import { WorkflowBuilder } from "@/components/bots/workflow-builder";
 import { Composer } from "@/components/composer/composer";
 import type { CodeDenClient } from "@/lib/api/client";
 import { createMockClient } from "@/lib/api/mock";
@@ -444,5 +445,99 @@ describe("composer skill & command menu", () => {
 
     await waitFor(() => expect(createdBodies).toHaveLength(1));
     expect(createdBodies[0]?.skillIds).toEqual(["release-gate", "digest-morning"]);
+  });
+
+  it("shows and removes stale unpinned saved skillIds without auto-mapping and even when no pinned skills exist", async () => {
+    const legacyDef = {
+      workflowId: "wf-legacy",
+      botId: "bot-legacy",
+      name: "Legacy workflow",
+      description: "",
+      enabled: false,
+      version: 1,
+      trigger: { type: "manual" },
+      skillIds: ["Release Gate"],
+      definition: {
+        steps: [
+          {
+            kind: "check",
+            stepName: "check_1",
+            predicate: { stateKey: "ready", op: "equals", expected: true },
+            outputKey: "check_1",
+          },
+        ],
+      },
+      createdAt: "2026-12-10T00:00:00Z",
+      updatedAt: "2026-12-10T00:00:00Z",
+    };
+    const patches: Array<Record<string, unknown>> = [];
+    const client = createMockClient();
+    const origSnapshot = client.getSnapshot.bind(client);
+    vi.spyOn(client, "getSnapshot").mockImplementation(async () => {
+      const snap = await origSnapshot();
+      return {
+        ...snap,
+        capabilities: {
+          schema: 1,
+          items: {
+            ...(snap.capabilities?.items ?? {}),
+            "bots.workflow_triggers_skills": { state: "available" },
+          },
+        },
+      };
+    });
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = new URL(String(input), "http://localhost");
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (url.pathname === "/api/bots/bot-legacy/workflows" && method === "GET") {
+        return new Response(JSON.stringify({ workflows: [legacyDef] }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (url.pathname === "/api/bots/bot-legacy/workflows/wf-legacy" && method === "PATCH") {
+        const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        patches.push(body);
+        return new Response(
+          JSON.stringify({ workflow: { ...legacyDef, skillIds: body.skillIds ?? [] } }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.pathname === "/api/bots/workflows" && method === "GET") {
+        return new Response(JSON.stringify({ workflows: [] }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response("{}", { status: 404 });
+    });
+
+    const first = renderWithClient(
+      <WorkflowBuilder
+        botId="bot-legacy"
+        availableSkills={[{ skillId: "release-gate", name: "Release Gate" }]}
+      />,
+      client,
+    );
+    const card = await screen.findByTestId("workflow-card-wf-legacy");
+    fireEvent.click(within(card).getByRole("button", { name: "편집" }));
+    const skillsSection = await screen.findByTestId("workflow-skills-section");
+    expect(within(skillsSection).getByTestId("workflow-unpinned-skills-note")).toBeTruthy();
+    const staleBtn = within(skillsSection).getByTestId("workflow-unpinned-skill-Release Gate");
+    fireEvent.click(staleBtn);
+    expect(within(skillsSection).queryByTestId("workflow-unpinned-skill-Release Gate")).toBeNull();
+    fireEvent.click(within(skillsSection).getByRole("button", { name: "Release Gate" }));
+    fireEvent.click(screen.getByTestId("workflow-save-btn"));
+    await waitFor(() => expect(patches).toHaveLength(1));
+    expect(patches[0]?.skillIds).toEqual(["release-gate"]);
+    first.unmount();
+
+    renderWithClient(<WorkflowBuilder botId="bot-legacy" availableSkills={[]} />, client);
+    const cardEmpty = await screen.findByTestId("workflow-card-wf-legacy");
+    fireEvent.click(within(cardEmpty).getByRole("button", { name: "편집" }));
+    const emptySection = await screen.findByTestId("workflow-skills-section");
+    const orphanBtn = within(emptySection).getByTestId("workflow-unpinned-skill-Release Gate");
+    fireEvent.click(orphanBtn);
+    expect(screen.queryByTestId("workflow-skills-section")).toBeNull();
   });
 });

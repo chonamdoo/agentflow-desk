@@ -36,11 +36,14 @@ export function SchedulesPage() {
   const botOccurrences = calendarQuery.data?.occurrences ?? [];
   const botUpcoming = calendarQuery.data?.upcoming ?? [];
   const allLoading = upcomingQuery.isLoading && calendarQuery.isLoading;
+  const anyLoading = upcomingQuery.isLoading || calendarQuery.isLoading;
+  const anyError = upcomingQuery.isError || calendarQuery.isError;
   const bothFailed = upcomingQuery.isError && calendarQuery.isError;
+  const bothSucceeded = upcomingQuery.isSuccess && calendarQuery.isSuccess;
   const totalUpcomingCount = upcoming.length + botUpcoming.length;
-  const headerMeta = bothFailed
+  const headerMeta = anyError
     ? t("schedules.loadFailed")
-    : allLoading
+    : anyLoading
       ? t("schedules.loading")
       : t("schedules.upcomingCount", { count: totalUpcomingCount });
   const nextRunFormatter = new Intl.DateTimeFormat(lang, {
@@ -130,19 +133,31 @@ export function SchedulesPage() {
                 {t("schedules.loading")}
               </p>
             ) : !bothFailed ? (
-              <ScheduleCalendar
-                runs={upcoming}
-                botOccurrences={botOccurrences}
-                botUpcoming={botUpcoming}
-                projects={projectById}
-              >
-                <EmptyState
-                  icon={<Calendar className="size-5" />}
-                  title={t("schedules.emptyTitle")}
+              <>
+                {anyLoading ? (
+                  <p
+                    data-testid="schedules-partial-loading"
+                    className="text-[length:var(--t-2xs)] text-muted-foreground"
+                  >
+                    {t("schedules.loading")}
+                  </p>
+                ) : null}
+                <ScheduleCalendar
+                  runs={upcoming}
+                  botOccurrences={botOccurrences}
+                  botUpcoming={botUpcoming}
+                  projects={projectById}
                 >
-                  {t("schedules.emptyBody")}
-                </EmptyState>
-              </ScheduleCalendar>
+                  {bothSucceeded ? (
+                    <EmptyState
+                      icon={<Calendar className="size-5" />}
+                      title={t("schedules.emptyTitle")}
+                    >
+                      {t("schedules.emptyBody")}
+                    </EmptyState>
+                  ) : null}
+                </ScheduleCalendar>
+              </>
             ) : null}
           </section>
 

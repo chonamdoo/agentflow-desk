@@ -1831,6 +1831,8 @@ export const enPages = {
   "bots.workflows.delegation.taskPlaceholder": "Coding task summary",
   "bots.workflows.delegation.unsupportedStepBlocked":
     "Cannot run because this workflow includes an unsupported step.",
+  "bots.workflows.skills.unpinnedNote": "Not pinned, so these will not run. Click to remove.",
+  "bots.workflows.skills.unpinnedBadge": "unpinned",
   "thread.turn.worked": "Worked for {duration}",
   "thread.turn.fileChanged": "{count} file changed",
   "thread.turn.filesChanged": "{count} files changed",
