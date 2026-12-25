@@ -168,7 +168,7 @@ fn detects_and_resolves_kotlin_android_compose_workspace_for_coding_and_review()
     );
     assert!(review_ids.contains(&"code-review"), "{review_ids:?}");
     assert!(
-        review_ids.contains(&"solid-architecture-review"),
+        !review_ids.contains(&"solid-architecture-review"),
         "{review_ids:?}"
     );
 }
@@ -205,7 +205,7 @@ fn detects_and_resolves_rust_workspace_for_coding_and_review() {
         "{coding_ids:?}"
     );
     assert!(coding_ids.contains(&"codebase-design"), "{coding_ids:?}");
-    assert!(coding_ids.contains(&"tdd"), "{coding_ids:?}");
+    assert!(!coding_ids.contains(&"tdd"), "{coding_ids:?}");
 
     let review = resolve_auto_skills(
         &ws.root,
@@ -221,7 +221,7 @@ fn detects_and_resolves_rust_workspace_for_coding_and_review() {
     );
     assert!(review_ids.contains(&"code-review"), "{review_ids:?}");
     assert!(
-        review_ids.contains(&"solid-architecture-review"),
+        !review_ids.contains(&"solid-architecture-review"),
         "{review_ids:?}"
     );
     assert!(review_ids.contains(&"security-audit"), "{review_ids:?}");
@@ -1859,4 +1859,74 @@ fn class_b_off_skips_the_low_value_test_check() {
     let report = verify_pkg(&pkg);
     assert_eq!(low_value_check(&report).status, CheckStatus::Disabled);
     assert_eq!(report.verdict, VerifyVerdict::AdvisoryOnly);
+}
+
+#[test]
+fn tdd_and_solid_architecture_review_require_explicit_opt_in() {
+    let ws = TempWorkspace::new("unhook-tdd-solid");
+    ws.write(
+        "Cargo.toml",
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+    );
+    ws.write(
+        "src/lib.rs",
+        "pub fn add(a: i32, b: i32) -> i32 { a + b }\n",
+    );
+
+    for query in ["테스트 줄여줘", "테스트 정리해줘", "Rust 함수 구현해줘"] {
+        let resolved = resolve_auto_skills(
+            &ws.root,
+            AutoSkillTaskKind::Coding,
+            Some(query),
+            DEFAULT_MAX_AUTO_SKILLS,
+        )
+        .expect("resolve coding query");
+        let ids: Vec<&str> = resolved.skills.iter().map(|s| s.id.as_str()).collect();
+        assert!(
+            !ids.contains(&"tdd"),
+            "query={query:?} must not auto-select tdd: {ids:?}"
+        );
+    }
+
+    for query in [None, Some("코드 리뷰해줘"), Some("review this PR")] {
+        let resolved = resolve_auto_skills(
+            &ws.root,
+            AutoSkillTaskKind::CodeReview,
+            query,
+            DEFAULT_MAX_AUTO_SKILLS,
+        )
+        .expect("resolve review query");
+        let ids: Vec<&str> = resolved.skills.iter().map(|s| s.id.as_str()).collect();
+        assert!(
+            !ids.contains(&"solid-architecture-review"),
+            "query={query:?} must not auto-select solid-architecture-review: {ids:?}"
+        );
+    }
+
+    let explicit_tdd = resolve_auto_skills(
+        &ws.root,
+        AutoSkillTaskKind::Coding,
+        Some("tdd"),
+        DEFAULT_MAX_AUTO_SKILLS,
+    )
+    .expect("resolve explicit tdd");
+    let tdd_ids: Vec<&str> = explicit_tdd.skills.iter().map(|s| s.id.as_str()).collect();
+    assert!(tdd_ids.contains(&"tdd"), "{tdd_ids:?}");
+
+    let explicit_solid = resolve_auto_skills(
+        &ws.root,
+        AutoSkillTaskKind::CodeReview,
+        Some("SOLID architecture review"),
+        DEFAULT_MAX_AUTO_SKILLS,
+    )
+    .expect("resolve explicit solid architecture review");
+    let solid_ids: Vec<&str> = explicit_solid
+        .skills
+        .iter()
+        .map(|s| s.id.as_str())
+        .collect();
+    assert!(
+        solid_ids.contains(&"solid-architecture-review"),
+        "{solid_ids:?}"
+    );
 }

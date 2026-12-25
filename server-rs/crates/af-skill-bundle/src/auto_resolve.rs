@@ -278,14 +278,7 @@ const AFFINITIES: &[SkillAffinity] = &[
         niche: false,
         skip_slug_segment_matching: false,
         query_primary: false,
-        keywords: &[
-            "coding",
-            "implement",
-            "refactor",
-            "discipline",
-            "rust",
-            "tdd",
-        ],
+        keywords: &["coding", "implement", "refactor", "discipline", "rust"],
     },
     SkillAffinity {
         id: "comment-authoring-discipline",
@@ -316,12 +309,12 @@ const AFFINITIES: &[SkillAffinity] = &[
         stacks: &[],
         primary_for: &[],
         coding_core: false,
-        review_core: true,
+        review_core: false,
         review_boost: true,
-        niche: false,
-        skip_slug_segment_matching: false,
+        niche: true,
+        skip_slug_segment_matching: true,
         query_primary: false,
-        keywords: &["solid", "review", "architecture", "srp", "dip", "ocp"],
+        keywords: &["solid", "architecture", "srp", "dip", "ocp"],
     },
     SkillAffinity {
         id: "clean-architecture-core",
@@ -357,11 +350,11 @@ const AFFINITIES: &[SkillAffinity] = &[
     SkillAffinity {
         id: "tdd",
         stacks: &[WorkspaceStack::Rust],
-        primary_for: &[WorkspaceStack::Rust],
+        primary_for: &[],
         coding_core: false,
         review_core: false,
         review_boost: false,
-        niche: false,
+        niche: true,
         skip_slug_segment_matching: false,
         query_primary: false,
         keywords: &["tdd", "test", "testing", "unit", "regression"],
@@ -1952,7 +1945,6 @@ fn tokenize_query(query: &str) -> Vec<String> {
     for (needle, mapped) in [
         ("리뷰", "review"),
         ("보안", "security"),
-        ("테스트", "tdd"),
         ("버그", "debug"),
         ("오류", "error"),
         ("에러", "error"),
@@ -2141,9 +2133,6 @@ fn score_candidate(
                     reasons.push("core:coding".to_string());
                 } else if aff.id == "clean-architecture-core" && !stacks.is_empty() {
                     score = score.saturating_add(30);
-                    reasons.push("task:coding".to_string());
-                } else if aff.id == "tdd" && !stacks.is_empty() {
-                    score = score.saturating_add(25);
                     reasons.push("task:coding".to_string());
                 }
                 if aff.id == "android-code-review" && query_tokens.is_empty() {
