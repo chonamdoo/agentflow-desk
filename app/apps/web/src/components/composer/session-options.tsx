@@ -79,6 +79,9 @@ export function SessionOptions({
   const providerInfo = providers.find((p) => p.id === session.provider);
   const liveAutonomy = providerInfo?.capabilities.liveAutonomy ?? false;
   const setHandoff = useUiStore((s) => s.setHandoff);
+  const pickerRequest = useUiStore((s) =>
+    s.accountPickerRequest?.sessionId === session.id ? s.accountPickerRequest.n : 0,
+  );
   const handoffBlocked = useHandoffBlocked(session);
   const role = session.role;
   const autonomy = shownAutonomy(session);
@@ -101,8 +104,10 @@ export function SessionOptions({
           .getQueryData<Snapshot>(snapshotKey)
           ?.sessions.find((x) => x.id === session.id) ??
         queryClient.getQueryData<Session>(sessionRecordKey(session.id));
-      if (current?.accountId === id) toast.success("이 세션의 계정을 변경했습니다.");
-      else toast.warning("다른 변경이 있습니다. 전송 전에 현재 계정을 확인해 주세요.");
+      if (current?.accountId === id) {
+        useUiStore.getState().setAccountBlocked(session.id, undefined);
+        toast.success("이 세션의 계정을 변경했습니다.");
+      } else toast.warning("다른 변경이 있습니다. 전송 전에 현재 계정을 확인해 주세요.");
     },
     onError: (e) => {
       toast.error("전송 전에 세션 계정을 다시 확인해 주세요.", { description: e.message });
@@ -220,6 +225,7 @@ export function SessionOptions({
           },
         }}
         shortcut
+        openRequest={pickerRequest}
         onChange={(next) => {
           const patch: UpdateSessionRequest = {};
           if (next.model !== session.model) patch.model = next.model;

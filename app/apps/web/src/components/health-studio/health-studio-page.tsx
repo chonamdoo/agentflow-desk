@@ -143,7 +143,8 @@ export function HealthStudioPage({ initialTab = "health" }: HealthStudioPageProp
               submitting: submittingPlan,
               decidingPlanId,
               onCreatePlan: (input) => handleCreatePlan(input),
-              onDecidePlan: (planId, decision, reason) => handleDecidePlan(planId, decision, reason),
+              onDecidePlan: (planId, decision, reason) =>
+                handleDecidePlan(planId, decision, reason),
             }
           : null
       }

@@ -5,7 +5,7 @@ import {
   type Session,
   type UserInputInit,
 } from "@codeden/contracts";
-import { useIsMutating, useMutation } from "@tanstack/react-query";
+import { useIsMutating, useMutation, useQueryClient } from "@tanstack/react-query";
 import { Archive, FolderTree, GitBranch, ListPlus, Shield, Square, Zap } from "lucide-react";
 import { type KeyboardEvent, type ReactNode, useCallback, useId, useRef, useState } from "react";
 import { toast } from "sonner";
@@ -36,6 +36,12 @@ import {
 } from "@/stores/composer-draft-storage";
 import { draftsLocked, useConnectionStore } from "@/stores/connection";
 import { useLayoutStore } from "@/stores/layout";
+import { useUiStore } from "@/stores/ui";
+import {
+  AccountUnavailableNotice,
+  reportAccountUnavailable,
+  useAccountBlocked,
+} from "./account-unavailable";
 import {
   ComposerBox,
   canSendDraft,
@@ -171,6 +177,7 @@ export function Composer({
       onKeyDown={onKeyDown}
       onCaret={setCaret}
       onOpenSuggestions={suggestions.reopen}
+      onPrefetchSuggestions={suggestions.prefetch}
       textareaRef={ref}
       focusOnMount={focusOnMount}
       newConversation={newConversation}
@@ -346,6 +353,7 @@ export function SessionComposer({
   deferClearOnIntercept?: boolean;
 }) {
   const client = useClient();
+  const queryClient = useQueryClient();
   const { lang, t } = useI18n();
   const providers = useSnapshotData((s) => s.runner.providers, []);
   const projects = useSnapshotData((s) => s.projects, []);
@@ -357,6 +365,8 @@ export function SessionComposer({
   const updatingOptions = useIsMutating({ mutationKey: ["session-options", session.id] }) > 0;
   const recovery = useAccountRecovery(session.id);
   const accountLocked = switchingAccount || recovery.data === true;
+  const setAccountBlocked = useUiStore((s) => s.setAccountBlocked);
+  const accountGone = useAccountBlocked(session);
   const homeMentions = useComposerStore(
     (s) => session.role === "orchestrator" && !getDraft(s, session.id).recipient,
   );
@@ -444,16 +454,21 @@ export function SessionComposer({
       },
     ) => {
       if (epoch !== getComposerDraftAuthEpoch()) return;
+      setAccountBlocked(targetSessionId, undefined);
       if (deferClear) {
         clearSubmittedDraft(targetSessionId, submittedDraft, epoch);
       }
       if (sendMode === "steer") toast(t("composer.sentToRunningTurn"));
       delivered?.(targetProjectId);
     },
-    onError: (e, { epoch, deferClear }, restore) => {
+    onError: (e, { epoch, deferClear, sessionId: targetSessionId, targetSession }, restore) => {
       if (epoch !== getComposerDraftAuthEpoch()) return;
       if (!deferClear) restore?.(e);
       onSendErrorRef.current?.(e);
+      if (
+        reportAccountUnavailable(queryClient, targetSessionId, targetSession.accountId ?? null, e)
+      )
+        return;
       toast.error(t("role.sendError"), { description: e.message });
     },
     onSettled: (_d, _e, { sessionId: targetSessionId }) => {
@@ -768,6 +783,11 @@ export function SessionComposer({
                   계정 다시 확인
                 </Button>
               </div>
+            </>
+          ) : accountGone ? (
+            <>
+              {pinnedBanner}
+              <AccountUnavailableNotice sessionId={session.id} />
             </>
           ) : (
             pinnedBanner

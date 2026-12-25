@@ -1,6 +1,7 @@
 import { type AssistantGenuiBlock, isActiveSession } from "@codeden/contracts";
-import { useMutation } from "@tanstack/react-query";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useRef, useState } from "react";
+import { reportAccountUnavailable } from "@/components/composer/account-unavailable";
 import { CoreChoiceSurface, hasChoiceOptions } from "@/components/ui/core-choice-surface";
 import {
   type GenUiBlock,
@@ -15,6 +16,7 @@ import { useClient } from "@/lib/api";
 import { useProjectArchived, useSession } from "@/lib/queries";
 import { useComposerStore } from "@/stores/composer";
 import { useConnectionStore } from "@/stores/connection";
+import { useUiStore } from "@/stores/ui";
 
 export interface RenderedDecisionEntry {
   readonly entry: AssistantGenuiBlock;
@@ -84,6 +86,7 @@ export function SessionDecisionSurfaces({
   current: boolean;
 }) {
   const client = useClient();
+  const queryClient = useQueryClient();
   const session = useSession(sessionId);
   const projectArchived = useProjectArchived(session?.projectId);
   const disconnected = useConnectionStore((s) => s.disconnected);
@@ -95,8 +98,15 @@ export function SessionDecisionSurfaces({
     mutationFn: ({ text }: { blockId: string; text: string }) =>
       client.sendMessage(sessionId, { text }, "send"),
     onMutate: () => setFailedBlock(null),
-    onSuccess: (_data, { blockId }) => setSubmitted((prev) => new Set(prev).add(blockId)),
-    onError: (_error, { blockId }) => setFailedBlock(blockId),
+    onSuccess: (_data, { blockId }) => {
+      useUiStore.getState().setAccountBlocked(sessionId, undefined);
+      setSubmitted((prev) => new Set(prev).add(blockId));
+    },
+    onError: (error, { blockId }) => {
+      if (reportAccountUnavailable(queryClient, sessionId, session?.accountId ?? null, error))
+        return;
+      setFailedBlock(blockId);
+    },
     onSettled: () => {
       inFlight.current = false;
     },

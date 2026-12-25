@@ -1,9 +1,11 @@
-import { useQuery } from "@tanstack/react-query";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { type SetStateAction, useMemo, useState } from "react";
 import { z } from "zod";
 import { serverOrigin, useClient } from "@/lib/api";
+import { createFetcher } from "@/lib/api/http";
 import { useI18n } from "@/lib/i18n";
 import { useComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
+import { draftsLocked, useConnectionStore } from "@/stores/connection";
 import {
   type SideChatSlashCommand,
   withSideChatCommands,
@@ -11,6 +13,43 @@ import {
 } from "./side-chat-command";
 import { orderSuggestions, type Suggestion } from "./suggestion-menu";
 import { detectTrigger, rankCommands, type Trigger } from "./trigger";
+
+const BOTS_STALE_TIME_MS = 60_000;
+const MENTIONS_STALE_TIME_MS = 30_000;
+const COMMANDS_STALE_TIME_MS = 60_000;
+const MENTION_DEBOUNCE_MS = 120;
+
+function suggestionKey(item: Suggestion): string {
+  return `${item.icon}:${item.id}`;
+}
+
+function resolveActiveIndex(
+  items: readonly Suggestion[],
+  selection: { resetKey: string; index: number; key: string | null },
+  resetKey: string,
+): number {
+  if (items.length === 0 || selection.resetKey !== resetKey) return 0;
+  if (selection.key !== null) {
+    const match = items.findIndex((item) => suggestionKey(item) === selection.key);
+    if (match !== -1) return match;
+  }
+  return Math.max(0, Math.min(selection.index, items.length - 1));
+}
+
+function waitWithSignal(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.reject(new DOMException("Aborted", "AbortError"));
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = () => {
+      window.clearTimeout(timer);
+      reject(new DOMException("Aborted", "AbortError"));
+    };
+    const timer = window.setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
 
 /**
  * Where `@` and `/` suggestions come from: a session (its worktree, its provider's commands),
@@ -38,10 +77,10 @@ export type SuggestionSource =
 /** Suggestions for the active `@` or `/` trigger at the caret. */
 export function useSuggestions(source: SuggestionSource, text: string, caret: number) {
   const client = useClient();
+  const queryClient = useQueryClient();
   const { lang, t } = useI18n();
   const trigger: Trigger | null = useMemo(() => detectTrigger(text, caret), [text, caret]);
   const [dismissedAt, setDismissedAt] = useState<number | null>(null);
-  const [active, setActive] = useState(0);
   const sourceKey =
     source.kind === "session"
       ? [source.sessionId]
@@ -56,70 +95,136 @@ export function useSuggestions(source: SuggestionSource, text: string, caret: nu
         : ["role", source.role, source.projectId];
 
   const epoch = useComposerDraftAuthEpoch();
+  const auth = useConnectionStore((s) => s.auth);
+  const accountScope = useConnectionStore(
+    (s) => s.draftScope?.accountScope ?? s.accountScope ?? null,
+  );
+  const unauthorized = auth === "unauthorized";
+  const authScope = `${epoch}\0${accountScope ?? ""}`;
+
   const home = source.kind === "role" && source.role === "orchestrator" && !source.projectId;
   const allowBots = home || (source.kind === "session" && source.homeMentions === true);
+  const mentionsSupported = source.kind !== "role" || Boolean(source.projectId);
+  const commandsSupported =
+    source.kind === "session"
+      ? true
+      : source.kind === "project"
+        ? Boolean(source.provider)
+        : Boolean(source.projectId || client.listGlobalSlashCommands);
+
+  const mentionQuery = trigger?.kind === "mention" ? trigger.query : null;
+  const botsQueryKey = ["composer-bots", authScope] as const;
+  const commandsQueryKey = ["commands", ...sourceKey, authScope] as const;
+
+  const fetchCommands = (signal?: AbortSignal) => {
+    if (source.kind === "session") return client.listSlashCommands(source.sessionId, signal);
+    if (source.kind === "project") {
+      return source.provider
+        ? client.listProjectSlashCommands(source.projectId, source.provider, signal)
+        : Promise.resolve([]);
+    }
+    if (source.projectId) {
+      return client.listProjectSlashCommands(source.projectId, source.provider ?? "claude", signal);
+    }
+    return client.listGlobalSlashCommands
+      ? client.listGlobalSlashCommands(source.provider ?? undefined, signal)
+      : Promise.resolve([]);
+  };
+
   const bots = useQuery({
-    queryKey: ["composer-bots", epoch],
-    enabled: allowBots && trigger?.kind === "mention",
-    queryFn: async ({ signal }) => {
-      const response = await fetch(`${serverOrigin}/api/bots`, { credentials: "include", signal });
-      if (!response.ok) throw new Error("Bot list unavailable");
-      return roster.parse(await response.json()).bots;
-    },
+    queryKey: botsQueryKey,
+    enabled: !unauthorized && allowBots && trigger?.kind === "mention",
+    queryFn: ({ signal }) => fetchBotsRoster(signal),
+    staleTime: BOTS_STALE_TIME_MS,
     retry: false,
-    gcTime: 0,
   });
   const mentions = useQuery({
-    queryKey: ["mentions", ...mentionSourceKey, trigger?.kind === "mention" ? trigger.query : null],
-    queryFn: () => {
-      const query = trigger?.query ?? "";
-      if (source.kind === "session") return client.searchMentions(source.sessionId, query);
-      if (source.kind === "project") return client.searchProjectMentions(source.projectId, query);
+    queryKey: ["mentions", ...mentionSourceKey, mentionQuery, authScope],
+    queryFn: async ({ signal }) => {
+      const query = mentionQuery ?? "";
+      if (query.length > 0) {
+        await waitWithSignal(MENTION_DEBOUNCE_MS, signal);
+      }
+      if (source.kind === "session") return client.searchMentions(source.sessionId, query, signal);
+      if (source.kind === "project") {
+        return client.searchProjectMentions(source.projectId, query, signal);
+      }
       return source.projectId
-        ? client.searchProjectMentions(source.projectId, query)
+        ? client.searchProjectMentions(source.projectId, query, signal)
         : Promise.resolve([]);
     },
-    enabled: trigger?.kind === "mention" && (source.kind !== "role" || Boolean(source.projectId)),
-    staleTime: 30_000,
+    enabled: !unauthorized && mentionsSupported && mentionQuery !== null,
+    staleTime: MENTIONS_STALE_TIME_MS,
+    placeholderData: (previousData, previousQuery) => {
+      if (!previousData || !previousQuery || mentionQuery === null) return undefined;
+      const prevKey = previousQuery.queryKey;
+      if (
+        prevKey.length !== mentionSourceKey.length + 3 ||
+        prevKey[0] !== "mentions" ||
+        prevKey[prevKey.length - 1] !== authScope
+      ) {
+        return undefined;
+      }
+      for (let i = 0; i < mentionSourceKey.length; i += 1) {
+        if (prevKey[i + 1] !== mentionSourceKey[i]) return undefined;
+      }
+      return previousData;
+    },
   });
   const commands = useQuery({
-    queryKey: ["commands", ...sourceKey],
-    queryFn: () => {
-      if (source.kind === "session") return client.listSlashCommands(source.sessionId);
-      if (source.kind === "project") {
-        return source.provider
-          ? client.listProjectSlashCommands(source.projectId, source.provider)
-          : Promise.resolve([]);
-      }
-      if (source.projectId) {
-        return client.listProjectSlashCommands(source.projectId, source.provider ?? "claude");
-      }
-      return client.listGlobalSlashCommands
-        ? client.listGlobalSlashCommands(source.provider ?? undefined)
-        : Promise.resolve([]);
-    },
-    enabled: trigger?.kind === "command",
-    staleTime: 60_000,
+    queryKey: commandsQueryKey,
+    queryFn: ({ signal }) => fetchCommands(signal),
+    enabled: !unauthorized && trigger?.kind === "command" && commandsSupported,
+    staleTime: COMMANDS_STALE_TIME_MS,
   });
 
+  const prefetch = () => {
+    const conn = useConnectionStore.getState();
+    if (draftsLocked(conn) || conn.viewOnly || conn.hostMode !== "normal") return;
+    if (allowBots) {
+      void queryClient.prefetchQuery({
+        queryKey: botsQueryKey,
+        queryFn: ({ signal }) => fetchBotsRoster(signal),
+        staleTime: BOTS_STALE_TIME_MS,
+        retry: false,
+      });
+    }
+    if (commandsSupported) {
+      void queryClient.prefetchQuery({
+        queryKey: commandsQueryKey,
+        queryFn: ({ signal }) => fetchCommands(signal),
+        staleTime: COMMANDS_STALE_TIME_MS,
+      });
+    }
+  };
+
+  const sourceKind = source.kind;
+  const sideChatDisabledReason =
+    source.kind === "project" ? undefined : source.sideChatDisabledReason;
+  const canSplit = source.kind === "project" ? false : source.canSplit === true;
+
   const items: Suggestion[] = useMemo(() => {
-    if (!trigger) return [];
+    if (!trigger || unauthorized) return [];
     if (trigger.kind === "mention") {
-      const files: Suggestion[] = (mentions.data ?? []).map((m) => ({
+      const queryLower = trigger.query.toLowerCase();
+      const rawFiles = mentions.data ?? [];
+      const filteredFiles = mentions.isPlaceholderData
+        ? rawFiles.filter((m) => m.path.toLowerCase().includes(queryLower))
+        : rawFiles;
+      const files: Suggestion[] = filteredFiles.map((m) => ({
         id: m.path,
         label: m.path,
         icon: m.kind,
         insert: `@${m.path}`,
       }));
       if (!allowBots) return files;
-      if (bots.isFetching || (!home && mentions.isFetching)) return [];
       return [...botSuggestions(bots.isError ? [] : (bots.data ?? []), trigger.query), ...files];
     }
     const rawCommands: SideChatSlashCommand[] =
-      source.kind === "session" || source.kind === "role"
+      sourceKind === "session" || sourceKind === "role"
         ? withSideChatCommands(
-            source.canSplit ? withSplitCommand(commands.data ?? [], t) : (commands.data ?? []),
-            source.sideChatDisabledReason,
+            canSplit ? withSplitCommand(commands.data ?? [], t) : (commands.data ?? []),
+            sideChatDisabledReason,
             lang,
           )
         : (commands.data ?? []);
@@ -147,39 +252,53 @@ export function useSuggestions(source: SuggestionSource, text: string, caret: nu
     return orderSuggestions([...commandItems, ...skillItems]);
   }, [
     trigger,
+    unauthorized,
     allowBots,
-    home,
-    bots.isFetching,
     bots.isError,
     bots.data,
-    mentions.isFetching,
     mentions.data,
+    mentions.isPlaceholderData,
     commands.data,
-    source,
+    sourceKind,
+    sideChatDisabledReason,
+    canSplit,
     lang,
     t,
   ]);
 
   const activeSourceKey = trigger?.kind === "mention" ? mentionSourceKey : sourceKey;
-  const resetKey = `${trigger ? `${trigger.kind}:${trigger.query}` : ""}\0${activeSourceKey.join("\0")}`;
-  const prevResetKeyRef = useRef(resetKey);
-  useEffect(() => {
-    if (prevResetKeyRef.current !== resetKey) {
-      prevResetKeyRef.current = resetKey;
-      setActive(0);
-    }
-  }, [resetKey]);
-
-  useEffect(() => {
-    setActive((prev) => (items.length > 0 ? Math.min(prev, items.length - 1) : 0));
-  }, [items.length]);
-
-  const safeActive = items.length > 0 ? Math.min(active, items.length - 1) : 0;
   const open = Boolean(trigger) && dismissedAt !== trigger?.start;
+  const triggerKey = trigger && open ? `${trigger.kind}:${trigger.start}:${trigger.query}` : "";
+  const resetKey = `${triggerKey}\0${activeSourceKey.join("\0")}\0${authScope}`;
+  const [selection, setSelection] = useState<{
+    resetKey: string;
+    index: number;
+    key: string | null;
+  }>({ resetKey, index: 0, key: null });
+  if (selection.resetKey !== resetKey) setSelection({ resetKey, index: 0, key: null });
+
+  const safeActive = resolveActiveIndex(items, selection, resetKey);
+  const setActive = (next: SetStateAction<number>) => {
+    setSelection((prev) => {
+      const current = resolveActiveIndex(items, prev, resetKey);
+      const resolved = typeof next === "function" ? next(current) : next;
+      const clamped = items.length > 0 ? Math.max(0, Math.min(resolved, items.length - 1)) : 0;
+      const target = items[clamped];
+      return {
+        resetKey,
+        index: clamped,
+        key: target ? suggestionKey(target) : null,
+      };
+    });
+  };
+
   const loading =
-    trigger?.kind === "mention"
-      ? (allowBots && bots.isFetching) || (!home && mentions.isFetching)
-      : commands.isFetching;
+    !unauthorized &&
+    (trigger?.kind === "mention"
+      ? (allowBots && bots.isPending) ||
+        (mentionsSupported &&
+          (mentions.isPending || (mentions.isPlaceholderData && items.length === 0)))
+      : commandsSupported && commands.isPending);
   return {
     trigger,
     items,
@@ -188,6 +307,7 @@ export function useSuggestions(source: SuggestionSource, text: string, caret: nu
     loading: Boolean(trigger) && loading,
     active: safeActive,
     setActive,
+    prefetch,
     dismiss: () => setDismissedAt(trigger?.start ?? null),
     reopen: () => setDismissedAt(null),
     title:
@@ -213,6 +333,12 @@ const roster = z.object({
     }),
   ),
 });
+
+const botsHttp = createFetcher(serverOrigin);
+
+async function fetchBotsRoster(signal?: AbortSignal): Promise<z.infer<typeof roster>["bots"]> {
+  return botsHttp.get("/bots", (v) => roster.parse(v).bots, signal ? { signal } : {});
+}
 
 export function botSuggestions(rows: z.infer<typeof roster>["bots"], query: string): Suggestion[] {
   const term = query.toLowerCase();

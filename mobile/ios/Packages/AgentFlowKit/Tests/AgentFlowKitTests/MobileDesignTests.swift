@@ -450,7 +450,7 @@ final class MobileDesignTests: XCTestCase {
             push: ServerPushStatus(apns: false, fcm: false)
         )
         state = reducer.reduce(state: state, intent: .devicesLoaded(directory)).state
-        XCTAssertEqual(state.devices.first?.scopeLabel, "승인·검토 (mobile:standard)")
+        XCTAssertEqual(state.devices.first?.scopeLabel, "승인·검토")
         XCTAssertEqual(state.serverPush, ServerPushStatus(apns: false, fcm: false))
         state = reducer.reduce(state: state, intent: .pushRegistration(.registered)).state
         XCTAssertEqual(state.pushRegistration, .registered)

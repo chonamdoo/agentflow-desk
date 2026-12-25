@@ -395,7 +395,7 @@ export function ProjectSourcePicker({
                 }
               >
                 <Copy className="size-3" aria-hidden="true" />
-                {lang === "ko" ? "복사" : "Copy"}
+                {t("setup.copy")}
               </Button>
             </div>
           ) : null}

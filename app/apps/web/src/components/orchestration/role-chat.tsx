@@ -586,6 +586,7 @@ export function StartComposer({
         onKeyDown={onKeyDown}
         onCaret={setCaret}
         onOpenSuggestions={suggestions.reopen}
+        onPrefetchSuggestions={suggestions.prefetch}
         textareaRef={ref}
         pinnedBanner={pinnedBanner}
         newConversation
