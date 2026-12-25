@@ -4560,6 +4560,18 @@ pub(crate) fn list_qa_requests_for_room_on_conn(
     Ok(out)
 }
 
+pub(crate) fn count_qa_requests_for_room_on_conn(
+    conn: &Connection,
+    room_id: &str,
+) -> Result<usize, DbError> {
+    let count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM qa_requests WHERE room_id = ?1",
+        [room_id],
+        |r| r.get(0),
+    )?;
+    Ok(usize::try_from(count.max(0)).unwrap_or(usize::MAX))
+}
+
 pub(crate) fn get_qa_attempt_on_conn(
     conn: &Connection,
     request_id: &str,
