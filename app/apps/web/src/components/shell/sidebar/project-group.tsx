@@ -8,7 +8,15 @@ import {
 import type { DraggableAttributes, DraggableSyntheticListeners } from "@dnd-kit/core";
 import { useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate } from "@tanstack/react-router";
-import { ChevronDown, ChevronRight, Folder, GripVertical, Plus, Trash2 } from "lucide-react";
+import {
+  Archive,
+  ChevronDown,
+  ChevronRight,
+  Folder,
+  GripVertical,
+  Plus,
+  Trash2,
+} from "lucide-react";
 import { type CSSProperties, useCallback, useRef, useState } from "react";
 import { toast } from "sonner";
 import { resolveAuthoritativeCardState } from "@/components/af/af-run-truth";
@@ -24,9 +32,9 @@ import {
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
-import { ApiRequestError, useClient } from "@/lib/api";
+import { useClient } from "@/lib/api";
 import { statusTone } from "@/lib/format";
-import { t, useI18n } from "@/lib/i18n";
+import { useI18n } from "@/lib/i18n";
 import { snapshotKey, useSnapshotData } from "@/lib/queries";
 import { useSessionActions } from "@/lib/session-actions";
 import { withArchivedSession } from "@/lib/snapshot-reducer";
@@ -39,8 +47,13 @@ import { ProjectAutomations } from "./project-automations";
 import { type GroupPosition, useProjectMenu } from "./project-menu";
 import { RowMenu, RowMenuButton, useRowMenu } from "./row-menu";
 import { sessionMenuEntries } from "./session-menu";
+import {
+  countWaiting,
+  useOpenConflicts,
+  usePendingToolApprovals,
+  withToolApprovals,
+} from "./sidebar-bots";
 
-const NON_ACTIONABLE_INBOX_KINDS = new Set(["message", "automation_result"]);
 const COMPACT_PROJECT_LIMIT = 4;
 
 type SidebarTaskTone = "running" | "needs" | "done" | "failed" | "idle";
@@ -51,7 +64,6 @@ export type SidebarTaskItem =
       id: string;
       sessionId: string;
       projectId: string;
-      role: Session["role"];
       title: string;
       tooltip: string;
       tone: SidebarTaskTone;
@@ -147,7 +159,6 @@ function buildChildTasks(
       id: session.id,
       sessionId: session.id,
       projectId,
-      role: session.role,
       title,
       tooltip: session.progress?.text ?? title,
       tone: linked?.tone ?? sessionTaskTone(session.status),
@@ -178,30 +189,22 @@ function buildChildTasks(
   return items.sort((a, b) => a.priority - b.priority || b.updatedAtMs - a.updatedAtMs);
 }
 
-function errorCodeOf(error: unknown): string | undefined {
-  if (error instanceof ApiRequestError) return error.code;
-  if (typeof error === "object" && error !== null && "code" in error) {
-    const code = (error as { code?: unknown }).code;
-    return typeof code === "string" ? code : undefined;
-  }
-  return undefined;
-}
-
 function SessionTaskMenuRow({
   session,
   task,
   rowClassName,
   active,
   settled,
-  onRequestDelete,
+  onRequestArchive,
 }: {
   session: Session;
   task: Extract<SidebarTaskItem, { kind: "session" }>;
   rowClassName: string;
   active: boolean;
   settled: boolean;
-  onRequestDelete: () => void;
+  onRequestArchive: () => void;
 }) {
+  const { t } = useI18n();
   const actions = useSessionActions(session);
   const menu = useRowMenu();
   const [renaming, setRenaming] = useState(false);
@@ -285,16 +288,16 @@ function SessionTaskMenuRow({
           <button
             type="button"
             data-testid={`sidebar-project-task-delete-${task.sessionId}`}
-            aria-label={`${task.title} 삭제`}
-            title="대화 삭제"
+            aria-label={t("sidebar.archiveChatNamed", { title: task.title })}
+            title={t("sidebar.archiveChat")}
             onClick={(e) => {
               e.preventDefault();
               e.stopPropagation();
-              onRequestDelete();
+              onRequestArchive();
             }}
-            className="flex size-5 shrink-0 items-center justify-center rounded-sm text-muted-foreground opacity-0 transition-opacity group-hover/task:opacity-100 hover:bg-destructive/15 hover:text-destructive focus-visible:opacity-100 focus-visible:ring-2 focus-visible:ring-sidebar-ring focus-visible:outline-none pointer-coarse:size-11 pointer-coarse:opacity-100 touch:size-11 touch:opacity-100"
+            className="flex size-5 shrink-0 items-center justify-center rounded-sm text-muted-foreground opacity-0 transition-opacity group-hover/task:opacity-100 hover:bg-[var(--s3,var(--accent))] hover:text-foreground focus-visible:opacity-100 focus-visible:ring-2 focus-visible:ring-sidebar-ring focus-visible:outline-none pointer-coarse:size-11 pointer-coarse:opacity-100 touch:size-11 touch:opacity-100"
           >
-            <Trash2 className="size-3" />
+            <Archive className="size-3" />
           </button>
         </>
       )}
@@ -309,12 +312,13 @@ function SessionTaskMenuRow({
 }
 
 export function ChildTaskRow({ task }: { task: SidebarTaskItem }) {
+  const { t } = useI18n();
   const client = useClient();
   const queryClient = useQueryClient();
   const navigate = useNavigate();
   const active = useIsActive(task.href, true);
   const [confirming, setConfirming] = useState(false);
-  const [deleting, setDeleting] = useState(false);
+  const [busy, setBusy] = useState(false);
   const snapshotSessions = useSnapshotData((s) => s.sessions, []);
   const settled = task.tone === "done" || task.tone === "idle";
   const rowClassName = cn(
@@ -324,39 +328,12 @@ export function ChildTaskRow({ task }: { task: SidebarTaskItem }) {
   );
 
   if (task.kind === "session") {
-    const { sessionId, projectId, role } = task;
+    const { sessionId, projectId } = task;
     const resolvedSession = task.session ?? snapshotSessions.find((item) => item.id === sessionId);
-    async function handleDelete() {
-      if (deleting) return;
-      setDeleting(true);
+    async function handleArchive() {
+      if (busy) return;
+      setBusy(true);
       try {
-        if (role === "pm") {
-          const fresh = await client.orchestration.startFresh("pm", projectId, sessionId);
-          const archivedId = fresh.archivedSessionId ?? sessionId;
-          const archivedAt = new Date().toISOString();
-          queryClient.setQueryData<Snapshot>(snapshotKey, (s) => {
-            if (!s) return s;
-            const archivedSnap = withArchivedSession(s, archivedId, { archivedAt });
-            const sessions = archivedSnap.sessions.some((item) => item.id === fresh.session.id)
-              ? archivedSnap.sessions
-              : [...archivedSnap.sessions, fresh.session];
-            return {
-              ...archivedSnap,
-              sessions,
-              roleSessions: {
-                orchestrator: archivedSnap.roleSessions?.orchestrator ?? null,
-                pms: { ...(archivedSnap.roleSessions?.pms ?? {}), [projectId]: fresh.session.id },
-              },
-            };
-          });
-          void queryClient.invalidateQueries({ queryKey: snapshotKey });
-          setConfirming(false);
-          toast.success("새 대화가 시작되었습니다");
-          if (active) {
-            void navigate({ to: "/projects/$projectId", params: { projectId } });
-          }
-          return;
-        }
         const archived = await client.archiveSession(sessionId, { force: false });
         const archivedAt = archived?.session?.archivedAt ?? new Date().toISOString();
         queryClient.setQueryData<Snapshot>(snapshotKey, (s) =>
@@ -370,41 +347,41 @@ export function ChildTaskRow({ task }: { task: SidebarTaskItem }) {
         );
         void queryClient.invalidateQueries({ queryKey: snapshotKey });
         setConfirming(false);
-        if (
-          archived?.worktree?.status === "skipped_external" ||
-          (archived?.worktree?.status === "kept_changes" && !archived.worktree.unpushed)
-        ) {
-          toast.success("대화가 삭제되었습니다", {
-            description: describeWorktreePreservationReason(
-              archived.worktree.status,
-              archived.worktree.reason,
-              t,
-            ),
-          });
-        } else {
-          toast.success("대화가 삭제되었습니다");
+        const { worktree } = archived;
+        const kept =
+          worktree.status === "skipped_external" || worktree.status === "kept_changes"
+            ? describeWorktreePreservationReason(worktree.status, worktree.reason, t)
+            : undefined;
+        const detail = worktree.message?.trim();
+        let description = kept;
+        if (kept && detail && !worktree.reason) description = detail;
+        const unnamed =
+          worktree.reason === "unsafe_worktree" || worktree.reason === "unapproved_repository";
+        if (kept && detail && unnamed) {
+          description = `${kept} ${detail}`;
         }
+        toast.success(t("sidebar.archiveChatDone"), {
+          description,
+          action: {
+            label: t("sidebar.openArchive"),
+            onClick: () =>
+              void navigate({
+                to: "/projects/$projectId",
+                params: { projectId },
+                search: { tab: "work", archived: true },
+              }),
+          },
+        });
         if (active) {
           void navigate({ to: "/projects/$projectId", params: { projectId } });
         }
       } catch (error) {
-        const code = errorCodeOf(error);
-        if (code === "turn_running") {
-          toast.error("대화를 새로 시작할 수 없습니다", {
-            description: "현재 대화가 진행 중입니다. 완료되거나 중지된 후 다시 시도하세요.",
-          });
-        } else if (code === "request_open") {
-          toast.error("대화를 새로 시작할 수 없습니다", {
-            description: "대기 중인 질문이나 승인 요청에 먼저 응답하세요.",
-          });
-        } else {
-          toast.error("대화를 삭제하지 못했습니다", {
-            description: error instanceof Error ? error.message : String(error),
-          });
-        }
+        toast.error(t("sidebar.archiveChatFailed"), {
+          description: error instanceof Error ? error.message : String(error),
+        });
         setConfirming(false);
       } finally {
-        setDeleting(false);
+        setBusy(false);
       }
     }
 
@@ -418,7 +395,7 @@ export function ChildTaskRow({ task }: { task: SidebarTaskItem }) {
             rowClassName={rowClassName}
             active={active}
             settled={settled}
-            onRequestDelete={() => setConfirming(true)}
+            onRequestArchive={() => setConfirming(true)}
           />
         ) : (
           <div className={cn(rowClassName, "group/task gap-1 pr-1")}>
@@ -440,56 +417,46 @@ export function ChildTaskRow({ task }: { task: SidebarTaskItem }) {
             <button
               type="button"
               data-testid={`sidebar-project-task-delete-${task.sessionId}`}
-              aria-label={`${task.title} 삭제`}
-              title="대화 삭제"
+              aria-label={t("sidebar.archiveChatNamed", { title: task.title })}
+              title={t("sidebar.archiveChat")}
               onClick={(e) => {
                 e.preventDefault();
                 e.stopPropagation();
                 setConfirming(true);
               }}
-              className="flex size-5 shrink-0 items-center justify-center rounded-sm text-muted-foreground opacity-0 transition-opacity group-hover/task:opacity-100 hover:bg-destructive/15 hover:text-destructive focus-visible:opacity-100 focus-visible:ring-2 focus-visible:ring-sidebar-ring focus-visible:outline-none pointer-coarse:size-11 pointer-coarse:opacity-100 touch:size-11 touch:opacity-100"
+              className="flex size-5 shrink-0 items-center justify-center rounded-sm text-muted-foreground opacity-0 transition-opacity group-hover/task:opacity-100 hover:bg-[var(--s3,var(--accent))] hover:text-foreground focus-visible:opacity-100 focus-visible:ring-2 focus-visible:ring-sidebar-ring focus-visible:outline-none pointer-coarse:size-11 pointer-coarse:opacity-100 touch:size-11 touch:opacity-100"
             >
-              <Trash2 className="size-3" />
+              <Archive className="size-3" />
             </button>
           </div>
         )}
         <AlertDialog
           open={confirming}
           onOpenChange={(nextOpen) => {
-            if (!deleting) setConfirming(nextOpen);
+            if (!busy) setConfirming(nextOpen);
           }}
         >
           <AlertDialogContent data-testid={`delete-task-dialog-${task.sessionId}`}>
             <AlertDialogHeader>
-              <AlertDialogTitle>대화 삭제</AlertDialogTitle>
+              <AlertDialogTitle>{t("sidebar.archiveChat")}</AlertDialogTitle>
               <AlertDialogDescription>
-                {role === "pm" ? (
-                  <>
-                    이 작업은{" "}
-                    <strong className="font-semibold text-foreground">{task.title}</strong> 대화
-                    기록을 비우고 새 대화를 시작합니다. 파일은 디스크에 그대로 남아 있습니다.
-                  </>
-                ) : (
-                  <>
-                    이 작업은{" "}
-                    <strong className="font-semibold text-foreground">{task.title}</strong> 대화만
-                    삭제합니다. 파일은 디스크에 그대로 남아 있습니다.
-                  </>
-                )}
+                <strong className="line-clamp-2 wrap-anywhere font-semibold text-foreground">
+                  {task.title}
+                </strong>
+                {t("sidebar.archiveChatBody")}
               </AlertDialogDescription>
             </AlertDialogHeader>
             <AlertDialogFooter>
-              <AlertDialogCancel disabled={deleting}>취소</AlertDialogCancel>
+              <AlertDialogCancel disabled={busy}>{t("project.modeCancel")}</AlertDialogCancel>
               <AlertDialogAction
-                variant="destructive"
                 data-testid="confirm-task-delete-btn"
-                disabled={deleting}
+                disabled={busy}
                 onClick={(event) => {
                   event.preventDefault();
-                  void handleDelete();
+                  void handleArchive();
                 }}
               >
-                삭제
+                {t("sidebar.archiveChatConfirm")}
               </AlertDialogAction>
             </AlertDialogFooter>
           </AlertDialogContent>
@@ -569,16 +536,9 @@ export function ProjectGroup({
   const automationsEnabled = useSnapshotData((s) => s.features?.automations ?? false, false);
   const afProject = afState?.projects?.find((p) => p.id === project.id) ?? null;
   const projectHold = Boolean(afProject && (afProject as { hold?: unknown }).hold);
-  const actionableInbox = useSnapshotData(
-    (s) =>
-      s.inbox.filter(
-        (item) =>
-          item.status === "open" &&
-          item.projectId === project.id &&
-          !NON_ACTIONABLE_INBOX_KINDS.has(item.kind),
-      ),
-    [],
-  );
+  const inbox = useSnapshotData((s) => s.inbox, []);
+  const toolApprovals = usePendingToolApprovals().data ?? [];
+  const conflicts = useOpenConflicts().data ?? [];
 
   const runs = new Map<string, AfRun>();
   for (const run of afProject?.runs ?? []) {
@@ -599,7 +559,14 @@ export function ProjectGroup({
   const hasChildTasks = childTasks.length > 0;
   const waitingSessions = agents.filter((s) => s.status === "waiting").length;
   const needsCardCount = afCards.filter((c) => c.card_state === "NEEDS_YOU").length;
-  const needsCount = Math.max(actionableInbox.length, needsCardCount, waitingSessions);
+  const waitingCount = countWaiting(
+    withToolApprovals(inbox, toolApprovals, sessions).filter(
+      (item) => item.projectId === project.id,
+    ),
+    conflicts.filter((c) => c.projectId === project.id),
+    0,
+  );
+  const needsCount = Math.max(waitingCount, needsCardCount, waitingSessions);
   const readyToMerge = afCards.some((c) => c.card_state === "READY_TO_MERGE");
   const workingCardCount = afCards.filter((c) => c.card_state === "WORKING").length;
   const runningSessions = agents.filter((s) => statusTone[s.status] === "running").length;

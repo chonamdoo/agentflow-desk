@@ -2,6 +2,7 @@ import { RefreshCw, Star } from "lucide-react";
 import { Fragment, type KeyboardEvent } from "react";
 import { ProviderMark } from "@/components/common/bits";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { useI18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import type { PickerTab } from "./logic";
 
@@ -77,6 +78,7 @@ export function ProviderRail({
   /** "Refresh models" at the foot of the rail, for the shown tab's provider(s). */
   refresh?: { label: string; busy: boolean; onRefresh: () => void };
 }) {
+  const { t } = useI18n();
   return (
     <div
       role="toolbar"
@@ -163,7 +165,7 @@ export function ProviderRail({
             </button>
           </TooltipTrigger>
           <TooltipContent side="left" sideOffset={8} className="max-w-60">
-            {refresh.busy ? "Refreshing models…" : refresh.label}
+            {refresh.busy ? t("models.refreshing") : refresh.label}
           </TooltipContent>
         </Tooltip>
       )}

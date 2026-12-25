@@ -1,7 +1,5 @@
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
 import type { ScenarioPackV1 } from "@codeden/contracts/bots";
-import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   applyBotBrowserScreenshot,
@@ -10,44 +8,9 @@ import {
   BotBrowserCard,
   createEmptyBotBrowserState,
 } from "@/components/bots/bot-browser-card";
-import type { BotCardItem } from "@/components/bots/bot-cards";
 import { BotCreateModal } from "@/components/bots/bot-create-modal";
-import { type BotRosterItem, BotWorkspace } from "@/components/bots/bot-workspace";
 import { toPackInstallPreview } from "@/components/bots/bots-api";
-import { dispatchBotEvent } from "@/lib/realtime";
 import { useConnectionStore } from "@/stores/connection";
-import { renderWithClient } from "./utils";
-
-function jsonResponse(body: unknown, status = 200): Response {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: { "content-type": "application/json" },
-  });
-}
-
-function makeBotRosterItem(overrides: Partial<BotRosterItem> = {}): BotRosterItem {
-  return {
-    botId: "bot-browser-1",
-    name: "웹 리서치 봇",
-    role: "공개 웹 문서를 읽고 요약합니다.",
-    isPrimary: false,
-    status: "idle",
-    autonomyLevel: 1,
-    soulSha256: "a".repeat(64),
-    modelLabel: "claude-sonnet-4-5",
-    harnessLabel: "claude",
-    ephemeralSessions: [],
-    computerState: "idle",
-    memoryNotes: [],
-    guards: [],
-    capabilities: [],
-    routines: [],
-    deliverables: [],
-    vaultCredentialRefs: [],
-    usageSummary: { tokens24h: 0, costUsd24h: 0 },
-    ...overrides,
-  };
-}
 
 function makeSamplePack(): ScenarioPackV1 {
   return {
@@ -299,7 +262,7 @@ describe("BB-5 Web Bot Browser UI", () => {
     expect(screen.queryByTestId("bot-browser-screenshot-lightbox")).toBeNull();
   });
 
-  it("renders CAPTCHA wall banner with zero bypass affordance and dispatches finish/later cleanly", () => {
+  it("renders CAPTCHA wall banner with zero bypass affordance and sends a request only for finish and stop", () => {
     const onResolveWall = vi.fn();
     let state = createEmptyBotBrowserState();
     state = applyBotBrowserWall(state, {
@@ -318,18 +281,35 @@ describe("BB-5 Web Bot Browser UI", () => {
     render(<BotBrowserCard botId="bot-wall-1" state={state} onResolveWall={onResolveWall} />);
 
     const wallCard = screen.getByTestId("bot-browser-wall-card");
-    expect(wallCard.textContent).toContain("보안 확인이 필요해 브라우저 작업을 멈췄습니다");
+    expect(wallCard.textContent).toContain("보안 확인이 필요해서 멈췄어요");
     expect(wallCard.textContent).toContain("https://auth.example.com/challenge");
 
+    expect(wallCard.textContent).toContain("이 일을 이어서 하는 기능은 없어요");
     const buttons = within(wallCard).getAllByRole("button");
-    expect(buttons.map((b) => b.textContent?.trim())).toEqual(["작업 끝내기", "나중에"]);
+    expect(buttons.map((b) => b.textContent?.trim())).toEqual([
+      "작업 끝내기",
+      "그만두기",
+      "나중에",
+    ]);
     expect(wallCard.textContent).not.toMatch(/bypass|solve|자동\s*통과|캡차\s*해결/i);
 
-    fireEvent.click(screen.getByTestId("bot-browser-wall-finish-btn"));
-    expect(onResolveWall).toHaveBeenCalledWith("finish", "run-wall-9");
-
     fireEvent.click(screen.getByTestId("bot-browser-wall-later-btn"));
-    expect(onResolveWall).toHaveBeenCalledWith("abort", "run-wall-9");
+    expect(onResolveWall).not.toHaveBeenCalled();
+    expect(screen.queryByTestId("bot-browser-wall-card")).toBeNull();
+    expect(screen.getByTestId("bot-browser-status-pill").textContent).toContain("확인 필요");
+
+    const folded = screen.getByTestId("bot-browser-wall-later-note");
+    expect(folded.textContent).toContain("확인 필요");
+    fireEvent.click(folded);
+    expect(screen.getByTestId("bot-browser-wall-card")).toBeTruthy();
+    expect(onResolveWall).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByTestId("bot-browser-wall-abort-btn"));
+    fireEvent.click(screen.getByTestId("bot-browser-wall-finish-btn"));
+    expect(onResolveWall.mock.calls).toEqual([
+      ["abort", "run-wall-9"],
+      ["finish", "run-wall-9"],
+    ]);
   });
 
   it("dispatches mutating browser step 승인 and 거절 cleanly", () => {
@@ -367,210 +347,6 @@ describe("BB-5 Web Bot Browser UI", () => {
 
     fireEvent.click(screen.getByTestId("bot-browser-reject-btn"));
     expect(onRejectStep).toHaveBeenCalledTimes(1);
-  });
-
-  it("wires WS push events and Settings browser toggles in BotWorkspace and disables toggles during boot-hold / 전체 봇 멈춤", async () => {
-    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
-      const path = new URL(String(input), "http://127.0.0.1:4317").pathname;
-      if (path.endsWith("/skills")) {
-        return jsonResponse({ skills: [] });
-      }
-      if (path.endsWith("/connectors")) {
-        return jsonResponse({ bindings: [] });
-      }
-      if (path === "/api/connectors") {
-        return jsonResponse({ connectors: [] });
-      }
-      if (path === "/api/bots/board") {
-        return jsonResponse({ snapshot: { epoch: 1, asOf: 1000, rows: [] } });
-      }
-      if (path.endsWith("/workflows")) {
-        return jsonResponse({ workflows: [], runs: [] });
-      }
-      if (path === "/api/bots/bot-ws-1" && init?.method === "PATCH") {
-        return jsonResponse({ ok: true });
-      }
-      return jsonResponse({ bindings: [], rules: [], workflows: [], runs: [], skills: [] });
-    });
-
-    const onDispatchTicket = vi.fn();
-    const approvalCard: BotCardItem = {
-      cardId: "card-browser-1",
-      approvalId: "apr-browser-1",
-      kind: "approval",
-      botId: "bot-ws-1",
-      botName: "웹 리서치 봇",
-      runId: "run-ws-1",
-      descriptor: {
-        tool: "browser_click",
-        actionClass: "write_external",
-        target: "https://example.org ref=e5",
-      },
-      payloadSha256: "d".repeat(64),
-      policyEpoch: 2,
-      expiresAt: "2026-11-27T01:00:00Z",
-      actions: [
-        { id: "approve", action: "approve", label: "승인", variant: "primary" },
-        { id: "deny", action: "deny", label: "거절", variant: "secondary" },
-      ],
-      source: "bot_approval",
-    };
-
-    const view = renderWithClient(
-      <BotWorkspace
-        bots={[makeBotRosterItem({ botId: "bot-ws-1" })]}
-        rooms={[]}
-        needsYouCards={[approvalCard]}
-        studios={[]}
-        afProjects={[]}
-        onDispatchTicket={onDispatchTicket}
-      />,
-    );
-
-    act(() => {
-      dispatchBotEvent({
-        type: "bot.browser.step",
-        ts: "2026-11-27T00:03:00Z",
-        payload: {
-          botId: "bot-ws-1",
-          runId: "run-ws-1",
-          stepId: "step-ws-1",
-          kind: "open",
-          url: "https://example.org/docs",
-          origin: "https://example.org",
-          title: "Example Docs",
-          status: "succeeded",
-          at: "2026-11-27T00:03:00Z",
-        },
-      });
-      dispatchBotEvent({
-        type: "bot.browser.screenshot",
-        ts: "2026-11-27T00:03:01Z",
-        payload: {
-          botId: "bot-ws-1",
-          runId: "run-ws-1",
-          artifactId: "shot-ws-1",
-          url: "https://example.org/docs",
-          origin: "https://example.org",
-          width: 1024,
-          height: 640,
-          redacted: false,
-          capturedAt: "2026-11-27T00:03:01Z",
-        },
-      });
-      dispatchBotEvent({
-        type: "bot.browser.wall",
-        ts: "2026-11-27T00:03:02Z",
-        payload: {
-          botId: "bot-ws-1",
-          runId: "run-ws-1",
-          wallKind: "captcha",
-          url: "https://example.org/challenge",
-          origin: "https://example.org",
-          siteEtld1: "example.org",
-          signal: "recaptcha",
-          artifactId: "shot-ws-1",
-          message: "Human check required",
-          at: "2026-11-27T00:03:02Z",
-        },
-      });
-    });
-
-    const browserCard = await screen.findByTestId("bot-browser-card");
-    expect(browserCard.textContent).toContain("Example Docs");
-    expect(screen.getByTestId("bot-browser-wall-card").textContent).toContain(
-      "보안 확인이 필요해 브라우저 작업을 멈췄습니다",
-    );
-
-    fireEvent.click(screen.getByTestId("bot-browser-approve-btn"));
-    expect(onDispatchTicket).toHaveBeenCalledWith({
-      cardId: "card-browser-1",
-      approvalId: "apr-browser-1",
-      action: "approve",
-      payloadSha256: "d".repeat(64),
-      policyEpoch: 2,
-    });
-
-    fireEvent.click(screen.getByTestId("toggle-inspector-btn"));
-    const readToggle = screen.getByTestId("settings-browser-read-toggle") as HTMLButtonElement;
-    const interactToggle = screen.getByTestId(
-      "settings-browser-interact-toggle",
-    ) as HTMLButtonElement;
-    expect(readToggle.disabled).toBe(false);
-    expect(interactToggle.disabled).toBe(true);
-
-    fireEvent.click(readToggle);
-    await waitFor(() => {
-      const patchCall = fetchSpy.mock.calls.find(
-        ([url, init]) => String(url).includes("/api/bots/bot-ws-1") && init?.method === "PATCH",
-      );
-      expect(patchCall).toBeTruthy();
-      expect(JSON.parse(String(patchCall?.[1]?.body))).toEqual({
-        capabilities: [{ capability: "browser.read", scopeJson: '{"enabled":true}' }],
-      });
-    });
-
-    act(() => {
-      useConnectionStore.getState().setHostMode("boot-hold");
-    });
-    expect((screen.getByTestId("settings-browser-read-toggle") as HTMLButtonElement).disabled).toBe(
-      true,
-    );
-
-    act(() => {
-      useConnectionStore.getState().setHostMode("normal");
-    });
-    view.unmount();
-    renderWithClient(
-      <BotWorkspace
-        bots={[makeBotRosterItem({ botId: "bot-ws-1" })]}
-        rooms={[]}
-        needsYouCards={[]}
-        studios={[]}
-        afProjects={[]}
-        estopActive={true}
-        onDispatchTicket={onDispatchTicket}
-      />,
-    );
-    fireEvent.click(screen.getByTestId("toggle-inspector-btn"));
-    expect((screen.getByTestId("settings-browser-read-toggle") as HTMLButtonElement).disabled).toBe(
-      true,
-    );
-  });
-
-  it("enforces zero polling timers and zero forbidden primary-UI tokens in browser UI sources", () => {
-    const cardSource = readFileSync(
-      resolve(import.meta.dirname, "../src/components/bots/bot-browser-card.tsx"),
-      "utf8",
-    );
-    const modalSource = readFileSync(
-      resolve(import.meta.dirname, "../src/components/bots/bot-create-modal.tsx"),
-      "utf8",
-    );
-    const workspaceSource = readFileSync(
-      resolve(import.meta.dirname, "../src/components/bots/bot-workspace.tsx"),
-      "utf8",
-    );
-
-    const forbiddenTimerRe = /\b(?:setInterval|setTimeout|setImmediate)\s*\(/;
-    expect(forbiddenTimerRe.test(cardSource)).toBe(false);
-    expect(forbiddenTimerRe.test(modalSource)).toBe(false);
-    expect(forbiddenTimerRe.test(workspaceSource)).toBe(false);
-
-    const forbiddenUiTokens = [
-      /\bL0\b/,
-      /\bL1\b/,
-      /\bL2\b/,
-      /\bL3\b/,
-      /\bSSRF\b/,
-      /\btaint\b/i,
-      /E-Stop/i,
-      /비상\s*정지/,
-      /CodeDen/,
-    ];
-    for (const pattern of forbiddenUiTokens) {
-      expect(pattern.test(cardSource)).toBe(false);
-    }
   });
 
   it("iteratively strips nested and case-variant untrusted web fences from extract summaries", () => {

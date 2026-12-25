@@ -87,6 +87,8 @@ pub enum HomeProjectRequestResponse {
         candidates: Vec<HomeProjectCandidate>,
         #[serde(default)]
         wakes: u32,
+        #[serde(default)]
+        a2ui: Option<Value>,
     },
 }
 

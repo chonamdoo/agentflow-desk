@@ -45,7 +45,6 @@ function makeTask(session: Session) {
     id: session.id,
     sessionId: session.id,
     projectId: session.projectId ?? "proj-c02",
-    role: session.role,
     title,
     tooltip: title,
     tone: "idle" as const,

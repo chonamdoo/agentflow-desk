@@ -56,15 +56,15 @@ export function GitBar({ sessionId, title }: { sessionId: string; title: string 
     onSuccess: (r) => {
       setOpen(false);
       setMessage("");
-      toast.success(r.commit ? `Committed ${r.commit.slice(0, 7)}` : "Nothing to commit");
+      toast.success(`Committed ${r.sha.slice(0, 7)}`);
       refresh();
     },
     onError: (e) => toast.error("Commit failed", { description: e.message }),
   });
   const push = useMutation({
-    mutationFn: () => client.gitPush(sessionId, {}),
-    onSuccess: (r) => {
-      toast.success(`Pushed ${r.branch} to ${r.remote}`, {
+    mutationFn: (branch: string) => client.gitPush(sessionId, { branch }),
+    onSuccess: (r, branch) => {
+      toast.success(`Pushed ${r.branch ?? branch} to ${r.remote}`, {
         action: <PushToastPrAction sessionId={sessionId} />,
       });
       refresh();
@@ -103,7 +103,7 @@ export function GitBar({ sessionId, title }: { sessionId: string; title: string 
           size="xs"
           variant="ghost"
           disabled={push.isPending || !data.branch}
-          onClick={() => push.mutate()}
+          onClick={() => data.branch && push.mutate(data.branch)}
         >
           <ArrowUp /> {push.isPending ? "Pushing…" : "Push"}
         </Button>
