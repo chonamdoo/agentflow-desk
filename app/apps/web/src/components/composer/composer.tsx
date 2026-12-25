@@ -5,7 +5,7 @@ import {
   type Session,
   type UserInputInit,
 } from "@codeden/contracts";
-import { useIsMutating, useMutation } from "@tanstack/react-query";
+import { useIsMutating, useMutation, useQueryClient } from "@tanstack/react-query";
 import { Archive, FolderTree, GitBranch, ListPlus, Shield, Square, Zap } from "lucide-react";
 import { type KeyboardEvent, type ReactNode, useCallback, useId, useRef, useState } from "react";
 import { toast } from "sonner";
@@ -17,6 +17,7 @@ import {
 import { Button } from "@/components/ui/button";
 import { type SendMode, useClient } from "@/lib/api";
 import { ApiRequestError } from "@/lib/api/http";
+import { providerAccountsKey } from "@/lib/api/provider-accounts-api";
 import { isCapabilityAvailable } from "@/lib/capabilities";
 import { useI18n } from "@/lib/i18n";
 import {
@@ -348,6 +349,7 @@ export function SessionComposer({
   deferClearOnIntercept?: boolean;
 }) {
   const client = useClient();
+  const queryClient = useQueryClient();
   const { lang, t } = useI18n();
   const providers = useSnapshotData((s) => s.runner.providers, []);
   const projects = useSnapshotData((s) => s.projects, []);
@@ -461,6 +463,7 @@ export function SessionComposer({
       if (!deferClear) restore?.(e);
       onSendErrorRef.current?.(e);
       if (e instanceof ApiRequestError && e.code === "account_unavailable") {
+        void queryClient.invalidateQueries({ queryKey: providerAccountsKey });
         setAccountBlocked(targetSessionId, targetSession.accountId ?? null);
         return;
       }
