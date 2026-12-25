@@ -23797,7 +23797,7 @@ impl Render for DeskApp {
             if matches!(self.center_mode, CenterMode::Home | CenterMode::Project) {
                 self.thread_pane
                     .update(cx, |pane, cx| pane.focus_composer(window, cx));
-            } else if self.center_mode == CenterMode::WorkspaceEmpty {
+            } else if self.center_mode == CenterMode::WorkspaceEmpty && !self.root_modal_open() {
                 self.empty_focus_handle.focus(window);
             }
         }
