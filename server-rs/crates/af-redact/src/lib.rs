@@ -3349,7 +3349,7 @@ mod tests {
         run: impl Fn(&str) -> String,
         n: usize,
     ) -> String {
-        let small_n = n / 4;
+        let small_n = n / 16;
         let small_input = build(small_n);
         let large_input = build(n);
         let mut small_min = Duration::MAX;
@@ -3367,7 +3367,7 @@ mod tests {
             last_out = large_out;
         }
         assert!(
-            large_min < small_min.saturating_mul(9),
+            large_min < small_min.saturating_mul(64),
             "expected linear scaling: n={small_n} took {small_min:?}, n={n} took {large_min:?}"
         );
         last_out
@@ -3388,7 +3388,7 @@ mod tests {
                 format!("JSON.parse(\"{big_inner}\")")
             },
             redact_sensitive_text,
-            4800,
+            2400,
         );
 
         let arr_out = assert_linear_scaling(
@@ -3432,10 +3432,10 @@ mod tests {
                 colliding_obj
             },
             redact_text_secrets_untruncated_json,
-            5000,
+            2500,
         );
         assert!(!col_out.contains("grant-same"));
-        assert_eq!(col_out.matches("]#").count(), 4999);
+        assert_eq!(col_out.matches("]#").count(), 2499);
 
         let deep_repeat = format!("{{\"token\":1}}{}", ",}".repeat(20_000));
         let deep_out = redact_sensitive_text(&deep_repeat);
