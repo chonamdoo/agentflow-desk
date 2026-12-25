@@ -1151,4 +1151,219 @@ assert_fails "neg_stage_12_redlist_pass" "$MUT_BOX" "12_redlist_pass" "12" "" "r
 assert_fails "neg_stage_12_redlist_harness" "$MUT_BOX" "12_redlist_harness" "12" "" "red-list harness error" --base main
 assert_fails "neg_stage_12_regression_fail" "$MUT_BOX" "12_regression" "12" "" "regression journey floor failure" --base main
 
-echo "check-adr-ci-ssot-test PASS: parity=12/12 positive=ok negative_controls=${NEG_COUNT}"
+echo "==> [5/5] Changed-only selection & fallback controls"
+CHG_BOX="$TMP_DIR/changed"
+build_sandbox "$CHG_BOX"
+mkdir -p "$CHG_BOX/design/model"
+printf 'model\tsync_commit\tcovered_files\tcovered_symbols\texternal_refs\tack_drift_commit\tack_drift_files\tack_drift_reason\n' > "$CHG_BOX/design/model/coverage.tsv"
+cat > "$CHG_BOX/bin/git" <<'EOF'
+#!/bin/sh
+set -eu
+echo "git:$*" >> "${MOCK_LOG:?}"
+for a in "$@"; do
+  case "$a" in
+    merge-base)
+      if [ "${MOCK_NO_MERGE_BASE:-0}" = "1" ]; then
+        exit 1
+      fi
+      echo "deadbeef"
+      exit 0
+      ;;
+    diff)
+      printf '%s\n' "${MOCK_CHANGED_FILES:-}"
+      exit 0
+      ;;
+    rev-parse)
+      exit 0
+      ;;
+    status)
+      exit 0
+      ;;
+    ls-files)
+      case " $* " in
+        *" *.py "*)
+          cat "$(dirname "$0")/../tracked-py.txt"
+          exit 0
+          ;;
+      esac
+      exit 0
+      ;;
+  esac
+done
+exit 0
+EOF
+chmod +x "$CHG_BOX/bin/git"
+
+WEB_LOG="$TMP_DIR/chg-web.log"
+: > "$WEB_LOG"
+WEB_PLAN="$(
+  PATH="$CHG_BOX/bin:/usr/bin:/bin" \
+  CI=true \
+  MOCK_LOG="$WEB_LOG" \
+  MOCK_CHANGED_FILES="app/apps/web/src/components/chat/sample.tsx" \
+  env -u CARGO_TARGET_DIR \
+  /bin/bash "$CHG_BOX/tools/check-adr-ci.sh" --base main --changed-only --print-plan
+)"
+for line in "full_run=0" "need_gpui_cache=0" "need_node=1" "need_pnpm=1" "need_bun=0"; do
+  if ! grep -Fxq "$line" <<< "$WEB_PLAN"; then
+    echo "FAIL (changed_web_plan): missing '$line'" >&2
+    printf '%s\n' "$WEB_PLAN" >&2
+    exit 1
+  fi
+done
+: > "$WEB_LOG"
+WEB_OUT="$(
+  PATH="$CHG_BOX/bin:/usr/bin:/bin" \
+  CI=true \
+  MOCK_LOG="$WEB_LOG" \
+  MOCK_CHANGED_FILES="app/apps/web/src/components/chat/sample.tsx" \
+  env -u CARGO_TARGET_DIR \
+  /bin/bash "$CHG_BOX/tools/check-adr-ci.sh" --base main --changed-only
+)"
+for s in 1 3 4 5 6 8 11 12; do
+  case "$WEB_OUT" in
+    *"[stage ${s}/12] skip "*) ;;
+    *)
+      echo "FAIL (changed_web): expected stage ${s} to be skipped" >&2
+      printf '%s\n' "$WEB_OUT" >&2
+      exit 1
+      ;;
+  esac
+done
+for s in 2 7 9 10; do
+  if printf '%s\n' "$WEB_OUT" | grep -F "[stage ${s}/12] skip " | grep -vq "skip substep "; then
+    echo "FAIL (changed_web): stage ${s} should not be skipped" >&2
+    printf '%s\n' "$WEB_OUT" >&2
+    exit 1
+  fi
+done
+if grep -qE 'cargo:(clippy|build)|cargo:test.*(af-desk-server|desk-protocol|af-adr-lint)' "$WEB_LOG"; then
+  echo "FAIL (changed_web): unexpected Rust server/GPUI/self-test cargo invocation" >&2
+  cat "$WEB_LOG" >&2
+  exit 1
+fi
+for expected_web in \
+  "pnpm:--dir $CHG_BOX/app exec vitest run --project @codeden/web --project @codeden/contracts" \
+  "pnpm:--dir $CHG_BOX/app/apps/web run build"; do
+  if ! grep -Fqx "$expected_web" "$WEB_LOG"; then
+    echo "FAIL (changed_web): missing web command '$expected_web'" >&2
+    cat "$WEB_LOG" >&2
+    exit 1
+  fi
+done
+
+SRV_LOG="$TMP_DIR/chg-srv.log"
+: > "$SRV_LOG"
+SRV_OUT="$(
+  PATH="$CHG_BOX/bin:/usr/bin:/bin" \
+  CI=true \
+  MOCK_LOG="$SRV_LOG" \
+  MOCK_CHANGED_FILES="server-rs/crates/af-desk-server/src/sample.rs" \
+  env -u CARGO_TARGET_DIR \
+  /bin/bash "$CHG_BOX/tools/check-adr-ci.sh" --base main --changed-only
+)"
+for s in 2 3 4 6 7 8 9 10 11 12; do
+  if printf '%s\n' "$SRV_OUT" | grep -F "[stage ${s}/12] skip " | grep -vq "skip substep "; then
+    echo "FAIL (changed_server): stage ${s} should have run" >&2
+    printf '%s\n' "$SRV_OUT" >&2
+    exit 1
+  fi
+done
+for s in 1 5; do
+  case "$SRV_OUT" in
+    *"[stage ${s}/12] skip "*) ;;
+    *)
+      echo "FAIL (changed_server): expected stage ${s} to be skipped" >&2
+      printf '%s\n' "$SRV_OUT" >&2
+      exit 1
+      ;;
+  esac
+done
+if grep -q "pnpm:--dir $CHG_BOX/app exec vitest" "$SRV_LOG"; then
+  echo "FAIL (changed_server): web vitest should not run on server-only change" >&2
+  cat "$SRV_LOG" >&2
+  exit 1
+fi
+
+UNK_LOG="$TMP_DIR/chg-unk.log"
+: > "$UNK_LOG"
+UNK_PLAN="$(
+  PATH="$CHG_BOX/bin:/usr/bin:/bin" \
+  CI=true \
+  MOCK_LOG="$UNK_LOG" \
+  MOCK_CHANGED_FILES="unknown-top/file.txt" \
+  env -u CARGO_TARGET_DIR \
+  /bin/bash "$CHG_BOX/tools/check-adr-ci.sh" --base main --changed-only --print-plan
+)"
+if ! grep -Fxq "full_run=1" <<< "$UNK_PLAN"; then
+  echo "FAIL (changed_unknown_plan): expected full_run=1" >&2
+  printf '%s\n' "$UNK_PLAN" >&2
+  exit 1
+fi
+: > "$UNK_LOG"
+UNK_OUT="$(
+  PATH="$CHG_BOX/bin:/usr/bin:/bin" \
+  CI=true \
+  MOCK_LOG="$UNK_LOG" \
+  MOCK_CHANGED_FILES="unknown-top/file.txt" \
+  env -u CARGO_TARGET_DIR \
+  /bin/bash "$CHG_BOX/tools/check-adr-ci.sh" --base main --changed-only
+)"
+case "$UNK_OUT" in
+  *"changed-only fallback to full run"*"check-adr-ci.sh: all 12 stages passed"*) ;;
+  *)
+    echo "FAIL (changed_unknown): expected full fallback run" >&2
+    printf '%s\n' "$UNK_OUT" >&2
+    exit 1
+    ;;
+esac
+
+NOBASE_LOG="$TMP_DIR/chg-nobase.log"
+: > "$NOBASE_LOG"
+NOBASE_PLAN="$(
+  PATH="$CHG_BOX/bin:/usr/bin:/bin" \
+  CI=true \
+  MOCK_LOG="$NOBASE_LOG" \
+  MOCK_NO_MERGE_BASE=1 \
+  env -u CARGO_TARGET_DIR \
+  /bin/bash "$CHG_BOX/tools/check-adr-ci.sh" --base missing-ref --changed-only --print-plan
+)"
+if ! grep -Fxq "full_run=1" <<< "$NOBASE_PLAN"; then
+  echo "FAIL (changed_nobase_plan): expected full_run=1" >&2
+  printf '%s\n' "$NOBASE_PLAN" >&2
+  exit 1
+fi
+: > "$NOBASE_LOG"
+set +e
+NOBASE_OUT="$(
+  PATH="$CHG_BOX/bin:/usr/bin:/bin" \
+  CI=true \
+  MOCK_LOG="$NOBASE_LOG" \
+  MOCK_NO_MERGE_BASE=1 \
+  env -u CARGO_TARGET_DIR \
+  /bin/bash "$CHG_BOX/tools/check-adr-ci.sh" --base missing-ref --changed-only 2>&1
+)"
+NOBASE_RC=$?
+set -e
+if [ "$NOBASE_RC" -eq 0 ]; then
+  echo "FAIL (changed_nobase): expected stage 3 to reject unresolved merge-base" >&2
+  printf '%s\n' "$NOBASE_OUT" >&2
+  exit 1
+fi
+case "$NOBASE_OUT" in
+  *"changed-only fallback to full run (cannot resolve merge-base"*"[stage 1/12]"*"[stage 2/12]"*"[stage 3/12]"*) ;;
+  *)
+    echo "FAIL (changed_nobase): expected full fallback run entering stages 1..3 on missing base" >&2
+    printf '%s\n' "$NOBASE_OUT" >&2
+    exit 1
+    ;;
+esac
+case "$NOBASE_OUT" in
+  *" skip "*)
+    echo "FAIL (changed_nobase): missing base must not skip any stage" >&2
+    printf '%s\n' "$NOBASE_OUT" >&2
+    exit 1
+    ;;
+esac
+
+echo "check-adr-ci-ssot-test PASS: parity=12/12 positive=ok negative_controls=${NEG_COUNT} changed_only=4/4"

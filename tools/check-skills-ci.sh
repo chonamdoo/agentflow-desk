@@ -133,11 +133,13 @@ if [[ "${SKIP_CARGO_TESTS}" -eq 0 ]]; then
     --test bot_resume_reseed_e2e --test history_paging \
     --test response_style_redelivery_e2e
 fi
-cargo build --manifest-path "${CARGO_MANIFEST}" \
+cargo build --locked --manifest-path "${CARGO_MANIFEST}" \
   -p af-skills-mcp --bin desk-skills \
-  -p af-desk-server --bin dump-mcp-catalog \
-  -p af-desk-tools --bin af-skills-ci-helper --bin af-feature-map-check \
   -p af-skill-bundle --bin af-skills
+cargo build --locked --manifest-path "${CARGO_MANIFEST}" \
+  -p af-desk-server --bin dump-mcp-catalog
+cargo build --locked --manifest-path "${CARGO_MANIFEST}" \
+  -p af-desk-tools --bin af-skills-ci-helper --bin af-feature-map-check
 
 DESK_SKILLS_BIN="${TARGET_DIR}/debug/desk-skills"
 DUMP_MCP_BIN="${TARGET_DIR}/debug/dump-mcp-catalog"

@@ -27,28 +27,62 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Resolve base ref and plan changed-only stages
+        id: plan
+        shell: bash
+        env:
+          BASE_REF: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          if [ -z "${BASE_REF:-}" ] || [ "$BASE_REF" = "0000000000000000000000000000000000000000" ]; then
+            BASE_REF="origin/main"
+          fi
+          echo "base_ref=${BASE_REF}" >> "$GITHUB_OUTPUT"
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            bash tools/check-adr-ci.sh --base "$BASE_REF" --changed-only --print-plan >> "$GITHUB_OUTPUT"
+            if ! git diff --quiet "$BASE_REF" HEAD -- tools/ci-unrun-tests-pending.txt; then
+              echo "need_node=1" >> "$GITHUB_OUTPUT"
+            fi
+          else
+            {
+              echo "full_run=1"
+              echo "need_rust_cache=1"
+              echo "need_gpui_cache=1"
+              echo "need_node=1"
+              echo "need_pnpm=1"
+              echo "need_bun=1"
+            } >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
         with:
           toolchain: "1.94.1"
           components: rustfmt, clippy
 
-      - name: Cache Cargo workspaces
+      - name: Cache Cargo workspace (server-rs)
+        if: steps.plan.outputs.need_rust_cache == '1'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
-          workspaces: |
-            server-rs -> target
-            experiments/desk-gpui -> target
+          workspaces: server-rs -> target
+
+      - name: Cache Cargo workspace (desk-gpui)
+        if: steps.plan.outputs.need_gpui_cache == '1'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: experiments/desk-gpui -> target
 
       - name: Setup Node.js
+        if: steps.plan.outputs.need_node == '1'
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: "24"
 
       - name: Setup Bun
+        if: steps.plan.outputs.need_bun == '1'
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
 
       - name: Install app dependencies for boundary lints
+        if: steps.plan.outputs.need_pnpm == '1'
         working-directory: app
         run: |
           corepack enable
@@ -58,11 +92,8 @@ jobs:
         shell: bash
         env:
           CI: "true"
-          BASE_REF: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+          BASE_REF: ${{ steps.plan.outputs.base_ref }}
         run: |
-          if [ -z "${BASE_REF:-}" ] || [ "$BASE_REF" = "0000000000000000000000000000000000000000" ]; then
-            BASE_REF="origin/main"
-          fi
           gates=(tools/check-adr-ci.sh tools/test-check-adr-ci-ssot.sh tools/ci-unrun-tests-pending.txt .github/workflows/adr-dev-guide-ci.yml)
           if ! git diff --quiet "$BASE_REF" HEAD -- "${gates[@]}"; then
             bash tools/test-check-adr-ci-ssot.sh
@@ -74,6 +105,8 @@ jobs:
           fi
           if [ "${{ github.event_name }}" = "push" ] && [ "${{ github.ref }}" = "refs/heads/main" ]; then
             bash tools/check-adr-ci.sh --base "$BASE_REF" --allow-policy-update
+          elif [ "${{ github.event_name }}" = "pull_request" ]; then
+            bash tools/check-adr-ci.sh --base "$BASE_REF" --changed-only
           else
             bash tools/check-adr-ci.sh --base "$BASE_REF"
           fi
