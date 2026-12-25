@@ -1,5 +1,5 @@
 import { Link2, Trash2 } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -38,12 +38,15 @@ export function BotConnectorBindings({ botId, connectors }: BotConnectorBindings
   const [mode, setMode] = useState<BotChannelBindingMode>("read_only");
   const [ownerOnlyChat, setOwnerOnlyChat] = useState(true);
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<{ key: MessageKey } | { text: string } | null>(null);
+  const latestList = useRef(0);
 
   const reload = useCallback(async () => {
     if (!botId.trim()) return;
+    const mine = ++latestList.current;
     try {
       const res = await fetchBotChannelBindings(botId.trim());
+      if (mine !== latestList.current) return;
       setBindings(Array.isArray(res?.bindings) ? res.bindings : []);
     } catch (err) {
       console.warn("Failed to load bot channel bindings", err);
@@ -67,14 +70,16 @@ export function BotConnectorBindings({ botId, connectors }: BotConnectorBindings
       await reload();
     } catch (err) {
       if (err instanceof ConnectorApiError && err.code === "direct_api_owner_only_chat_required") {
-        setError(t("channels.binding.error.directApi"));
+        setError({ key: "channels.binding.error.directApi" });
       } else if (
         err instanceof ConnectorApiError &&
         err.code === "subscription_owner_only_required"
       ) {
-        setError(t("channels.binding.error.subscription"));
+        setError({ key: "channels.binding.error.subscription" });
       } else {
-        setError(err instanceof Error ? err.message : t("channels.binding.error.save"));
+        setError(
+          err instanceof Error ? { text: err.message } : { key: "channels.binding.error.save" },
+        );
       }
     } finally {
       setBusy(false);
@@ -82,9 +87,13 @@ export function BotConnectorBindings({ botId, connectors }: BotConnectorBindings
   };
 
   const handleDelete = async (connectorId: string) => {
+    setError(null);
     setBusy(true);
     try {
       await deleteBotChannelBinding(botId.trim(), connectorId);
+      await reload();
+    } catch {
+      setError({ key: "channels.binding.error.delete" });
       await reload();
     } finally {
       setBusy(false);
@@ -103,7 +112,7 @@ export function BotConnectorBindings({ botId, connectors }: BotConnectorBindings
 
       {error ? (
         <p data-testid="binding-error-banner" className="text-xs text-[var(--failed)]">
-          {error}
+          {"key" in error ? t(error.key) : error.text}
         </p>
       ) : null}
 

@@ -88,7 +88,7 @@ export function SubagentCard({ item, sessionId }: { item: ItemOf<"subagent">; se
         <span className="min-w-0 flex-1">
           <span className="flex items-center gap-2">
             <span className="min-w-0 truncate text-[length:var(--t-ui)] font-medium">
-              {item.description ?? "Subagent"}
+              {item.description ?? t("usage.cost.subagentFallback")}
             </span>
             {item.agentType && (
               <span className="shrink-0 rounded-full bg-muted px-2 py-[var(--s0_5u)] font-mono text-3xs text-muted-foreground">
@@ -125,14 +125,14 @@ export function SubagentCard({ item, sessionId }: { item: ItemOf<"subagent">; se
             ) : (
               steps > 0 && (
                 <span className="shrink-0 text-muted-foreground/60 tabular-nums">
-                  · {steps} steps
+                  {t("usage.cost.subagentSteps", { count: steps })}
                 </span>
               )
             )}
           </span>
         </span>
         <span className="flex shrink-0 items-center gap-1 self-center text-2xs text-muted-foreground opacity-70 transition-opacity group-hover:opacity-100">
-          Open <ArrowUpRight className="size-3.5" />
+          {t("stopAll.open")} <ArrowUpRight className="size-3.5" />
         </span>
       </button>
       {canStop ? (

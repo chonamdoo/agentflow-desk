@@ -1,13 +1,57 @@
-import type { ProviderInfo, Session } from "@codeden/contracts";
+import type { ProviderInfo, Session, UiLanguage } from "@codeden/contracts";
 import { useMutation } from "@tanstack/react-query";
 import { toast } from "sonner";
 import { useTranscriptsStore } from "@/stores/transcripts";
 import { useClient } from "./api";
-import { useI18n } from "./i18n";
+import { ApiRequestError } from "./api/http";
+import { type MessageKey, type MessageParams, t, translate, useI18n } from "./i18n";
 import { useSnapshotData } from "./queries";
 import { checksRunning } from "./transcript/checks";
 
 export const COMPACTION_SETTINGS_ANCHOR = "compaction";
+export const COMPACTION_THRESHOLD_MIN = 1;
+export const COMPACTION_THRESHOLD_MAX = 100;
+export const IDLE_COMPACTION_MIN_PERCENT = 40;
+export const IDLE_COMPACTION_MAX_PERCENT = 90;
+
+export function parseCompactionPercent(raw: string, min: number, max: number): number | null {
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) return null;
+  const value = Number(trimmed);
+  if (!Number.isSafeInteger(value) || value < min || value > max) return null;
+  return value;
+}
+
+export function formatCompactionThresholdError(error: unknown, lang?: UiLanguage): string | null {
+  if (!(error instanceof ApiRequestError) || error.code !== "invalid_compaction_threshold") {
+    return null;
+  }
+  const say = (key: MessageKey, params?: MessageParams) =>
+    lang ? translate(lang, key, params) : t(key, params);
+  const message = error.message;
+  if (message.includes("idleCompactMinUsedPercent")) {
+    return say("settings.compaction.rangeError", {
+      min: IDLE_COMPACTION_MIN_PERCENT,
+      max: IDLE_COMPACTION_MAX_PERCENT,
+    });
+  }
+  if (message.includes("idleCompactEnabled")) {
+    return say("settings.compaction.idleInvalidError");
+  }
+  if (
+    message.includes("autoCompactThresholdPercent cannot be set") ||
+    message.includes("autoCompactMode must be one of")
+  ) {
+    return say("settings.compaction.modeInvalidError");
+  }
+  if (message.includes("autoCompactThresholdPercent")) {
+    return say("settings.compaction.rangeError", {
+      min: COMPACTION_THRESHOLD_MIN,
+      max: COMPACTION_THRESHOLD_MAX,
+    });
+  }
+  return say("settings.compaction.invalidError");
+}
 
 const NOT_STARTED = new Set<Session["status"]>(["created", "queued", "starting"]);
 

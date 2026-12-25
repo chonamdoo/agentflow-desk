@@ -12,6 +12,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import { useI18n } from "@/lib/i18n";
 import { glassDialogStyle, shellMetrics } from "@/lib/shell-metrics";
 import { useResolvedTheme } from "@/stores/theme";
 
@@ -45,6 +46,7 @@ export function ActionSheetDialog({
   children,
 }: ActionSheetDialogProps) {
   const theme = useResolvedTheme();
+  const { t } = useI18n();
   const wasOpenRef = useRef(false);
   const lastFocusedRef = useRef<HTMLElement | null>(null);
   const capturedTriggerRef = useRef<HTMLElement | null>(null);
@@ -129,7 +131,7 @@ export function ActionSheetDialog({
               className="shrink-0"
             >
               <XIcon />
-              <span className="sr-only">Close</span>
+              <span className="sr-only">{t("common.close")}</span>
             </Button>
           </DialogClose>
         </DialogHeader>

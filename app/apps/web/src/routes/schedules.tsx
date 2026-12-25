@@ -14,8 +14,7 @@ import { ScheduleCalendar } from "./schedule-calendar";
 export function SchedulesPage() {
   const client = useClient();
   const { data: snapshot } = useSnapshot();
-  const { lang, t } = useI18n();
-  const isKo = lang === "ko";
+  const { t } = useI18n();
   const projects = snapshot?.projects ?? [];
   const projectById = new Map(projects.map((p) => [p.id, p]));
 
@@ -27,16 +26,10 @@ export function SchedulesPage() {
   });
   const upcoming = upcomingQuery.data ?? [];
   const headerMeta = upcomingQuery.isError
-    ? isKo
-      ? "일정 불러오기 실패"
-      : "Failed to load schedules"
+    ? t("schedules.loadFailed")
     : upcomingQuery.isLoading
-      ? isKo
-        ? "일정을 불러오는 중…"
-        : "Loading schedules…"
-      : isKo
-        ? `예정된 실행 ${upcoming.length}건`
-        : `${upcoming.length} upcoming runs`;
+      ? t("schedules.loading")
+      : t("schedules.upcomingCount", { count: upcoming.length });
 
   return (
     <div className="flex min-h-0 flex-1 flex-col overflow-hidden" data-testid="schedules-page">
@@ -50,7 +43,7 @@ export function SchedulesPage() {
           <section className="flex flex-col gap-[var(--s2_5u)]">
             {upcomingQuery.isLoading ? (
               <p className="text-[length:var(--t-body)] text-muted-foreground">
-                {isKo ? "일정을 불러오는 중…" : "Loading schedules…"}
+                {t("schedules.loading")}
               </p>
             ) : upcomingQuery.isError ? (
               <div
@@ -62,9 +55,7 @@ export function SchedulesPage() {
                   <AlertCircle className="mt-[var(--s0_5u)] size-4 shrink-0 text-destructive" />
                   <div className="min-w-0">
                     <p className="font-medium text-foreground">
-                      {isKo
-                        ? "예약 실행 일정을 불러오지 못했습니다"
-                        : "Failed to load upcoming schedules"}
+                      {t("schedules.loadUpcomingFailed")}
                     </p>
                     {upcomingQuery.error instanceof Error && upcomingQuery.error.message ? (
                       <p className="mt-[var(--s0_5u)] truncate text-[length:var(--t-2xs)] text-muted-foreground">
@@ -82,18 +73,16 @@ export function SchedulesPage() {
                   onClick={() => void upcomingQuery.refetch()}
                 >
                   <RefreshCw className="size-3.5" />
-                  {isKo ? "다시 시도" : "Retry"}
+                  {t("update.retry")}
                 </Button>
               </div>
             ) : (
               <ScheduleCalendar runs={upcoming} projects={projectById}>
                 <EmptyState
                   icon={<Calendar className="size-5" />}
-                  title={isKo ? "예정된 자동화 일정이 없습니다" : "No upcoming scheduled runs"}
+                  title={t("schedules.emptyTitle")}
                 >
-                  {isKo
-                    ? "프로젝트별 자동화에서 반복 일정이나 작업을 설정하면 여기에 표시됩니다."
-                    : "Configure recurring automations in any project to see upcoming runs here."}
+                  {t("schedules.emptyBody")}
                 </EmptyState>
               </ScheduleCalendar>
             )}
@@ -101,7 +90,7 @@ export function SchedulesPage() {
 
           {projects.length > 0 && (
             <section className="flex flex-col gap-[var(--s2_5u)]">
-              <SectionLabel>{isKo ? "프로젝트별 자동화" : "Project automations"}</SectionLabel>
+              <SectionLabel>{t("schedules.projectAutomations")}</SectionLabel>
               <div className="grid gap-[var(--s2u)] sm:grid-cols-2">
                 {projects.map((project) => (
                   <Link
