@@ -133,7 +133,7 @@ package struct WorkspaceClient: Sendable {
                 return "Desk 컴퓨터에 Git이 없어 프로젝트를 만들 수 없어요. Git을 설치한 뒤 다시 시도해 주세요."
             case "project_add_restricted":
                 return "이 기기는 정해진 프로젝트만 쓸 수 있어 새 프로젝트를 만들 수 없어요. 컴퓨터에서 추가해 주세요."
-            case "forbidden":
+            case "forbidden", "owner_approval_required":
                 return "권한이 없어 빈 프로젝트를 만들 수 없어요. 읽기 전용이 아닌 연결인지 확인해 주세요."
             case "project_add_failed", "kit_upgrade_blocked":
                 let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
