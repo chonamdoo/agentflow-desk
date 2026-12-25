@@ -1,4 +1,4 @@
-import { expect, type Page, test } from "@playwright/test";
+import { expect, type Page, type Request, test } from "@playwright/test";
 import { startE2eServer } from "./support/server";
 
 type CapabilityEntry = { capability: string; scopeJson: string };
@@ -107,11 +107,24 @@ test("two screens changing browser capabilities detect conflicts and reload with
     expect(saveARes.status()).toBe(200);
     await expect(screenA.interactToggle).toHaveAttribute("aria-pressed", "true");
 
+    let conflictSeen = false;
+    const reloadsAfterConflict: Request[] = [];
+    pageB.on("response", (res) => {
+      if (
+        res.request().method() === "PATCH" &&
+        new URL(res.url()).pathname === botPath &&
+        res.status() === 409
+      ) {
+        conflictSeen = true;
+      }
+    });
+    pageB.on("request", (req) => {
+      if (conflictSeen && req.method() === "GET" && new URL(req.url()).pathname === botPath) {
+        reloadsAfterConflict.push(req);
+      }
+    });
     const saveBPromise = pageB.waitForResponse(
       (res) => res.request().method() === "PATCH" && new URL(res.url()).pathname === botPath,
-    );
-    const reloadBPromise = pageB.waitForResponse(
-      (res) => res.request().method() === "GET" && new URL(res.url()).pathname === botPath,
     );
     await screenB.interactToggle.click();
     const saveBRes = await saveBPromise;
@@ -120,8 +133,15 @@ test("two screens changing browser capabilities detect conflicts and reload with
     expect(saveBBody.error?.code).toBe("bot_capabilities_changed");
 
     await setLatencyB(0);
-    const reloadBRes = await reloadBPromise;
-    expect(reloadBRes.status()).toBe(200);
+    await expect
+      .poll(async () => {
+        for (const req of reloadsAfterConflict) {
+          const res = await req.response();
+          if (res !== null) return res.status();
+        }
+        return null;
+      })
+      .toBe(200);
 
     await expect(pageB.getByTestId("bot-inspector").getByRole("alert")).toContainText(
       "다른 화면에서 이 봇의 권한이 바뀌어 저장하지 않았어요.",
