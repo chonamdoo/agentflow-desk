@@ -11,7 +11,7 @@ import { useNavigate, useRouter } from "@tanstack/react-router";
 import { useRef } from "react";
 import { toast } from "sonner";
 import { usageKeys } from "@/components/usage/api";
-import { draftsLocked, useConnectionStore } from "@/stores/connection";
+import { useConnectionStore } from "@/stores/connection";
 import { useTranscriptsStore } from "@/stores/transcripts";
 import { useUiStore } from "@/stores/ui";
 import { useClient } from "./api";
@@ -273,10 +273,7 @@ export function useSessionActions(session: Session) {
       stopInFlightRef.current = false;
     },
   });
-  const writeBlockedReason = useWriteBlockedReason();
-  const hostLocked = useConnectionStore((s) => draftsLocked(s) || s.hostMode !== "normal");
-  const unarchiveBlockedReason =
-    writeBlockedReason ?? (hostLocked ? t("composer.archivedSessionRestoreBlocked") : null);
+  const unarchiveBlockedReason = useWriteBlockedReason();
   const unarchiveInFlightRef = useRef(false);
   const unarchive = useMutation({
     networkMode: "always",
@@ -487,13 +484,8 @@ export function useSessionActions(session: Session) {
         toast.error(offlineActionErrorMessage());
         return;
       }
-      const conn = useConnectionStore.getState();
-      if (conn.viewOnly) {
+      if (useConnectionStore.getState().viewOnly) {
         toast.error(t("connection.viewOnlyReadonly"));
-        return;
-      }
-      if (draftsLocked(conn) || conn.hostMode !== "normal") {
-        toast.error(t("composer.archivedSessionRestoreBlocked"));
         return;
       }
       unarchiveInFlightRef.current = true;

@@ -251,7 +251,7 @@ describe("ThreadView follow-up visibility", () => {
     fireEvent.click(restoreBtn);
     expect(unarchiveSession).toHaveBeenCalledTimes(0);
 
-    act(() => useConnectionStore.setState({ disconnected: false }));
+    act(() => useConnectionStore.setState({ disconnected: false, hostMode: "boot-hold" }));
     expect(restoreBtn.disabled).toBe(false);
     fireEvent.click(restoreBtn);
     fireEvent.click(restoreBtn);
