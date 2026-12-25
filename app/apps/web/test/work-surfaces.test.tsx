@@ -176,7 +176,7 @@ describe("work tasks outside the panel", () => {
     const api = client.workTasks;
     const board = await api?.board(pm.id);
     if (!api || !board) throw new Error("expected a work task board");
-    let finishLookup: (value: typeof board) => void = () => {};
+    let finishLookup: (value: NonNullable<typeof board>) => void = () => {};
     const readBoard = vi.spyOn(api, "board").mockReturnValue(
       new Promise<typeof board>((resolve) => {
         finishLookup = resolve;
