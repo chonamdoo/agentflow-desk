@@ -1,3 +1,4 @@
+#[cfg(any(test, feature = "test-support"))]
 mod template;
 
 use std::collections::HashSet;
@@ -106,13 +107,23 @@ impl DeskDb {
         {
             fs::create_dir_all(parent)?;
         }
-        let (conn, seeded) = template::open(db_path, migrations_dir)?;
         let data_dir = db_path.parent().filter(|p| !p.as_os_str().is_empty());
-        let personal_assist_ready = if seeded {
-            configure_connection(&conn)?;
-            finish_connection(&conn, data_dir)?
-        } else {
-            init_connection(&conn, migrations_dir, data_dir)?
+        #[cfg(any(test, feature = "test-support"))]
+        let (conn, personal_assist_ready) = {
+            let (conn, seeded) = template::open(db_path, migrations_dir)?;
+            let ready = if seeded {
+                configure_connection(&conn)?;
+                finish_connection(&conn, data_dir)?
+            } else {
+                init_connection(&conn, migrations_dir, data_dir)?
+            };
+            (conn, ready)
+        };
+        #[cfg(not(any(test, feature = "test-support")))]
+        let (conn, personal_assist_ready) = {
+            let conn = Connection::open(db_path)?;
+            let ready = init_connection(&conn, migrations_dir, data_dir)?;
+            (conn, ready)
         };
         Ok(Self {
             personal_assist_ready,

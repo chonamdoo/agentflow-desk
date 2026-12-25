@@ -384,6 +384,16 @@ mod tests {
         init_connection(&baseline, None, None)?;
         let first = DeskDb::open_in_memory(None)?;
         let second = DeskDb::open_in_memory(None)?;
+        let applied_at = |db: &DeskDb| -> Result<String, DbError> {
+            db.with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT applied_at FROM __drizzle_migrations WHERE id = 1",
+                    [],
+                    |row| row.get(0),
+                )?)
+            })
+        };
+        assert_eq!(applied_at(&first)?, applied_at(&second)?);
         first.with_conn(|conn| {
             let schema =
                 |db: &Connection| -> rusqlite::Result<Vec<(String, i64, Option<String>)>> {
@@ -398,6 +408,8 @@ mod tests {
                 "journal_mode",
                 "locking_mode",
                 "schema_version",
+                "user_version",
+                "busy_timeout",
                 "synchronous",
             ] {
                 let value = |db: &Connection| {
