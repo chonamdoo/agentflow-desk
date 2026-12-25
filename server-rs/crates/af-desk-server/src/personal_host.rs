@@ -28,6 +28,8 @@ pub(crate) const RESUME_AFTER_RESTORE: &str = "/api/personal-connections/host/re
 pub(crate) const SCHEDULES: &str = "/api/personal-connections/host/schedules";
 pub(crate) const SCHEDULES_RUN: &str = "/api/personal-connections/host/schedules/run";
 
+const READER_UNAVAILABLE: &str = "scheduled_read_reader_unavailable";
+
 const MIN_STORAGE_FREE_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_BODY: usize = 64 * 1024;
 
@@ -700,35 +702,35 @@ async fn handle_run_schedule(ctx: &Batch3Context<'_>) -> Response<Full<Bytes>> {
                 &slot_key,
                 &host_id,
                 host_epoch,
-                "completed",
-                None,
+                "failed",
+                Some(READER_UNAVAILABLE),
             )?;
-            run.status = "completed".to_string();
+            run.status = "failed".to_string();
         }
         Ok((job, run))
     })
     .await;
 
     match res {
-        Ok((job, run)) => {
-            let status = if hold_in_flight {
-                StatusCode::ACCEPTED
-            } else {
-                StatusCode::OK
-            };
-            json_response_opts(
-                status,
-                &json!({
-                    "ok": true,
-                    "status": run.status,
-                    "jobId": job.job_id,
-                    "operation": job.operation,
-                    "run": run,
-                }),
-                ctx.csp_host,
-                ctx.skip_csp,
-            )
-        }
+        Ok((_, run)) if run.status == "failed" => json_error_opts(
+            StatusCode::SERVICE_UNAVAILABLE,
+            READER_UNAVAILABLE,
+            "Nothing was read: this server has no reader for scheduled reads",
+            ctx.csp_host,
+            ctx.skip_csp,
+        ),
+        Ok((job, run)) => json_response_opts(
+            StatusCode::ACCEPTED,
+            &json!({
+                "ok": true,
+                "status": run.status,
+                "jobId": job.job_id,
+                "operation": job.operation,
+                "run": run,
+            }),
+            ctx.csp_host,
+            ctx.skip_csp,
+        ),
         Err(DbError::Conflict {
             code: "chrome_missing",
             message,

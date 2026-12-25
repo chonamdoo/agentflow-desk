@@ -61,9 +61,8 @@ export const EditQueuedMessageRequest = z.object({ text: z.string().max(200_000)
 export type EditQueuedMessageRequest = z.infer<typeof EditQueuedMessageRequest>;
 
 /**
- * `POST /api/sessions/:id/queue/:messageId/send-now`: steer the running turn with a queued
- * message (needs `capabilities.steer`). Answers 409 `no_turn` when no turn is running (the
- * queue sends it next) and 409 `unsupported` when the provider cannot steer.
+ * `POST /api/sessions/:id/queue/:messageId/send-now`: stop the running turn, if any, and send
+ * this queued message next, for every provider. The other queued messages keep their order.
  * `DELETE /api/sessions/:id/queue/:messageId` answers `{ ok: true }`; both answer 409
  * `already_sent` once delivery has taken the message.
  */
@@ -177,18 +176,18 @@ export const GitCommitRequest = z.object({
 });
 export type GitCommitRequest = z.infer<typeof GitCommitRequest>;
 
-/** `commit` is null when there was nothing to commit. */
-export const GitCommitResponse = z.object({ commit: z.string().nullable() });
+export const GitCommitResponse = z.object({ sha: z.string() });
 export type GitCommitResponse = z.infer<typeof GitCommitResponse>;
 
 /** `POST /api/sessions/:id/git/push`. */
 export const GitPushRequest = z.object({
   remote: z.string().min(1).optional(),
+  branch: z.string().min(1).optional(),
   forceWithLease: z.boolean().optional(),
 });
 export type GitPushRequest = z.infer<typeof GitPushRequest>;
 
-export const GitPushResponse = z.object({ remote: z.string(), branch: z.string() });
+export const GitPushResponse = z.object({ remote: z.string(), branch: z.string().nullable() });
 export type GitPushResponse = z.infer<typeof GitPushResponse>;
 
 /**

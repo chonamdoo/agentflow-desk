@@ -1958,6 +1958,72 @@ impl Pane {
 }
 
 #[test]
+fn web_client_factories_in_other_files_keep_guards_on_every_method() {
+    let client = r#"
+import { httpQaApi } from "./qa-api";
+export function createHttpClient() {
+  return { qa: httpQaApi(http, origin), };
+}"#;
+    let qa = r#"
+import { httpMobileApi } from "./mobile-api";
+export function httpQaApi(http: Fetcher, origin: string) {
+  return {
+    list: () => http.get("/qa/sessions", parse),
+    async open(body) { return http.post("/qa/sessions", body, parse); },
+    mobile: httpMobileApi(http),
+  };
+}"#;
+    let mobile = r#"
+export function httpMobileApi(http: Fetcher) {
+  return {
+    devices(opts) { return http.get("/qa/devices", parse, opts); },
+  };
+}"#;
+    let ui = r#"
+import { skipToken, useQuery } from "@tanstack/react-query";
+export function Page() {
+  const capabilities = useOptionalSnapshotData((s) => s.capabilities);
+  const qaCap = isCapabilityAvailable(capabilities, "qa.sessions");
+  const mobileCap = isCapabilityAvailable(capabilities, "qa.devices");
+  const sessions = useQuery({ queryFn: qaCap ? () => client.qa.list() : skipToken });
+  const devices = useQuery({ queryFn: mobileCap ? () => client.qa.mobile.devices() : skipToken });
+  return <div><button disabled={!qaCap} onClick={() => client.qa.open({})} /></div>;
+}"#;
+    let endpoints = [
+        ("GET", "/api/qa/sessions", "qa.sessions"),
+        ("POST", "/api/qa/sessions", "qa.sessions"),
+        ("GET", "/api/qa/devices", "qa.devices"),
+    ];
+    let guarded = |ui: &str| {
+        let files = BTreeMap::from([
+            ("src/lib/api/http-client.ts".into(), client.into()),
+            ("src/lib/api/qa-api.ts".into(), qa.into()),
+            ("src/lib/api/mobile-api.ts".into(), mobile.into()),
+            ("src/Page.tsx".into(), ui.into()),
+        ]);
+        let inv = analyze_sources_guard_inventory(&files).unwrap();
+        endpoints.map(|(verb, path, cap)| inv.endpoint_is_guarded("web", verb, path, cap))
+    };
+    assert_eq!(guarded(ui), [true, true, true]);
+    for (before, after, expected) in [
+        (
+            "qaCap ? () => client.qa.list() : skipToken",
+            "() => client.qa.list()",
+            [false, true, true],
+        ),
+        ("disabled={!qaCap} ", "", [true, false, true]),
+        (
+            "mobileCap ? () => client.qa.mobile.devices() : skipToken",
+            "() => client.qa.mobile.devices()",
+            [true, true, false],
+        ),
+    ] {
+        assert_eq!(ui.matches(before).count(), 1);
+        assert_eq!(guarded(&ui.replace(before, after)), expected, "{after}");
+    }
+}
+
+#[test]
 fn web_client_methods_require_matching_usable_guards_on_every_caller() {
     let api = r#"
 export function createHttpClient() {

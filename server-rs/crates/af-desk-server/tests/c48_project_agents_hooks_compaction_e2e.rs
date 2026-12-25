@@ -10,8 +10,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use af_desk_server::agent_instructions::{
     ACTIVE_INSTRUCTIONS_CLEARED_LINE, ACTIVE_INSTRUCTIONS_SECTION_HEADER,
-    ACTIVE_INSTRUCTIONS_SUPERSEDES_LINE, NO_COMMENT_POLICY_SECTION_HEADER,
-    RESPONSE_STYLE_SECTION_HEADER, discover_hooks_with_sources,
+    ACTIVE_INSTRUCTIONS_SUPERSEDES_LINE, AUTO_SKILLS_SECTION_HEADER,
+    NO_COMMENT_POLICY_SECTION_HEADER, RESPONSE_STYLE_SECTION_HEADER, discover_hooks_with_sources,
     discover_loaded_session_config_with_context,
 };
 use http::{Method, Request, StatusCode};
@@ -19,6 +19,8 @@ use http_body_util::{BodyExt, Full};
 use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
+
+mod root_instruction_fallback;
 
 const TEST_TOKEN: &str = "c48-project-hooks-compaction-token-0123456789";
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -110,6 +112,16 @@ async fn spawn_isolated_server(
     fake_provider_bin: Option<&Path>,
     current_dir: Option<&Path>,
 ) -> ChildServer {
+    spawn_isolated_server_with_env(root, home_dir, fake_provider_bin, current_dir, &[]).await
+}
+
+async fn spawn_isolated_server_with_env(
+    root: &Path,
+    home_dir: &Path,
+    fake_provider_bin: Option<&Path>,
+    current_dir: Option<&Path>,
+    extra_env: &[(&str, &str)],
+) -> ChildServer {
     let lock_home = root.join("lock");
     let data_dir = root.join("data");
     fs::create_dir_all(&lock_home).expect("lock dir");
@@ -150,6 +162,7 @@ async fn spawn_isolated_server(
     if let Some(dir) = current_dir {
         cmd.current_dir(dir);
     }
+    cmd.envs(extra_env.iter().copied());
 
     let mut child = cmd.spawn().expect("spawn af-desk-server");
     let stdout = child.stdout.take().expect("stdout pipe");
@@ -228,7 +241,7 @@ fn write_fake_provider(provider: &str, script_path: &Path, calls_dir: &Path, mod
     let dir = calls_dir.display();
     let mode_path = mode_file.display();
     let common_head = format!(
-        "#!/bin/sh\n\
+        "#!/bin/sh\nafm=; case \" $* \" in *\" exec \"*\" - \") afm=exec ;; \" -p \"*) afm=p; if [ \"$#\" -gt 1 ]; then case \"$2\" in --*) ;; *) afm= ;; esac; fi; for afa in \"$@\"; do case \"$afa\" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n \"$afm\" ]; then afi=$(/bin/cat); if [ -z \"$afi\" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ \"$afm\" = p ]; then shift; set -- -p \"$afi\" \"$@\"; else afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$afi\"; fi; fi\n\
          set -eu\n\
          CALLS_DIR=\"{dir}\"\n\
          MODE_FILE=\"{mode_path}\"\n\
@@ -728,6 +741,213 @@ async fn two_same_name_projects_isolate_instructions_agents_hooks_and_placeholde
     let _ = fs::remove_dir_all(&root);
 }
 
+async fn run_project_session(
+    port: u16,
+    provider: &str,
+    role: &str,
+    project_id: &str,
+    cwd: &Path,
+) -> (String, Value) {
+    let (st, created) = http_req(
+        port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "projectId": project_id,
+            "provider": provider,
+            "role": role,
+            "text": "Check the project",
+            "cwd": cwd.display().to_string()
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{provider} {role}: {created}");
+    let sid = created["sessionId"].as_str().expect("sid").to_string();
+    let snap = wait_for_turns_settled(port, &sid, 1).await;
+    (sid, snap)
+}
+
+fn assert_ran_at_real_location(provider: &str, call_file: &Path, real: &Path, link: &Path) {
+    let raw = fs::read_to_string(call_file).expect("captured call");
+    let real = real.display().to_string();
+    let ran_in = raw.lines().find_map(|line| line.strip_prefix("CWD="));
+    assert_eq!(ran_in, Some(real.as_str()), "{provider}: {raw}");
+    let opened_in: Vec<String> = raw
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter_map(|msg| {
+            msg.pointer("/params/cwd")?
+                .as_str()
+                .map(ToString::to_string)
+        })
+        .collect();
+    assert_eq!(opened_in.is_empty(), provider != "agy", "{provider}: {raw}");
+    assert!(
+        opened_in.iter().all(|cwd| *cwd == real),
+        "{provider}: {opened_in:?}"
+    );
+    assert!(
+        !raw.contains(&link.display().to_string()),
+        "{provider}: the linked path must not reach the CLI: {raw}"
+    );
+}
+
+#[tokio::test]
+async fn linked_project_folders_get_instructions_and_skills_while_links_inside_stay_blocked() {
+    let root = fs::canonicalize(unique_temp_dir("linked-project")).expect("canonical root");
+    let home = root.join("home");
+    let real = root.join("disk/app");
+    let leaky = root.join("disk/leaky");
+    let outside = root.join("outside");
+    for project in [&real, &leaky, &outside] {
+        fs::create_dir_all(project.join(".agent-flow")).expect("mkdir project");
+        fs::write(
+            project.join("Cargo.toml"),
+            "[package]\nname = \"linked\"\nversion = \"0.1.0\"\n",
+        )
+        .expect("write manifest");
+    }
+    let rules = |project: &Path| project.join(".agent-flow/INSTRUCTIONS.md");
+    fs::write(rules(&real), "LINKED_PROJECT_RULE_3305\n").expect("project rule");
+    fs::write(rules(&outside), "OUTSIDE_RULE_9914\n").expect("outside rule");
+    std::os::unix::fs::symlink(rules(&outside), rules(&leaky)).expect("rule link");
+    std::os::unix::fs::symlink(&outside, real.join("link-out")).expect("inner link");
+    let app_link = root.join("app");
+    let leaky_link = root.join("leaky");
+    std::os::unix::fs::symlink(&real, &app_link).expect("project link");
+    std::os::unix::fs::symlink(&leaky, &leaky_link).expect("leaky link");
+
+    for (provider, runs_pm, rejects_inner_link) in [
+        ("claude", true, true),
+        ("codex", true, false),
+        ("agy", false, false),
+    ] {
+        let srv_root = root.join(format!("srv-{provider}"));
+        let calls_dir = srv_root.join("calls");
+        fs::create_dir_all(&calls_dir).expect("calls dir");
+        let mode_file = srv_root.join("mode.txt");
+        fs::write(&mode_file, "normal").expect("mode file");
+        let fake_cli = srv_root.join(format!("fake-{provider}"));
+        write_fake_provider(provider, &fake_cli, &calls_dir, &mode_file);
+        let srv = spawn_isolated_server(&srv_root, &home, Some(&fake_cli), None).await;
+        let call_file = |n: usize| calls_dir.join(format!("call-{n}.txt"));
+        let call_count = || {
+            fs::read_to_string(calls_dir.join("count"))
+                .map_or(0, |raw| raw.trim().parse::<usize>().expect("call count"))
+        };
+
+        let mut project_ids = Vec::new();
+        for link in [&app_link, &leaky_link] {
+            let (st, created) = http_req(
+                srv.port,
+                Method::POST,
+                "/api/projects",
+                Some(json!({ "name": "Linked", "path": link.display().to_string() })),
+            )
+            .await;
+            assert_eq!(st, StatusCode::CREATED, "{created}");
+            assert_eq!(
+                created["project"]["path"].as_str(),
+                link.to_str(),
+                "the registered path must stay as the user gave it"
+            );
+            project_ids.push(created["project"]["id"].as_str().expect("pid").to_string());
+        }
+
+        let (sid, snap) =
+            run_project_session(srv.port, provider, "agent", &project_ids[0], &app_link).await;
+        assert_eq!(
+            snap["turns"][0]["status"], "completed",
+            "{provider}: {snap}"
+        );
+        assert_ran_at_real_location(provider, &call_file(1), &real, &app_link);
+        let first = read_captured_turn_text(provider, &call_file(1));
+        assert!(
+            first.contains("LINKED_PROJECT_RULE_3305"),
+            "{provider}: {first}"
+        );
+        assert!(
+            first.contains(AUTO_SKILLS_SECTION_HEADER),
+            "{provider}: {first}"
+        );
+        assert!(
+            first.contains("Detected stacks: rust"),
+            "{provider}: {first}"
+        );
+
+        let (st, sent) = http_req(
+            srv.port,
+            Method::POST,
+            &format!("/api/sessions/{sid}/messages"),
+            Some(json!({ "text": "Continue the check" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{provider}: {sent}");
+        let snap = wait_for_turns_settled(srv.port, &sid, 2).await;
+        assert_eq!(
+            snap["turns"][1]["status"], "completed",
+            "{provider}: {snap}"
+        );
+        assert_ran_at_real_location(provider, &call_file(2), &real, &app_link);
+
+        let before = call_count();
+        let (_, snap) =
+            run_project_session(srv.port, provider, "agent", &project_ids[1], &leaky_link).await;
+        assert_eq!(
+            snap["turns"][0]["status"], "completed",
+            "{provider}: {snap}"
+        );
+        let linked_rule = read_captured_turn_text(provider, &call_file(before + 1));
+        assert!(
+            !linked_rule.contains("OUTSIDE_RULE_9914"),
+            "{provider}: a linked instruction file must not be followed: {linked_rule}"
+        );
+
+        let before = call_count();
+        let (_, snap) = run_project_session(
+            srv.port,
+            provider,
+            "agent",
+            &project_ids[0],
+            &app_link.join("link-out"),
+        )
+        .await;
+        if rejects_inner_link {
+            assert_eq!(snap["turns"][0]["status"], "failed", "{provider}: {snap}");
+            assert!(
+                snap.to_string().contains("claude_isolation_path_rejected"),
+                "{provider}: {snap}"
+            );
+            assert_eq!(call_count(), before, "{provider}: the CLI must not start");
+        } else {
+            let inner = read_captured_turn_text(provider, &call_file(before + 1));
+            assert!(
+                inner.contains("LINKED_PROJECT_RULE_3305") && !inner.contains("OUTSIDE_RULE_9914"),
+                "{provider}: only the project's own rule may be loaded: {inner}"
+            );
+        }
+
+        if runs_pm {
+            let before = call_count();
+            let (_, snap) =
+                run_project_session(srv.port, provider, "pm", &project_ids[0], &app_link).await;
+            assert_eq!(
+                snap["turns"][0]["status"], "completed",
+                "{provider}: {snap}"
+            );
+            let pm = read_captured_turn_text(provider, &call_file(before + 1));
+            assert!(pm.contains("LINKED_PROJECT_RULE_3305"), "{provider}: {pm}");
+            assert!(
+                pm.contains(&real.display().to_string())
+                    && !pm.contains(&app_link.display().to_string()),
+                "{provider}: the PM must read the project at its real location: {pm}"
+            );
+        }
+    }
+
+    let _ = fs::remove_dir_all(&root);
+}
+
 #[tokio::test]
 async fn deleted_instructions_agents_and_hooks_are_never_injected_across_all_three_providers() {
     let root = unique_temp_dir("deleted-config");
@@ -871,6 +1091,7 @@ async fn deleted_instructions_agents_and_hooks_are_never_injected_across_all_thr
         wait_for_turns_settled(srv.port, &sid, 3).await;
 
         let turn3 = read_captured_turn_text(provider, &calls_dir.join("call-3.txt"));
+        assert!(turn3.contains("Turn 3 resumed steady"), "{turn3}");
         assert!(!turn3.contains("TEMP_RULE_DELETE_ME_551"));
         assert!(
             !turn3.contains(ACTIVE_INSTRUCTIONS_CLEARED_LINE),
@@ -897,6 +1118,7 @@ async fn deleted_instructions_agents_and_hooks_are_never_injected_across_all_thr
         wait_for_turns_settled(srv.port, &sid, 4).await;
 
         let turn4 = read_captured_turn_text(provider, &calls_dir.join("call-4.txt"));
+        assert!(turn4.contains("Turn 4 after compact"), "{turn4}");
         assert!(
             !turn4.contains("TEMP_RULE_DELETE_ME_551"),
             "{provider}: deleted instructions must never return after compact: {turn4}"
@@ -1137,10 +1359,14 @@ async fn compaction_model_change_cancel_and_resume_preserve_instructions_permiss
                 )
                 .await;
                 assert_eq!(st_ev, StatusCode::OK);
-                if snap_ev["items"]
-                    .to_string()
-                    .contains("src/interrupted_work.rs")
-                {
+                let evidence_saved = snap_ev["items"].as_array().is_some_and(|items| {
+                    items.iter().any(|entry| {
+                        entry["item"]["fileEvidence"]
+                            .to_string()
+                            .contains("src/interrupted_work.rs")
+                    })
+                });
+                if evidence_saved {
                     break;
                 }
                 assert!(
@@ -1231,11 +1457,7 @@ async fn compaction_model_change_cancel_and_resume_preserve_instructions_permiss
                 assert!(!turn6.contains("--dangerously-skip-permissions"), "{turn6}");
             }
             "codex" => {
-                assert!(
-                    turn6.contains("--sandbox\nread-only")
-                        || turn6.contains("sandbox_mode=\"read-only\""),
-                    "{turn6}"
-                );
+                assert!(turn6.contains("sandbox_mode=\"read-only\""), "{turn6}");
                 assert!(
                     !turn6.contains("--dangerously-bypass-approvals-and-sandbox"),
                     "{turn6}"
@@ -1357,7 +1579,7 @@ async fn codex_session_not_found_reseed_preserves_project_and_global_instruction
         "codex session_not_found reseed must preserve work items and completion evidence: {reseed_call}"
     );
     assert!(
-        reseed_call.contains("--sandbox\nread-only"),
+        reseed_call.contains("-c\nsandbox_mode=\"read-only\""),
         "codex reseed must preserve read-only permission scope: {reseed_call}"
     );
 
@@ -1611,6 +1833,7 @@ async fn post_compaction_and_restart_deleted_instructions_emit_clear_directive_o
     wait_for_turns_settled(srv.port, &sid, 4).await;
 
     let turn4 = read_captured_turn_text("codex", &calls_dir.join("call-4.txt"));
+    assert!(turn4.contains("Turn 4 steady resumed"), "{turn4}");
     assert!(
         !turn4.contains(ACTIVE_INSTRUCTIONS_CLEARED_LINE),
         "steady resumed turn after clear must omit clear directive: {turn4}"
@@ -1668,6 +1891,7 @@ async fn post_compaction_and_restart_deleted_instructions_emit_clear_directive_o
     wait_for_turns_settled(restarted.port, &sid, 7).await;
 
     let turn7 = read_captured_turn_text("codex", &calls_dir.join("call-7.txt"));
+    assert!(turn7.contains("Turn 7 steady after restart"), "{turn7}");
     assert!(
         !turn7.contains(ACTIVE_INSTRUCTIONS_CLEARED_LINE),
         "second resumed turn after restart must omit clear directive: {turn7}"

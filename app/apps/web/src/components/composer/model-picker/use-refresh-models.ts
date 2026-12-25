@@ -1,48 +1,72 @@
-import type { ProviderInfo, Snapshot } from "@codeden/contracts";
+import type { Snapshot } from "@codeden/contracts";
 import { useQueryClient } from "@tanstack/react-query";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { toast } from "sonner";
 import { useClient } from "@/lib/api";
-import { snapshotKey } from "@/lib/queries";
+import { useI18n } from "@/lib/i18n";
+import { snapshotKey, useEnabledProviders } from "@/lib/queries";
 
-/**
- * "Refresh models": ask providers for their model lists again, e.g. after a model release or
- * a CLI update. The refreshed lists replace the snapshot's at once (open pickers re-render);
- * the runner's broadcast brings them to other windows.
- */
 export function useRefreshModels() {
   const client = useClient();
   const queryClient = useQueryClient();
-  const [refreshing, setRefreshing] = useState(false);
+  const { t } = useI18n();
+  const providers = useEnabledProviders();
+  const inFlight = useRef(false);
+  const [asking, setAsking] = useState<readonly string[]>([]);
 
   const refresh = async (providerIds: readonly string[]) => {
-    if (refreshing || providerIds.length === 0) return;
-    setRefreshing(true);
-    try {
-      const results = await Promise.all(providerIds.map((id) => client.refreshModels(id)));
-      // Each answer carries every provider; take each refreshed provider from its own answer.
-      const fresh = new Map<string, ProviderInfo>();
-      results.forEach((r, i) => {
-        const provider = r.providers.find((p) => p.id === providerIds[i]);
-        if (provider) fresh.set(provider.id, provider);
-      });
-      queryClient.setQueryData<Snapshot>(snapshotKey, (s) =>
-        s
-          ? {
-              ...s,
-              runner: {
-                ...s.runner,
-                providers: s.runner.providers.map((p) => fresh.get(p.id) ?? p),
-              },
-            }
-          : s,
-      );
-    } catch (e) {
-      toast.error("Couldn't refresh the models", { description: (e as Error).message });
-    } finally {
-      setRefreshing(false);
-    }
+    if (inFlight.current || providerIds.length === 0) return;
+    inFlight.current = true;
+    setAsking(providerIds);
+    const failures = await Promise.all(
+      providerIds.map(async (id) => {
+        try {
+          const result = await client.refreshModels(id);
+          if (result.status === "failed") return { id, reason: result.error };
+          queryClient.setQueryData<Snapshot>(snapshotKey, (s) =>
+            s
+              ? {
+                  ...s,
+                  runner: {
+                    ...s.runner,
+                    providers: s.runner.providers.map((p) =>
+                      p.id === id
+                        ? {
+                            ...p,
+                            models: result.models,
+                            capabilities: {
+                              ...p.capabilities,
+                              discoveryStatus: result.status,
+                              discoveryError: null,
+                            },
+                          }
+                        : p,
+                    ),
+                  },
+                }
+              : s,
+          );
+          return null;
+        } catch (error) {
+          return { id, reason: (error as Error).message };
+        }
+      }),
+    );
+    await queryClient.invalidateQueries({ queryKey: snapshotKey });
+    inFlight.current = false;
+    setAsking([]);
+    const name = (id: string) => providers.find((p) => p.id === id)?.displayName ?? id;
+    providerIds.forEach((id, index) => {
+      const failure = failures[index];
+      if (failure) {
+        toast.error(t("models.refreshFailed", { name: name(id) }), {
+          description: failure.reason ?? undefined,
+        });
+      } else {
+        toast.success(t("models.refreshed", { name: name(id) }));
+      }
+    });
   };
 
-  return { refresh, refreshing };
+  return { refresh, asking, refreshing: asking.length > 0 };
 }

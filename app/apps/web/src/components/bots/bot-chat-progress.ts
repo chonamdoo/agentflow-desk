@@ -3,7 +3,7 @@ import {
   BotChatProgressEvent as BotChatProgressEventSchema,
   type BotChatProgressPayload,
 } from "@codeden/contracts";
-import { useCallback, useSyncExternalStore } from "react";
+import { useSyncExternalStore } from "react";
 import {
   isBotChatRowTerminal,
   resolveBotChatPhaseMeta,
@@ -242,18 +242,25 @@ export function resolveActiveBotChatProgress(
   return null;
 }
 
+function subscribeToProgress(notify: () => void): () => void {
+  storeListeners.add(notify);
+  return () => {
+    storeListeners.delete(notify);
+  };
+}
+
+export function useAnsweringBotIds(): string {
+  return useSyncExternalStore(subscribeToProgress, () =>
+    [...new Set([...activeByScope.values()].map((entry) => entry.botId))].sort().join("\0"),
+  );
+}
+
 export function useBotChatProgress(
   botId: string | null,
   conversationId: string | null,
   messages: readonly BotChatMessageRow[],
 ): BotChatProgressSnapshot | null {
-  const subscribe = useCallback((notify: () => void) => {
-    storeListeners.add(notify);
-    return () => {
-      storeListeners.delete(notify);
-    };
-  }, []);
-  const liveSnapshot = useSyncExternalStore(subscribe, () =>
+  const liveSnapshot = useSyncExternalStore(subscribeToProgress, () =>
     selectActiveProgressSnapshot(botId, conversationId),
   );
   return resolveActiveBotChatProgress(botId, conversationId, messages, liveSnapshot);

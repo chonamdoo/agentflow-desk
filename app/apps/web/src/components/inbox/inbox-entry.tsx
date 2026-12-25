@@ -1,4 +1,4 @@
-import { type InboxItem, type InboxItemKind, InboxSettlement } from "@codeden/contracts";
+import { type InboxItem, type InboxItemKind, isKnownInboxItemKind } from "@codeden/contracts";
 import { Link, useRouter } from "@tanstack/react-router";
 import { ArrowUpRight, CircleDot, GitPullRequest } from "lucide-react";
 import type * as React from "react";
@@ -19,14 +19,15 @@ import type { KeyValueItem } from "@/components/ui/card";
 import type { DsIconName } from "@/components/ui/ds-icon";
 import { Skeleton } from "@/components/ui/skeleton";
 import { ago } from "@/lib/format";
-import { useI18n } from "@/lib/i18n";
-import { isAfInboxItem } from "@/lib/inbox";
+import { type MessageKey, useI18n } from "@/lib/i18n";
+import { isAfInboxItem, isBudgetAlert } from "@/lib/inbox";
 import { platform } from "@/lib/platform";
 import { useProject, useTranscript } from "@/lib/queries";
 import { hasLoadedRootTurn, type TranscriptState } from "@/lib/transcript/reducer";
 import { cn } from "@/lib/utils";
 import { FactoryInboxCard, factoryInboxKind } from "./factory-inbox";
 import { InboxActions, PrReviewStatus } from "./inbox-actions";
+import { SettledLine } from "./settled-line";
 import { TriageCard } from "./triage-card";
 
 function planBefore(transcript: TranscriptState, itemId: string): string | undefined {
@@ -85,11 +86,6 @@ function MirroredRequest({ item }: { item: InboxItem }) {
   );
 }
 
-function settledNote(item: InboxItem): string | null {
-  const parsed = InboxSettlement.safeParse(item.resolution);
-  return parsed.success ? parsed.data.note : null;
-}
-
 export function inboxEntryId(itemId: string): string {
   return `inbox-item-${itemId}`;
 }
@@ -101,8 +97,8 @@ export interface InboxKindMeta {
   tone: DsStatusTone;
   icon: DsIconName;
   label: string;
-  opensOn: string;
-  resolvesVia: string;
+  opensOn: MessageKey;
+  resolvesVia: MessageKey;
   botState: BotCharacterState;
   silhouette: BotSilhouette;
 }
@@ -112,8 +108,8 @@ export const INBOX_KIND_SPEC: Record<InboxItemKind, InboxKindMeta> = {
     tone: "done",
     icon: "ready",
     label: "pr_review",
-    opensOn: "All required checks pass and PR is ready",
-    resolvesVia: "Review and merge PR",
+    opensOn: "inbox.opensOn.pr_review",
+    resolvesVia: "inbox.resolvesVia.pr_review",
     botState: "READY_TO_MERGE",
     silhouette: "hex",
   },
@@ -121,8 +117,8 @@ export const INBOX_KIND_SPEC: Record<InboxItemKind, InboxKindMeta> = {
     tone: "needs",
     icon: "needs",
     label: "approval",
-    opensOn: "Run requested an approval gate",
-    resolvesVia: "Approve or decline action",
+    opensOn: "inbox.opensOn.approval",
+    resolvesVia: "inbox.resolvesVia.approval",
     botState: "NEEDS_YOU",
     silhouette: "hex",
   },
@@ -130,8 +126,8 @@ export const INBOX_KIND_SPEC: Record<InboxItemKind, InboxKindMeta> = {
     tone: "needs",
     icon: "needs",
     label: "spec_approval",
-    opensOn: "Spec draft awaits human confirmation",
-    resolvesVia: "Approve spec or request revision",
+    opensOn: "inbox.opensOn.spec_approval",
+    resolvesVia: "inbox.resolvesVia.spec_approval",
     botState: "NEEDS_YOU",
     silhouette: "circle",
   },
@@ -139,8 +135,8 @@ export const INBOX_KIND_SPEC: Record<InboxItemKind, InboxKindMeta> = {
     tone: "needs",
     icon: "needs",
     label: "question",
-    opensOn: "Worker paused on an explicit question",
-    resolvesVia: "Select option or submit answer",
+    opensOn: "inbox.opensOn.question",
+    resolvesVia: "inbox.resolvesVia.question",
     botState: "NEEDS_YOU",
     silhouette: "circle",
   },
@@ -148,8 +144,8 @@ export const INBOX_KIND_SPEC: Record<InboxItemKind, InboxKindMeta> = {
     tone: "needs",
     icon: "needs",
     label: "triage",
-    opensOn: "PM classified an issue as ready",
-    resolvesVia: "Accept or decline triage",
+    opensOn: "inbox.opensOn.triage",
+    resolvesVia: "inbox.resolvesVia.triage",
     botState: "NEEDS_YOU",
     silhouette: "circle",
   },
@@ -157,8 +153,8 @@ export const INBOX_KIND_SPEC: Record<InboxItemKind, InboxKindMeta> = {
     tone: "failed",
     icon: "blocked",
     label: "run_failed",
-    opensOn: "Run stopped with a failure status",
-    resolvesVia: "Retry, cancel, or inspect failure",
+    opensOn: "inbox.opensOn.run_failed",
+    resolvesVia: "inbox.resolvesVia.run_failed",
     botState: "BLOCKED",
     silhouette: "shield",
   },
@@ -166,8 +162,8 @@ export const INBOX_KIND_SPEC: Record<InboxItemKind, InboxKindMeta> = {
     tone: "failed",
     icon: "blocked",
     label: "attach_failed",
-    opensOn: "Could not attach to target session",
-    resolvesVia: "Reconnect or close session",
+    opensOn: "inbox.opensOn.attach_failed",
+    resolvesVia: "inbox.resolvesVia.attach_failed",
     botState: "BLOCKED",
     silhouette: "shield",
   },
@@ -175,8 +171,8 @@ export const INBOX_KIND_SPEC: Record<InboxItemKind, InboxKindMeta> = {
     tone: "needs",
     icon: "needs",
     label: "attach_stalled",
-    opensOn: "진전 없는 턴이 이어져 워커 연결이 멈춤",
-    resolvesVia: "다시 붙이기 실행 또는 작업 상태 변경",
+    opensOn: "inbox.opensOn.attach_stalled",
+    resolvesVia: "inbox.resolvesVia.attach_stalled",
     botState: "NEEDS_YOU",
     silhouette: "shield",
   },
@@ -184,8 +180,8 @@ export const INBOX_KIND_SPEC: Record<InboxItemKind, InboxKindMeta> = {
     tone: "refusal",
     icon: "controller",
     label: "conflict",
-    opensOn: "Parallel runs modified overlapping files",
-    resolvesVia: "Choose winning branch or abort",
+    opensOn: "inbox.opensOn.conflict",
+    resolvesVia: "inbox.resolvesVia.conflict",
     botState: "PAUSED",
     silhouette: "tri",
   },
@@ -193,8 +189,8 @@ export const INBOX_KIND_SPEC: Record<InboxItemKind, InboxKindMeta> = {
     tone: "refusal",
     icon: "controller",
     label: "setup_change",
-    opensOn: "Configuration or scope boundary changed",
-    resolvesVia: "Acknowledge setup diff",
+    opensOn: "inbox.opensOn.setup_change",
+    resolvesVia: "inbox.resolvesVia.setup_change",
     botState: "PAUSED",
     silhouette: "tri",
   },
@@ -202,8 +198,8 @@ export const INBOX_KIND_SPEC: Record<InboxItemKind, InboxKindMeta> = {
     tone: "refusal",
     icon: "controller",
     label: "cleanup_failed",
-    opensOn: "Worktree or process cleanup needs reconcile",
-    resolvesVia: "Run af reconcile",
+    opensOn: "inbox.opensOn.cleanup_failed",
+    resolvesVia: "inbox.resolvesVia.cleanup_failed",
     botState: "PAUSED",
     silhouette: "tri",
   },
@@ -211,8 +207,8 @@ export const INBOX_KIND_SPEC: Record<InboxItemKind, InboxKindMeta> = {
     tone: "done",
     icon: "ready",
     label: "spot_check",
-    opensOn: "Completed run queued for spot check",
-    resolvesVia: "Confirm or reopen",
+    opensOn: "inbox.opensOn.spot_check",
+    resolvesVia: "inbox.resolvesVia.spot_check",
     botState: "READY_TO_MERGE",
     silhouette: "hex",
   },
@@ -220,8 +216,8 @@ export const INBOX_KIND_SPEC: Record<InboxItemKind, InboxKindMeta> = {
     tone: "idle",
     icon: "idle",
     label: "automation_result",
-    opensOn: "Scheduled automation finished",
-    resolvesVia: "Review and dismiss notice",
+    opensOn: "inbox.opensOn.automation_result",
+    resolvesVia: "inbox.resolvesVia.automation_result",
     botState: "IDLE",
     silhouette: "cloud",
   },
@@ -229,12 +225,18 @@ export const INBOX_KIND_SPEC: Record<InboxItemKind, InboxKindMeta> = {
     tone: "idle",
     icon: "idle",
     label: "message",
-    opensOn: "Bot posted an unverified summary note",
-    resolvesVia: "Dismiss notice",
+    opensOn: "inbox.opensOn.message",
+    resolvesVia: "inbox.resolvesVia.message",
     botState: "IDLE",
     silhouette: "circle",
   },
 };
+
+export function inboxKindMeta(kind: InboxItem["kind"]): InboxKindMeta & { known: boolean } {
+  return isKnownInboxItemKind(kind)
+    ? { ...INBOX_KIND_SPEC[kind], known: true }
+    : { ...INBOX_KIND_SPEC.message, known: false };
+}
 
 export function InboxEntry({
   item,
@@ -252,11 +254,11 @@ export function InboxEntry({
   onOpenDetail?: () => void;
 }) {
   const project = useProject(item.projectId);
-  const { t } = useI18n();
+  const { lang, t } = useI18n();
   const resolved = item.status !== "open";
   const isAfItem = isAfInboxItem(item);
   const mirrors = item.kind === "approval" || item.kind === "question";
-  const kindMeta = INBOX_KIND_SPEC[item.kind];
+  const kindMeta = inboxKindMeta(item.kind);
 
   const verifiedRows: KeyValueItem[] = [
     ...(item.pr
@@ -313,10 +315,12 @@ export function InboxEntry({
         {project && <ProjectTile project={project} />}
         <span className="font-medium text-foreground/80">{project?.name ?? t("inbox.global")}</span>
         <span className="text-muted-foreground/40">·</span>
-        <span className="tabular-nums">{ago(item.createdAt)}</span>
-        <Badge tone={kindMeta.tone} icon={kindMeta.icon}>
-          {kindMeta.label}
-        </Badge>
+        <span className="tabular-nums">{ago(item.createdAt, lang)}</span>
+        {kindMeta.known && (
+          <Badge tone={kindMeta.tone} icon={kindMeta.icon}>
+            {kindMeta.label}
+          </Badge>
+        )}
         <span className="badge plain" style={{ "--tone": "var(--idle)" } as React.CSSProperties}>
           {isAfItem ? t("inbox.badgeAf") : t("inbox.badgeNotice")}
         </span>
@@ -397,7 +401,7 @@ export function InboxEntry({
               <div className="rounded-[var(--r-lg,12px)] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--surface))] px-3 py-2 text-[13px]">
                 <Markdown>{item.body}</Markdown>
               </div>
-            ) : item.kind === "message" ? (
+            ) : item.kind === "message" && !isBudgetAlert(item) ? (
               <div className="bot-prose" data-slot="bot-prose" data-authority="untrusted-bot-text">
                 <span className="bh">{t("inbox.agentReportUnverified")}</span>
                 <p className="m-0 whitespace-pre-wrap break-words">{item.body}</p>
@@ -413,12 +417,7 @@ export function InboxEntry({
               <InboxActions item={item} />
             </div>
           )}
-          {resolved && (
-            <p className="text-2xs font-medium text-[var(--done,var(--status-done))]">
-              {t("inbox.resolved", { ago: item.resolvedAt ? ago(item.resolvedAt) : "" }).trim()}
-              {settledNote(item) && ` · ${settledNote(item)}`}
-            </p>
-          )}
+          {resolved && <SettledLine item={item} />}
         </div>
       )}
     </article>

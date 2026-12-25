@@ -125,7 +125,7 @@ export const FactoryAnalysisReport = z
 export type FactoryAnalysisReport = z.infer<typeof FactoryAnalysisReport>;
 
 /**
- * Where a feature's spec is in its approval (`FactoryTuning.specApproval`, software factory only):
+ * Where a feature's spec is in its approval (`FactoryLimits.specApproval`, software factory only):
  * `pending` (a person approves it or asks for changes before it is built), `approved` (the
  * builder implements it), `changes_requested` (the builder revises its analysis and submits it
  * again, which makes it `pending` once more).
@@ -251,8 +251,6 @@ export function pipelineStep(item: PipelineStepInput): PipelineStep {
       return "stopped";
   }
 }
-
-// ---------------------------------------------------------------- the dark factory's scout
 
 /**
  * The scout's review areas: what its area reviewers look at, one long-lived reviewer session per
@@ -445,8 +443,6 @@ export const ScoutStatus = z.object({
   heldFollowUps: z.array(HeldFollowUp).default([]),
 });
 export type ScoutStatus = z.infer<typeof ScoutStatus>;
-
-// ---------------------------------------------------------------- your decisions
 
 /** Let an ignored issue from an untrusted author in (it is never merged automatically). */
 export const FactoryAdmitRequest = z.object({

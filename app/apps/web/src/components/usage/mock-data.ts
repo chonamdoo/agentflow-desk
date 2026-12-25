@@ -289,17 +289,6 @@ export const mockUsageApi: UsageApi = {
       },
     ],
   }),
-  project: async (projectId) => ({
-    projectId,
-    todayUsd: 4.2,
-    last7Usd: 38.6,
-    monthUsd: 61.1,
-    estimated: false,
-    dailyUsd: Array.from({ length: 14 }, (_, i) => daily("2026-11-02", i) * 0.5),
-    topModel: "claude-opus-5-5",
-    budgets: [],
-    billing: { claude: "subscription" },
-  }),
   limits: async () => ({
     windows: [
       {

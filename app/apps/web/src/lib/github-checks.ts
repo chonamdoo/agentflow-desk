@@ -1,4 +1,5 @@
 import type { GithubCheck, GithubChecksSummary } from "@codeden/contracts";
+import { type MessageKey, t } from "@/lib/i18n";
 
 /**
  * What one GitHub check (a check run or a commit status) looks like to the user. Every raw
@@ -21,23 +22,23 @@ export type CheckState =
 export type CheckTone = "running" | "waiting" | "done" | "failed" | "muted";
 
 export interface CheckStateInfo {
-  label: string;
+  label: MessageKey;
   tone: CheckTone;
   /** Still going: not finished yet. */
   active: boolean;
 }
 
 export const CHECK_STATES: Record<CheckState, CheckStateInfo> = {
-  running: { label: "Running", tone: "running", active: true },
-  queued: { label: "Queued", tone: "waiting", active: true },
-  passed: { label: "Passed", tone: "done", active: false },
-  failed: { label: "Failed", tone: "failed", active: false },
-  skipped: { label: "Skipped", tone: "muted", active: false },
-  neutral: { label: "Neutral", tone: "muted", active: false },
-  cancelled: { label: "Cancelled", tone: "muted", active: false },
-  timed_out: { label: "Timed out", tone: "failed", active: false },
-  action_required: { label: "Action required", tone: "waiting", active: false },
-  stale: { label: "Stale", tone: "muted", active: false },
+  running: { label: "status.githubCheck.running", tone: "running", active: true },
+  queued: { label: "status.githubCheck.queued", tone: "waiting", active: true },
+  passed: { label: "status.githubCheck.passed", tone: "done", active: false },
+  failed: { label: "status.githubCheck.failed", tone: "failed", active: false },
+  skipped: { label: "status.githubCheck.skipped", tone: "muted", active: false },
+  neutral: { label: "status.githubCheck.neutral", tone: "muted", active: false },
+  cancelled: { label: "status.githubCheck.cancelled", tone: "muted", active: false },
+  timed_out: { label: "status.githubCheck.timed_out", tone: "failed", active: false },
+  action_required: { label: "status.githubCheck.action_required", tone: "waiting", active: false },
+  stale: { label: "status.githubCheck.stale", tone: "muted", active: false },
 };
 
 /** Check-run statuses that mean "waiting to start". */
@@ -71,7 +72,7 @@ export function checkState(status: string, conclusion: string | null): CheckStat
 }
 
 export function checkLabel(status: string, conclusion: string | null): string {
-  return CHECK_STATES[checkState(status, conclusion)].label;
+  return t(CHECK_STATES[checkState(status, conclusion)].label);
 }
 
 /** Counts of a PR's checks by what they show, for the progress bar. */
@@ -114,11 +115,11 @@ export function summaryState(summary: GithubChecksSummary): CheckState | null {
 
 /** One-line description of a PR's checks for tooltips and screen readers. */
 export function summaryLabel(summary: GithubChecksSummary): string {
-  if (summary.state === "none" || summary.total === 0) return "No checks";
+  if (summary.state === "none" || summary.total === 0) return t("status.githubCheck.none");
   const b = checksBreakdown(summary.checks);
-  const parts = [`${summary.passed}/${summary.total} checks passed`];
-  if (summary.failed) parts.push(`${summary.failed} failed`);
-  if (b.running) parts.push(`${b.running} running`);
-  if (b.queued) parts.push(`${b.queued} queued`);
+  const parts = [t("status.checks.passed", { passed: summary.passed, total: summary.total })];
+  if (summary.failed) parts.push(t("status.checks.failed", { count: summary.failed }));
+  if (b.running) parts.push(t("status.checks.running", { count: b.running }));
+  if (b.queued) parts.push(t("status.checks.queued", { count: b.queued }));
   return parts.join(", ");
 }

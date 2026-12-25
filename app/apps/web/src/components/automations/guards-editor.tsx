@@ -6,7 +6,6 @@ import { isCapabilityAvailable } from "@/lib/capabilities";
 import { useI18n } from "@/lib/i18n";
 import { useOptionalSnapshotData } from "@/lib/queries";
 import { Field, Segmented, ToggleSwitch } from "./form-bits";
-import { OVERLAP_HELP, OVERLAP_LABEL } from "./meta";
 
 const POLICIES: OverlapPolicy[] = ["skip-if-running", "queue", "run-anyway"];
 
@@ -35,22 +34,25 @@ export function GuardsEditor({
   const quiet = guards.quietHours;
   return (
     <div className="space-y-4">
-      <Field label="When matching work is still running" help={OVERLAP_HELP[guards.overlapPolicy]}>
+      <Field
+        label={t("automations.guards.overlap")}
+        help={t(`automations.guards.help.${guards.overlapPolicy}`)}
+      >
         <Segmented
-          label="Overlap policy"
+          label={t("automations.guards.overlapPolicy")}
           value={guards.overlapPolicy}
           disabled={disabled}
           onChange={(overlapPolicy) => onChange({ ...guards, overlapPolicy })}
-          options={POLICIES.map((p) => ({ id: p, label: OVERLAP_LABEL[p] }))}
+          options={POLICIES.map((p) => ({ id: p, label: t(`automations.guards.${p}`) }))}
         />
       </Field>
       {extendedGuardsAvailable && (
         <div data-testid="automation-extended-guards" className="space-y-4">
           <div className="grid gap-4 sm:grid-cols-2">
             <Field
-              label="Concurrent runs"
+              label={t("automations.guards.concurrent")}
               htmlFor={`${id}-conc`}
-              help="Runs of this automation at once in a project."
+              help={t("automations.guards.concurrentHelp")}
             >
               <NumberField
                 id={`${id}-conc`}
@@ -58,11 +60,11 @@ export function GuardsEditor({
                 value={guards.maxConcurrent}
                 disabled={disabled}
                 onChange={(maxConcurrent) => onChange({ ...guards, maxConcurrent })}
-                className="w-28 text-[13px]"
+                className="w-28 t-ui"
               />
             </Field>
             <Field
-              label="Most runs per day"
+              label={t("automations.guards.maxPerDay")}
               htmlFor={`${id}-day`}
               help={t("automations.guards.maxPerDayHelp")}
             >
@@ -71,22 +73,22 @@ export function GuardsEditor({
                 optional
                 min={1}
                 value={guards.maxPerDay}
-                placeholder="No limit"
+                placeholder={t("automations.guards.noLimit")}
                 disabled={disabled}
                 onChange={(maxPerDay) => onChange({ ...guards, maxPerDay })}
-                className="w-28 text-[13px]"
+                className="w-28 t-ui"
               />
             </Field>
           </div>
           <Field
-            label="Quiet hours"
-            help={`No scheduled or event runs inside this window (runs are recorded as skipped). Times in ${quiet?.timezone ?? projectTimezone}.`}
+            label={t("automations.guards.quiet")}
+            help={t("automations.guards.quietHelp", { tz: quiet?.timezone ?? projectTimezone })}
           >
             <div className="flex flex-wrap items-center gap-2">
               <ToggleSwitch
                 checked={quiet !== null}
                 disabled={disabled}
-                aria-label="Quiet hours"
+                aria-label={t("automations.guards.quiet")}
                 onCheckedChange={(on) =>
                   onChange({ ...guards, quietHours: on ? { start: "22:00", end: "07:00" } : null })
                 }
@@ -95,24 +97,26 @@ export function GuardsEditor({
                 <>
                   <Input
                     type="time"
-                    aria-label="Quiet from"
+                    aria-label={t("automations.guards.quietFrom")}
                     value={quiet.start}
                     disabled={disabled}
                     onChange={(e) =>
                       onChange({ ...guards, quietHours: { ...quiet, start: e.target.value } })
                     }
-                    className="w-28 text-[13px]"
+                    className="w-28 t-ui"
                   />
-                  <span className="text-2xs text-muted-foreground">to</span>
+                  <span className="text-2xs text-muted-foreground">
+                    {t("automations.guards.quietTo")}
+                  </span>
                   <Input
                     type="time"
-                    aria-label="Quiet until"
+                    aria-label={t("automations.guards.quietUntil")}
                     value={quiet.end}
                     disabled={disabled}
                     onChange={(e) =>
                       onChange({ ...guards, quietHours: { ...quiet, end: e.target.value } })
                     }
-                    className="w-28 text-[13px]"
+                    className="w-28 t-ui"
                   />
                 </>
               )}
@@ -121,15 +125,15 @@ export function GuardsEditor({
           <div className="flex items-start gap-2.5 text-xs">
             <ToggleSwitch
               checked={guards.catchUpMissed}
-              aria-label="Catch up a missed run"
+              aria-label={t("automations.guards.catchUp")}
               disabled={disabled}
               onCheckedChange={(catchUpMissed) => onChange({ ...guards, catchUpMissed })}
               className="mt-0.5"
             />
             <span>
-              Catch up a missed run
+              {t("automations.guards.catchUp")}
               <span className="block text-3xs text-muted-foreground">
-                When AgentFlow was off or asleep at the scheduled time, run once when it is back.
+                {t("automations.guards.catchUpHelp")}
               </span>
             </span>
           </div>
