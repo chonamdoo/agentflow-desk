@@ -192,6 +192,12 @@ class PersonalAssistRepositoryImplTest {
             assertEquals("010-1234-5678", contact["phone"]!!.jsonPrimitive.content)
             assertFalse(capturedBodies[0].contains("secret@example.com"))
             assertFalse(capturedBodies[0].contains("비공개조직"))
+
+            val denied = repo.respondToDeviceQuery(request = req, accepted = false)
+            assertTrue(denied is PersonalAssistResult.Success)
+            val deniedJson = Json.parseToJsonElement(capturedBodies[1]).jsonObject
+            assertEquals("denied", deniedJson["decision"]!!.jsonPrimitive.content)
+            assertFalse(deniedJson.containsKey("payload"))
         }
     }
 

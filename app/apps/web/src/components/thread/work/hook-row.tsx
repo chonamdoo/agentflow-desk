@@ -39,7 +39,7 @@ function exitText(run: HookRun): string | undefined {
 
 function Output({ run }: { run: HookRun }) {
   return (
-    <div className="mt-[var(--s1u)] mb-[var(--s2u)] ml-[var(--s6u)] space-y-[var(--s1u)] rounded-lg border border-border bg-surface p-2.5 font-mono text-[11.5px] wrap-anywhere text-muted-foreground">
+    <div className="mt-[var(--s1u)] mb-[var(--s2u)] ml-[var(--s6u)] space-y-[var(--s1u)] rounded-lg border border-border bg-surface p-2.5 font-mono text-[length:var(--t-2xs)] wrap-anywhere text-muted-foreground">
       {run.source && (
         <p className="truncate text-3xs" title={run.source}>
           {run.source}

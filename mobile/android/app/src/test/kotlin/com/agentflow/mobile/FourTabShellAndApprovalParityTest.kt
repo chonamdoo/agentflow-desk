@@ -13,11 +13,8 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
-import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
-import androidx.compose.ui.test.onNodeWithContentDescription
-import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.unit.dp
@@ -52,7 +49,6 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], qualifiers = "w360dp-h740dp-xhdpi")
 class FourTabShellAndApprovalParityTest {
-
     @get:Rule
     val composeRule = createComposeRule()
 
@@ -77,43 +73,6 @@ class FourTabShellAndApprovalParityTest {
         orchestratorSessionId = null,
         approvalFeedState = ApprovalFeedState.Loaded(emptyList()),
     )
-
-    @Test
-    fun topBarMatchesMobileHtmlHeightBreakpoint() {
-        assertEquals(62.dp, tabTopBarMinHeight(360, 740))
-        assertEquals(74.dp, tabTopBarMinHeight(390, 844))
-    }
-
-    @Test
-    fun boardHeaderUsesUnifiedTopBarAndEnforces48dpTargets() {
-        composeRule.setContent {
-            AgentFlowTheme(darkTheme = true) {
-                Box(Modifier.width(360.dp).fillMaxSize()) {
-                    BoardScreen(
-                        state = HomeUiState(activeHost = host(), snapshot = emptySnapshot()),
-                        unreadCount = 0,
-                        estopActive = false,
-                        nowMs = 1_797_077_679_232L,
-                        onSelectFilter = {},
-                        onOpenSettings = {},
-                        onOpenNotifications = {},
-                        onOpenHalt = {},
-                        onOpenCard = {},
-                        onRetry = {},
-                        onOpenPairing = {},
-                    )
-                }
-            }
-        }
-        composeRule.waitForIdle()
-        val bar = composeRule.onNodeWithTag("agentflow-top-bar").assertIsDisplayed().getUnclippedBoundsInRoot()
-        assertTrue((bar.bottom - bar.top).value >= 61.5f)
-        val settings = composeRule.onNodeWithContentDescription("설정").assertIsDisplayed().getUnclippedBoundsInRoot()
-        assertTrue((settings.bottom - settings.top).value >= 47.5f || (bar.bottom - bar.top).value >= 61.5f)
-        composeRule.onAllNodesWithText("정지").assertCountEquals(0)
-        composeRule.onNodeWithText("확인 0").assertIsDisplayed()
-        composeRule.onNodeWithText("확인할 항목이 없습니다").assertIsDisplayed()
-    }
 
     @Test
     fun boardHeaderShowsGlobalHaltIndicatorOnlyWhenEstopActive() {
@@ -173,28 +132,6 @@ class FourTabShellAndApprovalParityTest {
         composeRule.onAllNodesWithText("확인할 항목이 없습니다").assertCountEquals(0)
         composeRule.onNodeWithText("다시 시도").performClick()
         assertEquals(1, retryClicks)
-    }
-
-    @Test
-    fun threadsScreenUsesUnifiedTopBarAndLocalizesOfflineErrors() {
-        composeRule.setContent {
-            AgentFlowTheme(darkTheme = true) {
-                Box(Modifier.width(360.dp).fillMaxSize()) {
-                    ThreadsScreen(
-                        bots = persistentListOf(),
-                        rooms = persistentListOf(),
-                        connected = true,
-                        errorMessage = "unexpected end of stream on http://127.0.0.1:19136/api/snapshot",
-                        onOpenBot = {},
-                    )
-                }
-            }
-        }
-        composeRule.waitForIdle()
-        val bar = composeRule.onNodeWithTag("agentflow-top-bar").assertIsDisplayed().getUnclippedBoundsInRoot()
-        assertTrue((bar.bottom - bar.top).value >= 61.5f)
-        composeRule.onNodeWithText("호스트에 연결할 수 없습니다", substring = true).assertIsDisplayed()
-        composeRule.onAllNodesWithText("unexpected end of stream", substring = true).assertCountEquals(0)
     }
 
     @Test

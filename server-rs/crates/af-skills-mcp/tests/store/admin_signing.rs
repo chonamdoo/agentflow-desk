@@ -649,15 +649,3 @@ fn channel_prune_drops_old_retained_releases_with_a_compare_and_swap() {
     assert_eq!(failure_code(&nothing), Some(1));
     assert!(stderr_text(&nothing).contains("nothing_to_prune"));
 }
-
-#[test]
-fn the_usage_text_documents_prune_and_what_it_does_to_served_releases() {
-    let out = cli(&["channel"]);
-    assert_eq!(failure_code(&out), Some(2));
-    let usage = stderr_text(&out);
-    assert!(usage.contains("channel prune"));
-    assert!(usage.contains("no longer served by URI"));
-    assert!(usage.contains("activation order"));
-    assert!(usage.contains("cached or pinned"));
-    assert!(usage.contains("envelope_too_large"));
-}

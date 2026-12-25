@@ -70,11 +70,9 @@ fn parse_af_coding_provider(raw: &str) -> Result<AfCodingProvider, GradeDPresetE
     match SupportedProvider::from_id(&normalized) {
         Ok(SupportedProvider::Claude) => Ok(AfCodingProvider::Claude),
         Ok(SupportedProvider::Codex) => Ok(AfCodingProvider::Codex),
-        Ok(SupportedProvider::Agy) | Err(_) => {
-            Err(GradeDPresetError::UnsupportedAfCodingProvider {
-                provider: normalized,
-            })
-        }
+        _ => Err(GradeDPresetError::UnsupportedAfCodingProvider {
+            provider: normalized,
+        }),
     }
 }
 
