@@ -810,6 +810,11 @@ pub enum BackendMsg {
         progress: Option<BotChatProgress>,
     },
     BotScopeChanged(String),
+    BotPageChanged {
+        bot_id: String,
+        page_id: String,
+        revoked: bool,
+    },
     BotPagesLoaded {
         bot_id: String,
         serial: u64,
@@ -1263,6 +1268,7 @@ impl BackendMsg {
                 | Self::SessionArchived { .. }
                 | Self::BotModelPatchFailed { .. }
                 | Self::BotPagesLoaded { .. }
+                | Self::BotPageChanged { .. }
                 | Self::BotPageRevoked { .. }
                 | Self::BotDashboardLoaded { .. }
                 | Self::BotMemoryLoaded { .. }
@@ -12385,6 +12391,15 @@ pub fn map_realtime_notice_to_backend_msg(
         RealtimeNotice::BotGenUiBlock { bot_id, .. } => {
             Some(BackendMsg::BotGenUiBlockChanged(bot_id))
         }
+        RealtimeNotice::BotPageUpdated {
+            bot_id,
+            page_id,
+            revoked,
+        } => Some(BackendMsg::BotPageChanged {
+            bot_id,
+            page_id,
+            revoked,
+        }),
         RealtimeNotice::BotBrowserStep(ev) => Some(BackendMsg::BotBrowserStep(ev)),
         RealtimeNotice::BotBrowserWall(ev) => Some(BackendMsg::BotBrowserWall(ev)),
         RealtimeNotice::BotChatDelta {
