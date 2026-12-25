@@ -105,9 +105,9 @@ server-rs/crates/af-journey-runner/src/fake_cli.rs 30
 server-rs/crates/af-journey-runner/src/main.rs 1
 server-rs/crates/af-journey-runner/src/self_test.rs 2
 server-rs/crates/af-journey-runner/src/state_model.rs 18
-server-rs/crates/af-policy/src/review_policy.rs 3
+server-rs/crates/af-policy/src/review_policy.rs 2
 server-rs/crates/af-protocol/src/policy.rs 3
 server-rs/crates/af-protocol/src/usage.rs 1
 server-rs/crates/af-review-gate/src/submission.rs 5
-server-rs/crates/af-skill-bundle/src/materialize.rs 21
+server-rs/crates/af-skill-bundle/src/materialize.rs 18
 server-rs/crates/af-skills-mcp/src/publish.rs 9
