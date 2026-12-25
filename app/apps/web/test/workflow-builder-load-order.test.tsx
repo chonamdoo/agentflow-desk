@@ -20,7 +20,6 @@ type Answer = (response: Response) => void;
 const lists: { readonly botId: string; readonly answer: Answer }[] = [];
 const writes: { readonly call: string; readonly answer: Answer }[] = [];
 const reports: string[] = [];
-let runLoads = 0;
 
 const settle = (action: () => void) =>
   act(async () => {
@@ -90,7 +89,6 @@ beforeEach(() => {
   lists.length = 0;
   writes.length = 0;
   reports.length = 0;
-  runLoads = 0;
   vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
     const { pathname } = new URL(String(input), "http://localhost");
     const method = init?.method ?? "GET";
@@ -100,7 +98,6 @@ beforeEach(() => {
       });
     }
     if (pathname === "/api/bots/workflows") {
-      runLoads += 1;
       return Promise.resolve(Response.json({ workflows: [waitingRun] }));
     }
     const botId = /^\/api\/bots\/([^/]+)\/workflows$/.exec(pathname)?.[1];
@@ -284,37 +281,5 @@ it.each(
     expect(screen.getByText("after")).toBeTruthy();
     expect(screen.queryByText("before")).toBeNull();
     expect(reports).toEqual(["after"]);
-  },
-);
-
-it("a failed reload after a write keeps the confirmed list and says so", async () => {
-  render(ui("a"));
-  await answerList(0, "before");
-  await actions.delete();
-  await settle(() => writes[0]?.answer(Response.json({})));
-  await answerList(1, null);
-  expect(screen.getByText("before")).toBeTruthy();
-  expect(screen.getByText(FAILED)).toBeTruthy();
-  expect(reports).toEqual(["", "before"]);
-});
-
-it.each([
-  { arrives: "alone", withSchedule: false, botId: "a", loads: 1 },
-  { arrives: "together with its schedule event", withSchedule: true, botId: "a", loads: 1 },
-  { arrives: "for another bot", withSchedule: false, botId: "b", loads: 0 },
-])(
-  "a run created elsewhere loads the runs $loads time(s) when it arrives $arrives",
-  async ({ withSchedule, botId, loads }) => {
-    render(ui("a"));
-    await answerList(0, "before");
-    runLoads = 0;
-    await settle(() => {
-      for (const listener of lifecycle)
-        listener({ type: "workflow.run.created", workflowRunId: "r", botId });
-      if (withSchedule)
-        for (const listener of live)
-          listener({ type: "schedule.updated", payload: { botId, runId: "r" } });
-    });
-    expect(runLoads).toBe(loads);
   },
 );

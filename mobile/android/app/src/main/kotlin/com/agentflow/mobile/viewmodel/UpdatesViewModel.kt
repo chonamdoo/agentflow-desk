@@ -7,7 +7,7 @@ import com.agentflow.mobile.core.model.AndroidAppUpdateInfo
 import com.agentflow.mobile.core.model.CapabilityAvailability
 import com.agentflow.mobile.core.model.CapabilityDecision
 import com.agentflow.mobile.core.model.CliInstallState
-import com.agentflow.mobile.core.model.CliProviderId
+import com.agentflow.mobile.core.model.ProviderId
 import com.agentflow.mobile.core.model.CliUpdateOutcome
 import com.agentflow.mobile.core.model.HostMode
 import com.agentflow.mobile.core.model.HostProfile
@@ -222,8 +222,10 @@ class UpdatesViewModel internal constructor(
                         serverLoadSucceeded = false,
                     )
                     val prevByProvider = current.overview.providerCliTools.associateBy { it.provider }
-                    val offlineTools = CliProviderId.entries.map { provider ->
+                    val knownProviders = (current.overview.providers.entries.map { it.id } + prevByProvider.keys).distinct()
+                    val offlineTools = knownProviders.map { provider ->
                         val prev = prevByProvider[provider]
+                        val providerName = prev?.providerName ?: current.overview.providers.nameOf(provider)
                         val healthyCache = prev?.lastHealthyCache ?: prev?.toHealthyCacheIfReady()
                         val (resolvedAccess, policyMsg) = UpdateAccessPolicy.resolveProviderCliRemoteAccess(
                             scope = host.scope,
@@ -232,7 +234,8 @@ class UpdatesViewModel internal constructor(
                         )
                         ProviderCliToolStatus(
                             provider = provider,
-                            label = prev?.label ?: provider.displayName,
+                            providerName = providerName,
+                            label = prev?.label ?: "$providerName CLI",
                             installState = CliInstallState.UNKNOWN,
                             installed = false,
                             currentVersion = null,
@@ -251,6 +254,7 @@ class UpdatesViewModel internal constructor(
                         setupCheckedAt = current.overview.setupCheckedAt,
                         setupReady = null,
                         providerCliTools = offlineTools,
+                        providers = current.overview.providers,
                         systemCliTools = persistentListOf(),
                         setupWarnings = persistentListOf(),
                         setupError = errMsg,
@@ -371,7 +375,7 @@ class UpdatesViewModel internal constructor(
         }
     }
 
-    fun requestProviderCliUpdate(provider: CliProviderId) {
+    fun requestProviderCliUpdate(provider: ProviderId) {
         if (mutableState.value.isMutating) return
         val host = hostRepository.activeProfile.value
         if (host == null) {
@@ -429,6 +433,7 @@ class UpdatesViewModel internal constructor(
             return
         }
 
+        val toolName = "${existingTool.providerName} CLI"
         val epoch = connectionEpoch
         actionJob?.cancel()
         mutableState.update { it.copy(isMutating = true, lastActionError = null, lastActionMessage = null) }
@@ -443,13 +448,13 @@ class UpdatesViewModel internal constructor(
                         val preserved = mergedTarget.preservedVersionAfterFailure
                         when {
                             !preserved.isNullOrBlank() ->
-                                "${provider.displayName} 업데이트에 실패해 기존 버전($preserved)을 유지합니다."
+                                "${toolName} 업데이트에 실패해 기존 버전($preserved)을 유지합니다."
                             mergedTarget.isConfirmedUnrunnable ->
-                                "${provider.displayName} 업데이트에 실패했고 현재 실행 불가 상태입니다."
+                                "${toolName} 업데이트에 실패했고 현재 실행 불가 상태입니다."
                             mergedTarget.isUnknownState ->
-                                "${provider.displayName} 업데이트에 실패했고 현재 설치 상태를 확인하지 못했습니다."
+                                "${toolName} 업데이트에 실패했고 현재 설치 상태를 확인하지 못했습니다."
                             else ->
-                                "${provider.displayName} 업데이트에 실패했습니다."
+                                "${toolName} 업데이트에 실패했습니다."
                         }
                     } else {
                         null
@@ -457,7 +462,7 @@ class UpdatesViewModel internal constructor(
                     current.copy(
                         overview = current.overview.copy(providerCliTools = mergedTools),
                         isMutating = false,
-                        lastActionMessage = if (failedDetail == null) "${provider.displayName} 업데이트를 요청했습니다" else null,
+                        lastActionMessage = if (failedDetail == null) "${toolName} 업데이트를 요청했습니다" else null,
                         lastActionError = failedDetail,
                     )
                 }
@@ -476,7 +481,7 @@ class UpdatesViewModel internal constructor(
                 }
                 val blockReason = mapBlockReason(error)
                 val access = blockReasonToAccess(blockReason)
-                val message = error.message ?: "${provider.displayName} 업데이트를 시작하지 못했습니다"
+                val message = error.message ?: "${toolName} 업데이트를 시작하지 못했습니다"
                 val httpStatus = (error as? UpdateActionException)?.httpStatus
                 if (access != null && blockReason != null) {
                     latchProviderBlock(provider, access, blockReason, message, httpStatus)
@@ -619,7 +624,7 @@ class UpdatesViewModel internal constructor(
     }
 
     private fun latchProviderBlock(
-        provider: CliProviderId,
+        provider: ProviderId,
         access: RemoteUpdateAccess,
         reason: UpdateRemoteBlockReason,
         message: String,
@@ -700,7 +705,17 @@ class UpdatesViewModel internal constructor(
         )
 
         val prevByProvider = previous.providerCliTools.associateBy { it.provider }
-        val mergedProviders = incoming.providerCliTools.map { latestTool ->
+        val keepPrevious = incoming.providers.entries.isEmpty()
+        val incomingIds = incoming.providerCliTools.mapTo(mutableSetOf()) { it.provider }
+        val unreported = previous.providerCliTools.filter { keepPrevious && it.provider !in incomingIds }.map { tool ->
+            ProviderCliToolStatus(
+                provider = tool.provider,
+                providerName = tool.providerName,
+                label = tool.label,
+                remoteUpdateAccess = tool.remoteUpdateAccess,
+            )
+        }
+        val mergedProviders = (incoming.providerCliTools + unreported).map { latestTool ->
             val prev = prevByProvider[latestTool.provider]
             val nextHealthyCache = latestTool.toHealthyCacheIfReady(incoming.setupCheckedAt)
                 ?: prev?.lastHealthyCache
@@ -728,6 +743,7 @@ class UpdatesViewModel internal constructor(
             serverHealthyCache = nextServerHealthyCache,
             serverRuntimeBlockReason = resolvedServerBlock,
             providerCliTools = mergedProviders,
+            providers = if (keepPrevious) previous.providers else incoming.providers,
             systemCliTools = mergedSystemTools,
             appSelfUpdateCapability = effectiveAppCap,
             providersCliUpdateCapability = effectiveCliCap,

@@ -23,7 +23,6 @@ import {
   Radio,
   RefreshCw,
   Smartphone,
-  Wifi,
   X,
 } from "lucide-react";
 import { type CSSProperties, useState } from "react";
@@ -176,15 +175,12 @@ export function deviceName(userAgent: string): string {
   return browser ? `${device} · ${browser}` : device;
 }
 
-function AddressCard({ address, live }: { address: NetworkAddress; live: boolean }) {
+function AddressCard({ address }: { address: NetworkAddress }) {
   const { t } = useI18n();
   const scannable = address.kind !== "local";
   const kindLabel = t(KIND_KEY[address.kind]);
   return (
-    <div
-      className={cn("card flex flex-col gap-2.5 p-3.5", !live && "opacity-60")}
-      data-testid="network-address"
-    >
+    <div className="card flex flex-col gap-2.5 p-3.5" data-testid="network-address">
       <div className="min-w-0">
         <div className="flex flex-wrap items-center gap-1.5">
           <span className="chip t-3xs py-px px-2">{kindLabel}</span>
@@ -773,7 +769,7 @@ function TailscaleMobileSection({
 export function NetworkSettings() {
   const client = useClient();
   const queryClient = useQueryClient();
-  const { lang, t } = useI18n();
+  const { t } = useI18n();
   const { data: status, error } = useQuery({
     queryKey: NETWORK_KEY,
     queryFn: () => client.network.status(),
@@ -831,7 +827,7 @@ export function NetworkSettings() {
   }
   if (!status) return null;
   const remote = status.remote;
-  const addresses = status.enabled ? status.addresses : status.candidates;
+  const addresses = status.addresses.filter((a) => a.kind !== "lan");
   const qaNodeSessions = new Set(qaNodes.map((node) => node.sessionId));
   const devices = status.devices.filter((d) => !qaNodeSessions.has(d.id));
   const mobileDevices = devices.filter((d) => classifyRemoteDevice(d) === "mobile");
@@ -853,23 +849,12 @@ export function NetworkSettings() {
       {!remote && !signOut.isPending && <DeviceQuerySupport status={status} />}
 
       <SettingsSection title={t("settings.network.title")} description={t("settings.network.desc")}>
-        <SettingRow
-          label={t("settings.network.allow")}
-          help={
-            remote
-              ? t("settings.network.allowRemoteHelp")
-              : status.enabled
-                ? t("settings.network.allowOnHelp")
-                : status.passwordSet
-                  ? t("settings.network.allowOffHelp")
-                  : t("settings.network.allowNeedPassword")
-          }
-        >
+        <SettingRow label={t("settings.network.allow")} help={t("settings.network.allowOffHelp")}>
           <Switch
             aria-label={t("settings.network.allow")}
             data-testid="network-toggle"
-            checked={status.enabled}
-            disabled={remote || !status.passwordSet || toggle.isPending}
+            checked={false}
+            disabled
             onCheckedChange={(enabled) => toggle.mutate(enabled)}
           />
         </SettingRow>
@@ -877,13 +862,13 @@ export function NetworkSettings() {
           <SettingRow
             label={t("settings.network.password")}
             stacked
-            help={
-              status.passwordSetAt
-                ? t("settings.network.passwordSetHelp", { ago: ago(status.passwordSetAt, lang) })
-                : t("settings.network.passwordUnsetHelp")
-            }
+            help={t(
+              status.passwordSet
+                ? "settings.network.passwordSetHelp"
+                : "settings.network.passwordUnsetHelp",
+            )}
           >
-            <NetworkPassword passwordSet={status.passwordSet} />
+            <NetworkPassword passwordSet={status.passwordSet} off />
           </SettingRow>
         )}
       </SettingsSection>
@@ -891,21 +876,16 @@ export function NetworkSettings() {
       <SettingsSection
         title={t("settings.network.addresses")}
         description={
-          status.enabled
+          addresses.some((a) => a.kind === "vpn")
             ? t("settings.network.addressesOnDesc")
             : t("settings.network.addressesOffDesc")
         }
       >
         <div className="grid gap-3 p-4 sm:grid-cols-3">
           {addresses.map((a) => (
-            <AddressCard key={a.url} address={a} live={status.enabled || a.kind === "local"} />
+            <AddressCard key={a.url} address={a} />
           ))}
         </div>
-        {status.candidates.length === 1 && (
-          <p className="flex items-center gap-2 px-4 py-3 text-2xs text-muted-foreground">
-            <Wifi className="size-3.5" /> {t("settings.network.notOnNetwork")}
-          </p>
-        )}
         <p className="px-4 py-3 text-2xs leading-relaxed text-muted-foreground">
           {t("settings.network.vpnTip")}
         </p>
