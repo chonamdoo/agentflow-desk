@@ -262,6 +262,21 @@ class OutboundSendViewModelTest {
     }
 
     @Test
+    fun aTerminalConflictOnRejectAfterADroppedApprovalLeavesNoSendCard() = runTest(mainDispatcher) {
+        approval = { Result.failure(IOException("offline")) }
+        val item = outboundSendItem()
+        val vm = viewModel(item)
+        vm.approve(item)
+        runCurrent()
+        show(vm, item)
+        approval = { Result.success(outcome(it, accepted = false, code = "approval_not_pending")) }
+        vm.dispatch(InboxUiIntent.RequestDecision(item, ApprovalScopeChoice.REJECT))
+        runCurrent()
+        assertNull(vm.card())
+        assertTrue("send-1" in vm.state.value.terminalApprovalIds)
+    }
+
+    @Test
     fun aRequestThatLeftTheListUnapprovedTakesItsCardWithIt() = runTest(mainDispatcher) {
         approval = { Result.failure(IOException("offline")) }
         val item = outboundSendItem()
