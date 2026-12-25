@@ -400,11 +400,12 @@ export function CommandPalette() {
               )}
             />
             <Row
+              testId="palette-global-estop"
               icon={<Square className="fill-current text-[var(--failed,var(--status-failed))]" />}
               label={t("palette.globalEstop")}
               hint={t("palette.globalEstopHint")}
               value="global estop emergency stop halt all bots"
-              onSelect={run(() => navigate({ to: "/bots" }))}
+              onSelect={run(() => useUiStore.getState().setStopAllOpen(true))}
             />
             <Row
               icon={<FolderPlus />}
