@@ -754,25 +754,58 @@ fn handle_studio_subroute(
 }
 
 const GIT_COMMAND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+const GIT_COMMIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 const GIT_PUSH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+const GIT_TIMEOUT_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 const MAX_CONFLICT_SCAN_BYTES: u64 = 16 * 1024 * 1024;
 const CONFLICT_BINARY_PROBE_BYTES: usize = 8_000;
 const MAX_CONFLICT_REPORTED_FILES: usize = 10;
 
 fn git_subcommand_label<'a>(args: &'a [&'a str]) -> &'a str {
-    args.iter()
-        .copied()
-        .find(|a| !a.starts_with('-'))
-        .unwrap_or("command")
+    let mut iter = args.iter().copied();
+    while let Some(arg) = iter.next() {
+        if matches!(
+            arg,
+            "-c" | "-C"
+                | "--git-dir"
+                | "--work-tree"
+                | "--namespace"
+                | "--super-prefix"
+                | "--exec-path"
+                | "--config-env"
+        ) {
+            let _ = iter.next();
+            continue;
+        }
+        if arg == "--" {
+            break;
+        }
+        if arg.starts_with('-') {
+            continue;
+        }
+        return arg;
+    }
+    "command"
 }
 
-async fn run_git_with_timeout(
+async fn reap_git_child_on_timeout(child: &mut tokio::process::Child) {
+    #[cfg(unix)]
+    if let Some(pgid) = child.id() {
+        crate::process_group::reap_held_process_group(child, pgid, GIT_TIMEOUT_GRACE).await;
+        return;
+    }
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+}
+
+async fn run_git_with_timeout_and_stdin(
     workdir: &Path,
     args: &[&str],
     disable_optional_locks: bool,
     timeout: std::time::Duration,
+    stdin_bytes: Option<Vec<u8>>,
 ) -> Result<std::process::Output, String> {
-    use tokio::io::AsyncReadExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let mut cmd = crate::git_env::git_tokio_command();
     crate::publish_credential::strip_publish_credential_env(&mut cmd);
@@ -781,13 +814,26 @@ async fn run_git_with_timeout(
     }
     cmd.args(args)
         .current_dir(workdir)
-        .stdin(Stdio::null())
+        .stdin(if stdin_bytes.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("Failed to spawn git: {e}"))?;
+    let writer_guard = match (stdin_bytes, child.stdin.take()) {
+        (Some(payload), Some(mut pipe)) => AbortOnDrop(Some(tokio::spawn(async move {
+            let _ = pipe.write_all(&payload).await;
+            let _ = pipe.shutdown().await;
+        }))),
+        _ => AbortOnDrop(None),
+    };
     let mut stdout = child.stdout.take();
     let mut stderr = child.stderr.take();
     let wait_and_read = async {
@@ -813,13 +859,19 @@ async fn run_git_with_timeout(
         })
     };
     match tokio::time::timeout(timeout, wait_and_read).await {
-        Ok(Ok(output)) => Ok(output),
-        Ok(Err(e)) => Err(format!("Failed running git: {e}")),
+        Ok(Ok(output)) => {
+            drop(writer_guard);
+            Ok(output)
+        }
+        Ok(Err(e)) => {
+            drop(writer_guard);
+            Err(format!("Failed running git: {e}"))
+        }
         Err(_) => {
+            drop(writer_guard);
             drop(stdout);
             drop(stderr);
-            let _ = child.kill().await;
-            let _ = child.wait().await;
+            reap_git_child_on_timeout(&mut child).await;
             Err(format!(
                 "git {} timed out after {}s",
                 git_subcommand_label(args),
@@ -827,6 +879,15 @@ async fn run_git_with_timeout(
             ))
         }
     }
+}
+
+async fn run_git_with_timeout(
+    workdir: &Path,
+    args: &[&str],
+    disable_optional_locks: bool,
+    timeout: std::time::Duration,
+) -> Result<std::process::Output, String> {
+    run_git_with_timeout_and_stdin(workdir, args, disable_optional_locks, timeout, None).await
 }
 
 async fn run_git(workdir: &Path, args: &[&str]) -> Result<std::process::Output, String> {
@@ -837,12 +898,15 @@ async fn run_git_readonly(workdir: &Path, args: &[&str]) -> Result<std::process:
     run_git_with_timeout(workdir, args, true, GIT_COMMAND_TIMEOUT).await
 }
 
-fn bytes_have_conflict_markers(bytes: &[u8]) -> bool {
-    if bytes
+fn is_binary_buffer(bytes: &[u8]) -> bool {
+    bytes
         .iter()
         .take(CONFLICT_BINARY_PROBE_BYTES)
         .any(|&b| b == 0)
-    {
+}
+
+fn bytes_have_conflict_markers(bytes: &[u8]) -> bool {
+    if is_binary_buffer(bytes) {
         return false;
     }
     #[derive(Clone, Copy)]
@@ -875,41 +939,94 @@ fn bytes_have_conflict_markers(bytes: &[u8]) -> bool {
     false
 }
 
-fn worktree_file_has_conflict_markers(workdir: &Path, rel_path: &str) -> bool {
-    if !is_safe_repo_rel_path(rel_path) {
-        return false;
+fn normalize_git_repo_rel_path(raw: &str) -> Option<String> {
+    if raw.is_empty() || raw.contains('\0') {
+        return None;
     }
-    let mut current = workdir.to_path_buf();
-    let mut has_normal = false;
-    for comp in Path::new(rel_path).components() {
+    let p = Path::new(raw);
+    if p.is_absolute() {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for comp in p.components() {
         match comp {
             Component::Normal(seg) => {
-                has_normal = true;
-                current.push(seg);
-                let Ok(meta) = fs::symlink_metadata(&current) else {
-                    return false;
-                };
-                if meta.file_type().is_symlink() {
-                    return false;
-                }
+                parts.push(seg.to_str()?);
             }
             Component::CurDir => {}
-            _ => return false,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    Some(parts.join("/"))
+}
+
+fn join_repo_rel_path(prefix: &Path, rel: &str) -> Option<String> {
+    let norm = normalize_git_repo_rel_path(rel)?;
+    if prefix.as_os_str().is_empty() {
+        return Some(norm);
+    }
+    let joined = prefix.join(norm);
+    normalize_git_repo_rel_path(joined.to_str()?)
+}
+
+enum WorktreeEntryKind {
+    RegularFile,
+    Missing,
+    Symlink,
+    Other,
+}
+
+fn inspect_worktree_entry(repo_root: &Path, rel_path: &str) -> (WorktreeEntryKind, PathBuf) {
+    let Some(norm) = normalize_git_repo_rel_path(rel_path) else {
+        return (WorktreeEntryKind::Other, PathBuf::new());
+    };
+    let mut current = repo_root.to_path_buf();
+    let mut has_normal = false;
+    for comp in Path::new(&norm).components() {
+        if let Component::Normal(seg) = comp {
+            has_normal = true;
+            current.push(seg);
+            let Ok(meta) = fs::symlink_metadata(&current) else {
+                return (WorktreeEntryKind::Missing, current);
+            };
+            if meta.file_type().is_symlink() {
+                return (WorktreeEntryKind::Symlink, current);
+            }
         }
     }
     if !has_normal {
-        return false;
+        return (WorktreeEntryKind::Other, current);
     }
     let Ok(meta) = fs::symlink_metadata(&current) else {
-        return false;
+        return (WorktreeEntryKind::Missing, current);
     };
-    if !meta.file_type().is_file() || meta.len() > MAX_CONFLICT_SCAN_BYTES {
-        return false;
+    if meta.file_type().is_symlink() {
+        (WorktreeEntryKind::Symlink, current)
+    } else if meta.file_type().is_file() {
+        (WorktreeEntryKind::RegularFile, current)
+    } else {
+        (WorktreeEntryKind::Other, current)
     }
-    let Ok(bytes) = af_skill_bundle::fs_no_follow::read_opened_regular_no_follow(
-        &current,
-        MAX_CONFLICT_SCAN_BYTES,
-    ) else {
+}
+
+fn read_worktree_regular_file_bytes(repo_root: &Path, rel_path: &str) -> Option<Vec<u8>> {
+    let (kind, full) = inspect_worktree_entry(repo_root, rel_path);
+    if !matches!(kind, WorktreeEntryKind::RegularFile) {
+        return None;
+    }
+    let meta = fs::symlink_metadata(&full).ok()?;
+    if meta.len() > MAX_CONFLICT_SCAN_BYTES {
+        return None;
+    }
+    af_skill_bundle::fs_no_follow::read_opened_regular_no_follow(&full, MAX_CONFLICT_SCAN_BYTES)
+        .ok()
+}
+
+fn worktree_file_has_conflict_markers(repo_root: &Path, rel_path: &str) -> bool {
+    let Some(bytes) = read_worktree_regular_file_bytes(repo_root, rel_path) else {
         return false;
     };
     bytes_have_conflict_markers(&bytes)
@@ -923,24 +1040,30 @@ fn parse_nul_utf8_paths(raw: &[u8]) -> Vec<String> {
         .collect()
 }
 
-fn parse_unmerged_paths_z(raw: &[u8]) -> Vec<String> {
-    let mut paths = Vec::new();
-    let mut seen = std::collections::BTreeSet::new();
+fn parse_unmerged_stage_masks_z(raw: &[u8]) -> std::collections::BTreeMap<String, u8> {
+    let mut map = std::collections::BTreeMap::new();
     for entry in raw.split(|&b| b == 0) {
         if entry.is_empty() {
             continue;
         }
-        let path_bytes = entry
-            .iter()
-            .position(|&b| b == b'\t')
-            .map(|idx| &entry[idx + 1..])
-            .unwrap_or(entry);
-        let path = String::from_utf8_lossy(path_bytes).into_owned();
-        if seen.insert(path.clone()) {
-            paths.push(path);
-        }
+        let Some(tab_idx) = entry.iter().position(|&b| b == b'\t') else {
+            continue;
+        };
+        let meta = std::str::from_utf8(&entry[..tab_idx]).unwrap_or("");
+        let stage_mask = match meta.split_whitespace().nth(2) {
+            Some("1") => 1u8 << 1,
+            Some("2") => 1u8 << 2,
+            Some("3") => 1u8 << 3,
+            _ => 0u8,
+        };
+        let path_bytes = &entry[tab_idx + 1..];
+        let key = std::str::from_utf8(path_bytes)
+            .ok()
+            .and_then(normalize_git_repo_rel_path)
+            .unwrap_or_else(|| String::from_utf8_lossy(path_bytes).into_owned());
+        *map.entry(key).or_insert(0) |= stage_mask;
     }
-    paths
+    map
 }
 
 fn format_conflict_error(reason: &str, files: &[String]) -> GitRefusal {
@@ -972,206 +1095,377 @@ fn git_commit_output_error(output: &std::process::Output) -> GitRefusal {
     (StatusCode::CONFLICT, "git_commit_failed", detail)
 }
 
+fn path_will_be_restaged(rel: &str, repo_paths: &[String], stage_all: bool) -> bool {
+    if !repo_paths.is_empty() {
+        return repo_paths.iter().any(|p| {
+            rel == p.as_str()
+                || rel
+                    .strip_prefix(p.as_str())
+                    .is_some_and(|rest| rest.starts_with('/'))
+        });
+    }
+    stage_all
+}
+
+fn is_valid_hex_oid(oid: &str) -> bool {
+    matches!(oid.len(), 40 | 64) && oid.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn parse_batch_blob_header(header: &str) -> Option<(&str, u64)> {
+    let mut parts = header.trim_end_matches(['\r', '\n']).split_whitespace();
+    let oid = parts.next()?;
+    let kind = parts.next()?;
+    let size_str = parts.next()?;
+    if parts.next().is_some() || !is_valid_hex_oid(oid) || kind != "blob" {
+        return None;
+    }
+    let size = size_str.parse::<u64>().ok()?;
+    Some((oid, size))
+}
+
 async fn find_staged_blobs_with_conflict_markers(
-    workdir: &Path,
+    repo_root: &Path,
     paths: &[String],
 ) -> Result<Vec<String>, GitRefusal> {
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
-    let mut batch_paths = Vec::new();
-    let mut single_paths = Vec::new();
-    for path in paths {
-        if path.contains('\n') || path.contains('\r') {
-            single_paths.push(path.as_str());
-        } else {
-            batch_paths.push(path.as_str());
-        }
+    let target_set: std::collections::BTreeSet<&str> = paths.iter().map(String::as_str).collect();
+    let stage_out = run_git_readonly(repo_root, &["ls-files", "--stage", "-z"])
+        .await
+        .map_err(|msg| (StatusCode::INTERNAL_SERVER_ERROR, "git_commit_failed", msg))?;
+    if !stage_out.status.success() {
+        return Err(git_commit_output_error(&stage_out));
     }
 
-    let mut conflicted = Vec::new();
-
-    if !batch_paths.is_empty() {
-        let mut cmd = crate::git_env::git_tokio_command();
-        crate::publish_credential::strip_publish_credential_env(&mut cmd);
-        cmd.env("GIT_OPTIONAL_LOCKS", "0")
-            .args(["cat-file", "--batch"])
-            .current_dir(workdir)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        let mut child = cmd.spawn().map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "git_commit_failed",
-                format!("Failed to spawn git: {e}"),
-            )
-        })?;
-        let mut stdin = child.stdin.take();
-        let stdout = child.stdout.take();
-        let mut stderr = child.stderr.take();
-        let mut input_bytes = Vec::new();
-        for path in &batch_paths {
-            input_bytes.push(b':');
-            input_bytes.extend_from_slice(path.as_bytes());
-            input_bytes.push(b'\n');
+    let mut oid_to_paths: std::collections::BTreeMap<String, Vec<String>> =
+        std::collections::BTreeMap::new();
+    for entry in stage_out.stdout.split(|&b| b == 0) {
+        if entry.is_empty() {
+            continue;
         }
-        let writer_handle = stdin.take().map(|mut pipe| {
-            tokio::spawn(async move {
-                let _ = pipe.write_all(&input_bytes).await;
-                let _ = pipe.shutdown().await;
-            })
-        });
-        let writer_guard = AbortOnDrop(writer_handle);
-        let mut reader = stdout.map(BufReader::new);
-        let scan_fut = async {
-            let mut found = Vec::new();
-            let mut err_buf = Vec::new();
-            let read_stderr = async {
-                if let Some(ref mut pipe) = stderr {
-                    let _ = pipe.take(8192).read_to_end(&mut err_buf).await;
-                }
-                Ok::<(), std::io::Error>(())
-            };
-            let scan_stdout = async {
-                let Some(ref mut buf_reader) = reader else {
-                    return Ok::<(), std::io::Error>(());
-                };
-                let mut header = String::new();
-                let mut discard = [0u8; 8192];
-                for path in &batch_paths {
-                    header.clear();
-                    let n = buf_reader.read_line(&mut header).await?;
-                    if n == 0 {
-                        break;
-                    }
-                    let mut parts = header.trim_end_matches(['\r', '\n']).split_whitespace();
-                    let _oid = parts.next();
-                    let kind = parts.next().unwrap_or("");
-                    let Some(size_str) = parts.next() else {
-                        continue;
-                    };
-                    let Ok(size) = size_str.parse::<u64>() else {
-                        continue;
-                    };
-                    if kind != "blob" || size > MAX_CONFLICT_SCAN_BYTES {
-                        let mut remaining = size.saturating_add(1);
-                        while remaining > 0 {
-                            let to_read = remaining.min(discard.len() as u64) as usize;
-                            let read = buf_reader.read(&mut discard[..to_read]).await?;
-                            if read == 0 {
-                                break;
-                            }
-                            remaining -= read as u64;
-                        }
-                        continue;
-                    }
-                    let mut blob = vec![0u8; size as usize];
-                    buf_reader.read_exact(&mut blob).await?;
-                    let mut nl = [0u8; 1];
-                    let _ = buf_reader.read(&mut nl).await?;
-                    if bytes_have_conflict_markers(&blob) {
-                        found.push((*path).to_string());
-                    }
-                }
-                Ok::<(), std::io::Error>(())
-            };
-            let (status, _, _) = tokio::try_join!(child.wait(), scan_stdout, read_stderr)?;
-            Ok::<(std::process::ExitStatus, Vec<String>, Vec<u8>), std::io::Error>((
-                status, found, err_buf,
-            ))
+        let Some(tab_idx) = entry.iter().position(|&b| b == b'\t') else {
+            continue;
         };
-        match tokio::time::timeout(GIT_COMMAND_TIMEOUT, scan_fut).await {
-            Ok(Ok((status, found, err_buf))) => {
-                drop(writer_guard);
-                if !status.success() {
-                    return Err((
-                        StatusCode::CONFLICT,
-                        "git_commit_failed",
-                        String::from_utf8_lossy(&err_buf).into_owned(),
+        let Ok(meta) = std::str::from_utf8(&entry[..tab_idx]) else {
+            continue;
+        };
+        let mut fields = meta.split_whitespace();
+        let mode = fields.next().unwrap_or("");
+        let oid = fields.next().unwrap_or("");
+        let stage = fields.next().unwrap_or("");
+        if stage != "0" || !matches!(mode, "100644" | "100755") || !is_valid_hex_oid(oid) {
+            continue;
+        }
+        let Ok(raw_path) = std::str::from_utf8(&entry[tab_idx + 1..]) else {
+            continue;
+        };
+        let Some(norm_path) = normalize_git_repo_rel_path(raw_path) else {
+            continue;
+        };
+        if target_set.contains(norm_path.as_str()) {
+            oid_to_paths
+                .entry(oid.to_ascii_lowercase())
+                .or_default()
+                .push(norm_path);
+        }
+    }
+    if oid_to_paths.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut check_stdin = Vec::new();
+    for oid in oid_to_paths.keys() {
+        check_stdin.extend_from_slice(oid.as_bytes());
+        check_stdin.push(b'\n');
+    }
+    let check_out = run_git_with_timeout_and_stdin(
+        repo_root,
+        &[
+            "cat-file",
+            "--batch-check=%(objectname) %(objecttype) %(objectsize)",
+        ],
+        true,
+        GIT_COMMAND_TIMEOUT,
+        Some(check_stdin),
+    )
+    .await
+    .map_err(|msg| (StatusCode::INTERNAL_SERVER_ERROR, "git_commit_failed", msg))?;
+    if !check_out.status.success() {
+        return Err(git_commit_output_error(&check_out));
+    }
+
+    let mut eligible_oids = Vec::new();
+    for line in String::from_utf8_lossy(&check_out.stdout).lines() {
+        if let Some((oid, size)) = parse_batch_blob_header(line)
+            && size <= MAX_CONFLICT_SCAN_BYTES
+            && oid_to_paths.contains_key(oid)
+        {
+            eligible_oids.push(oid.to_string());
+        }
+    }
+    if eligible_oids.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut batch_stdin = Vec::new();
+    for oid in &eligible_oids {
+        batch_stdin.extend_from_slice(oid.as_bytes());
+        batch_stdin.push(b'\n');
+    }
+    let mut cmd = crate::git_env::git_tokio_command();
+    crate::publish_credential::strip_publish_credential_env(&mut cmd);
+    cmd.env("GIT_OPTIONAL_LOCKS", "0")
+        .args(["cat-file", "--batch"])
+        .current_dir(repo_root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
+    let mut child = cmd.spawn().map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "git_commit_failed",
+            format!("Failed to spawn git: {e}"),
+        )
+    })?;
+    let writer_guard = child.stdin.take().map(|mut pipe| {
+        AbortOnDrop(Some(tokio::spawn(async move {
+            let _ = pipe.write_all(&batch_stdin).await;
+            let _ = pipe.shutdown().await;
+        })))
+    });
+    let mut reader = child.stdout.take().map(BufReader::new);
+    let mut stderr = child.stderr.take();
+    let scan_fut = async {
+        let mut conflicted = Vec::new();
+        let mut err_buf = Vec::new();
+        let read_stderr = async {
+            if let Some(ref mut pipe) = stderr {
+                let _ = pipe.take(8192).read_to_end(&mut err_buf).await;
+            }
+            Ok::<(), std::io::Error>(())
+        };
+        let scan_stdout = async {
+            let Some(ref mut buf_reader) = reader else {
+                return Err(std::io::Error::other("missing git cat-file stdout"));
+            };
+            let mut header = String::new();
+            for expected_oid in &eligible_oids {
+                header.clear();
+                let n = buf_reader.read_line(&mut header).await?;
+                if n == 0 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "truncated git cat-file response",
                     ));
                 }
-                conflicted.extend(found);
+                let Some((actual_oid, size)) = parse_batch_blob_header(&header) else {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "unexpected git cat-file header",
+                    ));
+                };
+                if actual_oid != expected_oid.as_str() || size > MAX_CONFLICT_SCAN_BYTES {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "mismatched git cat-file blob",
+                    ));
+                }
+                let mut blob = vec![0u8; size as usize];
+                buf_reader.read_exact(&mut blob).await?;
+                let mut nl = [0u8; 1];
+                buf_reader.read_exact(&mut nl).await?;
+                if bytes_have_conflict_markers(&blob)
+                    && let Some(matched) = oid_to_paths.get(actual_oid)
+                {
+                    conflicted.extend(matched.iter().cloned());
+                }
             }
-            Ok(Err(e)) => {
-                drop(writer_guard);
-                return Err((
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "git_commit_failed",
-                    format!("Failed running git cat-file: {e}"),
-                ));
-            }
-            Err(_) => {
-                drop(writer_guard);
-                drop(reader);
-                drop(stderr);
-                let _ = child.kill().await;
-                let _ = child.wait().await;
-                return Err((
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "git_commit_failed",
-                    format!(
-                        "git cat-file timed out after {}s",
-                        GIT_COMMAND_TIMEOUT.as_secs()
-                    ),
-                ));
-            }
-        }
-    }
-
-    for path in single_paths {
-        let spec = format!(":{path}");
-        let size_out = run_git_readonly(workdir, &["cat-file", "-s", &spec])
-            .await
-            .map_err(|msg| (StatusCode::INTERNAL_SERVER_ERROR, "git_commit_failed", msg))?;
-        if !size_out.status.success() {
-            return Err(git_commit_output_error(&size_out));
-        }
-        let Ok(size) = String::from_utf8_lossy(&size_out.stdout)
-            .trim()
-            .parse::<u64>()
-        else {
-            continue;
+            Ok::<(), std::io::Error>(())
         };
-        if size > MAX_CONFLICT_SCAN_BYTES {
-            continue;
+        let (status, _, _) = tokio::try_join!(child.wait(), scan_stdout, read_stderr)?;
+        Ok::<(std::process::ExitStatus, Vec<String>, Vec<u8>), std::io::Error>((
+            status, conflicted, err_buf,
+        ))
+    };
+    match tokio::time::timeout(GIT_COMMAND_TIMEOUT, scan_fut).await {
+        Ok(Ok((status, conflicted, err_buf))) => {
+            drop(writer_guard);
+            if !status.success() {
+                return Err((
+                    StatusCode::CONFLICT,
+                    "git_commit_failed",
+                    String::from_utf8_lossy(&err_buf).into_owned(),
+                ));
+            }
+            Ok(conflicted)
         }
-        let blob_out = run_git_readonly(workdir, &["show", &spec])
-            .await
-            .map_err(|msg| (StatusCode::INTERNAL_SERVER_ERROR, "git_commit_failed", msg))?;
-        if !blob_out.status.success() {
-            return Err(git_commit_output_error(&blob_out));
+        Ok(Err(e)) => {
+            drop(writer_guard);
+            drop(reader);
+            drop(stderr);
+            reap_git_child_on_timeout(&mut child).await;
+            Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "git_commit_failed",
+                format!("Failed running git cat-file: {e}"),
+            ))
         }
-        if bytes_have_conflict_markers(&blob_out.stdout) {
-            conflicted.push(path.to_string());
+        Err(_) => {
+            drop(writer_guard);
+            drop(reader);
+            drop(stderr);
+            reap_git_child_on_timeout(&mut child).await;
+            Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "git_commit_failed",
+                format!(
+                    "git cat-file timed out after {}s",
+                    GIT_COMMAND_TIMEOUT.as_secs()
+                ),
+            ))
         }
     }
+}
 
-    Ok(conflicted)
+async fn resolve_repo_root_and_prefix(workdir: &Path) -> Result<(PathBuf, PathBuf), GitRefusal> {
+    let out = run_git_readonly(workdir, &["rev-parse", "--show-toplevel"])
+        .await
+        .map_err(|msg| (StatusCode::INTERNAL_SERVER_ERROR, "git_commit_failed", msg))?;
+    if !out.status.success() {
+        return Err(git_commit_output_error(&out));
+    }
+    let raw_root = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let canon_root = fs::canonicalize(&raw_root).map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "git_commit_failed",
+            format!("Failed to resolve repository root: {e}"),
+        )
+    })?;
+    let canon_workdir = fs::canonicalize(workdir).map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "git_commit_failed",
+            format!("Failed to resolve session working directory: {e}"),
+        )
+    })?;
+    let prefix = canon_workdir
+        .strip_prefix(&canon_root)
+        .map(Path::to_path_buf)
+        .map_err(|_| {
+            (
+                StatusCode::CONFLICT,
+                "git_commit_failed",
+                "Session working directory is outside repository root".to_string(),
+            )
+        })?;
+    Ok((canon_root, prefix))
 }
 
 async fn ensure_no_unresolved_conflicts(
-    workdir: &Path,
-    paths: &[String],
+    repo_root: &Path,
+    repo_paths: &[String],
     stage_all: bool,
-    safe_untracked: &[String],
+    safe_untracked_repo_rel: &[String],
 ) -> Result<(), GitRefusal> {
-    let unmerged_out = run_git_readonly(workdir, &["ls-files", "--unmerged", "-z"])
+    let mut worktree_to_stage = std::collections::BTreeSet::new();
+    if !repo_paths.is_empty() {
+        for rel in repo_paths {
+            let (kind, _) = inspect_worktree_entry(repo_root, rel);
+            match kind {
+                WorktreeEntryKind::RegularFile => {
+                    worktree_to_stage.insert(rel.clone());
+                }
+                WorktreeEntryKind::Other => {
+                    let full = repo_root.join(rel);
+                    if fs::symlink_metadata(&full).ok().is_some_and(|m| m.is_dir()) {
+                        let dir_out = run_git_readonly(
+                            repo_root,
+                            &[
+                                "--literal-pathspecs",
+                                "ls-files",
+                                "--modified",
+                                "--others",
+                                "--exclude-standard",
+                                "-z",
+                                "--",
+                                rel,
+                            ],
+                        )
+                        .await
+                        .map_err(|msg| {
+                            (StatusCode::INTERNAL_SERVER_ERROR, "git_commit_failed", msg)
+                        })?;
+                        if !dir_out.status.success() {
+                            return Err(git_commit_output_error(&dir_out));
+                        }
+                        for entry in parse_nul_utf8_paths(&dir_out.stdout) {
+                            if let Some(norm) = normalize_git_repo_rel_path(&entry) {
+                                worktree_to_stage.insert(norm);
+                            }
+                        }
+                    }
+                }
+                WorktreeEntryKind::Missing | WorktreeEntryKind::Symlink => {}
+            }
+        }
+    } else if stage_all {
+        let mod_out = run_git_readonly(
+            repo_root,
+            &["diff", "--name-only", "--diff-filter=ACMRT", "-z"],
+        )
+        .await
+        .map_err(|msg| (StatusCode::INTERNAL_SERVER_ERROR, "git_commit_failed", msg))?;
+        if !mod_out.status.success() {
+            return Err(git_commit_output_error(&mod_out));
+        }
+        for raw in parse_nul_utf8_paths(&mod_out.stdout) {
+            if let Some(norm) = normalize_git_repo_rel_path(&raw) {
+                worktree_to_stage.insert(norm);
+            }
+        }
+        for rel in safe_untracked_repo_rel {
+            worktree_to_stage.insert(rel.clone());
+        }
+    }
+
+    let unmerged_out = run_git_readonly(repo_root, &["ls-files", "--unmerged", "-z"])
         .await
         .map_err(|msg| (StatusCode::INTERNAL_SERVER_ERROR, "git_commit_failed", msg))?;
     if !unmerged_out.status.success() {
         return Err(git_commit_output_error(&unmerged_out));
     }
     if !unmerged_out.stdout.is_empty() {
-        let unmerged = parse_unmerged_paths_z(&unmerged_out.stdout);
-        return Err(format_conflict_error(
-            "Unresolved merge conflicts remain in index",
-            &unmerged,
-        ));
+        let unmerged_masks = parse_unmerged_stage_masks_z(&unmerged_out.stdout);
+        let mut unresolved_unmerged = Vec::new();
+        for (rel, mask) in &unmerged_masks {
+            let will_stage = path_will_be_restaged(rel, repo_paths, stage_all);
+            let has_both_sides = (mask & (1u8 << 2)) != 0 && (mask & (1u8 << 3)) != 0;
+            if !will_stage || !has_both_sides {
+                unresolved_unmerged.push(rel.clone());
+                continue;
+            }
+            let Some(bytes) = read_worktree_regular_file_bytes(repo_root, rel) else {
+                unresolved_unmerged.push(rel.clone());
+                continue;
+            };
+            if is_binary_buffer(&bytes) || bytes_have_conflict_markers(&bytes) {
+                unresolved_unmerged.push(rel.clone());
+            }
+        }
+        if !unresolved_unmerged.is_empty() {
+            return Err(format_conflict_error(
+                "Unresolved merge conflicts remain in index",
+                &unresolved_unmerged,
+            ));
+        }
     }
 
     let staged_out = run_git_readonly(
-        workdir,
+        repo_root,
         &[
             "diff",
             "--cached",
@@ -1185,74 +1479,38 @@ async fn ensure_no_unresolved_conflicts(
     if !staged_out.status.success() {
         return Err(git_commit_output_error(&staged_out));
     }
-    let staged_paths = parse_nul_utf8_paths(&staged_out.stdout);
-
-    let mut worktree_to_stage = std::collections::BTreeSet::new();
-    if !paths.is_empty() {
-        for path in paths {
-            let Ok(meta) = fs::symlink_metadata(workdir.join(path)) else {
-                continue;
-            };
-            if meta.file_type().is_symlink() {
-                continue;
-            }
-            if meta.is_file() {
-                worktree_to_stage.insert(path.clone());
-            } else if meta.is_dir() {
-                let dir_out = run_git_readonly(
-                    workdir,
-                    &[
-                        "--literal-pathspecs",
-                        "ls-files",
-                        "--modified",
-                        "--others",
-                        "--exclude-standard",
-                        "-z",
-                        "--",
-                        path,
-                    ],
-                )
-                .await
-                .map_err(|msg| (StatusCode::INTERNAL_SERVER_ERROR, "git_commit_failed", msg))?;
-                if !dir_out.status.success() {
-                    return Err(git_commit_output_error(&dir_out));
-                }
-                for rel in parse_nul_utf8_paths(&dir_out.stdout) {
-                    worktree_to_stage.insert(rel);
-                }
-            }
-        }
-    } else if stage_all {
-        let mod_out = run_git_readonly(
-            workdir,
-            &["diff", "--name-only", "--diff-filter=ACMRT", "-z"],
-        )
-        .await
-        .map_err(|msg| (StatusCode::INTERNAL_SERVER_ERROR, "git_commit_failed", msg))?;
-        if !mod_out.status.success() {
-            return Err(git_commit_output_error(&mod_out));
-        }
-        for rel in parse_nul_utf8_paths(&mod_out.stdout) {
-            worktree_to_stage.insert(rel);
-        }
-        for rel in safe_untracked {
-            worktree_to_stage.insert(rel.clone());
-        }
-    }
+    let staged_paths: Vec<String> = parse_nul_utf8_paths(&staged_out.stdout)
+        .into_iter()
+        .filter_map(|p| normalize_git_repo_rel_path(&p))
+        .collect();
 
     let mut conflicts = std::collections::BTreeSet::new();
     for rel in &worktree_to_stage {
-        if worktree_file_has_conflict_markers(workdir, rel) {
+        if worktree_file_has_conflict_markers(repo_root, rel) {
             conflicts.insert(rel.clone());
         }
     }
 
     let staged_only: Vec<String> = staged_paths
         .into_iter()
-        .filter(|rel| !worktree_to_stage.contains(rel))
+        .filter(|rel| {
+            if worktree_to_stage.contains(rel) {
+                return false;
+            }
+            if path_will_be_restaged(rel, repo_paths, stage_all) {
+                let (kind, _) = inspect_worktree_entry(repo_root, rel);
+                if matches!(
+                    kind,
+                    WorktreeEntryKind::Missing | WorktreeEntryKind::Symlink
+                ) {
+                    return false;
+                }
+            }
+            true
+        })
         .collect();
     if !staged_only.is_empty() {
-        for rel in find_staged_blobs_with_conflict_markers(workdir, &staged_only).await? {
+        for rel in find_staged_blobs_with_conflict_markers(repo_root, &staged_only).await? {
             conflicts.insert(rel);
         }
     }
@@ -2448,7 +2706,19 @@ async fn workbench_git_commit(
             {
                 return Err((StatusCode::CONFLICT, "worktree_retiring", err.to_string()));
             }
-            let safe_untracked = if paths.is_empty() && stage_all {
+            let (repo_root, workdir_prefix) = resolve_repo_root_and_prefix(&workdir).await?;
+            let mut repo_paths = Vec::with_capacity(paths.len());
+            for p in &paths {
+                let Some(norm) = join_repo_rel_path(&workdir_prefix, p) else {
+                    return Err((
+                        StatusCode::BAD_REQUEST,
+                        "invalid_path",
+                        "Invalid repository path".to_string(),
+                    ));
+                };
+                repo_paths.push(norm);
+            }
+            let safe_untracked_repo_rel: Vec<String> = if repo_paths.is_empty() && stage_all {
                 let untracked_out = match run_git_readonly(
                     &workdir,
                     &["ls-files", "--others", "--exclude-standard", "-z"],
@@ -2464,20 +2734,27 @@ async fn workbench_git_commit(
                 parse_nul_utf8_paths(&untracked_out)
                     .into_iter()
                     .filter(|p| !is_sensitive_untracked_git_status_path(p))
+                    .filter_map(|p| join_repo_rel_path(&workdir_prefix, &p))
                     .collect()
             } else {
                 Vec::new()
             };
-            ensure_no_unresolved_conflicts(&workdir, &paths, stage_all, &safe_untracked).await?;
-            if !paths.is_empty() {
-                let mut add_args: Vec<&str> = Vec::with_capacity(paths.len() + 3);
+            ensure_no_unresolved_conflicts(
+                &repo_root,
+                &repo_paths,
+                stage_all,
+                &safe_untracked_repo_rel,
+            )
+            .await?;
+            if !repo_paths.is_empty() {
+                let mut add_args: Vec<&str> = Vec::with_capacity(repo_paths.len() + 3);
                 add_args.push("--literal-pathspecs");
                 add_args.push("add");
                 add_args.push("--");
-                for p in &paths {
+                for p in &repo_paths {
                     add_args.push(p.as_str());
                 }
-                match run_git(&workdir, &add_args).await {
+                match run_git(&repo_root, &add_args).await {
                     Ok(o) if o.status.success() => {}
                     Ok(o) => return Err(git_commit_output_error(&o)),
                     Err(msg) => {
@@ -2485,14 +2762,14 @@ async fn workbench_git_commit(
                     }
                 }
             } else if stage_all {
-                match run_git(&workdir, &["add", "-u"]).await {
+                match run_git(&repo_root, &["add", "-u"]).await {
                     Ok(o) if o.status.success() => {}
                     Ok(o) => return Err(git_commit_output_error(&o)),
                     Err(msg) => {
                         return Err((StatusCode::INTERNAL_SERVER_ERROR, "git_commit_failed", msg));
                     }
                 }
-                for chunk in safe_untracked.chunks(100) {
+                for chunk in safe_untracked_repo_rel.chunks(100) {
                     let mut add_args: Vec<&str> = Vec::with_capacity(chunk.len() + 3);
                     add_args.push("--literal-pathspecs");
                     add_args.push("add");
@@ -2500,7 +2777,7 @@ async fn workbench_git_commit(
                     for p in chunk {
                         add_args.push(p.as_str());
                     }
-                    match run_git(&workdir, &add_args).await {
+                    match run_git(&repo_root, &add_args).await {
                         Ok(o) if o.status.success() => {}
                         Ok(o) => return Err(git_commit_output_error(&o)),
                         Err(msg) => {
@@ -2513,14 +2790,21 @@ async fn workbench_git_commit(
                     }
                 }
             }
-            match run_git(&workdir, &["commit", "-m", &message]).await {
+            match run_git_with_timeout(
+                &repo_root,
+                &["commit", "-m", &message],
+                false,
+                GIT_COMMIT_TIMEOUT,
+            )
+            .await
+            {
                 Ok(o) if o.status.success() => {}
                 Ok(o) => return Err(git_commit_output_error(&o)),
                 Err(msg) => {
                     return Err((StatusCode::INTERNAL_SERVER_ERROR, "git_commit_failed", msg));
                 }
             }
-            let sha = run_git(&workdir, &["rev-parse", "HEAD"])
+            let sha = run_git(&repo_root, &["rev-parse", "HEAD"])
                 .await
                 .ok()
                 .filter(|o| o.status.success())
@@ -3703,7 +3987,7 @@ mod workbench_conflict_commit_tests {
     use http_body_util::BodyExt;
     use serde_json::{Value, json};
 
-    use super::{bytes_have_conflict_markers, run_git_with_timeout};
+    use super::{bytes_have_conflict_markers, git_subcommand_label, run_git_with_timeout};
     use crate::auth::IngressMode;
     use crate::batch2_state::Batch2State;
     use crate::config::HostMode;
@@ -3867,6 +4151,24 @@ mod workbench_conflict_commit_tests {
     }
 
     #[test]
+    fn git_subcommand_label_skips_global_flags_and_their_values() {
+        assert_eq!(git_subcommand_label(&["commit", "-m", "msg"]), "commit");
+        assert_eq!(
+            git_subcommand_label(&["-c", "core.hooksPath=/tmp/h", "commit", "-m", "msg"]),
+            "commit"
+        );
+        assert_eq!(
+            git_subcommand_label(&["-C", "/tmp/repo", "--literal-pathspecs", "add", "--", "a"]),
+            "add"
+        );
+        assert_eq!(
+            git_subcommand_label(&["--git-dir", "/tmp/g", "--work-tree", "/tmp/w", "status"]),
+            "status"
+        );
+        assert_eq!(git_subcommand_label(&["-c", "a=b", "--"]), "command");
+    }
+
+    #[test]
     fn conflict_marker_scanner_detects_real_blocks_and_ignores_markdown_and_binary() {
         assert!(bytes_have_conflict_markers(
             b"<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> branch\n"
@@ -3954,15 +4256,15 @@ mod workbench_conflict_commit_tests {
         );
 
         fs::write(tr.repo.join("base.txt"), "resolved merge\n").expect("write resolved");
-        tr.git_ok(&["add", "base.txt"]);
         assert!(tr.repo.join(".git/MERGE_HEAD").exists());
-        assert!(tr.unmerged_output().is_empty());
+        assert!(!tr.unmerged_output().is_empty());
 
         let (st, body) = harness
-            .post_commit(json!({ "message": "resolved merge", "stageAll": false }))
+            .post_commit(json!({ "message": "resolved merge", "stageAll": true }))
             .await;
         assert_eq!(st, StatusCode::OK, "{body}");
         assert_eq!(body["ok"], true, "{body}");
+        assert!(tr.unmerged_output().is_empty());
         assert_eq!(tr.git_ok(&["rev-parse", "HEAD^2"]), side_sha);
         assert_eq!(
             tr.git_ok(&["rev-list", "--first-parent", "--count", "HEAD"])
@@ -3970,6 +4272,125 @@ mod workbench_conflict_commit_tests {
                 .expect("first-parent count"),
             before_count + 1
         );
+    }
+
+    #[tokio::test]
+    async fn workbench_git_commit_rejects_modify_delete_and_binary_unmerged_conflicts() {
+        let tr = TempRepo::new("wb-mod-del-bin");
+        let harness = TestHarness::for_repo(&tr.repo, &tr.base);
+        fs::write(tr.repo.join("victim.txt"), "orig\n").expect("write victim");
+        fs::write(tr.repo.join("blob.bin"), b"seed\0\x01\x02").expect("write bin");
+        tr.git_ok(&["add", "."]);
+        tr.git_ok(&["commit", "-m", "seed files"]);
+
+        tr.git_ok(&["checkout", "-b", "side"]);
+        tr.git_ok(&["rm", "victim.txt"]);
+        fs::write(tr.repo.join("blob.bin"), b"side\0\x03\x04").expect("write bin side");
+        tr.git_ok(&["add", "-A"]);
+        tr.git_ok(&["commit", "-m", "side changes"]);
+
+        tr.git_ok(&["checkout", "main"]);
+        fs::write(tr.repo.join("victim.txt"), "modified on main\n").expect("modify victim");
+        fs::write(tr.repo.join("blob.bin"), b"main\0\x05\x06").expect("write bin main");
+        tr.git_ok(&["add", "-A"]);
+        tr.git_ok(&["commit", "-m", "main changes"]);
+
+        let merge_out = tr.git_raw(&["merge", "--no-commit", "side"]);
+        assert!(!merge_out.status.success(), "expected merge conflict");
+        let before_count = tr.commit_count();
+
+        let (st, body) = harness
+            .post_commit(json!({ "message": "try stageAll", "stageAll": true }))
+            .await;
+        assert_eq!(st, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["error"]["code"], "git_unresolved_conflict", "{body}");
+        assert_eq!(tr.commit_count(), before_count);
+        assert!(!tr.unmerged_output().is_empty());
+
+        let (st, body) = harness
+            .post_commit(json!({ "message": "try victim only", "paths": ["victim.txt"] }))
+            .await;
+        assert_eq!(st, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["error"]["code"], "git_unresolved_conflict", "{body}");
+
+        let (st, body) = harness
+            .post_commit(json!({ "message": "try binary only", "paths": ["blob.bin"] }))
+            .await;
+        assert_eq!(st, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["error"]["code"], "git_unresolved_conflict", "{body}");
+    }
+
+    #[tokio::test]
+    async fn workbench_git_commit_handles_subdir_cwd_dot_prefix_colon_dash_and_deleted_staged() {
+        let tr = TempRepo::new("wb-edge-paths");
+        let sub = tr.repo.join("sub");
+        fs::create_dir_all(&sub).expect("mkdir sub");
+        let harness = TestHarness::for_repo(&sub, &tr.base);
+        let conflict_content = "<<<<<<< HEAD\nleft\n=======\nright\n>>>>>>> side\n";
+
+        fs::write(tr.repo.join("root-conflict.txt"), conflict_content).expect("write root");
+        tr.git_ok(&["add", "root-conflict.txt"]);
+        let before_count = tr.commit_count();
+
+        let (st, body) = harness
+            .post_commit(json!({ "message": "subdir bypass", "stageAll": false }))
+            .await;
+        assert_eq!(st, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["error"]["code"], "git_unresolved_conflict", "{body}");
+        assert_eq!(tr.commit_count(), before_count);
+
+        fs::remove_file(tr.repo.join("root-conflict.txt")).expect("rm root conflict");
+        let (st, body) = harness
+            .post_commit(json!({ "message": "deleted staged conflict", "stageAll": true }))
+            .await;
+        assert_eq!(st, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["error"]["code"], "git_commit_failed", "{body}");
+
+        fs::write(sub.join("conflict.txt"), conflict_content).expect("write sub conflict");
+        let (st, body) = harness
+            .post_commit(json!({ "message": "dot prefix", "paths": ["./conflict.txt"] }))
+            .await;
+        assert_eq!(st, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["error"]["code"], "git_unresolved_conflict", "{body}");
+
+        fs::remove_file(sub.join("conflict.txt")).expect("rm sub conflict");
+        fs::write(tr.repo.join("0:colon.txt"), conflict_content).expect("write colon");
+        tr.git_ok(&["add", "0:colon.txt"]);
+        let (st, body) = harness
+            .post_commit(json!({ "message": "colon staged", "stageAll": false }))
+            .await;
+        assert_eq!(st, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["error"]["code"], "git_unresolved_conflict", "{body}");
+        tr.git_ok(&["rm", "--cached", "0:colon.txt"]);
+        fs::remove_file(tr.repo.join("0:colon.txt")).expect("rm colon");
+
+        fs::write(sub.join("-conflict.txt"), conflict_content).expect("write dash");
+        let (st, body) = harness
+            .post_commit(json!({ "message": "dash untracked", "stageAll": true }))
+            .await;
+        assert_eq!(st, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["error"]["code"], "git_unresolved_conflict", "{body}");
+        assert_eq!(tr.commit_count(), before_count);
+    }
+
+    #[tokio::test]
+    async fn workbench_git_commit_allows_deleting_previously_staged_conflict_file() {
+        let tr = TempRepo::new("wb-rm-staged-conflict");
+        let harness = TestHarness::for_repo(&tr.repo, &tr.base);
+        let conflict_content = "<<<<<<< HEAD\nleft\n=======\nright\n>>>>>>> side\n";
+        fs::write(tr.repo.join("drop-me.txt"), conflict_content).expect("write drop-me");
+        tr.git_ok(&["add", "drop-me.txt"]);
+        fs::write(tr.repo.join("keep.txt"), "clean\n").expect("write keep");
+        tr.git_ok(&["add", "keep.txt"]);
+        fs::remove_file(tr.repo.join("drop-me.txt")).expect("rm drop-me");
+        let before_count = tr.commit_count();
+
+        let (st, body) = harness
+            .post_commit(json!({ "message": "drop conflict", "stageAll": true }))
+            .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        assert_eq!(body["ok"], true, "{body}");
+        assert_eq!(tr.commit_count(), before_count + 1);
     }
 
     #[tokio::test]
@@ -4026,16 +4447,21 @@ mod workbench_conflict_commit_tests {
         .expect_err("expected timeout");
         let elapsed = start.elapsed();
 
+        #[cfg(unix)]
         if let Ok(raw_pid) = fs::read_to_string(&pid_file) {
             let pid = raw_pid.trim();
-            if !pid.is_empty() {
-                let _ = std::process::Command::new("kill")
-                    .args(["-9", pid])
-                    .output();
+            if let Ok(parsed) = pid.parse::<u32>() {
+                let alive = crate::process_group::is_process_group_alive(parsed);
+                if alive {
+                    let _ = std::process::Command::new("kill")
+                        .args(["-9", pid])
+                        .output();
+                }
+                assert!(!alive, "timed out hook process {pid} should be reaped");
             }
         }
 
-        assert!(err.contains("timed out"), "{err}");
+        assert!(err.contains("git commit timed out"), "{err}");
         assert!(elapsed < Duration::from_secs(3), "took {elapsed:?}");
     }
 }
