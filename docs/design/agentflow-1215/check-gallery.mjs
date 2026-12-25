@@ -33,7 +33,7 @@ try {
         await page.keyboard.press("Escape");
       }
       if (path === "4") {
-        assert.equal(await page.locator(".jf-card").count(), 43);
+        assert.equal(await page.locator(".jf-card").count(), 47);
         const stages = await page.locator(".jf-node[data-stage]").evaluateAll(nodes => [...new Set(nodes.map(n => n.dataset.stage))]);
         assert.equal(stages.length, screens.length + 15 + 8);
         assert.deepEqual(screens.map(s => s.id).filter(id => !stages.includes(id)), []);

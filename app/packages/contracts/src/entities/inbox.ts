@@ -58,7 +58,7 @@ export type InboxItemStatus = z.infer<typeof InboxItemStatus>;
 export const InboxNotify = z.enum(["needs_you", "failure", "factory", "automation"]).describe(
   "needs_you covers decisions and requests for help, including high-priority factory item-budget holds. " +
     "failure covers failures that need a person. factory covers activity the factory handles itself. " +
-    "automation covers automation results and triage decisions. Daily-budget loop pauses and usage-report budgets do not create inbox items.",
+    "automation covers automation results and triage decisions. A usage budget that reaches its alert level or limit files one needs_you message per period and level. Daily-budget loop pauses do not create inbox items.",
 );
 export type InboxNotify = z.infer<typeof InboxNotify>;
 

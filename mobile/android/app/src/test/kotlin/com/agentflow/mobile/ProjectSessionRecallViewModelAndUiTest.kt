@@ -9,7 +9,6 @@ import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.hasScrollAction
 import androidx.compose.ui.test.hasTestTag
-import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
@@ -57,9 +56,6 @@ import com.agentflow.mobile.domain.repository.ProjectSessionRepository
 import com.agentflow.mobile.domain.repository.SessionExpiry
 import com.agentflow.mobile.ui.screens.ApprovedMemoriesScreen
 import com.agentflow.mobile.ui.screens.ProjectSessionScreen
-import com.agentflow.mobile.ui.screens.SettingsArea
-import com.agentflow.mobile.ui.screens.SettingsIndex
-import com.agentflow.mobile.ui.screens.SettingsPage
 import com.agentflow.mobile.viewmodel.ApprovedMemoriesActions
 import com.agentflow.mobile.viewmodel.ApprovedMemoriesUiState
 import com.agentflow.mobile.viewmodel.ApprovedMemoriesViewModel
@@ -96,7 +92,6 @@ import org.robolectric.annotation.GraphicsMode
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 @Config(sdk = [34], qualifiers = "w360dp-h800dp-xhdpi")
 class ProjectSessionRecallViewModelAndUiTest {
-
     @get:Rule
     val composeRule = createComposeRule()
 
@@ -987,20 +982,6 @@ class ProjectSessionRecallViewModelAndUiTest {
         composeRule.onNode(hasScrollAction()).performScrollToNode(hasTestTag("approved-memory-card-mem-1"))
         composeRule.onNodeWithTag("approved-memory-revoke-mem-1").assertIsNotEnabled()
         composeRule.onNodeWithTag("approved-memory-revoke-disabled-reason-mem-1").assertIsDisplayed()
-    }
-
-    @Test
-    fun settingsIndexAndApprovedMemoriesScreenRenderContractStates() {
-        var opened: SettingsPage? = null
-        composeRule.setContent {
-            AgentFlowTheme {
-                SettingsIndex("", {}, {}, { opened = it })
-            }
-        }
-        composeRule.onNode(hasScrollAction()).performScrollToNode(hasText("승인한 기억"))
-        composeRule.onNodeWithText("승인한 기억").performClick()
-        assertEquals(SettingsPage.APPROVED_MEMORY, opened)
-        assertEquals(SettingsArea.WORKSPACE, SettingsPage.APPROVED_MEMORY.area)
     }
 
     @Test

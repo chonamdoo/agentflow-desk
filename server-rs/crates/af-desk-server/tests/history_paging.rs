@@ -770,7 +770,11 @@ async fn dc1_compaction_excludes_approval_and_run_messages_and_estop_guards_main
         "reseeded invocation must omit --resume: {:?}",
         reseed_inv.args
     );
-    let joined_args = reseed_inv.args.join("\n");
+    let joined_args = [
+        reseed_inv.args.join("\n"),
+        reseed_inv.input.clone().unwrap_or_default(),
+    ]
+    .join("\n");
     assert!(joined_args.contains("SYSTEM_ROLE_AND_PINNED_SKILL_RULE_MUST_SURVIVE"));
     assert!(joined_args.contains("[Conversation Summary]"));
 

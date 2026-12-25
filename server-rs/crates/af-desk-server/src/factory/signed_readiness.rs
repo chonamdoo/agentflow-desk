@@ -1289,10 +1289,8 @@ pub(super) mod test_support {
         merge_base: &str,
         manifest: &str,
         outcome: &str,
-        receipt_base: Option<&str>,
-        receipts: Option<Value>,
-        attempts_a: Vec<Value>,
-        attempts_b: Vec<Value>,
+        (receipt_base, receipts): (Option<&str>, Option<Value>),
+        [attempts_a, attempts_b]: [Vec<Value>; 2],
     ) -> Value {
         let mut obj = json!({
             "round": round,
@@ -1411,16 +1409,14 @@ pub(super) mod test_support {
 
     pub(in crate::factory) fn write_v2_history_and_checkpoint(
         signer: &TestSigner,
-        evidence_dir: &Path,
-        history_dir: &Path,
+        (evidence_dir, history_dir): (&Path, &Path),
         project: &str,
         repo: &str,
-        branch: &str,
         pr: u64,
         revision: u64,
         rounds: Vec<Value>,
-        with_floor: bool,
     ) -> String {
+        let branch = "main";
         let history = json!({
             "schema": HISTORY_SCHEMA,
             "number": pr,
@@ -1446,18 +1442,16 @@ pub(super) mod test_support {
         });
         let (cp_env, _, _) = signer.seal_json(&cp);
         std::fs::write(cp_dir.join(&pr_file), cp_env).unwrap();
-        if with_floor {
-            let fl_dir = history_dir.join("floors");
-            make_private_dir(&fl_dir);
-            let fl = json!({
-                "schema": FLOOR_SCHEMA,
-                "number": pr,
-                "revision": revision,
-                "history_sha256": hist_sha,
-            });
-            let (fl_env, _, _) = signer.seal_json(&fl);
-            std::fs::write(fl_dir.join(&pr_file), fl_env).unwrap();
-        }
+        let fl_dir = history_dir.join("floors");
+        make_private_dir(&fl_dir);
+        let fl = json!({
+            "schema": FLOOR_SCHEMA,
+            "number": pr,
+            "revision": revision,
+            "history_sha256": hist_sha,
+        });
+        let (fl_env, _, _) = signer.seal_json(&fl);
+        std::fs::write(fl_dir.join(&pr_file), fl_env).unwrap();
         hist_sha
     }
 }
@@ -1594,25 +1588,23 @@ mod tests {
             &base,
             &manifest,
             "passed",
-            Some(&base),
-            Some(json!({ sha256_hex(b"r1"): rid })),
-            vec![ok_attempt(1, "s1", &head, &base, &manifest, "approve")],
-            vec![
-                failed_attempt(1, "s2", &head, &base, &manifest, "timeout"),
-                ok_attempt(2, "s3", &head, &base, &manifest, "approve"),
+            (Some(&base), Some(json!({ sha256_hex(b"r1"): rid }))),
+            [
+                vec![ok_attempt(1, "s1", &head, &base, &manifest, "approve")],
+                vec![
+                    failed_attempt(1, "s2", &head, &base, &manifest, "timeout"),
+                    ok_attempt(2, "s3", &head, &base, &manifest, "approve"),
+                ],
             ],
         );
         write_v2_history_and_checkpoint(
             &signer,
-            &env.evidence,
-            &env.history,
+            (&env.evidence, &env.history),
             "p",
             "org/repo",
-            "main",
             32,
             4,
             vec![round],
-            true,
         );
         base_obs(&env, 32, &base, 1200)
             .check(&env.evidence, &env.repo, &target)
@@ -1650,22 +1642,20 @@ mod tests {
             &base,
             &manifest,
             "passed",
-            Some(&base),
-            Some(json!({ sha256_hex(b"r1"): rid })),
-            vec![ok_attempt(1, "s1", &head, &base, &manifest, "approve")],
-            vec![ok_attempt(1, "s2", &head, &base, &manifest, "approve")],
+            (Some(&base), Some(json!({ sha256_hex(b"r1"): rid }))),
+            [
+                vec![ok_attempt(1, "s1", &head, &base, &manifest, "approve")],
+                vec![ok_attempt(1, "s2", &head, &base, &manifest, "approve")],
+            ],
         );
         write_v2_history_and_checkpoint(
             &signer,
-            &env.evidence,
-            &env.history,
+            (&env.evidence, &env.history),
             "p",
             "org/repo",
-            "main",
             32,
             2,
             vec![round],
-            true,
         );
         let path = env.history.join("pr-32.json");
         let mut hist: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
@@ -1710,26 +1700,24 @@ mod tests {
             &base,
             &manifest,
             "passed",
-            Some(&base),
-            Some(json!({ sha256_hex(b"r1"): rid })),
-            vec![
-                failed_attempt(1, "s1", &head, &base, &manifest, "timeout"),
-                failed_attempt(2, "s2", &head, &base, &manifest, "timeout"),
-                ok_attempt(3, "s3", &head, &base, &manifest, "approve"),
+            (Some(&base), Some(json!({ sha256_hex(b"r1"): rid }))),
+            [
+                vec![
+                    failed_attempt(1, "s1", &head, &base, &manifest, "timeout"),
+                    failed_attempt(2, "s2", &head, &base, &manifest, "timeout"),
+                    ok_attempt(3, "s3", &head, &base, &manifest, "approve"),
+                ],
+                vec![ok_attempt(1, "s4", &head, &base, &manifest, "approve")],
             ],
-            vec![ok_attempt(1, "s4", &head, &base, &manifest, "approve")],
         );
         write_v2_history_and_checkpoint(
             &signer,
-            &env.evidence,
-            &env.history,
+            (&env.evidence, &env.history),
             "p",
             "org/repo",
-            "main",
             32,
             3,
             vec![round],
-            true,
         );
         assert_eq!(
             base_obs(&env, 32, &base, 1200).check(&env.evidence, &env.repo, &target),
@@ -1742,22 +1730,20 @@ mod tests {
             &base,
             &manifest,
             "passed",
-            Some(&base),
-            Some(json!({ sha256_hex(b"r1"): rid })),
-            vec![ok_attempt(1, "dup", &head, &base, &manifest, "approve")],
-            vec![ok_attempt(1, "dup", &head, &base, &manifest, "approve")],
+            (Some(&base), Some(json!({ sha256_hex(b"r1"): rid }))),
+            [
+                vec![ok_attempt(1, "dup", &head, &base, &manifest, "approve")],
+                vec![ok_attempt(1, "dup", &head, &base, &manifest, "approve")],
+            ],
         );
         write_v2_history_and_checkpoint(
             &signer,
-            &env.evidence,
-            &env.history,
+            (&env.evidence, &env.history),
             "p",
             "org/repo",
-            "main",
             32,
             4,
             vec![dup_session_round],
-            true,
         );
         assert_eq!(
             base_obs(&env, 32, &base, 1200).check(&env.evidence, &env.repo, &target),
@@ -1770,22 +1756,20 @@ mod tests {
             &base,
             &manifest,
             "passed",
-            Some(&base),
-            Some(json!({ sha256_hex(b"r1"): rid })),
-            vec![ok_attempt(2, "s10", &head, &base, &manifest, "approve")],
-            vec![ok_attempt(1, "s11", &head, &base, &manifest, "approve")],
+            (Some(&base), Some(json!({ sha256_hex(b"r1"): rid }))),
+            [
+                vec![ok_attempt(2, "s10", &head, &base, &manifest, "approve")],
+                vec![ok_attempt(1, "s11", &head, &base, &manifest, "approve")],
+            ],
         );
         write_v2_history_and_checkpoint(
             &signer,
-            &env.evidence,
-            &env.history,
+            (&env.evidence, &env.history),
             "p",
             "org/repo",
-            "main",
             32,
             5,
             vec![skipped_attempt_round],
-            true,
         );
         assert_eq!(
             base_obs(&env, 32, &base, 1200).check(&env.evidence, &env.repo, &target),
@@ -1824,22 +1808,20 @@ mod tests {
             &base,
             &manifest,
             "incomplete",
-            None,
-            None,
-            vec![ok_attempt(1, "s1", &head, &base, &manifest, "approve")],
-            vec![failed_attempt(1, "s2", &head, &base, &manifest, "timeout")],
+            (None, None),
+            [
+                vec![ok_attempt(1, "s1", &head, &base, &manifest, "approve")],
+                vec![failed_attempt(1, "s2", &head, &base, &manifest, "timeout")],
+            ],
         );
         write_v2_history_and_checkpoint(
             &signer,
-            &env.evidence,
-            &env.history,
+            (&env.evidence, &env.history),
             "p",
             "org/repo",
-            "main",
             32,
             2,
             vec![round],
-            true,
         );
         assert_eq!(
             base_obs(&env, 32, &base, 1200).check(&env.evidence, &env.repo, &target),
@@ -1878,26 +1860,24 @@ mod tests {
             &base,
             &manifest,
             "infra_human_review_required",
-            None,
-            None,
-            vec![ok_attempt(1, "s1", &head, &base, &manifest, "approve")],
-            vec![
-                failed_attempt(1, "s2", &head, &base, &manifest, "timeout"),
-                failed_attempt(2, "s3", &head, &base, &manifest, "nonzero_exit"),
+            (None, None),
+            [
+                vec![ok_attempt(1, "s1", &head, &base, &manifest, "approve")],
+                vec![
+                    failed_attempt(1, "s2", &head, &base, &manifest, "timeout"),
+                    failed_attempt(2, "s3", &head, &base, &manifest, "nonzero_exit"),
+                ],
             ],
         );
         round["infraHold"] = json!({"slot": 1, "attempt": 2, "reason": "nonzero_exit"});
         write_v2_history_and_checkpoint(
             &signer,
-            &env.evidence,
-            &env.history,
+            (&env.evidence, &env.history),
             "p",
             "org/repo",
-            "main",
             32,
             3,
             vec![round],
-            true,
         );
         assert_eq!(
             base_obs(&env, 32, &base, 1200).check(&env.evidence, &env.repo, &target),
@@ -1938,10 +1918,11 @@ mod tests {
             &base,
             &m1,
             "changes_requested",
-            None,
-            None,
-            vec![ok_attempt(1, "s1", &head, &base, &m1, "request_changes")],
-            vec![ok_attempt(1, "s2", &head, &base, &m1, "approve")],
+            (None, None),
+            [
+                vec![ok_attempt(1, "s1", &head, &base, &m1, "request_changes")],
+                vec![ok_attempt(1, "s2", &head, &base, &m1, "approve")],
+            ],
         );
         let r2 = make_v2_round(
             2,
@@ -1949,10 +1930,11 @@ mod tests {
             &base,
             &m2,
             "changes_requested",
-            None,
-            None,
-            vec![ok_attempt(1, "s3", &head, &base, &m2, "request_changes")],
-            vec![ok_attempt(1, "s4", &head, &base, &m2, "approve")],
+            (None, None),
+            [
+                vec![ok_attempt(1, "s3", &head, &base, &m2, "request_changes")],
+                vec![ok_attempt(1, "s4", &head, &base, &m2, "approve")],
+            ],
         );
         let r3 = make_v2_round(
             3,
@@ -1960,22 +1942,20 @@ mod tests {
             &base,
             &m3,
             "needs_human",
-            None,
-            None,
-            vec![ok_attempt(1, "s5", &head, &base, &m3, "request_changes")],
-            vec![ok_attempt(1, "s6", &head, &base, &m3, "approve")],
+            (None, None),
+            [
+                vec![ok_attempt(1, "s5", &head, &base, &m3, "request_changes")],
+                vec![ok_attempt(1, "s6", &head, &base, &m3, "approve")],
+            ],
         );
         write_v2_history_and_checkpoint(
             &signer,
-            &env.evidence,
-            &env.history,
+            (&env.evidence, &env.history),
             "p",
             "org/repo",
-            "main",
             32,
             6,
             vec![r1, r2, r3],
-            true,
         );
         assert_eq!(
             base_obs(&env, 32, &base, 1200).check(&env.evidence, &env.repo, &target),
@@ -2015,10 +1995,11 @@ mod tests {
             &base,
             &m1,
             "changes_requested",
-            None,
-            None,
-            vec![ok_attempt(1, "s1", &head, &base, &m1, "request_changes")],
-            vec![ok_attempt(1, "s2", &head, &base, &m1, "approve")],
+            (None, None),
+            [
+                vec![ok_attempt(1, "s1", &head, &base, &m1, "request_changes")],
+                vec![ok_attempt(1, "s2", &head, &base, &m1, "approve")],
+            ],
         );
         let r2 = make_v2_round(
             2,
@@ -2026,22 +2007,20 @@ mod tests {
             &base,
             &m2,
             "passed",
-            Some(&base),
-            Some(json!({ sha256_hex(b"r1"): rid })),
-            vec![ok_attempt(1, "s3", &head, &base, &m2, "approve")],
-            vec![ok_attempt(1, "s4", &head, &base, &m2, "approve")],
+            (Some(&base), Some(json!({ sha256_hex(b"r1"): rid }))),
+            [
+                vec![ok_attempt(1, "s3", &head, &base, &m2, "approve")],
+                vec![ok_attempt(1, "s4", &head, &base, &m2, "approve")],
+            ],
         );
         write_v2_history_and_checkpoint(
             &signer,
-            &env.evidence,
-            &env.history,
+            (&env.evidence, &env.history),
             "p",
             "org/repo",
-            "main",
             32,
             4,
             vec![r1, r2],
-            true,
         );
         assert_eq!(
             base_obs(&env, 32, &base, 1200).check(&env.evidence, &env.repo, &target),
@@ -2080,22 +2059,20 @@ mod tests {
             &base,
             &manifest,
             "passed",
-            Some(&base),
-            Some(json!({ sha256_hex(b"r1"): rid })),
-            vec![ok_attempt(1, "s1", &head, &base, &manifest, "approve")],
-            vec![ok_attempt(1, "s2", &head, &base, &manifest, "approve")],
+            (Some(&base), Some(json!({ sha256_hex(b"r1"): rid }))),
+            [
+                vec![ok_attempt(1, "s1", &head, &base, &manifest, "approve")],
+                vec![ok_attempt(1, "s2", &head, &base, &manifest, "approve")],
+            ],
         );
         write_v2_history_and_checkpoint(
             &signer,
-            &env.evidence,
-            &env.history,
+            (&env.evidence, &env.history),
             "p",
             "org/repo",
-            "main",
             32,
             2,
             vec![r1.clone()],
-            true,
         );
         let old_hist = std::fs::read(env.history.join("pr-32.json")).unwrap();
         let r2 = make_v2_round(
@@ -2104,22 +2081,20 @@ mod tests {
             &base,
             &manifest,
             "verification_failed",
-            None,
-            None,
-            vec![ok_attempt(1, "s1", &head, &base, &manifest, "approve")],
-            vec![ok_attempt(1, "s2", &head, &base, &manifest, "approve")],
+            (None, None),
+            [
+                vec![ok_attempt(1, "s1", &head, &base, &manifest, "approve")],
+                vec![ok_attempt(1, "s2", &head, &base, &manifest, "approve")],
+            ],
         );
         write_v2_history_and_checkpoint(
             &signer,
-            &env.evidence,
-            &env.history,
+            (&env.evidence, &env.history),
             "p",
             "org/repo",
-            "main",
             32,
             3,
             vec![r2],
-            true,
         );
         std::fs::write(env.history.join("pr-32.json"), old_hist).unwrap();
         assert_eq!(
@@ -2160,22 +2135,20 @@ mod tests {
             &base,
             &new_manifest,
             "passed",
-            Some(&base),
-            Some(json!({ sha256_hex(b"r1"): rid })),
-            vec![ok_attempt(1, "s1", &head, &base, &old_manifest, "approve")],
-            vec![ok_attempt(1, "s2", &head, &base, &new_manifest, "approve")],
+            (Some(&base), Some(json!({ sha256_hex(b"r1"): rid }))),
+            [
+                vec![ok_attempt(1, "s1", &head, &base, &old_manifest, "approve")],
+                vec![ok_attempt(1, "s2", &head, &base, &new_manifest, "approve")],
+            ],
         );
         write_v2_history_and_checkpoint(
             &signer,
-            &env.evidence,
-            &env.history,
+            (&env.evidence, &env.history),
             "p",
             "org/repo",
-            "main",
             32,
             2,
             vec![round],
-            true,
         );
         assert_eq!(
             base_obs(&env, 32, &base, 1200).check(&env.evidence, &env.repo, &target),
@@ -2214,22 +2187,23 @@ mod tests {
             &base,
             &manifest,
             "passed",
-            Some(&base),
-            Some(json!({ sha256_hex(b"r1"): "9".repeat(64) })),
-            vec![ok_attempt(1, "s1", &head, &base, &manifest, "approve")],
-            vec![ok_attempt(1, "s2", &head, &base, &manifest, "approve")],
+            (
+                Some(&base),
+                Some(json!({ sha256_hex(b"r1"): "9".repeat(64) })),
+            ),
+            [
+                vec![ok_attempt(1, "s1", &head, &base, &manifest, "approve")],
+                vec![ok_attempt(1, "s2", &head, &base, &manifest, "approve")],
+            ],
         );
         write_v2_history_and_checkpoint(
             &signer,
-            &env.evidence,
-            &env.history,
+            (&env.evidence, &env.history),
             "p",
             "org/repo",
-            "main",
             32,
             2,
             vec![round],
-            true,
         );
         assert_eq!(
             base_obs(&env, 32, &base, 1200).check(&env.evidence, &env.repo, &target),
@@ -2286,22 +2260,23 @@ mod tests {
             &base,
             &manifest,
             "passed",
-            Some(&base),
-            Some(json!({ sha256_hex(b"r1"): rid1, sha256_hex(b"r2"): rid2 })),
-            vec![ok_attempt(1, "s1", &head, &base, &manifest, "approve")],
-            vec![ok_attempt(1, "s2", &head, &base, &manifest, "approve")],
+            (
+                Some(&base),
+                Some(json!({ sha256_hex(b"r1"): rid1, sha256_hex(b"r2"): rid2 })),
+            ),
+            [
+                vec![ok_attempt(1, "s1", &head, &base, &manifest, "approve")],
+                vec![ok_attempt(1, "s2", &head, &base, &manifest, "approve")],
+            ],
         );
         write_v2_history_and_checkpoint(
             &signer,
-            &env.evidence,
-            &env.history,
+            (&env.evidence, &env.history),
             "p",
             "org/repo",
-            "main",
             32,
             2,
             vec![round],
-            true,
         );
         let obs = base_obs(&env, 32, &base, 1200);
         obs.check(&env.evidence, &env.repo, &t1).unwrap();
@@ -2339,22 +2314,20 @@ mod tests {
             &base,
             &manifest,
             "passed",
-            Some(&base),
-            Some(json!({ sha256_hex(b"r1"): rid })),
-            vec![ok_attempt(1, "s1", &head, &base, &manifest, "approve")],
-            vec![ok_attempt(1, "s2", &head, &base, &manifest, "approve")],
+            (Some(&base), Some(json!({ sha256_hex(b"r1"): rid }))),
+            [
+                vec![ok_attempt(1, "s1", &head, &base, &manifest, "approve")],
+                vec![ok_attempt(1, "s2", &head, &base, &manifest, "approve")],
+            ],
         );
         write_v2_history_and_checkpoint(
             &signer,
-            &env.evidence,
-            &env.history,
+            (&env.evidence, &env.history),
             "p",
             "org/repo",
-            "main",
             32,
             2,
             vec![round],
-            true,
         );
         assert!(
             base_obs(&env, 32, &base, 1000)
@@ -2407,22 +2380,20 @@ mod tests {
             &base,
             &manifest,
             "passed",
-            Some(&base),
-            Some(json!({ sha256_hex(b"r1"): rid })),
-            vec![ok_attempt(1, "s1", &head, &base, &manifest, "approve")],
-            vec![ok_attempt(1, "s2", &head, &base, &manifest, "approve")],
+            (Some(&base), Some(json!({ sha256_hex(b"r1"): rid }))),
+            [
+                vec![ok_attempt(1, "s1", &head, &base, &manifest, "approve")],
+                vec![ok_attempt(1, "s2", &head, &base, &manifest, "approve")],
+            ],
         );
         write_v2_history_and_checkpoint(
             &signer,
-            &env.evidence,
-            &env.history,
+            (&env.evidence, &env.history),
             "p",
             "org/repo",
-            "main",
             32,
             2,
             vec![round],
-            true,
         );
         let obs = base_obs(&env, 32, &base, 1200);
         for rel in [
@@ -2581,22 +2552,23 @@ mod tests {
             &base,
             &manifest,
             "passed",
-            Some(&base),
-            Some(json!({ "legacy": payload_sha_r1, sha256_hex(b"r2"): rid2 })),
-            vec![ok_attempt(1, "s1", &head, &base, &manifest, "approve")],
-            vec![ok_attempt(1, "s2", &head, &base, &manifest, "approve")],
+            (
+                Some(&base),
+                Some(json!({ "legacy": payload_sha_r1, sha256_hex(b"r2"): rid2 })),
+            ),
+            [
+                vec![ok_attempt(1, "s1", &head, &base, &manifest, "approve")],
+                vec![ok_attempt(1, "s2", &head, &base, &manifest, "approve")],
+            ],
         );
         write_v2_history_and_checkpoint(
             &signer,
-            &env.evidence,
-            &env.history,
+            (&env.evidence, &env.history),
             "p",
             "org/repo",
-            "main",
             32,
             2,
             vec![survived],
-            true,
         );
         let obs = base_obs(&env, 32, &base, 1200);
         obs.check(&env.evidence, &env.repo, &t1).unwrap();
@@ -2608,26 +2580,27 @@ mod tests {
             &base,
             &manifest,
             "passed",
-            Some(&base),
-            Some(json!({
-                "legacy": payload_sha_r1,
-                sha256_hex(b"r1"): "8".repeat(64),
-                sha256_hex(b"r2"): rid2,
-            })),
-            vec![ok_attempt(1, "s1", &head, &base, &manifest, "approve")],
-            vec![ok_attempt(1, "s2", &head, &base, &manifest, "approve")],
+            (
+                Some(&base),
+                Some(json!({
+                    "legacy": payload_sha_r1,
+                    sha256_hex(b"r1"): "8".repeat(64),
+                    sha256_hex(b"r2"): rid2,
+                })),
+            ),
+            [
+                vec![ok_attempt(1, "s1", &head, &base, &manifest, "approve")],
+                vec![ok_attempt(1, "s2", &head, &base, &manifest, "approve")],
+            ],
         );
         write_v2_history_and_checkpoint(
             &signer,
-            &env.evidence,
-            &env.history,
+            (&env.evidence, &env.history),
             "p",
             "org/repo",
-            "main",
             32,
             3,
             vec![reissued],
-            true,
         );
         assert_eq!(
             obs.check(&env.evidence, &env.repo, &t1),
@@ -2776,10 +2749,11 @@ mod tests {
             &base,
             &m1,
             "passed",
-            Some(&base),
-            None,
-            vec![ok_attempt(1, "s1", &h1, &base, &m1, "approve")],
-            vec![ok_attempt(1, "s2", &h1, &base, &m1, "approve")],
+            (Some(&base), None),
+            [
+                vec![ok_attempt(1, "s1", &h1, &base, &m1, "approve")],
+                vec![ok_attempt(1, "s2", &h1, &base, &m1, "approve")],
+            ],
         );
         let r2 = make_v2_round(
             2,
@@ -2787,22 +2761,20 @@ mod tests {
             &base,
             &m2,
             "passed",
-            Some(&base),
-            Some(json!({ sha256_hex(b"r2"): rid })),
-            vec![ok_attempt(1, "s3", &h2, &base, &m2, "approve")],
-            vec![ok_attempt(1, "s4", &h2, &base, &m2, "approve")],
+            (Some(&base), Some(json!({ sha256_hex(b"r2"): rid }))),
+            [
+                vec![ok_attempt(1, "s3", &h2, &base, &m2, "approve")],
+                vec![ok_attempt(1, "s4", &h2, &base, &m2, "approve")],
+            ],
         );
         write_v2_history_and_checkpoint(
             &signer,
-            &env.evidence,
-            &env.history,
+            (&env.evidence, &env.history),
             "p",
             "org/repo",
-            "main",
             32,
             4,
             vec![r1.clone(), r2],
-            true,
         );
         base_obs(&env, 32, &base, 1200)
             .check(&env.evidence, &env.repo, &target)
@@ -2814,22 +2786,20 @@ mod tests {
             &base,
             &m2,
             "passed",
-            Some(&base),
-            Some(json!({ sha256_hex(b"r2"): rid })),
-            vec![ok_attempt(1, "s3", &h1, &base, &m2, "approve")],
-            vec![ok_attempt(1, "s4", &h1, &base, &m2, "approve")],
+            (Some(&base), Some(json!({ sha256_hex(b"r2"): rid }))),
+            [
+                vec![ok_attempt(1, "s3", &h1, &base, &m2, "approve")],
+                vec![ok_attempt(1, "s4", &h1, &base, &m2, "approve")],
+            ],
         );
         write_v2_history_and_checkpoint(
             &signer,
-            &env.evidence,
-            &env.history,
+            (&env.evidence, &env.history),
             "p",
             "org/repo",
-            "main",
             32,
             5,
             vec![r1, same_target_r2],
-            true,
         );
         assert_eq!(
             base_obs(&env, 32, &base, 1200).check(&env.evidence, &env.repo, &target),
@@ -2917,10 +2887,11 @@ mod tests {
             &base,
             &m2,
             "changes_requested",
-            None,
-            None,
-            vec![ok_attempt(1, "s3", &h2, &base, &m2, "request_changes")],
-            vec![ok_attempt(1, "s4", &h2, &base, &m2, "approve")],
+            (None, None),
+            [
+                vec![ok_attempt(1, "s3", &h2, &base, &m2, "request_changes")],
+                vec![ok_attempt(1, "s4", &h2, &base, &m2, "approve")],
+            ],
         );
         let r3_same_h2 = make_v2_round(
             3,
@@ -2928,10 +2899,11 @@ mod tests {
             &base,
             &"c".repeat(64),
             "passed",
-            Some(&base),
-            Some(json!({ sha256_hex(b"r2"): rid })),
-            vec![ok_attempt(1, "s5", &h2, &base, &"c".repeat(64), "approve")],
-            vec![ok_attempt(1, "s6", &h2, &base, &"c".repeat(64), "approve")],
+            (Some(&base), Some(json!({ sha256_hex(b"r2"): rid }))),
+            [
+                vec![ok_attempt(1, "s5", &h2, &base, &"c".repeat(64), "approve")],
+                vec![ok_attempt(1, "s6", &h2, &base, &"c".repeat(64), "approve")],
+            ],
         );
         let r1_sticky = make_v2_round(
             1,
@@ -2939,22 +2911,20 @@ mod tests {
             &base,
             &m1,
             "passed",
-            Some(&base),
-            None,
-            vec![ok_attempt(1, "s1", &h1, &base, &m1, "approve")],
-            vec![ok_attempt(1, "s2", &h1, &base, &m1, "approve")],
+            (Some(&base), None),
+            [
+                vec![ok_attempt(1, "s1", &h1, &base, &m1, "approve")],
+                vec![ok_attempt(1, "s2", &h1, &base, &m1, "approve")],
+            ],
         );
         write_v2_history_and_checkpoint(
             &signer,
-            &env.evidence,
-            &env.history,
+            (&env.evidence, &env.history),
             "p",
             "org/repo",
-            "main",
             32,
             7,
             vec![r1_sticky, r2_changes, r3_same_h2],
-            true,
         );
         assert_eq!(
             base_obs(&env, 32, &base, 1200).check(&env.evidence, &env.repo, &target),
@@ -3107,46 +3077,44 @@ mod tests {
             &base,
             &manifest,
             "passed",
-            Some(&base),
-            Some(json!({ sha256_hex(b"r1"): rid })),
-            vec![json!({
-                "attempt": 1,
-                "session": "s1",
-                "generation": 1,
-                "head": head,
-                "mergeBase": base,
-                "manifest": manifest,
-                "started": 1000,
-                "finished": 1005,
-                "state": "responded",
-                "verdict": "approve",
-                "raw_sha256": "1".repeat(64),
-                "findings": [{
-                    "severity": "minor",
-                    "path": "src/lib.rs",
-                    "line": 12,
-                    "message": "Optional follow-up note",
-                    "suggestion": "Consider extracting a helper",
-                    "kind": "cleanup",
-                    "lens": "bug",
-                    "class": "readability",
-                    "side": "new",
-                    "snippet": "fn example() {}"
-                }],
-            })],
-            vec![ok_attempt(1, "s2", &head, &base, &manifest, "approve")],
+            (Some(&base), Some(json!({ sha256_hex(b"r1"): rid }))),
+            [
+                vec![json!({
+                    "attempt": 1,
+                    "session": "s1",
+                    "generation": 1,
+                    "head": head,
+                    "mergeBase": base,
+                    "manifest": manifest,
+                    "started": 1000,
+                    "finished": 1005,
+                    "state": "responded",
+                    "verdict": "approve",
+                    "raw_sha256": "1".repeat(64),
+                    "findings": [{
+                        "severity": "minor",
+                        "path": "src/lib.rs",
+                        "line": 12,
+                        "message": "Optional follow-up note",
+                        "suggestion": "Consider extracting a helper",
+                        "kind": "cleanup",
+                        "lens": "bug",
+                        "class": "readability",
+                        "side": "new",
+                        "snippet": "fn example() {}"
+                    }],
+                })],
+                vec![ok_attempt(1, "s2", &head, &base, &manifest, "approve")],
+            ],
         );
         write_v2_history_and_checkpoint(
             &signer,
-            &env.evidence,
-            &env.history,
+            (&env.evidence, &env.history),
             "p",
             "org/repo",
-            "main",
             32,
             2,
             vec![round],
-            true,
         );
         base_obs(&env, 32, &base, 1200)
             .check(&env.evidence, &env.repo, &target)
