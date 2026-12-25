@@ -5798,7 +5798,10 @@ async fn resolve_session_resume_decision(
             threshold_tokens,
             context_tokens: observed_compaction_tokens,
         });
-        let mut drop_baseline_tokens = previous_context_tokens;
+        let mut drop_baseline_tokens = decision
+            .effective_resume_token
+            .as_ref()
+            .and(previous_context_tokens);
         if d.idle_compaction_explains_context_drop(sid, Some(&tid), previous_context_tokens)? {
             drop_baseline_tokens = None;
         }
