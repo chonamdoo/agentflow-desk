@@ -12,6 +12,7 @@ import { join } from "node:path";
 import { Snapshot } from "@codeden/contracts";
 import { expect, type Page, test } from "@playwright/test";
 import { requestedAfWrites } from "./support/af-calls";
+import { type PageTraffic, proxyPageTraffic } from "./support/proxied-server";
 import { type E2eServer, startE2eServer } from "./support/server";
 
 interface AfInvokerCallRecord {
@@ -35,6 +36,7 @@ interface ProjectHandle {
 }
 
 let server: E2eServer;
+let traffic: PageTraffic;
 let ghStateDir = "";
 let projectA: ProjectHandle;
 let projectB: ProjectHandle;
@@ -391,9 +393,9 @@ async function openWorkPage(
   page: Page,
   projectId: string,
   viewport: { width: number; height: number } = { width: 1280, height: 800 },
+  origin = new URL(server.url).origin,
 ) {
   await page.setViewportSize(viewport);
-  const origin = new URL(server.url).origin;
   await page.goto(`${origin}/auth/callback?token=${encodeURIComponent(server.token)}`, {
     waitUntil: "networkidle",
   });
@@ -506,6 +508,7 @@ test.describe("Task detail reopen & large Issues/PRs navigation (#1191)", () => 
         };
       },
     });
+    traffic = await proxyPageTraffic(() => server.url);
 
     const repoA = makeTempGithubRepo(join(server.home, "repos", "atlas-api"), "acme/atlas-api");
     const repoB = makeTempGithubRepo(join(server.home, "repos", "atlas-web"), "acme/atlas-web");
@@ -576,6 +579,7 @@ test.describe("Task detail reopen & large Issues/PRs navigation (#1191)", () => 
   });
 
   test.afterAll(async () => {
+    await traffic?.proxy.close();
     await server?.stop();
   });
 
@@ -646,7 +650,7 @@ test.describe("Task detail reopen & large Issues/PRs navigation (#1191)", () => 
     };
     seedAfBoard(["047"]);
     await waitForProjection(false);
-    await openWorkPage(page, projectA.id);
+    await openWorkPage(page, projectA.id, undefined, traffic.proxy.origin);
 
     await page.getByTestId("af-task-search-input").fill("047");
     await page.getByTestId("af-card-title-card:047").click();
@@ -679,27 +683,28 @@ test.describe("Task detail reopen & large Issues/PRs navigation (#1191)", () => 
     const afBeforeCount = readAfCalls().length;
     const ghBeforeCount = readGhCalls().length;
 
-    const withoutRun = await request.get(`${server.url}/api/snapshot`, {
-      headers: { authorization: `Bearer ${server.token}` },
+    const snapshotHold = Promise.withResolvers<void>();
+    let heldSnapshots = 0;
+    traffic.onPageRequest("/api/snapshot", async () => {
+      heldSnapshots += 1;
+      await snapshotHold.promise;
+      return undefined;
     });
-    const body = await withoutRun.body();
-    await page.route("**/api/snapshot", (route) =>
-      route.fulfill({ status: 200, contentType: "application/json", body }),
-    );
     seedAfBoard();
     await waitForProjection(true);
+    await expect.poll(() => heldSnapshots).toBeGreaterThan(0);
     await expect(page.getByTestId("af-run-detail-missing")).toBeVisible();
     await expect(page.getByTestId("af-run-panel")).toHaveCount(0);
     expect(apiWrites).toEqual([]);
-    const beforeRetry = snapshotGets.length;
+    await expect(page.getByTestId("af-run-detail-retry")).toBeEnabled();
 
     const retryResp = page.waitForResponse(
       (res) => res.request().method() === "GET" && res.url().includes("/api/snapshot"),
     );
-    await page.unroute("**/api/snapshot");
     await page.getByTestId("af-run-detail-retry").click();
+    await expect(page.getByTestId("af-run-detail-retry")).toBeDisabled();
+    snapshotHold.resolve();
     expect((await retryResp).status()).toBe(200);
-    expect(snapshotGets.length).toBeGreaterThan(beforeRetry);
     expect(apiWrites).toEqual([]);
     await expect(page.getByTestId("af-run-panel")).toBeVisible();
     await expect(page.getByTestId("af-run-panel")).toContainText("Run 047");
