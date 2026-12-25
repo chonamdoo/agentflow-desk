@@ -5,7 +5,7 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::{Arc, Mutex, TryLockError};
+use std::sync::{Arc, Mutex, PoisonError, TryLockError};
 use std::time::Duration;
 
 use chrono::Utc;
@@ -93,7 +93,7 @@ pub struct DeskDb {
     pub(crate) personal_assist_ready: bool,
     pub(crate) personal_boot_cleanup_done: bool,
     pub(crate) conn: Arc<Mutex<Connection>>,
-    pub(crate) search_gate: Arc<Mutex<()>>,
+    pub(crate) search_conn: Arc<Mutex<Option<Connection>>>,
     pub(crate) path: Option<PathBuf>,
     pub(crate) migrations_dir: Option<PathBuf>,
     pub(crate) last_access_ms: Arc<AtomicI64>,
@@ -119,7 +119,7 @@ impl DeskDb {
             personal_assist_ready,
             personal_boot_cleanup_done: false,
             conn: Arc::new(Mutex::new(conn)),
-            search_gate: Arc::new(Mutex::new(())),
+            search_conn: Arc::new(Mutex::new(None)),
             path: Some(db_path.to_path_buf()),
             migrations_dir: migrations_dir.map(Path::to_path_buf),
             last_access_ms: Arc::new(AtomicI64::new(Utc::now().timestamp_millis())),
@@ -134,7 +134,7 @@ impl DeskDb {
             personal_assist_ready,
             personal_boot_cleanup_done: false,
             conn: Arc::new(Mutex::new(conn)),
-            search_gate: Arc::new(Mutex::new(())),
+            search_conn: Arc::new(Mutex::new(None)),
             path: None,
             migrations_dir: migrations_dir.map(Path::to_path_buf),
             last_access_ms: Arc::new(AtomicI64::new(Utc::now().timestamp_millis())),
@@ -180,13 +180,23 @@ impl DeskDb {
         let Some(path) = self.path.as_deref() else {
             return self.with_conn(f);
         };
-        let _gate = self.search_gate.lock().map_err(|_| DbError::Poisoned)?;
-        let Ok(conn) = open_search_connection(path) else {
-            return self.with_conn(f);
+        let mut slot = self
+            .search_conn
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let conn = match slot.take() {
+            Some(conn) => conn,
+            None => match open_search_connection(path) {
+                Ok(conn) => conn,
+                Err(_) => return self.with_conn(f),
+            },
         };
         self.touch_access_time();
         let tx = conn.unchecked_transaction()?;
-        f(&tx)
+        let found = f(&tx)?;
+        drop(tx);
+        *slot = Some(conn);
+        Ok(found)
     }
 
     pub fn try_with_conn_maintenance<T>(
@@ -203,6 +213,9 @@ impl DeskDb {
     pub fn close(&self) -> Result<(), DbError> {
         if self.path.is_none() {
             return Ok(());
+        }
+        if let Ok(mut slot) = self.search_conn.try_lock() {
+            slot.take();
         }
         let guard = self.conn.lock().map_err(|_| DbError::Poisoned)?;
         let _ = guard.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
