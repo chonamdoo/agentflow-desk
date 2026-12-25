@@ -1160,6 +1160,8 @@ mod tests {
 
     #[test]
     fn usage_windows_say_which_model_a_limit_blocks() {
+        use af_protocol::providers::{LimitScope, ProviderId};
+
         let observed = "2026-12-06T11:50:00Z";
         let window = |provider: &str, window_id: &str| RateLimitWindowRecord {
             provider: provider.to_string(),
@@ -1169,16 +1171,50 @@ mod tests {
             let enriched = enrich_windows(vec![window(provider, window_id)], &HashMap::new());
             serde_json::to_value(&enriched[0]).expect("serialize")
         };
-        assert_eq!(sent("claude", "seven_day_haiku")["modelScope"], "haiku");
-        assert_eq!(sent("newcli", "model:alpha")["modelScope"], "alpha");
-        for (provider, window_id) in [
-            ("claude", "weekly"),
-            ("codex", "seven_day_haiku"),
-            ("newcli", "5h-opus"),
-        ] {
+        let first_scoped = ProviderId::ALL.iter().find_map(|provider| {
+            let LimitScope::AccountAndModel(windows) = provider.registration().limit_scope else {
+                return None;
+            };
+            windows
+                .first()
+                .and_then(|win| win.window_ids.first().copied())
+        });
+        for provider in ProviderId::ALL {
+            let registration = provider.registration();
             assert!(
-                sent(provider, window_id).get("modelScope").is_none(),
-                "{provider} {window_id}"
+                sent(registration.id, "weekly").get("modelScope").is_none(),
+                "{} weekly",
+                registration.id
+            );
+            match registration.limit_scope {
+                LimitScope::AccountAndModel(windows) => {
+                    for spec in windows {
+                        for &window_id in spec.window_ids {
+                            assert_eq!(
+                                sent(registration.id, window_id)["modelScope"],
+                                spec.model_scope,
+                                "{} {window_id}",
+                                registration.id
+                            );
+                        }
+                    }
+                }
+                LimitScope::Account => {
+                    if let Some(window_id) = first_scoped {
+                        assert!(
+                            sent(registration.id, window_id).get("modelScope").is_none(),
+                            "{} {window_id}",
+                            registration.id
+                        );
+                    }
+                }
+            }
+        }
+        assert_eq!(sent("newcli", "model:alpha")["modelScope"], "alpha");
+        if let Some(window_id) = first_scoped {
+            assert!(
+                sent("newcli", window_id).get("modelScope").is_none(),
+                "newcli {window_id}"
             );
         }
     }

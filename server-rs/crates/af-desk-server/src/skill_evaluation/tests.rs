@@ -421,3 +421,58 @@ fn evaluation_targets_are_the_registered_providers_and_their_aliases() {
     }
     assert!(serde_json::from_value::<Provider>(serde_json::json!("newcli")).is_err());
 }
+
+#[test]
+fn every_registered_provider_scores_and_rejects_mismatched_provider_rows() {
+    for provider in ProviderId::ALL {
+        let mut s = State::default();
+        s.config.enabled = true;
+        s.config.providers = vec![Provider(*provider)];
+        s.signals.skill = digest(&"v1");
+        s.signals
+            .models
+            .insert(Provider(*provider), vec!["test-1".into()]);
+        let make_rows = |provider_id: &str, i: usize| {
+            let mut list = vec![];
+            for t in ["simple", "complex"] {
+                for a in ["pre", "post"] {
+                    list.push(json!({
+                        "provider": provider_id,
+                        "model": "test-1",
+                        "task": t,
+                        "arm": a,
+                        "passed": true,
+                        "tokens": if a == "pre" { 50 } else { 100 },
+                        "elapsedMs": 200,
+                        "runId": format!("trial-{i}-{t}-{a}"),
+                        "delivered": true,
+                        "completed": true,
+                        "inputHash": format!("{:x}{}", i % 16, &digest(&(i, t))[1..]),
+                        "graderHash": digest(&t),
+                        "evidenceHash": digest(&(i, t, a)),
+                    }));
+                }
+            }
+            json!(list)
+        };
+        let b = batch(&s, make_rows(provider.id(), 0));
+        assert!(b.valid(&s.config, &[]), "{}", provider.id());
+        s.batches.push(b);
+        let scored = result(&s);
+        assert_eq!(scored["decision"], "insufficient", "{}", provider.id());
+        assert_eq!(scored["pairs"], 2, "{}", provider.id());
+        let other = ProviderId::ALL
+            .iter()
+            .find(|other| **other != *provider)
+            .copied();
+        if let Some(other_id) = other {
+            let mismatched = batch(&s, make_rows(other_id.id(), 1));
+            assert!(!mismatched.valid(&s.config, &[]), "{}", provider.id());
+        }
+        assert!(
+            serde_json::from_value::<Vec<Row>>(make_rows("newcli", 2)).is_err(),
+            "{}",
+            provider.id()
+        );
+    }
+}
