@@ -51,9 +51,9 @@ use desk_protocol::{
     UsageBudgetsResponse, UsageLimitsResponse, UsageProjectSummary, UsageReportQuery,
     UsageReportResponse, UsageSessionSummary, UsageSettings, UsageSettingsResponse,
     VoiceInventoryResponse, WorkflowDefinitionRecord, WorkflowDryRunResponse, WorkflowRunRecord,
-    WorkflowRunStepsResponse, classify_project_remove_blocker, classify_project_remove_op,
-    format_attach_retry_cleared, format_attach_retry_error, parse_af_abort_outcome,
-    parse_project_remove_http_blocker,
+    WorkflowRunStepsResponse, WorktreeCleanupOutcome, classify_project_remove_blocker,
+    classify_project_remove_op, format_attach_retry_cleared, format_attach_retry_error,
+    parse_af_abort_outcome, parse_project_remove_http_blocker,
     types::{SessionFileContentResponse, SessionFileListResponse, SessionGitStatusResponse},
 };
 use tokio::runtime::Runtime;
@@ -559,7 +559,7 @@ pub enum BackendMsg {
     SessionArchived {
         project_id: String,
         session_id: String,
-        result: Result<(), String>,
+        result: Result<WorktreeCleanupOutcome, String>,
     },
     RequestRemoveProject(String),
     ProjectRemoved {
@@ -1259,6 +1259,7 @@ impl BackendMsg {
                 | Self::RoomCardCommitted { .. }
                 | Self::RoomCreated(_)
                 | Self::RoomArchived { .. }
+                | Self::SessionArchived { .. }
                 | Self::BotModelPatchFailed { .. }
                 | Self::BotPagesLoaded { .. }
                 | Self::BotPageRevoked { .. }
@@ -4322,7 +4323,7 @@ impl BackendController {
     }
 
     pub fn archive_session(&self, project_id: String, session_id: String) {
-        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+        let Some((client, connection)) = self.tagged_client() else {
             let _ = self.ui_tx.try_send(BackendMsg::SessionArchived {
                 project_id,
                 session_id,
@@ -4330,13 +4331,23 @@ impl BackendController {
             });
             return;
         };
-        let tx = self.ui_tx.clone();
+        let ui_tx = self.ui_tx.clone();
+        let tx = self.scoped_tx(connection);
         let rt_slot = self.realtime_slot.clone();
+        let rt_gen = self.realtime_gen.clone();
         self.runtime.spawn(async move {
             let result = match client.archive_session(&session_id, false).await {
-                Ok(_) => {
-                    refresh_snapshot_and_emit(&client, &rt_slot, &tx).await;
-                    Ok(())
+                Ok(response) => {
+                    if rt_gen.load(Ordering::Acquire) == connection {
+                        refresh_connection_snapshot(
+                            &client,
+                            &rt_slot,
+                            &ui_tx,
+                            Some((&rt_gen, connection)),
+                        )
+                        .await;
+                    }
+                    Ok(response.worktree)
                 }
                 Err(err) => Err(format_archive_session_error(&err)),
             };

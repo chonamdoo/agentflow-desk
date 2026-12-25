@@ -37,6 +37,7 @@ pub(crate) mod icons;
 #[allow(dead_code)]
 pub(crate) mod ime;
 pub(crate) mod inbox_pane;
+mod kept_folder_notice;
 pub(crate) mod limit_switch_modal;
 pub(crate) mod mcp_install_modal;
 pub(crate) mod mcp_marketplace_pane;
@@ -15168,7 +15169,7 @@ impl DeskApp {
                     result.is_ok(),
                 );
                 match result {
-                    Ok(()) => {
+                    Ok(worktree) => {
                         for project in &mut self.projects {
                             if project.id == project_id {
                                 project.tasks.retain(|t| {
@@ -15194,6 +15195,9 @@ impl DeskApp {
                             session_slot,
                             cx,
                         );
+                        if let Some(notice) = kept_folder_notice::kept_folder_notice(&worktree) {
+                            self.action_notice = Some(notice);
+                        }
                         cx.notify();
                     }
                     Err(err) => {
