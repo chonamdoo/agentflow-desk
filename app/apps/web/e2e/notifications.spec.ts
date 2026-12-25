@@ -532,7 +532,7 @@ test("a tool approval and a start conflict show one waiting count everywhere", a
   request,
 }) => {
   test.setTimeout(120_000);
-  await withIsolatedServer(page, request, async ({ server, projectId }) => {
+  await withIsolatedServer(page, request, async ({ server, projectId, markerDir }) => {
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.goto(`${server.url}/projects/${projectId}`);
     const sidebar = page.getByTestId("app-sidebar");
@@ -596,8 +596,11 @@ test("a tool approval and a start conflict show one waiting count everywhere", a
       });
 
       await test.step("deciding each one lowers every count", async () => {
-        await approveTool(request, server, sessionId, toolApproval);
+        const card = page.getByTestId(`approval-card-${toolApproval.requestId}`);
+        await card.getByTestId("approval-allow-once-btn").click();
+        await page.getByTestId("approval-confirm-once-btn").click();
         await expect(tab).toHaveText("1");
+        await expect.poll(() => existsSync(join(markerDir, "count.marker"))).toBe(true);
         await expect(heading(1)).toBeAttached();
         await page.getByTestId("conflict-card").getByRole("button", { name: /Skip/ }).click();
         await expect(tab).toHaveCount(0);
