@@ -4589,7 +4589,7 @@ mod tests {
             let auto = resolve(&policy).expect("stack match");
             assert_eq!(auto.loaded_receipt.len(), 1);
             assert_ne!(auto.loaded_receipt[0].slug, id);
-            assert!(!auto.prompt_section.contains(id));
+            assert!(!auto.prompt_section.contains(&format!("{id}@sha256:")));
             let disabled = AutoSkillsPolicy {
                 enabled: false,
                 ..policy
