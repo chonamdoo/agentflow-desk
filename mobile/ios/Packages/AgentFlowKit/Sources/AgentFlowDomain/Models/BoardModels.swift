@@ -195,18 +195,11 @@ public struct BoardSnapshot: Sendable, Equatable {
     public let cards: [BoardCard]
     public let pullRequests: [RunPullRequest]
     public let holdActive: Bool
-    public let attachStopsByProject: [String: [AttachStop]]
 
-    public init(
-        cards: [BoardCard],
-        pullRequests: [RunPullRequest] = [],
-        holdActive: Bool = false,
-        attachStopsByProject: [String: [AttachStop]] = [:]
-    ) {
+    public init(cards: [BoardCard], pullRequests: [RunPullRequest] = [], holdActive: Bool = false) {
         self.cards = cards
         self.pullRequests = pullRequests
         self.holdActive = holdActive
-        self.attachStopsByProject = attachStopsByProject
     }
 }
 
@@ -218,7 +211,6 @@ public enum BoardFilter: Sendable, Equatable, Hashable {
 public struct BoardState: Sendable, Equatable {
     public var cards: [BoardCard]
     public var pullRequests: [RunPullRequest]
-    public var attachStopsByProject: [String: [AttachStop]]
     public var filter: BoardFilter
     public var isLoading: Bool
     public var hasLoaded: Bool
@@ -229,7 +221,6 @@ public struct BoardState: Sendable, Equatable {
     public init(
         cards: [BoardCard] = [],
         pullRequests: [RunPullRequest] = [],
-        attachStopsByProject: [String: [AttachStop]] = [:],
         filter: BoardFilter = .all,
         isLoading: Bool = false,
         hasLoaded: Bool = false,
@@ -237,7 +228,6 @@ public struct BoardState: Sendable, Equatable {
     ) {
         self.cards = cards
         self.pullRequests = pullRequests
-        self.attachStopsByProject = attachStopsByProject
         self.filter = filter
         self.isLoading = isLoading
         self.hasLoaded = hasLoaded
@@ -340,7 +330,6 @@ public struct BoardReducer: MviReducer {
             next.errorMessage = nil
             next.cards = BoardState.ordered(snapshot.cards)
             next.pullRequests = snapshot.pullRequests
-            next.attachStopsByProject = snapshot.attachStopsByProject
             if !next.visibleFilters.contains(next.filter) {
                 next.filter = .all
             }
@@ -366,7 +355,6 @@ public struct BoardReducer: MviReducer {
                 if case .approval = $0.origin { return false }
                 return true
             }
-            next.attachStopsByProject = [:]
             if !next.visibleFilters.contains(next.filter) {
                 next.filter = .all
             }

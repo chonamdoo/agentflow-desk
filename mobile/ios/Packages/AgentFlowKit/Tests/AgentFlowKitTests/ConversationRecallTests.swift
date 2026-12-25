@@ -169,6 +169,11 @@ private actor StubRecallClient: ConversationRecallClientProtocol {
     var approveCalls: [ApproveRecallMemoryRequest] = []
     var revokeCalls: [String] = []
     var listMemoriesCalls: [(projectId: String?, excludeMemoryIds: [String])] = []
+    var onFetchItemSource: (@Sendable (String, String) async -> Void)?
+
+    func setOnFetchItemSource(_ next: (@Sendable (String, String) async -> Void)?) {
+        onFetchItemSource = next
+    }
 
     func setCapabilities(_ next: Result<ConversationRecallCapabilities, Error>) {
         capabilitiesResult = next
@@ -217,6 +222,7 @@ private actor StubRecallClient: ConversationRecallClientProtocol {
 
     func fetchItemSource(sessionId: String, itemId: String) async throws -> OwnerItemSource {
         sourceCalls.append((sessionId, itemId))
+        await onFetchItemSource?(sessionId, itemId)
         guard let result = sourceResults["\(sessionId)::\(itemId)"] else {
             throw ConversationRecallApiError(
                 statusCode: 404,
@@ -251,6 +257,47 @@ private actor StubRecallClient: ConversationRecallClientProtocol {
 
     func listAudit(limit: Int) async throws -> RecallAuditListResponse {
         try auditResult.get()
+    }
+}
+
+private actor QuoteVerifyTestGate {
+    private var entered = false
+    private var released = false
+    private var enterWaiter: CheckedContinuation<Void, Never>?
+    private var releaseWaiters: [CheckedContinuation<Void, Never>] = []
+
+    func pause() async {
+        entered = true
+        enterWaiter?.resume()
+        enterWaiter = nil
+        if released { return }
+        await withCheckedContinuation { continuation in
+            if released {
+                continuation.resume()
+            } else {
+                releaseWaiters.append(continuation)
+            }
+        }
+    }
+
+    func waitUntilEntered() async {
+        if entered { return }
+        await withCheckedContinuation { continuation in
+            if entered {
+                continuation.resume()
+            } else {
+                enterWaiter = continuation
+            }
+        }
+    }
+
+    func release() {
+        released = true
+        let waiters = releaseWaiters
+        releaseWaiters = []
+        for waiter in waiters {
+            waiter.resume()
+        }
     }
 }
 
@@ -1278,5 +1325,66 @@ final class ConversationRecallTests: XCTestCase {
         )
         XCTAssertEqual(searchVM.searchBlockReason, .offline)
         XCTAssertEqual(searchVM.capabilitiesError, .offline)
+    }
+
+    @MainActor
+    func testParallelQuoteVerificationBlocksOnSingleFailureAndStopsWhenVerifySeqChanges() async {
+        let stub = StubRecallClient()
+        let first = sampleSource(sessionId: "sess-1", itemId: "item-1", revision: 1, sha256: Self.sampleSha)
+        let second = sampleSource(sessionId: "sess-1", itemId: "item-2", revision: 1, sha256: Self.sampleSha)
+        let changedSecond = sampleSource(sessionId: "sess-1", itemId: "item-2", revision: 2, sha256: Self.updatedSha)
+        await stub.setCapabilities(.success(.allAvailable))
+        await stub.setSource(sessionId: "sess-1", itemId: "item-1", result: .success(first))
+        await stub.setSource(sessionId: "sess-1", itemId: "item-2", result: .success(changedSecond))
+
+        let controller = NewSessionRecallController()
+        XCTAssertTrue(controller.attachQuote(AttachedQuoteDraft(source: first, hostId: "desk-a")))
+        XCTAssertTrue(controller.attachQuote(AttachedQuoteDraft(source: second, hostId: "desk-a")))
+
+        let failedResult = await controller.verifyBeforeSend(
+            projectId: "proj-1",
+            hostId: "desk-a",
+            isConnected: true,
+            requiresRepair: false,
+            scope: .standard,
+            client: stub
+        )
+        if case .failure(let reason) = failedResult {
+            XCTAssertEqual(reason, .revisionChanged)
+        } else {
+            XCTFail("Expected revisionChanged failure when one quote fails")
+        }
+        XCTAssertEqual(controller.quoteVerificationError, .revisionChanged)
+
+        await stub.setSource(sessionId: "sess-1", itemId: "item-2", result: .success(second))
+        let gate = QuoteVerifyTestGate()
+        await stub.setOnFetchItemSource { _, itemId in
+            if itemId == "item-1" {
+                await gate.pause()
+            }
+        }
+
+        let inFlight = Task { @MainActor in
+            await controller.verifyBeforeSend(
+                projectId: "proj-1",
+                hostId: "desk-a",
+                isConnected: true,
+                requiresRepair: false,
+                scope: .standard,
+                client: stub
+            )
+        }
+        await gate.waitUntilEntered()
+        controller.resetForConnectionChange(hostId: "desk-b", projectId: "proj-2")
+        await gate.release()
+
+        let cancelledResult = await inFlight.value
+        if case .failure(let reason) = cancelledResult {
+            XCTAssertEqual(reason, .hostContextChanged)
+        } else {
+            XCTFail("Expected hostContextChanged when verifySeq changes mid-flight")
+        }
+        XCTAssertNil(controller.quoteVerificationError)
+        XCTAssertFalse(controller.isVerifyingQuotes)
     }
 }

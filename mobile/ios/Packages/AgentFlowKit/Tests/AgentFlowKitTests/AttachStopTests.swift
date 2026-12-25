@@ -188,17 +188,4 @@ final class AttachStopTests: XCTestCase {
         XCTAssertTrue(state.hasNone(projectID: "p", scope: scope))
         XCTAssertFalse(state.hasNone(projectID: "q", scope: scope))
     }
-
-    func testBoardClearsAttachStopsWhenApprovalAccessChanges() {
-        let reducer = BoardReducer()
-        let entry = stop("stalled", count: 2)
-        let loaded = reducer.reduce(
-            state: BoardState(),
-            intent: .loaded(BoardSnapshot(cards: [], attachStopsByProject: ["p": [entry]]))
-        )
-        XCTAssertEqual(loaded.state.attachStopsByProject["p"], [entry])
-
-        let cleared = reducer.reduce(state: loaded.state, intent: .approvalAccessLost(nil))
-        XCTAssertTrue(cleared.state.attachStopsByProject.isEmpty)
-    }
 }

@@ -2016,7 +2016,7 @@ public struct OrchestratorReducer: MviReducer {
             next.errorMessage = nil
             return ReduceResult(
                 state: next,
-                effects: [.fetchSession(knownSessionId: next.sessionId, resolveSession: next.sessionId == nil, generation: next.loadGeneration)]
+                effects: [.fetchSession(knownSessionId: next.sessionId, resolveSession: true, generation: next.loadGeneration)]
             )
 
         case .refresh:

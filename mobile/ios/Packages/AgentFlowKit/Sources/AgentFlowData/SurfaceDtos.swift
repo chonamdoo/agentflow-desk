@@ -34,11 +34,10 @@ public struct AfStateDTO: Decodable, Sendable {
         public let key: String
         public let title: String?
         public let run: String?
-        public let origin: String?
         public let cardState: String
 
         enum CodingKeys: String, CodingKey {
-            case key, title, run, origin
+            case key, title, run
             case cardState = "card_state"
         }
     }
@@ -67,7 +66,6 @@ public struct AfStateDTO: Decodable, Sendable {
     public let cards: [Card]?
     public let runs: [Run]?
     public let hold: HoldDTO?
-    let attach: AttachStopSnapshot.Attach?
 }
 
 public struct AfActRequestDTO: Encodable, Sendable {
@@ -1095,26 +1093,7 @@ enum SurfaceMapper {
             )
         }
         let holdActive = state.hold != nil || (state.projects ?? []).contains { $0.hold != nil }
-        let attachStopsByProject: [String: [AttachStop]]
-        if let blocked = state.attach?.blocked, !blocked.isEmpty {
-            let projectCards = (state.projects ?? []).map { project in
-                (
-                    id: project.id,
-                    cards: (project.cards ?? []).map {
-                        AttachStopSnapshot.Card(key: $0.key, origin: $0.origin, run: $0.run, title: $0.title)
-                    }
-                )
-            }
-            attachStopsByProject = AttachStopSnapshot.stopsByProject(projects: projectCards, blocked: blocked)
-        } else {
-            attachStopsByProject = [:]
-        }
-        return BoardSnapshot(
-            cards: cards,
-            pullRequests: pullRequests,
-            holdActive: holdActive,
-            attachStopsByProject: attachStopsByProject
-        )
+        return BoardSnapshot(cards: cards, pullRequests: pullRequests, holdActive: holdActive)
     }
 
     static func notification(_ dto: InboxItemDTO) -> NotificationItem {

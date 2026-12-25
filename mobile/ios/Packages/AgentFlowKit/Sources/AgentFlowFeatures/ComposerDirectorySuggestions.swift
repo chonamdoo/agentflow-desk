@@ -86,31 +86,87 @@ struct ComposerDirectorySuggestions: View {
     let addFile: (() -> Void)?
     let onInsert: () -> Void
     @Environment(\.composerUsageSource) private var source
-    @State private var loaded: Request?
-    @State private var names: [String] = []
-    @State private var failed = false
+    @State private var directory = DirectoryState()
     @State private var retry = 0
-    @State private var cache: [CacheKey: [String]] = [:]
-    @State private var cacheScope: CacheScope?
 
-    private struct CacheScope: Equatable {
+    struct CacheScope: Equatable {
         let profile: RemoteHostProfile
         let generation: UInt64
     }
 
-    private struct CacheKey: Hashable {
+    struct CacheKey: Hashable {
         let target: WorkspaceClient.ComposerDestination
         let profile: RemoteHostProfile
         let generation: UInt64
         let skills: Bool
     }
 
-    private struct Request: Equatable {
+    struct Request: Equatable {
         let target: WorkspaceClient.ComposerDestination
         let profile: RemoteHostProfile
         let generation: UInt64
         let skills: Bool
         let retry: Int
+    }
+
+    struct DirectoryState {
+        private(set) var loaded: Request?
+        private(set) var names: [String] = []
+        private(set) var failed = false
+        private var cacheScope: CacheScope?
+        private var cache: [CacheKey: [String]] = [:]
+
+        mutating func syncScope(_ next: CacheScope?) {
+            guard cacheScope != next else { return }
+            cache = [:]
+            cacheScope = next
+            loaded = nil
+            names = []
+            failed = false
+        }
+
+        mutating func begin(_ request: Request?, scope: CacheScope?) -> Bool {
+            syncScope(scope)
+            failed = false
+            guard let request else {
+                loaded = nil
+                names = []
+                return false
+            }
+            let key = CacheKey(
+                target: request.target,
+                profile: request.profile,
+                generation: request.generation,
+                skills: request.skills
+            )
+            if let cached = cache[key] {
+                names = cached
+                loaded = request
+                return false
+            }
+            loaded = nil
+            names = []
+            return true
+        }
+
+        mutating func finish(_ fetched: [String]?, for request: Request) {
+            let requestScope = CacheScope(profile: request.profile, generation: request.generation)
+            guard cacheScope == requestScope else { return }
+            if let fetched {
+                let key = CacheKey(
+                    target: request.target,
+                    profile: request.profile,
+                    generation: request.generation,
+                    skills: request.skills
+                )
+                cache[key] = fetched
+                names = fetched
+                failed = false
+            } else {
+                failed = true
+            }
+            loaded = request
+        }
     }
 
     var body: some View {
@@ -126,49 +182,20 @@ struct ComposerDirectorySuggestions: View {
         }
         .onChange(of: text) { _, _ in choosingSkill = false }
         .onChange(of: sourceScope) { _, next in
-            if cacheScope != next {
-                cache = [:]
-                cacheScope = next
-                loaded = nil
-                names = []
-                failed = false
-            }
+            directory.syncScope(next)
         }
         .task(id: request) {
-            if cacheScope != sourceScope {
-                cache = [:]
-                cacheScope = sourceScope
-            }
-            failed = false
-            guard let request, let workspace = source?.workspace else {
-                loaded = nil
-                names = []
-                return
-            }
-            let key = CacheKey(
-                target: request.target,
-                profile: request.profile,
-                generation: request.generation,
-                skills: request.skills
-            )
-            if let cached = cache[key] {
-                names = cached
-                loaded = request
-                return
-            }
-            loaded = nil
-            names = []
+            guard directory.begin(request, scope: sourceScope),
+                  let request,
+                  let workspace = source?.workspace else { return }
             do {
                 let fetched = try await workspace.composerNames(for: request.target, skills: request.skills)
-                guard !Task.isCancelled,
-                      cacheScope == CacheScope(profile: request.profile, generation: request.generation) else { return }
-                cache[key] = fetched
-                names = fetched
+                guard !Task.isCancelled else { return }
+                directory.finish(fetched, for: request)
             } catch {
                 guard !Task.isCancelled else { return }
-                failed = true
+                directory.finish(nil, for: request)
             }
-            loaded = request
         }
     }
 
@@ -192,9 +219,9 @@ struct ComposerDirectorySuggestions: View {
             ComposerCandidateList(title: nil, items: items)
         }
         if let request {
-            if loaded != request {
+            if directory.loaded != request {
                 ProgressView("목록을 불러오는 중")
-            } else if failed {
+            } else if directory.failed {
                 Button("목록을 불러오지 못했습니다. 다시 시도") { retry += 1 }
             } else if matches.isEmpty {
                 Text(query.skills ? "일치하는 스킬이 없습니다." : "일치하는 파일이 없습니다.")
@@ -206,7 +233,7 @@ struct ComposerDirectorySuggestions: View {
     private func suggestions(for query: ComposerDirectoryQuery, request: Request?) -> [ComposerCandidate] {
         var result = !query.skills && ComposerMentionOptions.showsBots(for: target) ? bots : []
         let files = query.skills ? [] : attachments.map(\.name)
-        let remote = request != nil && loaded == request ? names : []
+        let remote = request != nil && directory.loaded == request ? directory.names : []
         var seen = Set<String>()
         for raw in files + remote {
             guard let name = ComposerDirectoryQuery.normalized(raw, skill: query.skills),

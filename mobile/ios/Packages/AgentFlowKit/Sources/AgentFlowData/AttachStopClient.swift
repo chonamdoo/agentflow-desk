@@ -36,34 +36,22 @@ package struct AttachStopSnapshot: Decodable, Sendable {
 
     package func stops(projectId: String) -> [AttachStop] {
         let cards = af?.projects?.first { $0.id == projectId }?.cards ?? []
-        let blocked = (af?.attach?.blocked ?? []).filter { $0.project == projectId }
-        return Self.mapStops(cards: cards, blocked: blocked)
-    }
-
-    static func stopsByProject(projects: [(id: String, cards: [Card])], blocked: [Blocked]) -> [String: [AttachStop]] {
-        let cardsByProject = Dictionary(uniqueKeysWithValues: projects.map { ($0.id, $0.cards) })
-        let blockedByProject = Dictionary(grouping: blocked, by: \.project)
-        return blockedByProject.mapValues { entries in
-            guard let projectId = entries.first?.project else { return [] }
-            return mapStops(cards: cardsByProject[projectId] ?? [], blocked: entries)
-        }
-    }
-
-    private static func mapStops(cards: [Card], blocked: [Blocked]) -> [AttachStop] {
-        blocked.map { entry in
-            let card = cards.first { Self.names($0, entry.card) }
-                ?? cards.first { entry.run != nil && $0.run == entry.run }
-            let title = card?.title.flatMap { $0.isEmpty ? nil : $0 }
-            return AttachStop(
-                projectId: entry.project,
-                cardKey: entry.card,
-                runId: entry.run,
-                title: title ?? entry.card,
-                code: entry.code,
-                count: entry.count,
-                until: entry.until?.date
-            )
-        }
+        return (af?.attach?.blocked ?? [])
+            .filter { $0.project == projectId }
+            .map { entry in
+                let card = cards.first { Self.names($0, entry.card) }
+                    ?? cards.first { entry.run != nil && $0.run == entry.run }
+                let title = card?.title.flatMap { $0.isEmpty ? nil : $0 }
+                return AttachStop(
+                    projectId: entry.project,
+                    cardKey: entry.card,
+                    runId: entry.run,
+                    title: title ?? entry.card,
+                    code: entry.code,
+                    count: entry.count,
+                    until: entry.until?.date
+                )
+            }
     }
 
     private static func names(_ card: Card, _ key: String) -> Bool {
