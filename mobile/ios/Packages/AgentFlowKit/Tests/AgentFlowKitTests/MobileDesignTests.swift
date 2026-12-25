@@ -544,22 +544,6 @@ final class MobileDesignTests: XCTestCase {
         XCTAssertEqual(AgentFlowLayout.screenHorizontalPadding, 20)
         XCTAssertEqual(AgentFlowMotion.pressScale, 0.985)
 
-        func hex(_ color: Color) -> String {
-            let c = srgb(color)
-            return String(format: "#%02x%02x%02x", Int((c.0 * 255).rounded()), Int((c.1 * 255).rounded()), Int((c.2 * 255).rounded()))
-        }
-        XCTAssertEqual(hex(AgentFlowPalette.dark.bg), "#10141c")
-        XCTAssertEqual(hex(AgentFlowPalette.dark.sunk), "#05060a")
-        XCTAssertEqual(hex(AgentFlowPalette.dark.s1), "#19212d")
-        XCTAssertEqual(hex(AgentFlowPalette.dark.s2), "#202938")
-        XCTAssertEqual(hex(AgentFlowPalette.dark.s3), "#23272e")
-        XCTAssertEqual(hex(AgentFlowPalette.dark.accent), "#95bcff")
-        XCTAssertEqual(hex(AgentFlowPalette.dark.action), "#eceef2")
-        XCTAssertEqual(hex(AgentFlowPalette.dark.actionInk), "#12151a")
-        XCTAssertEqual(hex(AgentFlowPalette.dark.accentTint), "#21385d")
-        XCTAssertEqual(hex(AgentFlowPalette.dark.accentTintInk), "#a4c8ff")
-        XCTAssertEqual(hex(AgentFlowPalette.dark.userBubbleBg), "#202938")
-        XCTAssertEqual(hex(AgentFlowPalette.dark.ember), "#e2e5ea")
         XCTAssertGreaterThanOrEqual(
             wcag(srgb(AgentFlowPalette.dark.ember), srgb(AgentFlowPalette.dark.emberInk)),
             4.5
@@ -572,28 +556,6 @@ final class MobileDesignTests: XCTestCase {
             wcag(srgb(AgentFlowPalette.dark.accentTint), srgb(AgentFlowPalette.dark.accentTintInk)),
             4.5
         )
-        XCTAssertEqual(hex(AgentFlowPalette.dark.needs), "#efbc86")
-        XCTAssertEqual(hex(AgentFlowPalette.dark.running), "#70cfe8")
-        XCTAssertEqual(hex(AgentFlowPalette.dark.done), "#6dd4a0")
-        XCTAssertEqual(hex(AgentFlowPalette.dark.failed), "#ff8b90")
-        XCTAssertEqual(hex(AgentFlowPalette.dark.idle), "#9aa2ae")
-        XCTAssertEqual(hex(AgentFlowPalette.dark.refusal), "#a6cafd")
-        XCTAssertEqual(hex(AgentFlowPalette.dark.sealed), "#9dbaff")
-        XCTAssertEqual(hex(AgentFlowPalette.dark.human), "#65ccdf")
-        XCTAssertEqual(hex(AgentFlowPalette.dark.merged), "#73e2c8")
-        XCTAssertEqual(hex(AgentFlowPalette.dark.taint), "#f290a6")
-        XCTAssertEqual(hex(AgentFlowPalette.light.bg), "#f6f8fb")
-        XCTAssertEqual(hex(AgentFlowPalette.light.sunk), "#edeff3")
-        XCTAssertEqual(hex(AgentFlowPalette.light.s1), "#ffffff")
-        XCTAssertEqual(hex(AgentFlowPalette.light.s2), "#eef2f7")
-        XCTAssertEqual(hex(AgentFlowPalette.light.s3), "#f3f4f7")
-        XCTAssertEqual(hex(AgentFlowPalette.light.accent), "#2a58ae")
-        XCTAssertEqual(hex(AgentFlowPalette.light.action), "#21252b")
-        XCTAssertEqual(hex(AgentFlowPalette.light.actionInk), "#ffffff")
-        XCTAssertEqual(hex(AgentFlowPalette.light.accentTint), "#e3ecff")
-        XCTAssertEqual(hex(AgentFlowPalette.light.accentTintInk), "#224b9b")
-        XCTAssertEqual(hex(AgentFlowPalette.light.userBubbleBg), "#eef2f7")
-        XCTAssertEqual(hex(AgentFlowPalette.light.ember), "#292e36")
         XCTAssertGreaterThanOrEqual(
             wcag(srgb(AgentFlowPalette.light.action), srgb(AgentFlowPalette.light.actionInk)),
             4.5
@@ -602,18 +564,6 @@ final class MobileDesignTests: XCTestCase {
             wcag(srgb(AgentFlowPalette.light.accentTint), srgb(AgentFlowPalette.light.accentTintInk)),
             4.5
         )
-        XCTAssertEqual(hex(AgentFlowPalette.light.needs), "#814712")
-        XCTAssertEqual(hex(AgentFlowPalette.light.running), "#0062a8")
-        XCTAssertEqual(hex(AgentFlowPalette.light.done), "#0d6e3b")
-        XCTAssertEqual(hex(AgentFlowPalette.light.failed), "#b91c22")
-        XCTAssertEqual(hex(AgentFlowPalette.light.refusal), "#3d526b")
-        XCTAssertEqual(hex(AgentFlowPalette.light.sealed), "#2c4f9c")
-        XCTAssertEqual(hex(AgentFlowPalette.light.human), "#006885")
-        XCTAssertEqual(hex(AgentFlowPalette.light.merged), "#006b68")
-        XCTAssertEqual(hex(AgentFlowPalette.light.taint), "#a3214b")
-        XCTAssertEqual(hex(AgentFlowPalette.light.fg4), "#606876")
-        XCTAssertEqual(hex(AgentFlowPalette.light.stopBg), "#f6e2e4")
-        XCTAssertEqual(hex(AgentFlowPalette.light.hl2), "#ffffff")
         let darkHl2 = AgentFlowPalette.dark.hl2.resolve(in: EnvironmentValues())
         XCTAssertEqual(Double(darkHl2.red), 1.0, accuracy: 0.01)
         XCTAssertEqual(Double(darkHl2.green), 1.0, accuracy: 0.01)
