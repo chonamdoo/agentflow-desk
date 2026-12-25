@@ -4159,15 +4159,16 @@ pub async fn handle(
             let dismiss = rest == "dismiss";
             let (ids, skipped_af_ids) = split_af_inbox_ids(ids);
             let (mut ids, held_ids) = crate::held_queue::split_held_inbox_ids(ids);
-            if !dismiss && !held_ids.is_empty() {
-                if !crate::oncall_repro::is_owner_approval_actor(ctx.actor) {
+            if !held_ids.is_empty() {
+                if crate::oncall_repro::is_owner_approval_actor(ctx.actor) {
+                    ids.extend(held_ids);
+                } else if !dismiss {
                     return Some(ctx.err(
                         StatusCode::FORBIDDEN,
                         "owner_required",
                         "멈춘 말 알림은 소유자만 처리할 수 있어요.",
                     ));
                 }
-                ids.extend(held_ids);
             }
             let res = run_db(ctx.db, move |db| {
                 let allowed = scope.allowed_in(db)?;

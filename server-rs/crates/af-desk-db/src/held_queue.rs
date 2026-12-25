@@ -895,10 +895,17 @@ impl DeskDb {
                     "SELECT t.session_id, t.id
                      FROM turns t
                      JOIN sessions s ON s.id = t.session_id AND s.deleted_at IS NULL
+                     JOIN items i ON i.rowid = (
+                         SELECT u.rowid FROM items u
+                         WHERE u.session_id = t.session_id AND u.turn_id = t.id
+                           AND u.kind = 'user_message'
+                         ORDER BY u.position, u.rowid LIMIT 1
+                     )
                      WHERE t.status = 'queued'
                        AND t.held_state IS NULL
                        AND t.sender_device_id IS NULL
-                       AND COALESCE(t.kind, '') = 'messages'
+                       AND t.kind = 'messages'
+                       AND json_extract(i.data, '$.input.origin') = 'owner'
                      ORDER BY t.session_id ASC, t.started_at ASC, t.rowid ASC",
                 )?;
                 let candidates: Vec<(String, String)> = stmt

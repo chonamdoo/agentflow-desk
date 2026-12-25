@@ -2370,3 +2370,37 @@ fn held_phone_upgrade_backfill_is_idempotent_and_skips_queued_messages() -> Resu
     assert_eq!(held_phone_turn_row(&db, &sid, &after_id)?.1, None);
     Ok(())
 }
+
+#[test]
+fn held_phone_upgrade_backfill_skips_host_turns_and_allows_archive_after_delete()
+-> Result<(), DbError> {
+    let db = held_phone_open_db()?;
+    let sid = held_phone_session(&db, None, "agent", "호스트 턴")?;
+    let _t0 = held_phone_append_turn(&db, &sid, "messages", "run", true, None)?;
+    let t_owner = held_phone_append_turn(&db, &sid, "messages", "owner-no-prov", true, None)?;
+    let t_host = db.append_session_turn_message(
+        &sid,
+        "messages",
+        &json!({ "text": "host-msg" }),
+        TurnOrigin::Host,
+    )?;
+    let owner_id = t_owner["turnId"].as_str().ok_or(DbError::Poisoned)?.to_string();
+    let host_id = t_host["turnId"].as_str().ok_or(DbError::Poisoned)?.to_string();
+
+    assert!(db.backfill_held_queued_turns_on_startup()?);
+    assert_eq!(
+        held_phone_turn_row(&db, &sid, &owner_id)?.1.as_deref(),
+        Some(af_desk_db::HELD_STATE_HELD)
+    );
+    assert_eq!(held_phone_turn_row(&db, &sid, &host_id)?.1, None);
+
+    assert!(matches!(
+        db.set_session_archived(&sid, true),
+        Err(DbError::Conflict { code: af_desk_db::HELD_MESSAGES_PENDING_CODE, .. })
+    ));
+    let (_, deleted_was_held) = db.change_queued_owner_turn_checked(&sid, &owner_id, None, true)?;
+    assert!(deleted_was_held);
+    let (archived, _) = db.set_session_archived(&sid, true)?;
+    assert!(archived.archived_at.is_some());
+    Ok(())
+}
