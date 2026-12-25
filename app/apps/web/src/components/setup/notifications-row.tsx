@@ -1,6 +1,7 @@
 import { BellRing, Check, Info, RotateCw } from "lucide-react";
 import { useState } from "react";
 import { toast } from "sonner";
+import { useSettings } from "@/components/settings/settings-ui";
 import { Button } from "@/components/ui/button";
 import { platform } from "@/lib/platform";
 
@@ -8,17 +9,40 @@ const BLOCKED_HELP =
   "Blocked for this site. To allow them, open the site settings (the icon left of the address bar), allow notifications, then check again.";
 
 export function NotificationsRow() {
+  const { updateAsync } = useSettings();
   const [permission, setPermission] = useState(platform.notificationPermission());
+  const [requesting, setRequesting] = useState(false);
   const insecure = typeof window !== "undefined" && window.isSecureContext === false;
   const unavailable = permission !== "granted" && insecure;
   const blocked = !unavailable && permission === "denied";
-  const checkAgain = () => {
-    const next = platform.notificationPermission();
+  const applyPermission = async (next: NotificationPermission | "unsupported") => {
     setPermission(next);
-    if (next === "denied") {
-      toast("Notifications are still blocked", {
-        description: "If you just allowed them, reload the page.",
-      });
+    if (next === "granted") {
+      await updateAsync({ notifications: { browser: true } }).catch(() => undefined);
+    }
+  };
+  const checkAgain = async () => {
+    if (requesting) return;
+    setRequesting(true);
+    try {
+      const next = platform.notificationPermission();
+      await applyPermission(next);
+      if (next === "denied") {
+        toast("Notifications are still blocked", {
+          description: "If you just allowed them, reload the page.",
+        });
+      }
+    } finally {
+      setRequesting(false);
+    }
+  };
+  const requestPermission = async () => {
+    if (requesting) return;
+    setRequesting(true);
+    try {
+      await applyPermission(await platform.requestNotificationPermission());
+    } finally {
+      setRequesting(false);
     }
   };
   return (
@@ -44,7 +68,12 @@ export function NotificationsRow() {
         ) : blocked ? (
           <div className="flex items-center gap-2.5">
             <span className="t-2xs font-medium text-[var(--failed)]">Blocked</span>
-            <Button size="sm" variant="outline" onClick={checkAgain}>
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={requesting}
+              onClick={() => void checkAgain()}
+            >
               <RotateCw /> Check again
             </Button>
           </div>
@@ -52,8 +81,8 @@ export function NotificationsRow() {
           <Button
             size="sm"
             variant="outline"
-            disabled={permission === "unsupported"}
-            onClick={async () => setPermission(await platform.requestNotificationPermission())}
+            disabled={permission === "unsupported" || requesting}
+            onClick={() => void requestPermission()}
           >
             Allow
           </Button>

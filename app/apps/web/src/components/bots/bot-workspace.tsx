@@ -700,6 +700,7 @@ function formatBotStatusKo(status: BotRosterItem["status"]): string {
 }
 
 interface BotSlashEntry {
+  readonly skillId?: string;
   readonly name: string;
   readonly description: string;
   readonly kind: "command" | "skill";
@@ -3333,12 +3334,16 @@ export function BotWorkspace({
 
   const availableBotSkills = useMemo<BotSlashEntry[]>(() => {
     const skillMap = new Map<string, BotSlashEntry>();
+    const knownNames = new Set<string>();
     const stateMatchesBot = activeBotId !== null && botPinnedSkillsState.botId === activeBotId;
     if (stateMatchesBot && botPinnedSkillsState.kind === "ready") {
       for (const skill of botPinnedSkillsState.skills) {
+        const skillId = skill.skillId.trim();
         const name = (skill.name || skill.skillId).trim();
-        if (!name) continue;
-        skillMap.set(name, {
+        if (!skillId || !name) continue;
+        knownNames.add(name);
+        skillMap.set(skillId, {
+          skillId,
           name,
           description: skill.description,
           argumentHint: skill.argumentHint,
@@ -3350,9 +3355,12 @@ export function BotWorkspace({
       }
     } else if (!stateMatchesBot || botPinnedSkillsState.kind === "loading") {
       for (const skill of activeBot?.skills ?? []) {
+        const skillId = skill.skillId.trim();
         const name = (skill.name || skill.skillId).trim();
-        if (!name) continue;
-        skillMap.set(name, {
+        if (!skillId || !name) continue;
+        knownNames.add(name);
+        skillMap.set(skillId, {
+          skillId,
           name,
           description: skill.description ?? "",
           argumentHint: skill.argumentHint,
@@ -3362,8 +3370,8 @@ export function BotWorkspace({
       }
     }
     for (const skill of BOT_BUILTIN_SKILLS) {
-      if (!skillMap.has(skill.name)) {
-        skillMap.set(skill.name, { ...skill, pinned: false });
+      if (!skillMap.has(skill.name) && !knownNames.has(skill.name)) {
+        skillMap.set(`builtin:${skill.name}`, { ...skill, pinned: false });
       }
     }
     return [...skillMap.values()];
@@ -3383,7 +3391,7 @@ export function BotWorkspace({
           ? `/skill:${entry.name}`
           : `/${entry.name}`;
       return {
-        id: entry.name,
+        id: entry.skillId ?? entry.name,
         label,
         description: entry.description,
         argumentHint: entry.argumentHint ?? (isSkill ? "arguments" : undefined),
@@ -5379,7 +5387,7 @@ export function BotWorkspace({
                       : `/skill:${skill.name} `;
                     return (
                       <li
-                        key={skill.name}
+                        key={skill.skillId ?? skill.name}
                         className="flex items-center justify-between gap-(--s2u) rounded-md border border-[var(--line,var(--border))] bg-[var(--s2,var(--secondary))] px-(--s3u) py-(--s2u)"
                       >
                         <div className="min-w-0 flex-1">
@@ -6916,9 +6924,12 @@ export function BotWorkspace({
                       estopActive={estopActive}
                       bootHold={bootHold}
                       availableSkills={availableBotSkills
-                        .filter((sk) => sk.kind === "skill")
+                        .filter(
+                          (sk): sk is BotSlashEntry & { readonly skillId: string } =>
+                            sk.kind === "skill" && sk.pinned === true && Boolean(sk.skillId),
+                        )
                         .map((sk) => ({
-                          skillId: sk.name,
+                          skillId: sk.skillId,
                           name: sk.name,
                         }))}
                       onDefinitionsChanged={(defs) =>

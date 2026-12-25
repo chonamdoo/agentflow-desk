@@ -201,7 +201,7 @@ describe("ChannelsPage Web UI", () => {
           expiresAt: "2026-11-25T10:08:00.000Z",
         };
         state.pending.push(nextPending);
-        return jsonResponse({ pending: nextPending }, 201);
+        return jsonResponse({ pending: nextPending, confirmationCode: "ABCD2345" }, 201);
       }
       if (url.endsWith("/api/channels/pairings/confirm") && method === "POST") {
         state.pending.length = 0;
@@ -284,6 +284,8 @@ describe("ChannelsPage Web UI", () => {
     );
 
     fireEvent.click(screen.getByTestId("connector-test-toggle-telegram"));
+    expect(screen.queryByTestId("connector-sendtest-btn-telegram")).toBeNull();
+    expect(screen.getByTestId("connector-sendtest-note-telegram")).toBeTruthy();
     fireEvent.change(screen.getByTestId("connector-test-channel-telegram"), {
       target: { value: "tg_-100999" },
     });
@@ -303,6 +305,10 @@ describe("ChannelsPage Web UI", () => {
     });
     fireEvent.click(screen.getByTestId("pairing-request-submit"));
     expect(await screen.findByTestId("pending-pairing-pair_pending_1")).toBeTruthy();
+    expect(screen.getByTestId("pairing-confirmation-code-banner")).toBeTruthy();
+    expect(screen.getByTestId("pairing-confirmation-code-value-pair_pending_1").textContent).toBe(
+      "ABCD2345",
+    );
 
     fireEvent.change(screen.getByTestId("confirm-code-input-pair_pending_1"), {
       target: { value: "ABCD2345" },
@@ -317,6 +323,7 @@ describe("ChannelsPage Web UI", () => {
     expect((await screen.findByTestId("pairing-issued-token-value")).textContent).toBe(
       "cdc_test_issued_token_once",
     );
+    expect(screen.queryByTestId("pairing-confirmation-code-banner")).toBeNull();
     const confirmCall = fetchMock.mock.calls.find(
       ([reqUrl, reqInit]) =>
         String(reqUrl).endsWith("/api/channels/pairings/confirm") && reqInit?.method === "POST",
