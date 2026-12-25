@@ -26,7 +26,7 @@
 |---|---|---|
 | 주석·`#[allow]`·`#[ignore]`·경쟁 제품명·매니페스트·토큰 | 주석·억제·스킵·외부 제품명 금지 | `sh tools/lint-diff.sh --staged` (`af-adr-lint`, `tools/check-adr-ci.sh` Stage 2/7) |
 | TS 단일 코어·`af` 경계·문서 포인터 | TS 이중 코어·하위 `AGENTS.md` 깨짐 금지 | `sh tools/lint-diff.sh --check-repo-guards` (`af-adr-lint`), `app/scripts/lint-{electron-boundaries,renderer-memory}.mjs`, `tools/test-g6-docs-structure.sh` |
-| 비밀 접두사·자격증명 I/O·macOS 테스트·`control-desk`·가드너 배선·과잉 테스트 가드 | 비밀 파일·`56e44dba4`·`680ca6c0e`·배선 누락·서버 테스트 바이너리 증식·저가치 테스트 금지 | `.agent-flow/arch-rules.toml` (`af-arch-lint check`, `tools/check-adr-ci.sh` Stage 9), 사용자 CLI `desk-skills verify` (`no_low_value_test_antipattern`) |
+| 비밀 접두사·자격증명 I/O·macOS 테스트·`control-desk`·가드너 배선·과잉 테스트 가드 | 비밀 파일·`56e44dba4`·`680ca6c0e`·배선 누락·서버 테스트 바이너리 증식·저가치 테스트 금지 | `.agent-flow/arch-rules.toml` (`af-arch-lint check`, `tools/check-adr-ci.sh` Stage 9), 사용자 CLI `desk-skills verify` (`no_low_value_test_antipattern`, 막지 않고 경고만) |
 | 스킬 다이제스트·MCP 중복·Feature Map 셀렉터 | 스킬 락 불일치·중복 설명·유령 셀렉터 금지 | `tools/check-skills-ci.sh`, `af-feature-map-check` |
 | 어댑터 밖 프로바이더 이름 비교 | 이름 대신 설명자나 서버 값으로 판단 | `sh tools/lint-diff.sh --staged` (`af-adr-lint` `provider-name-shrink-only`, 목록 `tools/provider-name-branch-pending.txt`, `ADR-0013 §2.8`) |
 | 문서 `파일:줄` 참조(저장소 경로·`agentflow-core:`·`external:` 접두사) | 사라진 파일·줄 수를 넘는 참조 금지 | `sh tools/lint-diff.sh --staged` (`af-adr-lint` `doc-ref-shrink-only`, 목록 `tools/doc-ref-pending.txt`, `ADR-0029 §3.2`) |

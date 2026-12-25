@@ -1759,7 +1759,7 @@ fn low_value_check(report: &SkillVerifyReport) -> &SkillComplianceCheck {
 }
 
 #[test]
-fn low_value_test_antipattern_check_blocks_mirrors_and_allows_behavioral_fixtures() {
+fn low_value_test_antipattern_check_warns_on_mirrors_and_allows_behavioral_fixtures() {
     let (ws, pkg) = committed_crate_in_repo_subdir("no-over-testing");
     ws.write(
         "pkg/tests/existing.rs",
@@ -1810,11 +1810,15 @@ fn low_value_test_antipattern_check_blocks_mirrors_and_allows_behavioral_fixture
 }
 "##,
     );
-    let blocked = verify_pkg(&pkg);
-    assert_eq!(blocked.verdict, VerifyVerdict::Blocked);
-    let check = low_value_check(&blocked);
-    assert_eq!(check.status, CheckStatus::Failed);
+    let warned = verify_pkg(&pkg);
+    assert_eq!(warned.verdict, VerifyVerdict::AdvisoryOnly);
+    assert_eq!(warned.exit_code, 0);
+    let check = low_value_check(&warned);
+    assert_eq!(check.status, CheckStatus::AdvisoryOnly);
     assert_eq!(check.evidence.len(), 5, "evidence={:?}", check.evidence);
+
+    ws.write("pkg/src/suppressed.rs", "#[allow(dead_code)]\nfn x() {}\n");
+    assert_eq!(verify_pkg(&pkg).verdict, VerifyVerdict::Blocked);
 
     let mut review_res =
         resolve_auto_skills(&pkg, AutoSkillTaskKind::CodeReview, None, 4).expect("review");

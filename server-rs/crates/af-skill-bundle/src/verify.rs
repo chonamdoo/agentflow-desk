@@ -939,6 +939,7 @@ fn evaluate_diff(
     let mut executed_checks = BTreeSet::new();
     let mut compliance_checks = Vec::new();
     let mut advisory_only = Vec::new();
+    let mut has_low_value_finding = false;
     let mut resolved_skills = Vec::with_capacity(resolution.skills.len());
 
     let (verified_receipts, receipt_errors) =
@@ -999,7 +1000,10 @@ fn evaluate_diff(
                     run_check_test_evidence(&skill.id, &added_lines, options.require_test_evidence)
                 }
                 CHECK_NO_LOW_VALUE_TEST_ANTIPATTERN => {
-                    low_value_tests::run_check(&skill.id, &added_lines, workspace_root)
+                    let (check, found) =
+                        low_value_tests::run_check(&skill.id, &added_lines, workspace_root);
+                    has_low_value_finding |= found;
+                    check
                 }
                 _ => continue,
             };
@@ -1023,6 +1027,7 @@ fn evaluate_diff(
     let (verdict, exit_code) = if has_failed {
         (VerifyVerdict::Blocked, 1)
     } else if has_missing_tests
+        || has_low_value_finding
         || has_disabled_check
         || verified_receipts.is_empty()
         || !has_passed_check

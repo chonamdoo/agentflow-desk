@@ -28,7 +28,7 @@ pub(super) fn run_check(
     skill_slug: &str,
     lines: &[AddedDiffLine],
     workspace_root: Option<&Path>,
-) -> SkillComplianceCheck {
+) -> (SkillComplianceCheck, bool) {
     let report = |status, evidence| SkillComplianceCheck {
         skill_slug: skill_slug.to_string(),
         check_id: CHECK_NO_LOW_VALUE_TEST_ANTIPATTERN.to_string(),
@@ -36,10 +36,11 @@ pub(super) fn run_check(
         evidence,
     };
     if std::env::var(CLASS_B_OFF_ENV).ok().as_deref() == Some("1") {
-        return report(
+        let skipped = report(
             CheckStatus::Disabled,
             vec![format!("Check skipped because {CLASS_B_OFF_ENV}=1")],
         );
+        return (skipped, false);
     }
 
     let mut test_files: BTreeMap<&str, Vec<&AddedDiffLine>> = BTreeMap::new();
@@ -81,13 +82,14 @@ pub(super) fn run_check(
         }
     }
 
-    if !findings.is_empty() {
-        report(CheckStatus::Failed, findings)
-    } else if !unjudged.is_empty() {
-        report(CheckStatus::AdvisoryOnly, unjudged)
+    let found = !findings.is_empty();
+    findings.append(&mut unjudged);
+    let status = if findings.is_empty() {
+        CheckStatus::Passed
     } else {
-        report(CheckStatus::Passed, Vec::new())
-    }
+        CheckStatus::AdvisoryOnly
+    };
+    (report(status, findings), found)
 }
 
 fn judge_test_source(
