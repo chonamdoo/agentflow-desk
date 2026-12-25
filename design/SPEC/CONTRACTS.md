@@ -736,6 +736,7 @@ export function scopeExecArgv(run: string, task: string, attempt: number, status
 
 - **`ssh-attach` 기기 세션 교환.** 설치 토큰은 VM을 떠나지 않는다. 데스크톱 클라이언트는 포워드 전용 SSH 키(VM의 root 소유 `/etc/ssh/authorized_keys.d/afdesk`에서 `restrict,port-forwarding,permitopen="127.0.0.1:4327",command="codeden session issue --scope desktop:attach --json"`으로 제한)로 일회용 코드(120초, 1회)와 `{instanceId, version}`을 받고, `ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:<lp>:127.0.0.1:4327` 뒤 포워드 너머 `GET /api/health`의 `instanceId`·`version`이 일치할 때만 `POST /api/auth/device/exchange`로 `HttpOnly`·`SameSite=Strict` 쿠키(12시간, 요청 `Origin` 결속, 메모리 전용 세션 파티션)를 받는다. 포워드 실패 시 로컬 서버를 대신 띄우지 않으며, SSH 프로세스가 죽으면 클라이언트가 해당 파티션의 요청을 즉시 차단한다. 데스크톱 클라이언트는 로컬에서 `af`를 실행하지 않는다(`zero-local-af`).
 - **Tailscale Serve의 수명.** 헤드리스 호스트는 "Serve를 원함"을 `<home>`에 기록해 두고, 서버 기동 시 모드(§26.4)에 따라 `normal`·`boot-hold`에서는 이전 잔여 매핑 정리 뒤 Serve를 복원하고, `quarantine`·`adopting`에서는 부팅 가드가 `tailscale serve reset`을 실행한다.
+- 저장된 LAN 비밀번호는 로컬 소유자가 DELETE /api/network/password로 지울 수 있으며, 지우기 전에도 원격 접속 인증에 쓰지 않는다.
 
 ### 7.7 공장 루프 (호스트 루프, M7 1차, H2·H3)
 
@@ -2270,6 +2271,7 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 - **고객 프로젝트 완료 검사 표지 (`#2525`, `ADR-0038`, §51.8, `NotBuilt == 0` 래칫 준수).** `sessions.completion_checks`(`CapabilityId::SessionsCompletionChecks`)를 등록한다. 기본 상태는 `Unavailable(Disabled)`(`503 capability_unavailable`, `reason: "disabled"`)이며 정적 라우트 게이트는 `GET`/`PUT /api/projects/*/completion-checks`다(`DELETE /api/projects/*/completion-checks`는 표지가 `disabled`일 때도 소유자가 기존 승인을 철회할 수 있도록 게이트 예외다). `#2526` 서버 구현과 네 앱(`#2547`–`#2550`) 결과 표시 검증이 끝날 때까지 `disabled`를 유지한다. `capabilities.schema`는 `1`을 유지한다.
 - **배포 뒤 감시 표지 (`#2566`, §52.5, `NotBuilt == 0` 래칫 준수).** `factory.regression_watch`(`CapabilityId::FactoryRegressionWatch`)를 `#2568`이 등록한다. 기본 상태는 `Unavailable(Disabled)`(`503 capability_unavailable`, `reason: "disabled"`)다. 새 라우트가 없으므로 정적 라우트 게이트는 없다. `limits`를 저장하는 두 경로의 핸들러가 `postMergeWatch.enabled: true`일 때만 이 표지를 본다. 여는 조건은 §52.5를 따른다. `capabilities.schema`는 `1`을 유지한다.
 - **PM 작업 세션 표지 (`#2631`, §54.8, `NotBuilt == 0` 래칫 준수).** `sessions.pm_work_tasks`(`CapabilityId::SessionsPmWorkTasks`)를 등록한다. 설정 `sessions.pmWorkTasks`(§50.1)가 `true`일 때만 `available`이다. 기본 상태는 `Unavailable(Disabled)`(`503 capability_unavailable`, `reason: "disabled"`)다. 정적 라우트 게이트는 `/api/sessions/*/work-tasks`와 그 아래다. 꺼져 있으면 `plan_slices`의 새 필드를 거절하고 작업 세션의 새 턴은 0회다. 화면 네 곳의 연결을 확인하기 전에는 기본값을 바꾸지 않는다. `capabilities.schema`는 `1`을 유지한다.
+- 실제 실행기가 연결되지 않은 스튜디오 세션은 status: "running"으로 저장·반환하지 않고 미실행 상태를 내려 주며, 화면은 서버 상태만 그대로 표시한다.
 
 ### 28.1 프로바이더 설명자 필드 (`providers[]`, `runner.providers[].models[]`, ADR-0013 §2.2)
 
