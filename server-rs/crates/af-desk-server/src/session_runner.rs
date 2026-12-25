@@ -24,7 +24,8 @@ use af_desk_db::{
 use af_protocol::policy::resolve_path_for_policy_strict;
 use af_redact::redact_sensitive_text_untruncated;
 use af_skill_bundle::auto_resolve::{
-    AutoSkillTaskKind, DEFAULT_MAX_AUTO_SKILLS, MAX_AUTO_SKILLS_LIMIT, requests_behavior_qa,
+    AutoSkillTaskKind, DEFAULT_MAX_AUTO_SKILLS, MAX_AUTO_SKILLS_LIMIT, explicit_opt_in_skill_hints,
+    requests_behavior_qa,
 };
 use af_skill_bundle::verify::LoadedSkillReceiptEntry;
 use serde_json::{Value, json};
@@ -3319,10 +3320,19 @@ pub fn infer_session_auto_skills_policy(
         } else {
             purpose_part.map(ToString::to_string)
         };
-        if turn_prompt.is_some_and(requests_behavior_qa) {
+        let hint = if turn_prompt.is_some_and(requests_behavior_qa) {
             Some(hint.map_or_else(|| "qa".to_owned(), |value| format!("{value} qa")))
         } else {
             hint
+        };
+        let explicit_hints = turn_prompt
+            .map(explicit_opt_in_skill_hints)
+            .unwrap_or_default();
+        if explicit_hints.is_empty() {
+            hint
+        } else {
+            let joined = explicit_hints.join(" ");
+            Some(hint.map_or(joined.clone(), |value| format!("{value} {joined}")))
         }
     };
 

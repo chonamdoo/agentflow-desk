@@ -36,14 +36,14 @@ STAGE|4|clippy_server_rs|run_stage_4|cargo clippy (server-rs workspace)|server-r
 STAGE|5|clippy_desk_protocol|run_stage_5|cargo clippy (desk-protocol)|experiments/desk-gpui/Cargo.toml:desk-protocol
 STAGE|6|gate_g1|run_stage_6|Gate G1: Rust release sizes, Rust < Bun/Node bench, and server budgets|server-rs/Cargo.toml:af-desk-server+af-desk-tools+af-journey-runner
 STAGE|7|repo_guards|run_stage_7|Rust repo guards|tools/lint-diff.sh
-STAGE|8|provider_conformance|run_stage_8|provider conformance + bot permission e2e suites|server-rs/Cargo.toml:af-desk-server::provider_conformance+agy_ro_failclosed_e2e+agy_review_home_e2e+agy_multi_login_e2e+bot_resume_reseed_e2e+bot_compaction_source_e2e+bot_write_scope_e2e+af_delegation_and_room_reply_target_e2e+af_delegation_completion_seal+fix_rust_sessions_audit+mcp_codemode_contract_e2e+pm_swarm_home_routing_e2e+pm_swarm_mcp_e2e+pm_work_tasks_e2e+room_skill_mcp_e2e+agy_pm_sandbox_e2e+dc3_grounding_wiring_e2e+dc4_session_turn_origin+project_agent_ci_env_e2e+dc4_decision_metrics_e2e+conversation_recall_cr1_e2e+mobile_project_scope_e2e+policy_shadow_e2e+policy_stop_enforce_e2e+policy_provider_model_enforce_e2e+policy_api_e2e+policy_autonomy_enforce_e2e+policy_reject_and_protected_path_e2e+session_git_permissions_e2e+qa_lease_evidence_session_approver_e2e+oncall_repro_class_b_off_claim_e2e+qa_node_report_evidence_real_node_e2e+af_projection_recovery_e2e+projection_hot_journal_e2e+response_style_redelivery_e2e+turn_error_retryable_e2e+chat_text_delivery_e2e+setup_status_auth_invalidation_e2e+mcp_filesystem_risk_tier_e2e+git_dir_isolation+git_status_provider_dirs_e2e+af_op_permissions_e2e+pr_merge_permissions_e2e+af_start_model_selection+af_cli_dynamic_capabilities_e2e+usage_af_run_breakdown_e2e+provider_cli_update_e2e+claude_multi_login_e2e+cli_auto_update_e2e+multi_account_session_retention_e2e+c51_todo_subagent_lifecycle+fork_started_by_contract_e2e+bot_upload_redesign_e2e+starter_issues_e2e+c37_usage_unknown_vs_zero_e2e+aborted_run_token_usage_e2e+session_role_policy_e2e+session_delete_e2e+provider_contract_n02_e2e+provider_contract_execution_e2e+room_n02_policy_order_e2e+direct_api_binding_gate_e2e+c48_project_agents_hooks_compaction_e2e+lsp_manager_ls1_e2e+lsp_manager_ls2_e2e+lsp_manager_ls3_e2e+lsp_manager_ls4_e2e+lsp_swarm_advisory_ls8_e2e+incidents_c36_e2e+bot_dashboard_n01_e2e+routine_boundaries_n03_e2e+c53_swarm_parallel_retry_e2e+review_quota_db_adapter+project_materials_e2e+review_entitlement_race+review_round_parallel_merge_gate+lsp_manager_ls7_e2e+personal_connector_read+personal_oauth_lifecycle+personal_gmail_read+personal_workflow_read+personal_chat_read+personal_calendar_availability+personal_management+personal_slack_read+personal_imap_read+personal_browser_read+personal_browser_handoff+personal_device_query+personal_action_approval+personal_calendar_create+personal_reply_send+personal_host_recovery+personal_assistant_e2e+personal_assist_e2e+personal_assist_release_e2e+bot_delete_resend_e2e+codex_multi_login_e2e+provider_headroom_e2e+cache_prefix_hygiene+decision_card_hostile_fixtures+ui_design_skill_e2e::creating_a_plan_closes_repro_requests+decision_metrics+conversation_grounding+policy_shadow+worktree_retirement+tests::core::empty_or_missing_quote_is_rejected+tests::core::t_ref_corpus_server_side_matches_shared_fixture+tests::routes3::real_http_router_returns_503_by_default+tests::sessions::running_server_guards_every_provider_login_path+tests::sessions::every_provider_keeps_sessions_out_of_the_home_folder
+STAGE|8|provider_conformance|run_stage_8|provider conformance + bot permission e2e suites|server-rs/Cargo.toml:af-desk-server::provider_conformance+bot_resume_reseed_e2e+bot_write_scope_e2e+af_delegation_and_room_reply_target_e2e+af_delegation_completion_seal+fix_rust_sessions_audit+mcp_codemode_contract_e2e+pm_swarm_mcp_e2e+pm_work_tasks_e2e+room_skill_mcp_e2e+agy_pm_sandbox_e2e+dc3_grounding_wiring_e2e+dc4_decision_metrics_e2e+conversation_recall_cr1_e2e+mobile_project_scope_e2e+policy_stop_enforce_e2e+policy_provider_model_enforce_e2e+policy_api_e2e+policy_autonomy_enforce_e2e+policy_reject_and_protected_path_e2e+session_git_permissions_e2e+qa_lease_evidence_session_approver_e2e+oncall_repro_class_b_off_claim_e2e+qa_node_report_evidence_real_node_e2e+af_projection_recovery_e2e+projection_hot_journal_e2e+response_style_redelivery_e2e+mcp_filesystem_risk_tier_e2e+git_dir_isolation+af_op_permissions_e2e+pr_merge_permissions_e2e+provider_cli_update_e2e+claude_multi_login_e2e+cli_auto_update_e2e+multi_account_session_retention_e2e+c51_todo_subagent_lifecycle+fork_started_by_contract_e2e+starter_issues_e2e+c37_usage_unknown_vs_zero_e2e+session_role_policy_e2e+provider_contract_n02_e2e+direct_api_binding_gate_e2e+c48_project_agents_hooks_compaction_e2e+lsp_manager_ls1_e2e+lsp_manager_ls2_e2e+lsp_manager_ls3_e2e+lsp_manager_ls4_e2e+lsp_swarm_advisory_ls8_e2e+incidents_c36_e2e+bot_dashboard_n01_e2e+c53_swarm_parallel_retry_e2e+project_materials_e2e+lsp_manager_ls7_e2e+personal_connector_read+personal_oauth_lifecycle+personal_gmail_read+personal_workflow_read+personal_chat_read+personal_calendar_availability+personal_management+personal_slack_read+personal_imap_read+personal_browser_read+personal_browser_handoff+personal_device_query+personal_action_approval+personal_calendar_create+personal_reply_send+personal_host_recovery+personal_assistant_e2e+personal_assist_release_e2e+codex_multi_login_e2e+s8_bundle_1::creating_a_plan_closes_repro_requests+decision_metrics+conversation_grounding+policy_shadow+worktree_retirement+tests::core::empty_or_missing_quote_is_rejected+tests::core::t_ref_corpus_server_side_matches_shared_fixture+tests::routes3::real_http_router_returns_503_by_default+tests::sessions::running_server_guards_every_provider_login_path+tests::sessions::every_provider_keeps_sessions_out_of_the_home_folder
 STAGE|9|af_arch_lint|run_stage_9|af-arch-lint architecture boundary & meta-policy gate|server-rs/Cargo.toml:af-arch-lint,.agent-flow/arch-rules.toml
 STAGE|10|desk_tools_and_zero_python|run_stage_10|af-desk-tools offline deterministic self-tests, contract parity, model drift & zero-python gate|git:zero-python,server-rs/Cargo.toml:af-desk-tools+af-journey-runner+af-policy+af-protocol+af-desk-core+af-desk-providers+af-desk-sessions+af-desk-factory+af-desk-bots+af-desk-routes+af-desk-db+af-vault+af-tamper-verdict+af-arch-lint+af-desk-server+af-review-gate+af-factory-core+af-redact+af-skills-sync+af-factory-eval+af-shadow-verifier+af-skill-bundle+af-skills-mcp+af-qa-node,server-rs/Cargo.toml:af-journey-runner::j09_fake_cost+journey_l1_core+journey_l1_sandbox,server-rs/Cargo.toml:af-desk-server::account_failover_bot_e2e+account_failover_session_e2e+af_abort_target+af_review_q2_e2e+agent_config_unified_api+agy_model_discovery+agy_usage_probe+artifact_security+automations_engine_g05_g59_e2e+automations_starter_templates_upcoming_e2e+batch1_reads+batch2_control_crud+batch3_sessions_bots+batch4_realtime_cutover+bot_approvals_g10_e2e+bot_browser_switch_e2e+bot_tool_approval_execute_e2e+bot_channel_owner_only+bot_genui_g66_e2e+bot_message_phase_e2e+bot_runner_mcp_4axis+bot_runtime_4axis_routes+bot_skill_health_api+bot_skills_g4_e2e+bot_skills_g67_e2e+bot_subagents_e2e+bot_templates_g15_e2e+bot_workflows_g11_g39_e2e+bots_backup_onboarding_e2e+bots_fail_closed+bots_library_integrity+browser_core_w14+browser_live_e2e+capability_contract+channel_pairings_security+channels_connectors_p3_e2e+channels_ops_tickets_inbound_g32_e2e+claude_session_isolation+login_dirs_read_deny_e2e+codebase_gardener_bot_e2e+codeden_678_685_http+codeden_679_provider_disable+codeden_684_project_config_http+completion_checks_e2e+combo_e2e_matrix+dark_factory_integration+decision_evidence_e2e+deep_drill_bot_e2e+derived_sessions_e2e+desk_doctor_cli+desk_ux_reliability_wave_b+everyday_think_sessions+external_mcp_installs_e2e+factory_admit_issue_key+factory_followups_set_type_e2e+factory_loop_e2e+fix_rust_agy_codex_audit+fix_rust_effort_validation+gap_closure_integration+github_cli_g34_g35_e2e+history_paging+host_boot_hold_and_adopt+host_cli+idle_compaction_e2e+leader_ro_pm_e2e+market_research_skill_e2e+mcp_endpoint_spec+mcp_p1_runtime_and_diff_e2e+mcp_png_boundary+mcp_security_p0+mobile_auth_surface+mobile_bot_chat_tailscale_e2e+mobile_pair_e2e+mobile_parity_e2e+mobile_qa_contract+model_switch_and_realtime_fixes+no_comment_policy_e2e+pm_session_perf_and_display+proc_profiles_hardening+progress_heartbeats_e2e+project_add_diagnostic+project_brief_mcp_e2e+project_settings_clone_e2e+projects_create_contract_e2e+provider_account_probe_e2e+publish_credential+qa_arm_b_synthetic_verdicts+qa_browser_cdp+qa_build_binding_regression+qa_commit_sha_and_artifact_g4+qa_evidence_strict_contract+qa_mobile_local_e2e+qa_node_lease_and_room_dedup+qa_node_security_and_artifacts+qa_summary_e2e+runtime_reliability_hardening+schedule_calendar+security_fs_cors_repairing+self_improvement_api+session_chat_runner+session_tool_approval_e2e+settings_g48_e2e+settings_g49_e2e+setup_onboarding_api+skills_auto_loader_e2e+slash_commands_g54_e2e+smalls_parity_e2e+ssh_attach_security+stream_drain_resilience+tailscale_desired+tailscale_serve_pairing+usage_initiator_kind_journey_e2e+usage_ledger_e2e+user_regression_cases+vault_crypto_opt_a+voice_g55_e2e+w7c_tier1_e2e+w8_ux_2b_e2e+wave0_integration+work_items_compaction_e2e+workbench_git_ahead_behind_and_turns+workbench_git_write_lease,experiments/desk-gpui/Cargo.toml:desk-protocol::property_client+bots_protocol+cloud_remote_qa+decision_card_hostile_fixtures+genui_protocol+health_studio_protocol+protocol_integration+protocol_unit+realtime_sync_regressions,app:vitest@codeden/web+@codeden/contracts,app/apps/web/e2e/property-marketplace.journey.ts,app/apps/web/e2e/bots-c55-memory-live.spec.ts,app/apps/web/src/generated/contracts,design/tokens/spacing.json,design/tokens/colors.json,design/tokens/primitives.json,design/model/Cargo.toml:check_model_drift
 STAGE|11|release_wiring_ratchet|run_stage_11|Release wiring & audit ratchet (G1/G3/G5 --release) + desk-protocol real-server e2e|server-rs/Cargo.toml:af-desk-server::g1_wiring_gate+af-desk-tools,experiments/desk-gpui/Cargo.toml:desk-protocol::lib+bots_write_scope_real_server_e2e+setup_broken_real_server_e2e+provider_cli_update_real_server_e2e+c22_subagent_projection+personal_management_real_server+connectors_real_server_journey+github_sdk_real_server_e2e+project_add_real_server_e2e+routine_dry_run_server_e2e+think_session_real_server_e2e
 STAGE|12|journeys_and_redlist|run_stage_12|Journeys (report-only) & red-list --expect-fail gate|server-rs/Cargo.toml:af-journey-runner+af-desk-server,tests/journeys,tests/journeys-redlist
 EXPLICIT_STAGE|pinned-af|server-rs/Cargo.toml:af-desk-server::pinned_af_capability_contract
 TEST|server-rs/Cargo.toml|af-adr-lint|flags:
-TEST|server-rs/Cargo.toml|af-desk-server|flags:--features+test-support+--test+provider_conformance+--test+agy_ro_failclosed_e2e+--test+agy_review_home_e2e+--test+agy_multi_login_e2e+--test+bot_resume_reseed_e2e+--test+bot_compaction_source_e2e+--test+bot_write_scope_e2e+--test+af_delegation_and_room_reply_target_e2e+--test+af_delegation_completion_seal+--test+fix_rust_sessions_audit+--test+mcp_codemode_contract_e2e+--test+pm_swarm_home_routing_e2e+--test+pm_swarm_mcp_e2e+--test+pm_work_tasks_e2e+--test+room_skill_mcp_e2e+--test+agy_pm_sandbox_e2e+--test+dc3_grounding_wiring_e2e+--test+dc4_session_turn_origin+--test+project_agent_ci_env_e2e+--test+dc4_decision_metrics_e2e+--test+conversation_recall_cr1_e2e+--test+mobile_project_scope_e2e+--test+policy_shadow_e2e+--test+policy_stop_enforce_e2e+--test+policy_provider_model_enforce_e2e+--test+policy_api_e2e+--test+policy_autonomy_enforce_e2e+--test+policy_reject_and_protected_path_e2e+--test+session_git_permissions_e2e+--test+qa_lease_evidence_session_approver_e2e+--test+oncall_repro_class_b_off_claim_e2e+--test+qa_node_report_evidence_real_node_e2e+--test+af_projection_recovery_e2e+--test+projection_hot_journal_e2e+--test+response_style_redelivery_e2e+--test+turn_error_retryable_e2e+--test+chat_text_delivery_e2e+--test+setup_status_auth_invalidation_e2e+--test+mcp_filesystem_risk_tier_e2e+--test+git_dir_isolation+--test+git_status_provider_dirs_e2e+--test+af_op_permissions_e2e+--test+pr_merge_permissions_e2e+--test+af_start_model_selection+--test+af_cli_dynamic_capabilities_e2e+--test+usage_af_run_breakdown_e2e+--test+provider_cli_update_e2e+--test+claude_multi_login_e2e+--test+cli_auto_update_e2e+--test+multi_account_session_retention_e2e+--test+c51_todo_subagent_lifecycle+--test+fork_started_by_contract_e2e+--test+bot_upload_redesign_e2e+--test+starter_issues_e2e+--test+c37_usage_unknown_vs_zero_e2e+--test+aborted_run_token_usage_e2e+--test+session_role_policy_e2e+--test+session_delete_e2e+--test+provider_contract_n02_e2e+--test+provider_contract_execution_e2e+--test+room_n02_policy_order_e2e+--test+direct_api_binding_gate_e2e+--test+c48_project_agents_hooks_compaction_e2e+--test+lsp_manager_ls1_e2e+--test+lsp_manager_ls2_e2e+--test+lsp_manager_ls3_e2e+--test+lsp_manager_ls4_e2e+--test+lsp_swarm_advisory_ls8_e2e+--test+incidents_c36_e2e+--test+bot_dashboard_n01_e2e+--test+routine_boundaries_n03_e2e+--test+c53_swarm_parallel_retry_e2e+--test+review_quota_db_adapter+--test+project_materials_e2e+--test+review_entitlement_race+--test+review_round_parallel_merge_gate+--test+lsp_manager_ls7_e2e+--test+personal_connector_read+--test+personal_oauth_lifecycle+--test+personal_gmail_read+--test+personal_workflow_read+--test+personal_chat_read+--test+personal_calendar_availability+--test+personal_management+--test+personal_slack_read+--test+personal_imap_read+--test+personal_browser_read+--test+personal_browser_handoff+--test+personal_device_query+--test+personal_action_approval+--test+personal_calendar_create+--test+personal_reply_send+--test+personal_host_recovery+--test+personal_assistant_e2e+--test+personal_assist_e2e+--test+personal_assist_release_e2e+--test+bot_delete_resend_e2e+--test+codex_multi_login_e2e+--test+provider_headroom_e2e+--test+cache_prefix_hygiene+--test+decision_card_hostile_fixtures+--test+ui_design_skill_e2e
+TEST|server-rs/Cargo.toml|af-desk-server|flags:--features+test-support+--test+provider_conformance+--test+bot_resume_reseed_e2e+--test+bot_write_scope_e2e+--test+af_delegation_and_room_reply_target_e2e+--test+af_delegation_completion_seal+--test+fix_rust_sessions_audit+--test+mcp_codemode_contract_e2e+--test+pm_swarm_mcp_e2e+--test+pm_work_tasks_e2e+--test+room_skill_mcp_e2e+--test+agy_pm_sandbox_e2e+--test+dc3_grounding_wiring_e2e+--test+dc4_decision_metrics_e2e+--test+conversation_recall_cr1_e2e+--test+mobile_project_scope_e2e+--test+policy_stop_enforce_e2e+--test+policy_provider_model_enforce_e2e+--test+policy_api_e2e+--test+policy_autonomy_enforce_e2e+--test+policy_reject_and_protected_path_e2e+--test+session_git_permissions_e2e+--test+qa_lease_evidence_session_approver_e2e+--test+oncall_repro_class_b_off_claim_e2e+--test+qa_node_report_evidence_real_node_e2e+--test+af_projection_recovery_e2e+--test+projection_hot_journal_e2e+--test+response_style_redelivery_e2e+--test+mcp_filesystem_risk_tier_e2e+--test+git_dir_isolation+--test+af_op_permissions_e2e+--test+pr_merge_permissions_e2e+--test+provider_cli_update_e2e+--test+claude_multi_login_e2e+--test+cli_auto_update_e2e+--test+multi_account_session_retention_e2e+--test+c51_todo_subagent_lifecycle+--test+fork_started_by_contract_e2e+--test+starter_issues_e2e+--test+c37_usage_unknown_vs_zero_e2e+--test+session_role_policy_e2e+--test+provider_contract_n02_e2e+--test+direct_api_binding_gate_e2e+--test+c48_project_agents_hooks_compaction_e2e+--test+lsp_manager_ls1_e2e+--test+lsp_manager_ls2_e2e+--test+lsp_manager_ls3_e2e+--test+lsp_manager_ls4_e2e+--test+lsp_swarm_advisory_ls8_e2e+--test+incidents_c36_e2e+--test+bot_dashboard_n01_e2e+--test+c53_swarm_parallel_retry_e2e+--test+project_materials_e2e+--test+lsp_manager_ls7_e2e+--test+personal_connector_read+--test+personal_oauth_lifecycle+--test+personal_gmail_read+--test+personal_workflow_read+--test+personal_chat_read+--test+personal_calendar_availability+--test+personal_management+--test+personal_slack_read+--test+personal_imap_read+--test+personal_browser_read+--test+personal_browser_handoff+--test+personal_device_query+--test+personal_action_approval+--test+personal_calendar_create+--test+personal_reply_send+--test+personal_host_recovery+--test+personal_assistant_e2e+--test+personal_assist_release_e2e+--test+codex_multi_login_e2e+--test+s8_bundle_1
 TEST|server-rs/Cargo.toml|af-desk-server|flags:--features+test-support+--lib+--+creating_a_plan_closes_repro_requests+decision_metrics+conversation_grounding+policy_shadow+worktree_retirement+tests::core::empty_or_missing_quote_is_rejected+tests::core::t_ref_corpus_server_side_matches_shared_fixture+tests::routes3::real_http_router_returns_503_by_default+tests::sessions::running_server_guards_every_provider_login_path+tests::sessions::every_provider_keeps_sessions_out_of_the_home_folder
 TEST|server-rs/Cargo.toml|af-desk-server|flags:--features+test-support+--features+synthetic-provider+--test+fourth_provider_e2e
 TEST|server-rs/Cargo.toml|af-desk-server|flags:--features+test-support+--test+pinned_af_capability_contract
@@ -90,13 +90,19 @@ EOF
 done
 
 STAGE8_TARGET_SUMMARY="$(printf '%s\n' "$EXPECTED_SSOT" | awk -F'|' '$1 == "STAGE" && $2 == "8" { split($6, parts, "::"); print parts[2] }')"
+STAGE8_LIB_FILTER_SUMMARY="$(printf '%s\n' "$EXPECTED_SSOT" | awk -F'|' '$1 == "TEST" && $3 == "af-desk-server" && index($4, "--lib+--+") > 0 { s=$4; sub(/^.*--lib+--\+/, "", s); print s }')"
 if [ -z "$STAGE8_TARGET_SUMMARY" ]; then
   echo "FAIL: could not extract Stage 8 server test targets from EXPECTED_SSOT" >&2
   exit 1
 fi
 IFS='+' read -r -a STAGE8_SERVER_TEST_TARGETS <<< "$STAGE8_TARGET_SUMMARY"
+IFS='+' read -r -a STAGE8_LIB_TEST_FILTERS <<< "$STAGE8_LIB_FILTER_SUMMARY"
 if [ "${#STAGE8_SERVER_TEST_TARGETS[@]}" -eq 0 ]; then
   echo "FAIL: extracted empty Stage 8 server test target list" >&2
+  exit 1
+fi
+if [ "${#STAGE8_LIB_TEST_FILTERS[@]}" -eq 0 ]; then
+  echo "FAIL: extracted empty Stage 8 lib test filter list" >&2
   exit 1
 fi
 for t in "${STAGE8_SERVER_TEST_TARGETS[@]}"; do
@@ -243,6 +249,7 @@ build_sandbox() {
     "$box/tools" \
     "$box/bin" \
     "$box/src" \
+    "$box/server-rs/target/dist" \
     "$box/server-rs/target/release" \
     "$box/.agent-flow" \
     "$box/app/apps/web/src/generated/contracts" \
@@ -288,8 +295,8 @@ fi
 exit 0
 EOF
 
-  printf '#!/bin/sh\nexit 0\n' > "$box/server-rs/target/release/af-desk-server"
-  chmod +x "$box/server-rs/target/release/af-desk-server"
+  printf '#!/bin/sh\nexit 0\n' > "$box/server-rs/target/dist/af-desk-server"
+  chmod +x "$box/server-rs/target/dist/af-desk-server"
 
   cat > "$box/server-rs/target/release/af-journey-runner" <<'EOF'
 #!/bin/sh
@@ -341,7 +348,7 @@ exit 0
 EOF
 
   {
-    printf '#!/bin/sh\nset -eu\nSTAGE8_MOCK_TARGETS="%s"\n' "${STAGE8_SERVER_TEST_TARGETS[*]}"
+    printf '#!/bin/sh\nset -eu\nSTAGE8_MOCK_TARGETS="%s"\nSTAGE8_MOCK_FILTERS="%s"\n' "${STAGE8_SERVER_TEST_TARGETS[*]}" "${STAGE8_LIB_TEST_FILTERS[*]}"
     cat <<'EOF'
 log="${MOCK_LOG:?}"
 cmd="$1"
@@ -369,6 +376,42 @@ case "$cmd" in
         printf '#!/bin/sh\nexit 0\n' > "$manifest_dir/target/debug/af-desk-server"
         chmod +x "$manifest_dir/target/debug/af-desk-server"
         ;;
+      *" -p af-desk-tools "*)
+        manifest_dir=$(dirname "$4")
+        mkdir -p "$manifest_dir/target/debug"
+        case " $* " in
+          *" --bin af-desk-tools "*)
+            cat > "$manifest_dir/target/debug/af-desk-tools" <<'TOOL_EOF'
+#!/bin/sh
+set -eu
+echo "desk-tools:$*" >> "${MOCK_LOG:?}"
+case " $* " in
+  *" gen-ts-contracts "*) [ "${MOCK_FAIL_STAGE:-}" != "10" ] || exit 42 ;;
+  *" gen-spacing-tokens "*) [ "${MOCK_FAIL_STAGE:-}" != "10_spacing" ] || exit 42 ;;
+  *" gen-design-tokens "*) [ "${MOCK_FAIL_STAGE:-}" != "10_design_tokens" ] || exit 42 ;;
+  *" contract-parity-gate "*) [ "${MOCK_FAIL_STAGE:-}" != "10_parity" ] || exit 42 ;;
+  *" completion-report "*) [ "${MOCK_FAIL_STAGE:-}" != "10_completion_report" ] || exit 42 ;;
+  *" settings-effect-gate "*) [ "${MOCK_FAIL_STAGE:-}" != "11_g3" ] || exit 42 ;;
+  *" release-audit-gate "*) [ "${MOCK_FAIL_STAGE:-}" != "11_g5" ] || exit 42 ;;
+esac
+exit 0
+TOOL_EOF
+            chmod +x "$manifest_dir/target/debug/af-desk-tools"
+            ;;
+        esac
+        case " $* " in
+          *" --bin af-feature-map-check "*)
+            cat > "$manifest_dir/target/debug/af-feature-map-check" <<'FM_EOF'
+#!/bin/sh
+set -eu
+echo "feature-map-check:$*" >> "${MOCK_LOG:?}"
+[ "${MOCK_FAIL_STAGE:-}" != "10_feature_map" ] || exit 42
+exit 0
+FM_EOF
+            chmod +x "$manifest_dir/target/debug/af-feature-map-check"
+            ;;
+        esac
+        ;;
     esac
     exit 0
     ;;
@@ -378,7 +421,11 @@ case "$cmd" in
         [ "${MOCK_FAIL_STAGE:-}" != "pinned-af" ] || exit 42
         ;;
       *" --list "*)
-        [ "${MOCK_FAIL_STAGE:-}" = "8_empty_list" ] || echo "mock::listed_test: test"
+        if [ "${MOCK_FAIL_STAGE:-}" != "8_empty_list" ]; then
+          for mock_filter in $STAGE8_MOCK_FILTERS; do
+            echo "mock::${mock_filter}: test"
+          done
+        fi
         exit 0
         ;;
     esac
@@ -674,11 +721,12 @@ for shell_bin in "${shells[@]}"; do
     "rustfmt:--edition 2024 --check" \
     "cargo:clippy --manifest-path $POS_BOX/server-rs/Cargo.toml --workspace --tests --features af-desk-server/test-support -- -D warnings" \
     "cargo:clippy --manifest-path $POS_BOX/experiments/desk-gpui/Cargo.toml -p desk-protocol --tests -- -D warnings" \
-    "cargo:build --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-server -p af-desk-tools -p af-journey-runner --release" \
-    "gate:size-speed-gate --repo-root $POS_BOX --server-target-dir $POS_BOX/server-rs/target --strict" \
+    "cargo:build --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-server --profile dist" \
+    "cargo:build --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-tools -p af-journey-runner --release" \
+    "gate:size-speed-gate --repo-root $POS_BOX --server-target-dir $POS_BOX/server-rs/target --server-profile dist --strict" \
     "lint-diff-stage7:--repo-root $POS_BOX --check-repo-guards --repo-guards-base main" \
-    "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-server --features test-support --lib -- worktree_retirement --list" \
-    "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-server --features test-support --test provider_conformance --test agy_ro_failclosed_e2e --test agy_review_home_e2e --test agy_multi_login_e2e --test bot_resume_reseed_e2e --test bot_compaction_source_e2e --test bot_write_scope_e2e --test af_delegation_and_room_reply_target_e2e --test af_delegation_completion_seal --test fix_rust_sessions_audit --test mcp_codemode_contract_e2e --test pm_swarm_home_routing_e2e --test pm_swarm_mcp_e2e --test pm_work_tasks_e2e --test room_skill_mcp_e2e --test agy_pm_sandbox_e2e --test dc3_grounding_wiring_e2e --test dc4_session_turn_origin --test project_agent_ci_env_e2e --test dc4_decision_metrics_e2e --test conversation_recall_cr1_e2e --test mobile_project_scope_e2e --test policy_shadow_e2e --test policy_stop_enforce_e2e --test policy_provider_model_enforce_e2e --test policy_api_e2e --test policy_autonomy_enforce_e2e --test policy_reject_and_protected_path_e2e --test session_git_permissions_e2e --test qa_lease_evidence_session_approver_e2e --test oncall_repro_class_b_off_claim_e2e --test qa_node_report_evidence_real_node_e2e --test af_projection_recovery_e2e --test projection_hot_journal_e2e --test response_style_redelivery_e2e --test turn_error_retryable_e2e --test chat_text_delivery_e2e --test setup_status_auth_invalidation_e2e --test mcp_filesystem_risk_tier_e2e --test git_dir_isolation --test git_status_provider_dirs_e2e --test af_op_permissions_e2e --test pr_merge_permissions_e2e --test af_start_model_selection --test af_cli_dynamic_capabilities_e2e --test usage_af_run_breakdown_e2e --test provider_cli_update_e2e --test claude_multi_login_e2e --test cli_auto_update_e2e --test multi_account_session_retention_e2e --test c51_todo_subagent_lifecycle --test fork_started_by_contract_e2e --test bot_upload_redesign_e2e --test starter_issues_e2e --test c37_usage_unknown_vs_zero_e2e --test aborted_run_token_usage_e2e --test session_role_policy_e2e --test session_delete_e2e --test provider_contract_n02_e2e --test provider_contract_execution_e2e --test room_n02_policy_order_e2e --test direct_api_binding_gate_e2e --test c48_project_agents_hooks_compaction_e2e --test lsp_manager_ls1_e2e --test lsp_manager_ls2_e2e --test lsp_manager_ls3_e2e --test lsp_manager_ls4_e2e --test lsp_swarm_advisory_ls8_e2e --test incidents_c36_e2e --test bot_dashboard_n01_e2e --test routine_boundaries_n03_e2e --test c53_swarm_parallel_retry_e2e --test review_quota_db_adapter --test project_materials_e2e --test review_entitlement_race --test review_round_parallel_merge_gate --test lsp_manager_ls7_e2e --test personal_connector_read --test personal_oauth_lifecycle --test personal_gmail_read --test personal_workflow_read --test personal_chat_read --test personal_calendar_availability --test personal_management --test personal_slack_read --test personal_imap_read --test personal_browser_read --test personal_browser_handoff --test personal_device_query --test personal_action_approval --test personal_calendar_create --test personal_reply_send --test personal_host_recovery --test personal_assistant_e2e --test personal_assist_e2e --test personal_assist_release_e2e --test bot_delete_resend_e2e --test codex_multi_login_e2e --test provider_headroom_e2e --test cache_prefix_hygiene --test decision_card_hostile_fixtures --test ui_design_skill_e2e" \
+    "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-server --features test-support --lib -- --list" \
+    "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-server --features test-support --test provider_conformance --test bot_resume_reseed_e2e --test bot_write_scope_e2e --test af_delegation_and_room_reply_target_e2e --test af_delegation_completion_seal --test fix_rust_sessions_audit --test mcp_codemode_contract_e2e --test pm_swarm_mcp_e2e --test pm_work_tasks_e2e --test room_skill_mcp_e2e --test agy_pm_sandbox_e2e --test dc3_grounding_wiring_e2e --test dc4_decision_metrics_e2e --test conversation_recall_cr1_e2e --test mobile_project_scope_e2e --test policy_stop_enforce_e2e --test policy_provider_model_enforce_e2e --test policy_api_e2e --test policy_autonomy_enforce_e2e --test policy_reject_and_protected_path_e2e --test session_git_permissions_e2e --test qa_lease_evidence_session_approver_e2e --test oncall_repro_class_b_off_claim_e2e --test qa_node_report_evidence_real_node_e2e --test af_projection_recovery_e2e --test projection_hot_journal_e2e --test response_style_redelivery_e2e --test mcp_filesystem_risk_tier_e2e --test git_dir_isolation --test af_op_permissions_e2e --test pr_merge_permissions_e2e --test provider_cli_update_e2e --test claude_multi_login_e2e --test cli_auto_update_e2e --test multi_account_session_retention_e2e --test c51_todo_subagent_lifecycle --test fork_started_by_contract_e2e --test starter_issues_e2e --test c37_usage_unknown_vs_zero_e2e --test session_role_policy_e2e --test provider_contract_n02_e2e --test direct_api_binding_gate_e2e --test c48_project_agents_hooks_compaction_e2e --test lsp_manager_ls1_e2e --test lsp_manager_ls2_e2e --test lsp_manager_ls3_e2e --test lsp_manager_ls4_e2e --test lsp_swarm_advisory_ls8_e2e --test incidents_c36_e2e --test bot_dashboard_n01_e2e --test c53_swarm_parallel_retry_e2e --test project_materials_e2e --test lsp_manager_ls7_e2e --test personal_connector_read --test personal_oauth_lifecycle --test personal_gmail_read --test personal_workflow_read --test personal_chat_read --test personal_calendar_availability --test personal_management --test personal_slack_read --test personal_imap_read --test personal_browser_read --test personal_browser_handoff --test personal_device_query --test personal_action_approval --test personal_calendar_create --test personal_reply_send --test personal_host_recovery --test personal_assistant_e2e --test personal_assist_release_e2e --test codex_multi_login_e2e --test s8_bundle_1" \
     "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-server --features test-support --lib -- creating_a_plan_closes_repro_requests decision_metrics conversation_grounding policy_shadow worktree_retirement tests::core::empty_or_missing_quote_is_rejected tests::core::t_ref_corpus_server_side_matches_shared_fixture tests::routes3::real_http_router_returns_503_by_default tests::sessions::running_server_guards_every_provider_login_path tests::sessions::every_provider_keeps_sessions_out_of_the_home_folder" \
     "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-server --features test-support --features synthetic-provider --test fourth_provider_e2e" \
     "cargo:run --quiet --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-arch-lint --bin af-arch-lint -- check --repo-root $POS_BOX --config $POS_BOX/.agent-flow/arch-rules.toml --base main" \
@@ -716,20 +764,21 @@ for shell_bin in "${shells[@]}"; do
     "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-skill-bundle --lib --test auto_resolve_and_verify --test publish_gate --test signing --test skill_bundle --test store" \
     "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-skills-mcp --test auto_search_and_verify --test catalog_overlap --test local_http --test native_sep2640 --test skills_mcp --test store" \
     "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-qa-node --test qa_node_cli_e2e" \
-    "cargo:run --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-tools --bin af-desk-tools -- contract-parity-gate --repo-root $POS_BOX --base main" \
+    "cargo:build --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-tools --bin af-desk-tools --bin af-feature-map-check" \
+    "desk-tools:contract-parity-gate --repo-root $POS_BOX --base main" \
     "cargo:run --locked --manifest-path $POS_BOX/design/model/Cargo.toml --bin check_model_drift -- --repo-root $POS_BOX --strict" \
-    "cargo:run --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-tools --bin af-desk-tools -- gen-ts-contracts --out $POS_BOX/app/apps/web/src/generated/contracts --check" \
-    "cargo:run --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-tools --bin af-desk-tools -- gen-spacing-tokens --repo-root $POS_BOX --check" \
-    "cargo:run --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-tools --bin af-desk-tools -- gen-design-tokens --repo-root $POS_BOX --check --strict-wiring" \
+    "desk-tools:gen-ts-contracts --out $POS_BOX/app/apps/web/src/generated/contracts --check" \
+    "desk-tools:gen-spacing-tokens --repo-root $POS_BOX --check" \
+    "desk-tools:gen-design-tokens --repo-root $POS_BOX --check --strict-wiring" \
     "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-server --features test-support --test g1_wiring_gate" \
-    "cargo:run --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-tools --bin af-desk-tools -- settings-effect-gate --repo-root $POS_BOX" \
-    "cargo:run --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-tools --bin af-desk-tools -- release-audit-gate --repo-root $POS_BOX --release" \
-    "env:AF_DESK_SERVER_BIN=$POS_BOX/server-rs/target/release/af-desk-server" \
-    "env:AFDESK_SERVER_BIN=$POS_BOX/server-rs/target/release/af-desk-server" \
+    "desk-tools:settings-effect-gate --repo-root $POS_BOX" \
+    "desk-tools:release-audit-gate --repo-root $POS_BOX --release" \
+    "env:AF_DESK_SERVER_BIN=$POS_BOX/server-rs/target/dist/af-desk-server" \
+    "env:AFDESK_SERVER_BIN=$POS_BOX/server-rs/target/dist/af-desk-server" \
     "cargo:test --locked --manifest-path $POS_BOX/experiments/desk-gpui/Cargo.toml -p desk-protocol --lib --test bots_write_scope_real_server_e2e --test setup_broken_real_server_e2e --test provider_cli_update_real_server_e2e --test c22_subagent_projection --test personal_management_real_server --test connectors_real_server_journey --test github_sdk_real_server_e2e --test project_add_real_server_e2e --test routine_dry_run_server_e2e --test think_session_real_server_e2e" \
-    "journey-runner:run --tier fake --server-bin $POS_BOX/server-rs/target/release/af-desk-server --only tests/journeys/regression/x01.journey.json" \
-    "journey-runner:run --tier fake --server-bin $POS_BOX/server-rs/target/release/af-desk-server --only tests/journeys/smoke/s01.journey.json" \
-    "journey-runner:run --tier fake --server-bin $POS_BOX/server-rs/target/release/af-desk-server --expect-fail --only tests/journeys-redlist/x01.journey.json"; do
+    "journey-runner:run --tier fake --server-bin $POS_BOX/server-rs/target/dist/af-desk-server --only tests/journeys/regression/x01.journey.json" \
+    "journey-runner:run --tier fake --server-bin $POS_BOX/server-rs/target/dist/af-desk-server --only tests/journeys/smoke/s01.journey.json" \
+    "journey-runner:run --tier fake --server-bin $POS_BOX/server-rs/target/dist/af-desk-server --expect-fail --only tests/journeys-redlist/x01.journey.json"; do
     if ! grep -Fqx "$expected_call" "$POS_LOG"; then
       echo "FAIL ($shell_bin): positive run missing expected target execution: $expected_call" >&2
       cat "$POS_LOG" >&2
@@ -749,7 +798,17 @@ node:$POS_BOX/tools/local-verification/check-fixture-list.mjs --check"
     exit 1
   fi
 
-  STAGE10_REPORT_LINE="$(grep -F "cargo:run --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-tools --bin af-desk-tools -- completion-report --repo-root $POS_BOX --base main --out " "$POS_LOG" || true)"
+  LIST_COUNT="$(grep -Fc -- " --list" "$POS_LOG" || true)"
+  if [ "$LIST_COUNT" != "1" ]; then
+    echo "FAIL ($shell_bin): expected exactly 1 --list call in Stage 8, got $LIST_COUNT" >&2
+    exit 1
+  fi
+  TOOLS_BUILD_COUNT="$(grep -Fc -- " -p af-desk-tools --bin " "$POS_LOG" || true)"
+  if [ "$TOOLS_BUILD_COUNT" != "1" ]; then
+    echo "FAIL ($shell_bin): expected exactly 1 af-desk-tools build across all stages, got $TOOLS_BUILD_COUNT" >&2
+    exit 1
+  fi
+  STAGE10_REPORT_LINE="$(grep -F "desk-tools:completion-report --repo-root $POS_BOX --base main --out " "$POS_LOG" || true)"
   if [ -z "$STAGE10_REPORT_LINE" ]; then
     echo "FAIL ($shell_bin): Stage 10 did not generate completion-report" >&2
     cat "$POS_LOG" >&2
@@ -761,13 +820,31 @@ node:$POS_BOX/tools/local-verification/check-fixture-list.mjs --check"
     cat "$POS_LOG" >&2
     exit 1
   fi
-  EXPECTED_FEATURE_MAP_CALL="cargo:run --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-tools --bin af-feature-map-check -- --repo-root $POS_BOX --ledger-mode warn --base main --completion-report $STAGE10_REPORT_PATH"
+  EXPECTED_FEATURE_MAP_CALL="feature-map-check:--repo-root $POS_BOX --ledger-mode warn --base main --completion-report $STAGE10_REPORT_PATH"
   if ! grep -Fqx "$EXPECTED_FEATURE_MAP_CALL" "$POS_LOG"; then
     echo "FAIL ($shell_bin): Stage 10 did not pass generated --completion-report to af-feature-map-check: expected '$EXPECTED_FEATURE_MAP_CALL'" >&2
     cat "$POS_LOG" >&2
     exit 1
   fi
 done
+
+SUBSTEPS_LOG="$TMP_DIR/substeps.log"
+: > "$SUBSTEPS_LOG"
+PATH="$POS_BOX/bin:/usr/bin:/bin" \
+  CI=true \
+  MOCK_LOG="$SUBSTEPS_LOG" \
+  env -u CARGO_TARGET_DIR \
+  /bin/bash "$POS_BOX/tools/check-adr-ci.sh" --base main --stage 10 --stage10-substeps zero_python,fixture_list >/dev/null
+if ! grep -Fqx "node:$POS_BOX/tools/local-verification/check-fixture-list.mjs --check" "$SUBSTEPS_LOG"; then
+  echo "FAIL: --stage10-substeps did not run fixture_list" >&2
+  cat "$SUBSTEPS_LOG" >&2
+  exit 1
+fi
+if grep -Fq "cargo:" "$SUBSTEPS_LOG" || grep -Fq "pnpm:" "$SUBSTEPS_LOG"; then
+  echo "FAIL: --stage10-substeps zero_python,fixture_list unexpectedly invoked cargo or pnpm" >&2
+  cat "$SUBSTEPS_LOG" >&2
+  exit 1
+fi
 
 EXPLICIT_REPORT_LOG="$TMP_DIR/explicit-report.log"
 : > "$EXPLICIT_REPORT_LOG"
@@ -783,7 +860,7 @@ if grep -Fq " completion-report " "$EXPLICIT_REPORT_LOG"; then
   cat "$EXPLICIT_REPORT_LOG" >&2
   exit 1
 fi
-if ! grep -Fqx "cargo:run --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-tools --bin af-feature-map-check -- --repo-root $POS_BOX --ledger-mode warn --base main --completion-report $EXPLICIT_REPORT_FILE" "$EXPLICIT_REPORT_LOG"; then
+if ! grep -Fqx "feature-map-check:--repo-root $POS_BOX --ledger-mode warn --base main --completion-report $EXPLICIT_REPORT_FILE" "$EXPLICIT_REPORT_LOG"; then
   echo "FAIL: Stage 10 did not forward explicit --completion-report path to af-feature-map-check" >&2
   cat "$EXPLICIT_REPORT_LOG" >&2
   exit 1
@@ -802,7 +879,7 @@ if grep -Fq " completion-report " "$DIRTY_LOCAL_LOG"; then
   cat "$DIRTY_LOCAL_LOG" >&2
   exit 1
 fi
-if ! grep -Fqx "cargo:run --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-tools --bin af-feature-map-check -- --repo-root $POS_BOX --ledger-mode warn --base main" "$DIRTY_LOCAL_LOG"; then
+if ! grep -Fqx "feature-map-check:--repo-root $POS_BOX --ledger-mode warn --base main" "$DIRTY_LOCAL_LOG"; then
   echo "FAIL: non-strict local dirty tree did not still run af-feature-map-check in warn mode" >&2
   cat "$DIRTY_LOCAL_LOG" >&2
   exit 1
@@ -1042,7 +1119,7 @@ rm -f "$MUT_BOX/tools/lint-diff.sh"
 assert_fails "neg_missing_lint_diff" "$MUT_BOX" "" "2" "3" "Stage 2 failed (missing" --base main
 
 build_sandbox "$MUT_BOX"
-rm -f "$MUT_BOX/server-rs/target/release/af-desk-server"
+rm -f "$MUT_BOX/server-rs/target/dist/af-desk-server"
 assert_fails "neg_missing_server_bin" "$MUT_BOX" "" "11" "" "Stage 11 failed (missing executable" --base main
 
 for arr in SERVER_TEST_TARGETS SERVER_LIB_TEST_FILTERS STAGE10_JOURNEY_RUNNER_E2E_TARGETS STAGE10_DESK_PROTOCOL_UNIT_TARGETS STAGE10_SERVER_ISOLATED_E2E_TARGETS; do
@@ -1066,6 +1143,7 @@ assert_fails "neg_missing_journey_runner_bin" "$MUT_BOX" "" "12" "" "Stage 12 fa
 
 build_sandbox "$MUT_BOX"
 assert_fails "neg_unknown_stage_selector" "$MUT_BOX" "" "" "1" "unknown stage selector: nonexistent" --stage nonexistent
+assert_fails "neg_unknown_stage10_substep" "$MUT_BOX" "" "" "1" "unknown stage 10 substep: bogus" --stage 10 --stage10-substeps bogus
 
 echo "==> [4/4] Negative controls: per-stage failure propagation (stages 1..12)"
 build_sandbox "$MUT_BOX"
@@ -1138,4 +1216,270 @@ assert_fails "neg_stage_12_redlist_pass" "$MUT_BOX" "12_redlist_pass" "12" "" "r
 assert_fails "neg_stage_12_redlist_harness" "$MUT_BOX" "12_redlist_harness" "12" "" "red-list harness error" --base main
 assert_fails "neg_stage_12_regression_fail" "$MUT_BOX" "12_regression" "12" "" "regression journey floor failure" --base main
 
-echo "check-adr-ci-ssot-test PASS: parity=12/12 positive=ok negative_controls=${NEG_COUNT}"
+echo "==> [5/5] Workflow SSOT stage union & changed-only planner regression check"
+PLAN_JSON="$("$CI_SCRIPT" --print-plan)"
+WORKFLOW_ADR="$REPO_ROOT/.github/workflows/adr-dev-guide-ci.yml"
+WORKFLOW_SKILLS="$REPO_ROOT/.github/workflows/skills-overlap-ci.yml"
+node -e '
+  const fs = require("node:fs");
+  const ssotText = process.argv[1];
+  const planText = process.argv[2];
+  const adrYml = fs.readFileSync(process.argv[3], "utf8");
+  const skillsYml = fs.readFileSync(process.argv[4], "utf8");
+
+  const ssotStages = ssotText
+    .split("\n")
+    .filter((l) => l.startsWith("STAGE|"))
+    .map((l) => l.split("|")[1]);
+  const planMap = {};
+  for (const line of planText.split("\n")) {
+    const idx = line.indexOf("=");
+    if (idx > 0) planMap[line.slice(0, idx)] = line.slice(idx + 1);
+  }
+  const planStages = planMap.stages.split(",");
+  if (JSON.stringify(ssotStages) !== JSON.stringify(planStages)) {
+    console.error("FAIL: --print-plan stages mismatch SSOT:", ssotStages, planStages);
+    process.exit(1);
+  }
+
+  const covered = new Set();
+  for (const m of adrYml.matchAll(/for s in ([0-9 ]+); do/g)) {
+    for (const s of m[1].trim().split(/\s+/)) covered.add(s);
+  }
+  for (const m of adrYml.matchAll(/--stage ([0-9]+)/g)) {
+    covered.add(m[1]);
+  }
+  for (const m of adrYml.matchAll(/has_stage ([0-9]+)/g)) {
+    covered.add(m[1]);
+  }
+  if (adrYml.includes("RUN_STAGE8")) covered.add("8");
+  if (adrYml.includes("RUN_STAGE12")) covered.add("12");
+  for (const s of ssotStages) {
+    if (!covered.has(s)) {
+      console.error("FAIL: workflow does not cover SSOT stage", s);
+      process.exit(1);
+    }
+  }
+
+  const allSubsteps = planMap.stage10_substeps.split(",");
+  const staticSubsteps = planMap.static_stage10_substeps.split(",");
+  if (staticSubsteps.includes("feature_map")) {
+    console.error("FAIL: feature_map must not be in static_stage10_substeps");
+    process.exit(1);
+  }
+  const coveredSubsteps = new Set(staticSubsteps);
+  if (adrYml.includes("run_rust_crates")) coveredSubsteps.add("server_crates");
+  if (adrYml.includes("desk_protocol_unit")) coveredSubsteps.add("desk_protocol_unit");
+  if (adrYml.includes("web_unit,web_build,web_server_e2e")) {
+    coveredSubsteps.add("web_unit");
+    coveredSubsteps.add("web_build");
+    coveredSubsteps.add("web_server_e2e");
+  }
+  if (adrYml.includes("RUN_STAGE10_E2E")) coveredSubsteps.add("server_e2e");
+  if (adrYml.includes("RUN_FEATURE_MAP") && adrYml.includes("--stage10-substeps feature_map")) {
+    coveredSubsteps.add("feature_map");
+  }
+  for (const sub of allSubsteps) {
+    if (!coveredSubsteps.has(sub)) {
+      console.error("FAIL: workflow does not cover Stage 10 substep", sub);
+      process.exit(1);
+    }
+  }
+
+  if (adrYml.includes("property_routes::")) {
+    console.error("FAIL: dead property_routes:: branch still present");
+    process.exit(1);
+  }
+  const requiredAdrSnippets = [
+    "fs.mkdirSync(extractDir, { recursive: true })",
+    "--extract-to server-rs",
+    "--extract-overwrite",
+    "--no-tests fail",
+    "af-desk-server-default",
+    "filterset.txt is missing or empty",
+    "!cancelled()",
+    "needs.plan.result == \x27success\x27",
+  ];
+  for (const snippet of requiredAdrSnippets) {
+    if (!adrYml.includes(snippet)) {
+      console.error("FAIL: adr-dev-guide-ci.yml missing required safeguard:", snippet);
+      process.exit(1);
+    }
+  }
+  const cratesSection = adrYml.split("rust-crates:")[1]?.split("rust-test-build:")[0] || "";
+  if (!cratesSection.includes("components: rustfmt")) {
+    console.error("FAIL: rust-crates missing components: rustfmt");
+    process.exit(1);
+  }
+  if (!cratesSection.includes("pnpm install --frozen-lockfile")) {
+    console.error("FAIL: rust-crates missing pnpm install --frozen-lockfile");
+    process.exit(1);
+  }
+  const shardSection = adrYml.split("rust-test-shard:")[1]?.split("web-and-e2e:")[0] || "";
+  if (!shardSection.includes("dtolnay/rust-toolchain@")) {
+    console.error("FAIL: rust-test-shard missing dtolnay/rust-toolchain");
+    process.exit(1);
+  }
+  if (!shardSection.includes("AFDESK_JOURNEY_RUNNER_BIN") || !shardSection.includes("AFDESK_QA_NODE_BIN")) {
+    console.error("FAIL: rust-test-shard missing helper bin env vars");
+    process.exit(1);
+  }
+  if (!skillsYml.includes("~/.local/share/uv/python")) {
+    console.error("FAIL: skills-overlap-ci.yml missing ~/.local/share/uv/python cache path");
+    process.exit(1);
+  }
+  if (!skillsYml.includes("skillevaluator\" --version")) {
+    console.error("FAIL: skills-overlap-ci.yml missing skillevaluator --version guard");
+    process.exit(1);
+  }
+' "$EXPECTED_SSOT" "$PLAN_JSON" "$WORKFLOW_ADR" "$WORKFLOW_SKILLS"
+
+PLAN_BOX="$TMP_DIR/plan-box"
+mkdir -p \
+  "$PLAN_BOX/tools" \
+  "$PLAN_BOX/.github/workflows" \
+  "$PLAN_BOX/docs/handoff" \
+  "$PLAN_BOX/docs/design" \
+  "$PLAN_BOX/app/apps/web/src/components" \
+  "$PLAN_BOX/mobile/android/app" \
+  "$PLAN_BOX/server-rs/src" \
+  "$PLAN_BOX/experiments" \
+  "$PLAN_BOX/tests" \
+  "$PLAN_BOX/.agent-flow" \
+  "$PLAN_BOX/design/model"
+cp "$CI_SCRIPT" "$PLAN_BOX/tools/check-adr-ci.sh"
+echo "base" > "$PLAN_BOX/tools/helper.sh"
+echo "base" > "$PLAN_BOX/.github/workflows/adr-dev-guide-ci.yml"
+echo "base" > "$PLAN_BOX/docs/handoff/isolated-note-zz.md"
+echo "base" > "$PLAN_BOX/docs/handoff/ref-note-zz.md"
+echo "base" > "$PLAN_BOX/docs/design/sample.md"
+echo "base" > "$PLAN_BOX/app/apps/web/src/components/IsolatedZz.tsx"
+echo "base" > "$PLAN_BOX/mobile/android/app/IsolatedZz.kt"
+echo "fn main() { let _ = \"ref-note-zz.md\"; }" > "$PLAN_BOX/server-rs/src/main.rs"
+echo "ok" > "$PLAN_BOX/experiments/.keep"
+echo "ok" > "$PLAN_BOX/tests/.keep"
+echo "ok" > "$PLAN_BOX/.agent-flow/.keep"
+echo "ok" > "$PLAN_BOX/design/model/.keep"
+git -C "$PLAN_BOX" init -q -b main
+git -C "$PLAN_BOX" add -A
+git -C "$PLAN_BOX" -c user.email=t@t -c user.name=t commit -q -m init
+
+plan_val() {
+  local plan="$1" key="$2"
+  printf '%s\n' "$plan" | awk -F= -v k="$key" '$1 == k { print $2; exit }'
+}
+
+assert_plan_field() {
+  local label="$1" plan="$2" key="$3" expected="$4"
+  local actual
+  actual="$(plan_val "$plan" "$key")"
+  if [ "$actual" != "$expected" ]; then
+    echo "FAIL ($label): expected ${key}=${expected}, got '${actual}'" >&2
+    printf '%s\n' "$plan" >&2
+    exit 1
+  fi
+}
+
+reset_plan_box() {
+  git -C "$PLAN_BOX" reset --hard -q HEAD
+  git -C "$PLAN_BOX" clean -fdx -q
+}
+
+PLAN_CASES=0
+reset_plan_box
+echo "change" >> "$PLAN_BOX/docs/handoff/isolated-note-zz.md"
+DOCS_PLAN="$(bash "$PLAN_BOX/tools/check-adr-ci.sh" --base main --changed-only --print-plan)"
+assert_plan_field "docs_only" "$DOCS_PLAN" "full_run" "false"
+assert_plan_field "docs_only" "$DOCS_PLAN" "categories" "docs"
+assert_plan_field "docs_only" "$DOCS_PLAN" "stages" "2,7,9,10"
+assert_plan_field "docs_only" "$DOCS_PLAN" "static_stage10_substeps" "zero_python,fixture_list"
+assert_plan_field "docs_only" "$DOCS_PLAN" "run_feature_map" "false"
+assert_plan_field "docs_only" "$DOCS_PLAN" "run_release_journeys" "false"
+assert_plan_field "docs_only" "$DOCS_PLAN" "run_rust_test_build" "false"
+assert_plan_field "docs_only" "$DOCS_PLAN" "run_rust_test_shard" "false"
+assert_plan_field "docs_only" "$DOCS_PLAN" "run_web_e2e" "false"
+assert_plan_field "docs_only" "$DOCS_PLAN" "run_clippy_gpui" "false"
+assert_plan_field "docs_only" "$DOCS_PLAN" "run_rust_crates" "false"
+PLAN_CASES=$((PLAN_CASES + 1))
+
+reset_plan_box
+echo "change" >> "$PLAN_BOX/app/apps/web/src/components/IsolatedZz.tsx"
+WEB_PLAN="$(bash "$PLAN_BOX/tools/check-adr-ci.sh" --base main --changed-only --print-plan)"
+assert_plan_field "web_only" "$WEB_PLAN" "full_run" "false"
+assert_plan_field "web_only" "$WEB_PLAN" "categories" "web"
+assert_plan_field "web_only" "$WEB_PLAN" "stages" "1,2,6,7,8,9,10,11"
+assert_plan_field "web_only" "$WEB_PLAN" "run_feature_map" "true"
+assert_plan_field "web_only" "$WEB_PLAN" "run_web_e2e" "true"
+assert_plan_field "web_only" "$WEB_PLAN" "run_stage8" "true"
+assert_plan_field "web_only" "$WEB_PLAN" "run_stage10_e2e" "false"
+assert_plan_field "web_only" "$WEB_PLAN" "run_stage12" "false"
+PLAN_CASES=$((PLAN_CASES + 1))
+
+reset_plan_box
+echo "change" >> "$PLAN_BOX/mobile/android/app/IsolatedZz.kt"
+MOBILE_PLAN="$(bash "$PLAN_BOX/tools/check-adr-ci.sh" --base main --changed-only --print-plan)"
+assert_plan_field "mobile_only" "$MOBILE_PLAN" "full_run" "false"
+assert_plan_field "mobile_only" "$MOBILE_PLAN" "categories" "mobile"
+assert_plan_field "mobile_only" "$MOBILE_PLAN" "stages" "2,6,7,9,10,11"
+assert_plan_field "mobile_only" "$MOBILE_PLAN" "run_feature_map" "true"
+assert_plan_field "mobile_only" "$MOBILE_PLAN" "run_release_journeys" "true"
+assert_plan_field "mobile_only" "$MOBILE_PLAN" "run_web_e2e" "false"
+assert_plan_field "mobile_only" "$MOBILE_PLAN" "run_rust_test_build" "false"
+PLAN_CASES=$((PLAN_CASES + 1))
+
+reset_plan_box
+mkdir -p "$PLAN_BOX/app/apps/web/src/components"
+echo "export const x = 1;" > "$PLAN_BOX/app/apps/web/src/components/example.ts"
+git -C "$PLAN_BOX" add app/apps/web/src/components/example.ts
+WEB_TS_PLAN="$(bash "$PLAN_BOX/tools/check-adr-ci.sh" --base main --changed-only --print-plan)"
+assert_plan_field "web_ts" "$WEB_TS_PLAN" "full_run" "false"
+assert_plan_field "web_ts" "$WEB_TS_PLAN" "categories" "web"
+PLAN_CASES=$((PLAN_CASES + 1))
+
+for fallback_path in \
+  "tools/helper.sh" \
+  ".github/workflows/adr-dev-guide-ci.yml" \
+  "docs/design/sample.md" \
+  "docs/design/a/b.mjs" \
+  "docs/sub/script.ts" \
+  "docs/handoff/new.mjs" \
+  "docs/handoff/new.js" \
+  "docs/handoff/new.ts" \
+  "docs/handoff/new.sh" \
+  "docs/handoff/new.py" \
+  "docs/handoff/new.json" \
+  "docs/handoff/new.toml" \
+  "docs/handoff/new.yml" \
+  "docs/handoff/new.yaml"; do
+  reset_plan_box
+  if [ -f "$PLAN_BOX/$fallback_path" ]; then
+    echo "change" >> "$PLAN_BOX/$fallback_path"
+  else
+    mkdir -p "$(dirname "$PLAN_BOX/$fallback_path")"
+    echo "new" > "$PLAN_BOX/$fallback_path"
+    git -C "$PLAN_BOX" add "$fallback_path"
+  fi
+  FB_PLAN="$(bash "$PLAN_BOX/tools/check-adr-ci.sh" --base main --changed-only --print-plan)"
+  assert_plan_field "fallback_${fallback_path}" "$FB_PLAN" "full_run" "true"
+  PLAN_CASES=$((PLAN_CASES + 1))
+done
+
+reset_plan_box
+git -C "$PLAN_BOX" rm -q docs/handoff/isolated-note-zz.md
+DEL_PLAN="$(bash "$PLAN_BOX/tools/check-adr-ci.sh" --base main --changed-only --print-plan)"
+assert_plan_field "fallback_delete" "$DEL_PLAN" "full_run" "true"
+PLAN_CASES=$((PLAN_CASES + 1))
+
+reset_plan_box
+git -C "$PLAN_BOX" mv docs/handoff/isolated-note-zz.md tools/moved-note-zz.md
+MV_TOOLS_PLAN="$(bash "$PLAN_BOX/tools/check-adr-ci.sh" --base main --changed-only --print-plan)"
+assert_plan_field "fallback_rename_to_tools" "$MV_TOOLS_PLAN" "full_run" "true"
+PLAN_CASES=$((PLAN_CASES + 1))
+
+reset_plan_box
+git -C "$PLAN_BOX" mv docs/handoff/ref-note-zz.md docs/handoff/moved-ref-note-zz.md
+MV_REF_PLAN="$(bash "$PLAN_BOX/tools/check-adr-ci.sh" --base main --changed-only --print-plan)"
+assert_plan_field "fallback_rename_referenced_doc" "$MV_REF_PLAN" "full_run" "true"
+PLAN_CASES=$((PLAN_CASES + 1))
+
+echo "check-adr-ci-ssot-test PASS: parity=12/12 positive=ok negative_controls=${NEG_COUNT} changed_only_cases=${PLAN_CASES}"
