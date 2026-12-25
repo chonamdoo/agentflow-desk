@@ -2356,10 +2356,13 @@ impl DeskDb {
         let err_json = error.map(|v| serde_json::to_string(v).unwrap_or_else(|_| "{}".to_string()));
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                tx.execute(
-                    "UPDATE automation_runs SET status = ?1, session_id = COALESCE(?2, session_id), error = COALESCE(?3, error), finished_at = COALESCE(?4, finished_at) WHERE id = ?5",
+                let changed = tx.execute(
+                    "UPDATE automation_runs SET status = ?1, session_id = COALESCE(?2, session_id), error = COALESCE(?3, error), finished_at = COALESCE(?4, finished_at) WHERE id = ?5 AND (?1 <> 'cancelled' OR status IN ('queued', 'running'))",
                     params![status, session_id, err_json, finished_at, run_id],
                 )?;
+                if changed == 0 {
+                    return Ok(());
+                }
                 let ev = match status {
                     "completed" => "automation.run.completed",
                     "failed" => "automation.run.failed",
