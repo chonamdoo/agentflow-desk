@@ -272,6 +272,7 @@ class HomeViewModel internal constructor(
     val effects: Flow<HomeUiEffect> = effectChannel.receiveAsFlow()
 
     private val isForeground = MutableStateFlow(true)
+    private var wasForeground = isForeground.value
     private var pollJob: Job? = null
     private var deviceSyncJob: Job? = null
     private var lastSyncedHost: HostProfile? = null
@@ -286,6 +287,8 @@ class HomeViewModel internal constructor(
             ) { host, vpn, foreground, epochs ->
                 PollingInputs(host, vpn, foreground, host != null && epochs[host.id] == host.pairedAtEpochMs)
             }.collect { (host, vpn, foreground, halted) ->
+                val becameForeground = foreground && !wasForeground
+                wasForeground = foreground
                 val previousHost = lastSyncedHost
                 val hostChanged = host != previousHost
                 lastSyncedHost = host
@@ -314,13 +317,15 @@ class HomeViewModel internal constructor(
                     }
                     return@collect
                 }
-                if (hostChanged) {
-                    if (previousHost != null) {
+                if (hostChanged || becameForeground) {
+                    if (hostChanged && previousHost != null) {
                         onClearAlerts()
                     }
-                    deviceSyncJob?.cancel()
+                    if (hostChanged) {
+                        deviceSyncJob?.cancel()
+                        deviceSyncJob = viewModelScope.launch { onSyncHostDevice(host) }
+                    }
                     viewModelScope.launch { onSyncPush() }
-                    deviceSyncJob = viewModelScope.launch { onSyncHostDevice(host) }
                 }
                 if (!foreground) return@collect
                 pollJob = viewModelScope.launch {
@@ -3432,6 +3437,7 @@ class SettingsViewModel @Inject constructor(
     private val notifier: OngoingStatusNotifier,
     private val accountFailoverRepository: AccountFailoverRepository,
     private val deskRealtime: DeskRealtimeRepository,
+    private val pushRegistrar: PushRegistrar,
 ) : ViewModel() {
     val prefs: StateFlow<DevicePrefsState> = devicePrefs.state
 
@@ -3459,15 +3465,41 @@ class SettingsViewModel @Inject constructor(
 
     fun setNotifications(value: Boolean) { devicePrefs.setNotifications(value); if (!value) notifier.clear() }
     fun setReadAloud(value: Boolean) = devicePrefs.setReadAloud(value)
-    fun setQuietHours(value: Boolean) = devicePrefs.setQuietHours(value)
-    fun setQuietRange(start: LocalTime, end: LocalTime) = devicePrefs.setQuietRange(start, end)
+    fun setQuietHours(value: Boolean) {
+        devicePrefs.setQuietHours(value)
+        syncQuietHours()
+    }
+
+    fun setQuietRange(start: LocalTime, end: LocalTime) {
+        devicePrefs.setQuietRange(start, end)
+        syncQuietHours()
+    }
+
     fun setDisplayMode(value: com.agentflow.mobile.prefs.DisplayMode) = devicePrefs.setDisplayMode(value)
     fun setFollowUps(value: Boolean) = devicePrefs.setFollowUps(value)
+
+    private fun syncQuietHours() {
+        viewModelScope.launch {
+            pushRegistrar.sync()?.onFailure { error ->
+                if (error is CancellationException) throw error
+                val reason = when (error) {
+                    is HostNotConnectedException -> "호스트에 연결돼 있지 않아요"
+                    is IOException -> "연결을 확인해 주세요"
+                    else -> error.message?.takeIf { it.isNotBlank() } ?: "연결을 확인해 주세요"
+                }
+                effectChannel.trySend("조용한 시간은 기기에 저장됐지만 서버에 보내지 못했어요. 다음에 다시 보낼게요. ($reason)")
+            }
+        }
+    }
 
     fun signOut() {
         viewModelScope.launch {
             hostRepository.signOutActiveDevice()
-                .onSuccess { notifier.clear(); effectChannel.trySend("이 기기의 연결을 끊었습니다") }
+                .onSuccess {
+                    notifier.clear()
+                    pushRegistrar.clearSyncedState()
+                    effectChannel.trySend("이 기기의 연결을 끊었습니다")
+                }
                 .onFailure { effectChannel.trySend(it.message ?: "연결을 끊지 못했습니다") }
         }
     }

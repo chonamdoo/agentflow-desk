@@ -1,8 +1,11 @@
 package com.agentflow.mobile.prefs
 
 import android.content.Context
+import com.agentflow.mobile.domain.repository.PushQuietHours
 import dagger.hilt.android.qualifiers.ApplicationContext
 import java.time.LocalTime
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -25,6 +28,18 @@ data class DevicePrefsState(
         quietStart < quietEnd -> now >= quietStart && now < quietEnd
         quietStart > quietEnd -> now >= quietStart || now < quietEnd
         else -> false
+    }
+
+    fun toPushQuietHours(zoneId: ZoneId = ZoneId.systemDefault()): PushQuietHours =
+        PushQuietHours(
+            enabled = quietHours,
+            start = quietStart.format(QUIET_TIME_FORMATTER),
+            end = quietEnd.format(QUIET_TIME_FORMATTER),
+            timezone = zoneId.id,
+        )
+
+    private companion object {
+        val QUIET_TIME_FORMATTER: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm")
     }
 }
 

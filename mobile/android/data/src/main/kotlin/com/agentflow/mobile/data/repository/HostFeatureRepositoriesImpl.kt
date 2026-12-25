@@ -29,6 +29,7 @@ import com.agentflow.mobile.core.network.dto.BotRunPromptRequestDto
 import com.agentflow.mobile.core.network.dto.GenUiSubmitRequestDto
 import com.agentflow.mobile.core.network.dto.McpInstallDto
 import com.agentflow.mobile.core.network.dto.McpInstallToggleRequestDto
+import com.agentflow.mobile.core.network.dto.PushQuietHoursDto
 import com.agentflow.mobile.core.network.dto.PushTokenRequestDto
 import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
 import com.agentflow.mobile.core.network.interceptor.HostBinding
@@ -61,6 +62,7 @@ import kotlinx.coroutines.flow.map
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import com.agentflow.mobile.domain.repository.PushQuietHours
 import com.agentflow.mobile.domain.repository.PushRegistrationRepository
 import java.security.MessageDigest
 import java.util.UUID
@@ -315,9 +317,25 @@ class PushRegistrationRepositoryImpl @Inject constructor(
     private val api: AgentFlowApiService,
 ) : PushRegistrationRepository {
 
-    override suspend fun registerFcmToken(token: String): Result<Boolean> = runCatching {
+    override suspend fun registerFcmToken(
+        token: String,
+        quietHours: PushQuietHours?,
+    ): Result<Boolean> = runCatching {
         hostRepository.requireActiveHost()
-        val response = api.registerPushToken(PushTokenRequestDto(platform = "fcm", token = token))
+        val response = api.registerPushToken(
+            PushTokenRequestDto(
+                platform = "fcm",
+                token = token,
+                quietHours = quietHours?.let {
+                    PushQuietHoursDto(
+                        enabled = it.enabled,
+                        start = it.start,
+                        end = it.end,
+                        timezone = it.timezone,
+                    )
+                },
+            ),
+        )
         val body = response.body()
         if (!response.isSuccessful || body?.registered != true) {
             throw IllegalStateException("푸시 토큰 등록 실패 (HTTP ${response.code()})")
