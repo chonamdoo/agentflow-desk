@@ -2051,6 +2051,7 @@ pub struct DueRoutineSlot {
     pub workflow_id: Option<String>,
     pub trigger_source: String,
     pub wake_claim: Option<PendingWakeClaim>,
+    pub cursor_advance: Option<(i64, i64)>,
 }
 
 fn routine_queue_notify() -> &'static Notify {
@@ -2112,6 +2113,20 @@ pub(crate) fn resolve_routine_prompt(routine_id: &str, meta: &Value) -> String {
     }
 }
 
+fn is_persisted_missed_policy(missed_policy: &str) -> bool {
+    matches!(
+        missed_policy.trim().to_ascii_lowercase().as_str(),
+        "catch_up" | "run_once"
+    )
+}
+
+fn uses_persistent_routine_cursor(missed_policy: &str) -> bool {
+    missed_policy
+        .trim()
+        .eq_ignore_ascii_case("run_once_on_wake")
+        || is_persisted_missed_policy(missed_policy)
+}
+
 fn reset_all_run_once_on_wake_cursors_disabled(db: &DeskDb, now_ms: i64) {
     use af_desk_db::RoutineWakeCursorStore;
     if let Ok(routines) = db.list_all_bot_routines() {
@@ -2125,10 +2140,7 @@ fn reset_all_run_once_on_wake_cursors_disabled(db: &DeskDb, now_ms: i64) {
                     .get("missedPolicy")
                     .and_then(Value::as_str)
                     .unwrap_or("skip");
-                if missed_policy
-                    .trim()
-                    .eq_ignore_ascii_case("run_once_on_wake")
-                {
+                if uses_persistent_routine_cursor(missed_policy) {
                     let _ = db.load_or_init_routine_wake_cursor(
                         bot_id,
                         routine_id,
@@ -2234,10 +2246,7 @@ pub fn collect_due_routine_slots(
                     .get("missedPolicy")
                     .and_then(Value::as_str)
                     .unwrap_or("skip");
-                if missed_policy
-                    .trim()
-                    .eq_ignore_ascii_case("run_once_on_wake")
-                {
+                if uses_persistent_routine_cursor(missed_policy) {
                     use af_desk_db::RoutineWakeCursorStore;
                     let _ = db.load_or_init_routine_wake_cursor(
                         bot_id,
@@ -2272,13 +2281,11 @@ pub fn collect_due_routine_slots(
         if !bot_is_active {
             if let Some(routine_id) = routine.get("routineId").and_then(Value::as_str) {
                 let meta = routine.get("meta").cloned().unwrap_or_else(|| json!({}));
-                if meta
+                let missed_policy = meta
                     .get("missedPolicy")
                     .and_then(Value::as_str)
-                    .unwrap_or("skip")
-                    .trim()
-                    .eq_ignore_ascii_case("run_once_on_wake")
-                {
+                    .unwrap_or("skip");
+                if uses_persistent_routine_cursor(missed_policy) {
                     use af_desk_db::RoutineWakeCursorStore;
                     let _ = db.load_or_init_routine_wake_cursor(
                         bot_id,
@@ -2328,6 +2335,7 @@ pub fn collect_due_routine_slots(
                 workflow_id,
                 trigger_source: "first_chat".to_string(),
                 wake_claim: None,
+                cursor_advance: None,
             });
             continue;
         }
@@ -2395,15 +2403,41 @@ pub fn collect_due_routine_slots(
                         candidate_slot_ms,
                         eval_now_ms: now_ms,
                     }),
+                    cursor_advance: None,
                 });
             }
             continue;
         }
-        let since_ms = state
+        let persist_cursor = is_persisted_missed_policy(missed_policy);
+        let sched_ver = if persist_cursor {
+            routine_schedule_version(&meta)
+        } else {
+            0
+        };
+        let mem_since_ms = state
             .last_dispatched_slot_ms
             .get(&cursor_key)
             .copied()
             .unwrap_or(state.last_tick_ms);
+        let since_ms = if persist_cursor {
+            use af_desk_db::RoutineWakeCursorStore;
+            let cursor = db.load_or_init_routine_wake_cursor(
+                bot_id,
+                routine_id,
+                sched_ver,
+                true,
+                mem_since_ms.max(0),
+            )?;
+            cursor.evaluated_through_ms.max(
+                state
+                    .last_dispatched_slot_ms
+                    .get(&cursor_key)
+                    .copied()
+                    .unwrap_or(i64::MIN),
+            )
+        } else {
+            mem_since_ms
+        };
         if now_ms <= since_ms {
             continue;
         }
@@ -2416,11 +2450,24 @@ pub fn collect_due_routine_slots(
         let window_occurrences =
             expand_routine_occurrences(&meta, expand_start, now_ms, 0, MAX_OCCURRENCES_PER_ROUTINE);
         if window_occurrences.is_empty() {
+            if persist_cursor {
+                use af_desk_db::RoutineWakeCursorStore;
+                db.advance_routine_cursor_evaluated_through(bot_id, routine_id, sched_ver, now_ms)?;
+            }
             continue;
         }
         let due_slots = select_due_slots(&window_occurrences, now_ms, missed_policy, max_catch_up);
         let latest_window_slot = *window_occurrences.last().expect("non-empty");
         if due_slots.is_empty() {
+            if persist_cursor {
+                use af_desk_db::RoutineWakeCursorStore;
+                db.advance_routine_cursor_evaluated_through(
+                    bot_id,
+                    routine_id,
+                    sched_ver,
+                    latest_window_slot,
+                )?;
+            }
             state
                 .last_dispatched_slot_ms
                 .insert(cursor_key, latest_window_slot);
@@ -2435,19 +2482,48 @@ pub fn collect_due_routine_slots(
             due_slots
         };
         if due_slots.is_empty() {
+            if persist_cursor {
+                use af_desk_db::RoutineWakeCursorStore;
+                db.advance_routine_cursor_evaluated_through(
+                    bot_id,
+                    routine_id,
+                    sched_ver,
+                    latest_window_slot,
+                )?;
+            }
             state
                 .last_dispatched_slot_ms
                 .insert(cursor_key, latest_window_slot);
             continue;
         }
         if overlap_policy == "skip" && db.has_active_bot_routine_run(bot_id, routine_id)? {
+            if persist_cursor {
+                use af_desk_db::RoutineWakeCursorStore;
+                db.advance_routine_cursor_evaluated_through(
+                    bot_id,
+                    routine_id,
+                    sched_ver,
+                    latest_window_slot,
+                )?;
+            }
             state
                 .last_dispatched_slot_ms
                 .insert(cursor_key, latest_window_slot);
             continue;
         }
         let prompt = resolve_routine_prompt(routine_id, &meta);
-        for slot_ms in due_slots {
+        let last_idx = due_slots.len().saturating_sub(1);
+        for (idx, slot_ms) in due_slots.into_iter().enumerate() {
+            let cursor_advance = if persist_cursor {
+                let target = if idx == last_idx {
+                    latest_window_slot.max(slot_ms)
+                } else {
+                    slot_ms
+                };
+                Some((sched_ver, target))
+            } else {
+                None
+            };
             due.push(DueRoutineSlot {
                 bot_id: bot_id.to_string(),
                 routine_id: routine_id.to_string(),
@@ -2457,6 +2533,7 @@ pub fn collect_due_routine_slots(
                 workflow_id: workflow_id.clone(),
                 trigger_source: "schedule".to_string(),
                 wake_claim: None,
+                cursor_advance,
             });
             state
                 .last_dispatched_slot_ms
@@ -2534,6 +2611,15 @@ pub fn run_scheduler_tick_sync(
                 state
                     .last_dispatched_slot_ms
                     .insert((slot.bot_id.clone(), slot.routine_id.clone()), slot_ms);
+            }
+            if let Some((sched_ver, advance_ms)) = slot.cursor_advance {
+                use af_desk_db::RoutineWakeCursorStore;
+                db.advance_routine_cursor_evaluated_through(
+                    &slot.bot_id,
+                    &slot.routine_id,
+                    sched_ver,
+                    advance_ms,
+                )?;
             }
             started += 1;
         } else if let Some((sched_ver, slot_ms, run_id)) = claimed_wake {
@@ -4064,6 +4150,7 @@ pub async fn run_routine_scheduler_tick(
             None
         };
         let slot_key = (slot.bot_id.clone(), slot.routine_id.clone());
+        let cursor_advance = slot.cursor_advance;
         let slot_ms = claimed_wake
             .as_ref()
             .map(|(_, s, _)| *s)
@@ -4086,6 +4173,18 @@ pub async fn run_routine_scheduler_tick(
         .await
         .is_ok()
         {
+            if let Some((sched_ver, advance_ms)) = cursor_advance {
+                let db_adv = Arc::clone(&runtime.db);
+                let bid_adv = slot_key.0.clone();
+                let rid_adv = slot_key.1.clone();
+                let _ = run_db(&db_adv, move |db| {
+                    use af_desk_db::RoutineWakeCursorStore;
+                    db.advance_routine_cursor_evaluated_through(
+                        &bid_adv, &rid_adv, sched_ver, advance_ms,
+                    )
+                })
+                .await;
+            }
             next_state
                 .last_dispatched_slot_ms
                 .entry(slot_key.clone())
@@ -6533,5 +6632,145 @@ mod tests {
             super::budget_periods(Some("America/Santiago"), utc("2026-09-06T12:00:00-03:00"))
                 .expect("santiago");
         assert_eq!(no_midnight.day_start, utc("2026-09-06T01:00:00-03:00"));
+    }
+
+    #[test]
+    fn persisted_missed_policy_cursors_survive_restart_and_boot_reconciles_human_wall() {
+        use std::fs;
+
+        use super::{RoutineSchedulerState, run_scheduler_tick_sync};
+
+        let dir = std::env::temp_dir().join(format!("sched-3381-6-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).expect("temp dir");
+        let migrations = af_desk_db::test_support::migrations_dir();
+        let db = DeskDb::open(&dir.join("test.sqlite"), Some(&migrations)).expect("db");
+
+        let bot = db
+            .create_bot(&json!({
+                "displayName": "Restart Bot",
+                "role": "ops",
+                "agentHarness": "codex"
+            }))
+            .expect("create bot");
+        let bot_id = bot["botId"].as_str().expect("botId").to_string();
+
+        db.create_bot_routine(
+            &bot_id,
+            &json!({
+                "routineId": "rt-catchup",
+                "title": "Catch Up",
+                "scheduleMode": "interval",
+                "intervalMinutes": 1,
+                "missedPolicy": "catch_up",
+                "maxCatchUp": 2,
+                "overlapPolicy": "run_anyway",
+                "paused": false
+            }),
+        )
+        .expect("create catch_up routine");
+        db.create_bot_routine(
+            &bot_id,
+            &json!({
+                "routineId": "rt-runonce",
+                "title": "Run Once",
+                "scheduleMode": "interval",
+                "intervalMinutes": 1,
+                "missedPolicy": "run_once",
+                "overlapPolicy": "run_anyway",
+                "paused": false
+            }),
+        )
+        .expect("create run_once routine");
+
+        let t0 = DateTime::parse_from_rfc3339("2026-12-07T08:00:00Z")
+            .expect("t0")
+            .timestamp_millis();
+        let mut before_restart = RoutineSchedulerState::new(t0 - 10_000);
+        assert_eq!(
+            run_scheduler_tick_sync(&db, &mut before_restart, t0 + 5_000).expect("initial tick"),
+            2
+        );
+
+        let after_downtime = t0 + 185_000;
+        let mut after_restart = RoutineSchedulerState::new(after_downtime);
+        assert_eq!(
+            run_scheduler_tick_sync(&db, &mut after_restart, after_downtime + 5_000)
+                .expect("post-restart catch_up/run_once tick"),
+            3
+        );
+        assert_eq!(
+            run_scheduler_tick_sync(&db, &mut after_restart, after_downtime + 10_000)
+                .expect("no duplicate dispatch after cursor advance"),
+            0
+        );
+
+        let wall_run = db
+            .create_bot_run(
+                &bot_id,
+                &json!({
+                    "domain": "custom",
+                    "routineId": format!("{bot_id}:rt-catchup"),
+                    "overlapPolicy": "run_anyway"
+                }),
+                af_desk_db::UsageInitiatorKind::OwnerRoutine,
+            )
+            .expect("create wall run");
+        let wall_run_id = wall_run["runId"].as_str().expect("wall run id").to_string();
+        db.pause_bot_run_for_human_wall(
+            &bot_id,
+            &wall_run_id,
+            af_desk_db::bot_browser_db::BotHumanWallDetails {
+                wall_kind: "captcha",
+                signal: "verify",
+                url: "https://example.com",
+                origin: "https://example.com",
+                site_etld1: "example.com",
+                message: "verify",
+            },
+        )
+        .expect("pause for human wall");
+        assert_eq!(
+            db.get_bot_run_state(&wall_run_id)
+                .expect("wall state")
+                .as_deref(),
+            Some("WAITING_HUMAN_WALL")
+        );
+
+        let queued_run = db
+            .create_bot_run(
+                &bot_id,
+                &json!({
+                    "domain": "custom",
+                    "routineId": format!("{bot_id}:rt-runonce"),
+                    "overlapPolicy": "queue"
+                }),
+                af_desk_db::UsageInitiatorKind::OwnerRoutine,
+            )
+            .expect("create queued run");
+        let queued_run_id = queued_run["runId"]
+            .as_str()
+            .expect("queued run id")
+            .to_string();
+        assert_eq!(queued_run["state"], "QUEUED");
+
+        let reconciled = db
+            .reconcile_orphaned_bot_routine_runs_on_boot()
+            .expect("reconcile on boot");
+        assert!(reconciled >= 1);
+        assert_eq!(
+            db.get_bot_run_state(&wall_run_id)
+                .expect("reconciled wall state")
+                .as_deref(),
+            Some("FAILED")
+        );
+        assert_eq!(
+            db.get_bot_run_state(&queued_run_id)
+                .expect("queued state preserved")
+                .as_deref(),
+            Some("QUEUED")
+        );
+
+        drop(db);
+        let _ = fs::remove_dir_all(dir);
     }
 }

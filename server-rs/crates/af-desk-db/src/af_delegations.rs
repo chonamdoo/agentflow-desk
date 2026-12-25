@@ -1457,6 +1457,31 @@ impl DeskDb {
         self.with_conn(|conn| load_af_delegation_by_id(conn, delegation_id))
     }
 
+    pub fn list_active_workflow_af_delegations_for_run(
+        &self,
+        workflow_run_id: &str,
+    ) -> Result<Vec<AfDelegationRecord>, DbError> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT d.delegation_id, d.request_id, d.bot_id, d.run_id,
+                        d.step_id, d.repo_id, d.task_sha256,
+                        d.repeat_failed_task_key, d.taint, d.af_run_id,
+                        d.status, d.observed_at, d.run_done_event_sha256,
+                        d.tamper_verdict_sha256, d.receipt_json
+                 FROM workflow_af_delegations AS l
+                 JOIN af_delegations AS d
+                   ON d.delegation_id = l.delegation_id
+                 WHERE l.workflow_run_id = ?1
+                   AND d.status IN ('PENDING', 'SUBMITTED', 'RUNNING', 'NEEDS_YOU')
+                 ORDER BY l.created_at ASC, l.delegation_id ASC",
+            )?;
+            let rows = stmt
+                .query_map([workflow_run_id], map_af_delegation_row)?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+    }
+
     pub fn list_recoverable_workflow_af_delegations(
         &self,
     ) -> Result<Vec<AfDelegationRecord>, DbError> {

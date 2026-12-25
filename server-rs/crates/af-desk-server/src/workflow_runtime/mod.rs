@@ -8,8 +8,8 @@ pub mod webhook_wake;
 
 pub use executor::{
     ExecuteHandoffRequest, PendingModelHandoff, RealBotWorkflowStepRunner, WorkflowExecutor,
-    WorkflowExecutorError, approve_review_handoff_for_execution, list_pending_model_handoffs,
-    spawn_workflow_runtime,
+    WorkflowExecutorError, approve_review_handoff_for_execution, cancel_active_workflow_runs,
+    list_pending_model_handoffs, spawn_workflow_runtime,
 };
 pub use skills::{
     MAX_SKILL_BYTES_PER_SKILL, MAX_TOTAL_WORKFLOW_SKILLS_BYTES, PinnedSkillInjection,

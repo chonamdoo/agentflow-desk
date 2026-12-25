@@ -10186,11 +10186,11 @@ mod tests {
         assert!(matches!(err, DbError::Io(_)));
         let turns: i64 = db
             .with_conn(|conn| {
-                conn.query_row(
+                Ok(conn.query_row(
                     "SELECT COUNT(*) FROM turns WHERE session_id = ?1",
                     [&session.id],
                     |r| r.get(0),
-                )
+                )?)
             })
             .unwrap();
         assert_eq!(turns, 0);

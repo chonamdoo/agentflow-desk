@@ -2626,6 +2626,22 @@ impl DeskDb {
                      ON CONFLICT(project_id) DO UPDATE SET enabled = excluded.enabled, updated_at = excluded.updated_at",
                     params![pid, i64::from(enabled), now],
                 )?;
+                let _ = append_event_on_conn(
+                    tx,
+                    None,
+                    "schedule.updated",
+                    &json!({
+                        "action": "project_automation_settings_updated",
+                        "projectId": pid,
+                        "enabled": enabled,
+                        "paused": !enabled,
+                        "automationId": Value::Null,
+                        "botId": Value::Null,
+                        "routineId": Value::Null,
+                        "runId": Value::Null,
+                        "estop": Value::Null,
+                    }),
+                )?;
                 Ok(())
             })
         })?;

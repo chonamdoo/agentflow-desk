@@ -92,6 +92,7 @@ pub struct ActiveRoomRunHandle {
 }
 
 pub type ActiveBotTurnMap = HashMap<String, Vec<(u64, tokio::sync::oneshot::Sender<()>)>>;
+pub type WorkflowRunCancelMap = HashMap<String, Vec<(u64, tokio::sync::oneshot::Sender<()>)>>;
 
 #[derive(Default)]
 pub struct Batch3State {
@@ -167,6 +168,7 @@ pub struct Batch3State {
     pub session_switch_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     pub page_expiry_anchors: Mutex<HashMap<String, (i64, i64, std::time::Instant)>>,
     pub active_routine_run_ids: Mutex<std::collections::HashSet<String>>,
+    pub workflow_run_cancels: Arc<Mutex<WorkflowRunCancelMap>>,
     pub workflow_notify: Arc<tokio::sync::Notify>,
     pub limit_resume_notify: Arc<tokio::sync::Notify>,
     pub webhook_wake_notify: Arc<tokio::sync::Notify>,
