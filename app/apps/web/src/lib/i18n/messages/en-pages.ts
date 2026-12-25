@@ -471,6 +471,7 @@ export const enPages = {
   "channels.binding.error.subscription":
     "A bot that uses a subscription login cannot turn off “Only I can message the bot”.",
   "channels.binding.error.save": "Could not save the link.",
+  "channels.binding.error.delete": "Could not remove the link.",
   "search.dialogTitle": "Search all conversations",
   "search.dialogLabel": "Conversations · Tools · Commands · Files",
   "search.dialogPlaceholder": "Search conversations, tools, commands and files…",
