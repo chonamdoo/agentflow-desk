@@ -314,7 +314,7 @@ const AFFINITIES: &[SkillAffinity] = &[
         niche: true,
         skip_slug_segment_matching: true,
         query_primary: true,
-        keywords: &["solid-principles", "srp", "dip", "ocp", "lsp", "isp"],
+        keywords: &["solid-principles"],
     },
     SkillAffinity {
         id: "clean-architecture-core",
@@ -349,14 +349,14 @@ const AFFINITIES: &[SkillAffinity] = &[
     },
     SkillAffinity {
         id: "tdd",
-        stacks: &[WorkspaceStack::Rust],
+        stacks: &[],
         primary_for: &[],
         coding_core: false,
         review_core: false,
         review_boost: false,
         niche: true,
-        skip_slug_segment_matching: false,
-        query_primary: false,
+        skip_slug_segment_matching: true,
+        query_primary: true,
         keywords: &["tdd", "red-green-refactor", "test-first", "test-driven"],
     },
     SkillAffinity {
@@ -1918,77 +1918,149 @@ pub fn requests_behavior_qa(query: &str) -> bool {
         || compact.split(['.', '!', '?']).any(korean_qa_request)
 }
 
-fn requests_solid_principles(query: &str, lowered_tokens: &BTreeSet<String>) -> bool {
+fn is_skill_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')
+}
+
+fn contains_ascii_bounded(haystack: &str, needle: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    haystack.match_indices(needle).any(|(start, _)| {
+        let end = start + needle.len();
+        let left_ok = start == 0 || !is_skill_word_byte(bytes[start - 1]);
+        let right_ok = end == bytes.len() || !is_skill_word_byte(bytes[end]);
+        left_ok && right_ok
+    })
+}
+
+fn declines_named_skill(query_lower: &str, name: &str) -> bool {
+    let bytes = query_lower.as_bytes();
+    query_lower.match_indices(name).any(|(start, _)| {
+        let end = start + name.len();
+        let left_ok = start == 0 || !is_skill_word_byte(bytes[start - 1]);
+        let right_ok = end == bytes.len() || !is_skill_word_byte(bytes[end]);
+        if !left_ok || !right_ok {
+            return false;
+        }
+        let prefix = query_lower[..start]
+            .trim_end()
+            .trim_end_matches('`')
+            .trim_end();
+        let prefix = prefix.strip_suffix(" the").unwrap_or(prefix);
+        let mut words = prefix.split_whitespace().rev();
+        let verb = words.next();
+        let negative = matches!(
+            verb,
+            Some("without" | "except" | "skip" | "exclude" | "no" | "avoid")
+        ) || (matches!(verb, Some("use" | "using" | "apply" | "load"))
+            && matches!(
+                words.next(),
+                Some("not" | "don't" | "never" | "without" | "don’t")
+            ));
+        let tail = query_lower[end..].trim_start_matches('`').trim_start();
+        let tail = tail.strip_prefix("스킬").unwrap_or(tail).trim_start();
+        let tail = tail
+            .strip_prefix(['을', '를', '은', '는'])
+            .unwrap_or(tail)
+            .trim_start();
+        negative
+            || [
+                "없이",
+                "사용하지",
+                "쓰지",
+                "적용하지",
+                "불러오지",
+                "제외",
+                "말고",
+                "사용 안",
+                "적용 안",
+            ]
+            .iter()
+            .any(|x| tail.starts_with(x))
+    })
+}
+
+fn requests_tdd(query: &str) -> bool {
     let lowered = query.to_ascii_lowercase();
-    if [
-        "solid architecture",
-        "solid principle",
-        "solid review",
-        "solid design",
-        "solid 원칙",
-        "solid 설계",
-        "solid 아키텍처",
-        "solid 리뷰",
-    ]
-    .iter()
-    .any(|phrase| lowered.contains(phrase))
+    let declined = ["tdd", "red-green-refactor", "test-first", "test-driven"]
+        .iter()
+        .any(|name| declines_named_skill(&lowered, name))
+        || [
+            "테스트 주도 개발 없이",
+            "테스트 주도 없이",
+            "테스트 주도 쓰지",
+            "테스트 주도 제외",
+            "테스트 주도 말고",
+        ]
+        .iter()
+        .any(|phrase| lowered.contains(phrase));
+    if declined {
+        return false;
+    }
+    contains_ascii_bounded(&lowered, "tdd")
+        || contains_ascii_bounded(&lowered, "red-green-refactor")
+        || contains_ascii_bounded(&lowered, "test-first")
+        || contains_ascii_bounded(&lowered, "test-driven")
+        || lowered.contains("테스트 주도")
+}
+
+fn requests_solid_architecture_review(query: &str) -> bool {
+    let lowered = query.to_ascii_lowercase();
+    let declined = ["solid-architecture-review", "solid-principles", "solid"]
+        .iter()
+        .any(|name| declines_named_skill(&lowered, name))
+        || ["솔리드 원칙 없이", "솔리드 원칙 제외", "솔리드 원칙 말고"]
+            .iter()
+            .any(|phrase| lowered.contains(phrase));
+    if declined {
+        return false;
+    }
+    if contains_ascii_bounded(&lowered, "solid-architecture-review")
+        || contains_ascii_bounded(&lowered, "solid-principles")
+        || lowered.contains("솔리드 원칙")
     {
         return true;
     }
-    let has_exact_solid_acronym = query
-        .split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
-        .any(|word| word == "SOLID");
-    let has_solid_context = lowered_tokens.contains("review")
-        || lowered_tokens.contains("architecture")
-        || lowered_tokens.contains("principles")
-        || lowered_tokens.contains("srp")
-        || lowered_tokens.contains("ocp")
-        || lowered_tokens.contains("lsp")
-        || lowered_tokens.contains("isp")
-        || lowered_tokens.contains("dip")
-        || lowered.contains("원칙")
-        || lowered.contains("아키텍처")
-        || lowered.contains("설계")
-        || lowered.contains("리뷰")
-        || lowered.contains("검토");
-    has_exact_solid_acronym && has_solid_context
+    let has_exact_solid_acronym = contains_ascii_bounded(query, "SOLID");
+    let has_solid_context = [
+        "review",
+        "design",
+        "architecture",
+        "principles",
+        "principle",
+        "srp",
+        "ocp",
+        "lsp",
+        "isp",
+        "dip",
+    ]
+    .iter()
+    .any(|kw| contains_ascii_bounded(&lowered, kw))
+        || ["리뷰", "설계", "아키텍처", "원칙", "점검", "검토"]
+            .iter()
+            .any(|kw| lowered.contains(kw));
+    let has_explicit_principle_name = [
+        "single responsibility",
+        "open-closed",
+        "open/closed",
+        "liskov substitution",
+        "interface segregation",
+        "dependency inversion",
+    ]
+    .iter()
+    .any(|phrase| lowered.contains(phrase));
+    (has_exact_solid_acronym && has_solid_context) || has_explicit_principle_name
 }
 
-/// Extracts exact opt-in skill IDs and narrow explicit opt-in tokens mentioned in a turn prompt.
+/// Extracts explicit opt-in hints for skills removed from default auto-injection (`tdd`, `solid-architecture-review`).
 pub fn explicit_opt_in_skill_hints(query: &str) -> Vec<String> {
-    let mut ascii_words = BTreeSet::new();
-    for word in query.split(|c: char| !c.is_ascii_alphanumeric() && c != '-') {
-        let lower = word.to_ascii_lowercase();
-        if !lower.is_empty() {
-            ascii_words.insert(lower);
-        }
+    let mut hints = Vec::new();
+    if requests_tdd(query) {
+        hints.push("tdd".to_string());
     }
-    let lowered_full = query.to_ascii_lowercase();
-    let mut hints = BTreeSet::new();
-    for aff in AFFINITIES {
-        if aff.niche && (aff.id == "tdd" || aff.id.contains('-')) && ascii_words.contains(aff.id) {
-            hints.insert(aff.id.to_string());
-        }
+    if requests_solid_architecture_review(query) {
+        hints.push("solid-principles".to_string());
     }
-    for (needle, mapped) in [
-        ("red-green-refactor", "red-green-refactor"),
-        ("test-first", "test-first"),
-        ("test-driven", "test-driven"),
-        ("테스트 주도", "test-driven"),
-    ] {
-        if lowered_full.contains(needle) {
-            hints.insert(mapped.to_string());
-        }
-    }
-    for acronym in ["srp", "ocp", "lsp", "isp", "dip"] {
-        if ascii_words.contains(acronym) {
-            hints.insert(acronym.to_string());
-        }
-    }
-    if requests_solid_principles(query, &ascii_words) {
-        hints.insert("solid-principles".to_string());
-    }
-    hints.into_iter().collect()
+    hints
 }
 
 fn tokenize_query(query: &str) -> Vec<String> {
@@ -2018,10 +2090,6 @@ fn tokenize_query(query: &str) -> Vec<String> {
     for (needle, mapped) in [
         ("리뷰", "review"),
         ("보안", "security"),
-        ("red-green-refactor", "red-green-refactor"),
-        ("test-first", "test-first"),
-        ("test-driven", "test-driven"),
-        ("테스트 주도", "test-driven"),
         ("버그", "debug"),
         ("오류", "error"),
         ("에러", "error"),
@@ -2130,7 +2198,13 @@ fn tokenize_query(query: &str) -> Vec<String> {
             tokens.insert(mapped.to_string());
         }
     }
-    if requests_solid_principles(query, &tokens) {
+    tokens.remove("tdd");
+    tokens.remove("solid-principles");
+    tokens.remove("solid-architecture-review");
+    if requests_tdd(query) {
+        tokens.insert("tdd".to_string());
+    }
+    if requests_solid_architecture_review(query) {
         tokens.insert("solid-principles".to_string());
     }
     tokens.into_iter().collect()
@@ -2159,6 +2233,15 @@ fn score_candidate(
             )),
             AutoSkillTaskKind::General => None,
         };
+    }
+
+    if candidate.id == "tdd" && !query_tokens.iter().any(|t| t == "tdd") {
+        return None;
+    }
+    if candidate.id == "solid-architecture-review"
+        && !query_tokens.iter().any(|t| t == "solid-principles")
+    {
+        return None;
     }
 
     let affinity = find_affinity(candidate.id);
