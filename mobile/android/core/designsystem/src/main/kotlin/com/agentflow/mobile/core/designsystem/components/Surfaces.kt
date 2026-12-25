@@ -17,6 +17,8 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
@@ -82,8 +84,11 @@ import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.intl.LocaleList
+import androidx.compose.ui.text.style.LineBreak
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -428,26 +433,45 @@ fun NoticeBox(
     }
 }
 
+internal fun TextStyle.breakingAtWords(): TextStyle =
+    copy(lineBreak = LineBreak.Heading, localeList = LocaleList("ko-KR"))
+
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun KeyValueRow(label: String, value: String, modifier: Modifier = Modifier, labelWidth: Int = 92) {
+fun KeyValueRow(
+    label: String,
+    value: String,
+    modifier: Modifier = Modifier,
+    labelWidth: Int = 92,
+    wrapValue: Boolean = false,
+) {
     val tokens = AgentFlowTokens.colors
-    Row(
-        modifier = modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
-        verticalAlignment = Alignment.Top,
-    ) {
+    val labelText: @Composable () -> Unit = {
         Text(
             label,
             style = MaterialTheme.typography.bodyMedium,
             color = tokens.fg3,
             modifier = Modifier.widthIn(min = labelWidth.dp),
         )
-        Text(
-            value,
-            style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
-            color = tokens.fg,
-            modifier = Modifier.weight(1f),
-        )
+    }
+    val valueStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace)
+    if (wrapValue) {
+        FlowRow(
+            modifier = modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
+        ) {
+            labelText()
+            Text(value, style = valueStyle.breakingAtWords(), color = tokens.fg)
+        }
+    } else {
+        Row(
+            modifier = modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
+            verticalAlignment = Alignment.Top,
+        ) {
+            labelText()
+            Text(value, style = valueStyle, color = tokens.fg, modifier = Modifier.weight(1f))
+        }
     }
 }
 

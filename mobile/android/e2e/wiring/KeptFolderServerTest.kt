@@ -18,10 +18,12 @@ import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.network.di.NetworkModule
 import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
 import com.agentflow.mobile.core.network.interceptor.DynamicHostInterceptor
+import com.agentflow.mobile.data.repository.GitWorkRepository
 import com.agentflow.mobile.data.repository.WorkspaceRepository
 import com.agentflow.mobile.domain.repository.SessionExpiry
 import com.agentflow.mobile.prefs.DevicePrefs
 import com.agentflow.mobile.ui.screens.WorkspaceScreen
+import com.agentflow.mobile.viewmodel.GitWorkViewModel
 import com.agentflow.mobile.viewmodel.WorkspaceViewModel
 import java.io.File
 import kotlinx.coroutines.runBlocking
@@ -41,6 +43,14 @@ class KeptFolderServerTest : WiringServerCase() {
         val retrofit = NetworkModule.provideRetrofit(NetworkModule.provideOkHttpClient(DynamicHostInterceptor(registry)), json)
         val hosts = InMemoryHostRepository(listOf(device.host), token)
         return WorkspaceRepository(hosts, registry, NetworkModule.provideWorkspaceApi(retrofit), SessionExpiry(), { error("unused") })
+    }
+
+    private fun gitWork(device: Device, token: String, workspace: WorkspaceRepository): GitWorkViewModel {
+        val registry = ActiveHostRegistry().apply { update(device.host.baseUrl, token, device.host.id, device.host.pairedAtEpochMs) }
+        val retrofit = NetworkModule.provideRetrofit(NetworkModule.provideOkHttpClient(DynamicHostInterceptor(registry)), json)
+        val hosts = InMemoryHostRepository(listOf(device.host), token)
+        val git = GitWorkRepository(hosts, registry, NetworkModule.provideGitWorkApi(retrofit), SessionExpiry())
+        return GitWorkViewModel(workspace, git)
     }
 
     private fun addProject(): String {
@@ -82,14 +92,16 @@ class KeptFolderServerTest : WiringServerCase() {
         assertEquals("이 기기의 권한으로는 할 수 없습니다. 컴퓨터에서 권한을 확인해 주세요.", refused.exceptionOrNull()?.message)
         assertEquals(true, stillActive(external))
 
-        val workspace = WorkspaceViewModel(repository(owner, ownerToken), DevicePrefs(RuntimeEnvironment.getApplication()))
+        val workspaceRepository = repository(owner, ownerToken)
+        val workspace = WorkspaceViewModel(workspaceRepository, DevicePrefs(RuntimeEnvironment.getApplication()))
+        val gitWork = gitWork(owner, ownerToken, workspaceRepository)
         var snapshot by mutableStateOf(load())
         compose.setContent {
             AgentFlowTheme {
                 WorkspaceScreen(
                     host = owner.host, snapshot = snapshot, splitProjects = false,
                     selected = project, onSelectProject = {},
-                    online = true, scope = owner.host.scope, workspace = workspace,
+                    online = true, scope = owner.host.scope, workspace = workspace, gitWork = gitWork,
                     onRefresh = {}, onSearch = {}, onRequest = {}, onSession = { _, _ -> }, onEvidence = {},
                     onModels = { Result.success(emptyList()) }, onBack = {}, onOpenDrawer = {}, onAllWork = {},
                 )

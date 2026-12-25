@@ -99,6 +99,7 @@ data class WorkspaceChangeDto(val path: String, val status: String)
 @Serializable
 data class WorkspaceStatusDto(
     val branch: String? = null,
+    val baseBranch: String? = null,
     val ahead: Int,
     val behind: Int,
     val files: List<WorkspaceChangeDto>,

@@ -508,7 +508,7 @@ private fun DiffCountChip(label: String, tone: Color) {
 }
 
 @Composable
-private fun DiffLineRow(line: RunDiffLine?, width: Int? = null) {
+internal fun DiffLineRow(line: RunDiffLine?, width: Int? = null) {
     val tokens = AgentFlowTokens.colors
     val (bg, fg, marker) = when (line?.kind) {
         DiffLineKind.ADD -> Triple(tokens.diffAdd.copy(alpha = 0.14f), tokens.diffAdd, "+")

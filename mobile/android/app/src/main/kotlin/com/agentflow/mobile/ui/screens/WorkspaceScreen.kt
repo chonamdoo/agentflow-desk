@@ -60,6 +60,7 @@ import com.agentflow.mobile.navigation.ProjectStart
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.ui.components.NavigationGroupRow
 import com.agentflow.mobile.ui.components.ScreenList
+import com.agentflow.mobile.viewmodel.GitWorkViewModel
 import com.agentflow.mobile.viewmodel.WorkspaceViewModel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -86,6 +87,7 @@ internal fun WorkspaceScreen(
     online: Boolean,
     scope: String,
     workspace: WorkspaceViewModel,
+    gitWork: GitWorkViewModel,
     onRefresh: () -> Unit,
     onSearch: () -> Unit,
     onRequest: (String) -> Unit,
@@ -344,11 +346,9 @@ internal fun WorkspaceScreen(
                                 }
                             }
                             ProjectTab.RECORDS -> item {
-                                when {
-                                    !online -> Text("연결한 뒤 다시 확인하세요.")
-                                    MobileScope.fromWire(scope) != MobileScope.fromWire(host.scope) -> Text("연결 권한을 확인하세요.")
-                                    else -> SessionRecords(host, project, workspace)
-                                }
+                                val sameScope = MobileScope.fromWire(scope) == MobileScope.fromWire(host.scope)
+                                if (!online) Text("연결한 뒤 다시 확인하세요.") else if (!sameScope) Text("연결 권한을 확인하세요.")
+                                if (sameScope) SessionRecords(host, project, workspace, gitWork, writable, online)
                             }
                             ProjectTab.ARCHIVE -> item {
                                 key(revision) {

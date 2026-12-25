@@ -33,6 +33,7 @@ import com.agentflow.mobile.domain.repository.WorkspacePage
 import com.agentflow.mobile.prefs.DevicePrefs
 import com.agentflow.mobile.ui.screens.NotificationsScreen
 import com.agentflow.mobile.ui.screens.WorkspaceScreen
+import com.agentflow.mobile.viewmodel.GitWorkViewModel
 import com.agentflow.mobile.viewmodel.WorkspaceViewModel
 import org.junit.Rule
 import org.junit.Test
@@ -85,7 +86,9 @@ class UnknownInboxScreenTest {
     @Test
     fun theInboxProjectsAndConversationsStayOnScreenBesideUnknownRows() {
         val snapshot = snapshot()
-        val workspace = WorkspaceViewModel(IdleWorkspace(), DevicePrefs(RuntimeEnvironment.getApplication()))
+        val idleWorkspace = IdleWorkspace()
+        val workspace = WorkspaceViewModel(idleWorkspace, DevicePrefs(RuntimeEnvironment.getApplication()))
+        val gitWork = GitWorkViewModel(idleWorkspace, FakeGitWork())
         var inbox by mutableStateOf(true)
         var selected by mutableStateOf<String?>(null)
         compose.setContent {
@@ -107,7 +110,7 @@ class UnknownInboxScreenTest {
                     WorkspaceScreen(
                         host = host, snapshot = snapshot, splitProjects = false,
                         selected = selected, onSelectProject = { selected = it },
-                        online = true, scope = host.scope, workspace = workspace,
+                        online = true, scope = host.scope, workspace = workspace, gitWork = gitWork,
                         onRefresh = {}, onSearch = {}, onRequest = {}, onSession = { _, _ -> }, onEvidence = {},
                         onModels = { Result.success(emptyList()) }, onBack = {}, onOpenDrawer = {}, onAllWork = {},
                     )

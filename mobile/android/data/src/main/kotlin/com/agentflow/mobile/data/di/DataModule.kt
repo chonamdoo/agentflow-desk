@@ -31,6 +31,7 @@ import com.agentflow.mobile.data.repository.SharedPrefsNotificationReadStore
 import com.agentflow.mobile.data.repository.UsageRepositoryImpl
 import com.agentflow.mobile.data.repository.ReplyStyleRepositoryImpl
 import com.agentflow.mobile.data.repository.ReviewConfigRepositoryImpl
+import com.agentflow.mobile.data.repository.GitWorkRepository
 import com.agentflow.mobile.data.repository.WorkspaceRepository
 import com.agentflow.mobile.domain.repository.ReplyStyleRepository
 import com.agentflow.mobile.domain.repository.ReviewConfigRepository
@@ -68,6 +69,7 @@ import com.agentflow.mobile.domain.repository.BotStreamRepository
 import com.agentflow.mobile.domain.repository.DeskRealtimeRepository
 import com.agentflow.mobile.domain.repository.DeskSnapshotRepository
 import com.agentflow.mobile.domain.repository.EstopRepository
+import com.agentflow.mobile.domain.repository.GitWork
 import com.agentflow.mobile.domain.repository.HostConnectionRepository
 import com.agentflow.mobile.domain.repository.HostModeRepository
 import com.agentflow.mobile.domain.repository.PersonalAssistRepository
@@ -143,6 +145,10 @@ abstract class DataModule {
     @Binds
     @Singleton
     abstract fun bindWorkspace(impl: WorkspaceRepository): Workspace
+
+    @Binds
+    @Singleton
+    abstract fun bindGitWork(impl: GitWorkRepository): GitWork
 
     @Binds
     @Singleton
