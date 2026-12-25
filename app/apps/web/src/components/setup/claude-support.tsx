@@ -74,7 +74,7 @@ export function ClaudeSupportRow() {
     <div className="wrow sub" data-check="claude-sdk">
       <span className="mk shrink-0 transition-all duration-300" data-r={markState}>
         {state === "ready" ? (
-          <Check className="size-3.5" strokeWidth={2.75} aria-hidden="true" />
+          <Check className="size-4" strokeWidth={2.75} aria-hidden="true" />
         ) : state === "failed" ? (
           <X className="size-3.5" strokeWidth={2.75} aria-hidden="true" />
         ) : state === "installing" || !data ? (

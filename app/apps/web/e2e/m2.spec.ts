@@ -48,7 +48,7 @@ test("orchestrator and PM chats reply, with the status digest folded away", asyn
   const project = await projectId(page);
 
   await test.step("the first message starts the orchestrator and gets a reply", async () => {
-    await page.goto(`${env("CODEDEN_E2E_URL")}/`);
+    await page.goto(`${env("CODEDEN_E2E_URL")}/home`);
     await expect(page.getByText("How can I help?")).toBeVisible();
     const composer = page.getByLabel("Message", { exact: true });
     await composer.fill("What's going on across my projects?");

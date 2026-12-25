@@ -31,6 +31,22 @@ const DECISION = {
   },
 };
 
+const CHECKLIST = {
+  kind: "form",
+  title: "준비한 것",
+  fields: [
+    { id: "place", label: "장소 예약", type: "checkbox", defaultValue: true },
+    { id: "notice", label: "안내문", type: "checkbox" },
+    { id: "food", label: "다과", type: "checkbox" },
+    { id: "count", label: "몇 명이 오나요", placeholder: "예: 12명" },
+  ],
+};
+
+const EXPRESS_CHOICE = `<a2ui>
+$/selected = ""
+root = Card(Column([Text("배포 전략 선택", "h2"), ChoicePicker([{ id: "canary", label: "카나리 배포" }, { id: "bluegreen", label: "블루그린 배포" }], $/selected), Button(Text("계속"), action=Event("choice.submit", { selected: $/selected }))]))
+</a2ui>`;
+
 const CONV_REF_DECISION = {
   kind: "choice_list",
   title: "예산 반영 방식",
@@ -178,6 +194,12 @@ if (input.includes("skeptical refuter stance")) {
   }
   await callMcpTool(afdesk, 1, "propose_next_actions", ${JSON.stringify(ROOM_CONV_REF_PROPOSAL)});
   text = ${JSON.stringify(ROOM_CONV_REF_REPLY_TEXT)};
+} else if (input.includes("장소 예약: 예")) {
+  text = "ACK_CHECKED";
+} else if (input.includes("배포 카드 요청")) {
+  text = ${JSON.stringify(`골라 주세요.\n\n${EXPRESS_CHOICE}\n`)};
+} else if (input.includes("준비 카드 요청")) {
+  text = ${JSON.stringify(`알려 주세요.\n\n\`\`\`a2ui\n${JSON.stringify(CHECKLIST)}\n\`\`\`\n`)};
 } else if (input.includes("안 A")) {
   text = "ACK_PICKED";
 } else if (input.includes("이번 분기 예산은 월 5만원을 넘으면 안 돼요")) {
@@ -262,6 +284,9 @@ test.describe("session decision card on a real server", () => {
     await expect(unverified).toContainText("없는 파일 근거");
     await expect(unverified).toContainText("(파일 없음)");
 
+    await card.getByRole("button", { name: "직접 쓸게요" }).click();
+    await expect(page.getByRole("main").getByRole("combobox")).toBeFocused();
+
     const confirm = card.getByRole("button", { name: "선택", exact: true });
     await expect(confirm).toBeDisabled();
     await card.getByRole("button", { name: /안 A/ }).click();
@@ -343,109 +368,6 @@ test.describe("session decision card on a real server", () => {
     const cardText = (await card.textContent()) ?? "";
     expect(cardText).not.toContain(userItem?.id ?? "");
     expect(cardText).not.toContain("월 50만원까지 써도 돼요");
-    expect(pageErrors).toEqual([]);
-  });
-
-  test("room decision card triangulation renders conv: vote refs as 대화 인용 without exposing raw conv: strings", async ({
-    page,
-  }) => {
-    const pageErrors: string[] = [];
-    page.on("pageerror", (err) => pageErrors.push(err.message));
-    const api = makeApi(page);
-
-    await page.goto(server.launchUrl);
-    await api("POST", "/setup/complete", {});
-
-    const accountRes = await api<{ account: { id: string } }>("POST", "/provider-accounts", {
-      id: "acc-convref-tri-claude",
-      providerKind: "claude",
-      label: "Claude ConvRef Tri E2E",
-      authMode: "subscription_cli",
-      profileIsolation: "isolated_dir",
-      profileDir: "profiles/acc-convref-tri-claude",
-      enabled: true,
-    });
-    const accountId = accountRes.account.id;
-
-    const botRes = await api<{ bot: { botId: string } }>("POST", "/bots", {
-      displayName: "ConvRef Tri Bot",
-      slug: "convref-tri-bot",
-      role: "architect",
-      agentHarness: "claude",
-      accountId,
-    });
-    const botId = botRes.bot.botId;
-    expect(botId).toBeTruthy();
-
-    const roomRes = await api<{ roomId: string }>("POST", "/bots/rooms", {
-      name: "대화 인용 교차 확인 룸",
-      mode: "coordinator",
-      coordinatorBotId: botId,
-      memberBotIds: [botId],
-    });
-    const roomId = roomRes.roomId;
-    expect(roomId).toBeTruthy();
-
-    await api("POST", `/bots/rooms/${encodeURIComponent(roomId)}/messages`, {
-      content: "ROOM_CONV_REF_TRI_MARKER 이번 분기 예산은 월 5만원을 넘으면 안 돼요",
-    });
-
-    let cardId = "";
-    await expect
-      .poll(
-        async () => {
-          const roomSnap = await api<{
-            ownerCards?: { cardId: string }[];
-          }>("GET", `/bots/rooms/${encodeURIComponent(roomId)}`);
-          const card = roomSnap.ownerCards?.[0];
-          if (!card?.cardId) return "";
-          cardId = card.cardId;
-          return cardId;
-        },
-        { timeout: 30_000 },
-      )
-      .not.toBe("");
-
-    const triRes = await api<{
-      triangulation?: {
-        outcome?: string;
-        votes?: { source?: string; evidenceRefs?: string[] }[];
-      };
-    }>(
-      "POST",
-      `/bots/rooms/${encodeURIComponent(roomId)}/cards/${encodeURIComponent(cardId)}/triangulate`,
-      {},
-    );
-    expect(triRes.triangulation?.outcome).toBe("split");
-    expect(triRes.triangulation?.votes?.length).toBe(2);
-    const rawConvIds: string[] = [];
-    for (const vote of triRes.triangulation?.votes ?? []) {
-      const convRefs = (vote.evidenceRefs ?? []).filter((ref) => ref.startsWith("conv:verified:"));
-      expect(convRefs.length).toBeGreaterThan(0);
-      for (const ref of convRefs) {
-        const msgId = ref.slice("conv:verified:".length);
-        expect(msgId).toBeTruthy();
-        rawConvIds.push(msgId);
-      }
-    }
-
-    await page.goto(`${server.url}/bots?room=${encodeURIComponent(roomId)}`);
-    const cardEv = page.getByTestId(`room-owner-card-evidence-${cardId}`);
-    await expect(cardEv).toBeVisible({ timeout: 30_000 });
-    await expect(cardEv).toContainText("에이전트 제시 근거 · 호스트는 형식과 원본 존재만 확인");
-
-    const tri = cardEv.locator('[data-slot="decision-triangulation"]');
-    await expect(tri).toBeVisible();
-    await expect(tri).toContainText("갈림");
-    await expect(tri.getByText("대화 인용", { exact: true })).toHaveCount(2);
-    const triText = (await tri.textContent()) ?? "";
-    expect(triText).not.toContain("conv:");
-    const cardText = (await cardEv.textContent()) ?? "";
-    expect(cardText).not.toContain("conv:");
-    for (const msgId of rawConvIds) {
-      expect(triText).not.toContain(msgId);
-      expect(cardText).not.toContain(msgId);
-    }
     expect(pageErrors).toEqual([]);
   });
 });

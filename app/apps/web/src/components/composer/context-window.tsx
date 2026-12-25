@@ -1,7 +1,13 @@
-import type { Session, SessionCompactionPolicy, UpdateSessionRequest } from "@codeden/contracts";
+import type {
+  Session,
+  SessionCompactionPolicy,
+  SessionIdleCompaction,
+  UpdateSessionRequest,
+} from "@codeden/contracts";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { Link } from "@tanstack/react-router";
 import { FoldVertical } from "lucide-react";
-import { useId, useState } from "react";
+import { type ReactNode, useId, useState } from "react";
 import { toast } from "sonner";
 import { Button, Input } from "@/components/ui/design-system";
 import {
@@ -20,7 +26,7 @@ import {
   useLiveSessionUsage,
 } from "@/components/usage/session-cost";
 import { useClient } from "@/lib/api";
-import { useCompactSession } from "@/lib/compact-session";
+import { COMPACTION_SETTINGS_ANCHOR, useCompactSession } from "@/lib/compact-session";
 import { compact } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
 import { useTranscriptsStore } from "@/stores/transcripts";
@@ -53,7 +59,7 @@ function CompactNow({ session }: { session: Session }) {
               ? "압축 요청 중…"
               : "Requesting…"
             : isKo
-              ? "문맥 압축"
+              ? "지금 압축"
               : "Compact now"}
         </Button>
       </DialogTrigger>
@@ -348,6 +354,7 @@ export function ComposerContextToolsButton({
   disabled,
   overflow,
   recording = false,
+  items,
   "data-testid": testId,
 }: {
   source: ContextSource;
@@ -355,6 +362,7 @@ export function ComposerContextToolsButton({
   disabled?: boolean;
   overflow?: ComposerToolsOverflow;
   recording?: boolean;
+  items?: ReactNode;
   "data-testid"?: string;
 }) {
   const { lang } = useI18n();
@@ -369,6 +377,7 @@ export function ComposerContextToolsButton({
       disabled={disabled}
       onAttach={onAttach}
       overflow={overflow}
+      items={items}
       context={
         hasContext
           ? {
@@ -394,6 +403,16 @@ export function ComposerContextToolsButton({
 export function ContextWindow({ session }: { session: Session }) {
   const usage = useContextReading({ session });
   return <ContextPanel usage={usage} />;
+}
+
+function idleCompactionText(idle: SessionIdleCompaction, isKo: boolean): string {
+  const base = isKo
+    ? `쉬는 대화 미리 압축 · ${idle.minUsedPercent}% 이상 · ${idle.idleCompactCount}회`
+    : `Compact idle conversations early · from ${idle.minUsedPercent}% · ${idle.idleCompactCount} times`;
+  if (idle.wouldTrigger !== true) return base;
+  return isKo
+    ? `${base} · 다음 메시지를 보낼 때 먼저 압축`
+    : `${base} · compacts before your next message`;
 }
 
 function ContextPanel({ usage }: { usage: ReturnType<typeof useContextReading> }) {
@@ -475,6 +494,17 @@ function ContextPanel({ usage }: { usage: ReturnType<typeof useContextReading> }
           <SessionTotalTokensText sessionId={sessionId} conversationId={conversationId} />
         </div>
       )}
+      {session && (
+        <Link
+          to="/settings/$section"
+          params={{ section: "general" }}
+          hash={COMPACTION_SETTINGS_ANCHOR}
+          data-testid="open-compaction-settings"
+          className="inline-flex text-2xs text-primary hover:underline"
+        >
+          {isKo ? "압축 설정 열기" : "Open compaction settings"}
+        </Link>
+      )}
       {compaction && (session || compaction.owner === "desk") && (
         <div className="space-y-(--s1u) pt-(--s0_5u)">
           {thresholdPercent !== null ? (
@@ -515,6 +545,14 @@ function ContextPanel({ usage }: { usage: ReturnType<typeof useContextReading> }
           >
             {compactionCountsText(compaction, isKo)}
           </div>
+          {compaction.idle && (
+            <div
+              data-testid="context-compaction-idle"
+              className="text-3xs text-muted-foreground/80 tabular-nums"
+            >
+              {idleCompactionText(compaction.idle, isKo)}
+            </div>
+          )}
           {session && !session.archivedAt && (
             <SessionCompactionControls key={session.id} session={session} compaction={compaction} />
           )}

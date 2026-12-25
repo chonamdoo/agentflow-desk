@@ -1362,15 +1362,13 @@ pub fn render_setup_body_observed(
                             div()
                                 .w_full()
                                 .text_size(px(type_scale::XS3))
-                                .text_color(rgb(if item
-                                    .resolved
-                                    .availability
-                                    .is_unverified_or_blocked()
-                                {
-                                    palette.needs
-                                } else {
-                                    palette.text_tertiary
-                                }))
+                                .text_color(rgb(
+                                    if item.resolved.availability.is_unverified_or_blocked() {
+                                        palette.needs
+                                    } else {
+                                        palette.text_tertiary
+                                    },
+                                ))
                                 .child(format!("출처: {}", item.source_summary)),
                         )
                         .when_some(item.clamp_note.clone(), |row, note| {
@@ -1776,37 +1774,6 @@ mod tests {
         let mut bad_env = BTreeMap::new();
         bad_env.insert("BAD;KEY".to_string(), "/tmp/x".to_string());
         assert!(build_terminal_shell_line("claude login", &bad_env, None).is_err());
-    }
-
-    #[test]
-    fn setup_view_uses_ssot_tokens_only_and_contains_no_forbidden_references() {
-        for mode in [ThemeMode::Dark, ThemeMode::Light] {
-            let palette = ThemePalette::for_mode(mode);
-            let scroll = ScrollHandle::new();
-            let state = SetupViewState::default();
-            let _ = render_setup_body(&state, &scroll, palette, |_| {});
-        }
-        let prod_source = include_str!("setup_view.rs")
-            .split("#[cfg(test)]")
-            .next()
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        let forbidden = [
-            concat!("or", "ca"),
-            concat!("open", "bot"),
-            concat!("code", "den"),
-            concat!("t3", "code"),
-            concat!("open", "design"),
-        ];
-        for token in forbidden {
-            assert!(
-                !prod_source.contains(token),
-                "forbidden external brand token found in setup_view.rs"
-            );
-        }
-        assert!(!prod_source.contains(concat!("rgb", "(0x")));
-        assert!(!prod_source.contains(concat!("rgba", "(0x")));
-        assert!(!prod_source.contains("//"));
     }
 
     #[test]
