@@ -12,6 +12,12 @@ import {
 
 const serverUrl = process.env.CODEDEN_SERVER_URL ?? "http://127.0.0.1:4318";
 const devHome = process.env.CODEDEN_HOME ?? resolve(import.meta.dirname, "../../.codeden-dev");
+const rawDevPort = process.env.VITE_PORT?.trim() ?? "";
+const parsedDevPort = /^\d+$/.test(rawDevPort) ? Number(rawDevPort) : Number.NaN;
+const devPort =
+  Number.isInteger(parsedDevPort) && parsedDevPort >= 1 && parsedDevPort <= 65535
+    ? parsedDevPort
+    : 5173;
 
 /** Dev token written by the dev server; read per request so a fresh install just works. */
 function devToken(): string {
@@ -81,7 +87,7 @@ export default defineConfig({
         resolve(import.meta.dirname, "../../../design/ui/agentflow/assets/profiles"),
       ],
     },
-    port: 5173,
+    port: devPort,
     strictPort: true,
     proxy: {
       "/api": { target: serverUrl, changeOrigin: true, configure: withToken },

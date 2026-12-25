@@ -561,7 +561,7 @@ impl DeskDb {
             });
         }
 
-        self.with_conn(|conn| {
+        self.with_search_conn(|conn| {
             let has_purge_table: bool = conn.query_row(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'history_purge')",
                 [],

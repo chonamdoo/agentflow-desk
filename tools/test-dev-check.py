@@ -50,6 +50,30 @@ class BuildChecks(unittest.TestCase):
         memory = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
         self.assertEqual(API["LANE_SLOTS"]["rust"], API["rust_slots"](os.cpu_count(), memory))
 
+    def test_adaptive_cargo_build_jobs_caps_parallel_and_preserves_override(self):
+        for parallel, cpus, slots, expected in [
+            (False, 18, 4, "6"),
+            (True, 18, 4, "4"),
+            (True, 32, 4, "6"),
+            (True, 32, 8, "4"),
+            (True, 12, 3, "4"),
+            (True, 4, 2, "2"),
+            (True, 2, 2, "2"),
+            (True, 1, 2, "2"),
+        ]:
+            with self.subTest(parallel=parallel, cpus=cpus, slots=slots):
+                self.assertEqual(API["cargo_build_jobs"](parallel, cpus=cpus, slots=slots), expected)
+        child = "import os, sys; sys.exit(0 if os.environ.get('CARGO_BUILD_JOBS') == sys.argv[1] else 9)"
+        tasks = {"trial": ("rust", None, [sys.executable, "-c", child])}
+        with patch.dict(API, TASKS=tasks, pressure=lambda: 1), patch.dict(API["LANE_SLOTS"], rust=4), \
+                patch.object(API["os"], "cpu_count", return_value=18), contextlib.redirect_stderr(io.StringIO()):
+            with patch.dict(os.environ):
+                os.environ.pop("CARGO_BUILD_JOBS", None)
+                self.assertEqual(RUN("trial", ["4"], 0, True, self.folder), 0)
+                self.assertEqual(RUN("trial", ["6"], 0, False, self.folder), 0)
+            with patch.dict(os.environ, CARGO_BUILD_JOBS="3"):
+                self.assertEqual(RUN("trial", ["3"], 0, True, self.folder), 0)
+
     def test_every_rust_slot_admits_one_run_and_blocks_serial_runs(self):
         with patch.dict(API, pressure=lambda: 1), patch.dict(API["LANE_SLOTS"], rust=4), contextlib.ExitStack() as held:
             for _ in range(4):
@@ -185,11 +209,48 @@ class BuildChecks(unittest.TestCase):
                     self.assertEqual(API["main"](), (task, args, 1800, False, False))
 
     def test_full_server_suite_cannot_enter_parallel_lane(self):
-        for args in [[], ["--workspace", "--lib"], ["--all", "--test", "a"], ["--all-targets", "--lib"], ["--", "--test"]]:
-            with patch.object(sys, "argv", ["dev-check", "--parallel", "server", *args]):
+        for task, args in [
+            ("server", []),
+            ("server", ["--workspace", "--lib"]),
+            ("server", ["--all", "--test", "a"]),
+            ("server", ["--all-targets", "--lib"]),
+            ("server", ["--lib", "--tests"]),
+            ("server", ["--lib", "--bins"]),
+            ("server", ["--lib", "--examples"]),
+            ("server", ["--lib", "--benches"]),
+            ("server", ["--test", "*"]),
+            ("server", ["--test=foo?"]),
+            ("server", ["--test", "a[0]"]),
+            ("server", ["--", "--test"]),
+            ("server-check", []),
+            ("server-check", ["--workspace"]),
+            ("server-check", ["-p", "*"]),
+            ("server-check", ["--package=af-*"]),
+            ("build", []),
+            ("android", ["connectedDebugAndroidTest"]),
+            ("android", [":app:cAT"]),
+            ("android", ["deviceCheck"]),
+            ("android", ["allDevicesCheck"]),
+            ("android", ["installDebug"]),
+            ("android", ["uninstallDebug"]),
+        ]:
+            with self.subTest(task=task, args=args), \
+                    patch.object(sys, "argv", ["dev-check", "--parallel", task, *args]):
                 with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
                     API["main"]()
                 self.assertEqual(error.exception.code, 2)
+
+    def test_parallel_rust_runs_serialize_same_target_dir_and_parallelize_distinct_target_dirs(self):
+        shared = self.folder / "target-shared"
+        other = self.folder / "target-other"
+        with patch.dict(API, pressure=lambda: 1), patch.dict(API["LANE_SLOTS"], rust=4):
+            shared_scope = API["rust_target_scope"]("server", {"CARGO_TARGET_DIR": str(shared)})
+            other_scope = API["rust_target_scope"]("server", {"CARGO_TARGET_DIR": str(other)})
+            with contextlib.ExitStack() as held:
+                self.assertEqual(API["admit"](held, self.folder, "rust", True, 0, scope=shared_scope), (1, True))
+                with contextlib.ExitStack() as dup, self.assertRaisesRegex(TimeoutError, "^rust-target$"):
+                    API["admit"](dup, self.folder, "rust", True, 0, scope=shared_scope)
+                self.assertEqual(API["admit"](held, self.folder, "rust", True, 0, scope=other_scope), (1, True))
 
     def test_parallel_named_test_argument(self):
         args = ["--test=room_summary_e2e", "--", "--nocapture"]
@@ -542,30 +603,41 @@ class ChangeSelection(unittest.TestCase):
                 self.assertFalse(full_plan["skipped_full_server"])
 
     def test_changed_client_only_enables_parallel_and_mixed_keeps_serial(self):
-        for files, expected in [
-            (["app/apps/web/src/main.tsx"], True),
-            (["mobile/android/x.kt"], True),
-            (["mobile/ios/Foo.swift"], True),
-            (["app/apps/web/src/main.tsx", "server-rs/crates/af-protocol/src/lib.rs"], False),
-            (["experiments/desk-gpui/src/main.rs"], False),
+        for files, server_steps, expected in [
+            (["app/apps/web/src/main.tsx"], [], [("web", True), ("web-shared", True)]),
+            (["mobile/android/x.kt"], [], [("android", True)]),
+            (["mobile/ios/Foo.swift"], [], [("ios", True)]),
+            (["app/apps/web/src/main.tsx", "server-rs/crates/af-protocol/src/lib.rs"],
+             [("server-check", ["-p", "af-protocol"])],
+             [("web", True), ("web-shared", True), ("server-check", True)]),
+            (["app/apps/web/src/main.tsx", "server-rs/Cargo.toml"],
+             [("server-check", ["--workspace"])],
+             [("web", True), ("web-shared", True), ("server-check", False)]),
+            (["app/apps/web/src/main.tsx", "server-rs/crates/af-protocol/src/lib.rs"],
+             [("server", ["-p", "af-protocol", "--lib", "--", "a::"]),
+              ("server", ["-p", "af-desk-server", "--test", "all", "--", "b::"]),
+              ("server", [])],
+             [("web", True), ("web-shared", True), ("server", True), ("server", False), ("server", False)]),
+            (["experiments/desk-gpui/src/main.rs"], [], [("gpui", False)]),
         ]:
             calls = []
 
-            def fake(task, args, wait, parallel, force, spent):
+            def fake(task, args, wait, parallel, force, spent, require_passed=False):
                 calls.append((task, parallel))
                 return 0
 
-            with self.subTest(files=files), patch.object(sys, "argv", ["dev-check", "changed"]), \
+            with self.subTest(files=files, server_steps=server_steps), \
+                    patch.object(sys, "argv", ["dev-check", "changed"]), \
                     patch.dict(API, run=fake, changed_files=lambda base, f=files: f), \
-                    patch.dict(API, select_server_steps=lambda f: (
-                        {"steps": [("server-check", ["-p", "af-protocol"])], "check_only": True,
-                         "unmatched": [], "full_reasons": []}
-                        if any(p.startswith("server-rs/") for p in f)
-                        else {"steps": [], "check_only": False, "unmatched": [], "full_reasons": []}
-                    )), contextlib.redirect_stderr(io.StringIO()):
+                    patch.dict(API, select_server_steps=lambda f, s=server_steps: {
+                        "steps": s, "check_only": False, "unmatched": [], "full_reasons": []
+                    }), contextlib.redirect_stderr(io.StringIO()):
                 self.assertEqual(API["main"](), 0)
-            self.assertTrue(calls)
-            self.assertEqual([parallel for _, parallel in calls], [expected] * len(calls))
+            self.assertEqual(calls, expected)
+        self.assertFalse(API["parallel_eligible"]("android", ["connectedDebugAndroidTest"]))
+        self.assertTrue(API["parallel_eligible"]("android", ["testDebugUnitTest", "--tests", "*InstallTest"]))
+        self.assertTrue(API["parallel_eligible"]("android", API["CHANGED_ARGS"]["android"]))
+        self.assertFalse(API["parallel_eligible"]("build", []))
 
     def test_changed_marks_unclassified_files_and_rejects_empty_non_doc_runs(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -1015,12 +1087,47 @@ class SameContentRuns(unittest.TestCase):
     def test_whole_environment_is_keyed_except_volatile_names(self):
         self.check()
         for name in ("PWD", "OLDPWD", "SHLVL", "_", "TERM_SESSION_ID", "SSH_TTY", "TMUX_PANE", "COLUMNS", "LINES",
-                     "WINDOWID", "CARGO_INCREMENTAL"):
+                     "WINDOWID", "CARGO_INCREMENTAL", "CARGO_BUILD_JOBS", "CARGO_TARGET_DIR",
+                     "CLAUDE_CODE_SESSION_ID", "CLAUDE_PID", "CLAUDE_CODE_MESSAGING_SOCKET",
+                     "CODEX_THREAD_ID", "T3_ACP_MCP_ENDPOINT", "T3CODE_THREAD_ID",
+                     "ANTIGRAVITY_CONVERSATION_ID", "ANTIGRAVITY_SESSION_ID",
+                     "OTEL_EXPORTER_OTLP_ENDPOINT", "VSCODE_PID", "ITERM_SESSION_ID", "XPC_SERVICE_NAME"):
             with self.subTest(volatile=name), patch.dict(os.environ, {name: "changed"}):
                 self.assertTrue(self.check()[1]["cached"])
-        for name in ("SOME_UNKNOWN_SETTING", "XDG_STATE_HOME", "TMPDIR", "CI", "CODEX_HOME"):
+        for name in ("SOME_UNKNOWN_SETTING", "XDG_STATE_HOME", "TMPDIR", "CI", "CODEX_HOME",
+                     "CLAUDE_CONFIG_DIR", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_OAUTH_TOKEN",
+                     "CLAUDE_CODE_DISABLE_AUTO_MEMORY", "CODEX_API_KEY", "CLAUDE_BIN", "CODEX_BIN",
+                     "RUSTFLAGS", "CARGO_FEATURES", "AF_TEST_FLAG", "NODE_ENV"):
             with self.subTest(keyed=name), patch.dict(os.environ, {name: "changed"}):
                 self.assertFalse(self.check()[1]["cached"])
+
+    def test_direct_git_resolution_caches_and_respects_path_override(self):
+        real_git = self.folder / "real-git"
+        real_git.write_text("#!/bin/sh\nexit 0\n")
+        real_git.chmod(0o755)
+        fake_xcrun = subprocess.CompletedProcess([API["XCRUN_BIN"], "-f", "git"], 0, stdout=f"{real_git}\n")
+        with patch.dict(API, _DIRECT_GIT=API["_DIRECT_GIT_UNSET"]), \
+                patch.object(API["sys"], "platform", "darwin"), \
+                patch.object(API["shutil"], "which", return_value="/usr/bin/git"), \
+                patch.object(API["os"], "access", return_value=True), \
+                patch.object(API["subprocess"], "run", return_value=fake_xcrun) as run_mock:
+            self.assertEqual(API["resolve_git"](), str(real_git))
+            self.assertEqual(API["resolve_git"](), str(real_git))
+            self.assertEqual(run_mock.call_count, 1)
+        stub_git = self.folder / "stub-git"
+        stub_git.write_text("#!/bin/sh\nexit 0\n")
+        stub_git.chmod(0o755)
+        with patch.dict(API, _DIRECT_GIT=str(real_git)), \
+                patch.object(API["sys"], "platform", "darwin"), \
+                patch.object(API["shutil"], "which", return_value=str(stub_git)), \
+                patch.object(API["subprocess"], "run") as run_mock:
+            self.assertEqual(API["resolve_git"](), "git")
+            run_mock.assert_not_called()
+        with patch.dict(API, _DIRECT_GIT=API["_DIRECT_GIT_UNSET"]), \
+                patch.object(API["sys"], "platform", "darwin"), \
+                patch.object(API["shutil"], "which", return_value="/usr/bin/git"), \
+                patch.object(API["os"], "access", return_value=False):
+            self.assertEqual(API["resolve_git"](), "git")
 
     def test_binaries_named_by_environment_are_keyed_by_size_and_time(self):
         binary = self.folder / "server-bin"
