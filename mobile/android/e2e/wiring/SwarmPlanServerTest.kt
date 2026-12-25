@@ -94,8 +94,8 @@ private val AF = """
       state-root) exit 1 ;;
       start)
         printf '%s\n' "${'$'}*" >> "${'$'}root/af-start.log"
-        n=${'$'}(/usr/bin/grep -c . "${'$'}root/af-start.log")
-        printf '{"run":"af-run-plan-%s","branch":"af/plan-%s","worktree":"%s/wt-%s"}\n' "${'$'}n" "${'$'}n" "${'$'}root" "${'$'}n" ;;
+        /usr/bin/git -C "${'$'}root/work/alpha" worktree add -q -b "af/plan-${'$'}${'$'}" "${'$'}root/wt-${'$'}${'$'}" >&2 || exit 1
+        printf '{"run":"af-run-plan-%s","branch":"af/plan-%s","worktree":"%s/wt-%s"}\n' "${'$'}${'$'}" "${'$'}${'$'}" "${'$'}root" "${'$'}${'$'}" ;;
       status)
         case "${'$'}*" in
           *--all*) /bin/cat "${'$'}root/board.json" ;;
