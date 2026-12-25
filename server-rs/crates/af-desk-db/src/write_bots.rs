@@ -2928,6 +2928,16 @@ fn approve_bot_retry_on_tx(
     Ok(approved)
 }
 
+type ExistingMemoryNoteRow = (
+    i64,
+    String,
+    Option<String>,
+    Option<String>,
+    i64,
+    i64,
+    Option<i64>,
+);
+
 impl DeskDb {
     /// Returns the current emergency-stop flag and its last update timestamp.
     pub fn get_estop(&self) -> Result<(bool, i64), DbError> {
@@ -8328,15 +8338,7 @@ impl DeskDb {
                         ),
                     });
                 }
-                let existing: Option<(
-                    i64,
-                    String,
-                    Option<String>,
-                    Option<String>,
-                    i64,
-                    i64,
-                    Option<i64>,
-                )> = tx
+                let existing: Option<ExistingMemoryNoteRow> = tx
                     .query_row(
                         "SELECT rev, status, source_ref, scope_ref, pinned, priority, expires_at \
                          FROM p4_bot_memory_notes WHERE bot_id = ?1 AND note_id = ?2 LIMIT 1",
