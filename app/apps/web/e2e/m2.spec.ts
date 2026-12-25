@@ -62,7 +62,7 @@ async function projectId(page: Page, server: E2eServer): Promise<string> {
   return created.project.id;
 }
 
-test("orchestrator and PM chats reply, with the status digest folded away", async ({ page }) => {
+async function setupM2Server(page: Page): Promise<{ server: E2eServer; project: string }> {
   const server = await startE2eServer({ pinPath: true, env: echoProvider });
   try {
     await page.goto(server.launchUrl);
@@ -76,7 +76,16 @@ test("orchestrator and PM chats reply, with the status digest folded away", asyn
       },
     });
     const project = await projectId(page, server);
+    return { server, project };
+  } catch (error) {
+    await server.stop();
+    throw error;
+  }
+}
 
+test("orchestrator and PM chats reply", async ({ page }) => {
+  const { server, project } = await setupM2Server(page);
+  try {
     await test.step("the first message starts the orchestrator and gets a reply", async () => {
       await page.goto(`${server.url}/home`);
       await expect(page.getByText("How can I help?")).toBeVisible();
@@ -86,6 +95,47 @@ test("orchestrator and PM chats reply, with the status digest folded away", asyn
       await expect(page.getByText(/^Echo: /).first()).toBeVisible({ timeout: 30_000 });
       await expect(page.getByTestId("read-only-badge")).toHaveCount(0);
     });
+
+    await test.step("follow-ups from the session composer keep their text", async () => {
+      const approve = page.getByRole("button", { name: "Approve", exact: true });
+      await expect(async () => {
+        if (await approve.isVisible()) await approve.click();
+        await expect(page.getByRole("button", { name: "Stop", exact: true })).toHaveCount(0, {
+          timeout: 1000,
+        });
+      }).toPass({ timeout: 30_000 });
+      const composer = page.getByLabel("Message", { exact: true });
+      await composer.fill("And what is waiting on me?");
+      await composer.press("Enter");
+      await expect(
+        page.getByText("And what is waiting on me?", { exact: true }).first(),
+      ).toBeVisible();
+      await expect(page.getByText(/^Echo: /)).toHaveCount(2, { timeout: 30_000 });
+    });
+
+    await test.step("the PM chat works the same way", async () => {
+      await page.goto(`${server.url}/projects/${project}/pm`);
+      const composer = page.getByLabel("Message", { exact: true });
+      await composer.fill("What's running?");
+      await composer.press("Enter");
+      await expect(page.getByText(/^Echo: /).first()).toBeVisible({ timeout: 30_000 });
+      await expect(page.getByText("What's running?", { exact: true }).first()).toBeVisible();
+      await expect(page.locator('[data-role="pm"]').first()).toBeVisible();
+    });
+  } finally {
+    await server.stop();
+  }
+});
+
+test("orchestrator status digest is folded away", async ({ page }) => {
+  const { server } = await setupM2Server(page);
+  try {
+    await page.goto(`${server.url}/home`);
+    await expect(page.getByText("How can I help?")).toBeVisible();
+    const composer = page.getByLabel("Message", { exact: true });
+    await composer.fill("What's going on across my projects?");
+    await composer.press("Enter");
+    await expect(page.getByText(/^Echo: /).first()).toBeVisible({ timeout: 30_000 });
 
     await test.step("the digest is a collapsed disclosure, not raw text", async () => {
       const disclosure = page.getByTestId("digest-disclosure").first();
@@ -99,30 +149,21 @@ test("orchestrator and PM chats reply, with the status digest folded away", asyn
       await expect(disclosure.locator("pre")).toContainText("codeden_status");
     });
 
-    await test.step("follow-ups from the session composer keep their text", async () => {
+    await test.step("follow-ups also fold their digest", async () => {
       const approve = page.getByRole("button", { name: "Approve", exact: true });
       await expect(async () => {
         if (await approve.isVisible()) await approve.click();
-        await expect(page.getByRole("button", { name: "Stop", exact: true })).toHaveCount(0, { timeout: 1000 });
+        await expect(page.getByRole("button", { name: "Stop", exact: true })).toHaveCount(0, {
+          timeout: 1000,
+        });
       }).toPass({ timeout: 30_000 });
-      const composer = page.getByLabel("Message", { exact: true });
-      await composer.fill("And what is waiting on me?");
-      await composer.press("Enter");
+      const followUp = page.getByLabel("Message", { exact: true });
+      await followUp.fill("And what is waiting on me?");
+      await followUp.press("Enter");
       await expect(
         page.getByText("And what is waiting on me?", { exact: true }).first(),
       ).toBeVisible();
       await expect(page.getByTestId("digest-disclosure")).toHaveCount(2);
-      await expect(page.getByText(/^Echo: /)).toHaveCount(2, { timeout: 30_000 });
-    });
-
-    await test.step("the PM chat works the same way", async () => {
-      await page.goto(`${server.url}/projects/${project}/pm`);
-      const composer = page.getByLabel("Message", { exact: true });
-      await composer.fill("What's running?");
-      await composer.press("Enter");
-      await expect(page.getByText(/^Echo: /).first()).toBeVisible({ timeout: 30_000 });
-      await expect(page.getByText("What's running?", { exact: true }).first()).toBeVisible();
-      await expect(page.locator('[data-role="pm"]').first()).toBeVisible();
     });
   } finally {
     await server.stop();

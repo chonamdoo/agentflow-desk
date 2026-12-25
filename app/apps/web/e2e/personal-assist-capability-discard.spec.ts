@@ -44,6 +44,8 @@ interface RelayControl {
   realSnapshotHits: number;
   failedSnapshotHits: number;
   applyStarted: number;
+  suggestionsEvaluated: boolean;
+  contextAfterEvaluate: boolean;
   postDiscardPersonalRequests: number;
   trackingPostDiscard: boolean;
   wsUpgrades: number;
@@ -67,6 +69,8 @@ async function startRealServerRelay(upstreamUrl: string, token: string) {
     realSnapshotHits: 0,
     failedSnapshotHits: 0,
     applyStarted: 0,
+    suggestionsEvaluated: false,
+    contextAfterEvaluate: false,
     postDiscardPersonalRequests: 0,
     trackingPostDiscard: false,
     wsUpgrades: 0,
@@ -224,6 +228,9 @@ async function startRealServerRelay(upstreamUrl: string, token: string) {
 
       if (control.personalMode !== "real") {
         if (url.pathname === "/api/personal-assist/context") {
+          if (control.suggestionsEvaluated && req.method === "GET") {
+            control.contextAfterEvaluate = true;
+          }
           const payload = Buffer.from(JSON.stringify(owner), "utf8");
           res.writeHead(200, {
             "content-type": "application/json",
@@ -295,6 +302,7 @@ async function startRealServerRelay(upstreamUrl: string, token: string) {
           url.pathname === "/api/personal-assist/suggestions/evaluate" &&
           req.method === "POST"
         ) {
+          control.suggestionsEvaluated = true;
           const payload = Buffer.from(
             JSON.stringify({
               decision: "none",
@@ -491,6 +499,8 @@ test("discards open draft immediately on personal_assist.capability_changed, dro
 
     const draftInput = page.getByLabel(localized("settings.personalDraft.input"));
     await expect(draftInput).toHaveValue(relay.draftBody);
+
+    await expect.poll(() => relay.control.contextAfterEvaluate).toBe(true);
 
     await page.getByRole("button", { name: localized("settings.personalDraft.apply") }).click();
     await expect.poll(() => relay.control.applyStarted).toBe(1);
