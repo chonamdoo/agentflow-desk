@@ -15,11 +15,12 @@ public struct BotBrowserCardView: View {
     private let botId: String
     private let activity: BotBrowserActivityState
     private let canResolveWall: Bool
+    private let wallRequest: BrowserWallRequest?
     private let loadScreenshot: ((String) async throws -> Data)?
-    private let onResolveWall: ((_ action: String, _ runId: String?) -> Void)?
+    private let onResolveWall: ((_ action: String, _ runId: String?, _ wallAt: String) -> Void)?
 
     @State private var stepsExpanded = false
-    @State private var wallDismissedLater = false
+    @State private var wallPostponed = false
     @State private var screenshotData: Data?
     @State private var screenshotError: String?
     @State private var isPreviewSheetPresented = false
@@ -28,12 +29,14 @@ public struct BotBrowserCardView: View {
         botId: String,
         activity: BotBrowserActivityState,
         canResolveWall: Bool,
+        wallRequest: BrowserWallRequest? = nil,
         loadScreenshot: ((String) async throws -> Data)? = nil,
-        onResolveWall: ((_ action: String, _ runId: String?) -> Void)? = nil
+        onResolveWall: ((_ action: String, _ runId: String?, _ wallAt: String) -> Void)? = nil
     ) {
         self.botId = botId
         self.activity = activity
         self.canResolveWall = canResolveWall
+        self.wallRequest = wallRequest
         self.loadScreenshot = loadScreenshot
         self.onResolveWall = onResolveWall
     }
@@ -80,8 +83,12 @@ public struct BotBrowserCardView: View {
                     screenshotSection(artifactId: artifactId, palette: palette)
                 }
 
-                if let wall = activity.wallAlert, !wallDismissedLater {
-                    wallBanner(wall, palette: palette)
+                if let wall = activity.wallAlert {
+                    if wallPostponed {
+                        postponedWall(wall, palette: palette)
+                    } else {
+                        wallBanner(wall, palette: palette)
+                    }
                 }
 
                 if !activity.steps.isEmpty {
@@ -138,6 +145,7 @@ public struct BotBrowserCardView: View {
             )
             .overlay(TopHighlightOverlay(cornerRadius: AgentFlowRadius.xl, color: palette.hl))
             .overlay(cardShape.strokeBorder(palette.fg.opacity(0.20), lineWidth: AgentFlowBorder.hairline))
+            .accessibilityElement(children: .contain)
             .accessibilityIdentifier("bot-browser-authority-card")
 
             // Untrusted web extract separation (.bot-prose: 4% fg tint + dashed 22% fg border + mono + r-lg=12)
@@ -165,7 +173,14 @@ public struct BotBrowserCardView: View {
         }
         .onChange(of: activity.wallAlert) { _, nextWall in
             if nextWall != nil {
-                wallDismissedLater = false
+                wallPostponed = false
+            }
+        }
+        .onChange(of: wallRequest?.failureMessage) { _, failure in
+            if failure != nil,
+               let wall = activity.wallAlert,
+               wallRequest?.answers(runId: wall.runId, wallAt: wall.at) == true {
+                wallPostponed = false
             }
         }
         .sheet(isPresented: $isPreviewSheetPresented) {
@@ -230,8 +245,37 @@ public struct BotBrowserCardView: View {
         }
     }
 
+    private func postponedWall(_ wall: BotBrowserWallAlert, palette: AgentFlowPalette) -> some View {
+        let shape = RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous)
+        return Button {
+            wallPostponed = false
+        } label: {
+            HStack(spacing: AgentFlowSpace.u2) {
+                Text("나중에 하기로 했어요 · \(wall.wallKind.labelKo)")
+                    .font(AgentFlowFont.xxs.weight(.semibold))
+                    .foregroundStyle(palette.fg)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                Image(systemName: "chevron.down")
+                    .font(.system(size: AgentFlowTypeSize.xxs, weight: .semibold))
+                    .foregroundStyle(palette.fg2)
+                    .accessibilityHidden(true)
+            }
+            .padding(.horizontal, AgentFlowSpace.u3)
+            .padding(.vertical, AgentFlowSpace.u2)
+            .frame(minHeight: AgentFlowLayout.controlMinHeight)
+            .background(shape.fill(palette.s1))
+            .overlay(shape.strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
+            .contentShape(shape)
+        }
+        .buttonStyle(.plain)
+        .accessibilityHint("다시 펴기")
+        .accessibilityIdentifier("bot-browser-wall-postponed")
+    }
+
     private func wallBanner(_ wall: BotBrowserWallAlert, palette: AgentFlowPalette) -> some View {
         let wallShape = RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous)
+        let request = wallRequest?.answers(runId: wall.runId, wallAt: wall.at) == true ? wallRequest : nil
+        let locked = !canResolveWall || onResolveWall == nil || request?.blocksAnswer == true
         return HStack(spacing: 0) {
             Rectangle()
                 .fill(palette.ember)
@@ -257,23 +301,38 @@ public struct BotBrowserCardView: View {
                     .foregroundStyle(palette.fg3)
                     .lineLimit(2)
                     .truncationMode(.middle)
-                Text(wall.message)
+                Text(BotBrowserWallAlert.guideKo)
                     .font(AgentFlowFont.xxs)
                     .foregroundStyle(palette.fg2)
                     .fixedSize(horizontal: false, vertical: true)
 
+                if let failure = request?.failureMessage {
+                    InlineNotice(tone: .failed, title: "요청을 처리하지 못했어요", detail: failure)
+                        .accessibilityElement(children: .combine)
+                        .accessibilityIdentifier("bot-browser-wall-failure")
+                }
+
+                Button {
+                    onResolveWall?("finish", wall.runId, wall.at)
+                } label: {
+                    Text(wallLabel("finish", request, idle: "작업 끝내기", sending: "끝내는 중…", accepted: "작업을 끝냈어요")).frame(maxWidth: .infinity)
+                }
+                .buttonStyle(AchromaticPrimaryButtonStyle())
+                .disabled(locked)
+                .accessibilityIdentifier("bot-browser-wall-finish")
+
                 HStack(spacing: AgentFlowSpace.u2) {
                     Button {
-                        onResolveWall?("finish", wall.runId)
+                        onResolveWall?("abort", wall.runId, wall.at)
                     } label: {
-                        Text("작업 끝내기").frame(maxWidth: .infinity)
+                        Text(wallLabel("abort", request, idle: "그만두기", sending: "그만두는 중…", accepted: "그만뒀어요")).frame(maxWidth: .infinity)
                     }
-                    .buttonStyle(AchromaticPrimaryButtonStyle())
-                    .disabled(!canResolveWall || onResolveWall == nil)
-                    .accessibilityIdentifier("bot-browser-wall-finish")
+                    .buttonStyle(SurfaceSecondaryButtonStyle())
+                    .disabled(locked)
+                    .accessibilityIdentifier("bot-browser-wall-abort")
 
                     Button {
-                        wallDismissedLater = true
+                        wallPostponed = true
                     } label: {
                         Text("나중에").frame(maxWidth: .infinity)
                     }
@@ -287,7 +346,19 @@ public struct BotBrowserCardView: View {
         .background(wallShape.fill(palette.ember.opacity(0.10)))
         .clipShape(wallShape)
         .overlay(wallShape.strokeBorder(palette.ember.opacity(0.45), lineWidth: AgentFlowBorder.hairline))
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("bot-browser-wall-banner")
+    }
+
+    private func wallLabel(
+        _ action: String, _ request: BrowserWallRequest?, idle: String, sending: String, accepted: String
+    ) -> String {
+        guard let request, request.action == action else { return idle }
+        switch request.phase {
+        case .sending: return sending
+        case .accepted: return accepted
+        case .failed: return idle
+        }
     }
 
     private func screenshotPreviewSheet(palette: AgentFlowPalette) -> some View {

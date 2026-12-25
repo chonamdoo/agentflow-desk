@@ -841,6 +841,7 @@ public struct BotBrowserScreenshot: Codable, Sendable, Equatable, Hashable {
 
 public struct BotBrowserWallAlert: Codable, Sendable, Equatable, Hashable {
     public static let canonicalTitleKo = "보안 확인이 필요해 브라우저 작업을 멈췄습니다"
+    public static let guideKo = "봇은 비밀번호를 입력하거나 보안 확인을 건너뛰지 않아요. 로그인한 뒤 이 일을 이어서 하는 기능은 없어요. 작업 끝내기는 완료로, 그만두기는 취소로 남아요."
 
     public let botId: String
     public let runId: String?

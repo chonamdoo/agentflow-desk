@@ -700,13 +700,16 @@ public final class AppStores {
                         notifyIfUnauthorized(error)
                         dispatch(.connectorsFailed("연결 상태를 불러오지 못했습니다: \(error.localizedDescription)"))
                     }
-                case .postBrowserWallResolve(let botId, let action, let runId):
+                case .postBrowserWallResolve(let botId, let action, let runId, let wallAt):
+                    guard botConnectionIsCurrent() else { return }
                     do {
                         try await botRepo.resolveBrowserWall(botId: botId, action: action, runId: runId)
-                        dispatch(.browserWallResolved(botId: botId))
+                        guard botConnectionIsCurrent() else { return }
+                        dispatch(.browserWallResolved(botId: botId, runId: runId, wallAt: wallAt))
                     } catch {
+                        guard botConnectionIsCurrent() else { return }
                         notifyIfUnauthorized(error)
-                        dispatch(.detailFailed("브라우저 확인 종료를 처리하지 못했습니다: \(error.localizedDescription)"))
+                        dispatch(.browserWallFailed(botId: botId, runId: runId, wallAt: wallAt, message: Self.errorMessage(error)))
                     }
                 case .fetchResumableSessions:
                     do {
