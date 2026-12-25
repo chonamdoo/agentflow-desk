@@ -605,3 +605,536 @@ fn file_db_search_runs_while_main_conn_is_held_and_reads_mixed_metadata() {
     drop(db);
     drop(dir);
 }
+
+#[test]
+fn hangul_trigram_fts_search_matches_independent_scan_with_cursors() {
+    use af_desk_db::TranscriptSearchScope;
+
+    fn strip_and_lower(input: &str) -> String {
+        let mut out = String::new();
+        for ch in input.chars() {
+            for lower in ch.to_lowercase() {
+                if matches!(
+                    lower,
+                    '\u{0300}'..='\u{036F}'
+                        | '\u{1AB0}'..='\u{1AFF}'
+                        | '\u{1DC0}'..='\u{1DFF}'
+                        | '\u{20D0}'..='\u{20FF}'
+                        | '\u{FE20}'..='\u{FE2F}'
+                ) {
+                    continue;
+                }
+                match lower {
+                    'é' => out.push('e'),
+                    _ => out.push(lower),
+                }
+            }
+        }
+        out
+    }
+
+    fn expected_hits(
+        db: &DeskDb,
+        query: &str,
+        scope: &TranscriptSearchScope<'_>,
+    ) -> Vec<(i64, String, String)> {
+        let terms: Vec<String> = query
+            .trim()
+            .split_whitespace()
+            .map(strip_and_lower)
+            .filter(|t| !t.is_empty())
+            .collect();
+        db.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT i.rowid, i.session_id, i.id, i.data, isrc.text,
+                        s.archived_at, s.deleted_at, s.project_id, s.role
+                 FROM items i
+                 JOIN sessions s ON s.id = i.session_id
+                 LEFT JOIN item_search isrc
+                   ON isrc.session_id = i.session_id AND isrc.item_id = i.id
+                 ORDER BY i.rowid DESC",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                    r.get::<_, Option<String>>(5)?,
+                    r.get::<_, Option<String>>(6)?,
+                    r.get::<_, Option<String>>(7)?,
+                    r.get::<_, String>(8)?,
+                ))
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                let (rowid, sid, iid, data, indexed, archived, deleted, project, role) = row?;
+                if deleted.is_some() {
+                    continue;
+                }
+                if !matches!(role.trim(), "orchestrator" | "pm" | "agent" | "worker") {
+                    continue;
+                }
+                if scope.exclude_archived && archived.is_some() {
+                    continue;
+                }
+                if let Some(pid) = scope.project_id
+                    && project.as_deref() != Some(pid)
+                {
+                    continue;
+                }
+                if let Some(filter_sid) = scope.session_id
+                    && sid != filter_sid
+                {
+                    continue;
+                }
+                if let Some(filter_role) = scope.role
+                    && role != filter_role
+                {
+                    continue;
+                }
+                let text = match indexed {
+                    Some(t) => t,
+                    None => serde_json::from_str::<serde_json::Value>(&data)
+                        .ok()
+                        .and_then(|v| {
+                            v.get("input")
+                                .and_then(|i| i.get("text"))
+                                .and_then(serde_json::Value::as_str)
+                                .map(str::to_owned)
+                        })
+                        .unwrap_or_default(),
+                };
+                let folded = strip_and_lower(&text);
+                if !terms.is_empty() && terms.iter().all(|term| folded.contains(term)) {
+                    out.push((rowid, sid, iid));
+                }
+            }
+            Ok(out)
+        })
+        .expect("compute independent expected hits")
+    }
+
+    let mig_dir = af_desk_db::test_support::migrations_dir();
+    let db = DeskDb::open_in_memory(Some(&mig_dir)).expect("open in-memory db");
+
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO projects (id, kind, name, slug, path, created_at, updated_at)
+             VALUES ('p1', 'local', 'Alpha', 'alpha', '/tmp/alpha', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO projects (id, kind, name, slug, path, created_at, updated_at)
+             VALUES ('p2', 'local', 'Beta', 'beta', '/tmp/beta', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')",
+            [],
+        )?;
+        Ok(())
+    })
+    .expect("seed projects");
+
+    let make_session = |project: &str| {
+        let (sess, _) = db
+            .create_session(
+                &json!({
+                    "projectId": project,
+                    "provider": "claude",
+                    "cwd": "/tmp"
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
+            .expect("create session");
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO threads (session_id, id, created_at) VALUES (?1, ?1, '2026-12-01T00:00:00Z')",
+                [&sess.id],
+            )?;
+            conn.execute(
+                "INSERT INTO turns (session_id, id, thread_id, status, started_at)
+                 VALUES (?1, 't1', ?1, 'completed', '2026-12-01T00:00:00Z')",
+                [&sess.id],
+            )?;
+            Ok(())
+        })
+        .expect("seed thread and turn");
+        sess.id
+    };
+
+    let s1 = make_session("p1");
+    let s2_archived = make_session("p1");
+    let s3_deleted = make_session("p1");
+    let s4_other_proj = make_session("p2");
+
+    let insert_item = |conn: &rusqlite::Connection,
+                       sid: &str,
+                       iid: &str,
+                       pos: i64,
+                       text: &str,
+                       index_mode: Option<i64>|
+     -> rusqlite::Result<i64> {
+        let data = json!({
+            "id": iid,
+            "kind": "user_message",
+            "input": { "text": text }
+        })
+        .to_string();
+        conn.execute(
+            "INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at)
+             VALUES (?1, ?2, ?1, 't1', ?3, 'user_message', 'completed', ?4, '2026-12-01T00:00:01Z', '2026-12-01T00:00:01Z')",
+            rusqlite::params![sid, iid, pos, data],
+        )?;
+        let rowid = conn.last_insert_rowid();
+        if let Some(custom_id) = index_mode {
+            let search_id = if custom_id < 0 { rowid } else { custom_id };
+            conn.execute(
+                "INSERT INTO item_search (id, session_id, item_id, text) VALUES (?1, ?2, ?3, ?4)",
+                rusqlite::params![search_id, sid, iid, text],
+            )?;
+        }
+        Ok(rowid)
+    };
+
+    db.with_conn(|conn| {
+        let mut pos = 0i64;
+        let mut next_pos = || {
+            pos += 1;
+            pos
+        };
+        let first_rowid = insert_item(
+            conn,
+            &s1,
+            "old-unindexed",
+            next_pos(),
+            "가나다라 일반 미색인 행 api",
+            None,
+        )?;
+        assert_eq!(first_rowid, 1);
+
+        insert_item(
+            conn,
+            &s1,
+            "old-indexed-plain",
+            next_pos(),
+            "가나다라 색인 평문 api",
+            Some(-1),
+        )?;
+        let high_rowid = insert_item(
+            conn,
+            &s1,
+            "old-mismatch-high",
+            next_pos(),
+            "가나다라 큰아이디 색인 API",
+            Some(50_000),
+        )?;
+        assert!(high_rowid < 50_000);
+
+        let low_rowid = insert_item(
+            conn,
+            &s1,
+            "old-mismatch-low",
+            next_pos(),
+            "가나다라 작은아이디 색인 api",
+            Some(1),
+        )?;
+        assert!(low_rowid > 1);
+
+        for (iid, text) in [
+            ("old-mark-ab", "가\u{0305}나다 색인"),
+            ("old-mark-bc-mid", "가나\u{0305}다라 색인"),
+            ("old-mark-bc-end", "가나\u{0305}다"),
+            ("old-mark-double-ab", "가\u{0305}\u{030D}나다 색인"),
+            ("old-mark-double-bc-end", "가나\u{0305}\u{030D}다"),
+            ("old-mark-removed-bc-end", "가나\u{0301}다"),
+            ("old-ypogegrammeni-ab", "가\u{0345}나다 색인"),
+            ("old-ypogegrammeni-bc-end", "가나\u{0345}다"),
+            ("old-ypogegrammeni-bc-mid", "가나\u{0345}다라 색인"),
+            ("old-ypogegrammeni-double-bc-end", "가나\u{0345}\u{0345}다"),
+            ("old-ypogegrammeni-plus-mark-bc", "가나\u{0345}\u{0305}다"),
+            ("old-punct-ops", "\"가나다라\"* AND NEAR - : Café"),
+            ("old-short-symbols", "가나 100% foo_bar"),
+            ("old-upper-mixed", "가나다라 API 검색 테스트"),
+        ] {
+            insert_item(conn, &s1, iid, next_pos(), text, Some(-1))?;
+        }
+
+        insert_item(
+            conn,
+            &s2_archived,
+            "archived-hit",
+            next_pos(),
+            "가나다라 보관 대화 api",
+            Some(-1),
+        )?;
+        insert_item(
+            conn,
+            &s3_deleted,
+            "deleted-hit",
+            next_pos(),
+            "가나다라 삭제 대화 api",
+            Some(-1),
+        )?;
+        insert_item(
+            conn,
+            &s4_other_proj,
+            "other-proj-hit",
+            next_pos(),
+            "가나다라 다른 프로젝트 api",
+            Some(-1),
+        )?;
+
+        conn.execute_batch("BEGIN")?;
+        for idx in 0..560 {
+            let iid = format!("filler-{idx}");
+            let text = format!("zzq {idx}");
+            insert_item(conn, &s1, &iid, next_pos(), &text, Some(-1))?;
+        }
+        conn.execute_batch("COMMIT")?;
+
+        insert_item(
+            conn,
+            &s1,
+            "new-indexed",
+            next_pos(),
+            "가나다라 최신 색인 api",
+            Some(-1),
+        )?;
+        insert_item(
+            conn,
+            &s1,
+            "new-unindexed",
+            next_pos(),
+            "가나다라 최신 미색인 api",
+            None,
+        )?;
+
+        conn.execute(
+            "UPDATE sessions SET archived_at = '2026-12-02T00:00:00Z' WHERE id = ?1",
+            [&s2_archived],
+        )?;
+        conn.execute(
+            "UPDATE sessions SET deleted_at = '2026-12-02T00:00:00Z' WHERE id = ?1",
+            [&s3_deleted],
+        )?;
+        Ok(())
+    })
+    .expect("seed mixed dataset");
+
+    let queries = [
+        "가나다",
+        "가나다라",
+        "가나다라 api",
+        "API",
+        "cafe",
+        "\"가나다라\"*",
+        "가나다라 AND NEAR - :",
+        "가나",
+        "foo_bar",
+        "100%",
+        "존재하지않는한글검색어",
+        "\"unterminated",
+        "가\u{0305}나다",
+    ];
+    let scopes: [(Option<&'static str>, bool); 3] =
+        [(None, false), (None, true), (Some("p1"), true)];
+
+    for (project_id, exclude_archived) in scopes {
+        for query in queries {
+            let expected_scope = TranscriptSearchScope {
+                project_id,
+                exclude_archived,
+                ..Default::default()
+            };
+            let expected = expected_hits(&db, query, &expected_scope);
+            let page_limit = 2usize;
+            let mut cursor: Option<i64> = None;
+            let mut offset = 0usize;
+            let mut iterations = 0usize;
+            loop {
+                iterations += 1;
+                assert!(iterations <= 50, "pagination loop for `{query}`");
+                let page = db
+                    .search_transcripts(
+                        query,
+                        TranscriptSearchScope {
+                            project_id,
+                            exclude_archived,
+                            ..Default::default()
+                        },
+                        page_limit,
+                        cursor,
+                    )
+                    .expect("search page");
+                let end = (offset + page_limit).min(expected.len());
+                let slice = &expected[offset..end];
+                let got_pairs: Vec<(&str, &str)> = page
+                    .hits
+                    .iter()
+                    .map(|h| (h.session_id.as_str(), h.item_id.as_str()))
+                    .collect();
+                let exp_pairs: Vec<(&str, &str)> = slice
+                    .iter()
+                    .map(|(_, sid, iid)| (sid.as_str(), iid.as_str()))
+                    .collect();
+                assert_eq!(
+                    got_pairs, exp_pairs,
+                    "hits mismatch for query `{query}` at offset {offset}"
+                );
+                let exp_cursor = if end < expected.len() {
+                    slice.last().map(|(rowid, _, _)| rowid.to_string())
+                } else {
+                    None
+                };
+                assert_eq!(
+                    page.next_cursor, exp_cursor,
+                    "cursor mismatch for query `{query}` at offset {offset}"
+                );
+                match page.next_cursor {
+                    Some(raw) => {
+                        let parsed = raw.parse::<i64>().expect("numeric cursor");
+                        if let Some(prev) = cursor {
+                            assert!(parsed < prev, "cursor must decrease for `{query}`");
+                        }
+                        cursor = Some(parsed);
+                        offset = end;
+                    }
+                    None => break,
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn hangul_trigram_fts_search_respects_project_visible_and_deleted_sessions_with_unindexed_rows() {
+    let mig_dir = af_desk_db::test_support::migrations_dir();
+    let db = DeskDb::open_in_memory(Some(&mig_dir)).expect("open in-memory db");
+
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO projects (id, kind, name, slug, path, created_at, updated_at)
+             VALUES ('p1', 'local', 'Alpha', 'alpha', '/tmp/alpha', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO projects (id, kind, name, slug, path, created_at, updated_at)
+             VALUES ('p2', 'local', 'Beta', 'beta', '/tmp/beta', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')",
+            [],
+        )?;
+        Ok(())
+    })
+    .expect("seed projects");
+
+    let make_session = |project: &str| {
+        let (sess, _) = db
+            .create_session(
+                &json!({
+                    "projectId": project,
+                    "provider": "claude",
+                    "cwd": "/tmp"
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
+            .expect("create session");
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO threads (session_id, id, created_at) VALUES (?1, ?1, '2026-12-01T00:00:00Z')",
+                [&sess.id],
+            )?;
+            conn.execute(
+                "INSERT INTO turns (session_id, id, thread_id, status, started_at)
+                 VALUES (?1, 't1', ?1, 'completed', '2026-12-01T00:00:00Z')",
+                [&sess.id],
+            )?;
+            Ok(())
+        })
+        .expect("seed thread and turn");
+        sess.id
+    };
+
+    let s1 = make_session("p1");
+    let s2 = make_session("p2");
+    let s3_deleted = make_session("p1");
+
+    db.with_conn(|conn| {
+        let insert =
+            |sid: &str, iid: &str, pos: i64, text: &str, indexed: bool| -> rusqlite::Result<()> {
+                let data = json!({
+                    "id": iid,
+                    "kind": "user_message",
+                    "input": { "text": text }
+                })
+                .to_string();
+                conn.execute(
+                    "INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at)
+                     VALUES (?1, ?2, ?1, 't1', ?3, 'user_message', 'completed', ?4, '2026-12-01T00:00:01Z', '2026-12-01T00:00:01Z')",
+                    rusqlite::params![sid, iid, pos, data],
+                )?;
+                let rowid = conn.last_insert_rowid();
+                if indexed {
+                    conn.execute(
+                        "INSERT INTO item_search (id, session_id, item_id, text) VALUES (?1, ?2, ?3, ?4)",
+                        rusqlite::params![rowid, sid, iid, text],
+                    )?;
+                }
+                Ok(())
+            };
+
+        insert(&s1, "p1-unindexed", 1, "한글색인누락 옛행입니다", false)?;
+        insert(&s1, "p1-indexed", 2, "한글색인누락 정상색인", true)?;
+        insert(&s2, "p2-indexed", 1, "한글색인누락 다른프로젝트", true)?;
+        insert(
+            &s3_deleted,
+            "p1-deleted-indexed",
+            1,
+            "한글색인누락 삭제된대화",
+            true,
+        )?;
+
+        conn.execute_batch("BEGIN")?;
+        for idx in 0..560 {
+            insert(
+                &s1,
+                &format!("filler-{idx}"),
+                10 + idx,
+                &format!("zzq {idx}"),
+                true,
+            )?;
+        }
+        conn.execute_batch("COMMIT")?;
+
+        conn.execute(
+            "UPDATE sessions SET deleted_at = '2026-12-02T00:00:00Z' WHERE id = ?1",
+            [&s3_deleted],
+        )?;
+        Ok(())
+    })
+    .expect("seed visibility test rows");
+
+    let still_in_fts: i64 = db
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT COUNT(*) FROM item_search_fts WHERE item_search_fts MATCH '\"삭제된\"'",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .expect("check deleted row remains in fts");
+    assert_eq!(still_in_fts, 1);
+
+    let res = db
+        .search_transcripts_scoped("한글색인누락", Default::default(), 20, None, |pid| {
+            pid == Some("p1")
+        })
+        .expect("scoped hangul search");
+    let ids: Vec<(&str, &str)> = res
+        .hits
+        .iter()
+        .map(|h| (h.session_id.as_str(), h.item_id.as_str()))
+        .collect();
+    assert_eq!(
+        ids,
+        vec![(s1.as_str(), "p1-indexed"), (s1.as_str(), "p1-unindexed")]
+    );
+    assert!(res.next_cursor.is_none());
+}

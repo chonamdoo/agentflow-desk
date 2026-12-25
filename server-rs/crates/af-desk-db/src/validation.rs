@@ -60,15 +60,18 @@ pub fn truncate_preview_ellipsis(s: &str, max_chars: usize) -> String {
     }
 }
 
+pub(crate) const COMBINING_DIACRITIC_RANGES: [(char, char); 5] = [
+    ('\u{0300}', '\u{036F}'),
+    ('\u{1AB0}', '\u{1AFF}'),
+    ('\u{1DC0}', '\u{1DFF}'),
+    ('\u{20D0}', '\u{20FF}'),
+    ('\u{FE20}', '\u{FE2F}'),
+];
+
 fn is_combining_diacritic(c: char) -> bool {
-    matches!(
-        c,
-        '\u{0300}'..='\u{036F}'
-            | '\u{1AB0}'..='\u{1AFF}'
-            | '\u{1DC0}'..='\u{1DFF}'
-            | '\u{20D0}'..='\u{20FF}'
-            | '\u{FE20}'..='\u{FE2F}'
-    )
+    COMBINING_DIACRITIC_RANGES
+        .iter()
+        .any(|&(lo, hi)| (lo..=hi).contains(&c))
 }
 
 fn fold_lowercase_char_for_search(c: char) -> Option<&'static str> {
@@ -232,6 +235,31 @@ impl SearchQueryMatcher {
     /// Returns `true` when the query contained no searchable characters.
     pub fn is_empty(&self) -> bool {
         self.terms.is_empty() && self.literal_fallback.is_none()
+    }
+
+    pub(crate) fn first_hangul_trigram(&self) -> Option<[char; 3]> {
+        for term in &self.terms {
+            let mut prev = ['\0'; 2];
+            let mut run = 0usize;
+            for ch in term.chars() {
+                if ('\u{AC00}'..='\u{D7A3}').contains(&ch) {
+                    match run {
+                        0 => {
+                            prev[0] = ch;
+                            run = 1;
+                        }
+                        1 => {
+                            prev[1] = ch;
+                            run = 2;
+                        }
+                        _ => return Some([prev[0], prev[1], ch]),
+                    }
+                } else {
+                    run = 0;
+                }
+            }
+        }
+        None
     }
 
     /// Returns `true` when `text` contains every folded literal query term in any order.

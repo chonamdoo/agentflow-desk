@@ -1570,131 +1570,27 @@ impl DeskDb {
         }
 
         self.with_search_conn(|conn| {
-            let mut clauses = vec![
-                "TRIM(s.role) IN ('orchestrator', 'pm', 'agent', 'worker')".to_string(),
-                "s.deleted_at IS NULL".to_string(),
-            ];
-            let mut args: Vec<SqlValue> = Vec::new();
-            if scope.exclude_archived {
-                clauses.push("s.archived_at IS NULL".to_string());
-            }
-            for (column, value) in [
-                ("s.project_id", scope.project_id),
-                ("i.session_id", scope.session_id),
-                ("s.role", scope.role),
-            ] {
-                if let Some(value) = value {
-                    args.push(SqlValue::Text(value.to_owned()));
-                    clauses.push(format!("{column} = ?{}", args.len()));
-                }
-            }
-            if let Some(c) = cursor {
-                args.push(SqlValue::Integer(c));
-                clauses.push(format!("i.rowid < ?{}", args.len()));
-            }
-            let where_sql = if clauses.is_empty() {
-                String::new()
-            } else {
-                format!("WHERE {}", clauses.join(" AND "))
+            let mut acc =
+                SearchAccumulator::new(conn, &q, &matcher, clamped, &mut project_visible)?;
+            let Some(trigram) = matcher.first_hangul_trigram() else {
+                run_transcript_scan(conn, &scope, cursor, None, &mut acc)?;
+                return Ok(acc.finish());
             };
-
-            let sql = format!(
-                "SELECT i.rowid, i.session_id, i.id, isrc.text,
-                        CASE WHEN isrc.text IS NULL THEN i.data END,
-                        i.thread_id, i.kind, s.root_thread_id, s.project_id
-                 FROM items i
-                 JOIN sessions s ON s.id = i.session_id
-                 LEFT JOIN item_search isrc
-                   ON isrc.session_id = i.session_id AND isrc.item_id = i.id
-                 {where_sql}
-                 ORDER BY i.rowid DESC"
-            );
-            let mut stmt = conn.prepare(&sql)?;
-            let mut meta_stmt = conn.prepare_cached(
-                "SELECT json_extract(i.data, '$.toolKind'), i.created_at
-                 FROM items i
-                 WHERE i.rowid = ?1",
-            )?;
-            let mut hits = Vec::new();
-            let mut owners = HashMap::new();
-            let mut last_seen_id: Option<i64> = None;
-            let mut has_more = false;
-            let rows = stmt.query_map(params_from_iter(args), |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, Option<String>>(3)?,
-                    r.get::<_, Option<String>>(4)?,
-                    r.get::<_, String>(5)?,
-                    r.get::<_, String>(6)?,
-                    r.get::<_, Option<String>>(7)?,
-                    r.get::<_, Option<String>>(8)?,
-                ))
-            })?;
-            for row in rows {
-                let (rowid, sid, iid, indexed_text, raw_data, tid, kind, root, project_id) = row?;
-                if !project_visible(project_id.as_deref()) {
-                    continue;
-                }
-                let text = match indexed_text {
-                    Some(t) => t,
-                    None => extract_item_search_text_from_raw(
-                        &kind,
-                        raw_data.as_deref().unwrap_or_default(),
-                    ),
-                };
-                if !matcher.matches(&text) {
-                    continue;
-                }
-                if hits.len() >= clamped {
-                    has_more = true;
-                    break;
-                }
-                let (tool_kind, created_at): (Option<String>, String) =
-                    meta_stmt.query_row(params![rowid], |r| Ok((r.get(0)?, r.get(1)?)))?;
-                last_seen_id = Some(rowid);
-                let snippet = build_search_snippet(&text, &q, 160);
-                let anchor_item_id = if root.as_deref() == Some(&tid) {
-                    iid.clone()
-                } else {
-                    if !owners.contains_key(&sid) {
-                        let root_id = match root {
-                            Some(root) => root,
-                            None => list_threads_on_conn(conn, &sid)?
-                                .into_iter()
-                                .find(|t| t.parent_thread_id.is_none())
-                                .map(|t| t.id)
-                                .unwrap_or_default(),
-                        };
-                        owners.insert(sid.clone(), ThreadOwners::load(conn, &sid, &root_id)?);
-                    }
-                    owners[&sid]
-                        .get(&tid)
-                        .map_or_else(|| iid.clone(), |owner| owner.item.clone())
-                };
-                hits.push(TranscriptSearchHit {
-                    session_id: sid,
-                    thread_id: tid,
-                    item_id: iid,
-                    anchor_item_id,
-                    kind,
-                    tool_kind,
-                    snippet,
-                    created_at,
-                });
-            }
-
-            let next_cursor = if has_more {
-                last_seen_id.map(|id| id.to_string())
-            } else {
-                None
+            let head_limit = clamped.saturating_mul(20).clamp(512, 2048) as i64;
+            let top = match cursor {
+                Some(cursor) => cursor,
+                None => conn.query_row("SELECT COALESCE(MAX(rowid), 0) FROM items", [], |r| {
+                    r.get::<_, i64>(0).map(|max| max.saturating_add(1))
+                })?,
             };
-            Ok(TranscriptSearchResponse {
-                query: q,
-                hits,
-                next_cursor,
-            })
+            let floor = top.saturating_sub(head_limit);
+            if run_transcript_scan(conn, &scope, Some(top), Some(floor), &mut acc)? {
+                return Ok(acc.finish());
+            }
+            if !run_indexed_transcript_candidates(conn, &scope, Some(floor), trigram, &mut acc)? {
+                run_transcript_scan(conn, &scope, Some(floor), None, &mut acc)?;
+            }
+            Ok(acc.finish())
         })
     }
 
@@ -4302,6 +4198,363 @@ fn resolve_thread_owners_with_metrics(
 
 fn build_search_snippet(text: &str, query: &str, max_chars: usize) -> String {
     crate::validation::build_utf8_safe_snippet(text, query, max_chars)
+}
+
+const SEARCH_SELECT_COLS: &str = "i.rowid, i.session_id, i.id, isrc.text,
+    CASE WHEN isrc.text IS NULL THEN i.data END,
+    i.thread_id, i.kind, s.root_thread_id, s.project_id";
+const SEARCH_FROM_JOINS: &str = "FROM items i
+    JOIN sessions s ON s.id = i.session_id
+    LEFT JOIN item_search isrc
+      ON isrc.session_id = i.session_id AND isrc.item_id = i.id";
+const MAX_DIACRITIC_VOCAB_TERMS: usize = 1000;
+const GREEK_IOTA_FOLD: char = '\u{03B9}';
+
+type SearchRowData = (
+    i64,
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+);
+
+fn read_search_row_data(r: &Row<'_>) -> rusqlite::Result<SearchRowData> {
+    Ok((
+        r.get(0)?,
+        r.get(1)?,
+        r.get(2)?,
+        r.get(3)?,
+        r.get(4)?,
+        r.get(5)?,
+        r.get(6)?,
+        r.get(7)?,
+        r.get(8)?,
+    ))
+}
+
+struct SearchAccumulator<'a, F> {
+    conn: &'a Connection,
+    query: &'a str,
+    matcher: &'a crate::validation::SearchQueryMatcher,
+    clamped: usize,
+    project_visible: &'a mut F,
+    meta_stmt: rusqlite::CachedStatement<'a>,
+    hits: Vec<TranscriptSearchHit>,
+    owners: HashMap<String, ThreadOwners>,
+    last_seen_id: Option<i64>,
+    has_more: bool,
+}
+
+impl<'a, F: FnMut(Option<&str>) -> bool> SearchAccumulator<'a, F> {
+    fn new(
+        conn: &'a Connection,
+        query: &'a str,
+        matcher: &'a crate::validation::SearchQueryMatcher,
+        clamped: usize,
+        project_visible: &'a mut F,
+    ) -> Result<Self, DbError> {
+        let meta_stmt = conn.prepare_cached(
+            "SELECT json_extract(i.data, '$.toolKind'), i.created_at
+             FROM items i
+             WHERE i.rowid = ?1",
+        )?;
+        Ok(Self {
+            conn,
+            query,
+            matcher,
+            clamped,
+            project_visible,
+            meta_stmt,
+            hits: Vec::new(),
+            owners: HashMap::new(),
+            last_seen_id: None,
+            has_more: false,
+        })
+    }
+
+    fn visit(&mut self, row: SearchRowData) -> Result<bool, DbError> {
+        let (rowid, sid, iid, indexed_text, raw_data, tid, kind, root, project_id) = row;
+        if !(self.project_visible)(project_id.as_deref()) {
+            return Ok(true);
+        }
+        let text = match indexed_text {
+            Some(t) => t,
+            None => {
+                extract_item_search_text_from_raw(&kind, raw_data.as_deref().unwrap_or_default())
+            }
+        };
+        if !self.matcher.matches(&text) {
+            return Ok(true);
+        }
+        if self.hits.len() >= self.clamped {
+            self.has_more = true;
+            return Ok(false);
+        }
+        let (tool_kind, created_at): (Option<String>, String) = self
+            .meta_stmt
+            .query_row(params![rowid], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        self.last_seen_id = Some(rowid);
+        let snippet = build_search_snippet(&text, self.query, 160);
+        let anchor_item_id = if root.as_deref() == Some(&tid) {
+            iid.clone()
+        } else {
+            if !self.owners.contains_key(&sid) {
+                let root_id = match root {
+                    Some(root) => root,
+                    None => list_threads_on_conn(self.conn, &sid)?
+                        .into_iter()
+                        .find(|t| t.parent_thread_id.is_none())
+                        .map(|t| t.id)
+                        .unwrap_or_default(),
+                };
+                self.owners
+                    .insert(sid.clone(), ThreadOwners::load(self.conn, &sid, &root_id)?);
+            }
+            self.owners[&sid]
+                .get(&tid)
+                .map_or_else(|| iid.clone(), |owner| owner.item.clone())
+        };
+        self.hits.push(TranscriptSearchHit {
+            session_id: sid,
+            thread_id: tid,
+            item_id: iid,
+            anchor_item_id,
+            kind,
+            tool_kind,
+            snippet,
+            created_at,
+        });
+        Ok(true)
+    }
+
+    fn finish(self) -> TranscriptSearchResponse {
+        let next_cursor = if self.has_more {
+            self.last_seen_id.map(|id| id.to_string())
+        } else {
+            None
+        };
+        TranscriptSearchResponse {
+            query: self.query.to_owned(),
+            hits: self.hits,
+            next_cursor,
+        }
+    }
+}
+
+fn build_transcript_search_where(
+    scope: &crate::models::TranscriptSearchScope<'_>,
+    cursor: Option<i64>,
+) -> (String, Vec<SqlValue>) {
+    let mut clauses = vec![
+        "TRIM(s.role) IN ('orchestrator', 'pm', 'agent', 'worker')".to_string(),
+        "s.deleted_at IS NULL".to_string(),
+    ];
+    let mut args: Vec<SqlValue> = Vec::new();
+    if scope.exclude_archived {
+        clauses.push("s.archived_at IS NULL".to_string());
+    }
+    for (column, value) in [
+        ("s.project_id", scope.project_id),
+        ("i.session_id", scope.session_id),
+        ("s.role", scope.role),
+    ] {
+        if let Some(value) = value {
+            args.push(SqlValue::Text(value.to_owned()));
+            clauses.push(format!("{column} = ?{}", args.len()));
+        }
+    }
+    if let Some(c) = cursor {
+        args.push(SqlValue::Integer(c));
+        clauses.push(format!("i.rowid < ?{}", args.len()));
+    }
+    (clauses.join(" AND "), args)
+}
+
+fn next_unicode_scalar(ch: char) -> Option<char> {
+    char::from_u32(u32::from(ch) + 1)
+}
+
+fn quote_fts5_term(term: &str) -> String {
+    format!("\"{}\"", term.replace('"', "\"\""))
+}
+
+fn collect_vocab_prefix_range(
+    stmt: &mut rusqlite::Statement<'_>,
+    lo: &str,
+    hi: &str,
+    out: &mut Vec<String>,
+) -> Result<bool, rusqlite::Error> {
+    let remaining = (MAX_DIACRITIC_VOCAB_TERMS + 1).saturating_sub(out.len());
+    if remaining == 0 {
+        return Ok(false);
+    }
+    let rows = stmt.query_map(params![lo, hi, remaining as i64], |r| r.get::<_, String>(0))?;
+    for row in rows {
+        out.push(row?);
+        if out.len() > MAX_DIACRITIC_VOCAB_TERMS {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn build_hangul_fts_match(conn: &Connection, trigram: [char; 3]) -> Option<String> {
+    conn.execute(
+        "CREATE VIRTUAL TABLE IF NOT EXISTS temp.af_item_search_vocab \
+         USING fts5vocab(main, item_search_fts, row)",
+        [],
+    )
+    .ok()?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT term FROM temp.af_item_search_vocab \
+             WHERE term >= ?1 AND term < ?2 LIMIT ?3",
+        )
+        .ok()?;
+    let [a, b, c] = trigram;
+    let mut ranges: Vec<(String, String)> =
+        Vec::with_capacity(crate::validation::COMBINING_DIACRITIC_RANGES.len() * 2 + 3);
+    for &(lo, hi) in &crate::validation::COMBINING_DIACRITIC_RANGES {
+        let hi_next = next_unicode_scalar(hi)?;
+        ranges.push((lo.to_string(), hi_next.to_string()));
+    }
+    let mut iota_singles = vec![b];
+    if c != b {
+        iota_singles.push(c);
+    }
+    iota_singles.push(GREEK_IOTA_FOLD);
+    for ch in iota_singles {
+        let ch_next = next_unicode_scalar(ch)?;
+        ranges.push((
+            format!("{GREEK_IOTA_FOLD}{ch}"),
+            format!("{GREEK_IOTA_FOLD}{ch_next}"),
+        ));
+    }
+    for &(lo, hi) in &crate::validation::COMBINING_DIACRITIC_RANGES {
+        let hi_next = next_unicode_scalar(hi)?;
+        ranges.push((
+            format!("{GREEK_IOTA_FOLD}{lo}"),
+            format!("{GREEK_IOTA_FOLD}{hi_next}"),
+        ));
+    }
+    let mut vocab_terms = Vec::new();
+    for (lo, hi) in &ranges {
+        match collect_vocab_prefix_range(&mut stmt, lo, hi, &mut vocab_terms) {
+            Ok(true) => {}
+            Ok(false) | Err(_) => return None,
+        }
+    }
+    let mut clauses = Vec::with_capacity(1 + 320 + vocab_terms.len());
+    clauses.push(quote_fts5_term(&format!("{a}{b}{c}")));
+    for &(lo, hi) in &crate::validation::COMBINING_DIACRITIC_RANGES {
+        for code in u32::from(lo)..=u32::from(hi) {
+            if let Some(mark) = char::from_u32(code) {
+                clauses.push(quote_fts5_term(&format!("{b}{mark}{c}")));
+            }
+        }
+    }
+    for term in &vocab_terms {
+        clauses.push(quote_fts5_term(term));
+    }
+    Some(clauses.join(" OR "))
+}
+
+fn run_indexed_transcript_candidates<F: FnMut(Option<&str>) -> bool>(
+    conn: &Connection,
+    scope: &crate::models::TranscriptSearchScope<'_>,
+    cursor: Option<i64>,
+    trigram: [char; 3],
+    acc: &mut SearchAccumulator<'_, F>,
+) -> Result<bool, DbError> {
+    let Some(match_expr) = build_hangul_fts_match(conn, trigram) else {
+        return Ok(false);
+    };
+    let (where_sql, mut args) = build_transcript_search_where(scope, cursor);
+    args.push(SqlValue::Text(match_expr));
+    let match_param = args.len();
+    let candidate_sql = format!(
+        "SELECT i.rowid
+         FROM item_search_fts
+         CROSS JOIN item_search isrc ON isrc.id = item_search_fts.rowid
+         CROSS JOIN items i ON i.session_id = isrc.session_id AND i.id = isrc.item_id
+         CROSS JOIN sessions s ON s.id = i.session_id
+         WHERE item_search_fts MATCH ?{match_param} AND {where_sql}
+         UNION ALL
+         SELECT i.rowid
+         FROM items i
+         JOIN sessions s ON s.id = i.session_id
+         WHERE NOT EXISTS (
+             SELECT 1 FROM item_search x
+             WHERE x.session_id = i.session_id AND x.item_id = i.id
+         )
+         AND {where_sql}
+         ORDER BY 1 DESC"
+    );
+    let mut stmt = match conn.prepare(&candidate_sql) {
+        Ok(stmt) => stmt,
+        Err(_) => return Ok(false),
+    };
+    let mut rows = match stmt.query(params_from_iter(args)) {
+        Ok(rows) => rows,
+        Err(_) => return Ok(false),
+    };
+    let mut row_stmt = conn.prepare_cached(&format!(
+        "SELECT {SEARCH_SELECT_COLS}
+         {SEARCH_FROM_JOINS}
+         WHERE i.rowid = ?1"
+    ))?;
+    let mut yielded_any = false;
+    loop {
+        let next = match rows.next() {
+            Ok(Some(row)) => row,
+            Ok(None) => return Ok(true),
+            Err(_) if !yielded_any => return Ok(false),
+            Err(err) => return Err(err.into()),
+        };
+        yielded_any = true;
+        let rowid: i64 = next.get(0)?;
+        let Some(data) = row_stmt
+            .query_row(params![rowid], read_search_row_data)
+            .optional()?
+        else {
+            continue;
+        };
+        if !acc.visit(data)? {
+            return Ok(true);
+        }
+    }
+}
+
+fn run_transcript_scan<F: FnMut(Option<&str>) -> bool>(
+    conn: &Connection,
+    scope: &crate::models::TranscriptSearchScope<'_>,
+    cursor: Option<i64>,
+    floor: Option<i64>,
+    acc: &mut SearchAccumulator<'_, F>,
+) -> Result<bool, DbError> {
+    let (mut where_sql, mut args) = build_transcript_search_where(scope, cursor);
+    if let Some(floor) = floor {
+        args.push(SqlValue::Integer(floor));
+        where_sql.push_str(&format!(" AND i.rowid >= ?{}", args.len()));
+    }
+    let sql = format!(
+        "SELECT {SEARCH_SELECT_COLS}
+         {SEARCH_FROM_JOINS}
+         WHERE {where_sql}
+         ORDER BY i.rowid DESC"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(params_from_iter(args), read_search_row_data)?;
+    for row in rows {
+        if !acc.visit(row?)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 const MAX_ITEM_SEARCH_CHARS: usize = 16_000;
