@@ -262,9 +262,24 @@ export function useSuggestions(source: SuggestionSource, text: string, caret: nu
     index: number;
     key: string | null;
   }>({ resetKey, index: 0, key: null });
-  if (selection.resetKey !== resetKey) setSelection({ resetKey, index: 0, key: null });
+  const initialItem = open ? items[0] : undefined;
+  const nextSelection =
+    selection.resetKey !== resetKey
+      ? {
+          resetKey,
+          index: 0,
+          key: initialItem ? suggestionKey(initialItem) : null,
+        }
+      : selection.key === null && initialItem
+        ? {
+            resetKey,
+            index: 0,
+            key: suggestionKey(initialItem),
+          }
+        : selection;
+  if (nextSelection !== selection) setSelection(nextSelection);
 
-  const safeActive = resolveActiveIndex(items, selection, resetKey);
+  const safeActive = resolveActiveIndex(items, nextSelection, resetKey);
   const setActive = (next: SetStateAction<number>) => {
     setSelection((prev) => {
       const current = resolveActiveIndex(items, prev, resetKey);
