@@ -255,7 +255,7 @@ private struct PersonalDeviceHeaderSectionView: View, Equatable {
                     tone: .needs,
                     icon: "lock.shield",
                     title: "보기 전용 기기 (조작 차단)",
-                    detail: "이 기기는 mobile:readonly 범위로 연결되어 있어 자료 공유와 외부 작업 승인이 모두 차단됩니다."
+                    detail: "이 기기는 보기 전용으로 연결되어 있어 자료 공유와 외부 작업 승인이 모두 차단됩니다."
                 )
             } else if !slice.isStandardVerified {
                 InlineNotice(
@@ -438,13 +438,13 @@ private struct PersonalQueriesSectionView: View, Equatable {
                             .font(AgentFlowFont.ui.weight(.semibold))
                             .foregroundStyle(palette.fg)
                             .fixedSize(horizontal: false, vertical: true)
-                        Text("대상 봇: \(request.botId) · 만료: \(request.expiresAtISO)")
+                        Text("대상 봇: \(request.botId) · 만료: \(UserFacingCopy.formatIsoDateTimeKo(request.expiresAtISO))")
                             .font(AgentFlowFont.xxs)
                             .foregroundStyle(palette.fg3)
                             .fixedSize(horizontal: false, vertical: true)
                         switch request.scope {
                         case .calendarBusy(let scope):
-                            Text("기간: \(scope.startISO) ~ \(scope.endISO) (\(scope.timeZone))")
+                            Text("기간: \(UserFacingCopy.formatIsoDateTimeKo(scope.startISO)) ~ \(UserFacingCopy.formatIsoDateTimeKo(scope.endISO)) (\(scope.timeZone))")
                                 .font(AgentFlowFont.xxs)
                                 .foregroundStyle(palette.fg2)
                                 .fixedSize(horizontal: false, vertical: true)
@@ -686,7 +686,7 @@ public struct PersonalConsentPreviewSheet: View {
                                 .font(AgentFlowFont.xxs)
                                 .foregroundStyle(palette.fg)
                         }
-                        Text("만료 시각: \(preview.request.expiresAtISO)")
+                        Text("만료 시각: \(UserFacingCopy.formatIsoDateTimeKo(preview.request.expiresAtISO))")
                             .font(AgentFlowFont.xxs)
                             .foregroundStyle(palette.fg3)
                     }
@@ -852,7 +852,7 @@ private struct PersonalActionReviewSheet: View {
                                         Text("\(entry.eventKind) · \(entry.outcome)")
                                             .font(AgentFlowFont.xxs.weight(.semibold))
                                             .foregroundStyle(palette.fg)
-                                        Text("\(entry.actor) · \(entry.outcomeCode)")
+                                        Text("\(UserFacingCopy.actorLabelKo(entry.actor)) · \(entry.outcomeCode)")
                                             .font(AgentFlowFont.monoSmall)
                                             .foregroundStyle(palette.fg3)
                                     }

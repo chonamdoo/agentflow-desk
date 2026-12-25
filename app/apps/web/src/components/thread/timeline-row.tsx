@@ -13,7 +13,7 @@ import { CheckRunCard } from "./cards/check-run-card";
 import { NoticeBatchCard, noticeBatchOf } from "./cards/notice-cards";
 import { QuestionCard } from "./cards/question-card";
 import { SharedArtifactCard, sharedArtifactOf } from "./cards/shared-artifact-card";
-import { ErrorCard, NoticeCard, PlanCard, TodoCard } from "./cards/simple-cards";
+import { ErrorCard, isTodoListActive, NoticeCard, PlanCard, TodoCard } from "./cards/simple-cards";
 import { SubagentCard } from "./cards/subagent-card";
 import { ForkFromHere } from "./fork-from-here";
 import { AssistantMessage, UserMessage } from "./messages";
@@ -187,7 +187,7 @@ export function TimelineRowView({
         case "plan":
           return <PlanCard item={item} />;
         case "todo_list":
-          return <TodoCard item={item} />;
+          return <TodoCard item={item} active={isTodoListActive(item, transcript)} />;
         case "notice": {
           const artifact = sharedArtifactOf(item);
           if (artifact) return <SharedArtifactCard item={item} artifact={artifact} />;
