@@ -1945,7 +1945,7 @@ fn stage_chat_attachments(
     Ok((sanitized_body, pending))
 }
 
-fn relative_attachment_path(data_dir: &Path, path: &Path) -> Option<String> {
+pub(crate) fn relative_attachment_path(data_dir: &Path, path: &Path) -> Option<String> {
     let canon_data_dir = fs::canonicalize(data_dir).ok();
     let rel = path.strip_prefix(data_dir).ok().or_else(|| {
         canon_data_dir
@@ -1997,7 +1997,7 @@ pub(crate) fn load_room_turn_attachments(
         .collect()
 }
 
-fn sha256_hex_file(path: &Path) -> Option<String> {
+pub(crate) fn sha256_hex_file(path: &Path) -> Option<String> {
     let bytes = fs::read(path).ok()?;
     let digest = Sha256::digest(&bytes);
     let mut out = String::with_capacity(64);
@@ -2035,7 +2035,10 @@ pub fn register_saved_attachments_as_artifacts_on_db(
     }
 }
 
-fn resolve_contained_attachment_file(data_dir: &Path, candidate: &Path) -> Option<PathBuf> {
+pub(crate) fn resolve_contained_attachment_file(
+    data_dir: &Path,
+    candidate: &Path,
+) -> Option<PathBuf> {
     let canon_data = fs::canonicalize(data_dir).ok()?;
     let attachments_root = canon_data.join("chat-attachments");
     let meta = fs::symlink_metadata(candidate).ok()?;

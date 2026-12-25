@@ -36,6 +36,7 @@ pub mod factory;
 pub mod factory_duration;
 pub mod held_queue;
 pub mod history_paging;
+pub mod human_checks;
 pub mod limit_resume;
 pub mod lsp_install_intents;
 pub mod material_refs;

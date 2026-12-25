@@ -767,6 +767,8 @@ export function scopeExecArgv(run: string, task: string, attempt: number, status
 - **일반 세션 워크트리 수동 삭제(#2324).** `GET /api/sessions/:id/worktree-removal`과 `POST /api/sessions/:id/worktree-removal`은 소유자(`desktop_owner` 또는 `ssh_attach`, §49.5)만 호출할 수 있다. 모바일·봇·세션 주체는 `403 owner_required`로 거절한다.
 - **세션 커밋과 푸시(#2777).** `POST /api/sessions/:id/git/commit`과 `POST /api/sessions/:id/git/push`는 소유자(`desktop_owner` 또는 `ssh_attach`)와 표준 휴대폰(`mobile:standard`)이 부를 수 있다. 기본 브랜치에도 추가 인증 없이 푸시한다. 프로젝트가 제한된 휴대폰은 허용된 프로젝트의 세션만 쓴다. 세션의 작업 폴더와 그 git 저장소도 허용된 프로젝트의 것이어야 한다. 아니면 커밋하거나 푸시하기 전에 `403 project_forbidden`으로 거절한다. 저장소를 함께 쓰는 프로젝트가 등록돼 있으면 그 프로젝트가 저장소의 주인이다. 허용된 프로젝트의 worktree는 다른 프로젝트의 폴더 안에 있어도 쓸 수 있다. 휴대폰은 저장소에 등록된 원격에만 푸시한다. 아니면 `400 unregistered_remote`로 거절한다. 휴대폰이 `branch`를 빼면 서버가 지금 브랜치를 같은 이름으로 푸시한다.
 - **휴대폰의 줄 선 말(#2817).** `mobile:standard`는 허용된 프로젝트의 일반 대화와 PM 대화에서 사람이 보낸 줄 선 말을 지우고(`DELETE /api/sessions/:id/queue/:messageId`) 보낼(`POST /api/sessions/:id/queue/:messageId/send-now`) 수 있다. 어느 기기에서 보낸 말인지는 가리지 않는다. 다만 멈춘 말(§7.4, `#3192`)은 어느 휴대폰도 지우거나 보낼 수 없다. 입력창에서 온 줄 선 말의 내용은 소유자만 고친다(`403 owner_required`). 보낸 말은 처음 보낸 쪽과 보내기를 누른 쪽 중 낮은 권한으로 실행한다. `mobile:readonly`는 `403 forbidden`이다. 허용되지 않은 프로젝트의 대화는 없는 대화와 똑같이 `404 session_not_found`로 답한다. 멈춘 말을 지우거나 보내려는 호출은 `403 owner_required`이고 쓰기 0이다.
+- **휴대폰의 줄 선 말(#2817).** `mobile:standard`는 허용된 프로젝트의 일반 대화와 PM 대화에서 사람이 보낸 줄 선 말을 지우고(`DELETE /api/sessions/:id/queue/:messageId`) 보낼(`POST /api/sessions/:id/queue/:messageId/send-now`) 수 있다. 어느 기기에서 보낸 말인지는 가리지 않는다. 입력창에서 온 줄 선 말의 내용은 소유자만 고친다(`403 owner_required`). 보낸 말은 처음 보낸 쪽과 보내기를 누른 쪽 중 낮은 권한으로 실행한다. `mobile:readonly`는 `403 forbidden`이다. 허용되지 않은 프로젝트의 대화는 없는 대화와 똑같이 `404 session_not_found`로 답한다.
+- **휴대폰의 직접 확인(#3223).** `mobile:standard`는 허용된 프로젝트의 대화에서 확인 목록을 만들고 읽고, 결과를 남기고, 다시 시킬 수 있다. `mobile:readonly`는 읽기만 되고 쓰기는 `403 forbidden`이다. 허용되지 않은 프로젝트의 대화는 `404 session_not_found`다. 기존 경로의 권한은 바꾸지 않는다.
 - **승인한 메시지 보내기(#2877).** `mobile:standard`는 이미 승인된 외부 전송 한 건을 내보내는 `POST /api/connectors/:id/send-execute`만 호출할 수 있다. 서버는 승인, 내용, 받는 곳, 정책 번호를 다시 검사하고, 프로젝트가 제한된 세션은 다른 프로젝트의 봇을 보낼 수 없다. `mobile:readonly`와 그 밖의 `/api/connectors` 쓰기는 `403`으로 거절한다. 실패하거나 같은 승인으로 다시 부르면 응답의 `delivery.state`가 `sent`, `not_sent`, `unknown` 가운데 하나를 알린다. 서버는 스스로 다시 보내지 않으며, `requestAgainOnFailure`는 나가지 않은 것이 확실할 때만 같은 내용의 새 승인을 만든다. 비상 정지 중이거나 봇이 멈췄으면 만들지 않는다.
 - `/ws/pty`는 모바일 세션(`mobile:standard`·`mobile:readonly`, 프로젝트 제한 여부와 무관)이 열 수 없다. 서버는 연결을 올리기 전에 `403 forbidden`으로 거절하고 셸을 시작하지 않는다. 소유자 연결과 SSH 연결의 권한은 바꾸지 않는다.
 
@@ -1315,6 +1317,7 @@ CREATE TABLE meta  (k TEXT PRIMARY KEY, v TEXT);
 - **예산의 하루와 한 달 (#2651).** 예산 알림과 `tzOffsetMinutes`를 보내지 않은 `GET /api/usage/budgets`는 같은 함수로 기간을 센다. 시간대는 `usage-settings.json`의 `timezone`이고, `null`이면 서버 컴퓨터의 시간대다. `tzOffsetMinutes`를 보낸 요청은 그 값을 쓴다.
 - **결과물의 출처 (`artifacts.thread_id`·`item_id`, `#3224`).** 턴에서 등록한 결과물은 두 값을 채운다. `NULL`은 사람 첨부, 그 밖의 서버 등록, 이 규칙 전의 자료다. 열을 더하지 않는다.
 - **멈춘 말 알림 (`inbox_items`, `#3192`).** 대화에 멈춘 말이 하나라도 있으면 기존 종류 `message`(`notify: needs_you`, `priority: high`)의 행을 대화마다 하나 둔다. `id`는 `held:<sessionId>`이고 `sessionId`·`projectId`는 그 대화의 값이다. 제목은 `멈춘 말이 있어요 · <대화 제목>`이고 `body`는 `null`이다. 말의 내용은 싣지 않는다. 행을 만들거나 닫힌 행을 다시 열 때 `inbox.created`를 남긴다. 이미 열려 있으면 더 만들지 않는다. 그 대화의 멈춘 말이 모두 없어지면 같은 트랜잭션에서 행을 `resolved`(`resolution: {"by":"codeden","note":"…"}`)로 바꾸고 `inbox.updated`를 남긴다. 소유자가 행을 치워도 멈춘 말은 남으며, 새로 멈춘 말이 생기면 행을 다시 연다. 소유자가 아닌 호출자는 이 행을 `resolve`·`dismiss`할 수 없다(`403 owner_required`, 묶음 `dismiss`는 이 행을 건너뛴다).
+- **직접 확인 (`session_human_checks`, `session_human_check_results`, `#3223`).** 확인 항목과 확인 결과를 `<home>/agentflow.db`에 둔다. 결과는 더하기만 한다. 요청 `requestId`와 처리 결과도 함께 저장해 서버를 다시 켜도 한 번만 보낸다. 마이그레이션은 §26.4의 단일 체인을 따른다.
 
 ### 20.3 서버 메모리의 계산 INBOX (A/B)
 
@@ -2311,6 +2314,7 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 - **PM 작업 세션 표지 (`#2631`, §54.8, `NotBuilt == 0` 래칫 준수).** `sessions.pm_work_tasks`(`CapabilityId::SessionsPmWorkTasks`)를 등록한다. 설정 `sessions.pmWorkTasks`(§50.1)가 `true`일 때만 `available`이다. 기본 상태는 `Unavailable(Disabled)`(`503 capability_unavailable`, `reason: "disabled"`)다. 정적 라우트 게이트는 `/api/sessions/*/work-tasks`와 그 아래다. 꺼져 있으면 `plan_slices`의 새 필드를 거절하고 작업 세션의 새 턴은 0회다. 화면 네 곳의 연결을 확인하기 전에는 기본값을 바꾸지 않는다. `capabilities.schema`는 `1`을 유지한다.
 
 - **결과물 표지(#3224).** `sessions.results`를 등록한다. `routes: []`다. 기본은 `Unavailable(Disabled)`이며 서버와 웹 검증이 끝나면 연다. 기존 `/api/artifacts`는 이 표지로 닫지 않는다. `items`에 없으면 앱은 대화의 `결과`를 숨긴다. `AFDESK_B_OFF=1`이어도 읽기는 열어 둔다.
+- **직접 확인 표지(#3223).** `sessions.human_checks`를 등록한다. 기본은 `Unavailable(Disabled)`이며 정적 라우트 게이트는 `POST /api/sessions/*/human-checks`다. 서버와 웹 검증이 끝나면 연다. `items`에 없으면 앱은 화면을 숨긴다.
 
 ### 28.1 프로바이더 설명자 필드 (`providers[]`, `runner.providers[].models[]`, ADR-0013 §2.2)
 
@@ -4637,6 +4641,23 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 
 ---
 
+## 56. 직접 확인 (`#3223`)
+
+사람이 앱을 직접 만져 본 결과를 대화에 남긴다. 저장, 상태, 판정은 서버가 한다. 앱은 보여 주고 사람의 선택을 보낸다. 프로바이더 이름과 모델 이름으로 나누지 않는다.
+
+- **완료가 아니다.** 확인 결과는 `run.done`, 병합, 릴리스, 카드 완료, QA 판정(§27)을 만들거나 바꾸지 않는다. 모두 `맞아요`여도 같다. 이 기능은 `af`를 부르지 않고 `af` 원장에 쓰지 않는다. 완료 판정은 `run.done`뿐이다.
+- **목록 만들기.** 사람이 `POST /api/sessions/:id/human-checks`(본문 `{"requestId"}`)를 부를 때만 만든다. 서버는 그 대화에 확인 목록을 부탁하는 말을 기존 보내기 경로로 보낸다. 답하는 중이면 줄 선 말 규칙(§7.4)을 따른다. 화면의 말은 짧은 한 줄이고, 답의 형식 안내는 프로바이더에게만 더한다. 같은 `requestId`를 다시 보내면 말을 더 보내지 않는다. 다른 턴의 요청과 답에는 형식 안내를 더하지 않고 목록을 읽지 않는다.
+- **목록 읽기.** 서버는 그 턴의 답에서 `human-check` 코드 블록(JSON)을 읽는다. 항목은 1–10개다. 항목마다 `question`(필수, 200자), `how`(200자, 선택), `device`(64자, 선택)다. 모르는 필드는 버린다. 블록이 없거나 형식이 틀리면 목록을 만들지 않고 요청을 `failed`와 이유로 남긴다. 다른 프로바이더나 모델로 바꿔 다시 부르지 않는다. 항목의 글은 보여 주기만 하며 명령으로 실행하지 않는다.
+- **새 목록.** 다시 부탁하면 새 목록을 만든다. 옛 목록과 결과는 지우지 않는다. 화면의 기본은 가장 새 목록이다.
+- **결과 남기기.** `PUT /api/sessions/:id/human-checks/:checkId/result`. 본문은 `result`(`matches` | `differs` | `skipped`), `note`(한 줄, 400자, 선택), `attachments`(사진만, 선택), `codeState`(목록 읽기가 준 값)다. 사진은 채팅 첨부와 같은 한도(4장, 장당 8MiB, 합 12MiB)와 같은 저장·등록 경로를 쓴다. 같은 항목에 다시 남기면 새 행을 더하고 가장 새 행이 지금 결과다. 옛 행은 지우지 않는다.
+- **누가·언제.** 서버가 인증 정보에서 정한다. 본문 값은 쓰지 않는다. 라벨과 종류는 §27.2의 `approvedBy`·`approvedByKind` 규칙을 따른다.
+- **어느 코드.** 서버는 그 대화의 작업 폴더에서 커밋(`commitSha`)과 커밋하지 않은 변경까지 담은 트리 값(`codeState`)을 읽는다. 결과에는 앱이 함께 보낸 `codeState`를 적는다. 사람이 보고 있던 코드를 남기기 위해서다. 목록을 읽을 때 지금 값과 다르면 `stale: true`(옛 결과)다. git 저장소가 아니거나 읽지 못하면 셋 다 `null`이며 앱은 "코드 확인 불가"를 보인다. 서버는 사람의 기기에 깔린 앱이 이 코드로 만든 것인지 확인하지 않는다.
+- **다시 시키기.** `POST /api/sessions/:id/human-checks/:checkId/ask-fix`(본문 `{"requestId"}`). 가장 새 결과가 `differs`일 때만 된다(아니면 `409 check_not_differs`). 서버가 저장한 볼 것, 해 볼 것, 적은 글, 사진, 커밋으로 말을 만들어 **같은 대화**에 기존 보내기 경로로 보낸다. 그 말의 권한, 줄 서기, 멈춘 말 규칙은 사람이 직접 보낸 말과 같다. 같은 `requestId`는 한 번만 보낸다. 결과를 남기는 것만으로는 AI에게 아무것도 보내지 않는다.
+- **읽기.** `GET /api/sessions/:id/human-checks`는 `codeState`, 마지막 요청의 상태(`waiting` | `ready` | `failed`, 이유), 목록과 항목, 항목마다 `result`(없으면 `null`, 있으면 결과·글·사진 id·커밋·라벨·시각·`stale`)를 준다. 남은 수와 종류별 수도 서버가 센다.
+- **권한.** 쓰기는 사람 호출자(`desktop_owner`, `ssh_attach`, `mobile:standard`)만 한다. 봇, 대화의 도구, 그 밖의 호출자는 `403 owner_required`다. 에이전트가 확인 결과를 대신 남기는 도구는 만들지 않는다. 휴대폰 규칙은 §7.6을 따른다.
+- **사건.** 목록이 생기거나 요청이 실패하거나 결과가 남으면 기존 `session.updated`를 보낸다. 앱은 이 사건에서 다시 읽는다. 새 사건 이름, 새 대화 항목 종류, 새 상태 값은 더하지 않는다.
+- **끄기.** 목록 부탁, 형식 안내, 블록 읽기는 지워도 되는 보조(Class B)다. `AFDESK_B_OFF=1`이면 목록 만들기를 `503 capability_unavailable`(`sessions.human_checks`, `disabled`)로 거절하고 블록을 읽지 않는다. 이미 있는 목록 읽기와 결과 남기기, 다시 시키기는 그대로 된다.
+
 ## 변경 기록
 
 ### 2026-12-23 · #2586 새 프로바이더의 봇 연결
@@ -5383,3 +5404,6 @@ PA03이 브라우저의 복귀 응답을 놓치지 않도록 §7.6과 §26.10에
 ### 2026-12-25 · #3192 끊긴 휴대폰의 줄 선 말 멈추기
 
 §7.4와 §7.6에 멈춘 말(`held`)을 더하고 §20.2에 확인함 알림을 더했다. 휴대폰 연결을 끊거나 권한을 줄였을 때 그 휴대폰의 남은 예약을 어떻게 할지 정해져 있지 않았다. 이제 멈춰 두고 소유자만 보내거나 지우며, 확인함에 대화마다 한 줄을 올린다. 멈춘 말이 있는 대화와 그 프로젝트는 보관을 막는다. 소유자가 2026-12-25에 정했다(`#3192`).
+### 2026-12-25 · #3223 직접 확인 결과 저장
+
+§56를 더하고 §7.6, §20.2, §28을 맞췄다. 이전에는 사람이 확인한 결과를 저장할 곳이 없었다. 이제 대화마다 확인 목록과 결과를 남기고, 코드가 바뀌면 옛 결과로 알린다. 완료 판정은 바뀌지 않는다.

@@ -1228,11 +1228,11 @@ fn turn_effort_patch_on_conn(
         .unwrap_or(TurnEffortPatch::Unchanged))
 }
 
-struct MutableSessionRow {
-    role: String,
+pub(crate) struct MutableSessionRow {
+    pub(crate) role: String,
     root_thread_id: Option<String>,
     title: Option<String>,
-    status: String,
+    pub(crate) status: String,
     provider: String,
     account_id: Option<String>,
     model: Option<String>,
@@ -1240,11 +1240,11 @@ struct MutableSessionRow {
     autonomy: String,
     progress: Option<String>,
     plan_mode: bool,
-    archived_at: Option<String>,
+    pub(crate) archived_at: Option<String>,
     start_meta: Option<String>,
 }
 
-fn ensure_session_mutable(
+pub(crate) fn ensure_session_mutable(
     conn: &Connection,
     session_id: &str,
 ) -> Result<MutableSessionRow, DbError> {

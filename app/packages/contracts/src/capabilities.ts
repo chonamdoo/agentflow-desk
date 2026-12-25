@@ -93,6 +93,7 @@ export const CapabilityId = z.enum([
   "sessions.pm_work_tasks",
   "sessions.completion_checks",
   "sessions.results",
+  "sessions.human_checks",
 ]);
 export type CapabilityId = z.infer<typeof CapabilityId>;
 
