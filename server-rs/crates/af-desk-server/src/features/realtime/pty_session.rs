@@ -917,11 +917,8 @@ mod unix_pty {
                             rows,
                         )
                         .await;
-                        if ws
-                            .send(Message::Text(ready.to_string().into()))
-                            .await
-                            .is_err()
-                        {
+                        let ready_frame = control_frame_text(&ready);
+                        if ws.send(Message::Text(ready_frame.into())).await.is_err() {
                             return;
                         }
                         let opened = control_frame_text(&json!({
@@ -968,11 +965,8 @@ mod unix_pty {
                             rows,
                         )
                         .await;
-                        if ws
-                            .send(Message::Text(ready.to_string().into()))
-                            .await
-                            .is_err()
-                        {
+                        let ready_frame = control_frame_text(&ready);
+                        if ws.send(Message::Text(ready_frame.into())).await.is_err() {
                             return;
                         }
                         let opened = control_frame_text(&json!({
@@ -1031,11 +1025,8 @@ mod unix_pty {
                 )
                 .await;
                 let mut ready_env = extract_ready_env(&ready);
-                if ws
-                    .send(Message::Text(ready.to_string().into()))
-                    .await
-                    .is_err()
-                {
+                let ready_frame = control_frame_text(&ready);
+                if ws.send(Message::Text(ready_frame.into())).await.is_err() {
                     return;
                 }
 
