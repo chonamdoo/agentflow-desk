@@ -23,7 +23,7 @@ Read-only baseline for `Coding`/`CodeReview` turns in any language.
 2. **Change size**: Keep functions, modules, and diffs small; avoid mechanical splits.
 3. **Regression**: Run relevant tests; add a repro test for bug fixes.
 4. **Security**: Check validation, auth boundaries, data exposure, and secrets/tokens.
-5. **Accuracy**: Cover happy path, boundaries, failures, and concurrency.
+5. **Accuracy**: Meet requirements on happy path, boundaries, failures, and concurrency.
 6. **Scope**: Change only what was asked; skip unrelated refactors or formatting.
 7. **Quality**: Write readable, testable code with clear intent.
 8. **Maintainability**: Limit blast radius; drop unnecessary deps and complexity.
@@ -46,7 +46,7 @@ Read-only baseline for `Coding`/`CodeReview` turns in any language.
 - Express intent via names, types, and structure. No narrative comments, banners, commented-out code, workaround excuses, or surprise prose.
 - Only 5 exceptions (drop anything doubtful):
   1. Legal/license headers.
-  2. Non-obvious external dep, OS, kernel, vendor, or protocol constraints you cannot change.
+  2. Non-obvious external dep/OS/kernel/vendor/protocol constraint (refactor internal surprises instead).
   3. Formatter-only skip directives. All lint, warning, and type suppressions are forbidden.
   4. Public API contract docs.
   5. Issue/RFC/spec links for constraints unexpressible in code.
@@ -56,8 +56,8 @@ Read-only baseline for `Coding`/`CodeReview` turns in any language.
 
 - **Defect-first gate**: Name the concrete defect missed by E2E/journey tests, linters, or types; else skip the test.
 - **Match level to risk**: Unit-test pure domain invariants (idempotency, auth, state transitions, recovery, data preservation, concurrency, security), bug repros, algorithms, parsers, policy engines, or state machines. Cover UI, wiring, CRUD, and config via one real-server E2E/journey test plus static checks.
-- **Reject low-value tests**: No mock-echo, constant/token mirrors, internal call-order checks, or source-grep tests suited for linters.
-- **Retirement (Unship)**: Delete temporary guard/mutation/regression tests once types, linters, or model tests enforce them. Fold issue regressions into owning domain suites, not per-issue files.
+- **Reject low-value tests**: No mock-echo, constant/token mirrors, call-order checks, or source-grep tests for linters.
+- **Retirement (Unship)**: Drop guard/mutation/regression tests once types, linters, or model tests enforce them. Fold regressions into owning suites.
 
 ### Mock boundaries
 
@@ -70,4 +70,4 @@ Read-only baseline for `Coding`/`CodeReview` turns in any language.
 
 - **External verification**: Confirm with code, logs, runnable tests, and linters. No weakened tests or skip/xfail; prefer checks that fail if the guard is disabled.
 - **Honest reporting**: Cite only inspected `file:line`, commands, and outputs as facts; mark unrun/failed checks unverified.
-- **Measured UI layout verification**: For UI layout edits, measure rendered bounding boxes before/after across item counts (empty/small/medium/large), viewport widths, wrapping, vertical crushing, and symmetric padding (`|top - bottom| <= 1.5px`). Remove probes before committing.
+- **Measured UI layout verification**: For layout edits, measure rendered bounding boxes before/after in the real rendering engine; do not infer from styling code alone. Check counts (empty/small/medium/large), widths, wrapping, crushing, and padding (`|top - bottom| <= 1.5px`). Remove probes.

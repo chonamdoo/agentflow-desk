@@ -9,9 +9,9 @@ metadata:
 
 # Code Review
 
-Two-axis read-only review against a fixed baseline. Apply mandatory `coding-and-review-principles` for core checks, no-comments/no-suppression, no-over-testing/lifecycle, and verification rules instead of repeating them here.
+Two-axis read-only review against a fixed baseline. Apply `coding-and-review-principles` for core checks and no-comments/no-suppression rules when available.
 
-- **Standards** — repo standards + judgement-call smell baseline.
+- **Standards** — repo standards + judgement-call smell baseline + test discipline.
 - **Spec** — fidelity to originating issue, PRD, or spec.
 
 ## Process
@@ -51,7 +51,10 @@ Gather documented repo standards (`AGENTS.md`, `CODING_STANDARDS.md`, `CONTRIBUT
 - **Middle Man**: mostly forwards calls → call target directly.
 - **Refused Bequest**: subtype ignores contract → compose.
 
-For core checks, no-comments, low-value tests, and test retirement, apply `coding-and-review-principles`.
+**Test discipline**:
+- **Defect-first gate**: Flag tests that protect no concrete defect beyond E2E, linters, or types; unit tests belong on domain invariants, bug repros, algorithms, parsers, policy, or state machines.
+- **Low-value tests (`blocking`)**: Reject constant/token mirrors, mock-echo checks, source-grep tests suited for linters, and standalone per-issue files.
+- **Test retirement (Unship)**: Flag temporary guard, mutation, or regression tests superseded by types, linters, or model checks.
 
 ### 4. Dispatch both axes independently
 
@@ -60,7 +63,7 @@ If phase reviewer artifacts already exist, skip to step 5. Otherwise run Standar
 Include in both prompts:
 > Perform the assigned axis directly against the supplied snapshot. Do not invoke code-review again or delegate to additional agents. Review read-only; return findings rather than applying fixes.
 
-- **Standards**: pass snapshot, revisions, commits, standards sources, and the full smell baseline. Report per file/hunk: (a) documented-standard breaches (`file + rule`, `blocking` for defects/hard violations, `advisory` otherwise); (b) smell hits (`advisory`, quoted hunk).
+- **Standards**: pass snapshot, revisions, commits, standards sources, plus smell baseline and test discipline verbatim. Report per file/hunk: (a) documented-standard or test-discipline breaches (`file + rule`, `blocking` for defects/hard violations, `advisory` otherwise); (b) smell hits (`advisory`, quoted hunk).
 - **Spec**: pass snapshot, revisions, commits, and spec. Report: (a) missing/partial requirements (`blocking` if acceptance fails); (b) unrequested scope creep (`advisory` unless risky); (c) wrong implementation (`blocking`), quoting exact spec line. Skip if no spec (`no spec available`).
 
 ### 5. Verify, aggregate, and report verdict

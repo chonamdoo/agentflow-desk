@@ -2575,6 +2575,19 @@ async fn manifestless_languages_and_db_design_select_task_skills_without_implici
             af_desk_db::UsageInitiatorKind::Unknown,
         )
         .expect("review session");
+    let cpp_coding_fallback = prepare_session_turn_context(
+        &db,
+        &env.data_dir,
+        &review_sess,
+        &review_sess.cwd,
+        "Review helper.cpp changes",
+    )
+    .await;
+    assert!(
+        cpp_coding_fallback.loaded_receipt.is_empty(),
+        "manifestless prompt without code-review phrase falls back to Coding with 0 unhooked skills: {:?}",
+        cpp_coding_fallback.loaded_receipt
+    );
     let cpp_review = prepare_session_turn_context(
         &db,
         &env.data_dir,
