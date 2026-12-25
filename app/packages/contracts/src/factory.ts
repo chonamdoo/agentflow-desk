@@ -160,6 +160,62 @@ export function fromServerLimitNames(raw: unknown): unknown {
   return limits;
 }
 
+export function toServerLimitNames(
+  limits: z.input<typeof FactoryLimits>,
+  watchTimeoutMin?: number,
+): Record<string, unknown> {
+  const mainCiWatchSeconds =
+    limits.mainCiWatchSeconds !== undefined
+      ? limits.mainCiWatchSeconds
+      : watchTimeoutMin !== undefined
+        ? watchTimeoutMin * 60
+        : undefined;
+  const out: Record<string, unknown> = {};
+  if (limits.maxConcurrentSessions !== undefined) {
+    out.maxConcurrentBuilds = limits.maxConcurrentSessions;
+  }
+  if (limits.maxOpenPrs !== undefined) {
+    out.maxOpenPrs = limits.maxOpenPrs;
+  }
+  if (limits.dailyBudget?.usd !== undefined) {
+    out.dailyBudgetUsd = limits.dailyBudget.usd;
+  }
+  if (limits.itemBudget?.usd !== undefined) {
+    out.itemBudgetUsd = limits.itemBudget.usd;
+  }
+  if (limits.pauseAfterConsecutiveFailures !== undefined) {
+    out.consecutiveFailureLimit = limits.pauseAfterConsecutiveFailures;
+  }
+  if (limits.maxReviewableLines !== undefined) {
+    out.maxReviewableLines = limits.maxReviewableLines;
+  }
+  if (limits.maxReviewableFiles !== undefined) {
+    out.maxReviewableFiles = limits.maxReviewableFiles;
+  }
+  if (limits.protectedPaths !== undefined) {
+    out.protectedPaths = limits.protectedPaths;
+  }
+  if (limits.trustedAuthors !== undefined) {
+    out.trustedAuthors = limits.trustedAuthors;
+  }
+  if (limits.intakeBatchLimit !== undefined) {
+    out.intakeBatchLimit = limits.intakeBatchLimit;
+  }
+  if (limits.ciGraceSeconds !== undefined) {
+    out.ciGraceSeconds = limits.ciGraceSeconds;
+  }
+  if (mainCiWatchSeconds !== undefined) {
+    out.mainCiWatchSeconds = mainCiWatchSeconds;
+  }
+  if (limits.autoMerge !== undefined) {
+    out.autoMerge = limits.autoMerge;
+  }
+  if (limits.specApproval !== undefined) {
+    out.specApproval = limits.specApproval;
+  }
+  return out;
+}
+
 /**
  * State of a project's factory loop. `draining`: the kill switch's "Finish current work, then
  * stop" is running (`FactoryLoop.drain`): no new work starts, the work in flight carries on to the

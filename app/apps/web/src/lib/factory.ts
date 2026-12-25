@@ -189,11 +189,16 @@ export function useVision(projectId: string) {
   });
 }
 
+export const AUTO_MERGE_UNAVAILABLE_REASON = "이 공장에서는 자동 머지 기능을 사용할 수 없어요.";
+export const SERVER_UNSUPPORTED_SETTING_REASON =
+  "서버가 아직 이 설정을 저장하거나 적용하지 않아요.";
+
 const MODE_ERRORS: Record<string, string> = {
   not_a_github_project: "The software and dark factory need a GitHub project.",
   vision_required: "Write and save the vision file first.",
   limits_required: "Set the factory limits first.",
   budget_required: "Set a daily budget (dollars or tokens).",
+  auto_merge_unavailable: AUTO_MERGE_UNAVAILABLE_REASON,
 };
 
 /** A readable reason for a refused mode switch. */

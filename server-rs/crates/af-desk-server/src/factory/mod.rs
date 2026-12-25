@@ -26,11 +26,12 @@ use af_desk_db::post_merge_watch::LimitsWriter;
 use af_desk_db::settings::try_read_settings_json;
 use af_desk_db::write::{GlobalFactoryCommand, new_uuid, now_iso};
 use af_factory_core::{
-    BoardRunCheck, FactoryLimits, IssueRef, ItemEvent, ItemStage, LimitValidationError, LoopPhase,
-    Rejected, RevertCommit, SpecDecision, Timestamp, WorkType, admit_issue, classify_by_labels,
+    AUTO_MERGE_UNAVAILABLE_MESSAGE, BoardRunCheck, FactoryLimits, FactoryLimitsInputError,
+    IssueRef, ItemEvent, ItemStage, LimitValidationError, LoopPhase, Rejected, RevertCommit,
+    SpecDecision, Timestamp, WorkType, admit_issue, classify_by_labels,
     merge_protected_paths_into_limits, next as next_factory_item_state,
     parse_reverted_shas_from_commit_message, parse_vision_protected_paths,
-    validate_limits_for_mode,
+    validate_factory_limits_json, validate_limits_for_mode,
 };
 use af_protocol::factory::FactorySpotCheckRequest;
 use bytes::Bytes;
@@ -150,6 +151,58 @@ pub(crate) fn refused_health_address(limits: Option<&Value>) -> Option<String> {
         .map(|reason| format!("Invalid limits.postMergeWatch.healthUrl: {reason}"))
 }
 
+pub(crate) fn validate_factory_settings_write(
+    limits: Option<&Value>,
+    tuning: Option<&Value>,
+) -> Result<Option<Option<u8>>, (StatusCode, &'static str, String)> {
+    if let Some(lim) = limits {
+        if let Err(err) = validate_factory_limits_json(lim) {
+            let status = match err {
+                FactoryLimitsInputError::InvalidRequest(_) => StatusCode::BAD_REQUEST,
+                FactoryLimitsInputError::AutoMergeUnavailable => StatusCode::CONFLICT,
+            };
+            return Err((status, err.code(), err.to_string()));
+        }
+        if let Some(reason) = refused_health_address(Some(lim)) {
+            return Err((StatusCode::BAD_REQUEST, "invalid_request", reason));
+        }
+    }
+    let Some(tuning_val) = tuning else {
+        return Ok(None);
+    };
+    if tuning_val.is_null() {
+        return Ok(Some(None));
+    }
+    let Some(tuning_obj) = tuning_val.as_object() else {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "tuning must be an object or null".to_string(),
+        ));
+    };
+    for key in tuning_obj.keys() {
+        if key != "spotCheckPercent" {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                format!("Unknown factory tuning key: {key}"),
+            ));
+        }
+    }
+    match tuning_obj.get("spotCheckPercent") {
+        None => Ok(None),
+        Some(Value::Null) => Ok(Some(None)),
+        Some(value) => match value.as_u64().filter(|n| *n <= 100) {
+            Some(n) => Ok(Some(Some(n as u8))),
+            None => Err((
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "tuning.spotCheckPercent must be an integer from 0 to 100 or null".to_string(),
+            )),
+        },
+    }
+}
+
 fn resolve_effective_limits(
     requested: Option<&Value>,
     stored: Option<&Value>,
@@ -170,10 +223,9 @@ fn limit_validation_error_response(
             StatusCode::CONFLICT,
             "A positive dailyBudgetUsd limit is required before enabling software_factory or dark_factory mode",
         ),
-        LimitValidationError::AutoMergeUnavailable => (
-            StatusCode::CONFLICT,
-            "autoMerge is not available in this factory",
-        ),
+        LimitValidationError::AutoMergeUnavailable => {
+            (StatusCode::CONFLICT, AUTO_MERGE_UNAVAILABLE_MESSAGE)
+        }
         LimitValidationError::InvalidItemBudget => (
             StatusCode::BAD_REQUEST,
             "itemBudgetUsd must be a positive finite number",
@@ -454,6 +506,25 @@ async fn handle_project_autonomy_put(
         Ok(v) => v,
         Err(r) => return *r,
     };
+    let Some(body_obj) = body.as_object() else {
+        return ctx.err(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "request body must be an object",
+        );
+    };
+    for key in body_obj.keys() {
+        if !matches!(
+            key.as_str(),
+            "mode" | "autonomyMode" | "limits" | "factoryLimits" | "tuning"
+        ) {
+            return ctx.err(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                &format!("Unknown autonomy setting key: {key}"),
+            );
+        }
+    }
     let raw_mode = body
         .get("mode")
         .or_else(|| body.get("autonomyMode"))
@@ -474,45 +545,18 @@ async fn handle_project_autonomy_put(
         .get("limits")
         .or_else(|| body.get("factoryLimits"))
         .cloned();
-    if let Some(ref lim) = limits
-        && !lim.is_null()
-        && !lim.is_object()
+    if let Some(extra_limits) = body
+        .get("factoryLimits")
+        .filter(|_| body.get("limits").is_some())
+        && let Err((status, code, msg)) = validate_factory_settings_write(Some(extra_limits), None)
     {
-        return ctx.err(
-            StatusCode::BAD_REQUEST,
-            "invalid_request",
-            "limits must be an object or null",
-        );
+        return ctx.err(status, code, &msg);
     }
-    if let Some(reason) = refused_health_address(limits.as_ref()) {
-        return ctx.err(StatusCode::BAD_REQUEST, "invalid_request", &reason);
-    }
-
-    if body
-        .get("tuning")
-        .is_some_and(|t| !t.is_object() && !t.is_null())
-    {
-        return ctx.err(
-            StatusCode::BAD_REQUEST,
-            "invalid_request",
-            "tuning must be an object or null",
-        );
-    }
-    let spot_check_percent = match body.pointer("/tuning/spotCheckPercent") {
-        None if body.get("tuning") == Some(&Value::Null) => Some(None),
-        None => None,
-        Some(Value::Null) => Some(None),
-        Some(value) => match value.as_u64().filter(|n| *n <= 100) {
-            Some(n) => Some(Some(n as u8)),
-            None => {
-                return ctx.err(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_request",
-                    "tuning.spotCheckPercent must be an integer from 0 to 100 or null",
-                );
-            }
-        },
-    };
+    let spot_check_percent =
+        match validate_factory_settings_write(limits.as_ref(), body.get("tuning")) {
+            Ok(percent) => percent,
+            Err((status, code, msg)) => return ctx.err(status, code, &msg),
+        };
     let requires_autonomous_gate = matches!(mode, "software_factory" | "dark_factory");
     if requires_autonomous_gate {
         let flags = match read_global_factory_flags(ctx.data_dir) {

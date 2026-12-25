@@ -22,11 +22,13 @@ pub use events::{
     SpecDecision, WaitingKind, admit_issue, next,
 };
 pub use limits::{
-    AutonomyMode, DEFAULT_CI_GRACE_SECONDS, DEFAULT_CONSECUTIVE_FAILURE_LIMIT,
-    DEFAULT_INTAKE_BATCH_LIMIT, DEFAULT_MAIN_CI_WATCH_SECONDS, DEFAULT_MAX_CONCURRENT_BUILDS,
-    DEFAULT_MAX_OPEN_PRS, DEFAULT_MAX_REVIEWABLE_FILES, DEFAULT_MAX_REVIEWABLE_LINES,
-    DEFAULT_PROTECTED_PATHS, FACTORY_INTAKE_LABEL, FactoryLimits, LimitValidationError,
-    PUBLISH_MAX_ATTEMPTS, PostMergeWatch, validate_limits_for_mode,
+    AUTO_MERGE_UNAVAILABLE_MESSAGE, AutonomyMode, DEFAULT_CI_GRACE_SECONDS,
+    DEFAULT_CONSECUTIVE_FAILURE_LIMIT, DEFAULT_INTAKE_BATCH_LIMIT, DEFAULT_MAIN_CI_WATCH_SECONDS,
+    DEFAULT_MAX_CONCURRENT_BUILDS, DEFAULT_MAX_OPEN_PRS, DEFAULT_MAX_REVIEWABLE_FILES,
+    DEFAULT_MAX_REVIEWABLE_LINES, DEFAULT_PROTECTED_PATHS, FACTORY_INTAKE_LABEL, FactoryLimits,
+    FactoryLimitsInputError, KNOWN_FACTORY_LIMIT_KEYS, LimitValidationError, PUBLISH_MAX_ATTEMPTS,
+    PostMergeWatch, filter_known_factory_limit_keys, validate_factory_limits_json,
+    validate_limits_for_mode,
 };
 pub use metrics::{
     EventRecord, FactoryMetrics, ItemCostRecord, MIN_SHA_PREFIX_LEN, MergedCommit, MetricsExtras,

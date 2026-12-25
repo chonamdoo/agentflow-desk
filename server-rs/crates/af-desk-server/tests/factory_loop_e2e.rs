@@ -3013,7 +3013,7 @@ async fn ready_t10_head_drift_returns_to_verifying_gates_and_resolves_ready_inbo
 async fn ready_verifying_pr_merged_transitions_to_merged_without_leaking_open_pr_slot() {
     let env = BuildEnv::new_with_db_inbox(
         "ready-verifying-merged",
-        json!({ "dailyBudgetUsd": 20.0, "maxOpenPrs": 1, "maxConcurrent": 1 }),
+        json!({ "dailyBudgetUsd": 20.0, "maxOpenPrs": 1, "maxConcurrentBuilds": 1 }),
     )
     .await;
     let sha_gates = "e".repeat(40);
@@ -3099,7 +3099,7 @@ async fn ready_verifying_pr_merged_transitions_to_merged_without_leaking_open_pr
 async fn merge_commit_is_recorded_instead_of_pr_head_and_waits_until_github_reports_it() {
     let env = BuildEnv::new_with_db_inbox(
         "merge-commit",
-        json!({ "dailyBudgetUsd": 20.0, "maxOpenPrs": 1, "maxConcurrent": 1 }),
+        json!({ "dailyBudgetUsd": 20.0, "maxOpenPrs": 1, "maxConcurrentBuilds": 1 }),
     )
     .await;
     let head = "e".repeat(40);
@@ -5287,7 +5287,7 @@ async fn retry_mode_semantics_and_structured_409_conflicts() {
 async fn scout_and_tick_routes_execute_real_intake_and_report_accurate_counts() {
     let env = BuildEnv::new(
         "scout-tick-real",
-        json!({ "dailyBudgetUsd": 40.0, "maxConcurrent": 1 }),
+        json!({ "dailyBudgetUsd": 40.0, "maxConcurrentBuilds": 1 }),
     )
     .await;
 
@@ -5309,7 +5309,7 @@ async fn scout_and_tick_routes_execute_real_intake_and_report_accurate_counts() 
         &format!("/api/projects/{}/autonomy", env.pid),
         Some(json!({
             "mode": "dark_factory",
-            "limits": { "dailyBudgetUsd": 40.0, "maxConcurrent": 1 }
+            "limits": { "dailyBudgetUsd": 40.0, "maxConcurrentBuilds": 1 }
         })),
     )
     .await;
