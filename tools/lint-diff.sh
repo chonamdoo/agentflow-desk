@@ -31,7 +31,20 @@ exec_debug_fallback() {
   exec_lint "$FB_BIN" "$@"
 }
 
+PRINT_BIN_PATH=0
+if [ "${1:-}" = "--print-bin-path" ]; then
+  PRINT_BIN_PATH=1
+  shift
+  if [ "${1:-}" = "--repo-root" ] && [ "$#" -ge 2 ] && [ -n "$2" ]; then
+    REPO_ROOT=$(CDPATH= cd -- "$2" 2>/dev/null && pwd) || exit 1
+    shift 2
+  fi
+fi
+
 if [ "${AF_LINT_FAST_OFF:-0}" = "1" ] || [ "${AFDESK_B_OFF:-0}" = "1" ] || [ "${AF_B_OFF:-0}" = "1" ]; then
+  if [ "$PRINT_BIN_PATH" -eq 1 ]; then
+    exit 1
+  fi
   exec_debug_fallback "$@"
 fi
 
@@ -45,6 +58,9 @@ elif [ -n "${HOME:-}" ]; then
   TARGET_DIR="$HOME/.cache/af-desk-lint-target"
   CACHE_ROOT="$TARGET_DIR/.af-adr-lint-cache"
 else
+  if [ "$PRINT_BIN_PATH" -eq 1 ]; then
+    exit 1
+  fi
   exec_debug_fallback "$@"
 fi
 
@@ -54,34 +70,51 @@ if command -v sha256sum >/dev/null 2>&1; then
 elif command -v shasum >/dev/null 2>&1; then
   HASH_KIND="shasum"
 else
-  exec_debug_fallback "$@"
-fi
-
-LOCK_KIND=""
-if command -v lockf >/dev/null 2>&1; then
-  LOCK_KIND="lockf"
-elif command -v flock >/dev/null 2>&1; then
-  LOCK_KIND="flock"
-else
+  if [ "$PRINT_BIN_PATH" -eq 1 ]; then
+    exit 1
+  fi
   exec_debug_fallback "$@"
 fi
 
 if [ ! -f "$REPO_ROOT/server-rs/Cargo.toml" ] || [ ! -f "$REPO_ROOT/server-rs/Cargo.lock" ] || [ ! -f "$REPO_ROOT/server-rs/crates/af-adr-lint/Cargo.toml" ]; then
+  if [ "$PRINT_BIN_PATH" -eq 1 ]; then
+    exit 1
+  fi
   exec_debug_fallback "$@"
 fi
 
 BIN_DIR="$CACHE_ROOT/bin"
 LOCK_FILE="$CACHE_ROOT/build.lock"
-if ! mkdir -p -- "$BIN_DIR" 2>/dev/null; then
-  exec_debug_fallback "$@"
-fi
-PROBE_CACHE="$CACHE_ROOT/.write-probe.$$"
-PROBE_BIN="$BIN_DIR/.write-probe.$$"
-if ! (umask 077 && : > "$PROBE_CACHE" && : > "$PROBE_BIN") 2>/dev/null; then
+if [ "$PRINT_BIN_PATH" -eq 1 ]; then
+  [ -d "$BIN_DIR" ] || exit 1
+  HAS_ANY_BIN=0
+  for cand in "$BIN_DIR"/af-adr-lint-*; do
+    if [ -f "$cand" ] && [ -x "$cand" ]; then
+      HAS_ANY_BIN=1
+      break
+    fi
+  done
+  [ "$HAS_ANY_BIN" -eq 1 ] || exit 1
+else
+  LOCK_KIND=""
+  if command -v lockf >/dev/null 2>&1; then
+    LOCK_KIND="lockf"
+  elif command -v flock >/dev/null 2>&1; then
+    LOCK_KIND="flock"
+  else
+    exec_debug_fallback "$@"
+  fi
+  if ! mkdir -p -- "$BIN_DIR" 2>/dev/null; then
+    exec_debug_fallback "$@"
+  fi
+  PROBE_CACHE="$CACHE_ROOT/.write-probe.$$"
+  PROBE_BIN="$BIN_DIR/.write-probe.$$"
+  if ! (umask 077 && : > "$PROBE_CACHE" && : > "$PROBE_BIN") 2>/dev/null; then
+    rm -f -- "$PROBE_CACHE" "$PROBE_BIN" 2>/dev/null || true
+    exec_debug_fallback "$@"
+  fi
   rm -f -- "$PROBE_CACHE" "$PROBE_BIN" 2>/dev/null || true
-  exec_debug_fallback "$@"
 fi
-rm -f -- "$PROBE_CACHE" "$PROBE_BIN" 2>/dev/null || true
 
 if [ -n "${CARGO_BUILD_TARGET:-}" ]; then
   BUILT_BIN="$TARGET_DIR/$CARGO_BUILD_TARGET/release/af-adr-lint"
@@ -179,19 +212,35 @@ fi
 
 LC_ALL=C sort -- "$LIST_RAW" > "$LIST_SORTED" || exit 1
 
-while IFS= read -r rel; do
-  [ -n "$rel" ] || continue
-  [ -f "$REPO_ROOT/$rel" ] || exit 1
-  DIGEST=$(extract_hex64 "$REPO_ROOT/$rel") || exit 1
-  printf "%s  %s\n" "$DIGEST" "$rel" >> "$KEY_INPUT" || exit 1
-done < "$LIST_SORTED"
+(
+  cd "$REPO_ROOT"
+  set --
+  while IFS= read -r rel; do
+    [ -n "$rel" ] || continue
+    [ -f "$rel" ] || exit 1
+    set -- "$@" "$rel"
+  done < "$LIST_SORTED"
+  [ "$#" -gt 0 ] || exit 1
+  case "$HASH_KIND" in
+    sha256sum) sha256sum -- "$@" ;;
+    shasum) shasum -a 256 -- "$@" ;;
+    *) exit 1 ;;
+  esac
+) >> "$KEY_INPUT" || exit 1
 
 FINAL_KEY=$(extract_hex64 "$KEY_INPUT") || exit 1
 printf "%s\n" "$FINAL_KEY"
 '
 
+KEY_TMP_DIR="$CACHE_ROOT"
+if [ "$PRINT_BIN_PATH" -eq 1 ]; then
+  KEY_TMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/af-lint-key.XXXXXX" 2>/dev/null || true)
+  [ -n "$KEY_TMP_DIR" ] || exit 1
+  trap 'rm -rf -- "$KEY_TMP_DIR"' EXIT INT TERM HUP
+fi
+
 KEY=""
-if KEY=$(sh -c "$KEY_HELPER" _ "$REPO_ROOT" "$HASH_KIND" "$CACHE_ROOT" "$EFF_LTO" "$EFF_CGU" 2>/dev/null); then
+if KEY=$(sh -c "$KEY_HELPER" _ "$REPO_ROOT" "$HASH_KIND" "$KEY_TMP_DIR" "$EFF_LTO" "$EFF_CGU" 2>/dev/null); then
   case "$KEY" in
     *[!0-9a-f]*|"") KEY="" ;;
   esac
@@ -200,6 +249,18 @@ if KEY=$(sh -c "$KEY_HELPER" _ "$REPO_ROOT" "$HASH_KIND" "$CACHE_ROOT" "$EFF_LTO
   fi
 else
   KEY=""
+fi
+
+if [ "$PRINT_BIN_PATH" -eq 1 ]; then
+  rm -rf -- "$KEY_TMP_DIR"
+  trap - EXIT INT TERM HUP
+  [ -n "$KEY" ] || exit 1
+  CACHED_BIN="$BIN_DIR/af-adr-lint-$KEY"
+  if [ -f "$CACHED_BIN" ] && [ -x "$CACHED_BIN" ]; then
+    printf '%s\n' "$CACHED_BIN"
+    exit 0
+  fi
+  exit 1
 fi
 
 if [ -z "$KEY" ]; then
@@ -290,7 +351,7 @@ while [ "$ATTEMPT" -le 2 ]; do
     mv -f -- "$TMP_BIN" "$DEST_BIN"
     TMP_BIN=""
 
-    ls -1t -- "$BIN_DIR"/af-adr-lint-* 2>/dev/null | {
+    ls -1dt -- "$BIN_DIR"/af-adr-lint-* 2>/dev/null | {
       SEEN=0
       while IFS= read -r old_bin; do
         [ -f "$old_bin" ] || continue

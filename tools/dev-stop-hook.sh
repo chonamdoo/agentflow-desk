@@ -482,28 +482,6 @@ mark_unfixable() {
   fi
 }
 
-pick_newest_exec() {
-  cache_dir="$1"
-  [ -d "$cache_dir" ] || return 1
-  set -- "$cache_dir"/af-adr-lint-*
-  [ -e "$1" ] || [ -L "$1" ] || return 1
-  if [ "$#" -eq 1 ]; then
-    [ -f "$1" ] && [ -x "$1" ] || return 1
-    printf '%s' "$1"
-    return 0
-  fi
-  best=$(
-    ls -1t -- "$@" 2>/dev/null | while IFS= read -r cand; do
-      if [ -f "$cand" ] && [ -x "$cand" ]; then
-        printf '%s\n' "$cand"
-        break
-      fi
-    done
-  )
-  [ -n "$best" ] || return 1
-  printf '%s' "$best"
-}
-
 resolve_af_adr_lint_bin() {
   LINT_BIN=""
   LINT_BIN_STATE="missing"
@@ -516,54 +494,67 @@ resolve_af_adr_lint_bin() {
     LINT_BIN_STATE="missing_explicit"
     return 1
   fi
-  if [ -n "${XDG_CACHE_HOME:-}" ]; then
-    cache_base="$XDG_CACHE_HOME"
-  elif [ -n "${HOME:-}" ]; then
-    cache_base="$HOME/.cache"
-  else
-    cache_base=""
+  LINTER="$REPO_ROOT/tools/lint-diff.sh"
+  [ -f "$LINTER" ] && [ -r "$LINTER" ] || return 1
+  cand=$(sh "$LINTER" --print-bin-path --repo-root "$REPO_ROOT" 2>/dev/null || true)
+  if [ -n "$cand" ] && [ -f "$cand" ] && [ -x "$cand" ]; then
+    LINT_BIN="$cand"
+    LINT_BIN_STATE="found"
+    return 0
   fi
-  if [ -n "$cache_base" ]; then
-    if cand=$(pick_newest_exec "$cache_base/agentflow-desk/af-adr-lint/bin") && [ -n "$cand" ]; then
-      LINT_BIN="$cand"
-      LINT_BIN_STATE="found"
-      return 0
-    fi
-  fi
-  if [ -n "${CARGO_TARGET_DIR:-}" ]; then
-    if cand=$(pick_newest_exec "$CARGO_TARGET_DIR/af-adr-lint-cache/bin") && [ -n "$cand" ]; then
-      LINT_BIN="$cand"
-      LINT_BIN_STATE="found"
-      return 0
-    fi
-  fi
-  if [ -n "$cache_base" ]; then
-    if cand=$(pick_newest_exec "$cache_base/af-desk-lint-target/.af-adr-lint-cache/bin") && [ -n "$cand" ]; then
-      LINT_BIN="$cand"
-      LINT_BIN_STATE="found"
-      return 0
-    fi
-  fi
-  for target_dir in "${CARGO_TARGET_DIR:-}" "$REPO_ROOT/server-rs/target"; do
-    [ -n "$target_dir" ] || continue
-    for profile in release debug; do
-      cand="$target_dir/$profile/af-adr-lint"
-      if [ -f "$cand" ] && [ -x "$cand" ]; then
-        LINT_BIN="$cand"
-        LINT_BIN_STATE="found"
-        return 0
-      fi
-    done
-  done
   return 1
 }
 
-is_lint_bin_stale() {
-  lint_bin="$1"
-  src_dir="$REPO_ROOT/server-rs/crates/af-adr-lint/src"
-  [ -d "$src_dir" ] || return 1
-  newer=$(find "$src_dir" -type f -newer "$lint_bin" 2>/dev/null | head -n 1 || true)
-  [ -n "$newer" ]
+classify_porcelain_changes() {
+  HAS_STAGED=0
+  HAS_UNSTAGED=0
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    case "$line" in
+      "?? "*|"!! "*) continue ;;
+      " "*) HAS_UNSTAGED=1 ;;
+      ?" "*) HAS_STAGED=1 ;;
+      *) HAS_STAGED=1; HAS_UNSTAGED=1; break ;;
+    esac
+  done <<EOF
+$PORCELAIN
+EOF
+}
+
+run_fast_diff_slice() {
+  diff_mode="$1"
+  slice_label="$2"
+  if command -v mktemp >/dev/null 2>&1; then
+    DIFF_TMP=$(mktemp "${TMPDIR:-/tmp}/af-stop-diff.XXXXXX" 2>/dev/null || true)
+  fi
+  if [ -z "$DIFF_TMP" ]; then
+    DIFF_TMP="${TMPDIR:-/tmp}/af-stop-diff.$$"
+    : > "$DIFF_TMP" 2>/dev/null || true
+  fi
+  if [ "$diff_mode" = "cached" ]; then
+    if ! git -C "$REPO_ROOT" -c core.quotepath=false diff --unified=3 --no-ext-diff --no-color --cached >"$DIFF_TMP" 2>>"$DIAG_TMP"; then
+      mark_unfixable "cannot read staged diff; fast lint did not run"
+      rm -f "$DIFF_TMP" 2>/dev/null || true
+      DIFF_TMP=""
+      return 1
+    fi
+  else
+    if ! git -C "$REPO_ROOT" -c core.quotepath=false diff --unified=3 --no-ext-diff --no-color >"$DIFF_TMP" 2>>"$DIAG_TMP"; then
+      mark_unfixable "cannot read working tree diff; fast lint did not run"
+      rm -f "$DIFF_TMP" 2>/dev/null || true
+      DIFF_TMP=""
+      return 1
+    fi
+  fi
+  if [ -s "$DIFF_TMP" ]; then
+    if ! "$LINT_BIN" --repo-root "$REPO_ROOT" --no-vertical-slice-dod --diff-file "$DIFF_TMP" </dev/null >>"$DIAG_TMP" 2>&1; then
+      printf 'dev-stop-hook: %s lint-diff reported violations; fix them and run '\''sh tools/lint-diff.sh --staged'\''.\n' "$slice_label" >>"$DIAG_TMP"
+      add_reason "${slice_label}_lint" "$slice_label lint-diff reported violations" "sh tools/lint-diff.sh --staged"
+    fi
+  fi
+  rm -f "$DIFF_TMP" 2>/dev/null || true
+  DIFF_TMP=""
+  return 0
 }
 
 run_legacy_staged_lint() {
@@ -589,48 +580,24 @@ run_fast_diff_lint() {
     run_legacy_staged_lint
     return 0
   fi
+  classify_porcelain_changes
+  if [ "$HAS_STAGED" -eq 0 ] && [ "$HAS_UNSTAGED" -eq 0 ]; then
+    return 0
+  fi
   if ! resolve_af_adr_lint_bin; then
     if [ "$LINT_BIN_STATE" = "missing_explicit" ]; then
       echo "dev-stop-hook: advisory: AF_ADR_LINT_BIN ($AF_ADR_LINT_BIN) is missing or not executable; skipping fast lint. Run 'sh tools/lint-diff.sh --staged' before commit." >&2
       return 0
     fi
-    echo "dev-stop-hook: advisory: no cached af-adr-lint binary found; skipping fast lint. Run 'sh tools/lint-diff.sh --staged' before commit." >&2
+    echo "dev-stop-hook: advisory: no cached af-adr-lint binary matches current source hash; skipping fast lint. Run 'sh tools/lint-diff.sh --staged' before commit." >&2
     return 0
   fi
-  if is_lint_bin_stale "$LINT_BIN"; then
-    echo "dev-stop-hook: advisory: cached af-adr-lint ($LINT_BIN) is older than server-rs/crates/af-adr-lint/src; skipping fast lint. Run 'sh tools/lint-diff.sh --staged' before commit." >&2
-    return 0
+  if [ "$HAS_STAGED" -eq 1 ]; then
+    run_fast_diff_slice cached staged || return 0
   fi
-  if command -v mktemp >/dev/null 2>&1; then
-    DIFF_TMP=$(mktemp "${TMPDIR:-/tmp}/af-stop-diff.XXXXXX" 2>/dev/null || true)
+  if [ "$HAS_UNSTAGED" -eq 1 ]; then
+    run_fast_diff_slice worktree unstaged || return 0
   fi
-  if [ -z "$DIFF_TMP" ]; then
-    DIFF_TMP="${TMPDIR:-/tmp}/af-stop-diff.$$"
-    : > "$DIFF_TMP" 2>/dev/null || true
-  fi
-  if ! git -C "$REPO_ROOT" -c core.quotepath=false diff --unified=3 --no-ext-diff --no-color HEAD >"$DIFF_TMP" 2>/dev/null; then
-    if ! git -C "$REPO_ROOT" rev-parse --verify HEAD >/dev/null 2>&1; then
-      if ! git -C "$REPO_ROOT" -c core.quotepath=false diff --unified=3 --no-ext-diff --no-color --cached >"$DIFF_TMP" 2>>"$DIAG_TMP"; then
-        mark_unfixable "cannot read staged diff; fast lint did not run"
-        rm -f "$DIFF_TMP" 2>/dev/null || true
-        DIFF_TMP=""
-        return 0
-      fi
-    else
-      mark_unfixable "cannot read working tree diff; fast lint did not run"
-      rm -f "$DIFF_TMP" 2>/dev/null || true
-      DIFF_TMP=""
-      return 0
-    fi
-  fi
-  if [ -s "$DIFF_TMP" ]; then
-    if ! "$LINT_BIN" --repo-root "$REPO_ROOT" --diff-file "$DIFF_TMP" </dev/null >>"$DIAG_TMP" 2>&1; then
-      printf '%s\n' "dev-stop-hook: staged/unstaged lint-diff reported violations; fix them and run 'sh tools/lint-diff.sh --staged'." >>"$DIAG_TMP"
-      add_reason "staged_lint" "staged/unstaged lint-diff reported violations" "sh tools/lint-diff.sh --staged"
-    fi
-  fi
-  rm -f "$DIFF_TMP" 2>/dev/null || true
-  DIFF_TMP=""
 }
 
 if [ "${AF_DESK_DEV_HOOKS:-0}" = "1" ]; then

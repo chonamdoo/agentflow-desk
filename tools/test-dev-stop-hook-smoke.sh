@@ -6,6 +6,8 @@ unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE GIT_CONFIG_PARAMETERS 
 
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 REPO_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
+ORIG_HOME="$HOME"
+ORIG_RUSTUP_HOME="${RUSTUP_HOME:-$ORIG_HOME/.rustup}"
 
 validate_project_config() {
   target_root="$1"
@@ -863,16 +865,15 @@ FAST_REPO="$TMP_DIR/fast-repo"
 git -C "$TMP_DIR" init -q "$FAST_REPO"
 git -C "$FAST_REPO" config user.email "test@example.com"
 git -C "$FAST_REPO" config user.name "Test"
-mkdir -p "$FAST_REPO/tools" "$FAST_REPO/server-rs/crates/af-adr-lint/src"
+mkdir -p "$FAST_REPO/tools" "$FAST_REPO/server-rs/crates/af-adr-lint/src" "$FAST_REPO/app/apps/web/src/components"
 cp "$REPO_ROOT/tools/dev-stop-hook.sh" "$FAST_REPO/tools/dev-stop-hook.sh"
+cp "$REPO_ROOT/tools/lint-diff.sh" "$FAST_REPO/tools/lint-diff.sh"
 printf 'pub fn a() {}\n' > "$FAST_REPO/sample.rs"
+printf 'export function Card() { return null; }\n' > "$FAST_REPO/app/apps/web/src/components/Card.tsx"
+printf '[workspace]\n' > "$FAST_REPO/server-rs/Cargo.toml"
+printf 'version = 4\n' > "$FAST_REPO/server-rs/Cargo.lock"
+printf '[package]\nname = "af-adr-lint"\n' > "$FAST_REPO/server-rs/crates/af-adr-lint/Cargo.toml"
 printf 'pub fn lint() {}\n' > "$FAST_REPO/server-rs/crates/af-adr-lint/src/lib.rs"
-cat > "$FAST_REPO/tools/lint-diff.sh" <<'EOF'
-#!/bin/sh
-echo "legacy lint-diff invoked" >&2
-exit 1
-EOF
-chmod +x "$FAST_REPO/tools/lint-diff.sh"
 FAKE_CARGO_DIR="$TMP_DIR/fake-cargo"
 mkdir -p "$FAKE_CARGO_DIR"
 cat > "$FAKE_CARGO_DIR/cargo" <<'EOF'
@@ -881,21 +882,27 @@ echo "FORBIDDEN_CARGO_BUILD" >&2
 exit 99
 EOF
 chmod +x "$FAKE_CARGO_DIR/cargo"
-git -C "$FAST_REPO" add sample.rs tools/dev-stop-hook.sh tools/lint-diff.sh server-rs/crates/af-adr-lint/src/lib.rs
+git -C "$FAST_REPO" add sample.rs app/apps/web/src/components/Card.tsx tools/dev-stop-hook.sh tools/lint-diff.sh server-rs/Cargo.toml server-rs/Cargo.lock server-rs/crates/af-adr-lint/Cargo.toml server-rs/crates/af-adr-lint/src/lib.rs
 git -C "$FAST_REPO" commit -q -m "init"
 
 FAST_BIN="$TMP_DIR/fake-af-adr-lint"
 cat > "$FAST_BIN" <<'EOF'
 #!/bin/sh
 diff_file=""
+skip_vs=0
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --diff-file) diff_file="$2"; shift 2 ;;
+    --no-vertical-slice-dod) skip_vs=1; shift ;;
     *) shift ;;
   esac
 done
 if [ -n "$diff_file" ] && grep -q 'BAD_COMMENT_TOKEN' "$diff_file"; then
   echo "[no-comments] sample.rs:2: forbidden comment" >&2
+  exit 1
+fi
+if [ -n "$diff_file" ] && [ "$skip_vs" -eq 0 ] && grep -q 'app/apps/web/src/components/' "$diff_file"; then
+  echo "[ADR-0029-VERTICAL-SLICE-DOD] Card.tsx:1: missing journey" >&2
   exit 1
 fi
 exit 0
@@ -914,49 +921,111 @@ expect_hook "fast path passes after unstaged fix claude" 0 "$(make_event claude 
 expect_hook "fast path passes after unstaged fix agy" 0 "$(make_event agy fast-u1 cont)" PATH="$FAKE_CARGO_DIR:$PATH" AF_DESK_DEV_HOOKS=1 AF_ADR_LINT_BIN="$FAST_BIN" sh "$FAST_REPO/tools/dev-stop-hook.sh" agy
 check_agy_json "fast path passes after unstaged fix agy" "allow_stop"
 
-printf 'BAD_COMMENT_TOKEN\n' >> "$FAST_REPO/sample.rs"
+printf 'export function Card() { return <span>ok</span>; }\n' > "$FAST_REPO/app/apps/web/src/components/Card.tsx"
+expect_hook "fast path skips vertical_slice_dod for UI tsx edit" 0 "$(make_event claude fast-ui first)" PATH="$FAKE_CARGO_DIR:$PATH" AF_DESK_DEV_HOOKS=1 AF_ADR_LINT_BIN="$FAST_BIN" sh "$FAST_REPO/tools/dev-stop-hook.sh" claude
+expect_hook "fast path skips vertical_slice_dod for UI tsx edit agy" 0 "$(make_event agy fast-ui first)" PATH="$FAKE_CARGO_DIR:$PATH" AF_DESK_DEV_HOOKS=1 AF_ADR_LINT_BIN="$FAST_BIN" sh "$FAST_REPO/tools/dev-stop-hook.sh" agy
+check_agy_json "fast path skips vertical_slice_dod for UI tsx edit agy" "allow_stop"
+git -C "$FAST_REPO" checkout -q -- app/apps/web/src/components/Card.tsx
+
+printf 'pub fn a() {}\nBAD_COMMENT_TOKEN\n' > "$FAST_REPO/sample.rs"
+git -C "$FAST_REPO" add sample.rs
+printf 'pub fn a() {}\n' > "$FAST_REPO/sample.rs"
+expect_hook "MM staged violation with reverted worktree blocks claude" 2 "$(make_event claude fast-mm first)" PATH="$FAKE_CARGO_DIR:$PATH" AF_DESK_DEV_HOOKS=1 AF_ADR_LINT_BIN="$FAST_BIN" sh "$FAST_REPO/tools/dev-stop-hook.sh" claude
+grep -q 'forbidden comment' "$TMP_DIR/stderr"
+expect_hook "MM staged violation with reverted worktree blocks agy" 0 "$(make_event agy fast-mm first)" PATH="$FAKE_CARGO_DIR:$PATH" AF_DESK_DEV_HOOKS=1 AF_ADR_LINT_BIN="$FAST_BIN" sh "$FAST_REPO/tools/dev-stop-hook.sh" agy
+check_agy_json "MM staged violation with reverted worktree blocks agy" "continue"
+grep -q 'forbidden comment' "$TMP_DIR/stderr"
+git -C "$FAST_REPO" reset -q HEAD sample.rs
+git -C "$FAST_REPO" checkout -q -- sample.rs
+
+compute_lint_key() {
+  target_repo="$1"
+  node -e '
+const fs = require("node:fs");
+const path = require("node:path");
+const crypto = require("node:crypto");
+const { execFileSync } = require("node:child_process");
+const root = process.argv[1];
+const os = execFileSync("uname", ["-sm"], { encoding: "utf8" }).trim();
+const rustc = execFileSync(process.env.RUSTC || "rustc", ["--version"], { encoding: "utf8" }).trim();
+const envLine = [
+  process.env.RUSTC || "",
+  process.env.RUSTFLAGS || "",
+  process.env.CARGO_ENCODED_RUSTFLAGS || "",
+  process.env.CARGO_BUILD_RUSTC_WRAPPER || "",
+  process.env.CARGO_BUILD_TARGET || "",
+  process.env.CARGO_PROFILE_RELEASE_OPT_LEVEL || "",
+  process.env.CARGO_PROFILE_RELEASE_LTO || "off",
+  process.env.CARGO_PROFILE_RELEASE_CODEGEN_UNITS || "16",
+  process.env.CARGO_PROFILE_RELEASE_STRIP || "",
+  process.env.CARGO_PROFILE_RELEASE_PANIC || "",
+].join("|");
+const files = [
+  "server-rs/Cargo.toml",
+  "server-rs/Cargo.lock",
+  "server-rs/crates/af-adr-lint/Cargo.toml",
+  "server-rs/crates/af-adr-lint/src/lib.rs",
+].sort();
+let keyIn = `profile=release\nos=${os}\nrustc=${rustc}\nenv=${envLine}\n`;
+for (const rel of files) {
+  const h = crypto.createHash("sha256").update(fs.readFileSync(path.join(root, rel))).digest("hex");
+  keyIn += `${h}  ${rel}\n`;
+}
+process.stdout.write(crypto.createHash("sha256").update(keyIn).digest("hex"));
+' "$target_repo"
+}
+
+EXACT_KEY=$(RUSTUP_HOME="$ORIG_RUSTUP_HOME" compute_lint_key "$FAST_REPO")
 FAKE_XDG="$TMP_DIR/xdg-cache"
-FAKE_CACHE_BIN_DIR="$FAKE_XDG/agentflow-desk/af-adr-lint/bin"
+FAKE_CACHE_BIN_DIR="$FAKE_XDG/af-desk-lint-target/.af-adr-lint-cache/bin"
 mkdir -p "$FAKE_CACHE_BIN_DIR"
-cat > "$FAKE_CACHE_BIN_DIR/af-adr-lint-old" <<'EOF'
-#!/bin/sh
-exit 0
-EOF
-chmod +x "$FAKE_CACHE_BIN_DIR/af-adr-lint-old"
+cp "$FAST_BIN" "$FAKE_CACHE_BIN_DIR/af-adr-lint-$EXACT_KEY"
+chmod +x "$FAKE_CACHE_BIN_DIR/af-adr-lint-$EXACT_KEY"
+printf 'pub fn a() {}\nBAD_COMMENT_TOKEN\n' > "$FAST_REPO/sample.rs"
 sleep 0.05
-cp "$FAST_BIN" "$FAKE_CACHE_BIN_DIR/af-adr-lint-new"
-chmod +x "$FAKE_CACHE_BIN_DIR/af-adr-lint-new"
-expect_hook "fast path picks newest cached binary" 2 "$(make_event claude fast-cache first)" PATH="$FAKE_CARGO_DIR:$PATH" XDG_CACHE_HOME="$FAKE_XDG" AF_DESK_DEV_HOOKS=1 sh "$FAST_REPO/tools/dev-stop-hook.sh" claude
+touch "$FAST_REPO/server-rs/crates/af-adr-lint/src/lib.rs"
+expect_hook "exact hash cache works when src mtime is newer with same content" 2 "$(make_event claude fast-hash-hit first)" PATH="$FAKE_CARGO_DIR:$PATH" RUSTUP_HOME="$ORIG_RUSTUP_HOME" XDG_CACHE_HOME="$FAKE_XDG" AF_DESK_DEV_HOOKS=1 sh "$FAST_REPO/tools/dev-stop-hook.sh" claude
 grep -q 'forbidden comment' "$TMP_DIR/stderr"
 
 EMPTY_XDG="$TMP_DIR/empty-xdg"
 mkdir -p "$EMPTY_XDG"
-expect_hook "missing cached bin emits advisory without cargo build" 0 "$(make_event claude fast-miss first)" PATH="$FAKE_CARGO_DIR:$PATH" XDG_CACHE_HOME="$EMPTY_XDG" HOME="$TMP_DIR/no-home" AF_DESK_DEV_HOOKS=1 sh "$FAST_REPO/tools/dev-stop-hook.sh" claude
-grep -q 'advisory: no cached af-adr-lint binary' "$TMP_DIR/stderr"
-if grep -q 'FORBIDDEN_CARGO_BUILD\|legacy lint-diff invoked' "$TMP_DIR/stderr"; then
-  echo "FAIL: missing cached bin ran cargo or legacy lint-diff" >&2
+expect_hook "missing cached bin emits advisory without cargo build" 0 "$(make_event claude fast-miss first)" PATH="$FAKE_CARGO_DIR:$PATH" RUSTUP_HOME="$ORIG_RUSTUP_HOME" XDG_CACHE_HOME="$EMPTY_XDG" HOME="$TMP_DIR/no-home" AF_DESK_DEV_HOOKS=1 sh "$FAST_REPO/tools/dev-stop-hook.sh" claude
+grep -q 'advisory: no cached af-adr-lint binary matches current source hash' "$TMP_DIR/stderr"
+if grep -q 'FORBIDDEN_CARGO_BUILD' "$TMP_DIR/stderr"; then
+  echo "FAIL: missing cached bin ran cargo" >&2
   exit 1
 fi
-expect_hook "missing cached bin agy returns allow_stop" 0 "$(make_event agy fast-miss first)" PATH="$FAKE_CARGO_DIR:$PATH" XDG_CACHE_HOME="$EMPTY_XDG" HOME="$TMP_DIR/no-home" AF_DESK_DEV_HOOKS=1 sh "$FAST_REPO/tools/dev-stop-hook.sh" agy
+expect_hook "missing cached bin agy returns allow_stop" 0 "$(make_event agy fast-miss first)" PATH="$FAKE_CARGO_DIR:$PATH" RUSTUP_HOME="$ORIG_RUSTUP_HOME" XDG_CACHE_HOME="$EMPTY_XDG" HOME="$TMP_DIR/no-home" AF_DESK_DEV_HOOKS=1 sh "$FAST_REPO/tools/dev-stop-hook.sh" agy
 check_agy_json "missing cached bin agy" "allow_stop"
 
-sleep 0.05
-printf 'pub fn lint_updated() {}\n' >> "$FAST_REPO/server-rs/crates/af-adr-lint/src/lib.rs"
-expect_hook "stale cached bin emits advisory without cargo build" 0 "$(make_event claude fast-stale first)" PATH="$FAKE_CARGO_DIR:$PATH" XDG_CACHE_HOME="$FAKE_XDG" AF_DESK_DEV_HOOKS=1 sh "$FAST_REPO/tools/dev-stop-hook.sh" claude
-grep -q 'advisory: cached af-adr-lint' "$TMP_DIR/stderr"
-if grep -q 'FORBIDDEN_CARGO_BUILD\|legacy lint-diff invoked\|forbidden comment' "$TMP_DIR/stderr"; then
-  echo "FAIL: stale cached bin executed cargo, legacy lint, or stale binary" >&2
+printf 'pub fn lint_changed() {}\n' >> "$FAST_REPO/server-rs/crates/af-adr-lint/src/lib.rs"
+expect_hook "changed src content misses exact hash cache without cargo build" 0 "$(make_event claude fast-hash-miss first)" PATH="$FAKE_CARGO_DIR:$PATH" RUSTUP_HOME="$ORIG_RUSTUP_HOME" XDG_CACHE_HOME="$FAKE_XDG" AF_DESK_DEV_HOOKS=1 sh "$FAST_REPO/tools/dev-stop-hook.sh" claude
+grep -q 'advisory: no cached af-adr-lint binary matches current source hash' "$TMP_DIR/stderr"
+if grep -q 'FORBIDDEN_CARGO_BUILD\|forbidden comment' "$TMP_DIR/stderr"; then
+  echo "FAIL: changed src content executed cargo or mismatched binary" >&2
   exit 1
 fi
+git -C "$FAST_REPO" checkout -q -- server-rs/crates/af-adr-lint/src/lib.rs
 
+printf 'pub fn lint_newer_for_explicit() {}\n' >> "$FAST_REPO/server-rs/crates/af-adr-lint/src/lib.rs"
+expect_hook "explicit AF_ADR_LINT_BIN skips stale check" 2 "$(make_event claude fast-explicit first)" PATH="$FAKE_CARGO_DIR:$PATH" AF_ADR_LINT_BIN="$FAST_BIN" AF_DESK_DEV_HOOKS=1 sh "$FAST_REPO/tools/dev-stop-hook.sh" claude
+grep -q 'forbidden comment' "$TMP_DIR/stderr"
+git -C "$FAST_REPO" checkout -q -- server-rs/crates/af-adr-lint/src/lib.rs
+
+cat > "$FAST_REPO/tools/lint-diff.sh" <<'EOF'
+#!/bin/sh
+echo "legacy lint-diff invoked" >&2
+exit 1
+EOF
+chmod +x "$FAST_REPO/tools/lint-diff.sh"
 git -C "$FAST_REPO" add sample.rs
 expect_hook "AFDESK_B_OFF falls back to legacy staged lint" 2 "$(make_event claude fast-off1 first)" PATH="$FAKE_CARGO_DIR:$PATH" AFDESK_B_OFF=1 AF_ADR_LINT_BIN="$FAST_BIN" AF_DESK_DEV_HOOKS=1 sh "$FAST_REPO/tools/dev-stop-hook.sh" claude
 grep -q 'legacy lint-diff invoked' "$TMP_DIR/stderr"
 expect_hook "AF_STOP_HOOK_FAST_OFF falls back to legacy staged lint" 2 "$(make_event claude fast-off2 first)" PATH="$FAKE_CARGO_DIR:$PATH" AF_STOP_HOOK_FAST_OFF=1 AF_ADR_LINT_BIN="$FAST_BIN" AF_DESK_DEV_HOOKS=1 sh "$FAST_REPO/tools/dev-stop-hook.sh" claude
 grep -q 'legacy lint-diff invoked' "$TMP_DIR/stderr"
 
-git -C "$FAST_REPO" reset -q HEAD sample.rs server-rs/crates/af-adr-lint/src/lib.rs
-git -C "$FAST_REPO" checkout -q -- sample.rs server-rs/crates/af-adr-lint/src/lib.rs
+git -C "$FAST_REPO" reset -q HEAD sample.rs
+git -C "$FAST_REPO" checkout -q -- sample.rs
 rm -rf "$FAST_REPO/.git/af-dev-stop-hook"
 expect_hook "clean tree skips node event parse when no state file exists" 0 '{not-valid-json' PATH="$NO_PARSER" AF_DESK_DEV_HOOKS=1 sh "$FAST_REPO/tools/dev-stop-hook.sh" claude
 

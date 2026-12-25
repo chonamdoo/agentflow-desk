@@ -77,6 +77,7 @@ pub struct LintConfig {
     pub allow_legacy_ts: bool,
     pub check_pending_zero: bool,
     pub check_vertical_slice: bool,
+    pub skip_vertical_slice_dod: bool,
     pub check_dead_writes: bool,
     pub dead_write_mode: DeadWriteMode,
     pub dead_write_format: DeadWriteFormat,
@@ -144,10 +145,11 @@ pub fn run_lint(config: &LintConfig) -> Result<Vec<Violation>, String> {
         );
         check_class_ab_and_unship_diff(&loaded_files, &mut violations);
         if config.check_vertical_slice
-            || matches!(
-                source,
-                DiffSource::Base(_) | DiffSource::Range(_) | DiffSource::DiffFile(_)
-            )
+            || (!config.skip_vertical_slice_dod
+                && matches!(
+                    source,
+                    DiffSource::Base(_) | DiffSource::Range(_) | DiffSource::DiffFile(_)
+                ))
         {
             check_vertical_slice_dod(&loaded_files, &mut violations);
         }
@@ -360,4 +362,103 @@ pub fn check_manifests_in_dir(repo_root: &Path) -> Vec<Violation> {
 fn finalize_violations(violations: &mut Vec<Violation>) {
     violations.sort();
     violations.dedup();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn make_temp_dir(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("time")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "af-adr-lint-lib-{label}-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).expect("mkdir");
+        dir
+    }
+
+    fn base_config(repo_root: PathBuf, diff_file: PathBuf, skip_vertical_slice_dod: bool) -> LintConfig {
+        LintConfig {
+            repo_root,
+            diff_source: Some(DiffSource::DiffFile(diff_file)),
+            check_manifests: false,
+            check_design_tokens: false,
+            check_repo_guards: false,
+            repo_guards_base: None,
+            allow_legacy_ts: false,
+            check_pending_zero: false,
+            check_vertical_slice: false,
+            skip_vertical_slice_dod,
+            check_dead_writes: false,
+            dead_write_mode: DeadWriteMode::Ratchet,
+            dead_write_format: DeadWriteFormat::Text,
+            dead_write_baseline: None,
+        }
+    }
+
+    #[test]
+    fn diff_file_handles_non_utf8_bytes() {
+        let dir = make_temp_dir("latin1");
+        let diff_path = dir.join("patch.diff");
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(
+            b"diff --git a/sample.rs b/sample.rs\nnew file mode 100644\nindex 0000000..1111111\n--- /dev/null\n+++ b/sample.rs\n@@ -0,0 +1,2 @@\n+pub fn ok() -> &'static str { \"",
+        );
+        bytes.push(0xe9);
+        bytes.extend_from_slice(b"\" }\n+// bad\n");
+        fs::write(&diff_path, &bytes).expect("write diff");
+        fs::write(dir.join("sample.rs"), b"pub fn ok() -> &'static str { \"\xe9\" }\n// bad\n")
+            .expect("write sample");
+
+        let violations = run_lint(&base_config(dir.clone(), diff_path, true)).expect("run lint");
+        assert!(
+            violations.iter().any(|v| v.path == "sample.rs"),
+            "expected comment violation in non-utf8 diff file, got: {violations:?}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn diff_file_skip_vertical_slice_dod_matches_staged() {
+        let dir = make_temp_dir("vs-dod");
+        let rel = "app/apps/web/src/components/SampleCard.tsx";
+        let full = dir.join(rel);
+        fs::create_dir_all(full.parent().expect("parent")).expect("mkdir");
+        fs::write(
+            &full,
+            "export function SampleCard() {\n  return <div>ok</div>;\n}\n",
+        )
+        .expect("write tsx");
+        let diff_path = dir.join("ui.diff");
+        fs::write(
+            &diff_path,
+            format!(
+                "diff --git a/{rel} b/{rel}\nnew file mode 100644\nindex 0000000..1111111\n--- /dev/null\n+++ b/{rel}\n@@ -0,0 +1,3 @@\n+export function SampleCard() {{\n+  return <div>ok</div>;\n+}}\n"
+            ),
+        )
+        .expect("write diff");
+
+        let strict = run_lint(&base_config(dir.clone(), diff_path.clone(), false)).expect("strict");
+        assert!(
+            strict
+                .iter()
+                .any(|v| v.rule == "ADR-0029-VERTICAL-SLICE-DOD"),
+            "expected vertical slice dod without skip flag, got: {strict:?}"
+        );
+
+        let fast = run_lint(&base_config(dir.clone(), diff_path, true)).expect("fast");
+        assert!(
+            !fast
+                .iter()
+                .any(|v| v.rule == "ADR-0029-VERTICAL-SLICE-DOD"),
+            "expected no vertical slice dod with skip flag, got: {fast:?}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
