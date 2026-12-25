@@ -8,7 +8,10 @@ use af_desk_db::rusqlite::{Connection, OptionalExtension, params};
 use af_desk_db::write::append_event_on_conn;
 use af_desk_db::write_sessions::sync_item_search_by_id_on_conn;
 use af_desk_db::{DbError, DeskDb};
-use af_redact::{RedactedText, is_sensitive_key, redacted_marker, sha256_hex};
+use af_redact::{
+    RedactedText, is_sensitive_key, redacted_marker, sha256_hex,
+    strip_untrusted_control_and_bidi_chars,
+};
 use serde_json::{Map, Value, json};
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::time::Instant;
@@ -35,6 +38,7 @@ const MAX_ID_PART_CHARS: usize = 100;
 const MAX_ROWS_PER_NOTICE: usize = 32;
 const LOOP_GUARD_THRESHOLD: usize = 3;
 const LOOP_GUARD_WINDOW: usize = 16;
+const LOOP_GUARD_MAX_THREADS: usize = 16;
 const LOOP_GUARD_MAX_ENTRIES: usize = 16;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,46 +50,95 @@ struct LoopEntry {
     warned: bool,
 }
 
+#[derive(Debug)]
+struct ThreadLoopState {
+    thread_digest: String,
+    entries: VecDeque<LoopEntry>,
+    seq: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ToolCallLoopWarning {
     pub(super) tool_kind: &'static str,
     pub(super) tool_name: String,
-    pub(super) call_digest: String,
-    pub(super) outcome_digest: String,
+    pub(super) thread_id: String,
     pub(super) repeat_count: usize,
 }
 
 #[derive(Debug, Default)]
 pub(super) struct ToolCallLoopGuard {
-    entries: VecDeque<LoopEntry>,
-    seq: u64,
+    threads: VecDeque<ThreadLoopState>,
     warning_count: usize,
     #[cfg(test)]
     last_warning: Option<ToolCallLoopWarning>,
 }
 
+fn is_opaque_file_edit(call: &NormalizedToolCall) -> bool {
+    matches!(
+        &call.action,
+        ToolAction::FileEdit { changes }
+            if call.input.is_none() && changes.iter().any(|change| change.diff.is_none())
+    )
+}
+
+fn sanitize_log_field(known_secrets: &KnownSecrets, raw: &str) -> String {
+    let redacted = redact_text(known_secrets, raw);
+    let cleaned = strip_untrusted_control_and_bidi_chars(&redacted, false);
+    shorten(&cleaned, TITLE_CHARS)
+}
+
+fn format_loop_warning_log(
+    known_secrets: &KnownSecrets,
+    session_id: &str,
+    turn_id: &str,
+    warning: &ToolCallLoopWarning,
+) -> String {
+    let session = sanitize_log_field(known_secrets, session_id);
+    let turn = sanitize_log_field(known_secrets, turn_id);
+    let thread = sanitize_log_field(known_secrets, &warning.thread_id);
+    let tool = sanitize_log_field(known_secrets, &warning.tool_name);
+    format!(
+        "tool_call_loop_warning session={session:?} turn={turn:?} thread={thread:?} tool_kind={} tool={tool:?} count={}",
+        warning.tool_kind, warning.repeat_count,
+    )
+}
+
 impl ToolCallLoopGuard {
     pub(super) fn observe(
         &mut self,
+        thread_id: Option<&str>,
         call: &NormalizedToolCall,
         cwd: &Path,
         known_secrets: &KnownSecrets,
     ) -> Option<ToolCallLoopWarning> {
-        if !call.status.is_terminal() {
+        if !call.status.is_terminal() || is_opaque_file_edit(call) {
             return None;
         }
+        let thread_raw = thread_id.unwrap_or_default();
+        let thread_digest = sha256_hex(thread_raw.as_bytes());
         let call_digest = call_digest(call, cwd);
         let outcome_digest = outcome_digest(call);
-        self.seq = self.seq.saturating_add(1);
-        let seq = self.seq;
+        let mut thread_state = self
+            .threads
+            .iter()
+            .position(|state| state.thread_digest == thread_digest)
+            .and_then(|pos| self.threads.remove(pos))
+            .unwrap_or_else(|| ThreadLoopState {
+                thread_digest,
+                entries: VecDeque::new(),
+                seq: 0,
+            });
+        thread_state.seq = thread_state.seq.saturating_add(1);
+        let seq = thread_state.seq;
         let window_limit = u64::try_from(LOOP_GUARD_WINDOW).unwrap_or(u64::MAX);
-        self.entries
+        thread_state
+            .entries
             .retain(|entry| seq.saturating_sub(entry.last_seq) <= window_limit);
-        let mut entry = self
+        let mut entry = thread_state
             .entries
             .iter()
             .position(|item| item.call_digest == call_digest)
-            .and_then(|pos| self.entries.remove(pos))
+            .and_then(|pos| thread_state.entries.remove(pos))
             .unwrap_or_else(|| LoopEntry {
                 call_digest: call_digest.clone(),
                 outcome_digest: outcome_digest.clone(),
@@ -96,7 +149,7 @@ impl ToolCallLoopGuard {
         if entry.outcome_digest == outcome_digest {
             entry.count = entry.count.saturating_add(1);
         } else {
-            entry.outcome_digest = outcome_digest.clone();
+            entry.outcome_digest = outcome_digest;
             entry.count = 1;
             entry.warned = false;
         }
@@ -105,9 +158,8 @@ impl ToolCallLoopGuard {
             entry.warned = true;
             let warning = ToolCallLoopWarning {
                 tool_kind: tool_kind(&call.action),
-                tool_name: shorten(&redact_text(known_secrets, &call.tool_name), TITLE_CHARS),
-                call_digest,
-                outcome_digest,
+                tool_name: sanitize_log_field(known_secrets, &call.tool_name),
+                thread_id: sanitize_log_field(known_secrets, thread_raw),
                 repeat_count: entry.count,
             };
             self.warning_count = self.warning_count.saturating_add(1);
@@ -119,10 +171,14 @@ impl ToolCallLoopGuard {
         } else {
             None
         };
-        while self.entries.len() >= LOOP_GUARD_MAX_ENTRIES {
-            self.entries.pop_front();
+        while thread_state.entries.len() >= LOOP_GUARD_MAX_ENTRIES {
+            thread_state.entries.pop_front();
         }
-        self.entries.push_back(entry);
+        thread_state.entries.push_back(entry);
+        while self.threads.len() >= LOOP_GUARD_MAX_THREADS {
+            self.threads.pop_front();
+        }
+        self.threads.push_back(thread_state);
         warning
     }
 
@@ -132,7 +188,12 @@ impl ToolCallLoopGuard {
 
     #[cfg(test)]
     pub(super) fn tracked_len(&self) -> usize {
-        self.entries.len()
+        self.threads.iter().map(|state| state.entries.len()).sum()
+    }
+
+    #[cfg(test)]
+    pub(super) fn tracked_threads_len(&self) -> usize {
+        self.threads.len()
     }
 
     #[cfg(test)]
@@ -377,6 +438,7 @@ impl LiveTurnProgressProjector {
             let ended = call.status.is_terminal();
             let loop_warning = if outcome == LivePersistOutcome::Persisted && ended {
                 self.tool_calls.loop_guard.observe(
+                    Some(&thread_id),
                     &call,
                     &self.tool_calls.cwd,
                     &self.tool_calls.known_secrets,
@@ -408,14 +470,13 @@ impl LiveTurnProgressProjector {
             if let Some(warning) = loop_warning {
                 report.loop_warning_count = self.tool_calls.loop_guard.warning_count();
                 eprintln!(
-                    "tool_call_loop_warning session={} turn={} tool_kind={} tool={} count={} call_digest={} outcome_digest={}",
-                    self.session_id,
-                    self.turn_id,
-                    warning.tool_kind,
-                    warning.tool_name,
-                    warning.repeat_count,
-                    warning.call_digest,
-                    warning.outcome_digest,
+                    "{}",
+                    format_loop_warning_log(
+                        &self.tool_calls.known_secrets,
+                        &self.session_id,
+                        &self.turn_id,
+                        &warning,
+                    )
                 );
             }
         }
@@ -1937,16 +1998,17 @@ mod tests {
             None,
         );
 
-        assert!(guard.observe(&c1, cwd, &known).is_none());
-        assert!(guard.observe(&c2, cwd, &known).is_none());
+        assert!(guard.observe(Some("t1"), &c1, cwd, &known).is_none());
+        assert!(guard.observe(Some("t1"), &c2, cwd, &known).is_none());
         let warning = guard
-            .observe(&c3, cwd, &known)
+            .observe(Some("t1"), &c3, cwd, &known)
             .expect("warning on 3rd repeat");
         assert_eq!(warning.tool_kind, "file_read");
+        assert_eq!(warning.thread_id, "t1");
         assert_eq!(warning.repeat_count, LOOP_GUARD_THRESHOLD);
         assert_eq!(guard.warning_count(), 1);
         assert_eq!(guard.last_warning(), Some(&warning));
-        assert!(guard.observe(&c4, cwd, &known).is_none());
+        assert!(guard.observe(Some("t1"), &c4, cwd, &known).is_none());
         assert_eq!(guard.warning_count(), 1);
     }
 
@@ -1966,7 +2028,7 @@ mod tests {
                 Some("same"),
                 None,
             );
-            assert!(guard.observe(&item, cwd, &known).is_none());
+            assert!(guard.observe(Some("t1"), &item, cwd, &known).is_none());
         }
 
         for (idx, output) in ["err1", "err1", "err2", "err1", "err1"]
@@ -1983,7 +2045,21 @@ mod tests {
             item.status = NormalizedItemStatus::Failed;
             item.output = Some(output.to_string());
             item.error = Some(output.to_string());
-            assert!(guard.observe(&item, cwd, &known).is_none());
+            assert!(guard.observe(Some("t1"), &item, cwd, &known).is_none());
+        }
+
+        for (idx, exit_code) in [1, 1, 2, 1, 1].into_iter().enumerate() {
+            let mut item = call(ToolAction::Command {
+                command: "cargo check".to_string(),
+                cwd: Some(".".to_string()),
+                exit_code: Some(exit_code),
+            });
+            item.call_id = format!("exit-{idx}");
+            item.tool_name = "Bash".to_string();
+            item.status = NormalizedItemStatus::Failed;
+            item.output = Some("failed".to_string());
+            item.error = Some("failed".to_string());
+            assert!(guard.observe(Some("t1"), &item, cwd, &known).is_none());
         }
 
         let running = read_call(
@@ -1996,7 +2072,7 @@ mod tests {
             None,
         );
         for _ in 0..4 {
-            assert!(guard.observe(&running, cwd, &known).is_none());
+            assert!(guard.observe(Some("t1"), &running, cwd, &known).is_none());
         }
 
         assert_eq!(guard.warning_count(), 0);
@@ -2004,26 +2080,144 @@ mod tests {
     }
 
     #[test]
-    fn loop_guard_redacts_secrets_in_warning_tool_name() {
+    fn loop_guard_skips_opaque_file_edits_without_input_or_diff() {
+        let mut guard = ToolCallLoopGuard::default();
+        let cwd = Path::new("/w");
+        let known = KnownSecrets::default();
+
+        for (idx, output) in ["test fail 1", "test fail 2", "test fail 3"]
+            .into_iter()
+            .enumerate()
+        {
+            let mut edit = call(ToolAction::FileEdit {
+                changes: vec![FileChange {
+                    path: "src/main.rs".to_string(),
+                    change: FileChangeKind::Modify,
+                    previous_path: None,
+                    diff: None,
+                    additions: None,
+                    deletions: None,
+                }],
+            });
+            edit.call_id = format!("edit-{idx}");
+            edit.tool_name = "Edit".to_string();
+            edit.input = None;
+            edit.output = Some("updated".to_string());
+            assert!(guard.observe(Some("t1"), &edit, cwd, &known).is_none());
+
+            let mut test_run = call(ToolAction::Command {
+                command: "cargo test".to_string(),
+                cwd: Some(".".to_string()),
+                exit_code: Some(101),
+            });
+            test_run.call_id = format!("test-{idx}");
+            test_run.tool_name = "Bash".to_string();
+            test_run.status = NormalizedItemStatus::Failed;
+            test_run.output = Some(output.to_string());
+            assert!(guard.observe(Some("t1"), &test_run, cwd, &known).is_none());
+        }
+
+        assert_eq!(guard.warning_count(), 0);
+    }
+
+    #[test]
+    fn loop_guard_separates_counts_by_thread_id_and_bounds_threads() {
+        let mut guard = ToolCallLoopGuard::default();
+        let cwd = Path::new("/w");
+        let known = KnownSecrets::default();
+
+        for thread in ["child-1", "child-2", "child-3"] {
+            let item = read_call(
+                &format!("call-{thread}"),
+                "Read",
+                "AGENTS.md",
+                None,
+                NormalizedItemStatus::Completed,
+                Some("same"),
+                None,
+            );
+            assert!(guard.observe(Some(thread), &item, cwd, &known).is_none());
+        }
+        assert_eq!(guard.warning_count(), 0);
+
+        let repeat_2 = read_call(
+            "call-child-1-2",
+            "Read",
+            "AGENTS.md",
+            None,
+            NormalizedItemStatus::Completed,
+            Some("same"),
+            None,
+        );
+        let repeat_3 = read_call(
+            "call-child-1-3",
+            "Read",
+            "AGENTS.md",
+            None,
+            NormalizedItemStatus::Completed,
+            Some("same"),
+            None,
+        );
+        assert!(
+            guard
+                .observe(Some("child-1"), &repeat_2, cwd, &known)
+                .is_none()
+        );
+        let warning = guard
+            .observe(Some("child-1"), &repeat_3, cwd, &known)
+            .expect("warns on 3rd repeat in same thread");
+        assert_eq!(warning.thread_id, "child-1");
+        assert_eq!(guard.warning_count(), 1);
+
+        for idx in 0..24 {
+            let item = read_call(
+                &format!("t-{idx}"),
+                "Read",
+                "AGENTS.md",
+                None,
+                NormalizedItemStatus::Completed,
+                Some("same"),
+                None,
+            );
+            let _ = guard.observe(Some(&format!("thread-{idx}")), &item, cwd, &known);
+            assert!(guard.tracked_threads_len() <= LOOP_GUARD_MAX_THREADS);
+        }
+        assert_eq!(guard.tracked_threads_len(), LOOP_GUARD_MAX_THREADS);
+    }
+
+    #[test]
+    fn loop_guard_sanitizes_quotes_and_omits_digests_from_warning_log() {
         let mut guard = ToolCallLoopGuard::default();
         let secret = secret();
         let known = KnownSecrets::default();
+        let injected_tool = "Read\r\n\x1b[31m\u{2028}\u{202E} fake count=999";
+        let injected_session = format!("sess\r\n {secret} count=999");
+        let injected_turn = "turn\x1b[31m\u{2028} x=1";
+        let injected_thread = "thread\u{202E}\n y=2";
         for idx in 0..LOOP_GUARD_THRESHOLD {
             let item = read_call(
                 &format!("sec-{idx}"),
-                &format!("Read {secret}"),
+                injected_tool,
                 "a.rs",
                 None,
                 NormalizedItemStatus::Failed,
                 Some(&secret),
                 Some(&secret),
             );
-            let _ = guard.observe(&item, Path::new("/w"), &known);
+            let _ = guard.observe(Some(injected_thread), &item, Path::new("/w"), &known);
         }
         let warning = guard.last_warning().expect("warning emitted");
-        assert!(!warning.tool_name.contains(&secret));
-        assert!(!warning.call_digest.contains(&secret));
-        assert!(!warning.outcome_digest.contains(&secret));
+        let line = format_loop_warning_log(&known, &injected_session, injected_turn, warning);
+        for forbidden in ["\r", "\n", "\x1b", "\u{2028}", "\u{202E}"] {
+            assert!(!line.contains(forbidden), "{line:?}");
+        }
+        assert!(!line.contains(&secret), "{line}");
+        assert!(!line.contains("call_digest"), "{line}");
+        assert!(!line.contains("outcome_digest"), "{line}");
+        assert!(line.contains("tool=\"Read[31m fake count=999\""), "{line}");
+        assert!(line.contains("thread=\"thread y=2\""), "{line}");
+        assert!(line.contains("turn=\"turn[31m x=1\""), "{line}");
+        assert!(line.ends_with(" count=3"), "{line}");
     }
 
     #[test]
@@ -2042,7 +2236,7 @@ mod tests {
                 Some("ok"),
                 None,
             );
-            assert!(guard.observe(&item, cwd, &known).is_none());
+            assert!(guard.observe(Some("t1"), &item, cwd, &known).is_none());
             assert!(guard.tracked_len() <= LOOP_GUARD_MAX_ENTRIES);
         }
         assert_eq!(guard.tracked_len(), LOOP_GUARD_MAX_ENTRIES);
@@ -2056,7 +2250,7 @@ mod tests {
             Some("same"),
             None,
         );
-        assert!(guard.observe(&target, cwd, &known).is_none());
+        assert!(guard.observe(Some("t1"), &target, cwd, &known).is_none());
         for idx in 0..=LOOP_GUARD_WINDOW {
             let filler = read_call(
                 &format!("filler-{idx}"),
@@ -2067,18 +2261,18 @@ mod tests {
                 Some("other"),
                 None,
             );
-            let _ = guard.observe(&filler, cwd, &known);
+            let _ = guard.observe(Some("t1"), &filler, cwd, &known);
         }
         let mut target_2 = target.clone();
         target_2.call_id = "target-2".to_string();
-        assert!(guard.observe(&target_2, cwd, &known).is_none());
+        assert!(guard.observe(Some("t1"), &target_2, cwd, &known).is_none());
         let mut target_3 = target.clone();
         target_3.call_id = "target-3".to_string();
-        assert!(guard.observe(&target_3, cwd, &known).is_none());
+        assert!(guard.observe(Some("t1"), &target_3, cwd, &known).is_none());
         let mut target_4 = target;
         target_4.call_id = "target-4".to_string();
         let warning = guard
-            .observe(&target_4, cwd, &known)
+            .observe(Some("t1"), &target_4, cwd, &known)
             .expect("warns on third call after expiry");
         assert_eq!(warning.repeat_count, LOOP_GUARD_THRESHOLD);
     }
