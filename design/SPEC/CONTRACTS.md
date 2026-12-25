@@ -2871,6 +2871,7 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 1. **결정 1 = A (기존 응답 키 유지).**
    - `GET /api/updates`(`UpdateStatus` 21개 키: TS `UpdateStatus` 19개 + 호환 별칭 `currentVersion`·`available` 2개)와 `GET /api/updates/notes`(`ReleaseNotes`)의 공개 응답 키를 그대로 유지한다(Web·GPUI·기존 E2E 하위 호환; `#1996`에서 추가된 선택 캐시 읽기 전용 배열 `cliUpdateSummary`는 기존 21개 키를 유지하며 앱·웹 번들 버전과 분리된다, §32.5).
    - 조회 실패·오류 시 직전 성공 캐시의 `latest`·`checkedAt`을 보존하고 `error`를 채우며 `updateAvailable = false`(호환 별칭 `available = false` 동기화)로 fail-closed 처리한다.
+   - 기존 키에 더해 `checkConfigured: boolean`을 준다. 확인 주소(`AFDESK_UPDATE_CHECK_URL`)가 비어 있으면 `false`이며, 앱은 이때 `error`를 실패가 아니라 "확인하지 않는 서버"로 보여 준다(`#3316`).
 2. **결정 2 = A (플랫폼별 공식 출처 구분 + 서버는 로컬/테스트 피드 및 공통 판정).**
    - 원격 Desk 서버 버전(`serverVersion` / `ctx.version`)이나 프로바이더 CLI 버전(`provider-updates.json`)을 기기 앱·웹 번들 버전으로 혼용하지 않는다.
    - 플랫폼별 현재 버전 및 공식 배포 출처:
@@ -2888,7 +2889,7 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
    - 기존 `update-check.json` 캐시에 이전 `latest`가 남아 있더라도 `AFDESK_UPDATE_CHECK_URL` 미설정 또는 조회 오류 시 `checkedAt`(마지막 성공 시각)을 현재 시각으로 덮어쓰지 않고 보존하며, `error`에 미설정/오류 사유를 기록하고 **`updateAvailable = false`(호환 별칭 `available = false`)**로 반환한다(새 버전으로 표시 금지).
    - **4플랫폼 공통 판정·표현 불변식:**
      - `(제품, 플랫폼, 채널, 현재 빌드 버전)`이 모두 일치하는 공식 배포 정보만 비교한다. 비-SemVer(`"dev"`, `"unknown"`, 빈 값)·피드 미설정·출처 불명·오프라인·채널 불일치·기기별 미배포 시 `updateAvailable = false`이며 "최신 버전" 또는 "설치 가능"으로 표시하지 않는다.
-     - `error != null`이면 직전 캐시가 있어도 오류 상태를 우선 표시하고 설치/적용 버튼을 숨긴다. 진행 중 중복 요청은 차단하고 늦은 응답은 시퀀스/요청 ID로 버린다.
+     - `error != null`이면 직전 캐시가 있어도 오류 상태를 우선 표시하고 설치/적용 버튼을 숨긴다. `checkConfigured`가 `false`면 결정 1의 예외를 따른다. 진행 중 중복 요청은 차단하고 늦은 응답은 시퀀스/요청 ID로 버린다.
      - 상태 표시는 미확인(조회 전/미설정) · 조회 실패/오프라인 · 스토어 단계적 미배포 · 설치 완료(재기동·재로딩 뒤 실행 중 버전 재확인 후에만)를 구분한다. "나중에"는 현재 실행 세션의 해당 버전에만 숨기며 설정에서 즉시 해제할 수 있어야 한다.
 5. **Desk 서버의 배포 결과 (`#2575`, 2026-12-22 소유자 승인. 구현 전: `#2577`·`#2578`).**
    - 배포와 복귀는 §23.1의 호스트 명령으로만 한다. `app.self_update`는 계속 `disabled`이고 `POST /api/updates/{install,restart,rollback}`은 계속 `503`이다. `canRollback`도 `false`를 유지한다. 웹에 설치와 되돌리기 버튼을 만들지 않는다.
