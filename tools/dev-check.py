@@ -81,21 +81,16 @@ TOOLCHAINS = {
 }
 
 VOLATILE_ENV = {"PWD", "OLDPWD", "SHLVL", "_", "COLUMNS", "LINES", "WINDOWID", "AF_DESK_CHECK_ACTIVE",
-                "CARGO_INCREMENTAL", "RUSTC_WRAPPER", "AF_SCCACHE_OFF", "AF_SHARED_TARGET_OFF",
-                "AF_SHARED_TARGET_DIR"}
-VOLATILE_ENV_PREFIXES = ("TERM", "SSH_", "TMUX", "SCCACHE_")
+                "CARGO_INCREMENTAL", "SCCACHE_DIR", "SCCACHE_CACHE_SIZE", "SCCACHE_IDLE_TIMEOUT",
+                "SCCACHE_LOG", "SCCACHE_ERROR_LOG", "SCCACHE_SERVER_PORT"}
+VOLATILE_ENV_PREFIXES = ("TERM", "SSH_", "TMUX")
 
 SCCACHE_TASKS = ("server", "server-check", "gpui", "build")
-SHARED_TARGET_BUCKETS = {
-    "server": "server-rs",
-    "server-check": "server-rs",
-    "gpui": "desk-gpui",
-    "build": "build",
-}
 CLASS_B_ENV = "AFDESK_B_OFF"
+CLASS_B_ALT_ENV = "AF_B_OFF"
 UNSHIP_TRIGGER = (
-    "Remove sccache wrapper and shared target slot pool when Cargo shares "
-    "content-addressed artifacts and incremental state across worktrees natively."
+    "Remove sccache wrapper when Cargo shares content-addressed artifacts "
+    "for external crates across worktrees natively while keeping member incremental builds."
 )
 
 STATE_TASKS = ("server", "gpui")
@@ -206,7 +201,7 @@ def acquire_any(handles, reason, deadline):
         time.sleep(min(delay, 0.25))
 
 
-def admit(stack, folder, lane, parallel, deadline, scope=None, slot_out=None):
+def admit(stack, folder, lane, parallel, deadline, scope=None):
     prefix = folder / f"af-desk-{os.getuid()}"
     if lane == "client" and scope is not None:
         _, platform = scope
@@ -216,10 +211,7 @@ def admit(stack, folder, lane, parallel, deadline, scope=None, slot_out=None):
     slots = LANE_SLOTS.get(lane, 1) if parallel else 1
     names = [f"{prefix}-{lane}.lock"] + [f"{prefix}-{lane}-{n}.lock" for n in range(2, slots + 1)]
     lane_files = [stack.enter_context(lock_file(Path(name))) for name in names]
-    by_handle = {id(handle): f"slot-{n}" for n, handle in enumerate(lane_files, 1)}
-    won = acquire_any(lane_files[::-1], lane, deadline)
-    if slot_out is not None and lane == "rust":
-        slot_out.append(by_handle[id(won)])
+    acquire_any(lane_files[::-1], lane, deadline)
     with lock_file(Path(f"{prefix}-admission.lock")) as gate:
         acquire_blocking(gate, fcntl.LOCK_EX, "admission", deadline)
         level = pressure() if parallel else None
@@ -232,22 +224,18 @@ def admit(stack, folder, lane, parallel, deadline, scope=None, slot_out=None):
         return level, False
 
 
-def git(*args, feed=b"", env=None):
+def git(*args, feed=b""):
     try:
         done = subprocess.run(["git", "-C", str(ROOT), "--no-optional-locks", "-c", "core.quotepath=off",
                                "-c", "core.fileMode=true", *args],
-                              input=feed, env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                              input=feed, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     except OSError:
         return 127, b""
     return done.returncode, done.stdout
 
 
-def clean_git_env():
-    return {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
-
-
 def class_b_disabled(env, flag):
-    return env.get(flag) == "1" or env.get(CLASS_B_ENV) == "1"
+    return env.get(flag) == "1" or env.get(CLASS_B_ENV) == "1" or env.get(CLASS_B_ALT_ENV) == "1"
 
 
 def configure_sccache(task, env):
@@ -257,94 +245,8 @@ def configure_sccache(task, env):
     if not wrapper:
         return False
     env["RUSTC_WRAPPER"] = wrapper
-    env["CARGO_INCREMENTAL"] = "0"
+    env.setdefault("SCCACHE_ALLOW_INCREMENTAL", "1")
     return True
-
-
-def shared_target_base(env):
-    explicit = env.get("AF_SHARED_TARGET_DIR", "").strip()
-    if explicit:
-        return Path(explicit) if os.path.isabs(explicit) else None
-    for base, tail in ((env.get("XDG_CACHE_HOME", "").strip(), ("agent-flow", "cargo-target")),
-                       (env.get("HOME", "").strip(), (".cache", "agent-flow", "cargo-target"))):
-        if base and os.path.isabs(base):
-            return Path(base, *tail)
-    return None
-
-
-def disqualifying_target_args(args, directory):
-    root_real = os.path.realpath(ROOT)
-    if directory:
-        base_dir = os.path.join(root_real, directory)
-    else:
-        cwd_real = os.path.realpath(os.getcwd())
-        if cwd_real != root_real and not cwd_real.startswith(root_real + os.sep):
-            return True
-        base_dir = cwd_real
-    flags = iter(args[:args.index("--")] if "--" in args else args)
-    for flag in flags:
-        if flag == "--target-dir" or flag.startswith("--target-dir="):
-            return True
-        manifest = None
-        if flag == "--manifest-path":
-            manifest = next(flags, "")
-        elif flag.startswith("--manifest-path="):
-            manifest = flag.split("=", 1)[1]
-        if manifest:
-            resolved = os.path.normpath(manifest if os.path.isabs(manifest) else os.path.join(base_dir, manifest))
-            if resolved != root_real and not resolved.startswith(root_real + os.sep):
-                return True
-    return False
-
-
-def ensure_safe_subdir(base, parts):
-    if base.is_symlink():
-        return None
-    try:
-        base.mkdir(mode=0o700, parents=True, exist_ok=True)
-        current = base
-        info = os.lstat(current)
-        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
-            return None
-        for part in parts:
-            current = current / part
-            if current.is_symlink():
-                return None
-            try:
-                os.mkdir(current, 0o700)
-            except FileExistsError:
-                pass
-            info = os.lstat(current)
-            if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
-                return None
-        return Path(os.path.realpath(current))
-    except OSError:
-        return None
-
-
-def configure_shared_target(task, args, directory, slot, env):
-    bucket = SHARED_TARGET_BUCKETS.get(task)
-    if bucket is None or not slot or class_b_disabled(env, "AF_SHARED_TARGET_OFF"):
-        return None
-    if env.get("CARGO_TARGET_DIR", "").strip() or disqualifying_target_args(args, directory):
-        return None
-    base = shared_target_base(env)
-    if base is None:
-        return None
-    code, out = git("rev-parse", "--path-format=absolute", "--git-common-dir", env=clean_git_env())
-    if code:
-        return None
-    common_dir = os.path.realpath(os.fsdecode(out.rstrip(b"\n")))
-    repo_id = hashlib.sha256(common_dir.encode()).hexdigest()[:16]
-    pool_root = os.path.realpath(base / repo_id)
-    caller_real = os.path.realpath(ROOT)
-    if caller_real == pool_root or caller_real.startswith(pool_root + os.sep):
-        return None
-    target_dir = ensure_safe_subdir(base, (repo_id, slot, bucket))
-    if target_dir is None:
-        return None
-    env["CARGO_TARGET_DIR"] = str(target_dir)
-    return target_dir
 
 
 def linked_worktrees():
@@ -1520,8 +1422,6 @@ def run(task, args, wait, parallel, folder=Path("/tmp"), force=False, spent=None
         sccache_enabled = configure_sccache(task, env)
     start = time.monotonic()
     tools = toolchain(task) if cacheable(task, args) else None
-    acquired_slots = []
-    shared_target = None
     with ExitStack() as stack:
         try:
             record, key = reserve(stack, folder, task, args, tools, start + wait, require_passed=require_passed)
@@ -1538,8 +1438,7 @@ def run(task, args, wait, parallel, folder=Path("/tmp"), force=False, spent=None
                 observe_dest = gpui_observe_dest()
                 lock = stack.enter_context(lock_file(observe_dest.with_name(f"{observe_dest.name}.lock")))
                 acquire_blocking(lock, fcntl.LOCK_EX, "gpui-observe", start + wait)
-            level, shared = admit(stack, folder, lane, parallel, start + wait,
-                                  scope=client_scope(task), slot_out=acquired_slots)
+            level, shared = admit(stack, folder, lane, parallel, start + wait, scope=client_scope(task))
         except TimeoutError as exc:
             report(task=task, waiting_for=str(exc), wait_s=round(time.monotonic() - start, 3), exit=75)
             return 75
@@ -1548,8 +1447,6 @@ def run(task, args, wait, parallel, folder=Path("/tmp"), force=False, spent=None
             spent.append(admitted - start)
         if record and fingerprint(task, args, tools, require_passed=require_passed) != key:
             record = None
-        if lane == "rust" and acquired_slots:
-            shared_target = configure_shared_target(task, args, directory, acquired_slots[0], env)
         extra = gpui_observe_args(observe_dest, env) if observe_dest is not None else server_test_features(task, args)
         code, rss, cpu, out = execute(command + extra + args, ROOT / directory if directory else None, env,
                                       capture_stdout=require_passed)
@@ -1566,13 +1463,7 @@ def run(task, args, wait, parallel, folder=Path("/tmp"), force=False, spent=None
                 code = 1
         if record and code == 0 and fingerprint(task, args, tools, require_passed=require_passed) == key:
             mark(record)
-    extra_report = {}
-    if lane == "rust":
-        extra_report = {
-            "sccache": sccache_enabled,
-            "slot": acquired_slots[0] if acquired_slots else None,
-            "shared_target": str(shared_target) if shared_target is not None else None,
-        }
+    extra_report = {"sccache": sccache_enabled} if lane == "rust" else {}
     report(task=task, lane=lane, cached=False, shared=shared, pressure=level, exit=code,
            wait_s=round(admitted - start, 3), run_s=round(time.monotonic() - admitted, 3),
            cpu_s=cpu, max_rss_bytes=rss, **extra_report)

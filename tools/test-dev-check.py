@@ -1693,32 +1693,31 @@ class IncrementalBuilds(unittest.TestCase):
                 self.assertEqual(RUN("trial", [], 0, False, Path(temp)), 0)
 
 
-class SccacheAndSharedTarget(unittest.TestCase):
+class SccacheWrapper(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.base = Path(temp.name).resolve()
         self.repo = self.base / "repo"
-        self.worktree = self.base / "wt"
         self.locks = self.base / "locks"
-        self.pool = self.base / "pool"
+        self.home = self.base / "home"
+        self.sccache_dir = self.base / "sccache-cache"
         self.bin_dir = self.base / "bin"
         self.empty_bin = self.base / "empty-bin"
         for directory in (self.repo / "server-rs", self.repo / "experiments" / "desk-gpui",
-                          self.locks, self.bin_dir, self.empty_bin):
+                          self.locks, self.home, self.sccache_dir, self.bin_dir, self.empty_bin):
             directory.mkdir(parents=True)
         (self.repo / "server-rs" / "Cargo.toml").write_text('[workspace]\nmembers = []\n')
         git(self.repo, "init", "-q", "-b", "main")
         git(self.repo, "add", "-A")
         git(self.repo, "commit", "-q", "-m", "base")
-        git(self.repo, "worktree", "add", "-q", "-b", "wt", str(self.worktree))
         self.sccache = self.bin_dir / "sccache"
         self.sccache.write_text("#!/bin/sh\nexit 0\n")
         self.sccache.chmod(0o755)
         self.env_log = self.base / "env.json"
         self.probe_code = (
             "import json, os, pathlib; "
-            "keys = ('RUSTC_WRAPPER', 'CARGO_INCREMENTAL', 'CARGO_TARGET_DIR'); "
+            "keys = ('RUSTC_WRAPPER', 'CARGO_INCREMENTAL', 'SCCACHE_ALLOW_INCREMENTAL', 'CARGO_TARGET_DIR'); "
             "pathlib.Path(os.environ['AF_TEST_ENV_LOG']).write_text("
             "json.dumps({k: os.environ[k] for k in keys if k in os.environ}))"
         )
@@ -1730,8 +1729,9 @@ class SccacheAndSharedTarget(unittest.TestCase):
         }
         self.clean_env = {
             "PATH": os.pathsep.join([str(self.bin_dir), "/usr/bin", "/bin"]),
+            "HOME": str(self.home),
+            "SCCACHE_DIR": str(self.sccache_dir),
             "AF_TEST_ENV_LOG": str(self.env_log),
-            "AF_SHARED_TARGET_DIR": str(self.pool),
         }
         self.env_patch = patch.dict(os.environ, self.clean_env)
         self.api_patch = patch.dict(API, ROOT=self.repo, TASKS=self.tasks, READS={},
@@ -1739,144 +1739,59 @@ class SccacheAndSharedTarget(unittest.TestCase):
                                     gpui_observe_required=lambda *_: False)
         self.env_patch.start()
         self.api_patch.start()
-        for key in ("RUSTC_WRAPPER", "CARGO_INCREMENTAL", "CARGO_TARGET_DIR",
-                    "AF_SCCACHE_OFF", "AF_SHARED_TARGET_OFF", API["CLASS_B_ENV"]):
+        for key in ("RUSTC_WRAPPER", "CARGO_INCREMENTAL", "SCCACHE_ALLOW_INCREMENTAL",
+                    "CARGO_TARGET_DIR", "AF_SCCACHE_OFF", API["CLASS_B_ENV"], API["CLASS_B_ALT_ENV"]):
             os.environ.pop(key, None)
         self.addCleanup(self.api_patch.stop)
         self.addCleanup(self.env_patch.stop)
 
-    def run_task(self, task, args=(), parallel=False, root=None):
+    def run_task(self, task, args=()):
         if self.env_log.exists():
             self.env_log.unlink()
         output = io.StringIO()
-        target_root = self.repo if root is None else root
-        with patch.dict(API, ROOT=target_root), contextlib.redirect_stderr(output):
-            code = RUN(task, list(args), 0, parallel, self.locks)
+        with contextlib.redirect_stderr(output):
+            code = RUN(task, list(args), 0, False, self.locks)
         self.assertEqual(code, 0)
         return json.loads(self.env_log.read_text()), json.loads(output.getvalue())
 
-    def test_sccache_enabled_for_rust_tasks_and_disabled_by_class_b_or_caller(self):
+    def test_sccache_enabled_keeps_incremental_and_respects_disables(self):
         expected = str(self.sccache)
         for task in ("server", "server-check", "gpui", "build"):
-            with self.subTest(task=task):
+            with self.subTest(task=task), patch.dict(os.environ, {"CARGO_INCREMENTAL": "0"}):
                 env, rec = self.run_task(task)
                 self.assertEqual(env["RUSTC_WRAPPER"], expected)
-                self.assertEqual(env["CARGO_INCREMENTAL"], "0")
+                self.assertEqual(env["SCCACHE_ALLOW_INCREMENTAL"], "1")
+                self.assertNotIn("CARGO_INCREMENTAL", env)
+                self.assertNotIn("CARGO_TARGET_DIR", env)
                 self.assertTrue(rec["sccache"])
-        for toggle in ({"AF_SCCACHE_OFF": "1"}, {API["CLASS_B_ENV"]: "1"}):
+        with patch.dict(os.environ, {"SCCACHE_ALLOW_INCREMENTAL": "cache"}):
+            env, rec = self.run_task("server")
+            self.assertEqual(env["RUSTC_WRAPPER"], expected)
+            self.assertEqual(env["SCCACHE_ALLOW_INCREMENTAL"], "cache")
+            self.assertNotIn("CARGO_INCREMENTAL", env)
+            self.assertTrue(rec["sccache"])
+        for toggle in ({"AF_SCCACHE_OFF": "1"}, {API["CLASS_B_ENV"]: "1"}, {API["CLASS_B_ALT_ENV"]: "1"}):
             with self.subTest(toggle=toggle), patch.dict(os.environ, toggle):
                 env, rec = self.run_task("server")
                 self.assertNotIn("RUSTC_WRAPPER", env)
                 self.assertNotIn("CARGO_INCREMENTAL", env)
+                self.assertNotIn("SCCACHE_ALLOW_INCREMENTAL", env)
                 self.assertFalse(rec["sccache"])
         for wrapper in ("/custom/rustc-wrapper", ""):
             with self.subTest(wrapper=wrapper), patch.dict(os.environ, {"RUSTC_WRAPPER": wrapper}):
                 env, rec = self.run_task("server")
                 self.assertEqual(env["RUSTC_WRAPPER"], wrapper)
                 self.assertNotIn("CARGO_INCREMENTAL", env)
+                self.assertNotIn("SCCACHE_ALLOW_INCREMENTAL", env)
                 self.assertFalse(rec["sccache"])
         with patch.dict(os.environ, {"PATH": str(self.empty_bin)}):
             env, rec = self.run_task("server")
             self.assertNotIn("RUSTC_WRAPPER", env)
             self.assertNotIn("CARGO_INCREMENTAL", env)
+            self.assertNotIn("SCCACHE_ALLOW_INCREMENTAL", env)
             self.assertFalse(rec["sccache"])
 
-    def test_shared_target_reuses_per_repo_slot_and_separates_workspaces(self):
-        server_env, server_rec = self.run_task("server")
-        check_env, check_rec = self.run_task("server-check")
-        wt_env, wt_rec = self.run_task("server", root=self.worktree)
-        gpui_env, gpui_rec = self.run_task("gpui")
-        previous = os.getcwd()
-        try:
-            os.chdir(self.repo)
-            build_env, build_rec = self.run_task("build")
-        finally:
-            os.chdir(previous)
-        self.assertEqual(server_rec["slot"], "slot-1")
-        self.assertEqual(check_rec["slot"], "slot-1")
-        self.assertEqual(wt_rec["slot"], "slot-1")
-        self.assertEqual(server_env["CARGO_TARGET_DIR"], check_env["CARGO_TARGET_DIR"])
-        self.assertEqual(server_env["CARGO_TARGET_DIR"], wt_env["CARGO_TARGET_DIR"])
-        self.assertEqual(server_rec["shared_target"], server_env["CARGO_TARGET_DIR"])
-        self.assertEqual(Path(server_env["CARGO_TARGET_DIR"]).name, "server-rs")
-        self.assertEqual(Path(gpui_env["CARGO_TARGET_DIR"]).name, "desk-gpui")
-        self.assertEqual(Path(build_env["CARGO_TARGET_DIR"]).name, "build")
-        self.assertNotEqual(server_env["CARGO_TARGET_DIR"], gpui_env["CARGO_TARGET_DIR"])
-        self.assertNotEqual(gpui_env["CARGO_TARGET_DIR"], build_env["CARGO_TARGET_DIR"])
-        self.assertEqual(gpui_rec["slot"], "slot-1")
-        self.assertEqual(build_rec["slot"], "slot-1")
-
-    def test_parallel_slots_bind_distinct_shared_target_dirs(self):
-        with patch.dict(API["LANE_SLOTS"], rust=3), contextlib.ExitStack() as stack:
-            first, second = [], []
-            API["admit"](stack, self.locks, "rust", True, 0, slot_out=first)
-            API["admit"](stack, self.locks, "rust", True, 0, slot_out=second)
-            self.assertEqual((first, second), (["slot-3"], ["slot-2"]))
-            env_a, env_b = dict(self.clean_env), dict(self.clean_env)
-            dir_a = API["configure_shared_target"]("server", [], "server-rs", first[0], env_a)
-            dir_b = API["configure_shared_target"]("server", [], "server-rs", second[0], env_b)
-            self.assertIsNotNone(dir_a)
-            self.assertIsNotNone(dir_b)
-            self.assertEqual(env_a["CARGO_TARGET_DIR"], str(dir_a))
-            self.assertEqual(env_b["CARGO_TARGET_DIR"], str(dir_b))
-            self.assertNotEqual(dir_a, dir_b)
-            self.assertEqual(dir_a.parent.name, "slot-3")
-            self.assertEqual(dir_b.parent.name, "slot-2")
-
-    def test_shared_target_disables_and_fallbacks_are_safe(self):
-        for toggle in ({"AF_SHARED_TARGET_OFF": "1"}, {API["CLASS_B_ENV"]: "1"}):
-            with self.subTest(toggle=toggle), patch.dict(os.environ, toggle):
-                env, rec = self.run_task("server")
-                self.assertNotIn("CARGO_TARGET_DIR", env)
-                self.assertIsNone(rec["shared_target"])
-        with patch.dict(os.environ, {"CARGO_TARGET_DIR": str(self.base / "custom")}):
-            env, rec = self.run_task("server")
-            self.assertEqual(env["CARGO_TARGET_DIR"], str(self.base / "custom"))
-            self.assertIsNone(rec["shared_target"])
-        for args in (["--target-dir", str(self.base / "t")],
-                     [f"--target-dir={self.base / 't'}"],
-                     ["--manifest-path", str(self.base / "other" / "Cargo.toml")],
-                     ["--manifest-path=../../other/Cargo.toml"]):
-            with self.subTest(args=args):
-                env, rec = self.run_task("server", args=args)
-                self.assertNotIn("CARGO_TARGET_DIR", env)
-                self.assertIsNone(rec["shared_target"])
-        with patch.dict(os.environ, {"AF_SHARED_TARGET_DIR": "relative/pool"}):
-            env, rec = self.run_task("server")
-            self.assertNotIn("CARGO_TARGET_DIR", env)
-            self.assertIsNone(rec["shared_target"])
-        plain = self.base / "not-git"
-        plain.mkdir()
-        env, rec = self.run_task("build", root=plain)
-        self.assertNotIn("CARGO_TARGET_DIR", env)
-        self.assertIsNone(rec["shared_target"])
-        target_link = self.base / "link-target"
-        real_pool = self.base / "real-pool"
-        real_pool.mkdir()
-        target_link.symlink_to(real_pool)
-        with patch.dict(os.environ, {"AF_SHARED_TARGET_DIR": str(target_link)}):
-            env, rec = self.run_task("server")
-            self.assertNotIn("CARGO_TARGET_DIR", env)
-            self.assertIsNone(rec["shared_target"])
-
-    def test_git_env_and_external_cwd_do_not_redirect_shared_target(self):
-        other = self.base / "other-repo"
-        other.mkdir()
-        git(other, "init", "-q", "-b", "main")
-        base_env, _ = self.run_task("server")
-        with patch.dict(os.environ, {"GIT_DIR": str(other / ".git"), "GIT_WORK_TREE": str(other)}):
-            env, _ = self.run_task("server")
-        self.assertEqual(env["CARGO_TARGET_DIR"], base_env["CARGO_TARGET_DIR"])
-        previous = os.getcwd()
-        try:
-            os.chdir(other)
-            env, rec = self.run_task("build")
-        finally:
-            os.chdir(previous)
-        self.assertNotIn("CARGO_TARGET_DIR", env)
-        self.assertIsNone(rec["shared_target"])
-
-    def test_volatile_env_covers_sccache_and_wrapper_without_ignoring_b_off(self):
+    def test_volatile_env_narrowed_and_sccache_toggle_invalidates_pass_cache(self):
         repo = self.base / "fp-repo"
         (repo / "app").mkdir(parents=True)
         (repo / "app" / "a.ts").write_text("a")
@@ -1886,12 +1801,21 @@ class SccacheAndSharedTarget(unittest.TestCase):
         with patch.dict(API, ROOT=repo, READS={"trial": ("app",)},
                         TASKS={"trial": ("client", None, ["true"])}):
             base_key = API["fingerprint"]("trial", [])
-            for name in ("RUSTC_WRAPPER", "SCCACHE_DIR", "SCCACHE_CACHE_SIZE",
-                         "AF_SCCACHE_OFF", "AF_SHARED_TARGET_OFF", "AF_SHARED_TARGET_DIR"):
+            for name in ("SCCACHE_DIR", "SCCACHE_CACHE_SIZE", "SCCACHE_IDLE_TIMEOUT",
+                         "SCCACHE_LOG", "SCCACHE_ERROR_LOG", "SCCACHE_SERVER_PORT"):
                 with self.subTest(volatile=name), patch.dict(os.environ, {name: "changed"}):
                     self.assertEqual(API["fingerprint"]("trial", []), base_key)
-            with patch.dict(os.environ, {API["CLASS_B_ENV"]: "1"}):
-                self.assertNotEqual(API["fingerprint"]("trial", []), base_key)
+            for name in ("RUSTC_WRAPPER", "AF_SCCACHE_OFF", "SCCACHE_ALLOW_INCREMENTAL",
+                         API["CLASS_B_ENV"], API["CLASS_B_ALT_ENV"]):
+                with self.subTest(keyed=name), patch.dict(os.environ, {name: "1"}):
+                    self.assertNotEqual(API["fingerprint"]("trial", []), base_key)
+            out1, out2 = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stderr(out1):
+                self.assertEqual(RUN("trial", [], 0, False, self.locks), 0)
+            self.assertFalse(json.loads(out1.getvalue())["cached"])
+            with patch.dict(os.environ, {"AF_SCCACHE_OFF": "1"}), contextlib.redirect_stderr(out2):
+                self.assertEqual(RUN("trial", [], 0, False, self.locks), 0)
+            self.assertFalse(json.loads(out2.getvalue())["cached"])
 
 
 class GpuiObserveGate(unittest.TestCase):
