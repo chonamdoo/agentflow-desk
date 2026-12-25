@@ -4587,6 +4587,10 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 
 소유자 결정(2026-12-23)에 따라 "통과할 때까지 계속 진행" 스위치를 실제 동작에 이었다. `POST /api/sessions`와 `PATCH /api/sessions/:id`가 `untilChecksPass`와 `checkRounds`를 받는다. 횟수 상한 3과 권한 상한은 그대로다. `stopDetail`에 `"auto_retry_off"`를 더했고 `maxReturns`는 대화의 상한(1–3)이 됐다. `GET /api/usage/sessions/:sessionId`에 선택 필드 `completionChecks`를 더했다. 이 필드를 모르는 앱의 동작은 바뀌지 않는다. 표와 열은 늘지 않았다(`sessions.checks`는 이미 있던 열이다). `completion_check_model`은 바꾸지 않는다. 스위치 꺼짐은 모델의 "무인 쓰기 불가"와 같은 관문과 같은 결과이고, 낮춘 상한은 모델의 상한 3 안에 있다. 영향 범위는 `af-desk-db`, `af-desk-server`, `app/packages/contracts`다.
 
+### 2026-12-25 · #3325 직접 추가한 외부 MCP (`§30.5`)
+
+소유자 승인(2026-12-25)에 따라 직접 추가한 외부 MCP 서버의 등록 길, `transport`와 `spec.type`의 맞춤, 다시 등록할 때의 연결 시험을 적었다. 등록·시험·실행이 빠진 값을 서로 다르게 다뤘기 때문이다. 적용 대상은 `af-desk-db`, `af-desk-server`다.
+
 ### 2026-12-23 · 병렬 계획을 휴대폰에서도 결정(§18.4)
 
 PM 병렬 계획의 수정·승인·거절·다시 시도를 데스크톱 소유자와 SSH attach만 할 수 있었다(#2514). 소유자가 휴대폰에서도 하도록 정했다. §18.4에 표준 휴대폰과 허용 프로젝트 범위, 거절 코드를 적었다. 수정에서 `effort`를 보내지 않으면 지워지던 것을 그대로 두게 했다. 보기 전용 휴대폰, 봇, 역할 세션은 계속 결정하지 못한다. 재현 계획 승인(§27.7)은 바꾸지 않았다. 적용 대상은 `af-desk-server`다.
