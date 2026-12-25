@@ -1663,33 +1663,33 @@ fn composition_lock_key(real_root: &Path, id: &str) -> String {
 fn parse_put_expected_sha256<'a>(
     body: &'a Value,
     ctx: &Batch2Context<'_>,
-) -> Result<ExpectedSha256<'a>, Response<Full<Bytes>>> {
+) -> Result<ExpectedSha256<'a>, Box<Response<Full<Bytes>>>> {
     match body.get("expectedSha256") {
         None => Ok(ExpectedSha256::Any),
         Some(Value::Null) => Ok(ExpectedSha256::Absent),
         Some(Value::String(exp)) => Ok(ExpectedSha256::Match(exp.as_str())),
-        Some(_) => Err(comp_error(
+        Some(_) => Err(Box::new(comp_error(
             StatusCode::BAD_REQUEST,
             "invalid_request",
             "Field 'expectedSha256' must be a sha256 string or null",
             ctx,
-        )),
+        ))),
     }
 }
 
 fn parse_delete_expected_sha256(
     query_expected: Option<&str>,
     ctx: &Batch2Context<'_>,
-) -> Result<Option<String>, Response<Full<Bytes>>> {
+) -> Result<Option<String>, Box<Response<Full<Bytes>>>> {
     let query_val = match query_expected {
         None => None,
         Some(raw) if raw.trim().is_empty() => {
-            return Err(comp_error(
+            return Err(Box::new(comp_error(
                 StatusCode::BAD_REQUEST,
                 "invalid_request",
                 "Query parameter 'expectedSha256' must be a non-empty sha256 string",
                 ctx,
-            ));
+            )));
         }
         Some(raw) => Some(raw.trim().to_string()),
     };
@@ -1698,28 +1698,28 @@ fn parse_delete_expected_sha256(
     } else {
         let body = match parse_json_body_or_empty_obj(ctx.body, ctx) {
             Ok(v) => v,
-            Err(r) => return Err(*r),
+            Err(r) => return Err(r),
         };
         match body.get("expectedSha256") {
             None => None,
             Some(Value::String(exp)) if !exp.trim().is_empty() => Some(exp.trim().to_string()),
             Some(_) => {
-                return Err(comp_error(
+                return Err(Box::new(comp_error(
                     StatusCode::BAD_REQUEST,
                     "invalid_request",
                     "Field 'expectedSha256' must be a non-empty sha256 string",
                     ctx,
-                ));
+                )));
             }
         }
     };
     match (query_val, body_val) {
-        (Some(q), Some(b)) if q != b => Err(comp_error(
+        (Some(q), Some(b)) if q != b => Err(Box::new(comp_error(
             StatusCode::BAD_REQUEST,
             "invalid_request",
             "Conflicting 'expectedSha256' values in query and body",
             ctx,
-        )),
+        ))),
         (Some(q), _) => Ok(Some(q)),
         (None, b) => Ok(b),
     }
@@ -1729,52 +1729,69 @@ fn read_target_sha256(
     real_root: &Path,
     id: &str,
     ctx: &Batch2Context<'_>,
-) -> Result<(PathBuf, PathBuf, Option<String>), Response<Full<Bytes>>> {
+) -> Result<(PathBuf, PathBuf, Option<String>), Box<Response<Full<Bytes>>>> {
     let af_dir = real_root.join(".agent-flow");
     if let Err((code, msg)) = check_dir_not_symlink(&af_dir) {
-        return Err(comp_error(StatusCode::BAD_REQUEST, code, &msg, ctx));
+        return Err(Box::new(comp_error(
+            StatusCode::BAD_REQUEST,
+            code,
+            &msg,
+            ctx,
+        )));
     }
     let comp_dir = af_dir.join("compositions");
     let comp_exists = match check_dir_not_symlink(&comp_dir) {
         Ok(b) => b,
-        Err((code, msg)) => return Err(comp_error(StatusCode::BAD_REQUEST, code, &msg, ctx)),
+        Err((code, msg)) => {
+            return Err(Box::new(comp_error(
+                StatusCode::BAD_REQUEST,
+                code,
+                &msg,
+                ctx,
+            )));
+        }
     };
     let target_path = comp_dir.join(format!("{id}.yaml"));
     let mut current_sha256: Option<String> = None;
     if comp_exists {
         if let Err((code, msg)) = assert_contained_compositions_dir(real_root, &comp_dir) {
-            return Err(comp_error(StatusCode::BAD_REQUEST, code, &msg, ctx));
+            return Err(Box::new(comp_error(
+                StatusCode::BAD_REQUEST,
+                code,
+                &msg,
+                ctx,
+            )));
         }
         match fs::symlink_metadata(&target_path) {
             Ok(meta) => {
                 if meta.file_type().is_symlink() || !meta.is_file() {
-                    return Err(comp_error(
+                    return Err(Box::new(comp_error(
                         StatusCode::BAD_REQUEST,
                         "symlink_rejected",
                         "Target composition path is a symbolic link or non-regular file",
                         ctx,
-                    ));
+                    )));
                 }
                 match fs::read(&target_path) {
                     Ok(bytes) => current_sha256 = Some(sha256_lower_hex(&bytes)),
                     Err(err) => {
-                        return Err(comp_error(
+                        return Err(Box::new(comp_error(
                             StatusCode::INTERNAL_SERVER_ERROR,
                             "read_failed",
                             &format!("Failed to read existing composition: {err}"),
                             ctx,
-                        ));
+                        )));
                     }
                 }
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(err) => {
-                return Err(comp_error(
+                return Err(Box::new(comp_error(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "read_failed",
                     &format!("Failed to stat target composition: {err}"),
                     ctx,
-                ));
+                )));
             }
         }
     }
@@ -1859,11 +1876,11 @@ async fn handle_put(id: &str, body: &Value, ctx: &Batch2Context<'_>) -> Response
 
     let (_, _, initial_sha256) = match read_target_sha256(&real_root, id, ctx) {
         Ok(v) => v,
-        Err(resp) => return resp,
+        Err(resp) => return *resp,
     };
     let expected = match parse_put_expected_sha256(body, ctx) {
         Ok(v) => v,
-        Err(resp) => return resp,
+        Err(resp) => return *resp,
     };
     if let Some(resp) = check_expected_sha256(id, expected, initial_sha256.as_deref(), ctx) {
         return resp;
@@ -1903,7 +1920,7 @@ async fn handle_put(id: &str, body: &Value, ctx: &Batch2Context<'_>) -> Response
 
     let (comp_dir, target_path, current_sha256) = match read_target_sha256(&real_root, id, ctx) {
         Ok(v) => v,
-        Err(resp) => return resp,
+        Err(resp) => return *resp,
     };
     if let Some(resp) = check_expected_sha256(id, expected, current_sha256.as_deref(), ctx) {
         return resp;
@@ -2031,7 +2048,7 @@ async fn handle_delete(
     }
     let expected_sha = match parse_delete_expected_sha256(query_expected_sha, ctx) {
         Ok(v) => v,
-        Err(resp) => return resp,
+        Err(resp) => return *resp,
     };
     let (pid, real_root) = match resolve_project_root(project_id, ctx).await {
         Ok(pair) => pair,
