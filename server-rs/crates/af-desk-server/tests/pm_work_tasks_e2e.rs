@@ -3335,6 +3335,20 @@ async fn a_task_status_notice_wakes_only_the_pm_conversation_that_created_it() {
         .expect("new pm id")
         .to_string();
     assert_ne!(pm_new, desk.pm);
+    fx.say(&pm_new, "새 대화에서 이어서 하자").await;
+    tokio::time::timeout(TIMEOUT, async {
+        loop {
+            let detail = fx
+                .ok(Method::GET, &format!("/api/sessions/{pm_new}"), None)
+                .await;
+            if detail["turns"][0]["status"] == "completed" {
+                break;
+            }
+            tokio::time::sleep(POLL).await;
+        }
+    })
+    .await
+    .expect("the new pm conversation answers once");
     let old_open = fx
         .ok(Method::GET, &format!("/api/sessions/{}", desk.pm), None)
         .await;
@@ -3422,8 +3436,9 @@ async fn a_task_status_notice_wakes_only_the_pm_conversation_that_created_it() {
         new_notices.is_empty(),
         "active pm received notice: {new_notices:?}"
     );
-    assert!(
-        new_detail["turns"].as_array().is_some_and(Vec::is_empty),
+    assert_eq!(
+        new_detail["turns"].as_array().map(Vec::len),
+        Some(1),
         "{new_detail:#}"
     );
 }
