@@ -390,6 +390,7 @@ describe("Workflow delegation progress & verification UI (#2338)", () => {
     expect(runsFetchCount).toBe(afterDefReloadRuns + 1);
 
     const defsBeforeReconnect = defsFetchCount;
+    const runsBeforeReconnect = runsFetchCount;
     currentStatus = "NEEDS_YOU";
     currentReason = "observation_unavailable";
     await act(async () => {
@@ -404,6 +405,6 @@ describe("Workflow delegation progress & verification UI (#2338)", () => {
       expect(badge.textContent).toContain("확인 필요");
     });
     expect(defsFetchCount).toBeGreaterThan(defsBeforeReconnect);
-    expect(runsFetchCount).toBe(baseline + 2);
+    expect(runsFetchCount).toBe(runsBeforeReconnect + 1);
   });
 });

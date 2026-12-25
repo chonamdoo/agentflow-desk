@@ -21,6 +21,7 @@ import { type CSSProperties, memo, useCallback, useRef, useState } from "react";
 import { toast } from "sonner";
 import { resolveAuthoritativeCardState } from "@/components/af/af-run-truth";
 import { StatusDot } from "@/components/common/status-dot";
+import { DeleteSessionDialog } from "@/components/thread/delete-session-dialog";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -209,7 +210,6 @@ function SessionTaskMenuRow({
   const menu = useRowMenu();
   const [renaming, setRenaming] = useState(false);
   const [deleteOpen, setDeleteOpen] = useState(false);
-  const [deleteError, setDeleteError] = useState<string | null>(null);
   const renameDoneRef = useRef(false);
   const renameFocusedRef = useRef(false);
   const rowRef = useRef<HTMLDivElement>(null);
@@ -220,10 +220,7 @@ function SessionTaskMenuRow({
       renameFocusedRef.current = false;
       setRenaming(true);
     },
-    () => {
-      setDeleteError(null);
-      setDeleteOpen(true);
-    },
+    () => setDeleteOpen(true),
   );
 
   const finishRename = (next: string | null, byKey: boolean) => {
@@ -318,54 +315,14 @@ function SessionTaskMenuRow({
       <RowMenu menu={menu} entries={entries}>
         {content}
       </RowMenu>
-      <AlertDialog
-        open={deleteOpen}
-        onOpenChange={(nextOpen) => {
-          if (!actions.deleting) {
-            setDeleteOpen(nextOpen);
-            if (!nextOpen) setDeleteError(null);
-          }
-        }}
-      >
-        <AlertDialogContent data-testid={`permanent-delete-dialog-${session.id}`}>
-          <AlertDialogHeader>
-            <AlertDialogTitle>{t("sessionMenu.deleteTitle")}</AlertDialogTitle>
-            <AlertDialogDescription>
-              <strong className="line-clamp-2 wrap-anywhere font-semibold text-foreground">
-                {task.title}
-              </strong>
-              {" — "}
-              {t("sessionMenu.deleteBody")}
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          {deleteError ? (
-            <p role="alert" className="text-xs text-[var(--failed)]">
-              {deleteError}
-            </p>
-          ) : null}
-          <AlertDialogFooter>
-            <AlertDialogCancel disabled={actions.deleting}>
-              {t("project.modeCancel")}
-            </AlertDialogCancel>
-            <AlertDialogAction
-              data-testid="confirm-permanent-delete-btn"
-              disabled={actions.deleteBlocked !== null}
-              onClick={(event) => {
-                event.preventDefault();
-                void actions.deleteSession().then((err) => {
-                  if (err) {
-                    setDeleteError(err);
-                  } else {
-                    setDeleteOpen(false);
-                  }
-                });
-              }}
-            >
-              {actions.deleting ? t("sessionMenu.deleting") : t("sessionMenu.deleteConfirm")}
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
+      {deleteOpen ? (
+        <DeleteSessionDialog
+          session={session}
+          title={task.title}
+          actions={actions}
+          onClose={() => setDeleteOpen(false)}
+        />
+      ) : null}
     </>
   );
 }

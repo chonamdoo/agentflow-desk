@@ -736,7 +736,17 @@ describe("realtime runner status", () => {
     useTranscriptsStore.getState().load({
       seq: seedSnap.seq,
       session: agent,
-      threads: [{ id: "th-arch", sessionId: agent.id, createdAt: seedSnap.generatedAt }],
+      threads: [
+        {
+          id: "th-arch",
+          sessionId: agent.id,
+          parentThreadId: null,
+          parentItemId: null,
+          title: null,
+          agentType: null,
+          createdAt: seedSnap.generatedAt,
+        },
+      ],
       turns: [
         {
           id: "turn-arch-1",
@@ -876,7 +886,7 @@ describe("realtime runner status", () => {
       const after = queryClient.getQueryData<Snapshot>(snapshotKey);
       expect(after?.sessions.some((s) => s.id === archivedAgent.id)).toBe(false);
       if (agent.projectId) {
-        expect(after?.archivedSessionCounts[agent.projectId]).toBe(beforeArchivedCount - 1);
+        expect(after?.archivedSessionCounts[agent.projectId] ?? 0).toBe(beforeArchivedCount - 1);
       }
       expect(useTranscriptsStore.getState().byId[agent.id]?.turns["turn-arch-1"]?.status).toBe(
         "interrupted",

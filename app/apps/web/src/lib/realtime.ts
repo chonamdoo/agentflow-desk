@@ -665,7 +665,10 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
       ) {
         void queryClient.invalidateQueries({ queryKey: ["commands", env.payload.session.id] });
       }
-      if (env.type === "session.updated" || env.type === "session.archived") {
+      if (
+        (env.type === "session.updated" || env.type === "session.archived") &&
+        prevSession?.status !== env.payload.session.status
+      ) {
         void queryClient.invalidateQueries({ queryKey: usageKeys.session(env.payload.session.id) });
       }
       if (env.type === "session.deleted") {
