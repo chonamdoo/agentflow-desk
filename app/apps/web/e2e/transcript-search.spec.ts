@@ -29,15 +29,10 @@ async function setup(page: Page, server: E2eServer) {
   const { project } = await api("POST", "/projects", {
     source: { type: "local", path: server.repo },
   });
-  const create = async (
-    projectId: string,
-    role: string,
-    purpose: string,
-    provider: "codex" | "claude" = "codex",
-  ) => {
+  const create = async (projectId: string, role: string, purpose: string) => {
     const { sessionId } = await api("POST", "/sessions", {
       projectId,
-      provider,
+      provider: "codex",
       role,
       purpose,
     });

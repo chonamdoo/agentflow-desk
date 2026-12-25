@@ -25,6 +25,7 @@ import { useClient } from "@/lib/api";
 import { ApiRequestError } from "@/lib/api/http";
 import { isCapabilityAvailable, useCapabilities } from "@/lib/capabilities";
 import { type MessageKey, useI18n } from "@/lib/i18n";
+import { randomUuid } from "@/lib/random-uuid";
 import { busyLabel, deviceCalendarScope } from "./device-ask-time";
 import { loadBots, loadConversationId } from "./personal-api";
 
@@ -88,7 +89,7 @@ function insertFailure(error: unknown): MessageKey {
 function askRequest(kind: DeviceQueryKind, target: Target): DeviceQueryRequest {
   const call = {
     ...target,
-    requestId: crypto.randomUUID(),
+    requestId: randomUuid(),
     timeoutMs: DEVICE_QUERY_MAX_TIMEOUT_MS,
   };
   return kind === "calendar_busy"

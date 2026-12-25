@@ -3,6 +3,7 @@ import { useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { type MessageKey, useI18n } from "@/lib/i18n";
+import { randomUuid } from "@/lib/random-uuid";
 import { useConnectionStore } from "@/stores/connection";
 import { ToneBadge, type ToneKey } from "./bot-design-tokens";
 import {
@@ -177,7 +178,7 @@ export function BotDashboardPanel({
       if (confirmReqRef.current?.previewSha256 !== preview.previewSha256) {
         confirmReqRef.current = {
           previewSha256: preview.previewSha256,
-          requestId: crypto.randomUUID(),
+          requestId: randomUuid(),
         };
       }
       return confirmBotDashboard(botId, {

@@ -23,6 +23,7 @@ import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
 import { useClient } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
+import { randomUuid } from "@/lib/random-uuid";
 import { describeRequestError } from "@/lib/request-error";
 
 export function AfIncidentReportDialog({
@@ -45,11 +46,7 @@ export function AfIncidentReportDialog({
     mutationFn: () => {
       const draft = { title: title.trim(), summary: summary.trim(), ownerRepo, sensitive };
       const content = JSON.stringify(draft);
-      const idempotencyKey =
-        keys.current.get(content) ??
-        (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
-          ? `web-${crypto.randomUUID()}`
-          : `web-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`);
+      const idempotencyKey = keys.current.get(content) ?? `web-${randomUuid()}`;
       keys.current.set(content, idempotencyKey);
       return client.incidents.report({ ...draft, idempotencyKey });
     },

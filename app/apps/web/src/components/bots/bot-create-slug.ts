@@ -1,5 +1,7 @@
+import { randomUuid } from "@/lib/random-uuid";
+
 export function generateSlugSalt(): string {
-  return globalThis.crypto.randomUUID().replace(/-/g, "").slice(0, 6);
+  return randomUuid().replace(/-/g, "").slice(0, 6);
 }
 
 export function toSlug(raw: string): string {

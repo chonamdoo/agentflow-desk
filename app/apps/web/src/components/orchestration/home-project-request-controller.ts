@@ -28,6 +28,7 @@ import {
   toWireMaterialRef,
 } from "@/lib/project-materials";
 import { snapshotKey, useSnapshotData } from "@/lib/queries";
+import { randomUuid } from "@/lib/random-uuid";
 import { draftActionAllowed, getDraft, useComposerStore } from "@/stores/composer";
 import {
   getComposerDraftAuthEpoch,
@@ -77,13 +78,6 @@ function markHomeProjectErrorShownInline<T>(error: T): T {
 
 export function wasHomeProjectErrorShownInline(error: unknown): boolean {
   return typeof error === "object" && error !== null && inlineReportedHomeProjectErrors.has(error);
-}
-
-function nextRequestId(prefix: string): string {
-  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
-    return crypto.randomUUID();
-  }
-  return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
 function extractWakeProvenance(wake?: Record<string, unknown>): string | null {
@@ -673,8 +667,8 @@ export function useHomeProjectRequestController(
         previous.materialKey === materialKey
           ? previous
           : {
-              requestId: nextRequestId("home-req"),
-              homeMessageId: nextRequestId("home-msg"),
+              requestId: randomUuid(),
+              homeMessageId: randomUuid(),
               targetKey,
               content,
               materialKey,

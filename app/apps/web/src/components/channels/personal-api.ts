@@ -18,6 +18,7 @@ import {
 import { z } from "zod";
 import { serverOrigin } from "@/lib/api";
 import { isCapabilityAvailable } from "@/lib/capabilities";
+import { randomUuid } from "@/lib/random-uuid";
 
 export type Service = PersonalManagement["services"][number];
 export type Scope = {
@@ -243,7 +244,7 @@ export async function ask(
   query: Record<string, unknown>,
   target?: PersonalTarget,
 ) {
-  const requestId = crypto.randomUUID();
+  const requestId = randomUuid();
   const operation =
     a.kind === "google_calendar" ? "calendar.availability" : target ? "mail.read" : "mail.list";
   const args = target ? { search: query, target } : query;
@@ -262,5 +263,5 @@ export const runWorkflow = (signal: AbortSignal, botId: string, workflowId: stri
     `${bot(botId)}/workflows/${encodeURIComponent(workflowId)}/run`,
     PersonalCountsSchema,
     "POST",
-    { workflowRunId: crypto.randomUUID() },
+    { workflowRunId: randomUuid() },
   );

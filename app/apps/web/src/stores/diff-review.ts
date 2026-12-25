@@ -5,6 +5,7 @@ import {
   type ReviewRange,
   sameRange,
 } from "@/lib/diff-review";
+import { randomUuid } from "@/lib/random-uuid";
 
 /** A line comment drafted in the Diff panel, waiting to be sent to the agent. */
 export interface ReviewComment {
@@ -79,10 +80,7 @@ interface DiffReviewState {
 
 let n = 0;
 const nextId = () => `rc-${Date.now().toString(36)}-${n++}`;
-const nextClientMessageId = () =>
-  typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
-    ? `review-${crypto.randomUUID()}`
-    : `review-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}-${n++}`;
+const nextClientMessageId = () => `review-${randomUuid()}`;
 
 const none: ReviewComment[] = [];
 

@@ -9,6 +9,7 @@ import type {
   QaRequest,
   QaVerdict,
 } from "@codeden/contracts";
+import { randomUuid } from "@/lib/random-uuid";
 
 export type QaSessionScope = MobileScope | "local_owner" | "unauthorized";
 export type QaOverallVerdict = QaVerdict | "queued";
@@ -268,8 +269,5 @@ export function formatBytes(bytes: number): string {
 }
 
 export function createQaRequestId(): string {
-  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
-    return `qa-${crypto.randomUUID()}`;
-  }
-  return `qa-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+  return `qa-${randomUuid()}`;
 }

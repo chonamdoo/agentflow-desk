@@ -8,6 +8,7 @@ import {
   type BrowserServerMessage,
 } from "@codeden/contracts";
 import type { BrowserApi, BrowserChannel } from "@/lib/api/feature-apis";
+import { randomUuid } from "@/lib/random-uuid";
 
 type Applied = Extract<BrowserServerMessage, { type: "decision.applied" }>;
 type Observed = Extract<BrowserServerMessage, { type: "decision.observed" }>;
@@ -90,7 +91,7 @@ async function answerFor(selection: Selection, frame: Observed, signal: AbortSig
   const path = `/${encodeURIComponent(botId)}/messages`;
   const receipt = BrowserDecisionReceipt.parse(
     await request(origin, path, signal, {
-      clientMessageId: crypto.randomUUID(),
+      clientMessageId: randomUuid(),
       content: goal,
       visualDecision: model.provider === "agy" ? "boxing" : "horizontal",
       modelSelection: {

@@ -1,5 +1,6 @@
 import type { z } from "zod";
 import { serverOrigin } from "@/lib/api";
+import { randomUuid } from "@/lib/random-uuid";
 import { explainDeviceRefusal, botFetch as fetch } from "@/lib/view-only";
 import {
   type BotDashboard,
@@ -177,7 +178,7 @@ export async function addBotDashboardDecision(
   botId: string,
   decision: { title: string; reason?: string | undefined },
 ): Promise<BotDashboardDecisionsResponse> {
-  const newItem = { ...decision, itemId: crypto.randomUUID(), status: "open" as const };
+  const newItem = { ...decision, itemId: randomUuid(), status: "open" as const };
   for (let attempt = 1; ; attempt += 1) {
     const latest = await fetchBotDashboard(botId);
     const saved = latest.state === "deleted" ? [] : latest.decisionItems;

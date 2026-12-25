@@ -14,6 +14,7 @@ import {
 } from "@/lib/api/personal-draft-style";
 import { StyleChangeRejected } from "@/lib/api/personal-reply-style";
 import { useI18n } from "@/lib/i18n";
+import { randomUuid } from "@/lib/random-uuid";
 import { PersonalDraftEditor } from "./personal-draft-editor";
 import { SettingRow } from "./settings-ui";
 
@@ -74,7 +75,7 @@ export function PersonalDraftEntry({
     setPending(true);
     setNotice(null);
     try {
-      requestId.current ??= crypto.randomUUID();
+      requestId.current ??= randomUuid();
       const next = await createPersonalDraft(
         { clientRequestId: requestId.current, input },
         owner,

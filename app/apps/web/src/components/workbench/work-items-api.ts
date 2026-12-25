@@ -12,6 +12,7 @@ import {
 import { z } from "zod";
 import { serverOrigin } from "@/lib/api";
 import { translate } from "@/lib/i18n";
+import { randomUuid } from "@/lib/random-uuid";
 import { explainDeviceRefusal, botFetch as fetch } from "@/lib/view-only";
 import { useConnectionStore } from "@/stores/connection";
 
@@ -53,10 +54,7 @@ export function sessionWorkItemsHistoryKey(sessionId: string) {
 }
 
 export function createWorkItemIdempotencyKey(): string {
-  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
-    return `web-create-${crypto.randomUUID()}`;
-  }
-  return `web-create-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+  return `web-create-${randomUuid()}`;
 }
 
 export function formatWorkItemError(
