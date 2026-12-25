@@ -80,7 +80,8 @@ export function useAskForPullRequest(sessionId: string): () => void {
       clientMessageId: string;
       epoch: number;
       after: string | null;
-    }) => client.sendMessage(targetSessionId, { text: OPEN_PR_PROMPT }, "queue", { clientMessageId }),
+    }) =>
+      client.sendMessage(targetSessionId, { text: OPEN_PR_PROMPT }, "queue", { clientMessageId }),
     onSuccess: (_data, { targetSessionId }) => {
       failedPrRequestIds.delete(targetSessionId);
       toast.success("Asked the agent to open a pull request");
