@@ -844,32 +844,36 @@ async fn archived_work_session_and_queued_messages_refuse_sending() {
     let plan_id = "plan-archived";
     let plan_sha = "sha-archived";
     let slice_id = "slice-archived-work";
+    let task = |slice_id: &str, title: &str, index| NewPmWorkTask {
+        slice: NewPmSwarmSlice {
+            slice_id: slice_id.to_string(),
+            project_id: project_id.clone(),
+            mode: SliceMode::Plan,
+            provenance: SliceProvenance::User,
+            declared_owned_paths_json: "[]".to_string(),
+            plan_id: Some(plan_id.to_string()),
+            plan_sha: Some(plan_sha.to_string()),
+            authorized_estop_epoch: 0,
+            request_id: plan_slice_request_id(plan_id, "work", index),
+            pinned_provider: provider.to_string(),
+            pinned_model: "model-x".to_string(),
+            pinned_effort: None,
+        },
+        completion: WorkCompletion::HumanApproval,
+        kind: Some("design".to_string()),
+        title: Some(title.to_string()),
+        depends_on: Vec::new(),
+    };
     db.create_pm_work_plan(&PmWorkPlanInput {
         parent_session_id: &pm_sid,
         project_id: &project_id,
         plan_id,
         plan_sha,
         body_json: "{}",
-        tasks: &[NewPmWorkTask {
-            slice: NewPmSwarmSlice {
-                slice_id: slice_id.to_string(),
-                project_id: project_id.clone(),
-                mode: SliceMode::Plan,
-                provenance: SliceProvenance::User,
-                declared_owned_paths_json: "[]".to_string(),
-                plan_id: Some(plan_id.to_string()),
-                plan_sha: Some(plan_sha.to_string()),
-                authorized_estop_epoch: 0,
-                request_id: plan_slice_request_id(plan_id, "work", 0),
-                pinned_provider: provider.to_string(),
-                pinned_model: "model-x".to_string(),
-                pinned_effort: None,
-            },
-            completion: WorkCompletion::HumanApproval,
-            kind: Some("design".to_string()),
-            title: Some("보관 작업".to_string()),
-            depends_on: Vec::new(),
-        }],
+        tasks: &[
+            task(slice_id, "보관 작업", 0),
+            task("slice-waiting-work", "대기 작업", 1),
+        ],
     })
     .expect("create work plan");
     db.decide_pm_batch(&project_id, plan_id, plan_sha, true, |_, _| Ok(()))
