@@ -2803,6 +2803,11 @@ pub fn resolve_session_body_from_settings(
     Ok(out)
 }
 
+fn is_host_default_account_alias(req_id: &str) -> bool {
+    let lower = req_id.trim().to_ascii_lowercase();
+    lower == "default" || lower.starts_with("default:") || lower.starts_with("legacy:")
+}
+
 fn resolve_session_account_id(
     db: &crate::DeskDb,
     provider: &str,
@@ -2865,13 +2870,14 @@ fn resolve_session_account_id(
     let requested = explicit.or(default_account_id);
     match requested {
         Some(req_id) => {
-            if matching_enabled
-                .iter()
-                .any(|acc| acc.get("id").and_then(Value::as_str) == Some(req_id))
+            if is_host_default_account_alias(req_id)
+                && !matching_enabled
+                    .iter()
+                    .any(|acc| acc.get("id").and_then(Value::as_str) == Some(req_id))
             {
-                Some(req_id.to_string())
-            } else {
                 highest_priority
+            } else {
+                Some(req_id.to_string())
             }
         }
         None => highest_priority,
@@ -3394,7 +3400,7 @@ mod tests {
     }
 
     #[test]
-    fn resolve_session_body_binds_and_falls_back_account_id_for_agy() {
+    fn resolve_session_body_binds_and_preserves_unavailable_account_id() {
         let dir = temp_dir("agy-account-bind");
         let db = DeskDb::open(&dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db");
 
@@ -3443,7 +3449,7 @@ mod tests {
         .expect("legacy alias fallback");
         assert_eq!(legacy_fallback["accountId"], "agy-acc-high");
 
-        let missing_fallback = resolve_session_body_with_enabled_provider(
+        let missing_kept = resolve_session_body_with_enabled_provider(
             &db,
             &dir,
             "agent",
@@ -3451,8 +3457,8 @@ mod tests {
             None,
             &json!({ "provider": "agy", "accountId": "deleted-missing-id" }),
         )
-        .expect("missing id fallback");
-        assert_eq!(missing_fallback["accountId"], "agy-acc-high");
+        .expect("missing id preserved");
+        assert_eq!(missing_kept["accountId"], "deleted-missing-id");
 
         let omitted_auto = resolve_session_body_with_enabled_provider(
             &db,
@@ -3473,8 +3479,8 @@ mod tests {
             None,
             &json!({ "provider": "codex", "accountId": "missing-codex" }),
         )
-        .expect("no accounts omits gracefully");
-        assert!(no_accounts.get("accountId").is_none());
+        .expect("missing id preserved without provider accounts");
+        assert_eq!(no_accounts["accountId"], "missing-codex");
 
         let cross_provider = resolve_session_body_with_enabled_provider(
             &db,
