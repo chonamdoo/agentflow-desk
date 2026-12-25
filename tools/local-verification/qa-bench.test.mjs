@@ -5,7 +5,8 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { benchmarkPairs, buildTelemetryRun, measureSelection, quantile, rollupTelemetry, stats } from './qa-bench.mjs'
+import { rollupQa } from '../skill-eval-loop/qa-behavior-metrics.mjs'
+import { benchmarkPairs, buildTelemetryRun, measureSelection, quantile, stats } from './qa-bench.mjs'
 
 const cli = fileURLToPath(new URL('qa-bench.mjs',import.meta.url))
 
@@ -148,12 +149,12 @@ test('telemetry builder preserves unknown humanActions and never fabricates redi
       metrics:{uncachedInputTokens:candTok,outputTokens:100,firstFeedbackMs:candMs,endToEndMs:candMs*2,modelCalls:2,checks:3}
     })
   })
-  const few = rollupTelemetry([makePair(0,1000,800,400,200,[])])
+  const few = rollupQa([makePair(0,1000,800,400,200,[])])
   assert.equal(few[0].metrics.uncachedInputTokens.withheld,'few_pairs')
   assert.equal(few[0].metrics.uncachedInputTokens.saving,null)
 
   const thirty = Array.from({length:30},(_,i) => makePair(i,1000,750,400,300,[]))
-  const rolled = rollupTelemetry(thirty)
+  const rolled = rollupQa(thirty)
   assert.equal(rolled.length,1)
   assert.equal(rolled[0].pairs,30)
   assert.equal(rolled[0].metrics.uncachedInputTokens.withheld,null)
@@ -162,7 +163,7 @@ test('telemetry builder preserves unknown humanActions and never fabricates redi
   assert.equal(rolled[0].metrics.redirects.saving,1)
 
   const omitted = Array.from({length:30},(_,i) => makePair(i,1000,750,400,300,undefined))
-  const rolledOmitted = rollupTelemetry(omitted)
+  const rolledOmitted = rollupQa(omitted)
   assert.equal(rolledOmitted[0].metrics.redirects.unknown.candidate,30)
   assert.equal(rolledOmitted[0].metrics.redirects.saving,null)
   assert.equal(rolledOmitted[0].metrics.redirects.withheld,'incomplete')
