@@ -2467,7 +2467,11 @@ function ScopedBotsPage({
         />
 
         {libraryEntries.length > 0 ? (
-          <BotLibraryPanel entries={libraryEntries} onSelectEntry={handleSelectLibraryEntry} />
+          <BotLibraryPanel
+            key={effectiveSelectedBotId || "all"}
+            entries={libraryEntries}
+            onSelectEntry={handleSelectLibraryEntry}
+          />
         ) : null}
 
         {!activeBundle && (pageBlocked || pageError || pageLoading) ? (
