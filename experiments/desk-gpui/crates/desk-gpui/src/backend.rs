@@ -15525,6 +15525,7 @@ mod tests {
             project_id: Some("proj-1".to_string()),
             role: "orchestrator".to_string(),
             session_mode: None,
+            plan_mode: None,
             parent_session_id: None,
             purpose: "test".to_string(),
             work_key: None,
@@ -15900,6 +15901,7 @@ Idle: 2
                         text: body.into(),
                         attachments: vec![],
                         from: None,
+                        origin: None,
                     },
                 }),
             );
@@ -16032,6 +16034,7 @@ Idle: 2
                             text: "<codeden_status>meta</codeden_status>\n\n안녕 봇!".to_string(),
                             attachments: Vec::new(),
                             from: None,
+                            origin: None,
                         },
                     }),
                 ),

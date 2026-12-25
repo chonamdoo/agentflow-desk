@@ -52,6 +52,7 @@ fn sample_session(id: &str, project_id: Option<&str>, role: &str, provider: &str
         project_id: project_id.map(str::to_string),
         role: role.to_string(),
         session_mode: None,
+        plan_mode: None,
         parent_session_id: None,
         purpose: "Regression test session".to_string(),
         work_key: None,

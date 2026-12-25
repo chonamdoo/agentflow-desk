@@ -26933,6 +26933,7 @@ mod tests {
                 },
                 role: role.to_string(),
                 session_mode: None,
+                plan_mode: None,
                 parent_session_id: None,
                 purpose: String::new(),
                 work_key: None,
