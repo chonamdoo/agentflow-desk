@@ -2081,7 +2081,7 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "schedules.emptyTitle": "예정된 자동화 일정이 없습니다",
   "schedules.emptyBody": "프로젝트별 자동화에서 반복 일정이나 작업을 설정하면 여기에 표시됩니다.",
   "schedules.projectAutomations": "프로젝트별 자동화",
-  "workItems.loadingItems": "작업 항목을 불러오는 중...",
+  "workItems.loadingItems": "할 일을 불러오는 중이에요...",
   "workItems.loadingHistory": "이력을 불러오는 중...",
   "botModel.loading": "모델 목록 불러오는 중...",
   "botModel.default": "봇 기본값",
