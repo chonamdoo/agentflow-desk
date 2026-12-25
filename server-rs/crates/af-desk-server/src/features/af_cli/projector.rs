@@ -30,6 +30,17 @@ fn test_poll_interval_from_env() -> Option<Duration> {
     let ms = raw.trim().parse::<u64>().ok()?;
     Some(Duration::from_millis(ms.max(20)))
 }
+
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) fn test_skips_host_default_af(data_dir: &Path) -> bool {
+    if !std::env::var_os("AFDESK_TEST_DB_TEMPLATE_DIR").is_some_and(|v| !v.is_empty()) {
+        return false;
+    }
+    fs::symlink_metadata(data_dir.join("tools.lock.json")).is_err()
+        && !["AF_BIN", "AGENT_FLOW_STATE_ROOT", "XDG_STATE_HOME"]
+            .into_iter()
+            .any(|k| std::env::var(k).ok().is_some_and(|v| !v.trim().is_empty()))
+}
 const WATCH_BACKOFF_BASE: Duration = Duration::from_secs(2);
 const WATCH_BACKOFF_MAX: Duration = Duration::from_secs(30);
 const WATCH_NO_PROGRESS_BACKOFF_BASE: Duration = Duration::from_millis(1000);
@@ -303,6 +314,10 @@ impl AfProjector {
         if self.is_stopping() {
             return Ok(ProjectionRefreshOutcome::AfUnavailable);
         }
+        #[cfg(any(test, feature = "test-support"))]
+        if test_skips_host_default_af(&self.data_dir) {
+            return Ok(ProjectionRefreshOutcome::AfUnavailable);
+        }
         let after_mutation = self.pending_mutation.swap(false, Ordering::SeqCst);
         refresh_projection_once_inner(
             &self.data_dir,
@@ -404,6 +419,15 @@ impl AfProjector {
         loop {
             if self.is_stopping() {
                 break;
+            }
+            #[cfg(any(test, feature = "test-support"))]
+            if test_skips_host_default_af(&self.data_dir) {
+                if sleep_interruptible(self.poll_interval, &mut local_stop_rx, &mut shutdown_rx)
+                    .await
+                {
+                    break;
+                }
+                continue;
             }
             let mut argv = vec![
                 "status".to_string(),

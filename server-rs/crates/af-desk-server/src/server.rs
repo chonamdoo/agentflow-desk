@@ -821,7 +821,18 @@ impl ServerState {
                 Some(bin_dir.display().to_string()),
                 disable_live,
             ),
-            None => ModelDiscoveryCache::new(data_dir.as_deref()),
+            None => {
+                #[cfg(any(test, feature = "test-support"))]
+                let cache = ModelDiscoveryCache::new_with_isolation(
+                    data_dir.as_deref(),
+                    None,
+                    None,
+                    std::env::var("AFDESK_DISABLE_LIVE_MODEL_DISCOVERY").as_deref() != Ok("0"),
+                );
+                #[cfg(not(any(test, feature = "test-support")))]
+                let cache = ModelDiscoveryCache::new(data_dir.as_deref());
+                cache
+            }
         });
         batch3_state.set_model_discovery(Some(Arc::clone(&model_discovery)));
         let tailscale_serve = Arc::new(TailscaleServeManager::with_data_dir(

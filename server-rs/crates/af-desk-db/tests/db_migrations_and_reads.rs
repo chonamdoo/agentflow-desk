@@ -80,7 +80,7 @@ fn applies_all_drizzle_migrations_idempotently_and_reads_core_tables() {
     let db_path = dir.join("agentflow.db");
 
     {
-        let db = DeskDb::open(&db_path, Some(&mig_dir)).expect("initial migrate");
+        let db = DeskDb::open_without_template(&db_path, Some(&mig_dir)).expect("initial migrate");
         db.with_conn(|conn| {
             let count: i64 =
                 conn.query_row("SELECT COUNT(*) FROM __drizzle_migrations", [], |r| {
@@ -231,7 +231,7 @@ fn applies_all_drizzle_migrations_idempotently_and_reads_core_tables() {
     );
     assert_eq!(db.usage_limits().expect("limits").windows.len(), 1);
 
-    let mem = DeskDb::open_in_memory(Some(&mig_dir)).expect("in-memory migrate");
+    let mem = DeskDb::open_in_memory_without_template(Some(&mig_dir)).expect("in-memory migrate");
     assert_eq!(mem.head_seq().expect("empty seq"), 0);
     mem.with_conn(|conn| {
         let shim_count: i64 = conn.query_row(

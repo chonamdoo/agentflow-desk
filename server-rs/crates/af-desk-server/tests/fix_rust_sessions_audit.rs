@@ -92,13 +92,16 @@ fn run_git_sync(cwd: &Path, args: &[&str]) {
 }
 
 fn init_git_repo(dir: &Path) {
-    fs::create_dir_all(dir).expect("create repo dir");
-    run_git_sync(dir, &["init"]);
-    run_git_sync(dir, &["config", "user.email", "test@example.com"]);
-    run_git_sync(dir, &["config", "user.name", "Test User"]);
-    fs::write(dir.join("README.md"), "hello\n").expect("write readme");
-    run_git_sync(dir, &["add", "."]);
-    run_git_sync(dir, &["commit", "-m", "init"]);
+    af_desk_server::test_support::materialize_git_repo_template(
+        dir,
+        &af_desk_server::test_support::GitRepoTemplateSpec {
+            branch: None,
+            user: ("Test User", "test@example.com"),
+            files: &[("README.md", "hello\n")],
+            commit_message: Some("init"),
+        },
+    )
+    .expect("materialize git repo");
 }
 
 fn copy_dir_all(src: &Path, dst: &Path) {

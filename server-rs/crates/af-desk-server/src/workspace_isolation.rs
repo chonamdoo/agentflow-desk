@@ -65,7 +65,7 @@ fn set_dir_mode_0700(path: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(unix)]
-fn current_euid() -> std::io::Result<u32> {
+pub(crate) fn current_euid() -> std::io::Result<u32> {
     use std::os::unix::fs::MetadataExt;
     static CACHED_EUID: OnceLock<u32> = OnceLock::new();
     if let Some(&uid) = CACHED_EUID.get() {
