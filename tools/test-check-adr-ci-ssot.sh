@@ -376,6 +376,8 @@ case "$cmd" in
         printf '#!/bin/sh\nexit 0\n' > "$manifest_dir/target/debug/af-desk-server"
         chmod +x "$manifest_dir/target/debug/af-desk-server"
         ;;
+      *" --release "*)
+        ;;
       *" -p af-desk-tools "*)
         manifest_dir=$(dirname "$4")
         mkdir -p "$manifest_dir/target/debug"
@@ -722,7 +724,7 @@ for shell_bin in "${shells[@]}"; do
     "cargo:clippy --manifest-path $POS_BOX/server-rs/Cargo.toml --workspace --tests --features af-desk-server/test-support -- -D warnings" \
     "cargo:clippy --manifest-path $POS_BOX/experiments/desk-gpui/Cargo.toml -p desk-protocol --tests -- -D warnings" \
     "cargo:build --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-server --profile dist" \
-    "cargo:build --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-tools -p af-journey-runner --release" \
+    "cargo:build --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-tools --bin af-desk-tools -p af-journey-runner --bin af-journey-runner --release" \
     "gate:size-speed-gate --repo-root $POS_BOX --server-target-dir $POS_BOX/server-rs/target --server-profile dist --strict" \
     "lint-diff-stage7:--repo-root $POS_BOX --check-repo-guards --repo-guards-base main" \
     "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-server --features test-support --lib -- --list" \
@@ -803,7 +805,7 @@ node:$POS_BOX/tools/local-verification/check-fixture-list.mjs --check"
     echo "FAIL ($shell_bin): expected exactly 1 --list call in Stage 8, got $LIST_COUNT" >&2
     exit 1
   fi
-  TOOLS_BUILD_COUNT="$(grep -Fc -- " -p af-desk-tools --bin " "$POS_LOG" || true)"
+  TOOLS_BUILD_COUNT="$(awk '/ -p af-desk-tools --bin / && !/ --release$/ { c++ } END { print c + 0 }' "$POS_LOG")"
   if [ "$TOOLS_BUILD_COUNT" != "1" ]; then
     echo "FAIL ($shell_bin): expected exactly 1 af-desk-tools build across all stages, got $TOOLS_BUILD_COUNT" >&2
     exit 1

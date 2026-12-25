@@ -965,7 +965,7 @@ run_stage_6() {
     if [ "$pkg" = "$DESK_SERVER_PKG" ]; then
       dist_pkg_args+=(-p "$pkg")
     else
-      fast_pkg_args+=(-p "$pkg")
+      fast_pkg_args+=(-p "$pkg" --bin "$pkg")
     fi
   done
   if [ "${#dist_pkg_args[@]}" -gt 0 ]; then
