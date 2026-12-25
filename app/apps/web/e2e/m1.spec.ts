@@ -38,36 +38,41 @@ async function startWithSession(page: Page) {
       };
     },
   });
-  const api = async (method: string, path: string, data?: unknown) => {
-    const res = await page.request.fetch(`${server.url}/api${path}`, {
-      method,
-      headers: { authorization: `Bearer ${server.token}` },
-      data,
+  try {
+    const api = async (method: string, path: string, data?: unknown) => {
+      const res = await page.request.fetch(`${server.url}/api${path}`, {
+        method,
+        headers: { authorization: `Bearer ${server.token}` },
+        data,
+      });
+      expect(res.ok(), `${method} ${path}: ${await res.text()}`).toBe(true);
+      return res.json();
+    };
+    await api("POST", "/setup/complete", {});
+    await api("PATCH", "/settings", { appearance: { language: "en" } });
+    const { project } = await api("POST", "/projects", {
+      source: { type: "local", path: server.repo },
     });
-    expect(res.ok(), `${method} ${path}: ${await res.text()}`).toBe(true);
-    return res.json();
-  };
-  await api("POST", "/setup/complete", {});
-  await api("PATCH", "/settings", { appearance: { language: "en" } });
-  const { project } = await api("POST", "/projects", {
-    source: { type: "local", path: server.repo },
-  });
-  const { session } = await api("POST", "/sessions", {
-    projectId: project.id,
-    provider: "claude",
-    role: "agent",
-    input: { text: `Write ${CHANGED_FILE}` },
-  });
-  await expect
-    .poll(async () => (await api("GET", `/sessions/${session.id}`)).turns[0]?.status)
-    .toBe("completed");
-  const { sessions } = (await api("GET", "/snapshot")) as {
-    sessions: { id: string; cwd?: string }[];
-  };
-  const cwd = sessions.find((s) => s.id === session.id)?.cwd ?? "";
-  expect(cwd).not.toBe("");
-  await page.goto(server.launchUrl);
-  return { server, sessionId: session.id as string, cwd };
+    const { session } = await api("POST", "/sessions", {
+      projectId: project.id,
+      provider: "claude",
+      role: "agent",
+      input: { text: `Write ${CHANGED_FILE}` },
+    });
+    await expect
+      .poll(async () => (await api("GET", `/sessions/${session.id}`)).turns[0]?.status)
+      .toBe("completed");
+    const { sessions } = (await api("GET", "/snapshot")) as {
+      sessions: { id: string; cwd?: string }[];
+    };
+    const cwd = sessions.find((s) => s.id === session.id)?.cwd ?? "";
+    expect(cwd).not.toBe("");
+    await page.goto(server.launchUrl);
+    return { server, sessionId: session.id as string, cwd };
+  } catch (error) {
+    await server.stop();
+    throw error;
+  }
 }
 
 test("running a task with a scripted CLI changes a file and shows it in Diff", async ({ page }) => {
