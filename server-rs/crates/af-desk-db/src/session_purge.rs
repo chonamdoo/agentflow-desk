@@ -116,7 +116,9 @@ fn has_shared_checkpoint_component(conn: &Connection, session_id: &str) -> Resul
     let rows = stmt.query_map([session_id], |row| row.get::<_, String>(0))?;
     for row in rows {
         let other = row?;
-        if checkpoint_ref_component(&other) == target_current {
+        if checkpoint_ref_component(&other) == target_current
+            || legacy_ref_component(&other) == target_current
+        {
             return Ok(true);
         }
     }

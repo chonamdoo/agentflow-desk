@@ -884,6 +884,79 @@ async fn deletion_of_dot_session_preserves_underscore_session_checkpoint_refs() 
 }
 
 #[tokio::test]
+async fn deletion_of_underscore_session_preserves_dot_session_legacy_ref() {
+    let root = temp_root("under-vs-dot-legacy");
+    let server = start(&root).await;
+    seed_conversation(&root, "s.1");
+    seed_conversation(&root, "s_1");
+
+    let repo = root.join("repo");
+    fs::create_dir_all(&repo).expect("repo dir");
+    git(&repo, &["init", "-q", "-b", "main"]);
+    fs::write(repo.join("f.txt"), "base").expect("write base");
+    git(&repo, &["add", "f.txt"]);
+    git(&repo, &["commit", "-q", "-m", "base"]);
+
+    let legacy_dot_ref = "refs/codeden/checkpoints/s_1/0";
+    let under_ref = "refs/codeden/checkpoints/s_1/1";
+    let dot_sha = git(
+        &repo,
+        &[
+            "commit-tree",
+            "HEAD^{tree}",
+            "-m",
+            "AgentFlow checkpoint 0\n\nSession: s.1\n",
+        ],
+    )
+    .trim()
+    .to_string();
+    let under_sha = git(
+        &repo,
+        &[
+            "commit-tree",
+            "HEAD^{tree}",
+            "-m",
+            "AgentFlow checkpoint 1\n\nSession: s_1\n",
+        ],
+    )
+    .trim()
+    .to_string();
+    git(&repo, &["update-ref", legacy_dot_ref, &dot_sha]);
+    git(&repo, &["update-ref", under_ref, &under_sha]);
+
+    change(
+        &root,
+        &format!(
+            "UPDATE sessions SET cwd = '{repo}', worktree_path = NULL WHERE id IN ('s.1', 's_1');
+             INSERT INTO checkpoints (session_id, idx, ref, commit_sha, turn_id, created_at)
+                 VALUES
+                 ('s.1', 0, '{legacy_dot_ref}', '{dot_sha}', 'turn-1', '2026-12-01T00:00:00Z'),
+                 ('s_1', 1, '{under_ref}', '{under_sha}', 'turn-1', '2026-12-01T00:00:00Z');",
+            repo = repo.display()
+        ),
+    );
+
+    let (status, body) = delete(server.port(), "s_1").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let refs = git(
+        &repo,
+        &["for-each-ref", "--format=%(refname) %(objectname)"],
+    );
+    assert!(
+        !refs.contains(&format!("{under_ref} ")),
+        "underscore ref leaked: {refs}"
+    );
+    assert!(
+        refs.contains(&format!("{legacy_dot_ref} {dot_sha}")),
+        "live dot session legacy ref disturbed: {refs}"
+    );
+
+    server.shutdown().await;
+    let _ = fs::remove_dir_all(root);
+}
+
+#[tokio::test]
 async fn conversation_bound_to_a_run_is_deleted_only_when_the_run_is_over() {
     let root = temp_root("bound-run");
     let server = start(&root).await;

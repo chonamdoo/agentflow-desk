@@ -331,6 +331,7 @@ pub async fn run_isolated_git_env(
 ) -> Result<std::process::Output, String> {
     let mut cmd = crate::git_env::git_tokio_command();
     configure_isolated_git_cmd(&mut cmd, workdir);
+    cmd.kill_on_drop(true);
     if stdin_bytes.is_some() {
         cmd.stdin(Stdio::piped());
     }
