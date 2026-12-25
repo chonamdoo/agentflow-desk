@@ -2,11 +2,13 @@
 
 use af_desk_db::DeskDb;
 use af_desk_db::conversation_quotes::{
-    MAX_CONVERSATION_SCAN_BYTES, MAX_CONVERSATION_SCAN_MESSAGES,
+    MAX_CONVERSATION_SCAN_BYTES, MAX_CONVERSATION_SCAN_MESSAGES, SESSION_ITEM_BEFORE_SQL,
+    SESSION_OWNER_MESSAGES_SQL,
 };
 use af_desk_db::decision_metrics::DecisionCardMetricsRow;
 use af_desk_db::rooms::{RoomActionProposalInsert, RoomBotTurnCommit, RoomTurnNext};
-use af_desk_db::write_sessions::TurnOrigin;
+use af_desk_db::storage_maintenance::{BOT_BLOCKS_TOMBSTONE_SQL, ROOM_CARDS_TOMBSTONE_SQL};
+use af_desk_db::write_sessions::{NEXT_ITEM_POSITION_SQL, TurnOrigin};
 use rusqlite::params;
 use serde_json::{Value, json};
 
@@ -345,6 +347,51 @@ fn session_corpus_stops_at_message_and_byte_windows_newest_first() {
             .is_empty(),
         "an oversize newest message ends the scan even when it is the first"
     );
+}
+
+fn plan_of(db: &DeskDb, sql: &str, arg_count: usize) -> String {
+    db.with_conn(|conn| {
+        let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+        let args: Vec<rusqlite::types::Value> = (0..arg_count)
+            .map(|i| {
+                if i == 0 {
+                    rusqlite::types::Value::Text("s".to_string())
+                } else {
+                    rusqlite::types::Value::Integer(5)
+                }
+            })
+            .collect();
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(args.iter()), |r| {
+                r.get::<_, String>(3)
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows.join(" | "))
+    })
+    .expect("explain")
+}
+
+#[test]
+fn hot_queries_use_indexes_without_full_scans_or_temp_sorts() {
+    let db = open_db();
+    for (name, sql, args) in [
+        ("owner corpus", SESSION_OWNER_MESSAGES_SQL, 1),
+        ("previous item", SESSION_ITEM_BEFORE_SQL, 2),
+        ("next position", NEXT_ITEM_POSITION_SQL, 1),
+        ("room card tombstone", ROOM_CARDS_TOMBSTONE_SQL, 1),
+        ("bot block tombstone", BOT_BLOCKS_TOMBSTONE_SQL, 1),
+    ] {
+        let plan = plan_of(&db, sql, args);
+        assert!(plan.contains("USING"), "{name}: no index in plan: {plan}");
+        assert!(!plan.contains("SCAN"), "{name}: full scan: {plan}");
+        assert!(!plan.contains("TEMP B-TREE"), "{name}: temp sort: {plan}");
+        assert!(
+            plan.contains("(session_id=")
+                || plan.contains("room_id=")
+                || plan.contains("conversation_id="),
+            "{name}: {plan}"
+        );
+    }
 }
 
 #[test]

@@ -2080,3 +2080,21 @@ exit 0
 
     sandbox.shutdown().await;
 }
+
+#[test]
+fn schema_rejects_skip_xfail_excessive_live_turns_and_bad_sql() {
+    let base = fs::read_to_string(root().join("tests/journeys/TEMPLATE.journey.json")).expect("t");
+    let cases: [fn(&mut Value); 6] = [
+        |v| v["steps"][0]["skip"] = json!(true),
+        |v| v["steps"][0]["xfail"] = json!(true),
+        |v| v["maxLiveTurns"] = json!(7),
+        |v| v["steps"][1]["api"]["waitTerminal"] = json!("bogus"),
+        |v| v["steps"][1]["dbAssert"][0]["table"] = json!("turns; DROP TABLE turns"),
+        |v| v["steps"][0]["wsAssert"][0]["client"] = json!("ghost"),
+    ];
+    for patch in cases {
+        let mut doc: Value = serde_json::from_str(&base).expect("json");
+        patch(&mut doc);
+        assert!(parse_and_validate_journey(&doc.to_string()).is_err());
+    }
+}

@@ -2184,6 +2184,108 @@ fn provider_settings(provider: &str) -> Vec<(&'static str, Value)> {
     ]
 }
 
+fn app_settings() -> Vec<Value> {
+    vec![
+        json!({ "appearance": { "theme": "dark", "language": "ko" }, "locale": "ko" }),
+        json!({ "compaction": { "autoCompactThresholdPercent": 80 } }),
+        json!({ "compaction": { "autoCompactThresholdPercent": null } }),
+        json!({ "followups": { "enabled": true, "sendOnClick": false } }),
+        json!({ "sessions": {
+            "prFeedback": true, "autoRetry": true, "conversationQuote": true, "approvedRecall": false
+        } }),
+        json!({ "lsp": { "enabled": false, "bridgeEnabled": false, "directDownload": false } }),
+        json!({ "bots": { "memoryRestoreReview": true } }),
+        json!({ "automations": { "enabled": true } }),
+        json!({ "worktrees": { "cleanup": false, "afterDays": 14 } }),
+        json!({ "autonomy": { "default": "supervised", "ownerCap": "full", "unattendedCap": null } }),
+        json!({ "updates": { "mode": "notify" } }),
+        json!({ "factory": { "enabled": false, "lessonsAutoInject": true } }),
+        json!({ "selfImprovement": { "enabled": false, "captureReviewLessons": false } }),
+        json!({ "mobile": { "allowConversationAccountSwitch": true } }),
+        json!({ "responseStyle": { "preset": "custom", "customText": "short" } }),
+        json!({ "desktop": {
+            "launchAtLogin": false, "closeToTray": true, "keepAwake": false, "nativeBrowser": true
+        } }),
+        json!({ "notifications": {
+            "toasts": true, "browser": false, "sound": true,
+            "categories": { "needs_you": true, "failure": true, "factory": false, "automation": true }
+        } }),
+        json!({ "voice": {
+            "dictation": {
+                "engine": "local", "language": "ko-KR", "pushToTalkShortcut": null,
+                "local": { "model": "base" }
+            },
+            "readAloud": {
+                "enabled": true, "content": "summary", "announceSpeaker": false,
+                "engine": "browser", "voice": null, "onlyWhenUnfocused": true,
+                "quietHours": { "start": "22:00", "end": "07:00", "timezone": "Asia/Seoul" }
+            }
+        } }),
+        json!({ "voice": { "readAloud": { "quietHours": null } } }),
+        json!({ "imageGeneration": {
+            "engine": "auto", "defaultSize": "1536x1024", "quality": "high", "dailyCap": 5,
+            "projects": { "p1": {
+                "engine": "codex", "defaultSize": "1024x1536", "quality": "low", "dailyCap": 1
+            } }
+        } }),
+        json!({ "imageGeneration": { "projects": { "p1": null } } }),
+        json!({ "tokenSaver": {
+            "default": "lite",
+            "roles": { "orchestrator": "full", "pm": null, "agent": "off" },
+            "projects": { "p1": { "level": "ultra" } }
+        } }),
+        json!({ "tokenSaver": { "projects": { "p1": null } } }),
+        json!({ "utilityModel": {
+            "provider": "auto", "model": null,
+            "jobs": {
+                "followups": true, "readAloudSummary": true, "sessionTitles": true,
+                "noticeSummaries": true, "handoffSummaries": true
+            }
+        } }),
+        json!({ "models": {
+            "favorites": [{
+                "provider": "claude", "model": "m", "effort": "high", "accountId": "acc-1"
+            }],
+            "hidden": { "codex": ["m"] },
+            "custom": { "agy": [{ "id": "m", "label": "M" }] }
+        } }),
+        json!({ "af": { "workflowDefaults": { "core-stage1": {
+            "provider": "codex", "model": null, "effort": "xhigh"
+        } } } }),
+        json!({ "af": { "workflowDefaults": { "core-stage1": null } } }),
+        json!({ "providers": { "orchestrator": {
+            "provider": "claude", "accountId": "acc-2", "model": "m", "effort": "high"
+        } } }),
+        json!({ "providers": { "pm": {
+            "provider": "codex", "accountId": null, "model": null, "effort": null
+        } } }),
+        json!({ "providers": { "projects": { "p1": { "pm": { "provider": "auto" } } } } }),
+        json!({ "providers": { "roles": { "task": { "provider": "codex" } } } }),
+        json!({ "projects": { "p1": { "defaultAccounts": { "codex": "acc-1" } } } }),
+        json!({ "projects": { "defaultAccounts": { "p1": { "codex": "acc-1" } } } }),
+        json!({ "providers": {
+            "disabled": [],
+            "autoSwitchOnLimit": false,
+            "multiAccountLogin": false,
+            "agyReadOnlySandbox": null,
+            "claudeForceLivePreflight": false,
+            "httpEndpointHosts": ["llm.example.test"],
+            "cliAutoUpdate": { "claude": { "enabled": false } },
+            "accountFailover": { "codex": { "autoSwitchOnLimit": false, "backupAccountIds": [] } },
+            "orchestrator": { "provider": "claude", "model": null, "effort": null },
+            "reviewer": { "provider": "auto", "model": "m", "effort": "max" }
+        } }),
+        json!({ "usage": { "budgets": [{
+            "id": "b1", "projectId": null, "period": "monthly",
+            "limitUsd": 20.0, "warnAtPercent": 80, "enabled": true
+        }] } }),
+        json!({ "compaction": { "idleCompactEnabled": null, "idleCompactMinUsedPercent": null } }),
+        json!({ "compaction": { "idleCompactEnabled": false, "idleCompactMinUsedPercent": 40 } }),
+        json!({ "compaction": { "idleCompactEnabled": true } }),
+        json!({ "compaction": { "idleCompactMinUsedPercent": 90 } }),
+    ]
+}
+
 #[tokio::test]
 async fn unknown_names_and_out_of_range_values_are_refused_without_saving_anything() {
     let root = unique_temp_dir("settings-refused");
@@ -2309,6 +2411,55 @@ async fn unknown_names_and_out_of_range_values_are_refused_without_saving_anythi
         let message = body["error"]["message"].as_str().expect("message");
         assert!(message.contains(name), "{name}: {message}");
         assert_eq!(fs::read(&file).expect("settings"), saved, "{patch}");
+    }
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn every_setting_the_apps_send_is_accepted() {
+    let root = unique_temp_dir("settings-apps");
+    let data_dir = root.join("data");
+    let lock_dir = root.join("lock");
+    fs::create_dir_all(&data_dir).expect("mkdir data");
+    fs::create_dir_all(&lock_dir).expect("mkdir lock");
+    let srv = spawn_server(test_config(data_dir, lock_dir), None)
+        .await
+        .expect("spawn server");
+    let port = srv.port();
+
+    for patch in app_settings() {
+        let (status, body) =
+            http_req(port, Method::PATCH, "/api/settings", Some(patch.clone())).await;
+        assert_eq!(status, StatusCode::OK, "{patch} {body}");
+    }
+    let (status, whole) = http_req(port, Method::GET, "/api/settings", None).await;
+    assert_eq!(status, StatusCode::OK, "{whole}");
+    assert_eq!(whole["compaction"]["idleCompactEnabled"], true, "{whole}");
+    assert_eq!(
+        whole["compaction"]["idleCompactMinUsedPercent"], 90,
+        "{whole}"
+    );
+    for section in [
+        "imageGeneration",
+        "notifications",
+        "voice",
+        "models",
+        "tokenSaver",
+        "utilityModel",
+        "usage",
+        "af",
+    ] {
+        assert!(whole[section].is_object(), "{section}: {whole}");
+        let (status, body) = http_req(
+            port,
+            Method::PATCH,
+            "/api/settings",
+            Some(json!({ section: whole[section] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{section}: {body}");
     }
 
     srv.shutdown().await;

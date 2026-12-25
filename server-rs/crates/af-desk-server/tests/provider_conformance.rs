@@ -18,13 +18,13 @@ use af_desk_server::agent_instructions::{
 use af_desk_server::agy_acp::permission_outcome_for_policy;
 use af_desk_server::config::{Config, HostMode};
 use af_desk_server::providers::{
-    AccountRuntimeEnv, EffectiveInstructions, IsolationScope, ResolvedPermission,
-    SessionWorkItemsMcpAttachment, SupportedProvider, TurnInstructions, TurnOutput, TurnRequest,
-    TurnTransport,
+    AccountRuntimeEnv, BotRouting, EffectiveInstructions, IsolationScope, LoginVerification,
+    ResolvedPermission, SessionWorkItemsMcpAttachment, SupportedProvider, TurnInstructions,
+    TurnOutput, TurnRequest, TurnTransport, all_provider_dtos,
 };
 use af_desk_server::server::{RunningServer, spawn_server_with_isolated_discovery};
 use af_desk_server::session_runner::{ToolProfile, TurnPermissionPolicy};
-use af_desk_server::setup_status::SetupProbeEnv;
+use af_desk_server::setup_status::{SetupProbeEnv, login_command_spec};
 use http::{Method, Request, StatusCode};
 use http_body_util::{BodyExt, Full};
 use hyper_util::rt::TokioIo;
@@ -2640,6 +2640,51 @@ async fn provider_disable_path_divergence_red_list_on_legacy_settings() {
     );
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&alias_root);
+}
+
+#[test]
+fn synthetic_provider_feature_is_off_in_default_and_release_manifests() {
+    assert!(!cfg!(feature = "synthetic-provider"));
+    assert!(SupportedProvider::from_id("synthetic").is_err());
+    assert!(SupportedProvider::from_id("synthetic-cli").is_err());
+    assert!(
+        all_provider_dtos(None, &[])
+            .iter()
+            .all(|dto| dto.id != "synthetic")
+    );
+    let server_rs_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .expect("server-rs root");
+    for rel in [
+        "crates/af-policy/Cargo.toml",
+        "crates/af-protocol/Cargo.toml",
+        "crates/af-desk-db/Cargo.toml",
+        "crates/af-desk-server/Cargo.toml",
+    ] {
+        let raw = fs::read_to_string(server_rs_root.join(rel)).expect("read manifest");
+        let mut in_features = false;
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with('[') {
+                in_features = trimmed == "[features]";
+                continue;
+            }
+            if in_features && trimmed.starts_with("default") {
+                assert!(
+                    !trimmed.contains("synthetic-provider"),
+                    "{rel} enables synthetic-provider by default: {trimmed}"
+                );
+            }
+        }
+    }
+    let providers_src =
+        fs::read_to_string(server_rs_root.join("crates/af-policy/src/providers.rs"))
+            .expect("read providers.rs");
+    assert!(
+        providers_src.contains("all(feature = \"synthetic-provider\", not(debug_assertions))"),
+        "release builds must refuse synthetic-provider at compile time"
+    );
 }
 
 #[path = "property/routes.rs"]

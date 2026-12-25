@@ -198,6 +198,70 @@ fn setup_minimal_audit_repo(root: &Path, test_attr: &str, assert_body: &str, inc
     write_file(root, "tools/g5-release-pending.txt", "");
 }
 
+fn count_pending_entries(root: &Path, rel: &str) -> usize {
+    fs::read_to_string(root.join(rel))
+        .expect("read pending file")
+        .lines()
+        .filter(|line| {
+            let trimmed = line.trim();
+            !trimmed.is_empty() && !trimmed.starts_with('#')
+        })
+        .count()
+}
+
+fn listed_test_binaries() -> Option<af_desk_tools::test_binaries::TestBinaries> {
+    std::env::var_os("AFDESK_TEST_BINARIES").map(|files| {
+        af_desk_tools::test_binaries::TestBinaries::load(
+            &files,
+            std::env::var_os("AFDESK_TEST_BINARIES_TREE").as_deref(),
+            &workspace_root(),
+        )
+        .expect("AFDESK_TEST_BINARIES")
+    })
+}
+
+#[test]
+fn live_workspace_release_audit_passes_pre_and_release_with_zero_pending() {
+    let ws = workspace_root();
+    let expected_g1 = count_pending_entries(&ws, "tools/g1-wiring-pending.txt");
+    let expected_g3 = count_pending_entries(&ws, "tools/g3-settings-pending.txt");
+    assert_eq!(
+        expected_g1 + expected_g3,
+        0,
+        "expected g1 and g3 pending items to be resolved"
+    );
+
+    let pre = af_desk_tools::release_audit_gate::check_repo_with_test_binaries(
+        &ws,
+        &af_desk_tools::release_audit_gate::AuditOptions {
+            base_ref: Some("HEAD".to_string()),
+            ..Default::default()
+        },
+        listed_test_binaries().as_ref(),
+    );
+    assert!(pre.ok, "expected pre-release pass, got {:?}", pre.errors);
+    assert!(pre.g2_ok);
+    assert!(pre.g3_ok);
+    assert!(pre.g4_ok);
+    assert_eq!(pre.executed_journey_tests, 2);
+    assert_eq!(pre.capability_gated_count, 0);
+    assert_eq!(pre.g1_pending_count, Some(0));
+    assert_eq!(pre.g2_pending_count, 0);
+    assert_eq!(pre.g3_pending_count, 0);
+    assert_eq!(pre.g5_pending_count, 0);
+    assert_eq!(pre.total_ungated_non_works, 0);
+
+    let rel = pre.release_verdict();
+    assert!(rel.release_mode);
+    assert!(
+        rel.ok,
+        "release mode must pass with 0 pending, got {:?}",
+        rel.errors
+    );
+    assert_eq!(rel.total_ungated_non_works, 0);
+    assert!(rel.errors.is_empty(), "errors={:?}", rel.errors);
+}
+
 #[test]
 fn one_behavior_run_yields_the_same_verdicts_as_separate_pre_and_release_runs() {
     let dir = TempDir::new("g5-one-run");

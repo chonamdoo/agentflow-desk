@@ -3203,6 +3203,58 @@ mod tests {
     }
 
     #[test]
+    fn sweep_option_d_explain_query_plan_uses_partial_index_without_temp_sort() {
+        let fixture = Fixture::new();
+        let explain = |sql: &str, args: &[&dyn rusqlite::ToSql]| -> Vec<String> {
+            fixture
+                .db
+                .with_conn(|conn| {
+                    let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+                    let rows = stmt
+                        .query_map(args, |row| row.get::<_, String>(3))?
+                        .collect::<Result<Vec<_>, _>>()?;
+                    Ok(rows)
+                })
+                .expect("explain")
+        };
+
+        let probe_plan = explain(SWEEP_PENDING_PROBE_SQL, &[]).join("\n");
+        assert!(
+            probe_plan.contains("sessions_worktree_retirement_idx"),
+            "{probe_plan}"
+        );
+        assert!(!probe_plan.contains("TEMP B-TREE"), "{probe_plan}");
+
+        let cutoff = "2026-02-01T00:00:00Z";
+        let admit_plan = explain(SWEEP_ADMIT_SQL, &[&cutoff]).join("\n");
+        assert!(
+            admit_plan.contains("sessions_worktree_retirement_idx"),
+            "{admit_plan}"
+        );
+        assert!(!admit_plan.contains("TEMP B-TREE"), "{admit_plan}");
+
+        let limit: i64 = 200;
+        let page_plan = explain(SWEEP_PENDING_PAGE_SQL, &[&limit]).join("\n");
+        assert!(
+            page_plan.contains("sessions_worktree_retirement_idx"),
+            "{page_plan}"
+        );
+        assert!(!page_plan.contains("TEMP B-TREE"), "{page_plan}");
+
+        let none_cursor: Option<&str> = None;
+        let compat_plan = explain(
+            crate::write_sessions::COMPAT_STALE_WORKTREES_SQL,
+            &[&cutoff, &none_cursor, &none_cursor],
+        )
+        .join("\n");
+        assert!(
+            compat_plan.contains("sessions_worktree_retirement_idx"),
+            "{compat_plan}"
+        );
+        assert!(!compat_plan.contains("TEMP B-TREE"), "{compat_plan}");
+    }
+
+    #[test]
     fn sweep_option_d_clears_out_of_scope_pending_rows_without_deadlock() {
         let fixture = Fixture::new();
         for id in ["drop-proj", "drop-wt", "set-af"] {

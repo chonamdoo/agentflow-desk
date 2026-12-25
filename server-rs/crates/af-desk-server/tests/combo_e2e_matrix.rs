@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::wildcard_enum_match_arm)]
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::os::unix::fs::PermissionsExt;
@@ -41,7 +42,8 @@ use common::matrix::{
     d3b_pairwise_rows,
 };
 use common::sandbox_env::{
-    SANDBOX_TOKEN, SandboxError, SandboxHarness, populate_posix_allowlist_bin,
+    CLOSED_LOOPBACK_PROXY_URL, FORBIDDEN_ENV_PREFIXES, SANDBOX_TOKEN, SandboxError, SandboxHarness,
+    has_forbidden_env_prefix, is_allowed_child_env_key, populate_posix_allowlist_bin,
     validate_loopback_url,
 };
 
@@ -50,11 +52,245 @@ mod retry_keeps_sender;
 #[path = "combo_e2e_matrix/send_waiting_message_now.rs"]
 mod send_waiting_message_now;
 
+async fn run_session_turn(
+    harness: &SandboxHarness,
+    provider: SupportedProvider,
+    text: &str,
+) -> Value {
+    let (st, created) = harness
+        .request(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({ "provider": provider.id(), "text": text, "cwd": harness.repo_dir.display().to_string() })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+    harness
+        .wait_for_session_terminal(created["sessionId"].as_str().expect("sid"))
+        .await
+}
+
 #[path = "combo_e2e_matrix/live_todo_list.rs"]
 mod live_todo_list;
 
 #[path = "combo_e2e_matrix/live_tool_calls.rs"]
 mod live_tool_calls;
+
+fn assert_domain_coverage<const K: usize>(
+    domain: &str,
+    sizes: [usize; K],
+    rows: &[[usize; K]],
+    expected_rows: usize,
+    expected_pairs: usize,
+) -> usize {
+    assert_eq!(rows.len(), expected_rows, "{domain} row count");
+    let report = check_pairwise_coverage(sizes, rows);
+    assert_eq!(report.expected_pairs, expected_pairs);
+    assert!(report.is_complete(), "{domain} incomplete: {report:?}");
+    report.covered_pairs
+}
+
+fn assert_row_removal_breaks<const K: usize>(domain: &str, sizes: [usize; K], rows: &[[usize; K]]) {
+    for i in 0..rows.len() {
+        let mut reduced = Vec::with_capacity(rows.len() - 1);
+        reduced.extend_from_slice(&rows[..i]);
+        reduced.extend_from_slice(&rows[(i + 1)..]);
+        let report = check_pairwise_coverage(sizes, &reduced);
+        assert!(
+            !report.is_complete() && report.missing_pairs >= 1,
+            "{domain} row {i} removal must drop coverage: {report:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn harness_rejects_unstubbed_binary() {
+    assert!(
+        Path::new("/bin/ls").is_file() || Path::new("/usr/bin/ls").is_file(),
+        "host must have /bin/ls or /usr/bin/ls for fail-closed probe"
+    );
+    for omitted in SupportedProvider::ALL {
+        let harness = SandboxHarness::start(&format!("unstubbed-{}", omitted.id())).await;
+        let stubbed: Vec<_> = SupportedProvider::ALL
+            .into_iter()
+            .filter(|p| *p != omitted)
+            .collect();
+        for p in &stubbed {
+            harness.install_fake_provider(*p, &FakeCliSpec::default());
+        }
+        assert!(
+            !harness
+                .bin_dir
+                .join(omitted.descriptor().binary_name)
+                .exists(),
+            "omitted provider binary {} must be absent from sandbox bin dir",
+            omitted.descriptor().binary_name
+        );
+        assert_eq!(
+            harness.server().test_resolve_provider_binary("ls"),
+            None,
+            "sandbox must refuse host binary absent from isolated bin dir"
+        );
+        assert_eq!(
+            harness
+                .server()
+                .test_resolve_provider_binary(omitted.descriptor().binary_name),
+            None
+        );
+
+        let snap = run_session_turn(&harness, omitted, "must fail closed").await;
+        assert_eq!(snap["session"]["status"], "idle");
+        assert_eq!(snap["turns"][0]["status"], "failed");
+        assert_eq!(snap["items"][1]["item"]["kind"], "error");
+        assert_eq!(
+            snap["items"][1]["item"]["error"]["code"],
+            "binary_not_found"
+        );
+        assert_eq!(harness.server().active_turn_count(), 0);
+
+        let ok_snap = run_session_turn(&harness, stubbed[0], "stubbed ok").await;
+        assert_eq!(ok_snap["session"]["status"], "idle");
+        assert_eq!(ok_snap["turns"][0]["status"], "completed");
+        assert_eq!(harness.server().active_turn_count(), 0);
+        harness.shutdown().await;
+    }
+
+    let mode_check = SandboxHarness::start("fake-modes").await;
+    mode_check.install_fake_provider(
+        SupportedProvider::Claude,
+        &FakeCliSpec {
+            mode: FakeCliMode::Fail,
+            ..FakeCliSpec::default()
+        },
+    );
+    let fail_snap = run_session_turn(&mode_check, SupportedProvider::Claude, "simulate fail").await;
+    assert_eq!(fail_snap["turns"][0]["status"], "failed");
+
+    let slow_script = mode_check.root.join("slow-probe");
+    build_universal_fake_cli(
+        &slow_script,
+        &FakeCliSpec {
+            mode: FakeCliMode::Slow,
+            ..FakeCliSpec::default()
+        },
+    );
+    assert!(slow_script.is_file());
+    mode_check.shutdown().await;
+}
+
+#[tokio::test]
+async fn harness_child_env_is_sanitized() {
+    assert!(
+        std::env::var_os("CARGO_MANIFEST_DIR").is_some()
+            && std::env::var_os("CARGO_PKG_NAME").is_some(),
+        "cargo test must expose parent CARGO_* env vars for env_clear proof"
+    );
+    let canaries = [
+        ("ANTHROPIC_API_KEY", "canary-anthropic"),
+        ("OPENAI_API_KEY", "canary-openai"),
+        ("GEMINI_API_KEY", "canary-gemini"),
+        ("GOOGLE_API_KEY", "canary-google"),
+        ("CLAUDE_CODE_OAUTH_TOKEN", "canary-claude"),
+        ("CODEX_API_KEY", "canary-codex"),
+        ("AGY_API_KEY", "canary-agy"),
+    ];
+    assert_eq!(canaries.len(), FORBIDDEN_ENV_PREFIXES.len());
+    let harness = SandboxHarness::start_with_extra_parent_env("env-sanitized", &canaries).await;
+
+    let (session_agy_home, bot_room_agy_home) = harness.server().test_resolved_agy_homes().await;
+    let host_home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    for resolved in [&session_agy_home, &bot_room_agy_home] {
+        let resolved_path = Path::new(resolved);
+        assert!(
+            resolved_path.starts_with(&harness.home_dir),
+            "server AGY_HOME {resolved} must stay under sandbox home {}",
+            harness.home_dir.display()
+        );
+        if let Some(ref hh) = host_home {
+            assert!(
+                !resolved_path.starts_with(hh),
+                "server AGY_HOME {resolved} must never probe host HOME {}",
+                hh.display()
+            );
+        }
+    }
+
+    for provider in SupportedProvider::ALL {
+        let env_log = harness
+            .root
+            .join(format!("env-names-{}.log", provider.id()));
+        let paths_log = harness.root.join(format!("paths-{}.log", provider.id()));
+        harness.install_fake_provider(
+            provider,
+            &FakeCliSpec {
+                mode: FakeCliMode::Ok,
+                env_names_file: Some(&env_log),
+                sandbox_paths_file: Some(&paths_log),
+                ..FakeCliSpec::default()
+            },
+        );
+        let snap = run_session_turn(&harness, provider, "audit child env").await;
+        assert_eq!(snap["turns"][0]["status"], "completed");
+
+        let raw_names = fs::read_to_string(&env_log).expect("read env names");
+        let names: Vec<&str> = raw_names
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect();
+        assert!(!names.is_empty());
+        let leaked: Vec<&str> = names
+            .iter()
+            .copied()
+            .filter(|n| has_forbidden_env_prefix(n))
+            .collect();
+        assert!(
+            leaked.is_empty(),
+            "provider {} leaked forbidden env vars: {leaked:?}",
+            provider.id()
+        );
+        for parent_var in ["CARGO_MANIFEST_DIR", "CARGO_PKG_NAME"] {
+            assert!(
+                !names.contains(&parent_var),
+                "provider {} inherited parent env var {parent_var}: {names:?}",
+                provider.id()
+            );
+        }
+        let unexpected: Vec<&str> = names
+            .into_iter()
+            .filter(|n| !is_allowed_child_env_key(n))
+            .collect();
+        assert!(
+            unexpected.is_empty(),
+            "provider {} exposed non-allowlisted child env vars: {unexpected:?}",
+            provider.id()
+        );
+
+        let paths: BTreeMap<String, String> = fs::read_to_string(&paths_log)
+            .expect("read paths")
+            .lines()
+            .filter_map(|l| l.split_once('='))
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        let child_home = Path::new(paths.get("HOME").expect("HOME"));
+        assert!(child_home.starts_with(&harness.root) && child_home == harness.home_dir);
+        assert_eq!(
+            paths.get("PATH").map(String::as_str),
+            Some(harness.bin_dir.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            paths.get("AFDESK_DATA_DIR").map(String::as_str),
+            Some(harness.data_dir.to_string_lossy().as_ref())
+        );
+        for key in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"] {
+            assert_eq!(
+                paths.get(key).map(String::as_str),
+                Some(CLOSED_LOOPBACK_PROXY_URL)
+            );
+        }
+    }
+    harness.shutdown().await;
+}
 
 #[tokio::test]
 async fn harness_rejects_non_loopback_host() {

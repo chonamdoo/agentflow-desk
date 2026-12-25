@@ -1710,6 +1710,17 @@ async fn stage4_approval_dispatches_each_slice_once() {
     check_stage4_approval("claude").await;
 }
 
+#[tokio::test]
+async fn codex_stage4_approval_dispatches_each_slice_once() {
+    check_stage4_approval("codex").await;
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn sandboxed_agy_stage4_approval_dispatches_each_slice_once() {
+    check_stage4_approval("agy").await;
+}
+
 async fn check_stage4_approval(provider: &str) {
     let extra = [("AFDESK_AGY_PM_SANDBOX", "1")];
     let fx = Fx::start(
@@ -2276,6 +2287,17 @@ async fn queued_pm_start_is_recorded_again_under_the_unattended_cap() {
 #[tokio::test]
 async fn stage4_epoch_change_withdraws_the_batch() {
     check_stale_batch("claude").await;
+}
+
+#[tokio::test]
+async fn codex_stage4_epoch_change_withdraws_the_batch() {
+    check_stale_batch("codex").await;
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn sandboxed_agy_stage4_epoch_change_withdraws_the_batch() {
+    check_stale_batch("agy").await;
 }
 
 async fn check_stale_batch(provider: &str) {
