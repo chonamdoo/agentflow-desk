@@ -1040,6 +1040,21 @@ export const enPages = {
   "limit.outlook.unknown": "The reset time is unknown. Send your message again later.",
   "limit.outlook.other":
     "This may be the limit of an account a bot uses, so the reset time is unknown. Send your message again later.",
+  "limit.resume.scheduled": "Continues automatically {when} while AgentFlow is running.",
+  "limit.resume.usableAt": "Available again {when}.",
+  "limit.resume.reason.setting_off": "Auto-continue is off. Send your message again yourself.",
+  "limit.resume.reason.reset_unknown":
+    "Reset time is unknown, so it won't auto-continue. Send again yourself.",
+  "limit.resume.reason.attempts_exhausted":
+    "Stopped auto-continuing after repeated limits. Send again yourself.",
+  "limit.resume.reason.stopped":
+    "Stopped or archived, so it won't auto-continue. Send again yourself.",
+  "limit.resume.reason.expired": "The resume time passed too long ago. Send again yourself.",
+  "limit.resume.reason.account_changed":
+    "The account, sign-in, or model changed. Send again yourself.",
+  "limit.resume.reason.policy_denied":
+    "Current policy or settings block auto-continue. Send again yourself.",
+  "limit.resume.reason.unknown": "Auto-continue is not scheduled. Send again yourself.",
   "limit.otherAccount":
     "To continue now, start a new conversation with another account. This conversation is not carried over and stays here.",
   "limit.pick": "Account for the new conversation",
