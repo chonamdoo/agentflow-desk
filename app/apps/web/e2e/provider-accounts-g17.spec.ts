@@ -76,7 +76,7 @@ test("G-17 & #1989 multi-account UI: real af-desk-server isolated profiles, alia
     expect(cmdText).toContain("CLAUDE_CONFIG_DIR=");
     expect(cmdText).toContain(`profiles/${primaryId}`);
     expect(cmdText).toContain("claude auth login");
-    await loginDialog.getByRole("button", { name: "닫기" }).click();
+    await loginDialog.getByRole("button", { name: "닫기" }).first().click();
     await expect(loginDialog).toBeHidden();
 
     await page.getByTestId(`provider-account-detail-btn-${primaryId}`).click();
