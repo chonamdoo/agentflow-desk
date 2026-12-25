@@ -2137,6 +2137,8 @@ gates:
 
 `PATCH /api/bots/:id`는 선택 칸 `expectedCapabilities`를 받는다. 값은 `GET /api/bots/:id`가 준 `capabilities` 목록 그대로다. 서버는 저장과 같은 트랜잭션에서 지금 목록과 비교한다. 순서와 `scopeJson`의 글자 모양은 무시하고 권한 이름과 범위의 값만 비교한다. 다르면 `409 bot_capabilities_changed`로 거절하고, 같은 요청의 다른 칸도 저장하지 않는다. 화면은 봇을 다시 읽어 보여 주고, 사람의 변경을 자동으로 다시 보내지 않는다. 이 칸이 없거나 `null`이면 비교하지 않는다(옛 앱). 모양이 틀리거나, 같은 권한을 두 번 적거나, `capabilities` 없이 보내면 `400 invalid_capability`다.
 
+**워크플로의 동시 고치기 (`#3380`).** `PATCH /api/bots/:id/workflows/:wfId`는 선택 값 `expectedVersion`·`expectedSha256`을 받는다. 지금 저장된 것과 다르면 `409 workflow_definition_conflict`이고 쓰기 0이다. 값을 보내지 않은 요청은 전과 같다.
+
 ### 26.12 텔레그램 글 자동으로 받기 (#2877)
 
 1. 서버는 폴링 방식이고 봇이 하나라도 묶인 텔레그램 연결의 새 글을 스스로 받는다. 연결의 `config.autoReceive`(boolean)가 `false`면 스스로 받지 않는다. 값이 없으면 `true`로 본다. 멈춘 연결과 비상 정지 중에는 텔레그램에 요청하지 않는다.
@@ -2407,7 +2409,6 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 ### 30.6 거절, 보호 경로, 자동화 (`P6`, `P7`, `P8`)
 
 - **봇 워크플로의 사람 승인 단계.** 본문 `{"approved": false}`는 그 단계를 `rejected`로 기록하고 다음 단계를 실행하지 않는다(다음 단계의 실행 기록 0행). `approved`가 없는 본문은 400이다.
-- **워크플로의 동시 고치기 (`#3380`).** `PATCH /api/bots/:id/workflows/:wfId`는 선택 값 `expectedVersion`·`expectedSha256`을 받는다. 지금 저장된 것과 다르면 `409 workflow_definition_conflict`이고 쓰기 0이다. 값을 보내지 않은 요청은 전과 같다.
 - **보호 경로.** 이름이 `.git`, `.agent-flow`인 경로 구성요소의 아래와 자격 증명 디렉터리(`.ssh`, `.aws`, 프로바이더 로그인 디렉터리)다. 판정은 `..`과 심볼릭 링크를 해소한 경로로 한다. 쓰기 대상이 보호 경로인 실행 시작 요청은 `protected_path`로 거부한다. 설정 파일 쓰기 API(`PUT /api/agent-config/file`, `DELETE /api/agent-config/file`, `PUT /api/files`)는 보호 경로를 기존 코드 `forbidden_file`(403)로 거부하고 파일·백업을 만들거나 바꾸지 않는다(`DELETE /api/agent-config/file`도 같은 쓰기 판정을 따른다). 단, `agent-config`가 지정 루트의 지정 설정 파일(`agentflow` 루트의 `.agent-flow/INSTRUCTIONS.md` 등, `home`·`claude`·`codex`·`auto_memory` 루트의 기존 편집 대상)을 쓰는 것은 허용하며, 이 허용 예외 판정은 정책 모듈 한 곳(`af-protocol`)에만 둔다(호출 쪽에 별도 예외 매개변수를 두지 않는다). `.git`·`.ssh`·`.aws`·프로바이더 로그인 토큰과 자격 증명 파일은 어느 루트에서도 계속 금지한다. 설정 파일 읽기 경로(`GET /api/files`, `GET /api/agent-config/file`, `POST /api/agent-config/diff`)도 `..`과 심볼릭 링크를 해소한 전체 경로에서 `.git`·`.agent-flow`·`.ssh`·`.aws`와 자격 증명 파일 읽기를 `403 forbidden_file`로 거부하되(`root=agentflow`의 비심볼릭 `INSTRUCTIONS.md` 예외는 쓰기와 동일하게 유지하며 상위 경로가 `.git`·`.ssh`·`.aws`인 경우는 거부), 로그인 디렉터리 안 프로젝트의 일반 설정 파일 읽기는 자격 증명 파일 외 기존 규칙을 유지한다(`#677` R1·R3). 산출물 읽기(`GET /api/artifacts`)의 상위 경로 탈출(`..`)은 기존 `400 invalid_path`를 유지한다(`#677` R2). 원격 범위에서 `/api/agent-config`와 `/api/sessions/:id/agent-config/loaded`는 모바일 범위(`cds_`, `is_cds_denied_path`)에서 전면 차단하고, SSH 연결(`is_ssh_attach_denied_path`)은 GPUI 원격 설정 편집을 위해 허용을 유지한다(`#677` R4).
 - **자동화.** 자동화 실행은 실행 지점이다. 수동 실행(`run`)과 일정·이벤트 실행 모두 §30.2의 판정을 거치고, 요청 모델을 §30.4대로 해석해 프로바이더에 넘긴다. 무인 실행이므로 §30.5의 무인 층을 적용한다.
 
@@ -4661,7 +4662,7 @@ PM 병렬 계획의 수정·승인·거절·다시 시도를 데스크톱 소유
 
 §25.3에 `POST /api/projects/empty`의 요청, 권한, 응답, 오류, 정리 규칙을 더했다. 소유자가 2026-12-23에 1안과 이 계약 변경을 승인했다(`#2882`의 2026-12-23T02:01:58Z 댓글). 처음 계약의 기본 자리 `<데이터 폴더>/projects/<name>`은 비밀 자리 검사에 걸려 지침 파일과 자료 목록을 쓸 수 없었다. 소유자가 같은 날 기본 자리를 `<홈>/AgentFlow/<name>`으로 바꾸는 것을 승인했다(`#2882` 댓글). 비밀 자리 검사는 바꾸지 않는다. 권한은 `project-add`와 같다. `projects/clone`은 프로젝트가 제한된 휴대폰을 막지 않아 그 경우만 다르다. 코어의 거절 규칙, `af` 동사, 기존 경로는 바꾸지 않는다. 영향 범위는 `af-desk-server`다.
 
-### 2026-12-25 · #3380 워크플로의 동시 고치기 (`§30.6`)
+### 2026-12-25 · #3380 워크플로의 동시 고치기 (`§26.11`)
 
 소유자 승인(2026-12-25)에 따라 봇 워크플로를 고칠 때 선택 값 `expectedVersion`·`expectedSha256`을 받는다. 둘이 함께 고치면 나중 것이 앞의 것을 덮었기 때문이다. 값을 보내지 않는 앱은 전과 같다. 적용 대상은 `af-desk-db`와 봇 워크플로 화면이다.
 
