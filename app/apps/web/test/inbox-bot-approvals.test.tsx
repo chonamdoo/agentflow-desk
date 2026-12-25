@@ -315,6 +315,7 @@ const skillScriptCard = (
 });
 
 it("shows script files and size, hides buttons in view-only, and approves once without activating", async () => {
+  useLocaleStore.setState({ language: "ko" });
   const initialViewOnly = useConnectionStore.getState().viewOnly;
   let resolved = false;
   const calls: string[] = [];
@@ -373,6 +374,7 @@ it("shows script files and size, hides buttons in view-only, and approves once w
 });
 
 it("denies a skill script card once and behaves the same for an unseen provider bot", async () => {
+  useLocaleStore.setState({ language: "ko" });
   let resolved = false;
   const calls: { path: string; body: unknown }[] = [];
   let releaseIssue = () => {};
