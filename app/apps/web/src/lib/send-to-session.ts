@@ -7,7 +7,7 @@ export async function sendToSession(
   session: Session,
   input: UserInputInit,
   mode: SendMode,
-  opts?: { materialRef?: MaterialRef },
+  opts?: { materialRef?: MaterialRef; clientMessageId?: string },
 ): Promise<void> {
   if (session.role === "agent" || session.role === "worker") {
     return client.sendMessage(session.id, input, mode, opts);

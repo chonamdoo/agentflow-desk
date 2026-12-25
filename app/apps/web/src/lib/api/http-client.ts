@@ -13,6 +13,7 @@ import {
   BotResultChecklistResponse,
   CloneProjectResponse,
   CompactSessionResponse,
+  type CreateEmptyProjectRequest,
   CreateProjectResponse,
   DiffResult,
   DisconnectGithubResponse,
@@ -92,7 +93,13 @@ import type { BotRouteStepRecord, CodeDenClient, SendMode } from "./client";
 import { httpDecisionMetricsApi } from "./decision-metrics-api";
 import { httpDiagnosticsApi } from "./diagnostics-api";
 import { httpFactoryApi } from "./factory-api";
-import { ApiRequestError, capabilityDetails, createFetcher, type Fetcher } from "./http";
+import {
+  ApiRequestError,
+  capabilityDetails,
+  createFetcher,
+  type Fetcher,
+  throwIfAfResultFailed,
+} from "./http";
 import {
   httpAfCompositionsApi,
   httpAgentConfigApi,
@@ -322,6 +329,7 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
         input,
         whenBusy: whenBusy[mode],
         ...(opts?.materialRef ? { materialRef: opts.materialRef } : {}),
+        ...(opts?.clientMessageId ? { clientMessageId: opts.clientMessageId } : {}),
       };
       await post(`/sessions/${enc(id)}/messages`, body);
     },
@@ -503,6 +511,15 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
       }),
 
     createProject: (input) => post("/projects", input, (v) => CreateProjectResponse.parse(v)),
+    createEmptyProject: async (input) => {
+      const body: CreateEmptyProjectRequest =
+        input.parentDir !== undefined
+          ? { name: input.name, parentDir: input.parentDir }
+          : { name: input.name };
+      const res = await post("/projects/empty", body, AfOperationResult.parse);
+      throwIfAfResultFailed("project-add", res);
+      return res;
+    },
     cloneProject: (input) => post("/projects/clone", input, (v) => CloneProjectResponse.parse(v)),
     updateProject: (id, patch) =>
       call("PATCH", `/projects/${enc(id)}`, patch, (v) => Project.parse(v)),
@@ -640,14 +657,6 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
       post("/utility/speech-summary", { text }, (v) => SpeechSummaryResponse.parse(v)),
     afOp: async (op, body) => {
       const res = await post(`/af/${enc(op)}`, body ?? {}, AfOperationResult.parse);
-      if (res.timedOut) {
-        throw new ApiRequestError(200, "af_timeout", `af ${op} timed out`, {
-          exitCode: res.code,
-          stdout: res.stdout,
-          stderr: res.stderr,
-          timedOut: true,
-        });
-      }
       const reportsPartial = [
         "abort",
         "abort-run",
@@ -658,22 +667,7 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
         "close",
         "merge",
       ].includes(op);
-      if (res.code !== 0 && !(res.code === 4 && reportsPartial)) {
-        const detail = (res.stderr || res.stdout).trim();
-        throw new ApiRequestError(
-          200,
-          "af_failed",
-          detail
-            ? `af ${op} failed (exit ${res.code}): ${detail}`
-            : `af ${op} failed with exit code ${res.code}`,
-          {
-            exitCode: res.code,
-            stdout: res.stdout,
-            stderr: res.stderr,
-            timedOut: false,
-          },
-        );
-      }
+      throwIfAfResultFailed(op, res, reportsPartial);
       if (op === "start") {
         const receipt = readStartReceipt(res);
         const card = (body as { card?: unknown } | null | undefined)?.card;

@@ -19,6 +19,7 @@ import type {
   CloneProjectResponse,
   CompactSessionResponse,
   ConflictRecord,
+  CreateEmptyProjectRequest,
   CreateProjectRequest,
   CreateProjectResponse,
   DiffResult,
@@ -277,7 +278,7 @@ export interface CodeDenClient extends AfCompositionsApi {
     sessionId: string,
     input: UserInputInit,
     mode: SendMode,
-    opts?: { materialRef?: MaterialRef },
+    opts?: { materialRef?: MaterialRef; clientMessageId?: string },
   ): Promise<void>;
   interrupt(sessionId: string): Promise<void>;
   stopSubagent(sessionId: string, body: StopSubagentRequest): Promise<StopSubagentResponse>;
@@ -404,6 +405,7 @@ export interface CodeDenClient extends AfCompositionsApi {
 
   // Projects, automations (§10), factory.
   createProject(input: CreateProjectRequest): Promise<CreateProjectResponse>;
+  createEmptyProject(input: CreateEmptyProjectRequest): Promise<AfOperationResult>;
   cloneProject(input: CloneProjectRequest): Promise<CloneProjectResponse>;
   /** Rename, change defaults, or pin and unpin a project (§13). */
   updateProject(projectId: string, patch: UpdateProjectRequest): Promise<Project>;

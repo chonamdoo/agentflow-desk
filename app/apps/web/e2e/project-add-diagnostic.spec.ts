@@ -1,4 +1,4 @@
-import { rmSync, writeFileSync } from "node:fs";
+import { existsSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, test } from "@playwright/test";
 import { type E2eServer, startE2eServer } from "./support/server";
@@ -122,6 +122,47 @@ test.describe("project-add tools.lock.json remediation", () => {
       expect(projectsAfter.ok()).toBe(true);
       const list = (await projectsAfter.json()) as Array<{ id: string; path: string }>;
       expect(list.some((p) => p.id === "proj-demo-repo" && p.path === server.repo)).toBe(true);
+    } finally {
+      await server.stop();
+    }
+  });
+
+  test("creates an empty project by name and reports an existing project on duplicate", async ({
+    page,
+  }) => {
+    test.setTimeout(120_000);
+    const server = await startE2eServer({ useAfStub: true, env: buildSanitizedEnv });
+    try {
+      installProjectionWritingAfStub(server);
+      const origin = new URL(server.launchUrl).origin;
+      const expectedPath = join(server.userHome, "AgentFlow", "empty-notes");
+      const dialog = await openAddProjectDialog(page, server);
+      await dialog.getByTestId("empty-project-name-input").fill("empty-notes");
+      await dialog.getByTestId("create-empty-project-submit").click();
+
+      await expect(page).toHaveURL(/\/projects\/proj-demo-repo\/new$/);
+      await expect(page.getByTestId("new-session")).toBeVisible();
+      expect(existsSync(join(expectedPath, ".git"))).toBe(true);
+
+      const projectsAfter = await page.request.get(`${origin}/api/projects`);
+      expect(projectsAfter.ok()).toBe(true);
+      const list = (await projectsAfter.json()) as Array<{ id: string; path: string }>;
+      expect(list.some((p) => p.id === "proj-demo-repo" && p.path === expectedPath)).toBe(true);
+
+      await page
+        .getByRole("button", { name: /Add project|프로젝트 추가/ })
+        .first()
+        .click();
+      const reopen = page.getByRole("dialog");
+      const nameInput = reopen.getByTestId("empty-project-name-input");
+      await nameInput.fill("empty-notes");
+      await reopen.getByTestId("create-empty-project-submit").click();
+
+      const errorAlert = reopen.getByTestId("empty-project-error");
+      await expect(errorAlert).toBeVisible();
+      await expect(errorAlert).toHaveAttribute("data-error-code", "project_folder_exists");
+      await expect(nameInput).toHaveValue("empty-notes");
+      await expect(reopen.getByTestId("empty-project-open-existing")).toBeVisible();
     } finally {
       await server.stop();
     }

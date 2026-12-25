@@ -638,6 +638,11 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.network.offToast": "네트워크 접근이 꺼졌습니다",
   "settings.network.changeError": "네트워크 접근을 변경하지 못했습니다",
   "settings.network.signOutError": "로그아웃하지 못했습니다",
+  "settings.network.alreadySignedOut": "이미 로그아웃된 기기예요. 목록을 새로 고쳤어요.",
+  "settings.network.revokeLocalOnly":
+    "원격 연결에서는 기기 로그아웃을 할 수 없어요. 이 컴퓨터에서 해 주세요.",
+  "settings.network.mobileDevicesAbove":
+    "모바일 기기가 위 목록에 연결되어 있어요. 아래 단추를 누르면 모두 로그아웃돼요.",
   "settings.network.unavailable":
     "이 AgentFlow 서버는 아직 네트워크 접근을 지원하지 않습니다. Tailscale 모바일 페어링을 활성화하려면 AFDESK_TAILSCALE_MOBILE=1 또는 --tailscale-mobile 옵션으로 시작하세요.",
   "settings.network.kindLocal": "이 컴퓨터",
@@ -673,6 +678,7 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.network.tsGenerateQr": "페어링 QR 생성",
   "settings.network.tsScanHeading": "AgentFlow Mobile로 스캔",
   "settings.network.tsHost": "호스트",
+  "settings.network.tsVerificationCode": "대조 코드",
   "settings.network.tsCopyUri": "URI 복사",
   "settings.network.tsCopyUriToast": "페어링 URI가 복사되었습니다",
   "settings.network.tsCopyMobileLink": "모바일 링크 복사",
