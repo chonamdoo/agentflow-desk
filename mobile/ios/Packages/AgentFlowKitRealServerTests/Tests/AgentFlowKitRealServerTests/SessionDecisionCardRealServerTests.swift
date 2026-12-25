@@ -745,5 +745,200 @@ final class SessionDecisionCardRealServerTests: XCTestCase {
             XCTAssertFalse(presentation.allVisibleTexts.contains { $0.contains("conv:") })
         }
     }
+
+    @MainActor
+    func testStarterIssueCreatesLinkedSessionAndMissingFileEvidenceReturnsEmptyDiff() async throws {
+        guard let rawServerBin = ProcessInfo.processInfo.environment["AFDESK_SERVER_BIN"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawServerBin.isEmpty,
+              FileManager.default.isExecutableFile(atPath: rawServerBin) else {
+            return XCTFail("AFDESK_SERVER_BIN must point to an executable af-desk-server binary")
+        }
+        let workDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("af-ios-3373-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: workDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: workDir) }
+        let fakeGh = workDir.appendingPathComponent("fake-gh.py")
+        let ghScript = """
+        #!/usr/bin/env python3
+        import json, sys
+        args = sys.argv[1:]
+        if args[:2] == ["issue", "list"]:
+            print(json.dumps([{
+                "number": 42,
+                "title": "로그인 버그",
+                "state": "OPEN",
+                "url": "https://github.com/acme/demo/issues/42",
+                "labels": [],
+                "author": {"login": "tester"},
+                "body": "재현",
+                "comments": [],
+                "createdAt": "2026-12-01T00:00:00Z",
+                "updatedAt": "2026-12-01T00:00:00Z",
+                "closedAt": None,
+                "stateReason": None,
+            }]))
+        elif args[:2] == ["pr", "list"]:
+            print("[]")
+        else:
+            sys.exit(1)
+        """
+        try ghScript.write(to: fakeGh, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeGh.path)
+        let providerScript = """
+        #!/usr/bin/env python3
+        import json, sys
+        args = sys.argv[1:]
+        if "--version" in args:
+            print("2.1.353 (Claude Code)")
+            sys.exit(0)
+        if args[:2] == ["auth", "status"]:
+            print(json.dumps({"loggedIn": True, "authMethod": "oauth"}))
+            sys.exit(0)
+        if "--input-format" in args:
+            _ = sys.stdin.readline()
+        else:
+            _ = sys.stdin.read()
+        if "exec" in args:
+            print(json.dumps({"type": "thread.started", "thread_id": "ios-3373"}))
+            print(json.dumps({"type": "item.completed", "item": {"id": "m1", "type": "agent_message", "text": "DONE"}}))
+            print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 1, "output_tokens": 1}}))
+        else:
+            print(json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "DONE"}]}}))
+            print(json.dumps({"type": "result", "subtype": "success", "is_error": False, "session_id": "ios-3373", "result": "DONE"}))
+        """
+        let migrationsDir = repoRootFromTestFile()
+            .appendingPathComponent("server-rs/crates/af-desk-db/migrations", isDirectory: true)
+        let server = try RealAfDeskServerHandle.start(
+            serverBinPath: rawServerBin,
+            migrationsDir: migrationsDir,
+            providerScriptOverride: providerScript,
+            extraEnvironment: ["AFDESK_TEST_GH_BIN": fakeGh.path],
+            prepare: { try Self.prepareToolProjects(root: $0, home: $1) }
+        )
+        let api = AgentFlowAPIClient()
+        let profileStore = RemoteProfileStore(tokenStore: RealServerTokenStore(), apiClient: api)
+        let profile = RemoteHostProfile(
+            id: "ios-3373-\(server.baseURL.absoluteString)",
+            label: "Real3373",
+            baseURL: server.baseURL,
+            scope: .standard
+        )
+        var caught: Error?
+        do {
+            _ = try await Self.postJSON(url: server.baseURL.appendingPathComponent("/api/setup/complete"), token: server.token, body: [:])
+            let token = try await SubagentStopRealServerTests.pairMobileToken(
+                baseURL: server.baseURL, ownerToken: server.token, scope: "mobile:standard", deviceName: "iOS 3373"
+            )
+            try await profileStore.saveProfile(profile, bearerToken: token)
+            _ = try await profileStore.selectProfile(id: profile.id)
+            let repo = LiveAgentFlowRepository(apiClient: api, profileStore: profileStore, signer: RealServerStubSigner())
+
+            let createdProject = try await Self.postJSON(
+                url: server.baseURL.appendingPathComponent("/api/projects"),
+                token: server.token,
+                body: [
+                    "name": "이슈 시험", "path": workDir.path, "kind": "github",
+                    "github": ["owner": "acme", "repo": "demo"]
+                ]
+            )
+            let projectId = try XCTUnwrap((createdProject["project"] as? [String: Any])?["id"] as? String)
+            let synced = try await Self.postJSON(
+                url: server.baseURL.appendingPathComponent("/api/projects/\(projectId)/github/sync"),
+                token: server.token,
+                body: [:]
+            )
+            XCTAssertEqual(synced["syncedIssues"] as? Int, 1)
+
+            _ = try await Self.postJSON(
+                url: server.baseURL.appendingPathComponent("/api/sessions"),
+                token: server.token,
+                body: [
+                    "projectId": projectId, "cwd": workDir.path, "title": "기존 이슈 대화",
+                    "provider": "claude", "role": "agent", "autonomy": "supervised",
+                    "issue": [
+                        "number": 42, "repo": "acme/demo", "title": "로그인 버그",
+                        "url": "https://github.com/acme/demo/issues/42"
+                    ]
+                ]
+            )
+
+            let client = LiveNewProjectSessionClient(workspace: repo.workspace(for: profile))
+            let viewModel = NewProjectSessionViewModel()
+            viewModel.activateProject(projectId: projectId, hostId: profile.id, isLocked: false, client: client)
+            var matchedIssue: StarterIssueItem?
+            try await waitUntil(description: "starter issue list loaded") {
+                guard case .loaded(let list) = viewModel.cardState.loadState else { return false }
+                matchedIssue = list.items.first { $0.number == 42 && $0.repo == "acme/demo" }
+                return matchedIssue != nil
+            }
+            let issue42 = try XCTUnwrap(matchedIssue)
+            XCTAssertTrue(viewModel.selectIssueForDraft(issue42, projectId: projectId, hostId: profile.id))
+            let createdSession = try XCTUnwrap(
+                await viewModel.submitExplicitSend(
+                    projectId: projectId, hostId: profile.id, canCompose: true, client: client
+                )
+            )
+            let (sessStatus, sessDetail) = try await SubagentStopRealServerTests.requestJSON(
+                method: "GET",
+                url: server.baseURL.appendingPathComponent("/api/sessions/\(createdSession.id)"),
+                token: server.token,
+                body: nil
+            )
+            XCTAssertEqual(sessStatus, 200)
+            let storedSession = try XCTUnwrap(sessDetail["session"] as? [String: Any])
+            XCTAssertEqual(storedSession["workKey"] as? String, "issue:acme/demo#42")
+            let storedIssue = try XCTUnwrap(storedSession["issue"] as? [String: Any])
+            XCTAssertEqual(storedIssue["number"] as? Int, 42)
+            XCTAssertEqual(storedIssue["repo"] as? String, "acme/demo")
+
+            let noFileCreated = try await Self.postJSON(
+                url: server.baseURL.appendingPathComponent("/api/sessions"),
+                token: server.token,
+                body: [
+                    "projectId": projectId, "cwd": workDir.path, "title": "파일 기록 없음",
+                    "provider": "claude", "role": "agent", "autonomy": "supervised",
+                    "startMeta": ["af_run": "run-no-files"]
+                ]
+            )
+            let noFileSessionId = try XCTUnwrap((noFileCreated["session"] as? [String: Any])?["id"] as? String ?? noFileCreated["id"] as? String)
+            let (diffStatus, diffBody) = try await SubagentStopRealServerTests.requestJSON(
+                method: "POST",
+                url: server.baseURL.appendingPathComponent("/api/sessions/\(noFileSessionId)/diff"),
+                token: server.token,
+                body: ["kind": "session"]
+            )
+            XCTAssertEqual(diffStatus, 409)
+            XCTAssertEqual((diffBody["error"] as? [String: Any])?["code"] as? String, "session_file_evidence_unavailable")
+
+            let surfaces = LiveSurfaceRepository(apiClient: api, profileStore: profileStore, approvals: repo)
+            let evidence = try await surfaces.fetchEvidence(
+                project: projectId, run: "run-no-files", state: .idle, title: "파일 기록 없음", pullRequests: []
+            )
+            XCTAssertEqual(evidence.projectId, projectId)
+            XCTAssertEqual(evidence.runId, "run-no-files")
+            XCTAssertTrue(evidence.diffFiles.isEmpty)
+            XCTAssertTrue(evidence.visualItems.isEmpty)
+
+            let card = BoardCard(
+                id: "card-no-files", title: "파일 기록 없음", cardState: .idle, waitingKind: .none,
+                origin: .afRun(project: projectId, run: "run-no-files"), characterSeed: "run-no-files"
+            )
+            let reducer = EvidenceReducer()
+            let opened = reducer.reduce(state: EvidenceState(), intent: .open(card))
+            guard case .fetchEvidence(_, _, _, _, let gen)? = opened.effects.first else {
+                return XCTFail("Expected fetchEvidence effect")
+            }
+            let finished = reducer.reduce(state: opened.state, intent: .loaded(evidence, generation: gen))
+            XCTAssertNil(finished.state.errorMessage)
+            XCTAssertFalse(finished.state.isLoading)
+            XCTAssertEqual(finished.state.evidence?.diffFiles, [])
+        } catch {
+            caught = error
+        }
+        await server.stop()
+        try? await profileStore.deleteProfile(id: profile.id)
+        if let caught { throw caught }
+    }
 }
 #endif

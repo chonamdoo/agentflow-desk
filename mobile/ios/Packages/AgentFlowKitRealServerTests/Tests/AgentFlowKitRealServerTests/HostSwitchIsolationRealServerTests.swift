@@ -1,5 +1,7 @@
 @testable import AgentFlowData
 import AgentFlowDomain
+@testable import AgentFlowFeatures
+import Factory
 import Foundation
 import XCTest
 
@@ -461,6 +463,104 @@ final class HostSwitchIsolationRealServerTests: XCTestCase {
             await serverA.stop()
             throw error
         }
+    }
+
+    @MainActor
+    func testRevokedDeviceDisconnectDeletesLocalProfile() async throws {
+        guard let rawServerBin = ProcessInfo.processInfo.environment["AFDESK_SERVER_BIN"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawServerBin.isEmpty,
+              FileManager.default.isExecutableFile(atPath: rawServerBin) else {
+            return XCTFail("AFDESK_SERVER_BIN must point to an executable af-desk-server binary")
+        }
+        let migrationsDir = repoRootFromTestFile()
+            .appendingPathComponent("server-rs/crates/af-desk-db/migrations", isDirectory: true)
+        let server = try RealAfDeskServerHandle.start(
+            serverBinPath: rawServerBin,
+            migrationsDir: migrationsDir
+        )
+        defer {
+            Container.shared.manager.reset()
+            Scope.singleton.reset()
+        }
+        var caught: Error?
+        do {
+            let (setupStatus, _) = try await Self.requestJSON(
+                method: "POST",
+                url: server.baseURL.appendingPathComponent("/api/setup/complete"),
+                token: server.token,
+                body: [:]
+            )
+            XCTAssertLessThan(setupStatus, 300)
+            let paired = try await pairMobile(server: server, scope: "mobile:standard", deviceName: "iPhone-Revoke")
+
+            let apiClient = AgentFlowAPIClient()
+            let tokenStore = RealServerTokenStore()
+            let profileStore = RemoteProfileStore(tokenStore: tokenStore, apiClient: apiClient)
+            let profile = RemoteHostProfile(
+                id: server.baseURL.absoluteString,
+                label: "Revoke Target",
+                baseURL: server.baseURL,
+                environmentId: paired.hostId,
+                scope: .standard
+            )
+            try await profileStore.saveProfile(profile, bearerToken: paired.token)
+            _ = try await profileStore.selectProfile(id: profile.id)
+
+            Container.shared.manager.reset()
+            Scope.singleton.reset()
+            Container.shared.apiClient.register { apiClient }
+            Container.shared.remoteProfileStore.register { profileStore }
+            Container.shared.biometricSigner.register { RealServerStubSigner() }
+            let stores = AppStores(receivesSystemNotifications: false)
+
+            stores.connection.send(.load)
+            for _ in 0..<200 {
+                if stores.connection.state.activeProfile?.id == profile.id { break }
+                try await Task.sleep(for: .milliseconds(50))
+            }
+            XCTAssertEqual(stores.connection.state.activeProfile?.id, profile.id)
+
+            let (revokeStatus, _) = try await Self.requestJSON(
+                method: "DELETE",
+                url: server.baseURL.appendingPathComponent("/api/mobile/devices/current"),
+                token: paired.token,
+                body: nil
+            )
+            XCTAssertLessThan(revokeStatus, 300)
+            let (probeStatus, _) = try await Self.requestJSON(
+                method: "GET",
+                url: server.baseURL.appendingPathComponent("/api/mobile/devices"),
+                token: paired.token,
+                body: nil
+            )
+            XCTAssertEqual(probeStatus, 401)
+
+            stores.connection.send(.loadDevices)
+            for _ in 0..<200 {
+                if stores.connection.state.requiresRepair { break }
+                try await Task.sleep(for: .milliseconds(50))
+            }
+            XCTAssertTrue(stores.connection.state.requiresRepair)
+
+            stores.connection.send(.disconnectThisDevice)
+            for _ in 0..<200 {
+                if stores.connection.state.profiles.isEmpty && stores.connection.state.activeProfile == nil { break }
+                try await Task.sleep(for: .milliseconds(50))
+            }
+            XCTAssertTrue(stores.connection.state.profiles.isEmpty)
+            XCTAssertNil(stores.connection.state.activeProfile)
+            XCTAssertNil(stores.connection.state.disconnectError)
+            let remaining = await profileStore.loadProfiles()
+            XCTAssertEqual(remaining, [])
+            let storedToken = await profileStore.bearerToken(for: profile.id)
+            XCTAssertNil(storedToken)
+            XCTAssertNil(tokenStore.loadToken(forKey: "token.\(profile.id)"))
+        } catch {
+            caught = error
+        }
+        await server.stop()
+        if let caught { throw caught }
     }
 }
 #endif
