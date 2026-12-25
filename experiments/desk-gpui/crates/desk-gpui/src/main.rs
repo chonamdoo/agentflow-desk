@@ -3664,6 +3664,8 @@ impl DeskApp {
         let backend_for_stop = backend.clone();
         let backend_for_work_items = backend.clone();
         let backend_for_work_items_refresh = backend.clone();
+        let backend_for_work_items_create = backend.clone();
+        let backend_for_work_items_history = backend.clone();
         let sid_for_stop = session_slot.clone();
         let backend_for_model = backend.clone();
         let provider_accounts_for_model = provider_accounts_slot.clone();
@@ -3923,13 +3925,32 @@ impl DeskApp {
             pane.set_on_stop_subagent(Arc::new(move || subagent_auth.is_session_revoked()), Arc::new(move |plan| {
                 backend_for_subagent_stop.interrupt_subagent(subagent_connection.load(Ordering::Acquire), plan)
             }));
+            pane.set_on_create_work_item(Arc::new(
+                move |sid, title, verbatim_constraint, idempotency_key| {
+                    backend_for_work_items_create.create_work_item(
+                        sid,
+                        title,
+                        verbatim_constraint,
+                        idempotency_key,
+                    );
+                },
+            ));
             pane.set_on_transition_work_item(Arc::new(
-                move |sid, item_id, status, evidence_ref| {
-                    backend_for_work_items.transition_work_item(sid, item_id, status, evidence_ref);
+                move |sid, item_id, status, evidence_ref, expected_revision| {
+                    backend_for_work_items.transition_work_item(
+                        sid,
+                        item_id,
+                        status,
+                        evidence_ref,
+                        expected_revision,
+                    );
                 },
             ));
             pane.set_on_refresh_work_items(Arc::new(move |sid| {
                 backend_for_work_items_refresh.load_session_work_items(sid);
+            }));
+            pane.set_on_load_work_item_history(Arc::new(move |sid| {
+                backend_for_work_items_history.load_session_work_item_history(sid);
             }));
             let explicit_override_for_change = explicit_model_override_sessions.clone();
             pane.set_on_change_model(Arc::new(move |session_id, selection| {
@@ -9117,6 +9138,11 @@ impl DeskApp {
                     pane.connected = true;
                     cx.notify();
                 });
+                self.thread_pane.update(cx, |pane, cx| {
+                    pane.work_items_device_read_only = false;
+                    cx.notify();
+                });
+                self.sync_thread_work_items_writable(cx);
                 let ready_client = self.backend.current_desk_client();
                 self.diff_pane.update(cx, |pane, cx| {
                     pane.set_workbench_client(ready_client, cx);
@@ -9208,6 +9234,7 @@ impl DeskApp {
                     pane.connected = false;
                     cx.notify();
                 });
+                self.sync_thread_work_items_writable(cx);
                 self.sync_swarm_submit_guard();
                 cx.notify();
             }
@@ -9236,6 +9263,7 @@ impl DeskApp {
                     pane.connected = false;
                     cx.notify();
                 });
+                self.sync_thread_work_items_writable(cx);
                 self.sync_swarm_submit_guard();
                 cx.notify();
             }
@@ -9258,6 +9286,7 @@ impl DeskApp {
                     pane.connected = false;
                     cx.notify();
                 });
+                self.sync_thread_work_items_writable(cx);
                 self.sync_swarm_submit_guard();
                 cx.notify();
             }
@@ -9279,6 +9308,7 @@ impl DeskApp {
                 self.diff_pane.update(cx, |pane, cx| {
                     pane.set_workbench_client(ready_client, cx);
                 });
+                self.sync_thread_work_items_writable(cx);
                 self.sync_swarm_submit_guard();
                 cx.notify();
             }
@@ -9295,6 +9325,7 @@ impl DeskApp {
                     pane.connected = is_connected;
                     cx.notify();
                 });
+                self.sync_thread_work_items_writable(cx);
                 self.sync_pre_send_readiness_slot(cx);
                 self.sync_swarm_submit_guard();
                 cx.notify();
@@ -9373,6 +9404,7 @@ impl DeskApp {
                     pane.connected = is_connected;
                     cx.notify();
                 });
+                self.sync_thread_work_items_writable(cx);
                 self.sync_pre_send_readiness_slot(cx);
                 self.sync_swarm_submit_guard();
                 cx.notify();
@@ -11087,6 +11119,8 @@ impl DeskApp {
                                 pane.set_item_thread_ids(payload.item_thread_ids);
                                 pane.set_items(session_id.clone(), payload.items);
                                 pane.sync_last_user_prompt(payload.last_user_prompt);
+                                pane.work_items_connection_writable =
+                                    self.surface_state.can_mutate();
                                 pane.apply_ordered_work_items(
                                     session_id.clone(),
                                     Some(payload.seq),
@@ -11148,34 +11182,51 @@ impl DeskApp {
             BackendMsg::WorkItemsUpdated {
                 session_id,
                 request_seq,
+                kind,
+                target_item_id,
                 result,
             } => {
                 if self.active_session_id.as_deref() != Some(session_id.as_str()) {
                     return;
                 }
-                match result {
-                    Ok((work_items, seq)) => {
-                        self.thread_pane.update(cx, |pane, cx| {
-                            if pane.apply_ordered_work_items(
-                                session_id,
-                                seq,
-                                Some(request_seq),
-                                work_items,
-                            ) {
-                                pane.error_message = None;
-                                cx.notify();
-                            }
-                        });
-                    }
-                    Err(err) => {
-                        self.thread_pane.update(cx, |pane, cx| {
-                            if pane.accepts_work_items_error(&session_id, request_seq) {
-                                pane.error_message = Some(err);
-                                cx.notify();
-                            }
-                        });
-                    }
+                let ok_mutation = result.is_ok()
+                    && matches!(
+                        kind,
+                        thread_pane::WorkItemsUpdateKind::Create
+                            | thread_pane::WorkItemsUpdateKind::Transition
+                    );
+                let (needs_conflict_refresh, should_refresh_history) =
+                    self.thread_pane.update(cx, |pane, cx| {
+                        let needs_refresh = pane.handle_work_items_update_result(
+                            session_id.clone(),
+                            request_seq,
+                            kind,
+                            target_item_id.as_deref(),
+                            result,
+                        );
+                        cx.notify();
+                        (needs_refresh, ok_mutation && pane.work_items_history_open)
+                    });
+                if needs_conflict_refresh {
+                    self.backend
+                        .load_session_work_items_after_conflict(session_id);
+                } else if should_refresh_history {
+                    self.backend.load_session_work_item_history(session_id);
                 }
+            }
+            BackendMsg::WorkItemHistoryLoaded {
+                session_id,
+                request_seq,
+                result,
+            } => {
+                if self.active_session_id.as_deref() != Some(session_id.as_str()) {
+                    return;
+                }
+                self.thread_pane.update(cx, |pane, cx| {
+                    if pane.apply_work_item_history_result(session_id, request_seq, result) {
+                        cx.notify();
+                    }
+                });
             }
             BackendMsg::ChatSendFinished { request, result } => {
                 let blocked_by_pre_send = self
@@ -17546,6 +17597,16 @@ impl DeskApp {
         });
     }
 
+    fn sync_thread_work_items_writable(&self, cx: &mut Context<Self>) {
+        let writable = self.surface_state.can_mutate();
+        self.thread_pane.update(cx, |pane, cx| {
+            if pane.work_items_connection_writable != writable {
+                pane.work_items_connection_writable = writable;
+                cx.notify();
+            }
+        });
+    }
+
     fn sync_safety_gates(&self, cx: &mut Context<Self>) {
         let host_mode = self.surface_state.host_mode.mode;
         let estop = self.bots_estop;
@@ -17570,6 +17631,7 @@ impl DeskApp {
                 cx.notify();
             }
         });
+        self.sync_thread_work_items_writable(cx);
         self.sync_new_session_modal_runtime(cx);
         self.sync_pre_send_readiness_slot(cx);
         self.sync_swarm_submit_guard();

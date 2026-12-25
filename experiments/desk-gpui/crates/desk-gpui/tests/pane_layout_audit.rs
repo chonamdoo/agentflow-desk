@@ -1916,6 +1916,7 @@ fn sample_audit_work_items() -> Vec<SessionWorkItem> {
             verbatim_constraint: constraint.map(ToString::to_string),
             status: status.to_string(),
             evidence_ref: (status == "verified_done").then(|| "test:passed".to_string()),
+            revision: 1,
             created_at: "2026-12-04T00:00:00Z".to_string(),
             updated_at: "2026-12-04T00:00:00Z".to_string(),
         };
@@ -1977,6 +1978,7 @@ fn sample_bulk_audit_work_items(count: usize) -> Vec<SessionWorkItem> {
                 )),
                 status: status.to_string(),
                 evidence_ref: (status == "verified_done").then(|| "audit:verified".to_string()),
+                revision: 1,
                 created_at: "2026-12-04T00:00:00Z".to_string(),
                 updated_at: "2026-12-04T00:00:00Z".to_string(),
             }
@@ -2181,15 +2183,25 @@ fn measure_thread_work_items_bar(
             required_tags.push(format!("work-items-header-left[{header_left_next_idx}]"));
         }
         if open_count > 0 && !archived {
-            required_tags.push("work-items-header-actions[1]".to_string());
-        } else if archived
-            && probed
+            for action_idx in 1..=4 {
+                required_tags.push(format!("work-items-header-actions[{action_idx}]"));
+            }
+        } else if !archived {
+            for action_idx in 1..=3 {
+                required_tags.push(format!("work-items-header-actions[{action_idx}]"));
+            }
+        } else {
+            for action_idx in 1..=2 {
+                required_tags.push(format!("work-items-header-actions[{action_idx}]"));
+            }
+            if probed
                 .iter()
-                .any(|(t, _)| t == "work-items-header-actions[1]")
-        {
-            failures.push(format!(
-                "{scope}: archived session rendered mutation CTA in work-items-header-actions[1]"
-            ));
+                .any(|(t, _)| t == "work-items-header-actions[3]")
+            {
+                failures.push(format!(
+                    "{scope}: archived session rendered mutation CTA in work-items-header-actions[3]"
+                ));
+            }
         }
         let mut chip_exact: Vec<String> = Vec::new();
         if expanded {
@@ -2205,14 +2217,16 @@ fn measure_thread_work_items_bar(
                 required_tags.push(format!("work-items-row-left-{idx}[0]"));
                 required_tags.push(format!("work-items-row-left-{idx}[1]"));
                 chip_exact.push(format!("work-items-row-left-{idx}[0]"));
-                if item.is_open() && !archived {
+                if !archived {
                     required_tags.push(format!("work-items-row-{idx}[1]"));
                     required_tags.push(format!("work-items-row-actions-{idx}[0]"));
-                    required_tags.push(format!("work-items-row-actions-{idx}[1]"));
-                } else if archived
-                    && probed
-                        .iter()
-                        .any(|(t, _)| t == &format!("work-items-row-actions-{idx}[0]"))
+                    if item.is_open() {
+                        required_tags.push(format!("work-items-row-actions-{idx}[1]"));
+                        required_tags.push(format!("work-items-row-actions-{idx}[2]"));
+                    }
+                } else if probed
+                    .iter()
+                    .any(|(t, _)| t == &format!("work-items-row-actions-{idx}[0]"))
                 {
                     failures.push(format!(
                         "{scope}: archived session rendered row mutation buttons for row {idx}"
@@ -6935,6 +6949,7 @@ fn measure_w7c_thread_memory_soak(window: &mut Window, cx: &mut App, failures: &
                     verbatim_constraint: None,
                     status: "in_progress".to_string(),
                     evidence_ref: None,
+                    revision: 1,
                     created_at: "2026-12-08T00:00:00Z".to_string(),
                     updated_at: "2026-12-08T00:00:00Z".to_string(),
                 }],

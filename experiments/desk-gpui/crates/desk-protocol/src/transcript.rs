@@ -435,6 +435,10 @@ pub struct ItemRecord {
     pub updated_at: String,
 }
 
+fn default_work_item_revision() -> i64 {
+    1
+}
+
 /// Persistent work-item ledger entry attached to a session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -450,10 +454,45 @@ pub struct SessionWorkItem {
     pub status: String,
     #[serde(default)]
     pub evidence_ref: Option<String>,
+    #[serde(default = "default_work_item_revision")]
+    pub revision: i64,
     #[serde(default)]
     pub created_at: String,
     #[serde(default)]
     pub updated_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionWorkItemHistoryEntry {
+    pub id: i64,
+    pub session_id: String,
+    pub work_item_id: String,
+    pub revision: i64,
+    pub action: String,
+    pub actor: String,
+    #[serde(default)]
+    pub from_status: Option<String>,
+    pub to_status: String,
+    pub title: String,
+    #[serde(default)]
+    pub assignee: Option<String>,
+    #[serde(default)]
+    pub depends_on: Vec<String>,
+    #[serde(default)]
+    pub verbatim_constraint: Option<String>,
+    #[serde(default)]
+    pub evidence_ref: Option<String>,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+    #[serde(default)]
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionWorkItemHistoryResponse {
+    pub history: Vec<SessionWorkItemHistoryEntry>,
 }
 
 impl SessionWorkItem {

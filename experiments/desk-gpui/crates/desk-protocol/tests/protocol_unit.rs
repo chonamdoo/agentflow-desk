@@ -1497,6 +1497,120 @@ mod wave2_2368_protocol {
     }
 
     #[tokio::test]
+    async fn session_work_items_mutations_send_expected_revision_and_idempotency_key_and_read_history()
+     {
+        let (base, recorded, handle) = spawn_mock_server(vec![
+            (
+                201,
+                json!({
+                    "seq": 8,
+                    "workItems": [
+                        {
+                            "id": "wi-2",
+                            "sessionId": "s-1",
+                            "originTurnSeq": 2,
+                            "title": "새 할 일",
+                            "verbatimConstraint": "실패하면 글 유지",
+                            "status": "open",
+                            "revision": 1
+                        }
+                    ]
+                }),
+            ),
+            (
+                200,
+                json!({
+                    "seq": 9,
+                    "workItems": [
+                        {
+                            "id": "wi-2",
+                            "sessionId": "s-1",
+                            "originTurnSeq": 2,
+                            "title": "새 할 일",
+                            "verbatimConstraint": "실패하면 글 유지",
+                            "status": "in_progress",
+                            "revision": 4
+                        }
+                    ]
+                }),
+            ),
+            (
+                200,
+                json!({
+                    "sessionId": "s-1",
+                    "history": [
+                        {
+                            "id": 10,
+                            "sessionId": "s-1",
+                            "workItemId": "wi-2",
+                            "revision": 4,
+                            "action": "transitioned",
+                            "actor": "user_host",
+                            "fromStatus": "open",
+                            "toStatus": "in_progress",
+                            "title": "새 할 일",
+                            "createdAt": "2026-12-25T05:00:00Z"
+                        }
+                    ]
+                }),
+            ),
+        ])
+        .await;
+        let client = make_client(base);
+        let created = client
+            .create_session_work_item(
+                "s-1",
+                "새 할 일",
+                Some("실패하면 글 유지"),
+                Some("wi-key-1"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(created.seq, Some(8));
+        assert_eq!(created.work_items[0].revision, 1);
+
+        let updated = client
+            .transition_session_work_item("s-1", "wi-2", "in_progress", None, Some(3))
+            .await
+            .unwrap();
+        assert_eq!(updated.seq, Some(9));
+        assert_eq!(updated.work_items[0].revision, 4);
+
+        let history = client.get_session_work_item_history("s-1").await.unwrap();
+        assert_eq!(history.history.len(), 1);
+        assert_eq!(history.history[0].revision, 4);
+        assert_eq!(history.history[0].action, "transitioned");
+        handle.await.unwrap();
+
+        let reqs = recorded.lock().unwrap();
+        assert!(
+            reqs[0]
+                .request_line
+                .starts_with("POST /api/sessions/s-1/work-items ")
+        );
+        let create_body: Value = serde_json::from_str(&reqs[0].body).unwrap();
+        assert_eq!(create_body["title"], "새 할 일");
+        assert_eq!(create_body["verbatimConstraint"], "실패하면 글 유지");
+        assert_eq!(create_body["idempotencyKey"], "wi-key-1");
+
+        assert!(
+            reqs[1]
+                .request_line
+                .starts_with("PATCH /api/sessions/s-1/work-items/wi-2 ")
+        );
+        let patch_body: Value = serde_json::from_str(&reqs[1].body).unwrap();
+        assert_eq!(patch_body["status"], "in_progress");
+        assert_eq!(patch_body["expectedRevision"], 3);
+        assert!(patch_body.get("evidenceRef").is_none());
+
+        assert!(
+            reqs[2]
+                .request_line
+                .starts_with("GET /api/sessions/s-1/work-items/history ")
+        );
+    }
+
+    #[tokio::test]
     async fn routine_preview_never_invokes_live_run_and_decodes_warnings() {
         let (base, recorded, handle) = spawn_mock_server(vec![(
             200,
