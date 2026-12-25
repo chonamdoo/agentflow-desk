@@ -772,6 +772,9 @@ export const enPages = {
   "project.holdStopped": "Stop requested and automation locked.",
   "project.holdFailed": "Could not change the automation lock.",
   "project.mergeUnconfirmed": "Could not confirm whether it was merged",
+  "project.gcCacheNote": "The build cache is removed too.",
+  "project.gcUnsupported":
+    "This AgentFlow cannot clean up the worktree of one run, so nothing was removed. Update AgentFlow and the project kit to a version that supports afdesk/11, then try again.",
   "project.newSession": "New task",
   "project.settingsBtn": "Settings",
   "project.schedules": "Schedules",
