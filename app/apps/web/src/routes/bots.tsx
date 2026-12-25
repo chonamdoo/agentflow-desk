@@ -574,7 +574,7 @@ function ScopedBotsPage({
   const scopedDispatchError = activeErrorScope
     ? (dispatchErrorByScope[activeErrorScope] ?? null)
     : null;
-  const displayedDispatchError = scopedDispatchError ?? activeBotSendError ?? globalDispatchError;
+  const displayedDispatchError = scopedDispatchError ?? globalDispatchError ?? activeBotSendError;
   const libraryEntries = effectiveSelectedBotId
     ? (scopedLibraryByBotId[effectiveSelectedBotId] ?? [])
     : unscopedLibrary;
@@ -1739,6 +1739,7 @@ function ScopedBotsPage({
       if ((!trimmed && !upload?.attachments.length) || runBusyByBotIdRef.current[botId])
         return false;
       setBotRunBusy(botId, true);
+      setDispatchError(null);
       setDispatchError(null, botErrorScope(botId));
       const authEpoch = getComposerDraftAuthEpoch();
       const clientMessageId =
