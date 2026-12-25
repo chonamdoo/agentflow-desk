@@ -14,7 +14,11 @@ use crate::project_home_starters::{
 };
 use crate::theme::{ThemePalette, space};
 
-const SOURCES: &[&str] = &["project_home_starters.rs", "project_home_confirm.rs"];
+const SOURCES: &[&str] = &[
+    "project_home_starters.rs",
+    "project_home_confirm.rs",
+    "previous_problem.rs",
+];
 const LONG_PROJECT: &str = "결제 서비스 정산 파이프라인 재구성 및 월말 마감 자동화 검증 프로젝트";
 const LONG_DRAFT: &str = "지난주 배포 이후 월말 정산 배치가 두 번 연속 지연됐어요. 재시도 정책과 알림 기준을 함께 정리해서 이번 주 안에 PR로 올려 주세요.";
 
@@ -34,6 +38,7 @@ fn callbacks() -> StarterSurfaceCallbacks {
     StarterSurfaceCallbacks {
         on_select_starter: Arc::new(|_, _, _| {}),
         on_resume_session: Some(Arc::new(|_, _, _| {})),
+        on_hide_problem: Some(Arc::new(|_, _, _| {})),
         on_undo_starter: None,
     }
 }

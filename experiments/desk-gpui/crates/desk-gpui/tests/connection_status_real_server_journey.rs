@@ -274,7 +274,7 @@ async fn back_online(screen: &mut Screen<'_>, journey: &Journey) -> Result<(), S
     )
 }
 
-async fn plain_words(screen: &mut Screen<'_>, project_id: &str) -> Result<(), String> {
+async fn plain_words(screen: &mut Screen<'_>) -> Result<(), String> {
     screen
         .wait_for("the conversation", |app, cx| {
             !app.task_pane.read(cx).sessions.is_empty()
@@ -285,7 +285,7 @@ async fn plain_words(screen: &mut Screen<'_>, project_id: &str) -> Result<(), St
         ("waiting", "확인 필요"),
         ("a-new-status", "대기"),
     ] {
-        let cards = screen
+        let recent = screen
             .app
             .update(screen.cx, |app, cx| {
                 app.orchestrator_session_id = None;
@@ -294,20 +294,14 @@ async fn plain_words(screen: &mut Screen<'_>, project_id: &str) -> Result<(), St
                         session.status = status.to_string();
                     }
                 });
-                [
-                    app.home_resume_session_hint(cx),
-                    app.project_problem_session_hint(project_id, cx),
-                ]
+                app.home_resume_session_hint(cx).map(|card| card.subtitle)
             })
             .map_err(|err| err.to_string())?;
-        let [recent, problem] = cards.map(|card| card.map(|card| card.subtitle));
         same(
             "the recent conversation",
             recent,
             Some(format!("봄밤 · {word}")),
         )?;
-        let expected = (status != "a-new-status").then(|| format!("문제 상태 · {word}"));
-        same("the earlier problem", problem, expected)?;
     }
     Ok(())
 }
@@ -320,11 +314,7 @@ fn connected() -> Shown {
     }
 }
 
-async fn run_journey(
-    screen: &mut Screen<'_>,
-    journey: &Journey,
-    project_id: &str,
-) -> Result<(), String> {
+async fn run_journey(screen: &mut Screen<'_>, journey: &Journey) -> Result<(), String> {
     screen
         .wait_for("the first connection", |app, _| {
             !app.reconnecting() && !app.projects.is_empty()
@@ -347,7 +337,7 @@ async fn run_journey(
         ),
         (
             "plain words for a conversation status",
-            plain_words(screen, project_id).await,
+            plain_words(screen).await,
         ),
     ];
     let mut lost = 0;
@@ -455,7 +445,7 @@ pub fn run() {
                     window: handle.into(),
                     app: &app,
                 };
-                let outcome = run_journey(&mut screen, &journey_in_app, &project_id).await;
+                let outcome = run_journey(&mut screen, &journey_in_app).await;
                 journey_in_app.cleanup();
                 if let Err(err) = outcome {
                     eprintln!("connection_status_real_server_journey failed: {err}");

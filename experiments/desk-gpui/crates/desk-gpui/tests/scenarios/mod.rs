@@ -74,6 +74,9 @@ pub mod personal_assist_capability_discard_real_server_journey;
 #[cfg(unix)]
 #[path = "../pm_batch_swarm_real_server_journey.rs"]
 pub mod pm_batch_swarm_real_server_journey;
+#[cfg(unix)]
+#[path = "../previous_problem_real_server_journey.rs"]
+pub mod previous_problem_real_server_journey;
 #[path = "../project_header_layout.rs"]
 pub mod project_header_layout;
 #[cfg(unix)]

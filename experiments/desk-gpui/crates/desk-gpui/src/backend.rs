@@ -390,6 +390,10 @@ pub enum BackendMsg {
     SelectHomeProjectTarget(Option<crate::ui_components::home_project_request::HomeProjectTarget>),
     ConfirmHomeProjectCandidate(String),
     DismissHomeProjectRequest,
+    LastTurnRead {
+        read: crate::previous_problem::LastTurnRead,
+        answer: crate::previous_problem::LastTurn,
+    },
     SwarmBatchesLoaded {
         project_id: String,
         generation: u64,
@@ -3965,6 +3969,25 @@ impl BackendController {
                     result,
                 })
                 .await;
+        });
+    }
+
+    pub(crate) fn read_last_turn(&self, read: crate::previous_problem::LastTurnRead) {
+        let client = self.client_slot.lock().expect("client slot").clone();
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let snapshot = match client {
+                Some(client) => client
+                    .get_session_snapshot(read.session_id(), Some(1))
+                    .await
+                    .ok(),
+                None => None,
+            };
+            let answer = snapshot.as_ref().map_or(
+                crate::previous_problem::LastTurn::Unreadable,
+                crate::previous_problem::last_turn,
+            );
+            let _ = tx.send(BackendMsg::LastTurnRead { read, answer }).await;
         });
     }
 
