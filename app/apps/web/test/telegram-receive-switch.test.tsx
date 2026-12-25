@@ -208,8 +208,30 @@ describe("Telegram receive switch", () => {
   it("tells apart two connections with the same name by their id", async () => {
     serve([connector("tg-a", { label: "telegram" }), connector("tg-b", { label: "telegram" })]);
     renderPage();
-    expect((await row("tg-a")).getByText("tg-a")).toBeTruthy();
-    expect((await row("tg-b")).getByText("tg-b")).toBeTruthy();
+    const first = await row("tg-a");
+    const second = await row("tg-b");
+    expect(first.getByText("tg-a")).toBeTruthy();
+    expect(second.getByText("tg-b")).toBeTruthy();
+    expect(first.getByRole("switch", { name: "telegram (tg-a): Receive messages" })).toBeTruthy();
+    expect(second.getByRole("switch", { name: "telegram (tg-b): Receive messages" })).toBeTruthy();
+  });
+
+  it("tells apart two connections with the same name and account by their id", async () => {
+    serve([
+      connector("tg-a", { label: "telegram", accountLabel: "@team_bot" }),
+      connector("tg-b", { label: "telegram", accountLabel: "@team_bot" }),
+    ]);
+    renderPage();
+    const first = await row("tg-a");
+    const second = await row("tg-b");
+    expect(first.getByText("@team_bot · tg-a")).toBeTruthy();
+    expect(second.getByText("@team_bot · tg-b")).toBeTruthy();
+    expect(
+      first.getByRole("switch", { name: "telegram (@team_bot · tg-a): Receive messages" }),
+    ).toBeTruthy();
+    expect(
+      second.getByRole("switch", { name: "telegram (@team_bot · tg-b): Receive messages" }),
+    ).toBeTruthy();
   });
 
   it("shows no switch when the server sends null or nothing", async () => {

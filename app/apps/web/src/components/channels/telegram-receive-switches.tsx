@@ -63,8 +63,20 @@ export function TelegramReceiveSwitches({
     <section className="flex flex-col gap-3" data-testid="telegram-receive-section">
       {rows.map((connector) => {
         const name = rows.length > 1 ? connector.label : channel;
+        const account = connector.accountLabel || null;
         const shared = rows.filter((other) => other.label === connector.label).length > 1;
-        const detail = connector.accountLabel || (shared ? connector.id : null);
+        const sharedAccount =
+          account !== null &&
+          rows.some(
+            (other) =>
+              other.id !== connector.id &&
+              other.label === connector.label &&
+              other.accountLabel === account,
+          );
+        const detail = sharedAccount
+          ? `${account} · ${connector.id}`
+          : account || (shared ? connector.id : null);
+        const switchName = rows.length > 1 && detail ? `${name} (${detail})` : name;
         const badge = receiveBadge(connector);
         return (
           <div
@@ -96,7 +108,7 @@ export function TelegramReceiveSwitches({
                 help={connector.autoReceive ? undefined : t("channels.receive.offHelp")}
               >
                 <Switch
-                  aria-label={`${name}: ${t("channels.receive.label")}`}
+                  aria-label={`${switchName}: ${t("channels.receive.label")}`}
                   data-testid={`telegram-receive-switch-${connector.id}`}
                   checked={connector.autoReceive}
                   disabled={busyId !== null}
