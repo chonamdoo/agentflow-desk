@@ -25,7 +25,7 @@ function usePercentDraft(value: number, min: number, max: number) {
 }
 
 export function CompactionSettings() {
-  const { settings, update } = useSettings();
+  const { settings, update, isPending } = useSettings();
   const { t } = useI18n();
   const { autoCompactThresholdPercent, idleCompactEnabled, idleCompactMinUsedPercent } =
     settings.compaction;
@@ -53,14 +53,15 @@ export function CompactionSettings() {
               data-testid="global-compaction-input"
               value={threshold.draft}
               onChange={(e) => threshold.setDraft(e.target.value)}
-              className="h-8 w-16 px-(--s2u) py-0 text-xs tabular-nums md:text-xs"
+              className="h-8 w-16 px-(--s2u) py-0 text-xs tabular-nums md:text-xs pointer-coarse:min-h-[var(--sz-control-lg)]"
             />
             <Button
               type="button"
               size="sm"
               variant="outline"
               data-testid="global-compaction-apply"
-              disabled={threshold.parsed === null}
+              disabled={threshold.parsed === null || isPending}
+              className="pointer-coarse:min-h-[var(--sz-control-lg)]"
               onClick={() => {
                 if (threshold.parsed !== null)
                   update({ compaction: { autoCompactThresholdPercent: threshold.parsed } });
@@ -73,7 +74,8 @@ export function CompactionSettings() {
               size="sm"
               variant="ghost"
               data-testid="global-compaction-clear"
-              disabled={autoCompactThresholdPercent === null}
+              disabled={autoCompactThresholdPercent === null || isPending}
+              className="pointer-coarse:min-h-[var(--sz-control-lg)]"
               onClick={() => update({ compaction: { autoCompactThresholdPercent: null } })}
             >
               {t("settings.compaction.reset")}
@@ -91,6 +93,7 @@ export function CompactionSettings() {
               aria-label={t("settings.compaction.idle")}
               data-testid="idle-compaction-switch"
               checked={idleCompactEnabled}
+              disabled={isPending}
               onCheckedChange={(on) => update({ compaction: { idleCompactEnabled: on } })}
             />
           </SettingRow>
@@ -112,14 +115,15 @@ export function CompactionSettings() {
               data-testid="idle-compaction-min-input"
               value={idleMin.draft}
               onChange={(e) => idleMin.setDraft(e.target.value)}
-              className="h-8 w-16 px-(--s2u) py-0 text-xs tabular-nums md:text-xs"
+              className="h-8 w-16 px-(--s2u) py-0 text-xs tabular-nums md:text-xs pointer-coarse:min-h-[var(--sz-control-lg)]"
             />
             <Button
               type="button"
               size="sm"
               variant="outline"
               data-testid="idle-compaction-min-apply"
-              disabled={idleMin.parsed === null}
+              disabled={idleMin.parsed === null || isPending}
+              className="pointer-coarse:min-h-[var(--sz-control-lg)]"
               onClick={() => {
                 if (idleMin.parsed !== null)
                   update({ compaction: { idleCompactMinUsedPercent: idleMin.parsed } });

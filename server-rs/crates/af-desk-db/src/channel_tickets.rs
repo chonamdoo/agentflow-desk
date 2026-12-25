@@ -127,6 +127,27 @@ pub(crate) fn record_signed_webhook_delivery_on_tx(
     record_signed_webhook_delivery_for_scope_on_tx(tx, input, input.connector_id, now_ms)
 }
 
+fn webhook_dedup_check_keys(
+    input: &RecordSignedWebhookDeliveryInput<'_>,
+    dedup_scope: &str,
+) -> Vec<String> {
+    let provider = input.provider;
+    let key = |kind: &str, digest: &str| {
+        format!("{WEBHOOK_DEDUP_PREFIX}{provider}:{dedup_scope}:{kind}:{digest}")
+    };
+    let mut keys = vec![key("env", input.envelope_digest)];
+    if let Some(id) = input.explicit_delivery_id {
+        keys.push(key("id", &sha256_lower_hex(id.as_bytes())));
+        keys.push(key("nohdr", input.body_digest));
+    } else {
+        keys.push(key("body", input.body_digest));
+        if let Some(id) = input.body_event_id {
+            keys.push(key("bodyid", &sha256_lower_hex(id.as_bytes())));
+        }
+    }
+    keys
+}
+
 pub(crate) fn record_signed_webhook_delivery_for_scope_on_tx(
     tx: &rusqlite::Connection,
     input: RecordSignedWebhookDeliveryInput<'_>,
@@ -156,17 +177,7 @@ pub(crate) fn record_signed_webhook_delivery_for_scope_on_tx(
         format!("{WEBHOOK_DEDUP_PREFIX}{provider}:{dedup_scope}:bodyid:{digest}")
     });
 
-    let mut check_keys = Vec::with_capacity(4);
-    check_keys.push(env_key.clone());
-    if let Some(ref k) = id_key {
-        check_keys.push(k.clone());
-        check_keys.push(nohdr_body_key.clone());
-    } else {
-        check_keys.push(body_key.clone());
-        if let Some(ref k) = body_id_key {
-            check_keys.push(k.clone());
-        }
-    }
+    let check_keys = webhook_dedup_check_keys(&input, dedup_scope);
 
     let mut primary_keys = Vec::with_capacity(2);
     primary_keys.push(env_key);
@@ -1060,6 +1071,28 @@ impl DeskDb {
         })
     }
 
+    pub fn signed_webhook_delivery_seen(
+        &self,
+        input: RecordSignedWebhookDeliveryInput<'_>,
+        dedup_scope: &str,
+        now_ms: i64,
+    ) -> Result<bool, DbError> {
+        self.with_conn(|conn| {
+            for key in webhook_dedup_check_keys(&input, dedup_scope) {
+                let seen: bool = conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM desk_flags \
+                     WHERE key = ?1 AND CAST(value AS INTEGER) > ?2)",
+                    params![key, now_ms],
+                    |r| r.get(0),
+                )?;
+                if seen {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        })
+    }
+
     pub fn record_signed_webhook_delivery(
         &self,
         input: RecordSignedWebhookDeliveryInput<'_>,
@@ -1213,6 +1246,7 @@ impl DeskDb {
                 if !matches!(checked_mode, "send_with_approval" | "owner_chat") {
                     void_pending_outbound_sends_for_bot_connector_on_tx(tx, &canonical, connector_id)?;
                 }
+                crate::telegram_receive::note_bot_bound_on_tx(tx, connector_id, now)?;
                 let base = json!({
                     "botId": canonical,
                     "connectorId": connector_id,
