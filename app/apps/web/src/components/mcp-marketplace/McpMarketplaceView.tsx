@@ -4,7 +4,15 @@ import type {
   McpMarketplaceInstallView,
 } from "@codeden/contracts";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { PlugZap, RefreshCw, Search, Settings2, ShieldCheck, Trash2 } from "lucide-react";
+import {
+  CloudDownload,
+  PlugZap,
+  RefreshCw,
+  Search,
+  Settings2,
+  ShieldCheck,
+  Trash2,
+} from "lucide-react";
 import { useMemo, useRef, useState } from "react";
 import { getCatalogCopy } from "@/components/channels/catalog-i18n";
 import {
@@ -21,6 +29,7 @@ import { useClient } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
 import { useProviderChoices } from "@/lib/provider-choices";
 import { type BotOptionItem, McpInstallDrawer } from "./McpInstallDrawer";
+import { McpRemoteCatalogDialog } from "./McpRemoteCatalogDialog";
 import {
   evaluateMcpInstallState,
   MCP_PROVIDER_LABELS,
@@ -153,6 +162,7 @@ export function McpMarketplaceView({
   const [category, setCategory] = useState<MarketplaceFilterCategory>("all");
   const [search, setSearch] = useState("");
   const [toolSearch, setToolSearch] = useState("");
+  const [remoteOpen, setRemoteOpen] = useState(false);
   const [selectedEntry, setSelectedEntry] = useState<McpCatalogEntry | null>(null);
   const [selectedExisting, setSelectedExisting] = useState<McpMarketplaceInstallView | null>(null);
   const [wizardKind, setWizardKind] = useState<ExternalConnectorKind | null>(null);
@@ -328,7 +338,8 @@ export function McpMarketplaceView({
     return map;
   }, [connectors]);
 
-  const copy = getCatalogCopy(useI18n().lang);
+  const { lang, t } = useI18n();
+  const copy = getCatalogCopy(lang);
   const query = search.trim().normalize().toLowerCase();
   const showChannelManagement =
     Boolean(onManageChannels) &&
@@ -378,19 +389,45 @@ export function McpMarketplaceView({
             LinkedIn)을 안전하게 연결합니다.
           </p>
         </div>
-        <Button
-          type="button"
-          size="sm"
-          variant="outline"
-          disabled={
-            catalogQuery.isFetching || installsQuery.isFetching || connectorsQuery.isFetching
-          }
-          onClick={() => void refreshAll()}
-        >
-          <RefreshCw className="mr-1.5 size-3.5" />
-          새로고침
-        </Button>
+        <div className="flex flex-wrap items-center gap-[var(--s2u)]">
+          <Button type="button" size="sm" variant="outline" onClick={() => setRemoteOpen(true)}>
+            <CloudDownload className="mr-1.5 size-3.5" />
+            {t("mcp.remote.open")}
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            disabled={
+              catalogQuery.isFetching || installsQuery.isFetching || connectorsQuery.isFetching
+            }
+            onClick={() => void refreshAll()}
+          >
+            <RefreshCw className="mr-1.5 size-3.5" />
+            새로고침
+          </Button>
+        </div>
+        {catalogQuery.data?.source === "remote_cached" && catalogQuery.data.remoteUpdatedAt ? (
+          <p className="basis-full t-2xs text-fg3" data-testid="mcp-remote-catalog-active">
+            {t("mcp.remote.active", {
+              time: new Date(catalogQuery.data.remoteUpdatedAt).toLocaleString(lang),
+            })}
+          </p>
+        ) : null}
+        {catalogQuery.data?.hiddenEntries ? (
+          <p className="basis-full t-2xs text-needs" data-testid="mcp-catalog-hidden">
+            {t("mcp.remote.hidden", { count: catalogQuery.data.hiddenEntries })}
+          </p>
+        ) : null}
       </div>
+      <McpRemoteCatalogDialog
+        open={remoteOpen}
+        onOpenChange={setRemoteOpen}
+        onRefreshed={(result) => {
+          setActionError(null);
+          setStatusMessage(t("mcp.remote.loaded", { count: result.count }));
+        }}
+      />
 
       {actionError || catalogQuery.error || installsQuery.error ? (
         <div

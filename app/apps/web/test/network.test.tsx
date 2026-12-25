@@ -464,8 +464,8 @@ describe("QR codes", () => {
 
 describe("remote auth api", () => {
   it("offers no password sign-in", () => {
-    expect(Object.keys(httpAuthApi("http://127.0.0.1:4317")).sort()).toEqual(["signOut", "status"]);
-    expect(Object.keys(mockAuthApi()).sort()).toEqual(["signOut", "status"]);
+    expect(Object.keys(httpAuthApi("http://127.0.0.1:4317")).sort()).toEqual(["status"]);
+    expect(Object.keys(mockAuthApi()).sort()).toEqual(["status"]);
   });
 
   it("validates strict revoke responses without accepting NetworkStatus union", async () => {

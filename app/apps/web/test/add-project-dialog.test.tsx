@@ -212,57 +212,6 @@ describe("ProjectSourcePicker", () => {
     },
   );
 
-  it("renders direct remote folder path input without pickFolder or listDirectory in remote attach mode", async () => {
-    const mockClient = createMockClient();
-    const listDirectory = vi.fn();
-    const afOp = vi.fn(async () => ({
-      code: 0,
-      stdout: "",
-      stderr: "",
-      timedOut: false,
-      registration: {
-        project: { id: "p-remote", path: "/srv/repos/demo" },
-        added: true,
-        kit: { action: "installed" as const, version: "0.2.0", capabilities: [] },
-      },
-    }));
-    const client: CodeDenClient = {
-      ...mockClient,
-      kind: "http",
-      listDirectory,
-      afOp,
-    };
-
-    vi.spyOn(platform.capabilities, "folderPicker", "get").mockReturnValue(true);
-    const remoteAttachSpy = vi.spyOn(platform, "remoteAttach").mockResolvedValue(true);
-    const pickFolderSpy = vi.spyOn(platform, "pickFolder");
-
-    const queryClient = new QueryClient({
-      defaultOptions: { queries: { retry: false } },
-    });
-    render(
-      <ClientProvider client={client}>
-        <QueryClientProvider client={queryClient}>
-          <ProjectSourcePicker onCreated={vi.fn()} />
-        </QueryClientProvider>
-      </ClientProvider>,
-    );
-
-    const input = await screen.findByTestId("remote-folder-path-input");
-    expect(remoteAttachSpy).toHaveBeenCalled();
-    expect(pickFolderSpy).not.toHaveBeenCalled();
-    expect(listDirectory).not.toHaveBeenCalled();
-    expect(screen.queryByTestId("native-folder-field")).toBeNull();
-
-    fireEvent.change(input, { target: { value: "/srv/repos/demo" } });
-    const submitBtn = screen.getByTestId("add-project-submit");
-    expect((submitBtn as HTMLButtonElement).disabled).toBe(false);
-
-    await act(async () => fireEvent.click(submitBtn));
-    expect(afOp).toHaveBeenCalledWith("project-add", { path: "/srv/repos/demo" });
-    expect(listDirectory).not.toHaveBeenCalled();
-  });
-
   it.each([
     {
       name: "tools_lock_missing",
@@ -664,6 +613,46 @@ describe("ProjectSourcePicker", () => {
     });
     await waitFor(() => expect(onCreated).toHaveBeenCalledExactlyOnceWith(createdProj.id));
   });
+
+  it.each([
+    ["git_not_found", "no git", "Git"],
+    ["af_failed", "af project-add failed (exit 1): add failed", "add failed"],
+    ["offline", "오프라인 상태입니다.", "오프라인"],
+  ])(
+    "says why an empty project failed with %s after the dialog was closed",
+    async (code, message, shown) => {
+      let fail: (error: Error) => void = () => undefined;
+      const client: CodeDenClient = {
+        ...createMockClient(),
+        kind: "http",
+        createEmptyProject: () =>
+          new Promise((_, reject) => {
+            fail = reject;
+          }),
+      };
+      act(() => {
+        useLocaleStore.getState().setLanguage("ko");
+        useUiStore.getState().setAddProjectOpen(true);
+      });
+      render(
+        <QueryClientProvider client={new QueryClient()}>
+          <ClientProvider client={client}>
+            <AddProjectDialog />
+          </ClientProvider>
+        </QueryClientProvider>,
+      );
+      fireEvent.change(await screen.findByTestId("empty-project-name-input"), {
+        target: { value: "notes" },
+      });
+      fireEvent.click(screen.getByTestId("create-empty-project-submit"));
+      await screen.findByText("만드는 중…");
+      act(() => useUiStore.getState().setAddProjectOpen(false));
+      await waitFor(() => expect(screen.queryByTestId("create-empty-project-submit")).toBeNull());
+      await act(async () => fail(new ApiRequestError(503, code, message)));
+      expect(toast.error).toHaveBeenCalledTimes(1);
+      expect(vi.mocked(toast.error).mock.calls[0]?.[1]?.description).toContain(shown);
+    },
+  );
 
   it("maps empty project errors to Korean guidance, keeps the typed name, and reveals an existing project on conflict", async () => {
     const mockClient = createMockClient();

@@ -10,6 +10,7 @@ import {
 import type { QueryClient } from "@tanstack/react-query";
 import { isMockMode } from "@/lib/api";
 import { ApiRequestError } from "@/lib/api/http";
+import { snapshotKey } from "@/lib/queries";
 import { useConnectionStore } from "@/stores/connection";
 
 const FILE_CHANGE_TOOLS = new Set([
@@ -97,6 +98,14 @@ export async function fetchPendingToolApprovals(): Promise<SessionToolApprovalRe
   return parsed.approvals;
 }
 
+export const TOOL_APPROVAL_INBOX_PREFIX = "tool-approval:";
+
+export function extractToolApprovalId(inboxItemId: string): string | null {
+  return inboxItemId.startsWith(TOOL_APPROVAL_INBOX_PREFIX)
+    ? inboxItemId.slice(TOOL_APPROVAL_INBOX_PREFIX.length)
+    : null;
+}
+
 export function sessionToolApprovalToInboxItem(
   rec: SessionToolApprovalRecord,
   projectId: string | null = null,
@@ -107,7 +116,7 @@ export function sessionToolApprovalToInboxItem(
     (v): v is string => Boolean(v && v.trim().length > 0),
   );
   return {
-    id: `tool-approval:${rec.approvalId}`,
+    id: `${TOOL_APPROVAL_INBOX_PREFIX}${rec.approvalId}`,
     kind: "approval",
     status: rec.status === "pending" ? "open" : "resolved",
     priority: "high",
@@ -153,6 +162,34 @@ export async function decideSessionToolApproval(
     DecideSessionToolApprovalResponseSchema.parse(data),
   );
   return parsed.approval;
+}
+
+export async function submitSessionToolApprovalDecision(
+  queryClient: QueryClient,
+  rec: SessionToolApprovalRecord,
+  decision: ApprovalDecision,
+): Promise<SessionToolApprovalRecord> {
+  const mapped = decision === "deny" ? "deny" : "approve";
+  try {
+    const updated = await decideSessionToolApproval(rec.sessionId, rec.approvalId, {
+      decision: mapped,
+      actionHash: rec.actionHash,
+    });
+    queryClient.setQueryData<SessionToolApprovalRecord[]>(
+      sessionToolApprovalsKey(rec.sessionId),
+      (prev) =>
+        prev
+          ? prev.map((entry) => (entry.approvalId === updated.approvalId ? updated : entry))
+          : [updated],
+    );
+    return updated;
+  } finally {
+    void queryClient.invalidateQueries({
+      queryKey: sessionToolApprovalsKey(rec.sessionId),
+    });
+    invalidatePendingToolApprovals(queryClient);
+    void queryClient.invalidateQueries({ queryKey: snapshotKey });
+  }
 }
 
 function extractPathsFromInput(toolInput: unknown): string[] {
@@ -222,6 +259,7 @@ export function toApprovalRequestItem(rec: SessionToolApprovalRecord): ItemOf<"a
     title: `${rec.toolName} (${rec.riskLevel})`,
     reason: rec.decisionReason ?? undefined,
     command,
+    cwd: rec.executionCwd ?? undefined,
     paths: paths.length > 0 ? paths : undefined,
     toolName: rec.toolName,
     toolInput: (rec.toolInput ?? undefined) as JsonValue | undefined,
