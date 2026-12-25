@@ -305,7 +305,7 @@ export function ThreadView({
           <TranscriptSkeleton />
         </div>
       ) : (
-        <div className="flex min-h-28 flex-1 flex-col overflow-y-auto scroll-pb-10 scroll-thin">
+        <div className="flex min-h-28 flex-1 flex-col overflow-y-auto scroll-pb-[calc(var(--s7u)+var(--s2u))] scroll-thin">
           {empty}
           {!history ? (
             <div className="mx-auto w-full max-w-[808px] px-[var(--s6u)] pb-[var(--s6u)]">

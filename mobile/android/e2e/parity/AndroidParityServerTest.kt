@@ -178,6 +178,14 @@ class AndroidParityServerTest {
                 listOf(BotDashboardDecisionDraft(title = "Verify Android parity", reason = "G4", status = "open")),
             ).getOrThrow()
             assertTrue(decisions.isNotEmpty())
+            val confirmedDecisions = botRepo.updateDecisions(
+                host,
+                botId,
+                decisions.map {
+                    BotDashboardDecisionDraft(it.itemId, it.title, it.reason, "resolved", it.evidenceLinks)
+                },
+            ).getOrThrow()
+            assertEquals(listOf("resolved"), confirmedDecisions.map { it.status })
 
             val dashboard = botRepo.loadDashboard(host, botId).getOrThrow() as BotDashboardSnapshot.Active
 
@@ -311,6 +319,7 @@ class AndroidParityServerTest {
                         onClosePage = {},
                         onRevokePage = {},
                         onConfirmDashboard = {},
+                        onConfirmDecision = {},
                         onEditMemoryDraft = {},
                         onSaveMemoryDraft = {},
                         onApproveMemory = {},

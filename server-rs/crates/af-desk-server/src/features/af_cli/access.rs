@@ -1,3 +1,5 @@
+use std::path::{Component, Path, PathBuf};
+
 use bytes::Bytes;
 use http::{Method, StatusCode};
 use http_body_util::Full;
@@ -77,6 +79,23 @@ fn phone_access(actor: &str, method: &Method, route: &str) -> Option<PhoneAccess
     }
 }
 
+pub(crate) async fn refuse_phone_outside_project(
+    project: &str,
+    ctx: &Batch2Context<'_>,
+) -> Option<Response<Full<Bytes>>> {
+    if ctx.actor != SCOPE_MOBILE_STANDARD {
+        return None;
+    }
+    let scope = match ctx.as_batch1().recall_scope {
+        Ok(scope) => scope,
+        Err(err) => return Some(err.into_response(ctx.csp_host, ctx.skip_csp)),
+    };
+    require_allowed(&scope, project, ctx)
+        .await
+        .err()
+        .map(|refusal| *refusal)
+}
+
 pub(crate) async fn refuse(
     method: &Method,
     path: &str,
@@ -87,6 +106,13 @@ pub(crate) async fn refuse(
     }
     let route = path.strip_prefix("/af/").unwrap_or_default();
     check(method, route, ctx)
+        .await
+        .err()
+        .map(|refusal| *refusal)
+}
+
+pub(crate) async fn refuse_new_project(ctx: &Batch2Context<'_>) -> Option<Response<Full<Bytes>>> {
+    check_phone(PhoneAccess::AddProject, "project-add", &Value::Null, ctx)
         .await
         .err()
         .map(|refusal| *refusal)
@@ -190,7 +216,31 @@ async fn check_phone(
             ctx,
         ));
     }
+    let leaves_project = matches!(route, "start" | "pm-start")
+        && ["spec", "route"]
+            .iter()
+            .filter_map(|field| non_empty_body_str(body, &[*field]))
+            .any(|file| !stays_inside(&root, file));
+    if leaves_project {
+        return Err(project_forbidden(ctx));
+    }
     Ok(())
+}
+
+fn stays_inside(root: &Path, file: &str) -> bool {
+    let target: PathBuf = root.join(file).components().collect();
+    if let Ok(real) = target.canonicalize() {
+        return real.starts_with(root);
+    }
+    let climbs = target
+        .components()
+        .any(|part| matches!(part, Component::ParentDir));
+    !climbs
+        && target
+            .ancestors()
+            .find(|path| path.symlink_metadata().is_ok())
+            .and_then(|path| path.canonicalize().ok())
+            .is_some_and(|real| real.starts_with(root))
 }
 
 async fn require_allowed_run(
@@ -225,7 +275,7 @@ async fn require_allowed(
     }
 }
 
-fn project_forbidden(ctx: &Batch2Context<'_>) -> Refusal {
+pub(crate) fn project_forbidden(ctx: &Batch2Context<'_>) -> Refusal {
     error(
         StatusCode::FORBIDDEN,
         "project_forbidden",

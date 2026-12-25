@@ -6,12 +6,13 @@ use af_factory_core::{
     next as next_factory_item_state, shas_match,
 };
 use af_protocol::factory::{SpotCheckVerdict, pending_spot_check_sample};
-use chrono::{DateTime, SecondsFormat, Utc};
+use chrono::{DateTime, Local, SecondsFormat, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
 use crate::migrate::{DbError, DeskDb};
 use crate::models::{InboxItemRecord, ProjectRecord};
+use crate::post_merge_watch::{LimitsWriter, expose_post_merge, limits_to_store};
 use crate::read::{get_inbox_item_on_conn, get_project_on_conn};
 use crate::write::{append_event_on_conn, new_uuid, now_iso, with_write_tx};
 
@@ -231,7 +232,7 @@ fn spot_check_summary_on_conn(
         let Ok(mut item) = serde_json::from_str::<Value>(&raw) else {
             continue;
         };
-        filter_closed_unmerged_merge_checks(&mut item);
+        prepare_item_for_api(&mut item);
         let spot = &item["spotCheck"];
         let sampled =
             decidable_spot_check_sample(spot).and_then(|at| DateTime::parse_from_rfc3339(at).ok());
@@ -386,6 +387,11 @@ fn filter_closed_unmerged_merge_checks(value: &mut Value) {
     {
         checks.retain(|entry| !is_closed_unmerged_pr_entry(entry));
     }
+}
+
+fn prepare_item_for_api(item: &mut Value) {
+    filter_closed_unmerged_merge_checks(item);
+    expose_post_merge(item);
 }
 
 fn is_held_factory_item(stage: &str, item: &Value) -> bool {
@@ -566,7 +572,8 @@ pub struct FactoryItemStateRow {
 
 impl FactoryItemStateRow {
     pub fn to_api_json(&self) -> Result<Value, DbError> {
-        let item_val = factory_item_projection(&self.state)?;
+        let mut item_val = factory_item_projection(&self.state)?;
+        expose_post_merge(&mut item_val);
         Ok(json!({
             "id": self.id,
             "projectId": self.project_id,
@@ -703,10 +710,292 @@ fn append_factory_item_event_on_conn(
     Ok(next_seq)
 }
 
-fn parse_existing_loop_object(raw: Option<String>) -> Value {
+pub(crate) fn apply_item_event_on_conn(
+    tx: &Connection,
+    project_id: &str,
+    item_id: &str,
+    expected_rev: i64,
+    event: &ItemEvent,
+    at: &str,
+) -> Result<FactoryItemStateRow, DbError> {
+    let existing: Option<(String, String, i64, String)> = tx
+        .query_row(
+            "SELECT work_key, item, rev, created_at FROM factory_items \
+             WHERE id = ?1 AND project_id = ?2 LIMIT 1",
+            params![item_id, project_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?;
+    let Some((work_key, raw_item, current_rev, created_at)) = existing else {
+        return Err(DbError::NotFound {
+            code: "item_not_found",
+            message: format!("Factory item {item_id} not found"),
+        });
+    };
+    if current_rev != expected_rev {
+        return Err(DbError::Conflict {
+            code: "factory_item_rev_mismatch",
+            message: format!(
+                "Factory item {item_id} revision mismatch: expected {expected_rev}, actual {current_rev}"
+            ),
+        });
+    }
+    let mut raw: Value = serde_json::from_str(&raw_item)?;
+    let previous_sample = raw.as_object_mut().and_then(|obj| obj.remove("spotCheck"));
+    let current_state: ItemState = serde_json::from_value(raw)?;
+    let next_state =
+        next_factory_item_state(&current_state, event.clone()).map_err(|rejected| {
+            DbError::Conflict {
+                code: "invalid_factory_transition",
+                message: rejected.to_string(),
+            }
+        })?;
+    let next_stage = next_state.stage().as_str().to_string();
+    let next_rev = current_rev.saturating_add(1);
+    let mut projection = factory_item_projection(&next_state)?;
+    let sample = match event {
+        ItemEvent::MergedObserved { .. } => {
+            sample_observed_merge(tx, project_id, &current_state, at)?
+        }
+        ItemEvent::RevertedObserved { .. } => {
+            previous_sample.filter(|sample| sample["state"] != "pending")
+        }
+        _ => previous_sample,
+    };
+    if let Some(sample) = sample {
+        projection["spotCheck"] = sample;
+    }
+    let encoded = serde_json::to_string(&projection)?;
+    let updated = tx.execute(
+        "UPDATE factory_items SET stage = ?3, item = ?4, rev = ?5, updated_at = ?6 \
+         WHERE id = ?1 AND project_id = ?2 AND rev = ?7",
+        params![
+            item_id,
+            project_id,
+            next_stage,
+            encoded,
+            next_rev,
+            at,
+            expected_rev
+        ],
+    )?;
+    if updated != 1 {
+        return Err(DbError::Conflict {
+            code: "factory_item_rev_mismatch",
+            message: format!("Factory item {item_id} changed concurrently"),
+        });
+    }
+    append_factory_item_event_on_conn(tx, project_id, item_id, event, at)?;
+    append_event_on_conn(
+        tx,
+        None,
+        "factory.item.updated",
+        &json!({ "projectId": project_id, "itemId": item_id, "stage": next_stage }),
+    )?;
+    Ok(FactoryItemStateRow {
+        id: item_id.to_string(),
+        project_id: project_id.to_string(),
+        rev: next_rev,
+        work_key,
+        state: next_state,
+        created_at,
+        updated_at: at.to_string(),
+    })
+}
+
+pub(crate) fn raise_factory_inbox_notice_on_conn(
+    tx: &Connection,
+    input: &FactoryInboxNoticeInput<'_>,
+    now: &str,
+) -> Result<InboxItemRecord, DbError> {
+    type ExistingInboxTuple = (
+        String,
+        String,
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    );
+    let id = factory_inbox_row_id(input.project_id, input.item_id);
+    let resolution_json = serde_json::to_string(&json!({ "factoryInboxKind": input.core_kind }))?;
+    let pr_json = input.pr.map(serde_json::to_string).transpose()?;
+    let existing: Option<ExistingInboxTuple> = tx
+        .query_row(
+            "SELECT status, kind, priority, title, body, issue, pr, resolution \
+             FROM inbox_items WHERE id = ?1 LIMIT 1",
+            [&id],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                ))
+            },
+        )
+        .optional()?;
+    if let Some((st, k, prio, cur_title, cur_body, cur_issue, cur_pr, cur_resolution)) = existing {
+        if st == "open"
+            && k == input.wire_kind
+            && prio == input.priority
+            && cur_title == input.title
+            && cur_body.as_deref() == input.body
+            && cur_issue.is_none()
+            && cur_pr == pr_json
+            && cur_resolution.as_deref() == Some(resolution_json.as_str())
+        {
+            return get_inbox_item_on_conn(tx, &id);
+        }
+        tx.execute(
+            "UPDATE inbox_items \
+             SET kind = ?2, status = 'open', priority = ?3, notify = 'needs_you', \
+                 title = ?4, body = ?5, project_id = ?6, item_id = ?7, \
+                 issue = NULL, pr = ?8, resolution = ?9, \
+                 attempts = CASE WHEN status = 'open' THEN attempts ELSE attempts + 1 END, \
+                 resolved_at = NULL, updated_at = ?10 \
+             WHERE id = ?1",
+            params![
+                id,
+                input.wire_kind,
+                input.priority,
+                input.title,
+                input.body,
+                input.project_id,
+                input.item_id,
+                pr_json,
+                resolution_json,
+                now
+            ],
+        )?;
+        let item = get_inbox_item_on_conn(tx, &id)?;
+        append_event_on_conn(
+            tx,
+            None,
+            "inbox.updated",
+            &json!({ "id": id, "status": "open", "item": item }),
+        )?;
+        return Ok(item);
+    }
+    tx.execute(
+        "INSERT INTO inbox_items ( \
+            id, kind, status, priority, notify, title, body, project_id, item_id, \
+            issue, pr, resolution, attempts, created_at, updated_at, resolved_at \
+         ) VALUES (?1, ?2, 'open', ?3, 'needs_you', ?4, ?5, ?6, ?7, NULL, ?8, ?9, 1, ?10, ?10, NULL)",
+        params![
+            id,
+            input.wire_kind,
+            input.priority,
+            input.title,
+            input.body,
+            input.project_id,
+            input.item_id,
+            pr_json,
+            resolution_json,
+            now
+        ],
+    )?;
+    let item = get_inbox_item_on_conn(tx, &id)?;
+    append_event_on_conn(tx, None, "inbox.created", &json!({ "item": item }))?;
+    Ok(item)
+}
+
+pub(crate) fn parse_existing_loop_object(raw: Option<String>) -> Value {
     raw.and_then(|s| serde_json::from_str::<Value>(&s).ok())
         .filter(Value::is_object)
         .unwrap_or_else(|| json!({}))
+}
+
+const DIGEST_TITLES_PER_GROUP: usize = 10;
+
+fn factory_digest_notice_body(digest: &Value) -> String {
+    let groups = [
+        ("완료", "shipped"),
+        ("거절", "rejected"),
+        ("대기", "waiting"),
+    ]
+    .map(|(label, key)| {
+        (
+            label,
+            digest[key]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default(),
+        )
+    });
+    let mut lines = vec![
+        groups
+            .map(|(label, entries)| format!("{label} {}건", entries.len()))
+            .join(" · "),
+    ];
+    for (label, entries) in groups {
+        lines.extend(
+            entries
+                .iter()
+                .rev()
+                .take(DIGEST_TITLES_PER_GROUP)
+                .filter_map(|entry| entry["title"].as_str())
+                .map(|title| format!("- {label}: {}", title.replace(['\r', '\n'], " "))),
+        );
+        let hidden = entries.len().saturating_sub(DIGEST_TITLES_PER_GROUP);
+        if hidden > 0 {
+            lines.push(format!("- {label}: 외 {hidden}건"));
+        }
+    }
+    lines.join("\n")
+}
+
+fn raise_factory_digest_notice_on_conn(
+    tx: &Connection,
+    project_id: &str,
+    day: &str,
+    digest: &Value,
+    at: &str,
+) -> Result<(), DbError> {
+    let id = format!("inbox:factory-digest:{project_id}:{day}");
+    let existed: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM inbox_items WHERE id = ?1)",
+        [&id],
+        |r| r.get(0),
+    )?;
+    let changed = tx.execute(
+        "INSERT INTO inbox_items ( \
+            id, kind, status, priority, notify, title, body, project_id, attempts, created_at, updated_at \
+         ) VALUES (?1, 'message', 'open', 'low', 'factory', ?2, ?3, ?4, 1, ?5, ?5) \
+         ON CONFLICT(id) DO UPDATE SET \
+            status = 'open', body = excluded.body, resolution = NULL, resolved_at = NULL, \
+            attempts = CASE WHEN inbox_items.status = 'open' \
+                THEN inbox_items.attempts ELSE inbox_items.attempts + 1 END, \
+            updated_at = excluded.updated_at \
+         WHERE inbox_items.body IS NOT excluded.body",
+        params![
+            id,
+            format!("공장 하루 요약 ({day})"),
+            factory_digest_notice_body(digest),
+            project_id,
+            at
+        ],
+    )?;
+    if changed == 0 {
+        return Ok(());
+    }
+    let item = get_inbox_item_on_conn(tx, &id)?;
+    if existed {
+        append_event_on_conn(
+            tx,
+            None,
+            "inbox.updated",
+            &json!({ "id": id, "status": "open", "item": item }),
+        )?;
+    } else {
+        append_event_on_conn(tx, None, "inbox.created", &json!({ "item": item }))?;
+    }
+    Ok(())
 }
 
 impl DeskDb {
@@ -729,7 +1018,14 @@ impl DeskDb {
         limits: Option<&Value>,
         enabled_at_ts: i64,
     ) -> Result<Value, DbError> {
-        self.set_project_factory_mode_and_sampling_at(project_id, mode, limits, None, enabled_at_ts)
+        self.set_project_factory_mode_and_sampling_at(
+            project_id,
+            mode,
+            limits,
+            None,
+            enabled_at_ts,
+            LimitsWriter::OWNER,
+        )
     }
 
     pub fn set_project_factory_mode_and_sampling_at(
@@ -739,6 +1035,7 @@ impl DeskDb {
         limits: Option<&Value>,
         spot_check_percent: Option<Option<u8>>,
         enabled_at_ts: i64,
+        writer: LimitsWriter,
     ) -> Result<Value, DbError> {
         let Some(canonical_mode) = normalize_factory_autonomy_mode(mode) else {
             return Err(DbError::InvalidInput {
@@ -750,7 +1047,6 @@ impl DeskDb {
             });
         };
         let pid = project_id.to_string();
-        let limits_clone = limits.cloned();
         let now = now_iso();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
@@ -760,16 +1056,17 @@ impl DeskDb {
                     "software_factory" | "dark_factory"
                 );
                 let is_autonomous = matches!(canonical_mode, "software_factory" | "dark_factory");
+                let new_limits = limits
+                    .map(|requested| {
+                        limits_to_store(current_project.factory_limits.as_ref(), requested, writer)
+                    })
+                    .transpose()?;
                 tx.execute(
                     "UPDATE projects SET autonomy_mode = ?1, updated_at = ?2 WHERE id = ?3",
                     params![canonical_mode, now, pid],
                 )?;
-                if let Some(lim) = limits_clone.as_ref() {
-                    let encoded = if lim.is_null() {
-                        None
-                    } else {
-                        Some(serde_json::to_string(lim)?)
-                    };
+                if let Some(new_limits) = new_limits.as_ref() {
+                    let encoded = new_limits.as_ref().map(serde_json::to_string).transpose()?;
                     tx.execute(
                         "UPDATE projects SET factory_limits = ?1, updated_at = ?2 WHERE id = ?3",
                         params![encoded, now, pid],
@@ -793,11 +1090,13 @@ impl DeskDb {
                             *tuning = json!({ "spotCheckPercent": percent });
                         }
                     }
-                    if let Some(lim) = limits_clone.as_ref() {
-                        if lim.is_null() {
+                    match new_limits {
+                        None => {}
+                        Some(None) => {
                             map.remove("limits");
-                        } else {
-                            map.insert("limits".to_string(), lim.clone());
+                        }
+                        Some(Some(new_limits)) => {
+                            map.insert("limits".to_string(), new_limits);
                         }
                     }
                     if is_autonomous {
@@ -868,6 +1167,15 @@ impl DeskDb {
                     "UPDATE projects SET kill_switch = ?1, updated_at = ?2 WHERE id = ?3",
                     params![i64::from(active), now, pid],
                 )?;
+                if active {
+                    crate::completion_checks::record_stop_for_project_on_conn(
+                        tx,
+                        &pid,
+                        crate::completion_checks::STOP_PROJECT_PAUSED,
+                        Some(crate::completion_checks::STOP_PROJECT_PAUSED),
+                        &now,
+                    )?;
+                }
                 let existing_loop: Option<String> = tx
                     .query_row(
                         "SELECT loop FROM factory_loops WHERE project_id = ?1",
@@ -1355,84 +1663,8 @@ impl DeskDb {
         event: &ItemEvent,
         at: &str,
     ) -> Result<FactoryItemStateRow, DbError> {
-        let pid = project_id.to_string();
-        let iid = item_id.to_string();
-        let ev = event.clone();
-        let ts = at.to_string();
-        self.with_conn(|conn| {
-            with_write_tx(conn, |tx| {
-                let existing: Option<(String, String, i64, String)> = tx
-                    .query_row(
-                        "SELECT work_key, item, rev, created_at FROM factory_items \
-                         WHERE id = ?1 AND project_id = ?2 LIMIT 1",
-                        params![iid, pid],
-                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-                    )
-                    .optional()?;
-                let Some((work_key, raw_item, current_rev, created_at)) = existing else {
-                    return Err(DbError::NotFound {
-                        code: "item_not_found",
-                        message: format!("Factory item {iid} not found"),
-                    });
-                };
-                if current_rev != expected_rev {
-                    return Err(DbError::Conflict {
-                        code: "factory_item_rev_mismatch",
-                        message: format!(
-                            "Factory item {iid} revision mismatch: expected {expected_rev}, actual {current_rev}"
-                        ),
-                    });
-                }
-                let mut raw: Value = serde_json::from_str(&raw_item)?;
-                let previous_sample = raw.as_object_mut().and_then(|obj| obj.remove("spotCheck"));
-                let current_state: ItemState = serde_json::from_value(raw)?;
-                let next_state =
-                    next_factory_item_state(&current_state, ev.clone()).map_err(|rejected| {
-                        DbError::Conflict {
-                            code: "invalid_factory_transition",
-                            message: rejected.to_string(),
-                        }
-                    })?;
-                let next_stage = next_state.stage().as_str().to_string();
-                let next_rev = current_rev.saturating_add(1);
-                let mut projection = factory_item_projection(&next_state)?;
-                let sample = match ev {
-                    ItemEvent::MergedObserved { .. } => sample_observed_merge(tx, &pid, &current_state, &ts)?,
-                    ItemEvent::RevertedObserved { .. } => previous_sample.filter(|sample| sample["state"] != "pending"),
-                    _ => previous_sample,
-                };
-                if let Some(sample) = sample {
-                    projection["spotCheck"] = sample;
-                }
-                let encoded = serde_json::to_string(&projection)?;
-                let updated = tx.execute(
-                    "UPDATE factory_items SET stage = ?3, item = ?4, rev = ?5, updated_at = ?6 \
-                     WHERE id = ?1 AND project_id = ?2 AND rev = ?7",
-                    params![iid, pid, next_stage, encoded, next_rev, ts, expected_rev],
-                )?;
-                if updated != 1 {
-                    return Err(DbError::Conflict {
-                        code: "factory_item_rev_mismatch",
-                        message: format!("Factory item {iid} changed concurrently"),
-                    });
-                }
-                append_factory_item_event_on_conn(tx, &pid, &iid, &ev, &ts)?;
-                append_event_on_conn(
-                    tx,
-                    None,
-                    "factory.item.updated",
-                    &json!({ "projectId": pid, "itemId": iid, "stage": next_stage }),
-                )?;
-                Ok(FactoryItemStateRow {
-                    id: iid,
-                    project_id: pid,
-                    rev: next_rev,
-                    work_key,
-                    state: next_state,
-                    created_at,
-                    updated_at: ts,
-                })
-            })
+        self.with_write_tx(|tx| {
+            apply_item_event_on_conn(tx, project_id, item_id, expected_rev, event, at)
         })
     }
 
@@ -1558,115 +1790,7 @@ impl DeskDb {
         &self,
         input: &FactoryInboxNoticeInput<'_>,
     ) -> Result<InboxItemRecord, DbError> {
-        let id = factory_inbox_row_id(input.project_id, input.item_id);
-        let pid = input.project_id.to_string();
-        let iid = input.item_id.to_string();
-        let wire_kind = input.wire_kind.to_string();
-        let priority = input.priority.to_string();
-        let title = input.title.to_string();
-        let body = input.body.map(ToString::to_string);
-        let resolution_json =
-            serde_json::to_string(&json!({ "factoryInboxKind": input.core_kind }))?;
-        let pr_json = input.pr.map(serde_json::to_string).transpose()?;
-        let now = now_iso();
-        self.with_conn(|conn| {
-            with_write_tx(conn, |tx| {
-                type ExistingInboxTuple = (
-                    String,
-                    String,
-                    String,
-                    String,
-                    Option<String>,
-                    Option<String>,
-                    Option<String>,
-                    Option<String>,
-                );
-                let existing: Option<ExistingInboxTuple> = tx
-                    .query_row(
-                        "SELECT status, kind, priority, title, body, issue, pr, resolution \
-                         FROM inbox_items WHERE id = ?1 LIMIT 1",
-                        [&id],
-                        |r| {
-                            Ok((
-                                r.get(0)?,
-                                r.get(1)?,
-                                r.get(2)?,
-                                r.get(3)?,
-                                r.get(4)?,
-                                r.get(5)?,
-                                r.get(6)?,
-                                r.get(7)?,
-                            ))
-                        },
-                    )
-                    .optional()?;
-                if let Some((st, k, prio, cur_title, cur_body, cur_issue, cur_pr, cur_resolution)) =
-                    existing
-                {
-                    if st == "open"
-                        && k == wire_kind
-                        && prio == priority
-                        && cur_title == title
-                        && cur_body == body
-                        && cur_issue.is_none()
-                        && cur_pr == pr_json
-                        && cur_resolution.as_deref() == Some(resolution_json.as_str())
-                    {
-                        return get_inbox_item_on_conn(tx, &id);
-                    }
-                    tx.execute(
-                        "UPDATE inbox_items \
-                         SET kind = ?2, status = 'open', priority = ?3, notify = 'needs_you', \
-                             title = ?4, body = ?5, project_id = ?6, item_id = ?7, \
-                             issue = NULL, pr = ?8, resolution = ?9, \
-                             attempts = CASE WHEN status = 'open' THEN attempts ELSE attempts + 1 END, \
-                             resolved_at = NULL, updated_at = ?10 \
-                         WHERE id = ?1",
-                        params![
-                            id,
-                            wire_kind,
-                            priority,
-                            title,
-                            body,
-                            pid,
-                            iid,
-                            pr_json,
-                            resolution_json,
-                            now
-                        ],
-                    )?;
-                    let item = get_inbox_item_on_conn(tx, &id)?;
-                    append_event_on_conn(
-                        tx,
-                        None,
-                        "inbox.updated",
-                        &json!({ "id": id, "status": "open", "item": item }),
-                    )?;
-                    return Ok(item);
-                }
-                tx.execute(
-                    "INSERT INTO inbox_items ( \
-                        id, kind, status, priority, notify, title, body, project_id, item_id, \
-                        issue, pr, resolution, attempts, created_at, updated_at, resolved_at \
-                     ) VALUES (?1, ?2, 'open', ?3, 'needs_you', ?4, ?5, ?6, ?7, NULL, ?8, ?9, 1, ?10, ?10, NULL)",
-                    params![
-                        id,
-                        wire_kind,
-                        priority,
-                        title,
-                        body,
-                        pid,
-                        iid,
-                        pr_json,
-                        resolution_json,
-                        now
-                    ],
-                )?;
-                let item = get_inbox_item_on_conn(tx, &id)?;
-                append_event_on_conn(tx, None, "inbox.created", &json!({ "item": item }))?;
-                Ok(item)
-            })
-        })
+        self.with_write_tx(|tx| raise_factory_inbox_notice_on_conn(tx, input, &now_iso()))
     }
 
     pub fn resolve_factory_inbox_notice(
@@ -1780,7 +1904,7 @@ impl DeskDb {
             let mut items = Vec::with_capacity(raw_items.len());
             for (id, stage, work_key, raw, created_at, updated_at) in raw_items {
                 let mut item_val = serde_json::from_str::<Value>(&raw).unwrap_or(Value::String(raw));
-                filter_closed_unmerged_merge_checks(&mut item_val);
+                prepare_item_for_api(&mut item_val);
                 items.push(json!({
                     "id": id,
                     "stage": stage,
@@ -1810,7 +1934,7 @@ impl DeskDb {
             let mut held = Vec::with_capacity(raw_held.len());
             for (id, stage, work_key, raw, created_at, updated_at) in raw_held {
                 let mut item_val = serde_json::from_str::<Value>(&raw).unwrap_or(Value::String(raw));
-                filter_closed_unmerged_merge_checks(&mut item_val);
+                prepare_item_for_api(&mut item_val);
                 if is_held_factory_item(&stage, &item_val) {
                     held.push(json!({
                         "id": id,
@@ -2085,7 +2209,6 @@ impl DeskDb {
             };
             let mut item: Value =
                 serde_json::from_str(&raw_item).unwrap_or(Value::String(raw_item));
-            filter_closed_unmerged_merge_checks(&mut item);
             let mut ev_stmt = conn.prepare(
                 "SELECT seq, event, at FROM factory_item_events \
                  WHERE project_id = ?1 AND item_id = ?2 ORDER BY seq ASC",
@@ -2108,6 +2231,7 @@ impl DeskDb {
                 &updated_at,
                 Utc::now().timestamp_millis(),
             );
+            prepare_item_for_api(&mut item);
             Ok(json!({
                 "id": id,
                 "projectId": project_id,
@@ -2152,7 +2276,7 @@ impl DeskDb {
                     "factory.item.updated",
                     &json!({ "projectId": project_id, "itemId": item_id, "stage": stage }),
                 )?;
-                filter_closed_unmerged_merge_checks(&mut item);
+                prepare_item_for_api(&mut item);
                 Ok(item)
             })
         })
@@ -2204,7 +2328,7 @@ impl DeskDb {
                     "factory.item.updated",
                     &json!({ "projectId": project_id, "itemId": item_id, "stage": stage }),
                 )?;
-                filter_closed_unmerged_merge_checks(&mut item);
+                prepare_item_for_api(&mut item);
                 Ok(SpotCheckFilingReservation {
                     item,
                     sample_key,
@@ -2353,7 +2477,7 @@ impl DeskDb {
                         None,
                     ),
                 };
-                filter_closed_unmerged_merge_checks(&mut item);
+                prepare_item_for_api(&mut item);
                 Ok(SpotCheckFilingStep::Reserved(SpotCheckFilingReservation {
                     item,
                     sample_key,
@@ -2407,7 +2531,7 @@ impl DeskDb {
                         && row.attempt_token == attempt_token && row.issue_number == issue_number
                         && row.issue_url.as_deref() == issue_url)
                         && item["spotCheck"]["issue"] == *issue_ref {
-                        filter_closed_unmerged_merge_checks(&mut item);
+                        prepare_item_for_api(&mut item);
                         return Ok(CompleteSpotCheckOutcome::Applied(item));
                     }
                     return Err(spot_check_publication_conflict("filed", existing.as_ref()));
@@ -2451,7 +2575,7 @@ impl DeskDb {
                     "factory.item.updated",
                     &json!({ "projectId": project_id, "itemId": item_id, "stage": stage }),
                 )?;
-                filter_closed_unmerged_merge_checks(&mut item);
+                prepare_item_for_api(&mut item);
                 Ok(CompleteSpotCheckOutcome::Applied(item))
             })
         })?;
@@ -2550,7 +2674,7 @@ impl DeskDb {
                     "factory.item.updated",
                     &json!({ "projectId": pid, "itemId": iid, "stage": st }),
                 )?;
-                filter_closed_unmerged_merge_checks(&mut item_obj);
+                prepare_item_for_api(&mut item_obj);
                 Ok(json!({
                     "id": iid,
                     "projectId": pid,
@@ -2570,15 +2694,17 @@ impl DeskDb {
         let day = body
             .get("day")
             .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-            .map(ToString::to_string)
-            .unwrap_or_else(|| now.get(..10).unwrap_or(&now).to_string());
+            .and_then(|s| chrono::NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d").ok())
+            .unwrap_or_else(|| Local::now().date_naive())
+            .format("%Y-%m-%d")
+            .to_string();
         let body_clone = body.clone();
 
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
                 let mut stmt = tx.prepare(
-                    "SELECT id, stage, work_key, item FROM factory_items WHERE project_id = ?1",
+                    "SELECT id, stage, work_key, item FROM factory_items WHERE project_id = ?1 \
+                     ORDER BY created_at, id",
                 )?;
                 let rows = stmt
                     .query_map([&pid], |r| {
@@ -2632,7 +2758,7 @@ impl DeskDb {
                 if let (Some(dst), Some(src)) = (digest_val.as_object_mut(), body_clone.as_object())
                 {
                     for (k, v) in src {
-                        if k != "id" && k != "projectId" {
+                        if k != "id" && k != "projectId" && k != "day" {
                             dst.insert(k.clone(), v.clone());
                         }
                     }
@@ -2649,6 +2775,7 @@ impl DeskDb {
                     "factory.digest.created",
                     &json!({ "projectId": pid, "digestId": id, "day": day }),
                 )?;
+                raise_factory_digest_notice_on_conn(tx, &pid, &day, &digest_val, &now)?;
                 Ok(json!({
                     "id": id,
                     "projectId": pid,
@@ -5033,6 +5160,7 @@ mod tests {
             None,
             Some(Some(10)),
             0,
+            LimitsWriter::OWNER,
         )
         .unwrap();
         let ts = "2026-12-08T00:00:00Z";

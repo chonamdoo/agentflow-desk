@@ -4,12 +4,13 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use af_desk_db::DeskDb;
 use af_desk_server::capability::{Capability, Verb, rows};
 use af_desk_server::config::{Config, HostMode};
-use af_desk_server::server::{RunningServer, spawn_server_with_isolated_discovery};
+use af_desk_server::features::af_cli::attach::AfAttachConfig;
+use af_desk_server::server::{RunningServer, spawn_isolated_server_with_attach_config};
 use http_body_util::{BodyExt, Full};
 use hyper::{Method, Request, StatusCode};
 use hyper_util::rt::TokioIo;
@@ -18,6 +19,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 const TOKEN: &str = "capability-contract-token-0123456789abcdef";
+const NO_TIMER_CALL_DURING_A_TEST: Duration = Duration::from_secs(60 * 60);
 static SEQ: AtomicU64 = AtomicU64::new(1);
 
 const EXPECTED_IDS: &[&str] = &[
@@ -26,6 +28,7 @@ const EXPECTED_IDS: &[&str] = &[
     "sessions.handoff",
     "sessions.promote",
     "sessions.checkpoints",
+    "sessions.delete",
     "workbench.browser",
     "voice.speech",
     "voice.local_stt",
@@ -47,9 +50,11 @@ const EXPECTED_IDS: &[&str] = &[
     "github.pr_merge",
     "factory.set_type",
     "factory.follow_ups",
+    "factory.regression_watch",
     "images.remote_fetch",
     "images.connection_test",
     "app.self_update",
+    "updates.server_deployment",
     "qa.summary_model",
     "automations.import",
     "automations.starter",
@@ -89,6 +94,7 @@ const EXPECTED_IDS: &[&str] = &[
     "sessions.starter_issues",
     "projects.materials",
     "sessions.material_ref_guard",
+    "sessions.completion_checks",
     "bots.result_checklists",
     "lsp.manager",
     "lsp.bridge",
@@ -104,6 +110,7 @@ const EXPECTED_IDS: &[&str] = &[
     "personal_assist.reply_style",
     "providers.multi_account_login",
     "skills.sync",
+    "sessions.pm_work_tasks",
 ];
 
 const BUILD_FEATURE_IDS: &[&str] = &["skills.sync"];
@@ -131,6 +138,7 @@ const RUNTIME_PROBED_IDS: &[&str] = &[
 ];
 
 const BUILT_PROBES: &[(&str, &str, &str)] = &[
+    ("DELETE", "/api/sessions/s-1", "sessions.delete"),
     ("GET", "/api/remote-image/cap-probe", "images.remote_fetch"),
     ("POST", "/api/remote-image", "images.remote_fetch"),
     ("POST", "/api/connectors/c-1/sync", "connectors.runtime"),
@@ -399,8 +407,12 @@ impl Harness {
             host_mode: HostMode::Normal,
             resume_cmd: None,
         };
+        let attach = AfAttachConfig {
+            poll_interval: NO_TIMER_CALL_DURING_A_TEST,
+            ..AfAttachConfig::default()
+        };
         let server =
-            spawn_server_with_isolated_discovery(config, discovery_home, discovery_bin, true)
+            spawn_isolated_server_with_attach_config(config, discovery_home, discovery_bin, attach)
                 .await
                 .expect("spawn server");
         server.computer_use().set_dry_run_os_commands(true);
@@ -575,6 +587,8 @@ fn methods_for(verb: Verb) -> &'static [&'static str] {
         Verb::Post => &["POST"],
         Verb::GetPost => &["GET", "HEAD", "POST"],
         Verb::GetPatch => &["GET", "HEAD", "PATCH"],
+        Verb::GetPut => &["GET", "HEAD", "PUT"],
+        Verb::Delete => &["DELETE"],
         Verb::Any => &["GET", "HEAD", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"],
     }
 }
