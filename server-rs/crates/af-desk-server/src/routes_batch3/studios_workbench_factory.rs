@@ -1718,8 +1718,33 @@ async fn handle_workbench(
             let include_untracked = from_ref.is_none();
             let target_ref = from_ref.or_else(|| has_head.then(|| "HEAD".to_string()));
             let diff_out = match target_ref.as_deref() {
-                Some(r) => run_git_readonly(&workdir, &["diff", "--patch", "--no-color", r]).await,
-                None => run_git_readonly(&workdir, &["diff", "--patch", "--no-color"]).await,
+                Some(r) => {
+                    run_git_readonly(
+                        &workdir,
+                        &[
+                            "-c",
+                            "core.quotepath=false",
+                            "diff",
+                            "--patch",
+                            "--no-color",
+                            r,
+                        ],
+                    )
+                    .await
+                }
+                None => {
+                    run_git_readonly(
+                        &workdir,
+                        &[
+                            "-c",
+                            "core.quotepath=false",
+                            "diff",
+                            "--patch",
+                            "--no-color",
+                        ],
+                    )
+                    .await
+                }
             };
             let mut diff_text = match diff_out {
                 Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).into_owned(),
@@ -1739,8 +1764,20 @@ async fn handle_workbench(
                 }
             };
             let stat_out = match target_ref.as_deref() {
-                Some(r) => run_git_readonly(&workdir, &["diff", "--numstat", r]).await,
-                None => run_git_readonly(&workdir, &["diff", "--numstat"]).await,
+                Some(r) => {
+                    run_git_readonly(
+                        &workdir,
+                        &["-c", "core.quotepath=false", "diff", "--numstat", r],
+                    )
+                    .await
+                }
+                None => {
+                    run_git_readonly(
+                        &workdir,
+                        &["-c", "core.quotepath=false", "diff", "--numstat"],
+                    )
+                    .await
+                }
             };
             let mut files = stat_out
                 .ok()
