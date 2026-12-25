@@ -388,7 +388,8 @@ export function ProjectSourcePicker({
       if (!rootRef.current) {
         const reason =
           classified ?? (input.type === "empty" ? classifyEmptyProjectError(e, t, lang) : null);
-        toast.error(t("addProject.addError"), { description: reason?.title ?? e.message });
+        const known = reason !== null && reason.title !== t("addProject.error.unknownTitle");
+        toast.error(t("addProject.addError"), { description: known ? reason.title : e.message });
         return;
       }
       if (classified) {

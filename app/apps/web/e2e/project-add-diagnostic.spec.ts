@@ -197,9 +197,9 @@ printf '{"ok":true}\\n'
       await page.keyboard.press("Escape");
       await expect(dialog).toBeHidden();
       writeFileSync(release, "");
-      await expect(page.locator("[data-sonner-toast]").first()).toContainText(
-        /Couldn't add the project|프로젝트를 추가하지 못했습니다/,
-      );
+      const toast = page.locator("[data-sonner-toast]").first();
+      await expect(toast).toContainText(/Couldn't add the project|프로젝트를 추가하지 못했습니다/);
+      await expect(toast).toContainText("add failed");
     } finally {
       await server.stop();
     }
