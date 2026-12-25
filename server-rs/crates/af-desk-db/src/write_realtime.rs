@@ -399,11 +399,15 @@ impl DeskDb {
                 let mut payload =
                     serde_json::from_str::<Value>(&raw_payload).unwrap_or_else(|_| json!({}));
                 let event_type: String = row.get(2)?;
-                if matches!(event_type.as_str(), "project.created" | "project.updated")
-                    && let Some(Value::String(slug)) = payload.pointer_mut("/project/slug")
-                    && let std::borrow::Cow::Owned(alias) = crate::models::wire_slug(slug)
-                {
-                    *slug = alias;
+                if matches!(event_type.as_str(), "project.created" | "project.updated") {
+                    if let Some(Value::String(slug)) = payload.pointer_mut("/project/slug")
+                        && let std::borrow::Cow::Owned(alias) = crate::models::wire_slug(slug)
+                    {
+                        *slug = alias;
+                    }
+                    if let Some(limits) = payload.pointer_mut("/project/factoryLimits") {
+                        *limits = af_factory_core::filter_known_factory_limit_keys(limits);
+                    }
                 }
                 Ok(EventRecord {
                     seq: row.get(0)?,

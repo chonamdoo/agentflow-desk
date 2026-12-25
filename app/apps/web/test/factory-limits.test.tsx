@@ -93,39 +93,30 @@ describe("factory settings in the autonomy dialog", () => {
     const backlog = (await screen.findByLabelText("Review when fewer than")) as HTMLInputElement;
     await waitFor(() => expect(backlog.value).toBe("2"));
     expect(screen.getByText("issues wait for an agent.")).toBeTruthy();
-    fireEvent.change(backlog, { target: { value: "0" } });
-    expect(screen.getByText("Off: only Run scout now starts a round.")).toBeTruthy();
-    // A negative number isn't a threshold: on blur the box is clamped to 0, with a note.
-    fireEvent.change(backlog, { target: { value: "-3" } });
-    fireEvent.blur(backlog);
-    expect(backlog.value).toBe("0");
-    expect(screen.getByText("The least is 0.")).toBeTruthy();
+    expect(backlog.closest("fieldset")?.disabled).toBe(true);
     const fixes = screen.getByLabelText("Revise rounds") as HTMLInputElement;
-    fireEvent.change(fixes, { target: { value: "4" } });
-    fireEvent.blur(fixes);
-    expect(fixes.value).toBe("2");
-    expect(screen.getByText("The most is 2.")).toBeTruthy();
+    expect(fixes.disabled).toBe(true);
+    const fallback = screen.getByLabelText(
+      "When the reviewer's provider is unavailable",
+    ) as HTMLSelectElement;
+    expect(fallback.closest("fieldset")?.disabled).toBe(true);
     fireEvent.change(screen.getByLabelText("Watch main CI (minutes)"), { target: { value: "45" } });
-    fireEvent.change(screen.getByLabelText("When the reviewer's provider is unavailable"), {
-      target: { value: "wait" },
-    });
     fireEvent.click(screen.getByRole("button", { name: "Save settings" }));
 
     await waitFor(() => expect(setMode).toHaveBeenCalled());
+    expect(setMode.mock.calls[0]?.[1].limits).toMatchObject({ mainCiWatchSeconds: 2700 });
     const tuning = setMode.mock.calls[0]?.[1].tuning;
     expect(tuning).toMatchObject({
-      minBacklog: 0,
+      minBacklog: 2,
       maxFixAttempts: 2,
       watchTimeoutMin: 45,
-      // Unchanged knobs keep their saved values.
       discoveryIntervalMin: 360,
       maxIssuesPerRound: 3,
       requireCi: true,
-      reviewerFallback: "wait",
+      reviewerFallback: "builder",
       reviewerProvider: "auto",
       reviewerModel: null,
     });
-    // Knobs the editor doesn't show aren't sent, so the server keeps what it has.
     expect(tuning).not.toHaveProperty("areas");
     expect(tuning).not.toHaveProperty("idleGraceMin");
     success.mockRestore();

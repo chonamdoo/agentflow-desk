@@ -2,6 +2,7 @@ use std::fmt;
 
 use serde::de::IgnoredAny;
 use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::Value;
 
 pub const DEFAULT_MAX_CONCURRENT_BUILDS: u32 = 1;
 pub const DEFAULT_MAX_OPEN_PRS: u32 = 2;
@@ -15,6 +16,26 @@ pub const FACTORY_INTAKE_LABEL: &str = "af-factory";
 pub const PUBLISH_MAX_ATTEMPTS: u8 = 3;
 
 pub const DEFAULT_PROTECTED_PATHS: [&str; 3] = [".agent-flow/**", ".github/**", "LICENSE*"];
+
+pub const AUTO_MERGE_UNAVAILABLE_MESSAGE: &str = "Auto-merge is not available in this factory.";
+
+pub const KNOWN_FACTORY_LIMIT_KEYS: [&str; 15] = [
+    "maxConcurrentBuilds",
+    "maxOpenPrs",
+    "dailyBudgetUsd",
+    "itemBudgetUsd",
+    "consecutiveFailureLimit",
+    "maxReviewableLines",
+    "maxReviewableFiles",
+    "protectedPaths",
+    "trustedAuthors",
+    "intakeBatchLimit",
+    "ciGraceSeconds",
+    "mainCiWatchSeconds",
+    "autoMerge",
+    "specApproval",
+    "postMergeWatch",
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -165,6 +186,84 @@ impl fmt::Display for LimitValidationError {
 }
 
 impl std::error::Error for LimitValidationError {}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FactoryLimitsInputError {
+    InvalidRequest(String),
+    AutoMergeUnavailable,
+}
+
+impl FactoryLimitsInputError {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::InvalidRequest(_) => "invalid_request",
+            Self::AutoMergeUnavailable => "auto_merge_unavailable",
+        }
+    }
+}
+
+impl fmt::Display for FactoryLimitsInputError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidRequest(message) => f.write_str(message),
+            Self::AutoMergeUnavailable => f.write_str(AUTO_MERGE_UNAVAILABLE_MESSAGE),
+        }
+    }
+}
+
+impl std::error::Error for FactoryLimitsInputError {}
+
+pub fn filter_known_factory_limit_keys(raw: &Value) -> Value {
+    let Some(map) = raw.as_object() else {
+        return raw.clone();
+    };
+    Value::Object(
+        map.iter()
+            .filter(|(key, value)| {
+                KNOWN_FACTORY_LIMIT_KEYS.contains(&key.as_str())
+                    && !(key.as_str() == "autoMerge" && value.as_bool() == Some(true))
+            })
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect(),
+    )
+}
+
+pub fn validate_factory_limits_json(
+    raw: &Value,
+) -> Result<Option<FactoryLimits>, FactoryLimitsInputError> {
+    if raw.is_null() {
+        return Ok(None);
+    }
+    let Some(map) = raw.as_object() else {
+        return Err(FactoryLimitsInputError::InvalidRequest(
+            "limits must be an object or null".to_string(),
+        ));
+    };
+    for key in map.keys() {
+        if !KNOWN_FACTORY_LIMIT_KEYS.contains(&key.as_str()) {
+            return Err(FactoryLimitsInputError::InvalidRequest(format!(
+                "Unknown factory limit key: {key}"
+            )));
+        }
+    }
+    if let Some(watch) = map.get("postMergeWatch") {
+        if !watch.is_object() {
+            return Err(FactoryLimitsInputError::InvalidRequest(
+                "limits.postMergeWatch must be an object".to_string(),
+            ));
+        }
+        serde_json::from_value::<PostMergeWatch>(watch.clone()).map_err(|err| {
+            FactoryLimitsInputError::InvalidRequest(format!("Invalid limits.postMergeWatch: {err}"))
+        })?;
+    }
+    let parsed = serde_json::from_value::<FactoryLimits>(raw.clone()).map_err(|err| {
+        FactoryLimitsInputError::InvalidRequest(format!("Invalid factory limits: {err}"))
+    })?;
+    if parsed.auto_merge {
+        return Err(FactoryLimitsInputError::AutoMergeUnavailable);
+    }
+    Ok(Some(parsed))
+}
 
 pub fn validate_limits_for_mode(
     mode: AutonomyMode,

@@ -671,7 +671,7 @@ async fn autonomy_kill_switch_gates_tick_scout_hygiene_and_snapshot_automations(
         token,
         Method::PUT,
         &format!("/api/projects/{pid}/autonomy"),
-        Some(json!({ "mode": "autopilot", "limits": { "maxConcurrent": 2, "dailyBudgetUsd": 20.0 } })),
+        Some(json!({ "mode": "autopilot", "limits": { "maxConcurrentBuilds": 2, "dailyBudgetUsd": 20.0 } })),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
@@ -915,7 +915,7 @@ async fn autonomy_kill_switch_gates_tick_scout_hygiene_and_snapshot_automations(
     assert_eq!(tick_honest["queuedCount"], 1);
     assert_eq!(
         tick_honest["loop"]["limits"],
-        json!({ "maxConcurrent": 2, "dailyBudgetUsd": 20.0 })
+        json!({ "maxConcurrentBuilds": 2, "dailyBudgetUsd": 20.0 })
     );
 
     srv.shutdown().await;
@@ -1143,7 +1143,7 @@ async fn autonomy_put_requires_daily_budget_for_autonomous_modes_and_preserves_s
     assert_eq!(st, StatusCode::OK);
     assert_eq!(manual_ok["mode"], "manual");
 
-    let (st, _) = http_req(
+    let (st, patch_auto_merge) = http_req(
         port,
         token,
         Method::PATCH,
@@ -1151,7 +1151,17 @@ async fn autonomy_put_requires_daily_budget_for_autonomous_modes_and_preserves_s
         Some(json!({ "factoryLimits": { "autoMerge": true } })),
     )
     .await;
-    assert_eq!(st, StatusCode::OK);
+    assert_eq!(st, StatusCode::CONFLICT, "{patch_auto_merge}");
+    assert_eq!(patch_auto_merge["error"]["code"], "auto_merge_unavailable");
+    {
+        let db = af_desk_db::DeskDb::open(
+            &root.join("data").join("agentflow.db"),
+            Some(&migrations_dir()),
+        )
+        .expect("open db");
+        db.update_project(&pid, &json!({ "factoryLimits": { "autoMerge": true } }))
+            .expect("seed legacy autoMerge limit");
+    }
     let (st, downgrade) = http_req(
         port,
         token,
@@ -1352,6 +1362,285 @@ async fn autonomy_put_requires_daily_budget_for_autonomous_modes_and_preserves_s
     assert_eq!(st, StatusCode::OK, "{df_with_budget_ok}");
     assert_eq!(df_with_budget_ok["mode"], "dark_factory");
     assert_eq!(df_with_budget_ok["factoryLimits"]["dailyBudgetUsd"], 15.0);
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn factory_settings_reject_unknown_keys_and_auto_merge_across_routes() {
+    let root = unique_temp_dir("settings-strict");
+    let repo = root.join("repo");
+    fs::create_dir_all(repo.join(".git")).expect("mkdir git");
+    let token = "df-settings-strict-token-0123456";
+
+    let srv = spawn_server(test_config(&root, token, HostMode::Normal), None)
+        .await
+        .expect("spawn server");
+    let port = srv.port();
+
+    let (st, created) = http_req(
+        port,
+        token,
+        Method::POST,
+        "/api/projects",
+        Some(json!({ "name": "Strict Settings Proj", "path": repo })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{created}");
+    let pid = created["project"]["id"]
+        .as_str()
+        .expect("project id")
+        .to_string();
+
+    let (st, _) = http_req(
+        port,
+        token,
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({ "factory": { "enabled": true } })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _) = http_req(
+        port,
+        token,
+        Method::PUT,
+        &format!("/api/projects/{pid}/vision"),
+        Some(json!({ "vision": "# Goals\n- Keep settings honest" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let valid_limits = json!({
+        "dailyBudgetUsd": 25.0,
+        "maxConcurrentBuilds": 2,
+        "mainCiWatchSeconds": 2700
+    });
+    let (st, saved) = http_req(
+        port,
+        token,
+        Method::PUT,
+        &format!("/api/projects/{pid}/autonomy"),
+        Some(json!({
+            "mode": "software_factory",
+            "limits": valid_limits,
+            "tuning": { "spotCheckPercent": 25 }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{saved}");
+
+    let (st, state) = http_req(
+        port,
+        token,
+        Method::GET,
+        &format!("/api/projects/{pid}/factory"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{state}");
+    let get_limits = state["loop"]["loop"]["limits"].clone();
+    let get_tuning = state["loop"]["loop"]["tuning"].clone();
+    let (st, round_trip) = http_req(
+        port,
+        token,
+        Method::PUT,
+        &format!("/api/projects/{pid}/autonomy"),
+        Some(json!({
+            "mode": "software_factory",
+            "limits": get_limits,
+            "tuning": get_tuning
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{round_trip}");
+    assert_eq!(round_trip["factoryLimits"]["mainCiWatchSeconds"], 2700);
+
+    for bad_put in [
+        json!({ "mode": "software_factory", "limits": { "dailyBudgetUsd": 10.0, "maxConcurrent": 1 } }),
+        json!({ "mode": "software_factory", "limits": { "dailyBudgetUsd": 10.0, "watchTimeoutMin": 45 } }),
+        json!({ "mode": "software_factory", "tuning": { "watchTimeoutMin": 45 } }),
+        json!({ "mode": "manual", "extra": true }),
+    ] {
+        let (st, err) = http_req(
+            port,
+            token,
+            Method::PUT,
+            &format!("/api/projects/{pid}/autonomy"),
+            Some(bad_put.clone()),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "put={bad_put} err={err}");
+        assert_eq!(
+            err["error"]["code"], "invalid_request",
+            "put={bad_put} err={err}"
+        );
+    }
+
+    for bad_patch in [
+        json!({ "factoryLimits": { "dailyBudgetUsd": 10.0, "maxConcurrent": 1 } }),
+        json!({ "tuning": { "spotCheckPercent": 10 } }),
+        json!({ "limits": { "dailyBudgetUsd": 10.0 } }),
+    ] {
+        let (st, err) = http_req(
+            port,
+            token,
+            Method::PATCH,
+            &format!("/api/projects/{pid}"),
+            Some(bad_patch.clone()),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "patch={bad_patch} err={err}");
+        assert_eq!(
+            err["error"]["code"], "invalid_request",
+            "patch={bad_patch} err={err}"
+        );
+    }
+
+    let (st, after_reject) = http_req(
+        port,
+        token,
+        Method::GET,
+        &format!("/api/projects/{pid}/factory"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{after_reject}");
+    assert_eq!(after_reject["loop"]["loop"]["limits"], valid_limits);
+
+    for mode in ["manual", "assisted", "software_factory", "dark_factory"] {
+        let (st, err) = http_req(
+            port,
+            token,
+            Method::PUT,
+            &format!("/api/projects/{pid}/autonomy"),
+            Some(json!({ "mode": mode, "limits": { "dailyBudgetUsd": 10.0, "autoMerge": true } })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT, "mode={mode} err={err}");
+        assert_eq!(
+            err["error"]["code"], "auto_merge_unavailable",
+            "mode={mode} err={err}"
+        );
+    }
+
+    let (st, patch_err) = http_req(
+        port,
+        token,
+        Method::PATCH,
+        &format!("/api/projects/{pid}"),
+        Some(json!({ "factoryLimits": { "autoMerge": true } })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{patch_err}");
+    assert_eq!(patch_err["error"]["code"], "auto_merge_unavailable");
+
+    {
+        let db = af_desk_db::DeskDb::open(
+            &root.join("data").join("agentflow.db"),
+            Some(&migrations_dir()),
+        )
+        .expect("open db");
+        db.set_project_factory_mode(
+            &pid,
+            "software_factory",
+            Some(&json!({ "dailyBudgetUsd": 25.0, "maxConcurrent": 2, "watchTimeoutMin": 45, "autoMerge": true })),
+        )
+        .expect("seed legacy unknown keys");
+        let stored = db.get_project(&pid).expect("stored project");
+        assert_eq!(
+            stored
+                .factory_limits
+                .as_ref()
+                .and_then(|v| v.get("maxConcurrent")),
+            Some(&json!(2))
+        );
+    }
+    let (st, list_read) = http_req(port, token, Method::GET, "/api/projects", None).await;
+    assert_eq!(st, StatusCode::OK, "{list_read}");
+    let listed_limits = list_read
+        .as_array()
+        .and_then(|rows| rows.iter().find(|row| row["id"] == pid))
+        .and_then(|row| row.get("factoryLimits"))
+        .cloned()
+        .expect("listed factoryLimits");
+    assert_eq!(listed_limits, json!({ "dailyBudgetUsd": 25.0 }));
+
+    let (st, project_read) = http_req(
+        port,
+        token,
+        Method::GET,
+        &format!("/api/projects/{pid}"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{project_read}");
+    let get_project_limits = project_read["factoryLimits"].clone();
+    assert_eq!(get_project_limits, json!({ "dailyBudgetUsd": 25.0 }));
+    let (st, round_trip_project) = http_req(
+        port,
+        token,
+        Method::PUT,
+        &format!("/api/projects/{pid}/autonomy"),
+        Some(json!({ "mode": "software_factory", "limits": get_project_limits })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{round_trip_project}");
+    assert_eq!(
+        round_trip_project["factoryLimits"],
+        json!({ "dailyBudgetUsd": 25.0 })
+    );
+
+    {
+        let db = af_desk_db::DeskDb::open(
+            &root.join("data").join("agentflow.db"),
+            Some(&migrations_dir()),
+        )
+        .expect("open db");
+        db.set_project_factory_mode(
+            &pid,
+            "software_factory",
+            Some(&json!({ "dailyBudgetUsd": 25.0, "maxConcurrent": 2, "watchTimeoutMin": 45 })),
+        )
+        .expect("re-seed legacy unknown keys");
+    }
+    let (st, legacy_read) = http_req(
+        port,
+        token,
+        Method::GET,
+        &format!("/api/projects/{pid}/factory"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{legacy_read}");
+    let legacy_loop_limits = legacy_read["loop"]["loop"]["limits"].clone();
+    assert_eq!(legacy_loop_limits, json!({ "dailyBudgetUsd": 25.0 }));
+    let (st, round_trip_loop) = http_req(
+        port,
+        token,
+        Method::PUT,
+        &format!("/api/projects/{pid}/autonomy"),
+        Some(json!({ "mode": "software_factory", "limits": legacy_loop_limits })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{round_trip_loop}");
+    assert_eq!(
+        round_trip_loop["factoryLimits"],
+        json!({ "dailyBudgetUsd": 25.0 })
+    );
+
+    let (st, downgrade) = http_req(
+        port,
+        token,
+        Method::PUT,
+        &format!("/api/projects/{pid}/autonomy"),
+        Some(json!({ "mode": "manual" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{downgrade}");
+    assert_eq!(downgrade["mode"], "manual");
 
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);
