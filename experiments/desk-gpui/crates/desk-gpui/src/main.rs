@@ -67,6 +67,7 @@ mod realtime_sync_regressions;
 pub(crate) mod remote_attach;
 pub(crate) mod reports_pane;
 mod review_outcomes;
+pub(crate) mod room_name_edit;
 pub(crate) mod room_outbox;
 pub(crate) mod routine_modal;
 #[cfg(feature = "test-support")]
@@ -4385,8 +4386,8 @@ impl DeskApp {
                     on_halt_room: Arc::new(move |room_id| {
                         backend_for_room_halt.stop_room(room_id);
                     }),
-                    on_update_room: Arc::new(move |room_id, req| {
-                        backend_for_room_update.update_room(room_id, req);
+                    on_update_room: Arc::new(move |room_id, req, request_id| {
+                        backend_for_room_update.update_room_members(room_id, req, request_id);
                     }),
                     on_archive_room: Arc::new(move |room_id| {
                         backend_for_room_archive.archive_room(room_id);
@@ -12259,6 +12260,23 @@ impl DeskApp {
                     pane.accept_reply_progress(&room_id, revision, progress)
                 }) {
                     self.handle_backend_msg(BackendMsg::RoomDetailLoaded(detail), session_slot, cx);
+                }
+            }
+            BackendMsg::RoomMembersSaved {
+                room_id,
+                request_id,
+                result,
+            } => {
+                let refused = result.as_ref().err().cloned();
+                let refresh_room = result.is_err() && self.surface_state.connection.connected;
+                if result.is_ok() {
+                    self.handle_backend_msg(BackendMsg::RoomActionResult(result), session_slot, cx);
+                }
+                self.bots_pane.update(cx, |pane, cx| {
+                    pane.finish_room_members_save(&room_id, request_id, refused, cx);
+                });
+                if refresh_room {
+                    self.read_room(room_id, cx);
                 }
             }
             BackendMsg::RoomDetailLoaded(result) | BackendMsg::RoomActionResult(result) => {

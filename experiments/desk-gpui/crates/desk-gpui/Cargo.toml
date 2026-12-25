@@ -140,6 +140,11 @@ path = "tests/entrypoints/run_kept_folder_real_server_journey.rs"
 harness = false
 
 [[test]]
+name = "room_members_real_server_journey"
+path = "tests/entrypoints/run_room_members_real_server_journey.rs"
+harness = false
+
+[[test]]
 name = "room_status_meta_real_server_journey"
 path = "tests/entrypoints/run_room_status_meta_real_server_journey.rs"
 harness = false

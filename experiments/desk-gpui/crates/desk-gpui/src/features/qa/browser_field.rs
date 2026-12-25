@@ -57,28 +57,48 @@ impl BrowserField {
         cx.notify();
     }
 
+    pub fn is_focused(&self, window: &Window) -> bool {
+        self.focus.is_focused(window)
+    }
+
+    pub(crate) fn run_shortcut(
+        &mut self,
+        key: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.buffer.is_composing() {
+            return false;
+        }
+        match key {
+            "a" => self.buffer.select_all(),
+            "c" | "x" => {
+                if let Some(text) = self.buffer.selected_text() {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+                    if key == "x" {
+                        self.buffer.backspace();
+                    }
+                }
+            }
+            "v" => {
+                if let Some(text) = cx.read_from_clipboard().and_then(|clip| clip.text()) {
+                    self.replace_text_in_range(None, &text, window, cx);
+                }
+            }
+            _ => return false,
+        }
+        cx.notify();
+        true
+    }
+
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self.buffer.is_composing() {
             return;
         }
         let stroke = &event.keystroke;
         if stroke.modifiers.secondary() {
-            match stroke.key.as_str() {
-                "a" => self.buffer.select_all(),
-                "c" | "x" => {
-                    if let Some(text) = self.buffer.selected_text() {
-                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
-                        if stroke.key == "x" {
-                            self.buffer.backspace();
-                        }
-                    }
-                }
-                "v" => {
-                    if let Some(text) = cx.read_from_clipboard().and_then(|clip| clip.text()) {
-                        self.replace_text_in_range(None, &text, window, cx);
-                    }
-                }
-                _ => return,
+            if !self.run_shortcut(stroke.key.as_str(), window, cx) {
+                return;
             }
         } else {
             match stroke.key.as_str() {
