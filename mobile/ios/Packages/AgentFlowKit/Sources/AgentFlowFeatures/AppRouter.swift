@@ -71,6 +71,7 @@ public final class AppRouter {
         didSet { if selectedTab == .confirmations && oldValue != confirmationsPath { presentationID = UUID() } }
     }
     var projectDetailId: String?
+    var openedFromArchive: [String: ProjectSessionSummary] = [:]
     public var projectsPath: [AppRoute] = [] {
         didSet { if selectedTab == .projects && oldValue != projectsPath { presentationID = UUID() } }
     }
@@ -130,6 +131,7 @@ public final class AppRouter {
         if let projectDetailId, !ids.contains(projectDetailId) {
             self.projectDetailId = nil
         }
+        openedFromArchive = openedFromArchive.filter { ids.contains($0.value.projectId) }
         homePath = reconciled(homePath, available: ids)
         projectsPath = reconciled(projectsPath, available: ids)
     }

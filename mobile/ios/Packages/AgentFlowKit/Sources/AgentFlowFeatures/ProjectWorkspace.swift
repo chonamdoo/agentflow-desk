@@ -116,7 +116,7 @@ struct ProjectWorkspace: View {
             case .tasks:
                 SectionHeading(text: UserFacingCopy.projectWorkPrSectionTitle)
             case .archive:
-                ArchivedSessions(project: project, store: store, connection: connection)
+                ArchivedSessions(project: project, store: store, connection: connection, open: open)
             case .environment:
                 KeyValueCard(rows: [
                     ("제공자", project.defaultProvider ?? "작업 공간 기본값"),
@@ -282,6 +282,8 @@ struct SessionActions: View {
     let session: ProjectSessionSummary
     let connection: ConnectionStore
     var onArchiveNotice: ((String) -> Void)? = nil
+    var onRestored: ((ProjectSessionSummary) -> Void)? = nil
+    var onArchiveStarted: (() -> Void)? = nil
     let reload: @MainActor @Sendable () -> Void
     @State private var action = WorkspaceAction()
     @State private var title = ""
@@ -308,14 +310,15 @@ struct SessionActions: View {
                 Spacer()
                 if action.busy { ProgressView() }
                 if effectivelyArchived && session.isArchived {
-                    Button("복원") { archive(false) }
+                    Button("보관 해제") { archive(false) }
+                        .accessibilityIdentifier("archived-restore-\(session.id)")
                 } else if !effectivelyArchived {
                     Button("보관") { confirming = true }
                         .disabled(session.isActiveTurn)
                         .confirmationDialog("‘\(session.title)’ 대화를 보관할까요?", isPresented: $confirming, titleVisibility: .visible) {
                             Button("보관", role: .destructive) { archive(true) }
                         } message: {
-                            Text("실행 중인 작업은 중단되며, 전용 작업 폴더가 삭제될 수 있습니다. 대화를 복원해도 작업 폴더는 복구되지 않습니다.")
+                            Text("실행 중인 작업은 중단되며, 전용 작업 폴더가 삭제될 수 있습니다. 보관을 해제해도 작업 폴더는 돌아오지 않습니다.")
                         }
                 }
             }
@@ -330,6 +333,7 @@ struct SessionActions: View {
 
     private func archive(_ value: Bool) {
         archiveNotice = nil
+        onArchiveStarted?()
         action.runResult(connection, operation: { [session] in
             try await $0.setArchivedOutcome(value, session: session)
         }, success: { outcome in
@@ -347,21 +351,29 @@ struct SessionActions: View {
                 },
                 reload: reload
             )
+            if !value { onRestored?(session) }
         })
     }
 }
 
-private struct ArchivedSessions: View {
+struct ArchivedSessions: View {
     let project: ProjectSummary
     let store: ProjectsStore
     let connection: ConnectionStore
+    let open: ((ProjectSessionSummary, ProjectSummary) -> Void)?
     @State private var sessions: [ProjectSessionSummary]?
     @State private var revision = 0
     @State private var failure: String?
     @State private var archiveNotice: String?
+    @State private var restored: String?
 
     var body: some View {
         VStack(alignment: .leading) {
+            if let restored {
+                InlineNotice(tone: .done, icon: "tray.and.arrow.up", title: "보관을 해제했어요", detail: "\(restored) 대화를 되돌렸어요. 대화 목록에서 열 수 있어요.")
+                    .accessibilityElement(children: .combine)
+                    .accessibilityIdentifier("archived-restored")
+            }
             if let archiveNotice {
                 InlineNotice(tone: .needs, icon: "folder", title: "보관 결과", detail: archiveNotice)
             }
@@ -371,15 +383,26 @@ private struct ArchivedSessions: View {
                 if sessions.isEmpty { Text("보관한 대화가 없습니다.") }
                 ForEach(sessions) { session in
                     Text(session.title).font(.headline)
+                    if let open {
+                        Button { open(session, project) } label: {
+                            Text("열기")
+                                .frame(minWidth: AgentFlowComponentSize.composerButton, minHeight: AgentFlowComponentSize.composerButton, alignment: .leading)
+                                .contentShape(Rectangle())
+                        }
+                        .accessibilityIdentifier("archived-open-\(session.id)")
+                    }
                     SessionActions(
                         session: session,
                         connection: connection,
-                        onArchiveNotice: { archiveNotice = $0 }
+                        onArchiveNotice: { archiveNotice = $0 },
+                        onRestored: { restored = $0.title },
+                        onArchiveStarted: clearNotices
                     ) { revision += 1; store.send(.load) }
                     Divider()
                 }
             } else { ProgressView("보관함 불러오는 중") }
         }
+        .onChange(of: DirectoryScope(connection.state)) { _, _ in clearNotices() }
         .task(id: WorkspaceRequest(connection.state, revision: revision)) {
             let request = WorkspaceRequest(connection.state)
             failure = nil
@@ -393,6 +416,11 @@ private struct ArchivedSessions: View {
                 failure = (error as? DomainError)?.userFacingMessageKo ?? "연결 상태를 확인하세요."
             }
         }
+    }
+
+    private func clearNotices() {
+        restored = nil
+        archiveNotice = nil
     }
 }
 
