@@ -34,8 +34,9 @@ use crate::theme::{
 use super::af_workflow_codec::{
     AfStageKind, AfWorkflowModelDefault, StartRefusalActionKind, StartRefusalBannerKo,
     af_provider_display_name, available_af_efforts_for_model, builtin_flow_label_ko,
-    clamp_af_effort_for_model, format_start_refusal_ko, lookup_workflow_default,
-    normalize_af_provider_id, parse_v2_composition_yaml, resolve_af_models_for_provider,
+    clamp_af_effort_for_model, format_start_refusal_ko, format_unfinished_start_ko,
+    lookup_workflow_default, normalize_af_provider_id, parse_v2_composition_yaml,
+    resolve_af_models_for_provider,
 };
 use super::review_slots_panel::render_preflight_banner;
 
@@ -975,12 +976,18 @@ impl AfStartModalState {
     pub fn apply_start_result(&mut self, result: Result<AfStartRunOutcome, String>) -> bool {
         self.submitting = false;
         match result {
-            Ok(AfStartRunOutcome::Started(op)) => {
+            Ok(AfStartRunOutcome::Started(op)) if op.code == 0 && !op.timed_out => {
                 self.review_preflight = op.review_preflight;
                 self.validation_error_ko = None;
                 self.refusal_banner = None;
                 self.diagnostics_open = false;
                 true
+            }
+            Ok(AfStartRunOutcome::Started(op)) => {
+                self.validation_error_ko = None;
+                self.refusal_banner = Some(format_unfinished_start_ko(&op));
+                self.diagnostics_open = false;
+                false
             }
             Ok(AfStartRunOutcome::Refused {
                 diagnostic, stderr, ..
@@ -2717,6 +2724,76 @@ mod tests {
             StartRefusalActionKind::OpenTasksPr
         );
         assert_eq!(blocked_banner.action_label_ko, Some("작업 · PR 보기"));
+    }
+
+    #[test]
+    fn start_modal_stays_open_and_explains_a_start_the_core_refused() {
+        let samples: Vec<serde_json::Value> = serde_json::from_str(include_str!(
+            "../../../../../../../design/fixtures/af-start-refusals.json"
+        ))
+        .expect("start refusal samples");
+        assert!(samples.iter().any(|sample| sample["shows"].is_null()));
+        for sample in &samples {
+            let name = &sample["name"];
+            let raw = sample["stderr"].as_str().expect("stderr").trim();
+            let mut state = AfStartModalState {
+                submitting: true,
+                ..Default::default()
+            };
+            let op: desk_protocol::AfOperationResult = serde_json::from_value(serde_json::json!({
+                "code": sample["exitCode"],
+                "stdout": sample["stdout"],
+                "stderr": sample["stderr"],
+                "timedOut": false,
+            }))
+            .expect("af operation result");
+
+            let closed = state.apply_start_result(Ok(AfStartRunOutcome::Started(Box::new(op))));
+
+            assert!(!closed, "{name}");
+            assert!(!state.submitting, "{name}");
+            assert!(!state.diagnostics_open, "{name}");
+            let banner = state.refusal_banner.as_ref().expect("refusal banner");
+            assert!(banner.raw_detail.contains(raw), "{name}: {banner:?}");
+            match sample["shows"].as_str() {
+                Some(text) => {
+                    assert_eq!(banner.summary_ko, text, "{name}");
+                    assert!(banner.finding_summaries_ko.is_empty(), "{name}: {banner:?}");
+                }
+                None => {
+                    assert_eq!(banner.summary_ko, "작업을 시작하지 못했습니다.", "{name}");
+                    assert_eq!(banner.finding_summaries_ko, [raw], "{name}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn start_modal_closes_only_for_a_start_that_finished_with_success() {
+        let finished = |code: i32, timed_out: bool| {
+            Ok(AfStartRunOutcome::Started(Box::new(
+                desk_protocol::AfOperationResult {
+                    code,
+                    timed_out,
+                    ..Default::default()
+                },
+            )))
+        };
+        let mut state = AfStartModalState::default();
+
+        assert!(!state.apply_start_result(finished(1, false)));
+        let banner = state.refusal_banner.as_ref().expect("banner without text");
+        assert_eq!(banner.finding_summaries_ko, ["종료 코드 1"]);
+
+        assert!(!state.apply_start_result(finished(0, true)));
+        let banner = state.refusal_banner.as_ref().expect("timeout banner");
+        assert_eq!(
+            banner.summary_ko,
+            "작업이 시작됐는지 확인하지 못했습니다. 작업 목록을 먼저 확인해 주세요."
+        );
+
+        assert!(state.apply_start_result(finished(0, false)));
+        assert_eq!(state.refusal_banner, None);
     }
 
     fn sample_af_start_registry(include_fourth: bool) -> ProviderRegistry {

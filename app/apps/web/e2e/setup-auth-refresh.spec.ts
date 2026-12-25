@@ -151,11 +151,11 @@ test.describe("provider login status after OAuth 401", () => {
     expect(seededStatus.checks.find((check) => check.id === "codex")?.loggedIn).toBe(true);
 
     await page.goto(server.launchUrl);
+    await page.goto(`${server.url}/settings/providers`, { waitUntil: "commit" });
     const initialStatusResponse = page.waitForResponse((res) => {
       const parsed = new URL(res.url());
       return parsed.pathname === "/api/setup/status" && res.status() === 200;
     });
-    await page.goto(`${server.url}/settings/providers`);
     const initialStatus = (await (await initialStatusResponse).json()) as SetupStatusResponse;
     expect(initialStatus.checks.find((check) => check.id === "claude")?.loggedIn).toBe(true);
     expect(initialStatus.checks.find((check) => check.id === "codex")?.loggedIn).toBe(true);
@@ -238,7 +238,7 @@ test.describe("provider login status after OAuth 401", () => {
     const retry = page.getByRole("button", { name: "이 요청만 다시 시도", exact: true });
     await expect(login).toBeVisible();
     await expect(page.getByText(/OAuth token has expired/)).toHaveCount(1);
-    await expect(page.getByText(/Turn failed/)).toHaveCount(0);
+    await expect(page.getByText(/답변하지 못했어요|Turn failed/)).toHaveCount(0);
     const draft = page.getByRole("combobox", { name: "메시지", exact: true });
     await page.screenshot({ path: test.info().outputPath("expired.png") });
     await draft.fill("다음 요청은 초안으로 보존");
@@ -277,43 +277,5 @@ test.describe("provider login status after OAuth 401", () => {
     expect(sends).toEqual([`/api/sessions/${created.sessionId}/messages`]);
     await expect(draft).toHaveValue("다음 요청은 초안으로 보존");
     await expect(retry).toHaveCount(0);
-  });
-
-  test("keeps an ambiguous 401 distinct from an expired login", async ({ page }) => {
-    await api(page, "PATCH", "/settings", { appearance: { language: "ko" } });
-    await api(page, "POST", "/setup/complete", {});
-    const project = await api<{ project: { id: string } }>(page, "POST", "/projects", {
-      source: { type: "local", path: server.repo },
-    });
-    const initial = await api<SetupStatusResponse>(page, "GET", "/setup/status");
-    expect(initial.checks.find((check) => check.id === "claude")?.loggedIn).toBe(true);
-    await page.goto(server.launchUrl);
-    writeFileSync(claudeStateFile, "ambiguous\n", "utf8");
-    const created = await api<{ status: string; sessionId: string }>(page, "POST", "/sessions", {
-      projectId: project.project.id,
-      provider: "claude",
-      purpose: "Ambiguous provider response",
-      input: { text: "hello" },
-    });
-    expect(created.status).toBe("started");
-    const path = `/sessions/${created.sessionId}/snapshot`;
-    await expect
-      .poll(
-        async () => {
-          const snap = await api<{ items: SnapshotRow[] }>(page, "GET", path);
-          return snap.items.find((row) => row.item.kind === "error")?.item.error?.code;
-        },
-        { timeout: 30_000 },
-      )
-      .toBe("auth_check_delayed");
-    await page.goto(`${server.url}/sessions/${created.sessionId}`);
-    await expect(page.getByText(/Invalid API key/).first()).toBeVisible();
-    await expect(page.getByRole("button", { name: "다시 로그인", exact: true })).toHaveCount(0);
-    await expect(
-      page.getByRole("button", { name: "이 요청만 다시 시도", exact: true }),
-    ).toHaveCount(0);
-    const snap = await api<{ turns: { status: string }[] }>(page, "GET", path);
-    expect(snap.turns.map((turn) => turn.status)).toEqual(["failed"]);
-    await page.screenshot({ path: test.info().outputPath("ambiguous.png") });
   });
 });

@@ -50,9 +50,9 @@ try {
       assert.equal(await panel.locator('[aria-pressed]').count(), 7);
       assert.equal(await panel.locator("#evLimit").inputValue(), "12");
       await action("Claude").click();
-      await action("AGY").click();
+      await action("Antigravity").click();
       assert(await action("Codex").isDisabled());
-      await action("AGY").click();
+      await action("Antigravity").click();
       await action("스킬 변경").click();
       await panel.locator("#evLimit").fill("2");
       await panel.locator("#evIdle").fill("0");

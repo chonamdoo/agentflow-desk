@@ -81,7 +81,10 @@ export function Segmented<T extends string>({
   label: string;
 }) {
   return (
-    <fieldset aria-label={label} className="seg w-fit min-w-0 items-center gap-0.5">
+    <fieldset
+      aria-label={label}
+      className="seg w-fit max-w-full min-w-0 flex-wrap items-center gap-0.5 max-sm:rounded-[var(--r-lg)]"
+    >
       {options.map((o) => (
         <button
           key={o.id}

@@ -1,5 +1,10 @@
 import { create } from "zustand";
-import { formatReviewMessage, type ReviewRange, sameRange } from "@/lib/diff-review";
+import {
+  type FileEntry,
+  formatReviewMessage,
+  type ReviewRange,
+  sameRange,
+} from "@/lib/diff-review";
 
 /** A line comment drafted in the Diff panel, waiting to be sent to the agent. */
 export interface ReviewComment {
@@ -16,6 +21,7 @@ export interface ReviewComment {
   moved?: ReviewRange;
   /** The covered diff rows, captured when the comment was started. Never changes. */
   quote: string[];
+  entry?: FileEntry;
   /** The saved text; empty until the comment is first saved. */
   body: string;
   /** The text in the open editor; undefined when the comment isn't being edited. */

@@ -11,6 +11,7 @@ use desk_protocol::{
     validate_session_question_identifier,
 };
 
+use crate::features::workflows::plan_workflow::{PlanWorkflowText, explain_plan_refusal_ko};
 use crate::session_question_card::SessionQuestionMeta;
 use crate::theme::StatusTone;
 
@@ -37,6 +38,7 @@ pub struct SwarmDecisionRequest {
     pub plan_sha: String,
     pub action: SwarmBatchDecisionAction,
     pub generation: u64,
+    pub compositions_shown: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -82,6 +84,7 @@ pub struct SwarmSlicePresentation {
     pub attempt_count: u32,
     pub acceptance_command: String,
     pub model_summary: String,
+    pub workflow: Option<PlanWorkflowText>,
     pub af_run_id: Option<String>,
     pub retryable: bool,
     pub selected_for_retry: bool,
@@ -267,6 +270,10 @@ pub fn format_swarm_error_ko(err: &DeskError) -> String {
                             .and_then(|e| e.get("code"))
                             .and_then(serde_json::Value::as_str)
                     });
+                let raw = val["error"]["message"].as_str().unwrap_or_default();
+                if let Some(text) = code.and_then(|code| explain_plan_refusal_ko(code, raw)) {
+                    return text;
+                }
                 match code {
                     Some("owner_required") => {
                         return "소유자 권한이 있는 요청만 승인·거절·재시도할 수 있어요."
@@ -870,6 +877,8 @@ impl SwarmBatchesState {
             plan_sha: batch.plan_sha.clone(),
             action,
             generation: self.project_generation,
+            compositions_shown: action == SwarmBatchDecisionAction::Approve
+                && batch.slices.iter().any(|s| s.composition.is_some()),
         })
     }
 
@@ -898,7 +907,9 @@ impl SwarmBatchesState {
                     self.action_notice = Some(SwarmActionNotice {
                         message: format!(
                             "일부 작업 시작에 실패했어요 ({}): {} (시작됨 {started_count}건)",
-                            dispatch_err.code, dispatch_err.message
+                            dispatch_err.code,
+                            explain_plan_refusal_ko(&dispatch_err.code, &dispatch_err.message)
+                                .unwrap_or(dispatch_err.message)
                         ),
                         is_error: true,
                     });
@@ -1007,7 +1018,9 @@ impl SwarmBatchesState {
                     self.action_notice = Some(SwarmActionNotice {
                         message: format!(
                             "재시도 중 오류가 발생했어요 ({}): {} · {summary}",
-                            dispatch_err.code, dispatch_err.message
+                            dispatch_err.code,
+                            explain_plan_refusal_ko(&dispatch_err.code, &dispatch_err.message)
+                                .unwrap_or(dispatch_err.message)
                         ),
                         is_error: true,
                     });
@@ -1718,6 +1731,7 @@ fn build_batch_presentation_with_resolved(
             attempt_count: slice.attempt_count,
             acceptance_command: slice.acceptance_command.clone(),
             model_summary: format_model_summary(slice),
+            workflow: slice.composition.as_ref().map(PlanWorkflowText::new),
             af_run_id: slice.trimmed_af_run_id().map(str::to_string),
             retryable,
             selected_for_retry: retryable && selected_set.contains(slice.slice_ref.trim()),
@@ -1954,6 +1968,7 @@ mod tests {
             observed_model: None,
             model_observation_status: None,
             effort: Some("medium".to_string()),
+            composition: None,
             af_run_id: af_run_id.map(str::to_string),
             board_provider: None,
             board_card_state: None,

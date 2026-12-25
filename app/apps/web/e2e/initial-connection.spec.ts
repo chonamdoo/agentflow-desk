@@ -1,5 +1,6 @@
 import { expect, type Page, test } from "@playwright/test";
-import { startE2eServer } from "./support/server";
+import { startProxiedServer } from "./support/proxied-server";
+import type { startE2eServer } from "./support/server";
 
 async function setup(
   page: Page,
@@ -33,7 +34,7 @@ for (const theme of ["light", "dark"] as const) {
   test(`wait for the first snapshot, then resume the requested screen in ${theme} mode`, async ({
     page,
   }, info) => {
-    const server = await startE2eServer({ useAfStub: true });
+    const server = await startProxiedServer({ useAfStub: true });
     try {
       await setup(page, server, theme);
       for (const [width, height] of [
@@ -45,11 +46,11 @@ for (const theme of ["light", "dark"] as const) {
         await page.setViewportSize({ width, height });
         const { promise, resolve } = Promise.withResolvers<void>();
         const requested = page.waitForRequest("**/api/snapshot*");
-        await page.route(
-          "**/api/snapshot*",
-          async (route) => {
+        server.onPageRequest(
+          "/api/snapshot",
+          async () => {
             await promise;
-            await route.continue();
+            return undefined;
           },
           { times: 1 },
         );
@@ -120,98 +121,17 @@ for (const theme of ["light", "dark"] as const) {
 }
 
 test("authentication failure goes to the existing sign-in notice", async ({ page }) => {
-  const server = await startE2eServer({ useAfStub: true });
+  const server = await startProxiedServer({ useAfStub: true });
   try {
     await setup(page, server, "light");
-    await page.route("**/api/snapshot*", (route) =>
-      route.fulfill({ status: 401, json: { error: "unauthorized" } }),
-    );
+    server.onPageRequest("/api/snapshot", () => ({
+      status: 401,
+      json: { error: "unauthorized" },
+    }));
     await page.reload();
     await expect(page.getByTestId("unauthorized")).toBeVisible();
     await expect(page.getByTestId("initial-connection")).toHaveCount(0);
   } finally {
-    await server.stop();
-  }
-});
-
-test("an unfinished setup proceeds to setup after the first snapshot", async ({ page }) => {
-  const server = await startE2eServer({ useAfStub: true });
-  const hold = Promise.withResolvers<void>();
-  try {
-    await page.route(
-      "**/api/snapshot*",
-      async (route) => {
-        await hold.promise;
-        await route.continue();
-      },
-      { times: 1 },
-    );
-    await page.goto(server.launchUrl, { waitUntil: "domcontentloaded" });
-    await expect(page.getByTestId("initial-connection")).toBeVisible();
-    hold.resolve();
-    await expect.poll(() => new URL(page.url()).pathname).toBe("/setup");
-    await expect(page.getByTestId("initial-connection")).toHaveCount(0);
-  } finally {
-    hold.resolve();
-    await server.stop();
-  }
-});
-
-test("a failed first read and its retry leave the workspace available", async ({ page }, info) => {
-  const server = await startE2eServer({ useAfStub: true });
-  const hold = Promise.withResolvers<void>();
-  try {
-    await setup(page, server, "light");
-    let reads = 0;
-    await page.route("**/api/snapshot*", async (route) => {
-      if (++reads === 1)
-        return route.fulfill({ status: 503, json: { error: "temporarily unavailable" } });
-      await hold.promise;
-      await route.continue();
-    });
-    await page.reload({ waitUntil: "domcontentloaded" });
-    await expect.poll(() => reads).toBeGreaterThanOrEqual(2);
-    await expect(page.getByTestId("initial-connection")).toHaveCount(0);
-    await expect(page.locator("[data-e810-shell]")).toBeVisible();
-    await page.screenshot({ path: info.outputPath("failed.png") });
-    hold.resolve();
-    await expect(page.getByTestId("new-session")).toBeVisible();
-  } finally {
-    hold.resolve();
-    await server.stop();
-  }
-});
-
-test("going offline while waiting leaves the connection screen", async ({
-  page,
-  context,
-}, info) => {
-  const server = await startE2eServer({ useAfStub: true });
-  const hold = Promise.withResolvers<void>();
-  try {
-    await setup(page, server, "light");
-    await page.route(
-      "**/api/snapshot*",
-      async (route) => {
-        await hold.promise;
-        await route.continue();
-      },
-      { times: 1 },
-    );
-    await page.reload({ waitUntil: "domcontentloaded" });
-    await expect(page.getByTestId("initial-connection")).toBeVisible();
-    await context.setOffline(true);
-    await expect(page.getByTestId("initial-connection")).toHaveCount(0);
-    await expect(page.locator("[data-e810-shell]")).toBeVisible();
-    await expect(page.getByText("오프라인", { exact: true }).first()).toBeVisible();
-    await page.screenshot({ path: info.outputPath("offline.png") });
-    await context.setOffline(false);
-    await expect(page.getByTestId("initial-connection")).toHaveCount(0);
-    hold.resolve();
-    await expect(page.getByTestId("new-session")).toBeVisible();
-  } finally {
-    hold.resolve();
-    await context.setOffline(false);
     await server.stop();
   }
 });

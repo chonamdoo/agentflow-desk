@@ -53,9 +53,12 @@ export function useVisibleSelection<T extends HTMLElement>() {
       remember(container);
     }
 
-    const options = { signal: controller.signal, passive: true, capture: true };
     for (const event of ["wheel", "touchstart", "pointerdown", "keydown", "input"]) {
-      viewport.addEventListener(event, stop, options);
+      viewport.addEventListener(event, stop, {
+        signal: controller.signal,
+        passive: true,
+        capture: true,
+      });
     }
     viewport.addEventListener(
       "scroll",
@@ -68,7 +71,7 @@ export function useVisibleSelection<T extends HTMLElement>() {
         if (current.scrollTop !== position && !clamped) stop();
         else if (resized) remember(current);
       },
-      options,
+      { signal: controller.signal, passive: true, capture: true },
     );
 
     reveal();
