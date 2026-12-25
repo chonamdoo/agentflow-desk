@@ -1294,9 +1294,22 @@ node -e '
       process.exit(1);
     }
   }
+  const cratesSection = adrYml.split("rust-crates:")[1]?.split("rust-test-build:")[0] || "";
+  if (!cratesSection.includes("components: rustfmt")) {
+    console.error("FAIL: rust-crates missing components: rustfmt");
+    process.exit(1);
+  }
+  if (!cratesSection.includes("pnpm install --frozen-lockfile")) {
+    console.error("FAIL: rust-crates missing pnpm install --frozen-lockfile");
+    process.exit(1);
+  }
   const shardSection = adrYml.split("rust-test-shard:")[1]?.split("web-and-e2e:")[0] || "";
   if (!shardSection.includes("dtolnay/rust-toolchain@")) {
     console.error("FAIL: rust-test-shard missing dtolnay/rust-toolchain");
+    process.exit(1);
+  }
+  if (!shardSection.includes("AFDESK_JOURNEY_RUNNER_BIN") || !shardSection.includes("AFDESK_QA_NODE_BIN")) {
+    console.error("FAIL: rust-test-shard missing helper bin env vars");
     process.exit(1);
   }
   if (!skillsYml.includes("~/.local/share/uv/python")) {
