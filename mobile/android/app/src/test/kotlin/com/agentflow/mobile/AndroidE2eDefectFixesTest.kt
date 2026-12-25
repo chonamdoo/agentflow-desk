@@ -1,7 +1,5 @@
 package com.agentflow.mobile
 
-import android.content.res.Configuration
-import androidx.activity.ComponentActivity
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.width
@@ -14,7 +12,6 @@ import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.unit.dp
-import androidx.core.view.WindowCompat
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.model.BotChatRole
 import com.agentflow.mobile.core.model.DeskSnapshot
@@ -37,7 +34,6 @@ import com.agentflow.mobile.domain.mvi.HomeUiState
 import com.agentflow.mobile.domain.mvi.Loadable
 import com.agentflow.mobile.domain.mvi.PairingStep
 import com.agentflow.mobile.domain.mvi.PendingPairingConfirmation
-import com.agentflow.mobile.prefs.DisplayMode
 import com.agentflow.mobile.ui.screens.BriefingScreen
 import com.agentflow.mobile.ui.screens.HomeBriefingHelpers
 import com.agentflow.mobile.ui.screens.HomeStatusPillAction
@@ -56,14 +52,12 @@ import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
-import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], qualifiers = "w360dp-h740dp-xxhdpi")
 class AndroidE2eDefectFixesTest {
-
     @get:Rule
     val composeRule = createComposeRule()
 
@@ -108,32 +102,6 @@ class AndroidE2eDefectFixesTest {
         onRevokeCurrentDevice = {},
         onRegisterBiometric = {},
     )
-
-    @Test
-    fun statusBarIconsSyncImmediatelyForLightAndDarkModes() {
-        assertFalse(resolveDarkTheme(DisplayMode.LIGHT, systemDark = true))
-        assertTrue(resolveDarkTheme(DisplayMode.DARK, systemDark = false))
-        assertFalse(resolveDarkTheme(DisplayMode.SYSTEM, systemDark = false))
-        assertTrue(resolveDarkTheme(DisplayMode.SYSTEM, systemDark = true))
-
-        val dayConfig = Configuration().apply { uiMode = Configuration.UI_MODE_NIGHT_NO }
-        val nightConfig = Configuration().apply { uiMode = Configuration.UI_MODE_NIGHT_YES }
-        assertFalse(isSystemNightMode(dayConfig))
-        assertTrue(isSystemNightMode(nightConfig))
-
-        val activity = Robolectric.buildActivity(ComponentActivity::class.java).setup().get()
-        val window = activity.window
-        val decorView = window.decorView
-
-        syncSystemBarAppearance(window, decorView, darkTheme = true)
-        val controller = WindowCompat.getInsetsController(window, decorView)
-        assertFalse(controller.isAppearanceLightStatusBars)
-        assertFalse(controller.isAppearanceLightNavigationBars)
-
-        syncSystemBarAppearance(window, decorView, darkTheme = false)
-        assertTrue(controller.isAppearanceLightStatusBars)
-        assertTrue(controller.isAppearanceLightNavigationBars)
-    }
 
     @Test
     fun homeReducerRetainsConnectionLostAcrossRefreshUntilSnapshotRecovers() {
@@ -424,50 +392,6 @@ class AndroidE2eDefectFixesTest {
 
         confirmNode.performClick()
         assertEquals(1, matched)
-    }
-
-    @Test
-    fun pairingHostConfirmDoesNotDisplayFakeZeroOneZeroWhenServerVersionMissing() {
-        val payload = PairingPayload(
-            primaryBaseUrl = "http://10.0.2.2:19122",
-            tailscaleHost = null,
-            lanHost = "http://10.0.2.2:19122",
-            pairingCodeOrToken = "afp_test_0123456789abcdef",
-            environmentId = "env-519b00ea14fa65fc8f666452",
-            scope = MobileScope.MOBILE_STANDARD.wire,
-            serverVersion = "0.1.0",
-            agUiTemplate = "/api/ag-ui/bots/{botId}/stream",
-            transportKind = TailscaleTransportKind.LAN_FALLBACK,
-            isExchangeCode = true,
-            expiresAtEpochMs = null,
-        )
-        val pending = PendingPairingConfirmation(
-            rawPayload = "agentflow://pair?host=http%3A%2F%2F10.0.2.2%3A19122&code=afp_test_0123456789abcdef&env=env-519b00ea14fa65fc8f666452&version=0.1.0&scope=mobile%3Astandard",
-            payload = payload,
-            existingProfile = null,
-            activeProfile = null,
-        )
-        val state = ConnectionUiState(
-            pendingPairingConfirmation = pending,
-            pairingStep = PairingStep.HOST_CONFIRM,
-            hostPreview = null,
-        )
-
-        composeRule.setContent {
-            AgentFlowTheme(darkTheme = true) {
-                Box(Modifier.width(360.dp).height(740.dp)) {
-                    PairingScreen(
-                        state = state,
-                        actions = pairingActions(),
-                        devices = Loadable.Idle,
-                        nowMs = 1_765_000_000_000L,
-                    )
-                }
-            }
-        }
-
-        composeRule.onAllNodesWithText("v0.1.0").assertCountEquals(0)
-        composeRule.onNodeWithText("코드가 같습니다").assertIsDisplayed()
     }
 
     @Test

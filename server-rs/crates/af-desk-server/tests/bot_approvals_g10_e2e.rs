@@ -2,7 +2,7 @@
 
 use std::fs;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -2411,4 +2411,173 @@ async fn session_question_r1_hydration_liveness_retry_and_auth_e2e() {
     assert_eq!(retry_replay_resp["idempotentReplay"], true);
 
     h.shutdown().await;
+}
+
+#[tokio::test]
+async fn bulk_dismiss_from_an_old_screen_keeps_a_finished_notice_finished_e2e() {
+    let h = Harness::start("inbox-bulk").await;
+    let p = h.port();
+    let db = h.db();
+    db.with_conn(|conn| {
+        for id in ["inbox-bulk-open", "inbox-bulk-done"] {
+            conn.execute(
+                "INSERT INTO inbox_items (id, kind, status, priority, notify, title, created_at, updated_at) VALUES (?1, 'message', 'open', 'normal', 'needs_you', ?1, '2026-12-23T00:00:00Z', '2026-12-23T00:00:00Z')",
+                [id],
+            )?;
+        }
+        Ok(())
+    })
+    .expect("seed inbox items");
+    let status_of = |id: &str| db.get_inbox_item(id).expect("inbox item").status;
+
+    let (st, finished) = req_json(
+        p,
+        "POST",
+        "/api/inbox/inbox-bulk-done/resolve",
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{finished}");
+
+    let ids = json!({ "ids": ["inbox-bulk-open", "inbox-bulk-done"] });
+    let (st, dismissed) = req_json(p, "POST", "/api/inbox/dismiss", Some(ids.clone())).await;
+    assert_eq!(st, StatusCode::OK, "{dismissed}");
+    assert_eq!(dismissed["updated"], 1);
+    assert_eq!(status_of("inbox-bulk-open"), "dismissed");
+    assert_eq!(status_of("inbox-bulk-done"), "resolved");
+
+    let (st, restored) = req_json(p, "POST", "/api/inbox/restore", Some(ids)).await;
+    assert_eq!(st, StatusCode::OK, "{restored}");
+    assert_eq!(restored["updated"], 1);
+    assert_eq!(status_of("inbox-bulk-open"), "open");
+    assert_eq!(status_of("inbox-bulk-done"), "resolved");
+    h.shutdown().await;
+}
+
+fn approval_inserts_without_announcement(source: &str) -> (usize, Vec<usize>) {
+    let lines: Vec<&str> = source.lines().collect();
+    let inserts: Vec<usize> = (0..lines.len())
+        .filter(|&i| {
+            lines[i]
+                .split("INTO bot_approvals")
+                .skip(1)
+                .any(|rest| !rest.starts_with(|c: char| c == '_' || c.is_alphanumeric()))
+        })
+        .collect();
+    let mut checked = 0;
+    let mut silent = Vec::new();
+    for (n, &at) in inserts.iter().enumerate() {
+        let item = (0..=at)
+            .rev()
+            .find(|&i| lines[i].starts_with(char::is_alphabetic))
+            .unwrap_or(0);
+        let in_test_module =
+            item > 0 && lines[item].starts_with("mod ") && lines[item - 1] == "#[cfg(test)]";
+        let values = (at..lines.len())
+            .find(|&i| lines[i].contains("VALUES"))
+            .map_or(at, |i| (i + 1).min(lines.len() - 1));
+        let statement = lines[at..=values].join(" ");
+        if in_test_module || (statement.contains("'approved'") && !statement.contains("'pending'"))
+        {
+            continue;
+        }
+        checked += 1;
+        let indent = (0..=at)
+            .rev()
+            .map(|i| lines[i])
+            .find(|line| {
+                let code = line.trim_start();
+                code.contains("fn ")
+                    && ["fn ", "pub", "async ", "const ", "unsafe "]
+                        .iter()
+                        .any(|start| code.starts_with(start))
+            })
+            .map_or(0, |line| line.len() - line.trim_start().len());
+        let close = format!("{}}}", " ".repeat(indent));
+        let end = (at..lines.len())
+            .find(|&i| lines[i] == close)
+            .unwrap_or(lines.len());
+        let end = inserts.get(n + 1).map_or(end, |&next| next.min(end));
+        if !lines[at..end]
+            .iter()
+            .any(|line| line.contains("\"bot.approval.created\""))
+        {
+            silent.push(at + 1);
+        }
+    }
+    (checked, silent)
+}
+
+fn product_sources(dir: &Path, out: &mut Vec<PathBuf>) {
+    for entry in fs::read_dir(dir).expect("read source folder") {
+        let path = entry.expect("source entry").path();
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        if path.is_dir() {
+            if name != "tests" {
+                product_sources(&path, out);
+            }
+        } else if name.ends_with(".rs") && name != "tests.rs" {
+            out.push(path);
+        }
+    }
+}
+
+#[test]
+fn every_new_waiting_approval_is_announced_where_it_is_saved() {
+    let announced = "impl Db {\n    pub fn ask(&self) {\n        tx.execute(\n            \"INSERT INTO bot_approvals (status) \\\n             VALUES ('pending')\",\n        )?;\n        append(\"bot.approval.created\");\n    }\n}\n";
+    let silent = announced.replace("bot.approval.created", "connector.send_requested");
+    let elsewhere = format!("{silent}\nfn later() {{\n    append(\"bot.approval.created\");\n}}\n");
+    let twice = announced.replace(
+        "        append(",
+        "        tx.execute(\"INSERT INTO bot_approvals VALUES (?1)\")?;\n        append(",
+    );
+    let already_approved = silent.replace("'pending'", "'approved'");
+    let test_only = format!("#[cfg(test)]\nmod tests {{\n{silent}");
+    let other_table = silent.replace("bot_approvals", "bot_approvals_archive");
+    for (sample, expected) in [
+        (announced, (1, vec![])),
+        (silent.as_str(), (1, vec![4])),
+        (elsewhere.as_str(), (1, vec![4])),
+        (twice.as_str(), (2, vec![4])),
+        (already_approved.as_str(), (0, vec![])),
+        (other_table.as_str(), (0, vec![])),
+    ] {
+        assert_eq!(
+            approval_inserts_without_announcement(sample),
+            expected,
+            "{sample}"
+        );
+    }
+    let indented_test = test_only.replace("\nimpl Db {", "\n    impl Db {");
+    assert_eq!(
+        approval_inserts_without_announcement(&indented_test),
+        (0, vec![])
+    );
+
+    let crates = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..");
+    let mut files = Vec::new();
+    for entry in fs::read_dir(&crates).expect("read crates") {
+        let src = entry.expect("crate").path().join("src");
+        if src.is_dir() {
+            product_sources(&src, &mut files);
+        }
+    }
+    let mut checked = 0;
+    let mut silent = Vec::new();
+    for file in &files {
+        let (found, lines) =
+            approval_inserts_without_announcement(&fs::read_to_string(file).expect("read source"));
+        checked += found;
+        silent.extend(
+            lines
+                .into_iter()
+                .map(|line| format!("{}:{line}", file.display())),
+        );
+    }
+    assert!(checked > 0, "no approval insert was found");
+    assert!(
+        silent.is_empty(),
+        "send bot.approval.created in the same function as the new bot_approvals row:\n{}",
+        silent.join("\n")
+    );
 }

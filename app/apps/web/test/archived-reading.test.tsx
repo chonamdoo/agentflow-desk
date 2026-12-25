@@ -119,14 +119,35 @@ describe("reading an archived conversation", () => {
     },
   );
 
-  it("points an archived PM chat at the current one instead of restoring it", async () => {
+  it("offers to restore an archived PM chat and links to the current one", async () => {
     const client = createMockClient();
     const session = await archive(client, (s) => s.role === "pm" && Boolean(s.projectId));
+    const unarchive = vi.spyOn(client, "unarchiveSession").mockResolvedValue(undefined as never);
+    renderWithClient(<ThreadView sessionId={session.id} />, client, { withRouter: true });
+    const notice = await screen.findByTestId("archived-notice");
+    expect(notice.textContent).toContain(t("thread.archivedReadonly"));
+    expect(screen.getByRole("link", { name: t("thread.openCurrentPm") }).getAttribute("href")).toBe(
+      `/projects/${session.projectId}/pm`,
+    );
+    fireEvent.click(screen.getByRole("button", { name: t("thread.unarchive") }));
+    await waitFor(() => expect(unarchive).toHaveBeenCalledWith(session.id));
+    expect(screen.queryByRole("combobox")).toBeNull();
+  });
+
+  it("points an archived main chat at the current orchestrator session", async () => {
+    const client = createMockClient();
+    const session = await archive(client, (s) => s.role === "orchestrator");
+    const snapshot = await client.getSnapshot();
+    const currentId = "s-orch-current";
+    vi.spyOn(client, "getSnapshot").mockResolvedValue({
+      ...snapshot,
+      roleSessions: { orchestrator: currentId, pms: snapshot.roleSessions?.pms ?? {} },
+    });
     renderWithClient(<ThreadView sessionId={session.id} />, client, { withRouter: true });
     const notice = await screen.findByTestId("archived-notice");
     expect(notice.textContent).toContain(t("thread.archivedRole"));
-    expect(screen.getByRole("link", { name: t("thread.openCurrentPm") }).getAttribute("href")).toBe(
-      `/projects/${session.projectId}/pm`,
+    expect(screen.getByRole("link", { name: t("thread.openCurrent") }).getAttribute("href")).toBe(
+      `/sessions/${currentId}`,
     );
     expect(screen.queryByRole("button", { name: t("thread.unarchive") })).toBeNull();
     expect(screen.queryByRole("combobox")).toBeNull();

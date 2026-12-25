@@ -9,7 +9,7 @@ export function useFollowRoleChat() {
   const router = useRouter({ warn: false });
   const queryClient = useQueryClient();
   const { t } = useI18n();
-  return async (sentFrom: Session) => {
+  return async (sentFrom: Session, receivedBy: string) => {
     await queryClient.invalidateQueries({ queryKey: snapshotKey });
     if (router?.state.location.pathname === `/sessions/${sentFrom.id}`) {
       if (sentFrom.role === "pm" && sentFrom.projectId) {
@@ -18,7 +18,10 @@ export function useFollowRoleChat() {
           params: { projectId: sentFrom.projectId },
         });
       } else {
-        await router.navigate({ to: "/" });
+        await router.navigate({
+          to: "/sessions/$sessionId",
+          params: { sessionId: receivedBy },
+        });
       }
     }
     toast(t(sentFrom.role === "pm" ? "thread.movedToPm" : "thread.movedToCurrent"));

@@ -1,6 +1,6 @@
 import type { Session, Snapshot } from "@codeden/contracts";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { useNavigate } from "@tanstack/react-router";
+import { useNavigate, useRouter } from "@tanstack/react-router";
 import { useState } from "react";
 import { toast } from "sonner";
 import {
@@ -46,13 +46,18 @@ export function startFreshBlocked(
   return null;
 }
 
-/** The role chat's own page: the orchestrator's home or the project's PM. */
+/** The role chat's own page: the project's PM, or the orchestrator's conversation. */
 function useOpenRoleChat() {
   const navigate = useNavigate();
-  return (session: Session) =>
-    session.role === "pm" && session.projectId
-      ? navigate({ to: "/projects/$projectId/pm", params: { projectId: session.projectId } })
-      : navigate({ to: "/" });
+  const router = useRouter();
+  return (session: Session) => {
+    if (session.role === "pm" && session.projectId) {
+      return navigate({ to: "/projects/$projectId/pm", params: { projectId: session.projectId } });
+    }
+    if (router.state.location.pathname !== "/home") {
+      return navigate({ to: "/sessions/$sessionId", params: { sessionId: session.id } });
+    }
+  };
 }
 
 /**
@@ -113,7 +118,7 @@ export function useStartFresh(session: Session, running: boolean) {
       });
       void queryClient.invalidateQueries({ queryKey: snapshotKey });
       setConfirming(false);
-      void openRoleChat(session);
+      void openRoleChat(freshSession);
       const { projectId } = session;
       if (openWork && projectId) {
         const { left, tasks } = openWork;

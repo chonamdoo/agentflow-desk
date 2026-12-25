@@ -265,7 +265,7 @@ export function useSessionActions(session: Session) {
       void queryClient.invalidateQueries({ queryKey: snapshotKey });
       const where = isWorkTaskSession(session)
         ? t("thread.restoredWork")
-        : isSideChatSession(session)
+        : isSideChatSession(session) || session.role === "pm" || session.role === "orchestrator"
           ? undefined
           : t("thread.restoredList");
       toast.success(t("thread.restored", { title: session.title ?? session.purpose }), {

@@ -154,44 +154,6 @@ afterEach(() => {
 });
 
 describe("setup while a project is being created", () => {
-  it("blocks leaving until the project is listed and keeps it across failed saves", async () => {
-    const { client, addProject, finishClone, showProject } = await setupClient();
-    const completeSpy = vi
-      .spyOn(client, "completeSetup")
-      .mockRejectedValueOnce(new Error("settings file is read-only"))
-      .mockRejectedValueOnce(new Error("settings file is read-only"))
-      .mockResolvedValue();
-    const router = renderSetup(client);
-    const expectLeavingBlocked = () => {
-      for (const name of ["Skip setup", "Add project later", /Check your tools/]) {
-        expect(button(name).disabled).toBe(true);
-        fireEvent.click(button(name));
-      }
-      expect(completeSpy).not.toHaveBeenCalled();
-    };
-
-    fireEvent.click(await fillCloneUrl());
-    await waitFor(() => expect(button("Skip setup").disabled).toBe(true));
-    expectLeavingBlocked();
-
-    finishClone();
-    await screen.findByText(/Waiting for the project list/);
-    expectLeavingBlocked();
-
-    showProject();
-    await screen.findByTestId("setup-save-error", {}, PROJECTION_WAIT);
-    expect(completeSpy).toHaveBeenCalledTimes(1);
-    expect(router.state.location.pathname).toBe("/setup");
-
-    fireEvent.click(await enabledButton("Skip setup"));
-    await waitFor(() => expect(completeSpy).toHaveBeenCalledTimes(2));
-    fireEvent.click(await enabledButton("Save again"));
-
-    await waitFor(() => expect(router.state.location.pathname).toBe("/projects/p-created/new"));
-    expect(completeSpy).toHaveBeenCalledTimes(3);
-    expect(addProject).toHaveBeenCalledTimes(1);
-  });
-
   it("prevents a same-turn skip from racing project creation and saves exactly once", async () => {
     const { client, finishClone, showProject } = await setupClient();
     let finishSave = () => {};

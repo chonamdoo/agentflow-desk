@@ -27,7 +27,7 @@ import { useProjectArchived, useSnapshotData } from "@/lib/queries";
 import { useFollowRoleChat } from "@/lib/role-chat-moved";
 import { sendErrorText, sendToSession } from "@/lib/send-to-session";
 import { matchesCombo, shortcut } from "@/lib/shortcuts";
-import { useSideChatEntry } from "@/lib/side-chat";
+import { useOpenSideChat, useSideChatEntry } from "@/lib/side-chat";
 import { cn } from "@/lib/utils";
 import { parseSplitDraft, splitRequest, workTasksAvailable } from "@/lib/work-tasks";
 import { type Draft, draftActionAllowed, getDraft, useComposerStore } from "@/stores/composer";
@@ -372,7 +372,7 @@ export function SessionComposer({
     useConnectionStore((s) => draftsLocked(s) || s.hostMode !== "normal") ||
     !!missingContext ||
     projects.some((p) => p.id === session.projectId && (p.killSwitch || p.archivedAt));
-  const openSideChat = useLayoutStore((s) => s.openSideChat);
+  const goToSideChat = useOpenSideChat();
   const sideChatEntry = useSideChatEntry(session);
   const [sideChatPending, setSideChatPending] = useState(false);
   const [validatingSession, setValidatingSession] = useState<{
@@ -453,7 +453,7 @@ export function SessionComposer({
       const moved = receivedBy !== targetSessionId;
       if (sendMode === "steer" && !moved) toast(t("composer.sentToRunningTurn"));
       delivered?.(targetProjectId);
-      if (moved) await followRoleChat(targetSession);
+      if (moved) await followRoleChat(targetSession, receivedBy);
     },
     onError: (e, { epoch, deferClear }, restore) => {
       if (epoch !== getComposerDraftAuthEpoch()) return;
@@ -580,10 +580,14 @@ export function SessionComposer({
       inFlightSendSessionsRef.current.add(targetSessionId);
       const restore = clearSubmittedDraft(targetSessionId, submittedDraft, epoch);
       setSideChatPending(true);
+      const askedFrom = window.location.pathname + window.location.search;
       void client
         .startSideChat(targetSessionId, parsed.question ? { question: parsed.question } : {})
         .then((res) => {
-          if (epoch === getComposerDraftAuthEpoch()) openSideChat(targetSessionId, res.sessionId);
+          if (epoch !== getComposerDraftAuthEpoch()) return;
+          const onThatChat = useLayoutStore.getState().shellSessionId === targetSessionId;
+          if (onThatChat || window.location.pathname + window.location.search === askedFrom)
+            goToSideChat(targetSessionId, res.sessionId);
         })
         .catch((e: Error) => {
           if (epoch !== getComposerDraftAuthEpoch()) return;

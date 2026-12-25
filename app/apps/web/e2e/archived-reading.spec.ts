@@ -238,7 +238,7 @@ test("a message to a main chat that was just archived is followed home", async (
     await page.getByRole("button", { name: "전송", exact: true }).click();
     const { sessionId } = await (await answered).json();
     expect(sessionId).not.toBe(before);
-    await expect(page).toHaveURL(`${server.url}/`);
+    await expect(page).toHaveURL(new RegExp(`/sessions/${sessionId}$`));
     await expect(page.getByText("이전 대화가 보관돼서 지금 대화로 보냈어요.")).toBeVisible();
     await expect(page.getByRole("main").getByText("오늘 할 일을 알려 줘")).toBeVisible();
     await expect(page.getByTestId("archived-notice")).toHaveCount(0);

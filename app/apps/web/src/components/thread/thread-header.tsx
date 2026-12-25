@@ -48,6 +48,7 @@ import { useRightPanelView } from "@/lib/right-panel";
 import { useSessionActions } from "@/lib/session-actions";
 import { hasRightPanel } from "@/lib/session-workspace";
 import { formatCombo, shortcut } from "@/lib/shortcuts";
+import { useToggleRightPanel } from "@/lib/side-chat";
 import { cn } from "@/lib/utils";
 import { useViewport } from "@/lib/viewport";
 import { countStatus } from "@/lib/work-tasks";
@@ -132,6 +133,7 @@ export function ThreadHeader({
   const viewport = useViewport();
   const { t } = useI18n();
   const { work, open: panelOpen } = useRightPanelView(session);
+  const togglePanel = useToggleRightPanel();
   const needsYou = work.board && !panelOpen ? countStatus(work.board.tasks, "needs_review") : 0;
   // Stop, archive and unarchive are shared with the sidebar's session row menu.
   const actions = useSessionActions(session);
@@ -236,7 +238,7 @@ export function ThreadHeader({
                   "relative text-muted-foreground",
                   panelOpen && "bg-accent text-foreground",
                 )}
-                onClick={() => layout.toggleRight(!panelOpen, session.id)}
+                onClick={() => togglePanel(!panelOpen, session.id)}
                 aria-label={
                   needsYou > 0
                     ? t("work.toggleNeeds", { count: needsYou })

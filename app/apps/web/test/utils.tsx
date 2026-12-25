@@ -6,10 +6,28 @@ import {
   RouterProvider,
 } from "@tanstack/react-router";
 import { render } from "@testing-library/react";
-import type { ReactElement } from "react";
+import { type ReactElement, type ReactNode, useState } from "react";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { ClientProvider, type CodeDenClient } from "@/lib/api";
 import { createMockClient } from "@/lib/api/mock";
+
+export function ClientWrapper({ children }: { children: ReactNode }) {
+  const [client] = useState(() => createMockClient());
+  const [queryClient] = useState(
+    () =>
+      new QueryClient({
+        defaultOptions: {
+          queries: { retry: false, gcTime: Number.POSITIVE_INFINITY },
+          mutations: { retry: false },
+        },
+      }),
+  );
+  return (
+    <ClientProvider client={client}>
+      <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+    </ClientProvider>
+  );
+}
 
 /**
  * Render with the client, query and tooltip providers the app uses. `withRouter` mounts the
