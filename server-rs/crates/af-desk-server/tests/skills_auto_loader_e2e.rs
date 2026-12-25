@@ -3244,7 +3244,7 @@ async fn three_providers_enforce_readonly_skills_dir_no_write_and_no_mcp_leak() 
                 assert!(plan.skill_mcp.is_none());
                 assert!(plan.extra_readable_dirs.contains(&staged_dir));
                 let staged_skill = staged_dir
-                    .join("coding-and-review-principles@1.1.0")
+                    .join("coding-and-review-principles@1.2.0")
                     .join("SKILL.md");
                 let options = json!([
                     { "optionId": "allow", "kind": "allow_once" },

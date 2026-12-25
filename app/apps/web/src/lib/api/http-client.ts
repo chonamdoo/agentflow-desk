@@ -390,13 +390,15 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
       },
     },
     projectMaterials: {
-      list: (projectId, opts = {}) => {
+      list: (projectId, opts = {}, callOpts) => {
         const params = new URLSearchParams();
         if (opts.limit !== undefined) params.set("limit", String(opts.limit));
         if (opts.q !== undefined && opts.q.trim().length > 0) params.set("q", opts.q.trim());
         const qs = params.size ? `?${params}` : "";
-        return get(`/projects/${enc(projectId)}/materials${qs}`, (v) =>
-          ProjectMaterialsListResponse.parse(v),
+        return get(
+          `/projects/${enc(projectId)}/materials${qs}`,
+          (v) => ProjectMaterialsListResponse.parse(v),
+          callOpts?.signal ? { signal: callOpts.signal } : undefined,
         );
       },
       preview: (projectId, materialId, opts = {}) => {

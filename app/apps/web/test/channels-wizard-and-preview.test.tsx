@@ -296,6 +296,85 @@ describe("Channels Wizard, Email/Social Gate, Bindings & Outbound Send Preview",
     });
   });
 
+  it("keeps a late list of the previous bot off the screen of the next bot", async () => {
+    let releaseFirst = () => {};
+    const firstHeld = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    let firstAnswered = false;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const first = String(input).includes("/bots/bot-1/");
+        if (first) await firstHeld;
+        const botId = first ? "bot-1" : "bot-2";
+        const response = new Response(
+          JSON.stringify({
+            bindings: [{ botId, connectorId: `of-${botId}`, mode: "read_only" }],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+        if (first) firstAnswered = true;
+        return response;
+      }),
+    );
+
+    const view = render(<BotConnectorBindings botId="bot-1" connectors={[makeConnector()]} />);
+    view.rerender(<BotConnectorBindings botId="bot-2" connectors={[makeConnector()]} />);
+    await screen.findByText("of-bot-2");
+
+    releaseFirst();
+    await waitFor(() => expect(firstAnswered).toBe(true));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(screen.queryByText("of-bot-1")).toBeNull();
+    expect(screen.getByText("of-bot-2")).toBeTruthy();
+  });
+
+  it("keeps a late list of the same bot off the screen after a newer list", async () => {
+    let releaseFirst = () => {};
+    const firstHeld = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    let listCalls = 0;
+    let firstAnswered = false;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+        if (init?.method === "PUT") {
+          return new Response(
+            JSON.stringify({
+              binding: { botId: "bot-1", connectorId: "saved-link", mode: "read_only" },
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        listCalls += 1;
+        const first = listCalls === 1;
+        if (first) await firstHeld;
+        const connectorId = first ? "stale-link" : "saved-link";
+        const response = new Response(
+          JSON.stringify({
+            bindings: [{ botId: "bot-1", connectorId, mode: "read_only" }],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+        if (first) firstAnswered = true;
+        return response;
+      }),
+    );
+
+    render(<BotConnectorBindings botId="bot-1" connectors={[makeConnector()]} />);
+    await waitFor(() => expect(listCalls).toBe(1));
+    fireEvent.click(screen.getByTestId("binding-save-btn"));
+    await screen.findByText("saved-link");
+
+    releaseFirst();
+    await waitFor(() => expect(firstAnswered).toBe(true));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(screen.queryByText("stale-link")).toBeNull();
+    expect(screen.getByText("saved-link")).toBeTruthy();
+  });
+
   it("imports credentials.json in self-hosted Gmail OAuth flow without exposing secret in DOM", async () => {
     const openSpy = vi.spyOn(window, "open").mockImplementation(() => null);
     let capturedBody: Record<string, unknown> | null = null;
