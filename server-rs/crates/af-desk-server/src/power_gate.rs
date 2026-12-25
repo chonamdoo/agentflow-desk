@@ -5,14 +5,17 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+#[cfg(any(test, not(all(target_os = "macos", feature = "test-support"))))]
 use tokio::process::Command as TokioCommand;
 use tokio::sync::{Mutex as AsyncMutex, watch};
+#[cfg(any(test, not(all(target_os = "macos", feature = "test-support"))))]
 use tokio::time::timeout;
 
 #[cfg(target_os = "macos")]
 const DEFAULT_SETTLE_COOLDOWN_MS: u64 = 10_000;
 #[cfg(any(target_os = "macos", test))]
 const DEFAULT_PROBE_TTL_MS: u64 = 1_000;
+#[cfg(any(test, not(all(target_os = "macos", feature = "test-support"))))]
 const MACOS_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 #[cfg(target_os = "macos")]
 const MACOS_POLL_INTERVAL: Duration = Duration::from_secs(5);
@@ -289,6 +292,7 @@ impl PmsetSystemState {
     }
 }
 
+#[cfg(any(test, not(all(target_os = "macos", feature = "test-support"))))]
 fn parse_pmset_systemstate(raw: &str) -> Option<PmsetSystemState> {
     let (mut has_caps, mut has_graphics, mut power_state) = (false, false, None);
     for line in raw.lines().map(str::trim) {
@@ -325,6 +329,7 @@ impl IoregRootDomainState {
     }
 }
 
+#[cfg(any(test, not(all(target_os = "macos", feature = "test-support"))))]
 fn extract_ioreg_rhs<'a>(line: &'a str, key: &str) -> Option<&'a str> {
     Some(
         line.trim()
@@ -335,20 +340,24 @@ fn extract_ioreg_rhs<'a>(line: &'a str, key: &str) -> Option<&'a str> {
     )
 }
 
+#[cfg(any(test, not(all(target_os = "macos", feature = "test-support"))))]
 fn extract_quoted_value(line: &str, key: &str) -> Option<String> {
     let rest = extract_ioreg_rhs(line, key)?.strip_prefix('"')?;
     Some(rest[..rest.find('"')?].to_string())
 }
 
+#[cfg(any(test, not(all(target_os = "macos", feature = "test-support"))))]
 fn extract_u64_value(line: &str, key: &str) -> Option<u64> {
     take_digits(extract_ioreg_rhs(line, key)?)?.parse().ok()
 }
 
+#[cfg(any(test, not(all(target_os = "macos", feature = "test-support"))))]
 fn take_digits(s: &str) -> Option<&str> {
     let end = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
     (end > 0).then_some(&s[..end])
 }
 
+#[cfg(any(test, not(all(target_os = "macos", feature = "test-support"))))]
 fn parse_ioreg_root_domain(raw: &str) -> Option<IoregRootDomainState> {
     if !raw.contains("IOPMrootDomain") {
         return None;
@@ -379,6 +388,7 @@ fn parse_ioreg_root_domain(raw: &str) -> Option<IoregRootDomainState> {
     })
 }
 
+#[cfg(any(test, not(all(target_os = "macos", feature = "test-support"))))]
 fn parse_sysctl_field(raw: &str, name: &str) -> Option<u64> {
     let tail = raw[raw.find(name)? + name.len()..]
         .trim_start()
@@ -386,6 +396,7 @@ fn parse_sysctl_field(raw: &str, name: &str) -> Option<u64> {
     take_digits(tail.trim_start())?.parse().ok()
 }
 
+#[cfg(any(test, not(all(target_os = "macos", feature = "test-support"))))]
 fn parse_sysctl_waketime_ms(raw: &str) -> Option<u64> {
     let secs = parse_sysctl_field(raw, "sec")?;
     if secs == 0 {
@@ -600,6 +611,7 @@ impl PowerStateProvider for MacOsPowerStateProvider {
     }
 }
 
+#[cfg(any(test, not(all(target_os = "macos", feature = "test-support"))))]
 async fn run_command_stdout(program: &str, args: &[&str]) -> Option<String> {
     let mut cmd = TokioCommand::new(program);
     crate::vault::scrub_child_command_env(&mut cmd);
@@ -618,7 +630,30 @@ async fn run_command_stdout(program: &str, args: &[&str]) -> Option<String> {
     String::from_utf8(output.stdout).ok()
 }
 
+#[cfg(all(target_os = "macos", any(test, feature = "test-support")))]
 async fn run_macos_power_probe() -> Option<MacOsProbeSample> {
+    Some(MacOsProbeSample {
+        pmset: PmsetSystemState {
+            power_state: 4,
+            has_graphics: true,
+        },
+        ioreg: IoregRootDomainState {
+            sleep_wake_uuid: None,
+            wake_type: None,
+            system_capabilities: Some(15),
+            current_power_state: Some(4),
+        },
+        wake_time_ms: 0,
+    })
+}
+
+#[cfg(not(all(target_os = "macos", any(test, feature = "test-support"))))]
+async fn run_macos_power_probe() -> Option<MacOsProbeSample> {
+    probe_macos_host().await
+}
+
+#[cfg(any(test, not(all(target_os = "macos", feature = "test-support"))))]
+async fn probe_macos_host() -> Option<MacOsProbeSample> {
     let (pmset_out, ioreg_out, sysctl_out) = tokio::join!(
         run_command_stdout("/usr/bin/pmset", &["-g", "systemstate"]),
         run_command_stdout(
@@ -1518,6 +1553,10 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn macos_host_wake_probe_and_caffeinate_hold_leave_zero_leaks() {
+        assert!(
+            super::probe_macos_host().await.is_some(),
+            "macOS host probe must return a sample"
+        );
         let gate = PowerGate::new();
         gate.refresh().await;
         let snap = gate.power().snapshot();

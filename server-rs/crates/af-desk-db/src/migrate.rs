@@ -110,7 +110,11 @@ impl DeskDb {
         let data_dir = db_path.parent().filter(|p| !p.as_os_str().is_empty());
         let personal_assist_ready = if seeded {
             configure_connection(&conn)?;
-            finish_connection(&conn, data_dir)?
+            #[cfg(any(test, feature = "test-support"))]
+            let ready = template::finish_seeded_connection(&conn)?;
+            #[cfg(not(any(test, feature = "test-support")))]
+            let ready = finish_connection(&conn, data_dir)?;
+            ready
         } else {
             init_connection(&conn, migrations_dir, data_dir)?
         };
@@ -126,13 +130,58 @@ impl DeskDb {
     }
 
     pub fn open_in_memory(migrations_dir: Option<&Path>) -> Result<Self, DbError> {
-        let conn = Connection::open_in_memory()?;
-        let personal_assist_ready = init_connection(&conn, migrations_dir, None)?;
+        #[cfg(any(test, feature = "test-support"))]
+        let (conn, personal_assist_ready) = template::open_in_memory_seeded(migrations_dir)?;
+        #[cfg(not(any(test, feature = "test-support")))]
+        let (conn, personal_assist_ready) = {
+            let conn = Connection::open_in_memory()?;
+            let ready = init_connection(&conn, migrations_dir, None)?;
+            (conn, ready)
+        };
         Ok(Self {
             personal_assist_ready,
             personal_boot_cleanup_done: false,
             conn: Arc::new(Mutex::new(conn)),
             path: None,
+            migrations_dir: migrations_dir.map(Path::to_path_buf),
+            last_access_ms: Arc::new(AtomicI64::new(Utc::now().timestamp_millis())),
+            protected_login_dirs: None,
+        })
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn open_without_template(
+        db_path: &Path,
+        migrations_dir: Option<&Path>,
+    ) -> Result<Self, DbError> {
+        if let Some(parent) = db_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+        Self::finish_raw_open(Connection::open(db_path)?, Some(db_path), migrations_dir)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn open_in_memory_without_template(migrations_dir: Option<&Path>) -> Result<Self, DbError> {
+        Self::finish_raw_open(Connection::open_in_memory()?, None, migrations_dir)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    fn finish_raw_open(
+        conn: Connection,
+        db_path: Option<&Path>,
+        migrations_dir: Option<&Path>,
+    ) -> Result<Self, DbError> {
+        let data_dir = db_path
+            .and_then(Path::parent)
+            .filter(|p| !p.as_os_str().is_empty());
+        let personal_assist_ready = init_connection(&conn, migrations_dir, data_dir)?;
+        Ok(Self {
+            personal_assist_ready,
+            personal_boot_cleanup_done: false,
+            conn: Arc::new(Mutex::new(conn)),
+            path: db_path.map(Path::to_path_buf),
             migrations_dir: migrations_dir.map(Path::to_path_buf),
             last_access_ms: Arc::new(AtomicI64::new(Utc::now().timestamp_millis())),
             protected_login_dirs: None,

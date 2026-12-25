@@ -16,6 +16,8 @@ use super::{
 
 #[cfg(all(unix, any(test, feature = "test-support")))]
 mod shared;
+#[cfg(any(test, feature = "test-support"))]
+pub(super) use test_open::{finish_seeded_connection, open_in_memory_seeded};
 
 pub(super) struct PrivateDir(pub(super) PathBuf);
 
@@ -101,6 +103,8 @@ fn build(migrations: Vec<Migration>) -> Result<Arc<Image>, DbError> {
     conn.authorizer(Some(template_statement))?;
     migrate_schema(&conn, || Ok(migrations.into_iter().map(Ok)))?;
     conn.authorizer(None::<fn(AuthContext) -> Authorization>)?;
+    #[cfg(any(test, feature = "test-support"))]
+    test_open::finalize_build(&conn)?;
     conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode = DELETE;")?;
     let path = dir.0.join("template.db");
     let mut template = Connection::open(&path)?;
@@ -165,6 +169,10 @@ pub(super) fn open(
     path: &Path,
     migrations_dir: Option<&Path>,
 ) -> Result<(Connection, bool), DbError> {
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(seeded) = test_open::try_write_fresh_file(path, migrations_dir)? {
+        return Ok(seeded);
+    }
     let mut conn = Connection::open(path)?;
     match seed_if_fresh(&mut conn, path, migrations_dir) {
         Ok(seeded) => Ok((conn, seeded)),
@@ -172,6 +180,80 @@ pub(super) fn open(
             drop(conn);
             Ok((Connection::open(path)?, false))
         }
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+mod test_open {
+    use super::*;
+    use std::io::{Read, Write};
+
+    fn read_bytes(image: &Image) -> Result<Vec<u8>, DbError> {
+        let mut file = image.file.lock().map_err(|_| DbError::Poisoned)?;
+        file.rewind()?;
+        let mut bytes = vec![0u8; image.len];
+        file.read_exact(&mut bytes)?;
+        Ok(bytes)
+    }
+
+    pub(super) fn finalize_build(conn: &Connection) -> Result<(), DbError> {
+        conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+        crate::personal_assist::ensure_personal_assist_schema(conn)
+    }
+
+    pub(super) fn try_write_fresh_file(
+        path: &Path,
+        migrations_dir: Option<&Path>,
+    ) -> Result<Option<(Connection, bool)>, DbError> {
+        if path.as_os_str().as_encoded_bytes().starts_with(b"file:")
+            || path == Path::new(":memory:")
+            || !sidecars_absent(path, &["-wal", "-shm", "-journal"])
+            || !fs::symlink_metadata(path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+        {
+            return Ok(None);
+        }
+        let (Ok(img), Ok(mut file)) = (
+            image(migrations_dir),
+            fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(path),
+        ) else {
+            return Ok(None);
+        };
+        let ok = read_bytes(&img)
+            .ok()
+            .and_then(|b| file.write_all(&b).ok())
+            .is_some();
+        drop(file);
+        if ok {
+            return Ok(Some((Connection::open(path)?, true)));
+        }
+        let _ = fs::remove_file(path);
+        Ok(None)
+    }
+
+    pub(super) fn open_in_memory_seeded(dir: Option<&Path>) -> Result<(Connection, bool), DbError> {
+        if let Ok(img) = image(dir)
+            && let Ok(bytes) = read_bytes(&img)
+            && let Ok(mut conn) = Connection::open_in_memory()
+            && conn
+                .deserialize_read_exact("main", &mut io::Cursor::new(&bytes), bytes.len(), false)
+                .is_ok()
+        {
+            configure_connection(&conn)?;
+            return Ok((conn, finish_seeded_connection(&conn)?));
+        }
+        let conn = Connection::open_in_memory()?;
+        Ok((conn, super::super::init_connection(&conn, dir, None)?))
+    }
+
+    pub(super) fn finish_seeded_connection(conn: &Connection) -> Result<bool, DbError> {
+        conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+        if super::super::has_table(conn, "desk_flags")? {
+            crate::write::ensure_policy_actor_tracking_since_on_conn(conn)?;
+        }
+        Ok(true)
     }
 }
 

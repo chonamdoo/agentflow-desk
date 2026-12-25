@@ -393,6 +393,13 @@ impl AfCliCapabilityProbe {
     }
 
     async fn refresh_from(&self, data_dir: &Path) {
+        #[cfg(any(test, feature = "test-support"))]
+        if super::projector::test_skips_host_default_af(data_dir) {
+            let _ = self
+                .probe_or_cached(data_dir, data_dir, self.publish_isolation)
+                .await;
+            return;
+        }
         let isolation_active = self.publish_isolation;
         if let Ok((exe_path, state_root)) =
             super::cli::resolve_af_launch_for_probe(data_dir, data_dir, None, isolation_active)
@@ -427,6 +434,21 @@ impl AfCliCapabilityProbe {
         cwd: &Path,
         isolation_active: bool,
     ) -> AfCliCapabilities {
+        #[cfg(any(test, feature = "test-support"))]
+        if super::projector::test_skips_host_default_af(home_dir) {
+            let caps = AfCliCapabilities::unavailable_all(
+                PathBuf::new(),
+                String::new(),
+                String::new(),
+                FeatureSupport::MissingDependency,
+            );
+            let key = CacheKey {
+                executable_path: PathBuf::new(),
+                state_root: None,
+            };
+            self.store_cache(key, None, caps.clone());
+            return caps;
+        }
         let af_bin_env = std::env::var("AF_BIN").ok();
         let state_root_env = std::env::var("AGENT_FLOW_STATE_ROOT").ok();
         let effective_state_root_env = if state_root_env.is_none()

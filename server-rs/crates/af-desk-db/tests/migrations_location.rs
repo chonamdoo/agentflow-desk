@@ -28,7 +28,8 @@ fn migrations_live_in_af_desk_db_crate_and_resolve_without_legacy_ts_folder() {
         fs::canonicalize(&dir).expect("canonical crate migrations")
     );
 
-    let db = DeskDb::open_in_memory(None).expect("open with default migrations dir");
+    let db =
+        DeskDb::open_in_memory_without_template(None).expect("open with default migrations dir");
     db.with_conn(|conn| {
         let applied: i64 =
             conn.query_row("SELECT COUNT(*) FROM __drizzle_migrations", [], |r| {
