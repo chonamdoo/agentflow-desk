@@ -7,7 +7,7 @@ Git 이력이 있는 프로젝트에서 병합 후 변경을 추적하는 선택
 소스에서 빌드할 경우 저장소 루트에서 다음 명령을 사용합니다. 배포 묶음에 실행 파일이 있으면 빌드를 생략합니다.
 
 ```sh
-python3 tools/dev-check.py --parallel build --locked --manifest-path server-rs/Cargo.toml -p af-review-gate --bin af-review-gate
+python3 tools/dev-check.py build --locked --manifest-path server-rs/Cargo.toml -p af-review-gate --bin af-review-gate
 ```
 
 프로젝트마다 별도의 비공개 결과 폴더를 지정합니다. 대상 Git 저장소의 최상위 폴더에서 실행합니다. 앱에도 이 폴더를 등록합니다. 하위 폴더로 등록한 프로젝트에는 상위 폴더의 보고서를 표시하지 않습니다. 전체 이력이 있는 Git 저장소와 git 명령이 필요합니다.

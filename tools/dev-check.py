@@ -276,7 +276,13 @@ def parallel_eligible(task, args, in_changed=False):
     lane = TASKS[task][0]
     if lane == "client":
         if task == "android":
-            return all(arg.startswith("-") or not android_exclusive_arg(arg) for arg in args)
+            it = iter(args)
+            for arg in it:
+                if arg == "--tests":
+                    next(it, None)
+                    continue
+                if not arg.startswith("-") and android_exclusive_arg(arg):
+                    return False
         return True
     flags = args[:args.index("--")] if "--" in args else args
     if {"--workspace", "--all", "--all-targets"}.intersection(flags):
@@ -284,7 +290,7 @@ def parallel_eligible(task, args, in_changed=False):
     skip_values = {"-p", "--package", "--exclude", "--manifest-path", "--bin", "--example", "--bench",
                    "--features", "--target", "--profile"}
     if task in ("server", "gpui"):
-        if {"--tests", "--bins", "--examples"}.intersection(flags):
+        if {"--tests", "--bins", "--examples", "--benches"}.intersection(flags):
             return False
         has_lib = False
         test_names = []
@@ -1827,7 +1833,7 @@ def main():
         if task in ("server", "gpui"):
             parser.error(
                 "parallel Rust tests require --test or --lib without --workspace, --all, --all-targets, "
-                "--tests, --bins, --examples, or glob --test patterns"
+                "--tests, --bins, --examples, --benches, or glob --test patterns"
             )
         if task == "server-check":
             parser.error("parallel server-check requires explicit -p/--package without globs, --workspace, --all, or --all-targets")

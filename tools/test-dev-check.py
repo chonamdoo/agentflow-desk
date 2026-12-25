@@ -217,6 +217,7 @@ class BuildChecks(unittest.TestCase):
             ("server", ["--lib", "--tests"]),
             ("server", ["--lib", "--bins"]),
             ("server", ["--lib", "--examples"]),
+            ("server", ["--lib", "--benches"]),
             ("server", ["--test", "*"]),
             ("server", ["--test=foo?"]),
             ("server", ["--test", "a[0]"]),
@@ -634,6 +635,7 @@ class ChangeSelection(unittest.TestCase):
                 self.assertEqual(API["main"](), 0)
             self.assertEqual(calls, expected)
         self.assertFalse(API["parallel_eligible"]("android", ["connectedDebugAndroidTest"]))
+        self.assertTrue(API["parallel_eligible"]("android", ["testDebugUnitTest", "--tests", "*InstallTest"]))
         self.assertTrue(API["parallel_eligible"]("android", API["CHANGED_ARGS"]["android"]))
         self.assertFalse(API["parallel_eligible"]("build", []))
 
