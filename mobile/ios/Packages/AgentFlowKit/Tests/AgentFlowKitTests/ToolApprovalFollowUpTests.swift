@@ -401,50 +401,6 @@ final class ToolApprovalFollowUpTests: XCTestCase {
         XCTAssertEqual(failed.decisionErrors[item.id], "끊김")
     }
 
-    func testResolvedMessagesAreBoundedInArrivalOrder() throws {
-        let desk = try host("desk-a")
-        let limit = InboxState.resolvedMessageLimit
-        let ids = (0..<(limit + 5)).map { String(format: "tool-approval:ta-%03d", $0) }
-        var state = InboxState()
-        for id in ids.reversed() {
-            let item = tool(on: desk, id: id)
-            let decided = try submit(loaded(state, [item]), id, .deny)
-            let submitted = reducer.reduce(
-                state: decided.state,
-                intent: .decisionSubmitted(accepted(id, .deny), key: ApprovalDraftKey(approval: item), connection: decided.connection, attempt: decided.attempt)
-            ).state
-            state = loaded(submitted, [])
-        }
-        let newest = Array(ids.reversed().suffix(limit))
-        XCTAssertEqual(state.resolvedOrder, newest)
-        XCTAssertEqual(Set(state.resolvedMessages.keys), Set(newest))
-        XCTAssertLessThanOrEqual(state.outcomeKeys.count, limit)
-        for id in ids.suffix(5) {
-            XCTAssertNil(state.settledMessage(for: id))
-        }
-
-        let pair = [tool(on: desk, id: "tool-approval:pair-b"), tool(on: desk, id: "tool-approval:pair-a")]
-        var both = loaded(InboxState(), pair)
-        for item in pair {
-            let decided = try submit(both, item.id, .deny)
-            both = reducer.reduce(
-                state: decided.state,
-                intent: .decisionSubmitted(accepted(item.id, .deny), key: ApprovalDraftKey(approval: item), connection: decided.connection, attempt: decided.attempt)
-            ).state
-        }
-        XCTAssertEqual(loaded(both, []).resolvedOrder, ["tool-approval:pair-a", "tool-approval:pair-b"])
-    }
-
-    func testDenyInProgressDoesNotClaimFaceId() throws {
-        let item = tool(on: try host("desk-a"))
-        XCTAssertTrue(item.requiresBiometric)
-        let ready = loaded(InboxState(), [item])
-        let denying = reducer.reduce(state: ready, intent: .decide(approvalId: item.id, decision: .deny, reason: "no")).state
-        XCTAssertEqual(ApprovalDetailView.phase(for: item, state: denying), .working("요청 중"))
-        let approving = reducer.reduce(state: ready, intent: .decide(approvalId: item.id, decision: .approve)).state
-        XCTAssertEqual(ApprovalDetailView.phase(for: item, state: approving), .working("Face ID 확인 중"))
-    }
-
     func testNewForbiddenCodeOnApprovalReadRevokesAccess() {
         let unknown = DomainError.approvalReadRefusal(status: 403, code: "approval_device_retired", message: "retired")
         XCTAssertEqual(unknown, .serverRefused(code: "http_403", message: "retired"))

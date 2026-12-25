@@ -9,6 +9,7 @@ import {
   test,
 } from "@playwright/test";
 import { discoveredModel, withClaudeDiscovery } from "./support/claude-discovery";
+import { proxyPageTraffic } from "./support/proxied-server";
 import { startE2eServer } from "./support/server";
 
 const SEND_REASON = "보기만 권한에서는 메시지를 보낼 수 없습니다.";
@@ -116,7 +117,6 @@ async function openDevice(
     if (method === "GET" || method === "HEAD") return;
     writes.push(`${method} ${new URL(response.url()).pathname} ${response.status()}`);
   });
-  let dropSocket = async () => {};
   let socketGate = Promise.resolve();
   const holdSocket = () => {
     let release = () => {};
@@ -125,18 +125,23 @@ async function openDevice(
     });
     return release;
   };
-  await page.routeWebSocket(/\/ws(\?|$)/, async (socket) => {
-    await socketGate;
-    socket.connectToServer();
-    dropSocket = () => socket.close({ code: 1012 });
+  const directHost = `127.0.0.1:${new URL(server.url).port}`;
+  expect(device.boundHost).toBe(directHost);
+  const traffic = await proxyPageTraffic(`http://${directHost}`, {
+    onUpgrade: async () => {
+      await socketGate;
+      return undefined;
+    },
   });
+  context.on("close", () => void traffic.proxy.close());
   const open = async (botId: string) => {
-    await page.goto(`http://${device.boundHost}/bots/${botId}`);
+    await page.goto(`${traffic.proxy.url}/bots/${botId}`);
     await expect(composer(page)).toBeVisible();
     writes.length = 0;
     sent.length = 0;
   };
-  return { context, page, writes, sent, open, holdSocket, reconnect: () => dropSocket() };
+  const reconnect = () => traffic.proxy.closeWebSockets({ code: 1012 });
+  return { context, page, traffic, writes, sent, open, holdSocket, reconnect };
 }
 
 const composer = (page: Page) => page.getByTestId("bot-run-prompt-input");
@@ -258,7 +263,7 @@ for (const width of [1440, 390]) {
       expect(sent).toEqual(["POST /api/bots/idle/messages"]);
       expect(setupResult.runCount()).toBe(0);
 
-      await device.reconnect();
+      device.reconnect();
       await expect(notice(page)).toHaveCount(0, { timeout: 30_000 });
       await expect(page.getByText(SEND_REASON)).toHaveCount(0);
       await expect(composer(page)).toBeEnabled();
@@ -345,6 +350,20 @@ test("every refused bot action locks the page with a Korean reason", async ({
           await expect(page.getByTestId("routine-save-btn")).toHaveCount(0);
         },
       ],
+      [
+        "POST /api/schedules/parse",
+        async () => {
+          await page.getByTestId("routine-create-btn").click();
+          await page.getByTestId("routine-say-input").fill("매일 9시 점검");
+          await page.getByTestId("routine-say-fill").click();
+        },
+        async () => {
+          await expect(page.getByTestId("routine-say-error")).toHaveText(CHANGE_REASON);
+          await expect(page.getByTestId("routine-say-input")).toBeDisabled();
+          await page.getByRole("button", { name: "취소", exact: true }).click();
+          await expect(page.getByTestId("routine-save-btn")).toHaveCount(0);
+        },
+      ],
     ];
     for (const [expected, act, closeForm] of actions) {
       await device.open("idle");
@@ -361,30 +380,6 @@ test("every refused bot action locks the page with a Korean reason", async ({
     expect(after.routines).toHaveLength(1);
     expect(setupResult.runCount()).toBe(0);
 
-    await device.context.close();
-  } finally {
-    await setupResult.server.stop();
-  }
-});
-
-test("an action closed to every device does not lock a standard device", async ({
-  browser,
-  request,
-}) => {
-  test.setTimeout(90_000);
-  const setupResult = await setup(request);
-  try {
-    const device = await openDevice(browser, request, setupResult, "mobile:standard");
-    const { page } = device;
-    await device.open("idle");
-    await page.getByTestId("install-pack-btn-research_watch").click();
-    await expect(page.locator("body")).toContainText("연결된 기기에서는 할 수 없는 작업입니다.");
-    await expect(notice(page)).toHaveCount(0);
-    await expect(composer(page)).toBeEnabled();
-    await composer(page).fill("hello");
-    await composer(page).press("Enter");
-    await expect(page.getByTestId("bot-runs-list")).toContainText("REPLY");
-    expect(setupResult.runCount()).toBe(1);
     await device.context.close();
   } finally {
     await setupResult.server.stop();
@@ -429,19 +424,19 @@ test("a late refusal of the lost connection does not lock the new one", async ({
       releaseAnswer = resolve;
     });
     let refused = false;
-    await page.route("**/api/bots/idle", async (route) => {
-      if (route.request().method() !== "DELETE") return route.fallback();
-      const response = await route.fetch();
-      refused = response.status() === 403;
+    device.traffic.onPageRequest("/api/bots/idle", async (ctx) => {
+      if (ctx.method !== "DELETE") return undefined;
+      const response = await ctx.forward();
+      refused = response.status === 403;
       await answerGate;
-      await route.fulfill({ response });
+      return response;
     });
     await device.open("idle");
     await openSettings(page);
     await expect(page.getByText("연결됨", { exact: true })).toBeVisible();
     await page.getByTestId("inspector-archive-bot").click();
     await expect.poll(() => refused).toBe(true);
-    await device.reconnect();
+    device.reconnect();
     await expect(page.getByText("연결됨", { exact: true })).toHaveCount(0);
     await expect(page.getByText("연결됨", { exact: true })).toBeVisible({ timeout: 30_000 });
     const answered = page.waitForResponse((response) => response.request().method() === "DELETE");

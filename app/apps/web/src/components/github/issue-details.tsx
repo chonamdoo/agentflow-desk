@@ -31,7 +31,7 @@ export function IssueDetailsView({
   issueNumber: number;
   onStartSession?: (issue: GithubIssue) => void;
 }) {
-  const { t } = useI18n();
+  const { lang, t } = useI18n();
   const client = useClient();
   const {
     data: detail,
@@ -108,7 +108,7 @@ export function IssueDetailsView({
           onClick={() => platform.openExternal(detail.url)}
           className="group flex w-full items-start gap-2 rounded-[var(--r-sm)] text-left focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ring)]"
         >
-          <span className="min-w-0 flex-1 break-words [overflow-wrap:anywhere] text-[14px] font-medium text-[var(--fg)] group-hover:underline">
+          <span className="min-w-0 flex-1 break-words [overflow-wrap:anywhere] text-[length:var(--t-body)] font-medium text-[var(--fg)] group-hover:underline">
             {detail.title}{" "}
             <span className="font-mono font-normal text-[var(--fg3)]">#{detail.number}</span>
           </span>
@@ -121,7 +121,9 @@ export function IssueDetailsView({
             <span>{t(detail.state === "open" ? "status.issue.open" : "status.issue.closed")}</span>
           </span>
           <span className="font-mono text-3xs">{detail.author ?? "unassigned"}</span>
-          <span className="font-mono text-3xs tabular-nums">updated {ago(detail.updatedAt)}</span>
+          <span className="font-mono text-3xs tabular-nums">
+            {t("time.updated", { ago: ago(detail.updatedAt, lang) })}
+          </span>
           {detail.labels.map((label) => (
             <LabelChip key={label} name={label} />
           ))}
@@ -158,7 +160,7 @@ export function IssueDetailsView({
           Description
         </h3>
         {detail.body?.trim() ? (
-          <Markdown className="text-[13px]">{detail.body}</Markdown>
+          <Markdown className="text-[length:var(--t-ui)]">{detail.body}</Markdown>
         ) : (
           <p className="text-xs text-[var(--fg3)]">No description provided.</p>
         )}
@@ -183,7 +185,7 @@ export function IssueDetailsView({
                     {comment.author ?? "someone"}
                   </span>
                   <span className="ml-auto font-mono text-3xs text-[var(--fg4)]">
-                    {ago(comment.createdAt)}
+                    {ago(comment.createdAt, lang)}
                   </span>
                 </div>
                 <p className="mt-1 whitespace-pre-wrap break-words text-xs text-[var(--fg2)]">

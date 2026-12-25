@@ -2,10 +2,12 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::num::NonZeroUsize;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use af_adr_lint::diff::{DiffSource, parse_unified_diff};
@@ -20,7 +22,8 @@ use af_arch_lint::baseline::{ArchBaseline, BaselineEntry, compute_entries_digest
 use af_arch_lint::bootstrap::{
     build_bootstrap_plan, build_bootstrap_plan_with_fixtures_rel, write_bootstrap_files,
 };
-use af_arch_lint::check::{CheckOptions, run_check};
+use af_arch_lint::check::{CheckOptions, collect_active_full_violations, run_check};
+use af_arch_lint::fixtures::verify_all_rule_fixtures;
 use af_arch_lint::graph::evaluate_graph_rule;
 use af_arch_lint::meta_guard::{META_WEAKENED_RULE_ID, compare_configs_for_weakening};
 use af_arch_lint::schema::{
@@ -28,7 +31,7 @@ use af_arch_lint::schema::{
     RuleKind, RuleMode, validate_config,
 };
 use af_arch_lint::toml_io::{parse_rules_toml, serialize_rules_toml};
-use af_arch_lint::universal::evaluate_universal_rule_on_diff;
+use af_arch_lint::universal::{evaluate_universal_rule_on_diff, evaluate_universal_rule_on_tree};
 
 static SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -1201,4 +1204,278 @@ fn cli_handles_relative_repo_root_for_bootstrap_and_check() {
     );
 
     let _ = fs::remove_dir_all(&parent);
+}
+
+#[test]
+fn token_rules_sharing_files_report_the_same_hits_as_separate_scans() {
+    let dir = temp_dir("shared-token-scan");
+    fs::write(
+        dir.join("shared.rs"),
+        "const TEXT: &str = \"FORBIDDEN_CALL\";\nfn run() { FORBIDDEN_CALL(); }\n",
+    )
+    .expect("write rust source");
+    fs::write(dir.join("notes.txt"), "FORBIDDEN_CALL\n").expect("write plain text");
+
+    let rules = ["first-token", "second-token"].map(|id| {
+        let mut rule = RuleConfig::new_base(id, RuleKind::DiffTokenRatchet, RuleMode::Blocking);
+        rule.tokens = vec!["FORBIDDEN_CALL".to_string()];
+        rule
+    });
+    let config = ArchRulesConfig {
+        schema_version: RULES_SCHEMA_VERSION.to_string(),
+        repo: RepoConfig::default(),
+        rules: rules.to_vec(),
+    };
+
+    let shared = collect_active_full_violations(&dir, &config).expect("full scan");
+    let separate: Vec<_> = rules
+        .iter()
+        .flat_map(|rule| evaluate_universal_rule_on_tree(rule, &[], &dir))
+        .collect();
+    assert_eq!(shared, separate);
+    let hits: Vec<_> = shared
+        .iter()
+        .map(|v| (v.rule_id.as_str(), v.path.as_str(), v.line))
+        .collect();
+    assert_eq!(
+        hits,
+        vec![
+            ("first-token", "notes.txt", 1),
+            ("first-token", "shared.rs", 2),
+            ("second-token", "notes.txt", 1),
+            ("second-token", "shared.rs", 2),
+        ]
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn token_rules_read_same_named_files_in_different_folders_separately() {
+    let dir = temp_dir("same-name-token-scan");
+    fs::create_dir_all(dir.join("one")).expect("first folder");
+    fs::create_dir_all(dir.join("two")).expect("second folder");
+    fs::write(dir.join("one/mod.rs"), "fn run() { FIRST_CALL(); }\n").expect("write first");
+    fs::write(
+        dir.join("two/mod.rs"),
+        "fn idle() {}\nfn run() { SECOND_CALL(); }\n",
+    )
+    .expect("write second");
+
+    let rules =
+        [("first-call", "FIRST_CALL"), ("second-call", "SECOND_CALL")].map(|(id, token)| {
+            let mut rule = RuleConfig::new_base(id, RuleKind::DiffTokenRatchet, RuleMode::Blocking);
+            rule.tokens = vec![token.to_string()];
+            rule
+        });
+    let config = ArchRulesConfig {
+        schema_version: RULES_SCHEMA_VERSION.to_string(),
+        repo: RepoConfig::default(),
+        rules: rules.to_vec(),
+    };
+
+    let found = collect_active_full_violations(&dir, &config).expect("full scan");
+    let hits: Vec<_> = found
+        .iter()
+        .map(|v| (v.rule_id.as_str(), v.path.as_str(), v.line))
+        .collect();
+    assert_eq!(
+        hits,
+        vec![
+            ("first-call", "one/mod.rs", 1),
+            ("second-call", "two/mod.rs", 2),
+        ]
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+fn adapter_config(dir: &Path, kind: RuleKind, rules: &[(&str, &str)]) -> ArchRulesConfig {
+    let rules = rules
+        .iter()
+        .map(|(id, script)| {
+            let command = format!(".agent-flow/checks/{script}.sh");
+            let mut rule = RuleConfig::new_base(*id, kind, RuleMode::Blocking);
+            rule.command = vec![command];
+            rule.graph_policy = (kind == RuleKind::GraphAdapter).then_some(GraphPolicy::NoCycles);
+            rule.timeout_sec = 60;
+            rule.fixtures = RuleFixtures {
+                positive: "fixtures/clean".to_string(),
+                negative: "fixtures/dirty".to_string(),
+            };
+            rule
+        })
+        .collect();
+    fs::create_dir_all(dir.join("fixtures/clean")).expect("positive fixture");
+    fs::create_dir_all(dir.join("fixtures/dirty")).expect("negative fixture");
+    ArchRulesConfig {
+        schema_version: RULES_SCHEMA_VERSION.to_string(),
+        repo: RepoConfig::default(),
+        rules,
+    }
+}
+
+fn write_adapter(dir: &Path, script: &str, body: &str) {
+    write_executable(
+        &dir.join(format!(".agent-flow/checks/{script}.sh")),
+        &format!("#!/bin/sh\n{body}"),
+    );
+}
+
+fn print_violation(rule_id: &str) -> String {
+    format!(
+        "printf '%s' '{{\"schemaVersion\":\"af-arch-check/1\",\"violations\":[{{\"ruleId\":\"{rule_id}\",\"path\":\"a.rs\",\"message\":\"hit\"}}]}}'\n"
+    )
+}
+
+const WAIT_FOR_LATER_RULE: &str =
+    "while [ ! -e \"$AF_ARCH_REPO_ROOT/later-done\" ]; do sleep 0.01; done\nsleep 0.2\n";
+const MARK_LATER_RULE: &str = "touch \"$AF_ARCH_REPO_ROOT/later-done\"\n";
+
+#[test]
+fn concurrent_adapters_report_in_config_order_when_the_earlier_rule_finishes_last() {
+    let dir = temp_dir("adapter-order");
+    write_adapter(
+        &dir,
+        "z-slow",
+        &format!("{WAIT_FOR_LATER_RULE}{}", print_violation("z-slow")),
+    );
+    write_adapter(
+        &dir,
+        "a-fast",
+        &format!("{}{MARK_LATER_RULE}", print_violation("a-fast")),
+    );
+    let config = adapter_config(
+        &dir,
+        RuleKind::CheckAdapter,
+        &[("z-slow", "z-slow"), ("a-fast", "a-fast")],
+    );
+
+    let violations = collect_active_full_violations(&dir, &config).expect("both adapters run");
+    let order: Vec<_> = violations.iter().map(|v| v.rule_id.as_str()).collect();
+    assert_eq!(order, ["z-slow", "a-fast"]);
+
+    fs::remove_file(dir.join("later-done")).expect("reset marker");
+    let report = verify_all_rule_fixtures(&dir, &config);
+    let failures: Vec<_> = report.failures.iter().map(|f| f.message.as_str()).collect();
+    assert_eq!(
+        failures,
+        [
+            "positive fixture 'fixtures/clean' must produce 0 violations for 'z-slow' (got 1)",
+            "positive fixture 'fixtures/clean' must produce 0 violations for 'a-fast' (got 1)",
+        ]
+    );
+    assert_eq!(report.verified_rules, 0);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn concurrent_adapters_return_the_error_of_the_earliest_rule_in_config_order() {
+    let dir = temp_dir("adapter-error-order");
+    write_adapter(
+        &dir,
+        "z-first",
+        &format!("{WAIT_FOR_LATER_RULE}echo 'first broke' >&2\nexit 3\n"),
+    );
+    write_adapter(
+        &dir,
+        "a-second",
+        &format!("{MARK_LATER_RULE}echo 'second broke' >&2\nexit 4\n"),
+    );
+    let config = adapter_config(
+        &dir,
+        RuleKind::CheckAdapter,
+        &[("z-first", "z-first"), ("a-second", "a-second")],
+    );
+
+    let err = collect_active_full_violations(&dir, &config).expect_err("both adapters fail");
+    assert_eq!(err.code, "adapter_exit_nonzero");
+    assert_eq!(
+        err.message,
+        "adapter '.agent-flow/checks/z-first.sh' exited with Some(3): first broke"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn concurrent_adapters_never_exceed_the_limit() {
+    let dir = temp_dir("adapter-limit");
+    fs::create_dir_all(dir.join("running")).expect("running dir");
+    write_adapter(
+        &dir,
+        "count",
+        concat!(
+            "set -e\n",
+            "mkdir \"$AF_ARCH_REPO_ROOT/running/$AF_ARCH_RULE_ID\"\n",
+            "ls \"$AF_ARCH_REPO_ROOT/running\" | wc -l >> \"$AF_ARCH_REPO_ROOT/seen\"\n",
+            "sleep 0.2\n",
+            "rmdir \"$AF_ARCH_REPO_ROOT/running/$AF_ARCH_RULE_ID\"\n",
+            "printf '%s' '{\"schemaVersion\":\"af-arch-check/1\",\"violations\":[]}'\n",
+        ),
+    );
+    let ids: Vec<String> = (0..12).map(|n| format!("count-{n}")).collect();
+    let rules: Vec<_> = ids.iter().map(|id| (id.as_str(), "count")).collect();
+    let config = adapter_config(&dir, RuleKind::CheckAdapter, &rules);
+
+    collect_active_full_violations(&dir, &config).expect("all adapters run");
+    let limit = thread::available_parallelism()
+        .map_or(1, NonZeroUsize::get)
+        .min(4);
+    let seen: Vec<usize> = fs::read_to_string(dir.join("seen"))
+        .expect("read counts")
+        .lines()
+        .map(|line| line.trim().parse().expect("count"))
+        .collect();
+    assert_eq!(seen.len(), ids.len());
+    assert!(
+        seen.iter().all(|&running| running <= limit),
+        "limit {limit}, saw {seen:?}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn graph_rules_sharing_a_command_start_the_adapter_once() {
+    let dir = temp_dir("graph-shared-command");
+    write_adapter(
+        &dir,
+        "graph",
+        concat!(
+            "echo run >> \"$AF_ARCH_REPO_ROOT/runs\"\n",
+            "printf '%s' '{\"schemaVersion\":\"af-arch-graph/1\",\"nodes\":[],\"edges\":[]}'\n",
+        ),
+    );
+    let config = adapter_config(
+        &dir,
+        RuleKind::GraphAdapter,
+        &[("first-graph", "graph"), ("second-graph", "graph")],
+    );
+
+    collect_active_full_violations(&dir, &config).expect("shared graph adapter runs");
+    let runs = fs::read_to_string(dir.join("runs")).expect("read runs");
+    assert_eq!(runs, "run\n");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn graph_rules_sharing_a_command_each_report_their_own_violation() {
+    let dir = temp_dir("graph-shared-command-hits");
+    write_adapter(
+        &dir,
+        "graph",
+        concat!(
+            "printf '%s' '{\"schemaVersion\":\"af-arch-graph/1\",\"nodes\":[\"a\",\"b\"],\"edges\":[",
+            "{\"from\":\"a\",\"to\":\"b\",\"file\":\"a.rs\",\"line\":1},",
+            "{\"from\":\"b\",\"to\":\"a\",\"file\":\"b.rs\",\"line\":1}]}'\n",
+        ),
+    );
+    let config = adapter_config(
+        &dir,
+        RuleKind::GraphAdapter,
+        &[("first-graph", "graph"), ("second-graph", "graph")],
+    );
+
+    let found = collect_active_full_violations(&dir, &config).expect("shared graph adapter runs");
+    let mut ids: Vec<&str> = found.iter().map(|v| v.rule_id.as_str()).collect();
+    ids.dedup();
+    assert_eq!(ids, ["first-graph", "second-graph"]);
+    let _ = fs::remove_dir_all(&dir);
 }

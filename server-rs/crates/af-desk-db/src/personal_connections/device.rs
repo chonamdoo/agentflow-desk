@@ -1,7 +1,32 @@
 use super::*;
+use serde_json::Value;
 
 pub const QUERY_KIND_CALENDAR_BUSY: &str = "calendar_busy";
 pub const QUERY_KIND_CONTACT_SELECTED: &str = "contact_selected";
+
+const INSERT_MESSAGE_PREFIX: &str = "device-insert:";
+
+pub fn device_insert_message_id(request_id: &str) -> String {
+    format!("{INSERT_MESSAGE_PREFIX}{request_id}")
+}
+
+pub fn is_device_insert_message_id(client_message_id: &str) -> bool {
+    client_message_id.starts_with(INSERT_MESSAGE_PREFIX)
+}
+
+pub fn refuse_device_insert_message_id(body: &Value) -> Result<(), DbError> {
+    let reserved = body
+        .get("clientMessageId")
+        .and_then(Value::as_str)
+        .is_some_and(|id| is_device_insert_message_id(id.trim()));
+    if reserved {
+        return Err(DbError::InvalidInput {
+            code: "invalid_client_message_id",
+            message: "This clientMessageId is reserved".into(),
+        });
+    }
+    Ok(())
+}
 
 pub fn is_valid_query_kind(kind: &str) -> bool {
     matches!(kind, QUERY_KIND_CALENDAR_BUSY | QUERY_KIND_CONTACT_SELECTED)
@@ -206,6 +231,29 @@ impl DeskDb {
                 });
             }
             Ok(permit)
+        })
+    }
+
+    pub fn device_answer_inserted(&self, bot_id: &str, request_id: &str) -> Result<bool, DbError> {
+        self.with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM bot_chat_messages
+                 WHERE bot_id = ?1 AND client_message_id = ?2)",
+                params![bot_id, device_insert_message_id(request_id)],
+                |r| r.get(0),
+            )?)
+        })
+    }
+
+    pub fn conversation_holds_device_answer(&self, conversation_id: &str) -> Result<bool, DbError> {
+        self.with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM bot_chat_messages
+                 WHERE conversation_id = ?1 AND role = 'user'
+                   AND substr(client_message_id, 1, length(?2)) = ?2)",
+                params![conversation_id, INSERT_MESSAGE_PREFIX],
+                |r| r.get(0),
+            )?)
         })
     }
 

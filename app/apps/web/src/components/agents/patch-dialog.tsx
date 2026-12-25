@@ -75,7 +75,7 @@ export function PatchDialog({
         <DialogHeader>
           <DialogTitle>{title}</DialogTitle>
           <DialogDescription className="font-mono text-2xs break-all">
-            {diff?.absolutePath ?? "Preparing the diff…"}
+            {diff?.absolutePath ?? (error ? null : "Preparing the diff…")}
             {diff && (
               <span className="ml-2 font-sans">
                 <span className="text-status-done">+{diff.additions}</span>{" "}
