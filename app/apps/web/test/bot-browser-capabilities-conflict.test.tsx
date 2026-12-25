@@ -5,7 +5,9 @@ import { type BotRosterItem, BotWorkspace } from "@/components/bots/bot-workspac
 import { type BotDetailPayload, mergeBotDetailIntoRosterItem } from "@/components/bots/bots-api";
 import * as channelsApi from "@/components/channels/channels-api";
 import { createMockClient } from "@/lib/api/mock";
+import { startRealtime } from "@/lib/realtime";
 import { useConnectionStore } from "@/stores/connection";
+import { liveClient } from "./support/realtime";
 import { renderWithClient } from "./utils";
 
 const INITIAL_BOT: BotRosterItem = {
@@ -262,5 +264,60 @@ describe("bot browser capability conflicts", () => {
         { capability: "browser.read", scopeJson: readScopeWithOrigins },
       ],
     });
+  });
+
+  it("shows connectors changed on another screen without a reload", async () => {
+    const answer = (label: string) => ({
+      connectors: [
+        {
+          id: "c-1",
+          kind: "slack",
+          label,
+          transportMode: "webhook",
+          state: "connected",
+          hasCredentials: true,
+          credentialFingerprint: null,
+          accountLabel: null,
+          scopes: [],
+          allowlist: { allowlistedSenders: [], allowlistedChannels: [], ownerOnlyChat: true },
+          boundBotCount: 0,
+          lastInboundAt: null,
+          lastOutboundAt: null,
+          lastError: null,
+          updatedAt: "2026-12-25T10:00:00.000Z",
+        } satisfies channelsApi.ExternalConnectorStatus,
+      ],
+      gate: { blocked: false, code: null, hostMode: "normal", estop: false } as const,
+      mcpConnectors: [],
+    });
+    const list = vi.spyOn(channelsApi, "fetchUnifiedConnectors");
+    list.mockResolvedValue(answer("처음 연결"));
+    const { snapshot, client, push } = await liveClient();
+    const { queryClient } = renderWithClient(<Harness onRefresh={() => {}} />, undefined, {
+      withRouter: true,
+    });
+    const stopRealtime = startRealtime(client, queryClient);
+    try {
+      fireEvent.click(await screen.findByTestId("toggle-inspector-btn"));
+      const select = await screen.findByTestId("binding-connector-select");
+      await waitFor(() => expect(select.textContent).toContain("처음 연결"));
+
+      list.mockResolvedValue(answer("다른 화면에서 바꾼 연결"));
+      push({
+        type: "events",
+        events: [
+          {
+            seq: snapshot.seq + 1,
+            sessionId: null,
+            ts: snapshot.generatedAt,
+            type: "connector.upserted",
+            payload: { id: "c-1", kind: "slack", state: "connected" },
+          },
+        ],
+      });
+      await waitFor(() => expect(select.textContent).toContain("다른 화면에서 바꾼 연결"));
+    } finally {
+      stopRealtime();
+    }
   });
 });

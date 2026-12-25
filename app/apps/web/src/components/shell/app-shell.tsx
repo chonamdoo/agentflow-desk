@@ -1,4 +1,3 @@
-import type { Snapshot } from "@codeden/contracts";
 import { Link, Outlet, useNavigate, useParams, useRouterState } from "@tanstack/react-router";
 import { PanelRight } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
@@ -18,7 +17,7 @@ import { RightPanel, useRightPanelAutoOpen } from "@/components/workbench/right-
 import { useI18n } from "@/lib/i18n";
 import { visitedConversation } from "@/lib/last-conversation";
 import { useClientDisconnected } from "@/lib/offline-guard";
-import { useProject, useSession, useSnapshot } from "@/lib/queries";
+import { useProject, useSession, useSnapshot, useSnapshotData } from "@/lib/queries";
 import { hasRightPanel } from "@/lib/session-workspace";
 import { isSetupCompleted } from "@/lib/setup-compat";
 import { focusParentAfterSheet, keepOpenOnToast, useToggleRightPanel } from "@/lib/side-chat";
@@ -48,10 +47,10 @@ import { StopAllDialog } from "./stop-all-dialog";
 import { UpdateBanner } from "./update-banner";
 import "@/routes/pm-start.css";
 
-function useFirstRunRedirect(data: Snapshot | undefined) {
+function useFirstRunRedirect() {
   const navigate = useNavigate();
   const pathname = useRouterState({ select: (s) => s.location.pathname });
-  const pending = data ? !isSetupCompleted(data.settings) : false;
+  const pending = useSnapshotData((s) => !isSetupCompleted(s.settings), false);
   useEffect(() => {
     if (pending && (pathname === "/" || pathname === "/home")) void navigate({ to: "/setup" });
   }, [pending, pathname, navigate]);
@@ -83,9 +82,9 @@ function InitialConnection() {
 }
 
 export function AppShell() {
-  const { data, isLoading, failureCount, errorUpdatedAt } = useSnapshot();
+  const { isLoading, failureCount, errorUpdatedAt } = useSnapshot();
   const offline = useClientDisconnected();
-  useFirstRunRedirect(data);
+  useFirstRunRedirect();
   const waiting = isLoading && failureCount === 0 && errorUpdatedAt === 0 && !offline;
   const [entered, setEntered] = useState(!waiting);
   if (!waiting && !entered) setEntered(true);

@@ -94,10 +94,17 @@ export interface BrowserChannelOptions extends BrowserScreencastSettings {
   native?: boolean;
 }
 
+export interface BrowserFatalError {
+  code: string;
+  message: string;
+  status?: number;
+}
+
 /** One live viewer of a session's browser (`/ws/browser`). */
 export interface BrowserChannel {
   decision(command: BrowserDecisionCommand): boolean;
   onMessage(listener: (msg: BrowserServerMessage) => void): () => void;
+  onFatalError?(listener: (error: BrowserFatalError) => void): () => void;
   onConnection(listener: (state: BrowserConnection) => void): () => void;
   /** Human input for the active tab (coordinates in displayed-frame space). */
   input(input: BrowserInput): void;

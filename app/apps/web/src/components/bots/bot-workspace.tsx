@@ -12,7 +12,7 @@ import {
   type WorkBoardSnapshot,
   type WorkBoardStreamMessage,
 } from "@codeden/contracts";
-import { QueryClient, QueryClientContext, useQueries } from "@tanstack/react-query";
+import { QueryClient, QueryClientContext, useQueries, useQuery } from "@tanstack/react-query";
 import { useRouter } from "@tanstack/react-router";
 import { ChevronDown, Square, X } from "lucide-react";
 import {
@@ -109,7 +109,7 @@ import { draftsLocked, useConnectionStore } from "@/stores/connection";
 import { useNewSessionStore } from "@/stores/new-session";
 import { type BotPinnedSkillsState, fetchBotPinnedSkills } from "../agents/skill-sync-api";
 import { BotConnectorBindings } from "../channels/bot-connector-bindings";
-import { type ExternalConnectorStatus, fetchUnifiedConnectors } from "../channels/channels-api";
+import { unifiedConnectorsQuery } from "../channels/unified-connectors";
 import {
   AttachmentStrip,
   filesToAttachments,
@@ -1501,7 +1501,6 @@ export function BotWorkspace({
     readonly kind: "status" | "skills";
     readonly botId: string;
   } | null>(null);
-  const [availableConnectors, setAvailableConnectors] = useState<ExternalConnectorStatus[]>([]);
   const [browserStateByBotId, setBrowserStateByBotId] = useState<
     Record<string, BotBrowserActivityState>
   >({});
@@ -2340,6 +2339,7 @@ export function BotWorkspace({
   const materialsCopy = useMemo(() => getProjectMaterialsCopy(lang), [lang]);
   const ambientQueryClient = useContext(QueryClientContext);
   const checklistQueryClient = ambientQueryClient ?? fallbackChecklistQueryClient;
+  const connectorsQuery = useQuery(unifiedConnectorsQuery, checklistQueryClient);
 
   type ChecklistBlockState = {
     readonly items: Record<string, boolean>;
@@ -3304,18 +3304,6 @@ export function BotWorkspace({
       botSkillsAbortRef.current = null;
     };
   }, [selectedView, activeBotId, refreshBotSkills]);
-
-  useEffect(() => {
-    const controller = new AbortController();
-    fetchUnifiedConnectors(controller.signal)
-      .then((res) => {
-        if (!controller.signal.aborted && Array.isArray(res.connectors)) {
-          setAvailableConnectors(res.connectors);
-        }
-      })
-      .catch(() => undefined);
-    return () => controller.abort();
-  }, []);
 
   const slashTrigger = useMemo(() => {
     const detected = detectTrigger(runPrompt, runPromptCaret);
@@ -6871,7 +6859,7 @@ export function BotWorkspace({
                 <BotConnectorBindings
                   key={`connector-bindings-${activeBot.botId}`}
                   botId={activeBot.botId}
-                  connectors={availableConnectors}
+                  connectors={connectorsQuery.data?.connectors ?? []}
                 />
 
                 <details

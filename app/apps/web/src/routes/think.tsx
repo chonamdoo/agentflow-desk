@@ -1,4 +1,9 @@
-import { type EverydayLens, isEverydaySession, type SessionMode } from "@codeden/contracts";
+import {
+  type EverydayLens,
+  isEverydaySession,
+  type Session,
+  type SessionMode,
+} from "@codeden/contracts";
 import { useMutation } from "@tanstack/react-query";
 import { Link, useNavigate } from "@tanstack/react-router";
 import { Lightbulb, Sparkles } from "lucide-react";
@@ -15,22 +20,26 @@ import {
   isClientDisconnected,
   offlineActionErrorMessage,
 } from "@/lib/offline-guard";
-import { useSnapshot } from "@/lib/queries";
+import { useSnapshotData } from "@/lib/queries";
 import { cn } from "@/lib/utils";
+
+const EMPTY_SESSIONS: Session[] = [];
 
 export function ThinkPage() {
   const client = useClient();
   const navigate = useNavigate();
-  const { data } = useSnapshot();
+  const threads = useSnapshotData(
+    (s) =>
+      s.sessions
+        .filter((session) => isEverydaySession(session) && !session.archivedAt)
+        .toReversed(),
+    EMPTY_SESSIONS,
+  );
   const { lang, t } = useI18n();
   const [sessionMode, setSessionMode] = useState<Exclude<SessionMode, "code">>("ideation");
   const [lens, setLens] = useState<EverydayLens>("free_brainstorm");
   const [prompt, setPrompt] = useState("");
   const startInFlightRef = useRef(false);
-
-  const threads = (data?.sessions ?? [])
-    .filter((session) => isEverydaySession(session) && !session.archivedAt)
-    .toReversed();
 
   const start = useMutation({
     networkMode: "always",
