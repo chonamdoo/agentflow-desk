@@ -255,11 +255,16 @@ fun AgentFlowAppShell(
     }
 
     val snapshot = homeState.snapshot
-    LaunchedEffect(snapshot) {
+    LaunchedEffect(snapshot, homeState.activeHost?.id, homeState.errorMessage) {
         if (snapshot != null) {
             inboxViewModel.setApprovals(snapshot.approvals)
             haltViewModel.syncFromSnapshot(snapshot.estop)
             evidenceViewModel.onSnapshot(snapshot.evidence)
+            val host = homeState.activeHost
+            if (host != null && homeState.errorMessage == null) {
+                val validSessionIds = snapshot.projects.flatMap { it.sessions }.mapTo(mutableSetOf()) { it.sessionId }
+                workspace.prunePins(host, validSessionIds)
+            }
         }
     }
 
@@ -273,6 +278,20 @@ fun AgentFlowAppShell(
     LaunchedEffect(settingsViewModel) {
         settingsViewModel.roomChanges.collect {
             homeViewModel.refresh()
+        }
+    }
+    LaunchedEffect(settingsViewModel, schedulesViewModel) {
+        settingsViewModel.realtimeEvents.collect { event ->
+            schedulesViewModel.onRealtimeEvent(event)
+            when (event) {
+                is com.agentflow.mobile.core.model.DeskRealtimeEvent.InboxChanged,
+                is com.agentflow.mobile.core.model.DeskRealtimeEvent.SessionDeleted,
+                is com.agentflow.mobile.core.model.DeskRealtimeEvent.ProjectUpdated,
+                is com.agentflow.mobile.core.model.DeskRealtimeEvent.SettingsUpdated,
+                is com.agentflow.mobile.core.model.DeskRealtimeEvent.ProvidersUpdated,
+                -> homeViewModel.refresh()
+                else -> Unit
+            }
         }
     }
 
@@ -1305,6 +1324,12 @@ fun AgentFlowAppShell(
                             }
                         },
                         onBack = ::pop,
+                        writable = allowEdit,
+                        busyIds = notificationsState.busyIds,
+                        actionError = notificationsState.actionError,
+                        onResolve = { id, status ->
+                            notificationsViewModel.resolveItem(id, status) { homeViewModel.refresh() }
+                        },
                     )
                 }
                 entry<AppDestination.GlobalHalt> {
@@ -1575,6 +1600,8 @@ fun AgentFlowAppShell(
                                     onForgetMemory = botParityViewModel::forgetMemory,
                                     onToggleChecklistItem = botParityViewModel::toggleChecklistItem,
                                     onSelectChecklistBlock = botParityViewModel::selectChecklistBlock,
+                                    onRefreshMemory = botParityViewModel::reloadMemory,
+                                    onAdoptLatestMemoryRev = botParityViewModel::adoptLatestMemoryRev,
                                 )
                             }
                         } else {
@@ -1640,6 +1667,7 @@ fun AgentFlowAppShell(
                         onSelectConversationAccount = settingsViewModel::selectConversationAccount,
                         projects = snapshot?.projects.orEmpty(),
                         afParityViewModel = afParityViewModel,
+                        realtimeEvents = settingsViewModel.realtimeEvents,
                     )
                 }
                 entry<AppDestination.Reference> { key ->

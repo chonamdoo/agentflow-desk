@@ -694,4 +694,54 @@ class DeskRealtimeEventParserTest {
             DeskRealtimeEventParser.parseFrame(raw, fallbackNowMs = 100L),
         )
     }
+
+    @Test
+    fun parsesCrossDeviceSyncEventsAndDropsEventsMissingRequiredIds() {
+        val raw = """
+            {
+              "type": "events",
+              "events": [
+                {"type":"agent.item.started","ts":10,"payload":{"sessionId":"s-q","item":{"kind":"user_question"}}},
+                {"type":"agent.item.completed","ts":11,"payload":{"sessionId":"s-q","item":{"kind":"user_question"}}},
+                {"type":"session.request.responded","ts":12,"payload":{"sessionId":"s-q","requestId":"req-1"}},
+                {"type":"session.deleted","ts":13,"payload":{"sessionId":"s-del","projectId":"p-1"}},
+                {"type":"inbox.created","ts":14,"payload":{"item":{"id":"ib-1","status":"open"}}},
+                {"type":"inbox.updated","ts":15,"payload":{"id":"ib-1","status":"resolved"}},
+                {"type":"inbox.retried","ts":16,"payload":{"id":"ib-2","status":"open"}},
+                {"type":"bot.memory.changed","ts":17,"payload":{"botId":"b-1","noteId":"n-1"}},
+                {"type":"bot.dashboard.previewed","ts":18,"payload":{"botId":"b-1"}},
+                {"type":"bot.dashboard.confirmed","ts":19,"payload":{}},
+                {"type":"schedule.updated","ts":20,"payload":{"action":"routine_updated","botId":"b-1","routineId":"r-1"}},
+                {"type":"bot.routine.deleted","ts":21,"payload":{"botId":"b-1","routineId":"r-1"}},
+                {"type":"automation.updated","ts":22,"payload":{"automationId":"a-1","projectId":"p-1"}},
+                {"type":"workflow.run.cancelled","ts":23,"payload":{"botId":"b-1","workflowId":"w-1","workflowRunId":"wr-1"}},
+                {"type":"project.updated","ts":24,"payload":{"project":{"id":"p-1"}}},
+                {"type":"settings.updated","ts":25,"payload":{}},
+                {"type":"providers.updated","ts":26,"payload":{"reason":"never-seen-provider-added"}}
+              ]
+            }
+        """.trimIndent()
+
+        assertEquals(
+            listOf(
+                DeskRealtimeEvent.SessionUpdated("s-q", null, 10L),
+                DeskRealtimeEvent.SessionUpdated("s-q", null, 11L),
+                DeskRealtimeEvent.SessionUpdated("s-q", null, 12L),
+                DeskRealtimeEvent.SessionDeleted("s-del", "p-1", 13L),
+                DeskRealtimeEvent.InboxChanged("ib-1", "open", "inbox.created", 14L),
+                DeskRealtimeEvent.InboxChanged("ib-1", "resolved", "inbox.updated", 15L),
+                DeskRealtimeEvent.InboxChanged("ib-2", "open", "inbox.retried", 16L),
+                DeskRealtimeEvent.BotMemoryChanged("b-1", "n-1", "bot.memory.changed", 17L),
+                DeskRealtimeEvent.BotDashboardChanged("b-1", "bot.dashboard.previewed", 18L),
+                DeskRealtimeEvent.ScheduleUpdated("routine_updated", "b-1", "r-1", null, 20L),
+                DeskRealtimeEvent.BotRoutineChanged("b-1", "r-1", "bot.routine.deleted", 21L),
+                DeskRealtimeEvent.AutomationChanged("a-1", null, "p-1", "automation.updated", 22L),
+                DeskRealtimeEvent.WorkflowChanged("b-1", "w-1", "wr-1", "workflow.run.cancelled", 23L),
+                DeskRealtimeEvent.ProjectUpdated("p-1", 24L),
+                DeskRealtimeEvent.SettingsUpdated(25L),
+                DeskRealtimeEvent.ProvidersUpdated("never-seen-provider-added", 26L),
+            ),
+            DeskRealtimeEventParser.parseFrame(raw, fallbackNowMs = 100L),
+        )
+    }
 }
