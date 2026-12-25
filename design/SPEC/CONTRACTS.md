@@ -4578,6 +4578,10 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 
 ## 변경 기록
 
+### 2026-12-25 · #3162 상태 뿌리를 찾지 못할 때 (`§7.1`)
+
+소유자 승인(2026-12-25)에 따라 `af state-root`를 5초, 이어 20초 기한으로 부르고, 그래도 안 되면 확인하지 못한 `af`를 실행하지 않게 했다. 느린 기계에서 5초 안에 답이 없으면 바로 실패했고, 기능 확인은 확인하지 못한 `af`도 실행했기 때문이다. 적용 대상은 `af-desk-server`다.
+
 ### 2026-12-23 · #2586 새 프로바이더의 봇 연결
 
 새로 등록한 프로바이더를 봇에 연결할 수 없던 문제를 막는다. §26.6의 하네스 이름을 고정 13종에서 등록부 이름, 등록부 밖 고정 7종, 직접 API 3종의 세 묶음으로 바꿨다. DB CHECK `provider_bindings_harness_chk`와 `HarnessIdSchema`는 이름의 모양만 검사하고, 목록 판정은 서버의 쓰기 함수가 맡는다. 거절 코드 `400 unsupported_harness`와 제외 대상(`opencode`·`omp`·`pi`)은 그대로다. 적용 대상은 `af-policy`(등록부), `af-desk-db`(`bot_turn_context.rs`, 이관 `20261223020000_bot_binding_harness_registry`), `@codeden/contracts/bots`, 웹의 봇 연결 화면이다. 소유자 결정(2026-12-23)은 `#2586`에 있다.
