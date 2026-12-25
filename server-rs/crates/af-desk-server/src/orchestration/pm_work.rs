@@ -240,8 +240,15 @@ pub(crate) fn spawn_work_supervisor(supervisor: WorkSupervisor) {
                     if matches!(changed, Err(tokio::sync::broadcast::error::RecvError::Closed)) {
                         return;
                     }
+                    #[cfg(any(test, feature = "test-support"))]
+                    let settle_delay = supervisor
+                        .state
+                        .pm_work_settle_delay()
+                        .unwrap_or(SETTLE_DELAY);
+                    #[cfg(not(any(test, feature = "test-support")))]
+                    let settle_delay = SETTLE_DELAY;
                     tokio::select! {
-                        () = tokio::time::sleep(SETTLE_DELAY) => {}
+                        () = tokio::time::sleep(settle_delay) => {}
                         _ = shutdown_rx.changed() => {}
                     }
                     changes = changes.resubscribe();
@@ -298,10 +305,14 @@ impl WorkSupervisor {
     }
 
     async fn advance_parent(&self, parent: &str, host_hold: bool) -> bool {
+        #[cfg(any(test, feature = "test-support"))]
+        let board_max_age = self.state.pm_work_board_max_age().unwrap_or(BOARD_MAX_AGE);
+        #[cfg(not(any(test, feature = "test-support")))]
+        let board_max_age = BOARD_MAX_AGE;
         let Ok(Some(snapshot)) = self
             .state
             .work_tasks()
-            .load(&self.db, &self.data_dir, parent, host_hold, BOARD_MAX_AGE)
+            .load(&self.db, &self.data_dir, parent, host_hold, board_max_age)
             .await
         else {
             return false;
@@ -323,7 +334,7 @@ impl WorkSupervisor {
             sync_db_events_and_notify(&self.db, &self.realtime).await;
             self.state
                 .work_tasks()
-                .load(&self.db, &self.data_dir, parent, host_hold, BOARD_MAX_AGE)
+                .load(&self.db, &self.data_dir, parent, host_hold, board_max_age)
                 .await
                 .ok()
                 .flatten()

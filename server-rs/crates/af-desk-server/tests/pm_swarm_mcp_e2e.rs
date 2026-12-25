@@ -867,7 +867,7 @@ impl Fx {
             );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
 
     async fn fill_seven_slots(&self) {
@@ -1884,7 +1884,11 @@ async fn first_dispatch_failure_returns_every_consumed_slice() {
 
 #[tokio::test]
 async fn pm_start_goes_ahead_when_another_project_or_the_whole_board_cannot_be_read() {
-    let fx = Fx::start("start-unreadable", &[]).await;
+    let fx = Fx::start(
+        "start-unreadable",
+        &[("AFDESK_TEST_FLEET_POLL_TICK_MS", "50")],
+    )
+    .await;
     fs::write(fx.sub("board-beta.fail"), "").expect("beta is unreadable");
     let seeded = fx.seed().await;
     let (path, body) = proposed_batch(&fx, &seeded).await;
@@ -2159,7 +2163,7 @@ impl Fx {
             assert!(Instant::now() < deadline, "the queue was not read again");
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        tokio::time::sleep(Duration::from_millis(250)).await;
     }
 }
 
@@ -2244,7 +2248,14 @@ async fn queued_pm_start_is_recorded_again_under_the_unattended_cap() {
         ("claude", "--dangerously-skip-permissions"),
         ("codex", "--dangerously-bypass-approvals-and-sandbox"),
     ] {
-        let fx = Fx::start(&format!("queue-cap-{provider}"), &[]).await;
+        let fx = Fx::start(
+            &format!("queue-cap-{provider}"),
+            &[
+                ("AFDESK_TEST_PROJECTION_POLL_MS", "50"),
+                ("AFDESK_TEST_FLEET_POLL_TICK_MS", "50"),
+            ],
+        )
+        .await;
         fx.install_fakes();
         let mut waiting = fx.waiting_slice("alpha", provider).await;
         waiting.board["requests"][0]["start_args"] =

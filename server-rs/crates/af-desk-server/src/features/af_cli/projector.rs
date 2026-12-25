@@ -25,7 +25,7 @@ pub const DEFAULT_PROJECTION_POLL_INTERVAL: Duration = Duration::from_secs(10);
 const DEFAULT_BOARD_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[cfg(any(test, feature = "test-support"))]
-fn test_poll_interval_from_env() -> Option<Duration> {
+pub(crate) fn test_poll_interval_from_env() -> Option<Duration> {
     let raw = std::env::var("AFDESK_TEST_PROJECTION_POLL_MS").ok()?;
     let ms = raw.trim().parse::<u64>().ok()?;
     Some(Duration::from_millis(ms.max(20)))

@@ -1300,6 +1300,14 @@ impl AfAttachSupervisor {
         let mut shutdown_rx = self.shutdown_rx.clone();
         let mut local_stop_rx = self.local_stop_tx.subscribe();
         let wake = Arc::clone(&self.wake);
+        #[cfg(any(test, feature = "test-support"))]
+        let poll_interval = if self.config.poll_interval == DEFAULT_POLL_INTERVAL {
+            crate::features::af_cli::projector::test_poll_interval_from_env()
+                .unwrap_or(self.config.poll_interval)
+        } else {
+            self.config.poll_interval
+        };
+        #[cfg(not(any(test, feature = "test-support")))]
         let poll_interval = self.config.poll_interval;
         let handle = tokio::spawn(async move {
             let mut ticker = tokio::time::interval(poll_interval);
