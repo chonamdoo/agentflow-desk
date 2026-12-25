@@ -612,7 +612,7 @@ fn split_secret_scripts(sample: &SplitSecret) -> SignalScripts {
     let whole = format!("{}{}", sample.first, sample.second);
     let split = ended("call-1", &sample.command, &whole, 0);
     let edge = ended("call-2", "cat big.txt", &sample.edge, 0);
-    let pause = "sleep 1.2\n";
+    let pause = "sleep 0.2\n";
     let edge_only = scripts_for(&[edge], 1, "");
     SignalScripts {
         acp: [
@@ -707,6 +707,9 @@ async fn assert_a_split_secret_reaches_nobody(name: &str, secret: &str, stored: 
             .map(|provider| async move {
                 let label = provider.id();
                 let harness = SandboxHarness::start(&format!("tool-{name}-{label}")).await;
+                harness
+                    .server()
+                    .set_test_running_output_interval(Some(Duration::from_millis(50)));
                 if let Some(stored) = stored {
                     let vault = ServerVault::new_for_runtime(None);
                     vault

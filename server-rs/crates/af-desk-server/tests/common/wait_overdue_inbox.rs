@@ -137,6 +137,7 @@ impl Fixture {
             config,
             None,
             Some(AfAttachConfig {
+                poll_interval: Duration::from_millis(50),
                 class_b_off_override: Some(class_b_off),
                 ..AfAttachConfig::default()
             }),

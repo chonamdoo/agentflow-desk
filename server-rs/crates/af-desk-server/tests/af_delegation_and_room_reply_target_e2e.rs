@@ -16,7 +16,9 @@ use af_desk_server::features::af_cli::delegation::{
     DelegationOrigin, poll_af_delegation_until_terminal, resume_active_af_delegations_on_boot,
     start_af_delegation,
 };
-use af_desk_server::server::{RunningServer, spawn_server};
+use af_desk_server::server::{
+    RunningServer, spawn_server, spawn_server_with_delegation_poll_interval,
+};
 use bytes::Bytes;
 use http::{Method, Request, StatusCode};
 use http_body_util::{BodyExt, Full};
@@ -147,6 +149,7 @@ impl TestFixture {
         let cli = root.join("fake-provider.sh");
         write_fake_provider_script(&cli, &provider_args_log);
         server.set_test_provider_bin(Some(cli));
+        server.set_test_delegation_poll_interval(Some(Duration::from_millis(20)));
 
         Self {
             server,
@@ -1231,7 +1234,7 @@ async fn boot_reconciles_orphaned_rooms_and_resumes_active_af_delegation_poller(
     )
     .expect("write lock");
 
-    let server = spawn_server(
+    let server = spawn_server_with_delegation_poll_interval(
         Config {
             port: 0,
             host: "127.0.0.1".to_string(),
@@ -1251,6 +1254,7 @@ async fn boot_reconciles_orphaned_rooms_and_resumes_active_af_delegation_poller(
             resume_cmd: None,
         },
         None,
+        Duration::from_millis(20),
     )
     .await
     .expect("spawn server after restart");

@@ -151,7 +151,13 @@ pub enum PolledAfRunStatus {
     },
 }
 
-fn delegation_poll_interval() -> Duration {
+fn delegation_poll_interval(realtime: &Batch4State) -> Duration {
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(interval) = realtime.delegation_poll_interval() {
+        return interval;
+    }
+    #[cfg(not(any(test, feature = "test-support")))]
+    let _ = realtime;
     let raw_ms = std::env::var("AFDESK_DELEGATION_POLL_MS")
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
@@ -2227,7 +2233,7 @@ pub fn resume_active_af_delegations_on_boot(
             let shutdown_rx = shutdown_rx.clone();
             tokio::spawn(async move {
                 let mut shutdown_rx = shutdown_rx;
-                if wait_until_estop_clear(&db, &mut shutdown_rx).await {
+                if wait_until_estop_clear(&db, &realtime, &mut shutdown_rx).await {
                     return;
                 }
                 if attempted {
@@ -2272,7 +2278,7 @@ pub fn resume_active_af_delegations_on_boot(
                 let realtime = Arc::clone(&realtime);
                 let mut shutdown_rx = shutdown_rx.clone();
                 tokio::spawn(async move {
-                    if wait_until_estop_clear(&db, &mut shutdown_rx).await {
+                    if wait_until_estop_clear(&db, &realtime, &mut shutdown_rx).await {
                         return;
                     }
                     mark_workflow_delegation_needs_you(
@@ -2330,7 +2336,7 @@ pub fn resume_active_af_delegations_on_boot(
             let realtime = Arc::clone(&realtime);
             let mut shutdown_rx = shutdown_rx.clone();
             tokio::spawn(async move {
-                if wait_until_estop_clear(&db, &mut shutdown_rx).await {
+                if wait_until_estop_clear(&db, &realtime, &mut shutdown_rx).await {
                     return;
                 }
                 resume_workflow_after_verified_delegation_safe(
@@ -2379,7 +2385,7 @@ pub fn resume_active_af_delegations_on_boot(
                     }
                     None => {
                         let mut shutdown_rx = shutdown_rx;
-                        if wait_until_estop_clear(&db, &mut shutdown_rx).await {
+                        if wait_until_estop_clear(&db, &realtime, &mut shutdown_rx).await {
                             return;
                         }
                         fail_unconfirmed_delegation(
@@ -2399,9 +2405,10 @@ pub fn resume_active_af_delegations_on_boot(
             Ok(p) if Path::new(&p.path).is_dir() => p,
             _ => {
                 let db = Arc::clone(&db);
+                let realtime = Arc::clone(&realtime);
                 let mut shutdown_rx = shutdown_rx.clone();
                 tokio::spawn(async move {
-                    if wait_until_estop_clear(&db, &mut shutdown_rx).await {
+                    if wait_until_estop_clear(&db, &realtime, &mut shutdown_rx).await {
                         return;
                     }
                     fail_unconfirmed_delegation(
@@ -2890,6 +2897,7 @@ async fn fail_unconfirmed_delegation(
 
 async fn wait_until_estop_clear(
     db: &Arc<DeskDb>,
+    realtime: &Batch4State,
     shutdown_rx: &mut Option<watch::Receiver<bool>>,
 ) -> bool {
     loop {
@@ -2897,7 +2905,7 @@ async fn wait_until_estop_clear(
         if !active {
             return false;
         }
-        if sleep_or_shutdown(delegation_poll_interval(), shutdown_rx).await {
+        if sleep_or_shutdown(delegation_poll_interval(realtime), shutdown_rx).await {
             return true;
         }
     }
@@ -2913,7 +2921,7 @@ async fn resubmit_pending_delegation(
     shutdown_rx: Option<watch::Receiver<bool>>,
 ) {
     let mut shutdown_rx = shutdown_rx;
-    if wait_until_estop_clear(db, &mut shutdown_rx).await {
+    if wait_until_estop_clear(db, realtime, &mut shutdown_rx).await {
         return;
     }
     let attempted_before = {
@@ -3003,7 +3011,7 @@ fn spawn_af_delegation_poller_with_delay(
         {
             return;
         }
-        let poll_interval = delegation_poll_interval();
+        let poll_interval = delegation_poll_interval(&ctx.realtime);
         let max_wait = delegation_max_wait();
         poll_af_delegation_until_terminal(ctx, poll_interval, max_wait, RUN_DONE_TOTAL_BUDGET)
             .await;
