@@ -661,6 +661,71 @@ final class MviReducersTests: XCTestCase {
         XCTAssertFalse(appliedFresh.state.isLoading)
         XCTAssertEqual(appliedFresh.state.messages.map(\.id), ["m1", "m2"])
     }
+
+    func testSkillScriptApprovalRefreshesWhenDecidedOnAnotherDeviceAndBlocksDuplicateTap() {
+        let reducer = InboxReducer()
+        let baseDate = Date(timeIntervalSince1970: 1_764_115_200)
+        let approval = ApprovalRequest(
+            id: "apr-script-1",
+            cardId: "apr:apr-script-1",
+            source: .botApproval,
+            botId: "bot-1",
+            botName: "Helper",
+            runId: "run-1",
+            actionId: "skill_script:sk-script",
+            actionClass: .writeExternal,
+            title: "스크립트가 든 스킬을 쓸까요?",
+            authorityTool: "skill_script",
+            authorityTarget: "Script Skill",
+            payloadSha256: String(repeating: "a", count: 64),
+            botExplanation: "Pending human review.",
+            reversible: false,
+            tainted: true,
+            policyEpoch: 3,
+            createdAt: baseDate,
+            expiresAt: baseDate.addingTimeInterval(600),
+            skillScript: SkillScriptApproval(
+                skillId: "sk-script",
+                skillName: "Script Skill",
+                treeSha256: String(repeating: "b", count: 64),
+                files: [SkillScriptFile(relPath: "scripts/run.sh", sha256: String(repeating: "c", count: 64), bytes: 128)],
+                keptUntil: "content_or_policy_change"
+            )
+        )
+
+        let loaded = reducer.reduce(state: InboxState(), intent: .loaded([approval], generation: 0))
+        let firstTap = reducer.reduce(state: loaded.state, intent: .decide(approvalId: approval.id, decision: .approve))
+        XCTAssertEqual(firstTap.effects, [.executeDecision(approval: approval, decision: .approve, connection: 0, attempt: 1)])
+
+        let duplicateTap = reducer.reduce(state: firstTap.state, intent: .decide(approvalId: approval.id, decision: .approve))
+        XCTAssertTrue(duplicateTap.effects.isEmpty)
+        XCTAssertEqual(duplicateTap.state, firstTap.state)
+
+        let elsewhere = reducer.reduce(
+            state: firstTap.state,
+            intent: .decisionSubmitted(
+                ApprovalOutcome(
+                    approvalId: approval.id,
+                    decision: .approve,
+                    acceptedByServer: false,
+                    refusalCode: "approval_already_consumed",
+                    message: "Approval apr-script-1 cannot be denied (status=denied)"
+                ),
+                key: ApprovalDraftKey(approval: approval),
+                connection: 0,
+                attempt: 1
+            )
+        )
+        XCTAssertEqual(elsewhere.effects, [.fetchApprovals(generation: elsewhere.state.loadGeneration)])
+        XCTAssertEqual(
+            UserFacingCopy.refusalMessageKo(code: "approval_already_consumed", fallback: ""),
+            "다른 기기에서 먼저 답했거나 요청 상태가 바뀌었어요. 목록을 다시 확인해 주세요."
+        )
+
+        let refreshed = reducer.reduce(state: elsewhere.state, intent: .loaded([], generation: elsewhere.state.loadGeneration))
+        XCTAssertTrue(refreshed.state.approvals.isEmpty)
+        XCTAssertTrue(refreshed.state.refusals.isEmpty)
+    }
 }
 
 private final class RecordingAgUiStreamClient: AgUiStreamingClient, @unchecked Sendable {

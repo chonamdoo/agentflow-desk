@@ -153,6 +153,12 @@ public enum InboxEffect: Sendable, Equatable {
 }
 
 public struct InboxReducer: MviReducer {
+    private static let settledElsewhereCodes: Set<String> = [
+        "approval_already_consumed",
+        "approval_already_consumed_or_mismatched",
+        "approval_not_found"
+    ]
+
     public init() {}
 
     public func reduce(state: InboxState, intent: InboxIntent) -> ReduceResult<InboxState, InboxEffect> {
@@ -242,6 +248,10 @@ public struct InboxReducer: MviReducer {
             if let refusalCode = outcome.refusalCode {
                 next.refusalBanner = "[\(refusalCode)] \(outcome.message)"
                 next.refusals[key.requestId] = ApprovalRefusal(code: refusalCode, message: outcome.message)
+                if Self.settledElsewhereCodes.contains(refusalCode) {
+                    let fetch = next.fetchApprovals()
+                    return ReduceResult(state: next, effects: [fetch])
+                }
                 return ReduceResult(state: next)
             }
             next.refusals[key.requestId] = nil

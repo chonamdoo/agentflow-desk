@@ -165,6 +165,44 @@ public struct OutboundSendPreview: Codable, Sendable, Equatable, Hashable {
     }
 }
 
+public struct SkillScriptFile: Codable, Sendable, Equatable, Hashable {
+    public let relPath: String
+    public let sha256: String
+    public let bytes: Int64
+
+    public init(relPath: String, sha256: String, bytes: Int64) {
+        self.relPath = relPath
+        self.sha256 = sha256
+        self.bytes = bytes
+    }
+
+    public var formattedBytes: String {
+        ByteCountFormatter.string(fromByteCount: max(0, bytes), countStyle: .file)
+    }
+}
+
+public struct SkillScriptApproval: Codable, Sendable, Equatable, Hashable {
+    public let skillId: String
+    public let skillName: String
+    public let treeSha256: String
+    public let files: [SkillScriptFile]
+    public let keptUntil: String?
+
+    public init(
+        skillId: String,
+        skillName: String,
+        treeSha256: String,
+        files: [SkillScriptFile],
+        keptUntil: String? = nil
+    ) {
+        self.skillId = skillId
+        self.skillName = skillName
+        self.treeSha256 = treeSha256
+        self.files = files
+        self.keptUntil = keptUntil
+    }
+}
+
 public struct ApprovalRequest: Identifiable, Codable, Sendable, Equatable, Hashable {
     public let id: String
     public let cardId: String?
@@ -189,6 +227,7 @@ public struct ApprovalRequest: Identifiable, Codable, Sendable, Equatable, Hasha
     public let summary: ApprovalSummary?
     /// Structured external send details authored by the server when confirming an outbound message.
     public let sendPreview: OutboundSendPreview?
+    public let skillScript: SkillScriptApproval?
 
     public init(
         id: String,
@@ -211,6 +250,7 @@ public struct ApprovalRequest: Identifiable, Codable, Sendable, Equatable, Hasha
         expiresAt: Date,
         summary: ApprovalSummary? = nil,
         sendPreview: OutboundSendPreview? = nil,
+        skillScript: SkillScriptApproval? = nil,
         sessionTool: SessionToolBinding? = nil
     ) {
         self.id = id
@@ -234,6 +274,7 @@ public struct ApprovalRequest: Identifiable, Codable, Sendable, Equatable, Hasha
         self.expiresAt = expiresAt
         self.summary = summary
         self.sendPreview = sendPreview
+        self.skillScript = skillScript
     }
 
     /// The text iOS shows in the Face ID sheet. With a recorded amount it names the amount.
