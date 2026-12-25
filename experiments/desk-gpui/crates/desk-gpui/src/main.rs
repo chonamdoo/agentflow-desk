@@ -2830,6 +2830,7 @@ impl DeskApp {
             identity: None,
         };
         self.surface_state.host_mode.headless_host = false;
+        self.surface_state.forget_host_restart();
         self.action_notice = None;
         self.backend.switch_to_local(candidate_args);
         cx.notify();
