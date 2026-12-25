@@ -17,6 +17,7 @@ export type TimelineRow =
   | {
       key: string;
       type: "assistant";
+      turnId: string;
       item: ItemOf<"assistant_message">;
       streaming: boolean;
       timestamp?: string;
@@ -158,6 +159,7 @@ export function buildTimeline(state: TranscriptState, threadId: string): Timelin
       rows.push({
         key: item.id,
         type: "assistant",
+        turnId,
         item,
         streaming: item.status === "in_progress",
         ...(timestamp ? { timestamp } : {}),

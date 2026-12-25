@@ -64,6 +64,13 @@ class DevicePrefs @Inject constructor(@ApplicationContext context: Context) {
         mutable.value = mutable.value.copy(displayMode = mode)
     }
 
+    fun hiddenUpdateVersion(): String? =
+        runCatching { prefs.getString("app_update_hidden_version", null) }.getOrNull()?.takeIf { it.isNotBlank() }
+
+    fun setHiddenUpdateVersion(version: String?) {
+        prefs.edit().putString("app_update_hidden_version", version).apply()
+    }
+
     fun pinnedSessions(hostId: String): Set<String> = prefs.getStringSet("pinned_sessions:$hostId", emptySet()).orEmpty()
 
     fun setPinnedSessions(hostId: String, ids: Set<String>) {

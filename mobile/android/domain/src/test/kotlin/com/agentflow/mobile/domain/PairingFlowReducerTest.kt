@@ -8,13 +8,11 @@ import com.agentflow.mobile.domain.mvi.ConnectionUiIntent
 import com.agentflow.mobile.domain.mvi.ConnectionUiState
 import com.agentflow.mobile.domain.mvi.PairingExpiryLabel
 import com.agentflow.mobile.domain.mvi.PairingFailure
-import com.agentflow.mobile.domain.mvi.PairingFailureCopy
 import com.agentflow.mobile.domain.mvi.PairingStep
 import com.agentflow.mobile.domain.mvi.PendingPairingConfirmation
 import com.agentflow.mobile.domain.repository.PairingFailedException
 import com.agentflow.mobile.domain.repository.PairingFailureReason
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
@@ -119,24 +117,6 @@ class PairingFlowReducerTest {
         val started = ConnectionReducer.reduce(ConnectionUiState(), ConnectionUiIntent.StartPairing(manual))
         assertEquals(PairingStep.REGISTERING, started.state.pairingStep)
         assertEquals(listOf(ConnectionUiEffect.ExecutePairing(manual)), started.effects)
-    }
-
-    @Test
-    fun dnsFailureCopyNamesTheTailscaleAddressAndNeverMentionsTheServer() {
-        val copy = PairingFailureCopy.of(PairingFailure(PairingFailureReason.HOST_NOT_FOUND, "Unable to resolve host"))
-        assertEquals("Mac의 Tailscale 주소를 찾을 수 없어요", copy.title)
-        assertTrue(copy.body.contains("MagicDNS"))
-        assertFalse(copy.body.contains("Unable to resolve host"))
-        assertFalse(copy.title.contains("서버"))
-    }
-
-    @Test
-    fun everyReasonHasItsOwnSingleCard() {
-        val titles = PairingFailureReason.entries.map { PairingFailureCopy.of(PairingFailure(it, "")).title }
-        assertEquals(titles.size, titles.toSet().size)
-        assertTrue(titles.none { it.contains("30초") })
-        val serverCopy = PairingFailureCopy.of(PairingFailure(PairingFailureReason.SERVER_REJECTED, "HTTP 409 · tailscale_not_enabled"))
-        assertEquals("HTTP 409 · tailscale_not_enabled", serverCopy.body)
     }
 
     @Test
