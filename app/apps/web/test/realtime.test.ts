@@ -1,4 +1,4 @@
-import { type Project, Session, type Snapshot } from "@codeden/contracts";
+import { FactoryLoop, type Project, Session, type Snapshot } from "@codeden/contracts";
 import { QueryClient } from "@tanstack/react-query";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { providerCliUpdateKey } from "@/components/setup/provider-cli-update-row";
@@ -1093,6 +1093,107 @@ describe("realtime runner status", () => {
       offCh();
       offLive();
       offRp();
+    }
+  });
+
+  it("rejects legacy nested factory event payloads and invalidates factory queries on flat server payloads", async () => {
+    const { snapshot, client, push } = await liveClient();
+    const queryClient = new QueryClient();
+    const invalidateSpy = vi.spyOn(queryClient, "invalidateQueries");
+    stop = startRealtime(client, queryClient);
+    await expect
+      .poll(() => queryClient.getQueryData<Snapshot>(snapshotKey)?.seq)
+      .toBe(snapshot.seq);
+
+    const now = snapshot.generatedAt;
+    const oldLoop = FactoryLoop.parse({
+      projectId: "p1",
+      state: "idle",
+      pausedReason: null,
+      consecutiveFailures: 0,
+      day: "2026-12-25",
+      mergesToday: 0,
+      lastDigestDay: null,
+      enabledAt: now,
+      lastTickAt: null,
+      updatedAt: now,
+    });
+
+    invalidateSpy.mockClear();
+    push({
+      type: "events",
+      events: [
+        {
+          seq: snapshot.seq + 1,
+          sessionId: null,
+          ts: now,
+          type: "factory.loop.updated",
+          payload: { loop: oldLoop },
+        },
+      ],
+    });
+    expect(useConnectionStore.getState().seq).toBe(snapshot.seq);
+    expect(invalidateSpy).not.toHaveBeenCalled();
+
+    const serverEvents = [
+      {
+        type: "factory.loop.updated",
+        payload: {
+          projectId: "p1",
+          state: "idle",
+          action: "tick",
+          executed: true,
+          executedCount: 1,
+          queuedCount: 2,
+        },
+      },
+      {
+        type: "factory.loop.updated",
+        payload: { projectId: "p1", state: "idle", mode: "software_factory" },
+      },
+      {
+        type: "factory.loop.updated",
+        payload: { projectId: "p1", state: "stopped", killSwitch: true },
+      },
+      {
+        type: "factory.loop.updated",
+        payload: { projectId: "p1", state: "paused" },
+      },
+      {
+        type: "factory.item.updated",
+        payload: { projectId: "p1", itemId: "item-1", stage: "queued" },
+      },
+      {
+        type: "factory.item.updated",
+        payload: { projectId: "p1", itemId: "item-1", stage: "reviewing" },
+      },
+      {
+        type: "factory.lesson.updated",
+        payload: { projectId: "p1", lessonId: "lesson-1", removed: true },
+      },
+      {
+        type: "factory.digest.created",
+        payload: { projectId: "p1", digestId: "digest-1", day: "2026-12-25" },
+      },
+    ];
+
+    let nextSeq = snapshot.seq + 1;
+    for (const [index, event] of serverEvents.entries()) {
+      nextSeq += 1;
+      invalidateSpy.mockClear();
+      push({
+        type: "events",
+        events: [{ seq: nextSeq, sessionId: null, ts: now, ...event }],
+      });
+      expect(useConnectionStore.getState().seq).toBe(nextSeq);
+      const keys = invalidateSpy.mock.calls.map((args) =>
+        JSON.stringify((args[0] as { queryKey?: unknown } | undefined)?.queryKey),
+      );
+      expect(keys).toContain(JSON.stringify(["factory", "status"]));
+      expect(keys).toContain(JSON.stringify(["factory", "item"]));
+      if (index === 0) {
+        expect(keys).toContain(JSON.stringify(["factory", "scorecard"]));
+      }
     }
   });
 });

@@ -263,6 +263,7 @@ export const FactoryItem = z.object({
   reason: z.string().nullable(),
   /** Why it failed or was escalated: its own work, the infrastructure, or stuck until a person looks (see `FactoryFailureKind`). */
   failureKind: FactoryFailureKind.nullable().default(null),
+  heldRetry: z.enum(["rereview", "rebuild"]).nullable().optional(),
   /**
    * The pull request a rebuild replaced: after three requests to rebase it still conflicted, so
    * the work was redone from the default branch and that PR is closed once the new one opens.
@@ -808,6 +809,7 @@ export const FactoryWorkItem = z.object({
   note: z.string().nullable(),
   /** Why it failed, for items that did (see `FactoryFailureKind`). */
   failureKind: FactoryFailureKind.nullable().default(null),
+  heldRetry: z.enum(["rereview", "rebuild"]).nullable().optional(),
   /** When it entered its current pipeline step; null when unknown (use `updatedAt`). */
   stepSince: Timestamp.nullable().default(null),
   mergedAt: Timestamp.nullable().default(null),
@@ -1078,9 +1080,25 @@ export type FactoryAllowLargeChangeRequest = z.infer<typeof FactoryAllowLargeCha
 
 /** Payloads of the factory's persisted events (projected into `factory_*` tables). */
 export const FACTORY_EVENT_PAYLOADS = {
-  "factory.loop.updated": z.object({ loop: FactoryLoop }),
-  "factory.item.updated": z.object({ item: FactoryItem }),
+  "factory.loop.updated": z.object({
+    projectId: Id,
+    state: z.string().min(1),
+    action: z.string().optional(),
+    executed: z.boolean().optional(),
+    executedCount: z.int().nonnegative().optional(),
+    queuedCount: z.int().nonnegative().optional(),
+    mode: AutonomyMode.optional(),
+    killSwitch: z.boolean().optional(),
+  }),
+  "factory.item.updated": z.object({
+    projectId: Id,
+    itemId: Id,
+    stage: z.string(),
+  }),
   "factory.digest.created": z.object({ projectId: Id, digestId: Id, day: z.string() }),
-  /** A lesson recorded, recorded again (`times`) or forgotten (`removedAt`); an upsert. */
-  "factory.lesson.updated": z.object({ lesson: FactoryLesson }),
+  "factory.lesson.updated": z.object({
+    projectId: Id,
+    lessonId: Id,
+    removed: z.boolean(),
+  }),
 } as const;

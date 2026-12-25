@@ -8,7 +8,9 @@ import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { FactoryGuideHost } from "@/components/factory/factory-guide-host";
 import { FactoryGuideLink } from "@/components/factory/factory-guide-triggers";
+import { BayCardView } from "@/components/factory-view/floor/cards";
 import { PipelineBoard } from "@/components/factory-view/pipeline-board";
+import { repairBay } from "@/components/factory-view/scene/repair-bay";
 import { viewPipeline } from "@/components/factory-view/stages";
 import { createMockClient } from "@/lib/api/mock";
 import { GUIDE_ANCHOR } from "@/lib/factory-guide";
@@ -210,5 +212,89 @@ describe("the Factory view's needs-you lane (#265)", () => {
       Element.prototype.scrollIntoView = originalScrollIntoView;
       useFactoryGuideStore.setState({ open: false, section: null, opener: null });
     }
+  });
+
+  it("shows Retry alongside Open PR on escalated items only when heldRetry is set", async () => {
+    const client = createMockClient();
+    const retry = vi.spyOn(client.factory, "retry").mockResolvedValue({} as FactoryItem);
+    const s = status([
+      w("held-rereview", 7, {
+        stage: "escalated",
+        step: "merge",
+        pr: prRef(17),
+        ownedPr: prRef(17),
+        heldRetry: "rereview",
+      }),
+      w("held-no-retry", 8, {
+        stage: "escalated",
+        step: "merge",
+        pr: prRef(18),
+        ownedPr: prRef(18),
+      }),
+    ]);
+    const p = viewPipeline(s, new Map(), NOW);
+    renderWithClient(<PipelineBoard f={s} pipeline={p} now={NOW} onOpen={() => {}} />, client, {
+      withRouter: true,
+    });
+    const lane = await screen.findByTestId("factory-view-needs-you");
+    const cards = within(lane).getAllByTestId("factory-view-need");
+    const rereviewCard = cards.find((n) => n.textContent?.includes("PR #17")) as HTMLElement;
+    const noRetryCard = cards.find((n) => n.textContent?.includes("PR #18")) as HTMLElement;
+    expect(within(rereviewCard).getByRole("button", { name: /open pr/i })).toBeTruthy();
+    const retryButton = within(rereviewCard).getByRole("button", { name: "Retry #7" });
+    expect(retryButton).toBeTruthy();
+    expect(within(noRetryCard).getByRole("button", { name: /open pr/i })).toBeTruthy();
+    expect(within(noRetryCard).queryByRole("button", { name: /retry/i })).toBeNull();
+    fireEvent.click(retryButton);
+    await waitFor(() => expect(retry).toHaveBeenCalledWith("p1", "held-rereview", {}));
+  });
+});
+
+describe("the Factory floor repair bay card", () => {
+  it("shows Retry alongside Open PR for escalated items only when heldRetry is set", async () => {
+    const client = createMockClient();
+    const retry = vi.spyOn(client.factory, "retry").mockResolvedValue({} as FactoryItem);
+    const s = status([
+      w("held-rereview", 7, {
+        stage: "escalated",
+        step: "merge",
+        pr: prRef(17),
+        ownedPr: prRef(17),
+        heldRetry: "rereview",
+      }),
+      w("held-no-retry", 8, {
+        stage: "escalated",
+        step: "merge",
+        pr: prRef(18),
+        ownedPr: prRef(18),
+      }),
+    ]);
+    const [crate] = repairBay(viewPipeline(s, new Map(), NOW));
+    expect(crate?.kind).toBe("merge");
+    expect(crate?.entries.map((e) => e.action)).toEqual(["open_pr", "open_pr"]);
+    if (!crate) return;
+    renderWithClient(
+      <BayCardView
+        crate={crate}
+        projectId="p1"
+        onEnter={() => {}}
+        onLeave={() => {}}
+        onOpen={() => {}}
+      />,
+      client,
+    );
+    const entries = screen.getAllByTestId("factory-view-floor-bay-entry");
+    const rereviewEntry = entries.find((el) => el.textContent?.includes("#7"));
+    const noRetryEntry = entries.find((el) => el.textContent?.includes("#8"));
+    expect(rereviewEntry).toBeDefined();
+    expect(noRetryEntry).toBeDefined();
+    if (!rereviewEntry || !noRetryEntry) return;
+    expect(within(rereviewEntry).getByRole("button", { name: "Open PR #17" })).toBeTruthy();
+    const retryButton = within(rereviewEntry).getByRole("button", { name: "Retry #7" });
+    expect(retryButton).toBeTruthy();
+    expect(within(noRetryEntry).getByRole("button", { name: /open pr/i })).toBeTruthy();
+    expect(within(noRetryEntry).queryByRole("button", { name: /retry/i })).toBeNull();
+    fireEvent.click(retryButton);
+    await waitFor(() => expect(retry).toHaveBeenCalledWith("p1", "held-rereview", {}));
   });
 });
