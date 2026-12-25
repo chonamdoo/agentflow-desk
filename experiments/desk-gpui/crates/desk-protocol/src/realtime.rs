@@ -1257,7 +1257,10 @@ fn classify_bot_envelope_notices(raw: &RawEventEnvelope) -> Vec<RealtimeNotice> 
                 notices.push(RealtimeNotice::BotPageUpdated {
                     bot_id,
                     page_id,
-                    revoked: payload.get("action").and_then(Value::as_str) == Some("revoked"),
+                    revoked: matches!(
+                        payload.get("action").and_then(Value::as_str),
+                        Some("revoked" | "deleted")
+                    ),
                 });
             }
         }
@@ -1655,7 +1658,12 @@ mod tests {
 
     #[test]
     fn a_bot_page_event_names_the_page_and_whether_it_was_revoked() {
-        for (action, revoked) in [("revoked", true), ("updated", false), ("created", false)] {
+        for (action, revoked) in [
+            ("revoked", true),
+            ("deleted", true),
+            ("updated", false),
+            ("created", false),
+        ] {
             let raw = RawEventEnvelope {
                 seq: 7,
                 session_id: None,

@@ -110,6 +110,7 @@ impl BotsPane {
         self.page_viewer.is_some()
     }
 
+    #[cfg(all(feature = "test-support", unix))]
     pub(crate) fn page_state(&self) -> Option<(u64, Option<&PageView>)> {
         self.page_viewer
             .as_ref()
@@ -143,6 +144,9 @@ impl BotsPane {
     }
 
     pub(crate) fn reload_open_page(&mut self, cx: &mut Context<Self>) {
+        if self.active_room_id().is_some() || self.scope_is_unverified() || !self.connected {
+            return;
+        }
         let Some(bot) = self.selected_bot_id().map(str::to_owned) else {
             return;
         };
@@ -229,13 +233,19 @@ impl BotsPane {
         let Some(viewer) = self.page_viewer.as_mut().filter(|s| s.serial == serial) else {
             return;
         };
+        viewer.expire();
         let unreachable = matches!(result, PageView::Failed(None | Some(500..=599)));
-        if unreachable && matches!(viewer.result, Some(PageView::Preview(_))) {
+        if unreachable
+            && matches!(
+                viewer.result,
+                Some(PageView::Preview(_) | PageView::Expired | PageView::Failed(Some(410)))
+            )
+        {
+            self.watch_page_expiry(serial, cx);
             return;
         }
         viewer.result = Some(result);
         self.watch_page_expiry(serial, cx);
-        cx.notify();
     }
 
     fn watch_page_expiry(&mut self, serial: u64, cx: &mut Context<Self>) {
@@ -265,6 +275,8 @@ impl BotsPane {
                     }
                 }
             }));
+        } else {
+            viewer.timer = None;
         }
         cx.notify();
     }
