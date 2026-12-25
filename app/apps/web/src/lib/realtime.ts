@@ -74,7 +74,7 @@ import {
   onSwarmBatchFrame,
   refreshActiveSwarmBatches,
 } from "./swarm-batch-events";
-import { invalidatePendingToolApprovals, sessionToolApprovalsKey } from "./tool-approvals";
+import { invalidatePendingToolApprovals, invalidateSessionToolApprovals } from "./tool-approvals";
 import { recordTurnProgress, resetTurnProgress } from "./turn-progress";
 import { updatesKey } from "./updates";
 
@@ -248,9 +248,7 @@ function invalidateWorkbench(queryClient: QueryClient, env: EventEnvelope): void
     env.type === "session.tool_approval.resolved"
   ) {
     const id = env.payload.sessionId || env.sessionId;
-    if (id) {
-      void queryClient.invalidateQueries({ queryKey: sessionToolApprovalsKey(id) });
-    }
+    if (id) invalidateSessionToolApprovals(queryClient, id);
     invalidatePendingToolApprovals(queryClient);
   }
 }

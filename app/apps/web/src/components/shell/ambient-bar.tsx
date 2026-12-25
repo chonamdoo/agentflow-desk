@@ -3,6 +3,7 @@ import {
   type ProviderFailoverPayload,
   type RateLimitsResponse,
   type RateLimitWindow,
+  type Snapshot,
   type UiLanguage,
   type UsageCostStatus,
   type UsageTotals,
@@ -40,7 +41,7 @@ import { useClient } from "@/lib/api";
 import { statusTone, until } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
 import { useClientDisconnected } from "@/lib/offline-guard";
-import { useProject, useSession, useSnapshot } from "@/lib/queries";
+import { useProject, useSession, useSnapshotData } from "@/lib/queries";
 import { onLiveEvent } from "@/lib/realtime";
 import { runnerStatusText } from "@/lib/runner-status";
 import { shellMetrics } from "@/lib/shell-metrics";
@@ -60,12 +61,25 @@ function useDisplayedSocket() {
   return useClientDisconnected() ? "closed" : socket;
 }
 
+function selectRunningAgentCount(snapshot: Snapshot): number {
+  return snapshot.sessions.filter(
+    (s) => !s.archivedAt && s.role === "agent" && statusTone[s.status] === "running",
+  ).length;
+}
+
+function selectLimitedScopeGrade(snapshot: Snapshot): string | null {
+  return (
+    snapshot.af?.projects
+      ?.map((p) => (p as { scope?: { grade?: string } }).scope?.grade)
+      .find((g): g is string => g === "C" || g === "D") ?? null
+  );
+}
+
 export function AmbientTopBar({ enableLiveEstopStatus }: { enableLiveEstopStatus?: boolean }) {
   const params = useParams({ strict: false }) as { sessionId?: string; projectId?: string };
   const routeSession = useSession(params.sessionId);
   const project = useProject(params.projectId ?? routeSession?.projectId);
   const shellRoute = useShellRoute(routeSession);
-  const { data: snapshot } = useSnapshot();
   const socket = useDisplayedSocket();
   const runner = useConnectionStore((s) => s.runner);
   const { t } = useI18n();
@@ -81,16 +95,9 @@ export function AmbientTopBar({ enableLiveEstopStatus }: { enableLiveEstopStatus
 
   const estopActive = botsStatus.data?.estop ?? false;
   const confirmCount = useConfirmCount();
-  const runningCount =
-    snapshot?.sessions.filter(
-      (s) => !s.archivedAt && s.role === "agent" && statusTone[s.status] === "running",
-    ).length ?? 0;
-  const afHold = snapshot?.af?.hold ?? null;
-  const scopeGrades =
-    snapshot?.af?.projects
-      ?.map((p) => (p as { scope?: { grade?: string } }).scope?.grade)
-      .filter((g): g is string => Boolean(g)) ?? [];
-  const limitedGrade = scopeGrades.find((g) => g === "C" || g === "D") ?? null;
+  const runningCount = useSnapshotData(selectRunningAgentCount, 0);
+  const afHold = useSnapshotData((s) => s.af?.hold ?? null, null);
+  const limitedGrade = useSnapshotData(selectLimitedScopeGrade, null);
 
   const openEstopDialog = () => {
     setActionsOpen(false);
@@ -505,7 +512,6 @@ export function AmbientStatusFooter({
 } = {}) {
   const socket = useDisplayedSocket();
   const client = useClient();
-  const { data: snapshot } = useSnapshot();
   const { t, lang } = useI18n();
   const nowMs = useNow();
   const queryClient = useQueryClient();
@@ -637,21 +643,20 @@ export function AmbientStatusFooter({
   );
 
   const openInboxCount = useConfirmCount();
-  const activeAgentSessions =
-    snapshot?.sessions.filter(
-      (s) => !s.archivedAt && s.role === "agent" && statusTone[s.status] === "running",
-    ).length ?? 0;
-  const activeAfRuns =
-    snapshot?.af?.runs?.filter((r) => r.card_state === "WORKING" || r.card_state === "QUEUED")
-      .length ?? 0;
+  const activeAgentSessions = useSnapshotData(selectRunningAgentCount, 0);
+  const activeAfRuns = useSnapshotData(
+    (s) =>
+      s.af?.runs?.filter((r) => r.card_state === "WORKING" || r.card_state === "QUEUED").length ??
+      0,
+    0,
+  );
   const activeRuns = Math.max(activeAgentSessions, activeAfRuns);
 
-  const scopeGrades =
-    snapshot?.af?.projects
-      ?.map((p) => (p as { scope?: { grade?: string } }).scope?.grade)
-      .filter((g): g is string => Boolean(g)) ?? [];
-  const limitedGrade =
-    scopeGrades.find((g) => g === "C" || g === "D") ?? snapshot?.af?.scope?.grade ?? null;
+  const limitedGrade = useSnapshotData(
+    (s) => selectLimitedScopeGrade(s) ?? s.af?.scope?.grade ?? null,
+    null,
+  );
+  const hasAfHold = useSnapshotData((s) => Boolean(s.af?.hold), false);
 
   const dotColor = socket === "connecting" ? "var(--needs)" : "var(--failed)";
   const connectionLabel = socket === "connecting" ? t("ambient.connecting") : t("ambient.offline");
@@ -663,7 +668,7 @@ export function AmbientStatusFooter({
     Boolean(lastFailover?.to) ||
     openInboxCount > 0 ||
     activeRuns > 0 ||
-    Boolean(snapshot?.af?.hold);
+    hasAfHold;
 
   const visible = sessionActive || hasActionableStatus;
   return (
