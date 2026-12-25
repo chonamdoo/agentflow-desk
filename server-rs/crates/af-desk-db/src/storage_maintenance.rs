@@ -30,8 +30,6 @@ pub fn adaptive_incremental_vacuum_pages(
     base_pages: i64,
     freelist_pages: i64,
     page_size: i64,
-    idle_ms: i64,
-    min_idle_ms: i64,
 ) -> i64 {
     if freelist_pages <= 0 {
         return 0;
@@ -41,14 +39,10 @@ pub fn adaptive_incremental_vacuum_pages(
     let max_pages = INCREMENTAL_VACUUM_MAX_PAGES.min(max_pages_by_bytes);
     let base = base_pages.clamp(1, max_pages);
     let freelist_bytes = freelist_pages.saturating_mul(safe_page_size);
-    let budget = if idle_ms >= min_idle_ms {
-        if freelist_bytes >= INCREMENTAL_VACUUM_LARGE_FREELIST_BYTES {
-            base.saturating_mul(16)
-        } else if freelist_bytes >= INCREMENTAL_VACUUM_MIN_FREELIST_BYTES {
-            base.saturating_mul(8)
-        } else {
-            base
-        }
+    let budget = if freelist_bytes >= INCREMENTAL_VACUUM_LARGE_FREELIST_BYTES {
+        base.saturating_mul(16)
+    } else if freelist_bytes >= INCREMENTAL_VACUUM_MIN_FREELIST_BYTES {
+        base.saturating_mul(8)
     } else {
         base
     };
@@ -2397,42 +2391,7 @@ impl DeskDb {
         })
     }
 
-    /// Runs a single bounded `PRAGMA incremental_vacuum(pages)` slice when incremental mode is active and freelist exceeds thresholds.
-    pub fn run_incremental_vacuum_slice(&self, pages: i64) -> Result<bool, DbError> {
-        let clamped_pages = pages.clamp(1, INCREMENTAL_VACUUM_MAX_PAGES);
-        self.run_incremental_vacuum_with_budget(|_, _| clamped_pages)
-    }
-
-    pub fn run_incremental_vacuum_adaptive(
-        &self,
-        base_pages: i64,
-        min_idle_ms: i64,
-    ) -> Result<bool, DbError> {
-        let idle_ms = self.idle_millis();
-        self.run_incremental_vacuum_adaptive_with_idle(base_pages, idle_ms, min_idle_ms)
-    }
-
-    pub fn run_incremental_vacuum_adaptive_with_idle(
-        &self,
-        base_pages: i64,
-        idle_ms: i64,
-        min_idle_ms: i64,
-    ) -> Result<bool, DbError> {
-        self.run_incremental_vacuum_with_budget(|freelist_count, page_size| {
-            adaptive_incremental_vacuum_pages(
-                base_pages,
-                freelist_count,
-                page_size,
-                idle_ms,
-                min_idle_ms,
-            )
-        })
-    }
-
-    fn run_incremental_vacuum_with_budget(
-        &self,
-        budget_fn: impl FnOnce(i64, i64) -> i64,
-    ) -> Result<bool, DbError> {
+    pub fn run_incremental_vacuum_adaptive(&self, base_pages: i64) -> Result<bool, DbError> {
         let ran = self.try_with_conn_maintenance(|conn| {
             let auto_vac: i64 = conn.query_row("PRAGMA auto_vacuum;", [], |r| r.get(0))?;
             if auto_vac != 2 {
@@ -2449,7 +2408,8 @@ impl DeskDb {
             if freelist_bytes >= INCREMENTAL_VACUUM_MIN_FREELIST_BYTES
                 && freelist_count >= ten_percent_pages
             {
-                let target_pages = budget_fn(freelist_count, page_size);
+                let target_pages =
+                    adaptive_incremental_vacuum_pages(base_pages, freelist_count, page_size);
                 if target_pages <= 0 {
                     return Ok(false);
                 }
@@ -3627,98 +3587,46 @@ mod tests {
     }
 
     #[test]
-    fn adaptive_incremental_vacuum_pages_scales_when_idle_and_stays_bounded() {
+    fn adaptive_incremental_vacuum_pages_scales_with_freelist_and_stays_bounded() {
         use super::{
-            IDLE_SHRINK_MS, INCREMENTAL_VACUUM_MAX_PAGES, INCREMENTAL_VACUUM_PAGES,
+            INCREMENTAL_VACUUM_MAX_PAGES, INCREMENTAL_VACUUM_PAGES,
             adaptive_incremental_vacuum_pages,
         };
 
         assert_eq!(
-            adaptive_incremental_vacuum_pages(
-                INCREMENTAL_VACUUM_PAGES,
-                0,
-                4096,
-                IDLE_SHRINK_MS,
-                IDLE_SHRINK_MS
-            ),
+            adaptive_incremental_vacuum_pages(INCREMENTAL_VACUUM_PAGES, 0, 4096),
             0
         );
         assert_eq!(
-            adaptive_incremental_vacuum_pages(
-                INCREMENTAL_VACUUM_PAGES,
-                32_768,
-                4096,
-                0,
-                IDLE_SHRINK_MS
-            ),
+            adaptive_incremental_vacuum_pages(INCREMENTAL_VACUUM_PAGES, 1024, 4096),
             INCREMENTAL_VACUUM_PAGES
         );
         assert_eq!(
-            adaptive_incremental_vacuum_pages(
-                INCREMENTAL_VACUUM_PAGES,
-                1024,
-                4096,
-                IDLE_SHRINK_MS,
-                IDLE_SHRINK_MS
-            ),
-            INCREMENTAL_VACUUM_PAGES
-        );
-        assert_eq!(
-            adaptive_incremental_vacuum_pages(
-                INCREMENTAL_VACUUM_PAGES,
-                64,
-                4096,
-                IDLE_SHRINK_MS,
-                IDLE_SHRINK_MS
-            ),
+            adaptive_incremental_vacuum_pages(INCREMENTAL_VACUUM_PAGES, 64, 4096),
             64
         );
         assert_eq!(
-            adaptive_incremental_vacuum_pages(
-                INCREMENTAL_VACUUM_PAGES,
-                4096,
-                4096,
-                IDLE_SHRINK_MS,
-                IDLE_SHRINK_MS
-            ),
+            adaptive_incremental_vacuum_pages(INCREMENTAL_VACUUM_PAGES, 4096, 4096),
             INCREMENTAL_VACUUM_PAGES * 8
         );
         assert_eq!(
-            adaptive_incremental_vacuum_pages(
-                INCREMENTAL_VACUUM_PAGES,
-                16_384,
-                4096,
-                IDLE_SHRINK_MS,
-                IDLE_SHRINK_MS
-            ),
+            adaptive_incremental_vacuum_pages(INCREMENTAL_VACUUM_PAGES, 16_384, 4096),
             INCREMENTAL_VACUUM_PAGES * 16
         );
         assert_eq!(
-            adaptive_incremental_vacuum_pages(
-                INCREMENTAL_VACUUM_PAGES,
-                65_536,
-                4096,
-                IDLE_SHRINK_MS * 2,
-                IDLE_SHRINK_MS
-            ),
+            adaptive_incremental_vacuum_pages(INCREMENTAL_VACUUM_PAGES, 65_536, 4096),
             INCREMENTAL_VACUUM_MAX_PAGES
         );
         assert_eq!(
-            adaptive_incremental_vacuum_pages(
-                INCREMENTAL_VACUUM_PAGES,
-                8192,
-                16_384,
-                IDLE_SHRINK_MS,
-                IDLE_SHRINK_MS
-            ),
+            adaptive_incremental_vacuum_pages(INCREMENTAL_VACUUM_PAGES, 8192, 16_384),
             512
         );
     }
 
     #[test]
-    fn adaptive_incremental_vacuum_reclaims_large_freelist_faster_than_fixed_slice() {
+    fn adaptive_incremental_vacuum_reclaims_large_freelist_with_adaptive_tiers() {
         use super::{
-            IDLE_SHRINK_MS, INCREMENTAL_VACUUM_PAGES, SHORT_LIVED_SQLITE_CACHE_SIZE_KIB,
+            INCREMENTAL_VACUUM_PAGES, SHORT_LIVED_SQLITE_CACHE_SIZE_KIB,
             configure_short_lived_cache_size, vacuum_into_verified_from_path,
         };
         use rusqlite::OpenFlags;
@@ -3736,7 +3644,7 @@ mod tests {
         db.with_conn(|conn| {
             conn.execute_batch("CREATE TABLE vac_scratch (id INTEGER PRIMARY KEY, payload BLOB);")?;
             let tx = conn.unchecked_transaction()?;
-            for id in 0..20i64 {
+            for id in 0..68i64 {
                 tx.execute(
                     "INSERT INTO vac_scratch (id, payload) VALUES (?1, zeroblob(1048576))",
                     params![id],
@@ -3754,27 +3662,25 @@ mod tests {
         };
 
         let initial_freelist = read_freelist();
-        assert!(initial_freelist >= 4096);
+        assert!(initial_freelist >= 16_384);
 
-        let ran_active = db
-            .run_incremental_vacuum_adaptive_with_idle(INCREMENTAL_VACUUM_PAGES, 0, IDLE_SHRINK_MS)
-            .expect("active adaptive vacuum");
-        assert!(ran_active);
-        let after_active_freelist = read_freelist();
-        let active_reclaimed = initial_freelist - after_active_freelist;
-        assert_eq!(active_reclaimed, INCREMENTAL_VACUUM_PAGES);
+        let ran_large = db
+            .run_incremental_vacuum_adaptive(INCREMENTAL_VACUUM_PAGES)
+            .expect("large adaptive vacuum");
+        assert!(ran_large);
+        let after_large = read_freelist();
+        assert_eq!(
+            initial_freelist - after_large,
+            INCREMENTAL_VACUUM_PAGES * 16
+        );
+        assert!(after_large < 16_384);
 
-        let ran_idle = db
-            .run_incremental_vacuum_adaptive_with_idle(
-                INCREMENTAL_VACUUM_PAGES,
-                IDLE_SHRINK_MS,
-                IDLE_SHRINK_MS,
-            )
-            .expect("idle adaptive vacuum");
-        assert!(ran_idle);
-        let after_idle_freelist = read_freelist();
-        let idle_reclaimed = after_active_freelist - after_idle_freelist;
-        assert_eq!(idle_reclaimed, INCREMENTAL_VACUUM_PAGES * 8);
+        let ran_medium = db
+            .run_incremental_vacuum_adaptive(INCREMENTAL_VACUUM_PAGES)
+            .expect("medium adaptive vacuum");
+        assert!(ran_medium);
+        let after_medium = read_freelist();
+        assert_eq!(after_large - after_medium, INCREMENTAL_VACUUM_PAGES * 8);
 
         let meta = vacuum_into_verified_from_path(&db_path, &backup_path).expect("vacuum into");
         assert!(meta.integrity_ok);
