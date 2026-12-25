@@ -358,10 +358,12 @@ fun ProjectSessionScreen(
                     )
                     return@items
                 }
-                SessionMessageRow(
-                    state.messages[index],
-                    onChoiceSubmit = if (canSendRole && index == state.messages.lastIndex && state.canSubmitChoice) onChoiceSelected else null,
-                )
+                SessionWorkMessage(state.messages[index]) {
+                    SessionMessageRow(
+                        state.messages[index],
+                        onChoiceSubmit = if (canSendRole && index == state.messages.lastIndex && state.canSubmitChoice) onChoiceSelected else null,
+                    )
+                }
             }
             reportedTodoItem(state.reportedTodo, onOpenList = { todoSheetOpen = true })
             if (state.sessionId.isNotBlank() && toolApprovalsSlot != null && showsApprovalsAtEnd) {

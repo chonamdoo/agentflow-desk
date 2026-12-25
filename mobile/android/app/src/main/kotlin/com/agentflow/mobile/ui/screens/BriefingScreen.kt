@@ -441,7 +441,7 @@ fun BriefingScreen(
         }
 
         if (showFollowUps && writable && state.input.isEmpty() && !state.isSending && !state.isAwaitingReply &&
-            state.messages.lastOrNull()?.let { it.role == HomeChatRole.ASSISTANT && !it.isError } == true
+            state.messages.lastOrNull()?.let { it.role == HomeChatRole.ASSISTANT && !it.isError && it.hasProse } == true
         ) {
             val followUpFocus = remember { FocusRequester() }
             val followUpStarter = remember {
@@ -1614,25 +1614,27 @@ private fun HomeConversationStream(
             items = messages,
             key = { _, message -> message.id },
         ) { index, message ->
-            when {
-                message.role == HomeChatRole.USER -> HomeUserBubble(text = message.text)
-                message.isError -> NoticeBox(
-                    title = "실행 오류",
-                    body = HomeBriefingHelpers.formatUserFacingError(message.text),
-                    tone = NoticeTone.DANGER,
-                )
-                else -> Column(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
-                ) {
-                    if (message.displayText.isNotBlank() || message.genuiBlocks.isEmpty()) {
-                        HomeAssistantProse(text = message.displayText)
-                    }
-                    message.genuiBlocks.forEach { block ->
-                        SessionChoiceBlock(
-                            block = block,
-                            onSubmit = if (index == messages.lastIndex && canSubmitChoice) onChoiceSelected else null,
-                        )
+            SessionWorkMessage(message) {
+                when {
+                    message.role == HomeChatRole.USER -> HomeUserBubble(text = message.text)
+                    message.isError -> NoticeBox(
+                        title = "실행 오류",
+                        body = HomeBriefingHelpers.formatUserFacingError(message.text),
+                        tone = NoticeTone.DANGER,
+                    )
+                    else -> Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+                    ) {
+                        if (message.displayText.isNotBlank() || message.genuiBlocks.isEmpty()) {
+                            HomeAssistantProse(text = message.displayText)
+                        }
+                        message.genuiBlocks.forEach { block ->
+                            SessionChoiceBlock(
+                                block = block,
+                                onSubmit = if (index == messages.lastIndex && canSubmitChoice) onChoiceSelected else null,
+                            )
+                        }
                     }
                 }
             }
@@ -1683,7 +1685,7 @@ private fun HomeUserBubble(text: String) {
 private fun HomeAssistantProse(text: String) {
     val tokens = AgentFlowTokens.colors
     Row(
-        modifier = Modifier.fillMaxWidth().padding(end = AgentFlowSpacing.s6u),
+        modifier = Modifier.fillMaxWidth().padding(end = AgentFlowSpacing.s6u).testTag("home_assistant_prose"),
         horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2_5u),
         verticalAlignment = Alignment.Top,
     ) {

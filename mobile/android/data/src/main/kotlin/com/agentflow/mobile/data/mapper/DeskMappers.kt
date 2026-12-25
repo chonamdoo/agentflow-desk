@@ -1060,16 +1060,9 @@ object DeskMappers {
                 ),
             )
         val seenIds = mutableSetOf<String>()
-        val messages = sortedItems
-            .mapIndexedNotNull { index, item ->
-                mapSessionItem(item)?.let { mapped ->
-                    val uniqueId = if (seenIds.add(mapped.messageId)) {
-                        mapped.messageId
-                    } else {
-                        "${mapped.messageId}#$index"
-                    }
-                    if (uniqueId == mapped.messageId) mapped else mapped.copy(messageId = uniqueId)
-                }
+        val messages = SessionWorkMapper.weave(sortedItems, ::mapSessionItem)
+            .mapIndexed { index, mapped ->
+                if (seenIds.add(mapped.messageId)) mapped else mapped.copy(messageId = "${mapped.messageId}#$index")
             }
             .toImmutableList()
         val threadsById = dto.threads

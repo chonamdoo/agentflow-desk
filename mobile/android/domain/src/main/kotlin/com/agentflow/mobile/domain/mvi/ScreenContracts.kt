@@ -13,6 +13,7 @@ import com.agentflow.mobile.core.model.HomeProjectRequestUiState
 import com.agentflow.mobile.core.model.NotificationFilter
 import com.agentflow.mobile.core.model.ProjectSessionDetail
 import com.agentflow.mobile.core.model.ProjectSessionSummary
+import com.agentflow.mobile.core.model.SessionWorkRow
 import com.agentflow.mobile.core.model.parseHomeProjectDirective
 import kotlinx.collections.immutable.ImmutableList
 import kotlinx.collections.immutable.ImmutableMap
@@ -222,7 +223,11 @@ data class HomeChatMessage(
     val isError: Boolean = false,
     val genuiBlocks: ImmutableList<GenUiGateResult> = persistentListOf(),
     val displayText: String = text,
-)
+    val work: ImmutableList<SessionWorkRow> = persistentListOf(),
+) {
+    val hasProse: Boolean
+        get() = isError || displayText.isNotBlank() || genuiBlocks.isNotEmpty()
+}
 
 @Immutable
 data class BriefingUiState(
@@ -263,7 +268,7 @@ data class BriefingUiState(
         get() = !isSending &&
             !isAwaitingReply &&
             messages.lastOrNull()?.let {
-                it.role == HomeChatRole.ASSISTANT && !it.isError && it.id != submittedChoiceMessageId
+                it.role == HomeChatRole.ASSISTANT && !it.isError && it.hasProse && it.id != submittedChoiceMessageId
             } == true
 }
 
@@ -469,6 +474,7 @@ object BriefingReducer {
                 isError = msg.isError,
                 genuiBlocks = msg.genuiBlocks,
                 displayText = msg.displayContent,
+                work = msg.work,
             )
         }
         val pending = state.pendingPrompt?.trim()?.takeIf { it.isNotEmpty() }
