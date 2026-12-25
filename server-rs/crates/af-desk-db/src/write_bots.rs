@@ -3086,6 +3086,17 @@ impl DeskDb {
         actor: &str,
         is_owner: bool,
     ) -> Result<Value, DbError> {
+        self.update_bot_with_actor_and_halted_rooms(bot_id, patch, actor, is_owner)
+            .map(|(bot, _)| bot)
+    }
+
+    pub fn update_bot_with_actor_and_halted_rooms(
+        &self,
+        bot_id: &str,
+        patch: &Value,
+        actor: &str,
+        is_owner: bool,
+    ) -> Result<(Value, Vec<String>), DbError> {
         let settings = BotChatSettingsPatch::parse(patch)?;
         let capabilities = parse_capability_list(patch)?;
         let parsed_approval_level = parse_bot_approval_mode(patch)?;
@@ -3132,12 +3143,14 @@ impl DeskDb {
                     )
                 })
             }) {
-                return self.switch_bot_binding_as(
-                    &bid,
-                    new_binding,
-                    expected_gen,
-                    (!is_owner).then(|| actor.trim()),
-                );
+                return self
+                    .switch_bot_binding_as(
+                        &bid,
+                        new_binding,
+                        expected_gen,
+                        (!is_owner).then(|| actor.trim()),
+                    )
+                    .map(|bot| (bot, Vec::new()));
             }
             binding_switch = Some((
                 validate_binding_switch_input(new_binding, expected_gen)?,
@@ -3205,7 +3218,7 @@ impl DeskDb {
         };
         let now = now_millis();
         let wants_workspace_write = settings.write_mode == Some(Some("workspace_write"));
-        self.with_conn(|conn| {
+        let halted_rooms = self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
                 if let Some((target_binding, expected_gen)) = binding_switch {
                     switch_bot_binding_on_tx(tx, &bid, target_binding, expected_gen, now)?;
@@ -3318,7 +3331,7 @@ impl DeskDb {
                     "bot.updated",
                     &json!({ "botId": bid, "state": state, "action": action }),
                 )?;
-                if state == "archived" {
+                let halted_rooms = if state == "archived" {
                     append_schedule_updated_on_conn(
                         tx,
                         &ScheduleUpdatedEvent {
@@ -3330,15 +3343,35 @@ impl DeskDb {
                             estop: None,
                         },
                     )?;
-                }
-                Ok(())
+                    crate::rooms::halt_active_rooms_for_bot_tx(
+                        tx,
+                        &bid,
+                        "room_member_unavailable",
+                        now,
+                    )?
+                } else {
+                    Vec::new()
+                };
+                Ok(halted_rooms)
             })
         })?;
-        self.get_bot(&bid)
+        Ok((self.get_bot(&bid)?, halted_rooms))
     }
 
     pub fn archive_bot(&self, bot_id: &str) -> Result<Value, DbError> {
         self.update_bot(bot_id, &json!({ "state": "archived" }))
+    }
+
+    pub fn archive_bot_and_halted_rooms(
+        &self,
+        bot_id: &str,
+    ) -> Result<(Value, Vec<String>), DbError> {
+        self.update_bot_with_actor_and_halted_rooms(
+            bot_id,
+            &json!({ "state": "archived" }),
+            "desktop_owner:local",
+            true,
+        )
     }
 
     pub fn create_bot_run(
