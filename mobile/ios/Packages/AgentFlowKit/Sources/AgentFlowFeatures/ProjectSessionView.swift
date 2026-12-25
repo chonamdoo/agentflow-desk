@@ -833,7 +833,7 @@ public struct ProjectSessionView: View {
                     return "호스트 점검 중에는 메시지를 보낼 수 없습니다."
                 }
                 if connectionStore?.state.requiresRepair == true {
-                    return "세션 인증이 만료되어 메시지를 보낼 수 없습니다. 다시 연결해 주세요."
+                    return "연결이 만료됐어요. 다시 연결해 주세요."
                 }
                 if session?.isArchived == true {
                     return "보관한 대화에는 메시지를 보낼 수 없습니다. 보관을 해제한 뒤 이어서 말씀해 주세요."
