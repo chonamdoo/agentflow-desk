@@ -28,7 +28,8 @@ use tokio::runtime::Runtime;
 
 use crate::factory_incidents_pane::{
     FactoryConflictKind, FactoryErrorKind, FactoryIncidentsPane, FactoryIncidentsTab,
-    VISION_STARTER_TEMPLATE, analyze_vision_markdown, format_factory_error,
+    INCIDENT_PUBLISH_UNSUPPORTED_NOTICE, VISION_STARTER_TEMPLATE, analyze_vision_markdown,
+    format_factory_error,
 };
 use crate::theme::{StatusTone, ThemeMode, ThemePalette};
 use crate::ui_components::factory_stop::{
@@ -1186,6 +1187,7 @@ fn run_checks(window: &mut Window, cx: &mut App) -> Vec<String> {
                     Some(IncidentsStoreResponse {
                         incidents: Vec::new(),
                         drafts,
+                        publish_supported: false,
                     }),
                 );
                 p.set_tab(FactoryIncidentsTab::Factory, cx);
@@ -2453,33 +2455,50 @@ pub fn run() {
                 p.set_tab(FactoryIncidentsTab::Incidents, cx);
                 p.submit_incident_action("approve", Some(pane_inc_id.clone()), cx);
             })
-            .expect("submit follow-up approve action from FactoryIncidentsPane");
-
-            let deadline4 = Instant::now() + Duration::from_secs(10);
-            loop {
-                let approved = pane
-                    .read_with(cx, |p, _| {
-                        let entries = p.incident_entries();
-                        entries.len() == 2
-                            && entries.iter().any(|e| e.id == split_id && e.action == "split")
-                            && entries.iter().any(|e| {
-                                e.id == pane_inc_id
-                                    && e.action == "approve"
-                                    && e.resolved_summary()
-                                        == Some("실서버 장애 초안 요약 보존 점검")
-                                    && e.resolved_target() == Some("owner/repo#42")
-                            })
-                    })
-                    .expect("poll pane incident approve update");
-                if approved {
-                    break;
-                }
-                assert!(
-                    Instant::now() < deadline4,
-                    "FactoryIncidentsPane lost incident summary or failed to reload approve action"
+            .expect("submit blocked approve action from FactoryIncidentsPane");
+            pane.read_with(cx, |p, _| {
+                assert!(!p.incident_publish_supported());
+                assert_eq!(
+                    p.error_banner().map(|err| err.message.as_str()),
+                    Some(INCIDENT_PUBLISH_UNSUPPORTED_NOTICE)
                 );
-                cx.background_executor().timer(Duration::from_millis(20)).await;
-            }
+            })
+            .expect("assert approve blocked when publish is unsupported");
+
+            pane.update(cx, |p, cx| {
+                p.clear_error(cx);
+                p.submit_incident_action("publish", Some(pane_inc_id.clone()), cx);
+            })
+            .expect("submit blocked publish action from FactoryIncidentsPane");
+            pane.read_with(cx, |p, _| {
+                assert_eq!(
+                    p.error_banner().map(|err| err.message.as_str()),
+                    Some(INCIDENT_PUBLISH_UNSUPPORTED_NOTICE)
+                );
+                let entries = p.incident_entries();
+                assert_eq!(entries.len(), 2);
+                assert!(entries.iter().any(|e| e.id == split_id && e.action == "split"));
+                assert!(entries.iter().any(|e| {
+                    e.id == pane_inc_id
+                        && e.action == "tracking"
+                        && e.resolved_summary() == Some("실서버 장애 초안 요약 보존 점검")
+                        && e.resolved_target() == Some("owner/repo#42")
+                }));
+            })
+            .expect("assert publish blocked and original draft summary preserved");
+
+            let server_draft = rt_clone.block_on(async {
+                client_clone
+                    .get_incident_draft(&pane_inc_id)
+                    .await
+                    .expect("fetch draft after blocked approve/publish")
+            });
+            assert_eq!(server_draft["action"], "tracking");
+
+            pane.update(cx, |p, cx| {
+                p.clear_error(cx);
+            })
+            .expect("clear unsupported notice before layout measurement");
 
             incidents_measure_ready.store(true, Ordering::Release);
             any_win

@@ -6542,6 +6542,7 @@ fn measure_all_secondary_screens(
             Some(IncidentsStoreResponse {
                 incidents: Vec::new(),
                 drafts,
+                publish_supported: false,
             }),
         );
         p
