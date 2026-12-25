@@ -15,6 +15,9 @@ use crate::routes_batch3::{Batch3Context, messenger_rejection};
 pub(super) const GATE_CLOSED: &str = "gate_closed_before_dispatch";
 const PREPARE_LIMIT: Duration = Duration::from_secs(20);
 const CONTAINER_CHECK_PAUSE: Duration = Duration::from_secs(3);
+const _: () = assert!(
+    PREPARE_LIMIT.as_secs() < 28 && CONTAINER_CHECK_PAUSE.as_secs() < PREPARE_LIMIT.as_secs()
+);
 
 pub(super) struct SendFailure {
     pub status: StatusCode,
