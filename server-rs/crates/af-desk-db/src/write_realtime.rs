@@ -95,7 +95,7 @@ fn ensure_runner_checkpoint_schema(conn: &Connection) -> Result<(), DbError> {
     Ok(())
 }
 
-fn read_estop_flag_on_conn(conn: &Connection) -> Result<bool, DbError> {
+pub(crate) fn read_estop_flag_on_conn(conn: &Connection) -> Result<bool, DbError> {
     let val: Option<String> = conn
         .query_row(
             "SELECT value FROM desk_flags WHERE key = 'estop' LIMIT 1",

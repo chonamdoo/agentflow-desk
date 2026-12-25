@@ -12,6 +12,7 @@ use af_desk_db::write_bots::AppendMemoryNoteInput;
 use af_desk_server::config::{Config, HostMode};
 use af_desk_server::host_adopt::{OfflineBackupRestoreOptions, restore_backup_offline};
 use af_desk_server::server::{RunningServer, spawn_server_with_isolated_discovery};
+use af_desk_server::vault::{InMemoryKeyStore, MapEnvLookup, ServerVault};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
 use hyper::{Request, Response, StatusCode};
@@ -673,6 +674,84 @@ async fn backup_restore_persists_lists_validates_and_sanitizes_per_contract() {
     assert_eq!(st, StatusCode::CONFLICT, "{q_err}");
     assert_eq!(q_err["error"]["code"], "host_mode_blocked");
     h_quarantine.shutdown_and_cleanup().await;
+}
+
+#[tokio::test]
+async fn a_rejected_bot_mcp_save_restores_the_remembered_secret() {
+    let h = Harness::start("mcp-rollback").await;
+    let keystore = std::sync::Arc::new(InMemoryKeyStore::new());
+    let reopen = || {
+        let vault = std::sync::Arc::new(ServerVault::with_backends(
+            Some(h.data_dir.clone()),
+            keystore.clone(),
+            std::sync::Arc::new(MapEnvLookup::empty()),
+        ));
+        let _ = vault.load_persisted();
+        h.server.replace_test_vault(std::sync::Arc::clone(&vault));
+        vault
+    };
+    let (st, created) = req_json(
+        h.port(),
+        "POST",
+        "/api/bots",
+        Some(json!({ "displayName": "Kept Bot", "slug": "kept-bot", "role": "Reviewer" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{created}");
+    let bot_id = created["bot"]["botId"].as_str().expect("botId").to_string();
+    let path = format!("/api/bots/{bot_id}/mcp-connectors");
+    let vault_key = format!("mcp.{bot_id}.linear-kept");
+    let mock = spawn_mock_mcp_server(false).await;
+    h.server
+        .set_connector_egress_override("mcp-kept.test:80", mock);
+    let request = |mode: &str, token: &str| {
+        json!({
+            "connectorId": "linear-kept",
+            "url": "http://mcp-kept.test/mcp",
+            "headers": { "Authorization": format!("Bearer {token}") },
+            "persistenceMode": mode
+        })
+    };
+    let kept = |vault: &ServerVault| {
+        vault
+            .get_secret(&vault_key)
+            .is_some_and(|value| value.contains("synthetic-first-token"))
+    };
+
+    reopen();
+    let (st, saved) = req_json(
+        h.port(),
+        "POST",
+        &path,
+        Some(request("remember", "synthetic-first-token")),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{saved}");
+
+    let db =
+        DeskDb::open(&h.data_dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db");
+    db.with_conn(|conn| {
+        conn.execute_batch(
+            "CREATE TRIGGER fail_mcp_insert BEFORE INSERT ON bot_connections \
+             BEGIN SELECT RAISE(ABORT, 'injected_upsert_failure'); END;",
+        )?;
+        Ok(())
+    })
+    .expect("install upsert fail trigger");
+    for mode in ["remember", "memory_only"] {
+        let vault = reopen();
+        let (st, refused) = req_json(
+            h.port(),
+            "POST",
+            &path,
+            Some(request(mode, "synthetic-second-token")),
+        )
+        .await;
+        assert!(st.is_server_error(), "{refused}");
+        assert!(kept(&vault), "{mode}");
+        assert!(kept(&reopen()), "{mode}");
+    }
+    h.shutdown_and_cleanup().await;
 }
 
 #[tokio::test]

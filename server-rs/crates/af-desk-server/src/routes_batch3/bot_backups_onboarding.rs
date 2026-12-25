@@ -772,14 +772,17 @@ pub(crate) async fn handle_register_bot_mcp_connector(
     let vault = resolve_vault(ctx);
     let vault_key = format!("mcp.{canonical_bot_id}.{connector_id}");
     let vault_ref = format!("vault:{vault_key}");
-    if let Err(err) = vault.set_secret(&vault_key, &serialized_cfg, persistence_mode) {
-        let msg = scrub_connector_error_text(&err.to_string(), &headers);
-        return ctx.err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "vault_write_failed",
-            &msg,
-        );
-    }
+    let undo = match vault.set_secret_with_undo(&vault_key, &serialized_cfg, persistence_mode) {
+        Ok((_, undo)) => undo,
+        Err(err) => {
+            let msg = scrub_connector_error_text(&err.to_string(), &headers);
+            return ctx.err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "vault_write_failed",
+                &msg,
+            );
+        }
+    };
 
     let bid_write = canonical_bot_id.clone();
     let cid_write = connector_id.clone();
@@ -796,7 +799,7 @@ pub(crate) async fn handle_register_bot_mcp_connector(
     })
     .await
     {
-        let _ = vault.delete_secret(&vault_key);
+        vault.undo_write(undo);
         return db_error_response(err, b1);
     }
 
@@ -871,13 +874,14 @@ mod tests {
     use hyper_util::rt::TokioIo;
     use serde_json::{Value, json};
     use tokio::net::TcpStream;
+    use tokio::sync::oneshot;
 
     use crate::config::{Config, HostMode};
     use crate::host_adopt::{
         HostAdoptErrorCode, OfflineBackupRestoreOptions, restore_backup_offline,
     };
     use crate::host_cli::{CliDeps, execute as execute_host_cli};
-    use crate::server::{RunningServer, spawn_server_with_isolated_discovery};
+    use crate::server::spawn_server_with_isolated_discovery;
 
     const TOKEN: &str = "bots-817-memory-tombstone-e2e-token-0123456789abcdef";
     static SEQ: AtomicU64 = AtomicU64::new(1);
@@ -901,9 +905,11 @@ mod tests {
     }
 
     struct Harness {
-        server: RunningServer,
+        port: u16,
         data_dir: PathBuf,
         root: PathBuf,
+        stop: oneshot::Sender<()>,
+        stopped: oneshot::Receiver<()>,
     }
 
     impl Harness {
@@ -935,29 +941,52 @@ mod tests {
                 host_mode: HostMode::Normal,
                 resume_cmd: None,
             };
-            let server =
-                spawn_server_with_isolated_discovery(config, discovery_home, discovery_bin, true)
+            let (ready, started) = oneshot::channel();
+            let (stop, stop_requested) = oneshot::channel();
+            let (exited, stopped) = oneshot::channel();
+            std::thread::spawn(move || {
+                let process = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("server runtime");
+                process.block_on(async move {
+                    let server = spawn_server_with_isolated_discovery(
+                        config,
+                        discovery_home,
+                        discovery_bin,
+                        true,
+                    )
                     .await
                     .expect("spawn test server");
-            server.set_test_disk_free_bytes(Some(4u64 * 1024 * 1024 * 1024));
+                    server.set_test_disk_free_bytes(Some(4u64 * 1024 * 1024 * 1024));
+                    let _ = ready.send(server.local_addr.port());
+                    let _ = stop_requested.await;
+                    server.shutdown().await;
+                });
+                drop(process);
+                let _ = exited.send(());
+            });
             Self {
-                server,
+                port: started.await.expect("server started"),
                 data_dir,
                 root,
+                stop,
+                stopped,
             }
         }
 
         fn port(&self) -> u16 {
-            self.server.local_addr.port()
+            self.port
         }
 
         async fn shutdown(self) {
-            self.server.shutdown().await;
+            let _ = self.stop.send(());
+            self.stopped.await.expect("server exited");
         }
 
         async fn shutdown_and_cleanup(self) {
             let root = self.root.clone();
-            self.server.shutdown().await;
+            self.shutdown().await;
             let _ = fs::remove_dir_all(root);
         }
     }

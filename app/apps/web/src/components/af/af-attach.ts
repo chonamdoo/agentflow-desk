@@ -10,7 +10,7 @@ import {
 } from "@codeden/contracts";
 import { ApiRequestError } from "@/lib/api/http";
 import { until } from "@/lib/format";
-import { translate } from "@/lib/i18n";
+import { type MessageKey, translate } from "@/lib/i18n";
 import { isAfInboxItem } from "@/lib/inbox";
 
 export function extractAttachRetryTarget(item: InboxItem): AfAttachRetryRequest | null {
@@ -92,6 +92,25 @@ export function findCardAttachBlocked(
         (rawOrigin !== undefined && entry.card === rawOrigin) ||
         (originCard !== undefined && entry.card === originCard)),
   );
+}
+
+export function attachBlockedNextKey(code: AfAttachBlocked["code"]): MessageKey {
+  switch (code) {
+    case "no_scope":
+      return "af.attach.noScopeNext";
+    case "unsupported":
+      return "af.attach.unsupportedNext";
+    case "needs_interactive_session":
+      return "af.attach.needsPersonNext";
+    case "provider_not_locked":
+      return "af.attach.providerNotLockedNext";
+    case "backed_off":
+      return "af.attach.backedOffNext";
+    case "stalled":
+      return "af.attach.stalledNext";
+    default:
+      return "af.attach.otherNext";
+  }
 }
 
 export function formatAttachBlockedReason(

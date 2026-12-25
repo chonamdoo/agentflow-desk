@@ -81,6 +81,7 @@ pub(super) const ROWS: &[Row] = &[
             route(Verb::Post, "/api/personal-connections/device/query"),
             route(Verb::Get, "/api/personal-connections/device/pending"),
             route(Verb::Post, "/api/personal-connections/device/respond"),
+            route(Verb::Post, "/api/personal-connections/device/insert"),
             route(Verb::Post, "/api/personal-connections/device/discovery"),
         ],
         state: |ctx| ctx.personal_device_query_state(),
