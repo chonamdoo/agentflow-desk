@@ -275,7 +275,7 @@ describe("G-58: Composer and VoiceButton i18n in Korean and English", () => {
     await waitFor(() => {
       expect(box.placeholder).toBe(MESSAGES.ko["composer.placeholder.running"]);
     });
-    expect(screen.queryByText(MESSAGES.ko["role.readonlyNoWorktree"])).toBeNull();
+    expect(screen.queryByText("읽기 전용 · 워크트리 없음")).toBeNull();
     expect(
       await screen.findByRole("button", { name: MESSAGES.ko["composer.mode.queue"] }),
     ).toBeTruthy();

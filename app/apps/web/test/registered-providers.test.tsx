@@ -3,6 +3,7 @@ import { fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { McpServerDialog } from "@/components/agents/mcp-server-dialog";
 import { McpInstallDrawer } from "@/components/mcp-marketplace/McpInstallDrawer";
+import { SetupChecklist } from "@/components/setup/checklist";
 import { createHttpClient } from "@/lib/api/http-client";
 import { createMockClient } from "@/lib/api/mock";
 import { useProviderChoices } from "@/lib/provider-choices";
@@ -181,5 +182,55 @@ describe("screens follow the server's provider list", () => {
     reply.tool = id;
     reply.command = "";
     await expect(client.loginCommand(id)).rejects.toThrow("has no sign-in command");
+  });
+
+  it("matches the server's setup tool list while loading and keeps unseen providers visible", async () => {
+    const client = await registryClient();
+    const resolved = parseSetupStatus({
+      checkedAt: "2026-12-23T00:00:00.000Z",
+      setupCompleted: false,
+      ready: true,
+      warnings: [],
+      checks: [
+        ...IDS.map((id) => ({
+          id,
+          label: `${id} check`,
+          state: "missing",
+          installed: false,
+          message: "missing",
+        })),
+        {
+          id: "opencode",
+          label: "OpenCode",
+          state: "missing",
+          installed: false,
+          message: "missing",
+        },
+        { id: "gh", label: "GitHub CLI", state: "ok", installed: true, message: "ready" },
+        { id: "git", label: "git", state: "ok", installed: true, message: "ready" },
+        { id: "node", label: "Node.js", state: "ok", installed: true, message: "ready" },
+      ],
+    });
+    let finish = () => {};
+    const pending = new Promise<typeof resolved>((resolve) => {
+      finish = () => resolve(resolved);
+    });
+    renderWithClient(<SetupChecklist />, { ...client, getSetupStatus: () => pending });
+
+    const list = await screen.findByTestId("setup-checklist");
+    await waitFor(() => expect(list.querySelector('[data-check="brand-new-cli"]')).not.toBeNull());
+    const pendingIds = Array.from(list.querySelectorAll("[data-check]")).map((el) =>
+      el.getAttribute("data-check"),
+    );
+    expect(pendingIds).toEqual([...IDS, "gh", "git", "node"]);
+    expect(list.querySelector('[data-check="git"]')?.textContent).toContain("git");
+    expect(list.querySelector('[data-check="node"]')?.textContent).toContain("Node.js");
+    expect(list.querySelector('[data-check="browser"]')).toBeNull();
+    expect(screen.queryByTestId("setup-optional-providers")).toBeNull();
+
+    finish();
+    await waitFor(() => expect(list.querySelector('[data-check="opencode"]')).not.toBeNull());
+    expect(list.querySelector('[data-check="brand-new-cli"]')).not.toBeNull();
+    expect(screen.queryByTestId("setup-optional-providers")).toBeNull();
   });
 });

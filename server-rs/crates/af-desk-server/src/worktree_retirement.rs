@@ -28,6 +28,8 @@ use crate::worktree_identity::{DirectoryId, PathBinding, WorktreeIdentity, Workt
 
 mod published_work;
 
+pub(crate) use published_work::has_history_only_commits;
+
 const GIT_COMMAND_LIMIT: Duration = Duration::from_secs(60);
 const GIT_KILL_LIMIT: Duration = Duration::from_secs(5);
 const OPEN_HANDLE_CHECK_LIMIT: Duration = Duration::from_secs(10);
@@ -2471,13 +2473,13 @@ fn stdout_unless_running(result: io::Result<Output>) -> io::Result<Option<Vec<u8
     }
 }
 
-async fn git_stdout(dir: &Path, args: &[&str]) -> io::Result<Option<Vec<u8>>> {
+pub(crate) async fn git_stdout(dir: &Path, args: &[&str]) -> io::Result<Option<Vec<u8>>> {
     let mut cmd = git_command(dir);
     cmd.args(args);
     stdout_unless_running(run_git(cmd, GIT_COMMAND_LIMIT).await)
 }
 
-async fn resolve_git_path(dir: &Path, flag: &str) -> io::Result<Option<PathBuf>> {
+pub(crate) async fn resolve_git_path(dir: &Path, flag: &str) -> io::Result<Option<PathBuf>> {
     let Some(stdout) = git_stdout(dir, &["rev-parse", flag]).await? else {
         return Ok(None);
     };
