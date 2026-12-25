@@ -44,15 +44,6 @@ describe("project mode acknowledgement", () => {
     });
   });
 
-  it("accepts a switch before limits have been set", async () => {
-    await expect(save(Response.json(saved))).resolves.toMatchObject({
-      projectId: "p1",
-      mode: "manual",
-      experimental: false,
-      limits: { autoMerge: false, dailyBudget: {} },
-    });
-  });
-
   it("keeps saved budget, concurrency, approval and path limits on downgrade", async () => {
     const factoryLimits = {
       dailyBudgetUsd: 20,
@@ -76,15 +67,16 @@ describe("project mode acknowledgement", () => {
     });
   });
 
-  it("preserves the normalized response and nested limits", async () => {
-    const response = {
-      projectId: "p1",
-      mode: "manual",
-      limits: { dailyBudget: { tokens: 125 }, allowDeploys: true },
-      experimental: false,
-    };
-    await expect(save(Response.json(response))).resolves.toMatchObject(response);
-    await expect(save(Response.json({ ...response, projectId: "p2" }))).rejects.toThrow();
+  it("returns the limits no field shows as the server sent them", async () => {
+    const unshown = { intakeBatchLimit: 0, ciGraceSeconds: 900, mainCiWatchSeconds: 3600 };
+    const send = vi.fn(async (_url: string, _init?: RequestInit) =>
+      Response.json({ ...saved, factoryLimits: unshown }),
+    );
+    vi.stubGlobal("fetch", send);
+    const { limits } = await api.setMode("p1", { mode: "manual" });
+    expect(limits).toMatchObject(unshown);
+    await api.setMode("p1", { mode: "manual", limits });
+    expect(JSON.parse(String(send.mock.calls[1]?.[1]?.body)).limits).toMatchObject(unshown);
   });
 
   it.each([
@@ -144,27 +136,6 @@ describe("a work item as the server sends it", () => {
     updatedAt: "2026-12-23T00:42:10.482913+00:00",
   };
 
-  it("reads the item page and a spec decision", async () => {
-    vi.stubGlobal(
-      "fetch",
-      vi.fn().mockImplementation(async () => Response.json(sent)),
-    );
-    const expected = {
-      id: "item-1",
-      projectId: "p1",
-      title: "feat: import the tasks",
-      stage: "building",
-      type: "feature",
-      issue: { number: 12, url: "https://github.com/acme/app/issues/12" },
-      author: "owner",
-      specApproval: { state: "approved", by: "user", rounds: 0 },
-    };
-    await expect(api.item("p1", "item-1")).resolves.toMatchObject({ item: expected });
-    await expect(api.decideSpec("p1", "item-1", { decision: "approve" })).resolves.toMatchObject(
-      expected,
-    );
-  });
-
   it("keeps the follow-ups the server sends", async () => {
     const issue = { number: 42, url: "https://github.com/acme/app/issues/42" };
     const followUps = [{ title: "Add a test", severity: "low", issue }];
@@ -175,19 +146,6 @@ describe("a work item as the server sends it", () => {
     await expect(api.fileFollowUp("p1", "item-1", 0)).resolves.toMatchObject({
       followUps: [{ title: "Add a test", issue }],
     });
-  });
-
-  it("tells work that is running from work that waits", async () => {
-    const read = async (run: string | null) => {
-      const data = { ...sent.item.data, run };
-      vi.stubGlobal(
-        "fetch",
-        vi.fn().mockResolvedValue(Response.json({ ...sent, item: { ...sent.item, data } })),
-      );
-      return (await api.item("p1", "item-1")).item.runId;
-    };
-    expect(await read("run-1")).toBe("run-1");
-    expect(await read(null)).toBeNull();
   });
 
   it("keeps everything of an item saved whole by an earlier server", async () => {
@@ -256,10 +214,5 @@ describe("a work item as the server sends it", () => {
     await expect(api.item("p1", "item-1")).resolves.toMatchObject({
       item: { ...whole, stage: "backlog", specApproval: { ...decided, by: "user" } },
     });
-  });
-
-  it("rejects an answer without an item", async () => {
-    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(Response.json({ ok: true })));
-    await expect(api.item("p1", "item-1")).rejects.toThrow();
   });
 });

@@ -201,13 +201,9 @@ fn seed_window(
     account_id: &str,
     provider: &str,
     auth_gen: i64,
-    window_id: &str,
-    status: &str,
-    used_percent: f64,
-    used_percent_at: &str,
+    (used_percent, used_percent_at): (f64, &str),
     resets_at: &str,
     observed_at: &str,
-    source: &str,
 ) {
     let sql = format!(
         "INSERT INTO rate_limit_windows (account_id, provider, auth_generation, window_id, status, used_percent, used_percent_at, resets_at, observed_at, session_id, observation_source)
@@ -215,13 +211,13 @@ fn seed_window(
         sql_str(account_id),
         sql_str(provider),
         auth_gen,
-        sql_str(window_id),
-        sql_str(status),
+        sql_str("weekly"),
+        sql_str("ok"),
         used_percent,
         sql_str(used_percent_at),
         sql_str(resets_at),
         sql_str(observed_at),
-        sql_str(source),
+        sql_str("official_cli"),
     );
     db.with_conn(|conn| {
         conn.execute_batch(&sql)?;
@@ -292,26 +288,18 @@ fn seed_two_verified_providers(
         "acc-codex-a",
         "codex",
         2,
-        "weekly",
-        "ok",
-        codex_used,
-        &measured_at,
+        (codex_used, &measured_at),
         &resets_at,
         &obs_at,
-        "official_cli",
     );
     seed_window(
         db,
         "acc-agy-a",
         "agy",
         1,
-        "weekly",
-        "ok",
-        agy_used,
-        &measured_at,
+        (agy_used, &measured_at),
         &resets_at,
         &obs_at,
-        "official_cli",
     );
     let mut probes = BTreeMap::new();
     probes.insert(
@@ -561,7 +549,6 @@ async fn headroom_selection_strips_forged_marker_revalidates_and_blocks_all_auto
     let sel = selection_from_headroom(&h_res["headroom"], "codex");
 
     let create_confirmed = |text: Option<&str>| {
-        let port = port;
         let project_id = project_id.clone();
         let repo = root.repo_dir().display().to_string();
         let sel = sel.clone();
@@ -882,13 +869,9 @@ async fn headroom_selection_rejects_mismatch_unsupported_stale_default_change_an
         "acc-codex-b",
         "codex",
         1,
-        "weekly",
-        "ok",
-        90.0,
-        &measured_b,
+        (90.0, &measured_b),
         &resets_b,
         &measured_b,
-        "official_cli",
     );
     let mut probes = BTreeMap::new();
     probes.insert(

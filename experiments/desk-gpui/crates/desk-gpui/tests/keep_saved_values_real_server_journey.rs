@@ -1434,6 +1434,10 @@ pub fn run() {
     let runtime = Arc::new(Runtime::new().expect("tokio runtime"));
     let client = DeskClient::new(DeskConfig::new(&relay.url, TOKEN).expect("client config"))
         .expect("connect the client");
+    let snapshot = runtime
+        .block_on(client.get_snapshot())
+        .expect("read the providers");
+    let config_registry = ProviderRegistry::from_snapshot(&snapshot);
     let (to_app, from_backend) = async_channel::unbounded();
     let backend = Arc::new(BackendController::new(Arc::clone(&runtime), to_app));
     *backend.client_slot.lock().expect("client slot") = Some(client.clone());
@@ -1451,6 +1455,7 @@ pub fn run() {
         });
         let config = cx.new(|cx| {
             let mut pane = AgentConfigPane::new(cx);
+            pane.set_registry(config_registry);
             pane.set_backend_context(backend.shared_client_slot(), Arc::clone(&runtime), cx);
             pane
         });

@@ -548,6 +548,10 @@ fn tainted(mode: AgyCheckMode, f: &Facts, cs: &BTreeSet<String>, fns: &BTreeSet<
         Fs => {
             f.strs.iter().any(|x| is_agy_cred(&x.0))
                 || f.fields.iter().any(|x| x == "agy_home")
+                || f.fields
+                    .iter()
+                    .chain(&f.ids)
+                    .any(|x| x == "login_store" || x == "login_store_names")
                 || f.ids.iter().any(|i| in_words(AGY_IDENT_SOURCES, i))
                 || f.calls
                     .iter()

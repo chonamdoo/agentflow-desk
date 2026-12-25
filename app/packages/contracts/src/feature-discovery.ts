@@ -65,7 +65,11 @@ const deviceQueryTarget = {
   conversationId: z.string().min(1),
 };
 
-export const DeviceDiscoveryRequestSchema = z.strictObject(deviceQueryTarget);
+export const DeviceDiscoveryRequestSchema = z.strictObject({
+  deviceId: z.string().min(1),
+  botId: z.string().min(1),
+  conversationId: z.string().min(1),
+});
 export type DeviceDiscoveryRequest = z.infer<typeof DeviceDiscoveryRequestSchema>;
 
 export const DeviceDiscoveryResponseSchema = z.object({

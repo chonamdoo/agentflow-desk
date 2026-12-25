@@ -12,20 +12,13 @@ use crate::ui_components::{render_segmented_toggle_group, render_segmented_toggl
 type Scope = (&'static str, &'static str);
 
 const USER: Scope = ("user", "User");
-const PLACES: [(&str, &str, &[Scope]); 3] = [
-    (
-        "claude",
-        "Claude Code",
-        &[
-            USER,
-            ("local", "Local (this project, private)"),
-            ("project", "Project (.mcp.json)"),
-        ],
-    ),
-    ("codex", "Codex", &[("user", "User (config.toml)")]),
-    ("agy", "Antigravity", &[USER]),
+const SCOPES: [Scope; 3] = [
+    USER,
+    ("local", "Local (this project, private)"),
+    ("project", "Project (.mcp.json)"),
 ];
 const NEEDS_PROJECT: &str = "이 범위를 쓰려면 위에서 프로젝트를 골라 주세요.";
+const NEEDS_PROVIDER: &str = "프로바이더 목록을 불러온 뒤 다시 시도해 주세요.";
 
 fn reason(err: &DeskError, provider: &str) -> String {
     let text = err.to_string();
@@ -43,13 +36,6 @@ fn typed(field: &ComposerBuffer, shown: Option<&str>) -> String {
         Some(shown) if seeded_buf(shown).text() == field.text() => shown.to_string(),
         _ => field.text().trim().to_string(),
     }
-}
-
-fn scopes(provider: &str) -> &'static [Scope] {
-    PLACES
-        .iter()
-        .find(|(id, ..)| *id == provider)
-        .map_or(&[USER], |(_, _, scopes)| scopes)
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -339,12 +325,6 @@ impl AgentConfigPane {
     }
 
     fn mcp_providers(&self) -> Vec<(String, String)> {
-        if self.registry.is_empty() {
-            return PLACES
-                .iter()
-                .map(|(id, label, _)| (id.to_string(), label.to_string()))
-                .collect();
-        }
         self.registry
             .ids()
             .into_iter()
@@ -352,25 +332,20 @@ impl AgentConfigPane {
             .collect()
     }
 
-    fn new_mcp_place(&self) -> McpPlace {
+    fn new_mcp_place(&self) -> Option<McpPlace> {
         let providers = self.mcp_providers();
         let listed = |provider: &str| providers.iter().any(|(id, _)| id == provider);
         if let Some(place) = self
             .mcp_place
             .clone()
-            .filter(|place| listed(&place.provider))
+            .filter(|place| providers.is_empty() || listed(&place.provider))
         {
-            return place;
+            return Some(place);
         }
-        let first = PLACES[0].0;
-        let provider = match providers.first() {
-            Some((other, _)) if !listed(first) => other,
-            _ => first,
-        };
-        McpPlace {
-            provider: provider.to_string(),
+        providers.first().map(|(provider, _)| McpPlace {
+            provider: provider.clone(),
             scope: USER.0,
-        }
+        })
     }
 
     pub(crate) fn choose_mcp_place(
@@ -395,23 +370,40 @@ impl AgentConfigPane {
         palette: &'static ThemePalette,
         cx: &mut Context<Self>,
     ) -> Div {
-        let place = self.new_mcp_place();
-        let mut providers = render_segmented_toggle_group(palette);
-        for (ix, (provider, label)) in self.mcp_providers().into_iter().enumerate() {
-            providers = providers.child(
-                render_segmented_toggle_item(
-                    ("mcp-provider", ix),
-                    label,
-                    provider == place.provider,
-                    palette,
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.choose_mcp_place(&provider, USER.0, cx);
-                })),
-            );
+        let provider_list = self.mcp_providers();
+        let Some(place) = self.new_mcp_place() else {
+            return gpui::div()
+                .w_full()
+                .text_size(px(type_scale::XS2))
+                .text_color(rgb(palette.fg3))
+                .child(NEEDS_PROVIDER);
+        };
+        let mut row = gpui::div()
+            .w_full()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(space::S2U));
+        if !provider_list.is_empty() {
+            let mut providers = render_segmented_toggle_group(palette);
+            for (ix, (provider, label)) in provider_list.into_iter().enumerate() {
+                let scope = place.scope;
+                providers = providers.child(
+                    render_segmented_toggle_item(
+                        ("mcp-provider", ix),
+                        label,
+                        provider == place.provider,
+                        palette,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.choose_mcp_place(&provider, scope, cx);
+                    })),
+                );
+            }
+            row = row.child(providers);
         }
         let mut choices = render_segmented_toggle_group(palette);
-        for (ix, (scope, label)) in scopes(&place.provider).iter().enumerate() {
+        for (ix, (scope, label)) in SCOPES.iter().enumerate() {
             let provider = place.provider.clone();
             choices = choices.child(
                 render_segmented_toggle_item(
@@ -425,14 +417,7 @@ impl AgentConfigPane {
                 })),
             );
         }
-        let row = gpui::div()
-            .w_full()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(px(space::S2U))
-            .child(providers)
-            .child(choices);
+        row = row.child(choices);
         if self.mcp_place_needs_project(&place) {
             row.child(
                 gpui::div()
@@ -451,11 +436,20 @@ impl AgentConfigPane {
             return;
         }
         let form = self.typed_mcp_form();
-        let place = self.new_mcp_place();
         let editing = self.mcp_editing.clone();
+        let place = if editing.is_none() {
+            self.new_mcp_place()
+        } else {
+            None
+        };
         let started = form.check().and_then(|()| {
-            if editing.is_none() && self.mcp_place_needs_project(&place) {
-                return Err(NEEDS_PROJECT.to_string());
+            if editing.is_none() {
+                let Some(place) = place.as_ref() else {
+                    return Err(NEEDS_PROVIDER.to_string());
+                };
+                if self.mcp_place_needs_project(place) {
+                    return Err(NEEDS_PROJECT.to_string());
+                }
             }
             self.current_client()
         });
@@ -480,9 +474,10 @@ impl AgentConfigPane {
         self.spawn_backend_task(
             cx,
             async move {
-                match editing {
-                    Some(editing) => save_edit(client, editing, form).await,
-                    None => save_new(client, project, place, form).await,
+                match (editing, place) {
+                    (Some(editing), _) => save_edit(client, editing, form).await,
+                    (None, Some(place)) => save_new(client, project, place, form).await,
+                    (None, None) => Err(NEEDS_PROVIDER.to_string()),
                 }
             },
             move |view, result, cx| {
@@ -672,8 +667,7 @@ mod tests {
             remote.new_spec(),
             json!({"type": "http", "url": "https://mcp.example", "enabled": true})
         );
-        assert_eq!(scopes("a-new-provider"), [USER]);
-        assert_eq!(scopes(PLACES[0].0).len(), 3);
+        assert_eq!(SCOPES.map(|(scope, _)| scope), ["user", "local", "project"]);
     }
 
     #[test]

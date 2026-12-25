@@ -141,6 +141,15 @@ impl SwarmBatchDecisionAction {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlannedWorkflow {
+    pub selector: String,
+    pub label: String,
+    #[serde(default)]
+    pub disposition: Option<String>,
+    pub sha256: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SwarmBatchSliceDetail {
@@ -170,6 +179,8 @@ pub struct SwarmBatchSliceDetail {
     pub model_observation_status: Option<String>,
     #[serde(default)]
     pub effort: Option<String>,
+    #[serde(default)]
+    pub composition: Option<PlannedWorkflow>,
     #[serde(default)]
     pub af_run_id: Option<String>,
     #[serde(default)]
@@ -752,6 +763,8 @@ impl SwarmBatchRealtimeEvent {
 #[serde(rename_all = "camelCase")]
 struct SwarmBatchDecisionBody<'a> {
     plan_sha: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    compositions_shown: Option<bool>,
 }
 
 #[derive(Serialize)]
@@ -1073,6 +1086,18 @@ impl DeskClient {
         plan_sha: &str,
         action: SwarmBatchDecisionAction,
     ) -> Result<SwarmBatchDecisionResponse, DeskError> {
+        self.decide_shown_swarm_batch(project_id, batch_id, plan_sha, action, false)
+            .await
+    }
+
+    pub async fn decide_shown_swarm_batch(
+        &self,
+        project_id: &str,
+        batch_id: &str,
+        plan_sha: &str,
+        action: SwarmBatchDecisionAction,
+        compositions_shown: bool,
+    ) -> Result<SwarmBatchDecisionResponse, DeskError> {
         let clean_project = validate_swarm_segment(project_id, "project_id")?;
         let clean_batch = validate_swarm_segment(batch_id, "batch_id")?;
         let clean_sha = validate_plan_sha(plan_sha)?;
@@ -1086,6 +1111,7 @@ impl DeskClient {
             .push(action.as_path_segment());
         let body = SwarmBatchDecisionBody {
             plan_sha: clean_sha,
+            compositions_shown: compositions_shown.then_some(true),
         };
         let response = self
             .authorized_request(Method::POST, url)?
@@ -1284,6 +1310,22 @@ mod tests {
                 ""
             )
             .is_none()
+        );
+    }
+
+    #[test]
+    fn approval_says_workflows_were_shown_only_when_asked_to() {
+        let body = |compositions_shown| {
+            serde_json::to_value(SwarmBatchDecisionBody {
+                plan_sha: "sha-1",
+                compositions_shown,
+            })
+            .expect("body")
+        };
+        assert_eq!(body(None), json!({"planSha": "sha-1"}));
+        assert_eq!(
+            body(Some(true)),
+            json!({"planSha": "sha-1", "compositionsShown": true})
         );
     }
 

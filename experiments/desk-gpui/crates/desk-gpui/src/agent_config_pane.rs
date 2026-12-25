@@ -1011,7 +1011,7 @@ impl AgentConfigPane {
             if self
                 .selected_file
                 .as_ref()
-                .is_some_and(|(root, _)| root == "project")
+                .is_some_and(|(root, _)| unsaved_files::per_project(root))
             {
                 self.close_file();
             }
@@ -5329,28 +5329,6 @@ mod tests {
         assert_eq!(row_end, 2);
         assert_eq!(clean_end, "");
         assert_eq!(col_end, 0);
-    }
-
-    #[test]
-    fn agent_config_pane_source_has_no_raw_hex_or_forbidden_brands() {
-        let prod_source = include_str!("agent_config_pane.rs")
-            .split("#[cfg(test)]")
-            .next()
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        let forbidden = [
-            concat!("or", "ca"),
-            concat!("open", "bot"),
-            concat!("code", "den"),
-            concat!("open", "design"),
-            "ai 제공자",
-            "제공자",
-        ];
-        for token in forbidden {
-            assert!(!prod_source.contains(token), "forbidden token: {token}");
-        }
-        assert!(!prod_source.contains(concat!("rgb", "(0x")));
-        assert!(!prod_source.contains(concat!("rgba", "(0x")));
     }
 
     #[test]

@@ -20,6 +20,10 @@ struct FileKey {
 #[derive(Default)]
 pub(super) struct UnsavedFiles(HashMap<FileKey, (AgentConfigFileContent, ComposerBuffer)>);
 
+pub(super) fn per_project(root: &str) -> bool {
+    matches!(root, "project" | "agentflow" | "auto_memory")
+}
+
 fn too_long(file: &AgentConfigFileContent) -> bool {
     file.content.len() > DEFAULT_COMPOSER_MAX_BYTES
 }
@@ -31,7 +35,7 @@ impl AgentConfigPane {
                 .current_client()
                 .ok()
                 .map(|client| client.config().base_url().to_string()),
-            project: project.filter(|_| root == "project").map(str::to_string),
+            project: project.filter(|_| per_project(root)).map(str::to_string),
             root: root.to_string(),
             path: path.to_string(),
         }
@@ -95,7 +99,7 @@ impl AgentConfigPane {
     }
 
     pub(super) fn is_open(&self, project: Option<&str>, root: &str, path: &str) -> bool {
-        (root != "project" || self.selected_project_id.as_deref() == project)
+        (!per_project(root) || self.selected_project_id.as_deref() == project)
             && self
                 .selected_file
                 .as_ref()

@@ -1,4 +1,6 @@
-use desk_protocol::{AgentConfigFileContent, AgentConfigFileDescriptor};
+use desk_protocol::{
+    AgentConfigFileContent, AgentConfigFileDescriptor, ProviderDescriptorDto, ProviderRegistry,
+};
 use gpui::{AppContext, IntoElement};
 
 use super::{gallery_entries, sv};
@@ -14,7 +16,7 @@ pub const ENTRIES: &[GalleryEntry] = gallery_entries!(AgentConfig, SOURCES;
     "dense", Dense, dense, || sv(&["메모리 · 파일", "MCP 서버", "github-mcp"]), None;
     "blocked", Blocked, blocked, || sv(&["메모리 · 파일", "CLI 동기화 권한이 거부되었습니다."]), None;
     "long-text", LongText, long_text, || sv(&["메모리 · 파일", LONG_ERROR_MSG]), None;
-    "mcp-add", Typical, mcp_add, || sv(&["MCP 서버 추가 / 수정", "Claude Code", "Codex", "User"]), None;
+    "mcp-add", Typical, mcp_add, || sv(&["MCP 서버 추가 / 수정", "Claude", "Codex", "User"]), None;
     "mcp-needs-project", Blocked, mcp_needs_project, || sv(&["Project (.mcp.json)", "이 범위를 쓰려면 위에서 프로젝트를 골라 주세요."]), None;
     "unsaved-file", Typical, unsaved_file, || sv(&["CLAUDE.md", "수정됨"]), None;
 );
@@ -95,8 +97,22 @@ fn dense(fx: &mut FixtureCx) -> GalleryView {
     })
 }
 
+fn sample_registry() -> ProviderRegistry {
+    let make = |id: &str, name: &str| ProviderDescriptorDto {
+        id: id.into(),
+        display_name: name.into(),
+        ..Default::default()
+    };
+    ProviderRegistry::new(vec![
+        make("claude", "Claude"),
+        make("codex", "Codex"),
+        make("agy", "Antigravity"),
+    ])
+}
+
 fn mcp_add(fx: &mut FixtureCx) -> GalleryView {
     pane_view(fx, |p, _| {
+        p.set_registry(sample_registry());
         p.active_tab = AgentConfigTab::Mcp;
         p.mcp_form_open = true;
     })
@@ -104,6 +120,7 @@ fn mcp_add(fx: &mut FixtureCx) -> GalleryView {
 
 fn mcp_needs_project(fx: &mut FixtureCx) -> GalleryView {
     pane_view(fx, |p, cx| {
+        p.set_registry(sample_registry());
         p.active_tab = AgentConfigTab::Mcp;
         p.mcp_form_open = true;
         p.choose_mcp_place("claude", "project", cx);
