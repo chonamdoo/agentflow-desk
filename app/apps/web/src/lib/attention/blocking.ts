@@ -1,4 +1,5 @@
 import type { InboxItem } from "@codeden/contracts";
+import { t } from "@/lib/i18n";
 
 /**
  * Inbox kinds that leave an agent blocked until the user acts. Only these chime, keep a sticky
@@ -65,13 +66,13 @@ export function nativeNotificationContent(item: Pick<InboxItem, "kind" | "title"
 } {
   if (item.kind === "question") {
     return {
-      title: "Question from an agent",
-      body: "Waiting on your response",
+      title: t("attention.question"),
+      body: t("attention.waitingResponse"),
     };
   }
   const safeTitle = item.title.replace(/\s+/g, " ").trim();
   return {
-    title: "Approval needed",
-    body: safeTitle.length > 0 ? safeTitle : "Tool approval needed",
+    title: t("approval.needed"),
+    body: safeTitle.length > 0 ? safeTitle : t("attention.toolApproval"),
   };
 }

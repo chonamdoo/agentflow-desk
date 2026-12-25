@@ -72,7 +72,7 @@ test("M1 flow with the Fake provider", async ({ page }) => {
   });
 
   await test.step("approve the approval card inline", async () => {
-    await expect(page.getByText("Approval needed").first()).toBeVisible();
+    await expect(page.getByText(/Approval needed|승인 필요/).first()).toBeVisible();
     await page.getByRole("button", { name: "Approve", exact: true }).click();
     await expect(page.getByText("Approved once")).toBeVisible();
   });
@@ -102,9 +102,9 @@ test("M1 flow with the Fake provider", async ({ page }) => {
     await page.getByRole("tab", { name: "Diff" }).click();
     const diff = page.getByTestId("diff-panel");
     await expect(async () => {
-      await diff.getByRole("button", { name: "Refresh diff" }).click();
+      await diff.getByRole("button", { name: /Refresh diff|Diff 새로고침/ }).click();
       await expect(diff.locator('[data-file="e2e-note.txt"]')).toBeVisible({ timeout: 2_000 });
     }).toPass({ timeout: 30_000 });
-    await expect(diff.getByText(/1 uncommitted/)).toBeVisible();
+    await expect(diff.getByText(/1 uncommitted|미저장 1개/)).toBeVisible();
   });
 });

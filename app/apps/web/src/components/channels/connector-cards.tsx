@@ -117,7 +117,7 @@ export function ConnectorCards({
   onDisconnect,
   onTestDelivery,
 }: ConnectorCardsProps) {
-  const { lang } = useI18n();
+  const { lang, t } = useI18n();
   const isKo = lang === "ko";
   const [editingProvider, setEditingProvider] = useState<MessengerProvider | null>(null);
   const [draft, setDraft] = useState<ProviderDraft>(() => emptyDraft());
@@ -271,14 +271,12 @@ export function ConnectorCards({
                     disabled={isBusy}
                   >
                     <Plug className="mr-1 size-3.5" />
-                    {isKo
-                      ? isEditing
-                        ? "닫기"
-                        : connector.configured
+                    {isEditing
+                      ? t("common.close")
+                      : isKo
+                        ? connector.configured
                           ? "다시 설정"
                           : "연결 설정"
-                      : isEditing
-                        ? "Close"
                         : connector.configured
                           ? "Reconfigure"
                           : "Configure"}

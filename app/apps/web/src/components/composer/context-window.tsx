@@ -33,7 +33,7 @@ import { useTranscriptsStore } from "@/stores/transcripts";
 import { ComposerToolsMenu, type ComposerToolsOverflow } from "./composer-frame";
 
 function CompactNow({ session }: { session: Session }) {
-  const { lang } = useI18n();
+  const { lang, t } = useI18n();
   const isKo = lang === "ko";
   const [open, setOpen] = useState(false);
   const reasonId = useId();
@@ -78,7 +78,7 @@ function CompactNow({ session }: { session: Session }) {
         {action.blocked && <p role="status">{action.blocked}</p>}
         <DialogFooter>
           <Button type="button" variant="outline" onClick={() => setOpen(false)}>
-            {isKo ? "취소" : "Cancel"}
+            {t("ambient.cancel")}
           </Button>
           <Button
             type="button"

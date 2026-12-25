@@ -192,12 +192,24 @@ test("a real approval holds one editable queue until delivery", async ({ page },
     await page.reload();
     await expect(rows).toHaveCount(3);
     await waiting();
-    await rows.nth(0).getByRole("button", { name: "Edit" }).click();
-    await rows.nth(0).getByRole("textbox", { name: "Edit queued message" }).fill("AFX-EDITED");
-    await rows.nth(0).getByRole("button", { name: "Save" }).click();
+    await rows
+      .nth(0)
+      .getByRole("button", { name: /^(Edit|수정)$/ })
+      .click();
+    await rows
+      .nth(0)
+      .getByRole("textbox", { name: /Edit queued message|대기 메시지 수정/ })
+      .fill("AFX-EDITED");
+    await rows
+      .nth(0)
+      .getByRole("button", { name: /^(Save|저장)$/ })
+      .click();
     await expect(rows.nth(0)).toContainText("AFX-EDITED");
     await waiting();
-    await rows.nth(1).getByRole("button", { name: "Delete" }).click();
+    await rows
+      .nth(1)
+      .getByRole("button", { name: /^(Delete|삭제)$/ })
+      .click();
     await expect(rows).toHaveCount(2);
     await expect(rows.nth(1)).toContainText("AFX-THREE");
     expect((await queue()).map((row) => row.id)).toEqual([before[0]?.id, before[2]?.id]);
@@ -307,7 +319,7 @@ test("Home-bound queued PM turn hides Edit, rejects PATCH, and keeps Delete", as
     await expect(row).toHaveCount(1);
     await expect(row).toContainText("AFX-BOUNDNEXT");
     await expect(row.getByRole("button", { name: "Edit" })).toHaveCount(0);
-    await expect(row.getByRole("button", { name: "Delete" })).toHaveCount(1);
+    await expect(row.getByRole("button", { name: /^(Delete|삭제)$/ })).toHaveCount(1);
     await page.screenshot({ path: info.outputPath("home-bound-queued-light.png") });
     await page.evaluate(() => document.documentElement.classList.add("dark"));
     await page.screenshot({ path: info.outputPath("home-bound-queued-dark.png") });

@@ -464,7 +464,7 @@ test.describe("real af-desk-server C37/C58 session usage unknown vs observed 0 v
       const unknownReading = page.getByTestId("context-window-reading");
       await expect(unknownReading).toHaveText("— / 200K tokens");
       await expect(unknownReading).toHaveAttribute("data-usage-status", "unknown");
-      await expect(page.getByText("No usage yet")).toBeVisible();
+      await expect(page.getByText(/No usage yet|아직 사용량 없음/)).toBeVisible();
       await expect(page.getByTestId("session-cost")).toHaveCount(0);
 
       await page.goto(`${uiOrigin}/sessions/${encodeURIComponent(zeroRun.sessionId)}`, {

@@ -753,7 +753,7 @@ function ProjectGithubWorkspace({
   onSubTabChange?: (next: GithubSubTab) => void;
   hideSubTabs?: boolean;
 }) {
-  const { lang } = useI18n();
+  const { lang, t } = useI18n();
   const client = useClient();
   const queryClient = useQueryClient();
   const isKo = useLocaleStore((s) => s.language) === "ko";
@@ -1460,12 +1460,12 @@ function ProjectGithubWorkspace({
               <AlertTriangle className="mt-0.5 size-4 shrink-0 text-[var(--failed)]" />
               <div className="min-w-0 flex-1 space-y-1">
                 <p className="text-xs font-medium text-[var(--fg)]">
-                  Couldn't load {subTab === "issues" ? "issues" : "pull requests"}
+                  {t("github.listLoadFailed", {
+                    kind: t(subTab === "issues" ? "github.kindIssues" : "github.kindPrs"),
+                  })}
                 </p>
                 <p className="break-words text-2xs text-[var(--fg3)]">{activeQueryError.message}</p>
-                <p className="text-3xs text-[var(--fg4)]">
-                  Retry only re-reads the list. No sync, merge, or session start is triggered.
-                </p>
+                <p className="text-3xs text-[var(--fg4)]">{t("github.listRetryHint")}</p>
               </div>
             </div>
             <Button
@@ -1479,7 +1479,7 @@ function ProjectGithubWorkspace({
               }}
             >
               <RefreshCw className={cn("size-3.5", activeFetching && "animate-spin")} />
-              {activeFetching ? "Retrying…" : "Retry"}
+              {t(activeFetching ? "github.retrying" : "update.retry")}
             </Button>
           </div>
         ) : activePageData.items.length === 0 ? (

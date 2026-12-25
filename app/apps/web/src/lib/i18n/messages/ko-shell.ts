@@ -331,4 +331,8 @@ export const koShell: Record<keyof typeof enShell, string> = {
   "diff.restoreFileRemoves": "되돌리면 이 파일이 지워져요.",
   "diff.restoreFileConfirm": "되돌리기",
   "transcript.latest": "최신으로",
+  "common.close": "닫기",
+  "common.delete": "삭제",
+  "common.edit": "수정",
+  "common.save": "저장",
 };
