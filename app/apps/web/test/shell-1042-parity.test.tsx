@@ -18,6 +18,11 @@ import { createMockClient } from "@/lib/api/mock";
 import { useLocaleStore } from "@/stores/locale";
 import { renderWithClient } from "./utils";
 
+function RangeProbe({ range }: { range: { from: string; to: string } }) {
+  useUsageReport(range);
+  return null;
+}
+
 const liveListeners = vi.hoisted(() => new Set<(env: EventEnvelope) => void>());
 
 vi.mock("@/lib/realtime", async () => {
@@ -111,16 +116,12 @@ describe("#1042 shared web shell parity (real routes and controls)", () => {
     const mountAt = (path: string, withActiveRange: boolean) => {
       const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
       const client = createMockClient();
-      const RangeProbe = () => {
-        useUsageReport(range30d);
-        return null;
-      };
       const router = createRouter({
         routeTree: createRootRoute({
           component: () => (
             <>
               <AmbientStatusFooter enableLiveQuota />
-              {withActiveRange ? <RangeProbe /> : null}
+              {withActiveRange ? <RangeProbe range={range30d} /> : null}
             </>
           ),
         }),
