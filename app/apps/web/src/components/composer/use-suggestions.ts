@@ -2,9 +2,10 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { type SetStateAction, useMemo, useState } from "react";
 import { z } from "zod";
 import { serverOrigin, useClient } from "@/lib/api";
+import { createFetcher } from "@/lib/api/http";
 import { useI18n } from "@/lib/i18n";
 import { useComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
-import { useConnectionStore } from "@/stores/connection";
+import { draftsLocked, useConnectionStore } from "@/stores/connection";
 import { type SideChatSlashCommand, withSideChatCommands } from "./side-chat-command";
 import { orderSuggestions, type Suggestion } from "./suggestion-menu";
 import { detectTrigger, rankCommands, type Trigger } from "./trigger";
@@ -172,7 +173,8 @@ export function useSuggestions(source: SuggestionSource, text: string, caret: nu
   });
 
   const prefetch = () => {
-    if (useConnectionStore.getState().auth === "unauthorized") return;
+    const conn = useConnectionStore.getState();
+    if (draftsLocked(conn) || conn.viewOnly || conn.hostMode !== "normal") return;
     if (allowBots) {
       void queryClient.prefetchQuery({
         queryKey: botsQueryKey,
@@ -209,7 +211,7 @@ export function useSuggestions(source: SuggestionSource, text: string, caret: nu
         insert: `@${m.path}`,
       }));
       if (!allowBots) return files;
-      return [...botSuggestions(bots.data ?? [], trigger.query), ...files];
+      return [...botSuggestions(bots.isError ? [] : (bots.data ?? []), trigger.query), ...files];
     }
     const rawCommands: SideChatSlashCommand[] =
       sourceKind === "session" || sourceKind === "role"
@@ -241,6 +243,7 @@ export function useSuggestions(source: SuggestionSource, text: string, caret: nu
     trigger,
     unauthorized,
     allowBots,
+    bots.isError,
     bots.data,
     mentions.data,
     mentions.isPlaceholderData,
@@ -278,7 +281,9 @@ export function useSuggestions(source: SuggestionSource, text: string, caret: nu
   const loading =
     !unauthorized &&
     (trigger?.kind === "mention"
-      ? (allowBots && bots.isPending) || (mentionsSupported && mentions.isPending)
+      ? (allowBots && bots.isPending) ||
+        (mentionsSupported &&
+          (mentions.isPending || (mentions.isPlaceholderData && items.length === 0)))
       : commandsSupported && commands.isPending);
   return {
     trigger,
@@ -315,10 +320,10 @@ const roster = z.object({
   ),
 });
 
+const botsHttp = createFetcher(serverOrigin);
+
 async function fetchBotsRoster(signal?: AbortSignal): Promise<z.infer<typeof roster>["bots"]> {
-  const response = await fetch(`${serverOrigin}/api/bots`, { credentials: "include", signal });
-  if (!response.ok) throw new Error("Bot list unavailable");
-  return roster.parse(await response.json()).bots;
+  return botsHttp.get("/bots", (v) => roster.parse(v).bots, signal ? { signal } : {});
 }
 
 export function botSuggestions(rows: z.infer<typeof roster>["bots"], query: string): Suggestion[] {

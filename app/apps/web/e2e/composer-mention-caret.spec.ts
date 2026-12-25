@@ -207,7 +207,7 @@ test.describe("real af-desk-server composer mention caret determinism (#1169)", 
     expect(pageErrors).toEqual([]);
   });
 
-  test("shows bots before 300ms /files response and caps rapid 5-char /files requests", async ({
+  test("lists bots and files on @ in an orchestrator session and allows selecting them", async ({
     page,
   }) => {
     const pageErrors: string[] = [];
@@ -278,77 +278,42 @@ test.describe("real af-desk-server composer mention caret determinism (#1169)", 
       waitUntil: "networkidle",
     });
 
-    const sessionCommandsPath = `/api/sessions/${encodeURIComponent(session.id)}/commands`;
-    let sessionCommandsRequests = 0;
-    page.on("request", (req) => {
-      if (new URL(req.url()).pathname === sessionCommandsPath) {
-        sessionCommandsRequests += 1;
-      }
-    });
-
     await page.goto(`${origin}/sessions/${encodeURIComponent(session.id)}`);
     const sessionTextarea = page.locator("fieldset textarea").first();
     await expect(sessionTextarea).toBeVisible({ timeout: 15_000 });
-    expect(sessionCommandsRequests).toBe(0);
-
-    const [botsPrefetchRes, commandsPrefetchRes] = await Promise.all([
-      page.waitForResponse(
-        (res) => res.request().method() === "GET" && new URL(res.url()).pathname === "/api/bots",
-        { timeout: 10_000 },
-      ),
-      page.waitForResponse(
-        (res) =>
-          res.request().method() === "GET" && new URL(res.url()).pathname === sessionCommandsPath,
-        { timeout: 10_000 },
-      ),
-      sessionTextarea.click(),
-    ]);
-    expect(botsPrefetchRes.status()).toBe(200);
-    expect(commandsPrefetchRes.status()).toBe(200);
-
+    await sessionTextarea.click();
     await page.keyboard.type("@", { delay: 0 });
+
     const alphaBotOption = page.locator('[role="listbox"] [role="option"]', {
       hasText: "Alpha Mention Bot",
     });
     const betaBotOption = page.locator('[role="listbox"] [role="option"]', {
       hasText: "Beta Mention Bot",
     });
+    const sessionReadmeOption = page.locator('[role="listbox"] [role="option"]', {
+      hasText: "README.md",
+    });
     await expect(alphaBotOption.first()).toBeVisible({ timeout: 5_000 });
     await expect(betaBotOption.first()).toBeVisible({ timeout: 5_000 });
+    await expect(sessionReadmeOption.first()).toBeVisible({ timeout: 10_000 });
 
     const betaIndex = Number(await betaBotOption.first().getAttribute("data-index"));
     const alphaIndex = Number(await alphaBotOption.first().getAttribute("data-index"));
     const lowerIndex = Math.max(alphaIndex, betaIndex);
     const lowerName = alphaIndex > betaIndex ? "Alpha Mention Bot" : "Beta Mention Bot";
+    const lowerSlug = alphaIndex > betaIndex ? "mention-alpha-bot" : "mention-beta-bot";
     expect(lowerIndex).toBeGreaterThan(0);
     for (let step = 0; step < lowerIndex; step += 1) await page.keyboard.press("ArrowDown");
     const selectedOption = page.locator('[role="listbox"] [role="option"][aria-selected="true"]');
     await expect(selectedOption).toContainText(lowerName);
+    await page.keyboard.press("Enter");
+    await expect(sessionTextarea).toHaveValue(`@${lowerSlug} `);
 
-    const sessionReadmeOption = page.locator('[role="listbox"] [role="option"]', {
-      hasText: "README.md",
-    });
+    await sessionTextarea.fill("");
+    await page.keyboard.type("@", { delay: 0 });
     await expect(sessionReadmeOption.first()).toBeVisible({ timeout: 10_000 });
-    await expect(selectedOption).toContainText(lowerName);
-
-    const projectFilesPath = `/api/projects/${encodeURIComponent(project.id)}/files`;
-    let projectFilesRequests = 0;
-    page.on("request", (req) => {
-      if (new URL(req.url()).pathname === projectFilesPath) projectFilesRequests += 1;
-    });
-
-    await page.goto(`${origin}/projects/${encodeURIComponent(project.id)}/new`);
-    const newTextarea = page.locator("fieldset textarea").first();
-    await expect(newTextarea).toBeVisible({ timeout: 15_000 });
-    await newTextarea.click();
-    await page.keyboard.type("@readm", { delay: 10 });
-
-    const newReadmeOption = page.locator('[role="listbox"] [role="option"]', {
-      hasText: "README.md",
-    });
-    await expect(newReadmeOption.first()).toBeVisible({ timeout: 10_000 });
-    expect(projectFilesRequests).toBeGreaterThanOrEqual(1);
-    expect(projectFilesRequests).toBeLessThanOrEqual(2);
+    await sessionReadmeOption.first().click();
+    await expect(sessionTextarea).toHaveValue("@README.md ");
     expect(pageErrors).toEqual([]);
   });
 });

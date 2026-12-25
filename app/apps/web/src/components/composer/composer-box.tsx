@@ -139,6 +139,7 @@ export function ComposerBox({
   );
   const storageWarning = useComposerStore((s) => s.storageWarning);
   const locked = useConnectionStore(draftsLocked);
+  const viewOnly = useConnectionStore((s) => s.viewOnly);
   const epoch = useComposerDraftAuthEpoch();
   const { setText, addAttachments, removeAttachment, clearPendingFocus } =
     useComposerStore.getState();
@@ -381,10 +382,10 @@ export function ComposerBox({
             value={draft.text}
             rows={1}
             onPointerDown={() => {
-              if (!locked) onPrefetchSuggestions?.();
+              if (!locked && !viewOnly) onPrefetchSuggestions?.();
             }}
             onClick={() => {
-              if (!locked) onPrefetchSuggestions?.();
+              if (!locked && !viewOnly) onPrefetchSuggestions?.();
             }}
             onFocus={() => {
               if (newConversation && isCoarsePointer()) {
@@ -392,7 +393,7 @@ export function ComposerBox({
               } else {
                 rememberComposerFocus(draftKey);
               }
-              if (!autoFocusingRef.current && !locked) {
+              if (!autoFocusingRef.current && !locked && !viewOnly) {
                 onPrefetchSuggestions?.();
               }
             }}
