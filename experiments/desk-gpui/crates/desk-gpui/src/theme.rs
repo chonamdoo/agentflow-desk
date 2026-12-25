@@ -499,18 +499,18 @@ pub mod voice_toolbar {
     pub fn colors(mode: ThemeMode) -> Colors {
         match mode {
             ThemeMode::Light => Colors {
-                foreground: crate::generated_tokens::palette::LIGHT.fg,
-                secondary: crate::generated_tokens::palette::LIGHT.fg3,
-                panel: crate::generated_tokens::palette::LIGHT.s1,
-                line: crate::generated_tokens::palette::LIGHT.line >> 8,
-                chip: crate::generated_tokens::palette::LIGHT.s2,
+                foreground: super::generated_tokens::palette::LIGHT.fg,
+                secondary: super::generated_tokens::palette::LIGHT.fg3,
+                panel: super::generated_tokens::palette::LIGHT.s1,
+                line: super::generated_tokens::palette::LIGHT.line >> 8,
+                chip: super::generated_tokens::palette::LIGHT.s2,
             },
             ThemeMode::Dark => Colors {
-                foreground: crate::generated_tokens::palette::DARK.fg,
-                secondary: crate::generated_tokens::palette::DARK.fg3,
-                panel: crate::generated_tokens::palette::DARK.s1,
-                line: crate::generated_tokens::palette::DARK.line >> 8,
-                chip: crate::generated_tokens::palette::DARK.s2,
+                foreground: super::generated_tokens::palette::DARK.fg,
+                secondary: super::generated_tokens::palette::DARK.fg3,
+                panel: super::generated_tokens::palette::DARK.s1,
+                line: super::generated_tokens::palette::DARK.line >> 8,
+                chip: super::generated_tokens::palette::DARK.s2,
             },
         }
     }
