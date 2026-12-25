@@ -6140,6 +6140,16 @@ impl BotsPane {
         cx.notify();
     }
 
+    pub(crate) fn active_browser_wall(&self, bot_id: &str) -> Option<&BotBrowserWallEvent> {
+        self.browser_state_by_bot
+            .get(bot_id)
+            .and_then(|state| state.active_wall.as_ref())
+    }
+
+    pub(crate) fn is_busy(&self) -> bool {
+        self.busy
+    }
+
     pub fn set_routines(
         &mut self,
         bot_id: &str,
