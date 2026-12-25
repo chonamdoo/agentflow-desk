@@ -2490,11 +2490,7 @@ extension LiveRepositoryContractTests {
                 let existing = try await repo.fetchPendingApprovalsWithWarning()
                 XCTAssertFalse([401, 403].contains(status))
                 XCTAssertEqual(existing.approvals.map(\.title), ["Review"])
-                if status == 200 {
-                    XCTAssertNil(existing.toolApprovalsWarning)
-                } else {
-                    XCTAssertNotNil(existing.toolApprovalsWarning)
-                }
+                XCTAssertNotNil(existing.toolApprovalsWarning)
             } catch DomainError.unauthorized {
                 XCTAssertEqual(status, 401)
             } catch DomainError.serverRefused(let code, _) {
