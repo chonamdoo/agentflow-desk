@@ -555,6 +555,7 @@ public struct BotLiveRunView: View {
     private let activeConversationId: String?
     private let chatMessages: [BotChatMessage]
     private let chatMessagesError: String?
+    private let chatLoads: Int
     private let isFetchingChatMessages: Bool
     private let checkActiveChatMessageIds: (() -> [String])?
     private let checkIsFetchingChatMessages: (() -> Bool)?
@@ -690,6 +691,7 @@ public struct BotLiveRunView: View {
         botSummary: BotSummary? = nil,
         activeConversationId: String? = nil,
         chatMessages: [BotChatMessage] = [],
+        chatLoads: Int = 0,
         chatMessagesError: String? = nil,
         isFetchingChatMessages: Bool = false,
         checkActiveChatMessageIds: (() -> [String])? = nil,
@@ -787,6 +789,7 @@ public struct BotLiveRunView: View {
         self.botSummary = botSummary
         self.activeConversationId = activeConversationId
         self.chatMessages = chatMessages
+        self.chatLoads = chatLoads
         self.chatMessagesError = chatMessagesError
         self.isFetchingChatMessages = isFetchingChatMessages
         self.checkActiveChatMessageIds = checkActiveChatMessageIds
@@ -1491,13 +1494,13 @@ public struct BotLiveRunView: View {
                 if let started = runStartedAt {
                     finishedElapsedSeconds = max(0.1, Date().timeIntervalSince(started))
                 }
-                if DevicePreferences.readAloud(),
-                   let last = viewModel.sessionState.messages.last?.text {
-                    SpeechReader.shared.speak(last)
-                }
                 onRefreshMessages?()
             }
         }
+        .modifier(ReadFinishedAnswers(moment: .bot(
+            hostId: hostId, botId: botId, conversationId: activeConversationId, messages: chatMessages,
+            loads: chatLoads, stopped: isConversationStopInProgress
+        )))
         .task(id: state.botChatRevision) {
             guard state.botChatRevision > 0 else { return }
             try? await Task.sleep(for: .milliseconds(80))

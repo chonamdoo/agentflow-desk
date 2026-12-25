@@ -277,6 +277,7 @@ public struct ProjectSessionView: View {
         }
         .scrollDismissesKeyboard(.immediately)
         .screenBackground(palette)
+        .modifier(ReadFinishedAnswers(moment: .session(hostId: hostId, sessionId: sessionId, state: state)))
         .navigationTitle(resolvedTitle)
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
