@@ -458,7 +458,7 @@ final class MviReducersTests: XCTestCase {
         XCTAssertTrue(opened.state.isFetching)
         XCTAssertEqual(opened.state.loadGeneration, 1)
         XCTAssertEqual(opened.state.session?.title, "하잉")
-        XCTAssertEqual(opened.effects, [.fetchSession(sessionId: "sess-1", generation: 1)])
+        XCTAssertEqual(opened.effects, [.cancelPendingStopSubagents, .fetchSession(sessionId: "sess-1", generation: 1)])
 
         let detail = ProjectSessionDetail(
             session: cached,
