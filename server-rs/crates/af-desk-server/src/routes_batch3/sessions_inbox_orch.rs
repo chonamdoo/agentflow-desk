@@ -1706,6 +1706,7 @@ impl RoleWakePort for EnvRoleWakePort {
 fn user_wake(target: RoleTarget, body: Value) -> WakeRequest {
     WakeRequest {
         target,
+        session_id: None,
         provenance: WakeProvenance::User,
         binding_id: None,
         raw_sha256: None,
@@ -1990,6 +1991,7 @@ async fn deliver_home_binding(
 ) -> Response<Full<Bytes>> {
     let request = WakeRequest {
         target: RoleTarget::Pm(project_id),
+        session_id: None,
         provenance: WakeProvenance::User,
         binding_id: Some(binding.binding_id.clone()),
         raw_sha256: Some(raw_sha256),
