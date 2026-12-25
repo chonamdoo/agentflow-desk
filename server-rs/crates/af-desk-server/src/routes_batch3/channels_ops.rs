@@ -17,6 +17,7 @@ use sha2::{Digest, Sha256};
 
 use crate::approved_recall::RecallProjectScope;
 use crate::auth::IngressMode;
+use crate::event_hub::sync_db_events_and_notify;
 use crate::features::read_api::registry::Registry;
 use crate::routes_batch1::{db_error_response, run_db};
 use crate::routes_batch3::Batch3Context;
@@ -2393,6 +2394,7 @@ pub async fn handle_bot_ticket_route(
                 .await
                 {
                     Ok(mut v) => {
+                        sync_db_events_and_notify(ctx.db, ctx.realtime).await;
                         if let Some(aid) = v
                             .get("approvalId")
                             .and_then(Value::as_str)
