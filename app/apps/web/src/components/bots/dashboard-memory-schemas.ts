@@ -82,6 +82,7 @@ const BotDashboardBaseSchema = z.object({
   botId: S,
   starterQuestions: z.array(BotDashboardStarterSchema),
   confirmedVersion: I,
+  decisionsVersion: S.optional(),
   codingComplete: z.literal(false),
 });
 
@@ -216,11 +217,13 @@ const BotDashboardDecisionInputSchema = z.strictObject({
 
 export const BotDashboardDecisionsRequestSchema = z.strictObject({
   decisionItems: z.array(BotDashboardDecisionInputSchema).min(1),
+  expectedDecisionsVersion: S.optional(),
 });
 
 export const BotDashboardDecisionsResponseSchema = z.object({
   botId: S,
   decisionItems: z.array(BotDashboardDecisionSchema),
+  decisionsVersion: S.optional(),
 });
 
 export const BotDashboardDeleteResponseSchema = z.object({

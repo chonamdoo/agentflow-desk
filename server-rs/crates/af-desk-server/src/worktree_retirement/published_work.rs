@@ -453,6 +453,11 @@ async fn has_commits_only_in_history(
     }))
 }
 
+pub(crate) async fn has_history_only_commits(worktree: &Path) -> Option<bool> {
+    let history = read_history(worktree).await.ok()?;
+    has_commits_only_in_history(worktree, &history).await.ok()
+}
+
 pub(super) async fn ensure_history_preserved(
     worktree: &Path,
 ) -> Result<(), WorktreeRemovalOutcome> {
