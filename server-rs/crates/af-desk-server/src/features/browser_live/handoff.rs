@@ -19,7 +19,6 @@ use crate::features::browser_core::handoff::{
     HandoffState, HandoffStateMachine, SessionPersistenceMode, constant_time_eq,
     reject_forbidden_handoff_input,
 };
-use crate::features::browser_core::policy::PolicyError;
 use crate::features::browser_core::public_read::{
     ExtractionOutcome, PublicReadAction, PublicReadPolicyError, PublicSitePolicy,
     WebHandoffSitePolicy, classify_extraction_outcome, detect_block_screen, matches_allowed_path,
@@ -42,7 +41,10 @@ use super::egress::{EgressMode, LiveChromeProcess};
 use super::handoff_state::{ActiveHandoff, IsolatedChromeSession};
 use super::session_store::ProtectedWebSessionStore;
 use super::workbench_routes::live_error_response;
-use super::{LiveBrowserError, LiveBrowserManager, LiveBrowserResult, is_safe_browser_id};
+use super::{
+    LiveBrowserError, LiveBrowserManager, LiveBrowserResult, is_safe_browser_id,
+    policy_error_response, structured_error,
+};
 
 const MAX_HANDOFF_BODY: usize = 16 * 1024;
 
@@ -124,58 +126,6 @@ struct HandoffLogoutRequest {
     account_id: Option<String>,
     #[serde(default)]
     attempt_remote_logout: bool,
-}
-
-fn structured_error(
-    ctx: &Batch3Context<'_>,
-    status: StatusCode,
-    code: &'static str,
-    outcome: &'static str,
-    message: &str,
-    extra: Value,
-) -> Response<Full<Bytes>> {
-    let mut payload = json!({
-        "ok": false,
-        "outcome": outcome,
-        "error": {
-            "code": code,
-            "message": message,
-        },
-        "observedAt": now_iso(),
-    });
-    if let (Some(dst), Some(src)) = (payload.as_object_mut(), extra.as_object()) {
-        for (k, v) in src {
-            dst.insert(k.clone(), v.clone());
-        }
-    }
-    json_response_opts(status, &payload, ctx.csp_host, ctx.skip_csp)
-}
-
-fn policy_error_response(
-    ctx: &Batch3Context<'_>,
-    err: PublicReadPolicyError,
-) -> Response<Full<Bytes>> {
-    let status = match &err {
-        PublicReadPolicyError::Policy(PolicyError::CredentialFillForbidden { .. })
-        | PublicReadPolicyError::Policy(PolicyError::BlockedSsrf { .. })
-        | PublicReadPolicyError::Policy(PolicyError::OriginNotAllowed { .. })
-        | PublicReadPolicyError::MutatingActionForbidden { .. }
-        | PublicReadPolicyError::AutomationNotVerified { .. }
-        | PublicReadPolicyError::ActionNotAllowed { .. }
-        | PublicReadPolicyError::PathNotAllowed { .. } => StatusCode::FORBIDDEN,
-        PublicReadPolicyError::Policy(_)
-        | PublicReadPolicyError::UnknownAction { .. }
-        | PublicReadPolicyError::InvalidSitePolicy { .. }
-        | PublicReadPolicyError::InvalidRequestedFields { .. } => StatusCode::UNPROCESSABLE_ENTITY,
-    };
-    structured_error(
-        ctx,
-        status,
-        err.code(),
-        "policy_denied",
-        &err.to_string(),
-        json!({}),
-    )
 }
 
 type BoxedResponse = Box<Response<Full<Bytes>>>;

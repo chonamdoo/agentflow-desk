@@ -10,7 +10,11 @@ use hyper::Response;
 use serde_json::Value;
 
 use crate::routes_batch1::{db_error_response, run_db};
-use crate::routes_batch2::{Batch2Context, SCOPE_MOBILE_READONLY, SCOPE_QA_NODE};
+use crate::routes_batch2::{
+    Batch2Context, SCOPE_MOBILE_READONLY, bad_request, decode_project_id,
+    enforce_cds_project_scope, parse_bool_param, parse_limit_param, query_param,
+    verify_non_qa_cds_token,
+};
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 
 enum StarterIssuesRoute {
@@ -18,39 +22,10 @@ enum StarterIssuesRoute {
     Revalidate { project_id: String, number: i64 },
 }
 
-fn bad_request(message: &str, ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
-    json_error_opts(
-        StatusCode::BAD_REQUEST,
-        "invalid_request",
-        message,
-        ctx.csp_host,
-        ctx.skip_csp,
-    )
-}
-
 fn with_no_store(mut resp: Response<Full<Bytes>>) -> Response<Full<Bytes>> {
     resp.headers_mut()
         .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
     resp
-}
-
-fn decode_project_id(
-    raw: &str,
-    ctx: &Batch2Context<'_>,
-) -> Result<String, Box<Response<Full<Bytes>>>> {
-    let decoded = crate::auth::decode_uri_component_strict(raw.as_bytes())
-        .map_err(|()| Box::new(bad_request("Invalid percent-encoding in project id", ctx)))?;
-    let trimmed = decoded.trim();
-    if trimmed.is_empty()
-        || trimmed.contains('/')
-        || trimmed.contains('\\')
-        || trimmed.contains('\0')
-        || trimmed == "."
-        || trimmed.contains("..")
-    {
-        return Err(Box::new(bad_request("Project id is invalid", ctx)));
-    }
-    Ok(trimmed.to_string())
 }
 
 fn parse_positive_issue_number(
@@ -94,97 +69,14 @@ fn match_route(
     None
 }
 
-fn query_param(raw_query: Option<&str>, key: &str) -> Option<String> {
-    let q = raw_query?;
-    url::form_urlencoded::parse(q.as_bytes())
-        .find(|(k, _)| k == key)
-        .map(|(_, v)| v.into_owned())
-}
-
-fn parse_limit_param(
-    raw_query: Option<&str>,
-    ctx: &Batch2Context<'_>,
-) -> Result<usize, Box<Response<Full<Bytes>>>> {
-    let Some(raw) = query_param(raw_query, "limit") else {
-        return Ok(DEFAULT_STARTER_ISSUES_LIMIT);
-    };
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(Box::new(bad_request(
-            "Query parameter 'limit' must be a positive integer",
-            ctx,
-        )));
-    }
-    let parsed = trimmed
-        .parse::<usize>()
-        .ok()
-        .filter(|&n| n > 0)
-        .ok_or_else(|| {
-            Box::new(bad_request(
-                "Query parameter 'limit' must be a positive integer",
-                ctx,
-            ))
-        })?;
-    Ok(parsed.clamp(1, MAX_STARTER_ISSUES_LIMIT))
-}
-
-fn parse_bool_param(
-    raw_query: Option<&str>,
-    key: &str,
-    ctx: &Batch2Context<'_>,
-) -> Result<bool, Box<Response<Full<Bytes>>>> {
-    let Some(raw) = query_param(raw_query, key) else {
-        return Ok(false);
-    };
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "1" | "true" => Ok(true),
-        "0" | "false" => Ok(false),
-        _ => Err(Box::new(bad_request(
-            &format!("Query parameter '{key}' must be a boolean"),
-            ctx,
-        ))),
-    }
-}
-
 fn enforce_project_read_access(
     project_id: &str,
     ctx: &Batch2Context<'_>,
 ) -> Result<(), Box<Response<Full<Bytes>>>> {
-    if let Some(bearer) = ctx.bearer_token.filter(|tok| tok.starts_with("cds_")) {
-        let Some(verified) = ctx.state.verify_cds_token(bearer) else {
-            return Err(Box::new(json_error_opts(
-                StatusCode::UNAUTHORIZED,
-                "unauthorized",
-                "Missing or invalid token",
-                ctx.csp_host,
-                ctx.skip_csp,
-            )));
-        };
-        if verified.scope == SCOPE_QA_NODE {
-            return Err(Box::new(json_error_opts(
-                StatusCode::FORBIDDEN,
-                "forbidden",
-                "This endpoint is not permitted for a qa:node session.",
-                ctx.csp_host,
-                ctx.skip_csp,
-            )));
-        }
-        if !verified.allowed_project_ids.is_empty() {
-            let scope = crate::approved_recall::RecallProjectScope::from_allowed(Some(
-                verified.allowed_project_ids,
-            ));
-            let aliases =
-                crate::features::read_api::registry::Registry::aliases(ctx.db).unwrap_or_default();
-            if !scope.allows(Some(project_id), &aliases) {
-                return Err(Box::new(json_error_opts(
-                    StatusCode::FORBIDDEN,
-                    "project_forbidden",
-                    "This session is not permitted to access this project.",
-                    ctx.csp_host,
-                    ctx.skip_csp,
-                )));
-            }
-        }
+    if let Some(verified) =
+        verify_non_qa_cds_token(ctx.state, ctx.bearer_token, ctx.csp_host, ctx.skip_csp)?
+    {
+        enforce_cds_project_scope(project_id, &verified.allowed_project_ids, ctx)?;
     }
     Ok(())
 }
@@ -277,7 +169,12 @@ pub async fn handle(
             if let Err(resp) = enforce_project_read_access(&project_id, ctx) {
                 return Some(*resp);
             }
-            let limit = match parse_limit_param(ctx.raw_query, ctx) {
+            let limit = match parse_limit_param(
+                ctx.raw_query,
+                DEFAULT_STARTER_ISSUES_LIMIT,
+                MAX_STARTER_ISSUES_LIMIT,
+                ctx,
+            ) {
                 Ok(v) => v,
                 Err(resp) => return Some(*resp),
             };

@@ -41,6 +41,65 @@ fn with_no_store(mut resp: Response<Full<Bytes>>) -> Response<Full<Bytes>> {
     resp
 }
 
+fn parse_channel_ticket_request(
+    body: &Value,
+    default_record_id: &str,
+) -> (CreateChannelTicketInput, Option<String>) {
+    let input = CreateChannelTicketInput {
+        record_id: body
+            .get("recordId")
+            .and_then(Value::as_str)
+            .unwrap_or(default_record_id)
+            .to_string(),
+        provider: body
+            .get("provider")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        channel_id: body
+            .get("channelId")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        project: body
+            .get("project")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        run: body
+            .get("run")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        action_key: body
+            .get("actionKey")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        op: body
+            .get("op")
+            .and_then(Value::as_str)
+            .unwrap_or("approve")
+            .to_string(),
+        choice_index: body
+            .get("choiceIndex")
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok()),
+        choice_key: body
+            .get("choiceKey")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        ttl_ms: body.get("ttlMs").and_then(Value::as_i64),
+    };
+    let connector_id = body
+        .get("connectorId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    (input, connector_id)
+}
+
 fn require_local_owner_ingress(
     ingress_mode: &IngressMode,
     actor: &str,
@@ -269,58 +328,7 @@ pub async fn handle_channel_tickets(
                 Ok(v) => v,
                 Err(r) => return Some(*r),
             };
-            let input = CreateChannelTicketInput {
-                record_id: body
-                    .get("recordId")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string(),
-                provider: body
-                    .get("provider")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string(),
-                channel_id: body
-                    .get("channelId")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string(),
-                project: body
-                    .get("project")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string(),
-                run: body
-                    .get("run")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string(),
-                action_key: body
-                    .get("actionKey")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string(),
-                op: body
-                    .get("op")
-                    .and_then(Value::as_str)
-                    .unwrap_or("approve")
-                    .to_string(),
-                choice_index: body
-                    .get("choiceIndex")
-                    .and_then(Value::as_u64)
-                    .and_then(|v| u32::try_from(v).ok()),
-                choice_key: body
-                    .get("choiceKey")
-                    .and_then(Value::as_str)
-                    .map(str::to_string),
-                ttl_ms: body.get("ttlMs").and_then(Value::as_i64),
-            };
-            let connector_id = body
-                .get("connectorId")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
+            let (input, connector_id) = parse_channel_ticket_request(&body, "");
             let res = run_db(ctx.db, move |db| {
                 let ticket =
                     db.create_channel_ticket_scoped(&input, connector_id.as_deref(), true)?;
@@ -2229,58 +2237,7 @@ pub async fn handle_bot_ticket_route(
             ) {
                 return ctx.err(st, code, &msg);
             }
-            let input = CreateChannelTicketInput {
-                record_id: body
-                    .get("recordId")
-                    .and_then(Value::as_str)
-                    .unwrap_or("manual-record")
-                    .to_string(),
-                provider: body
-                    .get("provider")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string(),
-                channel_id: body
-                    .get("channelId")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string(),
-                project: body
-                    .get("project")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string(),
-                run: body
-                    .get("run")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string(),
-                action_key: body
-                    .get("actionKey")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string(),
-                op: body
-                    .get("op")
-                    .and_then(Value::as_str)
-                    .unwrap_or("approve")
-                    .to_string(),
-                choice_index: body
-                    .get("choiceIndex")
-                    .and_then(Value::as_u64)
-                    .and_then(|v| u32::try_from(v).ok()),
-                choice_key: body
-                    .get("choiceKey")
-                    .and_then(Value::as_str)
-                    .map(str::to_string),
-                ttl_ms: body.get("ttlMs").and_then(Value::as_i64),
-            };
-            let connector_id = body
-                .get("connectorId")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
+            let (input, connector_id) = parse_channel_ticket_request(&body, "manual-record");
             return match run_db(ctx.db, move |db| {
                 db.create_channel_ticket_scoped(&input, connector_id.as_deref(), false)
             })

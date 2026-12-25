@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -25,7 +24,7 @@ use crate::features::realtime::mcp_endpoint::McpCaller;
 use crate::mcp_contract::ToolAnnotations;
 use crate::prompt_compaction::LiveOpenItemRef;
 use crate::providers::{SessionWorkItemsMcpAttachment, SkillTransport, SupportedProvider};
-use crate::readonly_brief_mcp::TempMcpConfigFile;
+use crate::readonly_brief_mcp::{TempMcpConfigFile, random_bearer_token};
 use crate::routes_batch1::{db_error_response, run_db};
 use crate::routes_batch3::{Batch3Context, Batch3State};
 use crate::routes_wave0::json_response_opts;
@@ -137,16 +136,6 @@ pub fn cleanup_stale_session_work_items_mcp_files(data_dir: &Path) -> usize {
     cleanup_stale_tmp_mcp_files_with_prefix(data_dir, SESSION_WORK_ITEMS_MCP_FILE_PREFIX)
 }
 
-fn random_session_mcp_token() -> std::io::Result<String> {
-    let mut bytes = [0u8; 32];
-    getrandom::fill(&mut bytes)?;
-    let mut token = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        let _ = write!(token, "{byte:02x}");
-    }
-    Ok(token)
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SessionMcpScope {
     WorkItems,
@@ -232,7 +221,7 @@ pub(crate) async fn maybe_prepare_session_work_items_mcp(
     if sid.is_empty() {
         return None;
     }
-    let token = random_session_mcp_token().ok()?;
+    let token = random_bearer_token().ok()?;
     let (url, server_name, report_server) = match scope {
         SessionMcpScope::Report => {
             let server = ReportMcpServer::start(

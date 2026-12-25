@@ -139,28 +139,29 @@ pub struct OwnerTranscriptSearchRequest {
     pub cursor: Option<i64>,
 }
 
-pub async fn handle_owner_transcript_search(
+async fn authorize_recall_read(
     ctx: &Batch1Context<'_>,
-    req: OwnerTranscriptSearchRequest,
-) -> Response<Full<Bytes>> {
+    audit_action: &'static str,
+    deny_message: &'static str,
+) -> Result<RecallProjectScope, Response<Full<Bytes>>> {
     if let State::Unavailable(reason) = conversation_quote_state(&ctx.capability_probe) {
-        return unavailable_response(
+        return Err(unavailable_response(
             Capability::SessionsConversationQuote,
             reason,
             ctx.csp_host,
             ctx.skip_csp,
-        );
+        ));
     }
     let scope = match ctx.recall_scope.clone() {
         Ok(scope) => scope,
-        Err(err) => return err.into_response(ctx.csp_host, ctx.skip_csp),
+        Err(err) => return Err(err.into_response(ctx.csp_host, ctx.skip_csp)),
     };
     if !actor_can_read_recall(ctx.actor) {
         let actor = ctx.actor.to_string();
         let _ = run_db(ctx.db, move |db| {
             let entry = RecallAuditEntry::new(
                 actor,
-                "search_owner",
+                audit_action,
                 "deny",
                 Some(ERR_RECALL_PERMISSION_DENIED.to_string()),
             );
@@ -168,14 +169,31 @@ pub async fn handle_owner_transcript_search(
             Ok(())
         })
         .await;
-        return json_error_opts(
+        return Err(json_error_opts(
             StatusCode::FORBIDDEN,
             ERR_RECALL_PERMISSION_DENIED,
-            "Caller is not permitted to search owner recall candidates.",
+            deny_message,
             ctx.csp_host,
             ctx.skip_csp,
-        );
+        ));
     }
+    Ok(scope)
+}
+
+pub async fn handle_owner_transcript_search(
+    ctx: &Batch1Context<'_>,
+    req: OwnerTranscriptSearchRequest,
+) -> Response<Full<Bytes>> {
+    let scope = match authorize_recall_read(
+        ctx,
+        "search_owner",
+        "Caller is not permitted to search owner recall candidates.",
+    )
+    .await
+    {
+        Ok(scope) => scope,
+        Err(resp) => return resp,
+    };
     let res = run_db(ctx.db, move |db| {
         let aliases = crate::features::read_api::registry::Registry::aliases(db)?;
         let requested_project = req.project_id;
@@ -239,39 +257,16 @@ pub async fn handle_owner_transcript_search(
 }
 
 pub async fn handle_list_recall_audit(ctx: &Batch1Context<'_>) -> Response<Full<Bytes>> {
-    if let State::Unavailable(reason) = conversation_quote_state(&ctx.capability_probe) {
-        return unavailable_response(
-            Capability::SessionsConversationQuote,
-            reason,
-            ctx.csp_host,
-            ctx.skip_csp,
-        );
-    }
-    let scope = match ctx.recall_scope.clone() {
+    let scope = match authorize_recall_read(
+        ctx,
+        "audit_read",
+        "Caller is not permitted to read conversation recall audit entries.",
+    )
+    .await
+    {
         Ok(scope) => scope,
-        Err(err) => return err.into_response(ctx.csp_host, ctx.skip_csp),
+        Err(resp) => return resp,
     };
-    if !actor_can_read_recall(ctx.actor) {
-        let actor = ctx.actor.to_string();
-        let _ = run_db(ctx.db, move |db| {
-            let entry = RecallAuditEntry::new(
-                actor,
-                "audit_read",
-                "deny",
-                Some(ERR_RECALL_PERMISSION_DENIED.to_string()),
-            );
-            record_audit_best_effort(db, &entry);
-            Ok(())
-        })
-        .await;
-        return json_error_opts(
-            StatusCode::FORBIDDEN,
-            ERR_RECALL_PERMISSION_DENIED,
-            "Caller is not permitted to read conversation recall audit entries.",
-            ctx.csp_host,
-            ctx.skip_csp,
-        );
-    }
     let q = crate::routes_batch1::parse_query_map(ctx.raw_query);
     let limit = match q.get("limit") {
         None => 50usize,
@@ -310,39 +305,16 @@ pub async fn handle_get_item_source(
     item_id: &str,
     ctx: &Batch1Context<'_>,
 ) -> Response<Full<Bytes>> {
-    if let State::Unavailable(reason) = conversation_quote_state(&ctx.capability_probe) {
-        return unavailable_response(
-            Capability::SessionsConversationQuote,
-            reason,
-            ctx.csp_host,
-            ctx.skip_csp,
-        );
-    }
-    let scope = match ctx.recall_scope.clone() {
+    let scope = match authorize_recall_read(
+        ctx,
+        "source_read",
+        "Caller is not permitted to read owner message sources.",
+    )
+    .await
+    {
         Ok(scope) => scope,
-        Err(err) => return err.into_response(ctx.csp_host, ctx.skip_csp),
+        Err(resp) => return resp,
     };
-    if !actor_can_read_recall(ctx.actor) {
-        let actor = ctx.actor.to_string();
-        let _ = run_db(ctx.db, move |db| {
-            let entry = RecallAuditEntry::new(
-                actor,
-                "source_read",
-                "deny",
-                Some(ERR_RECALL_PERMISSION_DENIED.to_string()),
-            );
-            record_audit_best_effort(db, &entry);
-            Ok(())
-        })
-        .await;
-        return json_error_opts(
-            StatusCode::FORBIDDEN,
-            ERR_RECALL_PERMISSION_DENIED,
-            "Caller is not permitted to read owner message sources.",
-            ctx.csp_host,
-            ctx.skip_csp,
-        );
-    }
     let sid = session_id.to_string();
     let iid = item_id.to_string();
     let actor = ctx.actor.to_string();

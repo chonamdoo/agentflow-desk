@@ -28,7 +28,11 @@ use crate::chat_attachments::MAX_SINGLE_ATTACHMENT_BYTES;
 use crate::features::read_api::registry::Registry;
 use crate::policy_shadow::{LoginGuard, is_forbidden_config_filename};
 use crate::routes_batch1::{db_error_response, run_db};
-use crate::routes_batch2::{Batch2Context, Batch2State, SCOPE_MOBILE_READONLY, SCOPE_QA_NODE};
+use crate::routes_batch2::{
+    Batch2Context, Batch2State, SCOPE_MOBILE_READONLY, base64url_encode, decode_project_id,
+    enforce_cds_project_scope, parse_bool_param, parse_limit_param, query_param,
+    verify_non_qa_cds_token,
+};
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 
 mod turn_input;
@@ -378,44 +382,6 @@ fn with_no_store(mut resp: Response<Full<Bytes>>) -> Response<Full<Bytes>> {
     resp.headers_mut()
         .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
     resp
-}
-
-fn bad_request(message: &str, ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
-    json_error_opts(
-        StatusCode::BAD_REQUEST,
-        "invalid_request",
-        message,
-        ctx.csp_host,
-        ctx.skip_csp,
-    )
-}
-
-fn base64url_encode(input: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    for chunk in input.chunks(3) {
-        let b0 = u32::from(chunk[0]);
-        let b1 = if chunk.len() > 1 {
-            u32::from(chunk[1])
-        } else {
-            0
-        };
-        let b2 = if chunk.len() > 2 {
-            u32::from(chunk[2])
-        } else {
-            0
-        };
-        let triple = (b0 << 16) | (b1 << 8) | b2;
-        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
-        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
-        if chunk.len() > 1 {
-            out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
-        }
-        if chunk.len() > 2 {
-            out.push(TABLE[(triple & 0x3f) as usize] as char);
-        }
-    }
-    out
 }
 
 fn base64url_digit(byte: u8) -> Option<u8> {
@@ -1026,25 +992,6 @@ fn list_project_materials_on_disk(
     })
 }
 
-fn decode_project_id(
-    raw: &str,
-    ctx: &Batch2Context<'_>,
-) -> Result<String, Box<Response<Full<Bytes>>>> {
-    let decoded = crate::auth::decode_uri_component_strict(raw.as_bytes())
-        .map_err(|()| Box::new(bad_request("Invalid percent-encoding in project id", ctx)))?;
-    let trimmed = decoded.trim();
-    if trimmed.is_empty()
-        || trimmed.contains('/')
-        || trimmed.contains('\\')
-        || trimmed.contains('\0')
-        || trimmed == "."
-        || trimmed.contains("..")
-    {
-        return Err(Box::new(bad_request("Project id is invalid", ctx)));
-    }
-    Ok(trimmed.to_string())
-}
-
 fn match_materials_route(
     trimmed: &str,
     ctx: &Batch2Context<'_>,
@@ -1069,98 +1016,15 @@ fn match_materials_route(
     None
 }
 
-fn query_param(raw_query: Option<&str>, key: &str) -> Option<String> {
-    let q = raw_query?;
-    url::form_urlencoded::parse(q.as_bytes())
-        .find(|(k, _)| k == key)
-        .map(|(_, v)| v.into_owned())
-}
-
-fn parse_limit_param(
-    raw_query: Option<&str>,
-    ctx: &Batch2Context<'_>,
-) -> Result<usize, Box<Response<Full<Bytes>>>> {
-    let Some(raw) = query_param(raw_query, "limit") else {
-        return Ok(DEFAULT_MATERIALS_LIMIT);
-    };
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(Box::new(bad_request(
-            "Query parameter 'limit' must be a positive integer",
-            ctx,
-        )));
-    }
-    let parsed = trimmed
-        .parse::<usize>()
-        .ok()
-        .filter(|&n| n > 0)
-        .ok_or_else(|| {
-            Box::new(bad_request(
-                "Query parameter 'limit' must be a positive integer",
-                ctx,
-            ))
-        })?;
-    Ok(parsed.clamp(1, MAX_MATERIALS_LIMIT))
-}
-
-fn parse_bool_param(
-    raw_query: Option<&str>,
-    key: &str,
-    ctx: &Batch2Context<'_>,
-) -> Result<bool, Box<Response<Full<Bytes>>>> {
-    let Some(raw) = query_param(raw_query, key) else {
-        return Ok(false);
-    };
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "1" | "true" => Ok(true),
-        "0" | "false" => Ok(false),
-        _ => Err(Box::new(bad_request(
-            &format!("Query parameter '{key}' must be a boolean"),
-            ctx,
-        ))),
-    }
-}
-
 fn enforce_project_materials_access(
     project_id: &str,
     for_send: bool,
     ctx: &Batch2Context<'_>,
 ) -> Result<(), Box<Response<Full<Bytes>>>> {
-    if let Some(bearer) = ctx.bearer_token.filter(|tok| tok.starts_with("cds_")) {
-        let Some(verified) = ctx.state.verify_cds_token(bearer) else {
-            return Err(Box::new(json_error_opts(
-                StatusCode::UNAUTHORIZED,
-                "unauthorized",
-                "Missing or invalid token",
-                ctx.csp_host,
-                ctx.skip_csp,
-            )));
-        };
-        if verified.scope == SCOPE_QA_NODE {
-            return Err(Box::new(json_error_opts(
-                StatusCode::FORBIDDEN,
-                "forbidden",
-                "This endpoint is not permitted for a qa:node session.",
-                ctx.csp_host,
-                ctx.skip_csp,
-            )));
-        }
-        if !verified.allowed_project_ids.is_empty() {
-            let scope = crate::approved_recall::RecallProjectScope::from_allowed(Some(
-                verified.allowed_project_ids,
-            ));
-            let aliases =
-                crate::features::read_api::registry::Registry::aliases(ctx.db).unwrap_or_default();
-            if !scope.allows(Some(project_id), &aliases) {
-                return Err(Box::new(json_error_opts(
-                    StatusCode::FORBIDDEN,
-                    "project_forbidden",
-                    "This session is not permitted to access this project.",
-                    ctx.csp_host,
-                    ctx.skip_csp,
-                )));
-            }
-        }
+    if let Some(verified) =
+        verify_non_qa_cds_token(ctx.state, ctx.bearer_token, ctx.csp_host, ctx.skip_csp)?
+    {
+        enforce_cds_project_scope(project_id, &verified.allowed_project_ids, ctx)?;
         if for_send && verified.scope == SCOPE_MOBILE_READONLY {
             return Err(Box::new(json_error_opts(
                 StatusCode::FORBIDDEN,
@@ -1209,7 +1073,12 @@ pub async fn handle(
             if let Err(resp) = enforce_project_materials_access(&project_id, false, ctx) {
                 return Some(*resp);
             }
-            let limit = match parse_limit_param(ctx.raw_query, ctx) {
+            let limit = match parse_limit_param(
+                ctx.raw_query,
+                DEFAULT_MATERIALS_LIMIT,
+                MAX_MATERIALS_LIMIT,
+                ctx,
+            ) {
                 Ok(v) => v,
                 Err(resp) => return Some(*resp),
             };
@@ -1803,25 +1672,9 @@ pub async fn verify_material_ref_for_send(
             ctx.skip_csp,
         )));
     }
-    if let Some(bearer) = ctx.bearer_token.filter(|tok| tok.starts_with("cds_")) {
-        let Some(verified) = ctx.b2.verify_cds_token(bearer) else {
-            return Err(Box::new(json_error_opts(
-                StatusCode::UNAUTHORIZED,
-                "unauthorized",
-                "Missing or invalid token",
-                ctx.csp_host,
-                ctx.skip_csp,
-            )));
-        };
-        if verified.scope == SCOPE_QA_NODE {
-            return Err(Box::new(json_error_opts(
-                StatusCode::FORBIDDEN,
-                "forbidden",
-                "This endpoint is not permitted for a qa:node session.",
-                ctx.csp_host,
-                ctx.skip_csp,
-            )));
-        }
+    if let Some(verified) =
+        verify_non_qa_cds_token(ctx.b2, ctx.bearer_token, ctx.csp_host, ctx.skip_csp)?
+    {
         if verified.scope == SCOPE_MOBILE_READONLY {
             return Err(Box::new(json_error_opts(
                 StatusCode::FORBIDDEN,

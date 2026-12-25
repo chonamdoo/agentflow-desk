@@ -94,13 +94,13 @@ pub(crate) const MAX_REQUEST_BODY_BYTES: usize = 64 * 1024;
 pub(crate) const MAX_CONCURRENT_CONNECTIONS: usize = 32;
 const MAX_INCOMPLETE_ITEMS_LIMIT: usize = 20;
 const MAX_PROJECT_ID_LEN: usize = 128;
-const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(5);
 const BODY_READ_TIMEOUT: Duration = Duration::from_secs(5);
-const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(10);
+pub(crate) const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(10);
 pub(crate) const PROTOCOL_VERSIONS: [&str; 2] = ["2025-06-18", "2025-11-25"];
 pub(crate) const LATEST_PROTOCOL_VERSION: &str = "2025-11-25";
 const JSONRPC_PARSE_ERROR: i64 = -32700;
-const JSONRPC_INVALID_REQUEST: i64 = -32600;
+pub(crate) const JSONRPC_INVALID_REQUEST: i64 = -32600;
 pub(crate) const JSONRPC_METHOD_NOT_FOUND: i64 = -32601;
 pub(crate) const JSONRPC_INVALID_PARAMS: i64 = -32602;
 
