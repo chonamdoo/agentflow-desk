@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use af_desk_db::InboxItemRecord;
@@ -20,9 +20,7 @@ use crate::features::af_cli::cli::{
 use crate::features::af_cli::projector::AfProjector;
 use crate::publish_credential::PublishCredentialHandle;
 use crate::routes_wave0::HostModeHandle;
-use crate::session_pr_feedback::{
-    PrFeedbackFetchError, PrFeedbackPollerState, global_pr_feedback_poller_state, map_gh_error,
-};
+use crate::session_pr_feedback::{PrFeedbackFetchError, PrFeedbackPollerState, map_gh_error};
 
 /// Condition under which this module is removed.
 pub const UNSHIP_TRIGGER: &str = "Remove pr_observer.rs, its line in af_cli/mod.rs, its spawn in server.rs and pr_notices in server.rs and attach_inbox.rs when the af core records pull requests merged elsewhere without being called.";
@@ -120,11 +118,12 @@ impl PrObserver {
         publish_credential: Option<Arc<PublishCredentialHandle>>,
         notices: watch::Sender<Vec<InboxItemRecord>>,
     ) -> Self {
+        let waits = PrFeedbackPollerState::with_data_dir(&home_dir);
         Self {
             home_dir,
             gh,
             publish_credential,
-            waits: PrFeedbackPollerState::default(),
+            waits,
             last_read: None,
             mismatched: BTreeMap::new(),
             unread: BTreeMap::new(),
@@ -237,7 +236,10 @@ impl PrObserver {
     }
 
     fn follow_board(&mut self, board: &Board, now_ms: i64) {
-        let limited_until_ms = self.waits.global_rate_limited_until_ms().min(now_ms);
+        let limited_until_ms = self
+            .waits
+            .global_rate_limited_until_ms_for(now_ms)
+            .min(now_ms);
         self.mismatched
             .retain(|run, problem| board.still_has(run, &problem.pr));
         self.unread
@@ -319,14 +321,6 @@ impl PrObserver {
         .await
         .map_err(|err| format!("{}: {}", err.code, err.message))
     }
-
-    fn share_rate_limit(&mut self) {
-        let shared: &Mutex<PrFeedbackPollerState> = global_pr_feedback_poller_state();
-        let mut shared = shared.lock().unwrap_or_else(PoisonError::into_inner);
-        self.waits
-            .merge_global_rate_limit(shared.global_rate_limited_until_ms());
-        shared.merge_global_rate_limit(self.waits.global_rate_limited_until_ms());
-    }
 }
 
 /// Observes once per interval until shutdown and refreshes the board projection after `af` recorded a merge.
@@ -360,9 +354,11 @@ pub fn spawn_pr_observer(
             if host_mode.current_mode() != HostMode::Normal {
                 continue;
             }
-            observer.share_rate_limit();
+            let before_limit = observer.waits.pull_shared_rate_limit(&observer.home_dir);
             let report = observer.run_round(now_millis(), &shutdown_rx).await;
-            observer.share_rate_limit();
+            observer
+                .waits
+                .push_shared_rate_limit(&observer.home_dir, before_limit, now_millis());
             for (run, reason) in &report.held {
                 eprintln!("af pr observer: run {run} stays PR_OPEN: {reason}");
             }

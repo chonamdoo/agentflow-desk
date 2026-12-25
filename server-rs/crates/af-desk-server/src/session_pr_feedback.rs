@@ -36,6 +36,9 @@ const DEFAULT_PR_FEEDBACK_POLL_INTERVAL_SECS: u64 = 300;
 const AFDESK_TEST_PR_FEEDBACK_POLL_SECS_ENV: &str = "AFDESK_TEST_PR_FEEDBACK_POLL_SECS";
 const BASE_BACKOFF_MS: i64 = 30_000;
 const MAX_BACKOFF_MS: i64 = 3_600_000;
+const GITHUB_RATE_LIMIT_STATE_FILE: &str = "github-rate-limit.json";
+const GITHUB_RATE_LIMIT_STATE_VERSION: u32 = 1;
+const MAX_RATE_LIMIT_STATE_FILE_BYTES: u64 = 4_096;
 const POST_TURN_RECONCILE_MIN_INTERVAL_MS: i64 = 60_000;
 const MAX_SNIPPET_CHARS: usize = 300;
 const MAX_ITEMS_PER_SECTION: usize = 10;
@@ -481,11 +484,58 @@ struct PrBackoffEntry {
 
 type PrLockMap = HashMap<(String, i64), Arc<tokio::sync::Mutex<()>>>;
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct GlobalRateLimitState {
+    pub(crate) until_ms: i64,
+    pub(crate) backoff_ms: i64,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PersistedGithubRateLimit {
+    version: u32,
+    recorded_at_ms: i64,
+    until_ms: i64,
+    backoff_ms: i64,
+}
+
+fn load_persisted_rate_limit(path: &Path) -> GlobalRateLimitState {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return GlobalRateLimitState::default();
+    };
+    if meta.file_type().is_symlink()
+        || !meta.is_file()
+        || meta.len() > MAX_RATE_LIMIT_STATE_FILE_BYTES
+    {
+        return GlobalRateLimitState::default();
+    }
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return GlobalRateLimitState::default();
+    };
+    let Ok(parsed) = serde_json::from_str::<PersistedGithubRateLimit>(&raw) else {
+        return GlobalRateLimitState::default();
+    };
+    let valid = parsed.version == GITHUB_RATE_LIMIT_STATE_VERSION
+        && parsed.recorded_at_ms >= 0
+        && (1_000..=MAX_BACKOFF_MS).contains(&parsed.backoff_ms)
+        && parsed.until_ms > parsed.recorded_at_ms
+        && parsed.until_ms.saturating_sub(parsed.recorded_at_ms) <= MAX_BACKOFF_MS;
+    if !valid {
+        return GlobalRateLimitState::default();
+    }
+    GlobalRateLimitState {
+        until_ms: parsed.until_ms,
+        backoff_ms: parsed.backoff_ms,
+    }
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct PrFeedbackPollerState {
     backoff: HashMap<(String, i64), PrBackoffEntry>,
     project_last_reconcile_ms: HashMap<String, i64>,
     rate_limited_until_ms: i64,
+    rate_limit_backoff_ms: i64,
+    rate_limit_state_path: Option<PathBuf>,
     pr_locks: Mutex<PrLockMap>,
 }
 
@@ -496,6 +546,28 @@ pub(crate) fn global_pr_feedback_poller_state() -> &'static Arc<Mutex<PrFeedback
 }
 
 impl PrFeedbackPollerState {
+    pub(crate) fn with_data_dir(data_dir: &Path) -> Self {
+        let path = data_dir.join(GITHUB_RATE_LIMIT_STATE_FILE);
+        let persisted = load_persisted_rate_limit(&path);
+        Self {
+            rate_limited_until_ms: persisted.until_ms,
+            rate_limit_backoff_ms: persisted.backoff_ms,
+            rate_limit_state_path: Some(path),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn attach_data_dir_if_unset(&mut self, data_dir: &Path) -> bool {
+        let path = data_dir.join(GITHUB_RATE_LIMIT_STATE_FILE);
+        if let Some(existing) = self.rate_limit_state_path.as_deref() {
+            return existing == path.as_path();
+        }
+        let persisted = load_persisted_rate_limit(&path);
+        self.merge_global_rate_limit_state(persisted);
+        self.rate_limit_state_path = Some(path);
+        true
+    }
+
     fn pr_lock(&self, repo: &str, pr_number: i64) -> Arc<tokio::sync::Mutex<()>> {
         let key = (repo.to_ascii_lowercase(), pr_number);
         let mut guard = self
@@ -511,14 +583,102 @@ impl PrFeedbackPollerState {
 
     pub(crate) fn is_globally_rate_limited(&self, now_ms: i64) -> bool {
         now_ms < self.rate_limited_until_ms
+            && self.rate_limited_until_ms.saturating_sub(now_ms) <= MAX_BACKOFF_MS
     }
 
-    pub(crate) fn merge_global_rate_limit(&mut self, until_ms: i64) {
-        self.rate_limited_until_ms = self.rate_limited_until_ms.max(until_ms);
+    pub(crate) fn global_rate_limited_until_ms_for(&self, now_ms: i64) -> i64 {
+        if self.rate_limited_until_ms > 0
+            && self.rate_limited_until_ms.saturating_sub(now_ms) <= MAX_BACKOFF_MS
+        {
+            self.rate_limited_until_ms
+        } else {
+            0
+        }
     }
 
-    pub(crate) fn global_rate_limited_until_ms(&self) -> i64 {
-        self.rate_limited_until_ms
+    pub(crate) fn global_rate_limit_state(&self) -> GlobalRateLimitState {
+        GlobalRateLimitState {
+            until_ms: self.rate_limited_until_ms,
+            backoff_ms: self.rate_limit_backoff_ms,
+        }
+    }
+
+    pub(crate) fn merge_global_rate_limit_state(&mut self, other: GlobalRateLimitState) {
+        if other.until_ms >= self.rate_limited_until_ms {
+            self.rate_limited_until_ms = other.until_ms;
+            self.rate_limit_backoff_ms = self.rate_limit_backoff_ms.max(other.backoff_ms);
+        }
+    }
+
+    pub(crate) fn replace_global_rate_limit_state(&mut self, other: GlobalRateLimitState) {
+        self.rate_limited_until_ms = other.until_ms;
+        self.rate_limit_backoff_ms = other.backoff_ms;
+    }
+
+    pub(crate) fn clear_expired_global_rate_limit(&mut self, now_ms: i64) {
+        if !self.is_globally_rate_limited(now_ms) {
+            self.rate_limited_until_ms = 0;
+            self.rate_limit_backoff_ms = 0;
+        }
+    }
+
+    pub(crate) fn pull_shared_rate_limit(&mut self, data_dir: &Path) -> GlobalRateLimitState {
+        let mut shared = global_pr_feedback_poller_state()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if shared.attach_data_dir_if_unset(data_dir) {
+            self.replace_global_rate_limit_state(shared.global_rate_limit_state());
+        }
+        self.global_rate_limit_state()
+    }
+
+    pub(crate) fn push_shared_rate_limit(
+        &mut self,
+        data_dir: &Path,
+        before: GlobalRateLimitState,
+        now_ms: i64,
+    ) {
+        let after = self.global_rate_limit_state();
+        let mut shared = global_pr_feedback_poller_state()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !shared.attach_data_dir_if_unset(data_dir) {
+            return;
+        }
+        if after.until_ms > before.until_ms || after.backoff_ms > before.backoff_ms {
+            shared.merge_global_rate_limit_state(after);
+        } else if after == GlobalRateLimitState::default()
+            && before != GlobalRateLimitState::default()
+        {
+            shared.clear_expired_global_rate_limit(now_ms);
+        } else {
+            self.replace_global_rate_limit_state(shared.global_rate_limit_state());
+        }
+    }
+
+    fn persist_rate_limit(&self, recorded_at_ms: i64) {
+        let Some(path) = self.rate_limit_state_path.as_deref() else {
+            return;
+        };
+        let payload = PersistedGithubRateLimit {
+            version: GITHUB_RATE_LIMIT_STATE_VERSION,
+            recorded_at_ms,
+            until_ms: self.rate_limited_until_ms,
+            backoff_ms: self.rate_limit_backoff_ms,
+        };
+        let _ = crate::tailscale_serve::write_json_atomic_durable(path, &payload, true);
+    }
+
+    fn clear_persisted_rate_limit(&self) {
+        let Some(path) = self.rate_limit_state_path.as_deref() else {
+            return;
+        };
+        let Ok(meta) = std::fs::symlink_metadata(path) else {
+            return;
+        };
+        if !meta.file_type().is_symlink() && meta.is_file() {
+            let _ = std::fs::remove_file(path);
+        }
     }
 
     pub(crate) fn try_begin_project_reconcile(&mut self, repo: &str, now_ms: i64) -> bool {
@@ -546,6 +706,11 @@ impl PrFeedbackPollerState {
 
     pub(crate) fn record_success(&mut self, repo: &str, pr_number: i64) {
         self.backoff.remove(&(repo.to_ascii_lowercase(), pr_number));
+        if self.rate_limited_until_ms != 0 || self.rate_limit_backoff_ms != 0 {
+            self.rate_limited_until_ms = 0;
+            self.rate_limit_backoff_ms = 0;
+            self.clear_persisted_rate_limit();
+        }
     }
 
     pub(crate) fn record_rate_limit(
@@ -558,10 +723,27 @@ impl PrFeedbackPollerState {
         let key = (repo.to_ascii_lowercase(), pr_number);
         let entry = self.backoff.entry(key).or_default();
         entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
-        let wait_ms = (retry_after_secs.saturating_mul(1000) as i64).clamp(1_000, MAX_BACKOFF_MS);
-        let until_ms = now_ms.saturating_add(wait_ms);
+        let hint_ms = i64::try_from(retry_after_secs.saturating_mul(1_000))
+            .unwrap_or(i64::MAX)
+            .clamp(1_000, MAX_BACKOFF_MS);
+        let max_until_ms = now_ms.saturating_add(MAX_BACKOFF_MS);
+        let (prev_valid_until_ms, prev_backoff_ms) = if self.rate_limited_until_ms <= max_until_ms {
+            (
+                self.rate_limited_until_ms,
+                self.rate_limit_backoff_ms.clamp(0, MAX_BACKOFF_MS),
+            )
+        } else {
+            (0, 0)
+        };
+        let wait_ms = prev_backoff_ms
+            .saturating_mul(2)
+            .max(hint_ms)
+            .min(MAX_BACKOFF_MS);
+        let until_ms = prev_valid_until_ms.max(now_ms.saturating_add(wait_ms));
         entry.next_allowed_ms = until_ms;
-        self.rate_limited_until_ms = self.rate_limited_until_ms.max(until_ms);
+        self.rate_limited_until_ms = until_ms;
+        self.rate_limit_backoff_ms = wait_ms;
+        self.persist_rate_limit(now_ms);
     }
 
     pub(crate) fn record_transient_failure(&mut self, repo: &str, pr_number: i64, now_ms: i64) {
@@ -1174,6 +1356,7 @@ pub(crate) fn spawn_post_turn_pr_ownership_reconcile(
             let mut poller_state = global_pr_feedback_poller_state()
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            poller_state.attach_data_dir_if_unset(&data_dir);
             if !poller_state.try_begin_project_reconcile(&expected_slug, now_ms) {
                 return;
             }
@@ -1185,7 +1368,17 @@ pub(crate) fn spawn_post_turn_pr_ownership_reconcile(
         )
         .await
         {
-            Ok(Ok(prs)) => prs,
+            Ok(Ok(prs)) => {
+                let mut poller_state = global_pr_feedback_poller_state()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if poller_state.attach_data_dir_if_unset(&data_dir)
+                    && !poller_state.is_globally_rate_limited(af_desk_db::write::now_millis())
+                {
+                    poller_state.record_success(&expected_slug, 0);
+                }
+                prs
+            }
             Ok(Err(err)) => {
                 if let PrFeedbackFetchError::RateLimited {
                     retry_after_secs, ..
@@ -1194,6 +1387,7 @@ pub(crate) fn spawn_post_turn_pr_ownership_reconcile(
                     let mut poller_state = global_pr_feedback_poller_state()
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    poller_state.attach_data_dir_if_unset(&data_dir);
                     poller_state.record_rate_limit(
                         &expected_slug,
                         0,
@@ -2029,7 +2223,7 @@ pub(crate) fn spawn_session_pr_feedback_poller(
     };
     let source = GhPrFeedbackSource::new(GhCli::new());
     tokio::spawn(async move {
-        let mut poller_state = PrFeedbackPollerState::default();
+        let mut poller_state = PrFeedbackPollerState::with_data_dir(&runtime.data_dir);
         let mut ticker = tokio::time::interval(pr_feedback_poll_interval(
             std::env::var(AFDESK_TEST_PR_FEEDBACK_POLL_SECS_ENV)
                 .ok()
@@ -2043,11 +2237,7 @@ pub(crate) fn spawn_session_pr_feedback_poller(
                     if *shutdown_rx.borrow() {
                         break;
                     }
-                    let until = global_pr_feedback_poller_state()
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .global_rate_limited_until_ms();
-                    poller_state.merge_global_rate_limit(until);
+                    let before_limit = poller_state.pull_shared_rate_limit(&runtime.data_dir);
                     let _ = poll_session_pr_feedback_once(
                         &runtime,
                         &source,
@@ -2055,10 +2245,11 @@ pub(crate) fn spawn_session_pr_feedback_poller(
                         af_desk_db::write::now_millis(),
                     )
                     .await;
-                    global_pr_feedback_poller_state()
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .merge_global_rate_limit(poller_state.global_rate_limited_until_ms());
+                    poller_state.push_shared_rate_limit(
+                        &runtime.data_dir,
+                        before_limit,
+                        af_desk_db::write::now_millis(),
+                    );
                 }
                 changed = shutdown_rx.changed() => {
                     if changed.is_err() || *shutdown_rx.borrow() {
