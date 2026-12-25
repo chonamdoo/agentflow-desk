@@ -274,8 +274,9 @@ impl Registry {
                 | "factory.loop.updated"
                 | "factory.item.updated"
                 | "factory.lesson.updated"
-                | "factory.digest.created" => "/projectId",
-                "session.created" | "session.updated" => "/session/projectId",
+                | "factory.digest.created"
+                | "session.deleted" => "/projectId",
+                "session.created" | "session.updated" | "session.archived" => "/session/projectId",
                 "inbox.created" | "inbox.updated" => "/item/projectId",
                 _ => continue,
             };
@@ -298,7 +299,11 @@ impl Registry {
                 _ => {}
             }
             if field == "/session/projectId" {
-                for key in ["/session/scope/projectId", "/originalProjectId"] {
+                for key in [
+                    "/projectId",
+                    "/session/scope/projectId",
+                    "/originalProjectId",
+                ] {
                     if let Some(Value::String(id)) = payload.pointer_mut(key) {
                         view.public_id(id);
                     }
