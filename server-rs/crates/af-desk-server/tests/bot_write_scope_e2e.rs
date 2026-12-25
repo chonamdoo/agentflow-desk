@@ -913,7 +913,10 @@ async fn session_at_bot_turn_with_a_deleted_session_cwd_fails_without_spawning_u
         first_joined.contains("You are bot-session-gone-codex"),
         "the codex bot must have run: {first_joined}"
     );
-    assert!(!first_joined.contains(CODEX_WRITE_SANDBOX), "{first_joined}");
+    assert!(
+        !first_joined.contains(CODEX_WRITE_SANDBOX),
+        "{first_joined}"
+    );
 
     fs::remove_dir_all(&gone).expect("delete session cwd");
     fx.reset_calls();
