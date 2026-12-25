@@ -467,6 +467,137 @@ async fn restoring_one_renamed_file_brings_back_the_old_name() {
     assert_eq!(diff["files"][0]["change"], "rename", "{diff}");
 }
 
+#[tokio::test]
+async fn korean_renamed_file_diff_and_restore_work_across_same_and_different_folders() {
+    let harness = DerivedHarness::start("korean-rename").await;
+    harness.install_provider(SupportedProvider::Codex);
+    let repo = &harness.repo_dir;
+    init_git_repo(repo);
+    fs::create_dir_all(repo.join("문서")).expect("create doc dir");
+    fs::create_dir_all(repo.join("원본폴더")).expect("create src dir");
+    fs::write(repo.join("문서/옛.md"), "같은 폴더 원문\n").expect("write same-folder file");
+    fs::write(repo.join("원본폴더/자료.md"), "다른 폴더 원문\n").expect("write diff-folder file");
+    run_git_sync(repo, &["add", "-A"]);
+    run_git_sync(repo, &["commit", "-m", "add korean rename targets"]);
+    let (st, proj) = harness
+        .call(
+            Method::POST,
+            "/api/projects",
+            Some(json!({ "name": "demo", "path": repo })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{proj}");
+    let (st, created) = harness
+        .call(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "projectId": proj["project"]["id"],
+                "role": "agent",
+                "provider": "codex",
+                "purpose": "Rename Korean files",
+                "cwd": repo,
+                "input": { "text": "Step 1" },
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{created}");
+    let sid = created["sessionId"]
+        .as_str()
+        .expect("session id")
+        .to_string();
+    wait_for_session_idle(&harness, &sid).await;
+    wait_for_checkpoint_count(&harness, &sid, 2).await;
+
+    fs::create_dir_all(repo.join("이동폴더")).expect("create dest dir");
+    run_git_sync(repo, &["mv", "문서/옛.md", "문서/새.md"]);
+    fs::write(repo.join("문서/새.md"), "같은 폴더 원문\n새 줄\n").expect("edit same-folder file");
+    run_git_sync(repo, &["mv", "원본폴더/자료.md", "이동폴더/자료.md"]);
+    fs::write(repo.join("이동폴더/자료.md"), "다른 폴더 원문\n이동 줄\n")
+        .expect("edit diff-folder file");
+
+    run_git_sync(repo, &["config", "core.quotepath", "true"]);
+    let (st, quoted) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{sid}/diff"),
+            Some(json!({ "kind": "uncommitted" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{quoted}");
+    let files = quoted["files"].as_array().expect("diff files");
+    let same = files
+        .iter()
+        .find(|f| f["path"] == "문서/새.md")
+        .unwrap_or_else(|| panic!("missing same-folder rename entry: {quoted}"));
+    assert_eq!(same["change"], "rename", "{same}");
+    assert_eq!(same["previousPath"], "문서/옛.md", "{same}");
+    let same_patch = same["patch"].as_str().unwrap_or_default();
+    assert!(
+        same_patch.contains("rename from 문서/옛.md"),
+        "{same_patch}"
+    );
+    assert!(same_patch.contains("+새 줄"), "{same_patch}");
+
+    let moved = files
+        .iter()
+        .find(|f| f["path"] == "이동폴더/자료.md")
+        .unwrap_or_else(|| panic!("missing diff-folder rename entry: {quoted}"));
+    assert_eq!(moved["change"], "rename", "{moved}");
+    assert_eq!(moved["previousPath"], "원본폴더/자료.md", "{moved}");
+    let moved_patch = moved["patch"].as_str().unwrap_or_default();
+    assert!(
+        moved_patch.contains("rename from 원본폴더/자료.md"),
+        "{moved_patch}"
+    );
+    assert!(moved_patch.contains("+이동 줄"), "{moved_patch}");
+
+    run_git_sync(repo, &["config", "core.quotepath", "false"]);
+    let (st, unquoted) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{sid}/diff"),
+            Some(json!({ "kind": "uncommitted" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{unquoted}");
+    assert_eq!(quoted["files"], unquoted["files"], "{quoted} vs {unquoted}");
+    assert_eq!(quoted["diff"], unquoted["diff"], "{quoted} vs {unquoted}");
+
+    let (st, restored_same) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{sid}/restore"),
+            Some(json!({ "index": 0, "paths": ["문서/새.md"] })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{restored_same}");
+    assert_eq!(
+        fs::read_to_string(repo.join("문서/옛.md")).ok().as_deref(),
+        Some("같은 폴더 원문\n"),
+        "{restored_same}"
+    );
+    assert!(!repo.join("문서/새.md").exists(), "{restored_same}");
+    assert!(repo.join("이동폴더/자료.md").exists(), "{restored_same}");
+
+    let (st, restored_moved) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{sid}/restore"),
+            Some(json!({ "index": 0, "paths": ["이동폴더/자료.md"] })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{restored_moved}");
+    assert_eq!(
+        fs::read_to_string(repo.join("원본폴더/자료.md"))
+            .ok()
+            .as_deref(),
+        Some("다른 폴더 원문\n"),
+        "{restored_moved}"
+    );
+    assert!(!repo.join("이동폴더/자료.md").exists(), "{restored_moved}");
+}
+
 type Files<'a> = &'a [(&'a str, Option<&'a str>)];
 
 #[tokio::test]
