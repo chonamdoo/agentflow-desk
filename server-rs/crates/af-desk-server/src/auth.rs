@@ -1039,7 +1039,7 @@ pub fn is_ssh_attach_denied_path(method: &Method, path: &str) -> bool {
         || matches_path_prefix(path, "/api/network/devices")
 }
 
-fn is_cds_denied_path(method: &Method, path: &str, scope: &str) -> bool {
+pub fn is_cds_denied_path(method: &Method, path: &str, scope: &str) -> bool {
     let is_read = *method == Method::GET || *method == Method::HEAD;
     if scope == "qa:node" {
         let allowed =
@@ -1063,6 +1063,7 @@ fn is_cds_denied_path(method: &Method, path: &str, scope: &str) -> bool {
         || matches_path_prefix(path, "/api/bots/backups")
         || matches_path_prefix(path, "/api/studios/backup")
         || matches_path_prefix(path, "/api/lsp")
+        || matches_path_prefix(path, "/api/updates/deployment")
         || is_provider_update_path(path)
     {
         return true;
@@ -1080,6 +1081,7 @@ fn is_cds_denied_path(method: &Method, path: &str, scope: &str) -> bool {
         return true;
     }
     if !is_read
+        && !crate::phone_send::phone_may_send(method, path, scope)
         && (matches_path_prefix(path, "/api/connectors")
             || matches_path_prefix(path, "/api/channels/connectors")
             || matches_path_prefix(path, "/api/channels/tickets")
@@ -1282,6 +1284,13 @@ pub(crate) fn trim_http_header_bytes(bytes: &[u8]) -> &[u8] {
         .rposition(|b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
         .map_or(start, |idx| idx + 1);
     &bytes[start..end]
+}
+
+pub(crate) fn presented_bearer(parts: &Parts) -> Option<String> {
+    match extract_bearer_header(parts, false) {
+        BearerHeader::Present(bearer) => bearer,
+        BearerHeader::Absent => None,
+    }
 }
 
 fn extract_bearer_header(parts: &Parts, is_ws_upgrade: bool) -> BearerHeader {
@@ -1780,6 +1789,17 @@ mod cds_denied_path_tests {
     }
 
     #[test]
+    fn deleting_a_conversation_is_closed_to_read_only_phones() {
+        let path = "/api/sessions/s-1";
+        assert!(is_cds_denied_path(&Method::DELETE, path, "mobile:readonly"));
+        assert!(!is_cds_denied_path(
+            &Method::DELETE,
+            path,
+            "mobile:standard"
+        ));
+    }
+
+    #[test]
     fn provider_cli_update_is_denied_for_mobile_and_allowed_for_ssh_attach() {
         for provider in ["claude", "codex", "agy"] {
             let path = format!("/api/providers/{provider}/update");
@@ -2076,7 +2096,6 @@ mod cds_denied_path_tests {
                 (Method::POST, "/api/connectors/gmail-1/oauth/start"),
                 (Method::POST, "/api/connectors/gmail-1/oauth/complete"),
                 (Method::POST, "/api/connectors/slack-1/send-request"),
-                (Method::POST, "/api/connectors/slack-1/send-execute"),
                 (Method::PUT, "/api/connectors/bots/bot-1/bindings/slack-1"),
                 (
                     Method::DELETE,
@@ -2098,7 +2117,20 @@ mod cds_denied_path_tests {
                 );
             }
         }
+        assert!(is_cds_denied_path(
+            &Method::POST,
+            "/api/connectors/slack-1/send-execute",
+            "mobile:readonly"
+        ));
+        for method in [Method::PUT, Method::DELETE, Method::PATCH] {
+            assert!(is_cds_denied_path(
+                &method,
+                "/api/connectors/slack-1/send-execute",
+                "mobile:standard"
+            ));
+        }
         for (method, path) in [
+            (Method::POST, "/api/connectors/slack-1/send-execute"),
             (Method::GET, "/api/channels/tickets"),
             (Method::GET, "/api/channels/ingress"),
             (Method::GET, "/api/channels/status"),
@@ -2179,6 +2211,26 @@ mod cds_denied_path_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn server_deployment_is_denied_to_mobile_and_qa_node_but_other_update_reads_stay() {
+        for method in [Method::GET, Method::HEAD] {
+            for scope in ["mobile:standard", "mobile:readonly", "qa:node"] {
+                assert!(is_cds_denied_path(
+                    &method,
+                    "/api/updates/deployment",
+                    scope
+                ));
+            }
+            for scope in ["mobile:standard", "mobile:readonly"] {
+                assert!(!is_cds_denied_path(&method, "/api/updates", scope));
+            }
+        }
+        assert!(!is_ssh_attach_denied_path(
+            &Method::GET,
+            "/api/updates/deployment"
+        ));
     }
 
     #[test]

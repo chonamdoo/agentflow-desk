@@ -248,8 +248,23 @@ printf '%s\n' '{"type":"item.completed","item":{"id":"answer","type":"agent_mess
     assert_eq!(st, StatusCode::CREATED);
     let sid = created["sessionId"].as_str().unwrap();
     let snap = wait_for_session_idle(server.port, sid, 1).await;
-    let record = &snap["items"][1];
-    assert_eq!(record["item"]["kind"], "assistant_message");
+    let items = snap["items"].as_array().unwrap();
+    let kinds: Vec<_> = items
+        .iter()
+        .map(|record| record["item"]["kind"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            "user_message",
+            "tool_call",
+            "tool_call",
+            "tool_call",
+            "tool_call",
+            "assistant_message"
+        ]
+    );
+    let record = &items[5];
     assert_eq!(record["turnId"], snap["turns"][0]["id"]);
     assert_eq!(
         fs::read_to_string(provider.with_extension("actual")).unwrap(),
@@ -270,8 +285,9 @@ printf '%s\n' '{"type":"item.completed","item":{"id":"answer","type":"agent_mess
     .unwrap();
     assert_eq!(st, StatusCode::OK);
     let next = wait_for_session_idle(server.port, sid, 2).await;
-    assert_eq!(next["items"][3]["item"]["kind"], "assistant_message");
-    assert!(next["items"][3]["item"].get("fileEvidence").is_none());
+    assert_eq!(next["items"].as_array().unwrap().len(), 8);
+    assert_eq!(next["items"][7]["item"]["kind"], "assistant_message");
+    assert!(next["items"][7]["item"].get("fileEvidence").is_none());
     let (st, diff) = http_req(
         server.port,
         Method::POST,
@@ -407,7 +423,7 @@ async fn post_session_with_initial_text_creates_per_chat_pm_runs_fake_cli_and_re
     let calls_log = root.join("calls.log");
     let fake_cli = root.join("fake-claude");
     let script = format!(
-        "#!/bin/sh\n\
+        "#!/bin/sh\nafm=; case \" $* \" in *\" exec \"*\" - \") afm=exec ;; \" -p \"*) afm=p; if [ \"$#\" -gt 1 ]; then case \"$2\" in --*) ;; *) afm= ;; esac; fi; for afa in \"$@\"; do case \"$afa\" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n \"$afm\" ]; then afi=$(/bin/cat); if [ -z \"$afi\" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ \"$afm\" = p ]; then shift; set -- -p \"$afi\" \"$@\"; else afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$afi\"; fi; fi\n\
          printf '%s\\n' \"$(printf '%s ' \"$@\" | tr '\\n' ' ')\" >> \"{}\"\n\
          case \"$*\" in\n\
            *--resume*)\n\
@@ -910,9 +926,10 @@ fn cli_invocation_and_output_parsing_cover_claude_codex_and_agy() {
             "read-only",
             "-c",
             "approval_policy=\"never\"",
-            "fix bug"
+            "-"
         ]
     );
+    assert_eq!(codex_fresh.input.as_deref(), Some("fix bug"));
     let codex_resume = build_cli_invocation(
         "codex",
         "next step",
@@ -963,9 +980,10 @@ fn cli_invocation_and_output_parsing_cover_claude_codex_and_agy() {
             "sandbox_mode=\"read-only\"",
             "-c",
             "approval_policy=\"never\"",
-            "next step"
+            "-"
         ]
     );
+    assert_eq!(codex_resume.input.as_deref(), Some("next step"));
     let codex_jsonl = concat!(
         r#"{"type":"thread.started","thread_id":"th-777"}"#,
         "\n",
@@ -1038,6 +1056,7 @@ async fn agy_session_injects_resolved_agy_home_env_into_spawned_cli() {
     let fake_cli = root.join("fake-agy");
     let script = format!(
         r#"#!/bin/sh
+afm=; case " $* " in *" exec "*" - ") afm=exec ;; " -p "*) afm=p; if [ "$#" -gt 1 ]; then case "$2" in --*) ;; *) afm= ;; esac; fi; for afa in "$@"; do case "$afa" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n "$afm" ]; then afi=$(/bin/cat); if [ -z "$afi" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ "$afm" = p ]; then shift; set -- -p "$afi" "$@"; else afn=$#; for afa in "$@"; do shift; afn=$((afn - 1)); [ "$afn" -eq 0 ] || set -- "$@" "$afa"; done; set -- "$@" "$afi"; fi; fi
 set -eu
 printf '%s
 ' "$*" > "{args}"
@@ -1164,7 +1183,7 @@ async fn ws_receives_turn_lifecycle_events_and_resume_recovery_runs_last_user_pr
     let calls_log = root.join("calls.log");
     let fake_cli = root.join("fake-claude");
     let script = format!(
-        "#!/bin/sh\n\
+        "#!/bin/sh\nafm=; case \" $* \" in *\" exec \"*\" - \") afm=exec ;; \" -p \"*) afm=p; if [ \"$#\" -gt 1 ]; then case \"$2\" in --*) ;; *) afm= ;; esac; fi; for afa in \"$@\"; do case \"$afa\" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n \"$afm\" ]; then afi=$(/bin/cat); if [ -z \"$afi\" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ \"$afm\" = p ]; then shift; set -- -p \"$afi\" \"$@\"; else afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$afi\"; fi; fi\n\
          printf '%s\\n' \"$(printf '%s ' \"$@\" | tr '\\n' ' ')\" >> \"{}\"\n\
          echo '{{\"result\":\"복구 완료\",\"session_id\":\"rec-tok-1\"}}'\n",
         calls_log.display()
@@ -1315,7 +1334,7 @@ async fn empty_message_returns_400_without_interrupting_and_attachment_only_exec
     let calls_log = root.join("calls.log");
     let fake_cli = root.join("fake-claude");
     let script = format!(
-        "#!/bin/sh\n\
+        "#!/bin/sh\nafm=; case \" $* \" in *\" exec \"*\" - \") afm=exec ;; \" -p \"*) afm=p; if [ \"$#\" -gt 1 ]; then case \"$2\" in --*) ;; *) afm= ;; esac; fi; for afa in \"$@\"; do case \"$afa\" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n \"$afm\" ]; then afi=$(/bin/cat); if [ -z \"$afi\" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ \"$afm\" = p ]; then shift; set -- -p \"$afi\" \"$@\"; else afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$afi\"; fi; fi\n\
          echo \"$@\" >> \"{}\"\n\
          echo '{{\"result\":\"첨부 확인 완료\",\"session_id\":\"att-sess-1\"}}'\n",
         calls_log.display()
@@ -1691,7 +1710,7 @@ async fn patch_session_provider_and_account_switches_live_and_clears_resume_toke
     let calls_log = root.join("calls.log");
     let fake_cli = root.join("fake-cli");
     let script = format!(
-        "#!/bin/sh\n\
+        "#!/bin/sh\nafm=; case \" $* \" in *\" exec \"*\" - \") afm=exec ;; \" -p \"*) afm=p; if [ \"$#\" -gt 1 ]; then case \"$2\" in --*) ;; *) afm= ;; esac; fi; for afa in \"$@\"; do case \"$afa\" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n \"$afm\" ]; then afi=$(/bin/cat); if [ -z \"$afi\" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ \"$afm\" = p ]; then shift; set -- -p \"$afi\" \"$@\"; else afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$afi\"; fi; fi\n\
          printf '%s\\n' \"$(printf '%s ' \"$@\" | tr '\\n' ' ')\" >> \"{}\"\n\
          case \"$1\" in\n\
            exec)\n\
@@ -1930,7 +1949,7 @@ async fn snapshot_refresh_models_and_codex_session_model_effort_end_to_end() {
     let calls_log = root.join("calls.log");
     let fake_cli = root.join("fake-codex-logger");
     let script = format!(
-        "#!/bin/sh\n\
+        "#!/bin/sh\nafm=; case \" $* \" in *\" exec \"*\" - \") afm=exec ;; \" -p \"*) afm=p; if [ \"$#\" -gt 1 ]; then case \"$2\" in --*) ;; *) afm= ;; esac; fi; for afa in \"$@\"; do case \"$afa\" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n \"$afm\" ]; then afi=$(/bin/cat); if [ -z \"$afi\" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ \"$afm\" = p ]; then shift; set -- -p \"$afi\" \"$@\"; else afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$afi\"; fi; fi\n\
          echo \"profile=${{CODEX_HOME##*/}} apiKey=${{OPENAI_API_KEY:+present}} $@\" >> \"{}\"\n\
          echo '{{\"type\":\"thread.started\",\"thread_id\":\"codex-e2e-1\"}}'\n\
          echo '{{\"type\":\"item.completed\",\"item\":{{\"id\":\"m1\",\"type\":\"agent_message\",\"text\":\"Codex 모델 응답\"}}}}'\n",
@@ -2481,7 +2500,7 @@ async fn pm_and_orchestrator_codex_turns_inject_role_prompt_and_skip_git_check_w
     let counter_file = root.join("call-count.txt");
     let fake_cli = root.join("fake-codex-role");
     let script = format!(
-        "#!/bin/sh\n\
+        "#!/bin/sh\nafm=; case \" $* \" in *\" exec \"*\" - \") afm=exec ;; \" -p \"*) afm=p; if [ \"$#\" -gt 1 ]; then case \"$2\" in --*) ;; *) afm= ;; esac; fi; for afa in \"$@\"; do case \"$afa\" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n \"$afm\" ]; then afi=$(/bin/cat); if [ -z \"$afi\" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ \"$afm\" = p ]; then shift; set -- -p \"$afi\" \"$@\"; else afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$afi\"; fi; fi\n\
          count=0\n\
          if [ -f \"{counter}\" ]; then count=$(cat \"{counter}\"); fi\n\
          count=$((count + 1))\n\
@@ -2662,7 +2681,7 @@ async fn concurrent_omitted_when_busy_queues_without_interrupting_and_preserves_
     write_executable(
         &fake_cli,
         &format!(
-            "#!/bin/sh\n\
+            "#!/bin/sh\nafm=; case \" $* \" in *\" exec \"*\" - \") afm=exec ;; \" -p \"*) afm=p; if [ \"$#\" -gt 1 ]; then case \"$2\" in --*) ;; *) afm= ;; esac; fi; for afa in \"$@\"; do case \"$afa\" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n \"$afm\" ]; then afi=$(/bin/cat); if [ -z \"$afi\" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ \"$afm\" = p ]; then shift; set -- -p \"$afi\" \"$@\"; else afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$afi\"; fi; fi\n\
              set -eu\n\
              printf '%s\\n---\\n' \"$*\" >> \"{}\"\n\
              if [ ! -f \"{}\" ]; then\n\
@@ -2823,7 +2842,7 @@ async fn resume_recovery_executes_persisted_queued_turns_after_restart() {
     write_executable(
         &fake_cli,
         &format!(
-            "#!/bin/sh\n\
+            "#!/bin/sh\nafm=; case \" $* \" in *\" exec \"*\" - \") afm=exec ;; \" -p \"*) afm=p; if [ \"$#\" -gt 1 ]; then case \"$2\" in --*) ;; *) afm= ;; esac; fi; for afa in \"$@\"; do case \"$afa\" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n \"$afm\" ]; then afi=$(/bin/cat); if [ -z \"$afi\" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ \"$afm\" = p ]; then shift; set -- -p \"$afi\" \"$@\"; else afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$afi\"; fi; fi\n\
              set -eu\n\
              printf '%s\\n===\\n' \"$*\" >> \"{}\"\n\
              printf '%s\\n' '{{\"result\":\"복구 실행 완료\"}}'\n",
@@ -2944,7 +2963,7 @@ async fn db_first_queue_executes_recovered_and_newly_queued_turns_in_strict_orde
     write_executable(
         &fake_cli,
         &format!(
-            "#!/bin/sh\n\
+            "#!/bin/sh\nafm=; case \" $* \" in *\" exec \"*\" - \") afm=exec ;; \" -p \"*) afm=p; if [ \"$#\" -gt 1 ]; then case \"$2\" in --*) ;; *) afm= ;; esac; fi; for afa in \"$@\"; do case \"$afa\" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n \"$afm\" ]; then afi=$(/bin/cat); if [ -z \"$afi\" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ \"$afm\" = p ]; then shift; set -- -p \"$afi\" \"$@\"; else afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$afi\"; fi; fi\n\
              set -eu\n\
              printf '%s\\n===\\n' \"$*\" >> \"{}\"\n\
              if [ ! -f \"{}\" ]; then\n\

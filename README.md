@@ -74,7 +74,7 @@ Metal과 CoreText 기반 Rust GPUI 클라이언트에 단독 Rust 서버(`af-des
 
 ## 핵심 설계 원칙
 
-- **단독 Rust 서버와 네이티브 GPUI**: 데스크톱 UI(`desk-gpui`)와 로컬 서버(`af-desk-server`)를 Rust로 통합했습니다. 로컬 작업 기록과 설정은 `~/.agentflow-desk`에 저장되며, 저장소 안에 추적되는 Python 파일은 0건입니다.
+- **단독 Rust 서버와 네이티브 GPUI**: 데스크톱 UI(`desk-gpui`)와 로컬 서버(`af-desk-server`)를 Rust로 통합했습니다. 로컬 작업 기록과 설정은 `~/.agentflow-desk`에 저장되며, 앱에 들어가거나 제품이 실행 중에 부르는 Python은 두지 않습니다. 예외는 VM 배포 스크립트(`deploy/vm/`)에 남은 인라인 `python3`이며, Rust로 옮길 예정입니다([ADR-0019 §2.2](./docs/adr/0019-platform-stack-rust-gpui-web-native-mobile-zero-python.md)). 개발·시험용 스크립트만 [ADR-0019](./docs/adr/0019-platform-stack-rust-gpui-web-native-mobile-zero-python.md)의 목록에 있습니다.
 - **실행과 승인의 분리**: 파일 변경, 스펙 확정, 메일·메신저 발송처럼 되돌리기 어려운 작업은 `확인` 화면에 승인 카드로 모입니다. QA 자동 테스트가 통과해도 사용자의 승인 없이는 병합이나 완료 처리로 넘어가지 않습니다.
 - **공통 `딥 드릴` 2단계 실행과 그룹 호출 상한**: 1:1 봇과 그룹 대화 입력창 모두에서 `딥 드릴` 토글을 켜고 끌 수 있습니다. Pass 1(`NoTools`)에서 질문을 정제한 뒤 Pass 2를 실행하며, 그룹 대화는 체인당 2-pass를 최대 1회로 제한해 호출 폭증과 이중 재작성을 막습니다.
 - **데스크톱과 네이티브 모바일 연동**: macOS에서 실행 중인 작업을 Android(Kotlin + Jetpack Compose)와 iOS(Swift + SwiftUI) 동반 앱에서 Tailscale HTTPS(`https://*.ts.net`)로 조회하고 승인합니다.
@@ -102,6 +102,8 @@ sh experiments/desk-gpui/scripts/bundle-macos-app.sh
 open experiments/desk-gpui/dist/AgentFlow.app
 ```
 
+웹 개발 서버(`pnpm -C app dev`)를 쓸 때는 따로 띄우는 `af-desk-server`에 `--allowed-origin http://localhost:5173`을 더해야 실시간 연결(`/ws`)이 됩니다. 두 서버의 install-token도 같아야 하므로 서버의 `--home`에 `app/apps/web/vite.config.ts`의 `devHome` 폴더를 지정합니다. 토큰 파일이 없으면 서버가 만들고, 토큰이 다르면 요청이 `401`로 거절되어 "Open AgentFlow from the terminal link" 화면이 뜹니다.
+
 주요 테스트와 린트 명령은 다음과 같습니다.
 
 ```sh
@@ -116,13 +118,13 @@ sh tools/lint-diff.sh --staged
 
 #### 개발 빌드와 선별 시험
 
-로컬 macOS에서 Python 3.9 이상을 사용합니다. 데스크톱 실행·번들 스크립트는 Cargo 빌드 단계에서 자동으로 잠금을 잡고 앱 실행 전에 놓습니다. 각 빌드는 최대 120초 동안 입장을 기다립니다. 직접 실행한 Cargo·Gradle·Swift·웹 명령과 기존 외부 스크립트에는 자동으로 적용되지 않습니다.
+로컬 macOS에서 Python 3.11 이상을 사용합니다(`tools/dev-check.py`가 `tomllib`를 씁니다). 데스크톱 실행·번들 스크립트는 Cargo 빌드 단계에서 자동으로 잠금을 잡고 앱 실행 전에 놓습니다. 각 빌드는 최대 120초 동안 입장을 기다립니다. 직접 실행한 Cargo·Gradle·Swift·웹 명령과 기존 외부 스크립트에는 자동으로 적용되지 않습니다.
 
 저장소 루트에서 아래 명령을 사용합니다. 서로 다른 터미널에서 독립적인 Rust와 웹 시험을 함께 실행할 때 양쪽에 `--parallel`을 붙입니다.
 
 ```sh
 python3 tools/dev-check.py --parallel server -p af-protocol --test a2ui_express_contract
-python3 tools/dev-check.py --parallel web test/bot-summary-format.test.ts
+python3 tools/dev-check.py --parallel web test/browser-viewport.test.ts
 python3 tools/dev-check.py android :core:designsystem:testDebugUnitTest
 python3 tools/dev-check.py ios
 python3 tools/dev-check.py server --workspace
@@ -177,6 +179,37 @@ python3 tools/dev-check.py changed main
 - 명령 앞에 `--wait 60`을 넣으면 최대 대기 시간을 60초로 지정합니다. 기본은 1,800초입니다. 대기가 만료되면 `waiting_for`를 기록하고 75로 종료합니다. 실행을 시작한 명령에는 시간 제한을 걸지 않습니다.
 - 표준 오류의 `af-dev-check` JSON에 대기·실행 시간(초), 종료 코드, 재사용 여부(`cached`), `wait4`가 보고한 CPU 시간(`cpu_s`, 사용자+시스템 초)과 최대 RSS(바이트)를 남깁니다. RSS는 별도 데몬을 포함한 전체 시스템 메모리 합계와 다릅니다. 실행기는 명령 인수나 환경값을 기록하지 않습니다. 잠금 시험은 `python3 tools/test-dev-check.py`로 실행합니다.
 
+서버 Rust 시험은 `cargo nextest`로 여러 시험 실행 파일을 동시에 돌릴 수 있습니다. `cargo install --locked cargo-nextest`로 설치하고 `jq`가 있어야 합니다. 시험 목록은 `tools/check-adr-ci.sh --print-ssot`에서만 읽으며, CI 게이트는 계속 `cargo test`를 씁니다. 실행기는 자동으로 잠금을 잡지 않으므로 다른 빌드·시험 없이 단독으로 실행하세요.
+
+```sh
+bash tools/server-tests.sh
+bash tools/server-tests.sh list
+bash tools/server-tests.sh verify
+```
+
+- 인수가 없으면(`run`) `server`(`af-desk-server`), `other`(나머지 패키지), `nested` 세 묶음을 겹쳐 실행합니다. 결과는 `server-rs/target/nextest/default/`의 `junit-<묶음>.xml`에 남습니다. 묶음마다 같은 이름의 nextest profile을 씁니다.
+  - 첫 빌드 전에 `target`, `target/plain`, `target/nested`의 `debug/deps`에서 파일 상태가 바뀐 지(ctime) 60분이 넘은 `*.rcgu.o`를 지우고 지운 개수를 출력합니다. 수정 시각이 옛것인 파일도 hard link로 새로 가져오면 ctime이 새로 바뀌어 남습니다. macOS는 새 실행 파일을 처음 실행할 때 그 폴더의 파일 목록을 읽어, 파일이 많으면 느립니다. 지우지 못하면 경고만 합니다. `list`와 `verify`는 지우지 않습니다.
+  - 처음에 `server` 시험 실행 파일과 기능 없는 `af-desk-server`를 함께 빌드합니다. 뒤의 것은 `target/plain`에 만듭니다.
+  - macOS의 `run`은 메모리 크기의 1/4(최대 6GB)인 메모리 디스크를 만들어 `/var/tmp/afm-<uid>/<pid>`에 붙이고(서버가 `TMPDIR` 아래에 여는 유닉스 소켓 경로가 macOS 한도 103바이트를 넘지 않게 짧은 자리를 쓰고, 윗폴더가 내 소유의 700 폴더가 아니면 보통 디스크를 씁니다), 그 폴더를 시험의 `TMPDIR`로 쓰며 DB 틀도 거기에 둡니다. 끝나면 뗍니다. 디스크 비우기(fsync)가 많은 저장소 시험이 함께 돌면 다른 시험이 몇 배 느려지거나 실패하기 때문입니다. 강제 종료로 남은 디스크는 다음 `run`이 뗍니다. 만들 크기가 5GB보다 작거나(메모리 20GB 미만이거나) 만들지 못하면 보통 디스크를 씁니다. `SERVER_TESTS_MEMORY_DISK_GB=0`이면 끄고, 다른 정수는 최대 크기(GB)입니다. 시험이 임시 폴더에 남긴 파일을 봐야 할 때는 끄세요.
+  - `PATH`의 git이 `/usr/bin/git`(macOS 대리 실행 파일)이면 `run`은 `xcrun -f git`이 알려 주는 git을 직접 씁니다. 그 git을 링크로 불렀을 때 `--exec-path`가 달라지거나 실패하면 원래 git을 씁니다.
+  - `server` 빌드가 끝나면 `other` 빌드를 시작합니다. 새 실행 파일은 시험 전에 한 번씩 미리 실행합니다(`server_warm`, `other_warm` 단계). 시험 실행 파일은 `cargo nextest list`로, `target/plain`과 `server` 빌드의 서버는 `--help`로 실행합니다. 기능 줄은 `cargo test -- --list`로 빌드하고 실행합니다.
+  - `server` 시험은 `server` 빌드와 `server_warm`이 끝나면 시작합니다. `other`, `nested` 시험은 `other` 빌드, `target/plain` 빌드, `server_warm`, `other_warm`이 모두 끝나면 시작합니다. 빌드가 실패한 묶음만 건너뜁니다.
+  - 미리 실행하는 까닭: macOS는 처음 실행하는 파일을 검사합니다. 새 시험 실행 파일 여러 개를 검사하는 동안에는 시험이 새로 만든 가짜 스크립트도 10초 넘게 기다릴 수 있고, 그러면 시험이 시간 초과로 실패합니다.
+  - 각 단계의 로그는 그 단계가 끝날 때 한 번에 출력합니다. 한 단계가 실패해도 나머지는 끝까지 실행하고 종료값은 0이 아닙니다. 중단하면 하위 프로세스를 모두 멈춥니다.
+- 시험 스레드 수는 `server`가 CPU 수의 2/3, `other`가 CPU 수의 1/3(둘 다 내림, 최소 1), `nested`가 1입니다. CPU 18개면 12, 6, 1입니다. CPU 수는 `getconf _NPROCESSORS_ONLN`으로 얻고, 얻지 못하면 4로 계산하고 까닭을 출력합니다. `SERVER_TEST_THREADS_SERVER`, `SERVER_TEST_THREADS_OTHER`, `SERVER_TEST_THREADS_NESTED`에 1 이상의 정수를 넣으면 그 값을 씁니다. 묶음이 동시에 돌므로 부하는 세 값의 합에 따라 커집니다. `run`은 시작할 때 쓰는 값을 출력합니다.
+- `nested`에는 이미 만든 시험 실행 파일 목록(`server.binaries.json`, `other.binaries.json`)을 `AFDESK_TEST_BINARIES`에 `:`로 이어 넘깁니다. `server` 빌드가 실패하면 `other.binaries.json`만 넘깁니다.
+- `run`은 첫 빌드 전에 작업 폴더의 git tree 해시를 계산해 `nested`에만 `AFDESK_TEST_BINARIES_TREE`로 넘깁니다. 무시 규칙에 걸리지 않는 새 파일은 `git add`하지 않아도 해시에 들어갑니다. index 복사본과 임시 객체 폴더를 써서 진짜 index와 작업 폴더는 바꾸지 않습니다. 계산에 실패하면 빌드 전에 실패합니다.
+- `nested` 시험이 부르는 `cargo`는 `target/nested`를 씁니다. 처음 한 번은 의존성까지 새로 빌드합니다. `target/plain`도 같습니다.
+- `run`은 시험 전에 `desk-skills`, `af-journey-runner`, `qa-node`를 만들어 임시 폴더에 복사하고 `AFDESK_DESK_SKILLS_BIN`, `AFDESK_JOURNEY_RUNNER_BIN`, `AFDESK_QA_NODE_BIN`으로 시험에 넘깁니다. 이미 값이 있으면 그 파일을 씁니다.
+- 시험 중에 `cargo`를 부르는 `settings_effect_gate`, `release_audit_gate`, `prebuilt_test_binaries`는 `nested`에서 실행하고, 결과는 `junit-nested.xml`에 남깁니다. 시험이 쓰는 실행 파일이 새로 필요하면 `tools/server-tests.sh`의 `TEST_BINS`에 추가하고 시험은 환경 변수로 받으세요.
+- `af-desk-server`에 `test-support` 말고 다른 기능을 켜는 시험 줄(다른 패키지는 `--features`가 있는 줄)은 다른 시험과 기능이 섞이지 않게 `nested` 뒤에서 `cargo test`로 한 줄씩 따로 돌립니다. 실행한 시험이 0건이면 실패하고, `list`와 `verify`에도 `[features: …]`로 나옵니다.
+- `af-desk-server`와 `af-desk-db`의 통합 시험 파일은 각 크레이트의 `tests/suite/all.rs`에 적은 대로 실행 파일 하나(`all`)에 합쳐 빌드합니다. 목록에 없는 파일은 따로 빌드합니다. 새 시험 파일은 목록에도 넣으세요. `cargo test --test <파일>`은 그대로 씁니다.
+- 자기 실행 파일을 `--exact`로 다시 부르는 시험은 목록에 넣지 않습니다. 합치면 시험 이름 앞에 파일 이름이 붙어 0건을 실행하고 통과합니다. 목록에 있으면 실행기가 멈춥니다. 하위 파일이 `crate::`로 그 시험 파일의 항목을 부르는 시험도 넣지 않습니다. 합치면 컴파일되지 않습니다. `cargo test`는 `all`을 직접 고르지 않습니다. 하지만 `settings-effect-gate`와 `release-audit-gate`는 `suite/all.rs`가 있으면 환경 변수와 상관없이 `--test all`을 빌드합니다. CI의 게이트 단계도 그렇습니다. 그래서 합친 파일 하나에 컴파일 오류가 있으면, 합친 파일을 대상으로 하는 두 게이트의 설정 시험이 함께 실패합니다.
+- `list`는 고른 시험을 `패키지 실행파일 시험이름` 형식으로 출력합니다. 합친 시험은 실행파일 자리에 원래 파일 이름을 씁니다.
+- `verify`는 `cargo test -- --list`와 nextest가 고른 시험 집합이 다르거나, 한 시험을 두 묶음이 고르면 실패합니다. 문서 시험(doctest)은 nextest가 실행하지 않으므로 생기면 여기서 차이로 잡힙니다.
+- `verify`는 `tools/server-tests.sh`의 `NEXTEST_EXTRA_TESTS`에 전체 이름을 적은 시험만 nextest에 더 있어도 통과시키고 출력합니다. `af-desk-tools`가 `ts-gen` 기능을 켜고 nextest는 나머지 패키지를 함께 빌드해 기능이 합쳐지므로, `cargo test -p af-protocol`에는 없는 `ts-gen` 시험 1건이 더 실행됩니다. 목록의 시험이 더는 추가 시험이 아니면 실패합니다.
+- 실행기를 고치면 `bash tools/test-server-tests.sh`로 확인합니다. 가짜 `cargo`를 써서 빌드하지 않습니다.
+
 <a id="reclaim-merged"></a>
 
 #### 병합 뒤 산출물 보존과 작업 공간 회수
@@ -218,6 +251,40 @@ python3 tools/reclaim-merged.py --pr 1716 --apply
 - 옮긴 항목은 `~/.Trash/af-reclaim-<시각>/`에 있습니다. 옮긴 작업 트리만 `git worktree remove --force`로 등록을 지웁니다. 로컬 브랜치와 공용 캐시는 지우지 않습니다. 휴지통을 비우기 전에는 여유 공간이 늘지 않습니다.
 - 시험은 `python3 tools/test-reclaim-merged.py`로 실행합니다.
 
+
+<a id="local-dictation"></a>
+
+### 이 컴퓨터에서 음성을 글로 바꾸기
+
+음성 입력의 `로컬 (Whisper)` 엔진은 `whisper-cli`를 직접 설치하고 위치와 SHA-256을 알려 줘야 켜집니다. AgentFlow는 `whisper-cli`를 내려받거나 설치하지 않습니다. 준비하지 않아도 브라우저 엔진과 클라우드 엔진은 쓸 수 있습니다.
+
+1. `whisper-cli`를 준비합니다. Homebrew에서는 `brew install whisper-cpp`로 설치합니다. 직접 빌드하려면 다음 명령을 씁니다.
+
+   ```sh
+   git clone --depth 1 --branch v1.7.4 https://github.com/ggml-org/whisper.cpp
+   cmake -S whisper.cpp -B whisper.cpp/build -DBUILD_SHARED_LIBS=OFF
+   cmake --build whisper.cpp/build --target whisper-cli
+   ```
+
+2. 두 환경 변수를 함께 정합니다. 직접 빌드했다면 `BIN`에 `$PWD/whisper.cpp/build/bin/whisper-cli`를 넣습니다.
+
+   ```sh
+   export AFDESK_WHISPER_CLI_BIN="$(command -v whisper-cli)"
+   export AFDESK_WHISPER_CLI_SHA256="$(shasum -a 256 "$AFDESK_WHISPER_CLI_BIN" | cut -d ' ' -f 1)"
+   ```
+
+3. 실행 중인 AgentFlow를 완전히 끄고 **같은 터미널에서** 다시 켭니다. 응용 프로그램 폴더에서 열면 이 값이 전달되지 않습니다.
+
+   ```sh
+   /Applications/AgentFlow.app/Contents/MacOS/desk-gpui
+   ```
+
+4. 설정의 `알림 · 음성`에서 음성 입력 엔진을 `로컬 (Whisper)`로 바꿉니다. 모델을 고르고 `Download`를 누릅니다. 모델은 Hugging Face에서 한 번만 받으며 크기는 32~190MB입니다. 받은 뒤 `Test`로 확인합니다.
+
+켜지지 않으면 다음을 확인합니다.
+
+- 두 값 중 하나만 있으면 켜지지 않습니다. SHA-256은 16진수 64자여야 합니다.
+- `whisper-cli`를 업데이트하면 SHA-256이 달라집니다. 2번부터 다시 합니다.
 
 ## 주요 기능 (v0.7.14)
 

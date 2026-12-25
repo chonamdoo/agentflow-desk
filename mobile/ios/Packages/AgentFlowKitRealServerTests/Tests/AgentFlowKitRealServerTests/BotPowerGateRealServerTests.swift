@@ -202,7 +202,7 @@ final class RealAfDeskServerHandle {
         env["XDG_STATE_HOME"] = rootDir.appendingPathComponent("xdg-state").path
         env["XDG_CACHE_HOME"] = rootDir.appendingPathComponent("xdg-cache").path
         env.removeValue(forKey: "AF_BIN")
-        env.merge(extraEnvironment) { _, extra in extra }
+        env.merge(extraEnvironment) { _, added in added }
         do {
             try prepare?(rootDir, homeDir)
         } catch {

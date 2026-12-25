@@ -772,14 +772,17 @@ pub(crate) async fn handle_register_bot_mcp_connector(
     let vault = resolve_vault(ctx);
     let vault_key = format!("mcp.{canonical_bot_id}.{connector_id}");
     let vault_ref = format!("vault:{vault_key}");
-    if let Err(err) = vault.set_secret(&vault_key, &serialized_cfg, persistence_mode) {
-        let msg = scrub_connector_error_text(&err.to_string(), &headers);
-        return ctx.err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "vault_write_failed",
-            &msg,
-        );
-    }
+    let undo = match vault.set_secret_with_undo(&vault_key, &serialized_cfg, persistence_mode) {
+        Ok((_, undo)) => undo,
+        Err(err) => {
+            let msg = scrub_connector_error_text(&err.to_string(), &headers);
+            return ctx.err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "vault_write_failed",
+                &msg,
+            );
+        }
+    };
 
     let bid_write = canonical_bot_id.clone();
     let cid_write = connector_id.clone();
@@ -796,7 +799,7 @@ pub(crate) async fn handle_register_bot_mcp_connector(
     })
     .await
     {
-        let _ = vault.delete_secret(&vault_key);
+        vault.undo_write(undo);
         return db_error_response(err, b1);
     }
 
@@ -871,13 +874,14 @@ mod tests {
     use hyper_util::rt::TokioIo;
     use serde_json::{Value, json};
     use tokio::net::TcpStream;
+    use tokio::sync::oneshot;
 
     use crate::config::{Config, HostMode};
     use crate::host_adopt::{
         HostAdoptErrorCode, OfflineBackupRestoreOptions, restore_backup_offline,
     };
     use crate::host_cli::{CliDeps, execute as execute_host_cli};
-    use crate::server::{RunningServer, spawn_server_with_isolated_discovery};
+    use crate::server::spawn_server_with_isolated_discovery;
 
     const TOKEN: &str = "bots-817-memory-tombstone-e2e-token-0123456789abcdef";
     static SEQ: AtomicU64 = AtomicU64::new(1);
@@ -901,9 +905,11 @@ mod tests {
     }
 
     struct Harness {
-        server: RunningServer,
+        port: u16,
         data_dir: PathBuf,
         root: PathBuf,
+        stop: oneshot::Sender<()>,
+        stopped: oneshot::Receiver<()>,
     }
 
     impl Harness {
@@ -935,29 +941,52 @@ mod tests {
                 host_mode: HostMode::Normal,
                 resume_cmd: None,
             };
-            let server =
-                spawn_server_with_isolated_discovery(config, discovery_home, discovery_bin, true)
+            let (ready, started) = oneshot::channel();
+            let (stop, stop_requested) = oneshot::channel();
+            let (exited, stopped) = oneshot::channel();
+            std::thread::spawn(move || {
+                let process = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("server runtime");
+                process.block_on(async move {
+                    let server = spawn_server_with_isolated_discovery(
+                        config,
+                        discovery_home,
+                        discovery_bin,
+                        true,
+                    )
                     .await
                     .expect("spawn test server");
-            server.set_test_disk_free_bytes(Some(4u64 * 1024 * 1024 * 1024));
+                    server.set_test_disk_free_bytes(Some(4u64 * 1024 * 1024 * 1024));
+                    let _ = ready.send(server.local_addr.port());
+                    let _ = stop_requested.await;
+                    server.shutdown().await;
+                });
+                drop(process);
+                let _ = exited.send(());
+            });
             Self {
-                server,
+                port: started.await.expect("server started"),
                 data_dir,
                 root,
+                stop,
+                stopped,
             }
         }
 
         fn port(&self) -> u16 {
-            self.server.local_addr.port()
+            self.port
         }
 
         async fn shutdown(self) {
-            self.server.shutdown().await;
+            let _ = self.stop.send(());
+            self.stopped.await.expect("server exited");
         }
 
         async fn shutdown_and_cleanup(self) {
             let root = self.root.clone();
-            self.server.shutdown().await;
+            self.shutdown().await;
             let _ = fs::remove_dir_all(root);
         }
     }
@@ -1008,6 +1037,190 @@ mod tests {
         body: Option<Value>,
     ) -> (StatusCode, Value) {
         req_json_with_token(port, method, path, Some(TOKEN), body).await
+    }
+
+    fn deleted_history_state(data_dir: &std::path::Path) -> (String, bool, i64) {
+        let conn = af_desk_db::rusqlite::Connection::open(data_dir.join("agentflow.db"))
+            .expect("open restored db");
+        conn.query_row(
+            "SELECT
+                 (SELECT state FROM p4_rooms WHERE room_id = 'room-2977'),
+                 (SELECT archived_at IS NOT NULL FROM bot_conversations
+                  WHERE conversation_id = 'conv-2977'),
+                 (SELECT COUNT(*) FROM blob_pin
+                  WHERE kind = 'chat_message' AND owner_id IN ('room-2977', 'conv-2977'))",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .expect("read deleted history state")
+    }
+
+    fn purge_and_expect_history_gone(data_dir: &std::path::Path) {
+        let db = af_desk_db::DeskDb::open(&data_dir.join("agentflow.db"), Some(&migrations_dir()))
+            .expect("open restored db");
+        for _ in 0..4 {
+            db.run_history_purge_batch(50).expect("purge batch");
+        }
+        db.with_conn(|conn| {
+            let left: i64 = conn.query_row(
+                "SELECT (SELECT COUNT(*) FROM p4_room_messages WHERE room_id = 'room-2977')
+                      + (SELECT COUNT(*) FROM bot_chat_messages
+                         WHERE conversation_id = 'conv-2977')",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(left, 0);
+            Ok(())
+        })
+        .expect("purged rows stay purged");
+        db.close().expect("close restored db");
+    }
+
+    #[tokio::test]
+    async fn restored_backup_keeps_deleted_rooms_and_bot_conversations_deleted() {
+        let root = temp_root("restore-keeps-deletions");
+        let h = Harness::start_at(root.clone()).await;
+        let data_dir = h.data_dir.clone();
+        let lock_home = root.join("home");
+
+        let (st, bind) = req_json(
+            h.port(),
+            "PUT",
+            "/api/bots/provider-bindings/bind-2977",
+            Some(json!({
+                "harness": "codex",
+                "model": "gpt-5",
+                "authMode": "host_cli_login"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{bind}");
+        let (st, bot) = req_json(
+            h.port(),
+            "POST",
+            "/api/bots",
+            Some(json!({
+                "displayName": "Purge Bot",
+                "slug": "purge-bot",
+                "role": "Assistant",
+                "bindingId": "bind-2977"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{bot}");
+        let bot_id = bot["bot"]["botId"].as_str().expect("botId").to_string();
+        let (st, room) = req_json(
+            h.port(),
+            "POST",
+            "/api/bots/rooms",
+            Some(json!({
+                "roomId": "room-2977",
+                "name": "Purge Room",
+                "mode": "coordinator",
+                "members": [bot_id],
+                "autoRun": false
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{room}");
+
+        let seed = af_desk_db::rusqlite::Connection::open(data_dir.join("agentflow.db"))
+            .expect("open live db");
+        seed.execute_batch(&format!(
+            "PRAGMA busy_timeout = 5000;
+             INSERT INTO bot_conversations (conversation_id, bot_id, created_at, updated_at)
+             VALUES ('conv-2977', '{bot_id}', 1, 1);
+             INSERT INTO bot_chat_messages
+                 (message_id, conversation_id, bot_id, seq, role, content, created_at)
+             VALUES ('msg-bot-2977', 'conv-2977', '{bot_id}', 1, 'user', 'BOT-2977', 1);
+             INSERT INTO p4_room_messages
+                 (msg_id, room_id, origin_class, author_ref, taint, body_ref, body_text,
+                  body_sha256, created_at, seq_order)
+             VALUES ('msg-room-2977', 'room-2977', 'owner', 'owner', 0, 'ref-2977', 'ROOM-2977',
+                     'sha-2977', 1, 1);
+             INSERT INTO temp_blob (id, relpath, kind, expires_ms, created_at)
+             VALUES ('blob-room-2977', 'chat-attachments/room-2977.txt', 'chat_attachment',
+                     9999999999999, 1),
+                    ('blob-bot-2977', 'chat-attachments/bot-2977.txt', 'chat_attachment',
+                     9999999999999, 1);
+             INSERT INTO blob_pin (blob_id, kind, owner_id, created_at)
+             VALUES ('blob-room-2977', 'chat_message', 'room-2977', 1),
+                    ('blob-bot-2977', 'chat_message', 'conv-2977', 1);"
+        ))
+        .expect("seed history and attachment pins");
+        drop(seed);
+
+        let (st, before) = req_json(h.port(), "POST", "/api/bots/backups", Some(json!({}))).await;
+        assert_eq!(st, StatusCode::CREATED, "{before}");
+        let (st, deleted_room) =
+            req_json(h.port(), "DELETE", "/api/bots/rooms/room-2977", None).await;
+        assert_eq!(st, StatusCode::OK, "{deleted_room}");
+        let (st, deleted_conv) = req_json(
+            h.port(),
+            "DELETE",
+            &format!("/api/bots/{bot_id}/conversations/conv-2977"),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{deleted_conv}");
+        let (st, after) = req_json(h.port(), "POST", "/api/bots/backups", Some(json!({}))).await;
+        assert_eq!(st, StatusCode::CREATED, "{after}");
+        h.shutdown().await;
+
+        let restore = |backup: &Value| {
+            let name = backup["fileName"].as_str().expect("fileName");
+            let mut opts = OfflineBackupRestoreOptions::new(
+                data_dir.clone(),
+                data_dir.join("backups").join(name),
+            );
+            opts.lock_home = Some(lock_home.clone());
+            opts.migrations_dir = Some(migrations_dir());
+            restore_backup_offline(opts).expect("offline restore");
+        };
+
+        restore(&before);
+        assert_eq!(
+            deleted_history_state(&data_dir),
+            ("ARCHIVED".to_string(), true, 0)
+        );
+
+        let h = Harness::start_at(root.clone()).await;
+        let (st, rooms) = req_json(h.port(), "GET", "/api/bots/rooms", None).await;
+        assert_eq!(st, StatusCode::OK, "{rooms}");
+        assert!(
+            rooms["rooms"]
+                .as_array()
+                .expect("rooms array")
+                .iter()
+                .all(|r| r["roomId"] != "room-2977"),
+            "{rooms}"
+        );
+        let (st, gone_room) = req_json(h.port(), "GET", "/api/bots/rooms/room-2977", None).await;
+        assert_eq!(st, StatusCode::NOT_FOUND, "{gone_room}");
+        let (st, messages) = req_json(
+            h.port(),
+            "GET",
+            &format!("/api/bots/{bot_id}/messages?conversationId=conv-2977"),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{messages}");
+        assert_eq!(messages["messages"], json!([]), "{messages}");
+        h.shutdown().await;
+
+        purge_and_expect_history_gone(&data_dir);
+        restore(&before);
+        purge_and_expect_history_gone(&data_dir);
+
+        for name in ["agentflow.db", "agentflow.db-wal", "agentflow.db-shm"] {
+            let _ = fs::remove_file(data_dir.join(name));
+        }
+        restore(&after);
+        assert_eq!(
+            deleted_history_state(&data_dir),
+            ("ARCHIVED".to_string(), true, 0)
+        );
+        let _ = fs::remove_dir_all(root);
     }
 
     #[tokio::test]

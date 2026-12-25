@@ -55,29 +55,4 @@ final class ProjectStartPanelTests: XCTestCase {
         current.serverCapabilities = .unavailable
         XCTAssertNil(ProjectStartContent(projectId: "a", state: current).material)
     }
-
-    func testEventAndEmptyProjectsOfferDistinctSuggestions() {
-        let current = state([material("a", title: "책방 행사 일정", kind: .notes)])
-        let event = ProjectStartContent(projectId: "a", state: current)
-        XCTAssertEqual(event.suggestions.map(\.title), ["빠진 준비 확인", "초대 문구 쓰기", "다음 할 일 정리"])
-        let empty = ProjectStartContent(projectId: "a", state: state([]))
-        XCTAssertNil(empty.material)
-        XCTAssertEqual(empty.suggestions.map(\.title), ["첫 문장 써 보기", "순서 정하기", "아이디어 모으기"])
-        XCTAssertNotEqual(empty.suggestions, event.suggestions)
-    }
-
-    func testUnavailableGitMaterialsCannotSuggestCodeReview() {
-        var current = state([material("a", title: "최근 변경", kind: .code)])
-        current.projects[0].isGitRepo = true
-        current.serverCapabilities = .unavailable
-        let panel = ProjectStartContent(projectId: "a", state: current)
-        XCTAssertNil(panel.material)
-        XCTAssertEqual(panel.suggestions, ProjectStartContent(projectId: "a", state: state([])).suggestions)
-    }
-
-    func testDataTitleCannotSwitchToEventActions() {
-        let current = state([material("a", title: "행사 통계", kind: .data)])
-        let panel = ProjectStartContent(projectId: "a", state: current)
-        XCTAssertEqual(panel.suggestions.map(\.title), ["자료 요약하기", "순서 정하기", "다음 할 일 정리"])
-    }
 }

@@ -1,13 +1,19 @@
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { type BrowserContext, expect, type Page, type Route, test } from "@playwright/test";
+import { type BrowserContext, expect, type Page, test } from "@playwright/test";
 import { discoveredModel, withClaudeDiscovery } from "./support/claude-discovery";
-import { startE2eServer } from "./support/server";
+import type { ProxyHttpHook } from "./support/loopback-proxy";
+import {
+  LOST_CONNECTION,
+  type PageTraffic,
+  proxyPageTraffic,
+  startProxiedServer,
+} from "./support/proxied-server";
 
 const MESSAGES_A = "/api/bots/bot-a/messages";
 
 async function startWithBots(page: Page) {
-  const server = await startE2eServer({
+  const server = await startProxiedServer({
     env: (base, env) => {
       const script = join(base, "answer.mjs");
       writeFileSync(
@@ -91,48 +97,47 @@ const sendResponse = (page: Page, botId: string) =>
       new URL(res.url()).pathname === `/api/bots/${botId}/messages`,
   );
 
-async function holdSends(page: Page, answers: readonly ((route: Route) => Promise<unknown>)[]) {
+function holdSends(server: PageTraffic, answers: readonly ProxyHttpHook[]) {
   const holds = answers.map(() => ({
     seen: Promise.withResolvers<void>(),
     release: Promise.withResolvers<void>(),
   }));
   const clientMessageIds: string[] = [];
-  await page.route(`**${MESSAGES_A}`, async (route) => {
-    if (route.request().method() !== "POST") return route.continue();
+  const stopHolding = server.onPageRequest(MESSAGES_A, async (ctx) => {
+    if (ctx.method !== "POST") return undefined;
+    const { clientMessageId } = await ctx.readJson<{ clientMessageId: string }>();
     const index = clientMessageIds.length;
-    clientMessageIds.push(route.request().postDataJSON().clientMessageId);
+    clientMessageIds.push(clientMessageId);
     const answer = answers[index];
     const hold = holds[index];
-    if (!answer || !hold) return route.continue();
+    if (!answer || !hold) return undefined;
     hold.seen.resolve();
     await hold.release.promise;
-    await answer(route);
+    return answer(ctx);
   });
   return {
     clientMessageIds,
     seen: (index: number) => holds[index]?.seen.promise,
     release: (index: number) => holds[index]?.release.resolve(),
-    releaseAll: async () => {
+    releaseAll: () => {
+      stopHolding();
       for (const hold of holds) hold.release.resolve();
-      await page.unrouteAll({ behavior: "ignoreErrors" });
     },
   };
 }
 
-const refuse = (route: Route) =>
-  route.fulfill({
-    status: 500,
-    contentType: "application/json",
-    body: JSON.stringify({ error: { code: "send_refused", message: "refused by host" } }),
-  });
+const refuse: ProxyHttpHook = () => ({
+  status: 500,
+  json: { error: { code: "send_refused", message: "refused by host" } },
+});
 
 test("a refused send gives back text and attachment without a stop, and an accepted send clears them once", async ({
   page,
 }) => {
   test.setTimeout(90_000);
   const { server, sentTexts, expectReply } = await startWithBots(page);
-  const accept = (route: Route) => route.continue();
-  const sends = await holdSends(page, [refuse, accept, accept]);
+  const accept: ProxyHttpHook = () => undefined;
+  const sends = holdSends(server, [refuse, accept, accept]);
   const stops: string[] = [];
   page.on("request", (request) => {
     const { pathname } = new URL(request.url());
@@ -216,7 +221,7 @@ test("a refused send gives back text and attachment without a stop, and an accep
     await expect(input).toHaveValue("");
     expect(stops).not.toContain("/api/bots/bot-a");
   } finally {
-    await sends.releaseAll();
+    sends.releaseAll();
     await server.stop();
   }
 });
@@ -228,12 +233,12 @@ test("a send with no answer gives the text back at the time limit and its retry 
   const { server, sentTexts } = await startWithBots(page);
   const stored = Promise.withResolvers<void>();
   const never = Promise.withResolvers<void>();
-  const sends = await holdSends(page, [
-    async (route) => {
-      expect((await route.fetch()).status()).toBe(201);
+  const sends = holdSends(server, [
+    async (ctx) => {
+      expect((await ctx.forward()).status).toBe(201);
       stored.resolve();
       await never.promise;
-      await route.abort().catch(() => undefined);
+      return LOST_CONNECTION;
     },
   ]);
   try {
@@ -268,7 +273,7 @@ test("a send with no answer gives the text back at the time limit and its retry 
     expect(await sentTexts("bot-a")).toEqual(["MSG-TIMEOUT-DRAFT"]);
   } finally {
     never.resolve();
-    await sends.releaseAll();
+    sends.releaseAll();
     await server.stop();
   }
 });
@@ -278,12 +283,12 @@ test("a reload during a send leaves no lock and no second copy of the text", asy
   const { server, sentTexts, expectReply } = await startWithBots(page);
   const stored = Promise.withResolvers<void>();
   const never = Promise.withResolvers<void>();
-  const sends = await holdSends(page, [
-    async (route) => {
-      expect((await route.fetch()).status()).toBe(201);
+  const sends = holdSends(server, [
+    async (ctx) => {
+      expect((await ctx.forward()).status).toBe(201);
       stored.resolve();
       await never.promise;
-      await route.abort().catch(() => undefined);
+      return LOST_CONNECTION;
     },
   ]);
   try {
@@ -310,7 +315,7 @@ test("a reload during a send leaves no lock and no second copy of the text", asy
     expect(await sentTexts("bot-a")).toEqual(["MSG-RELOAD", "MSG-AFTER-RELOAD"]);
   } finally {
     never.resolve();
-    await sends.releaseAll();
+    sends.releaseAll();
     await server.stop();
   }
 });
@@ -322,6 +327,7 @@ test("a send refused after its device was signed out reaches no other user", asy
   test.setTimeout(90_000);
   const { server, call } = await startWithBots(page);
   const contexts: BrowserContext[] = [];
+  const devices = await proxyPageTraffic(`http://127.0.0.1:${new URL(server.directUrl).port}`);
   const pair = async (deviceName: string) => {
     const scope = "mobile:standard";
     const { code, environmentId } = await call("POST", "/network/mobile-pair", {
@@ -338,13 +344,14 @@ test("a send refused after its device was signed out reaches no other user", asy
     });
     contexts.push(context);
     const devicePage = await context.newPage();
-    await devicePage.goto(`http://${session.boundHost}/bots/bot-a`);
+    expect(session.boundHost).toBe(`127.0.0.1:${new URL(server.directUrl).port}`);
+    await devicePage.goto(`${devices.proxy.url}/bots/bot-a`);
     return { devicePage, sessionId: String(session.sessionId) };
   };
   try {
     const lost = await pair("Lost");
     const kept = await pair("Kept");
-    const sends = await holdSends(lost.devicePage, [refuse]);
+    const sends = holdSends(devices, [refuse]);
     const before = composer(lost.devicePage);
     await before.input.fill("MSG-PRIVATE");
     await before.submit.click();
@@ -370,9 +377,10 @@ test("a send refused after its device was signed out reaches no other user", asy
     const keptSend = sendResponse(kept.devicePage, "bot-a");
     await other.submit.click();
     expect((await keptSend).status()).toBe(201);
-    await sends.releaseAll();
+    sends.releaseAll();
   } finally {
     for (const context of contexts) await context.close();
+    await devices.proxy.close();
     await server.stop();
   }
 });

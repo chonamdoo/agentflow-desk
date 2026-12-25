@@ -6,6 +6,9 @@ use serde_json::{Map, Value, json};
 
 use crate::providers::StreamDialect;
 
+use super::stream_tool_calls::StreamToolCalls;
+use super::tool_calls::NormalizedToolCall;
+
 const MAX_ID_CHARS: usize = 200;
 const MAX_TODO_ID_CHARS: usize = 128;
 const MAX_TODO_TEXT_CHARS: usize = 280;
@@ -144,6 +147,7 @@ pub(crate) enum NormalizedProgressEvent {
         stats: Option<NormalizedSubagentStats>,
         claude_stop_task_id: Option<String>,
     },
+    ToolCall(Box<NormalizedToolCall>),
 }
 
 enum PendingClaudeTodoOp {
@@ -175,6 +179,7 @@ pub(crate) struct LiveProgressParser {
     next_claude_task_seq: u64,
     claude_subagents: HashMap<String, TrackedClaudeSubagent>,
     claude_subagent_aliases: HashMap<String, String>,
+    tool_calls: StreamToolCalls,
 }
 
 impl LiveProgressParser {
@@ -194,6 +199,7 @@ impl LiveProgressParser {
             next_claude_task_seq: 1,
             claude_subagents: HashMap::new(),
             claude_subagent_aliases: HashMap::new(),
+            tool_calls: StreamToolCalls::default(),
         };
         parser.bump_task_seq_past_existing();
         parser
@@ -373,7 +379,7 @@ impl LiveProgressParser {
                     claude_stop_task_id: None,
                 });
             }
-            Some(_) | None => {}
+            Some(_) | None => out.extend(self.tool_calls.codex_item(event_type, &item_val)),
         }
     }
 
@@ -633,7 +639,16 @@ impl LiveProgressParser {
                         },
                     );
                 }
-                _ => {}
+                _ => {
+                    let parent_child_id =
+                        self.resolve_claude_subagent_key(parent_tool_use_id.as_deref(), None);
+                    out.extend(self.tool_calls.claude_started(
+                        tool_use_id,
+                        tool_name,
+                        input,
+                        parent_child_id,
+                    ));
+                }
             }
         }
     }
@@ -676,6 +691,16 @@ impl LiveProgressParser {
                 if !is_error {
                     self.apply_claude_todo_op(op, tool_use_result, block.get("content"), out);
                 }
+                continue;
+            }
+
+            if let Some(ended) = self.tool_calls.claude_ended(
+                &tool_use_id,
+                block.get("content"),
+                is_error,
+                tool_use_result,
+            ) {
+                out.push(ended);
                 continue;
             }
 
@@ -1068,7 +1093,7 @@ impl LiveProgressParser {
 pub(crate) fn parse_persisted_todo_entries(item: &Value) -> Vec<NormalizedTodoEntry> {
     item.get("todos")
         .and_then(Value::as_array)
-        .map(|arr| parse_todo_entries(arr))
+        .map(parse_todo_entries)
         .unwrap_or_default()
 }
 
@@ -1144,7 +1169,7 @@ fn resolve_codex_collab_status(
     None
 }
 
-fn value_to_id(val: &Value) -> Option<String> {
+pub(super) fn value_to_id(val: &Value) -> Option<String> {
     match val {
         Value::String(s) => sanitize_id(s),
         Value::Number(n) => sanitize_id(&n.to_string()),
@@ -1190,9 +1215,11 @@ fn normalize_todo_status(raw: &str) -> NormalizedTodoStatus {
     }
 }
 
-fn parse_todo_entries(arr: &[Value]) -> Vec<NormalizedTodoEntry> {
+pub(super) fn parse_todo_entries<'a>(
+    entries: impl IntoIterator<Item = &'a Value>,
+) -> Vec<NormalizedTodoEntry> {
     let mut todos = Vec::new();
-    for entry in arr.iter().take(MAX_TODO_ENTRIES) {
+    for entry in entries.into_iter().take(MAX_TODO_ENTRIES) {
         let Some(text) = first_display_text(
             entry,
             &["text", "step", "content", "title", "subject"],
@@ -1220,7 +1247,7 @@ fn parse_todo_entries(arr: &[Value]) -> Vec<NormalizedTodoEntry> {
     todos
 }
 
-fn parse_item_status_for_event(
+pub(super) fn parse_item_status_for_event(
     event_type: &str,
     explicit_status: Option<&str>,
 ) -> NormalizedItemStatus {
@@ -1496,7 +1523,9 @@ mod tests {
                 assert_eq!(todos[1].id.as_deref(), Some("2"));
                 assert_eq!(todos[1].text, "Second task without id");
             }
-            NormalizedProgressEvent::Subagent { .. } => panic!("expected todo list"),
+            NormalizedProgressEvent::Subagent { .. } | NormalizedProgressEvent::ToolCall(_) => {
+                panic!("expected todo list")
+            }
         }
     }
 
@@ -1566,7 +1595,9 @@ mod tests {
                 assert_eq!(todos[2].id.as_deref(), Some("1"));
                 assert_eq!(todos[2].text, "Follow-up without id");
             }
-            NormalizedProgressEvent::Subagent { .. } => panic!("expected todo list"),
+            NormalizedProgressEvent::Subagent { .. } | NormalizedProgressEvent::ToolCall(_) => {
+                panic!("expected todo list")
+            }
         }
     }
 
@@ -1635,7 +1666,9 @@ mod tests {
                     2
                 );
             }
-            NormalizedProgressEvent::Subagent { .. } => panic!("expected todo list"),
+            NormalizedProgressEvent::Subagent { .. } | NormalizedProgressEvent::ToolCall(_) => {
+                panic!("expected todo list")
+            }
         }
     }
 
@@ -1678,7 +1711,9 @@ mod tests {
                 assert_eq!(*status, NormalizedItemStatus::Declined);
                 assert!(!child_started);
             }
-            NormalizedProgressEvent::TodoList { .. } => panic!("expected subagent"),
+            NormalizedProgressEvent::TodoList { .. } | NormalizedProgressEvent::ToolCall(_) => {
+                panic!("expected subagent")
+            }
         }
     }
 
@@ -1719,7 +1754,9 @@ mod tests {
                 assert_eq!(*status, NormalizedItemStatus::Declined);
                 assert!(!child_started);
             }
-            NormalizedProgressEvent::TodoList { .. } => panic!("expected subagent"),
+            NormalizedProgressEvent::TodoList { .. } | NormalizedProgressEvent::ToolCall(_) => {
+                panic!("expected subagent")
+            }
         }
 
         let denied_state = parser.observe_value(&json!({
@@ -1745,7 +1782,9 @@ mod tests {
                 assert_eq!(*status, NormalizedItemStatus::Declined);
                 assert!(!child_started);
             }
-            NormalizedProgressEvent::TodoList { .. } => panic!("expected subagent"),
+            NormalizedProgressEvent::TodoList { .. } | NormalizedProgressEvent::ToolCall(_) => {
+                panic!("expected subagent")
+            }
         }
     }
 
@@ -1800,7 +1839,9 @@ mod tests {
                 NormalizedProgressEvent::Subagent { stats, .. } => {
                     assert!(stats.is_none());
                 }
-                NormalizedProgressEvent::TodoList { .. } => panic!("expected subagent"),
+                NormalizedProgressEvent::TodoList { .. } | NormalizedProgressEvent::ToolCall(_) => {
+                    panic!("expected subagent")
+                }
             }
         }
         let late = parser.observe_value(&json!({
@@ -1901,7 +1942,9 @@ mod tests {
                 assert_eq!(*status, NormalizedItemStatus::InProgress);
                 assert!(*child_started);
             }
-            NormalizedProgressEvent::TodoList { .. } => panic!("expected subagent"),
+            NormalizedProgressEvent::TodoList { .. } | NormalizedProgressEvent::ToolCall(_) => {
+                panic!("expected subagent")
+            }
         }
 
         let finished = parser.observe_value(&json!({
@@ -1925,7 +1968,9 @@ mod tests {
                 assert!(*child_started);
                 assert_eq!(summary.as_deref(), Some("Background audit finished"));
             }
-            NormalizedProgressEvent::TodoList { .. } => panic!("expected subagent"),
+            NormalizedProgressEvent::TodoList { .. } | NormalizedProgressEvent::ToolCall(_) => {
+                panic!("expected subagent")
+            }
         }
     }
 
@@ -1951,7 +1996,9 @@ mod tests {
                 assert_eq!(todos[0].status, NormalizedTodoStatus::Completed);
                 assert_eq!(todos[1].status, NormalizedTodoStatus::InProgress);
             }
-            NormalizedProgressEvent::Subagent { .. } => panic!("expected todo list"),
+            NormalizedProgressEvent::Subagent { .. } | NormalizedProgressEvent::ToolCall(_) => {
+                panic!("expected todo list")
+            }
         }
 
         let start_evs = parser.observe_value(&json!({
@@ -1971,7 +2018,9 @@ mod tests {
                 assert_eq!(*status, NormalizedItemStatus::InProgress);
                 assert!(*child_started);
             }
-            NormalizedProgressEvent::TodoList { .. } => panic!("expected subagent"),
+            NormalizedProgressEvent::TodoList { .. } | NormalizedProgressEvent::ToolCall(_) => {
+                panic!("expected subagent")
+            }
         }
 
         let done_evs = parser.observe_value(&json!({
@@ -1993,7 +2042,9 @@ mod tests {
                 assert!(*child_started);
                 assert_eq!(summary.as_deref(), Some("Found 3 tests"));
             }
-            NormalizedProgressEvent::TodoList { .. } => panic!("expected subagent"),
+            NormalizedProgressEvent::TodoList { .. } | NormalizedProgressEvent::ToolCall(_) => {
+                panic!("expected subagent")
+            }
         }
     }
 }
