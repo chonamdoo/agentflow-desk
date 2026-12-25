@@ -240,6 +240,29 @@ test("limits saved in the settings change what the factory lets through", async 
     expect((await retried.json()).stage).toBe("verifying");
     await expect(page.getByTestId("factory-item-stage")).toContainText("Verifying");
     await expect(page.getByTestId("factory-retry")).toHaveCount(0);
+
+    seed(76, {
+      stage: "held",
+      reason: "needs_human",
+      previous: {
+        stage: "building",
+        request_id: "0190a1b2-c3d4-7e5f-8a9b-000000000076",
+        run: null,
+        run_confirmed_absent: true,
+      },
+    });
+    await page.goto(`${server.url}/projects/${project.id}/factory/item-76`);
+    await expect(page.getByTestId("factory-item-stage")).toContainText("Needs you");
+    await expect(page.getByTestId("factory-retry")).toBeVisible();
+    const rebuildResponse = page.waitForResponse(
+      (res) =>
+        res.url().endsWith("/factory/items/item-76/retry") && res.request().method() === "POST",
+    );
+    await page.getByTestId("factory-retry").click();
+    const rebuilt = await rebuildResponse;
+    expect(rebuilt.status()).toBe(200);
+    expect((await rebuilt.json()).stage).toBe("queued");
+    await expect(page.getByTestId("factory-retry")).toHaveCount(0);
   } finally {
     await server.stop();
   }

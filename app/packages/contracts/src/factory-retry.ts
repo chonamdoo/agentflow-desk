@@ -87,9 +87,19 @@ const SIZE_FAILURE = /(^|; )size: /;
 export function stoppedRetry(item: StoppedItem): StoppedRetry | null {
   if (item.stage === "escalated") {
     if (!item.heldRetry) return null;
+    if (item.heldRetry === "rereview") {
+      const pr =
+        item.pr && (item.pr.state === "open" || item.pr.state === "draft") ? item.pr : null;
+      if (!pr) return null;
+      return {
+        mode: "rereview",
+        pr,
+        label: null,
+      };
+    }
     return {
       mode: item.heldRetry,
-      pr: item.heldRetry === "rereview" ? item.pr : null,
+      pr: null,
       label: null,
     };
   }
