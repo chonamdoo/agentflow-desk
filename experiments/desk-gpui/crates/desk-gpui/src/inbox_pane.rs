@@ -27,8 +27,9 @@ use crate::theme::{
 };
 use crate::thread_pane::humanize_approval_reason_ko;
 use crate::ui_components::{
+    SKILL_SCRIPT_APPROVE_LABEL_KO, SKILL_SCRIPT_DENY_LABEL_KO, SKILL_SCRIPT_READONLY_NOTICE_KO,
     explain_bot_approval_reason_ko, explain_inbox_approval_reason_ko,
-    render_approval_reason_callout,
+    render_approval_reason_callout, render_skill_script_files_panel,
 };
 
 pub type ToolApprovalDecideHandler = Arc<dyn Fn(String, String, String, String) + Send + Sync>;
@@ -343,6 +344,7 @@ pub struct InboxPane {
     pub bot_action_busy: bool,
     pub busy_item_id: Option<String>,
     pub gate_blocked: bool,
+    pub read_only_connection: bool,
     scroll_handle: ScrollHandle,
     pub(crate) detail_scroll_handle: ScrollHandle,
     on_decide: ApproveHandler,
@@ -384,6 +386,7 @@ impl InboxPane {
             bot_action_busy: false,
             busy_item_id: None,
             gate_blocked: false,
+            read_only_connection: false,
             scroll_handle: ScrollHandle::new(),
             detail_scroll_handle: ScrollHandle::new(),
             on_decide,
@@ -1993,7 +1996,9 @@ fn render_inbox_row(
 }
 
 fn bot_approval_badge_spec(card: &BotApprovalCard) -> (&'static str, &'static str, StatusTone) {
-    if card.send_preview.is_some() {
+    if card.is_skill_script() {
+        ("◉", "스킬 스크립트", StatusTone::Needs)
+    } else if card.send_preview.is_some() {
         ("◉", "외부 전송 승인", StatusTone::Needs)
     } else if card.kind.trim().eq_ignore_ascii_case("question") {
         ("?", "질문 응답", StatusTone::Needs)
@@ -2129,8 +2134,10 @@ fn render_bot_approval_inbox_card(
         .as_ref()
         .map(|p| p.body_preview.trim().to_string())
         .filter(|s| !s.is_empty());
-    let has_context_panel =
-        !context_rows.is_empty() || preview_body.is_some() || has_question_options;
+    let is_skill_script = card.is_skill_script();
+    let hide_skill_script_actions = is_skill_script && pane.read_only_connection;
+    let has_context_panel = !is_skill_script
+        && (!context_rows.is_empty() || preview_body.is_some() || has_question_options);
 
     let approve_card = card.clone();
     let missing_question_choice = has_question_options && selected_option.is_none();
@@ -2204,6 +2211,9 @@ fn render_bot_approval_inbox_card(
                 .text_color(rgb(palette.fg))
                 .child(question_text),
         )
+        .when(is_skill_script, |el| {
+            el.children(render_skill_script_files_panel(&card, palette))
+        })
         .child(render_approval_reason_callout(
             palette,
             explain_bot_approval_reason_ko(&card),
@@ -2312,6 +2322,20 @@ fn render_bot_approval_inbox_card(
         card_el = card_el.child(context_panel);
     }
 
+    if hide_skill_script_actions {
+        return card_el.child(
+            div()
+                .w_full()
+                .flex_shrink_0()
+                .pt(px(space::S1U))
+                .border_t_1()
+                .border_color(rgba(palette.line))
+                .text_size(px(type_scale::XS2))
+                .text_color(rgb(palette.fg3))
+                .child(SKILL_SCRIPT_READONLY_NOTICE_KO),
+        );
+    }
+
     card_el.child(
         div()
             .w_full()
@@ -2362,6 +2386,8 @@ fn render_bot_approval_inbox_card(
                             })
                             .child(if pane.bot_action_busy {
                                 "처리 중…"
+                            } else if is_skill_script {
+                                SKILL_SCRIPT_APPROVE_LABEL_KO
                             } else if has_question_options {
                                 "답변 보내기"
                             } else {
@@ -2399,7 +2425,11 @@ fn render_bot_approval_inbox_card(
                                     (on_decide_deny)(deny_card.clone(), false);
                                 }
                             })
-                            .child("거절"),
+                            .child(if is_skill_script {
+                                SKILL_SCRIPT_DENY_LABEL_KO
+                            } else {
+                                "거절"
+                            }),
                     ),
             )
             .child(
@@ -2412,6 +2442,8 @@ fn render_bot_approval_inbox_card(
                         "현재 호스트 상태에서는 결정을 보낼 수 없습니다."
                     } else if missing_question_choice {
                         "선택지를 먼저 고른 뒤 답변 보내기를 누르세요."
+                    } else if is_skill_script {
+                        "파일과 크기를 확인한 뒤 선택하세요."
                     } else {
                         "질문과 맥락을 확인한 뒤 선택하세요."
                     }),

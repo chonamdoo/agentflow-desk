@@ -2769,7 +2769,85 @@ pub fn explain_inbox_approval_reason_ko(kind: &str, title: &str, body: &str) -> 
     "에이전트가 다음 작업을 계속 진행하려면 권한 승인이 필요합니다.".to_string()
 }
 
+pub const SKILL_SCRIPT_APPROVAL_TITLE_KO: &str = "스크립트가 든 스킬을 쓸까요?";
+pub const SKILL_SCRIPT_KEPT_NOTICE_KO: &str = "내용이 바뀌면 다시 물어봐요";
+pub const SKILL_SCRIPT_APPROVE_LABEL_KO: &str = "승인하고 쓰기";
+pub const SKILL_SCRIPT_DENY_LABEL_KO: &str = "쓰지 않기";
+pub const SKILL_SCRIPT_READONLY_NOTICE_KO: &str = "읽기 전용 연결에서는 결정할 수 없어요.";
+
+pub fn render_skill_script_files_panel(
+    card: &BotApprovalCard,
+    palette: &'static ThemePalette,
+) -> Option<Div> {
+    let info = card.skill_script.as_ref()?;
+    let skill_name = info.skill_name.trim();
+    if skill_name.is_empty() && info.files.is_empty() {
+        return None;
+    }
+    let mut panel = div()
+        .w_full()
+        .p(px(space::S2_5U))
+        .rounded(px(radius::MD))
+        .bg(rgb(palette.sunk))
+        .border_1()
+        .border_color(rgba(palette.line))
+        .flex()
+        .flex_col()
+        .gap(px(space::S1_5U));
+    if !skill_name.is_empty() {
+        panel = panel.child(
+            render_row_between_clamped()
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(px(type_scale::XS2))
+                        .text_color(rgb(palette.fg3))
+                        .child("스킬"),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .whitespace_nowrap()
+                        .truncate()
+                        .text_size(px(type_scale::XS2))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(palette.fg))
+                        .child(skill_name.to_string()),
+                ),
+        );
+    }
+    for file in &info.files {
+        panel = panel.child(
+            render_row_between_clamped()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .whitespace_nowrap()
+                        .truncate()
+                        .font_family(MONO_FONT_FAMILY)
+                        .text_size(px(type_scale::XS2))
+                        .text_color(rgb(palette.fg))
+                        .child(file.rel_path.clone()),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .font_family(MONO_FONT_FAMILY)
+                        .text_size(px(type_scale::XS2))
+                        .text_color(rgb(palette.fg3))
+                        .child(crate::composer::format_attachment_size(file.bytes)),
+                ),
+        );
+    }
+    Some(panel)
+}
+
 pub fn explain_bot_approval_reason_ko(card: &BotApprovalCard) -> String {
+    if card.is_skill_script() {
+        return SKILL_SCRIPT_KEPT_NOTICE_KO.to_string();
+    }
     if card.send_preview.is_some() {
         return "외부 채널로 메시지를 보내면 되돌릴 수 없어 발송 전 확인이 필요합니다.".to_string();
     }

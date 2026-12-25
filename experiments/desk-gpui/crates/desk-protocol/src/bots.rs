@@ -913,6 +913,32 @@ pub struct UnpinBotSkillResponse {
     pub unpinned: bool,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotSkillScriptFile {
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub rel_path: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub sha256: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub bytes: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotSkillScriptInfo {
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub skill_id: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub skill_name: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub tree_sha256: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub files: Vec<BotSkillScriptFile>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub kept_until: String,
+}
+
 /// Per-bot tone guidance file persisted via `/api/bots/:id/tone` (`Bot G-1`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1693,6 +1719,8 @@ pub struct BotApprovalCard {
     #[serde(default, deserialize_with = "null_as_default")]
     pub run_id: String,
     #[serde(default, deserialize_with = "null_as_default")]
+    pub action_id: String,
+    #[serde(default, deserialize_with = "null_as_default")]
     pub descriptor: BotApprovalDescriptor,
     #[serde(default)]
     pub bot_explanation: Option<String>,
@@ -1716,6 +1744,14 @@ pub struct BotApprovalCard {
     pub question_options: Vec<String>,
     #[serde(default)]
     pub send_preview: Option<crate::connectors::OutboundSendPreview>,
+    #[serde(default)]
+    pub skill_script: Option<BotSkillScriptInfo>,
+}
+
+impl BotApprovalCard {
+    pub fn is_skill_script(&self) -> bool {
+        self.skill_script.is_some() || self.action_id.starts_with("skill_script:")
+    }
 }
 
 #[derive(Deserialize)]
