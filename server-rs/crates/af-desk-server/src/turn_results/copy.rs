@@ -7,7 +7,7 @@ use std::sync::Arc;
 use af_skill_bundle::tree::sha256_lower_hex;
 use sha2::{Digest, Sha256};
 
-use super::snapshot::{
+use super::workdir_scan::{
     ChangedFile, ExclusionGuard, OpenSourceError, artifact_kind_for_name, finish_sha256_hex,
     is_target_extension, media_type_for_name, normalize_relative_name, normalized_extension,
     open_source_nofollow,

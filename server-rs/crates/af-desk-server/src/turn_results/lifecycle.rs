@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use tokio::sync::watch;
 
 use super::copy::{CopiedFile, CopyBatchResult, copy_changed_files_async};
-use super::snapshot::{WorkdirSnapshot, capture_changed_files_async, capture_snapshot_async};
+use super::workdir_scan::{WorkdirSnapshot, capture_changed_files_async, capture_snapshot_async};
 use crate::blocking_db::run_db;
 use crate::disk_guard::DiskGuard;
 use crate::event_hub::{Batch4State, sync_db_events_and_notify};
