@@ -15,7 +15,12 @@ use tokio::process::Command;
 use crate::capability::{AfCliCapabilitySummary, FeatureSupport};
 use crate::publish_credential::strip_publish_credential_env_with_isolation;
 
-use super::cli::{default_xdg_af_state_root_if_locked_from, resolve_af_executable_with_env};
+#[cfg(test)]
+use super::cli::default_xdg_af_state_root_if_locked_from;
+use super::cli::{
+    AfInvokeError, read_effective_af_env, resolve_af_executable_with_env,
+    resolve_af_launch_for_probe_with_env,
+};
 
 pub(crate) const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 pub(crate) const PROBE_MAX_OUTPUT_BYTES: usize = 64 * 1024;
@@ -394,33 +399,99 @@ impl AfCliCapabilityProbe {
 
     async fn refresh_from(&self, data_dir: &Path) {
         let isolation_active = self.publish_isolation;
-        if let Ok((exe_path, state_root)) =
-            super::cli::resolve_af_launch_for_probe(data_dir, data_dir, None, isolation_active)
-                .await
-        {
-            let _ = self
-                .probe_or_cached_with_launch(
+        match read_effective_af_env(data_dir, None) {
+            Ok((af_bin_env, state_root_env)) => {
+                self.refresh_from_with_env(
                     data_dir,
-                    data_dir,
-                    &exe_path,
-                    state_root.as_deref(),
+                    af_bin_env.as_deref(),
+                    state_root_env.as_deref(),
                     isolation_active,
                 )
                 .await;
-            *self
-                .last_primary_key
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()) = Some(CacheKey {
-                executable_path: exe_path,
-                state_root,
-            });
-        } else {
-            let _ = self
-                .probe_or_cached(data_dir, data_dir, isolation_active)
-                .await;
+            }
+            Err(err) => {
+                self.store_launch_unavailable(&err);
+            }
         }
     }
 
+    async fn refresh_from_with_env(
+        &self,
+        data_dir: &Path,
+        af_bin_env: Option<&str>,
+        state_root_env: Option<&str>,
+        isolation_active: bool,
+    ) {
+        match resolve_af_launch_for_probe_with_env(
+            data_dir,
+            data_dir,
+            None,
+            af_bin_env,
+            state_root_env,
+            isolation_active,
+        )
+        .await
+        {
+            Ok((exe_path, state_root)) => {
+                let _ = self
+                    .probe_or_cached_with_launch(
+                        data_dir,
+                        data_dir,
+                        &exe_path,
+                        state_root.as_deref(),
+                        isolation_active,
+                    )
+                    .await;
+                *self
+                    .last_primary_key
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(CacheKey {
+                    executable_path: exe_path,
+                    state_root,
+                });
+            }
+            Err(err) if err.code == "tools_lock_missing" => {
+                let _ = self
+                    .probe_or_cached_with_env(ProbeRequest {
+                        home_dir: data_dir,
+                        cwd: data_dir,
+                        state_root_hint: None,
+                        af_bin_env,
+                        state_root_env,
+                        isolation_active,
+                        force_refresh: false,
+                    })
+                    .await;
+            }
+            Err(err) => {
+                self.store_launch_unavailable(&err);
+            }
+        }
+    }
+
+    fn store_launch_unavailable(&self, err: &AfInvokeError) {
+        let support = if matches!(
+            err.code,
+            "state_root_resolution_failed" | "af_invoke_failed"
+        ) {
+            FeatureSupport::ProbeFailed
+        } else {
+            FeatureSupport::MissingDependency
+        };
+        let caps = AfCliCapabilities::unavailable_all(
+            PathBuf::new(),
+            String::new(),
+            String::new(),
+            support,
+        );
+        let key = CacheKey {
+            executable_path: PathBuf::new(),
+            state_root: None,
+        };
+        self.store_cache(key, None, caps);
+    }
+
+    #[cfg(test)]
     pub(crate) async fn probe_or_cached(
         &self,
         home_dir: &Path,
@@ -502,24 +573,15 @@ impl AfCliCapabilityProbe {
                 .filter(|s| !s.is_empty())
                 .map(PathBuf::from)
         });
-        let caps = self
-            .probe_resolved_executable(
-                req.home_dir,
-                req.cwd,
-                &exe_path,
-                state_root.clone(),
-                req.isolation_active,
-                req.force_refresh,
-            )
-            .await;
-        *self
-            .last_primary_key
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(CacheKey {
-            executable_path: exe_path,
+        self.probe_resolved_executable(
+            req.home_dir,
+            req.cwd,
+            &exe_path,
             state_root,
-        });
-        caps
+            req.isolation_active,
+            req.force_refresh,
+        )
+        .await
     }
 
     async fn probe_resolved_executable(
@@ -1304,7 +1366,11 @@ mod tests {
     #[tokio::test]
     async fn refresh_answers_for_the_installed_core_after_another_project_was_probed() {
         let dir = temp_dir("refresh-installed");
-        let _exe = write_locked_fake_af(&dir, "#!/bin/sh\necho ok\n");
+        let af_script = format!(
+            "#!/bin/sh\nif [ \"$1\" = \"state-root\" ]; then printf '{{\"resolved\":\"{}/state-root\"}}\\n'; exit 0; fi\necho ok\n",
+            dir.display()
+        );
+        let _exe = write_locked_fake_af(&dir, &af_script);
         let other = temp_dir("refresh-other-project");
         let other_exe = write_locked_fake_af(&other, "#!/bin/sh\necho ok\n");
         let runner = Arc::new(FakeRunner {
@@ -1637,7 +1703,11 @@ mod tests {
     #[tokio::test]
     async fn cached_summary_triggers_background_refresh_after_ttl_expiry() {
         let dir = temp_dir("ttl-refresh");
-        let _exe = write_locked_fake_af(&dir, "#!/bin/sh\necho ok\n");
+        let af_script = format!(
+            "#!/bin/sh\nif [ \"$1\" = \"state-root\" ]; then printf '{{\"resolved\":\"{}/state-root\"}}\\n'; exit 0; fi\necho ok\n",
+            dir.display()
+        );
+        let _exe = write_locked_fake_af(&dir, &af_script);
         let caps_calls = Arc::new(AtomicUsize::new(0));
         let runner = Arc::new(FakeRunner {
             calls: Arc::new(AtomicUsize::new(0)),
@@ -1814,5 +1884,136 @@ mod tests {
             ..ok_out("usage: af gc [--apply]")
         };
         assert_eq!(parse_gc_run_from_help(&cut), FeatureSupport::ProbeFailed);
+    }
+
+    #[tokio::test]
+    async fn refresh_marks_capabilities_unavailable_without_running_unverified_binary() {
+        let dir = temp_dir("refresh-fail-closed");
+        let empty_home = dir.join("empty-home");
+        let state_root = dir.join("state-root");
+        std::fs::create_dir_all(&empty_home).expect("empty_home");
+        std::fs::create_dir_all(&state_root).expect("state_root");
+
+        let expected_af = dir.join("af-expected");
+        std::fs::write(&expected_af, "#!/bin/sh\necho ok\n").expect("write expected af");
+        std::fs::set_permissions(&expected_af, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod expected af");
+        std::fs::write(
+            state_root.join("tools.lock.json"),
+            json!({ "schema": 1, "af": { "path": expected_af.display().to_string() } }).to_string(),
+        )
+        .expect("write state root lock");
+
+        let failing_af = dir.join("af-state-root-fail");
+        std::fs::write(&failing_af, "#!/bin/sh\nexit 1\n").expect("write failing af");
+        std::fs::set_permissions(&failing_af, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod failing af");
+
+        let mismatched_af = dir.join("af-lock-mismatch");
+        std::fs::write(
+            &mismatched_af,
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = \"state-root\" ]; then printf '{{\"resolved\":\"{}\"}}\\n'; exit 0; fi\necho ok\n",
+                state_root.display()
+            ),
+        )
+        .expect("write mismatched af");
+        std::fs::set_permissions(&mismatched_af, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod mismatched af");
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let runner = Arc::new(FakeRunner {
+            calls: Arc::clone(&calls),
+            caps_calls: Arc::new(AtomicUsize::new(0)),
+            caps_delay: Duration::ZERO,
+            handler: Arc::new(|args| match args {
+                ["--version"] => ok_out("af 2.9.0\n"),
+                ["capabilities", "--json"] => ok_out(
+                    r#"{"schema":1,"version":"2.9.0","capabilities":{"effort_max":{"supported":true,"syntax":"role_prefixed"},"gc_run":{"supported":true}}}"#,
+                ),
+                _ => ok_out(""),
+            }),
+        });
+        let probe = AfCliCapabilityProbe::with_runner(Some(empty_home.clone()), runner);
+
+        let expected_af_str = expected_af.display().to_string();
+        let state_root_str = state_root.display().to_string();
+        probe
+            .refresh_from_with_env(
+                &empty_home,
+                Some(&expected_af_str),
+                Some(&state_root_str),
+                false,
+            )
+            .await;
+        assert_eq!(
+            probe
+                .cached_capabilities()
+                .expect("warmed capabilities")
+                .gc_run,
+            FeatureSupport::Supported
+        );
+        calls.store(0, Ordering::SeqCst);
+
+        let failing_af_str = failing_af.display().to_string();
+        probe
+            .refresh_from_with_env(&empty_home, Some(&failing_af_str), None, false)
+            .await;
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        let after_state_root_err = probe
+            .cached_capabilities()
+            .expect("cached unavailable entry after state-root error");
+        assert!(after_state_root_err.executable_path.as_os_str().is_empty());
+        assert_eq!(after_state_root_err.gc_run, FeatureSupport::ProbeFailed);
+        assert_eq!(after_state_root_err.effort_max, FeatureSupport::ProbeFailed);
+        assert_eq!(
+            after_state_root_err.stage_models,
+            FeatureSupport::ProbeFailed
+        );
+
+        probe
+            .refresh_from_with_env(
+                &empty_home,
+                Some(&expected_af_str),
+                Some(&state_root_str),
+                false,
+            )
+            .await;
+        assert_eq!(
+            probe
+                .cached_capabilities()
+                .expect("rewarmed capabilities")
+                .gc_run,
+            FeatureSupport::Supported
+        );
+        calls.store(0, Ordering::SeqCst);
+
+        let mismatched_af_str = mismatched_af.display().to_string();
+        probe
+            .refresh_from_with_env(&empty_home, Some(&mismatched_af_str), None, false)
+            .await;
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        let after_lock_err = probe
+            .cached_capabilities()
+            .expect("cached unavailable entry after lock mismatch");
+        assert!(after_lock_err.executable_path.as_os_str().is_empty());
+        assert_eq!(after_lock_err.gc_run, FeatureSupport::MissingDependency);
+        assert_eq!(after_lock_err.effort_max, FeatureSupport::MissingDependency);
+        assert_eq!(
+            after_lock_err.stage_models,
+            FeatureSupport::MissingDependency
+        );
+
+        probe
+            .refresh_from_with_env(&empty_home, None, None, false)
+            .await;
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        let after_missing = probe
+            .cached_capabilities()
+            .expect("cached missing dependency entry");
+        assert!(after_missing.executable_path.as_os_str().is_empty());
+        assert_eq!(after_missing.gc_run, FeatureSupport::MissingDependency);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
