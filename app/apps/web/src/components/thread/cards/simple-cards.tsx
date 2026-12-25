@@ -385,7 +385,9 @@ function PlainErrorCard({
       <div className="flex items-start gap-2.5">
         <OctagonX className="mt-0.5 size-4 shrink-0 text-status-failed" />
         <div className="min-w-0 flex-1">
-          <p className="text-[length:var(--t-ui)] font-medium text-foreground">{item.error.message}</p>
+          <p className="text-[length:var(--t-ui)] font-medium text-foreground">
+            {item.error.message}
+          </p>
           {item.error.detail && (
             <pre className="mt-1.5 font-mono text-2xs whitespace-pre-wrap text-muted-foreground">
               {item.error.detail}
