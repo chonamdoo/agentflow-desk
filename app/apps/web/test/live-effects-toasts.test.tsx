@@ -14,6 +14,7 @@ import { LiveEffects } from "@/components/shell/live-effects";
 import { makeSession } from "@/lib/api/mock/fixtures/helpers";
 import type { PlatformBridge } from "@/lib/platform";
 import { createDesktopPlatform } from "@/lib/platform-desktop";
+import * as sessionActions from "@/lib/session-actions";
 import { created, inboxItem, snapshot } from "./attention-fixtures";
 
 interface TestNotificationOptions {
@@ -64,6 +65,7 @@ function createTagTrackingNotifier(onClick: (tag: string | undefined) => void) {
 const live = vi.hoisted(() => ({
   listener: null as ((env: EventEnvelope) => void) | null,
   snap: null as Snapshot | null,
+  pathname: "/",
   /** The platform under test; null is an in-app, focused window. */
   platform: null as Pick<PlatformBridge, "isFocused" | "notify"> | null,
 }));
@@ -80,7 +82,7 @@ vi.mock("@/lib/realtime", () => ({
 }));
 vi.mock("@tanstack/react-router", () => ({
   useNavigate: () => navigate,
-  useRouter: () => ({ state: { location: { pathname: "/" } } }),
+  useRouter: () => ({ state: { location: { pathname: live.pathname } } }),
 }));
 vi.mock("@/lib/api", () => ({ isMockMode: true, serverOrigin: "", useClient: () => ({}) }));
 vi.mock("@/lib/voice/read-aloud", () => ({ startReadAloud: () => () => {} }));
@@ -314,5 +316,43 @@ describe("toasts while a dark factory runs (#97)", () => {
       to: "/sessions/$sessionId",
       params: { sessionId: "s-b1" },
     });
+  });
+
+  it("suppresses deletedElsewhere toast during local delete and shows it after local delete ends", async () => {
+    const localSpy = vi.spyOn(sessionActions, "isDeletingSessionLocally");
+    live.pathname = "/sessions/s-del";
+    try {
+      const { emit } = setup();
+      localSpy.mockReturnValue(true);
+      emit({
+        seq: 10,
+        sessionId: null,
+        ts,
+        type: "session.deleted",
+        payload: { sessionId: "s-del", projectId: "p1" },
+      });
+      expect(await toastCount()).toBe(0);
+      expect(navigate).not.toHaveBeenCalled();
+
+      localSpy.mockReturnValue(false);
+      emit({
+        seq: 11,
+        sessionId: null,
+        ts,
+        type: "session.deleted",
+        payload: { sessionId: "s-del", projectId: "p1" },
+      });
+      expect(
+        await screen.findByText(/deleted on another device|다른 기기에서 이 대화가 삭제/),
+      ).toBeTruthy();
+      expect(navigate).toHaveBeenCalledWith({
+        to: "/projects/$projectId",
+        params: { projectId: "p1" },
+        replace: true,
+      });
+    } finally {
+      live.pathname = "/";
+      localSpy.mockRestore();
+    }
   });
 });

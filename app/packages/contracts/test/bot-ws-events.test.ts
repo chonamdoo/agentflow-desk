@@ -10,6 +10,7 @@ import {
   Timestamp,
   UiServerMessage,
 } from "../src/index";
+import { sampleSession } from "./fixtures";
 
 const VALID_SHA256 = "a".repeat(64);
 const VALID_SEAL_SHA256 = "b".repeat(64);
@@ -566,6 +567,23 @@ describe("Bot Platform realtime WS event contracts", () => {
     if (deleted.type === "session.deleted") {
       expect(deleted.payload.sessionId).toBe("sess-del");
       expect(deleted.payload.projectId).toBe("proj-1");
+    }
+
+    const archived = EventEnvelope.parse({
+      seq: 301,
+      sessionId: "sess-arch",
+      type: "session.archived",
+      payload: {
+        sessionId: "sess-arch",
+        projectId: "proj-1",
+        session: { ...sampleSession, id: "sess-arch", status: "stopped", archivedAt: NOW_ISO },
+      },
+      ts: NOW_ISO,
+    });
+    expect(archived.type).toBe("session.archived");
+    if (archived.type === "session.archived") {
+      expect(archived.payload.sessionId).toBe("sess-arch");
+      expect(archived.payload.session.archivedAt).toBe(NOW_ISO);
     }
 
     const cancelled = EventEnvelope.parse({

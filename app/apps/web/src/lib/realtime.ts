@@ -13,6 +13,7 @@ import {
   type RawEventEnvelope,
   RoomProgressEnvelope as RoomProgressEnvelopeSchema,
   type RoomProgressEvent,
+  type Session,
   type Snapshot,
   TurnProgressEnvelope as TurnProgressEnvelopeSchema,
 } from "@codeden/contracts";
@@ -46,6 +47,7 @@ import { invalidateAutomations, isAutomationEvent } from "./automations";
 import { isCapabilityAvailable } from "./capabilities";
 import { applyRoomCardRealtimeEvent, decisionKeys } from "./decision-queries";
 import { invalidateFactory } from "./factory";
+import { isActive } from "./format";
 import { startHostHeartbeat } from "./host-connection";
 import {
   beginPersonalAssistCapabilityRevalidation,
@@ -197,6 +199,10 @@ export function dispatchBotEvent(event: BotRealtimeEvent): void {
       );
   }
   for (const listener of botListeners) listener(parsed.data);
+}
+
+function sessionUsageChanged(prev: Session | undefined, next: Session): boolean {
+  return prev?.status !== next.status || !isActive(next.status);
 }
 
 /** Queries that depend on a session's working tree, refreshed when it changes. */
@@ -639,6 +645,13 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
       if (env.payload.type === "session.updated" && env.payload.commands !== undefined) {
         void queryClient.invalidateQueries({ queryKey: ["commands", env.sessionId] });
       }
+      if (
+        env.payload.type === "turn.completed" ||
+        env.payload.type === "turn.failed" ||
+        env.payload.type === "turn.interrupted"
+      ) {
+        void queryClient.invalidateQueries({ queryKey: usageKeys.session(env.sessionId) });
+      }
     } else {
       const targetSessionId =
         env.type === "session.updated" || env.type === "session.archived"
@@ -667,7 +680,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
       }
       if (
         (env.type === "session.updated" || env.type === "session.archived") &&
-        prevSession?.status !== env.payload.session.status
+        sessionUsageChanged(prevSession, env.payload.session)
       ) {
         void queryClient.invalidateQueries({ queryKey: usageKeys.session(env.payload.session.id) });
       }

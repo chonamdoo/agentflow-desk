@@ -22,6 +22,7 @@ import { type MessageKey, t } from "@/lib/i18n";
 import { platform } from "@/lib/platform";
 import { setupKey, snapshotKey, useSnapshot } from "@/lib/queries";
 import { onBotEvent, onLiveEvent } from "@/lib/realtime";
+import { isDeletingSessionLocally } from "@/lib/session-actions";
 import { startReadAloud } from "@/lib/voice/read-aloud";
 import { useLocaleStore } from "@/stores/locale";
 import { getThemeRuntimeMeta, hydrateThemeFromServer, type ThemePreference } from "@/stores/theme";
@@ -96,6 +97,7 @@ export function LiveEffects() {
       if (env.type === "session.deleted") {
         const pathname = router?.state.location.pathname;
         const { sessionId, projectId } = env.payload;
+        if (isDeletingSessionLocally(sessionId)) return;
         if (
           pathname === `/sessions/${sessionId}` ||
           pathname === `/sessions/${encodeURIComponent(sessionId)}`

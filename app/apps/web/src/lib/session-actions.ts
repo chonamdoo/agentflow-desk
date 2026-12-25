@@ -18,6 +18,7 @@ import { useClient } from "./api";
 import { isCapabilityAvailable } from "./capabilities";
 import { copyWithFeedback, notifyCopyFailed } from "./copy";
 import { saveJson, saveMarkdown } from "./download";
+import { isActive } from "./format";
 import { t } from "./i18n";
 import {
   createOfflineApiError,
@@ -231,6 +232,12 @@ function isViewingSession(pathname: string, sessionId: string): boolean {
   );
 }
 
+const deletingSessionIds = new Set<string>();
+
+export function isDeletingSessionLocally(sessionId: string): boolean {
+  return deletingSessionIds.has(sessionId);
+}
+
 export function useSessionActions(session: Session) {
   const client = useClient();
   const queryClient = useQueryClient();
@@ -239,7 +246,7 @@ export function useSessionActions(session: Session) {
   const onError = (error: unknown) => toast.error(message(error));
 
   const stopInFlightRef = useRef(false);
-  const deleteInFlightRef = useRef(false);
+  const deletePromiseRef = useRef<Promise<string | null> | null>(null);
   const capabilities = useSnapshotData((s) => s.capabilities, undefined);
   const viewOnly = useConnectionStore((s) => s.viewOnly);
   const disconnected = useClientDisconnected();
@@ -337,9 +344,6 @@ export function useSessionActions(session: Session) {
     },
     onError: (error) => {
       toast.error(t("sessionMenu.deleteFailed"), { description: message(error) });
-    },
-    onSettled: () => {
-      deleteInFlightRef.current = false;
     },
   });
   // A container kept for unpushed commits (#337): push its branch (with the brokered GitHub
@@ -455,21 +459,30 @@ export function useSessionActions(session: Session) {
       ? VIEW_ONLY_CHANGE_REASON
       : disconnected
         ? offlineActionErrorMessage()
-        : deleteMutation.isPending
-          ? t("sessionMenu.deleting")
-          : null,
+        : isActive(session.status)
+          ? t("sessionMenu.deleteBusy")
+          : deleteMutation.isPending
+            ? t("sessionMenu.deleting")
+            : null,
     deleting: deleteMutation.isPending,
-    deleteSession: async (): Promise<string | null> => {
-      if (deleteInFlightRef.current || deleteMutation.isPending) return null;
-      if (useConnectionStore.getState().viewOnly) return VIEW_ONLY_CHANGE_REASON;
-      if (isClientDisconnected()) return offlineActionErrorMessage();
-      deleteInFlightRef.current = true;
-      try {
-        await deleteMutation.mutateAsync();
-        return null;
-      } catch (error) {
-        return message(error);
-      }
+    deleteSession: (): Promise<string | null> => {
+      if (deletePromiseRef.current) return deletePromiseRef.current;
+      if (useConnectionStore.getState().viewOnly) return Promise.resolve(VIEW_ONLY_CHANGE_REASON);
+      if (isClientDisconnected()) return Promise.resolve(offlineActionErrorMessage());
+      if (isActive(session.status)) return Promise.resolve(t("sessionMenu.deleteBusy"));
+      deletingSessionIds.add(session.id);
+      const pending = deleteMutation.mutateAsync().then(
+        () => null,
+        (error) => message(error),
+      );
+      deletePromiseRef.current = pending;
+      void pending.finally(() => {
+        if (deletePromiseRef.current === pending) {
+          deletePromiseRef.current = null;
+        }
+        deletingSessionIds.delete(session.id);
+      });
+      return pending;
     },
     reviewWorktreeRemoval: () => setWorktreeRemovalSessionId(session.id),
     /** The provider can fork this session's conversation: show the Fork action. */

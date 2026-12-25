@@ -2225,5 +2225,6 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "sessionMenu.deleteDone": "대화를 삭제했어요",
   "sessionMenu.deleteFailed": "대화를 삭제하지 못했어요",
   "sessionMenu.deletedElsewhere": "다른 기기에서 이 대화가 삭제됐어요",
+  "sessionMenu.deleteBusy": "답하는 중이에요. 멈춘 뒤 지울 수 있어요",
   "sessionMenu.deleting": "삭제하는 중…",
 };

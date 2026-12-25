@@ -14,6 +14,7 @@ import {
   canStop,
   forkBlocked,
   forkSupported,
+  isDeletingSessionLocally,
   NOT_A_REPO_ACTION_REASON,
   type SessionActions,
   sessionLink,
@@ -62,7 +63,7 @@ function ForkProbe({
 /** Render `useSessionActions` for a session and hand back the latest actions. */
 async function actionsFor(target: Session, client = createMockClient()) {
   let latest: SessionActions | undefined;
-  renderWithClient(
+  const view = renderWithClient(
     <Probe
       target={target}
       onActions={(a) => {
@@ -74,7 +75,7 @@ async function actionsFor(target: Session, client = createMockClient()) {
   );
   await screen.findByText("ready");
   if (!latest) throw new Error("not rendered");
-  return { actions: latest, client };
+  return { actions: latest, client, unmount: view.unmount };
 }
 
 const labels = (entries: RowMenuEntry[]) => entries.map((e) => (e === "separator" ? "—" : e.label));
@@ -625,6 +626,44 @@ describe("session row menu", () => {
     const blockedAction = action(blocked, "Delete permanently");
     expect(blockedAction?.disabled).toBe(true);
     expect(blockedAction?.hint).toBe("보기만 권한에서는 변경할 수 없습니다.");
+  });
+
+  it("shares the in-flight delete promise across rapid double clicks and clears local mark on failure", async () => {
+    const client = createMockClient();
+    let rejectDelete!: (err: Error) => void;
+    const deleteSpy = vi.spyOn(client, "deleteSession").mockImplementation(
+      () =>
+        new Promise((_resolve, reject) => {
+          rejectDelete = reject;
+        }),
+    );
+    const { actions } = await actionsFor({ ...session("s-search"), status: "idle" }, client);
+    const first = actions.deleteSession();
+    const second = actions.deleteSession();
+    expect(second).toBe(first);
+    await waitFor(() => expect(deleteSpy).toHaveBeenCalledTimes(1));
+    expect(isDeletingSessionLocally("s-search")).toBe(true);
+
+    rejectDelete(new Error("delete refused"));
+    const results = await Promise.all([first, second]);
+    expect(results).toEqual(["delete refused", "delete refused"]);
+    expect(isDeletingSessionLocally("s-search")).toBe(false);
+  });
+
+  it("pre-blocks delete for queued, starting, running, and waiting sessions with a busy reason", async () => {
+    for (const status of ["queued", "starting", "running", "waiting"] as const) {
+      const client = createMockClient();
+      const deleteSpy = vi.spyOn(client, "deleteSession");
+      const { actions, unmount } = await actionsFor({ ...session("s-search"), status }, client);
+      expect(actions.deleteBlocked).toBe(
+        "This conversation is still busy. Stop it first before deleting.",
+      );
+      expect(await actions.deleteSession()).toBe(actions.deleteBlocked);
+      expect(deleteSpy).not.toHaveBeenCalled();
+      unmount();
+    }
+    const { actions: idleActions } = await actionsFor({ ...session("s-search"), status: "idle" });
+    expect(idleActions.deleteBlocked).toBeNull();
   });
 });
 

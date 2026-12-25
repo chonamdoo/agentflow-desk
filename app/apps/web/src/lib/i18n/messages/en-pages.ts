@@ -2248,5 +2248,6 @@ export const enPages = {
   "sessionMenu.deleteDone": "Conversation deleted",
   "sessionMenu.deleteFailed": "Couldn't delete the conversation",
   "sessionMenu.deletedElsewhere": "This conversation was deleted on another device",
+  "sessionMenu.deleteBusy": "This conversation is still busy. Stop it first before deleting.",
   "sessionMenu.deleting": "Deleting…",
 } as const;

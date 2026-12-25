@@ -50,6 +50,10 @@ export function DeleteSessionDialog({
           <p role="alert" className="text-[length:var(--t-2xs)] text-[var(--failed)]">
             {error}
           </p>
+        ) : actions.deleteBlocked && !actions.deleting ? (
+          <p role="status" className="text-[length:var(--t-2xs)] text-muted-foreground">
+            {actions.deleteBlocked}
+          </p>
         ) : null}
         <AlertDialogFooter>
           <AlertDialogCancel disabled={actions.deleting}>{t("ambient.cancel")}</AlertDialogCancel>
