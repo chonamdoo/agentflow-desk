@@ -612,7 +612,8 @@ impl DeskDb {
                             let mut payload = serde_json::from_str::<Value>(&raw_payload)
                                 .unwrap_or_else(|_| json!({}));
                             let event_type: String = row.get(2)?;
-                            if matches!(event_type.as_str(), "project.created" | "project.updated") {
+                            if matches!(event_type.as_str(), "project.created" | "project.updated")
+                            {
                                 if let Some(Value::String(slug)) =
                                     payload.pointer_mut("/project/slug")
                                     && let std::borrow::Cow::Owned(alias) =
