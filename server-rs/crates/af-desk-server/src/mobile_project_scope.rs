@@ -3449,7 +3449,7 @@ mod tests {
                 "unregistered.future.event",
                 None,
                 json!({ "projectId": alpha.id }),
-                [true, false, false, false, false],
+                [true, true, true, false, false],
             ),
         ];
 

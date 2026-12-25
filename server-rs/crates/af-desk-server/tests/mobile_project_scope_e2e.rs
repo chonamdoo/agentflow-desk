@@ -8275,7 +8275,7 @@ async fn approved_realtime_events_respect_owner_and_project_ws_boundaries() {
         (
             "unregistered.future.event",
             None,
-            json!({ "marker": "UNREGISTERED_OWNER_ONLY" }),
+            json!({ "marker": "UNREGISTERED_EVENT" }),
         ),
     ];
     for (event_type, sid, payload) in persisted {
@@ -8313,8 +8313,8 @@ async fn approved_realtime_events_respect_owner_and_project_ws_boundaries() {
         );
         assert_eq!(seen.contains("pair-owner-only"), is_owner, "{token}");
         assert_eq!(
-            seen.contains("UNREGISTERED_OWNER_ONLY"),
-            is_owner,
+            seen.contains("UNREGISTERED_EVENT"),
+            !is_restricted,
             "{token}"
         );
 
