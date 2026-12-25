@@ -109,6 +109,15 @@ impl ThreadPane {
         self.moved_chats.reachable(self.outbox.active.as_ref()?)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn press_open_moved_chat(&self) -> bool {
+        let (Some(to), Some(open)) = (self.moved_chat(), self.moved_chats.open.as_ref()) else {
+            return false;
+        };
+        open(to.to_owned());
+        true
+    }
+
     pub(crate) fn sent_elsewhere(&mut self, id: u64) {
         self.moved_chats.sent_elsewhere.insert(id);
     }

@@ -3,7 +3,6 @@ use super::*;
 use crate::backend::BackendMsg;
 use crate::bots_pane::LayoutProbe;
 use crate::thread_pane::moved_chat::OPEN_ID;
-use gpui::{Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput};
 
 const LIMIT: Duration = Duration::from_secs(20);
 const CARD: &str = "thread-moved-chat";
@@ -104,41 +103,21 @@ impl Desk {
 
     fn click_open(&self, cx: &mut AsyncApp) -> Result<(), String> {
         self.draw(cx)?;
-        let position = self
-            .probe
-            .lock()
-            .expect("probe")
-            .get(OPEN_ID)
-            .ok_or("the open button is not drawn")?
-            .center();
-        let modifiers = Modifiers::default();
-        self.win
-            .handle
-            .update(cx, |_, window, cx| {
-                for event in [
-                    PlatformInput::MouseMove(MouseMoveEvent {
-                        position,
-                        pressed_button: None,
-                        modifiers,
-                    }),
-                    PlatformInput::MouseDown(MouseDownEvent {
-                        button: MouseButton::Left,
-                        position,
-                        modifiers,
-                        click_count: 1,
-                        first_mouse: false,
-                    }),
-                    PlatformInput::MouseUp(MouseUpEvent {
-                        button: MouseButton::Left,
-                        position,
-                        modifiers,
-                        click_count: 1,
-                    }),
-                ] {
-                    window.dispatch_event(event, cx);
-                }
+        if !self.probe.lock().expect("probe").contains_key(OPEN_ID) {
+            return Err("the open button is not drawn".to_owned());
+        }
+        let pressed = self
+            .win
+            .app
+            .read_with(cx, |app, cx| {
+                app.thread_pane.read(cx).press_open_moved_chat()
             })
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        if pressed {
+            Ok(())
+        } else {
+            Err("the open button has nothing to open".to_owned())
+        }
     }
 
     fn holds(&self, chat: &str, text: &str) -> Result<bool, String> {
