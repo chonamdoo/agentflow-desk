@@ -147,7 +147,7 @@ fn without_provider_details(row: &Value) -> Value {
     Value::Object(row)
 }
 
-fn open_db(harness: &SandboxHarness) -> Connection {
+pub(super) fn open_db(harness: &SandboxHarness) -> Connection {
     Connection::open_with_flags(
         harness.data_dir.join("agentflow.db"),
         OpenFlags::SQLITE_OPEN_READ_ONLY,

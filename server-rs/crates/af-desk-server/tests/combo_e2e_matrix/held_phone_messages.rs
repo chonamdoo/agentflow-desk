@@ -8,7 +8,8 @@ use http::{Method, StatusCode};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 
-use super::send_waiting_message_now::{call_as, open_db};
+use super::live_tool_calls::open_db;
+use super::send_waiting_message_now::call_as;
 use crate::common::sandbox_env::{SANDBOX_TOKEN, SandboxHarness};
 use crate::common::waiting_messages::{answer, answers_when_idle, calls, install, snapshot};
 
@@ -121,35 +122,27 @@ fn assert_no_device_id_leak(value: &Value, secret_ids: &[&str], label: &str) {
 
 fn max_event_seq(harness: &SandboxHarness) -> i64 {
     open_db(harness)
-        .with_conn(|conn| {
-            let seq: i64 =
-                conn.query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |r| r.get(0))?;
-            Ok(seq)
-        })
+        .query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |r| r.get(0))
         .expect("max seq")
 }
 
 fn events_after(harness: &SandboxHarness, after_seq: i64) -> Vec<(String, Value)> {
-    open_db(harness)
-        .with_conn(|conn| {
-            let mut stmt =
-                conn.prepare("SELECT type, payload FROM events WHERE seq > ?1 ORDER BY seq ASC")?;
-            let rows = stmt
-                .query_map([after_seq], |r| {
-                    let event_type: String = r.get(0)?;
-                    let raw: String = r.get(1)?;
-                    Ok((event_type, raw))
-                })?
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok(rows
-                .into_iter()
-                .map(|(event_type, raw)| {
-                    let payload = serde_json::from_str(&raw).unwrap_or(Value::Null);
-                    (event_type, payload)
-                })
-                .collect())
-        })
-        .expect("events after")
+    let db = open_db(harness);
+    let mut stmt = db
+        .prepare("SELECT type, payload FROM events WHERE seq > ?1 ORDER BY seq ASC")
+        .expect("events query");
+    stmt.query_map([after_seq], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    })
+    .expect("event rows")
+    .map(|row| {
+        let (event_type, raw) = row.expect("event row");
+        (
+            event_type,
+            serde_json::from_str(&raw).unwrap_or(Value::Null),
+        )
+    })
+    .collect()
 }
 
 fn assert_held_inbox_item(item: &Value, expected_id: &str) {
