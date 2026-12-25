@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 use super::webhook_wake::{
     WebhookRateLimiter, check_webhook_sender_policy, resolve_bound_bots_for_connector,
 };
+use crate::approved_recall::RecallProjectScope;
 use crate::bot_chat_runner::{bot_turn_provider_rejection, resolve_bot_provider};
 use crate::features::read_api::registry::Registry;
 use crate::providers::BotTurnContext;
@@ -91,7 +92,10 @@ impl ChannelHandoff {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ChannelJobPayload {
+    #[serde(default)]
+    pub provider: String,
     pub sender_id: String,
+    pub sender_name: Option<String>,
     pub channel_id: String,
     pub ask: ChannelAsk,
 }
@@ -150,10 +154,14 @@ fn allowlist_admits(
     ))
 }
 
-fn sender_may_reach(
-    binding: &Value,
-    message: &ChannelMessage,
-) -> Result<(), (&'static str, &'static str)> {
+type ChannelRefusal = (&'static str, &'static str);
+
+const OUT_OF_SENDER_SCOPE: ChannelRefusal = (
+    "insufficient_channel_scope",
+    "Paired sender is not permitted to reach this bot or project",
+);
+
+fn binding_admits(binding: &Value, message: &ChannelMessage) -> Result<(), ChannelRefusal> {
     let owner_only = binding.get("ownerOnlyChat").and_then(Value::as_bool) != Some(false);
     if owner_only && !message.sender.is_owner {
         return Err((
@@ -167,6 +175,76 @@ fn sender_may_reach(
         Err(refusal) => return Err(refusal),
     }
     allowlist_admits(&binding["allowlist"], message)
+}
+
+fn sender_may_reach(
+    db: &DeskDb,
+    binding: &Value,
+    bot_id: &str,
+    message: &ChannelMessage,
+    scope: &RecallProjectScope,
+    aliases: &Registry,
+) -> Result<Result<(), ChannelRefusal>, DbError> {
+    if let Err(refusal) = binding_admits(binding, message) {
+        return Ok(Err(refusal));
+    }
+    if let ChannelAsk::BoardStatus { projects } = &message.ask {
+        if !message.sender.scopes.iter().any(|s| s == "board:read") {
+            return Ok(Err(OUT_OF_SENDER_SCOPE));
+        }
+        let asks_within_scope = projects
+            .as_deref()
+            .is_some_and(|ids| ids.iter().all(|id| scope.allows(Some(id), aliases)));
+        if scope.is_restricted() && !asks_within_scope {
+            return Ok(Err(OUT_OF_SENDER_SCOPE));
+        }
+    }
+    let bot = db.get_bot(bot_id)?;
+    let project_id = bot.get("projectId").and_then(Value::as_str);
+    Ok(if scope.allows_or_projectless(project_id, aliases) {
+        Ok(())
+    } else {
+        Err(OUT_OF_SENDER_SCOPE)
+    })
+}
+
+pub(crate) fn queued_sender_may_still_reach(
+    db: &DeskDb,
+    job: &WebhookBotWakeJobRecord,
+    payload: &ChannelJobPayload,
+) -> Result<Result<(), ChannelRefusal>, DbError> {
+    let Some(sender) = db.find_active_channel_pairing(&payload.provider, &payload.sender_id)?
+    else {
+        return Ok(Err((
+            "sender_not_paired",
+            "Inbound sender does not have an active channel pairing",
+        )));
+    };
+    let Some(binding) = db
+        .list_bot_channel_bindings(&job.bot_id)?
+        .into_iter()
+        .find(|binding| {
+            binding.get("connectorId").and_then(Value::as_str) == Some(job.connector_id.as_str())
+        })
+    else {
+        return Ok(Err((
+            "no_bound_bot",
+            "Bot is no longer bound to this channel",
+        )));
+    };
+    let scope = RecallProjectScope::from_allowed(sender.allowed_projects.clone());
+    let aliases = scope.aliases_in(db)?;
+    let message = ChannelMessage {
+        provider: payload.provider.clone(),
+        connector_id: Some(job.connector_id.clone()),
+        channel_id: payload.channel_id.clone(),
+        message_id: None,
+        raw_text: String::new(),
+        ask: payload.ask.clone(),
+        sender,
+        sender_name: payload.sender_name.clone(),
+    };
+    sender_may_reach(db, &binding, &job.bot_id, &message, &scope, &aliases)
 }
 
 struct ChannelTarget {
@@ -208,6 +286,8 @@ fn find_targets(
     let mut saw_stopped = false;
     let mut saw_unavailable = false;
     let mut saw_direct_api = false;
+    let scope = RecallProjectScope::from_allowed(message.sender.allowed_projects.clone());
+    let aliases = scope.aliases_in(db)?;
     for connector in db.list_connectors_rich()? {
         if connector.id != message.provider && connector.kind != message.provider {
             continue;
@@ -236,7 +316,9 @@ fn find_targets(
             if targets.iter().any(|target| target.bot_id == bot_id) {
                 continue;
             }
-            if let Err((code, reason)) = sender_may_reach(&binding, message) {
+            if let Err((code, reason)) =
+                sender_may_reach(db, &binding, bot_id, message, &scope, &aliases)?
+            {
                 refused.get_or_insert(ChannelHandoff::Refused(code, reason));
                 continue;
             }
@@ -415,7 +497,9 @@ pub(crate) fn hand_channel_message_to_bots(
 
     let provider = format!("{CHANNEL_DELIVERY_PREFIX}{}", message.provider);
     let payload_json = serde_json::to_string(&ChannelJobPayload {
+        provider: message.provider.clone(),
         sender_id: message.sender.sender_id.clone(),
+        sender_name: message.sender_name.clone(),
         channel_id: message.channel_id.clone(),
         ask: message.ask.clone(),
     })?;
