@@ -104,10 +104,7 @@ function AccountUnavailableTurnFooter({
   row: Extract<Row, { type: "turn-end" }>;
   sessionId: string;
 }) {
-  const showOwnCard = useChatAccountUnavailableForTurn(
-    sessionId,
-    row.latest ? row.turn.id : null,
-  );
+  const showOwnCard = useChatAccountUnavailableForTurn(sessionId, row.latest ? row.turn.id : null);
   return (
     <TurnFooter
       row={showOwnCard ? row : { ...row, cardErrorCode: undefined }}
