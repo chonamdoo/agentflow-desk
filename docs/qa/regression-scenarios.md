@@ -55,7 +55,7 @@ cargo test --locked --manifest-path experiments/desk-gpui/Cargo.toml -p desk-gpu
 
 | ID | 점검 항목 | 확인 경로 / 조건 | 합격 기준 |
 |---|---|---|---|
-| **SK-1** | `coding-and-review-principles@1.1.0` 불변성 및 비노출 | `git diff HEAD -- skills/desk/coding-and-review-principles/1.0.0/SKILL.md`, `GET /api/agent-config/skills`, `desk-skills` stdio JSON-RPC (`initialize`, `tools/list`, `skills_get`) | `1.0.0` 파일 diff `0건`. UI 스킬 목록 API에서 `coding-and-review-principles`와 `database-design`이 숨김·읽기 전용으로 유지된다(`count=0` 또는 미노출). `skills_get`은 영문 전용 `coding-and-review-principles@1.1.0`(10 Core Checks + 8 Design Principles)을 반환한다. |
+| **SK-1** | `coding-and-review-principles@1.2.0` 불변성 및 비노출 | `git diff HEAD -- skills/desk/coding-and-review-principles/1.0.0/SKILL.md skills/desk/coding-and-review-principles/1.1.0/SKILL.md`, `GET /api/agent-config/skills`, `desk-skills` stdio JSON-RPC (`initialize`, `tools/list`, `skills_get`) | `1.0.0`·`1.1.0` 파일 diff `0건`. UI 스킬 목록 API에서 `coding-and-review-principles`와 `database-design`이 숨김·읽기 전용으로 유지된다(`count=0` 또는 미노출). `skills_get`은 영문 전용 `coding-and-review-principles@1.2.0`(10 Core Checks + 8 Design Principles + No Over-Testing and Test Lifecycle)을 반환한다. |
 | **SK-2** | 프로젝트 규칙 유지와 일반 원칙 선택 | 프로젝트 `.agent-flow/INSTRUCTIONS.md`에 실패 처리 규칙을 적는다. 개발·리뷰·일반 대화에서 기본값, 자동 로드 끄기, 슬래시 명령, `pinnedSkills`를 비교한다. | 기본값과 자동 로드 끄기에서 프로젝트 규칙은 남고 `coding-and-review-principles`는 프롬프트와 해당 턴의 로드 기록에 없다. 직접 요청하면 `owner_pin`으로 한 번 기록한다. `maxAutoSkills=1`일 때도 작업 스킬을 선택할 수 있다. |
 | **SK-3** | `database-design@1.0.0` 양성 매칭 | `desk-skills` `search_skills`에 `"postgresql index deadlock migration"`, `"mongodb redis cache"`, `"디비 스키마 인덱스 트랜잭션"` 질의 및 `skills_get` 호출 | 관계형·비관계형·한국어 DB 질의 3종 모두 상위 5건 안에 `database-design@1.0.0`이 포함되고 `SKILL.md` 본문이 정상 반환된다. |
 | **SK-4** | `database-design@1.0.0` 비-DB 오탐 0건 | `search_skills`에 `"zod schema"`, `"JSON schema"`, `"GraphQL 스키마"`, `"Explain React hooks"`, `"Fix index.ts"`, `"Update Cargo.lock"`, `"React Native migration"`, `"HTTP browser cache"`, `"UI pagination component"`, `"이미지 캐시 추가"`, `"배열 인덱스 버그"`, `"샌드박스 격리"` 12종 질의 | 12종 모두에서 `database-design`이 반환되지 않는다(오탐 `0건`). |
@@ -76,6 +76,7 @@ cargo test --locked --manifest-path experiments/desk-gpui/Cargo.toml -p desk-gpu
 | **MS-3** | 입력창 모델 변경 후 `@봇 멘션` 전송 | 세션 입력창에서 모델을 변경(예: `Opus 5.5 · 중간`)한 직후 `@봇` 멘션 메시지 전송 | 요청에 변경된 `modelSelection`이 전달되어 봇의 구버전 고정 모델이 아니라 사용자가 선택한 모델로 실행된다. |
 | **MS-4** | 실패 후 모델 변경 → `다시 하기` 및 첨부 보존 | PNG·파일을 첨부한 `@봇` 턴이 실패한 뒤 입력창 모델을 변경하고 `다시 하기` 클릭 | 변경된 모델이 실제 적용되고, 원본 첨부 파일이 유실되지 않는다. 재전송 본문에 화면 표시용 문자열(`📎 파일명 · 📎 파일명`)이 덧붙어 오염되지 않는다. |
 | **MS-5** | 실패(`cli_error`)·`@봇` 턴 직후 후속 지시 맥락 보존 | 1턴 일반 대화 → 2턴 실패(`cli_error`) 또는 `@봇` 멘션 + 첨부 → 모델 또는 프로바이더 전환 → 3턴 `"지시한거 다시 실행해줘"` 전송 | 이전 CLI `resume_token`만 이어받아 2턴을 잊어버리지 않는다. 직전 사용자 지시와 첨부 정보(파일명·저장 경로)가 다음 턴에 전달되어 2턴 요청을 정상 인지한다. |
+| **MS-6** | 대화 계정 비활성화·삭제 시 `account_unavailable` 안내와 초안 보존 | 대화에서 쓰던 계정을 끈 뒤 메시지·후속 제안·`Retry`·선택지 답 전송(`409 account_unavailable`), 줄 선 말의 마지막 턴 실패, `@봇` 계정만 꺼진 경우, 쓰던 계정 재활성화 후 30초 경과, 오른쪽 옆 대화에서 `계정 고르기` 클릭 | 적은 글이 입력창에 남고 오류 토스트 대신 안내와 `계정 고르기`·`계정 관리`(켜진 계정이 없으면 `계정 추가`·`꺼 둔 계정 보기`, `/settings/providers`)가 표시된다. 다른 계정을 고르거나 쓰던 계정을 다시 켜면(30초 지나도) 안내가 사라지고, 다시 끄고 목록이 갱신되면 다시 뜬다. `@봇` 계정만 꺼진 경우와 지난 턴 실패는 서버 오류 문구 그대로 표시되며, 오른쪽 옆 대화의 `계정 고르기`는 `/sessions/$sessionId`로 이동한다. |
 
 - [ ] **MS-1 ~ MS-5** 서버 단위·통합 테스트 및 GPUI 재전송 경로 확인 완료
 

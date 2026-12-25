@@ -688,6 +688,7 @@ test.describe("C23 web board against real af-desk-server with external af-stub e
     await expect(truthCard.getByTestId("af-card-state")).toHaveText("WORKING");
     await expect(truthCard.getByTestId("af-card-run-done-missing")).toBeVisible();
     await expect(truthCard.getByTestId("af-action-publish")).toHaveCount(0);
+    await expect(truthCard.getByTestId("af-action-gc")).toHaveCount(0);
 
     const missingRunCard = page.getByTestId("af-card-card:c23-ready-no-run");
     await expect(missingRunCard).toHaveAttribute("data-run-done", "false");

@@ -159,6 +159,7 @@ struct RoomRequestRefused: Error {
 public struct RoomRetryRejected: Error {
     public let cause: DomainError
     public let draft: RoomComposerDraft
+    public let hadMaterial: Bool
 }
 
 public struct RoomDeliveryConfirmed: Error {
@@ -322,8 +323,7 @@ actor RoomOutbox {
         confirmations.clearConfirmations(storageScope: storageScope, owner: key.owner, slot: key.context.slot)
     }
 
-    private func restoredDraft(_ data: Data) throws -> RoomComposerDraft {
-        let sent = try JSONDecoder().decode(SendRoomMessageRequestDTO.self, from: data)
+    private func restoredDraft(_ sent: SendRoomMessageRequestDTO) -> RoomComposerDraft {
         let attachments = (sent.attachments ?? []).map { item in
             let padding = item.dataBase64.suffix(2).filter { $0 == "=" }.count
             return ChatAttachmentDraft(
@@ -454,8 +454,12 @@ actor RoomOutbox {
                 throw RoomDeliveryDeferred(cause: error, record: record)
             }
             if retry != nil {
-                if case .serverRefused(let code, _) = refusal, ["turn_seq_conflict", "room_not_active"].contains(code) {
-                    throw RoomRetryRejected(cause: refusal, draft: try restoredDraft(body))
+                if case .serverRefused(let code, _) = refusal, code != "room_sender_changed",
+                   AgentFlowAPIClient.roomPreExecutionConflictCodes.contains(code) {
+                    let sent = try JSONDecoder().decode(SendRoomMessageRequestDTO.self, from: body)
+                    throw RoomRetryRejected(
+                        cause: refusal, draft: restoredDraft(sent), hadMaterial: sent.materialRef != nil
+                    )
                 }
                 throw RoomDeliveryDeferred(cause: refusal, record: record)
             }

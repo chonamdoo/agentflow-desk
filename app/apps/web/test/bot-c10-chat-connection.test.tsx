@@ -1324,6 +1324,25 @@ describe("C10 1:1 bot chat instructions, tone, live progress, and speaker separa
     };
   }
 
+  it("reads the open bot again once drafts are verified after the server restarts", async () => {
+    const page = mountBotPage();
+    await page.ready();
+    page.server.rows = [...page.server.rows, page.row("m-after", 3, "assistant")];
+    act(() => {
+      useConnectionStore.setState({
+        hostInstanceId: "host-2",
+        draftScope: null,
+        checkingDrafts: true,
+      });
+    });
+    await waitFor(() => expect(screen.queryByTestId("bot-chat-msg-m-0")).toBeNull());
+    act(() => {
+      useConnectionStore.setState({ draftScope: VERIFIED_SCOPE, checkingDrafts: false });
+    });
+    await waitFor(() => expect(screen.getByTestId("bot-chat-msg-m-after")).toBeTruthy());
+    page.view.unmount();
+  });
+
   const otherConversationReply = {
     ok: true,
     conversationId: "conv-other",

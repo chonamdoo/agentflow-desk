@@ -103,8 +103,9 @@ test("an answer can be quoted or asked about on the side while the chat stays as
     await side.getByRole("button", { name: "전송", exact: true }).click();
     await expect(side.getByText("정원에서 신청한 사람 수를 빼요.", { exact: true })).toBeVisible();
     await page.screenshot({ path: info.outputPath("side-chat.png") });
-    const asideCall = readFileSync(join(bin, "calls"), "utf8").slice(beforeAside);
-    expect(asideCall).toContain("마감일이 없으면?");
+    const readAsideCall = () => readFileSync(join(bin, "calls"), "utf8").slice(beforeAside);
+    await expect.poll(readAsideCall).toContain("마감일이 없으면?");
+    const asideCall = readAsideCall();
     expect(asideCall).toContain("남은 자리는 어떻게 계산해?");
     expect(await turnCount(session.id)).toBe(1);
     await expect(box).toHaveValue("> 정원에서 신청한 사람 수를 빼요.\n\n");

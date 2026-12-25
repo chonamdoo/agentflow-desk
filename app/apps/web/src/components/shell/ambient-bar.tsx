@@ -27,7 +27,7 @@ import { Hotkey } from "@/components/common/bits";
 import { useNow } from "@/components/factory-view/hooks";
 import { Button } from "@/components/ui/button";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
-import { useRateLimits, useUsageReport } from "@/components/usage/api";
+import { usageKeys, useRateLimits, useUsageReport } from "@/components/usage/api";
 import {
   currentLimit,
   localTzOffsetMinutes,
@@ -519,6 +519,11 @@ export function AmbientStatusFooter({
   useEffect(() => {
     let cancelled = false;
     let midnightTimer: ReturnType<typeof setTimeout> | null = null;
+    let usageInvalidateTimer: ReturnType<typeof setTimeout> | null = null;
+    let currentToday = {
+      day: localIsoDate(new Date()),
+      tzOffsetMinutes: localTzOffsetMinutes(new Date()),
+    };
 
     const clearMidnightTimer = () => {
       if (midnightTimer !== null) {
@@ -527,15 +532,36 @@ export function AmbientStatusFooter({
       }
     };
 
+    const clearUsageInvalidateTimer = () => {
+      if (usageInvalidateTimer !== null) {
+        clearTimeout(usageInvalidateTimer);
+        usageInvalidateTimer = null;
+      }
+    };
+
     const updateTodayWindow = () => {
       const now = new Date();
-      const nextDay = localIsoDate(now);
-      const nextOffset = localTzOffsetMinutes(now);
+      const next = { day: localIsoDate(now), tzOffsetMinutes: localTzOffsetMinutes(now) };
+      currentToday = next;
       setTodayWindow((prev) =>
-        prev.day === nextDay && prev.tzOffsetMinutes === nextOffset
-          ? prev
-          : { day: nextDay, tzOffsetMinutes: nextOffset },
+        prev.day === next.day && prev.tzOffsetMinutes === next.tzOffsetMinutes ? prev : next,
       );
+    };
+
+    const scheduleTodayUsageInvalidate = () => {
+      clearUsageInvalidateTimer();
+      usageInvalidateTimer = setTimeout(() => {
+        usageInvalidateTimer = null;
+        if (cancelled) return;
+        void queryClient.invalidateQueries({
+          queryKey: usageKeys.report({
+            from: currentToday.day,
+            to: currentToday.day,
+            tzOffsetMinutes: currentToday.tzOffsetMinutes,
+          }),
+          exact: true,
+        });
+      }, 250);
     };
 
     const scheduleNextMidnight = () => {
@@ -560,17 +586,12 @@ export function AmbientStatusFooter({
       if (isAgentEnvelope(env)) {
         if (env.payload.type === "turn.completed" || env.payload.type === "usage.updated") {
           syncToday();
-          void queryClient.invalidateQueries({ queryKey: ["usage", "report"] });
+          scheduleTodayUsageInvalidate();
         }
         return;
       }
       if (env.type === "provider.failover") {
         setLastFailover(env.payload);
-        return;
-      }
-      if (env.type === "session.updated" || env.type === "automation_run.updated") {
-        syncToday();
-        void queryClient.invalidateQueries({ queryKey: ["usage", "report"] });
       }
     });
     const onVisible = () => {
@@ -581,6 +602,7 @@ export function AmbientStatusFooter({
     return () => {
       cancelled = true;
       clearMidnightTimer();
+      clearUsageInvalidateTimer();
       offLive();
       window.removeEventListener("focus", syncToday);
       document.removeEventListener("visibilitychange", onVisible);

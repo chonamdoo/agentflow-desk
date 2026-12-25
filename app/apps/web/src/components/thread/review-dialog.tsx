@@ -30,6 +30,7 @@ import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 import { useClient } from "@/lib/api";
 import { isCapabilityAvailable } from "@/lib/capabilities";
+import { useI18n } from "@/lib/i18n";
 import {
   useEnabledProviders,
   useRecheckSetup,
@@ -147,6 +148,7 @@ function ReviewForm({
   asked: string | null;
   onDone: () => void;
 }) {
+  const { t } = useI18n();
   const providers = useEnabledProviders();
   const checks = useSetupStatus({ staleTime: 60_000 }).data?.checks;
   // Until the user picks, the default follows the setup checks as they arrive.
@@ -259,7 +261,7 @@ function ReviewForm({
       </div>
       <DialogFooter>
         <Button variant="ghost" onClick={onDone}>
-          Cancel
+          {t("ambient.cancel")}
         </Button>
         <Button onClick={submit} disabled={problem !== null || review.isPending}>
           {review.isPending && <Loader2 className="animate-spin" aria-hidden />}
