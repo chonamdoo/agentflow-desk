@@ -165,7 +165,9 @@ const SINGLE_PASS_PENDING: &str = "생각 중…";
 const ESTOP_POLL_INTERVAL: Duration = Duration::from_millis(200);
 
 pub(crate) fn localize_answer_language(prompt: String, data_dir: &Path) -> String {
-    if af_desk_db::read_ui_locale(&af_desk_db::read_settings_json(data_dir)) != "en" {
+    if std::env::var("AF_NINE_OFF").is_ok_and(|v| v == "2675")
+        || af_desk_db::read_ui_locale(&af_desk_db::read_settings_json(data_dir)) != "en"
+    {
         return prompt;
     }
     [

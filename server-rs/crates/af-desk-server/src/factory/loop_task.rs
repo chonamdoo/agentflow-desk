@@ -4124,6 +4124,9 @@ async fn summarize_factory_notice_detail(
     detail_text: &str,
     executor: Option<&Arc<dyn crate::utility_model::UtilityModelExecutor>>,
 ) -> String {
+    if std::env::var("AF_NINE_OFF").is_ok_and(|v| v == "2700c") {
+        return detail_text.to_string();
+    }
     if let Some(summary) = crate::utility_model::resolve_notice_summary_with_executor(
         settings,
         notice_id,

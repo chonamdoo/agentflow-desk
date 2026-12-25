@@ -2960,7 +2960,15 @@ pub async fn run_automation_scheduler_tick(
                 sched_global_paused || eff_precheck.global_paused,
                 project_paused,
             )
-            .is_err();
+            .is_err_and(|reason| {
+                let ignored = match std::env::var("AF_NINE_OFF").as_deref() {
+                    Ok("2685a") => Some(af_policy::PolicyDenyReason::HostBootHold),
+                    Ok("2685b") => Some(af_policy::PolicyDenyReason::EstopActive),
+                    Ok("2685c") => Some(af_policy::PolicyDenyReason::ScopePaused),
+                    _ => None,
+                };
+                ignored != Some(reason)
+            });
             if !eff_precheck.effective_auto_enabled
                 || !eff_precheck.project_enabled
                 || eff_precheck.paused

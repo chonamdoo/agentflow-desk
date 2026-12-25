@@ -911,8 +911,9 @@ pub(crate) fn spawn_post_turn_utility_jobs(
             .and_then(Result::ok)
             .flatten()
         };
-        if first_line_title.is_some()
-            || is_default_session_title(initial_title.as_deref().unwrap_or(""))
+        if !std::env::var("AF_NINE_OFF").is_ok_and(|v| v == "2700a")
+            && (first_line_title.is_some()
+                || is_default_session_title(initial_title.as_deref().unwrap_or("")))
         {
             let title_key = format!(
                 "turn:{turn_id_owned}:{}",
@@ -968,7 +969,7 @@ pub(crate) fn spawn_post_turn_utility_jobs(
             .pointer("/followups/enabled")
             .and_then(Value::as_bool)
             .unwrap_or(true);
-        if followups_enabled {
+        if followups_enabled && !std::env::var("AF_NINE_OFF").is_ok_and(|v| v == "2700b") {
             let followup_key = format!("turn:{turn_id_owned}:{}", UtilityJob::Followups.as_key());
             let followup_caller = UtilityCaller {
                 session_id: Some(session_id.clone()),

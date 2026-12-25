@@ -1491,17 +1491,20 @@ impl AfAttachSupervisor {
         let Ok(board) = parse_all_board_snapshot(&board_out.stdout) else {
             return AttachTickReport::default();
         };
-        self.queue.spawn_round(QueueRound {
-            all_board: board_out.stdout,
-            host_id: host_id.clone(),
-            home_dir: self.home_dir.clone(),
-            db: self.db.clone(),
-            orchestration: self.orchestration.clone(),
-            host_mode: self.host_mode.clone(),
-            publish_credential: self.publish_credential.clone(),
-            stops: [self.shutdown_rx.clone(), self.local_stop_tx.subscribe()],
-            wake: Arc::clone(&self.wake),
-        });
+        let queue_off = std::env::var("AF_NINE_OFF").is_ok_and(|v| v == "2659");
+        if !queue_off {
+            self.queue.spawn_round(QueueRound {
+                all_board: board_out.stdout,
+                host_id: host_id.clone(),
+                home_dir: self.home_dir.clone(),
+                db: self.db.clone(),
+                orchestration: self.orchestration.clone(),
+                host_mode: self.host_mode.clone(),
+                publish_credential: self.publish_credential.clone(),
+                stops: [self.shutdown_rx.clone(), self.local_stop_tx.subscribe()],
+                wake: Arc::clone(&self.wake),
+            });
+        }
 
         let present_runs = collect_board_runs(&board);
         let existing_worktrees = collect_existing_worktrees(&board);

@@ -1974,7 +1974,9 @@ pub(crate) async fn poll_session_pr_feedback_once_with_executor(
             util_executor,
         )
         .await;
-        if let Some(summary) = notice_summary {
+        if let Some(summary) =
+            notice_summary.filter(|_| !std::env::var("AF_NINE_OFF").is_ok_and(|v| v == "2700d"))
+        {
             for (sid, _, inbox_item_id) in &created {
                 let db_enrich = Arc::clone(&runtime.db);
                 let sid_en = sid.clone();

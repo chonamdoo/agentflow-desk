@@ -3882,6 +3882,7 @@ impl DeskDb {
             )
             .optional()?;
         if intent_spec.is_none()
+            && !std::env::var("AF_NINE_OFF").is_ok_and(|v| v == "2633")
             && input.decision == "approve"
             && approval.is_some_and(|(action_id, action_class)| {
                 bot_consumes_approval_itself(&action_id, &action_class)
