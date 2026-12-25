@@ -976,7 +976,7 @@ export function NewSessionStarters({
                           {item.title}
                         </p>
                         <p className="text-3xs text-[var(--fg3)]">
-                          {copy.issueDetailLastCheckedLabel} {ago(checkedTimestamp)}
+                          {copy.issueDetailLastCheckedLabel} {ago(checkedTimestamp, lang)}
                           {item.linkedSessionCount > 0
                             ? ` · ${copy.issueDetailLinkedSessions(item.linkedSessionCount)}`
                             : ""}
@@ -1058,7 +1058,7 @@ export function NewSessionStarters({
                     </span>
                     <span>
                       {copy.issueDetailLastCheckedLabel}:{" "}
-                      {ago(starterIssuesData?.syncedAt ?? selectedIssue.lastActivityAt)}
+                      {ago(starterIssuesData?.syncedAt ?? selectedIssue.lastActivityAt, lang)}
                     </span>
                     {selectedIssue.latestSessionTitle && (
                       <span className="truncate">{selectedIssue.latestSessionTitle}</span>

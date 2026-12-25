@@ -1,9 +1,9 @@
 package com.agentflow.mobile.domain.repository
 
-import com.agentflow.mobile.core.model.AccountFailoverProvider
 import com.agentflow.mobile.core.model.ChatModelOption
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.ProjectSessionSummary
+import com.agentflow.mobile.core.model.ProviderId
 import com.agentflow.mobile.core.model.RegisteredProject
 
 data class ImageEngine(val id: String, val label: String, val available: Boolean, val active: Boolean)
@@ -26,7 +26,7 @@ sealed interface WorkspaceEdit {
     data class Rename(val session: String, val title: String) : WorkspaceEdit
     data class Archive(val session: String, val restore: Boolean) : WorkspaceEdit
     data class DailyAlert(val limit: Double) : WorkspaceEdit
-    data class Account(val provider: AccountFailoverProvider, val label: String) : WorkspaceEdit
+    data class Account(val provider: ProviderId, val label: String) : WorkspaceEdit
     data class Image(val engine: String) : WorkspaceEdit
 }
 
@@ -111,4 +111,6 @@ interface Workspace {
     suspend fun archive(host: HostProfile, project: String, cursor: String?): Result<WorkspacePage<ProjectSessionSummary>>
     suspend fun vision(host: HostProfile, project: String): Result<String>
     suspend fun edit(host: HostProfile, change: WorkspaceEdit): Result<String>
+    suspend fun archiveSession(host: HostProfile, session: String): Result<SessionArchive> =
+        edit(host, WorkspaceEdit.Archive(session, restore = false)).map { SessionArchive(it, null) }
 }

@@ -242,6 +242,19 @@ export const RoutineSafeDryRunResultSchema = z.strictObject({
 });
 export type RoutineSafeDryRunResult = z.infer<typeof RoutineSafeDryRunResultSchema>;
 
+export const ParsedScheduleSchema = z.object({
+  title: z.string(),
+  promptMd: z.string(),
+  scheduleMode: z.enum(["daily", "weekdays", "weekly", "monthly", "custom"]),
+  timeOfDay: z.string().nullable(),
+  daysOfWeek: z.array(z.number().int().min(0).max(6)).nullable(),
+  dayOfMonth: z.number().int().min(1).max(31).nullable(),
+  cron: z.string().min(1),
+  deepDrill: z.boolean(),
+  relativeMinutes: z.number().int().nullable(),
+});
+export type ParsedSchedule = z.infer<typeof ParsedScheduleSchema>;
+
 export const BotDraftSuggestedTriggerSchema = z.strictObject({
   label: z.string().min(1).max(160),
   cron: z.string().min(1).max(120).optional(),

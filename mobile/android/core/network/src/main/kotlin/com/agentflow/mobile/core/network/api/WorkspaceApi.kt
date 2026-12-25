@@ -30,7 +30,7 @@ data class ArchivePageDto(val sessions: List<SessionDto>, val nextCursor: String
 data class ProjectCreatedDto(val project: ProjectDto)
 
 @Serializable
-data class SessionResultDto(val session: SessionDto)
+data class SessionResultDto(val session: SessionDto, val worktree: SessionWorktreeDto? = null)
 
 @Serializable
 data class VisionDto(val projectId: String, val vision: String)

@@ -73,10 +73,10 @@ class WorkspaceRepository @Inject constructor(
 
     private fun <T> Response<T>.value(): T {
         if (isSuccessful) return body() ?: throw Rejected("서버에서 결과를 받지 못했습니다.")
-        errorBody()?.close()
+        val refusal = errorBody()?.use { if (code() == 403) runCatching { it.string() }.getOrNull() else null }
         if (code() == 401) throw UnauthorizedSessionException()
         throw Rejected(when (code()) {
-            403 -> "이 기기에는 권한이 없습니다."
+            403 -> refusal?.let(::parseApiError)?.message ?: "이 기기에는 권한이 없습니다."
             404, 409 -> "항목이 바뀌었습니다. 목록을 새로 고치세요."
             else -> "요청을 처리하지 못했습니다 (HTTP ${code()})."
         })
@@ -212,6 +212,10 @@ class WorkspaceRepository @Inject constructor(
         response.engines.map { engine ->
             ImageEngine(engine.id, listOfNotNull(engine.label, engine.defaultModel).joinToString(" · "), engine.available, response.active.engine == engine.id)
         }
+    }
+
+    override suspend fun archiveSession(host: HostProfile, session: String) = request(host, write = true) { binding ->
+        api.archiveSession(binding, session).value().toSessionArchive()
     }
 
     override suspend fun edit(host: HostProfile, change: WorkspaceEdit) = request(host, write = true) { binding ->
