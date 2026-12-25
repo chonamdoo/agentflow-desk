@@ -215,6 +215,16 @@ HELPER_PLIST
   fi
 fi
 
+WEB_APP_ROOT="$REPO_ROOT/app"
+if [ -d "$WEB_DIST_DIR" ]; then
+  WEB_APP_ROOT="${WEB_DIST_DIR%/apps/web/dist}"
+fi
+if ! sh "$SCRIPT_DIR/add-macos-notices.sh" "$APP_DIR" "$REPO_ROOT/server-rs/target/release/af-desk-tools" "$REPO_ROOT" "$WEB_APP_ROOT"; then
+  rm -rf "$APP_DIR"
+  echo "Error: license notices failed; removed $APP_DIR" >&2
+  exit 1
+fi
+
 if command -v codesign >/dev/null 2>&1; then
   sh "$SCRIPT_DIR/sign-macos-app.sh" --app "$APP_DIR"
 elif [ "${SIGN_REQUIRE_DEVELOPER_ID:-0}" = "1" ] || [ -n "${CSC_NAME:-}" ]; then

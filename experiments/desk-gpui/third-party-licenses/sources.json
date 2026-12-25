@@ -1,0 +1,599 @@
+{
+  "cargo:blade-graphics@0.7.1": {
+    "repository": "https://github.com/kvark/blade",
+    "commit": "88b6c64cd7a32dd933acc4e5266808a07143ce84",
+    "found_by": ".cargo_vcs_info.json commit",
+    "files": [
+      {
+        "path": "LICENSE",
+        "text": "texts/kvark-blade-88b6c64cd7/LICENSE"
+      }
+    ]
+  },
+  "cargo:blade-macros@0.3.0": {
+    "repository": "https://github.com/kvark/blade",
+    "commit": "875b9c87e15e83ed48414c094f9a2b3fb189925d",
+    "found_by": ".cargo_vcs_info.json commit",
+    "files": [
+      {
+        "path": "LICENSE",
+        "text": "texts/kvark-blade-875b9c87e1/LICENSE"
+      }
+    ]
+  },
+  "cargo:blade-util@0.3.0": {
+    "repository": "https://github.com/kvark/blade",
+    "commit": "23e378613440513e1045f4e0f7c5979e67645d3b",
+    "found_by": ".cargo_vcs_info.json commit",
+    "files": [
+      {
+        "path": "LICENSE",
+        "text": "texts/kvark-blade-23e3786134/LICENSE"
+      }
+    ]
+  },
+  "cargo:block2@0.6.2": {
+    "repository": "https://github.com/madsmtm/objc2",
+    "commit": "b4167b582b2f75f9a1be75495c41b765344fd03c",
+    "found_by": ".cargo_vcs_info.json commit",
+    "files": [
+      {
+        "path": "LICENSE.md",
+        "text": "texts/madsmtm-objc2-b4167b582b/LICENSE.md"
+      }
+    ],
+    "gap": "the original LICENSE.md names the license but has no license text and no copyright line"
+  },
+  "cargo:dispatch2@0.3.1": {
+    "repository": "https://github.com/madsmtm/objc2",
+    "commit": "8852b424193ca41602281b3d7540d7c8ed51e49a",
+    "found_by": ".cargo_vcs_info.json commit",
+    "files": [
+      {
+        "path": "LICENSE.md",
+        "text": "texts/madsmtm-objc2-8852b42419/LICENSE.md"
+      }
+    ],
+    "gap": "the original LICENSE.md names the license but has no license text and no copyright line"
+  },
+  "cargo:dtor-proc-macro@0.0.5": {
+    "repository": "https://github.com/mmastrac/rust-ctor",
+    "commit": "b05136ac964049a1ee29de763d0b119c42258567",
+    "found_by": ".cargo_vcs_info.json commit",
+    "files": [
+      {
+        "path": "LICENSE-APACHE",
+        "text": "texts/mmastrac-rust-ctor-b05136ac96/LICENSE-APACHE"
+      },
+      {
+        "path": "LICENSE-MIT",
+        "text": "texts/mmastrac-rust-ctor-b05136ac96/LICENSE-MIT"
+      }
+    ]
+  },
+  "cargo:dtor@0.0.6": {
+    "repository": "https://github.com/mmastrac/rust-ctor",
+    "commit": "e8c8b4a82de72311a5257db0502ced728081e745",
+    "found_by": ".cargo_vcs_info.json commit",
+    "files": [
+      {
+        "path": "LICENSE-APACHE",
+        "text": "texts/mmastrac-rust-ctor-e8c8b4a82d/LICENSE-APACHE"
+      },
+      {
+        "path": "LICENSE-MIT",
+        "text": "texts/mmastrac-rust-ctor-e8c8b4a82d/LICENSE-MIT"
+      }
+    ]
+  },
+  "cargo:lyon@1.0.19": {
+    "repository": "https://github.com/nical/lyon",
+    "commit": "56219c95c658d4f39de7b190d98e57d5773ba241",
+    "found_by": ".cargo_vcs_info.json commit",
+    "files": [
+      {
+        "path": "LICENSE-APACHE",
+        "text": "texts/nical-lyon-56219c95c6/LICENSE-APACHE"
+      },
+      {
+        "path": "LICENSE-MIT",
+        "text": "texts/nical-lyon-56219c95c6/LICENSE-MIT"
+      }
+    ]
+  },
+  "cargo:lyon_algorithms@1.0.22": {
+    "repository": "https://github.com/nical/lyon",
+    "commit": "db98d26a1a90076a7a894262dcb51117eef643c8",
+    "found_by": ".cargo_vcs_info.json commit",
+    "files": [
+      {
+        "path": "LICENSE-APACHE",
+        "text": "texts/nical-lyon-db98d26a1a/LICENSE-APACHE"
+      },
+      {
+        "path": "LICENSE-MIT",
+        "text": "texts/nical-lyon-db98d26a1a/LICENSE-MIT"
+      }
+    ]
+  },
+  "cargo:lyon_geom@1.0.20": {
+    "repository": "https://github.com/nical/lyon",
+    "commit": "db98d26a1a90076a7a894262dcb51117eef643c8",
+    "found_by": ".cargo_vcs_info.json commit",
+    "files": [
+      {
+        "path": "LICENSE-APACHE",
+        "text": "texts/nical-lyon-db98d26a1a/LICENSE-APACHE"
+      },
+      {
+        "path": "LICENSE-MIT",
+        "text": "texts/nical-lyon-db98d26a1a/LICENSE-MIT"
+      }
+    ]
+  },
+  "cargo:lyon_path@1.0.19": {
+    "repository": "https://github.com/nical/lyon",
+    "commit": "56219c95c658d4f39de7b190d98e57d5773ba241",
+    "found_by": ".cargo_vcs_info.json commit",
+    "files": [
+      {
+        "path": "LICENSE-APACHE",
+        "text": "texts/nical-lyon-56219c95c6/LICENSE-APACHE"
+      },
+      {
+        "path": "LICENSE-MIT",
+        "text": "texts/nical-lyon-56219c95c6/LICENSE-MIT"
+      }
+    ]
+  },
+  "cargo:lyon_tessellation@1.0.23": {
+    "repository": "https://github.com/nical/lyon",
+    "commit": "db98d26a1a90076a7a894262dcb51117eef643c8",
+    "found_by": ".cargo_vcs_info.json commit",
+    "files": [
+      {
+        "path": "LICENSE-APACHE",
+        "text": "texts/nical-lyon-db98d26a1a/LICENSE-APACHE"
+      },
+      {
+        "path": "LICENSE-MIT",
+        "text": "texts/nical-lyon-db98d26a1a/LICENSE-MIT"
+      }
+    ]
+  },
+  "cargo:match_token@0.35.0": {
+    "repository": "https://github.com/servo/html5ever",
+    "commit": "6db7bbf1c4dfaecd28731950d427e40c8b911bef",
+    "found_by": ".cargo_vcs_info.json commit",
+    "files": [
+      {
+        "path": "LICENSE-APACHE",
+        "text": "texts/servo-html5ever-6db7bbf1c4/LICENSE-APACHE"
+      },
+      {
+        "path": "LICENSE-MIT",
+        "text": "texts/servo-html5ever-6db7bbf1c4/LICENSE-MIT"
+      }
+    ]
+  },
+  "cargo:naga@25.0.1": {
+    "repository": "https://github.com/gfx-rs/wgpu",
+    "commit": "060a779fc5f56560215ea84bda70278cbbd31e72",
+    "found_by": ".cargo_vcs_info.json commit",
+    "files": [
+      {
+        "path": "LICENSE.APACHE",
+        "text": "texts/gfx-rs-wgpu-060a779fc5/LICENSE.APACHE"
+      },
+      {
+        "path": "LICENSE.MIT",
+        "text": "texts/gfx-rs-wgpu-060a779fc5/LICENSE.MIT"
+      }
+    ]
+  },
+  "cargo:objc2-app-kit@0.3.2": {
+    "repository": "https://github.com/madsmtm/objc2",
+    "commit": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b",
+    "found_by": ".cargo_vcs_info.json commit",
+    "files": [
+      {
+        "path": "LICENSE.md",
+        "text": "texts/madsmtm-objc2-7b1abfd750/LICENSE.md"
+      }
+    ],
+    "gap": "the original LICENSE.md names the license but has no license text and no copyright line"
+  },
+  "cargo:objc2-core-foundation@0.3.2": {
+    "repository": "https://github.com/madsmtm/objc2",
+    "commit": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b",
+    "found_by": ".cargo_vcs_info.json commit",
+    "files": [
+      {
+        "path": "LICENSE.md",
+        "text": "texts/madsmtm-objc2-7b1abfd750/LICENSE.md"
+      }
+    ],
+    "gap": "the original LICENSE.md names the license but has no license text and no copyright line"
+  },
+  "cargo:objc2-encode@4.1.0": {
+    "repository": "https://github.com/madsmtm/objc2",
+    "commit": "8d214f5477365ffcbcbb7de058c86ed9a518efb7",
+    "found_by": ".cargo_vcs_info.json commit",
+    "files": [
+      {
+        "path": "LICENSE.md",
+        "text": "texts/madsmtm-objc2-8d214f5477/LICENSE.md"
+      }
+    ],
+    "gap": "the original LICENSE.md names the license but has no license text and no copyright line"
+  },
+  "cargo:objc2-foundation@0.3.2": {
+    "repository": "https://github.com/madsmtm/objc2",
+    "commit": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b",
+    "found_by": ".cargo_vcs_info.json commit",
+    "files": [
+      {
+        "path": "LICENSE.md",
+        "text": "texts/madsmtm-objc2-7b1abfd750/LICENSE.md"
+      }
+    ],
+    "gap": "the original LICENSE.md names the license but has no license text and no copyright line"
+  },
+  "cargo:objc2-metal@0.3.2": {
+    "repository": "https://github.com/madsmtm/objc2",
+    "commit": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b",
+    "found_by": ".cargo_vcs_info.json commit",
+    "files": [
+      {
+        "path": "LICENSE.md",
+        "text": "texts/madsmtm-objc2-7b1abfd750/LICENSE.md"
+      }
+    ],
+    "gap": "the original LICENSE.md names the license but has no license text and no copyright line"
+  },
+  "cargo:objc2-quartz-core@0.3.2": {
+    "repository": "https://github.com/madsmtm/objc2",
+    "commit": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b",
+    "found_by": ".cargo_vcs_info.json commit",
+    "files": [
+      {
+        "path": "LICENSE.md",
+        "text": "texts/madsmtm-objc2-7b1abfd750/LICENSE.md"
+      }
+    ],
+    "gap": "the original LICENSE.md names the license but has no license text and no copyright line"
+  },
+  "cargo:objc2@0.6.5": {
+    "repository": "https://github.com/madsmtm/objc2",
+    "commit": "d7d2fa23ceaa5e6096c923b081040e5d81b3b9df",
+    "found_by": ".cargo_vcs_info.json commit",
+    "files": [
+      {
+        "path": "LICENSE.md",
+        "text": "texts/madsmtm-objc2-d7d2fa23ce/LICENSE.md"
+      }
+    ],
+    "gap": "the original LICENSE.md names the license but has no license text and no copyright line"
+  },
+  "cargo:oxc_allocator@0.110.0": {
+    "repository": "https://github.com/oxc-project/oxc",
+    "commit": "89de3a146b266459315d331c1e866a25509a7730",
+    "found_by": ".cargo_vcs_info.json commit",
+    "files": [
+      {
+        "path": "LICENSE",
+        "text": "texts/oxc-project-oxc-89de3a146b/LICENSE"
+      }
+    ]
+  },
+  "cargo:oxc_ast@0.110.0": {
+    "repository": "https://github.com/oxc-project/oxc",
+    "commit": "89de3a146b266459315d331c1e866a25509a7730",
+    "found_by": ".cargo_vcs_info.json commit",
+    "files": [
+      {
+        "path": "LICENSE",
+        "text": "texts/oxc-project-oxc-89de3a146b/LICENSE"
+      }
+    ]
+  },
+  "cargo:oxc_ast_macros@0.110.0": {
+    "repository": "https://github.com/oxc-project/oxc",
+    "commit": "89de3a146b266459315d331c1e866a25509a7730",
+    "found_by": ".cargo_vcs_info.json commit",
+    "files": [
+      {
+        "path": "LICENSE",
+        "text": "texts/oxc-project-oxc-89de3a146b/LICENSE"
+      }
+    ]
+  },
+  "cargo:oxc_ast_visit@0.110.0": {
+    "repository": "https://github.com/oxc-project/oxc",
+    "commit": "89de3a146b266459315d331c1e866a25509a7730",
+    "found_by": ".cargo_vcs_info.json commit",
+    "files": [
+      {
+        "path": "LICENSE",
+        "text": "texts/oxc-project-oxc-89de3a146b/LICENSE"
+      }
+    ]
+  },
+  "cargo:oxc_data_structures@0.110.0": {
+    "repository": "https://github.com/oxc-project/oxc",
+    "commit": "89de3a146b266459315d331c1e866a25509a7730",
+    "found_by": ".cargo_vcs_info.json commit",
+    "files": [
+      {
+        "path": "LICENSE",
+        "text": "texts/oxc-project-oxc-89de3a146b/LICENSE"
+      }
+    ]
+  },
+  "cargo:oxc_diagnostics@0.110.0": {
+    "repository": "https://github.com/oxc-project/oxc",
+    "commit": "89de3a146b266459315d331c1e866a25509a7730",
+    "found_by": ".cargo_vcs_info.json commit",
+    "files": [
+      {
+        "path": "LICENSE",
+        "text": "texts/oxc-project-oxc-89de3a146b/LICENSE"
+      }
+    ]
+  },
+  "cargo:oxc_ecmascript@0.110.0": {
+    "repository": "https://github.com/oxc-project/oxc",
+    "commit": "89de3a146b266459315d331c1e866a25509a7730",
+    "found_by": ".cargo_vcs_info.json commit",
+    "files": [
+      {
+        "path": "LICENSE",
+        "text": "texts/oxc-project-oxc-89de3a146b/LICENSE"
+      }
+    ]
+  },
+  "cargo:oxc_estree@0.110.0": {
+    "repository": "https://github.com/oxc-project/oxc",
+    "commit": "89de3a146b266459315d331c1e866a25509a7730",
+    "found_by": ".cargo_vcs_info.json commit",
+    "files": [
+      {
+        "path": "LICENSE",
+        "text": "texts/oxc-project-oxc-89de3a146b/LICENSE"
+      }
+    ]
+  },
+  "cargo:oxc_index@4.1.0": {
+    "repository": "https://github.com/oxc-project/oxc-index-vec",
+    "commit": "398e7357fdf40cc9e363b9269ba7e3c0abe6ca77",
+    "found_by": ".cargo_vcs_info.json commit",
+    "files": [
+      {
+        "path": "LICENSE",
+        "text": "texts/oxc-project-oxc-index-vec-398e7357fd/LICENSE"
+      }
+    ]
+  },
+  "cargo:oxc_parser@0.110.0": {
+    "repository": "https://github.com/oxc-project/oxc",
+    "commit": "89de3a146b266459315d331c1e866a25509a7730",
+    "found_by": ".cargo_vcs_info.json commit",
+    "files": [
+      {
+        "path": "LICENSE",
+        "text": "texts/oxc-project-oxc-89de3a146b/LICENSE"
+      }
+    ]
+  },
+  "cargo:oxc_regular_expression@0.110.0": {
+    "repository": "https://github.com/oxc-project/oxc",
+    "commit": "89de3a146b266459315d331c1e866a25509a7730",
+    "found_by": ".cargo_vcs_info.json commit",
+    "files": [
+      {
+        "path": "LICENSE",
+        "text": "texts/oxc-project-oxc-89de3a146b/LICENSE"
+      }
+    ]
+  },
+  "cargo:oxc_semantic@0.110.0": {
+    "repository": "https://github.com/oxc-project/oxc",
+    "commit": "89de3a146b266459315d331c1e866a25509a7730",
+    "found_by": ".cargo_vcs_info.json commit",
+    "files": [
+      {
+        "path": "LICENSE",
+        "text": "texts/oxc-project-oxc-89de3a146b/LICENSE"
+      }
+    ]
+  },
+  "cargo:oxc_span@0.110.0": {
+    "repository": "https://github.com/oxc-project/oxc",
+    "commit": "89de3a146b266459315d331c1e866a25509a7730",
+    "found_by": ".cargo_vcs_info.json commit",
+    "files": [
+      {
+        "path": "LICENSE",
+        "text": "texts/oxc-project-oxc-89de3a146b/LICENSE"
+      }
+    ]
+  },
+  "cargo:oxc_syntax@0.110.0": {
+    "repository": "https://github.com/oxc-project/oxc",
+    "commit": "89de3a146b266459315d331c1e866a25509a7730",
+    "found_by": ".cargo_vcs_info.json commit",
+    "files": [
+      {
+        "path": "LICENSE",
+        "text": "texts/oxc-project-oxc-89de3a146b/LICENSE"
+      }
+    ]
+  },
+  "cargo:pathfinder_geometry@0.5.1": {
+    "repository": "https://github.com/servo/pathfinder",
+    "commit": "c1baff34ca00e0fa77d9f5ca015dbbdc0b5268c0",
+    "found_by": "commit that set version 0.5.1 (published commit is gone)",
+    "files": [
+      {
+        "path": "LICENSE-APACHE",
+        "text": "texts/servo-pathfinder-c1baff34ca/LICENSE-APACHE"
+      },
+      {
+        "path": "LICENSE-MIT",
+        "text": "texts/servo-pathfinder-c1baff34ca/LICENSE-MIT"
+      }
+    ]
+  },
+  "cargo:pathfinder_simd@0.5.7": {
+    "repository": "https://github.com/servo/pathfinder",
+    "commit": "c1baff34ca00e0fa77d9f5ca015dbbdc0b5268c0",
+    "found_by": ".cargo_vcs_info.json commit",
+    "files": [
+      {
+        "path": "LICENSE-APACHE",
+        "text": "texts/servo-pathfinder-c1baff34ca/LICENSE-APACHE"
+      },
+      {
+        "path": "LICENSE-MIT",
+        "text": "texts/servo-pathfinder-c1baff34ca/LICENSE-MIT"
+      }
+    ]
+  },
+  "cargo:profiling-procmacros@1.0.18": {
+    "repository": "https://github.com/aclysma/profiling",
+    "commit": "8271551172eb6fa4cba47369aedd93790c623df9",
+    "found_by": ".cargo_vcs_info.json commit",
+    "files": [
+      {
+        "path": "LICENSE-APACHE",
+        "text": "texts/aclysma-profiling-8271551172/LICENSE-APACHE"
+      },
+      {
+        "path": "LICENSE-MIT",
+        "text": "texts/aclysma-profiling-8271551172/LICENSE-MIT"
+      }
+    ]
+  },
+  "cargo:profiling@1.0.18": {
+    "repository": "https://github.com/aclysma/profiling",
+    "commit": "8271551172eb6fa4cba47369aedd93790c623df9",
+    "found_by": ".cargo_vcs_info.json commit",
+    "files": [
+      {
+        "path": "LICENSE-APACHE",
+        "text": "texts/aclysma-profiling-8271551172/LICENSE-APACHE"
+      },
+      {
+        "path": "LICENSE-MIT",
+        "text": "texts/aclysma-profiling-8271551172/LICENSE-MIT"
+      }
+    ]
+  },
+  "cargo:spirv@0.3.0+sdk-1.3.268.0": {
+    "repository": "https://github.com/gfx-rs/rspirv",
+    "commit": "e91a5debc10c395b36db7721dfff6326d697a1e2",
+    "found_by": ".cargo_vcs_info.json commit",
+    "files": [
+      {
+        "path": "LICENSE",
+        "text": "texts/gfx-rs-rspirv-e91a5debc1/LICENSE"
+      }
+    ]
+  },
+  "cargo:stacksafe-macro@0.1.4": {
+    "repository": "https://github.com/fast/stacksafe",
+    "commit": "a5c029b7d3a5fe6771ecd79266b6e21313cfa174",
+    "found_by": ".cargo_vcs_info.json commit",
+    "files": [
+      {
+        "path": "LICENSE",
+        "text": "texts/fast-stacksafe-a5c029b7d3/LICENSE"
+      }
+    ]
+  },
+  "cargo:stacksafe@0.1.4": {
+    "repository": "https://github.com/fast/stacksafe",
+    "commit": "a5c029b7d3a5fe6771ecd79266b6e21313cfa174",
+    "found_by": ".cargo_vcs_info.json commit",
+    "files": [
+      {
+        "path": "LICENSE",
+        "text": "texts/fast-stacksafe-a5c029b7d3/LICENSE"
+      }
+    ]
+  },
+  "cargo:svg_fmt@0.4.5": {
+    "repository": "https://github.com/nical/rust_debug",
+    "commit": "93f414cd572b5c2781df93dbdc068ed13443d05a",
+    "found_by": ".cargo_vcs_info.json commit",
+    "files": [
+      {
+        "path": "LICENSE",
+        "text": "texts/nical-rust-debug-93f414cd57/LICENSE"
+      }
+    ]
+  },
+  "cargo:sval_nested@2.22.0": {
+    "repository": "https://github.com/sval-rs/sval",
+    "commit": "02395d2e20b5f703ca3ac35ae13efa5ad5248258",
+    "found_by": ".cargo_vcs_info.json commit (root files from sval@2.22.0 at the same commit)",
+    "files": [
+      {
+        "path": "LICENSE-APACHE",
+        "text": "texts/sval-rs-sval-02395d2e20/LICENSE-APACHE"
+      },
+      {
+        "path": "LICENSE-MIT",
+        "text": "texts/sval-rs-sval-02395d2e20/LICENSE-MIT"
+      }
+    ]
+  },
+  "cargo:taffy@0.9.0": {
+    "repository": "https://github.com/DioxusLabs/taffy",
+    "commit": "599b1b7d7410d97e13bafc4c01fbe6d7a9cf060a",
+    "found_by": ".cargo_vcs_info.json commit",
+    "files": [
+      {
+        "path": "LICENSE.md",
+        "text": "texts/DioxusLabs-taffy-599b1b7d74/LICENSE.md"
+      }
+    ]
+  },
+  "cargo:ts-rs-macros@12.0.1": {
+    "repository": "https://github.com/Aleph-Alpha/ts-rs",
+    "commit": "7182ad8289596097235406b715fa04506443b4ad",
+    "found_by": ".cargo_vcs_info.json commit",
+    "files": [
+      {
+        "path": "LICENSE",
+        "text": "texts/Aleph-Alpha-ts-rs-7182ad8289/LICENSE"
+      }
+    ]
+  },
+  "cargo:ts-rs@12.0.1": {
+    "repository": "https://github.com/Aleph-Alpha/ts-rs",
+    "commit": "7182ad8289596097235406b715fa04506443b4ad",
+    "found_by": ".cargo_vcs_info.json commit",
+    "files": [
+      {
+        "path": "LICENSE",
+        "text": "texts/Aleph-Alpha-ts-rs-7182ad8289/LICENSE"
+      }
+    ]
+  },
+  "cargo:zune-inflate@0.2.54": {
+    "repository": "https://github.com/etemesi254/zune-image",
+    "commit": "69502ce83fdfecdd0beefd677e2abb3781b29d98",
+    "found_by": ".cargo_vcs_info.json commit",
+    "files": [
+      {
+        "path": "LICENSE-ZLIB",
+        "text": "texts/etemesi254-zune-image-69502ce83f/LICENSE-ZLIB"
+      },
+      {
+        "path": "LICENSE.md",
+        "text": "texts/etemesi254-zune-image-69502ce83f/LICENSE.md"
+      }
+    ]
+  }
+}

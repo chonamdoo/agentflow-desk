@@ -9,6 +9,8 @@ use std::process::Command;
 
 use serde_json::Value;
 
+mod app_bundle;
+
 const NOTICES_TITLE: &str = "AgentFlow Third-Party Notices";
 const NOTICES_TITLE_RULE: &str = "==================================";
 const NOTICES_INTRO_LINE_1: &str =
@@ -49,6 +51,12 @@ pub struct CollectOptions {
 pub trait ToolRunner {
     fn pnpm_licenses_json(&self, app_root: &Path) -> Result<String, String>;
     fn cargo_metadata_json(&self, manifest_path: &Path) -> Result<String, String>;
+    fn pnpm_prod_licenses_json(&self, app_root: &Path) -> Result<String, String>;
+    fn cargo_target_metadata_json(
+        &self,
+        manifest_path: &Path,
+        target: Option<&str>,
+    ) -> Result<String, String>;
     fn git_common_dir(&self, repo_root: &Path) -> Result<String, String>;
     fn git_toplevel(&self, cwd: &Path) -> Result<String, String>;
 }
@@ -58,31 +66,29 @@ pub struct SystemToolRunner;
 
 impl ToolRunner for SystemToolRunner {
     fn pnpm_licenses_json(&self, app_root: &Path) -> Result<String, String> {
-        run_command_stdout(
-            "pnpm",
-            &[
-                OsStr::new("--dir"),
-                app_root.as_os_str(),
-                OsStr::new("licenses"),
-                OsStr::new("list"),
-                OsStr::new("--json"),
-            ],
-        )
+        run_command_stdout("pnpm", &pnpm_licenses_args(app_root))
     }
 
     fn cargo_metadata_json(&self, manifest_path: &Path) -> Result<String, String> {
-        run_command_stdout(
-            "cargo",
-            &[
-                OsStr::new("metadata"),
-                OsStr::new("--format-version"),
-                OsStr::new("1"),
-                OsStr::new("--locked"),
-                OsStr::new("--offline"),
-                OsStr::new("--manifest-path"),
-                manifest_path.as_os_str(),
-            ],
-        )
+        run_command_stdout("cargo", &cargo_metadata_args(manifest_path))
+    }
+
+    fn pnpm_prod_licenses_json(&self, app_root: &Path) -> Result<String, String> {
+        let mut args = pnpm_licenses_args(app_root).to_vec();
+        args.push(OsStr::new("--prod"));
+        run_command_stdout("pnpm", &args)
+    }
+
+    fn cargo_target_metadata_json(
+        &self,
+        manifest_path: &Path,
+        target: Option<&str>,
+    ) -> Result<String, String> {
+        let mut args = cargo_metadata_args(manifest_path).to_vec();
+        if let Some(target) = target {
+            args.extend([OsStr::new("--filter-platform"), OsStr::new(target)]);
+        }
+        run_command_stdout("cargo", &args)
     }
 
     fn git_common_dir(&self, repo_root: &Path) -> Result<String, String> {
@@ -108,6 +114,28 @@ impl ToolRunner for SystemToolRunner {
             ],
         )
     }
+}
+
+fn pnpm_licenses_args(app_root: &Path) -> [&OsStr; 5] {
+    [
+        OsStr::new("--dir"),
+        app_root.as_os_str(),
+        OsStr::new("licenses"),
+        OsStr::new("list"),
+        OsStr::new("--json"),
+    ]
+}
+
+fn cargo_metadata_args(manifest_path: &Path) -> [&OsStr; 7] {
+    [
+        OsStr::new("metadata"),
+        OsStr::new("--format-version"),
+        OsStr::new("1"),
+        OsStr::new("--locked"),
+        OsStr::new("--offline"),
+        OsStr::new("--manifest-path"),
+        manifest_path.as_os_str(),
+    ]
 }
 
 fn run_command_stdout(program: &str, args: &[&OsStr]) -> Result<String, String> {
@@ -437,23 +465,9 @@ pub fn collect_third_party_notices_with(
         )
     })?;
 
-    let pnpm_raw = runner.pnpm_licenses_json(&resolved_app)?;
-    let npm_licenses_json: Value = serde_json::from_str(&pnpm_raw)
-        .map_err(|err| format!("invalid pnpm licenses JSON: {err}"))?;
-    if !npm_licenses_json.is_object() {
-        return Err("pnpm licenses JSON root must be an object".to_string());
-    }
-
-    let cargo_manifest_path = resolved_core.join("Cargo.toml");
-    let cargo_raw = runner.cargo_metadata_json(&cargo_manifest_path)?;
-    let cargo_metadata_json: Value = serde_json::from_str(&cargo_raw)
-        .map_err(|err| format!("invalid cargo metadata JSON: {err}"))?;
-    if !cargo_metadata_json
-        .get("packages")
-        .is_some_and(Value::is_array)
-    {
-        return Err("cargo metadata JSON must contain a packages array".to_string());
-    }
+    let npm_licenses_json = parse_npm_licenses(&runner.pnpm_licenses_json(&resolved_app)?)?;
+    let cargo_metadata_json =
+        parse_cargo_metadata(&runner.cargo_metadata_json(&resolved_core.join("Cargo.toml"))?)?;
 
     Ok(build_third_party_notices(NoticesInput {
         upstream_license: &upstream_license,
@@ -461,6 +475,24 @@ pub fn collect_third_party_notices_with(
         npm_licenses_json: &npm_licenses_json,
         cargo_metadata_json: &cargo_metadata_json,
     }))
+}
+
+fn parse_npm_licenses(raw: &str) -> Result<Value, String> {
+    let licenses: Value =
+        serde_json::from_str(raw).map_err(|err| format!("invalid pnpm licenses JSON: {err}"))?;
+    if !licenses.is_object() {
+        return Err("pnpm licenses JSON root must be an object".to_string());
+    }
+    Ok(licenses)
+}
+
+fn parse_cargo_metadata(raw: &str) -> Result<Value, String> {
+    let metadata: Value =
+        serde_json::from_str(raw).map_err(|err| format!("invalid cargo metadata JSON: {err}"))?;
+    if !metadata.get("packages").is_some_and(Value::is_array) {
+        return Err("cargo metadata JSON must contain a packages array".to_string());
+    }
+    Ok(metadata)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -575,12 +607,19 @@ pub fn run_cli_with(
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> i32 {
-    let parsed = match parse_cli_args(args) {
+    let (bundle, args) = match app_bundle::split_args(args) {
+        Ok(split) => split,
+        Err(msg) => {
+            let _ = writeln!(stderr, "ERROR: {msg}");
+            return 2;
+        }
+    };
+    let parsed = match parse_cli_args(&args) {
         Ok(Some(cfg)) => cfg,
         Ok(None) => {
             let _ = writeln!(
                 stdout,
-                "Usage: af-desk-tools gen-third-party-notices [--app-root <dir>] [--agentflow-dir <dir>] [--out <file>] [--check]"
+                "Usage: af-desk-tools gen-third-party-notices [--app-root <dir>] [--agentflow-dir <dir>] [--out <file>] [--check]\nApp bundle: [--require-licenses] [--without-agentflow] [--without-web] [--cargo-manifest <Cargo.toml>]... [--dep-info <file.d>]... [--asset <path>]... [--own-assets <dir>]... [--notice-file <file>]... [--target <triple>] [--binary <name>]... [--web-source <dir>]... [--web-runtime-package <name>]... [--license-supplement <sources.json>]"
             );
             return 0;
         }
@@ -602,7 +641,11 @@ pub fn run_cli_with(
         app_root,
         agentflow_dir: parsed.agentflow_dir,
     };
-    let text = match collect_third_party_notices_with(&opts, cwd, env_core_dir, runner) {
+    let collected = match &bundle {
+        Some(bundle) => app_bundle::collect(bundle, &opts, cwd, env_core_dir, runner),
+        None => collect_third_party_notices_with(&opts, cwd, env_core_dir, runner),
+    };
+    let text = match collected {
         Ok(rendered) => rendered,
         Err(err) => {
             let _ = writeln!(stderr, "ERROR: {err}");
@@ -659,6 +702,18 @@ mod tests {
         }
 
         fn cargo_metadata_json(&self, _manifest_path: &Path) -> Result<String, String> {
+            self.cargo_result.clone()
+        }
+
+        fn pnpm_prod_licenses_json(&self, _app_root: &Path) -> Result<String, String> {
+            self.pnpm_result.clone()
+        }
+
+        fn cargo_target_metadata_json(
+            &self,
+            _manifest_path: &Path,
+            _target: Option<&str>,
+        ) -> Result<String, String> {
             self.cargo_result.clone()
         }
 
