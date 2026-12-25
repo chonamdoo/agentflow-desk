@@ -29,11 +29,13 @@ import com.agentflow.mobile.core.designsystem.components.SectionLabel
 import com.agentflow.mobile.core.designsystem.components.StatusPill
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
+import com.agentflow.mobile.core.model.BotChatRole
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.ParityPermissionPolicy
 import com.agentflow.mobile.core.model.SessionToolApproval
 import com.agentflow.mobile.core.model.StatusTone
 import com.agentflow.mobile.core.model.ToolApprovalRiskLevel
+import com.agentflow.mobile.viewmodel.ProjectSessionUiState
 import com.agentflow.mobile.viewmodel.SessionParityUiState
 import com.agentflow.mobile.viewmodel.SessionParityViewModel
 import kotlinx.coroutines.flow.Flow
@@ -87,23 +89,32 @@ internal fun toolApprovalBlockedReason(
     scope: String,
     offline: Boolean,
     nowMs: Long,
+    authExpired: Boolean = false,
 ): String = when {
+    authExpired -> projectSessionLockNoticeText(ProjectSessionComposerLockReason.AUTH_EXPIRED)
     offline -> "연결이 끊겨 지금은 답할 수 없어요. 다시 연결되면 답할 수 있어요."
     !ParityPermissionPolicy.isWritable(scope) -> "이 기기는 보기만 할 수 있어요. 답하려면 승인·검토 권한으로 다시 연결해 주세요."
     ParityPermissionPolicy.isExpired(approval.expiresAt, nowMs) -> "답할 시간이 지났어요."
     else -> "현재 위험 등급(${approval.riskLevel.wire}) 또는 정책에 따라 모바일 승인이 차단됩니다."
 }
 
+internal val ProjectSessionUiState.lastQuestionId: String?
+    get() = messages.lastOrNull { it.role == BotChatRole.USER }?.messageId
+
 @Composable
 internal fun FollowSessionToolApprovals(
     host: HostProfile?,
     sessionId: String,
+    lastQuestionId: String?,
     changes: Flow<String>,
     viewModel: SessionParityViewModel,
 ) {
     LaunchedEffect(host, sessionId) {
         viewModel.bind(host, sessionId)
         changes.collect { if (it == sessionId) viewModel.refreshToolApprovals() }
+    }
+    LaunchedEffect(host, sessionId, lastQuestionId) {
+        viewModel.followQuestion(sessionId, lastQuestionId)
     }
 }
 
@@ -116,6 +127,7 @@ fun SessionToolApprovalsSection(
     onDecide: (SessionToolApproval, String) -> Unit,
     modifier: Modifier = Modifier,
     offline: Boolean = false,
+    authExpired: Boolean = false,
 ) {
     val tokens = AgentFlowTokens.colors
     var pendingDecision by remember { mutableStateOf<Pair<SessionToolApproval, String>?>(null) }
@@ -144,8 +156,8 @@ fun SessionToolApprovalsSection(
         }
         state.toolApprovals.forEach { approval ->
             val busy = approval.approvalId in state.busyApprovalIds
-            val canApprove = !offline && ParityPermissionPolicy.canApproveTool(scope, approval, nowMs)
-            val canDeny = !offline && ParityPermissionPolicy.canDenyTool(scope, approval, nowMs)
+            val canApprove = !offline && !authExpired && ParityPermissionPolicy.canApproveTool(scope, approval, nowMs)
+            val canDeny = !offline && !authExpired && ParityPermissionPolicy.canDenyTool(scope, approval, nowMs)
             val tone = when (approval.riskLevel) {
                 ToolApprovalRiskLevel.LOW -> StatusTone.DONE
                 ToolApprovalRiskLevel.MEDIUM -> StatusTone.NEEDS
@@ -172,7 +184,7 @@ fun SessionToolApprovalsSection(
                 )
                 if (!canApprove) {
                     Text(
-                        toolApprovalBlockedReason(approval, scope, offline, nowMs),
+                        toolApprovalBlockedReason(approval, scope, offline, nowMs, authExpired),
                         style = MaterialTheme.typography.bodySmall,
                         color = tokens.fg3,
                     )

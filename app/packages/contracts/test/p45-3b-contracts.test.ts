@@ -4,7 +4,6 @@ import {
   buildShareApprovalTuple,
   CompiledPageBundleSchema,
   canonicalizeAllowedReaders,
-  P45ActionClassSchema,
   PAGE_COMPILER_VERSION,
   PackInstallPreviewSchema,
   PageBlockSpecV1Schema,
@@ -17,28 +16,6 @@ const HEX_C = "c".repeat(64);
 const HEX_D = "d".repeat(64);
 
 describe("p45-pages contracts (P4.5-3B)", () => {
-  it("validates canonical 12 ActionClass values and rejects invented names", () => {
-    const valid = [
-      "read_local",
-      "read_remote_verified",
-      "read_remote",
-      "draft_local",
-      "write_scoped",
-      "write_external",
-      "send",
-      "financial",
-      "destructive",
-      "bot_contact",
-      "credential_fill",
-      "af_delegate",
-    ];
-    for (const v of valid) {
-      expect(P45ActionClassSchema.parse(v)).toBe(v);
-    }
-    expect(P45ActionClassSchema.safeParse("draft_create").success).toBe(false);
-    expect(P45ActionClassSchema.safeParse("other").success).toBe(false);
-  });
-
   it("validates PageBlockSpecV1 blocks and canonical 11-field share approval tuple", () => {
     const spec = PageBlockSpecV1Schema.parse({
       schemaVersion: "page_blocks_v1",

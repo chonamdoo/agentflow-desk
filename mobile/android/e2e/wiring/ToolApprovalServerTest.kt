@@ -20,6 +20,7 @@ import com.agentflow.mobile.domain.repository.SessionExpiry
 import com.agentflow.mobile.ui.screens.FollowSessionToolApprovals
 import com.agentflow.mobile.ui.screens.ProjectSessionScreen
 import com.agentflow.mobile.ui.screens.SessionToolApprovalsSection
+import com.agentflow.mobile.ui.screens.lastQuestionId
 import com.agentflow.mobile.viewmodel.ProjectSessionViewModel
 import com.agentflow.mobile.viewmodel.SessionParityViewModel
 import java.io.File
@@ -78,8 +79,8 @@ class ToolApprovalServerTest : WiringServerCase() {
         }
 
         compose.setContent {
-            FollowSessionToolApprovals(phone.host, sessionId, conversation.toolApprovalChanges, approvals)
             val state by conversation.state.collectAsState()
+            FollowSessionToolApprovals(phone.host, sessionId, state.lastQuestionId, conversation.toolApprovalChanges, approvals)
             val parity by approvals.state.collectAsState()
             AgentFlowTheme {
                 ProjectSessionScreen(

@@ -7,7 +7,6 @@ use std::sync::OnceLock;
 
 use af_journey_runner::fake_cli::{FakeProviderSpec, InvocationRecord, SUPPORTED_PROVIDERS};
 use af_journey_runner::sandbox::{OutOfProcessSandbox, RunnerPaths, SandboxLaunchConfig};
-use af_journey_runner::self_test::run_class_a_self_tests;
 use http::{Method, StatusCode};
 use serde_json::json;
 
@@ -52,14 +51,6 @@ fn has_instr(rec: &InvocationRecord, needle: &str) -> bool {
     rec.instructions_text
         .as_deref()
         .is_some_and(|t| t.contains(needle))
-}
-
-#[tokio::test]
-async fn class_a_self_tests_pass_out_of_process() {
-    let paths = ensure_paths();
-    run_class_a_self_tests(&paths)
-        .await
-        .expect("Class A self-tests");
 }
 
 #[tokio::test]

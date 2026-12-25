@@ -1,5 +1,7 @@
 package com.agentflow.mobile
 
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -32,6 +34,7 @@ import com.agentflow.mobile.domain.repository.SessionParityRepository
 import com.agentflow.mobile.ui.screens.FollowSessionToolApprovals
 import com.agentflow.mobile.ui.screens.ProjectSessionScreen
 import com.agentflow.mobile.ui.screens.SessionToolApprovalsSection
+import com.agentflow.mobile.ui.screens.lastQuestionId
 import com.agentflow.mobile.viewmodel.ProjectSessionUiState
 import com.agentflow.mobile.viewmodel.ProjectSessionViewModel
 import com.agentflow.mobile.viewmodel.SessionParityUiState
@@ -91,6 +94,9 @@ class SessionToolApprovalLiveTest {
     private class Server : SessionParityRepository {
         val all = mutableListOf<SessionToolApproval>()
         var refusal: ParityFailureException? = null
+        var listFailure: ParityFailureException? = null
+        var historyFailure: ParityFailureException? = null
+        val lostAnswers = ArrayDeque<CompletableDeferred<Unit>>()
 
         fun settle(id: String, status: String, decision: String? = null, reason: String? = null) {
             all.replaceAll { if (it.approvalId == id) it.copy(status = status, decision = decision, decisionReason = reason) else it }
@@ -104,6 +110,8 @@ class SessionToolApprovalLiveTest {
         override suspend fun listToolApprovals(host: HostProfile, sessionId: String, status: String?): Result<List<SessionToolApproval>> {
             val read = all.filter { it.sessionId == sessionId && (status == null || it.status == status) }
             slowReads.removeFirstOrNull()?.await()
+            listFailure?.let { return Result.failure(it) }
+            historyFailure?.takeIf { status == null }?.let { return Result.failure(it) }
             return Result.success(read)
         }
 
@@ -118,6 +126,10 @@ class SessionToolApprovalLiveTest {
         ): Result<SessionToolApproval> {
             refusal?.let { return Result.failure(it) }
             settle(approvalId, if (decision == "approve") "approved" else "denied", decision)
+            lostAnswers.removeFirstOrNull()?.let {
+                it.await()
+                return Result.failure(disconnected)
+            }
             return Result.success(all.first { it.approvalId == approvalId })
         }
 
@@ -129,12 +141,16 @@ class SessionToolApprovalLiveTest {
         ): Result<Unit> = error("Unexpected respondToQuestion")
     }
 
+    private companion object {
+        val disconnected = ParityFailureException("network_error", "연결이 끊겼습니다. 다시 불러오세요.")
+    }
+
     private val server = Server()
     private val changes = MutableSharedFlow<String>(extraBufferCapacity = 4)
     private val vm = SessionParityViewModel(server)
 
     private fun openConversation() {
-        compose.setContent { FollowSessionToolApprovals(host, "s1", changes, vm) }
+        compose.setContent { FollowSessionToolApprovals(host, "s1", null, changes, vm) }
         compose.waitForIdle()
     }
 
@@ -174,7 +190,7 @@ class SessionToolApprovalLiveTest {
                 Result.failure(IllegalStateException("not needed"))
         }
         val conversation = ProjectSessionViewModel(sessions, realtime)
-        compose.setContent { FollowSessionToolApprovals(host, "s1", conversation.toolApprovalChanges, vm) }
+        compose.setContent { FollowSessionToolApprovals(host, "s1", null, conversation.toolApprovalChanges, vm) }
         conversation.openSession("s1")
         compose.waitForIdle()
 
@@ -296,7 +312,7 @@ class SessionToolApprovalLiveTest {
     fun anAnswerWhoseResultWasLostIsNotBlamedOnAnotherDevice() {
         server.all += approval("a1")
         openConversation()
-        server.refusal = ParityFailureException("network_error", "연결이 끊겼습니다. 다시 불러오세요.")
+        server.refusal = disconnected
         vm.decideToolApproval(server.all.single(), "approve")
         compose.waitForIdle()
         assertEquals(listOf("a1"), shown())
@@ -306,6 +322,88 @@ class SessionToolApprovalLiveTest {
         announce()
         assertEquals(emptyList<String>(), shown())
         assertEquals("Edit 요청이 승인으로 처리됐어요.", vm.state.value.approvalNotice)
+    }
+
+    private fun loseTheAnswerAfterTheListDroppedTheRequest(): CompletableDeferred<Unit> {
+        server.all += approval("a1", provider = "never-seen-provider")
+        openConversation()
+        val lost = CompletableDeferred<Unit>()
+        server.lostAnswers += lost
+        vm.decideToolApproval(server.all.single(), "approve")
+        announce()
+        assertEquals(emptyList<String>(), shown())
+        assertNull(vm.state.value.approvalNotice)
+        return lost
+    }
+
+    @Test
+    fun aLostAnswerIsExplainedWhenTheRequestAlreadyLeftTheList() {
+        loseTheAnswerAfterTheListDroppedTheRequest().complete(Unit)
+        compose.waitForIdle()
+        assertEquals("Edit 요청이 승인으로 처리됐어요.", vm.state.value.approvalNotice)
+        assertNull(vm.state.value.approvalsError)
+    }
+
+    @Test
+    fun aLostAnswerIsExplainedOnceTheConnectionReturns() {
+        val lost = loseTheAnswerAfterTheListDroppedTheRequest()
+        server.listFailure = disconnected
+        lost.complete(Unit)
+        compose.waitForIdle()
+        assertNull(vm.state.value.approvalNotice)
+        assertEquals(disconnected.message, vm.state.value.approvalsError)
+
+        server.listFailure = null
+        announce()
+        assertEquals("Edit 요청이 승인으로 처리됐어요.", vm.state.value.approvalNotice)
+        assertNull(vm.state.value.approvalsError)
+    }
+
+    @Test
+    fun requestsThatEndTogetherAreAllExplained() {
+        server.all += listOf(approval("a1"), approval("a2", tool = "Bash"))
+        openConversation()
+        server.settle("a1", "denied", "deny")
+        server.settle("a2", "expired", reason = "expired")
+        announce()
+        assertEquals(
+            setOf("다른 기기에서 Edit 실행을 거절했어요.", "답할 시간이 지나 Bash 요청이 자동으로 거절됐어요."),
+            vm.state.value.approvalNotice.orEmpty().lines().toSet(),
+        )
+    }
+
+    @Test
+    fun aRefusalIsStillToldWhenARefreshOvertakesTheReload() {
+        server.all += approval("a1", provider = "never-seen-provider")
+        openConversation()
+        server.refusal = ParityFailureException("action_hash_mismatch", "승인 대상이 변경됐습니다.", isConflict = true)
+        val slow = CompletableDeferred<Unit>()
+        server.slowReads += slow
+        vm.decideToolApproval(server.all.single(), "approve")
+        compose.waitForIdle()
+        announce()
+        slow.complete(Unit)
+        compose.waitForIdle()
+        assertEquals(listOf("a1"), shown())
+        assertEquals("승인 대상이 변경됐습니다.", vm.state.value.approvalsError)
+
+        announce()
+        assertNull(vm.state.value.approvalsError)
+    }
+
+    @Test
+    fun aReasonThatCouldNotBeReadIsReadAgainOnTheNextRefresh() {
+        server.all += approval("a1", provider = "never-seen-provider")
+        openConversation()
+        server.settle("a1", "denied", "deny")
+        server.historyFailure = disconnected
+        announce()
+        assertEquals(emptyList<String>(), shown())
+        assertNull(vm.state.value.approvalNotice)
+
+        server.historyFailure = null
+        announce()
+        assertEquals("다른 기기에서 Edit 실행을 거절했어요.", vm.state.value.approvalNotice)
     }
 
     @Test
@@ -331,6 +429,7 @@ class SessionToolApprovalLiveTest {
         var offline by mutableStateOf(true)
         var scope by mutableStateOf(standard)
         var nowMs by mutableStateOf(1_000L)
+        var authExpired by mutableStateOf(false)
         compose.setContent {
             AgentFlowTheme {
                 SessionToolApprovalsSection(
@@ -340,6 +439,7 @@ class SessionToolApprovalLiveTest {
                     onRefresh = {},
                     onDecide = { _, _ -> },
                     offline = offline,
+                    authExpired = authExpired,
                 )
             }
         }
@@ -355,48 +455,111 @@ class SessionToolApprovalLiveTest {
         compose.onNodeWithText("이 기기는 보기만 할 수 있어요. 답하려면 승인·검토 권한으로 다시 연결해 주세요.").assertIsDisplayed()
         compose.onNodeWithText("승인").assertIsNotEnabled()
 
+        authExpired = true
+        compose.onNodeWithText("기기 인증이 만료됐거나 해제됐습니다. 기기를 다시 연결해 주세요.").assertIsDisplayed()
+        compose.onAllNodesWithText("이 기기는 보기만 할 수 있어요. 답하려면 승인·검토 권한으로 다시 연결해 주세요.").assertCountEquals(0)
+        compose.onNodeWithText("승인").assertIsNotEnabled()
+        compose.onNodeWithText("거절").assertIsNotEnabled()
+
+        authExpired = false
         scope = standard
         nowMs = 5_000_000_000_000L
         compose.onNodeWithText("답할 시간이 지났어요.").assertIsDisplayed()
         compose.onNodeWithText("거절").assertIsNotEnabled()
     }
 
+    private fun answers(range: IntRange) = range.map {
+        ProjectSessionMessage("m$it", BotChatRole.ASSISTANT, "답변 $it", createdAtEpochMs = it.toLong())
+    }
+
+    private fun question(index: Int) =
+        ProjectSessionMessage("m$index", BotChatRole.USER, "질문 $index", createdAtEpochMs = index.toLong())
+
+    private fun conversation(messages: List<ProjectSessionMessage>) = ProjectSessionUiState(
+        sessionId = "s1",
+        session = ProjectSessionSummary(
+            sessionId = "s1",
+            projectId = "p1",
+            title = "긴 대화",
+            status = "running",
+            updatedAtEpochMs = 1L,
+        ),
+        messages = messages.toImmutableList(),
+    )
+
+    @Composable
+    private fun Conversation(state: ProjectSessionUiState, parity: SessionParityUiState) {
+        ProjectSessionScreen(
+            state = state,
+            scope = standard,
+            estopActive = false,
+            hostMode = HostMode.NORMAL,
+            onEditInput = {},
+            onSendMessage = {},
+            onLoadModels = { Result.success(emptyList()) },
+            onSelectModel = {},
+            onRetry = {},
+            onBack = {},
+            parityState = parity,
+            toolApprovalsSlot = {
+                SessionToolApprovalsSection(parity, standard, 1_000L, onRefresh = {}, onDecide = { _, _ -> })
+            },
+        )
+    }
+
+    @Test
+    fun aPastResultStaysWithItsQuestionWhenTheConversationIsReopened() {
+        var state by mutableStateOf(conversation(listOf(question(0)) + answers(1..40)))
+        var open by mutableStateOf(true)
+        compose.setContent {
+            AgentFlowTheme {
+                if (open) {
+                    val parity by vm.state.collectAsState()
+                    FollowSessionToolApprovals(host, "s1", state.lastQuestionId, changes, vm)
+                    Conversation(state, parity)
+                }
+            }
+        }
+        fun reopen() {
+            val loaded = state
+            open = false
+            state = conversation(emptyList())
+            compose.waitForIdle()
+            open = true
+            compose.waitForIdle()
+            state = loaded
+            compose.waitForIdle()
+        }
+        compose.waitForIdle()
+        server.all += approval("a1")
+        announce()
+        vm.decideToolApproval(server.all.single(), "approve")
+        compose.waitForIdle()
+        compose.onNodeWithText("도구 실행을 승인했습니다.").assertIsDisplayed()
+        reopen()
+        compose.onNodeWithText("도구 실행을 승인했습니다.").assertIsDisplayed()
+
+        state = conversation(state.messages + question(41) + answers(42..80))
+        compose.waitForIdle()
+        compose.onAllNodesWithText("도구 실행을 승인했습니다.").assertCountEquals(0)
+        reopen()
+        compose.onAllNodesWithText("도구 실행을 승인했습니다.").assertCountEquals(0)
+
+        server.listFailure = disconnected
+        reopen()
+        compose.onNodeWithText("연결이 끊겼습니다. 다시 불러오세요.").assertIsDisplayed()
+        compose.onAllNodesWithText("도구 실행을 승인했습니다.").assertCountEquals(0)
+    }
+
     @Test
     fun aWaitingRequestIsVisibleAtTheEndOfALongConversation() {
         var parity by mutableStateOf(SessionParityUiState(sessionId = "s1"))
         var messages by mutableStateOf(
-            (1..40).map {
-                ProjectSessionMessage("m$it", BotChatRole.ASSISTANT, "답변 $it", createdAtEpochMs = it.toLong())
-            }.toImmutableList(),
+            answers(1..40).toImmutableList(),
         )
         compose.setContent {
             AgentFlowTheme {
-                ProjectSessionScreen(
-                    state = ProjectSessionUiState(
-                        sessionId = "s1",
-                        session = ProjectSessionSummary(
-                            sessionId = "s1",
-                            projectId = "p1",
-                            title = "긴 대화",
-                            status = "running",
-                            updatedAtEpochMs = 1L,
-                        ),
-                        messages = messages,
-                    ),
-                    scope = standard,
-                    estopActive = false,
-                    hostMode = HostMode.NORMAL,
-                    onEditInput = {},
-                    onSendMessage = {},
-                    onLoadModels = { Result.success(emptyList()) },
-                    onSelectModel = {},
-                    onRetry = {},
-                    onBack = {},
-                    parityState = parity,
-                    toolApprovalsSlot = {
-                        SessionToolApprovalsSection(parity, standard, 1_000L, onRefresh = {}, onDecide = { _, _ -> })
-                    },
-                )
+                Conversation(conversation(messages), parity)
             }
         }
         compose.waitForIdle()

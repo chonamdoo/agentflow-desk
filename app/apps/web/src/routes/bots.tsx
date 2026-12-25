@@ -12,11 +12,12 @@ import type {
   PackInstallPreview,
   ScenarioPackV1,
 } from "@codeden/contracts/bots";
+import { useQueryClient } from "@tanstack/react-query";
 import { Link, useRouter } from "@tanstack/react-router";
 import { ChevronRight, MessagesSquare } from "lucide-react";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
-import { sendChannelName } from "@/components/bots/approval-send-preview-card";
+import { sendChannelName, sendFailureText } from "@/components/bots/approval-send-preview-card";
 import type { BotCardItem, CardTicketDispatch } from "@/components/bots/bot-cards";
 import { BotCharacter, deriveBotCharacterState } from "@/components/bots/bot-character";
 import {
@@ -36,6 +37,7 @@ import {
   upsertLocalBotMessages,
 } from "@/components/bots/bot-chat-state";
 import { BotCreateModal, type CreateBotFormValues } from "@/components/bots/bot-create-modal";
+import { syncRemoteBotMemory } from "@/components/bots/bot-memory-panel";
 import type { FindBotMessage } from "@/components/bots/bot-original-message";
 import { resolveLocalizedPackCopy } from "@/components/bots/bot-pack-copy";
 import { BotPackGallery } from "@/components/bots/bot-pack-gallery";
@@ -251,6 +253,7 @@ function ScopedBotsPage({
   onTicketDispatched,
 }: BotsPageProps) {
   const { lang, t } = useI18n();
+  const queryClient = useQueryClient();
   const [bots, setBots] = useState<BotRosterItem[]>(initialBots);
   const [selectedBotId, setSelectedBotId] = useState<string>(
     routeBotId ?? initialBots[0]?.botId ?? "",
@@ -650,6 +653,8 @@ function ScopedBotsPage({
                     autonomyLevel: nextItem.autonomyLevel,
                     writeMode: nextItem.writeMode ?? existing.writeMode ?? "read_only",
                     effectiveWriteScope: nextItem.effectiveWriteScope,
+                    answer: nextItem.answer,
+                    modelLabel: nextItem.answer ? nextItem.modelLabel : existing.modelLabel,
                     soulSha256: nextItem.soulSha256 || existing.soulSha256,
                   }
                 : nextItem;
@@ -986,12 +991,15 @@ function ScopedBotsPage({
         case "bot.memory.forgotten":
         case "bot.memory.expired": {
           const { botId } = event.payload;
-          if (event.type !== "bot.memory.changed") {
-            const removed = new Set(
-              event.type === "bot.memory.forgotten"
-                ? [event.payload.noteId]
-                : event.payload.expiredNoteIds,
-            );
+          const removed = new Set(
+            event.type === "bot.memory.forgotten"
+              ? [event.payload.noteId]
+              : event.type === "bot.memory.expired"
+                ? event.payload.expiredNoteIds
+                : [],
+          );
+          void syncRemoteBotMemory(queryClient, botId, removed);
+          if (removed.size > 0) {
             setBots((prev) =>
               prev.map((item) =>
                 item.botId === botId
@@ -1112,7 +1120,7 @@ function ScopedBotsPage({
 
       scheduleLiveRefresh();
     },
-    [commitTranscript, loadBotScope, pageChanged, scheduleLiveRefresh],
+    [commitTranscript, loadBotScope, pageChanged, queryClient, scheduleLiveRefresh],
   );
 
   const handleBotChatMessageEvent = useCallback(
@@ -1277,14 +1285,7 @@ function ScopedBotsPage({
           return;
         }
         settlingSendsRef.current.delete(ticket.approvalId);
-        setDispatchError(
-          preview && result.problem
-            ? t(`bots.send.${result.problem}`, {
-                channel: sendChannelName(preview),
-                reason: result.error,
-              })
-            : result.error,
-        );
+        setDispatchError(sendFailureText(t, preview, result));
         triggerRefresh();
       });
     },

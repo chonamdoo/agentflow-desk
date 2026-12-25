@@ -102,6 +102,8 @@ sh experiments/desk-gpui/scripts/bundle-macos-app.sh
 open experiments/desk-gpui/dist/AgentFlow.app
 ```
 
+웹 개발 서버(`pnpm -C app dev`)를 쓸 때는 따로 띄우는 `af-desk-server`에 `--allowed-origin http://localhost:5173`을 더해야 실시간 연결(`/ws`)이 됩니다. 두 서버의 install-token도 같아야 하므로 서버의 `--home`에 `app/apps/web/vite.config.ts`의 `devHome` 폴더를 지정합니다. 토큰 파일이 없으면 서버가 만들고, 토큰이 다르면 요청이 `401`로 거절되어 "Open AgentFlow from the terminal link" 화면이 뜹니다.
+
 주요 테스트와 린트 명령은 다음과 같습니다.
 
 ```sh
@@ -122,7 +124,7 @@ sh tools/lint-diff.sh --staged
 
 ```sh
 python3 tools/dev-check.py --parallel server -p af-protocol --test a2ui_express_contract
-python3 tools/dev-check.py --parallel web test/bot-summary-format.test.ts
+python3 tools/dev-check.py --parallel web test/browser-viewport.test.ts
 python3 tools/dev-check.py android :core:designsystem:testDebugUnitTest
 python3 tools/dev-check.py ios
 python3 tools/dev-check.py server --workspace
@@ -188,7 +190,9 @@ bash tools/server-tests.sh verify
 - 인수가 없으면(`run`) `server`(`af-desk-server`), `other`(나머지 패키지), `nested` 세 묶음을 겹쳐 실행합니다. 결과는 `server-rs/target/nextest/default/`의 `junit-<묶음>.xml`에 남습니다. 묶음마다 같은 이름의 nextest profile을 씁니다.
   - 첫 빌드 전에 `target`, `target/plain`, `target/nested`의 `debug/deps`에서 파일 상태가 바뀐 지(ctime) 60분이 넘은 `*.rcgu.o`를 지우고 지운 개수를 출력합니다. 수정 시각이 옛것인 파일도 hard link로 새로 가져오면 ctime이 새로 바뀌어 남습니다. macOS는 새 실행 파일을 처음 실행할 때 그 폴더의 파일 목록을 읽어, 파일이 많으면 느립니다. 지우지 못하면 경고만 합니다. `list`와 `verify`는 지우지 않습니다.
   - 처음에 `server` 시험 실행 파일과 기능 없는 `af-desk-server`를 함께 빌드합니다. 뒤의 것은 `target/plain`에 만듭니다.
-  - `server` 빌드가 끝나면 `other` 빌드를 시작합니다. 새 실행 파일은 시험 전에 한 번씩 미리 실행합니다(`server_warm`, `other_warm` 단계). 시험 실행 파일은 `cargo nextest list`로, `target/plain`의 서버는 `--help`로 실행합니다. 기능 줄은 `cargo test -- --list`로 빌드하고 실행합니다.
+  - macOS의 `run`은 메모리 크기의 1/4(최대 6GB)인 메모리 디스크를 만들어 `/var/tmp/afm-<uid>/<pid>`에 붙이고(서버가 `TMPDIR` 아래에 여는 유닉스 소켓 경로가 macOS 한도 103바이트를 넘지 않게 짧은 자리를 쓰고, 윗폴더가 내 소유의 700 폴더가 아니면 보통 디스크를 씁니다), 그 폴더를 시험의 `TMPDIR`로 쓰며 DB 틀도 거기에 둡니다. 끝나면 뗍니다. 디스크 비우기(fsync)가 많은 저장소 시험이 함께 돌면 다른 시험이 몇 배 느려지거나 실패하기 때문입니다. 강제 종료로 남은 디스크는 다음 `run`이 뗍니다. 만들 크기가 5GB보다 작거나(메모리 20GB 미만이거나) 만들지 못하면 보통 디스크를 씁니다. `SERVER_TESTS_MEMORY_DISK_GB=0`이면 끄고, 다른 정수는 최대 크기(GB)입니다. 시험이 임시 폴더에 남긴 파일을 봐야 할 때는 끄세요.
+  - `PATH`의 git이 `/usr/bin/git`(macOS 대리 실행 파일)이면 `run`은 `xcrun -f git`이 알려 주는 git을 직접 씁니다. 그 git을 링크로 불렀을 때 `--exec-path`가 달라지거나 실패하면 원래 git을 씁니다.
+  - `server` 빌드가 끝나면 `other` 빌드를 시작합니다. 새 실행 파일은 시험 전에 한 번씩 미리 실행합니다(`server_warm`, `other_warm` 단계). 시험 실행 파일은 `cargo nextest list`로, `target/plain`과 `server` 빌드의 서버는 `--help`로 실행합니다. 기능 줄은 `cargo test -- --list`로 빌드하고 실행합니다.
   - `server` 시험은 `server` 빌드와 `server_warm`이 끝나면 시작합니다. `other`, `nested` 시험은 `other` 빌드, `target/plain` 빌드, `server_warm`, `other_warm`이 모두 끝나면 시작합니다. 빌드가 실패한 묶음만 건너뜁니다.
   - 미리 실행하는 까닭: macOS는 처음 실행하는 파일을 검사합니다. 새 시험 실행 파일 여러 개를 검사하는 동안에는 시험이 새로 만든 가짜 스크립트도 10초 넘게 기다릴 수 있고, 그러면 시험이 시간 초과로 실패합니다.
   - 각 단계의 로그는 그 단계가 끝날 때 한 번에 출력합니다. 한 단계가 실패해도 나머지는 끝까지 실행하고 종료값은 0이 아닙니다. 중단하면 하위 프로세스를 모두 멈춥니다.

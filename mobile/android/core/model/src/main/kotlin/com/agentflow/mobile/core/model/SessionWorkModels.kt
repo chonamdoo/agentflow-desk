@@ -71,7 +71,7 @@ object SessionWorkJsonParser {
             val patch = file.text("patch").orEmpty()
             val cut = if (file.flag("patchTruncated")) "… 변경 내용 일부만 표시" else ""
             val key = listOf(path, action, patch, cut)
-            val earlier = proposed.remove(key)
+            val earlier = if (state == "applied") proposed.remove(key) else null
             val row = SessionWorkRow(
                 rowId = earlier?.let { rows[it].rowId } ?: "$itemId:file:$index",
                 title = actionLabel(action),
@@ -81,7 +81,7 @@ object SessionWorkJsonParser {
                 isFailed = state == "failed",
             )
             if (earlier == null) rows += row else rows[earlier] = row
-            if (state == "proposed" && patch.isNotBlank()) proposed[key] = earlier ?: rows.lastIndex
+            if (state == "proposed" && patch.isNotBlank()) proposed[key] = rows.lastIndex
         }
         if (!evidence.flag("truncated")) return rows
         return rows + SessionWorkRow(rowId = "$itemId:file:more", title = "파일 기록 일부만 표시", isNote = true)

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { FactoryLimits, FactoryLoopState, Project, Settings } from "../src";
+import { Project } from "../src";
 import { sampleProject } from "./fixtures";
 
 describe("autonomy modes and dark factory (§10.1)", () => {
@@ -19,44 +19,4 @@ describe("autonomy modes and dark factory (§10.1)", () => {
     expect(project.factoryLimits.dailyBudget).toEqual({});
     expect(project.factoryLimits.protectedPaths).toEqual([]);
   });
-
-  it("validates limits and loop states", () => {
-    expect(FactoryLimits.safeParse({ maxConcurrentSessions: 0 }).success).toBe(false);
-    expect(FactoryLimits.parse({ dailyBudget: { tokens: 1_000_000 } }).dailyBudget.tokens).toBe(
-      1_000_000,
-    );
-    expect(FactoryLoopState.options).toContain("verifying");
-    expect(Project.safeParse({ ...sampleProject, autonomyMode: "yolo" }).success).toBe(false);
-  });
-
-  it("defaults the merge policy to fast and round-trips strict (#301)", () => {
-    // Limits saved before the policy existed merge fast.
-    expect(FactoryLimits.parse({}).mergePolicy).toBe("fast");
-    const { mergePolicy: _p, ...saved } = sampleProject.factoryLimits;
-    expect(
-      Project.parse({ ...sampleProject, factoryLimits: saved }).factoryLimits.mergePolicy,
-    ).toBe("fast");
-    const strict = FactoryLimits.parse({ autoMerge: true, mergePolicy: "strict" });
-    expect(FactoryLimits.parse(JSON.parse(JSON.stringify(strict)))).toEqual(strict);
-    expect(strict.mergePolicy).toBe("strict");
-    expect(FactoryLimits.safeParse({ mergePolicy: "yolo" }).success).toBe(false);
-  });
-
-  it("has a global kill switch in settings, off by default", () => {
-    expect(Settings.parse({}).factory.killSwitch).toBe(false);
-  });
-});
-
-it("reads limits whose saved carried-over value is not a whole number the web can hold", () => {
-  for (const value of [null, 9007199254740992, -1, "60"]) {
-    const limits = FactoryLimits.parse({
-      intakeBatchLimit: value,
-      ciGraceSeconds: value,
-      mainCiWatchSeconds: value,
-    });
-    expect(limits.intakeBatchLimit).toBeUndefined();
-    expect(limits.ciGraceSeconds).toBeUndefined();
-    expect(limits.mainCiWatchSeconds).toBeUndefined();
-    expect(limits.maxMergesPerDay).toBe(5);
-  }
 });

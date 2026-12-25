@@ -29,7 +29,12 @@ test("an answer can be quoted or asked about on the side while the chat stays as
       bin = join(base, "scripted-cli");
       mkdirSync(bin);
       writeFileSync(join(bin, "claude"), SCRIPTED_CLI, { mode: 0o755 });
-      return { ...env, AFDESK_ISOLATED_BIN_DIR: bin };
+      writeFileSync(join(base, "af-state", "cost.json"), JSON.stringify({ usd: 0 }));
+      return {
+        ...env,
+        AFDESK_ISOLATED_BIN_DIR: bin,
+        AF_STUB_HOST_ID: "0190a1b2-c3d4-7e5f-8a9b-0000000000aa",
+      };
     },
   });
   try {
@@ -137,9 +142,51 @@ test("an answer can be quoted or asked about on the side while the chat stays as
     await page.goto(`${server.url}/projects/${project.id}/pm`);
     await expect(page.getByText("새 작업을 맡아 주세요", { exact: false }).first()).toBeVisible();
     await page.screenshot({ path: info.outputPath("pm-chat.png") });
+
+    const pmChat = page.getByRole("main");
+    await expect(pmChat.getByText("정원에서 신청한 사람 수를 빼요.").last()).toBeVisible();
+    const openAnswerMenu = async () => {
+      await pmChat.getByText("정원에서 신청한 사람 수를 빼요.").last().hover();
+      await pmChat.getByRole("button", { name: "답변 더 보기" }).last().click();
+    };
+    const askAside = page.getByRole("menuitem", { name: "하던 일은 두고 잠깐 물어보기" });
+    await openAnswerMenu();
+    await askAside.click();
+    await side.getByRole("button", { name: "잠깐 물어보기 닫기" }).click();
+    await expect(side).toHaveCount(0);
+    await expect(page.getByText("잠깐 물어보기를 닫았어요")).toHaveCount(0);
+    await openAnswerMenu();
+    await askAside.click();
+    await side.getByRole("combobox", { name: "메시지" }).fill("지금 뭐가 남았어?");
+    await side.getByRole("button", { name: "전송", exact: true }).click();
+    const sideAnswer = side.getByText("정원에서 신청한 사람 수를 빼요.", { exact: true });
+    await expect(sideAnswer).toBeVisible();
+    const count = (await sideChats()).length;
+    await side.getByRole("button", { name: "잠깐 물어보기 닫기" }).click();
+    await expect(side).toHaveCount(0);
+    await expect(page.getByText("물어본 내용은 이 대화의 기록에 남아요.")).toBeVisible();
+    await page.screenshot({ path: info.outputPath("side-closed.png") });
+    await page.getByRole("button", { name: "다시 열기", exact: true }).click();
+    await expect(sideAnswer).toBeVisible();
+    await side.getByRole("button", { name: "잠깐 물어보기 닫기" }).click();
+    await page.reload();
+    await openAnswerMenu();
+    const past = page.getByRole("group").getByRole("menuitem");
+    await expect(
+      page.locator('[data-slot="dropdown-menu-label"]').filter({ hasText: /^물어본 대화$/ }),
+    ).toBeVisible();
+    await page.screenshot({ path: info.outputPath("side-reopen-menu.png") });
+    await page.keyboard.press("Escape");
+    await expect(page.getByRole("menu")).toHaveCount(0);
+    await openAnswerMenu();
+    await past.first().focus();
+    await page.keyboard.press("Enter");
+    await expect(sideAnswer).toBeVisible();
+    await expect(page).toHaveURL(/\/pm$/);
+    expect((await sideChats()).length).toBe(count);
     await page.goto(`${server.url}/projects/${project.id}?tab=work`);
     const titles: string[] = (await sideChats()).map((s: { title: string }) => s.title);
-    expect(titles).toHaveLength(2);
+    expect(titles).toHaveLength(count);
     for (const title of titles) {
       await expect(page.getByRole("main").getByText(title).first()).toBeVisible();
     }
@@ -153,6 +200,166 @@ test("an answer can be quoted or asked about on the side while the chat stays as
     await page.keyboard.press("Escape");
     await page.getByRole("main").getByRole("button", { name: /^검색/ }).click();
     await expect(page.getByRole("option", { name: titles[0] }).first()).toBeVisible();
+    await page.keyboard.press("Escape");
+
+    const pm = (await api("GET", "/snapshot")).sessions.find(
+      (s: { role: string }) => s.role === "pm",
+    );
+    for (let extra = 0; extra < 12; extra += 1)
+      await api("POST", `/sessions/${pm.id}/side-chat`, {
+        question: `${extra}번째로 묻는 말인데 남은 자리를 계산할 때 취소한 신청도 다시 빼야 하는지 궁금해`,
+      });
+    await page.setViewportSize({ width: 390, height: 667 });
+    await page.goto(`${server.url}/projects/${project.id}/pm`);
+    await openAnswerMenu();
+    const menu = page.getByRole("menu");
+    const clearOfEdges = async () => {
+      await expect
+        .poll(async () => {
+          const rect = await menu.boundingBox();
+          return (
+            !!rect &&
+            rect.x >= 12 &&
+            rect.x + rect.width <= 390 - 12 &&
+            rect.y >= 12 &&
+            rect.y + rect.height <= 667 - 12
+          );
+        })
+        .toBe(true);
+    };
+    await clearOfEdges();
+    await page.getByRole("menuitem", { name: "모두 보기" }).click();
+    const listed = menu
+      .locator('[data-slot="dropdown-menu-group"]')
+      .filter({ hasText: "물어본 대화" })
+      .last()
+      .getByRole("menuitem");
+    await expect.poll(() => listed.count()).toBeGreaterThan(12);
+    await clearOfEdges();
+    for (const name of ["이 답변으로 이어 묻기", "대화 번호"]) {
+      const item = page.getByRole("menuitem", { name });
+      await item.scrollIntoViewIfNeeded();
+      await expect(item).toBeInViewport({ ratio: 1 });
+    }
+    await page.screenshot({ path: info.outputPath("side-many-low.png"), animations: "disabled" });
+
+    await page.keyboard.press("Escape");
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.goto(`${server.url}/projects/${project.id}`);
+    await openAnswerMenu();
+    await past.first().click();
+    await expect(side).toBeVisible();
+    await expect(page).toHaveURL(`${server.url}/projects/${project.id}`);
+
+    const { sessionId: quiet } = await api("POST", `/sessions/${pm.id}/side-chat`, {});
+    await api("PATCH", `/sessions/${quiet}`, { title: "이름만 바꾼 대화" });
+    await page.goto(`${server.url}/projects/${project.id}/pm`);
+    await openAnswerMenu();
+    await page.getByRole("menuitem", { name: "모두 보기" }).click();
+    await expect.poll(() => listed.count()).toBeGreaterThan(12);
+    await expect(page.getByRole("menuitem", { name: /이름만 바꾼 대화/ })).toHaveCount(0);
+
+    const closedNote = page.getByText("물어본 내용은 이 대화의 기록에 남아요.");
+    await past.first().click();
+    await expect(side).toBeVisible();
+    await page.getByRole("button", { name: "Close panel" }).click();
+    await expect(side).toHaveCount(0);
+    await expect(closedNote).toBeVisible();
+    await page.getByRole("button", { name: "다시 열기", exact: true }).click();
+    await expect(side).toBeVisible();
+    await expect(closedNote).toHaveCount(0);
+    await page.setViewportSize({ width: 390, height: 844 });
+    await expect(page.getByRole("dialog").getByTestId("side-chat-panel")).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(side).toHaveCount(0);
+    await expect(closedNote).toBeVisible();
+    await page.screenshot({ path: info.outputPath("side-closed-narrow.png") });
+
+    await page.setViewportSize({ width: 1280, height: 800 });
+    const answered = page.getByText("정원에서 신청한 사람 수를 빼요.", { exact: true });
+    const panelTabs = page.locator("aside").filter({ has: side }).getByRole("tab");
+    const openScreen = async (path: string) => {
+      await page.goto(`${server.url}${path}`);
+      await expect(answered.first()).toBeVisible();
+      await expect(side).toHaveCount(0);
+      return turnCount(pm.id);
+    };
+    const stayedBeside = async (path: string, turns: number) => {
+      await expect(side).toBeVisible();
+      await expect(page).toHaveURL(`${server.url}${path}`);
+      await expect(panelTabs).toHaveCount(1);
+      expect(await turnCount(pm.id)).toBe(turns);
+    };
+    const askAsideFrom = async (path: string) => {
+      const turns = await openScreen(path);
+      await answered.last().hover();
+      await page.getByRole("button", { name: "답변 더 보기" }).last().click();
+      await askAside.click();
+      await stayedBeside(path, turns);
+      await side.getByRole("button", { name: "잠깐 물어보기 닫기" }).click();
+      await expect(side).toHaveCount(0);
+
+      const ask = page.getByRole("combobox", { name: "메시지" });
+      await ask.fill("/btw 남은 일은?");
+      await ask.press("Enter");
+      await stayedBeside(path, turns);
+      await expect(side.getByText("남은 일은?").first()).toBeVisible();
+      await page.screenshot({ path: info.outputPath(`beside-${path.split("/").length}.png`) });
+      await page.getByRole("button", { name: "Close panel" }).click();
+      await expect(side).toHaveCount(0);
+      await expect(closedNote).toHaveCount(1);
+      await page.getByRole("button", { name: "다시 열기", exact: true }).click();
+      await stayedBeside(path, turns);
+    };
+    await askAsideFrom(`/projects/${project.id}`);
+    await page.goto(`${server.url}/projects/${project.id}?tab=work`);
+    await expect(
+      page
+        .getByRole("main")
+        .getByText(titles[0] as string)
+        .first(),
+    ).toBeVisible();
+    await expect(side).toHaveCount(0);
+    await api("PATCH", "/settings", { factory: { enabled: true } });
+    await api("PUT", `/projects/${project.id}/vision`, {
+      vision: "# Vision\n- Keep seats right\n",
+    });
+    await api("PUT", `/projects/${project.id}/autonomy`, {
+      mode: "software_factory",
+      limits: { dailyBudgetUsd: 25 },
+    });
+    await expect
+      .poll(async () => {
+        await api("POST", `/projects/${project.id}/factory/tick`, {});
+        return (await api("GET", `/projects/${project.id}/factory`)).worker;
+      })
+      .toMatchObject({ attached: true });
+    const factoryView = `/projects/${project.id}/factory/view`;
+    await askAsideFrom(factoryView);
+    await page.goto(`${server.url}/projects/${project.id}?tab=work`);
+    await page.getByTestId("open-factory-view").first().click();
+    await expect(page).toHaveURL(`${server.url}${factoryView}`);
+    await expect(answered.first()).toBeVisible();
+    const movedTurns = await turnCount(pm.id);
+    const movedAsk = page.getByRole("combobox", { name: "메시지" });
+    await movedAsk.fill("/btw 옮겨 와서도 남은 일은?");
+    await movedAsk.press("Enter");
+    await stayedBeside(factoryView, movedTurns);
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto(`${server.url}${factoryView}`);
+    await page.getByTestId("factory-view-chat-open").click();
+    const narrowAsk = page.getByRole("combobox", { name: "메시지" });
+    await narrowAsk.fill("/btw 좁은 화면에서도 남은 일은?");
+    await narrowAsk.press("Enter");
+    await expect(page.getByRole("dialog").getByTestId("side-chat-panel")).toBeVisible();
+    await expect(page).toHaveURL(`${server.url}${factoryView}`);
+    await page.screenshot({
+      path: info.outputPath("beside-factory-narrow.png"),
+      animations: "disabled",
+    });
+    await page.keyboard.press("Escape");
+    await expect(side).toHaveCount(0);
+    await expect(closedNote).toBeVisible();
   } finally {
     if (existsSync(join(bin, "calls")))
       appendFileSync(info.outputPath("calls.txt"), readFileSync(join(bin, "calls")));

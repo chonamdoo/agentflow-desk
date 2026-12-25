@@ -4,7 +4,6 @@ import com.agentflow.mobile.core.model.ActionClass
 import com.agentflow.mobile.core.model.ActionDescriptor
 import com.agentflow.mobile.core.model.ApprovalAmount
 import com.agentflow.mobile.core.model.ApprovalSummary
-import com.agentflow.mobile.core.model.AfActionRef
 import com.agentflow.mobile.core.model.AfExitCode
 import com.agentflow.mobile.core.model.ApprovalOutcome
 import com.agentflow.mobile.core.model.BotApprovalItem
@@ -515,7 +514,7 @@ object DeskMappers {
                     cardState = mapCardState(run.cardState),
                     waitingKind = kind,
                     retryAtEpochMs = retryAt,
-                    kindTag = run.actions.firstOrNull()?.let { PrimaryUiLabels.actionOpLabelKo(it.op, it.label ?: it.decision) },
+                    kindTag = run.actions.firstOrNull()?.let(WorkActionMapper::label),
                     source = "작업",
                     projectId = project.id,
                     runId = run.run,
@@ -954,13 +953,7 @@ object DeskMappers {
                     cardState = mapCardState(run.cardState),
                     sessionId = sessions.firstOrNull { (it.afRun ?: it.afRunCamel) == run.run }?.id,
                     headSha = headSha,
-                    actions = run.actions.mapIndexedNotNull { index, action ->
-                        if (action.op.isBlank()) {
-                            null
-                        } else {
-                            AfActionRef(index, action.op, PrimaryUiLabels.actionOpLabelKo(action.op, action.label ?: action.decision))
-                        }
-                    },
+                    actions = WorkActionMapper.map(run.actions),
                     parallelReview = ParallelReviewMapper.mapRunReview(
                         runId = run.run,
                         projectId = project.id,

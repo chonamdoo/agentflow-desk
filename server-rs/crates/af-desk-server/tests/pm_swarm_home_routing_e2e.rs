@@ -28,6 +28,10 @@ idx = 1
 if os.path.exists(count_file):
     idx = int(open(count_file).read().strip()) + 1
 open(count_file, "w").write(str(idx))
+if sys.argv[-1] == "-":
+    sys.argv[-1] = (sys.stdin.read() or sys.exit('fake cli: empty input'))
+elif "-p" in sys.argv and "--input-format" not in sys.argv and "--" not in sys.argv and all(a.startswith("--") for a in sys.argv[sys.argv.index("-p") + 1:][:1]):
+    sys.argv.insert(sys.argv.index("-p") + 1, (sys.stdin.read() or sys.exit('fake cli: empty input')))
 argv = sys.argv[1:]
 record = {"argv": argv, "mcp": None}
 probe_file = os.path.join(log_dir, "probe")
@@ -868,6 +872,144 @@ async fn unarchived_pm_session_does_not_take_over_project_messages() {
     let old = h.wait_idle(&old_sid, 1).await;
     assert_eq!(old["turns"].as_array().map(Vec::len), Some(1), "{old}");
     h.finish().await;
+}
+
+async fn say(h: &Harness, session_id: &str, turns: usize) {
+    let (st, sent) = h
+        .req(
+            Method::POST,
+            &format!("/api/sessions/{session_id}/messages"),
+            Some(json!({ "text": "to this chat" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{sent}");
+    h.wait_idle(session_id, turns).await;
+}
+
+async fn say_to_project(h: &Harness, project_id: &str, expected: &str, turns: usize) {
+    let (st, delivered) = h
+        .req(
+            Method::POST,
+            &format!("/api/orchestration/projects/{project_id}/pm/messages"),
+            Some(json!({ "content": "status?" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{delivered}");
+    assert_eq!(delivered["sessionId"], expected, "{delivered}");
+    h.wait_idle(expected, turns).await;
+    assert_eq!(h.role_sessions().await["pms"][project_id], expected);
+}
+
+async fn session_action(h: &Harness, session_id: &str, action: &str) {
+    let (st, body) = h
+        .req(
+            Method::POST,
+            &format!("/api/sessions/{session_id}/{action}"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+}
+
+#[tokio::test]
+async fn project_messages_go_to_the_newest_created_pm_session() {
+    let h = Harness::start("newest-routing").await;
+    let (alpha, _) = h.project("Alpha").await;
+    let old_sid = pm_session(&h, &alpha).await;
+    say(&h, &old_sid, 1).await;
+    let (st, fresh) = h
+        .req(
+            Method::POST,
+            &format!("/api/orchestration/projects/{alpha}/pm/start-fresh"),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{fresh}");
+    let new_sid = fresh["session"]["id"]
+        .as_str()
+        .expect("fresh pm session")
+        .to_string();
+    say(&h, &new_sid, 1).await;
+
+    session_action(&h, &old_sid, "unarchive").await;
+    say(&h, &old_sid, 2).await;
+    say_to_project(&h, &alpha, &new_sid, 2).await;
+
+    session_action(&h, &old_sid, "archive").await;
+    session_action(&h, &old_sid, "unarchive").await;
+    say_to_project(&h, &alpha, &new_sid, 3).await;
+
+    session_action(&h, &new_sid, "archive").await;
+    say_to_project(&h, &alpha, &old_sid, 3).await;
+    h.finish().await;
+}
+
+async fn start_fresh_stops_the_answering_older_chat(label: &str, role: &str) {
+    let h = Harness::start(label).await;
+    let (alpha, _) = h.project("Alpha").await;
+    let (path, newer) = if role == "pm" {
+        (
+            format!("/api/orchestration/projects/{alpha}/pm"),
+            json!({ "role": "pm", "projectId": alpha }),
+        )
+    } else {
+        (
+            "/api/orchestration/orchestrator".to_string(),
+            json!({ "role": "orchestrator" }),
+        )
+    };
+    let (st, first) = h.req(Method::GET, &path, None).await;
+    assert_eq!(st, StatusCode::OK, "{first}");
+    let old_sid = first["session"]["id"]
+        .as_str()
+        .expect("old chat")
+        .to_string();
+    let (st, added) = h.req(Method::POST, "/api/sessions", Some(newer)).await;
+    assert!(st.is_success(), "{added}");
+    assert_ne!(added["session"]["id"], old_sid, "{added}");
+
+    for text in ["SLOW_TURN first", "second"] {
+        let (st, sent) = h
+            .req(
+                Method::POST,
+                &format!("/api/sessions/{old_sid}/messages"),
+                Some(json!({ "text": text })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "{sent}");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        while h.call_count() < 1 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "first turn never launched"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+    assert_eq!(h.server.active_turn_count(), 1);
+    assert_eq!(parked_wakes(&h, &old_sid), 1);
+
+    let (st, fresh) = h
+        .req(
+            Method::POST,
+            &format!("{path}/start-fresh"),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{fresh}");
+    assert_eq!(h.server.active_turn_count(), 0, "{fresh}");
+    assert_eq!(parked_wakes(&h, &old_sid), 0);
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn pm_start_fresh_stops_the_answering_older_chat() {
+    start_fresh_stops_the_answering_older_chat("fresh-stops-pm", "pm").await;
+}
+
+#[tokio::test]
+async fn home_start_fresh_stops_the_answering_older_chat() {
+    start_fresh_stops_the_answering_older_chat("fresh-stops-home", "orchestrator").await;
 }
 
 #[tokio::test]
