@@ -14105,6 +14105,12 @@ impl DeskApp {
                 });
                 cx.notify();
             }
+            BackendMsg::BotBrowserWallResolved(bot_id) => {
+                self.bots_pane.update(cx, |pane, cx| {
+                    pane.clear_browser_wall(&bot_id, cx);
+                });
+                cx.notify();
+            }
             BackendMsg::BotsBusy(busy) => {
                 self.bots_pane.update(cx, |pane, cx| {
                     pane.set_busy(busy, cx);

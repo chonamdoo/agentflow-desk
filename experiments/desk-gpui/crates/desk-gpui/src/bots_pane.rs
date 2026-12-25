@@ -6078,10 +6078,24 @@ impl BotsPane {
     }
 
     pub fn apply_browser_step(&mut self, event: BotBrowserStepEvent, cx: &mut Context<Self>) {
-        let bot_id = event.bot_id.clone();
+        let bot_id = event.bot_id.trim().to_string();
+        if bot_id.is_empty() {
+            return;
+        }
         let entry = self.browser_state_by_bot.entry(bot_id).or_default();
-        if event.kind == "close" && event.status == "succeeded" {
-            entry.active_wall = None;
+        let cleared_wall = event.kind == "close"
+            && event.status == "succeeded"
+            && entry.active_wall.take().is_some();
+        if !event.step_id.trim().is_empty()
+            && entry
+                .steps
+                .iter()
+                .any(|existing| existing.step_id == event.step_id)
+        {
+            if cleared_wall {
+                cx.notify();
+            }
+            return;
         }
         entry.steps.push(event);
         if entry.steps.len() > 8 {
@@ -6107,8 +6121,14 @@ impl BotsPane {
     }
 
     pub fn apply_browser_wall(&mut self, event: BotBrowserWallEvent, cx: &mut Context<Self>) {
-        let bot_id = event.bot_id.clone();
+        let bot_id = event.bot_id.trim().to_string();
+        if bot_id.is_empty() {
+            return;
+        }
         let entry = self.browser_state_by_bot.entry(bot_id).or_default();
+        if entry.active_wall.as_ref() == Some(&event) {
+            return;
+        }
         entry.active_wall = Some(event);
         cx.notify();
     }
@@ -17393,7 +17413,6 @@ impl BotsPane {
         let bot_abort = bot_id.to_string();
         let run_finish = wall.run_id.clone();
         let run_abort = wall.run_id.clone();
-        let busy = self.busy;
 
         amber_rimmed_card(palette)
             .id("bots-browser-wall-card")
@@ -17468,13 +17487,9 @@ impl BotsPane {
                             .on_click({
                                 let pane_finish = pane_entity.clone();
                                 move |_, _, cx| {
-                                    if busy {
+                                    if pane_finish.read(cx).busy {
                                         return;
                                     }
-                                    let bid = bot_finish.clone();
-                                    pane_finish.update(cx, |this, cx| {
-                                        this.clear_browser_wall(&bid, cx);
-                                    });
                                     on_finish(
                                         bot_finish.clone(),
                                         "finish".to_string(),
@@ -17504,13 +17519,9 @@ impl BotsPane {
                             .on_click({
                                 let pane_abort = pane_entity;
                                 move |_, _, cx| {
-                                    if busy {
+                                    if pane_abort.read(cx).busy {
                                         return;
                                     }
-                                    let bid = bot_abort.clone();
-                                    pane_abort.update(cx, |this, cx| {
-                                        this.clear_browser_wall(&bid, cx);
-                                    });
                                     on_abort(
                                         bot_abort.clone(),
                                         "abort".to_string(),
