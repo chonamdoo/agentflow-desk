@@ -595,12 +595,13 @@ final class PhoneActionsRealServerTests: XCTestCase {
             }
             let phone = try await pair(server, scope: .standard)
             LastChatStore().remember(LastChat(projectId: projects[0], sessionId: sessions[0]), on: phone.profile.id)
-            let before = try await sessionCount(on: server)
 
             let (stores, router, window) = openApp(phone)
             defer { closeApp(window) }
             window.makeKeyAndOrderFront(nil)
             try await wait("마지막 대화") { stores.projectSession.state.session?.id == sessions[0] }
+            try await wait("총괄 대화") { stores.orchestrator.state.sessionId != nil }
+            let before = try await sessionCount(on: server)
 
             try await chooseFromTitle(projects[1], in: window)
             try await wait("고른 프로젝트의 대화") { stores.projectSession.state.session?.id == sessions[1] }

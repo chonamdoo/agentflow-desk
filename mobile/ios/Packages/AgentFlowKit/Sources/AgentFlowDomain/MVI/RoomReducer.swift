@@ -632,7 +632,7 @@ public struct RoomDetailReducer: MviReducer {
                 next.pending = pending
                 next.pendingByRoomId[roomId] = pending
             }
-            if context == nil {
+            if context == nil, next.errorMessage == nil {
                 next.errorMessage = "전송 정보를 확인할 수 없어요. 서버 버전과 연결을 확인해 주세요."
             }
             return ReduceResult(state: next)
