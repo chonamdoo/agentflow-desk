@@ -1,4 +1,4 @@
-use super::{Capability, ProbeCtx, Reason, Row, State, Verb, available, route};
+use super::{Capability, ProbeCtx, Reason, Row, State, Verb, available, disabled, route};
 
 pub(crate) fn conversation_quote_enabled_for_settings(
     settings: Option<&serde_json::Value>,
@@ -193,6 +193,11 @@ pub(super) const ROWS: &[Row] = &[
         capability: Capability::SessionsCompletionChecks,
         routes: &[route(Verb::GetPut, "/api/projects/*/completion-checks")],
         state: completion_checks_state,
+    },
+    Row {
+        capability: Capability::SessionsResults,
+        routes: &[],
+        state: disabled,
     },
 ];
 

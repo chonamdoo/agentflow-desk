@@ -84,6 +84,7 @@ pub mod subagent_stop;
 pub mod test_support;
 mod tool_call_items;
 pub mod tool_schema;
+pub mod turn_results;
 pub mod types;
 pub mod validation;
 pub mod work_items;

@@ -277,6 +277,7 @@ impl Registry {
                 | "factory.digest.created" => "/projectId",
                 "session.created" | "session.updated" => "/session/projectId",
                 "inbox.created" | "inbox.updated" => "/item/projectId",
+                "artifact.created" => "/artifact/projectId",
                 _ => continue,
             };
             let view = match &registry {

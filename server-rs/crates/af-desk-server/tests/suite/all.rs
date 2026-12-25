@@ -407,6 +407,8 @@ mod tailscale_serve_pairing;
 mod triangulation_e2e;
 #[path = "../turn_error_retryable_e2e.rs"]
 mod turn_error_retryable_e2e;
+#[path = "../suite/turn_results_e2e.rs"]
+mod turn_results_e2e;
 #[path = "../ui_design_skill_e2e.rs"]
 mod ui_design_skill_e2e;
 #[path = "../usage_af_run_breakdown_e2e.rs"]
