@@ -16,7 +16,7 @@ import { useI18n } from "@/lib/i18n";
 import { useSnapshotData } from "@/lib/queries";
 import { describeErrorCode, describeRequestError, type ErrorMessages } from "@/lib/request-error";
 import { EngineSelect, TestResult } from "./image-controls";
-import { SecretField } from "./secret-field";
+import { SecretField, useSecrets, withSecretStorage } from "./secret-field";
 import { Segmented, SettingRow, SettingsSection, useSettings } from "./settings-ui";
 
 const TEST_ERRORS: ErrorMessages = {
@@ -30,6 +30,7 @@ export function ImageSettings() {
   const queryClient = useQueryClient();
   const { settings, update } = useSettings();
   const { t } = useI18n();
+  const secrets = useSecrets();
   const ig = settings.imageGeneration;
   const projects = useSnapshotData((s) => s.projects, []);
   const [projectId, setProjectId] = useState<string>("");
@@ -172,7 +173,7 @@ export function ImageSettings() {
         </SettingRow>
         <SettingRow
           label={t("settings.images.geminiKey")}
-          help={t("settings.images.geminiKeyHelp")}
+          help={withSecretStorage(t("settings.images.geminiKeyHelp"), secrets.data?.backend, t)}
         >
           <SecretField secret="gemini.apiKey" label="Gemini key" onChange={recheck} />
         </SettingRow>
