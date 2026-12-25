@@ -681,7 +681,6 @@ fn hangul_trigram_fts_search_matches_independent_scan_with_cursors() {
         scope: &TranscriptSearchScope<'_>,
     ) -> Vec<(i64, String, String)> {
         let terms: Vec<String> = query
-            .trim()
             .split_whitespace()
             .map(strip_and_lower)
             .filter(|t| !t.is_empty())
