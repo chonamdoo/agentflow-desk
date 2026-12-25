@@ -213,6 +213,33 @@ test("limits saved in the settings change what the factory lets through", async 
     expect(await savedLimits()).toMatchObject(unshown);
     await save({ "PRs open at most": "3" });
     expect(await savedLimits()).toMatchObject({ ...unshown, maxOpenPrs: 3 });
+
+    seed(75, {
+      stage: "held",
+      reason: "needs_human",
+      previous: {
+        stage: "building",
+        request_id: "0190a1b2-c3d4-7e5f-8a9b-000000000075",
+        run: "run-75",
+        run_confirmed_absent: false,
+      },
+    });
+    await page.goto(`${server.url}/projects/${project.id}/factory/item-75`);
+    await expect(page.getByTestId("factory-item-stage")).toContainText("Needs you");
+    await expect(page.getByTestId("factory-retry")).toHaveCount(0);
+
+    await page.goto(`${server.url}/projects/${project.id}/factory/item-71`);
+    await expect(page.getByTestId("factory-item-stage")).toContainText("Needs you");
+    const retryResponse = page.waitForResponse(
+      (res) =>
+        res.url().endsWith("/factory/items/item-71/retry") && res.request().method() === "POST",
+    );
+    await page.getByTestId("factory-retry").click();
+    const retried = await retryResponse;
+    expect(retried.status()).toBe(200);
+    expect((await retried.json()).stage).toBe("verifying");
+    await expect(page.getByTestId("factory-item-stage")).toContainText("Verifying");
+    await expect(page.getByTestId("factory-retry")).toHaveCount(0);
   } finally {
     await server.stop();
   }

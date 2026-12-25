@@ -261,6 +261,7 @@ export const FactoryItem = z.object({
   reason: z.string().nullable(),
   /** Why it failed or was escalated: its own work, the infrastructure, or stuck until a person looks (see `FactoryFailureKind`). */
   failureKind: FactoryFailureKind.nullable().default(null),
+  heldRetry: z.enum(["rereview", "rebuild"]).nullable().optional(),
   /**
    * The pull request a rebuild replaced: after three requests to rebase it still conflicted, so
    * the work was redone from the default branch and that PR is closed once the new one opens.
@@ -805,6 +806,7 @@ export const FactoryWorkItem = z.object({
   note: z.string().nullable(),
   /** Why it failed, for items that did (see `FactoryFailureKind`). */
   failureKind: FactoryFailureKind.nullable().default(null),
+  heldRetry: z.enum(["rereview", "rebuild"]).nullable().optional(),
   /** When it entered its current pipeline step; null when unknown (use `updatedAt`). */
   stepSince: Timestamp.nullable().default(null),
   mergedAt: Timestamp.nullable().default(null),

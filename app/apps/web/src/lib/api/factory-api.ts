@@ -14,6 +14,7 @@ import {
   FactoryLimits,
   FactoryLoop,
   FactoryLoopState,
+  type FactoryRetryMode,
   type FactoryRetryOptions,
   FactoryScorecard,
   type FactorySetTypeRequest,
@@ -226,12 +227,46 @@ function adaptSpecApproval(raw: unknown, updatedAt: unknown): SpecApproval | nul
   return parsed.success ? parsed.data : null;
 }
 
+function parseOpenPr(raw: unknown): GitHubPrRef | null {
+  if (!isRecord(raw)) return null;
+  const parsed = GitHubPrRef.safeParse({ ...raw, state: "open" });
+  return parsed.success ? parsed.data : null;
+}
+
+function heldRetryInfo(
+  rawStage: unknown,
+  dataObj: Record<string, unknown>,
+): { heldRetry: FactoryRetryMode | null; pr: GitHubPrRef | null } {
+  if (rawStage !== "held" || !isRecord(dataObj.previous)) {
+    return { heldRetry: null, pr: null };
+  }
+  const previous = dataObj.previous;
+  if (previous.stage === "verifying") {
+    if (previous.pr === null) return { heldRetry: "rebuild", pr: null };
+    const pr = parseOpenPr(previous.pr);
+    return pr ? { heldRetry: "rereview", pr } : { heldRetry: null, pr: null };
+  }
+  if (previous.stage === "ready") {
+    const pr = parseOpenPr(previous.pr);
+    return pr ? { heldRetry: "rereview", pr } : { heldRetry: null, pr: null };
+  }
+  if (
+    previous.stage === "building" &&
+    previous.run === null &&
+    previous.run_confirmed_absent === true
+  ) {
+    return { heldRetry: "rebuild", pr: null };
+  }
+  return { heldRetry: null, pr: null };
+}
+
 function adaptRustWorkItem(entry: unknown): FactoryWorkItem | null {
   if (!isRecord(entry) || typeof entry.id !== "string" || entry.id.length === 0) return null;
   const stateObj = isRecord(entry.item) ? entry.item : {};
   const dataObj = isRecord(stateObj.data) ? stateObj.data : {};
   const rawStage = entry.stage ?? dataObj.stage ?? stateObj.stage;
   const stage = mapRustItemStage(rawStage);
+  const held = heldRetryInfo(rawStage, dataObj);
   const workKey =
     typeof entry.workKey === "string" && entry.workKey.length > 0
       ? entry.workKey
@@ -276,10 +311,11 @@ function adaptRustWorkItem(entry: unknown): FactoryWorkItem | null {
     title,
     workKey,
     issue,
-    pr: null,
+    pr: held.pr,
     score: null,
     sessionId: null,
     stage,
+    heldRetry: held.heldRetry,
     step: rawStage === "ready" ? "merge" : undefined,
     trust,
     author: rawIssue && typeof rawIssue.author === "string" ? rawIssue.author : null,
@@ -313,7 +349,7 @@ function adaptFactoryItemResponse(raw: unknown): FactoryItemResponse {
   const previous = isRecord(data.previous) ? data.previous : {};
   const openPr = data.pr ?? previous.pr;
   const run = data.run ?? previous.run;
-  const pr = GitHubPrRef.safeParse(isRecord(openPr) ? { ...openPr, state: "open" } : null);
+  const pr = parseOpenPr(openPr);
   const type = WorkType.safeParse(state.work_type);
   const spotCheck = SpotCheck.safeParse(state.spotCheck);
   const followUps = z.array(FactoryFollowUp).safeParse(state.followUps);
@@ -329,7 +365,7 @@ function adaptFactoryItemResponse(raw: unknown): FactoryItemResponse {
       runId: typeof run === "string" ? run : null,
       spotCheck: spotCheck.success ? spotCheck.data : null,
       followUps: followUps.success ? followUps.data : [],
-      pr: pr.success ? pr.data : null,
+      pr,
       builderSessionId: null,
       builderProvider: null,
       reviewerSessionId: null,

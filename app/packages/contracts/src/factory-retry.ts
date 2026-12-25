@@ -46,6 +46,7 @@ export interface StoppedItem {
   reason: string | null;
   specApproval?: { state: string; sentAt: string | null } | string | null;
   runId?: string | null;
+  heldRetry?: FactoryRetryMode | null;
 }
 
 export function specChangesUnsent(
@@ -84,6 +85,14 @@ const SIZE_FAILURE = /(^|; )size: /;
  * else (null) can't.
  */
 export function stoppedRetry(item: StoppedItem): StoppedRetry | null {
+  if (item.stage === "escalated") {
+    if (!item.heldRetry) return null;
+    return {
+      mode: item.heldRetry,
+      pr: item.heldRetry === "rereview" ? item.pr : null,
+      label: null,
+    };
+  }
   if (item.stage !== "failed" && item.stage !== "rejected" && !specChangesUnsent(item)) return null;
   const open = item.pr?.state === "open" || item.pr?.state === "draft";
   const pr = open ? item.pr : null;
