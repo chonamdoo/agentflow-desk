@@ -1172,6 +1172,7 @@ async fn p0_2_worktree_coownership_fork_and_removed_cwd() {
     );
 
     let wt_removed = root.join("wt-removed");
+    fs::create_dir_all(&wt_removed).expect("removed worktree folder");
     let (st_s3, s3) = http_req(
         port,
         Method::POST,
@@ -1186,6 +1187,7 @@ async fn p0_2_worktree_coownership_fork_and_removed_cwd() {
     .await;
     assert_eq!(st_s3, StatusCode::CREATED);
     let s3_id = s3["sessionId"].as_str().expect("s3 id").to_string();
+    fs::remove_dir(&wt_removed).expect("remove worktree folder");
     db.with_conn(|conn| {
         conn.execute(
             "UPDATE sessions SET worktree_path = ?2, worktree_removed_at = '2026-12-01T00:00:00Z' WHERE id = ?1",
@@ -1214,6 +1216,7 @@ async fn p0_2_worktree_coownership_fork_and_removed_cwd() {
     );
 
     let wt_missing_on_disk = root.join("wt-missing-disk");
+    fs::create_dir_all(&wt_missing_on_disk).expect("missing worktree folder");
     let (st_s4, s4) = http_req(
         port,
         Method::POST,
@@ -1228,6 +1231,7 @@ async fn p0_2_worktree_coownership_fork_and_removed_cwd() {
     .await;
     assert_eq!(st_s4, StatusCode::CREATED);
     let s4_id = s4["sessionId"].as_str().expect("s4 id").to_string();
+    fs::remove_dir(&wt_missing_on_disk).expect("remove missing worktree folder");
     db.with_conn(|conn| {
         conn.execute(
             "UPDATE sessions SET worktree_path = ?2 WHERE id = ?1",

@@ -35,7 +35,7 @@ use crate::{
     routes_batch3::{Batch3Context, Batch3State},
     routes_wave0::json_response_opts,
     session_runner::{ToolProfile, TurnPermissionPolicy},
-    workspace_isolation::{ensure_scratch_session_workspace_dir, sibling_workspace_root},
+    workspace_isolation::ensure_scratch_session_workspace_dir,
 };
 
 pub const SECOND_VOTE_TIMEOUT: Duration = Duration::from_secs(45);
@@ -580,7 +580,7 @@ async fn plan_and_run(
     requested_manual: bool,
 ) -> Option<CardTriangulation> {
     let disabled = read_disabled_providers(data_dir);
-    let probe_cwd = sibling_workspace_root(data_dir);
+    let probe_cwd = std::env::temp_dir();
     let usable = collect_usable_subscription_providers(&quota.0, &|p| {
         !is_provider_disabled(p.id(), &disabled)
             && crate::providers::ensure_provider_supports_permission(
@@ -876,6 +876,7 @@ mod tests {
     use crate::decision_evidence::{TriangulationEvidenceCheck, TriangulationVote};
     use crate::providers::StreamDialect as D;
     use crate::triangulation::sanitize_second_vote_input;
+    use crate::workspace_isolation::sibling_workspace_root;
     use SupportedProvider as P;
     use TurnTransport as T;
 

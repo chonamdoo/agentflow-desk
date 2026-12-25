@@ -1758,6 +1758,7 @@ pub async fn execute_manual_automation_run(
                 let guards_cfg = parse_and_validate_guards(&auto.guards)
                     .map_err(|msg| bad_db("invalid_guards", msg))?;
                 let now_ms = now_millis();
+                crate::session_runner::require_start_folder(db, "worker", &si)?;
                 let (sess, _) =
                     db.create_session(&si, af_desk_db::UsageInitiatorKind::Automation)?;
                 let wait_run_id =
@@ -2370,10 +2371,14 @@ async fn execute_automation_run_inner(
         } else if let Some(sess) = existing_session {
             (Some(sess), "running")
         } else {
-            let (session, _) = match db.create_session(
+            let (session, _) = match crate::session_runner::require_start_folder(
+                &db,
+                "worker",
                 &session_input,
-                af_desk_db::UsageInitiatorKind::Automation,
-            ) {
+            )
+            .and_then(|()| {
+                db.create_session(&session_input, af_desk_db::UsageInitiatorKind::Automation)
+            }) {
                 Ok(pair) => pair,
                 Err(err) => {
                     let _ = bind_admitted_run_session(
@@ -4116,6 +4121,57 @@ mod tests {
             );
             assert_eq!(stored_run_statuses(&runtime, &auto.id), ["failed"]);
         }
+        let sessions: i64 = runtime
+            .db
+            .with_conn(|conn| {
+                Ok(conn.query_row("SELECT COUNT(*) FROM sessions", [], |row| row.get(0))?)
+            })
+            .expect("count sessions");
+        assert_eq!(sessions, 0);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn an_automation_without_its_project_folder_starts_no_session() {
+        let (root, runtime, pid) = test_db_runtime("absent-folder");
+        std::fs::remove_dir_all(root.join("repo")).expect("folder goes away");
+        let auto = runtime
+            .db
+            .create_automation(&json!({
+                "name": "absent",
+                "enabled": true,
+                "trigger": { "type": "manual" },
+                "action": { "type": "start_session", "prompt": "hi", "provider": "claude" },
+                "target": { "type": "project", "projectId": pid }
+            }))
+            .expect("create automation");
+        let refused = |result: Result<(), AutomationExecuteError>| {
+            matches!(
+                result,
+                Err(AutomationExecuteError::Db(DbError::Conflict {
+                    code: "invalid_session_cwd",
+                    ..
+                }))
+            )
+        };
+
+        let scheduled =
+            execute_automation_run(&runtime, &auto.id, Some(&pid), "event", None, Some("slot"))
+                .await;
+        assert!(refused(scheduled.map(drop)));
+        let queued = execute_manual_automation_run(
+            &runtime,
+            &auto.id,
+            Some(&pid),
+            Some(&json!({ "action": "wait" })),
+            false,
+            None,
+            "owner",
+        )
+        .await;
+        assert!(refused(queued.map(drop)));
+
+        assert_eq!(stored_run_statuses(&runtime, &auto.id), ["failed"]);
         let sessions: i64 = runtime
             .db
             .with_conn(|conn| {
