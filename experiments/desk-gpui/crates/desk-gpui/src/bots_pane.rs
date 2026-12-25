@@ -2989,6 +2989,7 @@ pub struct BotsPane {
     search_bounds: Option<Bounds<Pixels>>,
     search_caret_x: Option<Pixels>,
     context_menu: Option<ContextMenuTarget>,
+    handed_text: Option<String>,
     remote_destination: Option<String>,
     host_mode: HostMode,
     connected: bool,
@@ -3223,6 +3224,7 @@ impl BotsPane {
             search_bounds: None,
             search_caret_x: None,
             context_menu: None,
+            handed_text: None,
             remote_destination: None,
             host_mode: HostMode::Normal,
             connected: true,
@@ -8309,6 +8311,17 @@ impl BotsPane {
         cx.notify();
     }
 
+    pub(crate) fn delegate_as_new_task(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.context_menu = None;
+        self.handed_text = Some(text.to_owned());
+        (self.callbacks.on_open_new_session)();
+        cx.notify();
+    }
+
+    pub(crate) fn take_handed_text(&mut self) -> Option<String> {
+        self.handed_text.take()
+    }
+
     pub(crate) fn handoff_to_bot(
         &mut self,
         target_bot_id: String,
@@ -10482,17 +10495,15 @@ impl Render for BotsPane {
 
             {
                 let p = pane_entity.clone();
+                let text = msg_text.clone();
                 popover = popover.child(context_menu_item(
                     "bots-ctx-new-task",
                     "새 작업으로 맡기기",
                     None,
                     palette,
                     move |_, cx| {
-                        p.update(cx, |this, cx| {
-                            this.context_menu = None;
-                            (this.callbacks.on_open_new_session)();
-                            cx.notify();
-                        });
+                        let text = text.clone();
+                        p.update(cx, |this, cx| this.delegate_as_new_task(&text, cx));
                     },
                 ));
             }

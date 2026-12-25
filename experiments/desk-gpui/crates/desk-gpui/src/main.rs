@@ -11517,7 +11517,16 @@ impl DeskApp {
                     .lock()
                     .expect("new_task_proj")
                     .take();
-                self.begin_new_project_task(explicit_pid, None, cx);
+                let from_thread = self
+                    .thread_pane
+                    .update(cx, |pane, _| pane.take_handed_text());
+                let from_bot = self.bots_pane.update(cx, |pane, _| pane.take_handed_text());
+                if self.begin_new_project_task(explicit_pid, None, cx)
+                    && let Some(text) = from_thread.or(from_bot)
+                {
+                    self.thread_pane
+                        .update(cx, |pane, cx| pane.merge_composer_prefill(&text, cx));
+                }
             }
             BackendMsg::RequestStarterIssues {
                 project_id,

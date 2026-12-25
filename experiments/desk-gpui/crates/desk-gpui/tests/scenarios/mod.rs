@@ -73,6 +73,9 @@ pub mod mobile_pairing_layout;
 #[cfg(unix)]
 #[path = "../model_defaults_source_real_server_journey.rs"]
 pub mod model_defaults_source_real_server_journey;
+#[cfg(unix)]
+#[path = "../new_task_text_real_server_journey.rs"]
+pub mod new_task_text_real_server_journey;
 #[path = "../pane_layout_audit.rs"]
 pub mod pane_layout_audit;
 #[cfg(unix)]

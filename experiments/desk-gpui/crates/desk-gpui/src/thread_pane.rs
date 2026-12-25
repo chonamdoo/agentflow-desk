@@ -1962,6 +1962,7 @@ pub struct ThreadPane {
     search_match_indices: Vec<usize>,
     search_list_state: Option<ListState>,
     context_menu: Option<ContextMenuTarget>,
+    handed_text: Option<String>,
     on_decide_approval: Option<ApproveHandler>,
     on_send: SendMessageHandler,
     capture_start: Box<dyn Fn() -> StartSessionRequest>,
@@ -2171,6 +2172,7 @@ impl ThreadPane {
             search_match_indices: Vec::new(),
             search_list_state: None,
             context_menu: None,
+            handed_text: None,
             on_decide_approval: None,
             on_send,
             capture_start: Box::new(StartSessionRequest::default),
@@ -4172,6 +4174,17 @@ impl ThreadPane {
 
     pub fn has_unsent_draft(&self) -> bool {
         !self.composer.text().trim().is_empty() || !self.pending_attachments.is_empty()
+    }
+
+    pub(crate) fn delegate_as_new_task(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.context_menu = None;
+        self.handed_text = Some(text.to_owned());
+        (self.on_open_new_session)();
+        cx.notify();
+    }
+
+    pub(crate) fn take_handed_text(&mut self) -> Option<String> {
+        self.handed_text.take()
     }
 
     pub fn merge_composer_prefill(&mut self, text: &str, cx: &mut Context<Self>) {
@@ -8938,17 +8951,15 @@ impl Render for ThreadPane {
 
             {
                 let p = pane_entity.clone();
+                let msg_text = msg_text.clone();
                 popover = popover.child(context_menu_item(
                     "thread-ctx-new-task",
                     "새 작업으로 맡기기",
                     None,
                     palette,
                     move |_, cx| {
-                        p.update(cx, |this, cx| {
-                            this.context_menu = None;
-                            (this.on_open_new_session)();
-                            cx.notify();
-                        });
+                        let text = msg_text.clone();
+                        p.update(cx, |this, cx| this.delegate_as_new_task(&text, cx));
                     },
                 ));
             }
