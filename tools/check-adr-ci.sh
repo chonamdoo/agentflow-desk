@@ -9,9 +9,16 @@ ALLOW_LEGACY_TS=0
 ALLOW_POLICY_UPDATE=0
 STRICT_MODE=0
 PRINT_SSOT=0
+CHANGED_ONLY=0
+PRINT_PLAN=0
 ONLY_STAGE=""
 COMPLETION_REPORT=""
 STAGE10_TMP_REPORT=""
+FULL_RUN=1
+FULL_RUN_REASON=""
+CHANGED_CATEGORIES=" "
+SELECTED_STAGES=" "
+SELECTED_STAGE10_SUBSTEPS=" "
 
 if [ "${CI:-}" = "true" ]; then
   STRICT_MODE=1
@@ -43,6 +50,14 @@ while [ "$#" -gt 0 ]; do
       PRINT_SSOT=1
       shift
       ;;
+    --changed-only)
+      CHANGED_ONLY=1
+      shift
+      ;;
+    --print-plan)
+      PRINT_PLAN=1
+      shift
+      ;;
     --stage)
       if [ "$#" -lt 2 ] || [ -z "$2" ]; then
         echo "check-adr-ci.sh: --stage requires a stage number or id" >&2
@@ -60,7 +75,7 @@ while [ "$#" -gt 0 ]; do
       shift 2
       ;;
     -h|--help)
-      echo "Usage: bash tools/check-adr-ci.sh [--base <git-ref>] [--allow-legacy-ts] [--allow-policy-update] [--strict] [--print-ssot] [--stage <num|id|pinned-af>] [--completion-report <file>]"
+      echo "Usage: bash tools/check-adr-ci.sh [--base <git-ref>] [--allow-legacy-ts] [--allow-policy-update] [--strict] [--print-ssot] [--changed-only] [--print-plan] [--stage <num|id|pinned-af>] [--completion-report <file>]"
       exit 0
       ;;
     *)
@@ -538,6 +553,222 @@ CI_STAGE_INVENTORY=(
 
 TOTAL_STAGES="${#CI_STAGE_INVENTORY[@]}"
 
+CODE_REF_SEARCH_DIRS=("server-rs/" "experiments/" "tools/" "tests/" ".agent-flow/" "design/model/")
+
+has_token() {
+  case "$1" in
+    *" $2 "*) return 0 ;;
+  esac
+  return 1
+}
+
+stage_is_selected() {
+  [ "$FULL_RUN" -eq 1 ] || has_token "$SELECTED_STAGES" "$1"
+}
+
+stage10_substep_is_selected() {
+  [ "$FULL_RUN" -eq 1 ] || has_token "$SELECTED_STAGE10_SUBSTEPS" "$1"
+}
+
+select_stages() {
+  local s
+  for s in "$@"; do
+    has_token "$SELECTED_STAGES" "$s" || SELECTED_STAGES="${SELECTED_STAGES}${s} "
+  done
+}
+
+select_stage10_substeps() {
+  local sub
+  for sub in "$@"; do
+    has_token "$SELECTED_STAGE10_SUBSTEPS" "$sub" || SELECTED_STAGE10_SUBSTEPS="${SELECTED_STAGE10_SUBSTEPS}${sub} "
+  done
+}
+
+classify_changed_path() {
+  case "$1" in
+    *.rs|*/generated|*/generated/*|*/generated-*|*/Generated*) return 1 ;;
+    docs/*|evidence/*) printf 'docs' ;;
+    app/apps/web/src/*|app/apps/web/e2e/*) printf 'web' ;;
+    mobile/android/*|mobile/ios/*) printf 'mobile' ;;
+    */*) return 1 ;;
+    *.md) printf 'docs' ;;
+    *) return 1 ;;
+  esac
+}
+
+check_code_refs() {
+  local scope="$1"
+  shift
+  local -a grep_args=()
+  local -a search_dirs=("${CODE_REF_SEARCH_DIRS[@]}")
+  local pat
+  for pat in "$@"; do
+    grep_args+=(-e "$pat")
+  done
+  [ "$scope" != "docs" ] || search_dirs+=("app/")
+  local match_out="" rc=0
+  if match_out="$(git -C "$REPO_ROOT" grep -F -l "${grep_args[@]}" -- "${search_dirs[@]}" 2>/dev/null)"; then
+    rc=0
+  else
+    rc=$?
+  fi
+  if [ "$rc" -eq 0 ]; then
+    FULL_RUN=1
+    FULL_RUN_REASON="${scope} file referenced in code: ${match_out%%$'\n'*}"
+    return 0
+  fi
+  if [ "$rc" -ne 1 ]; then
+    FULL_RUN=1
+    FULL_RUN_REASON="git grep failed (rc=${rc})"
+    return 0
+  fi
+  return 1
+}
+
+compute_changed_plan() {
+  FULL_RUN=0
+  FULL_RUN_REASON=""
+  CHANGED_CATEGORIES=" "
+  SELECTED_STAGES=" "
+  SELECTED_STAGE10_SUBSTEPS=" "
+
+  local merge_base
+  if ! merge_base="$(git -C "$REPO_ROOT" -c core.quotepath=false merge-base "$BASE_REF" HEAD 2>/dev/null)" || [ -z "$merge_base" ]; then
+    FULL_RUN=1
+    FULL_RUN_REASON="cannot resolve merge-base for $BASE_REF"
+    return 0
+  fi
+
+  local changed_files_raw
+  if ! changed_files_raw="$(git -C "$REPO_ROOT" -c core.quotepath=false diff --name-only --no-renames "$merge_base" 2>/dev/null)"; then
+    FULL_RUN=1
+    FULL_RUN_REASON="git diff failed from merge-base $merge_base"
+    return 0
+  fi
+
+  local -a doc_patterns=() other_patterns=()
+  local doc_seen=$'\n' other_seen=$'\n'
+  local changed_count=0 rel_path cat base parent pat
+  while IFS= read -r rel_path; do
+    [ -n "$rel_path" ] || continue
+    changed_count=$((changed_count + 1))
+    if ! cat="$(classify_changed_path "$rel_path")"; then
+      FULL_RUN=1
+      FULL_RUN_REASON="outside safe categories: ${rel_path}"
+      return 0
+    fi
+    has_token "$CHANGED_CATEGORIES" "$cat" || CHANGED_CATEGORIES="${CHANGED_CATEGORIES}${cat} "
+    base="${rel_path##*/}"
+    parent=""
+    case "$rel_path" in
+      */*) parent="${rel_path%/*}" ;;
+    esac
+    for pat in "$rel_path" "$base" "$parent"; do
+      [ -n "$pat" ] || continue
+      if [ "$cat" = "docs" ]; then
+        case "$doc_seen" in
+          *$'\n'"$pat"$'\n'*) ;;
+          *) doc_seen="${doc_seen}${pat}"$'\n'; doc_patterns+=("$pat") ;;
+        esac
+      else
+        case "$other_seen" in
+          *$'\n'"$pat"$'\n'*) ;;
+          *) other_seen="${other_seen}${pat}"$'\n'; other_patterns+=("$pat") ;;
+        esac
+      fi
+    done
+  done <<EOF
+$changed_files_raw
+EOF
+
+  if [ "$changed_count" -eq 0 ]; then
+    FULL_RUN=1
+    FULL_RUN_REASON="no changed files detected"
+    return 0
+  fi
+  if [ "$(( ${#doc_patterns[@]} + ${#other_patterns[@]} ))" -gt 200 ]; then
+    FULL_RUN=1
+    FULL_RUN_REASON="too many reference patterns to scan safely"
+    return 0
+  fi
+  if [ "${#doc_patterns[@]}" -gt 0 ] && check_code_refs docs "${doc_patterns[@]}"; then
+    return 0
+  fi
+  if [ "${#other_patterns[@]}" -gt 0 ] && check_code_refs non_docs "${other_patterns[@]}"; then
+    return 0
+  fi
+
+  select_stages 2 7 10
+  select_stage10_substeps zero_python fixture_list feature_map
+  if has_token "$CHANGED_CATEGORIES" web; then
+    select_stages 1 8 9 11
+    select_stage10_substeps web_unit web_build web_server_e2e contract_parity
+  fi
+  if has_token "$CHANGED_CATEGORIES" mobile; then
+    select_stages 9 11
+    select_stage10_substeps gen_spacing_tokens gen_design_tokens gallery_tokens
+  fi
+  if stage10_substep_is_selected web_server_e2e; then
+    select_stage10_substeps web_build
+  fi
+  if stage_is_selected 11; then
+    select_stages 6
+  fi
+}
+
+print_changed_plan() {
+  local full_run_str="false" need_rust_cache="false" need_gpui_cache="false"
+  local need_node="false" need_pnpm="false" need_bun="false"
+  local categories_out="all" stages_out="1,2,3,4,5,6,7,8,9,10,11,12" substeps_out="all"
+
+  if [ "$FULL_RUN" -eq 1 ]; then
+    full_run_str="true"
+    need_rust_cache="true"
+    need_gpui_cache="true"
+    need_node="true"
+    need_pnpm="true"
+    need_bun="true"
+  else
+    local -a cats=() sel_stages=() sel_substeps=()
+    local cat s sub
+    for cat in docs web mobile; do
+      if has_token "$CHANGED_CATEGORIES" "$cat"; then cats+=("$cat"); fi
+    done
+    categories_out="$(join_by ',' ${cats[@]+"${cats[@]}"})"
+    for s in 1 2 3 4 5 6 7 8 9 10 11 12; do
+      if stage_is_selected "$s"; then sel_stages+=("$s"); fi
+    done
+    stages_out="$(join_by ',' ${sel_stages[@]+"${sel_stages[@]}"})"
+    for sub in zero_python server_crates desk_protocol_unit web_unit web_build web_server_e2e server_e2e gen_ts_contracts gen_spacing_tokens gen_design_tokens gallery_tokens fixture_list contract_parity feature_map model_drift; do
+      if stage10_substep_is_selected "$sub"; then sel_substeps+=("$sub"); fi
+    done
+    substeps_out="$(join_by ',' ${sel_substeps[@]+"${sel_substeps[@]}"})"
+
+    for s in 1 2 4 6 7 8 9 11 12; do
+      if stage_is_selected "$s"; then need_rust_cache="true"; break; fi
+    done
+    for sub in server_crates web_server_e2e server_e2e gen_ts_contracts gen_spacing_tokens gen_design_tokens contract_parity feature_map model_drift; do
+      if stage10_substep_is_selected "$sub"; then need_rust_cache="true"; break; fi
+    done
+    if stage_is_selected 5 || stage_is_selected 11 || stage10_substep_is_selected desk_protocol_unit; then
+      need_gpui_cache="true"
+    fi
+    if stage_is_selected 6; then
+      need_node="true"
+      need_bun="true"
+    fi
+    for sub in web_unit web_build web_server_e2e gallery_tokens fixture_list; do
+      if stage10_substep_is_selected "$sub"; then need_node="true"; break; fi
+    done
+    for sub in web_unit web_build web_server_e2e; do
+      if stage10_substep_is_selected "$sub"; then need_pnpm="true"; break; fi
+    done
+  fi
+  printf 'full_run=%s\ncategories=%s\nstages=%s\nstage10_substeps=%s\nneed_rust_cache=%s\nneed_gpui_cache=%s\nneed_node=%s\nneed_pnpm=%s\nneed_bun=%s\n' \
+    "$full_run_str" "$categories_out" "$stages_out" "$substeps_out" \
+    "$need_rust_cache" "$need_gpui_cache" "$need_node" "$need_pnpm" "$need_bun"
+}
+
 require_nonempty_unique_list() {
   local label="$1"
   shift
@@ -595,7 +826,7 @@ run_stage_3() {
     exit 2
   fi
   local changed_files_raw
-  changed_files_raw="$(git -C "$REPO_ROOT" -c core.quotepath=false diff --name-only --diff-filter=ACMR "$merge_base")"
+  changed_files_raw="$(git -C "$REPO_ROOT" -c core.quotepath=false diff --name-only --no-renames --diff-filter=ACMR "$merge_base")"
   local -a changed_rs=()
   local rel_path
   while IFS= read -r rel_path; do
@@ -754,130 +985,218 @@ check_stage10_dev_python_files() {
 }
 
 run_stage_10() {
-  check_stage10_dev_python_files
+  local run_all=1
+  if [ "$CHANGED_ONLY" -eq 1 ] && [ "$FULL_RUN" -eq 0 ]; then
+    run_all=0
+  fi
+
+  if [ "$run_all" -eq 1 ] || stage10_substep_is_selected zero_python; then
+    check_stage10_dev_python_files
+  else
+    echo "[stage 10/${TOTAL_STAGES}] skip substep zero_python (no changed files match inputs)"
+  fi
 
   local spec pkg extra_flags
   local -a flag_arr
-  for spec in "${STAGE10_CARGO_TEST_SPECS[@]}"; do
-    IFS='|' read -r pkg extra_flags <<< "$spec"
-    if [ -z "$pkg" ]; then
-      echo "check-adr-ci.sh: Stage 10 failed (empty cargo test package spec)" >&2
-      exit 1
-    fi
-    if [ -n "$extra_flags" ]; then
-      flag_arr=()
-      read -r -a flag_arr <<< "$extra_flags"
-      if [ "$pkg" = "$DESK_SERVER_PKG" ]; then
-        desk_server_test "${flag_arr[@]}"
-      elif [ "${#flag_arr[@]}" -gt 0 ]; then
-        cargo test --locked --manifest-path "$SERVER_MANIFEST" -p "$pkg" "${flag_arr[@]}"
+  if [ "$run_all" -eq 1 ] || stage10_substep_is_selected server_crates; then
+    for spec in "${STAGE10_CARGO_TEST_SPECS[@]}"; do
+      IFS='|' read -r pkg extra_flags <<< "$spec"
+      if [ -z "$pkg" ]; then
+        echo "check-adr-ci.sh: Stage 10 failed (empty cargo test package spec)" >&2
+        exit 1
+      fi
+      if [ -n "$extra_flags" ]; then
+        flag_arr=()
+        read -r -a flag_arr <<< "$extra_flags"
+        if [ "$pkg" = "$DESK_SERVER_PKG" ]; then
+          desk_server_test "${flag_arr[@]}"
+        elif [ "${#flag_arr[@]}" -gt 0 ]; then
+          cargo test --locked --manifest-path "$SERVER_MANIFEST" -p "$pkg" "${flag_arr[@]}"
+        else
+          cargo test --locked --manifest-path "$SERVER_MANIFEST" -p "$pkg"
+        fi
       else
         cargo test --locked --manifest-path "$SERVER_MANIFEST" -p "$pkg"
       fi
-    else
-      cargo test --locked --manifest-path "$SERVER_MANIFEST" -p "$pkg"
+    done
+  else
+    echo "[stage 10/${TOTAL_STAGES}] skip substep server_crates (no changed files match inputs)"
+  fi
+
+  if [ "$run_all" -eq 1 ] || stage10_substep_is_selected desk_protocol_unit; then
+    cargo test --locked --manifest-path "$GPUI_MANIFEST" -p "$DESK_PROTOCOL_PKG" --test property_client || return 1
+    cargo test --locked --manifest-path "$GPUI_MANIFEST" -p "$DESK_PROTOCOL_PKG" "${STAGE10_DESK_PROTOCOL_UNIT_ARGS[@]}" || return 1
+  else
+    echo "[stage 10/${TOTAL_STAGES}] skip substep desk_protocol_unit (no changed files match inputs)"
+  fi
+
+  if [ "$run_all" -eq 1 ] || stage10_substep_is_selected web_unit; then
+    pnpm --dir "$REPO_ROOT/app" exec vitest run --project @codeden/web --project @codeden/contracts || return 1
+  else
+    echo "[stage 10/${TOTAL_STAGES}] skip substep web_unit (no changed files match inputs)"
+  fi
+
+  local need_web_build=0
+  local need_web_server_e2e=0
+  local need_server_e2e=0
+  if [ "$run_all" -eq 1 ] || stage10_substep_is_selected web_server_e2e; then
+    need_web_server_e2e=1
+  fi
+  if [ "$run_all" -eq 1 ] || stage10_substep_is_selected web_build || [ "$need_web_server_e2e" -eq 1 ]; then
+    need_web_build=1
+  fi
+  if [ "$run_all" -eq 1 ] || stage10_substep_is_selected server_e2e; then
+    need_server_e2e=1
+  fi
+
+  if [ "$need_web_build" -eq 1 ]; then
+    pnpm --dir "$REPO_ROOT/app/apps/web" run build || return 1
+  else
+    echo "[stage 10/${TOTAL_STAGES}] skip substep web_build (no changed files match inputs)"
+  fi
+
+  local desk_server_bin=""
+  if [ "$need_web_server_e2e" -eq 1 ] || [ "$need_server_e2e" -eq 1 ]; then
+    cargo build --locked --manifest-path "$SERVER_MANIFEST" -p "$DESK_SERVER_PKG" --bin "$DESK_SERVER_PKG" || return 1
+    desk_server_bin="$(resolve_server_target_dir)/debug/$DESK_SERVER_PKG"
+    if [ ! -x "$desk_server_bin" ]; then
+      echo "check-adr-ci.sh: Stage 10 failed (missing executable $desk_server_bin)" >&2
+      return 1
     fi
-  done
-
-  cargo test --locked --manifest-path "$GPUI_MANIFEST" -p "$DESK_PROTOCOL_PKG" --test property_client || return 1
-  cargo test --locked --manifest-path "$GPUI_MANIFEST" -p "$DESK_PROTOCOL_PKG" "${STAGE10_DESK_PROTOCOL_UNIT_ARGS[@]}" || return 1
-  pnpm --dir "$REPO_ROOT/app" exec vitest run --project @codeden/web --project @codeden/contracts || return 1
-  cargo build --locked --manifest-path "$SERVER_MANIFEST" -p "$DESK_SERVER_PKG" --bin "$DESK_SERVER_PKG" || return 1
-  local desk_server_bin="$(resolve_server_target_dir)/debug/$DESK_SERVER_PKG"
-  if [ ! -x "$desk_server_bin" ]; then
-    echo "check-adr-ci.sh: Stage 10 failed (missing executable $desk_server_bin)" >&2
-    return 1
-  fi
-  AFDESK_SERVER_BIN="$desk_server_bin" \
-    pnpm --dir "$REPO_ROOT/app/apps/web" exec tsx e2e/property-marketplace.journey.ts || return 1
-  pnpm --dir "$REPO_ROOT/app/apps/web" run build || return 1
-  pnpm --dir "$REPO_ROOT/app/apps/web" exec playwright install chromium || return 1
-  AFDESK_SERVER_BIN="$desk_server_bin" \
-    pnpm --dir "$REPO_ROOT/app/apps/web" exec playwright test e2e/bots-c55-memory-live.spec.ts || return 1
-  AFDESK_SERVER_BIN="$desk_server_bin" \
-    cargo test --locked --manifest-path "$SERVER_MANIFEST" -p "$JOURNEY_RUNNER_PKG" "${STAGE10_JOURNEY_RUNNER_E2E_ARGS[@]}" || return 1
-  desk_server_test "${STAGE10_SERVER_ISOLATED_E2E_ARGS[@]}" || return 1
-
-  if ! cargo run --locked --manifest-path "$SERVER_MANIFEST" \
-    -p "$DESK_TOOLS_PKG" --bin "$DESK_TOOLS_PKG" -- gen-ts-contracts \
-    --out "$GENERATED_CONTRACTS_DIR" --check; then
-    echo "check-adr-ci.sh: Stage 10 failed (generated TS contracts drifted; run af-desk-tools gen-ts-contracts --out $GENERATED_CONTRACTS_REL)" >&2
-    exit 1
   fi
 
-  if ! cargo run --locked --manifest-path "$SERVER_MANIFEST" \
-    -p "$DESK_TOOLS_PKG" --bin "$DESK_TOOLS_PKG" -- gen-spacing-tokens \
-    --repo-root "$REPO_ROOT" --check; then
-    echo "check-adr-ci.sh: Stage 10 failed (generated spacing tokens drifted; run af-desk-tools gen-spacing-tokens --write)" >&2
-    exit 1
+  if [ "$need_web_server_e2e" -eq 1 ]; then
+    AFDESK_SERVER_BIN="$desk_server_bin" \
+      pnpm --dir "$REPO_ROOT/app/apps/web" exec tsx e2e/property-marketplace.journey.ts || return 1
+    pnpm --dir "$REPO_ROOT/app/apps/web" exec playwright install chromium || return 1
+    AFDESK_SERVER_BIN="$desk_server_bin" \
+      pnpm --dir "$REPO_ROOT/app/apps/web" exec playwright test e2e/bots-c55-memory-live.spec.ts || return 1
+  else
+    echo "[stage 10/${TOTAL_STAGES}] skip substep web_server_e2e (no changed files match inputs)"
   fi
 
-  if ! cargo run --locked --manifest-path "$SERVER_MANIFEST" \
-    -p "$DESK_TOOLS_PKG" --bin "$DESK_TOOLS_PKG" -- gen-design-tokens \
-    --repo-root "$REPO_ROOT" --check --strict-wiring; then
-    echo "check-adr-ci.sh: Stage 10 failed (generated design tokens drifted; run af-desk-tools gen-design-tokens --write)" >&2
-    exit 1
+  if [ "$need_server_e2e" -eq 1 ]; then
+    AFDESK_SERVER_BIN="$desk_server_bin" \
+      cargo test --locked --manifest-path "$SERVER_MANIFEST" -p "$JOURNEY_RUNNER_PKG" "${STAGE10_JOURNEY_RUNNER_E2E_ARGS[@]}" || return 1
+    desk_server_test "${STAGE10_SERVER_ISOLATED_E2E_ARGS[@]}" || return 1
+  else
+    echo "[stage 10/${TOTAL_STAGES}] skip substep server_e2e (no changed files match inputs)"
   fi
 
-  if ! node "$REPO_ROOT/docs/design/agentflow-1215/generate-tokens.mjs" --check; then
-    echo "check-adr-ci.sh: Stage 10 failed (run node docs/design/agentflow-1215/generate-tokens.mjs)" >&2
-    exit 1
-  fi
-
-  if ! node "$REPO_ROOT/tools/local-verification/check-fixture-list.mjs" --check; then
-    echo "check-adr-ci.sh: Stage 10 failed (fixture-sensitive list drifted; run node tools/local-verification/check-fixture-list.mjs --write)" >&2
-    exit 1
-  fi
-
-  cargo run --locked --manifest-path "$SERVER_MANIFEST" \
-    -p "$DESK_TOOLS_PKG" --bin "$DESK_TOOLS_PKG" -- contract-parity-gate --repo-root "$REPO_ROOT" --base "$BASE_REF"
-
-  local feature_map_report="$COMPLETION_REPORT"
-  if [ -z "$feature_map_report" ]; then
-    local can_generate_report=0
-    local git_state=""
-    if [ "$STRICT_MODE" -eq 1 ]; then
-      can_generate_report=1
-    elif ! git_state="$(git -C "$REPO_ROOT" status --porcelain=v1 --untracked-files=all 2>&1)"; then
-      echo "[stage 10/${TOTAL_STAGES}] git status failed; skipping auto completion-report generation (pass --completion-report <file> or --strict): $git_state"
-    elif [ -n "$git_state" ]; then
-      echo "[stage 10/${TOTAL_STAGES}] working tree is dirty; skipping auto completion-report generation (pass --completion-report <file> or --strict)"
-    else
-      can_generate_report=1
+  if [ "$run_all" -eq 1 ] || stage10_substep_is_selected gen_ts_contracts; then
+    if ! cargo run --locked --manifest-path "$SERVER_MANIFEST" \
+      -p "$DESK_TOOLS_PKG" --bin "$DESK_TOOLS_PKG" -- gen-ts-contracts \
+      --out "$GENERATED_CONTRACTS_DIR" --check; then
+      echo "check-adr-ci.sh: Stage 10 failed (generated TS contracts drifted; run af-desk-tools gen-ts-contracts --out $GENERATED_CONTRACTS_REL)" >&2
+      exit 1
     fi
-    if [ "$can_generate_report" -eq 1 ]; then
-      local tmp_base="${TMPDIR:-/tmp}"
-      STAGE10_TMP_REPORT="$(mktemp "${tmp_base%/}/af-stage10-completion-report.XXXXXX")"
-      trap 'rm -f "$STAGE10_TMP_REPORT"' EXIT
-      if ! cargo run --locked --manifest-path "$SERVER_MANIFEST" \
-        -p "$DESK_TOOLS_PKG" --bin "$DESK_TOOLS_PKG" -- completion-report \
-        --repo-root "$REPO_ROOT" --base "$BASE_REF" --out "$STAGE10_TMP_REPORT"; then
-        echo "check-adr-ci.sh: Stage 10 failed (completion-report generation failed); git status --porcelain=v1 --untracked-files=all:" >&2
-        git -C "$REPO_ROOT" status --porcelain=v1 --untracked-files=all >&2 || true
-        exit 1
+  else
+    echo "[stage 10/${TOTAL_STAGES}] skip substep gen_ts_contracts (no changed files match inputs)"
+  fi
+
+  if [ "$run_all" -eq 1 ] || stage10_substep_is_selected gen_spacing_tokens; then
+    if ! cargo run --locked --manifest-path "$SERVER_MANIFEST" \
+      -p "$DESK_TOOLS_PKG" --bin "$DESK_TOOLS_PKG" -- gen-spacing-tokens \
+      --repo-root "$REPO_ROOT" --check; then
+      echo "check-adr-ci.sh: Stage 10 failed (generated spacing tokens drifted; run af-desk-tools gen-spacing-tokens --write)" >&2
+      exit 1
+    fi
+  else
+    echo "[stage 10/${TOTAL_STAGES}] skip substep gen_spacing_tokens (no changed files match inputs)"
+  fi
+
+  if [ "$run_all" -eq 1 ] || stage10_substep_is_selected gen_design_tokens; then
+    if ! cargo run --locked --manifest-path "$SERVER_MANIFEST" \
+      -p "$DESK_TOOLS_PKG" --bin "$DESK_TOOLS_PKG" -- gen-design-tokens \
+      --repo-root "$REPO_ROOT" --check --strict-wiring; then
+      echo "check-adr-ci.sh: Stage 10 failed (generated design tokens drifted; run af-desk-tools gen-design-tokens --write)" >&2
+      exit 1
+    fi
+  else
+    echo "[stage 10/${TOTAL_STAGES}] skip substep gen_design_tokens (no changed files match inputs)"
+  fi
+
+  if [ "$run_all" -eq 1 ] || stage10_substep_is_selected gallery_tokens; then
+    if ! node "$REPO_ROOT/docs/design/agentflow-1215/generate-tokens.mjs" --check; then
+      echo "check-adr-ci.sh: Stage 10 failed (run node docs/design/agentflow-1215/generate-tokens.mjs)" >&2
+      exit 1
+    fi
+  else
+    echo "[stage 10/${TOTAL_STAGES}] skip substep gallery_tokens (no changed files match inputs)"
+  fi
+
+  if [ "$run_all" -eq 1 ] || stage10_substep_is_selected fixture_list; then
+    if ! node "$REPO_ROOT/tools/local-verification/check-fixture-list.mjs" --check; then
+      echo "check-adr-ci.sh: Stage 10 failed (fixture-sensitive list drifted; run node tools/local-verification/check-fixture-list.mjs --write)" >&2
+      exit 1
+    fi
+  else
+    echo "[stage 10/${TOTAL_STAGES}] skip substep fixture_list (no changed files match inputs)"
+  fi
+
+  if [ "$run_all" -eq 1 ] || stage10_substep_is_selected contract_parity; then
+    cargo run --locked --manifest-path "$SERVER_MANIFEST" \
+      -p "$DESK_TOOLS_PKG" --bin "$DESK_TOOLS_PKG" -- contract-parity-gate --repo-root "$REPO_ROOT" --base "$BASE_REF"
+  else
+    echo "[stage 10/${TOTAL_STAGES}] skip substep contract_parity (no changed files match inputs)"
+  fi
+
+  if [ "$run_all" -eq 1 ] || stage10_substep_is_selected feature_map; then
+    local feature_map_report="$COMPLETION_REPORT"
+    if [ -z "$feature_map_report" ]; then
+      local can_generate_report=0
+      local git_state=""
+      if [ "$STRICT_MODE" -eq 1 ]; then
+        can_generate_report=1
+      elif ! git_state="$(git -C "$REPO_ROOT" status --porcelain=v1 --untracked-files=all 2>&1)"; then
+        echo "[stage 10/${TOTAL_STAGES}] git status failed; skipping auto completion-report generation (pass --completion-report <file> or --strict): $git_state"
+      elif [ -n "$git_state" ]; then
+        echo "[stage 10/${TOTAL_STAGES}] working tree is dirty; skipping auto completion-report generation (pass --completion-report <file> or --strict)"
+      else
+        can_generate_report=1
       fi
-      feature_map_report="$STAGE10_TMP_REPORT"
+      if [ "$can_generate_report" -eq 1 ]; then
+        local tmp_base="${TMPDIR:-/tmp}"
+        STAGE10_TMP_REPORT="$(mktemp "${tmp_base%/}/af-stage10-completion-report.XXXXXX")"
+        trap 'rm -f "$STAGE10_TMP_REPORT"' EXIT
+        if ! cargo run --locked --manifest-path "$SERVER_MANIFEST" \
+          -p "$DESK_TOOLS_PKG" --bin "$DESK_TOOLS_PKG" -- completion-report \
+          --repo-root "$REPO_ROOT" --base "$BASE_REF" --out "$STAGE10_TMP_REPORT"; then
+          echo "check-adr-ci.sh: Stage 10 failed (completion-report generation failed); git status --porcelain=v1 --untracked-files=all:" >&2
+          git -C "$REPO_ROOT" status --porcelain=v1 --untracked-files=all >&2 || true
+          exit 1
+        fi
+        feature_map_report="$STAGE10_TMP_REPORT"
+      fi
     fi
+
+    local -a feature_map_args=(--repo-root "$REPO_ROOT" --ledger-mode warn)
+    if [ -n "$BASE_REF" ]; then
+      feature_map_args+=(--base "$BASE_REF")
+    fi
+    if [ -n "$feature_map_report" ]; then
+      feature_map_args+=(--completion-report "$feature_map_report")
+    fi
+    cargo run --locked --manifest-path "$SERVER_MANIFEST" \
+      -p "$DESK_TOOLS_PKG" --bin af-feature-map-check -- "${feature_map_args[@]}"
+  else
+    echo "[stage 10/${TOTAL_STAGES}] skip substep feature_map (no changed files match inputs)"
   fi
 
-  local -a feature_map_args=(--repo-root "$REPO_ROOT" --ledger-mode warn)
-  if [ -n "$BASE_REF" ]; then
-    feature_map_args+=(--base "$BASE_REF")
+  if [ "$run_all" -eq 1 ] || stage10_substep_is_selected model_drift; then
+    cargo run --locked --manifest-path "$MODEL_MANIFEST" --bin check_model_drift -- --repo-root "$REPO_ROOT" --strict
+  else
+    echo "[stage 10/${TOTAL_STAGES}] skip substep model_drift (no changed files match inputs)"
   fi
-  if [ -n "$feature_map_report" ]; then
-    feature_map_args+=(--completion-report "$feature_map_report")
-  fi
-  cargo run --locked --manifest-path "$SERVER_MANIFEST" \
-    -p "$DESK_TOOLS_PKG" --bin af-feature-map-check -- "${feature_map_args[@]}"
 
-  cargo run --locked --manifest-path "$MODEL_MANIFEST" --bin check_model_drift -- --repo-root "$REPO_ROOT" --strict
-
-  local untracked_contracts
-  untracked_contracts="$(git -C "$REPO_ROOT" ls-files --others --exclude-standard -- "$GENERATED_CONTRACTS_REL")"
-  if [ -n "$untracked_contracts" ]; then
-    echo "check-adr-ci.sh: Stage 10 failed (untracked generated contract files detected):" >&2
-    printf '%s\n' "$untracked_contracts" >&2
-    exit 1
+  if [ "$run_all" -eq 1 ] || stage10_substep_is_selected gen_ts_contracts; then
+    local untracked_contracts
+    untracked_contracts="$(git -C "$REPO_ROOT" ls-files --others --exclude-standard -- "$GENERATED_CONTRACTS_REL")"
+    if [ -n "$untracked_contracts" ]; then
+      echo "check-adr-ci.sh: Stage 10 failed (untracked generated contract files detected):" >&2
+      printf '%s\n' "$untracked_contracts" >&2
+      exit 1
+    fi
   fi
 }
 
@@ -1139,13 +1458,31 @@ main() {
     exit 0
   fi
 
+  if [ "$CHANGED_ONLY" -eq 1 ]; then
+    compute_changed_plan
+  fi
+
+  if [ "$PRINT_PLAN" -eq 1 ]; then
+    print_changed_plan
+    exit 0
+  fi
+
   if [ "$ONLY_STAGE" = "pinned-af" ]; then
     echo "[pinned-af] Verifying the pinned host binary"
     desk_server_test --test "$PINNED_AF_TEST_TARGET"
     return
   fi
 
+  if [ "$CHANGED_ONLY" -eq 1 ]; then
+    if [ "$FULL_RUN" -eq 1 ]; then
+      echo "check-adr-ci.sh: changed-only fallback to full run (${FULL_RUN_REASON})"
+    else
+      echo "check-adr-ci.sh: changed-only mode active (base=${BASE_REF})"
+    fi
+  fi
+
   local executed_stages=0
+  local skipped_stages=0
   local matched_only=0
   local entry stage_num stage_id runner_fn stage_title stage_targets rendered_title
   for entry in "${CI_STAGE_INVENTORY[@]}"; do
@@ -1154,6 +1491,11 @@ main() {
       continue
     fi
     matched_only=1
+    if [ "$CHANGED_ONLY" -eq 1 ] && [ -z "$ONLY_STAGE" ] && ! stage_is_selected "$stage_num"; then
+      skipped_stages=$((skipped_stages + 1))
+      echo "[stage ${stage_num}/${TOTAL_STAGES}] skip ${stage_id} (no changed files match inputs)"
+      continue
+    fi
     rendered_title="$stage_title"
     case "$stage_id" in
       adr_diff_lint|af_arch_lint)
@@ -1172,6 +1514,11 @@ main() {
   if [ -n "$ONLY_STAGE" ] && [ "$matched_only" -eq 0 ]; then
     echo "check-adr-ci.sh: unknown stage selector: ${ONLY_STAGE}" >&2
     exit 2
+  fi
+
+  if [ "$CHANGED_ONLY" -eq 1 ] && [ "$FULL_RUN" -eq 0 ]; then
+    echo "check-adr-ci.sh: changed-only passed (ran=${executed_stages}/${TOTAL_STAGES}, skipped=${skipped_stages}/${TOTAL_STAGES})"
+    return 0
   fi
 
   if [ "$executed_stages" -ne "$TOTAL_STAGES" ]; then

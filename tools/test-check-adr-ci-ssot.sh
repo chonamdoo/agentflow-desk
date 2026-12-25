@@ -566,8 +566,15 @@ for a in "$@"; do
       exit 0
       ;;
     diff)
-      echo "src/sample.rs"
+      if [ -n "${MOCK_CHANGED_FILES:-}" ]; then
+        printf '%s\n' "$MOCK_CHANGED_FILES"
+      else
+        echo "src/sample.rs"
+      fi
       exit 0
+      ;;
+    grep)
+      exit "${MOCK_GREP_RC:-0}"
       ;;
     rev-parse)
       [ "${MOCK_FAIL_STAGE:-}" = "9_badref" ] && exit 1
@@ -754,6 +761,15 @@ for shell_bin in "${shells[@]}"; do
     cat "$POS_LOG" >&2
     exit 1
   fi
+  BUILD_LINE="$(grep -Fn "pnpm:--dir $POS_BOX/app/apps/web run build" "$POS_LOG" | head -n 1 | cut -d: -f1)"
+  JOURNEY_LINE="$(grep -Fn "pnpm:--dir $POS_BOX/app/apps/web exec tsx e2e/property-marketplace.journey.ts" "$POS_LOG" | head -n 1 | cut -d: -f1)"
+  PLAYWRIGHT_LINE="$(grep -Fn "pnpm:--dir $POS_BOX/app/apps/web exec playwright test e2e/bots-c55-memory-live.spec.ts" "$POS_LOG" | head -n 1 | cut -d: -f1)"
+  if [ -z "$BUILD_LINE" ] || [ -z "$JOURNEY_LINE" ] || [ -z "$PLAYWRIGHT_LINE" ] || [ "$BUILD_LINE" -ge "$JOURNEY_LINE" ] || [ "$BUILD_LINE" -ge "$PLAYWRIGHT_LINE" ]; then
+    echo "FAIL ($shell_bin): web_build must execute before web_server_e2e" >&2
+    cat "$POS_LOG" >&2
+    exit 1
+  fi
+
   EXPECTED_NODE_CALLS="node:$POS_BOX/docs/design/agentflow-1215/generate-tokens.mjs --check
 node:$POS_BOX/tools/local-verification/check-fixture-list.mjs --check"
   if [ "$(grep '^node:' "$POS_LOG" || true)" != "$EXPECTED_NODE_CALLS" ]; then
@@ -1151,4 +1167,247 @@ assert_fails "neg_stage_12_redlist_pass" "$MUT_BOX" "12_redlist_pass" "12" "" "r
 assert_fails "neg_stage_12_redlist_harness" "$MUT_BOX" "12_redlist_harness" "12" "" "red-list harness error" --base main
 assert_fails "neg_stage_12_regression_fail" "$MUT_BOX" "12_regression" "12" "" "regression journey floor failure" --base main
 
-echo "check-adr-ci-ssot-test PASS: parity=12/12 positive=ok negative_controls=${NEG_COUNT}"
+echo "==> [5/5] Changed-only plan selection & fallback controls"
+PLAN_BASE="$TMP_DIR/plan-base"
+mkdir -p \
+  "$PLAN_BASE/tools" \
+  "$PLAN_BASE/server-rs/crates/af-desk-server/src" \
+  "$PLAN_BASE/server-rs/crates/af-desk-server/tests/common" \
+  "$PLAN_BASE/docs/evidence/w7c-tier2-live" \
+  "$PLAN_BASE/docs/handoff" \
+  "$PLAN_BASE/app/apps/web/src/components/composer" \
+  "$PLAN_BASE/app/apps/web/src/generated/contracts" \
+  "$PLAN_BASE/app/packages/contracts/src" \
+  "$PLAN_BASE/mobile/android/core/network/src/main/kotlin/com/agentflow/mobile/core/network/api" \
+  "$PLAN_BASE/mobile/android/core/designsystem/src/main/kotlin/com/agentflow/mobile/core/designsystem/theme" \
+  "$PLAN_BASE/mobile/android/feature/home" \
+  "$PLAN_BASE/.agent-flow" \
+  "$PLAN_BASE/tests/property" \
+  "$PLAN_BASE/design/tokens" \
+  "$PLAN_BASE/skills/desk/control-desk" \
+  "$PLAN_BASE/deploy/vm" \
+  "$PLAN_BASE/sub-with-rs"
+
+cp "$CI_SCRIPT" "$PLAN_BASE/tools/check-adr-ci.sh"
+chmod +x "$PLAN_BASE/tools/check-adr-ci.sh"
+printf 'pub fn sample() {}\n' > "$PLAN_BASE/server-rs/crates/af-desk-server/src/sample.rs"
+printf 'const API: &str = "mobile/android/core/network/src/main/kotlin/com/agentflow/mobile/core/network/api/AgentFlowApiService.kt";\n' > "$PLAN_BASE/server-rs/crates/af-desk-server/tests/g1_wiring_gate.rs"
+printf 'const PATH: &str = "../../../docs/evidence/w7c-tier2-live/agy-probe-measurement.json";\n' > "$PLAN_BASE/server-rs/crates/af-desk-server/tests/common/codemode.rs"
+printf 'const DOC: &str = include_str!("../../../../docs/embedded-doc.md");\n' > "$PLAN_BASE/server-rs/crates/af-desk-server/src/doc_embed.rs"
+printf '{"ok":true}\n' > "$PLAN_BASE/docs/evidence/w7c-tier2-live/agy-probe-measurement.json"
+printf 'embedded\n' > "$PLAN_BASE/docs/embedded-doc.md"
+printf 'isolated note\n' > "$PLAN_BASE/docs/handoff/isolated-note.md"
+printf 'export const ComposerBox = () => null;\n' > "$PLAN_BASE/app/apps/web/src/components/composer/ComposerBox.tsx"
+printf 'export type Sample = string;\n' > "$PLAN_BASE/app/apps/web/src/generated/contracts/sample.ts"
+printf 'export const CAP = 1;\n' > "$PLAN_BASE/app/packages/contracts/src/capabilities.ts"
+printf 'interface AgentFlowApiService {}\n' > "$PLAN_BASE/mobile/android/core/network/src/main/kotlin/com/agentflow/mobile/core/network/api/AgentFlowApiService.kt"
+printf 'object GeneratedAgentFlowTokens {}\n' > "$PLAN_BASE/mobile/android/core/designsystem/src/main/kotlin/com/agentflow/mobile/core/designsystem/theme/GeneratedAgentFlowTokens.kt"
+printf 'fun HomeScreen() {}\n' > "$PLAN_BASE/mobile/android/feature/home/HomeScreen.kt"
+printf 'schema_version = "af-arch-rules/1"\n' > "$PLAN_BASE/.agent-flow/arch-rules.toml"
+printf 'fn run() {}\n' > "$PLAN_BASE/tests/property/runner.rs"
+printf '{"tokens":[]}\n' > "$PLAN_BASE/design/tokens/colors.json"
+printf 'name: control-desk\n' > "$PLAN_BASE/skills/desk/control-desk/SKILL.md"
+printf '#!/bin/sh\nexit 0\n' > "$PLAN_BASE/deploy/vm/afdesk-hostctl"
+printf 'fn local_rs() {}\n' > "$PLAN_BASE/sub-with-rs/local.rs"
+
+git -C "$PLAN_BASE" init -q -b main
+git -C "$PLAN_BASE" config user.email "ci-test@example.com"
+git -C "$PLAN_BASE" config user.name "CI Test"
+git -C "$PLAN_BASE" add -A
+git -C "$PLAN_BASE" commit -q -m "base"
+
+PLAN_COUNT=0
+PLAN_CASE_SEQ=0
+PLAN_CASE_DIR=""
+
+prepare_plan_case() {
+  PLAN_CASE_SEQ=$((PLAN_CASE_SEQ + 1))
+  PLAN_CASE_DIR="$TMP_DIR/plan-case-${PLAN_CASE_SEQ}"
+  cp -R "$PLAN_BASE" "$PLAN_CASE_DIR"
+}
+
+assert_plan_has() {
+  local label="$1" plan="$2" expected_line="$3"
+  if ! grep -Fxq -- "$expected_line" <<< "$plan"; then
+    echo "FAIL ($label): missing plan line '$expected_line'" >&2
+    printf '%s\n' "$plan" >&2
+    exit 1
+  fi
+}
+
+assert_plan_csv_contains() {
+  local label="$1" plan="$2" key="$3" token="$4"
+  local line val
+  line="$(grep -E "^${key}=" <<< "$plan" | head -n 1 || true)"
+  val="${line#${key}=}"
+  case ",${val}," in
+    *",${token},"*) return 0 ;;
+  esac
+  if [ "$val" = "all" ]; then
+    return 0
+  fi
+  echo "FAIL ($label): expected ${key} to contain '${token}', got '${val}'" >&2
+  printf '%s\n' "$plan" >&2
+  exit 1
+}
+
+run_plan_only() {
+  local shell_bin="$1" case_dir="$2" base_ref="$3" run_cwd="$4"
+  (cd "$run_cwd" && "$shell_bin" "$case_dir/tools/check-adr-ci.sh" --base "$base_ref" --changed-only --print-plan)
+}
+
+PLAN_CASES=(
+  "server_only|edit|server-rs/crates/af-desk-server/src/sample.rs|main|full_run=true|||"
+  "web_src_only|edit|app/apps/web/src/components/composer/ComposerBox.tsx|main|full_run=false;categories=web|stages:8,stages:11,stage10_substeps:web_build,stage10_substeps:web_server_e2e|sub-with-rs|"
+  "web_generated|edit|app/apps/web/src/generated/contracts/sample.ts|main|full_run=true|||"
+  "mobile_api_service|edit|mobile/android/core/network/src/main/kotlin/com/agentflow/mobile/core/network/api/AgentFlowApiService.kt|main|full_run=true|stages:11||"
+  "mobile_unreferenced|edit|mobile/android/feature/home/HomeScreen.kt|main|full_run=false;categories=mobile;need_pnpm=false|stages:11,stage10_substeps:gen_spacing_tokens,stage10_substeps:gen_design_tokens,stage10_substeps:gallery_tokens||"
+  "mobile_generated|edit|mobile/android/core/designsystem/src/main/kotlin/com/agentflow/mobile/core/designsystem/theme/GeneratedAgentFlowTokens.kt|main|full_run=true|||"
+  "rename_server_to_docs|mv|server-rs/crates/af-desk-server/src/sample.rs|main|full_run=true|||docs/handoff/moved-sample.md"
+  "rename_agent_flow_to_tools|mv|.agent-flow/arch-rules.toml|main|full_run=true|||tools/moved-rules.toml"
+  "full_trigger:tests/property/runner.rs|edit|tests/property/runner.rs|main|full_run=true|||"
+  "full_trigger:app/packages/contracts/src/capabilities.ts|edit|app/packages/contracts/src/capabilities.ts|main|full_run=true|||"
+  "full_trigger:design/tokens/colors.json|edit|design/tokens/colors.json|main|full_run=true|||"
+  "full_trigger:skills/desk/control-desk/SKILL.md|edit|skills/desk/control-desk/SKILL.md|main|full_run=true|||"
+  "full_trigger:deploy/vm/afdesk-hostctl|edit|deploy/vm/afdesk-hostctl|main|full_run=true|||"
+  "full_trigger:docs/evidence/w7c-tier2-live/agy-probe-measurement.json|edit|docs/evidence/w7c-tier2-live/agy-probe-measurement.json|main|full_run=true|||"
+  "full_trigger:docs/embedded-doc.md|edit|docs/embedded-doc.md|main|full_run=true|||"
+  "unreferenced_docs|edit|docs/handoff/isolated-note.md|main|full_run=false;categories=docs;stages=2,7,10;stage10_substeps=zero_python,fixture_list,feature_map;need_gpui_cache=false;need_pnpm=false;need_bun=false||sub-with-rs|"
+  "missing_merge_base|edit|docs/handoff/isolated-note.md|missing-ref|full_run=true|||"
+)
+
+assert_plan_exact_list() {
+  local label="$1" plan="$2" items="$3"
+  local rest="$items" tok
+  while [ -n "$rest" ]; do
+    case "$rest" in
+      *\;*) tok="${rest%%;*}"; rest="${rest#*;}" ;;
+      *) tok="$rest"; rest="" ;;
+    esac
+    case "$tok" in
+      *=*) assert_plan_has "$label" "$plan" "$tok" ;;
+      *)
+        echo "FAIL ($label): malformed exact assertion '$tok'" >&2
+        exit 1
+        ;;
+    esac
+  done
+}
+
+assert_plan_csv_list() {
+  local label="$1" plan="$2" csv="$3"
+  local rest="$csv" pair
+  while [ -n "$rest" ]; do
+    case "$rest" in
+      *,*) pair="${rest%%,*}"; rest="${rest#*,}" ;;
+      *) pair="$rest"; rest="" ;;
+    esac
+    [ -n "$pair" ] || continue
+    assert_plan_csv_contains "$label" "$plan" "${pair%%:*}" "${pair#*:}"
+  done
+}
+
+for shell_bin in "${shells[@]}"; do
+  for row in "${PLAN_CASES[@]}"; do
+    IFS='|' read -r label action path base_ref exact_csv contains_csv cwd_sub mv_dest <<< "$row"
+    prepare_plan_case
+    if [ "$action" = "mv" ]; then
+      git -C "$PLAN_CASE_DIR" mv "$path" "$mv_dest"
+    else
+      printf '\nchange\n' >> "$PLAN_CASE_DIR/$path"
+    fi
+    plan="$(run_plan_only "$shell_bin" "$PLAN_CASE_DIR" "$base_ref" "$PLAN_CASE_DIR")"
+    assert_plan_exact_list "${label}($shell_bin)" "$plan" "$exact_csv"
+    if [ -n "$contains_csv" ]; then
+      assert_plan_csv_list "${label}($shell_bin)" "$plan" "$contains_csv"
+    fi
+    PLAN_COUNT=$((PLAN_COUNT + 1))
+    if [ -n "$cwd_sub" ]; then
+      plan_from_sub="$(run_plan_only "$shell_bin" "$PLAN_CASE_DIR" "$base_ref" "$PLAN_CASE_DIR/$cwd_sub")"
+      if [ "$plan" != "$plan_from_sub" ]; then
+        echo "FAIL (cwd_${cwd_sub}:${label}:${shell_bin}): plan differed when run from subdir" >&2
+        printf '%s\n---\n%s\n' "$plan" "$plan_from_sub" >&2
+        exit 1
+      fi
+      PLAN_COUNT=$((PLAN_COUNT + 1))
+    fi
+  done
+
+  DOCS_RUN_BOX="$TMP_DIR/changed-only-docs"
+  build_sandbox "$DOCS_RUN_BOX"
+  DOCS_RUN_LOG="$TMP_DIR/changed-only-docs.log"
+  : > "$DOCS_RUN_LOG"
+  DOCS_RUN_OUT="$(
+    PATH="$DOCS_RUN_BOX/bin:/usr/bin:/bin" \
+    CI=true \
+    MOCK_LOG="$DOCS_RUN_LOG" \
+    MOCK_CHANGED_FILES="docs/handoff/isolated-note.md" \
+    MOCK_GREP_RC=1 \
+    env -u CARGO_TARGET_DIR \
+    "$shell_bin" "$DOCS_RUN_BOX/tools/check-adr-ci.sh" --base main --changed-only
+  )"
+  for expected_line in \
+    "check-adr-ci.sh: changed-only mode active (base=main)" \
+    "check-adr-ci.sh: changed-only passed (ran=3/12, skipped=9/12)" \
+    "[stage 2/12] ADR diff + manifest lint (base=main)" \
+    "[stage 7/12] Rust repo guards" \
+    "[stage 10/12] af-desk-tools offline deterministic self-tests, contract parity, model drift & zero-python gate"; do
+    if ! grep -Fq -- "$expected_line" <<< "$DOCS_RUN_OUT"; then
+      echo "FAIL (changed_only_docs_exec:$shell_bin): missing stdout line '$expected_line'" >&2
+      printf '%s\n' "$DOCS_RUN_OUT" >&2
+      exit 1
+    fi
+  done
+  for skipped_stage in 1 3 4 5 6 8 9 11 12; do
+    if ! grep -Eq "^\[stage ${skipped_stage}/12\] skip " <<< "$DOCS_RUN_OUT"; then
+      echo "FAIL (changed_only_docs_exec:$shell_bin): expected stage ${skipped_stage} to be skipped" >&2
+      printf '%s\n' "$DOCS_RUN_OUT" >&2
+      exit 1
+    fi
+  done
+  for skipped_sub in \
+    server_crates desk_protocol_unit web_unit web_build web_server_e2e \
+    server_e2e gen_ts_contracts gen_spacing_tokens gen_design_tokens \
+    gallery_tokens contract_parity model_drift; do
+    if ! grep -Fq -- "[stage 10/12] skip substep ${skipped_sub} " <<< "$DOCS_RUN_OUT"; then
+      echo "FAIL (changed_only_docs_exec:$shell_bin): expected stage 10 substep '${skipped_sub}' to be skipped" >&2
+      printf '%s\n' "$DOCS_RUN_OUT" >&2
+      exit 1
+    fi
+  done
+  for expected_call in \
+    "lint-diff-stage2:" \
+    "lint-diff-stage7:" \
+    "node:$DOCS_RUN_BOX/tools/local-verification/check-fixture-list.mjs --check" \
+    "af-feature-map-check"; do
+    if ! grep -Fq -- "$expected_call" "$DOCS_RUN_LOG"; then
+      echo "FAIL (changed_only_docs_exec:$shell_bin): missing mock call '$expected_call'" >&2
+      cat "$DOCS_RUN_LOG" >&2
+      exit 1
+    fi
+  done
+  for forbidden_call in \
+    "pnpm:" \
+    "rustfmt:" \
+    "cargo:clippy" \
+    "cargo:build" \
+    "cargo:test" \
+    "generate-tokens.mjs" \
+    "check_model_drift" \
+    "contract-parity-gate" \
+    "gen-ts-contracts" \
+    "gen-spacing-tokens" \
+    "gen-design-tokens" \
+    "journey-runner:" \
+    "af-arch-lint" \
+    "af-adr-lint"; do
+    if grep -Fq -- "$forbidden_call" "$DOCS_RUN_LOG"; then
+      echo "FAIL (changed_only_docs_exec:$shell_bin): unexpected mock call '$forbidden_call'" >&2
+      cat "$DOCS_RUN_LOG" >&2
+      exit 1
+    fi
+  done
+  PLAN_COUNT=$((PLAN_COUNT + 1))
+done
+
+echo "check-adr-ci-ssot-test PASS: parity=12/12 positive=ok negative_controls=${NEG_COUNT} changed_only=${PLAN_COUNT}/${PLAN_COUNT}"
