@@ -107,7 +107,7 @@ test("Restore file asks first, keeps the file on No and restores only that file 
     await page.goto(`${server.url}/sessions/${sessionId}`);
     await page.keyboard.press("Alt+1");
     const changes = page.getByTestId("diff-panel");
-    const restore = changes.getByRole("button", { name: "Restore README.md" });
+    const restore = changes.getByRole("button", { name: "README.md 되돌리기" });
     await expect(restore).toBeAttached();
 
     const dialog = page.getByRole("alertdialog", { name: "파일을 되돌릴까요?" });

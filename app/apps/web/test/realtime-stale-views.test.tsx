@@ -323,7 +323,7 @@ describe("mutation invalidations and config file delete cleanup", () => {
     expect(alphaReadsBefore).toBe(1);
 
     fireEvent.click(deleteBtn);
-    const confirmBtn = await screen.findByRole("button", { name: "Delete" });
+    const confirmBtn = await screen.findByRole("button", { name: /^(Delete|삭제)$/ });
     fireEvent.click(confirmBtn);
 
     await waitFor(() => {

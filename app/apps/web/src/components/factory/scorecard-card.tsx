@@ -14,6 +14,7 @@ import {
 } from "@/components/ui/table";
 import { PROVIDER_NAMES } from "@/components/usage/format";
 import { useFactoryScorecard } from "@/lib/factory";
+import { useI18n } from "@/lib/i18n";
 import { useSnapshotData } from "@/lib/queries";
 import { cn } from "@/lib/utils";
 import {
@@ -70,6 +71,7 @@ const COLUMNS: Array<{ label: string; title: string }> = [
  * be chosen on evidence. Fetched only while open.
  */
 export function ScorecardCard({ projectId }: { projectId: string }) {
+  useI18n();
   const [open, setOpen] = useState(false);
   const [view, setView] = useState<ScorecardView>("builders");
   const [days, setDays] = useState<ScorecardDays>(30);
@@ -187,13 +189,14 @@ function ScorecardTable(props: {
 }
 
 function Agent({ agent, names }: { agent: ScorecardAgent | null; names: ProviderNames }) {
-  if (!agent) return <span className="text-muted-foreground">No review</span>;
+  const { t } = useI18n();
+  if (!agent) return <span className="text-muted-foreground">{t("usage.cost.noReview")}</span>;
   return (
     <span className="inline-flex min-w-0 items-center gap-1.5" title={agentLabel(agent, names)}>
       <ProviderMark provider={agent.provider} className="size-3.5 text-[8px]" />
       <span className="font-medium">{names(agent.provider)}</span>
       <span className="truncate font-mono text-2xs text-muted-foreground">
-        {agent.model ?? "default model"}
+        {agent.model ?? t("usage.cost.defaultModel")}
       </span>
     </span>
   );

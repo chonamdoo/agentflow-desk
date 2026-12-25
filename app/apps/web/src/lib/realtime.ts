@@ -1,10 +1,8 @@
 import {
   BotChatMessageEnvelope as BotChatMessageEnvelopeSchema,
   type BotChatMessageEvent,
-  BotChatMessageEvent as BotChatMessageEventSchema,
   BotChatProgressEnvelope as BotChatProgressEnvelopeSchema,
   type BotChatProgressEvent,
-  BotChatProgressEvent as BotChatProgressEventSchema,
   type BotRealtimeEvent,
   BotRealtimeEvent as BotRealtimeEventSchema,
   type EventEnvelope,
@@ -30,11 +28,13 @@ import {
 } from "@/components/workbench/work-items-api";
 import { useBotConversationStopStore } from "@/stores/bot-conversation-stop";
 import { purgePersistedComposerDrafts } from "@/stores/composer";
-import { getComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
+import {
+  getComposerDraftAuthEpoch,
+  useComposerDraftAuthEpoch,
+} from "@/stores/composer-draft-storage";
 import { useConnectionStore } from "@/stores/connection";
 import { useSessionLimitsStore } from "@/stores/session-limits";
 import { useTranscriptsStore } from "@/stores/transcripts";
-import { recordAfSnapshotCards } from "./af-diagnostics";
 import type { CodeDenClient } from "./api/client";
 import { ApiRequestError, normalizeConnectionId } from "./api/http";
 import { providerAccountsKey } from "./api/provider-accounts-api";
@@ -76,7 +76,6 @@ import { updatesKey } from "./updates";
 type EnvelopeListener = (env: EventEnvelope) => void;
 type BotEventListener = (event: BotRealtimeEvent) => void;
 type BotChatMessageListener = (event: BotChatMessageEvent) => void;
-type BotChatProgressListener = (event: BotChatProgressEvent) => void;
 type WorkflowLifecycleListener = (event: {
   readonly type: string;
   readonly workflowRunId?: string;
@@ -96,10 +95,13 @@ function providerViews(): readonly QueryKey[] {
   return [snapshotKey, setupKey, providerAccountsKey, usageKeys.limits];
 }
 
+function serverStateViews(): readonly QueryKey[] {
+  return [setupKey, ["server-deployment"]];
+}
+
 const listeners = new Set<EnvelopeListener>();
 const botListeners = new Set<BotEventListener>();
 const botChatMessageListeners = new Set<BotChatMessageListener>();
-const botChatProgressListeners = new Set<BotChatProgressListener>();
 const workflowLifecycleListeners = new Set<WorkflowLifecycleListener>();
 
 /** Subscribe to every parsed live event (toasts, notifications, cache invalidation). */
@@ -123,11 +125,6 @@ export function onBotChatMessageEvent(listener: BotChatMessageListener): () => v
   return () => botChatMessageListeners.delete(listener);
 }
 
-export function onBotChatProgressEvent(listener: BotChatProgressListener): () => void {
-  botChatProgressListeners.add(listener);
-  return () => botChatProgressListeners.delete(listener);
-}
-
 export function dispatchBotEvent(event: BotRealtimeEvent): void {
   const parsed = BotRealtimeEventSchema.safeParse(event);
   if (!parsed.success) return;
@@ -146,39 +143,6 @@ export function dispatchBotEvent(event: BotRealtimeEvent): void {
       );
   }
   for (const listener of botListeners) listener(parsed.data);
-}
-
-export function dispatchBotChatMessageEvent(event: BotChatMessageEvent): void {
-  const parsed = BotChatMessageEventSchema.safeParse(event);
-  if (!parsed.success) return;
-  if (
-    isBotChatRowTerminal({
-      phase: parsed.data.payload.phase,
-      statusCode: parsed.data.payload.statusCode,
-      isFinal: parsed.data.payload.isFinal,
-    })
-  ) {
-    recordBotChatTerminal(
-      parsed.data.payload.botId,
-      parsed.data.payload.messageId,
-      parsed.data.payload.conversationId,
-    );
-    useBotConversationStopStore
-      .getState()
-      .recordTerminal(
-        parsed.data.payload.botId,
-        parsed.data.payload.conversationId,
-        parsed.data.payload.messageId,
-      );
-  }
-  for (const listener of botChatMessageListeners) listener(parsed.data);
-}
-
-export function dispatchBotChatProgressEvent(event: BotChatProgressEvent): void {
-  const parsed = BotChatProgressEventSchema.safeParse(event);
-  if (!parsed.success) return;
-  recordBotChatProgress(parsed.data);
-  for (const listener of botChatProgressListeners) listener(parsed.data);
 }
 
 /** Queries that depend on a session's working tree, refreshed when it changes. */
@@ -351,7 +315,6 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
         ) {
           return;
         }
-        recordAfSnapshotCards(snap.af, { fromLiveUpdate: true });
         queryClient.setQueryData<Snapshot>(snapshotKey, (current) => {
           const merged = mergeGuardedSnapshot(current, snap, queryClient, read);
           return merged.capabilities === snap.capabilities
@@ -376,12 +339,36 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
       refreshPersonalAssistCapability(refetchEpoch);
     },
   );
+  const clearSuggestionQueries = () => {
+    queryClient.removeQueries({ queryKey: ["composer-bots"] });
+    queryClient.removeQueries({ queryKey: ["mentions"] });
+    queryClient.removeQueries({ queryKey: ["commands"] });
+  };
+  const offSuggestionAuthEpoch = useComposerDraftAuthEpoch.subscribe(() => {
+    if (!stopped) clearSuggestionQueries();
+  });
   const offPersonalConnection = useConnectionStore.subscribe((next, prev) => {
     if (stopped) return;
+    const prevAccount = prev.draftScope?.accountScope ?? prev.accountScope ?? null;
+    const nextAccount = next.draftScope?.accountScope ?? next.accountScope ?? null;
+    if (
+      (next.auth === "unauthorized" && prev.auth !== "unauthorized") ||
+      prev.accountScope !== next.accountScope ||
+      prevAccount !== nextAccount
+    ) {
+      clearSuggestionQueries();
+    }
     const hostInstanceChanged =
       prev.hostInstanceId !== null &&
       next.hostInstanceId !== null &&
       prev.hostInstanceId !== next.hostInstanceId;
+    if (
+      hostInstanceChanged ||
+      prev.accountScope !== next.accountScope ||
+      (prev.auth === "unauthorized" && next.auth === "ok")
+    ) {
+      for (const queryKey of serverStateViews()) void queryClient.invalidateQueries({ queryKey });
+    }
     if (
       (prev.auth === "ok" && next.auth !== "ok") ||
       (!prev.disconnected && next.disconnected) ||
@@ -473,7 +460,6 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
         ts: botChatProgress.data.ts,
       };
       recordBotChatProgress(event);
-      for (const listener of botChatProgressListeners) listener(event);
       return;
     }
     const botChatMessage = BotChatMessageEnvelopeSchema.safeParse(raw);
@@ -625,7 +611,6 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
     const read = snapshotReadGuard(queryClient);
     const authorityEpoch = getPersonalAssistAuthorityState().epoch;
     const snap = await client.getSnapshot();
-    recordAfSnapshotCards(snap.af, { fromLiveUpdate: true });
     if (stopped || requestedGeneration !== generation || restartInProgress) {
       return { snap, stale: false };
     }
@@ -658,7 +643,6 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
     const refetchEpoch = beginPersonalAssistCapabilityRevalidation();
     try {
       const snap = await client.getSnapshot();
-      recordAfSnapshotCards(snap.af, { fromLiveUpdate: true });
       if (stopped || epoch !== getComposerDraftAuthEpoch() || conn().auth === "unauthorized")
         return;
       const guardedSnap = isPersonalAssistEpochCurrent(refetchEpoch)
@@ -870,6 +854,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
     stopped = true;
     identityRequest?.abort();
     offIdentity();
+    offSuggestionAuthEpoch();
     offPersonalConnection();
     unregisterPersonalAssistRefetcher();
     clearTimeout(snapshotRetry);

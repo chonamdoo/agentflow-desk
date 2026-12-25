@@ -2,6 +2,7 @@ import { Loader2, RefreshCw } from "lucide-react";
 import { Component, type ComponentType, lazy, type ReactNode, Suspense } from "react";
 import { Button } from "@/components/ui/button";
 import { isChunkLoadError } from "@/lib/chunk-error";
+import { useI18n } from "@/lib/i18n";
 
 /**
  * A component whose code loads from its own chunk the first time it renders, so a heavy library
@@ -28,10 +29,11 @@ export function lazyComponent<P extends object>(
 
 /** A spinner in the middle of the area a panel fills, while its code loads. */
 export function PanelLoading() {
+  const { t } = useI18n();
   return (
     <div
       role="status"
-      aria-label="Loading"
+      aria-label={t("stopAll.loading")}
       className="flex h-full min-h-0 items-center justify-center text-muted-foreground"
     >
       <Loader2 className="size-4 animate-spin" />
