@@ -154,7 +154,8 @@ class ArchivedConversationTest {
 
     private fun showArchiveOf(project: String) {
         awaitShown("project-$project", true)
-        composeRule.onNodeWithTag("project-$project").performClick()
+        composeRule.onNodeWithTag("project-$project").performScrollTo().performClick()
+        awaitShown("project-manage-toggle", true)
         composeRule.onNodeWithTag("project-manage-toggle").performScrollTo().performClick()
         composeRule.onNodeWithText("보관함").performScrollTo().performClick()
     }
