@@ -1632,7 +1632,7 @@ impl DeskDb {
             source: parse_usage_source_filter(filters.source),
         };
 
-        self.with_conn(|conn| {
+        self.with_search_conn(|conn| {
             let rows = load_ledger_report_rows(conn, &range, &effective_filters)?;
 
             let mut project_names = HashMap::new();
@@ -2137,7 +2137,7 @@ impl DeskDb {
             })
             .unwrap_or_default();
 
-        self.with_conn(|conn| {
+        self.with_search_conn(|conn| {
             let mut project_names = HashMap::new();
             let mut project_paths = HashMap::new();
             {
@@ -2489,7 +2489,7 @@ impl DeskDb {
         }
 
         let range = resolve_usage_date_range(from, to, tz_offset_minutes)?;
-        self.with_conn(|conn| {
+        self.with_search_conn(|conn| {
             let (where_sql, args) = build_usage_where(&range, project_id, allowed_project_ids);
             let sql = format!(
                 "SELECT ts, session_id, turn_id, project_id, provider, model, role, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, reported_cost_usd, source, thread_id, turn_kind, api_request_count, last_context_tokens, cache_write_5m_tokens, cache_write_1h_tokens, idle_gap_ms, prefix_sha256, peak_context_tokens, started_at

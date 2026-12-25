@@ -495,3 +495,83 @@ fn usage_ledger_upgrades_pre_migration_db_and_preserves_legacy_rows_and_upsert_i
     drop(reopened);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn file_db_usage_report_runs_while_main_conn_is_held() {
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::Duration;
+
+    struct TempDirGuard(PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let dir = TempDirGuard(
+        std::env::temp_dir().join(format!("af-usage-report-gate-{}", uuid::Uuid::new_v4())),
+    );
+    fs::create_dir_all(&dir.0).expect("mkdir");
+    let db =
+        DeskDb::open(&dir.0.join("desk.sqlite"), Some(&migrations_dir())).expect("open file db");
+
+    db.record_turn_usage(RecordTurnUsageInput {
+        session_id: "s-usage-1".to_string(),
+        turn_id: "t-1".to_string(),
+        thread_id: "th-1".to_string(),
+        provider: "claude".to_string(),
+        model: "claude-sonnet-5-5".to_string(),
+        role: "agent".to_string(),
+        source: "user".to_string(),
+        input_tokens: 1_200,
+        output_tokens: 300,
+        ts: Some("2026-12-03T10:00:00Z".to_string()),
+        ..Default::default()
+    })
+    .expect("record first usage");
+
+    db.record_turn_usage(RecordTurnUsageInput {
+        session_id: "s-usage-2".to_string(),
+        turn_id: "t-2".to_string(),
+        thread_id: "th-2".to_string(),
+        provider: "claude".to_string(),
+        model: "claude-sonnet-5-5".to_string(),
+        role: "agent".to_string(),
+        source: "user".to_string(),
+        input_tokens: 2_000,
+        output_tokens: 500,
+        ts: Some("2026-12-03T11:00:00Z".to_string()),
+        ..Default::default()
+    })
+    .expect("record second usage");
+
+    let report_db = db.clone();
+    let result = db
+        .with_conn(|_conn| {
+            let (tx, rx) = mpsc::channel();
+            let handle = thread::spawn(move || {
+                let res = report_db.usage_report_with_filters(
+                    "2026-12-03",
+                    "2026-12-03",
+                    0,
+                    af_desk_db::read::UsageReportFilters::default(),
+                );
+                let _ = tx.send(res);
+            });
+            let received = rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("usage_report_with_filters must finish while main connection is held");
+            handle.join().expect("join report thread");
+            Ok(received)
+        })
+        .expect("with_conn usage report concurrency check");
+
+    let report = result.expect("usage report succeeds");
+    assert_eq!(report.totals.total_tokens, 4_000);
+    assert_eq!(report.totals.sessions, 2);
+
+    db.close().expect("close db");
+    drop(db);
+    drop(dir);
+}
