@@ -123,35 +123,55 @@ pub(super) fn open_db(harness: &SandboxHarness) -> DeskDb {
 
 #[tokio::test]
 async fn every_provider_sends_the_chosen_message_now_and_the_rest_in_order() {
-    for provider in SupportedProvider::ALL {
-        let harness = SandboxHarness::start(&format!("now-{}", provider.id())).await;
-        let sid = start_held(&harness, provider).await;
-        let chosen = waiting_path(&harness, &sid, "three").await;
-        let (status, sent) = harness
-            .request(Method::POST, &format!("{chosen}/send-now"), Some(json!({})))
-            .await;
-        assert_eq!(status, StatusCode::OK, "{}: {sent}", provider.id());
-        assert_eq!(sent["status"], "steered", "{sent}");
-        assert_eq!(sent["sent"]["input"]["text"], "three", "{sent}");
-        assert_eq!(sent["messages"].as_array().map(Vec::len), Some(1), "{sent}");
-        assert_eq!(
-            answers_when_idle(&harness, &sid).await,
-            [
-                answer("one", "interrupted", ""),
-                answer("two", "completed", "reply-3"),
-                answer("three", "completed", "reply-2"),
-            ],
-            "{}",
-            provider.id()
-        );
-        assert_eq!(calls(&harness), 3, "{}", provider.id());
-        let (status, again) = harness
-            .request(Method::POST, &format!("{chosen}/send-now"), Some(json!({})))
-            .await;
-        assert_eq!(status, StatusCode::CONFLICT, "{again}");
-        assert_eq!(again["error"]["code"], "already_sent", "{again}");
-        harness.shutdown().await;
-    }
+    futures_util::future::join_all(
+        SupportedProvider::ALL
+            .into_iter()
+            .map(|provider| async move {
+                let harness = SandboxHarness::start(&format!("now-{}", provider.id())).await;
+                let sid = start_held(&harness, provider).await;
+                let chosen = waiting_path(&harness, &sid, "three").await;
+                let (status, sent) = harness
+                    .request(Method::POST, &format!("{chosen}/send-now"), Some(json!({})))
+                    .await;
+                assert_eq!(status, StatusCode::OK, "{}: {sent}", provider.id());
+                assert_eq!(sent["status"], "steered", "{}: {sent}", provider.id());
+                assert_eq!(
+                    sent["sent"]["input"]["text"],
+                    "three",
+                    "{}: {sent}",
+                    provider.id()
+                );
+                assert_eq!(
+                    sent["messages"].as_array().map(Vec::len),
+                    Some(1),
+                    "{}: {sent}",
+                    provider.id()
+                );
+                assert_eq!(
+                    answers_when_idle(&harness, &sid).await,
+                    [
+                        answer("one", "interrupted", ""),
+                        answer("two", "completed", "reply-3"),
+                        answer("three", "completed", "reply-2"),
+                    ],
+                    "{}",
+                    provider.id()
+                );
+                assert_eq!(calls(&harness), 3, "{}", provider.id());
+                let (status, again) = harness
+                    .request(Method::POST, &format!("{chosen}/send-now"), Some(json!({})))
+                    .await;
+                assert_eq!(status, StatusCode::CONFLICT, "{}: {again}", provider.id());
+                assert_eq!(
+                    again["error"]["code"],
+                    "already_sent",
+                    "{}: {again}",
+                    provider.id()
+                );
+                harness.shutdown().await;
+            }),
+    )
+    .await;
 }
 
 const FULL_ACCESS: &str = "--dangerously-skip-permissions";
@@ -349,70 +369,74 @@ async fn a_retry_after_send_now_keeps_the_rights_of_the_message_it_repeats() {
 
 #[tokio::test]
 async fn a_message_that_picked_another_provider_is_checked_and_sent_as_that_provider() {
-    for from in SupportedProvider::ALL {
-        for to in SupportedProvider::ALL {
-            if from == to {
-                continue;
-            }
-            let case = format!("{} to {}", from.id(), to.id());
-            let harness =
-                SandboxHarness::start(&format!("now-pick-{}-{}", from.id(), to.id())).await;
-            let db = open_db(&harness);
-            let sid = start_held(&harness, from).await;
-            install(&harness, to);
-            let (status, queued) = harness
-                .request(
-                    Method::POST,
-                    &format!("/api/sessions/{sid}/messages"),
-                    Some(json!({
-                        "text": "picked",
-                        "modelSelection": { "provider": to.id(), "model": "default" },
-                    })),
-                )
-                .await;
-            assert_eq!(status, StatusCode::OK, "{case}: {queued}");
-            assert_eq!(queued["status"], "queued", "{case}: {queued}");
-            db.with_conn(|conn| {
-                conn.execute(
-                    "UPDATE sessions SET model = 'not-in-the-list' WHERE id = ?1",
-                    [&sid],
-                )?;
-                Ok(())
-            })
-            .expect("session model");
+    let pairs: Vec<_> = SupportedProvider::ALL
+        .into_iter()
+        .flat_map(|from| {
+            SupportedProvider::ALL
+                .into_iter()
+                .filter(move |&to| from != to)
+                .map(move |to| (from, to))
+        })
+        .collect();
+    futures_util::future::join_all(pairs.into_iter().map(|(from, to)| async move {
+        let case = format!("{} to {}", from.id(), to.id());
+        let harness = SandboxHarness::start(&format!("now-pick-{}-{}", from.id(), to.id())).await;
+        let db = open_db(&harness);
+        let sid = start_held(&harness, from).await;
+        install(&harness, to);
+        let (status, queued) = harness
+            .request(
+                Method::POST,
+                &format!("/api/sessions/{sid}/messages"),
+                Some(json!({
+                    "text": "picked",
+                    "modelSelection": { "provider": to.id(), "model": "default" },
+                })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{case}: {queued}");
+        assert_eq!(queued["status"], "queued", "{case}: {queued}");
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE sessions SET model = 'not-in-the-list' WHERE id = ?1",
+                [&sid],
+            )?;
+            Ok(())
+        })
+        .expect("session model");
 
-            let plain = waiting_path(&harness, &sid, "two").await;
-            let (status, refused) = harness
-                .request(Method::POST, &format!("{plain}/send-now"), Some(json!({})))
-                .await;
-            assert_eq!(status, StatusCode::CONFLICT, "{case}: {refused}");
-            assert_eq!(
-                refused["error"]["code"], "model_not_allowed",
-                "{case}: {refused}"
-            );
-            assert_eq!(waiting(&harness, &sid).await.len(), 3, "{case}");
-            assert_eq!(calls(&harness), 1, "{case}");
+        let plain = waiting_path(&harness, &sid, "two").await;
+        let (status, refused) = harness
+            .request(Method::POST, &format!("{plain}/send-now"), Some(json!({})))
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{case}: {refused}");
+        assert_eq!(
+            refused["error"]["code"], "model_not_allowed",
+            "{case}: {refused}"
+        );
+        assert_eq!(waiting(&harness, &sid).await.len(), 3, "{case}");
+        assert_eq!(calls(&harness), 1, "{case}");
 
-            let picked = waiting_path(&harness, &sid, "picked").await;
-            let (status, sent) = harness
-                .request(Method::POST, &format!("{picked}/send-now"), Some(json!({})))
-                .await;
-            assert_eq!(status, StatusCode::OK, "{case}: {sent}");
-            assert_eq!(
-                answers_when_idle(&harness, &sid).await,
-                [
-                    answer("one", "interrupted", ""),
-                    answer("two", "completed", "reply-3"),
-                    answer("three", "completed", "reply-4"),
-                    answer("picked", "completed", "reply-2"),
-                ],
-                "{case}"
-            );
-            let snap = snapshot(&harness, &sid).await;
-            assert_eq!(snap["session"]["provider"], to.id(), "{case}");
-            harness.shutdown().await;
-        }
-    }
+        let picked = waiting_path(&harness, &sid, "picked").await;
+        let (status, sent) = harness
+            .request(Method::POST, &format!("{picked}/send-now"), Some(json!({})))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{case}: {sent}");
+        assert_eq!(
+            answers_when_idle(&harness, &sid).await,
+            [
+                answer("one", "interrupted", ""),
+                answer("two", "completed", "reply-3"),
+                answer("three", "completed", "reply-4"),
+                answer("picked", "completed", "reply-2"),
+            ],
+            "{case}"
+        );
+        let snap = snapshot(&harness, &sid).await;
+        assert_eq!(snap["session"]["provider"], to.id(), "{case}");
+        harness.shutdown().await;
+    }))
+    .await;
 }
 
 #[tokio::test]

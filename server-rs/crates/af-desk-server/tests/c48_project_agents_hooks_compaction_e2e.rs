@@ -184,7 +184,7 @@ async fn spawn_isolated_server_with_env(
             tokio::time::Instant::now() < deadline,
             "server did not become healthy"
         );
-        tokio::time::sleep(Duration::from_millis(25)).await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
     srv
 }
@@ -221,7 +221,7 @@ async fn wait_for_turns_settled(port: u16, session_id: &str, expected_done: usiz
             tokio::time::Instant::now() < deadline,
             "timed out waiting for {expected_done} turns on {session_id}: {snap}"
         );
-        tokio::time::sleep(Duration::from_millis(30)).await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }
 
@@ -233,7 +233,7 @@ async fn wait_for_file(path: &Path) {
             "timed out waiting for {}",
             path.display()
         );
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }
 
@@ -564,174 +564,184 @@ async fn two_same_name_projects_isolate_instructions_agents_hooks_and_placeholde
     assert_eq!(ordered_commands[3], "echo alpha-proj-second");
     assert_eq!(ordered_commands[4], "echo alpha-local-hook");
 
-    for provider in ["claude", "codex", "agy"] {
-        let srv_root = root.join(format!("srv-{provider}"));
-        let calls_dir = srv_root.join("calls");
-        fs::create_dir_all(&calls_dir).expect("calls dir");
-        let mode_file = srv_root.join("mode.txt");
-        fs::write(&mode_file, "normal").expect("mode file");
-        let fake_cli = srv_root.join(format!("fake-{provider}"));
-        write_fake_provider(provider, &fake_cli, &calls_dir, &mode_file);
+    let root = &root;
+    let home = &home;
+    let host_cwd = &host_cwd;
+    let proj_a = &proj_a;
+    let proj_b = &proj_b;
+    let proj_a_skill_dir = &proj_a_skill_dir;
+    let proj_a_skill_file = &proj_a_skill_file;
+    futures_util::future::join_all(["claude", "codex", "agy"].into_iter().map(
+        |provider| async move {
+            let srv_root = root.join(format!("srv-{provider}"));
+            let calls_dir = srv_root.join("calls");
+            fs::create_dir_all(&calls_dir).expect("calls dir");
+            let mode_file = srv_root.join("mode.txt");
+            fs::write(&mode_file, "normal").expect("mode file");
+            let fake_cli = srv_root.join(format!("fake-{provider}"));
+            write_fake_provider(provider, &fake_cli, &calls_dir, &mode_file);
 
-        let srv = spawn_isolated_server(&srv_root, &home, Some(&fake_cli), Some(&host_cwd)).await;
+            let srv = spawn_isolated_server(&srv_root, home, Some(&fake_cli), Some(host_cwd)).await;
 
-        let (st, pa) = http_req(
-            srv.port,
-            Method::POST,
-            "/api/projects",
-            Some(json!({ "name": "SharedNameProject", "path": proj_a.display().to_string() })),
-        )
-        .await;
-        assert_eq!(st, StatusCode::CREATED, "{pa}");
-        let pid_a = pa["project"]["id"].as_str().expect("pid_a").to_string();
-
-        let (st, pb) = http_req(
-            srv.port,
-            Method::POST,
-            "/api/projects",
-            Some(json!({ "name": "SharedNameProject", "path": proj_b.display().to_string() })),
-        )
-        .await;
-        assert_eq!(st, StatusCode::CREATED, "{pb}");
-        let pid_b = pb["project"]["id"].as_str().expect("pid_b").to_string();
-
-        let (st, sa) = http_req(
-            srv.port,
-            Method::POST,
-            "/api/sessions",
-            Some(json!({
-                "projectId": pid_a,
-                "provider": provider,
-                "role": "agent",
-                "text": "Run project A check",
-                "cwd": proj_a.display().to_string()
-            })),
-        )
-        .await;
-        assert_eq!(st, StatusCode::CREATED, "{provider}: {sa}");
-        let sid_a = sa["sessionId"].as_str().expect("sid_a").to_string();
-        wait_for_turns_settled(srv.port, &sid_a, 1).await;
-
-        let (st, sb) = http_req(
-            srv.port,
-            Method::POST,
-            "/api/sessions",
-            Some(json!({
-                "projectId": pid_b,
-                "provider": provider,
-                "role": "agent",
-                "text": "Run project B check",
-                "cwd": proj_b.display().to_string()
-            })),
-        )
-        .await;
-        assert_eq!(st, StatusCode::CREATED, "{provider}: {sb}");
-        let sid_b = sb["sessionId"].as_str().expect("sid_b").to_string();
-        wait_for_turns_settled(srv.port, &sid_b, 1).await;
-
-        let call_a = read_captured_turn_text(provider, &calls_dir.join("call-1.txt"));
-        let call_b = read_captured_turn_text(provider, &calls_dir.join("call-2.txt"));
-        assert!(
-            call_a.contains("ALPHA_ONLY_RULE_7741") && !call_a.contains("BETA_ONLY_RULE_9982"),
-            "{provider}: project A must receive only A instructions: {call_a}"
-        );
-        assert!(
-            call_b.contains("BETA_ONLY_RULE_9982") && !call_b.contains("ALPHA_ONLY_RULE_7741"),
-            "{provider}: project B must receive only B instructions: {call_b}"
-        );
-
-        let (st, loaded_a) = http_req(
-            srv.port,
-            Method::GET,
-            &format!("/api/sessions/{sid_a}/agent-config/loaded"),
-            None,
-        )
-        .await;
-        assert_eq!(st, StatusCode::OK, "{loaded_a}");
-        let loaded_a_str = loaded_a.to_string();
-        assert!(!loaded_a_str.contains(&proj_b.display().to_string()));
-        if provider == "claude" {
-            assert!(loaded_a["hooks"].is_object());
-            assert_eq!(loaded_a["hooks"]["disabledBy"], Value::Null);
-            assert!(loaded_a_str.contains("Alpha reviewer"));
-            assert!(!loaded_a_str.contains("Beta reviewer"));
-            assert!(!loaded_a_str.contains("HOST_CWD_LEAK_HOOK"));
-        } else {
-            assert_eq!(
-                loaded_a["hooks"],
-                Value::Null,
-                "{provider}: non-Claude provider must not fabricate Claude hooks"
-            );
-        }
-
-        let (st, hooks_a) = http_req(
-            srv.port,
-            Method::GET,
-            &format!("/api/agent-config/hooks?projectId={pid_a}"),
-            None,
-        )
-        .await;
-        assert_eq!(st, StatusCode::OK);
-        assert_eq!(hooks_a["disabledBy"], Value::Null);
-        assert!(!hooks_a.to_string().contains("beta-proj-secret"));
-
-        let (st, hooks_b) = http_req(
-            srv.port,
-            Method::GET,
-            &format!("/api/agent-config/hooks?projectId={pid_b}"),
-            None,
-        )
-        .await;
-        assert_eq!(st, StatusCode::OK);
-        assert_eq!(
-            hooks_b["disabledBy"],
-            proj_b
-                .join(".claude/settings.local.json")
-                .display()
-                .to_string()
-        );
-        assert!(!hooks_b.to_string().contains("alpha-proj-first"));
-
-        let skills_url = format!("/api/agent-config/skills?projectId={pid_a}");
-        let (st, skills_a) = http_req(srv.port, Method::GET, &skills_url, None).await;
-        assert_eq!(st, StatusCode::OK, "{skills_a}");
-        let has_skill = skills_a["skills"]
-            .as_array()
-            .expect("skills array")
-            .iter()
-            .any(|s| s["name"] == "alpha-ro-skill" && s["scope"] == "project");
-        assert!(has_skill, "seeded project A skill missing: {skills_a}");
-
-        let before_settings = fs::read_to_string(proj_a.join(".claude/settings.json")).unwrap();
-        let before_skill = fs::read(&proj_a_skill_file).unwrap();
-        for path in [
-            "/api/agent-config/hooks",
-            "/api/agent-config/hooks/diff",
-            "/api/agent-config/skills",
-            "/api/agent-config/skills/diff",
-        ] {
-            let (st_mut, mut_body) = http_req(
+            let (st, pa) = http_req(
                 srv.port,
                 Method::POST,
-                path,
-                Some(json!({ "action": "delete", "projectId": pid_a })),
+                "/api/projects",
+                Some(json!({ "name": "SharedNameProject", "path": proj_a.display().to_string() })),
             )
             .await;
-            assert_eq!(st_mut, StatusCode::NOT_IMPLEMENTED, "{path}: {mut_body}");
-            assert_eq!(mut_body["error"]["code"], "read_only_config", "{path}");
-        }
-        assert_eq!(
-            fs::read_to_string(proj_a.join(".claude/settings.json")).unwrap(),
-            before_settings,
-            "read-only hook endpoints must cause zero file mutations"
-        );
-        assert_eq!(fs::read(&proj_a_skill_file).unwrap(), before_skill);
-        assert_eq!(
-            fs::read_dir(proj_a.join(".claude/skills")).unwrap().count(),
-            1
-        );
-        assert_eq!(fs::read_dir(&proj_a_skill_dir).unwrap().count(), 1);
-    }
+            assert_eq!(st, StatusCode::CREATED, "{pa}");
+            let pid_a = pa["project"]["id"].as_str().expect("pid_a").to_string();
+
+            let (st, pb) = http_req(
+                srv.port,
+                Method::POST,
+                "/api/projects",
+                Some(json!({ "name": "SharedNameProject", "path": proj_b.display().to_string() })),
+            )
+            .await;
+            assert_eq!(st, StatusCode::CREATED, "{pb}");
+            let pid_b = pb["project"]["id"].as_str().expect("pid_b").to_string();
+
+            let (st, sa) = http_req(
+                srv.port,
+                Method::POST,
+                "/api/sessions",
+                Some(json!({
+                    "projectId": pid_a,
+                    "provider": provider,
+                    "role": "agent",
+                    "text": "Run project A check",
+                    "cwd": proj_a.display().to_string()
+                })),
+            )
+            .await;
+            assert_eq!(st, StatusCode::CREATED, "{provider}: {sa}");
+            let sid_a = sa["sessionId"].as_str().expect("sid_a").to_string();
+            wait_for_turns_settled(srv.port, &sid_a, 1).await;
+
+            let (st, sb) = http_req(
+                srv.port,
+                Method::POST,
+                "/api/sessions",
+                Some(json!({
+                    "projectId": pid_b,
+                    "provider": provider,
+                    "role": "agent",
+                    "text": "Run project B check",
+                    "cwd": proj_b.display().to_string()
+                })),
+            )
+            .await;
+            assert_eq!(st, StatusCode::CREATED, "{provider}: {sb}");
+            let sid_b = sb["sessionId"].as_str().expect("sid_b").to_string();
+            wait_for_turns_settled(srv.port, &sid_b, 1).await;
+
+            let call_a = read_captured_turn_text(provider, &calls_dir.join("call-1.txt"));
+            let call_b = read_captured_turn_text(provider, &calls_dir.join("call-2.txt"));
+            assert!(
+                call_a.contains("ALPHA_ONLY_RULE_7741") && !call_a.contains("BETA_ONLY_RULE_9982"),
+                "{provider}: project A must receive only A instructions: {call_a}"
+            );
+            assert!(
+                call_b.contains("BETA_ONLY_RULE_9982") && !call_b.contains("ALPHA_ONLY_RULE_7741"),
+                "{provider}: project B must receive only B instructions: {call_b}"
+            );
+
+            let (st, loaded_a) = http_req(
+                srv.port,
+                Method::GET,
+                &format!("/api/sessions/{sid_a}/agent-config/loaded"),
+                None,
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK, "{loaded_a}");
+            let loaded_a_str = loaded_a.to_string();
+            assert!(!loaded_a_str.contains(&proj_b.display().to_string()));
+            if provider == "claude" {
+                assert!(loaded_a["hooks"].is_object());
+                assert_eq!(loaded_a["hooks"]["disabledBy"], Value::Null);
+                assert!(loaded_a_str.contains("Alpha reviewer"));
+                assert!(!loaded_a_str.contains("Beta reviewer"));
+                assert!(!loaded_a_str.contains("HOST_CWD_LEAK_HOOK"));
+            } else {
+                assert_eq!(
+                    loaded_a["hooks"],
+                    Value::Null,
+                    "{provider}: non-Claude provider must not fabricate Claude hooks"
+                );
+            }
+
+            let (st, hooks_a) = http_req(
+                srv.port,
+                Method::GET,
+                &format!("/api/agent-config/hooks?projectId={pid_a}"),
+                None,
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK);
+            assert_eq!(hooks_a["disabledBy"], Value::Null);
+            assert!(!hooks_a.to_string().contains("beta-proj-secret"));
+
+            let (st, hooks_b) = http_req(
+                srv.port,
+                Method::GET,
+                &format!("/api/agent-config/hooks?projectId={pid_b}"),
+                None,
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK);
+            assert_eq!(
+                hooks_b["disabledBy"],
+                proj_b
+                    .join(".claude/settings.local.json")
+                    .display()
+                    .to_string()
+            );
+            assert!(!hooks_b.to_string().contains("alpha-proj-first"));
+
+            let skills_url = format!("/api/agent-config/skills?projectId={pid_a}");
+            let (st, skills_a) = http_req(srv.port, Method::GET, &skills_url, None).await;
+            assert_eq!(st, StatusCode::OK, "{skills_a}");
+            let has_skill = skills_a["skills"]
+                .as_array()
+                .expect("skills array")
+                .iter()
+                .any(|s| s["name"] == "alpha-ro-skill" && s["scope"] == "project");
+            assert!(has_skill, "seeded project A skill missing: {skills_a}");
+
+            let before_settings = fs::read_to_string(proj_a.join(".claude/settings.json")).unwrap();
+            let before_skill = fs::read(proj_a_skill_file).unwrap();
+            for path in [
+                "/api/agent-config/hooks",
+                "/api/agent-config/hooks/diff",
+                "/api/agent-config/skills",
+                "/api/agent-config/skills/diff",
+            ] {
+                let (st_mut, mut_body) = http_req(
+                    srv.port,
+                    Method::POST,
+                    path,
+                    Some(json!({ "action": "delete", "projectId": pid_a })),
+                )
+                .await;
+                assert_eq!(st_mut, StatusCode::NOT_IMPLEMENTED, "{path}: {mut_body}");
+                assert_eq!(mut_body["error"]["code"], "read_only_config", "{path}");
+            }
+            assert_eq!(
+                fs::read_to_string(proj_a.join(".claude/settings.json")).unwrap(),
+                before_settings,
+                "read-only hook endpoints must cause zero file mutations"
+            );
+            assert_eq!(fs::read(proj_a_skill_file).unwrap(), before_skill);
+            assert_eq!(
+                fs::read_dir(proj_a.join(".claude/skills")).unwrap().count(),
+                1
+            );
+            assert_eq!(fs::read_dir(proj_a_skill_dir).unwrap().count(), 1);
+        },
+    ))
+    .await;
 
     assert!(
         !hook_side_effect_marker.exists(),
@@ -817,133 +827,144 @@ async fn linked_project_folders_get_instructions_and_skills_while_links_inside_s
     std::os::unix::fs::symlink(&real, &app_link).expect("project link");
     std::os::unix::fs::symlink(&leaky, &leaky_link).expect("leaky link");
 
-    for (provider, runs_pm, rejects_inner_link) in [
-        ("claude", true, true),
-        ("codex", true, false),
-        ("agy", false, false),
-    ] {
-        let srv_root = root.join(format!("srv-{provider}"));
-        let calls_dir = srv_root.join("calls");
-        fs::create_dir_all(&calls_dir).expect("calls dir");
-        let mode_file = srv_root.join("mode.txt");
-        fs::write(&mode_file, "normal").expect("mode file");
-        let fake_cli = srv_root.join(format!("fake-{provider}"));
-        write_fake_provider(provider, &fake_cli, &calls_dir, &mode_file);
-        let srv = spawn_isolated_server(&srv_root, &home, Some(&fake_cli), None).await;
-        let call_file = |n: usize| calls_dir.join(format!("call-{n}.txt"));
-        let call_count = || {
-            fs::read_to_string(calls_dir.join("count"))
-                .map_or(0, |raw| raw.trim().parse::<usize>().expect("call count"))
-        };
+    let root = &root;
+    let home = &home;
+    let real = &real;
+    let app_link = &app_link;
+    let leaky_link = &leaky_link;
+    futures_util::future::join_all(
+        [
+            ("claude", true, true),
+            ("codex", true, false),
+            ("agy", false, false),
+        ]
+        .into_iter()
+        .map(|(provider, runs_pm, rejects_inner_link)| async move {
+            let srv_root = root.join(format!("srv-{provider}"));
+            let calls_dir = srv_root.join("calls");
+            fs::create_dir_all(&calls_dir).expect("calls dir");
+            let mode_file = srv_root.join("mode.txt");
+            fs::write(&mode_file, "normal").expect("mode file");
+            let fake_cli = srv_root.join(format!("fake-{provider}"));
+            write_fake_provider(provider, &fake_cli, &calls_dir, &mode_file);
+            let srv = spawn_isolated_server(&srv_root, home, Some(&fake_cli), None).await;
+            let call_file = |n: usize| calls_dir.join(format!("call-{n}.txt"));
+            let call_count = || {
+                fs::read_to_string(calls_dir.join("count"))
+                    .map_or(0, |raw| raw.trim().parse::<usize>().expect("call count"))
+            };
 
-        let mut project_ids = Vec::new();
-        for link in [&app_link, &leaky_link] {
-            let (st, created) = http_req(
-                srv.port,
-                Method::POST,
-                "/api/projects",
-                Some(json!({ "name": "Linked", "path": link.display().to_string() })),
-            )
-            .await;
-            assert_eq!(st, StatusCode::CREATED, "{created}");
-            assert_eq!(
-                created["project"]["path"].as_str(),
-                link.to_str(),
-                "the registered path must stay as the user gave it"
-            );
-            project_ids.push(created["project"]["id"].as_str().expect("pid").to_string());
-        }
+            let mut project_ids = Vec::new();
+            for link in [app_link, leaky_link] {
+                let (st, created) = http_req(
+                    srv.port,
+                    Method::POST,
+                    "/api/projects",
+                    Some(json!({ "name": "Linked", "path": link.display().to_string() })),
+                )
+                .await;
+                assert_eq!(st, StatusCode::CREATED, "{created}");
+                assert_eq!(
+                    created["project"]["path"].as_str(),
+                    link.to_str(),
+                    "the registered path must stay as the user gave it"
+                );
+                project_ids.push(created["project"]["id"].as_str().expect("pid").to_string());
+            }
 
-        let (sid, snap) =
-            run_project_session(srv.port, provider, "agent", &project_ids[0], &app_link).await;
-        assert_eq!(
-            snap["turns"][0]["status"], "completed",
-            "{provider}: {snap}"
-        );
-        assert_ran_at_real_location(provider, &call_file(1), &real, &app_link);
-        let first = read_captured_turn_text(provider, &call_file(1));
-        assert!(
-            first.contains("LINKED_PROJECT_RULE_3305"),
-            "{provider}: {first}"
-        );
-        assert!(
-            first.contains(AUTO_SKILLS_SECTION_HEADER),
-            "{provider}: {first}"
-        );
-        assert!(
-            first.contains("Detected stacks: rust"),
-            "{provider}: {first}"
-        );
-
-        let (st, sent) = http_req(
-            srv.port,
-            Method::POST,
-            &format!("/api/sessions/{sid}/messages"),
-            Some(json!({ "text": "Continue the check" })),
-        )
-        .await;
-        assert_eq!(st, StatusCode::OK, "{provider}: {sent}");
-        let snap = wait_for_turns_settled(srv.port, &sid, 2).await;
-        assert_eq!(
-            snap["turns"][1]["status"], "completed",
-            "{provider}: {snap}"
-        );
-        assert_ran_at_real_location(provider, &call_file(2), &real, &app_link);
-
-        let before = call_count();
-        let (_, snap) =
-            run_project_session(srv.port, provider, "agent", &project_ids[1], &leaky_link).await;
-        assert_eq!(
-            snap["turns"][0]["status"], "completed",
-            "{provider}: {snap}"
-        );
-        let linked_rule = read_captured_turn_text(provider, &call_file(before + 1));
-        assert!(
-            !linked_rule.contains("OUTSIDE_RULE_9914"),
-            "{provider}: a linked instruction file must not be followed: {linked_rule}"
-        );
-
-        let before = call_count();
-        let (_, snap) = run_project_session(
-            srv.port,
-            provider,
-            "agent",
-            &project_ids[0],
-            &app_link.join("link-out"),
-        )
-        .await;
-        if rejects_inner_link {
-            assert_eq!(snap["turns"][0]["status"], "failed", "{provider}: {snap}");
-            assert!(
-                snap.to_string().contains("claude_isolation_path_rejected"),
-                "{provider}: {snap}"
-            );
-            assert_eq!(call_count(), before, "{provider}: the CLI must not start");
-        } else {
-            let inner = read_captured_turn_text(provider, &call_file(before + 1));
-            assert!(
-                inner.contains("LINKED_PROJECT_RULE_3305") && !inner.contains("OUTSIDE_RULE_9914"),
-                "{provider}: only the project's own rule may be loaded: {inner}"
-            );
-        }
-
-        if runs_pm {
-            let before = call_count();
-            let (_, snap) =
-                run_project_session(srv.port, provider, "pm", &project_ids[0], &app_link).await;
+            let (sid, snap) =
+                run_project_session(srv.port, provider, "agent", &project_ids[0], app_link).await;
             assert_eq!(
                 snap["turns"][0]["status"], "completed",
                 "{provider}: {snap}"
             );
-            let pm = read_captured_turn_text(provider, &call_file(before + 1));
-            assert!(pm.contains("LINKED_PROJECT_RULE_3305"), "{provider}: {pm}");
+            assert_ran_at_real_location(provider, &call_file(1), real, app_link);
+            let first = read_captured_turn_text(provider, &call_file(1));
             assert!(
-                pm.contains(&real.display().to_string())
-                    && !pm.contains(&app_link.display().to_string()),
-                "{provider}: the PM must read the project at its real location: {pm}"
+                first.contains("LINKED_PROJECT_RULE_3305"),
+                "{provider}: {first}"
             );
-        }
-    }
+            assert!(
+                first.contains(AUTO_SKILLS_SECTION_HEADER),
+                "{provider}: {first}"
+            );
+            assert!(
+                first.contains("Detected stacks: rust"),
+                "{provider}: {first}"
+            );
+
+            let (st, sent) = http_req(
+                srv.port,
+                Method::POST,
+                &format!("/api/sessions/{sid}/messages"),
+                Some(json!({ "text": "Continue the check" })),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK, "{provider}: {sent}");
+            let snap = wait_for_turns_settled(srv.port, &sid, 2).await;
+            assert_eq!(
+                snap["turns"][1]["status"], "completed",
+                "{provider}: {snap}"
+            );
+            assert_ran_at_real_location(provider, &call_file(2), real, app_link);
+
+            let before = call_count();
+            let (_, snap) =
+                run_project_session(srv.port, provider, "agent", &project_ids[1], leaky_link).await;
+            assert_eq!(
+                snap["turns"][0]["status"], "completed",
+                "{provider}: {snap}"
+            );
+            let linked_rule = read_captured_turn_text(provider, &call_file(before + 1));
+            assert!(
+                !linked_rule.contains("OUTSIDE_RULE_9914"),
+                "{provider}: a linked instruction file must not be followed: {linked_rule}"
+            );
+
+            let before = call_count();
+            let (_, snap) = run_project_session(
+                srv.port,
+                provider,
+                "agent",
+                &project_ids[0],
+                &app_link.join("link-out"),
+            )
+            .await;
+            if rejects_inner_link {
+                assert_eq!(snap["turns"][0]["status"], "failed", "{provider}: {snap}");
+                assert!(
+                    snap.to_string().contains("claude_isolation_path_rejected"),
+                    "{provider}: {snap}"
+                );
+                assert_eq!(call_count(), before, "{provider}: the CLI must not start");
+            } else {
+                let inner = read_captured_turn_text(provider, &call_file(before + 1));
+                assert!(
+                    inner.contains("LINKED_PROJECT_RULE_3305")
+                        && !inner.contains("OUTSIDE_RULE_9914"),
+                    "{provider}: only the project's own rule may be loaded: {inner}"
+                );
+            }
+
+            if runs_pm {
+                let before = call_count();
+                let (_, snap) =
+                    run_project_session(srv.port, provider, "pm", &project_ids[0], app_link).await;
+                assert_eq!(
+                    snap["turns"][0]["status"], "completed",
+                    "{provider}: {snap}"
+                );
+                let pm = read_captured_turn_text(provider, &call_file(before + 1));
+                assert!(pm.contains("LINKED_PROJECT_RULE_3305"), "{provider}: {pm}");
+                assert!(
+                    pm.contains(&real.display().to_string())
+                        && !pm.contains(&app_link.display().to_string()),
+                    "{provider}: the PM must read the project at its real location: {pm}"
+                );
+            }
+        }),
+    )
+    .await;
 
     let _ = fs::remove_dir_all(&root);
 }
@@ -954,9 +975,14 @@ async fn deleted_instructions_agents_and_hooks_are_never_injected_across_all_thr
     let home = root.join("home");
     fs::create_dir_all(home.join(".claude")).expect("mkdir home");
 
-    for provider in ["claude", "codex", "agy"] {
-        let srv_root = root.join(format!("srv-{provider}"));
-        let proj = srv_root.join("proj");
+    let root = &root;
+    let home = &home;
+    futures_util::future::join_all(
+        ["claude", "codex", "agy"]
+            .into_iter()
+            .map(|provider| async move {
+                let srv_root = root.join(format!("srv-{provider}"));
+                let proj = srv_root.join("proj");
         let calls_dir = srv_root.join("calls");
         fs::create_dir_all(proj.join(".agent-flow")).expect("mkdir af");
         fs::create_dir_all(proj.join(".claude/agents")).expect("mkdir agents");
@@ -983,7 +1009,7 @@ async fn deleted_instructions_agents_and_hooks_are_never_injected_across_all_thr
         let fake_cli = srv_root.join(format!("fake-{provider}"));
         write_fake_provider(provider, &fake_cli, &calls_dir, &mode_file);
 
-        let srv = spawn_isolated_server(&srv_root, &home, Some(&fake_cli), None).await;
+        let srv = spawn_isolated_server(&srv_root, home, Some(&fake_cli), None).await;
 
         let (st, proj_resp) = http_req(
             srv.port,
@@ -1123,7 +1149,9 @@ async fn deleted_instructions_agents_and_hooks_are_never_injected_across_all_thr
             !turn4.contains("TEMP_RULE_DELETE_ME_551"),
             "{provider}: deleted instructions must never return after compact: {turn4}"
         );
-    }
+            }),
+    )
+    .await;
 
     let _ = fs::remove_dir_all(&root);
 }
@@ -1135,337 +1163,345 @@ async fn compaction_model_change_cancel_and_resume_preserve_instructions_permiss
     let home = root.join("home");
     fs::create_dir_all(home.join(".claude")).expect("mkdir home");
 
-    for (provider, initial_autonomy, model_v2) in [
-        ("claude", "read_only", "claude-opus-4-6"),
-        ("codex", "read_only", "gpt-5.4"),
-        ("agy", "supervised", "gemini-2.5-pro"),
-    ] {
-        let srv_root = root.join(format!("srv-{provider}"));
-        let data_dir = srv_root.join("data");
-        let proj = srv_root.join("proj");
-        let calls_dir = srv_root.join("calls");
-        fs::create_dir_all(&data_dir).expect("mkdir data");
-        fs::create_dir_all(proj.join(".agent-flow")).expect("mkdir af");
-        fs::create_dir_all(&calls_dir).expect("mkdir calls");
+    let root = &root;
+    let home = &home;
+    futures_util::future::join_all(
+        [
+            ("claude", "read_only", "claude-opus-4-6"),
+            ("codex", "read_only", "gpt-5.4"),
+            ("agy", "supervised", "gemini-2.5-pro"),
+        ]
+        .into_iter()
+        .map(|(provider, initial_autonomy, model_v2)| async move {
+            let srv_root = root.join(format!("srv-{provider}"));
+            let data_dir = srv_root.join("data");
+            let proj = srv_root.join("proj");
+            let calls_dir = srv_root.join("calls");
+            fs::create_dir_all(&data_dir).expect("mkdir data");
+            fs::create_dir_all(proj.join(".agent-flow")).expect("mkdir af");
+            fs::create_dir_all(&calls_dir).expect("mkdir calls");
 
-        fs::write(data_dir.join("INSTRUCTIONS.md"), "GLOBAL_KEEP_4810\n").expect("global inst");
-        fs::write(
-            proj.join(".agent-flow/INSTRUCTIONS.md"),
-            "KEEP_AFTER_COMPACT_4810\n",
-        )
-        .expect("proj inst");
+            fs::write(data_dir.join("INSTRUCTIONS.md"), "GLOBAL_KEEP_4810\n").expect("global inst");
+            fs::write(
+                proj.join(".agent-flow/INSTRUCTIONS.md"),
+                "KEEP_AFTER_COMPACT_4810\n",
+            )
+            .expect("proj inst");
 
-        let mode_file = srv_root.join("mode.txt");
-        fs::write(&mode_file, "with_file_evidence").expect("mode");
-        let fake_cli = srv_root.join(format!("fake-{provider}"));
-        write_fake_provider(provider, &fake_cli, &calls_dir, &mode_file);
+            let mode_file = srv_root.join("mode.txt");
+            fs::write(&mode_file, "with_file_evidence").expect("mode");
+            let fake_cli = srv_root.join(format!("fake-{provider}"));
+            write_fake_provider(provider, &fake_cli, &calls_dir, &mode_file);
 
-        let srv = spawn_isolated_server(&srv_root, &home, Some(&fake_cli), None).await;
+            let srv = spawn_isolated_server(&srv_root, home, Some(&fake_cli), None).await;
 
-        let (st, proj_resp) = http_req(
-            srv.port,
-            Method::POST,
-            "/api/projects",
-            Some(json!({
-                "name": "LifecycleProj",
-                "path": proj.display().to_string(),
-                "noCommentPolicy": true
-            })),
-        )
-        .await;
-        assert_eq!(st, StatusCode::CREATED, "{proj_resp}");
-        let pid = proj_resp["project"]["id"].as_str().unwrap().to_string();
+            let (st, proj_resp) = http_req(
+                srv.port,
+                Method::POST,
+                "/api/projects",
+                Some(json!({
+                    "name": "LifecycleProj",
+                    "path": proj.display().to_string(),
+                    "noCommentPolicy": true
+                })),
+            )
+            .await;
+            assert_eq!(st, StatusCode::CREATED, "{proj_resp}");
+            let pid = proj_resp["project"]["id"].as_str().unwrap().to_string();
 
-        let (st, created) = http_req(
-            srv.port,
-            Method::POST,
-            "/api/sessions",
-            Some(json!({
-                "projectId": pid,
-                "provider": provider,
-                "role": "agent",
-                "autonomy": initial_autonomy,
-                "cwd": proj.display().to_string()
-            })),
-        )
-        .await;
-        assert_eq!(st, StatusCode::CREATED, "{provider}: {created}");
-        let sid = created["sessionId"].as_str().unwrap().to_string();
+            let (st, created) = http_req(
+                srv.port,
+                Method::POST,
+                "/api/sessions",
+                Some(json!({
+                    "projectId": pid,
+                    "provider": provider,
+                    "role": "agent",
+                    "autonomy": initial_autonomy,
+                    "cwd": proj.display().to_string()
+                })),
+            )
+            .await;
+            assert_eq!(st, StatusCode::CREATED, "{provider}: {created}");
+            let sid = created["sessionId"].as_str().unwrap().to_string();
 
-        let (st, wi_resp) = http_req(
-            srv.port,
-            Method::POST,
-            &format!("/api/sessions/{sid}/work-items"),
-            Some(json!({
-                "id": "wi-c48-1",
-                "originTurnSeq": 1,
-                "title": "Finish parser recovery",
-                "status": "in_progress",
-                "verbatimConstraint": "Never widen permissions"
-            })),
-        )
-        .await;
-        assert_eq!(st, StatusCode::CREATED, "{wi_resp}");
+            let (st, wi_resp) = http_req(
+                srv.port,
+                Method::POST,
+                &format!("/api/sessions/{sid}/work-items"),
+                Some(json!({
+                    "id": "wi-c48-1",
+                    "originTurnSeq": 1,
+                    "title": "Finish parser recovery",
+                    "status": "in_progress",
+                    "verbatimConstraint": "Never widen permissions"
+                })),
+            )
+            .await;
+            assert_eq!(st, StatusCode::CREATED, "{wi_resp}");
 
-        let (st, _) = http_req(
-            srv.port,
-            Method::POST,
-            &format!("/api/sessions/{sid}/messages"),
-            Some(json!({ "text": "Goal: recover parser in src/parser.rs" })),
-        )
-        .await;
-        assert!(st.is_success());
-        wait_for_turns_settled(srv.port, &sid, 1).await;
+            let (st, _) = http_req(
+                srv.port,
+                Method::POST,
+                &format!("/api/sessions/{sid}/messages"),
+                Some(json!({ "text": "Goal: recover parser in src/parser.rs" })),
+            )
+            .await;
+            assert!(st.is_success());
+            wait_for_turns_settled(srv.port, &sid, 1).await;
 
-        let turn1 = read_captured_turn_text(provider, &calls_dir.join("call-1.txt"));
-        assert!(turn1.contains("GLOBAL_KEEP_4810"), "{provider}: {turn1}");
-        assert!(
-            turn1.contains("KEEP_AFTER_COMPACT_4810"),
-            "{provider}: {turn1}"
-        );
-        assert!(
-            turn1.contains(NO_COMMENT_POLICY_SECTION_HEADER),
-            "{provider}: {turn1}"
-        );
-        assert!(
-            turn1.contains("Finish parser recovery"),
-            "{provider}: {turn1}"
-        );
-
-        let (st, patched) = http_req(
-            srv.port,
-            Method::PATCH,
-            &format!("/api/sessions/{sid}"),
-            Some(json!({ "model": model_v2 })),
-        )
-        .await;
-        assert_eq!(st, StatusCode::OK, "{provider}: {patched}");
-        assert_eq!(patched["model"], model_v2);
-        assert_eq!(patched["autonomy"], initial_autonomy);
-
-        fs::write(&mode_file, "auto_compact_boundary").expect("set compact mode");
-        let (st, _) = http_req(
-            srv.port,
-            Method::POST,
-            &format!("/api/sessions/{sid}/messages"),
-            Some(json!({ "text": "Turn 2 with updated model" })),
-        )
-        .await;
-        assert!(st.is_success());
-        wait_for_turns_settled(srv.port, &sid, 2).await;
-
-        let turn2 = read_captured_turn_text(provider, &calls_dir.join("call-2.txt"));
-        assert!(
-            turn2.contains(model_v2),
-            "{provider}: turn 2 must use updated model {model_v2}: {turn2}"
-        );
-        match provider {
-            "claude" => {
-                assert!(
-                    turn2.contains("--tools\nRead,Grep,Glob")
-                        && turn2.contains("--permission-mode\ndontAsk")
-                        && !turn2.contains("--dangerously-skip-permissions"),
-                    "{turn2}"
-                );
-                assert!(turn2.contains("--resume\ncl-c48-1"), "{turn2}");
-            }
-            "codex" => {
-                assert!(turn2.contains("sandbox_mode=\"read-only\""), "{turn2}");
-                assert!(turn2.contains("resume\ncx-c48-1"), "{turn2}");
-            }
-            "agy" => {
-                assert!(turn2.contains("agy-c48-1"), "{turn2}");
-            }
-            _ => {}
-        }
-
-        fs::write(&mode_file, "normal").expect("set normal mode");
-        let (st, _) = http_req(
-            srv.port,
-            Method::POST,
-            &format!("/api/sessions/{sid}/messages"),
-            Some(json!({ "text": "Continue implementation" })),
-        )
-        .await;
-        assert!(st.is_success());
-        wait_for_turns_settled(srv.port, &sid, 3).await;
-
-        let turn3 = read_captured_turn_text(provider, &calls_dir.join("call-3.txt"));
-        if provider != "agy" {
+            let turn1 = read_captured_turn_text(provider, &calls_dir.join("call-1.txt"));
+            assert!(turn1.contains("GLOBAL_KEEP_4810"), "{provider}: {turn1}");
             assert!(
-                turn3.contains("KEEP_AFTER_COMPACT_4810")
-                    && turn3.contains("GLOBAL_KEEP_4810")
-                    && turn3.contains(NO_COMMENT_POLICY_SECTION_HEADER),
-                "{provider}: post-auto-compaction resumed turn must preserve original instructions: {turn3}"
+                turn1.contains("KEEP_AFTER_COMPACT_4810"),
+                "{provider}: {turn1}"
             );
             assert!(
-                turn3.contains("Finish parser recovery"),
-                "{provider}: post-auto-compaction turn must preserve open work items: {turn3}"
-            );
-        } else {
-            assert!(
-                turn3.contains("agy-c48-1") && turn3.contains(model_v2),
-                "agy resumed turn 3 must preserve session and updated model: {turn3}"
+                turn1.contains(NO_COMMENT_POLICY_SECTION_HEADER),
+                "{provider}: {turn1}"
             );
             assert!(
-                turn3.matches("[User Message]\n").count() <= 1,
-                "agy resumed turn 3 must not duplicate [User Message]: {turn3}"
+                turn1.contains("Finish parser recovery"),
+                "{provider}: {turn1}"
             );
-        }
 
-        let (st, _) = http_req(
-            srv.port,
-            Method::PUT,
-            "/api/agent-config/file",
-            Some(json!({
-                "root": "agentflow",
-                "path": "INSTRUCTIONS.md",
-                "projectId": pid,
-                "content": "UPDATED_AFTER_CANCEL_4811\n"
-            })),
-        )
-        .await;
-        assert_eq!(st, StatusCode::OK);
+            let (st, patched) = http_req(
+                srv.port,
+                Method::PATCH,
+                &format!("/api/sessions/{sid}"),
+                Some(json!({ "model": model_v2 })),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK, "{provider}: {patched}");
+            assert_eq!(patched["model"], model_v2);
+            assert_eq!(patched["autonomy"], initial_autonomy);
 
-        fs::write(&mode_file, "slow_compact_interrupt").expect("set slow mode");
-        let (st, _) = http_req(
-            srv.port,
-            Method::POST,
-            &format!("/api/sessions/{sid}/messages"),
-            Some(json!({ "text": "Turn 4 will be cancelled" })),
-        )
-        .await;
-        assert!(st.is_success());
-        wait_for_file(&calls_dir.join("slow-started")).await;
+            fs::write(&mode_file, "auto_compact_boundary").expect("set compact mode");
+            let (st, _) = http_req(
+                srv.port,
+                Method::POST,
+                &format!("/api/sessions/{sid}/messages"),
+                Some(json!({ "text": "Turn 2 with updated model" })),
+            )
+            .await;
+            assert!(st.is_success());
+            wait_for_turns_settled(srv.port, &sid, 2).await;
 
-        let (st, int_resp) = http_req(
-            srv.port,
-            Method::POST,
-            &format!("/api/sessions/{sid}/interrupt"),
-            Some(json!({})),
-        )
-        .await;
-        assert_eq!(st, StatusCode::OK, "{int_resp}");
-        let after_cancel = wait_for_turns_settled(srv.port, &sid, 4).await;
-        assert_eq!(after_cancel["turns"][3]["status"], "interrupted");
-        if provider != "agy" {
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-            loop {
-                let (st_ev, snap_ev) = http_req(
-                    srv.port,
-                    Method::GET,
-                    &format!("/api/sessions/{sid}/snapshot"),
-                    None,
-                )
-                .await;
-                assert_eq!(st_ev, StatusCode::OK);
-                let evidence_saved = snap_ev["items"].as_array().is_some_and(|items| {
-                    items.iter().any(|entry| {
-                        entry["item"]["fileEvidence"]
-                            .to_string()
-                            .contains("src/interrupted_work.rs")
-                    })
-                });
-                if evidence_saved {
-                    break;
+            let turn2 = read_captured_turn_text(provider, &calls_dir.join("call-2.txt"));
+            assert!(
+                turn2.contains(model_v2),
+                "{provider}: turn 2 must use updated model {model_v2}: {turn2}"
+            );
+            match provider {
+                "claude" => {
+                    assert!(
+                        turn2.contains("--tools\nRead,Grep,Glob")
+                            && turn2.contains("--permission-mode\ndontAsk")
+                            && !turn2.contains("--dangerously-skip-permissions"),
+                        "{turn2}"
+                    );
+                    assert!(turn2.contains("--resume\ncl-c48-1"), "{turn2}");
                 }
-                assert!(
-                    tokio::time::Instant::now() < deadline,
-                    "{provider}: timed out waiting for interrupted fileEvidence: {snap_ev}"
-                );
-                tokio::time::sleep(Duration::from_millis(25)).await;
+                "codex" => {
+                    assert!(turn2.contains("sandbox_mode=\"read-only\""), "{turn2}");
+                    assert!(turn2.contains("resume\ncx-c48-1"), "{turn2}");
+                }
+                "agy" => {
+                    assert!(turn2.contains("agy-c48-1"), "{turn2}");
+                }
+                _ => {}
             }
-        }
 
-        fs::write(&mode_file, "normal").expect("set normal after cancel");
-        let (st, _) = http_req(
-            srv.port,
-            Method::POST,
-            &format!("/api/sessions/{sid}/messages"),
-            Some(json!({ "text": "Turn 5 resumed after cancel" })),
-        )
-        .await;
-        assert!(st.is_success());
-        wait_for_turns_settled(srv.port, &sid, 5).await;
+            fs::write(&mode_file, "normal").expect("set normal mode");
+            let (st, _) = http_req(
+                srv.port,
+                Method::POST,
+                &format!("/api/sessions/{sid}/messages"),
+                Some(json!({ "text": "Continue implementation" })),
+            )
+            .await;
+            assert!(st.is_success());
+            wait_for_turns_settled(srv.port, &sid, 3).await;
 
-        let turn5 = read_captured_turn_text(provider, &calls_dir.join("call-5.txt"));
-        assert!(
-            turn5.contains("UPDATED_AFTER_CANCEL_4811")
-                && !turn5.contains("KEEP_AFTER_COMPACT_4810"),
-            "{provider}: resumed turn after cancelled edit must deliver updated instructions: {turn5}"
-        );
-        if provider != "claude" {
+            let turn3 = read_captured_turn_text(provider, &calls_dir.join("call-3.txt"));
+            if provider != "agy" {
+                assert!(
+                    turn3.contains("KEEP_AFTER_COMPACT_4810")
+                        && turn3.contains("GLOBAL_KEEP_4810")
+                        && turn3.contains(NO_COMMENT_POLICY_SECTION_HEADER),
+                    "{provider}: post-auto-compaction resumed turn must preserve original instructions: {turn3}"
+                );
+                assert!(
+                    turn3.contains("Finish parser recovery"),
+                    "{provider}: post-auto-compaction turn must preserve open work items: {turn3}"
+                );
+            } else {
+                assert!(
+                    turn3.contains("agy-c48-1") && turn3.contains(model_v2),
+                    "agy resumed turn 3 must preserve session and updated model: {turn3}"
+                );
+                assert!(
+                    turn3.matches("[User Message]\n").count() <= 1,
+                    "agy resumed turn 3 must not duplicate [User Message]: {turn3}"
+                );
+            }
+
+            let (st, _) = http_req(
+                srv.port,
+                Method::PUT,
+                "/api/agent-config/file",
+                Some(json!({
+                    "root": "agentflow",
+                    "path": "INSTRUCTIONS.md",
+                    "projectId": pid,
+                    "content": "UPDATED_AFTER_CANCEL_4811\n"
+                })),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK);
+
+            fs::write(&mode_file, "slow_compact_interrupt").expect("set slow mode");
+            let (st, _) = http_req(
+                srv.port,
+                Method::POST,
+                &format!("/api/sessions/{sid}/messages"),
+                Some(json!({ "text": "Turn 4 will be cancelled" })),
+            )
+            .await;
+            assert!(st.is_success());
+            wait_for_file(&calls_dir.join("slow-started")).await;
+
+            let (st, int_resp) = http_req(
+                srv.port,
+                Method::POST,
+                &format!("/api/sessions/{sid}/interrupt"),
+                Some(json!({})),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK, "{int_resp}");
+            let after_cancel = wait_for_turns_settled(srv.port, &sid, 4).await;
+            assert_eq!(after_cancel["turns"][3]["status"], "interrupted");
+            if provider != "agy" {
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+                loop {
+                    let (st_ev, snap_ev) = http_req(
+                        srv.port,
+                        Method::GET,
+                        &format!("/api/sessions/{sid}/snapshot"),
+                        None,
+                    )
+                    .await;
+                    assert_eq!(st_ev, StatusCode::OK);
+                    let evidence_saved = snap_ev["items"].as_array().is_some_and(|items| {
+                        items.iter().any(|entry| {
+                            entry["item"]["fileEvidence"]
+                                .to_string()
+                                .contains("src/interrupted_work.rs")
+                        })
+                    });
+                    if evidence_saved {
+                        break;
+                    }
+                    assert!(
+                        tokio::time::Instant::now() < deadline,
+                        "{provider}: timed out waiting for interrupted fileEvidence: {snap_ev}"
+                    );
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }
+
+            fs::write(&mode_file, "normal").expect("set normal after cancel");
+            let (st, _) = http_req(
+                srv.port,
+                Method::POST,
+                &format!("/api/sessions/{sid}/messages"),
+                Some(json!({ "text": "Turn 5 resumed after cancel" })),
+            )
+            .await;
+            assert!(st.is_success());
+            wait_for_turns_settled(srv.port, &sid, 5).await;
+
+            let turn5 = read_captured_turn_text(provider, &calls_dir.join("call-5.txt"));
             assert!(
-                turn5.contains(ACTIVE_INSTRUCTIONS_SUPERSEDES_LINE),
-                "{provider}: updated core instructions must mark supersede: {turn5}"
+                turn5.contains("UPDATED_AFTER_CANCEL_4811")
+                    && !turn5.contains("KEEP_AFTER_COMPACT_4810"),
+                "{provider}: resumed turn after cancelled edit must deliver updated instructions: {turn5}"
             );
-        }
+            if provider != "claude" {
+                assert!(
+                    turn5.contains(ACTIVE_INSTRUCTIONS_SUPERSEDES_LINE),
+                    "{provider}: updated core instructions must mark supersede: {turn5}"
+                );
+            }
 
-        let (st, cmp_resp) = http_req(
-            srv.port,
-            Method::POST,
-            &format!("/api/sessions/{sid}/compact"),
-            Some(json!({})),
-        )
-        .await;
-        assert_eq!(st, StatusCode::OK, "{cmp_resp}");
+            let (st, cmp_resp) = http_req(
+                srv.port,
+                Method::POST,
+                &format!("/api/sessions/{sid}/compact"),
+                Some(json!({})),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK, "{cmp_resp}");
 
-        let (st, _) = http_req(
-            srv.port,
-            Method::POST,
-            &format!("/api/sessions/{sid}/messages"),
-            Some(json!({ "text": "Turn 6 after manual compact" })),
-        )
-        .await;
-        assert!(st.is_success());
-        let after_manual_compact = wait_for_turns_settled(srv.port, &sid, 6).await;
-        assert_eq!(
-            after_manual_compact["session"]["autonomy"],
-            initial_autonomy
-        );
+            let (st, _) = http_req(
+                srv.port,
+                Method::POST,
+                &format!("/api/sessions/{sid}/messages"),
+                Some(json!({ "text": "Turn 6 after manual compact" })),
+            )
+            .await;
+            assert!(st.is_success());
+            let after_manual_compact = wait_for_turns_settled(srv.port, &sid, 6).await;
+            assert_eq!(
+                after_manual_compact["session"]["autonomy"],
+                initial_autonomy
+            );
 
-        let turn6 = read_captured_turn_text(provider, &calls_dir.join("call-6.txt"));
-        assert!(
-            turn6.contains("UPDATED_AFTER_CANCEL_4811")
-                && turn6.contains("GLOBAL_KEEP_4810")
-                && turn6.contains(NO_COMMENT_POLICY_SECTION_HEADER),
-            "{provider}: post-manual-compact turn must preserve all active instructions: {turn6}"
-        );
-        assert!(
-            turn6.contains("Finish parser recovery") && turn6.contains("Never widen permissions"),
-            "{provider}: post-manual-compact turn must preserve open work items: {turn6}"
-        );
-        assert!(
-            turn6.contains("[Conversation Summary]")
-                && turn6.contains("af-checkpoint/2")
-                && turn6.contains("src/parser.rs"),
-            "{provider}: post-manual-compact turn must preserve structured checkpoint & completion evidence: {turn6}"
-        );
-        if provider != "agy" {
+            let turn6 = read_captured_turn_text(provider, &calls_dir.join("call-6.txt"));
             assert!(
-                turn6.contains("src/interrupted_work.rs"),
-                "{provider}: post-manual-compact turn must preserve interrupted file evidence anchor: {turn6}"
+                turn6.contains("UPDATED_AFTER_CANCEL_4811")
+                    && turn6.contains("GLOBAL_KEEP_4810")
+                    && turn6.contains(NO_COMMENT_POLICY_SECTION_HEADER),
+                "{provider}: post-manual-compact turn must preserve all active instructions: {turn6}"
             );
-        }
-        match provider {
-            "claude" => {
+            assert!(
+                turn6.contains("Finish parser recovery")
+                    && turn6.contains("Never widen permissions"),
+                "{provider}: post-manual-compact turn must preserve open work items: {turn6}"
+            );
+            assert!(
+                turn6.contains("[Conversation Summary]")
+                    && turn6.contains("af-checkpoint/2")
+                    && turn6.contains("src/parser.rs"),
+                "{provider}: post-manual-compact turn must preserve structured checkpoint & completion evidence: {turn6}"
+            );
+            if provider != "agy" {
                 assert!(
-                    turn6.contains("--tools\nRead,Grep,Glob")
-                        && turn6.contains("--permission-mode\ndontAsk"),
-                    "{turn6}"
-                );
-                assert!(!turn6.contains("--dangerously-skip-permissions"), "{turn6}");
-            }
-            "codex" => {
-                assert!(turn6.contains("sandbox_mode=\"read-only\""), "{turn6}");
-                assert!(
-                    !turn6.contains("--dangerously-bypass-approvals-and-sandbox"),
-                    "{turn6}"
+                    turn6.contains("src/interrupted_work.rs"),
+                    "{provider}: post-manual-compact turn must preserve interrupted file evidence anchor: {turn6}"
                 );
             }
-            _ => {}
-        }
-    }
+            match provider {
+                "claude" => {
+                    assert!(
+                        turn6.contains("--tools\nRead,Grep,Glob")
+                            && turn6.contains("--permission-mode\ndontAsk"),
+                        "{turn6}"
+                    );
+                    assert!(!turn6.contains("--dangerously-skip-permissions"), "{turn6}");
+                }
+                "codex" => {
+                    assert!(turn6.contains("sandbox_mode=\"read-only\""), "{turn6}");
+                    assert!(
+                        !turn6.contains("--dangerously-bypass-approvals-and-sandbox"),
+                        "{turn6}"
+                    );
+                }
+                _ => {}
+            }
+        }),
+    )
+    .await;
 
     let _ = fs::remove_dir_all(&root);
 }
@@ -2099,7 +2135,7 @@ async fn wait_for_bot_chat_done(port: u16, bot_id: &str, expected_count: usize) 
             tokio::time::Instant::now() < deadline,
             "timed out waiting for bot {bot_id} count={expected_count}: {payload}"
         );
-        tokio::time::sleep(Duration::from_millis(30)).await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }
 
@@ -2111,7 +2147,9 @@ async fn integrated_compaction_resume_preserves_instructions_and_hooks_while_bot
     let home = root.join("home");
     fs::create_dir_all(home.join(".claude")).expect("mkdir home");
 
-    for provider in ["claude", "codex"] {
+    let root = &root;
+    let home = &home;
+    futures_util::future::join_all(["claude", "codex"].into_iter().map(|provider| async move {
         let srv_root = root.join(format!("srv-{provider}"));
         let data_dir = srv_root.join("data");
         let proj = srv_root.join("proj");
@@ -2150,7 +2188,7 @@ async fn integrated_compaction_resume_preserves_instructions_and_hooks_while_bot
         let fake_cli = srv_root.join(format!("fake-{provider}"));
         write_fake_provider(provider, &fake_cli, &calls_dir, &mode_file);
 
-        let srv = spawn_isolated_server(&srv_root, &home, Some(&fake_cli), None).await;
+        let srv = spawn_isolated_server(&srv_root, home, Some(&fake_cli), None).await;
 
         let (st, proj_resp) = http_req(
             srv.port,
@@ -2373,7 +2411,8 @@ async fn integrated_compaction_resume_preserves_instructions_and_hooks_while_bot
         );
 
         drop(srv);
-    }
+    }))
+    .await;
 
     let _ = fs::remove_dir_all(&root);
 }
