@@ -21,6 +21,7 @@ import com.agentflow.mobile.data.repository.RoomRepositoryImpl
 import com.agentflow.mobile.data.repository.SessionParityRepositoryImpl
 import com.agentflow.mobile.domain.repository.SessionExpiry
 import java.io.File
+import java.net.URI
 import java.nio.file.Files
 import java.security.Security
 import java.util.concurrent.TimeUnit
@@ -137,8 +138,6 @@ abstract class WiringServerCase {
     }
 
     protected fun startDesk(): LiveDesk {
-        val bin = File(requireNotNull(System.getenv("AF_DESK_SERVER_BIN")) { "Missing required env var: AF_DESK_SERVER_BIN" })
-        require(bin.canExecute()) { "Executable af-desk-server not found at $bin" }
         val root = Files.createTempDirectory("af-2559-android-server-").toFile()
         listOf("lock", "data", "state", "home", "bin", "work").forEach { File(root, it).mkdirs() }
         File(root, "bin/claude").apply {
@@ -159,10 +158,22 @@ abstract class WiringServerCase {
             )
             setExecutable(true)
         }
+        return launch(root, 0).also { desks += it }
+    }
+
+    protected fun restartDesk() {
+        val desk = desks.first()
+        stop(desk.process)
+        desks[0] = launch(desk.root, URI(desk.baseUrl).port)
+    }
+
+    private fun launch(root: File, port: Int): LiveDesk {
+        val bin = File(requireNotNull(System.getenv("AF_DESK_SERVER_BIN")) { "Missing required env var: AF_DESK_SERVER_BIN" })
+        require(bin.canExecute()) { "Executable af-desk-server not found at $bin" }
         val process = ProcessBuilder(
             bin.absolutePath,
             "--host", "127.0.0.1",
-            "--port", "0",
+            "--port", "$port",
             "--attach-port", "0",
             "--lock-home", File(root, "lock").absolutePath,
             "--data-dir", File(root, "data").absolutePath,
@@ -182,15 +193,19 @@ abstract class WiringServerCase {
         }.start()
         val ready = process.inputStream.bufferedReader().readLine()
             ?: error("af-desk-server exited early: ${File(root, "server.stderr.log").readText()}")
-        return LiveDesk(root, process, json.parseToJsonElement(ready).jsonObject.text("url")).also { desks += it }
+        return LiveDesk(root, process, json.parseToJsonElement(ready).jsonObject.text("url"))
+    }
+
+    private fun stop(process: Process) {
+        process.destroy()
+        if (!process.waitFor(10, TimeUnit.SECONDS)) process.destroyForcibly().waitFor()
     }
 
     @After
     fun stopServer() {
         Security.removeProvider(SoftwareAndroidKeyStore.name)
         desks.forEach { desk ->
-            desk.process.destroy()
-            if (!desk.process.waitFor(10, TimeUnit.SECONDS)) desk.process.destroyForcibly().waitFor()
+            stop(desk.process)
             desk.root.deleteRecursively()
         }
     }
