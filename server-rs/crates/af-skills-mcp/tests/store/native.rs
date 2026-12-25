@@ -586,4 +586,12 @@ fn page_size_is_honoured_by_native_listings_in_store_mode() {
         2
     );
     assert_eq!(reply["result"]["nextCursor"], "2");
+    for bad in ["x", "99"] {
+        let err = wire
+            .dispatch_request(
+                &json!({"jsonrpc":"2.0","id":2,"method":"skills/list","params":{"cursor":bad}}),
+            )
+            .expect("response");
+        assert_eq!(err["error"]["code"], -32602, "{bad}: {err}");
+    }
 }

@@ -2449,6 +2449,287 @@ async fn negative_controls_different_failure_and_incomparable_evidence() {
     let _ = fs::remove_dir_all(&artifacts);
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn real_distinct_server_binary_and_flaky_repeat_consistency_controls() {
+    use af_journey_runner::state_model::{
+        ClientExecutionKind, CounterexampleArtifact, ERR_SERVER_BINARY_MISMATCH, EvidenceAuthority,
+        ExecutionProvenance, FIX_CONFIRMATION_RUNS, GeneratorConfig, GuardControl, JourneyCommand,
+        ModelActor, ModelProvider, ReplayBuildPolicy, ReplayExecutionOptions, ReplayVerdict,
+        RunOutcome, RuntimeBuildContext, other_build_sha, replay_counterexample_with_options,
+        run_sequence_against_real_server, shrink_sequence,
+    };
+    use af_journey_runner::ui_core::Surface;
+
+    let paths = ensure_paths();
+    let dir = c50_unique_dir("real-binary-m1");
+    let pid_log = dir.join("spawned-server.pids");
+    let flaky_counter = dir.join("flaky-run-count.txt");
+    let signing_key = c50_test_signing_key();
+
+    let buggy_bin = compile_wire_fault_server_proxy(
+        &dir,
+        "buggy-readonly-proxy",
+        &paths.server_bin,
+        &pid_log,
+        None,
+    );
+    let flaky_bin = compile_wire_fault_server_proxy(
+        &dir,
+        "flaky-candidate-proxy",
+        &paths.server_bin,
+        &pid_log,
+        Some(&flaky_counter),
+    );
+    let alt_runner_bin = write_distinct_exec_wrapper(&dir, &paths.runner_bin, "alt-runner-bin");
+
+    let mut paths_buggy = paths.clone();
+    paths_buggy.server_bin = buggy_bin;
+    let build_buggy =
+        RuntimeBuildContext::from_runtime(&paths_buggy, None, None).expect("buggy build");
+
+    let mut paths_flaky = paths.clone();
+    paths_flaky.server_bin = flaky_bin;
+    let build_flaky =
+        RuntimeBuildContext::from_runtime(&paths_flaky, None, None).expect("flaky build");
+
+    let build_fixed =
+        RuntimeBuildContext::from_runtime(&paths, None, None).expect("fixed real server build");
+
+    assert_ne!(
+        build_buggy.server.server_bin_sha256,
+        build_fixed.server.server_bin_sha256
+    );
+    assert_ne!(
+        build_buggy.server.server_bin_sha256,
+        build_flaky.server.server_bin_sha256
+    );
+    assert_ne!(
+        build_flaky.server.server_bin_sha256,
+        build_fixed.server.server_bin_sha256
+    );
+
+    let seq = vec![
+        JourneyCommand::UpdateTone {
+            preset: "concise".into(),
+            actor: ModelActor::MobileReadonly,
+        },
+        JourneyCommand::CheckRestartPersistence,
+    ];
+    let RunOutcome::Mismatch(initial) = run_sequence_against_real_server(
+        &seq,
+        Surface::Web,
+        &build_buggy,
+        true,
+        GuardControl::Enforced,
+        &paths_buggy,
+    )
+    .await
+    else {
+        cleanup_logged_pids(&pid_log);
+        panic!("real compiled buggy-readonly-proxy must fail under GuardControl::Enforced");
+    };
+    assert_eq!(initial.code, "READONLY_MUTATION_ALLOWED");
+    let shrunk = shrink_sequence(&seq, *initial, |cand| {
+        let build = build_buggy.clone();
+        let p = paths_buggy.clone();
+        async move {
+            run_sequence_against_real_server(
+                &cand,
+                Surface::Web,
+                &build,
+                true,
+                GuardControl::Enforced,
+                &p,
+            )
+            .await
+        }
+    })
+    .await;
+    assert_eq!(shrunk.minimal.len(), 1);
+
+    let cfg = GeneratorConfig {
+        seed: 0x8551,
+        surface: Surface::Web,
+        provider: ModelProvider::Claude,
+        length: 2,
+        build: build_buggy.clone(),
+        class_b_off: true,
+    };
+    let prov = ExecutionProvenance {
+        authority: EvidenceAuthority::ClassARunner,
+        client_kind: ClientExecutionKind::ServerApiContractOnly,
+        server_version: shrunk.minimal_mismatch.server_version.clone(),
+        server_bin_sha256: build_buggy.server.server_bin_sha256.clone(),
+        runner_bin_sha256: build_buggy.run_metadata.runner_bin_sha256.clone(),
+        key_id: None,
+    };
+    let artifact = CounterexampleArtifact::from_shrink_signed(&cfg, &shrunk, prov, &signing_key)
+        .expect("signed buggy artifact");
+    let saved_path = artifact.save_to_dir(&dir).expect("save buggy artifact");
+
+    let mut paths_buggy_alt_runner = paths_buggy.clone();
+    paths_buggy_alt_runner.runner_bin = alt_runner_bin.clone();
+    let other_commit = other_build_sha(&build_buggy.run_metadata.commit_sha);
+    let build_buggy_meta_only = RuntimeBuildContext::from_runtime(
+        &paths_buggy_alt_runner,
+        Some(&other_commit),
+        Some("build-meta-only-changed"),
+    )
+    .expect("buggy meta-only build");
+    let rep_buggy = replay_counterexample_with_options(
+        &saved_path,
+        &build_buggy_meta_only,
+        &paths_buggy_alt_runner,
+        ReplayExecutionOptions {
+            policy: ReplayBuildPolicy::AllowCrossBuildFixVerification,
+            class_b_off: true,
+            guard: GuardControl::Enforced,
+            signing_key: Some(&signing_key),
+        },
+    )
+    .await
+    .expect("same buggy binary with changed meta/runner");
+    assert!(
+        matches!(
+            rep_buggy,
+            ReplayVerdict::Reproduced {
+                same_server_binary: true,
+                same_run_metadata: false,
+                keyed_hmac_verified: true,
+                ..
+            }
+        ),
+        "same buggy server binary must reproduce with same_server_binary=true: {rep_buggy:?}"
+    );
+
+    let flaky_verdict = replay_counterexample_with_options(
+        &saved_path,
+        &build_flaky,
+        &paths_flaky,
+        ReplayExecutionOptions {
+            policy: ReplayBuildPolicy::AllowCrossBuildFixVerification,
+            class_b_off: true,
+            guard: GuardControl::Enforced,
+            signing_key: Some(&signing_key),
+        },
+    )
+    .await
+    .expect("flaky candidate binary replay");
+    assert!(
+        matches!(
+            flaky_verdict,
+            ReplayVerdict::FlakyPass {
+                same_server_binary: false,
+                keyed_hmac_verified: true,
+                confirmation_runs_passed: 1,
+                ..
+            }
+        ),
+        "flaky candidate binary (pass then fail) must NEVER classify as FixedPass: {flaky_verdict:?}"
+    );
+
+    let same_build_err = replay_counterexample_with_options(
+        &saved_path,
+        &build_fixed,
+        &paths,
+        ReplayExecutionOptions {
+            policy: ReplayBuildPolicy::SameBuildOnly,
+            class_b_off: true,
+            guard: GuardControl::Enforced,
+            signing_key: Some(&signing_key),
+        },
+    )
+    .await
+    .expect_err("SameBuildOnly must reject different real server binary");
+    assert_eq!(same_build_err.code(), ERR_SERVER_BINARY_MISMATCH);
+
+    let fixed_verdict = replay_counterexample_with_options(
+        &saved_path,
+        &build_fixed,
+        &paths,
+        ReplayExecutionOptions {
+            policy: ReplayBuildPolicy::AllowCrossBuildFixVerification,
+            class_b_off: true,
+            guard: GuardControl::Enforced,
+            signing_key: Some(&signing_key),
+        },
+    )
+    .await
+    .expect("fixed real server binary replay");
+    assert!(
+        matches!(
+            fixed_verdict,
+            ReplayVerdict::FixedPass {
+                authority: EvidenceAuthority::ClassARunner,
+                same_server_binary: false,
+                keyed_hmac_verified: true,
+                confirmation_runs_passed,
+                ref current_run_mac,
+                ..
+            } if confirmation_runs_passed == FIX_CONFIRMATION_RUNS && current_run_mac.len() == 64
+        ),
+        "real fixed af-desk-server passing consistent repeats must classify as FixedPass: {fixed_verdict:?}"
+    );
+
+    let mut paths_fixed_alt_runner = paths.clone();
+    paths_fixed_alt_runner.runner_bin = alt_runner_bin;
+    let build_fixed_meta_only = RuntimeBuildContext::from_runtime(
+        &paths_fixed_alt_runner,
+        Some(&other_commit),
+        Some("fixed-meta-only-changed"),
+    )
+    .expect("fixed meta-only build");
+    let fixed_cfg = GeneratorConfig {
+        seed: 0x8552,
+        surface: Surface::Web,
+        provider: ModelProvider::Claude,
+        length: 2,
+        build: build_fixed.clone(),
+        class_b_off: true,
+    };
+    let fixed_prov = ExecutionProvenance {
+        authority: EvidenceAuthority::ClassARunner,
+        client_kind: ClientExecutionKind::ServerApiContractOnly,
+        server_version: shrunk.minimal_mismatch.server_version.clone(),
+        server_bin_sha256: build_fixed.server.server_bin_sha256.clone(),
+        runner_bin_sha256: build_fixed.run_metadata.runner_bin_sha256.clone(),
+        key_id: None,
+    };
+    let same_srv_art =
+        CounterexampleArtifact::from_shrink_signed(&fixed_cfg, &shrunk, fixed_prov, &signing_key)
+            .expect("same-server artifact");
+    let same_srv_path = same_srv_art.save_to_dir(&dir).expect("save same-srv");
+    let meta_only_verdict = replay_counterexample_with_options(
+        &same_srv_path,
+        &build_fixed_meta_only,
+        &paths_fixed_alt_runner,
+        ReplayExecutionOptions {
+            policy: ReplayBuildPolicy::AllowCrossBuildFixVerification,
+            class_b_off: true,
+            guard: GuardControl::Enforced,
+            signing_key: Some(&signing_key),
+        },
+    )
+    .await
+    .expect("same server binary with changed commit/build-id/runner");
+    assert!(
+        matches!(
+            meta_only_verdict,
+            ReplayVerdict::FlakyPass {
+                same_server_binary: true,
+                same_run_metadata: false,
+                keyed_hmac_verified: true,
+                ..
+            }
+        ),
+        "identical server binary passing after commit/build-id/runner change must be FlakyPass, never FixedPass: {meta_only_verdict:?}"
+    );
+
+    cleanup_logged_pids(&pid_log);
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[tokio::test]
 async fn commit_drop_receipt_conflict_409_and_non_idempotent_bot_single_row() {
     use af_journey_runner::fake_cli::FakeProviderSpec;

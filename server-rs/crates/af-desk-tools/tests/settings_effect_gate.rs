@@ -7,11 +7,48 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use af_desk_tools::settings_effect_gate::{
-    DEFAULT_SETTINGS_SOURCE_PATH, PENDING_PATH, REGISTRY_PATH, check_repo,
-    extract_persisted_settings_keys, run_cli,
+    DEFAULT_SETTINGS_SOURCE_PATH, GateOptions, PENDING_PATH, REGISTRY_PATH, check_repo,
+    check_repo_with_options, extract_persisted_settings_keys, run_cli,
 };
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn workspace_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../..")
+        .canonicalize()
+        .expect("workspace root")
+}
+
+fn locate_vitest_bin() -> PathBuf {
+    let root = workspace_root();
+    let local = root.join("app/node_modules/.bin/vitest");
+    if local.is_file() {
+        return local;
+    }
+    if let Ok(out) = Command::new("git")
+        .arg("-C")
+        .arg(&root)
+        .args(["rev-parse", "--git-common-dir"])
+        .output()
+        && out.status.success()
+    {
+        let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let common_dir = PathBuf::from(&raw);
+        let abs_common = if common_dir.is_absolute() {
+            common_dir
+        } else {
+            root.join(common_dir)
+        };
+        if let Some(main_root) = abs_common.parent() {
+            let candidate = main_root.join("app/node_modules/.bin/vitest");
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
+    panic!("vitest binary not found under workspace or git common dir");
+}
 
 struct TempDir {
     path: PathBuf,
@@ -455,6 +492,147 @@ fn batch_names_ignored_and_absent_tests_and_fails_every_test_on_compile_error() 
         "{:?}",
         broken.errors
     );
+}
+
+fn write_vitest_fixture_repo(root: &Path) {
+    let settings_file = root.join(DEFAULT_SETTINGS_SOURCE_PATH);
+    fs::create_dir_all(settings_file.parent().expect("parent")).expect("mkdir");
+    fs::write(
+        &settings_file,
+        r#"
+pub fn default_settings_json() -> &'static str {
+    json!({
+        "alpha": true,
+        "beta": false
+    })
+}
+"#,
+    )
+    .expect("write settings.rs");
+
+    let prod_file = root.join("app/src/consumer.ts");
+    fs::create_dir_all(prod_file.parent().expect("parent")).expect("mkdir");
+    fs::write(
+        &prod_file,
+        "export function applyAlpha(v: boolean): boolean { return v; }\nexport function applyBeta(v: boolean): boolean { return !v; }\n",
+    )
+    .expect("write consumer.ts");
+
+    let cfg_file = root.join("app/vitest.config.mjs");
+    fs::write(
+        &cfg_file,
+        "export default { test: { passWithNoTests: true } };\n",
+    )
+    .expect("write vitest config");
+
+    let test_file = root.join("app/tests/sample.test.mjs");
+    fs::create_dir_all(test_file.parent().expect("parent")).expect("mkdir");
+    fs::write(
+        &test_file,
+        "import { describe, expect, test } from 'vitest';\ntest('applies alpha', () => { expect(true).toBe(true); });\ndescribe('suite', () => {\n  test('nested beta', () => { expect(1).toBe(1); });\n});\n",
+    )
+    .expect("write sample.test.mjs");
+
+    let registry_file = root.join(REGISTRY_PATH);
+    fs::create_dir_all(registry_file.parent().expect("parent")).expect("mkdir");
+    fs::write(
+        &registry_file,
+        r#"{
+  "schemaSource": "server-rs/crates/af-desk-db/src/settings.rs",
+  "schemaFunction": "default_settings_json",
+  "entries": [
+    {
+      "key": "alpha",
+      "status": "verified",
+      "consumerPath": "app/src/consumer.ts",
+      "consumerSymbol": "applyAlpha",
+      "behaviorRunner": "vitest",
+      "behaviorTestPath": "app/tests/sample.test.mjs",
+      "behaviorTestId": "applies alpha"
+    },
+    {
+      "key": "beta",
+      "status": "verified",
+      "consumerPath": "app/src/consumer.ts",
+      "consumerSymbol": "applyBeta",
+      "behaviorRunner": "vitest",
+      "behaviorTestPath": "app/tests/sample.test.mjs",
+      "behaviorTestId": "suite nested beta"
+    }
+  ]
+}
+"#,
+    )
+    .expect("write registry");
+
+    fs::write(root.join(PENDING_PATH), "").expect("write pending");
+}
+
+#[test]
+fn vitest_runner_proof_rejects_skip_todo_ctx_skip_literal_and_mismatch() {
+    let vitest_bin = locate_vitest_bin();
+    let tmp = TempDir::new("vitest-runner");
+    write_vitest_fixture_repo(&tmp.path);
+
+    let opts = GateOptions {
+        base_ref: None,
+        vitest_bin: Some(vitest_bin.clone()),
+    };
+    let pass_report = check_repo_with_options(&tmp.path, &opts);
+    assert!(pass_report.ok, "errors: {:?}", pass_report.errors);
+    assert_eq!(pass_report.executed_js_tests, 2);
+
+    let mut cli_out = Vec::new();
+    let mut cli_err = Vec::new();
+    let cli_code = run_cli(
+        &[
+            "--repo-root".to_string(),
+            tmp.path.display().to_string(),
+            "--vitest-bin".to_string(),
+            vitest_bin.display().to_string(),
+            "--json".to_string(),
+        ],
+        &mut cli_out,
+        &mut cli_err,
+    );
+    assert_eq!(cli_code, 0, "stderr: {}", String::from_utf8_lossy(&cli_err));
+
+    let test_file = tmp.path.join("app/tests/sample.test.mjs");
+
+    fs::write(
+        &test_file,
+        "import { describe, expect, test } from 'vitest';\ntest.skip('applies alpha', () => { expect(true).toBe(true); });\ndescribe('suite', () => {\n  test('nested beta', () => { expect(1).toBe(1); });\n});\n",
+    )
+    .expect("write test.skip");
+    assert!(!check_repo_with_options(&tmp.path, &opts).ok);
+
+    fs::write(
+        &test_file,
+        "import { describe, expect, test } from 'vitest';\ntest.todo('applies alpha');\ndescribe('suite', () => {\n  test('nested beta', () => { expect(1).toBe(1); });\n});\n",
+    )
+    .expect("write test.todo");
+    assert!(!check_repo_with_options(&tmp.path, &opts).ok);
+
+    fs::write(
+        &test_file,
+        "import { describe, expect, test } from 'vitest';\ntest('applies alpha', (ctx) => { ctx.skip(); });\ndescribe('suite', () => {\n  test('nested beta', () => { expect(1).toBe(1); });\n});\n",
+    )
+    .expect("write ctx.skip");
+    assert!(!check_repo_with_options(&tmp.path, &opts).ok);
+
+    fs::write(
+        &test_file,
+        "export const decoyA = 'applies alpha';\nexport const decoyB = 'suite nested beta';\n",
+    )
+    .expect("write string literal only");
+    assert!(!check_repo_with_options(&tmp.path, &opts).ok);
+
+    fs::write(
+        &test_file,
+        "import { test, expect } from 'vitest';\ntest('other name', () => { expect(true).toBe(true); });\n",
+    )
+    .expect("write mismatched id");
+    assert!(!check_repo_with_options(&tmp.path, &opts).ok);
 }
 
 #[test]
