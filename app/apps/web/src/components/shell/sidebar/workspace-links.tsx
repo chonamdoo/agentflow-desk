@@ -1,12 +1,11 @@
 import {
   Calendar,
-  CheckCircle2,
-  Home,
   Layers,
   Link2,
   type LucideIcon,
   MessagesSquare,
   Search,
+  ShieldCheck,
   Sparkles,
 } from "lucide-react";
 import type { ReactNode } from "react";
@@ -101,13 +100,8 @@ export function WorkspaceLinks({
   const work = lang === "ko" ? "작업 흐름" : "Workflows";
   const entries = [
     {
-      to: "/",
-      icon: <WorkspaceIcon icon={Home} data-testid="sidebar-home" />,
-      label: t("nav.home"),
-    },
-    {
       to: "/inbox",
-      icon: <WorkspaceIcon icon={CheckCircle2} data-testid="sidebar-inbox" />,
+      icon: <WorkspaceIcon icon={ShieldCheck} data-testid="sidebar-inbox" />,
       label: t("nav.inbox"),
     },
     {

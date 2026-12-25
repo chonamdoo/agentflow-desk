@@ -18,7 +18,7 @@ export function SnippetText({
     parts.push(
       <mark
         key={start}
-        className="rounded-[3px] bg-[color-mix(in_oklch,var(--ember,var(--primary))_24%,transparent)] px-0.5 font-medium text-foreground"
+        className="rounded-[var(--r-xs)] bg-[color-mix(in_oklch,var(--ember,var(--primary))_24%,transparent)] px-0.5 font-medium text-foreground"
       >
         {text.slice(start, end)}
       </mark>,

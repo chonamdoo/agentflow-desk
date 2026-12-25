@@ -24,7 +24,7 @@ import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.CapabilityDecision
 import com.agentflow.mobile.core.model.CliInstallState
-import com.agentflow.mobile.core.model.CliProviderId
+import com.agentflow.mobile.core.model.ProviderId
 import com.agentflow.mobile.core.model.CliUpdateOutcome
 import com.agentflow.mobile.core.model.CliUpdatePhase
 import com.agentflow.mobile.core.model.HostProfile
@@ -44,7 +44,7 @@ fun UpdateStatusSection(
     fallbackServerVersion: String?,
     updatesState: UpdatesUiState,
     onRefreshUpdates: () -> Unit,
-    onRequestProviderCliUpdate: (CliProviderId) -> Unit = {},
+    onRequestProviderCliUpdate: (ProviderId) -> Unit = {},
     onOpenCliUpdatesSettings: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
@@ -632,19 +632,27 @@ fun ProviderCliUpdatesReadOnlySection(
             val tools = if (overview.providerCliTools.isNotEmpty()) {
                 overview.providerCliTools
             } else {
-                CliProviderId.entries.map { provider ->
+                overview.providers.entries.map { entry ->
                     val (access, msg) = UpdateAccessPolicy.resolveProviderCliRemoteAccess(
                         scope = effectiveScope,
                         capability = overview.providersCliUpdateCapability,
                         probeAccess = if (readOnly) RemoteUpdateAccess.READ_ONLY_BLOCKED else RemoteUpdateAccess.CAPABILITY_UNKNOWN,
                     )
                     ProviderCliToolStatus(
-                        provider = provider,
+                        provider = entry.id,
+                        providerName = entry.displayName,
                         installState = CliInstallState.UNKNOWN,
                         remoteUpdateAccess = access,
                         remoteBlockMessage = msg,
                     )
                 }
+            }
+            if (tools.isEmpty()) {
+                Text(
+                    text = "연결된 컴퓨터에서 프로바이더 목록을 받지 못했습니다. 연결을 확인하세요.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = tokens.fg3,
+                )
             }
             tools.forEach { tool ->
                 ProviderCliUpdateCard(
