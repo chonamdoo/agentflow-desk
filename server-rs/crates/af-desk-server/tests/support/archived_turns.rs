@@ -163,6 +163,20 @@ fn event_count(db: &DeskDb, sid: &str, event_type: &str) -> i64 {
 
 async fn assert_sending_is_refused(srv: &RunningServer, sid: &str, code: &str, label: &str) {
     let before = turn_statuses(&snapshot(srv, sid).await).len();
+    let (q_status, before_queue) = http_req(
+        srv.port(),
+        Method::GET,
+        &format!("/api/sessions/{sid}/queue"),
+        None,
+    )
+    .await;
+    assert_eq!(q_status, StatusCode::OK, "{label}: {before_queue}");
+    let queued_ids: Vec<String> = before_queue["messages"]
+        .as_array()
+        .expect("queued messages")
+        .iter()
+        .filter_map(|message| message["id"].as_str().map(str::to_string))
+        .collect();
     for action in ["messages", "steer", "queue", "compact"] {
         let (status, refused) = post(
             srv,
@@ -173,9 +187,43 @@ async fn assert_sending_is_refused(srv: &RunningServer, sid: &str, code: &str, l
         assert_eq!(status, StatusCode::CONFLICT, "{label} {action}: {refused}");
         assert_eq!(refused["error"]["code"], code, "{label} {action}");
     }
+    let (status, refused) = post(
+        srv,
+        &format!("/api/sessions/{sid}/side-chat"),
+        json!({ "question": "too late" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{label} side-chat: {refused}");
+    assert_eq!(
+        refused["error"]["code"], "session_archived",
+        "{label} side-chat"
+    );
+    for mid in &queued_ids {
+        let (status, refused) = post(
+            srv,
+            &format!("/api/sessions/{sid}/queue/{mid}/send-now"),
+            json!({}),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::CONFLICT,
+            "{label} send-now {mid}: {refused}"
+        );
+        assert_eq!(refused["error"]["code"], code, "{label} send-now {mid}");
+    }
     let after = snapshot(srv, sid).await;
     assert!(after["session"]["archivedAt"].is_string(), "{label}");
     assert_eq!(turn_statuses(&after).len(), before, "{label}");
+    let (q_status, after_queue) = http_req(
+        srv.port(),
+        Method::GET,
+        &format!("/api/sessions/{sid}/queue"),
+        None,
+    )
+    .await;
+    assert_eq!(q_status, StatusCode::OK, "{label}: {after_queue}");
+    assert_eq!(after_queue["messages"], before_queue["messages"], "{label}");
 }
 
 async fn create_project(srv: &RunningServer, root: &Path, id: &str) -> String {
@@ -280,6 +328,11 @@ async fn archiving_while_answering_ends_the_turn_for_every_provider() {
         assert_eq!(event_count(&db, &sid, "agent.turn.cancelled"), 1, "{id}");
         wait_exited(&pids, id).await;
         assert_eq!(srv.active_turn_count(), 0, "{id}");
+        assert_eq!(
+            db.list_queued_messages(&sid).expect("queue").len(),
+            1,
+            "{id}"
+        );
         assert_sending_is_refused(&srv, &sid, "session_archived", id).await;
 
         install_ok_cli(&srv, &root, id);
