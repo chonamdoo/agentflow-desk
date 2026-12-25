@@ -221,7 +221,7 @@ impl HttpPool {
             .expect("collect body")
             .to_bytes()
             .to_vec();
-        if !close {
+        if !close && body.is_none() {
             self.idle.lock().await.push(sender);
         }
         (status, collected)
