@@ -48,6 +48,7 @@ import {
   type SpotCheckEntry,
   spotCheckShare,
   Timestamp,
+  toServerLimitNames,
   VisionResponse,
   WorkType,
 } from "@codeden/contracts";
@@ -455,7 +456,13 @@ function adaptAttachedFactoryProjectState(v: unknown): FactoryStatus | null {
       ? innerLoop.killSwitch
       : stopReason === "project_kill_switch" || (loopState === "stopped" && stopReason === null);
 
-  const tuning = FactoryTuning.parse(innerLoop?.tuning ?? {});
+  const rawTuning = isRecord(innerLoop?.tuning) ? innerLoop.tuning : {};
+  const tuning = FactoryTuning.parse({
+    ...rawTuning,
+    ...(limits.mainCiWatchSeconds !== undefined && limits.mainCiWatchSeconds > 0
+      ? { watchTimeoutMin: Math.max(1, Math.round(limits.mainCiWatchSeconds / 60)) }
+      : {}),
+  });
   const spotChecks = adaptRustSpotChecks(v.spotCheckSummary, spotCheckShare(mode, tuning));
 
   return FactoryStatus.parse({
@@ -598,19 +605,16 @@ export function httpFactoryApi(http: Fetcher): FactoryApi {
     scorecard: (id, days) =>
       get(`${p(id)}/factory/scorecard?days=${days}`, (v) => FactoryScorecard.parse(v)),
     setMode: async (id, req) => {
-      const { limits } = req;
-      const payload = limits
-        ? {
-            ...req,
-            limits: {
-              ...limits,
-              dailyBudgetUsd: limits.dailyBudget?.usd,
-              itemBudgetUsd: limits.itemBudget?.usd,
-              maxConcurrentBuilds: limits.maxConcurrentSessions,
-              consecutiveFailureLimit: limits.pauseAfterConsecutiveFailures,
-            },
-          }
-        : req;
+      const { limits, tuning, ...rest } = req;
+      const watchTimeoutMin =
+        typeof tuning?.watchTimeoutMin === "number" ? tuning.watchTimeoutMin : undefined;
+      const payload: Record<string, unknown> = {
+        ...rest,
+        ...(limits ? { limits: toServerLimitNames(limits, watchTimeoutMin) } : {}),
+        ...(tuning && "spotCheckPercent" in tuning && tuning.spotCheckPercent !== undefined
+          ? { tuning: { spotCheckPercent: tuning.spotCheckPercent } }
+          : {}),
+      };
       const saved = parseSavedMode(await call<unknown>("PUT", `${p(id)}/autonomy`, payload));
       if (saved.projectId !== id || saved.mode !== req.mode) {
         throw new Error("The server confirmed a different project or mode");

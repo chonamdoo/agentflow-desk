@@ -3,6 +3,7 @@ import { useId } from "react";
 import { Field } from "@/components/automations/form-bits";
 import { NumberField } from "@/components/common/number-field";
 import { Switch } from "@/components/ui/switch";
+import { SERVER_UNSUPPORTED_SETTING_REASON } from "@/lib/factory";
 
 type Budget = FactoryLimits["dailyBudget"];
 
@@ -49,6 +50,7 @@ function BudgetPair({
       <Field label={`${label} (tokens)`} htmlFor={`${id}-tok`} help={tokensHelp}>
         <NumberField
           id={`${id}-tok`}
+          disabled
           optional
           min={0}
           value={budget.tokens}
@@ -56,6 +58,7 @@ function BudgetPair({
           onChange={(tokens) => onChange(setBudget(budget, { tokens: tokens || undefined }))}
           className="text-[13px]"
         />
+        <p className="text-3xs text-muted-foreground">{SERVER_UNSUPPORTED_SETTING_REASON}</p>
       </Field>
     </div>
   );
@@ -86,6 +89,7 @@ export function BudgetFields({
       <div className="flex items-start gap-2.5 text-xs">
         <Switch
           checked={limits.budgetScope === "project"}
+          disabled
           aria-label="Count all project spend against the budget"
           onCheckedChange={(all) =>
             onChange({ ...limits, budgetScope: all ? "project" : "factory" })
@@ -96,6 +100,9 @@ export function BudgetFields({
           Count all spend in this project
           <span className="block text-3xs text-muted-foreground">
             Off: only the factory's own sessions (builders, reviewers, the scout, reverts) count.
+          </span>
+          <span className="block text-3xs text-muted-foreground">
+            {SERVER_UNSUPPORTED_SETTING_REASON}
           </span>
         </span>
       </div>

@@ -11,6 +11,7 @@ import { NumberField } from "@/components/common/number-field";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
+import { AUTO_MERGE_UNAVAILABLE_REASON, SERVER_UNSUPPORTED_SETTING_REASON } from "@/lib/factory";
 import { type AgentsDraft, AgentsTuning } from "./agents-tuning";
 import { BudgetFields } from "./budget-fields";
 import { WIP_HELP } from "./meta";
@@ -123,6 +124,7 @@ export function LimitsEditor({
       <div className="flex items-start gap-2.5 text-xs">
         <Switch
           checked={limits.autoMerge}
+          disabled
           aria-label="Merge automatically"
           onCheckedChange={(autoMerge) => onChange({ ...limits, autoMerge })}
           className="mt-0.5"
@@ -132,6 +134,9 @@ export function LimitsEditor({
           <span className="block text-3xs text-muted-foreground">
             Off (recommended to start): every pull request waits for you to review and merge it.
             Work let in from an untrusted author always waits for you.
+          </span>
+          <span className="block text-3xs text-muted-foreground">
+            {AUTO_MERGE_UNAVAILABLE_REASON}
           </span>
         </span>
       </div>
@@ -144,6 +149,7 @@ export function LimitsEditor({
         >
           <select
             id={`${id}-policy`}
+            disabled
             className={SELECT}
             value={limits.mergePolicy}
             onChange={(e) => onChange({ ...limits, mergePolicy: e.target.value as MergePolicy })}
@@ -151,6 +157,7 @@ export function LimitsEditor({
             <option value="fast">Fast: merge on its own CI unless GitHub reports a conflict</option>
             <option value="strict">Strict: always re-test against the default branch</option>
           </select>
+          <p className="text-3xs text-muted-foreground">{SERVER_UNSUPPORTED_SETTING_REASON}</p>
         </Field>
       )}
       {tuning && onTuningChange && (
@@ -215,11 +222,13 @@ export function LimitsEditor({
         >
           <NumberField
             id={`${id}-merges`}
+            disabled
             min={0}
             value={limits.maxMergesPerDay}
             onChange={(maxMergesPerDay) => onChange({ ...limits, maxMergesPerDay })}
             className="text-[13px]"
           />
+          <p className="text-3xs text-muted-foreground">{SERVER_UNSUPPORTED_SETTING_REASON}</p>
         </Field>
         <Field
           label="Pause after failures"
@@ -278,6 +287,7 @@ export function LimitsEditor({
       <div className="flex items-start gap-2.5 text-xs">
         <Switch
           checked={limits.allowDeploys}
+          disabled
           aria-label="Allow deploys"
           onCheckedChange={(allowDeploys) => onChange({ ...limits, allowDeploys })}
           className="mt-0.5"
@@ -287,10 +297,16 @@ export function LimitsEditor({
           <span className="block text-3xs text-muted-foreground">
             Off: workflows, Dockerfiles and hosting configs count as protected.
           </span>
+          <span className="block text-3xs text-muted-foreground">
+            {SERVER_UNSUPPORTED_SETTING_REASON}
+          </span>
         </span>
       </div>
       {dark && tuning && onTuningChange && (
-        <ScoutTuning tuning={tuning} onChange={onTuningChange} />
+        <fieldset disabled className="m-0 min-w-0 space-y-2 border-0 p-0">
+          <ScoutTuning tuning={tuning} onChange={onTuningChange} />
+          <p className="text-3xs text-muted-foreground">{SERVER_UNSUPPORTED_SETTING_REASON}</p>
+        </fieldset>
       )}
       <div className="space-y-3 border-t border-border pt-4" data-testid="merge-check-tuning">
         <div>
@@ -351,12 +367,14 @@ export function LimitsEditor({
             >
               <NumberField
                 id={`${id}-fixes`}
+                disabled
                 min={0}
                 max={MAX_FACTORY_FIX_ATTEMPTS}
                 value={tuning.maxFixAttempts}
                 onChange={(maxFixAttempts) => onTuningChange({ ...tuning, maxFixAttempts })}
                 className="text-[13px]"
               />
+              <p className="text-3xs text-muted-foreground">{SERVER_UNSUPPORTED_SETTING_REASON}</p>
             </Field>
             <Field
               label="Watch main CI (minutes)"
@@ -366,8 +384,15 @@ export function LimitsEditor({
               <NumberField
                 id={`${id}-watch`}
                 min={1}
-                value={tuning.watchTimeoutMin}
-                onChange={(watchTimeoutMin) => onTuningChange({ ...tuning, watchTimeoutMin })}
+                value={
+                  limits.mainCiWatchSeconds !== undefined && limits.mainCiWatchSeconds > 0
+                    ? Math.max(1, Math.round(limits.mainCiWatchSeconds / 60))
+                    : tuning.watchTimeoutMin
+                }
+                onChange={(watchTimeoutMin) => {
+                  onChange({ ...limits, mainCiWatchSeconds: watchTimeoutMin * 60 });
+                  onTuningChange({ ...tuning, watchTimeoutMin });
+                }}
                 className="text-[13px]"
               />
             </Field>
@@ -375,6 +400,7 @@ export function LimitsEditor({
           <div className="flex items-start gap-2.5 text-xs">
             <Switch
               checked={tuning.requireCi}
+              disabled
               aria-label="Require CI"
               onCheckedChange={(requireCi) => onTuningChange({ ...tuning, requireCi })}
             />
@@ -383,11 +409,15 @@ export function LimitsEditor({
               <span className="block text-3xs text-muted-foreground">
                 Off: a repository without CI can still merge automatically.
               </span>
+              <span className="block text-3xs text-muted-foreground">
+                {SERVER_UNSUPPORTED_SETTING_REASON}
+              </span>
             </span>
           </div>
           <div className="flex items-start gap-2.5 text-xs">
             <Switch
               checked={tuning.learnFromReviews}
+              disabled
               aria-label="Learn from reviews"
               onCheckedChange={(learnFromReviews) =>
                 onTuningChange({ ...tuning, learnFromReviews })
@@ -399,6 +429,9 @@ export function LimitsEditor({
                 Reviewers record general lessons, and new builders and reviewers get them in their
                 briefs. Off: none are asked for, kept or briefed.
               </span>
+              <span className="block text-3xs text-muted-foreground">
+                {SERVER_UNSUPPORTED_SETTING_REASON}
+              </span>
             </span>
           </div>
           <Field
@@ -408,6 +441,7 @@ export function LimitsEditor({
           >
             <Input
               id={`${id}-audit`}
+              disabled
               value={tuning.auditCommand ?? ""}
               placeholder="pnpm audit --prod"
               onChange={(e) =>
@@ -415,11 +449,15 @@ export function LimitsEditor({
               }
               className="font-mono text-[12.5px]"
             />
+            <p className="text-3xs text-muted-foreground">{SERVER_UNSUPPORTED_SETTING_REASON}</p>
           </Field>
         </div>
       )}
       {tuning && onTuningChange && (
-        <AgentsTuning value={tuning} onChange={(a) => onTuningChange({ ...tuning, ...a })} />
+        <fieldset disabled className="m-0 min-w-0 space-y-2 border-0 p-0">
+          <AgentsTuning value={tuning} onChange={(a) => onTuningChange({ ...tuning, ...a })} />
+          <p className="text-3xs text-muted-foreground">{SERVER_UNSUPPORTED_SETTING_REASON}</p>
+        </fieldset>
       )}
     </div>
   );

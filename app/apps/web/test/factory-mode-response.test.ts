@@ -35,11 +35,13 @@ describe("project mode acknowledgement", () => {
     expect(JSON.parse(send.mock.calls[0]?.[1].body)).toEqual({
       mode: "manual",
       limits: {
-        ...limits,
         dailyBudgetUsd: 10,
         itemBudgetUsd: 2,
         maxConcurrentBuilds: 1,
         consecutiveFailureLimit: 4,
+        protectedPaths: ["private/**"],
+        autoMerge: false,
+        specApproval: true,
       },
     });
   });
