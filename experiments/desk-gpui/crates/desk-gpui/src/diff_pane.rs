@@ -250,6 +250,10 @@ pub struct DiffPane {
     inspector_visible: bool,
     browser_project: Option<String>,
     pub layout_probe: Option<crate::bots_pane::LayoutProbe>,
+    #[cfg(feature = "test-support")]
+    last_applied_diff_scope: Option<desk_protocol::DiffScope>,
+    #[cfg(feature = "test-support")]
+    diff_apply_count: u64,
 }
 
 fn build_git_mutated_callback(
@@ -365,6 +369,10 @@ impl DiffPane {
             inspector_visible: false,
             browser_project: None,
             layout_probe: None,
+            #[cfg(feature = "test-support")]
+            last_applied_diff_scope: None,
+            #[cfg(feature = "test-support")]
+            diff_apply_count: 0,
         };
         let self_entity = cx.entity();
         cx.observe(&self_entity, |this, _, cx| {
@@ -392,6 +400,10 @@ impl DiffPane {
             self.selected_file_index = 0;
             self.selected_turn_id = None;
             sync_scope_slot(&self.current_scope_slot, self.scope, None);
+            #[cfg(feature = "test-support")]
+            {
+                self.last_applied_diff_scope = None;
+            }
             self.file_picker_open = false;
             self.changes_filter_composer = ComposerBuffer::new();
             self.file_list = None;
@@ -467,6 +479,10 @@ impl DiffPane {
         self.selected_file_index = 0;
         self.selected_turn_id = None;
         sync_scope_slot(&self.current_scope_slot, self.scope, None);
+        #[cfg(feature = "test-support")]
+        {
+            self.last_applied_diff_scope = None;
+        }
         self.file_picker_open = false;
         self.changes_filter_composer = ComposerBuffer::new();
         self.loading = false;
@@ -566,6 +582,11 @@ impl DiffPane {
     }
 
     pub fn apply_result(&mut self, sid: String, result: DiffResult) {
+        #[cfg(feature = "test-support")]
+        {
+            self.last_applied_diff_scope = Some(result.scope.clone());
+            self.diff_apply_count = self.diff_apply_count.wrapping_add(1);
+        }
         let file_count = result.files.len();
         let rows = flatten_diff(&result);
         let mut first_row_by_file = vec![0usize; file_count];
@@ -609,6 +630,16 @@ impl DiffPane {
         self.loading = false;
         self.error_message = None;
         self.reconcile_follow_changes();
+    }
+
+    #[cfg(feature = "test-support")]
+    pub(crate) fn last_applied_diff_scope(&self) -> Option<&desk_protocol::DiffScope> {
+        self.last_applied_diff_scope.as_ref()
+    }
+
+    #[cfg(feature = "test-support")]
+    pub(crate) fn diff_apply_count(&self) -> u64 {
+        self.diff_apply_count
     }
 
     pub fn changed_files(&self) -> Vec<ChangedFileSummary> {

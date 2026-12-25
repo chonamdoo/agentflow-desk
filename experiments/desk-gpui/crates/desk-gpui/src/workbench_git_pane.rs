@@ -3113,6 +3113,18 @@ impl WorkbenchGitPane {
         self.send_terminal_command_line(cx);
     }
 
+    pub(crate) fn commit_message_text(&self) -> &str {
+        self.commit_composer.text()
+    }
+
+    pub(crate) fn is_busy(&self) -> bool {
+        self.busy
+    }
+
+    pub(crate) fn status_message(&self) -> Option<&str> {
+        self.status_message.as_deref()
+    }
+
     pub(crate) fn assert_terminal_reset(&self) {
         assert!(!self.pty_connected, "old terminal still connected");
         assert!(self.pty_client.is_none());
