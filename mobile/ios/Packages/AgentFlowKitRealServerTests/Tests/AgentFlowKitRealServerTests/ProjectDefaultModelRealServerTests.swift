@@ -67,7 +67,6 @@ final class ProjectDefaultModelRealServerTests: XCTestCase {
         var caught: Error?
         do {
             _ = try await Self.send(server, "POST", "/api/setup/complete", [:], token: server.token)
-            _ = try await Self.send(server, "POST", "/api/providers/claude/refresh-models", [:], token: server.token)
             let (created, createdBody) = try await Self.send(
                 server, "POST", "/api/projects", ["source": ["type": "local", "path": projectDir.path]], token: server.token
             )
@@ -93,8 +92,15 @@ final class ProjectDefaultModelRealServerTests: XCTestCase {
             }
             let repo = LiveAgentFlowRepository(apiClient: AgentFlowAPIClient(), profileStore: profileStore, signer: RealServerStubSigner())
 
+            let (refreshRefused, _) = try await Self.send(
+                server, "POST", "/api/providers/claude/refresh-models", [:], token: tokens[1]
+            )
+            XCTAssertEqual(refreshRefused, 403)
             _ = try await profileStore.selectProfile(id: phones[0].id)
             let client = repo.workspace(for: phones[0])
+            let refreshed = try await client.refreshModels("claude")
+            XCTAssertEqual(refreshed.status, "live", "\(refreshed)")
+            XCTAssertTrue(refreshed.models.contains { $0.resolvedId == "claude-opus-4-6" || $0.id == "claude-opus-4-6" })
             let catalog = try await client.projectModelCatalog(conversation: nil)
             let chosen = try XCTUnwrap(catalog.choices.first { $0.model == "claude-opus-4-6" }, "catalog: \(catalog)")
             XCTAssertFalse(catalog.gaps.isEmpty)
@@ -124,6 +130,12 @@ final class ProjectDefaultModelRealServerTests: XCTestCase {
             XCTAssertEqual(refused, 403)
             _ = try await profileStore.selectProfile(id: phones[1].id)
             let readonly = repo.workspace(for: phones[1])
+            do {
+                _ = try await readonly.refreshModels("claude")
+                XCTFail("읽기 전용 연결에서 모델 새로 받기가 통과하면 안 됩니다.")
+            } catch DomainError.serverRefused(let code, _) {
+                XCTAssertEqual(code, "mobile_readonly")
+            }
             let readonlyCatalog = try await readonly.projectModelCatalog(conversation: nil)
             XCTAssertEqual(readonlyCatalog.choices, catalog.choices)
             let untouched = try await repo.fetchProjectsWithCapabilities().projects

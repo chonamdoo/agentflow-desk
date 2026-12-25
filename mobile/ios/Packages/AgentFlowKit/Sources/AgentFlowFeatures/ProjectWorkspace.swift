@@ -435,6 +435,7 @@ private struct EnvironmentEditor: View {
     let connection: ConnectionStore
     @State private var form = ProjectDefaultModelForm()
     @State private var action = WorkspaceAction()
+    @State private var refreshTask: Task<Void, Never>?
 
     private var source: ProjectDefaultModelSource {
         ProjectDefaultModelSource(
@@ -451,7 +452,17 @@ private struct EnvironmentEditor: View {
                     Toggle("작업 공간 기본값 사용", isOn: $form.reset)
                     if !form.reset {
                         if form.loading { ProgressView() }
-                        else { ProjectDefaultModelRows(catalog: form.catalog, choice: $form.choice, effort: $form.effort) }
+                        else {
+                            ProjectDefaultModelRows(
+                                catalog: form.catalog,
+                                choice: $form.choice,
+                                effort: $form.effort,
+                                refreshTitle: form.refreshButtonTitle,
+                                refreshing: form.refreshing,
+                                refreshNotices: form.refreshNotices,
+                                onRefresh: connection.state.canEditWorkspace && !form.refreshTargets.isEmpty ? refreshModels : nil
+                            )
+                        }
                     }
                 }
                 if let failure = action.failure { RefusalNoticeBanner(title: "환경 설정을 확인하세요", detail: failure) }
@@ -470,8 +481,14 @@ private struct EnvironmentEditor: View {
                 }
             }
             .interactiveDismissDisabled(action.busy)
+            .onDisappear {
+                refreshTask?.cancel()
+                refreshTask = nil
+            }
             .task(id: source) {
                 let reading = source
+                refreshTask?.cancel()
+                refreshTask = nil
                 form.begin(reading)
                 action.failure = nil
                 guard let client = connection.state.workspace else { return form.finish(nil, for: reading) }
@@ -485,6 +502,28 @@ private struct EnvironmentEditor: View {
                     action.failure = (error as? DomainError)?.userFacingMessageKo ?? "모델을 불러올 수 없습니다."
                 }
             }
+        }
+    }
+
+    private func refreshModels() {
+        let reading = source
+        guard connection.state.canEditWorkspace,
+              let client = connection.state.workspace,
+              let targets = form.beginRefresh(for: reading) else { return }
+        refreshTask?.cancel()
+        refreshTask = Task {
+            let outcome = await ProjectDefaultModelRefresher.refresh(
+                targets: targets,
+                client: client,
+                conversation: reading.conversation
+            )
+            guard reading.request.accepts(connection) else { return }
+            if outcome.unauthorized {
+                connection.send(.sessionUnauthorized)
+                form.cancelRefresh(for: reading)
+                return
+            }
+            form.finishRefresh(results: outcome.results, reloaded: outcome.reloaded, for: reading)
         }
     }
 }
