@@ -5127,13 +5127,6 @@ async fn workflow_tampered_skill_fails_deterministically_after_claim() {
         )
         .expect("wf");
     let wf_id = wf["workflowId"].as_str().expect("wf id").to_string();
-    let started = db
-        .start_bot_workflow_run_with_delegate_af(&bot_id, &wf_id, &json!({ "dryRun": false }))
-        .expect("start");
-    let run_id = started["workflowRun"]["workflowRunId"]
-        .as_str()
-        .expect("run")
-        .to_string();
     let skill_md = h
         .data_dir
         .join("bots")
@@ -5142,6 +5135,13 @@ async fn workflow_tampered_skill_fails_deterministically_after_claim() {
         .join("skill-tamp")
         .join("SKILL.md");
     fs::write(&skill_md, "TAMPERED").expect("tamper");
+    let started = db
+        .start_bot_workflow_run_with_delegate_af(&bot_id, &wf_id, &json!({ "dryRun": false }))
+        .expect("start");
+    let run_id = started["workflowRun"]["workflowRunId"]
+        .as_str()
+        .expect("run")
+        .to_string();
     let exec = af_desk_server::workflow_runtime::WorkflowExecutor::new(
         std::sync::Arc::clone(&db),
         std::sync::Arc::clone(&rt),
@@ -5159,8 +5159,17 @@ async fn workflow_tampered_skill_fails_deterministically_after_claim() {
         "exec-tamp",
     );
     let _ = exec.drain_pending_handoffs(10, now_millis()).await;
+    wait_workflow_status(&h, &run_id, "FAILED").await;
     let trace = db.list_workflow_steps(&run_id).expect("trace");
     assert_eq!(trace["workflowRun"]["status"], "FAILED", "{trace}");
+    assert!(
+        trace["steps"]
+            .as_array()
+            .expect("steps")
+            .iter()
+            .any(|step| step["output"]["errorCode"] == "workflow_skill_tampered"),
+        "{trace}"
+    );
     drop(db);
     h.shutdown().await;
 }

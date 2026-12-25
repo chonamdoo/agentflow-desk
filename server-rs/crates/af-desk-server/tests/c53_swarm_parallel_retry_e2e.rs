@@ -1485,7 +1485,14 @@ async fn c53_retry_guards_offline_auth_estop_rejected_and_agy_refusal_zero_side_
     assert_eq!(st, StatusCode::FORBIDDEN, "{estop_on}");
     assert_eq!(estop_on["error"]["code"], "estop_active");
 
-    fx.db().set_estop(false).unwrap();
+    let (st, released) = fx
+        .api(
+            Method::POST,
+            "/api/bots/estop",
+            Some(json!({ "active": false })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{released}");
     let (st, epoch_changed) = fx
         .api(
             Method::POST,
