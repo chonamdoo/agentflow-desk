@@ -174,13 +174,14 @@ pub fn capture_leader_lstart(_pgid: u32) -> Option<String> {
 }
 
 #[cfg(unix)]
-struct LiveCliProcessPs {
+struct CliProcessPs {
+    is_zombie: bool,
     pgid: u32,
     lstart: String,
 }
 
 #[cfg(unix)]
-fn capture_cli_ps(pid: u32) -> Option<LiveCliProcessPs> {
+fn capture_cli_ps(pid: u32) -> Option<CliProcessPs> {
     if !is_safe_child_pgid(pid) {
         return None;
     }
@@ -211,16 +212,18 @@ fn capture_cli_ps(pid: u32) -> Option<LiveCliProcessPs> {
         let raw = String::from_utf8_lossy(&out.stdout);
         let line = raw.trim();
         let (stat, rest) = line.split_once(char::is_whitespace)?;
-        if stat.is_empty() || stat.starts_with('Z') || stat.starts_with('z') {
+        if stat.is_empty() {
             return None;
         }
+        let is_zombie = stat.starts_with('Z') || stat.starts_with('z');
         let (pgid_str, rest) = rest.trim_start().split_once(char::is_whitespace)?;
         let pgid = pgid_str.parse::<u32>().ok()?;
         let lstart = rest.trim();
         if lstart.is_empty() {
             return None;
         }
-        return Some(LiveCliProcessPs {
+        return Some(CliProcessPs {
+            is_zombie,
             pgid,
             lstart: lstart.to_string(),
         });
@@ -229,11 +232,48 @@ fn capture_cli_ps(pid: u32) -> Option<LiveCliProcessPs> {
 }
 
 #[cfg(unix)]
+fn is_process_group_all_zombies_or_gone(pgid: u32) -> bool {
+    if !is_safe_child_pgid(pgid) {
+        return false;
+    }
+    let group = pgid.to_string();
+    for ps_bin in ["/bin/ps", "/usr/bin/ps", "ps"] {
+        let out = match std::process::Command::new(ps_bin)
+            .args(["-ax", "-o", "pgid=", "-o", "stat="])
+            .env("LC_ALL", "C")
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+        {
+            Ok(out) => out,
+            Err(err) if err.kind() == ErrorKind::NotFound => continue,
+            Err(_) => return false,
+        };
+        if !out.status.success() {
+            return false;
+        }
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        if stdout.trim().is_empty() {
+            return false;
+        }
+        return !stdout.lines().any(|line| {
+            let mut columns = line.split_whitespace();
+            columns.next() == Some(group.as_str())
+                && match columns.next() {
+                    Some(stat) => !stat.starts_with('Z') && !stat.starts_with('z'),
+                    None => true,
+                }
+        });
+    }
+    false
+}
+
+#[cfg(unix)]
 pub fn capture_verified_cli_process_identity(pid: u32) -> Option<VerifiedCliProcessIdentity> {
     if !is_safe_child_pgid(pid) {
         return None;
     }
-    let live = capture_cli_ps(pid);
+    let live = capture_cli_ps(pid).filter(|info| !info.is_zombie);
     let pgid = live
         .as_ref()
         .map(|info| info.pgid)
@@ -717,6 +757,9 @@ fn check_cli_process_identity_state(
     if expected.pgid == self_pid || expected.pid != expected.pgid || live.pgid != expected.pgid {
         return Some(RestartReapOutcome::UnprovableAlive);
     }
+    if live.is_zombie && is_process_group_all_zombies_or_gone(expected.pgid) {
+        return Some(RestartReapOutcome::AlreadyGone);
+    }
     None
 }
 
@@ -751,6 +794,13 @@ pub async fn reap_verified_cli_process_group_async(
         if matches!(probe_process_group(pgid), ProcessGroupProbe::Gone) {
             return RestartReapOutcome::Reaped;
         }
+        if let Some(outcome) = check_cli_process_identity_state(expected, current_boot) {
+            match outcome {
+                RestartReapOutcome::AlreadyGone => return RestartReapOutcome::Reaped,
+                RestartReapOutcome::UnprovableAlive => {}
+                RestartReapOutcome::Reaped | RestartReapOutcome::ClearMismatch => return outcome,
+            }
+        }
         let now = tokio::time::Instant::now();
         if now >= deadline {
             break;
@@ -770,13 +820,16 @@ pub async fn reap_verified_cli_process_group_async(
         if matches!(probe_process_group(pgid), ProcessGroupProbe::Gone) {
             return RestartReapOutcome::Reaped;
         }
+        if let Some(outcome) = check_cli_process_identity_state(expected, current_boot) {
+            match outcome {
+                RestartReapOutcome::AlreadyGone => return RestartReapOutcome::Reaped,
+                RestartReapOutcome::UnprovableAlive => {}
+                RestartReapOutcome::Reaped | RestartReapOutcome::ClearMismatch => return outcome,
+            }
+        }
         let now = tokio::time::Instant::now();
         if now >= kill_deadline {
-            return if matches!(probe_pid(expected.pid), ProcessGroupProbe::Gone) {
-                RestartReapOutcome::Reaped
-            } else {
-                RestartReapOutcome::UnprovableAlive
-            };
+            return RestartReapOutcome::UnprovableAlive;
         }
         tokio::time::sleep(PGID_POLL_INTERVAL.min(kill_deadline - now)).await;
     }
@@ -788,4 +841,80 @@ pub async fn reap_verified_cli_process_group_async(
     _grace: Duration,
 ) -> RestartReapOutcome {
     RestartReapOutcome::UnprovableAlive
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::io::Read;
+    use std::os::unix::process::CommandExt;
+
+    struct ReapOnDrop(std::process::Child);
+
+    impl Drop for ReapOnDrop {
+        fn drop(&mut self) {
+            drop(self.0.stdin.take());
+            if self.0.try_wait().ok().flatten().is_none() {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+    }
+
+    fn spawn_wait_child() -> (ReapOnDrop, VerifiedCliProcessIdentity) {
+        let mut child = ReapOnDrop(
+            std::process::Command::new("/bin/sh")
+                .args(["-c", "printf r; IFS= read -r _"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .process_group(0)
+                .spawn()
+                .expect("spawn child"),
+        );
+        let mut ready = [0u8; 1];
+        child
+            .0
+            .stdout
+            .as_mut()
+            .expect("stdout")
+            .read_exact(&mut ready)
+            .expect("read ready");
+        let pid = child.0.id();
+        let ident =
+            capture_verified_cli_process_identity(pid).expect("capture child process identity");
+        assert!(
+            ident.start_time.is_some(),
+            "live child must capture start_time"
+        );
+        assert!(ident.boot_id.is_some(), "live child must capture boot_id");
+        (child, ident)
+    }
+
+    #[test]
+    fn probe_verified_cli_distinguishes_unreaped_zombie_from_live_child() {
+        let (mut zombie, zombie_ident) = spawn_wait_child();
+        let (_live, live_ident) = spawn_wait_child();
+
+        drop(zombie.0.stdin.take());
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let mut saw_zombie = false;
+        while std::time::Instant::now() < deadline {
+            if capture_cli_ps(zombie_ident.pid).is_some_and(|info| info.is_zombie) {
+                saw_zombie = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(saw_zombie, "child must become zombie before wait");
+        assert_eq!(
+            probe_verified_cli_process_state(&zombie_ident),
+            RestartReapOutcome::AlreadyGone
+        );
+        assert_eq!(
+            probe_verified_cli_process_state(&live_ident),
+            RestartReapOutcome::UnprovableAlive
+        );
+        let _ = zombie.0.wait();
+    }
 }

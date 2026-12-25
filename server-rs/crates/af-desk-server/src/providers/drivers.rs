@@ -930,6 +930,8 @@ where
         Ok(Ok(ChildCollectOutcome::Cancelled { usage })) => {
             #[cfg(not(unix))]
             let _ = child.start_kill();
+            let wait_limit = reap_grace + Duration::from_secs(1);
+            let _ = tokio::time::timeout(wait_limit, child.wait()).await;
             pgid_guard.disarm();
             crate::session_cli_process::clear_spawned_cli_process_if_gone(tracked_process).await;
             let mut cli_err = CliTurnError::new("turn_cancelled", "Turn was cancelled");

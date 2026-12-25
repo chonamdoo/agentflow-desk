@@ -3020,6 +3020,128 @@ const QUEUE_DRAIN_RETRY_BACKOFFS: &[Duration] = &[
     Duration::from_millis(400),
     Duration::from_millis(1_000),
 ];
+const CLI_CLEAR_WAIT_INTERVAL: Duration = Duration::from_millis(250);
+const CLI_CLEAR_WAIT_MAX: Duration = Duration::from_secs(5);
+
+struct CliClearDrainWaiterGuard {
+    state: Arc<Batch3State>,
+    session_id: String,
+}
+
+impl Drop for CliClearDrainWaiterGuard {
+    fn drop(&mut self) {
+        self.state
+            .cli_clear_drain_waiters
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&self.session_id);
+    }
+}
+
+fn spawn_cli_clear_drain_waiter(
+    db: &Arc<DeskDb>,
+    state: &Arc<Batch3State>,
+    realtime: &Arc<Batch4State>,
+    data_dir: &Path,
+    session_id: &str,
+) {
+    let sid = session_id.to_string();
+    let inserted = state
+        .cli_clear_drain_waiters
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(sid.clone());
+    if !inserted {
+        return;
+    }
+    let db = Arc::clone(db);
+    let state = Arc::clone(state);
+    let realtime = Arc::clone(realtime);
+    let data_dir = data_dir.to_path_buf();
+    tokio::spawn(async move {
+        let waiter_guard = CliClearDrainWaiterGuard {
+            state: Arc::clone(&state),
+            session_id: sid.clone(),
+        };
+        let mut wait = CLI_CLEAR_WAIT_INTERVAL;
+        loop {
+            if let Some(mut rx) = state.subscribe_shutdown() {
+                if *rx.borrow() {
+                    return;
+                }
+                let keep_waiting = tokio::select! {
+                    _ = tokio::time::sleep(wait) => true,
+                    _ = rx.changed() => false,
+                };
+                if !keep_waiting || *rx.borrow() {
+                    return;
+                }
+            } else {
+                tokio::time::sleep(wait).await;
+            }
+            wait = (wait * 2).min(CLI_CLEAR_WAIT_MAX);
+            let has_active = state
+                .active_turns
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .contains_key(&sid);
+            if has_active {
+                continue;
+            }
+            let drain_host_mode = state.current_host_mode();
+            let sid_db = sid.clone();
+            let Ok((stop_blocked, has_queued, has_unverified)) = run_db(&db, move |d| {
+                let stop_blocked =
+                    crate::policy_shadow::enforce_stop_policy(d, drain_host_mode, false, false)
+                        .is_err();
+                if stop_blocked {
+                    return Ok((true, false, false));
+                }
+                let has_queued = d
+                    .next_queued_session_turn_with_attachments(&sid_db)?
+                    .is_some();
+                let has_unverified = if has_queued {
+                    d.list_session_cli_processes(Some(&sid_db))?
+                        .iter()
+                        .any(|row| row.unverified_at.is_some())
+                } else {
+                    false
+                };
+                Ok((false, has_queued, has_unverified))
+            })
+            .await
+            else {
+                return;
+            };
+            if stop_blocked || !has_queued {
+                return;
+            }
+            if has_unverified {
+                match crate::session_cli_process::try_refresh_unverified_for_session(&db, &sid)
+                    .await
+                {
+                    Ok(true) => {}
+                    Ok(false) => continue,
+                    Err(_) => return,
+                }
+            }
+            if state.subscribe_shutdown().is_some_and(|rx| *rx.borrow()) {
+                return;
+            }
+            let still_active = state
+                .active_turns
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .contains_key(&sid);
+            if still_active {
+                continue;
+            }
+            drop(waiter_guard);
+            drain_next_queued_turn(&db, &state, &realtime, &data_dir, &sid).await;
+            return;
+        }
+    });
+}
 
 fn is_retryable_queue_drain_db_error(err: &DbError) -> bool {
     matches!(err, DbError::Sqlite(_) | DbError::Io(_))
@@ -3071,7 +3193,7 @@ pub(crate) async fn drain_next_queued_turn(
     if stop_blocked {
         return;
     }
-    let Ok(true) = retry_queue_drain_db(
+    match retry_queue_drain_db(
         session_id,
         "refresh_unverified_for_session",
         QUEUE_DRAIN_RETRY_BACKOFFS,
@@ -3084,9 +3206,14 @@ pub(crate) async fn drain_next_queued_turn(
         },
     )
     .await
-    else {
-        return;
-    };
+    {
+        Ok(true) => {}
+        Ok(false) => {
+            spawn_cli_clear_drain_waiter(db, state, realtime, data_dir, session_id);
+            return;
+        }
+        Err(_) => return,
+    }
     let next_queued = match retry_queue_drain_db(
         session_id,
         "next_queued_session_turn",
@@ -9365,7 +9492,9 @@ pub fn spawn_session_turn_with_provenance(
             )
             .await
             {
-                let _ = finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx);
+                if !finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
+                    spawn_cli_clear_drain_waiter(&db, &state, &realtime, &data_dir, &session.id);
+                }
                 return;
             }
             let cc_decision = crate::completion_checks::before_auto_turn_start(
@@ -9446,6 +9575,7 @@ pub fn spawn_session_turn_with_provenance(
                     None,
                 )
                 .await;
+                spawn_cli_clear_drain_waiter(&db, &state, &realtime, &data_dir, &session.id);
             }
             return;
         }
