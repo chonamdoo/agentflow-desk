@@ -34,6 +34,9 @@ pub mod chat_scroll_reachability;
 pub mod code_review_settings_real_server_journey;
 #[path = "../composer_real_server_journey.rs"]
 pub mod composer_real_server_journey;
+#[cfg(unix)]
+#[path = "../connection_status_real_server_journey.rs"]
+pub mod connection_status_real_server_journey;
 #[path = "../evidence_decision_card_layout.rs"]
 pub mod evidence_decision_card_layout;
 #[cfg(unix)]

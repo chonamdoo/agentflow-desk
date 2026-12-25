@@ -939,20 +939,7 @@ impl GlobalSearchModal {
     }
 
     pub(crate) fn project_pm_sessions(&self, project_id: &str) -> Vec<DirectoryEntry> {
-        let mut entries: Vec<_> = self
-            .sessions
-            .values()
-            .filter(|s| {
-                !s.archived && s.role == "pm" && s.project_id.as_deref() == Some(project_id)
-            })
-            .map(|s| DirectoryEntry {
-                id: s.id.clone(),
-                title: s.title.clone(),
-                detail: format!("{} · {}", s.provider, s.status),
-            })
-            .collect();
-        entries.sort_by(|a, b| a.title.cmp(&b.title).then_with(|| a.id.cmp(&b.id)));
-        entries
+        pm_session_entries(&self.sessions, project_id)
     }
 
     pub fn set_theme_mode(&mut self, mode: ThemeMode, cx: &mut Context<Self>) {
@@ -2756,6 +2743,27 @@ impl Render for GlobalSearchModal {
     }
 }
 
+fn pm_session_entries(
+    sessions: &HashMap<String, SearchSessionMeta>,
+    project_id: &str,
+) -> Vec<DirectoryEntry> {
+    let mut entries: Vec<_> = sessions
+        .values()
+        .filter(|s| !s.archived && s.role == "pm" && s.project_id.as_deref() == Some(project_id))
+        .map(|s| DirectoryEntry {
+            id: s.id.clone(),
+            title: s.title.clone(),
+            detail: format!(
+                "{} · {}",
+                s.provider,
+                crate::task_pane::session_status_label(&s.status)
+            ),
+        })
+        .collect();
+    entries.sort_by(|a, b| a.title.cmp(&b.title).then_with(|| a.id.cmp(&b.id)));
+    entries
+}
+
 #[cfg(test)]
 mod tests {
     use desk_protocol::SnippetPart;
@@ -2858,6 +2866,20 @@ mod tests {
             },
         );
         map
+    }
+
+    #[test]
+    fn the_project_manager_list_names_a_status_in_korean() {
+        let mut sessions = sample_sessions();
+        for (status, word) in [("failed", "오류"), ("a-new-status", "대기")] {
+            for session in sessions.values_mut() {
+                session.archived = false;
+                session.status = status.to_string();
+            }
+            let entries = pm_session_entries(&sessions, "p-2");
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].detail, format!("codex · {word}"));
+        }
     }
 
     #[test]
