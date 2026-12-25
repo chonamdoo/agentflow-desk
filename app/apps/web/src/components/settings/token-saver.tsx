@@ -78,6 +78,7 @@ export function ProjectTokenSaverRow({ project }: { project: Project }) {
       stacked
     >
       <Segmented<TokenSaverLevel | typeof INHERIT>
+        wrap
         value={level ?? INHERIT}
         onChange={set}
         options={[{ value: INHERIT, label: t("settings.tokenSaver.default") }, ...levelOptions]}

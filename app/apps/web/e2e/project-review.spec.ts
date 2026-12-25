@@ -28,6 +28,36 @@ test("project settings → code review shows a disconnected project without mode
   expect(project.id).toBeTruthy();
   const path = `/projects/${project.id}`;
   await page.goto(`${url + path}?tab=settings`);
+  const originalViewport = page.viewportSize();
+  await page.setViewportSize({ width: 320, height: 812 });
+  const permissionsSeg = page
+    .locator(".set-option", { has: page.locator(".set-label", { hasText: /^Permissions$/ }) })
+    .locator(".seg");
+  await expect(permissionsSeg).toBeVisible();
+  const permissionsLayout = await permissionsSeg.evaluate(async (seg) => {
+    await document.fonts.ready;
+    await new Promise<void>((done) =>
+      requestAnimationFrame(() => requestAnimationFrame(() => done())),
+    );
+    let card = seg.parentElement;
+    while (card && getComputedStyle(card).overflowX !== "hidden") card = card.parentElement;
+    const buttons = [...seg.querySelectorAll<HTMLElement>(":scope > button")];
+    return {
+      innerWidth: window.innerWidth,
+      cardRight: card ? card.getBoundingClientRect().right : null,
+      buttonRights: buttons.map((b) => b.getBoundingClientRect().right),
+    };
+  });
+  expect(permissionsLayout.innerWidth).toBe(320);
+  const lastRight = permissionsLayout.buttonRights.at(-1);
+  if (permissionsLayout.cardRight === null || lastRight === undefined) {
+    throw new Error("Missing Permissions segmented control or card");
+  }
+  for (const right of permissionsLayout.buttonRights) {
+    expect(right).toBeLessThanOrEqual(320);
+  }
+  expect(lastRight).toBeLessThanOrEqual(permissionsLayout.cardRight);
+  if (originalViewport) await page.setViewportSize(originalViewport);
   const calls: string[] = [];
   page.on("request", (r) => {
     if (new URL(r.url()).pathname.startsWith(`/api${path}/review`)) calls.push(r.method());
