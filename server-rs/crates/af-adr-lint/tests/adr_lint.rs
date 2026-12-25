@@ -1585,7 +1585,7 @@ fn b1_check_adr_ci_stage7_runs_rust_repo_guards_and_fails_closed() {
         "#!/bin/sh\nexit 0\n",
     );
     sandbox.write(
-        "server-rs/target/release/af-desk-server",
+        "server-rs/target/dist/af-desk-server",
         "#!/bin/sh\nexit 0\n",
     );
     sandbox.write(
@@ -1612,7 +1612,7 @@ fn b1_check_adr_ci_stage7_runs_rust_repo_guards_and_fails_closed() {
             "tools/check-adr-ci.sh",
             "tools/lint-diff.sh",
             "server-rs/target/release/af-desk-tools",
-            "server-rs/target/release/af-desk-server",
+            "server-rs/target/dist/af-desk-server",
             "server-rs/target/release/af-journey-runner",
             "server-rs/target/debug/af-desk-server",
             "bin/pnpm",

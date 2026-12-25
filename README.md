@@ -174,7 +174,7 @@ python3 tools/dev-check.py changed-full main
 - Rust 실행에서는 `CARGO_INCREMENTAL` 값을 지우고 Cargo 기본값(개발·시험 빌드는 증분)을 씁니다. `af-desk-server`에서 함수 하나를 고친 뒤 `--lib` 시험을 다시 빌드할 때 CPU 시간은 증분 20초, `CARGO_INCREMENTAL=0` 343초였습니다. 같은 폴더라도 작업 트리 경로가 바뀌면 증분 캐시를 쓰지 못하므로 다른 작업 트리의 `target`을 복사하거나 나눠 쓰지 마세요.
 - `server` 또는 `server-check`가 `af-desk-server`를 고르면 실행기가 `--features af-desk-server/test-support`를 붙입니다. Cargo를 직접 부를 때는 `-p af-desk-server --features test-support`로 부르세요. 빠뜨리면 `af-test-support-guard`가 컴파일을 멈춥니다. 편집기의 rust-analyzer에는 `rust-analyzer.cargo.features`를 `["af-desk-server/test-support"]`로 설정하세요. 라이브러리를 두 번 컴파일하지 않으면서, 시험이 운영용 프로바이더 경로로 빌드되는 것을 막는 장치입니다.
 - 작업 트리는 `~/.agentflow-worktrees/<이름>`처럼 재부팅해도 남는 곳에 만드세요. macOS는 재부팅할 때 `/tmp`를 비우므로 커밋하지 않은 변경도 사라집니다.
-- Rust 명령을 실제로 실행한 뒤에는 최대 30분에 한 번, 분리된 프로세스가 연결된 작업 트리의 Cargo 캐시를 정리합니다. 대상은 `server-rs/target`, `experiments/desk-gpui/target`, 화면 갤러리 빌드의 `debug`·`release` 안에 있는 `deps`와 `incremental`입니다. 다시 필요하면 Cargo가 처음부터 빌드합니다. `CARGO_TARGET_DIR`로 지정한 다른 폴더는 정리하지 않습니다.
+- Rust 명령을 실제로 실행한 뒤에는 최대 30분에 한 번, 분리된 프로세스가 연결된 작업 트리의 Cargo 캐시를 정리합니다. 대상은 `server-rs/target`, `experiments/desk-gpui/target`, 화면 갤러리 빌드의 `debug`·`release`·`dist` 안에 있는 `deps`와 `incremental`입니다. 다시 필요하면 Cargo가 처음부터 빌드합니다. `CARGO_TARGET_DIR`로 지정한 다른 폴더는 정리하지 않습니다.
   - 12시간 동안 쓰지 않은 캐시를 지웁니다. 합계가 100GiB를 넘으면 오래 쓰지 않은 것부터 지우되, 최근 1시간 안에 쓴 것은 남기므로 100GiB를 넘을 수 있습니다.
   - 기본 체크아웃과 `git worktree lock`한 작업 트리는 정리하지 않습니다. 실행 중인 프로세스의 현재 폴더, 실행 파일, 명령줄 가운데 하나라도 작업 트리를 가리키면 그 트리도 남깁니다. 에이전트나 셸이 열려 있는 트리가 여기에 해당합니다. 프로세스를 확인하지 못하면 아무것도 지우지 않습니다.
   - Cargo의 잠금(`.cargo-lock`)을 잡고 지웁니다. 그 사이 시작한 Cargo는 정리가 끝날 때까지 기다립니다.

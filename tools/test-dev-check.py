@@ -1454,11 +1454,17 @@ class BuildFolders(unittest.TestCase):
 
     def test_release_and_gallery_profiles_are_cleaned_on_their_own(self):
         root = self.worktree("mixed", 100, "server-rs/target/release")
+        self.fill(root, 100, "server-rs/target/dist")
         gallery = root / "experiments/desk-gpui/target/gallery/observe-target/debug"
         self.fill(root, 100, str(gallery.relative_to(root)))
         (gallery / "deps/new").touch()
         self.sweep()
-        self.assertEqual(((root / "server-rs/target/release/deps").exists(), (gallery / "deps").exists()), (False, True))
+        self.assertEqual(
+            ((root / "server-rs/target/release/deps").exists(),
+             (root / "server-rs/target/dist/deps").exists(),
+             (gallery / "deps").exists()),
+            (False, False, True),
+        )
 
     def test_folder_without_a_cargo_lock_is_kept(self):
         root = self.worktree("plain", 100)

@@ -234,7 +234,7 @@ def linked_worktrees():
 
 def cache_profiles(root):
     root = Path(os.path.realpath(root))
-    folders = [root / name / profile for name in RUST_TARGETS for profile in ("debug", "release")]
+    folders = [root / name / profile for name in RUST_TARGETS for profile in ("debug", "release", "dist")]
     return [folder for folder in folders
             if os.path.realpath(folder) == str(folder) and (folder / ".cargo-lock").is_file()]
 
