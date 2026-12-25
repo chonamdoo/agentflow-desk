@@ -108,8 +108,10 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
     if path == "/sessions/resumable" {
         let res = run_db(ctx.db, move |db| {
             let registry = Registry::aliases(db)?;
-            let mut sessions =
-                db.list_resumable_sessions(scope.allowed_ids(None, &registry).as_deref())?;
+            let mut sessions = db.list_resumable_sessions(
+                scope.allowed_ids(None, &registry).as_deref(),
+                crate::restart_resume::enabled(),
+            )?;
             for session in &mut sessions {
                 if let Some(id) = &mut session.project_id {
                     registry.public_id(id);

@@ -1674,14 +1674,17 @@ pub(crate) fn finalize_aborted_subagents_on_conn(
     cancel_open_tool_calls_on_conn(conn, session_id, now)
 }
 
+const SERVER_RESTARTED_ERROR: &str =
+    r#"{"code":"server_restarted","message":"The server stopped before this turn finished."}"#;
+
 /// Transitions orphaned `'running'`/`'starting'` turns to `'interrupted'` and active sessions to `'idle'` on startup.
 pub fn repair_orphaned_running_turns_on_conn(conn: &Connection) -> Result<usize, DbError> {
     let tx = conn.unchecked_transaction()?;
     let now = now_iso();
     let turns_changed = tx.execute(
-        "UPDATE turns SET status = 'interrupted', completed_at = COALESCE(completed_at, ?1) \
-         WHERE status IN ('running', 'starting')",
-        [&now],
+        "UPDATE turns SET status = 'interrupted', completed_at = COALESCE(completed_at, ?1), \
+         error = COALESCE(error, ?2) WHERE status IN ('running', 'starting')",
+        [now.as_str(), SERVER_RESTARTED_ERROR],
     )?;
     let sessions_changed = tx.execute(
         "UPDATE sessions SET \
@@ -5325,6 +5328,22 @@ impl DeskDb {
     }
 
     pub fn resume_session_recovery(&self, session_id: &str) -> Result<Value, DbError> {
+        self.resume_session_recovery_inner(session_id, None)
+    }
+
+    pub fn resume_session_recovery_for_turn(
+        &self,
+        session_id: &str,
+        source_turn_id: Option<&str>,
+    ) -> Result<Value, DbError> {
+        self.resume_session_recovery_inner(session_id, Some(source_turn_id))
+    }
+
+    fn resume_session_recovery_inner(
+        &self,
+        session_id: &str,
+        source_turn: Option<Option<&str>>,
+    ) -> Result<Value, DbError> {
         let sid = session_id.to_string();
         let now = now_iso();
         self.with_conn(|conn| {
@@ -5368,6 +5387,14 @@ impl DeskDb {
                      VALUES (?1, ?2, ?3, 'queued', ?4, 'resume_recovery')",
                     params![sid, turn_id, thread_id, now],
                 )?;
+                if let Some(source_turn_id) = source_turn {
+                    crate::material_refs::save_recovery_source_tx(
+                        tx,
+                        &sid,
+                        &turn_id,
+                        source_turn_id,
+                    )?;
+                }
                 tx.execute(
                     "UPDATE sessions SET status = 'queued', updated_at = ?2 WHERE id = ?1",
                     params![sid, now],
@@ -9744,7 +9771,7 @@ mod tests {
                 })
             ));
         }
-        let resumable = db.list_resumable_sessions(None).unwrap();
+        let resumable = db.list_resumable_sessions(None, true).unwrap();
         assert!(
             resumable
                 .iter()

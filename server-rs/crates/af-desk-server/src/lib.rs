@@ -80,6 +80,7 @@ mod qa_browser;
 pub mod qa_mcp;
 pub(crate) mod quota_summary;
 pub mod readonly_brief_mcp;
+pub(crate) mod restart_resume;
 pub mod room_runner;
 pub mod root_instruction_fallback;
 pub mod routes_batch1;

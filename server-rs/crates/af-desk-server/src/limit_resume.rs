@@ -29,7 +29,7 @@ use crate::session_runner::{
     resolve_session_auto_retry_delays_override, spawn_session_turn_with_provenance,
 };
 
-const RESUME_PROMPT: &str =
+pub(crate) const RESUME_PROMPT: &str =
     "Previous turn stopped (usage limit reached); continue where you left off.";
 const RESET_MARGIN: TimeDelta = TimeDelta::minutes(1);
 const MAX_RESET_AGE: TimeDelta = TimeDelta::seconds(5);
