@@ -3190,6 +3190,7 @@ impl ThreadPane {
         self.displayed_session_id = None;
         self.items.clear();
         self.list_state.reset(0);
+        self.login_again.clear_sessions();
         self.reset_working_tracking();
     }
 
@@ -5383,6 +5384,9 @@ impl ThreadPane {
     }
 
     fn dispatch_send(&mut self, intent: Arc<SendIntent>, cx: &mut Context<Self>) {
+        if let Some(session_id) = self.session_id.clone() {
+            self.login_again.expired(&session_id);
+        }
         let now = Instant::now();
         self.error_message = None;
         self.working_started_at = Some(now);

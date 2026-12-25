@@ -2205,6 +2205,8 @@ pub(crate) fn apply_probed_account_recovery(
         entry.account.id == probed_account_id
             && entry.account.enabled
             && entry.status.auth_state == desk_protocol::AccountAuthState::Ready
+            && entry.status.verification_state
+                != Some(desk_protocol::AccountVerificationState::NeedsLogin)
     }) else {
         return false;
     };
@@ -7929,6 +7931,24 @@ impl DeskApp {
         })
     }
 
+    fn provider_supports_login_command(&self, provider_id: &str) -> bool {
+        let any_login_command = self.provider_registry.descriptors().iter().any(|desc| {
+            desc.login_command
+                .as_deref()
+                .is_some_and(|cmd| !cmd.trim().is_empty())
+        });
+        if !any_login_command {
+            return true;
+        }
+        self.provider_registry
+            .resolve(provider_id)
+            .is_some_and(|desc| {
+                desc.login_command
+                    .as_deref()
+                    .is_some_and(|cmd| !cmd.trim().is_empty())
+            })
+    }
+
     fn sync_session_login(&mut self, cx: &mut Context<Self>) {
         let off = self.provider_accounts_state.is_b_off;
         self.thread_pane
@@ -7941,22 +7961,29 @@ impl DeskApp {
         }
         let provider = self.session_provider(&session_id);
         let (expired, sign_in_here) = match (self.session_account(&session_id), provider) {
-            (Some(id), _) => {
+            (Some(id), prov) => {
                 let entry = self
                     .provider_accounts_state
                     .accounts
                     .iter()
                     .find(|entry| entry.account.id == id);
-                (
-                    self.provider_accounts_state.is_account_auth_expired(id)
-                        || entry.is_some_and(|entry| {
-                            entry.status.auth_state == AccountAuthState::NeedsLogin
-                        }),
-                    entry.is_none_or(|entry| {
+                let expired = self.provider_accounts_state.is_account_auth_expired(id)
+                    || entry.is_some_and(|entry| {
+                        entry.status.auth_state == AccountAuthState::NeedsLogin
+                            || entry.status.verification_state
+                                == Some(desk_protocol::AccountVerificationState::NeedsLogin)
+                    });
+                let sign_in_here = match entry {
+                    Some(entry) => {
                         entry.account.auth_mode
                             == desk_protocol::ProviderAccountAuthMode::SubscriptionCli
-                    }),
-                )
+                            && self.provider_supports_login_command(&entry.account.provider_kind)
+                    }
+                    None => prov
+                        .as_deref()
+                        .is_none_or(|p| self.provider_supports_login_command(p)),
+                };
+                (expired, sign_in_here)
             }
             (None, Some(provider)) => (
                 self.provider_reauth_info(&provider).0
@@ -14920,6 +14947,8 @@ impl DeskApp {
                             entry.account.id == *id
                                 && entry.account.auth_mode
                                     == desk_protocol::ProviderAccountAuthMode::SubscriptionCli
+                                && self
+                                    .provider_supports_login_command(&entry.account.provider_kind)
                         })
                     });
                     if let Some(account_id) = command_account {
@@ -14934,7 +14963,7 @@ impl DeskApp {
                 self.hide_new_session_modal(cx);
                 let (needs_login, reauth_account_id) = self.provider_reauth_info(&provider_id);
                 if needs_login && let Some(acct_id) = reauth_account_id {
-                    self.navigate_to_settings(Some(crate::settings_pane::SettingsTab::General), cx);
+                    self.navigate_to_settings(Some(crate::settings_pane::SettingsTab::Models), cx);
                     let view_gen = self.quota_connection_generation.load(Ordering::Acquire);
                     self.backend.fetch_account_login_command(view_gen, acct_id);
                 } else {
@@ -14946,7 +14975,7 @@ impl DeskApp {
                         self.sync_sidebar_selection(cx);
                     } else {
                         self.navigate_to_settings(
-                            Some(crate::settings_pane::SettingsTab::General),
+                            Some(crate::settings_pane::SettingsTab::Models),
                             cx,
                         );
                     }

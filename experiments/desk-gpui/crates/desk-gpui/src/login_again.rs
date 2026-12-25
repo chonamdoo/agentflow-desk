@@ -38,8 +38,15 @@ impl LoginAgain {
         self.asked.insert(session_id.to_string());
     }
 
-    fn expired(&mut self, session_id: &str) -> bool {
+    pub(super) fn expired(&mut self, session_id: &str) -> bool {
         self.signed_in.remove(session_id)
+    }
+
+    pub(super) fn clear_sessions(&mut self) {
+        self.asked.clear();
+        self.signed_in.clear();
+        self.guide_only.clear();
+        self.detail_open = None;
     }
 
     fn confirmed(&mut self, session_id: &str) -> bool {
@@ -269,9 +276,6 @@ impl ThreadPane {
             return;
         }
         if view.signed_in {
-            if let Some(session_id) = self.session_id.clone() {
-                self.login_again.expired(&session_id);
-            }
             self.retry_last_working_prompt(cx);
         } else if let Some(open) = self.on_sign_in_again.clone()
             && let Some(session_id) = self.session_id.clone()
@@ -445,6 +449,18 @@ mod tests {
         assert!(state.confirmed("s1"));
         assert!(state.expired("s1"));
         assert!(!state.confirmed("s1"));
+
+        state.off = true;
+        state.ask("s1");
+        state.confirmed("s1");
+        state.guide_only.insert("s1".to_string());
+        state.detail_open = Some("item-1".to_string());
+        state.clear_sessions();
+        assert!(state.asked.is_empty());
+        assert!(state.signed_in.is_empty());
+        assert!(state.guide_only.is_empty());
+        assert!(state.detail_open.is_none());
+        assert!(state.off);
     }
 
     #[test]
