@@ -2869,7 +2869,7 @@ impl ThreadPane {
         window: &Window,
         palette: &ThemePalette,
         cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
+    ) -> gpui::Stateful<Div> {
         let focused = self.focus_handle.is_focused(window)
             && self.work_item_add_open
             && self.work_item_active_field == Some(field);
