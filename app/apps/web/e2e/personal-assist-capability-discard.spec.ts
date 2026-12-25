@@ -233,6 +233,27 @@ async function startRealServerRelay(upstreamUrl: string, token: string) {
           res.end(payload);
           return;
         }
+        if (url.pathname === "/api/personal-assist/preferences" && req.method === "GET") {
+          const payload = Buffer.from(
+            JSON.stringify({
+              preferences: {
+                accountId: owner.accountId,
+                feature: "reply_style",
+                optedOut: false,
+                snoozedUntilMs: null,
+                dismissedAtMs: null,
+              },
+            }),
+            "utf8",
+          );
+          res.writeHead(200, {
+            "content-type": "application/json",
+            "cache-control": "no-store",
+            "content-length": String(payload.length),
+          });
+          res.end(payload);
+          return;
+        }
         if (url.pathname === "/api/personal-assist/style") {
           const payload = Buffer.from(
             JSON.stringify({
@@ -260,6 +281,25 @@ async function startRealServerRelay(upstreamUrl: string, token: string) {
         if (url.pathname === "/api/personal-assist/drafts" && control.personalMode === "open") {
           const payload = Buffer.from(
             JSON.stringify({ requestId: "e2e-draft-1", draft: draftBody }),
+            "utf8",
+          );
+          res.writeHead(200, {
+            "content-type": "application/json",
+            "cache-control": "no-store",
+            "content-length": String(payload.length),
+          });
+          res.end(payload);
+          return;
+        }
+        if (
+          url.pathname === "/api/personal-assist/suggestions/evaluate" &&
+          req.method === "POST"
+        ) {
+          const payload = Buffer.from(
+            JSON.stringify({
+              decision: "none",
+              reason: "style_exists",
+            }),
             "utf8",
           );
           res.writeHead(200, {
