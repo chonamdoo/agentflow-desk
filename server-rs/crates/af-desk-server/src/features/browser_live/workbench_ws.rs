@@ -187,7 +187,14 @@ pub async fn serve_workbench_browser_ws(
                             break;
                         }
                     }
-                    Err(RecvError::Lagged(_)) => {}
+                    Err(RecvError::Lagged(_)) => {
+                        if send_snapshot(&mut ws, &slot, &mut viewer, false)
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
                     Err(RecvError::Closed) => break,
                 }
             }
@@ -203,12 +210,23 @@ async fn send_initial_snapshot(
     slot: &WorkbenchSessionSlot,
     viewer: &mut ViewerLoopState,
 ) -> Result<(), ()> {
+    send_snapshot(ws, slot, viewer, true).await
+}
+
+async fn send_snapshot(
+    ws: &mut WebSocketStream<TokioIo<Upgraded>>,
+    slot: &WorkbenchSessionSlot,
+    viewer: &mut ViewerLoopState,
+    sync_watch: bool,
+) -> Result<(), ()> {
     if let Some(cdp) = slot.active_cdp().await {
         let tabs = cdp.list_tabs().await;
         let dialogs = cdp.list_dialogs().await;
         let vp = cdp.current_viewport().await;
         let owner = slot.current_owner().await;
-        let initial_frame = if viewer.wants_watch {
+        let should_watch = viewer.wants_watch
+            && (sync_watch || !viewer.watching || !cdp.is_screencast_active().await);
+        let initial_frame = if should_watch {
             viewer.watching = true;
             slot.set_watching(
                 &viewer.viewer_id,
