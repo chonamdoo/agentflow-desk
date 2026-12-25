@@ -237,6 +237,7 @@ build_sandbox() {
     "$box/tools" \
     "$box/bin" \
     "$box/src" \
+    "$box/server-rs/target/dist" \
     "$box/server-rs/target/release" \
     "$box/.agent-flow" \
     "$box/app/apps/web/src/generated/contracts" \
@@ -282,8 +283,8 @@ fi
 exit 0
 EOF
 
-  printf '#!/bin/sh\nexit 0\n' > "$box/server-rs/target/release/af-desk-server"
-  chmod +x "$box/server-rs/target/release/af-desk-server"
+  printf '#!/bin/sh\nexit 0\n' > "$box/server-rs/target/dist/af-desk-server"
+  chmod +x "$box/server-rs/target/dist/af-desk-server"
 
   cat > "$box/server-rs/target/release/af-journey-runner" <<'EOF'
 #!/bin/sh
@@ -668,8 +669,9 @@ for shell_bin in "${shells[@]}"; do
     "rustfmt:--edition 2024 --check" \
     "cargo:clippy --manifest-path $POS_BOX/server-rs/Cargo.toml --workspace --tests --features af-desk-server/test-support -- -D warnings" \
     "cargo:clippy --manifest-path $POS_BOX/experiments/desk-gpui/Cargo.toml -p desk-protocol --tests -- -D warnings" \
-    "cargo:build --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-server -p af-desk-tools -p af-journey-runner --release" \
-    "gate:size-speed-gate --repo-root $POS_BOX --server-target-dir $POS_BOX/server-rs/target --strict" \
+    "cargo:build --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-server --profile dist" \
+    "cargo:build --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-tools -p af-journey-runner --release" \
+    "gate:size-speed-gate --repo-root $POS_BOX --server-target-dir $POS_BOX/server-rs/target --server-profile dist --strict" \
     "lint-diff-stage7:--repo-root $POS_BOX --check-repo-guards --repo-guards-base main" \
     "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-server --features test-support --lib -- resolve_bot_turn_permission --list" \
     "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-server --features test-support --lib -- resolved_permission_for_bot_turn --list" \
@@ -737,12 +739,12 @@ for shell_bin in "${shells[@]}"; do
     "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-server --features test-support --test g1_wiring_gate" \
     "cargo:run --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-tools --bin af-desk-tools -- settings-effect-gate --repo-root $POS_BOX" \
     "cargo:run --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-tools --bin af-desk-tools -- release-audit-gate --repo-root $POS_BOX --release" \
-    "env:AF_DESK_SERVER_BIN=$POS_BOX/server-rs/target/release/af-desk-server" \
-    "env:AFDESK_SERVER_BIN=$POS_BOX/server-rs/target/release/af-desk-server" \
+    "env:AF_DESK_SERVER_BIN=$POS_BOX/server-rs/target/dist/af-desk-server" \
+    "env:AFDESK_SERVER_BIN=$POS_BOX/server-rs/target/dist/af-desk-server" \
     "cargo:test --locked --manifest-path $POS_BOX/experiments/desk-gpui/Cargo.toml -p desk-protocol --lib --test bots_write_scope_real_server_e2e --test setup_broken_real_server_e2e --test provider_cli_update_real_server_e2e --test c22_subagent_projection --test personal_management_real_server --test connectors_real_server_journey --test github_sdk_real_server_e2e --test project_add_real_server_e2e --test routine_dry_run_server_e2e --test think_session_real_server_e2e" \
-    "journey-runner:run --tier fake --server-bin $POS_BOX/server-rs/target/release/af-desk-server --only tests/journeys/regression/x01.journey.json" \
-    "journey-runner:run --tier fake --server-bin $POS_BOX/server-rs/target/release/af-desk-server --only tests/journeys/smoke/s01.journey.json" \
-    "journey-runner:run --tier fake --server-bin $POS_BOX/server-rs/target/release/af-desk-server --expect-fail --only tests/journeys-redlist/x01.journey.json"; do
+    "journey-runner:run --tier fake --server-bin $POS_BOX/server-rs/target/dist/af-desk-server --only tests/journeys/regression/x01.journey.json" \
+    "journey-runner:run --tier fake --server-bin $POS_BOX/server-rs/target/dist/af-desk-server --only tests/journeys/smoke/s01.journey.json" \
+    "journey-runner:run --tier fake --server-bin $POS_BOX/server-rs/target/dist/af-desk-server --expect-fail --only tests/journeys-redlist/x01.journey.json"; do
     if ! grep -Fqx "$expected_call" "$POS_LOG"; then
       echo "FAIL ($shell_bin): positive run missing expected target execution: $expected_call" >&2
       cat "$POS_LOG" >&2
@@ -1055,7 +1057,7 @@ rm -f "$MUT_BOX/tools/lint-diff.sh"
 assert_fails "neg_missing_lint_diff" "$MUT_BOX" "" "2" "3" "Stage 2 failed (missing" --base main
 
 build_sandbox "$MUT_BOX"
-rm -f "$MUT_BOX/server-rs/target/release/af-desk-server"
+rm -f "$MUT_BOX/server-rs/target/dist/af-desk-server"
 assert_fails "neg_missing_server_bin" "$MUT_BOX" "" "11" "" "Stage 11 failed (missing executable" --base main
 
 for arr in SERVER_TEST_TARGETS SERVER_LIB_TEST_FILTERS STAGE10_JOURNEY_RUNNER_E2E_TARGETS STAGE10_DESK_PROTOCOL_UNIT_TARGETS STAGE10_SERVER_ISOLATED_E2E_TARGETS; do

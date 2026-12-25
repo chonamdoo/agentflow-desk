@@ -646,18 +646,28 @@ run_stage_5() {
 }
 
 run_stage_6() {
-  local -a server_pkg_args=()
+  local -a dist_pkg_args=()
+  local -a fast_pkg_args=()
   local pkg
   for pkg in "${G1_SERVER_PKGS[@]}"; do
-    server_pkg_args+=(-p "$pkg")
+    if [ "$pkg" = "$DESK_SERVER_PKG" ]; then
+      dist_pkg_args+=(-p "$pkg")
+    else
+      fast_pkg_args+=(-p "$pkg")
+    fi
   done
-  cargo build --locked --manifest-path "$SERVER_MANIFEST" "${server_pkg_args[@]}" --release
+  if [ "${#dist_pkg_args[@]}" -gt 0 ]; then
+    cargo build --locked --manifest-path "$SERVER_MANIFEST" "${dist_pkg_args[@]}" --profile dist
+  fi
+  if [ "${#fast_pkg_args[@]}" -gt 0 ]; then
+    cargo build --locked --manifest-path "$SERVER_MANIFEST" "${fast_pkg_args[@]}" --release
+  fi
 
   local server_target_dir
   server_target_dir="$(resolve_server_target_dir)"
   local desk_tools_bin="$server_target_dir/release/$DESK_TOOLS_PKG"
 
-  local -a gate_args=(size-speed-gate --repo-root "$REPO_ROOT" --server-target-dir "$server_target_dir")
+  local -a gate_args=(size-speed-gate --repo-root "$REPO_ROOT" --server-target-dir "$server_target_dir" --server-profile dist)
   if [ "$STRICT_MODE" -eq 1 ]; then
     gate_args+=(--strict)
   else
@@ -889,7 +899,7 @@ run_stage_11() {
     -p "$DESK_TOOLS_PKG" --bin "$DESK_TOOLS_PKG" -- release-audit-gate --repo-root "$REPO_ROOT" --release
 
   local desk_server_bin
-  desk_server_bin="$(resolve_server_target_dir)/release/$DESK_SERVER_PKG"
+  desk_server_bin="$(resolve_server_target_dir)/dist/$DESK_SERVER_PKG"
   if [ ! -x "$desk_server_bin" ]; then
     echo "check-adr-ci.sh: Stage 11 failed (missing executable $desk_server_bin; Stage 6 builds it)" >&2
     exit 1
@@ -902,7 +912,7 @@ run_stage_11() {
 run_stage_12() {
   local target_dir desk_server_bin journey_runner_bin
   target_dir="$(resolve_server_target_dir)"
-  desk_server_bin="$target_dir/release/$DESK_SERVER_PKG"
+  desk_server_bin="$target_dir/dist/$DESK_SERVER_PKG"
   journey_runner_bin="$target_dir/release/$JOURNEY_RUNNER_PKG"
   if [ ! -x "$desk_server_bin" ]; then
     echo "check-adr-ci.sh: Stage 12 failed (missing executable $desk_server_bin; Stage 6 builds it)" >&2
