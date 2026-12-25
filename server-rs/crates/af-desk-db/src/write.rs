@@ -41,6 +41,16 @@ pub struct AutomationRunSpec<'a> {
     pub work_key_override: Option<&'a str>,
 }
 
+pub struct AutomationRunStateUpdate<'a> {
+    pub status: &'a str,
+    pub session_id: Option<&'a str>,
+    pub error: Option<&'a Value>,
+    pub finished: bool,
+    pub release_admission: bool,
+    pub expected_status: Option<&'a str>,
+    pub active_only: bool,
+}
+
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GlobalFactoryState {
@@ -2352,28 +2362,80 @@ impl DeskDb {
         finished: bool,
     ) -> Result<AutomationRunRecord, DbError> {
         let _ = self.get_automation_run(run_id)?;
-        let finished_at = finished.then(now_iso);
-        let err_json = error.map(|v| serde_json::to_string(v).unwrap_or_else(|_| "{}".to_string()));
-        self.with_conn(|conn| {
+        Ok(self
+            .update_automation_run_state_checked(
+                run_id,
+                AutomationRunStateUpdate {
+                    status,
+                    session_id,
+                    error,
+                    finished,
+                    release_admission: false,
+                    expected_status: None,
+                    active_only: false,
+                },
+            )?
+            .0)
+    }
+
+    pub fn update_automation_run_state_checked(
+        &self,
+        run_id: &str,
+        update: AutomationRunStateUpdate<'_>,
+    ) -> Result<(AutomationRunRecord, bool), DbError> {
+        let finished_at = update.finished.then(now_iso);
+        let err_json = update
+            .error
+            .map(|v| serde_json::to_string(v).unwrap_or_else(|_| "{}".to_string()));
+        let next_admission = update
+            .release_admission
+            .then_some(crate::automation_guards_pr_feedback::AUTOMATION_ADMISSION_RELEASED);
+        let changed = self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                let changed = tx.execute(
-                    "UPDATE automation_runs SET status = ?1, session_id = COALESCE(?2, session_id), error = COALESCE(?3, error), finished_at = COALESCE(?4, finished_at) WHERE id = ?5 AND (?1 <> 'cancelled' OR status IN ('queued', 'running'))",
-                    params![status, session_id, err_json, finished_at, run_id],
+                let rows = tx.execute(
+                    "UPDATE automation_runs
+                     SET status = ?1,
+                         session_id = COALESCE(?2, session_id),
+                         error = COALESCE(?3, error),
+                         finished_at = COALESCE(?4, finished_at),
+                         admission_state = COALESCE(?5, admission_state)
+                     WHERE id = ?6
+                       AND (?7 IS NULL OR status = ?7)
+                       AND ((?8 = 0 AND ?1 <> 'cancelled') OR status IN ('queued', 'running'))",
+                    params![
+                        update.status,
+                        update.session_id,
+                        err_json,
+                        finished_at,
+                        next_admission,
+                        run_id,
+                        update.expected_status,
+                        i64::from(update.active_only),
+                    ],
                 )?;
-                if changed == 0 {
-                    return Ok(());
+                if rows == 0 {
+                    return Ok(false);
                 }
-                let ev = match status {
+                let ev = match update.status {
                     "completed" => "automation.run.completed",
                     "failed" => "automation.run.failed",
                     "cancelled" => "automation.run.cancelled",
                     _ => "automation.run.updated",
                 };
-                let _ = append_event_on_conn(tx, session_id, ev, &json!({ "runId": run_id, "status": status, "sessionId": session_id }))?;
-                Ok(())
+                let _ = append_event_on_conn(
+                    tx,
+                    update.session_id,
+                    ev,
+                    &json!({
+                        "runId": run_id,
+                        "status": update.status,
+                        "sessionId": update.session_id,
+                    }),
+                )?;
+                Ok(true)
             })
         })?;
-        self.get_automation_run(run_id)
+        Ok((self.get_automation_run(run_id)?, changed))
     }
 
     pub fn is_automation_project_paused(
