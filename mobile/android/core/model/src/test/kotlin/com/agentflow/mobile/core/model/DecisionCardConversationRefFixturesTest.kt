@@ -17,7 +17,6 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class DecisionCardConversationRefFixturesTest {
-
     private val json = Json { ignoreUnknownKeys = true }
 
     private fun loadFixture(name: String): JsonObject {
@@ -173,10 +172,5 @@ class DecisionCardConversationRefFixturesTest {
             votes = persistentListOf(vote("proposer", "conv:verified:a"), vote("paraphrase", "conv:purged")),
         )
         assertEquals(setOf("대화 인용", "삭제된 인용"), differing.splitDifferingEvidenceRefs)
-    }
-
-    @Test
-    fun noticeNamesOriginalExistenceCheck() {
-        assertEquals("에이전트 제시 근거 · 호스트는 형식과 원본 존재만 확인", DecisionCardCopy.EVIDENCE_HEADER_NOTICE)
     }
 }

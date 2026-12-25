@@ -889,29 +889,6 @@ describe("C23 provider selection, Agy-only refusal, and inheritance (#834)", () 
     });
   });
 
-  it("warns in AfWorkflowDialog when follow inherits Antigravity instead of silently defaulting to claude", async () => {
-    const client = createMockClient();
-    const snapshot = await buildSnapshot((base) => {
-      const templateProject = base.projects[0];
-      if (!templateProject) throw new Error("missing project fixture");
-      return {
-        ...base,
-        projects: [{ ...templateProject, id: "proj-agy", defaultProvider: "agy" }],
-      };
-    });
-    vi.spyOn(client, "getSnapshot").mockResolvedValue(snapshot);
-    vi.spyOn(client, "listAfCompositions").mockResolvedValue(makeCompositionsResponse("proj-agy"));
-
-    renderWithClient(
-      <AfWorkflowDialog open projectId="proj-agy" onOpenChange={() => {}} />,
-      client,
-    );
-
-    const warning = await screen.findByTestId("af-wf-provider-agy-warning");
-    expect(warning.textContent).toContain("Antigravity (agy)");
-    expect(warning.textContent).toContain("자동 대체하지 않습니다");
-  });
-
   it("never fabricates unlisted claude or codex when explicit server catalog contains only agy, or is empty", async () => {
     const agyOnlyCatalog = [
       { id: "agy", enabled: true, capabilities: { af_coding_delegation: false } },

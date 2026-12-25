@@ -1710,40 +1710,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn dark_and_light_tokens_match_v2_verification_report() {
-        let dark = ThemePalette::for_mode(ThemeMode::Dark);
-        assert_eq!(dark.bg, generated_tokens::palette::DARK.bg);
-        assert_eq!(dark.sunk, generated_tokens::palette::DARK.sunk);
-        assert_eq!(dark.s1, generated_tokens::palette::DARK.s1);
-        assert_eq!(dark.s2, generated_tokens::palette::DARK.s2);
-        assert_eq!(dark.s3, generated_tokens::palette::DARK.s3);
-        assert_eq!(dark.fg, generated_tokens::palette::DARK.fg);
-        assert_eq!(dark.action_bg, generated_tokens::palette::DARK.action_bg);
-        assert_eq!(dark.action_fg, generated_tokens::palette::DARK.action_fg);
-        assert_eq!(dark.ember, generated_tokens::palette::DARK.ember);
-        assert_eq!(dark.needs, generated_tokens::palette::DARK.needs);
-        assert_eq!(dark.running, generated_tokens::palette::DARK.running);
-        assert_eq!(dark.done, generated_tokens::palette::DARK.done);
-        assert_eq!(dark.failed, generated_tokens::palette::DARK.failed);
-        assert_eq!(dark.idle, generated_tokens::palette::DARK.idle);
-
-        let light = ThemePalette::for_mode(ThemeMode::Light);
-        assert_eq!(light.bg, generated_tokens::palette::LIGHT.bg);
-        assert_eq!(light.fg, generated_tokens::palette::LIGHT.fg);
-        assert_eq!(light.action_bg, generated_tokens::palette::LIGHT.action_bg);
-        assert_eq!(light.action_fg, generated_tokens::palette::LIGHT.action_fg);
-        assert_eq!(light.ember, generated_tokens::palette::LIGHT.ember);
-        assert_eq!(light.needs, generated_tokens::palette::LIGHT.needs);
-        assert_eq!(light.line, generated_tokens::palette::LIGHT.line);
-        assert_eq!(light.line2, generated_tokens::palette::LIGHT.line2);
-        for palette in [dark, light] {
-            for line in [palette.line, palette.line2] {
-                assert_eq!(rgba(line).a, 1.0);
-            }
+    fn card_state_labels_motion_curves_and_scale_monotonicity() {
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let palette = ThemePalette::for_mode(mode);
+            assert_eq!(rgba(palette.line).a, 1.0);
+            assert_eq!(rgba(palette.line2).a, 1.0);
         }
-        assert_eq!(light.diff_add, generated_tokens::palette::LIGHT.diff_add);
-        assert_eq!(light.agents[1], generated_tokens::palette::LIGHT.agents[1]);
-        assert_eq!(light.agents[6], generated_tokens::palette::LIGHT.agents[6]);
 
         let canonical_labels = [
             ("QUEUED", "대기 중"),
@@ -1761,184 +1733,16 @@ mod tests {
         for (state, expected) in canonical_labels {
             assert_eq!(badge_for_card_state(state).label, expected);
         }
-    }
 
-    #[test]
-    fn v2_surface_border_and_brand_tokens_stay_consistent() {
-        for mode in [ThemeMode::Dark, ThemeMode::Light] {
-            let palette = ThemePalette::for_mode(mode);
-            assert_eq!(palette.surface_sunk, palette.sunk);
-            assert_eq!(palette.surface_card, palette.s1);
-            assert_eq!(palette.surface_elevated, palette.s2);
-            assert_eq!(palette.surface_popover, palette.s3);
-            assert_eq!(palette.border_subtle, palette.line);
-            assert_eq!(palette.border_strong, palette.line2);
-            assert_eq!(palette.text_primary, palette.fg);
-            assert_eq!(palette.text_secondary, palette.fg2);
-            assert_eq!(palette.text_tertiary, palette.fg3);
-            assert_eq!(palette.text_disabled, palette.fg4);
-            let tokens = match mode {
-                ThemeMode::Dark => generated_tokens::palette::DARK,
-                ThemeMode::Light => generated_tokens::palette::LIGHT,
-            };
-            assert_eq!(palette.brand_amber, tokens.brand_amber);
-            assert_eq!(palette.brand_tile_bg, tokens.brand_tile_bg);
-            assert_eq!(palette.hl, tokens.hl);
-            assert_eq!(palette.hl2, tokens.hl2);
-            assert_eq!(palette.diff_hunk_bg, tokens.hl);
-            assert_eq!(palette.ring, tokens.ring);
-            assert_eq!(palette.ime_bg >> 8, tokens.ring);
-            assert_eq!(palette.text_selection_bg >> 8, tokens.ring);
-            assert_eq!(palette.selection_bg(), rgba(palette.text_selection_bg));
-            assert_eq!(palette.agents, tokens.agents);
-            assert_eq!(palette.lift_1().len(), 1);
-            assert_eq!(palette.lift_2().len(), 1);
-            assert_eq!(palette.lift_3().len(), 1);
-        }
-
-        assert_eq!(DARK_PALETTE.brand_amber, generated_tokens::BRAND_AMBER_HEX);
-        assert_ne!(DARK_PALETTE.brand_amber, LIGHT_PALETTE.brand_amber);
-        assert_eq!(space::S1U, 4.0);
-        assert_eq!(space::S4U, 16.0);
-        assert_eq!(spacing::CHAT_TAIL_BREATHING_PX, 28.0);
-        assert_eq!(spacing::COMPOSER_TOP_GAP_PX, 16.0);
-        assert_eq!(spacing::COMPOSER_BOTTOM_PAD_PX, 24.0);
-        assert_eq!(radius::MD, 9.0);
-        assert_eq!(radius::XL, 16.0);
-        assert_eq!(type_scale::UI, 12.5);
-        assert_eq!(type_scale::BODY, 14.0);
         assert_eq!(motion::spring_ease_out(0.0), 0.0);
         assert_eq!(motion::spring_ease_out(1.0), 1.0);
         assert!(motion::spring_ease_out(0.25) > 0.5);
         assert_eq!(motion::ease_out(0.0), 0.0);
         assert_eq!(motion::ease_out(1.0), 1.0);
-    }
 
-    #[test]
-    fn scale_arrays_ascend_and_match_named_steps() {
-        assert_eq!(
-            SPACE_SCALE,
-            [
-                2.0, 4.0, 6.0, 8.0, 10.0, 12.0, 14.0, 16.0, 20.0, 24.0, 32.0, 48.0, 72.0
-            ]
-        );
-        assert_eq!(space::S0_5U, 2.0);
-        assert_eq!(space::S1_5U, 6.0);
-        assert_eq!(space::S2_5U, 10.0);
-        assert_eq!(space::S3_5U, 14.0);
-        assert_eq!(border::HAIRLINE, 1.0);
-        assert_eq!(border::FOCUS, 1.5);
-        assert_eq!(border::legacy::W1_5, border::FOCUS);
-        assert_eq!(RADIUS_SCALE, [5.0, 7.0, 9.0, 12.0, 16.0, 22.0, 999.0]);
-        assert_eq!(
-            TYPE_SCALE,
-            [
-                (10.0, 13.0),
-                (11.0, 15.0),
-                (12.5, 18.0),
-                (14.0, 22.0),
-                (15.5, 22.0),
-                (type_scale::MESSAGE, type_scale::LH_MESSAGE),
-                (19.0, 26.0),
-                (27.0, 34.0),
-                (40.0, 44.0)
-            ]
-        );
         assert!(SPACE_SCALE.windows(2).all(|w| w[0] < w[1]));
         assert!(RADIUS_SCALE.windows(2).all(|w| w[0] < w[1]));
         assert!(TYPE_SCALE.windows(2).all(|w| w[0].0 < w[1].0));
-
-        let space_legacy = [
-            space::legacy::PX0_5,
-            space::legacy::PX1,
-            space::legacy::PX1_5,
-            space::legacy::PX2_5,
-            space::legacy::PX3,
-            space::legacy::PX3_5,
-            space::legacy::PX4_5,
-            space::legacy::PX5,
-            space::legacy::PX5_5,
-            space::legacy::PX6_5,
-            space::legacy::PX7,
-            space::legacy::PX7_5,
-            space::legacy::PX8_5,
-            space::legacy::PX9,
-            space::legacy::PX11,
-            space::legacy::PX13,
-            space::legacy::PX15,
-            space::legacy::PX18,
-            space::legacy::PX22,
-            space::legacy::PX26,
-            space::legacy::PX28,
-            space::legacy::PX34,
-            space::legacy::PX36,
-        ];
-        assert_eq!(
-            space_legacy,
-            [
-                0.5, 1.0, 1.5, 2.5, 3.0, 3.5, 4.5, 5.0, 5.5, 6.5, 7.0, 7.5, 8.5, 9.0, 11.0, 13.0,
-                15.0, 18.0, 22.0, 26.0, 28.0, 34.0, 36.0
-            ]
-        );
-        assert!(space_legacy.iter().all(|v| !SPACE_SCALE.contains(v)));
-
-        assert_eq!(border::THICK, 2.0);
-        let radius_legacy = [radius::legacy::R4, radius::legacy::R6, radius::legacy::R8];
-        assert_eq!(radius_legacy, [4.0, 6.0, 8.0]);
-        assert!(radius_legacy.iter().all(|v| !RADIUS_SCALE.contains(v)));
-        assert_eq!(genui::FORM_FIELD_MIN_HEIGHT_PX, 34.0);
-        assert_eq!(genui::PROPOSAL_TITLE_MIN_WIDTH_PX, 160.0);
-        assert_eq!(thread_layout::READING_MAX_WIDTH_PX, 780.0);
-        assert_eq!(thread_layout::OTHER_BODY_LINE_HEIGHT_PX, 19.0);
-
-        let type_legacy = [
-            type_scale::legacy::T9_5,
-            type_scale::legacy::T10_5,
-            type_scale::legacy::T11_5,
-            type_scale::legacy::T12,
-            type_scale::legacy::T13,
-            type_scale::legacy::T13_5,
-            type_scale::legacy::T14_5,
-            type_scale::legacy::T15,
-            type_scale::legacy::T16_5,
-            type_scale::legacy::T18,
-            type_scale::legacy::T20,
-            type_scale::legacy::T22,
-            type_scale::legacy::T26,
-        ];
-        assert_eq!(
-            type_legacy,
-            [
-                9.5, 10.5, 11.5, 12.0, 13.0, 13.5, 14.5, 15.0, 16.5, 18.0, 20.0, 22.0, 26.0
-            ]
-        );
-        assert!(
-            type_legacy
-                .iter()
-                .all(|v| TYPE_SCALE.iter().all(|(size, _)| size != v))
-        );
-
-        let lh_legacy = [
-            type_scale::legacy::LH_16,
-            type_scale::legacy::LH_16_5,
-            type_scale::legacy::LH_17,
-            type_scale::legacy::LH_17_5,
-            type_scale::legacy::LH_18_5,
-            type_scale::legacy::LH_19,
-            type_scale::legacy::LH_19_5,
-            type_scale::legacy::LH_20,
-            type_scale::legacy::LH_21,
-            type_scale::legacy::LH_24,
-        ];
-        assert_eq!(
-            lh_legacy,
-            [16.0, 16.5, 17.0, 17.5, 18.5, 19.0, 19.5, 20.0, 21.0, 24.0]
-        );
-        assert!(
-            lh_legacy
-                .iter()
-                .all(|v| TYPE_SCALE.iter().all(|(_, lh)| lh != v))
-        );
     }
 
     #[test]

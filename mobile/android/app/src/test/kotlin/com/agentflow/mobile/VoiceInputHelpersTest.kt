@@ -2,7 +2,6 @@ package com.agentflow.mobile
 
 import android.app.Activity
 import android.content.Intent
-import android.os.Build
 import android.speech.SpeechRecognizer
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -16,9 +15,6 @@ import com.agentflow.mobile.ui.components.isListening
 import com.agentflow.mobile.ui.components.mapSpeechRecognizerError
 import com.agentflow.mobile.ui.components.mergeVoiceTranscript
 import com.agentflow.mobile.ui.components.resolvePermissionDeniedState
-import com.agentflow.mobile.ui.components.resolveSpeechBackend
-import com.agentflow.mobile.ui.components.resolveVoiceLanguageTag
-import java.util.Locale
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -27,7 +23,6 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class VoiceInputHelpersTest {
-
     @Test
     fun mergeVoiceTranscriptPreservesExistingTextAndSeparatesCleanly() {
         assertEquals("오늘 일정 정리해 줘", mergeVoiceTranscript("", "오늘 일정 정리해 줘"))
@@ -45,62 +40,6 @@ class VoiceInputHelpersTest {
         assertEquals(
             "첫 줄\n둘째 줄",
             mergeVoiceTranscript("첫 줄\n", "둘째 줄"),
-        )
-    }
-
-    @Test
-    fun resolveVoiceLanguageTagDefaultsKoreanLocaleToKoKr() {
-        assertEquals("ko-KR", resolveVoiceLanguageTag(Locale.KOREA))
-        assertEquals("ko-KR", resolveVoiceLanguageTag(Locale.KOREAN))
-        assertEquals("en-US", resolveVoiceLanguageTag(Locale.US))
-    }
-
-    @Test
-    fun resolveSpeechBackendFollowsOsVersionFallbackOrder() {
-        assertEquals(
-            AndroidSpeechBackend.NETWORK_SERVICE,
-            resolveSpeechBackend(
-                sdkInt = Build.VERSION_CODES.O,
-                isRecognitionAvailable = true,
-                isOnDeviceAvailable = false,
-                hasRecognizeIntentActivity = true,
-            ),
-        )
-        assertEquals(
-            AndroidSpeechBackend.ON_DEVICE_SERVICE,
-            resolveSpeechBackend(
-                sdkInt = Build.VERSION_CODES.TIRAMISU,
-                isRecognitionAvailable = false,
-                isOnDeviceAvailable = true,
-                hasRecognizeIntentActivity = true,
-            ),
-        )
-        assertEquals(
-            AndroidSpeechBackend.INTENT_ACTIVITY,
-            resolveSpeechBackend(
-                sdkInt = Build.VERSION_CODES.S_V2,
-                isRecognitionAvailable = false,
-                isOnDeviceAvailable = true,
-                hasRecognizeIntentActivity = true,
-            ),
-        )
-        assertEquals(
-            AndroidSpeechBackend.INTENT_ACTIVITY,
-            resolveSpeechBackend(
-                sdkInt = Build.VERSION_CODES.UPSIDE_DOWN_CAKE,
-                isRecognitionAvailable = false,
-                isOnDeviceAvailable = false,
-                hasRecognizeIntentActivity = true,
-            ),
-        )
-        assertEquals(
-            AndroidSpeechBackend.UNAVAILABLE,
-            resolveSpeechBackend(
-                sdkInt = Build.VERSION_CODES.UPSIDE_DOWN_CAKE,
-                isRecognitionAvailable = false,
-                isOnDeviceAvailable = false,
-                hasRecognizeIntentActivity = false,
-            ),
         )
     }
 

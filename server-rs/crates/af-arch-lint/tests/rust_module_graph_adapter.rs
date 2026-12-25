@@ -363,6 +363,11 @@ fn transitive_boundary_violation_and_diff_token_ratchet_catch_regressions() {
 fn real_repo_passes_full_arch_rules_check_with_zero_blocking() {
     let repo_root = workspace_repo_root();
     let config_path = repo_root.join(".agent-flow/arch-rules.toml");
+    let expected_verified = load_repo_config(&repo_root)
+        .rules
+        .iter()
+        .filter(|r| r.enabled && (r.kind.requires_adapter() || !r.fixtures.is_empty()))
+        .count();
     let report = run_check(&CheckOptions {
         repo_root,
         config_path,
@@ -373,6 +378,10 @@ fn real_repo_passes_full_arch_rules_check_with_zero_blocking() {
     assert_eq!(report.exit_code, 0, "violations: {:?}", report.violations);
     assert_eq!(report.blocking_count, 0);
     assert!(report.fixture_verification.is_ok());
+    assert_eq!(
+        report.fixture_verification.verified_rules, expected_verified,
+        "expected all {expected_verified} configured rule fixtures verified"
+    );
     assert!(
         report.fixture_verification.verified_rules >= 10,
         "expected >= 10 verified rules, got {}",

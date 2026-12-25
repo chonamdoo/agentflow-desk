@@ -1,8 +1,9 @@
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { skipToken, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { useClient } from "@/lib/api";
+import type { CreateQaBrowserSessionBody } from "@/lib/api/qa-api";
 import { isCapabilityAvailable } from "@/lib/capabilities";
 import { useI18n } from "@/lib/i18n";
 import { useOptionalSnapshotData } from "@/lib/queries";
@@ -30,23 +31,34 @@ export function QaLocalSessionsPanel({ projectId, canMutate }: QaLocalSessionsPa
 
   const browserQuery = useQuery({
     queryKey: qaBrowserSessionsQueryKey,
-    queryFn: ({ signal }) => client.qa.listBrowserSessions({ signal }),
+    queryFn: headlessBrowserCap
+      ? ({ signal }) => client.qa.listBrowserSessions({ signal })
+      : skipToken,
     retry: false,
   });
 
   const devicesQuery = useQuery({
     queryKey: qaMobileDevicesQueryKey,
-    queryFn: ({ signal }) => client.qa.listMobileDevices({ signal }),
+    queryFn: mobileToolingCap ? ({ signal }) => client.qa.listMobileDevices({ signal }) : skipToken,
     retry: false,
   });
 
+  const createBrowser = headlessBrowserCap
+    ? (body: CreateQaBrowserSessionBody) => client.qa.createBrowserSession(body)
+    : null;
+  const closeBrowser = headlessBrowserCap
+    ? (sessionId: string) => client.qa.closeBrowserSession(sessionId)
+    : null;
+
   const createMutation = useMutation({
-    mutationFn: () =>
-      client.qa.createBrowserSession({
+    mutationFn: async () => {
+      if (!createBrowser) throw new Error("QA browser is unavailable");
+      return createBrowser({
         ...(urlInput.trim() ? { url: urlInput.trim() } : {}),
         preset,
         ...(projectId ? { projectId } : {}),
-      }),
+      });
+    },
     onSuccess: async () => {
       setUrlInput("");
       setStatusMessage(null);
@@ -56,7 +68,10 @@ export function QaLocalSessionsPanel({ projectId, canMutate }: QaLocalSessionsPa
   });
 
   const closeMutation = useMutation({
-    mutationFn: (sessionId: string) => client.qa.closeBrowserSession(sessionId),
+    mutationFn: async (sessionId: string) => {
+      if (!closeBrowser) throw new Error("QA browser is unavailable");
+      return closeBrowser(sessionId);
+    },
     onSuccess: async () => {
       setStatusMessage(null);
       await queryClient.invalidateQueries({ queryKey: qaBrowserSessionsQueryKey });
@@ -64,8 +79,8 @@ export function QaLocalSessionsPanel({ projectId, canMutate }: QaLocalSessionsPa
     onError: (err) => setStatusMessage(err instanceof Error ? err.message : String(err)),
   });
 
-  const browserData = browserQuery.data;
-  const devices = devicesQuery.data?.devices ?? [];
+  const browserData = headlessBrowserCap ? browserQuery.data : undefined;
+  const devices = mobileToolingCap ? (devicesQuery.data?.devices ?? []) : [];
   const canCreateBrowser =
     canMutate && headlessBrowserCap && Boolean(browserData?.browserAvailable);
 
@@ -95,7 +110,7 @@ export function QaLocalSessionsPanel({ projectId, canMutate }: QaLocalSessionsPa
         </p>
       )}
 
-      {browserQuery.error ? (
+      {headlessBrowserCap && browserQuery.error ? (
         <p role="alert" data-testid="qa-local-browser-error" className="text-[var(--failed)]">
           {browserQuery.error instanceof Error
             ? browserQuery.error.message
@@ -200,7 +215,7 @@ export function QaLocalSessionsPanel({ projectId, canMutate }: QaLocalSessionsPa
           </span>
         </div>
 
-        {devicesQuery.error ? (
+        {mobileToolingCap && devicesQuery.error ? (
           <p role="alert" data-testid="qa-local-devices-error" className="text-[var(--failed)]">
             {devicesQuery.error instanceof Error
               ? devicesQuery.error.message

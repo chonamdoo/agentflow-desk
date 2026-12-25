@@ -267,6 +267,14 @@ test("1747 web stops only target claude subagent, preserves sibling and parent, 
     await expect(child2Card).toContainText("Completed child2");
     await expect(page.getByText("Parent finished cleanly")).toBeVisible({ timeout: 15_000 });
     await expect(page.getByTestId("subagent-stop-button")).toHaveCount(0);
+
+    await child2Card.getByRole("button").first().click();
+    await expect(
+      page.getByText(
+        "도우미에게는 직접 말할 수 없어요. 바꿀 점은 작업 대화의 입력창에서 말하세요.",
+      ),
+    ).toBeVisible();
+    await page.screenshot({ path: test.info().outputPath("helper-note.png") });
   } finally {
     try {
       if (dir) writeFileSync(join(dir, "gate-release"), "");

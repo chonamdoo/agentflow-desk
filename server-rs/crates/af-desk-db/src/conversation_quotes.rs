@@ -94,6 +94,9 @@ impl DeskDb {
         session_id: &str,
     ) -> Result<Vec<ConversationMessage>, DbError> {
         self.with_conn(|conn| {
+            if purge_queued(conn, "session", session_id)? {
+                return Ok(Vec::new());
+            }
             collect_newest_first(conn, SESSION_OWNER_MESSAGES_SQL, params![session_id])
         })
     }

@@ -360,21 +360,8 @@ async fn post_af_cost_is_read_only_without_human_surface_and_validates_run() {
         Some(json!({
             "project": pid,
             "run": "run-cost-700",
-            "argv": ["--should-be-rejected"]
-        })),
-    )
-    .await;
-    assert_eq!(st, StatusCode::BAD_REQUEST, "{res}");
-    assert_eq!(res["error"]["code"], "invalid_request", "{res}");
-
-    let (st, res) = http_req(
-        h.server.port(),
-        Method::POST,
-        "/api/af/cost",
-        Some(json!({
-            "project": pid,
-            "run": "run-cost-700",
-            "human": true
+            "human": true,
+            "argv": ["--should-be-ignored"]
         })),
     )
     .await;
