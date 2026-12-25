@@ -291,6 +291,7 @@ export function ProjectSourcePicker({
   const [remediation, setRemediation] = useState<ProjectAddRemediation | null>(null);
   const submitLockRef = useRef(false);
   const attemptSeqRef = useRef(0);
+  const rootRef = useRef<HTMLDivElement>(null);
 
   const refreshWaitMs = 5000;
   const [refreshDeadline, setRefreshDeadline] = useState<number | null>(null);
@@ -369,6 +370,13 @@ export function ProjectSourcePicker({
       setActiveAction(null);
       onCreatingChange?.(false);
       const classified = classifyProjectAddRemediation(e, lang);
+      if (!rootRef.current) {
+        const reason =
+          classified ?? (input.type === "empty" ? classifyEmptyProjectError(e, t, lang) : null);
+        const known = reason !== null && reason.title !== t("addProject.error.unknownTitle");
+        toast.error(t("addProject.addError"), { description: known ? reason.title : e.message });
+        return;
+      }
       if (classified) {
         setRemediation(classified);
         return;
@@ -440,7 +448,7 @@ export function ProjectSourcePicker({
   };
 
   return (
-    <div className="min-w-0 space-y-4">
+    <div ref={rootRef} className="min-w-0 space-y-4">
       {offline ? (
         <p data-testid="add-project-offline" className="t-2xs ink3 leading-snug">
           {offlineActionErrorMessage(lang)}
