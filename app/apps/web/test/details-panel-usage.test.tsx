@@ -60,14 +60,10 @@ afterEach(() => {
 });
 
 /** The Context window section: its text and bar width (null when there is no bar). */
-async function contextWindow(expected: string | RegExp) {
+async function contextWindow(expected: string) {
   const heading = await screen.findByText("Context window");
   const section = heading.closest("section") as HTMLElement;
-  await waitFor(() =>
-    expected instanceof RegExp
-      ? expect(section.textContent ?? "").toMatch(expected)
-      : expect(section.textContent).toContain(expected),
-  );
+  await waitFor(() => expect(section.textContent).toContain(expected));
   const bar = section.querySelector<HTMLElement>(".bg-primary");
   return { text: section.textContent ?? "", barWidth: bar?.style.width ?? null };
 }
@@ -139,7 +135,7 @@ describe("DetailsPanel context window (§12.6: cost sources are labelled honestl
       undefined,
       { withRouter: true },
     );
-    const { text, barWidth } = await contextWindow(/^(No usage yet|아직 사용량 없음)$/);
+    const { text, barWidth } = await contextWindow("No usage yet");
     const reading = await screen.findByTestId("context-window-reading");
     expect(reading.textContent).toBe("— / 200K tokens");
     expect(reading.getAttribute("data-usage-status")).toBe("unknown");
