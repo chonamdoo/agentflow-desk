@@ -22,6 +22,7 @@ import {
 import { useEffect, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { recordUiCardRendered } from "@/lib/af-diagnostics";
+import { isCapabilityAvailable, useCapabilities } from "@/lib/capabilities";
 import { useI18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import { attachBlockedNextKey, formatAttachBlockedReason } from "./af-attach";
@@ -209,6 +210,7 @@ export function AfCardRow({
   const abort = resolvePinnedAbortTarget(projectId, card);
   const isAborting = effectiveState === "ABORTING";
   const { lang, t } = useI18n();
+  const gcRunAvailable = isCapabilityAvailable(useCapabilities(), "af.gc_run");
   const [localAbortingSince, setLocalAbortingSince] = useState<number | null>(null);
   const [abortingSlow, setAbortingSlow] = useState(false);
 
@@ -658,7 +660,7 @@ export function AfCardRow({
           </Button>
         )}
 
-        {card.run && matchingRun?.worktree && (
+        {card.run && matchingRun?.worktree && gcRunAvailable && (
           <Button
             size="sm"
             variant="ghost"
