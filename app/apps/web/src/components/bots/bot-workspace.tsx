@@ -124,6 +124,7 @@ import {
   suggestionStatus,
 } from "../composer/suggestion-menu";
 import { applyTrigger, detectTrigger, rankCommands } from "../composer/trigger";
+import type { BotAnswerView } from "./bot-answer";
 import { BotAvatarEditor } from "./bot-avatar-editor";
 import {
   applyWorkBoardSnapshot,
@@ -166,6 +167,7 @@ import {
   toneSurfaceStyle,
 } from "./bot-design-tokens";
 import { BotForgottenMemory } from "./bot-forgotten-memory";
+import { BotHelpersPanel } from "./bot-helpers-panel";
 import { BotMemoryPanel } from "./bot-memory-panel";
 import { BotMessageMenu, type BotMessageMenuTarget, messageMenuPlace } from "./bot-message-menu";
 import { BotMessageSearch, type BotMessageSearchHandle } from "./bot-message-search";
@@ -332,6 +334,7 @@ export interface BotRosterItem {
   effectiveWriteScope?: BotEffectiveWriteScopeView;
   subagentConfigStatus?: BotSubagentConfigStatus;
   soulSha256: string;
+  answer?: BotAnswerView;
   modelLabel: string;
   harnessLabel: string;
   instructionsMd?: string | null;
@@ -2149,6 +2152,14 @@ export function BotWorkspace({
 
   const activeBotConversationId =
     activeConversationId?.trim() || chronologicalMessages.at(-1)?.conversationId?.trim() || null;
+  const messageSearchKey = useMemo(
+    () => JSON.stringify([activeBot?.botId, activeBotConversationId]),
+    [activeBot?.botId, activeBotConversationId],
+  );
+  const avatarEditorKey = useMemo(
+    () => JSON.stringify([activeBot?.botId, draftEpoch]),
+    [activeBot?.botId, draftEpoch],
+  );
   const streamConversationId = streamingChatMessage?.conversationId?.trim() || null;
   const scopedStreamingChatMessage =
     streamingChatMessage &&
@@ -2715,7 +2726,10 @@ export function BotWorkspace({
     token: string;
   } | null>(null);
   const deliveryLocked = botSendLocked || promptLocked || disconnected || estopActive;
-  const deliveryOwner = JSON.stringify([effectiveRoomId, scope, draftEpoch, deliveryLocked]);
+  const deliveryOwner = useMemo(
+    () => JSON.stringify([effectiveRoomId, scope, draftEpoch, deliveryLocked]),
+    [effectiveRoomId, scope, draftEpoch, deliveryLocked],
+  );
   useLayoutEffect(() => {
     void deliveryOwner;
     setResumeOffer(null);
@@ -3798,7 +3812,7 @@ export function BotWorkspace({
                 </div>
                 <BotMessageSearch
                   ref={messageSearchRef}
-                  key={JSON.stringify([activeBot.botId, activeBotConversationId])}
+                  key={messageSearchKey}
                   botId={activeBot.botId}
                   conversationId={activeBotConversationId}
                   messages={chronologicalMessages}
@@ -4181,7 +4195,7 @@ export function BotWorkspace({
                         <p className="mb-1.5 text-[10px] font-bold tracking-[0.08em] text-muted-foreground uppercase">
                           사람 확인이 필요한 경우
                         </p>
-                        <p className="text-[11px]">봇 실행을 멈추고 사람의 확인을 기다립니다.</p>
+                        <p className="text-[length:var(--t-2xs)]">봇 실행을 멈추고 사람의 확인을 기다립니다.</p>
                       </div>
                     </div>
                   </div>
@@ -4800,7 +4814,7 @@ export function BotWorkspace({
                   data-testid="bot-starter-chips"
                   className="flex flex-col gap-1.5 px-3.5 pb-2.5"
                 >
-                  <p className="text-[10.5px] font-medium text-muted-foreground">
+                  <p className="text-[length:var(--t-2xs)] font-medium text-muted-foreground">
                     {t("bots.workspace.startersHeading")}
                   </p>
                   <div className="flex flex-wrap gap-1.5">
@@ -6537,7 +6551,7 @@ export function BotWorkspace({
                     </div>
                   </div>
                   <BotAvatarEditor
-                    key={JSON.stringify([activeBot.botId, draftEpoch])}
+                    key={avatarEditorKey}
                     botId={activeBot.botId}
                     name={activeBot.name}
                     seed={activeBot.avatarSeed ?? `${activeBot.botId}:${activeBot.name}`}
@@ -6775,7 +6789,16 @@ export function BotWorkspace({
                 <BotRoutingPanel
                   key={activeBot.botId}
                   botId={activeBot.botId}
+                  answer={activeBot.answer}
                   estopActive={changesLocked}
+                  onAnswerChanged={onRefreshWorkspace}
+                />
+
+                <BotHelpersPanel
+                  key={`helpers:${activeBot.botId}`}
+                  botId={activeBot.botId}
+                  readOnly={changesLocked || bootHold}
+                  onSaved={() => onRefreshWorkspace?.()}
                 />
 
                 <details

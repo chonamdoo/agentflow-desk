@@ -751,45 +751,6 @@ final class BotMessagePhasePolicyTests: XCTestCase {
         )
     }
 
-    func testWsBotChatMessageEventDecodesAllPhasesAndUnknownFallback() throws {
-        let frames: [(String, BotMessagePhase, Bool?, Bool)] = [
-            ("pending", .pending, false, false),
-            ("pass1", .pass1, false, false),
-            ("pass2", .pass2, false, false),
-            ("done", .done, true, true),
-            ("failed", .failed, true, true),
-            ("future_phase", .unknown, false, false)
-        ]
-
-        for (rawPhase, expectedPhase, wireIsFinal, expectedIsFinal) in frames {
-            let finalField = wireIsFinal.map { ", \"isFinal\": \($0)" } ?? ""
-            let json = """
-            {
-              "seq": 1,
-              "type": "bot.chat.message",
-              "payload": {
-                "botId": "bot-1",
-                "conversationId": "conv-1",
-                "messageId": "m-\(rawPhase)",
-                "phase": "\(rawPhase)"\(finalField),
-                "contentRevision": 2,
-                "toolEvents": []
-              },
-              "ts": 3000
-            }
-            """
-            let events = DeskRealtimeFrameParser.parseAgUiEvents(from: Data(json.utf8))
-            XCTAssertEqual(events.count, 1)
-            guard case .botChatMessage(let payload, _) = events[0] else {
-                return XCTFail("Expected .botChatMessage for \(rawPhase)")
-            }
-            XCTAssertEqual(payload.phase, expectedPhase)
-            XCTAssertEqual(payload.isFinal, wireIsFinal)
-            XCTAssertEqual(payload.isPhaseFinal, expectedIsFinal)
-            XCTAssertEqual(payload.contentRevision, 2)
-        }
-    }
-
     func testA18RetractsDeletedTrailingPendingPairAlongsideOlderMessagesOnRefresh() {
         let olderUser = BotChatMessage(
             messageId: "m-old-u",

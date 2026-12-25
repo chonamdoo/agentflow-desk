@@ -424,10 +424,30 @@ sealed interface DeskRealtimeEvent {
     ) : DeskRealtimeEvent
 
     @Immutable
+    data class ReportedTodoUpdated(
+        val sessionId: String,
+        val todoList: ReportedTodoList,
+        override val timestampEpochMs: Long,
+    ) : DeskRealtimeEvent
+
+    @Immutable
+    data class SessionToolApprovalsChanged(
+        val sessionId: String,
+        override val timestampEpochMs: Long,
+    ) : DeskRealtimeEvent
+
+    @Immutable
     data class SubagentItemUpdated(
         val sessionId: String,
         val eventType: String,
         val item: SubagentItem,
+        override val timestampEpochMs: Long,
+    ) : DeskRealtimeEvent
+
+    @Immutable
+    data class BotPageUpdated(
+        val botId: String,
+        val pageId: String,
         override val timestampEpochMs: Long,
     ) : DeskRealtimeEvent
 

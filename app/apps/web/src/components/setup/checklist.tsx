@@ -97,7 +97,7 @@ function CheckDetails({ check }: { check: SetupCheck }) {
               const code = b.code ?? "unknown";
               return (
                 <li key={b.path} className="break-all" data-code={code}>
-                  <Chip className="t-3xs mr-1 py-px px-2 font-normal">
+                  <Chip className="t-3xs mr-1 py-0 px-2 font-normal">
                     {t(BROKEN_CODE_LABEL[code])}
                   </Chip>
                   <code className="font-mono">{b.path}</code> {b.reason}

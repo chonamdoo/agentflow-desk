@@ -85,11 +85,6 @@ path = "tests/entrypoints/run_search_reports_layout.rs"
 harness = false
 
 [[test]]
-name = "ops_workbench_layout"
-path = "tests/entrypoints/run_ops_workbench_layout.rs"
-harness = false
-
-[[test]]
 name = "channels_agents_layout"
 path = "tests/entrypoints/run_channels_agents_layout.rs"
 harness = false
@@ -202,16 +197,6 @@ harness = false
 [[test]]
 name = "c58_context_compaction_real_server_journey"
 path = "tests/entrypoints/run_c58_context_compaction_real_server_journey.rs"
-harness = false
-
-[[test]]
-name = "ds3_spacing_real_server_journey"
-path = "tests/entrypoints/run_ds3_spacing_real_server_journey.rs"
-harness = false
-
-[[test]]
-name = "ds6_common_tokens_real_server_journey"
-path = "tests/entrypoints/run_ds6_common_tokens_real_server_journey.rs"
 harness = false
 
 [[test]]

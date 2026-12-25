@@ -8,6 +8,7 @@ license = "MIT OR Apache-2.0"
 workspace = true
 
 [features]
+synthetic-provider = ["af-protocol/synthetic-provider"]
 test-support = ["rusqlite/functions"]
 
 [dependencies]
@@ -25,3 +26,8 @@ uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
 af-desk-db = { path = ".", features = ["test-support"] }
+
+[[test]]
+name = "all"
+path = "tests/suite/all.rs"
+test = false

@@ -4,6 +4,7 @@ import {
   type ProviderAccountsListResponse,
   type SetupStatus,
   splitSender,
+  UNKNOWN_ITEM_NOTICE,
 } from "@codeden/contracts";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import {
@@ -120,8 +121,17 @@ export function TodoCard({ item }: { item: ItemOf<"todo_list"> }) {
   );
 }
 
+function unknownKindOf({ data }: ItemOf<"notice">) {
+  return data && typeof data === "object" && "kind" in data && typeof data.kind === "string"
+    ? data.kind
+    : null;
+}
+
 /** Typed notices render as slim, quiet rows. */
 export function NoticeCard({ item }: { item: ItemOf<"notice"> }) {
+  const { t } = useI18n();
+  const unknown = item.code === UNKNOWN_ITEM_NOTICE ? unknownKindOf(item) : null;
+  const code = unknown ?? item.code;
   const warn = item.level === "warning";
   const Icon = warn ? AlertTriangle : Info;
   return (
@@ -134,10 +144,8 @@ export function NoticeCard({ item }: { item: ItemOf<"notice"> }) {
       )}
     >
       <Icon className="size-3.5 shrink-0" />
-      <span className="min-w-0 truncate">{item.message}</span>
-      {item.code && (
-        <span className="ml-auto shrink-0 font-mono text-3xs opacity-60">{item.code}</span>
-      )}
+      <span className="min-w-0 truncate">{unknown ? t("thread.item.unknown") : item.message}</span>
+      {code && <span className="ml-auto shrink-0 font-mono text-3xs opacity-60">{code}</span>}
     </div>
   );
 }
@@ -350,7 +358,7 @@ function AuthenticationCard({ sessionId, item, retryTurnId }: ErrorCardProps) {
         {active && !scopedLogin && !noLogin && (tool || verified) && !retry.isSuccess && (
           <Button
             type="button"
-            className="h-auto min-h-10 rounded-[11px] px-4 py-2.5 text-sm leading-[1.6] font-[650] tracking-normal pointer-coarse:min-h-11"
+            className="h-auto min-h-10 rounded-[var(--r-button)] px-4 py-2.5 text-sm leading-[1.6] font-[650] tracking-normal pointer-coarse:min-h-11"
             disabled={offline || loginCommand.isPending || retry.isPending}
             onClick={verified ? resend : signIn}
           >
