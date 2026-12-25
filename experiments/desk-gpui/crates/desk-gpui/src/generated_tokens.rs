@@ -7,12 +7,12 @@ pub mod border {
 }
 
 pub mod radius {
-    pub const XS: f32 = 5.0;
-    pub const SM: f32 = 7.0;
-    pub const MD: f32 = 9.0;
-    pub const LG: f32 = 12.0;
-    pub const XL: f32 = 16.0;
-    pub const XXL: f32 = 22.0;
+    pub const XS: f32 = 4.0;
+    pub const SM: f32 = 6.0;
+    pub const MD: f32 = 10.0;
+    pub const LG: f32 = 16.0;
+    pub const XL: f32 = 20.0;
+    pub const XXL: f32 = 24.0;
     pub const PILL: f32 = 999.0;
 
     pub const RADIUS_SCALE: [f32; 7] = [XS, SM, MD, LG, XL, XXL, PILL];
@@ -46,38 +46,38 @@ pub mod component_size {
     pub const ICON_MD: f32 = 16.0;
     pub const ICON_LG: f32 = 20.0;
     pub const CONTROL_SM: f32 = 28.0;
-    pub const CONTROL_MD: f32 = 34.0;
+    pub const CONTROL_MD: f32 = 36.0;
     pub const CONTROL_LG: f32 = 44.0;
     pub const AVATAR_SM: f32 = 24.0;
     pub const AVATAR_MD: f32 = 32.0;
-    pub const COMPOSER_MAX_WIDTH: f32 = 780.0;
+    pub const COMPOSER_MAX_WIDTH: f32 = 680.0;
     pub const COMPOSER_MIN_HEIGHT: f32 = 108.0;
-    pub const BUTTON_RADIUS: f32 = 12.0;
-    pub const COMPOSER_RADIUS: f32 = 16.0;
+    pub const BUTTON_RADIUS: f32 = 10.0;
+    pub const COMPOSER_RADIUS: f32 = 20.0;
     pub const COMPOSER_BUTTON: f32 = 36.0;
-    pub const COMPOSER_COMPACT_BUTTON: f32 = 40.0;
+    pub const COMPOSER_COMPACT_BUTTON: f32 = 36.0;
     pub const COMPOSER_PANEL: f32 = 342.0;
 }
 
 pub mod type_scale {
-    pub const HERO: f32 = 40.0;
-    pub const LH_HERO: f32 = 44.0;
-    pub const DISPLAY: f32 = 27.0;
-    pub const LH_DISPLAY: f32 = 34.0;
-    pub const H2: f32 = 19.0;
+    pub const HERO: f32 = 24.0;
+    pub const LH_HERO: f32 = 32.0;
+    pub const DISPLAY: f32 = 24.0;
+    pub const LH_DISPLAY: f32 = 32.0;
+    pub const H2: f32 = 18.0;
     pub const LH_H2: f32 = 26.0;
     pub const MESSAGE: f32 = 16.0;
-    pub const LH_MESSAGE: f32 = 26.4;
-    pub const TITLE: f32 = 15.5;
-    pub const LH_TITLE: f32 = 22.0;
+    pub const LH_MESSAGE: f32 = 26.0;
+    pub const TITLE: f32 = 16.0;
+    pub const LH_TITLE: f32 = 24.0;
     pub const BODY: f32 = 14.0;
     pub const LH_BODY: f32 = 22.0;
-    pub const UI: f32 = 12.5;
-    pub const LH_UI: f32 = 18.0;
-    pub const XS2: f32 = 11.0;
-    pub const LH_XS2: f32 = 15.0;
-    pub const XS3: f32 = 10.0;
-    pub const LH_XS3: f32 = 13.0;
+    pub const UI: f32 = 13.0;
+    pub const LH_UI: f32 = 20.0;
+    pub const XS2: f32 = 12.0;
+    pub const LH_XS2: f32 = 18.0;
+    pub const XS3: f32 = 12.0;
+    pub const LH_XS3: f32 = 18.0;
 
     pub const TYPE_SCALE: [(f32, f32); 9] = [
         (XS3, LH_XS3),

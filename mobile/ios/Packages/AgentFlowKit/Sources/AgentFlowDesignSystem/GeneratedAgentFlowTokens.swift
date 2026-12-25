@@ -3,12 +3,12 @@ import Foundation
 import SwiftUI
 
 enum GeneratedAgentFlowRadius {
-    static let xs: CGFloat = 8
-    static let sm: CGFloat = 10
-    static let md: CGFloat = 15
-    static let lg: CGFloat = 18
+    static let xs: CGFloat = 4
+    static let sm: CGFloat = 6
+    static let md: CGFloat = 10
+    static let lg: CGFloat = 16
     static let xl: CGFloat = 20
-    static let xl2: CGFloat = 28
+    static let xl2: CGFloat = 24
     static let pill: CGFloat = 999
 }
 
@@ -42,22 +42,22 @@ enum GeneratedAgentFlowComponentSize {
     static let iconMd: CGFloat = 16
     static let iconLg: CGFloat = 20
     static let controlSm: CGFloat = 32
-    static let controlMd: CGFloat = 48
+    static let controlMd: CGFloat = 44
     static let controlLg: CGFloat = 48
     static let avatarSm: CGFloat = 24
     static let avatarMd: CGFloat = 34
-    static let composerMaxWidth: CGFloat = 780
+    static let composerMaxWidth: CGFloat = 680
     static let composerMinHeight: CGFloat = 108
-    static let composerRadius: CGFloat = 16
+    static let composerRadius: CGFloat = 20
     static let composerButton: CGFloat = 44
     static let composerCompactButton: CGFloat = 44
     static let composerPanel: CGFloat = 342
 }
 
 enum GeneratedAgentFlowTypeSize {
-    static let hero: CGFloat = 34
-    static let display: CGFloat = 28
-    static let h2: CGFloat = 20
+    static let hero: CGFloat = 24
+    static let display: CGFloat = 24
+    static let h2: CGFloat = 18
     static let title: CGFloat = 16
     static let body: CGFloat = 16
     static let ui: CGFloat = 15

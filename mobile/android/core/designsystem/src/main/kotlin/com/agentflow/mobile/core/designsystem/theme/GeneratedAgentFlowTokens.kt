@@ -5,10 +5,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
 internal object GeneratedAgentFlowRadius {
-    val xs = 6.dp
-    val sm = 8.dp
-    val md = 12.dp
-    val lg = 15.dp
+    val xs = 4.dp
+    val sm = 6.dp
+    val md = 10.dp
+    val lg = 16.dp
     val xl = 20.dp
     val xxl = 24.dp
     val pill = 999.dp
@@ -44,35 +44,35 @@ internal object GeneratedAgentFlowComponentSize {
     val iconMd = 16.dp
     val iconLg = 20.dp
     val controlSm = 32.dp
-    val controlMd = 48.dp
+    val controlMd = 44.dp
     val controlLg = 50.dp
     val avatarSm = 24.dp
     val avatarMd = 32.dp
-    val composerMaxWidth = 780.dp
+    val composerMaxWidth = 680.dp
     val composerMinHeight = 108.dp
-    val composerRadius = 16.dp
+    val composerRadius = 20.dp
     val composerButton = 44.dp
     val composerCompactButton = 44.dp
     val composerPanel = 342.dp
 }
 
 internal object GeneratedAgentFlowTypeScale {
-    val heroSize = 36.sp
-    val heroLineHeight = 42.sp
-    val displaySize = 25.sp
-    val displayLineHeight = 31.sp
-    val h2Size = 19.sp
+    val heroSize = 24.sp
+    val heroLineHeight = 32.sp
+    val displaySize = 24.sp
+    val displayLineHeight = 32.sp
+    val h2Size = 18.sp
     val h2LineHeight = 26.sp
-    val titleSize = 15.sp
-    val titleLineHeight = 21.sp
+    val titleSize = 16.sp
+    val titleLineHeight = 24.sp
     val bodySize = 16.sp
-    val bodyLineHeight = 25.sp
-    val uiSize = 14.sp
-    val uiLineHeight = 20.sp
-    val xs2Size = 12.sp
-    val xs2LineHeight = 17.sp
-    val xs3Size = 11.sp
-    val xs3LineHeight = 15.sp
+    val bodyLineHeight = 26.sp
+    val uiSize = 15.sp
+    val uiLineHeight = 22.sp
+    val xs2Size = 13.sp
+    val xs2LineHeight = 20.sp
+    val xs3Size = 12.sp
+    val xs3LineHeight = 18.sp
 }
 
 internal object GeneratedAgentFlowDarkColors {
