@@ -999,6 +999,7 @@ async fn spot_check_rejects_invalid_requests_and_missing_samples_without_writing
         }
         let (st, after) = http_req(port, Method::GET, &detail, None).await;
         assert_eq!(st, StatusCode::OK);
+        item["postMerge"] = Value::Null;
         assert_eq!(after["item"], item);
         assert_eq!(after["updatedAt"], before["updatedAt"]);
     }

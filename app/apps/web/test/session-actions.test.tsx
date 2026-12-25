@@ -299,7 +299,7 @@ describe("useSessionActions", () => {
     expect(options.action.label).toBe("Push the branch first");
     expect(options.cancel.label).toBe("Delete anyway");
     options.action.onClick();
-    await waitFor(() => expect(push).toHaveBeenCalledWith("s-deps", {}));
+    await waitFor(() => expect(push).toHaveBeenCalledWith("s-deps", { branch: "codeden/fix" }));
     await waitFor(() => expect(archive).toHaveBeenCalledTimes(2));
     expect(archive).toHaveBeenLastCalledWith("s-deps", { force: false });
     options.cancel.onClick();

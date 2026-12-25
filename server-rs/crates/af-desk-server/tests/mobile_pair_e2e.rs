@@ -1978,11 +1978,32 @@ async fn c35_mobile_ws_pty_runner_mcp_and_ticket_scope_boundaries_enforce_403_wi
     let srv = spawn_isolated_pair_server(&root, test_config(&data_dir, &lock_dir)).await;
     let port = srv.port();
 
-    let pair_token = |scope: String, device_id: String, is_qa_node: bool| async move {
+    let (st_project, project) = send_http(
+        port,
+        "POST",
+        "/api/projects",
+        None,
+        Some(TEST_TOKEN),
+        Some(&json!({ "name": "scoped phone", "path": root })),
+    )
+    .await;
+    assert_eq!(st_project, StatusCode::CREATED, "{project}");
+    let project_id = project["project"]["id"]
+        .as_str()
+        .or_else(|| project["id"].as_str())
+        .unwrap_or_else(|| panic!("project id: {project}"))
+        .to_string();
+
+    let pair_token = |scope: String,
+                      device_id: String,
+                      is_qa_node: bool,
+                      project_id: Option<String>| async move {
         let mut req_body = json!({ "allowLoopback": true, "scope": scope });
         if is_qa_node {
             req_body["nodeId"] = json!(device_id);
-            req_body["projectIds"] = json!(["proj-qa-ws"]);
+        }
+        if let Some(project_id) = project_id {
+            req_body["projectIds"] = json!([project_id]);
         }
         let (st, issued) = send_http(
             port,
@@ -2024,15 +2045,37 @@ async fn c35_mobile_ws_pty_runner_mcp_and_ticket_scope_boundaries_enforce_403_wi
         "mobile:readonly".to_string(),
         "dev-ro-pty".to_string(),
         false,
+        None,
     )
     .await;
     let standard_tok = pair_token(
         "mobile:standard".to_string(),
         "dev-std-pty".to_string(),
         false,
+        None,
     )
     .await;
-    let qa_node_tok = pair_token("qa:node".to_string(), "qa-node-pty".to_string(), true).await;
+    let scoped_readonly_tok = pair_token(
+        "mobile:readonly".to_string(),
+        "dev-ro-scoped-pty".to_string(),
+        false,
+        Some(project_id.clone()),
+    )
+    .await;
+    let scoped_standard_tok = pair_token(
+        "mobile:standard".to_string(),
+        "dev-std-scoped-pty".to_string(),
+        false,
+        Some(project_id),
+    )
+    .await;
+    let qa_node_tok = pair_token(
+        "qa:node".to_string(),
+        "qa-node-pty".to_string(),
+        true,
+        Some("proj-qa-ws".to_string()),
+    )
+    .await;
 
     let marker_path = root.join("pty-spawn-marker");
     let marker_bin = root.join("mark-pty.sh");
@@ -2062,6 +2105,96 @@ async fn c35_mobile_ws_pty_runner_mcp_and_ticket_scope_boundaries_enforce_403_wi
         .expect("readonly ws ticket")
         .to_string();
     let pty_with_ticket = format!("{pty_path}&ticket={ro_ticket}");
+
+    let mut owner_shell = connect_ws(
+        &format!("ws://127.0.0.1:{port}/ws/pty?command=/bin/sh&cols=80&rows=24"),
+        Some(TEST_TOKEN),
+    )
+    .await
+    .expect("owner terminal");
+    assert_eq!(read_frame(&mut owner_shell).await["type"], "pty.ready");
+    let opened = tokio::time::timeout(Duration::from_secs(5), owner_shell.next())
+        .await
+        .expect("opened timeout")
+        .expect("opened frame")
+        .expect("opened message");
+    let opened: Value = serde_json::from_str(
+        opened
+            .to_text()
+            .expect("opened text")
+            .strip_prefix('\u{0000}')
+            .expect("control frame"),
+    )
+    .expect("opened json");
+    let owner_pty_id = opened["ptyId"].as_str().expect("ptyId");
+
+    for (token, label) in [
+        (standard_tok.as_str(), "standard"),
+        (scoped_standard_tok.as_str(), "project-scoped standard"),
+        (readonly_tok.as_str(), "readonly"),
+        (scoped_readonly_tok.as_str(), "project-scoped readonly"),
+    ] {
+        let (st, body) = send_http(
+            port,
+            "POST",
+            "/api/auth/ws-ticket",
+            None,
+            Some(token),
+            Some(&json!({})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{label} ws-ticket: {body}");
+        let ticket = body["ticket"].as_str().expect("ws ticket").to_string();
+        let query = pty_path.split_once('?').expect("pty query").1;
+
+        for path in [
+            pty_path.clone(),
+            format!("{pty_path}&ticket={ticket}"),
+            format!("/ws/pty/attach?{query}"),
+            format!("/ws/%70ty?{query}"),
+            format!("/ws/x/../pty?{query}"),
+            format!("/ws/pty?ptyId={owner_pty_id}"),
+        ] {
+            let (status, head, raw_body) =
+                send_raw_ws_upgrade_full(port, "GET", &path, token).await;
+            assert_eq!(status, 403, "{label} {path}: {head}\n{raw_body}");
+            let parsed: Value = serde_json::from_str(&raw_body)
+                .unwrap_or_else(|err| panic!("{label} {path}: {raw_body:?}: {err}"));
+            assert_eq!(parsed["error"]["code"], "forbidden", "{label} {path}");
+
+            let (status, head, raw_body) =
+                send_raw_ws_upgrade_full(port, "HEAD", &path, token).await;
+            assert_eq!(status, 403, "{label} HEAD {path}: {head}");
+            assert!(raw_body.is_empty(), "{label} HEAD {path}: {raw_body}");
+
+            let (status, body) = send_http(port, "GET", &path, None, Some(token), None).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{label} plain {path}");
+            assert_eq!(body["error"]["code"], "forbidden", "{label} plain {path}");
+        }
+
+        for path in [
+            format!("{pty_path}&ticket={ticket}"),
+            format!("/ws/pty/attach?{query}&ticket={ticket}"),
+        ] {
+            let (status, head, stream) = send_raw_ws_upgrade_head(port, "GET", &path, None).await;
+            drop(stream);
+            assert_eq!(status, 401, "{label} ticket only {path}: {head}");
+        }
+
+        let mut bearer_ws = connect_ws(&format!("ws://127.0.0.1:{port}/ws"), Some(token))
+            .await
+            .unwrap_or_else(|status| panic!("{label} /ws must stay open: {status}"));
+        assert_eq!(read_frame(&mut bearer_ws).await["type"], "hello", "{label}");
+        let mut ticket_ws = connect_ws(&format!("ws://127.0.0.1:{port}/ws?ticket={ticket}"), None)
+            .await
+            .unwrap_or_else(|status| panic!("{label} /ws?ticket must stay open: {status}"));
+        assert_eq!(read_frame(&mut ticket_ws).await["type"], "hello", "{label}");
+    }
+    assert!(
+        !marker_path.exists(),
+        "no phone may start a terminal process"
+    );
+    drop(owner_shell);
 
     for (path, token, label) in [
         (pty_path.as_str(), readonly_tok.as_str(), "readonly /ws/pty"),
@@ -2174,22 +2307,6 @@ async fn c35_mobile_ws_pty_runner_mcp_and_ticket_scope_boundaries_enforce_403_wi
         send_http(port, "GET", "/api/health", None, Some(&qa_node_tok), None).await;
     assert_eq!(st_qa_health, StatusCode::OK);
 
-    let noop_bin = root.join("noop-pty.sh");
-    fs::write(&noop_bin, "#!/bin/sh\nexit 0\n").expect("write noop script");
-    fs::set_permissions(&noop_bin, fs::Permissions::from_mode(0o755)).expect("chmod noop");
-    let (std_pty_st, std_pty_head, std_pty_stream) = send_raw_ws_upgrade_head(
-        port,
-        "GET",
-        &format!("/ws/pty?command={}&cols=80&rows=24", noop_bin.display()),
-        Some(&standard_tok),
-    )
-    .await;
-    drop(std_pty_stream);
-    assert_eq!(
-        std_pty_st, 101,
-        "mobile:standard /ws/pty must stay allowed per canonical scope contract: {std_pty_head}"
-    );
-
     let (owner_pty_st, owner_pty_head, owner_pty_stream) =
         send_raw_ws_upgrade_head(port, "GET", &pty_path, Some(TEST_TOKEN)).await;
     assert_eq!(
@@ -2204,6 +2321,33 @@ async fn c35_mobile_ws_pty_runner_mcp_and_ticket_scope_boundaries_enforce_403_wi
     assert!(
         marker_path.exists(),
         "desktop:owner /ws/pty positive control must execute marker script"
+    );
+
+    fs::remove_file(&marker_path).expect("reset marker");
+    let ui_authority = format!("{}:{port}", srv.ui_host());
+    let mut web_req = format!("ws://127.0.0.1:{port}{pty_path}")
+        .into_client_request()
+        .expect("web terminal request");
+    for (name, value) in [
+        ("host", ui_authority.clone()),
+        ("origin", format!("http://{ui_authority}")),
+        ("cookie", format!("codeden_token_{port}={TEST_TOKEN}")),
+    ] {
+        web_req
+            .headers_mut()
+            .insert(name, value.parse().expect("web header"));
+    }
+    let (web_terminal, _) = tokio_tungstenite::connect_async(web_req)
+        .await
+        .expect("web owner terminal must open");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !marker_path.exists() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    drop(web_terminal);
+    assert!(
+        marker_path.exists(),
+        "web owner terminal must execute marker script"
     );
 
     shutdown_server(srv).await;

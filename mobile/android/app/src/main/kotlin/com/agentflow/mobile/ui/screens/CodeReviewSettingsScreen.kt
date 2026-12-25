@@ -41,7 +41,6 @@ import com.agentflow.mobile.core.designsystem.components.StatusPill
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
-import com.agentflow.mobile.core.model.AccountFailoverProvider
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.ParityPermissionPolicy
@@ -63,9 +62,6 @@ private data class ReviewPicker(
     val selected: String?,
     val pick: (String) -> Unit,
 )
-
-private fun providerLabel(provider: String): String =
-    AccountFailoverProvider.fromWire(provider)?.displayName ?: provider
 
 @Composable
 internal fun CodeReviewSettingsRoute(
@@ -360,9 +356,9 @@ internal fun CodeReviewSettingsScreen(
         item { SectionLabel("리뷰어 상태") }
         status.units.forEach { unit ->
             item(key = "unit-${unit.provider}") {
-                val badges = ReviewPolicyDrafts.lifecycleBadges(unit, state.context?.accounts.orEmpty(), state.context?.windows.orEmpty(), state.attempts)
-                DsCard(Modifier.testTag("code-review-unit-${ReviewPolicyDrafts.normalizeProvider(unit.provider)}")) {
-                    Text(providerLabel(unit.provider), style = MaterialTheme.typography.titleSmall, color = tokens.fg)
+                val badges = ReviewPolicyDrafts.lifecycleBadges(unit, state.context?.accounts.orEmpty(), state.context?.windows.orEmpty(), state.attempts, status.providers)
+                DsCard(Modifier.testTag("code-review-unit-${status.providers.keyOf(unit.provider)}")) {
+                    Text(status.providers.nameOf(unit.provider), style = MaterialTheme.typography.titleSmall, color = tokens.fg)
                     badges.forEach { badge ->
                         Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u)) {
                             StatusPill(badge.label, badge.tone)
@@ -445,6 +441,7 @@ private fun CandidateRows(
     edit: CandidateEdit,
 ) {
     val tokens = AgentFlowTokens.colors
+    val providers = status.providers
     val accounts = ReviewPolicyDrafts.accountOptions(ReviewPolicyDrafts.unitFor(status, candidate.provider))
     val models = ReviewPolicyDrafts.modelsFor(status, candidate.provider)
     val efforts = ReviewPolicyDrafts.effortsFor(status, candidate.provider, candidate.model)
@@ -461,9 +458,9 @@ private fun CandidateRows(
         SettingsRow(
             "에이전트",
             modifier = Modifier.testTag("$tag-provider"),
-            subtitle = providerLabel(candidate.provider),
+            subtitle = providers.nameOf(candidate.provider),
             onClick = if (editable) ({
-                open("에이전트", status.units.map { it.provider to providerLabel(it.provider) + if (it.usable) "" else " · 사용 불가" }, candidate.provider) { edit.apply(it, null, null, null) }
+                open("에이전트", status.units.map { it.provider to providers.nameOf(it.provider) + if (it.usable) "" else " · 사용 불가" }, candidate.provider) { edit.apply(it, null, null, null) }
             }) else null,
         )
         SettingsRow(

@@ -8,10 +8,11 @@ import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useClient } from "@/lib/api";
 import { automationKeys, useAutomations, useAutomationTemplates } from "@/lib/automations";
+import { useI18n } from "@/lib/i18n";
 import { useProject } from "@/lib/queries";
 import { cn } from "@/lib/utils";
 import { triggerIcon } from "./automation-row";
-import { ACTION_LABEL, describeTrigger, OVERLAP_LABEL, TRIGGER_TYPE_LABEL } from "./meta";
+import { describeTrigger, TRIGGER_TYPE_LABEL } from "./meta";
 
 const TEMPLATE_SKELETON_KEYS = ["sk-1", "sk-2", "sk-3", "sk-4", "sk-5", "sk-6"] as const;
 
@@ -30,6 +31,7 @@ function TemplateCard({
   busy: boolean;
   projectId: string;
 }) {
+  const { t } = useI18n();
   const Icon = triggerIcon[template.trigger.type];
   return (
     <div className="card flex flex-col p-4" data-testid="template-card" data-template={template.id}>
@@ -58,9 +60,11 @@ function TemplateCard({
         <span className="chip t-3xs py-0.5 px-2" data-trigger-chip={template.trigger.type}>
           {TRIGGER_TYPE_LABEL[template.trigger.type]}
         </span>
-        <span className="chip t-3xs py-0.5 px-2">{ACTION_LABEL[template.action.type]}</span>
         <span className="chip t-3xs py-0.5 px-2">
-          {OVERLAP_LABEL[template.guards.overlapPolicy]}
+          {t(`automations.action.${template.action.type}`)}
+        </span>
+        <span className="chip t-3xs py-0.5 px-2">
+          {t(`automations.guards.${template.guards.overlapPolicy}`)}
         </span>
         {template.requiresGithub && (
           <span className="chip t-3xs py-0.5 px-2">

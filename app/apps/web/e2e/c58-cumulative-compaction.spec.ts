@@ -13,11 +13,13 @@ function writeDeterministicUsageStub(base: string, callLogPath: string): string 
   mkdirSync(base, { recursive: true });
   const scriptPath = join(base, "usage-compaction-stub.mjs");
   const scriptSource = `
-import { appendFileSync } from "node:fs";
+import { appendFileSync, readFileSync } from "node:fs";
 import readline from "node:readline";
 
 const args = process.argv.slice(2);
-const joined = args.join(" ");
+const versionAsked = args.includes("--version") || args.includes("-v");
+const stdin = args[0] === "acp" || versionAsked ? "" : readFileSync(0, "utf8");
+const joined = args.join(" ") + "\\n" + stdin;
 const callLog = ${JSON.stringify(callLogPath)};
 
 if (!args.includes("--version") && !args.includes("-v")) {
@@ -242,18 +244,24 @@ async function openDetailsTab(page: Page, isTouch: boolean) {
   await expect(reading).toBeVisible();
 }
 
-test("surfaces visible cumulative tokens on 390px and 1280px, hides unsupported compact-now, and persists compaction override/release across restart", async ({
+test("surfaces visible cumulative tokens on 390px and 1280px, offers compact-now for every provider, and persists compaction override/release across restart", async ({
   browser,
 }) => {
   test.setTimeout(180_000);
   const tmp = mkdtempSync(join(tmpdir(), "af-860-e2e-"));
   const callLog = join(tmp, "provider-calls.jsonl");
   const server: E2eServer = await startE2eServer({
-    env: (base, env) => ({
-      ...env,
-      AFDESK_TEST_PROVIDER_BIN: writeDeterministicUsageStub(join(base, "stub"), callLog),
-      AFDESK_DISABLE_LIVE_MODEL_DISCOVERY: "1",
-    }),
+    env: (base, env) => {
+      const stub = writeDeterministicUsageStub(join(base, "stub"), callLog);
+      return {
+        ...env,
+        AFDESK_TEST_PROVIDER_BIN: stub,
+        AFDESK_TEST_DISCOVERY_BIN_CLAUDE: stub,
+        AFDESK_TEST_DISCOVERY_BIN_CODEX: stub,
+        AFDESK_TEST_DISCOVERY_BIN_AGY: stub,
+        AFDESK_DISABLE_LIVE_MODEL_DISCOVERY: "1",
+      };
+    },
   });
 
   try {
@@ -264,8 +272,11 @@ test("surfaces visible cumulative tokens on 390px and 1280px, hides unsupported 
     const snapInit = await fetchJson<{
       runner?: { providers?: Array<{ id: string; capabilities?: { compact?: boolean } }> };
     }>(server.url, "GET", "/snapshot", server.token);
+    expect(snapInit.runner?.providers?.map((provider) => provider.id)).toEqual(
+      expect.arrayContaining(["claude", "codex", "agy"]),
+    );
     for (const provider of snapInit.runner?.providers ?? []) {
-      expect(provider.capabilities?.compact).not.toBe(true);
+      expect(provider.capabilities?.compact).toBe(true);
     }
 
     const { project } = await fetchJson<{ project: { id: string } }>(
@@ -406,7 +417,7 @@ test("surfaces visible cumulative tokens on 390px and 1280px, hides unsupported 
       expect(wideChipText).toContain("$");
       expect(wideCheck.detailsInViewport).toBe(true);
       expect(wideDetailsText).toContain(`${target.expectedTok} · 2 turns`);
-      expect(wideCheck.compactNowCount).toBe(0);
+      expect(wideCheck.compactNowCount).toBe(1);
       await wideCtx.close();
 
       const touchCtx = await browser.newContext({
@@ -1052,6 +1063,19 @@ test("surfaces visible cumulative tokens on 390px and 1280px, hides unsupported 
     }>(server.url, "GET", `/usage/sessions/${encodeURIComponent(claudeSid)}`, server.token);
     expect(usageAfterClearRestart.contextUsage?.compaction?.source).toBe("provider_default");
     expect(usageAfterClearRestart.contextUsage?.compaction?.thresholdPercent ?? null).toBeNull();
+
+    await page.goto(`${server.url}/auth/callback?token=${encodeURIComponent(server.token)}`, {
+      waitUntil: "domcontentloaded",
+    });
+    for (const target of targets) {
+      await page.goto(`${server.url}/sessions/${encodeURIComponent(sessionIds[target.id] ?? "")}`, {
+        waitUntil: "networkidle",
+      });
+      await openDetailsTab(page, false);
+      await page.getByTestId("compact-now").click();
+      await page.getByRole("button", { name: "지금 압축" }).click();
+      await expect(page.getByText("문맥 압축을 요청했습니다"), target.id).toBeVisible();
+    }
 
     await lcCtx.close();
   } finally {
