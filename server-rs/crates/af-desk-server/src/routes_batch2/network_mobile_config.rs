@@ -2971,6 +2971,23 @@ async fn handle_mcp_marketplace(
             Ok(v) => v,
             Err(r) => return Some(*r),
         };
+        let is_intent_install = body
+            .get("intentId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+        if !is_intent_install
+            && (!matches!(ctx.ingress_mode, IngressMode::Local)
+                || !crate::lsp_manager::install::is_local_desktop_owner_actor(ctx.actor))
+        {
+            return Some(json_error_opts(
+                StatusCode::FORBIDDEN,
+                "local_confirmation_required",
+                "Nara에 직접 추가하는 MCP 서버는 로컬 소유자 세션에서만 등록할 수 있습니다.",
+                ctx.csp_host,
+                ctx.skip_csp,
+            ));
+        }
         let vault_ref = ctx.server_state.as_ref().map(|s| s.vault.as_ref());
         let (upsert_payload, vault_warnings) =
             match crate::mcp_marketplace_runtime::prepare_install_payload(

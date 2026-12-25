@@ -200,6 +200,7 @@ done
                 "riskTier": "read_only",
                 "pinnedVersion": "1.0.0",
                 "enabled": true,
+                "confirmedByOwner": true,
                 "specWithoutSecrets": {
                     "type": "stdio",
                     "command": good_stdio.display().to_string(),
@@ -238,6 +239,7 @@ done
                 "riskTier": "read_only",
                 "pinnedVersion": "1.0.0",
                 "enabled": false,
+                "confirmedByOwner": true,
                 "specWithoutSecrets": {
                     "type": "stdio",
                     "command": good_stdio.display().to_string(),
@@ -271,6 +273,7 @@ done
                 "riskTier": "read_only",
                 "pinnedVersion": "1.0.0",
                 "enabled": true,
+                "confirmedByOwner": true,
                 "specWithoutSecrets": {
                     "type": "stdio",
                     "command": good_stdio.display().to_string(),
@@ -298,6 +301,7 @@ done
                 "riskTier": "mutating_requires_approval",
                 "pinnedVersion": "1.0.0",
                 "enabled": true,
+                "confirmedByOwner": true,
                 "specWithoutSecrets": {
                     "type": "http",
                     "url": "https://mcp.example.com/bot-a"
@@ -647,6 +651,7 @@ done
                 "riskTier": "read_only",
                 "pinnedVersion": "1.0.0",
                 "enabled": true,
+                "confirmedByOwner": true,
                 "specWithoutSecrets": {
                     "type": "stdio",
                     "command": bad_enum_script.display().to_string(),
@@ -718,6 +723,7 @@ done
             "riskTier": "read_only",
             "pinnedVersion": "1.0.0",
             "enabled": true,
+            "confirmedByOwner": true,
             "specWithoutSecrets": {
                 "type": "stdio",
                 "command": good_script.display().to_string(),
@@ -1777,6 +1783,7 @@ printf '{{"type":"result","result":"C30_CLAUDE_OK","session_id":"claude-c30-1"}}
                         "riskTier": "read_only",
                         "pinnedVersion": "1.0.0",
                         "enabled": true,
+                        "confirmedByOwner": true,
                         "specWithoutSecrets": {
                             "type": "stdio",
                             "command": mcp_script.display().to_string(),
@@ -1991,6 +1998,7 @@ printf '{{"type":"result","result":"C30_CLAUDE_OK","session_id":"claude-c30-1"}}
                         "riskTier": "write",
                         "pinnedVersion": "1.0.0",
                         "enabled": true,
+                        "confirmedByOwner": true,
                         "specWithoutSecrets": {
                             "type": "stdio",
                             "command": mcp_script.display().to_string(),
@@ -2109,6 +2117,7 @@ printf '{{"type":"result","result":"C30_CLAUDE_OK","session_id":"claude-c30-1"}}
                         "riskTier": "read_only",
                         "pinnedVersion": "1.0.0",
                         "enabled": true,
+                        "confirmedByOwner": true,
                         "specWithoutSecrets": {
                             "type": "stdio",
                             "command": mcp_script.display().to_string(),
@@ -2179,4 +2188,305 @@ printf '{{"type":"result","result":"C30_CLAUDE_OK","session_id":"claude-c30-1"}}
 
         fx.finish().await;
     }
+}
+
+#[tokio::test]
+async fn custom_mcp_install_requires_local_owner_and_confirmation() {
+    let srv = TestServer::start("custom-owner-gate").await;
+    let db = Arc::clone(srv.state.db.as_ref().expect("db"));
+    let secret_val = "synthetic-owner-gate-secret-01";
+    let base_body = json!({
+        "installId": "custom-gated",
+        "catalogId": "custom",
+        "name": "Custom Gated",
+        "transport": "stdio",
+        "specWithoutSecrets": {
+            "type": "stdio",
+            "command": "/usr/bin/true",
+            "args": []
+        },
+        "secrets": { "GATE_TOKEN": secret_val },
+    });
+
+    for confirmation in [None, Some(false)] {
+        let mut body = base_body.clone();
+        if let Some(flag) = confirmation {
+            body["confirmedByOwner"] = json!(flag);
+        }
+        let (st, resp) = srv
+            .send(Method::POST, "/api/mcp-marketplace/install", Some(body))
+            .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{resp}");
+        assert_eq!(
+            resp["error"]["code"], "owner_confirmation_required",
+            "{resp}"
+        );
+    }
+
+    let mut confirmed_body = base_body.clone();
+    confirmed_body["confirmedByOwner"] = json!(true);
+    let confirmed_bytes = serde_json::to_vec(&confirmed_body).expect("encode");
+
+    let denied_callers = [
+        (
+            af_desk_server::auth::IngressMode::SshAttach { attach_port: 49152 },
+            "ssh_attach:session-1",
+        ),
+        (
+            af_desk_server::auth::IngressMode::TailscaleServe {
+                host: "desk.tail.ts.net".to_string(),
+            },
+            "desktop_owner:local-human",
+        ),
+        (af_desk_server::auth::IngressMode::Local, "mobile:standard"),
+    ];
+    for (ingress_mode, actor) in denied_callers {
+        let ctx = af_desk_server::routes_batch2::Batch2Context {
+            db: &db,
+            state: &srv.state.batch2_state,
+            server_state: Some(Arc::clone(&srv.state)),
+            tailscale_serve: Some(&srv.state.tailscale_serve),
+            ssh_attach: Some(&srv.state.ssh_attach),
+            ingress_mode: &ingress_mode,
+            attach_session: None,
+            actor,
+            origin: None,
+            peer_ip: None,
+            bearer_token: None,
+            tailscale_ingress_host: None,
+            tailscale_authenticated: false,
+            data_dir: &srv.data_dir,
+            host_state: &srv.state.host_state,
+            model_discovery: Some(&srv.state.model_discovery),
+            install_token: TEST_TOKEN,
+            version: "0.7.15-ext-mcp",
+            port: srv.port,
+            csp_host: None,
+            skip_csp: true,
+            raw_query: None,
+            content_type: Some("application/json"),
+            body: &confirmed_bytes,
+        };
+        let resp = af_desk_server::routes_batch2::network_mobile_config::handle(
+            &Method::POST,
+            "/mcp-marketplace/install",
+            &ctx,
+        )
+        .await
+        .expect("route response");
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{actor}");
+        let raw = resp.into_body().collect().await.expect("body").to_bytes();
+        let parsed: Value = serde_json::from_slice(&raw).expect("json");
+        assert_eq!(
+            parsed["error"]["code"], "local_confirmation_required",
+            "{actor}: {parsed}"
+        );
+    }
+
+    assert!(db.list_mcp_installs().expect("list installs").is_empty());
+    assert!(
+        srv.state
+            .vault
+            .get_secret("mcp.custom-gated.GATE_TOKEN")
+            .is_none()
+    );
+
+    let (prev_st, preview) = srv
+        .send(
+            Method::POST,
+            "/api/mcp-marketplace/preview",
+            Some(json!({
+                "catalogId": "slack",
+                "installId": "catalog-slack-ok",
+                "configValues": { "teamId": "T999" },
+            })),
+        )
+        .await;
+    assert_eq!(prev_st, StatusCode::OK, "{preview}");
+    let (cat_st, cat_installed) = srv
+        .send(
+            Method::POST,
+            "/api/mcp-marketplace/install",
+            Some(json!({
+                "intentId": preview["intentId"],
+                "expectedIntentHash": preview["intentHash"],
+                "confirmedByOwner": true,
+            })),
+        )
+        .await;
+    assert_eq!(cat_st, StatusCode::CREATED, "{cat_installed}");
+    assert_eq!(cat_installed["install"]["installId"], "catalog-slack-ok");
+
+    srv.shutdown();
+}
+
+#[tokio::test]
+async fn custom_mcp_install_separates_secrets_into_vault_and_defaults_risk_tier() {
+    let srv = TestServer::start("custom-vault-risk").await;
+    let db = Arc::clone(srv.state.db.as_ref().expect("db"));
+    let explicit_secret = "synthetic-custom-explicit-secret-91";
+    let env_secret = "synthetic-custom-env-secret-92";
+    let header_secret = "Bearer synthetic-custom-header-secret-93";
+
+    let (st_stdio, stdio_resp) = srv
+        .send(
+            Method::POST,
+            "/api/mcp-marketplace/install",
+            Some(json!({
+                "installId": "custom-stdio-secret",
+                "catalogId": "custom",
+                "name": "Custom Stdio Secret",
+                "transport": "stdio",
+                "confirmedByOwner": true,
+                "specWithoutSecrets": {
+                    "type": "stdio",
+                    "command": "/usr/bin/true",
+                    "args": [],
+                    "env": {
+                        "NODE_ENV": "production",
+                        "INLINE_API_TOKEN": env_secret
+                    }
+                },
+                "secrets": { "EXPLICIT_TOKEN": explicit_secret }
+            })),
+        )
+        .await;
+    assert_eq!(st_stdio, StatusCode::CREATED, "{stdio_resp}");
+    assert_eq!(
+        stdio_resp["install"]["riskTier"], "mutating_requires_approval",
+        "{stdio_resp}"
+    );
+    assert_eq!(
+        stdio_resp["install"]["vaultRefs"]["EXPLICIT_TOKEN"],
+        "vault:mcp.custom-stdio-secret.EXPLICIT_TOKEN"
+    );
+    assert_eq!(
+        stdio_resp["install"]["vaultRefs"]["INLINE_API_TOKEN"],
+        "vault:mcp.custom-stdio-secret.INLINE_API_TOKEN"
+    );
+    assert_eq!(
+        stdio_resp["install"]["specWithoutSecrets"]["env"]["NODE_ENV"],
+        "production"
+    );
+    assert!(
+        stdio_resp["install"]["specWithoutSecrets"]["env"]
+            .get("INLINE_API_TOKEN")
+            .is_none()
+    );
+
+    let (st_http, http_resp) = srv
+        .send(
+            Method::POST,
+            "/api/mcp-marketplace/install",
+            Some(json!({
+                "installId": "custom-http-secret",
+                "catalogId": "custom",
+                "name": "Custom Http Secret",
+                "transport": "streamable-http",
+                "confirmedByOwner": true,
+                "spec": {
+                    "type": "http",
+                    "url": "https://mcp.example.com/custom-http",
+                    "headers": {
+                        "Authorization": header_secret
+                    }
+                }
+            })),
+        )
+        .await;
+    assert_eq!(st_http, StatusCode::CREATED, "{http_resp}");
+    assert_eq!(
+        http_resp["install"]["riskTier"], "mutating_requires_approval",
+        "{http_resp}"
+    );
+    assert_eq!(
+        http_resp["install"]["vaultRefs"]["Authorization"],
+        "vault:mcp.custom-http-secret.Authorization"
+    );
+
+    let (st_list, list_resp) = srv
+        .send(Method::GET, "/api/mcp-marketplace/installs", None)
+        .await;
+    assert_eq!(st_list, StatusCode::OK, "{list_resp}");
+
+    let db_dump: Vec<(String, String)> = db
+        .with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT spec_without_secrets_json, vault_refs_json FROM mcp_marketplace_installs",
+            )?;
+            let rows =
+                stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
+        .expect("query raw db rows");
+    let db_text = format!("{db_dump:?}");
+    let all_responses = format!("{stdio_resp}{http_resp}{list_resp}");
+    for needle in [
+        explicit_secret,
+        env_secret,
+        "synthetic-custom-header-secret-93",
+    ] {
+        assert!(!all_responses.contains(needle), "response leaked secret");
+        assert!(!db_text.contains(needle), "db leaked secret");
+    }
+    assert!(
+        !srv.data_dir.join("vault.enc.json").exists(),
+        "default memory-only mode must not write vault file to disk"
+    );
+    assert_eq!(
+        srv.state
+            .vault
+            .get_secret("mcp.custom-stdio-secret.EXPLICIT_TOKEN")
+            .as_deref()
+            .map(String::as_str),
+        Some(explicit_secret)
+    );
+    assert_eq!(
+        srv.state
+            .vault
+            .get_secret("mcp.custom-stdio-secret.INLINE_API_TOKEN")
+            .as_deref()
+            .map(String::as_str),
+        Some(env_secret)
+    );
+    assert_eq!(
+        srv.state
+            .vault
+            .get_secret("mcp.custom-http-secret.Authorization")
+            .as_deref()
+            .map(String::as_str),
+        Some(header_secret)
+    );
+
+    let full_perm = ResolvedPermission::from_parts(
+        ToolProfile::WriteWorker,
+        TurnPermissionPolicy::FullBypass,
+        false,
+    );
+    for provider in SupportedProvider::ALL {
+        let prepared = maybe_prepare_external_mcp_installs_with_class_b_off(
+            &db,
+            &srv.data_dir,
+            Some(Arc::clone(&srv.state.vault)),
+            ExternalMcpScope {
+                provider,
+                isolation: IsolationScope::Session,
+                permission: full_perm,
+                bot_id: None,
+            },
+            false,
+        )
+        .await;
+        assert!(
+            prepared.is_none(),
+            "untested custom install must stay unattached for {}",
+            provider.id()
+        );
+    }
+
+    srv.shutdown();
 }
