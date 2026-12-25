@@ -1,6 +1,7 @@
 import {
   CAPABILITIES_SCHEMA,
   type ItemOf,
+  type LimitResume,
   type ProviderAccountWithStatus,
   type ProviderLimitReachedPayload,
 } from "@codeden/contracts";
@@ -13,6 +14,7 @@ import { ErrorCard } from "@/components/thread/cards/simple-cards";
 import { providerAccountsKey } from "@/lib/api/provider-accounts-api";
 import { sessionRecordKey, snapshotKey } from "@/lib/queries";
 import { emptyTranscript } from "@/lib/transcript/reducer";
+import { limitResetLabel } from "@/lib/usage-limit";
 import { useLocaleStore } from "@/stores/locale";
 import { useSessionLimitsStore } from "@/stores/session-limits";
 import { useTranscriptsStore } from "@/stores/transcripts";
@@ -118,10 +120,15 @@ const reached = (resetsAt: string | null): ProviderLimitReachedPayload => ({
   accountId: "a1",
 });
 
-function setTurns(turnIds: string[], text = "안내문을 써 주세요") {
+function setTurns(
+  turnIds: string[],
+  text = "안내문을 써 주세요",
+  limitResume?: LimitResume | null,
+) {
   const transcript = emptyTranscript("s1");
   transcript.rootThreadId = "r";
   transcript.threads.r = { ...transcript.threads.r, id: "r", turnIds } as never;
+  if (limitResume !== undefined) transcript.limitResume = limitResume;
   for (const id of turnIds) {
     transcript.turns[id] = {
       id,
@@ -143,7 +150,7 @@ function setTurns(turnIds: string[], text = "안내문을 써 주세요") {
 }
 
 let queries: QueryClient;
-function show(latest: boolean | string = true) {
+function show(latest: boolean | string = true, errorItem: ItemOf<"error"> = item) {
   queries = new QueryClient();
   queries.setQueryData(providerAccountsKey, { accounts: live.accounts });
   queries.setQueryData(snapshotKey, {
@@ -151,7 +158,11 @@ function show(latest: boolean | string = true) {
   });
   render(
     <QueryClientProvider client={queries}>
-      <ErrorCard item={item} sessionId="s1" retryTurnId={latest === true ? "t1" : latest || null} />
+      <ErrorCard
+        item={errorItem}
+        sessionId="s1"
+        retryTurnId={latest === true ? "t1" : latest || null}
+      />
     </QueryClientProvider>,
   );
 }
@@ -305,5 +316,193 @@ describe("usage limit card", () => {
     expect(screen.getByTestId("usage-limit-card")).toBeTruthy();
     expect(screen.queryByTestId("usage-limit-outlook")).toBeNull();
     expect(screen.queryByRole("button")).toBeNull();
+  });
+
+  const resumeAt = inHours(3);
+  const resetAt = inHours(2);
+  const pastResetAt = inHours(-1);
+  const usableAt = `${limitResetLabel(resetAt, "ko")}에 다시 쓸 수 있어요.`;
+  it.each<{
+    name: string;
+    limitResume: LimitResume | null;
+    resetsAt: string | null;
+    text?: string;
+    skipLive?: boolean;
+    expected: string;
+    showsRetry: boolean;
+  }>([
+    {
+      name: "scheduled",
+      limitResume: { state: "scheduled", failedTurnId: "t1", resumeAt, reason: null },
+      resetsAt: resetAt,
+      expected: `AgentFlow를 켜 두면 ${limitResetLabel(resumeAt, "ko")}에 저절로 이어서 해요.`,
+      showsRetry: false,
+    },
+    {
+      name: "scheduled with @file mention after reload",
+      limitResume: { state: "scheduled", failedTurnId: "t1", resumeAt, reason: null },
+      resetsAt: resetAt,
+      text: "@src/app.ts를 고쳐 주세요",
+      skipLive: true,
+      expected: `AgentFlow를 켜 두면 ${limitResetLabel(resumeAt, "ko")}에 저절로 이어서 해요.`,
+      showsRetry: false,
+    },
+    {
+      name: "setting_off",
+      limitResume: {
+        state: "not_scheduled",
+        failedTurnId: "t1",
+        resumeAt: null,
+        reason: "setting_off",
+      },
+      resetsAt: resetAt,
+      expected: `${usableAt} 자동 이어 하기가 꺼져 있어요. 직접 다시 보내 주세요.`,
+      showsRetry: false,
+    },
+    {
+      name: "setting_off with @file mention after reload",
+      limitResume: {
+        state: "not_scheduled",
+        failedTurnId: "t1",
+        resumeAt: null,
+        reason: "setting_off",
+      },
+      resetsAt: resetAt,
+      text: "@src/app.ts를 고쳐 주세요",
+      skipLive: true,
+      expected: `${usableAt} 자동 이어 하기가 꺼져 있어요. 직접 다시 보내 주세요.`,
+      showsRetry: false,
+    },
+    {
+      name: "reset_unknown",
+      limitResume: {
+        state: "not_scheduled",
+        failedTurnId: "t1",
+        resumeAt: null,
+        reason: "reset_unknown",
+      },
+      resetsAt: null,
+      expected: "언제 풀리는지 몰라서 이어 하지 않아요. 직접 다시 보내 주세요.",
+      showsRetry: true,
+    },
+    {
+      name: "attempts_exhausted",
+      limitResume: {
+        state: "not_scheduled",
+        failedTurnId: "t1",
+        resumeAt: null,
+        reason: "attempts_exhausted",
+      },
+      resetsAt: resetAt,
+      expected: `${usableAt} 연속으로 한도에 닿아 이어 하지 않아요. 직접 다시 보내 주세요.`,
+      showsRetry: false,
+    },
+    {
+      name: "stopped",
+      limitResume: {
+        state: "not_scheduled",
+        failedTurnId: "t1",
+        resumeAt: null,
+        reason: "stopped",
+      },
+      resetsAt: resetAt,
+      expected: `${usableAt} 대화가 멈추거나 보관돼서 이어 하지 않아요. 직접 다시 보내 주세요.`,
+      showsRetry: false,
+    },
+    {
+      name: "expired",
+      limitResume: {
+        state: "not_scheduled",
+        failedTurnId: "t1",
+        resumeAt: null,
+        reason: "expired",
+      },
+      resetsAt: pastResetAt,
+      expected: "보낼 시각이 너무 지나 이어 하지 않아요. 직접 다시 보내 주세요.",
+      showsRetry: true,
+    },
+    {
+      name: "account_changed",
+      limitResume: {
+        state: "not_scheduled",
+        failedTurnId: "t1",
+        resumeAt: null,
+        reason: "account_changed",
+      },
+      resetsAt: resetAt,
+      expected: "계정이나 로그인, 모델이 바뀌어 이어 하지 않아요. 직접 다시 보내 주세요.",
+      showsRetry: true,
+    },
+    {
+      name: "policy_denied",
+      limitResume: {
+        state: "not_scheduled",
+        failedTurnId: "t1",
+        resumeAt: null,
+        reason: "policy_denied",
+      },
+      resetsAt: resetAt,
+      expected: `${usableAt} 현재 권한이나 설정으로 이어 할 수 없어요. 직접 다시 보내 주세요.`,
+      showsRetry: false,
+    },
+    {
+      name: "future unknown reason",
+      limitResume: {
+        state: "not_scheduled",
+        failedTurnId: "t1",
+        resumeAt: null,
+        reason: "future_reason",
+      },
+      resetsAt: resetAt,
+      expected: `${usableAt} 저절로 이어 하지 않아요. 직접 다시 보내 주세요.`,
+      showsRetry: false,
+    },
+    {
+      name: "null without leaking quota window reset",
+      limitResume: null,
+      resetsAt: null,
+      expected: "언제 다시 쓸 수 있는지 알 수 없어요. 나중에 직접 다시 보내 주세요.",
+      showsRetry: true,
+    },
+    {
+      name: "mismatched failedTurnId",
+      limitResume: { state: "scheduled", failedTurnId: "other-turn", resumeAt, reason: null },
+      resetsAt: null,
+      expected: "언제 다시 쓸 수 있는지 알 수 없어요. 나중에 직접 다시 보내 주세요.",
+      showsRetry: true,
+    },
+  ])(
+    "shows exact server limitResume state: $name",
+    ({ limitResume, resetsAt, text, skipLive, expected, showsRetry }) => {
+      setTurns(["t1"], text ?? "안내문을 써 주세요", limitResume);
+      if (!skipLive) {
+        useSessionLimitsStore
+          .getState()
+          .record(reached(resetAt), { autoRetry: true, turnId: "t1" });
+      }
+      show(true, { ...item, error: { ...item.error, resetsAt } });
+      expect(outlook()).toBe(expected);
+      expect(screen.queryByRole("button", { name: "다시 시도하기" }) !== null).toBe(showsRetry);
+    },
+  );
+
+  it("shows server limitResume verbatim for an unseen provider", () => {
+    live.multiAccount = false;
+    live.provider = "nova-x";
+    live.accountId = null;
+    live.accounts = [];
+    const scheduledAt = inHours(3);
+    setTurns(["t1"], "안내문을 써 주세요", {
+      state: "scheduled",
+      failedTurnId: "t1",
+      resumeAt: scheduledAt,
+      reason: null,
+    });
+    show(true, { ...item, error: { ...item.error, resetsAt: resetAt } });
+    expect(screen.getByText("nova-x의 사용 한도가 찼어요")).toBeTruthy();
+    expect(outlook()).toBe(
+      `AgentFlow를 켜 두면 ${limitResetLabel(scheduledAt, "ko")}에 저절로 이어서 해요.`,
+    );
+    expect(screen.queryByRole("button", { name: "다시 시도하기" })).toBeNull();
   });
 });

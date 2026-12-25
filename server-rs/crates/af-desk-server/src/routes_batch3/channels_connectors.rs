@@ -13,7 +13,8 @@ use hyper::Response;
 use serde_json::{Map, Value, json};
 
 use crate::auth::IngressMode;
-use crate::routes_batch1::{db_error_response, parse_query_map, run_db};
+use crate::batch1_context::db_error_response;
+use crate::http_primitives::{parse_query_map, run_db};
 use crate::routes_batch3::Batch3Context;
 use crate::routes_batch3::channels_ops;
 use crate::routes_batch3::connectors_runtime::{
@@ -649,7 +650,7 @@ async fn handle_channels(
     match (method, sub) {
         (&Method::GET, "/connectors") => {
             let vault = resolve_vault(ctx);
-            let scope = crate::mobile_project_guard::request_read_scope(ctx);
+            let scope = crate::routes_batch3::request_read_scope(ctx);
             let res = run_db(ctx.db, move |db| {
                 channels_ops::visible_connectors(db, &scope)
             })
@@ -672,7 +673,7 @@ async fn handle_channels(
             });
         }
         (&Method::GET, "/pairings") => {
-            let scope = crate::mobile_project_guard::request_read_scope(ctx);
+            let scope = crate::routes_batch3::request_read_scope(ctx);
             let res = run_db(ctx.db, move |db| {
                 channels_ops::visible_channel_pairings(db, &scope)
             })
@@ -1369,7 +1370,7 @@ async fn handle_connectors(
                 Err(resp) => return Some(resp),
             };
             let receiving = telegram_receive::is_on(ctx.state);
-            let scope = crate::mobile_project_guard::request_read_scope(ctx);
+            let scope = crate::routes_batch3::request_read_scope(ctx);
             let res = run_db(ctx.db, move |db| {
                 let connectors = channels_ops::visible_connectors(db, &scope)?;
                 let mut mcp_connectors = db.list_mcp_connector_summaries()?;

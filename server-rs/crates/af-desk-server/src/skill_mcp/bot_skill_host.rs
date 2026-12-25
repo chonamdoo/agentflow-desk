@@ -233,27 +233,27 @@ async fn load(active: &ActiveSkillMcpSession, pins: &[&Pin]) -> Option<Vec<Strin
 }
 
 #[derive(Default)]
-pub(crate) struct BotSkillContext {
+pub struct BotSkillContext {
     pub prompt: String,
     pub events: Vec<Value>,
     native: Option<ActiveSkillMcpSession>,
 }
 
 impl BotSkillContext {
-    pub(crate) fn attachment(&self) -> Option<SkillMcpAttachment> {
+    pub fn attachment(&self) -> Option<SkillMcpAttachment> {
         self.native
             .as_ref()
             .map(|session| session.attachment.clone())
     }
 
-    pub(crate) fn instructions(&self, base: &TurnInstructions) -> TurnInstructions {
+    pub fn instructions(&self, base: &TurnInstructions) -> TurnInstructions {
         match &self.native {
             Some(session) => base.with_section(&session.compact_index_section),
             None => base.clone(),
         }
     }
 
-    pub(crate) async fn prepare(
+    pub async fn prepare(
         db: std::sync::Arc<af_desk_db::DeskDb>,
         data_dir: std::path::PathBuf,
         bot_id: &str,
@@ -291,7 +291,7 @@ impl BotSkillContext {
         }
     }
 
-    async fn resolve(&mut self, active: &ActiveSkillMcpSession, text: &str) {
+    pub async fn resolve(&mut self, active: &ActiveSkillMcpSession, text: &str) {
         let pins = selected_pins(text, &active.pins, &active.reviewed);
         if pins.is_empty() {
             return;
@@ -327,7 +327,7 @@ impl BotSkillContext {
                 "\n<loaded-skill name=\"{}\">\n{}\n</loaded-skill>\n",
                 pin.name, text
             ));
-            crate::session_runner::push_activity_event(
+            crate::cli_output::push_activity_event(
                 &mut self.events,
                 "skill",
                 &pin.name,

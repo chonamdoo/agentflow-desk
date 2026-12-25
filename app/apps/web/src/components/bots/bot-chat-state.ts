@@ -87,11 +87,6 @@ export function isBotMessageFinal(row: Pick<BotChatMessageRow, "phase">): boolea
   return isFinalBotMessagePhase(parseBotMessagePhase(row.phase));
 }
 
-export function isBotMessageInProgress(row: Pick<BotChatMessageRow, "phase">): boolean {
-  const phase = parseBotMessagePhase(row.phase);
-  return phase === "pending" || phase === "pass1" || phase === "pass2";
-}
-
 export function parsePageSeqBigInt(raw: string | undefined): bigint | null {
   if (!raw || !/^\d+$/.test(raw)) return null;
   try {

@@ -223,7 +223,7 @@ fn attach_effective_write_scope_with(
     Ok(())
 }
 
-pub(crate) fn with_effective_write_scope(
+pub fn with_effective_write_scope(
     db: &DeskDb,
     direct_api: &DirectApiRuntimeState,
     mut bot: Value,
@@ -232,7 +232,7 @@ pub(crate) fn with_effective_write_scope(
     Ok(bot)
 }
 
-pub(crate) fn with_effective_write_scopes(
+pub fn with_effective_write_scopes(
     db: &DeskDb,
     direct_api: &DirectApiRuntimeState,
     mut bots: Vec<Value>,

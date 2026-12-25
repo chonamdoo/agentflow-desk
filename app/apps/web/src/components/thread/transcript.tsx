@@ -232,13 +232,17 @@ export function Transcript({
                 >
                   {earlier.loading ? <Loader2 className="animate-spin" /> : <ArrowUp />}
                   {earlier.loading
-                    ? "Loading earlier turns…"
+                    ? t("transcript.loadingEarlier")
                     : earlier.count > 0
-                      ? `${earlier.count} earlier ${earlier.count === 1 ? "turn" : "turns"}`
-                      : "Load earlier turns"}
+                      ? earlier.count === 1
+                        ? t("transcript.earlierTurnOne")
+                        : t("transcript.earlierTurnMany", { count: earlier.count })
+                      : t("transcript.loadEarlier")}
                 </Button>
               ) : (
-                <span className="pt-1 text-3xs text-muted-foreground">Start of the session</span>
+                <span className="pt-1 text-3xs text-muted-foreground">
+                  {t("transcript.sessionStart")}
+                </span>
               )}
             </div>
           )}

@@ -3129,15 +3129,30 @@ impl DeskDb {
     }
 
     pub fn list_qa_requests(&self) -> Result<Vec<Value>, DbError> {
+        self.list_qa_requests_matching(|_| true)
+    }
+
+    pub fn list_qa_requests_matching(
+        &self,
+        mut keep: impl FnMut(&Value) -> bool,
+    ) -> Result<Vec<Value>, DbError> {
         let mono = now_mono_ms();
         self.with_conn(|conn| {
             sweep_expired_qa_leases_on_conn(conn, mono)?;
             let sql = format!("SELECT {QA_REQUEST_COLS} FROM qa_requests ORDER BY created_at DESC");
             let mut stmt = conn.prepare(&sql)?;
             let rows = stmt.query_map([], row_to_qa_request_json)?;
+            let mut node_online_cache = HashMap::new();
             let mut out = Vec::new();
             for row in rows {
-                out.push(hydrate_qa_request_on_conn(conn, row?)?);
+                let req = row?;
+                if keep(&req) {
+                    out.push(hydrate_qa_request_on_conn(
+                        conn,
+                        req,
+                        Some(&mut node_online_cache),
+                    )?);
+                }
             }
             Ok(out)
         })
@@ -4354,7 +4369,11 @@ fn row_to_qa_attempt_json(
     }))
 }
 
-fn hydrate_qa_request_on_conn(conn: &Connection, mut req: Value) -> Result<Value, DbError> {
+fn hydrate_qa_request_on_conn(
+    conn: &Connection,
+    mut req: Value,
+    node_online_cache: Option<&mut HashMap<(String, Vec<String>), bool>>,
+) -> Result<Value, DbError> {
     let request_id = req
         .get("requestId")
         .and_then(Value::as_str)
@@ -4380,7 +4399,17 @@ fn hydrate_qa_request_on_conn(conn: &Connection, mut req: Value) -> Result<Value
                 .collect()
         })
         .unwrap_or_default();
-    let node_online = is_any_qa_node_online_for_request(conn, &project_id, &required_platforms)?;
+    let node_online = match node_online_cache {
+        Some(cache) => match cache.entry((project_id, required_platforms)) {
+            std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let online =
+                    is_any_qa_node_online_for_request(conn, &entry.key().0, &entry.key().1)?;
+                *entry.insert(online)
+            }
+        },
+        None => is_any_qa_node_online_for_request(conn, &project_id, &required_platforms)?,
+    };
     let mut artifacts_by_attempt = load_qa_artifacts_grouped(conn, &request_id, None)?;
     let sql = format!(
         "SELECT {QA_ATTEMPT_COLS} FROM qa_attempts WHERE request_id = ?1 ORDER BY platform ASC, attempt DESC"
@@ -4414,7 +4443,7 @@ fn get_qa_request_on_conn(conn: &Connection, request_id: &str) -> Result<Value, 
             code: "qa_request_not_found",
             message: format!("No QA request {request_id}"),
         })?;
-    hydrate_qa_request_on_conn(conn, req)
+    hydrate_qa_request_on_conn(conn, req, None)
 }
 
 pub(crate) fn list_qa_requests_for_room_on_conn(
@@ -4428,9 +4457,21 @@ pub(crate) fn list_qa_requests_for_room_on_conn(
     let rows = stmt.query_map([room_id], row_to_qa_request_json)?;
     let mut out = Vec::new();
     for row in rows {
-        out.push(hydrate_qa_request_on_conn(conn, row?)?);
+        out.push(hydrate_qa_request_on_conn(conn, row?, None)?);
     }
     Ok(out)
+}
+
+pub(crate) fn count_qa_requests_for_room_on_conn(
+    conn: &Connection,
+    room_id: &str,
+) -> Result<usize, DbError> {
+    let count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM qa_requests WHERE room_id = ?1",
+        [room_id],
+        |r| r.get(0),
+    )?;
+    Ok(usize::try_from(count.max(0)).unwrap_or(usize::MAX))
 }
 
 pub(crate) fn get_qa_attempt_on_conn(
@@ -5120,6 +5161,7 @@ fn apply_settings_patch_on_conn_with_reply_style(
     let prev_disabled = disabled_providers_from_settings(&base);
     crate::idle_compaction::settle_idle_compaction_fields(&mut base, patch);
     merge_settings_value(&mut base, patch);
+    crate::settings_contract::mark_chosen_image_quality(&mut base, patch);
     crate::settings::sync_patch_touched_aliases(&mut base, patch);
     crate::settings::validate_merged_settings(&base)?;
     crate::settings_contract::normalize_validated_settings_fields_in_place(&mut base);

@@ -200,7 +200,7 @@ describe("bot helpers", () => {
     fireEvent.keyDown(within(add).getByRole("button"), { key: "ArrowDown" });
     const menu = await screen.findByTestId("bot-model-picker-menu");
     fireEvent.click(await within(menu).findByRole("menuitem", { name: "Work · model-b" }));
-    expect(within(menu).queryByText(/Bot default/)).toBeNull();
+    expect(within(menu).queryByText(/Bot default|봇 기본값/)).toBeNull();
     await waitFor(() => expect(saved).toHaveLength(1));
     expect(saved[0]).toEqual({
       ...SAVED,
@@ -287,7 +287,11 @@ describe("bot helpers", () => {
     const row = await screen.findByTestId(testId);
     fireEvent.keyDown(within(row).getAllByRole("button")[0] as HTMLElement, { key: "ArrowDown" });
     const menu = await screen.findByTestId("bot-model-picker-menu");
-    await waitFor(() => expect(within(menu).queryByText("Loading models...")).toBeNull());
+    await waitFor(() =>
+      expect(
+        within(menu).queryByText(/Loading models\.\.\.|모델 목록 불러오는 중\.\.\./),
+      ).toBeNull(),
+    );
     return within(menu)
       .queryAllByRole("menuitem")
       .map((item) => item.textContent);

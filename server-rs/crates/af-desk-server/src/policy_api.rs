@@ -76,7 +76,7 @@ enum Runtime {
 }
 
 impl Runtime {
-    fn resolve(raw: &str) -> Result<Self, DbError> {
+    pub fn resolve(raw: &str) -> Result<Self, DbError> {
         if let Ok(provider) = SupportedProvider::from_id(raw) {
             return Ok(Self::Installed(provider));
         }
@@ -125,7 +125,7 @@ impl Runtime {
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct DirectApiInputs<'a> {
-    pub(crate) probe: Option<capability::DirectApiCapabilityProbe>,
+    pub probe: Option<capability::DirectApiCapabilityProbe>,
     pub(crate) account_ready: bool,
     pub(crate) pricing: Option<&'a dyn crate::direct_api::DirectApiPricingCatalog>,
 }

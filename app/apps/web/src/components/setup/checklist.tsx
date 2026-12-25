@@ -11,7 +11,7 @@ import {
   Wrench,
   X,
 } from "lucide-react";
-import { Fragment, useState } from "react";
+import { Fragment, useRef, useState } from "react";
 import { toast } from "sonner";
 import { Badge, Button, Card, Chip, CommandPill, DsIcon } from "@/components/ui/design-system";
 import { useClient } from "@/lib/api";
@@ -137,6 +137,7 @@ export function SetupChecklist() {
   const queryClient = useQueryClient();
   const [fixing, setFixing] = useState<SetupCheck | null>(null);
   const [rechecking, setRechecking] = useState(false);
+  const recheckSeqRef = useRef(0);
   const { data, isError } = useSetupStatus({ staleTime: 60_000 });
   const unavailable = isError && !data && !rechecking;
   const providers = useSnapshotData((s) => s.runner.providers, []);
@@ -146,18 +147,23 @@ export function SetupChecklist() {
   const subscriptionIds = new Set(registered.filter((p) => p.loginCommand).map((p) => p.id));
 
   const recheck = async (focus?: SetupCheck) => {
+    const seq = ++recheckSeqRef.current;
     setRechecking(true);
     try {
       const next = await client.getSetupStatus({ refresh: true });
+      if (seq !== recheckSeqRef.current) return;
       queryClient.setQueryData<SetupStatus>(setupKey, next);
       const after = focus && next.checks.find((c) => c.id === focus.id);
       if (focus && after?.state === "ok") {
         toast.success(t("setup.readyToast", { label: focus.label }));
       }
     } catch {
+      if (seq !== recheckSeqRef.current) return;
       toast.error(t("setup.recheckError"), { description: t("setup.statusErrorHint") });
     } finally {
-      setRechecking(false);
+      if (seq === recheckSeqRef.current) {
+        setRechecking(false);
+      }
     }
   };
   const closeFix = () => {

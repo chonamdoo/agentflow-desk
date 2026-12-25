@@ -1,6 +1,42 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+usage() {
+    cat <<'EOF'
+Usage: tools/verify-guard-mutations.sh [options]
+
+Options:
+  --full       Run all journeys for every mutant and enforce the full matrix threshold (default).
+  --fast       Witness-first fast-fail: run only each mutant's witness journey, skip remaining
+               journeys, and stop on the first SURVIVED or UNATTRIBUTED mutant.
+  --fail-fast  Stop immediately (exit 1) on the first SURVIVED or UNATTRIBUTED mutant.
+  -h, --help   Show this help message and exit.
+
+Environment:
+  AFDESK_B_OFF=1, AF_B_OFF=1  Skip guard mutations (Class B disabled).
+  AF_SCCACHE_OFF=1            Disable automatic sccache RUSTC_WRAPPER setup.
+  RUSTC_WRAPPER               Preserved if set by caller (including empty string).
+  CARGO_BUILD_RUSTC_WRAPPER   Preserved if set by caller (including empty string).
+EOF
+}
+
+mode=full
+fail_fast=0
+fail_fast_explicit=0
+while (( $# > 0 )); do
+    case "$1" in
+        --full) mode=full ;;
+        --fast) mode=fast ;;
+        --fail-fast) fail_fast=1; fail_fast_explicit=1 ;;
+        -h|--help) usage; exit 0 ;;
+        *) echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
+    esac
+    shift
+done
+if (( fail_fast_explicit == 0 )) && [[ $mode == fast ]]; then
+    fail_fast=1
+fi
+
 if [[ ${AFDESK_B_OFF:-0} == 1 || ${AF_B_OFF:-0} == 1 ]]; then
     echo "SKIP guard mutations (Class B disabled)"
     exit 0
@@ -20,6 +56,7 @@ trap 'exit 130' INT
 trap 'exit 143' TERM HUP
 git -C "$root" worktree add --quiet --detach "$tree" HEAD
 echo "Guard mutations at $(git -C "$tree" rev-parse HEAD)"
+echo "MODE $mode (fail_fast=$fail_fast)"
 cd "$tree"
 unset CARGO_BUILD_BUILD_DIR
 export CARGO_TARGET_DIR=$tmp/target
@@ -27,6 +64,26 @@ runner=$CARGO_TARGET_DIR/debug/af-journey-runner
 server=$CARGO_TARGET_DIR/debug/af-desk-server
 policy=server-rs/crates/af-policy/src/lib.rs
 src=server-rs/crates/af-desk-server/src
+
+SCCACHE_MANAGED=0
+configure_sccache() {
+    if [[ ${AF_SCCACHE_OFF:-0} == 1 ]]; then
+        echo "SCCACHE disabled (opt-out)"
+        return 0
+    fi
+    if [[ -n ${RUSTC_WRAPPER+x} || -n ${CARGO_BUILD_RUSTC_WRAPPER+x} ]]; then
+        echo "SCCACHE skipped (caller wrapper preserved)"
+        return 0
+    fi
+    if ! command -v sccache >/dev/null 2>&1; then
+        echo "SCCACHE skipped (sccache not found in PATH)"
+        return 0
+    fi
+    SCCACHE_MANAGED=1
+    echo "SCCACHE enabled (RUSTC_WRAPPER=sccache)"
+}
+
+configure_sccache
 
 replace() {
     local file=$1 old=$2 new=$3 count=${4:-1}
@@ -81,20 +138,67 @@ mutate() {
     esac
 }
 
+run_cargo_build() {
+    if (( SCCACHE_MANAGED == 1 )); then
+        env \
+            RUSTC_WRAPPER=sccache \
+            "SCCACHE_ALLOW_INCREMENTAL=${SCCACHE_ALLOW_INCREMENTAL-1}" \
+            "SCCACHE_IGNORE_SERVER_IO_ERROR=${SCCACHE_IGNORE_SERVER_IO_ERROR-1}" \
+            cargo build --locked --manifest-path server-rs/Cargo.toml -p af-desk-server "$@" > "$tmp/build.log" 2>&1
+        return
+    fi
+    cargo build --locked --manifest-path server-rs/Cargo.toml -p af-desk-server "$@" > "$tmp/build.log" 2>&1
+}
+
 build() {
-    cargo build --locked --manifest-path server-rs/Cargo.toml -p af-desk-server "$@" > "$tmp/build.log" 2>&1 ||
-        { tail -40 "$tmp/build.log" >&2; return 2; }
+    if run_cargo_build "$@"; then
+        return 0
+    fi
+    if (( SCCACHE_MANAGED == 1 )) && grep -Eiq 'sccache|RUSTC_WRAPPER|server io error' "$tmp/build.log"; then
+        echo "WARN sccache build failed; retrying locally without RUSTC_WRAPPER" >&2
+        SCCACHE_MANAGED=0
+        if run_cargo_build "$@"; then
+            return 0
+        fi
+    fi
+    tail -40 "$tmp/build.log" >&2
+    return 2
+}
+
+run_journey() {
+    local dir=$1 file=$2 rc=0
+    "$runner" run --tier fake --server-bin "$server" --only "$file" > "$dir/${file##*/}.log" 2>&1 || rc=$?
+    echo "$rc" > "$dir/${file##*/}.rc"
+}
+
+find_witness_file() {
+    local journey=$1 path base matches=()
+    while IFS= read -r path; do
+        base=${path##*/}
+        if [[ $base == "$journey"-*.journey.json ]]; then
+            matches+=("$path")
+        fi
+    done < "$tmp/journeys"
+    if (( ${#matches[@]} != 1 )); then
+        echo "Missing or ambiguous witness: $journey" >&2
+        return 2
+    fi
+    printf '%s\n' "${matches[0]}"
+}
+
+restore_mutant() {
+    local mutant=$1 file
+    git diff --name-only -- server-rs | while IFS= read -r file; do
+        if [[ $file != "$main" ]]; then git restore -- "$file"; fi
+    done
+    git diff --quiet -- server-rs ":(exclude)$main" || { echo "Restore verification failed after $mutant" >&2; exit 2; }
 }
 
 suite() {
     local dir=$1 file pid pids=()
     mkdir "$dir"
     while IFS= read -r file; do
-        (
-            rc=0
-            "$runner" run --tier fake --server-bin "$server" --only "$file" > "$dir/${file##*/}.log" 2>&1 || rc=$?
-            echo "$rc" > "$dir/${file##*/}.rc"
-        ) &
+        run_journey "$dir" "$file" &
         pids+=("$!")
         if (( ${#pids[@]} == 6 )); then
             for pid in "${pids[@]}"; do wait "$pid"; done
@@ -133,24 +237,55 @@ matrix_survived=0
 baseline_total=0
 baseline_survived=0
 invalid=0
+failed_fast=0
 while read -r mutant domain journey step mismatch; do
+    if [[ $mode == fast ]]; then
+        witness_file=$(find_witness_file "$journey") || exit 2
+    fi
     mutate "$mutant"
     build
     dir="$tmp/$mutant"
-    suite "$dir"
-    logs=("$dir/$journey"-*.journey.json.log)
-    [[ ${#logs[@]} == 1 && -f ${logs[0]} ]] || { echo "Missing or ambiguous witness: $journey" >&2; exit 2; }
-    result=SURVIVED
-    if [[ $(cat "${logs[0]%.log}.rc") == 1 ]] && grep -Eq "^ERROR: ($step: )?$mismatch" "${logs[0]}"; then
-        result=KILLED
+    if [[ $mode == fast ]]; then
+        mkdir "$dir"
+        run_journey "$dir" "$witness_file"
+        log="$dir/${witness_file##*/}.log"
+        rc_file="$dir/${witness_file##*/}.rc"
+        rc=$(cat "$rc_file")
+        case "$rc" in
+            0)
+                result=SURVIVED
+                ;;
+            1)
+                if grep -Eq "^ERROR: ($step: )?$mismatch" "$log"; then
+                    result=KILLED
+                else
+                    result=UNATTRIBUTED
+                    head -c 600 "$log" >&2
+                    echo >&2
+                fi
+                ;;
+            *)
+                cat "$log" >&2
+                restore_mutant "$mutant"
+                exit 2
+                ;;
+        esac
     else
-        for file in "$dir"/*.rc; do
-            if [[ $(cat "$file") != 0 ]]; then
-                result=UNATTRIBUTED
-                head -c 600 "${file%.rc}.log" >&2
-                echo >&2
-            fi
-        done
+        suite "$dir"
+        logs=("$dir/$journey"-*.journey.json.log)
+        [[ ${#logs[@]} == 1 && -f ${logs[0]} ]] || { echo "Missing or ambiguous witness: $journey" >&2; restore_mutant "$mutant"; exit 2; }
+        result=SURVIVED
+        if [[ $(cat "${logs[0]%.log}.rc") == 1 ]] && grep -Eq "^ERROR: ($step: )?$mismatch" "${logs[0]}"; then
+            result=KILLED
+        else
+            for file in "$dir"/*.rc; do
+                if [[ $(cat "$file") != 0 ]]; then
+                    result=UNATTRIBUTED
+                    head -c 600 "${file%.rc}.log" >&2
+                    echo >&2
+                fi
+            done
+        fi
     fi
     printf '%-20s %-4s %-12s %s %s\n' "$mutant" "$domain" "$result" "$journey" "$step"
     if [[ $result == UNATTRIBUTED ]]; then invalid=$((invalid + 1)); fi
@@ -160,10 +295,12 @@ while read -r mutant domain journey step mismatch; do
         if [[ $result == SURVIVED ]]; then baseline_survived=$((baseline_survived + 1)); fi
     fi
     matrix_total=$((matrix_total + 1))
-    git diff --name-only -- server-rs | while IFS= read -r file; do
-        if [[ $file != "$main" ]]; then git restore -- "$file"; fi
-    done
-    git diff --quiet -- server-rs ":(exclude)$main" || { echo "Restore verification failed after $mutant" >&2; exit 2; }
+    restore_mutant "$mutant"
+    if (( fail_fast == 1 )) && [[ $result != KILLED ]]; then
+        echo "FAIL-FAST stopped at $mutant ($result)" >&2
+        failed_fast=1
+        break
+    fi
 done <<'MATRIX'
 estop G01 r11-workflow r11-workflow-create-estop status 201 != 403
 policy-estop P r06 r6-automation-blocked-by-estop status 200 != 403
@@ -183,4 +320,7 @@ MATRIX
 
 echo "BASELINE DOMAINS $baseline_survived/$baseline_total survived"
 echo "DISTINCT MUTATIONS $matrix_survived/$matrix_total survived, $invalid unattributed"
+if (( failed_fast == 1 )); then
+    exit 1
+fi
 (( invalid == 0 && baseline_total == 8 && baseline_survived <= 1 && 100 * matrix_survived <= 10 * matrix_total ))

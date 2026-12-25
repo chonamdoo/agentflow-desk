@@ -12,9 +12,9 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::sync::broadcast;
 
-use crate::provider_secrets_store::AccountProbeSnapshot;
+pub use crate::provider_secrets_store::AccountProbeSnapshot;
 use crate::providers::claude::claude_binary_fingerprint;
-use crate::providers::drivers::{isolated_bin_dir_from_env, resolve_account_env_for_spec};
+pub use crate::providers::drivers::{isolated_bin_dir_from_env, resolve_account_env_for_spec};
 use crate::providers::{AccountEnvSpec, ProfileDirEnv, ProviderAdapter};
 use crate::setup_status::{
     CommandRun, LOGIN_EXPIRY_WARNING_DAYS, SetupProbeEnv, expires_within, find_executable,
@@ -215,7 +215,7 @@ pub struct ClaudeAccountAuthRecord {
 
 #[derive(Debug, Clone)]
 pub struct ClaudeAccountProbeResult {
-    pub(crate) snapshot: AccountProbeSnapshot,
+    pub snapshot: AccountProbeSnapshot,
     pub record: ClaudeAccountAuthRecord,
 }
 
@@ -1164,7 +1164,7 @@ struct InflightSlotGuard {
 }
 
 impl InflightSlotGuard {
-    fn finish(mut self, result: ClaudeAccountProbeResult) {
+    pub fn finish(mut self, result: ClaudeAccountProbeResult) {
         self.remove_slot();
         if let Some(tx) = self.tx.take() {
             let _ = tx.send(result);
@@ -2072,7 +2072,7 @@ pub(crate) fn is_claude_force_live_preflight_enabled(
     crate::capability::misc::claude_force_live_preflight_status(Some(data_dir), settings).requested
 }
 
-pub(crate) fn is_claude_subscription_verification_required(
+pub fn is_claude_subscription_verification_required(
     data_dir: &Path,
     settings: Option<&Value>,
 ) -> bool {
