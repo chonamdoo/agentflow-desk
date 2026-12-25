@@ -30,6 +30,7 @@ import com.agentflow.mobile.domain.repository.WorkspacePage
 import com.agentflow.mobile.prefs.DevicePrefs
 import com.agentflow.mobile.ui.screens.WorkspaceScreen
 import com.agentflow.mobile.ui.screens.keptFolderNotice
+import com.agentflow.mobile.viewmodel.GitWorkViewModel
 import com.agentflow.mobile.viewmodel.WorkspaceViewModel
 import kotlinx.collections.immutable.toImmutableList
 import org.junit.Assert.assertEquals
@@ -163,7 +164,8 @@ class KeptFolderNoticeTest {
             AgentFlowTheme(darkTheme = false) {
                 WorkspaceScreen(
                     host = host, snapshot = snapshot, splitProjects = false, selected = "one", onSelectProject = {},
-                    online = true, scope = host.scope, workspace = workspace, onRefresh = {}, onSearch = {},
+                    online = true, scope = host.scope, workspace = workspace,
+                    gitWork = GitWorkViewModel(desk, FakeGitWork()), onRefresh = {}, onSearch = {},
                     onRequest = {}, onSession = { _, _ -> }, onEvidence = {}, onModels = { Result.success(emptyList()) },
                     onBack = {}, onOpenDrawer = {}, onAllWork = {},
                 )

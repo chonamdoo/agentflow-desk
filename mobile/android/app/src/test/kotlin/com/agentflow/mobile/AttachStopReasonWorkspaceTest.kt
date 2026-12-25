@@ -32,6 +32,7 @@ import com.agentflow.mobile.domain.repository.WorkspaceEdit
 import com.agentflow.mobile.domain.repository.WorkspacePage
 import com.agentflow.mobile.prefs.DevicePrefs
 import com.agentflow.mobile.ui.screens.WorkspaceScreen
+import com.agentflow.mobile.viewmodel.GitWorkViewModel
 import com.agentflow.mobile.viewmodel.WorkspaceViewModel
 import org.junit.Rule
 import org.junit.Test
@@ -78,7 +79,8 @@ class AttachStopReasonWorkspaceTest {
             AgentFlowTheme(darkTheme = false) {
                 WorkspaceScreen(
                     host = host, snapshot = snapshot, splitProjects = false, selected = "one", onSelectProject = {},
-                    online = true, scope = host.scope, workspace = workspace, onRefresh = {}, onSearch = {},
+                    online = true, scope = host.scope, workspace = workspace,
+                    gitWork = GitWorkViewModel(EmptyDesk, FakeGitWork()), onRefresh = {}, onSearch = {},
                     onRequest = {}, onSession = { _, _ -> }, onEvidence = {}, onModels = { Result.success(emptyList()) },
                     onBack = {}, onOpenDrawer = {}, onAllWork = {},
                 )

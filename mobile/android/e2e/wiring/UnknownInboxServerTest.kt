@@ -13,11 +13,13 @@ import com.agentflow.mobile.core.model.NotificationFilter
 import com.agentflow.mobile.core.network.di.NetworkModule
 import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
 import com.agentflow.mobile.core.network.interceptor.DynamicHostInterceptor
+import com.agentflow.mobile.data.repository.GitWorkRepository
 import com.agentflow.mobile.data.repository.WorkspaceRepository
 import com.agentflow.mobile.domain.repository.SessionExpiry
 import com.agentflow.mobile.prefs.DevicePrefs
 import com.agentflow.mobile.ui.screens.NotificationsScreen
 import com.agentflow.mobile.ui.screens.WorkspaceScreen
+import com.agentflow.mobile.viewmodel.GitWorkViewModel
 import com.agentflow.mobile.viewmodel.WorkspaceViewModel
 import java.io.File
 import kotlinx.coroutines.runBlocking
@@ -44,6 +46,18 @@ class UnknownInboxServerTest : WiringServerCase() {
         )
     }
 
+    private fun gitWorkFor(device: Device, token: String, workspace: WorkspaceRepository): GitWorkViewModel {
+        val registry = ActiveHostRegistry().apply { update(device.host.baseUrl, token, device.host.id, device.host.pairedAtEpochMs) }
+        val retrofit = NetworkModule.provideRetrofit(NetworkModule.provideOkHttpClient(DynamicHostInterceptor(registry)), json)
+        val git = GitWorkRepository(
+            InMemoryHostRepository(listOf(device.host), token),
+            registry,
+            NetworkModule.provideGitWorkApi(retrofit),
+            SessionExpiry(),
+        )
+        return GitWorkViewModel(workspace, git)
+    }
+
     @Test
     fun unknownInboxRowsFromTheRealServerDoNotHideTheRest() {
         val folder = File(root, "work").absolutePath
@@ -65,7 +79,9 @@ class UnknownInboxServerTest : WiringServerCase() {
         val snapshot = runBlocking { phone.snapshots.fetchSnapshot().getOrThrow() }
         assertEquals(setOf("new-kind", "known"), snapshot.notifications.map { it.id }.toSet())
 
-        val workspace = WorkspaceViewModel(workspaceFor(phone, token), DevicePrefs(RuntimeEnvironment.getApplication()))
+        val workspaceRepository = workspaceFor(phone, token)
+        val workspace = WorkspaceViewModel(workspaceRepository, DevicePrefs(RuntimeEnvironment.getApplication()))
+        val gitWork = gitWorkFor(phone, token, workspaceRepository)
         var inbox by mutableStateOf(true)
         var selected by mutableStateOf<String?>(null)
         compose.setContent {
@@ -87,7 +103,7 @@ class UnknownInboxServerTest : WiringServerCase() {
                     WorkspaceScreen(
                         host = phone.host, snapshot = snapshot, splitProjects = false,
                         selected = selected, onSelectProject = { selected = it },
-                        online = true, scope = phone.host.scope, workspace = workspace,
+                        online = true, scope = phone.host.scope, workspace = workspace, gitWork = gitWork,
                         onRefresh = {}, onSearch = {}, onRequest = {}, onSession = { _, _ -> }, onEvidence = {},
                         onModels = { Result.success(emptyList()) }, onBack = {}, onOpenDrawer = {}, onAllWork = {},
                     )
