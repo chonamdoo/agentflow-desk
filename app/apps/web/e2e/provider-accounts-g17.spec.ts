@@ -96,7 +96,7 @@ test("G-17 & #1989 multi-account UI: real af-desk-server isolated profiles, alia
     await renameDialog.getByRole("button", { name: "저장" }).click();
     await expect(renameDialog).toBeHidden();
     await expect(detailDialog).toContainText(/Claude · 계정 \d+/);
-    await detailDialog.getByRole("button", { name: "닫기" }).click();
+    await detailDialog.getByRole("button", { name: "닫기" }).first().click();
     await expect(detailDialog).toBeHidden();
 
     await page.getByTestId("add-provider-account-btn").click();

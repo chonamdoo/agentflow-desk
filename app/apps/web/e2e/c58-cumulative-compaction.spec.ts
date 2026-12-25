@@ -1083,7 +1083,7 @@ test("surfaces visible cumulative tokens on 390px and 1280px, offers compact-now
     ).toBeVisible();
     await restartedDesktopComposerContext.close();
     await openDetailsTab(page, false);
-    await expect(page.getByTestId("details-total-tokens")).toContainText("756k tok · 4 turns");
+    await expect(page.getByTestId("details-total-tokens")).toContainText("756k tok · 4 턴");
     await expect(page.getByTestId("context-compaction-counts")).toContainText("자동 1");
 
     const afterRestart = await fetchJson<{

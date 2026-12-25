@@ -91,11 +91,11 @@ test("running a task with a scripted CLI changes a file and shows it in Diff", a
     const diff = page.getByTestId("diff-panel");
     await expect(diff).toBeVisible();
     await expect(async () => {
-      await diff.getByRole("button", { name: "Diff 새로고침" }).click();
+      await diff.getByRole("button", { name: "Refresh diff" }).click();
       await expect(diff.locator(`[data-file="${CHANGED_FILE}"]`)).toBeVisible({ timeout: 2_000 });
     }).toPass({ timeout: 30_000 });
     await expect(diff.locator(`[data-file="${CHANGED_FILE}"]`)).toContainText(CHANGED_TEXT);
-    await expect(diff.getByText("Commit 안 된 변경 1개")).toBeVisible();
+    await expect(diff.getByText(/1 uncommitted/)).toBeVisible();
   } finally {
     await server.stop();
   }
