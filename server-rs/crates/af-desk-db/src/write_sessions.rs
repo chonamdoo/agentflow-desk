@@ -12,7 +12,8 @@ use crate::limit_resume::{
 };
 use crate::migrate::{DbError, DeskDb};
 use crate::models::{
-    InboxItemRecord, QueuedMessageRecord, SessionRecord, serialize_session_record_value,
+    InboxItemRecord, QueuedMessageRecord, SessionRecord, SessionWireRole,
+    serialize_session_record_value,
 };
 use crate::read::{
     extract_item_search_text, extract_item_search_text_from_raw, get_inbox_item_on_conn,
@@ -1280,6 +1281,14 @@ fn ensure_session_mutable(
     conn: &Connection,
     session_id: &str,
 ) -> Result<MutableSessionRow, DbError> {
+    ensure_session_mutable_inner(conn, session_id, false)
+}
+
+fn ensure_session_mutable_inner(
+    conn: &Connection,
+    session_id: &str,
+    allow_archived_role: bool,
+) -> Result<MutableSessionRow, DbError> {
     let mut stmt = conn.prepare(
         "SELECT role, root_thread_id, title, status, provider, account_id, model, effort, \
          autonomy, progress, plan_mode, archived_at, start_meta FROM sessions \
@@ -1311,7 +1320,10 @@ fn ensure_session_mutable(
         });
     };
     crate::models::validate_session_role(&session.role)?;
-    if session.archived_at.is_some() && matches!(session.role.as_str(), "orchestrator" | "pm") {
+    if !allow_archived_role
+        && session.archived_at.is_some()
+        && matches!(session.role.as_str(), "orchestrator" | "pm")
+    {
         return Err(DbError::Conflict {
             code: "role_session_archived",
             message: format!("Role session {session_id} is archived"),
@@ -1451,9 +1463,13 @@ fn queued_owner_item_on_tx(
     tx: &Connection,
     sid: &str,
     turn_id: &str,
+    allow_archived_role: bool,
 ) -> Result<(String, Value), DbError> {
-    let session = ensure_session_mutable(tx, sid)?;
-    if session.archived_at.is_some() || session.status == "archived" {
+    let session = ensure_session_mutable_inner(tx, sid, allow_archived_role)?;
+    let is_archived = session.archived_at.is_some() || session.status == "archived";
+    if is_archived
+        && !(allow_archived_role && matches!(session.role.as_str(), "orchestrator" | "pm"))
+    {
         return Err(DbError::Conflict {
             code: "session_archived",
             message: format!("Session {sid} is archived"),
@@ -1534,7 +1550,7 @@ fn interrupt_running_turn_on_tx(
 impl DeskDb {
     pub fn queued_owner_input(&self, sid: &str, turn_id: &str) -> Result<Value, DbError> {
         self.with_conn(|conn| {
-            let (_, mut item) = queued_owner_item_on_tx(conn, sid, turn_id)?;
+            let (_, mut item) = queued_owner_item_on_tx(conn, sid, turn_id, false)?;
             Ok(item["input"].take())
         })
     }
@@ -1545,7 +1561,7 @@ impl DeskDb {
         turn_id: &str,
     ) -> Result<QueuedSessionTurnWithAttachments, DbError> {
         self.with_write_tx(|tx| {
-            queued_owner_item_on_tx(tx, sid, turn_id)?;
+            queued_owner_item_on_tx(tx, sid, turn_id, false)?;
             ensure_session_worktree_available_on_conn(tx, sid)?;
             interrupt_running_turn_on_tx(tx, sid, &now_iso())?;
             Ok(())
@@ -1564,7 +1580,8 @@ impl DeskDb {
         replacement: Option<&str>,
     ) -> Result<Vec<QueuedMessageRecord>, DbError> {
         self.with_write_tx(|tx| {
-            let (item_id, mut item) = queued_owner_item_on_tx(tx, sid, turn_id)?;
+            let (item_id, mut item) =
+                queued_owner_item_on_tx(tx, sid, turn_id, replacement.is_none())?;
             let now = now_iso();
             if let Some(text) = replacement {
                 let bound: Option<i64> = tx
@@ -3226,11 +3243,39 @@ impl DeskDb {
         let seq = self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
                 let current = get_session_on_conn(tx, &sid)?;
-                current.validate_wire_role()?;
+                let wire_role = current.validate_wire_role()?;
                 let archived_val = archived.then(|| now.clone());
                 let ended_val = archived.then(|| now.clone());
                 let status = if archived { "archived" } else { "idle" };
                 if !archived {
+                    if matches!(wire_role, SessionWireRole::Pm | SessionWireRole::Orchestrator) {
+                        return Err(DbError::Conflict {
+                            code: "role_session_archived",
+                            message: format!("Role session {sid} cannot be unarchived"),
+                        });
+                    }
+                    if let Some(pid) = current
+                        .project_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        let project_archived = tx
+                            .query_row(
+                                "SELECT archived_at FROM projects WHERE id = ?1 LIMIT 1",
+                                [pid],
+                                |r| r.get::<_, Option<String>>(0),
+                            )
+                            .optional()?
+                            .flatten()
+                            .is_some_and(|v| !v.trim().is_empty());
+                        if project_archived {
+                            return Err(DbError::Conflict {
+                                code: "project_archived",
+                                message: format!("Project {pid} is archived"),
+                            });
+                        }
+                    }
                     ensure_session_worktree_available_on_conn(tx, &sid)?;
                     if worktree_was_replaced_on_conn(tx, &current)? {
                         return Err(DbError::Conflict {
@@ -3709,10 +3754,9 @@ impl DeskDb {
         let now = now_iso();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                let session = ensure_session_mutable(tx, &sid)?;
-                if !matches!(act.as_str(), "interrupt" | "stop")
-                    && (session.archived_at.is_some() || session.status == "archived")
-                {
+                let is_stop = matches!(act.as_str(), "interrupt" | "stop");
+                let session = ensure_session_mutable_inner(tx, &sid, is_stop)?;
+                if !is_stop && (session.archived_at.is_some() || session.status == "archived") {
                     return Err(DbError::Conflict {
                         code: "session_archived",
                         message: format!("Session {sid} is archived"),
@@ -10219,5 +10263,205 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["open"]
         );
+    }
+
+    #[test]
+    fn unarchive_refuses_role_sessions_and_archived_projects_without_writes() {
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).unwrap();
+        let (project, _) = db
+            .create_project(&json!({"name": "ArchProj", "path": "/tmp/arch-proj"}))
+            .unwrap();
+        for role in ["pm", "orchestrator"] {
+            let (sess, _) = db
+                .create_session(
+                    &json!({
+                        "provider": "claude",
+                        "role": role,
+                        "projectId": if role == "pm" { json!(project.id) } else { Value::Null },
+                        "cwd": "/tmp/arch-proj"
+                    }),
+                    crate::write_usage::UsageInitiatorKind::Unknown,
+                )
+                .unwrap();
+            let (archived, _) = db.set_session_archived(&sess.id, true).unwrap();
+            let before_seq = db.head_seq().unwrap();
+            let err = db.set_session_archived(&sess.id, false).unwrap_err();
+            assert!(matches!(
+                err,
+                crate::DbError::Conflict {
+                    code: "role_session_archived",
+                    ..
+                }
+            ));
+            let after = db.get_session(&sess.id).unwrap();
+            assert_eq!(after.archived_at, archived.archived_at);
+            assert_eq!(after.status, "archived");
+            assert_eq!(db.head_seq().unwrap(), before_seq);
+        }
+
+        let (agent, _) = db
+            .create_session(
+                &json!({
+                    "provider": "claude",
+                    "role": "agent",
+                    "projectId": project.id,
+                    "cwd": "/tmp/arch-proj"
+                }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
+            .unwrap();
+        let (agent_archived, _) = db.set_session_archived(&agent.id, true).unwrap();
+        db.archive_project(&project.id).unwrap();
+        let before_seq = db.head_seq().unwrap();
+        let err = db.set_session_archived(&agent.id, false).unwrap_err();
+        assert!(matches!(
+            err,
+            crate::DbError::Conflict {
+                code: "project_archived",
+                ..
+            }
+        ));
+        let after = db.get_session(&agent.id).unwrap();
+        assert_eq!(after.archived_at, agent_archived.archived_at);
+        assert_eq!(after.status, "archived");
+        assert_eq!(db.head_seq().unwrap(), before_seq);
+    }
+
+    #[test]
+    fn archived_role_session_allows_stop_and_queue_delete_only() {
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).unwrap();
+        let (pm, _) = db
+            .create_session(
+                &json!({
+                    "provider": "claude",
+                    "role": "pm",
+                    "cwd": "/tmp"
+                }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
+            .unwrap();
+        db.append_session_turn_message(
+            &pm.id,
+            "messages",
+            &json!({"text": "running"}),
+            TurnOrigin::Owner,
+        )
+        .unwrap();
+        let queued = db
+            .append_session_turn_message(
+                &pm.id,
+                "messages",
+                &json!({"text": "waiting"}),
+                TurnOrigin::Owner,
+            )
+            .unwrap();
+        let queued_tid = queued["turnId"].as_str().unwrap().to_string();
+        db.set_session_archived(&pm.id, true).unwrap();
+
+        assert!(matches!(
+            db.append_session_turn_message(
+                &pm.id,
+                "messages",
+                &json!({"text": "send"}),
+                TurnOrigin::Owner,
+            )
+            .unwrap_err(),
+            crate::DbError::Conflict {
+                code: "role_session_archived",
+                ..
+            }
+        ));
+        assert!(matches!(
+            db.append_session_turn_message(&pm.id, "compact", &json!({}), TurnOrigin::Owner,)
+                .unwrap_err(),
+            crate::DbError::Conflict {
+                code: "role_session_archived",
+                ..
+            }
+        ));
+        assert!(matches!(
+            db.update_session(&pm.id, &json!({"title": "renamed"}))
+                .unwrap_err(),
+            crate::DbError::Conflict {
+                code: "role_session_archived",
+                ..
+            }
+        ));
+        assert!(matches!(
+            db.enqueue_session_message(&pm.id, &json!({"text": "q"}), None, None)
+                .unwrap_err(),
+            crate::DbError::Conflict {
+                code: "role_session_archived",
+                ..
+            }
+        ));
+        assert!(matches!(
+            db.change_queued_owner_turn(&pm.id, &queued_tid, Some("edited"))
+                .unwrap_err(),
+            crate::DbError::Conflict {
+                code: "role_session_archived",
+                ..
+            }
+        ));
+        assert!(matches!(
+            db.put_queued_owner_turn_first(&pm.id, &queued_tid)
+                .unwrap_err(),
+            crate::DbError::Conflict {
+                code: "role_session_archived",
+                ..
+            }
+        ));
+
+        let remaining = db
+            .change_queued_owner_turn(&pm.id, &queued_tid, None)
+            .unwrap();
+        assert!(remaining.is_empty());
+        assert_eq!(db.get_session(&pm.id).unwrap().status, "archived");
+        assert_eq!(
+            db.append_session_turn_message(&pm.id, "interrupt", &json!({}), TurnOrigin::Owner)
+                .unwrap()["ok"],
+            json!(true)
+        );
+        assert_eq!(
+            db.append_session_turn_message(&pm.id, "stop", &json!({}), TurnOrigin::Owner)
+                .unwrap()["ok"],
+            json!(true)
+        );
+
+        let (agent, _) = db
+            .create_session(
+                &json!({
+                    "provider": "claude",
+                    "role": "agent",
+                    "cwd": "/tmp"
+                }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
+            .unwrap();
+        db.append_session_turn_message(
+            &agent.id,
+            "messages",
+            &json!({"text": "running"}),
+            TurnOrigin::Owner,
+        )
+        .unwrap();
+        let agent_q = db
+            .append_session_turn_message(
+                &agent.id,
+                "messages",
+                &json!({"text": "waiting"}),
+                TurnOrigin::Owner,
+            )
+            .unwrap();
+        let agent_q_tid = agent_q["turnId"].as_str().unwrap().to_string();
+        db.set_session_archived(&agent.id, true).unwrap();
+        assert!(matches!(
+            db.change_queued_owner_turn(&agent.id, &agent_q_tid, None)
+                .unwrap_err(),
+            crate::DbError::Conflict {
+                code: "session_archived",
+                ..
+            }
+        ));
     }
 }
