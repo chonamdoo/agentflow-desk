@@ -533,6 +533,7 @@ sealed interface DeskRealtimeEvent {
         val reason: String,
         override val timestampEpochMs: Long,
         val hasConnectionId: Boolean = false,
+        val sameConnection: Boolean = false,
     ) : DeskRealtimeEvent
 
     @Immutable

@@ -768,12 +768,14 @@ class ProjectSessionViewModel internal constructor(
                     }
                     is DeskRealtimeEvent.Reconnected -> {
                         mutableToolApprovalChanges.tryEmit(sessionId)
-                        val isRealReconnect = event.reason != "ws_connected" || hasSeenRealtimeDisconnect
-                        if (isRealReconnect) {
-                            hasSeenRealtimeDisconnect = false
-                            cancelSubagentStopJobs()
-                            val cleared = subagentCoordinator.clearAllControlIds()
-                            mutableState.value = mutableState.value.copy(subagents = cleared)
+                        val isRealReconnect = !event.sameConnection && (event.reason != "ws_connected" || hasSeenRealtimeDisconnect)
+                        if (isRealReconnect || event.sameConnection) {
+                            if (isRealReconnect) {
+                                hasSeenRealtimeDisconnect = false
+                                cancelSubagentStopJobs()
+                                val cleared = subagentCoordinator.clearAllControlIds()
+                                mutableState.value = mutableState.value.copy(subagents = cleared)
+                            }
                             loadInternal(
                                 sessionId = sessionId,
                                 forcePoll = isTurnLikelyActive(mutableState.value),

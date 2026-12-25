@@ -670,6 +670,7 @@ class DeskRealtimeClient(
                                 DeskRealtimeEvent.Reconnected(
                                     reason = resync.reason,
                                     timestampEpochMs = resync.timestampEpochMs,
+                                    sameConnection = true,
                                 ),
                             )
                             return
