@@ -2775,16 +2775,6 @@ fn result_hashes_equal_values_produced_by_the_retired_implementation() {
     );
 }
 
-fn bare_violation(rule_id: RuleId, file: &str, line: u64, message: &str) -> Violation {
-    Violation {
-        rule_id,
-        file: file.to_string(),
-        line: JsNumber::from(line),
-        message: message.to_string(),
-        snippet: None,
-    }
-}
-
 #[test]
 fn hunk_line_numbers_serialize_like_javascript_numbers() {
     let cases = [

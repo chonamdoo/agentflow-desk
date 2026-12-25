@@ -345,9 +345,12 @@ impl GateSandbox {
             .args(["rev-parse", "HEAD"])
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
             .output()
             .expect("git rev-parse HEAD");
-        assert!(out.status.success(), "git rev-parse HEAD failed");
+        assert!(out.status.success());
         String::from_utf8_lossy(&out.stdout).trim().to_string()
     }
 
