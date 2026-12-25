@@ -395,7 +395,7 @@ fn noop_callbacks() -> BotsPaneCallbacks {
         on_send_room_message: Arc::new(|_, _, _| {}),
         on_advance_room: Arc::new(|_, _| {}),
         on_halt_room: Arc::new(|_| {}),
-        on_update_room: Arc::new(|_, _| {}),
+        on_update_room: Arc::new(|_, _, _| {}),
         on_archive_room: Arc::new(|_| {}),
         on_open_image_preview: Arc::new(|_, _| {}),
         on_open_loopback_url: Arc::new(|_| {}),

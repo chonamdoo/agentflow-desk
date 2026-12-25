@@ -671,6 +671,7 @@ pub enum BackendMsg {
     RoomActionResult(Result<RoomDetail, String>),
     RoomMembersSaved {
         room_id: String,
+        request_id: u64,
         result: Result<RoomDetail, String>,
     },
     RoomCardCommitted {
@@ -10737,13 +10738,14 @@ impl BackendController {
         });
     }
 
-    pub fn update_room_members(&self, room_id: String, req: UpdateRoomRequest) {
+    pub fn update_room_members(&self, room_id: String, req: UpdateRoomRequest, request_id: u64) {
         let (client, tx) = self.scoped_client();
         self.runtime.spawn(async move {
             let Some(client) = client else {
                 let _ = tx
                     .send(BackendMsg::RoomMembersSaved {
                         room_id,
+                        request_id,
                         result: Err(ROOM_MEMBERS_OFFLINE_MESSAGE.to_string()),
                     })
                     .await;
@@ -10754,7 +10756,11 @@ impl BackendController {
                 .await
                 .map_err(|err| room_members_refusal(&err));
             let _ = tx
-                .send(BackendMsg::RoomMembersSaved { room_id, result })
+                .send(BackendMsg::RoomMembersSaved {
+                    room_id,
+                    request_id,
+                    result,
+                })
                 .await;
             if let Ok(rooms) = client.list_rooms(None).await {
                 let _ = tx.send(BackendMsg::RoomsLoaded(Ok(rooms))).await;
@@ -18177,6 +18183,7 @@ Idle: 2
             BackendMsg::RoomActionResult(old_result()),
             BackendMsg::RoomMembersSaved {
                 room_id: "room-1".to_string(),
+                request_id: 1,
                 result: old_result(),
             },
             BackendMsg::RoomMessagesPageLoaded {

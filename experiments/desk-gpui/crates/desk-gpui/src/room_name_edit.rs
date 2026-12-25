@@ -1,7 +1,7 @@
 use desk_protocol::{RoomSummary, UpdateRoomRequest};
 use gpui::{
-    AppContext, Context, Div, Entity, InteractiveElement, ParentElement, Styled, Window, div, px,
-    rgb,
+    App, AppContext, Context, Div, Entity, InteractiveElement, ParentElement, Styled, Window, div,
+    px, rgb,
 };
 
 use crate::bots_pane::{
@@ -43,6 +43,10 @@ impl RoomNameEdit {
 
     pub(crate) fn field(&self) -> &Entity<BrowserField> {
         &self.field
+    }
+
+    pub(crate) fn is_focused(&self, window: &Window, cx: &App) -> bool {
+        self.field.read(cx).is_focused(window)
     }
 
     pub(crate) fn edit(

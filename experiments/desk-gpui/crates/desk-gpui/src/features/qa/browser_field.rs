@@ -57,6 +57,10 @@ impl BrowserField {
         cx.notify();
     }
 
+    pub fn is_focused(&self, window: &Window) -> bool {
+        self.focus.is_focused(window)
+    }
+
     pub(crate) fn run_shortcut(
         &mut self,
         key: &str,

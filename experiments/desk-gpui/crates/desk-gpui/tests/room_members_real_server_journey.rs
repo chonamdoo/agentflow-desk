@@ -288,7 +288,7 @@ impl Editor<'_> {
             app.read_with(cx, |app, cx| {
                 let pane = app.bots_pane.read(cx);
                 let chosen = pane.chosen_room_members().map(<[String]>::to_vec);
-                let error = pane.error_message().unwrap_or_default().to_string();
+                let error = pane.room_members_error().unwrap_or_default().to_string();
                 let done = chosen.is_none() || !error.is_empty();
                 end = (chosen, error);
                 done
@@ -390,6 +390,21 @@ async fn refused_save(
         (ids(&[second, third]), third.to_string()),
     )?;
     let after = editor.room_with_coordinator(&room.id, third).await?;
+    let still_shown = editor
+        .app
+        .read_with(editor.cx, |app, cx| {
+            app.bots_pane
+                .read(cx)
+                .room_members_error()
+                .unwrap_or_default()
+                .to_string()
+        })
+        .map_err(|err| err.to_string())?;
+    same(
+        "the reason after reloading the room",
+        still_shown.as_str(),
+        "그룹을 이끄는 봇이 그사이 바뀌었어요. 다시 저장해 주세요.",
+    )?;
     editor.save(&after, &[second])?;
     same(
         "saving again",
