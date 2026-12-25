@@ -122,6 +122,7 @@ public struct ProjectSessionView: View {
             && hostMode != .adopting
             && (store.state.session ?? cachedSession)?.isArchived != true
             && connectionStore?.state.requiresRepair != true
+            && !store.state.isDeleted
     }
 
     private func isDisconnected(state: ProjectSessionState) -> Bool {
@@ -244,7 +245,7 @@ public struct ProjectSessionView: View {
                 let choiceSession = state.session ?? cachedSession
                 let choiceTurnInFlight = state.isTurnInFlight || (state.session == nil && cachedSession?.isActiveTurn == true)
                 let disconnected = isDisconnected(state: state)
-                let choiceBlocked = disconnected || sessionScope == nil || choiceSession?.isArchived == true || choiceTurnInFlight || state.isSending || state.isAwaitingReply
+                let choiceBlocked = disconnected || sessionScope == nil || choiceSession?.isArchived == true || state.isDeleted || choiceTurnInFlight || state.isSending || state.isAwaitingReply
                 let lastAssistantOffset = state.messages.lastIndex { $0.role == .assistant }
                 questionCards(after: nil, state: state, isConnected: !disconnected)
                 ForEach(Array(state.messages.enumerated()), id: \.element.id) { offset, message in
@@ -410,6 +411,8 @@ public struct ProjectSessionView: View {
         case .resync:
             store.send(.realtimeResync)
             onRefresh?()
+        case .deleted(let eventSessionId):
+            store.send(.realtimeDeleted(sessionId: eventSessionId))
         case .subagentUpdated(let eventSessionId, let subagent):
             store.send(.realtimeSubagentUpdated(sessionId: eventSessionId, subagent: subagent))
         case .disconnected(let eventSessionId):
@@ -826,6 +829,9 @@ public struct ProjectSessionView: View {
         if !canCompose {
             let session = state.session ?? cachedSession
             let notice: String = {
+                if state.isDeleted {
+                    return "다른 기기에서 삭제된 대화라 메시지를 보낼 수 없어요."
+                }
                 if estopActive {
                     return "전체 정지 중에는 메시지를 보낼 수 없습니다."
                 }
@@ -833,7 +839,7 @@ public struct ProjectSessionView: View {
                     return "호스트 점검 중에는 메시지를 보낼 수 없습니다."
                 }
                 if connectionStore?.state.requiresRepair == true {
-                    return "세션 인증이 만료되어 메시지를 보낼 수 없습니다. 다시 연결해 주세요."
+                    return "연결이 만료됐어요. 다시 연결해 주세요."
                 }
                 if session?.isArchived == true {
                     return "보관한 대화에는 메시지를 보낼 수 없습니다. 보관을 해제한 뒤 이어서 말씀해 주세요."
@@ -848,7 +854,18 @@ public struct ProjectSessionView: View {
                     .foregroundStyle(palette.fg3)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, AgentFlowSpace.u4)
-                    .padding(.vertical, AgentFlowSpace.u3)
+                    .padding(.top, AgentFlowSpace.u3)
+                if !state.composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    Text(state.composerText)
+                        .font(AgentFlowFont.xxs)
+                        .foregroundStyle(palette.fg2)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, AgentFlowSpace.u4)
+                        .padding(.bottom, AgentFlowSpace.u3)
+                } else {
+                    Spacer().frame(height: AgentFlowSpace.u3)
+                }
             }
             .background(palette.s2, ignoresSafeAreaEdges: .bottom)
         } else {

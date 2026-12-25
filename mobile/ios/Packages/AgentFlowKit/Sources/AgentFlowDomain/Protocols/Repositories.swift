@@ -631,8 +631,26 @@ public enum DeskSessionEvent: Sendable, Equatable {
     case progress(sessionId: String, turnId: String? = nil, label: String?)
     case terminal(sessionId: String, turnId: String? = nil)
     case resync(sessionId: String)
+    case deleted(sessionId: String)
     case subagentUpdated(sessionId: String, subagent: SessionObservedSubagent)
     case disconnected(sessionId: String)
+}
+
+public enum DeskWorkspaceRealtimeEvent: Sendable, Equatable {
+    case workflow(botId: String?)
+    case schedule(botId: String?)
+    case automation(botId: String?)
+    case botMemory(botId: String?)
+    case botDashboard(botId: String?)
+    case connector
+    case channelTicket
+    case personalAction
+    case toolApproval(sessionId: String?)
+    case sessionLifecycle(projectId: String?, sessionId: String?, deleted: Bool)
+    case projectUpdated(projectId: String?)
+    case settingsUpdated
+    case providersUpdated
+    case resync
 }
 
 public protocol RoomRealtimeClient: Sendable {
@@ -640,6 +658,7 @@ public protocol RoomRealtimeClient: Sendable {
     func streamSessionEvents(sessionId: String) -> AsyncStream<DeskSessionEvent>
     func streamAccountFailoverEvents() -> AsyncStream<DeskFailoverRealtimeEvent>
     func streamInboxEvents() -> AsyncStream<Void>
+    func streamWorkspaceEvents() -> AsyncStream<DeskWorkspaceRealtimeEvent>
 }
 
 public extension RoomRealtimeClient {
@@ -660,6 +679,12 @@ public extension RoomRealtimeClient {
             continuation.finish()
         }
     }
+
+    func streamWorkspaceEvents() -> AsyncStream<DeskWorkspaceRealtimeEvent> {
+        AsyncStream { continuation in
+            continuation.finish()
+        }
+    }
 }
 
 public protocol AccountFailoverRepository: Sendable {
@@ -673,6 +698,7 @@ public protocol AccountFailoverRepository: Sendable {
 
 public protocol InboxRepository: Sendable {
     func fetchPendingApprovals() async throws -> [ApprovalRequest]
+    func fetchPendingApprovalsWithWarning() async throws -> (approvals: [ApprovalRequest], toolApprovalsWarning: String?)
     func submitApprovalDecision(
         approval: ApprovalRequest,
         decision: ApprovalResolution,
@@ -682,6 +708,10 @@ public protocol InboxRepository: Sendable {
 }
 
 extension InboxRepository {
+    public func fetchPendingApprovalsWithWarning() async throws -> (approvals: [ApprovalRequest], toolApprovalsWarning: String?) {
+        (try await fetchPendingApprovals(), nil)
+    }
+
     public func submitApprovalDecision(
         approval: ApprovalRequest,
         decision: ApprovalResolution,

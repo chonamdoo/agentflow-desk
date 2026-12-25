@@ -23,13 +23,13 @@ public final class LiveSurfaceRepository: BoardRepository, NotificationRepositor
         self.imageGate = imageGate
     }
 
-    private func fetchPinnedPendingApprovals(in context: HostRequestContext) async throws -> [ApprovalRequest] {
+    private func fetchPinnedPendingApprovalsWithWarning(in context: HostRequestContext) async throws -> (approvals: [ApprovalRequest], toolApprovalsWarning: String?) {
         if let live = approvals as? LiveAgentFlowRepository {
-            return try await live.fetchPendingApprovals(in: context)
+            return try await live.fetchPendingApprovalsWithWarning(in: context)
         }
-        let pending = try await approvals.fetchPendingApprovals()
+        let result = try await approvals.fetchPendingApprovalsWithWarning()
         try await profileStore.verifyContextActive(context)
-        return pending
+        return result
     }
 
     public func fetchBoard() async throws -> BoardSnapshot {
@@ -40,8 +40,14 @@ public final class LiveSurfaceRepository: BoardRepository, NotificationRepositor
                 bearerToken: context.token
             )
             try await profileStore.verifyContextActive(context)
-            let pending = try await fetchPinnedPendingApprovals(in: context)
-            return SurfaceMapper.board(state: state, approvals: pending)
+            let pending = try await fetchPinnedPendingApprovalsWithWarning(in: context)
+            let snapshot = SurfaceMapper.board(state: state, approvals: pending.approvals)
+            return BoardSnapshot(
+                cards: snapshot.cards,
+                pullRequests: snapshot.pullRequests,
+                holdActive: snapshot.holdActive,
+                toolApprovalsWarning: pending.toolApprovalsWarning
+            )
         }
     }
 
@@ -251,7 +257,7 @@ public final class LiveSurfaceRepository: BoardRepository, NotificationRepositor
             let dto: MobileDevicesDTO = try await apiClient.get(baseURL: context.profile.baseURL, path: "/api/mobile/devices", bearerToken: context.token)
             return DeviceDirectory(
                 devices: dto.devices.map {
-                    PairedDevice(id: $0.id, label: $0.label, lastSeenAt: $0.lastSeenAt?.date, isCurrent: $0.isCurrent, scope: $0.scope, biometricKeyRegistered: $0.biometricKeyRegistered)
+                    PairedDevice(id: $0.id, label: $0.label, lastSeenAt: $0.lastSeenAt?.date, isCurrent: $0.isCurrent, scope: $0.scope, biometricKeyRegistered: $0.biometricKeyRegistered, projectIds: $0.projectIds)
                 },
                 push: ServerPushStatus(apns: dto.push?.apns ?? false, fcm: dto.push?.fcm ?? false)
             )

@@ -11,6 +11,11 @@ public struct LoadPendingApprovalsUseCase: Sendable {
         let items = try await repository.fetchPendingApprovals()
         return ApprovalRequest.sortNarrowFirst(items)
     }
+
+    public func executeWithWarning() async throws -> (approvals: [ApprovalRequest], toolApprovalsWarning: String?) {
+        let result = try await repository.fetchPendingApprovalsWithWarning()
+        return (ApprovalRequest.sortNarrowFirst(result.approvals), result.toolApprovalsWarning)
+    }
 }
 
 public struct ResolveApprovalUseCase: Sendable {

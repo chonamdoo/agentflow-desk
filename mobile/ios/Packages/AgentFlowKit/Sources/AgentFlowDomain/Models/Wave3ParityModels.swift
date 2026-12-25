@@ -206,6 +206,69 @@ public struct ChannelPairingsOverview: Sendable, Equatable {
     }
 }
 
+public struct ChannelActionTicketSummary: Identifiable, Sendable, Equatable, Hashable {
+    public let actionId: String
+    public let recordId: String
+    public let provider: String
+    public let channelId: String
+    public let project: String
+    public let run: String
+    public let actionKey: String
+    public let op: String
+    public let choiceIndex: Int?
+    public let choiceKey: String?
+    public let createdAt: String
+    public let expiresAt: String
+    public let consumedAt: String?
+
+    public var id: String { actionId }
+
+    public var isConsumed: Bool {
+        consumedAt?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+    }
+
+    public func isExpired(at now: Date = Date()) -> Bool {
+        guard !isConsumed, let expiry = Wave3ParityPolicy.parseISO8601(expiresAt) else { return false }
+        return expiry <= now
+    }
+
+    public func statusLabelKo(at now: Date = Date()) -> String {
+        if isConsumed { return "사용됨" }
+        if isExpired(at: now) { return "만료됨" }
+        return "사용 전"
+    }
+
+    public init(
+        actionId: String,
+        recordId: String,
+        provider: String,
+        channelId: String,
+        project: String,
+        run: String,
+        actionKey: String,
+        op: String,
+        choiceIndex: Int? = nil,
+        choiceKey: String? = nil,
+        createdAt: String,
+        expiresAt: String,
+        consumedAt: String? = nil
+    ) {
+        self.actionId = actionId
+        self.recordId = recordId
+        self.provider = provider
+        self.channelId = channelId
+        self.project = project
+        self.run = run
+        self.actionKey = actionKey
+        self.op = op
+        self.choiceIndex = choiceIndex
+        self.choiceKey = choiceKey
+        self.createdAt = createdAt
+        self.expiresAt = expiresAt
+        self.consumedAt = consumedAt
+    }
+}
+
 public struct ImageEngineSummary: Identifiable, Sendable, Equatable, Hashable {
     public let id: String
     public let label: String

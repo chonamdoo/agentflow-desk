@@ -64,6 +64,8 @@ public struct ApprovalDetailView: View {
                 } else {
                     if let message = state.errorMessage {
                         InlineNotice(tone: .failed, icon: "exclamationmark.triangle", title: "요청을 불러오지 못했습니다", detail: message)
+                    } else if let warning = state.toolApprovalsWarning {
+                        InlineNotice(tone: .failed, icon: "exclamationmark.triangle", title: "도구 승인 요청을 불러오지 못했습니다", detail: warning)
                     } else {
                         EmptyStateCard(title: "요청을 찾을 수 없습니다", detail: "현재 확인 목록에 이 요청이 없습니다.")
                     }
