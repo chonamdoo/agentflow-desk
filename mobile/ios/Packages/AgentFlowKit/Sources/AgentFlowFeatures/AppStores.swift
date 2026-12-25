@@ -701,10 +701,13 @@ public final class AppStores {
                         dispatch(.connectorsFailed("연결 상태를 불러오지 못했습니다: \(error.localizedDescription)"))
                     }
                 case .postBrowserWallResolve(let botId, let action, let runId, let wallAt):
+                    guard botConnectionIsCurrent() else { return }
                     do {
                         try await botRepo.resolveBrowserWall(botId: botId, action: action, runId: runId)
+                        guard botConnectionIsCurrent() else { return }
                         dispatch(.browserWallResolved(botId: botId, runId: runId, wallAt: wallAt))
                     } catch {
+                        guard botConnectionIsCurrent() else { return }
                         notifyIfUnauthorized(error)
                         dispatch(.browserWallFailed(botId: botId, runId: runId, wallAt: wallAt, message: Self.errorMessage(error)))
                     }
