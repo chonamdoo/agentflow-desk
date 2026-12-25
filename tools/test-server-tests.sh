@@ -169,6 +169,19 @@ select_tests() {
 }
 
 case "$command" in
+  warm-stub)
+    group="$1"
+    part="$2"
+    shift 2
+    echo "warm-exec $group-$part $*" >> "$FAKE_DIR/calls"
+    if [ "$part" = a ]; then
+      step "warm-$group"
+      [ "${FAKE_FAIL_WARM:-}" != "$group" ] || exit 101
+      finished "warm-$group"
+    else
+      [ "${FAKE_FAIL_WARM:-}" != "$group" ] || exit 101
+    fi
+    ;;
   metadata)
     echo "metadata $args" >> "$FAKE_DIR/calls"
     step metadata
@@ -190,10 +203,24 @@ case "$command" in
             group=other
             case "$args" in *"--features af-desk-server/test-support"*) group=server ;; esac
             echo "nextest build $group $args" >> "$FAKE_DIR/calls"
+            echo "buildenv nextest-$group builddir=${CARGO_BUILD_BUILD_DIR:-}" >> "$FAKE_DIR/calls"
+            echo "sccache nextest-$group wrapper=${RUSTC_WRAPPER+set}:${RUSTC_WRAPPER:-} inc=${SCCACHE_ALLOW_INCREMENTAL:-}" >> "$FAKE_DIR/calls"
             step "build-$group"
             [ "${FAKE_FAIL_BUILD_GROUP:-}" != "$group" ] || exit 101
             if [ "${FAKE_EMPTY_LIST:-}" != "$group" ]; then
-              printf '%s\n%s\n' "$CARGO_TARGET_DIR" "$args"
+              warm_a="$FAKE_DIR/warm-$group-a"
+              warm_b="$FAKE_DIR/warm $group-b"
+              printf '#!/bin/sh\nexec "%s" warm-stub "%s" a "$@"\n' "$0" "$group" > "$warm_a"
+              printf '#!/bin/sh\nexec "%s" warm-stub "%s" b "$@"\n' "$0" "$group" > "$warm_b"
+              chmod +x "$warm_a" "$warm_b"
+              if [ "${FAKE_EMPTY_WARM:-}" = "$group" ]; then
+                jq -cn --arg t "$CARGO_TARGET_DIR" --arg a "$args" \
+                  '{target:$t,args:$a,"rust-binaries":{}}'
+              else
+                jq -cn --arg t "$CARGO_TARGET_DIR" --arg a "$args" \
+                  --arg wa "$warm_a" --arg wb "$warm_b" --arg g "$group" \
+                  '{target:$t,args:$a,"rust-binaries":{($g+"::a"):{"binary-path":$wa},($g+"::b"):{"binary-path":$wb}}}'
+              fi
             fi
             finished "build-$group"
             ;;
@@ -257,10 +284,12 @@ case "$command" in
         echo "fake output-begin $group"
         step "run-$group"
         echo "fake output-end $group"
-        target="$(sed -n 1p "$binaries")"
-        select_tests $(sed -n 2p "$binaries") -E "$expr" | sed "s/^/$group /" >> "$FAKE_DIR/ran"
+        target="$(jq -r '.target' "$binaries")"
+        build_args="$(jq -r '.args' "$binaries")"
+        select_tests $build_args -E "$expr" | sed "s/^/$group /" >> "$FAKE_DIR/ran"
         echo "env $group AFDESK=${AFDESK_SERVER_BIN:-} AF_DESK=${AF_DESK_SERVER_BIN:-}" >> "$FAKE_DIR/calls"
         echo "targetdir $group $CARGO_TARGET_DIR" >> "$FAKE_DIR/calls"
+        echo "buildenv run-$group builddir=${CARGO_BUILD_BUILD_DIR:-}" >> "$FAKE_DIR/calls"
         echo "template $group ${AFDESK_TEST_DB_TEMPLATE_DIR:-} $(ls -ld "${AFDESK_TEST_DB_TEMPLATE_DIR:-}" 2>/dev/null | cut -c1-10)" >> "$FAKE_DIR/calls"
         [ -z "${AFDESK_SERVER_BIN:-}" ] || [ ! -f "$AFDESK_SERVER_BIN" ] || echo "bin-exists $group" >> "$FAKE_DIR/calls"
         for variable in AFDESK_DESK_SKILLS_BIN AFDESK_JOURNEY_RUNNER_BIN AFDESK_QA_NODE_BIN; do
@@ -283,6 +312,7 @@ case "$command" in
     label="$name"
     [ "$name" != af-desk-server ] || label=plain
     step "$label"
+    echo "buildenv $label builddir=${CARGO_BUILD_BUILD_DIR:-}" >> "$FAKE_DIR/calls"
     [ "${FAKE_FAIL_BUILD:-}" != "$name" ] || exit 101
     [ "${FAKE_NO_ARTIFACT:-}" != "$name" ] || exit 0
     output="${output:-$CARGO_TARGET_DIR}"
@@ -306,6 +336,7 @@ BIN
         case "$args" in
           *"--features synthetic-provider"* | *"--features extra"*)
             echo "listdir $pkg $CARGO_TARGET_DIR" >> "$FAKE_DIR/calls"
+            echo "featurebuilddir list-$pkg ${CARGO_BUILD_BUILD_DIR:-}" >> "$FAKE_DIR/calls"
             step "list-feature-$pkg"
             cat "$FAKE_DIR/feature-$pkg"
             finished "list-feature-$pkg"
@@ -316,6 +347,7 @@ BIN
         ;;
       *)
         echo "featureenv $pkg target=$CARGO_TARGET_DIR binaries=${AFDESK_TEST_BINARIES:-} server=${AFDESK_SERVER_BIN:-}" >> "$FAKE_DIR/calls"
+        echo "featurebuilddir run-$pkg ${CARGO_BUILD_BUILD_DIR:-}" >> "$FAKE_DIR/calls"
         step "feature-$pkg"
         passed=1 failed=0 status=0
         [ "${FAKE_EMPTY_FEATURE:-}" != "$pkg" ] || passed=0
@@ -665,7 +697,9 @@ RUNNER_ENV=(env -u AFDESK_SERVER_BIN -u AF_DESK_SERVER_BIN
   -u AFDESK_DESK_SKILLS_BIN -u AFDESK_JOURNEY_RUNNER_BIN -u AFDESK_QA_NODE_BIN
   -u SERVER_TEST_THREADS_SERVER -u SERVER_TEST_THREADS_OTHER -u SERVER_TEST_THREADS_NESTED
   -u SERVER_TESTS_STOP_SECONDS -u AFDESK_TEST_BINARIES -u AFDESK_TEST_BINARIES_TREE
-  -u SERVER_TESTS_MEMORY_DISK_GB FAKE_ROOT="$TMP_DIR" FAKE_XCRUN_GIT="$DIRECT_GIT"
+  -u SERVER_TESTS_MEMORY_DISK_GB -u CARGO_BUILD_BUILD_DIR
+  -u AF_SCCACHE_OFF -u AFDESK_B_OFF -u AF_B_OFF -u RUSTC_WRAPPER -u SCCACHE_ALLOW_INCREMENTAL
+  FAKE_ROOT="$TMP_DIR" FAKE_XCRUN_GIT="$DIRECT_GIT"
   PATH="$FAKE_BIN:$PATH" FAKE_DIR="$FAKE_DIR" CARGO_TARGET_DIR="$TMP_DIR/target" TMPDIR="$TMP_DIR/scratch")
 
 runner() {
@@ -980,11 +1014,12 @@ for SHELL_BIN in "${shells[@]}"; do
   has "$CALLS" "/server.binaries.json -E $server_expr --profile server $tail_args"
   has "$CALLS" "/other.binaries.json -E $other_expr & not $nested_expr --profile other $tail_args"
   has "$CALLS" "/other.binaries.json -E $other_expr & $nested_expr --profile nested $tail_args"
-  warm_tail="--message-format oneline --color never"
-  has "$CALLS" "/server.binaries.json -E $server_expr $warm_tail"
-  has "$CALLS" "/other.binaries.json -E $other_expr $warm_tail"
-  [ "$(grep -cE '^nextest warm (server|other) list --cargo-metadata [^ ]*/cargo\.json --binaries-metadata ' "$CALLS")" = 2 ] \
-    || fail "each build must be run once before the tests, from the lists the tests use"
+  for warm_id in server-a server-b other-a other-b; do
+    called "warm-exec $warm_id --list --format terse"
+  done
+  [ "$(grep -c '^warm-exec ' "$CALLS")" = 4 ] \
+    || fail "each binary in binaries.json must be warmed exactly once"
+  lacks "$CALLS" "--ignored"
   threads_are 12 6 1
   has "$OUT" "==> 시험 스레드: server=12 other=6 nested=1 (CPU 18)"
   test_binaries_are nested "$BOTH_LISTS"
@@ -2009,7 +2044,7 @@ af-skills-sync sync_matrix matrix_test'
 
   CASE="extra feature lines run one by one after nested, with the SSOT arguments"
   feature_fixtures
-  run_ok "${run[@]}" run
+  run_ok CARGO_BUILD_BUILD_DIR="/caller/build" "${run[@]}" run
   called "$SERVER_FEATURE_CALL"
   called "$PROTOCOL_FEATURE_CALL"
   [ "$(grep -c '^test --no-fail-fast ' "$CALLS")" = 2 ] || fail "each feature line must run once"
@@ -2019,7 +2054,11 @@ af-skills-sync sync_matrix matrix_test'
   [ "$(grep -c '^test ' "$CALLS")" = 4 ] || fail "each feature line is run once before the tests and once as a test"
   for pkg in af-desk-server af-protocol; do
     called "listdir $pkg $TMP_DIR/target/nested"
+    called "featurebuilddir list-$pkg $TMP_DIR/target"
     before "list-feature-$pkg" run-nested
+  done
+  for isolated in plain nextest-server nextest-other run-server run-other run-nested; do
+    called "buildenv $isolated builddir="
   done
   has "$CALLS" "nextest build server $base $server_select $list_args"
   has "$CALLS" "nextest build other $base $other_select $list_args"
@@ -2030,9 +2069,46 @@ af-skills-sync sync_matrix matrix_test'
   before feature-af-desk-server feature-af-protocol
   for pkg in af-desk-server af-protocol; do
     called "featureenv $pkg target=$TMP_DIR/target/nested binaries= server="
+    called "featurebuilddir run-$pkg $TMP_DIR/target"
     has "$OUT" "fake feature output $pkg"
   done
   has "$OUT" "nested 끝: 종료값 0"
+
+  for group in server other; do
+    CASE="$group binaries.json has no runnable binaries to warm"
+    reset_fixtures
+    run_blocked FAKE_EMPTY_WARM="$group" "${run[@]}" run
+    has "$OUT" "FAIL: nextest 묶음 $group 의 시험 실행 파일을 미리 실행하지 못했습니다."
+    has "$OUT" "FAIL: 단계 ${group}_warm: fail"
+  done
+
+  CASE="sccache wrapper is enabled by default when installed and disabled by opt-out flags"
+  sc_bin="$TMP_DIR/sc-bin"
+  rm -rf "$sc_bin"
+  mkdir -p "$sc_bin"
+  printf '#!/bin/sh\nexit 0\n' > "$sc_bin/sccache"
+  chmod +x "$sc_bin/sccache"
+  reset_fixtures
+  run_ok PATH="$sc_bin:$FAKE_BIN:$PATH" "${run[@]}" run
+  called "sccache nextest-server wrapper=set:sccache inc=1"
+  reset_fixtures
+  run_ok PATH="$sc_bin:$FAKE_BIN:$PATH" SCCACHE_ALLOW_INCREMENTAL=cache "${run[@]}" run
+  called "sccache nextest-server wrapper=set:sccache inc=cache"
+  for off in AF_SCCACHE_OFF=1 AFDESK_B_OFF=1 AF_B_OFF=1; do
+    reset_fixtures
+    run_ok PATH="$sc_bin:$FAKE_BIN:$PATH" "$off" "${run[@]}" run
+    called "sccache nextest-server wrapper=: inc="
+  done
+  reset_fixtures
+  run_ok PATH="$sc_bin:$FAKE_BIN:$PATH" RUSTC_WRAPPER=custom "${run[@]}" run
+  called "sccache nextest-server wrapper=set:custom inc="
+  reset_fixtures
+  run_ok PATH="$sc_bin:$FAKE_BIN:$PATH" RUSTC_WRAPPER= "${run[@]}" run
+  called "sccache nextest-server wrapper=set: inc="
+  reset_fixtures
+  run_ok PATH="$FAKE_BIN:/usr/bin:/bin" "${run[@]}" run
+  called "sccache nextest-server wrapper=: inc="
+  rm -rf "$sc_bin"
 
   CASE="other starts while the feature build is still running and nested waits for it"
   feature_fixtures
@@ -2117,6 +2193,8 @@ af-skills-sync sync_matrix matrix_test'
 af-protocol lib one::extra_test [features: extra]' ] || fail "feature tests missing from list"
   called "listdir af-desk-server $TMP_DIR/target/nested"
   called "listdir af-protocol $TMP_DIR/target/nested"
+  called "featurebuilddir list-af-desk-server $TMP_DIR/target"
+  called "featurebuilddir list-af-protocol $TMP_DIR/target"
   lacks "$CALLS" "test --no-fail-fast"
 
   CASE="verify includes feature line tests"
