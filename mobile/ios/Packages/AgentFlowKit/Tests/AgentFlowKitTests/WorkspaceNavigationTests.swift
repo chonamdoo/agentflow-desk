@@ -170,6 +170,18 @@ final class WorkspaceNavigationTests: XCTestCase {
         XCTAssertEqual(ProjectDirectory.matches(projects, query: "").last?.id, "p100")
     }
 
+    func testMatchingEmptyProjectFindsDefaultAndCustomLocationsWithoutCrossingPaths() {
+        let defaultProject = ProjectSummary(id: "d1", name: "우리 동네 지도", path: "/Users/me/AgentFlow/우리 동네 지도/", activeSessions: 0, needsYouCount: 0, cardState: .idle)
+        let unrelatedProject = ProjectSummary(id: "u1", name: "우리 동네 지도", path: "/Users/other/work/우리 동네 지도", activeSessions: 0, needsYouCount: 0, cardState: .idle)
+        let customProject = ProjectSummary(id: "c1", name: "alpha", path: "/tmp/custom/alpha", activeSessions: 0, needsYouCount: 0, cardState: .idle)
+        let directory = [unrelatedProject, defaultProject, customProject]
+
+        XCTAssertEqual(ProjectDirectory.matchingEmptyProject(directory, name: "우리 동네 지도", parentDir: nil)?.id, "d1")
+        XCTAssertNil(ProjectDirectory.matchingEmptyProject([unrelatedProject], name: "우리 동네 지도", parentDir: nil))
+        XCTAssertEqual(ProjectDirectory.matchingEmptyProject(directory, name: "alpha", parentDir: "/tmp/custom/")?.id, "c1")
+        XCTAssertNil(ProjectDirectory.matchingEmptyProject(directory, name: "alpha", parentDir: "/tmp/other"))
+    }
+
     func testProjectSearchMatchesTermsInProjectAndConversationWithoutCrossingOwners() {
         let first = ProjectSummary(
             id: "a", name: "결제 API", path: "/a", activeSessions: 0, needsYouCount: 0, cardState: .idle,
