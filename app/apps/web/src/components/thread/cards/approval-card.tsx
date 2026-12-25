@@ -81,7 +81,15 @@ export function ApprovalCard({
   onDecide?: (decision: ApprovalDecision) => Promise<unknown>;
 }) {
   if (item.action === "plan") {
-    return <PlanApprovalCard item={item} sessionId={sessionId} compact={compact} plan={plan} />;
+    return (
+      <PlanApprovalCard
+        item={item}
+        sessionId={sessionId}
+        compact={compact}
+        plan={plan}
+        disconnected={disconnected}
+      />
+    );
   }
   return (
     <ActionApprovalCard

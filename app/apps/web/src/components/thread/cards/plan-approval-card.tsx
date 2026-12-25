@@ -26,16 +26,18 @@ export function PlanApprovalCard({
   sessionId,
   compact = false,
   plan,
+  disconnected,
 }: {
   item: ItemOf<"approval_request">;
   sessionId: string;
   compact?: boolean;
   plan?: string;
+  disconnected?: boolean;
 }) {
   const { lang, t } = useI18n();
   const client = useClient();
   const queryClient = useQueryClient();
-  const blockedReason = useWriteBlockedReason();
+  const blockedReason = useWriteBlockedReason(disconnected);
   const inFlightRef = useRef(false);
   /** Feedback being written for "Keep planning"; null while the box is closed. */
   const [feedback, setFeedback] = useState<string | null>(null);

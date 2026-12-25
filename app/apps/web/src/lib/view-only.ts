@@ -25,11 +25,11 @@ export function isViewOnlyReason(text: string | null): boolean {
   return text === VIEW_ONLY_SEND_REASON || text === VIEW_ONLY_CHANGE_REASON;
 }
 
-export function useWriteBlockedReason(disconnectedOverride?: boolean): string | null {
+export function useWriteBlockedReason(callerDisconnected = false): string | null {
   const { lang, t } = useI18n();
   const connDisconnected = useClientDisconnected();
   const viewOnly = useConnectionStore((s) => s.viewOnly);
-  if (disconnectedOverride ?? connDisconnected) return offlineActionErrorMessage(lang);
+  if (callerDisconnected || connDisconnected) return offlineActionErrorMessage(lang);
   if (viewOnly) return t("connection.viewOnlyReadonly");
   return null;
 }
