@@ -201,9 +201,9 @@ impl UsageRequestCounter {
     }
 }
 
-struct Journey {
-    root: PathBuf,
-    server: Mutex<Option<Child>>,
+pub(crate) struct Journey {
+    pub(crate) root: PathBuf,
+    pub(crate) server: Mutex<Option<Child>>,
 }
 
 impl Journey {
@@ -214,7 +214,7 @@ impl Journey {
         }
     }
 
-    fn cleanup(&self) {
+    pub(crate) fn cleanup(&self) {
         self.stop_server();
         if let Err(err) = fs::remove_dir_all(&self.root) {
             eprintln!("C58 cleanup failed: {err}");
@@ -223,7 +223,7 @@ impl Journey {
     }
 }
 
-fn make_temp_dir(prefix: &str) -> PathBuf {
+pub(crate) fn make_temp_dir(prefix: &str) -> PathBuf {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -234,7 +234,7 @@ fn make_temp_dir(prefix: &str) -> PathBuf {
     dir
 }
 
-fn write_fake_c58_cli(dir: &Path) -> PathBuf {
+pub(crate) fn write_fake_c58_cli(dir: &Path) -> PathBuf {
     let claude_path = dir.join("claude");
     let claude_script = r#"#!/bin/sh
 set -eu
@@ -290,7 +290,7 @@ esac
     claude_path
 }
 
-fn init_git_repo(dir: &Path) {
+pub(crate) fn init_git_repo(dir: &Path) {
     fs::create_dir_all(dir).expect("mkdir repo");
     for args in [
         &["init", "-b", "main"][..],
@@ -315,7 +315,7 @@ fn init_git_repo(dir: &Path) {
     }
 }
 
-fn seed_settings_with_fake_claude(data_dir: &Path, claude_bin: &Path) {
+pub(crate) fn seed_settings_with_fake_claude(data_dir: &Path, claude_bin: &Path) {
     fs::create_dir_all(data_dir).expect("mkdir data_dir");
     let settings = json!({
         "setupCompleted": true,
@@ -335,7 +335,7 @@ fn seed_settings_with_fake_claude(data_dir: &Path, claude_bin: &Path) {
     .expect("write settings.json");
 }
 
-fn start_isolated_server(journey: &Journey, token: &str) -> String {
+pub(crate) fn start_isolated_server(journey: &Journey, token: &str) -> String {
     let root = &journey.root;
     let data_dir = &root.join("data");
     let lock_home = &root.join("lock-home");
@@ -394,7 +394,7 @@ fn start_isolated_server(journey: &Journey, token: &str) -> String {
     format!("http://127.0.0.1:{port}")
 }
 
-fn http_json(
+pub(crate) fn http_json(
     base_url: &str,
     method: &str,
     path: &str,
@@ -588,7 +588,7 @@ fn wait_server_session_idle(base_url: &str, token: &str, sid: &str, min_turns: u
     panic!("timed out waiting for session {sid} idle with >= {min_turns} turns");
 }
 
-async fn wait_for(
+pub(crate) async fn wait_for(
     cx: &mut AsyncApp,
     label: &str,
     timeout: Duration,

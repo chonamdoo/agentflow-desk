@@ -250,7 +250,7 @@ pub(crate) const SHORTCUT_ENTRIES: &[ShortcutCheatsheetEntry] = &[
     },
     ShortcutCheatsheetEntry {
         group: ShortcutGroup::Navigation,
-        label_ko: "홈에서 받는 곳 선택",
+        label_ko: "대화할 프로젝트 고르기",
         mods: ShortcutMods::PRIMARY_SHIFT,
         key: "P",
         binding_keystroke: Some("secondary-shift-p"),
@@ -303,13 +303,6 @@ pub(crate) const SHORTCUT_ENTRIES: &[ShortcutCheatsheetEntry] = &[
         mods: ShortcutMods::PRIMARY,
         key: "2",
         binding_keystroke: Some("secondary-2"),
-    },
-    ShortcutCheatsheetEntry {
-        group: ShortcutGroup::Navigation,
-        label_ko: "홈 · 총괄",
-        mods: ShortcutMods::PRIMARY,
-        key: "3",
-        binding_keystroke: Some("secondary-3"),
     },
     ShortcutCheatsheetEntry {
         group: ShortcutGroup::Navigation,

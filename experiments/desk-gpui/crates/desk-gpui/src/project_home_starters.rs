@@ -29,20 +29,6 @@ pub const PROJECT_NEUTRAL_SUBTITLE: &str = "목표나 아이디어를 한 줄로
 pub const DRAFT_PREVIEW_MAX_CHARS: usize = 140;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StarterGridLayout {
-    ThreeColumn,
-    SingleColumn,
-}
-
-pub fn resolve_starter_grid_layout(workspace_width: f32) -> StarterGridLayout {
-    if workspace_width < project_home_layout::STARTER_GRID_MIN {
-        StarterGridLayout::SingleColumn
-    } else {
-        StarterGridLayout::ThreeColumn
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StarterAction {
     FillDraft { prompt: &'static str },
     OpenProjectResumePicker,
@@ -1023,130 +1009,87 @@ fn render_starter_trailing(action: StarterAction, palette: &'static ThemePalette
 fn render_starter_cards_grid(
     condensed: bool,
     cards: &'static [StarterCardSpec; 3],
-    layout: StarterGridLayout,
     palette: &'static ThemePalette,
     on_select: StarterSelectAction,
     layout_probe: Option<&crate::bots_pane::LayoutProbe>,
 ) -> Div {
-    let mut grid = match layout {
-        StarterGridLayout::ThreeColumn => div().w_full().flex().flex_row().gap(px(space::S3U)),
-        StarterGridLayout::SingleColumn => div().w_full().flex().flex_col().gap(px(space::S2U)),
-    };
-
-    grid = grid.tab_group().when_some(layout_probe, |el, probe| {
-        el.on_children_prepainted(record_children(
-            probe,
-            &[
-                "project-starter-card",
-                "project-starter-second",
-                "project-starter-last",
-            ],
-        ))
-    });
+    let mut list = div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(space::S2U))
+        .tab_group()
+        .when_some(layout_probe, |el, probe| {
+            el.on_children_prepainted(record_children(
+                probe,
+                &[
+                    "project-starter-card",
+                    "project-starter-second",
+                    "project-starter-last",
+                ],
+            ))
+        });
     for (index, starter) in cards.iter().enumerate() {
         let on_select = on_select.clone();
         let probe = layout_probe.filter(|_| index == 0);
-        let card = match layout {
-            StarterGridLayout::ThreeColumn => div()
-                .when_some(probe, |el, probe| {
-                    el.on_children_prepainted(record_children(
-                        probe,
-                        &["project-starter-top", "project-starter-label"],
-                    ))
-                })
-                .id(starter.id)
-                .flex_1()
-                .min_w_0()
-                .min_h(px(crate::theme::project_home_layout::STARTER_HEIGHT)),
-            StarterGridLayout::SingleColumn => div()
-                .when_some(probe, |el, probe| {
-                    el.on_children_prepainted(record_children(
-                        probe,
-                        &[
-                            "project-starter-icon",
-                            "project-starter-label",
-                            "project-starter-arrow",
-                        ],
-                    ))
-                })
-                .id(starter.id)
-                .w_full(),
-        }
-        .tab_index(index as isize)
-        .focus(|s| s.border_color(rgb(palette.ring)))
-        .px(px(space::S4U))
-        .py(px(match layout {
-            StarterGridLayout::ThreeColumn => space::S4U,
-            StarterGridLayout::SingleColumn if condensed => space::S1_5U,
-            StarterGridLayout::SingleColumn => space::S3U,
-        }))
-        .rounded(px(radius::XL))
-        .bg(rgb(palette.s1))
-        .hover(|s| s.bg(rgb(palette.s2)))
-        .border_1()
-        .border_color(rgba(palette.line))
-        .cursor_pointer()
-        .flex()
-        .gap(px(space::S3U))
-        .when(layout == StarterGridLayout::ThreeColumn, |d| {
-            d.flex_col().items_start().justify_between()
-        })
-        .when(layout == StarterGridLayout::SingleColumn, |d| {
-            d.items_center()
-        })
-        .on_click(move |_, window, cx| on_select(starter, window, cx))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .when(layout == StarterGridLayout::ThreeColumn, |d| {
-                    d.w_full().when_some(probe, |el, probe| {
-                        el.on_children_prepainted(record_children(
-                            probe,
-                            &["project-starter-icon", "project-starter-arrow"],
-                        ))
-                    })
-                })
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .size(px(component_size::AVATAR_MD))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(radius::MD))
-                        .bg(rgb(palette.s2))
-                        .child(icon_svg(
-                            starter.icon,
-                            component_size::ICON_LG,
-                            Hsla::from(rgb(palette.fg2)),
-                        )),
-                )
-                .when(layout == StarterGridLayout::ThreeColumn, |d| {
-                    d.child(render_starter_trailing(starter.action, palette))
-                }),
-        )
-        .child(
-            match layout {
-                StarterGridLayout::ThreeColumn => div().w_full(),
-                StarterGridLayout::SingleColumn => div().flex_1(),
-            }
-            .min_w_0()
-            .text_size(px(type_scale::BODY))
-            .line_height(px(type_scale::LH_BODY))
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(rgb(palette.fg))
-            .child(starter.title),
-        )
-        .when(layout == StarterGridLayout::SingleColumn, |d| {
-            d.child(render_starter_trailing(starter.action, palette))
-        });
+        let card = div()
+            .when_some(probe, |el, probe| {
+                el.on_children_prepainted(record_children(
+                    probe,
+                    &[
+                        "project-starter-icon",
+                        "project-starter-label",
+                        "project-starter-arrow",
+                    ],
+                ))
+            })
+            .id(starter.id)
+            .w_full()
+            .tab_index(index as isize)
+            .focus(|s| s.border_color(rgb(palette.ring)))
+            .px(px(space::S4U))
+            .py(px(if condensed { space::S1_5U } else { space::S3U }))
+            .rounded(px(radius::XL))
+            .bg(rgb(palette.s1))
+            .hover(|s| s.bg(rgb(palette.s2)))
+            .border_1()
+            .border_color(rgba(palette.line))
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .gap(px(space::S3U))
+            .on_click(move |_, window, cx| on_select(starter, window, cx))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .size(px(component_size::AVATAR_MD))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(radius::MD))
+                    .bg(rgb(palette.s2))
+                    .child(icon_svg(
+                        starter.icon,
+                        component_size::ICON_LG,
+                        Hsla::from(rgb(palette.fg2)),
+                    )),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(px(type_scale::BODY))
+                    .line_height(px(type_scale::LH_BODY))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(palette.fg))
+                    .child(starter.title),
+            )
+            .child(render_starter_trailing(starter.action, palette));
 
-        grid = grid.child(card);
+        list = list.child(card);
     }
 
-    grid
+    list
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1298,14 +1241,9 @@ fn stacked_home_height(width: f32, resume: bool, undo: bool) -> f32 {
     if !narrow {
         height += space::S1_5U + type_scale::LH_BODY;
     }
-    height += match resolve_starter_grid_layout(width) {
-        StarterGridLayout::ThreeColumn => project_home_layout::STARTER_HEIGHT,
-        StarterGridLayout::SingleColumn => {
-            let count = home_starter_cards().len() as f32;
-            count * (component_size::AVATAR_MD + 2. * (space::S3U + border::HAIRLINE))
-                + (count - 1.) * space::S2U
-        }
-    };
+    let count = home_starter_cards().len() as f32;
+    height += count * (component_size::AVATAR_MD + 2. * (space::S3U + border::HAIRLINE))
+        + (count - 1.) * space::S2U;
     if resume {
         height += type_scale::LH_XS2
             + space::S1_5U
@@ -1330,7 +1268,6 @@ pub(crate) fn render_home_starter_surface(
     palette: &'static ThemePalette,
     callbacks: StarterSurfaceCallbacks,
 ) -> Div {
-    let layout = resolve_starter_grid_layout(workspace_width);
     let undo = home_surface_undo_snapshot(undo_snapshot, active_target);
     let resume = resume_hint.zip(callbacks.on_resume_session);
     let condensed = available_height > 0.
@@ -1423,7 +1360,6 @@ pub(crate) fn render_home_starter_surface(
         .child(render_starter_cards_grid(
             condensed,
             home_starter_cards(),
-            layout,
             palette,
             callbacks.on_select_starter,
             None,
@@ -1492,7 +1428,6 @@ pub(crate) fn render_project_starter_surface(
     palette: &'static ThemePalette,
     callbacks: StarterSurfaceCallbacks,
 ) -> Div {
-    let layout = resolve_starter_grid_layout(workspace_width);
     let compact_vertical = workspace_width < project_home_layout::DESKTOP_RAIL_MIN;
     let vertical_gap = if compact_vertical {
         space::S2U
@@ -1597,7 +1532,6 @@ pub(crate) fn render_project_starter_surface(
         .child(render_starter_cards_grid(
             false,
             project_neutral_starter_cards(),
-            layout,
             palette,
             callbacks.on_select_starter,
             layout_probe,
@@ -1854,14 +1788,15 @@ pub(crate) fn render_draft_protection_modal(
 #[cfg(test)]
 mod tests {
     #[test]
-    fn home_height_accounts_for_resume_undo_and_card_columns() {
+    fn home_height_accounts_for_resume_undo_and_card_list() {
         let narrow = stacked_home_height(640., true, false);
         assert!(narrow > 387. && narrow <= 427.);
         assert!(stacked_home_height(640., false, false) < narrow);
         assert!(stacked_home_height(640., true, true) > narrow);
-        assert!(stacked_home_height(900., true, false) > 313.);
-        assert!(stacked_home_height(900., true, false) < narrow);
-        assert!(stacked_home_height(1280., true, false) <= 473.);
+        let medium = stacked_home_height(900., true, false);
+        assert!(medium > narrow);
+        let wide = stacked_home_height(1280., true, false);
+        assert!(wide > medium && wide <= 480.);
     }
 
     #[test]
@@ -3188,22 +3123,6 @@ mod tests {
         ));
         assert_eq!(store.active_target(), Some(&DraftTargetKey::Home));
         assert_eq!(composer.text(), "한");
-    }
-
-    #[test]
-    fn responsive_grid_matches_d_option_threshold() {
-        assert_eq!(
-            resolve_starter_grid_layout(1440.0),
-            StarterGridLayout::ThreeColumn
-        );
-        assert_eq!(
-            resolve_starter_grid_layout(700.0),
-            StarterGridLayout::ThreeColumn
-        );
-        assert_eq!(
-            resolve_starter_grid_layout(699.0),
-            StarterGridLayout::SingleColumn
-        );
     }
 
     #[test]

@@ -741,6 +741,12 @@ pub fn run() {
             cx.spawn(async move |cx| {
                 let any_win: AnyWindowHandle = win.into();
 
+                app_entity
+                    .update(cx, |app, _| {
+                        app.center_mode = CenterMode::Home;
+                        app.last_workspace_mode = CenterMode::Home;
+                    })
+                    .expect("open Home before the server connects");
                 set_thread_draft(
                     cx,
                     &app_entity,
@@ -901,7 +907,7 @@ pub fn run() {
                 assert_eq!(sess_a_text, "세션 A 초안");
                 assert_eq!(sess_a_files, vec!["task-a.txt".to_string()]);
 
-                win.update(cx, |app, window, cx| app.focus_home(window, cx)).expect("invoke Home keyboard-navigator action");
+                win.update(cx, |app, window, cx| { app.navigate_home(&app.session_slot.clone(), cx); app.switch_session_submode(CenterMode::Home, window, cx); }).expect("return to Home");
                 wait_for_ui(cx, &app_entity, "Home shortcut from session A", |cx| {
                     app_entity
                         .read_with(cx, |app, _| app.center_mode == CenterMode::Home)
@@ -2612,6 +2618,12 @@ pub fn run() {
                     .take()
                     .expect("narrow DeskApp entity");
 
+                narrow_app
+                    .update(cx, |app, _| {
+                        app.center_mode = CenterMode::Home;
+                        app.last_workspace_mode = CenterMode::Home;
+                    })
+                    .expect("open Home in the narrow window");
                 wait_for_ui(cx, &narrow_app, "900x640 narrow Home hydration", |cx| {
                     narrow_app
                         .read_with(cx, |app, cx| {

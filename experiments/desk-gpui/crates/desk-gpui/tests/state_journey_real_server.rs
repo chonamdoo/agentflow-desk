@@ -2120,14 +2120,6 @@ impl RealJourneyHarness {
                                 return Err(format!("secondary-5 expected Confirm, got {mode:?}"));
                             }
                         }
-                        GpuiShortcutStep::FocusHome => {
-                            let mode = app_entity
-                                .read_with(cx, |a, _| a.center_mode)
-                                .map_err(|e| format!("read mode: {e}"))?;
-                            if mode != CenterMode::Home {
-                                return Err(format!("secondary-3 expected Home, got {mode:?}"));
-                            }
-                        }
                         GpuiShortcutStep::OpenSettings => {
                             let mode = app_entity
                                 .read_with(cx, |a, _| a.center_mode)
@@ -2235,7 +2227,6 @@ impl RealJourneyHarness {
                         GpuiShortcutStep::FocusInbox => {
                             after_root_label.contains("center=Confirm;")
                         }
-                        GpuiShortcutStep::FocusHome => after_root_label.contains("center=Home;"),
                         GpuiShortcutStep::OpenSettings => {
                             after_root_label.contains("center=Settings;")
                         }
@@ -2614,8 +2605,8 @@ async fn run_all_journeys(
                 height: 800,
             },
             open_auxiliary_window: false,
-            shortcut: GpuiShortcutStep::FocusHome,
-            route_label: "pane:home:secret-token-891".to_owned(),
+            shortcut: GpuiShortcutStep::FocusInbox,
+            route_label: "pane:confirm:secret-token-891".to_owned(),
         },
         GpuiJourneyCommand::AttemptReadonlyMutation {
             target: "create_bot".to_owned(),

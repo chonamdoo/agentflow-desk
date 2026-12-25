@@ -2137,7 +2137,6 @@ fn verify_mac_app_update_layout_and_flows(window: &mut Window, cx: &mut App) -> 
                     on_select_room: Arc::new(|_| {}),
                     on_create_room: Arc::new(|| {}),
                     on_add_bot: Arc::new(|| {}),
-                    on_select_home: Arc::new(|| {}),
                     on_select_confirm: Arc::new(|| {}),
                     on_select_connections: Arc::new(|| {}),
                     on_open_workflows: Arc::new(|| {}),

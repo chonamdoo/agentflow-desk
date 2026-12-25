@@ -1352,11 +1352,7 @@ async fn assert_empty_project_layout(
             "last card must be reachable: {last:?} vs {viewport:?}"
         );
         let starter = visible("project-starter-card");
-        assert_eq!(
-            starter.top() < last.top(),
-            width == 640.,
-            "responsive starter layout"
-        );
+        assert!(starter.bottom() < last.top(), "starters stack in one list");
         assert!(
             starter.bottom() <= viewport.bottom() + px(1.),
             "first card must fit above composer: {starter:?} vs {viewport:?}"
@@ -1403,27 +1399,10 @@ async fn assert_empty_project_layout(
             near(tile.center().y - arrow.center().y, 0.),
             "starter tile and arrow share a row: {tile:?} / {arrow:?}"
         );
-        if width == 640. {
-            assert!(
-                near(starter.center().y - tile.center().y, 0.),
-                "single-column tile centered: {starter:?} / {tile:?}"
-            );
-        } else {
-            let label = visible("project-starter-label");
-            assert!(
-                starter.size.height >= px(crate::theme::project_home_layout::STARTER_HEIGHT),
-                "starter card height: {starter:?}"
-            );
-            assert!(
-                near(tile.top() - starter.top(), inset),
-                "starter tile top inset: {starter:?} / {tile:?}"
-            );
-            assert!(
-                near(starter.bottom() - label.bottom(), inset)
-                    && label.top() - tile.bottom() >= px(crate::theme::space::S3U),
-                "starter title sits on the bottom inset: {starter:?} / {label:?}"
-            );
-        }
+        assert!(
+            near(starter.center().y - tile.center().y, 0.),
+            "starter tile centered: {starter:?} / {tile:?}"
+        );
         let send_pad = if f32::from(composer.size.width) <= crate::theme::voice_toolbar::NARROW {
             crate::theme::space::legacy::PX9
         } else {
@@ -2042,6 +2021,12 @@ pub fn run() {
 
             cx.spawn(async move |cx| {
                 let any_win: AnyWindowHandle = win.into();
+                app_entity
+                    .update(cx, |app, _| {
+                        app.center_mode = CenterMode::Home;
+                        app.last_workspace_mode = CenterMode::Home;
+                    })
+                    .expect("open Home before the server connects");
                 backend_flow.connect_client(client_flow.clone());
                 let _ = backend_flow.ui_tx.try_send(BackendMsg::ServerReady {
                     generation: backend_flow.connection_generation(),

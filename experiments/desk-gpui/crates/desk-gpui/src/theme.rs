@@ -616,7 +616,6 @@ pub mod stored_page_layout {
 
 pub mod project_home_layout {
     pub const CONTENT_MAX: f32 = super::thread_layout::READING_MAX_WIDTH_PX;
-    pub const STARTER_HEIGHT: f32 = 112.0;
     pub const STARTER_GRID_MIN: f32 = 700.0;
     pub const HERO_TILE: f32 = 52.0;
     pub const HEADLINE: f32 = 32.0;

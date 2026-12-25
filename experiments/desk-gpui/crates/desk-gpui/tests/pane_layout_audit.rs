@@ -2625,7 +2625,6 @@ fn measure_task_pane(
                 on_select_room: Arc::new(|_| {}),
                 on_create_room: Arc::new(|| {}),
                 on_add_bot: Arc::new(|| {}),
-                on_select_home: Arc::new(|| {}),
                 on_select_confirm: Arc::new(|| {}),
                 on_select_connections: Arc::new(|| {}),
                 on_open_workflows: Arc::new(|| {}),
@@ -2897,7 +2896,6 @@ fn sidebar_scroll_callbacks() -> SidebarCallbacks {
         on_select_room: Arc::new(|_| {}),
         on_create_room: Arc::new(|| {}),
         on_add_bot: Arc::new(|| {}),
-        on_select_home: Arc::new(|| {}),
         on_select_confirm: Arc::new(|| {}),
         on_select_connections: Arc::new(|| {}),
         on_open_workflows: Arc::new(|| {}),
@@ -2909,8 +2907,7 @@ fn sidebar_scroll_callbacks() -> SidebarCallbacks {
     }
 }
 
-const SIDEBAR_NAV_KEYS: [&str; 6] = [
-    "sidebar-nav-home",
+const SIDEBAR_NAV_KEYS: [&str; 5] = [
     "sidebar-nav-confirm",
     "sidebar-nav-connections",
     "sidebar-nav-workflows",
@@ -3185,7 +3182,7 @@ fn check_sidebar_region_matrix(
         let search = top.get("tasks-filter-input");
         if px_f(search.size.height) <= 0.0
             || search != end.get("tasks-filter-input")
-            || bottom_of(search) > px_f(top.get("sidebar-nav-home").origin.y) + EPS
+            || bottom_of(search) > px_f(top.get("sidebar-nav-confirm").origin.y) + EPS
             || bottom_of(search) > px_f(region.origin.y) + EPS
         {
             failures.push(format!(

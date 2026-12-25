@@ -174,7 +174,6 @@ pub struct GpuiWindowSize {
 pub enum GpuiShortcutStep {
     FocusBots,
     FocusInbox,
-    FocusHome,
     OpenSettings,
     ToggleSidebar,
     ToggleTheme,
@@ -186,7 +185,6 @@ impl GpuiShortcutStep {
         match self {
             Self::FocusBots => "secondary-6",
             Self::FocusInbox => "secondary-5",
-            Self::FocusHome => "secondary-3",
             Self::OpenSettings => "secondary-,",
             Self::ToggleSidebar => "secondary-\\",
             Self::ToggleTheme => "secondary-shift-t",
@@ -1003,10 +1001,9 @@ impl GpuiJourneyGenerator {
             height: 640,
         },
     ];
-    const SHORTCUTS: [GpuiShortcutStep; 7] = [
+    const SHORTCUTS: [GpuiShortcutStep; 6] = [
         GpuiShortcutStep::FocusBots,
         GpuiShortcutStep::FocusInbox,
-        GpuiShortcutStep::FocusHome,
         GpuiShortcutStep::OpenSettings,
         GpuiShortcutStep::ToggleSidebar,
         GpuiShortcutStep::ToggleTheme,

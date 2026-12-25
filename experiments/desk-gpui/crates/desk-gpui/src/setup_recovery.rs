@@ -1802,7 +1802,7 @@ mod tests {
                     &mut pending_focus,
                     settled,
                 ));
-                assert_eq!(center_mode, CenterMode::Home);
+                assert_eq!(center_mode, CenterMode::WorkspaceEmpty);
                 assert!(!normal.reconcile(false).unwrap());
 
                 let lock = normal.lock().unwrap();
@@ -2032,7 +2032,7 @@ mod tests {
                     &mut skip_focus,
                     settled_skip,
                 ));
-                assert_eq!(skip_mode, CenterMode::Home);
+                assert_eq!(skip_mode, CenterMode::WorkspaceEmpty);
                 assert_eq!(
                     fs::read_to_string(unwritable.path().parent().unwrap()).unwrap(),
                     "blocked"

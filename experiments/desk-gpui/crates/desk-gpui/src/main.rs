@@ -80,6 +80,7 @@ pub(crate) mod settings_code_review;
 pub(crate) mod settings_pane;
 mod setup_recovery;
 pub(crate) mod setup_view;
+mod start_conversation;
 pub(crate) mod studios_think_pane;
 mod subscription_rail;
 pub(crate) mod surface_state;
@@ -235,6 +236,7 @@ use crate::setup_view::{
     SetupAction, SetupRoleModelPreview, SetupViewState, open_command_in_external_terminal,
     render_setup_body, should_auto_enter_setup,
 };
+use crate::start_conversation::{StartConversation, WorkspaceEmptyState, workspace_empty_subtitle};
 use crate::studios_think_pane::{StudiosThinkCallbacks, StudiosThinkPane};
 use crate::surface_state::SurfaceState;
 use crate::task_pane::{
@@ -262,7 +264,6 @@ actions!(
     [
         FocusTasks,
         FocusThread,
-        FocusHome,
         FocusDiff,
         FocusInbox,
         FocusBots,
@@ -2652,6 +2653,8 @@ pub struct DeskApp {
     pending_delete_confirm: Option<PendingDeleteConfirm>,
     pending_delete_confirm_focus: bool,
     delete_confirm_focus_handle: FocusHandle,
+    empty_focus_handle: FocusHandle,
+    drawn_center_mode: Option<CenterMode>,
     pending_removing_project_id: Option<String>,
     pending_archiving_session_ids: HashSet<String>,
     pending_archiving_session_snapshots: HashMap<String, PendingSessionArchiveRollback>,
@@ -2702,6 +2705,7 @@ pub struct DeskApp {
     startup_legacy_bot_sync_checked: HashSet<String>,
     bots_estop: bool,
     initial_session_loaded: bool,
+    start_conversation: StartConversation,
     server_error: Option<String>,
     is_standalone_server: bool,
 }
@@ -3502,7 +3506,6 @@ impl DeskApp {
         let task_bot_tx = backend.ui_tx.clone();
         let task_delete_bot_tx = backend.ui_tx.clone();
         let task_add_bot_tx = backend.ui_tx.clone();
-        let task_home_tx = backend.ui_tx.clone();
         let task_confirm_tx = backend.ui_tx.clone();
         let task_connections_tx = backend.ui_tx.clone();
         let task_workflows_tx = backend.ui_tx.clone();
@@ -3568,9 +3571,6 @@ impl DeskApp {
                     }),
                     on_add_bot: Arc::new(move || {
                         let _ = task_add_bot_tx.try_send(BackendMsg::OpenAddBotModal);
-                    }),
-                    on_select_home: Arc::new(move || {
-                        let _ = task_home_tx.try_send(BackendMsg::NavigateHome);
                     }),
                     on_select_confirm: Arc::new(move || {
                         let _ = task_confirm_tx.try_send(BackendMsg::NavigateConfirm);
@@ -5472,9 +5472,8 @@ impl DeskApp {
             )
         });
 
-        let center_mode = CenterMode::Home;
-
         let bench_enabled = bench.lock().expect("bench").has_output_path();
+        let center_mode = StartConversation::first_screen(bench_enabled);
         let thread_gen = Arc::new(AtomicU64::new(0));
         let initial_show_diff = args.bench_report.is_some();
         let initial_generation = backend.connection_generation();
@@ -5693,6 +5692,8 @@ impl DeskApp {
             pending_delete_confirm: None,
             pending_delete_confirm_focus: false,
             delete_confirm_focus_handle: cx.focus_handle(),
+            empty_focus_handle: cx.focus_handle(),
+            drawn_center_mode: None,
             pending_removing_project_id: None,
             pending_archiving_session_ids: HashSet::new(),
             pending_archiving_session_snapshots: HashMap::new(),
@@ -5746,6 +5747,7 @@ impl DeskApp {
             startup_legacy_bot_sync_checked: HashSet::new(),
             bots_estop: false,
             initial_session_loaded: args.session_id.is_some(),
+            start_conversation: StartConversation::new(bench_enabled),
             server_error: initial_server_error.clone(),
             is_standalone_server: initial_is_standalone,
         };
@@ -5923,7 +5925,7 @@ impl DeskApp {
 
     fn schedule_workspace_focus(&mut self) {
         match self.center_mode {
-            CenterMode::Home | CenterMode::Project => {
+            CenterMode::Home | CenterMode::Project | CenterMode::WorkspaceEmpty => {
                 self.pending_thread_focus = true;
             }
             CenterMode::Bots => {
@@ -9250,6 +9252,7 @@ impl DeskApp {
                     }
                 );
                 let is_remote = connection_mode.is_remote();
+                self.reopen_after_moving_to(&connection_mode);
                 self.connection_mode = connection_mode;
                 self.apply_verified_draft_scope(generation, false, cx);
                 self.surface_state.on_heartbeat_ok(clock_now());
@@ -12900,9 +12903,7 @@ impl DeskApp {
                     && self.bots_count == 0
                     && self.bots_pane.read(cx).active_room_id().is_none()
                 {
-                    self.center_mode = CenterMode::Home;
-                    self.last_workspace_mode = CenterMode::Home;
-                    self.activate_home_session(session_slot, cx);
+                    self.open_last_conversation(cx);
                 }
                 self.sync_sidebar_selection(cx);
                 self.auto_upgrade_legacy_template_bots(&verified_instruction_bot_ids, cx);
@@ -12962,9 +12963,7 @@ impl DeskApp {
                         matched_active_bot_id,
                         self.bots_pane.read(cx).active_room_id(),
                     ) {
-                        self.center_mode = CenterMode::Home;
-                        self.last_workspace_mode = CenterMode::Home;
-                        self.activate_home_session(session_slot, cx);
+                        self.open_last_conversation(cx);
                     }
                     self.refresh_health_studio_if_open(cx);
                     self.sync_safety_gates(cx);
@@ -15031,10 +15030,11 @@ impl DeskApp {
                 self.setup_state.loading = false;
                 match res {
                     Ok((status, scope)) => {
-                        let user_navigated_away = !matches!(
-                            self.center_mode,
-                            CenterMode::Home | CenterMode::WorkspaceEmpty
-                        );
+                        let user_navigated_away = !self.shows_auto_opened_conversation()
+                            && !matches!(
+                                self.center_mode,
+                                CenterMode::Home | CenterMode::WorkspaceEmpty
+                            );
                         let should_enter = reconcile_setup_entry(
                             &mut self.setup_state,
                             &status,
@@ -15096,7 +15096,7 @@ impl DeskApp {
                     &mut self.pending_thread_focus,
                     res,
                 ) {
-                    self.sync_sidebar_selection(cx);
+                    self.open_last_conversation(cx);
                 }
                 cx.notify();
             }
@@ -16849,6 +16849,7 @@ impl DeskApp {
         self.sync_new_session_modal_runtime(cx);
 
         self.projects = project_overviews;
+        self.remember_newest_conversations(state.snapshot.as_ref());
         cap_af_compositions_cache(&mut self.af_compositions_by_project, &self.projects);
         let valid_session_ids: HashSet<String> = sessions.iter().map(|s| s.id.clone()).collect();
         self.status_bar_session_usage_cache
@@ -17250,6 +17251,7 @@ impl DeskApp {
         });
         self.sync_thread_model_picker(cx);
 
+        self.open_startup_conversation(state.snapshot.is_some(), cx);
         if state.snapshot.is_some() {
             if !self.task_ready_scheduled {
                 self.task_ready_scheduled = true;
@@ -17600,11 +17602,6 @@ impl DeskApp {
             None
         };
         self.backend.sync_bot_computer_stream(target_bot);
-    }
-
-    fn focus_home(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.navigate_home(&self.session_slot.clone(), cx);
-        self.switch_session_submode(CenterMode::Home, window, cx);
     }
 
     fn switch_session_submode(
@@ -18697,7 +18694,7 @@ impl DeskApp {
                         this.switch_session_submode(CenterMode::Confirm, window, cx);
                     }))
                     .child(icon_svg(
-                        IconName::Inbox,
+                        IconName::ShieldCheck,
                         13.0,
                         Hsla::from(rgb(if has_unread_dot {
                             palette.text_primary
@@ -19980,11 +19977,11 @@ impl DeskApp {
         palette: &'static ThemePalette,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
-        let has_projects = !self.projects.is_empty();
+        let state = self.workspace_empty_state();
         let ui_tx = self.backend.ui_tx.clone();
         let app = cx.entity();
         render_workspace_empty_surface(
-            has_projects,
+            state,
             palette,
             Some(Arc::new(move |_, _| {
                 let _ = ui_tx.try_send(BackendMsg::OpenAddProjectModal);
@@ -19995,6 +19992,7 @@ impl DeskApp {
                 });
             })),
         )
+        .track_focus(&self.empty_focus_handle)
     }
 
     fn select_session(&mut self, sid: String, cx: &mut Context<Self>) {
@@ -23768,14 +23766,6 @@ pub(crate) fn should_enter_workspace_empty_on_project_remove(
             || (was_pending_remove && active_project_id.is_none()))
 }
 
-pub(crate) fn workspace_empty_subtitle(has_projects: bool) -> &'static str {
-    if has_projects {
-        "시작하려면 사이드바에서 프로젝트를 선택하세요."
-    } else {
-        "시작하려면 프로젝트를 추가하세요."
-    }
-}
-
 pub(crate) fn workspace_empty_shortcut_rows(
     has_projects: bool,
 ) -> Vec<(&'static str, Vec<&'static str>)> {
@@ -23793,12 +23783,14 @@ pub(crate) fn workspace_empty_shortcut_rows(
 type WorkspaceAction = Arc<dyn Fn(&mut Window, &mut App)>;
 
 pub(crate) fn render_workspace_empty_surface(
-    has_projects: bool,
+    state: WorkspaceEmptyState,
     palette: &'static ThemePalette,
     on_add_project: Option<WorkspaceAction>,
     on_new_task: Option<WorkspaceAction>,
 ) -> gpui::Div {
-    let subtitle = workspace_empty_subtitle(has_projects);
+    let subtitle = workspace_empty_subtitle(state);
+    let has_projects = state == WorkspaceEmptyState::PickProject;
+    let ready = has_projects || state == WorkspaceEmptyState::NoProjects;
 
     let mut actions_row = div()
         .mt(px(space::S1U))
@@ -23923,8 +23915,7 @@ pub(crate) fn render_workspace_empty_surface(
                                 .child(subtitle),
                         ),
                 )
-                .child(actions_row)
-                .child(shortcuts),
+                .when(ready, |card| card.child(actions_row).child(shortcuts)),
         )
 }
 
@@ -24216,9 +24207,20 @@ impl Render for DeskApp {
         }
         if self.pending_thread_focus && !starter_modal_open {
             self.pending_thread_focus = false;
-            self.thread_pane
-                .update(cx, |pane, cx| pane.focus_composer(window, cx));
+            if matches!(self.center_mode, CenterMode::Home | CenterMode::Project) {
+                self.thread_pane
+                    .update(cx, |pane, cx| pane.focus_composer(window, cx));
+            } else if self.center_mode == CenterMode::WorkspaceEmpty && !self.root_modal_open() {
+                self.empty_focus_handle.focus(window);
+            }
         }
+        if self.center_mode == CenterMode::WorkspaceEmpty
+            && self.drawn_center_mode != Some(CenterMode::WorkspaceEmpty)
+            && !self.root_modal_open()
+        {
+            self.empty_focus_handle.focus(window);
+        }
+        self.drawn_center_mode = Some(self.center_mode);
         if let Some(seq) = self.pending_task_ready_seq.take() {
             let bench_ref = self.bench.clone();
             window.on_next_frame(move |_, _| {
@@ -24595,13 +24597,14 @@ impl Render for DeskApp {
                         }
                         CenterMode::Project
                     }
-                    _ => CenterMode::Home,
+                    _ if this.last_workspace_mode == CenterMode::Home => CenterMode::Home,
+                    _ => {
+                        this.open_last_conversation(cx);
+                        this.center_mode
+                    }
                 };
                 this.project_tab = ProjectTab::Chat;
                 this.switch_session_submode(target, window, cx);
-            }))
-            .on_action(cx.listener(|this, _: &FocusHome, window, cx| {
-                this.focus_home(window, cx);
             }))
             .on_action(cx.listener(|this, _: &OpenSettings, _, cx| {
                 this.navigate_to_settings(None, cx);
@@ -24631,9 +24634,12 @@ impl Render for DeskApp {
                 this.pick_project(ProjectPicker::Switch, cx);
             }))
             .on_action(cx.listener(|this, _: &PickRecipient, _, cx| {
-                if this.center_mode == CenterMode::Home {
-                    this.pick_project(ProjectPicker::Recipient, cx);
-                }
+                let picker = if this.center_mode == CenterMode::Home {
+                    ProjectPicker::Recipient
+                } else {
+                    ProjectPicker::Switch
+                };
+                this.pick_project(picker, cx);
             }))
             .on_action(cx.listener(|this, _: &FocusSearch, _, _| {
                 if !this.show_global_search_modal {
@@ -24962,7 +24968,6 @@ pub fn build_app_keybindings() -> Vec<KeyBinding> {
     let base = vec![
         KeyBinding::new("secondary-1", FocusTasks, None),
         KeyBinding::new("secondary-2", FocusThread, None),
-        KeyBinding::new("secondary-3", FocusHome, None),
         KeyBinding::new("secondary-4", FocusDiff, None),
         KeyBinding::new("secondary-5", FocusInbox, None),
         KeyBinding::new("secondary-6", FocusBots, None),
@@ -26088,8 +26093,8 @@ fn apply_setup_completed(
             }
             state.error_message = None;
             if *center_mode == CenterMode::Setup {
-                *center_mode = CenterMode::Home;
-                *last_workspace_mode = CenterMode::Home;
+                *center_mode = CenterMode::WorkspaceEmpty;
+                *last_workspace_mode = CenterMode::WorkspaceEmpty;
                 *pending_thread_focus = true;
                 return true;
             }
@@ -27521,11 +27526,11 @@ mod tests {
             Some("proj-c")
         );
         assert_eq!(
-            workspace_empty_subtitle(true),
+            workspace_empty_subtitle(WorkspaceEmptyState::PickProject),
             "시작하려면 사이드바에서 프로젝트를 선택하세요."
         );
         assert_eq!(
-            workspace_empty_subtitle(false),
+            workspace_empty_subtitle(WorkspaceEmptyState::NoProjects),
             "시작하려면 프로젝트를 추가하세요."
         );
         let with_projects_rows = workspace_empty_shortcut_rows(true);
@@ -29063,8 +29068,8 @@ mod tests {
         assert!(state.settings_setup_completed);
         assert!(state.auto_entry_evaluated);
         assert!(state.error_message.is_none());
-        assert_eq!(center_mode, CenterMode::Home);
-        assert_eq!(last_workspace_mode, CenterMode::Home);
+        assert_eq!(center_mode, CenterMode::WorkspaceEmpty);
+        assert_eq!(last_workspace_mode, CenterMode::WorkspaceEmpty);
         assert!(pending_thread_focus);
         assert!(state.status.as_ref().is_some_and(|s| s.setup_completed));
     }
@@ -29982,7 +29987,8 @@ mod tests {
             }
         }
 
-        assert!(listed_keystrokes.contains(&normalize("secondary-3")));
+        assert!(!listed_keystrokes.contains(&normalize("secondary-3")));
+        assert!(listed_keystrokes.contains(&normalize("secondary-shift-p")));
         assert!(listed_keystrokes.contains(&normalize("secondary-,")));
         assert!(listed_keystrokes.contains(&normalize("secondary-k")));
     }

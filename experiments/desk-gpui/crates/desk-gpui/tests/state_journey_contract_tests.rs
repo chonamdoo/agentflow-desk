@@ -120,8 +120,8 @@ fn shrinker_reduces_multi_step_controlled_mutation_to_minimal_single_command() {
                 height: 900,
             },
             open_auxiliary_window: false,
-            shortcut: GpuiShortcutStep::FocusHome,
-            route_label: "pane:home".to_owned(),
+            shortcut: GpuiShortcutStep::FocusInbox,
+            route_label: "pane:confirm".to_owned(),
         },
         GpuiJourneyCommand::AttemptReadonlyMutation {
             target: "patch_settings".to_owned(),
