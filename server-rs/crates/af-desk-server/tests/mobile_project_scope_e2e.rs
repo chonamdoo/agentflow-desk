@@ -3226,6 +3226,54 @@ async fn nonstandard_bearer_bytes_cannot_drop_the_project_limit() {
 }
 
 #[tokio::test]
+async fn session_lookup_by_ids_returns_only_asked_sessions_inside_the_phone_project_limit() {
+    let fx = start_scope_fixture("session-ids").await;
+    let db = Arc::clone(fx.state.db.as_ref().expect("db"));
+    db.set_session_archived(&fx.alpha_session, true)
+        .expect("archive alpha");
+    let alpha = fx.alpha_session.as_str();
+    let bravo = fx.bravo_session.as_str();
+    let path = format!("/api/sessions?ids={alpha},{bravo},missing-3140");
+    let answered = |body: &Value| -> BTreeSet<String> {
+        body.as_array()
+            .expect("session list")
+            .iter()
+            .map(|session| session["id"].as_str().expect("session id").to_string())
+            .collect()
+    };
+
+    let (status, body, raw) = fx.get(TEST_TOKEN, &path).await;
+    assert_eq!(status, StatusCode::OK, "{raw}");
+    assert_eq!(
+        answered(&body),
+        BTreeSet::from([alpha.to_string(), bravo.to_string()]),
+        "{raw}"
+    );
+
+    for (token, scope, projects) in restricted_phones() {
+        let context = format!("{scope} {projects:?} {path}");
+        let (status, body, raw) = fx.get(token, &path).await;
+        assert_eq!(status, StatusCode::OK, "{context}: {raw}");
+        fx.assert_no_foreign_data(&context, &raw);
+        assert_eq!(
+            answered(&body),
+            BTreeSet::from([alpha.to_string()]),
+            "{context}: {raw}"
+        );
+        assert_eq!(body[0]["projectId"], "pub-alpha", "{context}: {raw}");
+    }
+
+    for ids in [String::new(), vec![alpha; 101].join(",")] {
+        let (status, body, raw) = fx
+            .get(TEST_TOKEN, &format!("/api/sessions?ids={ids}"))
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{raw}");
+        assert_eq!(body["error"]["code"], "invalid_query", "{raw}");
+    }
+    fx.stop().await;
+}
+
+#[tokio::test]
 async fn scoped_phone_writes_and_encoded_ids_cannot_reach_foreign_resources() {
     let fx = start_scope_fixture("writes").await;
     let db = Arc::clone(fx.state.db.as_ref().expect("db"));
