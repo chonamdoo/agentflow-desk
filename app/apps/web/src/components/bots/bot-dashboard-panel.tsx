@@ -151,9 +151,12 @@ export function BotDashboardPanel({
     mutationFn: () => {
       const trimmedGoal = goalInput.trim();
       const trimmedMilestone = milestoneTitleInput.trim();
+      if (!trimmedMilestone) {
+        throw new Error(t("bots.dashboard.milestoneRequired"));
+      }
       return previewBotDashboard(botId, {
         goal: trimmedGoal,
-        milestones: trimmedMilestone ? [{ title: trimmedMilestone, status: "planned" }] : [],
+        milestones: [{ title: trimmedMilestone, status: "planned" }],
       });
     },
     onSuccess: async () => {
@@ -517,7 +520,7 @@ export function BotDashboardPanel({
                 className="space-y-1.5 rounded-md border border-[var(--line)] bg-[var(--s1)] p-2"
                 onSubmit={(event) => {
                   event.preventDefault();
-                  if (!goalInput.trim()) return;
+                  if (!goalInput.trim() || !milestoneTitleInput.trim()) return;
                   previewMutation.mutate();
                 }}
               >
@@ -530,19 +533,28 @@ export function BotDashboardPanel({
                   disabled={busy}
                 />
                 <Input
-                  aria-label="Milestone title"
+                  required
+                  aria-label={t("bots.dashboard.milestoneLabel")}
                   data-testid="bot-dashboard-milestone-input"
-                  placeholder="Milestone (optional)"
+                  placeholder={t("bots.dashboard.milestonePlaceholder")}
                   value={milestoneTitleInput}
                   onChange={(e) => setMilestoneTitleInput(e.target.value)}
                   disabled={busy}
                 />
+                {goalInput.trim() && !milestoneTitleInput.trim() ? (
+                  <p
+                    data-testid="bot-dashboard-milestone-hint"
+                    className="text-2xs text-muted-foreground"
+                  >
+                    {t("bots.dashboard.milestoneRequired")}
+                  </p>
+                ) : null}
                 <Button
                   type="submit"
                   size="sm"
                   variant="outline"
                   data-testid="bot-dashboard-preview-btn"
-                  disabled={busy || !goalInput.trim()}
+                  disabled={busy || !goalInput.trim() || !milestoneTitleInput.trim()}
                 >
                   {t("bots.dashboard.preview")}
                 </Button>

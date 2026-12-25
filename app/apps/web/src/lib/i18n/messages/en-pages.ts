@@ -37,6 +37,8 @@ export const enPages = {
   "bots.skillScript.approve": "Approve and use",
   "bots.skillScript.deny": "Don't use",
   "bots.skillScript.filesHeading": "Included scripts",
+  "bots.card.verificationDetails": "Verification details",
+  "bots.card.expiresAt": "Expires {time}",
   "bots.group.settings": "Group settings",
   "bots.group.about": "Choose who is in {name} and how they talk.",
   "bots.group.members": "Members {count}",
@@ -423,6 +425,9 @@ export const enPages = {
   "channels.disconnect.manage": "Back to management",
   "channels.disconnect.action": "Disconnect",
   "channels.disconnect.changed": "This connection has already changed. Refresh the list.",
+  "channels.pairing.codeOnce":
+    "The confirmation code for {name} is shown only once. Enter it in the confirmation code field below to confirm pairing.",
+  "channels.pairing.dismissCode": "Dismiss",
   "channels.inbound.title": "Webhooks & Test",
   "channels.inbound.endpoints": "Webhook URLs and signatures",
   "channels.inbound.none": "No registered webhooks.",
@@ -1061,7 +1066,7 @@ export const enPages = {
     "Names can't be empty, start with '.', contain '/', '\\', '..', or control characters, or exceed 255 bytes.",
   "addProject.error.folderUnavailableTitle": "Can't create a folder there",
   "addProject.error.folderUnavailableDesc":
-    "Check your home folder and AgentFlow directory permissions, or choose another location.",
+    "Check your home folder and AgentFlow directory permissions, then try again.",
   "addProject.error.folderExistsTitle": "A folder with that name already exists",
   "addProject.error.folderExistsDesc": "Try a different name.",
   "addProject.error.gitNotFoundTitle": "Git isn't installed on this computer",
@@ -1279,6 +1284,21 @@ export const enPages = {
   "limit.outlook.unknown": "The reset time is unknown. Send your message again later.",
   "limit.outlook.other":
     "This may be the limit of an account a bot uses, so the reset time is unknown. Send your message again later.",
+  "limit.resume.scheduled": "Continues automatically {when} while AgentFlow is running.",
+  "limit.resume.usableAt": "Available again {when}.",
+  "limit.resume.reason.setting_off": "Auto-continue is off. Send your message again yourself.",
+  "limit.resume.reason.reset_unknown":
+    "Reset time is unknown, so it won't auto-continue. Send again yourself.",
+  "limit.resume.reason.attempts_exhausted":
+    "Stopped auto-continuing after repeated limits. Send again yourself.",
+  "limit.resume.reason.stopped":
+    "Stopped or archived, so it won't auto-continue. Send again yourself.",
+  "limit.resume.reason.expired": "The resume time passed too long ago. Send again yourself.",
+  "limit.resume.reason.account_changed":
+    "The account, sign-in, or model changed. Send again yourself.",
+  "limit.resume.reason.policy_denied":
+    "Current policy or settings block auto-continue. Send again yourself.",
+  "limit.resume.reason.unknown": "Auto-continue is not scheduled. Send again yourself.",
   "limit.otherAccount":
     "To continue now, start a new conversation with another account. This conversation is not carried over and stays here.",
   "limit.pick": "Account for the new conversation",
@@ -1498,6 +1518,8 @@ export const enPages = {
   "bots.routing.err.mcpUnsupported":
     "Selected harness does not support the mcp capability required by this step.",
   "bots.routing.err.bindingNotFound": "Referenced provider binding was not found.",
+  "bots.routing.err.sharedOutOfScope":
+    "Bots in other projects also use this connection, so this device can't change it. Change it on the computer that runs the server.",
   "bots.routing.err.changedElsewhere":
     "It was changed somewhere else first. Check the refreshed values and try again.",
   "bots.routing.err.ownerOnlyChat":
@@ -1922,6 +1944,9 @@ export const enPages = {
   "bots.dashboard.deleted": "Dashboard is deleted. You can restore or permanently revoke it.",
   "bots.dashboard.revoked": "Dashboard has been revoked.",
   "bots.dashboard.preview": "Create preview",
+  "bots.dashboard.milestoneLabel": "Milestone",
+  "bots.dashboard.milestonePlaceholder": "Milestone (required)",
+  "bots.dashboard.milestoneRequired": "Enter at least one milestone to create a preview.",
   "bots.dashboard.confirm": "Confirm dashboard",
   "bots.dashboard.delete": "Delete dashboard",
   "bots.dashboard.restore": "Restore dashboard",
@@ -2064,6 +2089,8 @@ export const enPages = {
   "bots.workflows.delegation.taskPlaceholder": "Coding task summary",
   "bots.workflows.delegation.unsupportedStepBlocked":
     "Cannot run because this workflow includes an unsupported step.",
+  "bots.workflows.skills.unpinnedNote": "Not pinned, so these will not run. Click to remove.",
+  "bots.workflows.skills.unpinnedBadge": "unpinned",
   "thread.turn.worked": "Worked for {duration}",
   "thread.turn.fileChanged": "{count} file changed",
   "thread.turn.filesChanged": "{count} files changed",
@@ -2165,6 +2192,37 @@ export const enPages = {
   "now.idle.waiting": "Waiting for your answer in the inbox",
   "now.idle.starting": "Starting…",
   "now.idle.running": "Working…",
+  "factory.lane.other": "Other work",
+  "factory.lane.otherHelp":
+    "Chores, refactoring, security work, and started items whose type is missing or unknown. Each chip names its type.",
+  "factory.type.chore": "Chore",
+  "factory.type.refactor": "Refactoring",
+  "factory.type.security": "Security",
+  "factory.type.none": "No type",
+  "factory.step.work": "Work",
+  "factory.step.checks": "Checks",
+  "factory.stepHelp.intake":
+    "A label on the issue, or else words in its title, sorts each new issue into the Bug, Feature, Documentation or Other work lane. It then waits for a free agent.",
+  "factory.stepHelp.work":
+    "An agent does the work in its own worktree. When the run is done, the item moves on to the checks.",
+  "factory.stepHelp.checks":
+    "First the pull request is published, then the merge checks run on it, then CI. It moves on to Merge when the checks and CI pass and, in a project with local verification turned on, that approval is in too. If a check or CI fails, the item stops and waits for you.",
+  "factory.reason.stoppedByPerson": "Stopped by a person",
+  "factory.reason.runStopped": "The run stopped",
+  "factory.reason.runFailed": "The run failed",
+  "factory.reason.startRefused": "Could not start · {code}",
+  "factory.reason.prClosed": "PR closed",
+  "factory.reason.issueClosed": "Issue closed",
+  "factory.reason.dismissed": "Dismissed by a person",
+  "factory.held.protectedPath": "Protected path changed",
+  "factory.held.tooLarge": "Change too large",
+  "factory.held.diffIncomplete": "Diff could not be verified",
+  "factory.held.commentPolicy": "Comment rule broken",
+  "factory.held.ciRed": "CI failed",
+  "factory.held.itemBudget": "Item budget reached",
+  "factory.held.needsHuman": "Waiting for a person",
+  "factory.held.publishFailed": "Could not create the PR",
+  "factory.held.issueClosed": "Issue closed",
   "diff.noChangedLines": "No changed lines to show",
   "usage.cost.noUsageYet": "No usage yet",
   "usage.cost.apiEquivalent": "API-equivalent cost",
@@ -2339,8 +2397,19 @@ export const enPages = {
   "schedules.upcomingCount": "{count} upcoming runs",
   "schedules.emptyTitle": "No upcoming scheduled runs",
   "schedules.emptyBody":
-    "Configure recurring automations in any project to see upcoming runs here.",
+    "Configure recurring automations or bot routines to see upcoming runs here.",
   "schedules.projectAutomations": "Project automations",
+  "schedules.botRoutines": "Bot routines",
+  "schedules.loadBotCalendarFailed": "Failed to load bot routine schedules",
+  "schedules.botScheduleLink": "View bot routines",
+  "schedules.status.upcoming": "Upcoming",
+  "schedules.status.running": "Running",
+  "schedules.status.paused": "Paused",
+  "schedules.status.completed": "Completed",
+  "schedules.status.failed": "Failed",
+  "schedules.status.cancelled": "Cancelled",
+  "schedules.nextRun": "Next run: {time}",
+  "schedules.noNextRun": "No next run",
   "workItems.loadingItems": "Loading to-dos...",
   "workItems.loadingHistory": "Loading history...",
   "botModel.loading": "Loading models...",
@@ -2479,4 +2548,14 @@ export const enPages = {
   "sessionMenu.stop": "Stop",
   "sessionMenu.archive": "Archive",
   "sessionMenu.unarchive": "Unarchive",
+  "sessionMenu.delete": "Delete permanently",
+  "sessionMenu.deleteTitle": "Delete this conversation?",
+  "sessionMenu.deleteBody":
+    "This removes the conversation and its history from AgentFlow. This cannot be undone.",
+  "sessionMenu.deleteConfirm": "Delete permanently",
+  "sessionMenu.deleteDone": "Conversation deleted",
+  "sessionMenu.deleteFailed": "Couldn't delete the conversation",
+  "sessionMenu.deletedElsewhere": "This conversation was deleted on another device",
+  "sessionMenu.deleteBusy": "This conversation is still busy. Stop it first before deleting.",
+  "sessionMenu.deleting": "Deleting…",
 } as const;

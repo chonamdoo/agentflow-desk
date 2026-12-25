@@ -28,7 +28,7 @@ use crate::agent_instructions::discover_agent_skills_with_overrides;
 use crate::model_discovery::ChildDiscoveryEnv;
 use crate::provider_update::{AfActiveRunsState, provider_update_in_progress_response};
 use crate::providers::claude_auth::parse_claude_auth_status;
-use crate::providers::drivers::resolve_account_env_for_spec;
+pub use crate::providers::drivers::resolve_account_env_for_spec;
 use crate::providers::{DiscoveryContext, SupportedProvider};
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 use crate::setup_status::{

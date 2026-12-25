@@ -220,7 +220,7 @@ impl AfProjector {
         Self::new_with_realtime(data_dir, publish_credential, shutdown_rx, None)
     }
 
-    pub(crate) fn new_with_realtime(
+    pub fn new_with_realtime(
         data_dir: PathBuf,
         publish_credential: Option<Arc<PublishCredentialHandle>>,
         shutdown_rx: watch::Receiver<bool>,
@@ -253,7 +253,7 @@ impl AfProjector {
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn new_with_realtime_and_poll_interval(
+    pub fn new_with_realtime_and_poll_interval(
         data_dir: PathBuf,
         publish_credential: Option<Arc<PublishCredentialHandle>>,
         shutdown_rx: watch::Receiver<bool>,

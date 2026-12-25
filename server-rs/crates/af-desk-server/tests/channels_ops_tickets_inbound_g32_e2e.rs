@@ -5538,12 +5538,12 @@ async fn webhook_real_runner_isolates_conversation_from_owner_default() {
         fs::set_permissions(&fake_cli, perms).expect("chmod");
     }
     let b3 = Arc::new(af_desk_server::routes_batch3::Batch3State::default());
-    *b3.test_provider_bin.lock().expect("lock") = Some(fake_cli);
+    *b3.env.test_provider_bin.lock().expect("lock") = Some(fake_cli);
     let b4 = Arc::new(af_desk_server::event_hub::Batch4State::default());
     let runner = af_desk_server::workflow_runtime::RealBotWebhookWakeRunner::new(
         af_desk_server::bot_chat_runner::BotChatRuntime {
             db: Arc::clone(&db),
-            state: b3,
+            state: Arc::clone(&b3.bot),
             realtime: b4,
             data_dir: h.data_dir.clone(),
         },

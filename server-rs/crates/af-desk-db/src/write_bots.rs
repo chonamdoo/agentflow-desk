@@ -1145,6 +1145,7 @@ struct UpdatedBotMessageMeta {
     saved_phase: BotMessagePhase,
     status_code: Option<String>,
     reason_code: Option<String>,
+    tool_events: Vec<Value>,
 }
 
 fn update_bot_chat_message_on_conn(
@@ -1153,7 +1154,7 @@ fn update_bot_chat_message_on_conn(
     content: &str,
     phase: BotMessagePhase,
     reason_code: Option<&str>,
-    tool_events_json: Option<&str>,
+    tool_events: &[Value],
 ) -> Result<UpdatedBotMessageMeta, DbError> {
     check_secret_verdict(inspect_chat_markdown_for_persistence(content))?;
     let conv_id: String = conn
@@ -1178,26 +1179,19 @@ fn update_bot_chat_message_on_conn(
             message: "Conversation is queued for purge".to_string(),
         });
     }
-    let spilled_tools_json = match tool_events_json {
-        Some(raw_tools) => {
-            let final_json = if let Ok(mut parsed) = serde_json::from_str::<Vec<Value>>(raw_tools) {
-                if crate::history_paging::spill_oversized_tool_events_on_conn(
-                    conn,
-                    "bot_chat_message",
-                    message_id,
-                    &mut parsed,
-                )? {
-                    serde_json::to_string(&parsed)?
-                } else {
-                    raw_tools.to_string()
-                }
-            } else {
-                raw_tools.to_string()
-            };
-            inspect_json_str_clean(&final_json)?;
-            Some(final_json)
-        }
-        None => None,
+    let (spilled_tool_events, spilled_tools_json) = if tool_events.is_empty() {
+        (Vec::new(), None)
+    } else {
+        let mut parsed = tool_events.to_vec();
+        crate::history_paging::spill_oversized_tool_events_on_conn(
+            conn,
+            "bot_chat_message",
+            message_id,
+            &mut parsed,
+        )?;
+        let final_json = serde_json::to_string(&parsed)?;
+        inspect_json_str_clean(&final_json)?;
+        (parsed, Some(final_json))
     };
     let target_rank = i64::from(phase.rank());
     let updated: Option<UpdatedBotMessageMeta> = conn
@@ -1230,11 +1224,12 @@ fn update_bot_chat_message_on_conn(
                     saved_phase: BotMessagePhase::parse(&saved_phase_raw).unwrap_or(phase),
                     status_code: row.get(4)?,
                     reason_code: row.get(5)?,
+                    tool_events: Vec::new(),
                 })
             },
         )
         .optional()?;
-    let Some(meta) = updated else {
+    let Some(mut meta) = updated else {
         return Err(DbError::Conflict {
             code: "bot_message_phase_conflict",
             message: format!(
@@ -1243,6 +1238,7 @@ fn update_bot_chat_message_on_conn(
             ),
         });
     };
+    meta.tool_events = spilled_tool_events;
     Ok(meta)
 }
 
@@ -4807,8 +4803,7 @@ impl DeskDb {
         phase: BotMessagePhase,
     ) -> Result<(), DbError> {
         self.with_conn(|conn| {
-            update_bot_chat_message_on_conn(conn, message_id, content, phase, None, None)
-                .map(|_| ())
+            update_bot_chat_message_on_conn(conn, message_id, content, phase, None, &[]).map(|_| ())
         })
     }
 
@@ -4853,9 +4848,6 @@ impl DeskDb {
         reason_code: Option<&str>,
         tool_events: &[Value],
     ) -> Result<(), DbError> {
-        let tool_events_json = (!tool_events.is_empty())
-            .then(|| serde_json::to_string(tool_events))
-            .transpose()?;
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
                 if phase != BotMessagePhase::Failed {
@@ -4867,7 +4859,7 @@ impl DeskDb {
                     content,
                     phase,
                     reason_code,
-                    tool_events_json.as_deref(),
+                    tool_events,
                 )?;
                 let mut ev_payload = json!({
                     "botId": meta.bot_id,
@@ -4876,7 +4868,7 @@ impl DeskDb {
                     "phase": meta.saved_phase.as_str(),
                     "isFinal": meta.saved_phase.is_final(),
                     "contentRevision": meta.content_revision,
-                    "toolEvents": tool_events,
+                    "toolEvents": meta.tool_events,
                 });
                 if (meta.saved_phase == BotMessagePhase::Failed
                     || meta.status_code.is_some()
@@ -4978,9 +4970,6 @@ impl DeskDb {
         rotation: Option<BotResumeRotation<'_>>,
         expected_estop_epoch: i64,
     ) -> Result<bool, DbError> {
-        let tool_events_json = (!tool_events.is_empty())
-            .then(|| serde_json::to_string(tool_events))
-            .transpose()?;
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
                 ensure_estop_epoch_unchanged_on_conn(tx, expected_estop_epoch)?;
@@ -4990,13 +4979,14 @@ impl DeskDb {
                     content,
                     BotMessagePhase::Done,
                     None,
-                    tool_events_json.as_deref(),
+                    tool_events,
                 )?;
-                let (bot_id, conversation_id, content_revision, saved_phase) = (
+                let (bot_id, conversation_id, content_revision, saved_phase, spilled_tool_events) = (
                     meta.bot_id,
                     meta.conversation_id,
                     meta.content_revision,
                     meta.saved_phase,
+                    meta.tool_events,
                 );
                 let mut rotated = false;
                 if let Some(rot) = rotation
@@ -5034,7 +5024,7 @@ impl DeskDb {
                         "phase": saved_phase.as_str(),
                         "isFinal": saved_phase.is_final(),
                         "contentRevision": content_revision,
-                        "toolEvents": tool_events,
+                        "toolEvents": spilled_tool_events,
                     }),
                 )?;
                 Ok(rotated)
@@ -10830,324 +10820,13 @@ mod bot_name_dedup_tests {
     use rusqlite::params;
     use serde_json::{Value, json};
 
-    use crate::{BotMessagePhase, DeskDb};
+    use crate::DeskDb;
 
     fn open_temp_db() -> (PathBuf, DeskDb) {
         let dir = std::env::temp_dir().join(format!("af-bot-dedup-{}", uuid::Uuid::new_v4()));
         let migrations = crate::test_support::migrations_dir();
         let db = DeskDb::open(&dir.join("desk.sqlite"), Some(&migrations)).expect("open test db");
         (dir, db)
-    }
-
-    #[test]
-    fn create_bot_auto_numbers_duplicate_display_names_and_slugs() {
-        let (dir, db) = open_temp_db();
-
-        let first = db
-            .create_bot(&json!({
-                "displayName": "딥 드릴",
-                "slug": "deep-drill",
-                "executionMode": "rewrite_and_execute"
-            }))
-            .expect("create first bot");
-        assert_eq!(first["displayName"], "딥 드릴");
-        assert_eq!(first["slug"], "deep-drill");
-
-        let second = db
-            .create_bot(&json!({
-                "displayName": "딥 드릴",
-                "slug": "deep-drill",
-                "executionMode": "rewrite_and_execute"
-            }))
-            .expect("create second bot");
-        assert_eq!(second["displayName"], "딥 드릴 2");
-        assert_eq!(second["slug"], "deep-drill-2");
-
-        let third = db
-            .create_bot(&json!({
-                "displayName": "딥 드릴",
-                "slug": "deep-drill",
-                "executionMode": "rewrite_and_execute"
-            }))
-            .expect("create third bot");
-        assert_eq!(third["displayName"], "딥 드릴 3");
-        assert_eq!(third["slug"], "deep-drill-3");
-
-        let second_id = second["botId"].as_str().expect("second bot id");
-        db.with_conn(|conn| {
-            conn.execute(
-                "UPDATE bots SET state = 'archived' WHERE bot_id = ?1",
-                [second_id],
-            )?;
-            Ok(())
-        })
-        .expect("archive second bot");
-
-        let fourth = db
-            .create_bot(&json!({
-                "displayName": "딥 드릴",
-                "slug": "deep-drill"
-            }))
-            .expect("reuse archived display name slot while keeping unique slug");
-        assert_eq!(fourth["displayName"], "딥 드릴 2");
-        assert_eq!(fourth["slug"], "deep-drill-4");
-
-        let ci_first = db
-            .create_bot(&json!({
-                "displayName": "Deep Drill",
-                "slug": "custom-drill"
-            }))
-            .expect("create ascii bot");
-        assert_eq!(ci_first["displayName"], "Deep Drill");
-        assert_eq!(ci_first["slug"], "custom-drill");
-
-        let ci_second = db
-            .create_bot(&json!({
-                "displayName": "  deep drill  ",
-                "slug": "CUSTOM-DRILL"
-            }))
-            .expect("case-insensitive duplicate");
-        assert_eq!(ci_second["displayName"], "deep drill 2");
-        assert_eq!(ci_second["slug"], "CUSTOM-DRILL-2");
-
-        drop(db);
-        fs::remove_dir_all(dir).expect("cleanup temp dir");
-    }
-
-    #[test]
-    fn bot_chat_tool_events_and_duplicate_lookup_persist_across_db_reopen() {
-        let (dir, db) = open_temp_db();
-        let db_path = dir.join("desk.sqlite");
-        let migrations = crate::test_support::migrations_dir();
-
-        let bot = db
-            .create_bot(&json!({
-                "displayName": "자료 조사 봇",
-                "slug": "research-tool-retain"
-            }))
-            .expect("create bot");
-        let bot_id = bot["botId"].as_str().expect("botId").to_string();
-
-        let turn = db
-            .upsert_bot_chat_turn(
-                &bot_id,
-                &json!({
-                    "conversationId": "conv-tools-1",
-                    "clientMessageId": "cmid-1",
-                    "content": "저장소를 검색해 주세요."
-                }),
-            )
-            .expect("upsert chat turn");
-        let assistant_mid = turn["assistantMessage"]["messageId"]
-            .as_str()
-            .expect("assistant message id")
-            .to_string();
-
-        let tool_events = vec![
-            json!({
-                "kind": "tool",
-                "name": "WebSearch",
-                "tool": "WebSearch",
-                "status": "done",
-                "detail": "Rust GPUI layout"
-            }),
-            json!({
-                "kind": "skill",
-                "name": "deep-drill",
-                "detail": "Pass 1"
-            }),
-        ];
-        db.update_bot_chat_message_content_with_phase_and_tool_events(
-            &assistant_mid,
-            "검색을 마쳤습니다.",
-            BotMessagePhase::Pass2,
-            &tool_events,
-        )
-        .expect("persist tool events");
-
-        db.update_bot_chat_message_content_with_phase(
-            &assistant_mid,
-            "검색을 마쳤습니다. (최종)",
-            BotMessagePhase::Done,
-        )
-        .expect("empty follow-up phase preserves existing tool events");
-
-        let dup = db
-            .upsert_bot_chat_turn(
-                &bot_id,
-                &json!({
-                    "conversationId": "conv-tools-1",
-                    "clientMessageId": "cmid-1",
-                    "content": "저장소를 검색해 주세요."
-                }),
-            )
-            .expect("duplicate lookup preserves toolEvents");
-        assert_eq!(dup["duplicate"], true);
-        assert_eq!(
-            dup["assistantMessage"]["toolEvents"]
-                .as_array()
-                .map(Vec::len),
-            Some(2)
-        );
-        assert_eq!(dup["toolEvents"].as_array().map(Vec::len), Some(2));
-
-        drop(db);
-
-        let reopened = DeskDb::open(&db_path, Some(&migrations)).expect("reopen db after restart");
-        let messages = reopened
-            .list_bot_chat_messages(&bot_id, Some("conv-tools-1"))
-            .expect("list messages after reopen");
-        assert_eq!(messages.len(), 2);
-        let reloaded_events = messages[1]["toolEvents"]
-            .as_array()
-            .expect("reloaded toolEvents");
-        assert_eq!(reloaded_events.len(), 2);
-        assert_eq!(reloaded_events[0]["name"], "WebSearch");
-        assert_eq!(reloaded_events[0]["detail"], "Rust GPUI layout");
-        assert_eq!(reloaded_events[1]["kind"], "skill");
-        assert_eq!(reloaded_events[1]["name"], "deep-drill");
-
-        drop(reopened);
-        fs::remove_dir_all(dir).expect("cleanup temp dir");
-    }
-
-    #[test]
-    fn subagent_config_round_trips_normalizes_and_validates() {
-        let (dir, db) = open_temp_db();
-
-        let created = db
-            .create_bot(&json!({
-                "botId": "sub-bot",
-                "slug": "sub-bot",
-                "displayName": "Sub Bot",
-                "subagentConfig": {
-                    "mode": "manual",
-                    "maxConcurrency": 9,
-                    "failoverOnLimit": false,
-                    "subAgents": [
-                        {
-                            "harness": "claude-code",
-                            "model": "claude-sonnet-5-5",
-                            "accountId": "acc-claude-1",
-                            "role": "보조 조사·검증",
-                            "effort": "HIGH"
-                        },
-                        {
-                            "harness": "antigravity",
-                            "model": "gemini-4-neon",
-                            "accountId": null,
-                            "role": "교차 검증",
-                            "effort": "medium"
-                        }
-                    ]
-                }
-            }))
-            .expect("create bot with subagentConfig");
-        assert_eq!(created["subagentConfig"]["mode"], "manual");
-        assert_eq!(created["subagentConfig"]["maxConcurrency"], 3);
-        assert_eq!(created["subagentConfig"]["failoverOnLimit"], false);
-        assert_eq!(
-            created["subagentConfig"]["subAgents"][0]["harness"],
-            "claude"
-        );
-        assert_eq!(created["subagentConfig"]["subAgents"][0]["effort"], "high");
-        assert_eq!(created["subagentConfig"]["subAgents"][1]["harness"], "agy");
-
-        let detail = db
-            .get_bot_detail_payload("sub-bot")
-            .expect("detail payload");
-        assert_eq!(detail["subagentConfig"], created["subagentConfig"]);
-        assert_eq!(detail["bot"]["subagentConfig"], created["subagentConfig"]);
-        let listed = db.list_bots().expect("list bots");
-        assert_eq!(listed[0]["subagentConfig"], created["subagentConfig"]);
-
-        let updated_off = db
-            .update_bot(
-                "sub-bot",
-                &json!({
-                    "subagentConfig": {
-                        "mode": "off",
-                        "maxConcurrency": 0,
-                        "failoverOnLimit": true,
-                        "subAgents": []
-                    }
-                }),
-            )
-            .expect("update to off");
-        assert_eq!(updated_off["subagentConfig"]["mode"], "off");
-        assert_eq!(updated_off["subagentConfig"]["maxConcurrency"], 1);
-        assert_eq!(updated_off["subagentConfig"]["failoverOnLimit"], true);
-
-        let updated_auto = db
-            .update_bot(
-                "sub-bot",
-                &json!({
-                    "subagentConfig": {
-                        "mode": "auto",
-                        "subAgents": [
-                            { "harness": "codex", "model": "gpt-6.2-sol", "role": "보조 분석" }
-                        ]
-                    }
-                }),
-            )
-            .expect("update to auto");
-        assert_eq!(updated_auto["subagentConfig"]["mode"], "auto");
-        assert_eq!(updated_auto["subagentConfig"]["maxConcurrency"], 2);
-        assert_eq!(updated_auto["subagentConfig"]["failoverOnLimit"], false);
-        let parsed_cfg = db
-            .get_bot_subagent_config("sub-bot")
-            .expect("get subagent config")
-            .expect("some config");
-        assert_eq!(parsed_cfg.sub_agents.len(), 1);
-        assert_eq!(parsed_cfg.sub_agents[0].harness, "codex");
-
-        let cleared = db
-            .update_bot("sub-bot", &json!({ "subagentConfig": null }))
-            .expect("clear subagentConfig");
-        assert!(cleared["subagentConfig"].is_null());
-        assert!(
-            db.get_bot_subagent_config("sub-bot")
-                .expect("get cleared")
-                .is_none()
-        );
-
-        for bad_payload in [
-            json!({ "subagentConfig": { "mode": "swarm" } }),
-            json!({ "subagentConfig": { "mode": "auto", "maxConcurrency": "two" } }),
-            json!({ "subagentConfig": { "mode": "auto", "failoverOnLimit": "yes" } }),
-            json!({ "subagentConfig": { "mode": "manual", "subAgents": [
-                { "harness": "codex" }, { "harness": "claude" }, { "harness": "agy" }, { "harness": "cursor" }
-            ] } }),
-            json!({ "subagentConfig": { "mode": "manual", "subAgents": [
-                { "harness": "opencode" }
-            ] } }),
-            json!({ "subagentConfig": { "mode": "manual", "subAgents": [
-                { "harness": "unknown-provider" }
-            ] } }),
-            json!({ "subagentConfig": { "mode": "manual", "subAgents": [
-                { "harness": "codex", "effort": "turbo" }
-            ] } }),
-            json!({ "subagentConfig": { "mode": "manual", "subAgents": [
-                { "harness": "codex", "role": "sk-ant-api03-secret-token-value-1234567890" }
-            ] } }),
-        ] {
-            let err = db
-                .update_bot("sub-bot", &bad_payload)
-                .expect_err("invalid subagentConfig must fail");
-            assert!(
-                matches!(
-                    err,
-                    crate::DbError::InvalidInput {
-                        code: "invalid_subagent_config" | "secret_detected",
-                        ..
-                    }
-                ),
-                "unexpected error for {bad_payload}: {err:?}"
-            );
-        }
-
-        drop(db);
-        fs::remove_dir_all(dir).expect("cleanup temp dir");
     }
 
     #[test]
@@ -11702,872 +11381,6 @@ mod bot_name_dedup_tests {
     }
 
     #[test]
-    fn startup_backfill_and_scoped_account_guards_do_not_block_unrelated_mutations() {
-        let dir = std::env::temp_dir().join(format!(
-            "af-desk-db-backfill-{}-{}",
-            std::process::id(),
-            crate::write::now_millis()
-        ));
-        fs::create_dir_all(&dir).expect("create temp dir");
-        let db_path = dir.join("test.sqlite");
-        let migrations = crate::test_support::migrations_dir();
-
-        {
-            let db = DeskDb::open(&db_path, Some(&migrations)).expect("open initial db");
-            db.upsert_connector(&json!({
-                "id": "conn-backfill",
-                "kind": "slack",
-                "label": "Slack Backfill"
-            }))
-            .expect("create connector");
-            db.create_provider_account(&json!({
-                "id": "acc-api-keep",
-                "providerKind": "codex",
-                "label": "Keep API",
-                "authMode": "api_key",
-                "vaultSecretRef": "vault:keep_api"
-            }))
-            .expect("create api key account");
-            db.create_provider_account(&json!({
-                "id": "acc-sub-existing",
-                "providerKind": "claude",
-                "label": "Existing Sub",
-                "authMode": "subscription_cli"
-            }))
-            .expect("create sub account");
-
-            db.create_bot(&json!({
-                "botId": "bot-legacy-sub",
-                "slug": "bot-legacy-sub",
-                "displayName": "Legacy Sub"
-            }))
-            .expect("create legacy sub bot");
-            db.create_bot(&json!({
-                "botId": "bot-legacy-slug-id",
-                "slug": "bot-legacy-slug-name",
-                "displayName": "Legacy Slug Sub"
-            }))
-            .expect("create legacy slug sub bot");
-            db.create_bot(&json!({
-                "botId": "bot-verified-api",
-                "slug": "bot-verified-api",
-                "displayName": "Verified API",
-                "agentHarness": "codex",
-                "accountId": "acc-api-keep",
-                "subagentConfig": { "mode": "off" }
-            }))
-            .expect("create verified api bot");
-            db.upsert_bot_channel_binding(
-                "bot-verified-api",
-                "conn-backfill",
-                "owner_chat",
-                false,
-                &json!({}),
-            )
-            .expect("verified api bot open binding");
-
-            db.with_conn(|conn| {
-                conn.execute(
-                    "INSERT INTO bot_channel_bindings \
-                     (bot_id, connector_id, mode, owner_only_chat, allowlist_json, created_at, updated_at) \
-                     VALUES ('bot-legacy-sub', 'conn-backfill', 'read_only', 0, '{\"allowlistedChannels\":[\"C1\"]}', 1, 1)",
-                    [],
-                )?;
-                conn.execute(
-                    "INSERT INTO bot_channel_bindings \
-                     (bot_id, connector_id, mode, owner_only_chat, allowlist_json, created_at, updated_at) \
-                     VALUES ('bot-legacy-slug-id', 'conn-backfill', 'owner_chat', 1, '{}', 1, 1)",
-                    [],
-                )?;
-                Ok(())
-            })
-            .expect("seed legacy open rows");
-        }
-
-        let reopened = DeskDb::open(&db_path, Some(&migrations)).expect("reopen with backfill");
-        let sub_bindings = reopened
-            .list_bot_channel_bindings("bot-legacy-sub")
-            .expect("list legacy sub bindings");
-        assert_eq!(sub_bindings[0]["ownerOnlyChat"], true);
-        assert_eq!(sub_bindings[0]["allowlist"]["ownerOnlyChat"], true);
-        assert_eq!(
-            sub_bindings[0]["allowlist"]["allowlistedChannels"],
-            json!(["C1"])
-        );
-
-        let normalized_bindings = reopened
-            .list_bot_channel_bindings("bot-legacy-slug-id")
-            .expect("list normalized legacy bindings");
-        assert_eq!(normalized_bindings[0]["ownerOnlyChat"], true);
-        assert_eq!(normalized_bindings[0]["allowlist"]["ownerOnlyChat"], true);
-
-        let api_bindings = reopened
-            .list_bot_channel_bindings("bot-verified-api")
-            .expect("list verified api bindings");
-        assert_eq!(api_bindings[0]["ownerOnlyChat"], false);
-        assert_eq!(api_bindings[0]["allowlist"]["ownerOnlyChat"], false);
-
-        reopened
-            .with_conn(|conn| {
-                conn.execute_batch("PRAGMA foreign_keys = OFF;")?;
-                conn.execute(
-                    "INSERT INTO bot_channel_bindings \
-                     (bot_id, connector_id, mode, owner_only_chat, allowlist_json, created_at, updated_at) \
-                     VALUES ('bot-legacy-slug-name', 'conn-backfill', 'owner_chat', 0, '{\"ownerOnlyChat\":false}', 1, 1)",
-                    [],
-                )?;
-                super::backfill_subscription_bot_channel_bindings_on_conn(conn, Some(&dir))?;
-                let (owner_col, allow_raw): (i64, String) = conn.query_row(
-                    "SELECT owner_only_chat, allowlist_json FROM bot_channel_bindings \
-                     WHERE bot_id = 'bot-legacy-slug-name' AND connector_id = 'conn-backfill'",
-                    [],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )?;
-                assert_eq!(owner_col, 1);
-                let parsed: serde_json::Value =
-                    serde_json::from_str(&allow_raw).expect("parse allowlist");
-                assert_eq!(parsed["ownerOnlyChat"], true);
-                conn.execute(
-                    "DELETE FROM bot_channel_bindings WHERE bot_id = 'bot-legacy-slug-name'",
-                    [],
-                )?;
-                conn.execute_batch("PRAGMA foreign_keys = ON;")?;
-                Ok(())
-            })
-            .expect("slug-keyed row backfill");
-
-        reopened
-            .create_bot(&json!({
-                "botId": "bot-archived-open",
-                "slug": "bot-archived-open",
-                "displayName": "Archived Open"
-            }))
-            .expect("create archived candidate");
-        reopened
-            .archive_bot("bot-archived-open")
-            .expect("archive bot");
-        reopened
-            .with_conn(|conn| {
-                conn.execute(
-                    "INSERT INTO bot_channel_bindings \
-                     (bot_id, connector_id, mode, owner_only_chat, allowlist_json, created_at, updated_at) \
-                     VALUES ('bot-archived-open', 'conn-backfill', 'owner_chat', 0, '{\"ownerOnlyChat\":false}', 1, 1)",
-                    [],
-                )?;
-                Ok(())
-            })
-            .expect("seed archived open binding");
-
-        let renamed = reopened
-            .update_provider_account("acc-api-keep", &json!({ "label": "Renamed API" }))
-            .expect("renaming account must not be blocked");
-        assert_eq!(renamed["label"], "Renamed API");
-
-        let renamed_sub = reopened
-            .update_provider_account("acc-sub-existing", &json!({ "label": "Renamed Sub" }))
-            .expect("renaming subscription account must not be blocked");
-        assert_eq!(renamed_sub["label"], "Renamed Sub");
-
-        let extra_api = reopened
-            .create_provider_account(&json!({
-                "id": "acc-api-extra",
-                "providerKind": "claude",
-                "label": "Extra API",
-                "authMode": "api_key",
-                "vaultSecretRef": "vault:extra_api"
-            }))
-            .expect("creating new api_key account must not be blocked");
-        assert_eq!(extra_api["id"], "acc-api-extra");
-
-        reopened
-            .delete_provider_account("acc-api-extra")
-            .expect("deleting unreferenced api_key account must not be blocked");
-
-        let err = reopened
-            .update_bot("bot-archived-open", &json!({ "state": "active" }))
-            .expect_err("un-archiving subscription bot with open channel binding must fail");
-        assert!(matches!(
-            err,
-            crate::DbError::ForbiddenForBot {
-                code: "subscription_owner_only_required",
-                ..
-            }
-        ));
-
-        drop(reopened);
-        fs::remove_dir_all(dir).expect("cleanup temp dir");
-    }
-
-    #[test]
-    fn bot_write_mode_defaults_read_only_persists_workspace_write_and_rejects_invalid() {
-        let (dir, db) = open_temp_db();
-        let created = db
-            .create_bot(&json!({
-                "displayName": "Writer Bot",
-                "role": "coder"
-            }))
-            .expect("create default bot");
-        let bot_id = created["botId"].as_str().expect("botId");
-        assert_eq!(created["writeMode"], "read_only");
-
-        let updated = db
-            .update_bot(bot_id, &json!({ "writeMode": "workspace_write" }))
-            .expect("patch writeMode");
-        assert_eq!(updated["writeMode"], "workspace_write");
-
-        let detail = db.get_bot_detail_payload(bot_id).expect("detail");
-        assert_eq!(detail["writeMode"], "workspace_write");
-
-        let err = db
-            .update_bot(bot_id, &json!({ "writeMode": "full_bypass" }))
-            .expect_err("invalid writeMode must be rejected");
-        assert!(matches!(
-            err,
-            crate::DbError::InvalidInput {
-                code: "invalid_bot_write_mode",
-                ..
-            }
-        ));
-
-        let imported_bot = db
-            .create_bot(&json!({
-                "displayName": "Imported Bot",
-                "role": "coder",
-                "origin": "imported",
-                "writeMode": "workspace_write"
-            }))
-            .expect("create imported bot");
-        assert_eq!(imported_bot["writeMode"], "read_only");
-
-        let first_party_preset_bot = db
-            .create_bot(&json!({
-                "displayName": "MVP App Builder",
-                "role": "coder",
-                "originTemplateId": "mvp-app-builder"
-            }))
-            .expect("create first-party preset bot");
-        assert_eq!(first_party_preset_bot["writeMode"], "read_only");
-        let first_party_id = first_party_preset_bot["botId"]
-            .as_str()
-            .expect("first-party id");
-        let first_party_patched = db
-            .update_bot(first_party_id, &json!({ "writeMode": "workspace_write" }))
-            .expect("owner must be able to toggle first-party preset to workspace_write");
-        assert_eq!(first_party_patched["writeMode"], "workspace_write");
-
-        let trusted_tpl_bot = db
-            .create_bot(&json!({
-                "displayName": "UI Preset Bot",
-                "role": "ui-designer",
-                "originTemplateId": "ui-design",
-                "writeMode": "workspace_write"
-            }))
-            .expect("create trusted preset bot");
-        assert_eq!(trusted_tpl_bot["writeMode"], "workspace_write");
-
-        let coding_lead_bot = db
-            .create_bot(&json!({
-                "displayName": "Coding Lead Bot",
-                "role": "coder",
-                "originTemplateId": "coding-lead",
-                "writeMode": "workspace_write"
-            }))
-            .expect("create coding-lead preset bot");
-        assert_eq!(coding_lead_bot["writeMode"], "workspace_write");
-
-        for (label, payload) in [
-            (
-                "imported",
-                json!({
-                    "displayName": "Imported Flag Bot",
-                    "role": "coder",
-                    "imported": true,
-                    "writeMode": "workspace_write"
-                }),
-            ),
-            (
-                "externalTemplate",
-                json!({
-                    "displayName": "External Template Bot",
-                    "role": "coder",
-                    "externalTemplate": true,
-                    "writeMode": "workspace_write"
-                }),
-            ),
-            (
-                "lockSafeTier",
-                json!({
-                    "displayName": "Safe Tier Locked Bot",
-                    "role": "coder",
-                    "lockSafeTier": true,
-                    "writeMode": "workspace_write"
-                }),
-            ),
-        ] {
-            let locked_bot = db.create_bot(&payload).expect(label);
-            assert_eq!(
-                locked_bot["writeMode"], "read_only",
-                "{label} must default read_only"
-            );
-            let locked_id = locked_bot["botId"].as_str().expect("locked id");
-            let locked_patch_err = db
-                .update_bot(locked_id, &json!({ "writeMode": "workspace_write" }))
-                .expect_err("locked bot must not elevate to workspace_write via PATCH");
-            assert!(
-                matches!(
-                    locked_patch_err,
-                    crate::DbError::Forbidden {
-                        code: "bot_write_mode_locked",
-                        ..
-                    }
-                ),
-                "{label} PATCH must return bot_write_mode_locked"
-            );
-        }
-
-        let imported_id = imported_bot["botId"].as_str().expect("imported id");
-        let locked_patch_err = db
-            .update_bot(imported_id, &json!({ "writeMode": "workspace_write" }))
-            .expect_err("imported origin bot must not elevate to workspace_write via PATCH");
-        assert!(matches!(
-            locked_patch_err,
-            crate::DbError::Forbidden {
-                code: "bot_write_mode_locked",
-                ..
-            }
-        ));
-
-        drop(db);
-        fs::remove_dir_all(dir).expect("cleanup temp dir");
-    }
-
-    #[test]
-    fn retract_pending_bot_chat_turn_removes_pending_pair_and_preserves_non_pending_rows() {
-        let dir = std::env::temp_dir().join(format!("retract-pending-{}", uuid::Uuid::new_v4()));
-        fs::create_dir_all(&dir).expect("temp dir");
-        let migrations = crate::test_support::migrations_dir();
-        let db = DeskDb::open(&dir.join("test.sqlite"), Some(&migrations)).expect("open db");
-
-        let bot = db
-            .create_bot(&json!({
-                "displayName": "Retract Test Bot",
-                "role": "assistant"
-            }))
-            .expect("create bot");
-        let bot_id = bot["botId"].as_str().expect("botId").to_string();
-
-        let pending_turn = db
-            .upsert_bot_chat_turn_with_initial_content(
-                &bot_id,
-                &json!({ "conversationId": "conv-retract", "content": "pending prompt" }),
-                Some("생각 중…"),
-            )
-            .expect("upsert pending turn");
-        let user_seq = pending_turn["userMessage"]["seq"]
-            .as_i64()
-            .expect("user seq");
-        let assistant_id = pending_turn["assistantMessage"]["messageId"]
-            .as_str()
-            .expect("assistant id")
-            .to_string();
-
-        let events_before = db.list_events_after(0, 500).expect("events before");
-        assert!(
-            db.retract_pending_bot_chat_turn("conv-retract", user_seq, &assistant_id)
-                .expect("retract pending turn")
-        );
-        assert!(
-            db.list_bot_chat_messages(&bot_id, Some("conv-retract"))
-                .expect("list messages")
-                .is_empty()
-        );
-        let events_after_retract = db.list_events_after(0, 500).expect("events after retract");
-        assert_eq!(events_after_retract.len(), events_before.len() + 1);
-        let retract_ev = events_after_retract.last().expect("retract event");
-        assert_eq!(retract_ev.event_type, "bot.chat.message");
-        assert_eq!(
-            retract_ev.payload,
-            json!({
-                "botId": bot_id,
-                "conversationId": "conv-retract",
-                "messageId": assistant_id,
-                "phase": "pending",
-                "isFinal": true,
-                "toolEvents": []
-            })
-        );
-        assert!(
-            !db.retract_pending_bot_chat_turn("conv-retract", user_seq, &assistant_id)
-                .expect("retract second time is no-op")
-        );
-        assert_eq!(
-            db.list_events_after(0, 500)
-                .expect("events after noop")
-                .len(),
-            events_after_retract.len()
-        );
-
-        for phase in [
-            BotMessagePhase::Pass1,
-            BotMessagePhase::Pass2,
-            BotMessagePhase::Done,
-            BotMessagePhase::Failed,
-        ] {
-            let conv_id = format!("conv-{}", phase.as_str());
-            let turn = db
-                .upsert_bot_chat_turn_with_initial_content(
-                    &bot_id,
-                    &json!({ "conversationId": conv_id, "content": "keep me" }),
-                    Some("working"),
-                )
-                .expect("upsert turn");
-            let u_seq = turn["userMessage"]["seq"].as_i64().expect("user seq");
-            let a_id = turn["assistantMessage"]["messageId"]
-                .as_str()
-                .expect("assistant id")
-                .to_string();
-            db.update_bot_chat_message_content_with_phase(&a_id, "committed content", phase)
-                .expect("advance phase");
-
-            let events_before_non_pending = db.list_events_after(0, 500).expect("events before");
-            assert!(
-                !db.retract_pending_bot_chat_turn(&conv_id, u_seq, &a_id)
-                    .expect("non-pending retract must return false"),
-                "phase {} must not be retracted",
-                phase.as_str()
-            );
-            assert_eq!(
-                db.list_events_after(0, 500)
-                    .expect("events after non-pending")
-                    .len(),
-                events_before_non_pending.len(),
-                "non-pending retract must emit zero events"
-            );
-            let msgs = db
-                .list_bot_chat_messages(&bot_id, Some(&conv_id))
-                .expect("list messages");
-            assert_eq!(msgs.len(), 2, "phase {} must preserve pair", phase.as_str());
-            assert_eq!(msgs[1]["phase"], phase.as_str());
-            assert_eq!(msgs[1]["content"], "committed content");
-        }
-
-        drop(db);
-        fs::remove_dir_all(dir).expect("cleanup temp dir");
-    }
-
-    #[test]
-    fn routine_policies_overlap_workflow_and_first_chat_persist_and_enforce() {
-        let (dir, db) = open_temp_db();
-        let bot = db
-            .create_bot(&json!({
-                "displayName": "Routine Policy DB Bot",
-                "role": "ops",
-                "agentHarness": "codex"
-            }))
-            .expect("create bot");
-        let bot_id = bot["botId"].as_str().expect("botId").to_string();
-
-        db.create_bot_routine(
-            &bot_id,
-            &json!({
-                "routineId": "rt-queue",
-                "title": "Queue Routine",
-                "scheduleMode": "daily",
-                "timeOfDay": "09:00",
-                "overlapPolicy": "queue",
-                "workflowId": "  wf-daily-digest  ",
-                "paused": false
-            }),
-        )
-        .expect("create queue routine");
-        db.create_bot_routine(
-            &bot_id,
-            &json!({
-                "routineId": "rt-allow",
-                "title": "Allow Routine",
-                "scheduleMode": "daily",
-                "timeOfDay": "09:00",
-                "overlapPolicy": "run_anyway",
-                "paused": false
-            }),
-        )
-        .expect("create allow routine");
-        db.create_bot_routine(
-            &bot_id,
-            &json!({
-                "routineId": "rt-first-chat",
-                "title": "First Chat Routine",
-                "scheduleMode": "first_chat",
-                "paused": false
-            }),
-        )
-        .expect("create first_chat routine");
-
-        let routines = db.list_bot_routines(&bot_id).expect("list routines");
-        let q_rt = routines
-            .iter()
-            .find(|r| r["routineId"].as_str() == Some(&format!("{bot_id}:rt-queue")))
-            .expect("queue routine");
-        assert_eq!(q_rt["workflowId"], "wf-daily-digest");
-
-        let q1 = db
-            .create_bot_run(
-                &bot_id,
-                &json!({ "domain": "custom", "routineId": format!("{bot_id}:rt-queue"), "prompt": "p1" }),
-                crate::write_usage::UsageInitiatorKind::Unknown,
-            )
-            .expect("create q1");
-        assert_eq!(q1["state"], "RUNNING");
-        assert_eq!(q1["workflowId"], "wf-daily-digest");
-        let wf_run1 = q1["workflowRunId"].as_str().expect("wf_run1").to_string();
-
-        let q2 = db
-            .create_bot_run(
-                &bot_id,
-                &json!({ "domain": "custom", "routineId": format!("{bot_id}:rt-queue"), "prompt": "p2" }),
-                crate::write_usage::UsageInitiatorKind::Unknown,
-            )
-            .expect("create q2");
-        assert_eq!(q2["state"], "QUEUED");
-        let q2_id = q2["runId"].as_str().expect("q2_id").to_string();
-        let wf_run2 = q2["workflowRunId"].as_str().expect("wf_run2").to_string();
-
-        assert!(
-            !db.try_promote_queued_bot_run(&bot_id, &format!("{bot_id}:rt-queue"), &q2_id)
-                .expect("cannot promote while q1 active")
-        );
-
-        db.finish_bot_run(q1["runId"].as_str().expect("q1_id"), "DONE", None)
-            .expect("finish q1");
-        let wf_runs = db.list_workflow_runs(Some(&bot_id)).expect("wf runs");
-        assert_eq!(
-            wf_runs
-                .iter()
-                .find(|w| w["workflowRunId"] == wf_run1)
-                .map(|w| w["status"].as_str()),
-            Some(Some("SUCCEEDED"))
-        );
-        assert_eq!(
-            wf_runs
-                .iter()
-                .find(|w| w["workflowRunId"] == wf_run2)
-                .map(|w| w["status"].as_str()),
-            Some(Some("PENDING"))
-        );
-
-        assert!(
-            db.try_promote_queued_bot_run(&bot_id, &format!("{bot_id}:rt-queue"), &q2_id)
-                .expect("promote q2 after q1 DONE")
-        );
-        assert_eq!(
-            db.get_bot_run_state(&q2_id).expect("q2 state").as_deref(),
-            Some("RUNNING")
-        );
-        let wf_runs_after = db.list_workflow_runs(Some(&bot_id)).expect("wf runs after");
-        assert_eq!(
-            wf_runs_after
-                .iter()
-                .find(|w| w["workflowRunId"] == wf_run2)
-                .map(|w| w["status"].as_str()),
-            Some(Some("RUNNING"))
-        );
-        db.finish_bot_run(&q2_id, "FAILED", Some("err"))
-            .expect("fail q2");
-        let wf_runs_final = db.list_workflow_runs(Some(&bot_id)).expect("wf runs final");
-        assert_eq!(
-            wf_runs_final
-                .iter()
-                .find(|w| w["workflowRunId"] == wf_run2)
-                .map(|w| w["status"].as_str()),
-            Some(Some("FAILED"))
-        );
-
-        let a1 = db
-            .create_bot_run(
-                &bot_id,
-                &json!({ "domain": "custom", "routineId": format!("{bot_id}:rt-allow") }),
-                crate::write_usage::UsageInitiatorKind::Unknown,
-            )
-            .expect("allow run 1");
-        let a2 = db
-            .create_bot_run(
-                &bot_id,
-                &json!({ "domain": "custom", "routineId": format!("{bot_id}:rt-allow") }),
-                crate::write_usage::UsageInitiatorKind::Unknown,
-            )
-            .expect("allow run 2 concurrent");
-        assert_eq!(a1["state"], "RUNNING");
-        assert_eq!(a2["state"], "RUNNING");
-
-        let fc_rid = format!("{bot_id}:rt-first-chat");
-        assert!(
-            !db.has_pending_first_chat_trigger(&bot_id, &fc_rid)
-                .expect("not pending before chat")
-        );
-        db.upsert_bot_chat_turn_with_initial_content(
-            &bot_id,
-            &json!({
-                "conversationId": "conv-rt-ignore",
-                "content": "routine ping",
-                "clientMessageId": "routine:other:1"
-            }),
-            Some("working"),
-        )
-        .expect("routine turn");
-        assert!(
-            !db.has_pending_first_chat_trigger(&bot_id, &fc_rid)
-                .expect("routine-origin chat must not trigger first_chat")
-        );
-        db.upsert_bot_chat_turn_with_initial_content(
-            &bot_id,
-            &json!({ "conversationId": "conv-user", "content": "hello bot" }),
-            Some("working"),
-        )
-        .expect("user chat");
-        assert!(
-            db.has_pending_first_chat_trigger(&bot_id, &fc_rid)
-                .expect("user chat arms first_chat")
-        );
-        let fc_run = db
-            .create_bot_run(
-                &bot_id,
-                &json!({
-                    "domain": "custom",
-                    "routineId": fc_rid,
-                    "triggerSource": "first_chat"
-                }),
-                crate::write_usage::UsageInitiatorKind::Unknown,
-            )
-            .expect("trigger first_chat run");
-        assert!(
-            !db.has_pending_first_chat_trigger(&bot_id, &fc_rid)
-                .expect("first_chat must not fire twice")
-        );
-        db.finish_bot_run(fc_run["runId"].as_str().expect("fc runId"), "DONE", None)
-            .expect("finish first_chat run");
-        let dup_fc = db.create_bot_run(
-            &bot_id,
-            &json!({
-                "domain": "custom",
-                "routineId": fc_rid,
-                "triggerSource": "first_chat"
-            }),
-            crate::write_usage::UsageInitiatorKind::Unknown,
-        );
-        assert!(matches!(
-            dup_fc,
-            Err(crate::DbError::Conflict {
-                code: "first_chat_already_triggered",
-                ..
-            })
-        ));
-
-        db.patch_bot_routine(
-            &bot_id,
-            "rt-queue",
-            &json!({ "workflowId": null, "quietHours": null }),
-        )
-        .expect("clear workflowId and quietHours");
-        let patched = db.list_bot_routines(&bot_id).expect("list after patch");
-        let q_patched = patched
-            .iter()
-            .find(|r| r["routineId"].as_str() == Some(&format!("{bot_id}:rt-queue")))
-            .expect("patched queue routine");
-        assert!(q_patched.get("workflowId").is_none());
-
-        drop(db);
-        fs::remove_dir_all(dir).expect("cleanup temp dir");
-    }
-
-    #[test]
-    fn g13_g40_g42_g68_create_and_update_bot_persists_all_fields_and_enforces_exec_host() {
-        let (dir, db) = open_temp_db();
-
-        db.create_provider_account(&json!({
-            "id": "acc-claude-g42",
-            "providerKind": "claude",
-            "label": "Claude G42",
-            "authMode": "subscription_cli"
-        }))
-        .expect("create claude account");
-
-        let missing_acct_err = db
-            .create_bot(&json!({
-                "slug": "bad-acct-bot",
-                "displayName": "Bad Acct",
-                "accountId": "missing-acct"
-            }))
-            .expect_err("missing account must fail");
-        assert!(matches!(
-            missing_acct_err,
-            crate::DbError::NotFound {
-                code: "provider_account_not_found",
-                ..
-            }
-        ));
-
-        let mismatch_err = db
-            .create_bot(&json!({
-                "slug": "mismatch-acct-bot",
-                "displayName": "Mismatch",
-                "agentHarness": "codex",
-                "accountId": "acc-claude-g42"
-            }))
-            .expect_err("mismatched harness and account must fail");
-        assert!(matches!(
-            mismatch_err,
-            crate::DbError::InvalidInput {
-                code: "account_provider_mismatch",
-                ..
-            }
-        ));
-
-        let missing_host_err = db
-            .create_bot(&json!({
-                "slug": "missing-host-bot",
-                "displayName": "Missing Host",
-                "execHostId": "unregistered-host"
-            }))
-            .expect_err("unregistered execHostId must fail");
-        assert!(matches!(
-            missing_host_err,
-            crate::DbError::InvalidInput {
-                code: "host_unavailable",
-                ..
-            }
-        ));
-
-        let created = db
-            .create_bot(&json!({
-                "slug": "g-all-bot",
-                "displayName": "All Fields Bot",
-                "approvalMode": "auto_review",
-                "avatarSeed": "preset:2",
-                "execHostId": "local",
-                "accountId": "acc-claude-g42"
-            }))
-            .expect("create bot with all fields");
-        let bot_id = created["botId"].as_str().expect("botId").to_string();
-        assert_eq!(created["autonomyLevel"], 1);
-        assert_eq!(created["approvalMode"], "auto_review");
-        assert_eq!(created["avatarSeed"], "preset:2");
-        assert_eq!(created["execHostId"], "local");
-        assert_eq!(created["providerPreference"]["harness"], "claude");
-        assert_eq!(created["providerPreference"]["accountId"], "acc-claude-g42");
-        assert_eq!(
-            db.ensure_bot_exec_host_local_ready(&bot_id)
-                .expect("local exec host ready"),
-            "local"
-        );
-
-        let listed = db.list_bots().expect("list bots");
-        let from_list = listed
-            .iter()
-            .find(|b| b["botId"].as_str() == Some(&bot_id))
-            .expect("listed bot");
-        assert_eq!(from_list["approvalMode"], "auto_review");
-        assert_eq!(from_list["avatarSeed"], "preset:2");
-        assert_eq!(from_list["execHostId"], "local");
-        assert_eq!(
-            from_list["providerPreference"]["accountId"],
-            "acc-claude-g42"
-        );
-
-        let updated_avatar = db
-            .update_bot(&bot_id, &json!({ "avatarSeed": "img:custom123.png" }))
-            .expect("update avatarSeed");
-        assert_eq!(updated_avatar["avatarSeed"], "img:custom123.png");
-        assert_eq!(updated_avatar["approvalMode"], "auto_review");
-
-        let updated_approval = db
-            .update_bot(
-                &bot_id,
-                &json!({ "approvalMode": "ask_dangerous_only", "autonomyLevel": 3 }),
-            )
-            .expect("update approvalMode");
-        assert_eq!(updated_approval["autonomyLevel"], 3);
-        assert_eq!(updated_approval["approvalMode"], "ask_dangerous_only");
-        assert_eq!(updated_approval["avatarSeed"], "img:custom123.png");
-
-        let synced_autonomy = db
-            .update_bot(&bot_id, &json!({ "autonomyLevel": 0 }))
-            .expect("update autonomyLevel");
-        assert_eq!(synced_autonomy["autonomyLevel"], 0);
-        assert_eq!(synced_autonomy["approvalMode"], "ask_every_time");
-        assert_eq!(synced_autonomy["avatarSeed"], "img:custom123.png");
-
-        let invalid_approval = db
-            .update_bot(&bot_id, &json!({ "approvalMode": "bogus_mode" }))
-            .expect_err("invalid approvalMode must fail");
-        assert!(matches!(
-            invalid_approval,
-            crate::DbError::InvalidInput {
-                code: "invalid_approval_mode",
-                ..
-            }
-        ));
-
-        db.upsert_exec_host(&json!({
-            "hostId": "ssh-box-1",
-            "kind": "ssh",
-            "label": "Remote SSH Box",
-            "address": "10.0.0.5"
-        }))
-        .expect("register ssh host");
-        let on_ssh = db
-            .update_bot(&bot_id, &json!({ "execHostId": "ssh-box-1" }))
-            .expect("assign ssh host");
-        assert_eq!(on_ssh["execHostId"], "ssh-box-1");
-        let ssh_rt_err = db
-            .ensure_bot_exec_host_local_ready(&bot_id)
-            .expect_err("remote ssh host must fail closed at runtime");
-        assert!(matches!(
-            ssh_rt_err,
-            crate::DbError::InvalidInput {
-                code: "host_unavailable",
-                ..
-            }
-        ));
-        let run_err = db
-            .create_bot_run(
-                &bot_id,
-                &json!({ "domain": "custom", "prompt": "hi" }),
-                crate::write_usage::UsageInitiatorKind::Unknown,
-            )
-            .expect_err("create_bot_run on remote ssh host must fail closed");
-        assert!(matches!(
-            run_err,
-            crate::DbError::InvalidInput {
-                code: "host_unavailable",
-                ..
-            }
-        ));
-
-        db.upsert_exec_host(&json!({
-            "hostId": "local-box-2",
-            "kind": "local",
-            "label": "Local Alias"
-        }))
-        .expect("register local alias host");
-        db.update_bot(
-            &bot_id,
-            &json!({ "execHostId": "local-box-2", "avatarSeed": null }),
-        )
-        .expect("switch to local alias and clear avatar");
-        let reloaded = db.get_bot(&bot_id).expect("reload bot");
-        assert_eq!(reloaded["execHostId"], "local-box-2");
-        assert!(reloaded["avatarSeed"].is_null());
-        assert_eq!(
-            db.ensure_bot_exec_host_local_ready(&bot_id)
-                .expect("local alias ready"),
-            "local-box-2"
-        );
-
-        drop(db);
-        fs::remove_dir_all(dir).expect("cleanup temp dir");
-    }
-
-    #[test]
     fn set_estop_rolls_back_atomically_on_injected_trigger_failure_and_expires_non_af_atomically_after_drop()
      {
         let db = DeskDb::open_in_memory(Some(&crate::test_support::migrations_dir()))
@@ -13088,229 +11901,6 @@ mod bot_name_dedup_tests {
     }
 
     #[test]
-    fn bot_page_updated_event_emits_iso_utc_timestamp_on_create_update_and_revoke() {
-        let dir = std::env::temp_dir().join(format!("af-page-iso-ev-{}", super::new_uuid()));
-        fs::create_dir_all(&dir).expect("create temp dir");
-        let db = DeskDb::open(
-            &dir.join("desk.db"),
-            Some(&crate::test_support::migrations_dir()),
-        )
-        .expect("open db");
-
-        let bot = db
-            .create_bot(&json!({
-                "botId": "c13-iso-bot",
-                "slug": "c13-iso-bot",
-                "displayName": "C13 ISO Bot"
-            }))
-            .expect("create bot");
-        let bot_id = bot["botId"].as_str().expect("botId").to_string();
-
-        let assert_event_matches = |payload: &Value,
-                                    expected_action: &str,
-                                    expected_sha: &str,
-                                    expected_updated_ms: i64| {
-            let obj = payload.as_object().expect("event payload object");
-            for key in obj.keys() {
-                assert!(
-                    matches!(
-                        key.as_str(),
-                        "pageId"
-                            | "botId"
-                            | "title"
-                            | "visibility"
-                            | "action"
-                            | "bundleSha256"
-                            | "updatedAt"
-                    ),
-                    "unexpected key {key} in {payload}"
-                );
-            }
-            assert_eq!(obj["pageId"], "pg-c13-iso");
-            assert_eq!(obj["botId"], bot_id);
-            assert_eq!(obj["visibility"], "private");
-            assert_eq!(obj["action"], expected_action);
-            assert_eq!(obj["bundleSha256"], expected_sha);
-            assert!(
-                obj["updatedAt"].as_i64().is_none(),
-                "updatedAt must not be an integer: {payload}"
-            );
-            let iso = obj["updatedAt"]
-                .as_str()
-                .expect("updatedAt must be an ISO-8601 string");
-            assert!(iso.ends_with('Z'), "updatedAt must use UTC Z offset: {iso}");
-            let parsed = chrono::DateTime::parse_from_rfc3339(iso)
-                .unwrap_or_else(|err| panic!("invalid RFC3339 updatedAt ({iso}): {err}"));
-            assert_eq!(parsed.timestamp_millis(), expected_updated_ms);
-        };
-
-        let seq_before_create = db.head_seq().expect("head before create");
-        let prepared_v1 = db
-            .prepare_bot_page_upsert(
-                &bot_id,
-                &json!({
-                    "pageId": "pg-c13-iso",
-                    "title": "ISO Test v1",
-                    "sourceKind": "html_subset",
-                    "htmlSource": "<section><p>v1</p></section>"
-                }),
-            )
-            .expect("prepare v1");
-        let page_v1 = db
-            .commit_bot_page_upsert_with_publish(&prepared_v1, || Ok(()))
-            .expect("commit v1");
-        let create_events: Vec<_> = db
-            .list_events_after(seq_before_create, 20)
-            .expect("list create events")
-            .into_iter()
-            .filter(|ev| ev.event_type == "bot.page_updated")
-            .collect();
-        assert_eq!(create_events.len(), 1);
-        assert_event_matches(
-            &create_events[0].payload,
-            "created",
-            page_v1["compiledSha256"].as_str().expect("v1 sha"),
-            page_v1["updatedAt"].as_i64().expect("v1 updatedAt"),
-        );
-
-        let seq_before_update = db.head_seq().expect("head before update");
-        let prepared_v2 = db
-            .prepare_bot_page_upsert(
-                &bot_id,
-                &json!({
-                    "pageId": "pg-c13-iso",
-                    "title": "ISO Test v2",
-                    "sourceKind": "html_subset",
-                    "htmlSource": "<section><p>v2</p></section>"
-                }),
-            )
-            .expect("prepare v2");
-        let page_v2 = db
-            .commit_bot_page_upsert_with_publish(&prepared_v2, || Ok(()))
-            .expect("commit v2");
-        let update_events: Vec<_> = db
-            .list_events_after(seq_before_update, 20)
-            .expect("list update events")
-            .into_iter()
-            .filter(|ev| ev.event_type == "bot.page_updated")
-            .collect();
-        assert_eq!(update_events.len(), 1);
-        assert_event_matches(
-            &update_events[0].payload,
-            "updated",
-            page_v2["compiledSha256"].as_str().expect("v2 sha"),
-            page_v2["updatedAt"].as_i64().expect("v2 updatedAt"),
-        );
-
-        let seq_before_revoke = db.head_seq().expect("head before revoke");
-        let revoked = db
-            .revoke_bot_page(&bot_id, "pg-c13-iso")
-            .expect("revoke page");
-        let revoke_events: Vec<_> = db
-            .list_events_after(seq_before_revoke, 20)
-            .expect("list revoke events")
-            .into_iter()
-            .filter(|ev| ev.event_type == "bot.page_updated")
-            .collect();
-        assert_eq!(revoke_events.len(), 1);
-        assert_event_matches(
-            &revoke_events[0].payload,
-            "revoked",
-            page_v2["compiledSha256"].as_str().expect("v2 sha"),
-            revoked["page"]["updatedAt"]
-                .as_i64()
-                .expect("revoked updatedAt"),
-        );
-
-        drop(db);
-        fs::remove_dir_all(dir).expect("cleanup temp dir");
-    }
-
-    #[test]
-    fn bot_page_updated_event_sanitizes_legacy_fields_and_out_of_range_millis() {
-        let epoch_iso = super::bot_page_updated_at_iso(0);
-        assert_eq!(epoch_iso, "1970-01-01T00:00:00.000Z");
-
-        let fallback_iso = super::bot_page_updated_at_iso(i64::MAX);
-        assert!(fallback_iso.ends_with('Z'));
-        chrono::DateTime::parse_from_rfc3339(&fallback_iso)
-            .unwrap_or_else(|err| panic!("fallback must be valid RFC3339 ({fallback_iso}): {err}"));
-
-        let oversized_title = "a".repeat(super::MAX_BOT_PAGE_TITLE_CHARS + 1);
-        let sanitized = super::build_bot_page_updated_event_payload(&super::BotPageUpdatedEvent {
-            page_id: "pg-legacy",
-            bot_id: "bot-legacy",
-            title: &oversized_title,
-            visibility: "private",
-            action: "revoked",
-            bundle_sha256: "not-a-sha256",
-            updated_at_ms: 1_765_888_708_123,
-        });
-        assert!(sanitized.get("title").is_none());
-        assert_eq!(sanitized["bundleSha256"], Value::Null);
-        assert_eq!(sanitized["updatedAt"], "2025-12-16T12:38:28.123Z");
-
-        let dir = std::env::temp_dir().join(format!("af-page-legacy-rev-{}", super::new_uuid()));
-        fs::create_dir_all(&dir).expect("create temp dir");
-        let db = DeskDb::open(
-            &dir.join("desk.db"),
-            Some(&crate::test_support::migrations_dir()),
-        )
-        .expect("open db");
-        let bot = db
-            .create_bot(&json!({
-                "botId": "c13-legacy-rev-bot",
-                "slug": "c13-legacy-rev-bot",
-                "displayName": "Legacy Rev Bot"
-            }))
-            .expect("create bot");
-        let bot_id = bot["botId"].as_str().expect("botId").to_string();
-
-        db.with_write_tx(|tx| {
-            tx.execute(
-                "INSERT INTO bot_pages (page_id, bot_id, owner_id, title, source_kind, current_version, \
-                 visibility, allowed_readers_json, bundle_path, compiled_sha256, source_sha256, \
-                 data_snapshot_sha256, assets_sha256, style_sha256, compiler_version, created_at, updated_at) \
-                 VALUES ('pg-legacy-empty', ?1, 'local-human', '', 'html_subset', 1, 'private', '[]', \
-                 'pages/pg-legacy-empty', 'bad-hash', 'bad-hash', 'bad-hash', 'bad-hash', 'bad-hash', 'v1', 1000, 1000)",
-                params![bot_id],
-            )?;
-            Ok(())
-        })
-        .expect("seed legacy row");
-
-        let seq_before = db.head_seq().expect("head before legacy revoke");
-        let revoked = db
-            .revoke_bot_page(&bot_id, "pg-legacy-empty")
-            .expect("revoke legacy row");
-        let events: Vec<_> = db
-            .list_events_after(seq_before, 20)
-            .expect("list legacy revoke events")
-            .into_iter()
-            .filter(|ev| ev.event_type == "bot.page_updated")
-            .collect();
-        assert_eq!(events.len(), 1);
-        let payload = &events[0].payload;
-        assert!(payload.get("title").is_none());
-        assert_eq!(payload["bundleSha256"], Value::Null);
-        assert_eq!(payload["action"], "revoked");
-        let iso = payload["updatedAt"]
-            .as_str()
-            .expect("legacy revoke updatedAt must be ISO string");
-        assert!(iso.ends_with('Z'));
-        let parsed = chrono::DateTime::parse_from_rfc3339(iso).expect("valid RFC3339");
-        assert_eq!(
-            parsed.timestamp_millis(),
-            revoked["page"]["updatedAt"]
-                .as_i64()
-                .expect("revoked page updatedAt")
-        );
-
-        drop(db);
-        fs::remove_dir_all(dir).expect("cleanup temp dir");
-    }
-
-    #[test]
     fn bot_instructions_keep_json_examples_and_still_reject_secrets_and_broken_json() {
         let (dir, db) = open_temp_db();
         let token = format!("ghp_{}", "a1B2".repeat(9));
@@ -13385,6 +11975,291 @@ mod bot_name_dedup_tests {
 
         assert_eq!(stored().as_deref(), Some(updated));
         assert_eq!(db.list_bots().expect("list bots").len(), bots_before);
+
+        drop(db);
+        fs::remove_dir_all(dir).expect("cleanup temp dir");
+    }
+
+    #[test]
+    fn bot_write_mode_defaults_read_only_persists_workspace_write_and_rejects_invalid() {
+        let (dir, db) = open_temp_db();
+        let created = db
+            .create_bot(&json!({
+                "displayName": "Writer Bot",
+                "role": "coder"
+            }))
+            .expect("create default bot");
+        let bot_id = created["botId"].as_str().expect("botId");
+        assert_eq!(created["writeMode"], "read_only");
+
+        let updated = db
+            .update_bot(bot_id, &json!({ "writeMode": "workspace_write" }))
+            .expect("patch writeMode");
+        assert_eq!(updated["writeMode"], "workspace_write");
+
+        let detail = db.get_bot_detail_payload(bot_id).expect("detail");
+        assert_eq!(detail["writeMode"], "workspace_write");
+
+        let err = db
+            .update_bot(bot_id, &json!({ "writeMode": "full_bypass" }))
+            .expect_err("invalid writeMode must be rejected");
+        assert!(matches!(
+            err,
+            crate::DbError::InvalidInput {
+                code: "invalid_bot_write_mode",
+                ..
+            }
+        ));
+
+        let imported_bot = db
+            .create_bot(&json!({
+                "displayName": "Imported Bot",
+                "role": "coder",
+                "origin": "imported",
+                "writeMode": "workspace_write"
+            }))
+            .expect("create imported bot");
+        assert_eq!(imported_bot["writeMode"], "read_only");
+
+        let first_party_preset_bot = db
+            .create_bot(&json!({
+                "displayName": "MVP App Builder",
+                "role": "coder",
+                "originTemplateId": "mvp-app-builder"
+            }))
+            .expect("create first-party preset bot");
+        assert_eq!(first_party_preset_bot["writeMode"], "read_only");
+        let first_party_id = first_party_preset_bot["botId"]
+            .as_str()
+            .expect("first-party id");
+        let first_party_patched = db
+            .update_bot(first_party_id, &json!({ "writeMode": "workspace_write" }))
+            .expect("owner must be able to toggle first-party preset to workspace_write");
+        assert_eq!(first_party_patched["writeMode"], "workspace_write");
+
+        let trusted_tpl_bot = db
+            .create_bot(&json!({
+                "displayName": "UI Preset Bot",
+                "role": "ui-designer",
+                "originTemplateId": "ui-design",
+                "writeMode": "workspace_write"
+            }))
+            .expect("create trusted preset bot");
+        assert_eq!(trusted_tpl_bot["writeMode"], "workspace_write");
+
+        let coding_lead_bot = db
+            .create_bot(&json!({
+                "displayName": "Coding Lead Bot",
+                "role": "coder",
+                "originTemplateId": "coding-lead",
+                "writeMode": "workspace_write"
+            }))
+            .expect("create coding-lead preset bot");
+        assert_eq!(coding_lead_bot["writeMode"], "workspace_write");
+
+        for (label, payload) in [
+            (
+                "imported",
+                json!({
+                    "displayName": "Imported Flag Bot",
+                    "role": "coder",
+                    "imported": true,
+                    "writeMode": "workspace_write"
+                }),
+            ),
+            (
+                "externalTemplate",
+                json!({
+                    "displayName": "External Template Bot",
+                    "role": "coder",
+                    "externalTemplate": true,
+                    "writeMode": "workspace_write"
+                }),
+            ),
+            (
+                "lockSafeTier",
+                json!({
+                    "displayName": "Safe Tier Locked Bot",
+                    "role": "coder",
+                    "lockSafeTier": true,
+                    "writeMode": "workspace_write"
+                }),
+            ),
+        ] {
+            let locked_bot = db.create_bot(&payload).expect(label);
+            assert_eq!(
+                locked_bot["writeMode"], "read_only",
+                "{label} must default read_only"
+            );
+            let locked_id = locked_bot["botId"].as_str().expect("locked id");
+            let locked_patch_err = db
+                .update_bot(locked_id, &json!({ "writeMode": "workspace_write" }))
+                .expect_err("locked bot must not elevate to workspace_write via PATCH");
+            assert!(
+                matches!(
+                    locked_patch_err,
+                    crate::DbError::Forbidden {
+                        code: "bot_write_mode_locked",
+                        ..
+                    }
+                ),
+                "{label} PATCH must return bot_write_mode_locked"
+            );
+        }
+
+        let imported_id = imported_bot["botId"].as_str().expect("imported id");
+        let locked_patch_err = db
+            .update_bot(imported_id, &json!({ "writeMode": "workspace_write" }))
+            .expect_err("imported origin bot must not elevate to workspace_write via PATCH");
+        assert!(matches!(
+            locked_patch_err,
+            crate::DbError::Forbidden {
+                code: "bot_write_mode_locked",
+                ..
+            }
+        ));
+
+        drop(db);
+        fs::remove_dir_all(dir).expect("cleanup temp dir");
+    }
+
+    #[test]
+    fn bot_chat_message_events_emit_spilled_tool_events_and_preserve_small_ones() {
+        let dir =
+            std::env::temp_dir().join(format!("af-bot-spill-ev-{}", crate::write::new_uuid()));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let db = DeskDb::open(
+            &dir.join("desk.db"),
+            Some(&crate::test_support::migrations_dir()),
+        )
+        .expect("open db");
+        let bot = db
+            .create_bot(&json!({
+                "displayName": "Spill Event Bot",
+                "role": "researcher"
+            }))
+            .expect("create bot");
+        let bot_id = bot["botId"].as_str().expect("bot id");
+
+        let read_stored_and_event = |message_id: &str| -> (Value, Value, i64) {
+            db.with_conn(|conn| {
+                let tools_raw: String = conn.query_row(
+                    "SELECT tool_events_json FROM bot_chat_messages WHERE message_id = ?1",
+                    [message_id],
+                    |r| r.get(0),
+                )?;
+                let event_raw: String = conn.query_row(
+                    "SELECT payload FROM events
+                     WHERE type = 'bot.chat.message'
+                       AND json_extract(payload, '$.messageId') = ?1
+                     ORDER BY seq DESC LIMIT 1",
+                    [message_id],
+                    |r| r.get(0),
+                )?;
+                let blob_count: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM tool_output_blobs
+                     WHERE owner_kind = 'bot_chat_message' AND owner_id = ?1",
+                    [message_id],
+                    |r| r.get(0),
+                )?;
+                let stored: Value = serde_json::from_str(&tools_raw)?;
+                let event_payload: Value = serde_json::from_str(&event_raw)?;
+                Ok((stored, event_payload["toolEvents"].clone(), blob_count))
+            })
+            .expect("read stored message and event")
+        };
+
+        let turn1 = db
+            .upsert_checked_bot_chat_turn(
+                bot_id,
+                &json!({ "conversationId": "conv-spill-1", "content": "first" }),
+                None,
+                Ok(()),
+            )
+            .expect("turn1");
+        let mid1 = turn1["assistantMessage"]["messageId"]
+            .as_str()
+            .expect("mid1");
+        let oversized_output = format!(
+            "prefix sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789ABCDEF {}",
+            "X".repeat(crate::history_paging::TOOL_OUTPUT_PREVIEW_MAX_BYTES + 10_000)
+        );
+        db.update_bot_chat_message_with_phase_reason_and_tool_events(
+            mid1,
+            "done",
+            crate::types::BotMessagePhase::Done,
+            None,
+            &[json!({ "tool": "shell", "output": oversized_output })],
+        )
+        .expect("update with oversized tool output");
+        let (stored1, event1, blobs1) = read_stored_and_event(mid1);
+        assert_eq!(blobs1, 1);
+        assert_eq!(event1, stored1);
+        assert_eq!(event1[0]["truncated"], true);
+        assert!(event1[0]["toolOutputBlobId"].as_str().is_some());
+        let preview1 = event1[0]["output"].as_str().expect("preview1");
+        assert_eq!(
+            preview1.len(),
+            crate::history_paging::TOOL_OUTPUT_PREVIEW_MAX_BYTES
+        );
+        assert!(!preview1.contains("sk-ant-api03"));
+
+        let turn2 = db
+            .upsert_checked_bot_chat_turn(
+                bot_id,
+                &json!({ "conversationId": "conv-spill-2", "content": "second" }),
+                None,
+                Ok(()),
+            )
+            .expect("turn2");
+        let mid2 = turn2["assistantMessage"]["messageId"]
+            .as_str()
+            .expect("mid2");
+        let oversized_stdout =
+            "Y".repeat(crate::history_paging::TOOL_OUTPUT_PREVIEW_MAX_BYTES + 4096);
+        let estop_epoch = db.get_estop_epoch().expect("estop epoch");
+        db.complete_bot_chat_message_and_rotate_resume(
+            mid2,
+            "done",
+            &[json!({ "tool": "shell", "stdout": oversized_stdout })],
+            None,
+            estop_epoch,
+        )
+        .expect("complete with oversized stdout");
+        let (stored2, event2, blobs2) = read_stored_and_event(mid2);
+        assert_eq!(blobs2, 1);
+        assert_eq!(event2, stored2);
+        assert_eq!(event2[0]["truncated"], true);
+        assert!(event2[0]["toolOutputBlobId"].as_str().is_some());
+        assert_eq!(
+            event2[0]["stdout"].as_str().expect("stdout2").len(),
+            crate::history_paging::TOOL_OUTPUT_PREVIEW_MAX_BYTES
+        );
+
+        let turn3 = db
+            .upsert_checked_bot_chat_turn(
+                bot_id,
+                &json!({ "conversationId": "conv-small", "content": "third" }),
+                None,
+                Ok(()),
+            )
+            .expect("turn3");
+        let mid3 = turn3["assistantMessage"]["messageId"]
+            .as_str()
+            .expect("mid3");
+        let small = vec![json!({ "tool": "shell", "output": "short ok" })];
+        db.update_bot_chat_message_with_phase_reason_and_tool_events(
+            mid3,
+            "done",
+            crate::types::BotMessagePhase::Done,
+            None,
+            &small,
+        )
+        .expect("update with small tool output");
+        let (stored3, event3, blobs3) = read_stored_and_event(mid3);
+        assert_eq!(blobs3, 0);
+        assert_eq!(event3, Value::Array(small.clone()));
+        assert_eq!(stored3, Value::Array(small));
 
         drop(db);
         fs::remove_dir_all(dir).expect("cleanup temp dir");

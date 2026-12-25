@@ -22,8 +22,8 @@ use tokio::task::{JoinError, JoinHandle};
 
 use crate::event_hub::{Batch4State, sync_db_events_and_notify};
 use crate::factory::github_gh::GhCli;
+use crate::http_primitives::run_db;
 use crate::lsp_manager::{LspManager, WorktreeRetirementFence};
-use crate::routes_batch1::run_db;
 use crate::worktree_identity::{DirectoryId, PathBinding, WorktreeIdentity, WorktreeProbe};
 
 mod published_work;
@@ -112,7 +112,11 @@ impl WorktreeRemovalOutcome {
         Self::new("skipped_external", Some(reason), Some(message.into()))
     }
 
-    fn new(status: &'static str, reason: Option<&'static str>, message: Option<String>) -> Self {
+    pub fn new(
+        status: &'static str,
+        reason: Option<&'static str>,
+        message: Option<String>,
+    ) -> Self {
         Self {
             status,
             reason,
@@ -814,7 +818,7 @@ struct MovedWorktree {
 }
 
 impl MovedWorktree {
-    async fn finish(self) -> WorktreeRemovalOutcome {
+    pub async fn finish(self) -> WorktreeRemovalOutcome {
         let current = match WorktreeIdentity::capture(&self.path) {
             WorktreeProbe::Present(current)
                 if current.same_directory(&self.original)
@@ -2479,7 +2483,7 @@ pub(crate) async fn git_stdout(dir: &Path, args: &[&str]) -> io::Result<Option<V
     stdout_unless_running(run_git(cmd, GIT_COMMAND_LIMIT).await)
 }
 
-pub(crate) async fn resolve_git_path(dir: &Path, flag: &str) -> io::Result<Option<PathBuf>> {
+pub async fn resolve_git_path(dir: &Path, flag: &str) -> io::Result<Option<PathBuf>> {
     let Some(stdout) = git_stdout(dir, &["rev-parse", flag]).await? else {
         return Ok(None);
     };
@@ -2746,7 +2750,7 @@ mod tests {
     }
 
     impl Fixture {
-        fn new() -> Self {
+        pub fn new() -> Self {
             let root = std::env::temp_dir().join(format!("af-wt-retire-{}", uuid::Uuid::new_v4()));
             fs::create_dir_all(&root).expect("temp root");
             let root = fs::canonicalize(root).expect("canonical root");
@@ -3668,58 +3672,6 @@ mod tests {
         let session = db.get_session(&session_id).expect("session");
         assert_eq!(session.updated_at, past_cutoff);
         assert!(session.worktree_removed_at.is_none());
-    }
-
-    #[tokio::test]
-    async fn worktree_retirement_scheduler_waits_for_live_terminals() {
-        let fixture = Fixture::new();
-        let (_, db, _) = fixture.session_cleanup();
-        let data_dir = fixture.root.join("data");
-        fs::create_dir(&data_dir).expect("data dir");
-        db.patch_settings_json(
-            &data_dir,
-            &json!({ "worktrees": { "cleanup": true, "afterDays": 3 } }),
-        )
-        .expect("enable cleanup");
-        let (project, _) = db
-            .create_project(&json!({
-                "name": "terminals",
-                "path": fixture.repo.display().to_string()
-            }))
-            .expect("project");
-        let session_id = db
-            .with_conn(|conn| {
-                conn.execute(
-                    "UPDATE sessions SET project_id = ?1, updated_at = '2020-01-01T00:00:00Z'",
-                    [&project.id],
-                )?;
-                Ok(conn.query_row("SELECT id FROM sessions", [], |row| row.get::<_, String>(0))?)
-            })
-            .expect("stale session");
-        let realtime = Arc::new(Batch4State::default());
-        let (entry, state) = terminal(Some(session_id));
-        assert!(
-            realtime
-                .pty_sessions
-                .insert_entry("pty-test".to_string(), entry)
-                .is_ok()
-        );
-        let tick = || {
-            crate::schedule::run_worktree_cleanup_tick(
-                &db,
-                &data_dir,
-                af_desk_db::write::now_millis(),
-                None,
-                Some(Arc::clone(&realtime)),
-            )
-        };
-
-        assert_eq!(tick().await, 0);
-        assert!(fixture.worktree.join("README.md").exists());
-
-        state.lock().expect("terminal state").exited = true;
-        assert_eq!(tick().await, 1);
-        assert!(!fixture.worktree.exists());
     }
 
     #[tokio::test]

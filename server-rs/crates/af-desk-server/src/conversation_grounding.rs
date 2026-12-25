@@ -8,8 +8,11 @@ use crate::mcp_schema_compat::is_class_b_disabled;
 
 pub const UNSHIP_TRIGGER: &str = "Remove conversation_grounding.rs and its export in lib.rs, the conversation_ref branch of FileLineGrounder::check and the conversation scope arguments of the session, bot and room grounding call sites in decision_grounding.rs, session_genui.rs, session_runner.rs, bot_genui_skills.rs and room_runner.rs, the conversation_ref normalization branch, the messageId and quote allowed keys, the quote helpers and the MCP schema entries in decision_evidence.rs, and the conv: branches in triangulation.rs, when quote_not_found plus conversation_ref evidence stay under 1% of decision card evidence over three months of measurements. After removal conversation_ref must behave as with Class B off: every conversation_ref evidence item is dropped as invalid_evidence, never kept unverified.";
 
+#[cfg(not(any(test, feature = "test-support")))]
 const CODE_QUOTE_NOT_FOUND: &str = "quote_not_found";
-pub(crate) const CODE_INVALID_EVIDENCE: &str = "invalid_evidence";
+#[cfg(any(test, feature = "test-support"))]
+pub const CODE_QUOTE_NOT_FOUND: &str = "quote_not_found";
+pub const CODE_INVALID_EVIDENCE: &str = "invalid_evidence";
 const MAX_CONVERSATION_REF_CHECKS_PER_CALL: usize = 64;
 
 #[derive(Clone)]
@@ -164,53 +167,20 @@ impl ConversationRefVerifier {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::agy_routing::redact_clean_text;
-    use crate::decision_evidence::normalize_genui_block_agent_input;
-    use crate::decision_grounding::FileLineGrounder;
-    use crate::mcp_schema_compat::is_class_b_disabled_values;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_helpers {
+    use std::path::Path;
+    use std::sync::Arc;
+
+    use af_desk_db::DeskDb;
     use af_desk_db::rusqlite::params;
     use serde_json::{Value, json};
-    use std::path::Path;
 
-    struct TempDbDir(std::path::PathBuf);
-
-    impl TempDbDir {
-        fn new() -> Self {
-            let dir = std::env::temp_dir().join(format!("af-tref-{}", uuid::Uuid::new_v4()));
-            std::fs::create_dir_all(&dir).expect("create temp db dir");
-            Self(dir)
-        }
+    pub fn open_db_with_migrations(migrations_dir: &Path) -> Arc<DeskDb> {
+        Arc::new(DeskDb::open_in_memory(Some(migrations_dir)).expect("open db"))
     }
 
-    impl Drop for TempDbDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    fn with_temp_db<R>(f: impl FnOnce(Arc<DeskDb>) -> R) -> R {
-        let dir = TempDbDir::new();
-        let db = Arc::new(
-            DeskDb::open(
-                &dir.0.join("desk.db"),
-                Some(&af_desk_db::test_support::migrations_dir()),
-            )
-            .expect("open db"),
-        );
-        f(db)
-    }
-
-    fn open_db() -> Arc<DeskDb> {
-        Arc::new(
-            DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
-                .expect("open db"),
-        )
-    }
-
-    fn insert_session_item(
+    pub fn insert_session_item(
         db: &DeskDb,
         id: &str,
         position: i64,
@@ -235,7 +205,7 @@ mod tests {
         .expect("insert item");
     }
 
-    fn seed_bot_conversations(db: &DeskDb) {
+    pub fn seed_bot_conversations(db: &DeskDb) {
         db.create_bot(&json!({
             "botId": "b1", "slug": "b1", "displayName": "Q", "kind": "specialist",
             "role": "ops", "autonomyLevel": 2
@@ -254,7 +224,7 @@ mod tests {
         .expect("conversations");
     }
 
-    fn insert_bot_message(db: &DeskDb, seq: i64, row: &Value, text: &str) {
+    pub fn insert_bot_message(db: &DeskDb, seq: i64, row: &Value, text: &str) {
         db.with_conn(|conn| {
             conn.execute(
                 "INSERT INTO bot_chat_messages
@@ -274,189 +244,19 @@ mod tests {
         })
         .expect("bot message");
     }
+}
 
-    fn insert_room_message(db: &DeskDb, seq: i64, row: &Value, text: &str) {
-        db.with_conn(|conn| {
-            conn.execute(
-                "INSERT INTO p4_room_messages
-                    (msg_id, room_id, chain_id, origin_class, author_ref, taint, body_ref, body_text, body_sha256, envelope_xml, created_at, seq_order)
-                 VALUES (?1, 'r1', NULL, ?2, 'a', ?3, 'ref', ?4, 'sha', NULL, 1, ?5)",
-                params![
-                    row["id"].as_str().expect("id"),
-                    row["role"].as_str().expect("role"),
-                    row["taint"].as_i64().unwrap_or(0),
-                    text,
-                    seq
-                ],
-            )?;
-            Ok(())
-        })
-        .expect("room message");
-    }
+#[cfg(test)]
+mod tests {
+    use super::test_helpers::{
+        insert_bot_message, insert_session_item, open_db_with_migrations, seed_bot_conversations,
+    };
+    use super::*;
+    use crate::mcp_schema_compat::is_class_b_disabled_values;
+    use serde_json::json;
 
-    fn expand_corpus(rows: &[Value]) -> Vec<(Value, String)> {
-        let mut out = Vec::new();
-        for row in rows {
-            if let Some(count) = row["repeat"].as_u64() {
-                let prefix = row["idPrefix"].as_str().expect("idPrefix");
-                for i in 1..=count {
-                    let mut expanded = row.clone();
-                    expanded["id"] = json!(format!("{prefix}{i}"));
-                    let text = row["text"]
-                        .as_str()
-                        .expect("text")
-                        .replace("{i}", &i.to_string());
-                    out.push((expanded, text));
-                }
-            } else if let Some(rep) = row.get("textRepeat") {
-                let text = format!(
-                    "{}{}",
-                    rep["prefix"].as_str().unwrap_or_default(),
-                    rep["unit"]
-                        .as_str()
-                        .expect("unit")
-                        .repeat(rep["count"].as_u64().expect("count") as usize)
-                );
-                out.push((row.clone(), text));
-            } else {
-                out.push((row.clone(), row["text"].as_str().expect("text").to_string()));
-            }
-        }
-        out
-    }
-
-    fn run_fixture_case(case: &Value) {
-        let id = case["id"].as_str().expect("id");
-        with_temp_db(|db| {
-            let scope = &case["scope"];
-            let rows = expand_corpus(case["corpus"].as_array().expect("corpus"));
-            let kind = scope["kind"].as_str().expect("kind");
-            if kind == "bot" {
-                seed_bot_conversations(&db);
-            }
-            if kind == "room" {
-                af_desk_db::test_support::seed_room_bots(&db, &["bot-a"]);
-                db.create_or_upsert_p4_room(&json!({
-                    "roomId": "r1", "name": "r1", "mode": "coordinator",
-                    "memberBotIds": ["bot-a"], "starterPrompt": "go"
-                }))
-                .expect("room");
-            }
-            for (n, (row, text)) in rows.iter().enumerate() {
-                let seq = n as i64 + 1;
-                match kind {
-                    "session" => {
-                        let marked = row["ownerMarker"].as_bool().unwrap_or(true);
-                        let item_kind = if row["role"] == "assistant" {
-                            "assistant_message"
-                        } else {
-                            "user_message"
-                        };
-                        insert_session_item(
-                            &db,
-                            row["id"].as_str().expect("id"),
-                            seq,
-                            item_kind,
-                            text,
-                            marked,
-                        );
-                    }
-                    "bot" => insert_bot_message(&db, seq, row, text),
-                    _ => insert_room_message(&db, seq, row, text),
-                }
-            }
-            if scope["purging"] == true {
-                match kind {
-                    "room" => db.enqueue_history_purge("room", "r1").expect("purge"),
-                    _ => db
-                        .enqueue_bot_conversation_purge("b1", "c1")
-                        .expect("purge"),
-                }
-            }
-            let conversation = match kind {
-                "session" => scope["sessionId"]
-                    .as_str()
-                    .map(|sid| ConversationScope::session(Arc::clone(&db), sid)),
-                "bot" => Some(ConversationScope::bot(
-                    Arc::clone(&db),
-                    "b1",
-                    scope["conversationId"].as_str(),
-                )),
-                _ => Some(ConversationScope::room(Arc::clone(&db), "r1")),
-            };
-            let class_b_off = if case["classBOff"] == true {
-                is_class_b_disabled_values(Some("1"), None)
-            } else {
-                is_class_b_disabled_values(None, None)
-            };
-            let mut grounder = FileLineGrounder::new(None).with_conversation(
-                ConversationRefVerifier::with_class_b(conversation, class_b_off),
-            );
-            let mut block = case["card"].clone();
-            let normalization = normalize_genui_block_agent_input(&mut block, &redact_clean_text);
-            let grounding = grounder.ground_genui_block(&mut block);
-
-            let expected = &case["expected"];
-            if let Some(evidence) = expected.get("evidence") {
-                assert_eq!(
-                    &block["options"][0]["impact"][0]["evidence"], evidence,
-                    "{id}: surviving evidence"
-                );
-            } else {
-                assert!(
-                    block["options"][0].get("impact").is_none(),
-                    "{id}: claim must leave impact: {block}"
-                );
-            }
-            match expected.get("unverified") {
-                Some(unverified) => {
-                    assert_eq!(&block["unverified"], unverified, "{id}: unverified")
-                }
-                None => assert!(
-                    block.get("unverified").is_none(),
-                    "{id}: no unverified: {block}"
-                ),
-            }
-            if expected.get("recommendation") == Some(&Value::Null) {
-                assert!(
-                    block.get("recommendation").is_none(),
-                    "{id}: recommendation removed"
-                );
-            }
-            let metrics = crate::decision_metrics::CardMetrics::from_block(
-                &block,
-                &normalization,
-                &grounding,
-            )
-            .expect("decision block metrics");
-            assert_eq!(
-                json!({
-                    "claimsTotal": metrics.claims_total,
-                    "claimsGrounded": metrics.claims_grounded,
-                    "unverifiedCount": metrics.unverified_count,
-                    "codes": metrics.codes,
-                    "evidenceDropped": metrics.evidence_dropped,
-                    "kinds": metrics.kinds,
-                    "recommendationState": metrics.recommendation_state,
-                }),
-                expected["metrics"],
-                "{id}: metrics"
-            );
-        });
-    }
-
-    #[test]
-    fn t_ref_corpus_server_side_matches_shared_fixture_for_every_scope() {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(
-            "../../../design/fixtures/decision-cards/conversation-ref/01-quote-verification.json",
-        );
-        let fixture: Value =
-            serde_json::from_str(&std::fs::read_to_string(path).expect("read")).expect("parse");
-        let cases = fixture["cases"].as_array().expect("cases");
-        assert_eq!(cases.len(), 51);
-        for case in cases {
-            run_fixture_case(case);
-        }
+    fn open_db() -> Arc<DeskDb> {
+        open_db_with_migrations(&af_desk_db::test_support::migrations_dir())
     }
 
     #[test]
@@ -579,35 +379,5 @@ mod tests {
             }
         );
         assert!(!UNSHIP_TRIGGER.is_empty());
-    }
-
-    #[test]
-    fn empty_or_missing_quote_is_rejected_even_with_a_matching_corpus() {
-        let db = open_db();
-        insert_session_item(&db, "u1", 1, "user_message", "owner sentence here", true);
-        let mut verifier = ConversationRefVerifier::with_class_b(
-            Some(ConversationScope::session(Arc::clone(&db), "s1")),
-            false,
-        );
-        assert_eq!(
-            verifier.verify(None, ""),
-            RefVerdict::Rejected(CODE_QUOTE_NOT_FOUND)
-        );
-        let mut grounder =
-            FileLineGrounder::new(None).with_conversation(ConversationRefVerifier::with_class_b(
-                Some(ConversationScope::session(db, "s1")),
-                false,
-            ));
-        let mut block = json!({
-            "kind": "choice_list",
-            "options": [{
-                "id": "a",
-                "title": "A",
-                "pros": [{ "text": "claim", "evidence": [{ "kind": "conversation_ref" }] }]
-            }]
-        });
-        grounder.ground_genui_block(&mut block);
-        assert!(block["options"][0].get("pros").is_none(), "{block}");
-        assert_eq!(block["unverified"][0]["code"], "quote_not_found");
     }
 }

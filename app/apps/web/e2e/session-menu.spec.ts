@@ -38,8 +38,9 @@ const archivedCount = async (page: Page, project: string) => {
     .length;
 };
 
-test("archive a session from the sidebar, find it under archived, unarchive it", async ({
+test("archive a session from the sidebar, find it under archived, unarchive it, delete it for good", async ({
   page,
+  browser,
 }) => {
   await page.goto(env("CODEDEN_E2E_LAUNCH_URL"));
   await api(page, "POST", "/setup/complete");
@@ -114,4 +115,41 @@ test("archive a session from the sidebar, find it under archived, unarchive it",
   });
 
   await api(page, "POST", `/sessions/${started.sessionId}/stop`, {});
+
+  await test.step("delete permanently removes it here and on another open page", async () => {
+    await page.setViewportSize({ width: 1440, height: 900 });
+    const otherContext = await browser.newContext();
+    try {
+      const otherPage = await otherContext.newPage();
+      await otherPage.goto(env("CODEDEN_E2E_LAUNCH_URL"));
+      await otherPage.goto(`${env("CODEDEN_E2E_URL")}/sessions/${started.sessionId}`);
+      await expect(otherPage.getByRole("heading", { name: title }).first()).toBeVisible();
+
+      await row.click({ button: "right" });
+      await page.getByRole("menuitem", { name: /^(?:영구 삭제|Delete permanently)/ }).click();
+      const dialog = page.getByTestId(`permanent-delete-dialog-${started.sessionId}`);
+      await expect(dialog).toContainText(title);
+      await dialog.getByTestId("confirm-permanent-delete-btn").click();
+      await expect(page.getByText(/대화를 삭제했어요|Conversation deleted/)).toBeVisible();
+      await expect(row).toHaveCount(0);
+
+      await expect(
+        otherPage.getByText(
+          /다른 기기에서 이 대화가 삭제됐어요|This conversation was deleted on another device/,
+        ),
+      ).toBeVisible();
+      await expect(otherPage).not.toHaveURL(new RegExp(started.sessionId));
+
+      const gone = await page.request.get(
+        `${env("CODEDEN_E2E_URL")}/api/sessions/${started.sessionId}`,
+        { headers: { authorization: `Bearer ${env("CODEDEN_E2E_TOKEN")}` } },
+      );
+      expect(gone.status()).toBe(404);
+      await page.reload();
+      await expect(group).toBeVisible();
+      await expect(row).toHaveCount(0);
+    } finally {
+      await otherContext.close();
+    }
+  });
 });

@@ -29,7 +29,9 @@ import {
   SOURCE_LABEL,
   STAGE_LABEL,
   stepLabel,
+  stopReasonText,
   TYPE_LABEL,
+  workTypeName,
 } from "@/components/factory/meta";
 import { SpecApprovalCard } from "@/components/factory/spec-approval";
 import { SpotCheckSection } from "@/components/factory/spot-check-section";
@@ -176,7 +178,7 @@ export function FactoryItemPage({ projectId, itemId }: { projectId: string; item
           <div className="min-w-0 space-y-5">
             {(item.reason || item.note) && item.trust !== "untrusted" && (
               <div className="rounded-[var(--r-lg)] border border-[color-mix(in_oklch,var(--needs)_36%,transparent)] bg-[color-mix(in_oklch,var(--needs)_8%,var(--s1))] px-3.5 py-2.5 text-2xs text-fg2">
-                {item.reason ?? item.note}
+                {stopReasonText(item.stage, item.reason) ?? item.note}
               </div>
             )}
             {item.trust !== "trusted" && (
@@ -272,7 +274,9 @@ export function FactoryItemPage({ projectId, itemId }: { projectId: string; item
                 {item.area && ` · ${item.area.replace("_", " ")}`}
               </Fact>
               <Fact label="Pipeline">
-                {item.type ? TYPE_LABEL[item.type] : "Not classified yet"}
+                {item.type || item.workType
+                  ? workTypeName(item.workType ?? item.type)
+                  : "Not classified yet"}
                 {item.classification && (
                   <span className="text-fg3"> · by {item.classification.by}</span>
                 )}

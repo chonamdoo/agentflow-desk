@@ -4,32 +4,32 @@
     {
       "id": "xs",
       "symbols": { "css": "--r-xs", "rust": "XS", "kotlin": "xs", "swift": "xs" },
-      "values": { "web": 5, "gpui": 5, "android": 6, "ios": 8 }
+      "values": { "web": 4, "gpui": 4, "android": 4, "ios": 4 }
     },
     {
       "id": "sm",
       "symbols": { "css": "--r-sm", "rust": "SM", "kotlin": "sm", "swift": "sm" },
-      "values": { "web": 7, "gpui": 7, "android": 8, "ios": 10 }
+      "values": { "web": 6, "gpui": 6, "android": 6, "ios": 6 }
     },
     {
       "id": "md",
       "symbols": { "css": "--r-md", "rust": "MD", "kotlin": "md", "swift": "md" },
-      "values": { "web": 9, "gpui": 9, "android": 12, "ios": 15 }
+      "values": { "web": 10, "gpui": 10, "android": 10, "ios": 10 }
     },
     {
       "id": "lg",
       "symbols": { "css": "--r-lg", "rust": "LG", "kotlin": "lg", "swift": "lg" },
-      "values": { "web": 12, "gpui": 12, "android": 15, "ios": 18 }
+      "values": { "web": 16, "gpui": 16, "android": 16, "ios": 16 }
     },
     {
       "id": "xl",
       "symbols": { "css": "--r-xl", "rust": "XL", "kotlin": "xl", "swift": "xl" },
-      "values": { "web": 16, "gpui": 16, "android": 20, "ios": 20 }
+      "values": { "web": 20, "gpui": 20, "android": 20, "ios": 20 }
     },
     {
       "id": "xxl",
       "symbols": { "css": "--r-2xl", "rust": "XXL", "kotlin": "xxl", "swift": "xl2" },
-      "values": { "web": 22, "gpui": 22, "android": 24, "ios": 28 }
+      "values": { "web": 24, "gpui": 24, "android": 24, "ios": 24 }
     },
     {
       "id": "pill",
@@ -49,10 +49,10 @@
         "swift": "hero"
       },
       "values": {
-        "web": { "size": 40.0, "line_height": 44.0 },
-        "gpui": { "size": 40.0, "line_height": 44.0 },
-        "android": { "size": 36.0, "line_height": 42.0 },
-        "ios": { "size": 34.0 }
+        "web": { "size": 24.0, "line_height": 32.0 },
+        "gpui": { "size": 24.0, "line_height": 32.0 },
+        "android": { "size": 24.0, "line_height": 32.0 },
+        "ios": { "size": 24.0 }
       }
     },
     {
@@ -66,10 +66,10 @@
         "swift": "display"
       },
       "values": {
-        "web": { "size": 27.0, "line_height": 34.0 },
-        "gpui": { "size": 27.0, "line_height": 34.0 },
-        "android": { "size": 25.0, "line_height": 31.0 },
-        "ios": { "size": 28.0 }
+        "web": { "size": 24.0, "line_height": 32.0 },
+        "gpui": { "size": 24.0, "line_height": 32.0 },
+        "android": { "size": 24.0, "line_height": 32.0 },
+        "ios": { "size": 24.0 }
       }
     },
     {
@@ -83,10 +83,10 @@
         "swift": "h2"
       },
       "values": {
-        "web": { "size": 19.0, "line_height": 26.0 },
-        "gpui": { "size": 19.0, "line_height": 26.0 },
-        "android": { "size": 19.0, "line_height": 26.0 },
-        "ios": { "size": 20.0 }
+        "web": { "size": 18.0, "line_height": 26.0 },
+        "gpui": { "size": 18.0, "line_height": 26.0 },
+        "android": { "size": 18.0, "line_height": 26.0 },
+        "ios": { "size": 18.0 }
       }
     },
     {
@@ -101,9 +101,9 @@
         "swift": "message"
       },
       "values": {
-        "web": { "size": 16.0, "line_height": 26.4 },
-        "gpui": { "size": 16.0, "line_height": 26.4 },
-        "android": { "size": 16.0, "line_height": 26.4 },
+        "web": { "size": 16.0, "line_height": 26.0 },
+        "gpui": { "size": 16.0, "line_height": 26.0 },
+        "android": { "size": 16.0, "line_height": 26.0 },
         "ios": { "size": 16.0 }
       }
     },
@@ -118,9 +118,9 @@
         "swift": "title"
       },
       "values": {
-        "web": { "size": 15.5, "line_height": 22.0 },
-        "gpui": { "size": 15.5, "line_height": 22.0 },
-        "android": { "size": 15.0, "line_height": 21.0 },
+        "web": { "size": 16.0, "line_height": 24.0 },
+        "gpui": { "size": 16.0, "line_height": 24.0 },
+        "android": { "size": 16.0, "line_height": 24.0 },
         "ios": { "size": 16.0 }
       }
     },
@@ -137,7 +137,7 @@
       "values": {
         "web": { "size": 14.0, "line_height": 22.0 },
         "gpui": { "size": 14.0, "line_height": 22.0 },
-        "android": { "size": 16.0, "line_height": 25.0 },
+        "android": { "size": 16.0, "line_height": 26.0 },
         "ios": { "size": 16.0 }
       }
     },
@@ -152,9 +152,9 @@
         "swift": "ui"
       },
       "values": {
-        "web": { "size": 12.5, "line_height": 18.0 },
-        "gpui": { "size": 12.5, "line_height": 18.0 },
-        "android": { "size": 14.0, "line_height": 20.0 },
+        "web": { "size": 13.0, "line_height": 20.0 },
+        "gpui": { "size": 13.0, "line_height": 20.0 },
+        "android": { "size": 15.0, "line_height": 22.0 },
         "ios": { "size": 15.0 }
       }
     },
@@ -169,9 +169,9 @@
         "swift": "xxs"
       },
       "values": {
-        "web": { "size": 11.0, "line_height": 15.0 },
-        "gpui": { "size": 11.0, "line_height": 15.0 },
-        "android": { "size": 12.0, "line_height": 17.0 },
+        "web": { "size": 12.0, "line_height": 18.0 },
+        "gpui": { "size": 12.0, "line_height": 18.0 },
+        "android": { "size": 13.0, "line_height": 20.0 },
         "ios": { "size": 13.0 }
       }
     },
@@ -186,9 +186,9 @@
         "swift": "xxxs"
       },
       "values": {
-        "web": { "size": 10.0, "line_height": 13.0 },
-        "gpui": { "size": 10.0, "line_height": 13.0 },
-        "android": { "size": 11.0, "line_height": 15.0 },
+        "web": { "size": 12.0, "line_height": 18.0 },
+        "gpui": { "size": 12.0, "line_height": 18.0 },
+        "android": { "size": 12.0, "line_height": 18.0 },
         "ios": { "size": 12.0 }
       }
     }
@@ -295,7 +295,7 @@
     {
       "id": "control_md",
       "symbols": { "css": "--sz-control-md", "rust": "CONTROL_MD", "kotlin": "controlMd", "swift": "controlMd" },
-      "values": { "web": 34, "gpui": 34, "android": 48, "ios": 48 }
+      "values": { "web": 36, "gpui": 36, "android": 48, "ios": 44 }
     },
     {
       "id": "control_lg",
@@ -315,7 +315,7 @@
     {
       "id": "composer_max_width",
       "symbols": { "css": "--sz-composer-max-width", "rust": "COMPOSER_MAX_WIDTH", "kotlin": "composerMaxWidth", "swift": "composerMaxWidth" },
-      "values": { "web": 780, "gpui": 780, "android": 780, "ios": 780 }
+      "values": { "web": 680, "gpui": 680, "android": 680, "ios": 680 }
     },
     {
       "id": "composer_min_height",
@@ -326,12 +326,12 @@
       "id": "r_button",
       "targets": "web_gpui",
       "symbols": { "css": "--r-button", "rust": "BUTTON_RADIUS", "kotlin": "buttonRadius", "swift": "buttonRadius" },
-      "values": { "web": 12, "gpui": 12, "android": 12, "ios": 12 }
+      "values": { "web": 10, "gpui": 10, "android": 10, "ios": 10 }
     },
     {
       "id": "composer_radius",
       "symbols": { "css": "--sz-composer-radius", "rust": "COMPOSER_RADIUS", "kotlin": "composerRadius", "swift": "composerRadius" },
-      "values": { "web": 16, "gpui": 16, "android": 16, "ios": 16 }
+      "values": { "web": 20, "gpui": 20, "android": 20, "ios": 20 }
     },
     {
       "id": "composer_button",
@@ -341,7 +341,7 @@
     {
       "id": "composer_compact_button",
       "symbols": { "css": "--sz-composer-compact-button", "rust": "COMPOSER_COMPACT_BUTTON", "kotlin": "composerCompactButton", "swift": "composerCompactButton" },
-      "values": { "web": 40, "gpui": 40, "android": 44, "ios": 44 }
+      "values": { "web": 36, "gpui": 36, "android": 44, "ios": 44 }
     },
     {
       "id": "composer_panel",

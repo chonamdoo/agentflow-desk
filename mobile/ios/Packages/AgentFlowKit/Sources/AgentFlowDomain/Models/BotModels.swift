@@ -449,20 +449,6 @@ public struct BotSummary: Identifiable, Codable, Sendable, Equatable, Hashable {
     }
 }
 
-public struct BotRunStep: Identifiable, Codable, Sendable, Equatable, Hashable {
-    public let id: String
-    public let seq: Int
-    public let kind: String
-    public let state: String
-
-    public init(id: String, seq: Int, kind: String, state: String) {
-        self.id = id
-        self.seq = seq
-        self.kind = kind
-        self.state = state
-    }
-}
-
 public struct DeliverableReceipt: Identifiable, Codable, Sendable, Equatable, Hashable {
     public let id: String
     public let runId: String
@@ -538,20 +524,6 @@ public struct AuthorityFact: Identifiable, Sendable, Equatable, Hashable {
         self.id = id ?? label
         self.label = label
         self.value = value
-    }
-}
-
-public struct BotProseOutput: Identifiable, Sendable, Equatable, Hashable {
-    public let id: String
-    public let agentName: String
-    public let text: String
-    public let timestamp: Date
-
-    public init(id: String, agentName: String, text: String, timestamp: Date) {
-        self.id = id
-        self.agentName = agentName
-        self.text = text
-        self.timestamp = timestamp
     }
 }
 

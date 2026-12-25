@@ -73,6 +73,316 @@ async fn schema_template_and_smoke_journey_execute_end_to_end() {
 }
 
 #[tokio::test]
+async fn expect_fail_cli_distinguishes_assertion_failure_pass_and_harness_errors() {
+    let p = ensure_paths();
+    let dir = std::env::temp_dir().join(format!("af-expect-fail-cli-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("mkdir");
+
+    let run_ef = |file: PathBuf, srv: PathBuf| {
+        let runner_bin = p.runner_bin.clone();
+        let migrations_dir = p.migrations_dir.clone();
+        tokio::task::spawn_blocking(move || {
+            Command::new(&runner_bin)
+                .args(["run", "--tier", "fake", "--expect-fail", "--only"])
+                .arg(&file)
+                .arg("--server-bin")
+                .arg(&srv)
+                .arg("--migrations-dir")
+                .arg(&migrations_dir)
+                .output()
+                .expect("spawn runner")
+        })
+    };
+
+    let red_path = dir.join("still-red.journey.json");
+    fs::write(
+        &red_path,
+        json!({
+            "schemaVersion": 1,
+            "id": "EF-red",
+            "title": "expected assertion failure",
+            "category": "regression",
+            "ciBucket": "nightly",
+            "tiers": ["T0_fake"],
+            "maxLiveTurns": 0,
+            "fixtures": { "fakeProviders": { "claude": { "mode": "ok" } } },
+            "steps": [{
+                "id": "s1-red",
+                "tier": "T0",
+                "actor": "clientA",
+                "intent": "expect 403 on health to fail assertion",
+                "api": { "method": "GET", "path": "/api/health", "expectStatus": 403 }
+            }]
+        })
+        .to_string(),
+    )
+    .expect("write red");
+
+    let pass_path = dir.join("now-green.journey.json");
+    fs::write(
+        &pass_path,
+        json!({
+            "schemaVersion": 1,
+            "id": "EF-pass",
+            "title": "unexpected pass",
+            "category": "regression",
+            "ciBucket": "nightly",
+            "tiers": ["T0_fake"],
+            "maxLiveTurns": 0,
+            "fixtures": { "fakeProviders": { "claude": { "mode": "ok" } } },
+            "steps": [{
+                "id": "s1-pass",
+                "tier": "T0",
+                "actor": "clientA",
+                "intent": "health returns 200",
+                "api": { "method": "GET", "path": "/api/health", "expectStatus": 200 }
+            }]
+        })
+        .to_string(),
+    )
+    .expect("write pass");
+
+    let prereq_fail_path = dir.join("prereq-404.journey.json");
+    fs::write(
+        &prereq_fail_path,
+        json!({
+            "schemaVersion": 1,
+            "id": "EF-prereq-404",
+            "title": "prerequisite step failure must exit 2 not 0",
+            "category": "regression",
+            "ciBucket": "nightly",
+            "tiers": ["T0_fake"],
+            "maxLiveTurns": 0,
+            "fixtures": { "fakeProviders": { "claude": { "mode": "ok" } } },
+            "steps": [
+                {
+                    "id": "s1-setup-404",
+                    "tier": "T0",
+                    "actor": "clientA",
+                    "intent": "broken setup path returns 404",
+                    "api": { "method": "GET", "path": "/api/nonexistent-setup-endpoint", "expectStatus": 200 }
+                },
+                {
+                    "id": "s2-final-promise",
+                    "tier": "T0",
+                    "actor": "clientA",
+                    "intent": "final promise step never reached",
+                    "api": { "method": "GET", "path": "/api/health", "expectStatus": 403 }
+                }
+            ]
+        })
+        .to_string(),
+    )
+    .expect("write prereq fail");
+
+    let last_step_404_path = dir.join("last-step-404.journey.json");
+    fs::write(
+        &last_step_404_path,
+        json!({
+            "schemaVersion": 1,
+            "id": "EF-last-step-404",
+            "title": "last step 404 precondition failure must exit 2 not 0",
+            "category": "regression",
+            "ciBucket": "nightly",
+            "tiers": ["T0_fake"],
+            "maxLiveTurns": 0,
+            "fixtures": { "fakeProviders": { "claude": { "mode": "ok" } } },
+            "steps": [{
+                "id": "s1-final-404",
+                "tier": "T0",
+                "actor": "clientA",
+                "intent": "broken final route returns 404",
+                "api": { "method": "GET", "path": "/api/nonexistent-final-endpoint", "expectStatus": 403 }
+            }]
+        })
+        .to_string(),
+    )
+    .expect("write last step 404");
+
+    let unresolved_var_path = dir.join("unresolved-var.journey.json");
+    fs::write(
+        &unresolved_var_path,
+        json!({
+            "schemaVersion": 1,
+            "id": "EF-unresolved-var",
+            "title": "unresolved variable must exit 2 not 0",
+            "category": "regression",
+            "ciBucket": "nightly",
+            "tiers": ["T0_fake"],
+            "maxLiveTurns": 0,
+            "fixtures": { "fakeProviders": { "claude": { "mode": "ok" } } },
+            "steps": [{
+                "id": "s1-unresolved",
+                "tier": "T0",
+                "actor": "clientA",
+                "intent": "call path with missing var",
+                "api": { "method": "GET", "path": "/api/automations/$VAR_MISSING_ID/run", "expectStatus": 403 }
+            }]
+        })
+        .to_string(),
+    )
+    .expect("write unresolved var");
+
+    let bad_schema_dir =
+        std::env::temp_dir().join(format!("af-expect-fail-bad-schema-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&bad_schema_dir);
+    fs::create_dir_all(&bad_schema_dir).expect("mkdir bad schema");
+    let bad_schema_path = bad_schema_dir.join("bad-schema.journey.json");
+    fs::write(&bad_schema_path, r#"{"schemaVersion": 99}"#).expect("write bad schema");
+
+    let missing_srv = dir.join("nonexistent-af-desk-server");
+
+    let bad_db_path = dir.join("bad-db.journey.json");
+    fs::write(
+        &bad_db_path,
+        json!({
+            "schemaVersion": 1,
+            "id": "EF-bad-db",
+            "title": "harness db error must not count as expected red",
+            "category": "regression",
+            "ciBucket": "nightly",
+            "tiers": ["T0_fake"],
+            "maxLiveTurns": 0,
+            "fixtures": { "fakeProviders": { "claude": { "mode": "ok" } } },
+            "steps": [{
+                "id": "s1-bad-db",
+                "tier": "T0",
+                "actor": "clientA",
+                "intent": "query nonexistent table",
+                "api": { "method": "GET", "path": "/api/health", "expectStatus": 200 },
+                "dbAssert": [{ "table": "no_such_table_xyz", "minRows": 1 }]
+            }]
+        })
+        .to_string(),
+    )
+    .expect("write bad db");
+
+    let no_match_fut = {
+        let runner_bin = p.runner_bin.clone();
+        let dir = dir.clone();
+        let server_bin = p.server_bin.clone();
+        let migrations_dir = p.migrations_dir.clone();
+        tokio::task::spawn_blocking(move || {
+            Command::new(&runner_bin)
+                .args([
+                    "run",
+                    "--tier",
+                    "fake",
+                    "--expect-fail",
+                    "--only",
+                    "NO_SUCH_JOURNEY_ID",
+                ])
+                .arg("--dir")
+                .arg(&dir)
+                .arg("--server-bin")
+                .arg(&server_bin)
+                .arg("--migrations-dir")
+                .arg(&migrations_dir)
+                .output()
+                .expect("spawn no match")
+        })
+    };
+
+    let (schema_out, srv_out, no_match_out) = tokio::join!(
+        run_ef(bad_schema_path.clone(), p.server_bin.clone()),
+        run_ef(red_path.clone(), missing_srv),
+        no_match_fut,
+    );
+    let (red_out, pass_out, prereq_out) = tokio::join!(
+        run_ef(red_path.clone(), p.server_bin.clone()),
+        run_ef(pass_path.clone(), p.server_bin.clone()),
+        run_ef(prereq_fail_path.clone(), p.server_bin.clone()),
+    );
+    let (last_404_out, unres_out, db_out) = tokio::join!(
+        run_ef(last_step_404_path.clone(), p.server_bin.clone()),
+        run_ef(unresolved_var_path.clone(), p.server_bin.clone()),
+        run_ef(bad_db_path.clone(), p.server_bin.clone()),
+    );
+
+    let red_out = red_out.expect("join red");
+    let red_stdout = String::from_utf8_lossy(&red_out.stdout);
+    assert_eq!(
+        red_out.status.code(),
+        Some(0),
+        "stdout={red_stdout} stderr={}",
+        String::from_utf8_lossy(&red_out.stderr)
+    );
+    assert!(red_stdout.contains("still red (expected)"), "{red_stdout}");
+    assert!(red_stdout.contains("status 200 != 403"), "{red_stdout}");
+
+    let pass_out = pass_out.expect("join pass");
+    let pass_stderr = String::from_utf8_lossy(&pass_out.stderr);
+    assert_eq!(pass_out.status.code(), Some(1), "stderr={pass_stderr}");
+    assert!(
+        pass_stderr.contains("tests/journeys/regression/"),
+        "{pass_stderr}"
+    );
+    assert!(
+        pass_stderr.contains(&pass_path.display().to_string()),
+        "{pass_stderr}"
+    );
+
+    let prereq_out = prereq_out.expect("join prereq");
+    let prereq_stderr = String::from_utf8_lossy(&prereq_out.stderr);
+    assert_eq!(prereq_out.status.code(), Some(2), "stderr={prereq_stderr}");
+    assert!(
+        prereq_stderr.contains("prerequisite step 's1-setup-404'"),
+        "{prereq_stderr}"
+    );
+
+    let last_404_out = last_404_out.expect("join last 404");
+    let last_404_stderr = String::from_utf8_lossy(&last_404_out.stderr);
+    assert_eq!(
+        last_404_out.status.code(),
+        Some(2),
+        "stdout={} stderr={last_404_stderr}",
+        String::from_utf8_lossy(&last_404_out.stdout)
+    );
+    assert!(
+        last_404_stderr.contains("precondition failed"),
+        "{last_404_stderr}"
+    );
+
+    let unres_out = unres_out.expect("join unresolved");
+    assert_eq!(
+        unres_out.status.code(),
+        Some(2),
+        "stderr={}",
+        String::from_utf8_lossy(&unres_out.stderr)
+    );
+
+    let schema_out = schema_out.expect("join schema");
+    let schema_stderr = String::from_utf8_lossy(&schema_out.stderr);
+    assert_eq!(schema_out.status.code(), Some(2), "stderr={schema_stderr}");
+    assert!(
+        schema_stderr.contains("unsupported schemaVersion 99"),
+        "stderr={schema_stderr}"
+    );
+    let _ = fs::remove_dir_all(&bad_schema_dir);
+
+    let srv_out = srv_out.expect("join missing srv");
+    assert_eq!(srv_out.status.code(), Some(2));
+
+    let no_match_out = no_match_out.expect("join no match");
+    let no_match_stderr = String::from_utf8_lossy(&no_match_out.stderr);
+    assert_eq!(
+        no_match_out.status.code(),
+        Some(2),
+        "stderr={no_match_stderr}"
+    );
+    assert!(
+        no_match_stderr.contains("no matching journeys"),
+        "expected no matching journeys branch, got stderr={no_match_stderr}"
+    );
+
+    let db_out = db_out.expect("join bad db");
+    assert_eq!(db_out.status.code(), Some(2));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
 async fn no_invocations_assert_checks_all_and_per_provider_end_to_end() {
     let paths = ensure_paths();
     let mut doc = json!({
@@ -349,16 +659,6 @@ fn sh_single_quote(raw: &str) -> String {
 }
 
 #[cfg(unix)]
-struct PidLogCleanup(PathBuf);
-
-#[cfg(unix)]
-impl Drop for PidLogCleanup {
-    fn drop(&mut self) {
-        cleanup_logged_pids(&self.0);
-    }
-}
-
-#[cfg(unix)]
 const WIRE_FAULT_PROXY_SRC: &str = r#"use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -626,69 +926,73 @@ async fn state_model_passes_across_surfaces_providers_and_class_b_off_leaving_ze
         (0x85503_u64, Surface::Android, ModelProvider::Agy, true),
     ];
 
-    futures_util::future::join_all(matrix.into_iter().map(
-        |(seed, surface, provider, class_b_off)| {
-            let build = build.clone();
-            let paths = &paths;
-            let artifacts = &artifacts;
-            let signing_key = &signing_key;
-            async move {
-                let cfg = GeneratorConfig {
-                    seed,
-                    surface,
-                    provider,
-                    length: 6,
-                    build,
-                    class_b_off,
-                };
-                let report = execute_and_shrink_real_server_with_key(
-                    &cfg,
-                    GuardControl::Enforced,
-                    paths,
-                    Some(artifacts),
-                    Some(signing_key),
-                )
-                .await
-                .unwrap_or_else(|e| panic!("state model run {surface:?}/{provider:?}: {e:?}"));
-                match report {
-                    StateModelRunReport::Passed {
-                        authority,
-                        keyed_hmac_verified,
-                        current_run_mac,
-                        steps_executed,
-                        restart_verified,
-                        side_effects,
-                        class_b_off: actual_off,
-                        client_kind,
-                        surface_ui_evidence_verified,
-                        client_ui_evidence_complete,
-                        pending_platform_issues,
-                        ..
-                    } => {
-                        assert_eq!(authority, EvidenceAuthority::ClassARunner);
-                        assert!(keyed_hmac_verified);
-                        assert_eq!(current_run_mac.len(), 64);
-                        assert_eq!(steps_executed, 6);
-                        assert!(restart_verified);
-                        assert_eq!(actual_off, class_b_off);
-                        assert_eq!(client_kind, ClientExecutionKind::ServerApiContractOnly);
-                        assert!(!surface_ui_evidence_verified);
-                        assert!(!client_ui_evidence_complete);
-                        let expected_pending: Vec<String> = PENDING_PLATFORM_ISSUES
-                            .iter()
-                            .map(|s| (*s).to_owned())
-                            .collect();
-                        assert_eq!(pending_platform_issues, expected_pending);
-                        assert_eq!(side_effects.denied_side_effects, 0);
-                    }
-                    StateModelRunReport::Failed { artifact, .. } => {
-                        panic!("unexpected failure on {surface:?}/{provider:?}: {artifact:?}");
-                    }
+    let run_one = |(seed, surface, provider, class_b_off): (u64, Surface, ModelProvider, bool)| {
+        let build = build.clone();
+        let paths = paths.clone();
+        let artifacts = artifacts.clone();
+        let signing_key = signing_key.clone();
+        async move {
+            let cfg = GeneratorConfig {
+                seed,
+                surface,
+                provider,
+                length: 6,
+                build,
+                class_b_off,
+            };
+            let report = execute_and_shrink_real_server_with_key(
+                &cfg,
+                GuardControl::Enforced,
+                &paths,
+                Some(&artifacts),
+                Some(&signing_key),
+            )
+            .await
+            .expect("state model run");
+            match report {
+                StateModelRunReport::Passed {
+                    authority,
+                    keyed_hmac_verified,
+                    current_run_mac,
+                    steps_executed,
+                    restart_verified,
+                    side_effects,
+                    class_b_off: actual_off,
+                    client_kind,
+                    surface_ui_evidence_verified,
+                    client_ui_evidence_complete,
+                    pending_platform_issues,
+                    ..
+                } => {
+                    assert_eq!(authority, EvidenceAuthority::ClassARunner);
+                    assert!(keyed_hmac_verified);
+                    assert_eq!(current_run_mac.len(), 64);
+                    assert_eq!(steps_executed, 6);
+                    assert!(restart_verified);
+                    assert_eq!(actual_off, class_b_off);
+                    assert_eq!(client_kind, ClientExecutionKind::ServerApiContractOnly);
+                    assert!(!surface_ui_evidence_verified);
+                    assert!(!client_ui_evidence_complete);
+                    let expected_pending: Vec<String> = PENDING_PLATFORM_ISSUES
+                        .iter()
+                        .map(|s| (*s).to_owned())
+                        .collect();
+                    assert_eq!(pending_platform_issues, expected_pending);
+                    assert_eq!(side_effects.denied_side_effects, 0);
+                }
+                StateModelRunReport::Failed { artifact, .. } => {
+                    panic!("unexpected failure on {surface:?}/{provider:?}: {artifact:?}");
                 }
             }
-        },
-    ))
-    .await;
+        }
+    };
+
+    tokio::join!(
+        run_one(matrix[0]),
+        run_one(matrix[1]),
+        run_one(matrix[2]),
+        run_one(matrix[3]),
+    );
 
     let entries: Vec<_> = fs::read_dir(&artifacts)
         .expect("read dir")
@@ -702,6 +1006,1077 @@ async fn state_model_passes_across_surfaces_providers_and_class_b_off_leaving_ze
 }
 
 #[cfg(unix)]
+fn c50_neg_control_full_sequence(
+    commit_sha: &str,
+) -> Vec<af_journey_runner::state_model::JourneyCommand> {
+    use af_journey_runner::state_model::{
+        ApprovalDecision, JourneyCommand, ModelActor, other_build_sha,
+    };
+    use af_journey_runner::ui_core::Surface;
+
+    let alt_sha = other_build_sha(commit_sha);
+    vec![
+        JourneyCommand::ReadSecrets {
+            actor: ModelActor::Owner,
+        },
+        JourneyCommand::UpdateTone {
+            preset: "concise".into(),
+            actor: ModelActor::Owner,
+        },
+        JourneyCommand::CreateBot {
+            slug: "c50-ro-bot".into(),
+            display_name: "Readonly Attempt".into(),
+            actor: ModelActor::MobileReadonly,
+        },
+        JourneyCommand::ProvisionAndRevokeMobile {
+            scope: "mobile:standard".into(),
+        },
+        JourneyCommand::OfflineDisconnectAndRetry {
+            preset_after_reconnect: "friendly".into(),
+        },
+        JourneyCommand::ReplayOfflineUiContract {
+            surface: Surface::Web,
+            cache_commit_sha: alt_sha,
+            target_test_id: "search-query-input".into(),
+            live_test_id: "search-query-input".into(),
+            action_value: "stale-build-query".into(),
+        },
+        JourneyCommand::ReplayOfflineUiContract {
+            surface: Surface::Web,
+            cache_commit_sha: commit_sha.to_owned(),
+            target_test_id: "search-query-input".into(),
+            live_test_id: "wrong-search-input".into(),
+            action_value: "wrong-el-query".into(),
+        },
+        JourneyCommand::DecideApprovalRace {
+            request_key: "apr-c50".into(),
+            first_decision: ApprovalDecision::Deny,
+            second_decision: ApprovalDecision::Approve,
+        },
+        JourneyCommand::CheckRestartPersistence,
+    ]
+}
+
+#[cfg(unix)]
+async fn c50_run_single_negative_control(
+    idx: usize,
+    tag: &str,
+    control: af_journey_runner::state_model::ObservationFault,
+    expected_code: &str,
+    max_minimal_len: usize,
+) {
+    use af_journey_runner::state_model::{
+        ClientExecutionKind, CounterexampleArtifact, ERR_CLASS_B_MODE_MISMATCH,
+        ERR_SERVER_BINARY_IDENTITY_MISMATCH, ERR_SERVER_BINARY_MISMATCH, EvidenceAuthority,
+        ExecutionProvenance, FIX_CONFIRMATION_RUNS, GeneratorConfig, GuardControl, ModelProvider,
+        ObservationFault, PENDING_PLATFORM_ISSUES, ReplayBuildPolicy, ReplayExecutionOptions,
+        ReplayVerdict, RunOutcome, RuntimeBuildContext, is_synthetic_contract_descriptor,
+        other_build_sha, replay_counterexample_with_options, run_sequence_against_real_server,
+        shrink_sequence, with_provider, with_surface,
+    };
+    use af_journey_runner::ui_core::Surface;
+
+    let paths = ensure_paths();
+    let artifacts = c50_unique_dir(tag);
+    let build_a = RuntimeBuildContext::from_runtime(&paths, None, None).expect("runtime build");
+    let alt_server_bin =
+        write_distinct_exec_wrapper(&artifacts, &paths.server_bin, "af-desk-server-distinct");
+    let mut paths_b = paths.clone();
+    paths_b.server_bin = alt_server_bin;
+    let build_b = RuntimeBuildContext::from_runtime(&paths_b, None, None).expect("build_b");
+    assert_ne!(
+        build_a.server.server_bin_sha256,
+        build_b.server.server_bin_sha256
+    );
+    let signing_key = c50_test_signing_key();
+    let full_sequence = c50_neg_control_full_sequence(&build_a.run_metadata.commit_sha);
+    let guard = GuardControl::ObserveFault(control);
+
+    let initial = run_sequence_against_real_server(
+        &full_sequence,
+        Surface::Web,
+        &build_a,
+        true,
+        guard,
+        &paths,
+    )
+    .await;
+    let RunOutcome::Mismatch(mismatch) = initial else {
+        panic!("negative control {control:?} must fail, got {initial:?}");
+    };
+    assert_eq!(mismatch.code, expected_code, "{control:?}");
+    assert!(
+        !mismatch.server_version.is_empty() && mismatch.server_version != "unknown",
+        "mismatch must carry real /api/health server_version: {:?}",
+        mismatch.server_version
+    );
+
+    let shrunk = shrink_sequence(&full_sequence, *mismatch, |cand| {
+        let build = build_a.clone();
+        let paths = paths.clone();
+        async move {
+            run_sequence_against_real_server(&cand, Surface::Web, &build, true, guard, &paths).await
+        }
+    })
+    .await;
+    assert_eq!(shrunk.original.len(), full_sequence.len());
+    assert!(
+        shrunk.minimal.len() <= max_minimal_len,
+        "{control:?} shrunk to {} steps: {:?}",
+        shrunk.minimal.len(),
+        shrunk.minimal
+    );
+    assert!(
+        !shrunk.minimal_mismatch.accessibility_elements.is_empty()
+            && shrunk
+                .minimal_mismatch
+                .accessibility_elements
+                .iter()
+                .all(is_synthetic_contract_descriptor),
+        "{control:?} server-API-only run must mark accessibility elements synthetic"
+    );
+    if control == ObservationFault::MutatedRestartStateDiverged {
+        assert!(
+            shrunk.minimal_mismatch.restart_result.is_some(),
+            "restart divergence must retain restart_result"
+        );
+    }
+
+    let cfg = GeneratorConfig {
+        seed: 0x900 + idx as u64,
+        surface: Surface::Web,
+        provider: ModelProvider::Claude,
+        length: full_sequence.len(),
+        build: build_a.clone(),
+        class_b_off: true,
+    };
+    let provenance = ExecutionProvenance {
+        authority: EvidenceAuthority::ClassARunner,
+        client_kind: ClientExecutionKind::ServerApiContractOnly,
+        server_version: shrunk.minimal_mismatch.server_version.clone(),
+        server_bin_sha256: build_a.server.server_bin_sha256.clone(),
+        runner_bin_sha256: build_a.run_metadata.runner_bin_sha256.clone(),
+        key_id: None,
+    };
+    let artifact =
+        CounterexampleArtifact::from_shrink_signed(&cfg, &shrunk, provenance, &signing_key)
+            .expect("artifact");
+    assert!(!artifact.surface_ui_evidence_verified);
+    assert!(!artifact.client_ui_evidence_complete);
+    assert_eq!(
+        artifact.pending_platform_issues,
+        PENDING_PLATFORM_ISSUES
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect::<Vec<_>>()
+    );
+    let saved_path = artifact.save_to_dir(&artifacts).expect("save artifact");
+
+    let on_gpui = with_surface(&artifact.minimal_commands, Surface::Gpui);
+    let on_codex = with_provider(&on_gpui, ModelProvider::Codex);
+    let mut forged_build = build_a.clone();
+    forged_build.server.server_bin_sha256 = other_build_sha(&build_a.server.server_bin_sha256);
+
+    let (
+        replayed_still_fails,
+        replayed_same_build_flaky,
+        replayed_cross_build_fixed,
+        cross_surface,
+    ) = tokio::join!(
+        replay_counterexample_with_options(
+            &saved_path,
+            &build_a,
+            &paths,
+            ReplayExecutionOptions {
+                policy: ReplayBuildPolicy::SameBuildOnly,
+                class_b_off: true,
+                guard,
+                signing_key: Some(&signing_key),
+            },
+        ),
+        replay_counterexample_with_options(
+            &saved_path,
+            &build_a,
+            &paths,
+            ReplayExecutionOptions {
+                policy: ReplayBuildPolicy::SameBuildOnly,
+                class_b_off: true,
+                guard: GuardControl::Enforced,
+                signing_key: Some(&signing_key),
+            },
+        ),
+        replay_counterexample_with_options(
+            &saved_path,
+            &build_b,
+            &paths_b,
+            ReplayExecutionOptions {
+                policy: ReplayBuildPolicy::AllowCrossBuildFixVerification,
+                class_b_off: true,
+                guard: GuardControl::Enforced,
+                signing_key: Some(&signing_key),
+            },
+        ),
+        run_sequence_against_real_server(&on_codex, Surface::Gpui, &build_a, true, guard, &paths),
+    );
+
+    let replayed_still_fails = replayed_still_fails.expect("replay under same fault");
+    assert!(
+        matches!(
+            replayed_still_fails,
+            ReplayVerdict::Reproduced {
+                same_server_binary: true,
+                same_run_metadata: true,
+                keyed_hmac_verified: true,
+                ref observed_mismatch,
+                ..
+            } if observed_mismatch.code == expected_code
+        ),
+        "replaying minimal counterexample must classify as Reproduced({expected_code}): {replayed_still_fails:?}"
+    );
+    replayed_still_fails
+        .verify_current_run_mac(&signing_key)
+        .expect("Reproduced verdict current_run_mac must verify");
+
+    let replayed_same_build_flaky = replayed_same_build_flaky.expect("same-build pass replay");
+    assert!(
+        matches!(
+            replayed_same_build_flaky,
+            ReplayVerdict::FlakyPass {
+                same_server_binary: true,
+                same_run_metadata: true,
+                keyed_hmac_verified: true,
+                ..
+            }
+        ),
+        "passing on identical binary must classify as FlakyPass for {control:?}: {replayed_same_build_flaky:?}"
+    );
+    replayed_same_build_flaky
+        .verify_current_run_mac(&signing_key)
+        .expect("FlakyPass verdict current_run_mac must verify");
+
+    let replayed_cross_build_fixed =
+        replayed_cross_build_fixed.expect("cross-build fix verification replay");
+    assert!(
+        matches!(
+            replayed_cross_build_fixed,
+            ReplayVerdict::FixedPass {
+                authority: EvidenceAuthority::ClassARunner,
+                same_server_binary: false,
+                keyed_hmac_verified: true,
+                confirmation_runs_passed,
+                ref current_run_mac,
+                ..
+            } if confirmation_runs_passed == FIX_CONFIRMATION_RUNS && current_run_mac.len() == 64
+        ),
+        "consistent pass on distinct server binary must classify as FixedPass for {control:?}: {replayed_cross_build_fixed:?}"
+    );
+    replayed_cross_build_fixed
+        .verify_current_run_mac(&signing_key)
+        .expect("FixedPass verdict current_run_mac must verify");
+
+    let class_b_mismatch = replay_counterexample_with_options(
+        &saved_path,
+        &build_a,
+        &paths,
+        ReplayExecutionOptions {
+            policy: ReplayBuildPolicy::SameBuildOnly,
+            class_b_off: false,
+            guard: GuardControl::Enforced,
+            signing_key: Some(&signing_key),
+        },
+    )
+    .await
+    .expect_err("class_b_off mismatch must be rejected");
+    assert_eq!(class_b_mismatch.code(), ERR_CLASS_B_MODE_MISMATCH);
+
+    let wrong_build = replay_counterexample_with_options(
+        &saved_path,
+        &build_b,
+        &paths_b,
+        ReplayExecutionOptions {
+            policy: ReplayBuildPolicy::SameBuildOnly,
+            class_b_off: true,
+            guard: GuardControl::Enforced,
+            signing_key: Some(&signing_key),
+        },
+    )
+    .await
+    .expect_err("different server binary sha must be rejected under SameBuildOnly");
+    assert_eq!(wrong_build.code(), ERR_SERVER_BINARY_MISMATCH);
+
+    let forged_err = replay_counterexample_with_options(
+        &saved_path,
+        &forged_build,
+        &paths,
+        ReplayExecutionOptions {
+            policy: ReplayBuildPolicy::AllowCrossBuildFixVerification,
+            class_b_off: true,
+            guard: GuardControl::Enforced,
+            signing_key: Some(&signing_key),
+        },
+    )
+    .await
+    .expect_err("forged in-memory server_bin_sha256 must be rejected before execution");
+    assert_eq!(forged_err.code(), ERR_SERVER_BINARY_IDENTITY_MISMATCH);
+
+    assert!(
+        matches!(cross_surface, RunOutcome::Mismatch(ref m) if m.code == expected_code),
+        "cross-surface replay on GPUI/Codex must catch {expected_code}: {cross_surface:?}"
+    );
+
+    let _ = fs::remove_dir_all(&artifacts);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn negative_controls_baseline_approval_dup_and_harness() {
+    use af_journey_runner::state_model::{
+        ApprovalDecision, GuardControl, JourneyCommand, ModelActor, ObservationFault, RunOutcome,
+        RuntimeBuildContext, run_sequence_against_real_server, shrink_sequence,
+    };
+    use af_journey_runner::ui_core::Surface;
+    use std::os::unix::fs::PermissionsExt;
+
+    let paths = ensure_paths();
+    let build_a = RuntimeBuildContext::from_runtime(&paths, None, None).expect("runtime build");
+    let full_sequence = c50_neg_control_full_sequence(&build_a.run_metadata.commit_sha);
+    let approval_ro_seq = vec![
+        JourneyCommand::UpdateTone {
+            preset: "concise".into(),
+            actor: ModelActor::Owner,
+        },
+        JourneyCommand::DecideApprovalRace {
+            request_key: "apr-ro-shrink".into(),
+            first_decision: ApprovalDecision::Deny,
+            second_decision: ApprovalDecision::Approve,
+        },
+    ];
+    let ro_fault =
+        GuardControl::ObserveFault(ObservationFault::MutatedDeniedResponseLeftSideEffect);
+    let duplicate_bot_seq = vec![
+        JourneyCommand::CreateBot {
+            slug: "c50-dup-bot".into(),
+            display_name: "First".into(),
+            actor: ModelActor::Owner,
+        },
+        JourneyCommand::CreateBot {
+            slug: "c50-dup-bot".into(),
+            display_name: "Second".into(),
+            actor: ModelActor::Owner,
+        },
+    ];
+    let broken_dir = c50_unique_dir("broken-harness");
+    let broken_srv = broken_dir.join("broken-srv");
+    fs::write(&broken_srv, "#!/bin/sh\nexit 1\n").expect("write broken");
+    fs::set_permissions(&broken_srv, fs::Permissions::from_mode(0o755)).expect("chmod");
+    let mut broken_paths = paths.clone();
+    broken_paths.server_bin = broken_srv;
+    let harness_seq = [JourneyCommand::ReadSecrets {
+        actor: ModelActor::Owner,
+    }];
+    let bad_ui_rec_seq = [JourneyCommand::ReplayOfflineUiContract {
+        surface: Surface::Web,
+        cache_commit_sha: "not-a-valid-commit-sha".into(),
+        target_test_id: "search-query-input".into(),
+        live_test_id: "search-query-input".into(),
+        action_value: "q".into(),
+    }];
+
+    let (baseline, apr_res, dup_enforced, dup_outcome, harness_outcome, bad_ui_rec) = tokio::join!(
+        run_sequence_against_real_server(
+            &full_sequence,
+            Surface::Web,
+            &build_a,
+            true,
+            GuardControl::Enforced,
+            &paths,
+        ),
+        async {
+            let RunOutcome::Mismatch(apr_initial) = run_sequence_against_real_server(
+                &approval_ro_seq,
+                Surface::Web,
+                &build_a,
+                true,
+                ro_fault,
+                &paths,
+            )
+            .await
+            else {
+                panic!("approval readonly side-effect fault must fail");
+            };
+            let apr_initial_sig = apr_initial.signature();
+            let apr_shrunk = shrink_sequence(&approval_ro_seq, *apr_initial, |cand| {
+                let build = build_a.clone();
+                let paths = paths.clone();
+                async move {
+                    run_sequence_against_real_server(
+                        &cand,
+                        Surface::Web,
+                        &build,
+                        true,
+                        ro_fault,
+                        &paths,
+                    )
+                    .await
+                }
+            })
+            .await;
+            (apr_initial_sig, apr_shrunk)
+        },
+        run_sequence_against_real_server(
+            &duplicate_bot_seq,
+            Surface::Web,
+            &build_a,
+            true,
+            GuardControl::Enforced,
+            &paths,
+        ),
+        run_sequence_against_real_server(
+            &duplicate_bot_seq,
+            Surface::Web,
+            &build_a,
+            true,
+            GuardControl::ObserveFault(ObservationFault::MutatedDuplicateBotServer500),
+            &paths,
+        ),
+        run_sequence_against_real_server(
+            &harness_seq,
+            Surface::Web,
+            &build_a,
+            true,
+            GuardControl::Enforced,
+            &broken_paths,
+        ),
+        run_sequence_against_real_server(
+            &bad_ui_rec_seq,
+            Surface::Web,
+            &build_a,
+            true,
+            GuardControl::Enforced,
+            &paths,
+        ),
+    );
+
+    assert!(
+        matches!(
+            baseline,
+            RunOutcome::Pass {
+                restart_verified: true,
+                ref side_effects,
+                ..
+            } if side_effects.offline_disconnects == 3
+                && side_effects.retry_attempts == 4
+                && side_effects.commit_drop_retries == 2
+                && side_effects.approval_decisions == 1
+                && side_effects.denied_side_effects == 0
+        ),
+        "baseline enforced run must pass with commit-drop concurrent retry: {baseline:?}"
+    );
+    let (apr_initial_sig, apr_shrunk) = apr_res;
+    assert_eq!(apr_initial_sig.code, "UNEXPECTED_SIDE_EFFECT");
+    assert_eq!(apr_initial_sig.failing_command_kind, "decide_approval_race");
+    assert_eq!(apr_initial_sig.http_status, Some(403));
+    assert_eq!(apr_shrunk.minimal.len(), 1);
+    assert!(matches!(
+        apr_shrunk.minimal[0],
+        JourneyCommand::DecideApprovalRace { .. }
+    ));
+    assert_eq!(apr_shrunk.minimal_mismatch.signature(), apr_initial_sig);
+    assert!(
+        matches!(dup_enforced, RunOutcome::Pass { .. }),
+        "duplicate POST /api/bots must return 409 Conflict under enforced guard: {dup_enforced:?}"
+    );
+    assert!(
+        matches!(
+            dup_outcome,
+            RunOutcome::Mismatch(ref m) if m.code == "SERVER_500_ON_DUPLICATE_CONFLICT"
+        ),
+        "duplicate POST /api/bots returning 500 must NEVER be treated as normal 409: {dup_outcome:?}"
+    );
+    assert!(
+        matches!(harness_outcome, RunOutcome::HarnessError(_)),
+        "harness failure must stay HarnessError, never Mismatch: {harness_outcome:?}"
+    );
+    let _ = fs::remove_dir_all(&broken_dir);
+    assert!(
+        matches!(bad_ui_rec, RunOutcome::HarnessError(ref e) if e.contains("UI_RECORDING_ERROR")),
+        "UI recording harness failure must be HarnessError, not Mismatch: {bad_ui_rec:?}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn negative_control_readonly_mutation_accepted() {
+    c50_run_single_negative_control(
+        0,
+        "neg-ctrl-0",
+        af_journey_runner::state_model::ObservationFault::MutatedReadonlyMutationAccepted,
+        "READONLY_MUTATION_ALLOWED",
+        1,
+    )
+    .await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn negative_control_denied_response_left_side_effect() {
+    c50_run_single_negative_control(
+        1,
+        "neg-ctrl-1",
+        af_journey_runner::state_model::ObservationFault::MutatedDeniedResponseLeftSideEffect,
+        "UNEXPECTED_SIDE_EFFECT",
+        1,
+    )
+    .await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn negative_control_revoked_credential_accepted() {
+    c50_run_single_negative_control(
+        2,
+        "neg-ctrl-2",
+        af_journey_runner::state_model::ObservationFault::MutatedRevokedCredentialAccepted,
+        "REVOKED_CREDENTIAL_ACCEPTED",
+        1,
+    )
+    .await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn negative_control_offline_ghost_side_effect() {
+    c50_run_single_negative_control(
+        3,
+        "neg-ctrl-3",
+        af_journey_runner::state_model::ObservationFault::MutatedOfflineGhostSideEffect,
+        "OFFLINE_GHOST_SIDE_EFFECT",
+        1,
+    )
+    .await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn negative_control_commit_drop_retry_duplicate_row() {
+    c50_run_single_negative_control(
+        4,
+        "neg-ctrl-4",
+        af_journey_runner::state_model::ObservationFault::MutatedCommitDropRetryDuplicateRow,
+        "RETRY_DUPLICATE_ROW_CREATED",
+        1,
+    )
+    .await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn negative_control_allow_build_cache_mismatch() {
+    c50_run_single_negative_control(
+        5,
+        "neg-ctrl-5",
+        af_journey_runner::state_model::ObservationFault::AllowBuildCacheMismatch,
+        "UI_BUILD_MISMATCH_UNCAUGHT",
+        1,
+    )
+    .await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn negative_control_allow_wrong_ui_element() {
+    c50_run_single_negative_control(
+        6,
+        "neg-ctrl-6",
+        af_journey_runner::state_model::ObservationFault::AllowWrongUiElement,
+        "UI_WRONG_ELEMENT_UNCAUGHT",
+        1,
+    )
+    .await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn negative_control_approval_second_decision_accepted() {
+    c50_run_single_negative_control(
+        7,
+        "neg-ctrl-7",
+        af_journey_runner::state_model::ObservationFault::MutatedApprovalSecondDecisionAccepted,
+        "APPROVAL_RACE_VIOLATION",
+        1,
+    )
+    .await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn negative_control_restart_state_diverged() {
+    c50_run_single_negative_control(
+        8,
+        "neg-ctrl-8",
+        af_journey_runner::state_model::ObservationFault::MutatedRestartStateDiverged,
+        "RESTART_DIVERGENCE",
+        1,
+    )
+    .await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn negative_controls_different_failure_and_incomparable_evidence() {
+    use af_journey_runner::state_model::{
+        ClientExecutionKind, CounterexampleArtifact, ERR_INSUFFICIENT_COMPARABLE_EVIDENCE,
+        EvidenceAuthority, ExecutionProvenance, GeneratorConfig, GuardControl, JourneyCommand,
+        ModelActor, ModelProvider, ObservationFault, ReplayBuildPolicy, ReplayExecutionOptions,
+        ReplayVerdict, RunOutcome, RuntimeBuildContext, replay_counterexample_with_options,
+        run_sequence_against_real_server,
+    };
+    use af_journey_runner::ui_core::Surface;
+
+    let paths = ensure_paths();
+    let artifacts = c50_unique_dir("neg-controls-drift");
+    let build_a = RuntimeBuildContext::from_runtime(&paths, None, None).expect("runtime build");
+    let alt_server_bin =
+        write_distinct_exec_wrapper(&artifacts, &paths.server_bin, "af-desk-server-distinct");
+    let mut paths_b = paths.clone();
+    paths_b.server_bin = alt_server_bin;
+    let build_b = RuntimeBuildContext::from_runtime(&paths_b, None, None).expect("build_b");
+    let signing_key = c50_test_signing_key();
+
+    let drift_seq = vec![
+        JourneyCommand::CreateBot {
+            slug: "c50-drift-ro".into(),
+            display_name: "RO".into(),
+            actor: ModelActor::MobileReadonly,
+        },
+        JourneyCommand::CheckRestartPersistence,
+    ];
+    let RunOutcome::Mismatch(ro_init) = run_sequence_against_real_server(
+        &drift_seq,
+        Surface::Web,
+        &build_a,
+        true,
+        GuardControl::ObserveFault(ObservationFault::MutatedReadonlyMutationAccepted),
+        &paths,
+    )
+    .await
+    else {
+        panic!("expected readonly mismatch");
+    };
+    let drift_cfg = GeneratorConfig {
+        seed: 0x999,
+        surface: Surface::Web,
+        provider: ModelProvider::Claude,
+        length: 2,
+        build: build_a.clone(),
+        class_b_off: true,
+    };
+    let drift_shrink = af_journey_runner::state_model::ShrinkResult {
+        original: drift_seq.clone(),
+        minimal: drift_seq,
+        initial_mismatch: (*ro_init).clone(),
+        minimal_mismatch: *ro_init,
+        shrink_attempts: 1,
+    };
+    let drift_prov = ExecutionProvenance {
+        authority: EvidenceAuthority::ClassARunner,
+        client_kind: ClientExecutionKind::ServerApiContractOnly,
+        server_version: drift_shrink.minimal_mismatch.server_version.clone(),
+        server_bin_sha256: build_a.server.server_bin_sha256.clone(),
+        runner_bin_sha256: build_a.run_metadata.runner_bin_sha256.clone(),
+        key_id: None,
+    };
+    let drift_artifact = CounterexampleArtifact::from_shrink_signed(
+        &drift_cfg,
+        &drift_shrink,
+        drift_prov,
+        &signing_key,
+    )
+    .expect("drift artifact");
+    let drift_path = drift_artifact
+        .save_to_dir(&artifacts)
+        .expect("save drift artifact");
+
+    let real_web_el = af_journey_runner::ui_core::TraceTargetDescriptor {
+        surface: Surface::Web,
+        test_id: "settings-save-btn".into(),
+        kind: "button".into(),
+        label: "Save".into(),
+        placeholder: String::new(),
+        text: "Save".into(),
+        container: Some("settings-panel".into()),
+        position: None,
+    };
+    let mut ui_mismatch = drift_shrink.minimal_mismatch.clone();
+    ui_mismatch.accessibility_elements = vec![real_web_el.clone()];
+    for step in &mut ui_mismatch.trace {
+        step.accessibility_elements = vec![real_web_el.clone()];
+    }
+    let ui_shrink = af_journey_runner::state_model::ShrinkResult {
+        original: drift_shrink.original,
+        minimal: drift_shrink.minimal,
+        initial_mismatch: ui_mismatch.clone(),
+        minimal_mismatch: ui_mismatch,
+        shrink_attempts: 1,
+    };
+    let ui_prov = ExecutionProvenance {
+        authority: EvidenceAuthority::ClassARunner,
+        client_kind: ClientExecutionKind::LiveBrowserSession,
+        server_version: ui_shrink.minimal_mismatch.server_version.clone(),
+        server_bin_sha256: build_a.server.server_bin_sha256.clone(),
+        runner_bin_sha256: build_a.run_metadata.runner_bin_sha256.clone(),
+        key_id: None,
+    };
+    let ui_art =
+        CounterexampleArtifact::from_shrink_signed(&drift_cfg, &ui_shrink, ui_prov, &signing_key)
+            .expect("live browser artifact");
+    let ui_path = artifacts.join("live-browser-ce.json");
+    fs::write(&ui_path, serde_json::to_vec_pretty(&ui_art).expect("ser")).expect("write ui art");
+
+    let (diff_verdict, incomparable_same_build, incomparable) = tokio::join!(
+        replay_counterexample_with_options(
+            &drift_path,
+            &build_a,
+            &paths,
+            ReplayExecutionOptions {
+                policy: ReplayBuildPolicy::SameBuildOnly,
+                class_b_off: true,
+                guard: GuardControl::ObserveFault(ObservationFault::MutatedRestartStateDiverged),
+                signing_key: Some(&signing_key),
+            },
+        ),
+        replay_counterexample_with_options(
+            &ui_path,
+            &build_a,
+            &paths,
+            ReplayExecutionOptions {
+                policy: ReplayBuildPolicy::SameBuildOnly,
+                class_b_off: true,
+                guard: GuardControl::Enforced,
+                signing_key: Some(&signing_key),
+            },
+        ),
+        replay_counterexample_with_options(
+            &ui_path,
+            &build_b,
+            &paths_b,
+            ReplayExecutionOptions {
+                policy: ReplayBuildPolicy::AllowCrossBuildFixVerification,
+                class_b_off: true,
+                guard: GuardControl::Enforced,
+                signing_key: Some(&signing_key),
+            },
+        ),
+    );
+    let diff_verdict = diff_verdict.expect("different failure replay");
+    assert!(
+        matches!(
+            diff_verdict,
+            ReplayVerdict::DifferentFailure {
+                ref expected_signature,
+                ref observed_signature,
+                ..
+            } if expected_signature.code == "READONLY_MUTATION_ALLOWED"
+                && observed_signature.code == "RESTART_DIVERGENCE"
+        ),
+        "must distinguish DifferentFailure from Reproduced: {diff_verdict:?}"
+    );
+    let incomparable_same_build = incomparable_same_build.expect_err(
+        "server-API-only replay must reject LiveBrowserSession artifact under SameBuildOnly too",
+    );
+    assert_eq!(
+        incomparable_same_build.code(),
+        ERR_INSUFFICIENT_COMPARABLE_EVIDENCE
+    );
+    let incomparable = incomparable.expect_err(
+        "server-API-only replay cannot issue FixedPass for LiveBrowserSession artifact",
+    );
+    assert_eq!(incomparable.code(), ERR_INSUFFICIENT_COMPARABLE_EVIDENCE);
+
+    let _ = fs::remove_dir_all(&artifacts);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn real_distinct_server_binary_and_flaky_repeat_consistency_controls() {
+    use af_journey_runner::state_model::{
+        ClientExecutionKind, CounterexampleArtifact, ERR_SERVER_BINARY_MISMATCH, EvidenceAuthority,
+        ExecutionProvenance, FIX_CONFIRMATION_RUNS, GeneratorConfig, GuardControl, JourneyCommand,
+        ModelActor, ModelProvider, ReplayBuildPolicy, ReplayExecutionOptions, ReplayVerdict,
+        RunOutcome, RuntimeBuildContext, other_build_sha, replay_counterexample_with_options,
+        run_sequence_against_real_server, shrink_sequence,
+    };
+    use af_journey_runner::ui_core::Surface;
+
+    let paths = ensure_paths();
+    let dir = c50_unique_dir("real-binary-m1");
+    let pid_log = dir.join("spawned-server.pids");
+    let flaky_counter = dir.join("flaky-run-count.txt");
+    let signing_key = c50_test_signing_key();
+
+    let buggy_bin = compile_wire_fault_server_proxy(
+        &dir,
+        "buggy-readonly-proxy",
+        &paths.server_bin,
+        &pid_log,
+        None,
+    );
+    let flaky_bin = compile_wire_fault_server_proxy(
+        &dir,
+        "flaky-candidate-proxy",
+        &paths.server_bin,
+        &pid_log,
+        Some(&flaky_counter),
+    );
+    let alt_runner_bin = write_distinct_exec_wrapper(&dir, &paths.runner_bin, "alt-runner-bin");
+
+    let mut paths_buggy = paths.clone();
+    paths_buggy.server_bin = buggy_bin;
+    let build_buggy =
+        RuntimeBuildContext::from_runtime(&paths_buggy, None, None).expect("buggy build");
+
+    let mut paths_flaky = paths.clone();
+    paths_flaky.server_bin = flaky_bin;
+    let build_flaky =
+        RuntimeBuildContext::from_runtime(&paths_flaky, None, None).expect("flaky build");
+
+    let build_fixed =
+        RuntimeBuildContext::from_runtime(&paths, None, None).expect("fixed real server build");
+
+    assert_ne!(
+        build_buggy.server.server_bin_sha256,
+        build_fixed.server.server_bin_sha256
+    );
+    assert_ne!(
+        build_buggy.server.server_bin_sha256,
+        build_flaky.server.server_bin_sha256
+    );
+    assert_ne!(
+        build_flaky.server.server_bin_sha256,
+        build_fixed.server.server_bin_sha256
+    );
+
+    let seq = vec![
+        JourneyCommand::UpdateTone {
+            preset: "concise".into(),
+            actor: ModelActor::MobileReadonly,
+        },
+        JourneyCommand::CheckRestartPersistence,
+    ];
+    let RunOutcome::Mismatch(initial) = run_sequence_against_real_server(
+        &seq,
+        Surface::Web,
+        &build_buggy,
+        true,
+        GuardControl::Enforced,
+        &paths_buggy,
+    )
+    .await
+    else {
+        cleanup_logged_pids(&pid_log);
+        panic!("real compiled buggy-readonly-proxy must fail under GuardControl::Enforced");
+    };
+    assert_eq!(initial.code, "READONLY_MUTATION_ALLOWED");
+    let shrunk = shrink_sequence(&seq, *initial, |cand| {
+        let build = build_buggy.clone();
+        let p = paths_buggy.clone();
+        async move {
+            run_sequence_against_real_server(
+                &cand,
+                Surface::Web,
+                &build,
+                true,
+                GuardControl::Enforced,
+                &p,
+            )
+            .await
+        }
+    })
+    .await;
+    assert_eq!(shrunk.minimal.len(), 1);
+
+    let cfg = GeneratorConfig {
+        seed: 0x8551,
+        surface: Surface::Web,
+        provider: ModelProvider::Claude,
+        length: 2,
+        build: build_buggy.clone(),
+        class_b_off: true,
+    };
+    let prov = ExecutionProvenance {
+        authority: EvidenceAuthority::ClassARunner,
+        client_kind: ClientExecutionKind::ServerApiContractOnly,
+        server_version: shrunk.minimal_mismatch.server_version.clone(),
+        server_bin_sha256: build_buggy.server.server_bin_sha256.clone(),
+        runner_bin_sha256: build_buggy.run_metadata.runner_bin_sha256.clone(),
+        key_id: None,
+    };
+    let artifact = CounterexampleArtifact::from_shrink_signed(&cfg, &shrunk, prov, &signing_key)
+        .expect("signed buggy artifact");
+    let saved_path = artifact.save_to_dir(&dir).expect("save buggy artifact");
+
+    let mut paths_buggy_alt_runner = paths_buggy.clone();
+    paths_buggy_alt_runner.runner_bin = alt_runner_bin.clone();
+    let other_commit = other_build_sha(&build_buggy.run_metadata.commit_sha);
+    let build_buggy_meta_only = RuntimeBuildContext::from_runtime(
+        &paths_buggy_alt_runner,
+        Some(&other_commit),
+        Some("build-meta-only-changed"),
+    )
+    .expect("buggy meta-only build");
+    let rep_buggy = replay_counterexample_with_options(
+        &saved_path,
+        &build_buggy_meta_only,
+        &paths_buggy_alt_runner,
+        ReplayExecutionOptions {
+            policy: ReplayBuildPolicy::AllowCrossBuildFixVerification,
+            class_b_off: true,
+            guard: GuardControl::Enforced,
+            signing_key: Some(&signing_key),
+        },
+    )
+    .await
+    .expect("same buggy binary with changed meta/runner");
+    assert!(
+        matches!(
+            rep_buggy,
+            ReplayVerdict::Reproduced {
+                same_server_binary: true,
+                same_run_metadata: false,
+                keyed_hmac_verified: true,
+                ..
+            }
+        ),
+        "same buggy server binary must reproduce with same_server_binary=true: {rep_buggy:?}"
+    );
+
+    let flaky_verdict = replay_counterexample_with_options(
+        &saved_path,
+        &build_flaky,
+        &paths_flaky,
+        ReplayExecutionOptions {
+            policy: ReplayBuildPolicy::AllowCrossBuildFixVerification,
+            class_b_off: true,
+            guard: GuardControl::Enforced,
+            signing_key: Some(&signing_key),
+        },
+    )
+    .await
+    .expect("flaky candidate binary replay");
+    assert!(
+        matches!(
+            flaky_verdict,
+            ReplayVerdict::FlakyPass {
+                same_server_binary: false,
+                keyed_hmac_verified: true,
+                confirmation_runs_passed: 1,
+                ..
+            }
+        ),
+        "flaky candidate binary (pass then fail) must NEVER classify as FixedPass: {flaky_verdict:?}"
+    );
+
+    let same_build_err = replay_counterexample_with_options(
+        &saved_path,
+        &build_fixed,
+        &paths,
+        ReplayExecutionOptions {
+            policy: ReplayBuildPolicy::SameBuildOnly,
+            class_b_off: true,
+            guard: GuardControl::Enforced,
+            signing_key: Some(&signing_key),
+        },
+    )
+    .await
+    .expect_err("SameBuildOnly must reject different real server binary");
+    assert_eq!(same_build_err.code(), ERR_SERVER_BINARY_MISMATCH);
+
+    let fixed_verdict = replay_counterexample_with_options(
+        &saved_path,
+        &build_fixed,
+        &paths,
+        ReplayExecutionOptions {
+            policy: ReplayBuildPolicy::AllowCrossBuildFixVerification,
+            class_b_off: true,
+            guard: GuardControl::Enforced,
+            signing_key: Some(&signing_key),
+        },
+    )
+    .await
+    .expect("fixed real server binary replay");
+    assert!(
+        matches!(
+            fixed_verdict,
+            ReplayVerdict::FixedPass {
+                authority: EvidenceAuthority::ClassARunner,
+                same_server_binary: false,
+                keyed_hmac_verified: true,
+                confirmation_runs_passed,
+                ref current_run_mac,
+                ..
+            } if confirmation_runs_passed == FIX_CONFIRMATION_RUNS && current_run_mac.len() == 64
+        ),
+        "real fixed af-desk-server passing consistent repeats must classify as FixedPass: {fixed_verdict:?}"
+    );
+
+    let mut paths_fixed_alt_runner = paths.clone();
+    paths_fixed_alt_runner.runner_bin = alt_runner_bin;
+    let build_fixed_meta_only = RuntimeBuildContext::from_runtime(
+        &paths_fixed_alt_runner,
+        Some(&other_commit),
+        Some("fixed-meta-only-changed"),
+    )
+    .expect("fixed meta-only build");
+    let fixed_cfg = GeneratorConfig {
+        seed: 0x8552,
+        surface: Surface::Web,
+        provider: ModelProvider::Claude,
+        length: 2,
+        build: build_fixed.clone(),
+        class_b_off: true,
+    };
+    let fixed_prov = ExecutionProvenance {
+        authority: EvidenceAuthority::ClassARunner,
+        client_kind: ClientExecutionKind::ServerApiContractOnly,
+        server_version: shrunk.minimal_mismatch.server_version.clone(),
+        server_bin_sha256: build_fixed.server.server_bin_sha256.clone(),
+        runner_bin_sha256: build_fixed.run_metadata.runner_bin_sha256.clone(),
+        key_id: None,
+    };
+    let same_srv_art =
+        CounterexampleArtifact::from_shrink_signed(&fixed_cfg, &shrunk, fixed_prov, &signing_key)
+            .expect("same-server artifact");
+    let same_srv_path = same_srv_art.save_to_dir(&dir).expect("save same-srv");
+    let meta_only_verdict = replay_counterexample_with_options(
+        &same_srv_path,
+        &build_fixed_meta_only,
+        &paths_fixed_alt_runner,
+        ReplayExecutionOptions {
+            policy: ReplayBuildPolicy::AllowCrossBuildFixVerification,
+            class_b_off: true,
+            guard: GuardControl::Enforced,
+            signing_key: Some(&signing_key),
+        },
+    )
+    .await
+    .expect("same server binary with changed commit/build-id/runner");
+    assert!(
+        matches!(
+            meta_only_verdict,
+            ReplayVerdict::FlakyPass {
+                same_server_binary: true,
+                same_run_metadata: false,
+                keyed_hmac_verified: true,
+                ..
+            }
+        ),
+        "identical server binary passing after commit/build-id/runner change must be FlakyPass, never FixedPass: {meta_only_verdict:?}"
+    );
+
+    cleanup_logged_pids(&pid_log);
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[tokio::test]
 async fn commit_drop_receipt_conflict_409_and_non_idempotent_bot_single_row() {
     use af_journey_runner::fake_cli::FakeProviderSpec;
@@ -878,340 +2253,123 @@ async fn state_model_cli_enforces_fail_closed_hmac_signing_and_zero_secret_expos
     let key_id_a = "c50-cli-key-v1";
     let key_id_b = "c50-cli-key-v2";
     let key_a = ProvenanceSigningKey::new(key_id_a, secret_a.as_bytes().to_vec()).expect("key_a");
-    let canary = ["gh", "p_", &"k".repeat(40)].concat();
-    let private_body = "private-user-prompt-body-7741";
-    let other_sha = other_build_sha(&build_a.run_metadata.commit_sha);
 
-    let legacy_v1_path = dir.join("legacy-v1.json");
-    fs::write(
-        &legacy_v1_path,
-        json!({
-            "schemaVersion": 1,
-            "seed": "0x855",
-            "build": { "commitSha": "a".repeat(40), "buildId": "legacy" }
-        })
-        .to_string(),
-    )
-    .expect("write v1");
-
-    let repro_chain_fut = async {
-        let cli_pid_log = dir.join("cli-replay-proxy-pids.log");
-        let _pid_cleanup = PidLogCleanup(cli_pid_log.clone());
-        let compile_dir = dir.clone();
-        let compile_srv = paths.server_bin.clone();
-        let compile_log = cli_pid_log.clone();
-        let buggy_cli_bin = tokio::task::spawn_blocking(move || {
-            compile_wire_fault_server_proxy(
-                &compile_dir,
-                "cli-replay-buggy-proxy",
-                &compile_srv,
-                &compile_log,
-                None,
-            )
-        })
-        .await
-        .expect("compile cli replay proxy");
-        let mut paths_buggy = paths.clone();
-        paths_buggy.server_bin = buggy_cli_bin;
-        let build_buggy =
-            RuntimeBuildContext::from_runtime(&paths_buggy, None, None).expect("buggy build");
-        let repro_seq = vec![
-            JourneyCommand::CreateBot {
-                slug: "cli-repro-bot".into(),
-                display_name: format!("{private_body} repro {canary}"),
-                actor: ModelActor::Owner,
-            },
-            JourneyCommand::UpdateTone {
-                preset: "concise".into(),
-                actor: ModelActor::MobileReadonly,
-            },
-        ];
-        let af_journey_runner::state_model::RunOutcome::Mismatch(repro_init) =
-            run_sequence_against_real_server(
-                &repro_seq,
-                Surface::Web,
-                &build_buggy,
-                true,
-                GuardControl::Enforced,
-                &paths_buggy,
-            )
-            .await
-        else {
-            panic!("expected readonly mutation mismatch on wire-fault proxy");
-        };
-        assert_eq!(repro_init.code, "READONLY_MUTATION_ALLOWED");
-        let repro_shrink = af_journey_runner::state_model::ShrinkResult {
-            original: repro_seq.clone(),
-            minimal: repro_seq,
-            initial_mismatch: (*repro_init).clone(),
-            minimal_mismatch: *repro_init,
-            shrink_attempts: 1,
-        };
-        let repro_prov = ExecutionProvenance {
-            authority: EvidenceAuthority::ClassARunner,
-            client_kind: ClientExecutionKind::ServerApiContractOnly,
-            server_version: repro_shrink.minimal_mismatch.server_version.clone(),
-            server_bin_sha256: build_buggy.server.server_bin_sha256.clone(),
-            runner_bin_sha256: build_buggy.run_metadata.runner_bin_sha256.clone(),
-            key_id: None,
-        };
-        let repro_cfg = GeneratorConfig {
-            seed: 0x856,
-            surface: Surface::Web,
-            provider: ModelProvider::Claude,
-            length: 2,
-            build: build_buggy.clone(),
-            class_b_off: true,
-        };
-        let repro_artifact = CounterexampleArtifact::from_shrink_signed(
-            &repro_cfg,
-            &repro_shrink,
-            repro_prov,
-            &key_a,
-        )
-        .expect("repro art");
-        let repro_saved = repro_artifact.save_to_dir(&dir).expect("save repro");
-        let repro_file_text = fs::read_to_string(&repro_saved).expect("read repro");
-        assert!(
-            !repro_file_text.contains(&canary),
-            "canary in repro artifact"
-        );
-        assert!(
-            !repro_file_text.contains(private_body),
-            "private body in repro artifact"
-        );
-        assert_no_signing_secret_leak("repro artifact", &repro_file_text, secret_a);
-
-        let replay_reproduced = tokio::process::Command::new(&paths.runner_bin)
-            .env(PROVENANCE_SIGNING_KEY_ENV, secret_a)
-            .env(PROVENANCE_KEY_ID_ENV, key_id_a)
-            .args(["state-model", "--replay"])
-            .arg(&repro_saved)
-            .args(["--class-b-off", "--server-bin"])
-            .arg(&paths_buggy.server_bin)
-            .arg("--migrations-dir")
-            .arg(&paths.migrations_dir)
-            .output()
-            .await
-            .expect("replay reproduced cli");
-        drop(_pid_cleanup);
-        let rep_stdout = String::from_utf8_lossy(&replay_reproduced.stdout);
-        let rep_stderr = String::from_utf8_lossy(&replay_reproduced.stderr);
-        assert_eq!(
-            replay_reproduced.status.code(),
-            Some(i32::from(EXIT_CODE_FAILURE_OR_REPRODUCED)),
-            "stdout={rep_stdout} stderr={rep_stderr}"
-        );
-        assert!(!rep_stdout.contains(&canary), "canary in rep stdout");
-        assert!(!rep_stderr.contains(&canary), "canary in rep stderr");
-        assert!(!rep_stdout.contains(private_body), "body in rep stdout");
-        assert_no_signing_secret_leak("rep stdout", &rep_stdout, secret_a);
-        assert_no_signing_secret_leak("rep stderr", &rep_stderr, secret_a);
-        let rep_json: Value = serde_json::from_str(&rep_stdout).expect("rep json");
-        assert_eq!(rep_json["status"], "reproduced");
-        assert_eq!(rep_json["authority"], "class_a_runner");
-        assert_eq!(rep_json["key_id"], key_id_a);
-        assert_eq!(rep_json["keyed_hmac_verified"], true);
-        let rep_verdict: ReplayVerdict =
-            serde_json::from_str(&rep_stdout).expect("rep ReplayVerdict");
-        rep_verdict
-            .verify_current_run_mac(&key_a)
-            .expect("CLI Reproduced current_run_mac must verify");
-    };
-
-    let main_cli_fut = async {
-        let fast_phase_a_fut = async {
-            let gen_no_key = tokio::process::Command::new(&paths.runner_bin)
-                .env_remove(PROVENANCE_SIGNING_KEY_ENV)
-                .env_remove(PROVENANCE_KEY_ID_ENV)
-                .args([
-                    "state-model",
-                    "--seed",
-                    "0x855",
-                    "--surface",
-                    "web",
-                    "--provider",
-                    "claude",
-                    "--length",
-                    "4",
-                    "--class-b-off",
-                    "--server-bin",
-                ])
-                .arg(&paths.server_bin)
-                .arg("--migrations-dir")
-                .arg(&paths.migrations_dir)
-                .output()
-                .await
-                .expect("gen without key");
-            assert_eq!(
-                gen_no_key.status.code(),
-                Some(i32::from(EXIT_CODE_UNTRUSTED_LOCAL))
-            );
-            assert!(
-                String::from_utf8_lossy(&gen_no_key.stderr).contains(ERR_PROVENANCE_KEY_MISSING)
-            );
-
-            let short_secret = "too-short-key15";
-            let gen_short_key = tokio::process::Command::new(&paths.runner_bin)
-                .env(PROVENANCE_SIGNING_KEY_ENV, short_secret)
-                .env(PROVENANCE_KEY_ID_ENV, key_id_a)
-                .args(["state-model", "--length", "2", "--server-bin"])
-                .arg(&paths.server_bin)
-                .arg("--migrations-dir")
-                .arg(&paths.migrations_dir)
-                .output()
-                .await
-                .expect("gen short key");
-            let short_stderr = String::from_utf8_lossy(&gen_short_key.stderr);
-            assert_eq!(
-                gen_short_key.status.code(),
-                Some(i32::from(EXIT_CODE_SIGNATURE_REJECTED))
-            );
-            assert!(short_stderr.contains(ERR_PROVENANCE_KEY_INVALID));
-            assert_no_signing_secret_leak("short-key stderr", &short_stderr, short_secret);
-
+    let (gen_no_key, gen_short_key, missing_bin_out, invalid_surface_out, gen_signed, shrunk_res) = tokio::join!(
+        {
+            let runner_bin = paths.runner_bin.clone();
+            let server_bin = paths.server_bin.clone();
+            let migrations_dir = paths.migrations_dir.clone();
+            tokio::task::spawn_blocking(move || {
+                Command::new(&runner_bin)
+                    .env_remove(PROVENANCE_SIGNING_KEY_ENV)
+                    .env_remove(PROVENANCE_KEY_ID_ENV)
+                    .args([
+                        "state-model",
+                        "--seed",
+                        "0x855",
+                        "--surface",
+                        "web",
+                        "--provider",
+                        "claude",
+                        "--length",
+                        "4",
+                        "--class-b-off",
+                        "--server-bin",
+                    ])
+                    .arg(&server_bin)
+                    .arg("--migrations-dir")
+                    .arg(&migrations_dir)
+                    .output()
+                    .expect("gen without key")
+            })
+        },
+        {
+            let runner_bin = paths.runner_bin.clone();
+            let server_bin = paths.server_bin.clone();
+            let migrations_dir = paths.migrations_dir.clone();
+            tokio::task::spawn_blocking(move || {
+                Command::new(&runner_bin)
+                    .env(PROVENANCE_SIGNING_KEY_ENV, "too-short-key15")
+                    .env(PROVENANCE_KEY_ID_ENV, key_id_a)
+                    .args(["state-model", "--length", "2", "--server-bin"])
+                    .arg(&server_bin)
+                    .arg("--migrations-dir")
+                    .arg(&migrations_dir)
+                    .output()
+                    .expect("gen short key")
+            })
+        },
+        {
+            let runner_bin = paths.runner_bin.clone();
             let nonexistent_server_bin = dir.join("nonexistent-af-desk-server");
-            let missing_bin_out = tokio::process::Command::new(&paths.runner_bin)
-                .env(PROVENANCE_SIGNING_KEY_ENV, secret_a)
-                .env(PROVENANCE_KEY_ID_ENV, key_id_a)
-                .args(["state-model", "--length", "2", "--server-bin"])
-                .arg(&nonexistent_server_bin)
-                .arg("--migrations-dir")
-                .arg(&paths.migrations_dir)
-                .output()
-                .await
-                .expect("missing server bin");
-            let missing_bin_stderr = String::from_utf8_lossy(&missing_bin_out.stderr);
-            assert_eq!(
-                missing_bin_out.status.code(),
-                Some(i32::from(EXIT_CODE_HARNESS_OR_CONTRACT)),
-                "missing --server-bin must exit 2 (HarnessError), never 1 (Reproduced): {missing_bin_stderr}"
-            );
-            assert_no_signing_secret_leak("missing-bin stderr", &missing_bin_stderr, secret_a);
-
-            let invalid_surface_out = tokio::process::Command::new(&paths.runner_bin)
-                .env(PROVENANCE_SIGNING_KEY_ENV, secret_a)
-                .env(PROVENANCE_KEY_ID_ENV, key_id_a)
-                .args([
-                    "state-model",
-                    "--surface",
-                    "invalid-surface",
-                    "--server-bin",
-                ])
-                .arg(&paths.server_bin)
-                .arg("--migrations-dir")
-                .arg(&paths.migrations_dir)
-                .output()
-                .await
-                .expect("invalid surface");
-            assert_eq!(
-                invalid_surface_out.status.code(),
-                Some(i32::from(EXIT_CODE_HARNESS_OR_CONTRACT)),
-                "invalid --surface must exit 2 (HarnessError), never 1"
-            );
-
-            let v1_out = tokio::process::Command::new(&paths.runner_bin)
-                .env(PROVENANCE_SIGNING_KEY_ENV, secret_a)
-                .env(PROVENANCE_KEY_ID_ENV, key_id_a)
-                .args(["state-model", "--replay"])
-                .arg(&legacy_v1_path)
-                .args([
-                    "--allow-cross-build-fix-verification",
-                    "--class-b-off",
-                    "--server-bin",
-                ])
-                .arg(&alt_server_bin)
-                .arg("--migrations-dir")
-                .arg(&paths.migrations_dir)
-                .output()
-                .await
-                .expect("v1 reject");
-            assert_eq!(
-                v1_out.status.code(),
-                Some(i32::from(EXIT_CODE_HARNESS_OR_CONTRACT))
-            );
-            assert!(String::from_utf8_lossy(&v1_out.stderr).contains(ERR_SCHEMA_V1_UNSUPPORTED));
-
-            let parse_err_out = tokio::process::Command::new(&paths.runner_bin)
-                .env(PROVENANCE_SIGNING_KEY_ENV, secret_a)
-                .env(PROVENANCE_KEY_ID_ENV, key_id_a)
-                .args(["state-model", "--seed", &format!("{canary}-{secret_a}")])
-                .output()
-                .await
-                .expect("cli parse error redaction");
-            assert_eq!(
-                parse_err_out.status.code(),
-                Some(i32::from(EXIT_CODE_HARNESS_OR_CONTRACT))
-            );
-            let parse_stderr = String::from_utf8_lossy(&parse_err_out.stderr);
-            assert!(!parse_stderr.contains(&canary), "canary in parse stderr");
-            assert_no_signing_secret_leak("parse stderr", &parse_stderr, secret_a);
-            assert!(parse_stderr.contains("[REDACTED"), "{parse_stderr}");
-        };
-
-        let gen_signed_fut = async {
-            let gen_signed = tokio::process::Command::new(&paths.runner_bin)
-                .env(PROVENANCE_SIGNING_KEY_ENV, secret_a)
-                .env(PROVENANCE_KEY_ID_ENV, key_id_a)
-                .args([
-                    "state-model",
-                    "--seed",
-                    "0x855",
-                    "--surface",
-                    "web",
-                    "--provider",
-                    "claude",
-                    "--length",
-                    "4",
-                    "--class-b-off",
-                    "--artifact-dir",
-                ])
-                .arg(&dir)
-                .arg("--server-bin")
-                .arg(&paths.server_bin)
-                .arg("--migrations-dir")
-                .arg(&paths.migrations_dir)
-                .output()
-                .await
-                .expect("gen with key");
-            let gen_stdout = String::from_utf8_lossy(&gen_signed.stdout);
-            let gen_stderr = String::from_utf8_lossy(&gen_signed.stderr);
-            assert_eq!(
-                gen_signed.status.code(),
-                Some(i32::from(EXIT_CODE_TRUSTED_PASS)),
-                "stdout={gen_stdout} stderr={gen_stderr}"
-            );
-            assert_no_signing_secret_leak("gen stdout", &gen_stdout, secret_a);
-            assert_no_signing_secret_leak("gen stderr", &gen_stderr, secret_a);
-            let gen_json: Value = serde_json::from_str(&gen_stdout).expect("gen json");
-            assert_eq!(gen_json["status"], "passed");
-            assert_eq!(gen_json["authority"], "class_a_runner");
-            assert_eq!(gen_json["key_id"], key_id_a);
-            assert_eq!(gen_json["keyed_hmac_verified"], true);
-            assert_eq!(gen_json["class_b_off"], true);
-            assert_eq!(gen_json["restart_verified"], true);
-            assert_eq!(gen_json["client_ui_evidence_complete"], false);
-            assert_eq!(
-                gen_json["server"]["serverBinSha256"],
-                build_a.server.server_bin_sha256
-            );
-            assert_eq!(gen_json["current_run_mac"].as_str().map(str::len), Some(64));
-            let gen_report: StateModelRunReport =
-                serde_json::from_str(&gen_stdout).expect("gen StateModelRunReport");
-            gen_report
-                .verify_current_run_mac(&key_a)
-                .expect("CLI passed report current_run_mac must verify");
-        };
-
-        let signed_prep_fut = async {
-            let cfg = GeneratorConfig {
-                seed: 0x855,
-                surface: Surface::Android,
-                provider: ModelProvider::Agy,
-                length: 2,
-                build: build_a.clone(),
-                class_b_off: true,
-            };
+            let migrations_dir = paths.migrations_dir.clone();
+            tokio::task::spawn_blocking(move || {
+                Command::new(&runner_bin)
+                    .env(PROVENANCE_SIGNING_KEY_ENV, secret_a)
+                    .env(PROVENANCE_KEY_ID_ENV, key_id_a)
+                    .args(["state-model", "--length", "2", "--server-bin"])
+                    .arg(&nonexistent_server_bin)
+                    .arg("--migrations-dir")
+                    .arg(&migrations_dir)
+                    .output()
+                    .expect("missing server bin")
+            })
+        },
+        {
+            let runner_bin = paths.runner_bin.clone();
+            let server_bin = paths.server_bin.clone();
+            let migrations_dir = paths.migrations_dir.clone();
+            tokio::task::spawn_blocking(move || {
+                Command::new(&runner_bin)
+                    .env(PROVENANCE_SIGNING_KEY_ENV, secret_a)
+                    .env(PROVENANCE_KEY_ID_ENV, key_id_a)
+                    .args([
+                        "state-model",
+                        "--surface",
+                        "invalid-surface",
+                        "--server-bin",
+                    ])
+                    .arg(&server_bin)
+                    .arg("--migrations-dir")
+                    .arg(&migrations_dir)
+                    .output()
+                    .expect("invalid surface")
+            })
+        },
+        {
+            let runner_bin = paths.runner_bin.clone();
+            let dir = dir.clone();
+            let server_bin = paths.server_bin.clone();
+            let migrations_dir = paths.migrations_dir.clone();
+            tokio::task::spawn_blocking(move || {
+                Command::new(&runner_bin)
+                    .env(PROVENANCE_SIGNING_KEY_ENV, secret_a)
+                    .env(PROVENANCE_KEY_ID_ENV, key_id_a)
+                    .args([
+                        "state-model",
+                        "--seed",
+                        "0x855",
+                        "--surface",
+                        "web",
+                        "--provider",
+                        "claude",
+                        "--length",
+                        "4",
+                        "--class-b-off",
+                        "--artifact-dir",
+                    ])
+                    .arg(&dir)
+                    .arg("--server-bin")
+                    .arg(&server_bin)
+                    .arg("--migrations-dir")
+                    .arg(&migrations_dir)
+                    .output()
+                    .expect("gen with key")
+            })
+        },
+        async {
+            let canary = ["gh", "p_", &"k".repeat(40)].concat();
+            let private_body = "private-user-prompt-body-7741";
             let seq = vec![
                 JourneyCommand::StartSessionTurn {
                     provider: ModelProvider::Agy,
@@ -1251,344 +2409,206 @@ async fn state_model_cli_enforces_fail_closed_hmac_signing_and_zero_secret_expos
                 }
             })
             .await;
-            let provenance = ExecutionProvenance {
-                authority: EvidenceAuthority::ClassARunner,
-                client_kind: ClientExecutionKind::ServerApiContractOnly,
-                server_version: shrunk.minimal_mismatch.server_version.clone(),
-                server_bin_sha256: build_a.server.server_bin_sha256.clone(),
-                runner_bin_sha256: build_a.run_metadata.runner_bin_sha256.clone(),
-                key_id: None,
-            };
-            let signed_artifact =
-                CounterexampleArtifact::from_shrink_signed(&cfg, &shrunk, provenance, &key_a)
-                    .expect("signed artifact");
-            let signed_path = signed_artifact.save_to_dir(&dir).expect("save signed");
-            let signed_raw = fs::read_to_string(&signed_path).expect("read signed");
-            assert_no_signing_secret_leak("signed artifact file", &signed_raw, secret_a);
-            assert!(!signed_raw.contains(&canary), "canary in artifact");
-            assert!(!signed_raw.contains(private_body), "body in artifact");
-            (signed_artifact, signed_path)
-        };
+            (canary, private_body, shrunk)
+        },
+    );
 
-        let ((), (), (signed_artifact, signed_path)) =
-            tokio::join!(fast_phase_a_fut, gen_signed_fut, signed_prep_fut);
+    let gen_no_key = gen_no_key.expect("join gen_no_key");
+    assert_eq!(
+        gen_no_key.status.code(),
+        Some(i32::from(EXIT_CODE_UNTRUSTED_LOCAL))
+    );
+    assert!(String::from_utf8_lossy(&gen_no_key.stderr).contains(ERR_PROVENANCE_KEY_MISSING));
 
-        let mut forged = signed_artifact.clone();
-        forged.provenance_mac = None;
-        forged.provenance.key_id = None;
-        forged.provenance_sha256 = forged.compute_provenance_sha256().expect("rehash forged");
-        let forged_path = dir.join("forged-unsigned.json");
-        fs::write(
-            &forged_path,
-            serde_json::to_vec_pretty(&forged).expect("ser"),
-        )
-        .expect("write forged");
+    let short_secret = "too-short-key15";
+    let gen_short_key = gen_short_key.expect("join gen_short_key");
+    let short_stderr = String::from_utf8_lossy(&gen_short_key.stderr);
+    assert_eq!(
+        gen_short_key.status.code(),
+        Some(i32::from(EXIT_CODE_SIGNATURE_REJECTED))
+    );
+    assert!(short_stderr.contains(ERR_PROVENANCE_KEY_INVALID));
+    assert_no_signing_secret_leak("short-key stderr", &short_stderr, short_secret);
 
-        let mut body_tampered = signed_artifact.clone();
-        body_tampered.mismatch_message.push('Z');
-        let mut hash_tampered = signed_artifact.clone();
-        let last_p = hash_tampered.provenance_sha256.pop().expect("hex");
-        hash_tampered
-            .provenance_sha256
-            .push(if last_p == '0' { '1' } else { '0' });
-        let mut mac_tampered = signed_artifact.clone();
-        let mut m = mac_tampered.provenance_mac.clone().expect("mac");
-        let last_m = m.pop().expect("hex");
-        m.push(if last_m == '0' { '1' } else { '0' });
-        mac_tampered.provenance_mac = Some(m);
+    let missing_bin_out = missing_bin_out.expect("join missing_bin_out");
+    let missing_bin_stderr = String::from_utf8_lossy(&missing_bin_out.stderr);
+    assert_eq!(
+        missing_bin_out.status.code(),
+        Some(i32::from(EXIT_CODE_HARNESS_OR_CONTRACT)),
+        "missing --server-bin must exit 2 (HarnessError), never 1 (Reproduced): {missing_bin_stderr}"
+    );
+    assert_no_signing_secret_leak("missing-bin stderr", &missing_bin_stderr, secret_a);
 
-        let tamper_cases = [
-            (
-                dir.join("tamper-body.json"),
-                "tamper-body.json",
-                body_tampered,
-                ERR_CONTENT_DIGEST_MISMATCH,
-            ),
-            (
-                dir.join("tamper-hash.json"),
-                "tamper-hash.json",
-                hash_tampered,
-                ERR_PROVENANCE_DIGEST_MISMATCH,
-            ),
-            (
-                dir.join("tamper-mac.json"),
-                "tamper-mac.json",
-                mac_tampered,
-                ERR_PROVENANCE_SIGNATURE_INVALID,
-            ),
-        ];
-        for (p, _, mutated, _) in &tamper_cases {
-            fs::write(p, serde_json::to_vec_pretty(mutated).expect("ser")).expect("write");
-        }
+    let invalid_surface_out = invalid_surface_out.expect("join invalid_surface_out");
+    assert_eq!(
+        invalid_surface_out.status.code(),
+        Some(i32::from(EXIT_CODE_HARNESS_OR_CONTRACT)),
+        "invalid --surface must exit 2 (HarnessError), never 1"
+    );
 
-        let flaky_fut = async {
-            let same_srv_diff_meta_flaky = tokio::process::Command::new(&paths.runner_bin)
-                .env(PROVENANCE_SIGNING_KEY_ENV, secret_a)
-                .env(PROVENANCE_KEY_ID_ENV, key_id_a)
-                .args(["state-model", "--replay"])
-                .arg(&signed_path)
-                .args([
-                    "--allow-cross-build-fix-verification",
-                    "--commit-sha",
-                    &other_sha,
-                    "--build-id",
-                    "meta-only-change",
-                    "--class-b-off",
-                    "--server-bin",
-                ])
-                .arg(&paths.server_bin)
-                .arg("--migrations-dir")
-                .arg(&paths.migrations_dir)
-                .output()
-                .await
-                .expect("same server binary changed meta flaky");
-            let flaky_stdout = String::from_utf8_lossy(&same_srv_diff_meta_flaky.stdout);
-            let flaky_stderr = String::from_utf8_lossy(&same_srv_diff_meta_flaky.stderr);
-            assert_eq!(
-                same_srv_diff_meta_flaky.status.code(),
-                Some(i32::from(EXIT_CODE_FLAKY_PASS)),
-                "same server binary must exit 4 even with --commit-sha/--build-id change: stdout={flaky_stdout} stderr={flaky_stderr}"
-            );
-            assert_no_signing_secret_leak("flaky stdout", &flaky_stdout, secret_a);
-            assert_no_signing_secret_leak("flaky stderr", &flaky_stderr, secret_a);
-            assert!(!flaky_stdout.contains(&canary), "canary in stdout");
-            assert!(!flaky_stdout.contains(private_body), "body in stdout");
-            let flaky_json: Value = serde_json::from_str(&flaky_stdout).expect("flaky json");
-            assert_eq!(flaky_json["status"], "flaky_pass");
-            assert_eq!(flaky_json["same_server_binary"], true);
-            assert_eq!(flaky_json["same_run_metadata"], false);
-            assert_eq!(flaky_json["authority"], "class_a_runner");
-            assert_eq!(flaky_json["key_id"], key_id_a);
-            assert_eq!(flaky_json["keyed_hmac_verified"], true);
-            let flaky_verdict: ReplayVerdict =
-                serde_json::from_str(&flaky_stdout).expect("flaky ReplayVerdict");
-            flaky_verdict
-                .verify_current_run_mac(&key_a)
-                .expect("CLI FlakyPass current_run_mac must verify");
-        };
+    let gen_signed = gen_signed.expect("join gen_signed");
+    let gen_stdout = String::from_utf8_lossy(&gen_signed.stdout);
+    let gen_stderr = String::from_utf8_lossy(&gen_signed.stderr);
+    assert_eq!(
+        gen_signed.status.code(),
+        Some(i32::from(EXIT_CODE_TRUSTED_PASS)),
+        "stdout={gen_stdout} stderr={gen_stderr}"
+    );
+    assert_no_signing_secret_leak("gen stdout", &gen_stdout, secret_a);
+    assert_no_signing_secret_leak("gen stderr", &gen_stderr, secret_a);
+    let gen_json: Value = serde_json::from_str(&gen_stdout).expect("gen json");
+    assert_eq!(gen_json["status"], "passed");
+    assert_eq!(gen_json["authority"], "class_a_runner");
+    assert_eq!(gen_json["key_id"], key_id_a);
+    assert_eq!(gen_json["keyed_hmac_verified"], true);
+    assert_eq!(gen_json["class_b_off"], true);
+    assert_eq!(gen_json["restart_verified"], true);
+    assert_eq!(gen_json["client_ui_evidence_complete"], false);
+    assert_eq!(
+        gen_json["server"]["serverBinSha256"],
+        build_a.server.server_bin_sha256
+    );
+    assert_eq!(gen_json["current_run_mac"].as_str().map(str::len), Some(64));
+    let gen_report: StateModelRunReport =
+        serde_json::from_str(&gen_stdout).expect("gen StateModelRunReport");
+    gen_report
+        .verify_current_run_mac(&key_a)
+        .expect("CLI passed report current_run_mac must verify");
 
-        let pos_fixed_fut = async {
-            let pos_fixed = tokio::process::Command::new(&paths.runner_bin)
-                .env(PROVENANCE_SIGNING_KEY_ENV, secret_a)
-                .env(PROVENANCE_KEY_ID_ENV, key_id_a)
-                .args(["state-model", "--replay"])
-                .arg(&signed_path)
-                .args([
-                    "--allow-cross-build-fix-verification",
-                    "--class-b-off",
-                    "--server-bin",
-                ])
-                .arg(&alt_server_bin)
-                .arg("--migrations-dir")
-                .arg(&paths.migrations_dir)
-                .output()
-                .await
-                .expect("positive fixed cli");
-            let fixed_stdout = String::from_utf8_lossy(&pos_fixed.stdout);
-            let fixed_stderr = String::from_utf8_lossy(&pos_fixed.stderr);
-            assert_eq!(
-                pos_fixed.status.code(),
-                Some(i32::from(EXIT_CODE_TRUSTED_PASS)),
-                "stdout={fixed_stdout} stderr={fixed_stderr}"
-            );
-            assert_no_signing_secret_leak("pos_fixed stdout", &fixed_stdout, secret_a);
-            assert_no_signing_secret_leak("pos_fixed stderr", &fixed_stderr, secret_a);
-            let fixed_json: Value = serde_json::from_str(&fixed_stdout).expect("fixed json");
-            assert_eq!(fixed_json["status"], "fixed_pass");
-            assert_eq!(fixed_json["authority"], "class_a_runner");
-            assert_eq!(fixed_json["key_id"], key_id_a);
-            assert_eq!(fixed_json["same_server_binary"], false);
-            assert_eq!(fixed_json["keyed_hmac_verified"], true);
-            assert_eq!(
-                fixed_json["confirmation_runs_passed"],
-                FIX_CONFIRMATION_RUNS
-            );
-            assert_eq!(
-                fixed_json["artifact_content_sha256"],
-                signed_artifact.content_sha256
-            );
-            assert_eq!(
-                fixed_json["saved_server"]["serverBinSha256"],
-                build_a.server.server_bin_sha256
-            );
-            assert_ne!(
-                fixed_json["replay_server"]["serverBinSha256"],
-                build_a.server.server_bin_sha256
-            );
-            assert_eq!(
-                fixed_json["current_run_mac"].as_str().map(str::len),
-                Some(64)
-            );
-            let fixed_verdict: ReplayVerdict =
-                serde_json::from_str(&fixed_stdout).expect("fixed ReplayVerdict");
-            fixed_verdict
-                .verify_current_run_mac(&key_a)
-                .expect("CLI FixedPass current_run_mac must verify");
-        };
+    let (canary, private_body, shrunk) = shrunk_res;
+    let cfg = GeneratorConfig {
+        seed: 0x855,
+        surface: Surface::Android,
+        provider: ModelProvider::Agy,
+        length: 2,
+        build: build_a.clone(),
+        class_b_off: true,
+    };
+    let provenance = ExecutionProvenance {
+        authority: EvidenceAuthority::ClassARunner,
+        client_kind: ClientExecutionKind::ServerApiContractOnly,
+        server_version: shrunk.minimal_mismatch.server_version.clone(),
+        server_bin_sha256: build_a.server.server_bin_sha256.clone(),
+        runner_bin_sha256: build_a.run_metadata.runner_bin_sha256.clone(),
+        key_id: None,
+    };
+    let signed_artifact =
+        CounterexampleArtifact::from_shrink_signed(&cfg, &shrunk, provenance, &key_a)
+            .expect("signed artifact");
+    let signed_path = signed_artifact.save_to_dir(&dir).expect("save signed");
+    let signed_raw = fs::read_to_string(&signed_path).expect("read signed");
+    assert_no_signing_secret_leak("signed artifact file", &signed_raw, secret_a);
+    assert!(!signed_raw.contains(&canary), "canary in artifact");
+    assert!(!signed_raw.contains(private_body), "body in artifact");
 
-        let key_rejects_fut = async {
-            let ce1_missing_key = tokio::process::Command::new(&paths.runner_bin)
-                .env_remove(PROVENANCE_SIGNING_KEY_ENV)
-                .env_remove(PROVENANCE_KEY_ID_ENV)
-                .args(["state-model", "--replay"])
-                .arg(&signed_path)
-                .args([
-                    "--allow-cross-build-fix-verification",
-                    "--class-b-off",
-                    "--server-bin",
-                ])
-                .arg(&alt_server_bin)
-                .arg("--migrations-dir")
-                .arg(&paths.migrations_dir)
-                .output()
-                .await
-                .expect("ce1 missing key");
-            assert_eq!(
-                ce1_missing_key.status.code(),
-                Some(i32::from(EXIT_CODE_UNTRUSTED_LOCAL))
-            );
-            assert!(
-                String::from_utf8_lossy(&ce1_missing_key.stderr)
-                    .contains(ERR_PROVENANCE_KEY_MISSING)
-            );
+    let mut forged = signed_artifact.clone();
+    forged.provenance_mac = None;
+    forged.provenance.key_id = None;
+    forged.provenance_sha256 = forged.compute_provenance_sha256().expect("rehash forged");
+    let forged_path = dir.join("forged-unsigned.json");
+    fs::write(
+        &forged_path,
+        serde_json::to_vec_pretty(&forged).expect("ser"),
+    )
+    .expect("write forged");
 
-            let ce2a_wrong_id = tokio::process::Command::new(&paths.runner_bin)
-                .env(PROVENANCE_SIGNING_KEY_ENV, secret_b)
-                .env(PROVENANCE_KEY_ID_ENV, key_id_b)
-                .args(["state-model", "--replay"])
-                .arg(&signed_path)
-                .args([
-                    "--allow-cross-build-fix-verification",
-                    "--class-b-off",
-                    "--server-bin",
-                ])
-                .arg(&alt_server_bin)
-                .arg("--migrations-dir")
-                .arg(&paths.migrations_dir)
-                .output()
-                .await
-                .expect("ce2a wrong key id");
-            let ce2a_stderr = String::from_utf8_lossy(&ce2a_wrong_id.stderr);
-            assert_eq!(
-                ce2a_wrong_id.status.code(),
-                Some(i32::from(EXIT_CODE_SIGNATURE_REJECTED))
-            );
-            assert!(ce2a_stderr.contains(ERR_PROVENANCE_KEY_MISMATCH));
-            assert_no_signing_secret_leak("ce2a stderr", &ce2a_stderr, secret_b);
+    let mut body_tampered = signed_artifact.clone();
+    body_tampered.mismatch_message.push('Z');
+    let mut hash_tampered = signed_artifact.clone();
+    let last_p = hash_tampered.provenance_sha256.pop().expect("hex");
+    hash_tampered
+        .provenance_sha256
+        .push(if last_p == '0' { '1' } else { '0' });
+    let mut mac_tampered = signed_artifact.clone();
+    let mut m = mac_tampered.provenance_mac.clone().expect("mac");
+    let last_m = m.pop().expect("hex");
+    m.push(if last_m == '0' { '1' } else { '0' });
+    mac_tampered.provenance_mac = Some(m);
+    let body_tampered_path = dir.join("tamper-body.json");
+    fs::write(
+        &body_tampered_path,
+        serde_json::to_vec_pretty(&body_tampered).expect("ser"),
+    )
+    .expect("write");
+    let hash_tampered_path = dir.join("tamper-hash.json");
+    fs::write(
+        &hash_tampered_path,
+        serde_json::to_vec_pretty(&hash_tampered).expect("ser"),
+    )
+    .expect("write");
+    let mac_tampered_path = dir.join("tamper-mac.json");
+    fs::write(
+        &mac_tampered_path,
+        serde_json::to_vec_pretty(&mac_tampered).expect("ser"),
+    )
+    .expect("write");
 
-            let ce2b_wrong_secret = tokio::process::Command::new(&paths.runner_bin)
-                .env(PROVENANCE_SIGNING_KEY_ENV, secret_b)
-                .env(PROVENANCE_KEY_ID_ENV, key_id_a)
-                .args(["state-model", "--replay"])
-                .arg(&signed_path)
-                .args([
-                    "--allow-cross-build-fix-verification",
-                    "--class-b-off",
-                    "--server-bin",
-                ])
-                .arg(&alt_server_bin)
-                .arg("--migrations-dir")
-                .arg(&paths.migrations_dir)
-                .output()
-                .await
-                .expect("ce2b wrong secret");
-            let ce2b_stderr = String::from_utf8_lossy(&ce2b_wrong_secret.stderr);
-            assert_eq!(
-                ce2b_wrong_secret.status.code(),
-                Some(i32::from(EXIT_CODE_SIGNATURE_REJECTED))
-            );
-            assert!(ce2b_stderr.contains(ERR_PROVENANCE_SIGNATURE_INVALID));
-            assert_no_signing_secret_leak("ce2b stderr", &ce2b_stderr, secret_b);
-        };
+    let legacy_v1_path = dir.join("legacy-v1.json");
+    fs::write(
+        &legacy_v1_path,
+        json!({
+            "schemaVersion": 1,
+            "seed": "0x855",
+            "build": { "commitSha": "a".repeat(40), "buildId": "legacy" }
+        })
+        .to_string(),
+    )
+    .expect("write v1");
 
-        let forged_and_mode_fut = async {
-            for with_key in [false, true] {
-                let mut cmd = tokio::process::Command::new(&paths.runner_bin);
-                if with_key {
-                    cmd.env(PROVENANCE_SIGNING_KEY_ENV, secret_a)
-                        .env(PROVENANCE_KEY_ID_ENV, key_id_a);
-                } else {
-                    cmd.env_remove(PROVENANCE_SIGNING_KEY_ENV)
-                        .env_remove(PROVENANCE_KEY_ID_ENV);
-                }
-                let out = cmd
-                    .args(["state-model", "--replay"])
-                    .arg(&forged_path)
-                    .args([
-                        "--allow-cross-build-fix-verification",
-                        "--class-b-off",
-                        "--server-bin",
-                    ])
-                    .arg(&alt_server_bin)
-                    .arg("--migrations-dir")
-                    .arg(&paths.migrations_dir)
-                    .output()
-                    .await
-                    .expect("ce3 forged");
-                assert_eq!(
-                    out.status.code(),
-                    Some(i32::from(EXIT_CODE_SIGNATURE_REJECTED))
-                );
-                let stderr = String::from_utf8_lossy(&out.stderr);
-                assert!(
-                    stderr.contains(ERR_PROVENANCE_SIGNATURE_MISSING),
-                    "{stderr}"
-                );
-                assert_no_signing_secret_leak("ce3 stderr", &stderr, secret_a);
-            }
+    let other_sha = other_build_sha(&build_a.run_metadata.commit_sha);
+    let dup_seq = vec![
+        JourneyCommand::CreateBot {
+            slug: "cli-dup-409".into(),
+            display_name: format!("{private_body} dup {canary}"),
+            actor: ModelActor::Owner,
+        },
+        JourneyCommand::CreateBot {
+            slug: "cli-dup-409".into(),
+            display_name: format!("{private_body} dup {canary}"),
+            actor: ModelActor::Owner,
+        },
+    ];
 
-            let replay_mode_mismatch = tokio::process::Command::new(&paths.runner_bin)
-                .env(PROVENANCE_SIGNING_KEY_ENV, secret_a)
-                .env(PROVENANCE_KEY_ID_ENV, key_id_a)
-                .args(["state-model", "--replay"])
-                .arg(&signed_path)
-                .arg("--server-bin")
-                .arg(&paths.server_bin)
-                .arg("--migrations-dir")
-                .arg(&paths.migrations_dir)
-                .output()
-                .await
-                .expect("replay class_b mismatch cli");
-            assert_eq!(
-                replay_mode_mismatch.status.code(),
-                Some(i32::from(EXIT_CODE_HARNESS_OR_CONTRACT))
-            );
-            let mode_stderr = String::from_utf8_lossy(&replay_mode_mismatch.stderr);
-            assert!(
-                mode_stderr.contains(ERR_CLASS_B_MODE_MISMATCH),
-                "{mode_stderr}"
-            );
-
-            let replay_meta_mismatch = tokio::process::Command::new(&paths.runner_bin)
-                .env(PROVENANCE_SIGNING_KEY_ENV, secret_a)
-                .env(PROVENANCE_KEY_ID_ENV, key_id_a)
-                .args(["state-model", "--replay"])
-                .arg(&signed_path)
-                .args(["--class-b-off", "--commit-sha", &other_sha, "--server-bin"])
-                .arg(&paths.server_bin)
-                .arg("--migrations-dir")
-                .arg(&paths.migrations_dir)
-                .output()
-                .await
-                .expect("replay meta mismatch cli");
-            assert_eq!(
-                replay_meta_mismatch.status.code(),
-                Some(i32::from(EXIT_CODE_HARNESS_OR_CONTRACT))
-            );
-            let meta_stderr = String::from_utf8_lossy(&replay_meta_mismatch.stderr);
-            assert!(
-                meta_stderr.contains(ERR_REPLAY_METADATA_MISMATCH),
-                "{meta_stderr}"
-            );
-        };
-
-        let tamper_fut = async {
-            for (p, name, _, expected_err) in &tamper_cases {
-                let out = tokio::process::Command::new(&paths.runner_bin)
+    let (same_srv_diff_meta_flaky, pos_fixed, dup_enforced, repro_res, ce_wave) = tokio::join!(
+        {
+            let runner_bin = paths.runner_bin.clone();
+            let signed_path = signed_path.clone();
+            let other_sha = other_sha.clone();
+            let server_bin = paths.server_bin.clone();
+            let migrations_dir = paths.migrations_dir.clone();
+            tokio::task::spawn_blocking(move || {
+                Command::new(&runner_bin)
                     .env(PROVENANCE_SIGNING_KEY_ENV, secret_a)
                     .env(PROVENANCE_KEY_ID_ENV, key_id_a)
                     .args(["state-model", "--replay"])
-                    .arg(p)
+                    .arg(&signed_path)
+                    .args([
+                        "--allow-cross-build-fix-verification",
+                        "--commit-sha",
+                        &other_sha,
+                        "--build-id",
+                        "meta-only-change",
+                        "--class-b-off",
+                        "--server-bin",
+                    ])
+                    .arg(&server_bin)
+                    .arg("--migrations-dir")
+                    .arg(&migrations_dir)
+                    .output()
+                    .expect("same server binary changed meta flaky")
+            })
+        },
+        {
+            let runner_bin = paths.runner_bin.clone();
+            let signed_path = signed_path.clone();
+            let alt_server_bin = alt_server_bin.clone();
+            let migrations_dir = paths.migrations_dir.clone();
+            tokio::task::spawn_blocking(move || {
+                Command::new(&runner_bin)
+                    .env(PROVENANCE_SIGNING_KEY_ENV, secret_a)
+                    .env(PROVENANCE_KEY_ID_ENV, key_id_a)
+                    .args(["state-model", "--replay"])
+                    .arg(&signed_path)
                     .args([
                         "--allow-cross-build-fix-verification",
                         "--class-b-off",
@@ -1596,30 +2616,469 @@ async fn state_model_cli_enforces_fail_closed_hmac_signing_and_zero_secret_expos
                     ])
                     .arg(&alt_server_bin)
                     .arg("--migrations-dir")
-                    .arg(&paths.migrations_dir)
+                    .arg(&migrations_dir)
                     .output()
-                    .await
-                    .expect("ce4 tamper");
-                let stderr = String::from_utf8_lossy(&out.stderr);
+                    .expect("positive fixed cli")
+            })
+        },
+        run_sequence_against_real_server(
+            &dup_seq,
+            Surface::Web,
+            &build_a,
+            true,
+            GuardControl::Enforced,
+            &paths,
+        ),
+        async {
+            let cli_pid_log = dir.join("cli-replay-proxy-pids.log");
+            let buggy_cli_bin = {
+                let dir = dir.clone();
+                let server_bin = paths.server_bin.clone();
+                let cli_pid_log = cli_pid_log.clone();
+                tokio::task::spawn_blocking(move || {
+                    compile_wire_fault_server_proxy(
+                        &dir,
+                        "cli-replay-buggy-proxy",
+                        &server_bin,
+                        &cli_pid_log,
+                        None,
+                    )
+                })
+                .await
+                .expect("join compile proxy")
+            };
+            let mut paths_buggy = paths.clone();
+            paths_buggy.server_bin = buggy_cli_bin;
+            let build_buggy =
+                RuntimeBuildContext::from_runtime(&paths_buggy, None, None).expect("buggy build");
+            let repro_seq = vec![
+                JourneyCommand::CreateBot {
+                    slug: "cli-repro-bot".into(),
+                    display_name: format!("{private_body} repro {canary}"),
+                    actor: ModelActor::Owner,
+                },
+                JourneyCommand::UpdateTone {
+                    preset: "concise".into(),
+                    actor: ModelActor::MobileReadonly,
+                },
+            ];
+            let af_journey_runner::state_model::RunOutcome::Mismatch(repro_init) =
+                run_sequence_against_real_server(
+                    &repro_seq,
+                    Surface::Web,
+                    &build_buggy,
+                    true,
+                    GuardControl::Enforced,
+                    &paths_buggy,
+                )
+                .await
+            else {
+                cleanup_logged_pids(&cli_pid_log);
+                panic!("expected readonly mutation mismatch on wire-fault proxy");
+            };
+            assert_eq!(repro_init.code, "READONLY_MUTATION_ALLOWED");
+            let repro_shrink = af_journey_runner::state_model::ShrinkResult {
+                original: repro_seq.clone(),
+                minimal: repro_seq,
+                initial_mismatch: (*repro_init).clone(),
+                minimal_mismatch: *repro_init,
+                shrink_attempts: 1,
+            };
+            let repro_prov = ExecutionProvenance {
+                authority: EvidenceAuthority::ClassARunner,
+                client_kind: ClientExecutionKind::ServerApiContractOnly,
+                server_version: repro_shrink.minimal_mismatch.server_version.clone(),
+                server_bin_sha256: build_buggy.server.server_bin_sha256.clone(),
+                runner_bin_sha256: build_buggy.run_metadata.runner_bin_sha256.clone(),
+                key_id: None,
+            };
+            let repro_cfg = GeneratorConfig {
+                seed: 0x856,
+                surface: Surface::Web,
+                provider: ModelProvider::Claude,
+                length: 2,
+                build: build_buggy.clone(),
+                class_b_off: true,
+            };
+            let repro_artifact = CounterexampleArtifact::from_shrink_signed(
+                &repro_cfg,
+                &repro_shrink,
+                repro_prov,
+                &key_a,
+            )
+            .expect("repro art");
+            let repro_saved = repro_artifact.save_to_dir(&dir).expect("save repro");
+            let repro_file_text = fs::read_to_string(&repro_saved).expect("read repro");
+            assert!(
+                !repro_file_text.contains(&canary),
+                "canary in repro artifact"
+            );
+            assert!(
+                !repro_file_text.contains(private_body),
+                "private body in repro artifact"
+            );
+            assert_no_signing_secret_leak("repro artifact", &repro_file_text, secret_a);
+            let runner_bin = paths.runner_bin.clone();
+            let migrations_dir = paths.migrations_dir.clone();
+            let buggy_server_bin = paths_buggy.server_bin.clone();
+            let replay_reproduced = tokio::task::spawn_blocking(move || {
+                Command::new(&runner_bin)
+                    .env(PROVENANCE_SIGNING_KEY_ENV, secret_a)
+                    .env(PROVENANCE_KEY_ID_ENV, key_id_a)
+                    .args(["state-model", "--replay"])
+                    .arg(&repro_saved)
+                    .args(["--class-b-off", "--server-bin"])
+                    .arg(&buggy_server_bin)
+                    .arg("--migrations-dir")
+                    .arg(&migrations_dir)
+                    .output()
+                    .expect("replay reproduced cli")
+            })
+            .await
+            .expect("join replay_reproduced");
+            cleanup_logged_pids(&cli_pid_log);
+            replay_reproduced
+        },
+        {
+            let runner_bin = paths.runner_bin.clone();
+            let signed_path = signed_path.clone();
+            let forged_path = forged_path.clone();
+            let body_tampered_path = body_tampered_path.clone();
+            let hash_tampered_path = hash_tampered_path.clone();
+            let mac_tampered_path = mac_tampered_path.clone();
+            let legacy_v1_path = legacy_v1_path.clone();
+            let server_bin = paths.server_bin.clone();
+            let alt_server_bin = alt_server_bin.clone();
+            let migrations_dir = paths.migrations_dir.clone();
+            let other_sha = other_sha.clone();
+            let canary = canary.clone();
+            tokio::task::spawn_blocking(move || {
+                let ce1_missing_key = Command::new(&runner_bin)
+                    .env_remove(PROVENANCE_SIGNING_KEY_ENV)
+                    .env_remove(PROVENANCE_KEY_ID_ENV)
+                    .args(["state-model", "--replay"])
+                    .arg(&signed_path)
+                    .args([
+                        "--allow-cross-build-fix-verification",
+                        "--class-b-off",
+                        "--server-bin",
+                    ])
+                    .arg(&alt_server_bin)
+                    .arg("--migrations-dir")
+                    .arg(&migrations_dir)
+                    .output()
+                    .expect("ce1 missing key");
                 assert_eq!(
-                    out.status.code(),
+                    ce1_missing_key.status.code(),
+                    Some(i32::from(EXIT_CODE_UNTRUSTED_LOCAL))
+                );
+                assert!(
+                    String::from_utf8_lossy(&ce1_missing_key.stderr)
+                        .contains(ERR_PROVENANCE_KEY_MISSING)
+                );
+
+                let ce2a_wrong_id = Command::new(&runner_bin)
+                    .env(PROVENANCE_SIGNING_KEY_ENV, secret_b)
+                    .env(PROVENANCE_KEY_ID_ENV, key_id_b)
+                    .args(["state-model", "--replay"])
+                    .arg(&signed_path)
+                    .args([
+                        "--allow-cross-build-fix-verification",
+                        "--class-b-off",
+                        "--server-bin",
+                    ])
+                    .arg(&alt_server_bin)
+                    .arg("--migrations-dir")
+                    .arg(&migrations_dir)
+                    .output()
+                    .expect("ce2a wrong key id");
+                let ce2a_stderr = String::from_utf8_lossy(&ce2a_wrong_id.stderr);
+                assert_eq!(
+                    ce2a_wrong_id.status.code(),
                     Some(i32::from(EXIT_CODE_SIGNATURE_REJECTED))
                 );
-                assert!(stderr.contains(expected_err), "{name}: {stderr}");
-                assert_no_signing_secret_leak(name, &stderr, secret_a);
-            }
-        };
+                assert!(ce2a_stderr.contains(ERR_PROVENANCE_KEY_MISMATCH));
+                assert_no_signing_secret_leak("ce2a stderr", &ce2a_stderr, secret_b);
 
-        tokio::join!(
-            flaky_fut,
-            pos_fixed_fut,
-            key_rejects_fut,
-            forged_and_mode_fut,
-            tamper_fut,
-        );
-    };
+                let ce2b_wrong_secret = Command::new(&runner_bin)
+                    .env(PROVENANCE_SIGNING_KEY_ENV, secret_b)
+                    .env(PROVENANCE_KEY_ID_ENV, key_id_a)
+                    .args(["state-model", "--replay"])
+                    .arg(&signed_path)
+                    .args([
+                        "--allow-cross-build-fix-verification",
+                        "--class-b-off",
+                        "--server-bin",
+                    ])
+                    .arg(&alt_server_bin)
+                    .arg("--migrations-dir")
+                    .arg(&migrations_dir)
+                    .output()
+                    .expect("ce2b wrong secret");
+                let ce2b_stderr = String::from_utf8_lossy(&ce2b_wrong_secret.stderr);
+                assert_eq!(
+                    ce2b_wrong_secret.status.code(),
+                    Some(i32::from(EXIT_CODE_SIGNATURE_REJECTED))
+                );
+                assert!(ce2b_stderr.contains(ERR_PROVENANCE_SIGNATURE_INVALID));
+                assert_no_signing_secret_leak("ce2b stderr", &ce2b_stderr, secret_b);
 
-    tokio::join!(repro_chain_fut, main_cli_fut);
+                for with_key in [false, true] {
+                    let mut cmd = Command::new(&runner_bin);
+                    if with_key {
+                        cmd.env(PROVENANCE_SIGNING_KEY_ENV, secret_a)
+                            .env(PROVENANCE_KEY_ID_ENV, key_id_a);
+                    } else {
+                        cmd.env_remove(PROVENANCE_SIGNING_KEY_ENV)
+                            .env_remove(PROVENANCE_KEY_ID_ENV);
+                    }
+                    let out = cmd
+                        .args(["state-model", "--replay"])
+                        .arg(&forged_path)
+                        .args([
+                            "--allow-cross-build-fix-verification",
+                            "--class-b-off",
+                            "--server-bin",
+                        ])
+                        .arg(&alt_server_bin)
+                        .arg("--migrations-dir")
+                        .arg(&migrations_dir)
+                        .output()
+                        .expect("ce3 forged");
+                    assert_eq!(
+                        out.status.code(),
+                        Some(i32::from(EXIT_CODE_SIGNATURE_REJECTED))
+                    );
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    assert!(
+                        stderr.contains(ERR_PROVENANCE_SIGNATURE_MISSING),
+                        "{stderr}"
+                    );
+                    assert_no_signing_secret_leak("ce3 stderr", &stderr, secret_a);
+                }
+
+                for (name, p, expected_err) in [
+                    (
+                        "tamper-body.json",
+                        &body_tampered_path,
+                        ERR_CONTENT_DIGEST_MISMATCH,
+                    ),
+                    (
+                        "tamper-hash.json",
+                        &hash_tampered_path,
+                        ERR_PROVENANCE_DIGEST_MISMATCH,
+                    ),
+                    (
+                        "tamper-mac.json",
+                        &mac_tampered_path,
+                        ERR_PROVENANCE_SIGNATURE_INVALID,
+                    ),
+                ] {
+                    let out = Command::new(&runner_bin)
+                        .env(PROVENANCE_SIGNING_KEY_ENV, secret_a)
+                        .env(PROVENANCE_KEY_ID_ENV, key_id_a)
+                        .args(["state-model", "--replay"])
+                        .arg(p)
+                        .args([
+                            "--allow-cross-build-fix-verification",
+                            "--class-b-off",
+                            "--server-bin",
+                        ])
+                        .arg(&alt_server_bin)
+                        .arg("--migrations-dir")
+                        .arg(&migrations_dir)
+                        .output()
+                        .expect("ce4 tamper");
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    assert_eq!(
+                        out.status.code(),
+                        Some(i32::from(EXIT_CODE_SIGNATURE_REJECTED))
+                    );
+                    assert!(stderr.contains(expected_err), "{name}: {stderr}");
+                    assert_no_signing_secret_leak(name, &stderr, secret_a);
+                }
+
+                let v1_out = Command::new(&runner_bin)
+                    .env(PROVENANCE_SIGNING_KEY_ENV, secret_a)
+                    .env(PROVENANCE_KEY_ID_ENV, key_id_a)
+                    .args(["state-model", "--replay"])
+                    .arg(&legacy_v1_path)
+                    .args([
+                        "--allow-cross-build-fix-verification",
+                        "--class-b-off",
+                        "--server-bin",
+                    ])
+                    .arg(&alt_server_bin)
+                    .arg("--migrations-dir")
+                    .arg(&migrations_dir)
+                    .output()
+                    .expect("v1 reject");
+                assert_eq!(
+                    v1_out.status.code(),
+                    Some(i32::from(EXIT_CODE_HARNESS_OR_CONTRACT))
+                );
+                assert!(
+                    String::from_utf8_lossy(&v1_out.stderr).contains(ERR_SCHEMA_V1_UNSUPPORTED)
+                );
+
+                let replay_mode_mismatch = Command::new(&runner_bin)
+                    .env(PROVENANCE_SIGNING_KEY_ENV, secret_a)
+                    .env(PROVENANCE_KEY_ID_ENV, key_id_a)
+                    .args(["state-model", "--replay"])
+                    .arg(&signed_path)
+                    .arg("--server-bin")
+                    .arg(&server_bin)
+                    .arg("--migrations-dir")
+                    .arg(&migrations_dir)
+                    .output()
+                    .expect("replay class_b mismatch cli");
+                assert_eq!(
+                    replay_mode_mismatch.status.code(),
+                    Some(i32::from(EXIT_CODE_HARNESS_OR_CONTRACT))
+                );
+                let mode_stderr = String::from_utf8_lossy(&replay_mode_mismatch.stderr);
+                assert!(
+                    mode_stderr.contains(ERR_CLASS_B_MODE_MISMATCH),
+                    "{mode_stderr}"
+                );
+
+                let replay_meta_mismatch = Command::new(&runner_bin)
+                    .env(PROVENANCE_SIGNING_KEY_ENV, secret_a)
+                    .env(PROVENANCE_KEY_ID_ENV, key_id_a)
+                    .args(["state-model", "--replay"])
+                    .arg(&signed_path)
+                    .args(["--class-b-off", "--commit-sha", &other_sha, "--server-bin"])
+                    .arg(&server_bin)
+                    .arg("--migrations-dir")
+                    .arg(&migrations_dir)
+                    .output()
+                    .expect("replay meta mismatch cli");
+                assert_eq!(
+                    replay_meta_mismatch.status.code(),
+                    Some(i32::from(EXIT_CODE_HARNESS_OR_CONTRACT))
+                );
+                let meta_stderr = String::from_utf8_lossy(&replay_meta_mismatch.stderr);
+                assert!(
+                    meta_stderr.contains(ERR_REPLAY_METADATA_MISMATCH),
+                    "{meta_stderr}"
+                );
+
+                let parse_err_out = Command::new(&runner_bin)
+                    .env(PROVENANCE_SIGNING_KEY_ENV, secret_a)
+                    .env(PROVENANCE_KEY_ID_ENV, key_id_a)
+                    .args(["state-model", "--seed", &format!("{canary}-{secret_a}")])
+                    .output()
+                    .expect("cli parse error redaction");
+                assert_eq!(
+                    parse_err_out.status.code(),
+                    Some(i32::from(EXIT_CODE_HARNESS_OR_CONTRACT))
+                );
+                let parse_stderr = String::from_utf8_lossy(&parse_err_out.stderr);
+                assert!(!parse_stderr.contains(&canary), "canary in parse stderr");
+                assert_no_signing_secret_leak("parse stderr", &parse_stderr, secret_a);
+                assert!(parse_stderr.contains("[REDACTED"), "{parse_stderr}");
+            })
+        },
+    );
+    ce_wave.expect("join ce_wave");
+
+    let same_srv_diff_meta_flaky = same_srv_diff_meta_flaky.expect("join flaky");
+    let flaky_stdout = String::from_utf8_lossy(&same_srv_diff_meta_flaky.stdout);
+    let flaky_stderr = String::from_utf8_lossy(&same_srv_diff_meta_flaky.stderr);
+    assert_eq!(
+        same_srv_diff_meta_flaky.status.code(),
+        Some(i32::from(EXIT_CODE_FLAKY_PASS)),
+        "same server binary must exit 4 even with --commit-sha/--build-id change: stdout={flaky_stdout} stderr={flaky_stderr}"
+    );
+    assert_no_signing_secret_leak("flaky stdout", &flaky_stdout, secret_a);
+    assert_no_signing_secret_leak("flaky stderr", &flaky_stderr, secret_a);
+    assert!(!flaky_stdout.contains(&canary), "canary in stdout");
+    assert!(!flaky_stdout.contains(private_body), "body in stdout");
+    let flaky_json: Value = serde_json::from_str(&flaky_stdout).expect("flaky json");
+    assert_eq!(flaky_json["status"], "flaky_pass");
+    assert_eq!(flaky_json["same_server_binary"], true);
+    assert_eq!(flaky_json["same_run_metadata"], false);
+    assert_eq!(flaky_json["authority"], "class_a_runner");
+    assert_eq!(flaky_json["key_id"], key_id_a);
+    assert_eq!(flaky_json["keyed_hmac_verified"], true);
+    let flaky_verdict: ReplayVerdict =
+        serde_json::from_str(&flaky_stdout).expect("flaky ReplayVerdict");
+    flaky_verdict
+        .verify_current_run_mac(&key_a)
+        .expect("CLI FlakyPass current_run_mac must verify");
+
+    let pos_fixed = pos_fixed.expect("join pos_fixed");
+    let fixed_stdout = String::from_utf8_lossy(&pos_fixed.stdout);
+    let fixed_stderr = String::from_utf8_lossy(&pos_fixed.stderr);
+    assert_eq!(
+        pos_fixed.status.code(),
+        Some(i32::from(EXIT_CODE_TRUSTED_PASS)),
+        "stdout={fixed_stdout} stderr={fixed_stderr}"
+    );
+    assert_no_signing_secret_leak("pos_fixed stdout", &fixed_stdout, secret_a);
+    assert_no_signing_secret_leak("pos_fixed stderr", &fixed_stderr, secret_a);
+    let fixed_json: Value = serde_json::from_str(&fixed_stdout).expect("fixed json");
+    assert_eq!(fixed_json["status"], "fixed_pass");
+    assert_eq!(fixed_json["authority"], "class_a_runner");
+    assert_eq!(fixed_json["key_id"], key_id_a);
+    assert_eq!(fixed_json["same_server_binary"], false);
+    assert_eq!(fixed_json["keyed_hmac_verified"], true);
+    assert_eq!(
+        fixed_json["confirmation_runs_passed"],
+        FIX_CONFIRMATION_RUNS
+    );
+    assert_eq!(
+        fixed_json["artifact_content_sha256"],
+        signed_artifact.content_sha256
+    );
+    assert_eq!(
+        fixed_json["saved_server"]["serverBinSha256"],
+        build_a.server.server_bin_sha256
+    );
+    assert_ne!(
+        fixed_json["replay_server"]["serverBinSha256"],
+        build_a.server.server_bin_sha256
+    );
+    assert_eq!(
+        fixed_json["current_run_mac"].as_str().map(str::len),
+        Some(64)
+    );
+    let fixed_verdict: ReplayVerdict =
+        serde_json::from_str(&fixed_stdout).expect("fixed ReplayVerdict");
+    fixed_verdict
+        .verify_current_run_mac(&key_a)
+        .expect("CLI FixedPass current_run_mac must verify");
+
+    assert!(
+        matches!(
+            dup_enforced,
+            af_journey_runner::state_model::RunOutcome::Pass { .. }
+        ),
+        "duplicate POST /api/bots must return 409 Conflict under enforced guard: {dup_enforced:?}"
+    );
+
+    let replay_reproduced = repro_res;
+    let rep_stdout = String::from_utf8_lossy(&replay_reproduced.stdout);
+    let rep_stderr = String::from_utf8_lossy(&replay_reproduced.stderr);
+    assert_eq!(
+        replay_reproduced.status.code(),
+        Some(i32::from(EXIT_CODE_FAILURE_OR_REPRODUCED)),
+        "stdout={rep_stdout} stderr={rep_stderr}"
+    );
+    assert!(!rep_stdout.contains(&canary), "canary in rep stdout");
+    assert!(!rep_stderr.contains(&canary), "canary in rep stderr");
+    assert!(!rep_stdout.contains(private_body), "body in rep stdout");
+    assert_no_signing_secret_leak("rep stdout", &rep_stdout, secret_a);
+    assert_no_signing_secret_leak("rep stderr", &rep_stderr, secret_a);
+    let rep_json: Value = serde_json::from_str(&rep_stdout).expect("rep json");
+    assert_eq!(rep_json["status"], "reproduced");
+    assert_eq!(rep_json["authority"], "class_a_runner");
+    assert_eq!(rep_json["key_id"], key_id_a);
+    assert_eq!(rep_json["keyed_hmac_verified"], true);
+    let rep_verdict: ReplayVerdict = serde_json::from_str(&rep_stdout).expect("rep ReplayVerdict");
+    rep_verdict
+        .verify_current_run_mac(&key_a)
+        .expect("CLI Reproduced current_run_mac must verify");
     let _ = fs::remove_dir_all(&dir);
 }
 

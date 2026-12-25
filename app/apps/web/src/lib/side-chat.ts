@@ -10,25 +10,59 @@ import { useLayoutStore } from "@/stores/layout";
 import { useTranscriptsStore } from "@/stores/transcripts";
 import { useClient } from "./api";
 import { isCapabilityAvailable, useCapabilities } from "./capabilities";
+import { isSafelyFocusable } from "./focus-safety";
 import { useI18n } from "./i18n";
 import { createOfflineApiError, isClientDisconnected } from "./offline-guard";
 import { useProjectArchived, useSessionLookup, useSnapshotData } from "./queries";
 
 let parentAfterSheet: string | null = null;
+let sheetOpener: HTMLElement | null = null;
 
 export function returnToParentComposer(parentId: string, from: HTMLElement) {
   const inSheet = from.closest('[data-slot="sheet-content"]') !== null;
   parentAfterSheet = inSheet ? parentId : null;
-  useLayoutStore.setState({ rightSheetOpen: false });
-  if (!inSheet) useComposerStore.getState().requestPendingFocus(parentId, "side_chat");
+  if (inSheet) {
+    useLayoutStore.getState().toggleRight(false, parentId);
+  } else {
+    useLayoutStore.setState({ rightSheetOpen: false });
+    useComposerStore.getState().requestPendingFocus(parentId, "side_chat");
+  }
 }
 
-export function focusParentAfterSheet(event: Event) {
+export function rememberSheetOpener(event?: Event) {
+  const active =
+    typeof document !== "undefined" && document.activeElement instanceof HTMLElement
+      ? document.activeElement
+      : null;
+  const insideSheet =
+    event?.currentTarget instanceof Element
+      ? event.currentTarget.contains(active)
+      : Boolean(active?.closest('[data-slot="sheet-content"]'));
+  sheetOpener =
+    active && active !== document.body && active !== document.documentElement && !insideSheet
+      ? active
+      : null;
+}
+
+export function focusParentAfterSheet(event: Event, fallbackParentId?: string) {
   const parentId = parentAfterSheet;
+  const opener = sheetOpener;
   parentAfterSheet = null;
-  if (!parentId) return;
+  sheetOpener = null;
+  if (parentId) {
+    event.preventDefault();
+    useComposerStore.getState().requestPendingFocus(parentId, "side_chat");
+    return;
+  }
+  if (!fallbackParentId || useLayoutStore.getState().activeRightSessionId !== fallbackParentId) {
+    return;
+  }
   event.preventDefault();
-  useComposerStore.getState().requestPendingFocus(parentId, "side_chat");
+  if (isSafelyFocusable(opener)) {
+    opener.focus({ preventScroll: true });
+    return;
+  }
+  useComposerStore.getState().requestPendingFocus(fallbackParentId, "side_chat");
 }
 
 function useSideChatBlock(session: Session): string | null {

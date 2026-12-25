@@ -11,6 +11,9 @@ import {
   isAgentEnvelope,
   PersonalAssistNoticeEnvelope as PersonalAssistNoticeEnvelopeSchema,
   type RawEventEnvelope,
+  RoomProgressEnvelope as RoomProgressEnvelopeSchema,
+  type RoomProgressEvent,
+  type Session,
   type Snapshot,
   TurnProgressEnvelope as TurnProgressEnvelopeSchema,
 } from "@codeden/contracts";
@@ -21,11 +24,13 @@ import {
   resetBotChatProgressStore,
 } from "@/components/bots/bot-chat-progress";
 import { isBotChatRowTerminal } from "@/components/bots/bot-chat-state";
+import { unifiedConnectorsQuery } from "@/components/channels/unified-connectors";
 import { usageKeys } from "@/components/usage/api";
 import {
   sessionWorkItemsHistoryKey,
   sessionWorkItemsKey,
 } from "@/components/workbench/work-items-api";
+import { invalidateGithubQueries } from "@/lib/github-checks";
 import { useBotConversationStopStore } from "@/stores/bot-conversation-stop";
 import { purgePersistedComposerDrafts } from "@/stores/composer";
 import {
@@ -38,11 +43,12 @@ import { useTranscriptsStore } from "@/stores/transcripts";
 import type { CodeDenClient } from "./api/client";
 import { ApiRequestError, normalizeConnectionId } from "./api/http";
 import { providerAccountsKey } from "./api/provider-accounts-api";
-import { syncSessionQueries } from "./archived-sessions";
+import { syncSessionQueries, withSnapshotProjectId } from "./archived-sessions";
 import { invalidateAutomations, isAutomationEvent } from "./automations";
 import { isCapabilityAvailable } from "./capabilities";
 import { applyRoomCardRealtimeEvent, decisionKeys } from "./decision-queries";
 import { invalidateFactory } from "./factory";
+import { isActive } from "./format";
 import { startHostHeartbeat } from "./host-connection";
 import {
   beginPersonalAssistCapabilityRevalidation,
@@ -69,7 +75,7 @@ import {
   onSwarmBatchFrame,
   refreshActiveSwarmBatches,
 } from "./swarm-batch-events";
-import { invalidatePendingToolApprovals, sessionToolApprovalsKey } from "./tool-approvals";
+import { invalidatePendingToolApprovals, invalidateSessionToolApprovals } from "./tool-approvals";
 import { recordTurnProgress, resetTurnProgress } from "./turn-progress";
 import { updatesKey } from "./updates";
 
@@ -79,17 +85,82 @@ type BotChatMessageListener = (event: BotChatMessageEvent) => void;
 type WorkflowLifecycleListener = (event: {
   readonly type: string;
   readonly workflowRunId?: string;
+  readonly workflowId?: string;
   readonly botId?: string;
 }) => void;
+type ChannelEventListener = (event: {
+  readonly type: string;
+  readonly botId?: string;
+  readonly connectorId?: string;
+}) => void;
+type RoomProgressListener = (event: RoomProgressEvent) => void;
 const GITHUB_EVENTS = new Set<string>(GITHUB_EVENT_TYPES);
 const WORKFLOW_LIFECYCLE_EVENTS = new Set<string>([
   "workflow.run.created",
+  "workflow.run.completed",
   "workflow.delegation.verified",
   "workflow.run.needs_you",
   "workflow.run.failed",
   "workflow.run.cancelled",
   "workflow.handoff.completed",
+  "workflow.definition.created",
+  "workflow.definition.updated",
+  "workflow.definition.deleted",
+  "workflow.model_handoff.claimed",
+  "workflow.model_handoff.failed",
+  "workflow.model_handoff.needs_you",
+  "workflow.model_handoff.succeeded",
 ]);
+const CHANNEL_EVENTS = new Set<string>([
+  "connector.created",
+  "connector.updated",
+  "connector.upserted",
+  "connector.deleted",
+  "connector.enabled",
+  "connector.disabled",
+  "connector.send_requested",
+  "connector.send_executed",
+  "connector.send_failed",
+  "connector.synced",
+  "connector.sync_failed",
+  "connector.tested",
+  "connector.test_failed",
+  "channel_ticket.created",
+  "channel_ticket.consumed",
+  "channel_ticket.revoked",
+  "channel_ticket.delivery_claimed",
+  "channel_ticket.delivery_completed",
+  "channel_ticket.delivered",
+  "channel_ticket.delivery_failed",
+  "channel_ticket.delivery_indeterminate",
+  "bot.channel_binding.deleted",
+]);
+
+function hasSessionLimitResume(data: unknown): boolean {
+  if (!data || typeof data !== "object" || !("session" in data)) return false;
+  const session = data.session;
+  return Boolean(
+    session &&
+      typeof session === "object" &&
+      "limitResume" in session &&
+      session.limitResume != null,
+  );
+}
+
+export function invalidateLimitResumeSessions(queryClient: QueryClient): void {
+  const transcripts = useTranscriptsStore.getState().byId;
+  void queryClient.invalidateQueries({
+    predicate: (query) => {
+      if (query.queryKey[0] !== "session") return false;
+      const sessionId = query.queryKey[1];
+      if (typeof sessionId !== "string") return false;
+      return (
+        (Object.hasOwn(transcripts, sessionId) && transcripts[sessionId]?.limitResume != null) ||
+        hasSessionLimitResume(query.state.data)
+      );
+    },
+  });
+}
 
 function providerViews(): readonly QueryKey[] {
   return [snapshotKey, setupKey, providerAccountsKey, usageKeys.limits];
@@ -103,6 +174,8 @@ const listeners = new Set<EnvelopeListener>();
 const botListeners = new Set<BotEventListener>();
 const botChatMessageListeners = new Set<BotChatMessageListener>();
 const workflowLifecycleListeners = new Set<WorkflowLifecycleListener>();
+const channelListeners = new Set<ChannelEventListener>();
+const roomProgressListeners = new Set<RoomProgressListener>();
 
 /** Subscribe to every parsed live event (toasts, notifications, cache invalidation). */
 export function onLiveEvent(listener: EnvelopeListener): () => void {
@@ -115,6 +188,16 @@ export function onWorkflowLifecycleEvent(listener: WorkflowLifecycleListener): (
   return () => workflowLifecycleListeners.delete(listener);
 }
 
+export function onChannelEvent(listener: ChannelEventListener): () => void {
+  channelListeners.add(listener);
+  return () => channelListeners.delete(listener);
+}
+
+export function onRoomProgressEvent(listener: RoomProgressListener): () => void {
+  roomProgressListeners.add(listener);
+  return () => roomProgressListeners.delete(listener);
+}
+
 export function onBotEvent(listener: BotEventListener): () => void {
   botListeners.add(listener);
   return () => botListeners.delete(listener);
@@ -125,9 +208,9 @@ export function onBotChatMessageEvent(listener: BotChatMessageListener): () => v
   return () => botChatMessageListeners.delete(listener);
 }
 
-export function dispatchBotEvent(event: BotRealtimeEvent): void {
+export function dispatchBotEvent(event: BotRealtimeEvent): BotRealtimeEvent | undefined {
   const parsed = BotRealtimeEventSchema.safeParse(event);
-  if (!parsed.success) return;
+  if (!parsed.success) return undefined;
   if (parsed.data.type === "bot.chat.done") {
     recordBotChatTerminal(
       parsed.data.payload.botId,
@@ -143,6 +226,11 @@ export function dispatchBotEvent(event: BotRealtimeEvent): void {
       );
   }
   for (const listener of botListeners) listener(parsed.data);
+  return parsed.data;
+}
+
+function sessionUsageChanged(prev: Session | undefined, next: Session): boolean {
+  return prev?.status !== next.status || !isActive(next.status);
 }
 
 /** Queries that depend on a session's working tree, refreshed when it changes. */
@@ -162,9 +250,14 @@ function invalidateWorkbench(queryClient: QueryClient, env: EventEnvelope): void
     env.payload.item.kind === "conflict"
   )
     void queryClient.invalidateQueries({ queryKey: ["conflicts"] });
-  if (env.type === "session.created" || env.type === "session.updated")
+  if (
+    env.type === "session.created" ||
+    env.type === "session.updated" ||
+    env.type === "session.archived" ||
+    env.type === "session.deleted"
+  )
     void queryClient.invalidateQueries({ queryKey: ["project-status"] });
-  if (GITHUB_EVENTS.has(env.type)) void queryClient.invalidateQueries({ queryKey: ["github"] });
+  if (GITHUB_EVENTS.has(env.type)) void invalidateGithubQueries(queryClient);
   if (env.type === "qa.result") void queryClient.invalidateQueries({ queryKey: ["qa"] });
   if (env.type === "message.queued" || env.type === "message.dequeued") {
     const id =
@@ -183,9 +276,7 @@ function invalidateWorkbench(queryClient: QueryClient, env: EventEnvelope): void
     env.type === "session.tool_approval.resolved"
   ) {
     const id = env.payload.sessionId || env.sessionId;
-    if (id) {
-      void queryClient.invalidateQueries({ queryKey: sessionToolApprovalsKey(id) });
-    }
+    if (id) invalidateSessionToolApprovals(queryClient, id);
     invalidatePendingToolApprovals(queryClient);
   }
 }
@@ -462,6 +553,16 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
       recordBotChatProgress(event);
       return;
     }
+    const roomProgress = RoomProgressEnvelopeSchema.safeParse(raw);
+    if (roomProgress.success) {
+      const event: RoomProgressEvent = {
+        type: roomProgress.data.type,
+        payload: roomProgress.data.payload,
+        ts: roomProgress.data.ts,
+      };
+      for (const listener of roomProgressListeners) listener(event);
+      return;
+    }
     const botChatMessage = BotChatMessageEnvelopeSchema.safeParse(raw);
     if (botChatMessage.success) {
       const env = botChatMessage.data;
@@ -504,11 +605,38 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
           : undefined;
       const workflowRunId =
         typeof payload?.workflowRunId === "string" ? payload.workflowRunId : undefined;
+      const workflowId = typeof payload?.workflowId === "string" ? payload.workflowId : undefined;
       for (const listener of workflowLifecycleListeners) {
         listener({
           type: raw.type,
           workflowRunId,
+          workflowId,
           botId: typeof payload?.botId === "string" ? payload.botId : undefined,
+        });
+      }
+      return;
+    }
+    if (typeof raw.type === "string" && CHANNEL_EVENTS.has(raw.type)) {
+      if (typeof raw.seq === "number" && raw.seq > conn().seq) {
+        conn().setSeq(raw.seq);
+      }
+      const payload =
+        raw.payload && typeof raw.payload === "object"
+          ? (raw.payload as Record<string, unknown>)
+          : undefined;
+      if (raw.type.startsWith("connector.") || raw.type === "bot.channel_binding.deleted") {
+        void queryClient.invalidateQueries({ queryKey: unifiedConnectorsQuery.queryKey });
+      }
+      for (const listener of channelListeners) {
+        listener({
+          type: raw.type,
+          botId: typeof payload?.botId === "string" ? payload.botId : undefined,
+          connectorId:
+            typeof payload?.connectorId === "string"
+              ? payload.connectorId
+              : typeof payload?.id === "string"
+                ? payload.id
+                : undefined,
         });
       }
       return;
@@ -526,7 +654,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
       }
       return;
     }
-    const env = parsed.data;
+    const env = withSnapshotProjectId(queryClient, parsed.data);
     if (env.type === "bot.chat.done") {
       recordBotChatTerminal(
         env.payload.botId,
@@ -545,13 +673,25 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
       if (env.payload.type === "session.updated" && env.payload.commands !== undefined) {
         void queryClient.invalidateQueries({ queryKey: ["commands", env.sessionId] });
       }
+      if (
+        env.payload.type === "turn.completed" ||
+        env.payload.type === "turn.failed" ||
+        env.payload.type === "turn.interrupted"
+      ) {
+        void queryClient.invalidateQueries({ queryKey: usageKeys.session(env.sessionId) });
+      }
     } else {
-      const prevSession =
-        env.type === "session.updated"
-          ? queryClient
-              .getQueryData<Snapshot>(snapshotKey)
-              ?.sessions.find((s) => s.id === env.payload.session.id)
-          : undefined;
+      const targetSessionId =
+        env.type === "session.updated" || env.type === "session.archived"
+          ? env.payload.session.id
+          : env.type === "session.deleted"
+            ? env.payload.sessionId
+            : undefined;
+      const prevSession = targetSessionId
+        ? queryClient
+            .getQueryData<Snapshot>(snapshotKey)
+            ?.sessions.find((s) => s.id === targetSessionId)
+        : undefined;
       queryClient.setQueryData(snapshotKey, (s: Snapshot | undefined) =>
         s ? applyDomainEvent(s, env) : s,
       );
@@ -566,6 +706,25 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
       ) {
         void queryClient.invalidateQueries({ queryKey: ["commands", env.payload.session.id] });
       }
+      if (
+        (env.type === "session.updated" || env.type === "session.archived") &&
+        sessionUsageChanged(prevSession, env.payload.session)
+      ) {
+        void queryClient.invalidateQueries({ queryKey: usageKeys.session(env.payload.session.id) });
+      }
+      if (env.type === "session.deleted") {
+        useTranscriptsStore.getState().removeSession(env.payload.sessionId);
+        void queryClient.removeQueries({ queryKey: usageKeys.session(env.payload.sessionId) });
+      }
+      if (
+        env.type === "bot.dashboard.previewed" ||
+        env.type === "bot.dashboard.confirmed" ||
+        env.type === "bot.dashboard.deleted" ||
+        env.type === "bot.dashboard.restored" ||
+        env.type === "bot.dashboard.revoked"
+      ) {
+        void queryClient.invalidateQueries({ queryKey: ["bot-dashboard", env.payload.botId] });
+      }
       syncSessionQueries(queryClient, env, prevSession);
       invalidateWorkbench(queryClient, env);
       invalidateAutomations(queryClient, env);
@@ -574,6 +733,11 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
         void queryClient.invalidateQueries({ queryKey: snapshotKey });
         void queryClient.invalidateQueries({ queryKey: ["settings", "feature-status"] });
         void queryClient.invalidateQueries({ queryKey: ["lsp-status"] });
+        void queryClient.invalidateQueries({ queryKey: usageKeys.sessions });
+        invalidateLimitResumeSessions(queryClient);
+      }
+      if (env.type === "bot.estop_changed") {
+        invalidateLimitResumeSessions(queryClient);
       }
       if (env.type === "provider.limit_reached") {
         const known = queryClient.getQueryData<Snapshot>(snapshotKey);
@@ -583,6 +747,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
           turnId: limitedTurns.get(env.payload.sessionId),
           sessionAccountId: session && (session.accountId ?? null),
         });
+        void queryClient.invalidateQueries({ queryKey: ["session", env.payload.sessionId] });
       }
       if (env.type === "provider.failover" || env.type === "provider.limit_reached") {
         void queryClient.invalidateQueries({ queryKey: providerAccountsKey });
@@ -785,9 +950,13 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
         case "inbox":
           applyLiveInbox(queryClient, msg);
           break;
-        case "bot_event":
-          dispatchBotEvent(msg.event);
+        case "bot_event": {
+          const event = dispatchBotEvent(msg.event);
+          if (event?.type === "bot.estop_changed") {
+            invalidateLimitResumeSessions(queryClient);
+          }
           break;
+        }
         case "events":
           for (const e of msg.events) {
             if (

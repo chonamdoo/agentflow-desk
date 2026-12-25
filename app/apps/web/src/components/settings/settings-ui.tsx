@@ -9,6 +9,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { type ReactNode, useRef } from "react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
+import { usageKeys } from "@/components/usage/api";
 import { useClient } from "@/lib/api";
 import { ApiRequestError } from "@/lib/api/http";
 import { formatCompactionThresholdError } from "@/lib/compact-session";
@@ -102,6 +103,7 @@ export function useSettings(): {
         queryClient.refetchQueries({ queryKey: snapshotKey }),
         queryClient.refetchQueries({ queryKey: featureStatusKey }),
         queryClient.invalidateQueries({ queryKey: ["lsp-status"] }),
+        queryClient.invalidateQueries({ queryKey: usageKeys.sessions }),
       ]);
     },
     onError: async (e) => {

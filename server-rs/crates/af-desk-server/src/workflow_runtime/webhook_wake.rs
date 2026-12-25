@@ -23,7 +23,7 @@ use crate::bot_chat_runner::{
     prepare_bot_chat_turn, register_active_bot_turn,
 };
 use crate::event_hub::{Batch4State, sync_db_events_and_notify};
-use crate::routes_batch1::run_db;
+use crate::http_primitives::run_db;
 use crate::routes_batch3::Batch3State;
 
 pub const CONNECTOR_WEBHOOK_RATE_LIMIT_PER_MIN: usize = 60;
@@ -507,7 +507,7 @@ pub fn spawn_webhook_wake_worker(
     let make_real_runner = || {
         Arc::new(RealBotWebhookWakeRunner::new(BotChatRuntime {
             db: Arc::clone(&db),
-            state: Arc::clone(&state),
+            state: Arc::clone(&state.bot),
             realtime: Arc::clone(&realtime),
             data_dir: data_dir.clone(),
         })) as Arc<dyn WebhookWakeRunner>
@@ -551,7 +551,7 @@ pub fn spawn_webhook_wake_worker(
         runner,
         format!("wh-wake-{}", new_uuid()),
     ));
-    let notify = Arc::clone(&state.webhook_wake_notify);
+    let notify = Arc::clone(&state.bot.webhook_wake_notify);
     let sem = Arc::new(tokio::sync::Semaphore::new(4));
     let spawn_one_by_one = |worker: &Arc<WebhookWakeWorker>, sem: &Arc<tokio::sync::Semaphore>| {
         let w = Arc::clone(worker);
