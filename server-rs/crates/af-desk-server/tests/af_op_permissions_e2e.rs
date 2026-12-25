@@ -9,6 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use af_desk_server::config::{Config, HostMode};
 use af_desk_server::git_env::command_std_without_git_env;
+use af_desk_server::providers::SupportedProvider;
 use af_desk_server::server::{RunningServer, spawn_server_with_isolated_discovery};
 use http::{Method, Request, StatusCode};
 use http_body_util::{BodyExt, Full};
@@ -24,6 +25,8 @@ const OTHER_RUN_ID: &str = "019a1b2c-3d4e-7f80-9123-456789abcdf0";
 const APPROVAL_RUN_ID: &str = "019a1b2c-3d4e-7f80-9123-456789abcdf2";
 const OTHER_APPROVAL_RUN_ID: &str = "019a1b2c-3d4e-7f80-9123-456789abcdf3";
 const UNKNOWN_RUN_ID: &str = "019a1b2c-3d4e-7f80-9123-456789abcdf1";
+const PR_HEAD: &str = "0123456789abcdef0123456789abcdef01234567";
+const NEW_PR_HEAD: &str = "89abcdef0123456789abcdef0123456789abcdef";
 const REQUEST_ID: &str = "5b3c1d2e-8f9a-4b0c-9d1e-2f3a4b5c6d7e";
 const HOST_ID: &str = "11111111-1111-4111-8111-111111111111";
 const BACKGROUND_CALLS: [&str; 7] = [
@@ -368,6 +371,17 @@ case "$1" in
   state-root) echo '{{"resolved":"{root}/state"}}' ;;
   status) /bin/cat "{root}/board.json" ;;
   project) echo '{{"project":{{"id":"proj-new","path":"'"$3"'"}}}}' ;;
+  merge)
+    [ -f "{root}/github-head" ] || {{ echo '{{"ok":true}}'; exit 0; }}
+    "{root}/bin/gh" pr merge 1 --match-head-commit "$5" || {{
+      echo 'af: sha_mismatch: the PR head is not the confirmed commit' >&2
+      exit 2
+    }}
+    [ "$("{root}/bin/gh" pr view 1)" = MERGED ] || {{
+      echo 'af: merge_unconfirmed: could not confirm the merge' >&2
+      exit 4
+    }}
+    echo '{{"ok":true}}' ;;
   *) echo '{{"ok":true}}' ;;
 esac
 "#,
@@ -376,6 +390,19 @@ esac
     );
     fs::write(&bin, script).expect("fake af");
     fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).expect("chmod fake af");
+    let gh = root.join("bin/gh");
+    let script = format!(
+        r#"#!/bin/sh
+printf '%s\n' "$*" >> "{root}/gh.log"
+case "$2" in
+  merge) [ "$5" = "$(/bin/cat "{root}/github-head")" ] ;;
+  view) /bin/cat "{root}/github-state" ;;
+esac
+"#,
+        root = root.display(),
+    );
+    fs::write(&gh, script).expect("fake gh");
+    fs::set_permissions(&gh, fs::Permissions::from_mode(0o755)).expect("chmod fake gh");
     fs::write(
         data_dir.join("tools.lock.json"),
         json!({ "schema": 1, "af": { "path": bin } }).to_string(),
@@ -408,7 +435,6 @@ fn project_requests(project: &Value) -> Vec<(&'static str, Value)> {
         "unhold",
         "approve",
         "decide",
-        "merge",
         "retro",
         "reconcile",
         "abort-run",
@@ -418,6 +444,10 @@ fn project_requests(project: &Value) -> Vec<(&'static str, Value)> {
     .map(|op| (op, json!({ "project": project, "run": RUN_ID })))
     .collect();
     requests.extend([
+        (
+            "merge",
+            json!({ "project": project, "run": RUN_ID, "expect": PR_HEAD }),
+        ),
         ("hold", json!({ "project": project, "mode": "pause" })),
         (
             "abort",
@@ -455,9 +485,10 @@ fn every_request() -> Vec<(&'static str, Value)> {
 
 fn expected_args(op: &str) -> Vec<&'static str> {
     match op {
-        "publish" | "pause" | "resume" | "unhold" | "approve" | "decide" | "merge" | "retro" => {
+        "publish" | "pause" | "resume" | "unhold" | "approve" | "decide" | "retro" => {
             vec!["--run", RUN_ID]
         }
+        "merge" => vec!["--run", RUN_ID, "--expect", PR_HEAD],
         "reconcile" => vec!["reconcile", "--project", "proj-a", "--run", RUN_ID],
         "abort-run" => vec!["abort", "--run", RUN_ID],
         "close" => vec!["reconcile", "--run", RUN_ID, "--end-workers"],
@@ -517,6 +548,97 @@ async fn phones_run_the_same_af_ops_as_an_owner() {
         assert!(wrong.is_empty(), "{name}: {wrong:#?}");
         h.stop().await;
     }
+}
+
+#[tokio::test]
+async fn phones_start_the_workflow_they_picked_in_allowed_projects() {
+    let h = Harness::start("picked-flow").await;
+    let restricted = h.phone("mobile:standard", Some(json!(["proj-a"]))).await;
+    let starts = || -> Vec<String> {
+        h.calls()
+            .into_iter()
+            .filter(|call| call.contains("|[start]"))
+            .collect()
+    };
+    let flows = ["full-feature", ".agent-flow/compositions/mine.yaml"];
+    for caller in [
+        owner(),
+        h.phone("mobile:standard", None).await,
+        restricted.clone(),
+    ] {
+        for flow in flows {
+            for provider in [Value::Null, json!("claude"), json!("codex")] {
+                let before = starts().len();
+                let body = json!({
+                    "project": "proj-a",
+                    "task": "t",
+                    "composition": flow,
+                    "provider": provider,
+                });
+                let (status, response) = h.af(&caller, "start", body.clone()).await;
+                assert_eq!(status, StatusCode::OK, "{body}: {response}");
+                let started = starts().split_off(before);
+                assert_eq!(started.len(), 1, "{body}: {started:?}");
+                assert!(
+                    started[0].starts_with(&h.call(true, &h.repo_a, &["start"])),
+                    "{started:?}"
+                );
+                assert!(
+                    started[0].contains(&format!("[--composition][{flow}]")),
+                    "{started:?}"
+                );
+            }
+        }
+    }
+    let providers = SupportedProvider::ALL
+        .iter()
+        .map(|provider| {
+            let capabilities = &provider.descriptor().capabilities;
+            (provider.id(), capabilities.af_coding_delegation)
+        })
+        .chain([("first-seen-model", false)]);
+    for (provider, delegates) in providers {
+        let mut answers = Vec::new();
+        for caller in [owner(), restricted.clone()] {
+            let before = starts().len();
+            let body = json!({
+                "project": "proj-a",
+                "task": "t",
+                "composition": flows[0],
+                "provider": provider,
+            });
+            let (status, response) = h.af(&caller, "start", body).await;
+            let started = starts().split_off(before);
+            assert_eq!(
+                status == StatusCode::OK,
+                delegates,
+                "{provider}: {response}"
+            );
+            assert_eq!(started.len(), usize::from(delegates), "{provider}");
+            answers.push((status, response["error"]["code"].clone()));
+        }
+        assert_eq!(answers[0], answers[1], "{provider}");
+    }
+    let before = starts();
+    let readonly = h.phone("mobile:readonly", None).await;
+    for flow in flows {
+        let elsewhere = json!({ "project": "proj-b", "task": "t", "composition": flow });
+        assert_refused(
+            "another project",
+            &h.af(&restricted, "start", elsewhere).await,
+            StatusCode::FORBIDDEN,
+            "project_forbidden",
+        );
+        let body = json!({ "project": "proj-a", "task": "t", "composition": flow });
+        assert_refused(
+            "readonly",
+            &h.af(&readonly, "start", body).await,
+            StatusCode::FORBIDDEN,
+            "forbidden",
+        );
+    }
+    assert_eq!(starts(), before);
+    h.stop().await;
 }
 
 #[tokio::test]
@@ -634,6 +756,214 @@ async fn restricted_phones_cannot_leave_their_project() {
 }
 
 #[tokio::test]
+async fn a_dash_leading_task_reaches_af_as_text() {
+    let h = Harness::start("dash-task").await;
+    for caller in [
+        owner(),
+        h.ssh_owner().await,
+        h.phone("mobile:standard", None).await,
+        h.phone("mobile:standard", Some(json!(["proj-a"]))).await,
+    ] {
+        for op in ["start", "pm-start"] {
+            for (task, sent) in [
+                ("fix login", "fix login"),
+                ("- fix login", "할 일:\n- fix login"),
+                (
+                    "--exec-arg=--dangerously-skip-permissions",
+                    "할 일:\n--exec-arg=--dangerously-skip-permissions",
+                ),
+            ] {
+                let _ = fs::remove_file(&h.log);
+                let body = json!({ "project": "proj-a", "request_id": REQUEST_ID, "task": task });
+                let (status, response) = h.af(&caller, op, body).await;
+                assert_eq!(status, StatusCode::OK, "{op} {task}: {response}");
+                let log = fs::read_to_string(&h.log).expect("af log");
+                assert!(log.contains(&format!("[{sent}]\n")), "{op} {task}: {log}");
+                assert!(!log.contains(&format!("[{task}]")) || task == sent, "{log}");
+            }
+        }
+    }
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_dash_leading_task_is_the_same_text_for_every_provider() {
+    let h = Harness::start("dash-task-provider").await;
+    let phone = h.phone("mobile:standard", None).await;
+    let registered = SupportedProvider::ALL.map(|provider| {
+        let refusal = (!provider.descriptor().capabilities.af_coding_delegation)
+            .then_some("unsupported_af_coding_provider");
+        (Some(provider.id()), refusal)
+    });
+    let unseen = [(None, None), (Some("local-llm"), Some("invalid_provider"))];
+    for (provider, refusal) in registered.into_iter().chain(unseen) {
+        for caller in [owner(), phone.clone()] {
+            let _ = fs::remove_file(&h.log);
+            let mut body =
+                json!({ "project": "proj-a", "request_id": REQUEST_ID, "task": "- fix login" });
+            if let Some(provider) = provider {
+                body["provider"] = json!(provider);
+            }
+            let (status, response) = h.af(&caller, "start", body).await;
+            let log = fs::read_to_string(&h.log).unwrap_or_default();
+            if let Some(code) = refusal {
+                assert!(status.is_client_error(), "{provider:?}: {response}");
+                assert_eq!(response["error"]["code"], code, "{provider:?}: {response}");
+                assert!(!log.contains(REQUEST_ID), "{provider:?}: {log}");
+            } else {
+                assert_eq!(status, StatusCode::OK, "{provider:?}: {response}");
+                assert!(
+                    log.contains("[할 일:\n- fix login]\n"),
+                    "{provider:?}: {log}"
+                );
+            }
+        }
+    }
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_run_not_on_the_board_yet_only_runs_inside_the_allowed_project() {
+    let h = Harness::start("new-run").await;
+    let restricted = h.phone("mobile:standard", Some(json!(["proj-a"]))).await;
+    for op in ["pause", "resume", "publish", "decide", "retro"] {
+        let body = json!({ "project": "proj-a", "run": UNKNOWN_RUN_ID });
+        let (status, response) = h.af(&restricted, op, body).await;
+        assert_eq!(status, StatusCode::OK, "{op}: {response}");
+        assert_eq!(
+            h.calls().last(),
+            Some(&h.call(true, &h.repo_a, &[op, "--run", UNKNOWN_RUN_ID]))
+        );
+        let before = h.calls();
+        for body in [
+            json!({ "run": UNKNOWN_RUN_ID }),
+            json!({ "project": "proj-b", "run": UNKNOWN_RUN_ID }),
+        ] {
+            let response = h.af(&restricted, op, body).await;
+            assert_refused(op, &response, StatusCode::FORBIDDEN, "project_forbidden");
+        }
+        assert_eq!(h.calls(), before);
+    }
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn class_b_off_refuses_a_dash_leading_task_and_starts_the_rest() {
+    if std::env::var("AFDESK_B_OFF").as_deref() != Ok("1") {
+        let rerun = command_std_without_git_env(std::env::current_exe().expect("test binary"))
+            .args([
+                "--exact",
+                "class_b_off_refuses_a_dash_leading_task_and_starts_the_rest",
+                "--nocapture",
+            ])
+            .env("AFDESK_B_OFF", "1")
+            .output()
+            .expect("run with class B off");
+        let text = String::from_utf8_lossy(&rerun.stdout);
+        assert!(
+            rerun.status.success() && text.contains("1 passed"),
+            "{text}\n{}",
+            String::from_utf8_lossy(&rerun.stderr)
+        );
+        return;
+    }
+    let h = Harness::start("class-b-off").await;
+    let phone = h.phone("mobile:standard", None).await;
+    for caller in [owner(), phone] {
+        for op in ["start", "pm-start"] {
+            let request =
+                |task: &str| json!({ "project": "proj-a", "request_id": REQUEST_ID, "task": task });
+            let _ = fs::remove_file(&h.log);
+            let response = h.af(&caller, op, request("- fix login")).await;
+            assert_refused(op, &response, StatusCode::BAD_REQUEST, "invalid_request");
+            let log = fs::read_to_string(&h.log).unwrap_or_default();
+            assert!(!log.contains(REQUEST_ID), "{op}: {log}");
+
+            let (status, response) = h.af(&caller, op, request("fix login")).await;
+            assert_eq!(status, StatusCode::OK, "{op}: {response}");
+            let log = fs::read_to_string(&h.log).expect("af log");
+            assert!(log.contains("[fix login]\n"), "{op}: {log}");
+        }
+    }
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn only_restricted_phones_keep_start_files_inside_the_project() {
+    let h = Harness::start("start-files").await;
+    for repo in [&h.repo_a.join("nested"), &h.repo_b] {
+        fs::write(repo.join("plan.md"), "plan").expect("start file");
+    }
+    symlink(h.repo_b.join("plan.md"), h.repo_a.join("linked.md")).expect("link to repo b file");
+    symlink(h.repo_b.join("missing.md"), h.repo_a.join("dangling.md")).expect("dangling link");
+    let restricted = h.phone("mobile:standard", Some(json!(["proj-a"]))).await;
+    let phone = h.phone("mobile:standard", None).await;
+    let inside = [
+        "nested/plan.md".to_string(),
+        "nested/../nested/plan.md".to_string(),
+        "missing.md".to_string(),
+        "nested/new/missing.md".to_string(),
+        h.repo_a.join("nested/plan.md").display().to_string(),
+    ];
+    let outside = [
+        h.repo_b.join("plan.md").display().to_string(),
+        h.repo_b.join("missing.md").display().to_string(),
+        "../proj-b/plan.md".to_string(),
+        "../proj-b/missing.md".to_string(),
+        "link-to-b/plan.md".to_string(),
+        "link-to-b/missing.md".to_string(),
+        "link-to-b/new/missing.md".to_string(),
+        "dangling.md".to_string(),
+        "dangling.md/".to_string(),
+        "dangling.md/.".to_string(),
+        "linked.md/".to_string(),
+        "linked.md/.".to_string(),
+        "linked.md/missing.md".to_string(),
+        "linked.md".to_string(),
+    ];
+    let mut wrong = Vec::new();
+    for (name, caller, limited) in [
+        ("owner", owner(), false),
+        ("phone", phone, false),
+        ("restricted phone", restricted, true),
+    ] {
+        for (files, refused) in [(&inside[..], false), (&outside[..], limited)] {
+            for file in files {
+                for field in ["spec", "route"] {
+                    for op in ["start", "pm-start"] {
+                        let mut body = json!({
+                            "project": "proj-a",
+                            "request_id": REQUEST_ID,
+                            "task": "t",
+                        });
+                        body[field] = json!(file);
+                        let before = h.calls().len();
+                        let (status, response) = h.af(&caller, op, body).await;
+                        let calls = h.calls().split_off(before);
+                        let passed = format!("[--{field}][{file}]");
+                        let fine = if refused {
+                            status == StatusCode::FORBIDDEN
+                                && response["error"]["code"] == "project_forbidden"
+                                && calls.is_empty()
+                        } else {
+                            status == StatusCode::OK
+                                && calls.iter().any(|call| call.contains(&passed))
+                        };
+                        if !fine {
+                            wrong.push(format!(
+                                "{name} {op} {field}={file}: {status} {response} calls={calls:?}"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    h.stop().await;
+}
+
+#[tokio::test]
 async fn run_only_requests_use_the_project_of_the_run() {
     let h = Harness::start("run-only").await;
     let restricted = h.phone("mobile:standard", Some(json!(["proj-a"]))).await;
@@ -655,11 +985,17 @@ async fn run_only_requests_use_the_project_of_the_run() {
             "retro",
             "reconcile",
         ] {
-            let (status, response) = h.af(caller, op, json!({ "run": run })).await;
+            let mut body = json!({ "run": run });
+            let mut args = vec![op, "--run", run];
+            if op == "merge" {
+                body["expect"] = json!(PR_HEAD);
+                args.extend(["--expect", PR_HEAD]);
+            }
+            let (status, response) = h.af(caller, op, body).await;
             assert_eq!(status, StatusCode::OK, "{op} {run}: {response}");
             assert_eq!(
                 h.calls().last(),
-                Some(&h.call(true, &h.data_dir, &[op, "--run", run])),
+                Some(&h.call(true, &h.data_dir, &args)),
                 "{op} {run}"
             );
         }
@@ -674,9 +1010,9 @@ async fn unrestricted_phones_keep_folder_targets() {
     for (op, body, cwd, args) in [
         (
             "merge",
-            json!({ "project": h.repo_b, "run": OTHER_RUN_ID }),
+            json!({ "project": h.repo_b, "run": OTHER_RUN_ID, "expect": PR_HEAD }),
             &h.repo_b,
-            vec!["merge", "--run", OTHER_RUN_ID],
+            vec!["merge", "--run", OTHER_RUN_ID, "--expect", PR_HEAD],
         ),
         (
             "hold",
@@ -816,8 +1152,8 @@ async fn owners_keep_every_af_op_a_phone_loses() {
         for (op, body, args) in [
             (
                 "merge",
-                json!({ "project": "proj-a", "run": RUN_ID }),
-                vec!["merge", "--run", RUN_ID],
+                json!({ "project": "proj-a", "run": RUN_ID, "expect": PR_HEAD }),
+                vec!["merge", "--run", RUN_ID, "--expect", PR_HEAD],
             ),
             (
                 "abort-run",
@@ -856,6 +1192,20 @@ async fn owner_project_targets_use_fixed_fields() {
             vec!["doctor", "--project", "proj-a"],
         ),
         ("doctor", json!({}), false, &h.data_dir, vec!["doctor"]),
+        (
+            "doctor",
+            json!({ "project": "proj-a", "argv": null }),
+            false,
+            &h.data_dir,
+            vec!["doctor", "--project", "proj-a"],
+        ),
+        (
+            "doctor",
+            json!({ "project": "proj-a", "argv": [] }),
+            false,
+            &h.data_dir,
+            vec!["doctor", "--project", "proj-a"],
+        ),
         (
             "reconcile",
             json!({ "project": h.repo_a, "all": true }),
@@ -1353,5 +1703,184 @@ async fn bot_and_session_tokens_cannot_reach_af_ops() {
         .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "{response}");
     assert_eq!(h.calls(), Vec::<String>::new());
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn merge_passes_the_commit_confirmed_on_screen() {
+    let h = Harness::start("merge-expect").await;
+    let phone = h.phone("mobile:standard", Some(json!(["proj-a"]))).await;
+    let screen_body = json!({ "project": "proj-a", "run": RUN_ID, "expect": PR_HEAD });
+    for caller in [
+        owner(),
+        h.ssh_owner().await,
+        h.phone("mobile:standard", None).await,
+        phone.clone(),
+    ] {
+        let before = h.calls().len();
+        let (status, response) = h.af(&caller, "merge", screen_body.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        assert_eq!(response["code"], 0, "{response}");
+        assert_eq!(
+            h.calls()[before..],
+            [h.call(
+                true,
+                &h.repo_a,
+                &["merge", "--run", RUN_ID, "--expect", PR_HEAD]
+            )]
+        );
+    }
+    let before = h.calls().len();
+    let other = json!({ "project": "proj-b", "run": OTHER_RUN_ID, "expect": PR_HEAD });
+    let response = h.af(&phone, "merge", other).await;
+    assert_refused(
+        "other project",
+        &response,
+        StatusCode::FORBIDDEN,
+        "project_forbidden",
+    );
+    let readonly = h.phone("mobile:readonly", None).await;
+    let (status, response) = h.af(&readonly, "merge", screen_body).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{response}");
+    assert_eq!(h.calls().len(), before);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn merge_without_a_confirmed_commit_never_reaches_af() {
+    let h = Harness::start("merge-unconfirmed").await;
+    let phone = h.phone("mobile:standard", None).await;
+    let base = json!({ "project": "proj-a", "run": RUN_ID });
+    let mut bodies = vec![base.clone()];
+    for expect in [
+        Value::Null,
+        json!(""),
+        json!("  "),
+        json!("deadbeef"),
+        json!("main"),
+        json!("--observed"),
+        json!(format!("{PR_HEAD}0")),
+        json!(format!("g{}", &PR_HEAD[1..])),
+        json!(7),
+        json!([PR_HEAD]),
+    ] {
+        let mut body = base.clone();
+        body["expect"] = expect;
+        bodies.push(body);
+    }
+    for field in ["reason", "card", "decision", "run"] {
+        let mut body = base.clone();
+        body[field] = json!("--observed");
+        bodies.push(body);
+    }
+    for caller in [owner(), phone] {
+        for body in &bodies {
+            let response = h.af(&caller, "merge", body.clone()).await;
+            assert_refused(
+                &body.to_string(),
+                &response,
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+            );
+        }
+    }
+    for argv in [
+        json!(["--expect"]),
+        json!(["--expect", "deadbeef"]),
+        json!(["--expect", PR_HEAD, "--expect", NEW_PR_HEAD]),
+        json!(["--observed", "--expect", PR_HEAD]),
+        json!(["--observed", "--expect=deadbeef"]),
+        json!([format!("--expect={PR_HEAD}")]),
+        json!(["--expect", format!(" {PR_HEAD} ")]),
+        json!(["--", "--observed"]),
+        json!(["--", "--expect", PR_HEAD]),
+        json!(["--extra", "--observed"]),
+        json!(["--observed", "--observed"]),
+        json!(["--run", "--observed", "--observed"]),
+        json!(["--run", RUN_ID, "--extra", "--observed"]),
+    ] {
+        let mut body = base.clone();
+        body["argv"] = argv;
+        let response = h.af(&owner(), "merge", body.clone()).await;
+        assert_refused(
+            &body.to_string(),
+            &response,
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+        );
+    }
+    for argv in [
+        json!(["--expect", NEW_PR_HEAD]),
+        json!(["--expect=deadbeef"]),
+        json!(["--observed"]),
+    ] {
+        let mut twice = base.clone();
+        twice["expect"] = json!(PR_HEAD);
+        twice["argv"] = argv;
+        let response = h.af(&owner(), "merge", twice.clone()).await;
+        assert_refused(
+            &twice.to_string(),
+            &response,
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+        );
+    }
+    assert_eq!(h.calls(), Vec::<String>::new());
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn owner_merge_argv_keeps_a_confirmed_commit_and_observed() {
+    let h = Harness::start("merge-argv").await;
+    for argv in [vec!["--expect", PR_HEAD], vec!["--observed"]] {
+        let before = h.calls().len();
+        let body = json!({ "project": "proj-a", "run": RUN_ID, "argv": argv });
+        let (status, response) = h.af(&owner(), "merge", body).await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        let mut expected = vec!["merge", "--run", RUN_ID];
+        expected.extend(argv);
+        assert_eq!(h.calls()[before..], [h.call(true, &h.repo_a, &expected)]);
+    }
+    for argv in [
+        ["--run", RUN_ID, "--observed"].as_slice(),
+        &["--observed", "--run", RUN_ID],
+        &["--run", RUN_ID, "--expect", PR_HEAD],
+    ] {
+        let before = h.calls().len();
+        let body = json!({ "project": "proj-a", "argv": argv });
+        let (status, response) = h.af(&owner(), "merge", body).await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        let expected = [["merge"].as_slice(), argv].concat();
+        assert_eq!(h.calls()[before..], [h.call(true, &h.repo_a, &expected)]);
+    }
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_new_commit_or_an_unconfirmed_result_is_not_a_merge() {
+    let h = Harness::start("merge-moved").await;
+    let phone = h.phone("mobile:standard", Some(json!(["proj-a"]))).await;
+    let body = json!({ "project": "proj-a", "run": RUN_ID, "expect": PR_HEAD });
+    for (head, state, code, reason) in [
+        (NEW_PR_HEAD, "OPEN", 2, "sha_mismatch"),
+        (PR_HEAD, "OPEN", 4, "merge_unconfirmed"),
+        (PR_HEAD, "MERGED", 0, ""),
+    ] {
+        fs::write(h.root.join("github-head"), head).expect("github head");
+        fs::write(h.root.join("github-state"), state).expect("github state");
+        for caller in [owner(), phone.clone()] {
+            let _ = fs::remove_file(h.root.join("gh.log"));
+            let (status, response) = h.af(&caller, "merge", body.clone()).await;
+            assert_eq!(status, StatusCode::OK, "{response}");
+            assert_eq!(response["code"], code, "{response}");
+            let stderr = response["stderr"].as_str().expect("stderr");
+            assert!(stderr.contains(reason), "{response}");
+            let gh = fs::read_to_string(h.root.join("gh.log")).expect("gh log");
+            assert_eq!(
+                gh.lines().next(),
+                Some(format!("pr merge 1 --match-head-commit {PR_HEAD}").as_str())
+            );
+        }
+    }
     h.stop().await;
 }

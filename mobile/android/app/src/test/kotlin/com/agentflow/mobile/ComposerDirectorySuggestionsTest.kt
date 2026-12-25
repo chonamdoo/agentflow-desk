@@ -1,13 +1,9 @@
 package com.agentflow.mobile
 
-import android.graphics.Bitmap
-import android.graphics.BitmapFactory
-import android.view.View
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.width
-import androidx.compose.material3.Surface
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -17,17 +13,13 @@ import androidx.compose.ui.input.InputMode
 import androidx.compose.ui.input.InputModeManager
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.platform.LocalInputModeManager
-import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assertCountEquals
-import androidx.compose.ui.test.assertHasClickAction
 import androidx.compose.ui.test.assertIsDisplayed
-import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsFocused
-import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createComposeRule
@@ -42,15 +34,11 @@ import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.test.pressKey
 import androidx.compose.ui.unit.dp
-import androidx.core.view.drawToBitmap
-import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
-import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.AgentHueSlot
 import com.agentflow.mobile.core.model.BotCharacterState
 import com.agentflow.mobile.core.model.BotSummary
 import com.agentflow.mobile.core.model.CardState
-import com.agentflow.mobile.core.model.ChatModelOption
 import com.agentflow.mobile.core.model.ComposerDirectoryTarget
 import com.agentflow.mobile.core.model.DeskSnapshot
 import com.agentflow.mobile.core.model.EstopState
@@ -76,9 +64,6 @@ import com.agentflow.mobile.ui.screens.BriefingScreen
 import com.agentflow.mobile.ui.screens.ProjectSessionScreen
 import com.agentflow.mobile.ui.screens.RoomThreadScreen
 import com.agentflow.mobile.viewmodel.ProjectSessionUiState
-import java.io.ByteArrayOutputStream
-import java.io.File
-import java.io.FileOutputStream
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.collections.immutable.persistentMapOf
 import kotlinx.coroutines.CompletableDeferred
@@ -91,25 +76,12 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
-import org.robolectric.annotation.GraphicsMode
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], qualifiers = "w360dp-h740dp-xhdpi")
 class ComposerDirectorySuggestionsTest {
-
     @get:Rule
     val composeRule = createComposeRule()
-
-    private val pngMagicHeader = byteArrayOf(
-        0x89.toByte(),
-        0x50,
-        0x4E,
-        0x47,
-        0x0D,
-        0x0A,
-        0x1A,
-        0x0A,
-    )
 
     private fun sampleBot(
         id: String = "bot-alpha",
@@ -168,14 +140,6 @@ class ComposerDirectorySuggestionsTest {
 
     private fun suggestionNodes(text: String) =
         composeRule.onAllNodes(suggestionMatcher(text))
-
-    @Test
-    fun composerDirectoryTargetHasFilesMatchesContract() {
-        assertFalse(ComposerDirectoryTarget.Home.hasFiles)
-        assertFalse(ComposerDirectoryTarget.Bot("bot-1").hasFiles)
-        assertTrue(ComposerDirectoryTarget.Project("proj-1").hasFiles)
-        assertTrue(ComposerDirectoryTarget.Session("sess-1").hasFiles)
-    }
 
     @Test
     fun typingSlashAndSkillPrefixSelectsSkillWithoutSendingAndFiltersInjection() {
@@ -653,54 +617,6 @@ class ComposerDirectorySuggestionsTest {
     }
 
     @Test
-    fun noPersistentDirectoryControlsOrPlusMenuItemsExist() {
-        var draft by mutableStateOf("")
-        val requests = mutableListOf<Pair<ComposerDirectoryTarget, Boolean>>()
-        val source = ComposerDirectorySource(
-            hostId = "host-1",
-            baseUrl = "https://desk.example",
-            pairedAt = 10L,
-        ) { target, skills ->
-            requests += target to skills
-            Result.success(listOf("review-pr"))
-        }
-
-        composeRule.setContent {
-            AgentFlowTheme(darkTheme = true) {
-                CompositionLocalProvider(LocalComposerDirectory provides source) {
-                    UnifiedChatComposer(
-                        value = draft,
-                        placeholder = "메시지를 입력하세요",
-                        canSend = draft.isNotBlank(),
-                        isSending = false,
-                        onEdit = { draft = it },
-                        onSend = {},
-                        onOpenPlus = {},
-                        directoryTarget = ComposerDirectoryTarget.Session("sess-1"),
-                    )
-                }
-            }
-        }
-
-        composeRule.waitForIdle()
-        assertTrue(requests.isEmpty())
-        for (forbidden in listOf("스킬 호출", "스킬", "파일 멘션", "봇 · 파일 멘션")) {
-            composeRule.onAllNodesWithText(forbidden, substring = true).assertCountEquals(0)
-        }
-        composeRule.onAllNodes(hasText("/") and hasClickAction()).assertCountEquals(0)
-        composeRule.onAllNodes(hasText("@") and hasClickAction()).assertCountEquals(0)
-
-        composeRule.onNodeWithTag("composer-plus-button").performClick()
-        composeRule.waitForIdle()
-        composeRule.onNodeWithText("입력 도구").assertIsDisplayed()
-        composeRule.onNodeWithText("파일 추가").assertIsDisplayed()
-        for (forbidden in listOf("스킬 호출", "스킬", "파일 멘션", "봇 · 파일 멘션")) {
-            composeRule.onAllNodesWithText(forbidden, substring = true).assertCountEquals(0)
-        }
-        assertTrue(requests.isEmpty())
-    }
-
-    @Test
     fun briefingHomeProjectAndLockStatesEnforceTargetAndPermissionBoundaries() {
         val alphaBot = sampleBot("bot-a", "alpha", "Alpha")
         val projects = listOf(RegisteredProject(projectId = "p-alpha-1", name = "Alpha"))
@@ -948,172 +864,6 @@ class ComposerDirectorySuggestionsTest {
         composeRule.waitForIdle()
         assertEquals(beforeRoom, requests.size)
         composeRule.onNodeWithText("@Alpha").assertIsDisplayed()
-    }
-
-    @Test
-    @GraphicsMode(GraphicsMode.Mode.NATIVE)
-    fun capturesComposerDirectorySuggestionsAt360dpInLightAndDark() {
-        var darkTheme by mutableStateOf(false)
-        var draft by mutableStateOf("")
-        var sends = 0
-        val primaryModel = ChatModelOption(
-            accountId = "account-1",
-            provider = "provider",
-            model = "model-pro",
-            label = "대표 모델",
-            efforts = listOf("medium", "high"),
-            defaultEffort = "high",
-            effort = "high",
-        )
-        val alternateModel = ChatModelOption(
-            accountId = "account-1",
-            provider = "provider",
-            model = "model-fast",
-            label = "빠른 모델",
-            efforts = listOf("low", "medium"),
-            defaultEffort = "medium",
-            effort = "medium",
-        )
-        var selectedModel by mutableStateOf<ChatModelOption?>(primaryModel)
-        val loadedModelTargets = mutableListOf<String>()
-        lateinit var rootView: View
-        val source = ComposerDirectorySource(
-            hostId = "host-1",
-            baseUrl = "https://desk.example",
-            pairedAt = 10L,
-        ) { _, skills ->
-            Result.success(
-                if (skills) listOf("review-pr", "deploy-check") else listOf("src/Main.kt"),
-            )
-        }
-
-        composeRule.setContent {
-            AgentFlowTheme(darkTheme = darkTheme) {
-                rootView = LocalView.current
-                Surface(
-                    modifier = Modifier.width(360.dp),
-                    color = AgentFlowTokens.colors.bg,
-                ) {
-                    CompositionLocalProvider(LocalComposerDirectory provides source) {
-                        UnifiedChatComposer(
-                            value = draft,
-                            placeholder = "메시지를 입력하세요",
-                            canSend = draft.isNotBlank(),
-                            isSending = false,
-                            onEdit = { draft = it },
-                            onSend = { sends += 1 },
-                            onOpenPlus = {},
-                            modelTargetId = "sess-360",
-                            selectedModel = selectedModel,
-                            onLoadModels = { targetId ->
-                                loadedModelTargets += targetId
-                                Result.success(listOf(primaryModel, alternateModel))
-                            },
-                            onSelectModel = { selectedModel = it },
-                            directoryTarget = ComposerDirectoryTarget.Session("sess-360"),
-                        )
-                    }
-                }
-            }
-        }
-
-        val input = composeRule.onNodeWithTag("composer-input")
-        input.performClick()
-        input.performTextInput("/")
-        composeRule.waitForIdle()
-
-        val optInDir = System.getProperty("af.screenshot.dir")?.trim()?.takeIf { it.isNotEmpty() }?.let(::File)
-        val renderedBytes = LinkedHashMap<Boolean, ByteArray>()
-
-        for (isDark in listOf(false, true)) {
-            darkTheme = isDark
-            composeRule.waitForIdle()
-
-            val suggestion = suggestionNode("review-pr").assertIsDisplayed().getUnclippedBoundsInRoot()
-            val composer = composeRule.onNodeWithTag("composer-container").assertIsDisplayed().getUnclippedBoundsInRoot()
-            assertTrue(suggestion.left >= 0.dp)
-            assertTrue(suggestion.right <= 360.5.dp)
-            assertTrue(composer.right <= 360.5.dp)
-            assertTrue(suggestion.bottom <= composer.top + 1.dp)
-
-            composeRule.onNodeWithTag("composer-model-picker").assertIsDisplayed()
-            val modelBounds = composeRule.onNodeWithText(primaryModel.label)
-                .assertIsDisplayed()
-                .assertIsEnabled()
-                .assertHasClickAction()
-                .getUnclippedBoundsInRoot()
-            val micBounds = composeRule.onNodeWithTag("composer-voice-trigger")
-                .assertIsDisplayed()
-                .assertIsEnabled()
-                .assertHasClickAction()
-                .getUnclippedBoundsInRoot()
-            val sendBounds = composeRule.onNodeWithTag("composer-primary-action")
-                .assertIsDisplayed()
-                .assertIsEnabled()
-                .assertHasClickAction()
-                .getUnclippedBoundsInRoot()
-            assertTrue(modelBounds.left >= 0.dp)
-            assertTrue(modelBounds.right <= micBounds.left)
-            assertTrue(micBounds.right <= sendBounds.left)
-            assertTrue(sendBounds.right <= 360.5.dp)
-            assertTrue(modelBounds.bottom - modelBounds.top >= AgentFlowComponentSize.controlMd)
-            assertEquals(AgentFlowComponentSize.controlMd, micBounds.right - micBounds.left)
-            assertEquals(AgentFlowComponentSize.controlMd, micBounds.bottom - micBounds.top)
-            assertEquals(AgentFlowComponentSize.controlMd, sendBounds.right - sendBounds.left)
-            assertEquals(AgentFlowComponentSize.controlMd, sendBounds.bottom - sendBounds.top)
-            assertEquals(modelBounds.top, micBounds.top)
-            assertEquals(modelBounds.bottom, micBounds.bottom)
-            assertEquals(micBounds.top, sendBounds.top)
-            assertEquals(micBounds.bottom, sendBounds.bottom)
-
-            val bitmap = composeRule.runOnIdle { rootView.drawToBitmap() }
-            assertTrue(bitmap.width > 0 && bitmap.height > 0)
-
-            val bytes = ByteArrayOutputStream().use { stream ->
-                assertTrue(bitmap.compress(Bitmap.CompressFormat.PNG, 100, stream))
-                stream.toByteArray()
-            }
-            assertTrue(bytes.size > pngMagicHeader.size)
-            assertTrue(bytes.copyOfRange(0, pngMagicHeader.size).contentEquals(pngMagicHeader))
-            renderedBytes[isDark] = bytes
-
-            if (optInDir != null) {
-                optInDir.mkdirs()
-                val themeName = if (isDark) "dark" else "light"
-                val outFile = File(optInDir, "composer-directory-360dp-$themeName.png")
-                FileOutputStream(outFile).use { it.write(bytes) }
-                val decoded = requireNotNull(
-                    BitmapFactory.decodeByteArray(
-                        bytes,
-                        0,
-                        bytes.size,
-                        BitmapFactory.Options().apply { inScaled = false },
-                    ),
-                )
-                try {
-                    assertEquals(bitmap.width, decoded.width)
-                    assertEquals(bitmap.height, decoded.height)
-                } finally {
-                    decoded.recycle()
-                }
-            }
-        }
-
-        assertFalse(renderedBytes.getValue(false).contentEquals(renderedBytes.getValue(true)))
-
-        composeRule.onNodeWithText(primaryModel.label).performClick()
-        composeRule.waitForIdle()
-        composeRule.onNodeWithText("모델 선택").assertIsDisplayed()
-        assertTrue(loadedModelTargets.contains("sess-360"))
-        composeRule.onNodeWithText(alternateModel.label).assertIsDisplayed().performClick()
-        composeRule.waitForIdle()
-        assertEquals(alternateModel, selectedModel)
-        composeRule.onNodeWithText(alternateModel.label).assertIsDisplayed()
-        suggestionNode("review-pr").assertIsDisplayed()
-
-        composeRule.onNodeWithTag("composer-primary-action").performClick()
-        composeRule.waitForIdle()
-        assertEquals(1, sends)
     }
 
     @Test

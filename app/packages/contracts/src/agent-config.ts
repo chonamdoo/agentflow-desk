@@ -11,19 +11,10 @@ import { Id, Timestamp } from "./common";
 export const AgentConfigProvider = z.enum(["claude", "codex", "agy"]);
 export type AgentConfigProvider = z.infer<typeof AgentConfigProvider>;
 
-export const AgentConfigFileProvider = z.enum(["claude", "codex", "agy", "all"]);
+export const AgentConfigFileProvider = z.string().min(1);
 export type AgentConfigFileProvider = z.infer<typeof AgentConfigFileProvider>;
 
-export const AgentConfigRoot = z.enum([
-  "home",
-  "project",
-  "auto_memory",
-  "agentflow",
-  "claude",
-  "codex",
-  "gemini",
-  "agy",
-]);
+export const AgentConfigRoot = z.string().min(1);
 export type AgentConfigRoot = z.infer<typeof AgentConfigRoot>;
 
 /** Agent-config screens that exist only for some providers. */
@@ -41,7 +32,7 @@ export interface AgentConfigFeatures {
  * Which optional agent-config screens each provider has. The UI reads this to decide which
  * tabs and choices to offer, and never branches on a provider id (Principle 5).
  */
-export const agentConfigFeatures: Record<AgentConfigProvider, AgentConfigFeatures> = {
+export const agentConfigFeatures: Readonly<Partial<Record<string, AgentConfigFeatures>>> = {
   claude: { hooks: true, skillSwitches: true },
   codex: { hooks: false, skillSwitches: true },
   agy: { hooks: false, skillSwitches: false },
@@ -49,7 +40,7 @@ export const agentConfigFeatures: Record<AgentConfigProvider, AgentConfigFeature
 
 /** The providers that have a given agent-config feature. */
 export const providersWith = (feature: keyof AgentConfigFeatures): AgentConfigProvider[] =>
-  AgentConfigProvider.options.filter((p) => agentConfigFeatures[p][feature]);
+  AgentConfigProvider.options.filter((p) => agentConfigFeatures[p]?.[feature]);
 
 /**
  * - `memory`: CLAUDE.md / CLAUDE.local.md / AGENTS.md files.

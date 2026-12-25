@@ -1,7 +1,6 @@
 import type {
   AutomationListItem,
   AutomationState,
-  EventEnvelope,
   RunAutomationResponse,
 } from "@codeden/contracts";
 import { type QueryClient, useQuery } from "@tanstack/react-query";
@@ -21,9 +20,6 @@ export const automationKeys = {
 };
 
 const AUTOMATION_EVENTS = new Set<string>([
-  "automation.saved",
-  "automation.deleted",
-  "automation.updated",
   "automation_run.updated",
   "schedule.updated",
   "settings.updated",
@@ -31,9 +27,13 @@ const AUTOMATION_EVENTS = new Set<string>([
   "project.updated",
 ]);
 
+export function isAutomationEvent(type: string): boolean {
+  return type.startsWith("automation.") || AUTOMATION_EVENTS.has(type);
+}
+
 /** Refetch automation views when definitions, schedule state or runs change (§10). */
-export function invalidateAutomations(queryClient: QueryClient, env: EventEnvelope): void {
-  if (!AUTOMATION_EVENTS.has(env.type)) return;
+export function invalidateAutomations(queryClient: QueryClient, env: { type: string }): void {
+  if (!isAutomationEvent(env.type)) return;
   void queryClient.invalidateQueries({ queryKey: automationKeys.all });
   // The PM digest and Now / Next include the next scheduled runs.
   if (env.type !== "automation.saved") {

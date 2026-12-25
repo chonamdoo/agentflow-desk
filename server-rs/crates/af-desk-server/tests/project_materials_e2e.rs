@@ -11,7 +11,7 @@ use af_desk_db::DeskDb;
 use af_desk_db::rusqlite::params;
 use af_desk_server::config::{Config, HostMode};
 use af_desk_server::project_materials::encode_material_id;
-use af_desk_server::routes_batch2::{SCOPE_MOBILE_READONLY, SCOPE_QA_NODE};
+use af_desk_server::routes_batch2::{SCOPE_MOBILE_READONLY, SCOPE_MOBILE_STANDARD, SCOPE_QA_NODE};
 use af_desk_server::server::{RunningServer, spawn_server_with_isolated_discovery};
 use chrono::{Duration as ChronoDuration, SecondsFormat, Utc};
 use http::header::CACHE_CONTROL;
@@ -21,6 +21,9 @@ use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::net::TcpStream;
+
+#[path = "support/material_input.rs"]
+mod material_input;
 
 const TOKEN: &str = "project-materials-e2e-token-0123456789abcdef";
 static SEQ: AtomicU64 = AtomicU64::new(1);
@@ -96,6 +99,20 @@ impl Harness {
         self.server.set_test_provider_bin(Some(fake_cli));
     }
 
+    async fn reopen_on_the_same_port(self) -> Self {
+        let port = self.port();
+        self.server.shutdown().await;
+        let server = spawn_harness_server(
+            port,
+            &self.root.join("home"),
+            &self.data_dir,
+            &self.discovery_home,
+            &self.discovery_bin,
+        )
+        .await;
+        Self { server, ..self }
+    }
+
     fn port(&self) -> u16 {
         self.server.port()
     }
@@ -109,10 +126,17 @@ impl Harness {
     }
 
     async fn pair_token(&self, scope: &str) -> String {
+        self.pair_token_for(scope, &[]).await
+    }
+
+    async fn pair_token_for(&self, scope: &str, project_ids: &[&str]) -> String {
         let mut issue_payload = json!({
             "allowLoopback": true,
             "scope": scope,
         });
+        if !project_ids.is_empty() {
+            issue_payload["projectIds"] = json!(project_ids);
+        }
         if scope == SCOPE_QA_NODE {
             issue_payload["nodeId"] = json!("qa-node-materials-test");
         }
@@ -602,6 +626,57 @@ async fn b1_materials_read_api_enforces_security_ordering_cache_and_scopes() {
         (0, 0, 0, 0, 0)
     );
 
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_phone_limited_to_a_project_stays_limited_after_a_restart() {
+    let mut harness = Harness::start("limit-restart", None).await;
+    for id in ["proj-a", "proj-b"] {
+        let dir = harness.root.join(id);
+        fs::create_dir_all(&dir).expect("project dir");
+        let (status, _, made) = request_with_body(
+            harness.port(),
+            Some(TOKEN),
+            Method::POST,
+            "/api/projects",
+            Some(&json!({ "id": id, "name": id, "path": dir.display().to_string() })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{made}");
+    }
+    let mut phones = Vec::new();
+    for scope in [SCOPE_MOBILE_STANDARD, SCOPE_MOBILE_READONLY] {
+        for (limit, other_project) in [
+            (vec!["proj-a"], StatusCode::FORBIDDEN),
+            (Vec::new(), StatusCode::OK),
+        ] {
+            let token = harness.pair_token_for(scope, &limit).await;
+            phones.push((format!("{scope} {limit:?}"), token, other_project));
+        }
+    }
+
+    for restarted in [false, true] {
+        if restarted {
+            harness = harness.reopen_on_the_same_port().await;
+        }
+        for (phone, token, other_project) in &phones {
+            for (project, expected) in [("proj-a", StatusCode::OK), ("proj-b", *other_project)] {
+                let (status, _, body) = request_with_body(
+                    harness.port(),
+                    Some(token),
+                    Method::GET,
+                    &format!("/api/projects/{project}/materials"),
+                    None,
+                )
+                .await;
+                assert_eq!(
+                    status, expected,
+                    "{phone} {project} restarted: {restarted} {body}"
+                );
+            }
+        }
+    }
     harness.shutdown().await;
 }
 

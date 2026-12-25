@@ -293,7 +293,7 @@ sh tools/gallery-gate.sh
 
 ### WP-8 D1 집계기와 문맥 효율 지표
 
-- **범위.** `af-desk-tools`에 부명령 `run-outcomes`를 더한다(N21). 입력은 파일뿐이다. `af`를 실행하지 않고, 원장과 Desk DB를 열지 않고, 서버를 부르지 않는다(`A33:107-113`, `docs/adr/0019-platform-stack-rust-gpui-web-native-mobile-zero-python.md:40`).
+- **범위.** `af-desk-tools`에 부명령 `run-outcomes`를 더한다(N21). 입력은 파일뿐이다. `af`를 실행하지 않고, 원장과 Desk DB를 열지 않고, 서버를 부르지 않는다(`A33:107-113`, `docs/adr/0019-platform-stack-rust-gpui-web-native-mobile-zero-python.md:52`).
 
 | 입력 파일 | 어디서 얻는가 | 내는 것 |
 |---|---|---|
