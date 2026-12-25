@@ -13676,6 +13676,7 @@ mod tests {
                 desk_compact_count: 2,
                 provider_compact_count: 1,
                 count_status: Some("exact".to_string()),
+                idle: None,
             },
         };
         let d_bot = build_session_context_display(&desk_bot_window);

@@ -52,6 +52,8 @@ use crate::ui_components::{
 
 #[path = "settings_auto_context.rs"]
 pub(crate) mod settings_auto_context;
+#[path = "settings_idle_compaction.rs"]
+mod settings_idle_compaction;
 #[path = "settings_reply_style.rs"]
 mod settings_reply_style;
 
@@ -3209,6 +3211,12 @@ impl SettingsPane {
                     controls,
                 )
             });
+        let behavior = behavior.children(
+            self.settings
+                .compaction
+                .idle_compact_enabled
+                .map(|enabled| self.render_idle_compaction_rows(enabled, palette, cx)),
+        );
         col = col.child(behavior);
         col = col.child(self.render_auto_context_card(palette, cx));
 

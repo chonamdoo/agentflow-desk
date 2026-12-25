@@ -1067,4 +1067,53 @@ describe("ADR-0035 PR9 capability-gated web surface hiding", () => {
     expect(description).not.toContain("text_only_one_shot");
     toastErrorSpy.mockRestore();
   });
+
+  it("explains why auto utility mode creates no follow-ups and links to utility settings only when available", async () => {
+    useLocaleStore.getState().setLanguage("ko");
+    const koEnabled = makeClientWithPr9Capabilities(true);
+    const koView = renderWithClient(<GeneralSettings />, koEnabled.client, { withRouter: true });
+    await koEnabled.waitLoaded();
+    const koHelp = await screen.findByTestId("settings-followups-auto-help");
+    expect(koHelp.textContent).toContain(
+      "보조 모델을 직접 고른 때만 만들어요. 고르면 답이 끝날 때마다 그 모델을 한 번 더 불러요.",
+    );
+    const koLink = await screen.findByTestId("settings-followups-utility-link");
+    expect(koLink.textContent).toBe("유틸리티 모델 설정");
+    expect(koLink.getAttribute("href")).toBe("/settings/utility");
+    koView.unmount();
+
+    useLocaleStore.getState().setLanguage("en");
+    const enEnabled = makeClientWithPr9Capabilities(true);
+    const enView = renderWithClient(<GeneralSettings />, enEnabled.client, { withRouter: true });
+    await enEnabled.waitLoaded();
+    const enHelp = await screen.findByTestId("settings-followups-auto-help");
+    expect(enHelp.textContent).toContain(
+      "Only created when you pick a utility model. Choosing one calls that model once more after each reply.",
+    );
+    const enLink = await screen.findByTestId("settings-followups-utility-link");
+    expect(enLink.textContent).toBe("Utility model settings");
+    expect(enLink.getAttribute("href")).toBe("/settings/utility");
+    enView.unmount();
+
+    useLocaleStore.getState().setLanguage("ko");
+    const koDisabled = makeClientWithPr9Capabilities(false);
+    renderWithClient(<GeneralSettings />, koDisabled.client);
+    await koDisabled.waitLoaded();
+    const disabledHelp = await screen.findByTestId("settings-followups-auto-help");
+    expect(disabledHelp.textContent).toContain(
+      "보조 모델을 직접 고른 때만 만들어요. 고르면 답이 끝날 때마다 그 모델을 한 번 더 불러요.",
+    );
+    expect(screen.queryByTestId("settings-followups-utility-link")).toBeNull();
+  });
+
+  it("hides the auto follow-ups explanation when any provider, including an unknown id, is chosen", async () => {
+    useLocaleStore.getState().setLanguage("ko");
+    const { client, waitLoaded } = makeClientWithPr9Capabilities(true, {
+      utilityProvider: "future-a",
+    });
+    renderWithClient(<GeneralSettings />, client, { withRouter: true });
+    await waitLoaded();
+    await screen.findByTestId("settings-pr-feedback-row");
+    expect(screen.queryByTestId("settings-followups-auto-help")).toBeNull();
+  });
 });

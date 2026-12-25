@@ -29,6 +29,44 @@ pub const ENTRIES: &[GalleryEntry] = &[
                 "id:settings-pr-feedback-row",
                 "PR 검사 실패 · 리뷰 자동 전달",
                 "기억과 스킬 자동 사용",
+                "!id:settings-idle-compaction",
+                "!text:쉬는 대화 미리 압축",
+            ])
+        }),
+        min_nodes: None,
+    },
+    GalleryEntry {
+        screen: ScreenId::SettingsGeneral,
+        state: "idle-compaction-off",
+        class: StateClass::Typical,
+        build: idle_compaction_off,
+        viewports: ViewportSet::DEFAULT,
+        themes: ThemeSet::DEFAULT,
+        sources: &["settings_pane.rs", "settings_idle_compaction.rs"],
+        expect: Some(|| {
+            super::sv(&[
+                "id:settings-idle-compaction",
+                "쉬는 대화 미리 압축",
+                "!text:압축할 대화",
+            ])
+        }),
+        min_nodes: None,
+    },
+    GalleryEntry {
+        screen: ScreenId::SettingsGeneral,
+        state: "idle-compaction-on",
+        class: StateClass::Typical,
+        build: idle_compaction_on,
+        viewports: ViewportSet::DEFAULT,
+        themes: ThemeSet::DEFAULT,
+        sources: &["settings_pane.rs", "settings_idle_compaction.rs"],
+        expect: Some(|| {
+            super::sv(&[
+                "id:settings-idle-compaction",
+                "id:settings-idle-compaction-min-50",
+                "쉬는 대화 미리 압축",
+                "압축할 대화",
+                "50% 이상",
             ])
         }),
         min_nodes: None,
@@ -131,6 +169,26 @@ fn typical(fx: &mut FixtureCx) -> GalleryView {
     build_settings_view(fx, SettingsTab::General, super::all_available_caps())
 }
 
+fn idle_compaction_off(fx: &mut FixtureCx) -> GalleryView {
+    build_idle_compaction_view(fx, false)
+}
+
+fn idle_compaction_on(fx: &mut FixtureCx) -> GalleryView {
+    build_idle_compaction_view(fx, true)
+}
+
+fn build_idle_compaction_view(fx: &mut FixtureCx, enabled: bool) -> GalleryView {
+    build_settings_view_with(
+        fx,
+        SettingsTab::General,
+        super::all_available_caps(),
+        json!({
+            "appearance": { "language": "ko" },
+            "compaction": { "idleCompactEnabled": enabled, "idleCompactMinUsedPercent": 50 }
+        }),
+    )
+}
+
 fn capability_hidden_general(fx: &mut FixtureCx) -> GalleryView {
     build_settings_view(
         fx,
@@ -180,6 +238,15 @@ fn capability_hidden_code_review(fx: &mut FixtureCx) -> GalleryView {
 }
 
 fn build_settings_view(fx: &mut FixtureCx, tab: SettingsTab, caps: Capabilities) -> GalleryView {
+    build_settings_view_with(fx, tab, caps, json!({ "appearance": { "language": "ko" } }))
+}
+
+fn build_settings_view_with(
+    fx: &mut FixtureCx,
+    tab: SettingsTab,
+    caps: Capabilities,
+    settings: serde_json::Value,
+) -> GalleryView {
     let theme = fx.theme;
     let factory_stop = fx.app.new(|_| FactoryStopControl::new(|_| false));
     let projects = vec![Project {
@@ -208,14 +275,7 @@ fn build_settings_view(fx: &mut FixtureCx, tab: SettingsTab, caps: Capabilities)
     let pane = fx.app.new(|cx| {
         let mut pane = SettingsPane::new(cx, factory_stop, SettingsPaneCallbacks::default());
         pane.set_capabilities(Some(caps), cx);
-        pane.sync_from_snapshot(
-            &json!({ "appearance": { "language": "ko" } }),
-            &[],
-            &projects,
-            None,
-            "0.9.1",
-            cx,
-        );
+        pane.sync_from_snapshot(&settings, &[], &projects, None, "0.9.1", cx);
         pane.theme_mode = theme;
         pane.active_tab = tab;
         if tab == SettingsTab::CodeReview {

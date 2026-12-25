@@ -1374,6 +1374,121 @@ pub fn run() {
                 )
                 .await;
                 eprintln!("C58_STEP2C_GLOBAL_50_INHERITED_VERIFIED");
+
+                let idle_shown = |cx: &AsyncApp| {
+                    app_entity
+                        .read_with(cx, |app, cx| {
+                            let compaction = &app.settings_pane.read(cx).settings.compaction;
+                            (
+                                compaction.idle_compact_enabled,
+                                compaction.idle_compact_min_used_percent,
+                            )
+                        })
+                        .expect("read idle compaction")
+                };
+                let idle_saved = || {
+                    let (status, body) = http_json(
+                        &base_url_for_app,
+                        "GET",
+                        "/api/settings",
+                        Some(host_token),
+                        None,
+                    );
+                    assert_eq!(status, 200, "read saved settings");
+                    let settings = body.get("settings").unwrap_or(&body);
+                    (
+                        settings["compaction"]["idleCompactEnabled"].as_bool(),
+                        settings["compaction"]["idleCompactMinUsedPercent"].as_u64(),
+                        settings["compaction"]["autoCompactThresholdPercent"].as_u64(),
+                    )
+                };
+                assert_eq!(idle_shown(cx), (Some(false), Some(50)));
+                app_entity
+                    .update(cx, |app, cx| {
+                        app.settings_pane.update(cx, |pane, cx| {
+                            pane.set_idle_compaction_enabled(true, cx);
+                        });
+                    })
+                    .expect("turn on idle compaction");
+                wait_for(
+                    cx,
+                    "idle compaction saved",
+                    Duration::from_secs(15),
+                    |_| idle_saved() == (Some(true), Some(50), Some(50)),
+                )
+                .await;
+                app_entity
+                    .update(cx, |app, cx| {
+                        app.settings_pane.update(cx, |pane, cx| {
+                            pane.set_idle_compaction_min_used_percent(75, cx);
+                        });
+                    })
+                    .expect("choose idle compaction size");
+                wait_for(
+                    cx,
+                    "idle compaction size saved",
+                    Duration::from_secs(15),
+                    |cx| {
+                        idle_saved() == (Some(true), Some(75), Some(50))
+                            && app_entity
+                                .read_with(cx, |app, cx| {
+                                    app.settings_pane.read(cx).settings_are_saved()
+                                })
+                                .unwrap_or(false)
+                    },
+                )
+                .await;
+                app_entity
+                    .update(cx, |app, cx| {
+                        app.settings_pane.update(cx, |pane, _| {
+                            pane.settings.compaction.idle_compact_enabled = None;
+                            pane.settings.compaction.idle_compact_min_used_percent = None;
+                        });
+                    })
+                    .expect("forget idle compaction");
+                backend.refresh_settings_document();
+                wait_for(
+                    cx,
+                    "idle compaction read back from the server",
+                    Duration::from_secs(15),
+                    |cx| idle_shown(cx) == (Some(true), Some(75)),
+                )
+                .await;
+                eprintln!("C58_STEP2D_IDLE_COMPACTION_SAVED_AND_READ_BACK_VERIFIED");
+
+                app_entity
+                    .update(cx, |app, cx| {
+                        app.settings_pane.update(cx, |pane, cx| {
+                            pane.set_idle_compaction_min_used_percent(20, cx);
+                            assert_eq!(
+                                pane.settings.compaction.idle_compact_min_used_percent,
+                                Some(20)
+                            );
+                        });
+                    })
+                    .expect("send a size the server rejects");
+                wait_for(
+                    cx,
+                    "rejected idle compaction size rolls back with a reason",
+                    Duration::from_secs(15),
+                    |cx| {
+                        idle_shown(cx) == (Some(true), Some(75))
+                            && app_entity
+                                .read_with(cx, |app, cx| {
+                                    app.settings_pane
+                                        .read(cx)
+                                        .notice
+                                        .as_ref()
+                                        .is_some_and(|(text, is_error)| {
+                                            *is_error && !text.trim().is_empty()
+                                        })
+                                })
+                                .expect("read settings notice")
+                    },
+                )
+                .await;
+                assert_eq!(idle_saved(), (Some(true), Some(75), Some(50)));
+                eprintln!("C58_STEP2D_IDLE_COMPACTION_REJECTION_ROLLS_BACK_VERIFIED");
                 app_entity
                     .update(cx, |app, cx| {
                         assert_eq!(app.center_mode, crate::CenterMode::Settings);
