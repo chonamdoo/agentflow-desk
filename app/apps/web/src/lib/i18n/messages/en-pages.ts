@@ -1612,7 +1612,7 @@ export const enPages = {
   "studios.command.confirmCancel": "Cancel",
   "studios.command.confirmImpactCreate": "Creates a new studio workspace from the selected recipe.",
   "studios.command.confirmImpactRun":
-    "Starts a running session and creates draft deliverables that require human review.",
+    "Creates a session record and draft deliverables that require human review.",
   "studios.command.confirmImpactApprove":
     "Records your human approval for the reviewed deliverable digest.",
   "studios.command.expectedShaLabel": "Reviewed deliverable SHA-256",
@@ -1625,6 +1625,8 @@ export const enPages = {
   "studios.command.secretBlocked": "Plaintext secrets cannot be included in bot commands.",
   "studios.command.runningSessionNote":
     "Session started. Deliverables remain unverified until confirmed by a human reviewer.",
+  "studios.command.notExecutedSessionNote":
+    "The session has not been executed. Deliverables remain unverified until confirmed by a human reviewer.",
   "studios.recipes.import": "Import recipe",
   "studios.recipes.importTitle": "Import bot recipe",
   "studios.recipes.importDescription":

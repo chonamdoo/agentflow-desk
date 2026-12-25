@@ -208,8 +208,10 @@ pub async fn handle(
             let mut net = read_network_json_for_update(ctx.data_dir, ctx.port)?;
             let mut changed = false;
             if let Some(obj) = net.as_object_mut() {
-                if obj.remove("passwordHash").is_some() {
-                    changed = true;
+                for key in ["passwordHash", "password", "passwordSet", "passwordSetAt"] {
+                    if obj.remove(key).is_some() {
+                        changed = true;
+                    }
                 }
                 if obj.get("hasPassword").and_then(Value::as_bool) != Some(false) {
                     obj.insert("hasPassword".to_string(), json!(false));
@@ -4957,6 +4959,7 @@ fn is_valid_device_id(did: &str) -> bool {
 pub(crate) fn sanitize_network_response(mut net: Value) -> Value {
     if let Some(obj) = net.as_object_mut() {
         obj.remove("passwordHash");
+        obj.remove("password");
     }
     if let Some(arr) = net.get_mut("devices").and_then(Value::as_array_mut) {
         for dev in arr {

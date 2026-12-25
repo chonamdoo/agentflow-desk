@@ -1236,6 +1236,70 @@ async fn per_ingress_security_matrix_across_local_ssh_attach_and_tailscale_remot
     assert_eq!(local_del_pw_again.json["ok"], true);
     assert_eq!(local_del_pw_again.json["hasPassword"], false);
 
+    let legacy_remote_access = json!({
+        "schemaVersion": 1,
+        "enabled": false,
+        "password": {
+            "hash": "scrypt$32768$8$1$c2FsdA$aGFzaA",
+            "setAt": "2026-11-08T09:00:00.000Z"
+        },
+        "passwordHash": "deadbeef",
+        "passwordSet": true,
+        "passwordSetAt": "2026-11-08T09:00:00.000Z",
+        "sessions": []
+    });
+    fs::write(
+        &remote_access_path,
+        serde_json::to_string(&legacy_remote_access).expect("encode legacy remote-access"),
+    )
+    .expect("write legacy remote-access");
+
+    let local_get_legacy = send_req(srv.port(), "GET", "/api/network", &local_headers, None).await;
+    assert_eq!(local_get_legacy.status, StatusCode::OK);
+    assert!(local_get_legacy.json.get("password").is_none());
+    assert!(local_get_legacy.json.get("passwordHash").is_none());
+
+    let local_del_legacy = send_req(
+        srv.port(),
+        "DELETE",
+        "/api/network/password",
+        &local_headers,
+        None,
+    )
+    .await;
+    assert_eq!(local_del_legacy.status, StatusCode::OK);
+    assert_eq!(local_del_legacy.json["ok"], true);
+    assert_eq!(local_del_legacy.json["hasPassword"], false);
+
+    let after_legacy_del: Value = serde_json::from_str(
+        &fs::read_to_string(&remote_access_path).expect("read remote-access after legacy delete"),
+    )
+    .expect("parse remote-access after legacy delete");
+    assert_eq!(after_legacy_del["hasPassword"], false);
+    assert!(after_legacy_del.get("password").is_none());
+    assert!(after_legacy_del.get("passwordHash").is_none());
+    assert!(after_legacy_del.get("passwordSet").is_none());
+    assert!(after_legacy_del.get("passwordSetAt").is_none());
+
+    let local_get_after_legacy_del =
+        send_req(srv.port(), "GET", "/api/network", &local_headers, None).await;
+    assert_eq!(local_get_after_legacy_del.status, StatusCode::OK);
+    assert_eq!(local_get_after_legacy_del.json["hasPassword"], false);
+    assert!(local_get_after_legacy_del.json.get("password").is_none());
+    assert!(
+        local_get_after_legacy_del
+            .json
+            .get("passwordHash")
+            .is_none()
+    );
+    assert!(local_get_after_legacy_del.json.get("passwordSet").is_none());
+    assert!(
+        local_get_after_legacy_del
+            .json
+            .get("passwordSetAt")
+            .is_none()
+    );
+
     let attach_issue = send_req(
         attach_port,
         "POST",
