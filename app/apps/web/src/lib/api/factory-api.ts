@@ -606,9 +606,11 @@ export function httpFactoryApi(http: Fetcher): FactoryApi {
       get(`${p(id)}/factory/scorecard?days=${days}`, (v) => FactoryScorecard.parse(v)),
     setMode: async (id, req) => {
       const { limits, tuning, ...rest } = req;
+      const watchTimeoutMin =
+        typeof tuning?.watchTimeoutMin === "number" ? tuning.watchTimeoutMin : undefined;
       const payload: Record<string, unknown> = {
         ...rest,
-        ...(limits ? { limits: toServerLimitNames(limits, tuning?.watchTimeoutMin) } : {}),
+        ...(limits ? { limits: toServerLimitNames(limits, watchTimeoutMin) } : {}),
         ...(tuning && "spotCheckPercent" in tuning && tuning.spotCheckPercent !== undefined
           ? { tuning: { spotCheckPercent: tuning.spotCheckPercent } }
           : {}),
