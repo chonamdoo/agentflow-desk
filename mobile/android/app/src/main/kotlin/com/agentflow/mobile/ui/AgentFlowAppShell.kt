@@ -566,7 +566,12 @@ fun AgentFlowAppShell(
                     readLimits = usageViewModel::subscriptionLimits,
                 ),
                 com.agentflow.mobile.ui.components.LocalComposerUsage provides activeHost?.let { host ->
-                    com.agentflow.mobile.ui.components.ComposerUsageSource(host.id, host.baseUrl, host.pairedAtEpochMs) { id ->
+                    com.agentflow.mobile.ui.components.ComposerUsageSource(
+                        host.id,
+                        host.baseUrl,
+                        host.pairedAtEpochMs,
+                        readChecks = { id -> usageViewModel.completionCheckUsage(host, id) },
+                    ) { id ->
                         usageViewModel.sessionUsage(host, id)
                     }
                 },
@@ -931,6 +936,7 @@ fun AgentFlowAppShell(
                             null
                         },
                         parityState = sessionParityState,
+                        showsCompletionChecks = snapshot?.completionChecksAvailable == true,
                         onAnswerQuestion = if (sessionParityState.sessionId == key.sessionId) {
                             { requestId, answers ->
                                 sessionParityViewModel.answerQuestion(requestId, answers, projectSessionViewModel::refresh)

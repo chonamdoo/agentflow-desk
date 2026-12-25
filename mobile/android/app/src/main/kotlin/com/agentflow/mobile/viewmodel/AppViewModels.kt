@@ -3418,6 +3418,8 @@ class UsageViewModel @Inject constructor(
 ) : ViewModel() {
     suspend fun sessionUsage(host: HostProfile, id: String) = usageRepository.sessionUsage(host, id)
 
+    suspend fun completionCheckUsage(host: HostProfile, id: String) = usageRepository.completionCheckUsage(host, id)
+
     suspend fun composerDirectory(
         host: HostProfile,
         target: ComposerDirectoryTarget,
