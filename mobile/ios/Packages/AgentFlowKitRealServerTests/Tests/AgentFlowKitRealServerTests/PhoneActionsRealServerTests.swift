@@ -749,5 +749,139 @@ final class PhoneActionsRealServerTests: XCTestCase {
             XCTAssertEqual(approvals.filter { $0.id == notice.id }.map(\.title), [notice.title])
         }
     }
+
+    private static func holdingCLI(holding: String, release: String) -> String {
+        """
+        #!/usr/bin/env python3
+        import json, os, sys, time
+
+        if "--version" in sys.argv[1:]:
+            print("2.1.353 (Claude Code)")
+            sys.exit(0)
+        if sys.argv[1:3] == ["auth", "status"]:
+            print(json.dumps({"loggedIn": True, "authMethod": "oauth"}))
+            sys.exit(0)
+
+        def emit(obj):
+            sys.stdout.write(json.dumps(obj) + "\\n")
+            sys.stdout.flush()
+
+        line = sys.stdin.readline()
+        if "HOLD_TURN_MARKER" in line:
+            with open(\(String(reflecting: holding)), "w", encoding="utf-8") as f:
+                f.write("hold")
+            deadline = time.time() + 25.0
+            while not os.path.exists(\(String(reflecting: release))) and time.time() < deadline:
+                time.sleep(0.05)
+            text = "HOLD_COMPLETED"
+        else:
+            text = "QUEUE_DONE"
+        emit({"type": "assistant", "message": {"content": [{"type": "text", "text": text}]}})
+        emit({"type": "result", "subtype": "success", "is_error": False, "result": text, "session_id": "claude-ios-queue"})
+        """
+    }
+
+    func testQueuedMessageAppearsWhileTurnRunsAndDeletingRemovesItFromServer() async throws {
+        let folder = try workFolder()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let holding = folder.appendingPathComponent("holding")
+        let release = folder.appendingPathComponent("release")
+        defer { try? Data().write(to: release) }
+        try await withServer(providerScript: Self.holdingCLI(holding: holding.path, release: release.path)) { server in
+            _ = try await owner(server, "POST", "/api/setup/complete", [:])
+            let project = try await owner(server, "POST", "/api/projects", ["name": "대기열 시험", "path": folder.path])
+            let projectId = try XCTUnwrap((project["project"] as? [String: Any])?["id"] as? String ?? project["id"] as? String)
+            let created = try await owner(server, "POST", "/api/sessions", [
+                "projectId": projectId, "cwd": folder.path, "title": "대기열 대화",
+                "provider": "claude", "role": "agent", "autonomy": "supervised"
+            ])
+            let sessionId = try XCTUnwrap((created["session"] as? [String: Any])?["id"] as? String ?? created["id"] as? String)
+            let phone = try await pair(server, scope: .standard)
+            let repository = phone.repository
+
+            _ = try await repository.sendSessionMessage(sessionId: sessionId, text: "HOLD_TURN_MARKER", model: nil)
+            try await wait("실행 중인 턴") { FileManager.default.fileExists(atPath: holding.path) }
+
+            _ = try await repository.sendSessionMessage(sessionId: sessionId, text: "나중에 처리해줘", model: nil)
+            let store = AppStores.makeProjectSessionStore(projectRepo: repository)
+            store.send(.open(sessionId: sessionId, projectName: "", cachedSession: nil))
+            try await wait("대기 메시지") { store.state.queuedMessages.count == 1 }
+            let queued = try XCTUnwrap(store.state.queuedMessages.first)
+            XCTAssertEqual(queued.text, "나중에 처리해줘")
+            XCTAssertFalse(store.state.messages.contains { $0.content == "나중에 처리해줘" })
+
+            let (beforeStatus, beforeDetail) = try await SubagentStopRealServerTests.requestJSON(
+                method: "GET", url: server.baseURL.appendingPathComponent("/api/sessions/\(sessionId)"), token: server.token, body: nil
+            )
+            XCTAssertEqual(beforeStatus, 200)
+            let beforeQueue = try XCTUnwrap(beforeDetail["queuedMessages"] as? [[String: Any]])
+            XCTAssertTrue(beforeQueue.contains { ($0["id"] as? String) == queued.id })
+
+            store.send(.deleteQueuedMessage(messageId: queued.id))
+            try await wait("대기 메시지 삭제") {
+                store.state.queuedMessages.isEmpty && !store.state.pendingQueueActionIds.contains(queued.id)
+            }
+            let (afterStatus, afterDetail) = try await SubagentStopRealServerTests.requestJSON(
+                method: "GET", url: server.baseURL.appendingPathComponent("/api/sessions/\(sessionId)"), token: server.token, body: nil
+            )
+            XCTAssertEqual(afterStatus, 200)
+            let afterQueue = afterDetail["queuedMessages"] as? [[String: Any]] ?? []
+            XCTAssertTrue(afterQueue.isEmpty, "서버 대기열이 비어야 합니다: \(afterQueue)")
+
+            try Data().write(to: release)
+            try await wait("턴 종료") { !(try await repository.fetchSessionDetail(sessionId: sessionId).session.isActiveTurn) }
+        }
+    }
+
+    func testEditingRoomMembersSendsTurnSeqAndPreservesCoordinator() async throws {
+        try await withServer { server in
+            _ = try await owner(server, "POST", "/api/setup/complete", [:])
+            try await createBots(["writer", "editor", "reviewer"], on: server)
+            _ = try await owner(server, "POST", "/api/bots/rooms", [
+                "roomId": "r-edit", "name": "회의방", "mode": "coordinator",
+                "coordinatorBotId": "writer", "members": ["writer", "editor"], "autoRun": false
+            ])
+            let phone = try await pair(server, scope: .standard)
+            let (stores, _, window) = openApp(phone)
+            defer { closeApp(window) }
+
+            stores.roomDetail.send(.open(roomId: "r-edit"))
+            try await wait("방 로드") {
+                stores.roomDetail.state.room?.id == "r-edit" && stores.roomDetail.state.room?.coordinatorBotId == "writer"
+            }
+            let originalSeq = try XCTUnwrap(stores.roomDetail.state.room?.turnSeq)
+
+            stores.roomDetail.send(.updateMembers(name: "새 회의방", botIds: ["editor", "writer", "reviewer"], mode: "coordinator"))
+            try await wait("방 구성원 저장") {
+                stores.roomDetail.state.room?.turnSeq == originalSeq + 1 && !stores.roomDetail.state.isUpdatingMembers
+            }
+            let (getStatus, raw) = try await SubagentStopRealServerTests.requestJSON(
+                method: "GET", url: server.baseURL.appendingPathComponent("/api/bots/rooms/r-edit"), token: server.token, body: nil
+            )
+            XCTAssertEqual(getStatus, 200)
+            let serverRoom = try XCTUnwrap(raw["room"] as? [String: Any])
+            XCTAssertEqual(serverRoom["name"] as? String, "새 회의방")
+            XCTAssertEqual(serverRoom["members"] as? [String], ["editor", "writer", "reviewer"])
+            XCTAssertEqual(serverRoom["coordinatorBotId"] as? String, "writer")
+            XCTAssertEqual(serverRoom["turnSeq"] as? Int, originalSeq + 1)
+
+            let conflict = try await refusalCode {
+                _ = try await phone.repository.updateRoom(
+                    roomId: "r-edit", name: "옛날 요청", botIds: ["editor", "reviewer"],
+                    mode: "coordinator", maxHops: nil, coordinatorBotId: "editor", turnSeq: originalSeq
+                )
+            }
+            XCTAssertEqual(conflict, "turn_seq_conflict")
+            let (finalStatus, finalRaw) = try await SubagentStopRealServerTests.requestJSON(
+                method: "GET", url: server.baseURL.appendingPathComponent("/api/bots/rooms/r-edit"), token: server.token, body: nil
+            )
+            XCTAssertEqual(finalStatus, 200)
+            let finalRoom = try XCTUnwrap(finalRaw["room"] as? [String: Any])
+            XCTAssertEqual(finalRoom["name"] as? String, "새 회의방")
+            XCTAssertEqual(finalRoom["members"] as? [String], ["editor", "writer", "reviewer"])
+            XCTAssertEqual(finalRoom["coordinatorBotId"] as? String, "writer")
+            XCTAssertEqual(finalRoom["turnSeq"] as? Int, originalSeq + 1)
+        }
+    }
 }
 #endif
