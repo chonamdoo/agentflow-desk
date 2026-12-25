@@ -53,17 +53,18 @@ function Section({
 
 /** Merge (squash) when the PR is open, not conflicting and checks did not fail. */
 function MergeButton({ pr }: { pr: GithubPrDetails }) {
+  const { t } = useI18n();
   const client = useClient();
   const queryClient = useQueryClient();
   const merge = useMutation({
     mutationFn: () =>
       client.github.merge(pr.id, { method: "squash", sha: pr.headSha ?? undefined }),
     onSuccess: (r) => {
-      if (r.merged) toast.success(`Merged #${pr.number}`);
-      else toast.error("GitHub did not merge the pull request");
+      if (r.merged) toast.success(t("github.merged", { number: pr.number }));
+      else toast.error(t("github.mergeRefused"));
       void queryClient.invalidateQueries({ queryKey: ["github"] });
     },
-    onError: (e) => toast.error("Couldn't merge", { description: e.message }),
+    onError: (e) => toast.error(t("github.mergeFailed"), { description: e.message }),
   });
   if (pr.state !== "open") return null;
   const blocked =
@@ -72,12 +73,12 @@ function MergeButton({ pr }: { pr: GithubPrDetails }) {
     pr.checks.state === "pending";
   const why =
     pr.mergeable === "conflicting"
-      ? "Has merge conflicts"
+      ? t("github.hasConflicts")
       : pr.checks.state === "failure"
-        ? "Checks failed"
+        ? t("github.checksFailed")
         : pr.checks.state === "pending"
-          ? "Checks are still running"
-          : "Squash and merge";
+          ? t("github.checksRunning")
+          : t("github.squashAndMerge");
   return (
     <Button
       size="sm"
@@ -86,12 +87,13 @@ function MergeButton({ pr }: { pr: GithubPrDetails }) {
       disabled={blocked || merge.isPending}
       title={why}
     >
-      <GitMerge /> {merge.isPending ? "Merging…" : "Squash and merge"}
+      <GitMerge /> {t(merge.isPending ? "github.merging" : "github.squashAndMerge")}
     </Button>
   );
 }
 
 function LinkedSession({ sessionId }: { sessionId: string }) {
+  const { t } = useI18n();
   const session = useSession(sessionId);
   return (
     <Link
@@ -99,7 +101,9 @@ function LinkedSession({ sessionId }: { sessionId: string }) {
       params={{ sessionId }}
       className="inline-flex items-center gap-1 text-2xs text-primary hover:underline"
     >
-      Session: {session?.title ?? session?.purpose ?? sessionId.slice(0, 8)}
+      {t("github.sessionNamed", {
+        name: session?.title ?? session?.purpose ?? sessionId.slice(0, 8),
+      })}
       <ArrowUpRight className="size-3" />
     </Link>
   );
@@ -116,7 +120,7 @@ export function PrDetailsView({
   prId: string;
   showSession?: boolean;
 }) {
-  const { lang } = useI18n();
+  const { lang, t } = useI18n();
   const client = useClient();
   const files = useOpenFiles();
   const {
@@ -150,13 +154,11 @@ export function PrDetailsView({
         <div className="flex items-start gap-2.5">
           <AlertTriangle className="mt-0.5 size-4 shrink-0 text-[var(--failed)]" />
           <div className="min-w-0 flex-1 space-y-1">
-            <p className="text-xs font-medium text-[var(--fg)]">Couldn't load pull request</p>
+            <p className="text-xs font-medium text-[var(--fg)]">{t("github.loadPrFailed")}</p>
             <p className="break-words text-2xs text-[var(--fg3)]">
-              {error?.message ?? "PR not found"}
+              {error?.message ?? t("github.prNotFound")}
             </p>
-            <p className="text-3xs text-[var(--fg4)]">
-              Retry only re-reads this pull request. No merge or state change is performed.
-            </p>
+            <p className="text-3xs text-[var(--fg4)]">{t("github.prRetryHint")}</p>
           </div>
         </div>
         <Button
@@ -170,7 +172,7 @@ export function PrDetailsView({
           }}
         >
           <RefreshCw className={cn("size-3.5", isFetching && "animate-spin")} />
-          {isFetching ? "Retrying…" : "Retry"}
+          {t(isFetching ? "github.retrying" : "update.retry")}
         </Button>
       </div>
     );
@@ -201,20 +203,20 @@ export function PrDetailsView({
         <div className="flex flex-wrap items-center gap-2">
           <MergeButton pr={pr} />
           {pr.mergeable === "conflicting" && (
-            <span className="text-2xs text-status-failed">Merge conflicts</span>
+            <span className="text-2xs text-status-failed">{t("github.mergeConflicts")}</span>
           )}
           {showSession && pr.sessionId && <LinkedSession sessionId={pr.sessionId} />}
           {pr.linkedIssues.length > 0 && (
             <span className="text-2xs text-muted-foreground">
-              Closes {pr.linkedIssues.map((n) => `#${n}`).join(", ")}
+              {t("github.closes", { issues: pr.linkedIssues.map((n) => `#${n}`).join(", ") })}
             </span>
           )}
         </div>
       </div>
 
-      <Section title={`Checks · ${pr.checks.total}`}>
+      <Section title={t("github.checksCount", { count: pr.checks.total })}>
         {pr.checks.total === 0 ? (
-          <p className="text-xs text-muted-foreground">No checks on the head commit.</p>
+          <p className="text-xs text-muted-foreground">{t("github.noChecks")}</p>
         ) : (
           <div className="divide-y divide-border rounded-lg border border-border">
             {pr.checks.checks.map((c) => (
@@ -234,16 +236,16 @@ export function PrDetailsView({
         )}
       </Section>
 
-      <Section title={`Reviews · ${pr.reviews.length}`}>
+      <Section title={t("github.reviewsCount", { count: pr.reviews.length })}>
         {pr.reviews.length === 0 ? (
-          <p className="text-xs text-muted-foreground">No reviews yet.</p>
+          <p className="text-xs text-muted-foreground">{t("github.noReviews")}</p>
         ) : (
           <div className="space-y-2">
             {pr.reviews.map((r) => (
               <div key={r.id} className="rounded-lg border border-border px-3 py-2">
                 <div className="flex items-center gap-2 text-2xs">
                   <MessageSquare className="size-3 text-muted-foreground" />
-                  <span className="font-medium">{r.author ?? "someone"}</span>
+                  <span className="font-medium">{r.author ?? t("github.someone")}</span>
                   <span
                     className={cn(
                       "text-muted-foreground",
@@ -267,14 +269,14 @@ export function PrDetailsView({
       </Section>
 
       <Section
-        title={`Files changed · ${pr.changedFiles}`}
+        title={t("github.filesChangedCount", { count: pr.changedFiles })}
         action={<PrFilesToggle pr={pr} open={files.open} onChange={files.setOpen} />}
       >
         <PrFiles pr={pr} open={files.open} onToggle={files.toggle} />
       </Section>
 
       {pr.body.trim() && (
-        <Section title="Description">
+        <Section title={t("github.description")}>
           <Markdown className="text-[13px]">{pr.body}</Markdown>
         </Section>
       )}

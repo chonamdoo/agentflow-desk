@@ -124,6 +124,7 @@ export function VoiceSettings() {
           }
         >
           <Segmented
+            wrap
             value={v.dictation.engine}
             onChange={(engine) => {
               // Picking the browser engine again gives a remembered failure another try.

@@ -23,6 +23,7 @@ import { canSendDraft, draftInput } from "@/components/composer/composer-box";
 import { ApiRequestError, type CodeDenClient, useClient } from "@/lib/api";
 import { classifyStartSessionError, type StartSessionErrorKind } from "@/lib/api/http-client";
 import { isCapabilityAvailable } from "@/lib/capabilities";
+import { t } from "@/lib/i18n";
 import {
   buildStartRequest,
   draftPurpose,
@@ -388,7 +389,7 @@ export function useStartDraft(
         if (!draftActionAllowed(submitted.epoch)) return;
         void navigate({ to: "/sessions/$sessionId", params: { sessionId } });
       };
-      toast.success("Session created", { action: { label: "Open", onClick: open } });
+      toast.success(t("session.created"), { action: { label: t("stopAll.open"), onClick: open } });
       return;
     }
     void navigate({ to: "/sessions/$sessionId", params: { sessionId }, replace: true });

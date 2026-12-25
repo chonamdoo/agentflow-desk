@@ -15,9 +15,9 @@ public enum TransportKind: String, Codable, Sendable, Equatable, Hashable {
         switch self {
         case .tailscaleMagicDNS: return "Tailscale MagicDNS"
         case .tailscaleCGNAT: return "Tailscale VPN (100.64/10)"
-        case .lan: return "Local Network"
-        case .loopback: return "Loopback"
-        case .external: return "Custom Host"
+        case .lan: return "같은 네트워크(LAN)"
+        case .loopback: return "이 컴퓨터(로컬)"
+        case .external: return "직접 입력한 주소"
         }
     }
 }

@@ -13,3 +13,8 @@ Phones and tablets open CodeDen over plain http on the LAN or a VPN, where no se
 - **Updates.** A tab that was open across an update still asks for the old chunk names. For a page the app reloads once; for a panel it shows a reload prompt (`ChunkErrorBoundary` in `src/components/common/lazy-component.tsx`).
 
 `pnpm --filter @codeden/web build` prints every chunk's size; `index-*.js` is the entry.
+
+## e2e 실행 조건
+
+- `AFDESK_TEST_DISCOVERY_BIN_CLAUDE`·`_CODEX`·`_AGY`를 `/nonexistent`로 두고 돌리지 않아요. 프로바이더 목록이 비어 `new-session-starters` 같은 시험이 실패해요.
+- `health-studio` 시험 전에 `cargo build --manifest-path server-rs/Cargo.toml -p af-desk-tools --bin af-skill-eval-loop`를 돌려요. 다른 폴더에 빌드했다면 `AF_SKILL_EVAL_LOOP_BIN`에 그 실행 파일 경로를 넣어요.

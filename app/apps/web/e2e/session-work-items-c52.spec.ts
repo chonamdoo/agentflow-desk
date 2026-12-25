@@ -37,7 +37,7 @@ async function openWorkItemsTab(page: Page, isTouch: boolean) {
     await expect(page.getByTestId("right-sheet")).toBeVisible();
     const tab = page
       .getByTestId("right-sheet")
-      .getByRole("tab", { name: /^(작업 항목|Work Items)$/i })
+      .getByRole("tab", { name: /^(할 일|To-do)$/i })
       .first();
     await expect(tab).toBeVisible();
     await tab.tap();
@@ -53,7 +53,7 @@ async function openWorkItemsTab(page: Page, isTouch: boolean) {
     await page.keyboard.press("Alt+2");
     const tab = page
       .locator("aside")
-      .getByRole("tab", { name: /^(작업 항목|Work Items)$/i })
+      .getByRole("tab", { name: /^(할 일|To-do)$/i })
       .first();
     await expect(tab).toBeVisible();
     await tab.click();
@@ -380,7 +380,7 @@ test("C52 (#856) session work-items & history: wide/touch, standard/readonly, 2-
       /^(세부 정보|Details)$/i,
       "c52-touch390-last-tab-visible.png",
     );
-    await checkTouchTabVisible("workItemsTab", /^(작업 항목|Work Items)$/i);
+    await checkTouchTabVisible("workItemsTab", /^(할 일|To-do)$/i);
 
     await expect(pageA.getByTestId(`work-item-row-${item2Id}`)).toBeVisible();
     const verifyBtn2 = pageA.getByTestId(`work-item-verify-${item2Id}`);
@@ -397,6 +397,117 @@ test("C52 (#856) session work-items & history: wide/touch, standard/readonly, 2-
       "verified_done",
     );
     await expect(pageA.getByTestId(`work-item-row-${item2Id}`)).toContainText(userEvidenceText);
+
+    const aiItemId = "wi-ai-c52";
+    const mcpCall = async (id: number, name: string, args: Record<string, unknown>) => {
+      const res = await fetch(`${server.url}/mcp`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${server.token}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id,
+          method: "tools/call",
+          params: { name, arguments: args },
+        }),
+      });
+      return {
+        status: res.status,
+        json: (await res.json()) as {
+          result?: { isError?: boolean };
+          error?: { code?: number; data?: { code?: string } };
+        },
+      };
+    };
+
+    const aiUpsert = await mcpCall(53, "desk.session.work_items.upsert", {
+      sessionId: sid,
+      id: aiItemId,
+      title: `AI도구할일_${"가나다라마바사".repeat(8)}`,
+      status: "open",
+    });
+    expect(aiUpsert.status).toBe(200);
+    expect(aiUpsert.json.error).toBeUndefined();
+    expect(aiUpsert.json.result?.isError).not.toBe(true);
+
+    const aiStart = await mcpCall(54, "desk.session.work_items.transition", {
+      sessionId: sid,
+      itemId: aiItemId,
+      status: "in_progress",
+      expectedRevision: 1,
+    });
+    expect(aiStart.status).toBe(200);
+    expect(aiStart.json.error).toBeUndefined();
+    expect(aiStart.json.result?.isError).not.toBe(true);
+
+    await expect(pageA.getByTestId(`work-item-row-${aiItemId}`)).toHaveAttribute(
+      "data-status",
+      "in_progress",
+      { timeout: 15_000 },
+    );
+    await expect(pageA.getByTestId(`work-item-row-${aiItemId}`)).toHaveAttribute(
+      "data-revision",
+      "2",
+    );
+    await expect(pageB.getByTestId(`work-item-row-${aiItemId}`)).toHaveAttribute(
+      "data-status",
+      "in_progress",
+      { timeout: 15_000 },
+    );
+    await expect(pageB.getByTestId(`work-item-row-${aiItemId}`)).toHaveAttribute(
+      "data-revision",
+      "2",
+    );
+
+    await pageB.setViewportSize({ width: 320, height: 844 });
+    const overflowAt320 = await pageB.evaluate(() =>
+      Math.max(0, document.documentElement.scrollWidth - window.innerWidth),
+    );
+    expect(overflowAt320).toBe(0);
+    await pageB.setViewportSize({ width: 390, height: 844 });
+
+    await pageA.getByTestId(`work-item-evidence-${aiItemId}`).fill("e2e:ai-verified-by-human");
+    await pageA.getByTestId(`work-item-verify-${aiItemId}`).click();
+    await expect(pageA.getByTestId(`work-item-row-${aiItemId}`)).toHaveAttribute(
+      "data-status",
+      "verified_done",
+    );
+    await expect(pageB.getByTestId(`work-item-row-${aiItemId}`)).toHaveAttribute(
+      "data-status",
+      "verified_done",
+      { timeout: 15_000 },
+    );
+
+    const aiReviveRejected = await mcpCall(55, "desk.session.work_items.transition", {
+      sessionId: sid,
+      itemId: aiItemId,
+      status: "in_progress",
+      expectedRevision: 3,
+    });
+    expect(aiReviveRejected.status).toBe(200);
+    expect(aiReviveRejected.json.error?.data?.code).toBe("mcp_terminal_status_locked");
+    await expect(pageA.getByTestId(`work-item-row-${aiItemId}`)).toHaveAttribute(
+      "data-status",
+      "verified_done",
+    );
+    await expect(pageB.getByTestId(`work-item-row-${aiItemId}`)).toHaveAttribute(
+      "data-status",
+      "verified_done",
+    );
+
+    await expect(pageB.getByTestId(`work-item-reopen-${aiItemId}`)).toHaveCount(0);
+    await pageA.getByTestId(`work-item-reopen-${aiItemId}`).click();
+    await expect(pageA.getByTestId(`work-item-row-${aiItemId}`)).toHaveAttribute(
+      "data-status",
+      "open",
+    );
+    await expect(pageB.getByTestId(`work-item-row-${aiItemId}`)).toHaveAttribute(
+      "data-status",
+      "open",
+      { timeout: 15_000 },
+    );
 
     await pageA.getByTestId("work-item-title-input").fill("세션 A 임시 초안");
     await pageA.goto(`${devStandard.base}/sessions/${encodeURIComponent(sidB)}`, {
@@ -479,6 +590,10 @@ test("C52 (#856) session work-items & history: wide/touch, standard/readonly, 2-
       "verified_done",
     );
     await expect(pageAfter.getByTestId(`work-item-row-${item2Id}`)).toContainText(userEvidenceText);
+    await expect(pageAfter.getByTestId(`work-item-row-${aiItemId}`)).toHaveAttribute(
+      "data-status",
+      "open",
+    );
     await pageAfter.getByTestId("work-items-tab-history").click();
     await expect(pageAfter.getByTestId("work-items-history-list")).toContainText("dropped_by_user");
     await expect(pageAfter.getByTestId("work-items-history-list")).toContainText(userEvidenceText);
