@@ -2914,7 +2914,13 @@ async fn probe_state_root_once(
     cwd: &Path,
     isolation_active: bool,
     timeout: Duration,
-) -> Result<PathBuf, String> {
+) -> Result<PathBuf, AfInvokeError> {
+    let unresolved = |reason: String| AfInvokeError {
+        code: "state_root_resolution_failed",
+        message: format!(
+            "Nara가 상태 저장 위치를 확인하지 못해 실행을 멈췄습니다. 까닭: {reason}. 잠시 뒤 다시 시도해 주세요."
+        ),
+    };
     let mut cmd = Command::new(af_exe);
     cmd.arg("state-root")
         .current_dir(cwd)
@@ -2924,17 +2930,22 @@ async fn probe_state_root_once(
         .stderr(Stdio::null())
         .kill_on_drop(true);
     strip_publish_credential_env_with_isolation(&mut cmd, isolation_active);
-    let child = cmd
-        .spawn()
-        .map_err(|err| format!("af state-root 실행 실패({err})"))?;
+    let child = cmd.spawn().map_err(|err| AfInvokeError {
+        code: "af_invoke_failed",
+        message: format!("Failed to invoke {}: {err}", af_exe.display()),
+    })?;
     let out = match tokio::time::timeout(timeout, child.wait_with_output()).await {
         Ok(Ok(out)) => out,
-        Ok(Err(err)) => return Err(format!("af state-root 실행 결과 읽기 실패({err})")),
+        Ok(Err(err)) => {
+            return Err(unresolved(format!(
+                "af state-root 실행 결과 읽기 실패({err})"
+            )));
+        }
         Err(_) => {
-            return Err(format!(
+            return Err(unresolved(format!(
                 "af state-root 응답 시간 초과({}초)",
                 timeout.as_secs()
-            ));
+            )));
         }
     };
     if !out.status.success() {
@@ -2942,22 +2953,24 @@ async fn probe_state_root_once(
             Some(code) => format!("종료 코드 {code}"),
             None => "신호로 종료됨".to_string(),
         };
-        return Err(format!("af state-root 실패({reason})"));
+        return Err(unresolved(format!("af state-root 실패({reason})")));
     }
     let text = String::from_utf8_lossy(&out.stdout);
     let val: Value = serde_json::from_str(text.trim())
-        .map_err(|_| "af state-root 출력 JSON 해석 실패".to_string())?;
+        .map_err(|_| unresolved("af state-root 출력 JSON 해석 실패".to_string()))?;
     let resolved = val
         .get("resolved")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| "af state-root 출력에 resolved 경로 없음".to_string())?;
+        .ok_or_else(|| unresolved("af state-root 출력에 resolved 경로 없음".to_string()))?;
     let p = PathBuf::from(resolved);
     if p.is_absolute() {
         Ok(p)
     } else {
-        Err("af state-root가 절대 경로를 돌려주지 않음".to_string())
+        Err(unresolved(
+            "af state-root가 절대 경로를 돌려주지 않음".to_string(),
+        ))
     }
 }
 
@@ -2971,15 +2984,7 @@ async fn probe_state_root_from_af(
     {
         return Ok(path);
     }
-    let retry_timeout = STATE_ROOT_PROBE_TIMEOUT * 4;
-    probe_state_root_once(af_exe, cwd, isolation_active, retry_timeout)
-        .await
-        .map_err(|reason| AfInvokeError {
-            code: "state_root_resolution_failed",
-            message: format!(
-                "Nara가 상태 저장 위치를 확인하지 못해 실행을 멈췄습니다. 까닭: {reason}. 잠시 뒤 다시 시도해 주세요."
-            ),
-        })
+    probe_state_root_once(af_exe, cwd, isolation_active, STATE_ROOT_PROBE_TIMEOUT * 4).await
 }
 
 fn is_secret_start_refusal(code: Option<i32>, stdout: &str) -> bool {
