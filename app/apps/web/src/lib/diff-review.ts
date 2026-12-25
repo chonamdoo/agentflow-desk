@@ -218,6 +218,28 @@ export interface AnchorInput {
   path: string;
   range: ReviewRange;
   quote: string[];
+  entry?: FileEntry;
+}
+
+export interface FileEntry {
+  patch: string;
+  nth: number;
+  shared: boolean;
+}
+
+export function fileEntry<T extends { path: string; patch: string }>(
+  files: T[],
+  file: T,
+): FileEntry {
+  const same = files.filter((f) => f.path === file.path);
+  const nth = same.filter((f) => f.patch === file.patch).indexOf(file);
+  return { patch: file.patch, nth, shared: same.length > 1 };
+}
+
+function entryOf<T extends { patch: string }>(same: T[], entry?: FileEntry): T | undefined {
+  const exact = entry && same.filter((f) => f.patch === entry.patch)[entry.nth];
+  if (exact) return exact;
+  return same.length === 1 && !entry?.shared ? same[0] : undefined;
 }
 
 /** A diff line with comments under it, as a diff view annotation carrying their ids. */
@@ -233,8 +255,8 @@ export interface CommentAnchor {
  * `Object.prototype`.
  */
 export interface ReviewAnchors {
-  /** Per file path: one anchor per line with comments, under the last line each covers. */
-  byPath: ReadonlyMap<string, CommentAnchor[]>;
+  /** Per file entry: one anchor per line with comments, under the last line each covers. */
+  byFile: ReadonlyMap<object, CommentAnchor[]>;
   /** Each placed comment's range in the diff as it is now, by comment id. */
   ranges: ReadonlyMap<string, ReviewRange>;
   /** Comments whose lines, or whole file, are no longer in the diff, in the order given. */
@@ -246,25 +268,27 @@ export function anchorComments(
   comments: AnchorInput[],
   files: { path: string; patch: string; binary?: boolean }[],
 ): ReviewAnchors {
-  const rowsByPath = new Map(files.map((f) => [f.path, f.binary ? [] : parsePatchRows(f.patch)]));
-  const byPath = new Map<string, CommentAnchor[]>();
+  const entries = new Map<string, typeof files>();
+  for (const f of files) entries.set(f.path, [...(entries.get(f.path) ?? []), f]);
+  const byFile = new Map<object, CommentAnchor[]>();
   const ranges = new Map<string, ReviewRange>();
   const outdated: string[] = [];
   for (const c of comments) {
-    const rows = rowsByPath.get(c.path);
-    const range = rows ? relocateRange(rows, c.range, c.quote) : null;
-    if (!range) {
+    const file = entryOf(entries.get(c.path) ?? [], c.entry);
+    const rows = file && !file.binary ? parsePatchRows(file.patch) : [];
+    const range = file ? relocateRange(rows, c.range, c.quote) : null;
+    if (!file || !range) {
       outdated.push(c.id);
       continue;
     }
     ranges.set(c.id, range);
-    const list = byPath.get(c.path) ?? [];
-    byPath.set(c.path, list);
+    const list = byFile.get(file) ?? [];
+    byFile.set(file, list);
     const spot = list.find((a) => a.side === range.endSide && a.lineNumber === range.end);
     if (spot) spot.metadata.push(c.id);
     else list.push({ side: range.endSide, lineNumber: range.end, metadata: [c.id] });
   }
-  return { byPath, ranges, outdated };
+  return { byFile, ranges, outdated };
 }
 
 const sideWord = (side: DiffSide) => (side === "additions" ? "new" : "old");

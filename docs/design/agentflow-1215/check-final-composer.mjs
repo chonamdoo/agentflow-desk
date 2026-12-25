@@ -131,11 +131,10 @@ try {
           else assert(text === "" && hasSvg, label);
         }
         if (width>=1280 && id==="d-start") {
-          const arrows=await frame.locator(".idea").evaluateAll(rows=>rows.map(row=>{
-            const box=row.getBoundingClientRect(),arrow=row.querySelector(":scope > svg:last-child").getBoundingClientRect();
-            return [arrow.width,box.right-arrow.right-parseFloat(getComputedStyle(row).borderRightWidth)];
-          }));
-          assert.deepEqual(arrows,[[20,16],[20,16],[20,16]],label);
+          const header = frame.getByRole("button",{name:/^프로젝트 바꾸기/});
+          assert.equal(await header.count(),1,label+" one project title");
+          assert.equal(await frame.locator(".af-entry").getByText(/받는 곳/).count(),0,label+" no destination in composer");
+          assert.equal(await frame.getByRole("button",{name:/^(응답 )?(멈추기|중지)$/}).count(),0,label+" idle chat has no stop button");
         }
         if (mobile) {
           await openMobileContext(page,frame,field,label,width);
@@ -180,7 +179,9 @@ try {
         }
         const panel = frame.locator("#composer-popup");
         await panel.waitFor();
-        if (!mobile) await panel.locator("select").waitFor();
+        await panel.locator("summary").click();
+        await panel.locator("select").waitFor();
+        assert.equal(await panel.getByRole("button",{name:"압축 설정 열기",exact:true}).count(),1,label);
         const r = await panel.boundingBox(), input = await field.boundingBox();
         assert(r.x>=0 && r.x+r.width<=width && r.y>=0 && r.y+r.height<input.y,label);
         if(process.env.AF_PREVIEW && id==="d-start" && theme==="dark") await page.screenshot({path:process.env.AF_PREVIEW + "/" + label + "-context.png"});

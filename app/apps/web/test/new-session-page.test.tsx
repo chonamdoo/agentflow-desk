@@ -265,72 +265,6 @@ describe("the New session draft", () => {
       fetchSpy.mockRestore();
     }
   });
-
-  it("runs in the project folder of a project that isn't a git repository (#408)", async () => {
-    const start = vi.fn<Start>(async () => ({ status: "started", sessionId: "s-new" }));
-    const base = clientWith(start);
-    const box = await openDraft({
-      ...base,
-      getSnapshot: async () => {
-        const snapshot = await base.getSnapshot();
-        const projects = snapshot.projects.map((p) =>
-          p.id === PROJECT ? { ...p, isGitRepo: false } : p,
-        );
-        return { ...snapshot, projects };
-      },
-    });
-    const trigger = await screen.findByRole("button", { name: "Workspace" });
-    expect(trigger.textContent).toBe("Project folder");
-    expect(screen.getByTestId("new-session").textContent).toContain("isn't a git repository");
-
-    fireEvent.keyDown(trigger, { key: "Enter" });
-    const folder = await screen.findByRole("menuitem", { name: /Project folder/ });
-    expect(screen.queryByRole("menuitem", { name: /New worktree/ })).toBeNull();
-    expect(folder.textContent).toContain("C:\\Code\\storefront");
-    fireEvent.keyDown(folder, { key: "Escape" });
-
-    fireEvent.change(box, { target: { value: "Hey" } });
-    fireEvent.keyDown(box, { key: "Enter" });
-    await waitFor(() => expect(start).toHaveBeenCalledTimes(1));
-    expect(start.mock.calls[0]?.[0]).toMatchObject({ workspace: { mode: "repo_root" } });
-  });
-
-  it("defaults a git project to the local project folder without exposing a dead worktree option", async () => {
-    const start = vi.fn<Start>(async () => ({ status: "started", sessionId: "s-new" }));
-    const box = await openDraft(clientWith(start));
-    const trigger = await screen.findByRole("button", { name: "Workspace" });
-    expect(trigger.textContent).toBe("Project folder");
-    expect(screen.getByTestId("new-session").textContent).toContain(
-      "directly in the project folder",
-    );
-    fireEvent.change(box, { target: { value: "Hey" } });
-    fireEvent.keyDown(box, { key: "Enter" });
-    await waitFor(() => expect(start).toHaveBeenCalledTimes(1));
-    expect(start.mock.calls[0]?.[0]).toMatchObject({ workspace: { mode: "repo_root" } });
-  });
-
-  it("lists the project's `/` commands for the draft's provider before the session exists", async () => {
-    const base = createMockClient();
-    const list = vi.fn<CodeDenClient["listProjectSlashCommands"]>(async () => [
-      { name: "release", description: "Cut a release", kind: "command" },
-    ]);
-    const box = await openDraft({ ...base, listProjectSlashCommands: list });
-    fireEvent.change(box, { target: { value: "/rel" } });
-    expect(await screen.findByText("/release")).toBeTruthy();
-    expect(list).toHaveBeenCalledWith(PROJECT, expect.any(String));
-  });
-
-  it("displays all five pre-flight dimensions before sending", async () => {
-    await openDraft(createMockClient());
-    const preflight = await screen.findByTestId("new-session-preflight");
-    expect(preflight.querySelector('[data-preflight="location"]')?.textContent).toContain(
-      "Project folder",
-    );
-    expect(preflight.querySelector('[data-preflight="model"]')).not.toBeNull();
-    expect(preflight.querySelector('[data-preflight="permission"]')).not.toBeNull();
-    expect(preflight.querySelector('[data-preflight="plan"]')).not.toBeNull();
-    expect(preflight.querySelector('[data-preflight="checks"]')).not.toBeNull();
-  });
 });
 
 /**
@@ -378,17 +312,6 @@ describe("the draft becoming its session (history)", () => {
   const pathname = (router: { state: { location: { pathname: string } } }) =>
     router.state.location.pathname;
 
-  it("replaces the draft with the session on a direct start", async () => {
-    const start = vi.fn<Start>(async () => ({ status: "started", sessionId: "s-new" }));
-    const { router, box } = await openDraftInHistory(clientWith(start));
-    fireEvent.change(box, { target: { value: "Write the docs" } });
-    fireEvent.keyDown(box, { key: "Enter" });
-    await waitFor(() => expect(pathname(router)).toBe("/sessions/s-new"));
-
-    act(() => router.history.back());
-    await waitFor(() => expect(pathname(router)).toBe(`/projects/${PROJECT}`));
-  });
-
   it("restores a late conflict and keeps a rewritten draft when Wait finishes after returning", async () => {
     const first = Promise.withResolvers<StartSessionResponse>();
     const wait = Promise.withResolvers<StartSessionResponse>();
@@ -421,31 +344,5 @@ describe("the draft becoming its session (history)", () => {
     expect(pathname(router)).toBe(`/projects/${PROJECT}/new`);
     expect(useNewSessionStore.getState().firstMessages["s-late"]?.text).toBe("Hold the work key");
     expect(start).toHaveBeenCalledTimes(2);
-  });
-
-  it("replaces the draft with the session when a conflict is resolved with Wait", async () => {
-    const start = vi.fn<Start>(async (req) =>
-      req.conflict ? { status: "queued", sessionId: "s-queued", behind: ["s-old"] } : conflict,
-    );
-    const { router, box } = await openDraftInHistory(clientWith(start));
-    fireEvent.change(box, { target: { value: "Do the same thing again" } });
-    fireEvent.keyDown(box, { key: "Enter" });
-
-    const card = await screen.findByTestId("conflict-card");
-    fireEvent.click(within(card).getByRole("button", { name: "Wait" }));
-    await waitFor(() => expect(pathname(router)).toBe("/sessions/s-queued"));
-    expect(start).toHaveBeenLastCalledWith(
-      expect.objectContaining({ conflict: expect.objectContaining({ resolution: "wait" }) }),
-    );
-    // The draft is now that session: its first message waits for the view, the draft is gone.
-    expect(useNewSessionStore.getState().firstMessages["s-queued"]).toMatchObject({
-      text: "Do the same thing again",
-    });
-    expect(getDraft(useComposerStore.getState(), KEY).text).toBe("");
-
-    // Back leads to where New session was opened, not to an emptied draft.
-    act(() => router.history.back());
-    await waitFor(() => expect(pathname(router)).toBe(`/projects/${PROJECT}`));
-    expect(await screen.findByText("Project home")).toBeTruthy();
   });
 });

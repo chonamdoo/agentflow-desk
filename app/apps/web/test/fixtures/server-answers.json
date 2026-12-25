@@ -1,0 +1,140 @@
+{
+  "dismiss": {
+    "ok": true,
+    "skippedAfIds": ["af:x:y:attach_stalled"],
+    "updated": 2
+  },
+  "restore": {
+    "ok": true,
+    "skippedAfIds": [],
+    "updated": 2
+  },
+  "projectStatus": {
+    "project": {
+      "agentCiEnv": true,
+      "archivedAt": null,
+      "autonomy": null,
+      "autonomyMode": "assisted",
+      "createdAt": "2026-12-23T03:44:14.597759+00:00",
+      "defaultAccounts": {},
+      "defaultBranch": "main",
+      "defaultEffort": null,
+      "defaultModel": null,
+      "defaultProvider": null,
+      "execution": {
+        "backend": "local"
+      },
+      "id": "eeeee305-feac-4d37-b91a-4fadca664d9f",
+      "isGitRepo": true,
+      "killSwitch": false,
+      "kind": "local",
+      "name": "demo-repo",
+      "noCommentPolicy": false,
+      "path": "/tmp/demo-repo",
+      "pinned": false,
+      "slug": "demo-repo",
+      "sortOrder": 0,
+      "timezone": null,
+      "updatedAt": "2026-12-23T03:44:14.597759+00:00",
+      "visionPath": ".agent-flow/VISION.md"
+    },
+    "sessions": [
+      {
+        "accountId": null,
+        "afAttempt": null,
+        "afRun": null,
+        "afTask": null,
+        "archivedAt": null,
+        "automationRunId": null,
+        "autonomy": "auto",
+        "baseBranch": null,
+        "branch": null,
+        "checks": null,
+        "createdAt": "2026-12-23T03:44:14.601Z",
+        "cwd": "/tmp/demo-repo",
+        "effort": null,
+        "endedAt": null,
+        "forkedFrom": null,
+        "id": "s-idle",
+        "issue": null,
+        "mcpServers": null,
+        "model": null,
+        "parentSessionId": null,
+        "planMode": false,
+        "pr": null,
+        "progress": null,
+        "projectId": "eeeee305-feac-4d37-b91a-4fadca664d9f",
+        "provider": "claude",
+        "purpose": "s-idle",
+        "result": null,
+        "resumeToken": null,
+        "role": "agent",
+        "rootThreadId": null,
+        "runnerId": null,
+        "scope": {
+          "paths": [],
+          "projectId": "eeeee305-feac-4d37-b91a-4fadca664d9f",
+          "write": true
+        },
+        "startError": null,
+        "startedBy": {
+          "kind": "user"
+        },
+        "status": "idle",
+        "title": "s-idle",
+        "updatedAt": "2026-12-23T03:44:14.601Z",
+        "workKey": "task:s-idle",
+        "worktreePath": null,
+        "worktreeRemovedAt": null
+      },
+      {
+        "accountId": null,
+        "afAttempt": null,
+        "afRun": null,
+        "afTask": null,
+        "archivedAt": null,
+        "automationRunId": null,
+        "autonomy": "auto",
+        "baseBranch": null,
+        "branch": null,
+        "checks": null,
+        "createdAt": "2026-12-23T03:44:14.601Z",
+        "cwd": "/tmp/demo-repo",
+        "effort": null,
+        "endedAt": null,
+        "forkedFrom": null,
+        "id": "s-run",
+        "issue": null,
+        "mcpServers": null,
+        "model": null,
+        "parentSessionId": null,
+        "planMode": false,
+        "pr": null,
+        "progress": null,
+        "projectId": "eeeee305-feac-4d37-b91a-4fadca664d9f",
+        "provider": "claude",
+        "purpose": "s-run",
+        "result": null,
+        "resumeToken": null,
+        "role": "agent",
+        "rootThreadId": null,
+        "runnerId": null,
+        "scope": {
+          "paths": [],
+          "projectId": "eeeee305-feac-4d37-b91a-4fadca664d9f",
+          "write": true
+        },
+        "startError": null,
+        "startedBy": {
+          "kind": "user"
+        },
+        "status": "running",
+        "title": "s-run",
+        "updatedAt": "2026-12-23T03:44:14.601Z",
+        "workKey": "task:s-run",
+        "worktreePath": null,
+        "worktreeRemovedAt": null
+      }
+    ]
+  }
+}

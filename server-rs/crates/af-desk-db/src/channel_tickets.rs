@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 
 use crate::channel_pairings::{CHANNEL_PROVIDERS, PairedChannelRecord, ct_eq_hex_64};
 use crate::migrate::{DbError, DeskDb};
+use crate::skill_script_approvals::is_skill_script_action;
 use crate::write::{append_event_on_conn, new_uuid, now_millis, sha256_lower_hex, with_write_tx};
 
 pub const DEFAULT_CHANNEL_TICKET_TTL_MS: i64 = 15 * 60_000;
@@ -360,6 +361,24 @@ fn parse_delivery_claim_state(raw: &str) -> String {
         return st.to_string();
     }
     raw.to_string()
+}
+
+fn ensure_connector_exists_on_tx(
+    tx: &rusqlite::Connection,
+    connector_id: &str,
+) -> Result<(), DbError> {
+    let exists: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM external_connectors WHERE id = ?1)",
+        [connector_id],
+        |r| r.get(0),
+    )?;
+    if exists {
+        return Ok(());
+    }
+    Err(DbError::NotFound {
+        code: "connector_not_found",
+        message: format!("Connector '{connector_id}' not found"),
+    })
 }
 
 fn void_pending_outbound_sends_for_bot_connector_on_tx(
@@ -1175,6 +1194,7 @@ impl DeskDb {
                     requires_owner_only,
                     allowlist,
                 )?;
+                ensure_connector_exists_on_tx(tx, connector_id)?;
                 let allow_json = serde_json::to_string(&normalized_allowlist)?;
                 tx.execute(
                     "INSERT INTO bot_channel_bindings (bot_id, connector_id, mode, owner_only_chat, allowlist_json, created_at, updated_at) \
@@ -1543,13 +1563,16 @@ impl DeskDb {
                          WHERE approval_id = ?1 AND status = 'waiting'",
                         params![&rec.approval_id, now],
                     );
-                    if let Some(run_id) = tx
+                    let denied: Option<(String, String)> = tx
                         .query_row(
-                            "SELECT run_id FROM bot_approvals WHERE approval_id = ?1 LIMIT 1",
+                            "SELECT run_id, action_id FROM bot_approvals \
+                             WHERE approval_id = ?1 LIMIT 1",
                             [&rec.approval_id],
-                            |r| r.get::<_, String>(0),
+                            |r| Ok((r.get(0)?, r.get(1)?)),
                         )
-                        .optional()?
+                        .optional()?;
+                    if let Some((run_id, _)) =
+                        denied.filter(|(_, action_id)| !is_skill_script_action(action_id))
                     {
                         let _ = tx.execute(
                             "UPDATE bot_runs SET state = 'CANCELLED', updated_at = ?2, finished_at = ?2 \
@@ -1875,84 +1898,11 @@ impl DeskDb {
                     });
                 }
 
-                let bound_sha = expected_sha.unwrap_or(&row_payload_sha);
-                let bound_epoch = input.policy_epoch.unwrap_or(live_epoch);
-                let consumed = tx.execute(
-                    "UPDATE bot_approvals \
-                     SET status = 'consumed', \
-                         approved_at = COALESCE(approved_at, ?1), \
-                         consumed_at = ?1, \
-                         approved_by = COALESCE(NULLIF(approved_by, ''), ?2) \
-                     WHERE approval_id = ?3 \
-                       AND bot_id = ?4 \
-                       AND run_id = ?5 \
-                       AND action_class = 'resume_run' \
-                       AND payload_sha256 = ?6 \
-                       AND policy_epoch = ?7 \
-                       AND status IN ('pending', 'approved') \
-                       AND consumed_at IS NULL \
-                       AND expires_at > ?1",
-                    params![
-                        now,
-                        actor,
-                        approval_id,
-                        bot_id,
-                        run_id,
-                        bound_sha,
-                        bound_epoch
-                    ],
-                )?;
-                if consumed != 1 {
-                    return Err(DbError::Conflict {
-                        code: "resume_approval_not_usable",
-                        message: "Resume approval CAS consumption failed".to_string(),
-                    });
-                }
-
-                let resumed = tx.execute(
-                    "UPDATE bot_runs SET state = 'RUNNING', updated_at = ?3 \
-                     WHERE run_id = ?1 AND bot_id = ?2 AND state = 'NEEDS_YOU'",
-                    params![run_id, bot_id, now],
-                )?;
-                if resumed != 1 {
-                    return Err(DbError::NotFound {
-                        code: "needs_you_run_not_found",
-                        message: "No matching NEEDS_YOU bot run found".to_string(),
-                    });
-                }
-
-                let _ = tx.execute(
-                    "UPDATE bot_pending_actions \
-                     SET status = 'executed', result_json = ?2, updated_at = ?3 \
-                     WHERE approval_id = ?1 AND status = 'waiting'",
-                    params![
-                        approval_id,
-                        serde_json::to_string(&json!({ "selectedOption": selected }))?,
-                        now,
-                    ],
-                );
-                append_event_on_conn(
-                    tx,
-                    None,
-                    "bot_run.needs_you.resumed",
-                    &json!({
-                        "botId": bot_id,
-                        "runId": run_id,
-                        "approvalId": approval_id,
-                        "selectedOption": selected,
-                        "payloadSha256": bound_sha,
-                        "policyEpoch": live_epoch,
-                        "actor": actor,
-                    }),
-                )?;
-                Ok(json!({
-                    "ok": true,
-                    "kind": "answer",
-                    "runId": run_id,
-                    "approvalId": approval_id,
-                    "selectedOption": selected,
-                    "status": "RUNNING",
-                }))
+                Err(DbError::Conflict {
+                    code: "action_unavailable",
+                    message: "This run has stopped and cannot continue. Cancel it and ask the bot again."
+                        .to_string(),
+                })
             })
         })
     }
