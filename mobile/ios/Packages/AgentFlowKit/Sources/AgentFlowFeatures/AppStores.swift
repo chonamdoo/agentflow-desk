@@ -404,6 +404,15 @@ public final class AppStores {
                 clearRealtimeConnectionId()
             }
         }
+        if let liveRealtime = roomRealtimeClient as? LiveDeskRoomRealtimeClient {
+            liveRealtime.setUnauthorizedHandler { [weak connection] profileId in
+                Task { @MainActor in
+                    guard let connection, connection.state.activeProfile?.id == profileId else { return }
+                    clearRealtimeConnectionId()
+                    connection.send(.sessionUnauthorized)
+                }
+            }
+        }
 
         let currentHost: @MainActor () -> String? = { connection.state.computerKey }
 
@@ -547,13 +556,6 @@ public final class AppStores {
                         guard botConnectionIsCurrent() else { return }
                         notifyIfUnauthorized(error)
                         dispatch(.detailFailed("봇 상세 정보를 불러오지 못했습니다: \(Self.errorMessage(error))"))
-                    }
-                case .fetchRunDiff(let runId):
-                    do {
-                        dispatch(.diffLoaded(try await botRepo.fetchRunDiff(runId: runId)))
-                    } catch {
-                        notifyIfUnauthorized(error)
-                        dispatch(.detailFailed("Diff를 불러오지 못했습니다: \(Self.errorMessage(error))"))
                     }
                 case .dispatchPrompt(let botId, let prompt, let conversationId, let model, let attachments, let deepDrill):
                     do {
@@ -1347,18 +1349,28 @@ public final class AppStores {
         }
 
         self.evidence = EvidenceStore(initialState: EvidenceState(), reducer: EvidenceReducer()) { effect, send in
-            let dispatch = HostScope(currentHost).limit(send)
+            let scope = HostScope(currentHost)
+            let dispatch = scope.limit(send)
+            let notifyIfUnauthorized = scope.limit(notifyIfUnauthorized)
             Task {
                 switch effect {
-                case .fetchEvidence(let project, let run, let state, let title):
+                case .fetchEvidence(let project, let run, let state, let title, let generation):
                     let prs = await MainActor.run { board.state.pullRequests }
                     do {
-                        dispatch(.loaded(try await evidenceRepo.fetchEvidence(project: project, run: run, state: state, title: title, pullRequests: prs)))
+                        let loaded = try await evidenceRepo.fetchEvidence(project: project, run: run, state: state, title: title, pullRequests: prs)
+                        dispatch(.loaded(loaded, generation: generation))
                     } catch {
-                        dispatch(.loadFailed(Self.errorMessage(error)))
+                        notifyIfUnauthorized(error)
+                        dispatch(.loadFailed(Self.errorMessage(error), generation: generation))
                     }
-                case .runAction(let project, let run, let action):
-                    do { dispatch(.performed(try await evidenceRepo.performAction(project: project, run: run, action: action))) } catch { dispatch(.performFailed(Self.errorMessage(error))) }
+                case .runAction(let project, let run, let action, let generation):
+                    do {
+                        let result = try await evidenceRepo.performAction(project: project, run: run, action: action)
+                        dispatch(.performed(result, generation: generation))
+                    } catch {
+                        notifyIfUnauthorized(error)
+                        dispatch(.performFailed(Self.errorMessage(error), generation: generation))
+                    }
                 }
             }
         }
@@ -2200,7 +2212,10 @@ public final class AppStores {
                     }
                 case .disconnectCurrent(let profileId):
                     do {
-                        try await deviceRepo.revokeCurrentDevice()
+                        do {
+                            try await deviceRepo.revokeCurrentDevice()
+                        } catch DomainError.unauthorized {
+                        }
                         try await connectionRepo.deleteProfile(id: profileId)
                         dispatch(.disconnected(profileId))
                     } catch {
@@ -2208,16 +2223,23 @@ public final class AppStores {
                     }
                 case .signOutCurrent(let profileId):
                     do {
-                        let client = await MainActor.run { connectionRef.store?.state.workspace?.wave3ParityClient() }
-                        guard let client else {
-                            throw DomainError.noActiveProfile
+                        let (client, isAlreadyUnauthorized) = await MainActor.run {
+                            let state = connectionRef.store?.state
+                            return (state?.workspace?.wave3ParityClient(), state?.requiresRepair == true)
                         }
-                        let outcome = try await client.signOut()
-                        guard outcome.ok, outcome.hostId == profileId else {
-                            throw DomainError.serverRefused(
-                                code: "sign_out_unconfirmed",
-                                message: "서버에서 로그아웃 완료를 확인하지 못했습니다."
-                            )
+                        if let client {
+                            do {
+                                let outcome = try await client.signOut()
+                                guard outcome.ok, outcome.hostId == profileId else {
+                                    throw DomainError.serverRefused(
+                                        code: "sign_out_unconfirmed",
+                                        message: "서버에서 로그아웃 완료를 확인하지 못했습니다."
+                                    )
+                                }
+                            } catch DomainError.unauthorized {
+                            }
+                        } else if !isAlreadyUnauthorized {
+                            throw DomainError.noActiveProfile
                         }
                         try await connectionRepo.deleteProfile(id: profileId)
                         dispatch(.disconnected(profileId))

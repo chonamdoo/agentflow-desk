@@ -1150,6 +1150,64 @@ final class LiveRepositoryContractTests: XCTestCase {
         XCTAssertFalse(paths.contains("/api/harness-progress/qa-evidence"))
     }
 
+    func testFetchEvidenceTreatsMissingSessionFileEvidenceAsEmptyDiffAndLoadsQaImages() async throws {
+        let surface = try await makeSurface()
+        var diffStatus = 409
+        MockDeskURLProtocol.configure { request in
+            let url = try XCTUnwrap(request.url)
+            switch url.path {
+            case "/api/af/state":
+                return (try self.response(url), Data(#"{"projects":[],"runs":[]}"#.utf8))
+            case "/api/snapshot":
+                return (try self.response(url), Data(#"{"sessions":[{"id":"sess-no-files","projectId":"proj-1","title":"s","status":"idle","afRun":"run-no-files"}]}"#.utf8))
+            case "/api/sessions/sess-no-files/diff":
+                if diffStatus == 409 {
+                    return (
+                        try self.response(url, 409),
+                        Data(#"{"error":{"code":"session_file_evidence_unavailable","message":"이 대화에는 저장된 파일 기록이 없습니다."}}"#.utf8)
+                    )
+                }
+                return (
+                    try self.response(url, 500),
+                    Data(#"{"error":{"code":"internal","message":"서버 오류"}}"#.utf8)
+                )
+            case "/api/qa-evidence":
+                return (
+                    try self.response(url),
+                    Data(#"{"records":[{"evidenceId":"qa-2","artifacts":[{"artifactId":"art-2","kind":"screenshot","mimeType":"image/png","sha256":"efgh5678","capturedAt":"2026-11-26T00:00:00Z"}]}]}"#.utf8)
+                )
+            default:
+                XCTFail("Unexpected endpoint called during fetchEvidence: \(url.path)")
+                throw URLError(.fileDoesNotExist)
+            }
+        }
+
+        let evidence = try await surface.fetchEvidence(
+            project: "proj-1",
+            run: "run-no-files",
+            state: .readyToMerge,
+            title: "No files",
+            pullRequests: []
+        )
+        XCTAssertTrue(evidence.diffFiles.isEmpty)
+        XCTAssertEqual(evidence.visualItems.count, 1)
+        XCTAssertEqual(evidence.visualItems.first?.id, "art-2")
+
+        diffStatus = 500
+        do {
+            _ = try await surface.fetchEvidence(
+                project: "proj-1",
+                run: "run-no-files",
+                state: .readyToMerge,
+                title: "Server error",
+                pullRequests: []
+            )
+            XCTFail("Expected non-409 diff failure to propagate")
+        } catch let DomainError.serverRefused(code, _) {
+            XCTAssertEqual(code, "internal")
+        }
+    }
+
     func testFetchProjectsDecodesRegisteredProjectsAndNonArchivedSessionsWithoutAfRuns() async throws {
         let (repo, _) = try await makeRepository()
 

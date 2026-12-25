@@ -113,14 +113,19 @@ public final class LiveSurfaceRepository: BoardRepository, NotificationRepositor
             try await profileStore.verifyContextActive(context)
             if let sessionId = snapshot.sessions?.first(where: { $0.afRun == run })?.id,
                let encoded = RemoteHostProfile.encodePathSegment(sessionId) {
-                let diff: SessionDiffResponseDTO = try await apiClient.post(
-                    baseURL: context.profile.baseURL,
-                    path: "/api/sessions/\(encoded)/diff",
-                    body: SessionDiffScopeRequestDTO(kind: "session"),
-                    bearerToken: context.token
-                )
-                try await profileStore.verifyContextActive(context)
-                diffFiles = DtoMapper.mapDiffFiles(diff)
+                do {
+                    let diff: SessionDiffResponseDTO = try await apiClient.post(
+                        baseURL: context.profile.baseURL,
+                        path: "/api/sessions/\(encoded)/diff",
+                        body: SessionDiffScopeRequestDTO(kind: "session"),
+                        bearerToken: context.token
+                    )
+                    try await profileStore.verifyContextActive(context)
+                    diffFiles = DtoMapper.mapDiffFiles(diff)
+                } catch DomainError.serverRefused(let code, _) where code == "session_file_evidence_unavailable" {
+                    try await profileStore.verifyContextActive(context)
+                    diffFiles = []
+                }
             }
 
             var visual: [VisualEvidenceItem] = []
