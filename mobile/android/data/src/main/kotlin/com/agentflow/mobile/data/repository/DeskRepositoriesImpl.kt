@@ -29,6 +29,7 @@ import com.agentflow.mobile.core.network.dto.SignedTicketDispatchRequestDto
 import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
 import com.agentflow.mobile.core.network.interceptor.HostBinding
 import com.agentflow.mobile.data.mapper.DeskMappers
+import com.agentflow.mobile.data.mapper.OutboundSendMapper
 import com.agentflow.mobile.data.mapper.ParallelReviewMapper
 import com.agentflow.mobile.data.mapper.mapProviderDirectory
 import com.agentflow.mobile.domain.approval.ApprovalDispatchLedger
@@ -313,7 +314,7 @@ class DeskSnapshotRepositoryImpl @Inject constructor(
         }
         val cardsById = body.cards.associateBy { it.approvalId }
         val items = body.approvals.map { dto -> DeskMappers.mapApproval(dto, cardsById[dto.approvalId]) }
-        return ApprovalFeedState.Loaded(items) to body
+        return ApprovalFeedState.Loaded(items + OutboundSendMapper.approvedButUnsent(body)) to body
     }
 }
 
@@ -686,6 +687,7 @@ class ApprovalRepositoryImpl @Inject constructor(
                 exitCode = AfExitCode.REFUSED,
                 awaitingSnapshot = false,
                 detail = detail,
+                errorCode = code,
             )
         }
         423, 429 -> ApprovalOutcome(

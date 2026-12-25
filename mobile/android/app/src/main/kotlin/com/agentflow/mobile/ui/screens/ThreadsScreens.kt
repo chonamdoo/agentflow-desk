@@ -107,7 +107,6 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowMotion
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
-import com.agentflow.mobile.core.model.ApprovalScreenReadState
 import com.agentflow.mobile.core.model.ChatModelOption
 import com.agentflow.mobile.core.model.ComposerDirectoryTarget
 import com.agentflow.mobile.core.model.BotApprovalItem
@@ -510,8 +509,8 @@ fun BotThreadScreen(
 ) {
     val tokens = AgentFlowTokens.colors
     val stream = live.streamState
-    val visibleApprovals = remember(approvals, inbox.readState) {
-        if (inbox.readState is ApprovalScreenReadState.Authoritative) approvals else persistentListOf()
+    val visibleApprovals = remember(approvals, inbox.readState, inbox.outboundSends) {
+        readableBotApprovals(approvals, inbox)
     }
     val allowed = remember(live.genUiBlocks) {
         live.genUiBlocks.filterIsInstance<GenUiGateResult.Allowed>().toImmutableList()

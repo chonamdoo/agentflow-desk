@@ -125,8 +125,10 @@ import com.agentflow.mobile.core.model.ApprovalLifecycleState
 import com.agentflow.mobile.core.model.BotChatMessage
 import com.agentflow.mobile.core.model.ApprovalScopeChoice
 import com.agentflow.mobile.core.model.ApprovalScreenReadState
+import com.agentflow.mobile.core.model.OutboundSendResult
 import com.agentflow.mobile.domain.approval.ApprovalDispatchLedger
 import com.agentflow.mobile.domain.approval.ApprovalFeedStateStore
+import com.agentflow.mobile.domain.approval.ApproveOutboundSendUseCase
 import com.agentflow.mobile.core.model.BotChatRole
 import com.agentflow.mobile.core.model.BotMessagePhase
 import com.agentflow.mobile.core.model.BotSummary
@@ -164,6 +166,7 @@ import com.agentflow.mobile.domain.mvi.InboxReducer
 import com.agentflow.mobile.domain.mvi.InboxUiEffect
 import com.agentflow.mobile.domain.mvi.InboxUiIntent
 import com.agentflow.mobile.domain.mvi.InboxUiState
+import com.agentflow.mobile.domain.mvi.hasLeftSendList
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.ProjectSessionSummary
 import com.agentflow.mobile.core.model.HostSessionKey
@@ -231,7 +234,7 @@ class HomeViewModel internal constructor(
             if (allowAlerts) notifier.update(snapshot.boardCards) else notifier.clear()
             if (snapshot.isApprovalFeedAuthoritative) {
                 alertNewApprovals(
-                    approvals = snapshot.approvals,
+                    approvals = snapshot.approvals.filterNot { it.awaitingSend },
                     allowAlerts = allowAlerts,
                     devicePrefs = devicePrefs,
                     approvalNotifier = approvalNotifier,
@@ -438,6 +441,7 @@ class InboxViewModel internal constructor(
     private val dispatchLedger: ApprovalDispatchLedger,
     private val hostRepository: HostConnectionRepository,
     private val sessionExpiry: SessionExpiry,
+    private val approveOutboundSend: ApproveOutboundSendUseCase,
     private val clockMs: () -> Long,
 ) : ViewModel() {
     @Inject
@@ -447,7 +451,16 @@ class InboxViewModel internal constructor(
         dispatchLedger: ApprovalDispatchLedger,
         hostRepository: HostConnectionRepository,
         sessionExpiry: SessionExpiry,
-    ) : this(resolveApproval, approvalFeedStore, dispatchLedger, hostRepository, sessionExpiry, System::currentTimeMillis)
+        approveOutboundSend: ApproveOutboundSendUseCase,
+    ) : this(
+        resolveApproval,
+        approvalFeedStore,
+        dispatchLedger,
+        hostRepository,
+        sessionExpiry,
+        approveOutboundSend,
+        System::currentTimeMillis,
+    )
 
     private val mutableState = MutableStateFlow(
         InboxUiState(readState = ApprovalScreenReadState.Loading),
@@ -509,6 +522,8 @@ class InboxViewModel internal constructor(
         reduction.effects.forEach { effect ->
             when (effect) {
                 is InboxUiEffect.ExecuteDecision -> submitDecision(effect.item, effect.scope, effect.rejectionReason)
+                is InboxUiEffect.ExecuteOutboundSend -> submitOutboundSend(effect.item, effect.needsApproval)
+                is InboxUiEffect.CheckOutboundSend -> checkOutboundSend(effect.item)
                 else -> effectChannel.trySend(effect)
             }
         }
@@ -518,35 +533,74 @@ class InboxViewModel internal constructor(
         val sessionKey = lastSessionKey
         viewModelScope.launch {
             if (lastSessionKey != sessionKey) return@launch
-            val host = hostRepository.activeProfile.value
-            val entry = approvalFeedStore.state.value
-            val feed = entry?.feedState as? ApprovalFeedState.Loaded
-            if (host == null || host.toSessionKey() != sessionKey || sessionExpiry.isExpired(host) ||
-                !MobileScope.isMobileOwner(host.scope) || entry?.sessionKey != sessionKey || feed == null ||
-                !InboxReducer.matchesCurrentApproval(state.value, item, feed.items)
-            ) {
-                dispatch(InboxUiIntent.DecisionFailed(item.approvalId, "현재 승인 요청과 권한을 목록에서 다시 확인하세요."))
-                return@launch
-            }
-            if (item.expiresAtEpochMs > 0L && clockMs() >= item.expiresAtEpochMs) {
-                dispatch(InboxUiIntent.DecisionFailed(item.approvalId, "승인 요청이 만료되었습니다. 목록을 새로고침하세요."))
+            decisionBlock(item, sessionKey)?.let { reason ->
+                dispatch(InboxUiIntent.DecisionFailed(item.approvalId, reason))
                 return@launch
             }
             resolveApproval(
                 item = item,
-                decision = ApprovalDecision(
-                    approvalId = item.approvalId,
-                    scope = scope,
-                    rejectionReason = rejectionReason,
-                    cardId = item.cardId.ifBlank { "apr:${item.approvalId}" },
-                    payloadSha256 = item.descriptor.payloadSha256,
-                    policyEpoch = item.descriptor.policyEpoch,
-                ),
+                decision = decisionFor(item, scope, rejectionReason),
             ).onSuccess { outcome ->
                 dispatch(InboxUiIntent.DecisionCompleted(outcome))
             }.onFailure { error ->
                 dispatch(InboxUiIntent.DecisionFailed(item.approvalId, error.message ?: "승인 요청 전송 실패"))
             }
+        }
+    }
+
+    private fun decisionBlock(item: BotApprovalItem, sessionKey: HostSessionKey?, sendsOnly: Boolean = false): String? {
+        val entry = approvalFeedStore.state.value
+        val feed = entry?.feedState as? ApprovalFeedState.Loaded
+        val unconfirmed = "현재 승인 요청과 권한을 목록에서 다시 확인하세요."
+        if (sendingHost(sessionKey) == null || entry?.sessionKey != sessionKey || feed == null) return unconfirmed
+        if (sendsOnly && state.value.hasLeftSendList(item, feed.items)) return null
+        if (!InboxReducer.matchesCurrentApproval(state.value, item, feed.items)) return unconfirmed
+        val isExpired = item.expiresAtEpochMs > 0L && clockMs() >= item.expiresAtEpochMs
+        return if (isExpired) "승인 요청이 만료되었습니다. 목록을 새로고침하세요." else null
+    }
+
+    private fun sendingHost(sessionKey: HostSessionKey?): HostProfile? =
+        hostRepository.activeProfile.value?.takeIf {
+            it.toSessionKey() == sessionKey && !sessionExpiry.isExpired(it) && MobileScope.isMobileOwner(it.scope)
+        }
+
+    private fun decisionFor(item: BotApprovalItem, scope: ApprovalScopeChoice, rejectionReason: String?) =
+        ApprovalDecision(
+            approvalId = item.approvalId,
+            scope = scope,
+            rejectionReason = rejectionReason,
+            cardId = item.cardId.ifBlank { "apr:${item.approvalId}" },
+            payloadSha256 = item.descriptor.payloadSha256,
+            policyEpoch = item.descriptor.policyEpoch,
+        )
+
+    private fun submitOutboundSend(item: BotApprovalItem, needsApproval: Boolean) {
+        val sessionKey = lastSessionKey
+        viewModelScope.launch {
+            if (lastSessionKey != sessionKey) return@launch
+            val blocked = decisionBlock(item, sessionKey, sendsOnly = !needsApproval)
+            val host = sendingHost(sessionKey)
+            val result = if (blocked != null || host == null) {
+                OutboundSendResult.Refused(blocked.orEmpty())
+            } else {
+                approveOutboundSend(
+                    host = host,
+                    item = item,
+                    decision = if (needsApproval) decisionFor(item, ApprovalScopeChoice.ONCE, null) else null,
+                    onApproved = { if (lastSessionKey == sessionKey) dispatch(InboxUiIntent.OutboundSendApproved(item.approvalId)) },
+                )
+            }
+            if (lastSessionKey == sessionKey) dispatch(InboxUiIntent.OutboundSendSettled(item.approvalId, result))
+        }
+    }
+
+    private fun checkOutboundSend(item: BotApprovalItem) {
+        val sessionKey = lastSessionKey
+        viewModelScope.launch {
+            val host = sendingHost(sessionKey)
+            val answered = host?.let { approveOutboundSend(it, item, decision = null, onApproved = {}) }
+            val result = answered?.takeUnless { it is OutboundSendResult.Refused } ?: OutboundSendResult.Unanswered
+            if (lastSessionKey == sessionKey) dispatch(InboxUiIntent.OutboundSendSettled(item.approvalId, result))
         }
     }
 
