@@ -202,6 +202,24 @@ test("back navigation keeps a read-only device read-only with no side effects (#
       await expect(sheet).toBeHidden();
     };
 
+    let createRequests = 0;
+    page.on("request", (r) => {
+      if (r.method() === "POST" && r.url().endsWith(`/sessions/${sessionId}/work-items`)) {
+        createRequests += 1;
+      }
+    });
+    const expectStillReadOnly = async (label: string) => {
+      await page.getByRole("button", { name: TOGGLE_PANEL }).tap();
+      const sheet = page.getByTestId("right-sheet");
+      await sheet.getByRole("tab", { name: /^(할 일|To-do)$/ }).tap();
+      await expect(sheet.getByTestId("work-items-readonly-banner"), label).toBeVisible();
+      await expect(sheet.getByTestId("work-item-title-input"), label).toBeDisabled();
+      await expect(sheet.getByTestId("work-item-create-btn"), label).toBeDisabled();
+      await capture(page, `4-readonly-${label.replaceAll(" ", "-")}`);
+      await sheet.getByRole("button", { name: "Close panel" }).tap();
+      await expect(sheet).toBeHidden();
+    };
+
     await page.goto(`${base}/sessions/${sessionId}`);
     await expect(page.getByLabel(MESSAGE)).toBeVisible();
     await attemptCreate("c46 readonly first");
@@ -211,15 +229,16 @@ test("back navigation keeps a read-only device read-only with no side effects (#
     await expect(page).toHaveURL(/\/inbox$/);
     await page.goBack();
     await expect(page).toHaveURL(new RegExp(`/sessions/${sessionId}$`));
-    await attemptCreate("c46 readonly after back");
+    await expectStillReadOnly("c46 readonly after back");
 
     await page.goForward();
     await expect(page).toHaveURL(/\/inbox$/);
     await page.goBack();
     await page.setViewportSize(COMPACT);
     await expect(page).toHaveURL(new RegExp(`/sessions/${sessionId}$`));
-    await attemptCreate("c46 readonly after back at 360");
+    await expectStillReadOnly("c46 readonly after back at 360");
 
+    expect(createRequests).toBe(1);
     expect(await workItems()).toBe(before);
   } finally {
     await context?.close();
