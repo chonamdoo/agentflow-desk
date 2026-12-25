@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 
+use crate::approved_recall::recall_scope_unverified;
 use crate::model_discovery::read_json_line_matching;
 use crate::providers::SupportedProvider;
 use crate::providers::codex::initialize_codex_metadata;
@@ -66,8 +67,13 @@ async fn load_recorded_history_target(
     provider_id: &str,
 ) -> Result<(usize, HashMap<String, RecordedHistorySession>), af_desk_db::DbError> {
     let pid = provider_id.to_string();
+    let scope = crate::mobile_project_guard::read_scope(&recall_scope_unverified());
     run_db(db, move |conn| {
-        let rows = conn.list_recorded_provider_sessions(&pid, PROVIDER_HISTORY_MAX_ROWS)?;
+        let rows = conn.list_recorded_provider_sessions(
+            &pid,
+            scope.allowed_in(conn)?.as_deref(),
+            PROVIDER_HISTORY_MAX_ROWS,
+        )?;
         let recorded = rows.len();
         let mut by_token = HashMap::new();
         for row in rows {
@@ -100,14 +106,14 @@ async fn handle_provider_history_preview(
         );
     }
     let provider_id = normalize_provider_id(raw_provider);
-    if provider_id != SupportedProvider::Codex.id() {
+    let Some(provider) = history_owner(provider_id) else {
         return b2_err(
             ctx,
             StatusCode::CONFLICT,
             "unsupported",
             &format!("{provider_id} has no history of its own that AgentFlow can hide"),
         );
-    }
+    };
 
     let (recorded, by_token) = match load_recorded_history_target(ctx.db, provider_id).await {
         Ok(res) => res,
@@ -126,7 +132,7 @@ async fn handle_provider_history_preview(
 
     let probe_env = b2_probe_env(ctx);
     let wanted: HashSet<String> = by_token.keys().cloned().collect();
-    let listed = match list_codex_history(&probe_env, &wanted).await {
+    let listed = match list_codex_history(provider, &probe_env, &wanted).await {
         Ok(items) => items,
         Err((status, code, msg)) => return b2_err(ctx, status, code, &msg),
     };
@@ -189,14 +195,14 @@ async fn handle_provider_history_hide(
     }
 
     let provider_id = normalize_provider_id(raw_provider);
-    if provider_id != SupportedProvider::Codex.id() {
+    let Some(provider) = history_owner(provider_id) else {
         return b2_err(
             ctx,
             StatusCode::CONFLICT,
             "unsupported",
             &format!("{provider_id} has no history of its own that AgentFlow can hide"),
         );
-    }
+    };
 
     let (_, by_token) = match load_recorded_history_target(ctx.db, provider_id).await {
         Ok(res) => res,
@@ -216,7 +222,7 @@ async fn handle_provider_history_hide(
 
     let probe_env = b2_probe_env(ctx);
     let wanted: HashSet<String> = by_token.keys().cloned().collect();
-    let listed = match list_codex_history(&probe_env, &wanted).await {
+    let listed = match list_codex_history(provider, &probe_env, &wanted).await {
         Ok(items) => items,
         Err((status, code, msg)) => return b2_err(ctx, status, code, &msg),
     };
@@ -233,7 +239,7 @@ async fn handle_provider_history_hide(
     }
 
     let tokens: Vec<String> = listed.into_iter().map(|e| e.resume_token).collect();
-    let (hidden, missing, failed) = match hide_codex_history(&probe_env, &tokens).await {
+    let (hidden, missing, failed) = match hide_codex_history(provider, &probe_env, &tokens).await {
         Ok(res) => res,
         Err((status, code, msg)) => return b2_err(ctx, status, code, &msg),
     };
@@ -255,7 +261,28 @@ struct CodexListedHistoryEntry {
     updated_at: Option<String>,
 }
 
+fn history_owner(provider_id: &str) -> Option<SupportedProvider> {
+    SupportedProvider::from_id(provider_id)
+        .ok()
+        .filter(|provider| provider.descriptor().capabilities.history_hide)
+}
+
+fn history_binary(
+    provider: SupportedProvider,
+    probe_env: &SetupProbeEnv,
+) -> Result<std::path::PathBuf, (StatusCode, &'static str, String)> {
+    let descriptor = provider.descriptor();
+    find_executable(descriptor.binary_name, probe_env).ok_or_else(|| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "provider_history_unavailable",
+            format!("{} CLI is not installed", descriptor.display_name),
+        )
+    })
+}
+
 async fn spawn_codex_app_server(
+    provider: SupportedProvider,
     probe_env: &SetupProbeEnv,
 ) -> Result<
     (
@@ -265,13 +292,7 @@ async fn spawn_codex_app_server(
     ),
     (StatusCode, &'static str, String),
 > {
-    let bin = find_executable(SupportedProvider::Codex.id(), probe_env).ok_or_else(|| {
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            "provider_history_unavailable",
-            "Codex CLI is not installed".to_string(),
-        )
-    })?;
+    let bin = history_binary(provider, probe_env)?;
     let mut cmd = Command::new(&bin);
     crate::publish_credential::strip_publish_credential_env(&mut cmd);
     apply_probe_command_env(&mut cmd, probe_env);
@@ -305,10 +326,11 @@ async fn spawn_codex_app_server(
 }
 
 async fn list_codex_history(
+    provider: SupportedProvider,
     probe_env: &SetupProbeEnv,
     wanted: &HashSet<String>,
 ) -> Result<Vec<CodexListedHistoryEntry>, (StatusCode, &'static str, String)> {
-    let (mut child, mut stdin, mut lines) = spawn_codex_app_server(probe_env).await?;
+    let (mut child, mut stdin, mut lines) = spawn_codex_app_server(provider, probe_env).await?;
     let outcome = tokio::time::timeout(CODEX_RPC_TIMEOUT, async {
         initialize_codex_metadata(&mut stdin, &mut lines, false)
             .await
@@ -405,16 +427,11 @@ async fn list_codex_history(
 }
 
 async fn hide_codex_history(
+    provider: SupportedProvider,
     probe_env: &SetupProbeEnv,
     thread_ids: &[String],
 ) -> Result<(Vec<String>, Vec<String>, Vec<Value>), (StatusCode, &'static str, String)> {
-    let bin = find_executable(SupportedProvider::Codex.id(), probe_env).ok_or_else(|| {
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            "provider_history_unavailable",
-            "Codex CLI is not installed".to_string(),
-        )
-    })?;
+    let bin = history_binary(provider, probe_env)?;
     let mut cmd = Command::new(&bin);
     crate::publish_credential::strip_publish_credential_env(&mut cmd);
     apply_probe_command_env(&mut cmd, probe_env);

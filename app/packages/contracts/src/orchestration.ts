@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { GitHubIssueRef, GitHubPrRef, Id, JsonValue, ProviderId, Timestamp } from "./common";
-import { InboxItemKind, InboxItemStatus } from "./entities/inbox";
+import { InboxItemKind, InboxItemStatus, ReceivedInboxItemKind } from "./entities/inbox";
 import { AutonomyMode, FactoryLoopState } from "./factory";
 import {
   ConflictDecision,
@@ -280,8 +280,6 @@ export const ProviderSwitchData = z.object({
 });
 export type ProviderSwitchData = z.infer<typeof ProviderSwitchData>;
 
-// ---------------------------------------------------------------- status digest (§8.4)
-
 /** A recent outcome of agent work, for digests. */
 export const RecentOutcome = z.object({
   sessionId: Id,
@@ -314,7 +312,12 @@ export const ProjectStatus = z.object({
   inbox: z.object({
     open: z.int().nonnegative(),
     items: z.array(
-      z.object({ id: Id, kind: InboxItemKind, title: z.string(), sessionId: Id.nullable() }),
+      z.object({
+        id: Id,
+        kind: ReceivedInboxItemKind,
+        title: z.string(),
+        sessionId: Id.nullable(),
+      }),
     ),
   }),
   /** Finishes and failures of the last 24 hours, newest first. */
@@ -344,8 +347,6 @@ export const Overview = z.object({
   pmMessages: z.array(z.object({ projectId: Id.nullable(), text: z.string(), at: Timestamp })),
 });
 export type Overview = z.infer<typeof Overview>;
-
-// ---------------------------------------------------------------- role sessions and conflicts
 
 /** The long-lived role sessions (§8.1): the orchestrator and one PM per project. */
 export const RoleSessionsRef = z.object({

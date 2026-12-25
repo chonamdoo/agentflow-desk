@@ -2,9 +2,14 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use af_redact::{
-    MarkerStyle, RedactedText, SecretVerdict, inspect_chat_markdown_for_persistence,
-    inspect_json_for_persistence, inspect_text_clean, inspect_text_for_persistence,
-    redact_sensitive_text, redact_sensitive_text_untruncated, redact_spans, scan_secret_spans,
+    MarkerStyle, RedactedText, SecretVerdict, core_token_pattern,
+    inspect_chat_markdown_for_persistence, inspect_json_for_persistence, inspect_text_clean,
+    inspect_text_for_persistence, path_has_sensitive_segment, path_taints_children,
+    redact_header_preview, redact_json_path_for_display, redact_location_preview,
+    redact_query_string, redact_remote_image_paths, redact_sensitive_text,
+    redact_sensitive_text_untruncated, redact_spans, redact_text_secrets_untruncated_json,
+    redact_url_userinfo, redact_url_value, scan_secret_spans,
+    strip_untrusted_control_and_bidi_chars, truncate_preview,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -446,4 +451,188 @@ fn a_password_followed_by_prose_is_masked_and_the_prose_survives() {
     assert!(!redacted.as_str().contains("s3cret"));
     assert!(redacted.as_str().contains(" verified, db_pwd: "));
     assert!(redacted.as_str().ends_with(" then retry"));
+}
+
+fn static_redaction(input: &str) -> String {
+    redact_spans(input, MarkerStyle::Static).into_inner()
+}
+
+#[test]
+fn a_begin_header_followed_by_multibyte_text_is_still_judged() {
+    for pad in ["", "a", "ab"] {
+        let tail = format!("{pad}{}", "가".repeat(60));
+        let headed = format!("앞 -----BEGIN PRIVATE KEY-----{tail}");
+        assert_eq!(static_redaction(&headed), "앞 [REDACTED]");
+        let prose = format!("앞 -----BEGIN {tail}");
+        assert_eq!(static_redaction(&prose), prose);
+    }
+    for label_len in [121, 122] {
+        let label = format!("{} PRIVATE KEY", "A".repeat(label_len - 12));
+        let input = format!("-----BEGIN {label}-----가나다");
+        assert_eq!(static_redaction(&input), "[REDACTED]");
+    }
+}
+
+#[test]
+fn an_end_header_followed_by_multibyte_text_is_still_judged() {
+    let opened = format!("-----BEGIN PRIVATE KEY-----\n{}\n", "A".repeat(128));
+    for pad in ["", "a", "ab"] {
+        let tail = format!("{pad}{}", "가".repeat(60));
+        let closed = format!("{opened}-----END PRIVATE KEY-----{tail}");
+        assert_eq!(static_redaction(&closed), format!("[REDACTED]{tail}"));
+        let prose = format!("{opened}-----END {tail}");
+        assert_eq!(static_redaction(&prose), "[REDACTED]");
+    }
+}
+
+#[test]
+fn a_debug_endpoint_scan_accepts_multibyte_text() {
+    let prose = "/devtools/ 주소를 확인해요";
+    assert_eq!(static_redaction(prose), prose);
+    assert_eq!(
+        static_redaction("한글 ws://127.0.0.1:9222/devtools/page/PAGEID9999 뒤"),
+        "한글 ws://127.0.0.1:9222/devtools/page/[REDACTED] 뒤"
+    );
+}
+
+#[test]
+fn header_and_endpoint_results_stay_the_same_where_every_cut_is_a_char_boundary() {
+    let longest_label = format!("{} PRIVATE KEY", "A".repeat(111));
+    let oversized_label = format!("{} PRIVATE KEY", "A".repeat(112));
+    for (input, expected) in [
+        (
+            "앞 -----BEGIN PRIVATE KEY----- 본문 -----END PRIVATE KEY----- 뒤",
+            "앞 [REDACTED] 뒤",
+        ),
+        ("앞 -----BEGIN RSA PRIVATE KEY-----\n뒤", "앞 [REDACTED]"),
+        (
+            "-----BEGIN OPENSSH PRIVATE KEY-----\n본문\n-----END OPENSSH PRIVATE KEY-----\n끝",
+            "[REDACTED]\n끝",
+        ),
+        (
+            "앞 -----BEGIN ENCRYPTED PRIVATE KEY-----\n본문\n-----END 다른 것-----\n뒤",
+            "앞 [REDACTED]",
+        ),
+        (
+            "ws://127.0.0.1:9222/devtools/page/가나다",
+            "ws://127.0.0.1:9222/devtools/page/[REDACTED]",
+        ),
+    ] {
+        assert_eq!(static_redaction(input), expected, "{input}");
+    }
+    for unchanged in [
+        "앞 -----BEGIN CERTIFICATE-----\n본문\n-----END CERTIFICATE----- 뒤",
+        "앞 -----BEGIN PRIVATE KEY 본문",
+        "앞 -----BEGIN PRIVATE KEY\n----- 뒤",
+        "앞 -----BEGIN 개인 PRIVATE KEY----- 뒤",
+    ] {
+        assert_eq!(static_redaction(unchanged), unchanged);
+    }
+
+    assert_eq!(
+        static_redaction(&format!("-----BEGIN {longest_label}-----\n뒤")),
+        "[REDACTED]"
+    );
+    let oversized_begin = format!("-----BEGIN {oversized_label}-----\n뒤");
+    assert_eq!(static_redaction(&oversized_begin), oversized_begin);
+    let opened = "-----BEGIN PRIVATE KEY----- 본문 ";
+    assert_eq!(
+        static_redaction(&format!("{opened}-----END {longest_label}----- 뒤")),
+        "[REDACTED] 뒤"
+    );
+    assert_eq!(
+        static_redaction(&format!("{opened}-----END {oversized_label}----- 뒤")),
+        "[REDACTED]"
+    );
+}
+
+const MIXED_FRAGMENTS: &[&str] = &[
+    "-----BEGIN ",
+    "-----END ",
+    "PRIVATE KEY",
+    "-----",
+    "/devtools/",
+    "/devtools/page/",
+    "ws://",
+    "wss://",
+    "https://",
+    "//",
+    "@",
+    "%40",
+    "%3D",
+    "%",
+    "?",
+    "&",
+    "#",
+    "=",
+    ": ",
+    "token",
+    "password",
+    "\"",
+    "\\",
+    "{",
+    "}",
+    "[",
+    "]",
+    "[REDACTED]",
+    "[REDACTED sha256:0123456789ab]",
+    "bearer ",
+    "remote-image/",
+    "machine ",
+    "login ",
+    "sk-",
+    "eyJ",
+    ".",
+    "A",
+    " ",
+    "\n",
+    "\t",
+    "\u{200b}",
+    "\u{3000}",
+    "가",
+    "비밀 값을 확인해요",
+    "秘密鍵",
+    "パスワード",
+    "é",
+    "🙂",
+    "👨‍👩‍👧",
+];
+
+#[test]
+fn mixed_script_inputs_do_not_panic_the_public_entry_points() {
+    let mut state = 0x3164_u64;
+    let mut pick = move |bound: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state % bound as u64) as usize
+    };
+    for _ in 0..200 {
+        let count = pick(60);
+        let input: String = (0..count)
+            .map(|_| MIXED_FRAGMENTS[pick(MIXED_FRAGMENTS.len())])
+            .collect();
+        for style in [MarkerStyle::Static, MarkerStyle::Sha256] {
+            let _ = redact_spans(&input, style);
+        }
+        let _ = scan_secret_spans(&input);
+        let _ = inspect_text_for_persistence(&input);
+        let _ = inspect_chat_markdown_for_persistence(&input);
+        let _ = inspect_json_for_persistence(&input);
+        let _ = redact_sensitive_text(&input);
+        let _ = redact_sensitive_text_untruncated(&input);
+        let _ = redact_text_secrets_untruncated_json(&input);
+        let _ = redact_location_preview(&input);
+        let _ = redact_header_preview("x-request-note", &input);
+        let _ = redact_url_userinfo(&input);
+        let _ = redact_url_value(&input);
+        let _ = redact_query_string(&input);
+        let _ = redact_remote_image_paths(&input);
+        let _ = redact_json_path_for_display(&input);
+        let _ = path_has_sensitive_segment(&input);
+        let _ = path_taints_children(&input);
+        let _ = truncate_preview(&input, input.chars().count() / 2);
+        let _ = core_token_pattern(&input);
+        let _ = strip_untrusted_control_and_bidi_chars(&input, true);
+    }
 }

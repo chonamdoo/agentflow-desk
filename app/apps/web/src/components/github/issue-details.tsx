@@ -108,7 +108,7 @@ export function IssueDetailsView({
           onClick={() => platform.openExternal(detail.url)}
           className="group flex w-full items-start gap-2 rounded-[var(--r-sm)] text-left focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ring)]"
         >
-          <span className="min-w-0 flex-1 break-words [overflow-wrap:anywhere] text-[14px] font-medium text-[var(--fg)] group-hover:underline">
+          <span className="min-w-0 flex-1 break-words [overflow-wrap:anywhere] text-[length:var(--t-body)] font-medium text-[var(--fg)] group-hover:underline">
             {detail.title}{" "}
             <span className="font-mono font-normal text-[var(--fg3)]">#{detail.number}</span>
           </span>
@@ -160,7 +160,7 @@ export function IssueDetailsView({
           Description
         </h3>
         {detail.body?.trim() ? (
-          <Markdown className="text-[13px]">{detail.body}</Markdown>
+          <Markdown className="text-[length:var(--t-ui)]">{detail.body}</Markdown>
         ) : (
           <p className="text-xs text-[var(--fg3)]">No description provided.</p>
         )}

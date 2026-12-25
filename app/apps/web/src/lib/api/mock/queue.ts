@@ -48,11 +48,8 @@ export class MockQueue {
     for (const m of this.list(sessionId)) this.take(m, "dropped");
   }
 
-  /** The tray API; send-now `steer`s the running turn, like the server. */
-  api(turn: {
-    running: (sessionId: string) => boolean;
-    steer: (sessionId: string, input: UserInput) => Promise<void>;
-  }): QueueApi {
+  /** The tray API; send-now takes the running turn or starts one, like the server. */
+  api(turn: { steer: (sessionId: string, input: UserInput) => Promise<void> }): QueueApi {
     return {
       list: async (sessionId) => structuredClone(this.list(sessionId)),
       edit: async (sessionId, messageId, text) => {
@@ -74,13 +71,6 @@ export class MockQueue {
       },
       sendNow: async (sessionId, messageId) => {
         const message = this.require(sessionId, messageId);
-        if (!turn.running(sessionId)) {
-          throw new ApiRequestError(
-            409,
-            "no_turn",
-            "No turn is running: the queue sends this message next",
-          );
-        }
         this.take(message, "sent");
         await turn.steer(sessionId, message.input);
         return { status: "steered" };
