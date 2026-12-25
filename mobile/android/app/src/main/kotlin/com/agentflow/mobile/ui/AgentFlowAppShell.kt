@@ -266,6 +266,17 @@ fun AgentFlowAppShell(
             homeViewModel.refresh()
         }
     }
+    LaunchedEffect(settingsViewModel) {
+        settingsViewModel.approvalsChanges.collect {
+            homeViewModel.refresh()
+        }
+    }
+    LaunchedEffect(inboxState.lastOutcome) {
+        val outcome = inboxState.lastOutcome ?: return@LaunchedEffect
+        if (outcome.awaitingSnapshot || outcome.approvalId in inboxState.terminalApprovalIds) {
+            homeViewModel.refresh()
+        }
+    }
 
     LaunchedEffect(backStack) { backStack.ensureShellRoot() }
     val dispatch = remember(backStack, snackbarHostState) {
