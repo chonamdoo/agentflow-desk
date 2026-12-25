@@ -593,7 +593,6 @@ function ScopedBotsPage({
   const recentBotEventsRef = useRef(new Map<string, number>());
   const liveRefreshQueuedRef = useRef(false);
   const hydrationSeqRef = useRef(0);
-  const estopEventsRef = useRef(0);
   const writeModeSeqRef = useRef(new Map<string, number>());
   const hydrationAbortRef = useRef<AbortController | null>(null);
   const botScopeSeqRef = useRef(0);
@@ -692,7 +691,6 @@ function ScopedBotsPage({
     async (signal?: AbortSignal) => {
       const seq = ++hydrationSeqRef.current;
       const roomIdAtStart = selectedRoomIdRef.current;
-      const estopEventsAtStart = estopEventsRef.current;
       hydrationAbortRef.current?.abort();
       const localController = new AbortController();
       hydrationAbortRef.current = localController;
@@ -714,13 +712,8 @@ function ScopedBotsPage({
         ) {
           return;
         }
-        const loaded = hydrated.status;
-        if (loaded) {
-          setStatus((prev) =>
-            prev && estopEventsRef.current !== estopEventsAtStart
-              ? { ...loaded, estop: prev.estop, estopEpoch: prev.estopEpoch }
-              : loaded,
-          );
+        if (hydrated.status) {
+          setStatus(hydrated.status);
         }
         if (hydrated.bots !== null && (hydrated.bots.length > 0 || initialBots.length === 0)) {
           const mapped = hydrated.bots.map(mapApiBotToRosterItem);
@@ -1039,7 +1032,6 @@ function ScopedBotsPage({
 
       switch (event.type) {
         case "bot.estop_changed":
-          estopEventsRef.current += 1;
           setStatus((prev) => ({
             estop: event.payload.active,
             estopEpoch: event.payload.estopEpoch,
@@ -1883,21 +1875,15 @@ function ScopedBotsPage({
             ),
           );
           if (effectiveSelectedBotIdRef.current !== evt.botId) return;
-          setStatus((prev) => ({
-            estop: prev?.estop ?? false,
-            ...(prev?.updatedAt !== undefined ? { updatedAt: prev.updatedAt } : {}),
-            ...(prev?.estopEpoch !== undefined ? { estopEpoch: prev.estopEpoch } : {}),
-            ...(prev?.policyEpoch !== undefined ? { policyEpoch: prev.policyEpoch } : {}),
-            ...(prev?.guaranteeGrade !== undefined ? { guaranteeGrade: prev.guaranteeGrade } : {}),
-            runDriverRunning: prev?.runDriverRunning ?? false,
-            classBEnabled: prev?.classBEnabled ?? false,
-            arbiterOwner: evt.arbiterOwner ?? prev?.arbiterOwner ?? null,
-            takeoverState: evt.takeoverState ?? prev?.takeoverState ?? null,
-            ...(prev?.activeBrokerGrants !== undefined
-              ? { activeBrokerGrants: prev.activeBrokerGrants }
-              : {}),
-            ...(prev?.afBridgeReady !== undefined ? { afBridgeReady: prev.afBridgeReady } : {}),
-          }));
+          setStatus((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  arbiterOwner: evt.arbiterOwner ?? prev.arbiterOwner ?? null,
+                  takeoverState: evt.takeoverState ?? prev.takeoverState ?? null,
+                }
+              : prev,
+          );
           setLiveComputerFrame((prev) => ({
             botId: evt.botId,
             timestamp: evt.at ?? Date.now(),

@@ -1321,6 +1321,10 @@ describe("Track 2A BotsPage Live Hydration, Tickets, Callbacks, E-Stop, Packs & 
   it("keeps global estop off when one bot computer stream reports estop while keeping user_takeover redaction", async () => {
     vi.stubGlobal("EventSource", FakeEventSource);
     let globalEstop = false;
+    let statusFails = true;
+    let chiefName = "Chief Bot";
+    let heldStatus: Promise<void> | null = null;
+    let heldReads = 0;
     vi.spyOn(URL, "createObjectURL").mockImplementation(() => "blob:live/single-estop");
     vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
 
@@ -1341,14 +1345,18 @@ describe("Track 2A BotsPage Live Hydration, Tickets, Callbacks, E-Stop, Packs & 
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
       const path = new URL(String(input), "http://127.0.0.1:4317").pathname;
       if (path === "/api/bots/status") {
-        return jsonResponse({
+        if (statusFails) return jsonResponse({ error: { code: "internal_error" } }, 500);
+        const current = {
           estop: globalEstop,
           estopEpoch: globalEstop ? 2 : 1,
           runDriverRunning: true,
           classBEnabled: true,
           arbiterOwner: "bot",
           takeoverState: "AUTONOMOUS",
-        });
+        };
+        if (heldStatus) heldReads += 1;
+        await heldStatus;
+        return jsonResponse(current);
       }
       if (path === "/api/bots") {
         return jsonResponse({
@@ -1356,7 +1364,7 @@ describe("Track 2A BotsPage Live Hydration, Tickets, Callbacks, E-Stop, Packs & 
             {
               botId: "bot-chief",
               slug: "chief",
-              displayName: "Chief Bot",
+              displayName: chiefName,
               kind: "primary",
               role: "Coordinator",
               soulSha256: HEX_A,
@@ -1414,18 +1422,30 @@ describe("Track 2A BotsPage Live Hydration, Tickets, Callbacks, E-Stop, Packs & 
 
     try {
       renderWithClient(<BotsPage />);
-      const statusBar = await waitFor(() => {
-        expect(wsListener).not.toBeNull();
-        const bar = screen.getByTestId("bots-status-bar");
-        expect(bar.textContent).toContain("정상 동작 중");
-        return bar;
-      });
-
-      fireEvent.click(screen.getByTestId("live-computer-toggle-btn"));
+      const statusBar = await screen.findByTestId("bots-status-bar");
+      await waitFor(() => expect(wsListener).not.toBeNull());
+      fireEvent.click(await screen.findByTestId("live-computer-toggle-btn"));
       await waitFor(() => {
         expect(FakeEventSource.instances).toHaveLength(1);
       });
       const stream = FakeEventSource.instances[0] as FakeEventSource;
+      await act(async () => {
+        stream.emit("status", {
+          type: "status",
+          botId: "bot-chief",
+          computerState: "estopped",
+          takeoverState: "idle",
+          arbiterOwner: null,
+          estop: true,
+        });
+      });
+      expect(statusBar.textContent).not.toContain("정상 동작 중");
+      expect(statusBar.textContent).not.toContain("전체 봇 멈춤 활성");
+
+      statusFails = false;
+      fireEvent.focus(window);
+      await waitFor(() => expect(statusBar.textContent).toContain("정상 동작 중"));
+
       stream.emit("open");
       stream.emit("frame", {
         type: "frame",
@@ -1483,6 +1503,13 @@ describe("Track 2A BotsPage Live Hydration, Tickets, Callbacks, E-Stop, Packs & 
       expect(statusBar.textContent).toContain("정상 동작 중");
       expect(statusBar.textContent).not.toContain("전체 봇 멈춤 활성");
 
+      chiefName = "Chief Bot 2";
+      let releaseStatus = () => {};
+      heldStatus = new Promise((resolve) => {
+        releaseStatus = resolve;
+      });
+      fireEvent.focus(window);
+      await waitFor(() => expect(heldReads).toBe(1));
       globalEstop = true;
       act(() => {
         wsListener?.({
@@ -1497,6 +1524,9 @@ describe("Track 2A BotsPage Live Hydration, Tickets, Callbacks, E-Stop, Packs & 
       await waitFor(() => {
         expect(statusBar.textContent).toContain("전체 봇 멈춤 활성");
       });
+      await act(async () => releaseStatus());
+      await waitFor(() => expect(document.body.textContent).toContain("Chief Bot 2"));
+      expect(statusBar.textContent).toContain("전체 봇 멈춤 활성");
       expect((screen.getByTestId("open-create-bot-btn") as HTMLButtonElement).disabled).toBe(true);
     } finally {
       stopRealtime();
