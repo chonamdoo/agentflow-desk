@@ -62,7 +62,25 @@ const send = () =>
     body: "내일 10시에 신청을 엽니다.",
   });
 
-const said = argv[argv.indexOf("-p") + 1].split("\n[User Message]\n").at(-1);
+async function readFirstLine() {
+  const chunks = [];
+  for await (const chunk of process.stdin) {
+    const buf = Buffer.from(chunk);
+    const end = buf.indexOf(0x0a);
+    if (end >= 0) {
+      chunks.push(buf.subarray(0, end));
+      process.stdin.destroy();
+      return Buffer.concat(chunks).toString("utf8");
+    }
+    chunks.push(buf);
+  }
+  return Buffer.concat(chunks).toString("utf8");
+}
+
+const prompt = argv.includes("--input-format")
+  ? JSON.parse(await readFirstLine()).message.content
+  : readFileSync(0, "utf8");
+const said = prompt.split("\n[User Message]\n").at(-1);
 const steps = [
   [
     "# 포스터 시안",
