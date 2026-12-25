@@ -18,9 +18,11 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.desc.autonomy": "실행 권한, 승인과 연결된 프로젝트 정책",
   "settings.cap.title": "혼자서 할 수 있는 일",
   "settings.cap.desc": "대화, 자동화, 봇이 이 상한을 넘지 못해요. 바꾸면 다음 답변부터 적용돼요.",
-  "settings.cap.coding": "코딩 작업에는 아직 이 상한이 적용되지 않아요. 프로젝트 권한을 따라요.",
+  "settings.cap.coding":
+    "코딩 작업도 이 상한을 넘겨 시작하지 않아요. 상한을 낮추면 줄 서 있던 작업도 낮춰서 시작하고, 이미 시작한 작업은 그대로예요.",
+  "settings.cap.codingReadOnly": "읽기 전용은 코딩 작업에서 ‘승인 후 실행’과 같아요.",
   "settings.cap.project":
-    "지금 상한은 {level}이에요. 대화는 상한까지만 하고, 코딩 작업은 아직 상한 없이 이 프로젝트 권한을 따라요.",
+    "지금 상한은 {level}이에요. 프로젝트 권한이 더 높아도 코딩 작업과 대화는 상한을 넘겨 시작하지 않아요.",
   "settings.cap.lowerOnly": "더 높은 권한을 골라도 실행할 때 이 상한으로 낮춰요.",
   "settings.cap.fullWarning": "지우거나 되돌리기 어려운 일도 묻지 않고 실행할 수 있어요.",
   "settings.cap.noAsk": "묻는 기능이 없는 프로바이더는 묻는 대신 파일을 고치지 않아요.",
