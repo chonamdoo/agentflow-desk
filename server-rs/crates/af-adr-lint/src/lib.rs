@@ -383,7 +383,11 @@ mod tests {
         dir
     }
 
-    fn base_config(repo_root: PathBuf, diff_file: PathBuf, skip_vertical_slice_dod: bool) -> LintConfig {
+    fn base_config(
+        repo_root: PathBuf,
+        diff_file: PathBuf,
+        skip_vertical_slice_dod: bool,
+    ) -> LintConfig {
         LintConfig {
             repo_root,
             diff_source: Some(DiffSource::DiffFile(diff_file)),
@@ -413,8 +417,11 @@ mod tests {
         bytes.push(0xe9);
         bytes.extend_from_slice(b"\" }\n+// bad\n");
         fs::write(&diff_path, &bytes).expect("write diff");
-        fs::write(dir.join("sample.rs"), b"pub fn ok() -> &'static str { \"\xe9\" }\n// bad\n")
-            .expect("write sample");
+        fs::write(
+            dir.join("sample.rs"),
+            b"pub fn ok() -> &'static str { \"\xe9\" }\n// bad\n",
+        )
+        .expect("write sample");
 
         let violations = run_lint(&base_config(dir.clone(), diff_path, true)).expect("run lint");
         assert!(
@@ -454,9 +461,7 @@ mod tests {
 
         let fast = run_lint(&base_config(dir.clone(), diff_path, true)).expect("fast");
         assert!(
-            !fast
-                .iter()
-                .any(|v| v.rule == "ADR-0029-VERTICAL-SLICE-DOD"),
+            !fast.iter().any(|v| v.rule == "ADR-0029-VERTICAL-SLICE-DOD"),
             "expected no vertical slice dod with skip flag, got: {fast:?}"
         );
         let _ = fs::remove_dir_all(&dir);

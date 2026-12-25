@@ -256,6 +256,18 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
         i += 1;
     }
 
+    if skip_vertical_slice_dod {
+        if check_vertical_slice {
+            return Err(
+                "--no-vertical-slice-dod cannot be combined with --check-vertical-slice"
+                    .to_string(),
+            );
+        }
+        if !matches!(diff_source, Some(DiffSource::DiffFile(_))) {
+            return Err("--no-vertical-slice-dod requires --diff-file".to_string());
+        }
+    }
+
     if diff_source.is_none()
         && !check_manifests
         && !check_design_tokens
@@ -381,4 +393,49 @@ fn take_value(args: &[String], index: &mut usize, flag: &str) -> Result<String, 
 
 fn usage() -> &'static str {
     "Usage: af-adr-lint [--staged | --base <git-ref> | --diff <range> | --diff-file <path>] [--repo-root <dir>] [--check-manifests] [--check-design-tokens] [--check-repo-guards] [--repo-guards-base <git-ref>] [--check-pending-zero] [--check-vertical-slice] [--no-vertical-slice-dod] [--check-dead-writes] [--dead-write-mode count|ratchet] [--dead-write-format text|json] [--dead-write-baseline <path>] [--allow-legacy-ts]\n       af-adr-lint --check-dead-writes [--dead-write-base <git-ref>] [--dead-write-mode count|ratchet] [--dead-write-format text|json] [--dead-write-baseline <path>] [--repo-root <dir>]\n       af-adr-lint --print-design-token-baseline [--repo-root <dir>]\n       af-adr-lint --print-doc-ref-pending [--repo-root <dir>]\n       af-adr-lint --print-provider-name-pending [--repo-root <dir>]\n       af-adr-lint --print-dead-write-baseline [--repo-root <dir>]"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn no_vertical_slice_dod_requires_diff_file_only() {
+        for bad in [
+            vec!["--no-vertical-slice-dod"],
+            vec!["--staged", "--no-vertical-slice-dod"],
+            vec!["--base", "origin/main", "--no-vertical-slice-dod"],
+            vec!["--diff", "HEAD~1..HEAD", "--no-vertical-slice-dod"],
+            vec![
+                "--diff-file",
+                "patch.diff",
+                "--check-vertical-slice",
+                "--no-vertical-slice-dod",
+            ],
+        ] {
+            let err = match parse_args(&args(&bad)) {
+                Ok(_) => panic!("expected error for {bad:?}"),
+                Err(err) => err,
+            };
+            assert!(
+                err.contains("--no-vertical-slice-dod"),
+                "unexpected error for {bad:?}: {err}"
+            );
+        }
+
+        let ok = parse_args(&args(&[
+            "--diff-file",
+            "patch.diff",
+            "--no-vertical-slice-dod",
+        ]))
+        .expect("diff-file with --no-vertical-slice-dod should parse");
+        match ok {
+            CliAction::Run(cfg) => assert!(cfg.skip_vertical_slice_dod),
+            _ => panic!("expected CliAction::Run"),
+        }
+    }
 }

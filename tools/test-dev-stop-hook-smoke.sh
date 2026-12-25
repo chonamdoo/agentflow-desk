@@ -889,14 +889,28 @@ FAST_BIN="$TMP_DIR/fake-af-adr-lint"
 cat > "$FAST_BIN" <<'EOF'
 #!/bin/sh
 diff_file=""
+repo_root="."
+staged=0
 skip_vs=0
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --diff-file) diff_file="$2"; shift 2 ;;
+    --repo-root) repo_root="$2"; shift 2 ;;
+    --staged) staged=1; shift ;;
     --no-vertical-slice-dod) skip_vs=1; shift ;;
     *) shift ;;
   esac
 done
+if [ "$staged" -eq 1 ]; then
+  if [ "$skip_vs" -eq 1 ]; then
+    echo "FORBIDDEN_SKIP_VS_WITH_STAGED" >&2
+    exit 2
+  fi
+  if git -C "$repo_root" diff --cached | grep -q 'BAD_COMMENT_TOKEN'; then
+    echo "[no-comments] sample.rs:2: forbidden comment" >&2
+    exit 1
+  fi
+fi
 if [ -n "$diff_file" ] && grep -q 'BAD_COMMENT_TOKEN' "$diff_file"; then
   echo "[no-comments] sample.rs:2: forbidden comment" >&2
   exit 1
@@ -1028,6 +1042,32 @@ git -C "$FAST_REPO" reset -q HEAD sample.rs
 git -C "$FAST_REPO" checkout -q -- sample.rs
 rm -rf "$FAST_REPO/.git/af-dev-stop-hook"
 expect_hook "clean tree skips node event parse when no state file exists" 0 '{not-valid-json' PATH="$NO_PARSER" AF_DESK_DEV_HOOKS=1 sh "$FAST_REPO/tools/dev-stop-hook.sh" claude
+
+UNTRACKED_REPO="$TMP_DIR/untracked-repo"
+git -C "$TMP_DIR" init -q "$UNTRACKED_REPO"
+git -C "$UNTRACKED_REPO" config user.email "test@example.com"
+git -C "$UNTRACKED_REPO" config user.name "Test"
+mkdir -p "$UNTRACKED_REPO/tools" "$UNTRACKED_REPO/server-rs/crates/af-adr-lint/src"
+cp "$REPO_ROOT/tools/dev-stop-hook.sh" "$UNTRACKED_REPO/tools/dev-stop-hook.sh"
+printf 'pub fn lint() {}\n' > "$UNTRACKED_REPO/server-rs/crates/af-adr-lint/src/lib.rs"
+PRINT_BIN_MARKER="$TMP_DIR/print-bin-called"
+cat > "$UNTRACKED_REPO/tools/lint-diff.sh" <<EOF
+#!/bin/sh
+if [ "\${1:-}" = "--print-bin-path" ]; then
+  : > "$PRINT_BIN_MARKER"
+fi
+exit 1
+EOF
+chmod +x "$UNTRACKED_REPO/tools/lint-diff.sh"
+git -C "$UNTRACKED_REPO" add tools/dev-stop-hook.sh tools/lint-diff.sh server-rs/crates/af-adr-lint/src/lib.rs
+git -C "$UNTRACKED_REPO" commit -q -m "init"
+rm -f "$PRINT_BIN_MARKER"
+printf 'untracked\n' > "$UNTRACKED_REPO/only-untracked.txt"
+expect_hook "untracked-only tree skips --print-bin-path lookup" 0 "$(make_event claude fast-untracked first)" PATH="$FAKE_CARGO_DIR:$PATH" AF_DESK_DEV_HOOKS=1 sh "$UNTRACKED_REPO/tools/dev-stop-hook.sh" claude
+if [ -e "$PRINT_BIN_MARKER" ]; then
+  echo "FAIL: untracked-only tree invoked tools/lint-diff.sh --print-bin-path" >&2
+  exit 1
+fi
 
 INIT_REPO="$TMP_DIR/init-repo"
 git -C "$TMP_DIR" init -q "$INIT_REPO"

@@ -521,9 +521,7 @@ $PORCELAIN
 EOF
 }
 
-run_fast_diff_slice() {
-  diff_mode="$1"
-  slice_label="$2"
+run_fast_unstaged_diff() {
   if command -v mktemp >/dev/null 2>&1; then
     DIFF_TMP=$(mktemp "${TMPDIR:-/tmp}/af-stop-diff.XXXXXX" 2>/dev/null || true)
   fi
@@ -531,29 +529,28 @@ run_fast_diff_slice() {
     DIFF_TMP="${TMPDIR:-/tmp}/af-stop-diff.$$"
     : > "$DIFF_TMP" 2>/dev/null || true
   fi
-  if [ "$diff_mode" = "cached" ]; then
-    if ! git -C "$REPO_ROOT" -c core.quotepath=false diff --unified=3 --no-ext-diff --no-color --cached >"$DIFF_TMP" 2>>"$DIAG_TMP"; then
-      mark_unfixable "cannot read staged diff; fast lint did not run"
-      rm -f "$DIFF_TMP" 2>/dev/null || true
-      DIFF_TMP=""
-      return 1
-    fi
-  else
-    if ! git -C "$REPO_ROOT" -c core.quotepath=false diff --unified=3 --no-ext-diff --no-color >"$DIFF_TMP" 2>>"$DIAG_TMP"; then
-      mark_unfixable "cannot read working tree diff; fast lint did not run"
-      rm -f "$DIFF_TMP" 2>/dev/null || true
-      DIFF_TMP=""
-      return 1
-    fi
+  if ! git -C "$REPO_ROOT" -c core.quotepath=false diff --unified=3 --no-ext-diff --no-color >"$DIFF_TMP" 2>>"$DIAG_TMP"; then
+    mark_unfixable "cannot read working tree diff; fast lint did not run"
+    rm -f "$DIFF_TMP" 2>/dev/null || true
+    DIFF_TMP=""
+    return 1
   fi
   if [ -s "$DIFF_TMP" ]; then
     if ! "$LINT_BIN" --repo-root "$REPO_ROOT" --no-vertical-slice-dod --diff-file "$DIFF_TMP" </dev/null >>"$DIAG_TMP" 2>&1; then
-      printf 'dev-stop-hook: %s lint-diff reported violations; fix them and run '\''sh tools/lint-diff.sh --staged'\''.\n' "$slice_label" >>"$DIAG_TMP"
-      add_reason "${slice_label}_lint" "$slice_label lint-diff reported violations" "sh tools/lint-diff.sh --staged"
+      printf '%s\n' "dev-stop-hook: unstaged lint-diff reported violations; fix them and run 'sh tools/lint-diff.sh --staged'." >>"$DIAG_TMP"
+      add_reason "unstaged_lint" "unstaged lint-diff reported violations" "sh tools/lint-diff.sh --staged"
     fi
   fi
   rm -f "$DIFF_TMP" 2>/dev/null || true
   DIFF_TMP=""
+  return 0
+}
+
+run_fast_staged_lint() {
+  if ! "$LINT_BIN" --repo-root "$REPO_ROOT" --staged </dev/null >>"$DIAG_TMP" 2>&1; then
+    printf '%s\n' "dev-stop-hook: staged lint-diff reported violations; fix them and run 'sh tools/lint-diff.sh --staged'." >>"$DIAG_TMP"
+    add_reason "staged_lint" "staged lint-diff reported violations" "sh tools/lint-diff.sh --staged"
+  fi
   return 0
 }
 
@@ -593,10 +590,10 @@ run_fast_diff_lint() {
     return 0
   fi
   if [ "$HAS_STAGED" -eq 1 ]; then
-    run_fast_diff_slice cached staged || return 0
+    run_fast_staged_lint || return 0
   fi
   if [ "$HAS_UNSTAGED" -eq 1 ]; then
-    run_fast_diff_slice worktree unstaged || return 0
+    run_fast_unstaged_diff || return 0
   fi
 }
 
