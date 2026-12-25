@@ -235,6 +235,17 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                         json_response_opts(StatusCode::OK, &payload, ctx.csp_host, ctx.skip_csp);
                     resp.headers_mut()
                         .insert(CONTENT_LANGUAGE, HeaderValue::from_static(locale));
+                    let mut volatile = Vec::new();
+                    if let Some(at) = payload.get("generatedAt").and_then(Value::as_str) {
+                        volatile.push(format!("\"generatedAt\":\"{at}\""));
+                    }
+                    if let Some(version) = payload.get("afInboxVersion").and_then(Value::as_object)
+                        && let Some(rev) = version.get("revision").and_then(Value::as_u64)
+                    {
+                        let suffix = if version.len() > 1 { "," } else { "}" };
+                        volatile.push(format!("\"afInboxVersion\":{{\"revision\":{rev}{suffix}"));
+                    }
+                    super::etag::mark(&mut resp, true, volatile);
                     resp
                 }
                 Err(err) => db_error_response(err, ctx),

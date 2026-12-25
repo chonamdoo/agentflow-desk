@@ -208,6 +208,7 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                     }
                     let mut resp =
                         json_response_opts(StatusCode::OK, &detail, ctx.csp_host, ctx.skip_csp);
+                    super::etag::mark(&mut resp, false, Vec::new());
                     if attached_control {
                         resp.headers_mut()
                             .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
