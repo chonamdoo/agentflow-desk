@@ -7,14 +7,15 @@ use hyper::{Response, StatusCode};
 use serde_json::json;
 
 use crate::agent_instructions::session_skill_receipts_path;
+use crate::batch1_context::db_error_response;
 use crate::chat_attachments::session_attachments_dir_if_exists;
 use crate::event_hub::sync_db_events_and_notify;
+use crate::http_primitives::run_db;
 use crate::orchestration::pm_work_view::{DeleteHold, WorkSnapshot};
-use crate::routes_batch1::{db_error_response, run_db};
 use crate::routes_batch3::Batch3Context;
 use crate::routes_wave0::json_response_opts;
 
-pub(crate) fn remove_deleted_session_files(data_dir: &Path, session_id: &str) {
+pub fn remove_deleted_session_files(data_dir: &Path, session_id: &str) {
     if let Some(dir) = session_attachments_dir_if_exists(data_dir, session_id) {
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -30,6 +31,7 @@ pub(super) async fn handle_delete_session(
     let _guard = lock.lock().await;
     let has_live_turn = ctx
         .state
+        .session
         .active_turns
         .lock()
         .ok()

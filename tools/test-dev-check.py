@@ -1916,6 +1916,64 @@ class GpuiObserveGate(unittest.TestCase):
                 self.assertEqual(RUN("server", args, 0, False, self.folder), 0)
                 self.assertEqual(json.loads(self.cargo_log.read_text())["args"], ["test", "--locked", *extra, *args])
 
+    def test_select_server_steps_maps_custom_lib_path_crates_and_roots(self):
+        ws = self.root / "server-rs"
+        core_dir = ws / "crates/af-desk-core"
+        routes_dir = ws / "crates/af-desk-routes"
+        server_dir = ws / "crates/af-desk-server"
+        for d in (core_dir, routes_dir, server_dir / "src/features/af_cli", server_dir / "src/routes_batch3"):
+            d.mkdir(parents=True)
+        (ws / "Cargo.toml").write_text(
+            '[workspace]\nmembers = ["crates/af-desk-core", "crates/af-desk-routes", "crates/af-desk-server"]\n'
+        )
+        (core_dir / "Cargo.toml").write_text(
+            '[package]\nname = "af-desk-core"\n[lib]\nname = "af_desk_core"\npath = "../af-desk-server/src/core_root.rs"\n'
+        )
+        (routes_dir / "Cargo.toml").write_text(
+            '[package]\nname = "af-desk-routes"\n[lib]\nname = "af_desk_routes"\npath = "../af-desk-server/src/routes3_root.rs"\n'
+            '[dependencies]\naf-desk-core = { path = "../af-desk-core" }\n'
+        )
+        (server_dir / "Cargo.toml").write_text(
+            '[package]\nname = "af-desk-server"\n[dependencies]\naf-desk-routes = { path = "../af-desk-routes" }\n'
+        )
+        (server_dir / "src/core_root.rs").write_text("pub mod auth;\n")
+        (server_dir / "src/auth.rs").write_text("#[test]\nfn checks_auth() {}\n")
+        (server_dir / "src/routes3_root.rs").write_text(
+            "pub use af_desk_core::auth;\npub mod features {\n    pub mod af_cli;\n}\npub mod routes_batch3;\n"
+        )
+        (server_dir / "src/features/af_cli/mod.rs").write_text("#[test]\nfn runs_cli() {}\n")
+        (server_dir / "src/routes_batch3/mod.rs").write_text("pub mod room_summary;\n")
+        (server_dir / "src/routes_batch3/room_summary.rs").write_text("#[test]\nfn summarizes() {}\n")
+        (server_dir / "src/lib.rs").write_text("pub use af_desk_routes::auth;\n")
+
+        auth_sel = API["select_server_steps"](["server-rs/crates/af-desk-server/src/auth.rs"])
+        self.assertEqual(auth_sel["unmatched"], [])
+        self.assertEqual(
+            auth_sel["steps"][0],
+            ("server-check", ["-p", "af-desk-core", "-p", "af-desk-routes", "-p", "af-desk-server"]),
+        )
+        self.assertIn(("server", ["-p", "af-desk-core", "--lib", "--", "auth::"]), auth_sel["steps"])
+
+        route_sel = API["select_server_steps"](["server-rs/crates/af-desk-server/src/routes_batch3/room_summary.rs"])
+        self.assertEqual(route_sel["unmatched"], [])
+        self.assertEqual(route_sel["steps"][0], ("server-check", ["-p", "af-desk-routes", "-p", "af-desk-server"]))
+        self.assertIn(
+            ("server", ["-p", "af-desk-routes", "--lib", "--", "routes_batch3::room_summary::"]),
+            route_sel["steps"],
+        )
+
+        cli_sel = API["select_server_steps"](["server-rs/crates/af-desk-server/src/features/af_cli/mod.rs"])
+        self.assertEqual(cli_sel["unmatched"], [])
+        self.assertIn(("server", ["-p", "af-desk-routes", "--lib", "--", "features::af_cli::"]), cli_sel["steps"])
+
+        root_sel = API["select_server_steps"](["server-rs/crates/af-desk-server/src/core_root.rs"])
+        self.assertEqual(root_sel["unmatched"], [])
+        self.assertIn("server-rs/crates/af-desk-server/src/core_root.rs", root_sel["full_reasons"])
+        self.assertEqual(
+            root_sel["steps"][0],
+            ("server-check", ["-p", "af-desk-core", "-p", "af-desk-routes", "-p", "af-desk-server"]),
+        )
+
     def run_gpui(self, args, platform="darwin"):
         for log in (self.patch_log, self.cargo_log):
             if log.exists():

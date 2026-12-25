@@ -450,9 +450,10 @@ def file_cfg_features(path, base=()):
     return combine_cfg_features(exprs, base)
 
 
-def mod_decls(src):
+def mod_decls(src, is_root=None):
     text = src.read_text(errors="ignore")
-    is_root = src.name in ("lib.rs", "main.rs", "mod.rs") or src.parent.name == "tests"
+    if is_root is None:
+        is_root = src.name in ("lib.rs", "main.rs", "mod.rs") or src.parent.name == "tests"
     bases = [src.parent] if is_root else [src.with_suffix("")]
     if src.parent.name == "tests" and src.name != "mod.rs":
         bases.append(src.with_suffix(""))
@@ -587,6 +588,87 @@ def parse_src_mods(crate_dir):
     return resolved
 
 
+INLINE_MOD_TOKEN_RE = re.compile(
+    r'(?P<attrs>(?:^[ \t]*#\[[^\]]+\]\s*)*)^[ \t]*(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+(?P<name>[A-Za-z0-9_]+)\s*(?P<delim>[;{])|[{}]',
+    re.MULTILINE,
+)
+
+
+def parse_lib_tree_mods(lib_path):
+    if not lib_path.is_file():
+        return {}
+    owned = {}
+    root_key = os.path.normpath(lib_path)
+
+    def walk(cur, prefix, cur_feats, is_root=False, seen=None):
+        seen = set() if seen is None else seen
+        key = os.path.normpath(cur)
+        if key in seen or not cur.is_file():
+            return
+        seen.add(key)
+        text = cur.read_text(errors="ignore")
+        base = cur.parent if (is_root or cur.name in ("lib.rs", "main.rs", "mod.rs")) else cur.with_suffix("")
+        stack = [(0, base, prefix, cur_feats)]
+        depth = 0
+        for match in INLINE_MOD_TOKEN_RE.finditer(text):
+            token = match.group(0)
+            if token == "{":
+                depth += 1
+                continue
+            if token == "}":
+                while len(stack) > 1 and depth == stack[-1][0]:
+                    stack.pop()
+                depth = max(0, depth - 1)
+                continue
+            rel_path, cfgs = None, []
+            for raw in ATTR_RE.findall(match.group("attrs")):
+                body = raw.strip()
+                path_match = ATTR_PATH_RE.fullmatch(body)
+                if path_match:
+                    rel_path = path_match.group(1)
+                elif body.startswith("cfg(") and body.endswith(")"):
+                    cfgs.append(body[4:-1])
+            mod_name = match.group("name")
+            delim = match.group("delim")
+            _, cur_base, cur_prefix, parent_feats = stack[-1]
+            mod_feats = combine_cfg_features(cfgs, parent_feats)
+            next_prefix = (*cur_prefix, mod_name)
+            if delim == "{":
+                depth += 1
+                next_base = Path(os.path.normpath(cur_base / rel_path)) if rel_path is not None else (cur_base / mod_name)
+                stack.append((depth, next_base, next_prefix, mod_feats))
+                continue
+            target = None
+            if rel_path is not None:
+                cand = Path(os.path.normpath(cur_base / rel_path))
+                if not cand.is_file():
+                    alt = Path(os.path.normpath(cur.parent / rel_path))
+                    if alt.is_file():
+                        cand = alt
+                if cand.is_file():
+                    target = cand
+            else:
+                for cand in (cur_base / f"{mod_name}.rs", cur_base / mod_name / "mod.rs"):
+                    if cand.is_file():
+                        target = cand
+                        break
+            if target is None or os.path.normpath(target) == root_key:
+                continue
+            try:
+                rel_from_root = Path(os.path.normpath(target)).relative_to(os.path.realpath(ROOT)).as_posix()
+            except ValueError:
+                try:
+                    rel_from_root = Path(os.path.normpath(target)).relative_to(ROOT).as_posix()
+                except ValueError:
+                    continue
+            child_feats = file_cfg_features(target, mod_feats)
+            owned[rel_from_root] = (next_prefix, child_feats)
+            walk(target, next_prefix, child_feats, is_root=False, seen=seen)
+
+    walk(lib_path, (), file_cfg_features(lib_path, ()), is_root=True)
+    return owned
+
+
 def local_path_deps(manifest, crate_dir, dir_to_name):
     deps = set()
     sections = [manifest.get(key, {}) for key in ("dependencies", "dev-dependencies", "build-dependencies")]
@@ -701,12 +783,31 @@ def server_workspace():
                 for sub in sorted((crate_dir / rel).parent.rglob("*.rs")):
                     standalone.setdefault(sub.relative_to(crate_dir).as_posix(), target)
         deps = local_path_deps(data, crate_dir, dir_to_name) - {name}
+        raw_lib = data.get("lib", {}).get("path")
+        if raw_lib:
+            lib_path = Path(os.path.normpath(crate_dir / raw_lib))
+        else:
+            lib_path = crate_dir / "src" / "lib.rs"
+        has_lib = lib_path.is_file()
+        lib_root_rel = None
+        if has_lib:
+            try:
+                lib_root_rel = lib_path.relative_to(ROOT).as_posix()
+            except ValueError:
+                try:
+                    lib_root_rel = Path(os.path.realpath(lib_path)).relative_to(os.path.realpath(ROOT)).as_posix()
+                except ValueError:
+                    lib_root_rel = None
         crates[name] = {
             "dir": crate_dir,
             "rel": crate_dir.relative_to(ROOT).as_posix(),
             "deps": deps,
             "rev_deps": set(),
-            "has_lib": (crate_dir / "src" / "lib.rs").is_file(),
+            "has_lib": has_lib,
+            "lib_path": lib_path if has_lib else None,
+            "lib_root_rel": lib_root_rel,
+            "is_custom_lib": bool(raw_lib),
+            "owned_files": parse_lib_tree_mods(lib_path) if has_lib else {},
             "suite_target": suite_target,
             "suite_mods": suite_mods,
             "src_mods": parse_src_mods(crate_dir),
@@ -755,6 +856,14 @@ def select_server_steps(files):
         return {"steps": [], "check_only": False, "unmatched": [], "full_reasons": []}
     crates = server_workspace()
     by_rel = sorted(((info["rel"], name) for name, info in crates.items()), key=lambda item: -len(item[0]))
+    root_to_crate = {}
+    file_to_owner = {}
+    for name, info in sorted(crates.items(), key=lambda item: (not item[1]["is_custom_lib"], item[0])):
+        root_rel = info.get("lib_root_rel")
+        if root_rel and info["is_custom_lib"]:
+            root_to_crate[root_rel] = name
+        for owned_rel, (parts, req_feats) in info.get("owned_files", {}).items():
+            file_to_owner.setdefault(owned_rel, (name, parts, req_feats))
     direct = set()
     check_all = False
     full_reasons = []
@@ -764,6 +873,30 @@ def select_server_steps(files):
     standalone = set()
     src_stems = []
     for path in server_files:
+        if path in root_to_crate:
+            direct.add(root_to_crate[path])
+            full_reasons.append(path)
+            continue
+        if path in file_to_owner:
+            name, parts, req_feats = file_to_owner[path]
+            direct.add(name)
+            if not parts:
+                full_reasons.append(path)
+                continue
+            if req_feats is None:
+                unmatched.append(path)
+                full_reasons.append(path)
+                continue
+            matched_unit = False
+            if parts[0] != "bin" and crates[name]["has_lib"]:
+                source = ROOT / path
+                if has_rust_tests(source, req_feats):
+                    lib_filters.setdefault((name, req_feats), set()).add("::".join(parts) + "::")
+                    matched_unit = True
+            file_path = Path(path)
+            stem = file_path.parent.name if file_path.name == "mod.rs" else file_path.stem
+            src_stems.append((path, name, stem, matched_unit))
+            continue
         owner = next(((rel, name) for rel, name in by_rel if path.startswith(rel + "/")), None)
         if owner is None:
             check_all = True

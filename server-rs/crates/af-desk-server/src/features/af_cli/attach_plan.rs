@@ -239,7 +239,7 @@ pub enum AttachDecision {
     },
 }
 
-fn non_empty_str(val: &Value, key: &str) -> Option<String> {
+pub fn non_empty_str(val: &Value, key: &str) -> Option<String> {
     val.get(key)
         .and_then(Value::as_str)
         .map(str::trim)

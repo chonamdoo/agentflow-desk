@@ -1,11 +1,12 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use af_desk_db::{
     COMPOSITION_CHANGED, DbError, DeskDb, PmWorkTask, SessionRecord, SliceState, WorkCompletion,
-    WorkRequestPhase, WorkSendOutcome,
+    WorkMessage, WorkRequest, WorkRequestPhase, WorkSendOutcome,
 };
 use af_protocol::host_mode::HostMode;
 use serde_json::{Value, json};
@@ -15,22 +16,48 @@ use tokio::task::JoinSet;
 use super::pm_mcp::PmToolError;
 use super::pm_runtime::{DeskPmBackend, read_run_facts};
 use super::pm_work_view::{RunFacts, RunStatus, WorkSnapshot};
+use super::role_wake::{InboxDeliveryFuture, SessionInboxHost};
 use crate::event_hub::{Batch4State, sync_db_events_and_notify};
 use crate::features::read_api::registry::Registry;
-use crate::routes_batch1::run_db;
-use crate::routes_batch3::Batch3State;
-use crate::routes_batch3::connectors_runtime::send_approved_work_message;
-use crate::routes_batch3::sessions_inbox_orch::{
-    deliver_work_message_to_session, interrupt_work_session,
+use crate::http_primitives::run_db;
+use crate::session_state::{
+    SessionRuntimeState, WorkDigestFuture, WorkTasksHost, WorkTasksViewFuture,
 };
 
 const BUSY_INTERVAL: Duration = Duration::from_secs(5);
 const IDLE_INTERVAL: Duration = Duration::from_secs(60);
 const SETTLE_DELAY: Duration = Duration::from_millis(150);
 const BOARD_MAX_AGE: Duration = Duration::from_secs(3);
-pub(crate) const READ_BOARD_MAX_AGE: Duration = Duration::from_secs(20);
+pub const READ_BOARD_MAX_AGE: Duration = Duration::from_secs(20);
 const STOP_LIMIT: Duration = Duration::from_secs(10);
 const MAX_EARLIER_RESULT_CHARS: usize = 20_000;
+
+pub type WorkSendFuture<'a> = Pin<Box<dyn Future<Output = WorkSendOutcome> + Send + 'a>>;
+
+pub trait WorkTaskActions: Send + Sync {
+    fn inbox(&self) -> &'static dyn SessionInboxHost;
+    fn deliver_work_message<'a>(
+        &'a self,
+        db: &'a Arc<DeskDb>,
+        realtime: &'a Arc<Batch4State>,
+        data_dir: &'a Path,
+        session_id: &'a str,
+        message: &'a WorkMessage,
+    ) -> InboxDeliveryFuture<'a>;
+    fn interrupt_work_session<'a>(
+        &'a self,
+        db: &'a Arc<DeskDb>,
+        realtime: &'a Arc<Batch4State>,
+        data_dir: &'a Path,
+        session_id: &'a str,
+    ) -> InboxDeliveryFuture<'a>;
+    fn send_approved_work_message<'a>(
+        &'a self,
+        db: &'a Arc<DeskDb>,
+        data_dir: &'a Path,
+        request: &'a WorkRequest,
+    ) -> WorkSendFuture<'a>;
+}
 
 const RETRY_LATER: [&str; 6] = [
     "turn_running",
@@ -47,7 +74,7 @@ struct ProjectRuns {
 }
 
 #[derive(Default)]
-pub(crate) struct WorkTasks {
+pub struct WorkTasks {
     wake: Notify,
     boards: tokio::sync::Mutex<HashMap<String, ProjectRuns>>,
     finished: Mutex<HashMap<String, RunFacts>>,
@@ -55,12 +82,12 @@ pub(crate) struct WorkTasks {
     running: Mutex<JoinSet<()>>,
 }
 
-pub(crate) fn holds_work_tasks(session: &SessionRecord) -> bool {
+pub fn holds_work_tasks(session: &SessionRecord) -> bool {
     session.role == "pm" && session.project_id.is_some()
 }
 
 impl WorkTasks {
-    pub(crate) fn nudge(&self) {
+    pub fn nudge(&self) {
         self.wake.notify_one();
     }
 
@@ -74,7 +101,7 @@ impl WorkTasks {
         std::mem::take(&mut *self.running.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
-    pub(crate) async fn stopped(&self) {
+    pub async fn stopped(&self) {
         let deadline = tokio::time::Instant::now() + STOP_LIMIT;
         loop {
             let mut running = self.take_running();
@@ -154,7 +181,7 @@ impl WorkTasks {
         known
     }
 
-    pub(crate) async fn load(
+    pub async fn load(
         &self,
         db: &Arc<DeskDb>,
         data_dir: &Path,
@@ -200,17 +227,56 @@ impl WorkTasks {
     }
 }
 
+impl WorkTasksHost for WorkTasks {
+    fn nudge(&self) {
+        WorkTasks::nudge(self);
+    }
+
+    fn load_session_view<'a>(
+        &'a self,
+        db: &'a Arc<DeskDb>,
+        data_dir: &'a Path,
+        session_id: &'a str,
+        host_hold: bool,
+    ) -> WorkTasksViewFuture<'a> {
+        Box::pin(async move {
+            let Some(snapshot) = self
+                .load(db, data_dir, session_id, host_hold, READ_BOARD_MAX_AGE)
+                .await?
+            else {
+                return Ok(None);
+            };
+            Ok(Some((
+                snapshot.project_id.clone(),
+                snapshot.to_json(chrono::Utc::now()),
+            )))
+        })
+    }
+
+    fn work_digest<'a>(
+        &'a self,
+        db: &'a Arc<DeskDb>,
+        data_dir: &'a Path,
+        session_id: &'a str,
+        host_hold: bool,
+    ) -> WorkDigestFuture<'a> {
+        Box::pin(work_digest(self, host_hold, db, data_dir, session_id))
+    }
+}
+
 #[derive(Clone)]
-pub(crate) struct WorkSupervisor {
+pub struct WorkSupervisor {
     pub db: Arc<DeskDb>,
-    pub state: Arc<Batch3State>,
+    pub state: Arc<SessionRuntimeState>,
+    pub work_tasks: Arc<WorkTasks>,
     pub realtime: Arc<Batch4State>,
     pub data_dir: PathBuf,
     pub shutdown: watch::Receiver<bool>,
+    pub actions: Arc<dyn WorkTaskActions>,
 }
 
-pub(crate) fn spawn_work_supervisor(supervisor: WorkSupervisor) {
-    let work_tasks = Arc::clone(supervisor.state.work_tasks());
+pub fn spawn_work_supervisor(supervisor: WorkSupervisor) {
+    let work_tasks = Arc::clone(&supervisor.work_tasks);
     let mut shutdown_rx = supervisor.shutdown.clone();
     work_tasks.track(async move {
         let mut changes = supervisor.realtime.db_notify_tx.subscribe();
@@ -225,7 +291,7 @@ pub(crate) fn spawn_work_supervisor(supervisor: WorkSupervisor) {
             };
             tokio::select! {
                 () = tokio::time::sleep(wait) => {}
-                () = supervisor.state.work_tasks().wake.notified() => {}
+                () = supervisor.work_tasks.wake.notified() => {}
                 changed = changes.recv() => {
                     if matches!(changed, Err(tokio::sync::broadcast::error::RecvError::Closed)) {
                         return;
@@ -263,6 +329,7 @@ impl WorkSupervisor {
             self.data_dir.clone(),
             project_id.to_string(),
             None,
+            self.actions.inbox(),
         )
     }
 
@@ -289,8 +356,7 @@ impl WorkSupervisor {
 
     async fn advance_parent(&self, parent: &str, host_hold: bool) -> bool {
         let Ok(Some(snapshot)) = self
-            .state
-            .work_tasks()
+            .work_tasks
             .load(&self.db, &self.data_dir, parent, host_hold, BOARD_MAX_AGE)
             .await
         else {
@@ -311,8 +377,7 @@ impl WorkSupervisor {
             .any(|task| snapshot.is_unfinished(task));
         let shown = if moved {
             sync_db_events_and_notify(&self.db, &self.realtime).await;
-            self.state
-                .work_tasks()
+            self.work_tasks
                 .load(&self.db, &self.data_dir, parent, host_hold, BOARD_MAX_AGE)
                 .await
                 .ok()
@@ -333,8 +398,7 @@ impl WorkSupervisor {
             return;
         };
         let mut published = self
-            .state
-            .work_tasks()
+            .work_tasks
             .published
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
@@ -440,15 +504,16 @@ impl WorkSupervisor {
         let Some(slot) = backend.admit_work_session(&task.slice).await else {
             return false;
         };
-        let delivered = deliver_work_message_to_session(
-            &self.db,
-            &self.state,
-            &self.realtime,
-            &self.data_dir,
-            &session_id,
-            message,
-        )
-        .await;
+        let delivered = self
+            .actions
+            .deliver_work_message(
+                &self.db,
+                &self.realtime,
+                &self.data_dir,
+                &session_id,
+                message,
+            )
+            .await;
         slot.release().await;
         let task_id = task.slice.slice_id.clone();
         let key = message.key.clone();
@@ -477,14 +542,10 @@ impl WorkSupervisor {
             .flatten()
             .is_some_and(|current| current.is_paused_by_user());
         if paused {
-            let _ = interrupt_work_session(
-                &self.db,
-                &self.state,
-                &self.realtime,
-                &self.data_dir,
-                session_id,
-            )
-            .await;
+            let _ = self
+                .actions
+                .interrupt_work_session(&self.db, &self.realtime, &self.data_dir, session_id)
+                .await;
         }
     }
 
@@ -498,10 +559,12 @@ impl WorkSupervisor {
             return begun.is_ok();
         };
         let supervisor = self.clone();
-        self.state.work_tasks().track(async move {
+        self.work_tasks.track(async move {
             let sender = supervisor.clone();
             let sending = tokio::spawn(async move {
-                send_approved_work_message(&sender.db, &sender.state, &sender.data_dir, &request)
+                sender
+                    .actions
+                    .send_approved_work_message(&sender.db, &sender.data_dir, &request)
                     .await
             });
             let outcome = sending.await.unwrap_or(WorkSendOutcome::Unknown);
@@ -510,13 +573,13 @@ impl WorkSupervisor {
             })
             .await;
             sync_db_events_and_notify(&supervisor.db, &supervisor.realtime).await;
-            supervisor.state.work_tasks().nudge();
+            supervisor.work_tasks.nudge();
         });
         true
     }
 }
 
-pub(crate) fn updated_frame(
+pub fn updated_frame(
     snapshot: &WorkSnapshot,
     revision: &str,
     now: chrono::DateTime<chrono::Utc>,
@@ -599,8 +662,9 @@ fn first_message(task: &PmWorkTask, work: &str, siblings: &[PmWorkTask]) -> Stri
     )
 }
 
-pub(crate) async fn work_digest(
-    state: &Arc<Batch3State>,
+pub async fn work_digest(
+    work_tasks: &WorkTasks,
+    host_hold: bool,
     db: &Arc<DeskDb>,
     data_dir: &Path,
     session_id: &str,
@@ -608,9 +672,7 @@ pub(crate) async fn work_digest(
     if !crate::capability::pm_work_tasks_enabled_for_data_dir(Some(data_dir)) {
         return None;
     }
-    let host_hold = state.current_host_mode() != HostMode::Normal;
-    let snapshot = state
-        .work_tasks()
+    let snapshot = work_tasks
         .load(db, data_dir, session_id, host_hold, READ_BOARD_MAX_AGE)
         .await
         .ok()

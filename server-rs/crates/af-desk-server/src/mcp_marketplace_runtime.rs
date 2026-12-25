@@ -18,7 +18,7 @@ use subtle::ConstantTimeEq;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::process::Command;
-use tokio::time::timeout;
+pub use tokio::time::timeout;
 use url::{Host, Url};
 
 use crate::vault::{PersistenceMode, ServerVault, VaultWarning};
@@ -3019,7 +3019,7 @@ pub async fn maybe_prepare_external_mcp_installs_with_class_b_off(
     {
         return None;
     }
-    let installs = crate::routes_batch1::run_db(db, |d| d.list_mcp_installs())
+    let installs = crate::http_primitives::run_db(db, |d| d.list_mcp_installs())
         .await
         .ok()?;
     let mut servers = build_external_mcp_servers_from_installs_with_class_b_off(

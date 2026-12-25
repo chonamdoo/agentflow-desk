@@ -17,7 +17,7 @@ use super::png_diff::{DEFAULT_PIXEL_THRESHOLD, compare_pngs};
 use super::policy::PNG_MAGIC;
 use super::process::PrivateDirectory;
 use super::{QaError, QaResult};
-use crate::capability::{Capability, Reason};
+use crate::capability_status::{Capability, Reason};
 
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
 const AXE_COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
@@ -40,7 +40,7 @@ pub(crate) const IOS_BASELINE_BLOCKED_REASON: &str = "iOS 시뮬레이터는 현
 pub(crate) const IOS_FRAMESTATS_BLOCKED_REASON: &str = "iOS 시뮬레이터는 현재 프레임 통계 수집을 지원하지 않습니다. Android 에뮬레이터·기기에서만 사용할 수 있습니다.";
 
 #[derive(Clone, Copy, Eq, PartialEq)]
-pub(crate) enum Platform {
+pub enum Platform {
     Android,
     Ios,
 }
@@ -54,7 +54,7 @@ impl Platform {
         }
     }
 
-    pub(crate) fn name(self) -> &'static str {
+    pub fn name(self) -> &'static str {
         match self {
             Self::Android => "android",
             Self::Ios => "ios",
@@ -179,7 +179,7 @@ pub(crate) struct UiSelector {
 }
 
 impl UiSelector {
-    pub(crate) fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.text.is_none()
             && self.content_desc.is_none()
             && self.resource_id.is_none()
@@ -377,7 +377,7 @@ impl FrameStatsSummary {
     }
 }
 
-pub(crate) async fn devices() -> Value {
+pub async fn devices() -> Value {
     let (android, ios) = tokio::join!(android_devices(), ios_devices());
     let mut all: Vec<Device> = android.into_iter().chain(ios).collect();
     sort_devices(&mut all);
@@ -519,7 +519,7 @@ fn parse_simctl_with_input(raw: &[u8], ios_input_available: bool) -> Vec<Device>
         .collect()
 }
 
-pub(crate) async fn screenshot(platform: Platform, id: &str) -> QaResult<Vec<u8>> {
+pub async fn screenshot(platform: Platform, id: &str) -> QaResult<Vec<u8>> {
     check_id(platform, id)?;
     let png = match platform {
         Platform::Android => tool("adb", &["-s", id, "exec-out", "screencap", "-p"]).await?,
@@ -1515,7 +1515,7 @@ enum BootTarget<'a> {
     IosSimulator(&'a str),
 }
 
-pub(crate) async fn boot(platform: Platform, id: &str) -> QaResult<()> {
+pub async fn boot(platform: Platform, id: &str) -> QaResult<()> {
     match parse_boot_target(platform, id)? {
         BootTarget::AndroidAvd(avd) => boot_android_avd(avd).await,
         BootTarget::IosSimulator(udid) => boot_ios_simulator(udid).await,
@@ -1635,7 +1635,7 @@ async fn shutdown_android_emulator(serial: &str) -> QaResult<()> {
     Err(QaError::browser("Could not shut down Android emulator"))
 }
 
-pub(crate) fn check_id(platform: Platform, id: &str) -> QaResult<()> {
+pub fn check_id(platform: Platform, id: &str) -> QaResult<()> {
     if platform == Platform::Android && id.starts_with("avd:") {
         return Err(QaError::unavailable(
             Capability::QaMobileTooling,
@@ -1888,13 +1888,13 @@ async fn tool(program: &str, args: &[&str]) -> QaResult<Vec<u8>> {
     Ok(output.stdout)
 }
 
-pub(crate) fn device_tooling_present() -> bool {
+pub fn device_tooling_present() -> bool {
     ["adb", "xcrun"]
         .into_iter()
         .any(|program| tool_path(program).is_file())
 }
 
-pub(crate) fn ios_input_tooling_present() -> bool {
+pub fn ios_input_tooling_present() -> bool {
     cfg!(target_os = "macos") && tool_path("axe").is_file()
 }
 

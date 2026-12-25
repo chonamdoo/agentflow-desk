@@ -609,12 +609,13 @@ async fn bot_provider_compact_boundary_dedup_multi_conversation_routine_and_hist
 
     let routine_runtime = BotChatRuntime {
         db: Arc::clone(&fx.db),
-        state: Arc::new(Batch3State::default()),
+        state: Arc::clone(&Batch3State::default().bot),
         realtime: Arc::new(Batch4State::default()),
         data_dir: fx.root.join("data"),
     };
     *routine_runtime
         .state
+        .env
         .test_provider_bin
         .lock()
         .expect("lock test provider bin") = Some(fx.root.join("fake-provider.sh"));

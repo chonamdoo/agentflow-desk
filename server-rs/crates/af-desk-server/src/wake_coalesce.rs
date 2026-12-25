@@ -131,7 +131,7 @@ impl WakeCoalesceConfig {
     }
 
     /// Builds configuration from an explicit optional `AFDESK_B_OFF` value.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn from_env_value(raw: Option<&str>) -> Self {
         Self {
             class_b_off: is_class_b_disabled_value(raw),
@@ -140,7 +140,7 @@ impl WakeCoalesceConfig {
     }
 
     /// Returns a copy with `class_b_off` updated.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn with_passthrough(mut self, off: bool) -> Self {
         self.class_b_off = off;
         self
@@ -164,7 +164,7 @@ struct ProjectWakeBucket {
     overflow_runs_capped: bool,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Debug, Clone, Copy, Default)]
 struct CoalesceGuards {
     coalesce_user_wakes: bool,
@@ -177,7 +177,7 @@ struct CoalesceGuards {
 pub struct WakeCoalescer {
     config: WakeCoalesceConfig,
     buckets: BTreeMap<String, ProjectWakeBucket>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     guards: CoalesceGuards,
 }
 
@@ -187,7 +187,7 @@ impl WakeCoalescer {
         Self {
             config,
             buckets: BTreeMap::new(),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             guards: CoalesceGuards::default(),
         }
     }
@@ -203,13 +203,13 @@ impl WakeCoalescer {
     }
 
     /// Returns the number of projects currently holding buffered transition notices.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn buffered_project_count(&self) -> usize {
         self.buckets.len()
     }
 
     /// Returns the earliest flush deadline across all buffered project buckets.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn next_deadline(&self) -> Option<Instant> {
         self.buckets.values().map(|b| b.flush_at).min()
     }
@@ -334,33 +334,33 @@ impl WakeCoalescer {
     }
 
     fn guard_coalesce_user_wakes(&self) -> bool {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         {
             self.guards.coalesce_user_wakes
         }
-        #[cfg(not(test))]
+        #[cfg(not(any(test, feature = "test-support")))]
         {
             false
         }
     }
 
     fn guard_disable_transition_coalescing(&self) -> bool {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         {
             self.guards.disable_transition_coalescing
         }
-        #[cfg(not(test))]
+        #[cfg(not(any(test, feature = "test-support")))]
         {
             false
         }
     }
 
     fn guard_sliding_window_reset(&self) -> bool {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         {
             self.guards.sliding_window_reset
         }
-        #[cfg(not(test))]
+        #[cfg(not(any(test, feature = "test-support")))]
         {
             false
         }

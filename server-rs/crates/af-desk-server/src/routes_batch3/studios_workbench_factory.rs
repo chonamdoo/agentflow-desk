@@ -12,15 +12,17 @@ use http_body_util::Full;
 use hyper::Response;
 use serde_json::{Value, json};
 
-use crate::approved_recall::{RecallProjectScope, recall_scope_for_request};
+use crate::approved_recall::RecallProjectScope;
 use crate::artifact_security::{safe_inline_content_type, with_sandboxed_artifact_headers};
-use crate::routes_batch1::{db_error_response, parse_query_map, run_db};
+use crate::batch1_context::db_error_response;
+use crate::http_primitives::{parse_query_map, run_db};
 use crate::routes_batch3::Batch3Context;
 use crate::routes_batch3::qa_evidence_contract::{
     QaArtifactRef, QaEvidenceListQuery, SegmentId, is_legacy_evidence_alias, legacy_evidence_alias,
     parse_qa_evidence_list_query, parse_qa_evidence_submission, qa_evidence_list_response,
     qa_evidence_record_from_submission, read_stored_qa_evidence, wire_name,
 };
+use crate::routes_batch3::recall_scope_for_request;
 use crate::routes_wave0::json_response_opts;
 use crate::worktree_retirement::resolve_git_path;
 
@@ -48,7 +50,11 @@ pub async fn handle_with_headers(
         return handle_harness_qa_evidence(method, path, ctx).await;
     }
     if path.starts_with("/factory") || path.starts_with("/projects/") {
-        return crate::factory::handle_with_headers(method, path, headers, ctx).await;
+        let factory = crate::factory::FactoryRouteContext {
+            request: ctx.route_request(),
+            state: ctx.state.as_ref(),
+        };
+        return crate::factory::handle_with_headers(method, path, headers, &factory).await;
     }
     None
 }
@@ -1541,7 +1547,7 @@ async fn refuse_phone_outside_folder(
     project_id: &str,
     workdir: &Path,
 ) -> Option<Response<Full<Bytes>>> {
-    if ctx.actor != crate::routes_batch2::SCOPE_MOBILE_STANDARD {
+    if ctx.actor != crate::http_primitives::SCOPE_MOBILE_STANDARD {
         return None;
     }
     let scope = match ctx.as_batch1().recall_scope {
@@ -1602,7 +1608,7 @@ async fn handle_workbench(
     if changes_repository
         && let Some(refusal) = crate::features::af_cli::access::refuse_phone_outside_project(
             session.project_id.as_deref().unwrap_or_default(),
-            &ctx.as_batch2(),
+            &ctx.as_batch2().as_af(),
         )
         .await
     {
@@ -2177,7 +2183,7 @@ async fn workbench_git_push(
 
     let db = std::sync::Arc::clone(ctx.db);
     let sid_lease = session_id.to_string();
-    let from_phone = ctx.actor == crate::routes_batch2::SCOPE_MOBILE_STANDARD;
+    let from_phone = ctx.actor == crate::http_primitives::SCOPE_MOBILE_STANDARD;
     let outcome = run_with_workspace_write_lease(
         ctx,
         workdir,
@@ -2418,7 +2424,7 @@ async fn handle_harness_qa_evidence(
     let q = parse_query_map(ctx.raw_query);
 
     if path == "/harness-progress" && *method == Method::GET {
-        let scope = crate::mobile_project_guard::request_read_scope(ctx);
+        let scope = crate::routes_batch3::request_read_scope(ctx);
         let project_filter = q.get("projectId").filter(|s| !s.is_empty()).cloned();
         let provider_filter = q.get("provider").filter(|s| !s.is_empty()).cloned();
         let res = run_db(ctx.db, move |db| {
@@ -2464,7 +2470,7 @@ async fn handle_harness_qa_evidence(
             return Some(ctx.err(StatusCode::BAD_REQUEST, "invalid_request", "Invalid runId"));
         }
         let rid = run_id.to_string();
-        let scope = crate::mobile_project_guard::request_read_scope(ctx);
+        let scope = crate::routes_batch3::request_read_scope(ctx);
         let res = run_db(ctx.db, move |db| {
             let mut found = vec![db.get_harness_progress(&rid, scope.allowed_in(db)?.as_deref())?];
             crate::mobile_project_scope::retain_rows_in_scope(db, &scope, &mut found)?;
@@ -2911,10 +2917,10 @@ mod workbench_subpath_tests {
     use serde_json::Value;
 
     use crate::auth::IngressMode;
+    use crate::batch2_state::Batch2State;
     use crate::config::HostMode;
     use crate::event_hub::Batch4State;
     use crate::model_discovery::ModelDiscoveryCache;
-    use crate::routes_batch2::Batch2State;
     use crate::routes_batch3::{Batch3Context, Batch3State, try_handle_batch3};
     use crate::routes_wave0::HostRuntimeState;
 

@@ -7,7 +7,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use tokio::process::Command as TokioCommand;
 use tokio::sync::{Mutex as AsyncMutex, watch};
-use tokio::time::timeout;
+pub use tokio::time::timeout;
 
 #[cfg(target_os = "macos")]
 const DEFAULT_SETTLE_COOLDOWN_MS: u64 = 10_000;
@@ -659,7 +659,7 @@ pub(crate) fn resolve_test_power_state_file(
         .map(std::path::PathBuf::from)
 }
 
-pub(crate) fn test_power_state_file_from_env() -> Option<std::path::PathBuf> {
+pub fn test_power_state_file_from_env() -> Option<std::path::PathBuf> {
     let flag = std::env::var(crate::providers::drivers::AFDESK_TEST_ENV_VAR).ok();
     resolve_test_power_state_file(
         flag.as_deref(),
