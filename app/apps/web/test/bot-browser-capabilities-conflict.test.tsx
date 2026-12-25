@@ -54,8 +54,16 @@ const REFRESHED_DETAIL: BotDetailPayload = {
   ],
 };
 
-function Harness({ onRefresh }: { onRefresh: () => void }) {
-  const [bots, setBots] = useState<BotRosterItem[]>([INITIAL_BOT]);
+function Harness({
+  onRefresh,
+  initialBot = INITIAL_BOT,
+  applyRefreshedDetail = true,
+}: {
+  onRefresh: () => void;
+  initialBot?: BotRosterItem;
+  applyRefreshedDetail?: boolean;
+}) {
+  const [bots, setBots] = useState<BotRosterItem[]>([initialBot]);
   return (
     <BotWorkspace
       bots={bots}
@@ -64,7 +72,7 @@ function Harness({ onRefresh }: { onRefresh: () => void }) {
       studios={[]}
       afProjects={[]}
       boardSnapshot={null}
-      selectedBotId={INITIAL_BOT.botId}
+      selectedBotId={initialBot.botId}
       onSelectBot={() => {}}
       selectedRoomId={null}
       onSelectRoom={() => {}}
@@ -72,9 +80,10 @@ function Harness({ onRefresh }: { onRefresh: () => void }) {
       onDispatchTicket={() => {}}
       onRefreshWorkspace={() => {
         onRefresh();
+        if (!applyRefreshedDetail) return;
         setBots((prev) =>
           prev.map((bot) =>
-            bot.botId === INITIAL_BOT.botId
+            bot.botId === initialBot.botId
               ? mergeBotDetailIntoRosterItem(bot, REFRESHED_DETAIL)
               : bot,
           ),
@@ -172,6 +181,85 @@ describe("bot browser capability conflicts", () => {
       expectedCapabilities: [
         { capability: "browser.read", scopeJson: '{"enabled":true}' },
         { capability: "project.read", scopeJson: '{"projectIds":["p2"]}' },
+      ],
+    });
+  });
+
+  it("sends fixed switch scopes in capabilities and keeps allowedOrigins in expectedCapabilities", async () => {
+    const readScopeWithOrigins = '{"enabled":true,"allowedOrigins":["https://example.com"]}';
+    const interactScopeWithOrigins =
+      '{"allowInteract":true,"allowedOrigins":["https://example.com"]}';
+    const botWithOrigins: BotRosterItem = {
+      ...INITIAL_BOT,
+      capabilities: [
+        { capability: "browser.interact", scopeJson: interactScopeWithOrigins, granted: true },
+        { capability: "browser.read", scopeJson: readScopeWithOrigins, granted: true },
+        { capability: "project.read", scopeJson: '{"projectIds":["p1"]}', granted: true },
+      ],
+    };
+    const patchBodies: Array<Record<string, unknown>> = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      const pathname = new URL(url, window.location.href).pathname;
+      if (pathname === `/api/bots/${INITIAL_BOT.botId}` && init?.method === "PATCH") {
+        patchBodies.push(JSON.parse(String(init.body)) as Record<string, unknown>);
+        return new Response(JSON.stringify({ bot: REFRESHED_DETAIL.bot }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify({}), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+
+    const onRefresh = vi.fn();
+    renderWithClient(
+      <Harness onRefresh={onRefresh} initialBot={botWithOrigins} applyRefreshedDetail={false} />,
+      createMockClient(),
+      { withRouter: true },
+    );
+
+    fireEvent.click(await screen.findByTestId("toggle-inspector-btn"));
+    const interactToggle = (await screen.findByTestId(
+      "settings-browser-interact-toggle",
+    )) as HTMLButtonElement;
+    expect(interactToggle.getAttribute("aria-pressed")).toBe("true");
+
+    fireEvent.click(interactToggle);
+    await waitFor(() => {
+      expect(patchBodies).toHaveLength(1);
+    });
+    expect(patchBodies[0]).toEqual({
+      capabilities: [
+        { capability: "project.read", scopeJson: '{"projectIds":["p1"]}' },
+        { capability: "browser.read", scopeJson: '{"enabled":true}' },
+      ],
+      expectedCapabilities: [
+        { capability: "browser.interact", scopeJson: interactScopeWithOrigins },
+        { capability: "browser.read", scopeJson: readScopeWithOrigins },
+        { capability: "project.read", scopeJson: '{"projectIds":["p1"]}' },
+      ],
+    });
+
+    await waitFor(() => {
+      expect(interactToggle.getAttribute("aria-pressed")).toBe("false");
+      expect(interactToggle.disabled).toBe(false);
+    });
+    fireEvent.click(interactToggle);
+    await waitFor(() => {
+      expect(patchBodies).toHaveLength(2);
+    });
+    expect(patchBodies[1]).toEqual({
+      capabilities: [
+        { capability: "project.read", scopeJson: '{"projectIds":["p1"]}' },
+        { capability: "browser.read", scopeJson: '{"enabled":true}' },
+        { capability: "browser.interact", scopeJson: "{}" },
+      ],
+      expectedCapabilities: [
+        { capability: "project.read", scopeJson: '{"projectIds":["p1"]}' },
+        { capability: "browser.read", scopeJson: readScopeWithOrigins },
       ],
     });
   });

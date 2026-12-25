@@ -2057,7 +2057,11 @@ export function BotWorkspace({
       const nextCapsPayload = nextCapsRoster.map((c) => ({
         capability: c.capability,
         scopeJson:
-          c.scopeJson ?? (c.capability === BOT_BROWSER_READ_CAPABILITY ? '{"enabled":true}' : "{}"),
+          c.capability === BOT_BROWSER_READ_CAPABILITY
+            ? '{"enabled":true}'
+            : c.capability === BOT_BROWSER_INTERACT_CAPABILITY
+              ? "{}"
+              : (c.scopeJson ?? "{}"),
       }));
       const expectedCapabilities: Array<{ capability: string; scopeJson: string }> = [];
       let hasCompleteExpected = true;

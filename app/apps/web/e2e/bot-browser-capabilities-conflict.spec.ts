@@ -16,8 +16,10 @@ async function openBotInspector(page: Page, serverUrl: string, launchUrl: string
   const detail = (await detailRes.json()) as { capabilities: CapabilityEntry[] };
   await page.getByTestId("toggle-inspector-btn").click();
   const readToggle = page.getByTestId("settings-browser-read-toggle");
+  const interactToggle = page.getByTestId("settings-browser-interact-toggle");
   await expect(readToggle).toBeVisible();
-  return { detail, readToggle };
+  await expect(interactToggle).toBeVisible();
+  return { detail, readToggle, interactToggle };
 }
 
 test("two screens changing browser capabilities detect conflicts and reload without retrying", async ({
@@ -47,24 +49,37 @@ test("two screens changing browser capabilities detect conflicts and reload with
     const encodedId = encodeURIComponent(botId);
     const botPath = `/api/bots/${encodedId}`;
 
-    const grantRes = await page.request.put(`${server.url}${botPath}/capabilities`, {
+    const projectGrantRes = await page.request.put(`${server.url}${botPath}/capabilities`, {
       headers,
       data: { capability: "project.read", scope: { projectIds: ["p1"] } },
     });
-    expect(grantRes.status()).toBe(200);
+    expect(projectGrantRes.status()).toBe(200);
+
+    const readScope = { enabled: true, allowedOrigins: ["https://example.com"] };
+    const readGrantRes = await page.request.put(`${server.url}${botPath}/capabilities`, {
+      headers,
+      data: { capability: "browser.read", scope: readScope },
+    });
+    expect(readGrantRes.status()).toBe(200);
 
     const pageB = await contextB.newPage();
     const screenA = await openBotInspector(page, server.url, server.launchUrl, botId);
     const screenB = await openBotInspector(pageB, server.url, server.launchUrl, botId);
 
+    const readScopeJson = screenA.detail.capabilities.find(
+      (c) => c.capability === "browser.read",
+    )?.scopeJson;
+    expect(readScopeJson).toBeDefined();
+    expect(JSON.parse(readScopeJson ?? "{}")).toEqual(readScope);
     expect(screenA.detail.capabilities).toEqual([
+      { capability: "browser.read", scopeJson: readScopeJson },
       { capability: "project.read", scopeJson: '{"projectIds":["p1"]}' },
     ]);
-    expect(screenB.detail.capabilities).toEqual([
-      { capability: "project.read", scopeJson: '{"projectIds":["p1"]}' },
-    ]);
-    await expect(screenA.readToggle).toHaveAttribute("aria-pressed", "false");
-    await expect(screenB.readToggle).toHaveAttribute("aria-pressed", "false");
+    expect(screenB.detail.capabilities).toEqual(screenA.detail.capabilities);
+    await expect(screenA.readToggle).toHaveAttribute("aria-pressed", "true");
+    await expect(screenB.readToggle).toHaveAttribute("aria-pressed", "true");
+    await expect(screenA.interactToggle).toHaveAttribute("aria-pressed", "false");
+    await expect(screenB.interactToggle).toHaveAttribute("aria-pressed", "false");
 
     let holdRefresh = true;
     let releaseRefresh!: () => void;
@@ -88,10 +103,10 @@ test("two screens changing browser capabilities detect conflicts and reload with
     const saveAPromise = page.waitForResponse(
       (res) => res.request().method() === "PATCH" && new URL(res.url()).pathname === botPath,
     );
-    await screenA.readToggle.click();
+    await screenA.interactToggle.click();
     const saveARes = await saveAPromise;
     expect(saveARes.status()).toBe(200);
-    await expect(screenA.readToggle).toHaveAttribute("aria-pressed", "true");
+    await expect(screenA.interactToggle).toHaveAttribute("aria-pressed", "true");
 
     const saveBPromise = pageB.waitForResponse(
       (res) => res.request().method() === "PATCH" && new URL(res.url()).pathname === botPath,
@@ -99,7 +114,7 @@ test("two screens changing browser capabilities detect conflicts and reload with
     const reloadBPromise = pageB.waitForResponse(
       (res) => res.request().method() === "GET" && new URL(res.url()).pathname === botPath,
     );
-    await screenB.readToggle.click();
+    await screenB.interactToggle.click();
     const saveBRes = await saveBPromise;
     expect(saveBRes.status()).toBe(409);
     const saveBBody = (await saveBRes.json()) as { error?: { code?: string } };
@@ -113,36 +128,45 @@ test("two screens changing browser capabilities detect conflicts and reload with
     await expect(pageB.getByTestId("bot-inspector").getByRole("alert")).toContainText(
       "다른 화면에서 이 봇의 권한이 바뀌어 저장하지 않았어요.",
     );
-    await expect(screenB.readToggle).toHaveAttribute("aria-pressed", "true");
+    await expect(screenB.interactToggle).toHaveAttribute("aria-pressed", "true");
     expect(patchesFromB).toHaveLength(1);
     expect(patchesFromB[0]).toEqual({
       capabilities: [
         { capability: "project.read", scopeJson: '{"projectIds":["p1"]}' },
         { capability: "browser.read", scopeJson: '{"enabled":true}' },
+        { capability: "browser.interact", scopeJson: "{}" },
       ],
-      expectedCapabilities: [{ capability: "project.read", scopeJson: '{"projectIds":["p1"]}' }],
+      expectedCapabilities: [
+        { capability: "browser.read", scopeJson: readScopeJson },
+        { capability: "project.read", scopeJson: '{"projectIds":["p1"]}' },
+      ],
     });
 
     const savedRes = await page.request.get(`${server.url}${botPath}`, { headers });
     expect(savedRes.status()).toBe(200);
     const saved = (await savedRes.json()) as { capabilities: CapabilityEntry[] };
     expect(saved.capabilities).toEqual([
-      { capability: "browser.read", scopeJson: '{"enabled":true}' },
+      { capability: "browser.interact", scopeJson: "{}" },
+      { capability: "browser.read", scopeJson: readScopeJson },
       { capability: "project.read", scopeJson: '{"projectIds":["p1"]}' },
     ]);
 
     const retryBPromise = pageB.waitForResponse(
       (res) => res.request().method() === "PATCH" && new URL(res.url()).pathname === botPath,
     );
-    await screenB.readToggle.click();
+    await screenB.interactToggle.click();
     const retryBRes = await retryBPromise;
     expect(retryBRes.status()).toBe(200);
-    await expect(screenB.readToggle).toHaveAttribute("aria-pressed", "false");
+    await expect(screenB.interactToggle).toHaveAttribute("aria-pressed", "false");
     expect(patchesFromB).toHaveLength(2);
     expect(patchesFromB[1]).toEqual({
-      capabilities: [{ capability: "project.read", scopeJson: '{"projectIds":["p1"]}' }],
-      expectedCapabilities: [
+      capabilities: [
+        { capability: "project.read", scopeJson: '{"projectIds":["p1"]}' },
         { capability: "browser.read", scopeJson: '{"enabled":true}' },
+      ],
+      expectedCapabilities: [
+        { capability: "browser.interact", scopeJson: "{}" },
+        { capability: "browser.read", scopeJson: readScopeJson },
         { capability: "project.read", scopeJson: '{"projectIds":["p1"]}' },
       ],
     });
@@ -151,6 +175,7 @@ test("two screens changing browser capabilities detect conflicts and reload with
       await page.request.get(`${server.url}${botPath}`, { headers })
     ).json()) as { capabilities: CapabilityEntry[] };
     expect(afterRetry.capabilities).toEqual([
+      { capability: "browser.read", scopeJson: readScopeJson },
       { capability: "project.read", scopeJson: '{"projectIds":["p1"]}' },
     ]);
   } finally {
