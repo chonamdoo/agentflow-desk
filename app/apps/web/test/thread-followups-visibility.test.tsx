@@ -1,4 +1,4 @@
-import type { Item, SessionSnapshot, Snapshot } from "@codeden/contracts";
+import type { Item, Session, SessionSnapshot, Snapshot } from "@codeden/contracts";
 import { act, fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ThreadView } from "@/components/thread/thread-view";
@@ -6,6 +6,7 @@ import { createMockClient } from "@/lib/api/mock";
 import { makeSession } from "@/lib/api/mock/fixtures/helpers";
 import { snapshotKey, useProjectArchived, useSnapshotData } from "@/lib/queries";
 import { useComposerStore } from "@/stores/composer";
+import { useConnectionStore } from "@/stores/connection";
 import { useTranscriptsStore } from "@/stores/transcripts";
 import { renderWithClient } from "./utils";
 
@@ -43,12 +44,15 @@ afterEach(() => {
     pendingFocus: null,
     storageWarning: null,
   });
+  useConnectionStore.setState({ viewOnly: false, disconnected: false });
 });
 
 async function setupThread(opts: {
   id: string;
   running?: boolean;
   archived?: boolean;
+  sessionArchived?: boolean;
+  provider?: string;
   withSuggestions?: boolean;
 }) {
   const baseClient = createMockClient();
@@ -59,12 +63,17 @@ async function setupThread(opts: {
     projectId: opts.archived ? "p-archived-missing" : (baseSnap.projects[0]?.id ?? "p-storefront"),
     role: "agent",
     status: opts.running ? "running" : "idle",
-    provider: "claude",
+    provider: opts.provider ?? "claude",
     purpose: "Past completed followup test",
     workKey: `issue:${opts.id}`,
     rootThreadId: threadId,
+    ...(opts.sessionArchived ? { archivedAt: TS } : {}),
   });
   const sendMessage = vi.fn(async () => undefined);
+  const unarchiveSession = vi.fn<() => Promise<Session>>(async () => ({
+    ...session,
+    archivedAt: null,
+  }));
   const record = (position: number, item: Item): SessionSnapshot["items"][number] => ({
     sessionId: session.id,
     threadId,
@@ -117,6 +126,7 @@ async function setupThread(opts: {
   const client = {
     ...baseClient,
     sendMessage,
+    unarchiveSession,
     getSnapshot: async (): Promise<Snapshot> => ({
       ...baseSnap,
       sessions: [session, ...baseSnap.sessions],
@@ -153,6 +163,7 @@ async function setupThread(opts: {
     ),
     session,
     sendMessage,
+    unarchiveSession,
   };
 }
 
@@ -203,5 +214,48 @@ describe("ThreadView follow-up visibility", () => {
       clientMessageId: expect.any(String),
     });
     expect(composer.value).toBe("");
+  });
+
+  it("hides follow-ups and replaces the composer with a guarded restore notice for archived agent sessions", async () => {
+    useComposerStore.getState().setText("s-archived-agent", "keep this draft");
+    const gate = Promise.withResolvers<void>();
+    const { unarchiveSession } = await setupThread({
+      id: "s-archived-agent",
+      sessionArchived: true,
+      provider: "never-seen",
+    });
+    unarchiveSession.mockImplementationOnce(async () => {
+      await gate.promise;
+      return makeSession({ id: "s-archived-agent", archivedAt: null });
+    });
+
+    const notice = await screen.findByRole("status");
+    expect(notice.textContent).toMatch(/archived and read-only|보관된 대화라 읽기 전용/);
+    expect(screen.queryByRole("button", { name: LABEL })).toBeNull();
+    expect(screen.queryByLabelText("Message")).toBeNull();
+    expect(useComposerStore.getState().drafts["s-archived-agent"]?.text).toBe("keep this draft");
+
+    const restoreBtn = screen.getByRole("button", {
+      name: /^(Unarchive|보관 해제)$/,
+    }) as HTMLButtonElement;
+
+    act(() => useConnectionStore.setState({ viewOnly: true }));
+    expect(restoreBtn.disabled).toBe(true);
+    expect(notice.textContent).toMatch(/view only|보기 전용/);
+    fireEvent.click(restoreBtn);
+    expect(unarchiveSession).toHaveBeenCalledTimes(0);
+
+    act(() => useConnectionStore.setState({ viewOnly: false, disconnected: true }));
+    expect(restoreBtn.disabled).toBe(true);
+    expect(notice.textContent).toMatch(/offline|오프라인/);
+    fireEvent.click(restoreBtn);
+    expect(unarchiveSession).toHaveBeenCalledTimes(0);
+
+    act(() => useConnectionStore.setState({ disconnected: false }));
+    expect(restoreBtn.disabled).toBe(false);
+    fireEvent.click(restoreBtn);
+    fireEvent.click(restoreBtn);
+    await waitFor(() => expect(unarchiveSession).toHaveBeenCalledTimes(1));
+    await act(async () => gate.resolve());
   });
 });

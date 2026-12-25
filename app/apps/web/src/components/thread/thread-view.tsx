@@ -236,8 +236,8 @@ export function ThreadView({
   );
   // Sent from the New session draft: shown until the transcript has the turn.
   const firstMessage = useNewSessionStore((s) => s.firstMessages[sessionId]);
-  // An archived project's sessions are read-only: no follow-ups to send.
   const archived = useProjectArchived(session?.projectId);
+  const sessionArchived = Boolean(session?.archivedAt);
 
   const showLatest = () => {
     const { childThread, rightTab } = useLayoutStore.getState();
@@ -355,7 +355,7 @@ export function ThreadView({
           <ArchivedRoleNotice session={session} />
         ) : (
           <>
-            {followups && !running && !archived && (
+            {followups && !running && !archived && !sessionArchived && (
               <FollowupChips
                 sessionId={sessionId}
                 accountId={session.accountId}
