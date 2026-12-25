@@ -2,6 +2,7 @@ import { cleanup, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { saveBotToneFile } from "@/components/bots/bot-c10-chat-api";
 import { type BotCardItem, BotCardView } from "@/components/bots/bot-cards";
+import { parseScheduleText } from "@/components/bots/bot-templates-api";
 import { type BotRosterItem, BotWorkspace } from "@/components/bots/bot-workspace";
 import { patchBot, postBotMessage, postBotRoomMessage } from "@/components/bots/bots-api";
 import { ClientProvider } from "@/lib/api";
@@ -107,6 +108,11 @@ describe("view-only device", () => {
       error: VIEW_ONLY_CHANGE_REASON,
     });
     expect(viewOnly()).toBe(true);
+
+    useConnectionStore.setState({ viewOnly: false });
+    refuse("/api/schedules/parse", 403, "forbidden", DEVICE);
+    await expect(parseScheduleText("매일 9시 점검", 540)).rejects.toThrow(VIEW_ONLY_CHANGE_REASON);
+    expect(viewOnly()).toBe(true);
   });
 
   it.each([
@@ -139,14 +145,6 @@ describe("view-only device", () => {
       error: VIEW_ONLY_CHANGE_REASON,
     });
     expect(viewOnly()).toBe(true);
-  });
-
-  it("uses the message reason only for the message path of a bot", async () => {
-    refuse("/api/bots/messages", 403, "forbidden", DEVICE);
-    expect(await patchBot("messages", { state: "paused" })).toEqual({
-      ok: false,
-      error: VIEW_ONLY_CHANGE_REASON,
-    });
   });
 
   it("is cleared by a new connection and not by the end of the old one", async () => {

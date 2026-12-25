@@ -168,6 +168,19 @@ describe("D2 Web Shell, Ambient Bar, Palette, Inbox, Search & New Session", () =
     expect(await screen.findByText("PM daily summary")).toBeTruthy();
     expect(screen.getByText("Agent report · unverified")).toBeTruthy();
     expect(screen.getByText("notice")).toBeTruthy();
+    cleanup();
+
+    const budgetAlert: InboxItem = {
+      ...msg,
+      id: "budget:b-day:2026-12-23:exceeded@10",
+      title: "12월 23일 예산을 다 썼어요 · 전체 프로젝트 · $30.00 / $10.00",
+      body: "예산을 알려 드리기만 해요. 실행은 멈추지 않아요.",
+    };
+    renderWithClient(<InboxEntry item={budgetAlert} />, createMockClient(), { withRouter: true });
+    expect(await screen.findByText(budgetAlert.title)).toBeTruthy();
+    expect(screen.getByText("예산을 알려 드리기만 해요. 실행은 멈추지 않아요.")).toBeTruthy();
+    expect(screen.queryByText("Agent report · unverified")).toBeNull();
+    expect(screen.getByRole("button", { name: "Dismiss" })).toBeTruthy();
   });
 
   it("renders SearchPage empty state, dispatches short 2-char queries without length blocking, and renders elevated results list", async () => {
@@ -274,10 +287,11 @@ describe("D2 Web Shell, Ambient Bar, Palette, Inbox, Search & New Session", () =
     expect(await screen.findByTestId("statusbar-stop-empty")).toBeTruthy();
   });
 
-  it("renders flat ADR-0005 4-noun Sidebar (Home, Confirm, Projects, Bots) with Search & Settings footer and relocates global stop", async () => {
+  it("renders flat ADR-0005 Sidebar (Confirm, Projects, Bots) without a Home entry with Search & Settings footer and relocates global stop", async () => {
     renderWithClient(<Sidebar width={260} />, createMockClient(), { withRouter: true });
 
-    expect(await screen.findByTestId("sidebar-home")).toBeTruthy();
+    expect(await screen.findByTestId("sidebar-inbox")).toBeTruthy();
+    expect(screen.queryByRole("link", { name: /^(Home|홈)$/ })).toBeNull();
     const mark = screen.getByTestId("app-sidebar").querySelector('[data-slot="brand-logo"]');
     expect(mark?.getAttribute("width")).toBe(String(shellMetrics.sidebar.logo));
     expect(mark?.getAttribute("height")).toBe(String(shellMetrics.sidebar.logo));

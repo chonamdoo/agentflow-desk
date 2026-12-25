@@ -14,7 +14,7 @@ async function assertTabs(tabs, frame, width, height, key) {
   await tabs.first().waitFor();
   await frame.locator("body").evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))));
   const names = await tabs.locator(":scope > button:visible").allInnerTexts();
-  assert.deepEqual(names.map(t=>t.trim()),["홈","확인","프로젝트"],key);
+  assert.deepEqual(names.map(t=>t.trim()),["대화","확인","프로젝트"],key);
   const bounds = await tabs.boundingBox();
   assert(bounds.x>=0 && bounds.y+bounds.height<=height && bounds.x+bounds.width<=width,key);
   const reachable = await tabs.locator(":scope > button:visible").evaluateAll(buttons=>buttons.every(button=>{
@@ -37,7 +37,10 @@ async function checkInputToolsRegression(page, device, theme) {
   const dStartKey = ["d-start",device,theme,"360-tools"].join("-");
   const dStartFrame = await preview(page,device,theme,"d-start");
   const dStartTools = await openInputTools(dStartFrame);
-  await dStartTools.getByRole("button",{name:"프로젝트에서 시작",exact:true}).click();
+  assert.equal(await dStartTools.getByRole("button",{name:/프로젝트에서 시작|받는 곳|예시/}).count(),0,dStartKey+" no destination in tools");
+  await page.keyboard.press("Escape");
+  await dStartTools.waitFor({state:"hidden"});
+  await dStartFrame.getByRole("button",{name:/^프로젝트 바꾸기/}).click();
   const picker = dStartFrame.getByRole("dialog",{name:"프로젝트 찾기",exact:true});
   await picker.waitFor({state:"visible"});
   await picker.getByRole("searchbox",{name:"프로젝트 검색",exact:true}).waitFor({state:"visible"});
@@ -53,10 +56,8 @@ async function checkInputToolsRegression(page, device, theme) {
   const newWork = baseHomeTools.getByRole("button",{name:"새 작업",exact:true});
   await newWork.waitFor({state:"visible"});
   assert(await newWork.isEnabled(),baseHomeKey+" 새 작업 enabled");
-  await baseHomeTools.getByRole("button",{name:"봇 고르기 · 만들기",exact:true}).click();
-  const botModal = baseHomeFrame.getByRole("dialog",{name:"봇 고르기",exact:true});
-  await botModal.waitFor({state:"visible"});
-  await botModal.getByRole("heading",{name:"봇 고르기",exact:true}).waitFor({state:"visible"});
+  await baseHomeTools.getByRole("button",{name:"내 봇과 그룹",exact:true}).click();
+  await page.locator('#links [data-go="flow-bots"].on').waitFor({state:"attached"});
   console.log(baseHomeKey,"pass");
 
   const groupKey = ["flow-group",device,theme,"360-file"].join("-");
@@ -118,9 +119,9 @@ async function check(device, theme) {
           assert(equal,key+" equal tabs");
         }
         if (id === "supp-composer") {
-          const stop = frame.locator('[data-action="composer-stop"]:visible').first();
-          const pos = await stop.boundingBox();
-          assert(pos.y>=0 && pos.y+pos.height<=bounds.y,key+" stop");
+          const primary = frame.locator('[data-action="composer-send"]:visible').first();
+          const pos = await primary.boundingBox();
+          assert(pos.y>=0 && pos.y+pos.height<=bounds.y,key+" send");
           assert.equal(await frame.locator(".att-chip:visible").count(),2,key);
         }
         if (["flow-test","flow-home","d-start","supp-composer"].includes(id)) {
@@ -162,10 +163,17 @@ async function check(device, theme) {
       if (id === "supp-composer") {
         const stopKey = [id,device,theme,"stop"].join("-");
         const composer = frame.locator(".af-entry:visible").first();
-        const stop = composer.locator('[data-action="composer-stop"]:visible').first();
-        await stop.click();
-        await frame.getByText("응답 중지됨").first().waitFor();
+        const draft = composer.locator("textarea:visible").first();
         await assertComposerState(frame,composer,suppState,stopKey);
+        const stop = composer.locator('[data-af-stop]:visible').first();
+        assert.equal(await stop.count(),0,stopKey+" draft shows send");
+        await draft.fill("");
+        for (const name of suppState.attachments) await frame.getByRole("button",{name:name+" 첨부 삭제",exact:true}).click();
+        await stop.waitFor();
+        await stop.click();
+        await frame.getByText("답변 멈춤").first().waitFor();
+        await stop.waitFor({state:"hidden"});
+        assert.equal(await composer.getByRole("button",{name:"보내기",exact:true}).count(),1,stopKey+" send restored");
         console.log(stopKey,"pass");
       }
       if(device === "Web"){

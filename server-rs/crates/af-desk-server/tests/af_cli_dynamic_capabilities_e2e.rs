@@ -740,8 +740,6 @@ async fn af_cli_effort_max() {
     for argv in [
         json!(["--effort", "reviewer=max"]),
         json!(["--effort=reviewer=max"]),
-        json!(["--effort=max"]),
-        json!(["--effort=worker=max"]),
     ] {
         let (st, bad_arg_role) = http_req(
             port,
@@ -785,6 +783,28 @@ async fn af_cli_effort_max() {
         prefixed_line.contains("--effort worker=max"),
         "{prefixed_line}"
     );
+
+    h.clear_log();
+    let (st, eq_ok) = http_req(
+        port,
+        Method::POST,
+        "/api/af/start",
+        Some(json!({
+            "project": h.repo_dir.display().to_string(),
+            "provider": "claude",
+            "model": "claude-opus-5-5",
+            "argv": ["--effort=max"],
+            "task": "eq effort role"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{eq_ok}");
+    let eq_line = h
+        .read_log()
+        .into_iter()
+        .find(|l| l.starts_with("start "))
+        .expect("eq start call");
+    assert!(eq_line.contains("--effort=worker=max"), "{eq_line}");
 
     let both_json = r#"{"schema":1,"version":"2.5.0","capabilities":{"stage_models":{"supported":true,"syntax":"stage_model_flag"},"effort_max":{"supported":true,"syntax":"role_prefixed"}}}"#;
     h.replace_af(&script_with_caps("2.5.0", both_json));
@@ -855,6 +875,30 @@ async fn af_cli_effort_max() {
         prefixed_plain_line.contains("--effort max")
             && !prefixed_plain_line.contains("--effort worker=max"),
         "{prefixed_plain_line}"
+    );
+    h_plain.clear_log();
+    let (st, eq_plain) = http_req(
+        h_plain.server.port(),
+        Method::POST,
+        "/api/af/start",
+        Some(json!({
+            "project": h_plain.repo_dir.display().to_string(),
+            "provider": "claude",
+            "model": "claude-opus-5-5",
+            "argv": ["--effort=worker=max"],
+            "task": "eq plain effort"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{eq_plain}");
+    let eq_plain_line = h_plain
+        .read_log()
+        .into_iter()
+        .find(|l| l.starts_with("start "))
+        .expect("eq plain start call");
+    assert!(
+        eq_plain_line.contains("--effort=max") && !eq_plain_line.contains("--effort=worker=max"),
+        "{eq_plain_line}"
     );
     h_plain.shutdown().await;
 

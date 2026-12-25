@@ -26,7 +26,7 @@ pub use limits::{
     DEFAULT_INTAKE_BATCH_LIMIT, DEFAULT_MAIN_CI_WATCH_SECONDS, DEFAULT_MAX_CONCURRENT_BUILDS,
     DEFAULT_MAX_OPEN_PRS, DEFAULT_MAX_REVIEWABLE_FILES, DEFAULT_MAX_REVIEWABLE_LINES,
     DEFAULT_PROTECTED_PATHS, FACTORY_INTAKE_LABEL, FactoryLimits, LimitValidationError,
-    PUBLISH_MAX_ATTEMPTS, validate_limits_for_mode,
+    PUBLISH_MAX_ATTEMPTS, PostMergeWatch, validate_limits_for_mode,
 };
 pub use metrics::{
     EventRecord, FactoryMetrics, ItemCostRecord, MIN_SHA_PREFIX_LEN, MergedCommit, MetricsExtras,
@@ -35,15 +35,16 @@ pub use metrics::{
 };
 pub use plan::{
     AbortCause, Effect, InboxKind, InboxPriority, LoopPhase, LoopState, Observations, PauseReason,
-    PrObs, StopReason, plan,
+    PrObs, StopReason, desired_inbox, plan,
 };
 pub use regression::{
     ChangedFile, Deployment, DeploymentStatus, HEALTH_FAILURE_STREAK, HEALTH_MAX_GAP_SECONDS,
-    HealthProgress, HumanReason, MergeCommitFacts, MergeEvidence, PostMergeRecord, PreviousPath,
-    PullRequestFacts, RevertCheck, RevertComparison, RevertFacts, RevertPrRecord, SignalReading,
-    SignalReadings, SignalSource, SignalVerdict, TreeFile, TreeListing, WatchOutcome, WatchResult,
-    WorkflowRun, check_revert_conditions, compare_revert, decide_watch, judge_ci,
-    judge_deployments,
+    HEALTH_MIN_INTERVAL_SECONDS, HealthProgress, HumanReason, MergeCommitFacts, MergeEvidence,
+    PostMergeRecord, PreviousPath, PullRequestFacts, REVERT_LOOKUP_LIMIT, RevertCheck,
+    RevertComparison, RevertCreation, RevertFacts, RevertPrRecord, SignalReading, SignalReadings,
+    SignalSource, SignalVerdict, TreeFile, TreeListing, WatchOutcome, WatchResult, WorkflowRun,
+    check_revert_conditions, commit_has_no_deployment, compare_revert, decide_watch, judge_ci,
+    judge_deployments, newest_deployment,
 };
 pub use state::{
     GateReport, HeldPreviousStage, HeldReason, IssueRef, ItemStage, ItemState, LocalDay, PrRef,

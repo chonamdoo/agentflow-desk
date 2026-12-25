@@ -521,14 +521,11 @@ async fn handle_http(stream: TcpStream, state: Arc<Mutex<MockServerState>>) {
             .filter(|id| id.starts_with("af:"))
             .cloned()
             .collect();
-        let mut resp = json!({
-            "dismissed": non_af.len(),
-            "ids": non_af,
-            "kept": 0
+        let resp = json!({
+            "ok": true,
+            "updated": non_af.len(),
+            "skippedAfIds": af_ids
         });
-        if !af_ids.is_empty() {
-            resp["skippedAfIds"] = json!(af_ids);
-        }
         let _ = write_http_response(&mut stream, 200, &resp).await;
         return;
     }
@@ -1825,8 +1822,8 @@ async fn inbox_ws_updates_and_rest_actions_preserve_server_errors() {
         )
         .await
         .unwrap();
-    assert_eq!(dismissed.dismissed, 1);
-    assert_eq!(dismissed.ids, vec!["inb-ws-1".to_string()]);
+    assert_eq!(dismissed.updated, 1);
+    assert!(dismissed.ids.is_empty());
     assert_eq!(
         dismissed.skipped_af_ids,
         Some(vec!["af:run-1:hold".to_string()])
