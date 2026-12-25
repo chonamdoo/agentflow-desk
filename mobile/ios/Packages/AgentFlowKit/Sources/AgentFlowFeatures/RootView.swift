@@ -313,7 +313,7 @@ public struct RootView: View {
                 estopActive: stores.halt.state.estop.active,
                 onOpenDrawer: { drawerPresented = true },
                 onTapPill: openChatStatus,
-                onChooseProject: canSwitch ? openProjectSwitcher : nil
+                onChooseProject: canSwitch ? { openProjectSwitcher() } : nil
             )
             if stores.appUpdates.state.showsHomeNotice,
                let version = stores.appUpdates.state.availableSnapshot?.latestVersion {
