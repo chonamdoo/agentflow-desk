@@ -93,7 +93,11 @@ fn trans5(s: &State5, c: &Cfg5) -> Vec<Step<State5>> {
         if by == 1 {
             t[8] = 0;
         }
-        let suffix = if by == 1 { " (요청 파일을 지움)" } else { "" };
+        let suffix = if by == 1 {
+            " (요청 파일을 지움)"
+        } else {
+            ""
+        };
         prog(format!("pause:run.paused 기록, lock 해제{suffix}"), t);
     }
     if ps != 0 {
@@ -168,7 +172,10 @@ fn trans5(s: &State5, c: &Cfg5) -> Vec<Step<State5>> {
         if c.req_gc {
             let mut t = *s;
             t[8] = 0;
-            prog("reconcile:주인(감독자)이 죽은 일시정지 요청을 지움".to_string(), t);
+            prog(
+                "reconcile:주인(감독자)이 죽은 일시정지 요청을 지움".to_string(),
+                t,
+            );
         }
     }
     if lock == 0 {
@@ -196,7 +203,10 @@ fn trans5(s: &State5, c: &Cfg5) -> Vec<Step<State5>> {
         if w != 0 {
             let mut t = *s;
             t[7] = 1;
-            env("조정 A:paused 를 읽고 범위 종료를 하려다 멈춤".to_string(), t);
+            env(
+                "조정 A:paused 를 읽고 범위 종료를 하려다 멈춤".to_string(),
+                t,
+            );
         } else if fz != 0 {
             let mut t = *s;
             t[7] = 2;
@@ -225,7 +235,10 @@ fn trans5(s: &State5, c: &Cfg5) -> Vec<Step<State5>> {
                 } else {
                     let mut t = *s;
                     t[7] = 0;
-                    env("조정 A:lock 아래에서 다시 읽으니 live → 그만둠".to_string(), t);
+                    env(
+                        "조정 A:lock 아래에서 다시 읽으니 live → 그만둠".to_string(),
+                        t,
+                    );
                 }
             }
         } else if run == L && w != 0 {
@@ -260,7 +273,10 @@ fn trans5(s: &State5, c: &Cfg5) -> Vec<Step<State5>> {
                 } else {
                     let mut t = *s;
                     t[7] = 0;
-                    env("조정 A:lock 아래에서 다시 읽으니 전제가 달라짐 → 그만둠".to_string(), t);
+                    env(
+                        "조정 A:lock 아래에서 다시 읽으니 전제가 달라짐 → 그만둠".to_string(),
+                        t,
+                    );
                 }
             }
         } else if c.recheck_desired {
@@ -357,9 +373,9 @@ fn trans6(s: &State6, c: &Cfg6) -> Vec<Step<State6>> {
     let truly_unfulfilled = runs3
         .iter()
         .any(|&(rv, iv)| (rv == L || rv == P) && iv == 0);
-    let live_unmarked = runs3.iter().any(|&(rv, iv)| {
-        (rv == L || (rv == P && c.obligation_covers_paused)) && iv == 0
-    });
+    let live_unmarked = runs3
+        .iter()
+        .any(|&(rv, iv)| (rv == L || (rv == P && c.obligation_covers_paused)) && iv == 0);
 
     if r1 == L && i1 == 0 && gh == 0 {
         let mut t = *s;
@@ -389,10 +405,7 @@ fn trans6(s: &State6, c: &Cfg6) -> Vec<Step<State6>> {
             let mut t = *s;
             t[1] = 2;
             t[11] = 1;
-            prog(
-                "hold:(저장소 lock 을 거치지 않고) 조정 시작".to_string(),
-                t,
-            );
+            prog("hold:(저장소 lock 을 거치지 않고) 조정 시작".to_string(), t);
         } else if rl == 0 {
             let mut t = *s;
             t[1] = 2;
@@ -448,10 +461,7 @@ fn trans6(s: &State6, c: &Cfg6) -> Vec<Step<State6>> {
             let mut t = *s;
             t[8] = 1;
             t[9] = 1;
-            env(
-                "af start:최종 확인 통과(저장소 lock 을 쥠)".to_string(),
-                t,
-            );
+            env("af start:최종 확인 통과(저장소 lock 을 쥠)".to_string(), t);
         }
     }
     if st == 1 {
@@ -539,7 +549,10 @@ fn trans6(s: &State6, c: &Cfg6) -> Vec<Step<State6>> {
             if gh == 2 && owed && iv == 0 && c.cancel_obligation {
                 let mut t = *s;
                 t[i_ix] = 1;
-                prog(format!("reconcile:취소 보류의 이행 — {rn} 에 표지를 공개"), t);
+                prog(
+                    format!("reconcile:취소 보류의 이행 — {rn} 에 표지를 공개"),
+                    t,
+                );
             }
             if iv != 0 && (rv == L || rv == P) {
                 let mut t = *s;
@@ -582,7 +595,23 @@ fn trans6(s: &State6, c: &Cfg6) -> Vec<Step<State6>> {
 }
 
 fn sinks6(s: &State6) -> Vec<&'static str> {
-    let [gh, ghp, r1, i1, w1, r2, i2, w2, st, _rl, pm, _dr, _sh, r3, i3] = *s;
+    let [
+        gh,
+        ghp,
+        r1,
+        i1,
+        w1,
+        r2,
+        i2,
+        w2,
+        st,
+        _rl,
+        pm,
+        _dr,
+        _sh,
+        r3,
+        i3,
+    ] = *s;
     let mut bad = Vec::new();
     let has_c = ghp != 0 || st != 0 || (gh != 0 && (w1 != 0 || w2 != 0 || pm != 0));
     let has_h4 = gh == 2 && (r1 == L || r1 == P || r2 == L || r3 == L) && st == 0;
@@ -651,11 +680,17 @@ fn trans7(s: &State7, c: &Cfg7) -> Vec<Step<State7>> {
     if tl == 0 {
         let mut x = *s;
         x[4] = 1;
-        env("af run-tasks:task 실행 요청을 냄(낡은 것일 수 있다)".to_string(), x);
+        env(
+            "af run-tasks:task 실행 요청을 냄(낡은 것일 수 있다)".to_string(),
+            x,
+        );
     }
     if t == 0 && tw == 0 && ts == 0 && tl == 0 && tc == 0 {
         if c.runtasks_outside {
-            env("워커 잎 안의 af run-tasks → 거부(forbidden_in_leaf)".to_string(), *s);
+            env(
+                "워커 잎 안의 af run-tasks → 거부(forbidden_in_leaf)".to_string(),
+                *s,
+            );
         } else {
             let mut x = *s;
             x[1] = 1;
@@ -732,7 +767,10 @@ fn trans7(s: &State7, c: &Cfg7) -> Vec<Step<State7>> {
             let mut x2 = *s;
             x2[3] = 0;
             x2[2] = 0;
-            prog("task 감독자:자식이 끝남 → 자기 잎을 끝내고 끝남".to_string(), x2);
+            prog(
+                "task 감독자:자식이 끝남 → 자기 잎을 끝내고 끝남".to_string(),
+                x2,
+            );
         }
     }
     if t == 0 && tc == 0 {
@@ -751,8 +789,7 @@ fn trans7(s: &State7, c: &Cfg7) -> Vec<Step<State7>> {
             let mut x = *s;
             x[5] = 3;
             prog(
-                "cancel:task 잎에 cgroup.kill(워커는 그 잎에 없다. 아무도 죽지 않는다)"
-                    .to_string(),
+                "cancel:task 잎에 cgroup.kill(워커는 그 잎에 없다. 아무도 죽지 않는다)".to_string(),
                 x,
             );
         } else if c.task_leaf {
@@ -960,7 +997,8 @@ fn trans8(s: &State8, c: &Cfg8) -> Vec<Step<State8>> {
             );
         } else {
             o.borrow_mut().push(Step {
-                label: "outside:깨어나 control 잎에 가입하고 재검사 없이 provision 시작".to_string(),
+                label: "outside:깨어나 control 잎에 가입하고 재검사 없이 provision 시작"
+                    .to_string(),
                 kind: StepKind::Env,
                 target: Outcome::Viol("I3 표지가 있는데 가입한 af 가 재검사 없이 일을 시작함"),
             });
@@ -1059,13 +1097,19 @@ fn trans8(s: &State8, c: &Cfg8) -> Vec<Step<State8>> {
         if run == A && cv == 0 && vd == 1 && (oc == 0 || !c.control_in_scope) {
             let mut x = *s;
             x[3] = 0;
-            prog("reconcile:범위가 빈 것을 확인하고 verify 디렉터리를 지움".to_string(), x);
+            prog(
+                "reconcile:범위가 빈 것을 확인하고 verify 디렉터리를 지움".to_string(),
+                x,
+            );
         }
         if run == A && cv == 0 && vd == 0 && (oc == 0 || !c.control_in_scope) {
             let mut x = *s;
             x[6] = 1;
             x[7] = 0;
-            prog("reconcile:빈 잎과 범위를 지우고 정리를 마침(수렴)".to_string(), x);
+            prog(
+                "reconcile:빈 잎과 범위를 지우고 정리를 마침(수렴)".to_string(),
+                x,
+            );
         }
     }
     o.into_inner()
@@ -1132,7 +1176,10 @@ fn trans9(s: &State9, c: &Cfg9) -> Vec<Step<State9>> {
         let mut x = *s;
         x[0] = 1;
         x[4] = 2;
-        prog("abort:commit gate 아래에서 link() 로 표지 공개".to_string(), x);
+        prog(
+            "abort:commit gate 아래에서 link() 로 표지 공개".to_string(),
+            x,
+        );
     }
     if cmd == 2 {
         if c.fsync_before_ack {
@@ -1257,7 +1304,10 @@ fn trans10(s: &State10, c: &Cfg10) -> Vec<Step<State10>> {
         let mut x = *s;
         x[1] = 0;
         x[0] = 0;
-        env("crash:이전 감독자(PDEATHSIG 로 워커도 끝난다)".to_string(), x);
+        env(
+            "crash:이전 감독자(PDEATHSIG 로 워커도 끝난다)".to_string(),
+            x,
+        );
         if w1 == 0 {
             let mut x2 = *s;
             x2[1] = 2;
@@ -1280,9 +1330,7 @@ fn trans10(s: &State10, c: &Cfg10) -> Vec<Step<State10>> {
             o.borrow_mut().push(Step {
                 label: "이전 감독자:자기 잎(이름이 같다)을 cgroup.kill".to_string(),
                 kind: StepKind::Env,
-                target: Outcome::Viol(
-                    "I7 이전 감독자가 같은 이름의 잎에 붙은 새 워커를 끝냄",
-                ),
+                target: Outcome::Viol("I7 이전 감독자가 같은 이름의 잎에 붙은 새 워커를 끝냄"),
             });
         } else {
             let mut x2 = *s;
@@ -1299,13 +1347,19 @@ fn trans10(s: &State10, c: &Cfg10) -> Vec<Step<State10>> {
     if g == 0 && w2 == 0 && s2 == 0 {
         let mut x = *s;
         x[4] = 1;
-        env("host/사람:같은 attempt 에 워커를 다시 붙이려 함".to_string(), x);
+        env(
+            "host/사람:같은 attempt 에 워커를 다시 붙이려 함".to_string(),
+            x,
+        );
     }
     if g == 1 {
         if w1 == 1 {
             let mut x = *s;
             x[4] = 0;
-            prog("게이트:구성원이 있다 → 거부(already_running)".to_string(), x);
+            prog(
+                "게이트:구성원이 있다 → 거부(already_running)".to_string(),
+                x,
+            );
         } else if c.gate_sees_live_sup && s1 != 0 && rc == 1 {
             let mut x = *s;
             x[4] = 0;
@@ -1352,7 +1406,11 @@ fn trans10(s: &State10, c: &Cfg10) -> Vec<Step<State10>> {
 
 fn sinks10(s: &State10) -> Vec<&'static str> {
     let [_w1, s1, _w2, _s2, g, _rc] = *s;
-    if g != 0 || s1 == 2 { vec!["C"] } else { Vec::new() }
+    if g != 0 || s1 == 2 {
+        vec!["C"]
+    } else {
+        Vec::new()
+    }
 }
 
 type State11 = [i32; 3];
@@ -1412,7 +1470,10 @@ fn trans11(s: &State11, c: &Cfg11) -> Vec<Step<State11>> {
             env(format!("{name}:적용 동사"), [w, 2, 1]);
         }
         env("워커 잎:pin 입력 파일을 직접 씀".to_string(), [2, 3, 2]);
-        env("워커 잎:af continue 가 자기 run 디렉터리에 씀".to_string(), [2, 4, 2]);
+        env(
+            "워커 잎:af continue 가 자기 run 디렉터리에 씀".to_string(),
+            [2, 4, 2],
+        );
     }
     if st == 1 {
         let seen_in = (who == 2 || who == 3 || who == 4) || (who == 5 && c.error_fail_closed);
@@ -1449,7 +1510,10 @@ fn trans11(s: &State11, c: &Cfg11) -> Vec<Step<State11>> {
         } else if who == 1 {
             prog("af:사람의 동사가 pin 입력을 바꾸고 끝남".to_string(), idle);
         } else if who == 2 && c.pin_write_guard {
-            prog("쓰기 차단:워커 잎의 쓰기가 거부됨. 바뀐 것 없이 끝남".to_string(), idle);
+            prog(
+                "쓰기 차단:워커 잎의 쓰기가 거부됨. 바뀐 것 없이 끝남".to_string(),
+                idle,
+            );
         } else {
             o.borrow_mut().push(Step {
                 label: "pin 입력이 바뀜".to_string(),
@@ -1510,7 +1574,14 @@ where
         None::<fn(&S) -> &'static str>,
         None::<fn(&S) -> bool>,
     );
-    *ok &= report("설계(모든 장치 켬)", &base_res, names, true, Some(props), true);
+    *ok &= report(
+        "설계(모든 장치 켬)",
+        &base_res,
+        names,
+        true,
+        Some(props),
+        true,
+    );
     for (cfg, name) in overlaps {
         let res = explore(
             init.clone(),
@@ -1929,7 +2000,14 @@ fn main() -> ExitCode {
         },
     );
 
-    println!("결과: {}", if ok { "기대대로" } else { "기대와 다른 항목 있음" });
+    println!(
+        "결과: {}",
+        if ok {
+            "기대대로"
+        } else {
+            "기대와 다른 항목 있음"
+        }
+    );
     if ok {
         ExitCode::SUCCESS
     } else {
