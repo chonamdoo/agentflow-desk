@@ -1537,6 +1537,8 @@ async fn direct_api_mid_turn_refusals_stop_with_zero_follow_up_http() {
             "account_delete",
             "same_id_reregister",
             "switch_binding_installed",
+            "account_delete_answer_wins",
+            "answer_then_rebind",
             "estop_on",
             "estop_on_off",
             "host_removed",
@@ -1584,7 +1586,19 @@ async fn direct_api_mid_turn_refusals_stop_with_zero_follow_up_http() {
                 .to_string();
 
             entered.notified().await;
-            match case {
+            let rebind_case = case.strip_suffix("_answer_wins");
+            if rebind_case.is_some() {
+                srv.db()
+                    .with_conn(|conn| {
+                        Ok(conn.execute_batch(
+                            "CREATE TRIGGER hide_rebind_from_poller AFTER UPDATE OF policy_epoch ON bots \
+                             WHEN NEW.policy_epoch <> OLD.policy_epoch \
+                             BEGIN UPDATE bots SET policy_epoch = OLD.policy_epoch WHERE bot_id = OLD.bot_id; END;",
+                        )?)
+                    })
+                    .expect("hide rebind from poller");
+            }
+            match rebind_case.unwrap_or(case) {
                 "key_rotation" => {
                     let (st, r) = srv
                         .send(
@@ -1755,6 +1769,18 @@ async fn direct_api_mid_turn_refusals_stop_with_zero_follow_up_http() {
                         .await;
                     assert_eq!(st, StatusCode::OK, "{case}: {r}");
                 }
+                "answer_then_rebind" => {
+                    srv.db()
+                        .with_conn(|conn| {
+                            Ok(conn.execute_batch(
+                                "CREATE TRIGGER rebind_after_answer AFTER UPDATE OF status \
+                                 ON direct_api_call_reservations WHEN NEW.status = 'SETTLED' \
+                                 BEGIN UPDATE bots SET policy_epoch = policy_epoch + 1, \
+                                 binding_generation = binding_generation + 1 WHERE bot_id = NEW.bot_id; END;",
+                            )?)
+                        })
+                        .expect("rebind after answer");
+                }
                 "estop_on" => {
                     let (st, r) = srv
                         .send("POST", "/api/bots/estop", Some(&json!({ "active": true })))
@@ -1829,6 +1855,12 @@ async fn direct_api_mid_turn_refusals_stop_with_zero_follow_up_http() {
                 }
                 _ => unreachable!(),
             }
+            if matches!(
+                case,
+                "account_delete" | "same_id_reregister" | "switch_binding_installed"
+            ) {
+                wait_for_assistant_terminal(&srv.db(), &msg_id).await;
+            }
             proceed.notify_one();
 
             let (phase, _content, reason, _) =
@@ -1838,8 +1870,10 @@ async fn direct_api_mid_turn_refusals_stop_with_zero_follow_up_http() {
             let expected_codes: &[&str] = match case {
                 "key_rotation" => &["binding_changed"],
                 "account_delete" | "same_id_reregister" | "switch_binding_installed" => {
-                    &["binding_changed", "bot_not_active"]
+                    &["bot_not_active"]
                 }
+                "account_delete_answer_wins" => &["binding_changed"],
+                "answer_then_rebind" => &["bot_not_active"],
                 "estop_on" => &["estop_active", "direct_api_cancelled"],
                 "estop_on_off" => &["estop_active", "binding_changed", "direct_api_cancelled"],
                 "host_removed" => &["direct_api_host_not_allowed"],
