@@ -130,12 +130,12 @@ export function RightPanel({ sessionId, width }: { sessionId: string; width: num
 
   const validTab = tabs.some((item) => item.id === tab) ? tab : "diff";
   const active =
-    !hasWorkbench && showSideChat
-      ? "side-chat"
-      : tab === "thread" && showChild
-        ? "thread"
-        : tab === "side-chat" && showSideChat
-          ? "side-chat"
+    tab === "thread" && showChild
+      ? "thread"
+      : showSideChat && (!hasWorkbench || tab === "side-chat")
+        ? "side-chat"
+        : !hasWorkbench && showChild
+          ? "thread"
           : validTab;
 
   return (

@@ -22,9 +22,10 @@ import {
 import { useEffect, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { recordUiCardRendered } from "@/lib/af-diagnostics";
+import { isCapabilityAvailable, useCapabilities } from "@/lib/capabilities";
 import { useI18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
-import { formatAttachBlockedReason } from "./af-attach";
+import { attachBlockedNextKey, formatAttachBlockedReason } from "./af-attach";
 import { AfCardActions, type ExecuteAf } from "./af-card-actions";
 import { AfRequestBanner } from "./af-request-banner";
 import {
@@ -209,6 +210,7 @@ export function AfCardRow({
   const abort = resolvePinnedAbortTarget(projectId, card);
   const isAborting = effectiveState === "ABORTING";
   const { lang, t } = useI18n();
+  const gcRunAvailable = isCapabilityAvailable(useCapabilities(), "af.gc_run");
   const [localAbortingSince, setLocalAbortingSince] = useState<number | null>(null);
   const [abortingSlow, setAbortingSlow] = useState(false);
 
@@ -452,9 +454,7 @@ export function AfCardRow({
           <AlertTriangle className="size-3.5 shrink-0" />
           <div className="min-w-0">
             <p>{formatAttachBlockedReason(attachBlocked, lang)}</p>
-            {attachBlocked.code === "needs_interactive_session" && (
-              <p data-testid="af-card-attach-next">{t("af.attach.needsPersonNext")}</p>
-            )}
+            <p data-testid="af-card-attach-next">{t(attachBlockedNextKey(attachBlocked.code))}</p>
           </div>
         </div>
       )}
@@ -660,23 +660,26 @@ export function AfCardRow({
           </Button>
         )}
 
-        {card.run && matchingRun?.worktree && (
-          <Button
-            size="sm"
-            variant="ghost"
-            disabled={busy || mutationsLocked}
-            data-testid="af-action-gc"
-            onClick={() =>
-              void executeAf(
-                "gc",
-                { project: projectId, run: card.run },
-                "워크트리 정리를 요청했습니다.",
-              )
-            }
-          >
-            <Trash2 className="mr-1 size-3" />
-            워크트리 정리
-          </Button>
+        {card.run && matchingRun?.worktree && gcRunAvailable && (
+          <span className="inline-flex items-center gap-1.5">
+            <Button
+              size="sm"
+              variant="ghost"
+              disabled={busy || mutationsLocked}
+              data-testid="af-action-gc"
+              onClick={() =>
+                void executeAf(
+                  "gc",
+                  { project: projectId, run: card.run },
+                  "워크트리 정리를 요청했습니다.",
+                )
+              }
+            >
+              <Trash2 className="mr-1 size-3" />
+              워크트리 정리
+            </Button>
+            <span className="text-xs text-[var(--fg3)]">{t("project.gcCacheNote")}</span>
+          </span>
         )}
 
         {card.run && matchingRun?.actions && (

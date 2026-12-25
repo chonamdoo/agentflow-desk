@@ -22,6 +22,7 @@ use crate::routes_batch3::qa_evidence_contract::{
     qa_evidence_record_from_submission, read_stored_qa_evidence, wire_name,
 };
 use crate::routes_wave0::json_response_opts;
+use crate::worktree_retirement::resolve_git_path;
 
 pub async fn handle(
     method: &Method,
@@ -1039,6 +1040,28 @@ fn split_unified_diff_by_file(raw: &str) -> Vec<(String, String, &str)> {
     chunks
 }
 
+fn numstat_rename_readings(path: &str) -> impl Iterator<Item = (String, String)> {
+    let sides = path.split_once(" => ");
+    let braced = sides.and_then(|(left, right)| {
+        let (prefix, old) = left.rsplit_once('{')?;
+        let (new, suffix) = right.split_once('}')?;
+        let join = |name: &str| {
+            format!("{prefix}{name}{suffix}")
+                .replace("//", "/")
+                .trim_start_matches('/')
+                .to_string()
+        };
+        Some((join(old), join(new)))
+    });
+    let plain = sides.map(|(old, new)| {
+        (
+            old.trim_matches('"').to_string(),
+            new.trim_matches('"').to_string(),
+        )
+    });
+    [braced, plain].into_iter().flatten()
+}
+
 fn parse_numstat_files(raw: &str, diff_text: &str) -> Vec<Value> {
     let patches = split_unified_diff_by_file(diff_text);
     let mut files = Vec::new();
@@ -1048,25 +1071,29 @@ fn parse_numstat_files(raw: &str, diff_text: &str) -> Vec<Value> {
             continue;
         };
         let binary = add.trim() == "-" && del.trim() == "-";
-        let clean_path = path
-            .rsplit_once(" => ")
-            .map(|(_, rhs)| rhs.trim_end_matches('}'))
-            .unwrap_or(path);
-        let matched = patches
-            .iter()
-            .find(|(p, _, _)| p == path || p == clean_path);
+        let renamed = numstat_rename_readings(path).find(|(_, new)| {
+            patches
+                .iter()
+                .any(|(p, _, change)| p == new && *change == "rename")
+        });
+        let new_path = renamed.as_ref().map_or(path, |(_, new)| new.as_str());
+        let matched = patches.iter().find(|(p, _, _)| p == new_path);
         let (patch, change) = match matched {
             Some((_, sec, ch)) => (sec.clone(), *ch),
             None => (String::new(), "modify"),
         };
-        files.push(json!({
-            "path": path,
+        let mut file = json!({
+            "path": new_path,
             "change": change,
             "additions": add.parse::<u64>().unwrap_or(0),
             "deletions": del.parse::<u64>().unwrap_or(0),
             "binary": binary,
             "patch": patch
-        }));
+        });
+        if let Some((old, _)) = &renamed {
+            file["previousPath"] = json!(old);
+        }
+        files.push(file);
     }
     files
 }
@@ -1094,6 +1121,43 @@ fn synthesize_added_file_patch(path: &str, content: &str) -> (String, usize) {
         patch.push('\n');
     }
     (patch, lines.len())
+}
+
+fn with_file_header(path: &str, change: &str, patch: String) -> String {
+    let (mut offset, mut old_header, mut plain_header) = (0, None, None);
+    for line in patch
+        .split_inclusive('\n')
+        .take_while(|line| !line.starts_with("@@"))
+    {
+        if line.starts_with("diff --git ") {
+            return patch;
+        }
+        if line.starts_with("+++ ") {
+            plain_header = plain_header.or(old_header);
+        }
+        old_header = line.starts_with("--- ").then_some(offset);
+        offset += line.len();
+    }
+    let mut out = format!("diff --git a/{path} b/{path}\n");
+    if plain_header.is_none() {
+        let old = if change == "add" {
+            "/dev/null".to_string()
+        } else {
+            format!("a/{path}")
+        };
+        let new = if change == "delete" {
+            "/dev/null".to_string()
+        } else {
+            format!("b/{path}")
+        };
+        out.push_str(&format!("--- {old}\n+++ {new}\n"));
+    }
+    let body = &patch[plain_header.unwrap_or(0)..];
+    if body.is_empty() {
+        out.pop();
+    }
+    out.push_str(body);
+    out
 }
 
 fn applied_diff_file(record: &Value) -> Option<Value> {
@@ -1140,7 +1204,7 @@ fn applied_diff_file(record: &Value) -> Option<Value> {
         None => return None,
     };
     Some(json!({
-        "path": path, "change": change, "patch": patch,
+        "path": path, "change": change, "patch": with_file_header(path, change, patch),
         "additions": additions, "deletions": deletions, "binary": binary,
     }))
 }
@@ -1410,6 +1474,111 @@ async fn historical_diff(
     json_response_opts(StatusCode::OK, &result, ctx.csp_host, ctx.skip_csp)
 }
 
+struct ProjectFolder {
+    root: PathBuf,
+    allowed: bool,
+}
+
+fn closest_folder<'a>(folders: &'a [ProjectFolder], path: &Path) -> Option<&'a ProjectFolder> {
+    folders
+        .iter()
+        .filter(|folder| path.starts_with(&folder.root))
+        .max_by_key(|folder| (folder.root.components().count(), folder.allowed))
+}
+
+async fn belongs_to_allowed_project(
+    workdir: &Path,
+    projects: Vec<(PathBuf, bool)>,
+) -> std::io::Result<bool> {
+    let mut folders = Vec::new();
+    for (path, allowed) in projects {
+        if path.is_absolute()
+            && let Ok(root) = tokio::fs::canonicalize(&path).await
+            && root.is_dir()
+        {
+            folders.push(ProjectFolder { root, allowed });
+        }
+    }
+    let container = closest_folder(&folders, workdir);
+    let Some(repository) = resolve_git_path(workdir, "--git-common-dir").await? else {
+        return Ok(container.is_some_and(|folder| folder.allowed));
+    };
+    if let Some(folder) = container {
+        let work_tree = resolve_git_path(workdir, "--show-toplevel").await?;
+        if work_tree.is_some()
+            && work_tree == resolve_git_path(&folder.root, "--show-toplevel").await?
+        {
+            return Ok(folder.allowed);
+        }
+    }
+    let mut is_registered = false;
+    let mut parents = Vec::new();
+    for folder in &folders {
+        let Some(found) = resolve_git_path(&folder.root, "--git-common-dir").await? else {
+            continue;
+        };
+        if found == repository {
+            if folder.allowed {
+                return Ok(true);
+            }
+            is_registered = true;
+        } else if repository.starts_with(&found) {
+            parents.push(folder);
+        }
+    }
+    if is_registered {
+        return Ok(false);
+    }
+    let owner = container
+        .filter(|folder| parents.iter().any(|parent| parent.root == folder.root))
+        .or_else(|| parents.into_iter().max_by_key(|parent| parent.allowed))
+        .or_else(|| closest_folder(&folders, &repository));
+    Ok(owner.is_some_and(|folder| folder.allowed))
+}
+
+async fn refuse_phone_outside_folder(
+    ctx: &Batch3Context<'_>,
+    project_id: &str,
+    workdir: &Path,
+) -> Option<Response<Full<Bytes>>> {
+    if ctx.actor != crate::routes_batch2::SCOPE_MOBILE_STANDARD {
+        return None;
+    }
+    let scope = match ctx.as_batch1().recall_scope {
+        Ok(RecallProjectScope::Unrestricted) => return None,
+        Ok(scope) => scope,
+        Err(err) => return Some(err.into_response(ctx.csp_host, ctx.skip_csp)),
+    };
+    let id = project_id.to_string();
+    let projects = match run_db(ctx.db, move |db| {
+        let session_project = db.get_project(&id)?;
+        let active_projects = db.list_projects(false)?;
+        let is_allowed = scope.project_filter(db)?;
+        Ok(std::iter::once(session_project)
+            .chain(active_projects)
+            .map(|project| (PathBuf::from(&project.path), is_allowed(&project.id)))
+            .collect::<Vec<_>>())
+    })
+    .await
+    {
+        Ok(found) => found,
+        Err(err) => return Some(db_error_response(err, &ctx.as_batch1())),
+    };
+    match belongs_to_allowed_project(workdir, projects).await {
+        Ok(true) => None,
+        Ok(false) => Some(ctx.err(
+            StatusCode::FORBIDDEN,
+            "project_forbidden",
+            "This session works outside the projects this device may change.",
+        )),
+        Err(err) => Some(ctx.err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "git_repository_check_failed",
+            &err.to_string(),
+        )),
+    }
+}
+
 async fn handle_workbench(
     method: &Method,
     path: &str,
@@ -1425,15 +1594,28 @@ async fn handle_workbench(
         return Some(historical_diff(ctx, sid, body).await);
     }
     let session_id = sid.to_string();
-    let session = match run_db(ctx.db, move |db| {
-        db.ensure_session_worktree_available(&session_id)?;
-        db.get_session(&session_id)
-    })
-    .await
-    {
+    let session = match run_db(ctx.db, move |db| db.get_session(&session_id)).await {
         Ok(s) => s,
         Err(err) => return Some(db_error_response(err, &b1)),
     };
+    let changes_repository = *method == Method::POST && matches!(sub, "git/commit" | "git/push");
+    if changes_repository
+        && let Some(refusal) = crate::features::af_cli::access::refuse_phone_outside_project(
+            session.project_id.as_deref().unwrap_or_default(),
+            &ctx.as_batch2(),
+        )
+        .await
+    {
+        return Some(refusal);
+    }
+    let session_id = session.id.clone();
+    if let Err(err) = run_db(ctx.db, move |db| {
+        db.ensure_session_worktree_available(&session_id)
+    })
+    .await
+    {
+        return Some(db_error_response(err, &b1));
+    }
     let raw_workdir =
         match crate::session_runner::resolve_effective_session_cwd(ctx.db, ctx.data_dir, &session)
             .await
@@ -1457,6 +1639,16 @@ async fn handle_workbench(
             "Session working directory does not exist",
         ));
     };
+    if changes_repository
+        && let Some(refusal) = refuse_phone_outside_folder(
+            ctx,
+            session.project_id.as_deref().unwrap_or_default(),
+            &workdir,
+        )
+        .await
+    {
+        return Some(refusal);
+    }
     match run_git_readonly(&workdir, &["rev-parse", "--is-inside-work-tree"]).await {
         Ok(out) if out.status.success() => {}
         _ => {
@@ -1881,6 +2073,57 @@ async fn workbench_git_commit(
     }
 }
 
+type GitRefusal = (StatusCode, &'static str, String);
+
+fn git_push_failed(detail: String) -> GitRefusal {
+    (StatusCode::INTERNAL_SERVER_ERROR, "git_push_failed", detail)
+}
+
+async fn require_registered_remote(workdir: &Path, remote: &str) -> Result<(), GitRefusal> {
+    let listed = run_git_readonly(workdir, &["remote", "-v"])
+        .await
+        .map_err(git_push_failed)?;
+    if !listed.status.success() {
+        return Err(git_push_failed(
+            String::from_utf8_lossy(&listed.stderr).into_owned(),
+        ));
+    }
+    let registered = String::from_utf8_lossy(&listed.stdout)
+        .lines()
+        .filter_map(|line| line.strip_suffix(" (push)")?.split_once('\t'))
+        .any(|(name, address)| name == remote || address == remote);
+    if registered {
+        return Ok(());
+    }
+    Err((
+        StatusCode::BAD_REQUEST,
+        "unregistered_remote",
+        "Push only to a remote registered in this repository".to_string(),
+    ))
+}
+
+async fn current_branch(workdir: &Path) -> Result<String, GitRefusal> {
+    let head = run_git_readonly(workdir, &["symbolic-ref", "--quiet", "HEAD"])
+        .await
+        .map_err(git_push_failed)?;
+    if !matches!(head.status.code(), Some(0 | 1)) {
+        return Err(git_push_failed(
+            String::from_utf8_lossy(&head.stderr).into_owned(),
+        ));
+    }
+    String::from_utf8_lossy(&head.stdout)
+        .trim()
+        .strip_prefix("refs/heads/")
+        .map(ToString::to_string)
+        .ok_or_else(|| {
+            (
+                StatusCode::CONFLICT,
+                "detached_head",
+                "Check out a branch before pushing".to_string(),
+            )
+        })
+}
+
 async fn workbench_git_push(
     ctx: &Batch3Context<'_>,
     session_id: &str,
@@ -1904,7 +2147,7 @@ async fn workbench_git_push(
             "Invalid remote name",
         );
     }
-    let branch = body
+    let mut branch = body
         .get("branch")
         .and_then(Value::as_str)
         .map(str::trim)
@@ -1934,6 +2177,7 @@ async fn workbench_git_push(
 
     let db = std::sync::Arc::clone(ctx.db);
     let sid_lease = session_id.to_string();
+    let from_phone = ctx.actor == crate::routes_batch2::SCOPE_MOBILE_STANDARD;
     let outcome = run_with_workspace_write_lease(
         ctx,
         workdir,
@@ -1946,6 +2190,14 @@ async fn workbench_git_push(
             .await
             {
                 return Err((StatusCode::CONFLICT, "worktree_retiring", err.to_string()));
+            }
+            if from_phone {
+                require_registered_remote(&workdir, &remote).await?;
+                if branch.is_none() {
+                    let current = current_branch(&workdir).await?;
+                    args.push(format!("refs/heads/{current}:refs/heads/{current}"));
+                    branch = Some(current);
+                }
             }
             let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
             match run_git(&workdir, &arg_refs).await {
@@ -2900,5 +3152,75 @@ mod workbench_subpath_tests {
         let (_, _, _, capped, is_truncated) = super::parse_git_status_output_z(&raw, 2);
         assert_eq!(capped.len(), 2);
         assert!(is_truncated);
+    }
+}
+
+#[cfg(test)]
+mod applied_diff_header_tests {
+    use super::applied_diff_file;
+    use serde_json::json;
+
+    #[test]
+    fn recorded_patches_are_served_as_exactly_one_file_diff() {
+        let hunk = "@@ -1 +1 @@\n-a\n+b\n";
+        let git = "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n";
+        let blank = format!("\n{git}");
+        let index = format!("Index: x\n===\n{git}");
+        let plain = "--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n";
+        let blank_plain = format!("\n{plain}");
+        let mail_plain =
+            format!("From 0123 Mon Sep 17 00:00:00 2001\nSubject: x\n\n---\n x | 2 +-\n\n{plain}");
+        let mut wrong = Vec::new();
+        for (action, path, patch, expected) in [
+            (
+                "edit",
+                "src/a.rs",
+                Some(hunk),
+                format!("diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n{hunk}"),
+            ),
+            (
+                "add",
+                "empty.txt",
+                None,
+                "diff --git a/empty.txt b/empty.txt\n--- /dev/null\n+++ b/empty.txt".to_string(),
+            ),
+            (
+                "delete",
+                "old.txt",
+                Some("@@ -1 +0,0 @@\n-a\n"),
+                "diff --git a/old.txt b/old.txt\n--- a/old.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-a\n"
+                    .to_string(),
+            ),
+            (
+                "rename",
+                "my dir/\"q\".txt",
+                Some(""),
+                "diff --git a/my dir/\"q\".txt b/my dir/\"q\".txt\n--- a/my dir/\"q\".txt\n+++ b/my dir/\"q\".txt"
+                    .to_string(),
+            ),
+            (
+                "edit",
+                "x.png",
+                Some("Binary files a/x.png and b/x.png differ\n"),
+                "diff --git a/x.png b/x.png\n--- a/x.png\n+++ b/x.png\nBinary files a/x.png and b/x.png differ\n"
+                    .to_string(),
+            ),
+            ("edit", "x", Some(git), git.to_string()),
+            ("edit", "x", Some(plain), git.to_string()),
+            ("edit", "x", Some(&blank), blank.clone()),
+            ("edit", "x", Some(&index), index.clone()),
+            ("edit", "x", Some(&blank_plain), git.to_string()),
+            ("edit", "x", Some(&mail_plain), git.to_string()),
+        ] {
+            let mut record = json!({"path": path, "action": action, "state": "applied"});
+            if let Some(patch) = patch {
+                record["patch"] = json!(patch);
+            }
+            let file = applied_diff_file(&record).expect("applied record");
+            if file["patch"] != expected {
+                wrong.push((patch.map(str::to_owned), file["patch"].clone()));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 }

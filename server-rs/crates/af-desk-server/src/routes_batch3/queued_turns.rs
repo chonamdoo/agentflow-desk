@@ -70,7 +70,7 @@ pub(super) fn check_send_now(
             project_paused: false,
             requested_provider: provider,
             requested_model: model,
-            requested_account: account,
+            requested_account: crate::policy_shadow::precheck_account(db, provider, account),
             account_ready: true,
             backup_accounts: Vec::new(),
             write_targets,

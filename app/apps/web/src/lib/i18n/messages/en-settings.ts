@@ -1,6 +1,5 @@
 export const enSettings = {
   "settings.title": "Settings",
-  "settings.sectionPicker": "Settings section",
   "settings.sectionNav": "Settings sections",
   "settings.exitToWork": "Back to work",
   "settings.searchPlaceholder": "Search settings",
@@ -18,9 +17,10 @@ export const enSettings = {
   "settings.cap.desc":
     "Sessions, automations and bots cannot go above this limit. A change applies from the next answer.",
   "settings.cap.coding":
-    "This limit does not apply to coding tasks yet. They follow the project's permissions.",
+    "Coding tasks also never start above this limit. When you lower it, queued tasks start lowered, and tasks that already started stay as they are.",
+  "settings.cap.codingReadOnly": "For coding tasks, Read-only works the same as Supervised.",
   "settings.cap.project":
-    "The limit is {level}. Sessions stay within it. Coding tasks do not yet: they follow this project's permissions.",
+    "The limit is {level}. Even if this project's permission is higher, coding tasks and sessions never start above the limit.",
   "settings.cap.lowerOnly":
     "You can still pick a higher level. It is lowered to this limit when it runs.",
   "settings.cap.fullWarning": "It can also delete things or do hard-to-undo work without asking.",
@@ -50,12 +50,10 @@ export const enSettings = {
   "settings.cap.failed": "Could not change: {count}",
   "settings.desc.codeReview": "Parallel review policy, reviewer slots, and backup order",
   "settings.desc.github": "GitHub repository and pull request integration",
-  "settings.desc.voice": "Voice input, dictation language, and local transcription",
   "settings.desc.images": "Image generation models and output options",
   "settings.desc.utility": "Auxiliary models used for summaries and lightweight tasks",
   "settings.desc.memory": "Past instructions you approved for next chats",
   "settings.desc.notifications": "Notification sounds, quiet hours and voice input",
-  "settings.desc.network": "Connected devices, mobile pairing, and remote access",
   "settings.desc.updates": "Connected devices, network, and updates",
   "settings.desc.desktop": "Desktop application behavior and OS integration",
   "settings.desc.shortcuts": "Keyboard shortcuts used across workspaces and chats",
@@ -159,6 +157,9 @@ export const enSettings = {
   "settings.general.followupsTitle": "Follow-up prompts",
   "settings.general.followupsDesc": "Suggested next prompts appear as chips when a turn completes.",
   "settings.general.followupsShow": "Show follow-up chips",
+  "settings.general.followupsAutoHelp":
+    "Only created when you pick a utility model. Choosing one calls that model once more after each reply.",
+  "settings.general.followupsAutoLink": "Utility model settings",
   "settings.general.followupsSend": "Send on click",
   "settings.general.followupsSendHelp": "Off: a click fills the composer so you can edit first.",
   "settings.general.sessionsTitle": "Agent sessions",
@@ -183,6 +184,10 @@ export const enSettings = {
   "settings.compaction.idleMin": "Conversations to compact",
   "settings.compaction.idleMinHelp": "Conversations less full than this stay as they are.",
   "settings.compaction.idleMinInput": "Minimum usage of conversations to compact (40–90%)",
+  "settings.compaction.rangeError": "Enter a whole number from {min} to {max}.",
+  "settings.compaction.idleInvalidError": "Only on or off is allowed.",
+  "settings.compaction.modeInvalidError": "Check the compaction mode and threshold together.",
+  "settings.compaction.invalidError": "The compaction setting value is not valid.",
   "settings.skills.title": "Skills",
   "settings.skills.desc": "Choose what is added to a chat by itself. Applies from the next answer.",
   "settings.skills.autoLoad": "Add matching skills automatically",
@@ -317,14 +322,13 @@ export const enSettings = {
   "settings.tokenSaver.title": "Token saver",
   "settings.tokenSaver.noneLoaded": "none of the loaded providers",
   "settings.tokenSaver.desc":
-    "Adds a short note to each session's system prompt: answer tersely, write the least code, search narrowly. Exact technical terms and the words not, never, no and only are kept, and security warnings, irreversible steps and text that leaves the session stay in full sentences. Lite is the mildest; Full and Ultra cut more prose. It never relaxes AgentFlow's own rules. Sessions get it on providers whose system prompt holds for the whole conversation ({covered}), whoever started them: you, project managers, the orchestrator, the factory or automations. It applies to sessions started or resumed after a change. Projects can override it in their settings.",
+    "Adds a short note to each session's system prompt: answer tersely, write the least code, search narrowly. Exact technical terms and the words not, never, no and only are kept, and security warnings, irreversible steps and text that leaves the session stay in full sentences. Lite is the mildest; Full and Ultra cut more prose. It never relaxes AgentFlow's own rules. Sessions get it on providers whose system prompt holds for the whole conversation ({covered}), whoever started them, including you, project managers, the factory and automations. It applies to sessions started or resumed after a change. Projects can override it in their settings.",
   "settings.tokenSaver.defaultLevel": "Default level",
   "settings.tokenSaver.default": "Default",
   "settings.tokenSaver.off": "Off",
   "settings.tokenSaver.lite": "Lite",
   "settings.tokenSaver.full": "Full",
   "settings.tokenSaver.ultra": "Ultra",
-  "settings.tokenSaver.roleOrchestrator": "Home assistant",
   "settings.tokenSaver.rolePm": "Project chat",
   "settings.tokenSaver.roleAgent": "Agent sessions",
   "settings.tokenSaver.projectHelp":
@@ -896,7 +900,6 @@ export const enSettings = {
   "settings.features.reasonMissingRuntime": "required runtime or system sandbox is missing",
   "settings.features.reasonUnsupportedPlatform": "unsupported on this operating system",
   "settings.features.reasonReleasePrerequisiteUnmet": "release prerequisites are not met",
-  "settings.features.reasonUnknown": "unavailable on this server",
   "settings.utility.title": "Utility model",
   "settings.utility.desc":
     "A model you pick for side jobs. Runs through an installed provider, no extra API key. On Auto no model runs: titles come from the reply text, and suggestions and summaries are skipped.",

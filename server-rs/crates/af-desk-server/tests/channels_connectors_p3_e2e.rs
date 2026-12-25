@@ -8,7 +8,8 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use af_desk_db::{DeskDb, EXTERNAL_CONNECTOR_KINDS};
+use af_desk_db::outbound_send_outcomes::{DeliveryState, FailedOutboundSend};
+use af_desk_db::{ClaimOutboundSendInput, DeskDb, EXTERNAL_CONNECTOR_KINDS};
 use af_desk_server::config::{Config, HostMode};
 use af_desk_server::routes_batch3::channels_ops::hmac_sha256_lower_hex;
 use af_desk_server::server::{RunningServer, spawn_server_with_isolated_discovery};
@@ -29,6 +30,9 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
 const TOKEN: &str = "channels-connectors-p3-token-0123456789abcdef";
+const SLACK_TOKEN: &str = "xoxb-valid-slack-token-001";
+const THREADS_TOKEN: &str = "threads-valid-access-token-001";
+const LEAKED_HOST: &str = "hooks.internal.example";
 static SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn temp_root(label: &str) -> PathBuf {
@@ -95,6 +99,16 @@ async fn http_req(
     path: &str,
     body: Option<Value>,
 ) -> (StatusCode, Option<String>, Value) {
+    http_as(port, TOKEN, method, path, body).await
+}
+
+async fn http_as(
+    port: u16,
+    token: &str,
+    method: Method,
+    path: &str,
+    body: Option<Value>,
+) -> (StatusCode, Option<String>, Value) {
     let stream = TcpStream::connect(("127.0.0.1", port))
         .await
         .expect("connect");
@@ -111,7 +125,7 @@ async fn http_req(
         .method(method)
         .uri(path)
         .header("host", format!("127.0.0.1:{port}"))
-        .header(AUTHORIZATION, format!("Bearer {TOKEN}"))
+        .header(AUTHORIZATION, format!("Bearer {token}"))
         .header(CONTENT_TYPE, "application/json")
         .body(Full::new(bytes::Bytes::from(payload)))
         .expect("build req");
@@ -244,7 +258,26 @@ async fn spawn_mock_upstream() -> MockUpstream {
                     ),
                     ("POST", "/api/chat.postMessage") => {
                         sent.fetch_add(1, Ordering::SeqCst);
-                        if body.contains("C_FAIL_500") {
+                        if body.contains("C_SLOW") {
+                            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                        }
+                        if body.contains("C_LEAK") {
+                            (
+                                "200 OK",
+                                json!({
+                                    "ok": false,
+                                    "error": format!("{SLACK_TOKEN} at https://{LEAKED_HOST}/api")
+                                })
+                                .to_string(),
+                            )
+                        } else if body.contains("C_MISSING") {
+                            (
+                                "200 OK",
+                                json!({ "ok": false, "error": "channel_not_found" }).to_string(),
+                            )
+                        } else if body.contains("C_PAGE") {
+                            ("200 OK", "<html>Welcome</html>".to_string())
+                        } else if body.contains("C_FAIL_500") {
                             (
                                 "500 Internal Server Error",
                                 json!({ "ok": false, "error": "upstream_boom" }).to_string(),
@@ -288,6 +321,54 @@ async fn spawn_mock_upstream() -> MockUpstream {
                                 "401 Unauthorized",
                                 json!({ "error": "unauthorized" }).to_string(),
                             )
+                        }
+                    }
+                    ("POST", "/v1.0/me/threads") => {
+                        let case = body.rsplit("text=T_").next().unwrap_or_default();
+                        ("200 OK", json!({ "id": format!("c_{case}") }).to_string())
+                    }
+                    ("GET", p) if p.starts_with("/v1.0/c_") => {
+                        let checks = seen
+                            .lock()
+                            .expect("seen")
+                            .iter()
+                            .filter(|request| request.path == path)
+                            .count();
+                        let status = if p.starts_with("/v1.0/c_BROKEN") {
+                            "ERROR"
+                        } else if p.starts_with("/v1.0/c_NEVER")
+                            || (p.starts_with("/v1.0/c_LATER") && checks == 1)
+                        {
+                            "IN_PROGRESS"
+                        } else {
+                            "FINISHED"
+                        };
+                        (
+                            "200 OK",
+                            json!({ "status": status, "error_message": "FAILED_PROCESSING_TEXT" })
+                                .to_string(),
+                        )
+                    }
+                    ("POST", "/v1.0/me/threads_publish") => {
+                        sent.fetch_add(1, Ordering::SeqCst);
+                        match body.trim_start_matches("creation_id=c_") {
+                            "REFUSED" => (
+                                "400 Bad Request",
+                                json!({ "error": { "message": "Invalid parameter" } }).to_string(),
+                            ),
+                            "LEAK" => (
+                                "400 Bad Request",
+                                json!({ "error": {
+                                    "message": format!("{THREADS_TOKEN} at https://{LEAKED_HOST}/v1")
+                                } })
+                                .to_string(),
+                            ),
+                            "SILENT" => ("200 OK", json!({ "success": true }).to_string()),
+                            "LOST" => {
+                                let _ = sock.shutdown().await;
+                                return;
+                            }
+                            case => ("200 OK", json!({ "id": format!("post_{case}") }).to_string()),
                         }
                     }
                     _ => ("404 Not Found", json!({ "error": "not_found" }).to_string()),
@@ -3433,4 +3514,829 @@ async fn a_refused_remembered_save_says_what_to_fix_without_showing_the_key_sett
     assert!(!refused.to_string().contains("synthetic-"), "{refused}");
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);
+}
+
+struct PhoneRig {
+    root: PathBuf,
+    srv: RunningServer,
+    upstream: MockUpstream,
+    db: DeskDb,
+}
+
+impl PhoneRig {
+    async fn start(label: &str) -> Self {
+        let root = temp_root(label);
+        let upstream = spawn_mock_upstream().await;
+        let (srv, _, data_dir) = spawn_test_server(&root, Arc::new(InMemoryKeyStore::new())).await;
+        srv.set_connector_egress_override("connector.test.example:80", upstream.addr);
+        let db = DeskDb::open(&data_dir.join("agentflow.db"), None).expect("open db");
+        let rig = Self {
+            root,
+            srv,
+            upstream,
+            db,
+        };
+        for (kind, base, secrets) in [
+            ("slack", "/api", json!({ "botToken": SLACK_TOKEN })),
+            ("threads", "", json!({ "accessToken": THREADS_TOKEN })),
+        ] {
+            rig.owner(
+                Method::POST,
+                "/api/connectors",
+                json!({
+                    "id": format!("{kind}-phone"),
+                    "kind": kind,
+                    "label": format!("{kind}-phone"),
+                    "accountLabel": "AcmeOps",
+                    "apiBaseUrl": format!("http://connector.test.example{base}"),
+                    "secrets": secrets
+                }),
+                StatusCode::CREATED,
+            )
+            .await;
+        }
+        rig
+    }
+
+    async fn stop(self) {
+        self.srv.shutdown().await;
+        let _ = fs::remove_dir_all(&self.root);
+    }
+
+    async fn post(&self, token: &str, path: &str, body: &Value) -> (StatusCode, Value) {
+        let (st, _, payload) = http_as(
+            self.srv.port(),
+            token,
+            Method::POST,
+            path,
+            Some(body.clone()),
+        )
+        .await;
+        (st, payload)
+    }
+
+    async fn owner(&self, method: Method, path: &str, body: Value, expected: StatusCode) -> Value {
+        let (st, _, payload) = http_req(self.srv.port(), method, path, Some(body)).await;
+        assert_eq!(st, expected, "{path}: {payload}");
+        payload
+    }
+
+    async fn project(&self, name: &str) -> String {
+        let repo = self.root.join(name);
+        fs::create_dir_all(repo.join(".git")).expect("create repo");
+        let created = self
+            .owner(
+                Method::POST,
+                "/api/projects",
+                json!({ "path": repo.to_string_lossy() }),
+                StatusCode::CREATED,
+            )
+            .await;
+        created["project"]["id"]
+            .as_str()
+            .expect("project id")
+            .to_string()
+    }
+
+    async fn bot(&self, bot: &str, provider: &str, project_id: Option<&str>) {
+        let mut body = json!({
+            "botId": bot, "slug": bot, "displayName": bot, "agentHarness": provider,
+            "subagentConfig": { "mode": "off" }, "projectId": project_id
+        });
+        if provider == "agy" {
+            body["model"] = json!("gemini-4-neon");
+        }
+        self.owner(Method::POST, "/api/bots", body, StatusCode::CREATED)
+            .await;
+        for kind in ["slack", "threads"] {
+            self.owner(
+                Method::PUT,
+                &format!("/api/connectors/bots/{bot}/bindings/{kind}-phone"),
+                json!({ "mode": "send_with_approval", "ownerOnlyChat": true }),
+                StatusCode::OK,
+            )
+            .await;
+        }
+    }
+
+    async fn phone(&self, scope: &str, project_ids: &[&str]) -> String {
+        let mut request = json!({ "scope": scope, "allowLoopback": true });
+        if !project_ids.is_empty() {
+            request["projectIds"] = json!(project_ids);
+        }
+        let issued = self
+            .owner(
+                Method::POST,
+                "/api/network/mobile-pair",
+                request,
+                StatusCode::OK,
+            )
+            .await;
+        let (st, exchanged) = self
+            .post(
+                "",
+                "/api/auth/pair/exchange",
+                &json!({ "code": issued["code"], "deviceName": "test phone", "scope": scope }),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "{exchanged}");
+        exchanged["sessionToken"]
+            .as_str()
+            .expect("session token")
+            .to_string()
+    }
+
+    async fn card(&self, token: &str, approval_id: &str) -> Value {
+        let (st, _, list) = http_as(
+            self.srv.port(),
+            token,
+            Method::GET,
+            "/api/bots/approvals",
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{list}");
+        list["cards"]
+            .as_array()
+            .expect("cards")
+            .iter()
+            .find(|card| card["approvalId"] == approval_id)
+            .cloned()
+            .unwrap_or(Value::Null)
+    }
+
+    async fn requested(&self, bot: &str, target: &str, text: &str) -> Value {
+        self.requested_on("slack", bot, target, text).await
+    }
+
+    async fn requested_on(&self, kind: &str, bot: &str, target: &str, text: &str) -> Value {
+        let requested = self
+            .owner(
+                Method::POST,
+                &format!("/api/connectors/{kind}-phone/send-request"),
+                json!({
+                    "botId": bot,
+                    "runId": format!("run-{bot}"),
+                    "preview": {
+                        "connectorId": format!("{kind}-phone"),
+                        "kind": kind,
+                        "accountLabel": "AcmeOps",
+                        "recipientsOrTarget": [target],
+                        "bodyPreview": text,
+                        "attachmentCount": 0,
+                        "attachmentSha256s": []
+                    }
+                }),
+                StatusCode::CREATED,
+            )
+            .await;
+        let card = self
+            .card(TOKEN, requested["approvalId"].as_str().expect("approvalId"))
+            .await;
+        assert_eq!(card["status"], "pending", "{card}");
+        card
+    }
+
+    async fn approve(&self, token: &str, card: &Value) {
+        let (st, issued) = self
+            .post(
+                token,
+                "/api/bots/tickets/issue",
+                &json!({
+                    "approvalId": card["approvalId"],
+                    "action": "approve",
+                    "payloadSha256": card["payloadSha256"],
+                    "policyEpoch": card["policyEpoch"],
+                    "channel": "mobile"
+                }),
+            )
+            .await;
+        assert_eq!(st, StatusCode::CREATED, "{issued}");
+        let (st, dispatched) = self
+            .post(
+                token,
+                "/api/bots/tickets/dispatch",
+                &json!({ "kind": "ticket", "ticket": issued["ticket"] }),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "{dispatched}");
+    }
+
+    async fn send(&self, token: &str, card: &Value) -> (StatusCode, Value) {
+        let connector = card["sendPreview"]["connectorId"]
+            .as_str()
+            .expect("connectorId");
+        let path = format!("/api/connectors/{connector}/send-execute");
+        self.post(token, &path, &send_body(card)).await
+    }
+
+    async fn approved_on(&self, token: &str, kind: &str, bot: &str, text: &str) -> Value {
+        let card = self.requested_on(kind, bot, "C_ALLOWED", text).await;
+        self.approve(token, &card).await;
+        card
+    }
+
+    fn claim(&self, card: &Value) {
+        let said = |key: &str| card[key].as_str().expect("card text").to_string();
+        self.db
+            .claim_outbound_send_approval(&ClaimOutboundSendInput {
+                approval_id: said("approvalId"),
+                connector_id: "slack-phone".to_string(),
+                bot_id: said("botId"),
+                run_id: said("runId"),
+                policy_epoch: card["policyEpoch"].as_i64().expect("policyEpoch"),
+                estop_epoch: None,
+                payload_sha256: said("payloadSha256"),
+                effect_id: format!("eff_{}", said("approvalId")),
+            })
+            .expect("start to send");
+    }
+
+    async fn stop_everything(&self) {
+        self.owner(
+            Method::POST,
+            "/api/bots/estop",
+            json!({ "reason": "stop" }),
+            StatusCode::OK,
+        )
+        .await;
+    }
+
+    fn waiting_cards(&self) -> i64 {
+        self.db
+            .with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT COUNT(*) FROM bot_approvals WHERE status = 'pending'",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
+            .expect("waiting cards")
+    }
+
+    fn stored_texts(&self) -> String {
+        self.db
+            .with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT COALESCE((SELECT group_concat(payload) FROM events), '') || \
+                     COALESCE((SELECT group_concat(last_error) FROM external_connectors), '')",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
+            .expect("stored texts")
+    }
+
+    fn sent(&self) -> usize {
+        self.upstream.sent_messages.load(Ordering::SeqCst)
+    }
+}
+
+const SEND_PATH: &str = "/api/connectors/slack-phone/send-execute";
+
+fn send_body(card: &Value) -> Value {
+    json!({
+        "approvalId": card["approvalId"],
+        "botId": card["botId"],
+        "runId": card["runId"],
+        "policyEpoch": card["policyEpoch"],
+        "preview": card["sendPreview"],
+        "requestAgainOnFailure": true
+    })
+}
+
+#[tokio::test]
+async fn a_phone_sends_an_approved_message_once_for_every_provider() {
+    let rig = PhoneRig::start("phone-once").await;
+    let phone = rig.phone("mobile:standard", &[]).await;
+    for (sent_before, provider) in ["claude", "codex", "agy", "unseen-provider"]
+        .into_iter()
+        .enumerate()
+    {
+        let bot = format!("bot-{provider}");
+        let known = if provider == "unseen-provider" {
+            "codex"
+        } else {
+            provider
+        };
+        rig.bot(&bot, known, None).await;
+        if provider != known {
+            rig.db
+                .with_conn(|conn| {
+                    let changed = conn.execute(
+                        "UPDATE desk_flags SET value = json_set(value, '$.harness', ?1) \
+                         WHERE key = ?2",
+                        [provider, &format!("bot_provider_pref:{bot}")],
+                    )?;
+                    assert_eq!(changed, 1);
+                    Ok(())
+                })
+                .expect("set unseen provider");
+        }
+        let card = rig.requested(&bot, "C_ALLOWED", "Hello from the bot").await;
+        let (st, early) = rig.send(&phone, &card).await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{early}");
+        assert_eq!(early["error"]["code"], "approval_not_approved", "{early}");
+        rig.approve(&phone, &card).await;
+        assert_eq!(rig.sent(), sent_before, "approving alone sends nothing");
+        let waiting = rig
+            .card(&phone, card["approvalId"].as_str().expect("approvalId"))
+            .await;
+        assert_eq!(waiting["status"], "approved", "{waiting}");
+
+        let (first, second, from_mac) = tokio::join!(
+            rig.send(&phone, &card),
+            rig.send(&phone, &card),
+            rig.send(TOKEN, &card)
+        );
+        let (sent, repeated): (Vec<_>, Vec<_>) = [first, second, from_mac]
+            .into_iter()
+            .partition(|(st, _)| *st == StatusCode::OK);
+        assert_eq!(sent.len(), 1, "{provider}: {sent:?} {repeated:?}");
+        let again = rig.send(&phone, &card).await;
+        for (st, body) in repeated.into_iter().chain([again]) {
+            assert_eq!(st, StatusCode::CONFLICT, "{body}");
+            assert_eq!(body["error"]["code"], "approval_already_consumed", "{body}");
+            assert_eq!(body["delivery"]["state"], "sent", "{body}");
+            assert_eq!(body["delivery"]["effectId"], sent[0].1["effectId"]);
+            assert_eq!(body["delivery"]["deliveredAt"], sent[0].1["deliveredAt"]);
+        }
+        assert_eq!(rig.sent(), sent_before + 1, "{provider}");
+        assert!(
+            rig.card(&phone, card["approvalId"].as_str().expect("approvalId"))
+                .await
+                .is_null(),
+            "{provider}: a sent card is gone"
+        );
+    }
+    rig.stop().await;
+}
+
+#[tokio::test]
+async fn a_phone_cannot_send_anything_else() {
+    let rig = PhoneRig::start("phone-gates").await;
+    let allowed_project = rig.project("repo-allowed").await;
+    let other_project = rig.project("repo-other").await;
+    rig.bot("bot-allowed", "codex", Some(&allowed_project))
+        .await;
+    rig.bot("bot-other", "codex", Some(&other_project)).await;
+    rig.bot("bot-free", "codex", None).await;
+    let standard = rig.phone("mobile:standard", &[]).await;
+    let limited = rig.phone("mobile:standard", &[&allowed_project]).await;
+    let readonly = rig.phone("mobile:readonly", &[]).await;
+
+    let allowed = rig.requested("bot-allowed", "C_ALLOWED", "Allowed").await;
+    let other = rig.requested("bot-other", "C_ALLOWED", "Other").await;
+    let free = rig.requested("bot-free", "C_ALLOWED", "Free").await;
+    for card in [&allowed, &other, &free] {
+        rig.approve(TOKEN, card).await;
+    }
+
+    let (st, refused) = rig.send(&readonly, &allowed).await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{refused}");
+    for path in [
+        "/api/connectors",
+        "/api/connectors/slack-phone/test",
+        "/api/connectors/slack-phone/sync",
+        "/api/connectors/slack-phone/send-request",
+    ] {
+        let (st, refused) = rig.post(&standard, path, &send_body(&allowed)).await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{path}: {refused}");
+    }
+
+    let mut missing = send_body(&allowed);
+    missing["approvalId"] = json!("send_missing");
+    let as_bot = |card: &Value, bot: &str| {
+        let mut body = send_body(card);
+        body["botId"] = json!(bot);
+        body
+    };
+    let nowhere = rig.post(&limited, SEND_PATH, &missing).await;
+    assert_eq!(nowhere.0, StatusCode::NOT_FOUND, "{}", nowhere.1);
+    assert_eq!(nowhere.1["error"]["code"], "approval_not_found");
+    for hidden in [
+        send_body(&other),
+        as_bot(&other, "bot-allowed"),
+        as_bot(&other, "bot-missing"),
+        as_bot(&allowed, "bot-other"),
+        as_bot(&allowed, "bot-missing"),
+        as_bot(&allowed, "bot-free"),
+    ] {
+        assert_eq!(rig.post(&limited, SEND_PATH, &hidden).await, nowhere);
+    }
+
+    for (pointer, value, code) in [
+        ("/preview/bodyPreview", "Changed", "payload_hash_mismatch"),
+        (
+            "/preview/recipientsOrTarget/0",
+            "C_ELSEWHERE",
+            "payload_hash_mismatch",
+        ),
+        ("/runId", "run-elsewhere", "approval_scope_mismatch"),
+    ] {
+        let mut changed = send_body(&allowed);
+        *changed.pointer_mut(pointer).expect("field") = json!(value);
+        let (st, refused) = rig.post(&standard, SEND_PATH, &changed).await;
+        assert_eq!(st, StatusCode::CONFLICT, "{pointer}: {refused}");
+        assert_eq!(refused["error"]["code"], code, "{pointer}: {refused}");
+    }
+
+    let denied = rig.requested("bot-allowed", "C_ALLOWED", "Denied").await;
+    let (st, answer) = rig
+        .post(
+            &standard,
+            &format!(
+                "/api/bots/approvals/{}/deny",
+                denied["approvalId"].as_str().expect("approvalId")
+            ),
+            &json!({}),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{answer}");
+    let (st, refused) = rig.send(&standard, &denied).await;
+    assert_eq!(st, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(refused["delivery"]["state"], "not_sent", "{refused}");
+    assert_eq!(rig.sent(), 0, "nothing left while requests were refused");
+
+    for (sent_before, card) in [&allowed, &free].into_iter().enumerate() {
+        let (st, sent) = rig.send(&limited, card).await;
+        assert_eq!(st, StatusCode::OK, "{sent}");
+        assert_eq!(rig.sent(), sent_before + 1);
+    }
+    rig.stop().await;
+}
+
+#[tokio::test]
+async fn a_rejected_send_shows_the_reason_and_asks_again() {
+    let rig = PhoneRig::start("phone-reject").await;
+    rig.bot("bot-reject", "codex", None).await;
+    let phone = rig.phone("mobile:standard", &[]).await;
+    let card = rig.requested("bot-reject", "C_MISSING", "Hello").await;
+    rig.approve(&phone, &card).await;
+
+    let (st, failed) = rig.send(&phone, &card).await;
+    assert_eq!(st, StatusCode::BAD_GATEWAY, "{failed}");
+    assert_eq!(failed["error"]["code"], "delivery_failed");
+    assert_eq!(
+        failed["error"]["message"],
+        "slack API error: channel_not_found"
+    );
+    assert_eq!(failed["delivery"]["state"], "not_sent");
+    assert_eq!(failed["delivery"]["reasonCode"], "channel_not_found");
+    let retry_id = failed["delivery"]["retryApprovalId"]
+        .as_str()
+        .expect("retryApprovalId");
+    assert_ne!(card["approvalId"], retry_id);
+    let (st, repeated) = rig.send(&phone, &card).await;
+    assert_eq!(st, StatusCode::CONFLICT, "{repeated}");
+    assert_eq!(repeated["delivery"], failed["delivery"]);
+    assert_eq!(rig.sent(), 1, "the same approval is tried once");
+
+    let retry = rig.card(&phone, retry_id).await;
+    assert_eq!(retry["status"], "pending", "{retry}");
+    assert_eq!(retry["sendPreview"], card["sendPreview"]);
+    let (st, early) = rig.send(&phone, &retry).await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{early}");
+    assert_eq!(early["error"]["code"], "approval_not_approved");
+    assert_eq!(rig.sent(), 1, "a person approves the retry first");
+    rig.approve(&phone, &retry).await;
+    let mut plain = send_body(&retry);
+    plain["requestAgainOnFailure"] = json!(false);
+    let (st, failed) = rig.post(&phone, SEND_PATH, &plain).await;
+    assert_eq!(st, StatusCode::BAD_GATEWAY, "{failed}");
+    assert_eq!(failed["delivery"]["state"], "not_sent");
+    assert!(
+        failed["delivery"].get("retryApprovalId").is_none(),
+        "{failed}"
+    );
+    assert_eq!(rig.sent(), 2);
+
+    for (target, reason_code) in [
+        ("C_FAIL_500", "http_500"),
+        ("C_PAGE", "upstream_unconfirmed"),
+    ] {
+        let unclear = rig.requested("bot-reject", target, "Unclear").await;
+        rig.approve(&phone, &unclear).await;
+        let (st, failed) = rig.send(&phone, &unclear).await;
+        assert_eq!(st, StatusCode::BAD_GATEWAY, "{failed}");
+        assert_eq!(failed["delivery"]["state"], "unknown", "{failed}");
+        assert_eq!(failed["delivery"]["reasonCode"], reason_code, "{failed}");
+        assert!(
+            failed["delivery"].get("retryApprovalId").is_none(),
+            "an unclear result is not sent twice: {failed}"
+        );
+    }
+    rig.stop().await;
+}
+
+#[tokio::test]
+async fn a_stopped_bot_gets_no_new_card_and_a_finished_send_keeps_its_answer() {
+    let rig = PhoneRig::start("phone-stopped").await;
+    rig.bot("bot-stopped", "codex", None).await;
+    let phone = rig.phone("mobile:standard", &[]).await;
+    let sent_card = rig
+        .approved_on(&phone, "slack", "bot-stopped", "Already sent")
+        .await;
+    let (st, sent) = rig.send(&phone, &sent_card).await;
+    assert_eq!(st, StatusCode::OK, "{sent}");
+    let mut started = Vec::new();
+    for text in ["Active", "Paused", "Stopped"] {
+        let card = rig.approved_on(&phone, "slack", "bot-stopped", text).await;
+        rig.claim(&card);
+        started.push(card);
+    }
+    let fail = |card: &Value| {
+        let delivery = rig
+            .db
+            .fail_outbound_send(&FailedOutboundSend {
+                approval_id: card["approvalId"].as_str().expect("approvalId").to_string(),
+                connector_id: "slack-phone".to_string(),
+                reason_code: "channel_not_found".to_string(),
+                reason: "slack API error: channel_not_found".to_string(),
+                nothing_was_sent: true,
+                request_again: true,
+            })
+            .expect("record the failure");
+        assert_eq!(delivery.state, DeliveryState::NotSent);
+        delivery.retry_approval_id
+    };
+    let bot_state = |state: &str| {
+        rig.db
+            .with_conn(|conn| {
+                let changed = conn.execute(
+                    "UPDATE bots SET state = ?1 WHERE bot_id = 'bot-stopped'",
+                    [state],
+                )?;
+                assert_eq!(changed, 1);
+                Ok(())
+            })
+            .expect("set bot state");
+    };
+    assert!(fail(&started[0]).is_some(), "an active bot asks again");
+    assert_eq!(rig.waiting_cards(), 1);
+    bot_state("paused");
+    assert_eq!(fail(&started[1]), None, "a paused bot does not ask");
+    bot_state("active");
+    rig.stop_everything().await;
+    assert_eq!(fail(&started[2]), None, "nothing asks after the stop");
+    assert_eq!(rig.waiting_cards(), 0);
+
+    rig.owner(
+        Method::PUT,
+        "/api/connectors/bots/bot-stopped/bindings/slack-phone",
+        json!({ "mode": "read_only", "ownerOnlyChat": true }),
+        StatusCode::CONFLICT,
+    )
+    .await;
+    rig.db
+        .with_conn(|conn| {
+            conn.execute(
+                "UPDATE bot_channel_bindings SET mode = 'read_only' WHERE bot_id = 'bot-stopped'",
+                [],
+            )?;
+            Ok(())
+        })
+        .expect("make the binding read only");
+    for (card, state) in [(&sent_card, "sent"), (&started[2], "not_sent")] {
+        let (st, answer) = rig.send(&phone, card).await;
+        assert_eq!(st, StatusCode::CONFLICT, "{answer}");
+        assert_eq!(answer["error"]["code"], "approval_already_consumed");
+        assert_eq!(answer["delivery"]["state"], state, "{answer}");
+    }
+    assert_eq!(rig.sent(), 1);
+    rig.stop().await;
+}
+
+#[tokio::test]
+async fn a_threads_post_that_is_never_ready_is_given_up_before_the_mac_stops_waiting() {
+    let rig = PhoneRig::start("threads-never").await;
+    rig.bot("bot-never", "codex", None).await;
+    let phone = rig.phone("mobile:standard", &[]).await;
+    let card = rig
+        .approved_on(&phone, "threads", "bot-never", "T_NEVER")
+        .await;
+    let started = tokio::time::Instant::now();
+    let (st, answer) = rig.send(&phone, &card).await;
+    assert!(started.elapsed() < std::time::Duration::from_secs(28));
+    assert_eq!(st, StatusCode::BAD_GATEWAY, "{answer}");
+    assert_eq!(answer["delivery"]["state"], "not_sent", "{answer}");
+    assert_eq!(
+        answer["delivery"]["reasonCode"],
+        "threads_container_not_ready"
+    );
+    assert!(answer["delivery"].get("retryApprovalId").is_some());
+    assert_eq!(rig.sent(), 0, "a post that is not ready is not published");
+    rig.stop().await;
+}
+
+#[tokio::test]
+async fn a_send_finishes_when_the_phone_loses_its_connection() {
+    let rig = PhoneRig::start("phone-lost").await;
+    rig.bot("bot-lost", "codex", None).await;
+    let phone = rig.phone("mobile:standard", &[]).await;
+    let card = rig.requested("bot-lost", "C_SLOW", "Hello").await;
+    rig.approve(&phone, &card).await;
+
+    let body = send_body(&card).to_string();
+    let mut lost = TcpStream::connect(("127.0.0.1", rig.srv.port()))
+        .await
+        .expect("connect");
+    lost.write_all(
+        format!(
+            "POST {SEND_PATH} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {phone}\r\n\
+             Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            rig.srv.port(),
+            body.len()
+        )
+        .as_bytes(),
+    )
+    .await
+    .expect("send request");
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+    while rig.sent() == 0 {
+        assert!(tokio::time::Instant::now() < deadline, "never dispatched");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    drop(lost);
+
+    let (st, repeated) = rig.send(&phone, &card).await;
+    assert_eq!(st, StatusCode::CONFLICT, "{repeated}");
+    assert_eq!(repeated["delivery"]["state"], "sent", "{repeated}");
+    assert_eq!(rig.sent(), 1);
+    rig.stop().await;
+}
+
+#[tokio::test]
+async fn a_threads_post_is_sent_only_when_it_is_published() {
+    let rig = PhoneRig::start("threads-publish").await;
+    rig.bot("bot-threads", "codex", None).await;
+    let phone = rig.phone("mobile:standard", &[]).await;
+    for (published, (case, status, state, reason_code)) in [
+        ("READY", StatusCode::OK, "sent", ""),
+        ("LATER", StatusCode::OK, "sent", ""),
+        ("REFUSED", StatusCode::BAD_GATEWAY, "not_sent", "http_400"),
+        (
+            "LOST",
+            StatusCode::BAD_GATEWAY,
+            "unknown",
+            "upstream_unreachable",
+        ),
+        (
+            "SILENT",
+            StatusCode::BAD_GATEWAY,
+            "unknown",
+            "threads_post_id_missing",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let card = rig
+            .approved_on(&phone, "threads", "bot-threads", &format!("T_{case}"))
+            .await;
+        let (st, answer) = rig.send(&phone, &card).await;
+        assert_eq!(st, status, "{case}: {answer}");
+        if state == "sent" {
+            assert_eq!(answer["externalMessageId"], format!("post_{case}"));
+        } else {
+            assert_eq!(answer["delivery"]["state"], state, "{case}: {answer}");
+            assert_eq!(answer["delivery"]["reasonCode"], reason_code, "{case}");
+            assert_eq!(
+                answer["delivery"].get("retryApprovalId").is_some(),
+                state == "not_sent",
+                "{case}: {answer}"
+            );
+        }
+        let (st, repeated) = rig.send(&phone, &card).await;
+        assert_eq!(st, StatusCode::CONFLICT, "{case}: {repeated}");
+        assert_eq!(repeated["delivery"]["state"], state, "{case}: {repeated}");
+        assert_eq!(rig.sent(), published + 1, "{case}: published once");
+    }
+
+    let broken = rig
+        .approved_on(&phone, "threads", "bot-threads", "T_BROKEN")
+        .await;
+    let (st, answer) = rig.send(&phone, &broken).await;
+    assert_eq!(st, StatusCode::BAD_GATEWAY, "{answer}");
+    assert_eq!(answer["delivery"]["state"], "not_sent", "{answer}");
+    assert_eq!(
+        answer["delivery"]["reason"],
+        "threads could not prepare the post: FAILED_PROCESSING_TEXT"
+    );
+    assert_eq!(rig.sent(), 5, "a post that was not ready is not published");
+
+    let stopped = rig
+        .approved_on(&phone, "threads", "bot-threads", "T_LATER_STOP")
+        .await;
+    let (stopped_answer, ()) = tokio::join!(rig.send(&phone, &stopped), async {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !rig
+            .upstream
+            .seen_requests
+            .lock()
+            .expect("seen")
+            .iter()
+            .any(|request| request.path.starts_with("/v1.0/c_LATER_STOP"))
+        {
+            assert!(tokio::time::Instant::now() < deadline, "never checked");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        rig.stop_everything().await;
+    });
+    assert_eq!(
+        stopped_answer.1["delivery"]["reasonCode"], "gate_closed_before_dispatch",
+        "{}",
+        stopped_answer.1
+    );
+    assert_eq!(stopped_answer.1["delivery"]["state"], "not_sent");
+    assert!(
+        stopped_answer.1["delivery"]
+            .get("retryApprovalId")
+            .is_none()
+    );
+    assert_eq!(rig.waiting_cards(), 0, "a stop leaves no new card");
+    let (st, repeated) = rig.send(&phone, &stopped).await;
+    assert_eq!(st, StatusCode::CONFLICT, "{repeated}");
+    assert_eq!(repeated["delivery"], stopped_answer.1["delivery"]);
+    assert_eq!(rig.sent(), 5, "nothing is published after the stop");
+    {
+        let requests = rig.upstream.seen_requests.lock().expect("seen");
+        assert!(
+            requests
+                .iter()
+                .all(|request| request.auth == format!("Bearer {THREADS_TOKEN}"))
+        );
+        let created = requests
+            .iter()
+            .find(|request| request.path == "/v1.0/me/threads")
+            .expect("container request");
+        assert_eq!(created.body, "media_type=TEXT&text=T_READY");
+    }
+    rig.stop().await;
+}
+
+#[tokio::test]
+async fn a_messenger_error_never_shows_a_token_or_an_address() {
+    let rig = PhoneRig::start("phone-leak").await;
+    rig.bot("bot-leak", "codex", None).await;
+    let phone = rig.phone("mobile:standard", &[]).await;
+    for (kind, target, text, reason) in [
+        (
+            "slack",
+            "C_LEAK",
+            "Hello",
+            "slack API error: upstream_rejected",
+        ),
+        ("threads", "me", "T_LEAK", "Upstream returned HTTP 400"),
+    ] {
+        let card = rig.requested_on(kind, "bot-leak", target, text).await;
+        rig.approve(&phone, &card).await;
+        let (st, failed) = rig.send(&phone, &card).await;
+        assert_eq!(st, StatusCode::BAD_GATEWAY, "{failed}");
+        assert_eq!(failed["delivery"]["reason"], reason, "{failed}");
+        assert_eq!(failed["error"]["message"], reason, "{failed}");
+        let (_, repeated) = rig.send(&phone, &card).await;
+        assert_eq!(repeated["delivery"]["reason"], reason, "{repeated}");
+        let shown = format!("{failed}{repeated}{}", rig.stored_texts());
+        for hidden in [SLACK_TOKEN, THREADS_TOKEN, LEAKED_HOST] {
+            assert!(!shown.contains(hidden), "{kind} shows {hidden}");
+        }
+    }
+    rig.stop().await;
+}
+
+#[tokio::test]
+async fn a_send_cut_off_by_a_restart_is_unknown_and_never_repeated() {
+    let mut rig = PhoneRig::start("phone-restart").await;
+    rig.bot("bot-restart", "codex", None).await;
+    let phone = rig.phone("mobile:standard", &[]).await;
+    let finished = rig
+        .approved_on(&phone, "slack", "bot-restart", "Done")
+        .await;
+    let (st, sent) = rig.send(&phone, &finished).await;
+    assert_eq!(st, StatusCode::OK, "{sent}");
+    let cut_off = rig
+        .approved_on(&phone, "slack", "bot-restart", "Cut off")
+        .await;
+    rig.claim(&cut_off);
+
+    rig.srv.shutdown().await;
+    let (srv, _, _) = spawn_test_server(&rig.root, Arc::new(InMemoryKeyStore::new())).await;
+    srv.set_connector_egress_override("connector.test.example:80", rig.upstream.addr);
+    rig.srv = srv;
+    let phone = rig.phone("mobile:standard", &[]).await;
+    for token in [phone.as_str(), TOKEN, phone.as_str()] {
+        let (st, answer) = rig.send(token, &cut_off).await;
+        assert_eq!(st, StatusCode::CONFLICT, "{answer}");
+        assert_eq!(answer["error"]["code"], "approval_already_consumed");
+        assert_eq!(answer["delivery"]["state"], "unknown", "{answer}");
+        assert_eq!(answer["delivery"]["reasonCode"], "result_not_recorded");
+        assert!(answer["delivery"].get("retryApprovalId").is_none());
+        let (st, answer) = rig.send(token, &finished).await;
+        assert_eq!(st, StatusCode::CONFLICT, "{answer}");
+        assert_eq!(answer["delivery"]["state"], "sent", "{answer}");
+        assert_eq!(answer["delivery"]["effectId"], sent["effectId"]);
+    }
+    assert_eq!(rig.sent(), 1, "a restart sends nothing again");
+    rig.stop().await;
 }

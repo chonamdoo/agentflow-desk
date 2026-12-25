@@ -35,7 +35,7 @@ final class RecoveredBehaviorTests: XCTestCase {
 
     private func room(cardStatus: String) -> String {
         """
-        {"room":{"roomId":"r1","name":"회의","mode":"pipeline","state":"ACTIVE","members":["b1"],"ownerCards":[
+        {"room":{"roomId":"r1","name":"회의","mode":"pipeline","state":"ACTIVE","members":["b1"],"roomSendScope":"0000000000000000000000000000000000000000000000000000000000000001","ownerCards":[
         {"cardId":"card-1","kind":"action_proposal","roomId":"r1","chainId":"c1","reason":"Write the summary next",
         "botId":"b1","prompt":"다음 작업을 골라 주세요.","status":"\(cardStatus)","createdAt":1796213600000,"seqOrder":1,
         "optionsJson":"[{\\"optionId\\":\\"save\\",\\"actionKind\\":\\"save_research_artifact\\",\\"label\\":\\"저장\\"}]"}]}}

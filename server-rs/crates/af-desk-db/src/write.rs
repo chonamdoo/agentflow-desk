@@ -481,6 +481,15 @@ impl DeskDb {
                         "UPDATE projects SET kill_switch = ?1, updated_at = ?2 WHERE id = ?3",
                         params![i64::from(ks), now, pid],
                     )?;
+                    if ks {
+                        let _ = crate::completion_checks::record_stop_for_project_on_conn(
+                            tx,
+                            &pid,
+                            crate::completion_checks::STOP_PROJECT_PAUSED,
+                            Some(crate::completion_checks::STOP_PROJECT_PAUSED),
+                            &now,
+                        )?;
+                    }
                 }
                 if let Some(ncp) = no_comment_policy {
                     tx.execute(
@@ -5089,7 +5098,27 @@ fn apply_settings_patch_on_conn_with_reply_style(
         &base,
         &crate::settings::read_usage_settings_json(data_dir),
     )?;
+    if let Some(patch_projects) = patch.get("projects").and_then(Value::as_object)
+        && let Some(base_projects) = base.get("projects").and_then(Value::as_object)
+    {
+        for (pid, val) in patch_projects {
+            if val.is_null()
+                && base_projects
+                    .get(pid)
+                    .and_then(Value::as_object)
+                    .is_some_and(|e| e.contains_key("completionChecks"))
+            {
+                return Err(DbError::InvalidInput {
+                    code: "invalid_settings_patch",
+                    message: format!(
+                        "projects.{pid}.completionChecks cannot be removed via PATCH /api/settings"
+                    ),
+                });
+            }
+        }
+    }
     let prev_disabled = disabled_providers_from_settings(&base);
+    crate::idle_compaction::settle_idle_compaction_fields(&mut base, patch);
     merge_settings_value(&mut base, patch);
     crate::settings::sync_patch_touched_aliases(&mut base, patch);
     crate::settings::validate_merged_settings(&base)?;
@@ -5097,6 +5126,7 @@ fn apply_settings_patch_on_conn_with_reply_style(
     crate::settings::sync_setup_completion_fields(&mut base, Some(patch), true);
     crate::settings::sync_appearance_fields(&mut base, Some(patch));
     crate::settings::sync_compaction_fields(&mut base, Some(patch));
+    crate::idle_compaction::settle_idle_compaction_fields(&mut base, patch);
     crate::settings::dedup_disabled_providers(&mut base);
     crate::settings::normalize_account_failover_in_place(&mut base);
     crate::settings::normalize_provider_policy_in_place(&mut base);
@@ -5111,6 +5141,11 @@ fn apply_settings_patch_on_conn_with_reply_style(
             tx,
             &next_disabled,
             &newly_disabled,
+        )?;
+        crate::completion_checks::record_stop_for_providers_on_conn(
+            tx,
+            &newly_disabled,
+            &now_iso(),
         )?;
     }
     let explicit_allowlist = patch
@@ -5185,7 +5220,7 @@ pub(crate) fn write_settings_file_best_effort(data_dir: &Path, settings: &Value)
     let _ = write_atomic_json_file(&data_dir.join("settings.json"), settings, true);
 }
 
-fn persist_settings_on_conn(
+pub(crate) fn persist_settings_on_conn(
     tx: &Connection,
     data_dir: &Path,
     settings: &Value,

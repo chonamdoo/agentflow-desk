@@ -4,6 +4,7 @@ import type { ReactNode } from "react";
 import { capText, costText, costTitle, hasCost, nearCap } from "@/components/factory/item-cost";
 import { PR_STATE_LABEL, TYPE_LABEL } from "@/components/factory/meta";
 import { ageShort } from "@/lib/format";
+import { useI18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import { type CardState, cardNumber, cardStateLabel, prLabel, type ViewCard } from "./stages";
 
@@ -118,6 +119,7 @@ export function ViewCardButton({
   onOpen: (card: ViewCard) => void;
   className?: string;
 }) {
+  const { t } = useI18n();
   const w = card.item;
   const number = cardNumber(w);
   const rawPr = prLabel(card.pr, PR_LABELS);
@@ -196,7 +198,10 @@ export function ViewCardButton({
           {cost && (
             <Pill
               tone={nearCap(cost) ? "person" : undefined}
-              title={[costTitle(cost), capText(cost) && `Spend cap: ${capText(cost)}`]
+              title={[
+                costTitle(cost),
+                capText(cost) && t("usage.cost.spendCap", { cap: capText(cost) ?? "" }),
+              ]
                 .filter(Boolean)
                 .join(" · ")}
               testId="factory-view-card-cost"

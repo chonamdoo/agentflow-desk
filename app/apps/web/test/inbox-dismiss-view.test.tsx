@@ -202,7 +202,7 @@ describe("dismiss the inbox view (#407)", () => {
     const dialog = await screen.findByRole("alertdialog");
     expect(dialog.textContent).toContain("2 notices will be dismissed.");
     expect(within(dialog).queryByTestId("dismiss-staying")).toBeNull();
-    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    fireEvent.click(within(dialog).getByRole("button", { name: /^(Cancel|취소)$/ }));
     await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
     expect(dismiss).not.toHaveBeenCalled();
   });

@@ -45,6 +45,7 @@ pub enum RealtimeEventScopePolicy {
     ChannelTicketBound,
     ConflictBound,
     RunnerBound,
+    RecordedProject(&'static str),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1069,6 +1070,10 @@ pub const REALTIME_EVENT_POLICIES: &[RealtimeEventPolicyEntry] = &[
     ),
     event_policy("session.archived", RealtimeEventScopePolicy::SessionBound),
     event_policy("session.created", RealtimeEventScopePolicy::SessionBound),
+    event_policy(
+        "session.deleted",
+        RealtimeEventScopePolicy::RecordedProject("/projectId"),
+    ),
     event_policy(
         "session.queue.added",
         RealtimeEventScopePolicy::SessionBound,
@@ -2571,6 +2576,11 @@ pub(crate) fn filter_persisted_ws_event(
             payload_first_project_id(&event.payload, pointers)
                 .is_some_and(|pid| scope.allows(Some(pid), aliases))
         }
+        RealtimeEventScopePolicy::RecordedProject(pointer) => event
+            .payload
+            .pointer(pointer)
+            .filter(|value| value.is_null() || value.is_string())
+            .is_some_and(|value| Binding::of_project(value.as_str(), aliases, scope).permits()),
         RealtimeEventScopePolicy::FilterProjectIdList(pointer) => {
             let Some(arr) = event
                 .payload
@@ -2676,7 +2686,8 @@ fn filter_ephemeral_ws_event(
         }
         RealtimeEventScopePolicy::FilterProjectIdList(_)
         | RealtimeEventScopePolicy::FilterAutomationIdList
-        | RealtimeEventScopePolicy::FilterSettings(_) => false,
+        | RealtimeEventScopePolicy::FilterSettings(_)
+        | RealtimeEventScopePolicy::RecordedProject(_) => false,
         RealtimeEventScopePolicy::SessionBound => check_session_bound(
             db,
             aliases,

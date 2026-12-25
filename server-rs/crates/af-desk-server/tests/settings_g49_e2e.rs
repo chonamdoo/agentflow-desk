@@ -2407,7 +2407,12 @@ async fn unknown_names_and_out_of_range_values_are_refused_without_saving_anythi
         let (status, body) =
             http_req(port, Method::PATCH, "/api/settings", Some(patch.clone())).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{patch} {body}");
-        assert_eq!(body["error"]["code"], "invalid_settings_patch", "{body}");
+        let code = if name.starts_with("compaction.idleCompact") {
+            "invalid_compaction_threshold"
+        } else {
+            "invalid_settings_patch"
+        };
+        assert_eq!(body["error"]["code"], code, "{body}");
         let message = body["error"]["message"].as_str().expect("message");
         assert!(message.contains(name), "{name}: {message}");
         assert_eq!(fs::read(&file).expect("settings"), saved, "{patch}");

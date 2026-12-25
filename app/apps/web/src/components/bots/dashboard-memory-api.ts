@@ -1,11 +1,13 @@
 import type { z } from "zod";
 import { serverOrigin } from "@/lib/api";
+import { explainDeviceRefusal, botFetch as fetch } from "@/lib/view-only";
 import {
   type BotDashboard,
   type BotDashboardConfirmRequest,
   BotDashboardConfirmRequestSchema,
   type BotDashboardConfirmResponse,
   BotDashboardConfirmResponseSchema,
+  type BotDashboardDecision,
   type BotDashboardDecisionsRequest,
   BotDashboardDecisionsRequestSchema,
   type BotDashboardDecisionsResponse,
@@ -93,8 +95,9 @@ async function requestJson<T>(
       typeof errObj?.code === "string" && errObj.code.length > 0
         ? errObj.code
         : `http_${response.status}`;
-    const message =
+    const rawMessage =
       typeof errObj?.message === "string" && errObj.message.length > 0 ? errObj.message : code;
+    const message = explainDeviceRefusal(response, code, errObj?.message) ?? rawMessage;
     throw new BotDashboardMemoryError(response.status, code, message);
   }
   return schema.parse(payload);
@@ -184,6 +187,101 @@ export async function addBotDashboardDecision(
       { ...decision, itemId: crypto.randomUUID(), status: "open" },
     ],
   });
+}
+
+export type BotDashboardDecisionBlockReason =
+  | "deleted"
+  | "missing"
+  | "ambiguous"
+  | "status_changed"
+  | "content_changed";
+
+export type ConfirmBotDashboardDecisionResult =
+  | {
+      readonly status: "confirmed";
+      readonly response: BotDashboardDecisionsResponse;
+    }
+  | {
+      readonly status: "blocked";
+      readonly reason: BotDashboardDecisionBlockReason;
+      readonly latest: BotDashboard;
+    };
+
+function sameEvidenceLinks(
+  left: BotDashboardDecision["evidenceLinks"],
+  right: BotDashboardDecision["evidenceLinks"],
+): boolean {
+  if (left.length !== right.length) return false;
+  return left.every((link, index) => {
+    const other = right[index];
+    return (
+      other !== undefined &&
+      link.kind === other.kind &&
+      link.targetId === other.targetId &&
+      link.label === other.label &&
+      link.verified === other.verified
+    );
+  });
+}
+
+function hasSameDecisionContent(left: BotDashboardDecision, right: BotDashboardDecision): boolean {
+  return (
+    left.itemId === right.itemId &&
+    left.title === right.title &&
+    left.reason === right.reason &&
+    sameEvidenceLinks(left.evidenceLinks, right.evidenceLinks)
+  );
+}
+
+function classifyDecisionBlockReason(
+  shown: BotDashboardDecision,
+  latest: readonly BotDashboardDecision[],
+  matchCount: number,
+): BotDashboardDecisionBlockReason {
+  const sameId = latest.filter((item) => item.itemId === shown.itemId);
+  if (sameId.length === 0) return "missing";
+  if (shown.status === "open" && matchCount > 1) return "ambiguous";
+  if (
+    sameId.some((item) => hasSameDecisionContent(item, shown)) ||
+    sameId.every((item) => item.status !== shown.status)
+  ) {
+    return "status_changed";
+  }
+  return "content_changed";
+}
+
+export async function confirmBotDashboardDecision(
+  botId: string,
+  shown: BotDashboardDecision,
+): Promise<ConfirmBotDashboardDecisionResult> {
+  const latest = await fetchBotDashboard(botId);
+  if (latest.state === "deleted") {
+    return { status: "blocked", reason: "deleted", latest };
+  }
+  const items = latest.decisionItems;
+  const matches = items.reduce<number[]>((acc, item, index) => {
+    if (item.status === shown.status && hasSameDecisionContent(item, shown)) {
+      acc.push(index);
+    }
+    return acc;
+  }, []);
+  const position = matches.length === 1 ? matches[0] : undefined;
+  if (position === undefined || shown.status !== "open") {
+    return {
+      status: "blocked",
+      reason: classifyDecisionBlockReason(shown, items, matches.length),
+      latest,
+    };
+  }
+  const response = await upsertBotDashboardDecisions(botId, {
+    decisionItems: items.map(({ updatedAt: _updatedAt, ...item }, index) =>
+      index === position ? { ...item, status: "resolved" as const } : item,
+    ),
+    ...(latest.decisionsVersion !== undefined
+      ? { expectedDecisionsVersion: latest.decisionsVersion }
+      : {}),
+  });
+  return { status: "confirmed", response };
 }
 
 export function deleteBotDashboard(botId: string, signal?: AbortSignal) {

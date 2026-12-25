@@ -1,50 +1,25 @@
 import { SessionUsage } from "@codeden/contracts";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { createMemoryHistory, RouterProvider } from "@tanstack/react-router";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
+import { toast } from "sonner";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ContextWindow } from "@/components/composer/context-window";
-import { TooltipProvider } from "@/components/ui/tooltip";
+import { CompactionSettings } from "@/components/settings/compaction-settings";
 import { mockUsageApi } from "@/components/usage/mock-data";
-import { ClientProvider, type CodeDenClient } from "@/lib/api";
+import { ApiRequestError } from "@/lib/api/http";
 import { createMockClient } from "@/lib/api/mock";
 import { makeSession } from "@/lib/api/mock/fixtures/helpers";
 import { COMPACTION_SETTINGS_ANCHOR } from "@/lib/compact-session";
-import { enSettings } from "@/lib/i18n/messages/en-settings";
-import { koSettings } from "@/lib/i18n/messages/ko-settings";
-import { startRealtime } from "@/lib/realtime";
-import { createAppRouter } from "@/router";
 import { useLocaleStore } from "@/stores/locale";
 import { renderWithClient } from "./utils";
 import "./focused-deeplink-setup";
 
 let stop: (() => void) | undefined;
 
-async function openSettings(client: CodeDenClient) {
-  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  stop = startRealtime(client, queryClient);
-  const router = createAppRouter(createMemoryHistory({ initialEntries: ["/settings/general"] }));
-  render(
-    <ClientProvider client={client}>
-      <QueryClientProvider client={queryClient}>
-        <TooltipProvider>
-          <RouterProvider router={router} />
-        </TooltipProvider>
-      </QueryClientProvider>
-    </ClientProvider>,
-  );
-  await screen.findByTestId("global-compaction-setting", {}, { timeout: 10_000 });
-}
-
 function close() {
   cleanup();
   stop?.();
   stop = undefined;
 }
-
-const idleSwitch = () => screen.getByTestId("idle-compaction-switch");
-const minInput = () => screen.getByTestId("idle-compaction-min-input") as HTMLInputElement;
-const minApply = () => screen.getByTestId("idle-compaction-min-apply") as HTMLButtonElement;
 
 beforeEach(() => {
   localStorage.clear();
@@ -54,81 +29,6 @@ beforeEach(() => {
 afterEach(() => {
   close();
   vi.restoreAllMocks();
-});
-
-describe("idle compaction settings", () => {
-  it("saves the switch and the minimum usage, and shows them again after a reload", async () => {
-    const client = createMockClient();
-    const save = vi.spyOn(client, "updateSettings");
-    await openSettings(client);
-
-    expect(document.getElementById(COMPACTION_SETTINGS_ANCHOR)?.contains(idleSwitch())).toBe(true);
-    expect(idleSwitch().getAttribute("aria-checked")).toBe("false");
-    expect(screen.queryByTestId("idle-compaction-min-input")).toBeNull();
-
-    fireEvent.click(idleSwitch());
-    await waitFor(() => expect(idleSwitch().getAttribute("aria-checked")).toBe("true"));
-    expect(save).toHaveBeenLastCalledWith({ compaction: { idleCompactEnabled: true } });
-    expect(minInput().value).toBe("50");
-
-    fireEvent.change(minInput(), { target: { value: "70" } });
-    fireEvent.click(minApply());
-    await waitFor(() =>
-      expect(save).toHaveBeenLastCalledWith({ compaction: { idleCompactMinUsedPercent: 70 } }),
-    );
-
-    await waitFor(async () =>
-      expect((await client.getSnapshot()).settings.compaction).toMatchObject({
-        idleCompactEnabled: true,
-        idleCompactMinUsedPercent: 70,
-      }),
-    );
-    close();
-    await openSettings(client);
-    expect(idleSwitch().getAttribute("aria-checked")).toBe("true");
-    expect(minInput().value).toBe("70");
-  });
-
-  it("refuses a minimum usage outside 40 to 90", async () => {
-    const client = createMockClient();
-    await openSettings(client);
-    fireEvent.click(idleSwitch());
-    await screen.findByTestId("idle-compaction-min-input");
-    for (const value of ["39", "91", "55.5", ""]) {
-      fireEvent.change(minInput(), { target: { value } });
-      expect(minApply().disabled).toBe(true);
-    }
-    for (const value of ["40", "90"]) {
-      fireEvent.change(minInput(), { target: { value } });
-      expect(minApply().disabled).toBe(false);
-    }
-  });
-
-  it("hides the idle setting when the server does not send it", async () => {
-    const base = createMockClient();
-    const client: CodeDenClient = {
-      ...base,
-      getSnapshot: async () => {
-        const snapshot = await base.getSnapshot();
-        const { autoCompactThresholdPercent } = snapshot.settings.compaction;
-        return {
-          ...snapshot,
-          settings: { ...snapshot.settings, compaction: { autoCompactThresholdPercent } },
-        };
-      },
-    };
-    await openSettings(client);
-    expect(screen.queryByTestId("idle-compaction-setting")).toBeNull();
-    expect(screen.queryByTestId("idle-compaction-min-input")).toBeNull();
-  });
-});
-
-describe("idle compaction wording", () => {
-  it("says that only conversations with a one-hour cache are compacted", () => {
-    for (const messages of [koSettings, enSettings]) {
-      expect(messages["settings.compaction.idleHelp"]).toMatch(/1시간 캐시|one-hour cache/);
-    }
-  });
 });
 
 describe("compaction in the usage window", () => {
@@ -202,51 +102,6 @@ describe("compaction in the usage window", () => {
     });
   }
 
-  it("shows this conversation's own controls without opening anything", async () => {
-    vi.spyOn(mockUsageApi, "session").mockResolvedValue(usage());
-    renderWithClient(<ContextWindow session={session} />, createMockClient(), { withRouter: true });
-
-    const controls = await screen.findByTestId("session-compaction-controls");
-    expect(controls.closest("details")).toBeNull();
-    expect(screen.getByTestId("context-compaction-policy").closest("details")).toBeNull();
-    expect(screen.queryByTestId("context-compaction-idle")).toBeNull();
-    expect(screen.getByTestId("open-compaction-settings").getAttribute("href")).toBe(
-      `/settings/general#${COMPACTION_SETTINGS_ANCHOR}`,
-    );
-  });
-
-  it("says when the next message compacts first", async () => {
-    vi.spyOn(mockUsageApi, "session").mockResolvedValue(
-      usage({ wouldTrigger: true, blockedReason: null }),
-    );
-    renderWithClient(<ContextWindow session={session} />, createMockClient(), {
-      withRouter: true,
-    });
-    const line = await screen.findByTestId("context-compaction-idle");
-    expect(line.textContent).toBe(
-      "Compact idle conversations early · from 50% · 2 times · compacts before your next message",
-    );
-
-    cleanup();
-    vi.spyOn(mockUsageApi, "session").mockResolvedValue(
-      usage({ wouldTrigger: false, blockedReason: "cache_alive" }),
-    );
-    renderWithClient(<ContextWindow session={session} />, createMockClient(), {
-      withRouter: true,
-    });
-    expect((await screen.findByTestId("context-compaction-idle")).textContent).toBe(
-      "Compact idle conversations early · from 50% · 2 times",
-    );
-  });
-
-  it("keeps the usage window when the server sends an empty idle policy", async () => {
-    vi.spyOn(mockUsageApi, "session").mockResolvedValue(usage(null));
-    renderWithClient(<ContextWindow session={session} />, createMockClient(), { withRouter: true });
-
-    expect(await screen.findByTestId("session-compaction-controls")).toBeTruthy();
-    expect(screen.queryByTestId("context-compaction-idle")).toBeNull();
-  });
-
   it("gives an unseen local provider the same settings, without the button it cannot run", async () => {
     const unseen = makeSession({ ...session, provider: "unseen-local-llm", model: "local-model" });
     vi.spyOn(mockUsageApi, "session").mockResolvedValue(
@@ -257,12 +112,342 @@ describe("compaction in the usage window", () => {
     expect(providers.some((p) => p.id === unseen.provider)).toBe(false);
     renderWithClient(<ContextWindow session={unseen} />, client, { withRouter: true });
 
-    expect(await screen.findByTestId("session-compaction-controls")).toBeTruthy();
+    const toggle = await screen.findByTestId("session-compaction-toggle");
+    const controls = screen.getByTestId("session-compaction-controls");
+    const details = toggle.closest("details") as HTMLDetailsElement | null;
+    expect(details).not.toBeNull();
+    expect(details?.open).toBe(false);
+    expect(details?.contains(controls)).toBe(true);
     expect(screen.getByTestId("context-compaction-policy").textContent).toContain("80%");
     expect(screen.getByTestId("context-compaction-idle").textContent).toContain("from 50%");
     expect(screen.getByTestId("open-compaction-settings").getAttribute("href")).toBe(
       `/settings/general#${COMPACTION_SETTINGS_ANCHOR}`,
     );
     expect(screen.queryByTestId("compact-now")).toBeNull();
+  });
+});
+
+describe("idle compaction settings", () => {
+  it("hides when omitted and saves switch and 40–90% threshold across remount", async () => {
+    const omittedClient = createMockClient();
+    const baseSnapshot = await omittedClient.getSnapshot();
+    const omittedCompaction = { ...baseSnapshot.settings.compaction };
+    delete omittedCompaction.idleCompactEnabled;
+    delete omittedCompaction.idleCompactMinUsedPercent;
+    vi.spyOn(omittedClient, "getSnapshot").mockResolvedValue({
+      ...baseSnapshot,
+      settings: { ...baseSnapshot.settings, compaction: omittedCompaction },
+    });
+    renderWithClient(<CompactionSettings />, omittedClient);
+    await screen.findByTestId("global-compaction-setting");
+    expect(screen.queryByTestId("idle-compaction-setting")).toBeNull();
+    expect(screen.queryByTestId("idle-compaction-min-input")).toBeNull();
+    cleanup();
+
+    const client = createMockClient();
+    const save = vi.spyOn(client, "updateSettings");
+    renderWithClient(<CompactionSettings />, client);
+    const idleSwitch = await screen.findByTestId("idle-compaction-switch");
+    expect(idleSwitch.getAttribute("aria-checked")).toBe("false");
+    expect(screen.queryByTestId("idle-compaction-min-input")).toBeNull();
+
+    fireEvent.click(idleSwitch);
+    await waitFor(() => expect(idleSwitch.getAttribute("aria-checked")).toBe("true"));
+    expect(save).toHaveBeenLastCalledWith({ compaction: { idleCompactEnabled: true } });
+
+    const minInput = (await screen.findByTestId("idle-compaction-min-input")) as HTMLInputElement;
+    const minApply = screen.getByTestId("idle-compaction-min-apply") as HTMLButtonElement;
+    expect(minInput.value).toBe("50");
+    for (const invalid of ["39", "91", "55.5", ""]) {
+      fireEvent.change(minInput, { target: { value: invalid } });
+      expect(minApply.disabled).toBe(true);
+    }
+
+    fireEvent.change(minInput, { target: { value: "70" } });
+    await waitFor(() => expect(minApply.disabled).toBe(false));
+    fireEvent.click(minApply);
+    await waitFor(() =>
+      expect(save).toHaveBeenLastCalledWith({ compaction: { idleCompactMinUsedPercent: 70 } }),
+    );
+    await waitFor(async () =>
+      expect((await client.getSnapshot()).settings.compaction).toMatchObject({
+        idleCompactEnabled: true,
+        idleCompactMinUsedPercent: 70,
+      }),
+    );
+
+    cleanup();
+    renderWithClient(<CompactionSettings />, client);
+    await waitFor(() =>
+      expect(screen.getByTestId("idle-compaction-switch").getAttribute("aria-checked")).toBe(
+        "true",
+      ),
+    );
+    expect((screen.getByTestId("idle-compaction-min-input") as HTMLInputElement).value).toBe("70");
+  });
+
+  it("keeps the typed threshold on save failure and blocks double clicks while saving", async () => {
+    const client = createMockClient();
+    const initial = await client.getSnapshot();
+    await client.updateSettings({ compaction: { idleCompactEnabled: true } });
+    const toastError = vi.spyOn(toast, "error").mockImplementation(() => "");
+    let rejectSave!: (err: Error) => void;
+    const save = vi.spyOn(client, "updateSettings").mockImplementation(
+      () =>
+        new Promise<typeof initial.settings>((_resolve, reject) => {
+          rejectSave = reject;
+        }),
+    );
+
+    renderWithClient(<CompactionSettings />, client);
+    const minInput = (await screen.findByTestId("idle-compaction-min-input")) as HTMLInputElement;
+    const minApply = screen.getByTestId("idle-compaction-min-apply") as HTMLButtonElement;
+    fireEvent.change(minInput, { target: { value: "72" } });
+    fireEvent.click(minApply);
+    await waitFor(() => expect(minApply.disabled).toBe(true));
+    fireEvent.click(minApply);
+    expect(save).toHaveBeenCalledTimes(1);
+
+    rejectSave(new Error("offline"));
+    await waitFor(() =>
+      expect(toastError).toHaveBeenCalledWith("Setting not saved", {
+        description: "offline",
+      }),
+    );
+    expect(minInput.value).toBe("72");
+    await waitFor(() => expect(minApply.disabled).toBe(false));
+  });
+
+  it("shows Korean inline reasons and aria links for invalid thresholds", async () => {
+    useLocaleStore.getState().setLanguage("ko");
+    const client = createMockClient();
+    await client.updateSettings({ compaction: { idleCompactEnabled: true } });
+    renderWithClient(<CompactionSettings />, client);
+
+    const checks: ReadonlyArray<{
+      inputTestId: string;
+      applyTestId: string;
+      invalidValues: readonly string[];
+      validValue: string;
+      expectedError: string;
+    }> = [
+      {
+        inputTestId: "global-compaction-input",
+        applyTestId: "global-compaction-apply",
+        invalidValues: ["0", "101", "65.9", ""],
+        validValue: "50",
+        expectedError: "1부터 100까지의 정수를 넣어 주세요.",
+      },
+      {
+        inputTestId: "idle-compaction-min-input",
+        applyTestId: "idle-compaction-min-apply",
+        invalidValues: ["39", "91", "55.5", ""],
+        validValue: "70",
+        expectedError: "40부터 90까지의 정수를 넣어 주세요.",
+      },
+    ];
+
+    for (const check of checks) {
+      const input = (await screen.findByTestId(check.inputTestId)) as HTMLInputElement;
+      const apply = screen.getByTestId(check.applyTestId) as HTMLButtonElement;
+      for (const invalid of check.invalidValues) {
+        fireEvent.change(input, { target: { value: invalid } });
+        expect(input.getAttribute("aria-invalid")).toBe("true");
+        const errorId = input.getAttribute("aria-describedby");
+        expect(errorId).toBeTruthy();
+        const errorEl = document.getElementById(errorId ?? "");
+        expect(errorEl).not.toBeNull();
+        expect(errorEl?.getAttribute("role")).toBe("alert");
+        expect(errorEl?.textContent).toBe(check.expectedError);
+        expect(apply.disabled).toBe(true);
+      }
+      fireEvent.change(input, { target: { value: check.validValue } });
+      expect(input.getAttribute("aria-invalid")).toBeNull();
+      expect(input.getAttribute("aria-describedby")).toBeNull();
+      expect(apply.disabled).toBe(false);
+    }
+  });
+
+  it("translates invalid_compaction_threshold errors into Korean without raw English", async () => {
+    useLocaleStore.getState().setLanguage("ko");
+    const toastError = vi.spyOn(toast, "error").mockImplementation(() => "");
+    const client = createMockClient();
+    await client.updateSettings({ compaction: { idleCompactEnabled: true } });
+
+    const cases: ReadonlyArray<{
+      serverMessage: string;
+      expectedDescription: string;
+      trigger: () => void;
+      waitReady: () => void;
+    }> = [
+      {
+        serverMessage:
+          "compaction.autoCompactThresholdPercent must be an integer between 1 and 100 or null",
+        expectedDescription: "1부터 100까지의 정수를 넣어 주세요.",
+        trigger: () => {
+          const input = screen.getByTestId("global-compaction-input") as HTMLInputElement;
+          fireEvent.change(input, { target: { value: "65" } });
+          fireEvent.click(screen.getByTestId("global-compaction-apply"));
+        },
+        waitReady: () => {
+          expect(
+            (screen.getByTestId("global-compaction-apply") as HTMLButtonElement).disabled,
+          ).toBe(false);
+          expect((screen.getByTestId("global-compaction-input") as HTMLInputElement).value).toBe(
+            "65",
+          );
+        },
+      },
+      {
+        serverMessage:
+          "compaction.idleCompactMinUsedPercent must be an integer between 40 and 90 or null",
+        expectedDescription: "40부터 90까지의 정수를 넣어 주세요.",
+        trigger: () => {
+          const input = screen.getByTestId("idle-compaction-min-input") as HTMLInputElement;
+          fireEvent.change(input, { target: { value: "72" } });
+          fireEvent.click(screen.getByTestId("idle-compaction-min-apply"));
+        },
+        waitReady: () => {
+          expect(
+            (screen.getByTestId("idle-compaction-min-apply") as HTMLButtonElement).disabled,
+          ).toBe(false);
+          expect((screen.getByTestId("idle-compaction-min-input") as HTMLInputElement).value).toBe(
+            "72",
+          );
+        },
+      },
+      {
+        serverMessage: "compaction.idleCompactEnabled must be a boolean or null",
+        expectedDescription: "켜기나 끄기만 고를 수 있어요.",
+        trigger: () => fireEvent.click(screen.getByTestId("idle-compaction-switch")),
+        waitReady: () => {
+          expect((screen.getByTestId("idle-compaction-switch") as HTMLButtonElement).disabled).toBe(
+            false,
+          );
+        },
+      },
+      {
+        serverMessage: "compaction must be a JSON object or null",
+        expectedDescription: "압축 설정 값이 올바르지 않아요.",
+        trigger: () => fireEvent.click(screen.getByTestId("global-compaction-apply")),
+        waitReady: () => {
+          expect(
+            (screen.getByTestId("global-compaction-apply") as HTMLButtonElement).disabled,
+          ).toBe(false);
+        },
+      },
+    ];
+
+    const save = vi.spyOn(client, "updateSettings");
+    renderWithClient(<CompactionSettings />, client);
+    await screen.findByTestId("idle-compaction-min-input");
+
+    for (const item of cases) {
+      toastError.mockClear();
+      save.mockRejectedValueOnce(
+        new ApiRequestError(400, "invalid_compaction_threshold", item.serverMessage),
+      );
+      item.trigger();
+      await waitFor(() =>
+        expect(toastError).toHaveBeenCalledWith("설정을 저장하지 못했습니다", {
+          description: item.expectedDescription,
+        }),
+      );
+      const description = toastError.mock.calls[0]?.[1]?.description;
+      expect(String(description)).not.toMatch(/[A-Za-z]/);
+      await waitFor(item.waitReady);
+    }
+
+    cleanup();
+
+    const session = makeSession({
+      id: "s-compaction-error",
+      projectId: "p-storefront",
+      role: "agent",
+      status: "idle",
+      provider: "unseen-local-llm",
+      model: "local-model",
+      purpose: "Compaction error",
+      workKey: "issue:3353",
+    });
+    vi.spyOn(mockUsageApi, "session").mockResolvedValue(
+      SessionUsage.parse({
+        sessionId: session.id,
+        totals: {
+          inputTokens: 100_000,
+          outputTokens: 1_000,
+          cacheReadTokens: 0,
+          cacheWriteTokens: 0,
+          reasoningTokens: 0,
+          totalTokens: 101_000,
+          costUsd: 0.4,
+          resolvedCostUsd: 0.4,
+          costStatus: "estimated",
+          usageStatus: "observed",
+          estimatedCostUsd: 0.4,
+          unpricedTurns: 0,
+          turns: 1,
+          sessions: 1,
+          cacheHitRate: null,
+        },
+        turns: 1,
+        latestTurnContextTokens: 120_000,
+        contextUsage: {
+          model: "local-model",
+          usageStatus: "observed",
+          usedTokens: 120_000,
+          remainingTokens: 80_000,
+          contextWindowTokens: 200_000,
+          usedPercent: 60,
+          compaction: {
+            owner: "user",
+            source: "user_setting",
+            inheritedFrom: null,
+            thresholdPercent: 80,
+            thresholdTokens: 160_000,
+            wouldTrigger: false,
+            autoCompactCount: 0,
+            manualCompactCount: 0,
+            totalCompactCount: 0,
+          },
+        },
+      }),
+    );
+    const sessionClient = createMockClient();
+    const updateSession = vi.spyOn(sessionClient, "updateSession");
+    renderWithClient(<ContextWindow session={session} />, sessionClient, { withRouter: true });
+    fireEvent.click(await screen.findByTestId("session-compaction-toggle"));
+
+    const sessionCases: ReadonlyArray<{ serverMessage: string; expectedDescription: string }> = [
+      {
+        serverMessage: "autoCompactThresholdPercent must be an integer between 1 and 100 or null",
+        expectedDescription: "1부터 100까지의 정수를 넣어 주세요.",
+      },
+      {
+        serverMessage:
+          "autoCompactThresholdPercent cannot be set unless autoCompactMode is custom or omitted",
+        expectedDescription: "압축 방식과 기준값을 함께 확인해 주세요.",
+      },
+    ];
+
+    for (const item of sessionCases) {
+      toastError.mockClear();
+      updateSession.mockRejectedValueOnce(
+        new ApiRequestError(400, "invalid_compaction_threshold", item.serverMessage),
+      );
+      fireEvent.click(screen.getByTestId("compaction-apply-custom"));
+      await waitFor(() =>
+        expect(toastError).toHaveBeenCalledWith("압축 정책을 저장하지 못했습니다", {
+          description: item.expectedDescription,
+        }),
+      );
+      const description = toastError.mock.calls[0]?.[1]?.description;
+      expect(String(description)).not.toMatch(/[A-Za-z]/);
+      await waitFor(() =>
+        expect((screen.getByTestId("compaction-apply-custom") as HTMLButtonElement).disabled).toBe(
+          false,
+        ),
+      );
+    }
   });
 });

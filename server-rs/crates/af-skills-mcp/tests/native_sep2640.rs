@@ -111,7 +111,7 @@ fn list_get_read_are_spec_shaped_and_bytes_match_advertised_digest() {
         assert!(tdd_resources.len() >= 3);
         let mocking_res = tdd_resources
             .iter()
-            .find(|r| r["uri"] == "skill://desk/releases/1.0.0/tdd/references/mocking.md")
+            .find(|r| r["uri"] == "skill://desk/releases/1.1.0/tdd/references/mocking.md")
             .expect("tdd mocking companion");
         let mocking_read = call(&wire, "resources/read", json!({"uri": mocking_res["uri"]}));
         validate_cacheable(&mocking_read["result"], CACHE_TTL_MS, "public")
@@ -124,7 +124,7 @@ fn list_get_read_are_spec_shaped_and_bytes_match_advertised_digest() {
         let unknown_companion = call(
             &wire,
             "resources/read",
-            json!({"uri": "skill://desk/releases/1.0.0/tdd/references/nonexistent.md"}),
+            json!({"uri": "skill://desk/releases/1.1.0/tdd/references/nonexistent.md"}),
         );
         assert_eq!(unknown_companion["error"]["code"], -32602);
 
@@ -153,7 +153,7 @@ fn list_get_read_are_spec_shaped_and_bytes_match_advertised_digest() {
         assert!(all_resources.len() > expected_total);
         let listed_mocking = all_resources
             .iter()
-            .find(|r| r["uri"] == "skill://desk/releases/1.0.0/tdd/references/mocking.md")
+            .find(|r| r["uri"] == "skill://desk/releases/1.1.0/tdd/references/mocking.md")
             .expect("companion listed in native resources/list");
         assert_eq!(listed_mocking["name"], "tdd/references/mocking.md");
         assert_eq!(listed_mocking["mimeType"], "text/markdown");

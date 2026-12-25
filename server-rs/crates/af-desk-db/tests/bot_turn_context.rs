@@ -48,6 +48,7 @@ fn seed_bot_with_binding(db: &DeskDb, bot_id: &str) {
         "kind": "specialist",
         "role": "research",
         "autonomyLevel": 1,
+        "agentHarness": "claude",
         "bindingId": "bind-a"
     }))
     .expect("create bot");
@@ -1034,32 +1035,31 @@ fn registered_storable_binding_harnesses_succeed_and_non_storable_aliases_fail_c
 
     for provider in af_protocol::providers::ProviderId::ALL {
         let registration = provider.registration();
-        if let Some(harness) = registration.bot_binding_harness {
-            let binding_id = format!("bind-reg-{harness}");
-            db.upsert_provider_binding(
-                &binding_id,
-                &json!({
-                    "harness": harness,
-                    "model": "model-1",
-                    "authMode": "none"
-                }),
-            )
-            .unwrap_or_else(|err| panic!("storable harness {harness} failed: {err:?}"));
-            db.with_conn(|conn| {
-                conn.execute(
-                    "UPDATE bots SET binding_id = ?1 WHERE bot_id = 'bot-reg'",
-                    [&binding_id],
-                )?;
-                Ok(())
-            })
-            .expect("attach storable binding");
-            let prepared = db
-                .prepare_bot_turn_context("bot-reg", &json!({ "turnKey": format!("t-{harness}") }))
-                .unwrap_or_else(|err| panic!("registered harness {harness} failed: {err:?}"));
-            assert_eq!(prepared["binding"]["harness"], harness);
-        }
+        let harness = registration.bot_binding_harness;
+        let binding_id = format!("bind-reg-{harness}");
+        db.upsert_provider_binding(
+            &binding_id,
+            &json!({
+                "harness": harness,
+                "model": "model-1",
+                "authMode": "none"
+            }),
+        )
+        .unwrap_or_else(|err| panic!("storable harness {harness} failed: {err:?}"));
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE bots SET binding_id = ?1 WHERE bot_id = 'bot-reg'",
+                [&binding_id],
+            )?;
+            Ok(())
+        })
+        .expect("attach storable binding");
+        let prepared = db
+            .prepare_bot_turn_context("bot-reg", &json!({ "turnKey": format!("t-{harness}") }))
+            .unwrap_or_else(|err| panic!("registered harness {harness} failed: {err:?}"));
+        assert_eq!(prepared["binding"]["harness"], harness);
         for candidate in std::iter::once(&registration.id).chain(registration.aliases) {
-            if registration.bot_binding_harness == Some(*candidate) {
+            if registration.bot_binding_harness == *candidate {
                 continue;
             }
             let err = db
@@ -1122,7 +1122,14 @@ fn registered_storable_binding_harnesses_succeed_and_non_storable_aliases_fail_c
         assert_eq!(stored, harness);
     }
 
-    for rejected in ["claude", "antigravity", "synthetic"] {
+    for rejected in [
+        "claude",
+        "antigravity",
+        "never-registered",
+        "opencode",
+        "omp",
+        "pi",
+    ] {
         let err = db
             .upsert_provider_binding(
                 "bind-rejected-alias",

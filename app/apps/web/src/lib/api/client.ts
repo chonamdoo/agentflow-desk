@@ -102,7 +102,7 @@ import type {
   UserInputInit,
   WorktreeRemovalTarget,
 } from "@codeden/contracts";
-import type { ProviderBinding } from "@codeden/contracts/bots";
+import type { BotAnswerChange, ProviderBinding } from "@codeden/contracts/bots";
 import type { CommentPolicyReport } from "@/components/ui/decision-card";
 import type { DraftScope } from "@/stores/connection";
 import type { AutomationsApi } from "./automations-api";
@@ -188,6 +188,12 @@ export interface UpsertProviderBindingBody {
   readonly vaultRef?: string | null;
   readonly endpoint?: string | null;
   readonly adapter?: string | null;
+}
+
+export interface SwitchBotBindingBody {
+  readonly bindingId: string;
+  readonly expectedBindingGeneration: number;
+  readonly clearBotModel: boolean;
 }
 
 export interface SetBotRouteStepInput {
@@ -303,6 +309,7 @@ export interface CodeDenClient extends AfCompositionsApi {
     list(
       projectId: string,
       opts?: { limit?: number; q?: string },
+      callOpts?: { signal?: AbortSignal },
     ): Promise<ProjectMaterialsListResponse>;
     preview(
       projectId: string,
@@ -492,15 +499,27 @@ export interface CodeDenClient extends AfCompositionsApi {
   gitPush(sessionId: string, req: GitPushRequest): Promise<GitPushResponse>;
   listFiles(sessionId: string): Promise<SessionFileList>;
   readFile(sessionId: string, path: string): Promise<SessionFileContent>;
-  searchMentions(sessionId: string, query: string): Promise<MentionCandidate[]>;
+  searchMentions(
+    sessionId: string,
+    query: string,
+    signal?: AbortSignal,
+  ): Promise<MentionCandidate[]>;
   /** The session's `/` commands and skills for the composer, sorted by name. */
-  listSlashCommands(sessionId: string): Promise<SlashCommand[]>;
+  listSlashCommands(sessionId: string, signal?: AbortSignal): Promise<SlashCommand[]>;
   /** `@` mention candidates from the project folder, for the New session draft. */
-  searchProjectMentions(projectId: string, query: string): Promise<MentionCandidate[]>;
+  searchProjectMentions(
+    projectId: string,
+    query: string,
+    signal?: AbortSignal,
+  ): Promise<MentionCandidate[]>;
   /** The `/` commands and skills `provider` would load in the project (the New session draft). */
-  listProjectSlashCommands(projectId: string, provider: string): Promise<SlashCommand[]>;
+  listProjectSlashCommands(
+    projectId: string,
+    provider: string,
+    signal?: AbortSignal,
+  ): Promise<SlashCommand[]>;
   /** Global `/` commands and skills for Home / role drafts before a session exists. */
-  listGlobalSlashCommands?(provider?: string): Promise<SlashCommand[]>;
+  listGlobalSlashCommands?(provider?: string, signal?: AbortSignal): Promise<SlashCommand[]>;
   /** The project's checks a new session would freeze (§9 Project checks), for the draft. */
   listProjectChecks(projectId: string): Promise<ProjectCheck[]>;
   getProjectReviewOutcomes?(
@@ -535,6 +554,12 @@ export interface CodeDenClient extends AfCompositionsApi {
     bindingId: string,
     body: UpsertProviderBindingBody,
   ): Promise<ProviderBinding>;
+  previewProviderBinding(
+    bindingId: string,
+    body: UpsertProviderBindingBody,
+  ): Promise<BotAnswerChange[]>;
+  previewBotBinding(botId: string, body: SwitchBotBindingBody): Promise<BotAnswerChange[]>;
+  switchBotBinding(botId: string, body: SwitchBotBindingBody): Promise<void>;
   listBotRouteSteps(botId: string, routineKey?: string): Promise<BotRouteStepRecord[]>;
   setBotRouteSteps(botId: string, body: SetBotRouteStepsBody): Promise<BotRouteStepRecord[]>;
   readonly providerAccounts: ProviderAccountsApi;

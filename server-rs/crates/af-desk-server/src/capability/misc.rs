@@ -1,9 +1,9 @@
+use crate::direct_api::DirectApiRuntime;
 use crate::providers::agy_sandbox_profile::{AgyPmSandboxSupport, AgyPmSandboxUnsupportedReason};
 
 use super::{
     Capability, ProbeCtx, Reason, Row, State, Verb, automations_power_gate, available, disabled,
-    missing_dependency, oncall_repro, qa_headless_browser, qa_ios_simulator_input,
-    qa_mobile_tooling, route,
+    oncall_repro, qa_headless_browser, qa_ios_simulator_input, qa_mobile_tooling, route,
 };
 
 pub fn agy_pm_sandbox_capability_state_for(support: AgyPmSandboxSupport) -> State {
@@ -433,7 +433,7 @@ pub(super) const ROWS: &[Row] = &[
     Row {
         capability: Capability::AfGcRun,
         routes: &[route(Verb::Post, "/api/af/gc")],
-        state: missing_dependency,
+        state: af_gc_run_state,
     },
     Row {
         capability: Capability::AfIncidentPublish,
@@ -529,27 +529,26 @@ pub(super) const ROWS: &[Row] = &[
     },
 ];
 
-fn direct_api_state(probe: &ProbeCtx<'_>, runtime_id: &str) -> State {
+fn direct_api_state(probe: &ProbeCtx<'_>, runtime: DirectApiRuntime) -> State {
     let Some(data) = probe.direct_api_probe() else {
         return State::Unavailable(Reason::Disabled);
     };
-    let (impl_ready, pricing_ready, approved) = match runtime_id {
-        "anthropic-messages" => (
+    let (impl_ready, pricing_ready, approved) = match runtime {
+        DirectApiRuntime::AnthropicMessages => (
             data.anthropic_impl_ready,
             data.anthropic_pricing_ready,
             data.anthropic_approved,
         ),
-        "openai-responses" => (
+        DirectApiRuntime::OpenaiResponses => (
             data.openai_impl_ready,
             data.openai_pricing_ready,
             data.openai_approved,
         ),
-        "google-generate-content" => (
+        DirectApiRuntime::GoogleGenerateContent => (
             data.google_impl_ready,
             data.google_pricing_ready,
             data.google_approved,
         ),
-        _ => return State::Unavailable(Reason::Disabled),
     };
     if !approved || !impl_ready || !pricing_ready {
         return State::Unavailable(Reason::Disabled);
@@ -561,15 +560,15 @@ fn direct_api_state(probe: &ProbeCtx<'_>, runtime_id: &str) -> State {
 }
 
 fn anthropic_messages_state(probe: &ProbeCtx<'_>) -> State {
-    direct_api_state(probe, "anthropic-messages")
+    direct_api_state(probe, DirectApiRuntime::AnthropicMessages)
 }
 
 fn openai_responses_state(probe: &ProbeCtx<'_>) -> State {
-    direct_api_state(probe, "openai-responses")
+    direct_api_state(probe, DirectApiRuntime::OpenaiResponses)
 }
 
 fn google_generate_content_state(probe: &ProbeCtx<'_>) -> State {
-    direct_api_state(probe, "google-generate-content")
+    direct_api_state(probe, DirectApiRuntime::GoogleGenerateContent)
 }
 
 fn personal_reply_style_state(probe: &ProbeCtx<'_>) -> State {
@@ -614,6 +613,13 @@ fn providers_multi_account_login_state(probe: &ProbeCtx<'_>) -> State {
 
 fn providers_cli_auto_update_state(probe: &ProbeCtx<'_>) -> State {
     probe.cli_auto_update_state()
+}
+
+fn af_gc_run_state(probe: &ProbeCtx<'_>) -> State {
+    match probe.af_cli_capabilities() {
+        Some(caps) if caps.gc_run.to_capability_state() == State::Available => State::Available,
+        _ => State::Unavailable(Reason::MissingDependency),
+    }
 }
 
 fn af_stage_models_state(probe: &ProbeCtx<'_>) -> State {

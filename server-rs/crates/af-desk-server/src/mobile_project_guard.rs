@@ -181,7 +181,11 @@ pub(crate) async fn authorize(
 }
 
 fn handler_refuses_every_restricted_phone(req: &GuardedRequest<'_>) -> bool {
-    req.parts.method == Method::POST && matches!(req.path, "/api/projects" | "/api/projects/clone")
+    req.parts.method == Method::POST
+        && matches!(
+            req.path,
+            "/api/projects" | "/api/projects/clone" | "/api/projects/empty"
+        )
 }
 
 async fn refuse_foreign_write(
@@ -272,11 +276,7 @@ async fn authorize_resource(
             message: "This session is not permitted to access this conversation.".to_string(),
         }
     } else if !is_read && is_session_git_path(req.path) {
-        Refusal {
-            status: StatusCode::FORBIDDEN,
-            code: "project_forbidden",
-            message: "This session is not permitted to access this project.".to_string(),
-        }
+        Refusal::project_forbidden()
     } else {
         resource.not_found()
     };

@@ -10,6 +10,7 @@ use crate::read::{
     allowed_projects_param, bot_in_allowed_projects, get_inbox_item_on_conn, get_session_on_conn,
 };
 use crate::read_bots::get_bot_on_conn;
+use crate::skill_script_approvals::{card_details, is_skill_script_action};
 use crate::write::{append_event_on_conn, new_uuid, now_iso, now_millis, with_write_tx};
 
 #[derive(Debug, Clone)]
@@ -51,6 +52,7 @@ pub struct CreateLiveSessionQuestionInput<'a> {
     pub title: &'a str,
     pub body: &'a str,
     pub questions: &'a [Value],
+    pub provider_asks_questions: fn(&str) -> bool,
 }
 
 #[derive(Debug, Clone)]
@@ -281,6 +283,9 @@ fn row_to_card_json(row: ApprovalJoinRow) -> (Value, bool, bool) {
     {
         card["result"] = result_val;
     }
+    if let Some(details) = card_details(&row.action_id, args_val.as_ref()) {
+        card["skillScript"] = details;
+    }
     if let Some(expl) = bot_explanation {
         card["botExplanation"] = Value::String(expl);
     }
@@ -333,11 +338,13 @@ pub(crate) fn deny_bot_approval_on_tx(
          WHERE approval_id = ?1 AND status = 'waiting'",
         params![aid, now],
     );
-    let _ = tx.execute(
-        "UPDATE bot_runs SET state = 'CANCELLED', updated_at = ?2, finished_at = ?2 \
-         WHERE run_id = ?1 AND state IN ('WAITING_APPROVAL', 'NEEDS_YOU')",
-        params![denied.run_id, now],
-    );
+    if !is_skill_script_action(denied.action_id) {
+        let _ = tx.execute(
+            "UPDATE bot_runs SET state = 'CANCELLED', updated_at = ?2, finished_at = ?2 \
+             WHERE run_id = ?1 AND state IN ('WAITING_APPROVAL', 'NEEDS_YOU')",
+            params![denied.run_id, now],
+        );
+    }
     append_event_on_conn(
         tx,
         None,
@@ -1025,6 +1032,14 @@ impl DeskDb {
                         message: format!("Session request {req_id} could not be settled"),
                     });
                 }
+                if row.id.starts_with(crate::WORK_REQUEST_PREFIX) {
+                    crate::pm_swarm::work::apply_work_answer_on_conn(
+                        tx,
+                        sid,
+                        req_id,
+                        &canonical_response,
+                    )?;
+                }
 
                 if let Some((item_id, _, item_thread_id, item_turn_id, mut item_data)) =
                     linked_question_item
@@ -1151,10 +1166,13 @@ impl DeskDb {
                 message: format!("Session {sid} is archived"),
             });
         }
-        if session.provider != "claude" {
+        if !(input.provider_asks_questions)(&session.provider) {
             return Err(DbError::Conflict {
                 code: "unsupported_provider",
-                message: "Live user questions are only supported for Claude sessions".to_string(),
+                message: format!(
+                    "{} sessions cannot ask the user a question",
+                    session.provider
+                ),
             });
         }
 

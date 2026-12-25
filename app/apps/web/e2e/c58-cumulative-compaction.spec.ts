@@ -13,11 +13,13 @@ function writeDeterministicUsageStub(base: string, callLogPath: string): string 
   mkdirSync(base, { recursive: true });
   const scriptPath = join(base, "usage-compaction-stub.mjs");
   const scriptSource = `
-import { appendFileSync } from "node:fs";
+import { appendFileSync, readFileSync } from "node:fs";
 import readline from "node:readline";
 
 const args = process.argv.slice(2);
-const joined = args.join(" ");
+const versionAsked = args.includes("--version") || args.includes("-v");
+const stdin = args[0] === "acp" || versionAsked ? "" : readFileSync(0, "utf8");
+const joined = args.join(" ") + "\\n" + stdin;
 const callLog = ${JSON.stringify(callLogPath)};
 
 if (!args.includes("--version") && !args.includes("-v")) {
@@ -242,18 +244,24 @@ async function openDetailsTab(page: Page, isTouch: boolean) {
   await expect(reading).toBeVisible();
 }
 
-test("surfaces visible cumulative tokens on 390px and 1280px, hides unsupported compact-now, and persists compaction override/release across restart", async ({
+test("surfaces visible cumulative tokens on 390px and 1280px, offers compact-now for every provider, and persists compaction override/release across restart", async ({
   browser,
 }) => {
   test.setTimeout(180_000);
   const tmp = mkdtempSync(join(tmpdir(), "af-860-e2e-"));
   const callLog = join(tmp, "provider-calls.jsonl");
   const server: E2eServer = await startE2eServer({
-    env: (base, env) => ({
-      ...env,
-      AFDESK_TEST_PROVIDER_BIN: writeDeterministicUsageStub(join(base, "stub"), callLog),
-      AFDESK_DISABLE_LIVE_MODEL_DISCOVERY: "1",
-    }),
+    env: (base, env) => {
+      const stub = writeDeterministicUsageStub(join(base, "stub"), callLog);
+      return {
+        ...env,
+        AFDESK_TEST_PROVIDER_BIN: stub,
+        AFDESK_TEST_DISCOVERY_BIN_CLAUDE: stub,
+        AFDESK_TEST_DISCOVERY_BIN_CODEX: stub,
+        AFDESK_TEST_DISCOVERY_BIN_AGY: stub,
+        AFDESK_DISABLE_LIVE_MODEL_DISCOVERY: "1",
+      };
+    },
   });
 
   try {
@@ -264,8 +272,11 @@ test("surfaces visible cumulative tokens on 390px and 1280px, hides unsupported 
     const snapInit = await fetchJson<{
       runner?: { providers?: Array<{ id: string; capabilities?: { compact?: boolean } }> };
     }>(server.url, "GET", "/snapshot", server.token);
+    expect(snapInit.runner?.providers?.map((provider) => provider.id)).toEqual(
+      expect.arrayContaining(["claude", "codex", "agy"]),
+    );
     for (const provider of snapInit.runner?.providers ?? []) {
-      expect(provider.capabilities?.compact).not.toBe(true);
+      expect(provider.capabilities?.compact).toBe(true);
     }
 
     const { project } = await fetchJson<{ project: { id: string } }>(
@@ -405,8 +416,8 @@ test("surfaces visible cumulative tokens on 390px and 1280px, hides unsupported 
       expect(wideChipText).toContain(target.expectedTok);
       expect(wideChipText).toContain("$");
       expect(wideCheck.detailsInViewport).toBe(true);
-      expect(wideDetailsText).toContain(`${target.expectedTok} · 2 turns`);
-      expect(wideCheck.compactNowCount).toBe(0);
+      expect(wideDetailsText).toContain(`${target.expectedTok} · 2 턴`);
+      expect(wideCheck.compactNowCount).toBe(1);
       await wideCtx.close();
 
       const touchCtx = await browser.newContext({
@@ -473,7 +484,7 @@ test("surfaces visible cumulative tokens on 390px and 1280px, hides unsupported 
       expect(touchDetails.costVisible).toBe(true);
       expect(touchCostVisibleText).toContain("$");
       expect(touchDetails.totVisible).toBe(true);
-      expect(touchTotalVisibleText).toContain(`${target.expectedTok} · 2 turns`);
+      expect(touchTotalVisibleText).toContain(`${target.expectedTok} · 2 턴`);
 
       const themeChecks: Record<string, unknown> = {};
       for (const theme of ["dark", "light"] as const) {
@@ -664,15 +675,81 @@ test("surfaces visible cumulative tokens on 390px and 1280px, hides unsupported 
       waitUntil: "domcontentloaded",
     });
 
+    const expectCompactionError = async (
+      targetPage: Page,
+      inputTestId: string,
+      applyTestId: string,
+      expectedText: string,
+    ) => {
+      const input = targetPage.getByTestId(inputTestId);
+      await expect(input).toHaveAttribute("aria-invalid", "true");
+      const errorId = await input.getAttribute("aria-describedby");
+      expect(errorId).toBeTruthy();
+      const errorEl = targetPage.locator(`[id=${JSON.stringify(errorId ?? "")}]`);
+      await expect(errorEl).toBeVisible();
+      await expect(errorEl).toHaveAttribute("role", "alert");
+      await expect(errorEl).toHaveText(expectedText);
+      await expect(targetPage.getByTestId(applyTestId)).toBeDisabled();
+    };
+
+    const expectErrorInsideCardAt320 = async (targetPage: Page, inputTestId: string) => {
+      await targetPage.setViewportSize({ width: 320, height: 740 });
+      await targetPage.getByTestId(inputTestId).scrollIntoViewIfNeeded();
+      const metrics = await targetPage.evaluate((id) => {
+        const input = document.querySelector(`[data-testid="${id}"]`);
+        const describedBy = input?.getAttribute("aria-describedby");
+        const errorEl = describedBy ? document.getElementById(describedBy) : null;
+        const card = input?.closest(".card");
+        if (!errorEl || !card) return null;
+        const errRect = errorEl.getBoundingClientRect();
+        const cardRect = card.getBoundingClientRect();
+        return {
+          insideLeft: errRect.left >= cardRect.left - 0.5,
+          insideRight: errRect.right <= cardRect.right + 0.5,
+          errInViewport: errRect.left >= -0.5 && errRect.right <= window.innerWidth + 0.5,
+          errScrollFits: errorEl.scrollWidth <= errorEl.clientWidth + 1,
+          nonEmpty: errRect.width > 0 && errRect.height > 0,
+        };
+      }, inputTestId);
+      expect(metrics, `${inputTestId} at 320px`).toEqual({
+        insideLeft: true,
+        insideRight: true,
+        errInViewport: true,
+        errScrollFits: true,
+        nonEmpty: true,
+      });
+      await targetPage.setViewportSize({ width: 1280, height: 800 });
+    };
+
     await page.goto(`${server.url}/settings/general`, { waitUntil: "networkidle" });
     await expect(page.getByTestId("global-compaction-setting")).toBeVisible();
-    for (const invalidVal of ["0", "101", "65.9"]) {
+    await expect(page.getByTestId("idle-compaction-setting")).toBeHidden();
+    await expect(page.getByTestId("idle-compaction-min-input")).toBeHidden();
+    for (const invalidVal of ["0", "101", "65.9", ""]) {
       await page.getByTestId("global-compaction-input").fill(invalidVal);
-      await expect(page.getByTestId("global-compaction-apply")).toBeDisabled();
+      await expectCompactionError(
+        page,
+        "global-compaction-input",
+        "global-compaction-apply",
+        "1부터 100까지의 정수를 넣어 주세요.",
+      );
     }
+    await expectErrorInsideCardAt320(page, "global-compaction-input");
     await page.getByTestId("global-compaction-input").fill("50");
+    await expect(page.getByTestId("global-compaction-input")).not.toHaveAttribute("aria-invalid");
+    await expect(page.getByTestId("global-compaction-input")).not.toHaveAttribute(
+      "aria-describedby",
+    );
     await expect(page.getByTestId("global-compaction-apply")).toBeEnabled();
     await page.getByTestId("global-compaction-apply").click();
+    await expect
+      .poll(async () => {
+        const s = await fetchJson<{
+          compaction?: { autoCompactThresholdPercent?: number | null };
+        }>(server.url, "GET", "/settings", server.token);
+        return s.compaction?.autoCompactThresholdPercent ?? null;
+      })
+      .toBe(50);
 
     for (const theme of ["dark", "light"] as const) {
       await page.evaluate((mode) => {
@@ -705,6 +782,59 @@ test("surfaces visible cumulative tokens on 390px and 1280px, hides unsupported 
     expect(gDark.bodyBg).not.toBe(gLight.bodyBg);
     await page.setViewportSize({ width: 1280, height: 800 });
 
+    await fetchJson(server.url, "PATCH", "/settings", server.token, {
+      compaction: { idleCompactEnabled: false },
+    });
+    await page.reload({ waitUntil: "networkidle" });
+    await expect(page.getByTestId("idle-compaction-switch")).toHaveAttribute(
+      "aria-checked",
+      "false",
+    );
+    await expect(page.getByTestId("idle-compaction-min-input")).toBeHidden();
+    await page.getByTestId("idle-compaction-switch").click();
+    await expect(page.getByTestId("idle-compaction-switch")).toHaveAttribute(
+      "aria-checked",
+      "true",
+    );
+    await expect(page.getByTestId("idle-compaction-min-input")).toHaveValue("50");
+    for (const invalidIdle of ["39", "91", "55.5", ""]) {
+      await page.getByTestId("idle-compaction-min-input").fill(invalidIdle);
+      await expectCompactionError(
+        page,
+        "idle-compaction-min-input",
+        "idle-compaction-min-apply",
+        "40부터 90까지의 정수를 넣어 주세요.",
+      );
+    }
+    await expectErrorInsideCardAt320(page, "idle-compaction-min-input");
+    await page.getByTestId("idle-compaction-min-input").fill("70");
+    await expect(page.getByTestId("idle-compaction-min-input")).not.toHaveAttribute("aria-invalid");
+    await expect(page.getByTestId("idle-compaction-min-input")).not.toHaveAttribute(
+      "aria-describedby",
+    );
+    await expect(page.getByTestId("idle-compaction-min-apply")).toBeEnabled();
+    await page.getByTestId("idle-compaction-min-apply").click();
+    await expect
+      .poll(async () => {
+        const s = await fetchJson<{
+          compaction?: {
+            idleCompactEnabled?: boolean | null;
+            idleCompactMinUsedPercent?: number | null;
+          };
+        }>(server.url, "GET", "/settings", server.token);
+        return `${s.compaction?.idleCompactEnabled}:${s.compaction?.idleCompactMinUsedPercent}`;
+      })
+      .toBe("true:70");
+    await page.reload({ waitUntil: "networkidle" });
+    await expect(page.getByTestId("idle-compaction-switch")).toHaveAttribute(
+      "aria-checked",
+      "true",
+    );
+    await expect(page.getByTestId("idle-compaction-min-input")).toHaveValue("70");
+    await fetchJson(server.url, "PATCH", "/settings", server.token, {
+      compaction: { idleCompactEnabled: null, idleCompactMinUsedPercent: null },
+    });
+
     await expect
       .poll(async () => {
         const u = await fetchJson<{
@@ -731,6 +861,13 @@ test("surfaces visible cumulative tokens on 390px and 1280px, hides unsupported 
       desktopComposerContext.surface.getByTestId("context-compaction-policy"),
     ).toBeVisible();
     await expect(
+      desktopComposerContext.surface.getByTestId("session-compaction-toggle"),
+    ).toBeVisible();
+    await expect(
+      desktopComposerContext.surface.getByTestId("session-compaction-controls"),
+    ).toBeHidden();
+    await desktopComposerContext.surface.getByTestId("session-compaction-toggle").click();
+    await expect(
       desktopComposerContext.surface.getByTestId("session-compaction-controls"),
     ).toBeVisible();
     const desktopDialogMeasure = await measureControls(page, "session-compaction-controls");
@@ -739,9 +876,17 @@ test("surfaces visible cumulative tokens on 390px and 1280px, hides unsupported 
     expect(desktopDialogMeasure?.overlap).toBe(false);
     expect(desktopDialogMeasure?.clipped).toBe(false);
     expect(desktopDialogMeasure?.maxSymmetricPadDiffPx).toBeLessThanOrEqual(1.5);
-    await desktopComposerContext.close();
+    await desktopComposerContext.surface.getByTestId("open-compaction-settings").click();
+    await expect(page).toHaveURL(/\/settings\/general#compaction$/);
+    await expect(page.getByTestId("global-compaction-setting")).toBeInViewport();
+    await page.goBack();
+    await expect(desktopComposer).toBeVisible();
     await openDetailsTab(page, false);
     await expect(page.getByTestId("context-compaction-policy")).toBeVisible();
+    await expect(page.getByTestId("session-compaction-toggle")).toBeVisible();
+    await expect(page.getByTestId("session-compaction-controls")).toBeHidden();
+    await page.getByTestId("session-compaction-toggle").click();
+    await expect(page.getByTestId("session-compaction-controls")).toBeVisible();
 
     for (const invalidVal of ["0", "101", "65.9"]) {
       await page.getByTestId("compaction-threshold-input").fill(invalidVal);
@@ -795,6 +940,13 @@ test("surfaces visible cumulative tokens on 390px and 1280px, hides unsupported 
       touchComposerContext.surface.getByTestId("context-compaction-policy"),
     ).toBeVisible();
     await expect(
+      touchComposerContext.surface.getByTestId("session-compaction-toggle"),
+    ).toBeVisible();
+    await expect(
+      touchComposerContext.surface.getByTestId("session-compaction-controls"),
+    ).toBeHidden();
+    await touchComposerContext.surface.getByTestId("session-compaction-toggle").click();
+    await expect(
       touchComposerContext.surface.getByTestId("session-compaction-controls"),
     ).toBeVisible();
     const touchDialogMeasure = await measureControls(
@@ -808,6 +960,9 @@ test("surfaces visible cumulative tokens on 390px and 1280px, hides unsupported 
     expect(touchDialogMeasure?.maxSymmetricPadDiffPx).toBeLessThanOrEqual(1.5);
     await touchComposerContext.close();
     await openDetailsTab(touchMeasurePage, true);
+    await expect(touchMeasurePage.getByTestId("session-compaction-toggle")).toBeVisible();
+    await expect(touchMeasurePage.getByTestId("session-compaction-controls")).toBeHidden();
+    await touchMeasurePage.getByTestId("session-compaction-toggle").click();
     await expect(touchMeasurePage.getByTestId("session-compaction-controls")).toBeVisible();
     for (const theme of ["dark", "light"] as const) {
       await touchMeasurePage.evaluate((mode) => {
@@ -872,6 +1027,7 @@ test("surfaces visible cumulative tokens on 390px and 1280px, hides unsupported 
 
     await page.reload({ waitUntil: "networkidle" });
     await openDetailsTab(page, false);
+    await page.getByTestId("session-compaction-toggle").click();
     await page.getByTestId("compaction-release-override").click();
     await expect(page.getByTestId("compaction-release-override")).toBeDisabled();
     await expect
@@ -990,11 +1146,18 @@ test("surfaces visible cumulative tokens on 390px and 1280px, hides unsupported 
       restartedDesktopComposerContext.surface.getByTestId("context-compaction-policy"),
     ).toBeVisible();
     await expect(
+      restartedDesktopComposerContext.surface.getByTestId("session-compaction-toggle"),
+    ).toBeVisible();
+    await expect(
+      restartedDesktopComposerContext.surface.getByTestId("session-compaction-controls"),
+    ).toBeHidden();
+    await restartedDesktopComposerContext.surface.getByTestId("session-compaction-toggle").click();
+    await expect(
       restartedDesktopComposerContext.surface.getByTestId("session-compaction-controls"),
     ).toBeVisible();
     await restartedDesktopComposerContext.close();
     await openDetailsTab(page, false);
-    await expect(page.getByTestId("details-total-tokens")).toContainText("756k tok · 4 turns");
+    await expect(page.getByTestId("details-total-tokens")).toContainText("756k tok · 4 턴");
     await expect(page.getByTestId("context-compaction-counts")).toContainText("자동 1");
 
     const afterRestart = await fetchJson<{
@@ -1052,6 +1215,19 @@ test("surfaces visible cumulative tokens on 390px and 1280px, hides unsupported 
     }>(server.url, "GET", `/usage/sessions/${encodeURIComponent(claudeSid)}`, server.token);
     expect(usageAfterClearRestart.contextUsage?.compaction?.source).toBe("provider_default");
     expect(usageAfterClearRestart.contextUsage?.compaction?.thresholdPercent ?? null).toBeNull();
+
+    await page.goto(`${server.url}/auth/callback?token=${encodeURIComponent(server.token)}`, {
+      waitUntil: "domcontentloaded",
+    });
+    for (const target of targets) {
+      await page.goto(`${server.url}/sessions/${encodeURIComponent(sessionIds[target.id] ?? "")}`, {
+        waitUntil: "networkidle",
+      });
+      await openDetailsTab(page, false);
+      await page.getByTestId("compact-now").click();
+      await page.getByRole("button", { name: "지금 압축" }).click();
+      await expect(page.getByText("문맥 압축을 요청했습니다"), target.id).toBeVisible();
+    }
 
     await lcCtx.close();
   } finally {

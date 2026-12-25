@@ -90,6 +90,9 @@ test("the permission limit set on screen reaches the provider the session starts
     await page.goto(`${server.url}/settings/autonomy`);
     const cap = page.getByTestId("owner-cap-cards");
     await expect(page.getByTestId("owner-cap-warning")).toBeVisible({ timeout: 15_000 });
+    await expect(
+      page.getByText("읽기 전용은 코딩 작업에서 ‘승인 후 실행’과 같아요."),
+    ).toBeVisible();
     await cap.getByRole("button", { name: /^승인 후 실행/ }).click();
     await expect(page.getByTestId("autonomy-cards").getByRole("button")).toHaveCount(4);
     await expect(

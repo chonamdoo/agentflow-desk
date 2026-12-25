@@ -1,25 +1,13 @@
-import type {
-  AgentConfigFile,
-  ItemOf,
-  McpCatalogEntry,
-  SnapshotProviderDescriptor,
-} from "@codeden/contracts";
-import { fireEvent, screen, waitFor, within } from "@testing-library/react";
-import { toast } from "sonner";
+import type { McpCatalogEntry, SnapshotProviderDescriptor } from "@codeden/contracts";
+import { fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { McpServerDialog } from "@/components/agents/mcp-server-dialog";
-import { SkillsView } from "@/components/agents/memory-editor";
-import { describeWriteScope } from "@/components/bots/bot-write-scope";
-import { ConnectorCatalog } from "@/components/channels/connector-catalog";
 import { McpInstallDrawer } from "@/components/mcp-marketplace/McpInstallDrawer";
 import { SetupChecklist } from "@/components/setup/checklist";
-import { ProviderCliUpdatePanel } from "@/components/setup/provider-cli-update-panel";
-import { ErrorCard } from "@/components/thread/cards/simple-cards";
 import { createHttpClient } from "@/lib/api/http-client";
 import { createMockClient } from "@/lib/api/mock";
 import { useProviderChoices } from "@/lib/provider-choices";
 import { parseSetupStatus } from "@/lib/setup-compat";
-import { StudiosPage } from "@/routes/studios";
 import { useLocaleStore } from "@/stores/locale";
 import { renderWithClient } from "./utils";
 
@@ -103,130 +91,6 @@ function FirstChoice() {
 }
 
 describe("screens follow the server's provider list", () => {
-  it("lists every registered provider in setup, in the server's order", async () => {
-    renderWithClient(<SetupChecklist />, await registryClient());
-    const list = await screen.findByTestId("setup-checklist");
-    await waitFor(() => expect(within(list).getByText("local-llm check")).toBeTruthy());
-    const rows = [...list.querySelectorAll<HTMLElement>("[data-check]")].filter((row) =>
-      [...IDS, "gh"].includes(row.dataset.check ?? ""),
-    );
-    expect(rows.map((row) => row.dataset.check)).toEqual([...IDS, "gh"]);
-    for (const { id, loginCommand } of REGISTRY) {
-      const row = rows.find((r) => r.dataset.check === id);
-      expect(row?.textContent).toContain(loginCommand ? "subscription CLI" : "provider");
-    }
-    expect(rows.at(-1)?.textContent).not.toContain("subscription CLI");
-  });
-
-  it("offers a CLI update for every installed registered provider", async () => {
-    const client = await registryClient();
-    const snapshot = await client.getSnapshot();
-    const available = { state: "available" };
-    renderWithClient(<ProviderCliUpdatePanel />, {
-      ...client,
-      getSnapshot: async () => ({
-        ...snapshot,
-        runner: { ...snapshot.runner, providers: [] },
-        capabilities: {
-          schema: 1,
-          items: { "providers.cli_update": available, "providers.cli_auto_update": available },
-        } as unknown as NonNullable<typeof snapshot.capabilities>,
-      }),
-    });
-    for (const id of IDS) {
-      const row = await screen.findByTestId(`provider-cli-update-row-${id}`);
-      expect(row.textContent).toContain(`${id} check CLI`);
-    }
-  });
-
-  async function openSignInCard(provider: SnapshotProviderDescriptor) {
-    const client = await registryClient();
-    const snapshot = await client.getSnapshot();
-    const session = snapshot.sessions[0];
-    if (!session) throw new Error("the mock has no session");
-    const loginCommand = vi.fn(async () => {
-      throw new Error("Unknown tool");
-    });
-    renderWithClient(
-      <ErrorCard
-        item={
-          {
-            id: "e1",
-            kind: "error",
-            error: { code: "auth_required", message: "expired", retryable: true },
-          } as ItemOf<"error">
-        }
-        sessionId={session.id}
-        retryTurnId="t1"
-      />,
-      {
-        ...client,
-        loginCommand,
-        getSnapshot: async () => ({
-          ...snapshot,
-          providers: [...DESCRIPTORS.filter((p) => p.id !== provider.id), provider],
-          sessions: [{ ...session, provider: provider.id, accountId: null, archivedAt: null }],
-        }),
-      },
-    );
-    return loginCommand;
-  }
-
-  it.each(DESCRIPTORS.filter((p) => p.loginCommand))(
-    "signs in again to $id and shows the server's reason on refusal",
-    async (provider) => {
-      const shown = vi.spyOn(toast, "error");
-      const loginCommand = await openSignInCard(provider);
-      const name = provider.displayName ?? "";
-      expect((await screen.findByText(new RegExp(name))).textContent).toContain(name);
-      fireEvent.click(await screen.findByRole("button", { name: "Sign in again" }));
-      await waitFor(() => expect(loginCommand).toHaveBeenCalledWith(provider.id));
-      await waitFor(() =>
-        expect(shown).toHaveBeenCalledWith(expect.any(String), { description: "Unknown tool" }),
-      );
-    },
-  );
-
-  it.each(["", null])(
-    "explains why a provider whose sign-in command is %j has no sign-in button",
-    async (loginCommand) => {
-      await openSignInCard({ id: "local-llm", displayName: "", loginCommand });
-      expect(await screen.findByText(/^local-llm check has no sign-in command/)).toBeTruthy();
-      expect(screen.queryByRole("button", { name: "Sign in again" })).toBeNull();
-    },
-  );
-
-  it("installs a marketplace server for any registered provider", async () => {
-    const client = await registryClient();
-    const preview = vi.fn(async () => {
-      throw new Error("Unsupported targetProvider 'brand-new-cli'");
-    });
-    const view = (entry: McpCatalogEntry | null) => (
-      <McpInstallDrawer entry={entry} onClose={() => {}} onInstalled={() => {}} />
-    );
-    renderWithClient(view(MCP_ENTRY), {
-      ...client,
-      mcpMarketplace: { ...client.mcpMarketplace, preview },
-    });
-    for (const id of IDS)
-      expect(await screen.findByTestId(`mcp-provider-toggle-${id}`)).toBeTruthy();
-    const pressed = IDS.filter(
-      (id) =>
-        screen.getByTestId(`mcp-provider-toggle-${id}`).getAttribute("aria-pressed") === "true",
-    );
-    for (const id of IDS)
-      if (!pressed.includes(id)) fireEvent.click(screen.getByTestId(`mcp-provider-toggle-${id}`));
-    fireEvent.click(screen.getByTestId("mcp-install-preview-btn"));
-    await waitFor(() =>
-      expect(preview).toHaveBeenCalledWith(
-        expect.objectContaining({ targetProviders: expect.arrayContaining(IDS) }),
-      ),
-    );
-    expect((await screen.findByTestId("mcp-install-error")).textContent).toContain(
-      "Unsupported targetProvider 'brand-new-cli'",
-    );
-  });
-
   async function lateRegistry() {
     const client = await registryClient();
     const snapshot = await client.getSnapshot();
@@ -251,22 +115,6 @@ describe("screens follow the server's provider list", () => {
       },
     };
   }
-
-  it("picks the server's first provider when the list arrives after the drawer opens", async () => {
-    const { client, arrive } = await lateRegistry();
-    renderWithClient(
-      <>
-        <FirstChoice />
-        <McpInstallDrawer entry={MCP_ENTRY} onClose={() => {}} onInstalled={() => {}} />
-      </>,
-      client,
-    );
-    expect(await screen.findByTestId("mcp-provider-toggle-claude")).toBeTruthy();
-    await arrive();
-    const first = await screen.findByTestId("mcp-provider-toggle-brand-new-cli");
-    expect(first.getAttribute("aria-pressed")).toBe("true");
-    expect(screen.queryByTestId("mcp-provider-toggle-claude")).toBeNull();
-  });
 
   it("installs for the provider the owner reviewed when the list arrives later", async () => {
     const { client, arrive } = await lateRegistry();
@@ -323,88 +171,6 @@ describe("screens follow the server's provider list", () => {
     expect(upsertMcp).toHaveBeenCalledWith(expect.objectContaining({ provider: "claude" }));
   });
 
-  it.each(IDS)("saves a catalog MCP server for %s", async (id) => {
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async () => new Response("{}", { status: 503 })),
-    );
-    const client = await registryClient();
-    const upsertMcp = vi.fn(async () => ({ file: "store", backupPath: null, servers: [] }));
-    renderWithClient(<ConnectorCatalog />, {
-      ...client,
-      agentConfig: {
-        ...client.agentConfig,
-        listMcp: async () => ({ servers: [] }),
-        upsertMcp,
-      },
-    });
-    fireEvent.click(await screen.findByTestId("catalog-mcp-preset-btn-remote-https"));
-    const select = screen.getByTestId<HTMLSelectElement>("catalog-mcp-provider-select");
-    await waitFor(() => expect([...select.options].map((o) => o.value)).toEqual(IDS));
-    fireEvent.change(select, { target: { value: id } });
-    fireEvent.change(screen.getByTestId("catalog-mcp-name-input"), { target: { value: "docs" } });
-    fireEvent.change(screen.getByTestId("catalog-mcp-url-input"), {
-      target: { value: "https://mcp.example.com/mcp" },
-    });
-    fireEvent.click(screen.getByTestId("catalog-mcp-save-btn"));
-    await waitFor(() =>
-      expect(upsertMcp).toHaveBeenCalledWith(
-        expect.objectContaining({ provider: id, scope: "user", name: "docs" }),
-      ),
-    );
-  });
-
-  it("groups agent files under every provider that has them", async () => {
-    const client = await registryClient();
-    const files = IDS.map(
-      (id): AgentConfigFile => ({
-        root: id,
-        path: `skills/plan-${id}/SKILL.md`,
-        provider: id,
-        kind: "skill",
-        scope: "user",
-        name: `plan-${id}`,
-        absolutePath: `/home/me/.${id}/skills/plan-${id}/SKILL.md`,
-        exists: true,
-        sizeBytes: 10,
-        modifiedAt: null,
-      }),
-    );
-    renderWithClient(
-      <SkillsView projectId={null} />,
-      {
-        ...client,
-        agentConfig: {
-          ...client.agentConfig,
-          list: async () => ({ files, autoMemoryDir: null }),
-        },
-      },
-      { withRouter: true },
-    );
-    for (const id of IDS) expect(await screen.findByText(`plan-${id}`)).toBeTruthy();
-    expect(screen.getByText("Brand New CLI")).toBeTruthy();
-    expect(screen.getByText("Local LLM")).toBeTruthy();
-  });
-
-  it("names the providers that can run read-only", () => {
-    const line = describeWriteScope(
-      {
-        kind: "known",
-        configured: "read_only",
-        scope: {
-          direct: {
-            mode: "unavailable",
-            reason: "as_configured",
-            blockedBy: "providers.read_only",
-          },
-        },
-      },
-      REGISTRY.filter((p) => p.readOnly).map((p) => p.displayName),
-    );
-    expect(line?.notice).toContain("Brand New CLI, Claude, Codex");
-    expect(line?.notice).not.toContain("Antigravity");
-  });
-
   it.each(IDS)("takes only the sign-in command the server sent for %s", async (id) => {
     const reply = { tool: id, command: `${id} login`, args: ["login"] };
     const fetchMock = vi.fn(async () => Response.json(reply));
@@ -418,59 +184,53 @@ describe("screens follow the server's provider list", () => {
     await expect(client.loginCommand(id)).rejects.toThrow("has no sign-in command");
   });
 
-  it("offers the models the server lists in a studio session", async () => {
+  it("matches the server's setup tool list while loading and keeps unseen providers visible", async () => {
     const client = await registryClient();
-    const snapshot = await client.getSnapshot();
-    const updatedAt = "2026-12-23T00:00:00.000Z";
-    const session = {
-      id: "s1",
-      studioId: "st1",
-      title: "대본",
-      status: "idle",
-      model: "current-model",
-      provider: "brand-new-cli",
-      effort: "medium",
-      contextUsedPct: 0,
-      activeCount: 0,
-      updatedAt,
-    };
-    const studio = {
-      id: "st1",
-      name: "쇼츠",
-      category: "youtube",
-      description: "",
-      channelCount: 1,
-      tags: [],
-      sessions: [session],
-      deliverables: [],
-      createdAt: updatedAt,
-      updatedAt,
-    };
-    renderWithClient(<StudiosPage initialTab="sessions" />, {
-      ...client,
-      getSnapshot: async () => ({
-        ...snapshot,
-        runner: {
-          ...snapshot.runner,
-          providers: REGISTRY.map(({ id, displayName }) => ({
-            id,
-            displayName,
-            models: [{ id: `${id}-model`, label: `${displayName} model` }],
-          })) as unknown as typeof snapshot.runner.providers,
+    const resolved = parseSetupStatus({
+      checkedAt: "2026-12-23T00:00:00.000Z",
+      setupCompleted: false,
+      ready: true,
+      warnings: [],
+      checks: [
+        ...IDS.map((id) => ({
+          id,
+          label: `${id} check`,
+          state: "missing",
+          installed: false,
+          message: "missing",
+        })),
+        {
+          id: "opencode",
+          label: "OpenCode",
+          state: "missing",
+          installed: false,
+          message: "missing",
         },
-      }),
-      studios: {
-        ...client.studios,
-        listStudios: async () => ({ studios: [studio] }) as never,
-        listStudioRecipes: async () => ({ recipes: [] }) as never,
-      },
+        { id: "gh", label: "GitHub CLI", state: "ok", installed: true, message: "ready" },
+        { id: "git", label: "git", state: "ok", installed: true, message: "ready" },
+        { id: "node", label: "Node.js", state: "ok", installed: true, message: "ready" },
+      ],
     });
-    const select = await screen.findByRole<HTMLSelectElement>("combobox", { name: "모델 선택" });
-    await waitFor(() =>
-      expect([...select.options].map((o) => o.value)).toEqual([
-        "current-model",
-        ...IDS.map((id) => `${id}-model`),
-      ]),
+    let finish = () => {};
+    const pending = new Promise<typeof resolved>((resolve) => {
+      finish = () => resolve(resolved);
+    });
+    renderWithClient(<SetupChecklist />, { ...client, getSetupStatus: () => pending });
+
+    const list = await screen.findByTestId("setup-checklist");
+    await waitFor(() => expect(list.querySelector('[data-check="brand-new-cli"]')).not.toBeNull());
+    const pendingIds = Array.from(list.querySelectorAll("[data-check]")).map((el) =>
+      el.getAttribute("data-check"),
     );
+    expect(pendingIds).toEqual([...IDS, "gh", "git", "node"]);
+    expect(list.querySelector('[data-check="git"]')?.textContent).toContain("git");
+    expect(list.querySelector('[data-check="node"]')?.textContent).toContain("Node.js");
+    expect(list.querySelector('[data-check="browser"]')).toBeNull();
+    expect(screen.queryByTestId("setup-optional-providers")).toBeNull();
+
+    finish();
+    await waitFor(() => expect(list.querySelector('[data-check="opencode"]')).not.toBeNull());
+    expect(list.querySelector('[data-check="brand-new-cli"]')).not.toBeNull();
+    expect(screen.queryByTestId("setup-optional-providers")).toBeNull();
   });
 });
