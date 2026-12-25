@@ -419,7 +419,7 @@ describe("composer skill & command menu", () => {
       { withRouter: true },
     );
 
-    fireEvent.click(screen.getByTestId("toggle-inspector-btn"));
+    fireEvent.click(await screen.findByTestId("toggle-inspector-btn"));
     const workflowsDisclosure = await screen.findByTestId("inspector-disclosure-workflows");
     const summary = workflowsDisclosure.querySelector("summary");
     if (!summary) throw new Error("expected workflows disclosure summary");
