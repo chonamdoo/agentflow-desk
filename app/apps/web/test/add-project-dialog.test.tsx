@@ -428,7 +428,7 @@ describe("ProjectSourcePicker", () => {
       </ClientProvider>,
     );
 
-    const folderInput = await screen.findByLabelText("Folder path");
+    const folderInput = await screen.findByLabelText("폴더 경로");
     fireEvent.change(folderInput, { target: { value: "/work/repo" } });
     const form = folderInput.closest("form");
     if (!form) throw new Error("Expected form element");
@@ -497,7 +497,7 @@ describe("ProjectSourcePicker", () => {
     const dialog = await screen.findByRole("dialog");
     expect(dialog.className).toContain("grid-cols-1");
 
-    const folderInput = await screen.findByLabelText("Folder path");
+    const folderInput = await screen.findByLabelText("폴더 경로");
     fireEvent.change(folderInput, { target: { value: longPath } });
     const form = folderInput.closest("form");
     if (!form) throw new Error("Expected form element");
@@ -687,7 +687,7 @@ describe("ProjectSourcePicker", () => {
         </QueryClientProvider>
       </ClientProvider>,
     );
-    const folderInput = await screen.findByLabelText("Folder path");
+    const folderInput = await screen.findByLabelText("폴더 경로");
     fireEvent.change(folderInput, { target: { value: "/work/repo" } });
     const form = folderInput.closest("form");
     if (!form) throw new Error("Expected form element");
