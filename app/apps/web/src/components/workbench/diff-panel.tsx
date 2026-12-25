@@ -73,6 +73,8 @@ import {
 } from "./diff-review";
 import { GitBar, useGitStatus } from "./git-bar";
 
+type Translate = ReturnType<typeof useI18n>["t"];
+
 const noFiles: DiffFile[] = [];
 const noComments: CommentAnchor[] = [];
 const noSessions: Session[] = [];
@@ -90,11 +92,14 @@ function scopeLabel(
   scope: DiffScope,
   turns: { id: string; label: string }[],
   compareWith: Session | undefined,
+  t: Translate,
 ): string {
-  if (scope.kind === "session") return "All changes";
-  if (scope.kind === "uncommitted") return "Uncommitted";
-  if (scope.kind === "compare") return `vs ${sessionName(compareWith)}`;
-  return turns.find((t) => t.id === scope.turnId)?.label ?? "Turn";
+  if (scope.kind === "session") return t("diff.allChanges");
+  if (scope.kind === "uncommitted") return t("diff.uncommitted");
+  if (scope.kind === "compare") {
+    return t("diff.versus", { name: sessionName(compareWith, t("compare.another")) });
+  }
+  return turns.find((turn) => turn.id === scope.turnId)?.label ?? t("diff.turn");
 }
 
 /**
@@ -112,7 +117,7 @@ function restoreTarget(scope: DiffScope): Omit<RestoreFilesRequest, "paths"> | n
  * sessions (§9, §12.3).
  */
 export function DiffPanel({ sessionId }: { sessionId: string }) {
-  const { lang } = useI18n();
+  const { lang, t } = useI18n();
   const client = useClient();
   const queryClient = useQueryClient();
   const theme = useResolvedTheme();
@@ -150,18 +155,19 @@ export function DiffPanel({ sessionId }: { sessionId: string }) {
   const restore = useMutation({
     mutationFn: (paths?: string[]) => {
       const target = restoreTarget(scope);
-      if (!target) throw new Error("Pick a turn or the whole session to restore");
+      if (!target) throw new Error(t("diff.pickScope"));
       return client.restoreFiles(sessionId, { ...target, ...(paths ? { paths } : {}) });
     },
     onSuccess: (r) => {
       const n = r.restored.length + r.deleted.length;
-      toast.success(n ? `Restored ${n} file${n === 1 ? "" : "s"}` : "Nothing to restore");
+      const restored = t(n === 1 ? "diff.restoredOne" : "diff.restoredMany", { count: n });
+      toast.success(n ? restored : t("diff.nothingToRestore"));
       void queryClient.invalidateQueries({ queryKey: decisionKeys.sessionDiffs(sessionId) });
       for (const key of ["files", "file", "git-status"]) {
         void queryClient.invalidateQueries({ queryKey: [key, sessionId] });
       }
     },
-    onError: (e) => toast.error("Restore failed", { description: e.message }),
+    onError: (e) => toast.error(t("diff.restoreFailed"), { description: e.message }),
   });
   const files = data?.files ?? noFiles;
   const commentPolicyBoundary = useMemo(
@@ -243,10 +249,12 @@ export function DiffPanel({ sessionId }: { sessionId: string }) {
   if (notGitRepo) {
     return (
       <div className="flex h-full flex-col" data-testid="diff-panel">
-        <EmptyState icon={<FileDiff />} title="Not a git repository" className="h-full">
-          No diff to show: this session runs in{" "}
-          <code className="font-mono text-[12px] break-all">{session?.cwd ?? "its folder"}</code>,
-          which isn't a git repository, so AgentFlow can't track its changes.
+        <EmptyState icon={<FileDiff />} title={t("diff.notGitTitle")} className="h-full">
+          {t("diff.notGitBefore")}{" "}
+          <code className="font-mono text-[length:var(--t-ui)] break-all">
+            {session?.cwd ?? t("diff.itsFolder")}
+          </code>
+          {t("diff.notGitAfter")}
         </EmptyState>
       </div>
     );
@@ -254,21 +262,26 @@ export function DiffPanel({ sessionId }: { sessionId: string }) {
 
   return (
     <div className="flex h-full flex-col" data-testid="diff-panel">
-      <GitBar sessionId={sessionId} title={session?.title ?? session?.purpose ?? "Update"} />
+      <GitBar
+        sessionId={sessionId}
+        title={session?.title ?? session?.purpose ?? t("diff.commitTitle")}
+      />
       <div className="flex h-10 shrink-0 items-center gap-1.5 overflow-x-auto border-b border-[var(--line,var(--border))] bg-[var(--s1,var(--card))]/70 px-2 whitespace-nowrap scroll-thin pointer-coarse:h-auto pointer-coarse:min-h-12">
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
             <Button variant="ghost" size="sm" className="max-w-64 gap-1 text-xs">
-              <span className="truncate">{scopeLabel(scope, data?.turns ?? [], compareWith)}</span>
+              <span className="truncate">
+                {scopeLabel(scope, data?.turns ?? [], compareWith, t)}
+              </span>
               <ChevronDown className="size-3 opacity-60" />
             </Button>
           </DropdownMenuTrigger>
           <DropdownMenuContent align="start" className="w-64">
             <DropdownMenuItem onSelect={() => setScope({ kind: "session" })}>
-              All changes in this session
+              {t("diff.allSessionChanges")}
             </DropdownMenuItem>
             <DropdownMenuItem onSelect={() => setScope({ kind: "uncommitted" })}>
-              Uncommitted
+              {t("diff.uncommitted")}
             </DropdownMenuItem>
             <CompareMenuItems
               related={related}
@@ -276,22 +289,22 @@ export function DiffPanel({ sessionId }: { sessionId: string }) {
             />
             {(data?.turns.length ?? 0) > 0 && <DropdownMenuSeparator />}
             {(data?.turns.length ?? 0) > 0 && (
-              <DropdownMenuLabel className="text-2xs">By turn</DropdownMenuLabel>
+              <DropdownMenuLabel className="text-2xs">{t("diff.byTurn")}</DropdownMenuLabel>
             )}
-            {[...(data?.turns ?? [])].reverse().map((t) => (
+            {[...(data?.turns ?? [])].reverse().map((turn) => (
               <DropdownMenuItem
-                key={t.id}
-                onSelect={() => setScope({ kind: "turn", turnId: t.id })}
+                key={turn.id}
+                onSelect={() => setScope({ kind: "turn", turnId: turn.id })}
               >
-                <span className="flex-1">{t.label}</span>
-                <span className="text-2xs text-muted-foreground">{ageShort(t.at, lang)}</span>
+                <span className="flex-1">{turn.label}</span>
+                <span className="text-2xs text-muted-foreground">{ageShort(turn.at, lang)}</span>
               </DropdownMenuItem>
             ))}
           </DropdownMenuContent>
         </DropdownMenu>
         {files.length > 0 && (
           <span className="inline-flex items-center gap-1.5 text-2xs text-[var(--fg3,var(--muted-foreground))] tabular-nums">
-            <span>{files.length} files</span>
+            <span>{t("diff.fileCount", { count: files.length })}</span>
             <span className="rounded-full bg-[color-mix(in_oklch,var(--done,var(--status-done))_12%,transparent)] px-1.5 py-px font-mono text-diff-add">
               +{add}
             </span>
@@ -309,8 +322,8 @@ export function DiffPanel({ sessionId }: { sessionId: string }) {
               void refetch();
               void queryClient.invalidateQueries({ queryKey: ["git-status", sessionId] });
             }}
-            aria-label="Refresh diff"
-            title="Refresh"
+            aria-label={t("diff.refresh")}
+            title={t("diff.refreshTitle")}
           >
             <RefreshCw className={cn(isFetching && "animate-spin")} />
           </Button>
@@ -321,14 +334,11 @@ export function DiffPanel({ sessionId }: { sessionId: string }) {
               className="text-xs text-muted-foreground"
               disabled={restore.isPending}
               onClick={() => {
-                if (window.confirm("Put every file in this diff back to how it was?"))
-                  restore.mutate(undefined);
+                if (window.confirm(t("diff.restoreAllConfirm"))) restore.mutate(undefined);
               }}
-              title={
-                scope.kind === "turn" ? "Undo this turn's file changes" : "Undo all session changes"
-              }
+              title={t(scope.kind === "turn" ? "diff.undoTurn" : "diff.undoSession")}
             >
-              <RotateCcw /> Restore
+              <RotateCcw /> {t("diff.restore")}
             </Button>
           )}
           <Button
@@ -336,8 +346,8 @@ export function DiffPanel({ sessionId }: { sessionId: string }) {
             size="icon-sm"
             className={cn("text-muted-foreground", wrap && "text-foreground")}
             onClick={() => setWrap((v) => !v)}
-            aria-label="Toggle wrap"
-            title="Wrap lines"
+            aria-label={t("diff.toggleWrap")}
+            title={t("diff.wrapLines")}
           >
             <WrapText />
           </Button>
@@ -346,8 +356,8 @@ export function DiffPanel({ sessionId }: { sessionId: string }) {
             size="icon-sm"
             className="text-muted-foreground"
             onClick={() => setSplit((v) => !v)}
-            aria-label="Toggle split view"
-            title={split ? "Unified" : "Split"}
+            aria-label={t("diff.toggleSplit")}
+            title={t(split ? "diff.unified" : "diff.split")}
           >
             {split ? <Rows2 /> : <Columns2 />}
           </Button>
@@ -389,7 +399,7 @@ export function DiffPanel({ sessionId }: { sessionId: string }) {
         ) : failed ? (
           <EmptyState
             icon={<FileDiff />}
-            title={comparing ? "Couldn't compare" : "Couldn't load the diff"}
+            title={t(comparing ? "diff.compareFailed" : "diff.loadFailed")}
             className="h-full"
           >
             {error?.message}
@@ -397,18 +407,24 @@ export function DiffPanel({ sessionId }: { sessionId: string }) {
         ) : files.length === 0 ? (
           <EmptyState
             icon={<FileDiff />}
-            title={comparing ? `Same code as ${sessionName(compareWith)}` : "No changes yet"}
+            title={
+              comparing
+                ? t("diff.sameCode", { name: sessionName(compareWith, t("compare.another")) })
+                : t("diff.noChanges")
+            }
             className={
               anchors.outdated.length > 0 || commentPolicy || commentPolicyError
                 ? undefined
                 : "h-full"
             }
           >
-            {comparing
-              ? "This session's files match its latest checkpoint."
-              : noCheckpoints
-                ? "Diffs appear once the session's first checkpoint is written."
-                : "Diffs appear here from the session's turn checkpoints."}
+            {t(
+              comparing
+                ? "diff.sameAsCheckpoint"
+                : noCheckpoints
+                  ? "diff.awaitCheckpoint"
+                  : "diff.fromCheckpoints",
+            )}
           </EmptyState>
         ) : (
           <div className="space-y-3 p-2">
@@ -512,11 +528,11 @@ function FilePatch({
                 variant="secondary"
                 size="xs"
                 className={hoverReveal}
-                aria-label={`Restore ${file.path}`}
-                title={`Restore ${file.path}`}
+                aria-label={t("diff.restorePath", { path: file.path })}
+                title={t("diff.restorePath", { path: file.path })}
               >
                 <RotateCcw />
-                <span className={cardLabel}>Restore file</span>
+                <span className={cardLabel}>{t("diff.restoreFile")}</span>
               </Button>
             </AlertDialogTrigger>
             <AlertDialogContent>
@@ -549,7 +565,7 @@ function FilePatch({
       {file.binary ? (
         <div className="flex items-center gap-2 py-1.5 pr-1.5 pl-3">
           <span className="min-w-0 flex-1 truncate font-mono text-xs text-muted-foreground">
-            {file.path} · binary file changed
+            {file.path} · {t("diff.binaryChanged")}
           </span>
           {actions}
         </div>

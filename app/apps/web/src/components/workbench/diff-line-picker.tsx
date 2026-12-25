@@ -3,11 +3,19 @@ import { Fragment, type KeyboardEvent, useId, useMemo, useRef, useState } from "
 import { Button } from "@/components/ui/button";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { pickedRange, pickerLines } from "@/lib/diff-line-picker";
-import { type ReviewRange, rangeLabel } from "@/lib/diff-review";
+import type { ReviewRange } from "@/lib/diff-review";
+import { useI18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
+import { rangeText } from "./diff-review";
 
 /** Rows Page Up and Page Down move. */
 const PAGE = 10;
+
+const kindKey = {
+  added: "diff.kindAdded",
+  removed: "diff.kindRemoved",
+  unchanged: "diff.kindUnchanged",
+} as const;
 
 const markerTone = {
   added: "text-diff-add",
@@ -45,6 +53,7 @@ export function DiffLinePicker({
   const commented = useRef(false);
   const list = useRef<HTMLDivElement>(null);
   const id = useId();
+  const { t } = useI18n();
   if (lines.length === 0) return null;
   // The diff can refresh under an open list; stay within its rows.
   const last = lines.length - 1;
@@ -102,11 +111,11 @@ export function DiffLinePicker({
           variant="secondary"
           size="xs"
           className={cn("data-[state=open]:opacity-100", className)}
-          aria-label={`Comment on lines of ${path}`}
-          title="Pick lines to comment on (arrow keys, then Enter)"
+          aria-label={t("diff.pickLabel", { path })}
+          title={t("diff.pickTitle")}
         >
           <MessageSquarePlus />
-          <span className={labelClassName}>Comment</span>
+          <span className={labelClassName}>{t("diff.comment")}</span>
         </Button>
       </PopoverTrigger>
       <PopoverContent
@@ -122,13 +131,13 @@ export function DiffLinePicker({
         }}
       >
         <p id={`${id}-hint`} className="px-1 text-2xs text-muted-foreground">
-          Arrow keys pick a line, with Shift several. Enter comments, Esc closes.
+          {t("diff.pickHint")}
         </p>
         <div
           ref={list}
           role="listbox"
           tabIndex={0}
-          aria-label={`Lines of ${path}`}
+          aria-label={t("diff.linesOf", { path })}
           aria-describedby={`${id}-hint`}
           aria-multiselectable
           aria-activedescendant={`${id}-${active}`}
@@ -147,7 +156,11 @@ export function DiffLinePicker({
                 role="option"
                 tabIndex={-1}
                 aria-selected={inRange(i)}
-                aria-label={l.label}
+                aria-label={t("diff.row", {
+                  line: rangeText({ start: l.line, side: l.side, end: l.line, endSide: l.side }, t),
+                  kind: t(kindKey[l.kind]),
+                  text: l.text.trim() || t("diff.blankLine"),
+                })}
                 data-index={i}
                 // Keep the focus on the list, so the keys go on working after a click.
                 onMouseDown={(e) => {
@@ -178,7 +191,7 @@ export function DiffLinePicker({
         </div>
         <div className="flex justify-end">
           <Button size="xs" disabled={!range} onClick={comment}>
-            {range ? `Comment on ${rangeLabel(range)}` : "Comment"}
+            {range ? t("diff.commentOn", { range: rangeText(range, t) }) : t("diff.comment")}
           </Button>
         </div>
       </PopoverContent>

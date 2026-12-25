@@ -133,10 +133,13 @@ export function formatAttachBlockedReason(
         parts.push(translate(lang, "af.attach.exits", { count: blocked.count }));
       }
       if (blocked.until) {
-        const time = Number.isFinite(Date.parse(blocked.until))
-          ? until(blocked.until, lang, now)
-          : blocked.until;
-        parts.push(translate(lang, "af.attach.retryAt", { time }));
+        const target = Date.parse(blocked.until);
+        if (target - (now ?? Date.now()) < 30_000) {
+          parts.push(translate(lang, "af.attach.retrySoon"));
+        } else {
+          const time = Number.isFinite(target) ? until(blocked.until, lang, now) : blocked.until;
+          parts.push(translate(lang, "af.attach.retryAt", { time }));
+        }
       }
       return parts.join(" · ");
     }

@@ -41,7 +41,9 @@ for (const event of events) console.log(JSON.stringify(event));
   return { ...env, AFDESK_TEST_PROVIDER_BIN: bin };
 }
 
-test("a comment keeps its entry and line when the same file is edited again", async ({ page }) => {
+test("a comment keeps its entry and line when the same file is edited again", async ({
+  page,
+}, info) => {
   test.setTimeout(90_000);
   const server = await startE2eServer({ env: sharedPathProvider });
   try {
@@ -85,27 +87,51 @@ test("a comment keeps its entry and line when the same file is edited again", as
     await page.keyboard.press("Alt+1");
     const cards = page.getByTestId("diff-panel").locator('[data-file="README.md"]');
 
-    await page.getByRole("button", { name: "Comment on lines of README.md" }).click();
-    const lines = page.getByRole("listbox", { name: "Lines of README.md" });
+    await page.getByRole("button", { name: "README.md의 줄에 댓글" }).click();
+    const lines = page.getByRole("listbox", { name: "README.md의 줄" });
     await lines.press("End");
     await lines.press("Enter");
-    await page.getByRole("textbox", { name: /^Comment on/ }).fill("Name the month.");
-    await page.getByTestId("diff-comment").getByRole("button", { name: "Comment" }).click();
+    await page.getByRole("textbox", { name: /에 댓글$/ }).fill("Name the month.");
+    await page
+      .getByTestId("diff-comment")
+      .getByRole("button", { name: "댓글", exact: true })
+      .click();
 
     await call("POST", `/sessions/${sessionId}/messages`, {
       input: { text: "Once more SECOND-EDIT", attachments: [] },
       whenBusy: "queue",
     });
     await answered("Edited twice.");
-    await page.getByRole("button", { name: "Refresh diff" }).click();
+    await page.getByRole("button", { name: "Diff 새로 고침" }).click();
 
     await expect(cards).toHaveCount(2);
     await expect(cards.nth(0).getByText("Name the month.")).toBeVisible();
     await expect(cards.nth(1).getByText("Name the month.")).toHaveCount(0);
+    await page.setViewportSize({ width: 390, height: 844 });
+    const panel = page.getByTestId("diff-panel");
+    if (!(await panel.isVisible())) {
+      await page.getByRole("button", { name: "오른쪽 패널 토글" }).click();
+    }
+    await panel.getByRole("button", { name: "모든 변경" }).click();
+    await page.getByRole("menuitem", { name: "커밋 전 변경" }).click();
+    const bar = panel.getByTestId("diff-review-bar");
+    for (const theme of ["light", "dark"]) {
+      await call("PATCH", "/settings", { appearance: { theme } });
+      await expect(page.locator("html")).toHaveClass(theme === "dark" ? /dark/ : /^(?!.*dark)/);
+      for (const text of ["댓글 1개", "(다른 보기에 1개)"]) {
+        const label = bar.getByText(text, { exact: true });
+        await expect(label).toBeInViewport({ ratio: 1 });
+        expect(await label.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(
+          0,
+        );
+      }
+      expect(await bar.evaluate((el) => el.scrollWidth - el.clientWidth)).toBe(0);
+      await page.screenshot({ path: info.outputPath(`diff-bar-ko-390-${theme}.png`) });
+    }
     const sent = page.waitForRequest(
       (request) => request.postData()?.includes("Name the month.") ?? false,
     );
-    await page.getByRole("button", { name: "Send to agent" }).click();
+    await page.getByRole("button", { name: "에이전트에게 보내기" }).click();
     expect((await sent).postData()).toContain("README.md, new line 4\\n");
     await expect(page.getByText("Something went wrong!")).toHaveCount(0);
     expect(failures).toEqual([]);

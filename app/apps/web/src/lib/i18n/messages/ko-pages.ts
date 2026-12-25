@@ -719,6 +719,7 @@ export const koPages: Record<keyof typeof enPages, string> = {
     "다음에 할 일: 기다리면 자동으로 다시 시도해요. 계속되면 컴퓨터에서 이 작업을 확인해 주세요.",
   "af.attach.exits": "{count}회",
   "af.attach.retryAt": "{time}에 다시 시도",
+  "af.attach.retrySoon": "곧 다시 시도",
   "af.attach.stalled": "진행이 없어서 멈췄어요",
   "af.attach.stalledNext": "다음에 할 일: 컴퓨터에서 작업을 확인한 뒤 다시 붙이기를 눌러 주세요.",
   "af.attach.turns": "{count}턴",

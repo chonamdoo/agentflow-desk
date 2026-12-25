@@ -725,6 +725,7 @@ export const enPages = {
     "Next: if you wait, it tries again on its own. If this keeps happening, check this task on the computer.",
   "af.attach.exits": "exits: {count}",
   "af.attach.retryAt": "next try: {time}",
+  "af.attach.retrySoon": "retrying soon",
   "af.attach.stalled": "Stopped because there was no progress",
   "af.attach.stalledNext":
     "Next: check the task on the computer, then press 다시 붙이기 (reattach).",

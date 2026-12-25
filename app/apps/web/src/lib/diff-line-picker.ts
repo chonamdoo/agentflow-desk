@@ -20,8 +20,6 @@ export interface PickerLine {
   text: string;
   /** Whether lines the diff doesn't show come before it: it starts a hunk after the first. */
   gapBefore: boolean;
-  /** How it reads aloud: "new line 2, added: return 0;". */
-  label: string;
 }
 
 const kinds = { "+": "added", "-": "removed", " ": "unchanged" } as const;
@@ -42,7 +40,6 @@ export function pickerLines(patch: string): PickerLine[] {
     const side: DiffSide = row.marker === "-" ? "deletions" : "additions";
     const line = (side === "additions" ? row.newLine : row.oldLine) ?? 0;
     const kind = kinds[row.marker];
-    const words = row.text.trim() || "blank";
     return {
       side,
       line,
@@ -52,7 +49,6 @@ export function pickerLines(patch: string): PickerLine[] {
       ...(row.newLine !== undefined ? { newLine: row.newLine } : {}),
       text: row.text,
       gapBefore,
-      label: `${side === "additions" ? "new" : "old"} line ${line}, ${kind}: ${words}`,
     };
   });
 }

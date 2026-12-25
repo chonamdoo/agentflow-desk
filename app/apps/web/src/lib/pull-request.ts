@@ -120,10 +120,3 @@ export function pullRequestOffer(input: {
     pr: isActivePr(input.pr) ? input.pr : null,
   };
 }
-
-/** Why the control says "PR requested", for its hover text. */
-export function prRequestedHint(requested: "queued" | "sent"): string {
-  return requested === "queued"
-    ? "Queued behind the running turn: the agent opens the pull request when that turn ends"
-    : "The agent is opening a pull request";
-}

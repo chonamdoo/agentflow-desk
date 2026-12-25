@@ -23,8 +23,8 @@ const RELATION: Record<ForkRelation, MessageKey> = {
 };
 
 /** How the Diff panel names a session: its title, else its purpose. */
-export const sessionName = (s: Session | undefined) =>
-  s ? (s.title ?? s.purpose) : "another session";
+export const sessionName = (s: Session | undefined, fallback = "") =>
+  s ? (s.title ?? s.purpose) : fallback;
 
 /** The view menu's "Compare with" section; nothing when no session is related. */
 export function CompareMenuItems({
@@ -70,7 +70,7 @@ export function CompareLegend({
   against: DiffAgainst | undefined;
 }) {
   const { lang, t } = useI18n();
-  const otherName = other ? sessionName(other) : t("compare.another");
+  const otherName = sessionName(other, t("compare.another"));
   return (
     <div
       className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-0.5 border-b border-border px-3 py-1.5 text-2xs text-muted-foreground"

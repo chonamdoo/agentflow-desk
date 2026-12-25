@@ -1,8 +1,10 @@
 import { GitPullRequest } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { prRequestedHint } from "@/lib/pull-request";
+import { useI18n } from "@/lib/i18n";
 import { useLayoutStore } from "@/stores/layout";
 import { useAskForPullRequest, usePullRequestOffer } from "./open-pr";
+
+const hintKey = { queued: "diff.prQueuedHint", sent: "diff.prSentHint" } as const;
 
 /**
  * The disabled "PR requested" control that replaces **Open PR** while a request is in progress.
@@ -18,10 +20,11 @@ export function PrRequestedButton({
   size: "xs" | "sm";
   variant?: "ghost";
 }) {
+  const { t } = useI18n();
   return (
-    <span title={prRequestedHint(requested)} className="inline-flex">
+    <span title={t(hintKey[requested])} className="inline-flex">
       <Button size={size} variant={variant} disabled>
-        <GitPullRequest /> PR requested
+        <GitPullRequest /> {t("diff.prRequested")}
       </Button>
     </span>
   );
@@ -35,16 +38,17 @@ export function PushToastPrAction({ sessionId }: { sessionId: string }) {
   const offer = usePullRequestOffer(sessionId);
   const askForPr = useAskForPullRequest(sessionId);
   const openTab = useLayoutStore((s) => s.openRightTab);
+  const { t } = useI18n();
   if (offer.pr) {
     return (
       <button type="button" data-button data-action onClick={() => openTab("github")}>
-        View PR #{offer.pr.number}
+        {t("diff.viewPr", { number: offer.pr.number })}
       </button>
     );
   }
   if (offer.requested) {
     return (
-      <span title={prRequestedHint(offer.requested)} className="inline-flex">
+      <span title={t(hintKey[offer.requested])} className="inline-flex">
         <button
           type="button"
           data-button
@@ -53,7 +57,7 @@ export function PushToastPrAction({ sessionId }: { sessionId: string }) {
           className="opacity-60"
           style={{ cursor: "default" }}
         >
-          PR requested
+          {t("diff.prRequested")}
         </button>
       </span>
     );
@@ -61,7 +65,7 @@ export function PushToastPrAction({ sessionId }: { sessionId: string }) {
   if (!offer.canAsk) return null;
   return (
     <button type="button" data-button data-action onClick={askForPr}>
-      Open PR
+      {t("diff.openPr")}
     </button>
   );
 }

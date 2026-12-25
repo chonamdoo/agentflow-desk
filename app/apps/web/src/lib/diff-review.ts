@@ -11,12 +11,13 @@ import type { DiffScope } from "@codeden/contracts";
  * handling a line's first `pointermove` and reuses it, so call this as that event bubbles out
  * (see `useCommentButtonLabels`). Labelled buttons are skipped, so repeated calls are cheap.
  */
-export function labelCommentButtons(host: ParentNode): void {
+export function labelCommentButtons(host: ParentNode, name: string, title: string): void {
   for (const view of host.querySelectorAll("diffs-container")) {
-    const buttons = view.shadowRoot?.querySelectorAll("[data-utility-button]:not([aria-label])");
+    const buttons = view.shadowRoot?.querySelectorAll("[data-utility-button]");
     for (const button of buttons ?? []) {
-      button.setAttribute("aria-label", "Comment");
-      button.setAttribute("title", "Comment (drag for several lines)");
+      if (button.getAttribute("aria-label") === name) continue;
+      button.setAttribute("aria-label", name);
+      button.setAttribute("title", title);
     }
   }
 }
