@@ -290,7 +290,7 @@ fun SessionQueuedMessagesSection(
                 null, "user", "owner" -> "나"
                 "pm" -> "PM"
                 "orchestrator" -> "홈"
-                else -> queued.sender
+                else -> queued.sender.orEmpty()
             }
             DsCard(Modifier.testTag("queued-message-${queued.id}")) {
                 Row(
