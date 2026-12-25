@@ -185,9 +185,7 @@ pub use doctor_probe::{
     DbProbeReport, DoctorMetadataSnapshot, DoctorObservedTableCounts, DoctorStorageStats,
     DoctorTableCounts, probe_readonly,
 };
-pub use factory::{
-    FACTORY_AUTONOMY_MODES, is_factory_autonomy_mode, normalize_factory_autonomy_mode,
-};
+pub use factory::{FACTORY_AUTONOMY_MODES, normalize_factory_autonomy_mode};
 pub use lsp_install_intents::{
     ConsumeLspInstallCasInput, LspInstallCasOutcome, StoredLspInstallIntent,
 };

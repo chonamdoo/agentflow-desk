@@ -16,8 +16,7 @@ pub mod unicode;
 pub use core_token::core_token_pattern;
 pub use png::{
     INVALID_IMAGE_MARKER, MAX_PNG_BYTES, MAX_PNG_DIMENSION, PngImageBlock, PngRejection,
-    PngVerifyError, VerifiedPngBytes, crc32, decode_strict_base64_bytes, encode_base64,
-    gate_image_block,
+    VerifiedPngBytes, crc32, decode_strict_base64_bytes, encode_base64, gate_image_block,
 };
 pub use spans::{
     MarkerStyle, SecretKind, SecretSpan, SpanScan, is_sensitive_key, is_sensitive_key_value,
@@ -2714,10 +2713,6 @@ pub struct RedactedText(String);
 impl RedactedText {
     pub fn redact(raw: &str) -> Self {
         redact_spans(raw, MarkerStyle::Sha256)
-    }
-
-    pub fn redact_with_style(raw: &str, style: MarkerStyle) -> Self {
-        redact_spans(raw, style)
     }
 
     pub fn whole(raw: &str) -> Self {

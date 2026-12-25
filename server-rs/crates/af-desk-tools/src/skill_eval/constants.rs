@@ -38,8 +38,6 @@ pub const TAXONOMY_CLASSES: [&str; 4] = [
 ];
 
 pub const VERDICT_PASS: &str = "pass";
-pub const VERDICT_IMPROVED: &str = "improved";
-pub const VERDICT_DISCARDED: &str = "discarded";
 pub const VERDICT_ESCALATE_STEP_BACK: &str = "escalate_step_back";
 pub const VERDICT_BLOCKED_ARCH_GAP: &str = "blocked_arch_or_ci_gap";
 pub const VERDICT_BENCHMARK_TAMPERED: &str = "benchmark_tampered";

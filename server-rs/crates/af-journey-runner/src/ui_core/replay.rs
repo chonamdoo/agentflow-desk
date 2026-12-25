@@ -251,13 +251,6 @@ fn collect_assertion_targets(assertion: &super::UiAssertion, out: &mut Vec<Trace
     }
 }
 
-pub async fn strict_journey(
-    spec: &crate::schema::JourneySpec,
-    directory: &Path,
-) -> Result<usize, ReplayError> {
-    strict_journey_for_build(spec, directory, None).await
-}
-
 pub async fn strict_journey_for_build(
     spec: &crate::schema::JourneySpec,
     directory: &Path,

@@ -626,15 +626,6 @@ impl ProvenanceSigningKey {
         Self::new(key_id, raw.into_bytes()).map(Some)
     }
 
-    pub fn from_env_strict() -> Result<Self, StateModelError> {
-        Self::try_from_env()?.ok_or_else(|| {
-            StateModelError::provenance(
-                ERR_PROVENANCE_KEY_MISSING,
-                format!("{PROVENANCE_SIGNING_KEY_ENV} is required for ClassARunner trust mode"),
-            )
-        })
-    }
-
     pub fn scrub_from_text(&self, text: &str) -> String {
         let mut out = text.to_owned();
         if let Ok(utf8) = std::str::from_utf8(&self.secret)
@@ -1856,15 +1847,6 @@ fn check_raw_schema_version(raw: &str) -> Result<(), StateModelError> {
 }
 
 impl CounterexampleArtifact {
-    pub fn from_shrink(
-        cfg: &GeneratorConfig,
-        shrink: &ShrinkResult,
-        provenance: ExecutionProvenance,
-    ) -> Result<Self, StateModelError> {
-        let key = ProvenanceSigningKey::from_env_strict()?;
-        Self::from_shrink_signed(cfg, shrink, provenance, &key)
-    }
-
     pub fn from_shrink_signed(
         cfg: &GeneratorConfig,
         shrink: &ShrinkResult,
@@ -2002,19 +1984,6 @@ impl CounterexampleArtifact {
         payload.extend_from_slice(PROVENANCE_MAC_DOMAIN_V2);
         payload.extend_from_slice(&body);
         Ok(hmac_sha256_hex(&key.secret, &payload))
-    }
-
-    pub fn verify_for_build(
-        &self,
-        expected: &RuntimeBuildContext,
-    ) -> Result<VerifiedProvenance, StateModelError> {
-        let env_key = ProvenanceSigningKey::try_from_env()?;
-        self.verify_with_policy(
-            expected,
-            ReplayBuildPolicy::SameBuildOnly,
-            None,
-            env_key.as_ref(),
-        )
     }
 
     pub fn verify_with_policy(
@@ -2223,21 +2192,6 @@ impl CounterexampleArtifact {
         let bytes = serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?;
         fs::write(&path, bytes).map_err(|e| e.to_string())?;
         Ok(path)
-    }
-
-    pub fn load_and_verify(
-        path: &Path,
-        expected: &RuntimeBuildContext,
-    ) -> Result<Self, StateModelError> {
-        let env_key = ProvenanceSigningKey::try_from_env()?;
-        Self::load_and_verify_with_policy(
-            path,
-            expected,
-            ReplayBuildPolicy::SameBuildOnly,
-            None,
-            env_key.as_ref(),
-        )
-        .map(|(artifact, _)| artifact)
     }
 
     pub fn load_and_verify_with_policy(
@@ -5737,16 +5691,6 @@ pub async fn verify_live_browser_replay_server_effect_and_restart(
     outcome
 }
 
-pub async fn execute_and_shrink_real_server(
-    cfg: &GeneratorConfig,
-    guard: GuardControl,
-    paths: &RunnerPaths,
-    artifact_dir: Option<&Path>,
-) -> Result<StateModelRunReport, StateModelError> {
-    let env_key = ProvenanceSigningKey::try_from_env()?;
-    execute_and_shrink_real_server_with_key(cfg, guard, paths, artifact_dir, env_key.as_ref()).await
-}
-
 pub async fn execute_and_shrink_real_server_with_key(
     cfg: &GeneratorConfig,
     guard: GuardControl,
@@ -5864,28 +5808,6 @@ pub async fn execute_and_shrink_real_server_with_key(
             redact_text_with_key(&err, Some(key)),
         )),
     }
-}
-
-pub async fn replay_counterexample_against_real_server(
-    artifact_path: &Path,
-    expected: &RuntimeBuildContext,
-    class_b_off: bool,
-    guard: GuardControl,
-    paths: &RunnerPaths,
-) -> Result<ReplayVerdict, StateModelError> {
-    let env_key = ProvenanceSigningKey::try_from_env()?;
-    replay_counterexample_with_options(
-        artifact_path,
-        expected,
-        paths,
-        ReplayExecutionOptions {
-            policy: ReplayBuildPolicy::SameBuildOnly,
-            class_b_off,
-            guard,
-            signing_key: env_key.as_ref(),
-        },
-    )
-    .await
 }
 
 #[derive(Clone, Copy)]

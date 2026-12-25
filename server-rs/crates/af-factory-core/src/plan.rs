@@ -62,10 +62,6 @@ pub struct LoopState {
 }
 
 impl LoopState {
-    pub fn is_kill_switch_active(&self) -> bool {
-        self.global_kill_switch || self.project_kill_switch
-    }
-
     pub fn gate_stop_reason(&self) -> Option<StopReason> {
         if self.boot_hold {
             return Some(StopReason::BootHold);

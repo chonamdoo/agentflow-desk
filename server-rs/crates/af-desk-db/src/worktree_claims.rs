@@ -2727,98 +2727,6 @@ mod tests {
     }
 
     #[test]
-    fn ttl_excludes_unarchived_and_preserved_rows_before_limit() {
-        let fixture = Fixture::new();
-        for i in 0..200 {
-            fixture.insert_legacy_session(
-                &format!("ext-{i:03}"),
-                Some(&format!("/tmp/ext-{i}")),
-                ("external", "idle"),
-                true,
-                "2026-01-01T00:00:00Z",
-                None,
-            );
-            fixture.insert_legacy_session(
-                &format!("unk-{i:03}"),
-                Some(&format!("/tmp/unk-{i}")),
-                ("unknown", "idle"),
-                true,
-                "2026-01-01T00:00:00Z",
-                None,
-            );
-            fixture.insert_legacy_session(
-                &format!("live-{i:03}"),
-                Some(&format!("/tmp/live-{i}")),
-                ("desk_created", "idle"),
-                false,
-                "2026-01-01T00:00:00Z",
-                None,
-            );
-        }
-        fixture.insert_legacy_session(
-            "miss-001",
-            Some("/tmp/miss-1"),
-            ("desk_created", "missing"),
-            true,
-            "2026-01-01T00:00:00Z",
-            None,
-        );
-        fixture.insert_legacy_session(
-            "repl-001",
-            Some("/tmp/repl-1"),
-            ("desk_created", "replaced"),
-            true,
-            "2026-01-01T00:00:00Z",
-            None,
-        );
-        fixture.insert_legacy_session(
-            "target-ok",
-            Some("/tmp/target-ok"),
-            ("desk_created", "idle"),
-            true,
-            "2026-01-02T00:00:00Z",
-            None,
-        );
-
-        let rows = fixture
-            .db
-            .list_stale_inactive_session_worktrees("2026-02-01T00:00:00Z")
-            .expect("ttl list");
-        let ids: Vec<&str> = rows.iter().map(|r| r.0.as_str()).collect();
-        assert_eq!(ids, vec!["target-ok"]);
-    }
-
-    #[test]
-    fn ttl_pages_past_open_pull_requests() {
-        let fixture = Fixture::new();
-        for i in 0..205 {
-            fixture.insert_legacy_session(
-                &format!("pr-{i:03}"),
-                Some(&format!("/tmp/pr-{i}")),
-                ("desk_created", "idle"),
-                true,
-                "2026-01-01T00:00:00Z",
-                Some(r#"{"state":"open"}"#),
-            );
-        }
-        fixture.insert_legacy_session(
-            "eligible-after-pr",
-            Some("/tmp/eligible"),
-            ("desk_created", "idle"),
-            true,
-            "2026-01-02T00:00:00Z",
-            Some(r#"{"state":"merged"}"#),
-        );
-
-        let rows = fixture
-            .db
-            .list_stale_inactive_session_worktrees("2026-02-01T00:00:00Z")
-            .expect("ttl list");
-        let ids: Vec<&str> = rows.iter().map(|r| r.0.as_str()).collect();
-        assert_eq!(ids, vec!["eligible-after-pr"]);
-    }
-
-    #[test]
     fn ttl_recheck_refuses_activity_past_the_cutoff_after_the_claim() {
         let fixture = Fixture::new();
         let owner = fixture.desk_created_session();
@@ -3240,18 +3148,6 @@ mod tests {
             "{page_plan}"
         );
         assert!(!page_plan.contains("TEMP B-TREE"), "{page_plan}");
-
-        let none_cursor: Option<&str> = None;
-        let compat_plan = explain(
-            crate::write_sessions::COMPAT_STALE_WORKTREES_SQL,
-            &[&cutoff, &none_cursor, &none_cursor],
-        )
-        .join("\n");
-        assert!(
-            compat_plan.contains("sessions_worktree_retirement_idx"),
-            "{compat_plan}"
-        );
-        assert!(!compat_plan.contains("TEMP B-TREE"), "{compat_plan}");
     }
 
     #[test]

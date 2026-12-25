@@ -739,11 +739,6 @@ pub fn parse_cited_tokens_str(text: &str) -> Vec<CitedToken> {
     tokens
 }
 
-pub fn parse_cited_tokens(feature_map_path: &Path) -> io::Result<Vec<CitedToken>> {
-    let text = fs::read_to_string(feature_map_path)?;
-    Ok(parse_cited_tokens_str(&text))
-}
-
 pub fn verify_feature_map(repo_root: &Path, feature_map_path: &Path) -> FeatureMapReport {
     verify_feature_map_with_options(repo_root, feature_map_path, LedgerCheckMode::Warn, None)
 }
