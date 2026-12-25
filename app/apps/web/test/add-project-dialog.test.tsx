@@ -630,6 +630,7 @@ describe("ProjectSourcePicker", () => {
     fireEvent.change(nameInput, { target: { value: "  our-map  " } });
     fireEvent.click(submitBtn);
     fireEvent.click(submitBtn);
+    await waitFor(() => expect(createEmptyProject).toHaveBeenCalled());
     expect(createEmptyProject).toHaveBeenCalledTimes(1);
     expect(createEmptyProject).toHaveBeenCalledWith({ name: "our-map" });
 
