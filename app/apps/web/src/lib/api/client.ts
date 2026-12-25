@@ -15,6 +15,7 @@ import type {
   CreateEmptyProjectRequest,
   CreateProjectRequest,
   CreateProjectResponse,
+  DeleteSessionResponse,
   DiffResult,
   DiffScope,
   DisconnectGithubResponse,
@@ -352,6 +353,7 @@ export interface CodeDenClient extends AfCompositionsApi {
   /** Hide a session and remove its worktree (§9); `force` drops uncommitted changes. */
   archiveSession(sessionId: string, opts?: { force?: boolean }): Promise<ArchiveSessionResponse>;
   unarchiveSession(sessionId: string): Promise<Session>;
+  deleteSession(sessionId: string): Promise<DeleteSessionResponse>;
   getSessionWorktreeRemoval(sessionId: string): Promise<WorktreeRemovalTarget>;
   removeSessionWorktree(
     sessionId: string,

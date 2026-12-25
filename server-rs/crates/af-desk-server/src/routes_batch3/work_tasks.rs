@@ -12,22 +12,22 @@ use serde_json::{Value, json};
 
 use super::Batch3Context;
 use super::sessions_inbox_orch::interrupt_work_session;
+use crate::batch1_context::db_error_response;
 use crate::event_hub::sync_db_events_and_notify;
 use crate::features::af_cli::cli::{
     AfCallKind, AfInvokeOptions, build_af_op_argv, invoke_af_with_options, non_empty_body_str,
     resolve_af_project_cwd,
 };
 use crate::features::read_api::registry::Registry;
+use crate::http_primitives::{SCOPE_MOBILE_STANDARD, is_owner_approval_actor, run_db};
 use crate::orchestration::pm_work::{READ_BOARD_MAX_AGE, holds_work_tasks};
 use crate::orchestration::pm_work_view::{RunFacts, WorkSnapshot};
-use crate::routes_batch1::{db_error_response, run_db};
 use crate::routes_wave0::json_response_opts;
 
 type Reply = Response<Full<Bytes>>;
 
 pub(crate) fn may_answer(actor: &str) -> bool {
-    crate::oncall_repro::is_owner_approval_actor(actor)
-        || actor == crate::routes_batch2::SCOPE_MOBILE_STANDARD
+    is_owner_approval_actor(actor) || actor == SCOPE_MOBILE_STANDARD
 }
 
 fn owner_required(ctx: &Batch3Context<'_>) -> Reply {
@@ -39,7 +39,7 @@ fn owner_required(ctx: &Batch3Context<'_>) -> Reply {
 }
 
 async fn may_see(ctx: &Batch3Context<'_>, session_id: &str) -> Result<bool, Reply> {
-    let scope = crate::approved_recall::recall_scope_for_request(ctx)
+    let scope = crate::routes_batch3::recall_scope_for_request(ctx)
         .map_err(|err| err.into_response(ctx.csp_host, ctx.skip_csp))?;
     let id = session_id.to_string();
     run_db(ctx.db, move |db| {
@@ -327,7 +327,7 @@ pub(crate) async fn stop_before_fresh_start(
     .await
 }
 
-pub(crate) async fn stop_before_project_removal(
+pub async fn stop_before_project_removal(
     method: &Method,
     path: &str,
     ctx: &Batch3Context<'_>,
@@ -477,13 +477,13 @@ mod tests {
 
     use super::*;
     use crate::auth::IngressMode;
+    use crate::batch2_state::Batch2State;
     use crate::event_hub::Batch4State;
     use crate::model_discovery::ModelDiscoveryCache;
     use crate::orchestration::pm_work::updated_frame;
     use crate::orchestration::pm_work_tools::{
         ASK_OWNER, REQUEST_SEND, SUBMIT_RESULT, execute_work_task_tool,
     };
-    use crate::routes_batch2::Batch2State;
     use crate::routes_batch3::Batch3State;
     use crate::routes_batch3::connectors_runtime::{
         connector_vault_key, send_approved_work_message,

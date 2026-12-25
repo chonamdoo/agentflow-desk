@@ -1,12 +1,27 @@
 import type { EventEnvelope } from "@codeden/contracts";
-import { act, cleanup, fireEvent, waitFor } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import {
+  createMemoryHistory,
+  createRootRoute,
+  createRouter,
+  RouterProvider,
+} from "@tanstack/react-router";
+import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AmbientStatusFooter } from "@/components/shell/ambient-bar";
-import { localTzOffsetMinutes } from "@/components/usage/format";
+import { TooltipProvider } from "@/components/ui/tooltip";
+import { usageKeys, useUsageReport } from "@/components/usage/api";
+import { localToday, localTzOffsetMinutes, shiftDay } from "@/components/usage/format";
 import { mockUsageApi } from "@/components/usage/mock-data";
+import { ClientProvider } from "@/lib/api";
 import { createMockClient } from "@/lib/api/mock";
 import { useLocaleStore } from "@/stores/locale";
 import { renderWithClient } from "./utils";
+
+function RangeProbe({ range }: { range: { from: string; to: string } }) {
+  useUsageReport(range);
+  return null;
+}
 
 const liveListeners = vi.hoisted(() => new Set<(env: EventEnvelope) => void>());
 
@@ -80,5 +95,102 @@ describe("#1042 shared web shell parity (real routes and controls)", () => {
     } finally {
       tzSpy.mockRestore();
     }
+  });
+
+  it("refreshes today on turn.failed without extra invalidations off /reports, and refreshes the active /reports range once per burst", async () => {
+    const today = localToday();
+    const range30d = { from: shiftDay(today, -29), to: today };
+    const baseLimits = await mockUsageApi.limits();
+    const baseReport = await mockUsageApi.report(range30d);
+    const seenQueries: Array<{ from: string; to: string; tzOffsetMinutes?: number }> = [];
+    vi.spyOn(mockUsageApi, "limits").mockResolvedValue({ ...baseLimits, windows: [] });
+    vi.spyOn(mockUsageApi, "report").mockImplementation(async (params) => {
+      seenQueries.push({
+        from: params.from,
+        to: params.to,
+        tzOffsetMinutes: params.tzOffsetMinutes,
+      });
+      return baseReport;
+    });
+
+    const mountAt = (path: string, withActiveRange: boolean) => {
+      const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      const client = createMockClient();
+      const router = createRouter({
+        routeTree: createRootRoute({
+          component: () => (
+            <>
+              <AmbientStatusFooter enableLiveQuota />
+              {withActiveRange ? <RangeProbe range={range30d} /> : null}
+            </>
+          ),
+        }),
+        history: createMemoryHistory({ initialEntries: [path] }),
+      });
+      const view = render(
+        <ClientProvider client={client}>
+          <QueryClientProvider client={queryClient}>
+            <TooltipProvider>
+              <RouterProvider router={router} />
+            </TooltipProvider>
+          </QueryClientProvider>
+        </ClientProvider>,
+      );
+      return { view, queryClient };
+    };
+
+    const emit = (env: EventEnvelope) => {
+      for (const listener of liveListeners) listener(env);
+    };
+    const failedEvent = (seq: number): EventEnvelope => ({
+      seq,
+      ts: new Date().toISOString(),
+      sessionId: "s-1",
+      type: "agent.turn.failed",
+      payload: {
+        type: "turn.failed",
+        threadId: "th-1",
+        turnId: `t-${seq}`,
+        error: { message: "boom" },
+      },
+    });
+    const completedEvent = (seq: number): EventEnvelope => ({
+      seq,
+      ts: new Date().toISOString(),
+      sessionId: "s-1",
+      type: "agent.turn.completed",
+      payload: {
+        type: "turn.completed",
+        threadId: "th-1",
+        turnId: `t-${seq}`,
+      },
+    });
+
+    const offReports = mountAt("/sessions/s-1", false);
+    offReports.queryClient.setQueryData(usageKeys.report(range30d), baseReport);
+    await waitFor(() => expect(seenQueries).toHaveLength(1));
+    await act(async () => {
+      emit(failedEvent(1));
+    });
+    await waitFor(() => expect(seenQueries).toHaveLength(2));
+    expect(seenQueries[1]?.tzOffsetMinutes).toBeDefined();
+    expect(offReports.queryClient.getQueryState(usageKeys.report(range30d))?.isInvalidated).toBe(
+      false,
+    );
+    offReports.view.unmount();
+
+    seenQueries.length = 0;
+    const onReports = mountAt("/reports", true);
+    await waitFor(() => expect(seenQueries).toHaveLength(2));
+    await act(async () => {
+      emit(completedEvent(2));
+      emit(failedEvent(3));
+    });
+    await waitFor(() => expect(seenQueries).toHaveLength(4));
+    await new Promise((resolve) => setTimeout(resolve, 350));
+    expect(seenQueries).toHaveLength(4);
+    expect(seenQueries.slice(2).filter((q) => q.from === range30d.from)).toHaveLength(1);
+    expect(seenQueries.slice(2).filter((q) => q.tzOffsetMinutes !== undefined)).toHaveLength(1);
+    onReports.view.unmount();
   });
 });

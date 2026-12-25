@@ -1,9 +1,10 @@
+import type { Project } from "@codeden/contracts";
 import { Link } from "@tanstack/react-router";
 import { Activity, Cpu, PanelLeftOpen, Search, ShieldCheck } from "lucide-react";
-import { Fragment, type ReactNode } from "react";
+import { Fragment, type ReactNode, useMemo } from "react";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useI18n } from "@/lib/i18n";
-import { useSnapshot } from "@/lib/queries";
+import { useSnapshotData } from "@/lib/queries";
 import { formatCombo, shortcut } from "@/lib/shortcuts";
 import { cn } from "@/lib/utils";
 import { SIDEBAR, useLayoutStore } from "@/stores/layout";
@@ -42,8 +43,23 @@ function RailItem({
   );
 }
 
+const EMPTY_PROJECTS: Project[] = [];
+const EMPTY_PROJECT_IDS: string[] = [];
+
 export function SidebarRail({ onExpand }: { onExpand?: () => void } = {}) {
-  const { data } = useSnapshot();
+  const projects = useSnapshotData((s) => s.projects, EMPTY_PROJECTS);
+  const waitingProjectIds = useSnapshotData(
+    (snap) =>
+      [
+        ...new Set(
+          snap.sessions.flatMap((session) =>
+            session.status === "waiting" && session.projectId ? [session.projectId] : [],
+          ),
+        ),
+      ].sort(),
+    EMPTY_PROJECT_IDS,
+  );
+  const waitingProjects = useMemo(() => new Set(waitingProjectIds), [waitingProjectIds]);
   const { t } = useI18n();
   const toggleLayout = useLayoutStore((s) => s.toggleSidebar);
   const toggleSidebar = onExpand ?? toggleLayout;
@@ -102,9 +118,9 @@ export function SidebarRail({ onExpand }: { onExpand?: () => void } = {}) {
       </div>
       <div className="my-3 h-px w-6 bg-sidebar-border" />
       <div className="flex min-h-0 flex-1 flex-col items-center gap-1 overflow-y-auto pb-8 scroll-pb-8 scroll-thin">
-        {data?.projects.map((p, i) => {
-          const waiting = data.sessions.some((s) => s.projectId === p.id && s.status === "waiting");
-          const endsPinned = p.pinned && data.projects[i + 1]?.pinned === false;
+        {projects.map((p, i) => {
+          const waiting = waitingProjects.has(p.id);
+          const endsPinned = p.pinned && projects[i + 1]?.pinned === false;
           return (
             <Fragment key={p.id}>
               <RailItem label={p.pinned ? t("nav.railPinned", { name: p.name }) : p.name}>

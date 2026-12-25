@@ -16,14 +16,6 @@ export const SERIES_COLORS: { light: string; dark: string }[] = [
 
 export const OTHER_COLOR = { light: "#a3a29c", dark: "#6b6a65" };
 
-/** Token categories in the tokens chart, in stacking order. */
-export const TOKEN_KINDS = [
-  { key: "input", label: "Input", slot: 0 },
-  { key: "cacheWrite", label: "Cache writes", slot: 1 },
-  { key: "cacheRead", label: "Cache reads", slot: 2 },
-  { key: "output", label: "Output", slot: 6 },
-] as const;
-
 /** Providers keep the same color everywhere. */
 const FIXED_SLOTS: Record<string, number> = {
   codex: 0,

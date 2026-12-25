@@ -30,8 +30,8 @@ use crate::features::af_cli::completion_receipt::AfRunReceipt;
 use crate::features::af_cli::js_json::JsValue;
 use crate::features::af_cli::tamper_verdict_gate::{self, GitDiffError, TamperOutcome};
 use crate::features::af_cli::worker_autonomy::capped_worker_preset;
+use crate::http_primitives::run_db;
 use crate::providers::SupportedProvider;
-use crate::routes_batch1::run_db;
 
 const DEFAULT_DELEGATION_POLL_MS: u64 = 2_000;
 const MIN_DELEGATION_POLL_MS: u64 = 20;
@@ -337,7 +337,7 @@ pub fn is_real_git_repo(path: &Path) -> bool {
         })
 }
 
-fn non_empty_json_str<'a>(val: &'a Value, keys: &[&str]) -> Option<&'a str> {
+pub fn non_empty_json_str<'a>(val: &'a Value, keys: &[&str]) -> Option<&'a str> {
     for key in keys {
         if let Some(s) = val
             .get(*key)

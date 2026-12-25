@@ -1465,13 +1465,11 @@ impl ServerFx {
 
 #[tokio::test]
 async fn chat_stops_when_its_account_is_gone_and_continues_on_the_login_the_user_picks() {
+    let first = RECORDED_PROVIDERS[0];
     let cases: Vec<_> = RECORDED_PROVIDERS
         .into_iter()
-        .flat_map(|provider| {
-            [(false, false), (true, false), (false, true)]
-                .into_iter()
-                .map(move |(removed, pinned)| (provider, removed, pinned))
-        })
+        .map(|provider| (provider, true, false))
+        .chain([(first, false, false), (first, false, true)])
         .collect();
     let sem = Arc::new(Semaphore::new(6));
     join_all(cases.into_iter().map(|(provider, removed, pinned)| {

@@ -385,10 +385,16 @@ describe("M2 C20 UI components", () => {
     fireEvent.keyDown(input, { key: "Enter" });
 
     await waitFor(() => {
-      expect(send).toHaveBeenCalledWith("pm", "p-storefront", {
-        text: "Summarize running cards",
-        attachments: [],
-      });
+      expect(send).toHaveBeenCalledWith(
+        "pm",
+        "p-storefront",
+        {
+          text: "Summarize running cards",
+          attachments: [],
+        },
+        "queue",
+        { clientMessageId: expect.any(String) },
+      );
     });
   });
 });

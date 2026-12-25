@@ -63,7 +63,7 @@ import { Button } from "@/components/ui/button";
 import { isMockMode } from "@/lib/api";
 import { isCapabilityAvailable } from "@/lib/capabilities";
 import { type MessageKey, useI18n } from "@/lib/i18n";
-import { useOptionalSnapshotData, useSnapshot, useSnapshotData } from "@/lib/queries";
+import { useOptionalSnapshotData, useSnapshotData } from "@/lib/queries";
 import { sidebarPalette } from "@/lib/shell-metrics";
 import { useVisibleSelection } from "@/lib/use-visible-selection";
 import { cn } from "@/lib/utils";
@@ -137,7 +137,7 @@ function CodingWorkflowSettingsCard() {
 
 function About() {
   // The server's version (the web bundle's constant may be older after a relabelled build).
-  const version = useSnapshot().data?.serverVersion ?? CODEDEN_VERSION;
+  const version = useSnapshotData((s) => s.serverVersion ?? CODEDEN_VERSION, CODEDEN_VERSION);
   const { t } = useI18n();
   return (
     <SettingsSection title={t("settings.about.title")}>

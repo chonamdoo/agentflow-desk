@@ -24,7 +24,6 @@
     "test_only_pub_fn:server-rs/crates/af-desk-db/src/connectors.rs::load_outbound_send_approval",
     "test_only_pub_fn:server-rs/crates/af-desk-db/src/factory.rs::list_factory_review_gate_reports",
     "test_only_pub_fn:server-rs/crates/af-desk-server/src/policy_shadow.rs::from_paths",
-    "test_only_pub_fn:server-rs/crates/af-desk-server/src/policy_shadow.rs::is_protected_path_for_policy",
     "test_only_pub_fn:server-rs/crates/af-desk-server/src/policy_shadow.rs::session_stored_elevation_grant",
     "test_only_pub_fn:server-rs/crates/af-desk-server/src/prompt_compaction.rs::partition_messages_for_compaction",
     "test_only_pub_fn:server-rs/crates/af-desk-server/src/prompt_compaction.rs::plan_incremental_compaction",

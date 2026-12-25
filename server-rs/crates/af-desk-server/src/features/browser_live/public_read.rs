@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 use url::Url;
 
 use crate::auth::IngressMode;
+use crate::batch1_context::db_error_response;
 use crate::capability::{Capability, Reason};
 use crate::features::browser_core::policy::PolicyError;
 use crate::features::browser_core::public_read::{
@@ -16,7 +17,7 @@ use crate::features::browser_core::public_read::{
     validate_public_site_policy,
 };
 use crate::features::browser_core::wall::{WallKind, guard_browser_interaction};
-use crate::routes_batch1::{db_error_response, run_db};
+use crate::http_primitives::run_db;
 use crate::routes_batch3::Batch3Context;
 use crate::routes_wave0::json_response_opts;
 

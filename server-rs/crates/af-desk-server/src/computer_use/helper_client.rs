@@ -13,7 +13,7 @@ use thiserror::Error;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::watch;
-use tokio::time::{Instant, sleep, timeout};
+pub use tokio::time::{Instant, sleep, timeout};
 use uuid::Uuid;
 
 use crate::computer_use::protocol::{

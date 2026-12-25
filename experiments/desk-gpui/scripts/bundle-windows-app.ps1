@@ -138,7 +138,7 @@ $ArchTag = Resolve-ArchTag
 $ManifestPath = Join-Path $RootDir "Cargo.toml"
 $ServerManifestPath = Join-Path $RepoRoot "server-rs\Cargo.toml"
 $BinSrc = Join-Path $RootDir "target\release\desk-gpui.exe"
-$ServerBinSrc = Join-Path $RepoRoot "server-rs\target\release\af-desk-server.exe"
+$ServerBinSrc = Join-Path $RepoRoot "server-rs\target\dist\af-desk-server.exe"
 $DistRoot = if ([string]::IsNullOrWhiteSpace($OutDir)) {
     Join-Path $RootDir "dist"
 } else {
@@ -157,8 +157,8 @@ if (-not $SkipBuild) {
     Write-Host "Building release desk-gpui.exe..."
     Invoke-CheckedCommand -FilePath "cargo" -ArgumentList @("build", "--release", "--manifest-path", $ManifestPath)
 
-    Write-Host "Building release af-desk-server.exe..."
-    Invoke-CheckedCommand -FilePath "cargo" -ArgumentList @("build", "--release", "--manifest-path", $ServerManifestPath, "--offline", "--locked")
+    Write-Host "Building dist af-desk-server.exe..."
+    Invoke-CheckedCommand -FilePath "cargo" -ArgumentList @("build", "--profile", "dist", "--manifest-path", $ServerManifestPath, "--offline", "--locked")
 
     if ((-not (Test-Path -LiteralPath $WebDistDir -PathType Container)) -and
         (Test-Path -LiteralPath (Join-Path $AppDir "node_modules")) -and

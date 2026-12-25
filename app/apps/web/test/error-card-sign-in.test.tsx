@@ -172,7 +172,11 @@ describe("original request recovery", () => {
       retry.click();
       retry.click();
     });
-    await waitFor(() => expect(live.sent).toHaveBeenCalledWith("s1", input, "send"));
+    await waitFor(() =>
+      expect(live.sent).toHaveBeenCalledWith("s1", input, "send", {
+        clientMessageId: expect.any(String),
+      }),
+    );
     expect(live.sent).toHaveBeenCalledTimes(1);
   });
 
@@ -237,6 +241,10 @@ describe("original request recovery", () => {
     const retry = await screen.findByRole("button", retryButton);
     expect(live.sent).not.toHaveBeenCalled();
     fireEvent.click(retry);
-    await waitFor(() => expect(live.sent).toHaveBeenCalledWith("s1", input, "send"));
+    await waitFor(() =>
+      expect(live.sent).toHaveBeenCalledWith("s1", input, "send", {
+        clientMessageId: expect.any(String),
+      }),
+    );
   });
 });

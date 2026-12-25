@@ -1,7 +1,7 @@
 pub mod decision_metrics;
 pub mod inbox_search;
 pub mod projects;
-pub(crate) mod registry;
+pub(crate) use af_desk_routes::features::read_api::registry;
 pub mod session_export;
 pub mod sessions;
 pub mod snapshot;

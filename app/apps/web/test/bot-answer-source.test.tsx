@@ -383,4 +383,22 @@ describe("saving a binding other bots use", () => {
     );
     expect(save).toHaveBeenCalledTimes(1);
   });
+
+  it("says why a limited device cannot preview or save a binding other projects use", async () => {
+    const client = createMockClient();
+    const refusal = () => new ApiRequestError(403, "project_forbidden", "server text");
+    const preview = vi.spyOn(client, "previewProviderBinding").mockRejectedValueOnce(refusal());
+    vi.spyOn(client, "upsertProviderBinding").mockRejectedValue(refusal());
+    const { panel } = await openPanel(client);
+    fireEvent.click(within(panel).getByText("default-claude"));
+    const words =
+      "다른 프로젝트의 봇도 쓰는 연결이라 이 기기에서는 바꿀 수 없어요. 서버가 있는 컴퓨터에서 바꿔 주세요.";
+
+    fireEvent.click(within(panel).getByTestId("binding-save-btn"));
+    expect((await within(panel).findByTestId("binding-form-error")).textContent).toBe(words);
+    preview.mockResolvedValue([]);
+    fireEvent.click(within(panel).getByTestId("binding-save-btn"));
+    await waitFor(() => expect(client.upsertProviderBinding).toHaveBeenCalled());
+    expect((await within(panel).findByTestId("binding-form-error")).textContent).toBe(words);
+  });
 });

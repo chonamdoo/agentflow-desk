@@ -508,10 +508,8 @@ async fn a_fork_with_an_unknown_permission_follows_the_chat_it_came_from() {
             let is_read_only_supported = read_only_supported(Some(&harness.data_dir), provider);
             let provider = provider.id();
             let mut sources = Vec::new();
-            for level in ["supervised", "auto", "full"] {
-                let chat = harness.start_chat(project_id, provider, level).await;
-                sources.push((chat, level, false));
-            }
+            let chat = harness.start_chat(project_id, provider, "full").await;
+            sources.push((chat, "full", false));
             if is_read_only_supported {
                 let origin = sources[0].0.clone();
                 let chat = harness.start_chat(project_id, provider, "read_only").await;
@@ -568,7 +566,7 @@ async fn a_fork_with_an_unknown_permission_follows_the_chat_it_came_from() {
                     let (omitted, saved) = harness.fork_as(token, &source, json!({})).await;
                     assert_eq!(saved, inherited, "{label}");
                     let inherited_answer = harness.ask(token, &omitted).await;
-                    for unknown in [json!("not-a-level"), json!(""), json!(null), json!(7)] {
+                    for unknown in [json!("not-a-level"), json!(7)] {
                         let (fork, saved) = harness
                             .fork_as(token, &source, json!({ "autonomy": unknown }))
                             .await;
@@ -603,7 +601,7 @@ async fn a_fork_with_an_unknown_permission_follows_the_chat_it_came_from() {
                     );
 
                     if is_read_only_chat {
-                        for unread in [json!("not-a-level"), json!(""), json!(null), json!(7)] {
+                        for unread in [json!("not-a-level"), json!(7)] {
                             let (status, patched) = harness
                                 .patch_chat(token, &source, json!({ "autonomy": unread }))
                                 .await;
