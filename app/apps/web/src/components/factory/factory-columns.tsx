@@ -24,7 +24,7 @@ import { useClient } from "@/lib/api";
 import { factoryKeys } from "@/lib/factory";
 import { ago } from "@/lib/format";
 import { cn } from "@/lib/utils";
-import { CHECK_HELP, CHECK_LABEL, STAGE_LABEL } from "./meta";
+import { CHECK_HELP, CHECK_LABEL, STAGE_LABEL, stopReasonText } from "./meta";
 import { RetryButton } from "./retry-button";
 
 function Column({ title, count, children }: { title: string; count: number; children: ReactNode }) {
@@ -230,17 +230,21 @@ export function RecentColumn({
     <Column title="Recent merges & reverts" count={recent.length}>
       {recent.map((w) => {
         const s = recentIcon[w.stage as keyof typeof recentIcon] ?? recentIcon.merged;
+        const why = stopReasonText(w.stage, w.reason);
         const row = (
           <>
             <s.icon className={cn("size-3.5 shrink-0", s.cls)} aria-hidden />
             <span
               className={cn("truncate", w.stage === "rejected" && "text-fg3")}
-              title={[w.reason, w.note].filter(Boolean).join(" · ") || undefined}
+              title={[why, w.note].filter(Boolean).join(" · ") || undefined}
             >
               {w.title}
             </span>
-            <span className={cn("ml-auto shrink-0 text-3xs", s.cls)}>
-              {STAGE_LABEL[w.stage].label.toLowerCase()} · {ago(w.updatedAt, "en")}
+            <span className={cn("ml-auto flex max-w-[60%] shrink-0 gap-1 text-3xs", s.cls)}>
+              <span className="truncate" title={why ?? undefined} data-testid="factory-item-why">
+                {why ?? STAGE_LABEL[w.stage].label.toLowerCase()}
+              </span>
+              <span className="shrink-0">· {ago(w.updatedAt, "en")}</span>
             </span>
           </>
         );
