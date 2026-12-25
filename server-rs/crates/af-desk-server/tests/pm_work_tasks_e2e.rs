@@ -3288,6 +3288,8 @@ async fn archived_work_session_and_queued_messages_refuse_sending() {
             "{id}"
         );
     }
+}
+
 #[tokio::test]
 async fn a_task_status_notice_wakes_only_the_pm_conversation_that_created_it() {
     let fx = Fx::start("notice-parent").await;
