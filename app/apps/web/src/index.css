@@ -1074,6 +1074,11 @@
       transform var(--dur-2) var(--e-spring),
       box-shadow var(--dur-2) var(--e-spring);
   }
+  @media (max-width: 360px) {
+    .seg > button {
+      padding-inline: var(--s2_5u);
+    }
+  }
   .seg > button:active:not(:disabled) {
     transform: scale(0.985);
   }
