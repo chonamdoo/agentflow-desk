@@ -561,25 +561,19 @@ async fn expect_fail_cli_distinguishes_assertion_failure_pass_and_harness_errors
         })
     };
 
-    let (
-        red_out,
-        pass_out,
-        prereq_out,
-        last_404_out,
-        unres_out,
-        schema_out,
-        srv_out,
-        no_match_out,
-        db_out,
-    ) = tokio::join!(
-        run_ef(red_path.clone(), p.server_bin.clone()),
-        run_ef(pass_path.clone(), p.server_bin.clone()),
-        run_ef(prereq_fail_path.clone(), p.server_bin.clone()),
-        run_ef(last_step_404_path.clone(), p.server_bin.clone()),
-        run_ef(unresolved_var_path.clone(), p.server_bin.clone()),
+    let (schema_out, srv_out, no_match_out) = tokio::join!(
         run_ef(bad_schema_path.clone(), p.server_bin.clone()),
         run_ef(red_path.clone(), missing_srv),
         no_match_fut,
+    );
+    let (red_out, pass_out, prereq_out) = tokio::join!(
+        run_ef(red_path.clone(), p.server_bin.clone()),
+        run_ef(pass_path.clone(), p.server_bin.clone()),
+        run_ef(prereq_fail_path.clone(), p.server_bin.clone()),
+    );
+    let (last_404_out, unres_out, db_out) = tokio::join!(
+        run_ef(last_step_404_path.clone(), p.server_bin.clone()),
+        run_ef(unresolved_var_path.clone(), p.server_bin.clone()),
         run_ef(bad_db_path.clone(), p.server_bin.clone()),
     );
 
@@ -3582,13 +3576,22 @@ async fn state_model_cli_enforces_fail_closed_hmac_signing_and_zero_secret_expos
         ),
         async {
             let cli_pid_log = dir.join("cli-replay-proxy-pids.log");
-            let buggy_cli_bin = compile_wire_fault_server_proxy(
-                &dir,
-                "cli-replay-buggy-proxy",
-                &paths.server_bin,
-                &cli_pid_log,
-                None,
-            );
+            let buggy_cli_bin = {
+                let dir = dir.clone();
+                let server_bin = paths.server_bin.clone();
+                let cli_pid_log = cli_pid_log.clone();
+                tokio::task::spawn_blocking(move || {
+                    compile_wire_fault_server_proxy(
+                        &dir,
+                        "cli-replay-buggy-proxy",
+                        &server_bin,
+                        &cli_pid_log,
+                        None,
+                    )
+                })
+                .await
+                .expect("join compile proxy")
+            };
             let mut paths_buggy = paths.clone();
             paths_buggy.server_bin = buggy_cli_bin;
             let build_buggy =
