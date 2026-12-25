@@ -6119,4 +6119,28 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn image_quality_auto_is_read_as_low_until_a_patch_saves_it() {
+        let dir = temp_dir("image-quality-auto");
+        let db = DeskDb::open(&dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db");
+        fs::write(
+            dir.join("settings.json"),
+            r#"{"imageGeneration":{"quality":"auto"}}"#,
+        )
+        .expect("write old settings");
+
+        let old = try_read_settings_json(&dir).expect("read old settings");
+        assert_eq!(old["imageGeneration"]["quality"], json!("low"));
+
+        let saved = db
+            .patch_settings_json(&dir, &json!({"imageGeneration":{"quality":"auto"}}))
+            .expect("pick auto");
+        assert_eq!(saved["imageGeneration"]["quality"], json!("auto"));
+        let reread = try_read_settings_json(&dir).expect("read picked settings");
+        assert_eq!(reread["imageGeneration"]["quality"], json!("auto"));
+        assert!(reread["imageGeneration"].get("qualityChosen").is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

@@ -5,9 +5,11 @@ export type SafelyFocusable<T extends HTMLElement = HTMLElement> = T & {
   readonly __safelyFocusable: true;
 };
 
-export function hasOpenModalDialog(): boolean {
+export function hasOpenModalDialog(inside: Element | null = null): boolean {
   if (typeof document === "undefined") return false;
-  return Boolean(document.querySelector(OPEN_MODAL_SELECTOR));
+  return [...document.querySelectorAll(OPEN_MODAL_SELECTOR)].some(
+    (modal) => !modal.contains(inside),
+  );
 }
 
 export function isSafelyFocusable<T extends HTMLElement>(el: T | null): el is SafelyFocusable<T> {

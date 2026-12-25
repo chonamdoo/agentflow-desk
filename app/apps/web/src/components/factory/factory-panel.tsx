@@ -14,7 +14,12 @@ import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useClient } from "@/lib/api";
 import { FactoryNotConnectedError } from "@/lib/api/factory-api";
-import { factoryKeys, useFactoryStatus, useGlobalStopSetting } from "@/lib/factory";
+import {
+  factoryKeys,
+  readyForYouCount,
+  useFactoryStatus,
+  useGlobalStopSetting,
+} from "@/lib/factory";
 import { ago, compact, usd } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
 import { AutonomyDialog, ExperimentalBadge } from "./autonomy-dialog";
@@ -143,9 +148,7 @@ export function FactoryPanel({ project }: { project: Project }) {
   if (!f) return <Skeleton className="h-72 w-full rounded-xl" />;
   const globalStopped = globalFactory?.killSwitch ?? f.globalKillSwitch;
   const stopped = f.killSwitch || globalStopped || f.loopState === "stopped";
-  const readyCount = f.inProgress.filter(
-    (w) => w.step === "merge" && w.stage === "verifying",
-  ).length;
+  const readyCount = readyForYouCount(f.inProgress);
   const budgetUsd = f.limits.dailyBudget.usd;
   const budgetTokens = f.limits.dailyBudget.tokens;
   const spendUsd = spendTodayUsd(f.spendToday);

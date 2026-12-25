@@ -8,7 +8,7 @@ import {
   type UsageTotals,
 } from "@codeden/contracts";
 import { useQueryClient } from "@tanstack/react-query";
-import { Link, useParams } from "@tanstack/react-router";
+import { Link, useParams, useRouterState } from "@tanstack/react-router";
 import {
   Activity,
   AlertTriangle,
@@ -21,7 +21,7 @@ import {
   ShieldCheck,
   Square,
 } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { AfGlobalHoldButton } from "@/components/af/af-hold-banner";
 import { Hotkey } from "@/components/common/bits";
 import { useNow } from "@/components/factory-view/hooks";
@@ -509,6 +509,12 @@ export function AmbientStatusFooter({
   const { t, lang } = useI18n();
   const nowMs = useNow();
   const queryClient = useQueryClient();
+  const isReportsRoute = useRouterState({
+    select: (s) =>
+      s.location.pathname === "/reports" || s.location.pathname.startsWith("/reports/"),
+  });
+  const isReportsRouteRef = useRef(isReportsRoute);
+  isReportsRouteRef.current = isReportsRoute;
   const [showUsed, setShowUsed] = useState(false);
   const [lastFailover, setLastFailover] = useState<ProviderFailoverPayload | null>(null);
   const [todayWindow, setTodayWindow] = useState(() => {
@@ -553,6 +559,13 @@ export function AmbientStatusFooter({
       usageInvalidateTimer = setTimeout(() => {
         usageInvalidateTimer = null;
         if (cancelled) return;
+        if (isReportsRouteRef.current) {
+          void queryClient.invalidateQueries({
+            queryKey: ["usage", "report"],
+            refetchType: "active",
+          });
+          return;
+        }
         void queryClient.invalidateQueries({
           queryKey: usageKeys.report({
             from: currentToday.day,
@@ -584,7 +597,11 @@ export function AmbientStatusFooter({
 
     const offLive = onLiveEvent((env) => {
       if (isAgentEnvelope(env)) {
-        if (env.payload.type === "turn.completed" || env.payload.type === "usage.updated") {
+        if (
+          env.payload.type === "turn.completed" ||
+          env.payload.type === "turn.failed" ||
+          env.payload.type === "usage.updated"
+        ) {
           syncToday();
           scheduleTodayUsageInvalidate();
         }

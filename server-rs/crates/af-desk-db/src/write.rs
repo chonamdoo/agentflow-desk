@@ -5120,6 +5120,7 @@ fn apply_settings_patch_on_conn_with_reply_style(
     let prev_disabled = disabled_providers_from_settings(&base);
     crate::idle_compaction::settle_idle_compaction_fields(&mut base, patch);
     merge_settings_value(&mut base, patch);
+    crate::settings_contract::mark_chosen_image_quality(&mut base, patch);
     crate::settings::sync_patch_touched_aliases(&mut base, patch);
     crate::settings::validate_merged_settings(&base)?;
     crate::settings_contract::normalize_validated_settings_fields_in_place(&mut base);
