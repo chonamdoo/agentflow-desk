@@ -181,10 +181,12 @@ impl BotDashboardPanelState {
         {
             return req_id.clone();
         }
-        let req_id = crate::settings_personal_draft::new_request_id().unwrap_or_else(|| {
-            let short: String = preview_sha256.chars().take(12).collect();
-            format!("dash-{}-{short}", self.serial)
-        });
+        let req_id =
+            crate::settings_pane::settings_reply_style::settings_personal_draft::new_request_id()
+                .unwrap_or_else(|| {
+                    let short: String = preview_sha256.chars().take(12).collect();
+                    format!("dash-{}-{short}", self.serial)
+                });
         self.pending_confirm_request = Some((preview_sha256.to_string(), req_id.clone()));
         req_id
     }
@@ -737,7 +739,7 @@ impl BotMemoryPanelState {
                     self.draft_title.clone()
                 };
                 let note_id = self.pending_create_note_id.clone().unwrap_or_else(|| {
-                    crate::settings_personal_draft::new_request_id()
+                    crate::settings_pane::settings_reply_style::settings_personal_draft::new_request_id()
                         .unwrap_or_else(|| format!("note-{}", self.serial.wrapping_add(1)))
                 });
                 self.pending_create_note_id = Some(note_id.clone());
@@ -1186,7 +1188,7 @@ pub fn render_bot_dashboard_panel(
                 let mut row = div()
                     .flex()
                     .flex_col()
-                    .gap(px(space::legacy::PX2))
+                    .gap(px(space::S0_5U))
                     .p(px(space::S2U))
                     .rounded(px(radius::SM))
                     .bg(rgb(palette.s2))

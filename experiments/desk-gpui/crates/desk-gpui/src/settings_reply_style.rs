@@ -2,7 +2,7 @@ use super::*;
 use desk_protocol::personal_assist::{EXAMPLE_CHARS, EXAMPLE_LIMIT, PersonalStyle, valid_example};
 
 #[path = "settings_personal_draft.rs"]
-mod settings_personal_draft;
+pub(crate) mod settings_personal_draft;
 
 #[derive(Default)]
 pub(super) struct Editor {
