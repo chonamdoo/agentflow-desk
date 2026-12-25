@@ -5706,6 +5706,13 @@ impl DeskDb {
         let patch_input = input.clone();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
+                let session = ensure_session_mutable(tx, &sid)?;
+                if session.archived_at.is_some() || session.status == "archived" {
+                    return Err(DbError::Conflict {
+                        code: "session_archived",
+                        message: format!("Session {sid} is archived"),
+                    });
+                }
                 let existing_raw: Option<String> = tx
                     .query_row(
                         "SELECT input FROM queued_messages WHERE id = ?1 AND session_id = ?2 LIMIT 1",
@@ -5819,6 +5826,13 @@ impl DeskDb {
         let mid = message_id.to_string();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
+                let session = ensure_session_mutable(tx, &sid)?;
+                if session.archived_at.is_some() || session.status == "archived" {
+                    return Err(DbError::Conflict {
+                        code: "session_archived",
+                        message: format!("Session {sid} is archived"),
+                    });
+                }
                 let existing = load_queued_messages_on_conn(tx, &sid)?
                     .into_iter()
                     .find(|m| m.id == mid);
@@ -5903,6 +5917,23 @@ impl DeskDb {
             None
         };
         let allowed = crate::read::allowed_projects_param(allowed_project_ids);
+        let guard_sql = format!(
+            "SELECT 1 FROM inbox_items \
+             WHERE id = ?1 AND status = 'open' \
+               AND kind = 'question' \
+               AND session_id IS NOT NULL AND request_id IS NOT NULL AND item_id IS NOT NULL \
+               AND EXISTS ( \
+                   SELECT 1 FROM items \
+                   INNER JOIN turns ON turns.session_id = items.session_id AND turns.id = items.turn_id \
+                   WHERE items.session_id = inbox_items.session_id \
+                     AND items.id = inbox_items.item_id \
+                     AND items.kind = 'user_question' \
+                     AND items.status = 'in_progress' \
+                     AND turns.status IN ('running', 'starting') \
+               ) \
+               AND {} LIMIT 1",
+            crate::read::inbox_in_allowed_projects(2)
+        );
         let update_sql = format!(
             "UPDATE inbox_items SET status = ?2, resolution = COALESCE(?3, resolution), \
              resolved_at = ?4, updated_at = ?5 WHERE id = ?1 AND (?6 IS NULL OR status = ?6) AND {}",
@@ -5910,6 +5941,20 @@ impl DeskDb {
         );
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
+                if matches!(target_status.as_str(), "resolved" | "dismissed") {
+                    for item_id in &owned_ids {
+                        let is_open_session_request: Option<i64> = tx
+                            .query_row(&guard_sql, params![item_id, allowed], |r| r.get(0))
+                            .optional()?;
+                        if is_open_session_request.is_some() {
+                            return Err(DbError::Conflict {
+                                code: "session_request_needs_response",
+                                message: "Open session requests close only via POST /api/sessions/:id/respond"
+                                    .to_string(),
+                            });
+                        }
+                    }
+                }
                 let mut count = 0usize;
                 for item_id in &owned_ids {
                     let changed = tx.execute(
@@ -10125,5 +10170,215 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["open"]
         );
+    }
+
+    #[test]
+    fn open_session_requests_refuse_direct_inbox_close() {
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).unwrap();
+        let (sess_a, _) = db
+            .create_session(
+                &json!({ "provider": "codex", "role": "worker", "cwd": "/tmp", "projectId": "proj-a" }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
+            .unwrap();
+        let (sess_b, _) = db
+            .create_session(
+                &json!({ "provider": "codex", "role": "worker", "cwd": "/tmp", "projectId": "proj-b" }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
+            .unwrap();
+        db.with_conn(|conn| {
+            for (sid, turn_id, status) in [
+                (sess_a.id.as_str(), "turn-running", "running"),
+                (sess_a.id.as_str(), "turn-completed", "completed"),
+                (sess_b.id.as_str(), "turn-starting", "starting"),
+            ] {
+                conn.execute(
+                    "INSERT INTO turns (id, thread_id, session_id, status, started_at) \
+                     VALUES (?1, ?2, ?2, ?3, '2026-12-23T00:00:00Z')",
+                    params![turn_id, sid, status],
+                )?;
+            }
+            for (sid, item_id, turn_id) in [
+                (sess_a.id.as_str(), "item-q-live", "turn-running"),
+                (sess_a.id.as_str(), "item-q-stale", "turn-completed"),
+                (sess_b.id.as_str(), "item-q-foreign", "turn-starting"),
+            ] {
+                conn.execute(
+                    "INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at) \
+                     VALUES (?1, ?2, ?1, ?3, 1, 'user_question', 'in_progress', '{}', '2026-12-23T00:00:00Z', '2026-12-23T00:00:00Z')",
+                    params![sid, item_id, turn_id],
+                )?;
+            }
+            for (id, kind, status, sid, req_id, item_id) in [
+                ("inb-notice", "message", "open", None, None, None),
+                (
+                    "inb-q-live",
+                    "question",
+                    "open",
+                    Some(sess_a.id.as_str()),
+                    Some("req-q1"),
+                    Some("item-q-live"),
+                ),
+                (
+                    "inb-q-stale",
+                    "question",
+                    "open",
+                    Some(sess_a.id.as_str()),
+                    Some("req-q2"),
+                    Some("item-q-stale"),
+                ),
+                (
+                    "inb-q-foreign",
+                    "question",
+                    "open",
+                    Some(sess_b.id.as_str()),
+                    Some("req-q3"),
+                    Some("item-q-foreign"),
+                ),
+                (
+                    "inb-a-open",
+                    "approval",
+                    "open",
+                    Some(sess_a.id.as_str()),
+                    Some("req-a1"),
+                    None,
+                ),
+                (
+                    "inb-a-noreq",
+                    "approval",
+                    "open",
+                    Some(sess_a.id.as_str()),
+                    None,
+                    None,
+                ),
+                (
+                    "inb-q-done",
+                    "question",
+                    "resolved",
+                    Some(sess_a.id.as_str()),
+                    Some("req-q4"),
+                    None,
+                ),
+            ] {
+                conn.execute(
+                    "INSERT INTO inbox_items (id, kind, status, title, session_id, request_id, item_id, created_at, updated_at) \
+                     VALUES (?1, ?2, ?3, ?1, ?4, ?5, ?6, '2026-12-23T00:00:00Z', '2026-12-23T00:00:00Z')",
+                    params![id, kind, status, sid, req_id, item_id],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+
+        let err = db
+            .dismiss_open_inbox_items(&["inb-notice".into(), "inb-q-live".into()], None)
+            .expect_err("active session question must refuse bulk dismiss");
+        assert!(matches!(
+            err,
+            DbError::Conflict {
+                code: "session_request_needs_response",
+                ..
+            }
+        ));
+        assert_eq!(db.get_inbox_item("inb-notice").unwrap().status, "open");
+        assert_eq!(db.get_inbox_item("inb-q-live").unwrap().status, "open");
+
+        let err = db
+            .mutate_inbox_items_in_projects(
+                &["inb-notice".into(), "inb-q-live".into()],
+                "resolved",
+                None,
+                None,
+            )
+            .expect_err("active session question must refuse bulk resolve");
+        assert!(matches!(
+            err,
+            DbError::Conflict {
+                code: "session_request_needs_response",
+                ..
+            }
+        ));
+        assert_eq!(db.get_inbox_item("inb-notice").unwrap().status, "open");
+        assert_eq!(db.get_inbox_item("inb-q-live").unwrap().status, "open");
+
+        let foreign = db
+            .dismiss_open_inbox_items(&["inb-q-foreign".into()], Some(&["proj-a".to_string()]))
+            .unwrap();
+        assert_eq!(foreign, 0);
+        assert_eq!(db.get_inbox_item("inb-q-foreign").unwrap().status, "open");
+
+        assert_eq!(
+            db.dismiss_open_inbox_items(&["inb-q-stale".into()], None)
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            db.get_inbox_item("inb-q-stale").unwrap().status,
+            "dismissed"
+        );
+
+        assert_eq!(
+            db.mutate_inbox_items_in_projects(&["inb-a-open".into()], "resolved", None, None)
+                .unwrap(),
+            1
+        );
+        assert_eq!(db.get_inbox_item("inb-a-open").unwrap().status, "resolved");
+
+        assert_eq!(
+            db.mutate_inbox_items(&["inb-a-noreq".into()], "resolved", None)
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            db.mutate_inbox_items(&["inb-q-done".into()], "dismissed", None)
+                .unwrap(),
+            1
+        );
+    }
+
+    #[test]
+    fn archived_session_rejects_queued_message_patch_and_delete() {
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).unwrap();
+        for (role, expected_code) in [
+            ("worker", "session_archived"),
+            ("pm", "role_session_archived"),
+        ] {
+            let (sess, _) = db
+                .create_session(
+                    &json!({ "provider": "codex", "role": role, "cwd": "/tmp" }),
+                    crate::write_usage::UsageInitiatorKind::Unknown,
+                )
+                .unwrap();
+            let (msg, _) = db
+                .enqueue_session_message(
+                    &sess.id,
+                    &json!({ "text": "keep me" }),
+                    Some("human"),
+                    None,
+                )
+                .unwrap();
+            db.set_session_archived(&sess.id, true).unwrap();
+
+            let patch_err = db
+                .update_queued_message(&sess.id, &msg.id, &json!({ "text": "edited" }))
+                .expect_err("archived session must reject queue patch");
+            assert!(
+                matches!(patch_err, DbError::Conflict { code, .. } if code == expected_code),
+                "{role}: {patch_err:?}"
+            );
+
+            let del_err = db
+                .delete_or_send_queued_message(&sess.id, &msg.id, false)
+                .expect_err("archived session must reject queue delete");
+            assert!(
+                matches!(del_err, DbError::Conflict { code, .. } if code == expected_code),
+                "{role}: {del_err:?}"
+            );
+
+            let kept = db.list_queued_messages(&sess.id).unwrap();
+            assert_eq!(kept.len(), 1);
+            assert_eq!(kept[0].input["text"], "keep me");
+        }
     }
 }
