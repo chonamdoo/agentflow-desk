@@ -44,7 +44,7 @@ internal object GeneratedAgentFlowComponentSize {
     val iconMd = 16.dp
     val iconLg = 20.dp
     val controlSm = 32.dp
-    val controlMd = 44.dp
+    val controlMd = 48.dp
     val controlLg = 50.dp
     val avatarSm = 24.dp
     val avatarMd = 32.dp

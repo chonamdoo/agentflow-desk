@@ -295,7 +295,7 @@
     {
       "id": "control_md",
       "symbols": { "css": "--sz-control-md", "rust": "CONTROL_MD", "kotlin": "controlMd", "swift": "controlMd" },
-      "values": { "web": 36, "gpui": 36, "android": 44, "ios": 44 }
+      "values": { "web": 36, "gpui": 36, "android": 48, "ios": 44 }
     },
     {
       "id": "control_lg",
