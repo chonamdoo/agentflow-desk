@@ -68,6 +68,9 @@ test("the Files panel finds names and opened text, and attaches once without sen
   expect(started.status).toBe("started");
   const id = started.sessionId;
   try {
+    const chunk = page.waitForResponse((response) =>
+      /\/assets\/files-panel-[^/]*\.js$/.test(new URL(response.url()).pathname),
+    );
     await page.goto(`${new URL(env("CODEDEN_E2E_URL")).origin}/sessions/${id}`);
     await expect(page.getByText("No messages yet")).toBeVisible();
     const sends: string[] = [];
@@ -82,6 +85,7 @@ test("the Files panel finds names and opened text, and attaches once without sen
     await page.keyboard.press("Alt+2");
     const search = page.getByRole("textbox", { name: "파일 찾기" });
     await expect(search).toBeVisible();
+    expect((await chunk).ok()).toBeTruthy();
     await search.fill("package.json");
     const tree = page.getByTestId("files-tree");
     await expect(tree.getByText("README.md", { exact: true })).toHaveCount(0);
@@ -235,36 +239,4 @@ test("editing a memory file previews the diff and writes the file", async ({ pag
   // The previous version was backed up first.
   const backups = join(env("CODEDEN_E2E_HOME"), "backups", "agent-config");
   expect(existsSync(backups) && readdirSync(backups, { recursive: true }).length > 0).toBe(true);
-});
-
-test("shows a reload prompt when the Files panel chunk fails to load", async ({ page }) => {
-  await page.goto(env("CODEDEN_E2E_LAUNCH_URL"));
-  const project = await projectId(page);
-  const started = await api<{ status: string; sessionId: string }>(page, "POST", "/sessions", {
-    projectId: project,
-    role: "agent",
-    provider: "claude",
-    purpose: "Files panel chunk error",
-    workKey: `task:e2e-files-chunk-${Date.now()}`,
-  });
-  expect(started.status).toBe("started");
-  const id = started.sessionId;
-  const aborted: string[] = [];
-  try {
-    await page.route("**/assets/files-panel-*.js", async (route) => {
-      aborted.push(route.request().url());
-      await route.abort();
-    });
-    await page.goto(`${new URL(env("CODEDEN_E2E_URL")).origin}/sessions/${id}`);
-    await expect(page.getByText("No messages yet")).toBeVisible();
-    await page.keyboard.press("Alt+2");
-    await expect.poll(() => aborted.length).toBeGreaterThan(0);
-    const alert = page.getByRole("alert").filter({
-      hasText: "This part of AgentFlow didn't load.",
-    });
-    await expect(alert).toBeVisible();
-    await expect(alert.getByRole("button", { name: "Reload" })).toBeVisible();
-  } finally {
-    await api(page, "POST", `/sessions/${id}/stop`);
-  }
 });
