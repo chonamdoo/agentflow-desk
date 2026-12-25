@@ -94,6 +94,32 @@ final class SessionWorkTests: XCTestCase {
         XCTAssertEqual(mapped.map(\.id), ["u1", "work-interrupted-files:t1:file:0", "u2"])
     }
 
+    func testFileEvidenceIsHiddenOnlyWhenTheSameTurnHasAFileEditToolCall() throws {
+        let editCall = #"{"id":"tool-t1-tu-1","kind":"tool_call","status":"completed","toolKind":"file_edit","toolName":"Write","title":"Write note.txt","changes":[{"path":"/tmp/work/note.txt","change":"modify"}],"input":{"file_path":"note.txt","content":"hi"},"output":{"text":"ok","truncated":false,"totalBytes":2},"durationMs":12}"#
+        let answeredWithBoth = #"{"id":"a1","kind":"assistant_message","status":"completed","text":"done","fileEvidence":{"files":[{"path":"note.txt","action":"edit","state":"applied","patchTruncated":false}],"truncated":false}}"#
+        let nextQuestion = #"{"kind":"user_message","id":"u2","input":{"text":"옛 턴"}}"#
+        let answeredWithEvidenceOnly = #"{"id":"a2","kind":"assistant_message","status":"completed","text":"done","fileEvidence":{"files":[{"path":"old.txt","action":"edit","state":"applied","patchTruncated":false}],"truncated":false}}"#
+        for provider in providers {
+            let mapped = try messages(
+                [question, editCall, answeredWithBoth, nextQuestion, answeredWithEvidenceOnly],
+                provider: provider,
+                turns: ["t1", "t1", "t1", "t2", "t2"]
+            )
+            let context = provider ?? "none"
+            XCTAssertEqual(mapped.map(\.id), ["u1", "a1", "u2", "a2"], context)
+            XCTAssertEqual(mapped[1].work.map(\.id), ["tool-t1-tu-1"], context)
+            XCTAssertEqual(mapped[1].work.map(\.title), ["파일 수정"], context)
+            XCTAssertEqual(mapped[1].work.map(\.status), ["완료"], context)
+            XCTAssertEqual(mapped[1].work.map(\.summary), ["/tmp/work/note.txt"], context)
+            XCTAssertEqual(SessionWorkRow.headline(mapped[1].work), "작업 1건", context)
+            XCTAssertEqual(mapped[3].work.map(\.id), ["a2:file:0"], context)
+            XCTAssertEqual(mapped[3].work.map(\.title), ["파일 수정"], context)
+            XCTAssertEqual(mapped[3].work.map(\.status), ["적용됨"], context)
+            XCTAssertEqual(mapped[3].work.map(\.summary), ["old.txt"], context)
+            XCTAssertEqual(SessionWorkRow.headline(mapped[3].work), "작업 1건", context)
+        }
+    }
+
     func testAMissingFileListIsNamedInTheHeadline() throws {
         for provider in providers {
             let mapped = try messages([

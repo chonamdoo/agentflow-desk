@@ -105,7 +105,7 @@ final class SessionWorkRealServerTests: XCTestCase {
             _ = try await standard.sendSessionMessage(sessionId: sessionId, text: "파일을 써 줘", model: nil)
             let deadline = Date().addingTimeInterval(20)
             while Date() < deadline, !store.state.messages.contains(where: { message in
-                message.role == .assistant && message.work.contains { $0.summary == "note.txt" && $0.status == "적용됨" }
+                message.role == .assistant && !message.work.isEmpty
             }) {
                 if !store.state.isFetching {
                     store.send(.refresh)
@@ -115,9 +115,9 @@ final class SessionWorkRealServerTests: XCTestCase {
             let shown = store.state.messages.filter { !$0.work.isEmpty }
             XCTAssertEqual(shown.count, 1)
             XCTAssertEqual(shown.first?.role, .assistant)
-            XCTAssertEqual(shown.first?.work.map(\.summary), [work.appendingPathComponent("note.txt").path, "note.txt"])
-            XCTAssertEqual(shown.first?.work.map(\.title), ["파일 수정", "파일 수정"])
-            XCTAssertEqual(shown.first?.work.map(\.status), ["완료", "적용됨"])
+            XCTAssertEqual(shown.first?.work.map(\.summary), [work.appendingPathComponent("note.txt").path])
+            XCTAssertEqual(shown.first?.work.map(\.title), ["파일 수정"])
+            XCTAssertEqual(shown.first?.work.map(\.status), ["완료"])
 
             let again = try await standard.fetchSessionDetail(sessionId: sessionId).messages.filter { !$0.work.isEmpty }
             XCTAssertEqual(again.map(\.id), shown.map(\.id))

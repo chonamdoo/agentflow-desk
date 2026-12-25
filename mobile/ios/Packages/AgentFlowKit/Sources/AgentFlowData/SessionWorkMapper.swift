@@ -12,6 +12,7 @@ enum SessionWorkMapper {
         _ entries: [SessionItemDTO],
         message: (SessionItemDTO) -> ProjectSessionMessage?
     ) -> [ProjectSessionMessage] {
+        let fileEditTurns = fileEditTurnIds(entries)
         var woven: [ProjectSessionMessage] = []
         var pending: [SessionWorkRow] = []
         var pendingTurn = ""
@@ -55,7 +56,8 @@ enum SessionWorkMapper {
                 continue
             }
             let kind = trimmed(obj["kind"]?.stringValue).lowercased()
-            let files = answerKinds.contains(kind) ? fileRows(obj, itemId: itemId) : []
+            let hasFileEditTool = fileEditTurns.contains(trimmed(entry.turnId))
+            let files = answerKinds.contains(kind) && !hasFileEditTool ? fileRows(obj, itemId: itemId) : []
             if !files.isEmpty { hold(files, from: entry) }
             if var mapped = message(entry) {
                 if answerKinds.contains(kind) {
@@ -71,6 +73,19 @@ enum SessionWorkMapper {
         }
         flush()
         return woven
+    }
+
+    private static func fileEditTurnIds(_ entries: [SessionItemDTO]) -> Set<String> {
+        var turns: Set<String> = []
+        for entry in entries {
+            let turnId = trimmed(entry.turnId)
+            guard !turnId.isEmpty,
+                  let obj = entry.item?.objectValue,
+                  trimmed(obj["kind"]?.stringValue).lowercased() == "tool_call",
+                  trimmed(obj["toolKind"]?.stringValue) == "file_edit" else { continue }
+            turns.insert(turnId)
+        }
+        return turns
     }
 
     private static func endOfTurn(_ turnId: String?, in messages: [ProjectSessionMessage]) -> Int {
