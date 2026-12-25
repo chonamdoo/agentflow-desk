@@ -41,6 +41,7 @@ internal fun ProjectEditor(
     onClose: () -> Unit,
     submit: (WorkspaceEdit) -> Unit,
     selectedNewChatAccounts: Map<ProviderId, String> = emptyMap(),
+    onRefreshModels: (suspend (List<String>, Map<String, String>) -> List<Pair<String, String?>>)? = null,
 ) {
     val providers = LocalProviderDirectory.current
     val id = project?.projectId.orEmpty()
@@ -103,6 +104,7 @@ internal fun ProjectEditor(
                                     }
                                 } },
                                 onSelect = { model = it; changed = true },
+                                onRefreshModels = onRefreshModels,
                             )
                             Text("모델과 추론 강도만 저장합니다. 계정은 새 대화에서 선택하세요.")
                         } else Text("첫 대화를 만든 뒤 모델을 선택할 수 있습니다.")

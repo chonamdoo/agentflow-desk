@@ -10,6 +10,9 @@ import com.agentflow.mobile.domain.repository.WorkspaceEdit
 import com.agentflow.mobile.prefs.DevicePrefs
 import dagger.hilt.android.lifecycle.HiltViewModel
 import javax.inject.Inject
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.sync.Mutex
 
 @HiltViewModel
@@ -61,6 +64,19 @@ class WorkspaceViewModel @Inject constructor(
     suspend fun flows(host: HostProfile, bot: String) = repository.flows(host, bot)
 
     suspend fun imageEngines(host: HostProfile) = repository.imageEngines(host)
+
+    suspend fun refreshProviderModels(
+        host: HostProfile,
+        providerIds: List<String>,
+        providerNames: Map<String, String>,
+    ): List<Pair<String, String?>> = coroutineScope {
+        providerIds.map { it.trim().lowercase() }.filter { it.isNotEmpty() }.distinct().map { id ->
+            async {
+                val result = repository.refreshProviderModels(host, id)
+                result.exceptionOrNull()?.let { (providerNames[id] ?: id) to it.message?.trim()?.ifEmpty { null } }
+            }
+        }.awaitAll().filterNotNull()
+    }
 
     suspend fun apply(host: HostProfile, change: WorkspaceEdit, onArchived: (SessionArchive) -> Unit = {}): Result<String> {
         if (!mutation.tryLock()) return Result.failure(IllegalStateException("이전 요청을 처리 중입니다."))
