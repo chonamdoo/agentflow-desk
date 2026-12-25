@@ -13,6 +13,7 @@ import { useClient } from "@/lib/api";
 import { parseVisionConflictError } from "@/lib/api/factory-api";
 import { ApiRequestError } from "@/lib/api/http";
 import { advanceProjectVisionGeneration, factoryKeys } from "@/lib/factory";
+import { useI18n } from "@/lib/i18n";
 import { useProject } from "@/lib/queries";
 import { cn } from "@/lib/utils";
 import {
@@ -151,6 +152,7 @@ function VisionPreview({ parsed, extraPaths }: { parsed: ParsedVision; extraPath
 }
 
 export function VisionPage({ projectId }: { projectId: string }) {
+  const { t } = useI18n();
   const client = useClient();
   const queryClient = useQueryClient();
   const project = useProject(projectId);
@@ -355,7 +357,7 @@ export function VisionPage({ projectId }: { projectId: string }) {
             <AlertTriangle className="size-4 shrink-0 text-[var(--failed)]" aria-hidden />
             <span>Could not load the project vision.</span>
             <Button size="sm" variant="outline" onClick={loadVision}>
-              Retry
+              {t("update.retry")}
             </Button>
           </div>
         </div>

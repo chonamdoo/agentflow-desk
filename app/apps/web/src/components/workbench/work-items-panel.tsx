@@ -4,7 +4,7 @@ import { useRef, useState } from "react";
 import { Button, Card, Chip, type DsStatusTone, Input } from "@/components/ui/design-system";
 import { useClient } from "@/lib/api";
 import { ago } from "@/lib/format";
-import { useI18n } from "@/lib/i18n";
+import { t as translateCurrent, useI18n } from "@/lib/i18n";
 import { useProjectArchived, useSession } from "@/lib/queries";
 import {
   createSessionWorkItem,
@@ -55,7 +55,7 @@ function statusTone(status: SessionWorkItemStatus): DsStatusTone {
 function statusLabel(status: SessionWorkItemStatus, isKo: boolean): string {
   switch (status) {
     case "open":
-      return isKo ? "열림" : "Open";
+      return translateCurrent("status.issue.open");
     case "in_progress":
       return isKo ? "진행 중" : "In progress";
     case "blocked":
@@ -72,7 +72,7 @@ function isTerminalStatus(status: SessionWorkItemStatus): boolean {
 }
 
 export function WorkItemsPanel({ sessionId }: { sessionId: string }) {
-  const { lang } = useI18n();
+  const { lang, t } = useI18n();
   const isKo = lang === "ko";
   const client = useClient();
   const queryClient = useQueryClient();
@@ -358,7 +358,7 @@ export function WorkItemsPanel({ sessionId }: { sessionId: string }) {
 
             {listQuery.isLoading ? (
               <div className="py-[var(--s4u)] text-center text-xs text-[var(--fg3,var(--muted-foreground))]">
-                {isKo ? "작업 항목을 불러오는 중..." : "Loading work items..."}
+                {t("workItems.loadingItems")}
               </div>
             ) : listQuery.error ? (
               <div className="py-[var(--s4u)] text-center text-xs text-destructive">
@@ -439,7 +439,7 @@ export function WorkItemsPanel({ sessionId }: { sessionId: string }) {
           <div data-testid="work-items-history-list" className="space-y-[var(--s2u)]">
             {historyQuery.isLoading ? (
               <div className="py-[var(--s4u)] text-center text-xs text-[var(--fg3,var(--muted-foreground))]">
-                {isKo ? "이력을 불러오는 중..." : "Loading history..."}
+                {t("workItems.loadingHistory")}
               </div>
             ) : historyQuery.error ? (
               <div className="py-[var(--s4u)] text-center text-xs text-destructive">

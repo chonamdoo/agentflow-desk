@@ -147,7 +147,7 @@ test.describe("real af-desk-server per-run and per-task token usage E2E", () => 
     await expect(page.getByTestId("tokens-per-completed-task")).toHaveText("200k");
 
     const totalCost = page.getByTestId("af-run-total-cost");
-    await expect(totalCost).toContainText("Unpriced");
+    await expect(totalCost).toContainText(/Unpriced|미집계/);
     await expect(totalCost).not.toContainText("$0.00");
 
     const runRows = page.getByTestId("af-run-usage-row");
@@ -157,7 +157,7 @@ test.describe("real af-desk-server per-run and per-task token usage E2E", () => 
     await expect(liveRow).not.toContainText("DONE");
     const unpricedRunRow = runRows.filter({ hasText: "run-e2e-unpriced" });
     await expect(unpricedRunRow).toContainText("Completed");
-    await expect(unpricedRunRow).toContainText("Unpriced");
+    await expect(unpricedRunRow).toContainText(/Unpriced|미집계/);
     await expect(unpricedRunRow).not.toContainText("$0.00");
 
     await card.getByRole("tab", { name: "By task" }).click();
@@ -166,7 +166,7 @@ test.describe("real af-desk-server per-run and per-task token usage E2E", () => 
     await expect(taskRows.filter({ hasText: "run-e2e-done" })).toContainText("Completed");
     await expect(taskRows.filter({ hasText: "run-e2e-live" })).toContainText("In progress");
     const unpricedTaskRow = taskRows.filter({ hasText: "t-unpriced" });
-    await expect(unpricedTaskRow).toContainText("Unpriced");
+    await expect(unpricedTaskRow).toContainText(/Unpriced|미집계/);
     await expect(unpricedTaskRow).not.toContainText("$0.00");
 
     expect(pageErrors).toEqual([]);
