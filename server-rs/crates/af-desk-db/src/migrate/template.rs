@@ -14,6 +14,9 @@ use super::{
     DbError, Migration, configure_connection, find_migrations_dir, migrate_schema, read_migrations,
 };
 
+#[cfg(all(unix, any(test, feature = "test-support")))]
+mod shared;
+
 pub(super) struct PrivateDir(pub(super) PathBuf);
 
 impl PrivateDir {
@@ -115,18 +118,22 @@ fn build(migrations: Vec<Migration>) -> Result<Arc<Image>, DbError> {
 
 type Cache = HashMap<(PathBuf, [u8; 32]), Arc<Image>>;
 
-fn image(migrations_dir: Option<&Path>) -> Result<Arc<Image>, DbError> {
-    static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
-    let dir = find_migrations_dir(migrations_dir)?.canonicalize()?;
-    let migrations = read_migrations(&dir)?.collect::<Result<Vec<_>, _>>()?;
+fn digest(migrations: &[Migration]) -> [u8; 32] {
     let mut hash = Sha256::new();
-    for migration in &migrations {
+    for migration in migrations {
         for bytes in [migration.name.as_bytes(), migration.sql.as_bytes()] {
             hash.update((bytes.len() as u64).to_le_bytes());
             hash.update(bytes);
         }
     }
-    let key = (dir, hash.finalize().into());
+    hash.finalize().into()
+}
+
+fn image(migrations_dir: Option<&Path>) -> Result<Arc<Image>, DbError> {
+    static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
+    let dir = find_migrations_dir(migrations_dir)?.canonicalize()?;
+    let migrations = read_migrations(&dir)?.collect::<Result<Vec<_>, _>>()?;
+    let key = (dir, digest(&migrations));
     let mut cache = CACHE
         .get_or_init(Mutex::default)
         .lock()
@@ -134,6 +141,9 @@ fn image(migrations_dir: Option<&Path>) -> Result<Arc<Image>, DbError> {
     if let Some(image) = cache.get(&key) {
         return Ok(image.clone());
     }
+    #[cfg(all(unix, any(test, feature = "test-support")))]
+    let image = shared::from_environment(&key.1, migrations)?;
+    #[cfg(not(all(unix, any(test, feature = "test-support"))))]
     let image = build(migrations)?;
     cache.insert(key, image.clone());
     Ok(image)

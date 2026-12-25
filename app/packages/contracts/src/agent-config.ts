@@ -11,19 +11,10 @@ import { Id, Timestamp } from "./common";
 export const AgentConfigProvider = z.enum(["claude", "codex", "agy"]);
 export type AgentConfigProvider = z.infer<typeof AgentConfigProvider>;
 
-export const AgentConfigFileProvider = z.enum(["claude", "codex", "agy", "all"]);
+export const AgentConfigFileProvider = z.string().min(1);
 export type AgentConfigFileProvider = z.infer<typeof AgentConfigFileProvider>;
 
-export const AgentConfigRoot = z.enum([
-  "home",
-  "project",
-  "auto_memory",
-  "agentflow",
-  "claude",
-  "codex",
-  "gemini",
-  "agy",
-]);
+export const AgentConfigRoot = z.string().min(1);
 export type AgentConfigRoot = z.infer<typeof AgentConfigRoot>;
 
 /** Agent-config screens that exist only for some providers. */
@@ -41,7 +32,7 @@ export interface AgentConfigFeatures {
  * Which optional agent-config screens each provider has. The UI reads this to decide which
  * tabs and choices to offer, and never branches on a provider id (Principle 5).
  */
-export const agentConfigFeatures: Record<AgentConfigProvider, AgentConfigFeatures> = {
+export const agentConfigFeatures: Readonly<Partial<Record<string, AgentConfigFeatures>>> = {
   claude: { hooks: true, skillSwitches: true },
   codex: { hooks: false, skillSwitches: true },
   agy: { hooks: false, skillSwitches: false },
@@ -49,7 +40,7 @@ export const agentConfigFeatures: Record<AgentConfigProvider, AgentConfigFeature
 
 /** The providers that have a given agent-config feature. */
 export const providersWith = (feature: keyof AgentConfigFeatures): AgentConfigProvider[] =>
-  AgentConfigProvider.options.filter((p) => agentConfigFeatures[p][feature]);
+  AgentConfigProvider.options.filter((p) => agentConfigFeatures[p]?.[feature]);
 
 /**
  * - `memory`: CLAUDE.md / CLAUDE.local.md / AGENTS.md files.
@@ -199,6 +190,18 @@ export const AgentConfigDiff = z.object({
 });
 export type AgentConfigDiff = z.infer<typeof AgentConfigDiff>;
 
+export const AgentConfigCliDiffItem = AgentConfigDiff.extend({
+  root: z.string(),
+  path: z.string(),
+});
+export type AgentConfigCliDiffItem = z.infer<typeof AgentConfigCliDiffItem>;
+
+export const AgentConfigCliDiff = z.object({
+  changed: z.boolean(),
+  items: z.array(AgentConfigCliDiffItem),
+});
+export type AgentConfigCliDiff = z.infer<typeof AgentConfigCliDiff>;
+
 /** `POST /api/agent-config/diff`: preview writing `content` (body: `AgentConfigWriteRequest`). */
 export const AgentConfigDiffRequest = AgentConfigLocator.extend({
   content: z.string().max(2 * 1024 * 1024),
@@ -233,8 +236,8 @@ export const McpServerSpec = z.discriminatedUnion("type", [
 export type McpServerSpec = z.infer<typeof McpServerSpec>;
 
 /** One configured MCP server. `codeden` entries are CodeDen's own server (read-only). */
-const McpServerEntryBase = z.object({
-  provider: z.enum(["claude", "codex", "codeden"]),
+export const McpServerEntry = z.object({
+  provider: z.string().min(1),
   scope: McpConfigScope,
   name: z.string(),
   spec: McpServerSpec,
@@ -244,9 +247,6 @@ const McpServerEntryBase = z.object({
   projectId: Id.nullable(),
 });
 
-export const McpServerEntry = McpServerEntryBase.extend({
-  provider: z.union([McpServerEntryBase.shape.provider, z.literal("agy")]),
-});
 export type McpServerEntry = z.infer<typeof McpServerEntry>;
 
 export const McpServerListResponse = z.object({ servers: z.array(McpServerEntry) });
@@ -257,7 +257,7 @@ export type McpServerListResponse = z.infer<typeof McpServerListResponse>;
  * project) and `project` (`.mcp.json`). Codex: `user` (~/.codex/config.toml).
  */
 export const McpServerTarget = z.object({
-  provider: AgentConfigProvider,
+  provider: z.string().min(1),
   scope: McpConfigScope,
   projectId: Id.optional(),
   name: z

@@ -1279,8 +1279,9 @@ fn dark_factory_pr_independent_eval_api_scoring_and_adoption() {
 }
 
 #[test]
-fn class_a_modules_never_import_class_b_eval() {
+fn class_a_modules_never_import_class_b_modules() {
     let src_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
+    let class_b = ["eval", "shadow", "attribute", "calibrate"];
     let entries = fs::read_dir(&src_dir).expect("read src dir");
     let mut checked = 0usize;
     for entry in entries {
@@ -1289,30 +1290,44 @@ fn class_a_modules_never_import_class_b_eval() {
             continue;
         }
         let name = path.file_name().and_then(|n| n.to_str()).expect("filename");
-        if matches!(name, "eval.rs" | "lib.rs" | "main.rs") {
+        if matches!(
+            name,
+            "eval.rs"
+                | "shadow.rs"
+                | "attribute.rs"
+                | "calibrate.rs"
+                | "outcomes.rs"
+                | "outer_loop.rs"
+                | "lib.rs"
+                | "main.rs"
+        ) {
             continue;
         }
         checked += 1;
         let content = fs::read_to_string(&path).expect("read class a module");
-        for line in content.lines() {
-            let trimmed = line.trim();
-            if trimmed.starts_with("use ")
-                || trimmed.starts_with("mod ")
-                || trimmed.starts_with("pub use ")
-            {
-                let has_eval_token = trimmed
-                    .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-                    .any(|tok| tok == "eval");
-                assert!(
-                    !has_eval_token,
-                    "Class A module {name} must never import Class B eval (line: {trimmed})"
-                );
+        for b in class_b {
+            for line in content.lines() {
+                let trimmed = line.trim();
+                if trimmed.starts_with("use ")
+                    || trimmed.starts_with("mod ")
+                    || trimmed.starts_with("pub use ")
+                {
+                    let has_b_token = trimmed
+                        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                        .any(|tok| tok == b);
+                    assert!(
+                        !has_b_token,
+                        "Class A module {name} must never import Class B {b} (line: {trimmed})"
+                    );
+                }
             }
+            assert!(
+                !content.contains(&format!("crate::{b}"))
+                    && !content.contains(&format!("super::{b}"))
+                    && !content.contains(&format!("af_review_gate::{b}")),
+                "Class A module {name} must never reference Class B {b}"
+            );
         }
-        assert!(
-            !content.contains("crate::eval") && !content.contains("super::eval"),
-            "Class A module {name} must never reference eval"
-        );
     }
     assert!(checked >= 12, "expected to audit all Class A src modules");
 }

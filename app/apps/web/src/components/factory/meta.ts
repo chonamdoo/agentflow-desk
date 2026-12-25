@@ -158,8 +158,6 @@ export function stepLabel(step: PipelineStep, type: WorkType | null): string {
   }
 }
 
-// ---------------------------------------------------------------- plain-language hints
-
 const LANE_INTRO = "Each issue is sorted into a lane by type, and each lane has its own steps.";
 
 /** What a lane of the pipeline diagram is (the "?" by the lane's name). */
@@ -182,7 +180,7 @@ export function stepHelp(step: PipelineStep, type: WorkType | null, autoMerge: b
     case "intake":
       return "One quick model call reads each new issue and sorts it into the Bug, Feature or Documentation lane (a type label on the issue decides it instead). It then waits for a free agent.";
     case "queued":
-      return "Waiting for a free agent. Reviews, revise rounds and rebases of open pull requests get free agents first; then items are picked by priority, then age. At the open pull request limit nothing new starts until one merges, and an item likely to touch the files of an open pull request waits behind items that don't.";
+      return "Waiting for a build to start. Items let in by hand go first, then items from trusted authors, oldest issue first. No new build starts while Agents at once or PRs open at most is full.";
     case "reproduce":
       return "An agent writes a failing test or probe that shows the bug. Once it's reproduced, the same agent moves on to the fix; if it can't be, the work stops and the issue asks for more information.";
     case "analyze":
@@ -194,9 +192,7 @@ export function stepHelp(step: PipelineStep, type: WorkType | null, autoMerge: b
           ? "An agent makes the documentation change in its own worktree and opens a pull request. The pull request moves it on to the checks."
           : "The same agent builds the feature to the spec in its own worktree and opens a pull request with test results, and screenshots for UI changes. The pull request moves it on to review.";
     case "review":
-      return type === "docs"
-        ? "The merge checks run on the pull request; a change that touches only documentation skips the agent review. With every check green it moves on to Merge."
-        : "A separate reviewer agent checks the pull request while the merge checks run. Approved with every check green, it moves on to Merge; otherwise it goes back to the builder to revise.";
+      return "The merge checks run on the pull request, then CI. It moves on to Merge when both pass and, in a project with local verification turned on, that approval is in too. If either fails, the item stops and waits for you.";
     case "merge":
       return autoMerge
         ? "With every check green, AgentFlow merges the pull request itself and watches CI on main; a regression opens a revert and pauses the factory. Work let in from an untrusted author always waits for you."
@@ -212,7 +208,7 @@ export function stepHelp(step: PipelineStep, type: WorkType | null, autoMerge: b
 
 /** The revise loop under each review node. */
 export const REVISE_HELP =
-  "When the reviewer asks for changes or a merge check fails, the work goes back to the same builder to revise it, a few times at most. The number is how many are being revised now.";
+  "The factory doesn't send a pull request back to its builder to revise it, even when a reviewer asks for changes. When CI or a merge check fails, the item stops and waits for you.";
 
 /** The dark factory's scout. */
 export const SCOUT_HELP =
@@ -229,7 +225,7 @@ export function checkNowHelp(dark: boolean): string {
 
 /** The work-in-progress limit (`maxOpenPrs`). */
 export const WIP_HELP =
-  "The work-in-progress limit. With this many factory pull requests open, the factory finishes them before it starts more: no new build starts from the queue, the scout files nothing, and free agents go to reviews, fixes and rebases until one merges or closes. Builds that haven't opened their pull request yet take room too, since each will. Fixes for failing checks on the default branch still start. Pull requests of failed or escalated work, which wait for you, don't count (work that failed for a reason outside its code goes back by itself, so its pull request does, unless it waits on a provider that is signed out or at its usage limit). Fewer open PRs means fewer merge conflicts between them.";
+  "With this many factory pull requests being checked or waiting to merge, no new build starts until one merges or closes.";
 
 /** Work waiting on a provider (`FactoryWip.note`). */
 export const PROVIDER_WAIT_HELP =
@@ -237,7 +233,7 @@ export const PROVIDER_WAIT_HELP =
 
 /** Who gets a free agent first. */
 export const SLOT_ORDER_HELP =
-  "A free agent goes to reviews first (PRs whose CI passed, then rebases and revise rounds, then PRs whose CI still runs), then to builds, and to the scout last. Work in progress is never interrupted.";
+  "Builds start in this order: items let in by hand, then items from trusted authors, oldest issue first. The factory doesn't send a pull request back to its builder to revise it.";
 
 /** "Finishing open work (2 of 2 PRs open)". */
 export function wipLabel(wip: { openPrs: number; limit: number }): string {

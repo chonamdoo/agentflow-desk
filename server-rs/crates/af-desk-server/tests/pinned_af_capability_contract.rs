@@ -2,6 +2,8 @@
 
 #[path = "common/fake_provider.rs"]
 pub mod fake_provider;
+#[path = "support/pinned_queued_cap.rs"]
+mod pinned_queued_cap;
 #[path = "common/sandbox_env.rs"]
 pub mod sandbox_env;
 
@@ -324,7 +326,7 @@ async fn pinned_cli_advertises_desk_commands_and_flags() {
         ("resume", target.clone(), 2, "needs_human: resume"),
         (
             "merge",
-            json!({"run":run_id,"argv":["--expect","deadbeef"]}),
+            json!({"run":run_id,"expect":"0123456789abcdef0123456789abcdef01234567"}),
             2,
             "merge: active merge requires a human principal",
         ),
@@ -1086,7 +1088,7 @@ async fn desk_act_and_install_enforce_board_revalidation_human_surface_and_compu
     assert_eq!(st, StatusCode::FORBIDDEN, "{ro_denied}");
     assert_ne!(ro_denied["error"]["code"], "owner_approval_required");
 
-    let (st, non_owner) = send_with_bearer(
+    let (st, phone_stale) = send_with_bearer(
         h.server().port(),
         Method::POST,
         "/api/af/act",
@@ -1096,12 +1098,12 @@ async fn desk_act_and_install_enforce_board_revalidation_human_surface_and_compu
             "run": "019a1b2c-3d4e-7f80-9123-456789abcd01",
             "op": "approve",
             "index": 0,
-            "action_key": approve_key
+            "action_key": "mismatched-key"
         })),
     )
     .await;
-    assert_eq!(st, StatusCode::FORBIDDEN, "{non_owner}");
-    assert_eq!(non_owner["error"]["code"], "owner_approval_required");
+    assert_eq!(st, StatusCode::CONFLICT, "{phone_stale}");
+    assert_eq!(phone_stale["error"]["code"], "action_unavailable");
 
     for (expected_status, expected_code, payload) in [
         (
