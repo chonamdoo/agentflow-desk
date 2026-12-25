@@ -50,6 +50,16 @@ fn valid_hex(s: &str, expected_len: usize) -> bool {
     s.len() == expected_len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+pub(crate) fn ensure_bot_not_archived(bot: &Value, bid: &str) -> Result<(), DbError> {
+    if bot.get("state").and_then(Value::as_str) == Some("archived") {
+        return Err(DbError::Conflict {
+            code: "bot_archived",
+            message: format!("Bot {bid} is archived"),
+        });
+    }
+    Ok(())
+}
+
 fn ensure_sha256(val: Option<&str>, seed: &str) -> String {
     match val {
         Some(s) if valid_hex(s, 64) => s.to_string(),
@@ -90,6 +100,165 @@ pub fn canonical_json_string(val: &Value) -> String {
         }
         _ => serde_json::to_string(val).unwrap_or_else(|_| "null".to_string()),
     }
+}
+
+pub(crate) fn validate_pin_bot_skill_input(input: &PinBotSkillInput<'_>) -> Result<(), DbError> {
+    let skill_id = input.skill_id.trim();
+    if skill_id.is_empty() {
+        return Err(DbError::InvalidInput {
+            code: "invalid_skill_id",
+            message: "skillId must be non-empty".to_string(),
+        });
+    }
+    if !valid_hex(input.git_commit, 40) {
+        return Err(DbError::InvalidInput {
+            code: "invalid_git_commit",
+            message: "gitCommit must be 40 lowercase hex characters".to_string(),
+        });
+    }
+    if !valid_hex(input.tree_sha256, 64) {
+        return Err(DbError::InvalidInput {
+            code: "invalid_tree_sha256",
+            message: "treeSha256 must be 64 lowercase hex characters".to_string(),
+        });
+    }
+    if !matches!(input.origin, "owner" | "imported" | "plugin") {
+        return Err(DbError::InvalidInput {
+            code: "invalid_skill_origin",
+            message: "origin must be owner, imported, or plugin".to_string(),
+        });
+    }
+    if !(1..=32_768).contains(&input.instructions_bytes) {
+        return Err(DbError::InvalidInput {
+            code: "invalid_instructions_bytes",
+            message: "instructionsBytes must be in 1..=32768".to_string(),
+        });
+    }
+    inspect_text_clean(skill_id)?;
+    inspect_text_clean(input.name)?;
+    inspect_text_clean(input.description)?;
+    for t in input.triggers {
+        inspect_text_clean(t)?;
+    }
+    for tool in input.allowed_tools {
+        inspect_text_clean(tool)?;
+    }
+    inspect_opt_text_clean(input.version)?;
+    inspect_json_value_clean(input.manifest)?;
+    Ok(())
+}
+
+pub(crate) fn pin_bot_skill_on_tx(
+    tx: &Connection,
+    input: &PinBotSkillInput<'_>,
+    now: i64,
+) -> Result<Value, DbError> {
+    let skill_id = input.skill_id.trim();
+    let bot = get_bot_on_conn(tx, input.bot_id)?;
+    let bid = bot
+        .get("botId")
+        .and_then(Value::as_str)
+        .unwrap_or(input.bot_id)
+        .to_string();
+    ensure_bot_not_archived(&bot, &bid)?;
+    let triggers_json = serde_json::to_string(input.triggers)?;
+    let tools_json = serde_json::to_string(input.allowed_tools)?;
+    let manifest_json = serde_json::to_string(input.manifest)?;
+    let existing_pin: Option<(String, String)> = tx
+        .query_row(
+            "SELECT git_commit, tree_sha256 FROM bot_skills WHERE bot_id = ?1 AND skill_id = ?2 LIMIT 1",
+            params![bid, skill_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let existing_cat: Option<(String, String)> = tx
+        .query_row(
+            "SELECT git_commit, tree_sha256 FROM bot_skill_catalog WHERE bot_id = ?1 AND skill_id = ?2 LIMIT 1",
+            params![bid, skill_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    if let (Some((pc, pt)), Some((cc, ct))) = (&existing_pin, &existing_cat)
+        && (pc != cc || pt != ct)
+    {
+        return Err(DbError::Conflict {
+            code: "skill_pin_conflict",
+            message: format!(
+                "Conflicting pins between bot_skills and bot_skill_catalog for ({bid}, {skill_id})"
+            ),
+        });
+    }
+    if existing_pin.is_none() && existing_cat.is_some() {
+        return Err(DbError::Conflict {
+            code: "skill_pin_conflict",
+            message: format!(
+                "Catalog entry exists without authoritative pin in bot_skills for ({bid}, {skill_id})"
+            ),
+        });
+    }
+    tx.execute(
+        "INSERT INTO bot_skills (bot_id, skill_id, git_commit, tree_sha256, pinned_by, pinned_at) \
+         VALUES (?1, ?2, ?3, ?4, 'owner', ?5) \
+         ON CONFLICT(bot_id, skill_id) DO UPDATE SET \
+         git_commit = excluded.git_commit, tree_sha256 = excluded.tree_sha256, \
+         pinned_by = 'owner', pinned_at = excluded.pinned_at",
+        params![bid, skill_id, input.git_commit, input.tree_sha256, now],
+    )?;
+    tx.execute(
+        "INSERT INTO bot_skill_catalog \
+         (bot_id, skill_id, git_commit, tree_sha256, name, description, triggers_json, \
+          allowed_tools_json, version, manifest_json, instructions_bytes, origin, pinned_by, pinned_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 'owner', ?13) \
+         ON CONFLICT(bot_id, skill_id) DO UPDATE SET \
+         git_commit = excluded.git_commit, tree_sha256 = excluded.tree_sha256, \
+         name = excluded.name, description = excluded.description, \
+         triggers_json = excluded.triggers_json, allowed_tools_json = excluded.allowed_tools_json, \
+         version = excluded.version, manifest_json = excluded.manifest_json, \
+         instructions_bytes = excluded.instructions_bytes, origin = excluded.origin, \
+         pinned_by = 'owner', pinned_at = excluded.pinned_at",
+        params![
+            bid,
+            skill_id,
+            input.git_commit,
+            input.tree_sha256,
+            input.name,
+            input.description,
+            triggers_json,
+            tools_json,
+            input.version,
+            manifest_json,
+            input.instructions_bytes,
+            input.origin,
+            now
+        ],
+    )?;
+    tx.execute(
+        "UPDATE bots SET policy_epoch = policy_epoch + 1, updated_at = ?2 WHERE bot_id = ?1",
+        params![bid, now],
+    )?;
+    tx.execute(
+        "UPDATE bot_approvals SET status = 'void' WHERE bot_id = ?1 AND status IN ('pending', 'approved')",
+        [&bid],
+    )?;
+    append_event_on_conn(
+        tx,
+        None,
+        "bot.skill.pinned",
+        &json!({
+            "botId": bid,
+            "skillId": skill_id,
+            "gitCommit": input.git_commit,
+            "treeSha256": input.tree_sha256
+        }),
+    )?;
+    Ok(json!({
+        "botId": bid,
+        "skillId": skill_id,
+        "gitCommit": input.git_commit,
+        "treeSha256": input.tree_sha256,
+        "pinnedBy": "owner",
+        "pinnedAt": now
+    }))
 }
 
 pub fn compute_bot_run_event_sha256(
@@ -8009,11 +8178,13 @@ impl DeskDb {
             .and_then(Value::as_str)
             .unwrap_or(&bid)
             .to_string();
+        ensure_bot_not_archived(&bot, &resolved_bid)?;
         let body_sha = sha256_lower_hex(body.as_bytes());
         let now = now_millis();
 
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
+                ensure_bot_not_archived(&get_bot_on_conn(tx, &resolved_bid)?, &resolved_bid)?;
                 let tombstone_rev: Option<i64> = tx
                     .query_row(
                         "SELECT rev FROM bot_memory_tombstones WHERE bot_id = ?1 AND note_id = ?2 LIMIT 1",
@@ -8133,6 +8304,7 @@ impl DeskDb {
             .and_then(Value::as_str)
             .unwrap_or(&bid)
             .to_string();
+        ensure_bot_not_archived(&bot, &resolved_bid)?;
         let status = if input.source_taint == 1 {
             "quarantined"
         } else {
@@ -8143,6 +8315,7 @@ impl DeskDb {
 
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
+                ensure_bot_not_archived(&get_bot_on_conn(tx, &resolved_bid)?, &resolved_bid)?;
                 let tombstone_rev: Option<i64> = tx
                     .query_row(
                         "SELECT rev FROM bot_memory_tombstones WHERE bot_id = ?1 AND note_id = ?2 LIMIT 1",
@@ -8279,11 +8452,13 @@ impl DeskDb {
             .and_then(Value::as_str)
             .unwrap_or(&bid)
             .to_string();
+        ensure_bot_not_archived(&bot, &resolved_bid)?;
         let body_sha = sha256_lower_hex(body.as_bytes());
         let now = now_millis();
 
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
+                ensure_bot_not_archived(&get_bot_on_conn(tx, &resolved_bid)?, &resolved_bid)?;
                 let tombstone_rev: Option<i64> = tx
                     .query_row(
                         "SELECT rev FROM bot_memory_tombstones WHERE bot_id = ?1 AND note_id = ?2 LIMIT 1",
@@ -8415,10 +8590,12 @@ impl DeskDb {
             .and_then(Value::as_str)
             .unwrap_or(&bid)
             .to_string();
+        ensure_bot_not_archived(&bot, &resolved_bid)?;
         let now = now_millis();
 
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
+                ensure_bot_not_archived(&get_bot_on_conn(tx, &resolved_bid)?, &resolved_bid)?;
                 let tombstone_rev: Option<i64> = tx
                     .query_row(
                         "SELECT rev FROM bot_memory_tombstones WHERE bot_id = ?1 AND note_id = ?2 LIMIT 1",
@@ -9352,159 +9529,17 @@ impl DeskDb {
     }
 
     pub fn pin_bot_skill(&self, input: PinBotSkillInput<'_>) -> Result<Value, DbError> {
-        let skill_id = input.skill_id.trim();
-        if skill_id.is_empty() {
-            return Err(DbError::InvalidInput {
-                code: "invalid_skill_id",
-                message: "skillId must be non-empty".to_string(),
-            });
-        }
-        if !valid_hex(input.git_commit, 40) {
-            return Err(DbError::InvalidInput {
-                code: "invalid_git_commit",
-                message: "gitCommit must be 40 lowercase hex characters".to_string(),
-            });
-        }
-        if !valid_hex(input.tree_sha256, 64) {
-            return Err(DbError::InvalidInput {
-                code: "invalid_tree_sha256",
-                message: "treeSha256 must be 64 lowercase hex characters".to_string(),
-            });
-        }
-        if !matches!(input.origin, "owner" | "imported" | "plugin") {
-            return Err(DbError::InvalidInput {
-                code: "invalid_skill_origin",
-                message: "origin must be owner, imported, or plugin".to_string(),
-            });
-        }
-        if !(1..=32_768).contains(&input.instructions_bytes) {
-            return Err(DbError::InvalidInput {
-                code: "invalid_instructions_bytes",
-                message: "instructionsBytes must be in 1..=32768".to_string(),
-            });
-        }
-        inspect_text_clean(skill_id)?;
-        inspect_text_clean(input.name)?;
-        inspect_text_clean(input.description)?;
-        for t in input.triggers {
-            inspect_text_clean(t)?;
-        }
-        for tool in input.allowed_tools {
-            inspect_text_clean(tool)?;
-        }
-        inspect_opt_text_clean(input.version)?;
-        inspect_json_value_clean(input.manifest)?;
-
+        validate_pin_bot_skill_input(&input)?;
         let bot = self.get_bot(input.bot_id)?;
         let bid = bot
             .get("botId")
             .and_then(Value::as_str)
             .unwrap_or(input.bot_id)
             .to_string();
-        let triggers_json = serde_json::to_string(input.triggers)?;
-        let tools_json = serde_json::to_string(input.allowed_tools)?;
-        let manifest_json = serde_json::to_string(input.manifest)?;
+        ensure_bot_not_archived(&bot, &bid)?;
         let now = now_millis();
 
-        self.with_conn(|conn| {
-            with_write_tx(conn, |tx| {
-                let existing_pin: Option<(String, String)> = tx
-                    .query_row(
-                        "SELECT git_commit, tree_sha256 FROM bot_skills WHERE bot_id = ?1 AND skill_id = ?2 LIMIT 1",
-                        params![bid, skill_id],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
-                    )
-                    .optional()?;
-                let existing_cat: Option<(String, String)> = tx
-                    .query_row(
-                        "SELECT git_commit, tree_sha256 FROM bot_skill_catalog WHERE bot_id = ?1 AND skill_id = ?2 LIMIT 1",
-                        params![bid, skill_id],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
-                    )
-                    .optional()?;
-                if let (Some((pc, pt)), Some((cc, ct))) = (&existing_pin, &existing_cat)
-                    && (pc != cc || pt != ct)
-                {
-                    return Err(DbError::Conflict {
-                        code: "skill_pin_conflict",
-                        message: format!(
-                            "Conflicting pins between bot_skills and bot_skill_catalog for ({bid}, {skill_id})"
-                        ),
-                    });
-                }
-                if existing_pin.is_none() && existing_cat.is_some() {
-                    return Err(DbError::Conflict {
-                        code: "skill_pin_conflict",
-                        message: format!(
-                            "Catalog entry exists without authoritative pin in bot_skills for ({bid}, {skill_id})"
-                        ),
-                    });
-                }
-                tx.execute(
-                    "INSERT INTO bot_skills (bot_id, skill_id, git_commit, tree_sha256, pinned_by, pinned_at) \
-                     VALUES (?1, ?2, ?3, ?4, 'owner', ?5) \
-                     ON CONFLICT(bot_id, skill_id) DO UPDATE SET \
-                     git_commit = excluded.git_commit, tree_sha256 = excluded.tree_sha256, \
-                     pinned_by = 'owner', pinned_at = excluded.pinned_at",
-                    params![bid, skill_id, input.git_commit, input.tree_sha256, now],
-                )?;
-                tx.execute(
-                    "INSERT INTO bot_skill_catalog \
-                     (bot_id, skill_id, git_commit, tree_sha256, name, description, triggers_json, \
-                      allowed_tools_json, version, manifest_json, instructions_bytes, origin, pinned_by, pinned_at) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 'owner', ?13) \
-                     ON CONFLICT(bot_id, skill_id) DO UPDATE SET \
-                     git_commit = excluded.git_commit, tree_sha256 = excluded.tree_sha256, \
-                     name = excluded.name, description = excluded.description, \
-                     triggers_json = excluded.triggers_json, allowed_tools_json = excluded.allowed_tools_json, \
-                     version = excluded.version, manifest_json = excluded.manifest_json, \
-                     instructions_bytes = excluded.instructions_bytes, origin = excluded.origin, \
-                     pinned_by = 'owner', pinned_at = excluded.pinned_at",
-                    params![
-                        bid,
-                        skill_id,
-                        input.git_commit,
-                        input.tree_sha256,
-                        input.name,
-                        input.description,
-                        triggers_json,
-                        tools_json,
-                        input.version,
-                        manifest_json,
-                        input.instructions_bytes,
-                        input.origin,
-                        now
-                    ],
-                )?;
-                tx.execute(
-                    "UPDATE bots SET policy_epoch = policy_epoch + 1, updated_at = ?2 WHERE bot_id = ?1",
-                    params![bid, now],
-                )?;
-                tx.execute(
-                    "UPDATE bot_approvals SET status = 'void' WHERE bot_id = ?1 AND status IN ('pending', 'approved')",
-                    [&bid],
-                )?;
-                append_event_on_conn(
-                    tx,
-                    None,
-                    "bot.skill.pinned",
-                    &json!({
-                        "botId": bid,
-                        "skillId": skill_id,
-                        "gitCommit": input.git_commit,
-                        "treeSha256": input.tree_sha256
-                    }),
-                )?;
-                Ok(json!({
-                    "botId": bid,
-                    "skillId": skill_id,
-                    "gitCommit": input.git_commit,
-                    "treeSha256": input.tree_sha256,
-                    "pinnedBy": "owner",
-                    "pinnedAt": now
-                }))
-            })
-        })
+        self.with_conn(|conn| with_write_tx(conn, |tx| pin_bot_skill_on_tx(tx, &input, now)))
     }
 
     pub fn record_bot_skill_promotion_sources(

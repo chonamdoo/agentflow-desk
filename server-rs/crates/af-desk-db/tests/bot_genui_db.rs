@@ -309,3 +309,36 @@ fn bot_genui_rejects_tampered_values_hash_and_supports_cancel() {
         .expect("read approval status");
     assert_eq!(approval_status, "pending");
 }
+
+#[test]
+fn bot_genui_create_rejects_archived_bot() {
+    let db_path = unique_db_path("archived");
+    let db =
+        DeskDb::open(&db_path, Some(&af_desk_db::test_support::migrations_dir())).expect("open db");
+    seed_bot(&db, "bot-genui-arch");
+    db.archive_bot("bot-genui-arch").expect("archive bot");
+
+    let err = db
+        .create_bot_genui_block(
+            "bot-genui-arch",
+            &json!({
+                "blockId": "blk-arch-1",
+                "kind": "form",
+                "title": "Blocked"
+            }),
+        )
+        .expect_err("archived bot must reject genui creation");
+    assert!(matches!(
+        err,
+        af_desk_db::DbError::Conflict {
+            code: "bot_archived",
+            ..
+        }
+    ));
+    assert!(
+        db.get_bot_genui_block("bot-genui-arch", "blk-arch-1")
+            .expect("get block")
+            .is_none()
+    );
+    let _ = std::fs::remove_file(&db_path);
+}

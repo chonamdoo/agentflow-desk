@@ -13,6 +13,7 @@ use hyper::Response;
 use serde_json::{Map, Value, json};
 
 use crate::auth::IngressMode;
+use crate::event_hub::sync_db_events_and_notify;
 use crate::routes_batch1::{db_error_response, parse_query_map, run_db};
 use crate::routes_batch3::Batch3Context;
 use crate::routes_batch3::channels_ops;
@@ -1529,12 +1530,15 @@ async fn handle_connectors(
             })
             .await;
             return Some(match res {
-                Ok(true) => json_response_opts(
-                    StatusCode::OK,
-                    &json!({ "ok": true }),
-                    ctx.csp_host,
-                    ctx.skip_csp,
-                ),
+                Ok(true) => {
+                    sync_db_events_and_notify(ctx.db, ctx.realtime).await;
+                    json_response_opts(
+                        StatusCode::OK,
+                        &json!({ "ok": true }),
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    )
+                }
                 Ok(false) => ctx.err(
                     StatusCode::NOT_FOUND,
                     "binding_not_found",
