@@ -197,6 +197,7 @@ fn domain_reducer_applies_session_and_project_mutations() {
         project_id: Some("proj-1".to_string()),
         role: "agent".to_string(),
         session_mode: None,
+        plan_mode: None,
         parent_session_id: None,
         purpose: "Build protocol".to_string(),
         work_key: Some("issue:139".to_string()),
