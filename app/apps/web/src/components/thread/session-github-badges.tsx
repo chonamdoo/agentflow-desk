@@ -28,13 +28,12 @@ export function SessionGithubBadges({
   const enabled =
     project?.kind === "github" &&
     session.role === "agent" &&
-    session.archivedAt === null &&
     windowWidth >= THREAD_HEADER_44REM_AT_16PX_REM;
   const { data } = useQuery({
     queryKey: ["github", "session", session.id],
     queryFn: () => client.github.session(session.id),
     enabled,
-    refetchInterval: 30_000,
+    refetchInterval: session.archivedAt === null ? 30_000 : false,
   });
   const issue = data?.issue ?? session.issue;
   const pr = data?.pr ?? null;

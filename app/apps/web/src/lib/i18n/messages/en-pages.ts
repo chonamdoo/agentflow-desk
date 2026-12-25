@@ -1061,7 +1061,7 @@ export const enPages = {
     "Names can't be empty, start with '.', contain '/', '\\', '..', or control characters, or exceed 255 bytes.",
   "addProject.error.folderUnavailableTitle": "Can't create a folder there",
   "addProject.error.folderUnavailableDesc":
-    "Check your home folder and AgentFlow directory permissions, or choose another location.",
+    "Check your home folder and AgentFlow directory permissions, then try again.",
   "addProject.error.folderExistsTitle": "A folder with that name already exists",
   "addProject.error.folderExistsDesc": "Try a different name.",
   "addProject.error.gitNotFoundTitle": "Git isn't installed on this computer",
