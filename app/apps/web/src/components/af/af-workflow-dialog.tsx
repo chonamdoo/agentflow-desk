@@ -216,9 +216,7 @@ export function AfWorkflowDialog({
   const [conflictSha, setConflictSha] = useState<string | null | undefined>(undefined);
   const [tabLockError, setTabLockError] = useState<string | null>(null);
   const [trackedContext, setTrackedContext] = useState<string>("");
-  const [defaultProviderChoice, setDefaultProviderChoice] = useState<"follow" | "claude" | "codex">(
-    "follow",
-  );
+  const [defaultProviderChoice, setDefaultProviderChoice] = useState("follow");
   const [defaultModelId, setDefaultModelId] = useState<string>("");
   const [defaultEffort, setDefaultEffort] = useState<string>("");
   const [modelDefaultDirty, setModelDefaultDirty] = useState<boolean>(false);

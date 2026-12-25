@@ -347,7 +347,7 @@ describe("Settings.af.workflowDefaults", () => {
     expect(Settings.parse(JSON.parse(JSON.stringify(full)))).toEqual(full);
 
     expect(AfWorkflowModelDefault.safeParse({ model: "   " }).success).toBe(false);
-    expect(AfWorkflowModelDefault.safeParse({ provider: "other" }).success).toBe(false);
+    expect(AfWorkflowModelDefault.safeParse({ provider: "Not a provider" }).success).toBe(false);
   });
 });
 

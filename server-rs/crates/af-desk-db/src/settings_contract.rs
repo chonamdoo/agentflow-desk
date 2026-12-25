@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 
 use af_protocol::image_engines::ImageEngine;
+use af_protocol::providers::ProviderId;
 use chrono::DateTime;
 use serde_json::{Map, Value, json};
 
@@ -184,7 +185,7 @@ fn is_valid_model_ref(entry: &Value) -> bool {
 }
 
 fn is_valid_workflow_provider(raw: &str) -> bool {
-    matches!(raw, "claude" | "codex") || raw.eq_ignore_ascii_case("claude-code")
+    ProviderId::resolve(raw).is_some()
 }
 
 pub(crate) fn validate_settings_versions(settings: &Value) -> Result<(), DbError> {
@@ -213,9 +214,13 @@ pub(crate) fn normalize_workflow_defaults_providers_in_place(settings: &mut Valu
             continue;
         };
         if let Some(raw) = obj.get("provider").and_then(Value::as_str)
-            && raw.eq_ignore_ascii_case("claude-code")
+            && let Some(resolved) = ProviderId::resolve(raw)
+            && raw != resolved.id()
         {
-            obj.insert("provider".to_string(), Value::String("claude".to_string()));
+            obj.insert(
+                "provider".to_string(),
+                Value::String(resolved.id().to_string()),
+            );
         }
     }
 }
@@ -1647,12 +1652,17 @@ fn sanitize_af_sections(root: &mut Map<String, Value>) {
                 if let Some(provider) = w_obj.get("provider")
                     && !provider.is_null()
                 {
-                    match provider.as_str() {
-                        Some("claude" | "codex") => {}
-                        Some(raw) if raw.eq_ignore_ascii_case("claude-code") => {
-                            w_obj.insert("provider".to_string(), Value::String("claude".into()));
+                    match provider.as_str().and_then(ProviderId::resolve) {
+                        Some(resolved) => {
+                            let canonical = resolved.id();
+                            if provider.as_str() != Some(canonical) {
+                                w_obj.insert(
+                                    "provider".to_string(),
+                                    Value::String(canonical.into()),
+                                );
+                            }
                         }
-                        _ => {
+                        None => {
                             w_obj.insert("provider".to_string(), Value::Null);
                         }
                     }

@@ -114,7 +114,7 @@ export function normalizeAfModelValue(model: string | null | undefined): string 
 
 export const AfWorkflowModelDefault = z
   .object({
-    provider: z.enum(["claude", "codex"]).nullable().default(null),
+    provider: ProviderId.nullable().default(null),
     model: z
       .string()
       .trim()
