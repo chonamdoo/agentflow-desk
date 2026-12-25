@@ -727,6 +727,7 @@ export function scopeExecArgv(run: string, task: string, attempt: number, status
 - **개인 계정(#1999).** §26.10의 기기 조회는 연결된 소유자와 `mobile:standard`의 명시적 동의 범위로 제한한다. 이 절의 기존 거절 경로와 설치 토큰 경계를 유지한다. 모바일과 원격 브라우저에는 인증 화면의 제어권을 넘기지 않는다.
 - **일반 세션 워크트리 수동 삭제(#2324).** `GET /api/sessions/:id/worktree-removal`과 `POST /api/sessions/:id/worktree-removal`은 소유자(`desktop_owner` 또는 `ssh_attach`, §49.5)만 호출할 수 있다. 모바일·봇·세션 주체는 `403 owner_required`로 거절한다.
 - **휴대폰의 줄 선 말(#2817).** `mobile:standard`는 허용된 프로젝트의 일반 대화와 PM 대화에서 사람이 보낸 줄 선 말을 지우고(`DELETE /api/sessions/:id/queue/:messageId`) 보낼(`POST /api/sessions/:id/queue/:messageId/send-now`) 수 있다. 어느 기기에서 보낸 말인지는 가리지 않는다. 입력창에서 온 줄 선 말의 내용은 소유자만 고친다(`403 owner_required`). 보낸 말은 처음 보낸 쪽과 보내기를 누른 쪽 중 낮은 권한으로 실행한다. `mobile:readonly`는 `403 forbidden`이다. 허용되지 않은 프로젝트의 대화는 없는 대화와 똑같이 `404 session_not_found`로 답한다.
+- **휴대폰의 직접 확인(#3223).** `mobile:standard`는 허용된 프로젝트의 대화에서 확인 목록을 만들고 읽고, 결과를 남기고, 다시 시킬 수 있다. `mobile:readonly`는 읽기만 되고 쓰기는 `403 forbidden`이다. 허용되지 않은 프로젝트의 대화는 `404 session_not_found`다. 기존 경로의 권한은 바꾸지 않는다.
 - **승인한 메시지 보내기(#2877).** `mobile:standard`는 이미 승인된 외부 전송 한 건을 내보내는 `POST /api/connectors/:id/send-execute`만 호출할 수 있다. 서버는 승인, 내용, 받는 곳, 정책 번호를 다시 검사하고, 프로젝트가 제한된 세션은 다른 프로젝트의 봇을 보낼 수 없다. `mobile:readonly`와 그 밖의 `/api/connectors` 쓰기는 `403`으로 거절한다. 실패하거나 같은 승인으로 다시 부르면 응답의 `delivery.state`가 `sent`, `not_sent`, `unknown` 가운데 하나를 알린다. 서버는 스스로 다시 보내지 않으며, `requestAgainOnFailure`는 나가지 않은 것이 확실할 때만 같은 내용의 새 승인을 만든다. 비상 정지 중이거나 봇이 멈췄으면 만들지 않는다.
 - `/ws/pty`는 모바일 세션(`mobile:standard`·`mobile:readonly`, 프로젝트 제한 여부와 무관)이 열 수 없다. 서버는 연결을 올리기 전에 `403 forbidden`으로 거절하고 셸을 시작하지 않는다. 소유자 연결과 SSH 연결의 권한은 바꾸지 않는다.
 
@@ -1272,6 +1273,7 @@ CREATE TABLE meta  (k TEXT PRIMARY KEY, v TEXT);
 - **일반 Desk 세션 워크트리 생성 출처 (`sessions.worktree_origin`).** 일반 Desk 세션의 `sessions.worktree_origin TEXT NOT NULL DEFAULT 'unknown'`은 §49의 생성 출처다(`desk_created` | `external` | `unknown`). 같은 세션의 `session_worktree_identity:<sessionId>`와 함께 검증한다. 이 열은 Desk의 파일 삭제 권한에만 사용한다.
 - **예산 알림 (`inbox_items`, #2651).** 사용량 기록, `PUT /api/usage/settings`, `usage`를 담은 `PATCH /api/settings` 뒤에 예산의 아는 지출이 `warnAtPercent` 또는 한도에 닿으면 기존 종류 `message`(`notify: needs_you`, `priority: normal`)로 행 하나를 만든다. `id`는 `budget:<budgetId>:<periodStart>:<warn|exceeded>@<기준 금액>`이고(기준 금액은 그 알림이 생기는 USD 금액, 예: 한도 50, 80%면 `warn@40`과 `exceeded@50`) 같은 `id`는 처리하거나 치운 뒤에도 다시 만들지 않는다. 예산마다 열린 알림은 하나이며, 새 알림이 생기거나 기준 금액이 바뀌거나 예산을 지우거나 끄면 앞의 알림을 `resolved`로 바꾼다. 기간이 끝났다는 까닭만으로 바꾸지 않는다. `projectId`는 예산의 프로젝트이고 전체 예산은 `null`이다. 예산에 적힌 등록 id와 저장 id는 같은 프로젝트로 보며, 예산 금액과 알림이 같은 방법으로 찾는다. 제목에 기간, 프로젝트, 아는 금액과 한도를 적고, 가격을 모르는 사용량이 있으면 그 사실도 적는다. 아는 지출만으로 기준에 닿지 않으면 만들지 않는다. 알리기만 하고 실행은 멈추지 않는다.
 - **예산의 하루와 한 달 (#2651).** 예산 알림과 `tzOffsetMinutes`를 보내지 않은 `GET /api/usage/budgets`는 같은 함수로 기간을 센다. 시간대는 `usage-settings.json`의 `timezone`이고, `null`이면 서버 컴퓨터의 시간대다. `tzOffsetMinutes`를 보낸 요청은 그 값을 쓴다.
+- **직접 확인 (`session_human_checks`, `session_human_check_results`, `#3223`).** 확인 항목과 확인 결과를 `<home>/agentflow.db`에 둔다. 결과는 더하기만 한다. 요청 `requestId`와 처리 결과도 함께 저장해 서버를 다시 켜도 한 번만 보낸다. 마이그레이션은 §26.4의 단일 체인을 따른다.
 
 ### 20.3 서버 메모리의 계산 INBOX (A/B)
 
@@ -2259,6 +2261,8 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 - **고객 프로젝트 완료 검사 표지 (`#2525`, `ADR-0038`, §51.8, `NotBuilt == 0` 래칫 준수).** `sessions.completion_checks`(`CapabilityId::SessionsCompletionChecks`)를 등록한다. 기본 상태는 `Unavailable(Disabled)`(`503 capability_unavailable`, `reason: "disabled"`)이며 정적 라우트 게이트는 `GET`/`PUT /api/projects/*/completion-checks`다(`DELETE /api/projects/*/completion-checks`는 표지가 `disabled`일 때도 소유자가 기존 승인을 철회할 수 있도록 게이트 예외다). `#2526` 서버 구현과 네 앱(`#2547`–`#2550`) 결과 표시 검증이 끝날 때까지 `disabled`를 유지한다. `capabilities.schema`는 `1`을 유지한다.
 - **배포 뒤 감시 표지 (`#2566`, §52.5, `NotBuilt == 0` 래칫 준수).** `factory.regression_watch`(`CapabilityId::FactoryRegressionWatch`)를 `#2568`이 등록한다. 기본 상태는 `Unavailable(Disabled)`(`503 capability_unavailable`, `reason: "disabled"`)다. 새 라우트가 없으므로 정적 라우트 게이트는 없다. `limits`를 저장하는 두 경로의 핸들러가 `postMergeWatch.enabled: true`일 때만 이 표지를 본다. 여는 조건은 §52.5를 따른다. `capabilities.schema`는 `1`을 유지한다.
 - **PM 작업 세션 표지 (`#2631`, §54.8, `NotBuilt == 0` 래칫 준수).** `sessions.pm_work_tasks`(`CapabilityId::SessionsPmWorkTasks`)를 등록한다. 설정 `sessions.pmWorkTasks`(§50.1)가 `true`일 때만 `available`이다. 기본 상태는 `Unavailable(Disabled)`(`503 capability_unavailable`, `reason: "disabled"`)다. 정적 라우트 게이트는 `/api/sessions/*/work-tasks`와 그 아래다. 꺼져 있으면 `plan_slices`의 새 필드를 거절하고 작업 세션의 새 턴은 0회다. 화면 네 곳의 연결을 확인하기 전에는 기본값을 바꾸지 않는다. `capabilities.schema`는 `1`을 유지한다.
+
+- **직접 확인 표지(#3223).** `sessions.human_checks`를 등록한다. 기본은 `Unavailable(Disabled)`이며 정적 라우트 게이트는 `POST /api/sessions/*/human-checks`다. 서버와 웹 검증이 끝나면 연다. `items`에 없으면 앱은 화면을 숨긴다.
 
 ### 28.1 프로바이더 설명자 필드 (`providers[]`, `runner.providers[].models[]`, ADR-0013 §2.2)
 
@@ -4566,6 +4570,23 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 
 ---
 
+## 56. 직접 확인 (`#3223`)
+
+사람이 앱을 직접 만져 본 결과를 대화에 남긴다. 저장, 상태, 판정은 서버가 한다. 앱은 보여 주고 사람의 선택을 보낸다. 프로바이더 이름과 모델 이름으로 나누지 않는다.
+
+- **완료가 아니다.** 확인 결과는 `run.done`, 병합, 릴리스, 카드 완료, QA 판정(§27)을 만들거나 바꾸지 않는다. 모두 `맞아요`여도 같다. 이 기능은 `af`를 부르지 않고 `af` 원장에 쓰지 않는다. 완료 판정은 `run.done`뿐이다.
+- **목록 만들기.** 사람이 `POST /api/sessions/:id/human-checks`(본문 `{"requestId"}`)를 부를 때만 만든다. 서버는 그 대화에 확인 목록을 부탁하는 말을 기존 보내기 경로로 보낸다. 답하는 중이면 줄 선 말 규칙(§7.4)을 따른다. 화면의 말은 짧은 한 줄이고, 답의 형식 안내는 프로바이더에게만 더한다. 같은 `requestId`를 다시 보내면 말을 더 보내지 않는다. 다른 턴의 요청과 답에는 형식 안내를 더하지 않고 목록을 읽지 않는다.
+- **목록 읽기.** 서버는 그 턴의 답에서 `human-check` 코드 블록(JSON)을 읽는다. 항목은 1–10개다. 항목마다 `question`(필수, 200자), `how`(200자, 선택), `device`(64자, 선택)다. 모르는 필드는 버린다. 블록이 없거나 형식이 틀리면 목록을 만들지 않고 요청을 `failed`와 이유로 남긴다. 다른 프로바이더나 모델로 바꿔 다시 부르지 않는다. 항목의 글은 보여 주기만 하며 명령으로 실행하지 않는다.
+- **새 목록.** 다시 부탁하면 새 목록을 만든다. 옛 목록과 결과는 지우지 않는다. 화면의 기본은 가장 새 목록이다.
+- **결과 남기기.** `PUT /api/sessions/:id/human-checks/:checkId/result`. 본문은 `result`(`matches` | `differs` | `skipped`), `note`(한 줄, 400자, 선택), `attachments`(사진만, 선택), `codeState`(목록 읽기가 준 값)다. 사진은 채팅 첨부와 같은 한도(4장, 장당 8MiB, 합 12MiB)와 같은 저장·등록 경로를 쓴다. 같은 항목에 다시 남기면 새 행을 더하고 가장 새 행이 지금 결과다. 옛 행은 지우지 않는다.
+- **누가·언제.** 서버가 인증 정보에서 정한다. 본문 값은 쓰지 않는다. 라벨과 종류는 §27.2의 `approvedBy`·`approvedByKind` 규칙을 따른다.
+- **어느 코드.** 서버는 그 대화의 작업 폴더에서 커밋(`commitSha`)과 커밋하지 않은 변경까지 담은 트리 값(`codeState`)을 읽는다. 결과에는 앱이 함께 보낸 `codeState`를 적는다. 사람이 보고 있던 코드를 남기기 위해서다. 목록을 읽을 때 지금 값과 다르면 `stale: true`(옛 결과)다. git 저장소가 아니거나 읽지 못하면 셋 다 `null`이며 앱은 "코드 확인 불가"를 보인다. 서버는 사람의 기기에 깔린 앱이 이 코드로 만든 것인지 확인하지 않는다.
+- **다시 시키기.** `POST /api/sessions/:id/human-checks/:checkId/ask-fix`(본문 `{"requestId"}`). 가장 새 결과가 `differs`일 때만 된다(아니면 `409 check_not_differs`). 서버가 저장한 볼 것, 해 볼 것, 적은 글, 사진, 커밋으로 말을 만들어 **같은 대화**에 기존 보내기 경로로 보낸다. 그 말의 권한, 줄 서기, 멈춘 말 규칙은 사람이 직접 보낸 말과 같다. 같은 `requestId`는 한 번만 보낸다. 결과를 남기는 것만으로는 AI에게 아무것도 보내지 않는다.
+- **읽기.** `GET /api/sessions/:id/human-checks`는 `codeState`, 마지막 요청의 상태(`waiting` | `ready` | `failed`, 이유), 목록과 항목, 항목마다 `result`(없으면 `null`, 있으면 결과·글·사진 id·커밋·라벨·시각·`stale`)를 준다. 남은 수와 종류별 수도 서버가 센다.
+- **권한.** 쓰기는 사람 호출자(`desktop_owner`, `ssh_attach`, `mobile:standard`)만 한다. 봇, 대화의 도구, 그 밖의 호출자는 `403 owner_required`다. 에이전트가 확인 결과를 대신 남기는 도구는 만들지 않는다. 휴대폰 규칙은 §7.6을 따른다.
+- **사건.** 목록이 생기거나 요청이 실패하거나 결과가 남으면 기존 `session.updated`를 보낸다. 앱은 이 사건에서 다시 읽는다. 새 사건 이름, 새 대화 항목 종류, 새 상태 값은 더하지 않는다.
+- **끄기.** 목록 부탁, 형식 안내, 블록 읽기는 지워도 되는 보조(Class B)다. `AFDESK_B_OFF=1`이면 목록 만들기를 `503 capability_unavailable`(`sessions.human_checks`, `disabled`)로 거절하고 블록을 읽지 않는다. 이미 있는 목록 읽기와 결과 남기기, 다시 시키기는 그대로 된다.
+
 ## 변경 기록
 
 ### 2026-12-23 · #2586 새 프로바이더의 봇 연결
@@ -5285,3 +5306,7 @@ PA03이 브라우저의 복귀 응답을 놓치지 않도록 §7.6과 §26.10에
 | 2 | §26 결정 카드 5항에 `file_not_found`·`line_out_of_range` 코드를, 10항에 세 경로의 `file_line` 실재 검증·세션 `genuiBlocks`·A2UI 템플릿을 더했다(`dc3`, #616, 2026-12-09) | 세션 인라인 결정 블록이 코어 정규화를 거치지 않았고(`w7c_tier1_e2e.rs:1181-1213`) `file_line`은 형식만 검사했다(`decision_evidence.rs:478`). 소유자가 생성 시 검증안과 A2UI 선택 화면을 승인했다 | `dc3-core`, `dc3-gpui`, `dc3-web`, `dc3-android`, `dc3-ios` |
 | 3 | §26.8 2항에 근거 종류 `conversation_ref`를, 5항에 `quote_not_found` 코드를, 11항에 대화 인용 원문 대조 규칙(사람이 쓴 메시지만, 형식 규칙, 순서, Class B 끔, 퍼지 묘비, 고정 안내 문구)을, 12항에 선택 지표 저장을 더했다(`dc4`, #618, 2026-12-09) | 결정 카드 근거가 대화 맥락(사용자가 말한 요구·제약)을 가리킬 방법이 없었고, 형식만 확인하는 근거로는 위조 인용을 막을 수 없었다. 소유자가 `messageId` 선택(D2), 안내 문구 변경, 기준선 대기 없는 지침 변경(G-a)을 확정했다(2026-12-09). 지침 변경(G-a)과 회귀 세트는 코드·시험 변경이라 이 문서의 계약 항목에는 없고 `dc4` 노트 §3·§6에 있다 | `dc4-db`, `dc4-core-ref`, `dc4-core-metrics`, `dc4-gpui`, `dc4-web`, `dc4-android`, `dc4-ios` |
 | 4 | §26.8 11항의 저장 규칙(호스트 저장 모드 검증과 클라이언트 공통)을 "`quote`가 비어 있지 않으면"에서 "정리한 `quote`가 비어 있지 않으면"으로 좁혔다. 정리는 Cc와 `is_bidi_or_invisible_control` 목록(U+061C, U+200B–U+200F, U+2028–U+202E, U+2060, U+2066–U+2069, U+FEFF, U+E0000–U+E007F)을 지운 뒤 앞뒤 `White_Space`를 trim하는 순서이며 호스트 저장 유효 인용과 묘비에서는 항등이다. 칩은 정리한 문자열을 보인다. 교차 확인 `conv:` 참조는 `대화 인용`·`삭제된 인용`으로 표시한다(표시 문자열 기준 중복 제거, `dc4`, #618, 2026-12-09) | 클라이언트 구현 리뷰에서 숨김 문자만 든 인용(U+200B·U+FEFF·BEL·RLO)의 판정이 네 클라이언트마다 갈렸고(웹 `trim`, iOS `whitespacesAndNewlines`, Rust `trim`, Android `cleanText`) 유효로 남은 인용이 빈 칩으로 그려졌다. 서버 저장 검증기는 `conversation_ref`를 무조건 통과시켰다(`_ => true`). 공용 픽스처 `03`에 24건을 두어 고정했다 | `dc4-core-ref`, `dc4-gpui`, `dc4-web`, `dc4-android`, `dc4-ios`, `dc4-e2e-gpui`, `dc4-e2e-web`, `dc4-e2e-ios`, `dc4-e2e-android` |
+
+### 2026-12-25 · #3223 직접 확인 결과 저장
+
+§56를 더하고 §7.6, §20.2, §28을 맞췄다. 이전에는 사람이 확인한 결과를 저장할 곳이 없었다. 이제 대화마다 확인 목록과 결과를 남기고, 코드가 바뀌면 옛 결과로 알린다. 완료 판정은 바뀌지 않는다.
