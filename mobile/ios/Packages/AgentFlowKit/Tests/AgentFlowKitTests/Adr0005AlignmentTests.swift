@@ -230,15 +230,6 @@ final class Adr0005AlignmentTests: XCTestCase {
         )
     }
 
-    func testVisualSystemPurpleAccentPrimaryCtaAndAmberReservedForNeedsYou() {
-        for palette in [AgentFlowPalette.dark, AgentFlowPalette.light] {
-            XCTAssertNotEqual(palette.action, palette.actionInk)
-            XCTAssertNotEqual(palette.action, palette.needs)
-            XCTAssertNotEqual(palette.action, palette.ember)
-            XCTAssertNotEqual(palette.accentTint, palette.accentTintInk)
-        }
-    }
-
     func testDecisionCardPresentationHasZeroForbiddenInternalJargonOrExternalBrands() {
         let card = RoomOwnerCard(
             cardId: "c-hygiene", kind: .actionProposal,

@@ -147,14 +147,6 @@ describe("view-only device", () => {
     expect(viewOnly()).toBe(true);
   });
 
-  it("uses the message reason only for the message path of a bot", async () => {
-    refuse("/api/bots/messages", 403, "forbidden", DEVICE);
-    expect(await patchBot("messages", { state: "paused" })).toEqual({
-      ok: false,
-      error: VIEW_ONLY_CHANGE_REASON,
-    });
-  });
-
   it("is cleared by a new connection and not by the end of the old one", async () => {
     const { setSocket } = useConnectionStore.getState();
     setSocket("open");

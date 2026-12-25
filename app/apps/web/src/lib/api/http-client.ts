@@ -75,7 +75,7 @@ import {
   TranscriptSearchResponse,
   UpdateStatus,
 } from "@codeden/contracts";
-import { ProviderBindingSchema } from "@codeden/contracts/bots";
+import { BotAnswerChangeSchema, ProviderBindingSchema } from "@codeden/contracts/bots";
 import { z } from "zod";
 import { parseCommentPolicyBoundary } from "@/lib/decision-queries";
 import {
@@ -122,6 +122,8 @@ const ProviderBindingsListResponse = z.object({
 const ProviderBindingSaveResponse = z
   .looseObject({ affectedBots: z.array(z.string()).optional() })
   .transform(({ affectedBots: _affectedBots, ...binding }) => ProviderBindingSchema.parse(binding));
+
+const AnswerChangesResponse = z.object({ answerChanges: z.array(BotAnswerChangeSchema) });
 
 const BotRouteStepSlotSchema = z.enum(["bot_turn", "bot_draft", "bot_polish", "bot_media"]);
 
@@ -503,7 +505,15 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
     auth: httpAuthApi(origin),
 
     getSetupStatus: (o) => get(`/setup/status${o?.refresh ? "?refresh=1" : ""}`, parseSetupStatus),
-    loginCommand: (tool) => post(`/setup/login/${tool}`, {}, parseLoginCommandResponse),
+    loginCommand: (tool) =>
+      post(`/setup/login/${encodeURIComponent(tool)}`, {}, (raw) => {
+        const login = parseLoginCommandResponse(raw);
+        if (login.tool !== tool) {
+          throw new Error(`Sign-in command is for "${login.tool}", not "${tool}"`);
+        }
+        if (!login.command.trim()) throw new Error(`"${tool}" has no sign-in command`);
+        return login;
+      }),
     refreshModels: (providerId) =>
       post(`/providers/${encodeURIComponent(providerId)}/refresh-models`, {}, (v) =>
         RefreshModelsResponse.parse(v),
@@ -689,6 +699,21 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
         providerBindingRequestBody(bindingId, body),
         (v) => ProviderBindingSaveResponse.parse(v),
       ),
+    previewProviderBinding: (bindingId, body) =>
+      post(
+        `/bots/provider-bindings/${enc(bindingId)}/preview`,
+        providerBindingRequestBody(bindingId, body),
+        (v) => AnswerChangesResponse.parse(v).answerChanges,
+      ),
+    previewBotBinding: (botId, body) =>
+      post(
+        `/bots/${enc(botId)}/binding/preview`,
+        body,
+        (v) => AnswerChangesResponse.parse(v).answerChanges,
+      ),
+    switchBotBinding: async (botId, body) => {
+      await call("PUT", `/bots/${enc(botId)}/binding`, body, (v) => v);
+    },
     listBotRouteSteps: (botId, routineKey): Promise<BotRouteStepRecord[]> => {
       const qs = routineKey ? `?${new URLSearchParams({ routineKey })}` : "";
       return get(

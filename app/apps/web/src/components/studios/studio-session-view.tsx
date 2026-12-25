@@ -146,11 +146,7 @@ export function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-const DEFAULT_MODELS: readonly StudioModelOption[] = [
-  { id: "claude-sonnet-4-6", label: "Claude Sonnet 4.6", provider: "anthropic" },
-  { id: "claude-opus-4-6", label: "Claude Opus 4.6", provider: "anthropic" },
-  { id: "gpt-5.4", label: "GPT-5.4", provider: "openai" },
-];
+const NO_MODELS: readonly StudioModelOption[] = [];
 
 const EFFORT_LABELS: Record<StudioEffortLevel, string> = {
   low: "빠름",
@@ -184,7 +180,7 @@ export function StudioSessionView({
   session,
   evidence,
   deliverables,
-  availableModels = DEFAULT_MODELS,
+  availableModels = NO_MODELS,
   defaultReviewer = "",
   readOnly = false,
   allowRecheck = true,

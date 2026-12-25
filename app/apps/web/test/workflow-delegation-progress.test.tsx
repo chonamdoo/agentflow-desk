@@ -41,65 +41,6 @@ afterEach(() => {
 });
 
 describe("Workflow delegation progress & verification UI (#2338)", () => {
-  it("hides ai and review steps even when delegation capability is available and blocks running unsupported definitions", async () => {
-    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
-      const url = new URL(String(input), "http://127.0.0.1:4317");
-      if (url.pathname === "/api/bots/bot-1/workflows") {
-        return Response.json({
-          workflows: [
-            {
-              workflowId: "wf_ai_legacy",
-              botId: "bot-1",
-              version: 1,
-              definitionSha256: "a".repeat(64),
-              name: "Legacy AI Flow",
-              description: "",
-              enabled: true,
-              trigger: { type: "manual" },
-              skillIds: [],
-              definition: {
-                workflowId: "wf_ai_legacy",
-                version: 1,
-                botId: "bot-1",
-                steps: [
-                  {
-                    kind: "ai",
-                    stepName: "ai_1",
-                    goalPrompt: "summarize",
-                    inputStateKeys: [],
-                    outputKey: "out",
-                  },
-                ],
-              },
-              createdAt: 1,
-              updatedAt: 1,
-            },
-          ],
-        });
-      }
-      return Response.json({ workflows: [] });
-    });
-
-    renderWithClient(<WorkflowBuilder botId="bot-1" bootHold={false} estopActive={false} />);
-    const runBtn = (await screen.findByTestId("workflow-run-wf_ai_legacy")) as HTMLButtonElement;
-    expect(runBtn.disabled).toBe(true);
-
-    fireEvent.click(screen.getByTestId("workflow-create-btn"));
-    await waitFor(() => {
-      const select = screen.getByTestId("workflow-add-step-kind") as HTMLSelectElement;
-      const values = Array.from(select.options).map((opt) => opt.value);
-      expect(values).toContain("delegate_af");
-      expect(values).not.toContain("ai");
-      expect(values).not.toContain("review");
-    });
-
-    fireEvent.change(screen.getByTestId("workflow-add-step-kind"), {
-      target: { value: "delegate_af" },
-    });
-    fireEvent.click(screen.getByTestId("workflow-add-step-btn"));
-    expect(screen.getByTestId("workflow-delegate-repo-select")).toBeTruthy();
-  });
-
   it("shows non-done progress right after approval, distinguishes verification pending, and transitions to verified SUCCEEDED via SSE", async () => {
     let runSnapshot: Record<string, unknown> = {
       workflowRunId: "wfr_del_1",

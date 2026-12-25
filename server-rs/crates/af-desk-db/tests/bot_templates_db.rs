@@ -1009,7 +1009,7 @@ fn commit_rejects_email_channel_and_corrupted_install_intent_metadata() {
     ));
     db.with_conn(|conn| {
         conn.execute(
-            "UPDATE owner_install_approvals SET expires_at = created_at + 1 WHERE approval_id = ?1",
+            "UPDATE owner_install_approvals SET created_at = 1, expires_at = 2 WHERE approval_id = ?1",
             [&appr_id],
         )?;
         Ok(())
@@ -1027,7 +1027,7 @@ fn commit_rejects_email_channel_and_corrupted_install_intent_metadata() {
     ));
     db.with_conn(|conn| {
         conn.execute(
-            "UPDATE owner_install_approvals SET expires_at = created_at + 600000 WHERE approval_id = ?1",
+            "UPDATE owner_install_approvals SET expires_at = 9999999999999 WHERE approval_id = ?1",
             [&appr_id],
         )?;
         Ok(())

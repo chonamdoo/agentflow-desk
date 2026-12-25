@@ -19,6 +19,7 @@ import { MaterialDraftBanner, ProjectMaterialsPanel } from "@/components/project
 import { NextChatMemories, QuoteDraftBanner } from "@/components/recall/recall-panels";
 import { ProjectTile } from "@/components/shell/sidebar/project-group";
 import { useClient } from "@/lib/api";
+import { useCapNote, useOwnerCap } from "@/lib/autonomy-cap";
 import { useI18n } from "@/lib/i18n";
 import {
   applyHeadroomProvider,
@@ -70,6 +71,7 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
   const checkingDrafts = useConnectionStore((s) => s.checkingDrafts);
   const draftEpoch = useComposerDraftAuthEpoch();
   const hostMode = useConnectionStore((s) => s.hostMode);
+  const capNote = useCapNote(useOwnerCap());
   const defaultAutonomy = useSnapshotData<AutonomyLevel>(
     (s) => s.settings.autonomy.default,
     "auto",
@@ -287,6 +289,7 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
             </span>
             <span className="chip t-3xs font-mono" data-preflight="permission">
               {t(`composer.level.${resolved.autonomy}`)}
+              {capNote(resolved.autonomy) ? ` · ${capNote(resolved.autonomy)}` : ""}
             </span>
             <span
               className={

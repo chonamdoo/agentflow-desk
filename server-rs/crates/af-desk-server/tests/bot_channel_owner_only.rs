@@ -302,7 +302,11 @@ async fn bot_channel_binding_enforces_owner_only_for_subscription_bots_and_defau
         .expect("open server db");
     assert_eq!(
         resolve_bot_provider(&db, "bot-binding-only-no-pref").expect("resolve binding-only"),
-        ("codex".to_string(), None, None)
+        (
+            "codex".to_string(),
+            Some("gpt-6.2".to_string()),
+            Some("acc-api-key".to_string())
+        )
     );
     assert_eq!(
         resolve_bot_provider(&db, "bot-api-key").expect("resolve api key"),
@@ -665,6 +669,7 @@ async fn bot_channel_binding_rejects_open_chat_for_direct_api_bot_over_http() {
             "botId": "bot-direct",
             "slug": "bot-direct",
             "displayName": "bot-direct",
+            "agentHarness": "codex",
             "bindingId": "bind-direct",
             "subagentConfig": { "mode": "off" }
         })),
@@ -707,6 +712,131 @@ async fn bot_channel_binding_rejects_open_chat_for_direct_api_bot_over_http() {
     )
     .await;
     assert_eq!(st, StatusCode::OK, "owner-only binding: {saved}");
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn binding_a_missing_connector_or_bot_is_refused_with_a_reason_and_saves_nothing() {
+    let root = unique_temp_dir("missing-connector");
+    let data_dir = root.join("data");
+    let lock_dir = root.join("lock");
+    fs::create_dir_all(&data_dir).expect("data dir");
+    fs::create_dir_all(&lock_dir).expect("lock dir");
+
+    let cfg = Config {
+        port: 0,
+        host: "127.0.0.1".to_string(),
+        token: TEST_TOKEN.to_string(),
+        allowed_origins: Vec::new(),
+        legacy_upstream: None,
+        shadow_log: None,
+        lock_home: lock_dir,
+        data_dir: Some(data_dir.clone()),
+        web_dir: None,
+        migrations_dir: Some(migrations_dir()),
+        version: "0.7.10-p5".to_string(),
+        instance_id: "inst-p5-missing".to_string(),
+        attach_port: None,
+        headless_host: true,
+        host_mode: HostMode::Normal,
+        resume_cmd: None,
+    };
+    let srv = spawn_server_with_isolated_discovery(cfg, root.join("home"), root.join("bin"), true)
+        .await
+        .expect("spawn server");
+    let port = srv.port();
+
+    let (st, body) = http_req(
+        port,
+        Method::POST,
+        "/api/connectors",
+        Some(json!({ "id": "conn-slack", "kind": "slack", "label": "Slack" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "connector: {body}");
+    let (st, body) = http_req(
+        port,
+        Method::POST,
+        "/api/bots",
+        Some(json!({
+            "botId": "bot-known",
+            "slug": "bot-known-slug",
+            "displayName": "bot-known",
+            "subagentConfig": { "mode": "off" }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "bot: {body}");
+
+    for (path, code) in [
+        (
+            "/api/connectors/bots/bot-known/bindings/conn-missing",
+            "connector_not_found",
+        ),
+        (
+            "/api/connectors/bots/bot-known-slug/bindings/conn-missing",
+            "connector_not_found",
+        ),
+        (
+            "/api/connectors/bots/bot-missing/bindings/conn-slack",
+            "bot_not_found",
+        ),
+        (
+            "/api/connectors/bots/bot-missing/bindings/conn-missing",
+            "bot_not_found",
+        ),
+    ] {
+        let (st, refused) = http_req(
+            port,
+            Method::PUT,
+            path,
+            Some(json!({ "mode": "read_only" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::NOT_FOUND, "{path}: {refused}");
+        assert_eq!(refused["error"]["code"], code, "{path}: {refused}");
+        let message = refused["error"]["message"].as_str().unwrap_or_default();
+        assert!(message.contains("missing"), "{path}: {refused}");
+        assert!(
+            !refused.to_string().to_lowercase().contains("constraint"),
+            "{path}: {refused}"
+        );
+    }
+
+    let db = DeskDb::open(&data_dir.join("agentflow.db"), Some(&migrations_dir()))
+        .expect("open server db");
+    let saved: i64 = db
+        .with_conn(|conn| {
+            conn.query_row("SELECT COUNT(*) FROM bot_channel_bindings", [], |r| {
+                r.get(0)
+            })
+            .map_err(Into::into)
+        })
+        .expect("count bindings");
+    drop(db);
+    assert_eq!(saved, 0);
+
+    let (st, bound) = http_req(
+        port,
+        Method::PUT,
+        "/api/connectors/bots/bot-known/bindings/conn-slack",
+        Some(json!({ "mode": "draft_only" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "known connector: {bound}");
+    assert_eq!(bound["binding"]["connectorId"], "conn-slack");
+    let (st, listed) = http_req(
+        port,
+        Method::GET,
+        "/api/connectors/bots/bot-known/bindings",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "list: {listed}");
+    assert_eq!(listed["bindings"][0]["connectorId"], "conn-slack");
+    assert_eq!(listed["bindings"][0]["mode"], "draft_only");
 
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);
