@@ -3909,6 +3909,43 @@ pub(crate) async fn resolve_effective_session_cwd(
     Ok(at_real_project_folder(db, session, cwd).await)
 }
 
+fn ensure_scratch_session_cwd(
+    data_dir: &Path,
+    session_id: &str,
+) -> Result<String, (&'static str, String)> {
+    let scratch =
+        crate::workspace_isolation::ensure_scratch_session_workspace_dir(data_dir, session_id)
+            .map_err(|err| {
+                (
+                    "invalid_session_cwd",
+                    format!("Cannot prepare scratch workspace for session {session_id}: {err}"),
+                )
+            })?;
+    Ok(scratch.to_string_lossy().to_string())
+}
+
+async fn require_active_project_path(
+    db: &Arc<DeskDb>,
+    pid: &str,
+) -> Result<String, (&'static str, String)> {
+    let pid_lookup = pid.to_string();
+    let project = run_db(db, move |d| d.get_project(&pid_lookup))
+        .await
+        .map_err(|_| {
+            (
+                "invalid_session_cwd",
+                format!("Cannot resolve workspace directory for project {pid}"),
+            )
+        })?;
+    if project.archived_at.is_some() || is_placeholder_session_cwd(&project.path) {
+        return Err((
+            "invalid_session_cwd",
+            format!("Project {pid} has no active workspace directory"),
+        ));
+    }
+    Ok(project.path)
+}
+
 async fn resolve_recorded_session_cwd(
     db: &Arc<DeskDb>,
     data_dir: &Path,
@@ -3920,41 +3957,13 @@ async fn resolve_recorded_session_cwd(
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(ToString::to_string)
         else {
-            let scratch = crate::workspace_isolation::ensure_scratch_session_workspace_dir(
-                data_dir,
-                &session.id,
-            )
-            .map_err(|err| {
-                (
-                    "invalid_session_cwd",
-                    format!(
-                        "Cannot prepare scratch workspace for session {}: {err}",
-                        session.id
-                    ),
-                )
-            })?;
-            return Ok(scratch.to_string_lossy().to_string());
+            return ensure_scratch_session_cwd(data_dir, &session.id);
         };
-        let pid_lookup = pid.clone();
-        let project = run_db(db, move |d| d.get_project(&pid_lookup))
-            .await
-            .map_err(|_| {
-                (
-                    "invalid_session_cwd",
-                    format!("Cannot resolve workspace directory for project {pid}"),
-                )
-            })?;
-        if project.archived_at.is_some() || is_placeholder_session_cwd(&project.path) {
-            return Err((
-                "invalid_session_cwd",
-                format!("Project {pid} has no active workspace directory"),
-            ));
-        }
-        located_session_folder(db, session, project.path).await?;
+        let project_path = require_active_project_path(db, pid).await?;
+        located_session_folder(db, session, project_path).await?;
         let leader_dir =
-            crate::workspace_isolation::ensure_leader_project_workspace_dir(data_dir, &pid)
+            crate::workspace_isolation::ensure_leader_project_workspace_dir(data_dir, pid)
                 .map_err(|err| {
                     (
                         "invalid_session_cwd",
@@ -4007,40 +4016,14 @@ async fn resolve_recorded_session_cwd(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
     else {
-        let scratch =
-            crate::workspace_isolation::ensure_scratch_session_workspace_dir(data_dir, &session.id)
-                .map_err(|err| {
-                    (
-                        "invalid_session_cwd",
-                        format!(
-                            "Cannot prepare scratch workspace for session {}: {err}",
-                            session.id
-                        ),
-                    )
-                })?;
-        return Ok(scratch.to_string_lossy().to_string());
+        return ensure_scratch_session_cwd(data_dir, &session.id);
     };
-    let pid_lookup = pid.clone();
-    let project = run_db(db, move |d| d.get_project(&pid_lookup))
-        .await
-        .map_err(|_| {
-            (
-                "invalid_session_cwd",
-                format!("Cannot resolve workspace directory for project {pid}"),
-            )
-        })?;
-    if project.archived_at.is_some() || is_placeholder_session_cwd(&project.path) {
-        return Err((
-            "invalid_session_cwd",
-            format!("Project {pid} has no active workspace directory"),
-        ));
-    }
+    let project_path = require_active_project_path(db, pid).await?;
     located_session_folder(
         db,
         session,
-        resolve_session_cwd_from_project(None, "", Some(&project.path)),
+        resolve_session_cwd_from_project(None, "", Some(&project_path)),
     )
     .await
 }
@@ -4081,27 +4064,12 @@ async fn resolve_recorded_read_workspace_dir(
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(ToString::to_string)
     {
-        let pid_lookup = pid.clone();
-        let project = run_db(db, move |d| d.get_project(&pid_lookup))
-            .await
-            .map_err(|_| {
-                (
-                    "invalid_session_cwd",
-                    format!("Cannot resolve workspace directory for project {pid}"),
-                )
-            })?;
-        if project.archived_at.is_some() || is_placeholder_session_cwd(&project.path) {
-            return Err((
-                "invalid_session_cwd",
-                format!("Project {pid} has no active workspace directory"),
-            ));
-        }
+        let project_path = require_active_project_path(db, pid).await?;
         return located_session_folder(
             db,
             session,
-            resolve_session_cwd_from_project(None, "", Some(&project.path)),
+            resolve_session_cwd_from_project(None, "", Some(&project_path)),
         )
         .await;
     }
@@ -5428,60 +5396,17 @@ async fn prepare_session_turn_context_with_options(
     let prior_fp = read_persisted_session_skill_fingerprint(data_dir, &session.id);
     let fingerprint_changed = prior_fp.as_deref() != Some(current_fp.as_str());
 
-    if inst_policy.channel == crate::providers::InstructionChannel::SystemPromptEveryTurn {
-        let needs_full_injection = !has_resume
-            || behavior_qa_attached
-            || turn_requires_full_resumed_skill_reinjection(
-                compacted_turn,
-                &current_fp,
-                prior_fp.as_deref(),
-            );
-        let reminder_section =
-            (!needs_full_injection).then(|| resumed_skill_reminder_section(&injection));
-        let skill_prefix = if needs_full_injection {
-            Some(injection.prompt_section.as_str())
-        } else {
-            reminder_section.as_deref()
-        };
-        return PreparedSessionTurnContext {
-            instructions: base_instructions,
-            effective_prompt: assemble_session_turn_prompt(
-                prompt,
-                turn_context.as_deref(),
-                resumed_instruction_prefix.as_deref(),
-                skill_prefix,
-            ),
-            loaded_receipt: injection.loaded_receipt,
-            persist_loaded_receipt: fingerprint_changed,
-            token_saver_delivery,
-            response_style_delivery,
-            core_instructions_delivery,
-            project_path,
-            staged_skills_dir,
-            skill_mcp,
-        };
-    }
-
-    if inst_policy.channel.needs_role_prompt(has_resume) {
-        PreparedSessionTurnContext {
-            instructions: base_instructions.with_section(&injection.prompt_section),
-            effective_prompt: assemble_session_turn_prompt(
-                prompt,
-                turn_context.as_deref(),
-                None,
-                None,
-            ),
-            loaded_receipt: injection.loaded_receipt,
-            persist_loaded_receipt: fingerprint_changed,
-            token_saver_delivery,
-            response_style_delivery,
-            core_instructions_delivery,
-            project_path,
-            staged_skills_dir,
-            skill_mcp,
-        }
+    let (instructions, effective_prompt) = if inst_policy.channel
+        != crate::providers::InstructionChannel::SystemPromptEveryTurn
+        && inst_policy.channel.needs_role_prompt(has_resume)
+    {
+        (
+            base_instructions.with_section(&injection.prompt_section),
+            assemble_session_turn_prompt(prompt, turn_context.as_deref(), None, None),
+        )
     } else {
-        let needs_full_reinjection = behavior_qa_attached
+        let needs_full_reinjection = !has_resume
+            || behavior_qa_attached
             || turn_requires_full_resumed_skill_reinjection(
                 compacted_turn,
                 &current_fp,
@@ -5494,23 +5419,28 @@ async fn prepare_session_turn_context_with_options(
         } else {
             reminder_section.as_deref()
         };
-        PreparedSessionTurnContext {
-            instructions: base_instructions,
-            effective_prompt: assemble_session_turn_prompt(
+        (
+            base_instructions,
+            assemble_session_turn_prompt(
                 prompt,
                 turn_context.as_deref(),
                 resumed_instruction_prefix.as_deref(),
                 skill_prefix,
             ),
-            loaded_receipt: injection.loaded_receipt,
-            persist_loaded_receipt: fingerprint_changed,
-            token_saver_delivery,
-            response_style_delivery,
-            core_instructions_delivery,
-            project_path,
-            staged_skills_dir,
-            skill_mcp,
-        }
+        )
+    };
+
+    PreparedSessionTurnContext {
+        instructions,
+        effective_prompt,
+        loaded_receipt: injection.loaded_receipt,
+        persist_loaded_receipt: fingerprint_changed,
+        token_saver_delivery,
+        response_style_delivery,
+        core_instructions_delivery,
+        project_path,
+        staged_skills_dir,
+        skill_mcp,
     }
 }
 
@@ -6448,6 +6378,37 @@ async fn persist_interrupted_files(
         eprintln!("Failed to record interrupted turn file activity: {err}");
     }
     sync_db_events_and_notify(db, realtime).await;
+}
+
+async fn fail_active_turn_and_drain(
+    runtime: &BotChatRuntime,
+    turn: &SessionTurn<'_>,
+    cancel_rx: &mut oneshot::Receiver<()>,
+    code: &str,
+    message: &str,
+) {
+    let session_lock = runtime.state.session_lock(&turn.session.id);
+    let _session_guard = session_lock.lock().await;
+    if !finish_active_turn_handle(&runtime.state, &turn.session.id, turn.turn_id, cancel_rx) {
+        fail_turn_and_notify(
+            &runtime.db,
+            &runtime.realtime,
+            turn,
+            code,
+            message,
+            None,
+            None,
+        )
+        .await;
+        drain_next_queued_turn(
+            &runtime.db,
+            &runtime.state,
+            &runtime.realtime,
+            &runtime.data_dir,
+            &turn.session.id,
+        )
+        .await;
+    }
 }
 
 async fn fail_turn_and_notify(
@@ -9389,23 +9350,18 @@ pub fn spawn_session_turn_with_provenance(
             return;
         }
 
-        if let Err(err) = parse_session_mode_and_lens_from_record(&session) {
-            let session_lock = state.session_lock(&session.id);
-            let _session_guard = session_lock.lock().await;
-            if !finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
-                fail_turn_and_notify(&db, &realtime, &turn, err.code, &err.message, None, None)
-                    .await;
-                drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id).await;
-            }
-            return;
-        }
-
         let bot_runtime = BotChatRuntime {
             db: db.clone(),
             state: state.clone(),
             realtime: realtime.clone(),
             data_dir: data_dir.clone(),
         };
+
+        if let Err(err) = parse_session_mode_and_lens_from_record(&session) {
+            fail_active_turn_and_drain(&bot_runtime, &turn, &mut cancel_rx, err.code, &err.message)
+                .await;
+            return;
+        }
         if !auto_turn_end.is_auto_turn()
             && Box::pin(route_session_bot_mention(
                 &bot_runtime,
@@ -9421,21 +9377,14 @@ pub fn spawn_session_turn_with_provenance(
         let provider = match SupportedProvider::from_id(&session.provider) {
             Ok(p) => p,
             Err(err) => {
-                let session_lock = state.session_lock(&session.id);
-                let _session_guard = session_lock.lock().await;
-                if !finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
-                    fail_turn_and_notify(
-                        &db,
-                        &realtime,
-                        &turn,
-                        "unsupported_provider",
-                        &err.to_string(),
-                        None,
-                        None,
-                    )
-                    .await;
-                    drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id).await;
-                }
+                fail_active_turn_and_drain(
+                    &bot_runtime,
+                    &turn,
+                    &mut cancel_rx,
+                    "unsupported_provider",
+                    &err.to_string(),
+                )
+                .await;
                 return;
             }
         };
@@ -9508,21 +9457,14 @@ pub fn spawn_session_turn_with_provenance(
         let (session_autonomy_input, enforced_policy) = match initial_policy {
             Ok((autonomy_input, Ok(enforced))) => (autonomy_input, enforced),
             Ok((_, Err(reason))) if !reason.is_stop_reason() => {
-                let session_lock = state.session_lock(&session.id);
-                let _session_guard = session_lock.lock().await;
-                if !finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
-                    fail_turn_and_notify(
-                        &db,
-                        &realtime,
-                        &turn,
-                        reason.as_str(),
-                        crate::policy_shadow::stop_deny_message(reason),
-                        None,
-                        None,
-                    )
-                    .await;
-                    drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id).await;
-                }
+                fail_active_turn_and_drain(
+                    &bot_runtime,
+                    &turn,
+                    &mut cancel_rx,
+                    reason.as_str(),
+                    crate::policy_shadow::stop_deny_message(reason),
+                )
+                .await;
                 return;
             }
             Ok((_, Err(reason))) => {
@@ -9575,21 +9517,14 @@ pub fn spawn_session_turn_with_provenance(
             }
         };
         if !session.is_af_bound() && state.provider_update.is_provider_updating(provider) {
-            let session_lock = state.session_lock(&session.id);
-            let _session_guard = session_lock.lock().await;
-            if !finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
-                fail_turn_and_notify(
-                    &db,
-                    &realtime,
-                    &turn,
-                    crate::provider_update::PROVIDER_UPDATE_IN_PROGRESS_CODE,
-                    crate::provider_update::PROVIDER_UPDATE_IN_PROGRESS_MESSAGE,
-                    None,
-                    None,
-                )
-                .await;
-                drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id).await;
-            }
+            fail_active_turn_and_drain(
+                &bot_runtime,
+                &turn,
+                &mut cancel_rx,
+                crate::provider_update::PROVIDER_UPDATE_IN_PROGRESS_CODE,
+                crate::provider_update::PROVIDER_UPDATE_IN_PROGRESS_MESSAGE,
+            )
+            .await;
             return;
         }
         let enforced_autonomy = enforced_policy.autonomy;
@@ -9624,33 +9559,22 @@ pub fn spawn_session_turn_with_provenance(
                 Ok(())
             }
         }) {
-            let session_lock = state.session_lock(&session.id);
-            let _session_guard = session_lock.lock().await;
-            if !finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
-                fail_turn_and_notify(
-                    &db,
-                    &realtime,
-                    &turn,
-                    err.code(),
-                    &err.message(),
-                    None,
-                    None,
-                )
-                .await;
-                drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id).await;
-            }
+            fail_active_turn_and_drain(
+                &bot_runtime,
+                &turn,
+                &mut cancel_rx,
+                err.code(),
+                &err.message(),
+            )
+            .await;
             return;
         }
 
         let preferred_cwd = match resolve_effective_session_cwd(&db, &data_dir, &session).await {
             Ok(cwd) => cwd,
             Err((code, message)) => {
-                let session_lock = state.session_lock(&session.id);
-                let _session_guard = session_lock.lock().await;
-                if !finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
-                    fail_turn_and_notify(&db, &realtime, &turn, code, &message, None, None).await;
-                    drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id).await;
-                }
+                fail_active_turn_and_drain(&bot_runtime, &turn, &mut cancel_rx, code, &message)
+                    .await;
                 return;
             }
         };
@@ -9680,21 +9604,14 @@ pub fn spawn_session_turn_with_provenance(
                     .await
             }
             Err(error) => {
-                let session_lock = state.session_lock(&session.id);
-                let _session_guard = session_lock.lock().await;
-                if !finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
-                    fail_turn_and_notify(
-                        &db,
-                        &realtime,
-                        &turn,
-                        error.code,
-                        &error.message,
-                        None,
-                        None,
-                    )
-                    .await;
-                    drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id).await;
-                }
+                fail_active_turn_and_drain(
+                    &bot_runtime,
+                    &turn,
+                    &mut cancel_rx,
+                    error.code,
+                    &error.message,
+                )
+                .await;
                 return;
             }
         };
@@ -9712,22 +9629,14 @@ pub fn spawn_session_turn_with_provenance(
             {
                 Ok(pair) => pair,
                 Err(error) => {
-                    let session_lock = state.session_lock(&session.id);
-                    let _session_guard = session_lock.lock().await;
-                    if finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
-                        return;
-                    }
-                    fail_turn_and_notify(
-                        &db,
-                        &realtime,
+                    fail_active_turn_and_drain(
+                        &bot_runtime,
                         &turn,
+                        &mut cancel_rx,
                         error.code,
                         &error.message,
-                        None,
-                        None,
                     )
                     .await;
-                    drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id).await;
                     return;
                 }
             };
@@ -9741,13 +9650,8 @@ pub fn spawn_session_turn_with_provenance(
             {
                 Ok(preflight) => preflight.started_generation,
                 Err((code, msg)) => {
-                    let session_lock = state.session_lock(&session.id);
-                    let _session_guard = session_lock.lock().await;
-                    if finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
-                        return;
-                    }
-                    fail_turn_and_notify(&db, &realtime, &turn, code, &msg, None, None).await;
-                    drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id).await;
+                    fail_active_turn_and_drain(&bot_runtime, &turn, &mut cancel_rx, code, &msg)
+                        .await;
                     return;
                 }
             }
@@ -9767,22 +9671,14 @@ pub fn spawn_session_turn_with_provenance(
             {
                 Ok(triple) => triple,
                 Err(err) => {
-                    let session_lock = state.session_lock(&session.id);
-                    let _session_guard = session_lock.lock().await;
-                    if finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
-                        return;
-                    }
-                    fail_turn_and_notify(
-                        &db,
-                        &realtime,
+                    fail_active_turn_and_drain(
+                        &bot_runtime,
                         &turn,
+                        &mut cancel_rx,
                         "turn_context_failed",
                         &err.to_string(),
-                        None,
-                        None,
                     )
                     .await;
-                    drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id).await;
                     return;
                 }
             };
@@ -9797,28 +9693,28 @@ pub fn spawn_session_turn_with_provenance(
         {
             Ok(block) => block,
             Err(err) => {
-                let session_lock = state.session_lock(&session.id);
-                let _session_guard = session_lock.lock().await;
-                if finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
-                    return;
-                }
-                fail_turn_and_notify(&db, &realtime, &turn, err.code, &err.message, None, None)
-                    .await;
-                drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id).await;
+                fail_active_turn_and_drain(
+                    &bot_runtime,
+                    &turn,
+                    &mut cancel_rx,
+                    err.code,
+                    &err.message,
+                )
+                .await;
                 return;
             }
         };
         let turn_material = match TurnMaterial::load(&db, &data_dir, &session.id, &turn_id).await {
             Ok(material) => material,
             Err(err) => {
-                let session_lock = state.session_lock(&session.id);
-                let _session_guard = session_lock.lock().await;
-                if finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
-                    return;
-                }
-                fail_turn_and_notify(&db, &realtime, &turn, err.code, &err.message, None, None)
-                    .await;
-                drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id).await;
+                fail_active_turn_and_drain(
+                    &bot_runtime,
+                    &turn,
+                    &mut cancel_rx,
+                    err.code,
+                    &err.message,
+                )
+                .await;
                 return;
             }
         };
@@ -9861,22 +9757,14 @@ pub fn spawn_session_turn_with_provenance(
                     crate::work_items::invalidate_session_work_items_delivery(&session.id);
                 }
                 Err(err) => {
-                    let session_lock = state.session_lock(&session.id);
-                    let _session_guard = session_lock.lock().await;
-                    if finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
-                        return;
-                    }
-                    fail_turn_and_notify(
-                        &db,
-                        &realtime,
+                    fail_active_turn_and_drain(
+                        &bot_runtime,
                         &turn,
+                        &mut cancel_rx,
                         "turn_context_failed",
                         &err.to_string(),
-                        None,
-                        None,
                     )
                     .await;
-                    drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id).await;
                     return;
                 }
             }
@@ -9935,22 +9823,14 @@ pub fn spawn_session_turn_with_provenance(
             {
                 Ok(pair) => pair,
                 Err(err) => {
-                    let session_lock = state.session_lock(&session.id);
-                    let _session_guard = session_lock.lock().await;
-                    if finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
-                        return;
-                    }
-                    fail_turn_and_notify(
-                        &db,
-                        &realtime,
+                    fail_active_turn_and_drain(
+                        &bot_runtime,
                         &turn,
+                        &mut cancel_rx,
                         "turn_context_failed",
                         &err.to_string(),
-                        None,
-                        None,
                     )
                     .await;
-                    drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id).await;
                     return;
                 }
             };
@@ -10194,28 +10074,36 @@ pub fn spawn_session_turn_with_provenance(
         } else {
             "session_turn"
         };
-        spawn_session_turn_shadow(SessionTurnShadowArgs {
-            db: &db,
-            state: &state,
-            data_dir: &data_dir,
-            site: initial_shadow_site,
-            session: &session,
-            autonomy_input: session_autonomy_input,
-            enforced_autonomy,
-            enforced_ask,
-            permission,
-            requested_provider: provider.id(),
-            requested_model: effective_session_model.as_deref(),
-            requested_account: resolved_account_id.as_deref(),
-            account_ready: true,
-            backup_accounts: Vec::new(),
-            actual_provider: provider.id(),
-            actual_model: effective_session_model.as_deref(),
-            actual_account: resolved_account_id.as_deref(),
-            cwd: Some(cli.cwd.as_path()),
-            will_start: true,
-            deny_reason: None,
-        });
+        let spawn_shadow =
+            |site: &'static str, target_session: &SessionRecord, actual_model: Option<&str>| {
+                spawn_session_turn_shadow(SessionTurnShadowArgs {
+                    db: &db,
+                    state: &state,
+                    data_dir: &data_dir,
+                    site,
+                    session: target_session,
+                    autonomy_input: session_autonomy_input,
+                    enforced_autonomy,
+                    enforced_ask,
+                    permission,
+                    requested_provider: provider.id(),
+                    requested_model: effective_session_model.as_deref(),
+                    requested_account: resolved_account_id.as_deref(),
+                    account_ready: true,
+                    backup_accounts: Vec::new(),
+                    actual_provider: provider.id(),
+                    actual_model,
+                    actual_account: resolved_account_id.as_deref(),
+                    cwd: Some(cli.cwd.as_path()),
+                    will_start: true,
+                    deny_reason: None,
+                });
+            };
+        spawn_shadow(
+            initial_shadow_site,
+            &session,
+            effective_session_model.as_deref(),
+        );
         let tool_approval_live = is_live_tool_approval_enabled(provider, permission);
         let public_project_id_slot = TurnPublicProjectIdSlot::for_turn(session.project_id.clone());
         let public_project_id = if tool_approval_live {
@@ -10255,22 +10143,14 @@ pub fn spawn_session_turn_with_provenance(
                     if let Some(active_mcp) = session_work_items_mcp {
                         active_mcp.close().await;
                     }
-                    let session_lock = state.session_lock(&session.id);
-                    let _session_guard = session_lock.lock().await;
-                    if !finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
-                        fail_turn_and_notify(
-                            &db,
-                            &realtime,
-                            &turn,
-                            "workspace_lease_timeout",
-                            "작업 폴더 사용 대기 시간이 초과되었습니다.",
-                            None,
-                            None,
-                        )
-                        .await;
-                        drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id)
-                            .await;
-                    }
+                    fail_active_turn_and_drain(
+                        &bot_runtime,
+                        &turn,
+                        &mut cancel_rx,
+                        "workspace_lease_timeout",
+                        "작업 폴더 사용 대기 시간이 초과되었습니다.",
+                    )
+                    .await;
                     return;
                 }
             }
@@ -10371,21 +10251,14 @@ pub fn spawn_session_turn_with_provenance(
                 if let Some(active_mcp) = session_work_items_mcp {
                     active_mcp.close().await;
                 }
-                let session_lock = state.session_lock(&session.id);
-                let _session_guard = session_lock.lock().await;
-                if !finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
-                    fail_turn_and_notify(
-                        &db,
-                        &realtime,
-                        &turn,
-                        err.code(),
-                        &err.message(),
-                        None,
-                        None,
-                    )
-                    .await;
-                    drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id).await;
-                }
+                fail_active_turn_and_drain(
+                    &bot_runtime,
+                    &turn,
+                    &mut cancel_rx,
+                    err.code(),
+                    &err.message(),
+                )
+                .await;
                 return;
             }
         };
@@ -10507,28 +10380,11 @@ pub fn spawn_session_turn_with_provenance(
                 None => None,
             };
             if let Some(fallback_transport) = retry_transport {
-                spawn_session_turn_shadow(SessionTurnShadowArgs {
-                    db: &db,
-                    state: &state,
-                    data_dir: &data_dir,
-                    site: "session_turn_claude_auto_fallback",
-                    session: &session,
-                    autonomy_input: session_autonomy_input,
-                    enforced_autonomy,
-                    enforced_ask,
-                    permission,
-                    requested_provider: provider.id(),
-                    requested_model: effective_session_model.as_deref(),
-                    requested_account: resolved_account_id.as_deref(),
-                    account_ready: true,
-                    backup_accounts: Vec::new(),
-                    actual_provider: provider.id(),
-                    actual_model: model_executed.as_deref(),
-                    actual_account: resolved_account_id.as_deref(),
-                    cwd: Some(cli.cwd.as_path()),
-                    will_start: true,
-                    deny_reason: None,
-                });
+                spawn_shadow(
+                    "session_turn_claude_auto_fallback",
+                    &session,
+                    model_executed.as_deref(),
+                );
                 reset_retry_sinks(&evidence_sink, &usage_sink, &file_sink, &activity_sink);
                 let (fallback_fut_cli, fallback_fut_transport) =
                     role_extras.exec_target(&cli, &fallback_transport);
@@ -10689,28 +10545,11 @@ pub fn spawn_session_turn_with_provenance(
                     handoff_context = reseed_handoff;
                     anchor_seen_turn_ids = vec![turn_id.clone()];
                     anchor_floor_position = reseed_floor;
-                    spawn_session_turn_shadow(SessionTurnShadowArgs {
-                        db: &db,
-                        state: &state,
-                        data_dir: &data_dir,
-                        site: "session_turn_reseed",
-                        session: &reseed_session,
-                        autonomy_input: session_autonomy_input,
-                        enforced_autonomy,
-                        enforced_ask,
-                        permission,
-                        requested_provider: provider.id(),
-                        requested_model: effective_session_model.as_deref(),
-                        requested_account: resolved_account_id.as_deref(),
-                        account_ready: true,
-                        backup_accounts: Vec::new(),
-                        actual_provider: provider.id(),
-                        actual_model: effective_session_model.as_deref(),
-                        actual_account: resolved_account_id.as_deref(),
-                        cwd: Some(cli.cwd.as_path()),
-                        will_start: true,
-                        deny_reason: None,
-                    });
+                    spawn_shadow(
+                        "session_turn_reseed",
+                        &reseed_session,
+                        effective_session_model.as_deref(),
+                    );
                     if let Ok(reseed_base) = provider.try_launch_in(
                         Some(&data_dir),
                         &TurnRequest {
@@ -10824,28 +10663,11 @@ pub fn spawn_session_turn_with_provenance(
                         }
                     }
                 }
-                spawn_session_turn_shadow(SessionTurnShadowArgs {
-                    db: &db,
-                    state: &state,
-                    data_dir: &data_dir,
-                    site: "session_turn_auto_retry",
-                    session: &session,
-                    autonomy_input: session_autonomy_input,
-                    enforced_autonomy,
-                    enforced_ask,
-                    permission,
-                    requested_provider: provider.id(),
-                    requested_model: effective_session_model.as_deref(),
-                    requested_account: resolved_account_id.as_deref(),
-                    account_ready: true,
-                    backup_accounts: Vec::new(),
-                    actual_provider: provider.id(),
-                    actual_model: effective_session_model.as_deref(),
-                    actual_account: resolved_account_id.as_deref(),
-                    cwd: Some(cli.cwd.as_path()),
-                    will_start: true,
-                    deny_reason: None,
-                });
+                spawn_shadow(
+                    "session_turn_auto_retry",
+                    &session,
+                    effective_session_model.as_deref(),
+                );
                 let Ok(retry_base) = provider.try_launch_in(
                     Some(&data_dir),
                     &TurnRequest {

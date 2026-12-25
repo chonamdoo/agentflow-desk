@@ -36,8 +36,8 @@ use crate::providers::claude::ingest_claude_value;
 use crate::providers::drivers::{
     JsonStreamIngestor, ProviderCli, StreamTerminal, StreamingUsageTracker, TurnHandles,
     bind_api_key_env_for_spec, execute_managed_one_shot, frame_prompt, json_f64, json_i64,
-    non_empty_trimmed, parse_json_objects_rev, parse_json_values_fwd, parse_single_json_payload,
-    resolve_account_env_for_spec, run_turn_with_evidence,
+    non_empty_trimmed, parse_json_objects_rev, resolve_account_env_for_spec,
+    run_turn_with_evidence,
 };
 use crate::providers::login_dirs::LoginDirGuard;
 use crate::providers::{
@@ -53,11 +53,10 @@ use crate::routes_batch3::Batch3State;
 use crate::session_runner::{CliInvocation, CliTurnInvocationInput};
 use crate::session_runner::{
     CliProgressSignal, CliTurnError, CliUsageSnapshot, FileEvidenceSink, InvocationTrace,
-    ParsedCliOutput, ProviderCliOutput, ToolProfile, TurnPermissionPolicy, UsagePersistenceTarget,
+    ProviderCliOutput, ToolProfile, TurnPermissionPolicy, UsagePersistenceTarget,
     UsageSnapshotSink, classify_cli_turn_error, compute_static_prefix_sha256, emit_turn_progress,
-    extract_claude_or_agy_tool_events, format_conversation_handoff, format_utc_date_instruction,
-    merge_activity_events, persist_usage_snapshot, push_activity_event,
-    resolve_agy_env_for_session,
+    format_conversation_handoff, format_utc_date_instruction, merge_activity_events,
+    persist_usage_snapshot, push_activity_event, resolve_agy_env_for_session,
 };
 use crate::turn_files::FileEvidence;
 use crate::workspace_isolation::{BotCwdKind, classify_bot_cwd, classify_executed_cwd};
@@ -525,54 +524,6 @@ fn legacy_subagent_is_cli_error(stdout: &str) -> bool {
     objects.iter().any(legacy_record_is_fatal_error) || legacy_record_is_error(primary)
 }
 
-fn parse_legacy_subagent_output(
-    stdout: &str,
-    truncated: bool,
-    streamed_files: Option<bool>,
-) -> ParsedCliOutput {
-    let trimmed = stdout.trim();
-    let mut evidence = streamed_files.is_none().then(FileEvidence::default);
-    let values = parse_json_values_fwd(stdout);
-    let mut tool_events = Vec::new();
-    for val in &values {
-        if let Some(e) = &mut evidence {
-            e.cli_message(val);
-        }
-        extract_claude_or_agy_tool_events(val, &mut tool_events, 0);
-    }
-    let fallback_text = if streamed_files
-        .unwrap_or_else(|| evidence.as_ref().is_some_and(FileEvidence::has_records))
-        || (truncated && trimmed.starts_with(['{', '[']))
-    {
-        String::new()
-    } else {
-        trimmed.to_owned()
-    };
-    if let Some(val) = parse_single_json_payload(stdout)
-        .or_else(|| values.iter().rev().find(|v| v.is_object()).cloned())
-    {
-        let resume_token = non_empty_trimmed(val.get("conversation_id"))
-            .or_else(|| non_empty_trimmed(val.get("session_id")));
-        let text = val
-            .get("result")
-            .and_then(Value::as_str)
-            .map(|s| s.trim().to_string())
-            .or_else(|| non_empty_trimmed(val.get("response")))
-            .or_else(|| non_empty_trimmed(val.get("text")))
-            .unwrap_or(fallback_text);
-        return ParsedCliOutput {
-            text,
-            resume_token,
-            tool_events,
-        };
-    }
-    ParsedCliOutput {
-        text: fallback_text,
-        resume_token: None,
-        tool_events,
-    }
-}
-
 async fn run_legacy_readonly_subagent_one_shot<F>(
     cli: &ProviderCli,
     spawn: &ProcessSpec,
@@ -612,8 +563,11 @@ where
         legacy_subagent_is_cli_error(&out.stdout)
     };
     if out.status.success() && !failed {
-        let mut parsed =
-            parse_legacy_subagent_output(&out.stdout, out.stdout_truncated, out.streamed_files);
+        let mut parsed = crate::providers::agy::parse_agy_captured_output(
+            &out.stdout,
+            out.stdout_truncated,
+            out.streamed_files,
+        );
         if out.stdout_truncated && out.stream_terminal.saw_json_record {
             parsed.text = out.stream_terminal.text.clone().unwrap_or_default();
         }
