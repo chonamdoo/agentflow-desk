@@ -7,7 +7,9 @@ use crate::bot_policy::GENERAL_APPROVAL_TTL_SEC;
 use crate::migrate::{DbError, DeskDb};
 use crate::read_bots::get_bot_on_conn;
 use crate::write::{append_event_on_conn, new_uuid, now_millis, sha256_lower_hex, with_write_tx};
-use crate::write_bots::{append_bot_run_event_on_conn, inspect_text_clean};
+use crate::write_bots::{
+    append_bot_run_event_on_conn, ensure_bot_not_archived, inspect_text_clean,
+};
 
 const GENUI_MAX_OPEN_BLOCKS_PER_BOT: i64 = 50;
 
@@ -231,7 +233,10 @@ impl DeskDb {
         let now = now_millis();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                let canonical_bot_id = canonical_bot_id(tx, bot_id)?;
+                let bot = get_bot_on_conn(tx, bot_id)?;
+                let canonical_bot_id =
+                    non_empty_prop(&bot, "botId").unwrap_or_else(|| bot_id.to_string());
+                ensure_bot_not_archived(&bot, &canonical_bot_id)?;
                 let existing_status: Option<String> = tx
                     .query_row(
                         "SELECT status FROM bot_genui_blocks WHERE bot_id = ?1 AND block_id = ?2 LIMIT 1",

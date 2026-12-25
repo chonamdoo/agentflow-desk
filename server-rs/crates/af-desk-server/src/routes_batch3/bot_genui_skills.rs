@@ -359,6 +359,12 @@ pub async fn handle_bot_genui_route(
             let (bot_id, root) = match run_db(ctx.db, move |db| {
                 let bot = db.get_bot(&lookup)?;
                 let canonical = bot["botId"].as_str().unwrap_or(&lookup).to_string();
+                if bot.get("state").and_then(Value::as_str) == Some("archived") {
+                    return Err(af_desk_db::DbError::Conflict {
+                        code: "bot_archived",
+                        message: format!("Bot {canonical} is archived"),
+                    });
+                }
                 let root = match block_project_id.as_deref() {
                     Some(pid) => crate::triangulation::runtime::registered_repo_root(db, Some(pid)),
                     None => db
@@ -436,6 +442,21 @@ pub async fn handle_bot_genui_route(
                 .await
                 {
                     Ok(stored) => {
+                        let ws_c = crate::triangulation::runtime::build_genui_ws_content(&stored);
+                        let ws_p = json!({
+                            "blockId": stored.get("blockId").and_then(Value::as_str).unwrap_or(&block_id),
+                            "botId": bot_id,
+                            "runId": stored["runId"],
+                            "status": stored["status"].as_str().unwrap_or("open"),
+                            "content": ws_c,
+                            "updatedAt": chrono::Utc::now().to_rfc3339(),
+                        });
+                        ctx.realtime.publish_ephemeral_event(
+                            "bot.genui_block",
+                            Some(bot_id.clone()),
+                            None,
+                            ws_p,
+                        );
                         json_response_opts(StatusCode::CREATED, &stored, ctx.csp_host, ctx.skip_csp)
                     }
                     Err(err) => db_error_response(err, &b1),

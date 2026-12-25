@@ -1148,3 +1148,87 @@ fn event_chain_5tuple_and_legacy_reader_and_skill_single_authority() {
         vec![step_id]
     );
 }
+
+#[test]
+fn archived_bot_refuses_new_memory_but_still_lets_the_owner_delete_it() {
+    let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open db");
+    db.create_bot(&json!({
+        "botId": "bot-mem-arch",
+        "displayName": "Archived Memory Bot",
+        "role": "ops",
+        "autonomyLevel": 2
+    }))
+    .expect("create bot");
+    db.append_bot_memory_note(AppendMemoryNoteInput {
+        bot_id: "bot-mem-arch",
+        note_id: "n-existing",
+        title: "Existing",
+        body: "Saved before archive",
+        pinned: false,
+        priority: 0,
+        expires_at: None,
+        scope_ref: None,
+    })
+    .expect("seed note");
+    db.archive_bot("bot-mem-arch").expect("archive bot");
+
+    let sha = sha256_lower_hex(b"body");
+    let errs = vec![
+        db.append_bot_memory_note(AppendMemoryNoteInput {
+            bot_id: "bot-mem-arch",
+            note_id: "n-new",
+            title: "New",
+            body: "Should fail",
+            pinned: false,
+            priority: 0,
+            expires_at: None,
+            scope_ref: None,
+        }),
+        db.propose_bot_memory_note(ProposeMemoryNoteInput {
+            bot_id: "bot-mem-arch",
+            note_id: Some("n-prop"),
+            source_run_id: "run-arch-1",
+            title: "Proposal",
+            body: "Should fail",
+            source_taint: 0,
+            source_ref: None,
+            scope_ref: None,
+        }),
+        db.update_bot_memory_note(UpdateMemoryNoteInput {
+            bot_id: "bot-mem-arch",
+            note_id: "n-existing",
+            expected_rev: 1,
+            title: "Updated",
+            body: "Should fail",
+            pinned: false,
+            priority: 0,
+            expires_at: None,
+            scope_ref: None,
+        }),
+        db.approve_bot_memory_proposal(ApproveMemoryProposalInput {
+            bot_id: "bot-mem-arch",
+            note_id: "n-existing",
+            expected_rev: 1,
+            expected_body_sha256: &sha,
+            edited_title: None,
+            edited_body: None,
+            pinned: false,
+            priority: 0,
+            scope_ref: None,
+        }),
+    ];
+    for err in errs {
+        assert!(
+            matches!(
+                err,
+                Err(DbError::Conflict {
+                    code: "bot_archived",
+                    ..
+                })
+            ),
+            "{err:?}"
+        );
+    }
+    db.forget_bot_memory_note("bot-mem-arch", "n-existing", 1)
+        .expect("owner can still delete a memory of an archived bot");
+}

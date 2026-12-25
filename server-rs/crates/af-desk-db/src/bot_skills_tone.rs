@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -13,7 +13,10 @@ use crate::bot_home_skills::{
 use crate::migrate::{DbError, DeskDb};
 use crate::read_bots::{bot_flag_on_conn, get_bot_on_conn};
 use crate::write::{append_event_on_conn, new_uuid, now_millis, sha256_lower_hex, with_write_tx};
-use crate::write_bots::{PinBotSkillInput, inspect_text_clean};
+use crate::write_bots::{
+    PinBotSkillInput, ensure_bot_not_archived, inspect_text_clean, pin_bot_skill_on_tx,
+    validate_pin_bot_skill_input,
+};
 
 const BOT_TONE_FLAG_PREFIX: &str = "bot_tone";
 pub const MAX_TONE_FILE_BYTES: usize = 64 * 1024;
@@ -265,6 +268,7 @@ impl DeskDb {
         }
         let bot = self.get_bot(bot_id)?;
         let resolved_bot_id = bot["botId"].as_str().unwrap_or(bot_id).to_string();
+        ensure_bot_not_archived(&bot, &resolved_bot_id)?;
 
         let canonical_bots_root = ensure_real_dir(bots_root)?;
         let bot_home = ensure_contained_subdir(&canonical_bots_root, &resolved_bot_id)?;
@@ -316,10 +320,6 @@ impl DeskDb {
         };
 
         let dest_dir = bot_skills_root.join(&safe_skill_id);
-        if let Err(err) = self.with_conn(check_estop_on_conn) {
-            let _ = remove_tree_safe(&stage_dir);
-            return Err(err);
-        }
         if !dest_dir.starts_with(&bot_skills_root) {
             let _ = remove_tree_safe(&stage_dir);
             return Err(DbError::Forbidden {
@@ -327,31 +327,7 @@ impl DeskDb {
                 message: format!("Skill destination escapes root: {}", dest_dir.display()),
             });
         }
-        let mut backup_dir = None;
-        if let Ok(meta) = fs::symlink_metadata(&dest_dir) {
-            if meta.file_type().is_symlink() {
-                let _ = remove_tree_safe(&stage_dir);
-                return Err(DbError::Forbidden {
-                    code: "symlink_rejected",
-                    message: format!("Existing skill path is a symlink: {}", dest_dir.display()),
-                });
-            }
-            let bkp = bot_skills_root.join(format!(".old-{safe_skill_id}-{}", new_uuid()));
-            if let Err(err) = fs::rename(&dest_dir, &bkp) {
-                let _ = remove_tree_safe(&stage_dir);
-                return Err(err.into());
-            }
-            backup_dir = Some(bkp);
-        }
-        if let Err(err) = fs::rename(&stage_dir, &dest_dir) {
-            if let Some(ref bkp) = backup_dir {
-                let _ = fs::rename(bkp, &dest_dir);
-            }
-            let _ = remove_tree_safe(&stage_dir);
-            return Err(err.into());
-        }
-
-        let pin_res = self.pin_bot_skill(PinBotSkillInput {
+        let pin_input = PinBotSkillInput {
             bot_id: &resolved_bot_id,
             skill_id: &safe_skill_id,
             git_commit: IMPORTED_SKILL_GIT_COMMIT,
@@ -364,13 +340,78 @@ impl DeskDb {
             manifest: &manifest,
             instructions_bytes: input.instructions_bytes,
             origin: "imported",
+        };
+        if let Err(err) = validate_pin_bot_skill_input(&pin_input) {
+            let _ = remove_tree_safe(&stage_dir);
+            return Err(err);
+        }
+        let now = now_millis();
+
+        let swap_outcome = self.with_conn(|conn| {
+            let mut backup_dir: Option<PathBuf> = None;
+            let mut swapped = false;
+            let tx_res = with_write_tx(conn, |tx| {
+                let live_bot = get_bot_on_conn(tx, &resolved_bot_id)?;
+                ensure_bot_not_archived(&live_bot, &resolved_bot_id)?;
+                check_estop_on_conn(tx)?;
+                if let Ok(meta) = fs::symlink_metadata(&dest_dir) {
+                    if meta.file_type().is_symlink() {
+                        return Err(DbError::Forbidden {
+                            code: "symlink_rejected",
+                            message: format!(
+                                "Existing skill path is a symlink: {}",
+                                dest_dir.display()
+                            ),
+                        });
+                    }
+                    let bkp = bot_skills_root.join(format!(".old-{safe_skill_id}-{}", new_uuid()));
+                    fs::rename(&dest_dir, &bkp)?;
+                    backup_dir = Some(bkp);
+                }
+                fs::rename(&stage_dir, &dest_dir)?;
+                swapped = true;
+                pin_bot_skill_on_tx(tx, &pin_input, now)
+            });
+            match tx_res {
+                Ok(_) => Ok((Ok(()), backup_dir, None)),
+                Err(err) => {
+                    let rollback_dir = if swapped {
+                        let rb = bot_skills_root
+                            .join(format!(".rollback-{safe_skill_id}-{}", new_uuid()));
+                        if fs::rename(&dest_dir, &rb).is_ok() {
+                            Some(rb)
+                        } else {
+                            let _ = remove_tree_safe(&dest_dir);
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(bkp) = backup_dir {
+                        let _ = fs::rename(&bkp, &dest_dir);
+                    }
+                    Ok((Err(err), None, rollback_dir))
+                }
+            }
         });
 
-        match pin_res {
-            Ok(_) => {
-                if let Some(bkp) = backup_dir {
-                    let _ = remove_tree_safe(&bkp);
-                }
+        let (inner_res, backup_dir, rollback_dir) = match swap_outcome {
+            Ok(tuple) => tuple,
+            Err(err) => {
+                let _ = remove_tree_safe(&stage_dir);
+                return Err(err);
+            }
+        };
+
+        if let Some(bkp) = backup_dir {
+            let _ = remove_tree_safe(&bkp);
+        }
+        if let Some(rb) = rollback_dir {
+            let _ = remove_tree_safe(&rb);
+        }
+
+        match inner_res {
+            Ok(()) => {
                 let skills = self.list_bot_skills(&resolved_bot_id)?;
                 let item = skills
                     .into_iter()
@@ -388,16 +429,7 @@ impl DeskDb {
                 Ok(item)
             }
             Err(err) => {
-                let rollback =
-                    bot_skills_root.join(format!(".rollback-{safe_skill_id}-{}", new_uuid()));
-                if fs::rename(&dest_dir, &rollback).is_ok() {
-                    let _ = remove_tree_safe(&rollback);
-                } else {
-                    let _ = remove_tree_safe(&dest_dir);
-                }
-                if let Some(bkp) = backup_dir {
-                    let _ = fs::rename(&bkp, &dest_dir);
-                }
+                let _ = remove_tree_safe(&stage_dir);
                 Err(err)
             }
         }
@@ -408,10 +440,13 @@ impl DeskDb {
         let safe_skill_id = validate_safe_id(skill_id, "invalid_skill_id", "skillId")?;
         let now = now_millis();
 
-        let (resolved_bot_id, _removed) = self.with_conn(|conn| {
-            with_write_tx(conn, |tx| {
+        let data_dir = self.data_dir().map(Path::to_path_buf);
+        let (resolved_bot_id, trash_dir) = self.with_conn(|conn| {
+            let mut moved_trash: Option<(PathBuf, PathBuf)> = None;
+            let tx_res = with_write_tx(conn, |tx| {
                 let bot = get_bot_on_conn(tx, bot_id)?;
                 let bid = bot["botId"].as_str().unwrap_or(bot_id).to_string();
+                ensure_bot_not_archived(&bot, &bid)?;
 
                 let in_pins: Option<i64> = tx
                     .query_row(
@@ -463,22 +498,41 @@ impl DeskDb {
                         "skillId": safe_skill_id,
                     }),
                 )?;
-                Ok((bid, true))
-            })
-        })?;
-
-        if let Some(data_dir) = self.data_dir() {
-            let bot_skills_dir = data_dir.join("bots").join(&resolved_bot_id).join("skills");
-            if let Ok(meta) = fs::symlink_metadata(&bot_skills_dir)
-                && !meta.file_type().is_symlink()
-                && meta.file_type().is_dir()
-                && let Ok(canon_skills_root) = fs::canonicalize(&bot_skills_dir)
-            {
-                let target = canon_skills_root.join(&safe_skill_id);
-                if target.starts_with(&canon_skills_root) {
-                    let _ = remove_tree_safe(&target);
+                if let Some(ref root_dir) = data_dir {
+                    let bot_skills_dir = root_dir.join("bots").join(&bid).join("skills");
+                    if let Ok(meta) = fs::symlink_metadata(&bot_skills_dir)
+                        && !meta.file_type().is_symlink()
+                        && meta.file_type().is_dir()
+                        && let Ok(canon_skills_root) = fs::canonicalize(&bot_skills_dir)
+                    {
+                        let target = canon_skills_root.join(&safe_skill_id);
+                        if target.starts_with(&canon_skills_root)
+                            && let Ok(target_meta) = fs::symlink_metadata(&target)
+                            && !target_meta.file_type().is_symlink()
+                            && target_meta.file_type().is_dir()
+                        {
+                            let trash = canon_skills_root
+                                .join(format!(".trash-{safe_skill_id}-{}", new_uuid()));
+                            fs::rename(&target, &trash)?;
+                            moved_trash = Some((target, trash));
+                        }
+                    }
+                }
+                Ok(bid)
+            });
+            match tx_res {
+                Ok(bid) => Ok((bid, moved_trash.map(|(_, trash)| trash))),
+                Err(err) => {
+                    if let Some((target, trash)) = moved_trash {
+                        let _ = fs::rename(&trash, &target);
+                    }
+                    Err(err)
                 }
             }
+        })?;
+
+        if let Some(trash) = trash_dir {
+            let _ = remove_tree_safe(&trash);
         }
 
         Ok(json!({
@@ -696,6 +750,110 @@ mod tests {
                 .as_deref(),
             Some("Always cite sources.")
         );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn g4_archived_bot_rejects_skill_mutations_and_concurrent_imports_stay_consistent() {
+        let (root, db) = test_db();
+        let bots_root = root.join("data").join("bots");
+        let bot = db
+            .create_bot(&json!({ "displayName": "Race Bot", "role": "researcher" }))
+            .expect("create bot");
+        let bot_id = bot["botId"].as_str().expect("botId").to_string();
+
+        let make_input = |tag: &str| {
+            let body =
+                format!("---\nname: race-skill\ndescription: Version {tag}\n---\n\n# Race {tag}\n");
+            let bytes = body.into_bytes();
+            ImportBotSkillInput {
+                skill_id: "race-skill".to_string(),
+                name: "race-skill".to_string(),
+                description: format!("Version {tag}"),
+                triggers: vec!["/skill:race-skill".to_string()],
+                allowed_tools: vec![],
+                version: Some(tag.to_string()),
+                instructions_bytes: bytes.len() as i64,
+                files: vec![ImportBotSkillFile {
+                    rel_path: "SKILL.md".to_string(),
+                    bytes,
+                }],
+            }
+        };
+
+        let a = make_input("1.0.0");
+        let b = make_input("2.0.0");
+        std::thread::scope(|s| {
+            let db1 = db.clone();
+            let r1 = bots_root.clone();
+            let id1 = bot_id.clone();
+            let t1 = s.spawn(move || db1.install_imported_bot_skill(&id1, &r1, a));
+
+            let db2 = db.clone();
+            let r2 = bots_root.clone();
+            let id2 = bot_id.clone();
+            let t2 = s.spawn(move || db2.install_imported_bot_skill(&id2, &r2, b));
+
+            t1.join().expect("join 1").expect("import 1");
+            t2.join().expect("join 2").expect("import 2");
+        });
+
+        let skills_dir = bots_root.join(&bot_id).join("skills");
+        let dest_dir = skills_dir.join("race-skill");
+        let (disk_tree, _) = compute_skill_tree_sha256(&dest_dir).expect("compute disk tree");
+        let db_skills = db.list_bot_skills(&bot_id).expect("list skills");
+        let db_tree = db_skills
+            .iter()
+            .find(|s| s["skillId"] == "race-skill")
+            .and_then(|s| s["treeSha256"].as_str())
+            .expect("db tree");
+        assert_eq!(db_tree, disk_tree);
+        for entry in fs::read_dir(&skills_dir).expect("read skills dir") {
+            let name = entry
+                .expect("entry")
+                .file_name()
+                .to_string_lossy()
+                .to_string();
+            assert!(!name.starts_with('.'), "leftover temp dir: {name}");
+        }
+
+        db.archive_bot(&bot_id).expect("archive bot");
+
+        assert!(matches!(
+            db.install_imported_bot_skill(&bot_id, &bots_root, make_input("3.0.0")),
+            Err(DbError::Conflict {
+                code: "bot_archived",
+                ..
+            })
+        ));
+        assert!(matches!(
+            db.pin_bot_skill(PinBotSkillInput {
+                bot_id: &bot_id,
+                skill_id: "race-skill",
+                git_commit: IMPORTED_SKILL_GIT_COMMIT,
+                tree_sha256: &disk_tree,
+                name: "race-skill",
+                description: "Version 3",
+                triggers: &[],
+                allowed_tools: &[],
+                version: Some("3.0.0"),
+                manifest: &json!([]),
+                instructions_bytes: 32,
+                origin: "imported",
+            }),
+            Err(DbError::Conflict {
+                code: "bot_archived",
+                ..
+            })
+        ));
+        assert!(matches!(
+            db.unpin_bot_skill(&bot_id, "race-skill"),
+            Err(DbError::Conflict {
+                code: "bot_archived",
+                ..
+            })
+        ));
 
         let _ = fs::remove_dir_all(&root);
     }
