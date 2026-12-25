@@ -300,14 +300,14 @@ impl Desk {
         .await;
     }
 
-    async fn say_with_host_login(&self, sid: &str, text: &str, turns: usize) -> String {
+    async fn say_with_login(&self, login: &str, sid: &str, text: &str, turns: usize) -> String {
         self.ok(
             Method::POST,
             &format!("/api/sessions/{sid}/messages"),
             Some(json!({
                 "text": format!("NOW:{text}"),
                 "modelSelection": {
-                    "accountId": "host:claude",
+                    "accountId": login,
                     "provider": "claude",
                     "model": "claude-sonnet-4-6"
                 }
@@ -846,7 +846,21 @@ async fn account_change_is_not_reported_as_idle_compaction() {
     assert_eq!(warm["blockedReason"], "cache_alive", "{warm}");
     let resumed = desk.say(&kept, "tokens-20000 same-login", 4).await;
     assert!(resumed.contains("--resume"), "{resumed}");
-    let failed = desk.say_with_host_login(&switched, "fail-now", 2).await;
+    desk.ok(
+        Method::POST,
+        "/api/provider-accounts",
+        Some(json!({
+            "id": "acc-own",
+            "providerKind": "claude",
+            "label": "acc-own",
+            "authMode": "subscription_cli",
+            "profileIsolation": "isolated_dir"
+        })),
+    )
+    .await;
+    let failed = desk
+        .say_with_login("acc-own", &switched, "fail-now", 2)
+        .await;
     assert!(!failed.contains("--resume"), "{failed}");
     desk.age(&switched, 61 * MINUTE_MS);
     let switched_row = desk.reported_and_done(&switched, 3).await;
@@ -896,11 +910,13 @@ async fn host_login_choice_is_not_reported_as_an_account_change() {
         })),
     )
     .await;
-    desk.say_with_host_login(&sid, "tokens-120000 long", 1)
+    desk.say_with_login("host:claude", &sid, "tokens-120000 long", 1)
         .await;
     desk.age(&sid, 61 * MINUTE_MS);
     let reported = desk.compaction(&sid).await["idle"].clone();
-    let next = desk.say_with_host_login(&sid, "tokens-20000 next", 2).await;
+    let next = desk
+        .say_with_login("host:claude", &sid, "tokens-20000 next", 2)
+        .await;
     assert!(!next.contains("--resume"), "{next}");
     let done = desk.compaction(&sid).await["idle"]["idleCompactCount"].clone();
     assert_eq!(
