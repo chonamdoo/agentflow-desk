@@ -485,9 +485,9 @@ struct PrBackoffEntry {
 type PrLockMap = HashMap<(String, i64), Arc<tokio::sync::Mutex<()>>>;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct GlobalRateLimitState {
-    pub(crate) until_ms: i64,
-    pub(crate) backoff_ms: i64,
+struct GlobalRateLimitState {
+    until_ms: i64,
+    backoff_ms: i64,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -499,7 +499,7 @@ struct PersistedGithubRateLimit {
     backoff_ms: i64,
 }
 
-fn load_persisted_rate_limit(path: &Path) -> GlobalRateLimitState {
+fn load_persisted_rate_limit(path: &Path, now_ms: i64) -> GlobalRateLimitState {
     let Ok(meta) = std::fs::symlink_metadata(path) else {
         return GlobalRateLimitState::default();
     };
@@ -519,7 +519,8 @@ fn load_persisted_rate_limit(path: &Path) -> GlobalRateLimitState {
         && parsed.recorded_at_ms >= 0
         && (1_000..=MAX_BACKOFF_MS).contains(&parsed.backoff_ms)
         && parsed.until_ms > parsed.recorded_at_ms
-        && parsed.until_ms.saturating_sub(parsed.recorded_at_ms) <= MAX_BACKOFF_MS;
+        && parsed.until_ms.saturating_sub(parsed.recorded_at_ms) <= MAX_BACKOFF_MS
+        && parsed.until_ms.saturating_sub(now_ms) <= MAX_BACKOFF_MS;
     if !valid {
         return GlobalRateLimitState::default();
     }
@@ -529,13 +530,22 @@ fn load_persisted_rate_limit(path: &Path) -> GlobalRateLimitState {
     }
 }
 
+#[derive(Debug)]
+struct SharedRateLimitRef {
+    state: Arc<Mutex<PrFeedbackPollerState>>,
+    data_dir: PathBuf,
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct PrFeedbackPollerState {
     backoff: HashMap<(String, i64), PrBackoffEntry>,
     project_last_reconcile_ms: HashMap<String, i64>,
     rate_limited_until_ms: i64,
     rate_limit_backoff_ms: i64,
+    rate_limit_generation: u64,
     rate_limit_state_path: Option<PathBuf>,
+    rate_limit_state_loaded: bool,
+    shared_rate_limit: Option<SharedRateLimitRef>,
     pr_locks: Mutex<PrLockMap>,
 }
 
@@ -547,25 +557,110 @@ pub(crate) fn global_pr_feedback_poller_state() -> &'static Arc<Mutex<PrFeedback
 
 impl PrFeedbackPollerState {
     pub(crate) fn with_data_dir(data_dir: &Path) -> Self {
-        let path = data_dir.join(GITHUB_RATE_LIMIT_STATE_FILE);
-        let persisted = load_persisted_rate_limit(&path);
         Self {
-            rate_limited_until_ms: persisted.until_ms,
-            rate_limit_backoff_ms: persisted.backoff_ms,
-            rate_limit_state_path: Some(path),
+            rate_limit_state_path: Some(data_dir.join(GITHUB_RATE_LIMIT_STATE_FILE)),
             ..Self::default()
         }
     }
 
-    pub(crate) fn attach_data_dir_if_unset(&mut self, data_dir: &Path) -> bool {
+    pub(crate) fn with_shared_rate_limit(
+        shared: Arc<Mutex<PrFeedbackPollerState>>,
+        data_dir: PathBuf,
+    ) -> Self {
+        Self {
+            shared_rate_limit: Some(SharedRateLimitRef {
+                state: shared,
+                data_dir,
+            }),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn use_shared_rate_limit(
+        &mut self,
+        shared: Arc<Mutex<PrFeedbackPollerState>>,
+        data_dir: PathBuf,
+    ) {
+        self.rate_limited_until_ms = 0;
+        self.rate_limit_backoff_ms = 0;
+        self.rate_limit_generation = 0;
+        self.rate_limit_state_path = None;
+        self.rate_limit_state_loaded = false;
+        self.shared_rate_limit = Some(SharedRateLimitRef {
+            state: shared,
+            data_dir,
+        });
+    }
+
+    pub(crate) fn attach_data_dir_if_unset(&mut self, data_dir: &Path, now_ms: i64) -> bool {
         let path = data_dir.join(GITHUB_RATE_LIMIT_STATE_FILE);
         if let Some(existing) = self.rate_limit_state_path.as_deref() {
-            return existing == path.as_path();
+            if existing != path.as_path() {
+                return false;
+            }
+            self.ensure_persisted_loaded(now_ms);
+            self.discard_far_future_rate_limit(now_ms);
+            return true;
         }
-        let persisted = load_persisted_rate_limit(&path);
-        self.merge_global_rate_limit_state(persisted);
         self.rate_limit_state_path = Some(path);
+        self.rate_limit_state_loaded = false;
+        self.ensure_persisted_loaded(now_ms);
+        self.discard_far_future_rate_limit(now_ms);
         true
+    }
+
+    fn ensure_persisted_loaded(&mut self, now_ms: i64) {
+        if self.rate_limit_state_loaded {
+            return;
+        }
+        self.rate_limit_state_loaded = true;
+        let Some(path) = self.rate_limit_state_path.as_deref() else {
+            return;
+        };
+        let persisted = load_persisted_rate_limit(path, now_ms);
+        self.discard_far_future_rate_limit(now_ms);
+        if persisted.until_ms > self.rate_limited_until_ms {
+            self.rate_limited_until_ms = persisted.until_ms;
+            self.rate_limit_backoff_ms = self.rate_limit_backoff_ms.max(persisted.backoff_ms);
+            self.rate_limit_generation = self.rate_limit_generation.wrapping_add(1);
+        } else if persisted.until_ms == self.rate_limited_until_ms
+            && persisted.backoff_ms > self.rate_limit_backoff_ms
+        {
+            self.rate_limit_backoff_ms = persisted.backoff_ms;
+            self.rate_limit_generation = self.rate_limit_generation.wrapping_add(1);
+        }
+    }
+
+    fn discard_far_future_rate_limit(&mut self, now_ms: i64) {
+        if self.rate_limited_until_ms > 0
+            && self.rate_limited_until_ms.saturating_sub(now_ms) > MAX_BACKOFF_MS
+        {
+            self.rate_limited_until_ms = 0;
+            self.rate_limit_backoff_ms = 0;
+        }
+    }
+
+    fn with_rate_limit_owner<R>(
+        &mut self,
+        now_ms: i64,
+        default_if_unattached: R,
+        op: impl FnOnce(&mut PrFeedbackPollerState) -> R,
+    ) -> R {
+        if let Some(shared_ref) = &self.shared_rate_limit {
+            let mut shared = shared_ref
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if shared.attach_data_dir_if_unset(&shared_ref.data_dir, now_ms) {
+                op(&mut shared)
+            } else {
+                default_if_unattached
+            }
+        } else {
+            self.ensure_persisted_loaded(now_ms);
+            self.discard_far_future_rate_limit(now_ms);
+            op(self)
+        }
     }
 
     fn pr_lock(&self, repo: &str, pr_number: i64) -> Arc<tokio::sync::Mutex<()>> {
@@ -581,79 +676,37 @@ impl PrFeedbackPollerState {
         )
     }
 
-    pub(crate) fn is_globally_rate_limited(&self, now_ms: i64) -> bool {
+    fn is_globally_rate_limited_local(&self, now_ms: i64) -> bool {
         now_ms < self.rate_limited_until_ms
             && self.rate_limited_until_ms.saturating_sub(now_ms) <= MAX_BACKOFF_MS
     }
 
-    pub(crate) fn global_rate_limited_until_ms_for(&self, now_ms: i64) -> i64 {
-        if self.rate_limited_until_ms > 0
-            && self.rate_limited_until_ms.saturating_sub(now_ms) <= MAX_BACKOFF_MS
-        {
-            self.rate_limited_until_ms
-        } else {
-            0
-        }
+    fn rate_limit_generation_local(&self) -> u64 {
+        self.rate_limit_generation
     }
 
-    pub(crate) fn global_rate_limit_state(&self) -> GlobalRateLimitState {
-        GlobalRateLimitState {
-            until_ms: self.rate_limited_until_ms,
-            backoff_ms: self.rate_limit_backoff_ms,
-        }
+    pub(crate) fn is_globally_rate_limited(&mut self, now_ms: i64) -> bool {
+        self.with_rate_limit_owner(now_ms, false, |owner| {
+            owner.is_globally_rate_limited_local(now_ms)
+        })
     }
 
-    pub(crate) fn merge_global_rate_limit_state(&mut self, other: GlobalRateLimitState) {
-        if other.until_ms >= self.rate_limited_until_ms {
-            self.rate_limited_until_ms = other.until_ms;
-            self.rate_limit_backoff_ms = self.rate_limit_backoff_ms.max(other.backoff_ms);
-        }
+    pub(crate) fn global_rate_limited_until_ms_for(&mut self, now_ms: i64) -> i64 {
+        self.with_rate_limit_owner(now_ms, 0, |owner| {
+            if owner.rate_limited_until_ms > 0
+                && owner.rate_limited_until_ms.saturating_sub(now_ms) <= MAX_BACKOFF_MS
+            {
+                owner.rate_limited_until_ms
+            } else {
+                0
+            }
+        })
     }
 
-    pub(crate) fn replace_global_rate_limit_state(&mut self, other: GlobalRateLimitState) {
-        self.rate_limited_until_ms = other.until_ms;
-        self.rate_limit_backoff_ms = other.backoff_ms;
-    }
-
-    pub(crate) fn clear_expired_global_rate_limit(&mut self, now_ms: i64) {
-        if !self.is_globally_rate_limited(now_ms) {
-            self.rate_limited_until_ms = 0;
-            self.rate_limit_backoff_ms = 0;
-        }
-    }
-
-    pub(crate) fn pull_shared_rate_limit(&mut self, data_dir: &Path) -> GlobalRateLimitState {
-        let mut shared = global_pr_feedback_poller_state()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if shared.attach_data_dir_if_unset(data_dir) {
-            self.replace_global_rate_limit_state(shared.global_rate_limit_state());
-        }
-        self.global_rate_limit_state()
-    }
-
-    pub(crate) fn push_shared_rate_limit(
-        &mut self,
-        data_dir: &Path,
-        before: GlobalRateLimitState,
-        now_ms: i64,
-    ) {
-        let after = self.global_rate_limit_state();
-        let mut shared = global_pr_feedback_poller_state()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !shared.attach_data_dir_if_unset(data_dir) {
-            return;
-        }
-        if after.until_ms > before.until_ms || after.backoff_ms > before.backoff_ms {
-            shared.merge_global_rate_limit_state(after);
-        } else if after == GlobalRateLimitState::default()
-            && before != GlobalRateLimitState::default()
-        {
-            shared.clear_expired_global_rate_limit(now_ms);
-        } else {
-            self.replace_global_rate_limit_state(shared.global_rate_limit_state());
-        }
+    pub(crate) fn rate_limit_generation_if_allowed(&mut self, now_ms: i64) -> Option<u64> {
+        self.with_rate_limit_owner(now_ms, Some(0), |owner| {
+            (!owner.is_globally_rate_limited_local(now_ms)).then_some(owner.rate_limit_generation)
+        })
     }
 
     fn persist_rate_limit(&self, recorded_at_ms: i64) {
@@ -695,7 +748,7 @@ impl PrFeedbackPollerState {
         true
     }
 
-    pub(crate) fn is_due(&self, repo: &str, pr_number: i64, now_ms: i64) -> bool {
+    pub(crate) fn is_due(&mut self, repo: &str, pr_number: i64, now_ms: i64) -> bool {
         if self.is_globally_rate_limited(now_ms) {
             return false;
         }
@@ -704,13 +757,50 @@ impl PrFeedbackPollerState {
             .is_none_or(|e| now_ms >= e.next_allowed_ms)
     }
 
-    pub(crate) fn record_success(&mut self, repo: &str, pr_number: i64) {
+    pub(crate) fn record_success_since(
+        &mut self,
+        repo: &str,
+        pr_number: i64,
+        observed_generation: u64,
+        now_ms: i64,
+    ) {
         self.backoff.remove(&(repo.to_ascii_lowercase(), pr_number));
-        if self.rate_limited_until_ms != 0 || self.rate_limit_backoff_ms != 0 {
-            self.rate_limited_until_ms = 0;
-            self.rate_limit_backoff_ms = 0;
-            self.clear_persisted_rate_limit();
-        }
+        self.with_rate_limit_owner(now_ms, (), |owner| {
+            if owner.rate_limit_generation == observed_generation
+                && !owner.is_globally_rate_limited_local(now_ms)
+                && (owner.rate_limited_until_ms != 0 || owner.rate_limit_backoff_ms != 0)
+            {
+                owner.rate_limited_until_ms = 0;
+                owner.rate_limit_backoff_ms = 0;
+                owner.clear_persisted_rate_limit();
+            }
+        });
+    }
+
+    fn record_global_rate_limit_local(&mut self, retry_after_secs: u64, now_ms: i64) -> i64 {
+        let hint_ms = i64::try_from(retry_after_secs.saturating_mul(1_000))
+            .unwrap_or(i64::MAX)
+            .clamp(1_000, MAX_BACKOFF_MS);
+        self.discard_far_future_rate_limit(now_ms);
+        let prev_until_ms = self.rate_limited_until_ms;
+        let prev_backoff_ms = self.rate_limit_backoff_ms.clamp(0, MAX_BACKOFF_MS);
+        let already_active = self.is_globally_rate_limited_local(now_ms);
+        let wait_ms = if already_active {
+            prev_backoff_ms.max(hint_ms)
+        } else {
+            prev_backoff_ms
+                .saturating_mul(2)
+                .max(hint_ms)
+                .min(MAX_BACKOFF_MS)
+        };
+        let candidate_until_ms =
+            now_ms.saturating_add(if already_active { hint_ms } else { wait_ms });
+        let until_ms = prev_until_ms.max(candidate_until_ms);
+        self.rate_limited_until_ms = until_ms;
+        self.rate_limit_backoff_ms = wait_ms;
+        self.rate_limit_generation = self.rate_limit_generation.wrapping_add(1);
+        self.persist_rate_limit(now_ms);
+        until_ms
     }
 
     pub(crate) fn record_rate_limit(
@@ -721,29 +811,16 @@ impl PrFeedbackPollerState {
         now_ms: i64,
     ) {
         let key = (repo.to_ascii_lowercase(), pr_number);
-        let entry = self.backoff.entry(key).or_default();
-        entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
         let hint_ms = i64::try_from(retry_after_secs.saturating_mul(1_000))
             .unwrap_or(i64::MAX)
             .clamp(1_000, MAX_BACKOFF_MS);
-        let max_until_ms = now_ms.saturating_add(MAX_BACKOFF_MS);
-        let (prev_valid_until_ms, prev_backoff_ms) = if self.rate_limited_until_ms <= max_until_ms {
-            (
-                self.rate_limited_until_ms,
-                self.rate_limit_backoff_ms.clamp(0, MAX_BACKOFF_MS),
-            )
-        } else {
-            (0, 0)
-        };
-        let wait_ms = prev_backoff_ms
-            .saturating_mul(2)
-            .max(hint_ms)
-            .min(MAX_BACKOFF_MS);
-        let until_ms = prev_valid_until_ms.max(now_ms.saturating_add(wait_ms));
-        entry.next_allowed_ms = until_ms;
-        self.rate_limited_until_ms = until_ms;
-        self.rate_limit_backoff_ms = wait_ms;
-        self.persist_rate_limit(now_ms);
+        let fallback_until_ms = now_ms.saturating_add(hint_ms);
+        let until_ms = self.with_rate_limit_owner(now_ms, fallback_until_ms, |owner| {
+            owner.record_global_rate_limit_local(retry_after_secs, now_ms)
+        });
+        let entry = self.backoff.entry(key).or_default();
+        entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
+        entry.next_allowed_ms = entry.next_allowed_ms.max(until_ms);
     }
 
     pub(crate) fn record_transient_failure(&mut self, repo: &str, pr_number: i64, now_ms: i64) {
@@ -1352,15 +1429,19 @@ pub(crate) fn spawn_post_turn_pr_ownership_reconcile(
             return;
         };
         let now_ms = af_desk_db::write::now_millis();
-        {
+        let rate_limit_gen = {
             let mut poller_state = global_pr_feedback_poller_state()
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            poller_state.attach_data_dir_if_unset(&data_dir);
-            if !poller_state.try_begin_project_reconcile(&expected_slug, now_ms) {
-                return;
+            if poller_state.attach_data_dir_if_unset(&data_dir, now_ms) {
+                if !poller_state.try_begin_project_reconcile(&expected_slug, now_ms) {
+                    return;
+                }
+                Some(poller_state.rate_limit_generation_local())
+            } else {
+                None
             }
-        }
+        };
         let gh = GhCli::new();
         let mut prs = match tokio::time::timeout(
             Duration::from_secs(POST_TURN_RECONCILE_TIMEOUT_SECS),
@@ -1369,13 +1450,19 @@ pub(crate) fn spawn_post_turn_pr_ownership_reconcile(
         .await
         {
             Ok(Ok(prs)) => {
-                let mut poller_state = global_pr_feedback_poller_state()
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if poller_state.attach_data_dir_if_unset(&data_dir)
-                    && !poller_state.is_globally_rate_limited(af_desk_db::write::now_millis())
-                {
-                    poller_state.record_success(&expected_slug, 0);
+                if let Some(observed_gen) = rate_limit_gen {
+                    let mut poller_state = global_pr_feedback_poller_state()
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let finish_ms = af_desk_db::write::now_millis();
+                    if poller_state.attach_data_dir_if_unset(&data_dir, finish_ms) {
+                        poller_state.record_success_since(
+                            &expected_slug,
+                            0,
+                            observed_gen,
+                            finish_ms,
+                        );
+                    }
                 }
                 prs
             }
@@ -1387,13 +1474,15 @@ pub(crate) fn spawn_post_turn_pr_ownership_reconcile(
                     let mut poller_state = global_pr_feedback_poller_state()
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    poller_state.attach_data_dir_if_unset(&data_dir);
-                    poller_state.record_rate_limit(
-                        &expected_slug,
-                        0,
-                        retry_after_secs,
-                        af_desk_db::write::now_millis(),
-                    );
+                    let finish_ms = af_desk_db::write::now_millis();
+                    if poller_state.attach_data_dir_if_unset(&data_dir, finish_ms) {
+                        poller_state.record_rate_limit(
+                            &expected_slug,
+                            0,
+                            retry_after_secs,
+                            finish_ms,
+                        );
+                    }
                 }
                 return;
             }
@@ -2004,10 +2093,14 @@ pub(crate) async fn poll_session_pr_feedback_once_with_executor(
             continue;
         }
 
+        let Some(rate_limit_gen) = poller_state.rate_limit_generation_if_allowed(now_ms) else {
+            report.skipped_backoff += 1;
+            break;
+        };
         report.fetched_prs += 1;
         let mut snapshot = match source.fetch_pr_feedback(&repo_ref, pr_u64).await {
             Ok(snap) => {
-                poller_state.record_success(&repo_slug, pr_number);
+                poller_state.record_success_since(&repo_slug, pr_number, rate_limit_gen, now_ms);
                 snap
             }
             Err(PrFeedbackFetchError::RateLimited {
@@ -2223,7 +2316,10 @@ pub(crate) fn spawn_session_pr_feedback_poller(
     };
     let source = GhPrFeedbackSource::new(GhCli::new());
     tokio::spawn(async move {
-        let mut poller_state = PrFeedbackPollerState::with_data_dir(&runtime.data_dir);
+        let mut poller_state = PrFeedbackPollerState::with_shared_rate_limit(
+            Arc::clone(global_pr_feedback_poller_state()),
+            runtime.data_dir.clone(),
+        );
         let mut ticker = tokio::time::interval(pr_feedback_poll_interval(
             std::env::var(AFDESK_TEST_PR_FEEDBACK_POLL_SECS_ENV)
                 .ok()
@@ -2237,7 +2333,6 @@ pub(crate) fn spawn_session_pr_feedback_poller(
                     if *shutdown_rx.borrow() {
                         break;
                     }
-                    let before_limit = poller_state.pull_shared_rate_limit(&runtime.data_dir);
                     let _ = poll_session_pr_feedback_once(
                         &runtime,
                         &source,
@@ -2245,11 +2340,6 @@ pub(crate) fn spawn_session_pr_feedback_poller(
                         af_desk_db::write::now_millis(),
                     )
                     .await;
-                    poller_state.push_shared_rate_limit(
-                        &runtime.data_dir,
-                        before_limit,
-                        af_desk_db::write::now_millis(),
-                    );
                 }
                 changed = shutdown_rx.changed() => {
                     if changed.is_err() || *shutdown_rx.borrow() {
@@ -4428,5 +4518,174 @@ mod tests {
         assert!(!state.is_due("acme/other", 5, 110_000));
         assert!(!state.try_begin_project_reconcile("acme/third", 110_000));
         assert!(state.try_begin_project_reconcile("acme/third", 220_001));
+    }
+
+    #[test]
+    fn shared_rate_limit_preserves_newer_and_longer_waits_and_resets_after_success() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "af-pr-fb-shared-wait-{}-{nanos}",
+            std::process::id()
+        ));
+        let data_dir = root.join("data");
+        fs::create_dir_all(&data_dir).expect("mkdir data_dir");
+        let state_file = data_dir.join(GITHUB_RATE_LIMIT_STATE_FILE);
+
+        let shared = Arc::new(Mutex::new(PrFeedbackPollerState::default()));
+        let mut observer =
+            PrFeedbackPollerState::with_shared_rate_limit(Arc::clone(&shared), data_dir.clone());
+        let mut poller =
+            PrFeedbackPollerState::with_shared_rate_limit(Arc::clone(&shared), data_dir.clone());
+
+        observer.record_rate_limit("acme/demo", 1, 600, 0);
+        assert_eq!(
+            load_persisted_rate_limit(&state_file, 10_000),
+            GlobalRateLimitState {
+                until_ms: 600_000,
+                backoff_ms: 600_000,
+            }
+        );
+
+        let observed_gen = observer
+            .rate_limit_generation_if_allowed(605_000)
+            .expect("allowed after expiry");
+        poller.record_rate_limit("acme/demo", 2, 600, 605_100);
+        observer.record_success_since("acme/demo", 1, observed_gen, 605_200);
+
+        assert!(observer.is_globally_rate_limited(605_200));
+        assert_eq!(
+            observer.global_rate_limited_until_ms_for(605_200),
+            1_805_100
+        );
+        assert!(state_file.is_file());
+        assert_eq!(
+            load_persisted_rate_limit(&state_file, 605_200),
+            GlobalRateLimitState {
+                until_ms: 1_805_100,
+                backoff_ms: 1_200_000,
+            }
+        );
+
+        observer.record_rate_limit("acme/demo", 3, 600, 605_300);
+        assert_eq!(poller.global_rate_limited_until_ms_for(605_300), 1_805_100);
+        assert_eq!(
+            load_persisted_rate_limit(&state_file, 605_300),
+            GlobalRateLimitState {
+                until_ms: 1_805_100,
+                backoff_ms: 1_200_000,
+            }
+        );
+
+        poller.record_rate_limit("acme/demo", 4, 1_800, 605_400);
+        assert_eq!(
+            observer.global_rate_limited_until_ms_for(605_400),
+            2_405_400
+        );
+        assert_eq!(
+            load_persisted_rate_limit(&state_file, 605_400),
+            GlobalRateLimitState {
+                until_ms: 2_405_400,
+                backoff_ms: 1_800_000,
+            }
+        );
+
+        let recover_gen = observer
+            .rate_limit_generation_if_allowed(2_410_000)
+            .expect("allowed after 2_405_400");
+        observer.record_success_since("acme/demo", 1, recover_gen, 2_410_000);
+        assert!(!poller.is_globally_rate_limited(2_410_000));
+        assert!(!state_file.exists());
+
+        observer.record_rate_limit("acme/demo", 2, 600, 2_410_100);
+        assert_eq!(
+            poller.global_rate_limited_until_ms_for(2_410_100),
+            3_010_100
+        );
+        assert_eq!(
+            load_persisted_rate_limit(&state_file, 2_410_100),
+            GlobalRateLimitState {
+                until_ms: 3_010_100,
+                backoff_ms: 600_000,
+            }
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn shared_rate_limit_discards_far_future_state_and_isolates_other_data_dir() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "af-pr-fb-far-future-{}-{nanos}",
+            std::process::id()
+        ));
+        let data_dir_a = root.join("data-a");
+        let data_dir_b = root.join("data-b");
+        fs::create_dir_all(&data_dir_a).expect("mkdir data_dir_a");
+        fs::create_dir_all(&data_dir_b).expect("mkdir data_dir_b");
+        let state_file_a = data_dir_a.join(GITHUB_RATE_LIMIT_STATE_FILE);
+        fs::write(
+            &state_file_a,
+            r#"{"version":1,"recordedAtMs":9000000000000,"untilMs":9000000600000,"backoffMs":600000}"#,
+        )
+        .expect("write far-future state");
+
+        let shared = Arc::new(Mutex::new(PrFeedbackPollerState::default()));
+        let mut observer =
+            PrFeedbackPollerState::with_shared_rate_limit(Arc::clone(&shared), data_dir_a.clone());
+        let mut poller =
+            PrFeedbackPollerState::with_shared_rate_limit(Arc::clone(&shared), data_dir_a.clone());
+
+        assert!(!observer.is_globally_rate_limited(20_000));
+        assert_eq!(observer.global_rate_limited_until_ms_for(20_000), 0);
+
+        observer.record_rate_limit("acme/demo", 1, 600, 20_000);
+        assert!(poller.is_globally_rate_limited(100_000));
+        assert_eq!(poller.global_rate_limited_until_ms_for(100_000), 620_000);
+        assert_eq!(
+            load_persisted_rate_limit(&state_file_a, 100_000),
+            GlobalRateLimitState {
+                until_ms: 620_000,
+                backoff_ms: 600_000,
+            }
+        );
+
+        observer.record_rate_limit("acme/demo", 1, 600, 10_000_000);
+        assert!(poller.is_globally_rate_limited(10_100_000));
+        assert!(!poller.is_globally_rate_limited(1_000_000));
+        poller.record_rate_limit("acme/demo", 2, 600, 1_000_000);
+        assert!(observer.is_globally_rate_limited(1_100_000));
+        assert_eq!(
+            observer.global_rate_limited_until_ms_for(1_100_000),
+            1_600_000
+        );
+
+        let mut other =
+            PrFeedbackPollerState::with_shared_rate_limit(Arc::clone(&shared), data_dir_b.clone());
+        {
+            let mut guard = shared.lock().expect("lock shared");
+            assert!(!guard.attach_data_dir_if_unset(&data_dir_b, 1_100_000));
+        }
+        other.record_rate_limit("acme/other", 9, 1_800, 1_100_000);
+        assert_eq!(
+            observer.global_rate_limited_until_ms_for(1_100_000),
+            1_600_000
+        );
+        assert_eq!(
+            load_persisted_rate_limit(&state_file_a, 1_100_000),
+            GlobalRateLimitState {
+                until_ms: 1_600_000,
+                backoff_ms: 600_000,
+            }
+        );
+        assert!(!data_dir_b.join(GITHUB_RATE_LIMIT_STATE_FILE).exists());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

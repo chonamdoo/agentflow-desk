@@ -20,7 +20,9 @@ use crate::features::af_cli::cli::{
 use crate::features::af_cli::projector::AfProjector;
 use crate::publish_credential::PublishCredentialHandle;
 use crate::routes_wave0::HostModeHandle;
-use crate::session_pr_feedback::{PrFeedbackFetchError, PrFeedbackPollerState, map_gh_error};
+use crate::session_pr_feedback::{
+    PrFeedbackFetchError, PrFeedbackPollerState, global_pr_feedback_poller_state, map_gh_error,
+};
 
 /// Condition under which this module is removed.
 pub const UNSHIP_TRIGGER: &str = "Remove pr_observer.rs, its line in af_cli/mod.rs, its spawn in server.rs and pr_notices in server.rs and attach_inbox.rs when the af core records pull requests merged elsewhere without being called.";
@@ -164,12 +166,12 @@ impl PrObserver {
             .partition(|(run, _)| self.last_read.as_ref().is_none_or(|last| *run > last));
         for (run, pr) in next.into_iter().chain(wrapped) {
             let now_ms = clock.now_ms();
-            if report.read.len() == MAX_READS_PER_ROUND
-                || *stop.borrow()
-                || self.waits.is_globally_rate_limited(now_ms)
-            {
+            if report.read.len() == MAX_READS_PER_ROUND || *stop.borrow() {
                 break;
             }
+            let Some(rate_limit_gen) = self.waits.rate_limit_generation_if_allowed(now_ms) else {
+                break;
+            };
             let repo = pr.repo.slug();
             let number = i64::try_from(pr.number).unwrap_or(i64::MAX);
             if !self.waits.is_due(&repo, number, now_ms) {
@@ -181,7 +183,8 @@ impl PrObserver {
             let now_ms = clock.now_ms();
             let reason = match outcome {
                 Ok(recorded) => {
-                    self.waits.record_success(&repo, number);
+                    self.waits
+                        .record_success_since(&repo, number, rate_limit_gen, now_ms);
                     self.unread.remove(run);
                     self.mismatched.remove(run);
                     if recorded {
@@ -337,6 +340,10 @@ pub fn spawn_pr_observer(
     ) else {
         return;
     };
+    observer.waits.use_shared_rate_limit(
+        Arc::clone(global_pr_feedback_poller_state()),
+        observer.home_dir.clone(),
+    );
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(period);
         ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -354,11 +361,7 @@ pub fn spawn_pr_observer(
             if host_mode.current_mode() != HostMode::Normal {
                 continue;
             }
-            let before_limit = observer.waits.pull_shared_rate_limit(&observer.home_dir);
             let report = observer.run_round(now_millis(), &shutdown_rx).await;
-            observer
-                .waits
-                .push_shared_rate_limit(&observer.home_dir, before_limit, now_millis());
             for (run, reason) in &report.held {
                 eprintln!("af pr observer: run {run} stays PR_OPEN: {reason}");
             }
