@@ -913,6 +913,11 @@ pub enum BackendMsg {
         png_bytes: Option<Vec<u8>>,
     },
     BotBrowserWall(BotBrowserWallEvent),
+    BotBrowserWallAnswered {
+        bot_id: String,
+        run_id: Option<String>,
+        result: Result<(), BrowserWallRefusal>,
+    },
     BotsBusy(bool),
     BotsError(Option<String>),
     BotsActionResult(Result<(), String>),
@@ -1288,6 +1293,7 @@ impl BackendMsg {
                 | Self::BotModelPreferencesLoaded { .. }
                 | Self::BotInstructionsSnapshotsLoaded { .. }
                 | Self::BotBrowserCapabilities { .. }
+                | Self::BotBrowserWallAnswered { .. }
                 | Self::McpPreviewLoaded { .. }
                 | Self::BotApprovalCardsLoaded(_)
                 | Self::BotsActionResult(_)
@@ -8168,26 +8174,39 @@ impl BackendController {
     pub fn resolve_bot_browser_wall(&self, bot_id: String, action: String, run_id: Option<String>) {
         let (client, tx) = self.scoped_client();
         let Some(client) = client else {
-            let _ = tx.try_send(BackendMsg::BotsActionResult(Err(
-                "Not connected to Desk server".to_string(),
-            )));
+            let _ = tx.try_send(BackendMsg::BotBrowserWallAnswered {
+                bot_id,
+                run_id,
+                result: Err(BrowserWallRefusal::retryable(WALL_DISCONNECTED_KO)),
+            });
             return;
         };
         let active_bot_slot = self.active_bot_slot.clone();
         let active_bot_conversations = self.active_bot_conversations.clone();
         self.runtime.spawn(async move {
             let _ = tx.send(BackendMsg::BotsBusy(true)).await;
-            let result = match client
+            let result = client
                 .resolve_bot_browser_wall(&bot_id, &action, run_id.as_deref())
                 .await
-            {
-                Ok(_) => {
+                .map(|_| ())
+                .map_err(|err| browser_wall_refusal(&err));
+            let answered = result.is_ok();
+            let _ = tx
+                .send(BackendMsg::BotBrowserWallAnswered {
+                    bot_id,
+                    run_id,
+                    result,
+                })
+                .await;
+            let settled = if answered {
+                BackendMsg::BotsActionResult(
                     fetch_and_emit_bots(&client, &active_bot_slot, &active_bot_conversations, &tx)
-                        .await
-                }
-                Err(err) => Err(err.to_string()),
+                        .await,
+                )
+            } else {
+                BackendMsg::BotsBusy(false)
             };
-            let _ = tx.send(BackendMsg::BotsActionResult(result)).await;
+            let _ = tx.send(settled).await;
         });
     }
 
@@ -11978,6 +11997,48 @@ fn format_archive_session_error(err: &DeskError) -> String {
         }
         _ => "대화를 삭제하지 못했습니다.".to_string(),
     }
+}
+
+const WALL_DISCONNECTED_KO: &str = "서버와 연결이 끊겼어요. 다시 연결한 뒤 눌러 주세요.";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrowserWallRefusal {
+    pub reason: String,
+    pub run_over: bool,
+}
+
+impl BrowserWallRefusal {
+    pub fn retryable(reason: &str) -> Self {
+        Self {
+            reason: reason.to_string(),
+            run_over: false,
+        }
+    }
+
+    pub fn run_over(reason: &str) -> Self {
+        Self {
+            reason: reason.to_string(),
+            run_over: true,
+        }
+    }
+}
+
+fn browser_wall_refusal(err: &DeskError) -> BrowserWallRefusal {
+    match err.api_error_code().as_deref() {
+        Some("run_state_not_waiting_human_wall") => {
+            return BrowserWallRefusal::run_over("이미 끝났거나 취소한 일이에요.");
+        }
+        Some("bot_run_not_found") => {
+            return BrowserWallRefusal::run_over("서버에 이 일이 남아 있지 않아요.");
+        }
+        _ => {}
+    }
+    BrowserWallRefusal::retryable(match err {
+        DeskError::Transport(_) | DeskError::SessionRevoked => WALL_DISCONNECTED_KO,
+        _ if err.is_read_only_device() => "이 연결은 보기만 할 수 있어서 서버가 거절했어요.",
+        _ if err.is_forbidden() => "이 연결에는 이 일을 바꿀 권한이 없어서 서버가 거절했어요.",
+        _ => "서버가 요청을 처리하지 못했어요. 잠시 뒤 다시 눌러 주세요.",
+    })
 }
 
 /// Maps automation/schedule API errors (including `invalid_datetime`) to plain Korean validation copy.

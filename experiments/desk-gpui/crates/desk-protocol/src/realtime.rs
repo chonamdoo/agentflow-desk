@@ -1296,6 +1296,16 @@ fn classify_bot_envelope_notices(raw: &RawEventEnvelope) -> Vec<RealtimeNotice> 
                 });
             }
         }
+        _ if ty.starts_with("bot.browser.") || ty == "bot.genui_block" => {
+            let event = serde_json::json!({ "type": ty, "payload": payload });
+            let block = crate::genui::parse_bot_genui_ws_event(&event).map(|block| {
+                RealtimeNotice::BotGenUiBlock {
+                    bot_id: block.bot_id,
+                    block_id: block.block_id,
+                }
+            });
+            notices.extend(block.or_else(|| parse_bot_browser_ws_event(&event)));
+        }
         _ => {}
     }
 
@@ -1770,6 +1780,48 @@ mod tests {
             parse_bot_browser_ws_event(&wall_ev),
             Some(RealtimeNotice::BotBrowserWall(w)) if w.wall_kind == "captcha"
         ));
+    }
+
+    #[test]
+    fn browser_events_reach_the_bot_from_the_frame_the_server_sends() {
+        for (event_type, fields) in [
+            (
+                "bot.browser.step",
+                serde_json::json!({"stepId": "step-1", "kind": "close", "status": "succeeded"}),
+            ),
+            (
+                "bot.browser.screenshot",
+                serde_json::json!({"artifactId": "shot-1", "width": 1280, "height": 720}),
+            ),
+            (
+                "bot.browser.wall",
+                serde_json::json!({"wallKind": "sign_in", "siteEtld1": "example.com"}),
+            ),
+            ("bot.genui_block", serde_json::json!({"blockId": "block-1"})),
+        ] {
+            let mut payload = fields;
+            payload["botId"] = "bot-1".into();
+            payload["at"] = "2026-12-23T00:00:00Z".into();
+            let frame = serde_json::json!({
+                "type": "events",
+                "events": [{
+                    "seq": 7, "sessionId": null, "type": event_type,
+                    "payload": payload, "ts": "2026-12-23T00:00:00Z"
+                }]
+            });
+            let Ok(WsServerMessage::Events { events }) = serde_json::from_value(frame) else {
+                panic!("{event_type} frame");
+            };
+            let notices = classify_realtime_event_notices(&events[0]);
+            let received = match notices.as_slice() {
+                [RealtimeNotice::BotBrowserStep(event)] => event.bot_id == "bot-1",
+                [RealtimeNotice::BotBrowserScreenshot(event)] => event.artifact_id == "shot-1",
+                [RealtimeNotice::BotBrowserWall(event)] => event.wall_kind == "sign_in",
+                [RealtimeNotice::BotGenUiBlock { block_id, .. }] => block_id == "block-1",
+                _ => false,
+            };
+            assert!(received, "{event_type}: {notices:?}");
+        }
     }
 
     #[test]
