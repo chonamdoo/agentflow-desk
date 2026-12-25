@@ -75,6 +75,80 @@ fn cli_self_test_subcommand_exits_zero() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn cli_run_executes_every_class_a_self_test_and_fails_closed() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let p = ensure_paths();
+    let dir = std::env::temp_dir().join(format!("af-run-self-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let journeys = dir.join("journeys");
+    std::fs::create_dir_all(&journeys).expect("mkdir");
+
+    let run_with = |name: &str, broken_label: Option<&str>| {
+        let log = dir.join(format!("{name}.log"));
+        let wrapper = dir.join(name);
+        let broken = broken_label.map_or_else(String::new, |label| {
+            format!("case \"$*\" in *af-j-l1-{label}-*) exit 1 ;; esac\n")
+        });
+        let script = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n{broken}exec '{}' \"$@\"\n",
+            log.display(),
+            p.server_bin.display()
+        );
+        std::fs::write(&wrapper, script).expect("write wrapper");
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod wrapper");
+        let out = Command::new(&p.runner_bin)
+            .args(["run", "--tier", "fake", "--dir"])
+            .arg(&journeys)
+            .arg("--server-bin")
+            .arg(&wrapper)
+            .arg("--migrations-dir")
+            .arg(&p.migrations_dir)
+            .output()
+            .expect("spawn runner");
+        (out, std::fs::read_to_string(&log).unwrap_or_default())
+    };
+
+    let labels = [
+        "unstubbed-claude",
+        "unstubbed-codex",
+        "unstubbed-agy",
+        "fail",
+        "env-sanitized",
+        "loopback",
+    ];
+    let (out, started) = run_with("all-pass", None);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "stderr={stderr}");
+    assert!(stderr.contains("no matching journeys"), "stderr={stderr}");
+    for label in labels {
+        let marker = format!("af-j-l1-{label}-");
+        assert!(
+            started.contains(&marker),
+            "{label} never started: {started}"
+        );
+    }
+    assert_eq!(started.lines().count(), labels.len(), "{started}");
+
+    for label in ["fail", "env-sanitized", "loopback"] {
+        let (out, _) = run_with(label, Some(label));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{label}: stderr={stderr}");
+        assert!(
+            stderr.contains("server start failed"),
+            "{label}: stderr={stderr}"
+        );
+        assert!(
+            !stderr.contains("no matching journeys"),
+            "{label}: stderr={stderr}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[tokio::test]
 async fn same_build_rejects_crossed_sandbox_observations() {
     async fn start() -> OutOfProcessSandbox {

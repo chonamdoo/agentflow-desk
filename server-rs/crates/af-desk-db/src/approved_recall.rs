@@ -1533,6 +1533,20 @@ mod tests {
     }
 
     #[test]
+    fn exclude_ids_parse_rejects_non_arrays_and_non_strings() {
+        assert!(parse_exclude_memory_ids(None).expect("none").is_empty());
+        assert_eq!(
+            parse_exclude_memory_ids(Some(&json!(["b", "a", "a"]))).expect("ids"),
+            vec!["a".to_string(), "b".to_string()]
+        );
+        assert!(parse_exclude_memory_ids(Some(&json!("a"))).is_err());
+        assert!(parse_exclude_memory_ids(Some(&json!([1]))).is_err());
+        assert!(
+            parse_exclude_memory_ids(Some(&json!(vec!["x"; MAX_EXCLUDE_MEMORY_IDS + 1]))).is_err()
+        );
+    }
+
+    #[test]
     fn r1_first_delivery_consumes_injection_so_retry_gets_nothing() {
         let db = open_db();
         let pid = seed_project(&db, "r1-consume");

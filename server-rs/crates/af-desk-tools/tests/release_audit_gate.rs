@@ -287,6 +287,128 @@ fn one_behavior_run_yields_the_same_verdicts_as_separate_pre_and_release_runs() 
 }
 
 #[test]
+fn disable_to_fail_removed_capability_gate_and_ungated_g1_fail_audit() {
+    let dir = TempDir::new("g5-cap-gate");
+    setup_minimal_audit_repo(&dir.path, "", "assert_eq!(1, 1);", true);
+    let ok = check_repo(&dir.path, None, true);
+    assert!(
+        ok.ok,
+        "clean 0-pending repo must pass release: {:?}",
+        ok.errors
+    );
+    assert_eq!(ok.total_ungated_non_works, 0);
+
+    write_file(
+        &dir.path,
+        "server-rs/crates/af-desk-server/src/capability/sessions.rs",
+        "pub const DISABLED_NO_GATE: &str = \"Capability::SessionsSideChat\";\n",
+    );
+    let broken_cap = check_repo(&dir.path, None, true);
+    assert!(!broken_cap.ok);
+    assert!(
+        broken_cap
+            .errors
+            .iter()
+            .any(|e| e.contains("Capability::SessionsSideChat")),
+        "errors={:?}",
+        broken_cap.errors
+    );
+
+    setup_minimal_audit_repo(&dir.path, "", "assert_eq!(1, 1);", true);
+    write_file(
+        &dir.path,
+        "tools/g1-wiring-pending.txt",
+        "G1-001\tunwired\n",
+    );
+    let g1_pre = check_repo(&dir.path, None, false);
+    assert!(g1_pre.ok);
+    assert_eq!(g1_pre.g1_pending_count, Some(1));
+    assert_eq!(g1_pre.total_ungated_non_works, 1);
+    let g1_rel = check_repo(&dir.path, None, true);
+    assert!(!g1_rel.ok);
+    assert!(
+        g1_rel
+            .errors
+            .iter()
+            .any(|e| e.contains("release blocked: 1"))
+    );
+}
+
+#[test]
+fn disable_to_fail_journey_ignored_cfg_any_failing_and_mismatch_rejected() {
+    let dir = TempDir::new("g5-journey-proof");
+
+    setup_minimal_audit_repo(&dir.path, "#[cfg(any())]", "assert_eq!(1, 1);", true);
+    let cfg_off = check_repo(&dir.path, None, false);
+    assert!(!cfg_off.ok);
+    assert!(!cfg_off.g4_ok);
+
+    setup_minimal_audit_repo(&dir.path, "#[ignore]", "assert_eq!(1, 1);", true);
+    let ignored = check_repo(&dir.path, None, false);
+    assert!(!ignored.ok);
+    assert!(!ignored.g4_ok);
+
+    setup_minimal_audit_repo(&dir.path, "", "panic!(\"broken\");", true);
+    let failed = check_repo(&dir.path, None, false);
+    assert!(!failed.ok);
+    assert!(!failed.g4_ok);
+
+    setup_minimal_audit_repo(&dir.path, "", "assert_eq!(1, 1);", true);
+    write_file(
+        &dir.path,
+        "tools/g5-release-audit.json",
+        &fs::read_to_string(dir.path.join("tools/g5-release-audit.json"))
+            .expect("read audit json")
+            .replace(
+                "\"testId\": \"smoke_journey\"",
+                "\"testId\": \"nonexistent_test\"",
+            ),
+    );
+    let mismatch = check_repo(&dir.path, None, false);
+    assert!(!mismatch.ok);
+    assert!(!mismatch.g4_ok);
+}
+
+#[test]
+fn disable_to_fail_journey_entries_that_cannot_run_stay_errors() {
+    let dir = TempDir::new("g5-journey-entry");
+    for (from, to, expected) in [
+        (
+            "\"testId\": \"smoke_journey\"",
+            "\"testId\": \"--list\"",
+            "invalid journey test coordinates",
+        ),
+        (
+            "\"testPath\": \"server-rs/crates/af-journey-runner/tests/",
+            "\"testPath\": \"server-rs/crates/af-journey-runner/absent/",
+            "journey testPath:",
+        ),
+        (
+            "\"targetName\": \"journey_",
+            "\"targetName\": \"other_",
+            "does not match target",
+        ),
+    ] {
+        setup_minimal_audit_repo(&dir.path, "", "assert_eq!(1, 1);", true);
+        let manifest = fs::read_to_string(dir.path.join("tools/g5-release-audit.json"))
+            .expect("read audit json");
+        let broken = manifest.replace(from, to);
+        assert_ne!(broken, manifest, "{expected}");
+        write_file(&dir.path, "tools/g5-release-audit.json", &broken);
+
+        let report = check_repo(&dir.path, None, false);
+        assert!(!report.ok, "{expected}");
+        assert!(!report.g4_ok, "{expected}");
+        assert_eq!(report.executed_journey_tests, 0, "{expected}");
+        assert!(
+            report.errors.iter().any(|e| e.contains(expected)),
+            "{expected}: {:?}",
+            report.errors
+        );
+    }
+}
+
+#[test]
 fn disable_to_fail_shrink_only_numeric_collision_and_symlink_rejected() {
     let dir = TempDir::new("g5-shrink-symlink");
     setup_minimal_audit_repo(&dir.path, "", "assert_eq!(1, 1);", true);

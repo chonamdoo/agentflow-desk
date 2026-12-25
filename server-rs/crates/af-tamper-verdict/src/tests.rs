@@ -2709,3 +2709,106 @@ fn many_findings_on_one_long_line_trim_the_line_once() {
     let bound = if cfg!(debug_assertions) { 10 } else { 2 };
     assert!(started.elapsed().as_secs() < bound);
 }
+
+#[test]
+fn sort_orders_files_by_utf16_code_units_not_code_points() {
+    let astral = "\u{10000}/tests/a.test.ts";
+    let bmp = "\u{FF5E}/tests/a.test.ts";
+    let files = [
+        ChangedFile {
+            path: astral.to_string(),
+            status: ChangedFileStatus::Deleted,
+            previous_path: None,
+        },
+        ChangedFile {
+            path: bmp.to_string(),
+            status: ChangedFileStatus::Deleted,
+            previous_path: None,
+        },
+    ];
+    let res = eval_with_files("", &files);
+    let order: Vec<&str> = res.violations.iter().map(|v| v.file.as_str()).collect();
+    assert_eq!(order, vec![astral, bmp]);
+    assert_eq!(res.inspected_files, vec![astral, bmp]);
+}
+
+#[test]
+fn result_hashes_equal_values_produced_by_the_retired_implementation() {
+    let skip_diff = make_new_file_diff("tests/a.test.ts", &["it.skip('x', () => {});"]);
+    let mut input = TamperInput::new(&skip_diff);
+    input.base_commit = Some("ABCDEF1");
+    let res = evaluate_test_tamper(&input).expect("valid");
+    assert_eq!(
+        res.result_sha256,
+        "e583430b30c4c3965957f712062defc641a827d4e8a6211dd5ae316b3ded01b9"
+    );
+
+    let clean = make_diff("docs/readme.md", &["hello"]);
+    let overridden = eval_override(
+        &clean,
+        proof(),
+        &|_: &OwnerOverrideProof, _: &OwnerOverrideContext| true,
+        Some(BASE),
+        Some(HEAD),
+    );
+    assert!(overridden.passed);
+    assert_eq!(
+        overridden.result_sha256,
+        "c5c7b62dbd9770b382dc36619243940069d0f6923a845d4433f28939fdb36a88"
+    );
+
+    assert_eq!(
+        eval("").result_sha256,
+        "3842b7ad22b4e74d3298240a85f2fbabbf946c8c02c0ec09963e777241c28009"
+    );
+
+    let split = make_new_file_diff(
+        "tests/a.test.ts",
+        &[&format!(
+            "it.skip('{}\u{1F600}tail', () => {{}});",
+            "a".repeat(130)
+        )],
+    );
+    assert_eq!(
+        eval(&split).result_sha256,
+        "6599cdf033f50f6f9c054a128f5db6453cc265a773f9d3a593eae6e840482feb"
+    );
+}
+
+fn bare_violation(rule_id: RuleId, file: &str, line: u64, message: &str) -> Violation {
+    Violation {
+        rule_id,
+        file: file.to_string(),
+        line: JsNumber::from(line),
+        message: message.to_string(),
+        snippet: None,
+    }
+}
+
+#[test]
+fn hunk_line_numbers_serialize_like_javascript_numbers() {
+    let cases = [
+        ("1152921504606846976", "1152921504606847000"),
+        ("12345678901234567890", "12345678901234567000"),
+        ("100000000000000000000", "100000000000000000000"),
+        ("1000000000000000000000", "1e+21"),
+        ("1234500000000000000000", "1.2345e+21"),
+        (&"9".repeat(400), "null"),
+    ];
+    for (digits, expected) in cases {
+        let diff = format!(
+            "diff --git a/tests/a.test.ts b/tests/a.test.ts\n--- a/tests/a.test.ts\n+++ b/tests/a.test.ts\n@@ -1,0 +{digits},1 @@\n+it.skip('x', () => {{}});\n"
+        );
+        let verdict = eval(&diff);
+        assert!(
+            has_rule(&verdict, RuleId::SkippedOrDisabledTest),
+            "{digits}"
+        );
+        assert!(
+            verdict
+                .canonical_json()
+                .contains(&format!("\"line\":{expected},")),
+            "{digits}"
+        );
+    }
+}

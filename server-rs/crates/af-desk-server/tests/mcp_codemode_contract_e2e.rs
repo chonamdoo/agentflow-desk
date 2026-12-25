@@ -910,6 +910,260 @@ async fn delegated_read_only_bot_fetches_its_pinned_skill() {
     fs::remove_dir_all(root).expect("remove delegated test server directory");
 }
 
+const WORK_ITEMS_MCP_SERVER: &str = "afdesk_work_items";
+const CODE_MODE_ARGS: [&str; 3] = ["--no-daemon", "code_mode", "code_mode_only"];
+
+#[derive(Debug, PartialEq, Eq)]
+struct ProviderTurnPayload {
+    argv: Vec<String>,
+    stdin: Vec<String>,
+    mcp_configs: Vec<String>,
+}
+
+fn work_item_tool_names() -> [&'static str; 3] {
+    [
+        MCP_TOOL_WORK_ITEMS_LIST,
+        MCP_TOOL_WORK_ITEMS_UPSERT,
+        MCP_TOOL_WORK_ITEMS_TRANSITION,
+    ]
+}
+
+fn record_strings(record: &Value, key: &str) -> Vec<String> {
+    record[key]
+        .as_array()
+        .unwrap_or_else(|| panic!("record {key} array: {record}"))
+        .iter()
+        .map(|v| v.as_str().expect("record string").to_string())
+        .collect()
+}
+
+fn bearer_tokens(text: &str) -> Vec<String> {
+    text.match_indices("Bearer ")
+        .map(|(idx, marker)| {
+            text[idx + marker.len()..]
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                .collect::<String>()
+        })
+        .filter(|token| !token.is_empty())
+        .collect()
+}
+
+fn normalize_provider_record(
+    record: &Value,
+    root: &Path,
+    port: u16,
+    session_id: &str,
+) -> ProviderTurnPayload {
+    let configs = record["mcpConfigs"].as_array().expect("record mcpConfigs");
+    let mut replacements: Vec<(String, String)> = configs
+        .iter()
+        .enumerate()
+        .map(|(idx, cfg)| {
+            (
+                cfg["path"].as_str().expect("mcp config path").to_string(),
+                format!("<MCP_CONFIG_{idx}>"),
+            )
+        })
+        .collect();
+    let canonical_root = fs::canonicalize(root).expect("canonicalize root");
+    replacements.push((canonical_root.display().to_string(), "<ROOT>".to_string()));
+    replacements.push((root.display().to_string(), "<ROOT>".to_string()));
+    replacements.push((format!("127.0.0.1:{port}"), "127.0.0.1:<PORT>".to_string()));
+    replacements.push((session_id.to_string(), "<SESSION_ID>".to_string()));
+    let raw = record.to_string();
+    for token in bearer_tokens(&raw) {
+        replacements.push((token, "<TOKEN>".to_string()));
+    }
+    let normalize = |text: &str| {
+        replacements
+            .iter()
+            .fold(text.to_string(), |acc, (from, to)| acc.replace(from, to))
+    };
+    ProviderTurnPayload {
+        argv: record_strings(record, "argv")
+            .iter()
+            .map(|a| normalize(a))
+            .collect(),
+        stdin: record_strings(record, "stdin")
+            .iter()
+            .map(|l| normalize(l))
+            .collect(),
+        mcp_configs: configs
+            .iter()
+            .map(|cfg| normalize(cfg["content"].as_str().expect("mcp config content")))
+            .collect(),
+    }
+}
+
+fn flag_value<'a>(argv: &'a [String], flag: &str) -> Option<&'a str> {
+    argv.windows(2)
+        .find(|pair| pair[0] == flag)
+        .map(|pair| pair[1].as_str())
+}
+
+fn assert_claude_receives_work_items_mcp(tag: &str, record: &Value) {
+    let argv = record_strings(record, "argv");
+    assert!(
+        argv.iter().any(|a| a == "--strict-mcp-config"),
+        "{tag}: claude must run with --strict-mcp-config: {argv:?}"
+    );
+    let config_path = flag_value(&argv, "--mcp-config")
+        .unwrap_or_else(|| panic!("{tag}: claude must receive --mcp-config: {argv:?}"));
+    let config_entry = record["mcpConfigs"]
+        .as_array()
+        .expect("mcpConfigs")
+        .iter()
+        .find(|cfg| cfg["path"] == config_path)
+        .unwrap_or_else(|| panic!("{tag}: recorded config for {config_path}: {record}"));
+    let config: Value = serde_json::from_str(config_entry["content"].as_str().expect("content"))
+        .expect("parse claude mcp config");
+    let server = &config["mcpServers"][WORK_ITEMS_MCP_SERVER];
+    assert_eq!(server["type"], json!("http"), "{tag}: {config}");
+    assert!(
+        server["url"]
+            .as_str()
+            .is_some_and(|url| url.starts_with("http://127.0.0.1:") && url.ends_with("/mcp")),
+        "{tag}: claude work items MCP url: {config}"
+    );
+    assert!(
+        server["headers"]["Authorization"]
+            .as_str()
+            .is_some_and(|auth| auth.starts_with("Bearer ")),
+        "{tag}: claude work items MCP bearer header: {config}"
+    );
+    let allowed = flag_value(&argv, "--allowedTools")
+        .unwrap_or_else(|| panic!("{tag}: claude must receive --allowedTools: {argv:?}"));
+    for tool in work_item_tool_names() {
+        let qualified = format!("mcp__{WORK_ITEMS_MCP_SERVER}__{}", tool.replace('.', "_"));
+        assert!(
+            allowed.split(',').any(|entry| entry == qualified),
+            "{tag}: claude --allowedTools must include {qualified}: {allowed}"
+        );
+    }
+}
+
+fn assert_codex_receives_work_items_mcp(tag: &str, record: &Value) {
+    let argv = record_strings(record, "argv");
+    let url_key = format!("mcp_servers.{WORK_ITEMS_MCP_SERVER}.url=");
+    assert!(
+        argv.iter().any(|a| a.starts_with(&url_key)),
+        "{tag}: codex must receive {url_key}: {argv:?}"
+    );
+    let tools_key = format!("mcp_servers.{WORK_ITEMS_MCP_SERVER}.enabled_tools=");
+    let enabled = argv
+        .iter()
+        .find(|a| a.starts_with(&tools_key))
+        .unwrap_or_else(|| panic!("{tag}: codex must receive {tools_key}: {argv:?}"));
+    for tool in work_item_tool_names() {
+        assert!(
+            enabled.contains(&format!("\"{tool}\"")),
+            "{tag}: codex enabled_tools must include {tool}: {enabled}"
+        );
+    }
+}
+
+fn acp_requests(record: &Value) -> Vec<Value> {
+    record_strings(record, "stdin")
+        .iter()
+        .map(|line| serde_json::from_str(line).expect("parse acp line"))
+        .collect()
+}
+
+fn assert_agy_receives_work_items_mcp(tag: &str, record: &Value) {
+    let requests = acp_requests(record);
+    let session_new = requests
+        .iter()
+        .find(|msg| msg["method"] == "session/new")
+        .unwrap_or_else(|| panic!("{tag}: agy must receive session/new: {record}"));
+    let servers = session_new["params"]["mcpServers"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{tag}: session/new mcpServers: {session_new}"));
+    let server = servers
+        .iter()
+        .find(|s| s["name"] == WORK_ITEMS_MCP_SERVER)
+        .unwrap_or_else(|| {
+            panic!("{tag}: agy must receive {WORK_ITEMS_MCP_SERVER}: {session_new}")
+        });
+    assert_eq!(server["type"], json!("http"), "{tag}: {server}");
+    assert!(
+        server["url"]
+            .as_str()
+            .is_some_and(|url| url.starts_with("http://127.0.0.1:") && url.ends_with("/mcp")),
+        "{tag}: agy work items MCP url: {server}"
+    );
+    assert!(
+        server["headers"]
+            .as_array()
+            .is_some_and(
+                |headers| headers.iter().any(|h| h["name"] == "Authorization"
+                    && h["value"]
+                        .as_str()
+                        .is_some_and(|v| v.starts_with("Bearer ")))
+            ),
+        "{tag}: agy work items MCP bearer header: {server}"
+    );
+    let eager = session_new["params"]["_meta"]["antigravity"]["eagerMcpServers"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{tag}: eagerMcpServers: {session_new}"));
+    assert!(
+        eager.iter().any(|name| name == WORK_ITEMS_MCP_SERVER),
+        "{tag}: agy eagerMcpServers must include {WORK_ITEMS_MCP_SERVER}: {session_new}"
+    );
+    assert!(
+        requests.iter().any(|msg| msg["method"] == "session/prompt"),
+        "{tag}: agy must receive session/prompt: {record}"
+    );
+}
+
+fn assert_no_code_mode_args(tag: &str, payload: &ProviderTurnPayload) {
+    for pair in payload.argv.windows(2) {
+        assert!(
+            !(pair[0] == "--enable" && pair[1].starts_with("code_mode")),
+            "{tag}: --enable code mode must never be injected: {:?}",
+            payload.argv
+        );
+    }
+    for arg in &payload.argv {
+        assert!(
+            !CODE_MODE_ARGS.contains(&arg.as_str()),
+            "{tag}: code mode argument {arg} must never be injected: {:?}",
+            payload.argv
+        );
+    }
+    for line in payload.stdin.iter().chain(&payload.mcp_configs) {
+        assert!(
+            !line.contains("code_mode") && !line.contains("--no-daemon"),
+            "{tag}: code mode must never reach the provider payload: {line}"
+        );
+    }
+}
+
+async fn capture_provider_turn(
+    provider: &str,
+    tag: &str,
+    extra_env: &[(&str, Option<&str>)],
+) -> ProviderTurnPayload {
+    let root = unique_temp_dir(&format!("p2-{provider}-{tag}"));
+    let (fake_provider, record_path) = write_recording_fake_provider(&root, provider, false);
+    let srv = spawn_server_subprocess(&root, Some(&fake_provider), extra_env).await;
+
+    let sid = send_provider_task(&root, &srv, provider, "Check open work items").await;
+    let record = wait_for_record_file(&record_path).await;
+    let label = format!("{provider} {tag}");
+    match provider {
+        "claude" => assert_claude_receives_work_items_mcp(&label, &record),
+        "codex" => assert_codex_receives_work_items_mcp(&label, &record),
+        "agy" => assert_agy_receives_work_items_mcp(&label, &record),
+        other => panic!("unsupported provider {other}"),
+    }
+    let normalized = normalize_provider_record(&record, &root, srv.port, &sid);
+    assert_no_code_mode_args(&label, &normalized);
+    drop(srv);
+    let _ = fs::remove_dir_all(&root);
+    normalized
+}
+
 #[tokio::test]
 async fn provider_sessions_fetch_lazy_skill_and_omit_class_b_when_disabled() {
     use af_desk_server::agent_instructions::{
@@ -976,4 +1230,52 @@ async fn provider_sessions_fetch_lazy_skill_and_omit_class_b_when_disabled() {
             fs::remove_dir_all(root).expect("remove test server directory");
         }
     }
+}
+
+async fn assert_provider_payload_ignores_removed_code_mode_env(provider: &str) {
+    let env_key = ["AFDESK", "CODEX", "CODE", "MODE"].join("_");
+    let class_b_off_env = af_desk_server::mcp_schema_compat::CLASS_B_OFF_ENV;
+    for class_b_off in [None, Some("1")] {
+        let group = if class_b_off.is_some() {
+            "b-off"
+        } else {
+            "b-on"
+        };
+        let baseline = capture_provider_turn(
+            provider,
+            &format!("{group}-unset"),
+            &[(class_b_off_env, class_b_off), (env_key.as_str(), None)],
+        )
+        .await;
+        for env_val in ["code_mode", "code_mode_only"] {
+            let payload = capture_provider_turn(
+                provider,
+                &format!("{group}-{env_val}"),
+                &[
+                    (class_b_off_env, class_b_off),
+                    (env_key.as_str(), Some(env_val)),
+                ],
+            )
+            .await;
+            assert_eq!(
+                payload, baseline,
+                "{provider} {group}: payload with {env_key}={env_val} must be byte-identical to the unset baseline"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn claude_turn_argv_matches_baseline_regardless_of_removed_code_mode_env() {
+    assert_provider_payload_ignores_removed_code_mode_env("claude").await;
+}
+
+#[tokio::test]
+async fn codex_turn_argv_matches_baseline_regardless_of_removed_code_mode_env() {
+    assert_provider_payload_ignores_removed_code_mode_env("codex").await;
+}
+
+#[tokio::test]
+async fn agy_acp_payload_matches_baseline_regardless_of_removed_code_mode_env() {
+    assert_provider_payload_ignores_removed_code_mode_env("agy").await;
 }

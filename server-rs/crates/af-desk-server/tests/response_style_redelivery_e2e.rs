@@ -3,11 +3,15 @@
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use af_desk_db::DeskDb;
+use af_desk_server::agent_instructions::RESPONSE_STYLE_SECTION_HEADER;
 use af_desk_server::config::{Config, HostMode};
 use af_desk_server::server::{RunningServer, spawn_server};
+use af_desk_server::session_runner::prepare_session_turn_context;
 use http::{Method, Request, StatusCode};
 use http_body_util::{BodyExt, Full};
 use hyper_util::rt::TokioIo;
@@ -560,6 +564,633 @@ async fn readonly_non_owner_revoked_and_invalid_tone_mutations_produce_zero_side
     assert_eq!(tone_after["tone"]["fileName"], "owner-tone.md");
     assert_eq!(tone_after["tone"]["content"], "소유자 원본 말투");
     assert_eq!(call_count(&calls_dir), 0);
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn style_prefix(effective_prompt: &str) -> Option<&str> {
+    let (header, _) = effective_prompt.split_once("\n\n[User Message]\n")?;
+    let start = if header.starts_with(RESPONSE_STYLE_SECTION_HEADER) {
+        0
+    } else {
+        header.find(&format!("\n\n{RESPONSE_STYLE_SECTION_HEADER}"))? + 2
+    };
+    let rest = &header[start..];
+    Some(rest.find("\n\n[").map_or(rest, |end| &rest[..end]))
+}
+
+#[tokio::test]
+async fn resumed_turn_without_a_recorded_style_hash_treats_the_style_as_changed() {
+    let root = unique_temp_dir("restart");
+    let data_dir = root.join("data");
+    let repo_dir = root.join("repo");
+    fs::create_dir_all(&data_dir).expect("data");
+    fs::create_dir_all(&repo_dir).expect("repo");
+    let db = Arc::new(
+        DeskDb::open(&data_dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db"),
+    );
+
+    for provider in ["claude", "codex", "agy"] {
+        let (mut session, _) = db
+            .create_session(
+                &json!({
+                    "provider": provider,
+                    "role": "worker",
+                    "cwd": repo_dir.display().to_string(),
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
+            .expect("session");
+        session.resume_token = Some(format!("{provider}-tok-before-restart"));
+
+        let after_restart =
+            prepare_session_turn_context(&db, &data_dir, &session, &session.cwd, "재시작 뒤 질문")
+                .await;
+        if provider == "claude" {
+            assert!(
+                after_restart
+                    .instructions
+                    .as_deref()
+                    .is_some_and(|inst| inst.contains(DEFAULT_STYLE_HEADER)),
+                "claude keeps the style in its every-turn system prompt"
+            );
+            assert_eq!(style_prefix(&after_restart.effective_prompt), None);
+            continue;
+        }
+        let block = style_prefix(&after_restart.effective_prompt).unwrap_or_else(|| {
+            panic!(
+                "{provider}: resumed turn with no recorded style hash must resend the style block: {}",
+                after_restart.effective_prompt
+            )
+        });
+        assert!(
+            block.contains(SUPERSEDES_LINE) && block.contains(DEFAULT_STYLE_HEADER),
+            "{provider}: missing hash counts as a change and carries the supersede line: {block}"
+        );
+        after_restart.commit_turn_context_delivered(session.resume_token.as_deref());
+
+        let unchanged =
+            prepare_session_turn_context(&db, &data_dir, &session, &session.cwd, "다음 질문").await;
+        let block = style_prefix(&unchanged.effective_prompt).unwrap_or_else(|| {
+            panic!(
+                "{provider}: a CLI that does not report compaction gets the style every turn: {}",
+                unchanged.effective_prompt
+            )
+        });
+        assert!(
+            !block.contains(SUPERSEDES_LINE) && block.contains(DEFAULT_STYLE_HEADER),
+            "{provider}: an unchanged recorded style repeats without the supersede line: {block}"
+        );
+    }
+    let _ = fs::remove_dir_all(&root);
+}
+
+struct PrepareEnv {
+    root: PathBuf,
+    data_dir: PathBuf,
+    db: Arc<DeskDb>,
+    cwd: String,
+}
+
+impl PrepareEnv {
+    fn new(label: &str) -> Self {
+        let root = unique_temp_dir(label);
+        let data_dir = root.join("data");
+        let repo_dir = root.join("repo");
+        fs::create_dir_all(&data_dir).expect("data");
+        fs::create_dir_all(&repo_dir).expect("repo");
+        let db = Arc::new(
+            DeskDb::open(&data_dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db"),
+        );
+        let cwd = repo_dir.display().to_string();
+        Self {
+            root,
+            data_dir,
+            db,
+            cwd,
+        }
+    }
+
+    fn resumed_session(&self, provider: &str) -> af_desk_db::SessionRecord {
+        let (mut session, _) = self
+            .db
+            .create_session(
+                &json!({
+                    "provider": provider,
+                    "role": "worker",
+                    "cwd": self.cwd,
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
+            .expect("session");
+        session.resume_token = Some(format!("{provider}-tok-live"));
+        session
+    }
+
+    async fn style_block(
+        &self,
+        session: &af_desk_db::SessionRecord,
+        commit: bool,
+    ) -> Option<String> {
+        let prepared =
+            prepare_session_turn_context(&self.db, &self.data_dir, session, &session.cwd, "질문")
+                .await;
+        let block = style_prefix(&prepared.effective_prompt).map(str::to_string);
+        if commit {
+            prepared.commit_turn_context_delivered(session.resume_token.as_deref());
+        }
+        block
+    }
+}
+
+impl Drop for PrepareEnv {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+#[tokio::test]
+async fn disabling_the_style_sends_one_clear_line_then_nothing() {
+    let env = PrepareEnv::new("disable");
+    let sessions: Vec<_> = ["codex", "agy"]
+        .into_iter()
+        .map(|provider| env.resumed_session(provider))
+        .collect();
+    for session in &sessions {
+        env.style_block(session, true).await.expect("default block");
+    }
+    fs::write(
+        env.data_dir.join("settings.json"),
+        json!({ "responseStyle": { "preset": "none" } }).to_string(),
+    )
+    .expect("write settings");
+    for session in &sessions {
+        let cleared = env.style_block(session, true).await;
+        assert_eq!(
+            cleared.as_deref(),
+            Some(format!("{RESPONSE_STYLE_SECTION_HEADER}\n{CLEARED_LINE}").as_str()),
+            "{}: switching the style off must send one clear line",
+            session.provider
+        );
+        assert_eq!(
+            env.style_block(session, false).await,
+            None,
+            "{}: once the clear line is delivered nothing more is sent",
+            session.provider
+        );
+    }
+    let unknown = env.resumed_session("codex");
+    assert_eq!(
+        env.style_block(&unknown, false).await.as_deref(),
+        Some(format!("{RESPONSE_STYLE_SECTION_HEADER}\n{CLEARED_LINE}").as_str()),
+        "a resumed turn with no record and no style counts as a change"
+    );
+}
+
+async fn wait_for_bot_done(port: u16, bot_id: &str, expected_count: usize) -> Value {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let (st, payload) = http_req(
+            port,
+            Method::GET,
+            &format!("/api/bots/{bot_id}/messages"),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{payload}");
+        let completed = payload["messages"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|m| m["role"] == "assistant" && m["isFinal"] == true && m["phase"] == "done")
+            .count();
+        if completed >= expected_count {
+            return payload;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for bot {bot_id} count={expected_count}: {payload}"
+        );
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+}
+
+#[tokio::test]
+async fn stale_resume_reseed_recovers_current_response_style_without_old_tone_or_duplication() {
+    let root = unique_temp_dir("c57-codex-reseed");
+    let lock_dir = root.join("lock");
+    let data_dir = root.join("data");
+    let repo_dir = root.join("repo");
+    let calls_dir = root.join("calls");
+    for dir in [&lock_dir, &data_dir, &repo_dir, &calls_dir] {
+        fs::create_dir_all(dir).expect("dir");
+    }
+    let fake_cli = root.join("fake-codex-reseed");
+    let dir = calls_dir.display();
+    let script = format!(
+        "#!/bin/sh\nafm=; case \" $* \" in *\" exec \"*\" - \") afm=exec ;; \" -p \"*) afm=p; if [ \"$#\" -gt 1 ]; then case \"$2\" in --*) ;; *) afm= ;; esac; fi; for afa in \"$@\"; do case \"$afa\" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n \"$afm\" ]; then afi=$(/bin/cat); if [ -z \"$afi\" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ \"$afm\" = p ]; then shift; set -- -p \"$afi\" \"$@\"; else afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$afi\"; fi; fi\n\
+         n=$(ls \"{dir}\" | wc -l | tr -d ' ')\n\
+         n=$((n+1))\n\
+         call=\"{dir}/call-$n.txt\"\n\
+         printf '%s\\n' \"$@\" > \"$call\"\n\
+         if [ \"$n\" = \"2\" ] || [ \"$n\" = \"4\" ]; then\n\
+           echo 'no rollout found for thread id' >&2\n\
+           exit 1\n\
+         fi\n\
+         echo '{{\"type\":\"thread.started\",\"thread_id\":\"cx-'\"$n\"'\"}}'\n\
+         echo '{{\"type\":\"item.completed\",\"item\":{{\"id\":\"m1\",\"type\":\"agent_message\",\"text\":\"done\"}}}}'\n"
+    );
+    write_executable(&fake_cli, &script);
+    let srv = spawn_style_server(&lock_dir, &data_dir, "c57-codex-reseed", fake_cli).await;
+    let port = srv.port();
+
+    patch_style(port, json!({ "preset": "friendly" })).await;
+    let (st, created) = http_req(
+        port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "provider": "codex",
+            "text": "첫 질문",
+            "cwd": repo_dir.display().to_string()
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{created}");
+    let sid = created["sessionId"].as_str().expect("sid").to_string();
+    wait_for_session_idle(port, &sid, 1).await;
+
+    patch_style(port, json!({ "preset": "concise" })).await;
+    let (st, sent2) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/messages"),
+        Some(json!({ "text": "만료 토큰 재시도 질문" })),
+    )
+    .await;
+    assert!(st.is_success(), "{st} {sent2}");
+    wait_for_session_idle(port, &sid, 2).await;
+
+    let reseed_concise = provider_turn_text("codex", &calls_dir.join("call-3.txt"));
+    assert!(
+        reseed_concise.contains("[Role & Workspace Context]")
+            && reseed_concise.contains(CONCISE_STYLE_HEADER),
+        "reseed must restore fresh Role & Workspace Context with concise style: {reseed_concise}"
+    );
+    assert_eq!(
+        reseed_concise.matches(CONCISE_STYLE_HEADER).count(),
+        1,
+        "reseed must not duplicate response style: {reseed_concise}"
+    );
+    assert!(
+        !reseed_concise.contains(FRIENDLY_STYLE_HEADER)
+            && !reseed_concise.contains(SUPERSEDES_LINE)
+            && !reseed_concise.contains(CLEARED_LINE),
+        "fresh reseed must not carry stale style or resumed-only banner: {reseed_concise}"
+    );
+
+    patch_style(port, json!({ "preset": "none" })).await;
+    let (st, sent3) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/messages"),
+        Some(json!({ "text": "만료 토큰 해제 질문" })),
+    )
+    .await;
+    assert!(st.is_success(), "{st} {sent3}");
+    wait_for_session_idle(port, &sid, 3).await;
+
+    let reseed_none = provider_turn_text("codex", &calls_dir.join("call-5.txt"));
+    assert!(
+        !reseed_none.contains(RESPONSE_STYLE_SECTION_HEADER)
+            && !reseed_none.contains(CONCISE_STYLE_HEADER)
+            && !reseed_none.contains(FRIENDLY_STYLE_HEADER)
+            && !reseed_none.contains(CLEARED_LINE),
+        "fresh reseed under preset=none must omit response style and clear banner: {reseed_none}"
+    );
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn fake_deep_drill_claude_script(calls_dir: &Path) -> String {
+    let dir = calls_dir.display();
+    format!(
+        "#!/bin/sh\nafm=; case \" $* \" in *\" exec \"*\" - \") afm=exec ;; \" -p \"*) afm=p; if [ \"$#\" -gt 1 ]; then case \"$2\" in --*) ;; *) afm= ;; esac; fi; for afa in \"$@\"; do case \"$afa\" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n \"$afm\" ]; then afi=$(/bin/cat); if [ -z \"$afi\" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ \"$afm\" = p ]; then shift; set -- -p \"$afi\" \"$@\"; else afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$afi\"; fi; fi\n\
+         n=$(ls \"{dir}\" | wc -l | tr -d ' ')\n\
+         n=$((n+1))\n\
+         call=\"{dir}/call-$n.txt\"\n\
+         printf '%s\\n' \"$@\" > \"$call\"\n\
+         if grep -q '<rewritten_prompt>' \"$call\"; then\n\
+           echo '{{\"type\":\"result\",\"subtype\":\"success\",\"session_id\":\"cl-dd-1\",\"result\":\"<rewritten_prompt>REWRITTEN_DEEP_TASK_MARKER</rewritten_prompt>\"}}'\n\
+         else\n\
+           echo '{{\"type\":\"result\",\"subtype\":\"success\",\"session_id\":\"cl-dd-2\",\"result\":\"DEEP_DRILL_FINAL_RESULT\"}}'\n\
+         fi\n"
+    )
+}
+
+async fn wait_for_room_completed(port: u16, room_id: &str) -> Value {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let (st, room) = http_req(port, Method::GET, &format!("/api/rooms/{room_id}"), None).await;
+        assert_eq!(st, StatusCode::OK, "{room}");
+        if room["state"].as_str() == Some("COMPLETED") {
+            return room;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for room {room_id} COMPLETED: {room}"
+        );
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+}
+
+#[tokio::test]
+async fn deep_drill_pass2_preserves_per_bot_tone_without_rewrite_guidance_across_direct_delegated_and_room_paths()
+ {
+    let root = unique_temp_dir("c57-deep-drill-tone-3paths");
+    let lock_dir = root.join("lock");
+    let data_dir = root.join("data");
+    let calls_dir = root.join("calls");
+    for dir in [&lock_dir, &data_dir, &calls_dir] {
+        fs::create_dir_all(dir).expect("dir");
+    }
+    let fake_cli = root.join("fake-claude-dd");
+    write_executable(&fake_cli, &fake_deep_drill_claude_script(&calls_dir));
+
+    let srv = spawn_style_server(&lock_dir, &data_dir, "c57-dd-3paths", fake_cli).await;
+    let port = srv.port();
+
+    patch_style(port, json!({ "preset": "concise" })).await;
+
+    let rewrite_only_marker = "REWRITE_ONLY_GUIDANCE_TOKEN_C57";
+    let tone_file_name = "drill-tone.md";
+    let tone_header = "[Bot Tone (drill-tone.md)]";
+    let tone_body = "DRILL_BOT_ONLY_TONE_C57";
+
+    let (st, created_drill) = http_req(
+        port,
+        Method::POST,
+        "/api/bots",
+        Some(json!({
+            "botId": "bot-drill-dd",
+            "slug": "drill-dd",
+            "displayName": "딥드릴 톤 봇",
+            "role": "analyst",
+            "instructionsMd": format!("{rewrite_only_marker}\nEmit <rewritten_prompt>...</rewritten_prompt>."),
+            "executionMode": "rewrite_and_execute",
+            "writeMode": "read_only",
+            "agentHarness": "claude"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{created_drill}");
+
+    let (st, put_tone) = http_req(
+        port,
+        Method::PUT,
+        "/api/bots/bot-drill-dd/tone",
+        Some(json!({
+            "fileName": tone_file_name,
+            "content": tone_body
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{put_tone}");
+
+    let (st, created_host) = http_req(
+        port,
+        Method::POST,
+        "/api/bots",
+        Some(json!({
+            "botId": "bot-host-dd",
+            "slug": "host-dd",
+            "displayName": "협업 진행 봇",
+            "role": "assistant",
+            "instructionsMd": "HOST_ONLY_INSTRUCTIONS_C57",
+            "executionMode": "single_pass",
+            "writeMode": "read_only",
+            "agentHarness": "claude"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{created_host}");
+
+    let (st, sent_direct) = http_req(
+        port,
+        Method::POST,
+        "/api/bots/bot-drill-dd/messages",
+        Some(json!({
+            "content": "직접 심화 분석 요청",
+            "clientMessageId": "c57-dd-direct-1"
+        })),
+    )
+    .await;
+    assert!(
+        matches!(st, StatusCode::CREATED | StatusCode::ACCEPTED),
+        "direct send: {st} {sent_direct}"
+    );
+    wait_for_bot_done(port, "bot-drill-dd", 1).await;
+    assert_eq!(call_count(&calls_dir), 2);
+
+    let direct_pass1 = provider_turn_text("claude", &calls_dir.join("call-1.txt"));
+    let direct_pass2 = provider_turn_text("claude", &calls_dir.join("call-2.txt"));
+    assert_eq!(
+        direct_pass1.matches(tone_header).count(),
+        1,
+        "{direct_pass1}"
+    );
+    assert_eq!(direct_pass1.matches(tone_body).count(), 1, "{direct_pass1}");
+    assert_eq!(
+        direct_pass1.matches(rewrite_only_marker).count(),
+        1,
+        "{direct_pass1}"
+    );
+    assert!(
+        !direct_pass1.contains(RESPONSE_STYLE_SECTION_HEADER)
+            && !direct_pass1.contains(CONCISE_STYLE_HEADER),
+        "direct pass1 must suppress global style: {direct_pass1}"
+    );
+    assert_eq!(
+        direct_pass2.matches(tone_header).count(),
+        1,
+        "{direct_pass2}"
+    );
+    assert_eq!(direct_pass2.matches(tone_body).count(), 1, "{direct_pass2}");
+    assert_eq!(
+        direct_pass2.matches(rewrite_only_marker).count(),
+        0,
+        "direct pass2 must exclude rewrite guidance: {direct_pass2}"
+    );
+    assert!(
+        !direct_pass2.contains(RESPONSE_STYLE_SECTION_HEADER)
+            && !direct_pass2.contains(CONCISE_STYLE_HEADER),
+        "direct pass2 must suppress global style: {direct_pass2}"
+    );
+    let direct_tone_pos = direct_pass2
+        .find(tone_header)
+        .expect("direct pass2 tone header");
+    let direct_boundary_pos = direct_pass2
+        .find("Execution boundary:")
+        .expect("direct pass2 execution boundary");
+    assert!(
+        direct_tone_pos < direct_boundary_pos,
+        "direct pass2 tone must appear before execution boundary: {direct_pass2}"
+    );
+
+    let (st, sent_deleg) = http_req(
+        port,
+        Method::POST,
+        "/api/bots/bot-host-dd/messages",
+        Some(json!({
+            "content": "@{bot-drill-dd} 위임 심화 분석 요청",
+            "clientMessageId": "c57-dd-deleg-1"
+        })),
+    )
+    .await;
+    assert!(
+        matches!(st, StatusCode::CREATED | StatusCode::ACCEPTED),
+        "delegated send: {st} {sent_deleg}"
+    );
+    wait_for_bot_done(port, "bot-host-dd", 1).await;
+    assert_eq!(call_count(&calls_dir), 5);
+
+    let deleg_pass1 = provider_turn_text("claude", &calls_dir.join("call-3.txt"));
+    let deleg_pass2 = provider_turn_text("claude", &calls_dir.join("call-4.txt"));
+    let deleg_host = provider_turn_text("claude", &calls_dir.join("call-5.txt"));
+    assert_eq!(deleg_pass1.matches(tone_header).count(), 1, "{deleg_pass1}");
+    assert_eq!(deleg_pass1.matches(tone_body).count(), 1, "{deleg_pass1}");
+    assert_eq!(
+        deleg_pass1.matches(rewrite_only_marker).count(),
+        1,
+        "{deleg_pass1}"
+    );
+    assert!(
+        !deleg_pass1.contains(RESPONSE_STYLE_SECTION_HEADER)
+            && !deleg_pass1.contains(CONCISE_STYLE_HEADER),
+        "delegated pass1 must suppress global style: {deleg_pass1}"
+    );
+    assert_eq!(deleg_pass2.matches(tone_header).count(), 1, "{deleg_pass2}");
+    assert_eq!(deleg_pass2.matches(tone_body).count(), 1, "{deleg_pass2}");
+    assert_eq!(
+        deleg_pass2.matches(rewrite_only_marker).count(),
+        0,
+        "delegated pass2 must exclude rewrite guidance: {deleg_pass2}"
+    );
+    assert!(
+        !deleg_pass2.contains(RESPONSE_STYLE_SECTION_HEADER)
+            && !deleg_pass2.contains(CONCISE_STYLE_HEADER),
+        "delegated pass2 must suppress global style: {deleg_pass2}"
+    );
+    let deleg_tone_pos = deleg_pass2
+        .find(tone_header)
+        .expect("delegated pass2 tone header");
+    let deleg_boundary_pos = deleg_pass2
+        .find("Execution boundary:")
+        .expect("delegated pass2 execution boundary");
+    assert!(
+        deleg_tone_pos < deleg_boundary_pos,
+        "delegated pass2 tone must appear before execution boundary: {deleg_pass2}"
+    );
+    assert_eq!(deleg_host.matches(tone_header).count(), 0, "{deleg_host}");
+    assert_eq!(deleg_host.matches(tone_body).count(), 0, "{deleg_host}");
+    assert_eq!(
+        deleg_host.matches(rewrite_only_marker).count(),
+        0,
+        "{deleg_host}"
+    );
+    assert!(
+        deleg_host.contains(RESPONSE_STYLE_SECTION_HEADER)
+            && deleg_host.contains(CONCISE_STYLE_HEADER),
+        "host bot without tone must keep global style: {deleg_host}"
+    );
+
+    let (st, created_room) = http_req(
+        port,
+        Method::POST,
+        "/api/rooms",
+        Some(json!({
+            "roomId": "room-c57-dd",
+            "name": "C57 Deep Drill Room",
+            "mode": "pipeline",
+            "memberBotIds": ["bot-drill-dd", "bot-host-dd"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{created_room}");
+
+    let (st, sent_room) = http_req(
+        port,
+        Method::POST,
+        "/api/rooms/room-c57-dd/messages",
+        Some(json!({
+            "content": "그룹 심화 분석 요청",
+            "replyTarget": { "mode": "all" }
+        })),
+    )
+    .await;
+    assert!(
+        matches!(
+            st,
+            StatusCode::OK | StatusCode::CREATED | StatusCode::ACCEPTED
+        ),
+        "room send: {st} {sent_room}"
+    );
+    wait_for_room_completed(port, "room-c57-dd").await;
+    assert_eq!(call_count(&calls_dir), 8);
+
+    let room_pass1 = provider_turn_text("claude", &calls_dir.join("call-6.txt"));
+    let room_pass2 = provider_turn_text("claude", &calls_dir.join("call-7.txt"));
+    let room_next_bot = provider_turn_text("claude", &calls_dir.join("call-8.txt"));
+    assert_eq!(room_pass1.matches(tone_header).count(), 1, "{room_pass1}");
+    assert_eq!(room_pass1.matches(tone_body).count(), 1, "{room_pass1}");
+    assert_eq!(
+        room_pass1.matches(rewrite_only_marker).count(),
+        1,
+        "{room_pass1}"
+    );
+    assert!(
+        !room_pass1.contains(RESPONSE_STYLE_SECTION_HEADER)
+            && !room_pass1.contains(CONCISE_STYLE_HEADER),
+        "room pass1 must suppress global style: {room_pass1}"
+    );
+    assert_eq!(room_pass2.matches(tone_header).count(), 1, "{room_pass2}");
+    assert_eq!(room_pass2.matches(tone_body).count(), 1, "{room_pass2}");
+    assert_eq!(
+        room_pass2.matches(rewrite_only_marker).count(),
+        0,
+        "room pass2 must exclude rewrite guidance: {room_pass2}"
+    );
+    assert!(
+        !room_pass2.contains(RESPONSE_STYLE_SECTION_HEADER)
+            && !room_pass2.contains(CONCISE_STYLE_HEADER),
+        "room pass2 must suppress global style: {room_pass2}"
+    );
+    assert!(
+        room_pass2.contains("[Group Room Context]"),
+        "room pass2 must keep group room prompt: {room_pass2}"
+    );
+    assert_eq!(
+        room_next_bot.matches(tone_header).count(),
+        0,
+        "next room bot must not inherit prior bot tone: {room_next_bot}"
+    );
+    assert_eq!(
+        room_next_bot.matches(tone_body).count(),
+        0,
+        "next room bot must not inherit prior bot tone body: {room_next_bot}"
+    );
+    assert_eq!(
+        room_next_bot.matches(rewrite_only_marker).count(),
+        0,
+        "next room bot must not inherit prior bot rewrite guidance: {room_next_bot}"
+    );
+    assert!(
+        room_next_bot.contains(RESPONSE_STYLE_SECTION_HEADER)
+            && room_next_bot.contains(CONCISE_STYLE_HEADER),
+        "next room bot without tone must inherit global style: {room_next_bot}"
+    );
 
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);

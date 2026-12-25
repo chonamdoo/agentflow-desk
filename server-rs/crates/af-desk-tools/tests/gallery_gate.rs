@@ -1,3 +1,4 @@
+use sha2::{Digest, Sha256};
 use std::env;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -242,8 +243,11 @@ impl<'a> RunOpts<'a> {
 
 struct GateSandbox {
     root: PathBuf,
+    repo: PathBuf,
+    product_dir: PathBuf,
     gate_script: PathBuf,
     target_dir: PathBuf,
+    out_dir: PathBuf,
     stub_bin: PathBuf,
     desk_gpui_stub: PathBuf,
     real_uname: PathBuf,
@@ -312,13 +316,39 @@ impl GateSandbox {
 
         Self {
             root,
+            repo,
+            product_dir,
             gate_script,
             target_dir,
+            out_dir,
             stub_bin,
             desk_gpui_stub,
             real_uname,
             orig_path,
         }
+    }
+
+    fn seed_out(&self, name: &str, body: &str) {
+        fs::write(self.out_dir.join(name), body).expect("seed gallery-gate output");
+    }
+
+    fn commit_product_marker(&self, marker: &str, message: &str) {
+        fs::write(self.product_dir.join("marker.txt"), marker).expect("update marker.txt");
+        run_git(&self.repo, &["add", "experiments/desk-gpui/marker.txt"]);
+        run_git(&self.repo, &["commit", "-m", message]);
+    }
+
+    fn git_head_sha(&self) -> String {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&self.repo)
+            .args(["rev-parse", "HEAD"])
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .expect("git rev-parse HEAD");
+        assert!(out.status.success(), "git rev-parse HEAD failed");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
     }
 
     fn run(&self, opts: RunOpts<'_>) -> Output {
@@ -426,6 +456,249 @@ fn find_in_path(name: &str, path: &str) -> Option<PathBuf> {
 fn write_executable(path: &Path, content: &str) {
     fs::write(path, content).expect("write script");
     fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod +x script");
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+#[test]
+fn gallery_gate_clears_stale_outputs_and_writes_fresh_tree_json() {
+    let sandbox = GateSandbox::new("fresh");
+    let stale_json = "{\"items\":[\"stale-prior\"]}\n";
+    let fresh_json = "{\"items\":[\"fresh-current\"]}";
+    let fresh_body = format!("{fresh_json}\n");
+    let observe_log = sandbox.root.join("observe.log");
+
+    sandbox.seed_out("tree-1.json", stale_json);
+    sandbox.seed_out("tree-2.json", stale_json);
+    sandbox.seed_out("check.log", "stale-check-log\n");
+    sandbox.seed_out("check-2.log", "stale-check-2-log\n");
+
+    let output = sandbox.run(RunOpts::simple("both", fresh_json, Some(&observe_log)));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert_eq!(
+        fs::read_to_string(&observe_log).expect("read observe log"),
+        "tree1=absent tree2=absent check2=absent\n"
+    );
+    assert_eq!(
+        fs::read_to_string(sandbox.out_dir.join("tree-1.json")).expect("read tree-1"),
+        fresh_body
+    );
+    assert_eq!(
+        fs::read_to_string(sandbox.out_dir.join("tree-2.json")).expect("read tree-2"),
+        fresh_body
+    );
+    let expected_sha = sha256_hex(fresh_body.as_bytes());
+    let stale_sha = sha256_hex(stale_json.as_bytes());
+    assert!(
+        stdout.contains(&format!(
+            "gallery-gate: tree sha256 run1={expected_sha} run2={expected_sha}"
+        )),
+        "stdout:\n{stdout}"
+    );
+    assert!(!stdout.contains(&stale_sha), "stdout:\n{stdout}");
+    assert!(
+        !fs::read_to_string(sandbox.out_dir.join("check.log"))
+            .expect("read check.log")
+            .contains("stale-check-log")
+    );
+    assert!(
+        !fs::read_to_string(sandbox.out_dir.join("check-2.log"))
+            .expect("read check-2.log")
+            .contains("stale-check-2-log")
+    );
+}
+
+#[test]
+fn gallery_gate_fails_when_neither_run_writes_tree_json_despite_stale_files() {
+    let sandbox = GateSandbox::new("stale-both");
+    let stale_json = "{\"items\":[\"stale-prior\"]}\n";
+    sandbox.seed_out("tree-1.json", stale_json);
+    sandbox.seed_out("tree-2.json", stale_json);
+    sandbox.commit_product_marker("head", "head");
+
+    let output = sandbox.run(RunOpts::simple("none", "{\"items\":[\"unused\"]}", None));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("gallery-gate: FAIL tree-nondeterministic"),
+        "stderr:\n{stderr}"
+    );
+    assert!(
+        stdout.contains("gallery-gate: tree sha256 run1=none run2=none"),
+        "stdout:\n{stdout}"
+    );
+    assert!(!sandbox.out_dir.join("tree-1.json").exists());
+    assert!(!sandbox.out_dir.join("tree-2.json").exists());
+}
+
+#[test]
+fn gallery_gate_fails_when_run_2_omits_tree_json_despite_matching_stale_tree_2() {
+    let sandbox = GateSandbox::new("stale-run2");
+    let fresh_json = "{\"items\":[\"same-commit\"]}";
+    sandbox.seed_out("tree-2.json", &format!("{fresh_json}\n"));
+    sandbox.commit_product_marker("head", "head");
+
+    let output = sandbox.run(RunOpts::simple("only-run-1", fresh_json, None));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("gallery-gate: FAIL tree-nondeterministic"),
+        "stderr:\n{stderr}"
+    );
+    assert!(stdout.contains("run2=none"), "stdout:\n{stdout}");
+    assert!(sandbox.out_dir.join("tree-1.json").exists());
+    assert!(!sandbox.out_dir.join("tree-2.json").exists());
+}
+
+#[test]
+fn gallery_gate_fails_when_run_1_omits_tree_json_despite_matching_stale_tree_1() {
+    let sandbox = GateSandbox::new("stale-run1");
+    let fresh_json = "{\"items\":[\"same-commit\"]}";
+    sandbox.seed_out("tree-1.json", &format!("{fresh_json}\n"));
+    sandbox.commit_product_marker("head", "head");
+
+    let output = sandbox.run(RunOpts::simple("only-run-2", fresh_json, None));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("gallery-gate: FAIL tree-nondeterministic"),
+        "stderr:\n{stderr}"
+    );
+    assert!(stdout.contains("run1=none"), "stdout:\n{stdout}");
+    assert!(!sandbox.out_dir.join("tree-1.json").exists());
+    assert!(sandbox.out_dir.join("tree-2.json").exists());
+}
+
+#[test]
+fn gallery_gate_returns_unavailable_and_clears_stale_tree_when_run_2_exits_without_result_line() {
+    let sandbox = GateSandbox::new("stale-run2-silent");
+    let fresh_json = "{\"items\":[\"same-commit\"]}";
+    sandbox.seed_out("tree-1.json", &format!("{fresh_json}\n"));
+    sandbox.seed_out("tree-2.json", &format!("{fresh_json}\n"));
+    sandbox.seed_out(
+        "check-2.log",
+        "gallery check: items=1 rendered=1 entries=1 screens=1/6 viewports=1 themes=1 reduced=0 failed=0 render_ms=1 process_ms=1 scale=2\n",
+    );
+    sandbox.commit_product_marker("head", "head");
+
+    let output = sandbox.run(RunOpts::simple("run2-silent-exit", fresh_json, None));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    assert_eq!(
+        output.status.code(),
+        Some(3),
+        "stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("gallery-gate: FAIL tree-nondeterministic"),
+        "stderr:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("gallery-gate: unavailable"),
+        "stderr:\n{stderr}"
+    );
+    assert!(stdout.contains("run2=none"), "stdout:\n{stdout}");
+    assert!(sandbox.out_dir.join("tree-1.json").exists());
+    assert!(!sandbox.out_dir.join("tree-2.json").exists());
+}
+
+#[test]
+fn gallery_gate_fails_closed_when_diff_fails_or_omits_sheet() {
+    let sandbox_fail = GateSandbox::new("diff-fail");
+    let out_fail = sandbox_fail.run(RunOpts {
+        args: &["--only", "*"],
+        write_mode: "both",
+        fresh_json: "{\"items\":[\"a\"]}",
+        base_json: None,
+        diff_mode: "fail",
+        observe_log: None,
+        build_log: None,
+        diff_log: None,
+        apply_log: None,
+        check_log: None,
+    });
+    let fail_stdout = String::from_utf8_lossy(&out_fail.stdout);
+    assert_eq!(out_fail.status.code(), Some(1), "stdout:\n{fail_stdout}");
+    assert!(
+        fail_stdout.contains("verdict=fail"),
+        "stdout:\n{fail_stdout}"
+    );
+
+    let sandbox_omit = GateSandbox::new("diff-omit");
+    let head_sha = sandbox_omit.git_head_sha();
+    let stale_sheet_dir = sandbox_omit.target_dir.join(&head_sha).join("sheet");
+    fs::create_dir_all(&stale_sheet_dir).expect("create stale sheet dir");
+    fs::write(
+        stale_sheet_dir.join("sheet.json"),
+        "{\"verdict\":\"stale\"}\n",
+    )
+    .expect("seed stale sheet.json");
+    fs::write(
+        stale_sheet_dir.join("index.html"),
+        "<html><body>stale</body></html>\n",
+    )
+    .expect("seed stale index.html");
+
+    let out_omit = sandbox_omit.run(RunOpts {
+        args: &["--only", "*"],
+        write_mode: "both",
+        fresh_json: "{\"items\":[\"a\"]}",
+        base_json: None,
+        diff_mode: "omit-sheet",
+        observe_log: None,
+        build_log: None,
+        diff_log: None,
+        apply_log: None,
+        check_log: None,
+    });
+    let omit_stdout = String::from_utf8_lossy(&out_omit.stdout);
+    let omit_stderr = String::from_utf8_lossy(&out_omit.stderr);
+    assert_eq!(
+        out_omit.status.code(),
+        Some(1),
+        "stdout:\n{omit_stdout}\nstderr:\n{omit_stderr}"
+    );
+    assert!(
+        omit_stdout.contains("verdict=fail"),
+        "stdout:\n{omit_stdout}"
+    );
+    assert!(
+        omit_stderr.contains("did not emit verdict and sheet outputs"),
+        "stderr:\n{omit_stderr}"
+    );
+    assert!(!stale_sheet_dir.join("sheet.json").exists());
+    assert!(!stale_sheet_dir.join("index.html").exists());
 }
 
 #[test]

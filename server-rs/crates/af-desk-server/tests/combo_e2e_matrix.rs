@@ -36,10 +36,11 @@ mod phone_push_events;
 
 use common::fake_provider::{FakeCliMode, FakeCliSpec, build_universal_fake_cli, write_executable};
 use common::matrix::{
-    BotOriginAxis, CancelSurface, D1Fault, D2aFault, D2bFault, D3aFault, D3bGate, RoomModeAxis,
-    RoomSendMode, SafetyPin, SessionAutonomy, SessionRoleAxis, SessionTrigger, WhenBusyMode,
+    BotOriginAxis, CancelSurface, D1Fault, D2aFault, D2bFault, D3aFault, D3bGate, HarnessClass,
+    RoomModeAxis, RoomSendMode, SafetyPin, SessionAutonomy, SessionRoleAxis, SessionTrigger,
+    TOTAL_MATRIX_ROWS, TOTAL_PAIRWISE_ROWS, TOTAL_PIN_ROWS, WhenBusyMode, WorkflowAxis,
     class_a_safety_pins, d1_pairwise_rows, d2a_pairwise_rows, d2b_pairwise_rows, d3a_pairwise_rows,
-    d3b_pairwise_rows,
+    d3b_pairwise_rows, verify_production_enum_exhaustiveness,
 };
 use common::sandbox_env::{
     CLOSED_LOOPBACK_PROXY_URL, FORBIDDEN_ENV_PREFIXES, SANDBOX_TOKEN, SandboxError, SandboxHarness,
@@ -310,6 +311,55 @@ async fn harness_rejects_non_loopback_host() {
     assert_eq!(st, StatusCode::OK);
     assert!(snap["providers"].is_array());
     harness.shutdown().await;
+}
+
+#[test]
+fn axis_enums_are_exhaustive_and_pins_are_class_a() {
+    verify_production_enum_exhaustiveness();
+    assert_eq!((WorkflowAxis::ALL.len(), CancelSurface::ALL.len()), (9, 2));
+    for role in SessionRoleAxis::ALL {
+        assert_eq!(
+            role.to_tool_profile(),
+            match role {
+                SessionRoleAxis::Orchestrator => ToolProfile::ReadOnlyExplorer,
+                SessionRoleAxis::Task => ToolProfile::WriteWorker,
+            }
+        );
+    }
+
+    let pins = class_a_safety_pins();
+    let (mut t1, mut t1_clamped, mut t2, mut t2_agy_ws, mut t3, mut t4, mut t5, mut t6, mut n1) =
+        (0usize, 0, 0, 0, 0, 0, 0, 0, 0);
+    for pin in &pins {
+        assert_eq!(pin.harness_class(), HarnessClass::ClassA);
+        match *pin {
+            SafetyPin::T1UnattendedClamp(_, _, clamped) => {
+                t1 += 1;
+                t1_clamped += usize::from(clamped);
+            }
+            SafetyPin::T2BotWriteMode(_, _, mode, agy_sandbox) => {
+                t2 += 1;
+                t2_agy_ws += usize::from(agy_sandbox && mode == BotWriteMode::WorkspaceWrite);
+            }
+            SafetyPin::T3BotEstop(_, _) => t3 += 1,
+            SafetyPin::T4CancelReap(_, _) => t4 += 1,
+            SafetyPin::T5FactoryAutonomyIndependence(_, _) => t5 += 1,
+            SafetyPin::T6AfRunDoneFailClosed(_, _) => t6 += 1,
+            SafetyPin::N1AgyAfDelegationRefused(p) => {
+                assert_eq!(p, SupportedProvider::Agy);
+                n1 += 1;
+            }
+        }
+    }
+    assert_eq!(
+        (t1, t1_clamped, t2, t2_agy_ws, t3, t4, t5, t6, n1),
+        (12, 9, 18, 3, 9, 6, 16, 6, 1)
+    );
+    assert_eq!(
+        (pins.len(), TOTAL_PAIRWISE_ROWS + pins.len()),
+        (TOTAL_PIN_ROWS, TOTAL_MATRIX_ROWS)
+    );
+    assert_eq!(TOTAL_MATRIX_ROWS, 138);
 }
 
 static CHILD_SEQ: AtomicU64 = AtomicU64::new(1);
