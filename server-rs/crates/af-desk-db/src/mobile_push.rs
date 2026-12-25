@@ -119,16 +119,16 @@ impl DeskDb {
         let platform = validate_platform(platform)?.to_string();
         let token = validate_push_token(token)?.to_string();
         let now = now_millis();
-        let (qh_enabled, qh_start, qh_end, qh_timezone) = match &quiet_hours {
-            Some(qh) => (
-                Some(i64::from(qh.enabled)),
-                Some(qh.start.as_str()),
-                Some(qh.end.as_str()),
-                Some(qh.timezone.as_str()),
-            ),
-            None => (None, None, None, None),
-        };
         self.with_conn(|conn| {
+            let (qh_enabled, qh_start, qh_end, qh_timezone) = match &quiet_hours {
+                Some(qh) => (
+                    Some(i64::from(qh.enabled)),
+                    Some(qh.start.as_str()),
+                    Some(qh.end.as_str()),
+                    Some(qh.timezone.as_str()),
+                ),
+                None => (None, None, None, None),
+            };
             conn.execute(
                 "INSERT INTO mobile_push_tokens (
                      device_id,
