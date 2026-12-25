@@ -956,6 +956,12 @@ async fn a_limit_that_cannot_resume_says_why_for_every_provider() {
         assert_eq!(stored.as_str().map(|_| time(stored)), reset, "{id}");
         checks.push((sid, "reset_unknown"));
     }
+
+    desk.limit_until(Some(in_one_hour()));
+    desk.set_auto_retry(false).await;
+    let (sid, _) = desk.limited_chat(id).await;
+    desk.set_auto_retry(true).await;
+    checks.push((sid, "setting_off"));
     let refs: Vec<(&str, &str, &str)> = checks
         .iter()
         .map(|(sid, reason)| (sid.as_str(), *reason, id))
