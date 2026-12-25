@@ -41,11 +41,13 @@ class SendOnceServerTest : WiringServerCase() {
         private val listener = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))
         private val sockets = CopyOnWriteArrayList<Socket>()
         private val sendRequest = Regex("POST /api/sessions/[^ /]+/messages ")
+        private val clientMessageIdPattern = Regex("\"clientMessageId\"\\s*:\\s*\"([^\"]+)\"")
         val url = "http://127.0.0.1:${listener.localPort}"
         private val ownHost = "Host: 127.0.0.1:${listener.localPort}\r\n"
         private val serverHost = "Host: 127.0.0.1:$upstreamPort\r\n"
         val posts = AtomicInteger()
         val responsesToLose = AtomicInteger()
+        val clientMessageIds = CopyOnWriteArrayList<String>()
 
         init {
             thread(isDaemon = true) {
@@ -60,12 +62,24 @@ class SendOnceServerTest : WiringServerCase() {
             sockets += client
             sockets += server
             val losing = AtomicBoolean(false)
+            val requestBuffer = StringBuilder()
+            var awaitingClientMessageId = false
             thread(isDaemon = true) {
                 pump(client, server) { chunk ->
                     val request = String(chunk, Charsets.ISO_8859_1)
                     if (sendRequest.containsMatchIn(request)) {
                         posts.incrementAndGet()
+                        requestBuffer.setLength(0)
+                        awaitingClientMessageId = true
                         if (responsesToLose.getAndUpdate { maxOf(it - 1, 0) } > 0) losing.set(true)
+                    }
+                    if (awaitingClientMessageId) {
+                        requestBuffer.append(request)
+                        clientMessageIdPattern.find(requestBuffer)?.let { match ->
+                            clientMessageIds += match.groupValues[1]
+                            awaitingClientMessageId = false
+                            requestBuffer.setLength(0)
+                        }
                     }
                     request.replace(ownHost, serverHost).toByteArray(Charsets.ISO_8859_1)
                 }
@@ -259,5 +273,54 @@ class SendOnceServerTest : WiringServerCase() {
         assertEquals(3, phone.turns())
         File(root, "release").writeText("")
         await { sqlite("SELECT COUNT(*) FROM turns WHERE session_id='${phone.sessionId}' AND status IN ('running','starting','queued');") == "0" }
+    }
+
+    @Test
+    fun returningFromAnotherConversationResendsWithTheSameClientMessageId() {
+        answerEveryTurn()
+        val phone = Phone("대화 A")
+        val otherSessionId = createSession("대화 B")
+        phone.open()
+        phone.link.responsesToLose.set(Int.MAX_VALUE)
+
+        phone.type("안녕")
+        phone.tapSend()
+        assertTrue(phone.conversation.state.value.errorMessage != null)
+        assertEquals("안녕", phone.conversation.state.value.inputText)
+        val firstPosts = phone.link.posts.get()
+        assertTrue("posts=$firstPosts", firstPosts >= 1)
+        assertEquals(firstPosts, phone.link.clientMessageIds.size)
+
+        phone.link.responsesToLose.set(0)
+        compose.runOnIdle { phone.conversation.openSession(otherSessionId) }
+        await {
+            phone.conversation.state.value.session?.sessionId == otherSessionId &&
+                !phone.conversation.state.value.isLoading
+        }
+        assertEquals("", phone.conversation.state.value.inputText)
+
+        compose.runOnIdle { phone.conversation.openSession(phone.sessionId) }
+        await {
+            phone.conversation.state.value.session?.sessionId == phone.sessionId &&
+                !phone.conversation.state.value.isLoading
+        }
+        assertEquals("안녕", phone.conversation.state.value.inputText)
+        phone.tapSend()
+
+        val totalPosts = phone.link.posts.get()
+        assertTrue("posts=$totalPosts", totalPosts > firstPosts)
+        assertEquals(totalPosts, phone.link.clientMessageIds.size)
+        assertEquals(1, phone.link.clientMessageIds.distinct().size)
+        assertEquals(1, phone.turns())
+        assertEquals(
+            1,
+            sqlite("SELECT COUNT(*) FROM items WHERE session_id='${phone.sessionId}' AND kind='user_message';").toInt(),
+        )
+        assertEquals(
+            phone.link.clientMessageIds.first(),
+            sqlite("SELECT json_extract(data, '$.clientMessageId') FROM items WHERE session_id='${phone.sessionId}' AND kind='user_message';"),
+        )
+        assertEquals(null, phone.conversation.state.value.errorMessage)
+        assertEquals("", phone.conversation.state.value.inputText)
     }
 }
