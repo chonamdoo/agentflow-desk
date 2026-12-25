@@ -158,6 +158,19 @@ describe("handing an answer to the PM", () => {
     );
   });
 
+  it("asks for the same work once when the answer was lost and the menu is opened again", async () => {
+    const { client, session, send } = await setup();
+    send.mockRejectedValueOnce(new TypeError("Failed to fetch"));
+    await showMenu(client, session);
+    fireEvent.click(screen.getByRole("menuitem", { name: "새 작업으로 맡기기" }));
+    await waitFor(() => expect(toast.error).toHaveBeenCalledTimes(1));
+    fireEvent.keyDown(screen.getByRole("button", { name: "답변 더 보기" }), { key: "Enter" });
+    fireEvent.click(await screen.findByRole("menuitem", { name: "새 작업으로 맡기기" }));
+    await waitFor(() => expect(send).toHaveBeenCalledTimes(2));
+    expect(send.mock.calls[1]?.[4]?.clientMessageId).toBe(send.mock.calls[0]?.[4]?.clientMessageId);
+    expect(send.mock.calls[0]?.[4]?.clientMessageId).toBeTruthy();
+  });
+
   it.each(["sent", "failed"] as const)(
     "says nothing to someone who signed in after a request that %s",
     async (end) => {

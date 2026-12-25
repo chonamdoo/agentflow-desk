@@ -404,6 +404,7 @@ export interface OrchestrationApi {
     projectId: string | null,
     input: UserInputInit,
     whenBusy?: "queue" | "steer" | "reject",
+    opts?: { clientMessageId?: string },
   ): Promise<RoleMessageResponse>;
   sendHomeProjectRequest(req: HomeProjectRequestInput): Promise<HomeProjectRequestResult>;
   confirmHomeProjectRequest(

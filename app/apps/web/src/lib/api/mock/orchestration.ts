@@ -156,10 +156,10 @@ export function mockOrchestration(world: MockWorld, deps: Deps): OrchestrationPa
         throw new Error("Batch not found");
       },
       ensure: (role, projectId) => delay(ensure(role, projectId)),
-      async send(role, projectId, input, whenBusy = "queue") {
+      async send(role, projectId, input, whenBusy = "queue", opts) {
         const session = ensure(role, projectId);
         // Like the server: a message to a busy role session waits in its queue.
-        await deps.sendMessage(session.id, input, whenBusy === "steer" ? "steer" : "queue");
+        await deps.sendMessage(session.id, input, whenBusy === "steer" ? "steer" : "queue", opts);
         return { sessionId: session.id, status: "sent" };
       },
       async sendHomeProjectRequest(req) {

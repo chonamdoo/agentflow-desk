@@ -1,10 +1,12 @@
 import { create } from "zustand";
+import { shouldPreserveClientMessageIdOnError } from "@/lib/client-message-id";
 import {
   type FileEntry,
   formatReviewMessage,
   type ReviewRange,
   sameRange,
 } from "@/lib/diff-review";
+import { getComposerDraftAuthEpoch, useComposerDraftAuthEpoch } from "./composer-draft-storage";
 
 /** A line comment drafted in the Diff panel, waiting to be sent to the agent. */
 export interface ReviewComment {
@@ -220,6 +222,7 @@ export const useDiffReviewStore = create<DiffReviewState>()((set, get) => {
         empty: list.filter(isBlank).map((c) => c.id),
       };
       const text = formatReviewMessage(saved.map((c) => ({ ...c, range: currentRange(c) })));
+      const epoch = getComposerDraftAuthEpoch();
       const existingKey = state.pendingKeys[sessionId];
       const clientMessageId = existingKey?.text === text ? existingKey.id : nextClientMessageId();
       set((s) => ({
@@ -229,7 +232,12 @@ export const useDiffReviewStore = create<DiffReviewState>()((set, get) => {
       try {
         await deliver(text, clientMessageId);
       } catch (error) {
-        set((s) => ({ sending: without(s.sending, sessionId) }));
+        const keep =
+          epoch === getComposerDraftAuthEpoch() && shouldPreserveClientMessageIdOnError(error);
+        set((s) => ({
+          sending: without(s.sending, sessionId),
+          pendingKeys: keep ? s.pendingKeys : without(s.pendingKeys, sessionId),
+        }));
         throw error;
       }
       set((s) => ({
@@ -243,4 +251,8 @@ export const useDiffReviewStore = create<DiffReviewState>()((set, get) => {
       return "sent";
     },
   };
+});
+
+useComposerDraftAuthEpoch.subscribe(() => {
+  useDiffReviewStore.setState({ pendingKeys: {} });
 });

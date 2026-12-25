@@ -12,6 +12,10 @@ import { ArchivedRoleNotice, isArchivedRole } from "@/components/orchestration/s
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useClient } from "@/lib/api";
+import {
+  createClientMessageId,
+  shouldPreserveClientMessageIdOnError,
+} from "@/lib/client-message-id";
 import { useI18n } from "@/lib/i18n";
 import {
   createOfflineApiError,
@@ -60,17 +64,33 @@ function FollowupChips({
   const setText = useComposerStore((s) => s.setText);
   const focus = useComposerStore((s) => s.focus);
   const sendInFlightRef = useRef(false);
+  const failedIdsRef = useRef<Map<string, string>>(new Map());
   const send = useMutation({
     networkMode: "always",
     retry: false,
-    mutationFn: (prompt: string) => {
+    mutationFn: ({
+      prompt,
+      clientMessageId,
+    }: {
+      prompt: string;
+      key: string;
+      clientMessageId: string;
+    }) => {
       if (isClientDisconnected()) {
         return Promise.reject(createOfflineApiError(lang));
       }
-      return client.sendMessage(sessionId, { text: prompt }, "send");
+      return client.sendMessage(sessionId, { text: prompt }, "send", { clientMessageId });
     },
-    onSuccess: () => useUiStore.getState().setAccountBlocked(sessionId, undefined),
-    onError: (e) => {
+    onSuccess: (_data, { key }) => {
+      failedIdsRef.current.delete(key);
+      useUiStore.getState().setAccountBlocked(sessionId, undefined);
+    },
+    onError: (e, { key, clientMessageId }) => {
+      if (shouldPreserveClientMessageIdOnError(e)) {
+        failedIdsRef.current.set(key, clientMessageId);
+      } else {
+        failedIdsRef.current.delete(key);
+      }
       if (reportAccountUnavailable(queryClient, sessionId, accountId, e)) return;
       toast.error(t("role.sendError"), { description: e.message });
     },
@@ -94,9 +114,12 @@ function FollowupChips({
                 toast.error(t("role.sendError"), { description: offlineActionErrorMessage(lang) });
                 return;
               }
+              const key = `${sessionId}\0${s.prompt}`;
+              const clientMessageId = failedIdsRef.current.get(key) ?? createClientMessageId();
+              failedIdsRef.current.delete(key);
               sendInFlightRef.current = true;
               onSent?.();
-              send.mutate(s.prompt);
+              send.mutate({ prompt: s.prompt, key, clientMessageId });
             } else {
               setText(sessionId, s.prompt);
               focus();
