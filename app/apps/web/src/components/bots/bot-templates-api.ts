@@ -7,6 +7,8 @@ import {
   type BotTemplateListingV1,
   type BringItOverSource,
   type FromALinkPreviewResult,
+  type ParsedSchedule,
+  ParsedScheduleSchema,
   type RoutineSafeDryRunResult,
   RoutineSafeDryRunResultSchema,
   type WorkBoardBucket,
@@ -442,6 +444,32 @@ export async function runBotRoutineSafeDryRun(
   }
 }
 
+export async function runBotRoutineNow(botId: string, routineId: string): Promise<void> {
+  const res = await fetch(
+    `${serverOrigin}/api/bots/${encodeURIComponent(botId)}/routines/${encodeURIComponent(routineId)}/run`,
+    {
+      method: "POST",
+      credentials: "include",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({}),
+    },
+  );
+  await readJsonPayload<unknown>(res);
+}
+
+export async function parseScheduleText(
+  text: string,
+  tzOffsetMinutes: number,
+): Promise<ParsedSchedule | null> {
+  const res = await fetch(`${serverOrigin}/api/schedules/parse`, {
+    method: "POST",
+    credentials: "include",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ text, tzOffsetMinutes }),
+  });
+  return ParsedScheduleSchema.safeParse(await readJsonPayload<unknown>(res)).data ?? null;
+}
+
 export type RoutineScheduleMode =
   | "daily"
   | "weekly"
@@ -474,6 +502,7 @@ export interface BotRoutineMutationInput {
     readonly timezone?: string;
   } | null;
   readonly critical?: boolean;
+  readonly deepDrill?: boolean;
   readonly skillIds?: readonly string[];
   readonly workflowId?: string | null;
 }

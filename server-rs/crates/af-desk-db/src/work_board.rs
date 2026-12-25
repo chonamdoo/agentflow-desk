@@ -664,7 +664,7 @@ mod tests {
 
     #[test]
     fn index_migration_applies_once_to_an_existing_database_and_keeps_its_rows() {
-        const NAME: &str = "20261222060000_work_board_indexes";
+        const NAME: &str = "20261225030000_work_board_indexes";
         let dir = std::env::temp_dir().join(format!("af-work-board-{}", crate::write::new_uuid()));
         let current = crate::test_support::migrations_dir();
         let before = dir.join("migrations-before");

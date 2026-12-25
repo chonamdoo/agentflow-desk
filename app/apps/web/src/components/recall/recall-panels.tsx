@@ -63,6 +63,7 @@ function Reason({
 }
 
 function When({ at }: { at: string }) {
+  const { lang } = useI18n();
   const date = new Date(at);
   const label = Number.isNaN(date.getTime()) ? at : date.toLocaleString();
   return (
@@ -71,7 +72,7 @@ function When({ at }: { at: string }) {
       title={at}
       className="font-mono text-3xs text-muted-foreground tabular-nums"
     >
-      {label} · {ago(at)}
+      {label} · {ago(at, lang)}
     </time>
   );
 }

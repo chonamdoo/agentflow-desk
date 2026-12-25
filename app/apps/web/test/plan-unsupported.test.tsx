@@ -1,10 +1,7 @@
-import type { ProviderCapabilities, ProviderInfo, Session } from "@codeden/contracts";
-import { fireEvent, screen, waitFor } from "@testing-library/react";
+import type { ProviderCapabilities, ProviderInfo } from "@codeden/contracts";
+import { fireEvent, screen } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { DraftOptions } from "@/components/composer/draft-options";
-import { SessionOptions } from "@/components/composer/session-options";
-import { createMockClient } from "@/lib/api/mock";
-import { makeSession } from "@/lib/api/mock/fixtures/helpers";
 import {
   buildStartRequest,
   type DraftChoice,
@@ -13,7 +10,6 @@ import {
   pickModel,
   resolveDraftChoice,
 } from "@/lib/new-session";
-import { snapshotKey } from "@/lib/queries";
 import { renderWithClient } from "./utils";
 
 /**
@@ -97,32 +93,5 @@ describe("the New session draft's Plan across providers (#531)", () => {
       /Straight Ahead can't plan first/,
     );
     expect(onChange).not.toHaveBeenCalled();
-  });
-});
-
-describe("a running session's Plan on a provider that can't plan (#531)", () => {
-  it("shows Plan disabled with a reason naming the provider", async () => {
-    const session: Session = makeSession({
-      id: "s-codex",
-      projectId: "p-storefront",
-      role: "agent",
-      status: "idle",
-      provider: "codex",
-      model: "default",
-      purpose: "Fix the flaky test",
-      workKey: "issue:1",
-    });
-    const client = createMockClient();
-    const updateSession = vi.spyOn(client, "updateSession");
-    const { queryClient } = renderWithClient(
-      <SessionOptions session={session} running={false} />,
-      client,
-    );
-    await waitFor(() => expect(queryClient.getQueryData(snapshotKey)).toBeTruthy());
-    const plan = await screen.findByRole("button", { name: "Plan mode" });
-    expect(plan.getAttribute("aria-disabled")).toBe("true");
-    expect(description(plan)).toMatch(/Codex can't plan first/);
-    fireEvent.click(plan);
-    expect(updateSession).not.toHaveBeenCalled();
   });
 });

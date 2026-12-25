@@ -11,7 +11,8 @@ import {
   MergePrResponse,
   Notice,
   Overview,
-  ProjectStatus,
+  PlannedWorkflow,
+  ProjectStatusResponse,
   ProposedSwarmBatches,
   RemoveSessionWorktreeRequest,
   RemoveSessionWorktreeResponse,
@@ -75,6 +76,7 @@ const SwarmBatchStateSchema = z.enum([
 
 const SwarmBatchSliceDetailSchema = z.object({
   ref: z.string(),
+  composition: PlannedWorkflow.nullable().optional(),
   sliceId: z.string(),
   attemptCount: z.number().int().nonnegative(),
   state: z.string(),
@@ -318,10 +320,10 @@ export function httpOrchestrationApi(http: Fetcher): OrchestrationApi {
       get(`/projects/${enc(projectId)}/swarm/batches/${enc(batchId)}`, (v) =>
         SwarmBatchDetailSchema.parse(v),
       ),
-    decideBatch: (projectId, batchId, planSha, decision) =>
+    decideBatch: (projectId, batchId, planSha, decision, shown) =>
       post(
         `/projects/${enc(projectId)}/swarm/batches/${enc(batchId)}/${decision}`,
-        { planSha },
+        { planSha, ...shown },
         (v) => SwarmBatchDecision.parse(v),
       ),
     retryBatch: (projectId, batchId, planSha, sliceRefs) => {
@@ -348,7 +350,7 @@ export function httpOrchestrationApi(http: Fetcher): OrchestrationApi {
         StartFreshRoleResponse.parse(v),
       ),
     projectStatus: (id) =>
-      get(`/orchestration/projects/${enc(id)}/status`, (v) => ProjectStatus.parse(v)),
+      get(`/orchestration/projects/${enc(id)}/status`, (v) => ProjectStatusResponse.parse(v)),
     overview: () => get("/orchestration/overview", (v) => Overview.parse(v)),
     notices: (q = {}) => get(`/orchestration/notices${qs(q)}`, (v) => Notice.array().parse(v)),
   };

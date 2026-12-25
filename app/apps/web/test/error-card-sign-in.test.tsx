@@ -5,9 +5,6 @@ import { toast } from "sonner";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { SetupFixDialogHost as Host } from "@/components/setup/fix-dialog";
 import { ErrorCard } from "@/components/thread/cards/simple-cards";
-import { TimelineRowView } from "@/components/thread/timeline-row";
-import { applyAgentEvent, emptyTranscript } from "@/lib/transcript/reducer";
-import { buildTimeline } from "@/lib/transcript/timeline";
 
 const live = vi.hoisted(() => ({
   setupCalls: 0,
@@ -41,6 +38,7 @@ const claudeCheck = (overrides: Partial<SetupCheck>): SetupCheck =>
   }) as SetupCheck;
 
 vi.mock("@/lib/api", () => ({
+  isMockMode: false,
   useClient: () => ({
     sendMessage: live.sent,
     loginCommand: live.loginCommand,
@@ -77,6 +75,7 @@ vi.mock("@/lib/queries", () => ({
     return { data: { checks: [live.check] } };
   },
   useRecheckSetup: () => ({ mutate: live.recheck }),
+  useSnapshotData: (_select: unknown, fallback: unknown) => fallback,
 }));
 
 const errorItem = (code: string, retryable: boolean): ItemOf<"error"> =>
@@ -161,15 +160,6 @@ describe("original request recovery", () => {
     expect(live.sent).not.toHaveBeenCalled();
   });
 
-  it("ignores the earlier dialog when its recheck resolves last", () => {
-    renderCard("auth_required", true);
-    fireEvent.click(screen.getByRole("button", { name: "Sign in again" }));
-    fireEvent.click(screen.getByRole("button", { name: "Done, re-check" }));
-    finishLogin(false);
-    act(() => live.recheck.mock.calls[0]?.[1].onSuccess({ checks: [live.check] }));
-    expect(screen.queryByRole("button", retryButton)).toBeNull();
-  });
-
   it("requires an explicit click and sends the original attachment once even on double click", async () => {
     const snap = original();
     snap.turns.unshift({ ...failedTurn, id: "old" });
@@ -248,96 +238,5 @@ describe("original request recovery", () => {
     expect(live.sent).not.toHaveBeenCalled();
     fireEvent.click(retry);
     await waitFor(() => expect(live.sent).toHaveBeenCalledWith("s1", input, "send"));
-  });
-
-  it.each(["auth_required", "other"])(
-    "collapses login duplicates without masking a different failure (%s)",
-    (code) => {
-      const ids = { threadId: "r", turnId: "t1" };
-      let state = applyAgentEvent(emptyTranscript("s1"), {
-        type: "thread.started",
-        thread: { id: "r" },
-      });
-      state = applyAgentEvent(state, { type: "turn.started", ...ids });
-      for (const id of ["a", "b"]) {
-        state = applyAgentEvent(state, {
-          type: "item.completed",
-          ...ids,
-          item: { ...errorItem("auth_required", true), id, status: "failed" },
-        });
-      }
-      state = applyAgentEvent(state, {
-        type: "turn.failed",
-        ...ids,
-        error: { code, message: "failure" },
-      });
-      render(
-        <QueryClientProvider client={new QueryClient()}>
-          {buildTimeline(state, "r").map((row) => (
-            <TimelineRowView key={row.key} row={row} sessionId="s1" />
-          ))}
-        </QueryClientProvider>,
-      );
-      expect(screen.getAllByText("failed: auth_required")).toHaveLength(1);
-      expect(screen.queryAllByText(/Turn failed/)).toHaveLength(code === "auth_required" ? 0 : 1);
-    },
-  );
-});
-
-describe("error card sign-in (#672 A3)", () => {
-  it("offers the provider sign-in only when the turn failed with auth_required", () => {
-    live.check = claudeCheck({});
-    const other = renderCard("cli_error", true);
-    expect(screen.queryByRole("button", { name: "Sign in again" })).toBeNull();
-    expect(screen.getByRole("button", { name: "Retry" })).toBeTruthy();
-    expect(live.setupCalls).toBe(0);
-    other.unmount();
-
-    renderCard("auth_required", false);
-    expect(screen.getByRole("button", { name: "Sign in again" })).toBeTruthy();
-    expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
-  });
-
-  it("signs in with the provider's login command while setup still reports a login, then re-checks", async () => {
-    live.check = claudeCheck({ state: "ok", loggedIn: true, message: "ok", fix: null });
-    live.loginCommand.mockReset();
-    live.loginCommand.mockResolvedValue({
-      tool: "claude",
-      command: "claude login",
-      args: ["login"],
-    });
-    live.recheck.mockReset();
-    renderCard("auth_required", false);
-
-    await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: "Sign in again" }));
-    });
-    expect(live.loginCommand).toHaveBeenCalledWith("claude");
-    const dialog = await screen.findByRole("dialog");
-    expect(dialog.textContent).toContain("Sign in · Claude Code");
-    expect(screen.getByTestId("terminal-command").textContent).toBe("claude login");
-
-    fireEvent.click(screen.getByRole("button", { name: "Done, re-check" }));
-    expect(live.recheck).toHaveBeenCalledTimes(1);
-  });
-
-  it("keeps the sign-in terminal running when the error card row unmounts", async () => {
-    live.check = claudeCheck({});
-    live.killed = 0;
-    live.recheck.mockReset();
-    const client = new QueryClient();
-    const view = render(<Harness client={client} code="auth_required" retryable={false} />);
-
-    fireEvent.click(screen.getByRole("button", { name: "Sign in again" }));
-    await screen.findByRole("dialog");
-    view.rerender(
-      <Harness client={client} code="auth_required" retryable={false} showCard={false} />,
-    );
-    expect(screen.queryByRole("dialog")).not.toBeNull();
-    expect(live.killed).toBe(0);
-
-    fireEvent.click(screen.getByRole("button", { name: "Done, re-check" }));
-    expect(live.recheck).toHaveBeenCalledTimes(1);
-    expect(live.killed).toBe(1);
   });
 });

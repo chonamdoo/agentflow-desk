@@ -234,6 +234,14 @@ data class DashboardDecisionInputDto(
     val title: String,
     val reason: String? = null,
     val status: String? = null,
+    val evidenceLinks: List<DashboardEvidenceInputDto>? = null,
+)
+
+@Serializable
+data class DashboardEvidenceInputDto(
+    val kind: String,
+    val targetId: String,
+    val label: String,
 )
 
 @Serializable

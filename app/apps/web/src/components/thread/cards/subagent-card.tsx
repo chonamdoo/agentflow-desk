@@ -12,6 +12,7 @@ import { useShallow } from "zustand/react/shallow";
 import { subagentCostLines, subagentCostText } from "@/components/usage/format";
 import { useSubagentCost } from "@/components/usage/subagent-cost";
 import { subagentStatsParts, subagentStatsTitle } from "@/lib/format";
+import { useI18n } from "@/lib/i18n";
 import { threadItems } from "@/lib/transcript/reducer";
 import { cn } from "@/lib/utils";
 import { useLayoutStore } from "@/stores/layout";
@@ -51,13 +52,16 @@ export function SubagentCard({ item, sessionId }: { item: ItemOf<"subagent">; se
   const { line, steps } = useChildActivity(sessionId, item.childThreadId);
   const { cost, billing } = useSubagentCost(sessionId, item);
   const { canStop, stopPhase, requestStop } = useSubagentStop(sessionId, item);
+  const { lang, t } = useI18n();
   const running = item.status === "in_progress";
   const failed = item.status === "failed";
   const finished = item.status === "completed";
-  const endedLabel = finished ? "Finished" : failed ? "Failed" : "Cancelled";
+  const statusText = t(`status.subagent.${item.status}`);
   const costText = running ? null : subagentCostText(cost);
-  const stats = running ? [] : [...(costText ? [costText] : []), ...subagentStatsParts(item.stats)];
-  const title = [...subagentCostLines(cost, billing), subagentStatsTitle(item.stats)]
+  const stats = running
+    ? []
+    : [...(costText ? [costText] : []), ...subagentStatsParts(item.stats, lang)];
+  const title = [...subagentCostLines(cost, billing), subagentStatsTitle(item.stats, lang)]
     .filter(Boolean)
     .join("\n");
   const stopTargetLabel = item.description ?? item.agentType ?? "하위 작업";
@@ -108,7 +112,7 @@ export function SubagentCard({ item, sessionId }: { item: ItemOf<"subagent">; se
               <CircleSlash className="size-3 shrink-0 text-muted-foreground" />
             )}
             <span className={cn("truncate", running && "text-shine")}>
-              {running ? (line ?? "Starting…") : (item.summary ?? endedLabel)}
+              {running ? (line ?? statusText) : (item.summary ?? statusText)}
             </span>
             {stats.length > 0 ? (
               <span
