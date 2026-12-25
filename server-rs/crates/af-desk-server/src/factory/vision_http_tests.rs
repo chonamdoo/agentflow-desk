@@ -387,3 +387,225 @@ async fn vision_conditional_put_preserves_registered_alias_public_id_on_ok_and_4
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn archived_project_rejects_factory_writes_with_project_archived() {
+    let root = unique_temp_dir("archived-writes");
+    let repo = root.join("repo");
+    fs::create_dir_all(repo.join(".git")).expect("mkdir git");
+
+    let token = "factory-archived-token-0123456789abcdef";
+    let srv = spawn_server(test_config(&root, token), None)
+        .await
+        .expect("spawn server");
+    let port = srv.port();
+
+    let (st, _, created) = http_req_with_headers(
+        port,
+        token,
+        Method::POST,
+        "/api/projects",
+        &[],
+        Some(json!({ "name": "Archived Factory", "path": repo })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{created}");
+    let pid = created["project"]["id"]
+        .as_str()
+        .expect("project id")
+        .to_string();
+
+    let (st, _, settings_resp) = http_req_with_headers(
+        port,
+        token,
+        Method::PATCH,
+        "/api/settings",
+        &[],
+        Some(json!({ "factory": { "enabled": true } })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{settings_resp}");
+
+    let vision_path = format!("/api/projects/{pid}/vision");
+    let (st, _, initial_vision) = http_req_with_headers(
+        port,
+        token,
+        Method::PUT,
+        &vision_path,
+        &[],
+        Some(json!({ "vision": "# Initial\n" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{initial_vision}");
+    let rev0 = initial_vision["rev"].as_str().expect("rev0").to_string();
+
+    let (st, _, admitted) = http_req_with_headers(
+        port,
+        token,
+        Method::POST,
+        &format!("/api/projects/{pid}/factory/admit"),
+        &[],
+        Some(json!({ "workKey": "issue:1", "title": "Active item" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{admitted}");
+    let item_id = admitted["id"].as_str().expect("item id").to_string();
+
+    let state = srv.state();
+    let db = state.db.as_ref().expect("db");
+    db.archive_project(&pid).expect("archive project");
+
+    let cases: Vec<(Method, String, Option<Value>)> = vec![
+        (
+            Method::PUT,
+            format!("/api/projects/{pid}/autonomy"),
+            Some(json!({ "mode": "software_factory", "limits": { "dailyBudgetUsd": 5 } })),
+        ),
+        (
+            Method::POST,
+            format!("/api/projects/{pid}/factory/resume"),
+            None,
+        ),
+        (
+            Method::POST,
+            format!("/api/projects/{pid}/factory/tick"),
+            None,
+        ),
+        (
+            Method::POST,
+            format!("/api/projects/{pid}/factory/scout"),
+            None,
+        ),
+        (
+            Method::POST,
+            format!("/api/projects/{pid}/factory/admit"),
+            Some(json!({ "workKey": "issue:2", "title": "Blocked item" })),
+        ),
+        (
+            Method::POST,
+            format!("/api/projects/{pid}/factory/items/{item_id}/retry"),
+            Some(json!({})),
+        ),
+        (
+            Method::POST,
+            format!("/api/projects/{pid}/factory/items/{item_id}/dismiss"),
+            Some(json!({ "reason": "nope" })),
+        ),
+        (
+            Method::POST,
+            format!("/api/projects/{pid}/factory/items/{item_id}/spec"),
+            Some(json!({ "decision": "approve" })),
+        ),
+        (
+            Method::POST,
+            format!("/api/projects/{pid}/factory/items/{item_id}/spot-check"),
+            Some(json!({ "verdict": "looks_good" })),
+        ),
+        (
+            Method::POST,
+            format!("/api/projects/{pid}/factory/items/{item_id}/follow-ups/file"),
+            Some(json!({ "index": 0 })),
+        ),
+        (
+            Method::POST,
+            format!("/api/projects/{pid}/factory/items/{item_id}/follow-ups/dismiss"),
+            Some(json!({ "index": 0 })),
+        ),
+        (
+            Method::POST,
+            format!("/api/projects/{pid}/factory/items/{item_id}/spot-check/file-issue"),
+            Some(json!({})),
+        ),
+        (
+            Method::POST,
+            format!("/api/projects/{pid}/factory/set-type"),
+            Some(json!({ "itemId": item_id, "type": "bug" })),
+        ),
+        (
+            Method::POST,
+            format!("/api/projects/{pid}/factory/digest"),
+            Some(json!({})),
+        ),
+        (
+            Method::DELETE,
+            format!("/api/projects/{pid}/factory/lessons/lesson-1"),
+            None,
+        ),
+        (
+            Method::PUT,
+            vision_path.clone(),
+            Some(json!({
+                "vision": "# After Archive\n",
+                "expectedRev": rev0,
+                "path": "ALT_VISION.md"
+            })),
+        ),
+    ];
+
+    for (method, path, body) in cases {
+        let (status, _, resp) =
+            http_req_with_headers(port, token, method.clone(), &path, &[], body).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{method} {path}: {resp}");
+        assert_eq!(
+            resp["error"]["code"], "project_archived",
+            "{method} {path}: {resp}"
+        );
+    }
+
+    let (stop_st, _, stop_resp) = http_req_with_headers(
+        port,
+        token,
+        Method::POST,
+        &format!("/api/projects/{pid}/kill-switch"),
+        &[],
+        Some(json!({ "active": true })),
+    )
+    .await;
+    assert_eq!(stop_st, StatusCode::OK, "{stop_resp}");
+
+    let unstop_err = db
+        .set_project_kill_switch(&pid, false)
+        .expect_err("re-enable kill switch on archived project");
+    assert!(matches!(
+        unstop_err,
+        af_desk_db::DbError::Conflict {
+            code: "project_archived",
+            ..
+        }
+    ));
+
+    let vision_path_err = db
+        .set_project_vision_path(&pid, "ALT_VISION.md")
+        .expect_err("set vision path on archived project");
+    assert!(matches!(
+        vision_path_err,
+        af_desk_db::DbError::Conflict {
+            code: "project_archived",
+            ..
+        }
+    ));
+
+    assert_eq!(
+        fs::read_to_string(repo.join(".agent-flow/VISION.md")).expect("vision intact"),
+        "# Initial\n"
+    );
+    assert!(!repo.join("ALT_VISION.md").exists());
+
+    let (st, _, factory_state) = http_req_with_headers(
+        port,
+        token,
+        Method::GET,
+        &format!("/api/projects/{pid}/factory"),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{factory_state}");
+    let items = factory_state["items"].as_array().expect("items array");
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["id"], item_id);
+    assert_eq!(items[0]["stage"], "queued");
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
