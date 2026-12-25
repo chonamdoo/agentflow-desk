@@ -2215,6 +2215,89 @@ extension LiveRepositoryContractTests {
         XCTAssertEqual(MockDeskURLProtocol.recordedRequests().count, 1)
     }
 
+    func testCreateEmptyProjectChecksCodeAndMapsRefusalMessages() async throws {
+        let (repo, profiles) = try await makeRepository()
+        let current = await profiles.activeProfile()
+        let workspace = repo.workspace(for: try XCTUnwrap(current))
+
+        MockDeskURLProtocol.configure { request in
+            let url = try XCTUnwrap(request.url)
+            XCTAssertEqual(request.httpMethod, "POST")
+            XCTAssertEqual(url.path, "/api/projects/empty")
+            let body = try self.jsonBody(request)
+            XCTAssertEqual(body["name"] as? String, "우리 동네 지도")
+            XCTAssertNil(body["parentDir"])
+            let reply = #"{"code":0,"registration":{"project":{"id":"p-empty","path":"/home/me/AgentFlow/우리 동네 지도"}}}"#
+            return (try self.response(url), Data(reply.utf8))
+        }
+        let created = try await workspace.createEmpty(name: "우리 동네 지도")
+        XCTAssertEqual(created, WorkspaceClient.CreatedEmptyProject(id: "p-empty", path: "/home/me/AgentFlow/우리 동네 지도"))
+
+        MockDeskURLProtocol.configure { request in
+            let url = try XCTUnwrap(request.url)
+            let body = try self.jsonBody(request)
+            XCTAssertEqual(body["name"] as? String, "alpha")
+            XCTAssertEqual(body["parentDir"] as? String, "/tmp/work")
+            return (try self.response(url), Data(#"{"code":2,"stderr":"af: project_moved"}"#.utf8))
+        }
+        do {
+            _ = try await workspace.createEmpty(name: "alpha", parentDir: "  /tmp/work  ")
+            XCTFail("code가 0이 아닌 응답을 성공으로 처리했습니다.")
+        } catch {
+            XCTAssertEqual(WorkspaceClient.emptyProjectErrorMessage(for: error), "af: project_moved")
+            XCTAssertFalse(WorkspaceClient.isProjectFolderExists(error))
+        }
+
+        MockDeskURLProtocol.configure { request in
+            let url = try XCTUnwrap(request.url)
+            let reply = #"{"code":0,"registration":{"project":{"id":"p-blocked","path":"/home/me/AgentFlow/alpha"},"kit":{"action":"blocked"}}}"#
+            return (try self.response(url), Data(reply.utf8))
+        }
+        do {
+            _ = try await workspace.createEmpty(name: "alpha")
+            XCTFail("kit이 blocked인 응답을 성공으로 처리했습니다.")
+        } catch DomainError.serverRefused(let code, _) {
+            XCTAssertEqual(code, "kit_upgrade_blocked")
+        }
+
+        let cases: [(Int, String)] = [
+            (400, "invalid_project_name"),
+            (400, "project_folder_unavailable"),
+            (409, "project_folder_exists"),
+            (503, "git_not_found"),
+            (403, "project_add_restricted"),
+            (403, "forbidden")
+        ]
+        var messages = Set<String>()
+        for (status, code) in cases {
+            MockDeskURLProtocol.configure { request in
+                let url = try XCTUnwrap(request.url)
+                let reply = #"{"error":{"code":"\#(code)","message":"raw"}}"#
+                return (try self.response(url, status), Data(reply.utf8))
+            }
+            do {
+                _ = try await workspace.createEmpty(name: "alpha")
+                XCTFail("\(code) 오류를 실패로 처리하지 못했습니다.")
+            } catch {
+                let message = WorkspaceClient.emptyProjectErrorMessage(for: error)
+                XCTAssertNotEqual(message, WorkspaceClient.emptyProjectFallbackMessage)
+                XCTAssertTrue(messages.insert(message).inserted, "중복 오류 문구: \(code)")
+                XCTAssertEqual(WorkspaceClient.isProjectFolderExists(error), code == "project_folder_exists")
+            }
+        }
+
+        MockDeskURLProtocol.configure { request in
+            let url = try XCTUnwrap(request.url)
+            return (try self.response(url, 500), Data(#"{"error":{"code":"future_unknown_code","message":"internal"}}"#.utf8))
+        }
+        do {
+            _ = try await workspace.createEmpty(name: "alpha")
+            XCTFail("모르는 오류 코드를 실패로 처리하지 못했습니다.")
+        } catch {
+            XCTAssertEqual(WorkspaceClient.emptyProjectErrorMessage(for: error), WorkspaceClient.emptyProjectFallbackMessage)
+        }
+    }
+
     func testArchiveAndSearchDoNotMixProjectsOrLoseKoreanQuery() async throws {
         let (repo, profiles) = try await makeRepository()
         let current = await profiles.activeProfile()
