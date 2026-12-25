@@ -167,6 +167,7 @@ import {
   toneSurfaceStyle,
 } from "./bot-design-tokens";
 import { BotForgottenMemory } from "./bot-forgotten-memory";
+import { BotHelpersPanel } from "./bot-helpers-panel";
 import { BotMemoryPanel } from "./bot-memory-panel";
 import { BotMessageMenu, type BotMessageMenuTarget, messageMenuPlace } from "./bot-message-menu";
 import { BotMessageSearch, type BotMessageSearchHandle } from "./bot-message-search";
@@ -6780,6 +6781,13 @@ export function BotWorkspace({
                   answer={activeBot.answer}
                   estopActive={changesLocked}
                   onAnswerChanged={onRefreshWorkspace}
+                />
+
+                <BotHelpersPanel
+                  key={`helpers:${activeBot.botId}`}
+                  botId={activeBot.botId}
+                  readOnly={changesLocked || bootHold}
+                  onSaved={() => onRefreshWorkspace?.()}
                 />
 
                 <details

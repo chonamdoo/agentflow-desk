@@ -352,6 +352,35 @@ async fn conversation_with_unfinished_work_is_not_deleted() {
     database(&root)
         .execute_batch(&session_row("s-child", "'s-parent'", "idle"))
         .expect("seed child");
+    seed_conversation(&root, "s-origin");
+    let derived = [
+        (
+            "s-fork",
+            "s-origin",
+            r#"{"sessionId":"s-origin","checkpoint":null,"kind":"fork"}"#,
+        ),
+        (
+            "s-side",
+            "s-origin",
+            r#"{"sessionId":"s-origin","checkpoint":null,"kind":"side_chat"}"#,
+        ),
+        ("s-old-fork", "s-origin", "s-origin"),
+        (
+            "s-beside-task",
+            "s-parent",
+            r#"{"sessionId":"s-parent","checkpoint":null,"kind":"side_chat"}"#,
+        ),
+    ];
+    for (id, parent, forked_from) in derived {
+        seed_conversation(&root, id);
+        change(
+            &root,
+            &format!(
+                "UPDATE sessions SET parent_session_id = '{parent}', forked_from = '{forked_from}'
+                 WHERE id = '{id}';"
+            ),
+        );
+    }
 
     for (id, _, code) in cases {
         let (status, body) = http(
@@ -392,6 +421,13 @@ async fn conversation_with_unfinished_work_is_not_deleted() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = delete(server.port(), "s-origin").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    for (id, _, _) in derived {
+        let path = format!("/api/sessions/{id}");
+        let (status, body) = http(server.port(), Method::GET, &path, None).await;
+        assert_eq!(status, StatusCode::OK, "{id}: {body}");
+    }
     server.shutdown().await;
     let _ = fs::remove_dir_all(root);
 }
@@ -644,7 +680,26 @@ async fn conversation_bound_to_a_run_is_deleted_only_when_the_run_is_over() {
         refusal(port, &root, "s-unseen").await,
         "session_af_run_unverified"
     );
-    for id in ["s-done", "s-aborted"] {
+    seed_conversation(&root, "s-unbound");
+    change(
+        &root,
+        r#"UPDATE sessions SET project_id = 'p-run', start_meta = '{"af_run":"run-live"}'
+           WHERE id = 's-unbound';"#,
+    );
+    let claimed = "af:p-run:card:kind";
+    seed_conversation(&root, claimed);
+    change(
+        &root,
+        &format!(
+            "UPDATE sessions SET project_id = 'p-run', start_meta = '{{\"af_run\":\"run-done\"}}'
+                 WHERE id = '{claimed}';"
+        ),
+    );
+    assert_eq!(
+        refusal(port, &root, claimed).await,
+        "session_af_run_unverified"
+    );
+    for id in ["s-done", "s-aborted", "s-unbound"] {
         let (status, body) = delete(port, id).await;
         assert_eq!(status, StatusCode::OK, "{id}: {body}");
     }

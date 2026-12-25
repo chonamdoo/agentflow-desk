@@ -8,6 +8,9 @@ use std::time::{Duration, Instant};
 
 use af_desk_db::DeskDb;
 use af_desk_db::mobile_push::MobilePushTokenRecord;
+use af_desk_db::personal_connections::actions::{
+    PERSONAL_APPROVAL_ID_PREFIX, PersonalActionActor, PersonalActionActorKind, device_scope_allows,
+};
 use bytes::Bytes;
 use chrono::{SecondsFormat, Utc};
 use http::{Method, StatusCode};
@@ -19,16 +22,19 @@ use tokio::process::Command;
 use tokio::sync::{broadcast, watch};
 use uuid::Uuid;
 
+use crate::approved_recall::RecallProjectScope;
 use crate::event_hub::Batch4State;
+use crate::features::read_api::registry::Registry;
+use crate::mobile_project_scope::bot_in_scope;
 use crate::oncall_repro::is_owner_approval_actor;
 use crate::routes_batch1::{db_error_response, run_db};
 use crate::routes_batch2::Batch2State;
 use crate::routes_batch2::network_mobile_config::{read_network_json, sanitize_network_response};
-use crate::routes_batch3::Batch3Context;
 use crate::routes_batch3::channels_ops::{BotTicketOp, handle_bot_ticket_route};
 use crate::routes_batch3::mobile_crypto::{
     is_valid_p256_spki_b64, sign_jwt_es256, sign_jwt_rs256, verify_p256_der_signature,
 };
+use crate::routes_batch3::{Batch3Context, skill_script_approvals};
 use crate::routes_wave0::json_response_opts;
 
 pub mod crypto {
@@ -759,6 +765,72 @@ impl MobileParityState {
     }
 }
 
+async fn phones_for_approval(
+    db: &Arc<DeskDb>,
+    b2: &Batch2State,
+    approval_id: &str,
+) -> HashSet<String> {
+    if !approval_id.starts_with(PERSONAL_APPROVAL_ID_PREFIX) {
+        return b2.live_mobile_device_ids();
+    }
+    let personal_id = approval_id.to_string();
+    let Ok(Some(scope)) = run_db(db, move |conn_db| {
+        conn_db.personal_approval_device_scope(&personal_id)
+    })
+    .await
+    else {
+        return HashSet::new();
+    };
+    b2.live_standard_mobile_device_ids()
+        .into_iter()
+        .filter(|session_id| {
+            let phone = PersonalActionActor {
+                kind: PersonalActionActorKind::MobileStandard,
+                actor: format!("mobile:standard:{session_id}"),
+                device_id: format!("mobile:{session_id}"),
+            };
+            device_scope_allows(&scope, &phone)
+        })
+        .collect()
+}
+
+async fn phones_allowed_for_bot(
+    db: &Arc<DeskDb>,
+    b2: &Batch2State,
+    phones: HashSet<String>,
+    bot_id: Option<&str>,
+) -> HashSet<String> {
+    let mut allowed = HashSet::new();
+    let mut limited = Vec::new();
+    for id in phones {
+        let Some(phone) = b2.verified_mobile_session_by_id(&id) else {
+            continue;
+        };
+        let scope = RecallProjectScope::from_allowed(Some(phone.allowed_project_ids));
+        if scope.is_restricted() {
+            limited.push((id, scope));
+        } else {
+            allowed.insert(id);
+        }
+    }
+    let Some(bot_id) = bot_id.filter(|_| !limited.is_empty()).map(str::to_string) else {
+        return allowed;
+    };
+    let in_project = run_db(db, move |conn_db| {
+        let aliases = Registry::aliases(conn_db)?;
+        let mut ids = Vec::new();
+        for (id, scope) in limited {
+            if bot_in_scope(conn_db, &aliases, &scope, &bot_id)? {
+                ids.push(id);
+            }
+        }
+        Ok(ids)
+    })
+    .await;
+    allowed.extend(in_project.unwrap_or_default());
+    allowed
+}
+
 pub fn spawn_push_dispatcher(
     db: Arc<DeskDb>,
     b2: Arc<Batch2State>,
@@ -794,7 +866,20 @@ pub fn spawn_push_dispatcher(
                             {
                                 let cfg = parity.push_config();
                                 if cfg.is_any_configured() {
-                                    let live = b2.live_mobile_device_ids();
+                                    let in_scope = skill_script_approvals::phones_in_scope(
+                                        &db,
+                                        &b2,
+                                        approval_id,
+                                    )
+                                    .await;
+                                    let phones: HashSet<String> =
+                                        phones_for_approval(&db, &b2, approval_id)
+                                            .await
+                                            .intersection(&in_scope)
+                                            .cloned()
+                                            .collect();
+                                    let bot_id = event.bot_id.as_deref();
+                                    let live = phones_allowed_for_bot(&db, &b2, phones, bot_id).await;
                                     let action_class = event
                                         .payload
                                         .get("actionClass")

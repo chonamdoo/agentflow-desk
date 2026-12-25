@@ -6027,3 +6027,6 @@ async fn queued_start_keeps_waiting_after_busy_and_at_capacity() {
     fx.tick_until_origin_runs("card:third").await;
     fx.shutdown_server().await;
 }
+
+#[path = "support/worker_autonomy_cap.rs"]
+mod worker_autonomy_cap;

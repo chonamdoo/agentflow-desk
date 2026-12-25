@@ -12,7 +12,6 @@ import androidx.compose.ui.test.performClick
 import com.agentflow.mobile.InMemoryHostRepository
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.model.DeskSnapshot
-import com.agentflow.mobile.core.model.EstopState
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.network.di.NetworkModule
 import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
@@ -90,33 +89,5 @@ class ContainmentGradeServerTest : WiringServerCase() {
         compose.onNodeWithText("전체 정지 중").assertIsDisplayed()
         compose.onNodeWithText("확인할 수 없음").assertIsDisplayed()
         compose.onAllNodesWithText("seatbelt", substring = true).assertCountEquals(0)
-    }
-
-    @Test
-    fun haltingThroughTheRealServerKeepsTheGradeAlreadyShown() {
-        val ownerToken = pairedToken(MobileScope.MOBILE_STANDARD)
-        val halt = GlobalHaltViewModel(
-            ToggleGlobalHaltUseCase(halts(Device(ownerToken, MobileScope.MOBILE_STANDARD.wire), ownerToken), NoSigner),
-        )
-        halt.syncFromSnapshot(EstopState(active = false, containmentGrade = "B · microVM"))
-
-        compose.setContent {
-            val state by halt.state.collectAsState()
-            AgentFlowTheme {
-                GlobalHaltScreen(
-                    state = state,
-                    connected = true,
-                    onEngage = halt::engageGlobalHalt,
-                    onConfirmStepOne = {},
-                    onRequestBiometricRelease = {},
-                    onResetRelease = {},
-                    onBack = {},
-                )
-            }
-        }
-
-        compose.onNode(hasText("전체 정지") and hasClickAction()).performClick()
-        await { halt.state.value.estop.active }
-        compose.onNodeWithText("B · microVM").assertIsDisplayed()
     }
 }

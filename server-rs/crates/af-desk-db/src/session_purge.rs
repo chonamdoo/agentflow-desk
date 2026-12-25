@@ -2,13 +2,13 @@ use std::path::Path;
 
 use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::migrate::{DbError, DeskDb};
 use crate::models::SessionRecord;
 use crate::pm_swarm::work::{DeleteWork, delete_work_on_conn};
 use crate::projection::ProjectionReader;
-use crate::read::get_session_on_conn;
+use crate::read::{get_session_on_conn, parse_forked_from};
 use crate::storage_maintenance::MAINTENANCE_BATCH_ROWS;
 use crate::write::{append_event_on_conn, now_millis, with_write_tx};
 
@@ -45,12 +45,25 @@ const SESSION_FLAG_NAMES: [&str; 7] = [
     "work_items_compact_pending",
 ];
 
-const SESSION_SCOPED_FLAG_NAMES: [&str; 4] = [
+const SESSION_SCOPED_FLAG_NAMES: [&str; 5] = [
     "session_login",
+    "bot_turn_login",
     "home_bound_turn",
     "queued_turn_prov",
     "turn_sender",
 ];
+
+const PERMISSION_START_META_KEYS: [&str; 7] = [
+    "elevationGrant",
+    "autonomyExplicit",
+    "blackbox",
+    "nodeKind",
+    "node_kind",
+    "executionKind",
+    "execution_kind",
+];
+
+const PERMISSION_ORIGIN_KEYS: [&str; 2] = ["sessionId", "kind"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeletedSession {
@@ -172,17 +185,16 @@ fn run_gate(
     data_dir: Option<&Path>,
     session: &SessionRecord,
 ) -> Result<RunGate, DbError> {
+    if !session.is_af_bound() {
+        return Ok(RunGate::Over);
+    }
     let run = session
-        .af_run_compat
+        .af_run
         .as_deref()
         .map(str::trim)
         .filter(|run| !run.is_empty());
     let Some(run) = run else {
-        return Ok(if session.is_af_bound() {
-            RunGate::Unverified
-        } else {
-            RunGate::Over
-        });
+        return Ok(RunGate::Unverified);
     };
     let project_path = match session.project_id.as_deref() {
         Some(id) => conn
@@ -217,7 +229,8 @@ fn unfinished_session_reason(
                  SELECT 1 FROM sessions
                  WHERE id = ?1 AND status IN ('queued', 'starting', 'running', 'waiting')
              ) OR EXISTS(
-                 SELECT 1 FROM turns WHERE session_id = ?1 AND status IN ('queued', 'running')
+                 SELECT 1 FROM turns
+                 WHERE session_id = ?1 AND status IN ('queued', 'starting', 'running', 'waiting')
              )",
         ),
         (
@@ -238,9 +251,7 @@ fn unfinished_session_reason(
         (
             "session_has_children",
             "남은 작업 대화가 있어요. 작업 대화를 먼저 지워 주세요",
-            "SELECT EXISTS(
-                 SELECT 1 FROM sessions WHERE parent_session_id = ?1 AND deleted_at IS NULL
-             )",
+            "SELECT forked_from FROM sessions WHERE parent_session_id = ?1 AND deleted_at IS NULL",
         ),
         (
             "session_has_running_check",
@@ -261,11 +272,40 @@ fn unfinished_session_reason(
         ),
     ];
     for (code, message, sql) in CHECKS {
-        if conn.query_row(sql, [session_id], |r| r.get::<_, bool>(0))? {
+        let held = if code == "session_has_children" {
+            has_task_child(conn, sql, session_id)?
+        } else {
+            conn.query_row(sql, [session_id], |r| r.get::<_, bool>(0))?
+        };
+        if held {
             return Ok(Some((code, message)));
         }
     }
     Ok(None)
+}
+
+fn has_task_child(conn: &Connection, sql: &str, session_id: &str) -> Result<bool, DbError> {
+    let mut stmt = conn.prepare(sql)?;
+    let origins = stmt
+        .query_map([session_id], |r| r.get::<_, Option<String>>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(origins.into_iter().any(|raw| {
+        !matches!(
+            parse_forked_from(raw)
+                .as_ref()
+                .and_then(|origin| origin.get("kind"))
+                .and_then(serde_json::Value::as_str),
+            Some("fork" | "side_chat")
+        )
+    }))
+}
+
+fn keep_keys(value: Option<Value>, keys: &[&str]) -> Option<String> {
+    let Some(Value::Object(mut map)) = value else {
+        return None;
+    };
+    map.retain(|key, _| keys.contains(&key.as_str()));
+    (!map.is_empty()).then(|| Value::Object(map).to_string())
 }
 
 pub(crate) fn hide_deleted_session_on_conn(
@@ -276,15 +316,33 @@ pub(crate) fn hide_deleted_session_on_conn(
     let at = DateTime::<Utc>::from_timestamp_millis(requested_ms)
         .unwrap_or_else(Utc::now)
         .to_rfc3339();
+    let (start_meta, forked_from) = conn
+        .query_row(
+            "SELECT start_meta, forked_from FROM sessions WHERE id = ?1",
+            [session_id],
+            |r| {
+                Ok((
+                    r.get::<_, Option<String>>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                ))
+            },
+        )
+        .optional()?
+        .unwrap_or_default();
+    let start_meta = keep_keys(
+        start_meta.and_then(|raw| serde_json::from_str(&raw).ok()),
+        &PERMISSION_START_META_KEYS,
+    );
+    let forked_from = keep_keys(parse_forked_from(forked_from), &PERMISSION_ORIGIN_KEYS);
     conn.execute(
         "UPDATE sessions
          SET deleted_at = COALESCE(deleted_at, ?2), archived_at = COALESCE(archived_at, ?3),
              ended_at = COALESCE(ended_at, ?3), status = 'archived', updated_at = ?3,
              title = NULL, purpose = '', work_key = '', scope = '{}', progress = NULL,
-             issue = NULL, resume_token = NULL, forked_from = NULL, start_meta = NULL,
+             issue = NULL, resume_token = NULL, forked_from = ?4, start_meta = ?5,
              result = NULL, start_error = NULL, checks = NULL, mcp_servers = NULL
          WHERE id = ?1",
-        params![session_id, requested_ms, at],
+        params![session_id, requested_ms, at, forked_from, start_meta],
     )?;
     delete_session_rows(conn, session_id, &SESSION_OWNED_TABLES)?;
     delete_session_flags(conn, session_id)?;
@@ -428,7 +486,9 @@ mod tests {
     use super::{hide_deleted_session_on_conn, purge_session_batch_on_conn};
     use crate::migrate::{DbError, DeskDb};
     use crate::test_support::migrations_dir;
+    use crate::write_sessions::TurnOrigin;
     use crate::write_usage::{CodexCumulativeContext, RecordTurnUsageInput};
+    use serde_json::json;
 
     #[test]
     fn worktree_sweep_leaves_deleted_conversations_alone() {
@@ -492,12 +552,16 @@ mod tests {
                 ..
             }
         ));
-        assert!(db.next_limit_resume().expect("scheduled").is_some());
+        assert!(
+            db.next_limit_resume_except(&[])
+                .expect("scheduled")
+                .is_some()
+        );
 
         db.with_conn(|conn| hide_deleted_session_on_conn(conn, "s-gone", 1_767_225_600_000))
             .expect("hide a restored conversation again");
 
-        assert_eq!(db.next_limit_resume().expect("next resume"), None);
+        assert_eq!(db.next_limit_resume_except(&[]).expect("next resume"), None);
         db.set_estop(true).expect("emergency stop");
     }
 
@@ -557,6 +621,32 @@ mod tests {
         db.delete_session("s-task", |_| None)
             .expect("delete work conversation");
 
+        let late = json!({ "text": "late" });
+        let writes = [
+            db.enqueue_session_message("s-task", &late, None, None)
+                .map(drop),
+            db.update_session("s-task", &json!({ "title": "late" }))
+                .map(drop),
+            db.append_session_turn_message("s-task", "interrupt", &late, TurnOrigin::Owner)
+                .map(drop),
+        ];
+        for write in writes {
+            assert!(
+                matches!(
+                    write,
+                    Err(DbError::NotFound {
+                        code: "session_not_found",
+                        ..
+                    })
+                ),
+                "{write:?}"
+            );
+        }
+        assert!(
+            db.session_owner_messages("s-task")
+                .expect("owner messages")
+                .is_empty()
+        );
         assert_eq!(
             db.pm_work_session_notes("s-task").expect("notes after"),
             Default::default()
@@ -670,6 +760,7 @@ mod tests {
             "home_bound_turn:s-gone:turn-1",
             "queued_turn_prov:s-gone:turn-1",
             "turn_sender:s-gone:turn-1",
+            "bot_turn_login:s-gone:turn-1",
             "completion_check_meta:chain-gone",
         ];
         let until_purge = ["codex_cum:s-gone:thread-1"];

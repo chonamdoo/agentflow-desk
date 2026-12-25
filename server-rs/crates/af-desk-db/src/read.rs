@@ -81,7 +81,7 @@ fn parse_started_by(raw: String) -> Value {
     crate::write_sessions::normalize_started_by_value(&parsed)
 }
 
-fn parse_forked_from(raw: Option<String>) -> Option<Value> {
+pub(crate) fn parse_forked_from(raw: Option<String>) -> Option<Value> {
     let raw = raw?;
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -587,6 +587,12 @@ impl DeskDb {
 
     pub fn get_session(&self, id: &str) -> Result<SessionRecord, DbError> {
         self.with_conn(|conn| get_session_on_conn(conn, id))
+    }
+
+    pub fn get_session_for_permission_cap(&self, id: &str) -> Result<SessionRecord, DbError> {
+        let any_session = SESSION_SELECT.replacen(" WHERE deleted_at IS NULL", "", 1);
+        let sql = format!("{any_session} WHERE id = ?1 LIMIT 1");
+        self.with_conn(|conn| Ok(conn.query_row(&sql, [id], row_to_session)?))
     }
 
     pub fn snapshot_sessions(&self) -> Result<Vec<SessionRecord>, DbError> {

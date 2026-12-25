@@ -32,6 +32,7 @@ use crate::read_bots::{
 };
 use crate::settings::{is_known_provider_id, is_provider_disabled, normalize_provider_id};
 use crate::skill_release::{SkillReleaseBinding, lookup_reserved_host_tool};
+use crate::skill_script_approvals::{self, is_skill_script_action};
 use crate::tool_schema::{builtin_tool_input_schema, validate_args};
 use crate::types::{BotConversationResumeLease, BotMessagePhase, BotResumeRotation};
 use crate::write::{append_event_on_conn, new_uuid, now_millis, sha256_lower_hex, with_write_tx};
@@ -1847,6 +1848,22 @@ pub(crate) struct ProviderBindingWrite<'a> {
     pub(crate) write_mode_actor: Option<&'a str>,
 }
 
+fn provider_binding_users_on_conn(
+    conn: &Connection,
+    binding_id: &str,
+) -> Result<BTreeMap<String, bool>, DbError> {
+    let mut stmt = conn.prepare(
+        "SELECT bot_id, state = 'archived' FROM bots WHERE binding_id = ?1 \
+         UNION SELECT b.bot_id, b.state = 'archived' FROM bot_route_steps brs \
+         INNER JOIN bots b ON b.bot_id = brs.bot_id \
+         WHERE brs.binding_id = ?1",
+    )?;
+    let rows = stmt.query_map([binding_id], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?))
+    })?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
 pub(crate) fn persist_provider_binding_on_tx(
     tx: &Connection,
     data_dir: Option<&Path>,
@@ -1917,22 +1934,7 @@ pub(crate) fn persist_provider_binding_on_tx(
     )?;
     let mut bumped_bots = Vec::new();
     if prev_row.is_some() {
-        let mut linked: BTreeMap<String, bool> = BTreeMap::new();
-        {
-            let mut stmt = tx.prepare(
-                "SELECT bot_id, state = 'archived' FROM bots WHERE binding_id = ?1 \
-                 UNION SELECT b.bot_id, b.state = 'archived' FROM bot_route_steps brs \
-                 INNER JOIN bots b ON b.bot_id = brs.bot_id \
-                 WHERE brs.binding_id = ?1",
-            )?;
-            let rows = stmt.query_map([input.binding_id], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?))
-            })?;
-            for r in rows {
-                let (linked_bot_id, archived) = r?;
-                linked.insert(linked_bot_id, archived);
-            }
-        }
+        let linked = provider_binding_users_on_conn(tx, input.binding_id)?;
         let linked_ids: Vec<String> = linked.keys().cloned().collect();
         ensure_bots_channel_bindings_allow_auth_on_conn(tx, data_dir, &linked_ids)?;
         let sorted_ids: Vec<String> = linked
@@ -2491,6 +2493,20 @@ pub(crate) fn create_bot_approval_bound_on_tx(
     input: &CreateBotApprovalBoundInput<'_>,
     now: i64,
 ) -> Result<Value, DbError> {
+    if is_skill_script_action(input.action_id) {
+        return Err(DbError::Forbidden {
+            code: "reserved_approval_action",
+            message: "Skill script approvals are created by the server".to_string(),
+        });
+    }
+    insert_bot_approval_on_tx(tx, input, now)
+}
+
+pub(crate) fn insert_bot_approval_on_tx(
+    tx: &Connection,
+    input: &CreateBotApprovalBoundInput<'_>,
+    now: i64,
+) -> Result<Value, DbError> {
     if input
         .channel
         .is_some_and(|ch| ch.eq_ignore_ascii_case("email"))
@@ -2634,7 +2650,7 @@ pub(crate) fn create_bot_approval_bound_on_tx(
             ch
         ],
     )?;
-    if cls != "resume_run" {
+    if cls != "resume_run" && !is_skill_script_action(act_id) {
         let _ = tx.execute(
             "UPDATE bot_runs SET state = 'WAITING_APPROVAL', updated_at = ?2 WHERE run_id = ?1",
             params![rid, now],
@@ -4082,6 +4098,9 @@ impl DeskDb {
                 code: "bot_not_active",
                 message: format!("Bot {row_bot_id} is not active (state={bot_state})"),
             });
+        }
+        if is_skill_script_action(&row_action_id) {
+            return Ok(Ok(skill_script_approvals::decide_on_tx(tx, input, now)?));
         }
 
         if dec == "deny" {
@@ -6238,6 +6257,14 @@ impl DeskDb {
                     "updatedAt": now
                 }))
             })
+        })
+    }
+
+    pub fn provider_binding_bot_ids(&self, binding_id: &str) -> Result<Vec<String>, DbError> {
+        self.with_conn(|conn| {
+            Ok(provider_binding_users_on_conn(conn, binding_id)?
+                .into_keys()
+                .collect())
         })
     }
 

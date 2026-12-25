@@ -2,6 +2,8 @@
 
 #[path = "common/fake_provider.rs"]
 pub mod fake_provider;
+#[path = "support/pinned_queued_cap.rs"]
+mod pinned_queued_cap;
 #[path = "common/sandbox_env.rs"]
 pub mod sandbox_env;
 

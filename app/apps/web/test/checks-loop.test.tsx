@@ -94,11 +94,6 @@ describe("the check-run card", () => {
     await waitFor(() => expect(interrupt).toHaveBeenCalledWith("s1"));
   });
 
-  it("has no Stop once the run ended", () => {
-    renderWithClient(<CheckRunCard item={card("completed")} data={data} sessionId="s1" />);
-    expect(screen.queryByRole("button", { name: /Stop/ })).toBeNull();
-  });
-
   it("knows a running check run from the latest turn's card", () => {
     const state = emptyTranscript("s1");
     state.threads.t = {

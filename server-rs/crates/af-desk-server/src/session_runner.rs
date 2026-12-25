@@ -5757,6 +5757,9 @@ async fn load_side_chat_parent_handoff_context(
     let parent_id = parent_session_id.to_string();
     let cutoff_turn = up_to_turn_id.map(ToString::to_string);
     run_db(db, move |d| {
+        if let Err(DbError::NotFound { .. }) = d.get_session(&parent_id) {
+            return Ok(None);
+        }
         let mut turns_raw = d.list_turns(&parent_id)?;
         if let Some(cutoff) = cutoff_turn.as_deref()
             && let Some(idx) = turns_raw.iter().position(|t| t.id == cutoff)
@@ -6606,7 +6609,8 @@ async fn run_session_bot_handoff(
     let handoff_attachments = turn.attachments.to_vec();
     let handoff_attachment_context =
         crate::chat_attachments::format_attachments_prompt_block(&handoff_attachments);
-    let (payload, bot_turn) = run_db(&runtime.db, move |db| {
+    let (payload, bot_turn, bot_login) = run_db(&runtime.db, move |db| {
+        let (login_session_id, login_turn_id) = (session_id.clone(), turn_id.clone());
         let material = db.turn_material(&session_id, &turn_id)?;
         let selected = db.turn_subscription_model(&session_id, &turn_id)?;
         let turn_effort = db.turn_effort_patch(&session_id, &turn_id)?;
@@ -6632,6 +6636,7 @@ async fn run_session_bot_handoff(
                 parent_invocation_id,
             },
         )?;
+        let mut bot_login = None;
         if let Some(turn) = &mut bot_turn {
             turn.attachments = handoff_attachments;
             turn.attachment_context = handoff_attachment_context;
@@ -6683,11 +6688,33 @@ async fn run_session_bot_handoff(
                     turn.effort_override = Some(effort);
                 }
             }
+            bot_login = match &turn.model_selection {
+                Some(selected) => Some((selected.provider.clone(), selected.account_id.clone())),
+                None => crate::bot_chat_runner::resolve_bot_provider(db, &bot_id)
+                    .ok()
+                    .map(|(provider, _, account_id)| (provider, account_id)),
+            };
+            if let Some((provider, account_id)) = &bot_login {
+                let _ = db.set_bot_turn_login(
+                    &login_session_id,
+                    &login_turn_id,
+                    provider,
+                    account_id.as_deref(),
+                );
+            }
         }
-        Ok((response, bot_turn))
+        Ok((response, bot_turn, bot_login))
     })
     .await
     .map_err(crate::bot_chat_runner::bot_db_error)?;
+    if let Some((provider, account_id)) = &bot_login {
+        runtime.state.rebind_active_account_turn(
+            provider,
+            &turn.session.id,
+            turn.turn_id,
+            account_id.as_deref(),
+        );
+    }
     let (text, files) = match bot_turn {
         Some(bot_turn) => {
             let file_sink = Arc::clone(&bot_turn.file_sink);
@@ -8887,6 +8914,32 @@ fn keep_turn_rights_until_start(
     }
 }
 
+fn keep_running_bot_login(params: &SpawnTurnParams, running_turn_id: &str) {
+    let recorded = |turn_id: &str| {
+        params
+            .db
+            .bot_turn_login(&params.session.id, turn_id)
+            .ok()
+            .flatten()
+    };
+    let running = recorded(running_turn_id);
+    if running.is_none() && recorded(&params.turn_id).is_none() {
+        return;
+    }
+    let (provider, account_id) = running.unwrap_or_else(|| {
+        (
+            params.session.provider.clone(),
+            params.session.account_id.clone(),
+        )
+    });
+    params.state.rebind_active_account_turn(
+        &provider,
+        &params.session.id,
+        running_turn_id,
+        account_id.as_deref(),
+    );
+}
+
 /// Spawns a background provider CLI task for a session turn with explicit caller provenance.
 pub fn spawn_session_turn_with_provenance(
     mut params: SpawnTurnParams,
@@ -8974,6 +9027,9 @@ pub fn spawn_session_turn_with_provenance(
                         );
                     }
                 }
+                let running_turn_id = active.turn_id.clone();
+                drop(active_guard);
+                keep_running_bot_login(&params, &running_turn_id);
                 return;
             }
         }
@@ -9053,12 +9109,21 @@ pub fn spawn_session_turn_with_provenance(
             },
         );
     }
-    if let Some(ref aid) = params.session.account_id {
-        params.state.register_active_account_turn(
-            &params.session.provider,
-            &params.session.id,
-            aid,
-        );
+    let (login_provider, login_account) = params
+        .db
+        .bot_turn_login(&params.session.id, &params.turn_id)
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| {
+            (
+                params.session.provider.clone(),
+                params.session.account_id.clone(),
+            )
+        });
+    if let Some(ref aid) = login_account {
+        params
+            .state
+            .register_active_account_turn(&login_provider, &params.session.id, aid);
     }
 
     let post_register_estop_blocked = match params.db.get_estop_state() {
@@ -22245,5 +22310,96 @@ sys.stdout.flush()
                 .and_then(|w| w.used_percent),
             Some(100.0)
         );
+    }
+
+    #[tokio::test]
+    async fn deleted_source_neither_widens_its_fork_nor_reaches_its_side_chat() {
+        use crate::policy_shadow::{
+            TurnProvenance, evaluate_session_autonomy_on_db, resolve_parent_cap_by_id,
+        };
+        use af_protocol::policy::{AutonomyLevel, ElevationGrant};
+
+        let migrations = af_desk_db::test_support::migrations_dir();
+        let db =
+            std::sync::Arc::new(af_desk_db::DeskDb::open_in_memory(Some(&migrations)).expect("db"));
+        let open = |extra: serde_json::Value| {
+            let mut body = json!({
+                "provider": "claude",
+                "role": "agent",
+                "cwd": "/tmp",
+                "autonomy": "full",
+            });
+            for (key, value) in extra.as_object().expect("extra fields") {
+                body[key] = value.clone();
+            }
+            db.create_session(&body, af_desk_db::UsageInitiatorKind::Unknown)
+                .expect("create session")
+                .0
+        };
+        let plain = open(json!({}));
+        let side = open(json!({
+            "parentSessionId": plain.id,
+            "forkedFrom": { "sessionId": plain.id, "kind": "side_chat" },
+        }));
+        let phone = open(json!({ "startMeta": { "elevationGrant": "mobile_standard" } }));
+        let fork = open(json!({
+            "parentSessionId": side.id,
+            "forkedFrom": { "sessionId": side.id, "kind": "fork" },
+        }));
+        db.append_session_turn_message(
+            &plain.id,
+            "messages",
+            &json!({ "text": "SOURCE-ONLY" }),
+            TurnOrigin::Host,
+        )
+        .expect("source turn");
+        db.with_conn(|conn| {
+            conn.execute_batch(&format!(
+                "UPDATE turns SET status = 'completed' WHERE session_id = '{0}';
+                 UPDATE sessions SET status = 'idle' WHERE id = '{0}';",
+                plain.id
+            ))?;
+            Ok(())
+        })
+        .expect("finish source turn");
+
+        let before = super::load_side_chat_parent_handoff_context(&db, &plain.id, None)
+            .await
+            .expect("context before");
+        assert!(before.is_some_and(|context| context.contains("SOURCE-ONLY")));
+        let settings = json!({});
+        let caps = || {
+            let paired = TurnProvenance {
+                grant: ElevationGrant::MobileStandard,
+                attended: true,
+            };
+            (
+                resolve_parent_cap_by_id(&db, &settings, Some(&plain.id)),
+                resolve_parent_cap_by_id(&db, &settings, Some(&side.id)),
+                resolve_parent_cap_by_id(&db, &settings, Some(&phone.id)),
+                evaluate_session_autonomy_on_db(&db, &settings, &fork, None, Some(paired)).0,
+            )
+        };
+        let expected = (
+            AutonomyLevel::Full,
+            AutonomyLevel::ReadOnly,
+            AutonomyLevel::Supervised,
+            AutonomyLevel::ReadOnly,
+        );
+        assert_eq!(caps(), expected);
+
+        for id in [&side.id, &phone.id, &plain.id] {
+            db.delete_session(id, |_| None).expect("delete source");
+        }
+
+        assert_eq!(caps(), expected);
+        assert_eq!(
+            resolve_parent_cap_by_id(&db, &settings, Some("s-never")),
+            AutonomyLevel::ReadOnly
+        );
+        let after = super::load_side_chat_parent_handoff_context(&db, &plain.id, None)
+            .await
+            .expect("context after");
+        assert_eq!(after, None);
     }
 }

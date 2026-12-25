@@ -1080,6 +1080,23 @@ fn session_login_key(session_id: &str, provider: &str) -> String {
 
 const UNKNOWN_SESSION_LOGIN: &str = "null";
 
+pub(crate) const BOT_TURN_LOGIN_PREFIX: &str = "bot_turn_login:";
+
+fn write_bot_turn_login_on_conn(
+    conn: &Connection,
+    session_id: &str,
+    turn_id: &str,
+    provider: &str,
+    account_id: Option<&str>,
+) -> Result<(), DbError> {
+    crate::write::set_policy_flag_on_tx(
+        conn,
+        &format!("{BOT_TURN_LOGIN_PREFIX}{session_id}:{turn_id}"),
+        &json!({ "provider": provider, "accountId": account_id }).to_string(),
+        chrono::Utc::now().timestamp_millis(),
+    )
+}
+
 fn forget_session_login_on_conn(
     conn: &Connection,
     session_id: &str,
@@ -1233,7 +1250,8 @@ fn ensure_session_mutable(
 ) -> Result<MutableSessionRow, DbError> {
     let mut stmt = conn.prepare(
         "SELECT role, root_thread_id, title, status, provider, account_id, model, effort, \
-         autonomy, progress, plan_mode, archived_at, start_meta FROM sessions WHERE id = ?1 LIMIT 1",
+         autonomy, progress, plan_mode, archived_at, start_meta FROM sessions \
+         WHERE id = ?1 AND deleted_at IS NULL LIMIT 1",
     )?;
     let row = stmt
         .query_row([session_id], |r| {
@@ -4035,6 +4053,15 @@ impl DeskDb {
                 }
                 if let Some(selected) = selection {
                     item_json["subscriptionModel"] = serde_json::to_value(selected)?;
+                    if calls_bot && (selected.account_id.is_some() || selected.picks_host_login()) {
+                        write_bot_turn_login_on_conn(
+                            tx,
+                            &sid,
+                            &turn_id,
+                            &selected.provider,
+                            selected.account_id.as_deref(),
+                        )?;
+                    }
                     if !should_queue {
                         selected.apply(tx, &sid, calls_bot)?;
                     }
@@ -5165,6 +5192,48 @@ impl DeskDb {
 
     pub fn use_picked_host_login(&self, session_id: &str, provider: &str) -> Result<(), DbError> {
         self.with_write_tx(|tx| remember_picked_host_login_on_conn(tx, session_id, provider))
+    }
+
+    pub fn set_bot_turn_login(
+        &self,
+        session_id: &str,
+        turn_id: &str,
+        provider: &str,
+        account_id: Option<&str>,
+    ) -> Result<(), DbError> {
+        self.with_write_tx(|tx| {
+            write_bot_turn_login_on_conn(tx, session_id, turn_id, provider, account_id)
+        })
+    }
+
+    pub fn bot_turn_login(
+        &self,
+        session_id: &str,
+        turn_id: &str,
+    ) -> Result<Option<(String, Option<String>)>, DbError> {
+        let key = format!("{BOT_TURN_LOGIN_PREFIX}{session_id}:{turn_id}");
+        Ok(self
+            .get_policy_flag(&key)?
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+            .and_then(|login| {
+                let provider = login["provider"].as_str()?.to_string();
+                Some((
+                    provider,
+                    login["accountId"].as_str().map(ToString::to_string),
+                ))
+            }))
+    }
+
+    pub fn active_turns_carry_own_login(&self, session_id: &str) -> Result<bool, DbError> {
+        self.with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT COUNT(f.key) > 0 AND COUNT(f.key) = COUNT(*) FROM turns t \
+                 LEFT JOIN desk_flags f ON f.key = ?2 || t.session_id || ':' || t.id \
+                 WHERE t.session_id = ?1 AND t.status IN ('running', 'starting', 'queued')",
+                params![session_id, BOT_TURN_LOGIN_PREFIX],
+                |row| row.get(0),
+            )?)
+        })
     }
 
     pub fn session_has_client_message(
