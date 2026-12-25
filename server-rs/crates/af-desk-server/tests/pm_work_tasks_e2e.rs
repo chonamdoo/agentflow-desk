@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use af_desk_db::DeskDb;
 use af_desk_server::config::{Config, HostMode};
+use af_desk_server::orchestration::fleet_projector::{FleetProjector, FleetProjectorConfig};
 use af_desk_server::orchestration::wake_coalesce::{WakeCoalesceConfig, WakeCoalescer};
 use af_desk_server::providers::drivers::TestProviderExecEnv;
 use af_desk_server::server::{RunningServer, spawn_server_with_isolated_discovery};
@@ -3051,6 +3052,14 @@ async fn a_task_status_notice_wakes_only_the_pm_conversation_that_created_it() {
                 ..WakeCoalesceConfig::default()
             });
         });
+    server.orchestration().fleet.with_projector(|projector| {
+        *projector = FleetProjector::new(FleetProjectorConfig {
+            active_interval: Duration::from_secs(1),
+            idle_initial_backoff: Duration::from_secs(1),
+            idle_max_backoff: Duration::from_secs(1),
+            ..projector.config()
+        });
+    });
     fx.turn_on().await;
     let desk = fx.project("alpha").await;
     fx.rule("# copy", json!([{ "hold": "copy" }]));
