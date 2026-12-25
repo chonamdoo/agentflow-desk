@@ -1376,12 +1376,10 @@ mod tests {
 
         let rows = |sql: &str| -> Vec<String> {
             let mut stmt = conn.prepare(sql).expect("prepare");
-            let found = stmt
-                .query_map([], |r| r.get(0))
+            stmt.query_map([], |r| r.get(0))
                 .expect("query")
                 .collect::<Result<_, _>>()
-                .expect("rows");
-            found
+                .expect("rows")
         };
         let others = "SELECT 'run ' || rowid || project || run FROM runs WHERE project <> 'proj-a'
              UNION ALL SELECT 'card ' || rowid || project || key FROM cards WHERE project <> 'proj-a'";
