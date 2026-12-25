@@ -323,6 +323,13 @@ impl IoregRootDomainState {
         }) || self.system_capabilities.is_some_and(|c| (c & 0x02) == 0)
             || self.current_power_state.is_some_and(|s| s < 4)
     }
+
+    fn derive_pmset_state(&self) -> Option<PmsetSystemState> {
+        Some(PmsetSystemState {
+            power_state: self.current_power_state?,
+            has_graphics: (self.system_capabilities? & 0x02) != 0,
+        })
+    }
 }
 
 fn extract_ioreg_rhs<'a>(line: &'a str, key: &str) -> Option<&'a str> {
@@ -408,6 +415,12 @@ struct WakeToken {
     wake_time_ms: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ProbeContext {
+    require_pmset: bool,
+    last_wake_token: Option<WakeToken>,
+}
+
 #[derive(Default)]
 struct MacOsCachedState {
     awake_sample: bool,
@@ -469,6 +482,14 @@ impl MacOsPowerStateProvider {
                 .is_some_and(|t| now_wall_ms.abs_diff(t) < self.probe_ttl_ms)
     }
 
+    fn probe_context(&self) -> ProbeContext {
+        let g = lock_unpoisoned(&self.state);
+        ProbeContext {
+            require_pmset: g.epoch == 0 || !g.settled || !g.awake_sample,
+            last_wake_token: g.last_wake_token.clone(),
+        }
+    }
+
     fn apply_probe_sample(
         &self,
         sample: Option<MacOsProbeSample>,
@@ -513,7 +534,7 @@ impl MacOsPowerStateProvider {
     async fn refresh_with_probe_and_clock<C, F, Fut>(&self, clock: C, probe: F)
     where
         C: Fn() -> (u64, u64),
-        F: FnOnce() -> Fut,
+        F: FnOnce(ProbeContext) -> Fut,
         Fut: std::future::Future<Output = Option<MacOsProbeSample>>,
     {
         let _refresh_guard = self.refresh_lock.lock().await;
@@ -521,7 +542,8 @@ impl MacOsPowerStateProvider {
         if self.is_probe_fresh(now_awake_ms, now_wall_ms) {
             return;
         }
-        let sample = probe().await;
+        let ctx = self.probe_context();
+        let sample = probe(ctx).await;
         let (post_awake_ms, post_wall_ms) = clock();
         self.apply_probe_sample(sample, post_awake_ms, post_wall_ms);
     }
@@ -618,20 +640,63 @@ async fn run_command_stdout(program: &str, args: &[&str]) -> Option<String> {
     String::from_utf8(output.stdout).ok()
 }
 
-async fn run_macos_power_probe() -> Option<MacOsProbeSample> {
-    let (pmset_out, ioreg_out, sysctl_out) = tokio::join!(
-        run_command_stdout("/usr/bin/pmset", &["-g", "systemstate"]),
-        run_command_stdout(
-            "/usr/sbin/ioreg",
-            &["-r", "-c", "IOPMrootDomain", "-d", "1"]
-        ),
-        run_command_stdout("/usr/sbin/sysctl", &["-n", "kern.waketime"]),
-    );
+async fn probe_macos_power_with<PmsetFn, PmsetFut, IoregFn, IoregFut, SysctlFn, SysctlFut>(
+    ctx: &ProbeContext,
+    run_pmset: PmsetFn,
+    run_ioreg: IoregFn,
+    run_sysctl: SysctlFn,
+) -> Option<MacOsProbeSample>
+where
+    PmsetFn: FnOnce() -> PmsetFut,
+    PmsetFut: std::future::Future<Output = Option<String>>,
+    IoregFn: FnOnce() -> IoregFut,
+    IoregFut: std::future::Future<Output = Option<String>>,
+    SysctlFn: FnOnce() -> SysctlFut,
+    SysctlFut: std::future::Future<Output = Option<String>>,
+{
+    if ctx.require_pmset {
+        let (pmset_out, ioreg_out, sysctl_out) =
+            tokio::join!(run_pmset(), run_ioreg(), run_sysctl());
+        return Some(MacOsProbeSample {
+            pmset: parse_pmset_systemstate(&pmset_out?)?,
+            ioreg: parse_ioreg_root_domain(&ioreg_out?)?,
+            wake_time_ms: parse_sysctl_waketime_ms(&sysctl_out?)?,
+        });
+    }
+    let (ioreg_out, sysctl_out) = tokio::join!(run_ioreg(), run_sysctl());
+    let ioreg = parse_ioreg_root_domain(&ioreg_out?)?;
+    let wake_time_ms = parse_sysctl_waketime_ms(&sysctl_out?)?;
+    let token = WakeToken {
+        sleep_wake_uuid: ioreg.sleep_wake_uuid.clone(),
+        wake_time_ms,
+    };
+    let pmset = if ctx.last_wake_token.as_ref() != Some(&token) {
+        parse_pmset_systemstate(&run_pmset().await?)?
+    } else if let Some(derived) = ioreg.derive_pmset_state() {
+        derived
+    } else {
+        parse_pmset_systemstate(&run_pmset().await?)?
+    };
     Some(MacOsProbeSample {
-        pmset: parse_pmset_systemstate(&pmset_out?)?,
-        ioreg: parse_ioreg_root_domain(&ioreg_out?)?,
-        wake_time_ms: parse_sysctl_waketime_ms(&sysctl_out?)?,
+        pmset,
+        ioreg,
+        wake_time_ms,
     })
+}
+
+async fn run_macos_power_probe(ctx: ProbeContext) -> Option<MacOsProbeSample> {
+    probe_macos_power_with(
+        &ctx,
+        || run_command_stdout("/usr/bin/pmset", &["-g", "systemstate"]),
+        || {
+            run_command_stdout(
+                "/usr/sbin/ioreg",
+                &["-r", "-c", "IOPMrootDomain", "-d", "1"],
+            )
+        },
+        || run_command_stdout("/usr/sbin/sysctl", &["-n", "kern.waketime"]),
+    )
+    .await
 }
 
 pub struct PowerGate {
@@ -1352,7 +1417,7 @@ mod tests {
             handles.push(tokio::spawn(async move {
                 prov.refresh_with_probe_and_clock(
                     || (prov.awake_now_ms(), prov.wall_now_ms()),
-                    || async move {
+                    |_ctx| async move {
                         let concurrent = active_ref.fetch_add(1, Ordering::SeqCst) + 1;
                         max_ref.fetch_max(concurrent, Ordering::SeqCst);
                         calls_ref.fetch_add(1, Ordering::SeqCst);
@@ -1400,7 +1465,7 @@ mod tests {
             h2.push(tokio::spawn(async move {
                 prov.refresh_with_probe_and_clock(
                     || (prov.awake_now_ms(), prov.wall_now_ms()),
-                    || async move {
+                    |_ctx| async move {
                         let concurrent = active_ref.fetch_add(1, Ordering::SeqCst) + 1;
                         max_ref.fetch_max(concurrent, Ordering::SeqCst);
                         calls_ref.fetch_add(1, Ordering::SeqCst);
@@ -1455,7 +1520,7 @@ mod tests {
         provider
             .refresh_with_probe_and_clock(
                 || (1_000, 1_700_000_000_000),
-                || async move {
+                |_ctx| async move {
                     c1.fetch_add(1, Ordering::SeqCst);
                     full_sample
                 },
@@ -1470,7 +1535,7 @@ mod tests {
         provider
             .refresh_with_probe_and_clock(
                 || (1_050, 1_700_000_000_050),
-                || async move {
+                |_ctx| async move {
                     c2.fetch_add(1, Ordering::SeqCst);
                     None
                 },
@@ -1499,7 +1564,7 @@ mod tests {
         provider
             .refresh_with_probe_and_clock(
                 || (1_100, 1_700_003_600_050),
-                || async move {
+                |_ctx| async move {
                     c3.fetch_add(1, Ordering::SeqCst);
                     dark_after_sleep
                 },
@@ -1591,5 +1656,139 @@ mod tests {
         std::fs::write(&path, r#"{"darkWake":false,"settled":true,"epoch":4}"#).expect("write ok");
         assert_eq!(provider.state(), (false, true, 4));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn steady_state_skips_pmset_and_transitions_or_missing_fields_cross_check() {
+        let pmset_full = "Current System Capabilities are: CPU Graphics Audio Network \nCurrent Power State: 4\n";
+        let ioreg_full = r#"
++-o IOPMrootDomain  <class IOPMrootDomain, id 0x100000387>
+      "Wake Type" = "UserActivity Assertion"
+      "IOPowerManagement" = {"CurrentPowerState"=4}
+      "System Capabilities" = 15
+      "SleepWakeUUID" = "WAKE-A"
+"#;
+        let ioreg_no_caps = r#"
++-o IOPMrootDomain  <class IOPMrootDomain, id 0x100000387>
+      "Wake Type" = "UserActivity Assertion"
+      "IOPowerManagement" = {"CurrentPowerState"=4}
+      "SleepWakeUUID" = "WAKE-A"
+"#;
+        let ioreg_dark_no_gfx = r#"
++-o IOPMrootDomain  <class IOPMrootDomain, id 0x100000387>
+      "Wake Type" = "UserActivity Assertion"
+      "IOPowerManagement" = {"CurrentPowerState"=4}
+      "System Capabilities" = 9
+      "SleepWakeUUID" = "WAKE-A"
+"#;
+        let ioreg_new_uuid = r#"
++-o IOPMrootDomain  <class IOPMrootDomain, id 0x100000387>
+      "Wake Type" = "UserActivity Assertion"
+      "IOPowerManagement" = {"CurrentPowerState"=4}
+      "System Capabilities" = 15
+      "SleepWakeUUID" = "WAKE-B"
+"#;
+        let sysctl_wake = "{ sec = 1796374556, usec = 409088 } Fri Dec  4 17:55:56 2026";
+        let sysctl_wake_2 = "{ sec = 1796374600, usec = 0 } Fri Dec  4 17:56:40 2026";
+
+        let provider = MacOsPowerStateProvider::with_settle_and_ttl(10_000, 0);
+        let init_ctx = provider.probe_context();
+        assert!(init_ctx.require_pmset);
+
+        let pmset_calls = Arc::new(AtomicUsize::new(0));
+        let p = Arc::clone(&pmset_calls);
+        let init_sample = probe_macos_power_with(
+            &init_ctx,
+            || async move {
+                p.fetch_add(1, Ordering::SeqCst);
+                Some(pmset_full.to_string())
+            },
+            || async { Some(ioreg_full.to_string()) },
+            || async { Some(sysctl_wake.to_string()) },
+        )
+        .await;
+        assert_eq!(pmset_calls.load(Ordering::SeqCst), 1);
+        provider.apply_probe_sample(init_sample, 20_000, 1_796_374_600_000);
+        assert!(!provider.is_dark_wake());
+        assert!(provider.is_settled());
+
+        let steady_ctx = provider.probe_context();
+        assert!(!steady_ctx.require_pmset);
+        let p = Arc::clone(&pmset_calls);
+        let steady_sample = probe_macos_power_with(
+            &steady_ctx,
+            || async move {
+                p.fetch_add(1, Ordering::SeqCst);
+                Some(pmset_full.to_string())
+            },
+            || async { Some(ioreg_full.to_string()) },
+            || async { Some(sysctl_wake.to_string()) },
+        )
+        .await;
+        assert_eq!(pmset_calls.load(Ordering::SeqCst), 1);
+        assert!(steady_sample.is_some());
+        assert!(!steady_sample.as_ref().expect("sample").pmset.is_dark_wake());
+
+        let p = Arc::clone(&pmset_calls);
+        let missing_caps_sample = probe_macos_power_with(
+            &steady_ctx,
+            || async move {
+                p.fetch_add(1, Ordering::SeqCst);
+                Some(pmset_full.to_string())
+            },
+            || async { Some(ioreg_no_caps.to_string()) },
+            || async { Some(sysctl_wake.to_string()) },
+        )
+        .await;
+        assert_eq!(pmset_calls.load(Ordering::SeqCst), 2);
+        assert!(missing_caps_sample.is_some());
+
+        let p = Arc::clone(&pmset_calls);
+        let wake_time_changed = probe_macos_power_with(
+            &steady_ctx,
+            || async move {
+                p.fetch_add(1, Ordering::SeqCst);
+                Some(pmset_full.to_string())
+            },
+            || async { Some(ioreg_full.to_string()) },
+            || async { Some(sysctl_wake_2.to_string()) },
+        )
+        .await;
+        assert_eq!(pmset_calls.load(Ordering::SeqCst), 3);
+        assert!(wake_time_changed.is_some());
+
+        let p = Arc::clone(&pmset_calls);
+        let uuid_changed = probe_macos_power_with(
+            &steady_ctx,
+            || async move {
+                p.fetch_add(1, Ordering::SeqCst);
+                None
+            },
+            || async { Some(ioreg_new_uuid.to_string()) },
+            || async { Some(sysctl_wake.to_string()) },
+        )
+        .await;
+        assert_eq!(pmset_calls.load(Ordering::SeqCst), 4);
+        assert!(uuid_changed.is_none());
+
+        let p = Arc::clone(&pmset_calls);
+        let dark_sample = probe_macos_power_with(
+            &steady_ctx,
+            || async move {
+                p.fetch_add(1, Ordering::SeqCst);
+                Some(pmset_full.to_string())
+            },
+            || async { Some(ioreg_dark_no_gfx.to_string()) },
+            || async { Some(sysctl_wake.to_string()) },
+        )
+        .await;
+        assert_eq!(pmset_calls.load(Ordering::SeqCst), 4);
+        provider.apply_probe_sample(dark_sample, 25_000, 1_796_374_605_000);
+        assert!(provider.is_dark_wake());
+        assert!(!provider.is_settled());
+        assert!(provider.probe_context().require_pmset);
+
+        provider.apply_probe_sample(None, 30_000, 1_796_374_610_000);
+        assert!(provider.probe_context().require_pmset);
     }
 }
