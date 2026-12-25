@@ -14,6 +14,7 @@ import {
   UnpinBotSkillResponseSchema,
 } from "@codeden/contracts";
 import { serverOrigin } from "@/lib/api";
+import { botFetch, explainDeviceRefusal } from "@/lib/view-only";
 
 export type {
   BotPinnedSkill,
@@ -261,13 +262,18 @@ export async function fetchBotPinnedSkills(
   signal?: AbortSignal,
 ): Promise<BotSkillsFetchResult> {
   try {
-    const res = await fetch(`${serverOrigin}/api/bots/${encodeURIComponent(botId)}/skills`, {
+    const res = await botFetch(`${serverOrigin}/api/bots/${encodeURIComponent(botId)}/skills`, {
       credentials: "include",
       signal,
     });
     if (!res.ok) {
       const err = await readErrorPayload(res, "고정 스킬 목록을 불러오지 못했습니다.");
-      return { kind: "error", status: res.status, code: err.code, message: err.message };
+      return {
+        kind: "error",
+        status: res.status,
+        code: err.code,
+        message: explainDeviceRefusal(res, err.code, err.message) ?? err.message,
+      };
     }
     const raw = (await res.json().catch(() => null)) as unknown;
     const parsed = BotPinnedSkillsListResponseSchema.safeParse(raw);
@@ -314,16 +320,24 @@ export async function importBotSkillZip(
     };
   }
   try {
-    const res = await fetch(`${serverOrigin}/api/bots/${encodeURIComponent(botId)}/skills/import`, {
-      method: "POST",
-      credentials: "include",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify(checkedPayload.data),
-      signal,
-    });
+    const res = await botFetch(
+      `${serverOrigin}/api/bots/${encodeURIComponent(botId)}/skills/import`,
+      {
+        method: "POST",
+        credentials: "include",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(checkedPayload.data),
+        signal,
+      },
+    );
     if (!res.ok) {
       const err = await readErrorPayload(res, "스킬 ZIP 등록에 실패했습니다.");
-      return { ok: false, status: res.status, code: err.code, message: err.message };
+      return {
+        ok: false,
+        status: res.status,
+        code: err.code,
+        message: explainDeviceRefusal(res, err.code, err.message) ?? err.message,
+      };
     }
     const body = (await res.json().catch(() => null)) as unknown;
     const parsed = ImportBotSkillZipResponseSchema.safeParse(body);
@@ -342,7 +356,7 @@ export async function unpinBotSkill(
   signal?: AbortSignal,
 ): Promise<{ readonly ok: true; readonly removed: boolean } | BotSkillMutationFailure> {
   try {
-    const res = await fetch(
+    const res = await botFetch(
       `${serverOrigin}/api/bots/${encodeURIComponent(botId)}/skills/${encodeURIComponent(skillId)}`,
       {
         method: "DELETE",
@@ -352,7 +366,12 @@ export async function unpinBotSkill(
     );
     if (!res.ok) {
       const err = await readErrorPayload(res, "스킬 고정 해제에 실패했습니다.");
-      return { ok: false, status: res.status, code: err.code, message: err.message };
+      return {
+        ok: false,
+        status: res.status,
+        code: err.code,
+        message: explainDeviceRefusal(res, err.code, err.message) ?? err.message,
+      };
     }
     const body = (await res.json().catch(() => null)) as unknown;
     const parsed = UnpinBotSkillResponseSchema.safeParse(body);

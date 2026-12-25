@@ -4,6 +4,7 @@ import { useNavigate } from "@tanstack/react-router";
 import { toast } from "sonner";
 import { hasCompletedAssistantReply } from "@/components/composer/side-chat-command";
 import { supportsReadOnly } from "@/components/thread/autonomy";
+import { useComposerStore } from "@/stores/composer";
 import { getComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
 import { useLayoutStore } from "@/stores/layout";
 import { useTranscriptsStore } from "@/stores/transcripts";
@@ -12,6 +13,27 @@ import { isCapabilityAvailable, useCapabilities } from "./capabilities";
 import { useI18n } from "./i18n";
 import { createOfflineApiError, isClientDisconnected } from "./offline-guard";
 import { useProjectArchived, useSessionLookup, useSnapshotData } from "./queries";
+
+let parentAfterSheet: string | null = null;
+
+export function returnToParentComposer(parentId: string, from: HTMLElement) {
+  const inSheet = from.closest('[data-slot="sheet-content"]') !== null;
+  parentAfterSheet = inSheet ? parentId : null;
+  if (inSheet) {
+    useLayoutStore.getState().toggleRight(false, parentId);
+  } else {
+    useLayoutStore.setState({ rightSheetOpen: false });
+    useComposerStore.getState().requestPendingFocus(parentId, "side_chat");
+  }
+}
+
+export function focusParentAfterSheet(event: Event) {
+  const parentId = parentAfterSheet;
+  parentAfterSheet = null;
+  if (!parentId) return;
+  event.preventDefault();
+  useComposerStore.getState().requestPendingFocus(parentId, "side_chat");
+}
 
 function useSideChatBlock(session: Session): string | null {
   const { t } = useI18n();
@@ -115,6 +137,11 @@ export function useSideChatClosedNote() {
       className: "pointer-events-auto",
     });
   };
+}
+
+export function keepOpenOnToast(event: { target: EventTarget | null; preventDefault: () => void }) {
+  const target = event.target;
+  if (target instanceof Element && target.closest("[data-sonner-toaster]")) event.preventDefault();
 }
 
 export function useToggleRightPanel() {

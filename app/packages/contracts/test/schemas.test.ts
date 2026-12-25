@@ -19,6 +19,7 @@ import {
   InboxItem,
   InboxItemKind,
   InboxSettlement,
+  InstallSource,
   Item,
   inboxAttempts,
   isAgentEnvelope,
@@ -62,6 +63,12 @@ it("round-trips standalone project cloning without a project ID", () => {
   const response = { path: "/work/repo" };
   expect(roundTrip(CloneProjectRequest, request)).toEqual(request);
   expect(roundTrip(CloneProjectResponse, response)).toEqual(response);
+});
+
+describe("InstallSource", () => {
+  it("knows the desktop install source", () => {
+    expect(InstallSource.parse("desktop")).toBe("desktop");
+  });
 });
 
 describe("agent events", () => {
@@ -539,6 +546,10 @@ describe("settings", () => {
     expect(s.autonomy.default).toBe("supervised");
     expect(s.voice.readAloud.enabled).toBe(false);
     expect(s.imageGeneration.engine).toBe("auto");
+    expect(s.imageGeneration.quality).toBe("low");
+    expect(Settings.parse({ imageGeneration: { quality: "auto" } }).imageGeneration.quality).toBe(
+      "auto",
+    );
     expect(s.utilityModel.jobs.followups).toBe(true);
     expect(s.providers.agent.provider).toBe("auto");
     roundTrip(Settings, s);
@@ -549,6 +560,15 @@ describe("settings", () => {
     expect(s.voice.readAloud.enabled).toBe(true);
     expect(s.voice.readAloud.engine).toBe("browser");
     expect(s.voice.dictation.engine).toBe("browser");
+  });
+
+  it("loads settings files that still carry removed settings", () => {
+    const parsed = Settings.parse({
+      factory: { enabled: true, lessonsAutoInject: true },
+      af: { attach: { maxFastExits: 7 } },
+    });
+    expect(parsed.factory).toEqual({ enabled: true, killSwitch: false });
+    expect(parsed.af.attach.maxFastExits).toBe(7);
   });
 });
 

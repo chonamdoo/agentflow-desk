@@ -1,7 +1,6 @@
 import { CODEDEN_VERSION } from "@codeden/contracts";
 import { Link, useNavigate, useRouter } from "@tanstack/react-router";
 import {
-  AppWindow,
   ArrowLeft,
   Bell,
   BookmarkCheck,
@@ -9,6 +8,7 @@ import {
   ChartColumnBig,
   ChevronRight,
   Cpu,
+  DatabaseBackup,
   GitBranch,
   GitPullRequest,
   Home,
@@ -37,6 +37,7 @@ import {
 import { AfWorkflowDialog } from "@/components/af/af-workflow-dialog";
 import { RecallMemorySettings } from "@/components/recall/recall-panels";
 import { AutonomySettings } from "@/components/settings/autonomy-settings";
+import { BotBackupsSettings } from "@/components/settings/bot-backups";
 import { CodeReviewSettings } from "@/components/settings/code-review-settings";
 import { RealtimeDiagnosticsSection } from "@/components/settings/realtime-diagnostics";
 import { RunnerDiagnosticsSection } from "@/components/settings/runner-diagnostics";
@@ -45,7 +46,6 @@ import {
   ProviderSettings,
   UtilitySettings,
 } from "@/components/settings/sections-core";
-import { DesktopSettings } from "@/components/settings/sections-desktop";
 import { GithubSettings } from "@/components/settings/sections-github";
 import { ImageSettings } from "@/components/settings/sections-images";
 import { NotificationSettings } from "@/components/settings/sections-media";
@@ -63,7 +63,6 @@ import { Button } from "@/components/ui/button";
 import { isMockMode } from "@/lib/api";
 import { isCapabilityAvailable } from "@/lib/capabilities";
 import { type MessageKey, useI18n } from "@/lib/i18n";
-import { platform } from "@/lib/platform";
 import { useOptionalSnapshotData, useSnapshot, useSnapshotData } from "@/lib/queries";
 import { sidebarPalette } from "@/lib/shell-metrics";
 import { useVisibleSelection } from "@/lib/use-visible-selection";
@@ -358,19 +357,15 @@ const SECTIONS: SettingsSectionDef[] = [
       </>
     ),
   },
-  ...(platform.capabilities.osIntegration
-    ? [
-        {
-          id: "desktop",
-          group: "system" as const,
-          labelKey: "settings.nav.desktop" as const,
-          descKey: "settings.desc.desktop" as const,
-          keywords: "앱 데스크톱 시스템 desktop app os",
-          icon: AppWindow,
-          render: () => <DesktopSettings />,
-        },
-      ]
-    : []),
+  {
+    id: "backup",
+    group: "system",
+    labelKey: "settings.nav.backup",
+    descKey: "settings.desc.backup",
+    keywords: "백업 복원 봇 데이터베이스 backup restore bots database",
+    icon: DatabaseBackup,
+    render: () => <BotBackupsSettings />,
+  },
   {
     id: "about",
     group: "system",
@@ -483,7 +478,9 @@ export function SettingsPage({
   const capabilities = useOptionalSnapshotData((s) => s.capabilities, undefined);
   const utilityModelAvailable = isCapabilityAvailable(capabilities, "settings.utility_model");
   const parallelReviewAvailable = isCapabilityAvailable(capabilities, "af.parallel_review");
+  const backupAvailable = isCapabilityAvailable(capabilities, "bots.backup_restore");
   const visibleSections = SECTIONS.filter((s) => {
+    if (s.id === "backup" && !backupAvailable) return false;
     if (s.id === "utility" && !utilityModelAvailable) return false;
     if (s.id === "code-review" && !parallelReviewAvailable) return false;
     return true;

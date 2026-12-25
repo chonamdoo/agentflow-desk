@@ -1,0 +1,10 @@
+no-test-source-antipattern:const-self-mirror:experiments/desk-gpui/crates/desk-protocol/tests/genui_protocol.rs:d71e12fc9047b89c
+no-test-source-antipattern:const-self-mirror:experiments/desk-gpui/crates/desk-protocol/tests/protocol_unit.rs:69cebf8eec1bdf30
+no-test-source-antipattern:const-self-mirror:server-rs/crates/af-desk-server/tests/agent_config_unified_api.rs:70370aa25b852af3
+no-test-source-antipattern:const-self-mirror:server-rs/crates/af-desk-server/tests/agy_pm_sandbox_e2e.rs:02dfeccd00918f44
+no-test-source-antipattern:const-self-mirror:server-rs/crates/af-desk-server/tests/agy_pm_sandbox_e2e.rs:39f75070588bbe25
+no-test-source-antipattern:const-self-mirror:server-rs/crates/af-desk-server/tests/provider_conformance.rs:70370aa25b852af3
+no-test-source-antipattern:const-self-mirror:server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:70370aa25b852af3
+no-test-source-antipattern:include-str-source:server-rs/crates/af-desk-server/tests/g1_wiring_gate.rs:7fe52f840fac3d3c
+no-test-source-antipattern:include-str-source:server-rs/crates/af-desk-server/tests/property/wiring.rs:c187b7903b51cb25
+no-test-source-antipattern:include-str-source:server-rs/crates/af-skill-bundle/tests/auto_resolve_and_verify.rs:9ce10d1e18bc7909

@@ -119,7 +119,7 @@ export function RightPanel({ sessionId, width }: { sessionId: string; width: num
     { id: "files", label: lang === "ko" ? "폴더" : "Files", icon: Files },
     {
       id: "work-items",
-      label: lang === "ko" ? "작업 항목" : "Work Items",
+      label: lang === "ko" ? "할 일" : "To-do",
       icon: ListChecks,
       ...(openWorkItemsCount > 0 ? { count: formatTabCount(openWorkItemsCount) } : {}),
     },
@@ -134,7 +134,9 @@ export function RightPanel({ sessionId, width }: { sessionId: string; width: num
       ? "thread"
       : showSideChat && (!hasWorkbench || tab === "side-chat")
         ? "side-chat"
-        : validTab;
+        : !hasWorkbench && showChild
+          ? "thread"
+          : validTab;
 
   return (
     <aside className="ds-drawer-enter flex h-full w-full shrink-0 flex-col border-l border-[var(--line,var(--border))] bg-[var(--s1,var(--panel))] shadow-[var(--lift-2)]">
@@ -260,7 +262,7 @@ function TabButton({
       title={label}
       onClick={onClick}
       className={cn(
-        "ds-press flex h-7 shrink-0 items-center gap-1.5 rounded-lg px-2 text-xs font-medium text-[var(--fg3,var(--muted-foreground))] hover:bg-[var(--s2,var(--accent))]/70 hover:text-[var(--fg,var(--foreground))]",
+        "ds-press flex h-7 shrink-0 items-center gap-1.5 rounded-lg px-2 text-xs font-medium text-[var(--fg3,var(--muted-foreground))] hover:bg-[var(--s2,var(--accent))]/70 hover:text-[var(--fg,var(--foreground))] pointer-coarse:min-h-11",
         active &&
           "bg-[var(--s2,var(--accent))] text-[var(--fg,var(--foreground))] shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),inset_0_0_0_1px_var(--line,var(--border)),var(--lift-1)]",
         accent && "text-[var(--sealed,oklch(0.720_0.170_278))]",

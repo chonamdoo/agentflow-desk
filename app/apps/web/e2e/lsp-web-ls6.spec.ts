@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
+import { homedir } from "node:os";
 import { delimiter, join } from "node:path";
 import { LspReadResponseSchema } from "@codeden/contracts";
 import {
@@ -237,7 +238,17 @@ async function withRustSession(
 ) {
   expect(RA, "needs a real rust-analyzer: rustup component add rust-analyzer").not.toBeNull();
   test.setTimeout(150_000);
-  const server = await startE2eServer({ useAfStub: true });
+  const server = await startE2eServer({
+    useAfStub: true,
+    env: (_base, env) => {
+      const realHome = homedir();
+      return {
+        ...env,
+        RUSTUP_HOME: env.RUSTUP_HOME || join(realHome, ".rustup"),
+        CARGO_HOME: env.CARGO_HOME || join(realHome, ".cargo"),
+      };
+    },
+  });
   try {
     const sessionId = await setupProject(server, {
       "Cargo.toml": CARGO_TOML,

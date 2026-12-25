@@ -174,8 +174,8 @@ final class SessionDecisionCardRealServerTests: XCTestCase {
         #!/bin/sh
         set -eu
         CLI_ARGS="$*"
-        cat >/dev/null 2>&1 || true
-        case "$CLI_ARGS" in
+        CLI_INPUT=$(cat 2>/dev/null || true)
+        case "$CLI_ARGS $CLI_INPUT" in
           *"skeptical refuter stance"*)
         cat <<'AFDC4TRIEOF'
         \(thread)
@@ -413,7 +413,7 @@ final class SessionDecisionCardRealServerTests: XCTestCase {
         if let caughtError { throw caughtError }
     }
 
-    private static func prepareToolProjects(root: URL, home: URL) throws {
+    static func prepareToolProjects(root: URL, home: URL, firstBoard: [String: Any] = ["runs": [String]()]) throws {
         let server = URL(fileURLWithPath: try XCTUnwrap(ProcessInfo.processInfo.environment["AFDESK_SERVER_BIN"]))
         let runner = server.deletingLastPathComponent().appendingPathComponent("af-journey-runner")
         guard FileManager.default.isExecutableFile(atPath: runner.path) else {
@@ -421,11 +421,12 @@ final class SessionDecisionCardRealServerTests: XCTestCase {
                 NSLocalizedDescriptionKey: "Build af-journey-runner alongside af-desk-server before running this journey."
             ])
         }
-        let projects: [[String: Any]] = try ["first", "other"].map { name in
+        let projects: [[String: Any]] = try ["first", "other"].map { name -> [String: Any] in
             let dir = root.appendingPathComponent(name, isDirectory: true)
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
             try "Draft".write(to: dir.appendingPathComponent("README.md"), atomically: true, encoding: .utf8)
-            return ["id": name, "path": dir.path, "board": ["runs": [] as [String]]]
+            let board: [String: Any] = name == "first" ? firstBoard : ["runs": [String]()]
+            return ["id": name, "path": dir.path, "board": board]
         }
         func json(_ object: [String: Any], to url: URL) throws {
             try JSONSerialization.data(withJSONObject: object).write(to: url)
@@ -465,7 +466,7 @@ final class SessionDecisionCardRealServerTests: XCTestCase {
         echo '{"type":"result","subtype":"success","session_id":"local-fixture","result":"done"}'
         """
         try await withRealServer(
-            providerScript: provider, label: "Tool decision", pairMobile: true, prepare: Self.prepareToolProjects
+            providerScript: provider, label: "Tool decision", pairMobile: true, prepare: { try Self.prepareToolProjects(root: $0, home: $1) }
         ) { server, repo in
             let baseURL = server.baseURL
             let token = server.token

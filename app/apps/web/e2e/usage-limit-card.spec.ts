@@ -129,7 +129,7 @@ for (const multiAccountLogin of [true, false]) {
           })
           .getByRole("button"),
       ).toHaveText([/밤 계정/]);
-      await expect(page.getByText(/Turn failed/)).toHaveCount(0);
+      await expect(page.getByText(/Turn failed|답변하지 못했어요/)).toHaveCount(0);
       await page.screenshot({ path: info.outputPath("limit-light.png") });
       await page.emulateMedia({ colorScheme: "dark" });
       await page.screenshot({ path: info.outputPath("limit-dark.png"), animations: "disabled" });
