@@ -5745,21 +5745,14 @@ pub(crate) fn next_message_reseeds_for_account_change(
     session_id: &str,
 ) -> Result<bool, DbError> {
     let session = d.get_session(session_id)?;
-    let active = if d.last_turn_chose_host_login(session_id)? {
-        None
-    } else {
-        select_active_account_for_provider(&d.list_provider_accounts()?, &session.provider, None)
-    };
-    let outlook = assess_session_reseed(
-        d,
-        data_dir,
+    let Some(next) = next_turn_account(
         &session,
-        None,
-        active
-            .as_ref()
-            .and_then(|account| account.get("id"))
-            .and_then(Value::as_str),
-    )?;
+        &d.list_provider_accounts()?,
+        d.session_login_in_use(session_id, &session.provider)?,
+    ) else {
+        return Ok(false);
+    };
+    let outlook = assess_session_reseed(d, data_dir, &session, None, next.id.as_deref())?;
     Ok(outlook.decision.reseed_reason == Some(SessionReseedReason::AccountChanged))
 }
 

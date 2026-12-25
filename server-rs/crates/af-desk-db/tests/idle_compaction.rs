@@ -478,42 +478,6 @@ fn account_change_replaces_every_reason_except_a_missing_session() {
 }
 
 #[test]
-fn only_the_last_turn_that_chose_the_host_login_counts_as_host_login() {
-    let db = seed(Seed::default());
-    let chose = || db.last_turn_chose_host_login(SID).expect("last choice");
-    assert!(!chose(), "a turn without a stored message");
-    exec(
-        &db,
-        "INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at)
-         VALUES (?1, 'm-1', 'root', ?2, 1, 'user_message', 'completed', '{}', ?3, ?3)",
-        &[SID, LAST_TURN, LAST_ACTIVITY],
-    );
-    let choice = |account: Value, subscription_only: bool| {
-        json!({ "subscriptionModel": {
-            "provider": "claude",
-            "model": "claude-sonnet-4-6",
-            "accountId": account,
-            "subscriptionOnly": subscription_only
-        } })
-    };
-    for (data, expected) in [
-        (json!({ "text": "no choice" }), false),
-        (choice(json!("acc-1"), true), false),
-        (choice(Value::Null, false), false),
-        (choice(Value::Null, true), true),
-    ] {
-        exec(
-            &db,
-            "UPDATE items SET data = ?1 WHERE id = 'm-1'",
-            &[&data.to_string()],
-        );
-        assert_eq!(chose(), expected, "{data}");
-    }
-    insert_turn(&db, SID, NEXT_TURN, "completed", Some(&at(60_000)));
-    assert!(!chose(), "a later turn without a choice");
-}
-
-#[test]
 fn idle_compaction_is_counted_as_one_desk_compaction_and_old_counts_keep_their_bytes() {
     let db = seed(Seed::default());
     let threshold = db
